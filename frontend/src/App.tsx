@@ -119,6 +119,8 @@ export function App() {
   });
   const [simulateFailover, setSimulateFailover] = useState<boolean>(false);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
+  const [manualRefreshing, setManualRefreshing] = useState<boolean>(false);
+  const [justRefreshed, setJustRefreshed] = useState<boolean>(false);
   const [aqiData, setAqiData] = useState<AirQualityResponse | null>(null);
   const [liveAlerts, setLiveAlerts] = useState<AlertItem[]>([]);
   const [tabVisible, setTabVisible] = useState<boolean>(
@@ -207,6 +209,79 @@ export function App() {
     navigator.clipboard?.writeText(buildPublicShareUrl()).catch(() => {});
     setCopiedLink(true);
     window.setTimeout(() => setCopiedLink(false), 1800);
+  };
+
+  const handleManualRefresh = async () => {
+    if (manualRefreshing) return;
+    setManualRefreshing(true);
+    setJustRefreshed(false);
+    try {
+      // Check for PWA service worker updates silently when installed as an app
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.getRegistration().then((reg) => reg?.update()).catch(() => {});
+      }
+
+      const tasks: Promise<unknown>[] = [
+        api
+          .alerts()
+          .then((res) => {
+            if (Array.isArray(res.alerts)) setLiveAlerts(res.alerts);
+          })
+          .catch(() => {}),
+      ];
+
+      const lat = homeData?.location.lat ?? customCoords?.lat;
+      const lon = homeData?.location.lon ?? customCoords?.lon;
+      if (lat != null && lon != null) {
+        tasks.push(
+          api
+            .aqi(lat, lon)
+            .then(setAqiData)
+            .catch(() => {})
+        );
+      }
+
+      if (activeTab === 'home') {
+        const req = customCoords
+          ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover)
+          : api.home(selectedLoc, simulateFailover);
+        tasks.push(
+          req
+            .then((d) => {
+              setHomeData(d);
+              setLiveAlerts(d.alerts);
+              lastHomeFetchRef.current = Date.now();
+            })
+            .catch(() => {})
+        );
+      } else if (activeTab === 'precip') {
+        tasks.push(
+          api
+            .precip(precipTimeframe, precipType, simulateFailover)
+            .then(setPrecipData)
+            .catch(() => {})
+        );
+      } else if (activeTab === 'severe') {
+        tasks.push(
+          api
+            .severe(simulateFailover, severeDay)
+            .then(setSevereData)
+            .catch(() => {})
+        );
+      } else if (activeTab === 'drought') {
+        tasks.push(api.drought().then(setDroughtData).catch(() => {}));
+      } else if (activeTab === 'wildfire') {
+        tasks.push(api.wildfire().then(setWildfireData).catch(() => {}));
+      } else if (activeTab === 'about') {
+        tasks.push(api.about().then(setAboutData).catch(() => {}));
+      }
+
+      await Promise.all(tasks);
+      setJustRefreshed(true);
+      window.setTimeout(() => setJustRefreshed(false), 1800);
+    } finally {
+      setManualRefreshing(false);
+    }
   };
 
   // Native Desktop (Tauri v2) integration: sync hometown to Rust tray monitor & handle tray commands
@@ -550,18 +625,45 @@ export function App() {
               </div>
             </div>
 
-            <a
-              href="https://www.paypal.com/donate/?hosted_button_id=W68MUXQBX9PRC"
-              target="_blank"
-              rel="noreferrer"
-              title="Support Heeler Weather Network via PayPal (100% free & ad-free)"
-              className={`shrink-0 inline-flex items-center gap-1.5 ${
-                isPhone ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
-              } rounded-xl font-semibold border transition bg-[#f5ebd6] hover:bg-[#eddcb8] dark:bg-[#2a2419] dark:hover:bg-[#382f1f] text-[#8a5520] dark:text-[#e5a852] border-[#dfc99e] dark:border-[#52432a] shadow-sm`}
-            >
-              <Heart className="w-3.5 h-3.5 text-[#c97e35] dark:text-[#e5a852]" />
-              <span>Donate</span>
-            </a>
+            <div className="shrink-0 flex items-center gap-1.5">
+              {isMobileOrTablet && (
+                <button
+                  type="button"
+                  onClick={handleManualRefresh}
+                  disabled={manualRefreshing}
+                  aria-label="Refresh weather data"
+                  title="Refresh live weather data and alerts"
+                  className={`inline-flex items-center gap-1 ${
+                    isPhone ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+                  } rounded-xl font-semibold border transition cursor-pointer bg-[#efeae0] hover:bg-[#e5dfd2] dark:bg-[#22252b] dark:hover:bg-[#2c3038] text-[#2c6e91] dark:text-[#82b8d9] border-[#ddd6c8] dark:border-[#343944] shadow-sm disabled:opacity-60`}
+                >
+                  {justRefreshed ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-500" />
+                      <span className="text-emerald-600 dark:text-emerald-400">Updated</span>
+                    </>
+                  ) : (
+                    <>
+                      <RefreshCw className={`w-3.5 h-3.5 ${manualRefreshing ? 'animate-spin' : ''}`} />
+                      <span>{manualRefreshing ? 'Updating' : 'Refresh'}</span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              <a
+                href="https://www.paypal.com/donate/?hosted_button_id=W68MUXQBX9PRC"
+                target="_blank"
+                rel="noreferrer"
+                title="Support Heeler Weather Network via PayPal (100% free & ad-free)"
+                className={`shrink-0 inline-flex items-center gap-1.5 ${
+                  isPhone ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+                } rounded-xl font-semibold border transition bg-[#f5ebd6] hover:bg-[#eddcb8] dark:bg-[#2a2419] dark:hover:bg-[#382f1f] text-[#8a5520] dark:text-[#e5a852] border-[#dfc99e] dark:border-[#52432a] shadow-sm`}
+              >
+                <Heart className="w-3.5 h-3.5 text-[#c97e35] dark:text-[#e5a852]" />
+                <span>Donate</span>
+              </a>
+            </div>
           </div>
 
           {/* Right Controls: Theme Mode, Web-Only Device Mode, City Search, Share, Failover Test */}
