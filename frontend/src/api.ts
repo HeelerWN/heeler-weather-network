@@ -15,6 +15,7 @@ import type {
   StormReportsResponse,
   VerificationScorecard,
   WildfireResponse,
+  WpcEroResponse,
 } from './types';
 
 import { getApiBase, isTauriDesktop, LOCAL_DEV_SERVER, setDesktopApiBase } from './desktop';
@@ -112,8 +113,9 @@ export const api = {
     getJson<PrecipMapResponse>(
       `/api/precip?timeframe=${encodeURIComponent(timeframe)}&precip_type=${encodeURIComponent(precipType)}&simulate_ai_down=${simulateAiDown}`
     ),
-  severe: (simulateAiDown = false) =>
-    getJson<SevereMapResponse>(`/api/severe?simulate_ai_down=${simulateAiDown}`),
+  severe: (simulateAiDown = false, day = 1) =>
+    getJson<SevereMapResponse>(`/api/severe?simulate_ai_down=${simulateAiDown}&day=${day}`),
+  ero: (day = 1) => getJson<WpcEroResponse>(`/api/ero?day=${day}`),
   drought: () => getJson<DroughtResponse>('/api/drought'),
   wildfire: () => getJson<WildfireResponse>('/api/wildfire'),
   radarMeta: () => getJson<RadarMetaResponse>('/api/radar/meta'),

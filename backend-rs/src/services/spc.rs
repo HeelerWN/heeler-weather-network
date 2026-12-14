@@ -1,3 +1,5 @@
+use crate::config::{DOMAIN_MAX_LAT, DOMAIN_MAX_LON, DOMAIN_MIN_LAT, DOMAIN_MIN_LON};
+use crate::models::{MesoscaleDiscussion, WpcEroResponse};
 use crate::services::rate_limit;
 use anyhow::Result;
 use reqwest::Client;
@@ -23,29 +25,354 @@ pub struct SpcPointRisk {
     pub hail_sig: bool,
 }
 
-pub async fn fetch_spc_day1(client: &Client, user_agent: &str) -> Result<SpcBundle> {
+/// Fetches official NOAA SPC Day 1, Day 2, or Day 3 Convective Outlook GeoJSON layers.
+pub async fn fetch_spc_outlook_day(
+    client: &Client,
+    user_agent: &str,
+    day: u8,
+) -> Result<SpcBundle> {
     rate_limit::check_or_err("spc")?;
-    let urls = [
-        "https://www.spc.noaa.gov/products/outlook/day1otlk_cat.nolyr.geojson",
-        "https://www.spc.noaa.gov/products/outlook/day1otlk_torn.nolyr.geojson",
-        "https://www.spc.noaa.gov/products/outlook/day1otlk_wind.nolyr.geojson",
-        "https://www.spc.noaa.gov/products/outlook/day1otlk_hail.nolyr.geojson",
-    ];
-
     let empty = || json!({"type": "FeatureCollection", "features": []});
 
-    let (r_cat, r_torn, r_wind, r_hail) = tokio::join!(
-        fetch_json_or_empty(client, user_agent, urls[0]),
-        fetch_json_or_empty(client, user_agent, urls[1]),
-        fetch_json_or_empty(client, user_agent, urls[2]),
-        fetch_json_or_empty(client, user_agent, urls[3]),
-    );
+    match day {
+        2 => {
+            let (r_cat, r_torn, r_wind, r_hail) = tokio::join!(
+                fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day2otlk_cat.nolyr.geojson"),
+                fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day2otlk_torn.nolyr.geojson"),
+                fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day2otlk_wind.nolyr.geojson"),
+                fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day2otlk_hail.nolyr.geojson"),
+            );
+            Ok(SpcBundle {
+                cat: r_cat.unwrap_or_else(|_| empty()),
+                torn: r_torn.unwrap_or_else(|_| empty()),
+                wind: r_wind.unwrap_or_else(|_| empty()),
+                hail: r_hail.unwrap_or_else(|_| empty()),
+            })
+        }
+        3 => {
+            // Day 3 provides categorical + combined severe probabilistic outlook
+            let (r_cat, r_prob) = tokio::join!(
+                fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day3otlk_cat.nolyr.geojson"),
+                fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day3otlk_prob.nolyr.geojson"),
+            );
+            let prob = r_prob.unwrap_or_else(|_| empty());
+            Ok(SpcBundle {
+                cat: r_cat.unwrap_or_else(|_| empty()),
+                torn: empty(),
+                wind: prob,
+                hail: empty(),
+            })
+        }
+        _ => {
+            let (r_cat, r_torn, r_wind, r_hail) = tokio::join!(
+                fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day1otlk_cat.nolyr.geojson"),
+                fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day1otlk_torn.nolyr.geojson"),
+                fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day1otlk_wind.nolyr.geojson"),
+                fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day1otlk_hail.nolyr.geojson"),
+            );
+            Ok(SpcBundle {
+                cat: r_cat.unwrap_or_else(|_| empty()),
+                torn: r_torn.unwrap_or_else(|_| empty()),
+                wind: r_wind.unwrap_or_else(|_| empty()),
+                hail: r_hail.unwrap_or_else(|_| empty()),
+            })
+        }
+    }
+}
 
-    Ok(SpcBundle {
-        cat: r_cat.unwrap_or_else(|_| empty()),
-        torn: r_torn.unwrap_or_else(|_| empty()),
-        wind: r_wind.unwrap_or_else(|_| empty()),
-        hail: r_hail.unwrap_or_else(|_| empty()),
+fn parse_spc_latlon_polygon(text: &str) -> Option<(Value, bool)> {
+    let idx = text.find("LAT...LON")?;
+    let tail = &text[idx + 9..];
+    let mut ring: Vec<[f64; 2]> = Vec::new();
+    let mut intersects = false;
+
+    for line in tail.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !ring.is_empty() {
+                break;
+            }
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.is_empty() || !tokens.iter().all(|t| t.len() == 8 && t.bytes().all(|b| b.is_ascii_digit())) {
+            if !ring.is_empty() {
+                break;
+            }
+            continue;
+        }
+        for tok in tokens {
+            let lat_i: f64 = tok[0..4].parse().ok()?;
+            let lon_i: f64 = tok[4..8].parse().ok()?;
+            let lat = lat_i / 100.0;
+            let mut lon_w = lon_i / 100.0;
+            if lon_w < 60.0 {
+                lon_w += 100.0;
+            }
+            let lon = -lon_w;
+            if (DOMAIN_MIN_LAT - 0.8..=DOMAIN_MAX_LAT + 0.8).contains(&lat)
+                && (DOMAIN_MIN_LON - 0.8..=DOMAIN_MAX_LON + 0.8).contains(&lon)
+            {
+                intersects = true;
+            }
+            ring.push([lon, lat]);
+        }
+    }
+
+    if ring.len() < 3 {
+        return None;
+    }
+    if ring.first() != ring.last() {
+        if let Some(first) = ring.first().copied() {
+            ring.push(first);
+        }
+    }
+    let coords: Vec<Value> = ring.into_iter().map(|[x, y]| json!([x, y])).collect();
+    let geom = json!({
+        "type": "Polygon",
+        "coordinates": [coords],
+    });
+    // Also check polygon bbox intersection for large MDs whose vertices sit outside AR while covering AR
+    if !intersects {
+        intersects = geojson_geom_intersects_domain(&geom);
+    }
+    Some((geom, intersects))
+}
+
+fn geojson_geom_intersects_domain(geom: &Value) -> bool {
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    fn walk(v: &Value, min_lat: &mut f64, max_lat: &mut f64, min_lon: &mut f64, max_lon: &mut f64) {
+        if let Some(arr) = v.as_array() {
+            if arr.len() >= 2 && arr[0].is_f64() && arr[1].is_f64() {
+                let lon = arr[0].as_f64().unwrap_or(0.0);
+                let lat = arr[1].as_f64().unwrap_or(0.0);
+                if lat < *min_lat { *min_lat = lat; }
+                if lat > *max_lat { *max_lat = lat; }
+                if lon < *min_lon { *min_lon = lon; }
+                if lon > *max_lon { *max_lon = lon; }
+            } else {
+                for item in arr {
+                    walk(item, min_lat, max_lat, min_lon, max_lon);
+                }
+            }
+        }
+    }
+    if let Some(c) = geom.get("coordinates") {
+        walk(c, &mut min_lat, &mut max_lat, &mut min_lon, &mut max_lon);
+    }
+    if !min_lat.is_finite() {
+        return false;
+    }
+    max_lat >= DOMAIN_MIN_LAT && min_lat <= DOMAIN_MAX_LAT && max_lon >= DOMAIN_MIN_LON && min_lon <= DOMAIN_MAX_LON
+}
+
+fn extract_xml_tag(block: &str, tag: &str) -> String {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let Some(s) = block.find(&open) else {
+        return String::new();
+    };
+    let rest = &block[s + open.len()..];
+    let Some(e) = rest.find(&close) else {
+        return String::new();
+    };
+    rest[..e].trim().to_string()
+}
+
+fn extract_md_section(text: &str, label: &str) -> String {
+    let Some(idx) = text.find(label) else {
+        return String::new();
+    };
+    let rest = &text[idx + label.len()..];
+    let mut lines = Vec::new();
+    for line in rest.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            if !lines.is_empty() {
+                break;
+            }
+            continue;
+        }
+        lines.push(t);
+    }
+    lines.join(" ")
+}
+
+/// Parses active NOAA SPC Mesoscale Discussions RSS (`spcmdrss.xml`) and returns any MD
+/// intersecting Arkansas + the 50-mile border buffer.
+pub fn parse_spc_md_rss(xml: &str) -> Vec<MesoscaleDiscussion> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(s) = rest.find("<item>") {
+        let after = &rest[s + 6..];
+        let Some(e) = after.find("</item>") else {
+            break;
+        };
+        let item = &after[..e];
+        rest = &after[e + 7..];
+
+        let title = extract_xml_tag(item, "title");
+        if title.to_lowercase().contains("no mds") {
+            continue;
+        }
+        let link = extract_xml_tag(item, "link");
+        let desc = extract_xml_tag(item, "description");
+        let pre = if let Some(ps) = desc.find("<pre>") {
+            let after_p = &desc[ps + 5..];
+            if let Some(pe) = after_p.find("</pre>") {
+                &after_p[..pe]
+            } else {
+                after_p
+            }
+        } else {
+            desc.as_str()
+        };
+
+        let areas = extract_md_section(pre, "Areas affected...");
+        let concerning = extract_md_section(pre, "Concerning...");
+        let summary = extract_md_section(pre, "SUMMARY...");
+        let watch_prob = {
+            let raw = extract_md_section(pre, "Probability of Watch Issuance...");
+            if raw.is_empty() { None } else { Some(raw) }
+        };
+        let valid_window = pre
+            .lines()
+            .find(|l| l.trim().starts_with("Valid "))
+            .map(|l| l.trim().to_string());
+
+        let (geometry, poly_hits) = match parse_spc_latlon_polygon(pre) {
+            Some((g, hit)) => (Some(g), hit),
+            None => (None, false),
+        };
+        let areas_lc = areas.to_lowercase();
+        let text_hits = areas_lc.contains("arkansas")
+            || areas_lc.contains("ozark")
+            || areas_lc.contains("arklatex")
+            || areas_lc.contains("mid-south");
+
+        if !(poly_hits || text_hits) {
+            continue;
+        }
+
+        let id = title
+            .to_lowercase()
+            .replace(' ', "-");
+        out.push(MesoscaleDiscussion {
+            id,
+            title: if title.is_empty() { "SPC Mesoscale Discussion".into() } else { title },
+            areas_affected: if areas.is_empty() { "Arkansas Region".into() } else { areas },
+            concerning: if concerning.is_empty() { "Severe / Mesoscale Potential".into() } else { concerning },
+            watch_probability: watch_prob,
+            summary: if summary.is_empty() {
+                "Active Storm Prediction Center Mesoscale Discussion affecting the Arkansas region.".into()
+            } else {
+                summary
+            },
+            valid_window,
+            link: if link.is_empty() {
+                "https://www.spc.noaa.gov/products/md/".into()
+            } else {
+                link
+            },
+            geometry,
+        });
+    }
+    out
+}
+
+pub async fn fetch_spc_mesoscale_discussions(
+    client: &Client,
+    user_agent: &str,
+) -> Result<Vec<MesoscaleDiscussion>> {
+    rate_limit::check_or_err("spc")?;
+    let raw_resp = client
+        .get("https://www.spc.noaa.gov/products/spcmdrss.xml")
+        .header("User-Agent", user_agent)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await?;
+    let xml = rate_limit::check_response("spc", raw_resp, 300, 3600)?
+        .error_for_status()?
+        .text()
+        .await?;
+    Ok(parse_spc_md_rss(&xml))
+}
+
+/// Fetches official NOAA WPC Day 1–3 Excessive Rainfall Outlook (Flash Flood Risk) GeoJSON,
+/// filtered to polygons intersecting Arkansas + 50-mile buffer.
+pub async fn fetch_wpc_ero(
+    client: &Client,
+    user_agent: &str,
+    day: u8,
+) -> Result<WpcEroResponse> {
+    rate_limit::check_or_err("wpc_ero")?;
+    let clamped_day = day.clamp(1, 3);
+    let layer_id = clamped_day - 1;
+    let url = format!(
+        "https://mapservices.weather.noaa.gov/vector/rest/services/hazards/wpc_precip_hazards/MapServer/{}/query?where=1%3D1&outFields=outlook,valid_time,dn&f=geojson",
+        layer_id
+    );
+    let raw_resp = client
+        .get(&url)
+        .header("User-Agent", user_agent)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await?;
+    let raw: Value = rate_limit::check_response("wpc_ero", raw_resp, 300, 3600)?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let mut filtered = Vec::new();
+    let mut max_dn = 0u64;
+    let mut valid_time: Option<String> = None;
+
+    if let Some(feats) = raw.get("features").and_then(|v| v.as_array()) {
+        for f in feats {
+            let geom_ok = f
+                .get("geometry")
+                .map(geojson_geom_intersects_domain)
+                .unwrap_or(false);
+            if !geom_ok {
+                continue;
+            }
+            if let Some(props) = f.get("properties") {
+                if let Some(dn) = props.get("dn").and_then(|v| v.as_u64()) {
+                    if dn > max_dn {
+                        max_dn = dn;
+                    }
+                }
+                if valid_time.is_none() {
+                    valid_time = props
+                        .get("valid_time")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                }
+            }
+            filtered.push(f.clone());
+        }
+    }
+
+    let max_category = match max_dn {
+        4 => "HIGH",
+        3 => "MDT",
+        2 => "SLGT",
+        1 => "MRGL",
+        _ => "NONE",
+    }
+    .to_string();
+
+    Ok(WpcEroResponse {
+        day: clamped_day,
+        max_category,
+        valid_time,
+        geojson: json!({
+            "type": "FeatureCollection",
+            "features": filtered,
+        }),
     })
 }
 
@@ -232,5 +559,32 @@ mod tests {
         });
         assert!(point_in_geojson_geometry(35.08, -91.90, &poly));
         assert!(!point_in_geojson_geometry(40.0, -91.90, &poly));
+    }
+
+    #[test]
+    fn parses_arkansas_spc_mesoscale_discussion_polygon() {
+        let sample = r#"
+        <rss><channel><item>
+          <title>SPC MD 0412</title>
+          <link>https://www.spc.noaa.gov/products/md/md0412.html</link>
+          <description><![CDATA[<pre>
+Areas affected...Central and Eastern Arkansas
+
+Concerning...Tornado Watch likely
+
+Valid 142150Z - 142345Z
+
+Probability of Watch Issuance...80 percent
+
+SUMMARY...Supercells developing across central Arkansas pose a tornado risk.
+
+LAT...LON   34509300 35509300 35509100 34509100 34509300
+</pre>]]></description>
+        </item></channel></rss>"#;
+        let mds = parse_spc_md_rss(sample);
+        assert_eq!(mds.len(), 1);
+        assert_eq!(mds[0].title, "SPC MD 0412");
+        assert_eq!(mds[0].watch_probability.as_deref(), Some("80 percent"));
+        assert!(mds[0].geometry.is_some());
     }
 }

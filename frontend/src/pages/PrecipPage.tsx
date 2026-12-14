@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import L from 'leaflet';
-import { CloudRain, ExternalLink, Sparkles, Waves } from 'lucide-react';
+import { AlertTriangle, CloudRain, Droplets, ExternalLink, Snowflake, Sparkles, Waves } from 'lucide-react';
 import { api } from '../api';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
 import type {
@@ -10,7 +10,28 @@ import type {
   RiverGauge,
   RiversResponse,
   ViewMode,
+  WpcEroResponse,
 } from '../types';
+
+function eroCategoryStyle(dnOrCat: number | string): {
+  code: string;
+  label: string;
+  stroke: string;
+  fill: string;
+  fillOpacity: number;
+} {
+  const k = typeof dnOrCat === 'number' ? dnOrCat : dnOrCat.toUpperCase();
+  if (k === 4 || k === 'HIGH') {
+    return { code: 'HIGH', label: 'High (70%+ Flash Flood)', stroke: '#d946ef', fill: '#e879f9', fillOpacity: 0.34 };
+  }
+  if (k === 3 || k === 'MDT') {
+    return { code: 'MDT', label: 'Moderate (40%+ Flash Flood)', stroke: '#ef4444', fill: '#f06449', fillOpacity: 0.3 };
+  }
+  if (k === 2 || k === 'SLGT') {
+    return { code: 'SLGT', label: 'Slight (15%+ Flash Flood)', stroke: '#ca8a04', fill: '#f7e652', fillOpacity: 0.25 };
+  }
+  return { code: 'MRGL', label: 'Marginal (5%+ Flash Flood)', stroke: '#16a34a', fill: '#79c979', fillOpacity: 0.22 };
+}
 
 function riverCategoryMeta(cat?: string | null): { label: string; color: string; elevated: boolean } {
   switch (cat) {
@@ -233,6 +254,51 @@ export function PrecipPage({
   const [worstHover, setWorstHover] = useState<CursorReadout | null>(null);
   const [rivers, setRivers] = useState<RiversResponse | null>(null);
   const [showRivers, setShowRivers] = useState<boolean>(true);
+  const [ero, setEro] = useState<WpcEroResponse | null>(null);
+  const [showEro, setShowEro] = useState<boolean>(true);
+
+  const eroDay = timeframe === '1d' ? 1 : timeframe === '3d' ? 2 : 3;
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .ero(eroDay)
+      .then((res) => {
+        if (!cancelled) setEro(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [eroDay]);
+
+  const iceStormImpact = useMemo(() => {
+    if (!data) return null;
+    if (precipType === 'ice') {
+      const peakWorst = data.max_worst_case_in;
+      const peakLikely = data.max_most_likely_in;
+      if (peakWorst >= 0.25 || peakLikely >= 0.25) {
+        return { peakLikely, peakWorst };
+      }
+      return null;
+    }
+    if (precipType === 'all') {
+      let peakLikely = 0;
+      let peakWorst = 0;
+      for (const p of data.points) {
+        if (!p.in_arkansas) continue;
+        const dt = p.dominant_type.toLowerCase();
+        if (dt.includes('ice') || dt.includes('freezing')) {
+          peakLikely = Math.max(peakLikely, p.most_likely_max_in);
+          peakWorst = Math.max(peakWorst, p.worst_case_max_in);
+        }
+      }
+      if (peakWorst >= 0.25 || peakLikely >= 0.25) {
+        return { peakLikely, peakWorst };
+      }
+    }
+    return null;
+  }, [data, precipType]);
 
   useEffect(() => {
     let cancelled = false;
@@ -333,6 +399,33 @@ export function PrecipPage({
     hitRect.on('mouseout', () => setHover(null));
     hitRect.addTo(grp);
 
+    // Optional NOAA WPC Excessive Rainfall Outlook (Flash Flood Risk) polygon overlay
+    if (showEro && ero?.geojson?.features?.length) {
+      L.geoJSON(ero.geojson, {
+        pane: 'alertPane',
+        style: (feature: any) => {
+          const dn = Number(feature?.properties?.dn ?? 1);
+          const s = eroCategoryStyle(dn);
+          return {
+            color: s.stroke,
+            weight: 2.2,
+            dashArray: dn === 1 ? '5 4' : undefined,
+            fillColor: s.fill,
+            fillOpacity: s.fillOpacity,
+          };
+        },
+        onEachFeature: (feature: any, layer: L.Layer) => {
+          const dn = Number(feature?.properties?.dn ?? 1);
+          const s = eroCategoryStyle(dn);
+          const vt = feature?.properties?.valid_time ? ` · Valid ${feature.properties.valid_time}` : '';
+          layer.bindTooltip(
+            `<div class="space-y-0.5"><div class="font-bold" style="color:${s.stroke}">NOAA WPC Day ${ero.day} Flash Flood Risk</div><div class="text-[11px] text-slate-200">${s.label}${vt}</div></div>`,
+            { className: 'heeler-tooltip', sticky: true }
+          );
+        },
+      }).addTo(grp);
+    }
+
     // Optional live NOAA NWPS River & Flood Gauges overlay
     if (showRivers && rivers?.gauges?.length) {
       for (const g of rivers.gauges) {
@@ -376,20 +469,6 @@ export function PrecipPage({
         <div className="text-[10px] text-slate-300">
           Near {hover.nearestCity}: <strong className="font-mono text-[#e5a852]">{hover.nearestRange}</strong> ·{' '}
           {hover.dominantType}
-          <button
-            type="button"
-            aria-pressed={showRivers}
-            onClick={() => setShowRivers((v) => !v)}
-            title="Toggle live NOAA NWPS Arkansas River & Flood Gauges on maps"
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
-              showRivers
-                ? 'bg-sky-600/15 text-sky-700 dark:text-sky-300 border-sky-500/40'
-                : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
-            }`}
-          >
-            <Waves className="w-3.5 h-3.5" />
-            River Gauges{rivers ? ` (${rivers.gauges.length})` : ''}
-          </button>
         </div>
       </div>
     ) : (
@@ -472,6 +551,20 @@ export function PrecipPage({
           </div>
           <button
             type="button"
+            aria-pressed={showEro}
+            onClick={() => setShowEro((v) => !v)}
+            title="Toggle official NOAA WPC Excessive Rainfall Outlook (Flash Flood Risk)"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+              showEro
+                ? 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40'
+                : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
+            }`}
+          >
+            <Droplets className="w-3.5 h-3.5" />
+            Flash Flood ERO{ero ? ` (${ero.max_category})` : ''}
+          </button>
+          <button
+            type="button"
             aria-pressed={showRivers}
             onClick={() => setShowRivers((v) => !v)}
             title="Toggle live NOAA NWPS Arkansas River & Flood Gauges on maps"
@@ -486,6 +579,58 @@ export function PrecipPage({
           </button>
         </div>
       </div>
+
+      {/* >= 0.25" Ice Storm Power-Outage Threshold Callout (NSSL/NWS Criteria) */}
+      {iceStormImpact && (
+        <div className="rounded-xl border-2 border-pink-500/60 bg-pink-500/10 dark:bg-pink-950/40 px-4 py-3 flex items-start gap-3">
+          <Snowflake className="w-5 h-5 text-pink-500 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-bold text-sm text-pink-800 dark:text-pink-200">
+              Ice Storm Impact Threshold Reached (≥ 0.25&quot; Freezing Rain) — Tree Limb &amp; Power-Outage Risk
+            </p>
+            <p className="text-xs text-pink-900/90 dark:text-pink-100/85 leading-relaxed">
+              Projected freezing rain reaches up to <strong>{iceStormImpact.peakLikely.toFixed(2)}&quot;</strong> most likely
+              (<strong>{iceStormImpact.peakWorst.toFixed(2)}&quot;</strong> worst-case). Per NWS/NSSL guidance, a quarter inch
+              of glaze ice adds hundreds of pounds to tree branches and power lines — expect downed limbs, power outages, and
+              treacherous bridges and roads.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Official NOAA WPC Excessive Rainfall Outlook (Flash Flood Risk) Callout */}
+      {showEro && ero && ero.max_category !== 'NONE' && (
+        <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 dark:bg-emerald-950/30 px-4 py-3 flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                NOAA WPC Day {ero.day} Excessive Rainfall Outlook (Flash Flood Risk):{' '}
+                <span style={{ color: eroCategoryStyle(ero.max_category).stroke }}>
+                  {eroCategoryStyle(ero.max_category).label}
+                </span>
+              </p>
+              <p className="text-xs text-slate-700 dark:text-slate-300">
+                Turn Around, Don&apos;t Drown — never drive across water-covered roadways.
+                {ero.valid_time ? ` Valid: ${ero.valid_time}.` : ''}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono">
+            {[
+              { code: 'MRGL', c: '#79c979' },
+              { code: 'SLGT', c: '#f7e652' },
+              { code: 'MDT', c: '#f06449' },
+              { code: 'HIGH', c: '#e879f9' },
+            ].map((item) => (
+              <span key={item.code} className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-200">
+                <span className="w-2.5 h-2.5 rounded-sm border border-black/25" style={{ background: item.c }} />
+                {item.code}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* AI Precipitation Discussion */}
       {data && (
@@ -516,7 +661,7 @@ export function PrecipPage({
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
                 bottomLeftOverlay={renderHoverHud(likelyHover, 'Most Likely')}
-                deps={[data, likelySurfaceUrl, rivers, showRivers]}
+                deps={[data, likelySurfaceUrl, rivers, showRivers, ero, showEro]}
                 renderOverlays={(map, grp) =>
                   renderSurfaceAndHover(likelySurfaceUrl, 'likely', setLikelyHover, map, grp)
                 }
@@ -535,7 +680,7 @@ export function PrecipPage({
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
                 bottomLeftOverlay={renderHoverHud(worstHover, 'Worst-Case')}
-                deps={[data, worstSurfaceUrl, rivers, showRivers]}
+                deps={[data, worstSurfaceUrl, rivers, showRivers, ero, showEro]}
                 renderOverlays={(map, grp) =>
                   renderSurfaceAndHover(worstSurfaceUrl, 'worst', setWorstHover, map, grp)
                 }

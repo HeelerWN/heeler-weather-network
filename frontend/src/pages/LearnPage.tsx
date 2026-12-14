@@ -131,6 +131,14 @@ const EDUCATION_GROUPS: { heading: string; subtitle: string; items: ResourceLink
         cost: '100% Free',
       },
       {
+        title: 'NOAA WPC Excessive Rainfall Outlooks (Flash Flood Risk)',
+        org: 'NOAA Weather Prediction Center',
+        url: 'https://www.wpc.ncep.noaa.gov/qpf/excessive_rainfall_outlook_ero.php',
+        summary:
+          'Official Day 1–3 probabilistic flash flood risk categories (Marginal, Slight, Moderate, High) showing where rainfall could exceed flash flood guidance.',
+        cost: '100% Free',
+      },
+      {
         title: 'NWS Weather Safety & Ready.gov Severe Weather',
         org: 'National Weather Service / FEMA',
         url: 'https://www.weather.gov/safety/',

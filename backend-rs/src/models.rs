@@ -217,11 +217,54 @@ pub struct SeverePoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MesoscaleDiscussion {
+    pub id: String,
+    pub title: String,
+    pub areas_affected: String,
+    pub concerning: String,
+    pub watch_probability: Option<String>,
+    pub summary: String,
+    pub valid_window: Option<String>,
+    pub link: String,
+    #[serde(default)]
+    pub geometry: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StormEnvironment {
+    pub peak_cape_jkg: i32,
+    pub cape_label: String,
+    pub peak_gust_mph: i32,
+    pub freezing_level_ft: Option<i32>,
+    pub significant_severe: bool,
+    pub significant_hazards: Vec<String>,
+    pub environment_note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SevereMapResponse {
     pub meta: FailoverMeta,
     pub ai_discussion: String,
     pub points: Vec<SeverePoint>,
     pub spc_overlays: Value,
+    #[serde(default = "default_outlook_day")]
+    pub outlook_day: u8,
+    #[serde(default)]
+    pub mesoscale_discussions: Vec<MesoscaleDiscussion>,
+    #[serde(default)]
+    pub storm_environment: Option<StormEnvironment>,
+}
+
+fn default_outlook_day() -> u8 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WpcEroResponse {
+    pub day: u8,
+    pub max_category: String,
+    pub valid_time: Option<String>,
+    pub geojson: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

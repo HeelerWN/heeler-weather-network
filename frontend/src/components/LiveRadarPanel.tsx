@@ -707,6 +707,18 @@ function RadarPaneView({
         scrollWheelZoom={expandedMode}
         compact={expandedMode}
         showCursorRange={true}
+        radarBeamContext={
+          !isMosaic && (activeSweep || activeSiteObj)
+            ? {
+                siteId: cfg.site,
+                siteLat: activeSweep?.site_lat ?? activeSiteObj!.lat,
+                siteLon: activeSweep?.site_lon ?? activeSiteObj!.lon,
+                elevationDeg:
+                  activeSweep?.tilt_deg ??
+                  (cfg.tilt === 1 ? 0.5 : cfg.tilt === 2 ? 0.9 : cfg.tilt === 3 ? 1.5 : cfg.tilt === 4 ? 2.4 : 3.4),
+              }
+            : null
+        }
         onSelectPoint={onSelectPoint}
         selectedPoint={{
           lat: location.lat,

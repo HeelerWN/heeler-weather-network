@@ -40,6 +40,28 @@ export interface MapSyncState {
   seq: number;
 }
 
+export interface RadarBeamContext {
+  siteId: string;
+  siteLat: number;
+  siteLon: number;
+  elevationDeg: number;
+}
+
+function computeRadarBeamHeightFt(
+  siteLat: number,
+  siteLon: number,
+  targetLat: number,
+  targetLon: number,
+  elevationDeg: number
+): number {
+  const { miles } = haversineMilesAndBearing(siteLat, siteLon, targetLat, targetLon);
+  const rKm = miles * 1.609344;
+  const theta = (elevationDeg * Math.PI) / 180;
+  // Standard NOAA WSR-88D 4/3-Earth effective radius refraction equation (R_eff = 4/3 * 6371 km)
+  const heightKm = rKm * Math.sin(theta) + (rKm * rKm) / (2 * (4 / 3) * 6371.0);
+  return Math.max(0, Math.round((heightKm * 3280.84) / 100) * 100);
+}
+
 interface Props {
   title: string;
   subtitle?: string;
@@ -61,6 +83,7 @@ interface Props {
   scrollWheelZoom?: boolean;
   compact?: boolean;
   showCursorRange?: boolean;
+  radarBeamContext?: RadarBeamContext | null;
 }
 
 const AR_CENTER: [number, number] = [34.80, -92.18];
@@ -118,6 +141,7 @@ export function ArkansasBaseMap({
   scrollWheelZoom = false,
   compact = false,
   showCursorRange = false,
+  radarBeamContext = null,
 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -130,14 +154,21 @@ export function ArkansasBaseMap({
   const mapIdRef = useRef(mapId);
   const selectedPointRef = useRef(selectedPoint);
   const showCursorRangeRef = useRef(showCursorRange);
+  const radarBeamRef = useRef(radarBeamContext);
   const applyingSyncRef = useRef(false);
-  const [cursorReadout, setCursorReadout] = useState<string | null>(null);
+  const [cursorReadout, setCursorReadout] = useState<{
+    text: string;
+    beamFt: number | null;
+    siteId?: string;
+    elevDeg?: number;
+  } | null>(null);
 
   onSelectRef.current = onSelectPoint;
   onViewChangeRef.current = onViewChange;
   mapIdRef.current = mapId;
   selectedPointRef.current = selectedPoint;
   showCursorRangeRef.current = showCursorRange;
+  radarBeamRef.current = radarBeamContext;
 
   // Initialize Leaflet map once + attach ResizeObserver for Single/Dual and Desktop/Tablet/Phone resizes
   useEffect(() => {
@@ -191,20 +222,29 @@ export function ArkansasBaseMap({
     map.on('mousemove', (e: L.LeafletMouseEvent) => {
       if (!showCursorRangeRef.current) return;
       const pt = selectedPointRef.current;
+      const beam = radarBeamRef.current;
       const { lat, lng } = e.latlng;
+      let text: string;
       if (pt) {
         const { miles, dir } = haversineMilesAndBearing(pt.lat, pt.lon, lat, lng);
         const townName = (pt.label || 'Pin').split(',')[0];
         if (miles < 0.8) {
-          setCursorReadout(`Over ${townName} · ${lat.toFixed(2)}°N, ${Math.abs(lng).toFixed(2)}°W`);
+          text = `Over ${townName} · ${lat.toFixed(2)}°N, ${Math.abs(lng).toFixed(2)}°W`;
         } else {
-          setCursorReadout(
-            `${miles.toFixed(1)} mi ${dir} of ${townName} · ${lat.toFixed(2)}°N, ${Math.abs(lng).toFixed(2)}°W`
-          );
+          text = `${miles.toFixed(1)} mi ${dir} of ${townName} · ${lat.toFixed(2)}°N, ${Math.abs(lng).toFixed(2)}°W`;
         }
       } else {
-        setCursorReadout(`${lat.toFixed(2)}°N, ${Math.abs(lng).toFixed(2)}°W`);
+        text = `${lat.toFixed(2)}°N, ${Math.abs(lng).toFixed(2)}°W`;
       }
+      const beamFt = beam
+        ? computeRadarBeamHeightFt(beam.siteLat, beam.siteLon, lat, lng, beam.elevationDeg)
+        : null;
+      setCursorReadout({
+        text,
+        beamFt,
+        siteId: beam?.siteId,
+        elevDeg: beam?.elevationDeg,
+      });
     });
 
     map.on('mouseout', () => {
@@ -446,8 +486,20 @@ export function ArkansasBaseMap({
           </div>
         )}
         {showCursorRange && cursorReadout && (
-          <div className="pointer-events-none absolute bottom-7 right-2 z-[400] px-2 py-0.5 rounded-md bg-slate-950/88 backdrop-blur border border-slate-700/80 text-[10.5px] font-mono text-slate-200 shadow tabular-nums">
-            {cursorReadout}
+          <div className="pointer-events-none absolute bottom-7 right-2 z-[400] px-2 py-0.5 rounded-md bg-slate-950/90 backdrop-blur border border-slate-700/80 text-[10.5px] font-mono text-slate-200 shadow tabular-nums flex flex-wrap items-center gap-x-2">
+            <span>{cursorReadout.text}</span>
+            {cursorReadout.beamFt != null && (
+              <span
+                className={
+                  cursorReadout.beamFt >= 10000
+                    ? 'text-amber-300 font-semibold'
+                    : 'text-cyan-300 font-semibold'
+                }
+              >
+                · Beam ~{cursorReadout.beamFt.toLocaleString()} ft AGL
+                {cursorReadout.beamFt >= 10000 ? ' (High)' : ''}
+              </span>
+            )}
           </div>
         )}
       </div>

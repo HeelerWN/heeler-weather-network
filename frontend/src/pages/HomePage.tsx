@@ -11,6 +11,7 @@ import {
   CloudRain,
   CloudSnow,
   Droplets,
+  HelpCircle,
   History,
   ShieldAlert,
   Sun,
@@ -93,6 +94,43 @@ function atmosphericWash(icon: string, dark: boolean): string {
   }
 }
 
+function dewpointComfort(dewF: number): { label: string; cls: string } {
+  if (dewF >= 75) {
+    return {
+      label: 'Tropical · Extreme Fuel',
+      cls: 'text-[#b84339] dark:text-[#f08b81]',
+    };
+  }
+  if (dewF >= 70) {
+    return {
+      label: 'Oppressive · High Storm Fuel',
+      cls: 'text-[#b36b24] dark:text-[#e5a852]',
+    };
+  }
+  if (dewF >= 65) {
+    return {
+      label: 'Humid · Storm Fuel',
+      cls: 'text-[#9e6424] dark:text-[#e2b472]',
+    };
+  }
+  if (dewF >= 60) {
+    return {
+      label: 'Sticky',
+      cls: 'text-[#787166] dark:text-[#b4afa5]',
+    };
+  }
+  if (dewF >= 55) {
+    return {
+      label: 'Comfortable',
+      cls: 'text-[#2c6e91] dark:text-[#82b8d9]',
+    };
+  }
+  return {
+    label: 'Crisp & Dry',
+    cls: 'text-[#3c7a57] dark:text-[#78c096]',
+  };
+}
+
 function intensityLabel(level: number): { text: string; cls: string } {
   switch (level) {
     case 3:
@@ -144,6 +182,7 @@ export function HomePage({
   const [showModelBlend, setShowModelBlend] = useState(false);
   const [showMoreHistory, setShowMoreHistory] = useState(false);
   const [showAllHours, setShowAllHours] = useState(false);
+  const [showPopTip, setShowPopTip] = useState(false);
   const [nowDate, setNowDate] = useState(() => new Date());
 
   useEffect(() => {
@@ -326,16 +365,33 @@ export function HomePage({
                 isPhone ? 'grid-cols-2 gap-4' : 'grid-cols-2 sm:grid-cols-4 gap-4'
               }`}
             >
-              <div>
-                <p className="text-[11px] uppercase tracking-wider text-[#787166] dark:text-[#8f8a82] font-medium">
-                  Precipitation
-                </p>
+              <div className="relative">
+                <div className="flex items-center gap-1">
+                  <p className="text-[11px] uppercase tracking-wider text-[#787166] dark:text-[#8f8a82] font-medium">
+                    Precipitation
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setShowPopTip((v) => !v)}
+                    aria-label="What does precipitation percentage mean?"
+                    title="What does precipitation percentage (PoP) mean?"
+                    className="text-[#787166] dark:text-[#8f8a82] hover:text-[#2c6e91] dark:hover:text-[#82b8d9] transition cursor-pointer"
+                  >
+                    <HelpCircle className="w-3.5 h-3.5" />
+                  </button>
+                </div>
                 <p className="text-lg font-semibold text-[#2c6e91] dark:text-[#82b8d9] mt-0.5">
                   {today.precip_chance_pct}%
                 </p>
                 <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
                   {today.precip_type !== 'None' ? today.precip_type : 'Mostly Dry'}
                 </p>
+                {showPopTip && (
+                  <div className="mt-2 p-2.5 rounded-xl border border-[#e2dcd0] dark:border-[#393d46] bg-[#faf7f2] dark:bg-[#17191d] text-[11px] leading-relaxed text-[#4f4a42] dark:text-[#c7c2b8] shadow-sm">
+                    <strong className="text-[#1f1d1a] dark:text-[#f2efe8]">PoP = Confidence × Coverage:</strong>{' '}
+                    Your exact-spot chance of seeing ≥ 0.01&quot; of measurable rain or snow (per NWS). E.g., 80% confidence × 50% area coverage = 40% chance.
+                  </div>
+                )}
               </div>
 
               <div>
@@ -352,13 +408,16 @@ export function HomePage({
 
               <div>
                 <p className="text-[11px] uppercase tracking-wider text-[#787166] dark:text-[#8f8a82] font-medium">
-                  Humidity
+                  Dew Point · RH
                 </p>
                 <p className="text-lg font-semibold text-[#1f1d1a] dark:text-[#f2efe8] mt-0.5">
-                  {today.humidity_min_pct}–{today.humidity_max_pct}%
+                  {Math.round(current.dewpoint_f)}°{' '}
+                  <span className="text-xs font-medium text-[#787166] dark:text-[#98938a]">
+                    · {current.humidity_pct}% RH
+                  </span>
                 </p>
-                <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
-                  Now {current.humidity_pct}% · Dew {Math.round(current.dewpoint_f)}°
+                <p className={`text-xs font-medium ${dewpointComfort(current.dewpoint_f).cls}`}>
+                  {dewpointComfort(current.dewpoint_f).label}
                 </p>
               </div>
 

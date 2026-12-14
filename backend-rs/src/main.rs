@@ -63,6 +63,12 @@ struct PrecipQuery {
 struct SevereQuery {
     #[serde(default)]
     simulate_ai_down: bool,
+    day: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EroQuery {
+    day: Option<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -189,6 +195,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/home", get(home_handler))
         .route("/api/precip", get(precip_handler))
         .route("/api/severe", get(severe_handler))
+        .route("/api/ero", get(ero_handler))
         .route("/api/drought", get(drought_handler))
         .route("/api/wildfire", get(wildfire_handler))
         .route("/api/radar/meta", get(radar_meta_handler))
@@ -329,9 +336,9 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         state.cache.set(&key, &p, 10900);
                     }
                 }
-                if !(tick_count == 0 && state.cache.get_fresh::<Value>("severe:false").is_some()) {
-                    if let Ok(s) = build_severe_response(&state, false).await {
-                        state.cache.set("severe:false", &s, 10900);
+                if !(tick_count == 0 && state.cache.get_fresh::<Value>("severe:day1:false").is_some()) {
+                    if let Ok(s) = build_severe_response(&state, 1, false).await {
+                        state.cache.set("severe:day1:false", &s, 10900);
                     }
                 }
             }
@@ -649,24 +656,76 @@ async fn get_cached_afd(state: &Arc<AppState>, wfo: &str) -> Option<String> {
 }
 
 async fn get_cached_spc_day1(state: &Arc<AppState>) -> services::spc::SpcBundle {
-    let key = "spc:day1:v1";
-    if let Some(cached) = state.cache.get_fresh::<services::spc::SpcBundle>(key) {
+    get_cached_spc_outlook(state, 1).await
+}
+
+async fn get_cached_spc_outlook(state: &Arc<AppState>, day: u8) -> services::spc::SpcBundle {
+    let clamped = day.clamp(1, 3);
+    let key = format!("spc:day{}:v1", clamped);
+    if let Some(cached) = state.cache.get_fresh::<services::spc::SpcBundle>(&key) {
         return cached;
     }
-    match services::spc::fetch_spc_day1(&state.http, &state.cfg.nws_user_agent).await {
+    match services::spc::fetch_spc_outlook_day(&state.http, &state.cfg.nws_user_agent, clamped).await {
         Ok(bundle) => {
-            state.cache.set(key, &bundle, 1200); // 20-min shared SPC Day 1 GeoJSON cache
+            state.cache.set(&key, &bundle, 1200); // 20-min shared SPC Day 1-3 GeoJSON cache
             bundle
         }
         Err(_) => state
             .cache
-            .get_stale::<services::spc::SpcBundle>(key)
+            .get_stale::<services::spc::SpcBundle>(&key)
             .unwrap_or_else(|| services::spc::SpcBundle {
                 cat: json!({"type":"FeatureCollection","features":[]}),
                 torn: json!({"type":"FeatureCollection","features":[]}),
                 wind: json!({"type":"FeatureCollection","features":[]}),
                 hail: json!({"type":"FeatureCollection","features":[]}),
             }),
+    }
+}
+
+async fn get_cached_spc_mds(state: &Arc<AppState>) -> Vec<models::MesoscaleDiscussion> {
+    let key = "spc:mds:v1";
+    if let Some(cached) = state.cache.get_fresh::<Vec<models::MesoscaleDiscussion>>(key) {
+        return cached;
+    }
+    match services::spc::fetch_spc_mesoscale_discussions(&state.http, &state.cfg.nws_user_agent).await {
+        Ok(mds) => {
+            state.cache.set(key, &mds, 600); // 10-min SPC Mesoscale Discussions cache
+            mds
+        }
+        Err(_) => state
+            .cache
+            .get_stale::<Vec<models::MesoscaleDiscussion>>(key)
+            .unwrap_or_default(),
+    }
+}
+
+async fn ero_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<EroQuery>,
+) -> impl IntoResponse {
+    let day = q.day.unwrap_or(1).clamp(1, 3);
+    let key = format!("wpc:ero:day{}:v1", day);
+    if let Some(cached) = state.cache.get_fresh::<models::WpcEroResponse>(&key) {
+        return (StatusCode::OK, Json(json!(cached)));
+    }
+    match services::spc::fetch_wpc_ero(&state.http, &state.cfg.nws_user_agent, day).await {
+        Ok(resp) => {
+            state.cache.set(&key, &resp, 3600); // 60-min WPC Excessive Rainfall Outlook cache
+            (StatusCode::OK, Json(json!(resp)))
+        }
+        Err(e) => {
+            warn!("WPC ERO Day {} fetch failed: {}", day, e);
+            if let Some(stale) = state.cache.get_stale::<models::WpcEroResponse>(&key) {
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+            let empty = models::WpcEroResponse {
+                day,
+                max_category: "NONE".into(),
+                valid_time: None,
+                geojson: json!({"type": "FeatureCollection", "features": []}),
+            };
+            (StatusCode::OK, Json(json!(empty)))
+        }
     }
 }
 
@@ -1067,12 +1126,17 @@ async fn severe_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SevereQuery>,
 ) -> impl IntoResponse {
-    let cache_key = format!("severe:{}", q.simulate_ai_down);
-    if let Some(cached) = state.cache.get_fresh::<SevereMapResponse>(&cache_key) {
+    let day = q.day.unwrap_or(1).clamp(1, 3);
+    let cache_key = format!("severe:day{}:{}", day, q.simulate_ai_down);
+    if let Some(mut cached) = state.cache.get_fresh::<SevereMapResponse>(&cache_key) {
+        if day == 1 {
+            // Keep active SPC Mesoscale Discussions fresh (10-min TTL) without re-running Ollama
+            cached.mesoscale_discussions = get_cached_spc_mds(&state).await;
+        }
         return (StatusCode::OK, Json(json!(cached)));
     }
 
-    match build_severe_response(&state, q.simulate_ai_down).await {
+    match build_severe_response(&state, day, q.simulate_ai_down).await {
         Ok(resp) => {
             state.cache.set(&cache_key, &resp, 3600);
             (StatusCode::OK, Json(json!(resp)))
@@ -1089,52 +1153,135 @@ async fn severe_handler(
     }
 }
 
+fn extract_domain_freezing_level_ft(state: &Arc<AppState>, day: u8) -> Option<i32> {
+    let raw = state
+        .cache
+        .get_fresh::<Value>("om_spatial_severe:v2")
+        .or_else(|| state.cache.get_stale::<Value>("om_spatial_severe:v2"))?;
+    let entries = raw.as_array()?;
+    let (start_hr, end_hr) = match day {
+        1 => (0usize, 24usize),
+        2 => (24usize, 48usize),
+        _ => return None,
+    };
+    let mut sum_m = 0.0_f64;
+    let mut count = 0usize;
+    for entry in entries {
+        let Some(h) = entry.get("hourly").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (k, v) in h {
+            if !k.starts_with("freezing_level_height") {
+                continue;
+            }
+            if let Some(arr) = v.as_array() {
+                let hi = end_hr.min(arr.len());
+                for item in arr.iter().take(hi).skip(start_hr.min(hi)) {
+                    if let Some(m) = item.as_f64() {
+                        if (0.0..=10000.0).contains(&m) {
+                            sum_m += m;
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let avg_ft = (sum_m / count as f64) * 3.28084;
+    Some(((avg_ft / 100.0).round() * 100.0) as i32)
+}
+
 async fn build_severe_response(
     state: &Arc<AppState>,
+    day: u8,
     simulate_ai_down: bool,
 ) -> anyhow::Result<SevereMapResponse> {
-    let spc = get_cached_spc_day1(state).await;
-
-    let points = match services::ensemble::fetch_domain_spatial_severe(
-        &state.http,
-        &state.cache,
-        &spc,
-    )
-    .await
-    {
-        Ok(pts) => pts,
-        Err(e) => {
-            warn!(
-                "Spatial severe multi-model unavailable ({}); synthesizing points directly from live NOAA SPC Day 1 polygons.",
-                e
-            );
-            domain_locations()
-                .into_iter()
-                .map(|loc| {
-                    let s = services::ensemble::build_severe_summary(&spc, &loc, 0, 15, None, None);
-                    SeverePoint {
-                        id: loc.id,
-                        name: loc.name,
-                        state: loc.state,
-                        lat: loc.lat,
-                        lon: loc.lon,
-                        in_arkansas: loc.in_arkansas,
-                        tornado_prob_pct: s.tornado_prob_pct,
-                        tornado_intensity: s.tornado_intensity,
-                        wind_prob_pct: s.wind_prob_pct,
-                        wind_intensity: s.wind_intensity,
-                        hail_prob_pct: s.hail_prob_pct,
-                        hail_intensity: s.hail_intensity,
-                        arrival_time: s.arrival_window,
-                        end_time: s.end_window,
-                        spc_category: s.spc_category,
-                        peak_cape_jkg: 0,
-                        peak_gust_mph: 15,
-                    }
-                })
-                .collect()
-        }
+    let day = day.clamp(1, 3);
+    let spc = get_cached_spc_outlook(state, day).await;
+    let mesoscale_discussions = if day == 1 {
+        get_cached_spc_mds(state).await
+    } else {
+        Vec::new()
     };
+
+    let synthesize_from_spc = |spc_bundle: &services::spc::SpcBundle| -> Vec<SeverePoint> {
+        domain_locations()
+            .into_iter()
+            .map(|loc| {
+                let s = services::ensemble::build_severe_summary(spc_bundle, &loc, 0, 15, None, None);
+                SeverePoint {
+                    id: loc.id,
+                    name: loc.name,
+                    state: loc.state,
+                    lat: loc.lat,
+                    lon: loc.lon,
+                    in_arkansas: loc.in_arkansas,
+                    tornado_prob_pct: s.tornado_prob_pct,
+                    tornado_intensity: s.tornado_intensity,
+                    wind_prob_pct: s.wind_prob_pct,
+                    wind_intensity: s.wind_intensity,
+                    hail_prob_pct: s.hail_prob_pct,
+                    hail_intensity: s.hail_intensity,
+                    arrival_time: s.arrival_window,
+                    end_time: s.end_window,
+                    spc_category: s.spc_category,
+                    peak_cape_jkg: 0,
+                    peak_gust_mph: 0,
+                }
+            })
+            .collect()
+    };
+
+    let points = if day == 1 {
+        match services::ensemble::fetch_domain_spatial_severe(
+            &state.http,
+            &state.cache,
+            &spc,
+        )
+        .await
+        {
+            Ok(pts) => pts,
+            Err(e) => {
+                warn!(
+                    "Spatial severe multi-model unavailable ({}); synthesizing points directly from live NOAA SPC Day 1 polygons.",
+                    e
+                );
+                synthesize_from_spc(&spc)
+            }
+        }
+    } else {
+        synthesize_from_spc(&spc)
+    };
+
+    // Detect official SPC Hatched Significant Severe areas across Arkansas + 50-mile buffer
+    let mut sig_torn = false;
+    let mut sig_wind = false;
+    let mut sig_hail = false;
+    for loc in domain_locations() {
+        let pt_risk = services::spc::evaluate_point(&spc, loc.lat, loc.lon);
+        if pt_risk.torn_sig { sig_torn = true; }
+        if pt_risk.wind_sig { sig_wind = true; }
+        if pt_risk.hail_sig { sig_hail = true; }
+    }
+    let mut significant_hazards = Vec::new();
+    if sig_torn {
+        significant_hazards.push("Significant Tornado (EF2+ Hatched)".to_string());
+    }
+    if sig_wind {
+        if day == 3 {
+            significant_hazards.push("Significant Severe (Day 3 Hatched)".to_string());
+        } else {
+            significant_hazards.push("Significant Wind (75+ mph Hatched)".to_string());
+        }
+    }
+    if sig_hail {
+        significant_hazards.push("Significant Hail (2\"+ Hatched)".to_string());
+    }
+    let significant_severe = !significant_hazards.is_empty();
+
     let mut effective_cfg = state.cfg.clone();
     if simulate_ai_down {
         effective_cfg.force_nws_failover = true;
@@ -1145,17 +1292,94 @@ async fn build_severe_response(
     let max_h = points.iter().map(|p| p.hail_prob_pct).max().unwrap_or(0);
     let max_cape = points.iter().map(|p| p.peak_cape_jkg).max().unwrap_or(0);
     let max_gust = points.iter().map(|p| p.peak_gust_mph).max().unwrap_or(0);
+    let freezing_level_ft = extract_domain_freezing_level_ft(state, day);
 
-    let facts = format!(
-        "Arkansas + 50mi peak Heeler severe probabilities: Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph.",
-        max_t, max_w, max_h, max_cape, max_gust
-    );
+    let cape_label = if day > 1 && max_cape == 0 {
+        format!("Day {} SPC Outlook", day)
+    } else {
+        match max_cape {
+            0..=99 => "Stable",
+            100..=499 => "Weak Instability",
+            500..=999 => "Marginal Instability",
+            1000..=1999 => "Moderate Instability",
+            2000..=2999 => "Strong Instability",
+            _ => "Extreme Instability",
+        }
+        .to_string()
+    };
+
+    let environment_note = if significant_severe {
+        format!(
+            "SPC Hatched Significant Severe risk active ({}). Monitor NWS warnings and live NEXRAD closely.",
+            significant_hazards.join(", ")
+        )
+    } else if day > 1 {
+        let frz_str = freezing_level_ft
+            .map(|f| format!(" Mid-level freezing level near {} ft AGL.", f))
+            .unwrap_or_default();
+        format!(
+            "Official NOAA SPC Day {} Convective Outlook across Arkansas + 50-mile buffer.{}",
+            day, frz_str
+        )
+    } else if max_cape >= 1000 {
+        let frz_str = freezing_level_ft
+            .map(|f| {
+                if f <= 11500 {
+                    format!(" Lower freezing level (~{} ft AGL) supports larger hail survival.", f)
+                } else {
+                    format!(" Freezing level near {} ft AGL.", f)
+                }
+            })
+            .unwrap_or_default();
+        format!(
+            "Peak multi-model instability reaches {} J/kg ({}) with non-convective/storm gusts up to {} mph.{}",
+            max_cape, cape_label, max_gust, frz_str
+        )
+    } else {
+        let frz_str = freezing_level_ft
+            .map(|f| format!(" Freezing level near {} ft AGL.", f))
+            .unwrap_or_default();
+        format!(
+            "Atmosphere remains {} across Arkansas (peak CAPE {} J/kg, peak gusts {} mph).{}",
+            cape_label.to_lowercase(),
+            max_cape,
+            max_gust,
+            frz_str
+        )
+    };
+
+    let storm_environment = Some(models::StormEnvironment {
+        peak_cape_jkg: max_cape,
+        cape_label,
+        peak_gust_mph: max_gust,
+        freezing_level_ft,
+        significant_severe,
+        significant_hazards,
+        environment_note,
+    });
+
+    let facts = if day == 1 {
+        format!(
+            "SPC Day 1 Arkansas + 50mi peak Heeler severe probabilities: Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph. Active SPC Mesoscale Discussions: {}.",
+            max_t, max_w, max_h, max_cape, max_gust, mesoscale_discussions.len()
+        )
+    } else if day == 3 {
+        format!(
+            "SPC Day 3 Convective Outlook for Arkansas + 50mi: Peak combined severe probability {}%.",
+            max_w
+        )
+    } else {
+        format!(
+            "SPC Day 2 Convective Outlook for Arkansas + 50mi: Peak Tornado {}%, Wind {}%, Hail {}%.",
+            max_t, max_w, max_h
+        )
+    };
 
     let (ai_discussion, ai_active, source_mode, reason) =
         match services::ai_analyst::synthesize_short_discussion(
             &state.http,
             &effective_cfg,
-            "severe thunderstorm (tornado, damaging wind, hail)",
+            &format!("Day {} severe thunderstorm (tornado, damaging wind, hail)", day),
             &facts,
         )
         .await
@@ -1172,6 +1396,14 @@ async fn build_severe_response(
             ),
         };
 
+    let mut models_used = vec![format!("SPC Day {} Outlooks", day)];
+    if day == 1 {
+        models_used.push("SPC Mesoscale Discussions".into());
+        models_used.push("NOAA GFS+HRRR".into());
+        models_used.push("ECMWF IFS".into());
+        models_used.push("DWD ICON".into());
+    }
+
     Ok(SevereMapResponse {
         meta: FailoverMeta {
             source_mode,
@@ -1183,12 +1415,7 @@ async fn build_severe_response(
             },
             fallback_reason: reason,
             generated_at: Utc::now().to_rfc3339(),
-            models_used: vec![
-                "SPC Day 1 Outlooks".into(),
-                "NOAA GFS+HRRR".into(),
-                "ECMWF IFS".into(),
-                "DWD ICON".into(),
-            ],
+            models_used,
         },
         ai_discussion,
         points,
@@ -1198,6 +1425,9 @@ async fn build_severe_response(
             "wind": spc.wind,
             "hail": spc.hail
         }),
+        outlook_day: day,
+        mesoscale_discussions,
+        storm_environment,
     })
 }
 

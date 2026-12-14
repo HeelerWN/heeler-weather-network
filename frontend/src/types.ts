@@ -208,6 +208,28 @@ export interface SeverePoint {
   peak_gust_mph: number;
 }
 
+export interface MesoscaleDiscussion {
+  id: string;
+  title: string;
+  areas_affected: string;
+  concerning: string;
+  watch_probability: string | null;
+  summary: string;
+  valid_window: string | null;
+  link: string;
+  geometry?: any;
+}
+
+export interface StormEnvironment {
+  peak_cape_jkg: number;
+  cape_label: string;
+  peak_gust_mph: number;
+  freezing_level_ft: number | null;
+  significant_severe: boolean;
+  significant_hazards: string[];
+  environment_note: string;
+}
+
 export interface SevereMapResponse {
   meta: FailoverMeta;
   ai_discussion: string;
@@ -218,6 +240,16 @@ export interface SevereMapResponse {
     wind: any;
     hail: any;
   };
+  outlook_day?: number;
+  mesoscale_discussions?: MesoscaleDiscussion[];
+  storm_environment?: StormEnvironment | null;
+}
+
+export interface WpcEroResponse {
+  day: number;
+  max_category: string;
+  valid_time: string | null;
+  geojson: any;
 }
 
 export interface DroughtCategoryStat {

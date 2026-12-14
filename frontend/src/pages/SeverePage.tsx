@@ -1,12 +1,14 @@
 import { useState } from 'react';
 import L from 'leaflet';
-import { ShieldAlert, Sparkles, Clock } from 'lucide-react';
+import { AlertTriangle, Clock, ExternalLink, Radio, ShieldAlert, Sparkles, Thermometer, Wind, Zap } from 'lucide-react';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
-import type { DomainGeoJson, SevereMapResponse, SeverePoint, ViewMode } from '../types';
+import type { DomainGeoJson, MesoscaleDiscussion, SevereMapResponse, SeverePoint, ViewMode } from '../types';
 
 interface Props {
   data: SevereMapResponse | null;
   loading: boolean;
+  outlookDay: 1 | 2 | 3;
+  onChangeOutlookDay: (day: 1 | 2 | 3) => void;
   dark: boolean;
   viewMode: ViewMode;
   domainGeo: DomainGeoJson | null;
@@ -43,6 +45,7 @@ function renderSevereHazard(
   hazard: 'tornado' | 'wind' | 'hail',
   spcLayer: any,
   showSpc: boolean,
+  mds: MesoscaleDiscussion[],
   grp: L.LayerGroup
 ) {
   if (showSpc && spcLayer?.features?.length) {
@@ -56,6 +59,29 @@ function renderSevereHazard(
         fillOpacity: 0.12,
       },
     }).addTo(grp);
+  }
+
+  // Render active SPC Mesoscale Discussion (MD) polygons when present for Arkansas
+  for (const md of mds) {
+    if (!md.geometry) continue;
+    const mdLayer = L.geoJSON(
+      { type: 'Feature', properties: { title: md.title }, geometry: md.geometry } as any,
+      {
+        pane: 'alertPane',
+        style: {
+          color: '#c084fc',
+          weight: 2.2,
+          dashArray: '6 4',
+          fillColor: '#a855f7',
+          fillOpacity: 0.14,
+        },
+      }
+    );
+    mdLayer.bindTooltip(
+      `<div class="space-y-0.5"><div class="font-bold text-purple-300">${md.title}</div><div class="text-[11px] text-slate-200">${md.concerning}</div>${md.watch_probability ? `<div class="text-[11px] text-amber-300 font-semibold">Watch Prob: ${md.watch_probability}</div>` : ''}</div>`,
+      { className: 'heeler-tooltip', sticky: true }
+    );
+    mdLayer.addTo(grp);
   }
 
   // Show location dots strictly inside Arkansas only (no out-of-state markers)
@@ -97,11 +123,24 @@ function renderSevereHazard(
   }
 }
 
-export function SeverePage({ data, loading, dark, viewMode, domainGeo, onSelectPoint, selectedPoint }: Props) {
+export function SeverePage({
+  data,
+  loading,
+  outlookDay,
+  onChangeOutlookDay,
+  dark,
+  viewMode,
+  domainGeo,
+  onSelectPoint,
+  selectedPoint,
+}: Props) {
   const [showSpc, setShowSpc] = useState(true);
   const isCompact = viewMode !== 'desktop';
   const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[460px]' : 'h-[540px]';
   const mapZoom = viewMode === 'phone' ? 6.2 : 7.0;
+  const activeMds = data?.mesoscale_discussions ?? [];
+  const stormEnv = data?.storm_environment ?? null;
+  const effectiveDay = data?.outlook_day ?? outlookDay;
 
   const legend = (
     <div className="flex flex-wrap items-center gap-3 text-[11px]">
@@ -127,27 +166,179 @@ export function SeverePage({ data, loading, dark, viewMode, domainGeo, onSelectP
     <div className="space-y-5">
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-2.5">
-          <ShieldAlert className="w-5 h-5 text-rose-500" />
+          <ShieldAlert className="w-5 h-5 text-rose-500 shrink-0" />
           <div>
             <h2 className="font-bold text-lg text-slate-900 dark:text-white">
-              Severe Weather Probabilistic Maps — Tornado, Damaging Wind & Hail
+              Severe Weather Probabilistic Maps — Day {outlookDay} Outlook
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Independent 0%–90% probabilities (5% increments) · Intensity Scale 0 (None) to 3 (Extremely Severe) · Town Arrival & End Times
+              Independent 0%–90% probabilities (5% increments) · Intensity 0–3 · Official SPC Day 1–3 &amp; Live Mesoscale Discussions
             </p>
           </div>
         </div>
 
-        <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={showSpc}
-            onChange={(e) => setShowSpc(e.target.checked)}
-            className="rounded border-slate-400 accent-cyan-500"
-          />
-          Overlay Official SPC Reference Contours (dashed gold)
-        </label>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-950 p-1 border border-slate-200 dark:border-slate-800">
+            {(
+              [
+                { day: 1 as const, label: 'Day 1 (Today)' },
+                { day: 2 as const, label: 'Day 2 (Tomorrow)' },
+                { day: 3 as const, label: 'Day 3' },
+              ]
+            ).map((opt) => (
+              <button
+                key={opt.day}
+                type="button"
+                onClick={() => onChangeOutlookDay(opt.day)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                  outlookDay === opt.day
+                    ? 'bg-rose-600 text-white shadow'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={showSpc}
+              onChange={(e) => setShowSpc(e.target.checked)}
+              className="rounded border-slate-400 accent-cyan-500"
+            />
+            SPC Contours (gold)
+          </label>
+        </div>
       </div>
+
+      {/* SPC Hatched Significant Severe Alert Banner */}
+      {stormEnv?.significant_severe && (
+        <div className="rounded-xl border-2 border-rose-500/70 bg-rose-500/15 dark:bg-rose-950/50 px-4 py-3 flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-rose-500 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-bold text-sm text-rose-700 dark:text-rose-200">
+              SPC Hatched Significant Severe Risk Active (Day {effectiveDay})
+            </p>
+            <p className="text-xs text-rose-800 dark:text-rose-100/90">
+              Official Storm Prediction Center hatched significant hazards intersecting Arkansas:{' '}
+              <strong>{stormEnv.significant_hazards.join(' · ')}</strong>. Have multiple ways to receive warnings and review your shelter plan.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Active NOAA SPC Mesoscale Discussions (Day 1 Real-Time Nowcast) */}
+      {outlookDay === 1 && activeMds.length > 0 && (
+        <div className="rounded-2xl border border-purple-500/40 bg-purple-950/10 dark:bg-purple-950/30 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Radio className="w-4 h-4 text-purple-500 shrink-0" />
+              <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                Active NOAA SPC Mesoscale Discussions ({activeMds.length})
+              </h3>
+            </div>
+            <span className="text-[11px] font-medium text-purple-700 dark:text-purple-300">
+              Dashed purple outline on maps below
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-3">
+            {activeMds.map((md) => (
+              <div
+                key={md.id}
+                className="rounded-xl border border-purple-500/30 bg-white/80 dark:bg-slate-900/80 p-3.5 space-y-1.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-bold text-sm text-purple-700 dark:text-purple-300">{md.title}</span>
+                    {md.watch_probability && (
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/35">
+                        Watch Probability: {md.watch_probability}
+                      </span>
+                    )}
+                  </div>
+                  <a
+                    href={md.link}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
+                  >
+                    Official SPC MD <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+                <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  {md.concerning} · <span className="font-normal text-slate-600 dark:text-slate-400">{md.areas_affected}</span>
+                </p>
+                <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">{md.summary}</p>
+                {md.valid_window && (
+                  <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">{md.valid_window}</p>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Storm Environment Diagnostics Strip */}
+      {stormEnv && (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 space-y-3">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
+              <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
+                <Zap className="w-3.5 h-3.5 text-amber-500" /> Instability (CAPE)
+              </div>
+              <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-white">
+                {effectiveDay === 1 ? `${stormEnv.peak_cape_jkg.toLocaleString()} J/kg` : 'SPC Outlook'}
+              </div>
+              <div className="text-[11px] text-slate-600 dark:text-slate-400">{stormEnv.cape_label}</div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
+              <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
+                <Wind className="w-3.5 h-3.5 text-cyan-500" /> Peak Gust Ceiling
+              </div>
+              <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-white">
+                {effectiveDay === 1 ? `${stormEnv.peak_gust_mph} mph` : 'Day ' + effectiveDay}
+              </div>
+              <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                {effectiveDay === 1 ? 'AR multi-model peak' : 'Regional severe outlook'}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
+              <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
+                <Thermometer className="w-3.5 h-3.5 text-sky-500" /> Freezing Level
+              </div>
+              <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-white">
+                {stormEnv.freezing_level_ft != null ? `~${stormEnv.freezing_level_ft.toLocaleString()} ft` : 'N/A'}
+              </div>
+              <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                {stormEnv.freezing_level_ft != null && stormEnv.freezing_level_ft <= 11500
+                  ? 'AGL · Lower = larger hail'
+                  : 'AGL · Hail melting zone'}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
+              <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
+                <Radio className="w-3.5 h-3.5 text-purple-500" /> SPC Hatched &amp; MDs
+              </div>
+              <div className="mt-1 text-base font-bold text-slate-900 dark:text-white">
+                {stormEnv.significant_severe ? 'HATCHED ACTIVE' : 'None Hatched'}
+              </div>
+              <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                {outlookDay === 1
+                  ? activeMds.length > 0
+                    ? `${activeMds.length} active SPC MD${activeMds.length > 1 ? 's' : ''}`
+                    : 'No active AR MDs'
+                  : `Day ${outlookDay} SPC Outlook`}
+              </div>
+            </div>
+          </div>
+          <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">{stormEnv.environment_note}</p>
+        </div>
+      )}
 
       {data && (
         <div className="rounded-xl border border-rose-500/30 bg-rose-950/15 dark:bg-rose-950/30 px-4 py-3 flex items-start gap-2.5 text-sm">
@@ -163,12 +354,31 @@ export function SeverePage({ data, loading, dark, viewMode, domainGeo, onSelectP
       ) : (
         data && (
           <>
-            {/* Three Large Dedicated Maps — Tornado, Damaging Wind, Hail */}
+            {/* Day 1 & Day 2: Three Dedicated Maps (Tornado, Damaging Wind, Hail) · Day 3: Combined Severe Probability Map */}
+            {effectiveDay === 3 ? (
+              <ArkansasBaseMap
+                title="Day 3 Combined Severe Probability Map"
+                subtitle="Official NOAA SPC Day 3 Combined Tornado, Wind & Hail Probability (0%–90%)"
+                badgeText="SPC DAY 3 SEVERE"
+                badgeVariant={data.meta.ai_active ? 'ai' : 'official'}
+                dark={dark}
+                domainGeo={domainGeo}
+                heightClass={mapHeight}
+                initialZoom={mapZoom}
+                onSelectPoint={onSelectPoint}
+                selectedPoint={selectedPoint}
+                deps={[data, showSpc]}
+                renderOverlays={(_map, grp) =>
+                  renderSevereHazard(data.points, 'wind', data.spc_overlays.wind, showSpc, activeMds, grp)
+                }
+                legend={legend}
+              />
+            ) : (
             <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} gap-5`}>
               <ArkansasBaseMap
-                title="Tornado Risk Map"
+                title={`Day ${effectiveDay} Tornado Risk Map`}
                 subtitle="0%–90% probability (5% increments) · Intensity 0–3"
-                badgeText="HEELER TORNADO"
+                badgeText={`DAY ${effectiveDay} TORNADO`}
                 badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                 dark={dark}
                 domainGeo={domainGeo}
@@ -178,15 +388,15 @@ export function SeverePage({ data, loading, dark, viewMode, domainGeo, onSelectP
                 selectedPoint={selectedPoint}
                 deps={[data, showSpc]}
                 renderOverlays={(_map, grp) =>
-                  renderSevereHazard(data.points, 'tornado', data.spc_overlays.tornado, showSpc, grp)
+                  renderSevereHazard(data.points, 'tornado', data.spc_overlays.tornado, showSpc, activeMds, grp)
                 }
                 legend={legend}
               />
 
               <ArkansasBaseMap
-                title="Damaging Wind Risk Map"
+                title={`Day ${effectiveDay} Damaging Wind Risk Map`}
                 subtitle="0%–90% probability (5% increments) · Intensity 0–3"
-                badgeText="HEELER WIND"
+                badgeText={`DAY ${effectiveDay} WIND`}
                 badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                 dark={dark}
                 domainGeo={domainGeo}
@@ -196,16 +406,16 @@ export function SeverePage({ data, loading, dark, viewMode, domainGeo, onSelectP
                 selectedPoint={selectedPoint}
                 deps={[data, showSpc]}
                 renderOverlays={(_map, grp) =>
-                  renderSevereHazard(data.points, 'wind', data.spc_overlays.wind, showSpc, grp)
+                  renderSevereHazard(data.points, 'wind', data.spc_overlays.wind, showSpc, activeMds, grp)
                 }
                 legend={legend}
               />
 
               <div className={viewMode === 'desktop' ? 'lg:col-span-2' : ''}>
                 <ArkansasBaseMap
-                  title="Hail Risk Map"
+                  title={`Day ${effectiveDay} Hail Risk Map`}
                   subtitle="0%–90% probability (5% increments) · Intensity 0–3"
-                  badgeText="HEELER HAIL"
+                  badgeText={`DAY ${effectiveDay} HAIL`}
                   badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                   dark={dark}
                   domainGeo={domainGeo}
@@ -215,12 +425,13 @@ export function SeverePage({ data, loading, dark, viewMode, domainGeo, onSelectP
                   selectedPoint={selectedPoint}
                   deps={[data, showSpc]}
                   renderOverlays={(_map, grp) =>
-                    renderSevereHazard(data.points, 'hail', data.spc_overlays.hail, showSpc, grp)
+                    renderSevereHazard(data.points, 'hail', data.spc_overlays.hail, showSpc, activeMds, grp)
                   }
                   legend={legend}
                 />
               </div>
             </div>
+            )}
 
             {/* Projected Town Arrival & End Times Table */}
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 overflow-hidden">

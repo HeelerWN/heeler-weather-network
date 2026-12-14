@@ -143,6 +143,7 @@ export function App() {
   const [precipData, setPrecipData] = useState<PrecipMapResponse | null>(null);
   const [precipLoading, setPrecipLoading] = useState<boolean>(false);
 
+  const [severeDay, setSevereDay] = useState<1 | 2 | 3>(1);
   const [severeData, setSevereData] = useState<SevereMapResponse | null>(null);
   const [severeLoading, setSevereLoading] = useState<boolean>(false);
 
@@ -378,7 +379,7 @@ export function App() {
     const load = (silent: boolean) => {
       if (!silent) setSevereLoading(true);
       api
-        .severe(simulateFailover)
+        .severe(simulateFailover, severeDay)
         .then((d) => {
           if (!cancelled) setSevereData(d);
         })
@@ -387,14 +388,15 @@ export function App() {
           if (!cancelled && !silent) setSevereLoading(false);
         });
     };
-    load(Boolean(severeData));
+    const sameDayCached = Boolean(severeData && (severeData.outlook_day ?? 1) === severeDay);
+    load(sameDayCached);
     if (!tabVisible) return () => { cancelled = true; };
     const id = window.setInterval(() => load(true), 900_000); // Silent 15-min refresh
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [activeTab, simulateFailover, tabVisible]);
+  }, [activeTab, simulateFailover, severeDay, tabVisible]);
 
   useEffect(() => {
     if (activeTab !== 'drought') return;
@@ -826,6 +828,8 @@ export function App() {
               <SeverePage
                 data={severeData}
                 loading={severeLoading}
+                outlookDay={severeDay}
+                onChangeOutlookDay={setSevereDay}
                 dark={dark}
                 viewMode={effectiveViewMode}
                 domainGeo={domainGeo}
