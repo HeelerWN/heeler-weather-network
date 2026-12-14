@@ -39,7 +39,19 @@ export function AboutPage({ data }: Props) {
   const donationUrl =
     (import.meta.env.VITE_DONATION_URL as string | undefined) ||
     data?.donation_url ||
-    'https://www.paypal.com/donate/?hosted_button_id=KAZEED5W39CP4';
+    'https://www.paypal.com/donate/?hosted_button_id=W68MUXQBX9PRC';
+
+  const paypalButtonId = (() => {
+    try {
+      const u = new URL(donationUrl);
+      if (u.hostname.endsWith('paypal.com')) {
+        return u.searchParams.get('hosted_button_id') || 'W68MUXQBX9PRC';
+      }
+    } catch {
+      // fall through
+    }
+    return null;
+  })();
 
   const ver = data?.verification ?? null;
 
@@ -117,15 +129,35 @@ export function AboutPage({ data }: Props) {
             ad trackers. Contributions help cover electricity, server infrastructure, and Cloudflare hosting.
           </p>
         </div>
-        <a
-          href={donationUrl}
-          target="_blank"
-          rel="noreferrer"
-          className="shrink-0 inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-sm transition shadow-lg shadow-cyan-500/20"
-        >
-          Donate via PayPal
-          <ExternalLink className="w-4 h-4" />
-        </a>
+        {paypalButtonId ? (
+          <form
+            action="https://www.paypal.com/donate"
+            method="post"
+            target="_blank"
+            rel="noreferrer"
+            className="shrink-0"
+          >
+            <input type="hidden" name="hosted_button_id" value={paypalButtonId} />
+            <button
+              type="submit"
+              title="PayPal - The safer, easier way to pay online!"
+              className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-sm transition shadow-lg shadow-cyan-500/20 cursor-pointer"
+            >
+              Donate with PayPal
+              <ExternalLink className="w-4 h-4" />
+            </button>
+          </form>
+        ) : (
+          <a
+            href={donationUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="shrink-0 inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-sm transition shadow-lg shadow-cyan-500/20"
+          >
+            Donate via PayPal
+            <ExternalLink className="w-4 h-4" />
+          </a>
+        )}
       </section>
 
       {/* Head-to-Head Accuracy Scorecard (Heeler vs. NWS) */}
