@@ -2,13 +2,12 @@ import { useState } from 'react';
 import L from 'leaflet';
 import { ShieldAlert, Sparkles, Clock } from 'lucide-react';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
-import type { DomainGeoJson, SevereMapResponse, SeverePoint, ViewMode } from '../types';
+import type { DomainGeoJson, SevereMapResponse, SeverePoint } from '../types';
 
 interface Props {
   data: SevereMapResponse | null;
   loading: boolean;
   dark: boolean;
-  viewMode: ViewMode;
   domainGeo: DomainGeoJson | null;
   onSelectPoint: (lat: number, lon: number) => void;
   selectedPoint: { lat: number; lon: number; label?: string } | null;
@@ -97,10 +96,10 @@ function renderSevereHazard(
   }
 }
 
-export function SeverePage({ data, loading, dark, viewMode, domainGeo, onSelectPoint, selectedPoint }: Props) {
+export function SeverePage({ data, loading, dark, domainGeo, onSelectPoint, selectedPoint }: Props) {
   const [showSpc, setShowSpc] = useState(true);
-  const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[460px]' : 'h-[540px]';
-  const mapZoom = viewMode === 'phone' ? 6.2 : 7.0;
+  const mapHeight = 'h-[540px]';
+  const mapZoom = 7.0;
 
   const legend = (
     <div className="flex flex-wrap items-center gap-3 text-[11px]">
@@ -163,7 +162,7 @@ export function SeverePage({ data, loading, dark, viewMode, domainGeo, onSelectP
         data && (
           <>
             {/* Three Large Dedicated Maps — Tornado, Damaging Wind, Hail */}
-            <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} gap-5`}>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
               <ArkansasBaseMap
                 title="Tornado Risk Map"
                 subtitle="0%–90% probability (5% increments) · Intensity 0–3"
@@ -200,7 +199,7 @@ export function SeverePage({ data, loading, dark, viewMode, domainGeo, onSelectP
                 legend={legend}
               />
 
-              <div className={viewMode === 'desktop' ? 'lg:col-span-2' : ''}>
+              <div className="lg:col-span-2">
                 <ArkansasBaseMap
                   title="Hail Risk Map"
                   subtitle="0%–90% probability (5% increments) · Intensity 0–3"

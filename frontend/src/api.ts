@@ -55,6 +55,37 @@ async function getJson<T>(path: string): Promise<T> {
   }
 }
 
+async function postJson<T>(path: string, body: unknown): Promise<T> {
+  const base = getApiBase();
+  const init: RequestInit = {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  };
+  try {
+    const res = await fetch(`${base}${path}`, init);
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      const msg = (data && typeof data.error === 'string' ? data.error : null) || res.statusText;
+      throw new Error(msg);
+    }
+    return data as T;
+  } catch (err) {
+    if (isTauriDesktop() && base !== LOCAL_DEV_SERVER) {
+      try {
+        const localRes = await fetch(`${LOCAL_DEV_SERVER}${path}`, init);
+        if (localRes.ok) {
+          setDesktopApiBase(LOCAL_DEV_SERVER);
+          return (await localRes.json()) as T;
+        }
+      } catch {
+        // local backend not running
+      }
+    }
+    throw err;
+  }
+}
+
 export const api = {
   locations: () => getJson<{ default_id: string; locations: LocationSpec[] }>('/api/locations'),
   alerts: () => getJson<AlertsPolygonResponse>('/api/alerts'),
@@ -92,4 +123,13 @@ export const api = {
   rivers: () => getJson<RiversResponse>('/api/rivers'),
   aqi: (lat: number, lon: number) =>
     getJson<AirQualityResponse>(`/api/aqi?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`),
+  submitFeedback: (payload: {
+    category: string;
+    name?: string;
+    contact?: string;
+    location?: string;
+    message: string;
+    client_app?: string;
+    website?: string;
+  }) => postJson<{ ok: boolean; id: number; received_at: string }>('/api/feedback', payload),
 };

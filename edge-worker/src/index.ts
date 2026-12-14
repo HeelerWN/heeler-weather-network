@@ -18,7 +18,7 @@ export interface Env {
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type",
 };
 
@@ -77,11 +77,18 @@ export default {
       const originUrl = `${env.ORIGIN_API_URL.replace(/\/$/, "")}${url.pathname}${url.search}`;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const reqHeaders: Record<string, string> = {
+        Accept: request.headers.get("Accept") || "*/*",
+      };
+      const ct = request.headers.get("Content-Type");
+      if (ct) reqHeaders["Content-Type"] = ct;
+      const cfIp = request.headers.get("CF-Connecting-IP");
+      if (cfIp) reqHeaders["CF-Connecting-IP"] = cfIp;
+
       const originResp = await fetch(originUrl, {
         method: request.method,
-        headers: {
-          Accept: request.headers.get("Accept") || "*/*",
-        },
+        headers: reqHeaders,
+        body: request.method === "POST" ? await request.text() : undefined,
         signal: controller.signal,
       });
       clearTimeout(timer);

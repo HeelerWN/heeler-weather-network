@@ -39,7 +39,7 @@ export function AboutPage({ data }: Props) {
   const donationUrl =
     (import.meta.env.VITE_DONATION_URL as string | undefined) ||
     data?.donation_url ||
-    'https://ko-fi.com/heelerweathernetwork';
+    'https://www.paypal.com/donate/?hosted_button_id=KAZEED5W39CP4';
 
   const ver = data?.verification ?? null;
 
@@ -123,7 +123,7 @@ export function AboutPage({ data }: Props) {
           rel="noreferrer"
           className="shrink-0 inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-sm transition shadow-lg shadow-cyan-500/20"
         >
-          Support / Donate
+          Donate via PayPal
           <ExternalLink className="w-4 h-4" />
         </a>
       </section>

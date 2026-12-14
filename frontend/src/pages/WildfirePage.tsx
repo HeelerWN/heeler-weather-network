@@ -2,7 +2,7 @@ import { useState } from 'react';
 import L from 'leaflet';
 import { Flame, ExternalLink, Search, Ban, Wind } from 'lucide-react';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
-import type { AirQualityResponse, DomainGeoJson, ViewMode, WildfireResponse } from '../types';
+import type { AirQualityResponse, DomainGeoJson, WildfireResponse } from '../types';
 
 interface Props {
   data: WildfireResponse | null;
@@ -10,7 +10,6 @@ interface Props {
   locationLabel?: string;
   loading: boolean;
   dark: boolean;
-  viewMode: ViewMode;
   domainGeo: DomainGeoJson | null;
   onSelectPoint: (lat: number, lon: number) => void;
   selectedPoint: { lat: number; lon: number; label?: string } | null;
@@ -23,10 +22,10 @@ const RISK_COLORS: Record<string, string> = {
   Extreme: '#dc2626',
 };
 
-export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode, domainGeo, onSelectPoint, selectedPoint }: Props) {
+export function WildfirePage({ data, aqi, locationLabel, loading, dark, domainGeo, onSelectPoint, selectedPoint }: Props) {
   const [filter, setFilter] = useState('');
-  const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[480px]' : 'h-[660px]';
-  const mapZoom = viewMode === 'phone' ? 6.2 : 7.0;
+  const mapHeight = 'h-[660px]';
+  const mapZoom = 7.0;
 
   const filteredCounties = (data?.counties ?? []).filter((c) =>
     c.county.toLowerCase().includes(filter.trim().toLowerCase())
@@ -83,7 +82,7 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
       )}
 
       {data && (
-        <div className={`grid ${viewMode === 'phone' ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-5'} gap-3`}>
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
           <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3.5">
             <p className="text-[11px] uppercase font-bold text-rose-500 flex items-center gap-1">
               <Ban className="w-3.5 h-3.5" /> Active Burn Bans
@@ -121,8 +120,8 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
         </div>
       ) : (
         data && (
-          <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-12' : 'grid-cols-1'} gap-5`}>
-            <div className={viewMode === 'desktop' ? 'lg:col-span-8' : ''}>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <div className="lg:col-span-8">
               <ArkansasBaseMap
                 title="Statewide Arkansas Wildfire Danger & Burn Ban Map (75 Counties)"
                 subtitle="Hover any Arkansas county for current danger rating and county judge burn ban status"

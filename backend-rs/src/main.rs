@@ -5,9 +5,9 @@ mod services;
 
 use axum::{
     extract::{Path, Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use cache::CacheStore;
@@ -84,6 +84,20 @@ struct AqiQuery {
     lon: Option<f64>,
 }
 
+#[derive(Debug, Deserialize)]
+struct FeedbackSubmitPayload {
+    category: Option<String>,
+    name: Option<String>,
+    contact: Option<String>,
+    location: Option<String>,
+    message: String,
+    #[serde(default)]
+    client_app: Option<String>,
+    /// Invisible anti-bot honeypot field — humans leave this empty
+    #[serde(default)]
+    website: Option<String>,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -157,6 +171,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/verification", get(verification_handler))
         .route("/api/about", get(about_handler))
         .route("/api/snapshot", get(snapshot_handler))
+        .route("/api/feedback", post(feedback_submit_handler))
+        .route("/api/admin/feedback", get(admin_feedback_list_handler))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state);
@@ -1204,4 +1220,143 @@ async fn snapshot_handler(State(state): State<Arc<AppState>>) -> impl IntoRespon
         "archived_forecasts": state.cache.archived_count(),
         "default_location": config::DEFAULT_LOCATION_ID
     }))
+}
+
+fn sanitize_field(raw: Option<String>, max_chars: usize) -> String {
+    raw.unwrap_or_default()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+async fn feedback_submit_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<FeedbackSubmitPayload>,
+) -> impl IntoResponse {
+    // Silently drop automated bot submissions that filled the hidden honeypot field
+    if let Some(hp) = payload.website.as_deref() {
+        if !hp.trim().is_empty() {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "id": 0,
+                    "received_at": Utc::now().to_rfc3339()
+                })),
+            );
+        }
+    }
+
+    let message: String = payload.message.trim().chars().take(2500).collect();
+    if message.chars().count() < 5 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Please enter at least 5 characters for your suggestion or feedback."
+            })),
+        );
+    }
+
+    let raw_cat = payload
+        .category
+        .unwrap_or_else(|| "suggestion".into())
+        .trim()
+        .to_ascii_lowercase();
+    let category = match raw_cat.as_str() {
+        "suggestion" | "bug" | "forecast_accuracy" | "radar_map" | "general" => raw_cat,
+        _ => "general".to_string(),
+    };
+
+    let client_key = headers
+        .get("cf-connecting-ip")
+        .or_else(|| headers.get("x-forwarded-for"))
+        .or_else(|| headers.get("x-real-ip"))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or("unknown").trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "local-loopback".to_string());
+
+    // Rate limit: max 5 feedback submissions per 15 minutes per IP
+    if state.cache.count_recent_feedback_by_client(&client_key, 900) >= 5 {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "ok": false,
+                "error": "You have sent several feedback messages recently. Please wait a few minutes or email admin@heelerwn.com."
+            })),
+        );
+    }
+
+    let name = sanitize_field(payload.name, 80);
+    let contact = sanitize_field(payload.contact, 120);
+    let location = sanitize_field(payload.location, 80);
+    let client_app = sanitize_field(payload.client_app, 32);
+    let client_app = if client_app.is_empty() {
+        "web".to_string()
+    } else {
+        client_app
+    };
+
+    match state.cache.insert_feedback(
+        &category,
+        &name,
+        &contact,
+        &location,
+        &message,
+        &client_key,
+        &client_app,
+    ) {
+        Ok((id, received_at)) => {
+            info!(
+                "New user feedback #{} received (category={}, location={}, client={})",
+                id, category, location, client_app
+            );
+            (
+                StatusCode::CREATED,
+                Json(json!({
+                    "ok": true,
+                    "id": id,
+                    "received_at": received_at
+                })),
+            )
+        }
+        Err(e) => {
+            warn!("Failed to store feedback submission: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "ok": false,
+                    "error": "Could not save feedback right now. Please try again or email admin@heelerwn.com."
+                })),
+            )
+        }
+    }
+}
+
+async fn admin_feedback_list_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    // Strict local-only guard: reject any request proxied through Cloudflare / external reverse proxy
+    let is_proxied = headers.contains_key("cf-connecting-ip")
+        || headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-real-ip")
+        || headers.contains_key("cf-ray");
+    if is_proxied {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Localhost access only" })),
+        );
+    }
+    let items = state.cache.list_recent_feedback(100);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "count": items.len(),
+            "submissions": items
+        })),
+    )
 }

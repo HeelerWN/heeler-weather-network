@@ -59,10 +59,12 @@ impl AppConfig {
                 .unwrap_or(false),
             data_dir,
             db_path,
-            donation_url: env::var("HEELER_DONATION_URL")
-                .unwrap_or_else(|_| "https://ko-fi.com/heelerweathernetwork".into()),
-            nws_user_agent: env::var("HEELER_NWS_USER_AGENT")
-                .unwrap_or_else(|_| "HeelerWeatherNetwork/1.0 (heeler-weather-local)".into()),
+            donation_url: env::var("HEELER_DONATION_URL").unwrap_or_else(|_| {
+                "https://www.paypal.com/donate/?hosted_button_id=KAZEED5W39CP4".into()
+            }),
+            nws_user_agent: env::var("HEELER_NWS_USER_AGENT").unwrap_or_else(|_| {
+                "HeelerWeatherNetwork/1.0 (https://heelerwn.com; admin@heelerwn.com)".into()
+            }),
         }
     }
 }

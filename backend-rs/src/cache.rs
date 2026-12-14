@@ -80,6 +80,20 @@ impl CacheStore {
                 recorded_at TEXT NOT NULL,
                 PRIMARY KEY(station_id, obs_date)
             );
+            CREATE TABLE IF NOT EXISTS feedback_submissions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                created_ts INTEGER NOT NULL,
+                category TEXT NOT NULL,
+                name TEXT NOT NULL,
+                contact TEXT NOT NULL,
+                location TEXT NOT NULL,
+                message TEXT NOT NULL,
+                client_key TEXT NOT NULL,
+                client_app TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_feedback_client_ts
+                ON feedback_submissions(client_key, created_ts);
             ",
         )?;
         Ok(Self {
@@ -560,11 +574,111 @@ impl CacheStore {
             sample_count: total_samples,
         }
     }
+
+    pub fn count_recent_feedback_by_client(&self, client_key: &str, window_secs: i64) -> usize {
+        let Ok(conn) = self.conn.lock() else {
+            return 0;
+        };
+        let cutoff = Utc::now().timestamp() - window_secs;
+        conn.query_row(
+            "SELECT COUNT(*) FROM feedback_submissions WHERE client_key = ?1 AND created_ts >= ?2",
+            params![client_key, cutoff],
+            |r| r.get::<_, usize>(0),
+        )
+        .unwrap_or(0)
+    }
+
+    pub fn insert_feedback(
+        &self,
+        category: &str,
+        name: &str,
+        contact: &str,
+        location: &str,
+        message: &str,
+        client_key: &str,
+        client_app: &str,
+    ) -> Result<(i64, String)> {
+        let now = Utc::now();
+        let created_at = now.to_rfc3339();
+        let created_ts = now.timestamp();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cache mutex poisoned"))?;
+        conn.execute(
+            "INSERT INTO feedback_submissions (created_at, created_ts, category, name, contact, location, message, client_key, client_app)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                created_at,
+                created_ts,
+                category,
+                name,
+                contact,
+                location,
+                message,
+                client_key,
+                client_app
+            ],
+        )?;
+        Ok((conn.last_insert_rowid(), created_at))
+    }
+
+    pub fn list_recent_feedback(&self, limit: usize) -> Vec<serde_json::Value> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, created_at, category, name, contact, location, message, client_app
+             FROM feedback_submissions
+             ORDER BY id DESC
+             LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "created_at": r.get::<_, String>(1)?,
+                    "category": r.get::<_, String>(2)?,
+                    "name": r.get::<_, String>(3)?,
+                    "contact": r.get::<_, String>(4)?,
+                    "location": r.get::<_, String>(5)?,
+                    "message": r.get::<_, String>(6)?,
+                    "client_app": r.get::<_, String>(7)?
+                }))
+            })
+            .ok();
+        rows.map(|it| it.flatten().collect()).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feedback_storage_and_rate_limit_work() {
+        let store = CacheStore::open(":memory:").unwrap();
+        assert_eq!(store.count_recent_feedback_by_client("ip-test", 900), 0);
+        let (id, ts) = store
+            .insert_feedback(
+                "suggestion",
+                "Alex",
+                "alex@example.com",
+                "Beebe, AR",
+                "Love the dual radar full-screen monitor!",
+                "ip-test",
+                "web",
+            )
+            .unwrap();
+        assert!(id >= 1);
+        assert!(!ts.is_empty());
+        assert_eq!(store.count_recent_feedback_by_client("ip-test", 900), 1);
+        let list = store.list_recent_feedback(10);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["category"], "suggestion");
+    }
 
     #[test]
     fn verification_scorecard_and_adaptive_calibration_work() {

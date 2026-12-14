@@ -23,7 +23,6 @@ interface Props {
   activeState?: string;
   activeCounty?: string;
   activeHubId?: string;
-  isPhone: boolean;
   onSelectHub: (hubId: string) => void;
   onSelectCoords: (lat: number, lon: number) => void;
 }
@@ -36,7 +35,6 @@ export function LocationSearch({
   activeState,
   activeCounty,
   activeHubId,
-  isPhone,
   onSelectHub,
   onSelectCoords,
 }: Props) {
@@ -206,9 +204,7 @@ export function LocationSearch({
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         aria-label="Search Arkansas town, county, or ZIP code"
-        className={`flex items-center gap-1.5 rounded-xl border border-[#ddd6c8] dark:border-[#343841] bg-[#f3efe6] dark:bg-[#22252b] hover:border-[#2c6e91] dark:hover:border-[#82b8d9] transition cursor-pointer ${
-          isPhone ? 'px-2 py-1 text-[11px] max-w-[190px]' : 'px-2.5 py-1.5 text-xs max-w-[260px]'
-        }`}
+        className="flex items-center gap-1.5 rounded-xl border border-[#ddd6c8] dark:border-[#343841] bg-[#f3efe6] dark:bg-[#22252b] hover:border-[#2c6e91] dark:hover:border-[#82b8d9] transition cursor-pointer px-2.5 py-1.5 text-xs max-w-[260px]"
       >
         <MapPin className="w-3.5 h-3.5 text-[#2c6e91] dark:text-[#82b8d9] shrink-0" />
         <span className="font-semibold text-[#1f1d1a] dark:text-[#f2efe8] truncate">
@@ -243,12 +239,10 @@ export function LocationSearch({
         disabled={geoBusy}
         title="Use my current GPS location (Arkansas + 50-mile coverage)"
         aria-label="Use my location"
-        className={`inline-flex items-center gap-1 rounded-xl border border-[#ddd6c8] dark:border-[#343841] bg-[#f3efe6] dark:bg-[#22252b] hover:border-[#2c6e91] dark:hover:border-[#82b8d9] text-[#2c2925] dark:text-[#e6e2da] font-semibold transition cursor-pointer disabled:opacity-50 ${
-          isPhone ? 'p-1.5' : 'px-2.5 py-1.5 text-xs'
-        }`}
+        className="inline-flex items-center gap-1 rounded-xl border border-[#ddd6c8] dark:border-[#343841] bg-[#f3efe6] dark:bg-[#22252b] hover:border-[#2c6e91] dark:hover:border-[#82b8d9] text-[#2c2925] dark:text-[#e6e2da] font-semibold transition cursor-pointer disabled:opacity-50 px-2.5 py-1.5 text-xs"
       >
         <LocateFixed className={`w-3.5 h-3.5 text-[#2c6e91] dark:text-[#82b8d9] ${geoBusy ? 'animate-spin' : ''}`} />
-        {!isPhone && <span>Locate</span>}
+        <span>Locate</span>
       </button>
 
       {/* Search & Favorites Popover */}

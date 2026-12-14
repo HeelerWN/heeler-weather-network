@@ -9,7 +9,6 @@ import type {
   PrecipPoint,
   RiverGauge,
   RiversResponse,
-  ViewMode,
 } from '../types';
 
 function riverCategoryMeta(cat?: string | null): { label: string; color: string; elevated: boolean } {
@@ -45,7 +44,6 @@ interface Props {
   onChangeTimeframe: (tf: string) => void;
   onChangePrecipType: (pt: string) => void;
   dark: boolean;
-  viewMode: ViewMode;
   domainGeo: DomainGeoJson | null;
   onSelectPoint: (lat: number, lon: number) => void;
   selectedPoint: { lat: number; lon: number; label?: string } | null;
@@ -224,7 +222,6 @@ export function PrecipPage({
   onChangeTimeframe,
   onChangePrecipType,
   dark,
-  viewMode,
   domainGeo,
   onSelectPoint,
   selectedPoint,
@@ -253,8 +250,8 @@ export function PrecipPage({
     };
   }, []);
 
-  const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[460px]' : 'h-[580px]';
-  const mapZoom = viewMode === 'phone' ? 6.2 : 7.0;
+  const mapHeight = 'h-[580px]';
+  const mapZoom = 7.0;
   const tfLabel =
     timeframe === '3d' ? '3-Day (72h)' : timeframe === '7d' ? '7-Day / Event Total' : '1-Day (24h)';
 
@@ -502,7 +499,7 @@ export function PrecipPage({
         data && (
           <>
             {/* Side-by-Side Full-Map Color-Filled Contour Maps */}
-            <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} gap-5`}>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
               <ArkansasBaseMap
                 title={`Most Likely Accumulation — ${tfLabel}`}
                 subtitle={`Continuous multi-model weighted median surface (peak ${data.max_most_likely_in.toFixed(2)}")`}
