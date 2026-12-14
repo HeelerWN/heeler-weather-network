@@ -1,97 +1,107 @@
 # Heeler Weather Network — Complete Maintainer & AI Handoff Guide
 
-> **Purpose:** Give this document to any future FOSS coding LLM (such as `qwen3.8:27b`, `qwen3.6:35b`, or `devstral-small-2:24b` via OpenCode / Roo Code / Cline / Aider) at the start of a session so it understands the entire system, hardware, architecture, design rules, caching guardrails, and GitHub release process without breaking anything.
+> **Purpose:** Give this document (also synced live to `/home/HeelerWN/Desktop/HeelerWN-Maintainer-Guide.md`) to any future FOSS coding LLM (such as `qwen3.8:27b`, `qwen3.6:35b`, or `devstral-small-2:24b` via OpenCode / Roo Code / Cline / Aider) at the start of a session so it understands the entire live system, hardware, architecture, multi-tier failover, design rules, security boundaries, and GitHub release process without breaking anything.
 
 ---
 
 ## 1. Project Identity & Non-Negotiable Rules
 
 - **Project Name:** Heeler Weather Network
-- **Public Domain:** `https://heelerwn.com` (hosted behind Cloudflare Tunnel + optional Cloudflare Edge Worker)
+- **Live Public Domains:** `https://heelerwn.com` and `https://www.heelerwn.com` (live via Cloudflare Tunnel `heeler-weather` → `http://127.0.0.1:8000`, with optional Cloudflare Edge Worker in `edge-worker/`)
 - **Contact / Admin Email:** `admin@heelerwn.com` (Cloudflare Email Routing)
 - **GitHub Repository:** `https://github.com/HeelerWN/heeler-weather-network` (Public, MIT License)
-- **Desktop Releases URL:** `https://github.com/HeelerWN/heeler-weather-network/releases/latest`
-- **PayPal Donate Button ID:** `W68MUXQBX9PRC` (`https://www.paypal.com/donate/?hosted_button_id=W68MUXQBX9PRC`) — **no** tracking `pixel.gif`.
-- **Geographic Forecast Domain:** Entire State of Arkansas + 50-mile border buffer in all directions (`32.29°N–37.21°N`, `95.52°W–88.79°W`, covering bordering parts of MO, TN, MS, LA, TX, OK). Map location dots should only highlight Arkansas cities (no dots outside AR unless clicked).
-- **100% FOSS & Open-Data Rule:** Every library, model, font, map tile, and weather feed inside the application MUST be Free & Open-Source Software or public-domain / open data. *(Explicit user exceptions outside the app: Cloudflare edge/tunnel hosting and NVIDIA Linux GPU drivers.)*
-- **Zero-Tracker Policy:** Never add Google Analytics, Facebook Pixel, PayPal `pixel.gif`, or commercial ad/tracking scripts.
-- **Independent Probabilistic Forecasting:** Never simply regurgitate a single website. Blend the 6-model Physics + AI hybrid (`NOAA GFS+HRRR`, `NOAA NBM 2.5km`, `ECMWF IFS`, `ECMWF AIFS AI`, `DWD ICON`, `CMC RDPS+GEM`) + 133-member ensembles (`IFS-ENS`, `AIFS-ENS`, `GEFS`), apply live ASOS bias correction + 30-day Arkansas verification calibration, and synthesize plain-English briefings with local FOSS Ollama (`gemma4:26b`).
-- **Automatic NWS Failover:** If Ollama or Open-Meteo is offline or rate-limited, the system MUST stay 100% operational via zero-quota NOAA/NWS Direct Grid backup (`nws.rs`) and Tier-2 official NWS Failover (`api.weather.gov` + `edge-worker/`).
+- **Desktop Releases URL:** `https://github.com/HeelerWN/heeler-weather-network/releases/latest` (latest published release: `v1.0.2`)
+- **PayPal Donate Button ID:** `W68MUXQBX9PRC` (`https://www.paypal.com/donate/?hosted_button_id=W68MUXQBX9PRC`, POST form) — **no** tracking `pixel.gif`.
+- **Geographic Forecast Domain:** Entire State of Arkansas + 50-mile border buffer in all directions (`32.29°N–37.21°N`, `95.52°W–88.79°W`, covering bordering parts of MO, TN, MS, LA, TX, OK). Map location dots only highlight Arkansas cities (no dots outside AR unless clicked).
+- **100% FOSS & Open-Data Rule:** Every library, model, font, map tile, push encryption crate, and weather feed inside the application MUST be Free & Open-Source Software or public-domain / open data. *(Explicit user exceptions outside the app: Cloudflare edge/tunnel/Access hosting and NVIDIA Linux GPU drivers.)*
+- **Zero-Tracker Policy:** Never add Google Analytics, Facebook Pixel, PayPal `pixel.gif`, Firebase/OneSignal push SDKs, or commercial ad/tracking scripts.
+- **Independent Probabilistic Forecasting:** Never simply regurgitate a single website. Blend the 6-model Physics + AI hybrid (`NOAA GFS+HRRR`, `NOAA NBM 2.5km`, `ECMWF IFS`, `ECMWF AIFS AI`, `DWD ICON`, `CMC RDPS+GEM`) + 133-member ensembles (`IFS-ENS`, `AIFS-ENS`, `GEFS`), apply live ASOS bias correction + 30-day Arkansas verification calibration, and synthesize plain-English briefings with local FOSS Ollama (`gemma4:26b` primary).
+- **Multi-Tier Automatic Redundancy (Must Never Break):**
+  - **Weather Model Data (4 tiers):** Open-Meteo 6-model + 133-member Ensembles → Direct Zero-Quota NOAA/NWS Gridpoints (`api.weather.gov`) → Independent **MET Norway Global ECMWF** (`api.met.no`) → **24-hour Stale SQLite Cache**.
+  - **Local AI LLM Chain (4 tiers):** `gemma4:26b` → `qwen3.6:35b` → `qwen3.5:4b` → Live NWS (or MET Norway ECMWF if NWS is also down) failover when Ollama itself is offline.
+  - **Severe Weather Alerts (2 tiers):** NOAA/NWS Alerts API (`api.weather.gov/alerts/active`) → **Iowa Environmental Mesonet (IEM) Live Storm-Based Warnings** (`mesonet.agron.iastate.edu/geojson/sbw.geojson`) so Warning Bar, Desktop Tray alerts, and Phone Web Push keep firing during NWS API outages.
 - **Life-Safety Rule:** Always preserve the disclaimer directing users to follow official National Weather Service warnings for tornadoes, flash floods, and life-safety decisions.
 
 ---
 
 ## 2. Host Hardware & Fedora 45 Environment
 
-- **OS:** Fedora Linux 45 (KDE Plasma Desktop Edition, Wayland), rootless Podman + systemd user services (`Linger=yes`)
-- **CPU / RAM:** AMD Ryzen 9 5900XT (16 cores / 32 threads), 62 GiB RAM
+- **OS:** Fedora Linux 45 (KDE Plasma Desktop Edition, Wayland), rootless Podman + systemd user services (`Linger=yes`, auto-start on boot)
+- **CPU / RAM:** AMD Ryzen 9 5900XT (16 cores / 32 threads), 62 GiB RAM, Corsair digital PSU (`corsairpsu` hwmon telemetry)
 - **GPUs (3× NVIDIA Ada Lovelace, 36 GB nominal VRAM):**
-  - **RTX 4080 (16 GB)** — headless compute
-  - **RTX 4070 Ti (12 GB)** — headless compute
-  - **RTX 4060 Ti (8 GB)** — drives KDE Plasma desktop + optional 3-GPU pool member
+  - **RTX 4080 (16 GB, `0000:0b:00.0`, `boot_vga=1`)** — motherboard primary boot/HDMI display GPU + primary Ollama compute (~2.9 GB VRAM remains free even with `gemma4:26b` + KDE running)
+  - **RTX 4070 Ti (12 GB, `0000:0c:00.0`)** — headless Ollama compute
+  - **RTX 4060 Ti (8 GB, `0000:03:00.0`)** — headless spare / optional 3-GPU pool member
 - **Workspace Path:** `/home/HeelerWN/Desktop/HeelerWN AI systm`
 - **Toolchains:** Rust (`~/.cargo/bin`), Node.js + pnpm (`~/.local/bin`), Python venv (`backend/.venv/bin/python`), GitHub CLI (`gh`, logged in as `HeelerWN`).
-- **Live Systemd User Services (`systemctl --user`):**
-  - `ollama.service` — Hardened rootless Podman Quadlet (`127.0.0.1:11434`, `OLLAMA_LLM_LIBRARY=cuda_v12`, `OLLAMA_NO_CLOUD=1`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_CONTEXT_LENGTH=32768`, `OLLAMA_MAX_LOADED_MODELS=1`).
-  - `heeler-weather.service` — Autonomous Rust Axum server (`127.0.0.1:8000`) serving both `/api/*` and the built React SPA (`frontend/dist`).
-  - `cloudflared.service` — Optional Cloudflare Tunnel exposing `127.0.0.1:8000` to `https://heelerwn.com` (setup via `infra/scripts/setup-cloudflare-tunnel.sh`).
+- **Live Systemd User Services (`systemctl --user`, all enabled & auto-start on boot):**
+  - `ollama.service` — Hardened rootless Podman Quadlet (`127.0.0.1:11434`, `OLLAMA_LLM_LIBRARY=cuda_v12`, `OLLAMA_NO_CLOUD=1`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_CONTEXT_LENGTH=32768`, `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_KEEP_ALIVE=24h`).
+  - `heeler-weather.service` — Autonomous Rust Axum server (`127.0.0.1:8000`) serving `/api/*`, `/sw.js` (no-cache), and the built React SPA (`frontend/dist`).
+  - `cloudflared.service` — Rootless Cloudflare Zero-Trust Tunnel (`heeler-weather`, token stored strictly locally at `~/.config/heeler-weather/cloudflared.env`, `chmod 600`) routing `https://heelerwn.com` & `https://www.heelerwn.com` → `127.0.0.1:8000`, and private `https://monitor.heelerwn.com` → `127.0.0.1:8787` (protected by Cloudflare Zero Trust Access).
+  - `heeler-ai-monitor.service` — **Strictly local-only / gitignored** Python 3 stdlib hardware, Ollama, GPU/CPU/PSU, upstream source health, and live log monitor (`127.0.0.1:8787`; verifies Cloudflare Access JWT + owner email allowlist for remote `monitor.heelerwn.com` access, blocks remote shutdown).
 - **GPU Pool Switcher:**
   ```bash
   ./infra/scripts/switch-ollama-pool.sh status   # Inspect active pool, loaded model, VRAM
   ./infra/scripts/switch-ollama-pool.sh 2gpu     # RTX 4080 + 4070 Ti (~23.2 GiB usable, fastest)
-  ./infra/scripts/switch-ollama-pool.sh 3gpu     # All 3 GPUs (~28.1 GiB usable, 1 GiB KDE margin)
+  ./infra/scripts/switch-ollama-pool.sh 3gpu     # All 3 GPUs (~28.1 GiB usable)
   ```
-- **Installed Ollama Models:** `gemma4:26b` (18.7 GB, primary weather briefing model), `qwen3.6:35b` (22.6 GB, fast MoE coding model), `qwen3.5:4b` (3.3 GB), `nomic-embed-text:latest` (0.3 GB).
-- **One-Click KDE Desktop Launcher:** `/home/HeelerWN/Desktop/Heeler-Weather-Network.desktop` → runs `infra/scripts/launch-heeler-weather.sh` (Start, Status, Restart, Stop/Free GPU VRAM).
+- **Installed Ollama Models:** `gemma4:26b` (18.7 GB, primary weather briefing model), `qwen3.6:35b` (22.6 GB, Tier-2 weather backup + fast MoE coding model), `qwen3.5:4b` (3.3 GB, Tier-3 ultra-fast backup), `nomic-embed-text:latest` (0.3 GB).
+- **KDE Desktop Shortcuts:**
+  - `/home/HeelerWN/Desktop/Heeler-Weather-Network.desktop` → runs `infra/scripts/launch-heeler-weather.sh` (Start, Status, Restart, Stop/Free GPU VRAM).
+  - `/home/HeelerWN/Desktop/Heeler-AI-Monitor.desktop` → opens the local-only AI/GPU/CPU/Upstream monitor window (`infra/scripts/launch-ai-monitor.sh`, gitignored).
+  - `/home/HeelerWN/Desktop/HeelerWN-Maintainer-Guide.md` → live symlink to this `MAINTAINER_HANDOFF.md`.
 
 ---
 
 ## 3. Complete Repository Map
 
 ### Rust Backend (`backend-rs/`)
-- `Cargo.toml` — Axum 0.8, Tokio, Reqwest, Rusqlite (bundled SQLite), Tower-HTTP (CORS + gzip + static `ServeDir`), Chrono.
-- `src/main.rs` — HTTP router, autonomous 24/7 background scheduler (15-min loop), shared SQLite-cached NWS/SPC helpers, `POST /api/feedback` (honeypot + 5/15m rate limit), loopback-only `GET /api/admin/feedback`.
-- `src/config.rs` — Env vars (`HEELER_BIND_ADDR`, `HEELER_OLLAMA_URL`, `HEELER_PRIMARY_MODEL`, `HEELER_DONATION_URL`, `HEELER_NWS_USER_AGENT`), 42 Arkansas + border hub definitions, domain bounding box.
+- `Cargo.toml` — Axum 0.8, Tokio, Reqwest, Rusqlite (bundled SQLite), Tower-HTTP (CORS + gzip + static `ServeDir`), Chrono, plus pure-Rust RustCrypto Web Push crates (`p256`, `aes-gcm`, `hkdf`, `sha2`, `base64`, `rand_core`).
+- `src/main.rs` — HTTP router, explicit `/sw.js` route with `Cache-Control: no-cache, no-store, must-revalidate`, autonomous 24/7 background scheduler (15-min loop), 90-second autonomous Web Push dispatcher, 3-tier weather model orchestration, shared SQLite-cached NWS/SPC helpers, `POST /api/feedback` (honeypot + 5/15m rate limit), loopback-only `GET /api/admin/feedback`, and Web Push endpoints (`GET /api/push/vapid-key`, `POST /api/push/{subscribe,unsubscribe,test}`).
+- `src/config.rs` — Env vars (`HEELER_BIND_ADDR`, `HEELER_OLLAMA_URL`, `HEELER_PRIMARY_MODEL`, `HEELER_FALLBACK_MODELS`, `HEELER_DONATION_URL`, `HEELER_NWS_USER_AGENT`), `model_failover_chain()`, 42 Arkansas + border hub definitions, domain bounding box.
 - `src/models.rs` — All JSON response structs (`HomeResponse`, `DailyForecast`, `HourlyForecast`, `AlertItem`, `PrecipMapResponse`, `SevereMapResponse`, `DroughtResponse`, `WildfireResponse`, `RiversResponse`, `StormReportsResponse`, `AirQualityResponse`, `VerificationScorecard`, `AboutResponse`).
-- `src/cache.rs` — SQLite WAL store (`backend-rs/data/heeler_cache.db`) with 5 tables:
-  1. `kv_cache` (TTL key-value store + stale fallback)
+- `src/cache.rs` — SQLite WAL store (`backend-rs/data/heeler_cache.db`, **24-hour stale fallback retention** in `maintain()`) with **7 tables**:
+  1. `kv_cache` (TTL key-value store + 24h stale fallback)
   2. `forecast_archive` (daily forecast snapshots)
   3. `verification_forecasts` (Day 1–3 forecasts for Heeler AI, NWS, and 6 models across 10 AR ASOS hubs)
   4. `verification_observations` (official IEM `AR_ASOS` daily High/Low/Precip observations)
   5. `feedback_submissions` (user suggestions & bug reports from the Feedback tab)
-  6. `push_subscriptions` & `push_sent_log` (RFC 8291/8292 Web Push phone/browser subscribers & alert deduplication)
-- `src/services/webpush.rs` — Pure-Rust RFC 8291 (`aes128gcm`) + RFC 8292 (VAPID ES256) Web Push engine; persistent P-256 keys stored at `backend-rs/data/vapid_keys.json` (`0600`, gitignored); 90-second autonomous severe-weather dispatcher (`GET /api/push/vapid-key`, `POST /api/push/subscribe`, `POST /api/push/unsubscribe`, `POST /api/push/test`).
-- `src/services/ensemble.rs` — 6-model Physics+AI blend, 133-member ensemble IQR fusion, spatial precipitation & severe maps, **15-min Open-Meteo HTTP 429 circuit breaker (`om_rate_limit_cooldown:v1`)**, `0.15°` model-grid coordinate snapping.
-- `src/services/nws.rs` — `resolve_point_location` (`0.05°` grid snap + 7-day SQLite cache), domain alerts with GeoJSON warning polygons & IBW tags, ASOS obs, WFO AFD, Tier-2 NWS failover, **zero-quota NOAA/NWS Direct Grid backup** (`fetch_nws_grid_as_ensemble` and `fetch_nws_spatial_precip_backup`).
-- `src/services/solar.rs` — Pure-Rust NOAA astronomical Sunrise & Sunset calculator (exact US Central CST/CDT DST rules, zero API calls). Populates Current, all 36 Hourly cards, and all 7 Daily rows in both primary & failover paths.
-- `src/services/ai_analyst.rs` — Local Ollama (`gemma4:26b`) meteorological briefing synthesis & health check.
+  6. `push_subscriptions` (RFC 8291/8292 Web Push device endpoints, keys, county, alert scope)
+  7. `push_sent_log` (per-alert + per-device deduplication)
+- `src/services/webpush.rs` — Pure-Rust RFC 8291 (`aes128gcm`) + RFC 8292 (VAPID ES256) Web Push engine; persistent P-256 keys stored at `backend-rs/data/vapid_keys.json` (`0600`, gitignored); works with iOS 16.4+ Home Screen Safari (`web.push.apple.com`), Android Chrome (FCM), and Firefox Autopush; auto-prunes `404`/`410` Gone subscriptions.
+- `src/services/ensemble.rs` — 6-model Physics+AI blend, 133-member ensemble IQR fusion, spatial precipitation & severe maps, **15-min Open-Meteo HTTP 429 circuit breaker (`om_rate_limit_cooldown:v1`)**, `0.15°` model-grid snapping, and **Tier-3 independent MET Norway ECMWF backup (`fetch_met_no_backup_ensemble`, 30m cached)**.
+- `src/services/nws.rs` — `resolve_point_location` (`0.05°` grid snap + 7-day SQLite cache), domain alerts with GeoJSON warning polygons & IBW tags + **automatic IEM Storm-Based Warnings mirror (`fetch_iem_sbw_backup_alerts`)** if `api.weather.gov` is down, ASOS obs, WFO AFD, Tier-2 NWS failover, and **zero-quota NOAA/NWS Direct Grid backup** (`fetch_nws_grid_as_ensemble` and `fetch_nws_spatial_precip_backup`).
+- `src/services/solar.rs` — Pure-Rust NOAA astronomical Sunrise & Sunset calculator (exact US Central CST/CDT DST rules, zero API calls). Populates Current, all 36 Hourly cards, and all 7 Daily rows in all primary & backup paths.
+- `src/services/ai_analyst.rs` — Local Ollama meteorological briefing synthesis walking `cfg.model_failover_chain()` (`gemma4:26b` → `qwen3.6:35b` → `qwen3.5:4b`) & health check.
 - `src/services/spc.rs` — NOAA SPC Day 1 categorical/tornado/wind/hail GeoJSON fetching & ray-casting point lookup.
-- `src/services/radar.rs` — Lists NEXRAD Level II scans from AWS S3 (`unidata-nexrad-level2`) and invokes `backend/radar_worker.py` (capped by 4-slot semaphore).
+- `src/services/radar.rs` — Pure-Rust AWS S3 listing for NEXRAD Level II (`unidata-nexrad-level2`) and `backend/radar_worker.py` invocation (capped by 4-slot semaphore).
 - `src/services/verification.rs` — 6-hourly IEM `AR_ASOS` observation ingestion + Day 1–3 forecast logging + rolling 30-day adaptive skill weighting.
 - `src/services/extras.rs` — Live SPC Local Storm Reports CSV (`today_{torn,hail,wind}.csv`), NOAA NWPS River Flood Gauges (`api.water.noaa.gov`), Open-Meteo AQI (`0.2°` cell).
 - `src/services/drought.rs` — U.S. Drought Monitor GeoJSON (`droughtmonitor.unl.edu`).
-- `src/services/wildfire.rs` — Arkansas Forestry Division wildfire danger & county burn ban scraper.
+- `src/services/wildfire.rs` — Arkansas Forestry Division wildfire danger & county burn ban scraper (`mip.agri.arkansas.gov/agtools/Forestry/Fire_Info`).
 - `src/services/history.rs` — "On This Day in Weather" (Arkansas-first via NWS Little Rock history, national fallback).
-- `data/*.geojson` — Static GIS boundaries (`ar_domain.geojson`, `ar_counties.geojson`, `ar_buffer_counties.geojson`). *(Tracked in git; `heeler_cache.db*` and `radar_cache/` are gitignored.)*
+- `data/*.geojson` — Static GIS boundaries (`ar_domain.geojson`, `ar_counties.geojson`, `ar_buffer_counties.geojson`). *(Tracked in git; `heeler_cache.db*`, `radar_cache/`, and `vapid_keys.json` are gitignored.)*
 
 ### Python Radar Worker (`backend/`)
 - `radar_worker.py` — Decodes raw NEXRAD Level II (`KLZK`, `KSRX`, `KNQA`, `KSHV`, `KSGF`, `KPAH`, `KDGX`) into **2048×2048 lossless 8-bit indexed-palette PNGs (`mode="P"` + `tRNS`)** (~115–415 KB, RadarScope-grade crispness, exact `cos(lat)` projection, 0°/360° wraparound fix, `_sr2_` cache key). Supports Base Reflectivity, Base Velocity, SRV, CC, ZDR, and Spectrum Width across elevation tilts.
 
 ### React / TypeScript Frontend (`frontend/`)
-- `src/App.tsx` — Root shell, sticky NWS Warning Bar + Header + Tabs, `Dark | Medium | Light` theme toggle, **web-only `Desktop | Tablet | Phone` mode switcher** (automatically hidden inside Tauri desktop via `!isTauriDesktop()`), global 2-min `/api/alerts` poller, visibility-aware silent auto-refresh, URL query sync (`?loc=&lat=&lon=&tab=`), Tauri tray event listeners.
+- `public/sw.js` & `src/main.tsx` — Lightweight PWA Service Worker (`heeler-shell-v2`), registered as `/sw.js?v=2` with `updateViaCache: 'none'`; handles `push` and `notificationclick` lock-screen severe weather alerts with vibration and `requireInteraction` for urgent warnings.
+- `src/App.tsx` — Root shell, **responsive sticky layout** (on **Phone & Tablet**, ONLY `<AlertBar>` is sticky while `<header>` scrolls off-screen so it never blocks half the mobile viewport; on **Desktop**, both Warning Bar and Header stay sticky), `Dark | Medium | Light` theme toggle, **web-only `Desktop | Tablet | Phone` mode switcher** (hidden inside Tauri desktop via `!isTauriDesktop()`), global 2-min `/api/alerts` poller, visibility-aware silent auto-refresh, URL query sync (`?loc=&lat=&lon=&tab=`), Tauri tray event listeners.
 - `src/desktop.ts` — Zero-dependency Tauri v2 bridge (`window.__TAURI__`, default desktop server `https://heelerwn.com`, automatic `127.0.0.1:8000` dev fallback, hometown sync to Rust tray monitor, public share URL builder).
-- `src/api.ts` — Typed `GET`/`POST` client + `resolveApiUrl()` (resolves relative `/api/radar/image/...` URLs against `https://heelerwn.com` inside the desktop app).
+- `src/api.ts` — Typed `GET`/`POST` client (`resolveApiUrl()`, plus `pushVapidKey`, `pushSubscribe`, `pushUnsubscribe`, `pushTest`).
 - `src/components/AlertBar.tsx` — Sticky expandable NWS Warning/Watch/Advisory banner.
 - `src/components/LocationSearch.tsx` — Offline search across 140+ Arkansas/border towns & ZIPs (`src/data/arkansasPlaces.ts`), Favorites pinning, and GPS `Locate`.
 - `src/components/ArkansasBaseMap.tsx` — Shared Leaflet map (`surfacePane`, `alertPane`, `countyPane`, fine zoom increments, `maxZoom: 13`, `detectRetina: true`, click-anywhere forecasting, live cursor range/bearing HUD).
 - `src/components/LiveRadarPanel.tsx` — Single & Dual side-by-side NEXRAD radar, 3–16 frame loop, Full Window & Full Screen 24/7 monitor (`gap-1`, ultra-slim `117px` toolbar, tilt dropdown, wheel zoom), live NWS Warning Polygons, confirmed SPC Storm Reports, `25/50/100 mi` Range Rings, and optional Web Audio alert chime.
+- `src/components/MobileInstallAndPushCard.tsx` — Step-by-step **iPhone & iPad (iOS 16.4+ Safari — explicitly requiring "Open as Web App" ON)** and **Android (Chrome/Edge — choosing "Install", not "Create shortcut", plus live `Install App Now` button)** Home Screen guides, paired with interactive **Lock-Screen Severe Weather Push Alerts** controls (*My County Only* vs *All Arkansas Severe + My County*, Enable/Update/Test/Disable).
 - `src/pages/HomePage.tsx` — Warm editorial hero card (Current temp, High/Low, **Sunrise & Sunset**, AQI pill, AI briefing, "On This Day in Weather"), **Hour-by-Hour Outlook** (placed **above** Radar; 3-col Phone / 4-col Tablet / horizontal Desktop strip; exact sunrise/sunset times on matching hour cards), **Live NEXRAD Radar**, and **7-Day Forecast** (explicit `LOW`/`HIGH` labels + **Sunrise & Sunset** on every row) + Severe Outlook summary.
 - `src/pages/PrecipPage.tsx` — Full-map NWS-color continuous accumulation contours (Most Likely & Worst-Case across 1d/3d/7d and Rain/Snow/Ice/Sleet), live NOAA NWPS River Flood Gauges overlay & cards/table.
 - `src/pages/SeverePage.tsx` — 0%–90% (5% step) Tornado, Damaging Wind, and Hail risk maps + optional SPC dashed contours + town arrival/end timing cards/table.
 - `src/pages/DroughtPage.tsx` — U.S. Drought Monitor map.
 - `src/pages/WildfirePage.tsx` — 75-county Arkansas Wildfire Risk & Burn Ban map + AQI bar.
-- `src/pages/AboutPage.tsx` — About the Project, **PayPal Donate card (`W68MUXQBX9PRC`) positioned directly under About the Project**, Rolling 30-Day Arkansas Accuracy Scorecard (Heeler AI vs. NWS), **Phone & Tablet Home Screen Install Guide (iOS Safari + Android Chrome) & Lock-Screen Web Push Alerts** (`MobileInstallAndPushCard.tsx` + `public/sw.js`), Native Desktop App Linux & Windows download links (`releases/latest`), Data Sources, and Disclaimer.
-- `src/pages/LearnPage.tsx` — Free Weather & Radar Guide (forecasts, watches vs. warnings & SPC 1–5 scale, all 6 radar products with light-silver `#eef2f6` bordered/labeled color scales, 4 real circled NOAA `KLZK` Arkansas radar examples **directly under** the radar explanations with lightbox zoom, searchable 29-term A–Z Glossary, and 12 verified free NOAA/NWS/NSSL/UCAR/FEMA links).
+- `src/pages/AboutPage.tsx` — About the Project, **PayPal Donate card (`W68MUXQBX9PRC`) directly under About the Project**, Rolling 30-Day Arkansas Accuracy Scorecard (Heeler AI vs. NWS), **Phone & Tablet Home Screen Install Guide & Lock-Screen Web Push Alerts**, Native Desktop App Linux & Windows download links (`releases/latest`), Data Sources, and Disclaimer.
+- `src/pages/LearnPage.tsx` — Free Weather & Radar Guide (forecasts, watches vs. warnings & SPC 1–5 scale, all 6 radar products with `#eef2f6` light-silver bordered/labeled color scales, 4 real circled NOAA `KLZK` Arkansas radar examples **directly under** the radar explanations with lightbox zoom, searchable 29-term A–Z Glossary, and 12 verified free NOAA/NWS/NSSL/UCAR/FEMA links).
 - `src/pages/FeedbackPage.tsx` — Suggestions & Feedback form (`POST /api/feedback`) with category pills, honeypot spam protection, and direct `admin@heelerwn.com` + GitHub Issues links.
 
 ### Native Desktop App (`desktop/` — Tauri v2, Rust)
@@ -101,25 +111,30 @@
 - `src-tauri/src/config.rs` — Persists server URL (default `https://heelerwn.com`), monitored hometown/county, and alert scope to OS app config dir (`desktop-config.json`).
 
 ### Cloudflare Edge & Infrastructure (`edge-worker/`, `infra/`, `.github/`)
-- `edge-worker/src/index.ts` — Cloudflare Worker proxying to origin with full route-aware Edge Caching (90s–24h), `POST /api/feedback` passthrough, and automatic Cloudflare-edge NWS failover if home power/internet goes out.
+- `edge-worker/src/index.ts` — Optional Cloudflare Worker proxying to origin with full route-aware Edge Caching (90s–24h, including `/api/push/vapid-key`), `POST /api/feedback` & `POST /api/push/*` passthrough, and automatic Cloudflare-edge NWS failover.
 - `.github/workflows/build-desktop.yml` — Builds Linux (`.rpm`, `.deb`, `.AppImage`) on `ubuntu-22.04` and Windows (`.exe`, `.msi`) on `windows-latest` on every `v*` tag push and publishes them automatically to GitHub Releases.
-- `infra/scripts/` — `launch-heeler-weather.sh`, `build-desktop.sh`, `rebuild-heeler-weather.sh`, `switch-ollama-pool.sh`, `setup-cloudflare-tunnel.sh`, `view-feedback.sh`.
+- `infra/scripts/` — Tracked scripts: `launch-heeler-weather.sh`, `build-desktop.sh`, `rebuild-heeler-weather.sh`, `switch-ollama-pool.sh`, `setup-cloudflare-tunnel.sh` (auto-extracts `eyJ...` JWT tokens), `view-feedback.sh`.
+  - **Local-Only / Gitignored Scripts (DO NOT COMMIT):** `infra/scripts/ai-monitor.py` and `infra/scripts/launch-ai-monitor.sh`.
 
 ---
 
-## 4. Critical UX & Efficiency Invariants (DO NOT BREAK)
+## 4. Critical UX, Efficiency & Security Invariants (DO NOT BREAK)
 
 1. **Tab Order:** `Home` → `Precipitation` → `Severe Weather` → `Drought` → `Wildfire & Burn Bans` → `About` → `Learn` → `Feedback`.
 2. **Theme & Device Controls:** `Dark | Medium | Light` always visible. `Desktop | Tablet | Phone` shown **ONLY** in web browsers (`!isTauriDesktop()`) and **hidden** in the downloadable desktop app.
-3. **Zero Side-Scrolling in Phone & Tablet Modes:** Never introduce `overflow-x-auto` containers that trigger horizontal scrollbars in `viewMode === 'phone'` or `viewMode === 'tablet'`. Use wrapped grids (`grid-cols-2`/`3`/`4`) and stacked cards for compact modes.
-4. **Home Layout Order:** Hero Card → **Hour-by-Hour Outlook** → **Live NEXRAD Weather Radar** → **7-Day Forecast** + Severe Outlook.
-5. **About Layout Order:** About the Project → **Support / Donate (PayPal `W68MUXQBX9PRC`)** immediately underneath → Accuracy Scorecard → Native Desktop App Downloads → Data Sources → Disclaimer.
-6. **Learn Layout Order:** Part 1 Forecasts → Part 2 Advisories/Watches/Warnings & SPC 1–5 → Part 3 Radar Products (with `#eef2f6` light-silver bordered/labeled swatch boxes) followed **directly underneath** by the 4 circled real Arkansas radar photos → Part 4 A–Z Glossary → Part 5 Vetted Free Links.
-7. **Rate-Limit & Anti-Ban Guardrails:**
+3. **Mobile Sticky Header Rule:** On `phone` and `tablet`, **ONLY `<AlertBar>` stays `sticky top-0`** — `<header>` MUST scroll off-screen so it never blocks half the mobile viewport. On `desktop`, both Warning Bar and Header stay sticky.
+4. **Zero Side-Scrolling in Phone & Tablet Modes:** Never introduce `overflow-x-auto` containers that trigger horizontal scrollbars in `viewMode === 'phone'` or `viewMode === 'tablet'`. Use wrapped grids (`grid-cols-2`/`3`/`4`) and stacked cards for compact modes.
+5. **Home Layout Order:** Hero Card → **Hour-by-Hour Outlook** → **Live NEXRAD Weather Radar** → **7-Day Forecast** + Severe Outlook.
+6. **About Layout Order:** About the Project → **Support / Donate (PayPal `W68MUXQBX9PRC`)** immediately underneath → Accuracy Scorecard → **Phone & Tablet Home Screen Guide + Web Push Alerts** → Native Desktop App Downloads → Data Sources → Disclaimer.
+7. **Learn Layout Order:** Part 1 Forecasts → Part 2 Advisories/Watches/Warnings & SPC 1–5 → Part 3 Radar Products (with `#eef2f6` light-silver bordered/labeled swatch boxes) followed **directly underneath** by the 4 circled real Arkansas radar photos → Part 4 A–Z Glossary → Part 5 Vetted Free Links.
+8. **Rate-Limit, Caching & Service Worker Guardrails:**
    - Never bypass SQLite caches (`get_cached_domain_alerts`, `get_cached_obs`, `get_cached_afd`, `get_cached_spc_day1`) inside request handlers.
-   - Keep `resolve_point_location` snapped to `0.05°` (7-day cache) and Open-Meteo snapped to `0.15°` (60m point / 3h spatial / 6h 133-member) with the 15-min HTTP 429 circuit breaker intact.
+   - Keep `resolve_point_location` snapped to `0.05°` (7-day cache), Open-Meteo snapped to `0.15°` (60m point / 3h spatial / 6h 133-member) with the 15-min HTTP 429 circuit breaker, MET Norway Tier-3 backup cached 30m, and `cache.maintain()` retaining 24h stale fallbacks.
    - Never add a second `/api/alerts` poller on the frontend (`App.tsx` owns the single 2-minute poller and passes `liveAlerts` down).
+   - Keep `/sw.js` served with `Cache-Control: no-cache, no-store, must-revalidate` so Cloudflare edge caching never serves a stale Service Worker to mobile browsers.
+9. **Security & Secrets Guardrails:**
    - Keep `/api/admin/feedback` strictly blocking proxied requests (`cf-connecting-ip`, `x-forwarded-for`, `x-real-ip`, `cf-ray` → `403`).
+   - **NEVER commit** `backend-rs/data/vapid_keys.json`, `~/.config/heeler-weather/cloudflared.env`, `infra/scripts/ai-monitor.py`, or `infra/scripts/launch-ai-monitor.sh` to GitHub.
 
 ---
 
@@ -140,12 +155,12 @@ cd frontend && pnpm build
 ### B. Update Rust Backend (`backend-rs/`)
 ```bash
 cd backend-rs
-cargo test                  # Must pass all tests with 0 warnings
+cargo test                  # 11 unit tests (Web Push RFC 8291/VAPID, solar, MET Norway, SPC, wildfire, cache)
 cargo build --release
 systemctl --user restart heeler-weather.service
 curl -fsS http://127.0.0.1:8000/api/health
 ```
-*(If you changed `HomeResponse` fields and want immediate refresh of cached homes, clear `home:%` rows in `backend-rs/data/heeler_cache.db` before restarting.)*
+*(Note: 2 harmless `generic-array` deprecation warnings from `aes-gcm 0.10` in `webpush.rs` are expected. If you change `HomeResponse` fields and want immediate refresh of cached homes, clear `home:%` rows in `backend-rs/data/heeler_cache.db` before restarting.)*
 
 ### C. Test Desktop App Rust Code & Build Local Fedora Installers
 ```bash
@@ -159,10 +174,11 @@ cd "/home/HeelerWN/Desktop/HeelerWN AI systm"
 ./infra/scripts/view-feedback.sh
 ```
 
-### E. Connect / Manage Cloudflare Tunnel (`https://heelerwn.com`)
+### E. Check All Live Services & Cloudflare Tunnel
 ```bash
-./infra/scripts/setup-cloudflare-tunnel.sh <CLOUDFLARE_TUNNEL_TOKEN>
-systemctl --user status cloudflared.service
+systemctl --user status ollama.service heeler-weather.service cloudflared.service heeler-ai-monitor.service
+# If adding a new subdomain on Cloudflare Tunnel and Fedora caches an old NXDOMAIN locally:
+resolvectl flush-caches
 ```
 
 ---
@@ -172,7 +188,7 @@ systemctl --user status cloudflared.service
 ### Normal Website / Backend Update (No New Desktop Installer Needed)
 ```bash
 cd "/home/HeelerWN/Desktop/HeelerWN AI systm"
-git status
+git status                  # Verify vapid_keys.json & ai-monitor.py are NOT listed!
 git add -A
 git commit -m "Describe your change clearly"
 git push origin main
@@ -207,7 +223,7 @@ Whenever you change `frontend/` or `desktop/` and want new downloadable Linux & 
    gh run watch "$RUN_ID" --repo HeelerWN/heeler-weather-network --exit-status
    gh release view v1.0.3 --repo HeelerWN/heeler-weather-network --json url,assets
    ```
-   GitHub Actions automatically compiles all 5 installers (`.exe`, `.msi`, `.rpm`, `.deb`, `.AppImage`) in ~5–6 minutes and attaches them to `https://github.com/HeelerWN/heeler-weather-network/releases/latest` (which your website's **About** page download buttons link to automatically!).
+   GitHub Actions automatically compiles all 5 installers (`.exe`, `.msi`, `.rpm`, `.deb`, `.AppImage`) in ~5–6 minutes and attaches them to `https://github.com/HeelerWN/heeler-weather-network/releases/latest` (which the website's **About** page download buttons link to automatically!).
 
 ---
 
@@ -215,6 +231,6 @@ Whenever you change `frontend/` or `desktop/` and want new downloadable Linux & 
 
 - **Primary Coding Model (`3gpu` or `2gpu` pool):** **`qwen3.8:27b`** (Apache 2.0, ~18 GB Q4_K_M — fits in `2gpu` 23.2 GiB with 32K context, or in `3gpu` 28.1 GiB with 64K+ context using `OLLAMA_KV_CACHE_TYPE=q8_0`). Best overall Rust + TypeScript + Tauri accuracy.
 - **Fast MoE Alternative (Already Installed!):** **`qwen3.6:35b`** (Apache 2.0, 22.6 GB, 3B active params — blazing fast streaming & frontend/multi-file edits in `3gpu` mode).
-- **Compact Agentic Specialist:** **`devstral-small-2:24b`** (Apache 2.0, ~15 GB — great tool-calling precision with maximum KV-cache headroom even in `2gpu` mode).
+- **Compact Agentic Specialist:** **`devstral-small-2:24b`** (Apache 2.0, ~15 GB — strong tool-calling precision with maximum KV-cache headroom even in `2gpu` mode).
 - **Recommended 100% FOSS Coding Harnesses on Fedora 45:** **OpenCode** (MIT, CLI), **Roo Code / Cline** in **VSCodium** (Apache-2.0, GUI), or **Aider** (Apache-2.0, Git-native CLI) pointed at `http://127.0.0.1:11434`.
-- **Important Note:** `heeler-weather.service` uses `gemma4:26b` on the same Ollama instance (`OLLAMA_MAX_LOADED_MODELS=1`). During a coding session, Ollama cleanly swaps models while cached forecasts (60m) and NWS failover keep `heelerwn.com` uninterrupted.
+- **Important Note:** `heeler-weather.service` runs `gemma4:26b` (with `qwen3.6:35b` / `qwen3.5:4b` fallbacks) on the same Ollama instance (`OLLAMA_MAX_LOADED_MODELS=1`). During a coding session, Ollama cleanly swaps models while cached forecasts (60m), NWS/MET Norway backups, and 24h stale SQLite cache keep `heelerwn.com` uninterrupted.
