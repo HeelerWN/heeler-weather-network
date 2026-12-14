@@ -276,9 +276,10 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
             // 1. Refresh primary Arkansas hub points every 90 minutes (every 6th tick)
             // Skips hubs already fresh in SQLite so PC/service restarts spend 0 extra Open-Meteo quota.
             if tick_count % 6 == 0 {
+                let (_, _, dp) = services::ai_analyst::arkansas_time_context();
                 let hubs = ["beebe-ar", "little-rock-ar", "fayetteville-ar", "jonesboro-ar"];
                 for hub_id in hubs {
-                    let key = format!("home:{}:primary", hub_id);
+                    let key = format!("home:{}:primary:{}", hub_id, dp);
                     if tick_count == 0 && state.cache.get_fresh::<HomeResponse>(&key).is_some() {
                         continue;
                     }
@@ -327,8 +328,9 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
 
             // 2. Refresh spatial precip (1d, 3d) & severe maps every 3 hours (every 12th tick; skips if already fresh on startup)
             if tick_count % 12 == 0 {
+                let (_, _, dp) = services::ai_analyst::arkansas_time_context();
                 for tf in ["1d", "3d"] {
-                    let key = format!("precip:{}:all:false", tf);
+                    let key = format!("precip:{}:all:false:{}", tf, dp);
                     if tick_count == 0 && state.cache.get_fresh::<Value>(&key).is_some() {
                         continue;
                     }
@@ -336,9 +338,10 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         state.cache.set(&key, &p, 10900);
                     }
                 }
-                if !(tick_count == 0 && state.cache.get_fresh::<Value>("severe:day1:false").is_some()) {
+                let sev_key = format!("severe:day1:false:{}", dp);
+                if !(tick_count == 0 && state.cache.get_fresh::<Value>(&sev_key).is_some()) {
                     if let Ok(s) = build_severe_response(&state, 1, false).await {
-                        state.cache.set("severe:day1:false", &s, 10900);
+                        state.cache.set(&sev_key, &s, 10900);
                     }
                 }
             }
@@ -561,10 +564,12 @@ async fn home_handler(
         find_location(q.location.as_deref())
     };
 
+    let (_, _, dp) = services::ai_analyst::arkansas_time_context();
     let cache_key = format!(
-        "home:{}:{}",
+        "home:{}:{}:{}",
         loc.id,
-        if q.simulate_ai_down { "failover" } else { "primary" }
+        if q.simulate_ai_down { "failover" } else { "primary" },
+        dp
     );
 
     if !q.force_refresh {
@@ -992,7 +997,8 @@ async fn precip_handler(
         _ => "all",
     };
 
-    let cache_key = format!("precip:{}:{}:{}", tf, pt, q.simulate_ai_down);
+    let (_, _, dp) = services::ai_analyst::arkansas_time_context();
+    let cache_key = format!("precip:{}:{}:{}:{}", tf, pt, q.simulate_ai_down, dp);
     if let Some(cached) = state.cache.get_fresh::<PrecipMapResponse>(&cache_key) {
         return (StatusCode::OK, Json(json!(cached)));
     }
@@ -1127,7 +1133,8 @@ async fn severe_handler(
     Query(q): Query<SevereQuery>,
 ) -> impl IntoResponse {
     let day = q.day.unwrap_or(1).clamp(1, 3);
-    let cache_key = format!("severe:day{}:{}", day, q.simulate_ai_down);
+    let (_, _, dp) = services::ai_analyst::arkansas_time_context();
+    let cache_key = format!("severe:day{}:{}:{}", day, q.simulate_ai_down, dp);
     if let Some(mut cached) = state.cache.get_fresh::<SevereMapResponse>(&cache_key) {
         if day == 1 {
             // Keep active SPC Mesoscale Discussions fresh (10-min TTL) without re-running Ollama

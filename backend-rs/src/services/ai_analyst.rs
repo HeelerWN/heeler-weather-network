@@ -1,6 +1,8 @@
 use crate::config::{AppConfig, LocationSpec};
 use crate::models::{AiBriefing, DailyForecast, ModelBiasEntry, SevereSummaryCard};
+use crate::services::solar;
 use anyhow::{anyhow, Result};
+use chrono::{Duration as ChronoDuration, Timelike, Utc};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -60,6 +62,23 @@ fn ordered_models_with_health(cfg: &AppConfig) -> Vec<String> {
     } else {
         healthy
     }
+}
+
+/// Returns `(local_time_label, daypart_description, daypart_slug)` for current Arkansas Central Time.
+pub fn arkansas_time_context() -> (String, &'static str, &'static str) {
+    let now_utc = Utc::now();
+    let offset_hrs = solar::us_central_offset_hours(now_utc.date_naive());
+    let tz_abbr = if offset_hrs == -5 { "CDT" } else { "CST" };
+    let local = now_utc + ChronoDuration::hours(offset_hrs as i64);
+    let hr = local.hour();
+    let time_label = format!("{} {}", local.format("%-I:%M %p"), tz_abbr);
+    let (desc, slug) = match hr {
+        5..=11 => ("morning", "morning"),
+        12..=16 => ("afternoon", "afternoon"),
+        17..=20 => ("evening", "evening"),
+        _ => ("late evening / overnight", "night"),
+    };
+    (time_label, desc, slug)
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,10 +154,14 @@ pub async fn synthesize_daily_briefing(
         .map(|t| t.chars().take(1400).collect::<String>())
         .unwrap_or_else(|| "Not available".into());
 
+    let (local_time_str, daypart_desc, _) = arkansas_time_context();
+
     let prompt = format!(
         r#"You are the lead meteorologist for Heeler Weather Network covering Arkansas and a 50-mile border buffer.
+Current Arkansas local time: {local_time} ({daypart}).
 Produce an original, independent probabilistic weather briefing for {city}, {state} ({county} County) — do NOT copy or regurgitate NWS text verbatim.
 Strictly ground every number in the verified multi-model data below. Never invent higher/lower temperatures or probabilities than given.
+Match the current time of day ({daypart}): NEVER say "Good morning" during the afternoon/evening/overnight or "Good evening" in the morning; frame timing appropriately for {local_time}.
 
 VERIFIED MULTI-MODEL ENSEMBLE DATA (Today {date}):
 - Calibrated High Range: {hi_min}–{hi_max}°F | Low Range: {lo_min}–{lo_max}°F
@@ -151,11 +174,13 @@ VERIFIED MULTI-MODEL ENSEMBLE DATA (Today {date}):
 Respond ONLY as valid JSON with exactly these keys:
 {{
   "headline": "concise 6-12 word meteorological headline",
-  "summary": "2-3 clear sentences explaining today's probabilistic forecast and what residents should expect",
+  "summary": "2-3 clear sentences explaining the forecast for this {daypart} and what residents should expect",
   "model_reasoning": "1-2 sentences explaining how our 6-model Physics + AI hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS, ECMWF AIFS, DWD ICON, CMC RDPS+GEM), 133-member ensembles, and live ASOS bias-correction shaped the temperature/precip ranges",
   "special_events": ["0 to 3 short tags like 'Morning Fog' or 'Sub-Freezing Low', empty array if none"],
   "confidence_note": "1 short sentence stating forecast confidence ({conf}%) and primary uncertainty driver"
 }}"#,
+        local_time = local_time_str,
+        daypart = daypart_desc,
         city = loc.name,
         state = loc.state,
         county = loc.county,
@@ -259,8 +284,11 @@ pub async fn synthesize_short_discussion(
         return Err(anyhow!("Forced NWS failover enabled"));
     }
 
+    let (local_time_str, daypart_desc, _) = arkansas_time_context();
     let prompt = format!(
         "You are a meteorologist for Heeler Weather Network covering Arkansas and a 50-mile buffer. \
+         Current Arkansas local time is {local_time_str} ({daypart_desc}). \
+         Match the current time of day ({daypart_desc}) — NEVER use a mismatched greeting like 'Good morning' in the afternoon/evening/overnight; if you include a greeting or time reference, match {daypart_desc}. \
          In 2-3 concise, plain-English sentences, summarize the {topic} outlook strictly from these verified model numbers (do not invent numbers):\n{facts}"
     );
 
