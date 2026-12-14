@@ -5,6 +5,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
+use tracing::warn;
 
 #[derive(Debug, Deserialize)]
 struct OllamaBriefingJson {
@@ -44,8 +45,9 @@ pub async fn check_ollama_health(client: &Client, cfg: &AppConfig) -> (bool, Vec
     (true, models)
 }
 
-/// Calls local FOSS Ollama (gemma4:26b) to synthesize an original, bias-corrected probabilistic
-/// weather briefing grounded strictly in our multi-model ensemble, live ASOS bias, and NWS AFD.
+/// Calls local FOSS Ollama (walking primary -> fallback models, e.g. gemma4:26b -> qwen3.6:35b -> qwen3.5:4b)
+/// to synthesize an original, bias-corrected probabilistic weather briefing.
+/// Returns `(AiBriefing, model_name_used)`.
 pub async fn synthesize_daily_briefing(
     client: &Client,
     cfg: &AppConfig,
@@ -54,7 +56,7 @@ pub async fn synthesize_daily_briefing(
     severe: &SevereSummaryCard,
     weights: &[ModelBiasEntry],
     afd_excerpt: Option<&str>,
-) -> Result<AiBriefing> {
+) -> Result<(AiBriefing, String)> {
     if cfg.force_nws_failover {
         return Err(anyhow!("Forced NWS failover enabled via config"));
     }
@@ -129,43 +131,63 @@ Respond ONLY as valid JSON with exactly these keys:
     );
 
     let url = format!("{}/api/generate", cfg.ollama_url);
-    let body = json!({
-        "model": cfg.primary_model,
-        "prompt": prompt,
-        "format": "json",
-        "think": false,
-        "stream": false,
-        "options": {
-            "num_predict": 380,
-            "temperature": 0.25
+    let mut last_err = anyhow!("No Ollama models configured");
+
+    for model_name in cfg.model_failover_chain() {
+        let body = json!({
+            "model": model_name,
+            "prompt": prompt,
+            "format": "json",
+            "think": false,
+            "stream": false,
+            "options": {
+                "num_predict": 380,
+                "temperature": 0.25
+            }
+        });
+
+        let attempt = async {
+            let resp: Value = client
+                .post(&url)
+                .timeout(Duration::from_secs(cfg.ollama_timeout_secs))
+                .json(&body)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+
+            let raw_text = resp
+                .get("response")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Ollama returned empty response"))?;
+
+            let parsed: OllamaBriefingJson = serde_json::from_str(raw_text)
+                .map_err(|e| anyhow!("Invalid JSON from Ollama ({}): {}", model_name, e))?;
+
+            Ok::<AiBriefing, anyhow::Error>(AiBriefing {
+                headline: parsed.headline,
+                summary: parsed.summary,
+                model_reasoning: parsed.model_reasoning,
+                special_events: parsed.special_events,
+                confidence_note: parsed.confidence_note,
+            })
         }
-    });
+        .await;
 
-    let resp: Value = client
-        .post(&url)
-        .timeout(Duration::from_secs(cfg.ollama_timeout_secs))
-        .json(&body)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+        match attempt {
+            Ok(briefing) => return Ok((briefing, model_name)),
+            Err(err) => {
+                warn!(
+                    "Ollama model '{}' failed daily briefing ({}); trying next backup model if available.",
+                    model_name, err
+                );
+                last_err = err;
+            }
+        }
+    }
 
-    let raw_text = resp
-        .get("response")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("Ollama returned empty response"))?;
-
-    let parsed: OllamaBriefingJson = serde_json::from_str(raw_text)
-        .map_err(|e| anyhow!("Invalid JSON from Ollama: {} | raw={}", e, raw_text))?;
-
-    Ok(AiBriefing {
-        headline: parsed.headline,
-        summary: parsed.summary,
-        model_reasoning: parsed.model_reasoning,
-        special_events: parsed.special_events,
-        confidence_note: parsed.confidence_note,
-    })
+    Err(last_err)
 }
 
 pub async fn synthesize_short_discussion(
@@ -184,33 +206,53 @@ pub async fn synthesize_short_discussion(
     );
 
     let url = format!("{}/api/generate", cfg.ollama_url);
-    let body = json!({
-        "model": cfg.primary_model,
-        "prompt": prompt,
-        "think": false,
-        "stream": false,
-        "options": {
-            "num_predict": 180,
-            "temperature": 0.25
+    let mut last_err = anyhow!("No Ollama models configured");
+
+    for model_name in cfg.model_failover_chain() {
+        let body = json!({
+            "model": model_name,
+            "prompt": prompt,
+            "think": false,
+            "stream": false,
+            "options": {
+                "num_predict": 180,
+                "temperature": 0.25
+            }
+        });
+
+        let attempt = async {
+            let resp: Value = client
+                .post(&url)
+                .timeout(Duration::from_secs(cfg.ollama_timeout_secs))
+                .json(&body)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+
+            let text = resp
+                .get("response")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Empty AI discussion from {}", model_name))?;
+
+            Ok::<String, anyhow::Error>(text)
         }
-    });
+        .await;
 
-    let resp: Value = client
-        .post(&url)
-        .timeout(Duration::from_secs(cfg.ollama_timeout_secs))
-        .json(&body)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+        match attempt {
+            Ok(text) => return Ok(text),
+            Err(err) => {
+                warn!(
+                    "Ollama model '{}' failed short discussion ({}); trying next backup model if available.",
+                    model_name, err
+                );
+                last_err = err;
+            }
+        }
+    }
 
-    let text = resp
-        .get("response")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("Empty AI discussion"))?;
-
-    Ok(text)
+    Err(last_err)
 }

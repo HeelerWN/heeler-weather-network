@@ -1473,9 +1473,338 @@ fn format_day_label(date_str: &str, idx: usize) -> String {
         .unwrap_or_else(|_| date_str.to_string())
 }
 
+fn map_met_no_symbol(sym: &str) -> (&'static str, &'static str, &'static str) {
+    let s = sym.to_lowercase();
+    if s.contains("thunder") {
+        ("Thunderstorms", "storm", "Thunderstorm")
+    } else if s.contains("snow") || s.contains("sleet") {
+        ("Snow / Wintry Mix", "snow", "Snow")
+    } else if s.contains("heavyrain") {
+        ("Heavy Rain", "rain", "Rain")
+    } else if s.contains("rain") || s.contains("drizzle") || s.contains("shower") {
+        ("Rain Showers", "rain", "Rain")
+    } else if s.contains("fog") {
+        ("Fog", "fog", "None")
+    } else if s.contains("partlycloudy") || s.contains("fair") {
+        ("Partly Cloudy", "partly", "None")
+    } else if s.contains("cloudy") {
+        ("Mostly Cloudy", "cloudy", "None")
+    } else {
+        ("Clear", "clear", "None")
+    }
+}
+
+/// Tier-3 independent FOSS/Open-Data global ECMWF backup via MET Norway (api.met.no).
+/// Used ONLY if both Open-Meteo (Tier 1) AND direct NOAA/NWS gridpoints (Tier 2) are unavailable.
+pub async fn fetch_met_no_backup_ensemble(
+    client: &Client,
+    cache: &CacheStore,
+    user_agent: &str,
+    loc: &LocationSpec,
+    obs: Option<&NwsObs>,
+) -> Result<PointEnsembleResult> {
+    let lat_snap = (loc.lat / 0.15).round() * 0.15;
+    let lon_snap = (loc.lon / 0.15).round() * 0.15;
+    let cache_key = format!("met_no_backup:v1:{:.2}:{:.2}", lat_snap, lon_snap);
+
+    let val: Value = if let Some(cached) = cache.get_fresh::<Value>(&cache_key) {
+        cached
+    } else {
+        let url = format!(
+            "https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={:.3}&lon={:.3}",
+            lat_snap, lon_snap
+        );
+        match client
+            .get(&url)
+            .header("User-Agent", user_agent)
+            .header("Accept", "application/json")
+            .timeout(std::time::Duration::from_secs(12))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let parsed: Value = resp.json().await?;
+                cache.set(&cache_key, &parsed, 1800); // 30-min cache
+                parsed
+            }
+            Ok(resp) => {
+                if let Some(stale) = cache.get_stale::<Value>(&cache_key) {
+                    stale
+                } else {
+                    return Err(anyhow!("MET Norway backup HTTP {}", resp.status()));
+                }
+            }
+            Err(e) => {
+                if let Some(stale) = cache.get_stale::<Value>(&cache_key) {
+                    stale
+                } else {
+                    return Err(anyhow!("MET Norway backup request failed: {}", e));
+                }
+            }
+        }
+    };
+
+    let series = val
+        .pointer("/properties/timeseries")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("MET Norway response missing timeseries"))?;
+    if series.is_empty() {
+        return Err(anyhow!("MET Norway timeseries empty"));
+    }
+
+    let now_utc = Utc::now();
+    let tz_offset = central_utc_offset_hours(now_utc);
+
+    let mut hourly: Vec<HourlyForecast> = Vec::new();
+    let mut daily_buckets: std::collections::BTreeMap<
+        String,
+        (Vec<f64>, Vec<f64>, Vec<f64>, Vec<String>),
+    > = std::collections::BTreeMap::new();
+
+    let mut first_temp_f: Option<f64> = None;
+    let mut first_rh: Option<f64> = None;
+    let mut first_wind_mph: Option<f64> = None;
+    let mut first_wind_deg: Option<f64> = None;
+    let mut first_cond: String = "Partly Cloudy".into();
+    let mut peak_gust_mph: i32 = 0;
+
+    for step in series {
+        let Some(t_str) = step.get("time").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(dt_utc) = chrono::DateTime::parse_from_rfc3339(t_str) else {
+            continue;
+        };
+        let dt_local = dt_utc.with_timezone(&Utc) + chrono::Duration::hours(tz_offset);
+        let date_str = dt_local.format("%Y-%m-%d").to_string();
+        let iso_local = dt_local.format("%Y-%m-%dT%H:%M").to_string();
+
+        let inst = step.pointer("/data/instant/details");
+        let temp_c = inst
+            .and_then(|d| d.get("air_temperature"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(15.0);
+        let temp_f = temp_c * 9.0 / 5.0 + 32.0;
+        let rh = inst
+            .and_then(|d| d.get("relative_humidity"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(60.0)
+            .clamp(5.0, 100.0);
+        let wind_ms = inst
+            .and_then(|d| d.get("wind_speed"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(3.0);
+        let wind_mph = wind_ms * 2.23694;
+        let wind_deg = inst
+            .and_then(|d| d.get("wind_from_direction"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(180.0);
+
+        let precip_mm = step
+            .pointer("/data/next_1_hours/details/precipitation_amount")
+            .and_then(|v| v.as_f64())
+            .or_else(|| {
+                step.pointer("/data/next_6_hours/details/precipitation_amount")
+                    .and_then(|v| v.as_f64())
+                    .map(|p| p / 6.0)
+            })
+            .unwrap_or(0.0);
+        let sym = step
+            .pointer("/data/next_1_hours/summary/symbol_code")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                step.pointer("/data/next_6_hours/summary/symbol_code")
+                    .and_then(|v| v.as_str())
+            })
+            .or_else(|| {
+                step.pointer("/data/next_12_hours/summary/symbol_code")
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or("partlycloudy_day");
+
+        let (cond, icon, ptype_raw) = map_met_no_symbol(sym);
+        let precip_chance = if precip_mm >= 2.0 {
+            80u8
+        } else if precip_mm >= 0.5 {
+            60u8
+        } else if precip_mm >= 0.1 {
+            35u8
+        } else if ptype_raw != "None" {
+            25u8
+        } else {
+            0u8
+        };
+
+        if first_temp_f.is_none() {
+            first_temp_f = Some(temp_f);
+            first_rh = Some(rh);
+            first_wind_mph = Some(wind_mph);
+            first_wind_deg = Some(wind_deg);
+            first_cond = cond.to_string();
+        }
+        peak_gust_mph = peak_gust_mph.max((wind_mph * 1.35).round() as i32);
+
+        if hourly.len() < 36 {
+            let sun = solar::sunrise_sunset_for_str(loc.lat, loc.lon, &date_str);
+            let hr = dt_local.format("%H").to_string().parse::<u32>().unwrap_or(12);
+            let is_sr = sun.as_ref().map(|s| s.sunrise_hour == hr).unwrap_or(false);
+            let is_ss = sun.as_ref().map(|s| s.sunset_hour == hr).unwrap_or(false);
+
+            let severity = if precip_mm >= 7.0 {
+                "Heavy"
+            } else if precip_mm >= 2.0 {
+                "Moderate"
+            } else if precip_mm >= 0.1 || precip_chance >= 20 {
+                "Light"
+            } else {
+                "None"
+            };
+
+            hourly.push(HourlyForecast {
+                time_iso: iso_local,
+                hour_label: dt_local.format("%-I %p").to_string(),
+                temp_min_f: (temp_f - 2.0).round() as i32,
+                temp_max_f: (temp_f + 2.0).round() as i32,
+                precip_chance_pct: quantize_5pct(precip_chance as f64),
+                precip_severity: severity.to_string(),
+                precip_type: if precip_chance >= 15 {
+                    if temp_f <= 32.0 { "Snow".into() } else { ptype_raw.to_string() }
+                } else {
+                    "None".into()
+                },
+                humidity_min_pct: (rh - 5.0).clamp(5.0, 100.0).round() as u8,
+                humidity_max_pct: (rh + 5.0).clamp(5.0, 100.0).round() as u8,
+                condition: cond.to_string(),
+                icon: icon.to_string(),
+                uv_index: 0.0,
+                wind_mph: wind_mph.round() as i32,
+                is_sunrise_hour: is_sr,
+                is_sunset_hour: is_ss,
+                sunrise_time: if is_sr { sun.as_ref().map(|s| s.sunrise_label.clone()) } else { None },
+                sunset_time: if is_ss { sun.as_ref().map(|s| s.sunset_label.clone()) } else { None },
+            });
+        }
+
+        let entry = daily_buckets
+            .entry(date_str)
+            .or_insert_with(|| (Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+        entry.0.push(temp_f);
+        entry.1.push(rh);
+        entry.2.push(precip_chance as f64);
+        entry.3.push(sym.to_string());
+    }
+
+    let mut weekly: Vec<DailyForecast> = Vec::new();
+    for (idx, (date_str, (temps, rhs, pops, syms))) in daily_buckets.into_iter().take(7).enumerate() {
+        let hi = temps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let lo = temps.iter().copied().fold(f64::INFINITY, f64::min);
+        let rh_min = rhs.iter().copied().fold(f64::INFINITY, f64::min).clamp(5.0, 100.0);
+        let rh_max = rhs.iter().copied().fold(f64::NEG_INFINITY, f64::max).clamp(5.0, 100.0);
+        let pop_max = pops.iter().copied().fold(0.0_f64, f64::max);
+        let rep_sym = syms.get(syms.len() / 2).map(|s| s.as_str()).unwrap_or("partlycloudy_day");
+        let (cond, icon, ptype_raw) = map_met_no_symbol(rep_sym);
+
+        let sun = solar::sunrise_sunset_for_str(loc.lat, loc.lon, &date_str);
+
+        let mut special_events = Vec::new();
+        if lo <= 32.0 {
+            special_events.push("Sub-Freezing Low".into());
+        }
+        if hi >= 95.0 {
+            special_events.push("Excessive Heat".into());
+        }
+
+        weekly.push(DailyForecast {
+            date: date_str.clone(),
+            day_label: format_day_label(&date_str, idx),
+            high_min_f: (hi - 2.0).round() as i32,
+            high_max_f: (hi + 2.0).round() as i32,
+            low_min_f: (lo - 2.0).round() as i32,
+            low_max_f: (lo + 2.0).round() as i32,
+            condition: cond.to_string(),
+            icon: icon.to_string(),
+            precip_chance_pct: quantize_5pct(pop_max),
+            precip_type: if pop_max >= 15.0 {
+                if lo <= 32.0 { "Snow / Mix".into() } else { ptype_raw.to_string() }
+            } else {
+                "None".into()
+            },
+            humidity_min_pct: rh_min.round() as u8,
+            humidity_max_pct: rh_max.round() as u8,
+            uv_index_max: None,
+            sunrise: sun.as_ref().map(|s| s.sunrise_label.clone()),
+            sunset: sun.as_ref().map(|s| s.sunset_label.clone()),
+            special_events,
+            confidence_pct: 74,
+        });
+    }
+
+    let today = weekly
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow!("MET Norway produced zero daily forecasts"))?;
+
+    let model_t = first_temp_f.unwrap_or(55.0);
+    let cur_temp = obs.and_then(|o| o.temp_f).unwrap_or(model_t);
+    let cur_rh = obs
+        .and_then(|o| o.humidity_pct)
+        .unwrap_or_else(|| first_rh.unwrap_or(60.0).round() as u8);
+    let cur_wind = obs
+        .and_then(|o| o.wind_mph)
+        .unwrap_or_else(|| first_wind_mph.unwrap_or(5.0));
+    let cur_dir = obs
+        .and_then(|o| o.wind_dir.clone())
+        .unwrap_or_else(|| degrees_to_cardinal(first_wind_deg.unwrap_or(180.0)));
+    let cur_dew = obs
+        .and_then(|o| o.dewpoint_f)
+        .unwrap_or_else(|| cur_temp - ((100.0 - cur_rh as f64) / 5.0));
+    let bias_f = obs.and_then(|o| o.temp_f).map(|ot| model_t - ot);
+
+    let current = CurrentConditions {
+        temp_f: (cur_temp * 10.0).round() / 10.0,
+        feels_like_f: (cur_temp * 10.0).round() / 10.0,
+        humidity_pct: cur_rh,
+        dewpoint_f: (cur_dew * 10.0).round() / 10.0,
+        wind_mph: (cur_wind * 10.0).round() / 10.0,
+        wind_dir: cur_dir,
+        condition: obs
+            .and_then(|o| o.description.clone())
+            .unwrap_or(first_cond),
+        uv_index: 0.0,
+        observation_station: loc.asos_station.clone(),
+        observed_at: obs.and_then(|o| o.observed_at.clone()),
+    };
+
+    Ok(PointEnsembleResult {
+        current,
+        today,
+        hourly,
+        weekly,
+        model_weights: vec![ModelBiasEntry {
+            model: "MET Norway ECMWF Global (Tier-3 Backup)".into(),
+            current_temp_f: Some((model_t * 10.0).round() / 10.0),
+            observed_temp_f: obs.and_then(|o| o.temp_f),
+            bias_f,
+            weight_pct: 100,
+        }],
+        peak_cape: 0,
+        peak_gust_mph,
+        storm_arrival: None,
+        storm_end: None,
+        ensemble_member_count: 1,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn met_no_symbol_maps_cleanly() {
+        assert_eq!(map_met_no_symbol("heavyrainshowersandthunder_day").1, "storm");
+        assert_eq!(map_met_no_symbol("lightrain").1, "rain");
+        assert_eq!(map_met_no_symbol("clearsky_day").1, "clear");
+    }
 
     #[test]
     fn quantize_strictly_steps_by_5_up_to_90() {

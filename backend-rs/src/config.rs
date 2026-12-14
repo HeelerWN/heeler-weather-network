@@ -28,6 +28,7 @@ pub struct AppConfig {
     pub bind_addr: String,
     pub ollama_url: String,
     pub primary_model: String,
+    pub fallback_models: Vec<String>,
     #[allow(dead_code)]
     pub fast_model: String,
     pub ollama_timeout_secs: u64,
@@ -43,12 +44,19 @@ impl AppConfig {
         let data_dir = env::var("HEELER_DATA_DIR").unwrap_or_else(|_| "data".to_string());
         let db_path = env::var("HEELER_DB_PATH")
             .unwrap_or_else(|_| format!("{}/heeler_cache.db", data_dir));
+        let fallback_models: Vec<String> = env::var("HEELER_FALLBACK_MODELS")
+            .unwrap_or_else(|_| "qwen3.6:35b,qwen3.5:4b".into())
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
 
         Self {
             bind_addr: env::var("HEELER_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8000".into()),
             ollama_url: env::var("HEELER_OLLAMA_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:11434".into()),
             primary_model: env::var("HEELER_PRIMARY_MODEL").unwrap_or_else(|_| "gemma4:26b".into()),
+            fallback_models,
             fast_model: env::var("HEELER_FAST_MODEL").unwrap_or_else(|_| "qwen3.5:4b".into()),
             ollama_timeout_secs: env::var("HEELER_OLLAMA_TIMEOUT_SECS")
                 .ok()
@@ -66,6 +74,17 @@ impl AppConfig {
                 "HeelerWeatherNetwork/1.0 (https://heelerwn.com; admin@heelerwn.com)".into()
             }),
         }
+    }
+
+    /// Ordered local FOSS LLM failover chain: primary model first, then unique fallbacks.
+    pub fn model_failover_chain(&self) -> Vec<String> {
+        let mut chain = vec![self.primary_model.clone()];
+        for m in &self.fallback_models {
+            if !chain.iter().any(|existing| existing == m) {
+                chain.push(m.clone());
+            }
+        }
+        chain
     }
 }
 

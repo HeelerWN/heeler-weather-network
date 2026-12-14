@@ -663,7 +663,11 @@ async fn build_home_forecast(
     }
 
     if !effective_cfg.force_nws_failover {
-        let (ens_opt, used_direct_nws_grid) = match services::ensemble::fetch_point_ensemble(
+        // 3-tier weather model source chain:
+        // Tier 1: Open-Meteo 6-model Physics + AI Hybrid + 133-member Ensembles
+        // Tier 2: Direct Zero-Quota NOAA/NWS Gridpoints (api.weather.gov)
+        // Tier 3: Independent MET Norway Global ECMWF (api.met.no)
+        let (ens_opt, data_tier) = match services::ensemble::fetch_point_ensemble(
             &state.http,
             &state.cache,
             &loc,
@@ -671,10 +675,10 @@ async fn build_home_forecast(
         )
         .await
         {
-            Ok(ens) => (Some(ens), false),
+            Ok(ens) => (Some(ens), "open_meteo"),
             Err(e) => {
                 warn!(
-                    "Open-Meteo multi-model ensemble unavailable ({}); switching to zero-quota direct NOAA/NWS grid backup for local AI.",
+                    "Open-Meteo multi-model ensemble unavailable ({}); switching to Tier-2 direct NOAA/NWS grid backup for local AI.",
                     e
                 );
                 match services::nws::fetch_nws_grid_as_ensemble(
@@ -686,10 +690,27 @@ async fn build_home_forecast(
                 )
                 .await
                 {
-                    Ok(nws_ens) => (Some(nws_ens), true),
+                    Ok(nws_ens) => (Some(nws_ens), "nws_grid"),
                     Err(e2) => {
-                        warn!("Direct NWS grid backup failed: {}", e2);
-                        (None, false)
+                        warn!(
+                            "Direct NWS grid backup failed ({}); switching to Tier-3 independent MET Norway ECMWF backup.",
+                            e2
+                        );
+                        match services::ensemble::fetch_met_no_backup_ensemble(
+                            &state.http,
+                            &state.cache,
+                            &state.cfg.nws_user_agent,
+                            &loc,
+                            obs.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok(met_ens) => (Some(met_ens), "met_no"),
+                            Err(e3) => {
+                                warn!("Tier-3 MET Norway backup also failed: {}", e3);
+                                (None, "none")
+                            }
+                        }
                     }
                 }
             }
@@ -716,7 +737,7 @@ async fn build_home_forecast(
             )
             .await
             {
-                Ok(mut ai_briefing) => {
+                Ok((mut ai_briefing, ai_model_used)) => {
                     let mut today = ens.today;
                     for ev in &ai_briefing.special_events {
                         if !today.special_events.contains(ev) {
@@ -746,32 +767,32 @@ async fn build_home_forecast(
                     )
                     .await;
 
-                    let mut models_used = if used_direct_nws_grid {
-                        vec!["NOAA NDFD/NBM Direct Grid (Zero-Quota Backup)".into()]
-                    } else {
-                        vec![
+                    let mut models_used = match data_tier {
+                        "nws_grid" => vec!["NOAA NDFD/NBM Direct Grid (Tier-2 Backup)".into()],
+                        "met_no" => vec!["MET Norway ECMWF Global (Tier-3 Backup)".into()],
+                        _ => vec![
                             "NOAA GFS+HRRR".into(),
                             "NOAA NBM 2.5km".into(),
                             "ECMWF IFS".into(),
                             "ECMWF AIFS (AI)".into(),
                             "DWD ICON".into(),
                             "CMC RDPS+GEM".into(),
-                        ]
+                        ],
                     };
-                    if ens.ensemble_member_count > 0 {
+                    if ens.ensemble_member_count > 1 {
                         models_used.push(format!(
                             "{}-Member Ensemble (IFS/AIFS/GEFS)",
                             ens.ensemble_member_count
                         ));
                     }
-                    models_used.push(format!("Local AI ({})", effective_cfg.primary_model));
+                    models_used.push(format!("Local AI ({})", ai_model_used));
 
                     return Ok(HomeResponse {
                         location: loc,
                         meta: FailoverMeta {
                             source_mode: "heeler_ai".into(),
                             ai_active: true,
-                            ai_model: Some(effective_cfg.primary_model.clone()),
+                            ai_model: Some(ai_model_used),
                             fallback_reason: None,
                             generated_at: Utc::now().to_rfc3339(),
                             models_used,
@@ -797,16 +818,39 @@ async fn build_home_forecast(
         }
     }
 
-    // Tier-2 Redundant Failover: Live National Weather Service (api.weather.gov)
-    let (current, today, hourly, weekly, detailed_summary) =
+    // Tier-2/3 Redundant Failover: Live National Weather Service (api.weather.gov),
+    // or independent MET Norway ECMWF if api.weather.gov is also offline.
+    let (current, today, hourly, weekly, detailed_summary, failover_label) = match
         services::nws::fetch_nws_failover_forecast(&state.http, &state.cfg.nws_user_agent, &loc)
+            .await
+    {
+        Ok((c, t, h, w, s)) => (c, t, h, w, s, "National Weather Service"),
+        Err(nws_err) => {
+            warn!(
+                "NWS failover forecast also unreachable ({}); falling back to independent MET Norway ECMWF.",
+                nws_err
+            );
+            let met = services::ensemble::fetch_met_no_backup_ensemble(
+                &state.http,
+                &state.cache,
+                &state.cfg.nws_user_agent,
+                &loc,
+                obs.as_ref(),
+            )
             .await?;
+            let summary = format!(
+                "MET Norway ECMWF global backup forecast for {}, {}: {} with highs around {}–{}°F and lows {}–{}°F.",
+                loc.name, loc.state, met.today.condition, met.today.high_min_f, met.today.high_max_f, met.today.low_min_f, met.today.low_max_f
+            );
+            (met.current, met.today, met.hourly, met.weekly, summary, "MET Norway ECMWF Global Backup")
+        }
+    };
     let severe_summary =
         services::ensemble::build_severe_summary(&spc, &loc, 0, 15, None, None);
     let reason = if simulate_ai_down {
-        "Simulated AI outage — showing automatic National Weather Service failover".to_string()
+        format!("Simulated AI outage — showing automatic {} failover", failover_label)
     } else {
-        "Local AI engine unavailable — automatically failed over to live National Weather Service data".to_string()
+        format!("Local AI engine unavailable — automatically failed over to live {} data", failover_label)
     };
 
     let on_this_day = services::history::fetch_on_this_day(

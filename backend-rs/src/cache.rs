@@ -163,11 +163,11 @@ impl CacheStore {
         }
     }
 
-    /// Prunes entries expired more than 6 hours ago (retaining recent stale fallback data)
-    /// and truncates the SQLite WAL so disk footprint stays compact during 24/7 operation.
+    /// Prunes entries expired more than 24 hours ago (retaining 24h stale fallback data
+    /// in case an upstream agency goes offline overnight) and truncates the SQLite WAL.
     pub fn maintain(&self) -> usize {
         let now = Utc::now().timestamp();
-        let grace_secs = 6 * 3600;
+        let grace_secs = 24 * 3600;
         let Ok(conn) = self.conn.lock() else {
             return 0;
         };

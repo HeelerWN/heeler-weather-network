@@ -113,17 +113,33 @@ pub async fn fetch_domain_alerts(
     user_agent: &str,
     loc: &LocationSpec,
 ) -> Result<Vec<AlertItem>> {
-    // Query Arkansas plus the 6 states touched by the 50-mile buffer
+    // Primary: official NOAA/NWS alerts API across Arkansas + 6 border states
     let url = "https://api.weather.gov/alerts/active?area=AR,MO,TN,MS,LA,TX,OK";
-    let val: Value = client
-        .get(url)
-        .header("User-Agent", user_agent)
-        .header("Accept", "application/geo+json")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let primary = async {
+        let val: Value = client
+            .get(url)
+            .header("User-Agent", user_agent)
+            .header("Accept", "application/geo+json")
+            .timeout(std::time::Duration::from_secs(12))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok::<Value, anyhow::Error>(val)
+    }
+    .await;
+
+    let val = match primary {
+        Ok(v) => v,
+        Err(primary_err) => {
+            tracing::warn!(
+                "Primary NOAA/NWS alerts API failed ({}); failing over to Iowa Mesonet (IEM) live Storm-Based Warnings mirror.",
+                primary_err
+            );
+            return fetch_iem_sbw_backup_alerts(client, loc).await;
+        }
+    };
 
     let features = val
         .get("features")
@@ -282,6 +298,132 @@ pub async fn fetch_domain_alerts(
         };
         (!a.local_match, cat_rank)
     });
+
+    Ok(alerts)
+}
+
+/// Independent FOSS backup alert mirror via Iowa Environmental Mesonet (IEM) live NWS Storm-Based Warnings.
+/// Used automatically whenever api.weather.gov experiences an outage so Tornado/Severe/Flash Flood alerts keep firing.
+async fn fetch_iem_sbw_backup_alerts(
+    client: &Client,
+    loc: &LocationSpec,
+) -> Result<Vec<AlertItem>> {
+    let url = "https://mesonet.agron.iastate.edu/geojson/sbw.geojson";
+    let val: Value = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let features = val
+        .get("features")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let domain_wfo_codes = ["LZK", "TSA", "MEG", "SHV", "JAN", "SGF", "PAH"];
+    let mut alerts = Vec::new();
+
+    for feat in features {
+        let Some(props) = feat.get("properties") else {
+            continue;
+        };
+        let wfo = props
+            .get("wfo")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_uppercase();
+        let geom = feat
+            .get("geometry")
+            .filter(|g| !g.is_null() && g.get("coordinates").is_some())
+            .cloned();
+        let geom_in_domain = geom
+            .as_ref()
+            .map(geometry_intersects_domain)
+            .unwrap_or(false);
+
+        if !(geom_in_domain || domain_wfo_codes.iter().any(|c| *c == wfo)) {
+            continue;
+        }
+
+        let event = props
+            .get("ps")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Severe Weather Warning")
+            .to_string();
+        let event_lc = event.to_lowercase();
+        let category = if event_lc.contains("warning") || event_lc.contains("emergency") {
+            "warning"
+        } else if event_lc.contains("watch") {
+            "watch"
+        } else if event_lc.contains("advisory") {
+            "advisory"
+        } else {
+            "statement"
+        }
+        .to_string();
+
+        let severity = if event_lc.contains("tornado") {
+            "Extreme"
+        } else if event_lc.contains("warning") {
+            "Severe"
+        } else {
+            "Moderate"
+        }
+        .to_string();
+
+        let id = props
+            .get("product_id")
+            .and_then(|v| v.as_str())
+            .map(|s| format!("iem-sbw-{}", s))
+            .unwrap_or_else(|| {
+                format!(
+                    "iem-sbw-{}-{}",
+                    wfo,
+                    props.get("eventid").and_then(|v| v.as_i64()).unwrap_or(0)
+                )
+            });
+
+        let area_desc = format!("NWS {} Forecast Area (via IEM Backup Mirror)", wfo);
+        let local_match = wfo == loc.wfo.to_uppercase();
+        let expires = props
+            .get("expire_utc")
+            .or_else(|| props.get("expire"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let effective = props
+            .get("issue")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        alerts.push(AlertItem {
+            id,
+            event: event.clone(),
+            severity,
+            urgency: "Immediate".into(),
+            certainty: "Observed".into(),
+            category,
+            headline: format!("{} issued by NWS {} (IEM Backup Feed)", event, wfo),
+            area_desc,
+            description: format!(
+                "Active {} reported via Iowa Environmental Mesonet backup mirror while NOAA api.weather.gov is temporarily unreachable. Monitor local radar and official NWS {} guidance.",
+                event, wfo
+            ),
+            instruction: Some("Take standard weather safety precautions for this warning area.".into()),
+            effective,
+            expires,
+            sender_name: format!("NWS {} (IEM Backup)", wfo),
+            local_match,
+            geometry: geom,
+            tornado_detection: None,
+            max_wind_gust: None,
+            max_hail_size: None,
+            storm_motion: None,
+        });
+    }
 
     Ok(alerts)
 }
