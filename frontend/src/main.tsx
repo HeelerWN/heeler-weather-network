@@ -14,6 +14,12 @@ createRoot(document.getElementById('root')!).render(
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    navigator.serviceWorker
+      .register('/sw.js?v=2', { updateViaCache: 'none' })
+      .then((reg) => {
+        // Trigger background update check so existing installs pick up Web Push immediately
+        reg.update().catch(() => {});
+      })
+      .catch(() => {});
   });
 }

@@ -214,8 +214,28 @@ async fn main() -> anyhow::Result<()> {
     let index_file = frontend_dir.join("index.html");
     if index_file.exists() {
         info!("Serving production frontend static assets from {:?}", frontend_dir);
+        let sw_path = frontend_dir.join("sw.js");
         let serve_dir = ServeDir::new(&frontend_dir).not_found_service(ServeFile::new(&index_file));
-        app = app.fallback_service(serve_dir);
+        app = app
+            .route(
+                "/sw.js",
+                get(move || {
+                    let sw_path = sw_path.clone();
+                    async move {
+                        let body = tokio::fs::read_to_string(&sw_path)
+                            .await
+                            .unwrap_or_default();
+                        (
+                            [
+                                (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+                                (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
+                            ],
+                            body,
+                        )
+                    }
+                }),
+            )
+            .fallback_service(serve_dir);
     } else {
         info!("Frontend dist not found at {:?}; running API-only mode", frontend_dir);
     }
