@@ -10,7 +10,7 @@
 - **Live Public Domains:** `https://heelerwn.com` and `https://www.heelerwn.com` (live via Cloudflare Tunnel `heeler-weather` → `http://127.0.0.1:8000`, with optional Cloudflare Edge Worker in `edge-worker/`)
 - **Contact / Admin Email:** `admin@heelerwn.com` (Cloudflare Email Routing)
 - **GitHub Repository:** `https://github.com/HeelerWN/heeler-weather-network` (Public, MIT License)
-- **Desktop Releases URL:** `https://github.com/HeelerWN/heeler-weather-network/releases/latest` (latest published release: `v1.0.2`)
+- **Desktop Releases URL:** `https://github.com/HeelerWN/heeler-weather-network/releases/latest` (latest published release: `v1.0.3`)
 - **PayPal Donate Button ID:** `W68MUXQBX9PRC` (`https://www.paypal.com/donate/?hosted_button_id=W68MUXQBX9PRC`, POST form) — **no** tracking `pixel.gif`.
 - **Geographic Forecast Domain:** Entire State of Arkansas + 50-mile border buffer in all directions (`32.29°N–37.21°N`, `95.52°W–88.79°W`, covering bordering parts of MO, TN, MS, LA, TX, OK). Map location dots only highlight Arkansas cities (no dots outside AR unless clicked).
 - **100% FOSS & Open-Data Rule:** Every library, model, font, map tile, push encryption crate, and weather feed inside the application MUST be Free & Open-Source Software or public-domain / open data. *(Explicit user exceptions outside the app: Cloudflare edge/tunnel/Access hosting and NVIDIA Linux GPU drivers.)*
@@ -156,7 +156,7 @@ cd frontend && pnpm build
 ### B. Update Rust Backend (`backend-rs/`)
 ```bash
 cd backend-rs
-cargo test                  # 11 unit tests (Web Push RFC 8291/VAPID, solar, MET Norway, SPC, wildfire, cache)
+cargo test                  # 15 unit tests (Web Push RFC 8291/VAPID, 429 Retry-After, Wind Chill/Dewpoint, solar, MET Norway, county matching, SPC, wildfire, cache)
 cargo build --release
 systemctl --user restart heeler-weather.service
 curl -fsS http://127.0.0.1:8000/api/health
