@@ -28,6 +28,10 @@ backend-rs/data/radar_cache/
 !*.env.example
 backend-rs/data/vapid_keys.json
 
+# Local-only host system monitor (never tracked in public repo)
+infra/scripts/ai-monitor.py
+infra/scripts/launch-ai-monitor.sh
+
 # OS / Editor files
 .DS_Store
 Thumbs.db
