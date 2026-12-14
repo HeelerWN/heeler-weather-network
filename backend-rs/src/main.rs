@@ -1235,25 +1235,29 @@ async fn build_severe_response(
             .collect()
     };
 
-    let points = if day == 1 {
-        match services::ensemble::fetch_domain_spatial_severe(
-            &state.http,
-            &state.cache,
-            &spc,
-        )
-        .await
-        {
-            Ok(pts) => pts,
-            Err(e) => {
+    let (points, ucar_frz_ft, severe_source) = if day == 1 {
+        // Tier 1 (Primary): Official NOAA/NCEP GFS 0.25° via UCAR/NSF THREDDS (zero Open-Meteo quota)
+        match services::ensemble::fetch_ucar_gfs_domain_severe(&state.http, &state.cache, &spc).await {
+            Ok((pts, frz)) => (pts, frz, "ucar_gfs"),
+            Err(e_ucar) => {
                 warn!(
-                    "Spatial severe multi-model unavailable ({}); synthesizing points directly from live NOAA SPC Day 1 polygons.",
-                    e
+                    "UCAR THREDDS NOAA GFS severe unavailable ({}); falling back to Tier-2 Open-Meteo multi-model.",
+                    e_ucar
                 );
-                synthesize_from_spc(&spc)
+                match services::ensemble::fetch_domain_spatial_severe(&state.http, &state.cache, &spc).await {
+                    Ok(pts) => (pts, None, "open_meteo"),
+                    Err(e_om) => {
+                        warn!(
+                            "Tier-2 Open-Meteo spatial severe also unavailable ({}); synthesizing points directly from live NOAA SPC Day 1 polygons.",
+                            e_om
+                        );
+                        (synthesize_from_spc(&spc), None, "spc_only")
+                    }
+                }
             }
         }
     } else {
-        synthesize_from_spc(&spc)
+        (synthesize_from_spc(&spc), None, "spc_outlook")
     };
 
     // Detect official SPC Hatched Significant Severe areas across Arkansas + 50-mile buffer
@@ -1292,7 +1296,7 @@ async fn build_severe_response(
     let max_h = points.iter().map(|p| p.hail_prob_pct).max().unwrap_or(0);
     let max_cape = points.iter().map(|p| p.peak_cape_jkg).max().unwrap_or(0);
     let max_gust = points.iter().map(|p| p.peak_gust_mph).max().unwrap_or(0);
-    let freezing_level_ft = extract_domain_freezing_level_ft(state, day);
+    let freezing_level_ft = ucar_frz_ft.or_else(|| extract_domain_freezing_level_ft(state, day));
 
     let cape_label = if day > 1 && max_cape == 0 {
         format!("Day {} SPC Outlook", day)
@@ -1399,9 +1403,17 @@ async fn build_severe_response(
     let mut models_used = vec![format!("SPC Day {} Outlooks", day)];
     if day == 1 {
         models_used.push("SPC Mesoscale Discussions".into());
-        models_used.push("NOAA GFS+HRRR".into());
-        models_used.push("ECMWF IFS".into());
-        models_used.push("DWD ICON".into());
+        match severe_source {
+            "ucar_gfs" => {
+                models_used.push("NOAA GFS 0.25° (UCAR THREDDS Primary)".into());
+            }
+            "open_meteo" => {
+                models_used.push("NOAA GFS+HRRR (Tier-2 Backup)".into());
+                models_used.push("ECMWF IFS".into());
+                models_used.push("DWD ICON".into());
+            }
+            _ => {}
+        }
     }
 
     Ok(SevereMapResponse {

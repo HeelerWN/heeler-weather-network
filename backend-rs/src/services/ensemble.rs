@@ -1019,6 +1019,185 @@ pub async fn fetch_domain_spatial_precip(
     Ok((points, max_likely, max_worst))
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct UcarGfsAnchor {
+    lat: f64,
+    lon: f64,
+    peak_cape: f64,
+    peak_gust_mph: f64,
+    min_frz_ft: f64,
+    avg_frz_ft: f64,
+}
+
+fn parse_ucar_gfs_csv(csv: &str, lat: f64, lon: f64) -> Option<UcarGfsAnchor> {
+    let mut peak_cape = 0.0_f64;
+    let mut peak_gust_mph = 0.0_f64;
+    let mut min_frz_ft = f64::INFINITY;
+    let mut frz_sum = 0.0_f64;
+    let mut frz_cnt = 0usize;
+    let mut rows = 0usize;
+
+    for (idx, line) in csv.lines().enumerate() {
+        if idx == 0 || line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        rows += 1;
+        if let Ok(cape) = cols[4].trim().parse::<f64>() {
+            if cape.is_finite() && cape >= 0.0 {
+                peak_cape = peak_cape.max(cape);
+            }
+        }
+        if let Ok(hgt_m) = cols[5].trim().parse::<f64>() {
+            if hgt_m.is_finite() && (0.0..=12000.0).contains(&hgt_m) {
+                let ft = hgt_m * 3.28084;
+                if ft < min_frz_ft {
+                    min_frz_ft = ft;
+                }
+                frz_sum += ft;
+                frz_cnt += 1;
+            }
+        }
+        if let Ok(gust_ms) = cols[6].trim().parse::<f64>() {
+            if gust_ms.is_finite() && gust_ms >= 0.0 {
+                peak_gust_mph = peak_gust_mph.max(gust_ms * 2.23694);
+            }
+        }
+    }
+
+    if rows == 0 {
+        return None;
+    }
+    let avg_frz_ft = if frz_cnt > 0 { frz_sum / frz_cnt as f64 } else { 12000.0 };
+    if !min_frz_ft.is_finite() {
+        min_frz_ft = avg_frz_ft;
+    }
+    Some(UcarGfsAnchor {
+        lat,
+        lon,
+        peak_cape,
+        peak_gust_mph,
+        min_frz_ft,
+        avg_frz_ft,
+    })
+}
+
+/// Primary zero-quota Severe Storm Environment loader using official NOAA/NCEP GFS 0.25°
+/// served directly via UCAR/NSF Unidata THREDDS (CAPE, 0°C Freezing Level, Surface Wind Gusts).
+/// Samples 5 Arkansas regional anchors (3h cached) and IDW-interpolates across all 49 cities
+/// alongside live NOAA SPC polygons — spending zero Open-Meteo quota.
+pub async fn fetch_ucar_gfs_domain_severe(
+    client: &Client,
+    cache: &CacheStore,
+    spc: &SpcBundle,
+) -> Result<(Vec<SeverePoint>, Option<i32>)> {
+    const ANCHORS: [(f64, f64); 5] = [
+        (34.90, -92.15), // Central AR (Little Rock / Beebe)
+        (36.15, -94.15), // NW AR (Fayetteville / Bentonville)
+        (35.85, -90.70), // NE AR (Jonesboro / Blytheville)
+        (33.55, -93.90), // SW AR (Texarkana / Mena)
+        (33.40, -92.10), // SE AR (El Dorado / Monticello)
+    ];
+
+    let raw_key = "ucar_gfs_severe:v1";
+    let anchors: Vec<UcarGfsAnchor> = if let Some(cached) = cache.get_fresh::<Vec<UcarGfsAnchor>>(raw_key) {
+        cached
+    } else {
+        crate::services::rate_limit::check_or_err("ucar_thredds")?;
+        let mut join_set = tokio::task::JoinSet::new();
+        for (lat, lon) in ANCHORS {
+            let client = client.clone();
+            join_set.spawn(async move {
+                let url = format!(
+                    "https://thredds.ucar.edu/thredds/ncss/grid/grib/NCEP/GFS/Global_0p25deg/Best?var=Convective_available_potential_energy_surface&var=Geopotential_height_zeroDegC_isotherm&var=Wind_speed_gust_surface&latitude={:.2}&longitude={:.2}&time_start=present&time_duration=PT36H&accept=csv",
+                    lat, lon
+                );
+                let resp = client
+                    .get(&url)
+                    .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
+                    .timeout(std::time::Duration::from_secs(12))
+                    .send()
+                    .await
+                    .ok()?;
+                let non429 = crate::services::rate_limit::check_response("ucar_thredds", resp, 300, 3600).ok()?;
+                let csv = non429.error_for_status().ok()?.text().await.ok()?;
+                parse_ucar_gfs_csv(&csv, lat, lon)
+            });
+        }
+        let mut fetched: Vec<UcarGfsAnchor> = Vec::with_capacity(ANCHORS.len());
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some(anchor)) = res {
+                fetched.push(anchor);
+            }
+        }
+        if fetched.len() >= 2 {
+            cache.set(raw_key, &fetched, 10800); // 3-hour shared NOAA GFS severe environment cache
+            fetched
+        } else if let Some(stale) = cache.get_stale::<Vec<UcarGfsAnchor>>(raw_key) {
+            stale
+        } else {
+            return Err(anyhow!("UCAR THREDDS NOAA GFS returned insufficient anchor points"));
+        }
+    };
+
+    let avg_frz = anchors.iter().map(|a| a.avg_frz_ft).sum::<f64>() / (anchors.len() as f64);
+    let regional_frz_ft = Some(((avg_frz / 100.0).round() * 100.0) as i32);
+
+    let locs = domain_locations();
+    let mut out = Vec::with_capacity(locs.len());
+    for loc in locs {
+        let spc_pt = evaluate_point(spc, loc.lat, loc.lon);
+        let cos_lat = loc.lat.to_radians().cos();
+        let mut w_sum = 0.0_f64;
+        let mut cape_sum = 0.0_f64;
+        let mut gust_sum = 0.0_f64;
+        let mut frz_sum = 0.0_f64;
+        for a in &anchors {
+            let d2 = (loc.lat - a.lat).powi(2) + ((loc.lon - a.lon) * cos_lat).powi(2) + 0.02;
+            let w = 1.0 / d2;
+            w_sum += w;
+            cape_sum += w * a.peak_cape;
+            gust_sum += w * a.peak_gust_mph;
+            frz_sum += w * a.min_frz_ft;
+        }
+        let peak_cape = cape_sum / w_sum;
+        let peak_gust = gust_sum / w_sum;
+        let min_frz_ft = frz_sum / w_sum;
+        let est_precip = if spc_pt.category != "NONE" && peak_cape >= 350.0 {
+            0.10
+        } else {
+            0.0
+        };
+        let (torn_p, torn_i, wind_p, wind_i, hail_p, hail_i) =
+            calibrate_severe_scores(&spc_pt, peak_cape, peak_gust, est_precip, min_frz_ft);
+
+        out.push(SeverePoint {
+            id: loc.id,
+            name: loc.name,
+            state: loc.state,
+            lat: loc.lat,
+            lon: loc.lon,
+            in_arkansas: loc.in_arkansas,
+            tornado_prob_pct: torn_p,
+            tornado_intensity: torn_i,
+            wind_prob_pct: wind_p,
+            wind_intensity: wind_i,
+            hail_prob_pct: hail_p,
+            hail_intensity: hail_i,
+            spc_category: spc_pt.category,
+            arrival_time: None,
+            end_time: None,
+            peak_cape_jkg: peak_cape.round() as i32,
+            peak_gust_mph: peak_gust.round() as i32,
+        });
+    }
+
+    Ok((out, regional_frz_ft))
+}
+
 /// Computes Heeler Weather Network's independent 0%-90% (5% step) Severe Weather Probabilities,
 /// 0-3 Intensity scale, and town arrival/end times across all 28 AR + 50-mile domain cities.
 pub async fn fetch_domain_spatial_severe(
@@ -1800,6 +1979,19 @@ pub async fn fetch_met_no_backup_ensemble(
         });
     }
 
+    let uv = crate::services::extras::fetch_epa_uv_or_estimate(
+        client,
+        cache,
+        &loc.name,
+        &loc.state,
+        loc.lat,
+        loc.lon,
+    )
+    .await;
+    if let Some(d0) = weekly.first_mut() {
+        d0.uv_index_max = Some(uv.max_uv_today);
+    }
+
     let today = weekly
         .first()
         .cloned()
@@ -1833,7 +2025,7 @@ pub async fn fetch_met_no_backup_ensemble(
         condition: obs
             .and_then(|o| o.description.clone())
             .unwrap_or(first_cond),
-        uv_index: 0.0,
+        uv_index: uv.current_uv,
         observation_station: loc.asos_station.clone(),
         observed_at: obs.and_then(|o| o.observed_at.clone()),
     };
@@ -1899,5 +2091,17 @@ mod tests {
         let (lo, hi, l1) = format_precip_range(1.25);
         assert!(hi > lo);
         assert!(l1.contains('–'));
+    }
+
+    #[test]
+    fn parses_ucar_gfs_ncss_csv() {
+        let csv = "\
+time,station,latitude[unit=\"degrees_north\"],longitude[unit=\"degrees_east\"],Convective_available_potential_energy_surface[unit=\"J/kg\"],Geopotential_height_zeroDegC_isotherm[unit=\"gpm\"],Wind_speed_gust_surface[unit=\"m/s\"]
+2026-12-15T00:00:00Z,GridPoint,35.000,-92.000,0.0,508.32,9.40
+2026-12-15T21:00:00Z,GridPoint,35.000,-92.000,420.0,1000.0,14.0";
+        let a = parse_ucar_gfs_csv(csv, 35.0, -92.0).expect("parses CSV");
+        assert!((a.peak_cape - 420.0).abs() < 0.1);
+        assert!((a.peak_gust_mph - 31.32).abs() < 0.2);
+        assert!(a.avg_frz_ft > 2400.0 && a.avg_frz_ft < 2550.0);
     }
 }

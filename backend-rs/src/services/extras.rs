@@ -308,24 +308,242 @@ pub async fn fetch_nwps_river_gauges(
     })
 }
 
-/// Fetches 60-minute cached US Air Quality Index (AQI), PM2.5, PM10, and Ozone for any point.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct AirNowAreaEntry {
+    area_name: String,
+    state: String,
+    lat: f64,
+    lon: f64,
+    us_aqi: i32,
+    parameter: String,
+    observed_at: String,
+    agency: String,
+    priority: u8, // 3 = live observation (O), 2 = today forecast (F, seq 0), 1 = yesterday (Y)
+}
+
+fn aqi_band_meta(us_aqi: i32) -> (&'static str, &'static str, &'static str) {
+    match us_aqi {
+        0..=50 => (
+            "Good",
+            "#22c55e",
+            "Clean air with little or no risk from smoke or ozone.",
+        ),
+        51..=100 => (
+            "Moderate",
+            "#eab308",
+            "Acceptable air quality; unusually sensitive individuals should monitor outdoor exertion.",
+        ),
+        101..=150 => (
+            "Unhealthy for Sensitive Groups",
+            "#f97316",
+            "Elevated smoke or ozone — people with asthma, heart, or lung conditions should reduce prolonged outdoor activity.",
+        ),
+        151..=200 => (
+            "Unhealthy",
+            "#ef4444",
+            "Everyone may experience respiratory irritation; limit strenuous outdoor activity.",
+        ),
+        201..=300 => (
+            "Very Unhealthy",
+            "#a855f7",
+            "Health alert — avoid prolonged outdoor exertion; keep windows closed.",
+        ),
+        _ => (
+            "Hazardous",
+            "#991b1b",
+            "Emergency air quality conditions — stay indoors with filtered air.",
+        ),
+    }
+}
+
+fn parse_epa_airnow_reporting_areas(text: &str) -> Vec<AirNowAreaEntry> {
+    const REGION_STATES: [&str; 7] = ["AR", "MO", "TN", "MS", "LA", "TX", "OK"];
+    let mut by_area: std::collections::HashMap<String, AirNowAreaEntry> = std::collections::HashMap::new();
+
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split('|').collect();
+        if cols.len() < 14 {
+            continue;
+        }
+        let state = cols[8].trim();
+        if !REGION_STATES.contains(&state) {
+            continue;
+        }
+        let Ok(lat) = cols[9].trim().parse::<f64>() else {
+            continue;
+        };
+        let Ok(lon) = cols[10].trim().parse::<f64>() else {
+            continue;
+        };
+        let Ok(aqi) = cols[12].trim().parse::<i32>() else {
+            continue;
+        };
+        if !(0..=500).contains(&aqi) {
+            continue;
+        }
+        // Only keep rows within a generous buffer around Arkansas
+        if !(29.5..=39.5).contains(&lat) || !(-98.0..=-86.5).contains(&lon) {
+            continue;
+        }
+
+        let data_type = cols[5].trim();
+        let seq = cols[4].trim();
+        let priority: u8 = match data_type {
+            "O" => 3, // Live observation
+            "F" if seq == "0" => 2, // Today forecast
+            "Y" => 1,
+            _ => continue,
+        };
+
+        let area_name = cols[7].trim().to_string();
+        let parameter = cols[11].trim().to_string();
+        let valid_date = cols[1].trim();
+        let valid_time = cols[2].trim();
+        let tz = cols[3].trim();
+        let observed_at = if !valid_time.is_empty() {
+            format!("{} {} {}", valid_date, valid_time, tz).trim().to_string()
+        } else {
+            format!("{} (EPA AirNow)", valid_date)
+        };
+        let agency = cols
+            .get(16)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "U.S. EPA AirNow".to_string());
+
+        let key = format!("{}|{}", area_name.to_lowercase(), state);
+        let replace = match by_area.get(&key) {
+            None => true,
+            Some(prev) => priority > prev.priority || (priority == prev.priority && aqi > prev.us_aqi),
+        };
+        if replace {
+            by_area.insert(
+                key,
+                AirNowAreaEntry {
+                    area_name,
+                    state: state.to_string(),
+                    lat,
+                    lon,
+                    us_aqi: aqi,
+                    parameter,
+                    observed_at,
+                    agency,
+                    priority,
+                },
+            );
+        }
+    }
+
+    by_area.into_values().collect()
+}
+
+async fn fetch_epa_airnow_aqi(
+    client: &Client,
+    cache: &CacheStore,
+    lat: f64,
+    lon: f64,
+) -> Result<AirQualityResponse> {
+    let raw_key = "epa_airnow_areas:v1";
+    let areas: Vec<AirNowAreaEntry> = if let Some(cached) = cache.get_fresh::<Vec<AirNowAreaEntry>>(raw_key) {
+        cached
+    } else {
+        crate::services::rate_limit::check_or_err("epa_airnow")?;
+        let url = "https://s3-us-west-1.amazonaws.com/files.airnowtech.org/airnow/today/reportingarea.dat";
+        match client
+            .get(url)
+            .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
+            .timeout(std::time::Duration::from_secs(12))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let text = crate::services::rate_limit::check_response("epa_airnow", resp, 300, 3600)?
+                    .error_for_status()?
+                    .text()
+                    .await?;
+                let parsed = parse_epa_airnow_reporting_areas(&text);
+                if !parsed.is_empty() {
+                    cache.set(raw_key, &parsed, 1800); // 30-min shared Arkansas+region EPA AirNow cache
+                    parsed
+                } else if let Some(stale) = cache.get_stale::<Vec<AirNowAreaEntry>>(raw_key) {
+                    stale
+                } else {
+                    return Err(anyhow::anyhow!("EPA AirNow returned no regional reporting areas"));
+                }
+            }
+            Err(e) => {
+                if let Some(stale) = cache.get_stale::<Vec<AirNowAreaEntry>>(raw_key) {
+                    stale
+                } else {
+                    return Err(e.into());
+                }
+            }
+        }
+    };
+
+    let cos_lat = lat.to_radians().cos();
+    let best = areas
+        .iter()
+        .min_by(|a, b| {
+            let da = ((a.lat - lat).powi(2) + ((a.lon - lon) * cos_lat).powi(2)).sqrt();
+            let db = ((b.lat - lat).powi(2) + ((b.lon - lon) * cos_lat).powi(2)).sqrt();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .ok_or_else(|| anyhow::anyhow!("No nearby EPA AirNow station found"))?;
+
+    let dist_mi = ((best.lat - lat).powi(2) + ((best.lon - lon) * cos_lat).powi(2)).sqrt() * 69.0;
+    if dist_mi > 200.0 {
+        return Err(anyhow::anyhow!("Nearest EPA AirNow area too far ({:.0} mi)", dist_mi));
+    }
+
+    let (category, color, base_note) = aqi_band_meta(best.us_aqi);
+    let health_note = format!(
+        "{} (Official {} · {}, {} · Primary: {})",
+        base_note, best.agency, best.area_name, best.state, best.parameter
+    );
+
+    Ok(AirQualityResponse {
+        lat,
+        lon,
+        us_aqi: best.us_aqi,
+        category: category.into(),
+        color: color.into(),
+        pm2_5: None,
+        pm10: None,
+        ozone_ugm3: None,
+        health_note,
+        observed_at: best.observed_at.clone(),
+    })
+}
+
+/// Fetches 60-minute cached US Air Quality Index (AQI):
+/// - Tier 1 (Primary): Official U.S. EPA AirNow / Arkansas DEQ ground monitors (zero quota, zero key)
+/// - Tier 2 (Backup): Open-Meteo CAMS Air Quality model
 pub async fn fetch_air_quality(
     client: &Client,
     cache: &CacheStore,
     lat: f64,
     lon: f64,
 ) -> Result<AirQualityResponse> {
-    let key = format!("aqi:v1:{:.1}:{:.1}", (lat * 5.0).round() / 5.0, (lon * 5.0).round() / 5.0);
+    let key = format!("aqi:v2:{:.1}:{:.1}", (lat * 5.0).round() / 5.0, (lon * 5.0).round() / 5.0);
     if let Some(cached) = cache.get_fresh::<AirQualityResponse>(&key) {
         return Ok(cached);
     }
+
+    // Tier 1: Official EPA AirNow / Arkansas DEQ ground-truth monitors
+    if let Ok(epa_resp) = fetch_epa_airnow_aqi(client, cache, lat, lon).await {
+        cache.set(&key, &epa_resp, 1800);
+        return Ok(epa_resp);
+    }
+
+    // Tier 2: Open-Meteo Air Quality model backup
     if crate::services::rate_limit::is_cooling_down("open_meteo_aqi")
         || crate::services::rate_limit::is_cooling_down("open_meteo")
     {
         if let Some(stale) = cache.get_stale::<AirQualityResponse>(&key) {
             return Ok(stale);
         }
-        return Err(anyhow::anyhow!("Open-Meteo AQI HTTP 429 cooldown active"));
+        return Err(anyhow::anyhow!("EPA AirNow unavailable and Open-Meteo AQI cooldown active"));
     }
 
     let url = format!(
@@ -369,38 +587,7 @@ pub async fn fetch_air_quality(
         .map(|s| s.to_string())
         .unwrap_or_else(|| Utc::now().to_rfc3339());
 
-    let (category, color, health_note) = match us_aqi {
-        0..=50 => (
-            "Good",
-            "#22c55e",
-            "Clean air with little or no risk from smoke or ozone.",
-        ),
-        51..=100 => (
-            "Moderate",
-            "#eab308",
-            "Acceptable air quality; unusually sensitive individuals should monitor outdoor exertion.",
-        ),
-        101..=150 => (
-            "Unhealthy for Sensitive Groups",
-            "#f97316",
-            "Elevated smoke or ozone — people with asthma, heart, or lung conditions should reduce prolonged outdoor activity.",
-        ),
-        151..=200 => (
-            "Unhealthy",
-            "#ef4444",
-            "Everyone may experience respiratory irritation; limit strenuous outdoor activity.",
-        ),
-        201..=300 => (
-            "Very Unhealthy",
-            "#a855f7",
-            "Health alert — avoid prolonged outdoor exertion; keep windows closed.",
-        ),
-        _ => (
-            "Hazardous",
-            "#991b1b",
-            "Emergency air quality conditions — stay indoors with filtered air.",
-        ),
-    };
+    let (category, color, health_note) = aqi_band_meta(us_aqi);
 
     let resp = AirQualityResponse {
         lat,
@@ -416,4 +603,168 @@ pub async fn fetch_air_quality(
     };
     cache.set(&key, &resp, 3600);
     Ok(resp)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct EpaUvSummary {
+    pub current_uv: f64,
+    pub max_uv_today: f64,
+    /// Hourly UV by local 24h hour (0..23)
+    pub hourly_uv: Vec<(u32, f64)>,
+}
+
+/// Fetches official U.S. EPA Envirofacts Hourly UV Index for a city/state (zero API key, 6h cached).
+/// Falls back to an astronomical solar-elevation clear-sky UV estimate if EPA lacks the village name.
+pub async fn fetch_epa_uv_or_estimate(
+    client: &Client,
+    cache: &CacheStore,
+    city: &str,
+    state: &str,
+    lat: f64,
+    lon: f64,
+) -> EpaUvSummary {
+    let clean_city: String = city
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+        .collect();
+    let city_slug = clean_city.trim().replace(' ', "%20");
+    let st = state.trim().to_uppercase();
+    let key = format!("epa_uv:v1:{}:{}", clean_city.trim().to_lowercase(), st);
+
+    if let Some(cached) = cache.get_fresh::<EpaUvSummary>(&key) {
+        return cached;
+    }
+
+    if !city_slug.is_empty() && st.len() == 2 && !crate::services::rate_limit::is_cooling_down("epa_uv") {
+        let url = format!(
+            "https://data.epa.gov/efservice/getEnvirofactsUVHOURLY/CITY/{}/STATE/{}/JSON",
+            city_slug, st
+        );
+        if let Ok(resp) = client
+            .get(&url)
+            .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
+            .timeout(std::time::Duration::from_secs(6))
+            .send()
+            .await
+        {
+            if let Ok(non429) = crate::services::rate_limit::check_response("epa_uv", resp, 300, 3600) {
+                if let Ok(ok_resp) = non429.error_for_status() {
+                    if let Ok(rows) = ok_resp.json::<Vec<Value>>().await {
+                        if let Some(summary) = parse_epa_uv_rows(&rows) {
+                            cache.set(&key, &summary, 21600); // 6h cache
+                            return summary;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Zero-network astronomical solar-elevation UV estimate fallback
+    estimate_clear_sky_uv(lat, lon)
+}
+
+fn parse_epa_uv_rows(rows: &[Value]) -> Option<EpaUvSummary> {
+    use chrono::Timelike;
+    if rows.is_empty() {
+        return None;
+    }
+    let mut hourly = Vec::new();
+    let mut max_uv = 0.0_f64;
+    for r in rows {
+        let uv = r.get("UV_VALUE").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+        if uv > max_uv {
+            max_uv = uv;
+        }
+        if let Some(dt_str) = r.get("DATE_TIME").and_then(|v| v.as_str()) {
+            // Format: "Dec/14/2026 07 AM"
+            let parts: Vec<&str> = dt_str.split_whitespace().collect();
+            if parts.len() >= 3 {
+                if let Ok(mut hr) = parts[1].parse::<u32>() {
+                    let ampm = parts[2].to_uppercase();
+                    if ampm == "PM" && hr < 12 {
+                        hr += 12;
+                    } else if ampm == "AM" && hr == 12 {
+                        hr = 0;
+                    }
+                    hourly.push((hr, uv));
+                }
+            }
+        }
+    }
+    if hourly.is_empty() {
+        return None;
+    }
+    let now_utc = Utc::now();
+    let off = crate::services::solar::us_central_offset_hours(now_utc.date_naive());
+    let local_hr = (now_utc + chrono::Duration::hours(off as i64)).hour();
+    let current_uv = hourly
+        .iter()
+        .find(|(h, _)| *h == local_hr)
+        .map(|(_, u)| *u)
+        .unwrap_or(0.0);
+
+    Some(EpaUvSummary {
+        current_uv,
+        max_uv_today: max_uv,
+        hourly_uv: hourly,
+    })
+}
+
+fn estimate_clear_sky_uv(lat: f64, lon: f64) -> EpaUvSummary {
+    use chrono::{Datelike, Timelike};
+    let now_utc = Utc::now();
+    let d = now_utc.date_naive();
+    let doy = d.ordinal() as f64;
+    let decl = (-23.44_f64).to_radians() * ((2.0 * std::f64::consts::PI / 365.0) * (doy + 10.0)).cos();
+    let lat_r = lat.to_radians();
+    let off = crate::services::solar::us_central_offset_hours(d) as f64;
+    let local_hr_now = (now_utc + chrono::Duration::hours(off as i64)).hour();
+
+    let mut hourly = Vec::new();
+    let mut max_uv = 0.0_f64;
+    for hr in 0..24u32 {
+        let solar_time = (hr as f64) + 0.5 + (lon - off * 15.0) / 15.0;
+        let ha = ((solar_time - 12.0) * 15.0).to_radians();
+        let sin_elev = (lat_r.sin() * decl.sin() + lat_r.cos() * decl.cos() * ha.cos()).max(0.0);
+        // Clear-sky empirical UV curve calibrated to mid-latitude U.S. (~11.5 at overhead sun)
+        let uv = if sin_elev > 0.05 {
+            ((11.5 * sin_elev.powf(1.25)) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        if uv > max_uv {
+            max_uv = uv;
+        }
+        hourly.push((hr, uv));
+    }
+    let current_uv = hourly
+        .iter()
+        .find(|(h, _)| *h == local_hr_now)
+        .map(|(_, u)| *u)
+        .unwrap_or(0.0);
+    EpaUvSummary {
+        current_uv,
+        max_uv_today: max_uv,
+        hourly_uv: hourly,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_epa_airnow_arkansas_reporting_areas() {
+        let sample = "\
+12/14/26|12/13/26||CST|-1|Y|Y|Little Rock-North Little Rock|AR|34.7220|-92.3540|PM2.5|31|Good|No||Arkansas Department of Environmental Quality
+12/14/26|12/14/26|16:00|CST|0|O|Y|Little Rock-North Little Rock|AR|34.7220|-92.3540|OZONE|28|Good|No||Arkansas Department of Environmental Quality
+12/14/26|12/14/26|16:00|CST|0|O|Y|Arkadelphia-Caddo Valley|AR|34.1800|-93.1000|OZONE|29|Good|No||Arkansas Department of Environmental Quality";
+        let areas = parse_epa_airnow_reporting_areas(sample);
+        assert_eq!(areas.len(), 2);
+        let lr = areas.iter().find(|a| a.area_name.contains("Little Rock")).unwrap();
+        // Prefers live Observation (O, priority 3) over Yesterday (Y, priority 1)
+        assert_eq!(lr.us_aqi, 28);
+        assert_eq!(lr.priority, 3);
+    }
 }

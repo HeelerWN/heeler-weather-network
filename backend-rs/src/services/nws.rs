@@ -880,8 +880,31 @@ pub async fn fetch_nws_grid_as_ensemble(
     loc: &LocationSpec,
     obs: Option<&NwsObs>,
 ) -> Result<PointEnsembleResult> {
-    let (current, mut today, mut hourly, mut weekly, _summary) =
+    let (mut current, mut today, mut hourly, mut weekly, _summary) =
         fetch_nws_failover_forecast(client, user_agent, loc).await?;
+
+    // Populate UV Index from official U.S. EPA Envirofacts Hourly UV (with clear-sky solar fallback)
+    let uv = crate::services::extras::fetch_epa_uv_or_estimate(
+        client,
+        cache,
+        &loc.name,
+        &loc.state,
+        loc.lat,
+        loc.lon,
+    )
+    .await;
+    current.uv_index = uv.current_uv;
+    today.uv_index_max = Some(uv.max_uv_today);
+    if let Some(d0) = weekly.first_mut() {
+        d0.uv_index_max = Some(uv.max_uv_today);
+    }
+    for h in &mut hourly {
+        if let Ok(dt) = DateTime::<FixedOffset>::parse_from_rfc3339(&h.time_iso) {
+            if let Some((_, u)) = uv.hourly_uv.iter().find(|(hr, _)| *hr == dt.hour()) {
+                h.uv_index = *u;
+            }
+        }
+    }
 
     let adaptive = cache.compute_adaptive_calibration(&loc.asos_station, 30);
     let model_now_f = hourly.first().map(|h| ((h.temp_min_f + h.temp_max_f) as f64) / 2.0);
