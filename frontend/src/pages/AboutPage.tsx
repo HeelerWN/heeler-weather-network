@@ -76,10 +76,12 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
         <p className="text-sm text-slate-600 dark:text-slate-300 mt-3 leading-relaxed">
           Rather than re-packaging single-source forecasts from existing weather websites, Heeler Weather Network
           blends a 6-model Physics + AI hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS, ECMWF AIFS AI, DWD ICON,
-          and CMC RDPS+GEM) with 133-member probabilistic ensembles (ECMWF IFS-ENS, AIFS-ENS, and NOAA GEFS), audits
-          them in real time against live surface ASOS/METAR observations and rolling 30-day Arkansas verification, and
-          synthesizes calibrated probabilistic forecasts on self-hosted Free & Open-Source Software (FOSS) AI hardware
-          running a Rust backend.
+          and CMC RDPS+GEM) with 133-member probabilistic ensembles (ECMWF IFS-ENS, AIFS-ENS, and NOAA GEFS), anchors
+          temperatures and precipitation in real time against live surface ASOS/METAR observations and rolling 30-day
+          Arkansas verification, pairs them directly with official NOAA NEXRAD Level II dual-pol radar (with live beam
+          height), SPC Day 1–3 outlooks &amp; Mesoscale Discussions, WPC Flash Flood outlooks, UCAR/NOAA GFS severe
+          diagnostics, and EPA AirNow/Arkansas DEQ air-quality monitors, and synthesizes plain-English briefings on
+          self-hosted Free &amp; Open-Source Software (FOSS) AI hardware running a Rust backend.
         </p>
 
         {/* Live System & Redundancy Health */}
@@ -98,13 +100,13 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
 
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4">
             <div className="flex items-center gap-2 text-xs font-bold text-slate-500 dark:text-slate-400">
-              <ShieldCheck className="w-4 h-4 text-emerald-500" /> Redundant Failover
+              <ShieldCheck className="w-4 h-4 text-emerald-500" /> Multi-Tier Redundancy
             </div>
             <p className="text-lg font-extrabold mt-1 text-emerald-600 dark:text-emerald-400">
-              Active (NWS + Cloudflare)
+              4-Tier Auto-Failover
             </p>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-              Auto-switches to live NWS data if local AI is offline
+              Direct NWS, MET Norway, EPA/UCAR, IEM &amp; Cloudflare backup
             </p>
           </div>
 
