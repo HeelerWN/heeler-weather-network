@@ -750,6 +750,7 @@ export function App() {
               homeData && (
                 <HomePage
                   data={homeData}
+                  liveAlerts={liveAlerts.length > 0 ? liveAlerts : homeData.alerts}
                   aqi={aqiData}
                   dark={dark}
                   viewMode={effectiveViewMode}

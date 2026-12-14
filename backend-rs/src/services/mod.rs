@@ -5,6 +5,7 @@ pub mod extras;
 pub mod history;
 pub mod nws;
 pub mod radar;
+pub mod solar;
 pub mod spc;
 pub mod verification;
 pub mod wildfire;

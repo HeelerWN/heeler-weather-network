@@ -18,10 +18,11 @@ import {
   Wind,
 } from 'lucide-react';
 import { LiveRadarPanel } from '../components/LiveRadarPanel';
-import type { AirQualityResponse, DomainGeoJson, HomeResponse, ViewMode } from '../types';
+import type { AirQualityResponse, AlertItem, DomainGeoJson, HomeResponse, ViewMode } from '../types';
 
 interface Props {
   data: HomeResponse;
+  liveAlerts?: AlertItem[];
   aqi?: AirQualityResponse | null;
   dark: boolean;
   viewMode: ViewMode;
@@ -118,6 +119,7 @@ function intensityLabel(level: number): { text: string; cls: string } {
 
 export function HomePage({
   data,
+  liveAlerts,
   aqi,
   dark,
   viewMode,
@@ -225,6 +227,22 @@ export function HomePage({
                       {today.low_min_f}–{today.low_max_f}°
                     </strong>
                   </p>
+                  {(today.sunrise || today.sunset) && (
+                    <p className="text-xs text-[#6d665b] dark:text-[#a6a095] flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                      {today.sunrise && (
+                        <span className="inline-flex items-center gap-1">
+                          <Sunrise className="w-3.5 h-3.5 text-[#d4923f]" />
+                          Sunrise <strong className="font-semibold text-[#2c2925] dark:text-[#e6e2da]">{today.sunrise}</strong>
+                        </span>
+                      )}
+                      {today.sunset && (
+                        <span className="inline-flex items-center gap-1">
+                          <Sunset className="w-3.5 h-3.5 text-[#c96e35]" />
+                          Sunset <strong className="font-semibold text-[#2c2925] dark:text-[#e6e2da]">{today.sunset}</strong>
+                        </span>
+                      )}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -507,9 +525,16 @@ export function HomePage({
 
               <div className="flex flex-col items-center gap-1">
                 <WeatherGlyph icon={h.icon} className="w-5 h-5" />
-                {(h.is_sunrise_hour || h.is_sunset_hour) && (
-                  <span className="text-[10px] font-semibold text-[#b36b24] dark:text-[#e5a852]">
-                    {h.is_sunrise_hour ? 'Sunrise' : 'Sunset'}
+                {h.is_sunrise_hour && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-[#b36b24] dark:text-[#e5a852] whitespace-nowrap">
+                    <Sunrise className="w-3 h-3 shrink-0" />
+                    {h.sunrise_time ?? 'Sunrise'}
+                  </span>
+                )}
+                {h.is_sunset_hour && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-[#c96e35] dark:text-[#eb9c5c] whitespace-nowrap">
+                    <Sunset className="w-3 h-3 shrink-0" />
+                    {h.sunset_time ?? 'Sunset'}
                   </span>
                 )}
               </div>
@@ -563,7 +588,7 @@ export function HomePage({
       <div id="live-radar-section">
         <LiveRadarPanel
           location={location}
-          alerts={data.alerts}
+          alerts={liveAlerts ?? data.alerts}
           dark={dark}
           viewMode={viewMode}
           domainGeo={domainGeo}
@@ -602,73 +627,89 @@ export function HomePage({
               const widthPct = Math.max(8, rightPct - leftPct);
 
               return (
-                <div
-                  key={d.date}
-                  className="py-3 flex items-center justify-between gap-3 text-sm"
-                >
-                  <div className={isPhone ? 'min-w-0 flex-1' : 'w-24 sm:w-28 shrink-0'}>
-                    <p
-                      className={`font-semibold ${
-                        idx === 0
-                          ? 'text-[#2c6e91] dark:text-[#82b8d9]'
-                          : 'text-[#1f1d1a] dark:text-[#f2efe8]'
+                <div key={d.date} className="py-3 space-y-1.5 text-sm">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className={isPhone ? 'min-w-0 flex-1' : 'w-24 sm:w-28 shrink-0'}>
+                      <p
+                        className={`font-semibold ${
+                          idx === 0
+                            ? 'text-[#2c6e91] dark:text-[#82b8d9]'
+                            : 'text-[#1f1d1a] dark:text-[#f2efe8]'
+                        }`}
+                      >
+                        {idx === 0 ? 'Today' : d.day_label}
+                      </p>
+                      <p className="text-[11px] text-[#787166] dark:text-[#8f8a82] truncate">
+                        {d.condition}
+                      </p>
+                    </div>
+
+                    <div className={`flex items-center gap-1.5 ${isPhone ? 'w-14' : 'w-20'} shrink-0`}>
+                      <WeatherGlyph icon={d.icon} className="w-5 h-5 shrink-0" />
+                      <span className="text-xs font-semibold text-[#2c6e91] dark:text-[#82b8d9]">
+                        {d.precip_chance_pct}%
+                      </span>
+                    </div>
+
+                    <div
+                      className={`${
+                        isPhone ? 'flex items-center justify-end gap-2 shrink-0' : 'flex-1 flex items-center gap-2.5 min-w-0'
                       }`}
                     >
-                      {idx === 0 ? 'Today' : d.day_label}
-                    </p>
-                    <p className="text-[11px] text-[#787166] dark:text-[#8f8a82] truncate">
-                      {d.condition}
-                    </p>
-                  </div>
+                      <div className={`flex items-baseline justify-end gap-1 shrink-0 ${isPhone ? '' : 'w-[86px] sm:w-[92px]'}`}>
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-[#2c6e91] dark:text-[#82b8d9]">
+                          Low
+                        </span>
+                        <span className="text-xs font-medium text-[#5e584e] dark:text-[#c7c2b8] tabular-nums">
+                          {d.low_min_f}–{d.low_max_f}°
+                        </span>
+                      </div>
 
-                  <div className={`flex items-center gap-1.5 ${isPhone ? 'w-14' : 'w-20'} shrink-0`}>
-                    <WeatherGlyph icon={d.icon} className="w-5 h-5 shrink-0" />
-                    <span className="text-xs font-semibold text-[#2c6e91] dark:text-[#82b8d9]">
-                      {d.precip_chance_pct}%
-                    </span>
-                  </div>
+                      {!isPhone && (
+                        <div className="flex-1 h-2 rounded-full bg-[#ede8de] dark:bg-[#272a30] relative overflow-hidden">
+                          <div
+                            className="absolute top-0 bottom-0 rounded-full"
+                            style={{
+                              left: `${leftPct}%`,
+                              width: `${widthPct}%`,
+                              background: 'linear-gradient(90deg, #5b9ac0 0%, #e5a852 100%)',
+                            }}
+                          />
+                        </div>
+                      )}
 
-                  <div
-                    className={`${
-                      isPhone ? 'flex items-center justify-end gap-2 shrink-0' : 'flex-1 flex items-center gap-2.5 min-w-0'
-                    }`}
-                  >
-                    <div className={`flex items-baseline justify-end gap-1 shrink-0 ${isPhone ? '' : 'w-[86px] sm:w-[92px]'}`}>
-                      <span className="text-[10px] font-semibold uppercase tracking-wide text-[#2c6e91] dark:text-[#82b8d9]">
-                        Low
-                      </span>
-                      <span className="text-xs font-medium text-[#5e584e] dark:text-[#c7c2b8] tabular-nums">
-                        {d.low_min_f}–{d.low_max_f}°
-                      </span>
+                      <div className={`flex items-baseline gap-1 shrink-0 ${isPhone ? '' : 'w-[86px] sm:w-[92px]'}`}>
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-[#b36b24] dark:text-[#e5a852]">
+                          High
+                        </span>
+                        <span className="text-xs font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] tabular-nums">
+                          {d.high_min_f}–{d.high_max_f}°
+                        </span>
+                      </div>
                     </div>
 
                     {!isPhone && (
-                      <div className="flex-1 h-2 rounded-full bg-[#ede8de] dark:bg-[#272a30] relative overflow-hidden">
-                        <div
-                          className="absolute top-0 bottom-0 rounded-full"
-                          style={{
-                            left: `${leftPct}%`,
-                            width: `${widthPct}%`,
-                            background: 'linear-gradient(90deg, #5b9ac0 0%, #e5a852 100%)',
-                          }}
-                        />
-                      </div>
+                      <span className="hidden sm:inline text-[11px] text-[#787166] dark:text-[#8f8a82] w-20 text-right shrink-0">
+                        RH {d.humidity_min_pct}–{d.humidity_max_pct}%
+                      </span>
                     )}
-
-                    <div className={`flex items-baseline gap-1 shrink-0 ${isPhone ? '' : 'w-[86px] sm:w-[92px]'}`}>
-                      <span className="text-[10px] font-semibold uppercase tracking-wide text-[#b36b24] dark:text-[#e5a852]">
-                        High
-                      </span>
-                      <span className="text-xs font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] tabular-nums">
-                        {d.high_min_f}–{d.high_max_f}°
-                      </span>
-                    </div>
                   </div>
 
-                  {!isPhone && (
-                    <span className="hidden sm:inline text-[11px] text-[#787166] dark:text-[#8f8a82] w-20 text-right shrink-0">
-                      RH {d.humidity_min_pct}–{d.humidity_max_pct}%
-                    </span>
+                  {(d.sunrise || d.sunset) && (
+                    <div className="flex flex-wrap items-center gap-x-3.5 gap-y-0.5 text-[11px] text-[#6d665b] dark:text-[#98938a]">
+                      {d.sunrise && (
+                        <span className="inline-flex items-center gap-1">
+                          <Sunrise className="w-3 h-3 text-[#d4923f]" />
+                          Sunrise {d.sunrise}
+                        </span>
+                      )}
+                      {d.sunset && (
+                        <span className="inline-flex items-center gap-1">
+                          <Sunset className="w-3 h-3 text-[#c96e35]" />
+                          Sunset {d.sunset}
+                        </span>
+                      )}
+                    </div>
                   )}
                 </div>
               );

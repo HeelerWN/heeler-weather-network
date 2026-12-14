@@ -926,49 +926,38 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
     return () => window.clearInterval(id);
   }, [tabVisible]);
 
-  // Keep liveAlerts synced with HomeResponse alerts
+  const alertsInitRef = useRef<boolean>(false);
+
+  // Sync liveAlerts from App's single global 2-minute /api/alerts poller (no duplicate network polling!)
+  // and trigger the optional audio chime + banner whenever a new Tornado/Severe/Flash Flood warning arrives.
   useEffect(() => {
     setLiveAlerts(alerts);
-    for (const a of alerts) {
-      seenAlertIdsRef.current.add(a.id);
+    if (!alertsInitRef.current) {
+      alertsInitRef.current = true;
+      for (const a of alerts) seenAlertIdsRef.current.add(a.id);
+      return;
     }
-  }, [alerts]);
-
-  // Poll live NWS Warning Polygons every 2 minutes while tab is visible (inline & fullscreen)
-  useEffect(() => {
-    if (!tabVisible) return;
-    const pollAlerts = () => {
-      api
-        .alerts()
-        .then((res) => {
-          const incoming = res.alerts ?? [];
-          setLiveAlerts(incoming);
-          if (chimeEnabled) {
-            for (const al of incoming) {
-              if (!seenAlertIdsRef.current.has(al.id)) {
-                seenAlertIdsRef.current.add(al.id);
-                const ev = al.event.toLowerCase();
-                if (ev.includes('tornado warning') || ev.includes('tornado emergency')) {
-                  playWeatherAlertChime('tornado');
-                  setNewAlertBanner(`NEW ${al.event}: ${al.area_desc}`);
-                } else if (
-                  ev.includes('severe thunderstorm warning') ||
-                  ev.includes('flash flood warning')
-                ) {
-                  playWeatherAlertChime('severe');
-                  setNewAlertBanner(`NEW ${al.event}: ${al.area_desc}`);
-                }
-              }
-            }
-          } else {
-            for (const al of incoming) seenAlertIdsRef.current.add(al.id);
+    if (chimeEnabled) {
+      for (const al of alerts) {
+        if (!seenAlertIdsRef.current.has(al.id)) {
+          seenAlertIdsRef.current.add(al.id);
+          const ev = al.event.toLowerCase();
+          if (ev.includes('tornado warning') || ev.includes('tornado emergency')) {
+            playWeatherAlertChime('tornado');
+            setNewAlertBanner(`NEW ${al.event}: ${al.area_desc}`);
+          } else if (
+            ev.includes('severe thunderstorm warning') ||
+            ev.includes('flash flood warning')
+          ) {
+            playWeatherAlertChime('severe');
+            setNewAlertBanner(`NEW ${al.event}: ${al.area_desc}`);
           }
-        })
-        .catch(() => {});
-    };
-    const id = window.setInterval(pollAlerts, 120_000);
-    return () => window.clearInterval(id);
-  }, [chimeEnabled, tabVisible]);
+        }
+      }
+    } else {
+      for (const al of alerts) seenAlertIdsRef.current.add(al.id);
+    }
+  }, [alerts, chimeEnabled]);
 
   const toggleAlertChime = () => {
     setChimeEnabled((prev) => {

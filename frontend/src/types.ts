@@ -108,6 +108,8 @@ export interface HourlyForecast {
   wind_mph: number;
   is_sunrise_hour: boolean;
   is_sunset_hour: boolean;
+  sunrise_time?: string | null;
+  sunset_time?: string | null;
 }
 
 export interface SevereSummaryCard {

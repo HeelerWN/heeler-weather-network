@@ -1,6 +1,9 @@
 use crate::cache::CacheStore;
 use crate::config::{find_location, LocationSpec};
-use crate::services::ensemble::{central_utc_offset_hours, prior_model_weight, ENSEMBLE_MODELS};
+use crate::services::ensemble::{
+    central_utc_offset_hours, open_meteo_in_cooldown, prior_model_weight, trip_open_meteo_cooldown,
+    ENSEMBLE_MODELS,
+};
 use chrono::{Duration as ChronoDuration, Utc};
 use reqwest::Client;
 use serde_json::Value;
@@ -125,14 +128,18 @@ async fn log_head_to_head_forecasts(
         lats, lons, models_param
     );
 
-    if let Ok(resp) = client
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(18))
-        .send()
-        .await
-    {
-        if let Ok(val) = resp.json::<Value>().await {
-            if let Some(entries) = val.as_array() {
+    if !open_meteo_in_cooldown(cache) {
+        if let Ok(resp) = client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(18))
+            .send()
+            .await
+        {
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                trip_open_meteo_cooldown(cache, 900);
+                warn!("Verification batch hit Open-Meteo 429; tripping 15m cooldown");
+            } else if let Ok(val) = resp.json::<Value>().await {
+                if let Some(entries) = val.as_array() {
                 for (loc, entry) in hubs.iter().zip(entries.iter()) {
                     let Some(daily) = entry.get("daily") else {
                         continue;
@@ -229,10 +236,13 @@ async fn log_head_to_head_forecasts(
                         }
                     }
                 }
+                }
             }
+        } else {
+            warn!("Verification batch model fetch failed");
         }
     } else {
-        warn!("Verification batch model fetch failed");
+        warn!("Skipping Open-Meteo verification batch while 429 cooldown is active");
     }
 
     // 2. Log Official NWS Day 1..3 forecasts for each of the 10 Arkansas ASOS hubs (head-to-head baseline!)

@@ -4,28 +4,37 @@ use crate::models::{
     AlertItem, CurrentConditions, DailyForecast, HourlyForecast, ModelBiasEntry, PrecipPoint,
 };
 use crate::services::ensemble::{format_precip_range, PointEnsembleResult};
+use crate::services::solar;
 use anyhow::Result;
-use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, Timelike, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Resolves any clicked (lat, lon) inside the Arkansas + 50-mile domain to its exact
 /// city/town, state, county, WFO, and nearest ASOS station using official NWS /points metadata.
+/// Snaps arbitrary map clicks to a 0.05° (~3.5 mile) grid and caches results for 7 days
+/// so repeated clicks across the same town never hammer api.weather.gov.
 pub async fn resolve_point_location(
     client: &Client,
+    cache: &CacheStore,
     user_agent: &str,
     lat: f64,
     lon: f64,
 ) -> LocationSpec {
     let nearest = nearest_location(lat, lon);
-    let clamped_lat = (lat * 10000.0).round() / 10000.0;
-    let clamped_lon = (lon * 10000.0).round() / 10000.0;
-    let id = format!("pt-{:.2}-{:.2}", clamped_lat, clamped_lon);
+    // Snap to 0.05° (~3.5 mile) grid so nearby clicks share both /points metadata and model forecasts
+    let snapped_lat = (lat * 20.0).round() / 20.0;
+    let snapped_lon = (lon * 20.0).round() / 20.0;
+    let id = format!("pt-{:.2}-{:.2}", snapped_lat, snapped_lon);
+    let cache_key = format!("nws_pt_loc:v1:{}", id);
+    if let Some(cached) = cache.get_fresh::<LocationSpec>(&cache_key) {
+        return cached;
+    }
 
     let url = format!(
         "https://api.weather.gov/points/{:.4},{:.4}",
-        clamped_lat, clamped_lon
+        snapped_lat, snapped_lon
     );
     if let Ok(resp) = client
         .get(&url)
@@ -53,22 +62,24 @@ pub async fn resolve_point_location(
                 .unwrap_or_else(|| nearest.wfo.clone());
             let in_ar = state.eq_ignore_ascii_case("AR");
 
-            return LocationSpec {
+            let resolved = LocationSpec {
                 id,
                 name: city,
                 state: state.clone(),
                 county: nearest.county,
-                lat: clamped_lat,
-                lon: clamped_lon,
+                lat: snapped_lat,
+                lon: snapped_lon,
                 wfo,
                 asos_station: nearest.asos_station,
                 in_arkansas: in_ar,
                 region: if in_ar {
-                    format!("Point Forecast ({:.2}°N, {:.2}°W)", clamped_lat, clamped_lon.abs())
+                    format!("Point Forecast ({:.2}°N, {:.2}°W)", snapped_lat, snapped_lon.abs())
                 } else {
                     format!("50mi Buffer ({})", state)
                 },
             };
+            cache.set(&cache_key, &resolved, 604_800); // 7-day static GIS cache
+            return resolved;
         }
     }
 
@@ -77,16 +88,16 @@ pub async fn resolve_point_location(
         name: format!("Near {}", nearest.name),
         state: nearest.state,
         county: nearest.county,
-        lat: clamped_lat,
-        lon: clamped_lon,
+        lat: snapped_lat,
+        lon: snapped_lon,
         wfo: nearest.wfo,
         asos_station: nearest.asos_station,
         in_arkansas: nearest.in_arkansas,
-        region: format!("Point Forecast ({:.2}°N, {:.2}°W)", clamped_lat, clamped_lon.abs()),
+        region: format!("Point Forecast ({:.2}°N, {:.2}°W)", snapped_lat, snapped_lon.abs()),
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NwsObs {
     pub temp_f: Option<f64>,
     pub dewpoint_f: Option<f64>,
@@ -482,6 +493,7 @@ pub async fn fetch_nws_failover_forecast(
             (temp1 + 10, temp1, pop1)
         };
 
+        let day_solar = solar::sunrise_sunset_for_str(loc.lat, loc.lon, &date);
         weekly.push(DailyForecast {
             date,
             day_label: name,
@@ -496,8 +508,8 @@ pub async fn fetch_nws_failover_forecast(
             humidity_min_pct: 45,
             humidity_max_pct: 80,
             uv_index_max: None,
-            sunrise: None,
-            sunset: None,
+            sunrise: day_solar.as_ref().map(|s| s.sunrise_label.clone()),
+            sunset: day_solar.as_ref().map(|s| s.sunset_label.clone()),
             special_events: vec![],
             confidence_pct: 75,
         });
@@ -541,9 +553,22 @@ pub async fn fetch_nws_failover_forecast(
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(5);
 
-        let hour_label = DateTime::<FixedOffset>::parse_from_rfc3339(&start)
+        let parsed_dt = DateTime::<FixedOffset>::parse_from_rfc3339(&start).ok();
+        let hour_label = parsed_dt
             .map(|dt| dt.format("%-I %p").to_string())
-            .unwrap_or_else(|_| start.clone());
+            .unwrap_or_else(|| start.clone());
+        let sol_hr = parsed_dt.and_then(|dt| {
+            let d = dt.date_naive();
+            solar::sunrise_sunset_for_date(loc.lat, loc.lon, d).map(|s| (s, dt.hour()))
+        });
+        let (is_sunrise_hour, sunrise_time) = match &sol_hr {
+            Some((s, h)) if *h == s.sunrise_hour => (true, Some(s.sunrise_label.clone())),
+            _ => (false, None),
+        };
+        let (is_sunset_hour, sunset_time) = match &sol_hr {
+            Some((s, h)) if *h == s.sunset_hour => (true, Some(s.sunset_label.clone())),
+            _ => (false, None),
+        };
 
         hourly.push(HourlyForecast {
             time_iso: start,
@@ -565,8 +590,10 @@ pub async fn fetch_nws_failover_forecast(
             icon: condition_to_icon(&short_fc),
             uv_index: 0.0,
             wind_mph,
-            is_sunrise_hour: false,
-            is_sunset_hour: false,
+            is_sunrise_hour,
+            is_sunset_hour,
+            sunrise_time,
+            sunset_time,
         });
     }
 
@@ -605,8 +632,10 @@ pub async fn fetch_nws_failover_forecast(
             .or_else(|| Some(Utc::now().to_rfc3339())),
     };
 
+    let today_date = Utc::now().format("%Y-%m-%d").to_string();
+    let fallback_solar = solar::sunrise_sunset_for_str(loc.lat, loc.lon, &today_date);
     let today = weekly.first().cloned().unwrap_or(DailyForecast {
-        date: Utc::now().format("%Y-%m-%d").to_string(),
+        date: today_date,
         day_label: "Today".into(),
         high_min_f: 65,
         high_max_f: 68,
@@ -619,8 +648,8 @@ pub async fn fetch_nws_failover_forecast(
         humidity_min_pct: 50,
         humidity_max_pct: 80,
         uv_index_max: None,
-        sunrise: None,
-        sunset: None,
+        sunrise: fallback_solar.as_ref().map(|s| s.sunrise_label.clone()),
+        sunset: fallback_solar.as_ref().map(|s| s.sunset_label.clone()),
         special_events: vec![],
         confidence_pct: 75,
     });

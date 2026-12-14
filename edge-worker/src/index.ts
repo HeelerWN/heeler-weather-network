@@ -40,9 +40,14 @@ const HUB_COORDS: Record<string, { name: string; county: string; lat: number; lo
 };
 
 function edgeCacheTtl(pathname: string): number {
-  if (pathname.startsWith("/api/radar/image/") || pathname === "/api/domain-geojson") return 3600;
-  if (pathname === "/api/radar/scans") return 60;
+  if (pathname === "/api/locations" || pathname === "/api/radar/meta" || pathname === "/api/domain-geojson") return 86400;
+  if (pathname.startsWith("/api/radar/image/")) return 3600;
+  if (pathname === "/api/radar/sweep") return 1800;
+  if (pathname === "/api/radar/scans") return 90;
   if (pathname === "/api/alerts") return 90;
+  if (pathname === "/api/storm-reports") return 180;
+  if (pathname === "/api/rivers") return 900;
+  if (pathname === "/api/aqi") return 1800;
   if (pathname === "/api/home") return 300;
   if (pathname === "/api/precip" || pathname === "/api/severe") return 900;
   if (pathname === "/api/drought" || pathname === "/api/wildfire") return 1800;

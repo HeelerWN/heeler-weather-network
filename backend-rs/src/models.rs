@@ -104,6 +104,10 @@ pub struct HourlyForecast {
     pub wind_mph: i32,
     pub is_sunrise_hour: bool,
     pub is_sunset_hour: bool,
+    #[serde(default)]
+    pub sunrise_time: Option<String>,
+    #[serde(default)]
+    pub sunset_time: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

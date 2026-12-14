@@ -5,6 +5,7 @@ use crate::models::{
     SevereSummaryCard,
 };
 use crate::services::nws::{degrees_to_cardinal, NwsObs};
+use crate::services::solar;
 use crate::services::spc::{evaluate_point, SpcBundle};
 use anyhow::{anyhow, Result};
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Utc};
@@ -136,6 +137,24 @@ pub struct PointEnsembleResult {
     pub ensemble_member_count: usize,
 }
 
+const OPEN_METEO_COOLDOWN_KEY: &str = "om_rate_limit_cooldown:v1";
+
+/// Returns true if Open-Meteo recently returned HTTP 429 and is in automatic cooldown
+/// so callers immediately use stale cache or zero-quota NOAA/NWS backups without hammering.
+pub fn open_meteo_in_cooldown(cache: &CacheStore) -> bool {
+    cache.get_fresh::<bool>(OPEN_METEO_COOLDOWN_KEY).unwrap_or(false)
+}
+
+/// Trips a shared 15-minute Open-Meteo circuit breaker on HTTP 429.
+pub fn trip_open_meteo_cooldown(cache: &CacheStore, secs: i64) {
+    cache.set(OPEN_METEO_COOLDOWN_KEY, &true, secs);
+}
+
+fn snap_model_coord(v: f64) -> f64 {
+    // 0.15° (~10 mile) model-grid bucket so adjacent towns share 1 Open-Meteo call
+    (v / 0.15).round() * 0.15
+}
+
 /// Fetches & caches (6h TTL) the 133-member true probabilistic ensemble
 /// (51 ECMWF IFS-ENS + 51 ECMWF AIFS-ENS + 31 NOAA GEFS) for temperature & precipitation.
 async fn fetch_133_member_daily_percentiles(
@@ -144,27 +163,32 @@ async fn fetch_133_member_daily_percentiles(
     lat: f64,
     lon: f64,
 ) -> Option<Vec<DailyEnsemblePercentiles>> {
-    let cache_key = format!("ens133:{:.1}:{:.1}", lat, lon);
+    let glat = snap_model_coord(lat);
+    let glon = snap_model_coord(lon);
+    let cache_key = format!("ens133:v2:{:.2}:{:.2}", glat, glon);
     if let Some(cached) = cache.get_fresh::<Vec<DailyEnsemblePercentiles>>(&cache_key) {
         return Some(cached);
+    }
+    if open_meteo_in_cooldown(cache) {
+        return cache.get_stale::<Vec<DailyEnsemblePercentiles>>(&cache_key);
     }
 
     let url = format!(
         "https://ensemble-api.open-meteo.com/v1/ensemble?latitude={:.3}&longitude={:.3}&models=ecmwf_ifs025,ecmwf_aifs025,gfs_seamless&hourly=temperature_2m,precipitation&forecast_days=7&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=America%2FChicago",
-        lat, lon
+        glat, glon
     );
 
-    let val: Value = client
+    let resp = client
         .get(&url)
         .timeout(std::time::Duration::from_secs(12))
         .send()
         .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .await
         .ok()?;
+    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        trip_open_meteo_cooldown(cache, 900);
+        return cache.get_stale::<Vec<DailyEnsemblePercentiles>>(&cache_key);
+    }
+    let val: Value = resp.error_for_status().ok()?.json().await.ok()?;
 
     let h = val.get("hourly")?.as_object()?;
     let times: Vec<String> = h
@@ -275,31 +299,48 @@ pub async fn fetch_point_ensemble(
     loc: &LocationSpec,
     obs: Option<&NwsObs>,
 ) -> Result<PointEnsembleResult> {
+    let glat = snap_model_coord(loc.lat);
+    let glon = snap_model_coord(loc.lon);
     let models_param = ENSEMBLE_MODELS.join(",");
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,sunrise,sunset,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
-        loc.lat, loc.lon, models_param
+        "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,sunrise,sunset,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
+        glat, glon, models_param
     );
 
-    let det_cache_key = format!("om_det:v2:{:.1}:{:.1}", loc.lat, loc.lon);
+    let det_cache_key = format!("om_det:v3:{:.2}:{:.2}", glat, glon);
     let det_fut = async {
         if let Some(cached) = cache.get_fresh::<Value>(&det_cache_key) {
             return Ok::<Value, anyhow::Error>(cached);
         }
+        if open_meteo_in_cooldown(cache) {
+            if let Some(stale) = cache.get_stale::<Value>(&det_cache_key) {
+                return Ok(stale);
+            }
+            return Err(anyhow!("Open-Meteo circuit breaker cooldown active"));
+        }
         match client.get(&url).send().await {
-            Ok(resp) => match resp.error_for_status() {
-                Ok(ok_resp) => {
-                    let v: Value = ok_resp.json().await?;
-                    cache.set(&det_cache_key, &v, 2700); // 45-min model-run cache (models update 1-6h)
-                    Ok(v)
-                }
-                Err(e) => {
+            Ok(resp) => {
+                if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    trip_open_meteo_cooldown(cache, 900);
                     if let Some(stale) = cache.get_stale::<Value>(&det_cache_key) {
                         return Ok(stale);
                     }
-                    Err(e.into())
+                    return Err(anyhow!("Open-Meteo HTTP 429 (cooldown tripped)"));
                 }
-            },
+                match resp.error_for_status() {
+                    Ok(ok_resp) => {
+                        let v: Value = ok_resp.json().await?;
+                        cache.set(&det_cache_key, &v, 3600); // 60-min model-run cache
+                        Ok(v)
+                    }
+                    Err(e) => {
+                        if let Some(stale) = cache.get_stale::<Value>(&det_cache_key) {
+                            return Ok(stale);
+                        }
+                        Err(e.into())
+                    }
+                }
+            }
             Err(e) => {
                 if let Some(stale) = cache.get_stale::<Value>(&det_cache_key) {
                     return Ok(stale);
@@ -407,11 +448,6 @@ pub async fn fetch_point_ensemble(
             .collect()
     };
 
-    let today_sunrise = read_str_at(daily_obj, "sunrise", 0);
-    let today_sunset = read_str_at(daily_obj, "sunset", 0);
-    let sunrise_prefix = today_sunrise.as_deref().and_then(|s| s.get(0..13));
-    let sunset_prefix = today_sunset.as_deref().and_then(|s| s.get(0..13));
-
     let mut hourly = Vec::new();
     let mut peak_cape = 0i32;
     let mut peak_gust = 0i32;
@@ -486,12 +522,17 @@ pub async fn fetch_point_ensemble(
             storm_hours.push(format_hour_label(t_iso));
         }
 
-        let is_sunrise = sunrise_prefix
-            .map(|p| t_iso.starts_with(p))
-            .unwrap_or(false);
-        let is_sunset = sunset_prefix
-            .map(|p| t_iso.starts_with(p))
-            .unwrap_or(false);
+        let hr_date = t_iso.get(0..10).unwrap_or("");
+        let hr_num = t_iso.get(11..13).and_then(|h| h.parse::<u32>().ok());
+        let sol = solar::sunrise_sunset_for_str(loc.lat, loc.lon, hr_date);
+        let (is_sunrise, sunrise_time) = match (&sol, hr_num) {
+            (Some(s), Some(h)) if h == s.sunrise_hour => (true, Some(s.sunrise_label.clone())),
+            _ => (false, None),
+        };
+        let (is_sunset, sunset_time) = match (&sol, hr_num) {
+            (Some(s), Some(h)) if h == s.sunset_hour => (true, Some(s.sunset_label.clone())),
+            _ => (false, None),
+        };
 
         hourly.push(HourlyForecast {
             time_iso: t_iso.clone(),
@@ -509,6 +550,8 @@ pub async fn fetch_point_ensemble(
             wind_mph: wind,
             is_sunrise_hour: is_sunrise,
             is_sunset_hour: is_sunset,
+            sunrise_time,
+            sunset_time,
         });
     }
 
@@ -636,6 +679,14 @@ pub async fn fetch_point_ensemble(
             None
         };
 
+        let day_solar = solar::sunrise_sunset_for_str(loc.lat, loc.lon, date_str);
+        let day_sunrise = read_str_at(daily_obj, "sunrise", d_idx)
+            .map(|s| format_clock_time(&s))
+            .or_else(|| day_solar.as_ref().map(|s| s.sunrise_label.clone()));
+        let day_sunset = read_str_at(daily_obj, "sunset", d_idx)
+            .map(|s| format_clock_time(&s))
+            .or_else(|| day_solar.as_ref().map(|s| s.sunset_label.clone()));
+
         weekly.push(DailyForecast {
             date: date_str.clone(),
             day_label: format_day_label(date_str, d_idx),
@@ -650,16 +701,8 @@ pub async fn fetch_point_ensemble(
             humidity_min_pct,
             humidity_max_pct,
             uv_index_max: uv_max,
-            sunrise: if d_idx == 0 {
-                read_str_at(daily_obj, "sunrise", 0).map(|s| format_clock_time(&s))
-            } else {
-                None
-            },
-            sunset: if d_idx == 0 {
-                read_str_at(daily_obj, "sunset", 0).map(|s| format_clock_time(&s))
-            } else {
-                None
-            },
+            sunrise: day_sunrise,
+            sunset: day_sunset,
             special_events,
             confidence_pct: confidence,
         });
@@ -749,6 +792,12 @@ pub async fn fetch_domain_spatial_precip(
     let raw_key = "om_spatial_precip:v2";
     let val: Value = if let Some(cached) = cache.get_fresh::<Value>(raw_key) {
         cached
+    } else if open_meteo_in_cooldown(cache) {
+        if let Some(stale) = cache.get_stale::<Value>(raw_key) {
+            stale
+        } else {
+            return Err(anyhow!("Open-Meteo circuit breaker cooldown active"));
+        }
     } else {
         let lats: String = locs
             .iter()
@@ -766,20 +815,31 @@ pub async fn fetch_domain_spatial_precip(
             lats, lons, models_param
         );
         match client.get(&url).send().await {
-            Ok(resp) => match resp.error_for_status() {
-                Ok(ok_resp) => {
-                    let v: Value = ok_resp.json().await?;
-                    cache.set(raw_key, &v, 7200); // 2-hour shared cache across 1d/3d/7d & all precip types
-                    v
-                }
-                Err(e) => {
+            Ok(resp) => {
+                if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    trip_open_meteo_cooldown(cache, 900);
                     if let Some(stale) = cache.get_stale::<Value>(raw_key) {
                         stale
                     } else {
-                        return Err(e.into());
+                        return Err(anyhow!("Open-Meteo HTTP 429 (cooldown tripped)"));
+                    }
+                } else {
+                    match resp.error_for_status() {
+                        Ok(ok_resp) => {
+                            let v: Value = ok_resp.json().await?;
+                            cache.set(raw_key, &v, 10800); // 3-hour shared cache across 1d/3d/7d & all precip types
+                            v
+                        }
+                        Err(e) => {
+                            if let Some(stale) = cache.get_stale::<Value>(raw_key) {
+                                stale
+                            } else {
+                                return Err(e.into());
+                            }
+                        }
                     }
                 }
-            },
+            }
             Err(e) => {
                 if let Some(stale) = cache.get_stale::<Value>(raw_key) {
                     stale
@@ -935,6 +995,12 @@ pub async fn fetch_domain_spatial_severe(
     let raw_key = "om_spatial_severe:v2";
     let val: Value = if let Some(cached) = cache.get_fresh::<Value>(raw_key) {
         cached
+    } else if open_meteo_in_cooldown(cache) {
+        if let Some(stale) = cache.get_stale::<Value>(raw_key) {
+            stale
+        } else {
+            return Err(anyhow!("Open-Meteo circuit breaker cooldown active"));
+        }
     } else {
         let lats: String = locs
             .iter()
@@ -951,20 +1017,31 @@ pub async fn fetch_domain_spatial_severe(
             lats, lons
         );
         match client.get(&url).send().await {
-            Ok(resp) => match resp.error_for_status() {
-                Ok(ok_resp) => {
-                    let v: Value = ok_resp.json().await?;
-                    cache.set(raw_key, &v, 7200); // 2-hour shared spatial severe cache
-                    v
-                }
-                Err(e) => {
+            Ok(resp) => {
+                if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    trip_open_meteo_cooldown(cache, 900);
                     if let Some(stale) = cache.get_stale::<Value>(raw_key) {
                         stale
                     } else {
-                        return Err(e.into());
+                        return Err(anyhow!("Open-Meteo HTTP 429 (cooldown tripped)"));
+                    }
+                } else {
+                    match resp.error_for_status() {
+                        Ok(ok_resp) => {
+                            let v: Value = ok_resp.json().await?;
+                            cache.set(raw_key, &v, 10800); // 3-hour shared spatial severe cache
+                            v
+                        }
+                        Err(e) => {
+                            if let Some(stale) = cache.get_stale::<Value>(raw_key) {
+                                stale
+                            } else {
+                                return Err(e.into());
+                            }
+                        }
                     }
                 }
-            },
+            }
             Err(e) => {
                 if let Some(stale) = cache.get_stale::<Value>(raw_key) {
                     stale

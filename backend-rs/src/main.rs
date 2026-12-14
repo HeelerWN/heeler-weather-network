@@ -263,15 +263,15 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 }
             }
 
-            // 2. Refresh spatial precip (1d, 3d) & severe maps every 2 hours (every 8th tick; 1d & 3d share 1 cached 7d Open-Meteo batch)
-            if tick_count % 8 == 0 {
+            // 2. Refresh spatial precip (1d, 3d) & severe maps every 3 hours (every 12th tick; matches 3h shared cache)
+            if tick_count % 12 == 0 {
                 for tf in ["1d", "3d"] {
                     if let Ok(p) = build_precip_response(&state, tf, "all", false).await {
-                        state.cache.set(&format!("precip:{}:all:false", tf), &p, 7300);
+                        state.cache.set(&format!("precip:{}:all:false", tf), &p, 10900);
                     }
                 }
                 if let Ok(s) = build_severe_response(&state, false).await {
-                    state.cache.set("severe:false", &s, 7300);
+                    state.cache.set("severe:false", &s, 10900);
                 }
             }
 
@@ -467,8 +467,14 @@ async fn home_handler(
                 })),
             );
         }
-        services::nws::resolve_point_location(&state.http, &state.cfg.nws_user_agent, lat, lon)
-            .await
+        services::nws::resolve_point_location(
+            &state.http,
+            &state.cache,
+            &state.cfg.nws_user_agent,
+            lat,
+            lon,
+        )
+        .await
     } else {
         find_location(q.location.as_deref())
     };
@@ -503,27 +509,103 @@ async fn home_handler(
     }
 }
 
+async fn get_cached_domain_alerts(state: &Arc<AppState>, loc: &LocationSpec) -> Vec<models::AlertItem> {
+    let cache_key = "alerts:domain:v2";
+    let mut alerts: Vec<models::AlertItem> = if let Some(val) = state.cache.get_fresh::<Value>(cache_key) {
+        val.get("alerts")
+            .and_then(|a| serde_json::from_value::<Vec<models::AlertItem>>(a.clone()).ok())
+            .unwrap_or_default()
+    } else {
+        match services::nws::fetch_domain_alerts(&state.http, &state.cfg.nws_user_agent, loc).await {
+            Ok(fresh) => {
+                let polygon_count = fresh.iter().filter(|a| a.geometry.is_some()).count();
+                let payload = json!({
+                    "alerts": fresh,
+                    "polygon_count": polygon_count,
+                    "fetched_at": Utc::now().to_rfc3339(),
+                });
+                state.cache.set(cache_key, &payload, 90);
+                fresh
+            }
+            Err(_) => state
+                .cache
+                .get_stale::<Value>(cache_key)
+                .and_then(|v| v.get("alerts").cloned())
+                .and_then(|a| serde_json::from_value::<Vec<models::AlertItem>>(a).ok())
+                .unwrap_or_default(),
+        }
+    };
+    let county_lc = loc.county.to_lowercase();
+    let name_lc = loc.name.to_lowercase();
+    for a in &mut alerts {
+        let area_lc = a.area_desc.to_lowercase();
+        a.local_match = (!county_lc.is_empty() && area_lc.contains(&county_lc))
+            || (!name_lc.is_empty() && area_lc.contains(&name_lc));
+    }
+    alerts
+}
+
+async fn get_cached_obs(state: &Arc<AppState>, station: &str) -> Option<services::nws::NwsObs> {
+    let key = format!("nws_obs:v1:{}", station.to_uppercase());
+    if let Some(cached) = state.cache.get_fresh::<services::nws::NwsObs>(&key) {
+        return Some(cached);
+    }
+    match services::nws::fetch_latest_obs(&state.http, &state.cfg.nws_user_agent, station).await {
+        Ok(obs) => {
+            state.cache.set(&key, &obs, 600); // 10-min ASOS station cache
+            Some(obs)
+        }
+        Err(_) => state.cache.get_stale::<services::nws::NwsObs>(&key),
+    }
+}
+
+async fn get_cached_afd(state: &Arc<AppState>, wfo: &str) -> Option<String> {
+    let key = format!("nws_afd:v1:{}", wfo.to_uppercase());
+    if let Some(cached) = state.cache.get_fresh::<String>(&key) {
+        return Some(cached);
+    }
+    match services::nws::fetch_latest_afd(&state.http, &state.cfg.nws_user_agent, wfo).await {
+        Ok(afd) => {
+            state.cache.set(&key, &afd, 1800); // 30-min WFO Forecast Discussion cache
+            Some(afd)
+        }
+        Err(_) => state.cache.get_stale::<String>(&key),
+    }
+}
+
+async fn get_cached_spc_day1(state: &Arc<AppState>) -> services::spc::SpcBundle {
+    let key = "spc:day1:v1";
+    if let Some(cached) = state.cache.get_fresh::<services::spc::SpcBundle>(key) {
+        return cached;
+    }
+    match services::spc::fetch_spc_day1(&state.http, &state.cfg.nws_user_agent).await {
+        Ok(bundle) => {
+            state.cache.set(key, &bundle, 1200); // 20-min shared SPC Day 1 GeoJSON cache
+            bundle
+        }
+        Err(_) => state
+            .cache
+            .get_stale::<services::spc::SpcBundle>(key)
+            .unwrap_or_else(|| services::spc::SpcBundle {
+                cat: json!({"type":"FeatureCollection","features":[]}),
+                torn: json!({"type":"FeatureCollection","features":[]}),
+                wind: json!({"type":"FeatureCollection","features":[]}),
+                hail: json!({"type":"FeatureCollection","features":[]}),
+            }),
+    }
+}
+
 async fn build_home_forecast(
     state: &Arc<AppState>,
     loc: LocationSpec,
     simulate_ai_down: bool,
 ) -> anyhow::Result<HomeResponse> {
-    let (alerts_res, obs_res, afd_res, spc_res) = tokio::join!(
-        services::nws::fetch_domain_alerts(&state.http, &state.cfg.nws_user_agent, &loc),
-        services::nws::fetch_latest_obs(&state.http, &state.cfg.nws_user_agent, &loc.asos_station),
-        services::nws::fetch_latest_afd(&state.http, &state.cfg.nws_user_agent, &loc.wfo),
-        services::spc::fetch_spc_day1(&state.http, &state.cfg.nws_user_agent),
+    let (alerts, obs, afd, spc) = tokio::join!(
+        get_cached_domain_alerts(state, &loc),
+        get_cached_obs(state, &loc.asos_station),
+        get_cached_afd(state, &loc.wfo),
+        get_cached_spc_day1(state),
     );
-
-    let alerts = alerts_res.unwrap_or_default();
-    let obs = obs_res.ok();
-    let afd = afd_res.ok();
-    let spc = spc_res.unwrap_or_else(|_| services::spc::SpcBundle {
-        cat: json!({"type":"FeatureCollection","features":[]}),
-        torn: json!({"type":"FeatureCollection","features":[]}),
-        wind: json!({"type":"FeatureCollection","features":[]}),
-        hail: json!({"type":"FeatureCollection","features":[]}),
-    });
 
     let mut effective_cfg = state.cfg.clone();
     if simulate_ai_down {
@@ -892,14 +974,7 @@ async fn build_severe_response(
     state: &Arc<AppState>,
     simulate_ai_down: bool,
 ) -> anyhow::Result<SevereMapResponse> {
-    let spc = services::spc::fetch_spc_day1(&state.http, &state.cfg.nws_user_agent)
-        .await
-        .unwrap_or_else(|_| services::spc::SpcBundle {
-            cat: json!({"type":"FeatureCollection","features":[]}),
-            torn: json!({"type":"FeatureCollection","features":[]}),
-            wind: json!({"type":"FeatureCollection","features":[]}),
-            hail: json!({"type":"FeatureCollection","features":[]}),
-        });
+    let spc = get_cached_spc_day1(state).await;
 
     let points = match services::ensemble::fetch_domain_spatial_severe(
         &state.http,
