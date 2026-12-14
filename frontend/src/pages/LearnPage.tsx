@@ -139,6 +139,30 @@ const EDUCATION_GROUPS: { heading: string; subtitle: string; items: ResourceLink
         cost: '100% Free',
       },
       {
+        title: 'NOAA WPC Winter Storm Severity Index (WSSI)',
+        org: 'NOAA Weather Prediction Center',
+        url: 'https://www.wpc.ncep.noaa.gov/wwd/wssi/wssi.php',
+        summary:
+          'Translates snow load, ice weight, and blowing snow into Minor, Moderate, Major, and Extreme real-world travel and infrastructure disruption levels.',
+        cost: '100% Free',
+      },
+      {
+        title: 'NOAA NWS / CDC HeatRisk & Wet Bulb Globe Temperature (WBGT)',
+        org: 'NOAA / CDC',
+        url: 'https://www.wpc.ncep.noaa.gov/heatrisk/',
+        summary:
+          'Official 0–4 heat-health impact scale (accounting for overnight cooling) alongside direct-sunlight WBGT heat stress guidance.',
+        cost: '100% Free',
+      },
+      {
+        title: 'NOAA SPC Fire Weather Outlooks (Day 1–2)',
+        org: 'NOAA Storm Prediction Center',
+        url: 'https://www.spc.noaa.gov/products/fire_wx/overview.html',
+        summary:
+          'Explains Elevated, Critical (Red Flag), Extremely Critical, and Dry Thunderstorm fire-spread outlooks.',
+        cost: '100% Free',
+      },
+      {
         title: 'NWS Weather Safety & Ready.gov Severe Weather',
         org: 'National Weather Service / FEMA',
         url: 'https://www.weather.gov/safety/',
@@ -697,7 +721,37 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'Heat Index & Wind Chill (Feels Like)',
     tag: 'Forecast',
     definition:
-      'Apparent temperature combining air temperature with high humidity in summer (Heat Index) or wind speed in winter (Wind Chill) to reflect how conditions actually feel on exposed skin.',
+      'Apparent temperature combining air temperature with high humidity in summer (Heat Index, measured in the shade) or wind speed in winter (Wind Chill) to reflect how conditions actually feel on exposed skin.',
+  },
+  {
+    term: 'HeatRisk (0–4) & WBGT (Wet Bulb Globe Temperature)',
+    tag: 'Forecast',
+    definition:
+      'NWS/CDC HeatRisk (0 Little/None to 4 Extreme) measures cumulative heat-health danger including lack of overnight cooling. WBGT measures real heat stress in direct sunlight by combining temperature, humidity, wind, and sun angle.',
+  },
+  {
+    term: 'HSLC (High-Shear, Low-CAPE) & SRH (Storm-Relative Helicity)',
+    tag: 'Severe',
+    definition:
+      'Common in Arkansas cool-season and overnight storms: even when CAPE looks modest (200–800 J/kg), strong low-level wind shear (0–1 km SRH ≥ 200 m²/s²) can spin up fast-moving tornadoes.',
+  },
+  {
+    term: 'Impact-Based Warning (IBW) Emergency & PDS Tags',
+    tag: 'Severe',
+    definition:
+      'Highest-tier NWS warning designations: Tornado Emergency & Flash Flood Emergency (Catastrophic life threat), Destructive Severe Thunderstorm (80+ mph wind or 2.75"+ baseball hail), and PDS (Particularly Dangerous Situation) Watches.',
+  },
+  {
+    term: 'SPC Fire Weather Outlook (Elevated / Critical / Extreme)',
+    tag: 'Hydro & Fire',
+    definition:
+      'Official Storm Prediction Center Day 1–2 outlooks identifying where dry vegetation combines with sustained gusty winds and low humidity (or dry lightning) to drive rapid wildfire spread.',
+  },
+  {
+    term: 'WSSI (Winter Storm Severity Index)',
+    tag: 'Winter',
+    definition:
+      'NOAA Weather Prediction Center Day 1–3 impact scale (Minor, Moderate, Major, Extreme) translating snow load, ice weight, and blowing snow into expected road, tree, and power disruptions.',
   },
   {
     term: 'Hook Echo',

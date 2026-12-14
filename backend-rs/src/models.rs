@@ -41,6 +41,12 @@ pub struct AlertItem {
     pub max_hail_size: Option<String>,
     #[serde(default)]
     pub storm_motion: Option<String>,
+    #[serde(default)]
+    pub damage_threat: Option<String>,
+    #[serde(default)]
+    pub is_pds: bool,
+    #[serde(default)]
+    pub is_emergency: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +70,12 @@ pub struct CurrentConditions {
     pub uv_index: f64,
     pub observation_station: String,
     pub observed_at: Option<String>,
+    #[serde(default)]
+    pub heat_risk_level: Option<u8>,
+    #[serde(default)]
+    pub heat_risk_label: Option<String>,
+    #[serde(default)]
+    pub wbgt_f: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,6 +248,14 @@ pub struct StormEnvironment {
     pub cape_label: String,
     pub peak_gust_mph: i32,
     pub freezing_level_ft: Option<i32>,
+    #[serde(default)]
+    pub srh_0_1km: Option<i32>,
+    #[serde(default)]
+    pub srh_0_3km: Option<i32>,
+    #[serde(default)]
+    pub hslc_risk: bool,
+    #[serde(default)]
+    pub nocturnal_tornado_risk: bool,
     pub significant_severe: bool,
     pub significant_hazards: Vec<String>,
     pub environment_note: String,
@@ -261,6 +281,22 @@ fn default_outlook_day() -> u8 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WpcEroResponse {
+    pub day: u8,
+    pub max_category: String,
+    pub valid_time: Option<String>,
+    pub geojson: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WpcWssiResponse {
+    pub day: u8,
+    pub max_impact: String,
+    pub valid_time: Option<String>,
+    pub geojson: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpcFireWeatherResponse {
     pub day: u8,
     pub max_category: String,
     pub valid_time: Option<String>,

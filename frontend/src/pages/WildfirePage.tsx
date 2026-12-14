@@ -1,8 +1,18 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import L from 'leaflet';
 import { Flame, ExternalLink, Search, Ban, Wind } from 'lucide-react';
+import { api } from '../api';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
-import type { AirQualityResponse, DomainGeoJson, ViewMode, WildfireResponse } from '../types';
+import type { AirQualityResponse, DomainGeoJson, SpcFireWeatherResponse, ViewMode, WildfireResponse } from '../types';
+
+function spcFireStyle(labelOrDn: string | number): { label: string; stroke: string; fill: string } {
+  const s = String(labelOrDn).toUpperCase();
+  if (s === 'EXTM' || s === '10') return { label: 'Extremely Critical Fire Weather', stroke: '#d946ef', fill: '#e879f9' };
+  if (s === 'CRIT' || s === '8') return { label: 'Critical Fire Weather (Red Flag)', stroke: '#dc2626', fill: '#ef4444' };
+  if (s === 'SDRT') return { label: 'Scattered Dry Thunderstorms', stroke: '#7c3aed', fill: '#a78bfa' };
+  if (s === 'IDRT' || s === '7') return { label: 'Isolated Dry Thunderstorms', stroke: '#8b5cf6', fill: '#c4b5fd' };
+  return { label: 'Elevated Fire Weather', stroke: '#d97706', fill: '#f59e0b' };
+}
 
 interface Props {
   data: WildfireResponse | null;
@@ -25,8 +35,24 @@ const RISK_COLORS: Record<string, string> = {
 
 export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode, domainGeo, onSelectPoint, selectedPoint }: Props) {
   const [filter, setFilter] = useState('');
+  const [fireDay, setFireDay] = useState<1 | 2>(1);
+  const [showSpcFire, setShowSpcFire] = useState<boolean>(true);
+  const [spcFire, setSpcFire] = useState<SpcFireWeatherResponse | null>(null);
   const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[480px]' : 'h-[660px]';
   const mapZoom = viewMode === 'phone' ? 6.2 : 7.0;
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .fireWeather(fireDay)
+      .then((res) => {
+        if (!cancelled) setSpcFire(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [fireDay]);
 
   const filteredCounties = (data?.counties ?? []).filter((c) =>
     c.county.toLowerCase().includes(filter.trim().toLowerCase())
@@ -46,16 +72,64 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
             </p>
           </div>
         </div>
-        <a
-          href={data?.source_url ?? 'https://mip.agri.arkansas.gov/agtools/Forestry/Fire_Info'}
-          target="_blank"
-          rel="noreferrer"
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
-        >
-          Official AR Forestry Fire Info
-          <ExternalLink className="w-3.5 h-3.5" />
-        </a>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-950 p-1 border border-slate-200 dark:border-slate-800">
+            {([1, 2] as const).map((d) => (
+              <button
+                key={d}
+                type="button"
+                onClick={() => setFireDay(d)}
+                className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                  fireDay === d
+                    ? 'bg-orange-600 text-white shadow'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                SPC Fire Day {d}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            aria-pressed={showSpcFire}
+            onClick={() => setShowSpcFire((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+              showSpcFire
+                ? 'bg-orange-500/15 text-orange-700 dark:text-orange-300 border-orange-500/40'
+                : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
+            }`}
+          >
+            <Flame className="w-3.5 h-3.5" />
+            SPC Fire Wx{spcFire ? ` (${spcFire.max_category})` : ''}
+          </button>
+          <a
+            href={data?.source_url ?? 'https://mip.agri.arkansas.gov/agtools/Forestry/Fire_Info'}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
+          >
+            Official AR Forestry
+            <ExternalLink className="w-3.5 h-3.5" />
+          </a>
+        </div>
       </div>
+
+      {showSpcFire && spcFire && spcFire.max_category !== 'NONE' && (
+        <div className="rounded-xl border border-orange-500/50 bg-orange-500/10 dark:bg-orange-950/35 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2">
+            <Flame className="w-4 h-4 text-orange-500 shrink-0" />
+            <span className="font-bold text-slate-900 dark:text-white">
+              NOAA SPC Day {spcFire.day} Fire Weather Outlook Active:{' '}
+              <span style={{ color: spcFireStyle(spcFire.max_category).stroke }}>
+                {spcFireStyle(spcFire.max_category).label}
+              </span>
+            </span>
+          </div>
+          <span className="text-slate-600 dark:text-slate-300">
+            Dashed outline shows wind + low-humidity fire spread risk over Arkansas
+          </span>
+        </div>
+      )}
 
       {aqi && (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
@@ -134,34 +208,59 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
                 initialZoom={mapZoom}
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
-                deps={[data]}
+                deps={[data, spcFire, showSpcFire]}
                 renderOverlays={(_map, grp) => {
-                  if (!data.geojson?.features?.length) return;
-                  L.geoJSON(data.geojson, {
-                    style: (feat) => {
-                      const risk = String(feat?.properties?.risk_level ?? 'Moderate');
-                      const ban = Boolean(feat?.properties?.burn_ban);
-                      return {
-                        color: ban ? '#f43f5e' : dark ? '#0f172a' : '#334155',
-                        weight: ban ? 2.6 : 1,
-                        fillColor: RISK_COLORS[risk] ?? '#eab308',
-                        fillOpacity: ban ? 0.8 : 0.6,
-                      };
-                    },
-                    onEachFeature: (feat, layer) => {
-                      const name = feat?.properties?.NAME ?? 'County';
-                      const risk = feat?.properties?.risk_level ?? 'Moderate';
-                      const ban = Boolean(feat?.properties?.burn_ban);
-                      layer.bindTooltip(
-                        `<div class="space-y-0.5">
-                          <div class="font-bold text-white">${name} County, AR</div>
-                          <div>Wildfire Danger: <strong>${risk}</strong></div>
-                          <div>Burn Ban: <strong class="${ban ? 'text-rose-400' : 'text-emerald-300'}">${ban ? 'ACTIVE BURN BAN' : 'No Burn Ban'}</strong></div>
-                        </div>`,
-                        { className: 'heeler-tooltip', sticky: true }
-                      );
-                    },
-                  }).addTo(grp);
+                  if (data.geojson?.features?.length) {
+                    L.geoJSON(data.geojson, {
+                      style: (feat) => {
+                        const risk = String(feat?.properties?.risk_level ?? 'Moderate');
+                        const ban = Boolean(feat?.properties?.burn_ban);
+                        return {
+                          color: ban ? '#f43f5e' : dark ? '#0f172a' : '#334155',
+                          weight: ban ? 2.6 : 1,
+                          fillColor: RISK_COLORS[risk] ?? '#eab308',
+                          fillOpacity: ban ? 0.8 : 0.6,
+                        };
+                      },
+                      onEachFeature: (feat, layer) => {
+                        const name = feat?.properties?.NAME ?? 'County';
+                        const risk = feat?.properties?.risk_level ?? 'Moderate';
+                        const ban = Boolean(feat?.properties?.burn_ban);
+                        layer.bindTooltip(
+                          `<div class="space-y-0.5">
+                            <div class="font-bold text-white">${name} County, AR</div>
+                            <div>Wildfire Danger: <strong>${risk}</strong></div>
+                            <div>Burn Ban: <strong class="${ban ? 'text-rose-400' : 'text-emerald-300'}">${ban ? 'ACTIVE BURN BAN' : 'No Burn Ban'}</strong></div>
+                          </div>`,
+                          { className: 'heeler-tooltip', sticky: true }
+                        );
+                      },
+                    }).addTo(grp);
+                  }
+                  if (showSpcFire && spcFire?.geojson?.features?.length) {
+                    L.geoJSON(spcFire.geojson, {
+                      pane: 'alertPane',
+                      style: (feat: any) => {
+                        const key = feat?.properties?.LABEL || feat?.properties?.DN || 'ELEV';
+                        const s = spcFireStyle(key);
+                        return {
+                          color: s.stroke,
+                          weight: 2.6,
+                          dashArray: '6 4',
+                          fillColor: s.fill,
+                          fillOpacity: 0.22,
+                        };
+                      },
+                      onEachFeature: (feat: any, layer: L.Layer) => {
+                        const key = feat?.properties?.LABEL || feat?.properties?.DN || 'ELEV';
+                        const s = spcFireStyle(key);
+                        layer.bindTooltip(
+                          `<div class="space-y-0.5"><div class="font-bold" style="color:${s.stroke}">SPC Day ${spcFire.day} Fire Weather</div><div class="text-[11px] text-slate-200">${s.label}</div></div>`,
+                          { className: 'heeler-tooltip', sticky: true }
+                        );
+                      },
+                    }).addTo(grp);
+                  }
                 }}
                 legend={
                   <div className="flex flex-wrap items-center gap-4 text-xs">

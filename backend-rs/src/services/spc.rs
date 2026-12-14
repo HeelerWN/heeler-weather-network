@@ -1,5 +1,5 @@
 use crate::config::{DOMAIN_MAX_LAT, DOMAIN_MAX_LON, DOMAIN_MIN_LAT, DOMAIN_MIN_LON};
-use crate::models::{MesoscaleDiscussion, WpcEroResponse};
+use crate::models::{MesoscaleDiscussion, SpcFireWeatherResponse, WpcEroResponse, WpcWssiResponse};
 use crate::services::rate_limit;
 use anyhow::Result;
 use reqwest::Client;
@@ -366,6 +366,175 @@ pub async fn fetch_wpc_ero(
     .to_string();
 
     Ok(WpcEroResponse {
+        day: clamped_day,
+        max_category,
+        valid_time,
+        geojson: json!({
+            "type": "FeatureCollection",
+            "features": filtered,
+        }),
+    })
+}
+
+/// Fetches official NOAA WPC Winter Storm Severity Index (WSSI) Day 1–3 Overall Impact GeoJSON,
+/// filtered to polygons intersecting Arkansas + 50-mile buffer.
+pub async fn fetch_wpc_wssi(
+    client: &Client,
+    user_agent: &str,
+    day: u8,
+) -> Result<WpcWssiResponse> {
+    rate_limit::check_or_err("wpc_wssi")?;
+    let clamped_day = day.clamp(1, 3);
+    // Layer IDs on wpc_wssi MapServer: 1 = Overall Impact Day 1, 2 = Day 2, 3 = Day 3
+    let layer_id = clamped_day;
+    let url = format!(
+        "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/wpc_wssi/MapServer/{}/query?where=1%3D1&outFields=impact,valid_time,product&f=geojson",
+        layer_id
+    );
+    let raw_resp = client
+        .get(&url)
+        .header("User-Agent", user_agent)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await?;
+    let raw: Value = rate_limit::check_response("wpc_wssi", raw_resp, 300, 3600)?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let impact_rank = |s: &str| -> u8 {
+        match s.trim().to_lowercase().as_str() {
+            "extreme" => 5,
+            "major" => 4,
+            "moderate" => 3,
+            "minor" => 2,
+            "winter weather area" | "limited" => 1,
+            _ => 0,
+        }
+    };
+
+    let mut filtered = Vec::new();
+    let mut best_rank = 0u8;
+    let mut max_impact = "NONE".to_string();
+    let mut valid_time: Option<String> = None;
+
+    if let Some(feats) = raw.get("features").and_then(|v| v.as_array()) {
+        for f in feats {
+            let geom_ok = f
+                .get("geometry")
+                .map(geojson_geom_intersects_domain)
+                .unwrap_or(false);
+            if !geom_ok {
+                continue;
+            }
+            if let Some(props) = f.get("properties") {
+                if let Some(imp) = props.get("impact").and_then(|v| v.as_str()) {
+                    let r = impact_rank(imp);
+                    if r > best_rank {
+                        best_rank = r;
+                        max_impact = imp.trim().to_string();
+                    }
+                }
+                if valid_time.is_none() {
+                    valid_time = props
+                        .get("valid_time")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                }
+            }
+            filtered.push(f.clone());
+        }
+    }
+
+    Ok(WpcWssiResponse {
+        day: clamped_day,
+        max_impact,
+        valid_time,
+        geojson: json!({
+            "type": "FeatureCollection",
+            "features": filtered,
+        }),
+    })
+}
+
+/// Fetches official NOAA SPC Day 1 or Day 2 Fire Weather Outlooks (Wind/RH + Dry Thunderstorms),
+/// filtered to polygons intersecting Arkansas + 50-mile buffer.
+pub async fn fetch_spc_fire_weather(
+    client: &Client,
+    user_agent: &str,
+    day: u8,
+) -> Result<SpcFireWeatherResponse> {
+    rate_limit::check_or_err("spc")?;
+    let clamped_day = day.clamp(1, 2);
+    let (u_wind, u_dryt) = if clamped_day == 2 {
+        (
+            "https://www.spc.noaa.gov/products/fire_wx/day2fw_windrh.nolyr.geojson",
+            "https://www.spc.noaa.gov/products/fire_wx/day2fw_dryt.nolyr.geojson",
+        )
+    } else {
+        (
+            "https://www.spc.noaa.gov/products/fire_wx/day1fw_windrh.nolyr.geojson",
+            "https://www.spc.noaa.gov/products/fire_wx/day1fw_dryt.nolyr.geojson",
+        )
+    };
+    let empty = || json!({"type": "FeatureCollection", "features": []});
+    let (r1, r2) = tokio::join!(
+        fetch_json_or_empty(client, user_agent, u_wind),
+        fetch_json_or_empty(client, user_agent, u_dryt),
+    );
+
+    let mut filtered = Vec::new();
+    let mut best_rank = 0u8;
+    let mut max_category = "NONE".to_string();
+    let mut valid_time: Option<String> = None;
+
+    for bundle in [r1.unwrap_or_else(|_| empty()), r2.unwrap_or_else(|_| empty())] {
+        if let Some(feats) = bundle.get("features").and_then(|v| v.as_array()) {
+            for f in feats {
+                let dn = f.pointer("/properties/DN").and_then(|v| v.as_u64()).unwrap_or(0);
+                if dn == 0 {
+                    continue;
+                }
+                let geom_ok = f
+                    .get("geometry")
+                    .map(geojson_geom_intersects_domain)
+                    .unwrap_or(false);
+                if !geom_ok {
+                    continue;
+                }
+                let label = f
+                    .pointer("/properties/LABEL")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_uppercase();
+                let (rank, cat_name) = match label.as_str() {
+                    "EXTM" => (5u8, "EXTM"),
+                    "CRIT" => (4u8, "CRIT"),
+                    "SDRT" => (3u8, "SDRT"),
+                    "ELEV" => (2u8, "ELEV"),
+                    "IDRT" => (1u8, "IDRT"),
+                    _ if dn >= 10 => (5u8, "EXTM"),
+                    _ if dn >= 8 => (4u8, "CRIT"),
+                    _ if dn >= 5 => (2u8, "ELEV"),
+                    _ => (0u8, "NONE"),
+                };
+                if rank > best_rank {
+                    best_rank = rank;
+                    max_category = cat_name.to_string();
+                }
+                if valid_time.is_none() {
+                    valid_time = f
+                        .pointer("/properties/VALID")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                }
+                filtered.push(f.clone());
+            }
+        }
+    }
+
+    Ok(SpcFireWeatherResponse {
         day: clamped_day,
         max_category,
         valid_time,

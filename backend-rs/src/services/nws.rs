@@ -244,6 +244,26 @@ pub async fn fetch_domain_alerts(
             }
         });
         let storm_motion = param_first("eventMotionDescription").and_then(|raw| parse_storm_motion(&raw));
+        let damage_threat = param_first("tornadoDamageThreat")
+            .or_else(|| param_first("thunderstormDamageThreat"))
+            .or_else(|| param_first("flashFloodDamageThreat"))
+            .map(|s| s.to_uppercase());
+        let headline_raw = props
+            .get("headline")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let desc_raw = props
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let combined_lc = format!("{} {} {}", event_lc, headline_raw.to_lowercase(), desc_raw.to_lowercase());
+        let is_pds = combined_lc.contains("particularly dangerous situation")
+            || param_first("NWSheadline")
+                .map(|s| s.to_lowercase().contains("particularly dangerous situation"))
+                .unwrap_or(false);
+        let is_emergency = combined_lc.contains("tornado emergency")
+            || combined_lc.contains("flash flood emergency")
+            || damage_threat.as_deref() == Some("CATASTROPHIC");
 
         alerts.push(AlertItem {
             id: props
@@ -268,17 +288,9 @@ pub async fn fetch_domain_alerts(
                 .unwrap_or("Unknown")
                 .to_string(),
             category,
-            headline: props
-                .get("headline")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string(),
+            headline: headline_raw.to_string(),
             area_desc: area_desc.to_string(),
-            description: props
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string(),
+            description: desc_raw.to_string(),
             instruction: props
                 .get("instruction")
                 .and_then(|v| v.as_str())
@@ -298,18 +310,30 @@ pub async fn fetch_domain_alerts(
             max_wind_gust,
             max_hail_size,
             storm_motion,
+            damage_threat,
+            is_pds,
+            is_emergency,
         });
     }
 
-    // Sort: local matches first, then warnings > watches > advisories > statements
+    // Sort: Emergencies & PDS/Destructive first, then local matches, then warnings > watches > advisories > statements
     alerts.sort_by_key(|a| {
+        let emer_rank: u8 = if a.is_emergency {
+            0
+        } else if a.damage_threat.as_deref() == Some("DESTRUCTIVE") || a.is_pds {
+            1
+        } else if a.tornado_detection.as_deref().map(|s| s.eq_ignore_ascii_case("OBSERVED")).unwrap_or(false) {
+            2
+        } else {
+            3
+        };
         let cat_rank = match a.category.as_str() {
             "warning" => 0,
             "watch" => 1,
             "advisory" => 2,
             _ => 3,
         };
-        (!a.local_match, cat_rank)
+        (emer_rank, !a.local_match, cat_rank)
     });
 
     Ok(alerts)
@@ -437,6 +461,9 @@ async fn fetch_iem_sbw_backup_alerts(
             max_wind_gust: None,
             max_hail_size: None,
             storm_motion: None,
+            damage_threat: None,
+            is_pds: false,
+            is_emergency: false,
         });
     }
 
@@ -820,6 +847,9 @@ pub async fn fetch_nws_failover_forecast(
         observed_at: obs
             .and_then(|o| o.observed_at)
             .or_else(|| Some(Utc::now().to_rfc3339())),
+        heat_risk_level: None,
+        heat_risk_label: None,
+        wbgt_f: None,
     };
 
     let today_date = Utc::now().format("%Y-%m-%d").to_string();
@@ -1291,6 +1321,121 @@ pub async fn fetch_nws_spatial_precip_backup(
     }
 
     Ok((points, max_likely, max_worst))
+}
+
+pub fn heat_risk_label(level: u8) -> &'static str {
+    match level {
+        4 => "Extreme",
+        3 => "Major",
+        2 => "Moderate",
+        1 => "Minor",
+        _ => "Little to None",
+    }
+}
+
+/// Fetches official NWS/CDC HeatRisk (0..=4) and Direct-Sunlight Wet Bulb Globe Temperature (°F)
+/// from `api.weather.gov/gridpoints` (2-hour cached per location; zero API keys).
+pub async fn fetch_nws_heat_wbgt(
+    client: &Client,
+    cache: &CacheStore,
+    user_agent: &str,
+    loc: &LocationSpec,
+) -> Option<(Option<u8>, Option<String>, Option<f64>)> {
+    let key = format!("nws_heat_wbgt:v1:{}", loc.id);
+    if let Some(cached) = cache.get_fresh::<(Option<u8>, Option<String>, Option<f64>)>(&key) {
+        return Some(cached);
+    }
+    if rate_limit::is_cooling_down("nws") {
+        return cache.get_stale::<(Option<u8>, Option<String>, Option<f64>)>(&key);
+    }
+
+    let grid_url_key = format!("nws_grid_url:{}", loc.id);
+    let grid_url = if let Some(u) = cache.get_fresh::<String>(&grid_url_key) {
+        u
+    } else {
+        let pt_url = format!(
+            "https://api.weather.gov/points/{:.4},{:.4}",
+            loc.lat, loc.lon
+        );
+        let r = client
+            .get(&pt_url)
+            .header("User-Agent", user_agent)
+            .header("Accept", "application/geo+json")
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+            .ok()?;
+        let non429 = rate_limit::check_response("nws", r, 300, 3600).ok()?;
+        let v: Value = non429.error_for_status().ok()?.json().await.ok()?;
+        let gu = v
+            .pointer("/properties/forecastGridData")
+            .and_then(|x| x.as_str())?
+            .to_string();
+        cache.set(&grid_url_key, &gu, 86400 * 7);
+        gu
+    };
+
+    let gr = client
+        .get(&grid_url)
+        .header("User-Agent", user_agent)
+        .header("Accept", "application/geo+json")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    let non429 = rate_limit::check_response("nws", gr, 300, 3600).ok()?;
+    let gv: Value = non429.error_for_status().ok()?.json().await.ok()?;
+    let props = gv.get("properties")?;
+
+    let now = Utc::now();
+    let cutoff = now + ChronoDuration::hours(24);
+
+    // Peak NWS HeatRisk (0..=4) over next 24h
+    let mut max_hr: Option<u8> = None;
+    if let Some(vals) = props.pointer("/heatRisk/values").and_then(|v| v.as_array()) {
+        for entry in vals {
+            let Some(val) = entry.get("value").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let vt = entry.get("validTime").and_then(|v| v.as_str()).unwrap_or("");
+            let start = vt.split('/').next().unwrap_or(vt);
+            let within = DateTime::parse_from_rfc3339(start)
+                .map(|dt| dt.with_timezone(&Utc) < cutoff)
+                .unwrap_or(true);
+            if within {
+                let lv = val.min(4) as u8;
+                max_hr = Some(max_hr.map(|p| p.max(lv)).unwrap_or(lv));
+            }
+        }
+    }
+
+    // Current / peak direct-sunlight WBGT (°C -> °F) over next 12h
+    let wbgt_cutoff = now + ChronoDuration::hours(12);
+    let mut peak_wbgt_f: Option<f64> = None;
+    if let Some(vals) = props
+        .pointer("/wetBulbGlobeTemperature/values")
+        .and_then(|v| v.as_array())
+    {
+        for entry in vals {
+            let Some(c) = entry.get("value").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            let vt = entry.get("validTime").and_then(|v| v.as_str()).unwrap_or("");
+            let start = vt.split('/').next().unwrap_or(vt);
+            let within = DateTime::parse_from_rfc3339(start)
+                .map(|dt| dt.with_timezone(&Utc) < wbgt_cutoff)
+                .unwrap_or(true);
+            if within {
+                let f = ((c * 9.0 / 5.0 + 32.0) * 10.0).round() / 10.0;
+                peak_wbgt_f = Some(peak_wbgt_f.map(|p| p.max(f)).unwrap_or(f));
+            }
+        }
+    }
+
+    let hr_lbl = max_hr.map(|l| heat_risk_label(l).to_string());
+    let out = (max_hr, hr_lbl, peak_wbgt_f);
+    cache.set(&key, &out, 7200);
+    Some(out)
 }
 
 pub fn degrees_to_cardinal(deg: f64) -> String {

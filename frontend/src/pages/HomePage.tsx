@@ -13,6 +13,7 @@ import {
   Droplets,
   HelpCircle,
   History,
+  Moon,
   ShieldAlert,
   Sun,
   Sunrise,
@@ -229,8 +230,53 @@ export function HomePage({
     return { min, max, span: Math.max(10, max - min) };
   }, [weekly]);
 
+  const showHeatStressPill =
+    (current.heat_risk_level != null && current.heat_risk_level >= 2) ||
+    (current.wbgt_f != null && current.wbgt_f >= 80);
+
+  const heatRiskColor = (lv?: number | null) => {
+    if (lv === 4) return '#d946ef';
+    if (lv === 3) return '#ef4444';
+    if (lv === 2) return '#f97316';
+    if (lv === 1) return '#eab308';
+    return '#22c55e';
+  };
+
+  const showNocturnalTornadoCallout = useMemo(() => {
+    const activeAlertsList = liveAlerts ?? data.alerts ?? [];
+    const hasTornAlert = activeAlertsList.some(
+      (a) => a.local_match && a.event.toLowerCase().includes('tornado')
+    );
+    const hasTornRisk = severe_summary.tornado_prob_pct >= 5 || hasTornAlert;
+    if (!hasTornRisk) return false;
+    const hrCentral = Number(
+      new Intl.DateTimeFormat('en-US', {
+        timeZone: 'America/Chicago',
+        hour: 'numeric',
+        hour12: false,
+      }).format(nowDate)
+    );
+    const isDarkNow = hrCentral >= 18 || hrCentral <= 6;
+    const winTxt = `${severe_summary.arrival_window ?? ''} ${severe_summary.end_window ?? ''}`.toUpperCase();
+    const nightWin = /\b(7|8|9|10|11)\s*PM\b|\b(12|1|2|3|4|5|6)\s*AM\b/.test(winTxt);
+    return isDarkNow || nightWin;
+  }, [liveAlerts, data.alerts, severe_summary, nowDate]);
+
   return (
     <div className={isPhone ? 'space-y-5' : 'space-y-7'}>
+      {showNocturnalTornadoCallout && (
+        <div className="rounded-xl border-2 border-purple-500/60 bg-purple-950/15 dark:bg-purple-950/45 px-4 py-3 flex items-start gap-3 text-xs sm:text-sm text-purple-950 dark:text-purple-100">
+          <Moon className="w-5 h-5 text-purple-500 dark:text-purple-300 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold">Overnight / After-Dark Tornado Readiness ({location.name})</p>
+            <p className="text-xs opacity-90 mt-0.5 leading-relaxed">
+              After-dark Arkansas tornadoes are often rain-wrapped and invisible. Do not wait to see or hear a storm —
+              keep a NOAA Weather Radio or phone lock-screen alerts loud enough to wake you, and plan your lowest-floor
+              interior shelter before going to sleep.
+            </p>
+          </div>
+        </div>
+      )}
       {isFailover && (
         <div className="rounded-xl border border-[#c97e35]/40 bg-[#c97e35]/10 px-4 py-3 flex items-start gap-3 text-sm text-[#7a4b19] dark:text-[#f0c78a]">
           <AlertOctagon className="w-5 h-5 text-[#c97e35] shrink-0 mt-0.5" />
@@ -329,8 +375,27 @@ export function HomePage({
                 </div>
               </div>
 
-              {(today.special_events.length > 0 || aqi) && (
+              {(today.special_events.length > 0 || aqi || showHeatStressPill) && (
                 <div className="mt-4 flex flex-wrap items-center gap-2">
+                  {showHeatStressPill && (
+                    <span
+                      title="Official NWS/CDC HeatRisk (0–4) accounts for overnight cooling & local climatology; WBGT measures heat stress in direct sunlight (unlike shaded Heat Index)."
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/15 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 border border-amber-500/40"
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: heatRiskColor(current.heat_risk_level) }}
+                      />
+                      {current.heat_risk_level != null && current.heat_risk_level >= 1
+                        ? `HeatRisk ${current.heat_risk_level}/4 (${current.heat_risk_label ?? 'Elevated'})`
+                        : 'Direct-Sun Heat Stress'}
+                      {current.wbgt_f != null && (
+                        <span className="font-mono text-[10.5px] opacity-90">
+                          · WBGT {Math.round(current.wbgt_f)}°F
+                        </span>
+                      )}
+                    </span>
+                  )}
                   {aqi && (
                     <span
                       title={`${aqi.health_note}${aqi.pm2_5 != null ? ` · PM2.5: ${aqi.pm2_5} µg/m³` : ''}`}

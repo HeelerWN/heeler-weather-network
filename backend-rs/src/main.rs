@@ -72,6 +72,16 @@ struct EroQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct WssiQuery {
+    day: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FireWeatherQuery {
+    day: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RadarScansQuery {
     site: Option<String>,
     frames: Option<u8>,
@@ -196,6 +206,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/precip", get(precip_handler))
         .route("/api/severe", get(severe_handler))
         .route("/api/ero", get(ero_handler))
+        .route("/api/wssi", get(wssi_handler))
+        .route("/api/fire-weather", get(fire_weather_handler))
         .route("/api/drought", get(drought_handler))
         .route("/api/wildfire", get(wildfire_handler))
         .route("/api/radar/meta", get(radar_meta_handler))
@@ -734,6 +746,66 @@ async fn ero_handler(
     }
 }
 
+async fn wssi_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<WssiQuery>,
+) -> impl IntoResponse {
+    let day = q.day.unwrap_or(1).clamp(1, 3);
+    let key = format!("wpc:wssi:day{}:v1", day);
+    if let Some(cached) = state.cache.get_fresh::<models::WpcWssiResponse>(&key) {
+        return (StatusCode::OK, Json(json!(cached)));
+    }
+    match services::spc::fetch_wpc_wssi(&state.http, &state.cfg.nws_user_agent, day).await {
+        Ok(resp) => {
+            state.cache.set(&key, &resp, 3600);
+            (StatusCode::OK, Json(json!(resp)))
+        }
+        Err(e) => {
+            warn!("WPC WSSI Day {} fetch failed: {}", day, e);
+            if let Some(stale) = state.cache.get_stale::<models::WpcWssiResponse>(&key) {
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+            let empty = models::WpcWssiResponse {
+                day,
+                max_impact: "NONE".into(),
+                valid_time: None,
+                geojson: json!({"type": "FeatureCollection", "features": []}),
+            };
+            (StatusCode::OK, Json(json!(empty)))
+        }
+    }
+}
+
+async fn fire_weather_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<FireWeatherQuery>,
+) -> impl IntoResponse {
+    let day = q.day.unwrap_or(1).clamp(1, 2);
+    let key = format!("spc:firewx:day{}:v1", day);
+    if let Some(cached) = state.cache.get_fresh::<models::SpcFireWeatherResponse>(&key) {
+        return (StatusCode::OK, Json(json!(cached)));
+    }
+    match services::spc::fetch_spc_fire_weather(&state.http, &state.cfg.nws_user_agent, day).await {
+        Ok(resp) => {
+            state.cache.set(&key, &resp, 3600);
+            (StatusCode::OK, Json(json!(resp)))
+        }
+        Err(e) => {
+            warn!("SPC Fire Weather Day {} fetch failed: {}", day, e);
+            if let Some(stale) = state.cache.get_stale::<models::SpcFireWeatherResponse>(&key) {
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+            let empty = models::SpcFireWeatherResponse {
+                day,
+                max_category: "NONE".into(),
+                valid_time: None,
+                geojson: json!({"type": "FeatureCollection", "features": []}),
+            };
+            (StatusCode::OK, Json(json!(empty)))
+        }
+    }
+}
+
 async fn build_home_forecast(
     state: &Arc<AppState>,
     loc: LocationSpec,
@@ -876,6 +948,22 @@ async fn build_home_forecast(
                     }
                     models_used.push(format!("Local AI ({})", ai_model_used));
 
+                    let mut current = ens.current;
+                    if current.temp_f >= 75.0 || today.high_max_f >= 78 {
+                        if let Some((hr_lv, hr_lbl, wbgt)) = services::nws::fetch_nws_heat_wbgt(
+                            &state.http,
+                            &state.cache,
+                            &state.cfg.nws_user_agent,
+                            &loc,
+                        )
+                        .await
+                        {
+                            current.heat_risk_level = hr_lv;
+                            current.heat_risk_label = hr_lbl;
+                            current.wbgt_f = wbgt;
+                        }
+                    }
+
                     return Ok(HomeResponse {
                         location: loc,
                         meta: FailoverMeta {
@@ -887,7 +975,7 @@ async fn build_home_forecast(
                             models_used,
                         },
                         alerts,
-                        current: ens.current,
+                        current,
                         today,
                         hourly: ens.hourly,
                         weekly: ens.weekly,
@@ -1319,10 +1407,46 @@ async fn build_severe_response(
         .to_string()
     };
 
+    let srh_pair = if day == 1 {
+        services::ensemble::fetch_ucar_rap_srh(&state.http, &state.cache).await
+    } else {
+        None
+    };
+    let srh_0_1km = srh_pair.map(|(s1, _)| s1);
+    let srh_0_3km = srh_pair.map(|(_, s3)| s3);
+    // High-Shear, Low-CAPE (HSLC) Arkansas/Mid-South cool-season tornado signature
+    let hslc_risk = day == 1
+        && max_cape >= 150
+        && max_cape < 1000
+        && srh_0_1km.unwrap_or(0) >= 200;
+
+    // Detect Nocturnal / After-Dark Tornado Threat (Arkansas/Mid-South peak hazard)
+    let (_, _, dp_slug) = services::ai_analyst::arkansas_time_context();
+    let is_currently_dark = dp_slug == "evening" || dp_slug == "night";
+    let any_night_window = points.iter().any(|p| {
+        p.in_arkansas
+            && p.tornado_prob_pct >= 5
+            && [p.arrival_time.as_deref(), p.end_time.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|t| {
+                    let u = t.to_uppercase();
+                    u.contains("PM") && (u.starts_with("7 ") || u.starts_with("8 ") || u.starts_with("9 ") || u.starts_with("10 ") || u.starts_with("11 "))
+                        || (u.contains("AM") && (u.starts_with("12 ") || u.starts_with("1 ") || u.starts_with("2 ") || u.starts_with("3 ") || u.starts_with("4 ") || u.starts_with("5 ") || u.starts_with("6 ")))
+                })
+    });
+    let nocturnal_tornado_risk = day == 1 && max_t >= 5 && (is_currently_dark || any_night_window);
+
     let environment_note = if significant_severe {
         format!(
             "SPC Hatched Significant Severe risk active ({}). Monitor NWS warnings and live NEXRAD closely.",
             significant_hazards.join(", ")
+        )
+    } else if hslc_risk {
+        format!(
+            "High-Shear, Low-CAPE (HSLC) environment detected: modest CAPE ({} J/kg) paired with strong low-level spin (0–1 km SRH {} m²/s²). Isolated brief tornadoes remain possible even with modest instability.",
+            max_cape,
+            srh_0_1km.unwrap_or(0)
         )
     } else if day > 1 {
         let frz_str = freezing_level_ft
@@ -1342,20 +1466,27 @@ async fn build_severe_response(
                 }
             })
             .unwrap_or_default();
+        let srh_str = srh_0_1km
+            .map(|s| format!(" Low-level spin (0–1 km SRH): {} m²/s².", s))
+            .unwrap_or_default();
         format!(
-            "Peak multi-model instability reaches {} J/kg ({}) with non-convective/storm gusts up to {} mph.{}",
-            max_cape, cape_label, max_gust, frz_str
+            "Peak instability reaches {} J/kg ({}) with peak gusts up to {} mph.{}{}",
+            max_cape, cape_label, max_gust, frz_str, srh_str
         )
     } else {
         let frz_str = freezing_level_ft
             .map(|f| format!(" Freezing level near {} ft AGL.", f))
             .unwrap_or_default();
+        let srh_str = srh_0_1km
+            .map(|s| format!(" 0–1 km SRH: {} m²/s².", s))
+            .unwrap_or_default();
         format!(
-            "Atmosphere remains {} across Arkansas (peak CAPE {} J/kg, peak gusts {} mph).{}",
+            "Atmosphere remains {} across Arkansas (peak CAPE {} J/kg, peak gusts {} mph).{}{}",
             cape_label.to_lowercase(),
             max_cape,
             max_gust,
-            frz_str
+            frz_str,
+            srh_str
         )
     };
 
@@ -1364,6 +1495,10 @@ async fn build_severe_response(
         cape_label,
         peak_gust_mph: max_gust,
         freezing_level_ft,
+        srh_0_1km,
+        srh_0_3km,
+        hslc_risk,
+        nocturnal_tornado_risk,
         significant_severe,
         significant_hazards,
         environment_note,
@@ -1638,11 +1773,11 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         donation_url: state.cfg.donation_url.clone(),
         disclaimer: "Heeler Weather Network provides independent probabilistic weather guidance synthesized from NOAA/NWS, NBM, ECMWF IFS/AIFS, DWD ICON, CMC GEM, 133-member ensembles, MET Norway, UCAR/NSF THREDDS NOAA GFS, SPC Day 1–3 & Mesoscale Discussions, WPC Excessive Rainfall Outlooks, NEXRAD Level II, NWPS river gauges, EPA AirNow/AR DEQ, USDM, and Arkansas Forestry data using local FOSS AI models. For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.".into(),
         data_sources: vec![
-            "NOAA / National Weather Service (api.weather.gov — 6 bordering WFOs: LZK, TSA, MEG, SHV, JAN, SGF + direct zero-quota gridpoint & QPF backup)".into(),
+            "NOAA / National Weather Service (api.weather.gov — 6 bordering WFOs: LZK, TSA, MEG, SHV, JAN, SGF + IBW Emergency/PDS alerts, HeatRisk, direct-sun WBGT & zero-quota gridpoint/QPF backup)".into(),
             "6-Model Physics + AI Hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS, ECMWF AIFS AI, DWD ICON, CMC RDPS+GEM) & 133-Member Ensembles (51 IFS-ENS + 51 AIFS-ENS + 31 GEFS) with live ASOS High/Low anchoring + MET Norway Global ECMWF Tier-3 backup".into(),
-            "NOAA Storm Prediction Center (SPC Day 1–3 Convective Outlooks, Hatched Significant Severe, Live Mesoscale Discussions & Local Storm Reports)".into(),
-            "NOAA Weather Prediction Center (WPC Day 1–3 Excessive Rainfall / Flash Flood Outlooks)".into(),
-            "UCAR / NSF Unidata THREDDS — Official NOAA/NCEP GFS 0.25° (Primary zero-quota Severe CAPE, 0°C Freezing Level AGL & Surface Wind Gusts)".into(),
+            "NOAA Storm Prediction Center (SPC Day 1–3 Convective Outlooks, Hatched Significant Severe, Live Mesoscale Discussions, Day 1–2 Fire Weather Outlooks & Local Storm Reports)".into(),
+            "NOAA Weather Prediction Center (WPC Day 1–3 Excessive Rainfall Flash Flood Outlooks & Winter Storm Severity Index WSSI)".into(),
+            "UCAR / NSF Unidata THREDDS — Official NOAA GFS 0.25° & RAP 13km (Primary zero-quota Severe CAPE, 0–1/0–3 km Storm-Relative Helicity, 0°C Freezing Level AGL & Wind Gusts)".into(),
             "NOAA NEXRAD Level II Super-Resolution Radar (AWS Open Data — KLZK, KSRX, KNQA, KSHV, KSGF, KPAH, KDGX with live 4/3-Earth beam height HUD)".into(),
             "NOAA National Water Prediction Service (NWPS — Live Arkansas & border river flood stage gauges)".into(),
             "U.S. EPA AirNow / Arkansas DEQ (Primary official ground-monitor US AQI, Open-Meteo CAMS backup) & U.S. EPA Envirofacts Hourly UV Index".into(),

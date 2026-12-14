@@ -789,6 +789,9 @@ pub async fn fetch_point_ensemble(
         observed_at: obs
             .and_then(|o| o.observed_at.clone())
             .or_else(|| Some(Utc::now().to_rfc3339())),
+        heat_risk_level: None,
+        heat_risk_label: None,
+        wbgt_f: None,
     };
 
     let today = weekly.first().cloned().ok_or_else(|| anyhow!("No daily data"))?;
@@ -1083,6 +1086,100 @@ fn parse_ucar_gfs_csv(csv: &str, lat: f64, lon: f64) -> Option<UcarGfsAnchor> {
         min_frz_ft,
         avg_frz_ft,
     })
+}
+
+fn parse_ucar_rap_srh_csv(csv: &str) -> Option<(i32, i32)> {
+    let mut max_0_1km = 0.0_f64;
+    let mut max_0_3km = 0.0_f64;
+    let mut rows = 0usize;
+    for (idx, line) in csv.lines().enumerate() {
+        if idx == 0 || line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let Ok(alt_m) = cols[1].trim().parse::<f64>() else {
+            continue;
+        };
+        let Ok(srh) = cols[5].trim().parse::<f64>() else {
+            continue;
+        };
+        if !srh.is_finite() {
+            continue;
+        }
+        rows += 1;
+        // Positive SRH favors cyclonic right-moving supercells; alt 500m = 0-1km layer, 1500m = 0-3km layer
+        if (alt_m - 500.0).abs() < 200.0 {
+            max_0_1km = max_0_1km.max(srh.max(0.0));
+        } else if (alt_m - 1500.0).abs() < 300.0 {
+            max_0_3km = max_0_3km.max(srh.max(0.0));
+        }
+    }
+    if rows == 0 {
+        return None;
+    }
+    Some((max_0_1km.round() as i32, max_0_3km.round() as i32))
+}
+
+/// Fetches peak positive 0-1 km & 0-3 km Storm-Relative Helicity (m^2/s^2) across 5 Arkansas anchors
+/// directly from official NOAA/NCEP RAP 13km via UCAR/NSF Unidata THREDDS (2-hr cached, zero quota).
+pub async fn fetch_ucar_rap_srh(
+    client: &Client,
+    cache: &CacheStore,
+) -> Option<(i32, i32)> {
+    const ANCHORS: [(f64, f64); 5] = [
+        (34.90, -92.15),
+        (36.15, -94.15),
+        (35.85, -90.70),
+        (33.55, -93.90),
+        (33.40, -92.10),
+    ];
+    let key = "ucar_rap_srh:v1";
+    if let Some(cached) = cache.get_fresh::<(i32, i32)>(key) {
+        return Some(cached);
+    }
+    if crate::services::rate_limit::is_cooling_down("ucar_thredds") {
+        return cache.get_stale::<(i32, i32)>(key);
+    }
+    let mut join_set = tokio::task::JoinSet::new();
+    for (lat, lon) in ANCHORS {
+        let client = client.clone();
+        join_set.spawn(async move {
+            let url = format!(
+                "https://thredds.ucar.edu/thredds/ncss/grid/grib/NCEP/RAP/CONUS_13km/Best?var=Storm_relative_helicity_height_above_ground_layer&latitude={:.2}&longitude={:.2}&time_start=present&time_duration=PT12H&accept=csv",
+                lat, lon
+            );
+            let resp = client
+                .get(&url)
+                .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+                .await
+                .ok()?;
+            let non429 = crate::services::rate_limit::check_response("ucar_thredds", resp, 300, 3600).ok()?;
+            let csv = non429.error_for_status().ok()?.text().await.ok()?;
+            parse_ucar_rap_srh_csv(&csv)
+        });
+    }
+    let mut best_0_1 = 0i32;
+    let mut best_0_3 = 0i32;
+    let mut ok_count = 0usize;
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some((s1, s3))) = res {
+            best_0_1 = best_0_1.max(s1);
+            best_0_3 = best_0_3.max(s3);
+            ok_count += 1;
+        }
+    }
+    if ok_count > 0 {
+        let out = (best_0_1, best_0_3);
+        cache.set(key, &out, 7200); // 2-hr shared RAP 13km SRH cache
+        Some(out)
+    } else {
+        cache.get_stale::<(i32, i32)>(key)
+    }
 }
 
 /// Primary zero-quota Severe Storm Environment loader using official NOAA/NCEP GFS 0.25°
@@ -2028,6 +2125,9 @@ pub async fn fetch_met_no_backup_ensemble(
         uv_index: uv.current_uv,
         observation_station: loc.asos_station.clone(),
         observed_at: obs.and_then(|o| o.observed_at.clone()),
+        heat_risk_level: None,
+        heat_risk_label: None,
+        wbgt_f: None,
     };
 
     Ok(PointEnsembleResult {
@@ -2103,5 +2203,17 @@ time,station,latitude[unit=\"degrees_north\"],longitude[unit=\"degrees_east\"],C
         assert!((a.peak_cape - 420.0).abs() < 0.1);
         assert!((a.peak_gust_mph - 31.32).abs() < 0.2);
         assert!(a.avg_frz_ft > 2400.0 && a.avg_frz_ft < 2550.0);
+    }
+
+    #[test]
+    fn parses_ucar_rap_srh_csv() {
+        let csv = "\
+time,alt[unit=\"m\"],station,latitude[unit=\"degrees_north\"],longitude[unit=\"degrees_east\"],Storm_relative_helicity_height_above_ground_layer[unit=\"J/kg\"]
+2026-12-15T00:00:00Z,500.0,Pt,35.0,-92.0,245.5
+2026-12-15T00:00:00Z,1500.0,Pt,35.0,-92.0,380.2
+2026-12-15T01:00:00Z,500.0,Pt,35.0,-92.0,-40.0";
+        let (s1, s3) = parse_ucar_rap_srh_csv(csv).expect("parses RAP SRH");
+        assert_eq!(s1, 246);
+        assert_eq!(s3, 380);
     }
 }

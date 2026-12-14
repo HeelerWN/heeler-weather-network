@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import L from 'leaflet';
-import { AlertTriangle, Clock, ExternalLink, Radio, ShieldAlert, Sparkles, Thermometer, Wind, Zap } from 'lucide-react';
+import { AlertTriangle, Clock, ExternalLink, Moon, Radio, RotateCw, ShieldAlert, Sparkles, Thermometer, Wind, Zap } from 'lucide-react';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
 import type { DomainGeoJson, MesoscaleDiscussion, SevereMapResponse, SeverePoint, ViewMode } from '../types';
 
@@ -280,10 +280,27 @@ export function SeverePage({
         </div>
       )}
 
+      {/* Overnight / After-Dark Tornado Readiness Banner (Arkansas/Mid-South Specialty) */}
+      {stormEnv?.nocturnal_tornado_risk && (
+        <div className="rounded-xl border-2 border-purple-500/60 bg-purple-950/15 dark:bg-purple-950/45 px-4 py-3 flex items-start gap-3">
+          <Moon className="w-5 h-5 text-purple-500 dark:text-purple-300 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-bold text-sm text-purple-900 dark:text-purple-100">
+              Overnight / After-Dark Tornado Safety Advisory (Arkansas &amp; Mid-South)
+            </p>
+            <p className="text-xs text-purple-900/90 dark:text-purple-100/85 leading-relaxed">
+              Nighttime tornadoes are invisible, often rain-wrapped, and ~2.5× deadlier than daytime storms. Keep a
+              NOAA Weather Radio and loud smartphone alerts active before going to sleep, know your lowest-floor
+              interior shelter now, and never rely on seeing or hearing a storm before taking cover.
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Storm Environment Diagnostics Strip */}
       {stormEnv && (
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 space-y-3">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
               <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
                 <Zap className="w-3.5 h-3.5 text-amber-500" /> Instability (CAPE)
@@ -292,6 +309,26 @@ export function SeverePage({
                 {effectiveDay === 1 ? `${stormEnv.peak_cape_jkg.toLocaleString()} J/kg` : 'SPC Outlook'}
               </div>
               <div className="text-[11px] text-slate-600 dark:text-slate-400">{stormEnv.cape_label}</div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
+              <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
+                <RotateCw className={`w-3.5 h-3.5 ${(stormEnv.srh_0_1km ?? 0) >= 200 ? 'text-amber-500' : 'text-emerald-500'}`} /> Low-Level Spin (SRH)
+              </div>
+              <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-white">
+                {effectiveDay === 1 && stormEnv.srh_0_1km != null
+                  ? `${stormEnv.srh_0_1km} m²/s²`
+                  : effectiveDay === 1
+                  ? 'N/A'
+                  : `Day ${effectiveDay}`}
+              </div>
+              <div className={`text-[11px] ${stormEnv.hslc_risk ? 'text-amber-600 dark:text-amber-300 font-semibold' : 'text-slate-600 dark:text-slate-400'}`}>
+                {stormEnv.hslc_risk
+                  ? 'HSLC Spin Active!'
+                  : stormEnv.srh_0_3km != null && effectiveDay === 1
+                  ? `0–1km (0–3km: ${stormEnv.srh_0_3km})`
+                  : 'NOAA RAP 13km 0–1km'}
+              </div>
             </div>
 
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">

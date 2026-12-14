@@ -11,7 +11,25 @@ import type {
   RiversResponse,
   ViewMode,
   WpcEroResponse,
+  WpcWssiResponse,
 } from '../types';
+
+function wssiImpactStyle(impact: string): { label: string; stroke: string; fill: string; fillOpacity: number } {
+  const k = impact.trim().toLowerCase();
+  if (k === 'extreme') {
+    return { label: 'Extreme Winter Impact', stroke: '#9333ea', fill: '#a855f7', fillOpacity: 0.35 };
+  }
+  if (k === 'major') {
+    return { label: 'Major Winter Impact', stroke: '#dc2626', fill: '#ef4444', fillOpacity: 0.30 };
+  }
+  if (k === 'moderate') {
+    return { label: 'Moderate Winter Impact', stroke: '#ea580c', fill: '#f97316', fillOpacity: 0.26 };
+  }
+  if (k === 'minor') {
+    return { label: 'Minor Winter Impact', stroke: '#ca8a04', fill: '#facc15', fillOpacity: 0.24 };
+  }
+  return { label: 'Limited / Winter Weather Area', stroke: '#3b82f6', fill: '#93c5fd', fillOpacity: 0.20 };
+}
 
 function eroCategoryStyle(dnOrCat: number | string): {
   code: string;
@@ -256,6 +274,8 @@ export function PrecipPage({
   const [showRivers, setShowRivers] = useState<boolean>(true);
   const [ero, setEro] = useState<WpcEroResponse | null>(null);
   const [showEro, setShowEro] = useState<boolean>(true);
+  const [wssi, setWssi] = useState<WpcWssiResponse | null>(null);
+  const [showWssi, setShowWssi] = useState<boolean>(true);
 
   const eroDay = timeframe === '1d' ? 1 : timeframe === '3d' ? 2 : 3;
 
@@ -265,6 +285,12 @@ export function PrecipPage({
       .ero(eroDay)
       .then((res) => {
         if (!cancelled) setEro(res);
+      })
+      .catch(() => {});
+    api
+      .wssi(eroDay)
+      .then((res) => {
+        if (!cancelled) setWssi(res);
       })
       .catch(() => {});
     return () => {
@@ -426,6 +452,32 @@ export function PrecipPage({
       }).addTo(grp);
     }
 
+    // Optional NOAA WPC Winter Storm Severity Index (WSSI) societal impact overlay
+    if (showWssi && wssi?.geojson?.features?.length) {
+      L.geoJSON(wssi.geojson, {
+        pane: 'alertPane',
+        style: (feature: any) => {
+          const imp = String(feature?.properties?.impact ?? 'Minor');
+          const s = wssiImpactStyle(imp);
+          return {
+            color: s.stroke,
+            weight: 2.2,
+            fillColor: s.fill,
+            fillOpacity: s.fillOpacity,
+          };
+        },
+        onEachFeature: (feature: any, layer: L.Layer) => {
+          const imp = String(feature?.properties?.impact ?? 'Minor');
+          const s = wssiImpactStyle(imp);
+          const vt = feature?.properties?.valid_time ? ` · Valid ${feature.properties.valid_time}` : '';
+          layer.bindTooltip(
+            `<div class="space-y-0.5"><div class="font-bold" style="color:${s.stroke}">NOAA WPC Day ${wssi.day} Winter Impact (WSSI)</div><div class="text-[11px] text-slate-200">${s.label}${vt}</div></div>`,
+            { className: 'heeler-tooltip', sticky: true }
+          );
+        },
+      }).addTo(grp);
+    }
+
     // Optional live NOAA NWPS River & Flood Gauges overlay
     if (showRivers && rivers?.gauges?.length) {
       for (const g of rivers.gauges) {
@@ -565,6 +617,20 @@ export function PrecipPage({
           </button>
           <button
             type="button"
+            aria-pressed={showWssi}
+            onClick={() => setShowWssi((v) => !v)}
+            title="Toggle official NOAA WPC Winter Storm Severity Index (WSSI) impact overlay"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+              showWssi
+                ? 'bg-indigo-600/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/40'
+                : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
+            }`}
+          >
+            <Snowflake className="w-3.5 h-3.5" />
+            Winter WSSI{wssi ? ` (${wssi.max_impact})` : ''}
+          </button>
+          <button
+            type="button"
             aria-pressed={showRivers}
             onClick={() => setShowRivers((v) => !v)}
             title="Toggle live NOAA NWPS Arkansas River & Flood Gauges on maps"
@@ -632,6 +698,40 @@ export function PrecipPage({
         </div>
       )}
 
+      {/* Official NOAA WPC Winter Storm Severity Index (WSSI) Callout */}
+      {showWssi && wssi && wssi.max_impact !== 'NONE' && (
+        <div className="rounded-xl border border-indigo-500/40 bg-indigo-500/10 dark:bg-indigo-950/35 px-4 py-3 flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <Snowflake className="w-4 h-4 text-indigo-500 dark:text-indigo-300 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                NOAA WPC Day {wssi.day} Winter Storm Severity Index (WSSI):{' '}
+                <span style={{ color: wssiImpactStyle(wssi.max_impact).stroke }}>
+                  {wssiImpactStyle(wssi.max_impact).label}
+                </span>
+              </p>
+              <p className="text-xs text-slate-700 dark:text-slate-300">
+                Combines snow load, ice accumulation weight, blowing snow, and local Arkansas climatology into expected travel &amp; power disruption levels.
+                {wssi.valid_time ? ` Valid: ${wssi.valid_time}.` : ''}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono">
+            {[
+              { code: 'Minor', c: '#facc15' },
+              { code: 'Mod', c: '#f97316' },
+              { code: 'Major', c: '#ef4444' },
+              { code: 'Extm', c: '#a855f7' },
+            ].map((item) => (
+              <span key={item.code} className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-200">
+                <span className="w-2.5 h-2.5 rounded-sm border border-black/25" style={{ background: item.c }} />
+                {item.code}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* AI Precipitation Discussion */}
       {data && (
         <div className="rounded-xl border border-cyan-500/30 bg-cyan-950/20 dark:bg-cyan-950/30 px-4 py-3 flex items-start gap-2.5 text-sm">
@@ -661,7 +761,7 @@ export function PrecipPage({
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
                 bottomLeftOverlay={renderHoverHud(likelyHover, 'Most Likely')}
-                deps={[data, likelySurfaceUrl, rivers, showRivers, ero, showEro]}
+                deps={[data, likelySurfaceUrl, rivers, showRivers, ero, showEro, wssi, showWssi]}
                 renderOverlays={(map, grp) =>
                   renderSurfaceAndHover(likelySurfaceUrl, 'likely', setLikelyHover, map, grp)
                 }
@@ -680,7 +780,7 @@ export function PrecipPage({
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
                 bottomLeftOverlay={renderHoverHud(worstHover, 'Worst-Case')}
-                deps={[data, worstSurfaceUrl, rivers, showRivers, ero, showEro]}
+                deps={[data, worstSurfaceUrl, rivers, showRivers, ero, showEro, wssi, showWssi]}
                 renderOverlays={(map, grp) =>
                   renderSurfaceAndHover(worstSurfaceUrl, 'worst', setWorstHover, map, grp)
                 }

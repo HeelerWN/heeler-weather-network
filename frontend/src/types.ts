@@ -43,6 +43,9 @@ export interface AlertItem {
   max_wind_gust?: string | null;
   max_hail_size?: string | null;
   storm_motion?: string | null;
+  damage_threat?: string | null;
+  is_pds?: boolean;
+  is_emergency?: boolean;
 }
 
 export interface AlertsPolygonResponse {
@@ -70,6 +73,9 @@ export interface CurrentConditions {
   uv_index: number;
   observation_station: string;
   observed_at: string | null;
+  heat_risk_level?: number | null;
+  heat_risk_label?: string | null;
+  wbgt_f?: number | null;
 }
 
 export interface DailyForecast {
@@ -225,6 +231,10 @@ export interface StormEnvironment {
   cape_label: string;
   peak_gust_mph: number;
   freezing_level_ft: number | null;
+  srh_0_1km?: number | null;
+  srh_0_3km?: number | null;
+  hslc_risk?: boolean;
+  nocturnal_tornado_risk?: boolean;
   significant_severe: boolean;
   significant_hazards: string[];
   environment_note: string;
@@ -246,6 +256,20 @@ export interface SevereMapResponse {
 }
 
 export interface WpcEroResponse {
+  day: number;
+  max_category: string;
+  valid_time: string | null;
+  geojson: any;
+}
+
+export interface WpcWssiResponse {
+  day: number;
+  max_impact: string;
+  valid_time: string | null;
+  geojson: any;
+}
+
+export interface SpcFireWeatherResponse {
   day: number;
   max_category: string;
   valid_time: string | null;
