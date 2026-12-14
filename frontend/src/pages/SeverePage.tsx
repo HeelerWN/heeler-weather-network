@@ -2,12 +2,13 @@ import { useState } from 'react';
 import L from 'leaflet';
 import { ShieldAlert, Sparkles, Clock } from 'lucide-react';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
-import type { DomainGeoJson, SevereMapResponse, SeverePoint } from '../types';
+import type { DomainGeoJson, SevereMapResponse, SeverePoint, ViewMode } from '../types';
 
 interface Props {
   data: SevereMapResponse | null;
   loading: boolean;
   dark: boolean;
+  viewMode: ViewMode;
   domainGeo: DomainGeoJson | null;
   onSelectPoint: (lat: number, lon: number) => void;
   selectedPoint: { lat: number; lon: number; label?: string } | null;
@@ -96,10 +97,11 @@ function renderSevereHazard(
   }
 }
 
-export function SeverePage({ data, loading, dark, domainGeo, onSelectPoint, selectedPoint }: Props) {
+export function SeverePage({ data, loading, dark, viewMode, domainGeo, onSelectPoint, selectedPoint }: Props) {
   const [showSpc, setShowSpc] = useState(true);
-  const mapHeight = 'h-[540px]';
-  const mapZoom = 7.0;
+  const isCompact = viewMode !== 'desktop';
+  const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[460px]' : 'h-[540px]';
+  const mapZoom = viewMode === 'phone' ? 6.2 : 7.0;
 
   const legend = (
     <div className="flex flex-wrap items-center gap-3 text-[11px]">
@@ -162,7 +164,7 @@ export function SeverePage({ data, loading, dark, domainGeo, onSelectPoint, sele
         data && (
           <>
             {/* Three Large Dedicated Maps — Tornado, Damaging Wind, Hail */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} gap-5`}>
               <ArkansasBaseMap
                 title="Tornado Risk Map"
                 subtitle="0%–90% probability (5% increments) · Intensity 0–3"
@@ -199,7 +201,7 @@ export function SeverePage({ data, loading, dark, domainGeo, onSelectPoint, sele
                 legend={legend}
               />
 
-              <div className="lg:col-span-2">
+              <div className={viewMode === 'desktop' ? 'lg:col-span-2' : ''}>
                 <ArkansasBaseMap
                   title="Hail Risk Map"
                   subtitle="0%–90% probability (5% increments) · Intensity 0–3"
@@ -222,17 +224,59 @@ export function SeverePage({ data, loading, dark, domainGeo, onSelectPoint, sele
 
             {/* Projected Town Arrival & End Times Table */}
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <Clock className="w-4 h-4 text-cyan-400" />
+                  <Clock className="w-4 h-4 text-cyan-400 shrink-0" />
                   <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                    Projected Storm Arrival & End Times + Intensity Grades by Town/City
+                    Projected Storm Arrival &amp; End Times + Intensity Grades by Town/City
                   </h3>
                 </div>
                 <span className="text-[11px] text-slate-500 dark:text-slate-400">
                   Intensity: 0 = None · 1 = Marginal · 2 = Significant · 3 = Extremely Severe
                 </span>
               </div>
+              {isCompact ? (
+                <div className={`p-3 grid ${viewMode === 'tablet' ? 'grid-cols-2' : 'grid-cols-1'} gap-2.5 text-xs`}>
+                  {data.points.filter((p) => p.in_arkansas).map((p) => (
+                    <div
+                      key={p.id}
+                      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900 dark:text-white">
+                          {p.name}, {p.state}
+                        </span>
+                        <span className="font-mono text-[11px] text-cyan-600 dark:text-cyan-400">
+                          {p.arrival_time ?? '—'} → {p.end_time ?? '—'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5 font-mono text-[11px]">
+                        <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2 py-1 border border-slate-200/70 dark:border-slate-800">
+                          <div className="text-[10px] text-slate-500">Tornado</div>
+                          <div>
+                            {p.tornado_prob_pct}% · <strong>{p.tornado_intensity}/3</strong>
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2 py-1 border border-slate-200/70 dark:border-slate-800">
+                          <div className="text-[10px] text-slate-500">Wind</div>
+                          <div>
+                            {p.wind_prob_pct}% · <strong>{p.wind_intensity}/3</strong>
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2 py-1 border border-slate-200/70 dark:border-slate-800">
+                          <div className="text-[10px] text-slate-500">Hail</div>
+                          <div>
+                            {p.hail_prob_pct}% · <strong>{p.hail_intensity}/3</strong>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                        Peak CAPE: {p.peak_cape_jkg} J/kg · Peak Gust: {p.peak_gust_mph} mph
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-xs text-left">
                   <thead className="bg-slate-50 dark:bg-slate-950/70 text-slate-500 dark:text-slate-400 uppercase text-[11px]">
@@ -275,6 +319,7 @@ export function SeverePage({ data, loading, dark, domainGeo, onSelectPoint, sele
                   </tbody>
                 </table>
               </div>
+              )}
             </div>
           </>
         )

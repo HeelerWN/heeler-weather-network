@@ -18,12 +18,13 @@ import {
   Wind,
 } from 'lucide-react';
 import { LiveRadarPanel } from '../components/LiveRadarPanel';
-import type { AirQualityResponse, DomainGeoJson, HomeResponse } from '../types';
+import type { AirQualityResponse, DomainGeoJson, HomeResponse, ViewMode } from '../types';
 
 interface Props {
   data: HomeResponse;
   aqi?: AirQualityResponse | null;
   dark: boolean;
+  viewMode: ViewMode;
   domainGeo: DomainGeoJson | null;
   onSelectPoint: (lat: number, lon: number) => void;
   onOpenSevereTab: () => void;
@@ -119,6 +120,7 @@ export function HomePage({
   data,
   aqi,
   dark,
+  viewMode,
   domainGeo,
   onSelectPoint,
   onOpenSevereTab,
@@ -138,8 +140,12 @@ export function HomePage({
 
   const [showModelBlend, setShowModelBlend] = useState(false);
   const [showMoreHistory, setShowMoreHistory] = useState(false);
+  const [showAllHours, setShowAllHours] = useState(false);
 
   const isFailover = meta.source_mode === 'nws_failover';
+  const isPhone = viewMode === 'phone';
+  const isTablet = viewMode === 'tablet';
+  const isDesktop = viewMode === 'desktop';
   const stateFull = STATE_NAMES[location.state] ?? location.state;
 
   const weekEnvelope = useMemo(() => {
@@ -150,7 +156,7 @@ export function HomePage({
   }, [weekly]);
 
   return (
-    <div className="space-y-7">
+    <div className={isPhone ? 'space-y-5' : 'space-y-7'}>
       {isFailover && (
         <div className="rounded-xl border border-[#c97e35]/40 bg-[#c97e35]/10 px-4 py-3 flex items-start gap-3 text-sm text-[#7a4b19] dark:text-[#f0c78a]">
           <AlertOctagon className="w-5 h-5 text-[#c97e35] shrink-0 mt-0.5" />
@@ -169,21 +175,33 @@ export function HomePage({
         style={{ backgroundImage: atmosphericWash(today.icon, dark) }}
         className="rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] shadow-sm overflow-hidden"
       >
-        <div className="p-6 sm:p-7 grid grid-cols-1 lg:grid-cols-12 gap-8">
+        <div
+          className={`${isPhone ? 'p-4' : 'p-6 sm:p-7'} grid ${
+            isDesktop ? 'grid-cols-1 lg:grid-cols-12 gap-8' : 'grid-cols-1 gap-6'
+          }`}
+        >
           {/* Left: Location, Current Temp, High/Low Range & Natural Weather Facts */}
-          <div className="lg:col-span-7 flex flex-col justify-between">
+          <div className={`${isDesktop ? 'lg:col-span-7' : ''} flex flex-col justify-between`}>
             <div>
               <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#6d665b] dark:text-[#98938a]">
                 {location.county} County · {location.region}
               </p>
-              <h2 className="font-editorial text-3xl sm:text-4xl font-semibold tracking-tight text-[#1f1d1a] dark:text-[#f5f2eb] mt-1">
+              <h2
+                className={`font-editorial ${
+                  isPhone ? 'text-3xl' : 'text-4xl'
+                } font-semibold tracking-tight text-[#1f1d1a] dark:text-[#f5f2eb] mt-1`}
+              >
                 {location.name}, {stateFull}
               </h2>
 
               <div className="mt-5 flex flex-wrap items-center gap-x-6 gap-y-3">
                 <div className="flex items-center gap-3.5">
-                  <WeatherGlyph icon={today.icon} className="w-12 h-12" />
-                  <span className="font-editorial text-6xl sm:text-7xl font-medium leading-none tracking-tight text-[#1f1d1a] dark:text-[#f8f5ef]">
+                  <WeatherGlyph icon={today.icon} className={isPhone ? 'w-11 h-11' : 'w-12 h-12'} />
+                  <span
+                    className={`font-editorial ${
+                      isPhone ? 'text-6xl' : 'text-7xl'
+                    } font-medium leading-none tracking-tight text-[#1f1d1a] dark:text-[#f8f5ef]`}
+                  >
                     {Math.round(current.temp_f)}°
                   </span>
                 </div>
@@ -241,7 +259,11 @@ export function HomePage({
               )}
             </div>
 
-            <div className="mt-6 pt-5 border-t border-[#e8e2d6] dark:border-[#2b2e35] grid grid-cols-2 sm:grid-cols-4 gap-4">
+            <div
+              className={`mt-6 pt-5 border-t border-[#e8e2d6] dark:border-[#2b2e35] grid ${
+                isPhone ? 'grid-cols-2 gap-4' : 'grid-cols-2 sm:grid-cols-4 gap-4'
+              }`}
+            >
               <div>
                 <p className="text-[11px] uppercase tracking-wider text-[#787166] dark:text-[#8f8a82] font-medium">
                   Precipitation
@@ -306,7 +328,13 @@ export function HomePage({
           </div>
 
           {/* Right: Forecast Desk Briefing */}
-          <div className="pt-5 border-t border-[#e8e2d6] dark:border-[#2b2e35] lg:pt-0 lg:border-t-0 lg:col-span-5 lg:border-l lg:border-[#e8e2d6] lg:dark:border-[#2b2e35] lg:pl-7 flex flex-col justify-between">
+          <div
+            className={`${
+              isDesktop
+                ? 'lg:col-span-5 lg:border-l lg:border-[#e8e2d6] lg:dark:border-[#2b2e35] lg:pl-7'
+                : 'pt-5 border-t border-[#e8e2d6] dark:border-[#2b2e35]'
+            } flex flex-col justify-between`}
+          >
             <div>
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#2c6e91] dark:text-[#82b8d9]">
@@ -456,11 +484,22 @@ export function HomePage({
           )}
         </div>
 
-        <div className="flex gap-2.5 overflow-x-auto pb-2">
-          {hourly.map((h) => (
+        {/* Zero horizontal side-scrolling in Phone (3-col grid) & Tablet (4-col grid); clean strip on Desktop */}
+        <div
+          className={
+            isPhone
+              ? 'grid grid-cols-3 gap-2'
+              : isTablet
+              ? 'grid grid-cols-4 gap-2.5'
+              : 'flex gap-2.5 overflow-x-auto pb-2'
+          }
+        >
+          {(isDesktop || showAllHours ? hourly : hourly.slice(0, isPhone ? 12 : 16)).map((h) => (
             <div
               key={h.time_iso}
-              className="min-w-[116px] shrink-0 rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] px-3 py-3 flex flex-col justify-between gap-2 text-center"
+              className={`${
+                isDesktop ? 'min-w-[116px] shrink-0 px-3 py-3' : isPhone ? 'px-2 py-2.5 min-w-0' : 'px-2.5 py-2.5 min-w-0'
+              } rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] flex flex-col justify-between gap-2 text-center`}
             >
               <span className="text-xs font-semibold text-[#5e584e] dark:text-[#c7c2b8]">
                 {h.hour_label}
@@ -476,7 +515,7 @@ export function HomePage({
               </div>
 
               <div>
-                <p className="text-base font-bold text-[#1f1d1a] dark:text-[#f5f2eb]">
+                <p className={`${isPhone ? 'text-sm' : 'text-base'} font-bold text-[#1f1d1a] dark:text-[#f5f2eb]`}>
                   {h.temp_min_f}–{h.temp_max_f}°
                 </p>
                 <p
@@ -492,17 +531,32 @@ export function HomePage({
                   <Droplets className="w-3 h-3" />
                   <span>{h.precip_chance_pct}%</span>
                 </div>
-                <div className="text-[10px] text-[#787166] dark:text-[#8f8a82] flex items-center justify-center gap-1.5">
+                <div className="text-[10px] text-[#787166] dark:text-[#8f8a82] flex flex-wrap items-center justify-center gap-1">
                   <span className="inline-flex items-center gap-0.5">
                     <Wind className="w-2.5 h-2.5" /> {h.wind_mph}
                   </span>
-                  <span>·</span>
-                  <span>RH {h.humidity_max_pct}%</span>
+                  {!isPhone && (
+                    <>
+                      <span>·</span>
+                      <span>RH {h.humidity_max_pct}%</span>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
           ))}
         </div>
+        {!isDesktop && hourly.length > (isPhone ? 12 : 16) && (
+          <div className="mt-3 text-center">
+            <button
+              type="button"
+              onClick={() => setShowAllHours((v) => !v)}
+              className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-[#ddd6c8] dark:border-[#2f333b] bg-[#faf8f4] dark:bg-[#16181b] text-[#2c6e91] dark:text-[#82b8d9] hover:border-[#2c6e91] transition cursor-pointer"
+            >
+              {showAllHours ? 'Show Fewer Hours' : `Show All ${hourly.length} Hours`}
+            </button>
+          </div>
+        )}
       </section>
 
       {/* 3. Live Single / Dual NEXRAD Radar + Click-Anywhere Map */}
@@ -511,14 +565,21 @@ export function HomePage({
           location={location}
           alerts={data.alerts}
           dark={dark}
+          viewMode={viewMode}
           domainGeo={domainGeo}
           onSelectPoint={onSelectPoint}
         />
       </div>
 
       {/* 4. 7-Day Forecast (Visual Temp Bars) + Local Severe Watch */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <section className="lg:col-span-8 rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-5 shadow-sm">
+      <div className={`grid ${isDesktop ? 'grid-cols-1 lg:grid-cols-12' : 'grid-cols-1'} gap-6`}>
+        <section
+          className={`${
+            isDesktop ? 'lg:col-span-8' : ''
+          } rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] ${
+            isPhone ? 'p-4' : 'p-5'
+          } shadow-sm`}
+        >
           <div className="mb-4">
             <h3 className="font-editorial text-xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb]">
               7-Day Forecast
@@ -545,7 +606,7 @@ export function HomePage({
                   key={d.date}
                   className="py-3 flex items-center justify-between gap-3 text-sm"
                 >
-                  <div className="w-24 sm:w-28 shrink-0">
+                  <div className={isPhone ? 'min-w-0 flex-1' : 'w-24 sm:w-28 shrink-0'}>
                     <p
                       className={`font-semibold ${
                         idx === 0
@@ -560,15 +621,19 @@ export function HomePage({
                     </p>
                   </div>
 
-                  <div className="flex items-center gap-2 w-20 shrink-0">
+                  <div className={`flex items-center gap-1.5 ${isPhone ? 'w-14' : 'w-20'} shrink-0`}>
                     <WeatherGlyph icon={d.icon} className="w-5 h-5 shrink-0" />
                     <span className="text-xs font-semibold text-[#2c6e91] dark:text-[#82b8d9]">
                       {d.precip_chance_pct}%
                     </span>
                   </div>
 
-                  <div className="flex-1 flex items-center gap-2.5 min-w-0">
-                    <div className="flex items-baseline justify-end gap-1 shrink-0 w-[86px] sm:w-[92px]">
+                  <div
+                    className={`${
+                      isPhone ? 'flex items-center justify-end gap-2 shrink-0' : 'flex-1 flex items-center gap-2.5 min-w-0'
+                    }`}
+                  >
+                    <div className={`flex items-baseline justify-end gap-1 shrink-0 ${isPhone ? '' : 'w-[86px] sm:w-[92px]'}`}>
                       <span className="text-[10px] font-semibold uppercase tracking-wide text-[#2c6e91] dark:text-[#82b8d9]">
                         Low
                       </span>
@@ -577,18 +642,20 @@ export function HomePage({
                       </span>
                     </div>
 
-                    <div className="hidden sm:block flex-1 h-2 rounded-full bg-[#ede8de] dark:bg-[#272a30] relative overflow-hidden">
-                      <div
-                        className="absolute top-0 bottom-0 rounded-full"
-                        style={{
-                          left: `${leftPct}%`,
-                          width: `${widthPct}%`,
-                          background: 'linear-gradient(90deg, #5b9ac0 0%, #e5a852 100%)',
-                        }}
-                      />
-                    </div>
+                    {!isPhone && (
+                      <div className="flex-1 h-2 rounded-full bg-[#ede8de] dark:bg-[#272a30] relative overflow-hidden">
+                        <div
+                          className="absolute top-0 bottom-0 rounded-full"
+                          style={{
+                            left: `${leftPct}%`,
+                            width: `${widthPct}%`,
+                            background: 'linear-gradient(90deg, #5b9ac0 0%, #e5a852 100%)',
+                          }}
+                        />
+                      </div>
+                    )}
 
-                    <div className="flex items-baseline gap-1 shrink-0 w-[86px] sm:w-[92px]">
+                    <div className={`flex items-baseline gap-1 shrink-0 ${isPhone ? '' : 'w-[86px] sm:w-[92px]'}`}>
                       <span className="text-[10px] font-semibold uppercase tracking-wide text-[#b36b24] dark:text-[#e5a852]">
                         High
                       </span>
@@ -598,16 +665,22 @@ export function HomePage({
                     </div>
                   </div>
 
-                  <span className="hidden sm:inline text-[11px] text-[#787166] dark:text-[#8f8a82] w-20 text-right shrink-0">
-                    RH {d.humidity_min_pct}–{d.humidity_max_pct}%
-                  </span>
+                  {!isPhone && (
+                    <span className="hidden sm:inline text-[11px] text-[#787166] dark:text-[#8f8a82] w-20 text-right shrink-0">
+                      RH {d.humidity_min_pct}–{d.humidity_max_pct}%
+                    </span>
+                  )}
                 </div>
               );
             })}
           </div>
         </section>
 
-        <section className="lg:col-span-4 rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-5 shadow-sm flex flex-col justify-between">
+        <section
+          className={`${
+            isDesktop ? 'lg:col-span-4' : ''
+          } rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-5 shadow-sm flex flex-col justify-between`}
+        >
           <div>
             <div className="flex items-center gap-2">
               <ShieldAlert className="w-4 h-4 text-[#c97e35]" />

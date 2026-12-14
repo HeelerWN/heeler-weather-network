@@ -1,3 +1,4 @@
+export type ViewMode = 'desktop' | 'tablet' | 'phone';
 export type ThemeMode = 'dark' | 'medium' | 'light';
 
 export interface LocationSpec {

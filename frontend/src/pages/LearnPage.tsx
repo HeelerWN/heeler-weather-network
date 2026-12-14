@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import type { ViewMode } from '../types';
 import {
   AlertTriangle,
   BookOpen,
@@ -782,7 +783,8 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
   },
 ];
 
-export function LearnPage() {
+export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
+  const isPhone = viewMode === 'phone';
   const [zoomedExample, setZoomedExample] = useState<RadarExample | null>(null);
   const [glossaryQuery, setGlossaryQuery] = useState('');
   const [glossaryTag, setGlossaryTag] = useState<string>('All');
@@ -848,7 +850,7 @@ export function LearnPage() {
           </h3>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-4`}>
           {/* PoP */}
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
             <div className="flex items-center gap-2 font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
@@ -965,7 +967,7 @@ export function LearnPage() {
         </div>
 
         {/* Advisory / Watch / Warning */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-3'} gap-3`}>
           <div className="rounded-xl border border-sky-500/35 bg-sky-500/10 p-4">
             <span className="text-[11px] font-extrabold uppercase tracking-wider text-sky-700 dark:text-sky-300">
               Advisory · Be Aware
@@ -1000,7 +1002,7 @@ export function LearnPage() {
           <h4 className="text-sm font-bold text-[#1f1d1a] dark:text-[#f5f2eb] mb-2.5">
             Official NOAA Storm Prediction Center (SPC) Severe Weather Categories (1–5)
           </h4>
-          <div className="grid grid-cols-1 sm:grid-cols-5 gap-2.5">
+          <div className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-5'} gap-2.5`}>
             {SPC_LEVELS.map((s) => (
               <div
                 key={s.code}
@@ -1063,7 +1065,7 @@ export function LearnPage() {
                   </span>
                 </div>
                 <div
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border shadow-sm"
+                  className="inline-flex flex-wrap items-center gap-1 px-2.5 py-1.5 rounded-lg border shadow-sm max-w-full"
                   style={{ backgroundColor: '#eef2f6', borderColor: '#94a3b8' }}
                   title={`${prod.name} color scale`}
                 >
@@ -1113,7 +1115,7 @@ export function LearnPage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-4`}>
             {RADAR_EXAMPLES.map((ex) => (
               <figure
                 key={ex.id}
@@ -1158,7 +1160,7 @@ export function LearnPage() {
         </div>
 
         {/* Radar Tilts & Beam Height + Dual-Radar Pro Tip */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-4`}>
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
             <div className="flex items-center gap-2 font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
               <Layers className="w-4 h-4 text-violet-500" />
@@ -1282,7 +1284,7 @@ export function LearnPage() {
             No glossary terms matched &ldquo;{glossaryQuery}&rdquo;.
           </p>
         ) : (
-          <dl className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <dl className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-3`}>
             {filteredGlossary.map((item) => (
               <div
                 key={item.term}
@@ -1326,7 +1328,7 @@ export function LearnPage() {
                 <h4 className="font-bold text-sm sm:text-base text-[#1f1d1a] dark:text-[#f5f2eb]">{group.heading}</h4>
                 <p className="text-xs text-[#6d665b] dark:text-[#98938a]">{group.subtitle}</p>
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-3`}>
                 {group.items.map((item) => (
                   <a
                     key={item.url}

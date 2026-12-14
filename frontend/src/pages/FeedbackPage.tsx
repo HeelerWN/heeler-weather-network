@@ -13,9 +13,11 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { isTauriDesktop } from '../desktop';
+import type { ViewMode } from '../types';
 
 interface Props {
   defaultLocation: string;
+  viewMode: ViewMode;
 }
 
 type FeedbackCategory = 'suggestion' | 'forecast_accuracy' | 'radar_map' | 'bug' | 'general';
@@ -58,7 +60,8 @@ const CATEGORIES: {
   },
 ];
 
-export function FeedbackPage({ defaultLocation }: Props) {
+export function FeedbackPage({ defaultLocation, viewMode }: Props) {
+  const isPhone = viewMode === 'phone';
   const [category, setCategory] = useState<FeedbackCategory>('suggestion');
   const [name, setName] = useState('');
   const [contact, setContact] = useState('');
@@ -152,7 +155,7 @@ export function FeedbackPage({ defaultLocation }: Props) {
               <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
                 What is this about?
               </label>
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              <div className={`grid ${isPhone ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-5'} gap-2`}>
                 {CATEGORIES.map((c) => {
                   const active = category === c.id;
                   return (
@@ -176,7 +179,7 @@ export function FeedbackPage({ defaultLocation }: Props) {
             </div>
 
             {/* Optional Context Fields */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-3'} gap-4`}>
               <div>
                 <label
                   htmlFor="fb-name"
@@ -294,7 +297,7 @@ export function FeedbackPage({ defaultLocation }: Props) {
       </section>
 
       {/* Direct Email & GitHub Alternatives */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+      <section className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'} gap-4`}>
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-5 shadow-sm flex flex-col justify-between gap-3">
           <div>
             <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-cyan-600 dark:text-cyan-400">

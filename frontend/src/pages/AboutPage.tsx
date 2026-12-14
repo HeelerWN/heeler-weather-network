@@ -13,10 +13,11 @@ import {
   Download,
 } from 'lucide-react';
 import { getApiBase, isTauriDesktop } from '../desktop';
-import type { AboutResponse } from '../types';
+import type { AboutResponse, ViewMode } from '../types';
 
 interface Props {
   data: AboutResponse | null;
+  viewMode: ViewMode;
 }
 
 function fmtDeg(v?: number | null, signed = false): string {
@@ -35,7 +36,8 @@ function fmtBrier(v?: number | null): string {
   return v.toFixed(3);
 }
 
-export function AboutPage({ data }: Props) {
+export function AboutPage({ data, viewMode }: Props) {
+  const isCompact = viewMode !== 'desktop';
   const donationUrl =
     (import.meta.env.VITE_DONATION_URL as string | undefined) ||
     data?.donation_url ||
@@ -78,7 +80,7 @@ export function AboutPage({ data }: Props) {
         </p>
 
         {/* Live System & Redundancy Health */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-6">
+        <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-3'} gap-3 mt-6`}>
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4">
             <div className="flex items-center gap-2 text-xs font-bold text-slate-500 dark:text-slate-400">
               <Cpu className="w-4 h-4 text-cyan-500" /> Local FOSS AI Engine
@@ -184,7 +186,7 @@ export function AboutPage({ data }: Props) {
         </div>
 
         {/* Telemetry Summary Pills */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mb-4">
+        <div className={`grid ${viewMode === 'phone' ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-4'} gap-2.5 mb-4`}>
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5">
             <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">AR ASOS Hubs</div>
             <div className="text-base font-extrabold font-mono text-slate-900 dark:text-white mt-0.5">
@@ -225,6 +227,46 @@ export function AboutPage({ data }: Props) {
         </div>
 
         {ver && ver.providers.some((p) => p.samples > 0) ? (
+          isCompact ? (
+            <div className={`grid ${viewMode === 'tablet' ? 'grid-cols-2' : 'grid-cols-1'} gap-2.5 text-xs`}>
+              {ver.providers.map((p) => {
+                const isHeeler = p.provider_id === 'heeler_ai';
+                const isNws = p.provider_id === 'nws_official';
+                return (
+                  <div
+                    key={p.provider_id}
+                    className={`rounded-xl border p-3 space-y-1.5 ${
+                      isHeeler
+                        ? 'border-cyan-500/40 bg-cyan-500/10'
+                        : isNws
+                        ? 'border-amber-500/35 bg-amber-500/5'
+                        : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="font-bold text-slate-900 dark:text-white">{p.label}</span>
+                      {isHeeler && (
+                        <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-700 dark:text-cyan-300">
+                          Hybrid AI
+                        </span>
+                      )}
+                      {isNws && (
+                        <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300">
+                          Benchmark
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                      <div>Combined MAE: <strong>{fmtDeg(p.combined_mae_f)}</strong></div>
+                      <div>Within ±3°F: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPct(p.within_3f_pct)}</strong></div>
+                      <div>High / Low MAE: {fmtDeg(p.high_mae_f)} / {fmtDeg(p.low_mae_f)}</div>
+                      <div>Brier: {fmtBrier(p.precip_brier)} · n={p.samples}</div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
           <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
@@ -296,6 +338,7 @@ export function AboutPage({ data }: Props) {
               </tbody>
             </table>
           </div>
+          )
         ) : (
           <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/40 p-4 text-xs text-slate-600 dark:text-slate-300 space-y-2">
             <p className="font-semibold text-slate-800 dark:text-slate-100">
@@ -348,7 +391,7 @@ export function AboutPage({ data }: Props) {
             </a>
           )}
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-4 text-xs">
+        <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'} gap-3 mt-4 text-xs`}>
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 flex flex-col justify-between gap-2.5">
             <div>
               <div className="font-bold text-slate-900 dark:text-white">Linux Native Packages</div>

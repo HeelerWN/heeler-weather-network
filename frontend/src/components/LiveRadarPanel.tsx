@@ -35,12 +35,14 @@ import type {
   RadarScanEntry,
   RadarSweepResponse,
   StormReport,
+  ViewMode,
 } from '../types';
 
 interface Props {
   location: LocationSpec;
   alerts: AlertItem[];
   dark: boolean;
+  viewMode: ViewMode;
   domainGeo: DomainGeoJson | null;
   onSelectPoint: (lat: number, lon: number) => void;
 }
@@ -334,6 +336,7 @@ interface RadarPaneViewProps {
   paneId: 'A' | 'B';
   dualMode: boolean;
   expandedMode: boolean;
+  viewMode: ViewMode;
   cfg: PaneConfig;
   onChangeCfg: (next: PaneConfig) => void;
   paneData: RadarPaneData;
@@ -358,6 +361,7 @@ function RadarPaneView({
   paneId,
   dualMode,
   expandedMode,
+  viewMode,
   cfg,
   onChangeCfg,
   paneData,
@@ -409,13 +413,31 @@ function RadarPaneView({
 
   const mapHeightClass = expandedMode
     ? dualMode
-      ? 'h-[calc(100vh-425px)] min-h-[360px]'
+      ? viewMode === 'phone'
+        ? 'h-[360px]'
+        : 'h-[calc(100vh-425px)] min-h-[360px]'
       : 'h-[calc(100vh-415px)] min-h-[380px]'
     : dualMode
-    ? 'h-[520px]'
+    ? viewMode === 'phone'
+      ? 'h-[340px]'
+      : viewMode === 'tablet'
+      ? 'h-[410px]'
+      : 'h-[520px]'
+    : viewMode === 'phone'
+    ? 'h-[380px]'
+    : viewMode === 'tablet'
+    ? 'h-[480px]'
     : 'h-[580px]';
 
-  const initialZoom = dualMode ? 6.5 : 7.0;
+  const initialZoom = dualMode
+    ? viewMode === 'tablet'
+      ? 6.0
+      : viewMode === 'phone'
+      ? 6.1
+      : 6.5
+    : viewMode === 'phone'
+    ? 6.2
+    : 7.0;
 
   const legend = (
     <div className={`flex flex-wrap items-center justify-between gap-1.5 ${expandedMode ? 'text-[10.5px]' : 'text-xs'}`}>
@@ -852,7 +874,7 @@ function RadarPaneView({
   );
 }
 
-export function LiveRadarPanel({ location, alerts, dark, domainGeo, onSelectPoint }: Props) {
+export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, onSelectPoint }: Props) {
   const [meta, setMeta] = useState<RadarMetaResponse | null>(null);
   const [liveAlerts, setLiveAlerts] = useState<AlertItem[]>(alerts);
   const [showWarnings, setShowWarnings] = useState<boolean>(true);
@@ -1739,10 +1761,10 @@ export function LiveRadarPanel({ location, alerts, dark, domainGeo, onSelectPoin
       {/* Radar Panes: fills 100% of remaining height in Full Window / Full Screen with razor-thin gap-1 */}
       <div
         className={`grid ${expandedMode ? 'flex-1 min-h-0' : ''} ${
-          dualMode
+          dualMode && viewMode !== 'phone'
             ? expandedMode
               ? 'grid-cols-2 gap-1'
-              : 'grid-cols-1 lg:grid-cols-2 gap-4'
+              : 'grid-cols-1 md:grid-cols-2 gap-4'
             : expandedMode
             ? 'grid-cols-1 gap-1'
             : 'grid-cols-1 gap-4'
@@ -1752,6 +1774,7 @@ export function LiveRadarPanel({ location, alerts, dark, domainGeo, onSelectPoin
           paneId="A"
           dualMode={dualMode}
           expandedMode={expandedMode}
+          viewMode={viewMode}
           cfg={paneACfg}
           onChangeCfg={setPaneACfg}
           paneData={paneAData}
@@ -1777,6 +1800,7 @@ export function LiveRadarPanel({ location, alerts, dark, domainGeo, onSelectPoin
             paneId="B"
             dualMode={dualMode}
             expandedMode={expandedMode}
+            viewMode={viewMode}
             cfg={paneBCfg}
             onChangeCfg={setPaneBCfg}
             paneData={paneBData}

@@ -8,12 +8,15 @@ import {
   Home,
   Info,
   MessageSquarePlus,
+  Monitor,
   Moon,
   RefreshCw,
   Share2,
   ShieldAlert,
+  Smartphone,
   Sun,
   SunMedium,
+  Tablet,
 } from 'lucide-react';
 import { api } from './api';
 import { AlertBar } from './components/AlertBar';
@@ -47,6 +50,7 @@ import type {
   PrecipMapResponse,
   SevereMapResponse,
   ThemeMode,
+  ViewMode,
   WildfireResponse,
 } from './types';
 
@@ -60,6 +64,20 @@ export function App() {
     return 'dark';
   });
   const dark = theme !== 'light';
+  const isDesktopApp = isTauriDesktop();
+
+  // Website-only Desktop / Tablet / Phone layout switcher (completely hidden in native downloadable desktop app)
+  const [viewMode, setViewMode] = useState<ViewMode>(() => {
+    if (isDesktopApp) return 'desktop';
+    const saved = localStorage.getItem('heeler_view_mode');
+    if (saved === 'desktop' || saved === 'tablet' || saved === 'phone') return saved;
+    if (typeof window !== 'undefined') {
+      if (window.innerWidth < 640) return 'phone';
+      if (window.innerWidth < 1024) return 'tablet';
+    }
+    return 'desktop';
+  });
+  const effectiveViewMode: ViewMode = isDesktopApp ? 'desktop' : viewMode;
 
   const [activeTab, setActiveTab] = useState<TabId>(() => {
     if (typeof window !== 'undefined') {
@@ -143,8 +161,9 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
-    localStorage.removeItem('heeler_view_mode');
-  }, []);
+    if (isDesktopApp) return;
+    localStorage.setItem('heeler_view_mode', viewMode);
+  }, [isDesktopApp, viewMode]);
 
   // Keep browser URL cleanly synced so any hometown forecast or tab can be bookmarked or shared
   useEffect(() => {
@@ -470,10 +489,22 @@ export function App() {
   ];
 
   const isAiLive = homeData?.meta.ai_active ?? !simulateFailover;
-  const shellMaxWidth = 'max-w-[1520px]';
+  const isPhone = effectiveViewMode === 'phone';
+  const isTablet = effectiveViewMode === 'tablet';
+  const shellMaxWidth = isPhone
+    ? 'max-w-[440px]'
+    : isTablet
+    ? 'max-w-[880px]'
+    : 'max-w-[1520px]';
+
+  const deviceOptions: { id: ViewMode; label: string; icon: React.ReactNode }[] = [
+    { id: 'desktop', label: 'Desktop', icon: <Monitor className="w-3.5 h-3.5" /> },
+    { id: 'tablet', label: 'Tablet', icon: <Tablet className="w-3.5 h-3.5" /> },
+    { id: 'phone', label: 'Phone', icon: <Smartphone className="w-3.5 h-3.5" /> },
+  ];
 
   return (
-    <div className="min-h-screen bg-[#f6f3ec] dark:bg-[#141517] text-[#1f1d1a] dark:text-[#edeae3] transition-colors flex flex-col">
+    <div className="min-h-screen overflow-x-clip bg-[#f6f3ec] dark:bg-[#141517] text-[#1f1d1a] dark:text-[#edeae3] transition-colors flex flex-col">
       {/* Sticky Top Chrome: NWS Warning Bar + Header & Tab Navigation follow together on scroll */}
       <div className="sticky top-0 z-[1000] backdrop-blur-md">
         <AlertBar alerts={liveAlerts.length > 0 ? liveAlerts : homeData?.alerts ?? []} locationLabel={locationLabel} />
@@ -481,12 +512,16 @@ export function App() {
         {/* Warm Editorial Weather Desk Header & Navigation */}
         <header className="border-b border-[#e2dcd0] dark:border-[#2b2e35] bg-[#faf8f4]/95 dark:bg-[#181a1e]/95">
         <div
-          className={`${shellMaxWidth} mx-auto px-4 py-3 gap-3 flex flex-wrap items-center justify-between transition-all`}
+          className={`${shellMaxWidth} mx-auto ${
+            isPhone ? 'px-3 py-2.5 gap-2' : 'px-4 py-3 gap-3'
+          } flex flex-wrap items-center justify-between transition-all`}
         >
           {/* Brand Masthead */}
           <div className="flex items-center gap-3">
             <div
-              className="w-9 h-9 rounded-full bg-[#efe8da] dark:bg-[#23262c] border border-[#ddd4c2] dark:border-[#343841] flex items-center justify-center shrink-0"
+              className={`${
+                isPhone ? 'w-8 h-8' : 'w-9 h-9'
+              } rounded-full bg-[#efe8da] dark:bg-[#23262c] border border-[#ddd4c2] dark:border-[#343841] flex items-center justify-center shrink-0`}
               aria-hidden="true"
             >
               <svg viewBox="0 0 24 24" className="w-5 h-5" fill="none">
@@ -500,7 +535,11 @@ export function App() {
               </svg>
             </div>
             <div>
-              <h1 className="font-editorial font-semibold text-xl leading-tight tracking-tight text-[#1f1d1a] dark:text-[#f5f2eb]">
+              <h1
+                className={`font-editorial font-semibold ${
+                  isPhone ? 'text-base' : 'text-xl'
+                } leading-tight tracking-tight text-[#1f1d1a] dark:text-[#f5f2eb]`}
+              >
                 Heeler Weather Network
               </h1>
               <p className="text-[11px] text-[#6d665b] dark:text-[#98938a]">
@@ -511,8 +550,8 @@ export function App() {
             </div>
           </div>
 
-          {/* Right Controls: Theme Mode, City Search, Share, Failover Test */}
-          <div className="flex flex-wrap items-center gap-2">
+          {/* Right Controls: Theme Mode, Web-Only Device Mode, City Search, Share, Failover Test */}
+          <div className={`flex flex-wrap items-center ${isPhone ? 'gap-1.5 w-full justify-between' : 'gap-2'}`}>
             {/* Dark / Medium / Light Mode Switcher */}
             <div
               role="group"
@@ -534,7 +573,9 @@ export function App() {
                     aria-pressed={active}
                     title={`Switch to ${opt.label} mode`}
                     onClick={() => setTheme(opt.id)}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-lg font-semibold transition cursor-pointer ${
+                    className={`inline-flex items-center gap-1 ${
+                      isPhone ? 'px-2 py-1 text-[11px]' : 'px-2.5 py-1 text-xs'
+                    } rounded-lg font-semibold transition cursor-pointer ${
                       active
                         ? 'bg-[#2c6e91] text-white shadow-sm'
                         : 'text-[#5e584e] dark:text-[#98938a] hover:text-[#1f1d1a] dark:hover:text-white'
@@ -546,6 +587,38 @@ export function App() {
                 );
               })}
             </div>
+
+            {/* Desktop / Tablet / Phone Mode Switcher — Web Browser Only (hidden in native desktop app) */}
+            {!isDesktopApp && (
+              <div
+                role="group"
+                aria-label="Device display mode"
+                className="inline-flex items-center rounded-xl p-0.5 border bg-[#efeae0] dark:bg-[#141517] border-[#ddd6c8] dark:border-[#2f333b]"
+              >
+                {deviceOptions.map((opt) => {
+                  const active = effectiveViewMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={active}
+                      title={`Switch to ${opt.label} layout`}
+                      onClick={() => setViewMode(opt.id)}
+                      className={`inline-flex items-center gap-1 ${
+                        isPhone ? 'px-2 py-1 text-[11px]' : 'px-2.5 py-1 text-xs'
+                      } rounded-lg font-semibold transition cursor-pointer ${
+                        active
+                          ? 'bg-[#2c6e91] text-white shadow-sm'
+                          : 'text-[#5e584e] dark:text-[#98938a] hover:text-[#1f1d1a] dark:hover:text-white'
+                      }`}
+                    >
+                      {opt.icon}
+                      <span>{opt.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <LocationSearch
               activeLabel={
@@ -559,6 +632,7 @@ export function App() {
               activeState={homeData?.location.state ?? currentLocObj?.state}
               activeCounty={homeData?.location.county ?? currentLocObj?.county}
               activeHubId={!customCoords ? selectedLoc : undefined}
+              isPhone={isPhone}
               onSelectHub={(hubId) => {
                 setCustomCoords(null);
                 setSelectedLoc(hubId);
@@ -579,12 +653,12 @@ export function App() {
               {copiedLink ? (
                 <>
                   <Check className="w-3.5 h-3.5 text-emerald-500" />
-                  <span className="text-emerald-600 dark:text-emerald-400">Copied</span>
+                  {!isPhone && <span className="text-emerald-600 dark:text-emerald-400">Copied</span>}
                 </>
               ) : (
                 <>
                   <Share2 className="w-3.5 h-3.5" />
-                  <span>Share</span>
+                  {!isPhone && <span>Share</span>}
                 </>
               )}
             </button>
@@ -599,14 +673,23 @@ export function App() {
                   : 'bg-[#efeae0] dark:bg-[#141517] text-[#5e584e] dark:text-[#b4afa5] border-[#ddd6c8] dark:border-[#2f333b] hover:border-[#c97e35]/60'
               }`}
             >
-              {simulateFailover ? 'Exit Failover' : 'Test NWS Failover'}
+              {simulateFailover ? 'Exit Failover' : isPhone ? 'Failover' : 'Test NWS Failover'}
             </button>
           </div>
         </div>
 
-        {/* Clean Editorial Underline Navigation */}
-        <div className={`${shellMaxWidth} mx-auto px-4 transition-all`}>
-          <nav className="flex items-center gap-1 overflow-x-auto" aria-label="Primary navigation">
+        {/* Clean Wrapping Navigation — Zero Horizontal Side-Scrolling on Phone, Tablet, or Desktop */}
+        <div className={`${shellMaxWidth} mx-auto ${isPhone ? 'px-3 py-1.5' : isTablet ? 'px-3.5 py-1' : 'px-4'} transition-all`}>
+          <nav
+            className={
+              isPhone
+                ? 'grid grid-cols-2 gap-1'
+                : isTablet
+                ? 'flex flex-wrap items-center gap-1'
+                : 'flex flex-wrap items-center gap-1'
+            }
+            aria-label="Primary navigation"
+          >
             {tabs.map((t) => {
               const active = activeTab === t.id;
               return (
@@ -614,14 +697,24 @@ export function App() {
                   key={t.id}
                   type="button"
                   onClick={() => setActiveTab(t.id)}
-                  className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 text-sm font-medium whitespace-nowrap border-b-2 transition cursor-pointer ${
-                    active
-                      ? 'border-[#2c6e91] dark:border-[#e5a852] text-[#1f1d1a] dark:text-[#f5f2eb] font-semibold'
-                      : 'border-transparent text-[#6d665b] dark:text-[#98938a] hover:text-[#1f1d1a] dark:hover:text-[#e6e2da]'
-                  }`}
+                  className={
+                    isPhone
+                      ? `inline-flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs rounded-lg border font-medium transition cursor-pointer ${
+                          active
+                            ? 'bg-[#2c6e91] text-white border-[#2c6e91] font-semibold shadow-sm'
+                            : 'bg-[#f3efe6] dark:bg-[#22252b] text-[#5e584e] dark:text-[#c7c2b8] border-[#e2dcd0] dark:border-[#2f333b]'
+                        }`
+                      : `inline-flex items-center gap-1.5 ${
+                          isTablet ? 'px-2.5 py-2 text-xs' : 'px-3.5 py-2.5 text-sm'
+                        } font-medium whitespace-nowrap border-b-2 transition cursor-pointer ${
+                          active
+                            ? 'border-[#2c6e91] dark:border-[#e5a852] text-[#1f1d1a] dark:text-[#f5f2eb] font-semibold'
+                            : 'border-transparent text-[#6d665b] dark:text-[#98938a] hover:text-[#1f1d1a] dark:hover:text-[#e6e2da]'
+                        }`
+                  }
                 >
                   {t.icon}
-                  {t.label}
+                  <span className="truncate">{t.label}</span>
                 </button>
               );
             })}
@@ -631,7 +724,15 @@ export function App() {
       </div>
 
       {/* Main Content */}
-      <main className={`flex-1 ${shellMaxWidth} w-full mx-auto px-4 py-6 transition-all`}>
+      <main
+        className={`flex-1 ${shellMaxWidth} w-full mx-auto ${
+          isPhone
+            ? 'px-3 py-4 border-x border-[#e2dcd0]/70 dark:border-[#2b2e35]/80 shadow-xl'
+            : isTablet
+            ? 'px-3.5 py-5 border-x border-[#e2dcd0]/50 dark:border-[#2b2e35]/60'
+            : 'px-4 py-6'
+        } transition-all`}
+      >
         {activeTab === 'home' && (
           <>
             {homeLoading && !homeData ? (
@@ -651,6 +752,7 @@ export function App() {
                   data={homeData}
                   aqi={aqiData}
                   dark={dark}
+                  viewMode={effectiveViewMode}
                   domainGeo={domainGeo}
                   onSelectPoint={handleSelectMapPoint}
                   onOpenSevereTab={() => setActiveTab('severe')}
@@ -677,6 +779,7 @@ export function App() {
                 onChangeTimeframe={setPrecipTimeframe}
                 onChangePrecipType={setPrecipType}
                 dark={dark}
+                viewMode={effectiveViewMode}
                 domainGeo={domainGeo}
                 onSelectPoint={handleSelectMapPoint}
                 selectedPoint={activeMapPin}
@@ -688,6 +791,7 @@ export function App() {
                 data={severeData}
                 loading={severeLoading}
                 dark={dark}
+                viewMode={effectiveViewMode}
                 domainGeo={domainGeo}
                 onSelectPoint={handleSelectMapPoint}
                 selectedPoint={activeMapPin}
@@ -699,6 +803,7 @@ export function App() {
                 data={droughtData}
                 loading={droughtLoading}
                 dark={dark}
+                viewMode={effectiveViewMode}
                 domainGeo={domainGeo}
                 onSelectPoint={handleSelectMapPoint}
                 selectedPoint={activeMapPin}
@@ -712,17 +817,18 @@ export function App() {
                 locationLabel={locationLabel}
                 loading={wildfireLoading}
                 dark={dark}
+                viewMode={effectiveViewMode}
                 domainGeo={domainGeo}
                 onSelectPoint={handleSelectMapPoint}
                 selectedPoint={activeMapPin}
               />
             )}
 
-            {activeTab === 'about' && <AboutPage data={aboutData} />}
+            {activeTab === 'about' && <AboutPage data={aboutData} viewMode={effectiveViewMode} />}
 
-            {activeTab === 'learn' && <LearnPage />}
+            {activeTab === 'learn' && <LearnPage viewMode={effectiveViewMode} />}
 
-            {activeTab === 'feedback' && <FeedbackPage defaultLocation={locationLabel} />}
+            {activeTab === 'feedback' && <FeedbackPage defaultLocation={locationLabel} viewMode={effectiveViewMode} />}
           </Suspense>
         )}
       </main>

@@ -9,6 +9,7 @@ import type {
   PrecipPoint,
   RiverGauge,
   RiversResponse,
+  ViewMode,
 } from '../types';
 
 function riverCategoryMeta(cat?: string | null): { label: string; color: string; elevated: boolean } {
@@ -44,6 +45,7 @@ interface Props {
   onChangeTimeframe: (tf: string) => void;
   onChangePrecipType: (pt: string) => void;
   dark: boolean;
+  viewMode: ViewMode;
   domainGeo: DomainGeoJson | null;
   onSelectPoint: (lat: number, lon: number) => void;
   selectedPoint: { lat: number; lon: number; label?: string } | null;
@@ -222,6 +224,7 @@ export function PrecipPage({
   onChangeTimeframe,
   onChangePrecipType,
   dark,
+  viewMode,
   domainGeo,
   onSelectPoint,
   selectedPoint,
@@ -250,8 +253,9 @@ export function PrecipPage({
     };
   }, []);
 
-  const mapHeight = 'h-[580px]';
-  const mapZoom = 7.0;
+  const isCompact = viewMode !== 'desktop';
+  const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[460px]' : 'h-[580px]';
+  const mapZoom = viewMode === 'phone' ? 6.2 : 7.0;
   const tfLabel =
     timeframe === '3d' ? '3-Day (72h)' : timeframe === '7d' ? '7-Day / Event Total' : '1-Day (24h)';
 
@@ -499,7 +503,7 @@ export function PrecipPage({
         data && (
           <>
             {/* Side-by-Side Full-Map Color-Filled Contour Maps */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} gap-5`}>
               <ArkansasBaseMap
                 title={`Most Likely Accumulation — ${tfLabel}`}
                 subtitle={`Continuous multi-model weighted median surface (peak ${data.max_most_likely_in.toFixed(2)}")`}
@@ -569,6 +573,47 @@ export function PrecipPage({
                     </span>
                   </div>
                 </div>
+                {isCompact ? (
+                  <div className={`p-3 grid ${viewMode === 'tablet' ? 'grid-cols-2' : 'grid-cols-1'} gap-2.5 text-xs`}>
+                    {rivers.gauges.slice(0, 12).map((g) => {
+                      const eff = effectiveRiverCat(g);
+                      const meta = riverCategoryMeta(eff);
+                      return (
+                        <div
+                          key={g.lid}
+                          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3 space-y-1.5"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="font-semibold text-slate-900 dark:text-white leading-snug">
+                              {g.name}{' '}
+                              <span className="font-mono text-[10px] font-normal text-slate-500">
+                                ({g.lid} · {g.state})
+                              </span>
+                            </span>
+                            <a
+                              href={g.detail_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="shrink-0 inline-flex items-center gap-0.5 text-[11px] font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
+                            >
+                              NOAA <ExternalLink className="w-3 h-3" />
+                            </a>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <span className="inline-flex items-center gap-1 font-bold" style={{ color: meta.color }}>
+                              <span className="w-2 h-2 rounded-full" style={{ background: meta.color }} />
+                              {meta.label}
+                            </span>
+                            <span className="font-mono text-slate-700 dark:text-slate-300">
+                              Obs: {g.observed_ft != null ? `${g.observed_ft.toFixed(2)} ${g.observed_unit}` : '—'} ·
+                              Crest: {g.forecast_ft != null ? `${g.forecast_ft.toFixed(2)} ${g.observed_unit}` : '—'}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs text-left">
                     <thead className="bg-slate-50 dark:bg-slate-950/70 text-slate-500 dark:text-slate-400 uppercase text-[11px]">
@@ -623,16 +668,44 @@ export function PrecipPage({
                     </tbody>
                   </table>
                 </div>
+                )}
               </div>
             )}
 
-            {/* City-by-City Table */}
+            {/* City-by-City Breakdown */}
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
                 <h3 className="font-bold text-sm text-slate-900 dark:text-white">
                   Town-by-Town Accumulation Ranges ({tfLabel})
                 </h3>
               </div>
+              {isCompact ? (
+                <div className={`p-3 grid ${viewMode === 'tablet' ? 'grid-cols-2' : 'grid-cols-1'} gap-2.5 text-xs`}>
+                  {data.points.filter((p) => p.in_arkansas).map((p) => (
+                    <div
+                      key={p.id}
+                      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3 space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900 dark:text-white">
+                          {p.name}, {p.state}
+                        </span>
+                        <span className="font-mono text-cyan-600 dark:text-cyan-400 font-semibold">
+                          {p.prob_pct}% · {p.dominant_type}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                        <span className="text-slate-700 dark:text-slate-200">
+                          Likely: <strong>{p.most_likely_label}</strong>
+                        </span>
+                        <span className="text-amber-600 dark:text-amber-400">
+                          Worst: <strong>{p.worst_case_label}</strong>
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-xs text-left">
                   <thead className="bg-slate-50 dark:bg-slate-950/70 text-slate-500 dark:text-slate-400 uppercase text-[11px]">
@@ -663,6 +736,7 @@ export function PrecipPage({
                   </tbody>
                 </table>
               </div>
+              )}
             </div>
           </>
         )

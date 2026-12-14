@@ -1,12 +1,13 @@
 import L from 'leaflet';
 import { SunMedium, ExternalLink } from 'lucide-react';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
-import type { DomainGeoJson, DroughtResponse } from '../types';
+import type { DomainGeoJson, DroughtResponse, ViewMode } from '../types';
 
 interface Props {
   data: DroughtResponse | null;
   loading: boolean;
   dark: boolean;
+  viewMode: ViewMode;
   domainGeo: DomainGeoJson | null;
   onSelectPoint: (lat: number, lon: number) => void;
   selectedPoint: { lat: number; lon: number; label?: string } | null;
@@ -20,9 +21,9 @@ const USDM_COLORS: Record<number, { color: string; label: string }> = {
   4: { color: '#730000', label: 'D4 — Exceptional Drought' },
 };
 
-export function DroughtPage({ data, loading, dark, domainGeo, onSelectPoint, selectedPoint }: Props) {
-  const mapHeight = 'h-[660px]';
-  const mapZoom = 7.0;
+export function DroughtPage({ data, loading, dark, viewMode, domainGeo, onSelectPoint, selectedPoint }: Props) {
+  const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[480px]' : 'h-[660px]';
+  const mapZoom = viewMode === 'phone' ? 6.2 : 7.0;
   return (
     <div className="space-y-5">
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 flex flex-wrap items-center justify-between gap-4">
