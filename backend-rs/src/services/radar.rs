@@ -264,6 +264,7 @@ fn extract_s3_keys_from_xml(xml: &str, site: &str) -> Vec<String> {
 
 /// Pure-Rust anonymous HTTPS S3 listing for NEXRAD Level II scans (~250ms, <1 MB RAM — zero Python spawn!).
 pub async fn list_level2_scans(client: &Client, site: &str, frames: u8) -> Result<Value> {
+    crate::services::rate_limit::check_or_err("nexrad")?;
     let site_v = validate_site(site)?;
     let count = frames.clamp(3, 16) as usize;
     let site_spec = radar_sites()
@@ -275,6 +276,9 @@ pub async fn list_level2_scans(client: &Client, site: &str, frames: u8) -> Resul
     let mut collected: Vec<String> = Vec::new();
 
     for day_offset in [0i64, 1i64] {
+        if crate::services::rate_limit::is_cooling_down("nexrad") {
+            break;
+        }
         let d = now - ChronoDuration::days(day_offset);
         let prefix = format!("{}/{:02}/{:02}/{}/", d.format("%Y"), d.format("%m"), d.format("%d"), site_v);
         let url = format!(
@@ -287,14 +291,16 @@ pub async fn list_level2_scans(client: &Client, site: &str, frames: u8) -> Resul
             .send()
             .await
         {
-            if resp.status().is_success() {
-                if let Ok(xml) = resp.text().await {
-                    let mut found = extract_s3_keys_from_xml(&xml, &site_v);
-                    found.sort();
-                    found.extend(collected);
-                    collected = found;
-                    if collected.len() >= 16 {
-                        break;
+            if let Ok(resp) = crate::services::rate_limit::check_response("nexrad", resp, 120, 1800) {
+                if resp.status().is_success() {
+                    if let Ok(xml) = resp.text().await {
+                        let mut found = extract_s3_keys_from_xml(&xml, &site_v);
+                        found.sort();
+                        found.extend(collected);
+                        collected = found;
+                        if collected.len() >= 16 {
+                            break;
+                        }
                     }
                 }
             }

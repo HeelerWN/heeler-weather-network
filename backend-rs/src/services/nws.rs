@@ -4,6 +4,7 @@ use crate::models::{
     AlertItem, CurrentConditions, DailyForecast, HourlyForecast, ModelBiasEntry, PrecipPoint,
 };
 use crate::services::ensemble::{format_precip_range, PointEnsembleResult};
+use crate::services::rate_limit;
 use crate::services::solar;
 use anyhow::Result;
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, Timelike, Utc};
@@ -32,54 +33,62 @@ pub async fn resolve_point_location(
         return cached;
     }
 
-    let url = format!(
-        "https://api.weather.gov/points/{:.4},{:.4}",
-        snapped_lat, snapped_lon
-    );
-    if let Ok(resp) = client
-        .get(&url)
-        .header("User-Agent", user_agent)
-        .header("Accept", "application/geo+json")
-        .send()
-        .await
-    {
-        if let Ok(val) = resp.json::<Value>().await {
-            let props = val.get("properties").cloned().unwrap_or(Value::Null);
-            let city = props
-                .pointer("/relativeLocation/properties/city")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("Near {}", nearest.name));
-            let state = props
-                .pointer("/relativeLocation/properties/state")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| nearest.state.clone());
-            let wfo = props
-                .get("gridId")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| nearest.wfo.clone());
-            let in_ar = state.eq_ignore_ascii_case("AR");
+    if rate_limit::is_cooling_down("nws") {
+        if let Some(stale) = cache.get_stale::<LocationSpec>(&cache_key) {
+            return stale;
+        }
+    } else {
+        let url = format!(
+            "https://api.weather.gov/points/{:.4},{:.4}",
+            snapped_lat, snapped_lon
+        );
+        if let Ok(resp) = client
+            .get(&url)
+            .header("User-Agent", user_agent)
+            .header("Accept", "application/geo+json")
+            .send()
+            .await
+        {
+            if let Ok(resp) = rate_limit::check_response("nws", resp, 300, 3600) {
+                if let Ok(val) = resp.json::<Value>().await {
+                    let props = val.get("properties").cloned().unwrap_or(Value::Null);
+                    let city = props
+                        .pointer("/relativeLocation/properties/city")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("Near {}", nearest.name));
+                    let state = props
+                        .pointer("/relativeLocation/properties/state")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| nearest.state.clone());
+                    let wfo = props
+                        .get("gridId")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| nearest.wfo.clone());
+                    let in_ar = state.eq_ignore_ascii_case("AR");
 
-            let resolved = LocationSpec {
-                id,
-                name: city,
-                state: state.clone(),
-                county: nearest.county,
-                lat: snapped_lat,
-                lon: snapped_lon,
-                wfo,
-                asos_station: nearest.asos_station,
-                in_arkansas: in_ar,
-                region: if in_ar {
-                    format!("Point Forecast ({:.2}°N, {:.2}°W)", snapped_lat, snapped_lon.abs())
-                } else {
-                    format!("50mi Buffer ({})", state)
-                },
-            };
-            cache.set(&cache_key, &resolved, 604_800); // 7-day static GIS cache
-            return resolved;
+                    let resolved = LocationSpec {
+                        id,
+                        name: city,
+                        state: state.clone(),
+                        county: nearest.county,
+                        lat: snapped_lat,
+                        lon: snapped_lon,
+                        wfo,
+                        asos_station: nearest.asos_station,
+                        in_arkansas: in_ar,
+                        region: if in_ar {
+                            format!("Point Forecast ({:.2}°N, {:.2}°W)", snapped_lat, snapped_lon.abs())
+                        } else {
+                            format!("50mi Buffer ({})", state)
+                        },
+                    };
+                    cache.set(&cache_key, &resolved, 604_800); // 7-day static GIS cache
+                    return resolved;
+                }
+            }
         }
     }
 
@@ -116,13 +125,15 @@ pub async fn fetch_domain_alerts(
     // Primary: official NOAA/NWS alerts API across Arkansas + 6 border states
     let url = "https://api.weather.gov/alerts/active?area=AR,MO,TN,MS,LA,TX,OK";
     let primary = async {
-        let val: Value = client
+        rate_limit::check_or_err("nws")?;
+        let raw_resp = client
             .get(url)
             .header("User-Agent", user_agent)
             .header("Accept", "application/geo+json")
             .timeout(std::time::Duration::from_secs(12))
             .send()
-            .await?
+            .await?;
+        let val: Value = rate_limit::check_response("nws", raw_resp, 300, 3600)?
             .error_for_status()?
             .json()
             .await?;
@@ -308,12 +319,14 @@ async fn fetch_iem_sbw_backup_alerts(
     client: &Client,
     loc: &LocationSpec,
 ) -> Result<Vec<AlertItem>> {
+    rate_limit::check_or_err("iem")?;
     let url = "https://mesonet.agron.iastate.edu/geojson/sbw.geojson";
-    let val: Value = client
+    let raw_resp = client
         .get(url)
         .timeout(std::time::Duration::from_secs(12))
         .send()
-        .await?
+        .await?;
+    let val: Value = rate_limit::check_response("iem", raw_resp, 300, 3600)?
         .error_for_status()?
         .json()
         .await?;
@@ -451,16 +464,18 @@ pub async fn fetch_latest_obs(
     user_agent: &str,
     station: &str,
 ) -> Result<NwsObs> {
+    rate_limit::check_or_err("nws")?;
     let url = format!(
         "https://api.weather.gov/stations/{}/observations/latest",
         station
     );
-    let val: Value = client
+    let raw_resp = client
         .get(&url)
         .header("User-Agent", user_agent)
         .header("Accept", "application/geo+json")
         .send()
-        .await?
+        .await?;
+    let val: Value = rate_limit::check_response("nws", raw_resp, 300, 3600)?
         .error_for_status()?
         .json()
         .await?;
@@ -496,16 +511,18 @@ pub async fn fetch_latest_obs(
 }
 
 pub async fn fetch_latest_afd(client: &Client, user_agent: &str, wfo: &str) -> Result<String> {
+    rate_limit::check_or_err("nws")?;
     let list_url = format!(
         "https://api.weather.gov/products/types/AFD/locations/{}",
         wfo
     );
-    let list: Value = client
+    let raw_list = client
         .get(&list_url)
         .header("User-Agent", user_agent)
         .header("Accept", "application/ld+json")
         .send()
-        .await?
+        .await?;
+    let list: Value = rate_limit::check_response("nws", raw_list, 300, 3600)?
         .error_for_status()?
         .json()
         .await?;
@@ -516,12 +533,13 @@ pub async fn fetch_latest_afd(client: &Client, user_agent: &str, wfo: &str) -> R
         .ok_or_else(|| anyhow::anyhow!("No AFD found for {}", wfo))?;
 
     let prod_url = format!("https://api.weather.gov/products/{}", latest_id);
-    let prod: Value = client
+    let raw_prod = client
         .get(&prod_url)
         .header("User-Agent", user_agent)
         .header("Accept", "application/ld+json")
         .send()
-        .await?
+        .await?;
+    let prod: Value = rate_limit::check_response("nws", raw_prod, 300, 3600)?
         .error_for_status()?
         .json()
         .await?;
@@ -542,16 +560,18 @@ pub async fn fetch_nws_failover_forecast(
     user_agent: &str,
     loc: &LocationSpec,
 ) -> Result<(CurrentConditions, DailyForecast, Vec<HourlyForecast>, Vec<DailyForecast>, String)> {
+    rate_limit::check_or_err("nws")?;
     let pt_url = format!(
         "https://api.weather.gov/points/{:.4},{:.4}",
         loc.lat, loc.lon
     );
-    let pt: Value = client
+    let raw_pt = client
         .get(&pt_url)
         .header("User-Agent", user_agent)
         .header("Accept", "application/geo+json")
         .send()
-        .await?
+        .await?;
+    let pt: Value = rate_limit::check_response("nws", raw_pt, 300, 3600)?
         .error_for_status()?
         .json()
         .await?;
@@ -577,8 +597,14 @@ pub async fn fetch_nws_failover_forecast(
         fetch_latest_obs(client, user_agent, &loc.asos_station)
     );
 
-    let fc_val: Value = fc_res?.error_for_status()?.json().await?;
-    let hr_val: Value = hr_res?.error_for_status()?.json().await?;
+    let fc_val: Value = rate_limit::check_response("nws", fc_res?, 300, 3600)?
+        .error_for_status()?
+        .json()
+        .await?;
+    let hr_val: Value = rate_limit::check_response("nws", hr_res?, 300, 3600)?
+        .error_for_status()?
+        .json()
+        .await?;
     let obs = obs_res.ok();
 
     let periods = fc_val
@@ -1004,6 +1030,12 @@ pub async fn fetch_nws_spatial_precip_backup(
     let raw_key = "nws_spatial_qpf:v1";
     let anchors: Vec<NwsAnchorQpf> = if let Some(cached) = cache.get_fresh::<Vec<NwsAnchorQpf>>(raw_key) {
         cached
+    } else if rate_limit::is_cooling_down("nws") {
+        if let Some(stale) = cache.get_stale::<Vec<NwsAnchorQpf>>(raw_key) {
+            stale
+        } else {
+            return Err(anyhow::anyhow!("NWS HTTP 429 cooldown active"));
+        }
     } else {
         let now = Utc::now();
         let anchor_locs: Vec<LocationSpec> = all_locs

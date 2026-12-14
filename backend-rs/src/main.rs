@@ -32,7 +32,7 @@ use tracing::{info, warn};
 struct AppState {
     cfg: AppConfig,
     http: Client,
-    cache: CacheStore,
+    cache: Arc<CacheStore>,
     vapid: Arc<services::webpush::VapidKeys>,
     last_auto_refresh: RwLock<Option<String>>,
     last_verification_run: RwLock<Option<String>>,
@@ -129,8 +129,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = AppConfig::from_env();
-    let cache = CacheStore::open(&cfg.db_path)?;
+    let cache = Arc::new(CacheStore::open(&cfg.db_path)?);
     cache.maintain();
+    services::rate_limit::init_store(cache.clone());
     let http = Client::builder()
         .timeout(Duration::from_secs(20))
         .pool_idle_timeout(Duration::from_secs(60))

@@ -46,15 +46,17 @@ fn polygon_overlaps_domain(rings: &[Value]) -> bool {
 }
 
 pub async fn fetch_drought_map(client: &Client, user_agent: &str) -> Result<DroughtResponse> {
+    crate::services::rate_limit::check_or_err("drought")?;
     // Direct U.S. Public Domain feed from National Drought Mitigation Center (University of Nebraska-Lincoln)
     let url = "https://droughtmonitor.unl.edu/data/json/usdm_current.json";
 
-    let resp = client
+    let raw_resp = client
         .get(url)
         .header("User-Agent", user_agent)
         .timeout(std::time::Duration::from_secs(45))
         .send()
-        .await?
+        .await?;
+    let resp = crate::services::rate_limit::check_response("drought", raw_resp, 600, 7200)?
         .error_for_status()?;
 
     let last_mod = resp

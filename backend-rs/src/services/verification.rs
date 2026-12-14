@@ -55,6 +55,9 @@ async fn ingest_recent_ar_observations(
 
     // Fetch yesterday through 3 days ago so finalized ASOS daily summaries are always captured
     for days_back in 1..=3 {
+        if crate::services::rate_limit::is_cooling_down("iem") {
+            break;
+        }
         let obs_date = (today_central - ChronoDuration::days(days_back))
             .format("%Y-%m-%d")
             .to_string();
@@ -70,6 +73,9 @@ async fn ingest_recent_ar_observations(
             .await
         else {
             continue;
+        };
+        let Ok(resp) = crate::services::rate_limit::check_response("iem", resp, 300, 3600) else {
+            break;
         };
         let Ok(val) = resp.json::<Value>().await else {
             continue;
@@ -283,18 +289,23 @@ async fn fetch_nws_daily_benchmark(
     user_agent: &str,
     loc: &LocationSpec,
 ) -> Option<HashMap<String, (f64, f64, f64)>> {
+    if crate::services::rate_limit::is_cooling_down("nws") {
+        return None;
+    }
     let pt_key = format!("nws_fcst_url:{}", loc.id);
     let fcst_url = match cache.get_fresh::<String>(&pt_key) {
         Some(u) => u,
         None => {
             let p_url = format!("https://api.weather.gov/points/{:.4},{:.4}", loc.lat, loc.lon);
-            let pv: Value = client
+            let raw_p = client
                 .get(&p_url)
                 .header("User-Agent", user_agent)
                 .header("Accept", "application/geo+json")
                 .timeout(std::time::Duration::from_secs(12))
                 .send()
                 .await
+                .ok()?;
+            let pv: Value = crate::services::rate_limit::check_response("nws", raw_p, 300, 3600)
                 .ok()?
                 .error_for_status()
                 .ok()?
@@ -307,13 +318,15 @@ async fn fetch_nws_daily_benchmark(
         }
     };
 
-    let fv: Value = client
+    let raw_f = client
         .get(&fcst_url)
         .header("User-Agent", user_agent)
         .header("Accept", "application/geo+json")
         .timeout(std::time::Duration::from_secs(12))
         .send()
         .await
+        .ok()?;
+    let fv: Value = crate::services::rate_limit::check_response("nws", raw_f, 300, 3600)
         .ok()?
         .error_for_status()
         .ok()?

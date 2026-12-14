@@ -5,6 +5,7 @@ use crate::models::{
     SevereSummaryCard,
 };
 use crate::services::nws::{degrees_to_cardinal, NwsObs};
+use crate::services::rate_limit;
 use crate::services::solar;
 use crate::services::spc::{evaluate_point, SpcBundle};
 use anyhow::{anyhow, Result};
@@ -137,31 +138,21 @@ pub struct PointEnsembleResult {
     pub ensemble_member_count: usize,
 }
 
-const OPEN_METEO_COOLDOWN_KEY: &str = "om_rate_limit_cooldown:v1";
-
 /// Returns true if Open-Meteo recently returned HTTP 429 and is in automatic cooldown
 /// so callers immediately use stale cache or zero-quota NOAA/NWS backups without hammering.
-pub fn open_meteo_in_cooldown(cache: &CacheStore) -> bool {
-    cache.get_fresh::<bool>(OPEN_METEO_COOLDOWN_KEY).unwrap_or(false)
+pub fn open_meteo_in_cooldown(_cache: &CacheStore) -> bool {
+    rate_limit::is_cooling_down("open_meteo")
 }
 
 /// Trips the shared Open-Meteo circuit breaker on HTTP 429.
-pub fn trip_open_meteo_cooldown(cache: &CacheStore, secs: i64) {
-    cache.set(OPEN_METEO_COOLDOWN_KEY, &true, secs.clamp(900, 21600));
+#[allow(dead_code)]
+pub fn trip_open_meteo_cooldown(_cache: &CacheStore, secs: i64) {
+    rate_limit::trip_cooldown("open_meteo", secs);
 }
 
-/// Reads Open-Meteo's `Retry-After` header (e.g., exact seconds until 00:00 UTC daily reset)
-/// so we stop poking Open-Meteo until quota actually resets instead of retrying every 15 minutes.
-pub fn trip_open_meteo_cooldown_from_resp(cache: &CacheStore, resp: &reqwest::Response) -> i64 {
-    let retry_secs = resp
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        .map(|s| s.clamp(900, 21600))
-        .unwrap_or(900);
-    trip_open_meteo_cooldown(cache, retry_secs);
-    retry_secs
+/// Reads Open-Meteo's `Retry-After` header (delta-seconds or HTTP-date) via the shared rate limiter.
+pub fn trip_open_meteo_cooldown_from_resp(_cache: &CacheStore, resp: &reqwest::Response) -> i64 {
+    rate_limit::trip_from_response("open_meteo", resp, 900, 21600)
 }
 
 fn snap_model_coord(v: f64) -> f64 {
@@ -1523,6 +1514,12 @@ pub async fn fetch_met_no_backup_ensemble(
 
     let val: Value = if let Some(cached) = cache.get_fresh::<Value>(&cache_key) {
         cached
+    } else if rate_limit::is_cooling_down("met_no") {
+        if let Some(stale) = cache.get_stale::<Value>(&cache_key) {
+            stale
+        } else {
+            return Err(anyhow!("MET Norway HTTP 429 cooldown active"));
+        }
     } else {
         let url = format!(
             "https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={:.3}&lon={:.3}",
@@ -1536,6 +1533,14 @@ pub async fn fetch_met_no_backup_ensemble(
             .send()
             .await
         {
+            Ok(resp) if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                let cd = rate_limit::trip_from_response("met_no", &resp, 900, 21600);
+                if let Some(stale) = cache.get_stale::<Value>(&cache_key) {
+                    stale
+                } else {
+                    return Err(anyhow!("MET Norway HTTP 429 (cooldown {}m)", (cd + 59) / 60));
+                }
+            }
             Ok(resp) if resp.status().is_success() => {
                 let parsed: Value = resp.json().await?;
                 cache.set(&cache_key, &parsed, 1800); // 30-min cache

@@ -51,11 +51,13 @@ pub async fn fetch_spc_storm_reports(
 }
 
 async fn fetch_text(client: &Client, user_agent: &str, url: &str) -> Result<String> {
-    let txt = client
+    crate::services::rate_limit::check_or_err("spc")?;
+    let raw_resp = client
         .get(url)
         .header("User-Agent", user_agent)
         .send()
-        .await?
+        .await?;
+    let txt = crate::services::rate_limit::check_response("spc", raw_resp, 300, 3600)?
         .error_for_status()?
         .text()
         .await?;
@@ -146,12 +148,14 @@ pub async fn fetch_nwps_river_gauges(
     client: &Client,
     user_agent: &str,
 ) -> Result<RiversResponse> {
+    crate::services::rate_limit::check_or_err("nwps")?;
     let url = "https://api.water.noaa.gov/nwps/v1/gauges?bbox.xmin=-95.52&bbox.ymin=32.29&bbox.xmax=-88.79&bbox.ymax=37.21&srid=EPSG_4326";
-    let val: Value = client
+    let raw_resp = client
         .get(url)
         .header("User-Agent", user_agent)
         .send()
-        .await?
+        .await?;
+    let val: Value = crate::services::rate_limit::check_response("nwps", raw_resp, 300, 3600)?
         .error_for_status()?
         .json()
         .await?;
@@ -315,19 +319,35 @@ pub async fn fetch_air_quality(
     if let Some(cached) = cache.get_fresh::<AirQualityResponse>(&key) {
         return Ok(cached);
     }
+    if crate::services::rate_limit::is_cooling_down("open_meteo_aqi")
+        || crate::services::rate_limit::is_cooling_down("open_meteo")
+    {
+        if let Some(stale) = cache.get_stale::<AirQualityResponse>(&key) {
+            return Ok(stale);
+        }
+        return Err(anyhow::anyhow!("Open-Meteo AQI HTTP 429 cooldown active"));
+    }
 
     let url = format!(
         "https://air-quality-api.open-meteo.com/v1/air-quality?latitude={:.4}&longitude={:.4}&current=us_aqi,pm2_5,pm10,ozone&timezone=America%2FChicago",
         lat, lon
     );
     let val: Value = match client.get(&url).send().await {
-        Ok(resp) => match resp.error_for_status() {
-            Ok(ok) => ok.json().await?,
+        Ok(resp) => match crate::services::rate_limit::check_response("open_meteo_aqi", resp, 900, 21600) {
+            Ok(non429) => match non429.error_for_status() {
+                Ok(ok) => ok.json().await?,
+                Err(e) => {
+                    if let Some(stale) = cache.get_stale::<AirQualityResponse>(&key) {
+                        return Ok(stale);
+                    }
+                    return Err(e.into());
+                }
+            },
             Err(e) => {
                 if let Some(stale) = cache.get_stale::<AirQualityResponse>(&key) {
                     return Ok(stale);
                 }
-                return Err(e.into());
+                return Err(e);
             }
         },
         Err(e) => {

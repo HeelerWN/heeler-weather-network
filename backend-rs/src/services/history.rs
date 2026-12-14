@@ -201,17 +201,22 @@ async fn fetch_national_fallback(
     day: u32,
     date_label: &str,
 ) -> Option<OnThisDayWeather> {
+    if crate::services::rate_limit::is_cooling_down("nws_history") {
+        return None;
+    }
     let mon_abr = MONTH_ABR.get((month.saturating_sub(1)) as usize)?;
     let url = format!(
         "https://www.weather.gov/abr/This_Day_in_Weather_History_{}_{}",
         mon_abr, day
     );
-    let html = client
+    let raw_resp = client
         .get(&url)
         .header("User-Agent", user_agent)
         .timeout(std::time::Duration::from_secs(12))
         .send()
         .await
+        .ok()?;
+    let html = crate::services::rate_limit::check_response("nws_history", raw_resp, 600, 7200)
         .ok()?
         .error_for_status()
         .ok()?
@@ -306,6 +311,9 @@ pub async fn fetch_on_this_day(
     // 1. Fetch & cache official NWS Little Rock 366-day Arkansas weather history dataset (7-day TTL)
     let raw_js = match cache.get_fresh::<String>("nws_lzk_whatday_js") {
         Some(js) => Some(js),
+        None if crate::services::rate_limit::is_cooling_down("nws_history") => {
+            cache.get_stale::<String>("nws_lzk_whatday_js")
+        }
         None => match client
             .get(NWS_LZK_WHATDAY_URL)
             .header("User-Agent", user_agent)
@@ -313,11 +321,14 @@ pub async fn fetch_on_this_day(
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => match resp.text().await {
-                Ok(text) if text.len() > 10_000 => {
-                    cache.set("nws_lzk_whatday_js", &text, 86400 * 7);
-                    Some(text)
-                }
+            Ok(resp) => match crate::services::rate_limit::check_response("nws_history", resp, 600, 7200) {
+                Ok(ok_resp) if ok_resp.status().is_success() => match ok_resp.text().await {
+                    Ok(text) if text.len() > 10_000 => {
+                        cache.set("nws_lzk_whatday_js", &text, 86400 * 7);
+                        Some(text)
+                    }
+                    _ => cache.get_stale::<String>("nws_lzk_whatday_js"),
+                },
                 _ => cache.get_stale::<String>("nws_lzk_whatday_js"),
             },
             _ => cache.get_stale::<String>("nws_lzk_whatday_js"),

@@ -1,3 +1,4 @@
+use crate::services::rate_limit;
 use anyhow::Result;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ pub struct SpcPointRisk {
 }
 
 pub async fn fetch_spc_day1(client: &Client, user_agent: &str) -> Result<SpcBundle> {
+    rate_limit::check_or_err("spc")?;
     let urls = [
         "https://www.spc.noaa.gov/products/outlook/day1otlk_cat.nolyr.geojson",
         "https://www.spc.noaa.gov/products/outlook/day1otlk_torn.nolyr.geojson",
@@ -48,11 +50,13 @@ pub async fn fetch_spc_day1(client: &Client, user_agent: &str) -> Result<SpcBund
 }
 
 async fn fetch_json_or_empty(client: &Client, user_agent: &str, url: &str) -> Result<Value> {
-    let val: Value = client
+    rate_limit::check_or_err("spc")?;
+    let resp = client
         .get(url)
         .header("User-Agent", user_agent)
         .send()
-        .await?
+        .await?;
+    let val: Value = rate_limit::check_response("spc", resp, 300, 3600)?
         .error_for_status()?
         .json()
         .await?;

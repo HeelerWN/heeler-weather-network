@@ -11,12 +11,14 @@ pub async fn fetch_wildfire_and_burn_bans(
     user_agent: &str,
     data_dir: &str,
 ) -> Result<WildfireResponse> {
+    crate::services::rate_limit::check_or_err("wildfire")?;
     let url = "https://mip.agri.arkansas.gov/agtools/Forestry/Fire_Info";
-    let html = client
+    let raw_resp = client
         .get(url)
         .header("User-Agent", user_agent)
         .send()
-        .await?
+        .await?;
+    let html = crate::services::rate_limit::check_response("wildfire", raw_resp, 600, 7200)?
         .error_for_status()?
         .text()
         .await?;
