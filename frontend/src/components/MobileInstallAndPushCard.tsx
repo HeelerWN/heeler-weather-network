@@ -260,7 +260,12 @@ export function MobileInstallAndPushCard({ activeCounty, locationLabel, viewMode
               Scroll down the menu and tap <strong>Add to Home Screen</strong>.
             </li>
             <li>
-              Confirm the name <strong>Heeler Weather</strong> and tap <strong>Add</strong> in the top-right corner.
+              Make sure <strong>Open as Web App</strong> is switched <strong>ON</strong>{' '}
+              <em>
+                (required for full-screen app mode and lock-screen severe weather alerts — turning it off only saves a
+                regular Safari bookmark without push notifications)
+              </em>
+              , confirm the name <strong>Heeler Weather</strong>, and tap <strong>Add</strong> in the top-right corner.
             </li>
             <li>
               Open <strong>Heeler Weather</strong> from your new Home Screen icon, then tap{' '}
@@ -288,8 +293,9 @@ export function MobileInstallAndPushCard({ activeCounty, locationLabel, viewMode
               Tap the <strong>⋮ Menu</strong> button (three dots) in the top-right corner.
             </li>
             <li>
-              Tap <strong>Add to Home screen</strong> → <strong>Install</strong> <em>(or tap{' '}
-              <strong>Install app</strong> if shown)</em>.
+              Tap <strong>Add to Home screen</strong> → choose <strong>Install</strong>{' '}
+              <em>(not &ldquo;Create shortcut&rdquo;)</em>, or tap <strong>Install app</strong> if shown, so it saves
+              as a full-screen web app with lock-screen alerts.
             </li>
             <li>
               Confirm <strong>Install</strong> — the Heeler Weather icon is added to your Home Screen and app drawer.
@@ -330,8 +336,9 @@ export function MobileInstallAndPushCard({ activeCounty, locationLabel, viewMode
 
           {isIos && !isStandalone && (
             <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
-              <strong>iPhone / iPad Note:</strong> Apple requires adding Heeler Weather to your Home Screen first (steps
-              1–4 above), then opening the app from that icon before turning on push alerts.
+              <strong>iPhone / iPad Note:</strong> Apple requires adding Heeler Weather to your Home Screen with{' '}
+              <strong>Open as Web App</strong> turned <strong>ON</strong> (steps 1–4 above), then opening the app from
+              that icon before turning on push alerts.
             </div>
           )}
 
