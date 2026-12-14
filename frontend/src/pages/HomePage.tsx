@@ -1,9 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertOctagon,
   ArrowRight,
   ChevronDown,
   ChevronUp,
+  Clock,
   Cloud,
   CloudFog,
   CloudLightning,
@@ -143,6 +144,38 @@ export function HomePage({
   const [showModelBlend, setShowModelBlend] = useState(false);
   const [showMoreHistory, setShowMoreHistory] = useState(false);
   const [showAllHours, setShowAllHours] = useState(false);
+  const [nowDate, setNowDate] = useState(() => new Date());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowDate(new Date()), 15_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const currentTimeStr = useMemo(() => {
+    try {
+      return new Intl.DateTimeFormat('en-US', {
+        timeZone: 'America/Chicago',
+        hour: 'numeric',
+        minute: '2-digit',
+        timeZoneName: 'short',
+      }).format(nowDate);
+    } catch {
+      return nowDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    }
+  }, [nowDate]);
+
+  const currentDateStr = useMemo(() => {
+    try {
+      return new Intl.DateTimeFormat('en-US', {
+        timeZone: 'America/Chicago',
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+      }).format(nowDate);
+    } catch {
+      return '';
+    }
+  }, [nowDate]);
 
   const isFailover = meta.source_mode === 'nws_failover';
   const isPhone = viewMode === 'phone';
@@ -188,13 +221,24 @@ export function HomePage({
               <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#6d665b] dark:text-[#98938a]">
                 {location.county} County · {location.region}
               </p>
-              <h2
-                className={`font-editorial ${
-                  isPhone ? 'text-3xl' : 'text-4xl'
-                } font-semibold tracking-tight text-[#1f1d1a] dark:text-[#f5f2eb] mt-1`}
-              >
-                {location.name}, {stateFull}
-              </h2>
+              <div className="mt-1 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+                <h2
+                  className={`font-editorial ${
+                    isPhone ? 'text-3xl' : 'text-4xl'
+                  } font-semibold tracking-tight text-[#1f1d1a] dark:text-[#f5f2eb]`}
+                >
+                  {location.name}, {stateFull}
+                </h2>
+                <div className="inline-flex items-center gap-1.5 text-right shrink-0">
+                  <Clock className="w-3.5 h-3.5 text-[#787166] dark:text-[#98938a]" />
+                  <span className="font-mono text-sm sm:text-base font-semibold text-[#2c2925] dark:text-[#e6e2da]">
+                    {currentTimeStr}
+                  </span>
+                  {currentDateStr && !isPhone && (
+                    <span className="text-xs text-[#787166] dark:text-[#98938a]">· {currentDateStr}</span>
+                  )}
+                </div>
+              </div>
 
               <div className="mt-5 flex flex-wrap items-center gap-x-6 gap-y-3">
                 <div className="flex items-center gap-3.5">
@@ -320,26 +364,13 @@ export function HomePage({
 
               <div>
                 <p className="text-[11px] uppercase tracking-wider text-[#787166] dark:text-[#8f8a82] font-medium">
-                  UV &amp; Daylight
+                  UV Index
                 </p>
                 <p className="text-lg font-semibold text-[#1f1d1a] dark:text-[#f2efe8] mt-0.5">
                   UV {today.uv_index_max != null ? today.uv_index_max.toFixed(1) : 'N/A'}
                 </p>
-                <p className="text-xs text-[#6d665b] dark:text-[#98938a] flex items-center gap-2">
-                  {today.sunrise ? (
-                    <>
-                      <span className="inline-flex items-center gap-0.5">
-                        <Sunrise className="w-3 h-3 text-[#d4923f]" /> {today.sunrise}
-                      </span>
-                      {today.sunset && (
-                        <span className="inline-flex items-center gap-0.5">
-                          <Sunset className="w-3 h-3 text-[#c96e35]" /> {today.sunset}
-                        </span>
-                      )}
-                    </>
-                  ) : (
-                    <span>Current UV {current.uv_index.toFixed(1)}</span>
-                  )}
+                <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
+                  Current UV {current.uv_index.toFixed(1)}
                 </p>
               </div>
             </div>
@@ -477,29 +508,13 @@ export function HomePage({
 
       {/* 2. Hour-by-Hour Outlook */}
       <section className="rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-5 shadow-sm">
-        <div className="flex flex-wrap items-baseline justify-between gap-2 mb-4">
-          <div>
-            <h3 className="font-editorial text-xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb]">
-              Hour-by-Hour Outlook
-            </h3>
-            <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
-              Next 36 hours · Expected temperature ranges, rain chance, wind &amp; humidity
-            </p>
-          </div>
-          {(today.sunrise || today.sunset) && (
-            <div className="flex items-center gap-3 text-xs text-[#6d665b] dark:text-[#98938a]">
-              {today.sunrise && (
-                <span className="inline-flex items-center gap-1">
-                  <Sunrise className="w-3.5 h-3.5 text-[#d4923f]" /> {today.sunrise}
-                </span>
-              )}
-              {today.sunset && (
-                <span className="inline-flex items-center gap-1">
-                  <Sunset className="w-3.5 h-3.5 text-[#c96e35]" /> {today.sunset}
-                </span>
-              )}
-            </div>
-          )}
+        <div className="mb-4">
+          <h3 className="font-editorial text-xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb]">
+            Hour-by-Hour Outlook
+          </h3>
+          <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
+            Next 36 hours · Expected temperature ranges, rain chance, wind &amp; humidity
+          </p>
         </div>
 
         {/* Zero horizontal side-scrolling in Phone (3-col grid) & Tablet (4-col grid); clean strip on Desktop */}
