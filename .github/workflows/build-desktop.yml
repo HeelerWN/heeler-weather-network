@@ -115,4 +115,8 @@ jobs:
             - **Ubuntu / Debian / Mint:** Download the `.deb` package.
             - **Universal Linux:** Download the `.AppImage`, make it executable (`chmod +x`), and run it.
           files: |
-            release-assets/*
+            release-assets/**/*.exe
+            release-assets/**/*.msi
+            release-assets/**/*.rpm
+            release-assets/**/*.deb
+            release-assets/**/*.AppImage
