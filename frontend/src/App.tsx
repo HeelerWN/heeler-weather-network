@@ -5,6 +5,7 @@ import {
   CloudRain,
   Contrast,
   Flame,
+  Heart,
   Home,
   Info,
   MessageSquarePlus,
@@ -512,38 +513,53 @@ export function App() {
             isPhone ? 'px-3 py-2.5 gap-2' : 'px-4 py-3 gap-3'
           } flex flex-wrap items-center justify-between transition-all`}
         >
-          {/* Brand Masthead */}
-          <div className="flex items-center gap-3">
-            <div
-              className={`${
-                isPhone ? 'w-8 h-8' : 'w-9 h-9'
-              } rounded-full bg-[#efe8da] dark:bg-[#23262c] border border-[#ddd4c2] dark:border-[#343841] flex items-center justify-center shrink-0`}
-              aria-hidden="true"
-            >
-              <svg viewBox="0 0 24 24" className="w-5 h-5" fill="none">
-                <circle cx="12" cy="11" r="4.2" fill="#e5a44c" />
-                <path
-                  d="M4.5 16.2h15M6.8 19h10.4"
-                  stroke="#5b9ac0"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                />
-              </svg>
-            </div>
-            <div>
-              <h1
-                className={`font-editorial font-semibold ${
-                  isPhone ? 'text-base' : 'text-xl'
-                } leading-tight tracking-tight text-[#1f1d1a] dark:text-[#f5f2eb]`}
+          {/* Top Row: Brand Masthead (Left) + Compact Donate Button (Upper-Right) */}
+          <div className="w-full flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div
+                className={`${
+                  isPhone ? 'w-8 h-8' : 'w-9 h-9'
+                } rounded-full bg-[#efe8da] dark:bg-[#23262c] border border-[#ddd4c2] dark:border-[#343841] flex items-center justify-center shrink-0`}
+                aria-hidden="true"
               >
-                Heeler Weather Network
-              </h1>
-              <p className="text-[11px] text-[#6d665b] dark:text-[#98938a]">
-                {isAiLive
-                  ? 'Arkansas Local Weather Desk · Statewide + 50-Mile Coverage'
-                  : 'Arkansas Weather Desk · Official NWS Failover Active'}
-              </p>
+                <svg viewBox="0 0 24 24" className="w-5 h-5" fill="none">
+                  <circle cx="12" cy="11" r="4.2" fill="#e5a44c" />
+                  <path
+                    d="M4.5 16.2h15M6.8 19h10.4"
+                    stroke="#5b9ac0"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              </div>
+              <div className="min-w-0">
+                <h1
+                  className={`font-editorial font-semibold ${
+                    isPhone ? 'text-base' : 'text-xl'
+                  } leading-tight tracking-tight text-[#1f1d1a] dark:text-[#f5f2eb]`}
+                >
+                  Heeler Weather Network
+                </h1>
+                <p className="text-[11px] text-[#6d665b] dark:text-[#98938a] truncate">
+                  {isAiLive
+                    ? 'Arkansas Local Weather Desk · Statewide + 50-Mile Coverage'
+                    : 'Arkansas Weather Desk · Official NWS Failover Active'}
+                </p>
+              </div>
             </div>
+
+            <a
+              href="https://www.paypal.com/donate/?hosted_button_id=W68MUXQBX9PRC"
+              target="_blank"
+              rel="noreferrer"
+              title="Support Heeler Weather Network via PayPal (100% free & ad-free)"
+              className={`shrink-0 inline-flex items-center gap-1.5 ${
+                isPhone ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+              } rounded-xl font-semibold border transition bg-[#f5ebd6] hover:bg-[#eddcb8] dark:bg-[#2a2419] dark:hover:bg-[#382f1f] text-[#8a5520] dark:text-[#e5a852] border-[#dfc99e] dark:border-[#52432a] shadow-sm`}
+            >
+              <Heart className="w-3.5 h-3.5 text-[#c97e35] dark:text-[#e5a852]" />
+              <span>Donate</span>
+            </a>
           </div>
 
           {/* Right Controls: Theme Mode, Web-Only Device Mode, City Search, Share, Failover Test */}
