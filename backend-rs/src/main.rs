@@ -359,10 +359,11 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 }
             }
 
-            // 4. Head-to-head Arkansas ASOS verification & Day 1–3 forecast logging every 6 hours (skips on restart if ran within 6h)
-            if tick_count % 24 == 0
-                && !(tick_count == 0
-                    && state.cache.get_fresh::<bool>("verification_last_run:v1").is_some())
+            // 4. Head-to-head Arkansas ASOS verification & Day 1–3 forecast logging every 6 hours.
+            // Only marks the 6h window complete once BOTH NWS and Heeler AI + 6 models are logged
+            // (>= 100 station-day forecasts), so if Open-Meteo was cooling down it catches up automatically on reset!
+            if state.cache.get_fresh::<bool>("verification_last_run:v1").is_none()
+                && (tick_count % 2 == 0)
             {
                 let (obs_saved, fcsts_saved) = services::verification::run_verification_cycle(
                     &state.http,
@@ -370,7 +371,12 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                     &state.cfg.nws_user_agent,
                 )
                 .await;
-                state.cache.set("verification_last_run:v1", &true, 21000);
+                if fcsts_saved >= 100 {
+                    state.cache.set("verification_last_run:v1", &true, 21000);
+                } else {
+                    // Partial run (e.g. Open-Meteo cooldown); retry automatically after cooldown clears
+                    state.cache.set("verification_last_run:v1", &true, 1800);
+                }
                 info!(
                     "Verification cycle complete: {} AR_ASOS observations saved, {} Day 1–3 forecasts logged.",
                     obs_saved, fcsts_saved

@@ -9,7 +9,7 @@ use crate::services::rate_limit;
 use crate::services::solar;
 use crate::services::spc::{evaluate_point, SpcBundle};
 use anyhow::{anyhow, Result};
-use chrono::{Datelike, NaiveDate, NaiveDateTime, Utc};
+use chrono::{NaiveDate, NaiveDateTime, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -112,6 +112,8 @@ pub struct DailyEnsemblePercentiles {
     pub low_p75: f64,
     pub precip_p50: f64,
     pub precip_p90: f64,
+    #[serde(default)]
+    pub precip_wet_pct: Option<f64>,
     pub member_count: usize,
 }
 
@@ -263,6 +265,13 @@ async fn fetch_133_member_daily_percentiles(
             continue;
         }
 
+        let precip_wet_pct = if member_precips.is_empty() {
+            None
+        } else {
+            let wet = member_precips.iter().filter(|&&p| p >= 0.01).count();
+            Some((wet as f64 / member_precips.len() as f64) * 100.0)
+        };
+
         out.push(DailyEnsemblePercentiles {
             date,
             high_p25: percentile(&member_highs, 0.25).unwrap_or(55.0),
@@ -273,6 +282,7 @@ async fn fetch_133_member_daily_percentiles(
             low_p75: percentile(&member_lows, 0.75).unwrap_or(41.0),
             precip_p50: percentile(&member_precips, 0.50).unwrap_or(0.0),
             precip_p90: percentile(&member_precips, 0.90).unwrap_or(0.0),
+            precip_wet_pct,
             member_count: member_highs.len(),
         });
     }
@@ -599,18 +609,39 @@ pub async fn fetch_point_ensemble(
             lo_max_f = lo_max_f * (1.0 - ens_w) + e133.low_p75 * ens_w;
         }
 
-        let high_min = (hi_min_f - hi_corr).round() as i32;
-        let high_max = ((hi_max_f - hi_corr).round() as i32).max(high_min + 2);
-        let low_min = (lo_min_f - lo_corr).round() as i32;
-        let low_max = ((lo_max_f - lo_corr).round() as i32).max(low_min + 2);
+        let mut high_min = (hi_min_f - hi_corr).round() as i32;
+        let mut high_max = ((hi_max_f - hi_corr).round() as i32).max(high_min + 2);
+        let mut low_min = (lo_min_f - lo_corr).round() as i32;
+        let mut low_max = ((lo_max_f - lo_corr).round() as i32).max(low_min + 2);
+
+        // On Today (d_idx == 0), anchor forecast bounds against live observed ASOS temperature
+        // so today's high/low range never contradicts the temperature already observed outside.
+        if d_idx == 0 {
+            if let Some(ot) = obs_temp {
+                let ot_i = ot.round() as i32;
+                if high_max < ot_i {
+                    high_max = ot_i;
+                    high_min = high_min.min(high_max - 1);
+                }
+                if low_min > ot_i {
+                    low_min = ot_i;
+                    low_max = low_max.max(low_min + 1);
+                }
+            }
+        }
 
         let day_h_start = d_idx * 24;
         let day_h_end = ((d_idx + 1) * 24).min(times.len());
         let mut day_rh_vals = Vec::new();
+        let mut day_snow_in = 0.0_f64;
         for hi in day_h_start..day_h_end {
             let rhs_h = collect_indexed_models_at(hourly_obj, "relative_humidity_2m", hi);
             if let Some(m) = weighted_mean_indexed(&rhs_h, &w_temp) {
                 day_rh_vals.push(m);
+            }
+            let snow_h = collect_indexed_models_at(hourly_obj, "snowfall", hi);
+            if let Some(sm) = weighted_mean_indexed(&snow_h, &w_pcp) {
+                day_snow_in += sm.max(0.0);
             }
         }
         let rh_min = day_rh_vals
@@ -634,15 +665,24 @@ pub async fn fetch_point_ensemble(
         if let Some(e133) = ens_by_date.get(date_str) {
             p90_sum = p90_sum * 0.6 + e133.precip_p90 * 0.4;
         }
-        let pop = weighted_mean_indexed(&pops, &w_pcp)
-            .unwrap_or_else(|| if p90_sum >= 0.1 { 50.0 } else { 10.0 })
-            .round()
-            .clamp(0.0, 100.0) as u8;
+        // Blend NBM/GFS deterministic PoP with true 133-member multi-center wet-fraction probability (>= 0.01")
+        // for superior Brier Skill Score on Days 1–7.
+        let det_pop = weighted_mean_indexed(&pops, &w_pcp)
+            .unwrap_or_else(|| if p90_sum >= 0.1 { 50.0 } else { 10.0 });
+        let blended_pop = match ens_by_date.get(date_str).and_then(|e| e.precip_wet_pct) {
+            Some(wet_pct) => {
+                let ens_pop_w = if d_idx == 0 { 0.35 } else { 0.50 };
+                det_pop * (1.0 - ens_pop_w) + wet_pct * ens_pop_w
+            }
+            None => det_pop,
+        };
+        let pop = blended_pop.round().clamp(0.0, 100.0) as u8;
 
         let wcode_vals: Vec<f64> = wcodes.iter().map(|(_, v)| *v).collect();
         let wcode = dominant_wcode(&wcode_vals);
-        let (cond, icon) = wmo_code_to_label_icon(wcode, low_min, 0.0);
-        let precip_type = classify_precip_type(wcode, low_min, high_max, 0.0, p90_sum);
+        let rep_temp = (high_min + low_max) / 2;
+        let (cond, icon) = wmo_code_to_label_icon(wcode, rep_temp, day_snow_in);
+        let precip_type = classify_precip_type(wcode, low_min, high_max, day_snow_in, p90_sum);
 
         let mut special_events = Vec::new();
         if low_min <= 32 {
