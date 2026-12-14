@@ -40,6 +40,10 @@ SERVICES = [
 
 _SHUTDOWN_EVENT = threading.Event()
 _HTTPD_REF: list[ThreadingHTTPServer] = []
+_CPU_LOCK = threading.Lock()
+_PREV_CPU_TICKS: dict[str, tuple[int, int]] = {}
+_CPU_MODEL_CACHE: str | None = None
+_CPU_PHYS_CORES_CACHE: int | None = None
 
 
 def _run(cmd: list[str], timeout: float = 3.0) -> str:
@@ -74,6 +78,157 @@ def _int(val: str, default: int = 0) -> int:
     return int(round(_float(val, float(default))))
 
 
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _sample_cpu_usage() -> tuple[float, list[float]]:
+    global _PREV_CPU_TICKS
+    cur: dict[str, tuple[int, int]] = {}
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.startswith("cpu"):
+                    break
+                parts = line.split()
+                name = parts[0]
+                nums = [int(x) for x in parts[1:]]
+                idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+                total = sum(nums)
+                cur[name] = (idle, total)
+    except OSError:
+        return 0.0, []
+
+    with _CPU_LOCK:
+        prev = _PREV_CPU_TICKS
+        _PREV_CPU_TICKS = cur
+
+    if not prev:
+        # First sample: short 120ms delta so initial render already has real %
+        time.sleep(0.12)
+        return _sample_cpu_usage()
+
+    def _pct(key: str) -> float:
+        if key not in cur or key not in prev:
+            return 0.0
+        di = cur[key][0] - prev[key][0]
+        dt = cur[key][1] - prev[key][1]
+        if dt <= 0:
+            return 0.0
+        return round(max(0.0, min(100.0, (1.0 - di / dt) * 100.0)), 1)
+
+    total_pct = _pct("cpu")
+    core_keys = sorted(
+        [k for k in cur if k != "cpu" and k[3:].isdigit()],
+        key=lambda k: int(k[3:]),
+    )
+    per_thread = [_pct(k) for k in core_keys]
+    return total_pct, per_thread
+
+
+def _get_cpu_identity() -> tuple[str, int]:
+    global _CPU_MODEL_CACHE, _CPU_PHYS_CORES_CACHE
+    if _CPU_MODEL_CACHE is not None and _CPU_PHYS_CORES_CACHE is not None:
+        return _CPU_MODEL_CACHE, _CPU_PHYS_CORES_CACHE
+
+    model = "Linux CPU"
+    phys_cores = 0
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("model name") and model == "Linux CPU":
+                    model = line.split(":", 1)[1].strip()
+                elif line.startswith("cpu cores") and phys_cores == 0:
+                    phys_cores = _int(line.split(":", 1)[1])
+                if model != "Linux CPU" and phys_cores > 0:
+                    break
+    except OSError:
+        pass
+
+    if phys_cores == 0:
+        phys_cores = max(1, (os.cpu_count() or 1) // 2)
+
+    _CPU_MODEL_CACHE = model
+    _CPU_PHYS_CORES_CACHE = phys_cores
+    return model, phys_cores
+
+
+def _get_cpu_freqs() -> tuple[int, int, int]:
+    freqs_mhz: list[int] = []
+    cpu_root = Path("/sys/devices/system/cpu")
+    for p in cpu_root.glob("cpu[0-9]*/cpufreq/scaling_cur_freq"):
+        txt = _read_text(p)
+        if txt.isdigit():
+            freqs_mhz.append(int(txt) // 1000)
+    if not freqs_mhz:
+        try:
+            with open("/proc/cpuinfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("cpu MHz"):
+                        freqs_mhz.append(_int(line.split(":", 1)[1]))
+        except OSError:
+            pass
+    if not freqs_mhz:
+        return 0, 0, 0
+    return int(round(sum(freqs_mhz) / len(freqs_mhz))), max(freqs_mhz), min(freqs_mhz)
+
+
+def _get_hwmon_sensors() -> tuple[dict[str, float | None], dict[str, Any] | None]:
+    cpu_temps: dict[str, float | None] = {"tctl_c": None, "ccd1_c": None, "ccd2_c": None}
+    psu_info: dict[str, Any] | None = None
+
+    hwmon_root = Path("/sys/class/hwmon")
+    if not hwmon_root.exists():
+        return cpu_temps, psu_info
+
+    for h in sorted(hwmon_root.glob("hwmon*")):
+        name = _read_text(h / "name").lower()
+        if name in ("k10temp", "coretemp", "zenpower"):
+            for tf in sorted(h.glob("temp*_input")):
+                val_txt = _read_text(tf)
+                if not val_txt.lstrip("-").isdigit():
+                    continue
+                c_val = round(int(val_txt) / 1000.0, 1)
+                lbl = _read_text(Path(str(tf).replace("_input", "_label"))).lower()
+                if "tctl" in lbl or "package" in lbl or (cpu_temps["tctl_c"] is None and not lbl):
+                    cpu_temps["tctl_c"] = c_val
+                elif "tccd1" in lbl:
+                    cpu_temps["ccd1_c"] = c_val
+                elif "tccd2" in lbl:
+                    cpu_temps["ccd2_c"] = c_val
+        elif name == "corsairpsu":
+            psu: dict[str, Any] = {}
+            for pf in sorted(h.glob("power*_input")):
+                val_txt = _read_text(pf)
+                if not val_txt.isdigit():
+                    continue
+                watts = round(int(val_txt) / 1_000_000.0, 1)
+                lbl = _read_text(Path(str(pf).replace("_input", "_label"))).lower()
+                if "total" in lbl:
+                    psu["total_w"] = watts
+                elif "+12v" in lbl:
+                    psu["rail_12v_w"] = watts
+            for tf in sorted(h.glob("temp*_input")):
+                val_txt = _read_text(tf)
+                if not val_txt.lstrip("-").isdigit():
+                    continue
+                lbl = _read_text(Path(str(tf).replace("_input", "_label"))).lower()
+                if "vrm" in lbl:
+                    psu["vrm_temp_c"] = round(int(val_txt) / 1000.0, 1)
+                elif "case" in lbl:
+                    psu["case_temp_c"] = round(int(val_txt) / 1000.0, 1)
+            fan_txt = _read_text(h / "fan1_input")
+            if fan_txt.isdigit():
+                psu["fan_rpm"] = int(fan_txt)
+            if psu:
+                psu_info = psu
+
+    return cpu_temps, psu_info
+
+
 def get_system_stats() -> dict[str, Any]:
     load1, load5, load15 = (0.0, 0.0, 0.0)
     try:
@@ -83,6 +238,8 @@ def get_system_stats() -> dict[str, Any]:
 
     mem_total_kb = 0
     mem_avail_kb = 0
+    swap_total_kb = 0
+    swap_free_kb = 0
     try:
         with open("/proc/meminfo", "r", encoding="utf-8") as f:
             for line in f:
@@ -90,10 +247,15 @@ def get_system_stats() -> dict[str, Any]:
                     mem_total_kb = int(line.split()[1])
                 elif line.startswith("MemAvailable:"):
                     mem_avail_kb = int(line.split()[1])
+                elif line.startswith("SwapTotal:"):
+                    swap_total_kb = int(line.split()[1])
+                elif line.startswith("SwapFree:"):
+                    swap_free_kb = int(line.split()[1])
     except OSError:
         pass
 
     mem_used_kb = max(0, mem_total_kb - mem_avail_kb)
+    swap_used_kb = max(0, swap_total_kb - swap_free_kb)
     uptime_s = 0.0
     try:
         with open("/proc/uptime", "r", encoding="utf-8") as f:
@@ -101,14 +263,34 @@ def get_system_stats() -> dict[str, Any]:
     except Exception:
         pass
 
+    cpu_model, phys_cores = _get_cpu_identity()
+    cpu_pct, per_thread_pct = _sample_cpu_usage()
+    avg_mhz, max_mhz, min_mhz = _get_cpu_freqs()
+    cpu_temps, psu_info = _get_hwmon_sensors()
+    governor = _read_text(Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")) or "unknown"
+    epp = _read_text(Path("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")) or ""
+
     return {
+        "cpu_model": cpu_model,
+        "cpu_phys_cores": phys_cores,
         "cpu_count": os.cpu_count() or 1,
+        "cpu_pct": cpu_pct,
+        "cpu_per_thread": per_thread_pct,
+        "cpu_avg_mhz": avg_mhz,
+        "cpu_max_mhz": max_mhz,
+        "cpu_min_mhz": min_mhz,
+        "cpu_governor": governor,
+        "cpu_epp": epp,
+        "cpu_temps": cpu_temps,
+        "psu": psu_info,
         "load_1m": round(load1, 2),
         "load_5m": round(load5, 2),
         "load_15m": round(load15, 2),
         "ram_used_gb": round(mem_used_kb / (1024 * 1024), 1),
         "ram_total_gb": round(mem_total_kb / (1024 * 1024), 1),
         "ram_pct": round((mem_used_kb / mem_total_kb) * 100, 1) if mem_total_kb else 0.0,
+        "swap_used_gb": round(swap_used_kb / (1024 * 1024), 1),
+        "swap_total_gb": round(swap_total_kb / (1024 * 1024), 1),
         "uptime_seconds": int(uptime_s),
     }
 
@@ -627,9 +809,35 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .tag.weather { background: rgba(34,211,238,0.18); color: #67e8f9; }
   .tag.tunnel { background: rgba(251,191,36,0.18); color: #fcd34d; }
   .tag.system { background: rgba(148,163,184,0.18); color: #cbd5e1; }
+  .thread-grid {
+    display: grid;
+    grid-template-columns: repeat(16, minmax(0, 1fr));
+    gap: 4px;
+    margin-top: 8px;
+  }
+  .thread-cell {
+    background: #091020;
+    border: 1px solid #1e293b;
+    border-radius: 5px;
+    padding: 3px 2px;
+    text-align: center;
+    font-size: 9.5px;
+  }
+  .thread-bar {
+    height: 16px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    background: #0f172a;
+    border-radius: 3px;
+    overflow: hidden;
+    margin-bottom: 2px;
+  }
+  .thread-bar > span { width: 100%; display: block; transition: height 0.3s ease; }
   @media (max-width: 720px) {
     .grid-2 { grid-template-columns: 1fr; }
     .log-line { grid-template-columns: 58px 66px 1fr; }
+    .thread-grid { grid-template-columns: repeat(8, minmax(0, 1fr)); }
   }
 </style>
 </head>
@@ -685,7 +893,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- Row 3: All 3 GPUs Live Telemetry -->
+  <!-- Row 3: CPU & System Hardware Telemetry -->
+  <section class="grid-2" id="cpuHardwareGrid"></section>
+
+  <!-- Row 4: All 3 GPUs Live Telemetry -->
   <section>
     <div class="grid-3" id="gpuGrid"></div>
   </section>
@@ -768,8 +979,10 @@ function barColor(pct) {
 function render(data) {
   latestData = data;
   document.getElementById('lastUpdated').textContent = `Updated ${data.timestamp} · Host uptime ${fmtUptime(data.system.uptime_seconds)}`;
-  document.getElementById('gpuPowerPill').textContent = `3-GPU Draw: ${data.total_gpu_power_w.toFixed(1)} W`;
-  document.getElementById('cpuRamPill').textContent = `Load ${data.system.load_1m} (${data.system.cpu_count}T) · RAM ${data.system.ram_used_gb}/${data.system.ram_total_gb} GB`;
+  const psuTotal = data.system.psu && data.system.psu.total_w != null ? ` · PC PSU: ${data.system.psu.total_w} W` : '';
+  document.getElementById('gpuPowerPill').textContent = `3-GPU: ${data.total_gpu_power_w.toFixed(1)} W${psuTotal}`;
+  const tctl = data.system.cpu_temps && data.system.cpu_temps.tctl_c != null ? ` · ${data.system.cpu_temps.tctl_c}°C` : '';
+  document.getElementById('cpuRamPill').textContent = `CPU ${data.system.cpu_pct}%${tctl} · RAM ${data.system.ram_used_gb}/${data.system.ram_total_gb} GB`;
 
   const dot = document.getElementById('statusDot');
   const infPill = document.getElementById('inferencePill');
@@ -803,15 +1016,88 @@ function render(data) {
   `).join('') + `
     <div class="card">
       <h2>
-        <span>Host CPU &amp; System RAM</span>
-        <span class="pill">${data.system.ram_pct}% RAM</span>
+        <span>CPU Utilization &amp; Temp</span>
+        <span class="pill ${data.system.cpu_pct >= 65 ? 'warn' : 'local'}">${data.system.cpu_pct}% CPU</span>
       </h2>
-      <div class="big-val mono">${data.system.ram_used_gb} / ${data.system.ram_total_gb} GB</div>
-      <div class="bar-track"><div class="bar-fill ${barColor(data.system.ram_pct)}" style="width:${data.system.ram_pct}%"></div></div>
-      <div class="sub mono" style="margin-top:6px;">Load avg: ${data.system.load_1m} · ${data.system.load_5m} · ${data.system.load_15m}</div>
+      <div class="big-val mono">${data.system.cpu_temps && data.system.cpu_temps.tctl_c != null ? data.system.cpu_temps.tctl_c + '°C' : data.system.cpu_pct + '%'}</div>
+      <div class="bar-track"><div class="bar-fill ${barColor(data.system.cpu_pct)}" style="width:${data.system.cpu_pct}%"></div></div>
+      <div class="sub mono" style="margin-top:6px;">Avg ${data.system.cpu_avg_mhz} MHz · Peak ${data.system.cpu_max_mhz} MHz · Load ${data.system.load_1m}</div>
     </div>
   `;
   document.getElementById('servicesGrid').innerHTML = servicesHtml;
+
+  // CPU & System Hardware detail cards
+  const sys = data.system;
+  const temps = sys.cpu_temps || {};
+  const tempParts = [];
+  if (temps.tctl_c != null) tempParts.push(`Tctl ${temps.tctl_c}°C`);
+  if (temps.ccd1_c != null) tempParts.push(`CCD1 ${temps.ccd1_c}°C`);
+  if (temps.ccd2_c != null) tempParts.push(`CCD2 ${temps.ccd2_c}°C`);
+  const threadsHtml = (sys.cpu_per_thread || []).map((pct, i) => {
+    const color = pct >= 80 ? '#f87171' : pct >= 45 ? '#fbbf24' : '#22d3ee';
+    return `<div class="thread-cell mono" title="Thread ${i}: ${pct}%"><div class="thread-bar"><span style="height:${Math.max(6, pct)}%; background:${color};"></span></div><div style="color:#94a3b8;">T${i}</div></div>`;
+  }).join('');
+
+  const psu = sys.psu || null;
+  const psuHtml = psu ? `
+    <div style="margin-top:10px; border-top:1px solid #1e293b; padding-top:8px;">
+      <div class="sub" style="font-weight:700; margin-bottom:4px;">Corsair PSU Live Power Telemetry</div>
+      <div class="kv-row"><span class="sub">Total PC Output Power</span><span class="mono" style="font-weight:700; color:#fff;">${psu.total_w ?? '—'} W ${psu.rail_12v_w != null ? `(+12V rail: ${psu.rail_12v_w} W)` : ''}</span></div>
+      <div class="kv-row"><span class="sub">PSU Temps / Fan</span><span class="mono">VRM ${psu.vrm_temp_c ?? '—'}°C · Case ${psu.case_temp_c ?? '—'}°C · Fan ${psu.fan_rpm ?? 0} RPM</span></div>
+    </div>
+  ` : '';
+
+  document.getElementById('cpuHardwareGrid').innerHTML = `
+    <div class="card">
+      <h2>
+        <span>CPU · ${esc(sys.cpu_model)}</span>
+        <span class="pill ${sys.cpu_pct >= 65 ? 'warn' : 'local'}">${sys.cpu_phys_cores}C / ${sys.cpu_count}T</span>
+      </h2>
+      <div class="kv-row">
+        <span class="sub">Total CPU Usage</span>
+        <span class="mono" style="font-weight:700; color:#fff;">${sys.cpu_pct}% (Load: ${sys.load_1m} / ${sys.load_5m} / ${sys.load_15m})</span>
+      </div>
+      <div class="bar-track"><div class="bar-fill ${barColor(sys.cpu_pct)}" style="width:${sys.cpu_pct}%"></div></div>
+      <div class="kv-row" style="margin-top:8px;">
+        <span class="sub">Live Clocks (Avg / Peak / Min)</span>
+        <span class="mono">${sys.cpu_avg_mhz} MHz / ${sys.cpu_max_mhz} MHz / ${sys.cpu_min_mhz} MHz</span>
+      </div>
+      <div class="kv-row">
+        <span class="sub">Temperatures (k10temp)</span>
+        <span class="mono">${tempParts.length ? tempParts.join(' · ') : 'N/A'}</span>
+      </div>
+      <div class="kv-row">
+        <span class="sub">Governor / Power Profile</span>
+        <span class="mono">${esc(sys.cpu_governor)}${sys.cpu_epp ? ' · ' + esc(sys.cpu_epp) : ''}</span>
+      </div>
+      <div class="thread-grid">${threadsHtml}</div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>System RAM, Swap &amp; Power</span>
+        <span class="pill">${sys.ram_pct}% RAM</span>
+      </h2>
+      <div class="kv-row">
+        <span class="sub">Physical Memory (RAM)</span>
+        <span class="mono" style="font-weight:700; color:#fff;">${sys.ram_used_gb} / ${sys.ram_total_gb} GB (${sys.ram_pct}%)</span>
+      </div>
+      <div class="bar-track"><div class="bar-fill ${barColor(sys.ram_pct)}" style="width:${sys.ram_pct}%"></div></div>
+      <div class="kv-row" style="margin-top:8px;">
+        <span class="sub">ZRAM / Swap Usage</span>
+        <span class="mono">${sys.swap_used_gb} / ${sys.swap_total_gb} GB</span>
+      </div>
+      <div class="kv-row">
+        <span class="sub">3-GPU Combined Draw</span>
+        <span class="mono">${data.total_gpu_power_w.toFixed(1)} W (Peak GPU Util ${data.max_gpu_util_pct}%)</span>
+      </div>
+      <div class="kv-row">
+        <span class="sub">System Uptime</span>
+        <span class="mono">${fmtUptime(sys.uptime_seconds)}</span>
+      </div>
+      ${psuHtml}
+    </div>
+  `;
 
   // Ollama loaded models
   const ob = document.getElementById('ollamaBadge');
