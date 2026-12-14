@@ -503,14 +503,10 @@ export function App() {
     { id: 'phone', label: 'Phone', icon: <Smartphone className="w-3.5 h-3.5" /> },
   ];
 
-  return (
-    <div className="min-h-screen overflow-x-clip bg-[#f6f3ec] dark:bg-[#141517] text-[#1f1d1a] dark:text-[#edeae3] transition-colors flex flex-col">
-      {/* Sticky Top Chrome: NWS Warning Bar + Header & Tab Navigation follow together on scroll */}
-      <div className="sticky top-0 z-[1000] backdrop-blur-md">
-        <AlertBar alerts={liveAlerts.length > 0 ? liveAlerts : homeData?.alerts ?? []} locationLabel={locationLabel} />
+  const isMobileOrTablet = isPhone || isTablet;
 
-        {/* Warm Editorial Weather Desk Header & Navigation */}
-        <header className="border-b border-[#e2dcd0] dark:border-[#2b2e35] bg-[#faf8f4]/95 dark:bg-[#181a1e]/95">
+  const headerElement = (
+    <header className="relative z-[900] border-b border-[#e2dcd0] dark:border-[#2b2e35] bg-[#faf8f4]/95 dark:bg-[#181a1e]/95">
         <div
           className={`${shellMaxWidth} mx-auto ${
             isPhone ? 'px-3 py-2.5 gap-2' : 'px-4 py-3 gap-3'
@@ -721,7 +717,30 @@ export function App() {
           </nav>
         </div>
       </header>
-      </div>
+  );
+
+  return (
+    <div className="min-h-screen overflow-x-clip bg-[#f6f3ec] dark:bg-[#141517] text-[#1f1d1a] dark:text-[#edeae3] transition-colors flex flex-col">
+      {/* Desktop: Warning Bar + Header stay sticky together. Phone/Tablet: ONLY Warning Bar stays sticky; Header stays at page top so it never blocks half the screen. */}
+      {isMobileOrTablet ? (
+        <>
+          <div className="sticky top-0 z-[1000] backdrop-blur-md">
+            <AlertBar
+              alerts={liveAlerts.length > 0 ? liveAlerts : homeData?.alerts ?? []}
+              locationLabel={locationLabel}
+            />
+          </div>
+          {headerElement}
+        </>
+      ) : (
+        <div className="sticky top-0 z-[1000] backdrop-blur-md">
+          <AlertBar
+            alerts={liveAlerts.length > 0 ? liveAlerts : homeData?.alerts ?? []}
+            locationLabel={locationLabel}
+          />
+          {headerElement}
+        </div>
+      )}
 
       {/* Main Content */}
       <main
