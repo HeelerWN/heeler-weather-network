@@ -10,12 +10,21 @@ set -euo pipefail
 #   3. Under Public Hostname, point your domain (heelerwn.com and/or origin.heelerwn.com)
 #      to HTTP service: http://127.0.0.1:8000
 
-TOKEN="${1:-}"
-if [[ -z "$TOKEN" ]]; then
+RAW_INPUT="${*:-}"
+if [[ -z "$RAW_INPUT" ]]; then
     echo "Usage: $0 <CLOUDFLARE_TUNNEL_TOKEN>" >&2
     echo "" >&2
     echo "Get your token from Cloudflare Zero Trust -> Networks -> Tunnels -> Create a Tunnel." >&2
-    echo "Map your public hostname to: http://127.0.0.1:8000" >&2
+    echo "You can pass either the raw eyJ... token OR the full 'cloudflared service install ...' line." >&2
+    exit 1
+fi
+
+# Auto-extract the base64 eyJ... token even if the user pasted the full Cloudflare install command
+TOKEN="$(printf '%s' "$RAW_INPUT" | grep -oE 'eyJ[A-Za-z0-9_=-]+' | head -n 1 || true)"
+if [[ -z "$TOKEN" || ${#TOKEN} -lt 40 ]]; then
+    echo "ERROR: That does not look like a valid Cloudflare Tunnel token (it should start with 'eyJ...')." >&2
+    echo "Copy the command from Cloudflare's 'Install and run a connector' box and pass it in quotes:" >&2
+    echo "  $0 \"<paste command or eyJ token here>\"" >&2
     exit 1
 fi
 
