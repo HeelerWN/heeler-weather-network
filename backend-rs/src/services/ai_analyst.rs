@@ -4,8 +4,63 @@ use anyhow::{anyhow, Result};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tracing::warn;
+
+/// Tracks models that recently crashed or timed out (e.g. if a GPU dropped off the bus)
+/// so requests immediately route to the healthy backup model (`qwen3.5:4b`) in ~2-4s
+/// instead of stalling 25s on every forecast, while automatically retrying primary every 5 min.
+static MODEL_COOLDOWNS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn cooldown_map() -> &'static Mutex<HashMap<String, Instant>> {
+    MODEL_COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_model_cooling_down(model: &str) -> bool {
+    let Ok(mut guard) = cooldown_map().lock() else {
+        return false;
+    };
+    if let Some(&until) = guard.get(model) {
+        if Instant::now() < until {
+            return true;
+        }
+        guard.remove(model);
+    }
+    false
+}
+
+fn mark_model_failed(model: &str, secs: u64) {
+    if let Ok(mut guard) = cooldown_map().lock() {
+        guard.insert(model.to_string(), Instant::now() + Duration::from_secs(secs));
+    }
+}
+
+fn clear_model_failure(model: &str) {
+    if let Ok(mut guard) = cooldown_map().lock() {
+        guard.remove(model);
+    }
+}
+
+fn ordered_models_with_health(cfg: &AppConfig) -> Vec<String> {
+    let chain = cfg.model_failover_chain();
+    let mut healthy = Vec::new();
+    let mut cooled = Vec::new();
+    for m in chain {
+        if is_model_cooling_down(&m) {
+            cooled.push(m);
+        } else {
+            healthy.push(m);
+        }
+    }
+    // Try healthy models first; only retry cooled models if every model is cooled
+    if healthy.is_empty() {
+        cooled
+    } else {
+        healthy
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct OllamaBriefingJson {
@@ -133,7 +188,7 @@ Respond ONLY as valid JSON with exactly these keys:
     let url = format!("{}/api/generate", cfg.ollama_url);
     let mut last_err = anyhow!("No Ollama models configured");
 
-    for model_name in cfg.model_failover_chain() {
+    for model_name in ordered_models_with_health(cfg) {
         let body = json!({
             "model": model_name,
             "prompt": prompt,
@@ -176,10 +231,14 @@ Respond ONLY as valid JSON with exactly these keys:
         .await;
 
         match attempt {
-            Ok(briefing) => return Ok((briefing, model_name)),
+            Ok(briefing) => {
+                clear_model_failure(&model_name);
+                return Ok((briefing, model_name));
+            }
             Err(err) => {
+                mark_model_failed(&model_name, 300); // 5-min cooldown before retrying crashed model
                 warn!(
-                    "Ollama model '{}' failed daily briefing ({}); trying next backup model if available.",
+                    "Ollama model '{}' failed daily briefing ({}); cooling down 5m and switching to backup model.",
                     model_name, err
                 );
                 last_err = err;
@@ -208,7 +267,7 @@ pub async fn synthesize_short_discussion(
     let url = format!("{}/api/generate", cfg.ollama_url);
     let mut last_err = anyhow!("No Ollama models configured");
 
-    for model_name in cfg.model_failover_chain() {
+    for model_name in ordered_models_with_health(cfg) {
         let body = json!({
             "model": model_name,
             "prompt": prompt,
@@ -243,10 +302,14 @@ pub async fn synthesize_short_discussion(
         .await;
 
         match attempt {
-            Ok(text) => return Ok(text),
+            Ok(text) => {
+                clear_model_failure(&model_name);
+                return Ok(text);
+            }
             Err(err) => {
+                mark_model_failed(&model_name, 300);
                 warn!(
-                    "Ollama model '{}' failed short discussion ({}); trying next backup model if available.",
+                    "Ollama model '{}' failed short discussion ({}); cooling down 5m and switching to backup model.",
                     model_name, err
                 );
                 last_err = err;

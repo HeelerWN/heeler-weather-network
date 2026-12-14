@@ -45,7 +45,7 @@ impl AppConfig {
         let db_path = env::var("HEELER_DB_PATH")
             .unwrap_or_else(|_| format!("{}/heeler_cache.db", data_dir));
         let fallback_models: Vec<String> = env::var("HEELER_FALLBACK_MODELS")
-            .unwrap_or_else(|_| "qwen3.6:35b,qwen3.5:4b".into())
+            .unwrap_or_else(|_| "qwen3.5:4b,qwen3.6:35b".into())
             .split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
