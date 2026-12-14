@@ -96,19 +96,9 @@ pub fn prior_model_weight(model: &str, lead_hours: usize, is_precip: bool) -> f6
     }
 }
 
-/// Approximate America/Chicago UTC offset (-5 CDT Mar 2nd Sun .. Nov 1st Sun, else -6 CST).
+/// Exact America/Chicago UTC offset (-5 CDT Mar 2nd Sun .. Nov 1st Sun, else -6 CST).
 pub fn central_utc_offset_hours(now: chrono::DateTime<Utc>) -> i64 {
-    let m = now.month();
-    if (4..=10).contains(&m) {
-        return -5;
-    }
-    if m == 3 && now.day() >= 10 {
-        return -5;
-    }
-    if m == 11 && now.day() < 4 {
-        return -5;
-    }
-    -6
+    solar::us_central_offset_hours(now.date_naive()) as i64
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

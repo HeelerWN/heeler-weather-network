@@ -34,6 +34,7 @@ impl CacheStore {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA busy_timeout = 5000;
             PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -4000;
@@ -177,6 +178,11 @@ impl CacheStore {
                 params![grace_secs, now],
             )
             .unwrap_or(0);
+        // Prune old push_sent_log rows (> 7 days) so 24/7 operation stays lean
+        let _ = conn.execute(
+            "DELETE FROM push_sent_log WHERE sent_ts < ?1",
+            params![now - 7 * 86400],
+        );
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         deleted
     }

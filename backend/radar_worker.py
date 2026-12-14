@@ -259,9 +259,13 @@ def fetch_volume_for_key(site: str, s3_key: str, cache_dir: Path) -> tuple[Path,
         url = f"{S3_BASE_URL}/{rel_key}"
         tmp_path = vol_dir / f".{site}_{fname}.{os.getpid()}.tmp"
         req = urllib.request.Request(url, headers={"User-Agent": "HeelerWeatherNetwork/1.0"})
-        with urllib.request.urlopen(req, timeout=20) as src, open(tmp_path, "wb") as dst:
-            dst.write(src.read())
-        os.replace(tmp_path, vol_path)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as src, open(tmp_path, "wb") as dst:
+                dst.write(src.read())
+            os.replace(tmp_path, vol_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     return vol_path, scan_time
 

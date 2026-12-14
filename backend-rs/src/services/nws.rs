@@ -1076,13 +1076,18 @@ pub async fn fetch_nws_spatial_precip_backup(
                 let grid_url = if let Some(u) = cached_url {
                     u
                 } else {
+                    if rate_limit::is_cooling_down("nws") {
+                        return None;
+                    }
                     let pt_url = format!("https://api.weather.gov/points/{:.4},{:.4}", loc.lat, loc.lon);
-                    let pt_val: Value = client
+                    let raw_pt = client
                         .get(&pt_url)
                         .header("User-Agent", &ua)
                         .header("Accept", "application/geo+json")
                         .send()
                         .await
+                        .ok()?;
+                    let pt_val: Value = rate_limit::check_response("nws", raw_pt, 300, 3600)
                         .ok()?
                         .error_for_status()
                         .ok()?
@@ -1095,12 +1100,17 @@ pub async fn fetch_nws_spatial_precip_backup(
                         .to_string()
                 };
 
-                let gval: Value = client
+                if rate_limit::is_cooling_down("nws") {
+                    return None;
+                }
+                let raw_g = client
                     .get(&grid_url)
                     .header("User-Agent", &ua)
                     .header("Accept", "application/geo+json")
                     .send()
                     .await
+                    .ok()?;
+                let gval: Value = rate_limit::check_response("nws", raw_g, 300, 3600)
                     .ok()?
                     .error_for_status()
                     .ok()?

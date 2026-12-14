@@ -358,6 +358,7 @@ pub async fn render_level2_sweep(
     let cache_dir = PathBuf::from(data_dir).join("radar_cache");
 
     let mut cmd = Command::new(&python_bin);
+    cmd.kill_on_drop(true);
     cmd.arg(&script_path)
         .arg("--action")
         .arg("render")
@@ -374,7 +375,9 @@ pub async fn render_level2_sweep(
         cmd.arg("--scan-key").arg(k);
     }
 
-    let output = cmd.output().await?;
+    let output = tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output())
+        .await
+        .map_err(|_| anyhow!("Py-ART radar worker timed out after 45s (killed cleanly to protect semaphore)"))??;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

@@ -1685,6 +1685,34 @@ async fn push_test_handler(
     }
 }
 
+/// Word-boundary county matcher so "White" matches "White, AR" / "White County"
+/// without false-matching unrelated substrings like "Whitehall".
+fn area_matches_county(area_desc: &str, county: &str) -> bool {
+    let needle = county
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(" county")
+        .trim()
+        .to_string();
+    if needle.is_empty() {
+        return false;
+    }
+    let hay = area_desc.to_ascii_lowercase();
+    let bytes = hay.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = hay[start..].find(&needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
 /// Autonomous 90-second Web Push dispatcher for Arkansas severe weather warnings.
 /// Reuses the shared 90s SQLite alerts cache (zero extra NWS calls) and consumes zero
 /// network/CPU when there are no active subscribers.
@@ -1702,16 +1730,17 @@ fn spawn_push_alert_dispatcher(state: Arc<AppState>) {
                         services::webpush::is_high_priority_push_event(&alert.event, &alert.severity);
                     let ev_lc = alert.event.to_ascii_lowercase();
                     let is_watch_or_warn = ev_lc.contains("warning") || ev_lc.contains("watch");
-                    let area_lc = alert.area_desc.to_ascii_lowercase();
+                    let is_iem_backup_tornado = alert.id.starts_with("iem-sbw-")
+                        && ev_lc.contains("tornado warning");
 
                     for sub in &subs {
-                        let county_lc = sub.county.trim().to_ascii_lowercase();
-                        let matches_county = !county_lc.is_empty() && area_lc.contains(&county_lc);
+                        let matches_county = area_matches_county(&alert.area_desc, &sub.county);
 
                         let should_send = if sub.alert_scope == "statewide_severe" {
                             is_severe || (matches_county && is_watch_or_warn)
                         } else {
-                            matches_county && (is_severe || is_watch_or_warn)
+                            (matches_county && (is_severe || is_watch_or_warn))
+                                || is_iem_backup_tornado
                         };
 
                         if !should_send {
@@ -1726,8 +1755,8 @@ fn spawn_push_alert_dispatcher(state: Arc<AppState>) {
                         } else {
                             format!("⚠ {} (Arkansas)", alert.event)
                         };
-                        let area_short: String = if alert.area_desc.len() > 140 {
-                            format!("{}…", &alert.area_desc[..140])
+                        let area_short: String = if alert.area_desc.chars().count() > 140 {
+                            format!("{}…", alert.area_desc.chars().take(140).collect::<String>())
                         } else {
                             alert.area_desc.clone()
                         };
@@ -1768,4 +1797,18 @@ fn spawn_push_alert_dispatcher(state: Arc<AppState>) {
             tokio::time::sleep(Duration::from_secs(90)).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn county_word_boundary_matching_works() {
+        assert!(area_matches_county("White, AR; Lonoke, AR", "White"));
+        assert!(area_matches_county("White, AR; Lonoke, AR", "White County"));
+        assert!(!area_matches_county("Whitehall, AR; Jefferson, AR", "White"));
+        assert!(area_matches_county("Pulaski County", "Pulaski"));
+        assert!(!area_matches_county("Pulaski County", ""));
+    }
 }

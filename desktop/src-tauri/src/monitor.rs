@@ -349,8 +349,8 @@ pub fn matches_monitored_area(alert: &WarningAlert, county: &str, town_name: &st
 }
 
 fn build_notification_body(alert: &WarningAlert) -> String {
-    let area_short: String = if alert.area_desc.len() > 140 {
-        format!("{}…", &alert.area_desc[..140])
+    let area_short: String = if alert.area_desc.chars().count() > 140 {
+        format!("{}…", alert.area_desc.chars().take(140).collect::<String>())
     } else {
         alert.area_desc.clone()
     };

@@ -28,10 +28,20 @@ export function resolveApiUrl(path: string): string {
   return `${base}${path.startsWith('/') ? path : `/${path}`}`;
 }
 
+async function fetchWithTimeout(url: string, init?: RequestInit, timeoutMs = 30000): Promise<Response> {
+  const controller = new AbortController();
+  const id = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(id);
+  }
+}
+
 async function getJson<T>(path: string): Promise<T> {
   const base = getApiBase();
   try {
-    const res = await fetch(`${base}${path}`);
+    const res = await fetchWithTimeout(`${base}${path}`);
     if (!res.ok) {
       const txt = await res.text().catch(() => res.statusText);
       throw new Error(`API ${res.status}: ${txt}`);
@@ -42,7 +52,7 @@ async function getJson<T>(path: string): Promise<T> {
     // transparently fall back to http://127.0.0.1:8000 so local development/testing works out of the box.
     if (isTauriDesktop() && base !== LOCAL_DEV_SERVER) {
       try {
-        const localRes = await fetch(`${LOCAL_DEV_SERVER}${path}`);
+        const localRes = await fetchWithTimeout(`${LOCAL_DEV_SERVER}${path}`, undefined, 15000);
         if (localRes.ok) {
           setDesktopApiBase(LOCAL_DEV_SERVER);
           return localRes.json() as Promise<T>;
@@ -63,7 +73,7 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
     body: JSON.stringify(body),
   };
   try {
-    const res = await fetch(`${base}${path}`, init);
+    const res = await fetchWithTimeout(`${base}${path}`, init, 25000);
     const data = await res.json().catch(() => null);
     if (!res.ok) {
       const msg = (data && typeof data.error === 'string' ? data.error : null) || res.statusText;
@@ -73,7 +83,7 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
   } catch (err) {
     if (isTauriDesktop() && base !== LOCAL_DEV_SERVER) {
       try {
-        const localRes = await fetch(`${LOCAL_DEV_SERVER}${path}`, init);
+        const localRes = await fetchWithTimeout(`${LOCAL_DEV_SERVER}${path}`, init, 15000);
         if (localRes.ok) {
           setDesktopApiBase(LOCAL_DEV_SERVER);
           return (await localRes.json()) as T;
