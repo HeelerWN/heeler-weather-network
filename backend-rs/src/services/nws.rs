@@ -3,7 +3,9 @@ use crate::config::{domain_locations, nearest_location, point_in_domain_bbox, Lo
 use crate::models::{
     AlertItem, CurrentConditions, DailyForecast, HourlyForecast, ModelBiasEntry, PrecipPoint,
 };
-use crate::services::ensemble::{format_precip_range, PointEnsembleResult};
+use crate::services::ensemble::{
+    compute_dewpoint_f, compute_feels_like_f, format_precip_range, PointEnsembleResult,
+};
 use crate::services::rate_limit;
 use crate::services::solar;
 use anyhow::Result;
@@ -487,7 +489,18 @@ pub async fn fetch_latest_obs(
         .pointer("/relativeHumidity/value")
         .and_then(|v| v.as_f64())
         .map(|v| v.round().clamp(0.0, 100.0) as u8);
-    let wind_kmh = props.pointer("/windSpeed/value").and_then(|v| v.as_f64());
+    let wind_raw = props.pointer("/windSpeed/value").and_then(|v| v.as_f64());
+    let wind_unit = props
+        .pointer("/windSpeed/unitCode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("wmoUnit:km_h-1");
+    let wind_mph = wind_raw.map(|w| {
+        if wind_unit.contains("m_s") {
+            w * 2.23694
+        } else {
+            w * 0.621371
+        }
+    });
     let wind_deg = props
         .pointer("/windDirection/value")
         .and_then(|v| v.as_f64());
@@ -496,7 +509,7 @@ pub async fn fetch_latest_obs(
         temp_f: temp_c.map(|c| c * 9.0 / 5.0 + 32.0),
         dewpoint_f: dew_c.map(|c| c * 9.0 / 5.0 + 32.0),
         humidity_pct: rh,
-        wind_mph: wind_kmh.map(|k| k * 0.621371),
+        wind_mph,
         wind_dir: wind_deg.map(degrees_to_cardinal),
         description: props
             .get("textDescription")
@@ -766,25 +779,34 @@ pub async fn fetch_nws_failover_forecast(
     }
 
     let first_hr = hourly.first();
+    let cur_temp = obs
+        .as_ref()
+        .and_then(|o| o.temp_f)
+        .unwrap_or_else(|| first_hr.map(|h| h.temp_max_f as f64).unwrap_or(60.0));
+    let cur_rh = obs
+        .as_ref()
+        .and_then(|o| o.humidity_pct)
+        .unwrap_or_else(|| first_hr.map(|h| h.humidity_max_pct).unwrap_or(60));
+    let cur_wind = obs
+        .as_ref()
+        .and_then(|o| o.wind_mph)
+        .unwrap_or_else(|| first_hr.map(|h| h.wind_mph as f64).unwrap_or(5.0));
+    let cur_dew = obs
+        .as_ref()
+        .and_then(|o| o.dewpoint_f)
+        .unwrap_or_else(|| compute_dewpoint_f(cur_temp, cur_rh as f64))
+        .min(cur_temp);
+    let cur_feels = compute_feels_like_f(cur_temp, cur_rh as f64, cur_wind);
     let current = CurrentConditions {
-        temp_f: obs
-            .as_ref()
-            .and_then(|o| o.temp_f)
-            .unwrap_or_else(|| first_hr.map(|h| h.temp_max_f as f64).unwrap_or(60.0)),
-        feels_like_f: obs
-            .as_ref()
-            .and_then(|o| o.temp_f)
-            .unwrap_or_else(|| first_hr.map(|h| h.temp_max_f as f64).unwrap_or(60.0)),
-        humidity_pct: obs
-            .as_ref()
-            .and_then(|o| o.humidity_pct)
-            .unwrap_or_else(|| first_hr.map(|h| h.humidity_max_pct).unwrap_or(60)),
-        dewpoint_f: obs.as_ref().and_then(|o| o.dewpoint_f).unwrap_or(45.0),
-        wind_mph: obs.as_ref().and_then(|o| o.wind_mph).unwrap_or(5.0),
+        temp_f: (cur_temp * 10.0).round() / 10.0,
+        feels_like_f: (cur_feels * 10.0).round() / 10.0,
+        humidity_pct: cur_rh,
+        dewpoint_f: (cur_dew * 10.0).round() / 10.0,
+        wind_mph: (cur_wind * 10.0).round() / 10.0,
         wind_dir: obs
             .as_ref()
             .and_then(|o| o.wind_dir.clone())
-            .unwrap_or_else(|| "S".into()),
+            .unwrap_or_else(|| "NW".into()),
         condition: obs
             .as_ref()
             .and_then(|o| o.description.clone())

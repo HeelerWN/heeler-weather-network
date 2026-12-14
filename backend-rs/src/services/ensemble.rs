@@ -1437,7 +1437,7 @@ fn wmo_code_to_label_icon(code: i32, temp_f: i32, snow_in: f64) -> (String, Stri
     }
 }
 
-fn compute_feels_like_f(temp_f: f64, rh: f64, wind_mph: f64) -> f64 {
+pub fn compute_feels_like_f(temp_f: f64, rh: f64, wind_mph: f64) -> f64 {
     if temp_f <= 50.0 && wind_mph >= 3.0 {
         35.74 + 0.6215 * temp_f - 35.75 * wind_mph.powf(0.16)
             + 0.4275 * temp_f * wind_mph.powf(0.16)
@@ -1452,6 +1452,18 @@ fn compute_feels_like_f(temp_f: f64, rh: f64, wind_mph: f64) -> f64 {
     } else {
         temp_f
     }
+}
+
+/// Exact Magnus-Tetens dewpoint (°F) from air temperature (°F) and relative humidity (%), clamped <= temp_f.
+pub fn compute_dewpoint_f(temp_f: f64, rh_pct: f64) -> f64 {
+    let tc = (temp_f - 32.0) * 5.0 / 9.0;
+    let rh = rh_pct.clamp(1.0, 100.0);
+    let a = 17.625;
+    let b = 243.04;
+    let gamma = (rh / 100.0).ln() + (a * tc) / (b + tc);
+    let dp_c = (b * gamma) / (a - gamma);
+    let dp_f = dp_c * 9.0 / 5.0 + 32.0;
+    dp_f.min(temp_f)
 }
 
 fn format_hour_label(iso: &str) -> String {
@@ -1776,12 +1788,14 @@ pub async fn fetch_met_no_backup_ensemble(
         .unwrap_or_else(|| degrees_to_cardinal(first_wind_deg.unwrap_or(180.0)));
     let cur_dew = obs
         .and_then(|o| o.dewpoint_f)
-        .unwrap_or_else(|| cur_temp - ((100.0 - cur_rh as f64) / 5.0));
+        .unwrap_or_else(|| compute_dewpoint_f(cur_temp, cur_rh as f64))
+        .min(cur_temp);
+    let cur_feels = compute_feels_like_f(cur_temp, cur_rh as f64, cur_wind);
     let bias_f = obs.and_then(|o| o.temp_f).map(|ot| model_t - ot);
 
     let current = CurrentConditions {
         temp_f: (cur_temp * 10.0).round() / 10.0,
-        feels_like_f: (cur_temp * 10.0).round() / 10.0,
+        feels_like_f: (cur_feels * 10.0).round() / 10.0,
         humidity_pct: cur_rh,
         dewpoint_f: (cur_dew * 10.0).round() / 10.0,
         wind_mph: (cur_wind * 10.0).round() / 10.0,
@@ -1823,6 +1837,19 @@ mod tests {
         assert_eq!(map_met_no_symbol("heavyrainshowersandthunder_day").1, "storm");
         assert_eq!(map_met_no_symbol("lightrain").1, "rain");
         assert_eq!(map_met_no_symbol("clearsky_day").1, "clear");
+    }
+
+    #[test]
+    fn wind_chill_and_dewpoint_match_noaa() {
+        // 39.2°F with 10.36 mph wind -> official NOAA Wind Chill = 32.5°F
+        let wc = compute_feels_like_f(39.2, 85.0, 10.36);
+        assert!((wc - 32.5).abs() < 0.2, "got wind chill {}", wc);
+        // 95°F with 65% RH -> official NOAA Rothfusz Heat Index = 117.6°F
+        let hi = compute_feels_like_f(95.0, 65.0, 5.0);
+        assert!((hi - 117.6).abs() < 0.5, "got heat index {}", hi);
+        // Dewpoint never exceeds air temp
+        let dp = compute_dewpoint_f(39.2, 93.0);
+        assert!(dp <= 39.2 && dp > 36.0, "got dewpoint {}", dp);
     }
 
     #[test]
