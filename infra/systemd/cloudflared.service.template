@@ -1,0 +1,15 @@
+[Unit]
+Description=Heeler Weather Network — Cloudflare Zero-Trust Origin Tunnel
+After=network-online.target heeler-weather.service
+Wants=network-online.target heeler-weather.service
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/heeler-weather/cloudflared.env
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

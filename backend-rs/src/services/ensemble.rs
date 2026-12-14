@@ -1,0 +1,1421 @@
+use crate::cache::{AdaptiveCalibration, CacheStore};
+use crate::config::{domain_locations, LocationSpec};
+use crate::models::{
+    CurrentConditions, DailyForecast, HourlyForecast, ModelBiasEntry, PrecipPoint, SeverePoint,
+    SevereSummaryCard,
+};
+use crate::services::nws::{degrees_to_cardinal, NwsObs};
+use crate::services::spc::{evaluate_point, SpcBundle};
+use anyhow::{anyhow, Result};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, Utc};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+
+/// 6 non-redundant deterministic models (Physics + AI hybrid; zero double-counting of HRRR/RDPS).
+pub const ENSEMBLE_MODELS: [&str; 6] = [
+    "gfs_seamless",         // NOAA HRRR 3km (0-48h) + GFS global
+    "ncep_nbm_conus",       // NOAA National Blend of Models 2.5km
+    "ecmwf_ifs025",         // ECMWF IFS Physics
+    "ecmwf_aifs025_single", // ECMWF AIFS Graph-NN AI (not in NBM v4.3!)
+    "icon_seamless",        // DWD ICON Physics (not in NBM v4.3!)
+    "gem_seamless",         // CMC RDPS 10km + GEM Global
+];
+
+/// 5 physics-strong non-redundant models for spatial precipitation maps (excludes AI MSE rain blurring).
+pub const SPATIAL_PRECIP_MODELS: [&str; 5] = [
+    "gfs_seamless",
+    "ncep_nbm_conus",
+    "ecmwf_ifs025",
+    "icon_seamless",
+    "gem_seamless",
+];
+
+pub fn model_display_name(id: &str) -> &'static str {
+    match id {
+        "gfs_seamless" => "NOAA GFS+HRRR",
+        "ncep_nbm_conus" => "NOAA NBM 2.5km",
+        "ecmwf_ifs025" => "ECMWF IFS",
+        "ecmwf_aifs025_single" => "ECMWF AIFS (AI)",
+        "icon_seamless" => "DWD ICON",
+        "gem_seamless" => "CMC RDPS+GEM",
+        _ => "NWP Model",
+    }
+}
+
+/// Lead-time and variable-specific skill priors grounded in NOAA MDL & ECMWF AIFS verification:
+/// - Hours 0-18: HRRR 3km + NBM 2.5km lead on mesoscale fronts & boundary layer
+/// - Days 2-7 Temps: ECMWF AIFS (AI) + ECMWF IFS + NBM lead on synoptic & 2m temp skill
+/// - Precip: Physics/NBM/HRRR lead; AIFS is down-weighted to prevent AI MSE blurring of storm peaks
+pub fn prior_model_weight(model: &str, lead_hours: usize, is_precip: bool) -> f64 {
+    if is_precip {
+        return match model {
+            "ncep_nbm_conus" => 1.40,
+            "gfs_seamless" => if lead_hours <= 36 { 1.35 } else { 1.05 },
+            "ecmwf_ifs025" => 1.25,
+            "icon_seamless" => 1.05,
+            "gem_seamless" => 1.00,
+            "ecmwf_aifs025_single" => 0.55,
+            _ => 1.0,
+        };
+    }
+
+    if lead_hours <= 18 {
+        match model {
+            "gfs_seamless" => 1.35,
+            "ncep_nbm_conus" => 1.25,
+            "gem_seamless" => 1.10,
+            "ecmwf_aifs025_single" => 1.05,
+            "ecmwf_ifs025" => 1.00,
+            "icon_seamless" => 0.95,
+            _ => 1.0,
+        }
+    } else if lead_hours <= 72 {
+        match model {
+            "ecmwf_aifs025_single" => 1.35,
+            "ncep_nbm_conus" => 1.25,
+            "ecmwf_ifs025" => 1.20,
+            "icon_seamless" => 1.05,
+            "gfs_seamless" => 1.00,
+            "gem_seamless" => 0.95,
+            _ => 1.0,
+        }
+    } else {
+        match model {
+            "ecmwf_aifs025_single" => 1.45,
+            "ecmwf_ifs025" => 1.30,
+            "ncep_nbm_conus" => 1.20,
+            "icon_seamless" => 1.10,
+            "gfs_seamless" => 0.95,
+            "gem_seamless" => 0.90,
+            _ => 1.0,
+        }
+    }
+}
+
+/// Approximate America/Chicago UTC offset (-5 CDT Mar 2nd Sun .. Nov 1st Sun, else -6 CST).
+pub fn central_utc_offset_hours(now: chrono::DateTime<Utc>) -> i64 {
+    let m = now.month();
+    if (4..=10).contains(&m) {
+        return -5;
+    }
+    if m == 3 && now.day() >= 10 {
+        return -5;
+    }
+    if m == 11 && now.day() < 4 {
+        return -5;
+    }
+    -6
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyEnsemblePercentiles {
+    pub date: String,
+    pub high_p25: f64,
+    pub high_p50: f64,
+    pub high_p75: f64,
+    pub low_p25: f64,
+    pub low_p50: f64,
+    pub low_p75: f64,
+    pub precip_p50: f64,
+    pub precip_p90: f64,
+    pub member_count: usize,
+}
+
+pub struct PointEnsembleResult {
+    pub current: CurrentConditions,
+    pub today: DailyForecast,
+    pub hourly: Vec<HourlyForecast>,
+    pub weekly: Vec<DailyForecast>,
+    pub model_weights: Vec<ModelBiasEntry>,
+    pub peak_cape: i32,
+    pub peak_gust_mph: i32,
+    pub storm_arrival: Option<String>,
+    pub storm_end: Option<String>,
+    pub ensemble_member_count: usize,
+}
+
+/// Fetches & caches (6h TTL) the 133-member true probabilistic ensemble
+/// (51 ECMWF IFS-ENS + 51 ECMWF AIFS-ENS + 31 NOAA GEFS) for temperature & precipitation.
+async fn fetch_133_member_daily_percentiles(
+    client: &Client,
+    cache: &CacheStore,
+    lat: f64,
+    lon: f64,
+) -> Option<Vec<DailyEnsemblePercentiles>> {
+    let cache_key = format!("ens133:{:.1}:{:.1}", lat, lon);
+    if let Some(cached) = cache.get_fresh::<Vec<DailyEnsemblePercentiles>>(&cache_key) {
+        return Some(cached);
+    }
+
+    let url = format!(
+        "https://ensemble-api.open-meteo.com/v1/ensemble?latitude={:.3}&longitude={:.3}&models=ecmwf_ifs025,ecmwf_aifs025,gfs_seamless&hourly=temperature_2m,precipitation&forecast_days=7&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=America%2FChicago",
+        lat, lon
+    );
+
+    let val: Value = client
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+
+    let h = val.get("hourly")?.as_object()?;
+    let times: Vec<String> = h
+        .get("time")?
+        .as_array()?
+        .iter()
+        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+        .collect();
+    if times.len() < 24 {
+        return None;
+    }
+
+    let mut temp_series: Vec<Vec<Option<f64>>> = Vec::new();
+    let mut precip_series: Vec<Vec<Option<f64>>> = Vec::new();
+
+    for (k, v) in h {
+        if k.starts_with("temperature_2m") {
+            if let Some(arr) = v.as_array() {
+                temp_series.push(arr.iter().map(|x| x.as_f64()).collect());
+            }
+        } else if k.starts_with("precipitation") {
+            if let Some(arr) = v.as_array() {
+                precip_series.push(arr.iter().map(|x| x.as_f64()).collect());
+            }
+        }
+    }
+
+    if temp_series.len() < 10 {
+        return None;
+    }
+
+    let num_days = (times.len() / 24).min(7);
+    let mut out = Vec::with_capacity(num_days);
+
+    for d in 0..num_days {
+        let s = d * 24;
+        let e = ((d + 1) * 24).min(times.len());
+        let date = times[s].get(0..10).unwrap_or("").to_string();
+
+        let mut member_highs = Vec::with_capacity(temp_series.len());
+        let mut member_lows = Vec::with_capacity(temp_series.len());
+        for series in &temp_series {
+            let mut hi = f64::NEG_INFINITY;
+            let mut lo = f64::INFINITY;
+            for i in s..e {
+                if let Some(t) = series.get(i).and_then(|x| *x) {
+                    if t > hi {
+                        hi = t;
+                    }
+                    if t < lo {
+                        lo = t;
+                    }
+                }
+            }
+            if hi.is_finite() && lo.is_finite() {
+                member_highs.push(hi);
+                member_lows.push(lo);
+            }
+        }
+
+        let mut member_precips = Vec::with_capacity(precip_series.len());
+        for series in &precip_series {
+            let mut sum = 0.0;
+            let mut any = false;
+            for i in s..e {
+                if let Some(p) = series.get(i).and_then(|x| *x) {
+                    sum += p.max(0.0);
+                    any = true;
+                }
+            }
+            if any {
+                member_precips.push(sum);
+            }
+        }
+
+        if member_highs.len() < 10 {
+            continue;
+        }
+
+        out.push(DailyEnsemblePercentiles {
+            date,
+            high_p25: percentile(&member_highs, 0.25).unwrap_or(55.0),
+            high_p50: percentile(&member_highs, 0.50).unwrap_or(58.0),
+            high_p75: percentile(&member_highs, 0.75).unwrap_or(61.0),
+            low_p25: percentile(&member_lows, 0.25).unwrap_or(35.0),
+            low_p50: percentile(&member_lows, 0.50).unwrap_or(38.0),
+            low_p75: percentile(&member_lows, 0.75).unwrap_or(41.0),
+            precip_p50: percentile(&member_precips, 0.50).unwrap_or(0.0),
+            precip_p90: percentile(&member_precips, 0.90).unwrap_or(0.0),
+            member_count: member_highs.len(),
+        });
+    }
+
+    if out.is_empty() {
+        return None;
+    }
+
+    cache.set(&cache_key, &out, 21600);
+    Some(out)
+}
+
+/// Fetches our 6-model Physics + AI hybrid ensemble (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS,
+/// ECMWF AIFS AI, DWD ICON, CMC RDPS+GEM) + 6h cached 133-member probabilistic ensemble percentiles,
+/// applies real-time ASOS bias correction + rolling 30-day adaptive station calibration.
+pub async fn fetch_point_ensemble(
+    client: &Client,
+    cache: &CacheStore,
+    loc: &LocationSpec,
+    obs: Option<&NwsObs>,
+) -> Result<PointEnsembleResult> {
+    let models_param = ENSEMBLE_MODELS.join(",");
+    let url = format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,sunrise,sunset,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
+        loc.lat, loc.lon, models_param
+    );
+
+    let det_cache_key = format!("om_det:v2:{:.1}:{:.1}", loc.lat, loc.lon);
+    let det_fut = async {
+        if let Some(cached) = cache.get_fresh::<Value>(&det_cache_key) {
+            return Ok::<Value, anyhow::Error>(cached);
+        }
+        match client.get(&url).send().await {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(ok_resp) => {
+                    let v: Value = ok_resp.json().await?;
+                    cache.set(&det_cache_key, &v, 2700); // 45-min model-run cache (models update 1-6h)
+                    Ok(v)
+                }
+                Err(e) => {
+                    if let Some(stale) = cache.get_stale::<Value>(&det_cache_key) {
+                        return Ok(stale);
+                    }
+                    Err(e.into())
+                }
+            },
+            Err(e) => {
+                if let Some(stale) = cache.get_stale::<Value>(&det_cache_key) {
+                    return Ok(stale);
+                }
+                Err(e.into())
+            }
+        }
+    };
+    let ens_fut = fetch_133_member_daily_percentiles(client, cache, loc.lat, loc.lon);
+    let (det_res, ens133_opt) = tokio::join!(det_fut, ens_fut);
+    let val = det_res?;
+
+    let adaptive: AdaptiveCalibration = cache.compute_adaptive_calibration(&loc.asos_station, 30);
+
+    let hourly_obj = val
+        .get("hourly")
+        .ok_or_else(|| anyhow!("Missing hourly data in ensemble response"))?;
+    let daily_obj = val
+        .get("daily")
+        .ok_or_else(|| anyhow!("Missing daily data in ensemble response"))?;
+
+    let times: Vec<String> = hourly_obj
+        .get("time")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if times.is_empty() {
+        return Err(anyhow!("Empty hourly timeline from ensemble API"));
+    }
+
+    let now_utc = Utc::now();
+    let now_central = now_utc + chrono::Duration::hours(central_utc_offset_hours(now_utc));
+    let now_str = now_central.format("%Y-%m-%dT%H:00").to_string();
+    let start_idx = times
+        .iter()
+        .position(|t| t >= &now_str)
+        .unwrap_or(0)
+        .min(times.len().saturating_sub(1));
+
+    let obs_temp = obs.and_then(|o| o.temp_f);
+    let mut live_obs_weights = Vec::with_capacity(ENSEMBLE_MODELS.len());
+    let mut adaptive_mults = Vec::with_capacity(ENSEMBLE_MODELS.len());
+    let mut display_weights = Vec::with_capacity(ENSEMBLE_MODELS.len());
+    let mut bias_entries = Vec::with_capacity(ENSEMBLE_MODELS.len());
+    let mut weighted_bias_sum = 0.0;
+    let mut weight_sum = 0.0;
+
+    for m in ENSEMBLE_MODELS {
+        let model_temp = read_series_at(hourly_obj, &format!("temperature_2m_{}", m), start_idx);
+        let adapt_mult = adaptive.model_multipliers.get(m).copied().unwrap_or(1.0);
+        let prior_short = prior_model_weight(m, 6, false);
+
+        let (bias, obs_w) = match (model_temp, obs_temp) {
+            (Some(mt), Some(ot)) => {
+                let b = mt - ot;
+                let w = 1.0 / (1.0 + b.abs() * 0.45);
+                (Some(b), w)
+            }
+            (Some(_), None) => (None, 1.0),
+            (None, _) => (None, 0.2),
+        };
+
+        let eff_w = prior_short * obs_w * adapt_mult;
+        if let Some(b) = bias {
+            weighted_bias_sum += b * eff_w;
+            weight_sum += eff_w;
+        }
+        live_obs_weights.push(obs_w);
+        adaptive_mults.push(adapt_mult);
+        display_weights.push(eff_w);
+        bias_entries.push(ModelBiasEntry {
+            model: model_display_name(m).into(),
+            current_temp_f: model_temp.map(|v| (v * 10.0).round() / 10.0),
+            observed_temp_f: obs_temp.map(|v| (v * 10.0).round() / 10.0),
+            bias_f: bias.map(|v| (v * 10.0).round() / 10.0),
+            weight_pct: 17,
+        });
+    }
+
+    let total_w: f64 = display_weights.iter().sum::<f64>().max(1e-6);
+    for (entry, w) in bias_entries.iter_mut().zip(display_weights.iter()) {
+        entry.weight_pct = ((w / total_w) * 100.0).round() as u8;
+    }
+    let avg_bias = if weight_sum > 0.0 {
+        (weighted_bias_sum / weight_sum).clamp(-6.0, 6.0)
+    } else {
+        0.0
+    };
+
+    let weights_for = |lead_hours: usize, is_precip: bool| -> Vec<f64> {
+        let obs_blend = (1.0 - (lead_hours as f64 / 24.0)).clamp(0.0, 1.0);
+        ENSEMBLE_MODELS
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let prior = prior_model_weight(m, lead_hours, is_precip);
+                let live_factor = 1.0 + (live_obs_weights[i] - 1.0) * obs_blend;
+                prior * live_factor * adaptive_mults[i]
+            })
+            .collect()
+    };
+
+    let today_sunrise = read_str_at(daily_obj, "sunrise", 0);
+    let today_sunset = read_str_at(daily_obj, "sunset", 0);
+    let sunrise_prefix = today_sunrise.as_deref().and_then(|s| s.get(0..13));
+    let sunset_prefix = today_sunset.as_deref().and_then(|s| s.get(0..13));
+
+    let mut hourly = Vec::new();
+    let mut peak_cape = 0i32;
+    let mut peak_gust = 0i32;
+    let mut storm_hours: Vec<String> = Vec::new();
+
+    for offset in 0..36 {
+        let idx = start_idx + offset;
+        if idx >= times.len() {
+            break;
+        }
+        let t_iso = &times[idx];
+        let bias_corr = avg_bias * (1.0 - (offset as f64 / 18.0)).max(0.0) * 0.65;
+        let w_temp = weights_for(offset, false);
+        let w_pcp = weights_for(offset, true);
+
+        let temps = collect_indexed_models_at(hourly_obj, "temperature_2m", idx);
+        let rhs = collect_indexed_models_at(hourly_obj, "relative_humidity_2m", idx);
+        let pops = collect_indexed_models_at(hourly_obj, "precipitation_probability", idx);
+        let precips = collect_indexed_models_at(hourly_obj, "precipitation", idx);
+        let snows = collect_indexed_models_at(hourly_obj, "snowfall", idx);
+        let winds = collect_indexed_models_at(hourly_obj, "wind_speed_10m", idx);
+        let gusts = collect_indexed_models_at(hourly_obj, "wind_gusts_10m", idx);
+        let capes = collect_indexed_models_at(hourly_obj, "cape", idx);
+        let uvs = collect_indexed_models_at(hourly_obj, "uv_index", idx);
+        let wcodes = collect_indexed_models_at(hourly_obj, "weather_code", idx);
+
+        let (t_min_raw, t_max_raw) = weighted_range_indexed(&temps, &w_temp, 1.0);
+        let t_min = (t_min_raw - bias_corr).round() as i32;
+        let t_max = ((t_max_raw - bias_corr).round() as i32).max(t_min + 1);
+
+        let (rh_min_f, rh_max_f) = weighted_range_indexed(&rhs, &w_temp, 3.0);
+        let rh_min = rh_min_f.round().clamp(5.0, 100.0) as u8;
+        let rh_max = rh_max_f.round().clamp(rh_min as f64, 100.0) as u8;
+
+        let pcp_vals: Vec<f64> = precips.iter().map(|(_, v)| *v).collect();
+        let snow_vals: Vec<f64> = snows.iter().map(|(_, v)| *v).collect();
+        let precip_med = weighted_mean_indexed(&precips, &w_pcp).unwrap_or(0.0);
+        let precip_p90 = percentile(&pcp_vals, 0.9).unwrap_or(0.0);
+        let snow_med = percentile(&snow_vals, 0.5).unwrap_or(0.0);
+        let pop_raw = weighted_mean_indexed(&pops, &w_pcp).unwrap_or_else(|| {
+            if precip_p90 >= 0.05 {
+                60.0
+            } else if precip_p90 >= 0.01 {
+                30.0
+            } else {
+                5.0
+            }
+        });
+        let pop = pop_raw.round().clamp(0.0, 100.0) as u8;
+
+        let cape = capes.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max).round() as i32;
+        let gust = gusts.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max).round() as i32;
+        let wind = weighted_mean_indexed(&winds, &w_temp).unwrap_or(5.0).round() as i32;
+        let uv = (uvs.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max) * 10.0).round() / 10.0;
+
+        if offset < 24 {
+            if cape > peak_cape {
+                peak_cape = cape;
+            }
+            if gust > peak_gust {
+                peak_gust = gust;
+            }
+        }
+
+        let wcode_vals: Vec<f64> = wcodes.iter().map(|(_, v)| *v).collect();
+        let wcode = dominant_wcode(&wcode_vals);
+        let (cond_text, icon) = wmo_code_to_label_icon(wcode, t_min, snow_med);
+        let precip_type = classify_precip_type(wcode, t_min, t_max, snow_med, precip_p90);
+        let severity = classify_precip_severity(pop, precip_med, precip_p90, cape, gust, wcode);
+
+        if offset < 24 && (wcode >= 95 || (cape >= 600 && precip_p90 >= 0.08) || gust >= 45) {
+            storm_hours.push(format_hour_label(t_iso));
+        }
+
+        let is_sunrise = sunrise_prefix
+            .map(|p| t_iso.starts_with(p))
+            .unwrap_or(false);
+        let is_sunset = sunset_prefix
+            .map(|p| t_iso.starts_with(p))
+            .unwrap_or(false);
+
+        hourly.push(HourlyForecast {
+            time_iso: t_iso.clone(),
+            hour_label: format_hour_label(t_iso),
+            temp_min_f: t_min,
+            temp_max_f: t_max,
+            precip_chance_pct: pop,
+            precip_severity: severity,
+            precip_type,
+            humidity_min_pct: rh_min,
+            humidity_max_pct: rh_max,
+            condition: cond_text,
+            icon,
+            uv_index: uv,
+            wind_mph: wind,
+            is_sunrise_hour: is_sunrise,
+            is_sunset_hour: is_sunset,
+        });
+    }
+
+    let dates: Vec<String> = daily_obj
+        .get("time")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let ens_by_date: HashMap<String, DailyEnsemblePercentiles> = ens133_opt
+        .as_ref()
+        .map(|list| list.iter().cloned().map(|e| (e.date.clone(), e)).collect())
+        .unwrap_or_default();
+    let ensemble_member_count = ens133_opt
+        .as_ref()
+        .and_then(|l| l.first())
+        .map(|e| e.member_count)
+        .unwrap_or(0);
+
+    let mut weekly = Vec::new();
+    for (d_idx, date_str) in dates.iter().take(7).enumerate() {
+        let lead_h = d_idx * 24 + 12;
+        let w_temp = weights_for(lead_h, false);
+        let w_pcp = weights_for(lead_h, true);
+
+        let highs = collect_indexed_models_at(daily_obj, "temperature_2m_max", d_idx);
+        let lows = collect_indexed_models_at(daily_obj, "temperature_2m_min", d_idx);
+        let pops = collect_indexed_models_at(daily_obj, "precipitation_probability_max", d_idx);
+        let psums = collect_indexed_models_at(daily_obj, "precipitation_sum", d_idx);
+        let uvs = collect_indexed_models_at(daily_obj, "uv_index_max", d_idx);
+        let wcodes = collect_indexed_models_at(daily_obj, "weather_code", d_idx);
+
+        let live_bias_d = if d_idx == 0 { avg_bias * 0.5 } else { 0.0 };
+        let hi_corr = live_bias_d + adaptive.high_bias_corr_f;
+        let lo_corr = live_bias_d + adaptive.low_bias_corr_f;
+
+        let (mut hi_min_f, mut hi_max_f) = weighted_range_indexed(&highs, &w_temp, 1.5);
+        let (mut lo_min_f, mut lo_max_f) = weighted_range_indexed(&lows, &w_temp, 1.5);
+
+        // Fuse true 133-member ensemble IQR (p25..p75) into temperature ranges for calibrated probabilistic spread
+        if let Some(e133) = ens_by_date.get(date_str) {
+            let ens_w = if d_idx == 0 { 0.25 } else { 0.40 };
+            hi_min_f = hi_min_f * (1.0 - ens_w) + e133.high_p25 * ens_w;
+            hi_max_f = hi_max_f * (1.0 - ens_w) + e133.high_p75 * ens_w;
+            lo_min_f = lo_min_f * (1.0 - ens_w) + e133.low_p25 * ens_w;
+            lo_max_f = lo_max_f * (1.0 - ens_w) + e133.low_p75 * ens_w;
+        }
+
+        let high_min = (hi_min_f - hi_corr).round() as i32;
+        let high_max = ((hi_max_f - hi_corr).round() as i32).max(high_min + 2);
+        let low_min = (lo_min_f - lo_corr).round() as i32;
+        let low_max = ((lo_max_f - lo_corr).round() as i32).max(low_min + 2);
+
+        let day_h_start = d_idx * 24;
+        let day_h_end = ((d_idx + 1) * 24).min(times.len());
+        let mut day_rh_vals = Vec::new();
+        for hi in day_h_start..day_h_end {
+            let rhs_h = collect_indexed_models_at(hourly_obj, "relative_humidity_2m", hi);
+            if let Some(m) = weighted_mean_indexed(&rhs_h, &w_temp) {
+                day_rh_vals.push(m);
+            }
+        }
+        let rh_min = day_rh_vals
+            .iter()
+            .cloned()
+            .fold(f64::INFINITY, f64::min)
+            .clamp(10.0, 100.0);
+        let rh_max = day_rh_vals
+            .iter()
+            .cloned()
+            .fold(0.0_f64, f64::max)
+            .clamp(rh_min, 100.0);
+        let (humidity_min_pct, humidity_max_pct) = if day_rh_vals.is_empty() {
+            (45, 80)
+        } else {
+            (rh_min.round() as u8, rh_max.round() as u8)
+        };
+
+        let psum_vals: Vec<f64> = psums.iter().map(|(_, v)| *v).collect();
+        let mut p90_sum = percentile(&psum_vals, 0.9).unwrap_or(0.0);
+        if let Some(e133) = ens_by_date.get(date_str) {
+            p90_sum = p90_sum * 0.6 + e133.precip_p90 * 0.4;
+        }
+        let pop = weighted_mean_indexed(&pops, &w_pcp)
+            .unwrap_or_else(|| if p90_sum >= 0.1 { 50.0 } else { 10.0 })
+            .round()
+            .clamp(0.0, 100.0) as u8;
+
+        let wcode_vals: Vec<f64> = wcodes.iter().map(|(_, v)| *v).collect();
+        let wcode = dominant_wcode(&wcode_vals);
+        let (cond, icon) = wmo_code_to_label_icon(wcode, low_min, 0.0);
+        let precip_type = classify_precip_type(wcode, low_min, high_max, 0.0, p90_sum);
+
+        let mut special_events = Vec::new();
+        if low_min <= 32 {
+            special_events.push("Sub-freezing temperatures possible".into());
+        }
+        if high_max >= 95 {
+            special_events.push("Elevated heat stress possible".into());
+        }
+        if wcode == 45 || wcode == 48 {
+            special_events.push("Patchy dense fog possible".into());
+        }
+        if wcode >= 95 {
+            special_events.push("Thunderstorms possible".into());
+        }
+        if p90_sum >= 1.0 {
+            special_events.push(format!("Localized heavy rain up to {:.1}\"", p90_sum));
+        }
+
+        let spread = (high_max - high_min) as f64;
+        let confidence = (94.0 - spread * 2.5 - (d_idx as f64 * 3.2))
+            .round()
+            .clamp(55.0, 96.0) as u8;
+
+        let uv_max = if d_idx == 0 {
+            Some(
+                (uvs.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max) * 10.0).round() / 10.0,
+            )
+        } else {
+            None
+        };
+
+        weekly.push(DailyForecast {
+            date: date_str.clone(),
+            day_label: format_day_label(date_str, d_idx),
+            high_min_f: high_min,
+            high_max_f: high_max,
+            low_min_f: low_min,
+            low_max_f: low_max,
+            condition: cond,
+            icon,
+            precip_chance_pct: pop,
+            precip_type,
+            humidity_min_pct,
+            humidity_max_pct,
+            uv_index_max: uv_max,
+            sunrise: if d_idx == 0 {
+                read_str_at(daily_obj, "sunrise", 0).map(|s| format_clock_time(&s))
+            } else {
+                None
+            },
+            sunset: if d_idx == 0 {
+                read_str_at(daily_obj, "sunset", 0).map(|s| format_clock_time(&s))
+            } else {
+                None
+            },
+            special_events,
+            confidence_pct: confidence,
+        });
+    }
+
+    let cur_hr = hourly.first();
+    let w_now = weights_for(0, false);
+    let ens_dew = collect_indexed_models_at(hourly_obj, "dew_point_2m", start_idx);
+    let ens_wind = collect_indexed_models_at(hourly_obj, "wind_speed_10m", start_idx);
+    let ens_wdir = collect_indexed_models_at(hourly_obj, "wind_direction_10m", start_idx);
+
+    let temp_f = obs_temp.unwrap_or_else(|| {
+        cur_hr
+            .map(|h| (h.temp_min_f + h.temp_max_f) as f64 / 2.0)
+            .unwrap_or(60.0)
+    });
+    let dew_f = obs
+        .and_then(|o| o.dewpoint_f)
+        .or_else(|| weighted_mean_indexed(&ens_dew, &w_now))
+        .unwrap_or(temp_f - 10.0);
+    let rh = obs
+        .and_then(|o| o.humidity_pct)
+        .unwrap_or_else(|| cur_hr.map(|h| h.humidity_max_pct).unwrap_or(60));
+    let wind_mph = obs
+        .and_then(|o| o.wind_mph)
+        .or_else(|| weighted_mean_indexed(&ens_wind, &w_now))
+        .unwrap_or(6.0);
+    let wind_dir = obs
+        .and_then(|o| o.wind_dir.clone())
+        .or_else(|| ens_wdir.first().map(|(_, d)| degrees_to_cardinal(*d)))
+        .unwrap_or_else(|| "S".into());
+
+    let current = CurrentConditions {
+        temp_f: (temp_f * 10.0).round() / 10.0,
+        feels_like_f: (compute_feels_like_f(temp_f, rh as f64, wind_mph) * 10.0).round() / 10.0,
+        humidity_pct: rh,
+        dewpoint_f: (dew_f * 10.0).round() / 10.0,
+        wind_mph: (wind_mph * 10.0).round() / 10.0,
+        wind_dir,
+        condition: obs
+            .and_then(|o| o.description.clone())
+            .unwrap_or_else(|| {
+                cur_hr
+                    .map(|h| h.condition.clone())
+                    .unwrap_or_else(|| "Partly Cloudy".into())
+            }),
+        uv_index: cur_hr.map(|h| h.uv_index).unwrap_or(0.0),
+        observation_station: loc.asos_station.clone(),
+        observed_at: obs
+            .and_then(|o| o.observed_at.clone())
+            .or_else(|| Some(Utc::now().to_rfc3339())),
+    };
+
+    let today = weekly.first().cloned().ok_or_else(|| anyhow!("No daily data"))?;
+    let storm_arrival = storm_hours.first().cloned();
+    let storm_end = storm_hours.last().cloned();
+
+    Ok(PointEnsembleResult {
+        current,
+        today,
+        hourly,
+        weekly,
+        model_weights: bias_entries,
+        peak_cape,
+        peak_gust_mph: peak_gust,
+        storm_arrival,
+        storm_end,
+        ensemble_member_count,
+    })
+}
+
+/// Fetches batch multi-model spatial precipitation & severe diagnostics for all 28 cities across
+/// Arkansas + 50-mile buffer in ONE fast API call.
+pub async fn fetch_domain_spatial_precip(
+    client: &Client,
+    cache: &CacheStore,
+    timeframe: &str,
+    precip_type: &str,
+) -> Result<(Vec<PrecipPoint>, f64, f64)> {
+    let locs = domain_locations();
+    let hours_window: usize = match timeframe {
+        "3d" => 72,
+        "7d" => 168,
+        _ => 24,
+    };
+
+    let raw_key = "om_spatial_precip:v2";
+    let val: Value = if let Some(cached) = cache.get_fresh::<Value>(raw_key) {
+        cached
+    } else {
+        let lats: String = locs
+            .iter()
+            .map(|l| format!("{:.3}", l.lat))
+            .collect::<Vec<_>>()
+            .join(",");
+        let lons: String = locs
+            .iter()
+            .map(|l| format!("{:.3}", l.lon))
+            .collect::<Vec<_>>()
+            .join(",");
+        let models_param = SPATIAL_PRECIP_MODELS.join(",");
+        let url = format!(
+            "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&models={}&hourly=temperature_2m,precipitation,rain,snowfall,precipitation_probability,weather_code&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
+            lats, lons, models_param
+        );
+        match client.get(&url).send().await {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(ok_resp) => {
+                    let v: Value = ok_resp.json().await?;
+                    cache.set(raw_key, &v, 7200); // 2-hour shared cache across 1d/3d/7d & all precip types
+                    v
+                }
+                Err(e) => {
+                    if let Some(stale) = cache.get_stale::<Value>(raw_key) {
+                        stale
+                    } else {
+                        return Err(e.into());
+                    }
+                }
+            },
+            Err(e) => {
+                if let Some(stale) = cache.get_stale::<Value>(raw_key) {
+                    stale
+                } else {
+                    return Err(e.into());
+                }
+            }
+        }
+    };
+
+    let entries = val
+        .as_array()
+        .ok_or_else(|| anyhow!("Expected batch array from Open-Meteo spatial query"))?;
+
+    let mut points = Vec::new();
+    let mut max_likely = 0.0_f64;
+    let mut max_worst = 0.0_f64;
+
+    for (loc, entry) in locs.iter().zip(entries.iter()) {
+        let Some(h) = entry.get("hourly") else {
+            continue;
+        };
+
+        let mut model_totals = Vec::new();
+        let mut max_pop = 0u8;
+        let mut rain_sum_m = 0.0;
+        let mut snow_sum_m = 0.0;
+        let mut ice_sum_m = 0.0;
+        let mut sleet_sum_m = 0.0;
+
+        for m in SPATIAL_PRECIP_MODELS {
+            let p_arr = read_f64_vec(h, &format!("precipitation_{}", m));
+            let r_arr = read_f64_vec(h, &format!("rain_{}", m));
+            let s_arr = read_f64_vec(h, &format!("snowfall_{}", m));
+            let t_arr = read_f64_vec(h, &format!("temperature_2m_{}", m));
+            let wc_arr = read_f64_vec(h, &format!("weather_code_{}", m));
+            let pop_arr = read_f64_vec(h, &format!("precipitation_probability_{}", m));
+
+            let len = p_arr.len().min(hours_window);
+            let mut tot_all = 0.0;
+            let mut tot_rain = 0.0;
+            let mut tot_snow = 0.0;
+            let mut tot_ice = 0.0;
+            let mut tot_sleet = 0.0;
+
+            for i in 0..len {
+                let p = p_arr.get(i).copied().unwrap_or(0.0).max(0.0);
+                let r = r_arr.get(i).copied().unwrap_or(0.0).max(0.0);
+                let s = s_arr.get(i).copied().unwrap_or(0.0).max(0.0);
+                let t = t_arr.get(i).copied().unwrap_or(50.0);
+                let wc = wc_arr.get(i).copied().unwrap_or(0.0) as i32;
+                let pop = pop_arr.get(i).copied().unwrap_or(0.0).round() as u8;
+                if pop > max_pop {
+                    max_pop = pop;
+                }
+
+                tot_all += p;
+                if wc == 56 || wc == 57 || wc == 66 || wc == 67 || (t <= 32.0 && r > 0.0) {
+                    tot_ice += p;
+                } else if t > 30.0 && t <= 34.0 && s > 0.0 && r > 0.0 {
+                    tot_sleet += p;
+                } else if s > 0.0 {
+                    tot_snow += s;
+                } else {
+                    tot_rain += r;
+                }
+            }
+
+            rain_sum_m += tot_rain;
+            snow_sum_m += tot_snow;
+            ice_sum_m += tot_ice;
+            sleet_sum_m += tot_sleet;
+
+            let selected = match precip_type {
+                "rain" => tot_rain,
+                "snow" => tot_snow,
+                "ice" => tot_ice,
+                "sleet" => tot_sleet,
+                _ => tot_all,
+            };
+            model_totals.push(selected);
+        }
+
+        let p50 = percentile(&model_totals, 0.5).unwrap_or(0.0);
+        let p90 = percentile(&model_totals, 0.9)
+            .unwrap_or(p50 * 1.4)
+            .max(p50);
+        let pmax = model_totals.iter().cloned().fold(p90, f64::max);
+
+        let (ml_min, ml_max, ml_label) = format_precip_range(p50);
+        // Worst case = upper-tail 90th-to-max ensemble envelope
+        let worst_center = (p90 * 0.7 + pmax * 0.3).max(p50 * 1.25);
+        let (wc_min, wc_max, wc_label) = format_precip_range(worst_center);
+
+        if ml_max > max_likely {
+            max_likely = ml_max;
+        }
+        if wc_max > max_worst {
+            max_worst = wc_max;
+        }
+
+        let dominant_type = if pmax < 0.02 {
+            "Dry".into()
+        } else if ice_sum_m >= rain_sum_m * 0.3 && ice_sum_m > 0.05 {
+            "Freezing Rain".into()
+        } else if sleet_sum_m > 0.05 {
+            "Sleet".into()
+        } else if snow_sum_m > rain_sum_m && snow_sum_m > 0.1 {
+            "Snow".into()
+        } else if snow_sum_m > 0.1 && rain_sum_m > 0.1 {
+            "Mixed".into()
+        } else {
+            "Rain".into()
+        };
+
+        points.push(PrecipPoint {
+            id: loc.id.clone(),
+            name: loc.name.clone(),
+            state: loc.state.clone(),
+            lat: loc.lat,
+            lon: loc.lon,
+            in_arkansas: loc.in_arkansas,
+            most_likely_min_in: ml_min,
+            most_likely_max_in: ml_max,
+            most_likely_label: ml_label,
+            worst_case_min_in: wc_min,
+            worst_case_max_in: wc_max,
+            worst_case_label: wc_label,
+            dominant_type,
+            prob_pct: if max_pop > 0 {
+                max_pop
+            } else if p90 >= 0.05 {
+                60
+            } else if p90 >= 0.01 {
+                25
+            } else {
+                5
+            },
+        });
+    }
+
+    Ok((points, max_likely, max_worst))
+}
+
+/// Computes Heeler Weather Network's independent 0%-90% (5% step) Severe Weather Probabilities,
+/// 0-3 Intensity scale, and town arrival/end times across all 28 AR + 50-mile domain cities.
+pub async fn fetch_domain_spatial_severe(
+    client: &Client,
+    cache: &CacheStore,
+    spc: &SpcBundle,
+) -> Result<Vec<SeverePoint>> {
+    let locs = domain_locations();
+    let raw_key = "om_spatial_severe:v2";
+    let val: Value = if let Some(cached) = cache.get_fresh::<Value>(raw_key) {
+        cached
+    } else {
+        let lats: String = locs
+            .iter()
+            .map(|l| format!("{:.3}", l.lat))
+            .collect::<Vec<_>>()
+            .join(",");
+        let lons: String = locs
+            .iter()
+            .map(|l| format!("{:.3}", l.lon))
+            .collect::<Vec<_>>()
+            .join(",");
+        let url = format!(
+            "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&models=gfs_seamless,ecmwf_ifs025,icon_seamless&hourly=cape,wind_gusts_10m,precipitation,weather_code,freezing_level_height&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=2",
+            lats, lons
+        );
+        match client.get(&url).send().await {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(ok_resp) => {
+                    let v: Value = ok_resp.json().await?;
+                    cache.set(raw_key, &v, 7200); // 2-hour shared spatial severe cache
+                    v
+                }
+                Err(e) => {
+                    if let Some(stale) = cache.get_stale::<Value>(raw_key) {
+                        stale
+                    } else {
+                        return Err(e.into());
+                    }
+                }
+            },
+            Err(e) => {
+                if let Some(stale) = cache.get_stale::<Value>(raw_key) {
+                    stale
+                } else {
+                    return Err(e.into());
+                }
+            }
+        }
+    };
+
+    let entries = val
+        .as_array()
+        .ok_or_else(|| anyhow!("Expected batch array from severe spatial query"))?;
+
+    let mut out = Vec::new();
+    for (loc, entry) in locs.iter().zip(entries.iter()) {
+        let spc_pt = evaluate_point(spc, loc.lat, loc.lon);
+
+        let mut peak_cape = 0.0_f64;
+        let mut peak_gust = 0.0_f64;
+        let mut peak_precip = 0.0_f64;
+        let mut min_frz_ft = 15000.0_f64;
+        let mut storm_times: Vec<String> = Vec::new();
+
+        if let Some(h) = entry.get("hourly") {
+            let times: Vec<String> = h
+                .get("time")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let n = times.len().min(36);
+            for i in 0..n {
+                let mut hr_cape = 0.0_f64;
+                let mut hr_gust = 0.0_f64;
+                let mut hr_prec = 0.0_f64;
+                let mut hr_tstm = false;
+
+                for m in ["gfs_seamless", "ecmwf_ifs025", "icon_seamless"] {
+                    let c = read_series_at(h, &format!("cape_{}", m), i).unwrap_or(0.0);
+                    let g = read_series_at(h, &format!("wind_gusts_10m_{}", m), i).unwrap_or(0.0);
+                    let p = read_series_at(h, &format!("precipitation_{}", m), i).unwrap_or(0.0);
+                    let wc = read_series_at(h, &format!("weather_code_{}", m), i).unwrap_or(0.0) as i32;
+                    let fl = read_series_at(h, &format!("freezing_level_height_{}", m), i)
+                        .unwrap_or(4000.0)
+                        * 3.28084;
+
+                    hr_cape = hr_cape.max(c);
+                    hr_gust = hr_gust.max(g);
+                    hr_prec = hr_prec.max(p);
+                    if fl > 2000.0 && fl < min_frz_ft {
+                        min_frz_ft = fl;
+                    }
+                    if wc >= 95 {
+                        hr_tstm = true;
+                    }
+                }
+
+                peak_cape = peak_cape.max(hr_cape);
+                peak_gust = peak_gust.max(hr_gust);
+                peak_precip = peak_precip.max(hr_prec);
+
+                if hr_tstm || (hr_cape >= 600.0 && hr_prec >= 0.08) || hr_gust >= 45.0 {
+                    storm_times.push(format_hour_label(&times[i]));
+                }
+            }
+        }
+
+        let (torn_p, torn_i, wind_p, wind_i, hail_p, hail_i) = calibrate_severe_scores(
+            &spc_pt,
+            peak_cape,
+            peak_gust,
+            peak_precip,
+            min_frz_ft,
+        );
+
+        out.push(SeverePoint {
+            id: loc.id.clone(),
+            name: loc.name.clone(),
+            state: loc.state.clone(),
+            lat: loc.lat,
+            lon: loc.lon,
+            in_arkansas: loc.in_arkansas,
+            tornado_prob_pct: torn_p,
+            tornado_intensity: torn_i,
+            wind_prob_pct: wind_p,
+            wind_intensity: wind_i,
+            hail_prob_pct: hail_p,
+            hail_intensity: hail_i,
+            spc_category: spc_pt.category,
+            arrival_time: storm_times.first().cloned(),
+            end_time: storm_times.last().cloned(),
+            peak_cape_jkg: peak_cape.round() as i32,
+            peak_gust_mph: peak_gust.round() as i32,
+        });
+    }
+
+    Ok(out)
+}
+
+/// Calibrates independent Heeler severe probabilities onto 0%-90% (5% increments) and 0-3 intensity
+/// by combining multi-model CAPE/gust/convective-rate/freezing-level diagnostics with SPC outlooks.
+pub fn calibrate_severe_scores(
+    spc: &crate::services::spc::SpcPointRisk,
+    peak_cape: f64,
+    peak_gust: f64,
+    peak_precip: f64,
+    min_frz_ft: f64,
+) -> (u8, u8, u8, u8, u8, u8) {
+    // Independent NWP convective signal
+    let conv_active = peak_cape >= 350.0 && peak_precip >= 0.04;
+
+    // Tornado probability (0..=90, 5% step)
+    let mut torn_raw = spc.torn_prob as f64;
+    if conv_active && peak_cape >= 1500.0 && peak_gust >= 40.0 {
+        torn_raw = torn_raw.max(10.0);
+    } else if conv_active && peak_cape >= 900.0 && peak_gust >= 35.0 {
+        torn_raw = torn_raw.max(5.0);
+    }
+    if spc.torn_sig {
+        torn_raw = (torn_raw * 1.25).min(90.0);
+    }
+    let torn_p = quantize_5pct(torn_raw);
+    let torn_i = intensity_scale(torn_p, spc.torn_sig, 5, 15, 30);
+
+    // Damaging wind probability (0..=90, 5% step)
+    let mut wind_raw = spc.wind_prob as f64;
+    if peak_gust >= 58.0 {
+        wind_raw = wind_raw.max(45.0);
+    } else if peak_gust >= 48.0 && conv_active {
+        wind_raw = wind_raw.max(25.0);
+    } else if peak_gust >= 40.0 && conv_active {
+        wind_raw = wind_raw.max(10.0);
+    } else if conv_active && peak_cape >= 1000.0 {
+        wind_raw = wind_raw.max(5.0);
+    }
+    if spc.wind_sig {
+        wind_raw = (wind_raw * 1.2).min(90.0);
+    }
+    let wind_p = quantize_5pct(wind_raw);
+    let wind_i = intensity_scale(wind_p, spc.wind_sig, 5, 25, 45);
+
+    // Hail probability (0..=90, 5% step)
+    let mut hail_raw = spc.hail_prob as f64;
+    let favorable_hail_frz = min_frz_ft <= 12500.0;
+    if conv_active && peak_cape >= 2000.0 && favorable_hail_frz {
+        hail_raw = hail_raw.max(30.0);
+    } else if conv_active && peak_cape >= 1200.0 && favorable_hail_frz {
+        hail_raw = hail_raw.max(15.0);
+    } else if conv_active && peak_cape >= 650.0 {
+        hail_raw = hail_raw.max(5.0);
+    }
+    if spc.hail_sig {
+        hail_raw = (hail_raw * 1.2).min(90.0);
+    }
+    let hail_p = quantize_5pct(hail_raw);
+    let hail_i = intensity_scale(hail_p, spc.hail_sig, 5, 20, 40);
+
+    (torn_p, torn_i, wind_p, wind_i, hail_p, hail_i)
+}
+
+pub fn build_severe_summary(
+    spc: &SpcBundle,
+    loc: &LocationSpec,
+    peak_cape: i32,
+    peak_gust: i32,
+    arrival: Option<String>,
+    end: Option<String>,
+) -> SevereSummaryCard {
+    let spc_pt = evaluate_point(spc, loc.lat, loc.lon);
+    let (tp, ti, wp, wi, hp, hi) =
+        calibrate_severe_scores(&spc_pt, peak_cape as f64, peak_gust as f64, 0.05, 11500.0);
+
+    let max_i = ti.max(wi).max(hi);
+    let headline = match max_i {
+        3 => "High-Impact Severe Weather Threat — Stay Alert".into(),
+        2 => "Significant Severe Thunderstorms Possible".into(),
+        1 => "Marginal / Isolated Severe Storm Potential".into(),
+        _ => "No Significant Severe Weather Expected".into(),
+    };
+
+    SevereSummaryCard {
+        tornado_prob_pct: tp,
+        tornado_intensity: ti,
+        wind_prob_pct: wp,
+        wind_intensity: wi,
+        hail_prob_pct: hp,
+        hail_intensity: hi,
+        headline,
+        arrival_window: arrival,
+        end_window: end,
+        spc_category: spc_pt.category,
+    }
+}
+
+/// Quantizes a probability strictly onto 0%..=90% in 5% increments.
+pub fn quantize_5pct(raw: f64) -> u8 {
+    if raw < 2.0 {
+        return 0;
+    }
+    let clamped = raw.clamp(0.0, 90.0);
+    let stepped = ((clamped / 5.0).round() * 5.0).clamp(5.0, 90.0);
+    stepped as u8
+}
+
+/// Maps probability + significant flag onto the 0-3 severity intensity scale.
+fn intensity_scale(prob: u8, sig: bool, t1: u8, t2: u8, t3: u8) -> u8 {
+    if prob == 0 {
+        0
+    } else if prob >= t3 || (sig && prob >= t2) {
+        3
+    } else if prob >= t2 || sig {
+        2
+    } else if prob >= t1 {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn format_precip_range(val_in: f64) -> (f64, f64, String) {
+    if val_in < 0.02 {
+        return (0.0, 0.0, "0.00\"".into());
+    }
+    if val_in < 0.10 {
+        return (0.01, 0.10, "< 0.10\"".into());
+    }
+    let lo = ((val_in * 0.80) * 20.0).floor() / 20.0;
+    let hi = ((val_in * 1.20) * 20.0).ceil() / 20.0;
+    let hi = hi.max(lo + 0.10);
+    let label = if hi >= 1.0 {
+        format!("{:.1}–{:.1}\"", lo, hi)
+    } else {
+        format!("{:.2}–{:.2}\"", lo, hi)
+    };
+    ((lo * 100.0).round() / 100.0, (hi * 100.0).round() / 100.0, label)
+}
+
+fn read_series_at(obj: &Value, key: &str, idx: usize) -> Option<f64> {
+    obj.get(key)?.as_array()?.get(idx)?.as_f64()
+}
+
+fn read_f64_vec(obj: &Value, key: &str) -> Vec<f64> {
+    obj.get(key)
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect())
+        .unwrap_or_default()
+}
+
+fn read_str_at(obj: &Value, key: &str, idx: usize) -> Option<String> {
+    obj.get(key)?
+        .as_array()?
+        .get(idx)?
+        .as_str()
+        .map(|s| s.to_string())
+}
+
+fn collect_indexed_models_at(obj: &Value, base: &str, idx: usize) -> Vec<(usize, f64)> {
+    let mut vals = Vec::new();
+    for (mi, m) in ENSEMBLE_MODELS.iter().enumerate() {
+        if let Some(v) = read_series_at(obj, &format!("{}_{}", base, m), idx) {
+            vals.push((mi, v));
+        }
+    }
+    if vals.is_empty() {
+        if let Some(v) = read_series_at(obj, base, idx) {
+            vals.push((0, v));
+        }
+    }
+    vals
+}
+
+fn weighted_mean_indexed(vals: &[(usize, f64)], weights: &[f64]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    let mut sum = 0.0;
+    let mut wsum = 0.0;
+    for &(mi, v) in vals {
+        let w = weights.get(mi).copied().unwrap_or(1.0);
+        sum += v * w;
+        wsum += w;
+    }
+    if wsum > 0.0 {
+        Some(sum / wsum)
+    } else {
+        None
+    }
+}
+
+fn weighted_range_indexed(
+    vals: &[(usize, f64)],
+    weights: &[f64],
+    min_half_spread: f64,
+) -> (f64, f64) {
+    if vals.is_empty() {
+        return (55.0, 58.0);
+    }
+    let mean = weighted_mean_indexed(vals, weights).unwrap_or(vals[0].1);
+    let lo = vals.iter().map(|(_, v)| *v).fold(f64::INFINITY, f64::min);
+    let hi = vals.iter().map(|(_, v)| *v).fold(f64::NEG_INFINITY, f64::max);
+    let r_lo = lo.min(mean - min_half_spread);
+    let r_hi = hi.max(mean + min_half_spread);
+    (r_lo, r_hi)
+}
+
+pub fn percentile(vals: &[f64], p: f64) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    let mut s = vals.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = ((s.len() - 1) as f64 * p).clamp(0.0, (s.len() - 1) as f64);
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    if lo == hi {
+        Some(s[lo])
+    } else {
+        let frac = idx - lo as f64;
+        Some(s[lo] * (1.0 - frac) + s[hi] * frac)
+    }
+}
+
+fn dominant_wcode(codes: &[f64]) -> i32 {
+    codes
+        .iter()
+        .map(|v| *v as i32)
+        .max()
+        .unwrap_or(0)
+}
+
+fn classify_precip_type(wcode: i32, t_min: i32, _t_max: i32, snow_in: f64, p90: f64) -> String {
+    if p90 < 0.01 && wcode < 51 {
+        return "None".into();
+    }
+    match wcode {
+        56 | 57 | 66 | 67 => "Freezing Rain".into(),
+        71 | 73 | 75 | 77 | 85 | 86 => "Snow".into(),
+        95 | 96 | 99 => "Thunderstorms".into(),
+        _ if snow_in > 0.05 && t_min <= 33 => "Snow".into(),
+        _ if t_min <= 32 && p90 > 0.02 => "Freezing Rain".into(),
+        _ => "Rain".into(),
+    }
+}
+
+fn classify_precip_severity(
+    pop: u8,
+    med_in: f64,
+    p90_in: f64,
+    cape: i32,
+    gust: i32,
+    wcode: i32,
+) -> String {
+    if pop < 15 && p90_in < 0.01 {
+        "None".into()
+    } else if wcode >= 96 || (cape >= 1500 && gust >= 50) || p90_in >= 0.65 {
+        "Severe".into()
+    } else if p90_in >= 0.30 || med_in >= 0.20 || wcode >= 95 {
+        "Heavy".into()
+    } else if p90_in >= 0.10 || med_in >= 0.06 {
+        "Moderate".into()
+    } else {
+        "Light".into()
+    }
+}
+
+fn wmo_code_to_label_icon(code: i32, temp_f: i32, snow_in: f64) -> (String, String) {
+    match code {
+        0 => ("Clear / Sunny".into(), "clear".into()),
+        1 => ("Mostly Sunny".into(), "clear".into()),
+        2 => ("Partly Cloudy".into(), "partly-cloudy".into()),
+        3 => ("Overcast / Cloudy".into(), "cloudy".into()),
+        45 | 48 => ("Foggy".into(), "fog".into()),
+        51 | 53 | 55 => ("Light Drizzle".into(), "rain".into()),
+        56 | 57 | 66 | 67 => ("Freezing Rain".into(), "ice".into()),
+        61 | 80 => ("Light Rain".into(), "rain".into()),
+        63 | 81 => ("Rain Showers".into(), "rain".into()),
+        65 | 82 => ("Heavy Rain".into(), "rain".into()),
+        71 | 73 | 75 | 77 | 85 | 86 => ("Snow".into(), "snow".into()),
+        95 => ("Thunderstorms".into(), "storm".into()),
+        96 | 99 => ("Severe Thunderstorms".into(), "storm".into()),
+        _ if snow_in > 0.05 && temp_f <= 34 => ("Snow Showers".into(), "snow".into()),
+        _ => ("Partly Cloudy".into(), "partly-cloudy".into()),
+    }
+}
+
+fn compute_feels_like_f(temp_f: f64, rh: f64, wind_mph: f64) -> f64 {
+    if temp_f <= 50.0 && wind_mph >= 3.0 {
+        35.74 + 0.6215 * temp_f - 35.75 * wind_mph.powf(0.16)
+            + 0.4275 * temp_f * wind_mph.powf(0.16)
+    } else if temp_f >= 80.0 && rh >= 40.0 {
+        -42.379 + 2.04901523 * temp_f + 10.14333127 * rh
+            - 0.22475541 * temp_f * rh
+            - 0.00683783 * temp_f * temp_f
+            - 0.05481717 * rh * rh
+            + 0.00122874 * temp_f * temp_f * rh
+            + 0.00085282 * temp_f * rh * rh
+            - 0.00000199 * temp_f * temp_f * rh * rh
+    } else {
+        temp_f
+    }
+}
+
+fn format_hour_label(iso: &str) -> String {
+    NaiveDateTime::parse_from_str(iso, "%Y-%m-%dT%H:%M")
+        .map(|dt| dt.format("%-I %p").to_string())
+        .unwrap_or_else(|_| iso.to_string())
+}
+
+fn format_clock_time(iso: &str) -> String {
+    NaiveDateTime::parse_from_str(iso, "%Y-%m-%dT%H:%M")
+        .map(|dt| dt.format("%-I:%M %p").to_string())
+        .unwrap_or_else(|_| iso.to_string())
+}
+
+fn format_day_label(date_str: &str, idx: usize) -> String {
+    if idx == 0 {
+        return "Today".into();
+    }
+    if idx == 1 {
+        return "Tomorrow".into();
+    }
+    NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+        .map(|d| d.format("%a %b %-d").to_string())
+        .unwrap_or_else(|_| date_str.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantize_strictly_steps_by_5_up_to_90() {
+        assert_eq!(quantize_5pct(0.0), 0);
+        assert_eq!(quantize_5pct(1.9), 0);
+        assert_eq!(quantize_5pct(2.0), 5);
+        assert_eq!(quantize_5pct(13.0), 15);
+        assert_eq!(quantize_5pct(47.6), 50);
+        assert_eq!(quantize_5pct(98.0), 90);
+    }
+
+    #[test]
+    fn precip_range_formats_cleanly() {
+        let (_, _, l0) = format_precip_range(0.0);
+        assert_eq!(l0, "0.00\"");
+        let (lo, hi, l1) = format_precip_range(1.25);
+        assert!(hi > lo);
+        assert!(l1.contains('–'));
+    }
+}

@@ -1,0 +1,402 @@
+/**
+ * Heeler Weather Network — Cloudflare Edge Caching & Redundant NWS Failover Worker
+ *
+ * 1. Primary Path: Proxies requests to your home Fedora 45 Rust + Local FOSS Ollama origin
+ *    (via Cloudflare Tunnel) with route-aware Cloudflare Edge Caching so viral severe-weather
+ *    traffic never overwhelms your home internet connection.
+ * 2. Automatic Edge Failover Path: If your home workstation loses power, internet, or Ollama
+ *    stalls, this Worker seamlessly fails over at Cloudflare's edge directly to official
+ *    NOAA/NWS (api.weather.gov) with full location resolution, hourly/7-day forecasts, and
+ *    storm-based GeoJSON warning polygons so Heeler Weather Network NEVER goes dark.
+ */
+
+export interface Env {
+  ORIGIN_API_URL: string;
+  ORIGIN_TIMEOUT_MS: string;
+  NWS_USER_AGENT: string;
+}
+
+const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+};
+
+const HUB_COORDS: Record<string, { name: string; county: string; lat: number; lon: number; wfo: string; asos: string }> = {
+  "beebe-ar": { name: "Beebe", county: "White", lat: 35.0726, lon: -91.8915, wfo: "LZK", asos: "KSRC" },
+  "little-rock-ar": { name: "Little Rock", county: "Pulaski", lat: 34.7465, lon: -92.2896, wfo: "LZK", asos: "KLIT" },
+  "fayetteville-ar": { name: "Fayetteville", county: "Washington", lat: 36.0626, lon: -94.1574, wfo: "TSA", asos: "KXNA" },
+  "fort-smith-ar": { name: "Fort Smith", county: "Sebastian", lat: 35.3859, lon: -94.3985, wfo: "TSA", asos: "KFSM" },
+  "jonesboro-ar": { name: "Jonesboro", county: "Craighead", lat: 35.8423, lon: -90.7043, wfo: "MEG", asos: "KJBR" },
+  "hot-springs-ar": { name: "Hot Springs", county: "Garland", lat: 34.5037, lon: -93.0552, wfo: "LZK", asos: "KHOT" },
+  "pine-bluff-ar": { name: "Pine Bluff", county: "Jefferson", lat: 34.2284, lon: -92.0032, wfo: "LZK", asos: "KPBF" },
+  "texarkana-ar": { name: "Texarkana", county: "Miller", lat: 33.4418, lon: -94.0377, wfo: "SHV", asos: "KTXK" },
+  "el-dorado-ar": { name: "El Dorado", county: "Union", lat: 33.2076, lon: -92.6663, wfo: "SHV", asos: "KELD" },
+  "harrison-ar": { name: "Harrison", county: "Boone", lat: 36.2298, lon: -93.1077, wfo: "LZK", asos: "KHRO" },
+  "conway-ar": { name: "Conway", county: "Faulkner", lat: 35.0887, lon: -92.4421, wfo: "LZK", asos: "KLIT" },
+  "bentonville-ar": { name: "Bentonville", county: "Benton", lat: 36.3729, lon: -94.2088, wfo: "TSA", asos: "KXNA" },
+  "russellville-ar": { name: "Russellville", county: "Pope", lat: 35.2784, lon: -93.1338, wfo: "LZK", asos: "KRUE" },
+  "searcy-ar": { name: "Searcy", county: "White", lat: 35.2506, lon: -91.7363, wfo: "LZK", asos: "KSRC" },
+};
+
+function edgeCacheTtl(pathname: string): number {
+  if (pathname.startsWith("/api/radar/image/") || pathname === "/api/domain-geojson") return 3600;
+  if (pathname === "/api/radar/scans") return 60;
+  if (pathname === "/api/alerts") return 90;
+  if (pathname === "/api/home") return 300;
+  if (pathname === "/api/precip" || pathname === "/api/severe") return 900;
+  if (pathname === "/api/drought" || pathname === "/api/wildfire") return 1800;
+  if (pathname === "/api/about" || pathname === "/api/verification") return 300;
+  return 0;
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const url = new URL(request.url);
+    const cache = (caches as unknown as { default: Cache }).default;
+    const ttl = request.method === "GET" ? edgeCacheTtl(url.pathname) : 0;
+    const cacheKey = new Request(url.toString(), { method: "GET" });
+
+    // 0. Check Cloudflare Edge Cache first (absorbs viral storm-day traffic!)
+    if (ttl > 0 && !url.searchParams.has("force_refresh")) {
+      const hit = await cache.match(cacheKey);
+      if (hit) {
+        const hdrs = new Headers(hit.headers);
+        hdrs.set("X-Heeler-Edge-Cache", "HIT");
+        return new Response(hit.body, { status: hit.status, headers: hdrs });
+      }
+    }
+
+    // 1. Try Primary Home Rust + Local FOSS AI Origin via Cloudflare Tunnel
+    const timeoutMs = Number(env.ORIGIN_TIMEOUT_MS || "8500");
+    try {
+      const originUrl = `${env.ORIGIN_API_URL.replace(/\/$/, "")}${url.pathname}${url.search}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const originResp = await fetch(originUrl, {
+        method: request.method,
+        headers: {
+          Accept: request.headers.get("Accept") || "*/*",
+        },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      if (originResp.ok) {
+        const headers = new Headers(originResp.headers);
+        Object.entries(CORS_HEADERS).forEach(([k, v]) => headers.set(k, v));
+        headers.set("X-Heeler-Origin", "home-rust-ai");
+        headers.set("X-Heeler-Edge-Cache", "MISS");
+        if (ttl > 0) {
+          headers.set("Cache-Control", `public, max-age=${ttl}, stale-while-revalidate=${ttl * 2}`);
+        }
+        const outResp = new Response(originResp.body, { status: originResp.status, headers });
+        if (ttl > 0) {
+          ctx.waitUntil(cache.put(cacheKey, outResp.clone()));
+        }
+        return outResp;
+      }
+    } catch {
+      // Origin unreachable or timed out — fall through to live Cloudflare Edge NWS Failover
+    }
+
+    // 2. Automatic Cloudflare Edge NWS Failover (works even during home power/internet outage)
+    if (url.pathname === "/api/home") {
+      return buildEdgeNwsHomeFailover(url, env);
+    }
+    if (url.pathname === "/api/alerts") {
+      return buildEdgeAlertsFailover(env);
+    }
+    if (url.pathname === "/api/health") {
+      return jsonResp({
+        status: "degraded_failover",
+        service: "heeler-cloudflare-edge-worker",
+        ollama_online: false,
+        failover_mode: "nws_failover",
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    return jsonResp(
+      {
+        meta: {
+          source_mode: "nws_failover",
+          ai_active: false,
+          fallback_reason: "Home Rust + AI origin offline; edge failover active for core NWS feeds.",
+          generated_at: new Date().toISOString(),
+          models_used: ["National Weather Service (Cloudflare Edge Failover)"],
+        },
+      },
+      503
+    );
+  },
+};
+
+function mapAlerts(features: any[]): any[] {
+  return (features || []).slice(0, 25).map((f: any) => {
+    const p = f.properties || {};
+    const ev = String(p.event || "Weather Alert");
+    const evLc = ev.toLowerCase();
+    const params = p.parameters || {};
+    return {
+      id: p.id || "",
+      event: ev,
+      severity: p.severity || "Unknown",
+      urgency: p.urgency || "Unknown",
+      certainty: p.certainty || "Unknown",
+      category: evLc.includes("warning")
+        ? "warning"
+        : evLc.includes("watch")
+        ? "watch"
+        : evLc.includes("advisory")
+        ? "advisory"
+        : "statement",
+      headline: p.headline || ev,
+      area_desc: p.areaDesc || "",
+      description: p.description || "",
+      instruction: p.instruction || null,
+      effective: p.effective || null,
+      expires: p.expires || null,
+      sender_name: p.senderName || "National Weather Service",
+      local_match: String(p.areaDesc || "").includes("AR") || String(p.senderName || "").includes("Little Rock"),
+      geometry: f.geometry && f.geometry.coordinates ? f.geometry : null,
+      tornado_detection: params.tornadoDetection?.[0] || null,
+      max_wind_gust: params.maxWindGust?.[0] || null,
+      max_hail_size: params.maxHailSize?.[0] ? `${params.maxHailSize[0]}"` : null,
+      storm_motion: null,
+    };
+  });
+}
+
+function condIcon(desc: string): string {
+  const lc = desc.toLowerCase();
+  if (lc.includes("thunder") || lc.includes("storm")) return "storm";
+  if (lc.includes("freezing") || lc.includes("sleet") || lc.includes("ice")) return "ice";
+  if (lc.includes("snow")) return "snow";
+  if (lc.includes("rain") || lc.includes("shower")) return "rain";
+  if (lc.includes("fog")) return "fog";
+  if (lc.includes("cloudy") || lc.includes("overcast")) return "cloudy";
+  if (lc.includes("partly")) return "partly-cloudy";
+  return "clear";
+}
+
+async function buildEdgeAlertsFailover(env: Env): Promise<Response> {
+  const ua = env.NWS_USER_AGENT || "HeelerWeatherNetwork-Edge/1.0";
+  const res = await fetch("https://api.weather.gov/alerts/active?area=AR,MO,TN,MS,LA,TX,OK", {
+    headers: { "User-Agent": ua, Accept: "application/geo+json" },
+  });
+  const data: any = res.ok ? await res.json() : { features: [] };
+  const alerts = mapAlerts(data.features || []);
+  return jsonResp({
+    alerts,
+    polygon_count: alerts.filter((a) => Boolean(a.geometry)).length,
+    fetched_at: new Date().toISOString(),
+  });
+}
+
+async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
+  const locId = url.searchParams.get("location") || "beebe-ar";
+  const hub = HUB_COORDS[locId] || HUB_COORDS["beebe-ar"];
+  const latParam = Number(url.searchParams.get("lat"));
+  const lonParam = Number(url.searchParams.get("lon"));
+  const hasCoords = Number.isFinite(latParam) && Number.isFinite(lonParam) && latParam !== 0 && lonParam !== 0;
+  const lat = hasCoords ? latParam : hub.lat;
+  const lon = hasCoords ? lonParam : hub.lon;
+  const ua = env.NWS_USER_AGENT || "HeelerWeatherNetwork-Edge/1.0";
+
+  const [alertsRes, ptRes] = await Promise.all([
+    fetch("https://api.weather.gov/alerts/active?area=AR,MO,TN,MS,LA,TX,OK", {
+      headers: { "User-Agent": ua, Accept: "application/geo+json" },
+    }),
+    fetch(`https://api.weather.gov/points/${lat.toFixed(4)},${lon.toFixed(4)}`, {
+      headers: { "User-Agent": ua, Accept: "application/geo+json" },
+    }),
+  ]);
+
+  const alertsData: any = alertsRes.ok ? await alertsRes.json() : { features: [] };
+  const ptData: any = ptRes.ok ? await ptRes.json() : {};
+  const fcUrl = ptData?.properties?.forecast;
+  const hrUrl = ptData?.properties?.forecastHourly;
+
+  const [fcData, hrData]: [any, any] = await Promise.all([
+    fcUrl ? fetch(fcUrl, { headers: { "User-Agent": ua } }).then((r) => (r.ok ? r.json() : {})) : Promise.resolve({}),
+    hrUrl ? fetch(hrUrl, { headers: { "User-Agent": ua } }).then((r) => (r.ok ? r.json() : {})) : Promise.resolve({}),
+  ]);
+
+  const periods: any[] = fcData?.properties?.periods || [];
+  const hrPeriods: any[] = hrData?.properties?.periods || [];
+  const first = periods[0] || {};
+  const firstHr = hrPeriods[0] || first;
+
+  const cityName = ptData?.properties?.relativeLocation?.properties?.city || hub.name;
+  const stateCode = ptData?.properties?.relativeLocation?.properties?.state || "AR";
+  const wfo = ptData?.properties?.gridId || hub.wfo;
+
+  const hourly = hrPeriods.slice(0, 24).map((hp: any) => {
+    const t = Number(hp.temperature ?? 60);
+    const pop = Number(hp.probabilityOfPrecipitation?.value ?? 0);
+    const rh = Number(hp.relativeHumidity?.value ?? 60);
+    const shortFc = String(hp.shortForecast || "Fair");
+    const windMph = parseInt(String(hp.windSpeed || "5"), 10) || 5;
+    return {
+      time_iso: hp.startTime || new Date().toISOString(),
+      hour_label: hp.startTime ? new Date(hp.startTime).toLocaleTimeString("en-US", { hour: "numeric", timeZone: "America/Chicago" }) : "Now",
+      temp_min_f: t - 1,
+      temp_max_f: t + 1,
+      precip_chance_pct: pop,
+      precip_severity: pop >= 60 ? "Moderate" : pop >= 25 ? "Light" : "None",
+      precip_type: shortFc.toLowerCase().includes("snow") ? "Snow" : pop >= 20 ? "Rain" : "None",
+      humidity_min_pct: Math.max(0, rh - 4),
+      humidity_max_pct: Math.min(100, rh + 4),
+      condition: shortFc,
+      icon: condIcon(shortFc),
+      uv_index: 0,
+      wind_mph: windMph,
+      is_sunrise_hour: false,
+      is_sunset_hour: false,
+    };
+  });
+
+  const weekly: any[] = [];
+  for (let i = 0; i < periods.length && weekly.length < 7; ) {
+    const p1 = periods[i];
+    const t1 = Number(p1.temperature ?? 60);
+    const pop1 = Number(p1.probabilityOfPrecipitation?.value ?? 0);
+    const isDay = Boolean(p1.isDaytime);
+    let hi = t1;
+    let lo = t1 - 12;
+    let pop = pop1;
+    if (isDay && i + 1 < periods.length) {
+      const p2 = periods[i + 1];
+      const t2 = Number(p2.temperature ?? t1 - 15);
+      hi = Math.max(t1, t2);
+      lo = Math.min(t1, t2);
+      pop = Math.max(pop1, Number(p2.probabilityOfPrecipitation?.value ?? 0));
+      i += 2;
+    } else {
+      hi = t1 + 10;
+      lo = t1;
+      i += 1;
+    }
+    const shortFc = String(p1.shortForecast || "Fair");
+    weekly.push({
+      date: String(p1.startTime || "").slice(0, 10) || new Date().toISOString().slice(0, 10),
+      day_label: String(p1.name || "Today"),
+      high_min_f: hi - 1,
+      high_max_f: hi + 1,
+      low_min_f: lo - 1,
+      low_max_f: lo + 1,
+      condition: shortFc,
+      icon: condIcon(shortFc),
+      precip_chance_pct: pop,
+      precip_type: shortFc.toLowerCase().includes("snow") ? "Snow" : pop >= 20 ? "Rain" : "None",
+      humidity_min_pct: 45,
+      humidity_max_pct: 80,
+      uv_index_max: null,
+      sunrise: null,
+      sunset: null,
+      special_events: [],
+      confidence_pct: 75,
+    });
+  }
+
+  const today = weekly[0] || {
+    date: new Date().toISOString().slice(0, 10),
+    day_label: "Today",
+    high_min_f: 60,
+    high_max_f: 62,
+    low_min_f: 42,
+    low_max_f: 44,
+    condition: String(first.shortForecast || "Fair"),
+    icon: condIcon(String(first.shortForecast || "Fair")),
+    precip_chance_pct: Number(first.probabilityOfPrecipitation?.value ?? 10),
+    precip_type: "None",
+    humidity_min_pct: 45,
+    humidity_max_pct: 80,
+    uv_index_max: null,
+    sunrise: null,
+    sunset: null,
+    special_events: [],
+    confidence_pct: 75,
+  };
+
+  const nowTemp = Number(firstHr.temperature ?? today.high_max_f);
+  const nowWind = parseInt(String(firstHr.windSpeed || "5"), 10) || 5;
+  const nowRh = Number(firstHr.relativeHumidity?.value ?? 60);
+
+  return jsonResp({
+    location: {
+      id: hasCoords ? `pt-${lat.toFixed(2)}-${lon.toFixed(2)}` : locId,
+      name: cityName,
+      state: stateCode,
+      county: hub.county,
+      lat,
+      lon,
+      wfo,
+      asos_station: hub.asos,
+      in_arkansas: stateCode === "AR",
+      region: "Cloudflare Edge Failover",
+    },
+    meta: {
+      source_mode: "nws_failover",
+      ai_active: false,
+      ai_model: null,
+      fallback_reason: "Home workstation offline — Cloudflare Edge failed over directly to live NWS.",
+      generated_at: new Date().toISOString(),
+      models_used: ["National Weather Service (Cloudflare Edge Failover)"],
+    },
+    alerts: mapAlerts(alertsData.features || []),
+    current: {
+      temp_f: nowTemp,
+      feels_like_f: nowTemp,
+      humidity_pct: nowRh,
+      dewpoint_f: Math.round(nowTemp - (100 - nowRh) / 5),
+      wind_mph: nowWind,
+      wind_dir: String(firstHr.windDirection || "S"),
+      condition: String(firstHr.shortForecast || today.condition),
+      uv_index: 0,
+      observation_station: hub.asos,
+      observed_at: new Date().toISOString(),
+    },
+    today,
+    hourly,
+    weekly,
+    severe_summary: {
+      tornado_prob_pct: 0,
+      tornado_intensity: 0,
+      wind_prob_pct: 0,
+      wind_intensity: 0,
+      hail_prob_pct: 0,
+      hail_intensity: 0,
+      arrival_window: null,
+      end_window: null,
+      spc_category: "NONE",
+      headline: "Cloudflare Edge NWS Failover — monitor official NWS warnings above.",
+    },
+    ai_briefing: {
+      headline: `${cityName}, ${stateCode} — Official NWS Edge Failover`,
+      summary: String(first.detailedForecast || "Live NWS guidance active while Heeler AI workstation reconnects."),
+      model_reasoning: "Direct Cloudflare Edge Worker failover to official api.weather.gov.",
+      special_events: [],
+      confidence_note: "Official National Weather Service point guidance active.",
+    },
+    model_weights: [],
+    on_this_day: null,
+  });
+}
+
+function jsonResp(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "public, max-age=120",
+      "X-Heeler-Origin": "cloudflare-edge-nws-failover",
+      ...CORS_HEADERS,
+    },
+  });
+}

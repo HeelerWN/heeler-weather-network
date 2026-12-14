@@ -1,0 +1,723 @@
+import { useMemo, useState } from 'react';
+import {
+  AlertOctagon,
+  ArrowRight,
+  ChevronDown,
+  ChevronUp,
+  Cloud,
+  CloudFog,
+  CloudLightning,
+  CloudRain,
+  CloudSnow,
+  Droplets,
+  History,
+  ShieldAlert,
+  Sun,
+  Sunrise,
+  Sunset,
+  Wind,
+} from 'lucide-react';
+import { LiveRadarPanel } from '../components/LiveRadarPanel';
+import type { AirQualityResponse, DomainGeoJson, HomeResponse, ViewMode } from '../types';
+
+interface Props {
+  data: HomeResponse;
+  aqi?: AirQualityResponse | null;
+  dark: boolean;
+  viewMode: ViewMode;
+  domainGeo: DomainGeoJson | null;
+  onSelectPoint: (lat: number, lon: number) => void;
+  onOpenSevereTab: () => void;
+}
+
+export function WeatherGlyph({ icon, className = 'w-5 h-5' }: { icon: string; className?: string }) {
+  switch (icon) {
+    case 'clear':
+      return <Sun className={`${className} text-[#e5a852]`} />;
+    case 'partly-cloudy':
+      return <Cloud className={`${className} text-[#82b8d9]`} />;
+    case 'cloudy':
+      return <Cloud className={`${className} text-stone-400`} />;
+    case 'fog':
+      return <CloudFog className={`${className} text-stone-300`} />;
+    case 'rain':
+      return <CloudRain className={`${className} text-[#5b9ac0]`} />;
+    case 'snow':
+    case 'ice':
+      return <CloudSnow className={`${className} text-[#9ec5e6]`} />;
+    case 'storm':
+      return <CloudLightning className={`${className} text-[#e5a852]`} />;
+    default:
+      return <Cloud className={`${className} text-[#82b8d9]`} />;
+  }
+}
+
+const STATE_NAMES: Record<string, string> = {
+  AR: 'Arkansas',
+  MO: 'Missouri',
+  TN: 'Tennessee',
+  MS: 'Mississippi',
+  LA: 'Louisiana',
+  TX: 'Texas',
+  OK: 'Oklahoma',
+};
+
+function atmosphericWash(icon: string, dark: boolean): string {
+  if (dark) {
+    switch (icon) {
+      case 'clear':
+        return 'linear-gradient(135deg, rgba(229,164,76,0.12) 0%, rgba(28,30,34,0.0) 55%)';
+      case 'rain':
+      case 'storm':
+        return 'linear-gradient(135deg, rgba(91,154,192,0.14) 0%, rgba(28,30,34,0.0) 58%)';
+      case 'snow':
+      case 'ice':
+        return 'linear-gradient(135deg, rgba(165,190,218,0.13) 0%, rgba(28,30,34,0.0) 58%)';
+      default:
+        return 'linear-gradient(135deg, rgba(148,163,184,0.10) 0%, rgba(28,30,34,0.0) 55%)';
+    }
+  }
+  switch (icon) {
+    case 'clear':
+      return 'linear-gradient(135deg, rgba(229,164,76,0.16) 0%, rgba(255,255,255,0.0) 58%)';
+    case 'rain':
+    case 'storm':
+      return 'linear-gradient(135deg, rgba(91,154,192,0.15) 0%, rgba(255,255,255,0.0) 58%)';
+    case 'snow':
+    case 'ice':
+      return 'linear-gradient(135deg, rgba(148,175,205,0.16) 0%, rgba(255,255,255,0.0) 58%)';
+    default:
+      return 'linear-gradient(135deg, rgba(186,178,164,0.16) 0%, rgba(255,255,255,0.0) 55%)';
+  }
+}
+
+function intensityLabel(level: number): { text: string; cls: string } {
+  switch (level) {
+    case 3:
+      return {
+        text: 'Extreme (3/3)',
+        cls: 'bg-[#b84339]/15 text-[#e07a70] border-[#b84339]/35',
+      };
+    case 2:
+      return {
+        text: 'Significant (2/3)',
+        cls: 'bg-[#c97e35]/15 text-[#e5a852] border-[#c97e35]/35',
+      };
+    case 1:
+      return {
+        text: 'Marginal (1/3)',
+        cls: 'bg-[#4f8eb5]/15 text-[#82b8d9] border-[#4f8eb5]/35',
+      };
+    default:
+      return {
+        text: 'Quiet (0/3)',
+        cls: 'bg-stone-500/10 text-stone-500 dark:text-stone-400 border-stone-500/20',
+      };
+  }
+}
+
+export function HomePage({
+  data,
+  aqi,
+  dark,
+  viewMode,
+  domainGeo,
+  onSelectPoint,
+  onOpenSevereTab,
+}: Props) {
+  const {
+    location,
+    meta,
+    current,
+    today,
+    hourly,
+    weekly,
+    severe_summary,
+    ai_briefing,
+    model_weights,
+    on_this_day,
+  } = data;
+
+  const [showModelBlend, setShowModelBlend] = useState(false);
+  const [showMoreHistory, setShowMoreHistory] = useState(false);
+
+  const isFailover = meta.source_mode === 'nws_failover';
+  const isPhone = viewMode === 'phone';
+  const isDesktop = viewMode === 'desktop';
+  const stateFull = STATE_NAMES[location.state] ?? location.state;
+
+  const weekEnvelope = useMemo(() => {
+    if (!weekly.length) return { min: 30, max: 80, span: 50 };
+    const min = Math.min(...weekly.map((d) => d.low_min_f));
+    const max = Math.max(...weekly.map((d) => d.high_max_f));
+    return { min, max, span: Math.max(10, max - min) };
+  }, [weekly]);
+
+  return (
+    <div className={isPhone ? 'space-y-5' : 'space-y-7'}>
+      {isFailover && (
+        <div className="rounded-xl border border-[#c97e35]/40 bg-[#c97e35]/10 px-4 py-3 flex items-start gap-3 text-sm text-[#7a4b19] dark:text-[#f0c78a]">
+          <AlertOctagon className="w-5 h-5 text-[#c97e35] shrink-0 mt-0.5" />
+          <div>
+            <p className="font-semibold">Showing Official National Weather Service Failover Forecast</p>
+            <p className="text-xs opacity-90 mt-0.5">
+              {meta.fallback_reason ||
+                'Our local weather desk engine is temporarily offline, so live National Weather Service guidance is shown automatically.'}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* 1. Warm Editorial Weather Hero Card */}
+      <section
+        style={{ backgroundImage: atmosphericWash(today.icon, dark) }}
+        className="rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] shadow-sm overflow-hidden"
+      >
+        <div
+          className={`${isPhone ? 'p-4' : 'p-6 sm:p-7'} grid ${
+            isDesktop ? 'grid-cols-1 lg:grid-cols-12 gap-8' : 'grid-cols-1 gap-6'
+          }`}
+        >
+          {/* Left: Location, Current Temp, High/Low Range & Natural Weather Facts */}
+          <div className={`${isDesktop ? 'lg:col-span-7' : ''} flex flex-col justify-between`}>
+            <div>
+              <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#6d665b] dark:text-[#98938a]">
+                {location.county} County · {location.region}
+              </p>
+              <h2
+                className={`font-editorial ${
+                  isPhone ? 'text-3xl' : 'text-4xl'
+                } font-semibold tracking-tight text-[#1f1d1a] dark:text-[#f5f2eb] mt-1`}
+              >
+                {location.name}, {stateFull}
+              </h2>
+
+              <div className="mt-5 flex flex-wrap items-center gap-x-6 gap-y-3">
+                <div className="flex items-center gap-3.5">
+                  <WeatherGlyph icon={today.icon} className={isPhone ? 'w-11 h-11' : 'w-12 h-12'} />
+                  <span
+                    className={`font-editorial ${
+                      isPhone ? 'text-6xl' : 'text-7xl'
+                    } font-medium leading-none tracking-tight text-[#1f1d1a] dark:text-[#f8f5ef]`}
+                  >
+                    {Math.round(current.temp_f)}°
+                  </span>
+                </div>
+
+                <div className="space-y-1">
+                  <p className="text-base sm:text-lg font-medium text-[#2c2925] dark:text-[#e6e2da]">
+                    {current.condition}
+                    <span className="text-[#787166] dark:text-[#9a958c] font-normal">
+                      {' '}
+                      · Feels like {Math.round(current.feels_like_f)}°
+                    </span>
+                  </p>
+                  <p className="text-sm text-[#5e584e] dark:text-[#b4afa5]">
+                    High{' '}
+                    <strong className="font-semibold text-[#b36b24] dark:text-[#e5a852]">
+                      {today.high_min_f}–{today.high_max_f}°
+                    </strong>
+                    <span className="mx-2 opacity-40">·</span>
+                    Low{' '}
+                    <strong className="font-semibold text-[#2c6e91] dark:text-[#82b8d9]">
+                      {today.low_min_f}–{today.low_max_f}°
+                    </strong>
+                  </p>
+                </div>
+              </div>
+
+              {(today.special_events.length > 0 || aqi) && (
+                <div className="mt-4 flex flex-wrap items-center gap-2">
+                  {aqi && (
+                    <span
+                      title={`${aqi.health_note}${aqi.pm2_5 != null ? ` · PM2.5: ${aqi.pm2_5} µg/m³` : ''}`}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-[#f3ece0] dark:bg-[#25282e] text-[#2c2925] dark:text-[#e6e2da] border border-[#e5d8c3] dark:border-[#393d46]"
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: aqi.color }}
+                      />
+                      AQI {aqi.us_aqi} · {aqi.category}
+                      {aqi.pm2_5 != null && (
+                        <span className="font-mono text-[10.5px] text-[#787166] dark:text-[#98938a]">
+                          (PM2.5 {aqi.pm2_5})
+                        </span>
+                      )}
+                    </span>
+                  )}
+                  {today.special_events.map((ev) => (
+                    <span
+                      key={ev}
+                      className="px-2.5 py-1 rounded-full text-xs font-medium bg-[#f3ece0] dark:bg-[#272a30] text-[#8a5520] dark:text-[#e2b472] border border-[#e5d8c3] dark:border-[#393d46]"
+                    >
+                      {ev}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div
+              className={`mt-6 pt-5 border-t border-[#e8e2d6] dark:border-[#2b2e35] grid ${
+                isPhone ? 'grid-cols-2 gap-4' : 'grid-cols-2 sm:grid-cols-4 gap-4'
+              }`}
+            >
+              <div>
+                <p className="text-[11px] uppercase tracking-wider text-[#787166] dark:text-[#8f8a82] font-medium">
+                  Precipitation
+                </p>
+                <p className="text-lg font-semibold text-[#2c6e91] dark:text-[#82b8d9] mt-0.5">
+                  {today.precip_chance_pct}%
+                </p>
+                <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
+                  {today.precip_type !== 'None' ? today.precip_type : 'Mostly Dry'}
+                </p>
+              </div>
+
+              <div>
+                <p className="text-[11px] uppercase tracking-wider text-[#787166] dark:text-[#8f8a82] font-medium">
+                  Wind
+                </p>
+                <p className="text-lg font-semibold text-[#1f1d1a] dark:text-[#f2efe8] mt-0.5">
+                  {Math.round(current.wind_mph)} mph {current.wind_dir}
+                </p>
+                <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
+                  Station {current.observation_station}
+                </p>
+              </div>
+
+              <div>
+                <p className="text-[11px] uppercase tracking-wider text-[#787166] dark:text-[#8f8a82] font-medium">
+                  Humidity
+                </p>
+                <p className="text-lg font-semibold text-[#1f1d1a] dark:text-[#f2efe8] mt-0.5">
+                  {today.humidity_min_pct}–{today.humidity_max_pct}%
+                </p>
+                <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
+                  Now {current.humidity_pct}% · Dew {Math.round(current.dewpoint_f)}°
+                </p>
+              </div>
+
+              <div>
+                <p className="text-[11px] uppercase tracking-wider text-[#787166] dark:text-[#8f8a82] font-medium">
+                  UV &amp; Daylight
+                </p>
+                <p className="text-lg font-semibold text-[#1f1d1a] dark:text-[#f2efe8] mt-0.5">
+                  UV {today.uv_index_max != null ? today.uv_index_max.toFixed(1) : 'N/A'}
+                </p>
+                <p className="text-xs text-[#6d665b] dark:text-[#98938a] flex items-center gap-2">
+                  {today.sunrise ? (
+                    <>
+                      <span className="inline-flex items-center gap-0.5">
+                        <Sunrise className="w-3 h-3 text-[#d4923f]" /> {today.sunrise}
+                      </span>
+                      {today.sunset && (
+                        <span className="inline-flex items-center gap-0.5">
+                          <Sunset className="w-3 h-3 text-[#c96e35]" /> {today.sunset}
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <span>Current UV {current.uv_index.toFixed(1)}</span>
+                  )}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Right: Forecast Desk Briefing */}
+          <div
+            className={`${
+              isDesktop
+                ? 'lg:col-span-5 lg:border-l lg:border-[#e8e2d6] lg:dark:border-[#2b2e35] lg:pl-7'
+                : 'pt-5 border-t border-[#e8e2d6] dark:border-[#2b2e35]'
+            } flex flex-col justify-between`}
+          >
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#2c6e91] dark:text-[#82b8d9]">
+                  {meta.ai_active ? 'Forecast Desk Briefing' : 'NWS Failover Briefing'}
+                </span>
+                <span className="text-[11px] text-[#787166] dark:text-[#8f8a82]">
+                  {ai_briefing.confidence_note.split(',')[0]}
+                </span>
+              </div>
+
+              <h3 className="font-editorial text-xl sm:text-2xl font-medium text-[#1f1d1a] dark:text-[#f5f2eb] leading-snug mt-2">
+                {ai_briefing.headline}
+              </h3>
+
+              <p className="text-[14.5px] leading-relaxed text-[#3d3933] dark:text-[#d5d0c7] mt-3">
+                {ai_briefing.summary}
+              </p>
+            </div>
+
+            {model_weights.length > 0 && (
+              <div className="mt-5 pt-4 border-t border-[#e8e2d6] dark:border-[#2b2e35]">
+                <button
+                  type="button"
+                  onClick={() => setShowModelBlend((v) => !v)}
+                  className="w-full flex items-center justify-between text-xs font-medium text-[#6d665b] dark:text-[#a6a096] hover:text-[#1f1d1a] dark:hover:text-[#f2efe8] transition cursor-pointer"
+                >
+                  <span>
+                    Model guidance &amp; live station calibration ({model_weights.length} models
+                    {meta.ai_model ? ` · ${meta.ai_model}` : ''})
+                  </span>
+                  {showModelBlend ? (
+                    <ChevronUp className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 shrink-0" />
+                  )}
+                </button>
+
+                {showModelBlend && (
+                  <div className="mt-3 space-y-3">
+                    <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5] border-l-2 border-[#5b9ac0]/50 pl-3">
+                      {ai_briefing.model_reasoning}
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      {model_weights.map((m) => (
+                        <div
+                          key={m.model}
+                          className="rounded-lg bg-[#f6f3ec] dark:bg-[#141517] border border-[#e5dfd4] dark:border-[#2b2e35] px-2.5 py-2 text-[11px]"
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold text-[#2c2925] dark:text-[#e6e2da]">
+                              {m.model}
+                            </span>
+                            <span className="font-mono text-[#2c6e91] dark:text-[#82b8d9]">
+                              {m.weight_pct}%
+                            </span>
+                          </div>
+                          {m.bias_f != null && (
+                            <p className="text-[10px] text-[#787166] dark:text-[#8f8a82] mt-0.5 font-mono">
+                              Live bias: {m.bias_f > 0 ? `+${m.bias_f}` : m.bias_f}°F
+                            </p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Almanac Strip: Compact "On This Day in Weather" */}
+        {on_this_day && (
+          <div className="px-6 py-3 bg-[#f6f3ec]/80 dark:bg-[#17191c] border-t border-[#e8e2d6] dark:border-[#2b2e35]">
+            <div className="flex items-start gap-2.5 text-xs text-[#5e584e] dark:text-[#b4afa5]">
+              <History className="w-3.5 h-3.5 text-[#8a6a43] dark:text-[#cfa56a] shrink-0 mt-0.5" />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-[#2c2925] dark:text-[#e6e2da]">
+                    On This Day in Weather · {on_this_day.date_label}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#e8e2d6] dark:bg-[#272a30] text-[#5e584e] dark:text-[#c7c2b8]">
+                    {on_this_day.scope}
+                  </span>
+                  {on_this_day.more_events.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowMoreHistory((v) => !v)}
+                      className="ml-auto text-[11px] font-medium text-[#2c6e91] dark:text-[#82b8d9] hover:underline cursor-pointer"
+                    >
+                      {showMoreHistory ? 'Hide extra' : `+${on_this_day.more_events.length} more`}
+                    </button>
+                  )}
+                </div>
+                <p className="mt-0.5 leading-snug">
+                  {on_this_day.year && (
+                    <strong className="font-semibold text-[#1f1d1a] dark:text-[#f2efe8] mr-1.5">
+                      {on_this_day.year} —
+                    </strong>
+                  )}
+                  {on_this_day.summary}
+                </p>
+                {showMoreHistory && on_this_day.more_events.length > 0 && (
+                  <ul className="mt-2 space-y-1 pl-3 border-l border-[#d8d1c4] dark:border-[#363a43] text-[11.5px] text-[#6d665b] dark:text-[#98938a]">
+                    {on_this_day.more_events.map((item, idx) => (
+                      <li key={idx}>
+                        {item.year && (
+                          <strong className="font-semibold text-[#3d3933] dark:text-[#d5d0c7] mr-1">
+                            {item.year}:
+                          </strong>
+                        )}
+                        {item.summary}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* 2. Hour-by-Hour Outlook */}
+      <section className="rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-5 shadow-sm">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 mb-4">
+          <div>
+            <h3 className="font-editorial text-xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb]">
+              Hour-by-Hour Outlook
+            </h3>
+            <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
+              Next 36 hours · Expected temperature ranges, rain chance, wind &amp; humidity
+            </p>
+          </div>
+          {(today.sunrise || today.sunset) && (
+            <div className="flex items-center gap-3 text-xs text-[#6d665b] dark:text-[#98938a]">
+              {today.sunrise && (
+                <span className="inline-flex items-center gap-1">
+                  <Sunrise className="w-3.5 h-3.5 text-[#d4923f]" /> {today.sunrise}
+                </span>
+              )}
+              {today.sunset && (
+                <span className="inline-flex items-center gap-1">
+                  <Sunset className="w-3.5 h-3.5 text-[#c96e35]" /> {today.sunset}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex gap-2.5 overflow-x-auto pb-2">
+          {hourly.map((h) => (
+            <div
+              key={h.time_iso}
+              className="min-w-[116px] shrink-0 rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] px-3 py-3 flex flex-col justify-between gap-2 text-center"
+            >
+              <span className="text-xs font-semibold text-[#5e584e] dark:text-[#c7c2b8]">
+                {h.hour_label}
+              </span>
+
+              <div className="flex flex-col items-center gap-1">
+                <WeatherGlyph icon={h.icon} className="w-5 h-5" />
+                {(h.is_sunrise_hour || h.is_sunset_hour) && (
+                  <span className="text-[10px] font-semibold text-[#b36b24] dark:text-[#e5a852]">
+                    {h.is_sunrise_hour ? 'Sunrise' : 'Sunset'}
+                  </span>
+                )}
+              </div>
+
+              <div>
+                <p className="text-base font-bold text-[#1f1d1a] dark:text-[#f5f2eb]">
+                  {h.temp_min_f}–{h.temp_max_f}°
+                </p>
+                <p
+                  className="text-[11px] text-[#6d665b] dark:text-[#98938a] truncate mt-0.5"
+                  title={h.condition}
+                >
+                  {h.condition}
+                </p>
+              </div>
+
+              <div className="pt-2 border-t border-[#ece6da] dark:border-[#25282e] space-y-1 text-[11px]">
+                <div className="flex items-center justify-center gap-1 text-[#2c6e91] dark:text-[#82b8d9] font-semibold">
+                  <Droplets className="w-3 h-3" />
+                  <span>{h.precip_chance_pct}%</span>
+                </div>
+                <div className="text-[10px] text-[#787166] dark:text-[#8f8a82] flex items-center justify-center gap-1.5">
+                  <span className="inline-flex items-center gap-0.5">
+                    <Wind className="w-2.5 h-2.5" /> {h.wind_mph}
+                  </span>
+                  <span>·</span>
+                  <span>RH {h.humidity_max_pct}%</span>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* 3. Live Single / Dual NEXRAD Radar + Click-Anywhere Map */}
+      <div id="live-radar-section">
+        <LiveRadarPanel
+          location={location}
+          alerts={data.alerts}
+          dark={dark}
+          viewMode={viewMode}
+          domainGeo={domainGeo}
+          onSelectPoint={onSelectPoint}
+        />
+      </div>
+
+      {/* 4. 7-Day Forecast (Visual Temp Bars) + Local Severe Watch */}
+      <div className={`grid ${isDesktop ? 'grid-cols-1 lg:grid-cols-12' : 'grid-cols-1'} gap-6`}>
+        <section
+          className={`${
+            isDesktop ? 'lg:col-span-8' : ''
+          } rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-5 shadow-sm`}
+        >
+          <div className="mb-4">
+            <h3 className="font-editorial text-xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb]">
+              7-Day Forecast
+            </h3>
+            <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
+              Expected daily high/low ranges, precipitation chances, and humidity across the coming week
+            </p>
+          </div>
+
+          <div className="divide-y divide-[#ece6da] dark:divide-[#262930]">
+            {weekly.map((d, idx) => {
+              const leftPct = Math.max(
+                0,
+                Math.min(100, ((d.low_min_f - weekEnvelope.min) / weekEnvelope.span) * 100)
+              );
+              const rightPct = Math.max(
+                leftPct + 8,
+                Math.min(100, ((d.high_max_f - weekEnvelope.min) / weekEnvelope.span) * 100)
+              );
+              const widthPct = Math.max(8, rightPct - leftPct);
+
+              return (
+                <div
+                  key={d.date}
+                  className="py-3 flex items-center justify-between gap-3 text-sm"
+                >
+                  <div className="w-24 sm:w-28 shrink-0">
+                    <p
+                      className={`font-semibold ${
+                        idx === 0
+                          ? 'text-[#2c6e91] dark:text-[#82b8d9]'
+                          : 'text-[#1f1d1a] dark:text-[#f2efe8]'
+                      }`}
+                    >
+                      {idx === 0 ? 'Today' : d.day_label}
+                    </p>
+                    <p className="text-[11px] text-[#787166] dark:text-[#8f8a82] truncate">
+                      {d.condition}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2 w-20 shrink-0">
+                    <WeatherGlyph icon={d.icon} className="w-5 h-5 shrink-0" />
+                    <span className="text-xs font-semibold text-[#2c6e91] dark:text-[#82b8d9]">
+                      {d.precip_chance_pct}%
+                    </span>
+                  </div>
+
+                  <div
+                    className={`flex-1 flex items-center ${
+                      isPhone ? 'justify-end gap-3' : 'gap-2.5'
+                    } min-w-0`}
+                  >
+                    <div className="flex items-baseline justify-end gap-1 shrink-0 w-[86px] sm:w-[92px]">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-[#2c6e91] dark:text-[#82b8d9]">
+                        Low
+                      </span>
+                      <span className="text-xs font-medium text-[#5e584e] dark:text-[#c7c2b8] tabular-nums">
+                        {d.low_min_f}–{d.low_max_f}°
+                      </span>
+                    </div>
+
+                    {!isPhone && (
+                      <div className="flex-1 h-2 rounded-full bg-[#ede8de] dark:bg-[#272a30] relative overflow-hidden">
+                        <div
+                          className="absolute top-0 bottom-0 rounded-full"
+                          style={{
+                            left: `${leftPct}%`,
+                            width: `${widthPct}%`,
+                            background: 'linear-gradient(90deg, #5b9ac0 0%, #e5a852 100%)',
+                          }}
+                        />
+                      </div>
+                    )}
+
+                    <div className="flex items-baseline gap-1 shrink-0 w-[86px] sm:w-[92px]">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-[#b36b24] dark:text-[#e5a852]">
+                        High
+                      </span>
+                      <span className="text-xs font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] tabular-nums">
+                        {d.high_min_f}–{d.high_max_f}°
+                      </span>
+                    </div>
+                  </div>
+
+                  {!isPhone && (
+                    <span className="hidden sm:inline text-[11px] text-[#787166] dark:text-[#8f8a82] w-20 text-right shrink-0">
+                      RH {d.humidity_min_pct}–{d.humidity_max_pct}%
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        <section
+          className={`${
+            isDesktop ? 'lg:col-span-4' : ''
+          } rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-5 shadow-sm flex flex-col justify-between`}
+        >
+          <div>
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 text-[#c97e35]" />
+              <h3 className="font-editorial text-xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb]">
+                Severe Outlook
+              </h3>
+            </div>
+            <p className="text-xs text-[#6d665b] dark:text-[#98938a] mt-1 leading-relaxed">
+              {severe_summary.headline}
+              {severe_summary.arrival_window
+                ? ` · Window: ${severe_summary.arrival_window} – ${severe_summary.end_window ?? 'TBD'}`
+                : ' · No severe storm window expected in the next 24 hours.'}
+            </p>
+
+            <div className="mt-4 space-y-2.5">
+              {[
+                {
+                  name: 'Tornado Risk',
+                  prob: severe_summary.tornado_prob_pct,
+                  intensity: severe_summary.tornado_intensity,
+                },
+                {
+                  name: 'Damaging Wind',
+                  prob: severe_summary.wind_prob_pct,
+                  intensity: severe_summary.wind_intensity,
+                },
+                {
+                  name: 'Large Hail',
+                  prob: severe_summary.hail_prob_pct,
+                  intensity: severe_summary.hail_intensity,
+                },
+              ].map((item) => {
+                const badge = intensityLabel(item.intensity);
+                return (
+                  <div
+                    key={item.name}
+                    className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] px-3.5 py-2.5 flex items-center justify-between"
+                  >
+                    <div>
+                      <p className="text-xs font-medium text-[#6d665b] dark:text-[#98938a]">
+                        {item.name}
+                      </p>
+                      <p className="text-xl font-bold text-[#1f1d1a] dark:text-[#f5f2eb]">
+                        {item.prob}%
+                      </p>
+                    </div>
+                    <span
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${badge.cls}`}
+                    >
+                      {badge.text}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onOpenSevereTab}
+            className="mt-5 w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold bg-[#2c6e91] hover:bg-[#367fa6] text-white transition cursor-pointer"
+          >
+            Open Full Severe Maps
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </section>
+      </div>
+    </div>
+  );
+}

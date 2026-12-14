@@ -1,0 +1,1418 @@
+import { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  BookOpen,
+  CloudRain,
+  Compass,
+  Droplets,
+  ExternalLink,
+  GraduationCap,
+  Layers,
+  Maximize2,
+  Radio,
+  Search,
+  ShieldAlert,
+  Thermometer,
+  X,
+} from 'lucide-react';
+
+interface ResourceLink {
+  title: string;
+  org: string;
+  url: string;
+  summary: string;
+  cost: string;
+}
+
+const EDUCATION_GROUPS: { heading: string; subtitle: string; items: ResourceLink[] }[] = [
+  {
+    heading: 'Free Online Meteorology Courses & Textbooks',
+    subtitle: 'Official U.S. federal research labs and university consortia — zero paywalls',
+    items: [
+      {
+        title: 'NOAA JetStream — Online School for Weather',
+        org: 'NOAA / National Weather Service',
+        url: 'https://www.noaa.gov/jetstream',
+        summary:
+          'Comprehensive, plain-English online textbook covering the atmosphere, clouds, fronts, thunderstorms, winter weather, and reading weather maps.',
+        cost: '100% Free',
+      },
+      {
+        title: 'NOAA JetStream — Doppler & Dual-Pol Radar Guide',
+        org: 'NOAA / National Weather Service',
+        url: 'https://www.noaa.gov/jetstream/doppler',
+        summary:
+          'Step-by-step official guide to how WSR-88D NEXRAD radar works, including reflectivity, velocity, tilts, beam height, and dual-polarization.',
+        cost: '100% Free',
+      },
+      {
+        title: 'NSSL Severe Weather 101',
+        org: 'NOAA National Severe Storms Laboratory',
+        url: 'https://www.nssl.noaa.gov/education/svrwx101/',
+        summary:
+          'Research-backed primers on thunderstorms, tornadoes, hail, damaging winds, lightning, flooding, and winter storms written for the public.',
+        cost: '100% Free',
+      },
+      {
+        title: 'UCAR COMET MetEd (Interactive Forecaster Training)',
+        org: 'UCAR / COMET Program',
+        url: 'https://www.meted.ucar.edu/',
+        summary:
+          'University-grade interactive lessons on radar interpretation, mesoscale meteorology, and forecasting used by operational NWS meteorologists.',
+        cost: 'Free (Free Account)',
+      },
+    ],
+  },
+  {
+    heading: 'Free Storm Spotter Training & Arkansas Offices',
+    subtitle: 'Official local training and severe weather scientific references',
+    items: [
+      {
+        title: 'NWS Little Rock — Free Arkansas SKYWARN Classes',
+        org: 'NWS Little Rock (KLZK)',
+        url: 'https://www.weather.gov/lzk/skywarn.htm',
+        summary:
+          'Official schedule and materials for free virtual and in-person storm spotter training hosted specifically for Arkansas residents.',
+        cost: '100% Free',
+      },
+      {
+        title: 'NWS National SKYWARN Storm Spotter Program',
+        org: 'National Weather Service',
+        url: 'https://www.weather.gov/SKYWARN',
+        summary:
+          'Official spotter field guides, cloud-feature identification, and reporting standards for volunteer storm spotters.',
+        cost: '100% Free',
+      },
+      {
+        title: 'SPC Convective Outlooks & Products Guide',
+        org: 'NOAA Storm Prediction Center',
+        url: 'https://www.spc.noaa.gov/misc/about.html',
+        summary:
+          'Official explanation of Day 1–8 severe weather outlooks, categorical risk levels (Marginal–High), and Mesoscale Discussions.',
+        cost: '100% Free',
+      },
+      {
+        title: 'SPC Online Tornado FAQ',
+        org: 'NOAA Storm Prediction Center',
+        url: 'https://www.spc.noaa.gov/faq/tornado/',
+        summary:
+          'Vetted scientific answers to common tornado, supercell, Enhanced Fujita (EF) scale, and tornado-safety questions.',
+        cost: '100% Free',
+      },
+    ],
+  },
+  {
+    heading: 'Forecasting Concepts & Preparedness References',
+    subtitle: 'Quick authoritative primers on everyday forecast terms and safety',
+    items: [
+      {
+        title: 'Why Dew Point Matters More Than Relative Humidity',
+        org: 'National Weather Service (La Crosse)',
+        url: 'https://www.weather.gov/arx/why_dewpoint_vs_humidity',
+        summary:
+          'Explains why dew point is the most reliable measure of mugginess and storm moisture compared to relative humidity.',
+        cost: '100% Free',
+      },
+      {
+        title: 'Understanding Probability of Precipitation (PoP)',
+        org: 'National Weather Service (Paducah)',
+        url: 'https://www.weather.gov/media/pah/WeatherEducation/pop.pdf',
+        summary:
+          'Official NWS one-page guide explaining the PoP = Confidence × Area formula with clear everyday examples.',
+        cost: '100% Free PDF',
+      },
+      {
+        title: 'What Is the U.S. Drought Monitor (D0–D4)?',
+        org: 'National Drought Mitigation Center (UNL)',
+        url: 'https://droughtmonitor.unl.edu/About/WhatistheUSDM.aspx',
+        summary:
+          'How D0 (Abnormally Dry) through D4 (Exceptional Drought) categories are determined each week from precipitation, soil moisture, and streamflow.',
+        cost: '100% Free',
+      },
+      {
+        title: 'NWS Weather Safety & Ready.gov Severe Weather',
+        org: 'National Weather Service / FEMA',
+        url: 'https://www.weather.gov/safety/',
+        summary:
+          'Official life-safety action checklists for tornadoes, flash floods, lightning, extreme heat, winter storms, and wildfire smoke.',
+        cost: '100% Free',
+      },
+    ],
+  },
+];
+
+const SPC_LEVELS = [
+  {
+    level: '1',
+    code: 'MRGL',
+    name: 'Marginal',
+    color: '#22c55e',
+    desc: 'Isolated severe storms possible; limited in duration, coverage, or intensity.',
+  },
+  {
+    level: '2',
+    code: 'SLGT',
+    name: 'Slight',
+    color: '#eab308',
+    desc: 'Scattered severe storms possible; short-lived or isolated intense cells.',
+  },
+  {
+    level: '3',
+    code: 'ENH',
+    name: 'Enhanced',
+    color: '#f97316',
+    desc: 'Numerous severe storms possible; more persistent and/or widespread with a few intense storms.',
+  },
+  {
+    level: '4',
+    code: 'MDT',
+    name: 'Moderate',
+    color: '#ef4444',
+    desc: 'Widespread severe storms likely; long-lived, widespread, and intense hazards possible.',
+  },
+  {
+    level: '5',
+    code: 'HIGH',
+    name: 'High',
+    color: '#d946ef',
+    desc: 'Widespread, dangerous, and potentially historic severe weather outbreak expected.',
+  },
+];
+
+const RADAR_PRODUCTS_GUIDE = [
+  {
+    name: 'Base Reflectivity',
+    badge: 'dBZ',
+    dotColor: '#22c55e',
+    swatches: [
+      { hex: '#049ce8', label: '10' },
+      { hex: '#00ecde', label: '20' },
+      { hex: '#00e600', label: '30' },
+      { hex: '#ffff00', label: '45' },
+      { hex: '#ff8200', label: '50' },
+      { hex: '#ff0000', label: '55' },
+      { hex: '#ff00ff', label: '65+' },
+    ],
+    whatItShows:
+      'Measures how much microwave energy bounces back to the radar from rain, snow, hail, or airborne debris.',
+    howToRead: [
+      '5–20 dBZ (Blue/Teal): Light drizzle, mist, or harmless clear-air ground clutter/insects near the radar dome.',
+      '25–40 dBZ (Green): Steady light-to-moderate rain (or moderate-to-heavy snow in winter).',
+      '45–55 dBZ (Yellow/Orange): Heavy downpours and gusty thunderstorms.',
+      '60–70+ dBZ (Red/Magenta/White): Intense thunderstorm core — strong indicator of hail.',
+    ],
+    watchFor:
+      'Hook echoes (curved appendage on the southwest side of a supercell), bow echoes (comma/bow shape signaling damaging straight-line winds), and "training" storms repeatedly crossing the same county (flash flooding).',
+  },
+  {
+    name: 'Base Velocity & Storm-Relative Velocity (SRV)',
+    badge: 'kt',
+    dotColor: '#06b6d4',
+    swatches: [
+      { hex: '#00ffff', label: '-65' },
+      { hex: '#00d700', label: '-30' },
+      { hex: '#1c4a30', label: '-10' },
+      { hex: '#3a4452', label: '0' },
+      { hex: '#af0000', label: '+10' },
+      { hex: '#f51414', label: '+30' },
+      { hex: '#ff4ba5', label: '+65' },
+    ],
+    whatItShows:
+      'Uses the Doppler effect to measure wind speed moving directly toward or away from the radar dome.',
+    howToRead: [
+      'Green / Cyan (Negative values): Wind blowing TOWARD the radar site.',
+      'Red / Pink (Positive values): Wind blowing AWAY from the radar site.',
+      'Gray / Charcoal (0 kt): Wind blowing perpendicular to the radar beam (not necessarily calm!).',
+    ],
+    watchFor:
+      'A tight "couplet" — bright green immediately touching bright red — indicates strong rotation (mesocyclone or tornado). Switch to SRV (Storm-Relative Velocity) to subtract the storm\'s forward speed so hidden low-level rotation pops out clearly.',
+  },
+  {
+    name: 'Correlation Coefficient (CC)',
+    badge: 'Dual-Pol',
+    dotColor: '#a855f7',
+    swatches: [
+      { hex: '#0284c7', label: '0.40' },
+      { hex: '#22d3ee', label: '0.70' },
+      { hex: '#facc15', label: '0.85' },
+      { hex: '#f97316', label: '0.92' },
+      { hex: '#dc2626', label: '0.96' },
+      { hex: '#9333ea', label: '0.99' },
+      { hex: '#f5d0fe', label: '1.00' },
+    ],
+    whatItShows:
+      'Compares horizontal and vertical radar pulses to measure how uniform the shapes and sizes of targets are.',
+    howToRead: [
+      '0.97–1.00 (Red / Purple / Pink): Uniform meteorological targets — pure rain or uniform snow.',
+      '0.85–0.96 (Yellow / Orange): Mixed precipitation (sleet/melting snow "bright band") or large irregular hail.',
+      'Below 0.80 (Cyan / Blue): Non-meteorological targets — bugs, birds, smoke, or lofted tornado debris.',
+    ],
+    watchFor:
+      'A tight blue/cyan drop in CC directly co-located with a tight Velocity/SRV rotation couplet and a hook echo is a Tornado Debris Signature (TDS) — strong confirmation of a tornado lofting debris on the ground.',
+  },
+  {
+    name: 'Differential Reflectivity (ZDR)',
+    badge: 'dB',
+    dotColor: '#f59e0b',
+    swatches: [
+      { hex: '#312e81', label: '-2' },
+      { hex: '#38bdf8', label: '0' },
+      { hex: '#22c55e', label: '+1' },
+      { hex: '#eab308', label: '+2.5' },
+      { hex: '#ef4444', label: '+4' },
+      { hex: '#e879f9', label: '+6' },
+    ],
+    whatItShows:
+      'Compares the horizontal width of falling targets to their vertical height.',
+    howToRead: [
+      'High Positive (+2 to +5 dB, Yellow/Red): Large raindrops flattened like hamburger buns as they fall.',
+      'Near 0 dB (Blue/Green): Small round drizzle drops or tumbling hailstones (no preferred flat orientation).',
+      'Negative (< 0 dB, Indigo): Vertically oriented ice crystals or tumbling debris.',
+    ],
+    watchFor:
+      'A "ZDR Arc" (ribbon of high ZDR along the southern edge of a supercell) signals strong size-sorting from intense storm inflow, while a sudden drop toward 0 dB inside a 65+ dBZ core points to large hail.',
+  },
+  {
+    name: 'Spectrum Width (SW)',
+    badge: 'kt',
+    dotColor: '#f43f5e',
+    swatches: [
+      { hex: '#1e293b', label: '0' },
+      { hex: '#0ea5e9', label: '8' },
+      { hex: '#22c55e', label: '15' },
+      { hex: '#f59e0b', label: '22' },
+      { hex: '#ec4899', label: '30' },
+    ],
+    whatItShows:
+      'Measures velocity spread (turbulence and wind shear) inside each individual radar gate.',
+    howToRead: [
+      'Low (0–8 kt, Dark/Blue): Smooth, uniform airflow.',
+      'Moderate (10–16 kt, Green/Yellow): Gust fronts, outflow boundaries, or moderate turbulence.',
+      'High (18+ kt, Orange/Pink): Intense shear, mesocyclone boundaries, or strong downdraft turbulence.',
+    ],
+    watchFor:
+      'Sharp ribbons of elevated Spectrum Width help pinpoint storm gust fronts and areas of rapid directional wind change.',
+  },
+];
+
+interface RadarAnnotationCircle {
+  cx: number;
+  cy: number;
+  rx: number;
+  ry: number;
+  stroke: string;
+  labelX: number;
+  labelY: number;
+  lineEndX: number;
+  lineEndY: number;
+  title: string;
+  sub?: string;
+  align?: 'start' | 'middle' | 'end';
+}
+
+interface RadarExample {
+  id: string;
+  title: string;
+  productTag: string;
+  eventMeta: string;
+  imageUrl: string;
+  caption: string;
+  annotations: RadarAnnotationCircle[];
+}
+
+const RADAR_EXAMPLES: RadarExample[] = [
+  {
+    id: 'hook-echo',
+    title: '1. Hook Echo & Severe Hail Core',
+    productTag: 'Base Reflectivity (dBZ)',
+    eventMeta: 'Real Archive: KLZK (Little Rock, AR) · Mar 31, 2023 · 2:38 PM CDT (EF-3 Supercell)',
+    imageUrl: '/radar-examples/ar-2023-03-31-hook-reflectivity.png',
+    caption:
+      'Notice the classic curved hook wrapping around the inflow notch on the southwest flank of the storm (yellow circle) — the prime tornado zone — while the 55–65+ dBZ red/orange core just northeast carries heavy rain and hail.',
+    annotations: [
+      {
+        cx: 242,
+        cy: 344,
+        rx: 46,
+        ry: 34,
+        stroke: '#fde047',
+        lineEndX: 356,
+        lineEndY: 422,
+        labelX: 364,
+        labelY: 418,
+        title: 'Hook Echo & Inflow Notch',
+        sub: 'Supercell tornado zone',
+        align: 'start',
+      },
+      {
+        cx: 288,
+        cy: 246,
+        rx: 52,
+        ry: 42,
+        stroke: '#fb7185',
+        lineEndX: 432,
+        lineEndY: 148,
+        labelX: 440,
+        labelY: 144,
+        title: 'Severe Core / Hail',
+        sub: '55–65+ dBZ intense core',
+        align: 'start',
+      },
+    ],
+  },
+  {
+    id: 'velocity-couplet',
+    title: '2. Gate-to-Gate Rotation Couplet',
+    productTag: 'Storm-Relative Velocity (SRV)',
+    eventMeta: 'Same Sweep: KLZK (Little Rock, AR) · Mar 31, 2023 · 2:38 PM CDT',
+    imageUrl: '/radar-examples/ar-2023-03-31-couplet-srv.png',
+    caption:
+      'Viewed at the exact same moment in SRV, bright cyan/green wind blowing toward the KLZK dome sits directly against bright red/pink wind blowing away — a textbook tight rotation couplet inside the hook echo.',
+    annotations: [
+      {
+        cx: 248,
+        cy: 354,
+        rx: 40,
+        ry: 40,
+        stroke: '#fde047',
+        lineEndX: 375,
+        lineEndY: 398,
+        labelX: 383,
+        labelY: 394,
+        title: 'Tornado Rotation Couplet',
+        sub: 'Bright green/cyan touching red/pink',
+        align: 'start',
+      },
+      {
+        cx: 186,
+        cy: 362,
+        rx: 20,
+        ry: 20,
+        stroke: '#38bdf8',
+        lineEndX: 112,
+        lineEndY: 448,
+        labelX: 112,
+        labelY: 468,
+        title: 'KLZK Radar Dome',
+        sub: 'Green = toward · Red = away',
+        align: 'middle',
+      },
+    ],
+  },
+  {
+    id: 'debris-ball',
+    title: '3. Tornado Debris Signature (TDS)',
+    productTag: 'Correlation Coefficient (CC)',
+    eventMeta: 'Same Sweep: KLZK (Little Rock, AR) · Mar 31, 2023 · 2:38 PM CDT',
+    imageUrl: '/radar-examples/ar-2023-03-31-debris-cc.png',
+    caption:
+      'Normal rain appears solid purple/magenta (CC near 0.99). Directly inside the rotation couplet, CC drops sharply into blue/cyan/yellow (< 0.80) — a "debris ball" confirming lofted tornado debris on the ground.',
+    annotations: [
+      {
+        cx: 232,
+        cy: 324,
+        rx: 46,
+        ry: 46,
+        stroke: '#fde047',
+        lineEndX: 372,
+        lineEndY: 382,
+        labelX: 380,
+        labelY: 378,
+        title: 'Tornado Debris Ball (TDS)',
+        sub: 'CC drops < 0.80 (blue/cyan/yellow)',
+        align: 'start',
+      },
+      {
+        cx: 470,
+        cy: 175,
+        rx: 52,
+        ry: 42,
+        stroke: '#e2e8f0',
+        lineEndX: 558,
+        lineEndY: 96,
+        labelX: 564,
+        labelY: 92,
+        title: 'Uniform Rain Shield',
+        sub: 'Solid magenta (CC ~0.99)',
+        align: 'start',
+      },
+    ],
+  },
+  {
+    id: 'bow-echo',
+    title: '4. Bow Echo & Straight-Line Winds',
+    productTag: 'Base Reflectivity (dBZ)',
+    eventMeta: 'Real Archive: KLZK (Central AR) · Jun 18, 2023 · 4:27 AM CDT (Derecho)',
+    imageUrl: '/radar-examples/ar-2023-06-18-bow-echo.png',
+    caption:
+      'When a squall line surges forward into a curved archer\'s bow shape, the strongest damaging straight-line winds (60–80+ mph) concentrate along the leading bow apex, driven by a rear-inflow jet pushing into the back edge.',
+    annotations: [
+      {
+        cx: 518,
+        cy: 306,
+        rx: 74,
+        ry: 102,
+        stroke: '#fde047',
+        lineEndX: 602,
+        lineEndY: 132,
+        labelX: 604,
+        labelY: 112,
+        title: 'Bow Echo Apex',
+        sub: 'Peak straight-line wind threat',
+        align: 'middle',
+      },
+      {
+        cx: 404,
+        cy: 262,
+        rx: 54,
+        ry: 44,
+        stroke: '#38bdf8',
+        lineEndX: 254,
+        lineEndY: 158,
+        labelX: 246,
+        labelY: 154,
+        title: 'Rear-Inflow Notch',
+        sub: 'Wind surge bowing line east',
+        align: 'end',
+      },
+    ],
+  },
+];
+
+function AnnotatedRadarFigure({ example, large = false }: { example: RadarExample; large?: boolean }) {
+  return (
+    <div className="relative w-full aspect-[800/520] bg-[#10141b] overflow-hidden select-none">
+      <img
+        src={example.imageUrl}
+        alt={`${example.title} — ${example.eventMeta}`}
+        loading="lazy"
+        className="w-full h-full object-cover heeler-radar-crisp"
+      />
+      <svg
+        viewBox="0 0 800 520"
+        className="absolute inset-0 w-full h-full pointer-events-none"
+        aria-hidden="true"
+      >
+        <defs>
+          <filter id={`shadow-${example.id}-${large ? 'lg' : 'sm'}`} x="-20%" y="-20%" width="140%" height="140%">
+            <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" floodColor="#000000" floodOpacity="0.95" />
+          </filter>
+        </defs>
+        {example.annotations.map((ann) => {
+          // Compute edge point on ellipse closest to label anchor so pointer line meets the circle cleanly
+          const angle = Math.atan2(ann.lineEndY - ann.cy, ann.lineEndX - ann.cx);
+          const startX = ann.cx + Math.cos(angle) * ann.rx;
+          const startY = ann.cy + Math.sin(angle) * ann.ry;
+          const boxWidth = ann.sub ? 228 : 196;
+          const boxHeight = ann.sub ? 44 : 28;
+          const boxX =
+            ann.align === 'end'
+              ? ann.labelX - boxWidth + 8
+              : ann.align === 'middle'
+              ? ann.labelX - boxWidth / 2
+              : ann.labelX - 8;
+          const boxY = ann.labelY - 17;
+
+          return (
+            <g key={ann.title} filter={`url(#shadow-${example.id}-${large ? 'lg' : 'sm'})`}>
+              {/* Outer dark halo + crisp dashed bright circle */}
+              <ellipse
+                cx={ann.cx}
+                cy={ann.cy}
+                rx={ann.rx}
+                ry={ann.ry}
+                fill="none"
+                stroke="#020617"
+                strokeWidth="7"
+                strokeOpacity="0.7"
+              />
+              <ellipse
+                cx={ann.cx}
+                cy={ann.cy}
+                rx={ann.rx}
+                ry={ann.ry}
+                fill="none"
+                stroke={ann.stroke}
+                strokeWidth="3.5"
+                strokeDasharray="10 6"
+              />
+              {/* Pointer line */}
+              <line
+                x1={startX}
+                y1={startY}
+                x2={ann.lineEndX}
+                y2={ann.lineEndY}
+                stroke="#020617"
+                strokeWidth="5"
+                strokeOpacity="0.75"
+              />
+              <line
+                x1={startX}
+                y1={startY}
+                x2={ann.lineEndX}
+                y2={ann.lineEndY}
+                stroke={ann.stroke}
+                strokeWidth="2.5"
+              />
+              <circle cx={startX} cy={startY} r="4" fill={ann.stroke} stroke="#020617" strokeWidth="1.5" />
+              {/* Callout badge */}
+              <rect
+                x={Math.max(8, Math.min(800 - boxWidth - 8, boxX))}
+                y={Math.max(8, Math.min(520 - boxHeight - 8, boxY))}
+                width={boxWidth}
+                height={boxHeight}
+                rx="8"
+                fill="#0b1120"
+                fillOpacity="0.9"
+                stroke={ann.stroke}
+                strokeWidth="1.75"
+              />
+              <text
+                x={
+                  Math.max(8, Math.min(800 - boxWidth - 8, boxX)) + 10
+                }
+                y={Math.max(8, Math.min(520 - boxHeight - 8, boxY)) + 18}
+                fill={ann.stroke}
+                fontSize="14"
+                fontWeight="700"
+                fontFamily="system-ui, -apple-system, sans-serif"
+              >
+                {ann.title}
+              </text>
+              {ann.sub && (
+                <text
+                  x={Math.max(8, Math.min(800 - boxWidth - 8, boxX)) + 10}
+                  y={Math.max(8, Math.min(520 - boxHeight - 8, boxY)) + 35}
+                  fill="#e2e8f0"
+                  fontSize="11.5"
+                  fontWeight="500"
+                  fontFamily="system-ui, -apple-system, sans-serif"
+                >
+                  {ann.sub}
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+interface GlossaryTerm {
+  term: string;
+  tag: 'Forecast' | 'Radar' | 'Severe' | 'Winter' | 'Hydro & Fire';
+  definition: string;
+}
+
+const WEATHER_GLOSSARY: GlossaryTerm[] = [
+  {
+    term: 'AFD (Area Forecast Discussion)',
+    tag: 'Forecast',
+    definition:
+      'A technical forecast discussion published several times daily by local National Weather Service meteorologists (such as NWS Little Rock) explaining the reasoning behind the forecast and model differences.',
+  },
+  {
+    term: 'AQI (Air Quality Index)',
+    tag: 'Hydro & Fire',
+    definition:
+      'The EPA 0–500 scale measuring outdoor air cleanliness from smoke, dust (PM2.5/PM10), and ground-level ozone. 0–50 is Good, 51–100 is Moderate, and 101+ can affect sensitive groups.',
+  },
+  {
+    term: 'ASOS / METAR',
+    tag: 'Forecast',
+    definition:
+      'Automated Surface Observing Systems at airports (such as KLIT Little Rock, KSRC Searcy, and KXNA Fayetteville) that report live temperature, dew point, wind, and precipitation used to calibrate our forecasts.',
+  },
+  {
+    term: 'Bow Echo',
+    tag: 'Radar',
+    definition:
+      'A curved, archer’s-bow-shaped line of thunderstorms on radar pushed forward by a rear-inflow wind jet, often producing widespread damaging straight-line winds (60–80+ mph).',
+  },
+  {
+    term: 'Burn Ban',
+    tag: 'Hydro & Fire',
+    definition:
+      'An official county restriction prohibiting open outdoor burning when dry vegetation, low humidity, and gusty winds create elevated wildfire spread risk.',
+  },
+  {
+    term: 'CAPE (Convective Available Potential Energy)',
+    tag: 'Severe',
+    definition:
+      'Measured in Joules per kilogram (J/kg), the amount of buoyant atmospheric energy available to fuel rising thunderstorm updrafts (< 500 weak, 1,000–2,000 moderate, 2,500+ strong/explosive).',
+  },
+  {
+    term: 'CC (Correlation Coefficient)',
+    tag: 'Radar',
+    definition:
+      'A Dual-Pol radar product measuring how uniform target shapes are. Pure rain or snow reads 0.97–1.00 (magenta/red); a localized drop below 0.80 (blue/cyan) inside a rotating storm signals lofted tornado debris.',
+  },
+  {
+    term: 'dBZ (Decibels of Reflectivity)',
+    tag: 'Radar',
+    definition:
+      'The standard radar measure of precipitation intensity: 10–25 dBZ is light rain, 30–40 dBZ is moderate rain, 45–55 dBZ is heavy downpours, and 60+ dBZ strongly suggests hail.',
+  },
+  {
+    term: 'Derecho',
+    tag: 'Severe',
+    definition:
+      'A widespread, long-lived wind storm associated with a fast-moving band of bow echoes that produces damaging straight-line wind gusts along a path of at least 250 miles.',
+  },
+  {
+    term: 'Dew Point',
+    tag: 'Forecast',
+    definition:
+      'The temperature at which air reaches 100% saturation and moisture condenses into dew or fog. It is the most reliable gauge of mugginess and thunderstorm moisture (65°F+ humid, 70°F+ oppressive).',
+  },
+  {
+    term: 'Ensemble Forecast',
+    tag: 'Forecast',
+    definition:
+      'Running multiple physics/AI models or dozens of slightly varied simulations (like our 133-member ensemble) to show realistic temperature ranges, forecast confidence, and worst-case rainfall ceilings.',
+  },
+  {
+    term: 'Flood Stage (Action / Minor / Moderate / Major)',
+    tag: 'Hydro & Fire',
+    definition:
+      'Official NOAA river gauge thresholds showing when rising water nears bankfull (Action), floods lowlands and roads (Minor), threatens homes/structures (Moderate), or causes life-threatening flooding (Major).',
+  },
+  {
+    term: 'Freezing Rain vs. Sleet',
+    tag: 'Winter',
+    definition:
+      'Freezing rain falls as liquid drops that freeze on contact with sub-freezing roads, trees, and power lines (creating glaze ice). Sleet refreezes into small bouncing ice pellets before hitting the ground.',
+  },
+  {
+    term: 'Heat Index & Wind Chill (Feels Like)',
+    tag: 'Forecast',
+    definition:
+      'Apparent temperature combining air temperature with high humidity in summer (Heat Index) or wind speed in winter (Wind Chill) to reflect how conditions actually feel on exposed skin.',
+  },
+  {
+    term: 'Hook Echo',
+    tag: 'Radar',
+    definition:
+      'A curved, hook-like appendage on the southwest flank of a supercell thunderstorm on Base Reflectivity, marking the storm’s rotating mesocyclone and prime tornado area.',
+  },
+  {
+    term: 'MAE (Mean Absolute Error)',
+    tag: 'Forecast',
+    definition:
+      'The average miss in degrees Fahrenheit shown on Heeler’s Accuracy Scorecard comparing forecasted highs and lows against official Arkansas ASOS observations (lower is more accurate).',
+  },
+  {
+    term: 'Mesocyclone',
+    tag: 'Severe',
+    definition:
+      'A deep, persistently rotating updraft (typically 2–6 miles wide) inside a supercell thunderstorm — visible on Velocity/SRV radar as a bright green-touching-red rotation couplet.',
+  },
+  {
+    term: 'NEXRAD (WSR-88D)',
+    tag: 'Radar',
+    definition:
+      'NOAA’s network of high-resolution Doppler weather radars. Arkansas and its 50-mile buffer are covered by KLZK (Little Rock), KSRX (Fort Smith), KNQA (Memphis), KSHV (Shreveport), KSGF (Springfield), KDGX (Jackson), and KPAH (Paducah).',
+  },
+  {
+    term: 'Outflow Boundary (Gust Front)',
+    tag: 'Severe',
+    definition:
+      'A cool pool of air surging outward from a thunderstorm’s downdraft. Often visible as a thin faint line on radar, it brings sudden gusty winds and can trigger new thunderstorms.',
+  },
+  {
+    term: 'PoP (Probability of Precipitation)',
+    tag: 'Forecast',
+    definition:
+      'The official NWS probability (Confidence × Area Covered) that at least 0.01" of measurable rain or melted snow will fall at any specific point during the forecast window.',
+  },
+  {
+    term: 'QPF (Quantitative Precipitation Forecast)',
+    tag: 'Forecast',
+    definition:
+      'Forecasted total liquid precipitation (in inches) expected over a set timeframe such as 1-Day (24h), 3-Day (72h), or 7-Day.',
+  },
+  {
+    term: 'Relative Humidity (RH)',
+    tag: 'Forecast',
+    definition:
+      'The percentage of moisture currently held in the air compared to the maximum possible at that exact temperature. Because warm air holds far more water than cold air, RH swings widely between morning and afternoon.',
+  },
+  {
+    term: 'SRV (Storm-Relative Velocity)',
+    tag: 'Radar',
+    definition:
+      'Doppler radar velocity with the storm’s overall forward motion subtracted, making tight low-level rotation couplets stand out much more clearly in fast-moving storms.',
+  },
+  {
+    term: 'Supercell',
+    tag: 'Severe',
+    definition:
+      'A long-lived, rotating thunderstorm driven by a persistent mesocyclone. Supercells are the primary producers of very large hail, damaging winds, and strong tornadoes.',
+  },
+  {
+    term: 'TDS (Tornado Debris Signature)',
+    tag: 'Radar',
+    definition:
+      'Also called a "debris ball" — a high-confidence radar confirmation of an active tornado on the ground where a tight Velocity/SRV rotation couplet overlaps a sharp drop in Correlation Coefficient (CC < 0.80).',
+  },
+  {
+    term: 'USDM (U.S. Drought Monitor D0–D4)',
+    tag: 'Hydro & Fire',
+    definition:
+      'The official weekly national drought map classifying dryness from D0 (Abnormally Dry) through D1 (Moderate), D2 (Severe), D3 (Extreme), and D4 (Exceptional Drought).',
+  },
+  {
+    term: 'UV Index',
+    tag: 'Forecast',
+    definition:
+      'A 0–11+ scale indicating peak solar ultraviolet radiation strength at midday: 0–2 Low, 3–5 Moderate, 6–7 High, 8–10 Very High, and 11+ Extreme.',
+  },
+  {
+    term: 'Wind Shear',
+    tag: 'Severe',
+    definition:
+      'Changes in wind speed and/or direction with height in the atmosphere. Strong vertical wind shear tilts thunderstorm updrafts so storms last longer and can develop rotation.',
+  },
+  {
+    term: 'ZDR (Differential Reflectivity)',
+    tag: 'Radar',
+    definition:
+      'A Dual-Pol radar ratio comparing horizontal vs. vertical target size. Flattened large raindrops yield high positive ZDR (+2 to +5 dB), while tumbling hailstones read near 0 dB.',
+  },
+];
+
+export function LearnPage() {
+  const [zoomedExample, setZoomedExample] = useState<RadarExample | null>(null);
+  const [glossaryQuery, setGlossaryQuery] = useState('');
+  const [glossaryTag, setGlossaryTag] = useState<string>('All');
+
+  const filteredGlossary = useMemo(() => {
+    const q = glossaryQuery.trim().toLowerCase();
+    return WEATHER_GLOSSARY.filter((item) => {
+      if (glossaryTag !== 'All' && item.tag !== glossaryTag) return false;
+      if (!q) return true;
+      return (
+        item.term.toLowerCase().includes(q) ||
+        item.definition.toLowerCase().includes(q) ||
+        item.tag.toLowerCase().includes(q)
+      );
+    });
+  }, [glossaryQuery, glossaryTag]);
+  return (
+    <div className="max-w-5xl mx-auto space-y-6">
+      {/* Hero Header & Quick Jump Links */}
+      <section className="rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-6 sm:p-8 shadow-sm">
+        <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#2c6e91] dark:text-[#82b8d9]">
+          <GraduationCap className="w-4 h-4" /> Free Weather &amp; Radar Guide
+        </div>
+        <h2 className="font-editorial text-2xl sm:text-3xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-1">
+          Weather &amp; Radar Learning Center
+        </h2>
+        <p className="text-sm text-[#5e584e] dark:text-[#b4afa5] mt-2 leading-relaxed max-w-3xl">
+          Learn how to read probabilistic forecasts, interpret every layer of our live NEXRAD Level II &amp; Dual-Pol
+          weather radar, and explore 100% free, vetted meteorology courses from NOAA, the National Weather Service,
+          NSSL, SPC, and UCAR.
+        </p>
+
+        <div className="flex flex-wrap items-center gap-2 mt-5">
+          {[
+            { href: '#forecasts', label: '1. Understanding Forecasts' },
+            { href: '#warnings', label: '2. Watches vs. Warnings & SPC Scale' },
+            { href: '#radar', label: '3. Reading Live Radar & Tilts' },
+            { href: '#glossary', label: '4. Common Weather Terms' },
+            { href: '#sources', label: '5. Free Courses & Vetted Sources' },
+          ].map((item) => (
+            <a
+              key={item.href}
+              href={item.href}
+              className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#f3ece0] dark:bg-[#25282e] text-[#2c2925] dark:text-[#e6e2da] border border-[#e2d7c5] dark:border-[#363a43] hover:border-[#2c6e91] dark:hover:border-[#82b8d9] transition"
+            >
+              {item.label}
+            </a>
+          ))}
+        </div>
+      </section>
+
+      {/* Section 1: Understanding Forecasts */}
+      <section
+        id="forecasts"
+        className="scroll-mt-28 rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-6 shadow-sm space-y-5"
+      >
+        <div>
+          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#2c6e91] dark:text-[#82b8d9]">
+            <BookOpen className="w-4 h-4" /> Part 1 · Forecast Fundamentals
+          </div>
+          <h3 className="font-editorial text-xl sm:text-2xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-0.5">
+            How to Read Modern Probabilistic Forecasts
+          </h3>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {/* PoP */}
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
+            <div className="flex items-center gap-2 font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              <CloudRain className="w-4 h-4 text-[#2c6e91] dark:text-[#82b8d9]" />
+              What “40% Chance of Rain” Actually Means (PoP)
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              Per the National Weather Service, Probability of Precipitation (<strong className="font-semibold">PoP</strong>) is the
+              probability that at least <span className="font-mono">0.01&quot;</span> of measurable precipitation falls at{' '}
+              <em>any specific point</em> in the forecast area during the period:
+            </p>
+            <div className="rounded-lg bg-[#efeae0] dark:bg-[#23262c] px-3 py-2 font-mono text-xs text-[#1f1d1a] dark:text-[#f5f2eb]">
+              PoP = Confidence (C) × Area Covered (A)
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              <strong>Example:</strong> If forecasters are 80% sure scattered storms will form, and expect those storms
+              to cover 50% of the county, your point rain chance is <span className="font-mono">0.80 × 0.50 = 40%</span>. It
+              does <strong>not</strong> mean it will rain for 40% of the day or that rain will be light.
+            </p>
+          </div>
+
+          {/* Probabilistic Ranges */}
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
+            <div className="flex items-center gap-2 font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              <Thermometer className="w-4 h-4 text-[#b36b24] dark:text-[#e5a852]" />
+              Why Heeler Shows Ranges &amp; Multi-Model Ensembles
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              The atmosphere is chaotic — small differences in cloud cover, fronts, or storm timing can shift highs by
+              several degrees or double local rainfall. Instead of a single overconfident number, Heeler blends{' '}
+              <strong>6 physics &amp; AI models</strong> plus <strong>133 ensemble members</strong> to show:
+            </p>
+            <ul className="text-xs space-y-1 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
+              <li>
+                <strong>Narrow range (e.g., 44–46°F):</strong> Models tightly agree — high confidence.
+              </li>
+              <li>
+                <strong>Wider range (e.g., 52–60°F):</strong> A front or cloud boundary is nearby — stay alert for updates.
+              </li>
+              <li>
+                <strong>Most-Likely vs. Worst-Case (90th %ile):</strong> Shows normal expected rain alongside the
+                upper-end flood/snow ceiling if heavy bands stall overhead.
+              </li>
+            </ul>
+          </div>
+
+          {/* Dew Point vs RH */}
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
+            <div className="flex items-center gap-2 font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              <Droplets className="w-4 h-4 text-[#2c6e91] dark:text-[#82b8d9]" />
+              Dew Point vs. Relative Humidity
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              Relative Humidity (RH) depends heavily on air temperature — a cool 45°F morning at 95% RH still feels
+              crisp, while a 92°F afternoon at 55% RH feels miserable. Meteorologists rely on{' '}
+              <strong>Dew Point</strong> to measure true moisture and thunderstorm fuel:
+            </p>
+            <div className="grid grid-cols-2 gap-1.5 text-[11px] pt-1">
+              <div className="rounded bg-[#efeae0] dark:bg-[#23262c] px-2 py-1">
+                <strong className="font-mono">&lt; 55°F</strong> · Crisp &amp; dry
+              </div>
+              <div className="rounded bg-[#efeae0] dark:bg-[#23262c] px-2 py-1">
+                <strong className="font-mono">55–64°F</strong> · Comfortable
+              </div>
+              <div className="rounded bg-[#efeae0] dark:bg-[#23262c] px-2 py-1">
+                <strong className="font-mono">65–69°F</strong> · Humid / storm fuel
+              </div>
+              <div className="rounded bg-[#efeae0] dark:bg-[#23262c] px-2 py-1">
+                <strong className="font-mono">70°F+</strong> · Oppressive / high energy
+              </div>
+            </div>
+          </div>
+
+          {/* CAPE & Wind Shear */}
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
+            <div className="flex items-center gap-2 font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              <Compass className="w-4 h-4 text-[#c97e35]" />
+              Severe Storm Ingredients (SLIM / CAPE &amp; Shear)
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              Organized severe storms in Arkansas require four classic ingredients remembered by meteorologists as{' '}
+              <strong>SLIM</strong>:
+            </p>
+            <ul className="text-xs space-y-1 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
+              <li>
+                <strong>Shear:</strong> Changing wind speed and direction with height — tilts and spins updrafts into supercells.
+              </li>
+              <li>
+                <strong>Lift:</strong> A cold front, dryline, or outflow boundary pushing warm air upward.
+              </li>
+              <li>
+                <strong>Instability (CAPE):</strong> Buoyant energy (J/kg) powering rapid thunderstorm growth.
+              </li>
+              <li>
+                <strong>Moisture:</strong> Gulf moisture streaming north (high low-level dew points).
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 2: Watches vs. Warnings & SPC Scale */}
+      <section
+        id="warnings"
+        className="scroll-mt-28 rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-6 shadow-sm space-y-5"
+      >
+        <div>
+          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#b36b24] dark:text-[#e5a852]">
+            <ShieldAlert className="w-4 h-4" /> Part 2 · Alerts &amp; Risk Scales
+          </div>
+          <h3 className="font-editorial text-xl sm:text-2xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-0.5">
+            Advisories, Watches, Warnings &amp; SPC Risk Categories
+          </h3>
+        </div>
+
+        {/* Advisory / Watch / Warning */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="rounded-xl border border-sky-500/35 bg-sky-500/10 p-4">
+            <span className="text-[11px] font-extrabold uppercase tracking-wider text-sky-700 dark:text-sky-300">
+              Advisory · Be Aware
+            </span>
+            <p className="text-xs text-[#3d3933] dark:text-[#d5d0c7] mt-1.5 leading-relaxed">
+              Inconvenient or hazardous weather (such as gusty winds, patchy freezing drizzle, or heat) is occurring or
+              imminent. Use caution, especially while driving.
+            </p>
+          </div>
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4">
+            <span className="text-[11px] font-extrabold uppercase tracking-wider text-amber-700 dark:text-amber-300">
+              Watch · Be Prepared
+            </span>
+            <p className="text-xs text-[#3d3933] dark:text-[#d5d0c7] mt-1.5 leading-relaxed">
+              Atmospheric conditions are <strong>favorable</strong> for hazardous weather across a broad multi-county area
+              over the next several hours. Have multiple ways to receive warnings and review your shelter plan.
+            </p>
+          </div>
+          <div className="rounded-xl border border-rose-500/45 bg-rose-500/10 p-4">
+            <span className="text-[11px] font-extrabold uppercase tracking-wider text-rose-700 dark:text-rose-300">
+              Warning · Take Action Now
+            </span>
+            <p className="text-xs text-[#3d3933] dark:text-[#d5d0c7] mt-1.5 leading-relaxed">
+              Life-threatening weather (tornado, severe thunderstorm, or flash flood) is <strong>occurring or imminent</strong>{' '}
+              in the specific warning polygon. Move to your safe shelter immediately.
+            </p>
+          </div>
+        </div>
+
+        {/* Official SPC 1-5 Categories */}
+        <div>
+          <h4 className="text-sm font-bold text-[#1f1d1a] dark:text-[#f5f2eb] mb-2.5">
+            Official NOAA Storm Prediction Center (SPC) Severe Weather Categories (1–5)
+          </h4>
+          <div className="grid grid-cols-1 sm:grid-cols-5 gap-2.5">
+            {SPC_LEVELS.map((s) => (
+              <div
+                key={s.code}
+                className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-3 flex flex-col gap-1.5"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span
+                    className="inline-flex items-center gap-1.5 text-xs font-extrabold px-2 py-0.5 rounded-md border border-slate-600/60"
+                    style={{ backgroundColor: '#161b26', color: '#f8fafc' }}
+                  >
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-white/60 shrink-0"
+                      style={{ backgroundColor: s.color }}
+                    />
+                    {s.level} · {s.name}
+                  </span>
+                  <span className="font-mono text-[10px] text-[#787166] dark:text-[#8f8a82]">{s.code}</span>
+                </div>
+                <p className="text-[11px] leading-snug text-[#5e584e] dark:text-[#b4afa5]">{s.desc}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* Section 3: Reading Live Weather Radar */}
+      <section
+        id="radar"
+        className="scroll-mt-28 rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-6 shadow-sm space-y-5"
+      >
+        <div>
+          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-cyan-600 dark:text-cyan-400">
+            <Radio className="w-4 h-4" /> Part 3 · NEXRAD Level II &amp; Dual-Pol Radar
+          </div>
+          <h3 className="font-editorial text-xl sm:text-2xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-0.5">
+            How to Read Live Weather Radar
+          </h3>
+          <p className="text-xs text-[#6d665b] dark:text-[#98938a] mt-1">
+            Every view below is built directly into Heeler Weather Network&apos;s live 2048×2048 Super-Resolution NEXRAD
+            radar on the Home tab.
+          </p>
+        </div>
+
+        <div className="space-y-3.5">
+          {RADAR_PRODUCTS_GUIDE.map((prod) => (
+            <div
+              key={prod.name}
+              className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <span
+                    className="w-2.5 h-2.5 rounded-full shrink-0 border border-black/25 dark:border-white/30"
+                    style={{ backgroundColor: prod.dotColor }}
+                    aria-hidden="true"
+                  />
+                  <h4 className="font-bold text-sm sm:text-base text-[#1f1d1a] dark:text-[#f5f2eb]">{prod.name}</h4>
+                  <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-[#efeae0] dark:bg-[#23262c] text-[#5e584e] dark:text-[#c7c2b8]">
+                    {prod.badge}
+                  </span>
+                </div>
+                <div
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border shadow-sm"
+                  style={{ backgroundColor: '#eef2f6', borderColor: '#94a3b8' }}
+                  title={`${prod.name} color scale`}
+                >
+                  {prod.swatches.map((sw) => (
+                    <div key={sw.hex} className="flex flex-col items-center gap-0.5">
+                      <span
+                        className="w-7 h-3 rounded-[3px] border"
+                        style={{ backgroundColor: sw.hex, borderColor: 'rgba(15, 23, 42, 0.55)' }}
+                      />
+                      <span
+                        className="font-mono text-[9.5px] font-bold leading-none"
+                        style={{ color: '#0f172a' }}
+                      >
+                        {sw.label}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <p className="text-xs text-[#3d3933] dark:text-[#d5d0c7] leading-relaxed">{prod.whatItShows}</p>
+
+              <ul className="text-xs space-y-1 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
+                {prod.howToRead.map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ul>
+
+              <div className="rounded-lg border border-cyan-500/25 bg-cyan-500/5 px-3 py-2 text-xs text-[#3d3933] dark:text-[#d5d0c7]">
+                <strong className="text-[#2c6e91] dark:text-[#82b8d9]">What to look for:</strong> {prod.watchFor}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Visual Annotated Real Arkansas NEXRAD Examples */}
+        <div className="space-y-3 pt-2">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <div>
+              <h4 className="font-bold text-sm sm:text-base text-[#1f1d1a] dark:text-[#f5f2eb]">
+                Real Arkansas Radar Examples (What to Look For — Circled)
+              </h4>
+              <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
+                Rendered directly from NOAA public-domain KLZK (Little Rock) NEXRAD Level II archives. Examples 1–3 show
+                the exact same tornado sweep across three radar views — click any image to enlarge.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {RADAR_EXAMPLES.map((ex) => (
+              <figure
+                key={ex.id}
+                className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] overflow-hidden flex flex-col"
+              >
+                <div className="px-3.5 py-2.5 border-b border-[#ece6da] dark:border-[#2b2e35] flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <h5 className="font-bold text-xs sm:text-sm text-[#1f1d1a] dark:text-[#f5f2eb] truncate">
+                      {ex.title}
+                    </h5>
+                    <p className="text-[10.5px] text-[#787166] dark:text-[#8f8a82] truncate">{ex.eventMeta}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setZoomedExample(ex)}
+                    title="Enlarge annotated radar example"
+                    className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10.5px] font-semibold bg-[#efeae0] dark:bg-[#23262c] text-[#2c6e91] dark:text-[#82b8d9] border border-[#ddd4c2] dark:border-[#343841] hover:border-[#2c6e91] dark:hover:border-[#82b8d9] transition cursor-pointer"
+                  >
+                    <Maximize2 className="w-3 h-3" />
+                    Zoom
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setZoomedExample(ex)}
+                  className="block w-full text-left cursor-zoom-in focus:outline-none"
+                  aria-label={`Enlarge ${ex.title}`}
+                >
+                  <AnnotatedRadarFigure example={ex} />
+                </button>
+
+                <figcaption className="p-3.5 text-xs text-[#5e584e] dark:text-[#b4afa5] leading-relaxed flex-1">
+                  <span className="inline-block mr-1.5 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-[#efeae0] dark:bg-[#23262c] text-[#2c6e91] dark:text-[#82b8d9]">
+                    {ex.productTag}
+                  </span>
+                  {ex.caption}
+                </figcaption>
+              </figure>
+            ))}
+          </div>
+        </div>
+
+        {/* Radar Tilts & Beam Height + Dual-Radar Pro Tip */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
+            <div className="flex items-center gap-2 font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              <Layers className="w-4 h-4 text-violet-500" />
+              Understanding Radar Tilts (0.5° – 5.1°) &amp; Beam Height
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              A NEXRAD radar dome does not scan flat across the ground — it tilts upward in slices (e.g.,{' '}
+              <span className="font-mono">0.5°, 0.9°, 1.3°, 1.8°, 2.4°+</span>), and the Earth curves downward beneath
+              the beam.
+            </p>
+            <ul className="text-xs space-y-1 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
+              <li>
+                <strong>Tilt 1 (0.5°):</strong> Lowest slice — always start here for surface rain, low-level rotation,
+                and debris signatures.
+              </li>
+              <li>
+                <strong>Higher Tilts (Tilt 3–8):</strong> Slice higher into the storm to see elevated hail cores and
+                mid-level storm rotation before it reaches the ground.
+              </li>
+              <li>
+                <strong>Pick the Closest Radar Dome:</strong> 100 miles away, even a 0.5° beam is over 10,000 ft high!
+                Switch between <span className="font-mono">KLZK, KSRX, KNQA, KSHV, KSGF, KDGX, KPAH</span> to stay close
+                to the storm.
+              </li>
+            </ul>
+          </div>
+
+          <div className="rounded-xl border border-cyan-500/35 bg-cyan-500/10 p-4 space-y-2">
+            <div className="flex items-center gap-2 font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              <Radio className="w-4 h-4 text-cyan-500" />
+              Pro Setup: Using Heeler&apos;s Dual Radar in Full Screen
+            </div>
+            <p className="text-xs leading-relaxed text-[#3d3933] dark:text-[#d5d0c7]">
+              Operational meteorologists and storm chasers rarely look at just one radar product at a time. On the Home
+              tab, click <strong>Dual Radar (2)</strong> + <strong>Full Screen</strong> with{' '}
+              <strong>Synced Pan/Zoom</strong> enabled:
+            </p>
+            <ul className="text-xs space-y-1 text-[#3d3933] dark:text-[#d5d0c7] list-disc pl-4">
+              <li>
+                <strong>Severe Storm Tracking:</strong> Put <strong>Reflectivity</strong> on Radar A and{' '}
+                <strong>Velocity</strong> (or <strong>SRV</strong>) on Radar B.
+              </li>
+              <li>
+                <strong>Tornado Confirmation:</strong> Put <strong>SRV / Velocity</strong> on Radar A and{' '}
+                <strong>CC (Debris)</strong> on Radar B to check if rotation aligns with a CC debris drop.
+              </li>
+              <li>
+                <strong>Hail Core Sizing:</strong> Put <strong>Reflectivity</strong> on Radar A and{' '}
+                <strong>ZDR (Hail)</strong> on Radar B.
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 4: Common Weather & Radar Terms Glossary */}
+      <section
+        id="glossary"
+        className="scroll-mt-28 rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-6 shadow-sm space-y-5"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400">
+              <BookOpen className="w-4 h-4" /> Part 4 · A–Z Weather Glossary
+            </div>
+            <h3 className="font-editorial text-xl sm:text-2xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-0.5">
+              Common Weather &amp; Radar Terms Explained
+            </h3>
+            <p className="text-xs text-[#6d665b] dark:text-[#98938a] mt-1">
+              Plain-English NOAA/NWS definitions for the meteorological terms, acronyms, and radar products you may see
+              across Heeler Weather Network.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#f6f3ec] dark:bg-[#141517] border border-[#ddd6c8] dark:border-[#343841] focus-within:border-[#2c6e91] dark:focus-within:border-[#82b8d9] w-full sm:w-64">
+            <Search className="w-3.5 h-3.5 text-[#787166] dark:text-[#8f8a82] shrink-0" />
+            <input
+              type="text"
+              value={glossaryQuery}
+              onChange={(e) => setGlossaryQuery(e.target.value)}
+              placeholder="Search terms (e.g. CAPE, QPF, Sleet)..."
+              aria-label="Filter weather glossary terms"
+              className="w-full bg-transparent text-xs text-[#1f1d1a] dark:text-[#f5f2eb] placeholder-[#8c8477] dark:placeholder-[#7d7971] focus:outline-none"
+            />
+            {glossaryQuery && (
+              <button
+                type="button"
+                onClick={() => setGlossaryQuery('')}
+                className="text-[#787166] hover:text-[#1f1d1a] dark:hover:text-white cursor-pointer"
+                aria-label="Clear term filter"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Category Filter Pills */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {['All', 'Forecast', 'Radar', 'Severe', 'Winter', 'Hydro & Fire'].map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => setGlossaryTag(cat)}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer ${
+                glossaryTag === cat
+                  ? 'bg-[#2c6e91] text-white shadow-sm'
+                  : 'bg-[#f3ece0] dark:bg-[#25282e] text-[#5e584e] dark:text-[#b4afa5] border border-[#e2d7c5] dark:border-[#363a43] hover:border-[#2c6e91] dark:hover:border-[#82b8d9]'
+              }`}
+            >
+              {cat}
+            </button>
+          ))}
+          <span className="ml-auto text-[11px] font-mono text-[#787166] dark:text-[#8f8a82]">
+            {filteredGlossary.length} of {WEATHER_GLOSSARY.length} terms
+          </span>
+        </div>
+
+        {filteredGlossary.length === 0 ? (
+          <p className="text-xs text-[#787166] dark:text-[#8f8a82] py-4 text-center">
+            No glossary terms matched &ldquo;{glossaryQuery}&rdquo;.
+          </p>
+        ) : (
+          <dl className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {filteredGlossary.map((item) => (
+              <div
+                key={item.term}
+                className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-3.5 space-y-1.5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <dt className="font-bold text-xs sm:text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">{item.term}</dt>
+                  <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#efeae0] dark:bg-[#23262c] text-[#5e584e] dark:text-[#c7c2b8]">
+                    {item.tag}
+                  </span>
+                </div>
+                <dd className="text-xs text-[#5e584e] dark:text-[#b4afa5] leading-relaxed">{item.definition}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+      </section>
+
+      {/* Section 5: Free, Vetted Further Education & Official Sources */}
+      <section
+        id="sources"
+        className="scroll-mt-28 rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-6 shadow-sm space-y-6"
+      >
+        <div>
+          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+            <GraduationCap className="w-4 h-4" /> Part 5 · Vetted Free Resources
+          </div>
+          <h3 className="font-editorial text-xl sm:text-2xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-0.5">
+            Free Further Education &amp; Authoritative Sources
+          </h3>
+          <p className="text-xs text-[#6d665b] dark:text-[#98938a] mt-1">
+            Every link below comes directly from U.S. government meteorological agencies (NOAA / NWS / NSSL / SPC /
+            FEMA) or accredited public research universities (UCAR / UNL) and is free to access.
+          </p>
+        </div>
+
+        <div className="space-y-6">
+          {EDUCATION_GROUPS.map((group) => (
+            <div key={group.heading} className="space-y-3">
+              <div>
+                <h4 className="font-bold text-sm sm:text-base text-[#1f1d1a] dark:text-[#f5f2eb]">{group.heading}</h4>
+                <p className="text-xs text-[#6d665b] dark:text-[#98938a]">{group.subtitle}</p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {group.items.map((item) => (
+                  <a
+                    key={item.url}
+                    href={item.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="group rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] hover:border-[#2c6e91] dark:hover:border-[#82b8d9] p-4 transition flex flex-col justify-between gap-2"
+                  >
+                    <div>
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb] group-hover:text-[#2c6e91] dark:group-hover:text-[#82b8d9] transition">
+                          {item.title}
+                        </span>
+                        <ExternalLink className="w-4 h-4 text-[#787166] dark:text-[#8f8a82] group-hover:text-[#2c6e91] dark:group-hover:text-[#82b8d9] shrink-0 mt-0.5" />
+                      </div>
+                      <p className="text-[11px] font-semibold text-[#6d665b] dark:text-[#98938a] mt-0.5">
+                        {item.org}
+                      </p>
+                      <p className="text-xs text-[#5e584e] dark:text-[#b4afa5] mt-2 leading-relaxed">
+                        {item.summary}
+                      </p>
+                    </div>
+                    <div className="pt-1 flex items-center justify-between text-[11px]">
+                      <span className="px-2 py-0.5 rounded-full font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+                        {item.cost}
+                      </span>
+                      <span className="font-mono text-[10px] text-[#787166] dark:text-[#8f8a82] truncate max-w-[60%]">
+                        {item.url.replace(/^https?:\/\//, '')}
+                      </span>
+                    </div>
+                  </a>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Life-Safety Reminder */}
+      <section className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 flex items-start gap-3 text-xs text-amber-900 dark:text-amber-200">
+        <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+        <p className="leading-relaxed">
+          <strong>Life-Safety Note:</strong> Radar interpretation is a powerful situational-awareness tool, but radar
+          scans are delayed by 1–5 minutes and beams can overshoot low-level rotation at long distances. Never wait for
+          a radar signature before taking shelter — always have a NOAA Weather Radio or Wireless Emergency Alerts
+          enabled and act immediately on official National Weather Service warnings.
+        </p>
+      </section>
+
+      {/* Enlarged Radar Example Lightbox Modal */}
+      {zoomedExample && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={zoomedExample.title}
+          onClick={() => setZoomedExample(null)}
+          className="fixed inset-0 z-[1300] bg-slate-950/85 backdrop-blur-sm p-4 sm:p-6 flex items-center justify-center"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-4xl rounded-2xl border border-slate-700 bg-[#181a1e] overflow-hidden shadow-2xl"
+          >
+            <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-3">
+              <div>
+                <h4 className="font-bold text-sm sm:text-base text-white">{zoomedExample.title}</h4>
+                <p className="text-xs text-slate-400">{zoomedExample.eventMeta}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setZoomedExample(null)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 transition cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+                Close
+              </button>
+            </div>
+            <AnnotatedRadarFigure example={zoomedExample} large />
+            <div className="p-4 text-xs sm:text-sm text-slate-300 leading-relaxed bg-[#141517]">
+              <span className="inline-block mr-2 px-2 py-0.5 rounded text-[11px] font-mono font-bold bg-cyan-500/20 text-cyan-300">
+                {zoomedExample.productTag}
+              </span>
+              {zoomedExample.caption}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

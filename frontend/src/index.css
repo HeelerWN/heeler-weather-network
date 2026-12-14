@@ -1,0 +1,268 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  body {
+    font-family: 'Inter Variable', 'Inter', system-ui, -apple-system, sans-serif;
+  }
+  code, pre, .font-mono {
+    font-family: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, monospace;
+  }
+}
+
+.font-editorial {
+  font-family: 'Newsreader Variable', Georgia, 'Times New Roman', serif;
+}
+
+/* RadarScope-grade crisp nearest-neighbor polar radar gate rendering (zero bilinear blur!) */
+.heeler-radar-crisp {
+  image-rendering: -moz-crisp-edges;
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+}
+
+/* ==========================================================================
+   Warm "Inviting" Editorial Weather Desk Palette (activated via html.ui-editorial)
+   Leaves Classic UI 100% untouched when toggled back!
+   ========================================================================== */
+html.ui-editorial body {
+  font-family: 'Plus Jakarta Sans Variable', 'Inter Variable', system-ui, -apple-system, sans-serif;
+}
+
+/* Warm charcoal dark palette (replaces cold blue-black slate-950 / neon cyan feel) */
+html.ui-editorial.dark body {
+  background-color: #141517;
+  color: #edeae3;
+}
+
+html.ui-editorial.dark .bg-slate-950,
+html.ui-editorial.dark .dark\:bg-slate-950 {
+  background-color: #141517 !important;
+}
+
+html.ui-editorial.dark .dark\:bg-slate-950\/90 {
+  background-color: rgba(20, 21, 23, 0.92) !important;
+}
+
+html.ui-editorial.dark .dark\:bg-slate-950\/70,
+html.ui-editorial.dark .dark\:bg-slate-950\/60 {
+  background-color: rgba(24, 26, 29, 0.78) !important;
+}
+
+html.ui-editorial.dark .dark\:bg-slate-900,
+html.ui-editorial.dark .dark\:bg-slate-900\/80 {
+  background-color: #1c1e22 !important;
+}
+
+html.ui-editorial.dark .dark\:border-slate-800,
+html.ui-editorial.dark .dark\:border-slate-800\/80 {
+  border-color: #2b2e35 !important;
+}
+
+html.ui-editorial.dark .dark\:border-slate-700 {
+  border-color: #363a43 !important;
+}
+
+/* ==========================================================================
+   Medium ("Twilight / Soft Slate") Theme — balanced midpoint between Dark & Light
+   ========================================================================== */
+html.ui-editorial.theme-medium body {
+  background-color: #2f343c !important;
+  color: #f3f0e8 !important;
+}
+
+/* Main canvas & deep containers lifted to soft mid-slate */
+html.ui-editorial.theme-medium .dark\:bg-\[\#141517\],
+html.ui-editorial.theme-medium .bg-slate-950,
+html.ui-editorial.theme-medium .dark\:bg-slate-950 {
+  background-color: #2f343c !important;
+}
+
+/* Header bar */
+html.ui-editorial.theme-medium .dark\:bg-\[\#181a1e\]\/95,
+html.ui-editorial.theme-medium .dark\:bg-slate-950\/90 {
+  background-color: rgba(45, 50, 58, 0.94) !important;
+}
+
+/* Primary elevated cards */
+html.ui-editorial.theme-medium .dark\:bg-\[\#1c1e22\],
+html.ui-editorial.theme-medium .dark\:bg-slate-900,
+html.ui-editorial.theme-medium .dark\:bg-slate-900\/80 {
+  background-color: #3b414b !important;
+}
+
+/* Secondary sub-cards, hourly tiles, almanac strip, and subtle badges */
+html.ui-editorial.theme-medium .dark\:bg-\[\#16181b\],
+html.ui-editorial.theme-medium .dark\:bg-\[\#17191c\],
+html.ui-editorial.theme-medium .dark\:bg-slate-950\/70,
+html.ui-editorial.theme-medium .dark\:bg-slate-950\/60 {
+  background-color: #343a44 !important;
+}
+
+html.ui-editorial.theme-medium .dark\:bg-\[\#23262c\],
+html.ui-editorial.theme-medium .dark\:bg-\[\#272a30\] {
+  background-color: #464d59 !important;
+}
+
+/* Soft twilight borders */
+html.ui-editorial.theme-medium .dark\:border-\[\#2b2e35\],
+html.ui-editorial.theme-medium .dark\:border-\[\#2b2e35\]\/80,
+html.ui-editorial.theme-medium .dark\:border-\[\#2b2e35\]\/60,
+html.ui-editorial.theme-medium .dark\:border-\[\#2f333b\],
+html.ui-editorial.theme-medium .dark\:border-\[\#25282e\],
+html.ui-editorial.theme-medium .dark\:divide-\[\#262930\] > :not(:last-child),
+html.ui-editorial.theme-medium .dark\:border-slate-800,
+html.ui-editorial.theme-medium .dark\:border-slate-800\/80 {
+  border-color: #4e5664 !important;
+}
+
+html.ui-editorial.theme-medium .dark\:border-\[\#343841\],
+html.ui-editorial.theme-medium .dark\:border-\[\#363a43\],
+html.ui-editorial.theme-medium .dark\:border-\[\#393d46\],
+html.ui-editorial.theme-medium .dark\:border-slate-700 {
+  border-color: #5b6474 !important;
+}
+
+/* Slightly brighter muted labels for effortless contrast on medium slate */
+html.ui-editorial.theme-medium .dark\:text-\[\#98938a\],
+html.ui-editorial.theme-medium .dark\:text-\[\#8f8a82\],
+html.ui-editorial.theme-medium .dark\:text-slate-400 {
+  color: #c5c0b6 !important;
+}
+
+html.ui-editorial.theme-medium .dark\:text-\[\#b4afa5\],
+html.ui-editorial.theme-medium .dark\:text-\[\#a6a096\] {
+  color: #d6d2c8 !important;
+}
+
+html.ui-editorial.theme-medium .leaflet-container {
+  background: #2f343c !important;
+}
+
+html.ui-editorial.theme-medium .heeler-osm-dark {
+  filter: invert(100%) hue-rotate(180deg) brightness(116%) contrast(82%) saturate(26%);
+}
+
+/* Warm morning-linen light palette */
+html.ui-editorial:not(.dark) body {
+  background-color: #f6f3ec;
+  color: #1f1d1a;
+}
+
+html.ui-editorial:not(.dark) .bg-slate-100 {
+  background-color: #f6f3ec !important;
+}
+
+html.ui-editorial:not(.dark) .bg-slate-50,
+html.ui-editorial:not(.dark) .bg-slate-50\/80 {
+  background-color: #f2eee6 !important;
+}
+
+html.ui-editorial:not(.dark) .border-slate-200,
+html.ui-editorial:not(.dark) .border-slate-200\/80 {
+  border-color: #e2dcd0 !important;
+}
+
+/* Softer, calmer active controls in Inviting mode (replaces bright neon cyan-600/violet-600) */
+html.ui-editorial .bg-cyan-600 {
+  background-color: #2c6e91 !important;
+}
+html.ui-editorial .hover\:bg-cyan-500:hover {
+  background-color: #367fa6 !important;
+}
+html.ui-editorial .bg-violet-600 {
+  background-color: #9a6533 !important;
+}
+html.ui-editorial .text-cyan-500 {
+  color: #5b9ac0 !important;
+}
+html.ui-editorial.dark .dark\:text-cyan-400,
+html.ui-editorial.dark .dark\:text-cyan-300,
+html.ui-editorial.dark .text-cyan-300 {
+  color: #82b8d9 !important;
+}
+html.ui-editorial.dark .dark\:text-amber-400,
+html.ui-editorial.dark .text-amber-400 {
+  color: #e5a852 !important;
+}
+
+.leaflet-container {
+  font-family: 'Inter Variable', 'Inter', system-ui, sans-serif !important;
+  background: #0b1220;
+  z-index: 1;
+}
+
+html.ui-editorial.dark .leaflet-container {
+  font-family: 'Plus Jakarta Sans Variable', system-ui, sans-serif !important;
+  background: #141517;
+}
+
+html:not(.dark) .leaflet-container {
+  background: #e2e8f0;
+}
+
+html.ui-editorial:not(.dark) .leaflet-container {
+  background: #ece7dd;
+}
+
+/* 100% FOSS OpenStreetMap (ODbL) basemap styled cleanly for dark & light meteorological contrast */
+.heeler-osm-dark {
+  filter: invert(100%) hue-rotate(180deg) brightness(86%) contrast(94%) saturate(22%);
+}
+
+.heeler-osm-light {
+  filter: saturate(28%) brightness(102%) contrast(96%);
+}
+
+.heeler-tooltip {
+  background: rgba(15, 23, 42, 0.94) !important;
+  color: #f8fafc !important;
+  border: 1px solid rgba(56, 189, 248, 0.35) !important;
+  border-radius: 8px !important;
+  padding: 6px 10px !important;
+  font-size: 12px !important;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35) !important;
+}
+
+html.ui-editorial .heeler-tooltip {
+  background: rgba(24, 26, 29, 0.95) !important;
+  border: 1px solid rgba(130, 184, 217, 0.3) !important;
+}
+
+.heeler-tooltip::before {
+  display: none !important;
+}
+
+.heeler-city-label {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  pointer-events: none !important;
+  white-space: nowrap;
+}
+
+.heeler-city-label-dark {
+  color: #f1f5f9;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  text-shadow:
+    0 1px 3px rgba(2, 6, 23, 0.95),
+    0 0 6px rgba(2, 6, 23, 0.95),
+    1px 0 2px rgba(2, 6, 23, 0.9),
+    -1px 0 2px rgba(2, 6, 23, 0.9);
+}
+
+.heeler-city-label-light {
+  color: #0f172a;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  text-shadow:
+    0 1px 2px rgba(255, 255, 255, 0.95),
+    0 0 5px rgba(255, 255, 255, 0.95),
+    1px 0 2px rgba(255, 255, 255, 0.9),
+    -1px 0 2px rgba(255, 255, 255, 0.9);
+}

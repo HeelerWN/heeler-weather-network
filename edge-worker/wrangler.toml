@@ -1,0 +1,9 @@
+name = "heeler-weather-edge-failover"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+[vars]
+# Set this to your Cloudflare Tunnel origin URL when you deploy (e.g. https://origin.heelerwn.com)
+ORIGIN_API_URL = "http://127.0.0.1:8000"
+ORIGIN_TIMEOUT_MS = "8000"
+NWS_USER_AGENT = "HeelerWeatherNetwork-Edge/1.0 (https://heelerwn.com)"

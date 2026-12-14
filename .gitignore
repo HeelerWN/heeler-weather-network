@@ -1,0 +1,34 @@
+# Rust build artifacts
+target/
+backend-rs/target/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+
+# Node / Frontend build artifacts
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# Python virtualenv & cache
+.venv/
+__pycache__/
+*.py[cod]
+
+# Runtime SQLite caches & rendered radar image caches
+*.db
+*.db-shm
+*.db-wal
+backend-rs/data/radar_cache/
+
+# Secrets & local environment overrides
+.env
+.env.*
+*.env
+!*.env.example
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.swp
+*~

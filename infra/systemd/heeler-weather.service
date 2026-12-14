@@ -1,0 +1,22 @@
+[Unit]
+Description=Heeler Weather Network — Autonomous Rust API, Scheduler & Web App
+After=network-online.target ollama.service
+Wants=network-online.target ollama.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/HeelerWN/Desktop/HeelerWN AI systm/backend-rs
+ExecStart="/home/HeelerWN/Desktop/HeelerWN AI systm/backend-rs/target/release/heeler-weather-backend"
+Environment=HEELER_BIND_ADDR=127.0.0.1:8000
+Environment=HEELER_OLLAMA_URL=http://127.0.0.1:11434
+Environment=HEELER_PRIMARY_MODEL=gemma4:26b
+Environment="HEELER_DATA_DIR=/home/HeelerWN/Desktop/HeelerWN AI systm/backend-rs/data"
+Environment="HEELER_FRONTEND_DIR=/home/HeelerWN/Desktop/HeelerWN AI systm/frontend/dist"
+Environment="HEELER_PYTHON_BIN=/home/HeelerWN/Desktop/HeelerWN AI systm/backend/.venv/bin/python"
+Environment="HEELER_RADAR_SCRIPT=/home/HeelerWN/Desktop/HeelerWN AI systm/backend/radar_worker.py"
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

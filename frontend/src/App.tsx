@@ -1,0 +1,814 @@
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import {
+  BookOpen,
+  Check,
+  CloudRain,
+  Contrast,
+  Flame,
+  Home,
+  Info,
+  Monitor,
+  Moon,
+  RefreshCw,
+  Share2,
+  ShieldAlert,
+  Smartphone,
+  Sun,
+  SunMedium,
+  Tablet,
+} from 'lucide-react';
+import { api } from './api';
+import { AlertBar } from './components/AlertBar';
+import { LocationSearch } from './components/LocationSearch';
+import {
+  buildPublicShareUrl,
+  desktopInvoke,
+  desktopListen,
+  isTauriDesktop,
+  setDesktopApiBase,
+  syncDesktopMonitorLocation,
+} from './desktop';
+import { HomePage } from './pages/HomePage';
+
+// Lazy-load secondary tabs so initial Home load downloads & parses minimal JavaScript
+const PrecipPage = lazy(() => import('./pages/PrecipPage').then((m) => ({ default: m.PrecipPage })));
+const SeverePage = lazy(() => import('./pages/SeverePage').then((m) => ({ default: m.SeverePage })));
+const DroughtPage = lazy(() => import('./pages/DroughtPage').then((m) => ({ default: m.DroughtPage })));
+const WildfirePage = lazy(() => import('./pages/WildfirePage').then((m) => ({ default: m.WildfirePage })));
+const AboutPage = lazy(() => import('./pages/AboutPage').then((m) => ({ default: m.AboutPage })));
+const LearnPage = lazy(() => import('./pages/LearnPage').then((m) => ({ default: m.LearnPage })));
+import type {
+  AboutResponse,
+  AirQualityResponse,
+  AlertItem,
+  DomainGeoJson,
+  DroughtResponse,
+  HomeResponse,
+  LocationSpec,
+  PrecipMapResponse,
+  SevereMapResponse,
+  ThemeMode,
+  ViewMode,
+  WildfireResponse,
+} from './types';
+
+type TabId = 'home' | 'precip' | 'severe' | 'drought' | 'wildfire' | 'about' | 'learn';
+
+export function App() {
+  // 3-way color theme (Dark / Medium / Light) — defaults to Dark, persisted in localStorage
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    const saved = localStorage.getItem('heeler_theme');
+    if (saved === 'dark' || saved === 'medium' || saved === 'light') return saved;
+    return 'dark';
+  });
+  const dark = theme !== 'light';
+
+  // Device layout view mode (Desktop / Tablet / Phone) — auto-detected on first visit, manually switchable on top bar
+  const [viewMode, setViewMode] = useState<ViewMode>(() => {
+    const saved = localStorage.getItem('heeler_view_mode');
+    if (saved === 'desktop' || saved === 'tablet' || saved === 'phone') return saved;
+    if (typeof window !== 'undefined') {
+      if (window.innerWidth < 640) return 'phone';
+      if (window.innerWidth < 1024) return 'tablet';
+    }
+    return 'desktop';
+  });
+
+  const [activeTab, setActiveTab] = useState<TabId>(() => {
+    if (typeof window !== 'undefined') {
+      const t = new URLSearchParams(window.location.search).get('tab');
+      if (t === 'home' || t === 'precip' || t === 'severe' || t === 'drought' || t === 'wildfire' || t === 'about' || t === 'learn') {
+        return t;
+      }
+    }
+    return 'home';
+  });
+  const [locations, setLocations] = useState<LocationSpec[]>([]);
+  const [selectedLoc, setSelectedLoc] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      const l = new URLSearchParams(window.location.search).get('loc');
+      if (l) return l;
+    }
+    return 'beebe-ar';
+  });
+  const [customCoords, setCustomCoords] = useState<{ lat: number; lon: number } | null>(() => {
+    if (typeof window !== 'undefined') {
+      const sp = new URLSearchParams(window.location.search);
+      const lat = Number(sp.get('lat'));
+      const lon = Number(sp.get('lon'));
+      if (Number.isFinite(lat) && Number.isFinite(lon) && lat >= 32.29 && lat <= 37.21 && lon >= -95.52 && lon <= -88.79) {
+        return { lat, lon };
+      }
+    }
+    return null;
+  });
+  const [simulateFailover, setSimulateFailover] = useState<boolean>(false);
+  const [copiedLink, setCopiedLink] = useState<boolean>(false);
+  const [aqiData, setAqiData] = useState<AirQualityResponse | null>(null);
+  const [liveAlerts, setLiveAlerts] = useState<AlertItem[]>([]);
+  const [tabVisible, setTabVisible] = useState<boolean>(
+    typeof document !== 'undefined' ? !document.hidden : true
+  );
+  const lastHomeFetchRef = useRef<number>(0);
+
+  // Track browser tab visibility so hidden/minimized tabs consume zero background network/CPU
+  useEffect(() => {
+    const onVis = () => setTabVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
+
+  const [domainGeo, setDomainGeo] = useState<DomainGeoJson | null>(null);
+  const [homeData, setHomeData] = useState<HomeResponse | null>(null);
+  const [homeLoading, setHomeLoading] = useState<boolean>(true);
+  const [homeError, setHomeError] = useState<string | null>(null);
+
+  const [precipTimeframe, setPrecipTimeframe] = useState<string>('1d');
+  const [precipType, setPrecipType] = useState<string>('all');
+  const [precipData, setPrecipData] = useState<PrecipMapResponse | null>(null);
+  const [precipLoading, setPrecipLoading] = useState<boolean>(false);
+
+  const [severeData, setSevereData] = useState<SevereMapResponse | null>(null);
+  const [severeLoading, setSevereLoading] = useState<boolean>(false);
+
+  const [droughtData, setDroughtData] = useState<DroughtResponse | null>(null);
+  const [droughtLoading, setDroughtLoading] = useState<boolean>(false);
+
+  const [wildfireData, setWildfireData] = useState<WildfireResponse | null>(null);
+  const [wildfireLoading, setWildfireLoading] = useState<boolean>(false);
+
+  const [aboutData, setAboutData] = useState<AboutResponse | null>(null);
+
+  useEffect(() => {
+    document.documentElement.classList.add('ui-editorial');
+    document.documentElement.classList.toggle('dark', theme !== 'light');
+    document.documentElement.classList.toggle('theme-medium', theme === 'medium');
+    localStorage.setItem('heeler_theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem('heeler_view_mode', viewMode);
+  }, [viewMode]);
+
+  // Keep browser URL cleanly synced so any hometown forecast or tab can be bookmarked or shared
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const sp = new URLSearchParams();
+    if (customCoords) {
+      sp.set('lat', customCoords.lat.toFixed(4));
+      sp.set('lon', customCoords.lon.toFixed(4));
+    } else if (selectedLoc !== 'beebe-ar') {
+      sp.set('loc', selectedLoc);
+    }
+    if (activeTab !== 'home') {
+      sp.set('tab', activeTab);
+    }
+    const qs = sp.toString();
+    const nextUrl = qs ? `${window.location.pathname}?${qs}` : window.location.pathname;
+    window.history.replaceState(null, '', nextUrl);
+  }, [selectedLoc, customCoords, activeTab]);
+
+  // Fetch lightweight 60-min cached Air Quality Index for active forecast point
+  useEffect(() => {
+    const lat = homeData?.location.lat ?? customCoords?.lat;
+    const lon = homeData?.location.lon ?? customCoords?.lon;
+    if (lat == null || lon == null) return;
+    let cancelled = false;
+    api
+      .aqi(lat, lon)
+      .then((res) => {
+        if (!cancelled) setAqiData(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [homeData?.location.lat, homeData?.location.lon, customCoords?.lat, customCoords?.lon]);
+
+  const handleCopyShareLink = () => {
+    if (typeof window === 'undefined') return;
+    navigator.clipboard?.writeText(buildPublicShareUrl()).catch(() => {});
+    setCopiedLink(true);
+    window.setTimeout(() => setCopiedLink(false), 1800);
+  };
+
+  // Native Desktop (Tauri v2) integration: sync hometown to Rust tray monitor & handle tray commands
+  useEffect(() => {
+    if (!isTauriDesktop()) return;
+    let active = true;
+    const unsubs: Array<() => void> = [];
+
+    // Pull configured server URL from native config.json on startup
+    desktopInvoke<{ server_url: string }>('get_desktop_config').then((cfg) => {
+      if (active && cfg?.server_url) {
+        setDesktopApiBase(cfg.server_url);
+      }
+    });
+
+    desktopListen<string>('heeler://server-changed', (newUrl) => {
+      if (!active || !newUrl) return;
+      setDesktopApiBase(newUrl);
+      window.location.reload();
+    }).then((u) => unsubs.push(u));
+
+    desktopListen('heeler://open-radar', () => {
+      if (!active) return;
+      setActiveTab('home');
+      window.setTimeout(() => {
+        document.getElementById('live-radar-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 150);
+    }).then((u) => unsubs.push(u));
+
+    desktopListen('heeler://refresh-alerts', () => {
+      if (!active) return;
+      api
+        .alerts()
+        .then((res) => {
+          if (active && Array.isArray(res.alerts)) setLiveAlerts(res.alerts);
+        })
+        .catch(() => {});
+    }).then((u) => unsubs.push(u));
+
+    return () => {
+      active = false;
+      unsubs.forEach((fn) => fn());
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriDesktop() || !homeData?.location) return;
+    syncDesktopMonitorLocation({
+      name: homeData.location.name,
+      county: homeData.location.county,
+      lat: homeData.location.lat,
+      lon: homeData.location.lon,
+    });
+  }, [homeData?.location.name, homeData?.location.county, homeData?.location.lat, homeData?.location.lon]);
+
+  useEffect(() => {
+    api.locations().then((r) => setLocations(r.locations)).catch(console.error);
+    api.domainGeoJson().then(setDomainGeo).catch(console.error);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    setHomeLoading(true);
+    setHomeError(null);
+    const req = customCoords
+      ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover)
+      : api.home(selectedLoc, simulateFailover);
+    req
+      .then((d) => {
+        if (!cancelled) {
+          setHomeData(d);
+          setLiveAlerts(d.alerts);
+          lastHomeFetchRef.current = Date.now();
+        }
+      })
+      .catch((e) => {
+        if (!cancelled) setHomeError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => {
+        if (!cancelled) setHomeLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedLoc, customCoords, simulateFailover]);
+
+  // Silent 15-minute Home auto-refresh (+ immediate catch-up if tab was hidden >= 15m)
+  useEffect(() => {
+    if (!tabVisible) return;
+    let cancelled = false;
+    const refreshSilent = () => {
+      const req = customCoords
+        ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover)
+        : api.home(selectedLoc, simulateFailover);
+      req
+        .then((d) => {
+          if (!cancelled) {
+            setHomeData(d);
+            setLiveAlerts(d.alerts);
+            lastHomeFetchRef.current = Date.now();
+          }
+        })
+        .catch(() => {});
+    };
+    if (lastHomeFetchRef.current > 0 && Date.now() - lastHomeFetchRef.current >= 900_000) {
+      refreshSilent();
+    }
+    const id = window.setInterval(refreshSilent, 900_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [tabVisible, selectedLoc, customCoords, simulateFailover]);
+
+  // Global sticky NWS Warning Bar auto-refresh every 2 minutes across ALL tabs (paused when hidden)
+  useEffect(() => {
+    if (!tabVisible) return;
+    let cancelled = false;
+    const pollAlerts = () => {
+      api
+        .alerts()
+        .then((res) => {
+          if (!cancelled && Array.isArray(res.alerts)) {
+            setLiveAlerts(res.alerts);
+          }
+        })
+        .catch(() => {});
+    };
+    const id = window.setInterval(pollAlerts, 120_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [tabVisible]);
+
+  const handleSelectMapPoint = (lat: number, lon: number) => {
+    setCustomCoords({ lat, lon });
+    if (activeTab !== 'home') {
+      setActiveTab('home');
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab !== 'precip') return;
+    let cancelled = false;
+    const load = (silent: boolean) => {
+      if (!silent) setPrecipLoading(true);
+      api
+        .precip(precipTimeframe, precipType, simulateFailover)
+        .then((d) => {
+          if (!cancelled) setPrecipData(d);
+        })
+        .catch(console.error)
+        .finally(() => {
+          if (!cancelled && !silent) setPrecipLoading(false);
+        });
+    };
+    load(Boolean(precipData));
+    if (!tabVisible) return () => { cancelled = true; };
+    const id = window.setInterval(() => load(true), 900_000); // Silent 15-min refresh
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [activeTab, precipTimeframe, precipType, simulateFailover, tabVisible]);
+
+  useEffect(() => {
+    if (activeTab !== 'severe') return;
+    let cancelled = false;
+    const load = (silent: boolean) => {
+      if (!silent) setSevereLoading(true);
+      api
+        .severe(simulateFailover)
+        .then((d) => {
+          if (!cancelled) setSevereData(d);
+        })
+        .catch(console.error)
+        .finally(() => {
+          if (!cancelled && !silent) setSevereLoading(false);
+        });
+    };
+    load(Boolean(severeData));
+    if (!tabVisible) return () => { cancelled = true; };
+    const id = window.setInterval(() => load(true), 900_000); // Silent 15-min refresh
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [activeTab, simulateFailover, tabVisible]);
+
+  useEffect(() => {
+    if (activeTab !== 'drought') return;
+    let cancelled = false;
+    const load = (silent: boolean) => {
+      if (!silent) setDroughtLoading(true);
+      api
+        .drought()
+        .then((d) => {
+          if (!cancelled) setDroughtData(d);
+        })
+        .catch(console.error)
+        .finally(() => {
+          if (!cancelled && !silent) setDroughtLoading(false);
+        });
+    };
+    if (!droughtData) load(false);
+    if (!tabVisible) return () => { cancelled = true; };
+    const id = window.setInterval(() => load(true), 3_600_000); // Silent 60-min refresh
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [activeTab, droughtData, tabVisible]);
+
+  useEffect(() => {
+    if (activeTab !== 'wildfire') return;
+    let cancelled = false;
+    const load = (silent: boolean) => {
+      if (!silent) setWildfireLoading(true);
+      api
+        .wildfire()
+        .then((d) => {
+          if (!cancelled) setWildfireData(d);
+        })
+        .catch(console.error)
+        .finally(() => {
+          if (!cancelled && !silent) setWildfireLoading(false);
+        });
+    };
+    if (!wildfireData) load(false);
+    if (!tabVisible) return () => { cancelled = true; };
+    const id = window.setInterval(() => load(true), 3_600_000); // Silent 60-min refresh
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [activeTab, wildfireData, tabVisible]);
+
+  useEffect(() => {
+    if (activeTab !== 'about') return;
+    let cancelled = false;
+    const load = () => {
+      api
+        .about()
+        .then((d) => {
+          if (!cancelled) setAboutData(d);
+        })
+        .catch(console.error);
+    };
+    if (!aboutData) load();
+    if (!tabVisible) return () => { cancelled = true; };
+    const id = window.setInterval(load, 3_600_000); // Silent 60-min scorecard refresh
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [activeTab, aboutData, tabVisible]);
+
+  const currentLocObj = locations.find((l) => l.id === selectedLoc);
+  const locationLabel = homeData
+    ? `${homeData.location.name}, ${homeData.location.state}`
+    : currentLocObj
+    ? `${currentLocObj.name}, ${currentLocObj.state}`
+    : 'Beebe, AR';
+  const activeMapPin = homeData
+    ? {
+        lat: homeData.location.lat,
+        lon: homeData.location.lon,
+        label: `${homeData.location.name}, ${homeData.location.state}`,
+      }
+    : null;
+
+  const tabs: { id: TabId; label: string; icon: React.ReactNode }[] = [
+    { id: 'home', label: 'Home', icon: <Home className="w-4 h-4" /> },
+    { id: 'precip', label: 'Precipitation', icon: <CloudRain className="w-4 h-4" /> },
+    { id: 'severe', label: 'Severe Weather', icon: <ShieldAlert className="w-4 h-4" /> },
+    { id: 'drought', label: 'Drought', icon: <SunMedium className="w-4 h-4" /> },
+    { id: 'wildfire', label: 'Wildfire & Burn Bans', icon: <Flame className="w-4 h-4" /> },
+    { id: 'about', label: 'About', icon: <Info className="w-4 h-4" /> },
+    { id: 'learn', label: 'Learn', icon: <BookOpen className="w-4 h-4" /> },
+  ];
+
+  const isAiLive = homeData?.meta.ai_active ?? !simulateFailover;
+  const isPhone = viewMode === 'phone';
+  const isTablet = viewMode === 'tablet';
+  const shellMaxWidth = isPhone
+    ? 'max-w-[440px]'
+    : isTablet
+    ? 'max-w-[880px]'
+    : 'max-w-[1520px]';
+
+  const deviceOptions: { id: ViewMode; label: string; icon: React.ReactNode }[] = [
+    { id: 'desktop', label: 'Desktop', icon: <Monitor className="w-3.5 h-3.5" /> },
+    { id: 'tablet', label: 'Tablet', icon: <Tablet className="w-3.5 h-3.5" /> },
+    { id: 'phone', label: 'Phone', icon: <Smartphone className="w-3.5 h-3.5" /> },
+  ];
+
+  return (
+    <div className="min-h-screen bg-[#f6f3ec] dark:bg-[#141517] text-[#1f1d1a] dark:text-[#edeae3] transition-colors flex flex-col">
+      {/* Sticky Top Chrome: NWS Warning Bar + Header & Tab Navigation follow together on scroll */}
+      <div className="sticky top-0 z-[1000] backdrop-blur-md">
+        <AlertBar alerts={liveAlerts.length > 0 ? liveAlerts : homeData?.alerts ?? []} locationLabel={locationLabel} />
+
+        {/* Warm Editorial Weather Desk Header & Navigation */}
+        <header className="border-b border-[#e2dcd0] dark:border-[#2b2e35] bg-[#faf8f4]/95 dark:bg-[#181a1e]/95">
+        <div
+          className={`${shellMaxWidth} mx-auto ${
+            isPhone ? 'px-3 py-2.5 gap-2' : 'px-4 py-3 gap-3'
+          } flex flex-wrap items-center justify-between transition-all`}
+        >
+          {/* Brand Masthead */}
+          <div className="flex items-center gap-3">
+            <div
+              className={`${
+                isPhone ? 'w-8 h-8' : 'w-9 h-9'
+              } rounded-full bg-[#efe8da] dark:bg-[#23262c] border border-[#ddd4c2] dark:border-[#343841] flex items-center justify-center shrink-0`}
+              aria-hidden="true"
+            >
+              <svg viewBox="0 0 24 24" className="w-5 h-5" fill="none">
+                <circle cx="12" cy="11" r="4.2" fill="#e5a44c" />
+                <path
+                  d="M4.5 16.2h15M6.8 19h10.4"
+                  stroke="#5b9ac0"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </div>
+            <div>
+              <h1
+                className={`font-editorial font-semibold ${
+                  isPhone ? 'text-base' : 'text-xl'
+                } leading-tight tracking-tight text-[#1f1d1a] dark:text-[#f5f2eb]`}
+              >
+                Heeler Weather Network
+              </h1>
+              <p className="text-[11px] text-[#6d665b] dark:text-[#98938a]">
+                {isAiLive
+                  ? 'Arkansas Local Weather Desk · Statewide + 50-Mile Coverage'
+                  : 'Arkansas Weather Desk · Official NWS Failover Active'}
+              </p>
+            </div>
+          </div>
+
+          {/* Right Controls: Dark/Light Mode, Device Mode, City Picker, Failover Test */}
+          <div className={`flex flex-wrap items-center ${isPhone ? 'gap-1.5 w-full justify-between' : 'gap-2'}`}>
+            {/* Dark / Medium / Light Mode Switcher */}
+            <div
+              role="group"
+              aria-label="Color theme"
+              className="inline-flex items-center rounded-xl p-0.5 border bg-[#efeae0] dark:bg-[#141517] border-[#ddd6c8] dark:border-[#2f333b]"
+            >
+              {(
+                [
+                  { id: 'dark', label: 'Dark', icon: <Moon className="w-3.5 h-3.5" /> },
+                  { id: 'medium', label: 'Medium', icon: <Contrast className="w-3.5 h-3.5" /> },
+                  { id: 'light', label: 'Light', icon: <Sun className="w-3.5 h-3.5" /> },
+                ] as { id: ThemeMode; label: string; icon: React.ReactNode }[]
+              ).map((opt) => {
+                const active = theme === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={active}
+                    title={`Switch to ${opt.label} mode`}
+                    onClick={() => setTheme(opt.id)}
+                    className={`inline-flex items-center gap-1 ${
+                      isPhone ? 'px-2 py-1 text-[11px]' : 'px-2.5 py-1 text-xs'
+                    } rounded-lg font-semibold transition cursor-pointer ${
+                      active
+                        ? 'bg-[#2c6e91] text-white shadow-sm'
+                        : 'text-[#5e584e] dark:text-[#98938a] hover:text-[#1f1d1a] dark:hover:text-white'
+                    }`}
+                  >
+                    {opt.icon}
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Desktop / Tablet / Phone Mode Switcher */}
+            <div
+              role="group"
+              aria-label="Device display mode"
+              className="inline-flex items-center rounded-xl p-0.5 border bg-[#efeae0] dark:bg-[#141517] border-[#ddd6c8] dark:border-[#2f333b]"
+            >
+              {deviceOptions.map((opt) => {
+                const active = viewMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={active}
+                    title={`Switch to ${opt.label} layout`}
+                    onClick={() => setViewMode(opt.id)}
+                    className={`inline-flex items-center gap-1 ${
+                      isPhone ? 'px-2 py-1 text-[11px]' : 'px-2.5 py-1 text-xs'
+                    } rounded-lg font-semibold transition cursor-pointer ${
+                      active
+                        ? 'bg-[#2c6e91] text-white shadow-sm'
+                        : 'text-[#5e584e] dark:text-[#98938a] hover:text-[#1f1d1a] dark:hover:text-white'
+                    }`}
+                  >
+                    {opt.icon}
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <LocationSearch
+              activeLabel={
+                homeData?.location.county
+                  ? `${locationLabel} (${homeData.location.county} Co.)`
+                  : locationLabel
+              }
+              activeLat={homeData?.location.lat ?? currentLocObj?.lat}
+              activeLon={homeData?.location.lon ?? currentLocObj?.lon}
+              activeName={homeData?.location.name ?? currentLocObj?.name}
+              activeState={homeData?.location.state ?? currentLocObj?.state}
+              activeCounty={homeData?.location.county ?? currentLocObj?.county}
+              activeHubId={!customCoords ? selectedLoc : undefined}
+              isPhone={isPhone}
+              onSelectHub={(hubId) => {
+                setCustomCoords(null);
+                setSelectedLoc(hubId);
+              }}
+              onSelectCoords={(lat, lon) => {
+                setCustomCoords({ lat, lon });
+                if (activeTab !== 'home') setActiveTab('home');
+              }}
+            />
+
+            <button
+              type="button"
+              onClick={handleCopyShareLink}
+              title="Copy shareable link to this hometown forecast"
+              aria-label="Copy shareable link"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer bg-[#efeae0] dark:bg-[#141517] text-[#5e584e] dark:text-[#b4afa5] border-[#ddd6c8] dark:border-[#2f333b] hover:border-[#2c6e91] dark:hover:border-[#82b8d9]"
+            >
+              {copiedLink ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-500" />
+                  {!isPhone && <span className="text-emerald-600 dark:text-emerald-400">Copied</span>}
+                </>
+              ) : (
+                <>
+                  <Share2 className="w-3.5 h-3.5" />
+                  {!isPhone && <span>Share</span>}
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSimulateFailover((v) => !v)}
+              title="Toggle simulated AI outage to verify automatic NWS failover"
+              className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                simulateFailover
+                  ? 'bg-[#c97e35] text-white border-[#c97e35]'
+                  : 'bg-[#efeae0] dark:bg-[#141517] text-[#5e584e] dark:text-[#b4afa5] border-[#ddd6c8] dark:border-[#2f333b] hover:border-[#c97e35]/60'
+              }`}
+            >
+              {simulateFailover ? 'Exit Failover' : isPhone ? 'Failover' : 'Test NWS Failover'}
+            </button>
+          </div>
+        </div>
+
+        {/* Clean Editorial Underline Navigation */}
+        <div className={`${shellMaxWidth} mx-auto ${isPhone ? 'px-3' : 'px-4'} transition-all`}>
+          <nav className="flex items-center gap-1 overflow-x-auto" aria-label="Primary navigation">
+            {tabs.map((t) => {
+              const active = activeTab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setActiveTab(t.id)}
+                  className={`inline-flex items-center gap-1.5 ${
+                    isPhone ? 'px-2.5 py-2 text-xs' : 'px-3.5 py-2.5 text-sm'
+                  } font-medium whitespace-nowrap border-b-2 transition cursor-pointer ${
+                    active
+                      ? 'border-[#2c6e91] dark:border-[#e5a852] text-[#1f1d1a] dark:text-[#f5f2eb] font-semibold'
+                      : 'border-transparent text-[#6d665b] dark:text-[#98938a] hover:text-[#1f1d1a] dark:hover:text-[#e6e2da]'
+                  }`}
+                >
+                  {t.icon}
+                  {t.label}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+      </header>
+      </div>
+
+      {/* Main Content */}
+      <main
+        className={`flex-1 ${shellMaxWidth} w-full mx-auto ${
+          isPhone
+            ? 'px-3 py-4 border-x border-[#e2dcd0]/70 dark:border-[#2b2e35]/80 shadow-xl'
+            : isTablet
+            ? 'px-3.5 py-5 border-x border-[#e2dcd0]/50 dark:border-[#2b2e35]/60'
+            : 'px-4 py-6'
+        } transition-all`}
+      >
+        {activeTab === 'home' && (
+          <>
+            {homeLoading && !homeData ? (
+              <div className="rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-14 text-center space-y-3">
+                <RefreshCw className="w-7 h-7 text-[#5b9ac0] animate-spin mx-auto" />
+                <p className="text-sm font-semibold text-[#3d3933] dark:text-[#e6e2da]">
+                  Preparing local probabilistic forecast for {locationLabel}...
+                </p>
+              </div>
+            ) : homeError && !homeData ? (
+              <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 text-sm text-rose-300">
+                Failed to load forecast: {homeError}
+              </div>
+            ) : (
+              homeData && (
+                <HomePage
+                  data={homeData}
+                  aqi={aqiData}
+                  dark={dark}
+                  viewMode={viewMode}
+                  domainGeo={domainGeo}
+                  onSelectPoint={handleSelectMapPoint}
+                  onOpenSevereTab={() => setActiveTab('severe')}
+                />
+              )
+            )}
+          </>
+        )}
+
+        {activeTab !== 'home' && (
+          <Suspense
+            fallback={
+              <div className="rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-12 text-center text-sm text-[#6d665b] dark:text-[#98938a]">
+                Loading view...
+              </div>
+            }
+          >
+            {activeTab === 'precip' && (
+              <PrecipPage
+                data={precipData}
+                loading={precipLoading}
+                timeframe={precipTimeframe}
+                precipType={precipType}
+                onChangeTimeframe={setPrecipTimeframe}
+                onChangePrecipType={setPrecipType}
+                dark={dark}
+                viewMode={viewMode}
+                domainGeo={domainGeo}
+                onSelectPoint={handleSelectMapPoint}
+                selectedPoint={activeMapPin}
+              />
+            )}
+
+            {activeTab === 'severe' && (
+              <SeverePage
+                data={severeData}
+                loading={severeLoading}
+                dark={dark}
+                viewMode={viewMode}
+                domainGeo={domainGeo}
+                onSelectPoint={handleSelectMapPoint}
+                selectedPoint={activeMapPin}
+              />
+            )}
+
+            {activeTab === 'drought' && (
+              <DroughtPage
+                data={droughtData}
+                loading={droughtLoading}
+                dark={dark}
+                viewMode={viewMode}
+                domainGeo={domainGeo}
+                onSelectPoint={handleSelectMapPoint}
+                selectedPoint={activeMapPin}
+              />
+            )}
+
+            {activeTab === 'wildfire' && (
+              <WildfirePage
+                data={wildfireData}
+                aqi={aqiData}
+                locationLabel={locationLabel}
+                loading={wildfireLoading}
+                dark={dark}
+                viewMode={viewMode}
+                domainGeo={domainGeo}
+                onSelectPoint={handleSelectMapPoint}
+                selectedPoint={activeMapPin}
+              />
+            )}
+
+            {activeTab === 'about' && <AboutPage data={aboutData} />}
+
+            {activeTab === 'learn' && <LearnPage />}
+          </Suspense>
+        )}
+      </main>
+
+      {/* Footer */}
+      <footer className="border-t border-[#e2dcd0] dark:border-[#2b2e35] py-4 px-4 text-xs text-[#6d665b] dark:text-[#98938a]">
+        <div className={`${shellMaxWidth} mx-auto flex flex-wrap items-center justify-between gap-2`}>
+          <span>
+            Heeler Weather Network · 100% FOSS Local Weather Desk · Arkansas + 50-Mile Border Coverage
+          </span>
+          <span>
+            Independent probabilistic guidance — always follow official NWS warnings for life-safety actions.
+          </span>
+        </div>
+      </footer>
+    </div>
+  );
+}
+
+export default App;

@@ -1,0 +1,675 @@
+import { useEffect, useMemo, useState } from 'react';
+import L from 'leaflet';
+import { CloudRain, ExternalLink, Sparkles, Waves } from 'lucide-react';
+import { api } from '../api';
+import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
+import type {
+  DomainGeoJson,
+  PrecipMapResponse,
+  PrecipPoint,
+  RiverGauge,
+  RiversResponse,
+  ViewMode,
+} from '../types';
+
+function riverCategoryMeta(cat?: string | null): { label: string; color: string; elevated: boolean } {
+  switch (cat) {
+    case 'major':
+      return { label: 'Major Flood', color: '#a855f7', elevated: true };
+    case 'moderate':
+      return { label: 'Moderate Flood', color: '#ef4444', elevated: true };
+    case 'minor':
+      return { label: 'Minor Flood', color: '#f97316', elevated: true };
+    case 'action':
+      return { label: 'Action Stage', color: '#eab308', elevated: true };
+    case 'no_flooding':
+      return { label: 'Normal', color: '#38bdf8', elevated: false };
+    default:
+      return { label: 'Monitored', color: '#64748b', elevated: false };
+  }
+}
+
+function effectiveRiverCat(g: RiverGauge): string {
+  const rank = (c?: string | null) =>
+    c === 'major' ? 0 : c === 'moderate' ? 1 : c === 'minor' ? 2 : c === 'action' ? 3 : c === 'no_flooding' ? 4 : 5;
+  return rank(g.forecast_category) < rank(g.observed_category)
+    ? g.forecast_category || g.observed_category
+    : g.observed_category;
+}
+
+interface Props {
+  data: PrecipMapResponse | null;
+  loading: boolean;
+  timeframe: string;
+  precipType: string;
+  onChangeTimeframe: (tf: string) => void;
+  onChangePrecipType: (pt: string) => void;
+  dark: boolean;
+  viewMode: ViewMode;
+  domainGeo: DomainGeoJson | null;
+  onSelectPoint: (lat: number, lon: number) => void;
+  selectedPoint: { lat: number; lon: number; label?: string } | null;
+}
+
+// Wide geographic envelope extending cleanly past Arkansas + 50-mile buffer so colors fill the entire visible map
+const SURFACE_BOUNDS = {
+  south: 30.8,
+  north: 38.8,
+  west: -97.2,
+  east: -87.2,
+};
+
+interface PrecipBand {
+  min: number;
+  label: string;
+  hex: string;
+  rgba: [number, number, number, number];
+}
+
+// Official National Weather Service / WPC QPF precipitation color ramp (green -> blue -> purple -> magenta -> red -> orange -> yellow)
+const PRECIP_BANDS: PrecipBand[] = [
+  { min: 0.01, label: '0.01–0.10"', hex: '#7fff7f', rgba: [127, 255, 127, 138] },
+  { min: 0.10, label: '0.10–0.25"', hex: '#00cd00', rgba: [0, 205, 0, 165] },
+  { min: 0.25, label: '0.25–0.50"', hex: '#008b00', rgba: [0, 139, 0, 182] },
+  { min: 0.50, label: '0.50–0.75"', hex: '#1e90ff', rgba: [30, 144, 255, 190] },
+  { min: 0.75, label: '0.75–1.00"', hex: '#0000ee', rgba: [0, 0, 238, 196] },
+  { min: 1.00, label: '1.0–1.5"', hex: '#8b00ff', rgba: [139, 0, 255, 204] },
+  { min: 1.50, label: '1.5–2.0"', hex: '#ff00ff', rgba: [255, 0, 255, 210] },
+  { min: 2.00, label: '2.0–3.0"', hex: '#a50021', rgba: [165, 0, 33, 218] },
+  { min: 3.00, label: '3.0–4.0"', hex: '#ff0000', rgba: [255, 0, 0, 222] },
+  { min: 4.00, label: '4.0–6.0"', hex: '#ff8c00', rgba: [255, 140, 0, 226] },
+  { min: 6.00, label: '6.0"+', hex: '#ffff00', rgba: [255, 255, 0, 232] },
+];
+
+function bandIndexForInches(val: number): number {
+  if (val < PRECIP_BANDS[0].min) return -1;
+  for (let i = PRECIP_BANDS.length - 1; i >= 0; i--) {
+    if (val >= PRECIP_BANDS[i].min) return i;
+  }
+  return -1;
+}
+
+function latToMercY(latDeg: number): number {
+  const rad = (latDeg * Math.PI) / 180;
+  return 6378137 * Math.log(Math.tan(Math.PI / 4 + rad / 2));
+}
+
+function mercYToLat(y: number): number {
+  return ((2 * Math.atan(Math.exp(y / 6378137)) - Math.PI / 2) * 180) / Math.PI;
+}
+
+function interpolatePrecipAt(
+  lat: number,
+  lon: number,
+  samples: { lat: number; lon: number; val: number }[]
+): number {
+  const cosLat = Math.cos((lat * Math.PI) / 180);
+  // Smooth Shepard IDW with slight regularization so contours flow naturally between towns
+  const reg = 0.035; // ~20 km smoothing kernel
+  let wSum = 0;
+  let vSum = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    const dx = (lon - s.lon) * cosLat;
+    const dy = lat - s.lat;
+    const d2 = dx * dx + dy * dy + reg;
+    const w = 1 / (d2 * Math.sqrt(d2)); // power 3.0 smooth kernel
+    wSum += w;
+    vSum += w * s.val;
+  }
+  return wSum > 0 ? vSum / wSum : 0;
+}
+
+/**
+ * Renders a full-map, Web Mercator-aligned filled QPF precipitation contour surface
+ * with crisp isohyet band boundaries covering the entire visible map canvas.
+ */
+function buildPrecipSurfaceDataUrl(
+  points: PrecipPoint[],
+  mode: 'likely' | 'worst'
+): string | null {
+  if (!points.length || typeof document === 'undefined') return null;
+
+  const samples = points.map((p) => ({
+    lat: p.lat,
+    lon: p.lon,
+    val:
+      mode === 'likely'
+        ? (p.most_likely_min_in + p.most_likely_max_in) * 0.5
+        : (p.worst_case_min_in + p.worst_case_max_in) * 0.5,
+  }));
+
+  const width = 340;
+  const height = 280;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const ySouth = latToMercY(SURFACE_BOUNDS.south);
+  const yNorth = latToMercY(SURFACE_BOUNDS.north);
+  const lats = new Float64Array(height);
+  for (let py = 0; py < height; py++) {
+    const frac = py / (height - 1);
+    lats[py] = mercYToLat(yNorth + (ySouth - yNorth) * frac);
+  }
+  const lons = new Float64Array(width);
+  for (let px = 0; px < width; px++) {
+    const frac = px / (width - 1);
+    lons[px] = SURFACE_BOUNDS.west + (SURFACE_BOUNDS.east - SURFACE_BOUNDS.west) * frac;
+  }
+
+  // Pass 1: Compute discrete precipitation band index per Web Mercator pixel
+  const bandGrid = new Int8Array(width * height);
+  for (let py = 0; py < height; py++) {
+    const lat = lats[py];
+    const rowOff = py * width;
+    for (let px = 0; px < width; px++) {
+      const val = interpolatePrecipAt(lat, lons[px], samples);
+      bandGrid[rowOff + px] = bandIndexForInches(val);
+    }
+  }
+
+  // Pass 2: Colorize pixels + draw subtle isohyet contour lines at band transitions
+  const imgData = ctx.createImageData(width, height);
+  const data = imgData.data;
+  for (let py = 0; py < height; py++) {
+    const rowOff = py * width;
+    for (let px = 0; px < width; px++) {
+      const idx = rowOff + px;
+      const b = bandGrid[idx];
+      if (b < 0) continue;
+
+      const isEdge =
+        (px + 1 < width && bandGrid[idx + 1] !== b) ||
+        (py + 1 < height && bandGrid[idx + width] !== b);
+
+      const [r, g, bl, a] = PRECIP_BANDS[b].rgba;
+      const p4 = idx * 4;
+      if (isEdge) {
+        // Subtle crisp contour edge between rainfall bands
+        data[p4] = Math.round(r * 0.65);
+        data[p4 + 1] = Math.round(g * 0.65);
+        data[p4 + 2] = Math.round(bl * 0.65);
+        data[p4 + 3] = Math.min(245, a + 28);
+      } else {
+        data[p4] = r;
+        data[p4 + 1] = g;
+        data[p4 + 2] = bl;
+        data[p4 + 3] = a;
+      }
+    }
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+  return canvas.toDataURL('image/png');
+}
+
+interface CursorReadout {
+  lat: number;
+  lon: number;
+  valIn: number;
+  bandLabel: string;
+  nearestCity: string;
+  nearestRange: string;
+  dominantType: string;
+}
+
+export function PrecipPage({
+  data,
+  loading,
+  timeframe,
+  precipType,
+  onChangeTimeframe,
+  onChangePrecipType,
+  dark,
+  viewMode,
+  domainGeo,
+  onSelectPoint,
+  selectedPoint,
+}: Props) {
+  const [likelyHover, setLikelyHover] = useState<CursorReadout | null>(null);
+  const [worstHover, setWorstHover] = useState<CursorReadout | null>(null);
+  const [rivers, setRivers] = useState<RiversResponse | null>(null);
+  const [showRivers, setShowRivers] = useState<boolean>(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadRivers = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      api
+        .rivers()
+        .then((res) => {
+          if (!cancelled) setRivers(res);
+        })
+        .catch(() => {});
+    };
+    loadRivers();
+    const id = window.setInterval(loadRivers, 900_000); // Silent 15-min river gauge refresh
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[460px]' : 'h-[580px]';
+  const mapZoom = viewMode === 'phone' ? 6.2 : 7.0;
+  const tfLabel =
+    timeframe === '3d' ? '3-Day (72h)' : timeframe === '7d' ? '7-Day / Event Total' : '1-Day (24h)';
+
+  // Precompute both full-map continuous contour PNGs whenever data changes (~12ms each)
+  const likelySurfaceUrl = useMemo(
+    () => (data?.points?.length ? buildPrecipSurfaceDataUrl(data.points, 'likely') : null),
+    [data]
+  );
+  const worstSurfaceUrl = useMemo(
+    () => (data?.points?.length ? buildPrecipSurfaceDataUrl(data.points, 'worst') : null),
+    [data]
+  );
+
+  const renderSurfaceAndHover = (
+    surfaceUrl: string | null,
+    mode: 'likely' | 'worst',
+    setHover: (r: CursorReadout | null) => void,
+    map: L.Map,
+    grp: L.LayerGroup
+  ) => {
+    if (!data?.points?.length || !surfaceUrl) return;
+
+    const bounds: L.LatLngBoundsExpression = [
+      [SURFACE_BOUNDS.south, SURFACE_BOUNDS.west],
+      [SURFACE_BOUNDS.north, SURFACE_BOUNDS.east],
+    ];
+
+    // Full-map color-filled contour overlay placed in surfacePane (below county/state borders & town labels)
+    L.imageOverlay(surfaceUrl, bounds, {
+      pane: 'surfacePane',
+      opacity: dark ? 0.78 : 0.72,
+      interactive: false,
+    }).addTo(grp);
+
+    const samples = data.points.map((p) => ({
+      lat: p.lat,
+      lon: p.lon,
+      val:
+        mode === 'likely'
+          ? (p.most_likely_min_in + p.most_likely_max_in) * 0.5
+          : (p.worst_case_min_in + p.worst_case_max_in) * 0.5,
+    }));
+
+    const arPoints = data.points.filter((p) => p.in_arkansas);
+
+    // Lightweight transparent interactive layer for instant cursor amount readout anywhere on the map
+    const hitRect = L.rectangle(bounds, {
+      stroke: false,
+      fillOpacity: 0,
+      interactive: true,
+    });
+    hitRect.on('mousemove', (e: L.LeafletMouseEvent) => {
+      const { lat, lng } = e.latlng;
+      const valIn = interpolatePrecipAt(lat, lng, samples);
+      const bIdx = bandIndexForInches(valIn);
+      let nearest = arPoints[0] ?? data.points[0];
+      let bestD2 = Infinity;
+      for (const p of arPoints) {
+        const d2 = (p.lat - lat) ** 2 + (p.lon - lng) ** 2;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          nearest = p;
+        }
+      }
+      setHover({
+        lat,
+        lon: lng,
+        valIn,
+        bandLabel: bIdx >= 0 ? PRECIP_BANDS[bIdx].label : 'Dry (<0.01")',
+        nearestCity: `${nearest.name}, ${nearest.state}`,
+        nearestRange: mode === 'likely' ? nearest.most_likely_label : nearest.worst_case_label,
+        dominantType: nearest.dominant_type,
+      });
+    });
+    hitRect.on('mouseout', () => setHover(null));
+    hitRect.addTo(grp);
+
+    // Optional live NOAA NWPS River & Flood Gauges overlay
+    if (showRivers && rivers?.gauges?.length) {
+      for (const g of rivers.gauges) {
+        const effCat = effectiveRiverCat(g);
+        const meta = riverCategoryMeta(effCat);
+        const marker = L.circleMarker([g.lat, g.lon], {
+          pane: 'alertPane',
+          radius: meta.elevated ? 6.5 : 3.5,
+          color: '#0f172a',
+          weight: meta.elevated ? 1.8 : 1.1,
+          fillColor: meta.color,
+          fillOpacity: meta.elevated ? 0.95 : 0.78,
+        });
+        const obsStr = g.observed_ft != null ? `${g.observed_ft.toFixed(2)} ${g.observed_unit}` : 'N/A';
+        const fcStr = g.forecast_ft != null ? `${g.forecast_ft.toFixed(2)} ${g.observed_unit}` : null;
+        marker.bindTooltip(
+          `<div class="font-bold" style="color:${meta.color}">${g.name} (${g.lid})</div><div class="text-[11px] text-slate-200">Status: <strong>${meta.label}</strong> · Obs: ${obsStr}${fcStr ? ` · Fcst: ${fcStr}` : ''}</div>`,
+          { direction: 'top', className: 'heeler-tooltip' }
+        );
+        marker.bindPopup(
+          `<div style="min-width:200px;font-family:system-ui,sans-serif;font-size:12px;line-height:1.4;">
+            <div style="font-weight:800;color:${meta.color};margin-bottom:2px;">${g.name}</div>
+            <div style="font-size:11px;color:#cbd5e1;">NOAA Gauge <strong>${g.lid}</strong> (${g.state}) · ${meta.label}</div>
+            <div style="font-size:11px;color:#e2e8f0;margin-top:4px;"><strong>Observed:</strong> ${obsStr}${fcStr ? `<br/><strong>Forecast Peak:</strong> ${fcStr}` : ''}</div>
+            <div style="margin-top:6px;"><a href="${g.detail_url}" target="_blank" rel="noreferrer" style="color:#38bdf8;font-weight:700;text-decoration:underline;">Open NOAA Hydrograph ↗</a></div>
+          </div>`,
+          { className: 'heeler-tooltip' }
+        );
+        marker.addTo(grp);
+      }
+    }
+  };
+
+  const renderHoverHud = (hover: CursorReadout | null, label: string) =>
+    hover ? (
+      <div className="rounded-xl bg-slate-950/90 backdrop-blur border border-white/15 px-3 py-1.5 shadow-lg text-[11px] tabular-nums">
+        <div className="font-bold text-white">
+          {label}: <span className="text-[#82b8d9] font-mono">~{hover.valIn.toFixed(2)}&quot;</span>{' '}
+          <span className="text-slate-300 font-normal">({hover.bandLabel})</span>
+        </div>
+        <div className="text-[10px] text-slate-300">
+          Near {hover.nearestCity}: <strong className="font-mono text-[#e5a852]">{hover.nearestRange}</strong> ·{' '}
+          {hover.dominantType}
+          <button
+            type="button"
+            aria-pressed={showRivers}
+            onClick={() => setShowRivers((v) => !v)}
+            title="Toggle live NOAA NWPS Arkansas River & Flood Gauges on maps"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+              showRivers
+                ? 'bg-sky-600/15 text-sky-700 dark:text-sky-300 border-sky-500/40'
+                : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
+            }`}
+          >
+            <Waves className="w-3.5 h-3.5" />
+            River Gauges{rivers ? ` (${rivers.gauges.length})` : ''}
+          </button>
+        </div>
+      </div>
+    ) : (
+      <div className="rounded-lg bg-slate-950/80 border border-white/10 px-2.5 py-1 text-[10px] text-slate-300">
+        Hover anywhere on map for interpolated accumulation
+      </div>
+    );
+
+  const legendEl = (
+    <div className="flex flex-wrap items-center gap-2.5 text-xs">
+      <span className="font-semibold text-slate-600 dark:text-slate-300">Accumulation Scale:</span>
+      {PRECIP_BANDS.map((item) => (
+        <span key={item.label} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
+          <span className="w-3.5 h-3 rounded-sm border border-white/30" style={{ background: item.hex }} />
+          <span className="font-mono text-[11px]">{item.label}</span>
+        </span>
+      ))}
+    </div>
+  );
+
+  return (
+    <div className="space-y-5">
+      {/* Controls Bar */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-2.5">
+          <CloudRain className="w-5 h-5 text-cyan-500" />
+          <div>
+            <h2 className="font-bold text-lg text-slate-900 dark:text-white">
+              Side-by-Side Precipitation Maps (AR + 50mi Buffer)
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Full-map continuous accumulation bands comparing Most Likely alongside Worst-Case (90th percentile)
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-950 p-1 border border-slate-200 dark:border-slate-800">
+            {[
+              { id: '1d', label: '1-Day' },
+              { id: '3d', label: '3-Day' },
+              { id: '7d', label: '7-Day / Event' },
+            ].map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => onChangeTimeframe(t.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                  timeframe === t.id
+                    ? 'bg-cyan-600 text-white shadow'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-950 p-1 border border-slate-200 dark:border-slate-800">
+            {[
+              { id: 'all', label: 'All Types' },
+              { id: 'rain', label: 'Rain' },
+              { id: 'snow', label: 'Snow' },
+              { id: 'ice', label: 'Freezing Rain' },
+              { id: 'sleet', label: 'Sleet' },
+            ].map((pt) => (
+              <button
+                key={pt.id}
+                type="button"
+                onClick={() => onChangePrecipType(pt.id)}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                  precipType === pt.id
+                    ? 'bg-violet-600 text-white shadow'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {pt.label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            aria-pressed={showRivers}
+            onClick={() => setShowRivers((v) => !v)}
+            title="Toggle live NOAA NWPS Arkansas River & Flood Gauges on maps"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+              showRivers
+                ? 'bg-sky-600/15 text-sky-700 dark:text-sky-300 border-sky-500/40'
+                : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
+            }`}
+          >
+            <Waves className="w-3.5 h-3.5" />
+            River Gauges{rivers ? ` (${rivers.gauges.length})` : ''}
+          </button>
+        </div>
+      </div>
+
+      {/* AI Precipitation Discussion */}
+      {data && (
+        <div className="rounded-xl border border-cyan-500/30 bg-cyan-950/20 dark:bg-cyan-950/30 px-4 py-3 flex items-start gap-2.5 text-sm">
+          <Sparkles className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
+          <p className="text-slate-800 dark:text-slate-200 leading-relaxed">{data.ai_summary}</p>
+        </div>
+      )}
+
+      {loading && !data ? (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-12 text-center text-sm text-slate-400">
+          Computing multi-model precipitation ranges across Arkansas + 50-mile buffer...
+        </div>
+      ) : (
+        data && (
+          <>
+            {/* Side-by-Side Full-Map Color-Filled Contour Maps */}
+            <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} gap-5`}>
+              <ArkansasBaseMap
+                title={`Most Likely Accumulation — ${tfLabel}`}
+                subtitle={`Continuous multi-model weighted median surface (peak ${data.max_most_likely_in.toFixed(2)}")`}
+                badgeText={data.meta.ai_active ? 'HEELER MOST LIKELY' : 'ENSEMBLE FAILOVER'}
+                badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
+                dark={dark}
+                domainGeo={domainGeo}
+                heightClass={mapHeight}
+                initialZoom={mapZoom}
+                onSelectPoint={onSelectPoint}
+                selectedPoint={selectedPoint}
+                bottomLeftOverlay={renderHoverHud(likelyHover, 'Most Likely')}
+                deps={[data, likelySurfaceUrl, rivers, showRivers]}
+                renderOverlays={(map, grp) =>
+                  renderSurfaceAndHover(likelySurfaceUrl, 'likely', setLikelyHover, map, grp)
+                }
+                legend={legendEl}
+              />
+
+              <ArkansasBaseMap
+                title={`Most Likely Worst-Case Scenario — ${tfLabel}`}
+                subtitle={`90th percentile upper-tail envelope (peak ${data.max_worst_case_in.toFixed(2)}")`}
+                badgeText="HEELER WORST-CASE (90TH%)"
+                badgeVariant="failover"
+                dark={dark}
+                domainGeo={domainGeo}
+                heightClass={mapHeight}
+                initialZoom={mapZoom}
+                onSelectPoint={onSelectPoint}
+                selectedPoint={selectedPoint}
+                bottomLeftOverlay={renderHoverHud(worstHover, 'Worst-Case')}
+                deps={[data, worstSurfaceUrl, rivers, showRivers]}
+                renderOverlays={(map, grp) =>
+                  renderSurfaceAndHover(worstSurfaceUrl, 'worst', setWorstHover, map, grp)
+                }
+                legend={legendEl}
+              />
+            </div>
+
+            {/* Live Arkansas River & Flood Stage Monitor (NOAA NWPS) */}
+            {rivers && (
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Waves className="w-4 h-4 text-sky-500" />
+                    <div>
+                      <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                        Live Arkansas &amp; Border River Flood Gauges (NOAA NWPS)
+                      </h3>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Monitoring {rivers.total_monitored} public-domain river gauges across Arkansas &amp; 50-mile basins
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                    <span className="px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-600 dark:text-purple-300 border border-purple-500/30">
+                      Major: {rivers.major_count}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/30">
+                      Moderate: {rivers.moderate_count}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-orange-500/15 text-orange-600 dark:text-orange-300 border border-orange-500/30">
+                      Minor: {rivers.minor_count}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                      Action: {rivers.action_count}
+                    </span>
+                  </div>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-slate-50 dark:bg-slate-950/70 text-slate-500 dark:text-slate-400 uppercase text-[11px]">
+                      <tr>
+                        <th className="px-4 py-2">River &amp; Gauge</th>
+                        <th className="px-4 py-2">Flood Status</th>
+                        <th className="px-4 py-2 text-right">Observed Stage</th>
+                        <th className="px-4 py-2 text-right">Forecast Crest</th>
+                        <th className="px-4 py-2 text-right">Hydrograph</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {rivers.gauges.slice(0, 12).map((g) => {
+                        const eff = effectiveRiverCat(g);
+                        const meta = riverCategoryMeta(eff);
+                        return (
+                          <tr key={g.lid} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                            <td className="px-4 py-2 font-semibold text-slate-900 dark:text-white">
+                              {g.name}{' '}
+                              <span className="font-mono text-[10px] font-normal text-slate-500 dark:text-slate-400">
+                                ({g.lid} · {g.state})
+                              </span>
+                            </td>
+                            <td className="px-4 py-2">
+                              <span
+                                className="inline-flex items-center gap-1.5 text-[11px] font-bold"
+                                style={{ color: meta.color }}
+                              >
+                                <span className="w-2 h-2 rounded-full" style={{ background: meta.color }} />
+                                {meta.label}
+                              </span>
+                            </td>
+                            <td className="px-4 py-2 text-right font-mono text-slate-800 dark:text-slate-200">
+                              {g.observed_ft != null ? `${g.observed_ft.toFixed(2)} ${g.observed_unit}` : '—'}
+                            </td>
+                            <td className="px-4 py-2 text-right font-mono text-slate-600 dark:text-slate-300">
+                              {g.forecast_ft != null ? `${g.forecast_ft.toFixed(2)} ${g.observed_unit}` : '—'}
+                            </td>
+                            <td className="px-4 py-2 text-right">
+                              <a
+                                href={g.detail_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
+                              >
+                                NOAA <ExternalLink className="w-3 h-3" />
+                              </a>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* City-by-City Table */}
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
+                <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                  Town-by-Town Accumulation Ranges ({tfLabel})
+                </h3>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 dark:bg-slate-950/70 text-slate-500 dark:text-slate-400 uppercase text-[11px]">
+                    <tr>
+                      <th className="px-4 py-2.5">City</th>
+                      <th className="px-4 py-2.5">Dominant Type</th>
+                      <th className="px-4 py-2.5">Chance</th>
+                      <th className="px-4 py-2.5">Most Likely Range</th>
+                      <th className="px-4 py-2.5">Worst-Case Range</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {data.points.filter((p) => p.in_arkansas).map((p) => (
+                      <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                        <td className="px-4 py-2 font-semibold text-slate-900 dark:text-white">
+                          {p.name}, {p.state}
+                        </td>
+                        <td className="px-4 py-2 text-slate-600 dark:text-slate-300">{p.dominant_type}</td>
+                        <td className="px-4 py-2 font-mono text-cyan-600 dark:text-cyan-400">{p.prob_pct}%</td>
+                        <td className="px-4 py-2 font-mono font-semibold text-slate-900 dark:text-white">
+                          {p.most_likely_label}
+                        </td>
+                        <td className="px-4 py-2 font-mono font-semibold text-amber-600 dark:text-amber-400">
+                          {p.worst_case_label}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </>
+        )
+      )}
+    </div>
+  );
+}

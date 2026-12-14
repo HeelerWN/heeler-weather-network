@@ -1,0 +1,1207 @@
+mod cache;
+mod config;
+mod models;
+mod services;
+
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, StatusCode},
+    response::IntoResponse,
+    routing::get,
+    Json, Router,
+};
+use cache::CacheStore;
+use chrono::Utc;
+use config::{domain_locations, find_location, point_in_domain_bbox, AppConfig, LocationSpec};
+use models::{
+    AboutResponse, AiBriefing, FailoverMeta, HomeResponse, PrecipMapResponse, SevereMapResponse,
+    SeverePoint,
+};
+use reqwest::Client;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::trace::TraceLayer;
+use tracing::{info, warn};
+
+struct AppState {
+    cfg: AppConfig,
+    http: Client,
+    cache: CacheStore,
+    last_auto_refresh: RwLock<Option<String>>,
+    last_verification_run: RwLock<Option<String>>,
+    radar_sem: Arc<tokio::sync::Semaphore>,
+    domain_geojson: Arc<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HomeQuery {
+    location: Option<String>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    #[serde(default)]
+    simulate_ai_down: bool,
+    #[serde(default)]
+    force_refresh: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrecipQuery {
+    timeframe: Option<String>,   // 1d | 3d | 7d
+    precip_type: Option<String>, // all | rain | snow | ice | sleet
+    #[serde(default)]
+    simulate_ai_down: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SevereQuery {
+    #[serde(default)]
+    simulate_ai_down: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RadarScansQuery {
+    site: Option<String>,
+    frames: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RadarSweepQuery {
+    site: Option<String>,
+    product: Option<String>,
+    tilt: Option<u8>,
+    scan_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AqiQuery {
+    lat: Option<f64>,
+    lon: Option<f64>,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "heeler_weather_backend=info,tower_http=info".into()),
+        )
+        .init();
+
+    let cfg = AppConfig::from_env();
+    let cache = CacheStore::open(&cfg.db_path)?;
+    cache.maintain();
+    let http = Client::builder()
+        .timeout(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .build()?;
+
+    // Load static Arkansas + 50-mile GeoJSON once into memory (0 disk I/O per browser visit)
+    let domain_geojson = {
+        let domain_path = format!("{}/ar_domain.geojson", cfg.data_dir);
+        let counties_path = format!("{}/ar_counties.geojson", cfg.data_dir);
+        let domain: Value = std::fs::read_to_string(&domain_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({"type": "FeatureCollection", "features": []}));
+        let counties: Value = std::fs::read_to_string(&counties_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({"type": "FeatureCollection", "features": []}));
+        Arc::new(json!({
+            "domain": domain,
+            "ar_counties": counties
+        }))
+    };
+
+    let state = Arc::new(AppState {
+        cfg: cfg.clone(),
+        http,
+        cache,
+        last_auto_refresh: RwLock::new(None),
+        last_verification_run: RwLock::new(None),
+        radar_sem: Arc::new(tokio::sync::Semaphore::new(4)),
+        domain_geojson,
+    });
+
+    // Spawn 100% autonomous background scheduler (zero manual tasks required)
+    spawn_autonomous_scheduler(Arc::clone(&state));
+
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    let mut app = Router::new()
+        .route("/api/health", get(health_handler))
+        .route("/api/locations", get(locations_handler))
+        .route("/api/alerts", get(alerts_handler))
+        .route("/api/storm-reports", get(storm_reports_handler))
+        .route("/api/rivers", get(rivers_handler))
+        .route("/api/aqi", get(aqi_handler))
+        .route("/api/domain-geojson", get(domain_geojson_handler))
+        .route("/api/home", get(home_handler))
+        .route("/api/precip", get(precip_handler))
+        .route("/api/severe", get(severe_handler))
+        .route("/api/drought", get(drought_handler))
+        .route("/api/wildfire", get(wildfire_handler))
+        .route("/api/radar/meta", get(radar_meta_handler))
+        .route("/api/radar/scans", get(radar_scans_handler))
+        .route("/api/radar/sweep", get(radar_sweep_handler))
+        .route("/api/radar/image/{filename}", get(radar_image_handler))
+        .route("/api/verification", get(verification_handler))
+        .route("/api/about", get(about_handler))
+        .route("/api/snapshot", get(snapshot_handler))
+        .layer(cors)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state);
+
+    // Serve built React frontend directly from Rust when frontend/dist exists (single autonomous server!)
+    let frontend_dir = std::env::var("HEELER_FRONTEND_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("../frontend/dist"));
+    let index_file = frontend_dir.join("index.html");
+    if index_file.exists() {
+        info!("Serving production frontend static assets from {:?}", frontend_dir);
+        let serve_dir = ServeDir::new(&frontend_dir).not_found_service(ServeFile::new(&index_file));
+        app = app.fallback_service(serve_dir);
+    } else {
+        info!("Frontend dist not found at {:?}; running API-only mode", frontend_dir);
+    }
+
+    // Apply gzip compression across BOTH /api/* and static frontend assets (JS/CSS/HTML)
+    let app = app.layer(CompressionLayer::new());
+
+    let listener = tokio::net::TcpListener::bind(&cfg.bind_addr).await?;
+    info!(
+        "Heeler Weather Network autonomous Rust server listening on http://{} (Ollama: {}, model: {})",
+        cfg.bind_addr, cfg.ollama_url, cfg.primary_model
+    );
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+/// Autonomous 24/7 background scheduler:
+/// - Keeps primary Arkansas hubs + alerts fresh every 15 minutes
+/// - Refreshes spatial precipitation (1d/3d) & severe weather every 30 minutes
+/// - Refreshes USDM drought & Arkansas Forestry wildfire/burn bans every 3 hours
+fn spawn_autonomous_scheduler(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        // Brief startup delay so listener binds immediately
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut tick_count: u64 = 0;
+
+        loop {
+            info!("Autonomous scheduler cycle #{} starting...", tick_count);
+
+            // 1. Refresh primary Arkansas hub points every 60 minutes (every 4th tick; keeps Open-Meteo quota ~12% of daily free tier)
+            if tick_count % 4 == 0 {
+                let hubs = ["beebe-ar", "little-rock-ar", "fayetteville-ar", "jonesboro-ar"];
+                for hub_id in hubs {
+                    let loc = find_location(Some(hub_id));
+                    match build_home_forecast(&state, loc, false).await {
+                        Ok(resp) => {
+                            let key = format!("home:{}:primary", hub_id);
+                            state.cache.set(&key, &resp, 3700);
+                        }
+                        Err(e) => warn!("Auto-refresh home({}) failed: {}", hub_id, e),
+                    }
+                }
+            }
+
+            // 1.5 Pre-warm KLZK latest 6 scans (Base Reflectivity Tilt 1) so Home radar loop plays instantaneously
+            if let Ok(list_val) = services::radar::list_level2_scans(&state.http, "KLZK", 6).await {
+                state.cache.set("radar_scans:KLZK:6", &list_val, 90);
+                if let Some(scans) = list_val.get("scans").and_then(|s| s.as_array()) {
+                    for s in scans {
+                        if let Some(sk) = s.get("scan_key").and_then(|k| k.as_str()) {
+                            let ckey = format!("radar:KLZK:reflectivity:1:{}", sk);
+                            if state.cache.get_fresh::<Value>(&ckey).is_none() {
+                                if let Ok(r) = services::radar::render_level2_sweep(
+                                    &state.cfg.data_dir,
+                                    "KLZK",
+                                    "reflectivity",
+                                    1,
+                                    Some(sk),
+                                )
+                                .await
+                                {
+                                    state.cache.set(&ckey, &r, 7200);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Hourly SQLite expired-cache pruning & WAL truncation
+            if tick_count % 4 == 0 {
+                let pruned = state.cache.maintain();
+                if pruned > 0 {
+                    info!("Pruned {} expired kv_cache entries & checkpointed SQLite WAL.", pruned);
+                }
+            }
+
+            // 2. Refresh spatial precip (1d, 3d) & severe maps every 2 hours (every 8th tick; 1d & 3d share 1 cached 7d Open-Meteo batch)
+            if tick_count % 8 == 0 {
+                for tf in ["1d", "3d"] {
+                    if let Ok(p) = build_precip_response(&state, tf, "all", false).await {
+                        state.cache.set(&format!("precip:{}:all:false", tf), &p, 7300);
+                    }
+                }
+                if let Ok(s) = build_severe_response(&state, false).await {
+                    state.cache.set("severe:false", &s, 7300);
+                }
+            }
+
+            // 3. Refresh Drought & Arkansas Forestry Wildfire/Burn Bans every 3 hours (every 12th tick)
+            if tick_count % 12 == 0 {
+                if let Ok(dr) =
+                    services::drought::fetch_drought_map(&state.http, &state.cfg.nws_user_agent)
+                        .await
+                {
+                    state.cache.set("drought", &dr, 3600 * 6);
+                }
+                if let Ok(wf) = services::wildfire::fetch_wildfire_and_burn_bans(
+                    &state.http,
+                    &state.cfg.nws_user_agent,
+                    &state.cfg.data_dir,
+                )
+                .await
+                {
+                    state.cache.set("wildfire", &wf, 3600 * 4);
+                }
+            }
+
+            // 4. Head-to-head Arkansas ASOS verification & Day 1–3 forecast logging every 6 hours (and on startup)
+            if tick_count % 24 == 0 {
+                let (obs_saved, fcsts_saved) = services::verification::run_verification_cycle(
+                    &state.http,
+                    &state.cache,
+                    &state.cfg.nws_user_agent,
+                )
+                .await;
+                info!(
+                    "Verification cycle complete: {} AR_ASOS observations saved, {} Day 1–3 forecasts logged.",
+                    obs_saved, fcsts_saved
+                );
+                if let Ok(mut guard) = state.last_verification_run.write() {
+                    *guard = Some(Utc::now().to_rfc3339());
+                }
+            }
+
+            if let Ok(mut guard) = state.last_auto_refresh.write() {
+                *guard = Some(Utc::now().to_rfc3339());
+            }
+            info!("Autonomous scheduler cycle #{} complete.", tick_count);
+
+            tick_count = tick_count.wrapping_add(1);
+            tokio::time::sleep(Duration::from_secs(900)).await; // 15-minute autonomous cadence
+        }
+    });
+}
+
+async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let (ollama_online, models) =
+        services::ai_analyst::check_ollama_health(&state.http, &state.cfg).await;
+    let last_refresh = state.last_auto_refresh.read().ok().and_then(|g| g.clone());
+    Json(json!({
+        "status": "ok",
+        "service": "heeler-weather-backend-rs",
+        "ollama_online": ollama_online,
+        "ollama_models": models,
+        "failover_mode": if ollama_online { "heeler_ai" } else { "nws_failover" },
+        "autonomous_scheduler": true,
+        "last_auto_refresh": last_refresh,
+        "timestamp": Utc::now().to_rfc3339()
+    }))
+}
+
+async fn alerts_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cache_key = "alerts:domain:v2";
+    if let Some(cached) = state.cache.get_fresh::<Value>(cache_key) {
+        return (StatusCode::OK, Json(cached));
+    }
+    let default_loc = find_location(Some("beebe-ar"));
+    match services::nws::fetch_domain_alerts(&state.http, &state.cfg.nws_user_agent, &default_loc)
+        .await
+    {
+        Ok(alerts) => {
+            let polygon_count = alerts.iter().filter(|a| a.geometry.is_some()).count();
+            let payload = json!({
+                "alerts": alerts,
+                "polygon_count": polygon_count,
+                "fetched_at": Utc::now().to_rfc3339(),
+            });
+            state.cache.set(cache_key, &payload, 90);
+            (StatusCode::OK, Json(payload))
+        }
+        Err(e) => {
+            if let Some(stale) = state.cache.get_stale::<Value>(cache_key) {
+                return (StatusCode::OK, Json(stale));
+            }
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("NWS alerts fetch failed: {}", e)})),
+            )
+        }
+    }
+}
+
+async fn storm_reports_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cache_key = "spc_storm_reports:v1";
+    if let Some(cached) = state.cache.get_fresh::<Value>(cache_key) {
+        return (StatusCode::OK, Json(cached));
+    }
+    match services::extras::fetch_spc_storm_reports(&state.http, &state.cfg.nws_user_agent).await {
+        Ok(resp) => {
+            let val = json!(resp);
+            state.cache.set(cache_key, &val, 180);
+            (StatusCode::OK, Json(val))
+        }
+        Err(e) => {
+            if let Some(stale) = state.cache.get_stale::<Value>(cache_key) {
+                return (StatusCode::OK, Json(stale));
+            }
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("SPC storm reports fetch failed: {}", e)})),
+            )
+        }
+    }
+}
+
+async fn rivers_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cache_key = "nwps_rivers:v1";
+    if let Some(cached) = state.cache.get_fresh::<Value>(cache_key) {
+        return (StatusCode::OK, Json(cached));
+    }
+    match services::extras::fetch_nwps_river_gauges(&state.http, &state.cfg.nws_user_agent).await {
+        Ok(resp) => {
+            let val = json!(resp);
+            state.cache.set(cache_key, &val, 900);
+            (StatusCode::OK, Json(val))
+        }
+        Err(e) => {
+            if let Some(stale) = state.cache.get_stale::<Value>(cache_key) {
+                return (StatusCode::OK, Json(stale));
+            }
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("NOAA NWPS river gauges fetch failed: {}", e)})),
+            )
+        }
+    }
+}
+
+async fn aqi_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<AqiQuery>,
+) -> impl IntoResponse {
+    let lat = q.lat.unwrap_or(35.0726).clamp(32.0, 37.5);
+    let lon = q.lon.unwrap_or(-91.8915).clamp(-96.0, -88.5);
+    match services::extras::fetch_air_quality(&state.http, &state.cache, lat, lon).await {
+        Ok(resp) => (StatusCode::OK, Json(json!(resp))),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": format!("Air quality fetch failed: {}", e)})),
+        ),
+    }
+}
+
+async fn locations_handler() -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "public, max-age=86400")],
+        Json(json!({
+            "default_id": config::DEFAULT_LOCATION_ID,
+            "domain_bbox": {
+                "min_lat": config::DOMAIN_MIN_LAT,
+                "max_lat": config::DOMAIN_MAX_LAT,
+                "min_lon": config::DOMAIN_MIN_LON,
+                "max_lon": config::DOMAIN_MAX_LON,
+            },
+            "locations": domain_locations()
+        })),
+    )
+}
+
+async fn domain_geojson_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "public, max-age=86400")],
+        Json((*state.domain_geojson).clone()),
+    )
+}
+
+async fn home_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HomeQuery>,
+) -> impl IntoResponse {
+    // Resolve either arbitrary clicked (lat, lon) or named location ID
+    let loc = if let (Some(lat), Some(lon)) = (q.lat, q.lon) {
+        if !point_in_domain_bbox(lat, lon) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "Selected coordinates are outside the Arkansas + 50-mile forecast domain."
+                })),
+            );
+        }
+        services::nws::resolve_point_location(&state.http, &state.cfg.nws_user_agent, lat, lon)
+            .await
+    } else {
+        find_location(q.location.as_deref())
+    };
+
+    let cache_key = format!(
+        "home:{}:{}",
+        loc.id,
+        if q.simulate_ai_down { "failover" } else { "primary" }
+    );
+
+    if !q.force_refresh {
+        if let Some(cached) = state.cache.get_fresh::<HomeResponse>(&cache_key) {
+            return (StatusCode::OK, Json(json!(cached)));
+        }
+    }
+
+    match build_home_forecast(&state, loc, q.simulate_ai_down).await {
+        Ok(resp) => {
+            let ttl = if q.simulate_ai_down { 300 } else { 900 };
+            state.cache.set(&cache_key, &resp, ttl);
+            (StatusCode::OK, Json(json!(resp)))
+        }
+        Err(err) => {
+            if let Some(stale) = state.cache.get_stale::<HomeResponse>(&cache_key) {
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": format!("Both Heeler AI and NWS failover failed: {}", err)})),
+            )
+        }
+    }
+}
+
+async fn build_home_forecast(
+    state: &Arc<AppState>,
+    loc: LocationSpec,
+    simulate_ai_down: bool,
+) -> anyhow::Result<HomeResponse> {
+    let (alerts_res, obs_res, afd_res, spc_res) = tokio::join!(
+        services::nws::fetch_domain_alerts(&state.http, &state.cfg.nws_user_agent, &loc),
+        services::nws::fetch_latest_obs(&state.http, &state.cfg.nws_user_agent, &loc.asos_station),
+        services::nws::fetch_latest_afd(&state.http, &state.cfg.nws_user_agent, &loc.wfo),
+        services::spc::fetch_spc_day1(&state.http, &state.cfg.nws_user_agent),
+    );
+
+    let alerts = alerts_res.unwrap_or_default();
+    let obs = obs_res.ok();
+    let afd = afd_res.ok();
+    let spc = spc_res.unwrap_or_else(|_| services::spc::SpcBundle {
+        cat: json!({"type":"FeatureCollection","features":[]}),
+        torn: json!({"type":"FeatureCollection","features":[]}),
+        wind: json!({"type":"FeatureCollection","features":[]}),
+        hail: json!({"type":"FeatureCollection","features":[]}),
+    });
+
+    let mut effective_cfg = state.cfg.clone();
+    if simulate_ai_down {
+        effective_cfg.force_nws_failover = true;
+    }
+
+    if !effective_cfg.force_nws_failover {
+        let (ens_opt, used_direct_nws_grid) = match services::ensemble::fetch_point_ensemble(
+            &state.http,
+            &state.cache,
+            &loc,
+            obs.as_ref(),
+        )
+        .await
+        {
+            Ok(ens) => (Some(ens), false),
+            Err(e) => {
+                warn!(
+                    "Open-Meteo multi-model ensemble unavailable ({}); switching to zero-quota direct NOAA/NWS grid backup for local AI.",
+                    e
+                );
+                match services::nws::fetch_nws_grid_as_ensemble(
+                    &state.http,
+                    &state.cache,
+                    &state.cfg.nws_user_agent,
+                    &loc,
+                    obs.as_ref(),
+                )
+                .await
+                {
+                    Ok(nws_ens) => (Some(nws_ens), true),
+                    Err(e2) => {
+                        warn!("Direct NWS grid backup failed: {}", e2);
+                        (None, false)
+                    }
+                }
+            }
+        };
+
+        if let Some(ens) = ens_opt {
+            let severe_summary = services::ensemble::build_severe_summary(
+                &spc,
+                &loc,
+                ens.peak_cape,
+                ens.peak_gust_mph,
+                ens.storm_arrival.clone(),
+                ens.storm_end.clone(),
+            );
+
+            match services::ai_analyst::synthesize_daily_briefing(
+                &state.http,
+                &effective_cfg,
+                &loc,
+                &ens.today,
+                &severe_summary,
+                &ens.model_weights,
+                afd.as_deref(),
+            )
+            .await
+            {
+                Ok(mut ai_briefing) => {
+                    let mut today = ens.today;
+                    for ev in &ai_briefing.special_events {
+                        if !today.special_events.contains(ev) {
+                            today.special_events.push(ev.clone());
+                        }
+                    }
+                    if ai_briefing.special_events.is_empty() {
+                        ai_briefing.special_events = today.special_events.clone();
+                    }
+
+                    state.cache.archive_forecast(
+                        &loc.id,
+                        &today.date,
+                        "heeler_ai",
+                        today.high_min_f,
+                        today.high_max_f,
+                        today.low_min_f,
+                        today.low_max_f,
+                        today.precip_chance_pct,
+                    );
+
+                    let on_this_day = services::history::fetch_on_this_day(
+                        &state.http,
+                        &state.cache,
+                        &state.cfg.nws_user_agent,
+                        &today.date,
+                    )
+                    .await;
+
+                    let mut models_used = if used_direct_nws_grid {
+                        vec!["NOAA NDFD/NBM Direct Grid (Zero-Quota Backup)".into()]
+                    } else {
+                        vec![
+                            "NOAA GFS+HRRR".into(),
+                            "NOAA NBM 2.5km".into(),
+                            "ECMWF IFS".into(),
+                            "ECMWF AIFS (AI)".into(),
+                            "DWD ICON".into(),
+                            "CMC RDPS+GEM".into(),
+                        ]
+                    };
+                    if ens.ensemble_member_count > 0 {
+                        models_used.push(format!(
+                            "{}-Member Ensemble (IFS/AIFS/GEFS)",
+                            ens.ensemble_member_count
+                        ));
+                    }
+                    models_used.push(format!("Local AI ({})", effective_cfg.primary_model));
+
+                    return Ok(HomeResponse {
+                        location: loc,
+                        meta: FailoverMeta {
+                            source_mode: "heeler_ai".into(),
+                            ai_active: true,
+                            ai_model: Some(effective_cfg.primary_model.clone()),
+                            fallback_reason: None,
+                            generated_at: Utc::now().to_rfc3339(),
+                            models_used,
+                        },
+                        alerts,
+                        current: ens.current,
+                        today,
+                        hourly: ens.hourly,
+                        weekly: ens.weekly,
+                        severe_summary,
+                        ai_briefing,
+                        model_weights: ens.model_weights,
+                        on_this_day,
+                    });
+                }
+                Err(ai_err) => {
+                    warn!(
+                        "Ollama AI unavailable ({}), failing over to live NWS data",
+                        ai_err
+                    );
+                }
+            }
+        }
+    }
+
+    // Tier-2 Redundant Failover: Live National Weather Service (api.weather.gov)
+    let (current, today, hourly, weekly, detailed_summary) =
+        services::nws::fetch_nws_failover_forecast(&state.http, &state.cfg.nws_user_agent, &loc)
+            .await?;
+    let severe_summary =
+        services::ensemble::build_severe_summary(&spc, &loc, 0, 15, None, None);
+    let reason = if simulate_ai_down {
+        "Simulated AI outage — showing automatic National Weather Service failover".to_string()
+    } else {
+        "Local AI engine unavailable — automatically failed over to live National Weather Service data".to_string()
+    };
+
+    let on_this_day = services::history::fetch_on_this_day(
+        &state.http,
+        &state.cache,
+        &state.cfg.nws_user_agent,
+        &today.date,
+    )
+    .await;
+
+    Ok(HomeResponse {
+        location: loc,
+        meta: FailoverMeta {
+            source_mode: "nws_failover".into(),
+            ai_active: false,
+            ai_model: None,
+            fallback_reason: Some(reason.clone()),
+            generated_at: Utc::now().to_rfc3339(),
+            models_used: vec!["National Weather Service (api.weather.gov)".into()],
+        },
+        alerts,
+        current,
+        today,
+        hourly,
+        weekly,
+        severe_summary,
+        ai_briefing: AiBriefing {
+            headline: "NWS Failover Mode Active".into(),
+            summary: detailed_summary,
+            model_reasoning: reason,
+            special_events: vec![],
+            confidence_note:
+                "Serving live official National Weather Service point guidance while Heeler AI is offline."
+                    .into(),
+        },
+        model_weights: vec![],
+        on_this_day,
+    })
+}
+
+async fn precip_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PrecipQuery>,
+) -> impl IntoResponse {
+    let tf = match q.timeframe.as_deref() {
+        Some("3d") => "3d",
+        Some("7d") => "7d",
+        _ => "1d",
+    };
+    let pt = match q.precip_type.as_deref() {
+        Some("rain") => "rain",
+        Some("snow") => "snow",
+        Some("ice") => "ice",
+        Some("sleet") => "sleet",
+        _ => "all",
+    };
+
+    let cache_key = format!("precip:{}:{}:{}", tf, pt, q.simulate_ai_down);
+    if let Some(cached) = state.cache.get_fresh::<PrecipMapResponse>(&cache_key) {
+        return (StatusCode::OK, Json(json!(cached)));
+    }
+
+    match build_precip_response(&state, tf, pt, q.simulate_ai_down).await {
+        Ok(resp) => {
+            state.cache.set(&cache_key, &resp, 3600);
+            (StatusCode::OK, Json(json!(resp)))
+        }
+        Err(e) => {
+            if let Some(stale) = state.cache.get_stale::<PrecipMapResponse>(&cache_key) {
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": format!("Failed to compute precipitation map: {}", e)})),
+            )
+        }
+    }
+}
+
+async fn build_precip_response(
+    state: &Arc<AppState>,
+    tf: &str,
+    pt: &str,
+    simulate_ai_down: bool,
+) -> anyhow::Result<PrecipMapResponse> {
+    let ((points, max_likely, max_worst), used_nws_qpf) = match services::ensemble::fetch_domain_spatial_precip(
+        &state.http,
+        &state.cache,
+        tf,
+        pt,
+    )
+    .await
+    {
+        Ok(res) => (res, false),
+        Err(e) => {
+            warn!(
+                "Spatial precip multi-model unavailable ({}); switching to zero-quota direct NOAA/NWS QPF grid backup.",
+                e
+            );
+            let res = services::nws::fetch_nws_spatial_precip_backup(
+                &state.http,
+                &state.cache,
+                &state.cfg.nws_user_agent,
+                tf,
+                pt,
+            )
+            .await?;
+            (res, true)
+        }
+    };
+    let mut effective_cfg = state.cfg.clone();
+    if simulate_ai_down {
+        effective_cfg.force_nws_failover = true;
+    }
+
+    let top_pts: String = points
+        .iter()
+        .filter(|p| p.in_arkansas)
+        .take(10)
+        .map(|p| {
+            format!(
+                "{}, {}: likely {}, worst-case {}, type {}",
+                p.name, p.state, p.most_likely_label, p.worst_case_label, p.dominant_type
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+
+    let (ai_summary, ai_active, source_mode, reason) =
+        match services::ai_analyst::synthesize_short_discussion(
+            &state.http,
+            &effective_cfg,
+            &format!("{} ({}) precipitation", tf, pt),
+            &format!(
+                "Max Most-Likely={:.2}\", Max Worst-Case={:.2}\". Sample cities: {}",
+                max_likely, max_worst, top_pts
+            ),
+        )
+        .await
+        {
+            Ok(txt) => (txt, true, "heeler_ai".to_string(), None),
+            Err(e) => (
+                format!(
+                    "Across Arkansas and the 50-mile border buffer over the next {}, ensemble most-likely peaks near {:.2}\" with an upper-tail worst-case ceiling near {:.2}\".",
+                    tf, max_likely, max_worst
+                ),
+                false,
+                "nws_failover".to_string(),
+                Some(format!(
+                    "AI summary unavailable ({}); showing deterministic ensemble envelope.",
+                    e
+                )),
+            ),
+        };
+
+    Ok(PrecipMapResponse {
+        timeframe: tf.into(),
+        precip_type: pt.into(),
+        meta: FailoverMeta {
+            source_mode,
+            ai_active,
+            ai_model: if ai_active {
+                Some(effective_cfg.primary_model)
+            } else {
+                None
+            },
+            fallback_reason: reason,
+            generated_at: Utc::now().to_rfc3339(),
+            models_used: if used_nws_qpf {
+                vec!["NOAA NDFD/WPC Direct QPF Grid (Zero-Quota Backup)".into()]
+            } else {
+                vec![
+                    "NOAA GFS+HRRR".into(),
+                    "NOAA NBM 2.5km".into(),
+                    "ECMWF IFS".into(),
+                    "DWD ICON".into(),
+                    "CMC RDPS+GEM".into(),
+                ]
+            },
+        },
+        ai_summary,
+        points,
+        max_most_likely_in: max_likely,
+        max_worst_case_in: max_worst,
+    })
+}
+
+async fn severe_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SevereQuery>,
+) -> impl IntoResponse {
+    let cache_key = format!("severe:{}", q.simulate_ai_down);
+    if let Some(cached) = state.cache.get_fresh::<SevereMapResponse>(&cache_key) {
+        return (StatusCode::OK, Json(json!(cached)));
+    }
+
+    match build_severe_response(&state, q.simulate_ai_down).await {
+        Ok(resp) => {
+            state.cache.set(&cache_key, &resp, 3600);
+            (StatusCode::OK, Json(json!(resp)))
+        }
+        Err(e) => {
+            if let Some(stale) = state.cache.get_stale::<SevereMapResponse>(&cache_key) {
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": format!("Severe weather computation failed: {}", e)})),
+            )
+        }
+    }
+}
+
+async fn build_severe_response(
+    state: &Arc<AppState>,
+    simulate_ai_down: bool,
+) -> anyhow::Result<SevereMapResponse> {
+    let spc = services::spc::fetch_spc_day1(&state.http, &state.cfg.nws_user_agent)
+        .await
+        .unwrap_or_else(|_| services::spc::SpcBundle {
+            cat: json!({"type":"FeatureCollection","features":[]}),
+            torn: json!({"type":"FeatureCollection","features":[]}),
+            wind: json!({"type":"FeatureCollection","features":[]}),
+            hail: json!({"type":"FeatureCollection","features":[]}),
+        });
+
+    let points = match services::ensemble::fetch_domain_spatial_severe(
+        &state.http,
+        &state.cache,
+        &spc,
+    )
+    .await
+    {
+        Ok(pts) => pts,
+        Err(e) => {
+            warn!(
+                "Spatial severe multi-model unavailable ({}); synthesizing points directly from live NOAA SPC Day 1 polygons.",
+                e
+            );
+            domain_locations()
+                .into_iter()
+                .map(|loc| {
+                    let s = services::ensemble::build_severe_summary(&spc, &loc, 0, 15, None, None);
+                    SeverePoint {
+                        id: loc.id,
+                        name: loc.name,
+                        state: loc.state,
+                        lat: loc.lat,
+                        lon: loc.lon,
+                        in_arkansas: loc.in_arkansas,
+                        tornado_prob_pct: s.tornado_prob_pct,
+                        tornado_intensity: s.tornado_intensity,
+                        wind_prob_pct: s.wind_prob_pct,
+                        wind_intensity: s.wind_intensity,
+                        hail_prob_pct: s.hail_prob_pct,
+                        hail_intensity: s.hail_intensity,
+                        arrival_time: s.arrival_window,
+                        end_time: s.end_window,
+                        spc_category: s.spc_category,
+                        peak_cape_jkg: 0,
+                        peak_gust_mph: 15,
+                    }
+                })
+                .collect()
+        }
+    };
+    let mut effective_cfg = state.cfg.clone();
+    if simulate_ai_down {
+        effective_cfg.force_nws_failover = true;
+    }
+
+    let max_t = points.iter().map(|p| p.tornado_prob_pct).max().unwrap_or(0);
+    let max_w = points.iter().map(|p| p.wind_prob_pct).max().unwrap_or(0);
+    let max_h = points.iter().map(|p| p.hail_prob_pct).max().unwrap_or(0);
+    let max_cape = points.iter().map(|p| p.peak_cape_jkg).max().unwrap_or(0);
+    let max_gust = points.iter().map(|p| p.peak_gust_mph).max().unwrap_or(0);
+
+    let facts = format!(
+        "Arkansas + 50mi peak Heeler severe probabilities: Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph.",
+        max_t, max_w, max_h, max_cape, max_gust
+    );
+
+    let (ai_discussion, ai_active, source_mode, reason) =
+        match services::ai_analyst::synthesize_short_discussion(
+            &state.http,
+            &effective_cfg,
+            "severe thunderstorm (tornado, damaging wind, hail)",
+            &facts,
+        )
+        .await
+        {
+            Ok(txt) => (txt, true, "heeler_ai".to_string(), None),
+            Err(e) => (
+                facts,
+                false,
+                "nws_failover".to_string(),
+                Some(format!(
+                    "AI severe discussion unavailable ({}); displaying calibrated SPC + NWP diagnostics.",
+                    e
+                )),
+            ),
+        };
+
+    Ok(SevereMapResponse {
+        meta: FailoverMeta {
+            source_mode,
+            ai_active,
+            ai_model: if ai_active {
+                Some(effective_cfg.primary_model)
+            } else {
+                None
+            },
+            fallback_reason: reason,
+            generated_at: Utc::now().to_rfc3339(),
+            models_used: vec![
+                "SPC Day 1 Outlooks".into(),
+                "NOAA GFS+HRRR".into(),
+                "ECMWF IFS".into(),
+                "DWD ICON".into(),
+            ],
+        },
+        ai_discussion,
+        points,
+        spc_overlays: json!({
+            "categorical": spc.cat,
+            "tornado": spc.torn,
+            "wind": spc.wind,
+            "hail": spc.hail
+        }),
+    })
+}
+
+async fn drought_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if let Some(cached) = state.cache.get_fresh::<models::DroughtResponse>("drought") {
+        return (StatusCode::OK, Json(json!(cached)));
+    }
+    match services::drought::fetch_drought_map(&state.http, &state.cfg.nws_user_agent).await {
+        Ok(resp) => {
+            state.cache.set("drought", &resp, 3600 * 6);
+            (StatusCode::OK, Json(json!(resp)))
+        }
+        Err(e) => {
+            if let Some(stale) = state.cache.get_stale::<models::DroughtResponse>("drought") {
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": format!("USDM drought feed error: {}", e)})),
+            )
+        }
+    }
+}
+
+async fn wildfire_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if let Some(cached) = state.cache.get_fresh::<models::WildfireResponse>("wildfire") {
+        return (StatusCode::OK, Json(json!(cached)));
+    }
+    match services::wildfire::fetch_wildfire_and_burn_bans(
+        &state.http,
+        &state.cfg.nws_user_agent,
+        &state.cfg.data_dir,
+    )
+    .await
+    {
+        Ok(resp) => {
+            state.cache.set("wildfire", &resp, 3600);
+            (StatusCode::OK, Json(json!(resp)))
+        }
+        Err(e) => {
+            if let Some(stale) = state.cache.get_stale::<models::WildfireResponse>("wildfire") {
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": format!("Arkansas Forestry feed error: {}", e)})),
+            )
+        }
+    }
+}
+
+async fn radar_meta_handler() -> impl IntoResponse {
+    Json(json!({
+        "sites": services::radar::radar_sites(),
+        "products": services::radar::radar_products(),
+        "mosaic_frames": services::radar::mosaic_frames(16),
+        "mosaic_tile_template": "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/{layer}/{z}/{x}/{y}.png"
+    }))
+}
+
+async fn radar_scans_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<RadarScansQuery>,
+) -> impl IntoResponse {
+    let site = q.site.unwrap_or_else(|| "KLZK".into()).to_uppercase();
+    let frames = q.frames.unwrap_or(6).clamp(3, 16);
+    let cache_key = format!("radar_scans:{}:{}", site, frames);
+
+    if let Some(cached) = state.cache.get_fresh::<Value>(&cache_key) {
+        return (StatusCode::OK, Json(cached));
+    }
+
+    match services::radar::list_level2_scans(&state.http, &site, frames).await {
+        Ok(val) => {
+            state.cache.set(&cache_key, &val, 90);
+            (StatusCode::OK, Json(val))
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": format!("Live NEXRAD scan list failed: {}", e)})),
+        ),
+    }
+}
+
+async fn radar_sweep_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<RadarSweepQuery>,
+) -> impl IntoResponse {
+    let site = q.site.unwrap_or_else(|| "KLZK".into()).to_uppercase();
+    let product = q.product.unwrap_or_else(|| "reflectivity".into()).to_lowercase();
+    let tilt = q.tilt.unwrap_or(1).clamp(1, 8);
+    let scan_key = q.scan_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    let cache_key = match scan_key {
+        Some(k) => format!("radar:{}:{}:{}:{}", site, product, tilt, k),
+        None => format!("radar:{}:{}:{}", site, product, tilt),
+    };
+
+    if let Some(cached) = state.cache.get_fresh::<Value>(&cache_key) {
+        return (StatusCode::OK, Json(cached));
+    }
+
+    let _permit = state.radar_sem.acquire().await;
+    // Re-check cache after acquiring semaphore in case an identical concurrent request just completed
+    if let Some(cached) = state.cache.get_fresh::<Value>(&cache_key) {
+        return (StatusCode::OK, Json(cached));
+    }
+
+    match services::radar::render_level2_sweep(
+        &state.cfg.data_dir,
+        &site,
+        &product,
+        tilt,
+        scan_key,
+    )
+    .await
+    {
+        Ok(val) => {
+            let ttl = if scan_key.is_some() { 7200 } else { 240 };
+            state.cache.set(&cache_key, &val, ttl);
+            (StatusCode::OK, Json(val))
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": format!("Live NEXRAD render failed: {}", e)})),
+        ),
+    }
+}
+
+async fn radar_image_handler(
+    State(state): State<Arc<AppState>>,
+    Path(filename): Path<String>,
+) -> impl IntoResponse {
+    if !services::radar::is_safe_png_filename(&filename) {
+        return (StatusCode::BAD_REQUEST, "Invalid radar image name").into_response();
+    }
+    let path = PathBuf::from(&state.cfg.data_dir)
+        .join("radar_cache")
+        .join("images")
+        .join(&filename);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "public, max-age=3600, immutable"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "Radar sweep image not found").into_response(),
+    }
+}
+
+async fn verification_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let last_ver_run = state
+        .last_verification_run
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+    let scorecard = state.cache.compute_verification_scorecard(
+        30,
+        services::verification::VERIFICATION_HUB_IDS.len(),
+        last_ver_run,
+    );
+    Json(scorecard)
+}
+
+async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let (ollama_online, active_models) =
+        services::ai_analyst::check_ollama_health(&state.http, &state.cfg).await;
+    let last_ver_run = state
+        .last_verification_run
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+    let scorecard = state.cache.compute_verification_scorecard(
+        30,
+        services::verification::VERIFICATION_HUB_IDS.len(),
+        last_ver_run,
+    );
+    Json(AboutResponse {
+        project_name: "Heeler Weather Network".into(),
+        domain_description: "Independent AI-calibrated probabilistic forecasting for the entire State of Arkansas plus a 50-mile border buffer in all directions (MO, TN, MS, LA, TX, OK).".into(),
+        ollama_online,
+        active_models,
+        failover_ready: true,
+        archived_forecasts: state.cache.archived_count(),
+        donation_url: state.cfg.donation_url.clone(),
+        disclaimer: "Heeler Weather Network provides independent probabilistic weather guidance synthesized from NOAA/NWS, NBM, ECMWF IFS/AIFS, DWD ICON, CMC GEM, 133-member ensembles, SPC, USDM, and Arkansas Forestry data using local FOSS AI models. For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.".into(),
+        data_sources: vec![
+            "NOAA / National Weather Service (api.weather.gov — 6 bordering WFOs: LZK, TSA, MEG, SHV, JAN, SGF)".into(),
+            "6-Model Physics + AI Hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS, ECMWF AIFS AI, DWD ICON, CMC RDPS+GEM)".into(),
+            "133-Member Probabilistic Ensembles (51 ECMWF IFS-ENS + 51 ECMWF AIFS-ENS + 31 NOAA GEFS) for true interquartile & tail risk spreads".into(),
+            "Iowa Environmental Mesonet (IEM) AR_ASOS Official Daily Verification Archive (10 Arkansas ASOS Hubs — Rolling 30-Day Adaptive Calibration)".into(),
+            "NOAA Storm Prediction Center (SPC Day 1–3 Outlooks) & Climate Prediction Center (CPC)".into(),
+            "U.S. Drought Monitor (NDMC / drought.gov)".into(),
+            "Arkansas Department of Agriculture — Forestry Division (Wildfire Danger & County Burn Bans)".into(),
+            "OpenStreetMap (ODbL 1.0) Basemaps & U.S. Census TIGER/Line Boundaries (100% FOSS / Open Data)".into(),
+            "Local FOSS LLM Inference (Ollama MIT on Fedora 45: Apache-2.0 gemma4:26b, qwen3.6:35b, qwen3.5:4b) — 100% Autonomous 24/7 Scheduler".into(),
+        ],
+        verification: Some(scorecard),
+    })
+}
+
+async fn snapshot_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let (ollama_online, _) =
+        services::ai_analyst::check_ollama_health(&state.http, &state.cfg).await;
+    let last_refresh = state.last_auto_refresh.read().ok().and_then(|g| g.clone());
+    Json(json!({
+        "generated_at": Utc::now().to_rfc3339(),
+        "ollama_online": ollama_online,
+        "last_auto_refresh": last_refresh,
+        "archived_forecasts": state.cache.archived_count(),
+        "default_location": config::DEFAULT_LOCATION_ID
+    }))
+}

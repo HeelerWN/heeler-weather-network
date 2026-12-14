@@ -1,0 +1,395 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, LocateFixed, MapPin, Search, Star, X } from 'lucide-react';
+import { ARKANSAS_PLACES, type ArPlaceEntry } from '../data/arkansasPlaces';
+
+const FAV_STORAGE_KEY = 'heeler_favorite_places_v1';
+const DOMAIN_BOUNDS = { minLat: 32.29, maxLat: 37.21, minLon: -95.52, maxLon: -88.79 };
+
+interface FavoritePlace {
+  key: string;
+  name: string;
+  state: string;
+  county: string;
+  lat: number;
+  lon: number;
+  hubId?: string;
+}
+
+interface Props {
+  activeLabel: string;
+  activeLat?: number;
+  activeLon?: number;
+  activeName?: string;
+  activeState?: string;
+  activeCounty?: string;
+  activeHubId?: string;
+  isPhone: boolean;
+  onSelectHub: (hubId: string) => void;
+  onSelectCoords: (lat: number, lon: number) => void;
+}
+
+export function LocationSearch({
+  activeLabel,
+  activeLat,
+  activeLon,
+  activeName,
+  activeState,
+  activeCounty,
+  activeHubId,
+  isPhone,
+  onSelectHub,
+  onSelectCoords,
+}: Props) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [geoBusy, setGeoBusy] = useState(false);
+  const [geoMsg, setGeoMsg] = useState<string | null>(null);
+  const [favorites, setFavorites] = useState<FavoritePlace[]>(() => {
+    try {
+      const raw = localStorage.getItem(FAV_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return [];
+  });
+
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(FAV_STORAGE_KEY, JSON.stringify(favorites));
+    } catch {
+      // ignore
+    }
+  }, [favorites]);
+
+  useEffect(() => {
+    const onOutside = (e: MouseEvent) => {
+      if (wrapperRef.current && !wrapperRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => document.removeEventListener('mousedown', onOutside);
+  }, []);
+
+  useEffect(() => {
+    if (open) {
+      window.setTimeout(() => inputRef.current?.focus(), 20);
+    } else {
+      setQuery('');
+    }
+  }, [open]);
+
+  const activeFavKey = activeName && activeState ? `${activeName.toLowerCase()}|${activeState.toLowerCase()}` : '';
+  const isCurrentFavorite = Boolean(activeFavKey && favorites.some((f) => f.key === activeFavKey));
+
+  const toggleCurrentFavorite = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!activeFavKey || activeLat == null || activeLon == null || !activeName || !activeState) return;
+    setFavorites((prev) => {
+      if (prev.some((f) => f.key === activeFavKey)) {
+        return prev.filter((f) => f.key !== activeFavKey);
+      }
+      return [
+        {
+          key: activeFavKey,
+          name: activeName,
+          state: activeState,
+          county: activeCounty || '',
+          lat: activeLat,
+          lon: activeLon,
+          hubId: activeHubId,
+        },
+        ...prev,
+      ].slice(0, 8);
+    });
+  };
+
+  const togglePlaceFavorite = (p: ArPlaceEntry, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const key = `${p.name.toLowerCase()}|${p.state.toLowerCase()}`;
+    setFavorites((prev) => {
+      if (prev.some((f) => f.key === key)) {
+        return prev.filter((f) => f.key !== key);
+      }
+      return [
+        {
+          key,
+          name: p.name,
+          state: p.state,
+          county: p.county,
+          lat: p.lat,
+          lon: p.lon,
+          hubId: p.hubId,
+        },
+        ...prev,
+      ].slice(0, 8);
+    });
+  };
+
+  const results = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) {
+      // Show Arkansas primary hubs + popular towns by default
+      return ARKANSAS_PLACES.slice(0, 24);
+    }
+    const isZipPrefix = /^\d{2,5}$/.test(q);
+    return ARKANSAS_PLACES.filter((p) => {
+      if (isZipPrefix) return p.zip.startsWith(q);
+      return (
+        p.name.toLowerCase().includes(q) ||
+        p.county.toLowerCase().includes(q) ||
+        p.zip.startsWith(q) ||
+        `${p.name.toLowerCase()}, ${p.state.toLowerCase()}`.includes(q)
+      );
+    }).slice(0, 18);
+  }, [query]);
+
+  const choosePlace = (p: { lat: number; lon: number; hubId?: string }) => {
+    setOpen(false);
+    setGeoMsg(null);
+    if (p.hubId) {
+      onSelectHub(p.hubId);
+    } else {
+      onSelectCoords(p.lat, p.lon);
+    }
+  };
+
+  const handleUseMyLocation = () => {
+    if (!navigator.geolocation) {
+      setGeoMsg('Geolocation is not supported in this browser.');
+      return;
+    }
+    setGeoBusy(true);
+    setGeoMsg(null);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setGeoBusy(false);
+        const { latitude, longitude } = pos.coords;
+        if (
+          latitude >= DOMAIN_BOUNDS.minLat &&
+          latitude <= DOMAIN_BOUNDS.maxLat &&
+          longitude >= DOMAIN_BOUNDS.minLon &&
+          longitude <= DOMAIN_BOUNDS.maxLon
+        ) {
+          setOpen(false);
+          onSelectCoords(latitude, longitude);
+        } else {
+          setGeoMsg('Your GPS location is outside the Arkansas + 50-mile coverage area.');
+          setOpen(true);
+        }
+      },
+      (err) => {
+        setGeoBusy(false);
+        setGeoMsg(
+          err.code === err.PERMISSION_DENIED
+            ? 'Location permission denied — search any AR town or ZIP instead.'
+            : 'Unable to determine location — search any AR town or ZIP.'
+        );
+        setOpen(true);
+      },
+      { enableHighAccuracy: false, timeout: 8000, maximumAge: 300_000 }
+    );
+  };
+
+  return (
+    <div ref={wrapperRef} className="relative flex items-center gap-1.5">
+      {/* Main Location Search Trigger */}
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        aria-label="Search Arkansas town, county, or ZIP code"
+        className={`flex items-center gap-1.5 rounded-xl border border-[#ddd6c8] dark:border-[#343841] bg-[#f3efe6] dark:bg-[#22252b] hover:border-[#2c6e91] dark:hover:border-[#82b8d9] transition cursor-pointer ${
+          isPhone ? 'px-2 py-1 text-[11px] max-w-[190px]' : 'px-2.5 py-1.5 text-xs max-w-[260px]'
+        }`}
+      >
+        <MapPin className="w-3.5 h-3.5 text-[#2c6e91] dark:text-[#82b8d9] shrink-0" />
+        <span className="font-semibold text-[#1f1d1a] dark:text-[#f2efe8] truncate">
+          {activeLabel}
+        </span>
+        <span
+          role="button"
+          tabIndex={0}
+          onClick={toggleCurrentFavorite}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') toggleCurrentFavorite(e as unknown as React.MouseEvent);
+          }}
+          title={isCurrentFavorite ? 'Remove from Favorite Towns' : 'Pin to Favorite Towns'}
+          aria-label={isCurrentFavorite ? 'Remove from favorite towns' : 'Pin to favorite towns'}
+          className="p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 shrink-0"
+        >
+          <Star
+            className={`w-3.5 h-3.5 ${
+              isCurrentFavorite
+                ? 'fill-amber-400 text-amber-400'
+                : 'text-[#8c8477] dark:text-[#7c7870]'
+            }`}
+          />
+        </span>
+        <ChevronDown className="w-3.5 h-3.5 text-[#787166] dark:text-[#98938a] shrink-0" />
+      </button>
+
+      {/* One-Click "Use My Location" GPS Button */}
+      <button
+        type="button"
+        onClick={handleUseMyLocation}
+        disabled={geoBusy}
+        title="Use my current GPS location (Arkansas + 50-mile coverage)"
+        aria-label="Use my location"
+        className={`inline-flex items-center gap-1 rounded-xl border border-[#ddd6c8] dark:border-[#343841] bg-[#f3efe6] dark:bg-[#22252b] hover:border-[#2c6e91] dark:hover:border-[#82b8d9] text-[#2c2925] dark:text-[#e6e2da] font-semibold transition cursor-pointer disabled:opacity-50 ${
+          isPhone ? 'p-1.5' : 'px-2.5 py-1.5 text-xs'
+        }`}
+      >
+        <LocateFixed className={`w-3.5 h-3.5 text-[#2c6e91] dark:text-[#82b8d9] ${geoBusy ? 'animate-spin' : ''}`} />
+        {!isPhone && <span>Locate</span>}
+      </button>
+
+      {/* Search & Favorites Popover */}
+      {open && (
+        <div className="absolute right-0 top-full mt-2 w-[310px] sm:w-[340px] rounded-2xl border border-[#ddd6c8] dark:border-[#343841] bg-white dark:bg-[#1c1e22] shadow-2xl z-[1100] overflow-hidden">
+          <div className="p-2.5 border-b border-[#ece6da] dark:border-[#2b2e35]">
+            <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-[#f6f3ec] dark:bg-[#141517] border border-[#ddd6c8] dark:border-[#343841] focus-within:border-[#2c6e91] dark:focus-within:border-[#82b8d9]">
+              <Search className="w-3.5 h-3.5 text-[#787166] dark:text-[#8f8a82] shrink-0" />
+              <input
+                ref={inputRef}
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && results.length > 0) {
+                    choosePlace(results[0]);
+                  } else if (e.key === 'Escape') {
+                    setOpen(false);
+                  }
+                }}
+                placeholder="Search AR town, county, or ZIP (e.g. 72012)..."
+                className="w-full bg-transparent text-xs text-[#1f1d1a] dark:text-[#f5f2eb] placeholder-[#8c8477] dark:placeholder-[#7d7971] focus:outline-none"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery('')}
+                  className="text-[#787166] hover:text-[#1f1d1a] dark:hover:text-white cursor-pointer"
+                  aria-label="Clear search"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            {geoMsg && (
+              <p className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-300 px-1">{geoMsg}</p>
+            )}
+          </div>
+
+          <div className="max-h-[340px] overflow-y-auto divide-y divide-[#ece6da] dark:divide-[#262930]">
+            {/* Saved Favorites */}
+            {favorites.length > 0 && !query.trim() && (
+              <div className="p-2">
+                <p className="px-2 pb-1 text-[10px] font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
+                  Saved Favorites
+                </p>
+                <div className="space-y-0.5">
+                  {favorites.map((fav) => (
+                    <div
+                      key={fav.key}
+                      className="flex items-center justify-between gap-1 rounded-lg hover:bg-[#f3efe6] dark:hover:bg-[#25282e] px-2 py-1.5"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => choosePlace(fav)}
+                        className="flex-1 text-left text-xs font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] cursor-pointer truncate"
+                      >
+                        {fav.name}, {fav.state}
+                        {fav.county && (
+                          <span className="font-normal text-[#787166] dark:text-[#8f8a82]">
+                            {' '}
+                            · {fav.county} Co.
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setFavorites((prev) => prev.filter((f) => f.key !== fav.key));
+                        }}
+                        title="Remove favorite"
+                        className="p-1 text-amber-400 hover:text-rose-400 cursor-pointer"
+                      >
+                        <Star className="w-3.5 h-3.5 fill-amber-400" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Offline Arkansas Town & ZIP Matches */}
+            <div className="p-2">
+              <p className="px-2 pb-1 text-[10px] font-bold uppercase tracking-wider text-[#787166] dark:text-[#8f8a82]">
+                {query.trim()
+                  ? `Matches (${results.length})`
+                  : 'Arkansas & 50-Mile Communities (140+ Towns & ZIPs)'}
+              </p>
+              {results.length === 0 ? (
+                <p className="px-2 py-3 text-xs text-[#787166] dark:text-[#8f8a82]">
+                  No town or ZIP matched &ldquo;{query}&rdquo;. You can also click anywhere on the radar map for an exact point forecast.
+                </p>
+              ) : (
+                <div className="space-y-0.5">
+                  {results.map((p) => {
+                    const key = `${p.name.toLowerCase()}|${p.state.toLowerCase()}`;
+                    const starred = favorites.some((f) => f.key === key);
+                    return (
+                      <div
+                        key={`${p.name}-${p.state}-${p.zip}`}
+                        className="flex items-center justify-between gap-1 rounded-lg hover:bg-[#f3efe6] dark:hover:bg-[#25282e] px-2 py-1.5"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => choosePlace(p)}
+                          className="flex-1 text-left cursor-pointer min-w-0"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] truncate">
+                              {p.name}, {p.state}
+                            </span>
+                            <span className="font-mono text-[10.5px] text-[#787166] dark:text-[#8f8a82] shrink-0">
+                              {p.zip}
+                            </span>
+                          </div>
+                          <p className="text-[10.5px] text-[#787166] dark:text-[#8f8a82] truncate">
+                            {p.county} County{p.hubId ? ' · Primary Hub' : ''}
+                          </p>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => togglePlaceFavorite(p, e)}
+                          title={starred ? 'Remove from favorites' : 'Pin to favorites'}
+                          className="p-1 text-[#8c8477] hover:text-amber-400 cursor-pointer shrink-0"
+                        >
+                          <Star
+                            className={`w-3.5 h-3.5 ${
+                              starred ? 'fill-amber-400 text-amber-400' : ''
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

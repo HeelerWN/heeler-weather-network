@@ -1,0 +1,51 @@
+[Unit]
+Description=Primary Hardened Ollama LLM Server — 3-GPU Max-VRAM Pool (RTX 4080 + RTX 4070 Ti + RTX 4060 Ti)
+Documentation=https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=docker.io/ollama/ollama:latest
+ContainerName=ollama
+
+# Bind strictly to localhost (never expose unauthenticated Ollama to LAN)
+PublishPort=127.0.0.1:11434:11434
+Network=weather_ai.network
+
+# Shared SELinux label (:z) matches the shared ollama_data volume
+Volume=ollama_data.volume:/root/.ollama:z
+
+# Expose all 3 GPUs via NVIDIA CDI (36 GB nominal / ~28.1 GiB usable for 25-28 GB models & long context)
+AddDevice=nvidia.com/gpu=all
+
+# Container hardening
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Ollama runtime tuning (3-GPU pool — keep default 1024 MiB --fit margin to protect KDE Plasma on RTX 4060 Ti)
+Environment=OLLAMA_HOST=0.0.0.0:11434
+# Force cuda_v12 backend: avoids Ollama 0.40.22 cuda_v13 stall on Ada/620.85
+Environment=OLLAMA_LLM_LIBRARY=cuda_v12
+# Keep inference strictly local FOSS (disable Ollama cloud features)
+Environment=OLLAMA_NO_CLOUD=1
+Environment=OLLAMA_FLASH_ATTENTION=1
+Environment=OLLAMA_KV_CACHE_TYPE=f16
+Environment=OLLAMA_CONTEXT_LENGTH=32768
+Environment=OLLAMA_MAX_LOADED_MODELS=1
+Environment=OLLAMA_NUM_PARALLEL=1
+Environment=OLLAMA_KEEP_ALIVE=24h
+Environment=OLLAMA_SCHED_SPREAD=0
+
+HealthCmd=ollama list
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=15s
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=600
+
+[Install]
+WantedBy=default.target

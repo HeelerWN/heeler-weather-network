@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="sweep" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0.0"/>
+    </linearGradient>
+    <linearGradient id="bolt" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fde047"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="3"/>
+  <!-- Radar rings -->
+  <circle cx="64" cy="64" r="42" fill="none" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="2"/>
+  <circle cx="64" cy="64" r="28" fill="none" stroke="#38bdf8" stroke-opacity="0.32" stroke-width="2"/>
+  <circle cx="64" cy="64" r="14" fill="none" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="2"/>
+  <line x1="22" y1="64" x2="106" y2="64" stroke="#38bdf8" stroke-opacity="0.18" stroke-width="1.5"/>
+  <line x1="64" y1="22" x2="64" y2="106" stroke="#38bdf8" stroke-opacity="0.18" stroke-width="1.5"/>
+  <!-- Radar sweep wedge -->
+  <path d="M64,64 L64,22 A42,42 0 0,1 100,43 Z" fill="url(#sweep)"/>
+  <line x1="64" y1="64" x2="99" y2="43" stroke="#22d3ee" stroke-width="2.5" stroke-linecap="round"/>
+  <!-- Weather lightning/storm core -->
+  <path d="M69 36 L49 67 H63 L58 92 L79 59 H65 Z" fill="url(#bolt)" stroke="#0f172a" stroke-width="2" stroke-linejoin="round"/>
+  <!-- Radar center dot -->
+  <circle cx="64" cy="64" r="4" fill="#22d3ee"/>
+</svg>

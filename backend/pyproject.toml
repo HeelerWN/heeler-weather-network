@@ -1,0 +1,23 @@
+[project]
+name = "heelerwn-weather-backend"
+version = "0.1.0"
+license = { text = "MIT" }
+description = "Local FOSS AI Weather Forecasting Backend (Herbie/HRRR/NBM/NEXRAD + Ollama)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "httpx>=0.28.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+    "herbie-data>=2025.0.0",
+    "xarray>=2025.1.0",
+    "cfgrib>=0.9.15",
+    "eccodes>=2.38.0",
+    "arm-pyart>=1.19.0",
+    "matplotlib>=3.10.0",
+    "cartopy>=0.24.0",
+    "pillow>=11.0.0",
+    "numpy>=2.0.0",
+    "scipy>=1.14.0",
+]

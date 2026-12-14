@@ -1,0 +1,54 @@
+[Unit]
+Description=Primary Hardened Ollama LLM Server — 2-GPU Fast Pool (RTX 4080 16GB + RTX 4070 Ti 12GB)
+Documentation=https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=docker.io/ollama/ollama:latest
+ContainerName=ollama
+
+# Bind strictly to localhost (never expose unauthenticated Ollama to LAN)
+PublishPort=127.0.0.1:11434:11434
+Network=weather_ai.network
+
+# Shared SELinux label (:z) so optional ollama-aux can safely mount the same model store
+Volume=ollama_data.volume:/root/.ollama:z
+
+# Hardware-isolate strictly to RTX 4080 (16GB, PCIE1) + RTX 4070 Ti (12GB, PCIE3) via NVIDIA CDI UUIDs
+AddDevice=nvidia.com/gpu=GPU-1af7fea7-34ec-9b89-ff42-d22b40992702
+AddDevice=nvidia.com/gpu=GPU-2a5e196b-90be-c04c-921c-2840a7806be7
+
+# Container hardening
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Ollama runtime tuning (28 GB nominal / ~23.2 GiB usable 2-GPU compute pool)
+Environment=OLLAMA_HOST=0.0.0.0:11434
+# Force cuda_v12 backend: Ollama 0.40.22's cuda_v13 backend stalls at ~0.3 tok/s on Ada/620.85,
+# while cuda_v12 delivers ~130 tok/s on RTX 4080 + RTX 4070 Ti.
+Environment=OLLAMA_LLM_LIBRARY=cuda_v12
+# Keep inference strictly local FOSS (disable Ollama cloud features)
+Environment=OLLAMA_NO_CLOUD=1
+Environment=OLLAMA_FLASH_ATTENTION=1
+# Keep f16 KV cache by default to avoid Ollama #17347 EOS stalls on Qwen 3.6 MoE
+Environment=OLLAMA_KV_CACHE_TYPE=f16
+Environment=OLLAMA_CONTEXT_LENGTH=32768
+Environment=OLLAMA_MAX_LOADED_MODELS=1
+Environment=OLLAMA_NUM_PARALLEL=1
+Environment=OLLAMA_KEEP_ALIVE=24h
+Environment=OLLAMA_SCHED_SPREAD=0
+
+HealthCmd=ollama list
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=15s
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=600
+
+[Install]
+WantedBy=default.target

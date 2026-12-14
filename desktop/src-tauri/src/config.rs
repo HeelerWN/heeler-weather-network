@@ -1,0 +1,72 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_SERVER_URL: &str = "https://heelerwn.com";
+pub const LOCAL_DEV_SERVER_URL: &str = "http://127.0.0.1:8000";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertScope {
+    /// Notify for all Arkansas life-safety severe warnings (Tornado, Severe T-Storm,
+    /// Flash Flood, Extreme Wind, Blizzard/Ice/Winter Storm) plus any alert in user's county.
+    StatewideSevere,
+    /// Notify only for warnings/watches affecting the user's selected Arkansas county/hometown.
+    CountyOnly,
+}
+
+impl Default for AlertScope {
+    fn default() -> Self {
+        Self::StatewideSevere
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopConfig {
+    pub server_url: String,
+    pub monitored_name: String,
+    pub monitored_county: String,
+    pub monitored_lat: f64,
+    pub monitored_lon: f64,
+    pub alert_scope: AlertScope,
+    #[serde(default)]
+    pub tray_notice_shown: bool,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self {
+            server_url: DEFAULT_SERVER_URL.to_string(),
+            monitored_name: "Beebe".to_string(),
+            monitored_county: "White".to_string(),
+            monitored_lat: 35.0726,
+            monitored_lon: -91.8915,
+            alert_scope: AlertScope::StatewideSevere,
+            tray_notice_shown: false,
+        }
+    }
+}
+
+impl DesktopConfig {
+    pub fn config_path(config_dir: &Path) -> PathBuf {
+        config_dir.join("desktop-config.json")
+    }
+
+    pub fn load(config_dir: &Path) -> Self {
+        let path = Self::config_path(config_dir);
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<DesktopConfig>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, config_dir: &Path) {
+        if fs::create_dir_all(config_dir).is_err() {
+            return;
+        }
+        let path = Self::config_path(config_dir);
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, json);
+        }
+    }
+}

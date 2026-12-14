@@ -1,0 +1,116 @@
+import L from 'leaflet';
+import { SunMedium, ExternalLink } from 'lucide-react';
+import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
+import type { DomainGeoJson, DroughtResponse, ViewMode } from '../types';
+
+interface Props {
+  data: DroughtResponse | null;
+  loading: boolean;
+  dark: boolean;
+  viewMode: ViewMode;
+  domainGeo: DomainGeoJson | null;
+  onSelectPoint: (lat: number, lon: number) => void;
+  selectedPoint: { lat: number; lon: number; label?: string } | null;
+}
+
+const USDM_COLORS: Record<number, { color: string; label: string }> = {
+  0: { color: '#FFFF00', label: 'D0 — Abnormally Dry' },
+  1: { color: '#FCD37F', label: 'D1 — Moderate Drought' },
+  2: { color: '#FFAA00', label: 'D2 — Severe Drought' },
+  3: { color: '#E60000', label: 'D3 — Extreme Drought' },
+  4: { color: '#730000', label: 'D4 — Exceptional Drought' },
+};
+
+export function DroughtPage({ data, loading, dark, viewMode, domainGeo, onSelectPoint, selectedPoint }: Props) {
+  const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[480px]' : 'h-[660px]';
+  const mapZoom = viewMode === 'phone' ? 6.2 : 7.0;
+  return (
+    <div className="space-y-5">
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-2.5">
+          <SunMedium className="w-5 h-5 text-amber-500" />
+          <div>
+            <h2 className="font-bold text-lg text-slate-900 dark:text-white">
+              Arkansas & 50-Mile Buffer — U.S. Drought Monitor
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {data?.published_label ?? 'Official weekly U.S. Drought Monitor (drought.gov / NDMC)'}
+            </p>
+          </div>
+        </div>
+        <a
+          href={data?.source_url ?? 'https://www.drought.gov/states/arkansas'}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex items-center gap-1.5 text-xs font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
+        >
+          Official Drought.gov Portal
+          <ExternalLink className="w-3.5 h-3.5" />
+        </a>
+      </div>
+
+      {loading && !data ? (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-12 text-center text-sm text-slate-400">
+          Loading U.S. Drought Monitor polygons for Arkansas + 50-mile domain...
+        </div>
+      ) : (
+        data && (
+          <ArkansasBaseMap
+            title="Current U.S. Drought Monitor Conditions (AR + 50-Mile Buffer)"
+            subtitle="Hover over any shaded drought zone for official USDM classification"
+            badgeText="OFFICIAL USDM GIS"
+            badgeVariant="official"
+            dark={dark}
+            domainGeo={domainGeo}
+            heightClass={mapHeight}
+            initialZoom={mapZoom}
+            onSelectPoint={onSelectPoint}
+            selectedPoint={selectedPoint}
+            deps={[data]}
+            renderOverlays={(_map, grp) => {
+              if (!data.geojson?.features?.length) return;
+              L.geoJSON(data.geojson, {
+                style: (feat) => {
+                  const dm = Number(feat?.properties?.dm ?? 0);
+                  const entry = USDM_COLORS[dm] ?? USDM_COLORS[0];
+                  return {
+                    color: entry.color,
+                    weight: 1,
+                    fillColor: entry.color,
+                    fillOpacity: 0.52,
+                  };
+                },
+                onEachFeature: (feat, layer) => {
+                  const dm = Number(feat?.properties?.dm ?? 0);
+                  const entry = USDM_COLORS[dm] ?? USDM_COLORS[0];
+                  layer.bindTooltip(
+                    `<div><strong>${entry.label}</strong><br/><span class="text-slate-300">U.S. Drought Monitor</span></div>`,
+                    { className: 'heeler-tooltip', sticky: true }
+                  );
+                },
+              }).addTo(grp);
+            }}
+            legend={
+              <div className="flex flex-wrap items-center gap-4 text-xs">
+                <span className="font-semibold text-slate-600 dark:text-slate-300">USDM Legend:</span>
+                {data.legend.map((item) => (
+                  <span
+                    key={item.code}
+                    className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-200"
+                  >
+                    <span
+                      className="w-3.5 h-3.5 rounded border border-slate-500/40"
+                      style={{ background: item.color }}
+                    />
+                    <strong className="font-mono">{item.code}</strong>
+                    <span className="text-slate-500 dark:text-slate-400">{item.label}</span>
+                  </span>
+                ))}
+              </div>
+            }
+          />
+        )
+      )}
+    </div>
+  );
+}

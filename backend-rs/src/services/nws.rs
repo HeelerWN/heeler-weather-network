@@ -1,0 +1,1083 @@
+use crate::cache::CacheStore;
+use crate::config::{domain_locations, nearest_location, point_in_domain_bbox, LocationSpec};
+use crate::models::{
+    AlertItem, CurrentConditions, DailyForecast, HourlyForecast, ModelBiasEntry, PrecipPoint,
+};
+use crate::services::ensemble::{format_precip_range, PointEnsembleResult};
+use anyhow::Result;
+use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, Utc};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Resolves any clicked (lat, lon) inside the Arkansas + 50-mile domain to its exact
+/// city/town, state, county, WFO, and nearest ASOS station using official NWS /points metadata.
+pub async fn resolve_point_location(
+    client: &Client,
+    user_agent: &str,
+    lat: f64,
+    lon: f64,
+) -> LocationSpec {
+    let nearest = nearest_location(lat, lon);
+    let clamped_lat = (lat * 10000.0).round() / 10000.0;
+    let clamped_lon = (lon * 10000.0).round() / 10000.0;
+    let id = format!("pt-{:.2}-{:.2}", clamped_lat, clamped_lon);
+
+    let url = format!(
+        "https://api.weather.gov/points/{:.4},{:.4}",
+        clamped_lat, clamped_lon
+    );
+    if let Ok(resp) = client
+        .get(&url)
+        .header("User-Agent", user_agent)
+        .header("Accept", "application/geo+json")
+        .send()
+        .await
+    {
+        if let Ok(val) = resp.json::<Value>().await {
+            let props = val.get("properties").cloned().unwrap_or(Value::Null);
+            let city = props
+                .pointer("/relativeLocation/properties/city")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("Near {}", nearest.name));
+            let state = props
+                .pointer("/relativeLocation/properties/state")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| nearest.state.clone());
+            let wfo = props
+                .get("gridId")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| nearest.wfo.clone());
+            let in_ar = state.eq_ignore_ascii_case("AR");
+
+            return LocationSpec {
+                id,
+                name: city,
+                state: state.clone(),
+                county: nearest.county,
+                lat: clamped_lat,
+                lon: clamped_lon,
+                wfo,
+                asos_station: nearest.asos_station,
+                in_arkansas: in_ar,
+                region: if in_ar {
+                    format!("Point Forecast ({:.2}°N, {:.2}°W)", clamped_lat, clamped_lon.abs())
+                } else {
+                    format!("50mi Buffer ({})", state)
+                },
+            };
+        }
+    }
+
+    LocationSpec {
+        id,
+        name: format!("Near {}", nearest.name),
+        state: nearest.state,
+        county: nearest.county,
+        lat: clamped_lat,
+        lon: clamped_lon,
+        wfo: nearest.wfo,
+        asos_station: nearest.asos_station,
+        in_arkansas: nearest.in_arkansas,
+        region: format!("Point Forecast ({:.2}°N, {:.2}°W)", clamped_lat, clamped_lon.abs()),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NwsObs {
+    pub temp_f: Option<f64>,
+    pub dewpoint_f: Option<f64>,
+    pub humidity_pct: Option<u8>,
+    pub wind_mph: Option<f64>,
+    pub wind_dir: Option<String>,
+    pub description: Option<String>,
+    pub observed_at: Option<String>,
+}
+
+pub async fn fetch_domain_alerts(
+    client: &Client,
+    user_agent: &str,
+    loc: &LocationSpec,
+) -> Result<Vec<AlertItem>> {
+    // Query Arkansas plus the 6 states touched by the 50-mile buffer
+    let url = "https://api.weather.gov/alerts/active?area=AR,MO,TN,MS,LA,TX,OK";
+    let val: Value = client
+        .get(url)
+        .header("User-Agent", user_agent)
+        .header("Accept", "application/geo+json")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let features = val
+        .get("features")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let domain_wfos = [
+        "NWS Little Rock AR",
+        "NWS Tulsa OK",
+        "NWS Memphis TN",
+        "NWS Shreveport LA",
+        "NWS Jackson MS",
+        "NWS Springfield MO",
+        "NWS Paducah KY",
+    ];
+
+    let county_lc = loc.county.to_lowercase();
+    let city_lc = loc.name.to_lowercase();
+
+    let mut alerts = Vec::new();
+    for feat in features {
+        let Some(props) = feat.get("properties") else {
+            continue;
+        };
+        let sender = props
+            .get("senderName")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let area_desc = props
+            .get("areaDesc")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+
+        // Include if geometry intersects AR + 50-mile bbox, OR issued by one of the 7 domain WFOs
+        let geom_in_domain = feat
+            .get("geometry")
+            .map(geometry_intersects_domain)
+            .unwrap_or(false);
+        let wfo_in_domain = domain_wfos.iter().any(|w| sender.contains(w));
+        let ar_mentioned = area_desc.contains("AR") || sender.contains("Little Rock");
+
+        if !(geom_in_domain || wfo_in_domain || ar_mentioned) {
+            continue;
+        }
+
+        let event = props
+            .get("event")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Weather Alert")
+            .to_string();
+        let event_lc = event.to_lowercase();
+        let category = if event_lc.contains("warning") || event_lc.contains("emergency") {
+            "warning"
+        } else if event_lc.contains("watch") {
+            "watch"
+        } else if event_lc.contains("advisory") {
+            "advisory"
+        } else {
+            "statement"
+        }
+        .to_string();
+
+        let area_lc = area_desc.to_lowercase();
+        let local_match = area_lc.contains(&county_lc) || area_lc.contains(&city_lc);
+
+        let geometry = feat
+            .get("geometry")
+            .filter(|g| !g.is_null() && g.get("coordinates").is_some())
+            .cloned();
+
+        let param_first = |key: &str| -> Option<String> {
+            props
+                .pointer(&format!("/parameters/{}", key))
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+
+        let tornado_detection = param_first("tornadoDetection");
+        let max_wind_gust = param_first("maxWindGust");
+        let max_hail_size = param_first("maxHailSize").map(|s| {
+            if s.to_lowercase().contains("in") {
+                s
+            } else {
+                format!("{}\"", s)
+            }
+        });
+        let storm_motion = param_first("eventMotionDescription").and_then(|raw| parse_storm_motion(&raw));
+
+        alerts.push(AlertItem {
+            id: props
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            event,
+            severity: props
+                .get("severity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown")
+                .to_string(),
+            urgency: props
+                .get("urgency")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown")
+                .to_string(),
+            certainty: props
+                .get("certainty")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown")
+                .to_string(),
+            category,
+            headline: props
+                .get("headline")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            area_desc: area_desc.to_string(),
+            description: props
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            instruction: props
+                .get("instruction")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            effective: props
+                .get("effective")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            expires: props
+                .get("expires")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            sender_name: sender.to_string(),
+            local_match,
+            geometry,
+            tornado_detection,
+            max_wind_gust,
+            max_hail_size,
+            storm_motion,
+        });
+    }
+
+    // Sort: local matches first, then warnings > watches > advisories > statements
+    alerts.sort_by_key(|a| {
+        let cat_rank = match a.category.as_str() {
+            "warning" => 0,
+            "watch" => 1,
+            "advisory" => 2,
+            _ => 3,
+        };
+        (!a.local_match, cat_rank)
+    });
+
+    Ok(alerts)
+}
+
+fn geometry_intersects_domain(geom: &Value) -> bool {
+    let Some(coords) = geom.get("coordinates") else {
+        return false;
+    };
+    fn walk(v: &Value) -> bool {
+        if let Some(arr) = v.as_array() {
+            if arr.len() >= 2 && arr[0].is_f64() && arr[1].is_f64() {
+                let lon = arr[0].as_f64().unwrap_or(0.0);
+                let lat = arr[1].as_f64().unwrap_or(0.0);
+                return point_in_domain_bbox(lat, lon);
+            }
+            return arr.iter().any(walk);
+        }
+        false
+    }
+    walk(coords)
+}
+
+pub async fn fetch_latest_obs(
+    client: &Client,
+    user_agent: &str,
+    station: &str,
+) -> Result<NwsObs> {
+    let url = format!(
+        "https://api.weather.gov/stations/{}/observations/latest",
+        station
+    );
+    let val: Value = client
+        .get(&url)
+        .header("User-Agent", user_agent)
+        .header("Accept", "application/geo+json")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let props = val.get("properties").cloned().unwrap_or(Value::Null);
+    let temp_c = props.pointer("/temperature/value").and_then(|v| v.as_f64());
+    let dew_c = props.pointer("/dewpoint/value").and_then(|v| v.as_f64());
+    let rh = props
+        .pointer("/relativeHumidity/value")
+        .and_then(|v| v.as_f64())
+        .map(|v| v.round().clamp(0.0, 100.0) as u8);
+    let wind_kmh = props.pointer("/windSpeed/value").and_then(|v| v.as_f64());
+    let wind_deg = props
+        .pointer("/windDirection/value")
+        .and_then(|v| v.as_f64());
+
+    Ok(NwsObs {
+        temp_f: temp_c.map(|c| c * 9.0 / 5.0 + 32.0),
+        dewpoint_f: dew_c.map(|c| c * 9.0 / 5.0 + 32.0),
+        humidity_pct: rh,
+        wind_mph: wind_kmh.map(|k| k * 0.621371),
+        wind_dir: wind_deg.map(degrees_to_cardinal),
+        description: props
+            .get("textDescription")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
+        observed_at: props
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+    })
+}
+
+pub async fn fetch_latest_afd(client: &Client, user_agent: &str, wfo: &str) -> Result<String> {
+    let list_url = format!(
+        "https://api.weather.gov/products/types/AFD/locations/{}",
+        wfo
+    );
+    let list: Value = client
+        .get(&list_url)
+        .header("User-Agent", user_agent)
+        .header("Accept", "application/ld+json")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let latest_id = list
+        .pointer("/@graph/0/id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("No AFD found for {}", wfo))?;
+
+    let prod_url = format!("https://api.weather.gov/products/{}", latest_id);
+    let prod: Value = client
+        .get(&prod_url)
+        .header("User-Agent", user_agent)
+        .header("Accept", "application/ld+json")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let text = prod
+        .get("productText")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+
+    // Trim to first ~3500 chars to keep AI prompt crisp
+    Ok(text.chars().take(3500).collect())
+}
+
+/// Complete Tier-2 NWS Failover forecast builder directly from api.weather.gov.
+pub async fn fetch_nws_failover_forecast(
+    client: &Client,
+    user_agent: &str,
+    loc: &LocationSpec,
+) -> Result<(CurrentConditions, DailyForecast, Vec<HourlyForecast>, Vec<DailyForecast>, String)> {
+    let pt_url = format!(
+        "https://api.weather.gov/points/{:.4},{:.4}",
+        loc.lat, loc.lon
+    );
+    let pt: Value = client
+        .get(&pt_url)
+        .header("User-Agent", user_agent)
+        .header("Accept", "application/geo+json")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let forecast_url = pt
+        .pointer("/properties/forecast")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("NWS missing forecast URL"))?;
+    let hourly_url = pt
+        .pointer("/properties/forecastHourly")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("NWS missing forecastHourly URL"))?;
+
+    let (fc_res, hr_res, obs_res) = tokio::join!(
+        client
+            .get(forecast_url)
+            .header("User-Agent", user_agent)
+            .send(),
+        client
+            .get(hourly_url)
+            .header("User-Agent", user_agent)
+            .send(),
+        fetch_latest_obs(client, user_agent, &loc.asos_station)
+    );
+
+    let fc_val: Value = fc_res?.error_for_status()?.json().await?;
+    let hr_val: Value = hr_res?.error_for_status()?.json().await?;
+    let obs = obs_res.ok();
+
+    let periods = fc_val
+        .pointer("/properties/periods")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut weekly = Vec::new();
+    let mut detailed_summary = String::new();
+    let mut i = 0;
+    while i < periods.len() && weekly.len() < 7 {
+        let p = &periods[i];
+        let is_day = p.get("isDaytime").and_then(|v| v.as_bool()).unwrap_or(true);
+        let temp1 = p.get("temperature").and_then(|v| v.as_i64()).unwrap_or(65) as i32;
+        let pop1 = p
+            .pointer("/probabilityOfPrecipitation/value")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u8;
+        let short_fc = p
+            .get("shortForecast")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Partly Cloudy")
+            .to_string();
+        if i == 0 {
+            detailed_summary = p
+                .get("detailedForecast")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&short_fc)
+                .to_string();
+        }
+        let name = p
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Today")
+            .to_string();
+        let start = p
+            .get("startTime")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let date = start.get(0..10).unwrap_or("2026-01-01").to_string();
+
+        let (high, low, pop) = if is_day && i + 1 < periods.len() {
+            let p2 = &periods[i + 1];
+            let temp2 = p2.get("temperature").and_then(|v| v.as_i64()).unwrap_or(temp1 as i64 - 15) as i32;
+            let pop2 = p2
+                .pointer("/probabilityOfPrecipitation/value")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u8;
+            i += 2;
+            (temp1.max(temp2), temp1.min(temp2), pop1.max(pop2))
+        } else {
+            i += 1;
+            (temp1 + 10, temp1, pop1)
+        };
+
+        weekly.push(DailyForecast {
+            date,
+            day_label: name,
+            high_min_f: high - 1,
+            high_max_f: high + 1,
+            low_min_f: low - 1,
+            low_max_f: low + 1,
+            condition: short_fc.clone(),
+            icon: condition_to_icon(&short_fc),
+            precip_chance_pct: pop,
+            precip_type: infer_precip_type(&short_fc),
+            humidity_min_pct: 45,
+            humidity_max_pct: 80,
+            uv_index_max: None,
+            sunrise: None,
+            sunset: None,
+            special_events: vec![],
+            confidence_pct: 75,
+        });
+    }
+
+    let hr_periods = hr_val
+        .pointer("/properties/periods")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut hourly = Vec::new();
+    for hp in hr_periods.iter().take(36) {
+        let start = hp
+            .get("startTime")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let temp = hp.get("temperature").and_then(|v| v.as_i64()).unwrap_or(60) as i32;
+        let pop = hp
+            .pointer("/probabilityOfPrecipitation/value")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u8;
+        let rh = hp
+            .pointer("/relativeHumidity/value")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(60)
+            .clamp(0, 100) as u8;
+        let short_fc = hp
+            .get("shortForecast")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Fair")
+            .to_string();
+        let wind_str = hp
+            .get("windSpeed")
+            .and_then(|v| v.as_str())
+            .unwrap_or("5 mph");
+        let wind_mph = wind_str
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(5);
+
+        let hour_label = DateTime::<FixedOffset>::parse_from_rfc3339(&start)
+            .map(|dt| dt.format("%-I %p").to_string())
+            .unwrap_or_else(|_| start.clone());
+
+        hourly.push(HourlyForecast {
+            time_iso: start,
+            hour_label,
+            temp_min_f: temp - 1,
+            temp_max_f: temp + 1,
+            precip_chance_pct: pop,
+            precip_severity: if pop >= 60 {
+                "Moderate".into()
+            } else if pop >= 25 {
+                "Light".into()
+            } else {
+                "None".into()
+            },
+            precip_type: infer_precip_type(&short_fc),
+            humidity_min_pct: rh.saturating_sub(4),
+            humidity_max_pct: (rh + 4).min(100),
+            condition: short_fc.clone(),
+            icon: condition_to_icon(&short_fc),
+            uv_index: 0.0,
+            wind_mph,
+            is_sunrise_hour: false,
+            is_sunset_hour: false,
+        });
+    }
+
+    let first_hr = hourly.first();
+    let current = CurrentConditions {
+        temp_f: obs
+            .as_ref()
+            .and_then(|o| o.temp_f)
+            .unwrap_or_else(|| first_hr.map(|h| h.temp_max_f as f64).unwrap_or(60.0)),
+        feels_like_f: obs
+            .as_ref()
+            .and_then(|o| o.temp_f)
+            .unwrap_or_else(|| first_hr.map(|h| h.temp_max_f as f64).unwrap_or(60.0)),
+        humidity_pct: obs
+            .as_ref()
+            .and_then(|o| o.humidity_pct)
+            .unwrap_or_else(|| first_hr.map(|h| h.humidity_max_pct).unwrap_or(60)),
+        dewpoint_f: obs.as_ref().and_then(|o| o.dewpoint_f).unwrap_or(45.0),
+        wind_mph: obs.as_ref().and_then(|o| o.wind_mph).unwrap_or(5.0),
+        wind_dir: obs
+            .as_ref()
+            .and_then(|o| o.wind_dir.clone())
+            .unwrap_or_else(|| "S".into()),
+        condition: obs
+            .as_ref()
+            .and_then(|o| o.description.clone())
+            .unwrap_or_else(|| {
+                first_hr
+                    .map(|h| h.condition.clone())
+                    .unwrap_or_else(|| "Clear".into())
+            }),
+        uv_index: 0.0,
+        observation_station: loc.asos_station.clone(),
+        observed_at: obs
+            .and_then(|o| o.observed_at)
+            .or_else(|| Some(Utc::now().to_rfc3339())),
+    };
+
+    let today = weekly.first().cloned().unwrap_or(DailyForecast {
+        date: Utc::now().format("%Y-%m-%d").to_string(),
+        day_label: "Today".into(),
+        high_min_f: 65,
+        high_max_f: 68,
+        low_min_f: 45,
+        low_max_f: 48,
+        condition: "Partly Cloudy".into(),
+        icon: "partly-cloudy".into(),
+        precip_chance_pct: 10,
+        precip_type: "Rain".into(),
+        humidity_min_pct: 50,
+        humidity_max_pct: 80,
+        uv_index_max: None,
+        sunrise: None,
+        sunset: None,
+        special_events: vec![],
+        confidence_pct: 75,
+    });
+
+    Ok((current, today, hourly, weekly, detailed_summary))
+}
+
+/// Parses official NWS `eventMotionDescription` strings like
+/// `2026-12-14T14:00:00-00:00...storm...235DEG...42KT...34.8,-92.3`
+/// into human-readable `"Moving NE at 48 mph"`.
+fn parse_storm_motion(raw: &str) -> Option<String> {
+    let mut from_deg: Option<f64> = None;
+    let mut knots: Option<f64> = None;
+    for part in raw.split("...") {
+        let p = part.trim().to_uppercase();
+        if let Some(d) = p.strip_suffix("DEG") {
+            from_deg = d.trim().parse::<f64>().ok();
+        } else if let Some(k) = p.strip_suffix("KT") {
+            knots = k.trim().parse::<f64>().ok();
+        }
+    }
+    let mph = (knots? * 1.15078).round() as i32;
+    let toward = degrees_to_cardinal((from_deg? + 180.0) % 360.0);
+    if mph <= 2 {
+        Some("Nearly stationary".into())
+    } else {
+        Some(format!("Moving {} at {} mph", toward, mph))
+    }
+}
+
+/// Zero-quota-limit direct NOAA/NWS numerical backup (NDFD/NBM grid + live ASOS bias correction
+/// + rolling 30-day Arkansas station calibration). Keeps local FOSS Ollama AI active even if
+/// Open-Meteo hits a temporary daily rate limit or outage.
+pub async fn fetch_nws_grid_as_ensemble(
+    client: &Client,
+    cache: &CacheStore,
+    user_agent: &str,
+    loc: &LocationSpec,
+    obs: Option<&NwsObs>,
+) -> Result<PointEnsembleResult> {
+    let (current, mut today, mut hourly, mut weekly, _summary) =
+        fetch_nws_failover_forecast(client, user_agent, loc).await?;
+
+    let adaptive = cache.compute_adaptive_calibration(&loc.asos_station, 30);
+    let model_now_f = hourly.first().map(|h| ((h.temp_min_f + h.temp_max_f) as f64) / 2.0);
+    let obs_temp_f = obs.and_then(|o| o.temp_f);
+    let live_bias_f = match (model_now_f, obs_temp_f) {
+        (Some(m), Some(o)) => Some(((m - o) * 10.0).round() / 10.0),
+        _ => None,
+    };
+
+    // Apply damped live ASOS bias correction + 30-day adaptive station diurnal correction
+    let live_corr = live_bias_f.unwrap_or(0.0).clamp(-4.0, 4.0) * 0.45;
+    let hi_corr = (live_corr * 0.5 + adaptive.high_bias_corr_f).round() as i32;
+    let lo_corr = (live_corr * 0.5 + adaptive.low_bias_corr_f).round() as i32;
+
+    today.high_min_f -= hi_corr;
+    today.high_max_f -= hi_corr;
+    today.low_min_f -= lo_corr;
+    today.low_max_f -= lo_corr;
+    for d in &mut weekly {
+        d.high_min_f -= hi_corr;
+        d.high_max_f -= hi_corr;
+        d.low_min_f -= lo_corr;
+        d.low_max_f -= lo_corr;
+    }
+    let hr_corr = live_corr.round() as i32;
+    for (idx, h) in hourly.iter_mut().enumerate() {
+        let decay = if idx < 6 { hr_corr } else { (hr_corr as f64 * 0.5).round() as i32 };
+        h.temp_min_f -= decay;
+        h.temp_max_f -= decay;
+    }
+
+    let peak_gust_mph = hourly.iter().map(|h| h.wind_mph + 8).max().unwrap_or(15);
+    let storm_hours: Vec<String> = hourly
+        .iter()
+        .take(24)
+        .filter(|h| h.icon == "storm" || h.precip_type == "Thunderstorms")
+        .map(|h| h.hour_label.clone())
+        .collect();
+    let peak_cape = if !storm_hours.is_empty() { 950 } else { 150 };
+
+    Ok(PointEnsembleResult {
+        current,
+        today,
+        hourly,
+        weekly,
+        model_weights: vec![ModelBiasEntry {
+            model: "NOAA NDFD/NBM (Direct Grid)".into(),
+            current_temp_f: model_now_f.map(|v| (v * 10.0).round() / 10.0),
+            observed_temp_f: obs_temp_f.map(|v| (v * 10.0).round() / 10.0),
+            bias_f: live_bias_f,
+            weight_pct: 100,
+        }],
+        peak_cape,
+        peak_gust_mph,
+        storm_arrival: storm_hours.first().cloned(),
+        storm_end: storm_hours.last().cloned(),
+        ensemble_member_count: 0,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NwsAnchorQpf {
+    lat: f64,
+    lon: f64,
+    qpf_1d_in: f64,
+    qpf_3d_in: f64,
+    qpf_7d_in: f64,
+    snow_1d_in: f64,
+    snow_3d_in: f64,
+    snow_7d_in: f64,
+    ice_1d_in: f64,
+    ice_3d_in: f64,
+    ice_7d_in: f64,
+    pop_1d: u8,
+    pop_3d: u8,
+    pop_7d: u8,
+}
+
+fn sum_nws_grid_mm_within(prop: Option<&Value>, now: DateTime<Utc>, max_hours: i64) -> f64 {
+    let Some(values) = prop
+        .and_then(|p| p.get("values"))
+        .and_then(|v| v.as_array())
+    else {
+        return 0.0;
+    };
+    let cutoff = now + ChronoDuration::hours(max_hours);
+    let mut sum_mm = 0.0_f64;
+    for entry in values {
+        let Some(vt) = entry.get("validTime").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(val) = entry.get("value").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        if val <= 0.0 {
+            continue;
+        }
+        let start_str = vt.split('/').next().unwrap_or(vt);
+        if let Ok(dt) = DateTime::parse_from_rfc3339(start_str) {
+            let utc_dt = dt.with_timezone(&Utc);
+            if utc_dt >= now - ChronoDuration::hours(6) && utc_dt < cutoff {
+                sum_mm += val;
+            }
+        }
+    }
+    sum_mm / 25.4 // mm -> inches
+}
+
+fn max_nws_pop_within(prop: Option<&Value>, now: DateTime<Utc>, max_hours: i64) -> u8 {
+    let Some(values) = prop
+        .and_then(|p| p.get("values"))
+        .and_then(|v| v.as_array())
+    else {
+        return 0;
+    };
+    let cutoff = now + ChronoDuration::hours(max_hours);
+    let mut max_p = 0u8;
+    for entry in values {
+        let Some(vt) = entry.get("validTime").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(val) = entry.get("value").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        let start_str = vt.split('/').next().unwrap_or(vt);
+        if let Ok(dt) = DateTime::parse_from_rfc3339(start_str) {
+            let utc_dt = dt.with_timezone(&Utc);
+            if utc_dt >= now - ChronoDuration::hours(3) && utc_dt < cutoff {
+                max_p = max_p.max(val.round().clamp(0.0, 100.0) as u8);
+            }
+        }
+    }
+    max_p
+}
+
+/// Zero-quota-limit direct NOAA/NWS QPF (`forecastGridData`) spatial precipitation backup.
+/// Samples 18 well-spaced Arkansas + 50-mile gridpoints concurrently (1h cached) and IDW-interpolates
+/// to all 49 domain locations so the full-map NWS-color Precipitation contours NEVER fail on Open-Meteo 429.
+pub async fn fetch_nws_spatial_precip_backup(
+    client: &Client,
+    cache: &CacheStore,
+    user_agent: &str,
+    timeframe: &str,
+    precip_type: &str,
+) -> Result<(Vec<PrecipPoint>, f64, f64)> {
+    const ANCHOR_IDS: [&str; 18] = [
+        "beebe-ar",
+        "little-rock-ar",
+        "fayetteville-ar",
+        "fort-smith-ar",
+        "harrison-ar",
+        "mountain-home-ar",
+        "jonesboro-ar",
+        "blytheville-ar",
+        "west-memphis-ar",
+        "pine-bluff-ar",
+        "hot-springs-ar",
+        "mena-ar",
+        "texarkana-ar",
+        "el-dorado-ar",
+        "monticello-ar",
+        "springfield-mo",
+        "shreveport-la",
+        "memphis-tn",
+    ];
+
+    let all_locs = domain_locations();
+    let raw_key = "nws_spatial_qpf:v1";
+    let anchors: Vec<NwsAnchorQpf> = if let Some(cached) = cache.get_fresh::<Vec<NwsAnchorQpf>>(raw_key) {
+        cached
+    } else {
+        let now = Utc::now();
+        let anchor_locs: Vec<LocationSpec> = all_locs
+            .iter()
+            .filter(|l| ANCHOR_IDS.contains(&l.id.as_str()))
+            .cloned()
+            .collect();
+
+        let mut futs = Vec::with_capacity(anchor_locs.len());
+        for loc in anchor_locs {
+            let client = client.clone();
+            let ua = user_agent.to_string();
+            let grid_url_key = format!("nws_grid_url:{}", loc.id);
+            let cached_url = cache.get_fresh::<String>(&grid_url_key);
+            futs.push(async move {
+                let grid_url = if let Some(u) = cached_url {
+                    u
+                } else {
+                    let pt_url = format!("https://api.weather.gov/points/{:.4},{:.4}", loc.lat, loc.lon);
+                    let pt_val: Value = client
+                        .get(&pt_url)
+                        .header("User-Agent", &ua)
+                        .header("Accept", "application/geo+json")
+                        .send()
+                        .await
+                        .ok()?
+                        .error_for_status()
+                        .ok()?
+                        .json()
+                        .await
+                        .ok()?;
+                    pt_val
+                        .pointer("/properties/forecastGridData")
+                        .and_then(|v| v.as_str())?
+                        .to_string()
+                };
+
+                let gval: Value = client
+                    .get(&grid_url)
+                    .header("User-Agent", &ua)
+                    .header("Accept", "application/geo+json")
+                    .send()
+                    .await
+                    .ok()?
+                    .error_for_status()
+                    .ok()?
+                    .json()
+                    .await
+                    .ok()?;
+                let props = gval.get("properties")?;
+                let qpf = props.get("quantitativePrecipitation");
+                let snow = props.get("snowfallAmount");
+                let ice = props.get("iceAccumulation");
+                let pop = props.get("probabilityOfPrecipitation");
+
+                Some((
+                    grid_url_key,
+                    grid_url,
+                    NwsAnchorQpf {
+                        lat: loc.lat,
+                        lon: loc.lon,
+                        qpf_1d_in: sum_nws_grid_mm_within(qpf, now, 24),
+                        qpf_3d_in: sum_nws_grid_mm_within(qpf, now, 72),
+                        qpf_7d_in: sum_nws_grid_mm_within(qpf, now, 168),
+                        snow_1d_in: sum_nws_grid_mm_within(snow, now, 24),
+                        snow_3d_in: sum_nws_grid_mm_within(snow, now, 72),
+                        snow_7d_in: sum_nws_grid_mm_within(snow, now, 168),
+                        ice_1d_in: sum_nws_grid_mm_within(ice, now, 24),
+                        ice_3d_in: sum_nws_grid_mm_within(ice, now, 72),
+                        ice_7d_in: sum_nws_grid_mm_within(ice, now, 168),
+                        pop_1d: max_nws_pop_within(pop, now, 24),
+                        pop_3d: max_nws_pop_within(pop, now, 72),
+                        pop_7d: max_nws_pop_within(pop, now, 168),
+                    },
+                ))
+            });
+        }
+
+        let mut fetched = Vec::new();
+        // Run in batches of 6 via tokio::task::JoinSet to stay friendly with api.weather.gov
+        let mut iter = futs.into_iter();
+        loop {
+            let chunk: Vec<_> = iter.by_ref().take(6).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let mut set = tokio::task::JoinSet::new();
+            for fut in chunk {
+                set.spawn(fut);
+            }
+            while let Some(res) = set.join_next().await {
+                if let Ok(Some(item)) = res {
+                    cache.set(&item.0, &item.1, 86400 * 7);
+                    fetched.push(item.2);
+                }
+            }
+        }
+
+        if fetched.is_empty() {
+            if let Some(stale) = cache.get_stale::<Vec<NwsAnchorQpf>>(raw_key) {
+                stale
+            } else {
+                anyhow::bail!("Direct NOAA/NWS QPF backup returned no gridpoints");
+            }
+        } else {
+            cache.set(raw_key, &fetched, 3600);
+            fetched
+        }
+    };
+
+    let mut points = Vec::with_capacity(all_locs.len());
+    let mut max_likely = 0.0_f64;
+    let mut max_worst = 0.0_f64;
+
+    for loc in all_locs {
+        let mut w_sum = 0.0_f64;
+        let mut qpf_acc = 0.0_f64;
+        let mut snow_acc = 0.0_f64;
+        let mut ice_acc = 0.0_f64;
+        let mut pop_acc = 0.0_f64;
+
+        for a in &anchors {
+            let dlat = loc.lat - a.lat;
+            let dlon = (loc.lon - a.lon) * 0.82;
+            let d2 = dlat * dlat + dlon * dlon;
+            let w = 1.0 / (d2 + 0.008);
+            w_sum += w;
+            let (q, sn, ic, pp) = match timeframe {
+                "3d" => (a.qpf_3d_in, a.snow_3d_in, a.ice_3d_in, a.pop_3d as f64),
+                "7d" => (a.qpf_7d_in, a.snow_7d_in, a.ice_7d_in, a.pop_7d as f64),
+                _ => (a.qpf_1d_in, a.snow_1d_in, a.ice_1d_in, a.pop_1d as f64),
+            };
+            qpf_acc += w * q;
+            snow_acc += w * sn;
+            ice_acc += w * ic;
+            pop_acc += w * pp;
+        }
+
+        let tot_all = (qpf_acc / w_sum).max(0.0);
+        let tot_snow = (snow_acc / w_sum).max(0.0);
+        let tot_ice = (ice_acc / w_sum).max(0.0);
+        let tot_rain = (tot_all - tot_ice - tot_snow * 0.1).max(0.0);
+        let prob_pct = (pop_acc / w_sum).round().clamp(0.0, 100.0) as u8;
+
+        let selected = match precip_type {
+            "rain" => tot_rain,
+            "snow" => tot_snow,
+            "ice" => tot_ice,
+            "sleet" => (tot_ice * 0.6 + tot_snow * 0.2).max(0.0),
+            _ => tot_all,
+        };
+
+        let (ml_min, ml_max, ml_label) = format_precip_range(selected);
+        let worst_center = if selected > 0.01 {
+            selected * 1.55 + 0.08
+        } else if prob_pct >= 25 {
+            0.08
+        } else {
+            0.0
+        };
+        let (wc_min, wc_max, wc_label) = format_precip_range(worst_center);
+
+        if ml_max > max_likely {
+            max_likely = ml_max;
+        }
+        if wc_max > max_worst {
+            max_worst = wc_max;
+        }
+
+        let dominant_type = if tot_all < 0.02 && tot_snow < 0.05 && tot_ice < 0.01 {
+            "Dry".into()
+        } else if tot_ice >= 0.05 {
+            "Freezing Rain".into()
+        } else if tot_snow >= 0.25 && tot_rain >= 0.1 {
+            "Mixed".into()
+        } else if tot_snow >= 0.25 {
+            "Snow".into()
+        } else {
+            "Rain".into()
+        };
+
+        points.push(PrecipPoint {
+            id: loc.id,
+            name: loc.name,
+            state: loc.state,
+            lat: loc.lat,
+            lon: loc.lon,
+            in_arkansas: loc.in_arkansas,
+            most_likely_min_in: ml_min,
+            most_likely_max_in: ml_max,
+            most_likely_label: ml_label,
+            worst_case_min_in: wc_min,
+            worst_case_max_in: wc_max,
+            worst_case_label: wc_label,
+            dominant_type,
+            prob_pct,
+        });
+    }
+
+    Ok((points, max_likely, max_worst))
+}
+
+pub fn degrees_to_cardinal(deg: f64) -> String {
+    const DIRS: [&str; 16] = [
+        "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW",
+        "NW", "NNW",
+    ];
+    let idx = (((deg + 11.25) % 360.0) / 22.5) as usize % 16;
+    DIRS[idx].to_string()
+}
+
+pub fn infer_precip_type(desc: &str) -> String {
+    let lc = desc.to_lowercase();
+    if lc.contains("freezing rain") || lc.contains("ice") {
+        "Freezing Rain".into()
+    } else if lc.contains("sleet") || lc.contains("pellets") {
+        "Sleet".into()
+    } else if lc.contains("snow") || lc.contains("flurr") {
+        "Snow".into()
+    } else if lc.contains("thunder") || lc.contains("storm") {
+        "Thunderstorms".into()
+    } else if lc.contains("rain") || lc.contains("shower") || lc.contains("drizzle") {
+        "Rain".into()
+    } else {
+        "None".into()
+    }
+}
+
+pub fn condition_to_icon(desc: &str) -> String {
+    let lc = desc.to_lowercase();
+    if lc.contains("thunder") || lc.contains("storm") {
+        "storm".into()
+    } else if lc.contains("freezing") || lc.contains("sleet") {
+        "ice".into()
+    } else if lc.contains("snow") {
+        "snow".into()
+    } else if lc.contains("rain") || lc.contains("shower") || lc.contains("drizzle") {
+        "rain".into()
+    } else if lc.contains("fog") || lc.contains("mist") || lc.contains("haze") {
+        "fog".into()
+    } else if lc.contains("overcast") || lc.contains("mostly cloudy") || lc.contains("cloudy") {
+        "cloudy".into()
+    } else if lc.contains("partly") {
+        "partly-cloudy".into()
+    } else {
+        "clear".into()
+    }
+}

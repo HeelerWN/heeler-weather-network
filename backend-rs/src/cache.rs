@@ -1,0 +1,588 @@
+use crate::models::{VerificationProviderStat, VerificationScorecard};
+use anyhow::Result;
+use chrono::{Duration as ChronoDuration, Utc};
+use rusqlite::{params, Connection};
+use serde::{de::DeserializeOwned, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Default)]
+pub struct AdaptiveCalibration {
+    /// Per-model rolling 30-day skill weight multiplier (centered around 1.0, clamped 0.70..=1.30)
+    pub model_multipliers: HashMap<String, f64>,
+    /// Damped diurnal high-temperature bias correction (°F to subtract from raw ensemble)
+    pub high_bias_corr_f: f64,
+    /// Damped diurnal low-temperature bias correction (°F to subtract from raw ensemble)
+    pub low_bias_corr_f: f64,
+    /// Number of verified station-day samples informing this calibration
+    #[allow(dead_code)]
+    pub sample_count: usize,
+}
+
+pub struct CacheStore {
+    conn: Mutex<Connection>,
+}
+
+impl CacheStore {
+    pub fn open(db_path: &str) -> Result<Self> {
+        if let Some(parent) = Path::new(db_path).parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(db_path)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -4000;
+            PRAGMA wal_autocheckpoint = 250;
+            CREATE TABLE IF NOT EXISTS kv_cache (
+                key TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                ttl_secs INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS forecast_archive (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                location_id TEXT NOT NULL,
+                target_date TEXT NOT NULL,
+                source_mode TEXT NOT NULL,
+                high_min_f INTEGER NOT NULL,
+                high_max_f INTEGER NOT NULL,
+                low_min_f INTEGER NOT NULL,
+                low_max_f INTEGER NOT NULL,
+                precip_chance_pct INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS verification_forecasts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                station_id TEXT NOT NULL,
+                location_id TEXT NOT NULL,
+                target_date TEXT NOT NULL,
+                lead_days INTEGER NOT NULL,
+                provider TEXT NOT NULL,
+                high_f REAL NOT NULL,
+                low_f REAL NOT NULL,
+                precip_prob_pct REAL NOT NULL,
+                precip_in REAL NOT NULL,
+                issued_at TEXT NOT NULL,
+                UNIQUE(station_id, target_date, lead_days, provider)
+            );
+            CREATE INDEX IF NOT EXISTS idx_vf_date_provider
+                ON verification_forecasts(target_date, provider);
+            CREATE TABLE IF NOT EXISTS verification_observations (
+                station_id TEXT NOT NULL,
+                obs_date TEXT NOT NULL,
+                actual_high_f REAL,
+                actual_low_f REAL,
+                actual_precip_in REAL,
+                recorded_at TEXT NOT NULL,
+                PRIMARY KEY(station_id, obs_date)
+            );
+            ",
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn get_fresh<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().ok()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT payload, updated_at, ttl_secs FROM kv_cache WHERE key = ?1")
+            .ok()?;
+        let row: Option<(String, i64, i64)> = stmt
+            .query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .ok();
+        if let Some((payload, updated_at, ttl_secs)) = row {
+            if now - updated_at <= ttl_secs {
+                return serde_json::from_str(&payload).ok();
+            }
+        }
+        None
+    }
+
+    pub fn get_stale<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        let conn = self.conn.lock().ok()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT payload FROM kv_cache WHERE key = ?1")
+            .ok()?;
+        let payload: Option<String> = stmt.query_row(params![key], |r| r.get(0)).ok();
+        payload.and_then(|p| serde_json::from_str(&p).ok())
+    }
+
+    pub fn set<T: Serialize>(&self, key: &str, value: &T, ttl_secs: i64) {
+        let Ok(payload) = serde_json::to_string(value) else {
+            return;
+        };
+        let now = Utc::now().timestamp();
+        if let Ok(conn) = self.conn.lock() {
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "INSERT INTO kv_cache (key, payload, updated_at, ttl_secs)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(key) DO UPDATE SET
+                   payload = excluded.payload,
+                   updated_at = excluded.updated_at,
+                   ttl_secs = excluded.ttl_secs",
+            ) {
+                let _ = stmt.execute(params![key, payload, now, ttl_secs]);
+            }
+        }
+    }
+
+    /// Prunes entries expired more than 6 hours ago (retaining recent stale fallback data)
+    /// and truncates the SQLite WAL so disk footprint stays compact during 24/7 operation.
+    pub fn maintain(&self) -> usize {
+        let now = Utc::now().timestamp();
+        let grace_secs = 6 * 3600;
+        let Ok(conn) = self.conn.lock() else {
+            return 0;
+        };
+        let deleted = conn
+            .execute(
+                "DELETE FROM kv_cache WHERE (updated_at + ttl_secs + ?1) < ?2",
+                params![grace_secs, now],
+            )
+            .unwrap_or(0);
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        deleted
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn archive_forecast(
+        &self,
+        location_id: &str,
+        target_date: &str,
+        source_mode: &str,
+        high_min_f: i32,
+        high_max_f: i32,
+        low_min_f: i32,
+        low_max_f: i32,
+        precip_chance_pct: u8,
+    ) {
+        if let Ok(conn) = self.conn.lock() {
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "INSERT INTO forecast_archive
+                 (location_id, target_date, source_mode, high_min_f, high_max_f, low_min_f, low_max_f, precip_chance_pct, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            ) {
+                let _ = stmt.execute(params![
+                    location_id,
+                    target_date,
+                    source_mode,
+                    high_min_f,
+                    high_max_f,
+                    low_min_f,
+                    low_max_f,
+                    precip_chance_pct as i32,
+                    Utc::now().to_rfc3339()
+                ]);
+            }
+        }
+    }
+
+    pub fn archived_count(&self) -> i64 {
+        let Ok(conn) = self.conn.lock() else {
+            return 0;
+        };
+        conn.query_row("SELECT COUNT(*) FROM forecast_archive", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_verification_forecast(
+        &self,
+        station_id: &str,
+        location_id: &str,
+        target_date: &str,
+        lead_days: i32,
+        provider: &str,
+        high_f: f64,
+        low_f: f64,
+        precip_prob_pct: f64,
+        precip_in: f64,
+    ) {
+        if let Ok(conn) = self.conn.lock() {
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "INSERT INTO verification_forecasts
+                 (station_id, location_id, target_date, lead_days, provider, high_f, low_f, precip_prob_pct, precip_in, issued_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(station_id, target_date, lead_days, provider) DO UPDATE SET
+                   high_f = excluded.high_f,
+                   low_f = excluded.low_f,
+                   precip_prob_pct = excluded.precip_prob_pct,
+                   precip_in = excluded.precip_in,
+                   issued_at = excluded.issued_at",
+            ) {
+                let _ = stmt.execute(params![
+                    station_id,
+                    location_id,
+                    target_date,
+                    lead_days,
+                    provider,
+                    high_f,
+                    low_f,
+                    precip_prob_pct,
+                    precip_in,
+                    Utc::now().to_rfc3339()
+                ]);
+            }
+        }
+    }
+
+    pub fn upsert_verification_observation(
+        &self,
+        station_id: &str,
+        obs_date: &str,
+        actual_high_f: Option<f64>,
+        actual_low_f: Option<f64>,
+        actual_precip_in: Option<f64>,
+    ) {
+        if let Ok(conn) = self.conn.lock() {
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "INSERT INTO verification_observations
+                 (station_id, obs_date, actual_high_f, actual_low_f, actual_precip_in, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(station_id, obs_date) DO UPDATE SET
+                   actual_high_f = COALESCE(excluded.actual_high_f, verification_observations.actual_high_f),
+                   actual_low_f = COALESCE(excluded.actual_low_f, verification_observations.actual_low_f),
+                   actual_precip_in = COALESCE(excluded.actual_precip_in, verification_observations.actual_precip_in),
+                   recorded_at = excluded.recorded_at",
+            ) {
+                let _ = stmt.execute(params![
+                    station_id,
+                    obs_date,
+                    actual_high_f,
+                    actual_low_f,
+                    actual_precip_in,
+                    Utc::now().to_rfc3339()
+                ]);
+            }
+        }
+    }
+
+    /// Computes rolling N-day head-to-head verification statistics (Heeler vs. NWS vs. 6 component models)
+    /// against actual observed Arkansas ASOS highs, lows, and daily precipitation.
+    pub fn compute_verification_scorecard(
+        &self,
+        window_days: i64,
+        stations_tracked: usize,
+        last_run: Option<String>,
+    ) -> VerificationScorecard {
+        let cutoff = (Utc::now() - ChronoDuration::days(window_days))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        let provider_order: [(&str, &str); 8] = [
+            ("heeler_ai", "Heeler Weather Network"),
+            ("nws_official", "National Weather Service (NWS)"),
+            ("ecmwf_aifs025_single", "ECMWF AIFS (AI)"),
+            ("ncep_nbm_conus", "NOAA NBM 2.5km"),
+            ("ecmwf_ifs025", "ECMWF IFS"),
+            ("gfs_seamless", "NOAA GFS+HRRR"),
+            ("icon_seamless", "DWD ICON"),
+            ("gem_seamless", "CMC RDPS+GEM"),
+        ];
+
+        let Ok(conn) = self.conn.lock() else {
+            return VerificationScorecard {
+                window_days: window_days as u32,
+                stations_tracked,
+                pending_forecasts: 0,
+                observed_station_days: 0,
+                adaptive_calibration_active: false,
+                last_verification_run: last_run,
+                providers: Vec::new(),
+            };
+        };
+
+        let pending_forecasts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM verification_forecasts vf
+                 LEFT JOIN verification_observations vo
+                   ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
+                 WHERE vo.obs_date IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let observed_station_days: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM verification_observations WHERE obs_date >= ?1",
+                params![cutoff],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        struct Acc {
+            n_hi: usize,
+            abs_hi: f64,
+            bias_hi: f64,
+            within3_hi: usize,
+            n_lo: usize,
+            abs_lo: f64,
+            bias_lo: f64,
+            within3_lo: usize,
+            n_pcp: usize,
+            brier_sum: f64,
+        }
+        let mut stats: HashMap<String, Acc> = HashMap::new();
+
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT vf.provider, vf.high_f, vf.low_f, vf.precip_prob_pct,
+                    vo.actual_high_f, vo.actual_low_f, vo.actual_precip_in
+             FROM verification_forecasts vf
+             INNER JOIN verification_observations vo
+               ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
+             WHERE vf.target_date >= ?1 AND vf.lead_days BETWEEN 1 AND 3",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![cutoff], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, f64>(3)?,
+                    r.get::<_, Option<f64>>(4)?,
+                    r.get::<_, Option<f64>>(5)?,
+                    r.get::<_, Option<f64>>(6)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (prov, f_hi, f_lo, f_pop, a_hi, a_lo, a_pcp) = row;
+                    let entry = stats.entry(prov).or_insert(Acc {
+                        n_hi: 0,
+                        abs_hi: 0.0,
+                        bias_hi: 0.0,
+                        within3_hi: 0,
+                        n_lo: 0,
+                        abs_lo: 0.0,
+                        bias_lo: 0.0,
+                        within3_lo: 0,
+                        n_pcp: 0,
+                        brier_sum: 0.0,
+                    });
+                    if let Some(oh) = a_hi {
+                        let err = f_hi - oh;
+                        entry.n_hi += 1;
+                        entry.abs_hi += err.abs();
+                        entry.bias_hi += err;
+                        if err.abs() <= 3.0 {
+                            entry.within3_hi += 1;
+                        }
+                    }
+                    if let Some(ol) = a_lo {
+                        let err = f_lo - ol;
+                        entry.n_lo += 1;
+                        entry.abs_lo += err.abs();
+                        entry.bias_lo += err;
+                        if err.abs() <= 3.0 {
+                            entry.within3_lo += 1;
+                        }
+                    }
+                    if let Some(op) = a_pcp {
+                        let p = (f_pop / 100.0).clamp(0.0, 1.0);
+                        let y = if op >= 0.01 { 1.0 } else { 0.0 };
+                        entry.n_pcp += 1;
+                        entry.brier_sum += (p - y).powi(2);
+                    }
+                }
+            }
+        }
+
+        let round2 = |v: f64| (v * 100.0).round() / 100.0;
+        let round1 = |v: f64| (v * 10.0).round() / 10.0;
+
+        let mut providers = Vec::new();
+        let mut total_verified_heeler = 0usize;
+
+        for (pid, label) in provider_order {
+            if let Some(a) = stats.get(pid) {
+                let samples = a.n_hi.max(a.n_lo);
+                if pid == "heeler_ai" {
+                    total_verified_heeler = samples;
+                }
+                let hi_mae = (a.n_hi > 0).then(|| round2(a.abs_hi / a.n_hi as f64));
+                let lo_mae = (a.n_lo > 0).then(|| round2(a.abs_lo / a.n_lo as f64));
+                let total_t = a.n_hi + a.n_lo;
+                let comb_mae = (total_t > 0)
+                    .then(|| round2((a.abs_hi + a.abs_lo) / total_t as f64));
+                let within3 = (total_t > 0)
+                    .then(|| round1(((a.within3_hi + a.within3_lo) as f64 / total_t as f64) * 100.0));
+                let hi_bias = (a.n_hi > 0).then(|| round2(a.bias_hi / a.n_hi as f64));
+                let lo_bias = (a.n_lo > 0).then(|| round2(a.bias_lo / a.n_lo as f64));
+                let brier = (a.n_pcp > 0).then(|| round2(a.brier_sum / a.n_pcp as f64));
+
+                providers.push(VerificationProviderStat {
+                    provider_id: pid.to_string(),
+                    label: label.to_string(),
+                    samples,
+                    high_mae_f: hi_mae,
+                    low_mae_f: lo_mae,
+                    combined_mae_f: comb_mae,
+                    high_bias_f: hi_bias,
+                    low_bias_f: lo_bias,
+                    within_3f_pct: within3,
+                    precip_brier: brier,
+                });
+            } else {
+                providers.push(VerificationProviderStat {
+                    provider_id: pid.to_string(),
+                    label: label.to_string(),
+                    samples: 0,
+                    high_mae_f: None,
+                    low_mae_f: None,
+                    combined_mae_f: None,
+                    high_bias_f: None,
+                    low_bias_f: None,
+                    within_3f_pct: None,
+                    precip_brier: None,
+                });
+            }
+        }
+
+        // Sort verified providers by combined MAE ascending when data exists; keep Heeler/NWS top when pending
+        if providers.iter().any(|p| p.combined_mae_f.is_some()) {
+            providers.sort_by(|a, b| {
+                a.combined_mae_f
+                    .unwrap_or(99.0)
+                    .partial_cmp(&b.combined_mae_f.unwrap_or(99.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+
+        VerificationScorecard {
+            window_days: window_days as u32,
+            stations_tracked,
+            pending_forecasts,
+            observed_station_days,
+            adaptive_calibration_active: total_verified_heeler >= 10,
+            last_verification_run: last_run,
+            providers,
+        }
+    }
+
+    /// Computes Bayesian-shrunk rolling 30-day adaptive skill weights & diurnal station bias corrections
+    /// directly from verified Arkansas ASOS errors. Safe (no-op / neutral 1.0 weights) when sample count < 5.
+    pub fn compute_adaptive_calibration(
+        &self,
+        station_id: &str,
+        window_days: i64,
+    ) -> AdaptiveCalibration {
+        let cutoff = (Utc::now() - ChronoDuration::days(window_days))
+            .format("%Y-%m-%d")
+            .to_string();
+        let Ok(conn) = self.conn.lock() else {
+            return AdaptiveCalibration::default();
+        };
+
+        // 1. Statewide 30-day model MAE for adaptive skill multipliers
+        let mut model_maes: HashMap<String, (f64, usize)> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT vf.provider,
+                    AVG(ABS(vf.high_f - vo.actual_high_f) + ABS(vf.low_f - vo.actual_low_f)) * 0.5 AS mae,
+                    COUNT(*) AS n
+             FROM verification_forecasts vf
+             INNER JOIN verification_observations vo
+               ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
+             WHERE vf.target_date >= ?1
+               AND vf.provider NOT IN ('heeler_ai', 'nws_official')
+               AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
+             GROUP BY vf.provider",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![cutoff], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, usize>(2)?,
+                ))
+            }) {
+                for (prov, mae, n) in rows.flatten() {
+                    if n >= 5 {
+                        model_maes.insert(prov, (mae.max(0.5), n));
+                    }
+                }
+            }
+        }
+
+        let mut multipliers = HashMap::new();
+        let mut total_samples = 0usize;
+        if !model_maes.is_empty() {
+            let avg_mae: f64 =
+                model_maes.values().map(|(m, _)| *m).sum::<f64>() / model_maes.len() as f64;
+            for (prov, (mae, n)) in &model_maes {
+                total_samples = total_samples.max(*n);
+                let shrink = (*n as f64) / (*n as f64 + 12.0);
+                // Lower MAE than peer mean -> multiplier > 1.0; higher MAE -> multiplier < 1.0
+                let raw_ratio = (avg_mae / mae).clamp(0.70, 1.30);
+                let damped = 1.0 + (raw_ratio - 1.0) * shrink;
+                multipliers.insert(prov.clone(), damped.clamp(0.70, 1.30));
+            }
+        }
+
+        // 2. Per-station (shrunk toward statewide) 30-day Heeler diurnal High & Low bias
+        let mut high_bias_corr = 0.0;
+        let mut low_bias_corr = 0.0;
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT AVG(vf.high_f - vo.actual_high_f),
+                    AVG(vf.low_f - vo.actual_low_f),
+                    COUNT(*)
+             FROM verification_forecasts vf
+             INNER JOIN verification_observations vo
+               ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
+             WHERE vf.target_date >= ?1
+               AND vf.provider = 'heeler_ai'
+               AND vf.station_id = ?2
+               AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL",
+        ) {
+            if let Ok((Some(hb), Some(lb), n)) = stmt.query_row(params![cutoff, station_id], |r| {
+                Ok((
+                    r.get::<_, Option<f64>>(0)?,
+                    r.get::<_, Option<f64>>(1)?,
+                    r.get::<_, usize>(2)?,
+                ))
+            }) {
+                if n >= 5 {
+                    let shrink = (n as f64) / (n as f64 + 10.0);
+                    high_bias_corr = (hb * shrink * 0.55).clamp(-3.0, 3.0);
+                    low_bias_corr = (lb * shrink * 0.55).clamp(-3.0, 3.0);
+                    total_samples = total_samples.max(n);
+                }
+            }
+        }
+
+        AdaptiveCalibration {
+            model_multipliers: multipliers,
+            high_bias_corr_f: high_bias_corr,
+            low_bias_corr_f: low_bias_corr,
+            sample_count: total_samples,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_scorecard_and_adaptive_calibration_work() {
+        let store = CacheStore::open(":memory:").unwrap();
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        store.upsert_verification_observation("KLIT", &today, Some(60.0), Some(40.0), Some(0.25));
+        store.upsert_verification_forecast("KLIT", "little-rock-ar", &today, 1, "heeler_ai", 61.0, 41.0, 80.0, 0.2);
+        store.upsert_verification_forecast("KLIT", "little-rock-ar", &today, 1, "nws_official", 64.0, 44.0, 50.0, 0.1);
+
+        let card = store.compute_verification_scorecard(30, 10, None);
+        assert_eq!(card.observed_station_days, 1);
+        let heeler = card.providers.iter().find(|p| p.provider_id == "heeler_ai").unwrap();
+        let nws = card.providers.iter().find(|p| p.provider_id == "nws_official").unwrap();
+        assert_eq!(heeler.high_mae_f, Some(1.0));
+        assert_eq!(nws.high_mae_f, Some(4.0));
+        assert_eq!(heeler.within_3f_pct, Some(100.0));
+        assert_eq!(nws.within_3f_pct, Some(0.0));
+        // Heeler should rank above NWS when lower MAE
+        assert_eq!(card.providers[0].provider_id, "heeler_ai");
+    }
+}

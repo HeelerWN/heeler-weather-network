@@ -1,0 +1,392 @@
+import {
+  Cpu,
+  Heart,
+  ShieldCheck,
+  Database,
+  AlertTriangle,
+  ExternalLink,
+  Trophy,
+  CheckCircle2,
+  Clock,
+  Monitor,
+  BellRing,
+  Download,
+} from 'lucide-react';
+import { getApiBase, isTauriDesktop } from '../desktop';
+import type { AboutResponse } from '../types';
+
+interface Props {
+  data: AboutResponse | null;
+}
+
+function fmtDeg(v?: number | null, signed = false): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return '—';
+  const prefix = signed && v > 0 ? '+' : '';
+  return `${prefix}${v.toFixed(2)}°F`;
+}
+
+function fmtPct(v?: number | null): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return '—';
+  return `${v.toFixed(1)}%`;
+}
+
+function fmtBrier(v?: number | null): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return '—';
+  return v.toFixed(3);
+}
+
+export function AboutPage({ data }: Props) {
+  const donationUrl =
+    (import.meta.env.VITE_DONATION_URL as string | undefined) ||
+    data?.donation_url ||
+    'https://ko-fi.com/heelerweathernetwork';
+
+  const ver = data?.verification ?? null;
+
+  return (
+    <div className="max-w-4xl mx-auto space-y-6">
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-6 sm:p-8 shadow-sm">
+        <p className="text-xs font-bold uppercase tracking-wider text-cyan-600 dark:text-cyan-400">
+          About the Project
+        </p>
+        <h2 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white mt-1">
+          Heeler Weather Network
+        </h2>
+        <p className="text-sm text-slate-600 dark:text-slate-300 mt-3 leading-relaxed">
+          {data?.domain_description ??
+            'Independent AI-calibrated probabilistic weather forecasting for the entire State of Arkansas plus a 50-mile border buffer in all directions.'}
+        </p>
+        <p className="text-sm text-slate-600 dark:text-slate-300 mt-3 leading-relaxed">
+          Rather than re-packaging single-source forecasts from existing weather websites, Heeler Weather Network
+          blends a 6-model Physics + AI hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS, ECMWF AIFS AI, DWD ICON,
+          and CMC RDPS+GEM) with 133-member probabilistic ensembles (ECMWF IFS-ENS, AIFS-ENS, and NOAA GEFS), audits
+          them in real time against live surface ASOS/METAR observations and rolling 30-day Arkansas verification, and
+          synthesizes calibrated probabilistic forecasts on self-hosted Free & Open-Source Software (FOSS) AI hardware
+          running a Rust backend.
+        </p>
+
+        {/* Live System & Redundancy Health */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-6">
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4">
+            <div className="flex items-center gap-2 text-xs font-bold text-slate-500 dark:text-slate-400">
+              <Cpu className="w-4 h-4 text-cyan-500" /> Local FOSS AI Engine
+            </div>
+            <p className="text-lg font-extrabold mt-1 text-slate-900 dark:text-white">
+              {data?.ollama_online ? 'Online (GPU Pool)' : 'Failover Standby'}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono mt-0.5 truncate">
+              {data?.active_models.join(', ') || 'NWS Redundant Failover'}
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4">
+            <div className="flex items-center gap-2 text-xs font-bold text-slate-500 dark:text-slate-400">
+              <ShieldCheck className="w-4 h-4 text-emerald-500" /> Redundant Failover
+            </div>
+            <p className="text-lg font-extrabold mt-1 text-emerald-600 dark:text-emerald-400">
+              Active (NWS + Cloudflare)
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              Auto-switches to live NWS data if local AI is offline
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4">
+            <div className="flex items-center gap-2 text-xs font-bold text-slate-500 dark:text-slate-400">
+              <Database className="w-4 h-4 text-violet-500" /> Verification Archive
+            </div>
+            <p className="text-lg font-extrabold font-mono mt-1 text-slate-900 dark:text-white">
+              {data?.archived_forecasts ?? 0}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              Forecasts logged in SQLite for skill verification
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Support / Donate CTA */}
+      <section className="rounded-2xl border border-cyan-500/30 bg-gradient-to-br from-slate-900 to-cyan-950/50 text-white p-6 sm:p-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2 text-cyan-300 text-xs font-bold uppercase tracking-wider">
+            <Heart className="w-4 h-4 text-rose-400" /> Community-Supported Independent Weather
+          </div>
+          <h3 className="text-xl font-extrabold mt-1">Support Heeler Weather Network</h3>
+          <p className="text-xs sm:text-sm text-slate-300 mt-1 max-w-xl">
+            Heeler Weather Network is independently built and hosted on self-owned FOSS AI hardware with no invasive
+            ad trackers. Contributions help cover electricity, server infrastructure, and Cloudflare hosting.
+          </p>
+        </div>
+        <a
+          href={donationUrl}
+          target="_blank"
+          rel="noreferrer"
+          className="shrink-0 inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-sm transition shadow-lg shadow-cyan-500/20"
+        >
+          Support / Donate
+          <ExternalLink className="w-4 h-4" />
+        </a>
+      </section>
+
+      {/* Head-to-Head Accuracy Scorecard (Heeler vs. NWS) */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-6 shadow-sm">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
+              <Trophy className="w-4 h-4" /> Head-to-Head Verification
+            </div>
+            <h3 className="font-bold text-lg text-slate-900 dark:text-white mt-0.5">
+              Arkansas Forecast Accuracy Scorecard (Rolling {ver?.window_days ?? 30}-Day)
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Automated Day 1–3 grading against official Arkansas ASOS daily observations (IEM AR_ASOS) — Heeler
+              Weather Network vs. National Weather Service &amp; each individual model.
+            </p>
+          </div>
+          {ver?.last_verification_run && (
+            <span className="shrink-0 inline-flex items-center gap-1.5 text-[11px] font-mono text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-950/70 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800">
+              <Clock className="w-3.5 h-3.5 text-cyan-500" />
+              Last cycle: {new Date(ver.last_verification_run).toLocaleString()}
+            </span>
+          )}
+        </div>
+
+        {/* Telemetry Summary Pills */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mb-4">
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5">
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">AR ASOS Hubs</div>
+            <div className="text-base font-extrabold font-mono text-slate-900 dark:text-white mt-0.5">
+              {ver?.stations_tracked ?? 10}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5">
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Observed Station-Days</div>
+            <div className="text-base font-extrabold font-mono text-slate-900 dark:text-white mt-0.5">
+              {ver?.observed_station_days ?? 0}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5">
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Queued Day 1–3</div>
+            <div className="text-base font-extrabold font-mono text-slate-900 dark:text-white mt-0.5">
+              {ver?.pending_forecasts ?? 0}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5">
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Adaptive Calibration</div>
+            <div className="flex items-center gap-1.5 text-sm font-extrabold mt-1">
+              <CheckCircle2
+                className={`w-4 h-4 shrink-0 ${
+                  ver?.adaptive_calibration_active ? 'text-emerald-500' : 'text-amber-500'
+                }`}
+              />
+              <span
+                className={
+                  ver?.adaptive_calibration_active
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-amber-600 dark:text-amber-400'
+                }
+              >
+                {ver?.adaptive_calibration_active ? 'Active' : 'Collecting'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {ver && ver.providers.some((p) => p.samples > 0) ? (
+          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-slate-100/80 dark:bg-slate-950/70 text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                  <th className="py-2.5 px-3 font-bold">Provider</th>
+                  <th className="py-2.5 px-3 font-bold text-right">Combined MAE</th>
+                  <th className="py-2.5 px-3 font-bold text-right">High MAE</th>
+                  <th className="py-2.5 px-3 font-bold text-right">Low MAE</th>
+                  <th className="py-2.5 px-3 font-bold text-right">Within ±3°F</th>
+                  <th className="py-2.5 px-3 font-bold text-right">Precip Brier</th>
+                  <th className="py-2.5 px-3 font-bold text-right">Hi / Lo Bias</th>
+                  <th className="py-2.5 px-3 font-bold text-right">Samples</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
+                {ver.providers.map((p) => {
+                  const isHeeler = p.provider_id === 'heeler_ai';
+                  const isNws = p.provider_id === 'nws_official';
+                  return (
+                    <tr
+                      key={p.provider_id}
+                      className={
+                        isHeeler
+                          ? 'bg-cyan-500/10 dark:bg-cyan-500/10 font-semibold'
+                          : isNws
+                          ? 'bg-amber-500/5 dark:bg-amber-500/5'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                      }
+                    >
+                      <td className="py-2.5 px-3 text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                        <div className="flex items-center gap-2">
+                          <span>{p.label}</span>
+                          {isHeeler && (
+                            <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-700 dark:text-cyan-300">
+                              Hybrid AI
+                            </span>
+                          )}
+                          {isNws && (
+                            <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300">
+                              Benchmark
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900 dark:text-white">
+                        {fmtDeg(p.combined_mae_f)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-slate-700 dark:text-slate-300">
+                        {fmtDeg(p.high_mae_f)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-slate-700 dark:text-slate-300">
+                        {fmtDeg(p.low_mae_f)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-emerald-600 dark:text-emerald-400">
+                        {fmtPct(p.within_3f_pct)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-slate-700 dark:text-slate-300">
+                        {fmtBrier(p.precip_brier)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {fmtDeg(p.high_bias_f, true)} / {fmtDeg(p.low_bias_f, true)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-slate-500 dark:text-slate-400">
+                        {p.samples}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/40 p-4 text-xs text-slate-600 dark:text-slate-300 space-y-2">
+            <p className="font-semibold text-slate-800 dark:text-slate-100">
+              Baseline Verification Cycle Active — Grading Begins as Day 1 Targets Complete
+            </p>
+            <p className="leading-relaxed">
+              Every 6 hours, Heeler logs Day 1–3 high/low and precipitation probability forecasts for{' '}
+              <span className="font-semibold">Heeler Weather Network</span>,{' '}
+              <span className="font-semibold">National Weather Service (NWS)</span>, and all 6 component models across
+              10 Arkansas ASOS hubs (KLIT, KSRC, KXNA, KFSM, KJBR, KHOT, KPBF, KTXK, KELD, KHRO). As each target date
+              finishes and official IEM <span className="font-mono">AR_ASOS</span> observations publish, head-to-head
+              MAE, ±3°F hit rate, Brier scores, and rolling 30-day adaptive skill weights populate automatically here.
+            </p>
+          </div>
+        )}
+      </section>
+
+      {/* Native Desktop App (Linux & Windows) */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-6 shadow-sm">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-cyan-600 dark:text-cyan-400">
+              <Monitor className="w-4 h-4" /> Native Desktop App · Rust / Tauri v2 (100% FOSS)
+            </div>
+            <h3 className="font-bold text-lg text-slate-900 dark:text-white mt-0.5">
+              Heeler Weather Network for Linux &amp; Windows
+            </h3>
+            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 mt-1 max-w-2xl leading-relaxed">
+              Run Heeler Weather Network natively outside your browser with{' '}
+              <span className="font-semibold">24/7 system-tray monitoring</span> and{' '}
+              <span className="font-semibold">native OS severe weather warning notifications</span> — connecting to{' '}
+              <span className="font-mono">https://heelerwn.com</span> with automatic direct NWS failover if the server
+              is ever unreachable.
+            </p>
+          </div>
+          {isTauriDesktop() ? (
+            <span className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-xs font-bold">
+              <BellRing className="w-4 h-4" /> Running Native Desktop ({getApiBase().replace(/^https?:\/\//, '')})
+            </span>
+          ) : (
+            <a
+              href="https://github.com/HeelerWN/heeler-weather-network/releases/latest"
+              target="_blank"
+              rel="noreferrer"
+              className="shrink-0 inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-xs transition shadow-sm"
+            >
+              <Download className="w-4 h-4" />
+              Download Desktop App
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          )}
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-4 text-xs">
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 flex flex-col justify-between gap-2.5">
+            <div>
+              <div className="font-bold text-slate-900 dark:text-white">Linux Native Packages</div>
+              <p className="text-slate-600 dark:text-slate-400 mt-1">
+                Supports Fedora, Ubuntu, Debian, Arch, and KDE/GNOME desktops via{' '}
+                <span className="font-mono">.rpm</span>, <span className="font-mono">.deb</span>, and{' '}
+                <span className="font-mono">.AppImage</span> with system-tray &amp; libnotify severe alerts.
+              </p>
+            </div>
+            <a
+              href="https://github.com/HeelerWN/heeler-weather-network/releases/latest"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 font-semibold text-cyan-700 dark:text-cyan-400 hover:underline"
+            >
+              <Download className="w-3.5 h-3.5" /> Get Linux Installer (.rpm / .deb / .AppImage)
+            </a>
+          </div>
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 flex flex-col justify-between gap-2.5">
+            <div>
+              <div className="font-bold text-slate-900 dark:text-white">Windows 10 / 11 Native Installers</div>
+              <p className="text-slate-600 dark:text-slate-400 mt-1">
+                Lightweight WebView2 desktop installers (<span className="font-mono">.exe</span> &amp;{' '}
+                <span className="font-mono">.msi</span>) with taskbar tray mode, launch-at-login, and Windows Action
+                Center tornado &amp; severe thunderstorm alerts.
+              </p>
+            </div>
+            <a
+              href="https://github.com/HeelerWN/heeler-weather-network/releases/latest"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 font-semibold text-cyan-700 dark:text-cyan-400 hover:underline"
+            >
+              <Download className="w-3.5 h-3.5" /> Get Windows Installer (.exe / .msi)
+            </a>
+          </div>
+        </div>
+        <div className="mt-3 pt-3 border-t border-slate-200/70 dark:border-slate-800/70 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+          <span>100% Free &amp; Open-Source Software (MIT License) · Built in Rust &amp; React</span>
+          <a
+            href="https://github.com/HeelerWN/heeler-weather-network"
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-300 hover:underline"
+          >
+            github.com/HeelerWN/heeler-weather-network <ExternalLink className="w-3 h-3" />
+          </a>
+        </div>
+      </section>
+
+      {/* Data Sources */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-6 shadow-sm">
+        <h3 className="font-bold text-base text-slate-900 dark:text-white mb-3">
+          Authoritative Meteorological &amp; GIS Inputs
+        </h3>
+        <ul className="space-y-2 text-xs sm:text-sm text-slate-600 dark:text-slate-300 list-disc pl-5">
+          {(data?.data_sources ?? []).map((src) => (
+            <li key={src}>{src}</li>
+          ))}
+        </ul>
+      </section>
+
+      {/* Life-Safety Disclaimer */}
+      <section className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 flex items-start gap-3 text-xs text-amber-900 dark:text-amber-200">
+        <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+        <p className="leading-relaxed">
+          {data?.disclaimer ??
+            'For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.'}
+        </p>
+      </section>
+    </div>
+  );
+}

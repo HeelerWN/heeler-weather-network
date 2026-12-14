@@ -1,0 +1,66 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Heeler Weather Network",
+  "version": "1.0.0",
+  "identifier": "com.heelerwn.desktop",
+  "build": {
+    "beforeDevCommand": "pnpm --dir ../frontend dev",
+    "devUrl": "http://127.0.0.1:5173",
+    "beforeBuildCommand": "pnpm --dir ../frontend build",
+    "frontendDist": "../../frontend/dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Heeler Weather Network — Arkansas AI Probabilistic Weather",
+        "width": 1360,
+        "height": 880,
+        "minWidth": 420,
+        "minHeight": 640,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "publisher": "Heeler Weather Network",
+    "copyright": "Copyright (c) 2026 Heeler Weather Network (FOSS / MIT)",
+    "category": "Utility",
+    "shortDescription": "Arkansas AI probabilistic weather forecasts, live NEXRAD radar, and 24/7 NWS severe warning alerts",
+    "longDescription": "Heeler Weather Network native desktop application connecting to https://heelerwn.com with automatic direct National Weather Service failover, 2048x2048 Super-Resolution NEXRAD dual radar, system-tray background mode, and native OS tornado & severe thunderstorm warning notifications.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      },
+      "deb": {
+        "depends": []
+      },
+      "rpm": {
+        "depends": []
+      }
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}
