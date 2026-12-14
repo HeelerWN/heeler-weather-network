@@ -145,9 +145,23 @@ pub fn open_meteo_in_cooldown(cache: &CacheStore) -> bool {
     cache.get_fresh::<bool>(OPEN_METEO_COOLDOWN_KEY).unwrap_or(false)
 }
 
-/// Trips a shared 15-minute Open-Meteo circuit breaker on HTTP 429.
+/// Trips the shared Open-Meteo circuit breaker on HTTP 429.
 pub fn trip_open_meteo_cooldown(cache: &CacheStore, secs: i64) {
-    cache.set(OPEN_METEO_COOLDOWN_KEY, &true, secs);
+    cache.set(OPEN_METEO_COOLDOWN_KEY, &true, secs.clamp(900, 21600));
+}
+
+/// Reads Open-Meteo's `Retry-After` header (e.g., exact seconds until 00:00 UTC daily reset)
+/// so we stop poking Open-Meteo until quota actually resets instead of retrying every 15 minutes.
+pub fn trip_open_meteo_cooldown_from_resp(cache: &CacheStore, resp: &reqwest::Response) -> i64 {
+    let retry_secs = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|s| s.clamp(900, 21600))
+        .unwrap_or(900);
+    trip_open_meteo_cooldown(cache, retry_secs);
+    retry_secs
 }
 
 fn snap_model_coord(v: f64) -> f64 {
@@ -185,7 +199,7 @@ async fn fetch_133_member_daily_percentiles(
         .await
         .ok()?;
     if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        trip_open_meteo_cooldown(cache, 900);
+        trip_open_meteo_cooldown_from_resp(cache, &resp);
         return cache.get_stale::<Vec<DailyEnsemblePercentiles>>(&cache_key);
     }
     let val: Value = resp.error_for_status().ok()?.json().await.ok()?;
@@ -321,11 +335,11 @@ pub async fn fetch_point_ensemble(
         match client.get(&url).send().await {
             Ok(resp) => {
                 if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    trip_open_meteo_cooldown(cache, 900);
+                    let cd = trip_open_meteo_cooldown_from_resp(cache, &resp);
                     if let Some(stale) = cache.get_stale::<Value>(&det_cache_key) {
                         return Ok(stale);
                     }
-                    return Err(anyhow!("Open-Meteo HTTP 429 (cooldown tripped)"));
+                    return Err(anyhow!("Open-Meteo HTTP 429 (cooldown set for {}m)", cd / 60));
                 }
                 match resp.error_for_status() {
                     Ok(ok_resp) => {
@@ -817,11 +831,11 @@ pub async fn fetch_domain_spatial_precip(
         match client.get(&url).send().await {
             Ok(resp) => {
                 if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    trip_open_meteo_cooldown(cache, 900);
+                    let cd = trip_open_meteo_cooldown_from_resp(cache, &resp);
                     if let Some(stale) = cache.get_stale::<Value>(raw_key) {
                         stale
                     } else {
-                        return Err(anyhow!("Open-Meteo HTTP 429 (cooldown tripped)"));
+                        return Err(anyhow!("Open-Meteo HTTP 429 (cooldown set for {}m)", cd / 60));
                     }
                 } else {
                     match resp.error_for_status() {
@@ -1019,11 +1033,11 @@ pub async fn fetch_domain_spatial_severe(
         match client.get(&url).send().await {
             Ok(resp) => {
                 if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    trip_open_meteo_cooldown(cache, 900);
+                    let cd = trip_open_meteo_cooldown_from_resp(cache, &resp);
                     if let Some(stale) = cache.get_stale::<Value>(raw_key) {
                         stale
                     } else {
-                        return Err(anyhow!("Open-Meteo HTTP 429 (cooldown tripped)"));
+                        return Err(anyhow!("Open-Meteo HTTP 429 (cooldown set for {}m)", cd / 60));
                     }
                 } else {
                     match resp.error_for_status() {

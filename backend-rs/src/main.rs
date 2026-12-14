@@ -265,15 +265,19 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
         loop {
             info!("Autonomous scheduler cycle #{} starting...", tick_count);
 
-            // 1. Refresh primary Arkansas hub points every 60 minutes (every 4th tick; keeps Open-Meteo quota ~12% of daily free tier)
-            if tick_count % 4 == 0 {
+            // 1. Refresh primary Arkansas hub points every 90 minutes (every 6th tick)
+            // Skips hubs already fresh in SQLite so PC/service restarts spend 0 extra Open-Meteo quota.
+            if tick_count % 6 == 0 {
                 let hubs = ["beebe-ar", "little-rock-ar", "fayetteville-ar", "jonesboro-ar"];
                 for hub_id in hubs {
+                    let key = format!("home:{}:primary", hub_id);
+                    if tick_count == 0 && state.cache.get_fresh::<HomeResponse>(&key).is_some() {
+                        continue;
+                    }
                     let loc = find_location(Some(hub_id));
                     match build_home_forecast(&state, loc, false).await {
                         Ok(resp) => {
-                            let key = format!("home:{}:primary", hub_id);
-                            state.cache.set(&key, &resp, 3700);
+                            state.cache.set(&key, &resp, 5500);
                         }
                         Err(e) => warn!("Auto-refresh home({}) failed: {}", hub_id, e),
                     }
@@ -313,45 +317,59 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 }
             }
 
-            // 2. Refresh spatial precip (1d, 3d) & severe maps every 3 hours (every 12th tick; matches 3h shared cache)
+            // 2. Refresh spatial precip (1d, 3d) & severe maps every 3 hours (every 12th tick; skips if already fresh on startup)
             if tick_count % 12 == 0 {
                 for tf in ["1d", "3d"] {
+                    let key = format!("precip:{}:all:false", tf);
+                    if tick_count == 0 && state.cache.get_fresh::<Value>(&key).is_some() {
+                        continue;
+                    }
                     if let Ok(p) = build_precip_response(&state, tf, "all", false).await {
-                        state.cache.set(&format!("precip:{}:all:false", tf), &p, 10900);
+                        state.cache.set(&key, &p, 10900);
                     }
                 }
-                if let Ok(s) = build_severe_response(&state, false).await {
-                    state.cache.set("severe:false", &s, 10900);
+                if !(tick_count == 0 && state.cache.get_fresh::<Value>("severe:false").is_some()) {
+                    if let Ok(s) = build_severe_response(&state, false).await {
+                        state.cache.set("severe:false", &s, 10900);
+                    }
                 }
             }
 
             // 3. Refresh Drought & Arkansas Forestry Wildfire/Burn Bans every 3 hours (every 12th tick)
             if tick_count % 12 == 0 {
-                if let Ok(dr) =
-                    services::drought::fetch_drought_map(&state.http, &state.cfg.nws_user_agent)
-                        .await
-                {
-                    state.cache.set("drought", &dr, 3600 * 6);
+                if !(tick_count == 0 && state.cache.get_fresh::<Value>("drought").is_some()) {
+                    if let Ok(dr) =
+                        services::drought::fetch_drought_map(&state.http, &state.cfg.nws_user_agent)
+                            .await
+                    {
+                        state.cache.set("drought", &dr, 3600 * 6);
+                    }
                 }
-                if let Ok(wf) = services::wildfire::fetch_wildfire_and_burn_bans(
-                    &state.http,
-                    &state.cfg.nws_user_agent,
-                    &state.cfg.data_dir,
-                )
-                .await
-                {
-                    state.cache.set("wildfire", &wf, 3600 * 4);
+                if !(tick_count == 0 && state.cache.get_fresh::<Value>("wildfire").is_some()) {
+                    if let Ok(wf) = services::wildfire::fetch_wildfire_and_burn_bans(
+                        &state.http,
+                        &state.cfg.nws_user_agent,
+                        &state.cfg.data_dir,
+                    )
+                    .await
+                    {
+                        state.cache.set("wildfire", &wf, 3600 * 4);
+                    }
                 }
             }
 
-            // 4. Head-to-head Arkansas ASOS verification & Day 1–3 forecast logging every 6 hours (and on startup)
-            if tick_count % 24 == 0 {
+            // 4. Head-to-head Arkansas ASOS verification & Day 1–3 forecast logging every 6 hours (skips on restart if ran within 6h)
+            if tick_count % 24 == 0
+                && !(tick_count == 0
+                    && state.cache.get_fresh::<bool>("verification_last_run:v1").is_some())
+            {
                 let (obs_saved, fcsts_saved) = services::verification::run_verification_cycle(
                     &state.http,
                     &state.cache,
                     &state.cfg.nws_user_agent,
                 )
                 .await;
+                state.cache.set("verification_last_run:v1", &true, 21000);
                 info!(
                     "Verification cycle complete: {} AR_ASOS observations saved, {} Day 1–3 forecasts logged.",
                     obs_saved, fcsts_saved

@@ -1,7 +1,8 @@
 use crate::cache::CacheStore;
 use crate::config::{find_location, LocationSpec};
 use crate::services::ensemble::{
-    central_utc_offset_hours, open_meteo_in_cooldown, prior_model_weight, trip_open_meteo_cooldown,
+    central_utc_offset_hours, open_meteo_in_cooldown, prior_model_weight,
+    trip_open_meteo_cooldown_from_resp,
     ENSEMBLE_MODELS,
 };
 use chrono::{Duration as ChronoDuration, Utc};
@@ -136,8 +137,8 @@ async fn log_head_to_head_forecasts(
             .await
         {
             if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                trip_open_meteo_cooldown(cache, 900);
-                warn!("Verification batch hit Open-Meteo 429; tripping 15m cooldown");
+                let cd = trip_open_meteo_cooldown_from_resp(cache, &resp);
+                warn!("Verification batch hit Open-Meteo 429; tripping {}m cooldown", cd / 60);
             } else if let Ok(val) = resp.json::<Value>().await {
                 if let Some(entries) = val.as_array() {
                 for (loc, entry) in hubs.iter().zip(entries.iter()) {
