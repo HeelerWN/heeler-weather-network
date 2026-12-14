@@ -132,4 +132,16 @@ export const api = {
     client_app?: string;
     website?: string;
   }) => postJson<{ ok: boolean; id: number; received_at: string }>('/api/feedback', payload),
+  pushVapidKey: () => getJson<{ public_key: string; subscribers: number }>('/api/push/vapid-key'),
+  pushSubscribe: (payload: {
+    endpoint: string;
+    keys: { p256dh: string; auth: string };
+    county: string;
+    location_name: string;
+    alert_scope: 'county_only' | 'statewide_severe';
+  }) => postJson<{ ok: boolean; county: string; alert_scope: string }>('/api/push/subscribe', payload),
+  pushUnsubscribe: (endpoint: string) =>
+    postJson<{ ok: boolean; removed: boolean }>('/api/push/unsubscribe', { endpoint }),
+  pushTest: (endpoint: string) =>
+    postJson<{ ok: boolean; status?: string }>('/api/push/test', { endpoint }),
 };

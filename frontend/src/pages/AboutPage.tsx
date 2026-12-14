@@ -12,12 +12,15 @@ import {
   BellRing,
   Download,
 } from 'lucide-react';
+import { MobileInstallAndPushCard } from '../components/MobileInstallAndPushCard';
 import { getApiBase, isTauriDesktop } from '../desktop';
 import type { AboutResponse, ViewMode } from '../types';
 
 interface Props {
   data: AboutResponse | null;
   viewMode: ViewMode;
+  activeCounty: string;
+  locationLabel: string;
 }
 
 function fmtDeg(v?: number | null, signed = false): string {
@@ -36,7 +39,7 @@ function fmtBrier(v?: number | null): string {
   return v.toFixed(3);
 }
 
-export function AboutPage({ data, viewMode }: Props) {
+export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props) {
   const isCompact = viewMode !== 'desktop';
   const donationUrl =
     (import.meta.env.VITE_DONATION_URL as string | undefined) ||
@@ -355,6 +358,13 @@ export function AboutPage({ data, viewMode }: Props) {
           </div>
         )}
       </section>
+
+      {/* Phone & Tablet Home Screen Install Guide + Free Web Push Severe Alerts */}
+      <MobileInstallAndPushCard
+        activeCounty={activeCounty}
+        locationLabel={locationLabel}
+        viewMode={viewMode}
+      />
 
       {/* Native Desktop App (Linux & Windows) */}
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-6 shadow-sm">

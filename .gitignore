@@ -26,6 +26,7 @@ backend-rs/data/radar_cache/
 .env.*
 *.env
 !*.env.example
+backend-rs/data/vapid_keys.json
 
 # OS / Editor files
 .DS_Store

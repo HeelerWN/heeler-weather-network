@@ -59,6 +59,8 @@
   3. `verification_forecasts` (Day 1–3 forecasts for Heeler AI, NWS, and 6 models across 10 AR ASOS hubs)
   4. `verification_observations` (official IEM `AR_ASOS` daily High/Low/Precip observations)
   5. `feedback_submissions` (user suggestions & bug reports from the Feedback tab)
+  6. `push_subscriptions` & `push_sent_log` (RFC 8291/8292 Web Push phone/browser subscribers & alert deduplication)
+- `src/services/webpush.rs` — Pure-Rust RFC 8291 (`aes128gcm`) + RFC 8292 (VAPID ES256) Web Push engine; persistent P-256 keys stored at `backend-rs/data/vapid_keys.json` (`0600`, gitignored); 90-second autonomous severe-weather dispatcher (`GET /api/push/vapid-key`, `POST /api/push/subscribe`, `POST /api/push/unsubscribe`, `POST /api/push/test`).
 - `src/services/ensemble.rs` — 6-model Physics+AI blend, 133-member ensemble IQR fusion, spatial precipitation & severe maps, **15-min Open-Meteo HTTP 429 circuit breaker (`om_rate_limit_cooldown:v1`)**, `0.15°` model-grid coordinate snapping.
 - `src/services/nws.rs` — `resolve_point_location` (`0.05°` grid snap + 7-day SQLite cache), domain alerts with GeoJSON warning polygons & IBW tags, ASOS obs, WFO AFD, Tier-2 NWS failover, **zero-quota NOAA/NWS Direct Grid backup** (`fetch_nws_grid_as_ensemble` and `fetch_nws_spatial_precip_backup`).
 - `src/services/solar.rs` — Pure-Rust NOAA astronomical Sunrise & Sunset calculator (exact US Central CST/CDT DST rules, zero API calls). Populates Current, all 36 Hourly cards, and all 7 Daily rows in both primary & failover paths.
@@ -88,7 +90,7 @@
 - `src/pages/SeverePage.tsx` — 0%–90% (5% step) Tornado, Damaging Wind, and Hail risk maps + optional SPC dashed contours + town arrival/end timing cards/table.
 - `src/pages/DroughtPage.tsx` — U.S. Drought Monitor map.
 - `src/pages/WildfirePage.tsx` — 75-county Arkansas Wildfire Risk & Burn Ban map + AQI bar.
-- `src/pages/AboutPage.tsx` — About the Project, **PayPal Donate card (`W68MUXQBX9PRC`) positioned directly under About the Project**, Rolling 30-Day Arkansas Accuracy Scorecard (Heeler AI vs. NWS), Native Desktop App Linux & Windows download links (`releases/latest`), Data Sources, and Disclaimer.
+- `src/pages/AboutPage.tsx` — About the Project, **PayPal Donate card (`W68MUXQBX9PRC`) positioned directly under About the Project**, Rolling 30-Day Arkansas Accuracy Scorecard (Heeler AI vs. NWS), **Phone & Tablet Home Screen Install Guide (iOS Safari + Android Chrome) & Lock-Screen Web Push Alerts** (`MobileInstallAndPushCard.tsx` + `public/sw.js`), Native Desktop App Linux & Windows download links (`releases/latest`), Data Sources, and Disclaimer.
 - `src/pages/LearnPage.tsx` — Free Weather & Radar Guide (forecasts, watches vs. warnings & SPC 1–5 scale, all 6 radar products with light-silver `#eef2f6` bordered/labeled color scales, 4 real circled NOAA `KLZK` Arkansas radar examples **directly under** the radar explanations with lightbox zoom, searchable 29-term A–Z Glossary, and 12 verified free NOAA/NWS/NSSL/UCAR/FEMA links).
 - `src/pages/FeedbackPage.tsx` — Suggestions & Feedback form (`POST /api/feedback`) with category pills, honeypot spam protection, and direct `admin@heelerwn.com` + GitHub Issues links.
 

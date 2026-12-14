@@ -1,5 +1,5 @@
-// Heeler Weather Network — Lightweight PWA Service Worker (Network-First, Zero Stale Forecasts)
-const CACHE_NAME = 'heeler-shell-v1';
+// Heeler Weather Network — Lightweight PWA Service Worker (Network-First + Web Push Severe Alerts)
+const CACHE_NAME = 'heeler-shell-v2';
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -30,5 +30,59 @@ self.addEventListener('fetch', (event) => {
         return resp;
       })
       .catch(() => caches.match(event.request).then((hit) => hit || caches.match('/')))
+  );
+});
+
+// RFC 8291 Web Push lock-screen severe weather alert handler (Android Chrome, iOS 16.4+ Home Screen PWA, Desktop)
+self.addEventListener('push', (event) => {
+  let data = {
+    title: 'Heeler Weather Network — Severe Weather Alert',
+    body: 'A new National Weather Service alert has been issued for Arkansas.',
+    tag: 'heeler-weather-alert',
+    url: '/',
+    urgent: true,
+  };
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === 'object') {
+        data = { ...data, ...parsed };
+      }
+    } catch {
+      const txt = event.data.text();
+      if (txt) data.body = txt;
+    }
+  }
+
+  const options = {
+    body: data.body,
+    icon: '/icon-192.png',
+    badge: '/icon-192.png',
+    tag: data.tag || 'heeler-weather-alert',
+    renotify: true,
+    requireInteraction: Boolean(data.urgent),
+    vibrate: data.urgent ? [250, 120, 250, 120, 400] : [180, 100, 180],
+    data: { url: data.url || '/' },
+  };
+
+  event.waitUntil(self.registration.showNotification(data.title, options));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetUrl = (event.notification.data && event.notification.data.url) || '/';
+
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        if (client.url.startsWith(self.location.origin) && 'focus' in client) {
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
+    })
   );
 });

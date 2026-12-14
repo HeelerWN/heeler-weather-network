@@ -33,6 +33,7 @@ struct AppState {
     cfg: AppConfig,
     http: Client,
     cache: CacheStore,
+    vapid: Arc<services::webpush::VapidKeys>,
     last_auto_refresh: RwLock<Option<String>>,
     last_verification_run: RwLock<Option<String>>,
     radar_sem: Arc<tokio::sync::Semaphore>,
@@ -98,6 +99,26 @@ struct FeedbackSubmitPayload {
     website: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct PushSubscribeKeys {
+    p256dh: String,
+    auth: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PushSubscribePayload {
+    endpoint: String,
+    keys: PushSubscribeKeys,
+    county: Option<String>,
+    location_name: Option<String>,
+    alert_scope: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PushEndpointPayload {
+    endpoint: String,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -133,10 +154,13 @@ async fn main() -> anyhow::Result<()> {
         }))
     };
 
+    let vapid = Arc::new(services::webpush::VapidKeys::load_or_create(&cfg.data_dir)?);
+
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         http,
         cache,
+        vapid,
         last_auto_refresh: RwLock::new(None),
         last_verification_run: RwLock::new(None),
         radar_sem: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -145,6 +169,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Spawn 100% autonomous background scheduler (zero manual tasks required)
     spawn_autonomous_scheduler(Arc::clone(&state));
+    // Spawn 90-second Web Push severe weather alert dispatcher (0 overhead when 0 subscribers)
+    spawn_push_alert_dispatcher(Arc::clone(&state));
 
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -173,6 +199,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/snapshot", get(snapshot_handler))
         .route("/api/feedback", post(feedback_submit_handler))
         .route("/api/admin/feedback", get(admin_feedback_list_handler))
+        .route("/api/push/vapid-key", get(push_vapid_key_handler))
+        .route("/api/push/subscribe", post(push_subscribe_handler))
+        .route("/api/push/unsubscribe", post(push_unsubscribe_handler))
+        .route("/api/push/test", post(push_test_handler))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state);
@@ -1434,4 +1464,225 @@ async fn admin_feedback_list_handler(
             "submissions": items
         })),
     )
+}
+
+async fn push_vapid_key_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "public_key": state.vapid.public_key_b64,
+            "subscribers": state.cache.push_subscription_count()
+        })),
+    )
+}
+
+async fn push_subscribe_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PushSubscribePayload>,
+) -> impl IntoResponse {
+    let endpoint = payload.endpoint.trim().to_string();
+    if !endpoint.starts_with("https://") || endpoint.len() > 2048 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Invalid push subscription endpoint." })),
+        );
+    }
+    let p256dh = payload.keys.p256dh.trim().to_string();
+    let auth = payload.keys.auth.trim().to_string();
+    if p256dh.len() < 40 || auth.len() < 16 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Invalid push encryption keys." })),
+        );
+    }
+
+    let county = sanitize_field(payload.county, 60)
+        .trim_end_matches(" County")
+        .trim()
+        .to_string();
+    let location_name = sanitize_field(payload.location_name, 80);
+    let raw_scope = payload
+        .alert_scope
+        .unwrap_or_else(|| "county_only".into())
+        .trim()
+        .to_ascii_lowercase();
+    let alert_scope = if raw_scope == "statewide_severe" {
+        "statewide_severe".to_string()
+    } else {
+        "county_only".to_string()
+    };
+
+    let sub = services::webpush::PushSubscriptionRecord {
+        endpoint,
+        p256dh,
+        auth,
+        county: if county.is_empty() { "White".into() } else { county },
+        location_name: if location_name.is_empty() {
+            "Beebe, AR".into()
+        } else {
+            location_name
+        },
+        alert_scope,
+    };
+
+    match state.cache.upsert_push_subscription(&sub) {
+        Ok(()) => {
+            info!(
+                "Web Push subscriber saved (county={}, scope={}, total={})",
+                sub.county,
+                sub.alert_scope,
+                state.cache.push_subscription_count()
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "county": sub.county,
+                    "alert_scope": sub.alert_scope
+                })),
+            )
+        }
+        Err(e) => {
+            warn!("Failed to store push subscription: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "Could not save push subscription." })),
+            )
+        }
+    }
+}
+
+async fn push_unsubscribe_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PushEndpointPayload>,
+) -> impl IntoResponse {
+    let removed = state.cache.delete_push_subscription(payload.endpoint.trim());
+    (StatusCode::OK, Json(json!({ "ok": true, "removed": removed })))
+}
+
+async fn push_test_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PushEndpointPayload>,
+) -> impl IntoResponse {
+    let Some(sub) = state.cache.get_push_subscription(payload.endpoint.trim()) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Push subscription not found. Enable alerts first." })),
+        );
+    };
+
+    let scope_note = if sub.alert_scope == "statewide_severe" {
+        format!("All Arkansas Severe Warnings + {} Co.", sub.county)
+    } else {
+        format!("{} County, AR Warnings & Watches", sub.county)
+    };
+    let msg = json!({
+        "title": "Heeler Weather — Test Alert Active",
+        "body": format!("Lock-screen severe weather alerts are active for {} ({}).", sub.location_name, scope_note),
+        "tag": "heeler-test-alert",
+        "url": "/",
+        "urgent": false
+    });
+
+    match services::webpush::send_webpush(&state.http, &state.vapid, &sub, &msg, "high").await {
+        services::webpush::PushSendOutcome::Delivered => {
+            (StatusCode::OK, Json(json!({ "ok": true, "status": "delivered" })))
+        }
+        services::webpush::PushSendOutcome::Gone => {
+            state.cache.delete_push_subscription(&sub.endpoint);
+            (
+                StatusCode::GONE,
+                Json(json!({ "ok": false, "error": "Subscription expired on browser push service. Please re-enable alerts." })),
+            )
+        }
+        services::webpush::PushSendOutcome::Failed => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": "Push service temporarily rejected delivery. Try again in a moment." })),
+        ),
+    }
+}
+
+/// Autonomous 90-second Web Push dispatcher for Arkansas severe weather warnings.
+/// Reuses the shared 90s SQLite alerts cache (zero extra NWS calls) and consumes zero
+/// network/CPU when there are no active subscribers.
+fn spawn_push_alert_dispatcher(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let default_loc = find_location(Some("beebe-ar"));
+
+        loop {
+            let subs = state.cache.list_push_subscriptions();
+            if !subs.is_empty() {
+                let alerts = get_cached_domain_alerts(&state, &default_loc).await;
+                for alert in &alerts {
+                    let is_severe =
+                        services::webpush::is_high_priority_push_event(&alert.event, &alert.severity);
+                    let ev_lc = alert.event.to_ascii_lowercase();
+                    let is_watch_or_warn = ev_lc.contains("warning") || ev_lc.contains("watch");
+                    let area_lc = alert.area_desc.to_ascii_lowercase();
+
+                    for sub in &subs {
+                        let county_lc = sub.county.trim().to_ascii_lowercase();
+                        let matches_county = !county_lc.is_empty() && area_lc.contains(&county_lc);
+
+                        let should_send = if sub.alert_scope == "statewide_severe" {
+                            is_severe || (matches_county && is_watch_or_warn)
+                        } else {
+                            matches_county && (is_severe || is_watch_or_warn)
+                        };
+
+                        if !should_send {
+                            continue;
+                        }
+                        if state.cache.was_push_alert_sent(&alert.id, &sub.endpoint) {
+                            continue;
+                        }
+
+                        let title = if matches_county {
+                            format!("⚠ {} — {} Co., AR", alert.event, sub.county)
+                        } else {
+                            format!("⚠ {} (Arkansas)", alert.event)
+                        };
+                        let area_short: String = if alert.area_desc.len() > 140 {
+                            format!("{}…", &alert.area_desc[..140])
+                        } else {
+                            alert.area_desc.clone()
+                        };
+                        let body = if !alert.headline.is_empty() {
+                            format!("{} · Areas: {}", alert.headline, area_short)
+                        } else {
+                            format!("Affected areas: {}", area_short)
+                        };
+
+                        let payload = json!({
+                            "title": title,
+                            "body": body,
+                            "tag": alert.id,
+                            "url": "/?tab=home",
+                            "urgent": is_severe
+                        });
+
+                        match services::webpush::send_webpush(
+                            &state.http,
+                            &state.vapid,
+                            sub,
+                            &payload,
+                            if is_severe { "high" } else { "normal" },
+                        )
+                        .await
+                        {
+                            services::webpush::PushSendOutcome::Delivered => {
+                                state.cache.mark_push_alert_sent(&alert.id, &sub.endpoint);
+                            }
+                            services::webpush::PushSendOutcome::Gone => {
+                                state.cache.delete_push_subscription(&sub.endpoint);
+                            }
+                            services::webpush::PushSendOutcome::Failed => {}
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(90)).await;
+        }
+    });
 }

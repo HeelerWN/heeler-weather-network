@@ -8,4 +8,5 @@ pub mod radar;
 pub mod solar;
 pub mod spc;
 pub mod verification;
+pub mod webpush;
 pub mod wildfire;

@@ -844,7 +844,14 @@ export function App() {
               />
             )}
 
-            {activeTab === 'about' && <AboutPage data={aboutData} viewMode={effectiveViewMode} />}
+            {activeTab === 'about' && (
+              <AboutPage
+                data={aboutData}
+                viewMode={effectiveViewMode}
+                activeCounty={homeData?.location.county ?? currentLocObj?.county ?? 'White'}
+                locationLabel={locationLabel}
+              />
+            )}
 
             {activeTab === 'learn' && <LearnPage viewMode={effectiveViewMode} />}
 

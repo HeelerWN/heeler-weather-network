@@ -1,4 +1,5 @@
 use crate::models::{VerificationProviderStat, VerificationScorecard};
+use crate::services::webpush::PushSubscriptionRecord;
 use anyhow::Result;
 use chrono::{Duration as ChronoDuration, Utc};
 use rusqlite::{params, Connection};
@@ -94,6 +95,22 @@ impl CacheStore {
             );
             CREATE INDEX IF NOT EXISTS idx_feedback_client_ts
                 ON feedback_submissions(client_key, created_ts);
+            CREATE TABLE IF NOT EXISTS push_subscriptions (
+                endpoint TEXT PRIMARY KEY,
+                p256dh TEXT NOT NULL,
+                auth TEXT NOT NULL,
+                county TEXT NOT NULL,
+                location_name TEXT NOT NULL,
+                alert_scope TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS push_sent_log (
+                alert_id TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                sent_ts INTEGER NOT NULL,
+                PRIMARY KEY(alert_id, endpoint)
+            );
             ",
         )?;
         Ok(Self {
@@ -650,6 +667,121 @@ impl CacheStore {
             })
             .ok();
         rows.map(|it| it.flatten().collect()).unwrap_or_default()
+    }
+
+    pub fn upsert_push_subscription(&self, sub: &PushSubscriptionRecord) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cache mutex poisoned"))?;
+        conn.execute(
+            "INSERT INTO push_subscriptions (endpoint, p256dh, auth, county, location_name, alert_scope, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(endpoint) DO UPDATE SET
+                p256dh = excluded.p256dh,
+                auth = excluded.auth,
+                county = excluded.county,
+                location_name = excluded.location_name,
+                alert_scope = excluded.alert_scope,
+                updated_at = excluded.updated_at",
+            params![
+                sub.endpoint,
+                sub.p256dh,
+                sub.auth,
+                sub.county,
+                sub.location_name,
+                sub.alert_scope,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_push_subscription(&self, endpoint: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        let _ = conn.execute("DELETE FROM push_sent_log WHERE endpoint = ?1", params![endpoint]);
+        conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?1", params![endpoint])
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    pub fn get_push_subscription(&self, endpoint: &str) -> Option<PushSubscriptionRecord> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT endpoint, p256dh, auth, county, location_name, alert_scope FROM push_subscriptions WHERE endpoint = ?1",
+            params![endpoint],
+            |r| {
+                Ok(PushSubscriptionRecord {
+                    endpoint: r.get(0)?,
+                    p256dh: r.get(1)?,
+                    auth: r.get(2)?,
+                    county: r.get(3)?,
+                    location_name: r.get(4)?,
+                    alert_scope: r.get(5)?,
+                })
+            },
+        )
+        .ok()
+    }
+
+    pub fn list_push_subscriptions(&self) -> Vec<PushSubscriptionRecord> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT endpoint, p256dh, auth, county, location_name, alert_scope FROM push_subscriptions",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(PushSubscriptionRecord {
+                    endpoint: r.get(0)?,
+                    p256dh: r.get(1)?,
+                    auth: r.get(2)?,
+                    county: r.get(3)?,
+                    location_name: r.get(4)?,
+                    alert_scope: r.get(5)?,
+                })
+            })
+            .ok();
+        rows.map(|it| it.flatten().collect()).unwrap_or_default()
+    }
+
+    pub fn push_subscription_count(&self) -> usize {
+        let Ok(conn) = self.conn.lock() else {
+            return 0;
+        };
+        conn.query_row("SELECT COUNT(*) FROM push_subscriptions", [], |r| r.get::<_, usize>(0))
+            .unwrap_or(0)
+    }
+
+    pub fn was_push_alert_sent(&self, alert_id: &str, endpoint: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT 1 FROM push_sent_log WHERE alert_id = ?1 AND endpoint = ?2",
+            params![alert_id, endpoint],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
+    }
+
+    pub fn mark_push_alert_sent(&self, alert_id: &str, endpoint: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let now = Utc::now().timestamp();
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO push_sent_log (alert_id, endpoint, sent_ts) VALUES (?1, ?2, ?3)",
+                params![alert_id, endpoint, now],
+            );
+            // Prune sent log older than 7 days
+            let cutoff = now - 604_800;
+            let _ = conn.execute("DELETE FROM push_sent_log WHERE sent_ts < ?1", params![cutoff]);
+        }
     }
 }
 
