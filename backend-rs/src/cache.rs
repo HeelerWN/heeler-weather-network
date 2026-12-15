@@ -315,9 +315,9 @@ impl CacheStore {
         let provider_order: [(&str, &str); 8] = [
             ("heeler_ai", "Heeler Weather Network"),
             ("nws_official", "National Weather Service (NWS)"),
-            ("ecmwf_aifs025_single", "ECMWF AIFS (AI)"),
+            ("ecmwf_aifs025_single", "ECMWF AIFS (Euro AI)"),
             ("ncep_nbm_conus", "NOAA NBM 2.5km"),
-            ("ecmwf_ifs025", "ECMWF IFS"),
+            ("ecmwf_ifs025", "ECMWF IFS (Euro)"),
             ("gfs_seamless", "NOAA GFS+HRRR"),
             ("icon_seamless", "DWD ICON"),
             ("gem_seamless", "CMC RDPS+GEM"),

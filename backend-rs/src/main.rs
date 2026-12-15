@@ -930,19 +930,19 @@ async fn build_home_forecast(
 
                     let mut models_used = match data_tier {
                         "nws_grid" => vec!["NOAA NDFD/NBM Direct Grid (Tier-2 Backup)".into()],
-                        "met_no" => vec!["MET Norway ECMWF Global (Tier-3 Backup)".into()],
+                        "met_no" => vec!["MET Norway ECMWF (Euro) Global (Tier-3 Backup)".into()],
                         _ => vec![
                             "NOAA GFS+HRRR".into(),
                             "NOAA NBM 2.5km".into(),
-                            "ECMWF IFS".into(),
-                            "ECMWF AIFS (AI)".into(),
+                            "ECMWF IFS (Euro)".into(),
+                            "ECMWF AIFS (Euro AI)".into(),
                             "DWD ICON".into(),
                             "CMC RDPS+GEM".into(),
                         ],
                     };
                     if ens.ensemble_member_count > 1 {
                         models_used.push(format!(
-                            "{}-Member Ensemble (IFS/AIFS/GEFS)",
+                            "{}-Member Ensemble (Euro IFS/AIFS + GEFS)",
                             ens.ensemble_member_count
                         ));
                     }
@@ -1203,7 +1203,7 @@ async fn build_precip_response(
                 vec![
                     "NOAA GFS+HRRR".into(),
                     "NOAA NBM 2.5km".into(),
-                    "ECMWF IFS".into(),
+                    "ECMWF IFS (Euro)".into(),
                     "DWD ICON".into(),
                     "CMC RDPS+GEM".into(),
                 ]
@@ -1551,7 +1551,7 @@ async fn build_severe_response(
             }
             "open_meteo" => {
                 models_used.push("NOAA GFS+HRRR (Tier-2 Backup)".into());
-                models_used.push("ECMWF IFS".into());
+                models_used.push("ECMWF IFS (Euro)".into());
                 models_used.push("DWD ICON".into());
             }
             _ => {}
@@ -1771,10 +1771,10 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         failover_ready: true,
         archived_forecasts: state.cache.archived_count(),
         donation_url: state.cfg.donation_url.clone(),
-        disclaimer: "Heeler Weather Network provides independent probabilistic weather guidance synthesized from NOAA/NWS, NBM, ECMWF IFS/AIFS, DWD ICON, CMC GEM, 133-member ensembles, MET Norway, UCAR/NSF THREDDS NOAA GFS, SPC Day 1–3 & Mesoscale Discussions, WPC Excessive Rainfall Outlooks, NEXRAD Level II, NWPS river gauges, EPA AirNow/AR DEQ, USDM, and Arkansas Forestry data using local FOSS AI models. For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.".into(),
+        disclaimer: "Heeler Weather Network provides independent probabilistic weather guidance synthesized from NOAA/NWS, NBM, ECMWF IFS/AIFS (Euro), DWD ICON, CMC GEM, 133-member ensembles, MET Norway, UCAR/NSF THREDDS NOAA GFS, SPC Day 1–3 & Mesoscale Discussions, WPC Excessive Rainfall Outlooks, NEXRAD Level II, NWPS river gauges, EPA AirNow/AR DEQ, USDM, and Arkansas Forestry data using local FOSS AI models. For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.".into(),
         data_sources: vec![
             "NOAA / National Weather Service (api.weather.gov — 6 bordering WFOs: LZK, TSA, MEG, SHV, JAN, SGF + IBW Emergency/PDS alerts, HeatRisk, direct-sun WBGT & zero-quota gridpoint/QPF backup)".into(),
-            "6-Model Physics + AI Hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS, ECMWF AIFS AI, DWD ICON, CMC RDPS+GEM) & 133-Member Ensembles (51 IFS-ENS + 51 AIFS-ENS + 31 GEFS) with live ASOS High/Low anchoring + MET Norway Global ECMWF Tier-3 backup".into(),
+            "6-Model Physics + AI Hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS (Euro), ECMWF AIFS (Euro AI), DWD ICON, CMC RDPS+GEM) & 133-Member Ensembles (51 Euro IFS-ENS + 51 Euro AIFS-ENS + 31 NOAA GEFS) with live ASOS High/Low anchoring + MET Norway Global ECMWF (Euro) Tier-3 backup".into(),
             "NOAA Storm Prediction Center (SPC Day 1–3 Convective Outlooks, Hatched Significant Severe, Live Mesoscale Discussions, Day 1–2 Fire Weather Outlooks & Local Storm Reports)".into(),
             "NOAA Weather Prediction Center (WPC Day 1–3 Excessive Rainfall Flash Flood Outlooks & Winter Storm Severity Index WSSI)".into(),
             "UCAR / NSF Unidata THREDDS — Official NOAA GFS 0.25° & RAP 13km (Primary zero-quota Severe CAPE, 0–1/0–3 km Storm-Relative Helicity, 0°C Freezing Level AGL & Wind Gusts)".into(),

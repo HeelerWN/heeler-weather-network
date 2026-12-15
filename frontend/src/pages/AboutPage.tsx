@@ -75,8 +75,8 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
         </p>
         <p className="text-sm text-slate-600 dark:text-slate-300 mt-3 leading-relaxed">
           Rather than re-packaging single-source forecasts from existing weather websites, Heeler Weather Network
-          blends a 6-model Physics + AI hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS, ECMWF AIFS AI, DWD ICON,
-          and CMC RDPS+GEM) with 133-member probabilistic ensembles (ECMWF IFS-ENS, AIFS-ENS, and NOAA GEFS), anchors
+          blends a 6-model Physics + AI hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS (Euro), ECMWF AIFS (Euro AI),
+          DWD ICON, and CMC RDPS+GEM) with 133-member probabilistic ensembles (Euro IFS-ENS, Euro AIFS-ENS, and NOAA GEFS), anchors
           temperatures and precipitation in real time against live surface ASOS/METAR observations and rolling 30-day
           Arkansas verification, pairs them directly with official NOAA NEXRAD Level II dual-pol radar (with live beam
           height), SPC Day 1–3 outlooks &amp; Mesoscale Discussions, WPC Flash Flood outlooks, UCAR/NOAA GFS severe

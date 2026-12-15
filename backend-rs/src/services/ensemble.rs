@@ -38,8 +38,8 @@ pub fn model_display_name(id: &str) -> &'static str {
     match id {
         "gfs_seamless" => "NOAA GFS+HRRR",
         "ncep_nbm_conus" => "NOAA NBM 2.5km",
-        "ecmwf_ifs025" => "ECMWF IFS",
-        "ecmwf_aifs025_single" => "ECMWF AIFS (AI)",
+        "ecmwf_ifs025" => "ECMWF IFS (Euro)",
+        "ecmwf_aifs025_single" => "ECMWF AIFS (Euro AI)",
         "icon_seamless" => "DWD ICON",
         "gem_seamless" => "CMC RDPS+GEM",
         _ => "NWP Model",
@@ -2136,7 +2136,7 @@ pub async fn fetch_met_no_backup_ensemble(
         hourly,
         weekly,
         model_weights: vec![ModelBiasEntry {
-            model: "MET Norway ECMWF Global (Tier-3 Backup)".into(),
+            model: "MET Norway ECMWF (Euro) Global (Tier-3 Backup)".into(),
             current_temp_f: Some((model_t * 10.0).round() / 10.0),
             observed_temp_f: obs.and_then(|o| o.temp_f),
             bias_f,
