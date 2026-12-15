@@ -661,6 +661,7 @@ async fn alerts_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
             if let Some(stale) = state.cache.get_stale::<Value>(cache_key) {
                 return (StatusCode::OK, Json(stale));
             }
+            warn!("GET /api/alerts returning 502 Bad Gateway (no stale cache available): {}", e);
             (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({"error": format!("NWS alerts fetch failed: {}", e)})),
@@ -684,6 +685,7 @@ async fn storm_reports_handler(State(state): State<Arc<AppState>>) -> impl IntoR
             if let Some(stale) = state.cache.get_stale::<Value>(cache_key) {
                 return (StatusCode::OK, Json(stale));
             }
+            warn!("GET /api/storm-reports returning 502 Bad Gateway (no stale cache available): {}", e);
             (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({"error": format!("SPC storm reports fetch failed: {}", e)})),
@@ -707,6 +709,7 @@ async fn rivers_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
             if let Some(stale) = state.cache.get_stale::<Value>(cache_key) {
                 return (StatusCode::OK, Json(stale));
             }
+            warn!("GET /api/rivers returning 502 Bad Gateway (no stale cache available): {}", e);
             (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({"error": format!("NOAA NWPS river gauges fetch failed: {}", e)})),
@@ -723,10 +726,16 @@ async fn aqi_handler(
     let lon = q.lon.unwrap_or(-91.8915).clamp(-96.0, -88.5);
     match services::extras::fetch_air_quality(&state.http, &state.cache, lat, lon).await {
         Ok(resp) => (StatusCode::OK, Json(json!(resp))),
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": format!("Air quality fetch failed: {}", e)})),
-        ),
+        Err(e) => {
+            warn!(
+                "GET /api/aqi?lat={:.3}&lon={:.3} returning 502 Bad Gateway (EPA AirNow & Open-Meteo AQI unavailable): {}",
+                lat, lon, e
+            );
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("Air quality fetch failed: {}", e)})),
+            )
+        }
     }
 }
 
@@ -2035,7 +2044,14 @@ async fn radar_scans_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<RadarScansQuery>,
 ) -> impl IntoResponse {
-    let site = q.site.unwrap_or_else(|| "KLZK".into()).to_uppercase();
+    let raw_site = q.site.unwrap_or_else(|| "KLZK".into());
+    let site = match services::radar::validate_site(&raw_site) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("GET /api/radar/scans rejected invalid query (400): {}", e);
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()})));
+        }
+    };
     let frames = q.frames.unwrap_or(6).clamp(3, 16);
     let cache_key = format!("radar_scans:{}:{}", site, frames);
 
@@ -2048,10 +2064,17 @@ async fn radar_scans_handler(
             state.cache.set(&cache_key, &val, 90);
             (StatusCode::OK, Json(val))
         }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": format!("Live NEXRAD scan list failed: {}", e)})),
-        ),
+        Err(e) => {
+            if let Some(stale) = state.cache.get_stale::<Value>(&cache_key) {
+                warn!("GET /api/radar/scans?site={} upstream hiccup ({}); serving stale scan list.", site, e);
+                return (StatusCode::OK, Json(stale));
+            }
+            warn!("GET /api/radar/scans?site={} returning 502 Bad Gateway: {}", site, e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("Live NEXRAD scan list failed: {}", e)})),
+            )
+        }
     }
 }
 
@@ -2059,10 +2082,34 @@ async fn radar_sweep_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<RadarSweepQuery>,
 ) -> impl IntoResponse {
-    let site = q.site.unwrap_or_else(|| "KLZK".into()).to_uppercase();
-    let product = q.product.unwrap_or_else(|| "reflectivity".into()).to_lowercase();
+    let raw_site = q.site.unwrap_or_else(|| "KLZK".into());
+    let site = match services::radar::validate_site(&raw_site) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("GET /api/radar/sweep rejected invalid site (400): {}", e);
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()})));
+        }
+    };
+    let raw_product = q.product.unwrap_or_else(|| "reflectivity".into());
+    let product = match services::radar::validate_product(&raw_product) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("GET /api/radar/sweep rejected invalid product (400): {}", e);
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()})));
+        }
+    };
     let tilt = q.tilt.unwrap_or(1).clamp(1, 8);
-    let scan_key = q.scan_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let scan_key_owned = match q.scan_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k) => match services::radar::validate_scan_key(&site, k) {
+            Ok(valid) => Some(valid),
+            Err(e) => {
+                warn!("GET /api/radar/sweep rejected invalid/mismatched scan_key (400): {}", e);
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()})));
+            }
+        },
+        None => None,
+    };
+    let scan_key = scan_key_owned.as_deref();
 
     let cache_key = match scan_key {
         Some(k) => format!("radar:{}:{}:{}:{}", site, product, tilt, k),
@@ -2093,10 +2140,16 @@ async fn radar_sweep_handler(
             state.cache.set(&cache_key, &val, ttl);
             (StatusCode::OK, Json(val))
         }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": format!("Live NEXRAD render failed: {}", e)})),
-        ),
+        Err(e) => {
+            warn!(
+                "GET /api/radar/sweep?site={}&product={}&tilt={} returning 502 Bad Gateway: {}",
+                site, product, tilt, e
+            );
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("Live NEXRAD render failed: {}", e)})),
+            )
+        }
     }
 }
 
@@ -2509,10 +2562,13 @@ async fn push_test_handler(
                 Json(json!({ "ok": false, "error": "Subscription expired on browser push service. Please re-enable alerts." })),
             )
         }
-        services::webpush::PushSendOutcome::Failed => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "ok": false, "error": "Push service temporarily rejected delivery. Try again in a moment." })),
-        ),
+        services::webpush::PushSendOutcome::Failed => {
+            warn!("POST /api/push/test returning 502 Bad Gateway: push endpoint rejected test notification");
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": "Push service temporarily rejected delivery. Try again in a moment." })),
+            )
+        }
     }
 }
 
