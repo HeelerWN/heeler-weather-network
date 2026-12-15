@@ -39,7 +39,7 @@
 - **Live Systemd User Services (`systemctl --user`, all enabled & auto-start on boot):**
   - `ollama.service` — Hardened rootless Podman Quadlet (`127.0.0.1:11434`, `OLLAMA_LLM_LIBRARY=cuda_v12`, `OLLAMA_NO_CLOUD=1`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_CONTEXT_LENGTH=32768`, `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_KEEP_ALIVE=24h`).
   - `heeler-weather.service` — Autonomous Rust Axum server (`127.0.0.1:8000`) serving `/api/*`, `/sw.js` (no-cache), and the built React SPA (`frontend/dist`).
-  - `cloudflared.service` — Rootless Cloudflare Zero-Trust Tunnel (`heeler-weather`, token stored strictly locally at `~/.config/heeler-weather/cloudflared.env`, `chmod 600`) routing `https://heelerwn.com` & `https://www.heelerwn.com` → `127.0.0.1:8000`, and private `https://monitor.heelerwn.com` → `127.0.0.1:8787` (protected by Cloudflare Zero Trust Access).
+  - `cloudflared.service` — Rootless Cloudflare Zero-Trust Tunnel (`heeler-weather`, token stored strictly locally at `~/.config/heeler-weather/cloudflared.env`, `chmod 600`) routing `https://origin.heelerwn.com` → `127.0.0.1:8000` (backend origin for the live Cloudflare Worker `heeler-weather-edge-failover`), and private `https://monitor.heelerwn.com` → `127.0.0.1:8787` (protected by Cloudflare Zero Trust Access). *(Public `heelerwn.com` & `www.heelerwn.com` are Custom Domains on `heeler-weather-edge-failover`, not directly on the Tunnel.)*
   - `heeler-ai-monitor.service` — **Strictly local-only / gitignored** Python 3 stdlib hardware, Ollama, GPU/CPU/PSU, upstream source health (16 primary+backup probes with 2 retries), and live ANSI-stripped log monitor (`127.0.0.1:8787`; verifies Cloudflare Access JWT + owner email allowlist for remote `monitor.heelerwn.com` access, blocks remote shutdown).
   - `heeler-ollama-watchdog.timer` — 2-minute systemd user watchdog that auto-restarts `ollama.service` if `llama-server` crashes or becomes unresponsive. *(Kernel also boots with `pcie_aspm=off` and `nvidia-persistenced` enabled for 24/7 multi-GPU stability.)*
 - **GPU Pool Switcher:**
@@ -90,8 +90,8 @@
 - `radar_worker.py` — Decodes raw NEXRAD Level II (`KLZK`, `KSRX`, `KNQA`, `KSHV`, `KSGF`, `KPAH`, `KDGX`) into **2048×2048 lossless 8-bit indexed-palette PNGs (`mode="P"` + `tRNS`)** (~115–415 KB, RadarScope-grade crispness, exact `cos(lat)` projection, 0°/360° wraparound fix, `_sr2_` cache key). Supports Base Reflectivity, Base Velocity, SRV, CC, ZDR, and Spectrum Width across elevation tilts.
 
 ### React / TypeScript Frontend (`frontend/`)
-- `public/sw.js` & `src/main.tsx` — Lightweight PWA Service Worker (`heeler-shell-v2`), registered as `/sw.js?v=2` with `updateViaCache: 'none'`; handles `push` and `notificationclick` lock-screen severe weather alerts with vibration and `requireInteraction` for urgent warnings.
-- `src/App.tsx` — Root shell, **responsive sticky layout** (on **Phone & Tablet**, ONLY `<AlertBar>` is sticky while `<header>` scrolls off-screen so it never blocks half the mobile viewport; on **Desktop**, both Warning Bar and Header stay sticky), compact **Donate** button inline with **Heeler Weather Network**, dedicated **Refresh** button on **Phone & Tablet** for installed PWA web apps (refreshes alerts, AQI, active tab, and checks Service Worker updates), `Dark | Medium | Light` theme toggle, **web-only `Desktop | Tablet | Phone` mode switcher** (hidden inside Tauri desktop via `!isTauriDesktop()`), global 2-min `/api/alerts` poller, visibility-aware silent auto-refresh, URL query sync (`?loc=&lat=&lon=&tab=`), Tauri tray event listeners.
+- `public/sw.js`, `public/_headers` & `src/main.tsx` — Cache-free PWA Push Service Worker (`heeler-shell-v3`, registered as `/sw.js?v=3` with `updateViaCache: 'none'`); purges legacy caches on activate, never intercepts page/JS fetches (prevents stale lazy-chunk errors after Cloudflare deploys), and handles `push` and `notificationclick` lock-screen severe weather alerts with vibration and `requireInteraction` for urgent warnings. `public/_headers` enforces `Cache-Control: no-cache, no-store, must-revalidate` on `/`, `/index.html`, and `/sw.js`.
+- `src/App.tsx` — Root shell with `lazyWithRetry` automatic chunk recovery on all secondary tabs, **responsive sticky layout** (on **Phone & Tablet**, ONLY `<AlertBar>` is sticky while `<header>` scrolls off-screen so it never blocks half the mobile viewport; on **Desktop**, both Warning Bar and Header stay sticky), compact **Donate** button inline with **Heeler Weather Network**, dedicated **Refresh** button on **Phone & Tablet** for installed PWA web apps (refreshes alerts, AQI, active tab, and checks Service Worker updates), `Dark | Medium | Light` theme toggle, **web-only `Desktop | Tablet | Phone` mode switcher** (hidden inside Tauri desktop via `!isTauriDesktop()`), global 2-min `/api/alerts` poller, visibility-aware silent auto-refresh, URL query sync (`?loc=&lat=&lon=&tab=`), Tauri tray event listeners.
 - `src/desktop.ts` — Zero-dependency Tauri v2 bridge (`window.__TAURI__`, default desktop server `https://heelerwn.com`, automatic `127.0.0.1:8000` dev fallback, hometown sync to Rust tray monitor, public share URL builder).
 - `src/api.ts` — Typed `GET`/`POST` client (`resolveApiUrl()`, 30s `AbortController` timeouts, `severe(sim, day)`, `ero(day)`, plus `pushVapidKey`, `pushSubscribe`, `pushUnsubscribe`, `pushTest`).
 - `src/components/AlertBar.tsx` — Sticky expandable NWS Warning/Watch/Advisory banner with **official IBW escalation tiers** (`EMERGENCY` Catastrophic, `DESTRUCTIVE`, `CONSIDERABLE`, `PDS WATCH`) plus live Observed Tornado, Max Wind, Max Hail, and Storm Motion badges.
@@ -115,7 +115,7 @@
 - `src-tauri/src/config.rs` — Persists server URL (default `https://heelerwn.com`), monitored hometown/county, and alert scope to OS app config dir (`desktop-config.json`).
 
 ### Cloudflare Edge & Infrastructure (`edge-worker/`, `infra/`, `.github/`)
-- `edge-worker/src/index.ts` — Optional Cloudflare Worker proxying to origin with full route-aware Edge Caching (90s–24h, including `/api/push/vapid-key`), `POST /api/feedback` & `POST /api/push/*` passthrough, and automatic Cloudflare-edge NWS failover.
+- `edge-worker/src/index.ts` & `edge-worker/wrangler.toml` — **Live production** unified Cloudflare Worker + Static Assets deployment (`heeler-weather-edge-failover`, auto-deployed from `main` via `cd frontend && npm install && npm run build` / `cd edge-worker && npx wrangler deploy`) serving `frontend/dist` at the global edge, proxying `/api/*` with route-aware Edge Caching (90s–24h, including `/api/push/vapid-key` and `POST /api/feedback` / `POST /api/push/*` passthrough) to `https://origin.heelerwn.com` (`X-Heeler-Origin: home-rust-ai`), and automatically failing over within ~7s to live NOAA/NWS forecasts, IBW alerts, locations, and Regional NEXRAD Mosaic (`X-Heeler-Origin: cloudflare-edge-nws-failover`) whenever the home PC or internet is offline.
 - `.github/workflows/build-desktop.yml` — Builds Linux (`.rpm`, `.deb`, `.AppImage`) on `ubuntu-22.04` and Windows (`.exe`, `.msi`) on `windows-latest` on every `v*` tag push and publishes them automatically to GitHub Releases.
 - `infra/scripts/` — Tracked scripts: `launch-heeler-weather.sh`, `build-desktop.sh`, `rebuild-heeler-weather.sh`, `switch-ollama-pool.sh`, `setup-cloudflare-tunnel.sh` (auto-extracts `eyJ...` JWT tokens), `view-feedback.sh`.
   - **Local-Only / Gitignored Scripts (DO NOT COMMIT):** `infra/scripts/ai-monitor.py` and `infra/scripts/launch-ai-monitor.sh`.
@@ -135,7 +135,7 @@
    - Never bypass SQLite caches (`get_cached_domain_alerts`, `get_cached_obs`, `get_cached_afd`, `get_cached_spc_day1`) inside request handlers.
    - Keep `resolve_point_location` snapped to `0.05°` (7-day cache), Open-Meteo snapped to `0.15°` (60m point / 3h spatial / 6h 133-member) with the 15-min HTTP 429 circuit breaker, MET Norway Tier-3 backup cached 30m, and `cache.maintain()` retaining 24h stale fallbacks.
    - Never add a second `/api/alerts` poller on the frontend (`App.tsx` owns the single 2-minute poller and passes `liveAlerts` down).
-   - Keep `/sw.js` served with `Cache-Control: no-cache, no-store, must-revalidate` so Cloudflare edge caching never serves a stale Service Worker to mobile browsers.
+   - Keep `/`, `/index.html`, and `/sw.js` served with `Cache-Control: no-cache, no-store, must-revalidate` (in both `backend-rs/src/main.rs` and `frontend/public/_headers`), and never add cache-first HTML/JS fetch interception to `public/sw.js`, so Cloudflare edge deploys never strand open tabs on stale hashed chunk URLs.
 9. **Security & Secrets Guardrails:**
    - Keep `/api/admin/feedback` strictly blocking proxied requests (`cf-connecting-ip`, `x-forwarded-for`, `x-real-ip`, `cf-ray` → `403`).
    - **NEVER commit** `backend-rs/data/vapid_keys.json`, `~/.config/heeler-weather/cloudflared.env`, `infra/scripts/ai-monitor.py`, or `infra/scripts/launch-ai-monitor.sh` to GitHub.
@@ -153,7 +153,9 @@ cd "/home/HeelerWN/Desktop/HeelerWN AI systm"
 ### A. Update Frontend Only (React / TypeScript / CSS)
 ```bash
 cd frontend && pnpm build
-# heeler-weather.service serves frontend/dist directly — no backend restart needed!
+# Local 127.0.0.1:8000 serves frontend/dist directly — no backend restart needed.
+# For live https://heelerwn.com, commit & push to GitHub `main` — Cloudflare
+# `heeler-weather-edge-failover` auto-builds and deploys the edge frontend + Worker in ~50s!
 ```
 
 ### B. Update Rust Backend (`backend-rs/`)
