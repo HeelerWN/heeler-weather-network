@@ -30,7 +30,7 @@ pub async fn resolve_point_location(
     let snapped_lat = (lat * 20.0).round() / 20.0;
     let snapped_lon = (lon * 20.0).round() / 20.0;
     let id = format!("pt-{:.2}-{:.2}", snapped_lat, snapped_lon);
-    let cache_key = format!("nws_pt_loc:v1:{}", id);
+    let cache_key = format!("nws_pt_loc:v2:{}", id);
     if let Some(cached) = cache.get_fresh::<LocationSpec>(&cache_key) {
         return cached;
     }
@@ -71,6 +71,36 @@ pub async fn resolve_point_location(
                         .unwrap_or_else(|| nearest.wfo.clone());
                     let in_ar = state.eq_ignore_ascii_case("AR");
 
+                    // Resolve the exact closest official NWS/FAA ASOS/AWOS station (covers all ~110+ AR & border stations,
+                    // including smaller AWOS airfields like KCCA Clinton, KM19 Newport, KBDQ Morrilton, KMWT Mt Ida).
+                    let mut exact_station = nearest.asos_station.clone();
+                    if let Some(stations_url) = props
+                        .get("observationStations")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Ok(st_resp) = client
+                            .get(stations_url)
+                            .header("User-Agent", user_agent)
+                            .header("Accept", "application/geo+json")
+                            .timeout(std::time::Duration::from_secs(6))
+                            .send()
+                            .await
+                        {
+                            if let Ok(st_resp) = rate_limit::check_response("nws", st_resp, 300, 3600) {
+                                if let Ok(st_val) = st_resp.json::<Value>().await {
+                                    if let Some(first_id) = st_val
+                                        .pointer("/features/0/properties/stationIdentifier")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| s.len() >= 3 && s.len() <= 5)
+                                    {
+                                        exact_station = first_id.to_uppercase();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     let resolved = LocationSpec {
                         id,
                         name: city,
@@ -79,7 +109,7 @@ pub async fn resolve_point_location(
                         lat: snapped_lat,
                         lon: snapped_lon,
                         wfo,
-                        asos_station: nearest.asos_station,
+                        asos_station: exact_station,
                         in_arkansas: in_ar,
                         region: if in_ar {
                             format!("Point Forecast ({:.2}°N, {:.2}°W)", snapped_lat, snapped_lon.abs())
@@ -117,6 +147,23 @@ pub struct NwsObs {
     pub wind_dir: Option<String>,
     pub description: Option<String>,
     pub observed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DomainStationObs {
+    pub station_id: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub obs: NwsObs,
+}
+
+pub fn haversine_miles(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let r = 3958.7613_f64;
+    let dlat = (lat2 - lat1).to_radians();
+    let dlon = (lon2 - lon1).to_radians();
+    let a = (dlat / 2.0).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon / 2.0).sin().powi(2);
+    2.0 * r * a.sqrt().min(1.0).asin()
 }
 
 pub async fn fetch_domain_alerts(
@@ -674,6 +721,299 @@ pub async fn fetch_latest_obs(
             Err(nws_err)
         }
     }
+}
+
+/// Parses an IEM `/api/1/currents.json?network=...` payload into fresh DomainStationObs entries
+/// inside the Arkansas + 50-mile buffer bounding box, rejecting any station older than `max_age_secs`.
+pub fn parse_iem_network_mesh(val: &Value, now_ts: i64, max_age_secs: i64) -> Vec<DomainStationObs> {
+    let Some(rows) = val.get("data").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(lat) = row.get("lat").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        let Some(lon) = row.get("lon").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        if !(32.0..=37.5).contains(&lat) || !(-95.8..=-88.5).contains(&lon) {
+            continue;
+        }
+        let Some(raw_st) = row.get("station").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(temp_f) = row.get("tmpf").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        if !(-40.0..=130.0).contains(&temp_f) {
+            continue;
+        }
+        let observed_at = row
+            .get("utc_valid")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let Some(obs_ts) = observed_at
+            .as_deref()
+            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+            .map(|dt| dt.timestamp())
+        else {
+            continue;
+        };
+        // Reject dead/stuck stations (e.g., offline AWOS reporting days-old timestamps)
+        if now_ts - obs_ts > max_age_secs || obs_ts - now_ts > 1800 {
+            continue;
+        }
+
+        let st_upper = raw_st.trim().to_uppercase();
+        let station_id = if st_upper.len() == 3 {
+            format!("K{}", st_upper)
+        } else {
+            st_upper
+        };
+
+        let dewpoint_f = row.get("dwpf").and_then(|v| v.as_f64());
+        let humidity_pct = row
+            .get("relh")
+            .and_then(|v| v.as_f64())
+            .map(|v| v.round().clamp(0.0, 100.0) as u8);
+        let wind_mph = row
+            .get("sknt")
+            .and_then(|v| v.as_f64())
+            .map(|kt| kt.max(0.0) * 1.15078);
+        let wind_dir = row
+            .get("drct")
+            .and_then(|v| v.as_f64())
+            .filter(|_| wind_mph.unwrap_or(0.0) >= 0.5)
+            .map(degrees_to_cardinal);
+        let description = row
+            .get("skyc1")
+            .and_then(|v| v.as_str())
+            .and_then(|code| match code {
+                "CLR" | "SKC" => Some("Clear".to_string()),
+                "FEW" => Some("Mostly Clear".to_string()),
+                "SCT" => Some("Partly Cloudy".to_string()),
+                "BKN" => Some("Mostly Cloudy".to_string()),
+                "OVC" | "VV" => Some("Overcast".to_string()),
+                _ => None,
+            });
+
+        out.push(DomainStationObs {
+            station_id,
+            lat,
+            lon,
+            obs: NwsObs {
+                temp_f: Some(temp_f),
+                dewpoint_f,
+                humidity_pct,
+                wind_mph,
+                wind_dir,
+                description,
+                observed_at,
+            },
+        });
+    }
+    out
+}
+
+/// Fetches the live statewide + 50-mile border ASOS/AWOS observation mesh (~110+ active stations)
+/// across AR, MO, TN, MS, LA, TX, and OK from Iowa Environmental Mesonet (IEM).
+/// Intended to be refreshed asynchronously every 5 minutes in the background.
+pub async fn fetch_domain_station_mesh(client: &Client) -> Result<Vec<DomainStationObs>> {
+    rate_limit::check_or_err("iem")?;
+    let networks = [
+        "AR_ASOS", "MO_ASOS", "TN_ASOS", "MS_ASOS", "LA_ASOS", "TX_ASOS", "OK_ASOS",
+    ];
+    let now_ts = chrono::Utc::now().timestamp();
+    let max_age_secs = 5400; // 90-minute strict freshness QC
+
+    // Fetch AR first, then the 6 border states in gentle parallel batches so IEM responds reliably
+    let mut combined: Vec<DomainStationObs> = Vec::with_capacity(120);
+    let mut seen = std::collections::HashSet::new();
+
+    for chunk in networks.chunks(3) {
+        let mut set = tokio::task::JoinSet::new();
+        for &net in chunk {
+            let http = client.clone();
+            let url = format!(
+                "https://mesonet.agron.iastate.edu/api/1/currents.json?network={}",
+                net
+            );
+            set.spawn(async move {
+                let raw = http
+                    .get(&url)
+                    .timeout(std::time::Duration::from_secs(18))
+                    .send()
+                    .await?;
+                let val: Value = rate_limit::check_response("iem", raw, 180, 1800)?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                Ok::<Vec<DomainStationObs>, anyhow::Error>(parse_iem_network_mesh(
+                    &val,
+                    now_ts,
+                    max_age_secs,
+                ))
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok(Ok(list)) = joined {
+                for st in list {
+                    if seen.insert(st.station_id.clone()) {
+                        combined.push(st);
+                    }
+                }
+            }
+        }
+    }
+
+    if combined.is_empty() {
+        anyhow::bail!("No fresh ASOS/AWOS stations returned from IEM domain mesh");
+    }
+    Ok(combined)
+}
+
+/// Synthesizes the most accurate live current observation for any `(lat, lon)` in Arkansas or the 50-mile buffer:
+/// - Within 15 miles of a fresh active ASOS/AWOS station: uses that closest station directly (upgraded with live NWS obs if newer).
+/// - Beyond 15 miles (rural areas without a nearby station): computes an Inverse-Distance-Squared (1/d²) blend of up to
+///   the 3 closest fresh surrounding stations, smoothly blended with the local high-resolution gridded model temperature
+///   (up to 45% weight at 50+ miles) to capture elevation and local terrain (e.g., Ozark/Ouachita highlands).
+pub fn synthesize_spatial_obs(
+    lat: f64,
+    lon: f64,
+    mesh: &[DomainStationObs],
+    primary_station_id: Option<&str>,
+    primary_nws_obs: Option<&NwsObs>,
+    model_local_temp_f: Option<f64>,
+) -> Option<(NwsObs, String)> {
+    let mut ranked: Vec<(f64, DomainStationObs)> = mesh
+        .iter()
+        .filter(|s| s.obs.temp_f.is_some())
+        .map(|s| {
+            let mut st = s.clone();
+            if let (Some(pid), Some(pobs)) = (primary_station_id, primary_nws_obs) {
+                if st.station_id.eq_ignore_ascii_case(pid) && pobs.temp_f.is_some() {
+                    let p_ts = obs_timestamp_epoch(pobs).unwrap_or(0);
+                    let m_ts = obs_timestamp_epoch(&st.obs).unwrap_or(0);
+                    if p_ts >= m_ts {
+                        st.obs = pobs.clone();
+                    }
+                }
+            }
+            let d = haversine_miles(lat, lon, st.lat, st.lon);
+            (d, st)
+        })
+        .filter(|(d, _)| *d <= 75.0)
+        .collect();
+
+    ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let (d_min, nearest) = ranked.first()?;
+
+    // Case 1: Within 15 miles of a live ASOS/AWOS station -> direct ground-truth observation
+    if *d_min <= 15.0 {
+        return Some((nearest.obs.clone(), nearest.station_id.clone()));
+    }
+
+    // Case 2: Rural / non-station area (> 15 mi from nearest airport) -> IDW (1/d²) across up to 3 surrounding stations
+    // + smooth terrain-aware blend with the local high-res gridded model (HRRR 3km / NBM 2.5km).
+    let max_peer_dist = d_min * 2.2 + 15.0;
+    let peers: Vec<&(f64, DomainStationObs)> = ranked
+        .iter()
+        .filter(|(d, _)| *d <= max_peer_dist)
+        .take(3)
+        .collect();
+
+    let mut w_temp = 0.0;
+    let mut t_sum = 0.0;
+    let mut w_dew = 0.0;
+    let mut d_sum = 0.0;
+    let mut w_rh = 0.0;
+    let mut rh_sum = 0.0;
+    let mut w_wind = 0.0;
+    let mut wind_sum = 0.0;
+    let mut newest_ts: i64 = 0;
+    let mut newest_iso: Option<String> = None;
+
+    for (dist, st) in &peers {
+        let w = 1.0 / dist.max(1.0).powi(2);
+        if let Some(t) = st.obs.temp_f {
+            t_sum += t * w;
+            w_temp += w;
+        }
+        if let Some(dw) = st.obs.dewpoint_f {
+            d_sum += dw * w;
+            w_dew += w;
+        }
+        if let Some(rh) = st.obs.humidity_pct {
+            rh_sum += (rh as f64) * w;
+            w_rh += w;
+        }
+        if let Some(wm) = st.obs.wind_mph {
+            wind_sum += wm * w;
+            w_wind += w;
+        }
+        if let Some(ts) = obs_timestamp_epoch(&st.obs) {
+            if ts >= newest_ts {
+                newest_ts = ts;
+                newest_iso = st.obs.observed_at.clone();
+            }
+        }
+    }
+
+    if w_temp <= 0.0 {
+        return Some((nearest.obs.clone(), nearest.station_id.clone()));
+    }
+
+    let idw_temp = t_sum / w_temp;
+    let final_temp = if let Some(m_temp) = model_local_temp_f {
+        // Smoothly increase local terrain/elevation model weight from 0% at 15 mi to 45% at 50+ mi
+        let model_w = ((*d_min - 15.0) / 35.0).clamp(0.0, 0.45);
+        // Guard against an anomalous model outlier pulling more than 8°F away from surrounding stations
+        let clamped_model = m_temp.clamp(idw_temp - 8.0, idw_temp + 8.0);
+        idw_temp * (1.0 - model_w) + clamped_model * model_w
+    } else {
+        idw_temp
+    };
+
+    let final_rh = if w_rh > 0.0 {
+        Some((rh_sum / w_rh).round().clamp(1.0, 100.0) as u8)
+    } else {
+        nearest.obs.humidity_pct
+    };
+    let final_dew = if w_dew > 0.0 {
+        Some((d_sum / w_dew).min(final_temp))
+    } else {
+        final_rh.map(|rh| compute_dewpoint_f(final_temp, rh as f64).min(final_temp))
+    };
+    let final_wind = if w_wind > 0.0 {
+        Some(wind_sum / w_wind)
+    } else {
+        nearest.obs.wind_mph
+    };
+
+    let label = if peers.len() >= 2 {
+        peers
+            .iter()
+            .map(|(_, st)| st.station_id.as_str())
+            .collect::<Vec<_>>()
+            .join("+")
+    } else {
+        format!("{}+Model", nearest.station_id)
+    };
+
+    Some((
+        NwsObs {
+            temp_f: Some(final_temp),
+            dewpoint_f: final_dew,
+            humidity_pct: final_rh,
+            wind_mph: final_wind,
+            wind_dir: nearest.obs.wind_dir.clone(),
+            description: nearest.obs.description.clone(),
+            observed_at: newest_iso.or_else(|| nearest.obs.observed_at.clone()),
+        },
+        label,
+    ))
 }
 
 pub async fn fetch_latest_afd(client: &Client, user_agent: &str, wfo: &str) -> Result<String> {

@@ -186,6 +186,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Spawn 100% autonomous background scheduler (zero manual tasks required)
     spawn_autonomous_scheduler(Arc::clone(&state));
+    // Spawn dedicated 5-minute live ASOS/AWOS mesh & hub observation refresher (110+ AR & border stations)
+    spawn_live_obs_refresher(Arc::clone(&state));
     // Spawn 90-second Web Push severe weather alert dispatcher (0 overhead when 0 subscribers)
     spawn_push_alert_dispatcher(Arc::clone(&state));
 
@@ -270,6 +272,50 @@ async fn main() -> anyhow::Result<()> {
     );
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Dedicated 5-minute background live-observation refresher (zero Open-Meteo or GPU quota):
+/// - Fetches the full Arkansas + 6-border-state ASOS/AWOS mesh (~110+ active stations) from IEM
+///   with strict 90-minute freshness QC so dead/stuck AWOS stations are never used.
+/// - Pre-warms official api.weather.gov readings for core Arkansas hub stations so both city
+///   readings and rural inverse-distance-weighted (IDW) blends stay fresh within 5 minutes 24/7.
+fn spawn_live_obs_refresher(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let core_stations = [
+            "KSRC", "KLIT", "KORK", "KFYV", "KJBR", "KCXW", "KCCA", "KHOT", "KFSM", "KTXK",
+            "KELD", "KHRO",
+        ];
+        loop {
+            match services::nws::fetch_domain_station_mesh(&state.http).await {
+                Ok(mesh) => {
+                    let count = mesh.len();
+                    state.cache.set("domain_obs_mesh:v1", &mesh, 600);
+                    info!(
+                        "Live 5-min ASOS/AWOS observation mesh refreshed: {} fresh AR + border stations.",
+                        count
+                    );
+                }
+                Err(e) => {
+                    warn!("Live 5-min ASOS/AWOS mesh refresh failed: {}", e);
+                }
+            }
+
+            // Gently pre-warm core hub stations directly from api.weather.gov (5-min cache)
+            for st in core_stations {
+                if let Ok(obs) =
+                    services::nws::fetch_latest_obs(&state.http, &state.cfg.nws_user_agent, st)
+                        .await
+                {
+                    let key = format!("nws_obs:v1:{}", st);
+                    state.cache.set(&key, &obs, 300);
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+
+            tokio::time::sleep(Duration::from_secs(300)).await; // 5-minute continuous live cadence
+        }
+    });
 }
 
 /// Autonomous 24/7 background scheduler:
@@ -610,15 +656,22 @@ async fn home_handler(
     }
 }
 
-/// Overlays a live ASOS/AWOS station observation onto a cached HomeResponse (zero Open-Meteo/AI quota)
-/// so current temp, feels-like, dewpoint, wind, and today's high/low stay fresh within ~5 minutes
-/// even while the 7-day forecast and AI briefing remain cached.
-fn apply_live_obs_overlay(resp: &mut HomeResponse, obs: &services::nws::NwsObs) {
+/// Overlays a live ASOS/AWOS (or rural spatially interpolated) observation onto a HomeResponse
+/// (zero Open-Meteo/AI quota) so current temp, feels-like, dewpoint, wind, station label, and
+/// today's high/low stay fresh within ~5 minutes even while the 7-day forecast remains cached.
+fn apply_live_obs_overlay(
+    resp: &mut HomeResponse,
+    obs: &services::nws::NwsObs,
+    station_label: Option<&str>,
+) {
     let Some(live_temp_f) = obs.temp_f else {
         return;
     };
 
-    // Never overwrite a newer observation with an older cached observation.
+    // Never overwrite a newer observation with an older cached observation unless switching to a rural blend.
+    let label_changed = station_label
+        .map(|lbl| !lbl.eq_ignore_ascii_case(&resp.current.observation_station))
+        .unwrap_or(false);
     let existing_ts = resp
         .current
         .observed_at
@@ -630,9 +683,11 @@ fn apply_live_obs_overlay(resp: &mut HomeResponse, obs: &services::nws::NwsObs) 
         .as_deref()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| dt.timestamp());
-    if let (Some(old_t), Some(new_t)) = (existing_ts, incoming_ts) {
-        if new_t < old_t {
-            return;
+    if !label_changed {
+        if let (Some(old_t), Some(new_t)) = (existing_ts, incoming_ts) {
+            if new_t < old_t {
+                return;
+            }
         }
     }
 
@@ -654,6 +709,9 @@ fn apply_live_obs_overlay(resp: &mut HomeResponse, obs: &services::nws::NwsObs) 
     }
     if let Some(ref desc) = obs.description {
         resp.current.condition = desc.clone();
+    }
+    if let Some(lbl) = station_label {
+        resp.current.observation_station = lbl.to_string();
     }
     if obs.observed_at.is_some() {
         resp.current.observed_at = obs.observed_at.clone();
@@ -677,13 +735,67 @@ fn apply_live_obs_overlay(resp: &mut HomeResponse, obs: &services::nws::NwsObs) 
     }
 }
 
+/// Resolves the best live current observation for any city or rural point in Arkansas + 50-mile buffer:
+/// - Uses the 5-minute 110+ station statewide mesh + live api.weather.gov verification.
+/// - Within 15 mi of an active ASOS/AWOS station -> direct ground-truth station reading.
+/// - Beyond 15 mi -> 3-station inverse-distance-squared (1/d²) blend + local high-res model terrain adjustment.
+async fn resolve_live_obs_for_location(
+    state: &Arc<AppState>,
+    loc: &LocationSpec,
+    model_local_temp_f: Option<f64>,
+) -> Option<(services::nws::NwsObs, String)> {
+    let mesh = state
+        .cache
+        .get_fresh::<Vec<services::nws::DomainStationObs>>("domain_obs_mesh:v1")
+        .or_else(|| {
+            state
+                .cache
+                .get_stale::<Vec<services::nws::DomainStationObs>>("domain_obs_mesh:v1")
+        });
+
+    if let Some(ref stations) = mesh {
+        if !stations.is_empty() {
+            // Find the geographically closest active station in the statewide mesh to verify via api.weather.gov
+            let closest_id = stations
+                .iter()
+                .min_by(|a, b| {
+                    let da = services::nws::haversine_miles(loc.lat, loc.lon, a.lat, a.lon);
+                    let db = services::nws::haversine_miles(loc.lat, loc.lon, b.lat, b.lon);
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|s| s.station_id.clone())
+                .unwrap_or_else(|| loc.asos_station.clone());
+
+            let primary_obs = get_cached_obs(state, &closest_id).await;
+            if let Some(res) = services::nws::synthesize_spatial_obs(
+                loc.lat,
+                loc.lon,
+                stations,
+                Some(&closest_id),
+                primary_obs.as_ref(),
+                model_local_temp_f,
+            ) {
+                return Some(res);
+            }
+        }
+    }
+
+    get_cached_obs(state, &loc.asos_station)
+        .await
+        .map(|o| (o, loc.asos_station.clone()))
+}
+
 async fn refresh_live_current_conditions(state: &Arc<AppState>, resp: &mut HomeResponse) {
-    let (live_obs, live_alerts) = tokio::join!(
-        get_cached_obs(state, &resp.location.asos_station),
+    let local_model_temp = resp
+        .hourly
+        .first()
+        .map(|h| (h.temp_min_f + h.temp_max_f) as f64 / 2.0);
+    let (live_pair, live_alerts) = tokio::join!(
+        resolve_live_obs_for_location(state, &resp.location, local_model_temp),
         get_cached_domain_alerts(state, &resp.location),
     );
-    if let Some(obs) = live_obs {
-        apply_live_obs_overlay(resp, &obs);
+    if let Some((obs, station_label)) = live_pair {
+        apply_live_obs_overlay(resp, &obs, Some(&station_label));
     }
     resp.alerts = live_alerts;
 }
@@ -891,12 +1003,14 @@ async fn build_home_forecast(
     loc: LocationSpec,
     simulate_ai_down: bool,
 ) -> anyhow::Result<HomeResponse> {
-    let (alerts, obs, afd, spc) = tokio::join!(
+    let (alerts, obs_pair, afd, spc) = tokio::join!(
         get_cached_domain_alerts(state, &loc),
-        get_cached_obs(state, &loc.asos_station),
+        resolve_live_obs_for_location(state, &loc, None),
         get_cached_afd(state, &loc.wfo),
         get_cached_spc_day1(state),
     );
+    let obs = obs_pair.as_ref().map(|(o, _)| o.clone());
+    let obs_station_label = obs_pair.as_ref().map(|(_, s)| s.clone());
 
     let mut effective_cfg = state.cfg.clone();
     if simulate_ai_down {
@@ -1029,6 +1143,9 @@ async fn build_home_forecast(
                     models_used.push(format!("Local AI ({})", ai_model_used));
 
                     let mut current = ens.current;
+                    if let Some(ref lbl) = obs_station_label {
+                        current.observation_station = lbl.clone();
+                    }
                     if current.temp_f >= 75.0 || today.high_max_f >= 78 {
                         if let Some((hr_lv, hr_lbl, wbgt)) = services::nws::fetch_nws_heat_wbgt(
                             &state.http,
@@ -1044,7 +1161,7 @@ async fn build_home_forecast(
                         }
                     }
 
-                    return Ok(HomeResponse {
+                    let mut home_resp = HomeResponse {
                         location: loc,
                         meta: FailoverMeta {
                             source_mode: "heeler_ai".into(),
@@ -1063,7 +1180,19 @@ async fn build_home_forecast(
                         ai_briefing,
                         model_weights: ens.model_weights,
                         on_this_day,
-                    });
+                    };
+                    // Apply distance-aware rural IDW + local gridded model terrain blend when > 15 mi from nearest station
+                    let local_model_temp = home_resp
+                        .hourly
+                        .first()
+                        .map(|h| (h.temp_min_f + h.temp_max_f) as f64 / 2.0);
+                    if let Some((refined_obs, refined_lbl)) =
+                        resolve_live_obs_for_location(state, &home_resp.location, local_model_temp)
+                            .await
+                    {
+                        apply_live_obs_overlay(&mut home_resp, &refined_obs, Some(&refined_lbl));
+                    }
+                    return Ok(home_resp);
                 }
                 Err(ai_err) => {
                     warn!(
@@ -2367,7 +2496,7 @@ mod tests {
             description: Some("Clear".into()),
             observed_at: Some("2026-12-15T04:15:00Z".into()),
         };
-        apply_live_obs_overlay(&mut home, &newer);
+        apply_live_obs_overlay(&mut home, &newer, None);
         assert_eq!(home.current.temp_f, 32.0);
         assert!(home.current.feels_like_f < 26.0);
         assert_eq!(home.current.wind_dir, "NW");
@@ -2383,8 +2512,42 @@ mod tests {
             description: Some("Clear".into()),
             observed_at: Some("2026-12-15T03:00:00Z".into()),
         };
-        apply_live_obs_overlay(&mut home, &older);
+        apply_live_obs_overlay(&mut home, &older, None);
         assert_eq!(home.current.temp_f, 32.0);
+    }
+
+    #[test]
+    fn rural_spatial_interpolation_and_stale_station_qc_work() {
+        let now_ts = chrono::DateTime::parse_from_rfc3339("2026-12-15T04:30:00Z")
+            .unwrap()
+            .timestamp();
+        let sample_mesh = json!({
+            "data": [
+                { "station": "42A", "lat": 36.071, "lon": -91.829, "tmpf": 41.0, "utc_valid": "2026-12-09T14:40:00Z" },
+                { "station": "CCA", "lat": 35.598, "lon": -92.452, "tmpf": 28.4, "dwpf": 26.0, "relh": 90.0, "sknt": 0.0, "drct": 0.0, "skyc1": "CLR", "utc_valid": "2026-12-15T04:15:00Z" },
+                { "station": "SRC", "lat": 35.210, "lon": -91.740, "tmpf": 34.0, "dwpf": 31.0, "relh": 88.0, "sknt": 0.0, "drct": 0.0, "skyc1": "CLR", "utc_valid": "2026-12-15T04:10:00Z" },
+                { "station": "BVX", "lat": 35.726, "lon": -91.647, "tmpf": 32.0, "dwpf": 30.0, "relh": 92.0, "sknt": 3.0, "drct": 350.0, "skyc1": "CLR", "utc_valid": "2026-12-15T04:05:00Z" }
+            ]
+        });
+        let mesh = services::nws::parse_iem_network_mesh(&sample_mesh, now_ts, 5400);
+        // Dead 5-day-old station K42A must be rejected, leaving 3 fresh stations
+        assert_eq!(mesh.len(), 3);
+        assert!(mesh.iter().all(|s| s.station_id != "K42A"));
+
+        // 1. Beebe (12.5 mi from KSRC, <= 15 mi): direct KSRC ground truth without dilution
+        let (beebe_obs, beebe_lbl) =
+            services::nws::synthesize_spatial_obs(35.086, -91.904, &mesh, None, None, Some(36.0))
+                .expect("beebe obs");
+        assert_eq!(beebe_lbl, "KSRC");
+        assert_eq!(beebe_obs.temp_f, Some(34.0));
+
+        // 2. Heber Springs (~25 mi from KCCA, KSRC, KBVX): rural IDW blend + terrain model adjustment
+        let (hs_obs, hs_lbl) =
+            services::nws::synthesize_spatial_obs(35.4915, -92.0327, &mesh, None, None, Some(30.5))
+                .expect("heber springs rural obs");
+        assert!(hs_lbl.contains("KCCA") && hs_lbl.contains("KSRC") && hs_lbl.contains("KBVX"));
+        let t = hs_obs.temp_f.unwrap();
+        assert!(t > 30.0 && t < 33.0, "expected blended rural temp ~31.3F, got {}", t);
     }
 
     #[test]
