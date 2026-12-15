@@ -1088,6 +1088,58 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             ))}
           </div>
         </div>
+
+        {/* Official Multi-Hazard Indexes Reference */}
+        <div className="pt-2 border-t border-[#ece6da] dark:border-[#2b2e35]">
+          <h4 className="text-sm font-bold text-[#1f1d1a] dark:text-[#f5f2eb] mb-2.5">
+            All Official Federal &amp; State Indexes Used Across Heeler Weather Network
+          </h4>
+          <div className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3'} gap-2.5 text-[11px]`}>
+            {[
+              {
+                name: 'NWS Impact-Based Warnings',
+                scale: 'Base · Considerable · Destructive · Emergency',
+                desc: 'Highlights Catastrophic Tornado/Flash Flood Emergencies, 80+ mph / 2.75"+ Destructive storms, and PDS Watches.',
+              },
+              {
+                name: 'NOAA WPC Flash Flood (ERO)',
+                scale: 'Level 1/4 MRGL → 4/4 HIGH',
+                desc: 'Day 1–3 probability of rainfall exceeding flash flood guidance (5%, 15%, 40%, 70%+).',
+              },
+              {
+                name: 'NOAA WPC Winter Impact (WSSI)',
+                scale: 'Level 0/4 Limited → 4/4 Extreme',
+                desc: 'Combines snow load, ice weight, and blowing snow into expected road and power disruptions.',
+              },
+              {
+                name: 'NWS/CDC HeatRisk & WBGT',
+                scale: 'HeatRisk 0–4 · Direct-Sun WBGT (°F)',
+                desc: 'Tracks heat-health stress including lack of overnight cooling and direct sunlight exposure.',
+              },
+              {
+                name: 'U.S. EPA Air Quality & UV',
+                scale: 'AQI 0–500 (6 bands) · UV 0–11+ (5 bands)',
+                desc: 'Official Arkansas DEQ / EPA AirNow ground monitors plus EPA UV categories (Low through Extreme).',
+              },
+              {
+                name: 'USDM Drought & Fire Scales',
+                scale: 'D0–D4 Drought · AR Forestry + SPC Fire Wx',
+                desc: 'Weekly U.S. Drought Monitor, Arkansas 75-county burn bans, and SPC Elevated/Critical/Extreme fire spread.',
+              },
+            ].map((idx) => (
+              <div
+                key={idx.name}
+                className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-3 space-y-1"
+              >
+                <div className="font-bold text-xs text-[#1f1d1a] dark:text-[#f5f2eb]">{idx.name}</div>
+                <div className="font-mono text-[10.5px] font-semibold text-[#2c6e91] dark:text-[#82b8d9]">
+                  {idx.scale}
+                </div>
+                <p className="text-[#5e584e] dark:text-[#b4afa5] leading-snug">{idx.desc}</p>
+              </div>
+            ))}
+          </div>
+        </div>
       </section>
 
       {/* Section 3: Reading Live Weather Radar */}
