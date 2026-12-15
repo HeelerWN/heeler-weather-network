@@ -1998,7 +1998,7 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             "NOAA NEXRAD Level II Super-Resolution Radar (AWS Open Data — KLZK, KSRX, KNQA, KSHV, KSGF, KPAH, KDGX with live 4/3-Earth beam height HUD)".into(),
             "NOAA National Water Prediction Service (NWPS — Live Arkansas & border river flood stage gauges)".into(),
             "U.S. EPA AirNow / Arkansas DEQ (Primary official ground-monitor US AQI, Open-Meteo CAMS backup) & U.S. EPA Envirofacts Hourly UV Index".into(),
-            "Iowa Environmental Mesonet (IEM) AR_ASOS Official Daily Verification Archive (10 Arkansas ASOS Hubs — Rolling 30-Day Adaptive Calibration) & Backup Storm-Based Warnings mirror".into(),
+            "Iowa Environmental Mesonet (IEM) — 5-Minute Live 110+ Station Arkansas & Border ASOS/AWOS Mesh (Rural Spatial Blending & FAA Calm-Sensor QC), Rolling 30-Day AR_ASOS Verification Archive & Backup Storm-Based Warnings Mirror".into(),
             "U.S. Drought Monitor (NDMC / drought.gov) & Arkansas Department of Agriculture — Forestry Division (Wildfire Danger & County Burn Bans)".into(),
             "OpenStreetMap (ODbL 1.0) Basemaps, U.S. Census TIGER/Line Boundaries & 100% FOSS RFC 8291/8292 Web Push Alerts (zero ad/tracking SDKs)".into(),
             "Local FOSS LLM Inference (Ollama MIT on Fedora 45: gemma4:26b primary with qwen3.5:4b & qwen3.6:35b automatic failover) — 100% Autonomous 24/7 Scheduler".into(),
