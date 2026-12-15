@@ -743,6 +743,7 @@ async fn resolve_live_obs_for_location(
     state: &Arc<AppState>,
     loc: &LocationSpec,
     model_local_temp_f: Option<f64>,
+    model_local_wind_mph: Option<f64>,
 ) -> Option<(services::nws::NwsObs, String)> {
     let mesh = state
         .cache
@@ -774,6 +775,7 @@ async fn resolve_live_obs_for_location(
                 Some(&closest_id),
                 primary_obs.as_ref(),
                 model_local_temp_f,
+                model_local_wind_mph,
             ) {
                 return Some(res);
             }
@@ -790,8 +792,9 @@ async fn refresh_live_current_conditions(state: &Arc<AppState>, resp: &mut HomeR
         .hourly
         .first()
         .map(|h| (h.temp_min_f + h.temp_max_f) as f64 / 2.0);
+    let local_model_wind = resp.hourly.first().map(|h| h.wind_mph as f64);
     let (live_pair, live_alerts) = tokio::join!(
-        resolve_live_obs_for_location(state, &resp.location, local_model_temp),
+        resolve_live_obs_for_location(state, &resp.location, local_model_temp, local_model_wind),
         get_cached_domain_alerts(state, &resp.location),
     );
     if let Some((obs, station_label)) = live_pair {
@@ -1005,7 +1008,7 @@ async fn build_home_forecast(
 ) -> anyhow::Result<HomeResponse> {
     let (alerts, obs_pair, afd, spc) = tokio::join!(
         get_cached_domain_alerts(state, &loc),
-        resolve_live_obs_for_location(state, &loc, None),
+        resolve_live_obs_for_location(state, &loc, None, None),
         get_cached_afd(state, &loc.wfo),
         get_cached_spc_day1(state),
     );
@@ -1181,14 +1184,19 @@ async fn build_home_forecast(
                         model_weights: ens.model_weights,
                         on_this_day,
                     };
-                    // Apply distance-aware rural IDW + local gridded model terrain blend when > 15 mi from nearest station
+                    // Apply distance-aware rural IDW + local gridded model terrain & calm-stall wind recovery
                     let local_model_temp = home_resp
                         .hourly
                         .first()
                         .map(|h| (h.temp_min_f + h.temp_max_f) as f64 / 2.0);
-                    if let Some((refined_obs, refined_lbl)) =
-                        resolve_live_obs_for_location(state, &home_resp.location, local_model_temp)
-                            .await
+                    let local_model_wind = home_resp.hourly.first().map(|h| h.wind_mph as f64);
+                    if let Some((refined_obs, refined_lbl)) = resolve_live_obs_for_location(
+                        state,
+                        &home_resp.location,
+                        local_model_temp,
+                        local_model_wind,
+                    )
+                    .await
                     {
                         apply_live_obs_overlay(&mut home_resp, &refined_obs, Some(&refined_lbl));
                     }
@@ -2534,17 +2542,58 @@ mod tests {
         assert_eq!(mesh.len(), 3);
         assert!(mesh.iter().all(|s| s.station_id != "K42A"));
 
-        // 1. Beebe (12.5 mi from KSRC, <= 15 mi): direct KSRC ground truth without dilution
-        let (beebe_obs, beebe_lbl) =
-            services::nws::synthesize_spatial_obs(35.086, -91.904, &mesh, None, None, Some(36.0))
-                .expect("beebe obs");
+        // 1. Beebe (12.5 mi from KSRC, <= 15 mi): direct KSRC temp (34.0°F), and since peers are calm (<3 mph),
+        // wind stays 0.0 mph (never fabricates wind on a truly calm night)
+        let (beebe_obs, beebe_lbl) = services::nws::synthesize_spatial_obs(
+            35.086,
+            -91.904,
+            &mesh,
+            None,
+            None,
+            Some(36.0),
+            Some(6.0),
+        )
+        .expect("beebe obs");
         assert_eq!(beebe_lbl, "KSRC");
         assert_eq!(beebe_obs.temp_f, Some(34.0));
+        assert_eq!(beebe_obs.wind_mph, Some(0.0));
+
+        // 1b. FAA 3-knot calm-sensor stall recovery: KSRC stalled at 0.0 mph while BOTH surrounding stations
+        // (KLRF 4.6 mph, K4M3 10.4 mph) AND local HRRR/NBM model (6.0 mph) confirm wind -> recovers ~5.1 mph (~28.7°F chill)
+        let windy_peers_mesh = json!({
+            "data": [
+                { "station": "SRC", "lat": 35.210, "lon": -91.740, "tmpf": 33.8, "dwpf": 30.6, "relh": 88.0, "sknt": 0.0, "drct": 0.0, "skyc1": "CLR", "utc_valid": "2026-12-15T04:10:00Z" },
+                { "station": "LRF", "lat": 34.917, "lon": -92.147, "tmpf": 35.8, "dwpf": 30.0, "relh": 80.0, "sknt": 4.0, "drct": 350.0, "skyc1": "CLR", "utc_valid": "2026-12-15T04:10:00Z" },
+                { "station": "4M3", "lat": 34.808, "lon": -91.712, "tmpf": 35.6, "dwpf": 30.0, "relh": 80.0, "sknt": 9.0, "drct": 340.0, "skyc1": "CLR", "utc_valid": "2026-12-15T04:15:00Z" }
+            ]
+        });
+        let wmesh = services::nws::parse_iem_network_mesh(&windy_peers_mesh, now_ts, 5400);
+        let (beebe_windy, _) = services::nws::synthesize_spatial_obs(
+            35.086,
+            -91.904,
+            &wmesh,
+            None,
+            None,
+            Some(34.0),
+            Some(6.0),
+        )
+        .expect("beebe calm-stall recovery");
+        let rec_w = beebe_windy.wind_mph.unwrap();
+        assert!((4.5..=5.8).contains(&rec_w), "expected recovered wind ~5.1 mph, got {}", rec_w);
+        let rec_chill = services::ensemble::compute_feels_like_f(33.8, 88.0, rec_w);
+        assert!((28.0..=29.5).contains(&rec_chill), "expected wind chill ~28.7F, got {}", rec_chill);
 
         // 2. Heber Springs (~25 mi from KCCA, KSRC, KBVX): rural IDW blend + terrain model adjustment
-        let (hs_obs, hs_lbl) =
-            services::nws::synthesize_spatial_obs(35.4915, -92.0327, &mesh, None, None, Some(30.5))
-                .expect("heber springs rural obs");
+        let (hs_obs, hs_lbl) = services::nws::synthesize_spatial_obs(
+            35.4915,
+            -92.0327,
+            &mesh,
+            None,
+            None,
+            Some(30.5),
+            Some(5.0),
+        )
+        .expect("heber springs rural obs");
         assert!(hs_lbl.contains("KCCA") && hs_lbl.contains("KSRC") && hs_lbl.contains("KBVX"));
         let t = hs_obs.temp_f.unwrap();
         assert!(t > 30.0 && t < 33.0, "expected blended rural temp ~31.3F, got {}", t);

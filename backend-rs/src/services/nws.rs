@@ -878,6 +878,10 @@ pub async fn fetch_domain_station_mesh(client: &Client) -> Result<Vec<DomainStat
 /// - Beyond 15 miles (rural areas without a nearby station): computes an Inverse-Distance-Squared (1/d²) blend of up to
 ///   the 3 closest fresh surrounding stations, smoothly blended with the local high-resolution gridded model temperature
 ///   (up to 45% weight at 50+ miles) to capture elevation and local terrain (e.g., Ozark/Ouachita highlands).
+/// - FAA 3-knot calm-sensor stall recovery: FAA METARs report any wind < 3 knots (< 3.5 mph) as 0.0 mph calm.
+///   When a station reports < 2.5 mph while BOTH surrounding live stations (within 55 mi) AND the local high-res
+///   HRRR/NBM model independently confirm >= 3.0 mph wind, estimates conservative local wind (`min(peer, model) * 0.85`)
+///   so Wind Chill / Feels Like stays realistic instead of falsely jumping to air temperature.
 pub fn synthesize_spatial_obs(
     lat: f64,
     lon: f64,
@@ -885,6 +889,7 @@ pub fn synthesize_spatial_obs(
     primary_station_id: Option<&str>,
     primary_nws_obs: Option<&NwsObs>,
     model_local_temp_f: Option<f64>,
+    model_local_wind_mph: Option<f64>,
 ) -> Option<(NwsObs, String)> {
     let mut ranked: Vec<(f64, DomainStationObs)> = mesh
         .iter()
@@ -910,9 +915,52 @@ pub fn synthesize_spatial_obs(
 
     let (d_min, nearest) = ranked.first()?;
 
+    // Helper: recover realistic local wind when an individual FAA AWOS/ASOS hits its 3-knot calm cutoff
+    // while BOTH surrounding live stations AND the local 2.5km/3km gridded model independently confirm wind.
+    let recover_calm_stall_wind = |obs: &mut NwsObs, exclude_station: Option<&str>| {
+        let cur_w = obs.wind_mph.unwrap_or(0.0);
+        if cur_w >= 2.5 {
+            return;
+        }
+        let Some(m_wind) = model_local_wind_mph.filter(|w| *w >= 3.0) else {
+            return;
+        };
+        let mut w_sum = 0.0;
+        let mut wind_sum = 0.0;
+        let mut best_dir: Option<String> = None;
+        for (dist, st) in ranked.iter().filter(|(d, _)| *d <= 55.0) {
+            if let Some(ex) = exclude_station {
+                if st.station_id.eq_ignore_ascii_case(ex) {
+                    continue;
+                }
+            }
+            if let Some(sw) = st.obs.wind_mph {
+                let wt = 1.0 / dist.max(5.0).powi(2);
+                wind_sum += sw * wt;
+                w_sum += wt;
+                if best_dir.is_none() && sw >= 3.0 {
+                    best_dir = st.obs.wind_dir.clone();
+                }
+            }
+        }
+        if w_sum <= 0.0 {
+            return;
+        }
+        let peer_wind = wind_sum / w_sum;
+        if peer_wind >= 3.0 {
+            let recovered = (peer_wind.min(m_wind) * 0.85).max(3.0);
+            obs.wind_mph = Some((recovered * 10.0).round() / 10.0);
+            if obs.wind_dir.is_none() {
+                obs.wind_dir = best_dir;
+            }
+        }
+    };
+
     // Case 1: Within 15 miles of a live ASOS/AWOS station -> direct ground-truth observation
     if *d_min <= 15.0 {
-        return Some((nearest.obs.clone(), nearest.station_id.clone()));
+        let mut out_obs = nearest.obs.clone();
+        recover_calm_stall_wind(&mut out_obs, Some(&nearest.station_id));
+        return Some((out_obs, nearest.station_id.clone()));
     }
 
     // Case 2: Rural / non-station area (> 15 mi from nearest airport) -> IDW (1/d²) across up to 3 surrounding stations
@@ -962,7 +1010,9 @@ pub fn synthesize_spatial_obs(
     }
 
     if w_temp <= 0.0 {
-        return Some((nearest.obs.clone(), nearest.station_id.clone()));
+        let mut out_obs = nearest.obs.clone();
+        recover_calm_stall_wind(&mut out_obs, Some(&nearest.station_id));
+        return Some((out_obs, nearest.station_id.clone()));
     }
 
     let idw_temp = t_sum / w_temp;
@@ -1002,18 +1052,17 @@ pub fn synthesize_spatial_obs(
         format!("{}+Model", nearest.station_id)
     };
 
-    Some((
-        NwsObs {
-            temp_f: Some(final_temp),
-            dewpoint_f: final_dew,
-            humidity_pct: final_rh,
-            wind_mph: final_wind,
-            wind_dir: nearest.obs.wind_dir.clone(),
-            description: nearest.obs.description.clone(),
-            observed_at: newest_iso.or_else(|| nearest.obs.observed_at.clone()),
-        },
-        label,
-    ))
+    let mut out_obs = NwsObs {
+        temp_f: Some(final_temp),
+        dewpoint_f: final_dew,
+        humidity_pct: final_rh,
+        wind_mph: final_wind,
+        wind_dir: nearest.obs.wind_dir.clone(),
+        description: nearest.obs.description.clone(),
+        observed_at: newest_iso.or_else(|| nearest.obs.observed_at.clone()),
+    };
+    recover_calm_stall_wind(&mut out_obs, None);
+    Some((out_obs, label))
 }
 
 pub async fn fetch_latest_afd(client: &Client, user_agent: &str, wfo: &str) -> Result<String> {
