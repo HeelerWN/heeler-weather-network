@@ -32,14 +32,42 @@ import {
 } from './desktop';
 import { HomePage } from './pages/HomePage';
 
-// Lazy-load secondary tabs so initial Home load downloads & parses minimal JavaScript
-const PrecipPage = lazy(() => import('./pages/PrecipPage').then((m) => ({ default: m.PrecipPage })));
-const SeverePage = lazy(() => import('./pages/SeverePage').then((m) => ({ default: m.SeverePage })));
-const DroughtPage = lazy(() => import('./pages/DroughtPage').then((m) => ({ default: m.DroughtPage })));
-const WildfirePage = lazy(() => import('./pages/WildfirePage').then((m) => ({ default: m.WildfirePage })));
-const AboutPage = lazy(() => import('./pages/AboutPage').then((m) => ({ default: m.AboutPage })));
-const LearnPage = lazy(() => import('./pages/LearnPage').then((m) => ({ default: m.LearnPage })));
-const FeedbackPage = lazy(() => import('./pages/FeedbackPage').then((m) => ({ default: m.FeedbackPage })));
+// Lazy-load secondary tabs with automatic one-shot recovery if a fresh deploy rotated JS chunk hashes
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  loader: () => Promise<{ default: T }>
+) {
+  return lazy(async () => {
+    try {
+      const mod = await loader();
+      try {
+        sessionStorage.removeItem('heeler_chunk_reloaded');
+      } catch {
+        // ignore storage errors
+      }
+      return mod;
+    } catch (err) {
+      try {
+        const already = sessionStorage.getItem('heeler_chunk_reloaded');
+        if (!already) {
+          sessionStorage.setItem('heeler_chunk_reloaded', '1');
+          window.location.reload();
+          return new Promise<{ default: T }>(() => {});
+        }
+      } catch {
+        // ignore storage errors
+      }
+      throw err;
+    }
+  });
+}
+
+const PrecipPage = lazyWithRetry(() => import('./pages/PrecipPage').then((m) => ({ default: m.PrecipPage })));
+const SeverePage = lazyWithRetry(() => import('./pages/SeverePage').then((m) => ({ default: m.SeverePage })));
+const DroughtPage = lazyWithRetry(() => import('./pages/DroughtPage').then((m) => ({ default: m.DroughtPage })));
+const WildfirePage = lazyWithRetry(() => import('./pages/WildfirePage').then((m) => ({ default: m.WildfirePage })));
+const AboutPage = lazyWithRetry(() => import('./pages/AboutPage').then((m) => ({ default: m.AboutPage })));
+const LearnPage = lazyWithRetry(() => import('./pages/LearnPage').then((m) => ({ default: m.LearnPage })));
+const FeedbackPage = lazyWithRetry(() => import('./pages/FeedbackPage').then((m) => ({ default: m.FeedbackPage })));
 import type {
   AboutResponse,
   AirQualityResponse,

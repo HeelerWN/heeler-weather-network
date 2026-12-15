@@ -18,9 +18,9 @@ createRoot(document.getElementById('root')!).render(
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker
-      .register('/sw.js?v=2', { updateViaCache: 'none' })
+      .register('/sw.js?v=3', { updateViaCache: 'none' })
       .then((reg) => {
-        // Trigger background update check so existing installs pick up Web Push immediately
+        // Trigger background update check so existing installs purge old caches & pick up Web Push cleanly
         reg.update().catch(() => {});
       })
       .catch(() => {});

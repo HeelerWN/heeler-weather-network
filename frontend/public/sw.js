@@ -1,37 +1,22 @@
-// Heeler Weather Network — Lightweight PWA Service Worker (Network-First + Web Push Severe Alerts)
-const CACHE_NAME = 'heeler-shell-v2';
+// Heeler Weather Network — Lightweight PWA Service Worker (Web Push Severe Alerts; zero stale JS/HTML caching)
+const CACHE_NAME = 'heeler-shell-v3';
 
 self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
+  // Purge any legacy shell caches (v1/v2) so stale index.html or JS chunks can never break tab switching
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
 
-self.addEventListener('fetch', (event) => {
-  const url = new URL(event.request.url);
-  // Always go straight to network for live weather APIs & external map/radar tiles
-  if (event.request.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/api/')) {
-    return;
-  }
-  event.respondWith(
-    fetch(event.request)
-      .then((resp) => {
-        if (resp.ok && (url.pathname === '/' || url.pathname.startsWith('/assets/') || url.pathname.endsWith('.png'))) {
-          const clone = resp.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(event.request, clone)).catch(() => {});
-        }
-        return resp;
-      })
-      .catch(() => caches.match(event.request).then((hit) => hit || caches.match('/')))
-  );
-});
+// Let the browser & Cloudflare's global edge handle all HTML/JS/CSS/API caching natively
+// so newly deployed builds never collide with stale Service Worker caches.
 
 // RFC 8291 Web Push lock-screen severe weather alert handler (Android Chrome, iOS 16.4+ Home Screen PWA, Desktop)
 self.addEventListener('push', (event) => {
