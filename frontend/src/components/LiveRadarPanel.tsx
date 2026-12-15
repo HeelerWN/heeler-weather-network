@@ -1067,7 +1067,17 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
   const syncSeqRef = useRef<number>(0);
 
   useEffect(() => {
-    api.radarMeta().then(setMeta).catch(console.error);
+    api
+      .radarMeta()
+      .then((m) => {
+        setMeta(m);
+        // During Cloudflare Edge failover (home PC offline), seamlessly switch to live Regional NEXRAD Mosaic
+        if (m.sites?.length === 1 && m.sites[0].id === 'MOSAIC') {
+          setPaneACfg((prev) => (prev.site === 'MOSAIC' ? prev : { ...prev, site: 'MOSAIC' }));
+          setPaneBCfg((prev) => (prev.site === 'MOSAIC' ? prev : { ...prev, site: 'MOSAIC' }));
+        }
+      })
+      .catch(console.error);
   }, [refreshNonce]);
 
   const paneAData = useRadarPaneData(true, paneACfg, frameCount, refreshNonce, meta, sweepCacheRef);

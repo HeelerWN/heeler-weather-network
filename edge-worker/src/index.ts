@@ -124,6 +124,18 @@ export default {
     if (url.pathname === "/api/alerts") {
       return buildEdgeAlertsFailover(env);
     }
+    if (url.pathname === "/api/locations") {
+      return buildEdgeLocationsFailover();
+    }
+    if (url.pathname === "/api/radar/meta") {
+      return buildEdgeRadarMetaFailover();
+    }
+    if (url.pathname === "/api/domain-geojson") {
+      return buildEdgeDomainGeoFailover();
+    }
+    if (url.pathname === "/api/about") {
+      return buildEdgeAboutFailover();
+    }
     if (url.pathname === "/api/health") {
       return jsonResp({
         status: "degraded_failover",
@@ -155,13 +167,25 @@ function mapAlerts(features: any[]): any[] {
     const ev = String(p.event || "Weather Alert");
     const evLc = ev.toLowerCase();
     const params = p.parameters || {};
+    const damageThreatRaw =
+      params.tornadoDamageThreat?.[0] ||
+      params.thunderstormDamageThreat?.[0] ||
+      params.flashFloodDamageThreat?.[0] ||
+      null;
+    const damageThreat = damageThreatRaw ? String(damageThreatRaw).toUpperCase() : null;
+    const combinedLc = `${evLc} ${String(p.headline || "").toLowerCase()} ${String(p.description || "").toLowerCase()}`;
+    const isPds = combinedLc.includes("particularly dangerous situation");
+    const isEmergency =
+      combinedLc.includes("tornado emergency") ||
+      combinedLc.includes("flash flood emergency") ||
+      damageThreat === "CATASTROPHIC";
     return {
       id: p.id || "",
       event: ev,
       severity: p.severity || "Unknown",
       urgency: p.urgency || "Unknown",
       certainty: p.certainty || "Unknown",
-      category: evLc.includes("warning")
+      category: evLc.includes("warning") || evLc.includes("emergency")
         ? "warning"
         : evLc.includes("watch")
         ? "watch"
@@ -181,6 +205,9 @@ function mapAlerts(features: any[]): any[] {
       max_wind_gust: params.maxWindGust?.[0] || null,
       max_hail_size: params.maxHailSize?.[0] ? `${params.maxHailSize[0]}"` : null,
       storm_motion: null,
+      damage_threat: damageThreat,
+      is_pds: isPds,
+      is_emergency: isEmergency,
     };
   });
 }
@@ -339,7 +366,27 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
 
   const nowTemp = Number(firstHr.temperature ?? today.high_max_f);
   const nowWind = parseInt(String(firstHr.windSpeed || "5"), 10) || 5;
-  const nowRh = Number(firstHr.relativeHumidity?.value ?? 60);
+  const nowRh = Math.max(1, Math.min(100, Number(firstHr.relativeHumidity?.value ?? 60)));
+  // Official NOAA Wind Chill / Heat Index & Magnus Dewpoint
+  const nowFeels = (() => {
+    if (nowTemp <= 50 && nowWind >= 3) {
+      const v16 = Math.pow(nowWind, 0.16);
+      return Math.round((35.74 + 0.6215 * nowTemp - 35.75 * v16 + 0.4275 * nowTemp * v16) * 10) / 10;
+    }
+    if (nowTemp >= 80 && nowRh >= 40) {
+      const t = nowTemp;
+      const r = nowRh;
+      const hi = -42.379 + 2.04901523 * t + 10.14333127 * r - 0.22475541 * t * r - 0.00683783 * t * t - 0.05481717 * r * r + 0.00122874 * t * t * r + 0.00085282 * t * r * r - 0.00000199 * t * t * r * r;
+      return Math.round(hi * 10) / 10;
+    }
+    return nowTemp;
+  })();
+  const nowDew = (() => {
+    const tc = ((nowTemp - 32) * 5) / 9;
+    const gamma = Math.log(nowRh / 100) + (17.625 * tc) / (243.04 + tc);
+    const dc = (243.04 * gamma) / (17.625 - gamma);
+    return Math.min(nowTemp, Math.round(((dc * 9) / 5 + 32) * 10) / 10);
+  })();
 
   return jsonResp({
     location: {
@@ -365,9 +412,9 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
     alerts: mapAlerts(alertsData.features || []),
     current: {
       temp_f: nowTemp,
-      feels_like_f: nowTemp,
+      feels_like_f: nowFeels,
       humidity_pct: nowRh,
-      dewpoint_f: Math.round(nowTemp - (100 - nowRh) / 5),
+      dewpoint_f: nowDew,
       wind_mph: nowWind,
       wind_dir: String(firstHr.windDirection || "S"),
       condition: String(firstHr.shortForecast || today.condition),
@@ -399,6 +446,94 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
     },
     model_weights: [],
     on_this_day: null,
+  });
+}
+
+function buildEdgeLocationsFailover(): Response {
+  const locations = Object.entries(HUB_COORDS).map(([id, h]) => ({
+    id,
+    name: h.name,
+    state: "AR",
+    county: h.county,
+    lat: h.lat,
+    lon: h.lon,
+    wfo: h.wfo,
+    asos_station: h.asos,
+    in_arkansas: true,
+    region: "Arkansas",
+  }));
+  return jsonResp({ default_id: "beebe-ar", locations });
+}
+
+function buildEdgeRadarMetaFailover(): Response {
+  const now = Date.now();
+  const offsets = [45, 40, 35, 30, 25, 20, 15, 10, 5, 0];
+  const mosaic_frames = offsets.map((mins) => ({
+    label: mins === 0 ? "Now" : `-${mins}m`,
+    layer: mins === 0 ? "nexrad-n0q-900913" : `nexrad-n0q-900913-m${String(mins).padStart(2, "0")}m`,
+    scan_time: new Date(now - mins * 60_000).toISOString(),
+  }));
+  return jsonResp({
+    sites: [
+      { id: "MOSAIC", name: "Regional NEXRAD Mosaic (Edge Failover)", region: "AR + 50mi", lat: 34.8, lon: -92.18 },
+    ],
+    products: [
+      {
+        id: "reflectivity",
+        label: "Base Reflectivity (Regional Mosaic)",
+        short_label: "Reflectivity",
+        unit: "dBZ",
+        description: "Live NOAA/IEM NEXRAD Mosaic served directly during home origin failover.",
+        legend: [
+          ["20", "#00ecde"],
+          ["30", "#00e600"],
+          ["45", "#ffff00"],
+          ["55", "#ff0000"],
+          ["65+", "#ff00ff"],
+        ],
+      },
+    ],
+    mosaic_frames,
+    mosaic_tile_template: "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/{layer}/{z}/{x}/{y}.png",
+  });
+}
+
+function buildEdgeDomainGeoFailover(): Response {
+  return jsonResp({
+    domain: {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: { name: "Arkansas + 50-Mile Buffer" },
+          geometry: {
+            type: "Polygon",
+            coordinates: [[[-95.52, 32.29], [-88.79, 32.29], [-88.79, 37.21], [-95.52, 37.21], [-95.52, 32.29]]],
+          },
+        },
+      ],
+    },
+    ar_counties: { type: "FeatureCollection", features: [] },
+  });
+}
+
+function buildEdgeAboutFailover(): Response {
+  return jsonResp({
+    project_name: "Heeler Weather Network",
+    domain_description:
+      "Independent AI-calibrated probabilistic forecasting for Arkansas + 50-mile buffer. Currently operating in automatic Cloudflare Edge NWS Failover mode while the home AI workstation reconnects.",
+    ollama_online: false,
+    active_models: [],
+    failover_ready: true,
+    archived_forecasts: 0,
+    donation_url: "https://www.paypal.com/donate/?hosted_button_id=W68MUXQBX9PRC",
+    disclaimer:
+      "Currently serving live National Weather Service (api.weather.gov) failover guidance directly from Cloudflare's edge. For life-safety decisions, always follow official NWS warnings.",
+    data_sources: [
+      "NOAA / National Weather Service (api.weather.gov — Cloudflare Edge Failover)",
+      "NOAA / Iowa Environmental Mesonet (NEXRAD Regional Mosaic Radar)",
+    ],
+    verification: null,
   });
 }
 
