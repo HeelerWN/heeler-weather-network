@@ -48,7 +48,7 @@
   ./infra/scripts/switch-ollama-pool.sh 2gpu     # RTX 4080 + 4070 Ti (~23.2 GiB usable, fastest)
   ./infra/scripts/switch-ollama-pool.sh 3gpu     # All 3 GPUs (~28.1 GiB usable)
   ```
-- **Installed Ollama Models:** **`heeler-met:14b`** (9.0 GB Q4_K_M, custom QLoRA fine-tuned Arkansas Meteorologist primary model trained on NWS Little Rock/Tulsa/Memphis/Shreveport AFDs & SPC MDs), `gemma4:26b` (18.7 GB, Tier-2 weather backup), `qwen3.6:35b` (22.6 GB, Tier-3 weather backup + fast MoE coding model), `qwen3.5:4b` (3.3 GB, Tier-4 ultra-fast backup), `nomic-embed-text:latest` (0.3 GB, used to build the local Meteorology RAG store).
+- **Installed Ollama Models:** **`heeler-met:14b`** (9.0 GB Q4_K_M, custom QLoRA fine-tuned Arkansas Meteorologist primary model trained on NWS Little Rock/Tulsa/Memphis/Shreveport AFDs & SPC MDs), **`qwen3.8:27b`** (17.7 GB, Apache 2.0, primary local full-stack coding maintainer), `gemma4:26b` (18.7 GB, Tier-2 weather backup), `qwen3.6:35b` (22.6 GB, Tier-3 weather backup + fast MoE coding alternative), `qwen3.5:4b` (3.3 GB, Tier-4 ultra-fast backup), `nomic-embed-text:latest` (0.3 GB, used to build the local Meteorology RAG store).
 - **KDE Desktop Shortcuts:**
   - `/home/HeelerWN/Desktop/Heeler-Weather-Network.desktop` → runs `infra/scripts/launch-heeler-weather.sh` (Start, Status, Restart, Stop/Free GPU VRAM).
   - `/home/HeelerWN/Desktop/Heeler-AI-Monitor.desktop` → opens the local-only AI/GPU/CPU/Upstream monitor window (`infra/scripts/launch-ai-monitor.sh`, gitignored).
@@ -244,8 +244,8 @@ Whenever you change `frontend/` or `desktop/` and want new downloadable Linux & 
 
 ## 7. Recommended Local FOSS Coding Model & Workflow for This Rig
 
-- **Primary Coding Model (`3gpu` or `2gpu` pool):** **`qwen3.8:27b`** (Apache 2.0, ~18 GB Q4_K_M — fits in `2gpu` 23.2 GiB with 32K context, or in `3gpu` 28.1 GiB with 64K+ context using `OLLAMA_KV_CACHE_TYPE=q8_0`). Best overall Rust + TypeScript + Tauri accuracy.
+- **Primary Coding Model (Already Installed! — `2gpu` or `3gpu` pool):** **`qwen3.8:27b`** (Apache 2.0, `17.7 GB` — fits in `2gpu` 23.2 GiB with 32K context, or in `3gpu` 28.1 GiB with 64K+ context using `OLLAMA_KV_CACHE_TYPE=q8_0`). Best overall Rust + TypeScript + Tauri + Cloudflare Worker maintainer accuracy.
 - **Fast MoE Alternative (Already Installed!):** **`qwen3.6:35b`** (Apache 2.0, 22.6 GB, 3B active params — blazing fast streaming & frontend/multi-file edits in `3gpu` mode).
-- **Compact Agentic Specialist:** **`devstral-small-2:24b`** (Apache 2.0, ~15 GB — strong tool-calling precision with maximum KV-cache headroom even in `2gpu` mode).
+- **Compact Agentic Specialist (Optional Pull):** **`devstral-small-2:24b`** (Apache 2.0, `15.2 GB` — strong autonomous tool-calling precision with maximum KV-cache headroom even in `2gpu` mode).
 - **Recommended 100% FOSS Coding Harnesses on Fedora 45:** **OpenCode** (MIT, CLI), **Roo Code / Cline** in **VSCodium** (Apache-2.0, GUI), or **Aider** (Apache-2.0, Git-native CLI) pointed at `http://127.0.0.1:11434`.
-- **Important Note:** `heeler-weather.service` runs `gemma4:26b` (with `qwen3.6:35b` / `qwen3.5:4b` fallbacks) on the same Ollama instance (`OLLAMA_MAX_LOADED_MODELS=1`). During a coding session, Ollama cleanly swaps models while cached forecasts (60m), NWS/MET Norway backups, and 24h stale SQLite cache keep `heelerwn.com` uninterrupted.
+- **Important Note:** `heeler-weather.service` runs **`heeler-met:14b`** (with `gemma4:26b` / `qwen3.6:35b` / `qwen3.5:4b` fallbacks) on the same Ollama instance (`OLLAMA_MAX_LOADED_MODELS=1`). Keep `heeler-met:14b` strictly for Arkansas meteorology briefings and `qwen3.8:27b` / `qwen3.6:35b` for code maintenance. During a coding session, Ollama cleanly swaps models while cached forecasts (60m), live 5-minute ASOS/AWOS overlays, NWS/MET Norway backups, and 24h stale SQLite cache keep `heelerwn.com` uninterrupted.
