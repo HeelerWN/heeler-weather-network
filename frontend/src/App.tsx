@@ -156,23 +156,38 @@ export function App() {
     typeof document !== 'undefined' ? !document.hidden : true
   );
   const lastHomeFetchRef = useRef<number>(0);
-  // Ephemeral in-memory tab ID for anonymous presence count (never a cookie, never written to storage)
+  // Ephemeral per-tab ID for anonymous presence count (tab-scoped sessionStorage only — vanishes when tab closes; zero cookies, zero localStorage)
   const tabSessionRef = useRef<string>(
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID()
-      : `t_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`
+    (() => {
+      const makeId = () =>
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `t_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`;
+      try {
+        if (typeof sessionStorage !== 'undefined') {
+          const existing = sessionStorage.getItem('heeler_tab_sid');
+          if (existing && existing.length >= 6 && existing.length <= 48) return existing;
+          const fresh = makeId();
+          sessionStorage.setItem('heeler_tab_sid', fresh);
+          return fresh;
+        }
+      } catch {
+        // Fallback to in-memory only if sessionStorage is restricted
+      }
+      return makeId();
+    })()
   );
 
-  // Track browser tab visibility so hidden/minimized tabs consume zero background network/CPU
+  // Track browser tab visibility so hidden/minimized tabs pause heavy weather auto-refresh
   useEffect(() => {
     const onVis = () => setTabVisible(!document.hidden);
     document.addEventListener('visibilitychange', onVis);
     return () => document.removeEventListener('visibilitychange', onVis);
   }, []);
 
-  // Zero-tracker anonymous presence heartbeat while tab is actively visible (45s cadence)
+  // Zero-tracker anonymous presence heartbeat (45s while open, reporting foreground/background + pagehide beacon on tab close)
   useEffect(() => {
-    if (!tabVisible || typeof window === 'undefined') return;
+    if (typeof window === 'undefined') return;
     const detectClient = (): string => {
       if (isTauriDesktop()) return 'desktop_app';
       const isStandalone =
@@ -181,21 +196,38 @@ export function App() {
       if (isStandalone) return 'pwa';
       return window.innerWidth < 768 ? 'mobile_web' : 'desktop_web';
     };
-    const sendPing = () => {
-      fetch(resolveApiUrl('/api/ping'), {
+    const sendPing = (leaving = false) => {
+      const payload = JSON.stringify({
+        sid: tabSessionRef.current,
+        tab: activeTab,
+        client: detectClient(),
+        visible: !leaving && !document.hidden,
+        leaving,
+      });
+      const url = resolveApiUrl('/api/ping');
+      if (leaving && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        try {
+          navigator.sendBeacon(url, payload);
+          return;
+        } catch {
+          // fall through to keepalive fetch
+        }
+      }
+      fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sid: tabSessionRef.current,
-          tab: activeTab,
-          client: detectClient(),
-        }),
+        body: payload,
         keepalive: true,
       }).catch(() => {});
     };
-    sendPing();
-    const id = window.setInterval(sendPing, 45_000);
-    return () => window.clearInterval(id);
+    sendPing(false);
+    const id = window.setInterval(() => sendPing(false), 45_000);
+    const onPageHide = () => sendPing(true);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('pagehide', onPageHide);
+    };
   }, [tabVisible, activeTab]);
 
   const [domainGeo, setDomainGeo] = useState<DomainGeoJson | null>(null);

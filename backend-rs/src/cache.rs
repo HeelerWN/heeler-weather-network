@@ -8,6 +8,19 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct TrafficDailyRecord {
+    pub date: String,
+    pub unique_sessions: usize,
+    pub peak_active: usize,
+    pub peak_at: Option<String>,
+    pub pings: u64,
+    pub desktop_web: usize,
+    pub mobile_web: usize,
+    pub pwa: usize,
+    pub desktop_app: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AdaptiveCalibration {
     /// Per-model rolling 30-day skill weight multiplier (centered around 1.0, clamped 0.70..=1.30)
@@ -111,6 +124,17 @@ impl CacheStore {
                 endpoint TEXT NOT NULL,
                 sent_ts INTEGER NOT NULL,
                 PRIMARY KEY(alert_id, endpoint)
+            );
+            CREATE TABLE IF NOT EXISTS traffic_daily (
+                date TEXT PRIMARY KEY,
+                unique_sessions INTEGER NOT NULL DEFAULT 0,
+                peak_active INTEGER NOT NULL DEFAULT 0,
+                peak_at TEXT,
+                pings INTEGER NOT NULL DEFAULT 0,
+                desktop_web INTEGER NOT NULL DEFAULT 0,
+                mobile_web INTEGER NOT NULL DEFAULT 0,
+                pwa INTEGER NOT NULL DEFAULT 0,
+                desktop_app INTEGER NOT NULL DEFAULT 0
             );
             ",
         )?;
@@ -788,6 +812,99 @@ impl CacheStore {
             let cutoff = now - 604_800;
             let _ = conn.execute("DELETE FROM push_sent_log WHERE sent_ts < ?1", params![cutoff]);
         }
+    }
+
+    pub fn get_traffic_daily(&self, date: &str) -> Option<TrafficDailyRecord> {
+        let conn = self.conn.lock().ok()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT date, unique_sessions, peak_active, peak_at, pings,
+                        desktop_web, mobile_web, pwa, desktop_app
+                 FROM traffic_daily WHERE date = ?1",
+            )
+            .ok()?;
+        stmt.query_row(params![date], |r| {
+            Ok(TrafficDailyRecord {
+                date: r.get(0)?,
+                unique_sessions: r.get::<_, i64>(1)?.max(0) as usize,
+                peak_active: r.get::<_, i64>(2)?.max(0) as usize,
+                peak_at: r.get(3)?,
+                pings: r.get::<_, i64>(4)?.max(0) as u64,
+                desktop_web: r.get::<_, i64>(5)?.max(0) as usize,
+                mobile_web: r.get::<_, i64>(6)?.max(0) as usize,
+                pwa: r.get::<_, i64>(7)?.max(0) as usize,
+                desktop_app: r.get::<_, i64>(8)?.max(0) as usize,
+            })
+        })
+        .ok()
+    }
+
+    pub fn upsert_traffic_daily(&self, rec: &TrafficDailyRecord) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO traffic_daily
+                    (date, unique_sessions, peak_active, peak_at, pings, desktop_web, mobile_web, pwa, desktop_app)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(date) DO UPDATE SET
+                    unique_sessions = excluded.unique_sessions,
+                    peak_active = excluded.peak_active,
+                    peak_at = excluded.peak_at,
+                    pings = excluded.pings,
+                    desktop_web = excluded.desktop_web,
+                    mobile_web = excluded.mobile_web,
+                    pwa = excluded.pwa,
+                    desktop_app = excluded.desktop_app",
+                params![
+                    rec.date,
+                    rec.unique_sessions as i64,
+                    rec.peak_active as i64,
+                    rec.peak_at,
+                    rec.pings as i64,
+                    rec.desktop_web as i64,
+                    rec.mobile_web as i64,
+                    rec.pwa as i64,
+                    rec.desktop_app as i64,
+                ],
+            );
+            // Keep last 30 days of anonymous daily totals only
+            let _ = conn.execute(
+                "DELETE FROM traffic_daily WHERE date NOT IN (
+                    SELECT date FROM traffic_daily ORDER BY date DESC LIMIT 30
+                )",
+                [],
+            );
+        }
+    }
+
+    pub fn list_recent_traffic_days(&self, limit: usize) -> Vec<TrafficDailyRecord> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT date, unique_sessions, peak_active, peak_at, pings,
+                    desktop_web, mobile_web, pwa, desktop_app
+             FROM traffic_daily
+             ORDER BY date DESC
+             LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![limit.min(30) as i64], |r| {
+            Ok(TrafficDailyRecord {
+                date: r.get(0)?,
+                unique_sessions: r.get::<_, i64>(1)?.max(0) as usize,
+                peak_active: r.get::<_, i64>(2)?.max(0) as usize,
+                peak_at: r.get(3)?,
+                pings: r.get::<_, i64>(4)?.max(0) as u64,
+                desktop_web: r.get::<_, i64>(5)?.max(0) as usize,
+                mobile_web: r.get::<_, i64>(6)?.max(0) as usize,
+                pwa: r.get::<_, i64>(7)?.max(0) as usize,
+                desktop_app: r.get::<_, i64>(8)?.max(0) as usize,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
     }
 }
 
