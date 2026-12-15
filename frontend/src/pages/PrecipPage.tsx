@@ -17,18 +17,18 @@ import type {
 function wssiImpactStyle(impact: string): { label: string; stroke: string; fill: string; fillOpacity: number } {
   const k = impact.trim().toLowerCase();
   if (k === 'extreme') {
-    return { label: 'Extreme Winter Impact', stroke: '#9333ea', fill: '#a855f7', fillOpacity: 0.35 };
+    return { label: 'Level 4/4 — Extreme Winter Impact', stroke: '#9333ea', fill: '#a855f7', fillOpacity: 0.35 };
   }
   if (k === 'major') {
-    return { label: 'Major Winter Impact', stroke: '#dc2626', fill: '#ef4444', fillOpacity: 0.30 };
+    return { label: 'Level 3/4 — Major Winter Impact', stroke: '#dc2626', fill: '#ef4444', fillOpacity: 0.30 };
   }
   if (k === 'moderate') {
-    return { label: 'Moderate Winter Impact', stroke: '#ea580c', fill: '#f97316', fillOpacity: 0.26 };
+    return { label: 'Level 2/4 — Moderate Winter Impact', stroke: '#ea580c', fill: '#f97316', fillOpacity: 0.26 };
   }
   if (k === 'minor') {
-    return { label: 'Minor Winter Impact', stroke: '#ca8a04', fill: '#facc15', fillOpacity: 0.24 };
+    return { label: 'Level 1/4 — Minor Winter Impact', stroke: '#ca8a04', fill: '#facc15', fillOpacity: 0.24 };
   }
-  return { label: 'Limited / Winter Weather Area', stroke: '#3b82f6', fill: '#93c5fd', fillOpacity: 0.20 };
+  return { label: 'Level 0/4 — Limited / Winter Weather Area', stroke: '#3b82f6', fill: '#93c5fd', fillOpacity: 0.20 };
 }
 
 function eroCategoryStyle(dnOrCat: number | string): {
@@ -40,15 +40,15 @@ function eroCategoryStyle(dnOrCat: number | string): {
 } {
   const k = typeof dnOrCat === 'number' ? dnOrCat : dnOrCat.toUpperCase();
   if (k === 4 || k === 'HIGH') {
-    return { code: 'HIGH', label: 'High (70%+ Flash Flood)', stroke: '#d946ef', fill: '#e879f9', fillOpacity: 0.34 };
+    return { code: '4/4 HIGH', label: 'Level 4/4 — High (70%+ Flash Flood)', stroke: '#d946ef', fill: '#e879f9', fillOpacity: 0.34 };
   }
   if (k === 3 || k === 'MDT') {
-    return { code: 'MDT', label: 'Moderate (40%+ Flash Flood)', stroke: '#ef4444', fill: '#f06449', fillOpacity: 0.3 };
+    return { code: '3/4 MDT', label: 'Level 3/4 — Moderate (40%+ Flash Flood)', stroke: '#ef4444', fill: '#f06449', fillOpacity: 0.3 };
   }
   if (k === 2 || k === 'SLGT') {
-    return { code: 'SLGT', label: 'Slight (15%+ Flash Flood)', stroke: '#ca8a04', fill: '#f7e652', fillOpacity: 0.25 };
+    return { code: '2/4 SLGT', label: 'Level 2/4 — Slight (15%+ Flash Flood)', stroke: '#ca8a04', fill: '#f7e652', fillOpacity: 0.25 };
   }
-  return { code: 'MRGL', label: 'Marginal (5%+ Flash Flood)', stroke: '#16a34a', fill: '#79c979', fillOpacity: 0.22 };
+  return { code: '1/4 MRGL', label: 'Level 1/4 — Marginal (5%+ Flash Flood)', stroke: '#16a34a', fill: '#79c979', fillOpacity: 0.22 };
 }
 
 function riverCategoryMeta(cat?: string | null): { label: string; color: string; elevated: boolean } {

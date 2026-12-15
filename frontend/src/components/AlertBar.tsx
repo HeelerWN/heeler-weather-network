@@ -47,6 +47,14 @@ function alertVisualTier(a: AlertItem): { bar: string; badge: string; label: str
       urgent: true,
     };
   }
+  if (a.damage_threat === 'CONSIDERABLE') {
+    return {
+      bar: 'bg-rose-950/95 border-amber-400/70 text-rose-50 shadow-sm',
+      badge: 'bg-amber-500 text-slate-950',
+      label: 'CONSIDERABLE',
+      urgent: true,
+    };
+  }
   if (a.is_pds) {
     return {
       bar: 'bg-orange-950 border-orange-400 text-orange-50 shadow-md',

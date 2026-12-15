@@ -27,6 +27,25 @@ function severeProbColor(prob: number): string {
   return '#a855f7';
 }
 
+function spcLevelMeta(cat: string): { rank: number; short: string; label: string; color: string; badgeCls: string } {
+  switch ((cat || '').toUpperCase()) {
+    case 'HIGH':
+      return { rank: 6, short: '5/5 HIGH', label: 'Level 5/5 — High', color: '#d946ef', badgeCls: 'bg-fuchsia-500/20 text-fuchsia-700 dark:text-fuchsia-300 border-fuchsia-500/40' };
+    case 'MDT':
+      return { rank: 5, short: '4/5 MDT', label: 'Level 4/5 — Moderate', color: '#ef4444', badgeCls: 'bg-rose-500/20 text-rose-700 dark:text-rose-300 border-rose-500/40' };
+    case 'ENH':
+      return { rank: 4, short: '3/5 ENH', label: 'Level 3/5 — Enhanced', color: '#f97316', badgeCls: 'bg-orange-500/20 text-orange-700 dark:text-orange-300 border-orange-500/40' };
+    case 'SLGT':
+      return { rank: 3, short: '2/5 SLGT', label: 'Level 2/5 — Slight', color: '#eab308', badgeCls: 'bg-amber-500/20 text-amber-800 dark:text-amber-300 border-amber-500/40' };
+    case 'MRGL':
+      return { rank: 2, short: '1/5 MRGL', label: 'Level 1/5 — Marginal', color: '#22c55e', badgeCls: 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/40' };
+    case 'TSTM':
+      return { rank: 1, short: 'TSTM', label: 'General Thunder (TSTM)', color: '#38bdf8', badgeCls: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35' };
+    default:
+      return { rank: 0, short: '0/5 NONE', label: 'Level 0/5 — None', color: '#64748b', badgeCls: 'bg-slate-500/15 text-slate-600 dark:text-slate-300 border-slate-500/30' };
+  }
+}
+
 function intensityLabel(i: number): string {
   switch (i) {
     case 3:
@@ -112,6 +131,7 @@ function renderSevereHazard(
     marker.bindTooltip(
       `<div class="space-y-0.5">
         <div class="font-bold text-white">${p.name}, ${p.state}</div>
+        <div>Official SPC Scale: <strong style="color:${spcLevelMeta(p.spc_category).color}">${spcLevelMeta(p.spc_category).label}</strong></div>
         <div>Probability: <strong class="font-mono text-amber-300">${prob}%</strong> (5% steps)</div>
         <div>Intensity: <strong>${intensityLabel(intensity)}</strong></div>
         <div class="text-slate-300">Window: ${p.arrival_time ? `${p.arrival_time} – ${p.end_time ?? 'TBD'}` : 'None projected'}</div>
@@ -141,6 +161,12 @@ export function SeverePage({
   const activeMds = data?.mesoscale_discussions ?? [];
   const stormEnv = data?.storm_environment ?? null;
   const effectiveDay = data?.outlook_day ?? outlookDay;
+  const maxSpcMeta = (data?.points ?? [])
+    .filter((p) => p.in_arkansas)
+    .reduce((best, p) => {
+      const m = spcLevelMeta(p.spc_category);
+      return m.rank > best.rank ? m : best;
+    }, spcLevelMeta('NONE'));
 
   const legend = (
     <div className="flex flex-wrap items-center gap-3 text-[11px]">
@@ -168,8 +194,13 @@ export function SeverePage({
         <div className="flex items-center gap-2.5">
           <ShieldAlert className="w-5 h-5 text-rose-500 shrink-0" />
           <div>
-            <h2 className="font-bold text-lg text-slate-900 dark:text-white">
-              Severe Weather Probabilistic Maps — Day {outlookDay} Outlook
+            <h2 className="font-bold text-lg text-slate-900 dark:text-white flex flex-wrap items-center gap-2">
+              <span>Severe Weather Probabilistic Maps — Day {outlookDay} Outlook</span>
+              {data && (
+                <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${maxSpcMeta.badgeCls}`}>
+                  Official SPC: {maxSpcMeta.label}
+                </span>
+              )}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Independent 0%–90% probabilities (5% increments) · Intensity 0–3 · Official SPC Day 1–3 &amp; Live Mesoscale Discussions
@@ -490,10 +521,15 @@ export function SeverePage({
                       key={p.id}
                       className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3 space-y-1.5"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-slate-900 dark:text-white">
-                          {p.name}, {p.state}
-                        </span>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-slate-900 dark:text-white">
+                            {p.name}, {p.state}
+                          </span>
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${spcLevelMeta(p.spc_category).badgeCls}`}>
+                            {spcLevelMeta(p.spc_category).short}
+                          </span>
+                        </div>
                         <span className="font-mono text-[11px] text-cyan-600 dark:text-cyan-400">
                           {p.arrival_time ?? '—'} → {p.end_time ?? '—'}
                         </span>
@@ -530,6 +566,7 @@ export function SeverePage({
                   <thead className="bg-slate-50 dark:bg-slate-950/70 text-slate-500 dark:text-slate-400 uppercase text-[11px]">
                     <tr>
                       <th className="px-4 py-2.5">Town / City</th>
+                      <th className="px-4 py-2.5">SPC Level (0–5)</th>
                       <th className="px-4 py-2.5">Projected Arrival</th>
                       <th className="px-4 py-2.5">Projected End</th>
                       <th className="px-4 py-2.5">Tornado (Prob / Int)</th>
@@ -543,6 +580,11 @@ export function SeverePage({
                       <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                         <td className="px-4 py-2 font-semibold text-slate-900 dark:text-white">
                           {p.name}, {p.state}
+                        </td>
+                        <td className="px-4 py-2">
+                          <span className={`px-2 py-0.5 rounded text-[10.5px] font-bold border ${spcLevelMeta(p.spc_category).badgeCls}`}>
+                            {spcLevelMeta(p.spc_category).short}
+                          </span>
                         </td>
                         <td className="px-4 py-2 font-mono text-cyan-600 dark:text-cyan-400">
                           {p.arrival_time ?? '—'}

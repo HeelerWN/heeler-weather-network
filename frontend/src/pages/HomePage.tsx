@@ -95,6 +95,33 @@ function atmosphericWash(icon: string, dark: boolean): string {
   }
 }
 
+function uvIndexCategory(uv: number): { label: string; cls: string } {
+  if (uv >= 11) return { label: 'Extreme (11+)', cls: 'text-purple-600 dark:text-purple-300' };
+  if (uv >= 8) return { label: 'Very High (8–10)', cls: 'text-[#b84339] dark:text-[#f08b81]' };
+  if (uv >= 6) return { label: 'High (6–7)', cls: 'text-[#b36b24] dark:text-[#e5a852]' };
+  if (uv >= 3) return { label: 'Moderate (3–5)', cls: 'text-[#9e6424] dark:text-[#e2b472]' };
+  return { label: 'Low (0–2)', cls: 'text-[#3c7a57] dark:text-[#78c096]' };
+}
+
+function spcCategoryBadge(cat: string): { label: string; cls: string } {
+  switch ((cat || '').toUpperCase()) {
+    case 'HIGH':
+      return { label: 'SPC 5/5 · High', cls: 'bg-fuchsia-500/20 text-fuchsia-700 dark:text-fuchsia-300 border-fuchsia-500/40' };
+    case 'MDT':
+      return { label: 'SPC 4/5 · Moderate', cls: 'bg-rose-500/20 text-rose-700 dark:text-rose-300 border-rose-500/40' };
+    case 'ENH':
+      return { label: 'SPC 3/5 · Enhanced', cls: 'bg-orange-500/20 text-orange-700 dark:text-orange-300 border-orange-500/40' };
+    case 'SLGT':
+      return { label: 'SPC 2/5 · Slight', cls: 'bg-amber-500/20 text-amber-800 dark:text-amber-300 border-amber-500/40' };
+    case 'MRGL':
+      return { label: 'SPC 1/5 · Marginal', cls: 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/40' };
+    case 'TSTM':
+      return { label: 'SPC TSTM · General', cls: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35' };
+    default:
+      return { label: 'SPC 0/5 · None', cls: 'bg-stone-500/10 text-stone-600 dark:text-stone-400 border-stone-500/25' };
+  }
+}
+
 function dewpointComfort(dewF: number): { label: string; cls: string } {
   if (dewF >= 75) {
     return {
@@ -488,13 +515,22 @@ export function HomePage({
 
               <div>
                 <p className="text-[11px] uppercase tracking-wider text-[#787166] dark:text-[#8f8a82] font-medium">
-                  UV Index
+                  UV Index (EPA)
                 </p>
                 <p className="text-lg font-semibold text-[#1f1d1a] dark:text-[#f2efe8] mt-0.5">
-                  UV {today.uv_index_max != null ? today.uv_index_max.toFixed(1) : 'N/A'}
+                  {today.uv_index_max != null ? (
+                    <>
+                      UV {today.uv_index_max.toFixed(1)}{' '}
+                      <span className={`text-xs font-semibold ${uvIndexCategory(today.uv_index_max).cls}`}>
+                        · {uvIndexCategory(today.uv_index_max).label.split(' ')[0]}
+                      </span>
+                    </>
+                  ) : (
+                    'N/A'
+                  )}
                 </p>
                 <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
-                  Current UV {current.uv_index.toFixed(1)}
+                  Now {current.uv_index.toFixed(1)} · {uvIndexCategory(current.uv_index).label}
                 </p>
               </div>
             </div>
@@ -862,11 +898,18 @@ export function HomePage({
           } rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-5 shadow-sm flex flex-col justify-between`}
         >
           <div>
-            <div className="flex items-center gap-2">
-              <ShieldAlert className="w-4 h-4 text-[#c97e35]" />
-              <h3 className="font-editorial text-xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb]">
-                Severe Outlook
-              </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 text-[#c97e35]" />
+                <h3 className="font-editorial text-xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb]">
+                  Severe Outlook
+                </h3>
+              </div>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${spcCategoryBadge(severe_summary.spc_category).cls}`}
+              >
+                {spcCategoryBadge(severe_summary.spc_category).label}
+              </span>
             </div>
             <p className="text-xs text-[#6d665b] dark:text-[#98938a] mt-1 leading-relaxed">
               {severe_summary.headline}
