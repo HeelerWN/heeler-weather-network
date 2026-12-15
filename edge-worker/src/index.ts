@@ -33,7 +33,7 @@ const HUB_COORDS: Record<string, { name: string; county: string; lat: number; lo
   "texarkana-ar": { name: "Texarkana", county: "Miller", lat: 33.4418, lon: -94.0377, wfo: "SHV", asos: "KTXK" },
   "el-dorado-ar": { name: "El Dorado", county: "Union", lat: 33.2076, lon: -92.6663, wfo: "SHV", asos: "KELD" },
   "harrison-ar": { name: "Harrison", county: "Boone", lat: 36.2298, lon: -93.1077, wfo: "LZK", asos: "KHRO" },
-  "conway-ar": { name: "Conway", county: "Faulkner", lat: 35.0887, lon: -92.4421, wfo: "LZK", asos: "KLIT" },
+  "conway-ar": { name: "Conway", county: "Faulkner", lat: 35.0887, lon: -92.4421, wfo: "LZK", asos: "KCXW" },
   "bentonville-ar": { name: "Bentonville", county: "Benton", lat: 36.3729, lon: -94.2088, wfo: "TSA", asos: "KXNA" },
   "russellville-ar": { name: "Russellville", county: "Pope", lat: 35.2784, lon: -93.1338, wfo: "LZK", asos: "KRUE" },
   "searcy-ar": { name: "Searcy", county: "White", lat: 35.2506, lon: -91.7363, wfo: "LZK", asos: "KSRC" },
@@ -48,7 +48,7 @@ function edgeCacheTtl(pathname: string): number {
   if (pathname === "/api/storm-reports") return 180;
   if (pathname === "/api/rivers") return 900;
   if (pathname === "/api/aqi") return 1800;
-  if (pathname === "/api/home") return 300;
+  if (pathname === "/api/home") return 180;
   if (pathname === "/api/precip" || pathname === "/api/severe") return 900;
   if (pathname === "/api/ero" || pathname === "/api/wssi" || pathname === "/api/fire-weather") return 1800;
   if (pathname === "/api/drought" || pathname === "/api/wildfire") return 1800;
@@ -105,7 +105,8 @@ export default {
         headers.set("X-Heeler-Origin", "home-rust-ai");
         headers.set("X-Heeler-Edge-Cache", "MISS");
         if (ttl > 0) {
-          headers.set("Cache-Control", `public, max-age=${ttl}, stale-while-revalidate=${ttl * 2}`);
+          const swr = url.pathname === "/api/home" ? 120 : ttl * 2;
+          headers.set("Cache-Control", `public, max-age=${ttl}, stale-while-revalidate=${swr}`);
         }
         const outResp = new Response(originResp.body, { status: originResp.status, headers });
         if (ttl > 0) {

@@ -161,7 +161,7 @@ cd frontend && pnpm build
 ### B. Update Rust Backend (`backend-rs/`)
 ```bash
 cd backend-rs
-cargo test                  # 19 unit tests (Web Push RFC 8291/VAPID, 429 Retry-After, EPA AirNow, UCAR GFS/RAP SRH, SPC MD polygons, Wind Chill/Dewpoint, solar, MET Norway, county matching, wildfire, cache)
+cargo test                  # 21 unit tests (Web Push RFC 8291/VAPID, 429 Retry-After, EPA AirNow, UCAR GFS/RAP SRH, SPC MD polygons, Wind Chill/Dewpoint, live ASOS/IEM obs overlay, solar, MET Norway, county matching, wildfire, cache)
 cargo build --release
 systemctl --user restart heeler-weather.service
 curl -fsS http://127.0.0.1:8000/api/health

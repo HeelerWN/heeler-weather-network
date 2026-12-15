@@ -488,7 +488,87 @@ fn geometry_intersects_domain(geom: &Value) -> bool {
     walk(coords)
 }
 
-pub async fn fetch_latest_obs(
+fn obs_timestamp_epoch(obs: &NwsObs) -> Option<i64> {
+    obs.observed_at
+        .as_deref()
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .map(|dt| dt.timestamp())
+}
+
+pub fn parse_iem_current_obs(val: &Value) -> Option<NwsObs> {
+    let row = val.get("data")?.as_array()?.first()?;
+    let temp_f = row.get("tmpf").and_then(|v| v.as_f64());
+    let dewpoint_f = row.get("dwpf").and_then(|v| v.as_f64());
+    let humidity_pct = row
+        .get("relh")
+        .and_then(|v| v.as_f64())
+        .map(|v| v.round().clamp(0.0, 100.0) as u8);
+    let wind_mph = row
+        .get("sknt")
+        .and_then(|v| v.as_f64())
+        .map(|kt| kt.max(0.0) * 1.15078);
+    let wind_dir = row
+        .get("drct")
+        .and_then(|v| v.as_f64())
+        .filter(|_| wind_mph.unwrap_or(0.0) >= 0.5)
+        .map(degrees_to_cardinal);
+    let sky = row
+        .get("skyc1")
+        .and_then(|v| v.as_str())
+        .and_then(|code| match code {
+            "CLR" | "SKC" => Some("Clear".to_string()),
+            "FEW" => Some("Mostly Clear".to_string()),
+            "SCT" => Some("Partly Cloudy".to_string()),
+            "BKN" => Some("Mostly Cloudy".to_string()),
+            "OVC" | "VV" => Some("Overcast".to_string()),
+            _ => None,
+        });
+    let observed_at = row
+        .get("utc_valid")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    if temp_f.is_none() && observed_at.is_none() {
+        return None;
+    }
+
+    Some(NwsObs {
+        temp_f,
+        dewpoint_f,
+        humidity_pct,
+        wind_mph,
+        wind_dir,
+        description: sky,
+        observed_at,
+    })
+}
+
+async fn fetch_iem_latest_obs(client: &Client, station: &str) -> Result<NwsObs> {
+    rate_limit::check_or_err("iem")?;
+    let st_upper = station.trim().to_uppercase();
+    let iem_id = if st_upper.len() == 4 && st_upper.starts_with('K') {
+        &st_upper[1..]
+    } else {
+        st_upper.as_str()
+    };
+    let url = format!(
+        "https://mesonet.agron.iastate.edu/api/1/currents.json?station={}",
+        iem_id
+    );
+    let raw_resp = client
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await?;
+    let val: Value = rate_limit::check_response("iem", raw_resp, 180, 1800)?
+        .error_for_status()?
+        .json()
+        .await?;
+    parse_iem_current_obs(&val)
+        .ok_or_else(|| anyhow::anyhow!("IEM current observation missing for {}", station))
+}
+
+async fn fetch_nws_station_obs_raw(
     client: &Client,
     user_agent: &str,
     station: &str,
@@ -502,6 +582,7 @@ pub async fn fetch_latest_obs(
         .get(&url)
         .header("User-Agent", user_agent)
         .header("Accept", "application/geo+json")
+        .timeout(std::time::Duration::from_secs(10))
         .send()
         .await?;
     let val: Value = rate_limit::check_response("nws", raw_resp, 300, 3600)?
@@ -548,6 +629,51 @@ pub async fn fetch_latest_obs(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
     })
+}
+
+pub async fn fetch_latest_obs(
+    client: &Client,
+    user_agent: &str,
+    station: &str,
+) -> Result<NwsObs> {
+    let nws_res = fetch_nws_station_obs_raw(client, user_agent, station).await;
+    let now_ts = chrono::Utc::now().timestamp();
+
+    match nws_res {
+        Ok(nws_obs) => {
+            let nws_age_secs = obs_timestamp_epoch(&nws_obs)
+                .map(|ts| (now_ts - ts).max(0))
+                .unwrap_or(i64::MAX);
+            // If NWS has a valid temperature reported within the last 45 minutes, use it directly.
+            if nws_obs.temp_f.is_some() && nws_age_secs <= 2700 {
+                return Ok(nws_obs);
+            }
+            // Otherwise check Iowa Mesonet (IEM) live ASOS/AWOS feed for a fresher valid observation.
+            if let Ok(iem_obs) = fetch_iem_latest_obs(client, station).await {
+                if iem_obs.temp_f.is_some() {
+                    let iem_ts = obs_timestamp_epoch(&iem_obs).unwrap_or(0);
+                    let nws_ts = obs_timestamp_epoch(&nws_obs).unwrap_or(0);
+                    if nws_obs.temp_f.is_none() || iem_ts > nws_ts {
+                        return Ok(iem_obs);
+                    }
+                }
+            }
+            Ok(nws_obs)
+        }
+        Err(nws_err) => {
+            if let Ok(iem_obs) = fetch_iem_latest_obs(client, station).await {
+                if iem_obs.temp_f.is_some() {
+                    tracing::warn!(
+                        "Primary NWS station obs failed for {} ({}); using live IEM ASOS/AWOS backup.",
+                        station,
+                        nws_err
+                    );
+                    return Ok(iem_obs);
+                }
+            }
+            Err(nws_err)
+        }
+    }
 }
 
 pub async fn fetch_latest_afd(client: &Client, user_agent: &str, wfo: &str) -> Result<String> {

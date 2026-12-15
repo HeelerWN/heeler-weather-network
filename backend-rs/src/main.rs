@@ -585,7 +585,8 @@ async fn home_handler(
     );
 
     if !q.force_refresh {
-        if let Some(cached) = state.cache.get_fresh::<HomeResponse>(&cache_key) {
+        if let Some(mut cached) = state.cache.get_fresh::<HomeResponse>(&cache_key) {
+            refresh_live_current_conditions(&state, &mut cached).await;
             return (StatusCode::OK, Json(json!(cached)));
         }
     }
@@ -597,7 +598,8 @@ async fn home_handler(
             (StatusCode::OK, Json(json!(resp)))
         }
         Err(err) => {
-            if let Some(stale) = state.cache.get_stale::<HomeResponse>(&cache_key) {
+            if let Some(mut stale) = state.cache.get_stale::<HomeResponse>(&cache_key) {
+                refresh_live_current_conditions(&state, &mut stale).await;
                 return (StatusCode::OK, Json(json!(stale)));
             }
             (
@@ -606,6 +608,84 @@ async fn home_handler(
             )
         }
     }
+}
+
+/// Overlays a live ASOS/AWOS station observation onto a cached HomeResponse (zero Open-Meteo/AI quota)
+/// so current temp, feels-like, dewpoint, wind, and today's high/low stay fresh within ~5 minutes
+/// even while the 7-day forecast and AI briefing remain cached.
+fn apply_live_obs_overlay(resp: &mut HomeResponse, obs: &services::nws::NwsObs) {
+    let Some(live_temp_f) = obs.temp_f else {
+        return;
+    };
+
+    // Never overwrite a newer observation with an older cached observation.
+    let existing_ts = resp
+        .current
+        .observed_at
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp());
+    let incoming_ts = obs
+        .observed_at
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp());
+    if let (Some(old_t), Some(new_t)) = (existing_ts, incoming_ts) {
+        if new_t < old_t {
+            return;
+        }
+    }
+
+    let rh = obs.humidity_pct.unwrap_or(resp.current.humidity_pct);
+    let wind_mph = obs.wind_mph.unwrap_or(resp.current.wind_mph).max(0.0);
+    let dew_f = obs
+        .dewpoint_f
+        .unwrap_or_else(|| services::ensemble::compute_dewpoint_f(live_temp_f, rh as f64))
+        .min(live_temp_f);
+    let feels_f = services::ensemble::compute_feels_like_f(live_temp_f, rh as f64, wind_mph);
+
+    resp.current.temp_f = (live_temp_f * 10.0).round() / 10.0;
+    resp.current.feels_like_f = (feels_f * 10.0).round() / 10.0;
+    resp.current.humidity_pct = rh;
+    resp.current.dewpoint_f = (dew_f * 10.0).round() / 10.0;
+    resp.current.wind_mph = (wind_mph * 10.0).round() / 10.0;
+    if let Some(ref wd) = obs.wind_dir {
+        resp.current.wind_dir = wd.clone();
+    }
+    if let Some(ref desc) = obs.description {
+        resp.current.condition = desc.clone();
+    }
+    if obs.observed_at.is_some() {
+        resp.current.observed_at = obs.observed_at.clone();
+    }
+
+    // Keep Today's High/Low anchored to live observed temperature so bounds never contradict outside reality.
+    let ot_i = live_temp_f.round() as i32;
+    let anchor_day = |day: &mut models::DailyForecast| {
+        if day.high_max_f < ot_i {
+            day.high_max_f = ot_i;
+            day.high_min_f = day.high_min_f.min(day.high_max_f - 1);
+        }
+        if day.low_min_f > ot_i {
+            day.low_min_f = ot_i;
+            day.low_max_f = day.low_max_f.max(day.low_min_f + 1);
+        }
+    };
+    anchor_day(&mut resp.today);
+    if let Some(first_day) = resp.weekly.first_mut() {
+        anchor_day(first_day);
+    }
+}
+
+async fn refresh_live_current_conditions(state: &Arc<AppState>, resp: &mut HomeResponse) {
+    let (live_obs, live_alerts) = tokio::join!(
+        get_cached_obs(state, &resp.location.asos_station),
+        get_cached_domain_alerts(state, &resp.location),
+    );
+    if let Some(obs) = live_obs {
+        apply_live_obs_overlay(resp, &obs);
+    }
+    resp.alerts = live_alerts;
 }
 
 async fn get_cached_domain_alerts(state: &Arc<AppState>, loc: &LocationSpec) -> Vec<models::AlertItem> {
@@ -651,7 +731,7 @@ async fn get_cached_obs(state: &Arc<AppState>, station: &str) -> Option<services
     }
     match services::nws::fetch_latest_obs(&state.http, &state.cfg.nws_user_agent, station).await {
         Ok(obs) => {
-            state.cache.set(&key, &obs, 600); // 10-min ASOS station cache
+            state.cache.set(&key, &obs, 300); // 5-min live ASOS/AWOS station cache
             Some(obs)
         }
         Err(_) => state.cache.get_stale::<services::nws::NwsObs>(&key),
@@ -2203,5 +2283,129 @@ mod tests {
         assert!(!area_matches_county("Whitehall, AR; Jefferson, AR", "White"));
         assert!(area_matches_county("Pulaski County", "Pulaski"));
         assert!(!area_matches_county("Pulaski County", ""));
+    }
+
+    #[test]
+    fn live_obs_overlay_refreshes_stale_temp_and_feels_like_without_regressing() {
+        let mut home = HomeResponse {
+            meta: FailoverMeta {
+                source_mode: "heeler_ai".into(),
+                ai_active: true,
+                ai_model: Some("gemma4:26b".into()),
+                fallback_reason: None,
+                generated_at: "2026-12-15T03:10:00Z".into(),
+                models_used: vec![],
+            },
+            location: find_location(Some("beebe-ar")),
+            current: models::CurrentConditions {
+                temp_f: 35.6,
+                feels_like_f: 30.7,
+                humidity_pct: 80,
+                dewpoint_f: 30.0,
+                wind_mph: 5.0,
+                wind_dir: "N".into(),
+                condition: "Clear".into(),
+                uv_index: 0.0,
+                observation_station: "KSRC".into(),
+                observed_at: Some("2026-12-15T02:45:00Z".into()),
+                heat_risk_level: None,
+                heat_risk_label: None,
+                wbgt_f: None,
+            },
+            today: models::DailyForecast {
+                date: "2026-12-14".into(),
+                day_label: "Today".into(),
+                high_min_f: 41,
+                high_max_f: 44,
+                low_min_f: 34,
+                low_max_f: 36,
+                condition: "Clear".into(),
+                icon: "clear".into(),
+                precip_chance_pct: 0,
+                precip_type: "none".into(),
+                humidity_min_pct: 55,
+                humidity_max_pct: 90,
+                uv_index_max: Some(3.0),
+                sunrise: None,
+                sunset: None,
+                special_events: vec![],
+                confidence_pct: 85,
+            },
+            severe_summary: models::SevereSummaryCard {
+                tornado_prob_pct: 0,
+                tornado_intensity: 0,
+                wind_prob_pct: 0,
+                wind_intensity: 0,
+                hail_prob_pct: 0,
+                hail_intensity: 0,
+                headline: "Quiet".into(),
+                arrival_window: None,
+                end_window: None,
+                spc_category: "NONE".into(),
+            },
+            ai_briefing: AiBriefing {
+                headline: "Calm night".into(),
+                summary: "Clear".into(),
+                model_reasoning: "Blended".into(),
+                special_events: vec![],
+                confidence_note: "High".into(),
+            },
+            alerts: vec![],
+            hourly: vec![],
+            weekly: vec![],
+            model_weights: vec![],
+            on_this_day: None,
+        };
+
+        // Newer live ASOS obs drops to 32.0°F with 8 mph wind -> wind chill ~24.8°F and low anchored to 32
+        let newer = services::nws::NwsObs {
+            temp_f: Some(32.0),
+            dewpoint_f: Some(29.5),
+            humidity_pct: Some(90),
+            wind_mph: Some(8.0),
+            wind_dir: Some("NW".into()),
+            description: Some("Clear".into()),
+            observed_at: Some("2026-12-15T04:15:00Z".into()),
+        };
+        apply_live_obs_overlay(&mut home, &newer);
+        assert_eq!(home.current.temp_f, 32.0);
+        assert!(home.current.feels_like_f < 26.0);
+        assert_eq!(home.current.wind_dir, "NW");
+        assert_eq!(home.today.low_min_f, 32);
+
+        // Older obs must NOT overwrite newer reading
+        let older = services::nws::NwsObs {
+            temp_f: Some(37.4),
+            dewpoint_f: Some(30.0),
+            humidity_pct: Some(75),
+            wind_mph: Some(2.0),
+            wind_dir: Some("S".into()),
+            description: Some("Clear".into()),
+            observed_at: Some("2026-12-15T03:00:00Z".into()),
+        };
+        apply_live_obs_overlay(&mut home, &older);
+        assert_eq!(home.current.temp_f, 32.0);
+    }
+
+    #[test]
+    fn iem_current_obs_json_parses_cleanly() {
+        let sample = json!({
+            "data": [{
+                "station": "SRC",
+                "utc_valid": "2026-12-15T03:56:00Z",
+                "tmpf": 34.0,
+                "dwpf": 31.0,
+                "relh": 88.6,
+                "sknt": 10.0,
+                "drct": 315.0,
+                "skyc1": "CLR"
+            }]
+        });
+        let obs = services::nws::parse_iem_current_obs(&sample).expect("parsed IEM obs");
+        assert_eq!(obs.temp_f, Some(34.0));
+        assert_eq!(obs.humidity_pct, Some(89));
+        assert!((obs.wind_mph.unwrap() - 11.5078).abs() < 0.01);
+        assert_eq!(obs.wind_dir.as_deref(), Some("NW"));
+        assert_eq!(obs.description.as_deref(), Some("Clear"));
     }
 }
