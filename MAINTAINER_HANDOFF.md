@@ -7,7 +7,7 @@
 ## 1. Project Identity & Non-Negotiable Rules
 
 - **Project Name:** Heeler Weather Network
-- **Live Public Domains:** `https://heelerwn.com` and `https://www.heelerwn.com` (live via Cloudflare Tunnel `heeler-weather` → `http://127.0.0.1:8000`, with optional Cloudflare Edge Worker in `edge-worker/`)
+- **Live Public Domains:** `https://heelerwn.com` and `https://www.heelerwn.com` (live via unified Cloudflare Worker + Static Assets `heeler-weather-edge-failover` auto-deployed from `main` → proxying `/api/*` with edge caching to Cloudflare Tunnel `https://origin.heelerwn.com` → `http://127.0.0.1:8000`, with automatic Cloudflare-edge live NWS/Mosaic failover during any home power or internet outage)
 - **Contact / Admin Email:** `admin@heelerwn.com` (Cloudflare Email Routing)
 - **GitHub Repository:** `https://github.com/HeelerWN/heeler-weather-network` (Public, MIT License)
 - **Desktop Releases URL:** `https://github.com/HeelerWN/heeler-weather-network/releases/latest` (latest published release: `v1.0.5`)
