@@ -77,11 +77,13 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
           Rather than re-packaging single-source forecasts from existing weather websites, Heeler Weather Network
           blends a 6-model Physics + AI hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS (Euro), ECMWF AIFS (Euro AI),
           DWD ICON, and CMC RDPS+GEM) with 133-member probabilistic ensembles (Euro IFS-ENS, Euro AIFS-ENS, and NOAA GEFS),
+          applies custom Arkansas LightGBM ML-MOS bias calibration trained on multi-year Arkansas ASOS history,
           overlays live 5-minute readings from 110+ Arkansas &amp; border ASOS/AWOS weather stations (with rural spatial
           blending and 30-day Arkansas verification), pairs them directly with official NOAA NEXRAD Level II dual-pol radar (with live beam
           height), SPC Day 1–3 outlooks &amp; Mesoscale Discussions, WPC Flash Flood outlooks, UCAR/NOAA GFS severe
-          diagnostics, and EPA AirNow/Arkansas DEQ air-quality monitors, and synthesizes plain-English briefings on
-          self-hosted Free &amp; Open-Source Software (FOSS) AI hardware running a Rust backend.
+          diagnostics, and EPA AirNow/Arkansas DEQ air-quality monitors, and synthesizes plain-English briefings using
+          our custom Arkansas-trained FOSS meteorologist LLM (heeler-met:14b + local Meteorology RAG) on self-hosted
+          hardware running a Rust backend.
         </p>
 
         {/* Live System & Redundancy Health */}

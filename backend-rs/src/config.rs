@@ -45,7 +45,7 @@ impl AppConfig {
         let db_path = env::var("HEELER_DB_PATH")
             .unwrap_or_else(|_| format!("{}/heeler_cache.db", data_dir));
         let fallback_models: Vec<String> = env::var("HEELER_FALLBACK_MODELS")
-            .unwrap_or_else(|_| "qwen3.5:4b,qwen3.6:35b".into())
+            .unwrap_or_else(|_| "gemma4:26b,qwen3.6:35b,qwen3.5:4b".into())
             .split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -55,7 +55,7 @@ impl AppConfig {
             bind_addr: env::var("HEELER_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8000".into()),
             ollama_url: env::var("HEELER_OLLAMA_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:11434".into()),
-            primary_model: env::var("HEELER_PRIMARY_MODEL").unwrap_or_else(|_| "gemma4:26b".into()),
+            primary_model: env::var("HEELER_PRIMARY_MODEL").unwrap_or_else(|_| "heeler-met:14b".into()),
             fallback_models,
             fast_model: env::var("HEELER_FAST_MODEL").unwrap_or_else(|_| "qwen3.5:4b".into()),
             ollama_timeout_secs: env::var("HEELER_OLLAMA_TIMEOUT_SECS")

@@ -34,6 +34,8 @@ struct AppState {
     http: Client,
     cache: Arc<CacheStore>,
     vapid: Arc<services::webpush::VapidKeys>,
+    rag: Arc<services::rag::MeteorologyRag>,
+    ml_mos: Arc<services::ml_mos::MlMosEngine>,
     last_auto_refresh: RwLock<Option<String>>,
     last_verification_run: RwLock<Option<String>>,
     radar_sem: Arc<tokio::sync::Semaphore>,
@@ -172,12 +174,16 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let vapid = Arc::new(services::webpush::VapidKeys::load_or_create(&cfg.data_dir)?);
+    let rag = Arc::new(services::rag::MeteorologyRag::load(&cfg.data_dir));
+    let ml_mos = Arc::new(services::ml_mos::MlMosEngine::load(&cfg.data_dir));
 
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         http,
         cache,
         vapid,
+        rag,
+        ml_mos,
         last_auto_refresh: RwLock::new(None),
         last_verification_run: RwLock::new(None),
         radar_sem: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -1030,6 +1036,7 @@ async fn build_home_forecast(
             &state.cache,
             &loc,
             obs.as_ref(),
+            Some(&state.ml_mos),
         )
         .await
         {
@@ -1084,6 +1091,12 @@ async fn build_home_forecast(
                 ens.storm_end.clone(),
             );
 
+            let (_, _, dp_tag) = services::ai_analyst::arkansas_time_context();
+            let rag_chunks = state
+                .rag
+                .retrieve_for_forecast(&loc, &ens.today, &severe_summary, dp_tag, 3);
+            let rag_context = state.rag.format_prompt_context(&rag_chunks);
+
             match services::ai_analyst::synthesize_daily_briefing(
                 &state.http,
                 &effective_cfg,
@@ -1092,6 +1105,11 @@ async fn build_home_forecast(
                 &severe_summary,
                 &ens.model_weights,
                 afd.as_deref(),
+                if rag_context.is_empty() {
+                    None
+                } else {
+                    Some(rag_context.as_str())
+                },
             )
             .await
             {
@@ -1142,6 +1160,9 @@ async fn build_home_forecast(
                             "{}-Member Ensemble (Euro IFS/AIFS + GEFS)",
                             ens.ensemble_member_count
                         ));
+                    }
+                    if state.ml_mos.is_active() && data_tier == "open_meteo" {
+                        models_used.push("Arkansas ML-MOS (LightGBM)".into());
                     }
                     models_used.push(format!("Local AI ({})", ai_model_used));
 
@@ -1991,7 +2012,7 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         disclaimer: "Heeler Weather Network provides independent probabilistic weather guidance synthesized from NOAA/NWS, NBM, ECMWF IFS/AIFS (Euro), DWD ICON, CMC GEM, 133-member ensembles, MET Norway, UCAR/NSF THREDDS NOAA GFS, SPC Day 1–3 & Mesoscale Discussions, WPC Excessive Rainfall Outlooks, NEXRAD Level II, NWPS river gauges, EPA AirNow/AR DEQ, USDM, and Arkansas Forestry data using local FOSS AI models. For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.".into(),
         data_sources: vec![
             "NOAA / National Weather Service (api.weather.gov — 6 bordering WFOs: LZK, TSA, MEG, SHV, JAN, SGF + IBW Emergency/PDS alerts, HeatRisk, direct-sun WBGT & zero-quota gridpoint/QPF backup)".into(),
-            "6-Model Physics + AI Hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS (Euro), ECMWF AIFS (Euro AI), DWD ICON, CMC RDPS+GEM) & 133-Member Ensembles (51 Euro IFS-ENS + 51 Euro AIFS-ENS + 31 NOAA GEFS) with live ASOS High/Low anchoring + MET Norway Global ECMWF (Euro) Tier-3 backup".into(),
+            "6-Model Physics + AI Hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS (Euro), ECMWF AIFS (Euro AI), DWD ICON, CMC RDPS+GEM), Arkansas LightGBM ML-MOS Bias Calibration & 133-Member Ensembles (51 Euro IFS-ENS + 51 Euro AIFS-ENS + 31 NOAA GEFS) + MET Norway Global ECMWF (Euro) Tier-3 backup".into(),
             "NOAA Storm Prediction Center (SPC Day 1–3 Convective Outlooks, Hatched Significant Severe, Live Mesoscale Discussions, Day 1–2 Fire Weather Outlooks & Local Storm Reports)".into(),
             "NOAA Weather Prediction Center (WPC Day 1–3 Excessive Rainfall Flash Flood Outlooks & Winter Storm Severity Index WSSI)".into(),
             "UCAR / NSF Unidata THREDDS — Official NOAA GFS 0.25° & RAP 13km (Primary zero-quota Severe CAPE, 0–1/0–3 km Storm-Relative Helicity, 0°C Freezing Level AGL & Wind Gusts)".into(),
@@ -2001,7 +2022,7 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             "Iowa Environmental Mesonet (IEM) — 5-Minute Live 110+ Station Arkansas & Border ASOS/AWOS Mesh (Rural Spatial Blending & FAA Calm-Sensor QC), Rolling 30-Day AR_ASOS Verification Archive & Backup Storm-Based Warnings Mirror".into(),
             "U.S. Drought Monitor (NDMC / drought.gov) & Arkansas Department of Agriculture — Forestry Division (Wildfire Danger & County Burn Bans)".into(),
             "OpenStreetMap (ODbL 1.0) Basemaps, U.S. Census TIGER/Line Boundaries & 100% FOSS RFC 8291/8292 Web Push Alerts (zero ad/tracking SDKs)".into(),
-            "Local FOSS LLM Inference (Ollama MIT on Fedora 45: gemma4:26b primary with qwen3.5:4b & qwen3.6:35b automatic failover) — 100% Autonomous 24/7 Scheduler".into(),
+            "Local FOSS Meteorologist LLM (Ollama MIT on Fedora 45: custom QLoRA fine-tuned heeler-met:14b trained on Arkansas NWS AFDs & SPC MDs + Arkansas Operational Meteorology RAG, with gemma4:26b, qwen3.6:35b & qwen3.5:4b automatic failover) — 100% Autonomous 24/7 Scheduler".into(),
         ],
         verification: Some(scorecard),
     })

@@ -32,6 +32,13 @@ backend-rs/data/vapid_keys.json
 infra/scripts/ai-monitor.py
 infra/scripts/launch-ai-monitor.sh
 
+# Local ML/LLM training artifacts, downloaded datasets & weights (keep training/scripts/ tracked)
+training/.venv/
+training/data/
+training/models/
+training/output/
+training/checkpoints/
+
 # OS / Editor files
 .DS_Store
 Thumbs.db

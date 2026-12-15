@@ -130,6 +130,7 @@ pub async fn synthesize_daily_briefing(
     severe: &SevereSummaryCard,
     weights: &[ModelBiasEntry],
     afd_excerpt: Option<&str>,
+    rag_context: Option<&str>,
 ) -> Result<(AiBriefing, String)> {
     if cfg.force_nws_failover {
         return Err(anyhow!("Forced NWS failover enabled via config"));
@@ -153,6 +154,7 @@ pub async fn synthesize_daily_briefing(
     let afd_block = afd_excerpt
         .map(|t| t.chars().take(1400).collect::<String>())
         .unwrap_or_else(|| "Not available".into());
+    let rag_block = rag_context.unwrap_or("");
 
     let (local_time_str, daypart_desc, _) = arkansas_time_context();
 
@@ -170,7 +172,7 @@ VERIFIED MULTI-MODEL ENSEMBLE DATA (Today {date}):
 - Live ASOS Bias-Corrected Model Weights: {weights}
 - Independent Severe Diagnostics: Tornado {tp}% (Intensity {ti}/3), Wind {wp}% (Intensity {wi}/3), Hail {hp}% (Intensity {hi}/3), SPC Cat: {spc}
 - Synoptic Context (NWS {wfo} AFD excerpt): {afd}
-
+{rag}
 Respond ONLY as valid JSON with exactly these keys:
 {{
   "headline": "concise 6-12 word meteorological headline",
@@ -207,6 +209,7 @@ Respond ONLY as valid JSON with exactly these keys:
         spc = severe.spc_category,
         wfo = loc.wfo,
         afd = afd_block,
+        rag = rag_block,
         conf = today.confidence_pct,
     );
 
@@ -221,7 +224,7 @@ Respond ONLY as valid JSON with exactly these keys:
             "think": false,
             "stream": false,
             "options": {
-                "num_predict": 380,
+                "num_predict": 640,
                 "temperature": 0.25
             }
         });

@@ -303,6 +303,7 @@ pub async fn fetch_point_ensemble(
     cache: &CacheStore,
     loc: &LocationSpec,
     obs: Option<&NwsObs>,
+    ml_mos: Option<&crate::services::ml_mos::MlMosEngine>,
 ) -> Result<PointEnsembleResult> {
     let glat = snap_model_coord(loc.lat);
     let glon = snap_model_coord(loc.lon);
@@ -609,35 +610,24 @@ pub async fn fetch_point_ensemble(
             lo_max_f = lo_max_f * (1.0 - ens_w) + e133.low_p75 * ens_w;
         }
 
-        let mut high_min = (hi_min_f - hi_corr).round() as i32;
-        let mut high_max = ((hi_max_f - hi_corr).round() as i32).max(high_min + 2);
-        let mut low_min = (lo_min_f - lo_corr).round() as i32;
-        let mut low_max = ((lo_max_f - lo_corr).round() as i32).max(low_min + 2);
-
-        // On Today (d_idx == 0), anchor forecast bounds against live observed ASOS temperature
-        // so today's high/low range never contradicts the temperature already observed outside.
-        if d_idx == 0 {
-            if let Some(ot) = obs_temp {
-                let ot_i = ot.round() as i32;
-                if high_max < ot_i {
-                    high_max = ot_i;
-                    high_min = high_min.min(high_max - 1);
-                }
-                if low_min > ot_i {
-                    low_min = ot_i;
-                    low_max = low_max.max(low_min + 1);
-                }
-            }
-        }
-
         let day_h_start = d_idx * 24;
         let day_h_end = ((d_idx + 1) * 24).min(times.len());
         let mut day_rh_vals = Vec::new();
+        let mut day_dew_vals = Vec::new();
+        let mut day_wind_vals = Vec::new();
         let mut day_snow_in = 0.0_f64;
         for hi in day_h_start..day_h_end {
             let rhs_h = collect_indexed_models_at(hourly_obj, "relative_humidity_2m", hi);
             if let Some(m) = weighted_mean_indexed(&rhs_h, &w_temp) {
                 day_rh_vals.push(m);
+            }
+            let dews_h = collect_indexed_models_at(hourly_obj, "dew_point_2m", hi);
+            if let Some(dm) = weighted_mean_indexed(&dews_h, &w_temp) {
+                day_dew_vals.push(dm);
+            }
+            let winds_h = collect_indexed_models_at(hourly_obj, "wind_speed_10m", hi);
+            if let Some(wm) = weighted_mean_indexed(&winds_h, &w_temp) {
+                day_wind_vals.push(wm);
             }
             let snow_h = collect_indexed_models_at(hourly_obj, "snowfall", hi);
             if let Some(sm) = weighted_mean_indexed(&snow_h, &w_pcp) {
@@ -659,27 +649,109 @@ pub async fn fetch_point_ensemble(
         } else {
             (rh_min.round() as u8, rh_max.round() as u8)
         };
+        let day_rh_mean = if day_rh_vals.is_empty() {
+            65.0
+        } else {
+            day_rh_vals.iter().sum::<f64>() / day_rh_vals.len() as f64
+        };
+        let day_dew_mean = if day_dew_vals.is_empty() {
+            ((hi_min_f + lo_max_f) * 0.5) - 10.0
+        } else {
+            day_dew_vals.iter().sum::<f64>() / day_dew_vals.len() as f64
+        };
+        let day_wind_mean = if day_wind_vals.is_empty() {
+            7.0
+        } else {
+            day_wind_vals.iter().sum::<f64>() / day_wind_vals.len() as f64
+        };
 
         let psum_vals: Vec<f64> = psums.iter().map(|(_, v)| *v).collect();
         let mut p90_sum = percentile(&psum_vals, 0.9).unwrap_or(0.0);
         if let Some(e133) = ens_by_date.get(date_str) {
             p90_sum = p90_sum * 0.6 + e133.precip_p90 * 0.4;
         }
+        let ens_precip_mean = weighted_mean_indexed(&psums, &w_pcp).unwrap_or(0.0).max(0.0);
+        let wcode_vals: Vec<f64> = wcodes.iter().map(|(_, v)| *v).collect();
+        let wcode = dominant_wcode(&wcode_vals);
+        let cloud_est = match wcode {
+            0 => 10.0,
+            1 => 25.0,
+            2 => 55.0,
+            3 | 45 | 48 => 85.0,
+            _ => 90.0,
+        };
+
         // Blend NBM/GFS deterministic PoP with true 133-member multi-center wet-fraction probability (>= 0.01")
         // for superior Brier Skill Score on Days 1–7.
         let det_pop = weighted_mean_indexed(&pops, &w_pcp)
             .unwrap_or_else(|| if p90_sum >= 0.1 { 50.0 } else { 10.0 });
-        let blended_pop = match ens_by_date.get(date_str).and_then(|e| e.precip_wet_pct) {
+
+        // Apply verified Arkansas ML-MOS (LightGBM) conditional bias & wet-day calibration
+        let ml_adj = if let Some(mos) = ml_mos.filter(|m| m.is_active()) {
+            let ens_hi_mid = 0.5 * (hi_min_f + hi_max_f);
+            let ens_lo_mid = 0.5 * (lo_min_f + lo_max_f);
+            let gfs_hi = highs.iter().find(|(i, _)| *i == 0).map(|(_, v)| *v).unwrap_or(ens_hi_mid);
+            let nbm_hi = highs.iter().find(|(i, _)| *i == 1).map(|(_, v)| *v).unwrap_or(ens_hi_mid);
+            let gfs_lo = lows.iter().find(|(i, _)| *i == 0).map(|(_, v)| *v).unwrap_or(ens_lo_mid);
+            let nbm_lo = lows.iter().find(|(i, _)| *i == 1).map(|(_, v)| *v).unwrap_or(ens_lo_mid);
+            let doy = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+                .map(|d| chrono::Datelike::ordinal(&d))
+                .unwrap_or(180);
+            mos.predict_daily_adjustments(&crate::services::ml_mos::MlMosInput {
+                ens_high_f: ens_hi_mid,
+                ens_low_f: ens_lo_mid,
+                model_hi_spread_f: (nbm_hi - gfs_hi).abs(),
+                model_lo_spread_f: (nbm_lo - gfs_lo).abs(),
+                nbm_minus_gfs_hi_f: nbm_hi - gfs_hi,
+                nbm_minus_gfs_lo_f: nbm_lo - gfs_lo,
+                dewpoint_mean_f: day_dew_mean,
+                rh_mean_pct: day_rh_mean,
+                wind_mean_mph: day_wind_mean,
+                cloud_cover_pct: cloud_est,
+                ens_precip_in: ens_precip_mean,
+                det_pop_pct: det_pop,
+                day_of_year: doy,
+                lat: loc.lat,
+                lon: loc.lon,
+                lead_day: d_idx,
+            })
+        } else {
+            crate::services::ml_mos::MlMosAdjustment::default()
+        };
+
+        let mut high_min = (hi_min_f - hi_corr + ml_adj.high_delta_f).round() as i32;
+        let mut high_max = ((hi_max_f - hi_corr + ml_adj.high_delta_f).round() as i32).max(high_min + 2);
+        let mut low_min = (lo_min_f - lo_corr + ml_adj.low_delta_f).round() as i32;
+        let mut low_max = ((lo_max_f - lo_corr + ml_adj.low_delta_f).round() as i32).max(low_min + 2);
+
+        // On Today (d_idx == 0), anchor forecast bounds against live observed ASOS temperature
+        // so today's high/low range never contradicts the temperature already observed outside.
+        if d_idx == 0 {
+            if let Some(ot) = obs_temp {
+                let ot_i = ot.round() as i32;
+                if high_max < ot_i {
+                    high_max = ot_i;
+                    high_min = high_min.min(high_max - 1);
+                }
+                if low_min > ot_i {
+                    low_min = ot_i;
+                    low_max = low_max.max(low_min + 1);
+                }
+            }
+        }
+
+        let mut blended_pop = match ens_by_date.get(date_str).and_then(|e| e.precip_wet_pct) {
             Some(wet_pct) => {
                 let ens_pop_w = if d_idx == 0 { 0.35 } else { 0.50 };
                 det_pop * (1.0 - ens_pop_w) + wet_pct * ens_pop_w
             }
             None => det_pop,
         };
+        if let Some(mos_pop) = ml_adj.calibrated_pop_pct {
+            blended_pop = blended_pop * 0.65 + mos_pop * 0.35;
+        }
         let pop = blended_pop.round().clamp(0.0, 100.0) as u8;
 
-        let wcode_vals: Vec<f64> = wcodes.iter().map(|(_, v)| *v).collect();
-        let wcode = dominant_wcode(&wcode_vals);
         let rep_temp = (high_min + low_max) / 2;
         let (cond, icon) = wmo_code_to_label_icon(wcode, rep_temp, day_snow_in);
         let precip_type = classify_precip_type(wcode, low_min, high_max, day_snow_in, p90_sum);

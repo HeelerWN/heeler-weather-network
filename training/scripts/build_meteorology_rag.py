@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+"""
+Level 1: Build the Arkansas Operational Meteorology & AFD RAG Knowledge Base.
+
+1. Saves vetted, public-domain Arkansas meteorology playbooks (grounded in NOAA JetStream,
+   COMET MetEd, NWS Little Rock Climatology, SPC & WPC operational manuals) to
+   `backend-rs/data/meteorology_playbooks.json` (tracked in git).
+2. Fetches recent real archived NWS Little Rock (AFDLZK), Tulsa (AFDTSA), Memphis (AFDMEG),
+   and Shreveport (AFDSHV) synoptic Key Messages & Discussions from IEM public archives.
+3. Embeds every chunk locally using Ollama `nomic-embed-text:latest` into
+   `backend-rs/data/meteorology_rag.db` (SQLite vector store read directly by Rust!).
+"""
+
+import json
+import os
+import re
+import sqlite3
+import struct
+import sys
+import time
+from pathlib import Path
+
+import requests
+
+ROOT = Path(__file__).resolve().parents[2]
+DATA_DIR = ROOT / "backend-rs" / "data"
+PLAYBOOKS_JSON = DATA_DIR / "meteorology_playbooks.json"
+RAG_DB = DATA_DIR / "meteorology_rag.db"
+OLLAMA_URL = os.environ.get("HEELER_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+EMBED_MODEL = "nomic-embed-text:latest"
+
+CURATED_PLAYBOOKS = [
+    {
+        "id": "ar-terrain-fall-line",
+        "topic": "Arkansas Fall Line & Central Transition (White, Pulaski, Lonoke, Faulkner)",
+        "regimes": ["temperature", "frost", "fog", "winter", "severe", "general"],
+        "source": "NWS Little Rock Climatology / NOAA JetStream",
+        "content": (
+            "Central Arkansas sits along the Fall Line separating the Interior Highlands (Ozarks/Ouachitas) "
+            "from the flat Mississippi Alluvial Plain (Delta). On clear, calm nights following dry cold fronts, "
+            "cold air drains off the foothills into sheltered valleys across White, Cleburne, Faulkner, and Conway "
+            "counties—often dropping rural temperatures 2 to 5°F colder than airport tarmac sensors and NWP model guidance. "
+            "In winter storms, the Fall Line (roughly I-30 to US-67/167 from Arkadelphia through Little Rock and Beebe/Searcy "
+            "to Newport) is frequently the sharp rain/freezing-rain/sleet transition boundary."
+        ),
+    },
+    {
+        "id": "ar-terrain-ozarks-boston",
+        "topic": "Ozark Plateau & Boston Mountains (NW & North-Central AR)",
+        "regimes": ["snow", "ice", "precip", "flood", "temperature", "wind"],
+        "source": "NWS Little Rock & NWS Tulsa Operational Guidance",
+        "content": (
+            "Elevations across the Boston Mountains and Ozark Plateau reach 1,800 to 2,500+ ft, roughly 1,500 ft above "
+            "the Arkansas River Valley and Delta. Standard moist/dry lapse rates yield temperatures 3 to 6°F cooler aloft "
+            "during windy/cloudy regimes, turning marginal valley rain into accumulating snow or heavy freezing rain on "
+            "Ozark ridges (I-49, US-65, AR-7). Southerly moist flow up the southern Ozark escarpment creates strong "
+            "orographic lift, enhancing heavy rain totals and rapid flash flooding in steep creek basins."
+        ),
+    },
+    {
+        "id": "ar-terrain-ouachitas",
+        "topic": "Ouachita Mountains & Mount Magazine (West-Central & SW AR)",
+        "regimes": ["flood", "snow", "ice", "temperature", "wind", "severe"],
+        "source": "NWS Little Rock / NWS Shreveport Operational Guidance",
+        "content": (
+            "The east-west ridges of the Ouachita Mountains (Polk, Montgomery, Garland, Scott, Yell, Logan counties) "
+            "force strong orographic lift whenever warm, humid Gulf air flows northward ahead of a trough—producing "
+            "localized rainfall maxima and rapid low-water crossing flash floods around Mena, Mount Ida, and Hot Springs. "
+            "In winter, Mount Magazine (2,753 ft) and Rich Mountain frequently ice over or accumulate snow hours before "
+            "lower elevations along the Arkansas River Valley."
+        ),
+    },
+    {
+        "id": "ar-terrain-river-valley",
+        "topic": "Arkansas River Valley Channeling & Fog (Fort Smith to Little Rock)",
+        "regimes": ["fog", "wind", "temperature", "heat", "severe"],
+        "source": "NWS Little Rock & NWS Tulsa Climatology",
+        "content": (
+            "The Arkansas River Valley (Fort Smith, Clarksville, Russellville, Morrilton, Conway) channels surface winds "
+            "east-west along the valley axis and traps shallow moisture overnight. Following rain or under light winds "
+            "near sunrise, dense river-valley radiation fog frequently develops along I-40 and river bridges. In summer, "
+            "downslope compression and valley moisture retention can boost heat index values sharply."
+        ),
+    },
+    {
+        "id": "ar-terrain-delta-crowleys",
+        "topic": "Mississippi Delta & Crowley's Ridge (East & NE AR)",
+        "regimes": ["severe", "tornado", "wind", "flood", "heat", "fog"],
+        "source": "NWS Memphis & NWS Little Rock Operational Guidance",
+        "content": (
+            "The flat, open Mississippi Delta (Jonesboro, Blytheville, West Memphis, Forrest City, Stuttgart, Helena, "
+            "Pine Bluff) offers minimal surface friction, allowing straight-line wind gusts, bow echoes, and supercells "
+            "to sustain high momentum with fewer terrain disruptions. Rich agricultural evapotranspiration in late spring "
+            "and summer pools high dewpoints (72–78°F), fueling extreme Heat Index / WBGT values and rapid afternoon CAPE "
+            "destabilization. Crowley's Ridge provides subtle localized convergence and low-level boundary interactions."
+        ),
+    },
+    {
+        "id": "severe-hslc-cool-season",
+        "topic": "High-Shear, Low-CAPE (HSLC) Cool-Season Tornadoes in Arkansas",
+        "regimes": ["severe", "tornado", "wind", "night"],
+        "source": "NOAA SPC / CSTAR HSLC Research",
+        "content": (
+            "From November through early April, Arkansas frequently experiences High-Shear, Low-CAPE (HSLC) severe "
+            "outbreaks where MLCAPE is modest (100–500 J/kg) yet 0–1 km Storm-Relative Helicity exceeds 150–300 m²/s² "
+            "with strong low-level shear. Even modest instability can spin up fast-moving QLCS mesovortex tornadoes and "
+            "damaging winds with minimal lightning and very short warning lead times. Never dismiss tornado risk in "
+            "Arkansas solely because CAPE is under 500 J/kg when SRH is elevated."
+        ),
+    },
+    {
+        "id": "severe-nocturnal-llj",
+        "topic": "Nocturnal Low-Level Jet (LLJ) & After-Dark Tornado Danger",
+        "regimes": ["severe", "tornado", "night"],
+        "source": "NOAA SPC / NSSL Mid-South Tornado Climatology",
+        "content": (
+            "Arkansas lies in the heart of the Mid-South nocturnal tornado maximum. After sunset, a strengthening "
+            "southerly 850 mb Low-Level Jet (40–60+ kt) dramatically enlarges low-level hodographs and boosts 0–1 km SRH "
+            "even as surface heating ends. Nighttime tornadoes in Arkansas carry more than double the fatality rate of "
+            "daytime tornadoes because residents are asleep and storms are rain-wrapped and invisible. Emphasize having "
+            "NOAA Weather Radio and mobile wireless/push alerts enabled with Do Not Disturb bypassed before bedtime."
+        ),
+    },
+    {
+        "id": "severe-supercell-cap-bust",
+        "topic": "Elevated Mixed Layer (EML) Capping Inversion & Conditional Severe Risk",
+        "regimes": ["severe", "tornado", "hail", "wind"],
+        "source": "NOAA SPC Forecasting Reference",
+        "content": (
+            "When a strong warm layer aloft (capping inversion / CIN) sits over high-CAPE, high-shear air in Arkansas, "
+            "storm coverage can remain sparse or fail to initiate—creating a 'conditional' severe threat. However, any "
+            "isolated supercell that does breach the cap along a dryline, outflow boundary, or warm front encounters "
+            "uncontested inflow and can rapidly produce very large hail (2+ inches) and strong, long-track tornadoes. "
+            "Clearly explain the difference between low storm coverage and high storm intensity when capped."
+        ),
+    },
+    {
+        "id": "severe-bow-echo-derecho",
+        "topic": "Bow Echoes, Squall Lines (QLCS) & Damaging Straight-Line Winds",
+        "regimes": ["severe", "wind", "tornado"],
+        "source": "NOAA SPC / COMET MetEd Mesoscale Convective Systems",
+        "content": (
+            "Linear squall lines and surging bow echoes crossing Arkansas from Oklahoma/Missouri often produce widespread "
+            "60–80 mph straight-line wind damage (comparable to EF0–EF1 tornado damage) along with quick, embedded "
+            "spin-up tornadoes along the leading edge where line surges bow northeastward. Rear-inflow jets (RIJ) on "
+            "NEXRAD Base Velocity and mid-level convergence signatures signal imminent damaging wind gusts."
+        ),
+    },
+    {
+        "id": "severe-hail-freezing-level",
+        "topic": "Large Hail Potential & Freezing Level (0°C AGL)",
+        "regimes": ["severe", "hail"],
+        "source": "NOAA SPC / NSSL Hail Forecasting Guidance",
+        "content": (
+            "Large hail requires strong updrafts (high CAPE, steep mid-level lapse rates >= 7°C/km) combined with "
+            "favorable freezing levels (0°C height roughly 9,000–12,500 ft AGL; lower freezing levels allow more hail "
+            "to survive melting before reaching the ground). Very high freezing levels (> 14,500 ft AGL) melt smaller "
+            "hailstones into heavy rain unless updrafts are extreme. Hail >= 2 inches (hen egg+) constitutes Significant "
+            "Severe (SPC hatched risk) capable of roof and vehicle destruction."
+        ),
+    },
+    {
+        "id": "severe-spc-md-ibw",
+        "topic": "SPC Mesoscale Discussions, Watches vs. Warnings & NWS Impact-Based Warnings",
+        "regimes": ["severe", "tornado", "wind", "hail", "flood"],
+        "source": "NOAA NWS / SPC Operational Definitions",
+        "content": (
+            "An SPC Mesoscale Discussion (MD) signals emerging storm organization 1 to 3 hours before a Watch or major "
+            "escalation. A Watch means conditions are favorable across a broad area; a Warning means life-threatening "
+            "weather is imminent or occurring in a specific storm polygon. NWS Impact-Based Warning (IBW) escalation "
+            "tags carry critical urgency: Considerable (80+ mph wind or 2+ in hail / confirmed tornado), Destructive "
+            "(80+ mph baseball hail / flash flood catastrophe), and Tornado or Flash Flood Emergency (rare, catastrophic "
+            "threat to life—seek lowest interior shelter immediately)."
+        ),
+    },
+    {
+        "id": "winter-warm-nose-ptypes",
+        "topic": "Arkansas Winter Precipitation Types: Snow vs. Sleet vs. Freezing Rain",
+        "regimes": ["winter", "snow", "ice", "sleet", "precip"],
+        "source": "NOAA WPC / NWS Little Rock Winter Weather Guide",
+        "content": (
+            "Arkansas winter storms frequently feature shallow Arctic cold air near the surface overridden by warm, "
+            "moist Gulf air around 850 mb (4,500–5,000 ft): (1) Entire column <= 32°F produces snow; (2) A shallow warm "
+            "nose (+1 to +3°C) above a deep, cold sub-freezing surface layer melts snow partially and refreezes it into "
+            "sleet pellets (pingers); (3) A prominent warm nose (> +3°C) above a thin sub-freezing surface layer (<= 32°F) "
+            "melts snow completely into supercooled rain that freezes on contact as destructive freezing rain (glaze ice). "
+            "A 1 to 2°F shift in the warm nose or surface temp completely changes impacts."
+        ),
+    },
+    {
+        "id": "winter-ice-storm-threshold",
+        "topic": "Freezing Rain Ice Accretion Thresholds & Power Outage Impacts",
+        "regimes": ["winter", "ice", "precip"],
+        "source": "NOAA WPC / NWS Ice Storm Impact Scale",
+        "content": (
+            "Even a light glaze (0.01–0.10 inch) turns bridges, overpasses, and untreated roads treacherous immediately. "
+            "At 0.25 inch (1/4 inch) of radial ice accretion—the official NWS Ice Storm Warning threshold—weight on "
+            "pine/oak limbs and power lines causes widespread tree breakage and multi-day power outages, especially if "
+            "paired with winds >= 15 mph. At >= 0.50 inch, catastrophic grid and tree damage occurs across Arkansas."
+        ),
+    },
+    {
+        "id": "winter-shallow-arctic-cold-pool",
+        "topic": "Shallow Arctic Air Masses & Model Warm Bias in Arkansas Winters",
+        "regimes": ["winter", "temperature", "ice", "snow"],
+        "source": "NWS Little Rock Winter Forecasting Experience",
+        "content": (
+            "Global models (especially GFS and ECMWF) frequently erode shallow Arctic cold pools too quickly over the "
+            "Southern Plains and Arkansas, mixing out cold surface air 6 to 12 hours too soon. High-resolution mesoscale "
+            "models (HRRR 3km, NAM-3km) and live ASOS surface temperature trends handle dense, shallow sub-freezing air "
+            "far better. When wet-bulb temperatures are below freezing ahead of incoming rain, evaporational cooling can "
+            "rapidly drop temperatures from 36–38°F down to 31–32°F once precipitation starts."
+        ),
+    },
+    {
+        "id": "winter-black-ice-refreeze",
+        "topic": "Overnight Black Ice & Refreeze Risk After Daytime Melt",
+        "regimes": ["winter", "temperature", "frost", "ice"],
+        "source": "NWS Little Rock Travel Safety Guidance",
+        "content": (
+            "Whenever wet pavement, melting snowpack, or standing runoff coincides with clearing skies and temperatures "
+            "falling below 32°F after sunset, invisible black ice forms first on elevated bridges, overpasses, and shaded "
+            "rural roads—even when air temperature reads 33–34°F due to radiative surface cooling."
+        ),
+    },
+    {
+        "id": "flood-training-flash-flood",
+        "topic": "Training Thunderstorms, Slow-Moving MCSs & Flash Flooding",
+        "regimes": ["flood", "precip", "severe"],
+        "source": "NOAA WPC Excessive Rainfall Outlook Guide",
+        "content": (
+            "Flash flooding is the #1 weather-related killer in many years across the U.S. In Arkansas, back-building "
+            "or 'training' thunderstorms aligned parallel to a stalled front can drop 2 to 4+ inches per hour over the "
+            "same watershed. WPC Excessive Rainfall Outlook (ERO) Slight (2/4), Moderate (3/4), and High (4/4) risks "
+            "correlate directly with widespread water rescues—especially in Ozark/Ouachita steep hollows and urban "
+            "drainage corridors around Little Rock, Conway, Jonesboro, and Fort Smith. Turn Around, Don't Drown."
+        ),
+    },
+    {
+        "id": "flood-river-lag",
+        "topic": "Arkansas River Basins & Delayed Crest River Flooding",
+        "regimes": ["flood", "precip"],
+        "source": "NOAA NWPS / LMRFC River Forecast Guidance",
+        "content": (
+            "While small creeks in the Ozarks and Ouachitas flood within 1–3 hours of heavy rain, major Arkansas rivers "
+            "(White, Black, Cache, Little Red, Ouachita, Red, and Arkansas Rivers) collect upstream runoff from Missouri, "
+            "Oklahoma, and Kansas and can continue rising to Action, Minor, Moderate, or Major flood stage 2 to 7 days "
+            "after local skies have cleared."
+        ),
+    },
+    {
+        "id": "heat-dewpoint-wbgt",
+        "topic": "Arkansas Summer Heat, Gulf Dewpoints, HeatRisk (0–4) & WBGT",
+        "regimes": ["heat", "temperature", "humidity"],
+        "source": "NOAA NWS / CDC HeatRisk & WBGT Guidance",
+        "content": (
+            "In Arkansas summers, moisture streaming off the Gulf of Mexico plus Delta crop evapotranspiration routinely "
+            "pushes dewpoints to 70–78°F ('oppressive' to 'miserable'). High overnight lows (>= 75°F) prevent the body "
+            "from recovering—driving NWS/CDC HeatRisk Level 3 (Major) and Level 4 (Extreme). Remember that standard Heat "
+            "Index assumes shade, while Wet Bulb Globe Temperature (WBGT) measures direct-sunlight heat stress for "
+            "outdoor workers and student athletes (WBGT >= 86°F is high stress; >= 90°F is extreme danger)."
+        ),
+    },
+    {
+        "id": "fire-post-frontal-burn-ban",
+        "topic": "Arkansas Wildfire Danger, Post-Frontal Dry Wind & Burn Bans",
+        "regimes": ["wildfire", "wind", "drought"],
+        "source": "Arkansas Forestry Division / NOAA SPC Fire Weather",
+        "content": (
+            "Arkansas wildfire danger peaks during late winter/early spring (before green-up when dead leaf litter and "
+            "cured grasses are abundant) and late summer/autumn droughts. The classic dangerous setup is a dry cold front "
+            "bringing relative humidity below 30–35% paired with sustained winds >= 15 mph (gusts 20–30+ mph). Even a "
+            "single spark or escaped debris burn spreads rapidly in timber and pasture; always check county burn bans."
+        ),
+    },
+    {
+        "id": "temp-radiational-cooling",
+        "topic": "Clear-Sky Calm Radiational Cooling & Model Warm Bias",
+        "regimes": ["temperature", "frost", "freeze", "night"],
+        "source": "NOAA JetStream / COMET MetEd Boundary Layer Physics",
+        "content": (
+            "On clear nights with dry air (low dewpoint) and light or calm winds (< 5 mph), the ground radiates heat "
+            "rapidly to space, forming a sharp surface temperature inversion. Global weather models often under-predict "
+            "this cooling by 2 to 5°F in rural Arkansas hollows and open fields, causing frost or freeze conditions "
+            "(<= 32°F) even when standard guidance forecasts mid-30s. High-pressure ridges directly overhead maximize "
+            "radiational cooling right around sunrise."
+        ),
+    },
+    {
+        "id": "precip-pop-meaning",
+        "topic": "Probability of Precipitation (PoP) Interpretation",
+        "regimes": ["precip", "general"],
+        "source": "NOAA NWS Official PoP Definition",
+        "content": (
+            "Probability of Precipitation (PoP = Confidence × Areal Coverage) expresses the likelihood that at least "
+            "0.01 inch of measurable liquid-equivalent rain or snow falls at a specific point during the period. "
+            "A 40% PoP does NOT mean it will rain 40% of the day; it can mean 80% confidence that scattered storms "
+            "cover 50% of the county (quick downpours for half of residents, dry for the rest)."
+        ),
+    },
+    {
+        "id": "models-physics-vs-ai",
+        "topic": "How Our 6-Model Physics + AI Hybrid & 133-Member Ensembles Work Together",
+        "regimes": ["general", "temperature", "precip", "severe"],
+        "source": "Heeler Weather Network / NOAA MDL & ECMWF Verification",
+        "content": (
+            "Short-range (0–18 hours): High-resolution convective-allowing models (NOAA HRRR 3km, NOAA NBM 2.5km) lead "
+            "on mesoscale fronts, boundary-layer cooling, and storm timing. Medium-range (Days 2–7): ECMWF AIFS (Euro AI) "
+            "and ECMWF IFS (Euro physics) lead synoptic pattern and 2m temperature skill, while physics models + NBM "
+            "preserve sharp rainfall peaks that AI MSE-trained models can blur. The 133-member ensemble (51 Euro IFS-ENS "
+            "+ 51 Euro AIFS-ENS + 31 NOAA GEFS) quantifies true forecast spread and confidence."
+        ),
+    },
+    {
+        "id": "radar-beam-height-overshoot",
+        "topic": "NEXRAD Radar Beam Height & Overshooting Low-Level Tornado Circulation",
+        "regimes": ["severe", "tornado", "radar"],
+        "source": "NOAA WDTB / NWS Radar Operations Center",
+        "content": (
+            "Because Earth curves away beneath a tilted radar beam (4/3-Earth effective radius refraction), NEXRAD's "
+            "lowest 0.5° sweep climbs above 8,000–12,000 ft AGL once a storm is 90–120+ miles from the radar site "
+            "(for example, north-central Ozarks or southeast Arkansas between KLZK, KSRX, KSGF, KNQA, and KDGX). "
+            "At beam heights >= 10,000 ft AGL, radar sees mid-level storm rotation rather than the ground-level tornado "
+            "circulation—so low-level debris or weak tornadoes can occur beneath the beam."
+        ),
+    },
+    {
+        "id": "frost-freeze-agriculture",
+        "topic": "Arkansas Spring Frost / Freeze Advisories & Dewpoint Floor",
+        "regimes": ["frost", "freeze", "temperature"],
+        "source": "NWS Little Rock Agricultural & Frost Climatology",
+        "content": (
+            "Patchy frost forms when air temp reaches 33–36°F under clear skies and calm wind because grass and leaf "
+            "surfaces cool several degrees below the 2-meter sensor. Overnight temperatures rarely fall far below the "
+            "evening dewpoint unless drier air advects in—once temp reaches dewpoint, condensation (dew or fog) releases "
+            "latent heat and slows further cooling."
+        ),
+    },
+]
+
+
+def fetch_recent_nws_afd_snippets():
+    """Fetch recent public-domain NWS Area Forecast Discussions for AR WFOs to enrich RAG with live regional phrasing."""
+    wfo_pils = [
+        ("AFDLZK", "NWS Little Rock AR"),
+        ("AFDTSA", "NWS Tulsa OK (NW AR)"),
+        ("AFDMEG", "NWS Memphis TN (East AR)"),
+        ("AFDSHV", "NWS Shreveport LA (SW AR)"),
+    ]
+    docs = []
+    for pil, label in wfo_pils:
+        try:
+            url = f"https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil={pil}&limit=4&fmt=text"
+            r = requests.get(url, timeout=15)
+            if r.status_code != 200 or len(r.text) < 200:
+                continue
+            # Split products by control char or FXUS header
+            parts = re.split(r"\x01|\x03|(?=FXUS6\d\s+K[A-Z]{3})", r.text)
+            kept = 0
+            for idx, part in enumerate(parts):
+                if "AREA FORECAST DISCUSSION" not in part.upper():
+                    continue
+                # Extract KEY MESSAGES or SHORT TERM / SYNOPSIS section
+                m = re.search(
+                    r"\.(?:KEY MESSAGES|SYNOPSIS|SHORT TERM)[^\n]*\n(.*?)(?:\n\n&&|\n\.[A-Z ]+\.\.\.|$)",
+                    part,
+                    re.S | re.I,
+                )
+                if not m:
+                    continue
+                snippet = re.sub(r"\s+", " ", m.group(1)).strip()
+                if len(snippet) < 120:
+                    continue
+                snippet = snippet[:700]
+                docs.append(
+                    {
+                        "id": f"afd-{pil.lower()}-{kept}",
+                        "topic": f"Recent {label} Forecaster Discussion",
+                        "regimes": ["synoptic", "general", "afd"],
+                        "source": f"{label} ({pil}) via IEM Public Archive",
+                        "content": snippet,
+                    }
+                )
+                kept += 1
+                if kept >= 2:
+                    break
+        except Exception as e:
+            print(f"[warn] AFD fetch {pil} failed: {e}", file=sys.stderr)
+    return docs
+
+
+def embed_text(text: str) -> list[float]:
+    resp = requests.post(
+        f"{OLLAMA_URL}/api/embeddings",
+        json={"model": EMBED_MODEL, "prompt": text},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    emb = resp.json().get("embedding")
+    if not emb or len(emb) < 64:
+        raise RuntimeError(f"Invalid embedding length from Ollama: {len(emb or [])}")
+    return emb
+
+
+def main():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    # Save curated playbooks to git-tracked JSON
+    with open(PLAYBOOKS_JSON, "w", encoding="utf-8") as f:
+        json.dump(CURATED_PLAYBOOKS, f, indent=2)
+    print(f"Saved {len(CURATED_PLAYBOOKS)} curated playbooks to {PLAYBOOKS_JSON}")
+
+    afd_docs = fetch_recent_nws_afd_snippets()
+    print(f"Fetched {len(afd_docs)} recent Arkansas WFO AFD synoptic excerpts")
+
+    all_docs = CURATED_PLAYBOOKS + afd_docs
+
+    if RAG_DB.exists():
+        RAG_DB.unlink()
+
+    conn = sqlite3.connect(RAG_DB)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute(
+        """
+        CREATE TABLE rag_chunks (
+            id TEXT PRIMARY KEY,
+            topic TEXT NOT NULL,
+            regimes TEXT NOT NULL,
+            source TEXT NOT NULL,
+            content TEXT NOT NULL,
+            embed_dim INTEGER NOT NULL,
+            embedding BLOB NOT NULL
+        )
+        """
+    )
+
+    t0 = time.time()
+    for doc in all_docs:
+        embed_input = f"{doc['topic']}. Regimes: {', '.join(doc['regimes'])}. {doc['content']}"
+        vec = embed_text(embed_input)
+        # L2-normalize before saving so Rust cosine similarity is a fast dot product
+        norm = sum(x * x for x in vec) ** 0.5
+        if norm > 0:
+            vec = [x / norm for x in vec]
+        blob = struct.pack(f"<{len(vec)}f", *vec)
+        conn.execute(
+            "INSERT OR REPLACE INTO rag_chunks (id, topic, regimes, source, content, embed_dim, embedding) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                doc["id"],
+                doc["topic"],
+                ",".join(doc["regimes"]),
+                doc["source"],
+                doc["content"],
+                len(vec),
+                blob,
+            ),
+        )
+    conn.commit()
+    conn.close()
+    print(
+        f"Built SQLite RAG vector store {RAG_DB} with {len(all_docs)} embedded chunks "
+        f"({RAG_DB.stat().st_size / 1024:.1f} KB) in {time.time() - t0:.2f}s!"
+    )
+
+
+if __name__ == "__main__":
+    main()
