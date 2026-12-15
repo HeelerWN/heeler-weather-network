@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { api } from './api';
 import { AlertBar } from './components/AlertBar';
+import { DesktopUpdateBanner, DesktopUpdateInfo } from './components/DesktopUpdateBanner';
 import { LocationSearch } from './components/LocationSearch';
 import {
   buildPublicShareUrl,
@@ -164,6 +165,14 @@ export function App() {
   }, []);
 
   const [domainGeo, setDomainGeo] = useState<DomainGeoJson | null>(null);
+  const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateInfo | null>(null);
+  const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string | null>(() => {
+    try {
+      return sessionStorage.getItem('heeler_dismissed_update_ver');
+    } catch {
+      return null;
+    }
+  });
   const [homeData, setHomeData] = useState<HomeResponse | null>(null);
   const [homeLoading, setHomeLoading] = useState<boolean>(true);
   const [homeError, setHomeError] = useState<string | null>(null);
@@ -347,6 +356,24 @@ export function App() {
           if (active && Array.isArray(res.alerts)) setLiveAlerts(res.alerts);
         })
         .catch(() => {});
+    }).then((u) => unsubs.push(u));
+
+    // Check GitHub Releases once on desktop startup & listen for tray "Check for Updates" events
+    desktopInvoke<DesktopUpdateInfo | null>('get_desktop_update_status').then((info) => {
+      if (active && info?.update_available) {
+        setDesktopUpdate(info);
+      }
+    });
+
+    desktopListen<DesktopUpdateInfo>('heeler://update-available', (info) => {
+      if (!active || !info?.update_available) return;
+      setDesktopUpdate(info);
+      setDismissedUpdateVer(null);
+      try {
+        sessionStorage.removeItem('heeler_dismissed_update_ver');
+      } catch {
+        // ignore storage errors
+      }
     }).then((u) => unsubs.push(u));
 
     return () => {
@@ -889,6 +916,26 @@ export function App() {
           {headerElement}
         </div>
       )}
+
+      {/* Slim Desktop-Only Update Notice Banner (never shown in web browsers) */}
+      {isTauriDesktop() &&
+        desktopUpdate?.update_available &&
+        dismissedUpdateVer !== desktopUpdate.latest_version && (
+          <DesktopUpdateBanner
+            update={desktopUpdate}
+            onDownload={() => {
+              void desktopInvoke('open_update_download');
+            }}
+            onDismiss={() => {
+              setDismissedUpdateVer(desktopUpdate.latest_version);
+              try {
+                sessionStorage.setItem('heeler_dismissed_update_ver', desktopUpdate.latest_version);
+              } catch {
+                // ignore storage errors
+              }
+            }}
+          />
+        )}
 
       {/* Main Content */}
       <main

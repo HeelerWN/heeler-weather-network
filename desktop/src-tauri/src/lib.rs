@@ -1,8 +1,10 @@
 mod config;
 mod monitor;
+mod updater;
 
 use config::{AlertScope, DesktopConfig, DEFAULT_SERVER_URL, LOCAL_DEV_SERVER_URL};
 use monitor::{spawn_background_monitor, MonitorRuntime};
+use updater::{check_latest_release, open_release_url, DesktopUpdateInfo, RELEASES_PAGE_URL};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tauri::{
@@ -19,6 +21,7 @@ struct SharedDesktopState {
     config: Arc<RwLock<DesktopConfig>>,
     config_dir: PathBuf,
     wake_now: Arc<Notify>,
+    latest_update: Arc<RwLock<Option<DesktopUpdateInfo>>>,
 }
 
 fn show_and_focus_main(app: &AppHandle) {
@@ -98,6 +101,52 @@ fn send_test_notification(app: AppHandle, state: State<'_, SharedDesktopState>) 
         .show();
 }
 
+#[tauri::command]
+async fn get_desktop_update_status(
+    state: State<'_, SharedDesktopState>,
+) -> Result<Option<DesktopUpdateInfo>, String> {
+    if let Ok(guard) = state.latest_update.read() {
+        if guard.is_some() {
+            return Ok(guard.clone());
+        }
+    }
+    let fresh = check_latest_release().await;
+    if let Some(ref info) = fresh {
+        if let Ok(mut guard) = state.latest_update.write() {
+            *guard = Some(info.clone());
+        }
+    }
+    Ok(fresh)
+}
+
+#[tauri::command]
+async fn check_desktop_updates(
+    app: AppHandle,
+    state: State<'_, SharedDesktopState>,
+) -> Result<Option<DesktopUpdateInfo>, String> {
+    let fresh = check_latest_release().await;
+    if let Some(ref info) = fresh {
+        if let Ok(mut guard) = state.latest_update.write() {
+            *guard = Some(info.clone());
+        }
+        if info.update_available {
+            let _ = app.emit("heeler://update-available", info.clone());
+        }
+    }
+    Ok(fresh)
+}
+
+#[tauri::command]
+fn open_update_download(state: State<'_, SharedDesktopState>) {
+    let url = state
+        .latest_update
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|u| u.download_url.clone()))
+        .unwrap_or_else(|| RELEASES_PAGE_URL.to_string());
+    open_release_url(&url);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -114,7 +163,10 @@ pub fn run() {
             sync_monitor_location,
             set_server_url,
             trigger_alert_check,
-            send_test_notification
+            send_test_notification,
+            get_desktop_update_status,
+            check_desktop_updates,
+            open_update_download
         ])
         .setup(|app| {
             let config_dir = app
@@ -124,11 +176,13 @@ pub fn run() {
             let initial_cfg = DesktopConfig::load(&config_dir);
             let config = Arc::new(RwLock::new(initial_cfg.clone()));
             let wake_now = Arc::new(Notify::new());
+            let latest_update: Arc<RwLock<Option<DesktopUpdateInfo>>> = Arc::new(RwLock::new(None));
 
             app.manage(SharedDesktopState {
                 config: Arc::clone(&config),
                 config_dir: config_dir.clone(),
                 wake_now: Arc::clone(&wake_now),
+                latest_update: Arc::clone(&latest_update),
             });
 
             // Build native System Tray menu
@@ -200,6 +254,13 @@ pub fn run() {
                 autostart_enabled,
                 None::<&str>,
             )?;
+            let update_item = MenuItem::with_id(
+                app,
+                "check_updates",
+                format!("Check for Updates (v{})", env!("CARGO_PKG_VERSION")),
+                true,
+                None::<&str>,
+            )?;
 
             let quit_item = MenuItem::with_id(app, "quit", "Quit Heeler Weather", true, None::<&str>)?;
 
@@ -224,6 +285,7 @@ pub fn run() {
                     &srv_prod,
                     &srv_local,
                     &autostart_item,
+                    &update_item,
                     &sep4,
                     &quit_item,
                 ],
@@ -236,6 +298,10 @@ pub fn run() {
             let srv_prod_cb = srv_prod.clone();
             let srv_local_cb = srv_local.clone();
             let autostart_cb = autostart_item.clone();
+            let update_item_cb = update_item.clone();
+            let update_item_bg = update_item.clone();
+            let latest_update_menu = Arc::clone(&latest_update);
+            let latest_update_bg = Arc::clone(&latest_update);
             let cfg_for_menu = Arc::clone(&config);
             let cfg_dir_for_menu = config_dir.clone();
             let wake_for_menu = Arc::clone(&wake_now);
@@ -331,6 +397,38 @@ pub fn run() {
                         };
                         let _ = autostart_cb.set_checked(next);
                     }
+                    "check_updates" => {
+                        let app_handle = app.clone();
+                        let store = Arc::clone(&latest_update_menu);
+                        let item = update_item_cb.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(info) = check_latest_release().await {
+                                if let Ok(mut g) = store.write() {
+                                    *g = Some(info.clone());
+                                }
+                                if info.update_available {
+                                    let _ = item.set_text(format!(
+                                        "Update Available (v{}) — View Changes",
+                                        info.latest_version
+                                    ));
+                                    show_and_focus_main(&app_handle);
+                                    let _ = app_handle.emit("heeler://update-available", info);
+                                } else {
+                                    let _ = app_handle
+                                        .notification()
+                                        .builder()
+                                        .title("Heeler Weather Network is Up to Date")
+                                        .body(&format!(
+                                            "You are running the latest desktop app (v{}).",
+                                            info.current_version
+                                        ))
+                                        .show();
+                                }
+                            } else {
+                                open_release_url(RELEASES_PAGE_URL);
+                            }
+                        });
+                    }
                     "quit" => {
                         app.exit(0);
                     }
@@ -353,6 +451,27 @@ pub fn run() {
                 status_menu_item: status_item,
             });
             spawn_background_monitor(app.handle().clone(), runtime);
+
+            // Quietly check GitHub Releases once on startup (8s delay) and once every 24 hours
+            let update_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                loop {
+                    if let Some(info) = check_latest_release().await {
+                        if let Ok(mut g) = latest_update_bg.write() {
+                            *g = Some(info.clone());
+                        }
+                        if info.update_available {
+                            let _ = update_item_bg.set_text(format!(
+                                "Update Available (v{}) — View Changes",
+                                info.latest_version
+                            ));
+                            let _ = update_app.emit("heeler://update-available", info);
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(86_400)).await;
+                }
+            });
 
             Ok(())
         })
