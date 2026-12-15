@@ -29,6 +29,146 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
+struct TrafficSession {
+    last_seen: i64,
+    tab: String,
+    client: String,
+}
+
+struct TrafficState {
+    sessions: std::collections::HashMap<String, TrafficSession>,
+    today_date: String,
+    today_unique: std::collections::HashSet<String>,
+    today_peak_active: usize,
+    today_peak_at: Option<String>,
+    today_pings: u64,
+}
+
+fn central_date_and_clock(now_ts: i64) -> (String, String) {
+    let utc = chrono::DateTime::<Utc>::from_timestamp(now_ts, 0).unwrap_or_else(Utc::now);
+    let approx_local = utc - chrono::Duration::hours(6);
+    let offset_h = services::solar::us_central_offset_hours(approx_local.date_naive());
+    let local = utc + chrono::Duration::hours(offset_h as i64);
+    let tz = if offset_h == -5 { "CDT" } else { "CST" };
+    (
+        local.format("%Y-%m-%d").to_string(),
+        format!("{} {}", local.format("%-I:%M %p"), tz),
+    )
+}
+
+impl TrafficState {
+    fn new(now_ts: i64) -> Self {
+        let (today_date, _) = central_date_and_clock(now_ts);
+        Self {
+            sessions: std::collections::HashMap::new(),
+            today_date,
+            today_unique: std::collections::HashSet::new(),
+            today_peak_active: 0,
+            today_peak_at: None,
+            today_pings: 0,
+        }
+    }
+
+    fn rollover_if_needed(&mut self, today: &str) {
+        if self.today_date != today {
+            self.today_date = today.to_string();
+            self.today_unique.clear();
+            self.today_peak_active = 0;
+            self.today_peak_at = None;
+            self.today_pings = 0;
+        }
+    }
+
+    fn record_ping(&mut self, sid: &str, tab: &str, client: &str, now_ts: i64) {
+        let (today, clock) = central_date_and_clock(now_ts);
+        self.rollover_if_needed(&today);
+        self.sessions
+            .retain(|_, s| now_ts.saturating_sub(s.last_seen) <= 3600);
+        if self.sessions.len() >= 25_000 && !self.sessions.contains_key(sid) {
+            return;
+        }
+        self.sessions.insert(
+            sid.to_string(),
+            TrafficSession {
+                last_seen: now_ts,
+                tab: tab.to_string(),
+                client: client.to_string(),
+            },
+        );
+        self.today_pings = self.today_pings.saturating_add(1);
+        if self.today_unique.len() < 100_000 {
+            self.today_unique.insert(sid.to_string());
+        }
+        let active_now = self
+            .sessions
+            .values()
+            .filter(|s| now_ts.saturating_sub(s.last_seen) <= 90)
+            .count();
+        if active_now > self.today_peak_active {
+            self.today_peak_active = active_now;
+            self.today_peak_at = Some(clock);
+        }
+    }
+
+    fn snapshot(&mut self, now_ts: i64) -> Value {
+        let (today, _) = central_date_and_clock(now_ts);
+        self.rollover_if_needed(&today);
+        self.sessions
+            .retain(|_, s| now_ts.saturating_sub(s.last_seen) <= 3600);
+
+        let mut active_now = 0usize;
+        let mut active_15m = 0usize;
+        let mut active_1h = 0usize;
+        let mut desktop_web = 0usize;
+        let mut mobile_web = 0usize;
+        let mut pwa = 0usize;
+        let mut desktop_app = 0usize;
+        let mut tab_counts: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+
+        for s in self.sessions.values() {
+            let age = now_ts.saturating_sub(s.last_seen);
+            if age <= 3600 {
+                active_1h += 1;
+            }
+            if age <= 900 {
+                active_15m += 1;
+            }
+            if age <= 90 {
+                active_now += 1;
+                match s.client.as_str() {
+                    "desktop_app" => desktop_app += 1,
+                    "pwa" => pwa += 1,
+                    "mobile_web" => mobile_web += 1,
+                    _ => desktop_web += 1,
+                }
+                *tab_counts.entry(s.tab.as_str()).or_insert(0) += 1;
+            }
+        }
+
+        let mut tabs_now: Vec<(&str, usize)> = tab_counts.into_iter().collect();
+        tabs_now.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+        json!({
+            "active_now": active_now,
+            "active_15m": active_15m,
+            "active_1h": active_1h,
+            "today_date": self.today_date,
+            "today_unique": self.today_unique.len(),
+            "today_peak_active": self.today_peak_active,
+            "today_peak_at": self.today_peak_at,
+            "today_pings": self.today_pings,
+            "clients_now": {
+                "desktop_web": desktop_web,
+                "mobile_web": mobile_web,
+                "pwa": pwa,
+                "desktop_app": desktop_app
+            },
+            "tabs_now": tabs_now
+        })
+    }
+}
+
 struct AppState {
     cfg: AppConfig,
     http: Client,
@@ -38,6 +178,7 @@ struct AppState {
     ml_mos: Arc<services::ml_mos::MlMosEngine>,
     last_auto_refresh: RwLock<Option<String>>,
     last_verification_run: RwLock<Option<String>>,
+    traffic: RwLock<TrafficState>,
     radar_sem: Arc<tokio::sync::Semaphore>,
     domain_geojson: Arc<Value>,
 }
@@ -137,6 +278,13 @@ struct PushEndpointPayload {
     endpoint: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct TrafficPingPayload {
+    sid: String,
+    tab: Option<String>,
+    client: Option<String>,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -186,6 +334,7 @@ async fn main() -> anyhow::Result<()> {
         ml_mos,
         last_auto_refresh: RwLock::new(None),
         last_verification_run: RwLock::new(None),
+        traffic: RwLock::new(TrafficState::new(Utc::now().timestamp())),
         radar_sem: Arc::new(tokio::sync::Semaphore::new(4)),
         domain_geojson,
     });
@@ -227,6 +376,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/snapshot", get(snapshot_handler))
         .route("/api/feedback", post(feedback_submit_handler))
         .route("/api/admin/feedback", get(admin_feedback_list_handler))
+        .route("/api/ping", post(ping_handler))
+        .route("/api/admin/traffic", get(admin_traffic_handler))
         .route("/api/push/vapid-key", get(push_vapid_key_handler))
         .route("/api/push/subscribe", post(push_subscribe_handler))
         .route("/api/push/unsubscribe", post(push_unsubscribe_handler))
@@ -2180,6 +2331,55 @@ async fn admin_feedback_list_handler(
     )
 }
 
+async fn ping_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<TrafficPingPayload>,
+) -> impl IntoResponse {
+    let sid = payload.sid.trim();
+    if sid.len() < 6 || sid.len() > 48 || !sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return StatusCode::NO_CONTENT;
+    }
+    let tab = match payload.tab.as_deref().unwrap_or("home") {
+        "home" | "precip" | "severe" | "drought" | "wildfire" | "about" | "learn" | "feedback" => {
+            payload.tab.as_deref().unwrap_or("home")
+        }
+        _ => "home",
+    };
+    let client = match payload.client.as_deref().unwrap_or("desktop_web") {
+        "desktop_web" | "mobile_web" | "pwa" | "desktop_app" => {
+            payload.client.as_deref().unwrap_or("desktop_web")
+        }
+        _ => "desktop_web",
+    };
+    if let Ok(mut tr) = state.traffic.write() {
+        tr.record_ping(sid, tab, client, Utc::now().timestamp());
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn admin_traffic_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    // Strict local-only guard: reject any request proxied through Cloudflare / external reverse proxy
+    let is_proxied = headers.contains_key("cf-connecting-ip")
+        || headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-real-ip")
+        || headers.contains_key("cf-ray");
+    if is_proxied {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Localhost access only" })),
+        );
+    }
+    let snap = state
+        .traffic
+        .write()
+        .map(|mut tr| tr.snapshot(Utc::now().timestamp()))
+        .unwrap_or_else(|_| json!({ "active_now": 0, "active_15m": 0, "active_1h": 0, "today_unique": 0 }));
+    (StatusCode::OK, Json(snap))
+}
+
 async fn push_vapid_key_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     (
         StatusCode::OK,
@@ -2640,5 +2840,45 @@ mod tests {
         assert!((obs.wind_mph.unwrap() - 11.5078).abs() < 0.01);
         assert_eq!(obs.wind_dir.as_deref(), Some("NW"));
         assert_eq!(obs.description.as_deref(), Some("Clear"));
+    }
+
+    #[test]
+    fn traffic_tracker_counts_active_peak_and_resets_daily() {
+        // 2026-12-15 18:00:00 UTC = 12:00 PM CST
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-15T18:00:00Z")
+            .unwrap()
+            .timestamp();
+        let mut tr = TrafficState::new(t0);
+        tr.record_ping("sess-alpha-01", "home", "desktop_web", t0);
+        tr.record_ping("sess-bravo-02", "severe", "mobile_web", t0 + 10);
+        tr.record_ping("sess-charlie-03", "home", "desktop_app", t0 + 20);
+
+        let snap = tr.snapshot(t0 + 30);
+        assert_eq!(snap["active_now"], 3);
+        assert_eq!(snap["active_15m"], 3);
+        assert_eq!(snap["today_unique"], 3);
+        assert_eq!(snap["today_peak_active"], 3);
+        assert_eq!(snap["today_date"], "2026-12-15");
+        assert_eq!(snap["clients_now"]["desktop_web"], 1);
+        assert_eq!(snap["clients_now"]["mobile_web"], 1);
+        assert_eq!(snap["clients_now"]["desktop_app"], 1);
+        assert_eq!(snap["tabs_now"][0][0], "home");
+        assert_eq!(snap["tabs_now"][0][1], 2);
+
+        // After 120s, none are <= 90s active_now, but all 3 remain in active_15m and peak stays 3
+        let snap2 = tr.snapshot(t0 + 150);
+        assert_eq!(snap2["active_now"], 0);
+        assert_eq!(snap2["active_15m"], 3);
+        assert_eq!(snap2["today_peak_active"], 3);
+
+        // Next Central day (2026-12-16 07:00:00 UTC = 1:00 AM CST) resets daily counters
+        let t_next_day = chrono::DateTime::parse_from_rfc3339("2026-12-16T07:00:00Z")
+            .unwrap()
+            .timestamp();
+        let snap3 = tr.snapshot(t_next_day);
+        assert_eq!(snap3["today_date"], "2026-12-16");
+        assert_eq!(snap3["today_unique"], 0);
+        assert_eq!(snap3["today_peak_active"], 0);
+        assert_eq!(snap3["today_pings"], 0);
     }
 }

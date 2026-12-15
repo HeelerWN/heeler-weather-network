@@ -60,7 +60,7 @@
 
 ### Rust Backend (`backend-rs/`)
 - `Cargo.toml` — Axum 0.8, Tokio, Reqwest, Rusqlite (bundled SQLite), Tower-HTTP (CORS + gzip + static `ServeDir`), Chrono, plus pure-Rust RustCrypto Web Push crates (`p256`, `aes-gcm`, `hkdf`, `sha2`, `base64`, `rand_core`).
-- `src/main.rs` — HTTP router, explicit `/sw.js` route with `Cache-Control: no-cache, no-store, must-revalidate`, autonomous 24/7 background scheduler (15-min loop), **5-minute live ASOS/AWOS mesh & hub refresher (`spawn_live_obs_refresher`)**, **zero-quota live 5-minute observation & alert overlay (`refresh_live_current_conditions`) on cached `/api/home` responses**, 90-second autonomous Web Push dispatcher, 3-tier weather model orchestration, shared SQLite-cached NWS/SPC helpers, `POST /api/feedback` (honeypot + 5/15m rate limit), loopback-only `GET /api/admin/feedback`, and Web Push endpoints (`GET /api/push/vapid-key`, `POST /api/push/{subscribe,unsubscribe,test}`).
+- `src/main.rs` — HTTP router, explicit `/sw.js` route with `Cache-Control: no-cache, no-store, must-revalidate`, autonomous 24/7 background scheduler (15-min loop), **5-minute live ASOS/AWOS mesh & hub refresher (`spawn_live_obs_refresher`)**, **zero-quota live 5-minute observation & alert overlay (`refresh_live_current_conditions`) on cached `/api/home` responses**, 90-second autonomous Web Push dispatcher, 3-tier weather model orchestration, shared SQLite-cached NWS/SPC helpers, `POST /api/feedback` (honeypot + 5/15m rate limit), loopback-only `GET /api/admin/feedback`, **zero-tracker in-memory live presence (`POST /api/ping`) & loopback-only `GET /api/admin/traffic`** (RAM-only anonymous active/15m/60m/daily visitor counts, zero cookies/IPs/disk logs), and Web Push endpoints (`GET /api/push/vapid-key`, `POST /api/push/{subscribe,unsubscribe,test}`).
 - `src/config.rs` — Env vars (`HEELER_BIND_ADDR`, `HEELER_OLLAMA_URL`, `HEELER_PRIMARY_MODEL`, `HEELER_FALLBACK_MODELS`, `HEELER_DONATION_URL`, `HEELER_NWS_USER_AGENT`), `model_failover_chain()`, 42 Arkansas + border hub definitions, domain bounding box.
 - `src/models.rs` — All JSON response structs (`HomeResponse`, `DailyForecast`, `HourlyForecast`, `AlertItem`, `PrecipMapResponse`, `SevereMapResponse`, `DroughtResponse`, `WildfireResponse`, `RiversResponse`, `StormReportsResponse`, `AirQualityResponse`, `VerificationScorecard`, `AboutResponse`).
 - `src/cache.rs` — SQLite WAL store (`backend-rs/data/heeler_cache.db`, **24-hour stale fallback retention** in `maintain()`) with **7 tables**:
@@ -146,7 +146,8 @@
    - Never add a second `/api/alerts` poller on the frontend (`App.tsx` owns the single 2-minute poller and passes `liveAlerts` down).
    - Keep `/`, `/index.html`, and `/sw.js` served with `Cache-Control: no-cache, no-store, must-revalidate` (in both `backend-rs/src/main.rs` and `frontend/public/_headers`), and never add cache-first HTML/JS fetch interception to `public/sw.js`, so Cloudflare edge deploys never strand open tabs on stale hashed chunk URLs.
 9. **Security & Secrets Guardrails:**
-   - Keep `/api/admin/feedback` strictly blocking proxied requests (`cf-connecting-ip`, `x-forwarded-for`, `x-real-ip`, `cf-ray` → `403`).
+   - Keep `/api/admin/feedback` and `/api/admin/traffic` strictly blocking proxied requests (`cf-connecting-ip`, `x-forwarded-for`, `x-real-ip`, `cf-ray` → `403`).
+   - Keep `POST /api/ping` strictly zero-tracker (ephemeral in-memory tab UUID only — never cookies, `localStorage`, visitor IPs, or disk writes).
    - **NEVER commit** `backend-rs/data/vapid_keys.json`, `~/.config/heeler-weather/cloudflared.env`, `infra/scripts/ai-monitor.py`, or `infra/scripts/launch-ai-monitor.sh` to GitHub.
 
 ---
@@ -170,7 +171,7 @@ cd frontend && pnpm build
 ### B. Update Rust Backend (`backend-rs/`)
 ```bash
 cd backend-rs
-cargo test                  # 24 unit tests (Web Push RFC 8291/VAPID, 429 Retry-After, EPA AirNow, UCAR GFS/RAP SRH, SPC MD polygons, Wind Chill/Dewpoint, live ASOS/IEM obs overlay, rural spatial IDW + FAA calm-stall wind recovery + stale-station QC, Arkansas Meteorology RAG, Arkansas LightGBM ML-MOS, solar, MET Norway, county matching, wildfire, cache)
+cargo test                  # 25 unit tests (Web Push RFC 8291/VAPID, 429 Retry-After, EPA AirNow, UCAR GFS/RAP SRH, SPC MD polygons, Wind Chill/Dewpoint, live ASOS/IEM obs overlay, rural spatial IDW + FAA calm-stall wind recovery + stale-station QC, zero-tracker traffic counter, Arkansas Meteorology RAG, Arkansas LightGBM ML-MOS, solar, MET Norway, county matching, wildfire, cache)
 cargo build --release
 systemctl --user restart heeler-weather.service
 curl -fsS http://127.0.0.1:8000/api/health

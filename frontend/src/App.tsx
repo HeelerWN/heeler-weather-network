@@ -19,7 +19,7 @@ import {
   SunMedium,
   Tablet,
 } from 'lucide-react';
-import { api } from './api';
+import { api, resolveApiUrl } from './api';
 import { AlertBar } from './components/AlertBar';
 import { DesktopUpdateBanner, DesktopUpdateInfo } from './components/DesktopUpdateBanner';
 import { LocationSearch } from './components/LocationSearch';
@@ -156,6 +156,12 @@ export function App() {
     typeof document !== 'undefined' ? !document.hidden : true
   );
   const lastHomeFetchRef = useRef<number>(0);
+  // Ephemeral in-memory tab ID for anonymous presence count (never a cookie, never written to storage)
+  const tabSessionRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `t_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`
+  );
 
   // Track browser tab visibility so hidden/minimized tabs consume zero background network/CPU
   useEffect(() => {
@@ -163,6 +169,34 @@ export function App() {
     document.addEventListener('visibilitychange', onVis);
     return () => document.removeEventListener('visibilitychange', onVis);
   }, []);
+
+  // Zero-tracker anonymous presence heartbeat while tab is actively visible (45s cadence)
+  useEffect(() => {
+    if (!tabVisible || typeof window === 'undefined') return;
+    const detectClient = (): string => {
+      if (isTauriDesktop()) return 'desktop_app';
+      const isStandalone =
+        window.matchMedia?.('(display-mode: standalone)').matches ||
+        Boolean((navigator as Navigator & { standalone?: boolean }).standalone);
+      if (isStandalone) return 'pwa';
+      return window.innerWidth < 768 ? 'mobile_web' : 'desktop_web';
+    };
+    const sendPing = () => {
+      fetch(resolveApiUrl('/api/ping'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sid: tabSessionRef.current,
+          tab: activeTab,
+          client: detectClient(),
+        }),
+        keepalive: true,
+      }).catch(() => {});
+    };
+    sendPing();
+    const id = window.setInterval(sendPing, 45_000);
+    return () => window.clearInterval(id);
+  }, [tabVisible, activeTab]);
 
   const [domainGeo, setDomainGeo] = useState<DomainGeoJson | null>(null);
   const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateInfo | null>(null);

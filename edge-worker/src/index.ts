@@ -119,6 +119,9 @@ export default {
     }
 
     // 2. Automatic Cloudflare Edge NWS Failover (works even during home power/internet outage)
+    if (url.pathname === "/api/ping") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
     if (url.pathname === "/api/home") {
       return buildEdgeNwsHomeFailover(url, env);
     }
