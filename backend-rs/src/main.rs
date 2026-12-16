@@ -473,6 +473,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/home", get(home_handler))
         .route("/api/precip", get(precip_handler))
         .route("/api/severe", get(severe_handler))
+        .route("/api/long-range", get(long_range_handler))
         .route("/api/ero", get(ero_handler))
         .route("/api/wssi", get(wssi_handler))
         .route("/api/fire-weather", get(fire_weather_handler))
@@ -670,6 +671,17 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         state.cache.set(&sev_key, &s, 10900);
                     }
                 }
+                // Pre-warm the 6-hour Long Range Pattern Outlook for default hub (beebe-ar); internally cached 6h per cycle
+                let default_loc = find_location(Some("beebe-ar"));
+                let _ = services::long_range::build_long_range_outlook(
+                    &state.http,
+                    &state.cfg,
+                    &state.cache,
+                    &state.rag,
+                    &default_loc,
+                    false,
+                )
+                .await;
             }
 
             // 3. Refresh Drought & Arkansas Forestry Wildfire/Burn Bans every 3 hours (every 12th tick)
@@ -1757,6 +1769,61 @@ async fn severe_handler(
     }
 }
 
+async fn long_range_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HomeQuery>,
+) -> impl IntoResponse {
+    let loc = if let (Some(lat), Some(lon)) = (q.lat, q.lon) {
+        if point_in_domain_bbox(lat, lon) {
+            services::nws::resolve_point_location(
+                &state.http,
+                &state.cache,
+                &state.cfg.nws_user_agent,
+                lat,
+                lon,
+            )
+            .await
+        } else {
+            find_location(q.location.as_deref())
+        }
+    } else {
+        find_location(q.location.as_deref())
+    };
+
+    let stale_fallback_key = format!(
+        "long_range_latest:v1:{:.2}:{:.2}",
+        (loc.lat / 0.15).round() * 0.15,
+        (loc.lon / 0.15).round() * 0.15
+    );
+
+    match services::long_range::build_long_range_outlook(
+        &state.http,
+        &state.cfg,
+        &state.cache,
+        &state.rag,
+        &loc,
+        q.simulate_ai_down,
+    )
+    .await
+    {
+        Ok(resp) => {
+            state.cache.set(&stale_fallback_key, &resp, 86_400);
+            (StatusCode::OK, Json(json!(resp)))
+        }
+        Err(e) => {
+            if let Some(stale) = state.cache.get_stale::<models::LongRangeResponse>(&stale_fallback_key) {
+                warn!("GET /api/long-range upstream hiccup ({}); serving stale 6h outlook.", e);
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+            warn!("GET /api/long-range returning 502 Bad Gateway: {}", e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("Long Range outlook generation failed: {}", e)})),
+            )
+        }
+    }
+}
+
 fn extract_domain_freezing_level_ft(state: &Arc<AppState>, day: u8) -> Option<i32> {
     let raw = state
         .cache
@@ -2329,8 +2396,8 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             "NOAA / National Weather Service (api.weather.gov — 6 bordering WFOs: LZK, TSA, MEG, SHV, JAN, SGF + IBW Emergency/PDS alerts, HeatRisk, direct-sun WBGT & zero-quota gridpoint/QPF backup)".into(),
             "6-Model Physics + AI Hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS (Euro), ECMWF AIFS (Euro AI), DWD ICON, CMC RDPS+GEM), Arkansas LightGBM ML-MOS Bias Calibration & 133-Member Ensembles (51 Euro IFS-ENS + 51 Euro AIFS-ENS + 31 NOAA GEFS) + MET Norway Global ECMWF (Euro) Tier-3 backup".into(),
             "NOAA Storm Prediction Center (SPC Day 1–3 Convective Outlooks, Hatched Significant Severe, Live Mesoscale Discussions, Day 1–2 Fire Weather Outlooks & Local Storm Reports)".into(),
-            "NOAA Weather Prediction Center (WPC Day 1–3 Excessive Rainfall Flash Flood Outlooks & Winter Storm Severity Index WSSI)".into(),
-            "UCAR / NSF Unidata THREDDS — Official NOAA GFS 0.25° & RAP 13km (Primary zero-quota Severe CAPE, 0–1/0–3 km Storm-Relative Helicity, 0°C Freezing Level AGL & Wind Gusts)".into(),
+            "NOAA Weather Prediction Center (WPC Day 1–3 Excessive Rainfall Flash Flood Outlooks & Winter Storm Severity Index WSSI) & NOAA Climate Prediction Center (CPC 8–14 Day Extended Temperature & Precipitation Outlooks)".into(),
+            "UCAR / NSF Unidata THREDDS — Official NOAA GFS 0.25° & RAP 13km (Primary zero-quota Severe CAPE, 0–1/0–3 km Storm-Relative Helicity, 0°C Freezing Level AGL, Wind Gusts & Extended Days 8–14 500mb Upper-Air Steering Grid)".into(),
             "NOAA NEXRAD Level II Super-Resolution Radar (AWS Open Data — KLZK, KSRX, KNQA, KSHV, KSGF, KPAH, KDGX with live 4/3-Earth beam height HUD)".into(),
             "NOAA National Water Prediction Service (NWPS — Live Arkansas & border river flood stage gauges)".into(),
             "U.S. EPA AirNow / Arkansas DEQ (Primary official ground-monitor US AQI, Open-Meteo CAMS backup) & U.S. EPA Envirofacts Hourly UV Index".into(),
@@ -2511,7 +2578,7 @@ async fn ping_handler(
         return StatusCode::NO_CONTENT;
     }
     let tab = match payload.tab.as_deref().unwrap_or("home") {
-        "home" | "precip" | "severe" | "drought" | "wildfire" | "about" | "learn" | "feedback" => {
+        "home" | "precip" | "severe" | "longrange" | "drought" | "wildfire" | "about" | "learn" | "feedback" => {
             payload.tab.as_deref().unwrap_or("home")
         }
         _ => "home",

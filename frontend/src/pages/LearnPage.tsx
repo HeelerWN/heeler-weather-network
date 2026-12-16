@@ -884,8 +884,9 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             { href: '#forecasts', label: '1. Understanding Forecasts' },
             { href: '#warnings', label: '2. Watches vs. Warnings & SPC Scale' },
             { href: '#radar', label: '3. Reading Live Radar & Tilts' },
-            { href: '#glossary', label: '4. Common Weather Terms' },
-            { href: '#sources', label: '5. Free Courses & Vetted Sources' },
+            { href: '#learn-long-range', label: '4. Reading Our Long Range Outlook' },
+            { href: '#glossary', label: '5. Common Weather Terms' },
+            { href: '#sources', label: '6. Free Courses & Vetted Sources' },
           ].map((item) => (
             <a
               key={item.href}
@@ -1331,6 +1332,105 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
       </section>
 
       {/* Section 4: Common Weather & Radar Terms Glossary */}
+      {/* Section 4: How to Read Our Long Range Outlook (Days 8–14) */}
+      <section
+        id="learn-long-range"
+        className="scroll-mt-28 rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-6 shadow-sm space-y-5"
+      >
+        <div>
+          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
+            <BookOpen className="w-4 h-4" /> Part 4 · Extended Pattern Guide (Days 8–14)
+          </div>
+          <h3 className="font-editorial text-xl sm:text-2xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-0.5">
+            How to Read Our Long Range Outlook
+          </h3>
+          <p className="text-xs text-[#6d665b] dark:text-[#98938a] mt-1 leading-relaxed">
+            Days 8–14 are about spotting <strong>large-scale weather patterns, storm tracks, and honest odds</strong> —
+            never fake pinpoint snowfall or rainfall totals 10 days out. Here is how to get the most out of our Long Range tab:
+          </p>
+        </div>
+
+        <div className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-4`}>
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
+            <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              1. Reading the 500mb Upper-Air Pattern Map
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              Our Long Range map zooms out across the Rockies, Plains, Arkansas, and Southeast because major storms
+              steer in from thousands of miles away at ~18,000 ft altitude (<strong>500mb</strong>):
+            </p>
+            <ul className="text-xs space-y-1.5 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
+              <li>
+                <strong className="text-rose-600 dark:text-rose-400">Upper-Level Low / Trough (L, blue/teal):</strong> A dip in
+                the jet stream bringing cooler air aloft, lift, and active rain, severe, or winter storm potential ahead of it.
+              </li>
+              <li>
+                <strong className="text-amber-600 dark:text-amber-400">Upper-Level Ridge (H, gold/orange):</strong> High pressure
+                aloft that usually favors milder temperatures, sinking air, and quieter weather.
+              </li>
+              <li>
+                <strong>Golden Steering Arrows:</strong> The 500mb jet stream showing the highway storms travel along.
+              </li>
+              <li>
+                <strong>Dashed Cyan 850mb 0°C Line:</strong> On the <em>Precip &amp; 850mb 0°C</em> layer, air north of this line
+                is below freezing roughly 5,000 ft up — a key ingredient for snow/sleet versus cold rain.
+              </li>
+            </ul>
+          </div>
+
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
+            <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              2. Understanding Model Spread &amp; 133-Member Range Bars
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              Instead of guessing one single temperature on Day 10, Heeler blends <strong>133 ensemble members</strong>{' '}
+              (51 ECMWF Euro IFS + 51 ECMWF Euro AIFS + 31 NOAA GEFS) and shows the <strong>10th–90th percentile bar</strong>:
+            </p>
+            <ul className="text-xs space-y-1.5 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
+              <li>
+                <strong>Low Spread (narrow bar):</strong> Euro and GEFS agree closely — higher confidence in the broad trend.
+              </li>
+              <li>
+                <strong>High Spread (wide bar):</strong> Models disagree on timing or cold-air depth — treat wintry or storm
+                details as early signals that can still swing significantly.
+              </li>
+              <li>
+                <strong>Vertical Tick Mark:</strong> Shows Arkansas&apos;s 30-year normal high for that date so you can tell at
+                a glance whether the range sits warmer or colder than normal.
+              </li>
+              <li>
+                <strong>E: / G: Readout:</strong> Compares the Euro ensemble mean high directly against NOAA GEFS.
+              </li>
+            </ul>
+          </div>
+
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
+            <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              3. 6-Hour Update Cycle &amp; Run-to-Run Trend Badge
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              Global forecast models run on <strong>6-hour cycles</strong> (12 AM, 6 AM, 12 PM, and 6 PM Central). The header
+              always tells you when the last run finished and exactly when the next update arrives. Watch the{' '}
+              <strong>6h Run Trend</strong> badge: if multiple 6-hour runs hold steady on a storm window, confidence is
+              building; if it swings warmer/drier each run, the threat may be backing off.
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
+            <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              4. Special Holiday &amp; Arkansas Regional Spotlights
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              Whenever a major holiday or peak travel window (Christmas, Thanksgiving, New Year&apos;s, Easter, Memorial Day,
+              4th of July, Labor Day, Halloween) enters Days 8–14, Heeler automatically activates a dedicated spotlight card
+              showing the cleanest travel window and our <strong>Ozarks vs. Central AR vs. South/Delta</strong> split —
+              because northern Arkansas elevation often sees wintry mix while southern Arkansas stays cold rain.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 5: A–Z Weather Glossary */}
       <section
         id="glossary"
         className="scroll-mt-28 rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-6 shadow-sm space-y-5"
@@ -1338,7 +1438,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
           <div>
             <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400">
-              <BookOpen className="w-4 h-4" /> Part 4 · A–Z Weather Glossary
+              <BookOpen className="w-4 h-4" /> Part 5 · A–Z Weather Glossary
             </div>
             <h3 className="font-editorial text-xl sm:text-2xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-0.5">
               Common Weather &amp; Radar Terms Explained
@@ -1424,7 +1524,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
       >
         <div>
           <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
-            <GraduationCap className="w-4 h-4" /> Part 5 · Vetted Free Resources
+            <GraduationCap className="w-4 h-4" /> Part 6 · Vetted Free Resources
           </div>
           <h3 className="font-editorial text-xl sm:text-2xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-0.5">
             Free Further Education &amp; Authoritative Sources

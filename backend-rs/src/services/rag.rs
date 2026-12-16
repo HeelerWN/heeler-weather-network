@@ -210,6 +210,36 @@ impl MeteorologyRag {
             .collect()
     }
 
+    pub fn retrieve_by_keywords(&self, query: &str, top_k: usize) -> String {
+        let words: Vec<String> = query
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 3)
+            .map(|w| w.to_string())
+            .collect();
+        let mut scored: Vec<(f64, &RagChunk)> = self
+            .chunks
+            .iter()
+            .map(|chunk| {
+                let hay = format!("{} {} {}", chunk.topic, chunk.regimes.join(" "), chunk.content).to_lowercase();
+                let mut score = 0.0;
+                for w in &words {
+                    if hay.contains(w.as_str()) {
+                        score += 1.5;
+                    }
+                }
+                if chunk.id.starts_with("afd-") {
+                    score *= 0.7;
+                }
+                (score, chunk)
+            })
+            .filter(|(s, _)| *s > 0.0)
+            .collect();
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let top: Vec<RagChunk> = scored.into_iter().take(top_k).map(|(_, c)| c.clone()).collect();
+        self.format_prompt_context(&top)
+    }
+
     pub fn format_prompt_context(&self, chunks: &[RagChunk]) -> String {
         if chunks.is_empty() {
             return String::new();

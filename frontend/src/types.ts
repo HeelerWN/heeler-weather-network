@@ -473,3 +473,116 @@ export interface RadarSweepResponse {
   image_url: string;
   bounds: [[number, number], [number, number]];
 }
+
+export interface LongRangeGridPoint {
+  lat: number;
+  lon: number;
+  z500_dam: number;
+  z500_anom_dam: number;
+  u500_kt: number;
+  v500_kt: number;
+  wind500_kt: number;
+  t850_c: number;
+  temp_anom_f: number;
+  precip_in: number;
+}
+
+export interface SynopticFeatureMarker {
+  kind: 'L' | 'H' | string;
+  label: string;
+  lat: number;
+  lon: number;
+  value_dam: number;
+}
+
+export interface LongRangeMapSnapshot {
+  id: string;
+  label: string;
+  valid_date: string;
+  valid_label: string;
+  rows: number;
+  cols: number;
+  min_lat: number;
+  max_lat: number;
+  min_lon: number;
+  max_lon: number;
+  points: LongRangeGridPoint[];
+  markers: SynopticFeatureMarker[];
+}
+
+export interface LongRangeDayOutlook {
+  day_offset: number;
+  date: string;
+  day_label: string;
+  high_p10_f: number;
+  high_p50_f: number;
+  high_p90_f: number;
+  low_p10_f: number;
+  low_p50_f: number;
+  low_p90_f: number;
+  normal_high_f: number;
+  normal_low_f: number;
+  temp_anomaly_f: number;
+  precip_prob_pct: number;
+  frozen_member_pct: number;
+  spread_deg_f: number;
+  euro_mean_high_f?: number | null;
+  gefs_mean_high_f?: number | null;
+  agreement: 'High' | 'Moderate' | 'Low' | string;
+  is_key_system_day: boolean;
+}
+
+export interface SpecialEventSpotlight {
+  name: string;
+  date_range: string;
+  badge: string;
+  summary: string;
+  precip_outlook: string;
+  temp_outlook: string;
+  best_travel_note: string;
+}
+
+export interface ArkansasRegionalSplit {
+  ozarks_note: string;
+  central_note: string;
+  south_delta_note: string;
+  cleanest_travel_window: string;
+}
+
+export interface LongRangeTrendShift {
+  direction: string;
+  label: string;
+  delta_temp_f: number;
+  delta_precip_pct: number;
+}
+
+export interface LongRangeResponse {
+  location: LocationSpec;
+  generated_at: string;
+  updated_at_label: string;
+  next_update_label: string;
+  next_update_iso: string;
+  update_cadence_hours: number;
+  window_label: string;
+  pattern_headline: string;
+  bullets: string[];
+  spread_level: string;
+  spread_badge_note: string;
+  avg_spread_deg_f: number;
+  temp_trend_label: string;
+  temp_trend_pct: number;
+  precip_signal_label: string;
+  precip_signal_pct: number;
+  hazard_signal_label: string;
+  hazard_signal_pct: number;
+  trend_vs_prev_run: LongRangeTrendShift;
+  special_event?: SpecialEventSpotlight | null;
+  regional_split: ArkansasRegionalSplit;
+  days: LongRangeDayOutlook[];
+  maps: LongRangeMapSnapshot[];
+  cpc_temp_overlay_url: string;
+  cpc_precip_overlay_url: string;
+  model_sources: string;
+  ai_model_used?: string | null;
+  failover: FailoverMeta;
+}

@@ -6,6 +6,7 @@ import type {
   DroughtResponse,
   HomeResponse,
   LocationSpec,
+  LongRangeResponse,
   PrecipMapResponse,
   RadarMetaResponse,
   RadarScansResponse,
@@ -117,6 +118,14 @@ export const api = {
     ),
   severe: (simulateAiDown = false, day = 1) =>
     getJson<SevereMapResponse>(`/api/severe?simulate_ai_down=${simulateAiDown}&day=${day}`),
+  longRange: (locationId: string, simulateAiDown = false) =>
+    getJson<LongRangeResponse>(
+      `/api/long-range?location=${encodeURIComponent(locationId)}&simulate_ai_down=${simulateAiDown}`
+    ),
+  longRangeByCoords: (lat: number, lon: number, simulateAiDown = false) =>
+    getJson<LongRangeResponse>(
+      `/api/long-range?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}&simulate_ai_down=${simulateAiDown}`
+    ),
   ero: (day = 1) => getJson<WpcEroResponse>(`/api/ero?day=${day}`),
   wssi: (day = 1) => getJson<WpcWssiResponse>(`/api/wssi?day=${day}`),
   fireWeather: (day = 1) => getJson<SpcFireWeatherResponse>(`/api/fire-weather?day=${day}`),

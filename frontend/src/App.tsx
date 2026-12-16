@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
+  CalendarRange,
   Check,
   CloudRain,
   Contrast,
@@ -64,6 +65,7 @@ function lazyWithRetry<T extends React.ComponentType<any>>(
 
 const PrecipPage = lazyWithRetry(() => import('./pages/PrecipPage').then((m) => ({ default: m.PrecipPage })));
 const SeverePage = lazyWithRetry(() => import('./pages/SeverePage').then((m) => ({ default: m.SeverePage })));
+const LongRangePage = lazyWithRetry(() => import('./pages/LongRangePage').then((m) => ({ default: m.LongRangePage })));
 const DroughtPage = lazyWithRetry(() => import('./pages/DroughtPage').then((m) => ({ default: m.DroughtPage })));
 const WildfirePage = lazyWithRetry(() => import('./pages/WildfirePage').then((m) => ({ default: m.WildfirePage })));
 const AboutPage = lazyWithRetry(() => import('./pages/AboutPage').then((m) => ({ default: m.AboutPage })));
@@ -77,6 +79,7 @@ import type {
   DroughtResponse,
   HomeResponse,
   LocationSpec,
+  LongRangeResponse,
   PrecipMapResponse,
   SevereMapResponse,
   ThemeMode,
@@ -84,7 +87,7 @@ import type {
   WildfireResponse,
 } from './types';
 
-type TabId = 'home' | 'precip' | 'severe' | 'drought' | 'wildfire' | 'about' | 'learn' | 'feedback';
+type TabId = 'home' | 'precip' | 'severe' | 'longrange' | 'drought' | 'wildfire' | 'about' | 'learn' | 'feedback';
 
 export function App() {
   // 3-way color theme (Dark / Medium / Light) — defaults to Dark, persisted in localStorage
@@ -116,6 +119,7 @@ export function App() {
         t === 'home' ||
         t === 'precip' ||
         t === 'severe' ||
+        t === 'longrange' ||
         t === 'drought' ||
         t === 'wildfire' ||
         t === 'about' ||
@@ -252,6 +256,11 @@ export function App() {
   const [severeData, setSevereData] = useState<SevereMapResponse | null>(null);
   const [severeLoading, setSevereLoading] = useState<boolean>(false);
 
+  const [longRangeData, setLongRangeData] = useState<LongRangeResponse | null>(null);
+  const [longRangeLoading, setLongRangeLoading] = useState<boolean>(false);
+  const [longRangeError, setLongRangeError] = useState<string | null>(null);
+  const [longRangeRetryNonce, setLongRangeRetryNonce] = useState<number>(0);
+
   const [droughtData, setDroughtData] = useState<DroughtResponse | null>(null);
   const [droughtLoading, setDroughtLoading] = useState<boolean>(false);
 
@@ -369,6 +378,18 @@ export function App() {
           api
             .severe(simulateFailover, severeDay)
             .then(setSevereData)
+            .catch(() => {})
+        );
+      } else if (activeTab === 'longrange') {
+        const req = customCoords
+          ? api.longRangeByCoords(customCoords.lat, customCoords.lon, simulateFailover)
+          : api.longRange(selectedLoc, simulateFailover);
+        tasks.push(
+          req
+            .then((d) => {
+              setLongRangeData(d);
+              setLongRangeError(null);
+            })
             .catch(() => {})
         );
       } else if (activeTab === 'drought') {
@@ -595,6 +616,44 @@ export function App() {
   }, [activeTab, simulateFailover, severeDay, tabVisible]);
 
   useEffect(() => {
+    if (activeTab !== 'longrange') return;
+    let cancelled = false;
+    const load = (silent: boolean) => {
+      if (!silent) setLongRangeLoading(true);
+      const req = customCoords
+        ? api.longRangeByCoords(customCoords.lat, customCoords.lon, simulateFailover)
+        : api.longRange(selectedLoc, simulateFailover);
+      req
+        .then((d) => {
+          if (!cancelled) {
+            setLongRangeData(d);
+            setLongRangeError(null);
+          }
+        })
+        .catch((e) => {
+          if (!cancelled) setLongRangeError(e instanceof Error ? e.message : String(e));
+        })
+        .finally(() => {
+          if (!cancelled && !silent) setLongRangeLoading(false);
+        });
+    };
+    const sameLocCached = Boolean(
+      longRangeData &&
+        (customCoords
+          ? Math.abs(longRangeData.location.lat - customCoords.lat) < 0.08 &&
+            Math.abs(longRangeData.location.lon - customCoords.lon) < 0.08
+          : longRangeData.location.id === selectedLoc)
+    );
+    load(sameLocCached);
+    if (!tabVisible) return () => { cancelled = true; };
+    const id = window.setInterval(() => load(true), 1_800_000); // Silent 30-min check for 6-hour global cycle
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [activeTab, selectedLoc, customCoords, simulateFailover, tabVisible, longRangeRetryNonce]);
+
+  useEffect(() => {
     if (activeTab !== 'drought') return;
     let cancelled = false;
     const load = (silent: boolean) => {
@@ -680,6 +739,7 @@ export function App() {
     { id: 'home', label: 'Home', icon: <Home className="w-4 h-4" /> },
     { id: 'precip', label: 'Precipitation', icon: <CloudRain className="w-4 h-4" /> },
     { id: 'severe', label: 'Severe Weather', icon: <ShieldAlert className="w-4 h-4" /> },
+    { id: 'longrange', label: 'Long Range', icon: <CalendarRange className="w-4 h-4" /> },
     { id: 'drought', label: 'Drought', icon: <SunMedium className="w-4 h-4" /> },
     { id: 'wildfire', label: 'Wildfire & Burn Bans', icon: <Flame className="w-4 h-4" /> },
     { id: 'about', label: 'About', icon: <Info className="w-4 h-4" /> },
@@ -1078,6 +1138,24 @@ export function App() {
                 domainGeo={domainGeo}
                 onSelectPoint={handleSelectMapPoint}
                 selectedPoint={activeMapPin}
+              />
+            )}
+
+            {activeTab === 'longrange' && (
+              <LongRangePage
+                data={longRangeData}
+                loading={longRangeLoading}
+                error={longRangeError}
+                domainGeo={domainGeo}
+                theme={theme}
+                viewMode={effectiveViewMode}
+                onRetry={() => setLongRangeRetryNonce((n) => n + 1)}
+                onOpenLearnLongRange={() => {
+                  setActiveTab('learn');
+                  window.setTimeout(() => {
+                    document.getElementById('learn-long-range')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }, 180);
+                }}
               />
             )}
 

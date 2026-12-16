@@ -445,3 +445,134 @@ pub struct AirQualityResponse {
     pub health_note: String,
     pub observed_at: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LongRangeGridPoint {
+    pub lat: f64,
+    pub lon: f64,
+    /// 500mb geopotential height in decameters (dam, e.g. 554.0)
+    pub z500_dam: f64,
+    /// 500mb height anomaly vs seasonal latitude normal in dam (negative = trough/L, positive = ridge/H)
+    pub z500_anom_dam: f64,
+    /// 500mb wind u/v in knots (for jet-stream steering arrows)
+    pub u500_kt: f64,
+    pub v500_kt: f64,
+    pub wind500_kt: f64,
+    /// 850mb temperature in °C (0°C line separates cold/frozen aloft from warm sector)
+    pub t850_c: f64,
+    /// Surface 2m temperature anomaly vs seasonal normal (°F)
+    pub temp_anom_f: f64,
+    /// Daily precipitation signal (inches)
+    pub precip_in: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SynopticFeatureMarker {
+    /// "L" (Upper-Level Low / Trough) or "H" (Upper-Level Ridge)
+    pub kind: String,
+    pub label: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub value_dam: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LongRangeMapSnapshot {
+    pub id: String,
+    pub label: String,
+    pub valid_date: String,
+    pub valid_label: String,
+    pub rows: usize,
+    pub cols: usize,
+    pub min_lat: f64,
+    pub max_lat: f64,
+    pub min_lon: f64,
+    pub max_lon: f64,
+    pub points: Vec<LongRangeGridPoint>,
+    pub markers: Vec<SynopticFeatureMarker>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LongRangeDayOutlook {
+    pub day_offset: u8,
+    pub date: String,
+    pub day_label: String,
+    pub high_p10_f: i32,
+    pub high_p50_f: i32,
+    pub high_p90_f: i32,
+    pub low_p10_f: i32,
+    pub low_p50_f: i32,
+    pub low_p90_f: i32,
+    pub normal_high_f: i32,
+    pub normal_low_f: i32,
+    pub temp_anomaly_f: i32,
+    pub precip_prob_pct: u8,
+    pub frozen_member_pct: u8,
+    pub spread_deg_f: i32,
+    pub euro_mean_high_f: Option<i32>,
+    pub gefs_mean_high_f: Option<i32>,
+    /// "High" | "Moderate" | "Low"
+    pub agreement: String,
+    pub is_key_system_day: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpecialEventSpotlight {
+    pub name: String,
+    pub date_range: String,
+    pub badge: String,
+    pub summary: String,
+    pub precip_outlook: String,
+    pub temp_outlook: String,
+    pub best_travel_note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArkansasRegionalSplit {
+    pub ozarks_note: String,
+    pub central_note: String,
+    pub south_delta_note: String,
+    pub cleanest_travel_window: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LongRangeTrendShift {
+    /// "steady" | "cooler" | "warmer" | "wetter" | "drier" | "baseline"
+    pub direction: String,
+    pub label: String,
+    pub delta_temp_f: i32,
+    pub delta_precip_pct: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LongRangeResponse {
+    pub location: LocationSpec,
+    pub generated_at: String,
+    pub updated_at_label: String,
+    pub next_update_label: String,
+    pub next_update_iso: String,
+    pub update_cadence_hours: u8,
+    pub window_label: String,
+    pub pattern_headline: String,
+    pub bullets: Vec<String>,
+    /// "Low Spread" | "Moderate Spread" | "High Spread"
+    pub spread_level: String,
+    pub spread_badge_note: String,
+    pub avg_spread_deg_f: i32,
+    pub temp_trend_label: String,
+    pub temp_trend_pct: u8,
+    pub precip_signal_label: String,
+    pub precip_signal_pct: u8,
+    pub hazard_signal_label: String,
+    pub hazard_signal_pct: u8,
+    pub trend_vs_prev_run: LongRangeTrendShift,
+    pub special_event: Option<SpecialEventSpotlight>,
+    pub regional_split: ArkansasRegionalSplit,
+    pub days: Vec<LongRangeDayOutlook>,
+    pub maps: Vec<LongRangeMapSnapshot>,
+    pub cpc_temp_overlay_url: String,
+    pub cpc_precip_overlay_url: String,
+    pub model_sources: String,
+    pub ai_model_used: Option<String>,
+    pub failover: FailoverMeta,
+}

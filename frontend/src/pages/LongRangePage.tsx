@@ -1,0 +1,1248 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BookOpen,
+  CalendarClock,
+  CalendarRange,
+  CloudRain,
+  Compass,
+  Download,
+  Info,
+  MapPin,
+  Snowflake,
+  Sparkles,
+  Thermometer,
+  TrendingDown,
+  TrendingUp,
+  Activity,
+} from 'lucide-react';
+import L from 'leaflet';
+import type {
+  DomainGeoJson,
+  LongRangeGridPoint,
+  LongRangeMapSnapshot,
+  LongRangeResponse,
+  ThemeMode,
+  ViewMode,
+} from '../types';
+
+interface LongRangePageProps {
+  data: LongRangeResponse | null;
+  loading: boolean;
+  error: string | null;
+  domainGeo: DomainGeoJson | null;
+  theme: ThemeMode;
+  viewMode: ViewMode;
+  onRetry: () => void;
+  onOpenLearnLongRange: () => void;
+}
+
+type MapLayerMode = 'upper_air' | 'temp_anom' | 'precip_850' | 'cpc';
+type CpcSubLayer = 'temp' | 'precip';
+
+const REF_CITIES: { name: string; lat: number; lon: number; bold?: boolean }[] = [
+  { name: 'Denver', lat: 39.74, lon: -104.99 },
+  { name: 'Omaha', lat: 41.26, lon: -95.93 },
+  { name: 'Wichita', lat: 37.69, lon: -97.34 },
+  { name: 'Chicago', lat: 41.88, lon: -87.63 },
+  { name: 'Oklahoma City', lat: 35.47, lon: -97.52 },
+  { name: 'Little Rock', lat: 34.75, lon: -92.29, bold: true },
+  { name: 'Memphis', lat: 35.15, lon: -90.05 },
+  { name: 'Dallas', lat: 32.78, lon: -96.8 },
+  { name: 'Houston', lat: 29.76, lon: -95.37 },
+  { name: 'Atlanta', lat: 33.75, lon: -84.39 },
+  { name: 'Nashville', lat: 36.16, lon: -86.78 },
+];
+
+// Bilinear interpolation helper on a row-major regular lat×lon grid
+function sampleGrid(
+  snap: LongRangeMapSnapshot,
+  lat: number,
+  lon: number,
+  getter: (p: LongRangeGridPoint) => number
+): number {
+  const { rows, cols, min_lat, max_lat, min_lon, max_lon, points } = snap;
+  if (!points.length || rows < 2 || cols < 2) return 0;
+  const rPos = Math.max(0, Math.min(rows - 1, ((lat - min_lat) / (max_lat - min_lat)) * (rows - 1)));
+  const cPos = Math.max(0, Math.min(cols - 1, ((lon - min_lon) / (max_lon - min_lon)) * (cols - 1)));
+  const r0 = Math.floor(rPos);
+  const r1 = Math.min(rows - 1, r0 + 1);
+  const c0 = Math.floor(cPos);
+  const c1 = Math.min(cols - 1, c0 + 1);
+  const dr = rPos - r0;
+  const dc = cPos - c0;
+  const v00 = getter(points[r0 * cols + c0]);
+  const v01 = getter(points[r0 * cols + c1]);
+  const v10 = getter(points[r1 * cols + c0]);
+  const v11 = getter(points[r1 * cols + c1]);
+  const top = v00 * (1 - dc) + v01 * dc;
+  const bot = v10 * (1 - dc) + v11 * dc;
+  return top * (1 - dr) + bot * dr;
+}
+
+// Smooth RGBA palette for 500mb anomaly / temp anomaly / precip shading
+function colorForLayer(mode: MapLayerMode, val: number): [number, number, number, number] {
+  if (mode === 'upper_air') {
+    // 500mb anomaly in dam: negative = cool blue/teal trough, positive = warm gold/orange ridge
+    if (val <= -12) return [15, 76, 129, 170];
+    if (val <= -7) return [24, 116, 165, 155];
+    if (val <= -3) return [56, 158, 184, 130];
+    if (val <= -1) return [116, 189, 204, 85];
+    if (val < 1.5) return [0, 0, 0, 0];
+    if (val < 4) return [250, 214, 96, 115];
+    if (val < 8) return [245, 170, 48, 145];
+    if (val < 12) return [234, 118, 28, 165];
+    return [204, 72, 20, 178];
+  }
+  if (mode === 'temp_anom') {
+    // Surface 2m temp anomaly °F
+    if (val <= -12) return [29, 78, 216, 168];
+    if (val <= -7) return [37, 99, 235, 145];
+    if (val <= -3) return [56, 189, 248, 115];
+    if (val < 3) return [0, 0, 0, 0];
+    if (val < 7) return [251, 191, 36, 118];
+    if (val < 12) return [249, 115, 22, 148];
+    return [220, 38, 38, 168];
+  }
+  // precip_850: daily precipitation signal in inches
+  if (val < 0.08) return [0, 0, 0, 0];
+  if (val < 0.25) return [52, 211, 153, 120];
+  if (val < 0.6) return [16, 185, 129, 150];
+  if (val < 1.1) return [5, 150, 105, 175];
+  if (val < 1.8) return [245, 158, 11, 185];
+  return [220, 38, 38, 195];
+}
+
+// Draws smooth shaded grid + 500mb contours + jet arrows (or 850mb 0°C line) onto a canvas and returns a PNG data URL
+function renderPatternOverlayDataUrl(
+  snap: LongRangeMapSnapshot,
+  mode: MapLayerMode,
+  width = 760,
+  height = 540
+): string {
+  if (typeof document === 'undefined') return '';
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+
+  const { min_lat, max_lat, min_lon, max_lon } = snap;
+  const latToY = (lat: number) => ((max_lat - lat) / (max_lat - min_lat)) * height;
+  const lonToX = (lon: number) => ((lon - min_lon) / (max_lon - min_lon)) * width;
+
+  // 1. Shaded smooth raster (every 2px for crisp speed)
+  const img = ctx.createImageData(width, height);
+  const getter =
+    mode === 'upper_air'
+      ? (p: LongRangeGridPoint) => p.z500_anom_dam
+      : mode === 'temp_anom'
+        ? (p: LongRangeGridPoint) => p.temp_anom_f
+        : (p: LongRangeGridPoint) => p.precip_in;
+
+  const step = 2;
+  for (let py = 0; py < height; py += step) {
+    const lat = max_lat - ((py + 0.5) / height) * (max_lat - min_lat);
+    for (let px = 0; px < width; px += step) {
+      const lon = min_lon + ((px + 0.5) / width) * (max_lon - min_lon);
+      const val = sampleGrid(snap, lat, lon, getter);
+      const [r, g, b, a] = colorForLayer(mode, val);
+      if (a === 0) continue;
+      for (let dy = 0; dy < step && py + dy < height; dy++) {
+        for (let dx = 0; dx < step && px + dx < width; dx++) {
+          const idx = ((py + dy) * width + (px + dx)) * 4;
+          img.data[idx] = r;
+          img.data[idx + 1] = g;
+          img.data[idx + 2] = b;
+          img.data[idx + 3] = a;
+        }
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+
+  // 2. Crisp marching-squares iso-contours (500mb height contours in upper_air, or 850mb 0°C freezing line in precip_850)
+  const drawIsoLine = (
+    fieldGetter: (p: LongRangeGridPoint) => number,
+    levels: number[],
+    stroke: string,
+    lineWidth: number,
+    dashed: boolean,
+    labelSuffix?: string
+  ) => {
+    const nx = 44;
+    const ny = 32;
+    const gridVals: number[][] = [];
+    for (let j = 0; j <= ny; j++) {
+      const row: number[] = [];
+      const lat = max_lat - (j / ny) * (max_lat - min_lat);
+      for (let i = 0; i <= nx; i++) {
+        const lon = min_lon + (i / nx) * (max_lon - min_lon);
+        row.push(sampleGrid(snap, lat, lon, fieldGetter));
+      }
+      gridVals.push(row);
+    }
+
+    ctx.save();
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = lineWidth;
+    ctx.setLineDash(dashed ? [8, 6] : []);
+    ctx.font = '700 12px system-ui, sans-serif';
+
+    for (const lvl of levels) {
+      let labeled = false;
+      ctx.beginPath();
+      for (let j = 0; j < ny; j++) {
+        for (let i = 0; i < nx; i++) {
+          const vTL = gridVals[j][i];
+          const vTR = gridVals[j][i + 1];
+          const vBR = gridVals[j + 1][i + 1];
+          const vBL = gridVals[j + 1][i];
+          const x0 = (i / nx) * width;
+          const x1 = ((i + 1) / nx) * width;
+          const y0 = (j / ny) * height;
+          const y1 = ((j + 1) / ny) * height;
+
+          const pts: [number, number][] = [];
+          const interp = (a: number, b: number) => (lvl - a) / (b - a);
+          if ((vTL < lvl) !== (vTR < lvl)) pts.push([x0 + interp(vTL, vTR) * (x1 - x0), y0]);
+          if ((vTR < lvl) !== (vBR < lvl)) pts.push([x1, y0 + interp(vTR, vBR) * (y1 - y0)]);
+          if ((vBL < lvl) !== (vBR < lvl)) pts.push([x0 + interp(vBL, vBR) * (x1 - x0), y1]);
+          if ((vTL < lvl) !== (vBL < lvl)) pts.push([x0, y0 + interp(vTL, vBL) * (y1 - y0)]);
+
+          if (pts.length >= 2) {
+            ctx.moveTo(pts[0][0], pts[0][1]);
+            ctx.lineTo(pts[1][0], pts[1][1]);
+            if (!labeled && labelSuffix && i >= 6 && i <= nx - 8 && j >= 4 && j <= ny - 5) {
+              labeled = true;
+              const lx = pts[0][0];
+              const ly = pts[0][1];
+              ctx.save();
+              ctx.setLineDash([]);
+              ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
+              const txt = `${lvl}${labelSuffix}`;
+              const tw = ctx.measureText(txt).width + 8;
+              ctx.fillRect(lx - tw / 2, ly - 9, tw, 16);
+              ctx.fillStyle = '#f8fafc';
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillText(txt, lx, ly - 1);
+              ctx.restore();
+            }
+          }
+        }
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  };
+
+  if (mode === 'upper_air') {
+    drawIsoLine(
+      (p) => p.z500_dam,
+      [528, 534, 540, 546, 552, 558, 564, 570, 576, 582, 588, 594],
+      'rgba(15, 23, 42, 0.72)',
+      1.8,
+      false,
+      ''
+    );
+
+    // 3. Jet-Stream Steering Arrows along the strongest 500mb flow corridor
+    ctx.save();
+    for (const pt of snap.points) {
+      if (pt.wind500_kt < 38) continue;
+      if (pt.lat <= min_lat + 0.5 || pt.lat >= max_lat - 0.5) continue;
+      if (pt.lon <= min_lon + 0.5 || pt.lon >= max_lon - 0.5) continue;
+      const cx = lonToX(pt.lon);
+      const cy = latToY(pt.lat);
+      const mag = Math.hypot(pt.u500_kt, pt.v500_kt) || 1;
+      const ux = pt.u500_kt / mag;
+      const uy = -pt.v500_kt / mag; // canvas y grows downward
+      const len = Math.min(44, Math.max(24, pt.wind500_kt * 0.45));
+      const x1 = cx - (ux * len) / 2;
+      const y1 = cy - (uy * len) / 2;
+      const x2 = cx + (ux * len) / 2;
+      const y2 = cy + (uy * len) / 2;
+      const angle = Math.atan2(y2 - y1, x2 - x1);
+
+      // Bold dark outline + bright golden arrow (easy to read on any basemap)
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.9)';
+      ctx.fillStyle = '#fde047';
+      ctx.lineWidth = 6.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2 - Math.cos(angle) * 7, y2 - Math.sin(angle) * 7);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2 - Math.cos(angle) * 6, y2 - Math.sin(angle) * 6);
+      ctx.stroke();
+
+      const head = 11;
+      ctx.beginPath();
+      ctx.moveTo(x2, y2);
+      ctx.lineTo(x2 - head * Math.cos(angle - 0.45), y2 - head * Math.sin(angle - 0.45));
+      ctx.lineTo(x2 - head * Math.cos(angle + 0.45), y2 - head * Math.sin(angle + 0.45));
+      ctx.closePath();
+      ctx.fill();
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.9)';
+      ctx.stroke();
+    }
+    ctx.restore();
+  } else if (mode === 'precip_850') {
+    // Icy cyan dashed 850mb 0°C freezing line
+    drawIsoLine((p) => p.t850_c, [0], '#38bdf8', 3.2, true, '°C (850mb)');
+  } else if (mode === 'temp_anom') {
+    drawIsoLine((p) => p.temp_anom_f, [-10, -5, 0, 5, 10], 'rgba(15, 23, 42, 0.65)', 1.5, true, '°F');
+  }
+
+  return canvas.toDataURL('image/png');
+}
+
+// One-click 1600×900 Branded Heeler Weather Network Share Graphic PNG exporter
+function downloadBrandedShareGraphic(
+  data: LongRangeResponse,
+  snap: LongRangeMapSnapshot | null,
+  layerMode: MapLayerMode,
+  domainGeo: DomainGeoJson | null
+) {
+  const W = 1600;
+  const H = 900;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  // Background
+  ctx.fillStyle = '#0c1220';
+  ctx.fillRect(0, 0, W, H);
+
+  // Header bar
+  const hdrGrad = ctx.createLinearGradient(0, 0, W, 0);
+  hdrGrad.addColorStop(0, '#0f294a');
+  hdrGrad.addColorStop(1, '#163861');
+  ctx.fillStyle = hdrGrad;
+  ctx.fillRect(0, 0, W, 112);
+
+  ctx.fillStyle = '#f59e0b';
+  ctx.fillRect(0, 108, W, 4);
+
+  // Brand title
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '800 34px system-ui, sans-serif';
+  ctx.fillText('HEELER WEATHER NETWORK', 42, 52);
+
+  ctx.fillStyle = '#cbd5e1';
+  ctx.font = '600 20px system-ui, sans-serif';
+  const subTitle = data.special_event
+    ? `${data.special_event.name} · Extended Pattern Outlook (${data.window_label})`
+    : `Extended Pattern Outlook · Days 8–14 (${data.window_label})`;
+  ctx.fillText(subTitle, 42, 86);
+
+  // Right header timestamp + 6h schedule
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = '700 22px system-ui, sans-serif';
+  ctx.fillText(`Updated ${data.updated_at_label} · Next Update ${data.next_update_label}`, W - 42, 48);
+  ctx.fillStyle = '#38bdf8';
+  ctx.font = '600 17px system-ui, sans-serif';
+  ctx.fillText(`Updates every ${data.update_cadence_hours} hours · ${data.location.name}, ${data.location.state} · heelerwn.com`, W - 42, 82);
+  ctx.textAlign = 'left';
+
+  // Left panel card (Takeaways & Regional Split)
+  const lx = 42;
+  const ly = 136;
+  const lw = 640;
+  const lh = 716;
+  ctx.fillStyle = '#131d33';
+  ctx.strokeStyle = '#243554';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(lx, ly, lw, lh, 18);
+  ctx.fill();
+  ctx.stroke();
+
+  // Spread badge + Trend badge
+  const spreadColor =
+    data.spread_level === 'Low Spread'
+      ? '#10b981'
+      : data.spread_level === 'Moderate Spread'
+        ? '#f59e0b'
+        : '#f43f5e';
+  ctx.fillStyle = spreadColor;
+  ctx.beginPath();
+  ctx.roundRect(lx + 24, ly + 22, 185, 34, 17);
+  ctx.fill();
+  ctx.fillStyle = '#090d16';
+  ctx.font = '800 15px system-ui, sans-serif';
+  ctx.fillText(data.spread_level.toUpperCase(), lx + 42, ly + 44);
+
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '600 15px system-ui, sans-serif';
+  ctx.fillText(`Avg ±${Math.max(2, Math.round(data.avg_spread_deg_f / 2))}°F across 133 Euro + GEFS members`, lx + 222, ly + 44);
+
+  // Word-wrap helper
+  const drawWrapped = (text: string, x: number, startY: number, maxW: number, lineH: number, maxLines = 4) => {
+    const words = text.split(/\s+/);
+    let line = '';
+    let y = startY;
+    let lines = 0;
+    for (const w of words) {
+      const test = line ? `${line} ${w}` : w;
+      if (ctx.measureText(test).width > maxW && line) {
+        ctx.fillText(line, x, y);
+        line = w;
+        y += lineH;
+        lines++;
+        if (lines >= maxLines) break;
+      } else {
+        line = test;
+      }
+    }
+    if (line && lines < maxLines) {
+      ctx.fillText(line, x, y);
+      y += lineH;
+    }
+    return y;
+  };
+
+  // Headline
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '800 28px Georgia, serif';
+  let curY = drawWrapped(data.pattern_headline, lx + 24, ly + 98, lw - 48, 34, 2) + 12;
+
+  // Bullets
+  ctx.font = '500 20px system-ui, sans-serif';
+  for (const b of data.bullets.slice(0, 4)) {
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.arc(lx + 34, curY - 6, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#e2e8f0';
+    curY = drawWrapped(b, lx + 52, curY, lw - 76, 28, 3) + 14;
+  }
+
+  // Arkansas Regional Split box
+  const splitY = Math.max(curY + 8, ly + 505);
+  ctx.fillStyle = '#0d1526';
+  ctx.strokeStyle = '#1e2d4a';
+  ctx.beginPath();
+  ctx.roundRect(lx + 22, splitY, lw - 44, ly + lh - splitY - 22, 12);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#38bdf8';
+  ctx.font = '800 14px system-ui, sans-serif';
+  ctx.fillText('ARKANSAS REGIONAL BREAKDOWN & TRAVEL WINDOW', lx + 38, splitY + 26);
+
+  ctx.fillStyle = '#cbd5e1';
+  ctx.font = '500 15px system-ui, sans-serif';
+  let sy = splitY + 52;
+  sy = drawWrapped(`• ${data.regional_split.ozarks_note}`, lx + 38, sy, lw - 76, 20, 2) + 4;
+  sy = drawWrapped(`• ${data.regional_split.central_note}`, lx + 38, sy, lw - 76, 20, 2) + 4;
+  sy = drawWrapped(`• ${data.regional_split.south_delta_note}`, lx + 38, sy, lw - 76, 20, 2) + 4;
+  ctx.fillStyle = '#34d399';
+  drawWrapped(`✓ ${data.regional_split.cleanest_travel_window}`, lx + 38, sy, lw - 76, 20, 2);
+
+  // Right panel: Rendered Regional Pattern Map
+  const mx = 708;
+  const my = 136;
+  const mw = 850;
+  const mh = 656;
+  ctx.fillStyle = '#102033';
+  ctx.strokeStyle = '#243554';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(mx, my, mw, mh, 18);
+  ctx.fill();
+  ctx.stroke();
+
+  if (snap) {
+    const mapUrl = renderPatternOverlayDataUrl(
+      snap,
+      layerMode === 'cpc' ? 'upper_air' : layerMode,
+      mw,
+      mh
+    );
+    const imgObj = new Image();
+    imgObj.onload = () => {
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(mx, my, mw, mh, 18);
+      ctx.clip();
+
+      // Subtle lat/lon graticule
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+      ctx.lineWidth = 1;
+      for (let lat = 30; lat <= 45; lat += 5) {
+        const y = my + ((snap.max_lat - lat) / (snap.max_lat - snap.min_lat)) * mh;
+        ctx.beginPath();
+        ctx.moveTo(mx, y);
+        ctx.lineTo(mx + mw, y);
+        ctx.stroke();
+      }
+      for (let lon = -105; lon <= -85; lon += 5) {
+        const x = mx + ((lon - snap.min_lon) / (snap.max_lon - snap.min_lon)) * mw;
+        ctx.beginPath();
+        ctx.moveTo(x, my);
+        ctx.lineTo(x, my + mh);
+        ctx.stroke();
+      }
+
+      ctx.drawImage(imgObj, mx, my, mw, mh);
+
+      // Draw Arkansas outline from domainGeo
+      const lonX = (lon: number) => mx + ((lon - snap.min_lon) / (snap.max_lon - snap.min_lon)) * mw;
+      const latY = (lat: number) => my + ((snap.max_lat - lat) / (snap.max_lat - snap.min_lat)) * mh;
+      const features = domainGeo?.ar_counties?.features || [];
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+      ctx.lineWidth = 1.2;
+      for (const f of features) {
+        const geom = f.geometry;
+        if (!geom) continue;
+        const polys = geom.type === 'Polygon' ? [geom.coordinates] : geom.type === 'MultiPolygon' ? geom.coordinates : [];
+        for (const poly of polys) {
+          const ring = poly[0];
+          if (!ring?.length) continue;
+          ctx.beginPath();
+          ring.forEach(([lo, la]: [number, number], idx: number) => {
+            if (idx === 0) ctx.moveTo(lonX(lo), latY(la));
+            else ctx.lineTo(lonX(lo), latY(la));
+          });
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      // Reference cities
+      for (const c of REF_CITIES) {
+        const cx = lonX(c.lon);
+        const cy = latY(c.lat);
+        ctx.fillStyle = c.bold ? '#f59e0b' : '#ffffff';
+        ctx.beginPath();
+        ctx.arc(cx, cy, c.bold ? 5 : 3.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.font = c.bold ? '800 15px system-ui, sans-serif' : '600 13px system-ui, sans-serif';
+        ctx.fillStyle = 'rgba(9, 13, 22, 0.85)';
+        ctx.fillText(c.name, cx + 8, cy + 5);
+        ctx.fillStyle = c.bold ? '#fde68a' : '#f1f5f9';
+        ctx.fillText(c.name, cx + 7, cy + 4);
+      }
+
+      // Upper-level L / H markers
+      for (const m of snap.markers) {
+        const mxp = lonX(m.lon);
+        const myp = latY(m.lat);
+        ctx.font = '900 44px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.lineWidth = 5;
+        ctx.strokeStyle = '#ffffff';
+        ctx.strokeText(m.kind, mxp, myp);
+        ctx.fillStyle = m.kind === 'L' ? '#ef4444' : '#2563eb';
+        ctx.fillText(m.kind, mxp, myp);
+        ctx.font = '700 14px system-ui, sans-serif';
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(m.label, mxp, myp + 20);
+        ctx.textAlign = 'left';
+      }
+
+      // Valid stamp bottom-right inside map
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+      ctx.fillRect(mx + mw - 320, my + mh - 42, 306, 30);
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '700 15px system-ui, sans-serif';
+      ctx.fillText(snap.valid_label, mx + mw - 308, my + mh - 22);
+      ctx.restore();
+
+      // Footer note below map
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '600 15px system-ui, sans-serif';
+      ctx.fillText(
+        `Model Guidance: ${data.model_sources} · Trend: ${data.trend_vs_prev_run.label}`,
+        mx,
+        my + mh + 34
+      );
+      ctx.fillStyle = '#64748b';
+      ctx.font = '500 14px system-ui, sans-serif';
+      ctx.fillText(
+        'Days 8–14 show large-scale weather patterns & probabilities, not exact rainfall or snowfall totals.',
+        mx,
+        my + mh + 56
+      );
+
+      const a = document.createElement('a');
+      a.download = `heeler-long-range-${snap.valid_date || 'outlook'}.png`;
+      a.href = canvas.toDataURL('image/png');
+      a.click();
+    };
+    imgObj.src = mapUrl;
+  }
+}
+
+export function LongRangePage({
+  data,
+  loading,
+  error,
+  domainGeo,
+  theme,
+  viewMode,
+  onRetry,
+  onOpenLearnLongRange,
+}: LongRangePageProps) {
+  const [selectedMapId, setSelectedMapId] = useState<string>('key_system');
+  const [layerMode, setLayerMode] = useState<MapLayerMode>('upper_air');
+  const [cpcSubLayer, setCpcSubLayer] = useState<CpcSubLayer>('temp');
+
+  const compact = viewMode === 'phone' || viewMode === 'tablet';
+
+  const activeMap: LongRangeMapSnapshot | null = useMemo(() => {
+    if (!data?.maps?.length) return null;
+    return data.maps.find((m) => m.id === selectedMapId) || data.maps[0];
+  }, [data, selectedMapId]);
+
+  const overlayDataUrl = useMemo(() => {
+    if (!activeMap || layerMode === 'cpc') return '';
+    return renderPatternOverlayDataUrl(activeMap, layerMode);
+  }, [activeMap, layerMode]);
+
+  const mapDivRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const tileLayerRef = useRef<L.TileLayer | null>(null);
+  const overlayLayerRef = useRef<L.LayerGroup | null>(null);
+
+  const markerIcons = useMemo(() => {
+    const makeIcon = (kind: string, label: string) =>
+      L.divIcon({
+        className: 'heeler-synoptic-icon',
+        html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);pointer-events:none;">
+          <div style="font-size:28px;font-weight:900;line-height:1;color:${kind === 'L' ? '#ef4444' : '#3b82f6'};text-shadow:0 0 4px #fff, 0 0 8px rgba(0,0,0,0.75);">${kind}</div>
+          <div style="margin-top:2px;padding:1px 6px;border-radius:999px;background:rgba(15,23,42,0.86);color:#f8fafc;font-size:10px;font-weight:700;white-space:nowrap;border:1px solid rgba(255,255,255,0.22);">${label}</div>
+        </div>`,
+        iconSize: [0, 0],
+      });
+    return { makeIcon };
+  }, []);
+
+  const tileUrl =
+    theme === 'light'
+      ? 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png'
+      : 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
+
+  // Initialize Leaflet map once when data container mounts
+  useEffect(() => {
+    if (!mapDivRef.current || mapRef.current) return;
+    const map = L.map(mapDivRef.current, {
+      center: [35.4, -93.6],
+      zoom: compact ? 4 : 5,
+      minZoom: 4,
+      maxZoom: 8,
+      scrollWheelZoom: false,
+      zoomControl: true,
+    });
+    const tl = L.tileLayer(tileUrl, {
+      attribution: '&copy; OpenStreetMap &copy; CARTO',
+    }).addTo(map);
+    const group = L.layerGroup().addTo(map);
+    mapRef.current = map;
+    tileLayerRef.current = tl;
+    overlayLayerRef.current = group;
+    return () => {
+      map.remove();
+      mapRef.current = null;
+      tileLayerRef.current = null;
+      overlayLayerRef.current = null;
+    };
+  }, [Boolean(data)]);
+
+  // Update basemap tiles when Dark/Medium/Light theme changes
+  useEffect(() => {
+    if (!mapRef.current || !tileLayerRef.current) return;
+    tileLayerRef.current.setUrl(tileUrl);
+  }, [tileUrl]);
+
+  // Sync map overlays (500mb/Temp/Precip canvas OR official NOAA CPC PNG, Arkansas border, L/H markers, location pin)
+  useEffect(() => {
+    const group = overlayLayerRef.current;
+    if (!group || !data) return;
+    group.clearLayers();
+
+    if (layerMode !== 'cpc' && activeMap && overlayDataUrl) {
+      L.imageOverlay(
+        overlayDataUrl,
+        [
+          [activeMap.min_lat, activeMap.min_lon],
+          [activeMap.max_lat, activeMap.max_lon],
+        ],
+        { opacity: 0.84 }
+      ).addTo(group);
+    } else if (layerMode === 'cpc') {
+      L.imageOverlay(
+        cpcSubLayer === 'temp' ? data.cpc_temp_overlay_url : data.cpc_precip_overlay_url,
+        [
+          [25, -108],
+          [47, -80],
+        ],
+        { opacity: 0.68 }
+      ).addTo(group);
+    }
+
+    if (domainGeo?.ar_counties) {
+      L.geoJSON(domainGeo.ar_counties, {
+        style: {
+          color: theme === 'light' ? '#0f172a' : '#f8fafc',
+          weight: 1.1,
+          opacity: 0.55,
+          fillColor: '#f59e0b',
+          fillOpacity: 0.08,
+        },
+        interactive: false,
+      }).addTo(group);
+    }
+
+    if (layerMode === 'upper_air' && activeMap?.markers) {
+      for (const m of activeMap.markers) {
+        L.marker([m.lat, m.lon], {
+          icon: markerIcons.makeIcon(m.kind, m.label),
+          interactive: false,
+        }).addTo(group);
+      }
+    }
+
+    const pin = L.circleMarker([data.location.lat, data.location.lon], {
+      radius: 6,
+      color: '#ffffff',
+      weight: 2,
+      fillColor: '#f59e0b',
+      fillOpacity: 1,
+    }).addTo(group);
+    pin.bindTooltip(`${data.location.name}, ${data.location.state}`, {
+      direction: 'top',
+      offset: [0, -6],
+      permanent: !compact,
+    });
+  }, [data, activeMap, overlayDataUrl, layerMode, cpcSubLayer, domainGeo, theme, compact, markerIcons]);
+
+  if (loading && !data) {
+    return (
+      <div className="space-y-4">
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 animate-pulse">
+          <div className="h-6 w-72 bg-slate-200 dark:bg-slate-800 rounded mb-3" />
+          <div className="h-4 w-full max-w-xl bg-slate-200 dark:bg-slate-800 rounded mb-6" />
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+            <div className="xl:col-span-5 h-80 bg-slate-200 dark:bg-slate-800 rounded-xl" />
+            <div className="xl:col-span-7 h-80 bg-slate-200 dark:bg-slate-800 rounded-xl" />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (error && !data) {
+    return (
+      <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-6 text-center space-y-3">
+        <p className="text-sm font-semibold text-rose-700 dark:text-rose-300">
+          Could not load the Days 8–14 Long Range Pattern Outlook right now.
+        </p>
+        <p className="text-xs text-slate-600 dark:text-slate-400">{error}</p>
+        <button
+          onClick={onRetry}
+          className="px-4 py-2 rounded-lg bg-sky-600 text-white text-xs font-bold hover:bg-sky-500 transition"
+        >
+          Retry Long Range Model
+        </button>
+      </div>
+    );
+  }
+
+  if (!data) return null;
+
+  const spreadTone =
+    data.spread_level === 'Low Spread'
+      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35'
+      : data.spread_level === 'Moderate Spread'
+        ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
+        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35';
+
+  // Global temperature scale across Days 8-14 for proportional range bars
+  const allTemps = data.days.flatMap((d) => [d.low_p10_f, d.high_p90_f, d.normal_high_f, d.normal_low_f]);
+  const scaleMin = Math.min(...allTemps, 20) - 4;
+  const scaleMax = Math.max(...allTemps, 65) + 4;
+  const pctOnScale = (t: number) => Math.max(0, Math.min(100, ((t - scaleMin) / Math.max(1, scaleMax - scaleMin)) * 100));
+
+  return (
+    <div className="space-y-4">
+      {/* Top Status & 6-Hour Schedule Header */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-sm">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wide bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30">
+                <CalendarRange className="w-3.5 h-3.5" />
+                Days 8–14 Extended Pattern · {data.window_label}
+              </span>
+              <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${spreadTone}`}>
+                {data.spread_level} (±{Math.max(2, Math.round(data.avg_spread_deg_f / 2))}°F)
+              </span>
+            </div>
+            <h1 className="font-editorial text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100">
+              {data.pattern_headline}
+            </h1>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              Centered for <strong className="text-slate-800 dark:text-slate-200">{data.location.name}, {data.location.state}</strong> · Large-scale pattern &amp; probability guidance from 133 Euro + NOAA GEFS members
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={onOpenLearnLongRange}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 hover:border-sky-500 transition cursor-pointer"
+            >
+              <BookOpen className="w-3.5 h-3.5 text-sky-500" />
+              How to Read This
+            </button>
+            <button
+              onClick={() => downloadBrandedShareGraphic(data, activeMap, layerMode, domainGeo)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 transition cursor-pointer shadow-sm"
+              title="Download a branded 1600×900 Heeler Weather Network Extended Outlook PNG graphic"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Save Share Graphic
+            </button>
+          </div>
+        </div>
+
+        {/* Explicit 6-Hour Update Cadence + Run-to-Run Trend Bar */}
+        <div className="mt-3 pt-3 border-t border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/10 border border-sky-500/25 text-sky-800 dark:text-sky-300 font-semibold">
+              <CalendarClock className="w-3.5 h-3.5" />
+              Updates every {data.update_cadence_hours} hours
+            </span>
+            <span className="text-slate-600 dark:text-slate-400 font-mono text-[11px]">
+              Last updated: <strong className="text-slate-900 dark:text-slate-200">{data.updated_at_label}</strong> · Next update out: <strong className="text-sky-700 dark:text-sky-300">{data.next_update_label}</strong>
+            </span>
+          </div>
+
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+            {data.trend_vs_prev_run.direction === 'cooler' ? (
+              <TrendingDown className="w-3.5 h-3.5 text-sky-500" />
+            ) : data.trend_vs_prev_run.direction === 'warmer' ? (
+              <TrendingUp className="w-3.5 h-3.5 text-amber-500" />
+            ) : (
+              <Activity className="w-3.5 h-3.5 text-emerald-500" />
+            )}
+            <span>6h Run Trend: {data.trend_vs_prev_run.label}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Automatic Special Holiday / Major Event Spotlight */}
+      {data.special_event && (
+        <div className="rounded-2xl border-2 border-amber-500/40 bg-gradient-to-r from-amber-500/10 via-sky-500/10 to-indigo-500/10 p-4 sm:p-5 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold uppercase tracking-wider bg-amber-500 text-slate-950">
+                <Sparkles className="w-3.5 h-3.5" />
+                {data.special_event.badge}
+              </span>
+              <h2 className="font-editorial text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
+                {data.special_event.name} ({data.special_event.date_range})
+              </h2>
+            </div>
+            <div className="flex flex-wrap gap-2 text-[11px] font-semibold">
+              <span className="px-2.5 py-1 rounded-lg bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200">
+                {data.special_event.temp_outlook}
+              </span>
+              <span className="px-2.5 py-1 rounded-lg bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 text-sky-800 dark:text-sky-300">
+                {data.special_event.precip_outlook}
+              </span>
+            </div>
+          </div>
+          <p className="text-sm text-slate-800 dark:text-slate-200 leading-relaxed">
+            {data.special_event.summary}
+          </p>
+          <p className="mt-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+            Travel &amp; Outdoor Window: {data.special_event.best_travel_note}
+          </p>
+        </div>
+      )}
+
+      {/* Main 2-Column Hero Split: Left Takeaways + Right Regional Pattern Map */}
+      <div className={`grid gap-4 ${compact ? 'grid-cols-1' : 'grid-cols-1 xl:grid-cols-12'}`}>
+        {/* Left Panel: Plain-English Takeaways, Gauges, & Arkansas Regional Split */}
+        <div className={`${compact ? '' : 'xl:col-span-5'} space-y-4`}>
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Key Pattern Takeaways
+              </h2>
+              {data.ai_model_used && (
+                <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                  {data.ai_model_used}
+                </span>
+              )}
+            </div>
+
+            <ul className="space-y-2.5">
+              {data.bullets.map((bullet, i) => (
+                <li
+                  key={i}
+                  className="flex items-start gap-2.5 text-sm text-slate-800 dark:text-slate-200 leading-relaxed"
+                >
+                  <span className="mt-1.5 w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+                  <span>{bullet}</span>
+                </li>
+              ))}
+            </ul>
+
+            <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/70 p-3 text-xs text-slate-600 dark:text-slate-300 flex items-start gap-2">
+              <Info className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+              <span>{data.spread_badge_note}</span>
+            </div>
+
+            {/* 3 Compact Probability Gauges */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3">
+                <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                  <Thermometer className="w-3.5 h-3.5 text-amber-500" />
+                  Temp Trend
+                </div>
+                <div className="mt-1 text-xs font-bold text-slate-900 dark:text-slate-100">
+                  {data.temp_trend_label}
+                </div>
+                <div className="mt-1.5 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-amber-500 rounded-full"
+                    style={{ width: `${data.temp_trend_pct}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3">
+                <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                  <CloudRain className="w-3.5 h-3.5 text-sky-500" />
+                  Precip Signal
+                </div>
+                <div className="mt-1 text-xs font-bold text-slate-900 dark:text-slate-100">
+                  {data.precip_signal_label} ({data.precip_signal_pct}%)
+                </div>
+                <div className="mt-1.5 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-sky-500 rounded-full"
+                    style={{ width: `${Math.max(8, data.precip_signal_pct)}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3">
+                <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                  <Snowflake className="w-3.5 h-3.5 text-cyan-500" />
+                  Winter / Storm
+                </div>
+                <div className="mt-1 text-xs font-bold text-slate-900 dark:text-slate-100">
+                  {data.hazard_signal_label} ({data.hazard_signal_pct}%)
+                </div>
+                <div className="mt-1.5 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-cyan-500 rounded-full"
+                    style={{ width: `${Math.max(5, data.hazard_signal_pct)}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Arkansas Regional Split Card */}
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-2.5">
+            <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+              <MapPin className="w-3.5 h-3.5 text-amber-500" />
+              Arkansas Regional Split (North vs. South)
+            </h2>
+            <div className="space-y-2 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+              <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/60">
+                <strong className="text-sky-700 dark:text-sky-300">Ozarks / North AR:</strong> {data.regional_split.ozarks_note}
+              </div>
+              <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/60">
+                <strong className="text-indigo-700 dark:text-indigo-300">Central AR:</strong> {data.regional_split.central_note}
+              </div>
+              <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/60">
+                <strong className="text-amber-700 dark:text-amber-300">South AR &amp; Delta:</strong> {data.regional_split.south_delta_note}
+              </div>
+            </div>
+            <div className="pt-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+              Cleanest Travel Window: {data.regional_split.cleanest_travel_window}
+            </div>
+          </div>
+        </div>
+
+        {/* Right Panel: Interactive Regional Upper-Air Pattern Map */}
+        <div className={`${compact ? '' : 'xl:col-span-7'} rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 flex flex-col gap-3`}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                <Compass className="w-3.5 h-3.5 text-sky-500" />
+                Regional Steering Pattern (Rockies → Plains → Arkansas → Southeast)
+              </h2>
+              {activeMap && (
+                <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
+                  {layerMode === 'cpc'
+                    ? 'Official NOAA Climate Prediction Center 8–14 Day Outlook'
+                    : activeMap.valid_label}
+                </p>
+              )}
+            </div>
+
+            {/* Window selector pills */}
+            {data.maps.length > 0 && layerMode !== 'cpc' && (
+              <div className="flex flex-wrap gap-1">
+                {data.maps.map((m) => (
+                  <button
+                    key={m.id}
+                    onClick={() => setSelectedMapId(m.id)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                      activeMap?.id === m.id
+                        ? 'bg-sky-600 text-white'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 4 Layer Toggles */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  ['upper_air', '500mb Pattern + Jet'],
+                  ['temp_anom', 'Temp Anomaly'],
+                  ['precip_850', 'Precip & 850mb 0°C'],
+                  ['cpc', 'NOAA CPC 8–14 Day'],
+                ] as [MapLayerMode, string][]
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  onClick={() => setLayerMode(id)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                    layerMode === id
+                      ? 'bg-amber-500/20 border-amber-500 text-amber-800 dark:text-amber-300'
+                      : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 hover:border-slate-400'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {layerMode === 'cpc' && (
+              <div className="flex gap-1">
+                <button
+                  onClick={() => setCpcSubLayer('temp')}
+                  className={`px-2 py-1 rounded text-[11px] font-bold cursor-pointer ${
+                    cpcSubLayer === 'temp'
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  CPC Temp
+                </button>
+                <button
+                  onClick={() => setCpcSubLayer('precip')}
+                  className={`px-2 py-1 rounded text-[11px] font-bold cursor-pointer ${
+                    cpcSubLayer === 'precip'
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  CPC Precip
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Interactive Leaflet Map */}
+          <div className="relative rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 h-[360px] sm:h-[430px] z-0">
+            <div ref={mapDivRef} className="w-full h-full" />
+          </div>
+
+          {/* Crisp Layer Legend */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+            {layerMode === 'upper_air' && (
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="inline-flex items-center gap-1"><span className="w-3 h-3 rounded bg-sky-600 inline-block" /> Cool Trough (L)</span>
+                <span className="inline-flex items-center gap-1"><span className="w-3 h-3 rounded bg-amber-500 inline-block" /> Warm Ridge (H)</span>
+                <span className="inline-flex items-center gap-1"><span className="text-yellow-400 font-black">➔</span> Jet Steering Flow</span>
+                <span>Solid lines: 500mb heights (dam)</span>
+              </div>
+            )}
+            {layerMode === 'temp_anom' && (
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="inline-flex items-center gap-1"><span className="w-3 h-3 rounded bg-blue-600 inline-block" /> Below Normal (°F)</span>
+                <span className="inline-flex items-center gap-1"><span className="w-3 h-3 rounded bg-orange-500 inline-block" /> Above Normal (°F)</span>
+              </div>
+            )}
+            {layerMode === 'precip_850' && (
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="inline-flex items-center gap-1"><span className="w-3 h-3 rounded bg-emerald-500 inline-block" /> Ensemble Wet Axis</span>
+                <span className="inline-flex items-center gap-1"><span className="w-4 h-0.5 border-t-2 border-dashed border-sky-400 inline-block" /> 850mb 0°C Freezing Line (aloft)</span>
+              </div>
+            )}
+            {layerMode === 'cpc' && (
+              <span>
+                Official NOAA CPC 8–14 Day {cpcSubLayer === 'temp' ? 'Temperature' : 'Precipitation'} probability contours (Blue/Green = Below/Wet, Red/Brown = Above/Dry).
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Bottom Strip: Days 8–14 Ensemble Spread Range Bars (Zero False Precision!) */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Days 8–14 Ensemble Temperature Spread &amp; Odds ({data.location.name}, {data.location.state})
+            </h2>
+            <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+              Each bar shows the 10th–90th percentile range across all 133 Euro + GEFS members. Wider bars = higher uncertainty; tick mark = 30-year Arkansas normal high.
+            </p>
+          </div>
+          <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+            {data.model_sources}
+          </span>
+        </div>
+
+        <div className={`grid gap-2.5 ${compact ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-2 md:grid-cols-4 lg:grid-cols-7'}`}>
+          {data.days.map((d) => {
+            const hiLeft = pctOnScale(d.high_p10_f);
+            const hiWidth = Math.max(8, pctOnScale(d.high_p90_f) - hiLeft);
+            const loLeft = pctOnScale(d.low_p10_f);
+            const loWidth = Math.max(8, pctOnScale(d.low_p90_f) - loLeft);
+            const normTick = pctOnScale(d.normal_high_f);
+
+            const agreeClass =
+              d.agreement === 'High'
+                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                : d.agreement === 'Moderate'
+                  ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                  : 'bg-rose-500/15 text-rose-700 dark:text-rose-300';
+
+            return (
+              <div
+                key={d.date}
+                className={`rounded-xl border p-3 flex flex-col justify-between gap-2 ${
+                  d.is_key_system_day
+                    ? 'border-amber-500/60 bg-amber-500/5 dark:bg-amber-500/10'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50'
+                }`}
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-xs font-extrabold text-slate-900 dark:text-slate-100">
+                      {d.day_label}
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-500">D{d.day_offset}</span>
+                  </div>
+                  {d.is_key_system_day && (
+                    <span className="inline-block mt-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950">
+                      Key System Day
+                    </span>
+                  )}
+                </div>
+
+                {/* High & Low Spread Range Bars */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-slate-500">High</span>
+                    <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
+                      {d.high_p10_f}–{d.high_p90_f}°
+                    </span>
+                  </div>
+                  <div className="relative h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className="absolute top-0 bottom-0 rounded-full bg-gradient-to-r from-amber-400 to-orange-500 opacity-85"
+                      style={{ left: `${hiLeft}%`, width: `${hiWidth}%` }}
+                    />
+                    <div
+                      className="absolute top-0 bottom-0 w-0.5 bg-slate-900 dark:bg-white"
+                      style={{ left: `${normTick}%` }}
+                      title={`Normal high: ${d.normal_high_f}°F`}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-slate-500">Low</span>
+                    <span className="font-mono text-slate-700 dark:text-slate-300">
+                      {d.low_p10_f}–{d.low_p90_f}°
+                    </span>
+                  </div>
+                  <div className="relative h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className="absolute top-0 bottom-0 rounded-full bg-gradient-to-r from-sky-400 to-indigo-500 opacity-80"
+                      style={{ left: `${loLeft}%`, width: `${loWidth}%` }}
+                    />
+                  </div>
+                </div>
+
+                {/* Anomaly, Precip, Frozen & Agreement Footer */}
+                <div className="pt-1.5 border-t border-slate-200/80 dark:border-slate-800 space-y-1 text-[11px]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">vs Normal</span>
+                    <span
+                      className={`font-mono font-bold ${
+                        d.temp_anomaly_f <= -3
+                          ? 'text-sky-600 dark:text-sky-400'
+                          : d.temp_anomaly_f >= 3
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {d.temp_anomaly_f > 0 ? `+${d.temp_anomaly_f}°F` : `${d.temp_anomaly_f}°F`}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">Precip</span>
+                    <span className="font-mono font-bold text-sky-700 dark:text-sky-300">
+                      {d.precip_prob_pct}%
+                    </span>
+                  </div>
+                  {d.frozen_member_pct > 0 && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-cyan-600 dark:text-cyan-400">Wintry</span>
+                      <span className="font-mono font-bold text-cyan-600 dark:text-cyan-300">
+                        {d.frozen_member_pct}%
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between pt-0.5">
+                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${agreeClass}`}>
+                      {d.agreement} Agr.
+                    </span>
+                    {d.euro_mean_high_f != null && d.gefs_mean_high_f != null && (
+                      <span
+                        className="text-[10px] font-mono text-slate-500"
+                        title="Euro IFS/AIFS mean high vs. NOAA GEFS mean high"
+                      >
+                        E:{d.euro_mean_high_f}° G:{d.gefs_mean_high_f}°
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
