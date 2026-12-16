@@ -197,6 +197,9 @@ impl MlMosEngine {
         let elev_ft = estimate_arkansas_elevation_ft(inp.lat, inp.lon);
         let diurnal = (inp.ens_high_f - inp.ens_low_f).max(0.0);
 
+        let calm_clear_idx = (100.0 - inp.cloud_cover_pct).max(0.0) / (inp.wind_mean_mph.max(0.0) + 2.0);
+        let dewpoint_dep_f = (inp.ens_high_f - inp.dewpoint_mean_f).max(0.0);
+
         let x_temp = [
             inp.ens_high_f,
             inp.ens_low_f,
@@ -216,6 +219,8 @@ impl MlMosEngine {
             inp.lat,
             inp.lon,
             elev_ft,
+            calm_clear_idx,
+            dewpoint_dep_f,
         ];
 
         // Taper Day-1 ML-MOS correction gently at longer lead days so Days 5-7 stay conservative

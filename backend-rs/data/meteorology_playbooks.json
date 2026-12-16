@@ -260,7 +260,7 @@
       "severe"
     ],
     "source": "Heeler Weather Network / NOAA MDL & ECMWF Verification",
-    "content": "Short-range (0\u201318 hours): High-resolution convective-allowing models (NOAA HRRR 3km, NOAA NBM 2.5km) lead on mesoscale fronts, boundary-layer cooling, and storm timing. Medium-range (Days 2\u20137): ECMWF AIFS (Euro AI) and ECMWF IFS (Euro physics) lead synoptic pattern and 2m temperature skill, while physics models + NBM preserve sharp rainfall peaks that AI MSE-trained models can blur. The 133-member ensemble (51 Euro IFS-ENS + 51 Euro AIFS-ENS + 31 NOAA GEFS) quantifies true forecast spread and confidence."
+    "content": "Short-range (0\u201318 hours): High-resolution convective-allowing models (NOAA HRRR 3km, NOAA NBM 2.5km) lead on mesoscale fronts, boundary-layer cooling, and storm timing. Medium-range (Days 2\u20137): ECMWF AIFS (Euro AI) and ECMWF IFS (Euro physics) lead synoptic pattern and 2m temperature skill, while physics models + NBM preserve sharp rainfall peaks that AI MSE-trained models can blur. The 182-member 4-center Dual-AI ensemble (51 Euro IFS-ENS + 51 Euro AIFS-ENS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 18 UKMO ENS) paired with our 8-model deterministic hybrid (adding NOAA AI-GFS and UK Met Office 10km) quantifies true forecast spread and confidence."
   },
   {
     "id": "radar-beam-height-overshoot",
@@ -311,15 +311,15 @@
   },
   {
     "id": "longrange-3center-grand-ensemble",
-    "topic": "Why Our 154-Member 3-Center Grand Ensemble Beats Single Models at Days 8\u201314",
+    "topic": "Why Our 203-Member 4-Center Dual-AI Grand Ensemble Beats Single Models at Days 8\u201314",
     "regimes": [
       "longrange",
       "general",
       "temperature",
       "precip"
     ],
-    "source": "Heeler Weather Network / NAEFS + ECMWF Multi-Center Verification",
-    "content": "At Days 8\u201314, no deterministic model run can reliably place an exact rain band or snow line. Blending 154 members across 3 independent centers\u2014ECMWF IFS (51m), ECMWF AIFS (51m), NOAA GEFS (31m), and Canadian CMC GEPS (21m)\u2014with skill-balanced center weights reduces single-center bias and exposes true forecast spread. When all 3 centers cluster tightly (< 11\u00b0F spread), confidence in the broad pattern is high; wide spread (> 18\u00b0F) means timing and precipitation type remain fluid."
+    "source": "Heeler Weather Network / 4-Center Dual-AI Multi-Center Verification",
+    "content": "At Days 8\u201314, no deterministic model run can reliably place an exact rain band or snow line. Blending 203 members across 4 independent global centers\u2014ECMWF IFS (51m), ECMWF AIFS (51m), NOAA GEFS (31m), NOAA AI-GEFS (31m), Canadian CMC GEPS (21m), and UK Met Office ENS (18m)\u2014with skill-balanced 4-center weights (42% Euro, 30% NOAA, 14% Canadian, 14% UKMO) eliminates single-agency bias and exposes true forecast spread. When all 4 centers cluster tightly (< 11\u00b0F spread), confidence in the broad pattern is high; wide spread (> 18\u00b0F) means timing and precipitation type remain fluid."
   },
   {
     "id": "longrange-rain-vs-wintry-honesty",
@@ -343,5 +343,89 @@
     ],
     "source": "NOAA WPC / NWS Extended-Range Forecaster Handbook",
     "content": "At Days 8\u201314, 500mb geopotential height anomalies (troughs 'L' vs. ridges 'H') and 500mb jet-stream flow remain far more predictable than surface rain totals. In winter setups, tracking whether the 850mb 0\u00b0C freezing line pushes south of I-40 simultaneously with Gulf moisture distinguishes a true Arkansas winter storm signal from a cold-rain-then-dry-chill frontal passage."
+  },
+  {
+    "id": "raob-klzk-sounding-interpretation",
+    "topic": "Interpreting Live KLZK / KSGF / KSHV Weather Balloon Soundings (RAOB)",
+    "regimes": [
+      "severe",
+      "winter",
+      "precip",
+      "general"
+    ],
+    "source": "NOAA / NWS Upper-Air Radiosonde Operational Guidance",
+    "content": "Twice daily at 00Z and 12Z (6 PM and 6 AM Central), NWS Little Rock (KLZK), Springfield (KSGF), and Shreveport (KSHV) launch real weather balloons measuring the true vertical atmosphere. In winter, an observed 850mb warm nose >= +1\u00b0C above a sub-freezing surface signals freezing rain or sleet even if a coarse model prints snow. In severe setups, observed 700\u2013500mb lapse rates >= 7.0\u00b0C/km (steep Elevated Mixed Layer) paired with 0\u20136 km bulk shear >= 40 kt signal organized supercells and large hail, while a strong low-level capping inversion (+2\u00b0C or more) can suppress daytime storms until after dark."
+  },
+  {
+    "id": "nocturnal-thermal-belt-inversion",
+    "topic": "Arkansas Nocturnal Thermal Belts, Valley Cold Pools & Real-Time Bias Nudging",
+    "regimes": [
+      "temperature",
+      "frost",
+      "freeze",
+      "general"
+    ],
+    "source": "Heeler Weather Network / Arkansas Mesoscale Climatology",
+    "content": "On calm, clear Arkansas nights, dense cold air drains downslope into river bottoms and low-lying airport runways (such as Searcy KSRC and Clinton KCCA), often dropping 5\u201310\u00b0F colder than nearby Ozark Foothill ridges and towns just 5\u201315 miles away (the nocturnal thermal belt). Blending official FAA airports with ARDOT RWIS highway sensors, NOAA USCRN Batesville, 6-gate QC-vetted CWOP stations, and 2.5km terrain guidance\u2014plus smoothly decaying measured Hour-0 ground-truth bias across Hours 1\u201310\u2014prevents valley cold hollows from skewing town temperatures and improves same-day highs and overnight lows."
+  },
+  {
+    "id": "wfo-tsa-nw-arkansas-ozarks",
+    "topic": "Northwest Arkansas & Boston Mountains Microclimate (NWS Tulsa TSA Domain)",
+    "regimes": [
+      "winter",
+      "severe",
+      "temperature",
+      "precip"
+    ],
+    "source": "NWS Tulsa (TSA) Operational Forecaster Guidance",
+    "content": "Benton, Washington, Carroll, and Madison counties sit at 1,100\u20132,000+ ft elevation across the Ozark Plateau and Boston Mountains. Arctic cold fronts arrive 4\u20138 hours earlier and 4\u20138\u00b0F colder than Little Rock, making the I-49 corridor (Bobby Hopper Tunnel / Fayetteville / Bentonville) the first zone to flip from rain to sleet or snow. In spring, supercells crossing eastern Oklahoma often intensify entering NW Arkansas."
+  },
+  {
+    "id": "wfo-meg-ne-arkansas-delta",
+    "topic": "Northeast Arkansas, Crowley's Ridge & Mississippi Delta (NWS Memphis MEG Domain)",
+    "regimes": [
+      "severe",
+      "tornado",
+      "heat",
+      "wind"
+    ],
+    "source": "NWS Memphis (MEG) Operational Forecaster Guidance",
+    "content": "Flat open farmland across Jonesboro, Paragould, Blytheville, and West Memphis offers minimal surface friction, allowing squall lines and supercells to sustain 60\u201375+ mph damaging winds and long-track tornadoes with little terrain disruption. In summer, dense irrigated agriculture spikes afternoon dewpoints into the upper 70s, driving dangerous NWS HeatRisk and direct-sun WBGT levels."
+  },
+  {
+    "id": "wfo-shv-sw-arkansas-red-river",
+    "topic": "Southwest Arkansas & Red River Corridor (NWS Shreveport SHV Domain)",
+    "regimes": [
+      "severe",
+      "tornado",
+      "precip",
+      "heat"
+    ],
+    "source": "NWS Shreveport (SHV) Operational Forecaster Guidance",
+    "content": "Texarkana, Hope, Magnolia, and El Dorado lie closest to the open Gulf of Mexico, receiving the earliest warm-sector moisture return ahead of Plains troughs. Discrete supercells frequently initiate along the Red River and I-30 corridor during late afternoon and evening before tracking northeast into Central Arkansas, while winter precipitation here leans heavily toward cold rain or brief glaze ice."
+  },
+  {
+    "id": "wfo-jan-se-arkansas-bayous",
+    "topic": "Southeast Arkansas & Lower Delta Floodplains (NWS Jackson JAN Domain)",
+    "regimes": [
+      "precip",
+      "flood",
+      "severe",
+      "heat"
+    ],
+    "source": "NWS Jackson (JAN) Operational Forecaster Guidance",
+    "content": "Ashley and Chicot counties (Crossett, Lake Village) experience high subtropical moisture (PWAT > 2.0 in) and slow-draining bayou and Mississippi River tributaries. Training thunderstorms or tropical remnants produce rapid street and lowland flooding, while Gulf-fed warm sectors support severe hail and tornadoes even in late autumn and winter."
+  },
+  {
+    "id": "wfo-sgf-north-arkansas-border",
+    "topic": "North-Central Arkansas & Ozark Border Valleys (NWS Springfield SGF Domain)",
+    "regimes": [
+      "winter",
+      "flood",
+      "temperature",
+      "severe"
+    ],
+    "source": "NWS Springfield (SGF) Operational Forecaster Guidance",
+    "content": "Harrison, Mountain Home, Jasper, and the Buffalo/White River watersheds combine steep karst valleys with exposed 1,500\u20132,200 ft plateaus. Heavy training rain causes dangerously fast flash floods on low-water crossings along the Buffalo River, while winter storms routinely drop the state's heaviest snow totals north of US-62/US-412."
   }
 ]

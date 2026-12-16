@@ -8,6 +8,7 @@ pub mod ml_mos;
 pub mod nws;
 pub mod radar;
 pub mod rag;
+pub mod raob;
 pub mod rate_limit;
 pub mod solar;
 pub mod spc;

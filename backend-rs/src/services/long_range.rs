@@ -256,22 +256,24 @@ fn parse_ensemble_days_8_14(
         .and_then(|v| v.as_array())
         .ok_or_else(|| anyhow!("Ensemble missing daily.time"))?;
 
-    let mut max_keys: Vec<(String, bool, bool, bool)> = Vec::new();
-    let mut min_keys: Vec<(String, bool, bool, bool)> = Vec::new();
+    let mut max_keys: Vec<(String, bool, bool, bool, bool)> = Vec::new();
+    let mut min_keys: Vec<(String, bool, bool, bool, bool)> = Vec::new();
     let mut prcp_keys: Vec<String> = Vec::new();
     let mut snow_keys: Vec<String> = Vec::new();
 
     for k in daily_obj.keys() {
         if k.starts_with("temperature_2m_max") {
             let is_euro = k.contains("ecmwf");
-            let is_gefs = k.contains("gefs") || k.contains("gfs");
+            let is_gefs = k.contains("gefs") || k.contains("gfs") || k.contains("aigefs");
             let is_cmc = k.contains("gem");
-            max_keys.push((k.clone(), is_euro, is_gefs, is_cmc));
+            let is_ukmo = k.contains("ukmo");
+            max_keys.push((k.clone(), is_euro, is_gefs, is_cmc, is_ukmo));
         } else if k.starts_with("temperature_2m_min") {
             let is_euro = k.contains("ecmwf");
-            let is_gefs = k.contains("gefs") || k.contains("gfs");
+            let is_gefs = k.contains("gefs") || k.contains("gfs") || k.contains("aigefs");
             let is_cmc = k.contains("gem");
-            min_keys.push((k.clone(), is_euro, is_gefs, is_cmc));
+            let is_ukmo = k.contains("ukmo");
+            min_keys.push((k.clone(), is_euro, is_gefs, is_cmc, is_ukmo));
         } else if k.starts_with("precipitation_sum") {
             prcp_keys.push(k.clone());
         } else if k.starts_with("snowfall_sum") {
@@ -297,7 +299,8 @@ fn parse_ensemble_days_8_14(
         let mut euro_highs = Vec::new();
         let mut gefs_highs = Vec::new();
         let mut cmc_highs = Vec::new();
-        for (k, is_euro, is_gefs, is_cmc) in &max_keys {
+        let mut ukmo_highs = Vec::new();
+        for (k, is_euro, is_gefs, is_cmc, is_ukmo) in &max_keys {
             if let Some(val) = daily_obj.get(k).and_then(|v| v.as_array()).and_then(|a| a.get(idx)).and_then(|x| x.as_f64()) {
                 if val.is_finite() {
                     highs.push(val);
@@ -307,6 +310,8 @@ fn parse_ensemble_days_8_14(
                         gefs_highs.push(val);
                     } else if *is_cmc {
                         cmc_highs.push(val);
+                    } else if *is_ukmo {
+                        ukmo_highs.push(val);
                     }
                 }
             }
@@ -316,7 +321,8 @@ fn parse_ensemble_days_8_14(
         let mut euro_lows = Vec::new();
         let mut gefs_lows = Vec::new();
         let mut cmc_lows = Vec::new();
-        for (k, is_euro, is_gefs, is_cmc) in &min_keys {
+        let mut ukmo_lows = Vec::new();
+        for (k, is_euro, is_gefs, is_cmc, is_ukmo) in &min_keys {
             if let Some(val) = daily_obj.get(k).and_then(|v| v.as_array()).and_then(|a| a.get(idx)).and_then(|x| x.as_f64()) {
                 if val.is_finite() {
                     lows.push(val);
@@ -326,6 +332,8 @@ fn parse_ensemble_days_8_14(
                         gefs_lows.push(val);
                     } else if *is_cmc {
                         cmc_lows.push(val);
+                    } else if *is_ukmo {
+                        ukmo_lows.push(val);
                     }
                 }
             }
@@ -337,22 +345,26 @@ fn parse_ensemble_days_8_14(
         highs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         lows.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
-        // 3-Center Skill-Balanced Consensus (50% Euro IFS+AIFS, 30% NOAA GEFS, 20% Canadian CMC GEPS)
-        // prevents Euro's 102 members from drowning out independent North American centers while keeping full 154-member spread!
-        let center_blend = |e: &[f64], g: &[f64], c: &[f64], fallback_p50: f64| -> i32 {
+        // 4-Center Skill-Balanced Consensus (42% Euro IFS+AIFS, 30% NOAA GEFS+AI-GEFS, 14% Canadian CMC GEPS, 14% UKMO ENS)
+        // prevents any single agency's member count from drowning out independent global centers while preserving full 203-member spread!
+        let center_blend = |e: &[f64], g: &[f64], c: &[f64], u: &[f64], fallback_p50: f64| -> i32 {
             let mut w_sum = 0.0;
             let mut v_sum = 0.0;
             if !e.is_empty() {
-                v_sum += 0.50 * (e.iter().sum::<f64>() / e.len() as f64);
-                w_sum += 0.50;
+                v_sum += 0.42 * (e.iter().sum::<f64>() / e.len() as f64);
+                w_sum += 0.42;
             }
             if !g.is_empty() {
                 v_sum += 0.30 * (g.iter().sum::<f64>() / g.len() as f64);
                 w_sum += 0.30;
             }
             if !c.is_empty() {
-                v_sum += 0.20 * (c.iter().sum::<f64>() / c.len() as f64);
-                w_sum += 0.20;
+                v_sum += 0.14 * (c.iter().sum::<f64>() / c.len() as f64);
+                w_sum += 0.14;
+            }
+            if !u.is_empty() {
+                v_sum += 0.14 * (u.iter().sum::<f64>() / u.len() as f64);
+                w_sum += 0.14;
             }
             if w_sum > 0.0 {
                 (v_sum / w_sum).round() as i32
@@ -363,14 +375,26 @@ fn parse_ensemble_days_8_14(
 
         let high_p10 = percentile_sorted(&highs, 0.10).round() as i32;
         let high_p90 = percentile_sorted(&highs, 0.90).round() as i32;
-        let high_p50 = center_blend(&euro_highs, &gefs_highs, &cmc_highs, percentile_sorted(&highs, 0.50))
-            .clamp(high_p10, high_p90);
+        let high_p50 = center_blend(
+            &euro_highs,
+            &gefs_highs,
+            &cmc_highs,
+            &ukmo_highs,
+            percentile_sorted(&highs, 0.50),
+        )
+        .clamp(high_p10, high_p90);
 
         let (low_p10, low_p50, low_p90) = if !lows.is_empty() {
             let lp10 = percentile_sorted(&lows, 0.10).round() as i32;
             let lp90 = percentile_sorted(&lows, 0.90).round() as i32;
-            let lp50 = center_blend(&euro_lows, &gefs_lows, &cmc_lows, percentile_sorted(&lows, 0.50))
-                .clamp(lp10, lp90);
+            let lp50 = center_blend(
+                &euro_lows,
+                &gefs_lows,
+                &cmc_lows,
+                &ukmo_lows,
+                percentile_sorted(&lows, 0.50),
+            )
+            .clamp(lp10, lp90);
             (lp10, lp50, lp90)
         } else {
             (high_p10 - 18, high_p50 - 18, high_p90 - 18)
@@ -499,7 +523,8 @@ fn parse_ensemble_days_8_14(
     ))
 }
 
-/// Fetches 154-member 3-Center Grand Ensemble (ECMWF IFS 51 + ECMWF AIFS 51 + NOAA GEFS 31 + Canadian CMC GEPS 21)
+/// Fetches 203-member 4-Center Dual-AI Grand Ensemble
+/// (ECMWF IFS 51 + ECMWF AIFS 51 + NOAA GEFS 31 + NOAA AI-GEFS 31 + Canadian CMC GEPS 21 + UKMO ENS 18)
 /// for the selected town + 3 Arkansas anchors in ONE batched call (cached 6h).
 async fn fetch_arkansas_ensemble_days_8_14(
     client: &Client,
@@ -508,7 +533,7 @@ async fn fetch_arkansas_ensemble_days_8_14(
 ) -> Result<(Vec<LongRangeDayOutlook>, RegionalDailySummary, RegionalDailySummary, RegionalDailySummary, u16, String)> {
     let snap_lat = (loc.lat / 0.15).round() * 0.15;
     let snap_lon = (loc.lon / 0.15).round() * 0.15;
-    let cache_key = format!("lr_ens154:v1:{:.2}:{:.2}", snap_lat, snap_lon);
+    let cache_key = format!("lr_ens203:v2:{:.2}:{:.2}", snap_lat, snap_lon);
 
     let raw_json: Value = if let Some(cached) = cache.get_fresh::<Value>(&cache_key) {
         cached
@@ -522,7 +547,7 @@ async fn fetch_arkansas_ensemble_days_8_14(
         } else {
             // 4 points in ONE batched call: Selected town + Ozarks (Fayetteville) + Central (Little Rock) + South/Delta (El Dorado)
             let url = format!(
-                "https://ensemble-api.open-meteo.com/v1/ensemble?latitude={:.2},36.06,34.75,33.21&longitude={:.2},-94.16,-92.29,-92.67&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,snowfall_sum&models=ecmwf_ifs025,ecmwf_aifs025,gfs_seamless,gem_global&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=15",
+                "https://ensemble-api.open-meteo.com/v1/ensemble?latitude={:.2},36.06,34.75,33.21&longitude={:.2},-94.16,-92.29,-92.67&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,snowfall_sum&models=ecmwf_ifs025,ecmwf_aifs025,gfs_seamless,ncep_aigefs025,gem_global,ukmo_global_ensemble_20km&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=15",
                 snap_lat, snap_lon
             );
             match client.get(&url).timeout(Duration::from_secs(16)).send().await {
@@ -572,7 +597,7 @@ async fn fetch_arkansas_ensemble_days_8_14(
         .get("daily")
         .and_then(|d| d.as_object())
         .map(|o| o.keys().filter(|k| k.starts_with("temperature_2m_max")).count() as u16)
-        .unwrap_or(154);
+        .unwrap_or(203);
 
     let (days, _) = parse_at(0, loc.lat)?;
     let (_, ozarks) = parse_at(1, 36.06)?;
@@ -586,7 +611,7 @@ async fn fetch_arkansas_ensemble_days_8_14(
         south,
         member_count,
         format!(
-            "{}-Member 3-Center Grand Ensemble (ECMWF IFS 51 + ECMWF AIFS 51 + NOAA GEFS 31 + Canadian CMC GEPS 21)",
+            "{}-Member 4-Center Dual-AI Grand Ensemble (Euro IFS 51 + Euro AIFS 51 + NOAA GEFS 31 + NOAA AI-GEFS 31 + Canadian CMC 21 + UKMO 18)",
             member_count
         ),
     ))
@@ -1210,7 +1235,7 @@ async fn synthesize_long_range_ai(
         NOAA CPC TELECONNECTIONS (DAYS 8-14 GEFS MEAN):\n{tele_lines}\n\
         REGIONAL ANCHORS (Days 8-14 avg): Ozarks (Fayetteville) avg {oz_hi}/{oz_lo}°F max precip {oz_p}% frozen {oz_f}%; Central (Little Rock) avg {ct_hi}/{ct_lo}°F max precip {ct_p}% frozen {ct_f}%; South/Delta (El Dorado) avg {so_hi}/{so_lo}°F max precip {so_p}% frozen {so_f}%.\n\
         {holiday_ctx}\n\
-        DAILY 154-MEMBER 3-CENTER ENSEMBLE:\n{days_txt}\n\
+        DAILY 203-MEMBER 4-CENTER DUAL-AI ENSEMBLE:\n{days_txt}\n\
         ARKANSAS METEOROLOGY CONTEXT:\n{rag_context}",
         loc_name = loc.name,
         loc_state = loc.state,
@@ -1586,9 +1611,9 @@ pub async fn build_long_range_outlook(
                     ai_active: false,
                     ai_model: None,
                     fallback_reason: Some(if simulate_ai_down {
-                        "Simulated AI failover — pure 154-member 3-center ensemble & NOAA guidance active.".into()
+                        "Simulated AI failover — pure 203-member 4-center Dual-AI ensemble & NOAA guidance active.".into()
                     } else {
-                        "Local Ollama AI busy/unavailable — pure 154-member 3-center ensemble & NOAA guidance active.".into()
+                        "Local Ollama AI busy/unavailable — pure 203-member 4-center Dual-AI ensemble & NOAA guidance active.".into()
                     }),
                     generated_at: now_utc.to_rfc3339(),
                     models_used: vec![

@@ -75,16 +75,18 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
         </p>
         <p className="text-sm text-slate-600 dark:text-slate-300 mt-3 leading-relaxed">
           Rather than re-packaging single-source forecasts from existing weather websites, Heeler Weather Network
-          blends a 6-model Physics + AI hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS (Euro), ECMWF AIFS (Euro AI),
-          DWD ICON, and CMC RDPS+GEM) with 133-member probabilistic ensembles (Euro IFS-ENS, Euro AIFS-ENS, and NOAA GEFS),
-          applies custom Arkansas LightGBM ML-MOS bias calibration trained on multi-year Arkansas ASOS history,
+          blends an 8-model Physics + Dual-AI hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, NOAA AI-GFS, ECMWF IFS (Euro),
+          ECMWF AIFS (Euro AI), UK Met Office 10km, DWD ICON, and CMC RDPS+GEM) with 182–203 member 4-center
+          probabilistic ensembles (Euro IFS-ENS, Euro AIFS-ENS, NOAA GEFS, NOAA AI-GEFS, Canadian CMC GEPS, and UKMO ENS),
+          applies custom 4-year Arkansas LightGBM ML-MOS v2 bias calibration plus Hours 1–10 real-time ground-truth error nudging,
+          ingests twice-daily live KLZK/KSGF/KSHV weather balloon soundings (RAOB),
           overlays live 5-minute ground-truth readings from 110+ Arkansas &amp; border FAA ASOS/AWOS airports, 37 official
           ARDOT RWIS highway weather stations, the NOAA NCEI USCRN Batesville research station, and audited Arkansas
           CWOP citizen weather stations guarded by a strict 6-gate automated spatial/dewpoint/model quality-control engine (with graduated 4–15 mile 2.5km
           terrain blending, FAA-only wind protection, and 30-day Arkansas verification), pairs them directly with official NOAA NEXRAD Level II dual-pol radar (with live beam
           height), SPC Day 1–3 outlooks &amp; Mesoscale Discussions, WPC Flash Flood outlooks, UCAR/NOAA GFS severe
           diagnostics, and EPA AirNow/Arkansas DEQ air-quality monitors, and synthesizes plain-English briefings using
-          our custom Arkansas-trained FOSS meteorologist LLM (heeler-met:14b-v2 + local Meteorology RAG) on self-hosted
+          our custom Arkansas-trained FOSS meteorologist LLM (heeler-met:14b-v3 + 48-chunk 6-WFO Meteorology RAG) on self-hosted
           hardware running a Rust backend.
         </p>
 

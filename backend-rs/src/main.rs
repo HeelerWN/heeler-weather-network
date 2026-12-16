@@ -1372,16 +1372,60 @@ async fn fire_weather_handler(
     }
 }
 
+/// Real-Time Hours 1–10 Ground-Truth Bias Nudging (Exponential Decay Persistence):
+/// When our multi-network live ground truth (FAA + ARDOT RWIS + USCRN + 6-Gate QC CWOP)
+/// differs from the raw Hour-0 model midpoint by >= 1.5°F, smoothly decays that measured
+/// real-time bias (`delta * exp(-h / 4.0)`, clamped ±7°F) across the next 10 forecast hours
+/// so same-day Highs and tonight's Lows track real Arkansas boundary-layer conditions tightly.
+fn apply_realtime_bias_nudging(resp: &mut HomeResponse, live_temp_f: f64) {
+    let Some(h0) = resp.hourly.first() else {
+        return;
+    };
+    let h0_mid = (h0.temp_min_f + h0.temp_max_f) as f64 / 2.0;
+    let delta = (live_temp_f - h0_mid).clamp(-7.0, 7.0);
+    if delta.abs() < 1.5 {
+        return;
+    }
+
+    for (h, slot) in resp.hourly.iter_mut().take(10).enumerate() {
+        let decay = (-(h as f64) / 4.0).exp();
+        let nudge = (delta * decay).round() as i32;
+        if nudge == 0 {
+            continue;
+        }
+        slot.temp_min_f += nudge;
+        slot.temp_max_f += nudge;
+    }
+
+    // Gently nudge Today's High/Low bounds by up to 35% of the Hour-0 error (max ±2°F)
+    // so short-term persistence stays consistent with Today's summary card without distorting synoptic fronts.
+    let today_nudge = (delta * 0.35).round().clamp(-2.0, 2.0) as i32;
+    if today_nudge != 0 {
+        let adjust_day = |day: &mut models::DailyForecast| {
+            day.high_min_f += today_nudge;
+            day.high_max_f += today_nudge;
+            day.low_min_f += today_nudge;
+            day.low_max_f += today_nudge;
+        };
+        adjust_day(&mut resp.today);
+        if let Some(first_day) = resp.weekly.first_mut() {
+            adjust_day(first_day);
+        }
+    }
+}
+
 async fn build_home_forecast(
     state: &Arc<AppState>,
     loc: LocationSpec,
     simulate_ai_down: bool,
 ) -> anyhow::Result<HomeResponse> {
-    let (alerts, obs_pair, afd, spc) = tokio::join!(
+    let raob_site = services::raob::sounding_site_for_wfo(&loc.wfo);
+    let (alerts, obs_pair, afd, spc, raob) = tokio::join!(
         get_cached_domain_alerts(state, &loc),
         resolve_live_obs_for_location(state, &loc, None, None),
         get_cached_afd(state, &loc.wfo),
         get_cached_spc_day1(state),
+        services::raob::fetch_latest_raob(&state.http, &state.cache, raob_site),
     );
     let obs = obs_pair.as_ref().map(|(o, _)| o.clone());
     let obs_station_label = obs_pair.as_ref().map(|(_, s)| s.clone());
@@ -1460,7 +1504,14 @@ async fn build_home_forecast(
             let rag_chunks = state
                 .rag
                 .retrieve_for_forecast(&loc, &ens.today, &severe_summary, dp_tag, 3);
-            let rag_context = state.rag.format_prompt_context(&rag_chunks);
+            let mut rag_context = state.rag.format_prompt_context(&rag_chunks);
+            if let Some(ref sounding) = raob {
+                let raob_line = format!(
+                    "LIVE OBSERVED UPPER-AIR BALLOON SOUNDING (REAL MEASURED ATMOSPHERE): {}\n",
+                    sounding.summary
+                );
+                rag_context = format!("{}{}", raob_line, rag_context);
+            }
 
             match services::ai_analyst::synthesize_daily_briefing(
                 &state.http,
@@ -1514,17 +1565,22 @@ async fn build_home_forecast(
                         _ => vec![
                             "NOAA GFS+HRRR".into(),
                             "NOAA NBM 2.5km".into(),
+                            "NOAA AI-GFS".into(),
                             "ECMWF IFS (Euro)".into(),
                             "ECMWF AIFS (Euro AI)".into(),
+                            "UK Met Office (UKMO)".into(),
                             "DWD ICON".into(),
                             "CMC RDPS+GEM".into(),
                         ],
                     };
                     if ens.ensemble_member_count > 1 {
                         models_used.push(format!(
-                            "{}-Member Ensemble (Euro IFS/AIFS + GEFS)",
+                            "{}-Member 4-Center Dual-AI Ensemble (Euro IFS/AIFS + NOAA GEFS/AI-GEFS + UKMO)",
                             ens.ensemble_member_count
                         ));
+                    }
+                    if let Some(ref sounding) = raob {
+                        models_used.push(format!("Live {} Balloon Sounding (RAOB)", sounding.station_id));
                     }
                     if state.ml_mos.is_active() && data_tier == "open_meteo" {
                         models_used.push("Arkansas ML-MOS (LightGBM)".into());
@@ -1584,6 +1640,9 @@ async fn build_home_forecast(
                     )
                     .await
                     {
+                        if let Some(live_t) = refined_obs.temp_f {
+                            apply_realtime_bias_nudging(&mut home_resp, live_t);
+                        }
                         apply_live_obs_overlay(&mut home_resp, &refined_obs, Some(&refined_lbl));
                     }
                     return Ok(home_resp);
@@ -2473,20 +2532,20 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         failover_ready: true,
         archived_forecasts: state.cache.archived_count(),
         donation_url: state.cfg.donation_url.clone(),
-        disclaimer: "Heeler Weather Network provides independent probabilistic weather guidance synthesized from NOAA/NWS, NBM, ECMWF IFS/AIFS (Euro), DWD ICON, CMC GEM, 133-member ensembles, MET Norway, UCAR/NSF THREDDS NOAA GFS, SPC Day 1–3 & Mesoscale Discussions, WPC Excessive Rainfall Outlooks, NEXRAD Level II, NWPS river gauges, EPA AirNow/AR DEQ, USDM, and Arkansas Forestry data using local FOSS AI models. For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.".into(),
+        disclaimer: "Heeler Weather Network provides independent probabilistic weather guidance synthesized from NOAA/NWS, NBM, NOAA AI-GFS/AI-GEFS, ECMWF IFS/AIFS (Euro), UK Met Office (UKMO), DWD ICON, CMC GEM, 182–203 member 4-center ensembles, live KLZK/KSGF/KSHV RAOB balloons, MET Norway, UCAR/NSF THREDDS NOAA GFS/RAP, SPC Day 1–3 & Mesoscale Discussions, WPC Excessive Rainfall Outlooks, NEXRAD Level II, NWPS river gauges, EPA AirNow/AR DEQ, USDM, and Arkansas Forestry data using local FOSS AI models. For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.".into(),
         data_sources: vec![
             "NOAA / National Weather Service (api.weather.gov — 6 bordering WFOs: LZK, TSA, MEG, SHV, JAN, SGF + IBW Emergency/PDS alerts, HeatRisk, direct-sun WBGT & zero-quota gridpoint/QPF backup)".into(),
-            "6-Model Physics + AI Hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS (Euro), ECMWF AIFS (Euro AI), DWD ICON, CMC RDPS+GEM), Arkansas LightGBM ML-MOS Bias Calibration & 154-Member 3-Center Grand Ensemble (51 Euro IFS-ENS + 51 Euro AIFS-ENS + 31 NOAA GEFS + 21 Canadian CMC GEPS) + MET Norway Global ECMWF (Euro) Tier-3 backup".into(),
+            "8-Model Physics + Dual-AI Hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, NOAA AI-GFS, ECMWF IFS (Euro), ECMWF AIFS (Euro AI), UK Met Office 10km, DWD ICON, CMC RDPS+GEM), 4-Year Arkansas LightGBM ML-MOS v2 Bias Calibration + Hours 1–10 Real-Time Ground-Truth Bias Nudging, 182-Member Short/Medium & 203-Member Days 8–14 4-Center Dual-AI Grand Ensembles (51 Euro IFS + 51 Euro AIFS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 21 CMC GEPS + 18 UKMO ENS) + MET Norway Global ECMWF Tier-3 backup".into(),
             "NOAA Storm Prediction Center (SPC Day 1–3 Convective Outlooks, Hatched Significant Severe, Live Mesoscale Discussions, Day 1–2 Fire Weather Outlooks & Local Storm Reports)".into(),
             "NOAA Weather Prediction Center (WPC Day 1–3 Excessive Rainfall Flash Flood Outlooks & Winter Storm Severity Index WSSI) & NOAA Climate Prediction Center (CPC Live 14-Day AO/NAO/PNA Teleconnections & 8–14 Day Temperature/Precipitation Outlooks)".into(),
             "UCAR / NSF Unidata THREDDS — Official NOAA GFS 0.25° & RAP 13km (Primary zero-quota Severe CAPE, 0–1/0–3 km Storm-Relative Helicity, 0°C Freezing Level AGL, Wind Gusts & Extended Days 8–14 500mb Upper-Air Steering Grid)".into(),
             "NOAA NEXRAD Level II Super-Resolution Radar (AWS Open Data — KLZK, KSRX, KNQA, KSHV, KSGF, KPAH, KDGX with live 4/3-Earth beam height HUD)".into(),
             "NOAA National Water Prediction Service (NWPS — Live Arkansas & border river flood stage gauges)".into(),
             "U.S. EPA AirNow / Arkansas DEQ (Primary official ground-monitor US AQI, Open-Meteo CAMS backup) & U.S. EPA Envirofacts Hourly UV Index".into(),
-            "Iowa Environmental Mesonet (IEM) & Multi-Network Arkansas Ground Truth — 5-Minute Live 110+ Station ASOS/AWOS Mesh, 37 Official ARDOT RWIS Highway Weather Stations, NOAA NCEI USCRN Batesville Research Station & Audited Arkansas CWOP Citizen Stations (strict 6-gate automated spatial/dewpoint/model QC, graduated 4–15 mi terrain blending & FAA-only wind protection), Rolling 30-Day AR_ASOS Verification Archive & Backup Storm-Based Warnings Mirror".into(),
+            "Iowa Environmental Mesonet (IEM) & Multi-Network Arkansas Ground Truth — 5-Minute Live 110+ Station ASOS/AWOS Mesh, 37 Official ARDOT RWIS Highway Weather Stations, NOAA NCEI USCRN Batesville Research Station, Twice-Daily Live KLZK/KSGF/KSHV Weather Balloon Soundings (RAOB) & Audited Arkansas CWOP Citizen Stations (strict 6-gate automated spatial/dewpoint/model QC, graduated 4–15 mi terrain blending & FAA-only wind protection), Rolling 30-Day AR_ASOS Verification Archive & Backup Storm-Based Warnings Mirror".into(),
             "U.S. Drought Monitor (NDMC / drought.gov) & Arkansas Department of Agriculture — Forestry Division (Wildfire Danger & County Burn Bans)".into(),
             "OpenStreetMap (ODbL 1.0) Basemaps, U.S. Census TIGER/Line Boundaries & 100% FOSS RFC 8291/8292 Web Push Alerts (zero ad/tracking SDKs)".into(),
-            "Local FOSS Meteorologist LLM (Ollama MIT on Fedora 45: custom QLoRA fine-tuned heeler-met:14b-v2 trained on Arkansas NWS Short & Long-Term AFDs, SPC MDs & NOAA CPC/WPC Extended Prognostic Discussions + 37-chunk Arkansas Operational Meteorology RAG, with gemma4:26b, qwen3.6:35b & qwen3.5:4b automatic failover) — 100% Autonomous 24/7 Scheduler".into(),
+            "Local FOSS Meteorologist LLM (Ollama MIT on Fedora 45: custom QLoRA fine-tuned heeler-met:14b-v3 trained on all 6 bordering Arkansas WFO AFDs, WPC Flash-Flood MPDs, SPC MDs, NOAA CPC Extended Discussions & Observed KLZK/KSGF/KSHV RAOB Soundings + 48-chunk Arkansas Operational Meteorology RAG, with gemma4:26b, qwen3.6:35b & qwen3.5:4b automatic failover) — 100% Autonomous 24/7 Scheduler".into(),
         ],
         verification: Some(scorecard),
     })
@@ -3397,6 +3456,109 @@ mod tests {
         // Gate 6: FAA wind (8.0 mph) is completely unaffected by 0.0 mph CWOP sensors!
         assert_eq!(obs.wind_mph, Some(8.0));
         assert!(lbl.contains("KSRC") && lbl.contains("G2926") && lbl.contains("(QC)"));
+    }
+
+    #[test]
+    fn realtime_bias_nudging_decays_cleanly_over_10_hours() {
+        let mut resp = HomeResponse {
+            location: find_location(Some("beebe-ar")),
+            meta: FailoverMeta {
+                source_mode: "heeler_ai".into(),
+                ai_active: true,
+                ai_model: Some("heeler-met:14b-v2".into()),
+                fallback_reason: None,
+                generated_at: "2026-12-16T04:00:00Z".into(),
+                models_used: vec![],
+            },
+            alerts: vec![],
+            current: models::CurrentConditions {
+                temp_f: 36.0,
+                feels_like_f: 36.0,
+                dewpoint_f: 28.0,
+                humidity_pct: 72,
+                wind_mph: 0.0,
+                wind_dir: "N".into(),
+                condition: "Clear".into(),
+                uv_index: 0.0,
+                observation_station: "KSRC".into(),
+                observed_at: Some("2026-12-16T04:00:00Z".into()),
+                heat_risk_level: None,
+                heat_risk_label: None,
+                wbgt_f: None,
+            },
+            today: models::DailyForecast {
+                date: "2026-12-16".into(),
+                day_label: "Today".into(),
+                high_min_f: 48,
+                high_max_f: 52,
+                low_min_f: 26,
+                low_max_f: 30,
+                precip_chance_pct: 0,
+                precip_type: "None".into(),
+                humidity_min_pct: 50,
+                humidity_max_pct: 85,
+                condition: "Clear".into(),
+                icon: "clear".into(),
+                special_events: vec![],
+                uv_index_max: None,
+                sunrise: None,
+                sunset: None,
+                confidence_pct: 85,
+            },
+            hourly: (0..12)
+                .map(|h| models::HourlyForecast {
+                    time_iso: format!("2026-12-16T{:02}:00", h),
+                    hour_label: format!("{}:00", h),
+                    temp_min_f: 29,
+                    temp_max_f: 31, // midpoint 30°F
+                    precip_chance_pct: 0,
+                    precip_severity: "None".into(),
+                    precip_type: "None".into(),
+                    humidity_min_pct: 70,
+                    humidity_max_pct: 80,
+                    wind_mph: 2,
+                    condition: "Clear".into(),
+                    icon: "clear".into(),
+                    uv_index: 0.0,
+                    is_sunrise_hour: false,
+                    is_sunset_hour: false,
+                    sunrise_time: None,
+                    sunset_time: None,
+                })
+                .collect(),
+            weekly: vec![],
+            severe_summary: models::SevereSummaryCard {
+                tornado_prob_pct: 0,
+                tornado_intensity: 0,
+                wind_prob_pct: 0,
+                wind_intensity: 0,
+                hail_prob_pct: 0,
+                hail_intensity: 0,
+                headline: "Quiet".into(),
+                arrival_window: None,
+                end_window: None,
+                spc_category: "NONE".into(),
+            },
+            ai_briefing: AiBriefing {
+                headline: "Quiet".into(),
+                summary: "Clear".into(),
+                model_reasoning: "Blended".into(),
+                special_events: vec![],
+                confidence_note: "Good agreement".into(),
+            },
+            model_weights: vec![],
+            on_this_day: None,
+        };
+
+        // Live ground truth is +6°F warmer than raw Hour-0 model midpoint (30°F -> 36°F)
+        apply_realtime_bias_nudging(&mut resp, 36.0);
+        // Hour 0 gets full +6°F nudge, Hour 4 decays to ~+2°F, Hour 11 is untouched (outside 10h window)
+        assert_eq!(resp.hourly[0].temp_min_f, 35);
+        assert_eq!(resp.hourly[4].temp_min_f, 31);
+        assert_eq!(resp.hourly[11].temp_min_f, 29);
+        // Today's High/Low gently nudged +2°F
+        assert_eq!(resp.today.high_max_f, 54);
+        assert_eq!(resp.today.low_min_f, 28);
     }
 
     #[test]

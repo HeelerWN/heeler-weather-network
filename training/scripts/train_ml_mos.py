@@ -28,12 +28,12 @@ import requests
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = ROOT / "training" / "data"
-MOS_CACHE_DIR = DATA_DIR / "iem_mos_cache"
+MOS_CACHE_DIR = DATA_DIR / "iem_mos_cache_v2"
 OUT_JSON = ROOT / "backend-rs" / "data" / "ml_mos_arkansas.json"
-MERGED_CSV = DATA_DIR / "ar_ml_mos_iem_dataset.csv"
+MERGED_CSV = DATA_DIR / "ar_ml_mos_iem_dataset_v2.csv"
 
-START_DATE = "2024-12-01"
-END_DATE = "2026-12-12"
+START_DATE = "2022-12-01"
+END_DATE = "2026-12-14"
 
 # 12 full Arkansas ASOS stations with complete NOAA NBS (NBM) + GFS MOS archives spanning every AR climate zone
 STATIONS = [
@@ -51,7 +51,7 @@ STATIONS = [
     {"id": "RUE", "icao": "KRUE", "name": "Russellville", "lat": 35.258, "lon": -93.095, "elev_ft": 403.0},
 ]
 
-# Exact 16-feature vector available 1-to-1 inside live Rust `ensemble.rs`!
+# Exact 20-feature vector available 1-to-1 inside live Rust `ensemble.rs` & `ml_mos.rs`!
 TEMP_FEATURES = [
     "ens_high_f",
     "ens_low_f",
@@ -71,6 +71,8 @@ TEMP_FEATURES = [
     "lat",
     "lon",
     "elev_ft",
+    "calm_clear_idx",
+    "dewpoint_dep_f",
 ]
 
 POP_FEATURES = [
@@ -142,12 +144,16 @@ def fetch_mos_station_model(icao: str, model: str) -> pd.DataFrame:
     if cache_file.exists():
         return pd.read_csv(cache_file)
 
-    # 4 clean 6-month windows spanning 2024-12-01 .. 2026-12-12
+    # 8 clean 6-month windows spanning 4 full years (2022-12-01 .. 2026-12-14)
     windows = [
+        ("2022-11-30T00:00Z", "2023-06-01T00:00Z"),
+        ("2023-05-31T00:00Z", "2023-12-01T00:00Z"),
+        ("2023-11-30T00:00Z", "2024-06-01T00:00Z"),
+        ("2024-05-31T00:00Z", "2024-12-01T00:00Z"),
         ("2024-11-30T00:00Z", "2025-06-01T00:00Z"),
         ("2025-05-31T00:00Z", "2025-12-01T00:00Z"),
         ("2025-11-30T00:00Z", "2026-06-01T00:00Z"),
-        ("2026-05-31T00:00Z", "2026-12-13T00:00Z"),
+        ("2026-05-31T00:00Z", "2026-12-15T00:00Z"),
     ]
     daily_records = {}
 
@@ -332,6 +338,8 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
                 "lat": float(r["lat"]),
                 "lon": float(r["lon"]),
                 "elev_ft": float(r["elev_ft"]),
+                "calm_clear_idx": max(0.0, 100.0 - sky) / (max(0.0, wind) + 2.0),
+                "dewpoint_dep_f": max(0.0, ens_hi - dpt),
             }
         )
     return pd.DataFrame(rows).sort_values("day").reset_index(drop=True)
@@ -510,7 +518,7 @@ def main():
     pop_enabled = ml_brier < base_brier - 0.002
 
     artifact = {
-        "version": 1,
+        "version": 2,
         "source": "IEM AR_ASOS + Official NOAA NBM (NBS) & GFS MOS (Zero-Quota Public Domain)",
         "trained_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "train_range": f"{train_df['day'].min()}..{train_df['day'].max()}",

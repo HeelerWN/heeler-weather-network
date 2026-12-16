@@ -432,7 +432,7 @@ function downloadBrandedShareGraphic(
 
   ctx.fillStyle = '#94a3b8';
   ctx.font = '600 15px system-ui, sans-serif';
-  ctx.fillText(`Avg ±${Math.max(2, Math.round(data.avg_spread_deg_f / 2))}°F across ${data.ensemble_member_count || 154} Euro + GEFS + CMC members`, lx + 222, ly + 44);
+  ctx.fillText(`Avg ±${Math.max(2, Math.round(data.avg_spread_deg_f / 2))}°F across ${data.ensemble_member_count || 203} 4-center Euro + NOAA + CMC + UKMO members`, lx + 222, ly + 44);
 
   // Word-wrap helper
   const drawWrapped = (text: string, x: number, startY: number, maxW: number, lineH: number, maxLines = 4) => {
@@ -934,7 +934,7 @@ export function LongRangePage({
               {data.pattern_headline}
             </h1>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Centered for <strong className="text-slate-800 dark:text-slate-200">{data.location.name}, {data.location.state}</strong> · Large-scale pattern &amp; probability guidance from {data.ensemble_member_count || 154} Euro + NOAA GEFS + Canadian CMC members
+              Centered for <strong className="text-slate-800 dark:text-slate-200">{data.location.name}, {data.location.state}</strong> · Large-scale pattern &amp; probability guidance from {data.ensemble_member_count || 203} Euro + NOAA GEFS/AI-GEFS + Canadian CMC + UKMO members
             </p>
           </div>
 
@@ -1304,7 +1304,7 @@ export function LongRangePage({
               Days 8–14 Ensemble Temperature Spread &amp; Odds ({data.location.name}, {data.location.state})
             </h2>
             <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-              Each bar shows the 10th–90th percentile range across all {data.ensemble_member_count || 154} Euro + NOAA GEFS + Canadian CMC members. Wider bars = higher uncertainty; tick mark = 30-year Arkansas normal high.
+              Each bar shows the 10th–90th percentile range across all {data.ensemble_member_count || 203} Euro + NOAA GEFS/AI-GEFS + Canadian CMC + UKMO members. Wider bars = higher uncertainty; tick mark = 30-year Arkansas normal high.
             </p>
           </div>
           <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
@@ -1421,7 +1421,7 @@ export function LongRangePage({
                     {d.euro_mean_high_f != null && d.gefs_mean_high_f != null && (
                       <span
                         className="text-[10px] font-mono text-slate-500"
-                        title="3-Center Mean Highs: Euro IFS/AIFS (E), NOAA GEFS (G), Canadian CMC GEPS (C)"
+                        title="4-Center Mean Highs: Euro IFS/AIFS (E), NOAA GEFS/AI-GEFS (G), Canadian CMC GEPS (C) + UKMO balanced"
                       >
                         E:{d.euro_mean_high_f}° G:{d.gefs_mean_high_f}°{d.cmc_mean_high_f != null ? ` C:${d.cmc_mean_high_f}°` : ''}
                       </span>

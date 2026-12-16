@@ -177,7 +177,7 @@ Respond ONLY as valid JSON with exactly these keys:
 {{
   "headline": "concise 6-12 word meteorological headline",
   "summary": "2-3 clear sentences explaining the forecast for this {daypart} and what residents should expect",
-  "model_reasoning": "1-2 sentences explaining how our 6-model Physics + AI hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS (Euro), ECMWF AIFS (Euro AI), DWD ICON, CMC RDPS+GEM), 133-member ensembles, and live ASOS bias-correction shaped the temperature/precip ranges",
+  "model_reasoning": "1-2 sentences explaining how our 8-model Physics + Dual-AI hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, NOAA AI-GFS, ECMWF IFS (Euro), ECMWF AIFS (Euro AI), UK Met Office 10km, DWD ICON, CMC RDPS+GEM), 182-member 4-center ensembles, live KLZK/KSGF/KSHV weather balloon soundings, and live multi-network bias-correction shaped the temperature/precip ranges",
   "special_events": ["0 to 3 short tags like 'Morning Fog' or 'Sub-Freezing Low', empty array if none"],
   "confidence_note": "1 short sentence stating forecast confidence ({conf}%) and primary uncertainty driver"
 }}"#,

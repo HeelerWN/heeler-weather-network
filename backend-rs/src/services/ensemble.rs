@@ -15,21 +15,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// 6 non-redundant deterministic models (Physics + AI hybrid; zero double-counting of HRRR/RDPS).
-pub const ENSEMBLE_MODELS: [&str; 6] = [
+/// 8 non-redundant deterministic models (Physics + Dual-AI Hybrid: ECMWF AIFS + NOAA AI-GFS + UKMO 10km).
+pub const ENSEMBLE_MODELS: [&str; 8] = [
     "gfs_seamless",         // NOAA HRRR 3km (0-48h) + GFS global
     "ncep_nbm_conus",       // NOAA National Blend of Models 2.5km
+    "ncep_aigfs025",        // NOAA Operational AI-GFS 0.25° (US Global AI!)
     "ecmwf_ifs025",         // ECMWF IFS Physics
-    "ecmwf_aifs025_single", // ECMWF AIFS Graph-NN AI (not in NBM v4.3!)
+    "ecmwf_aifs025_single", // ECMWF AIFS Graph-NN AI (Euro Global AI!)
+    "ukmo_seamless",        // UK Met Office Global 10km (#3 global NWP physics!)
     "icon_seamless",        // DWD ICON Physics (not in NBM v4.3!)
     "gem_seamless",         // CMC RDPS 10km + GEM Global
 ];
 
-/// 5 physics-strong non-redundant models for spatial precipitation maps (excludes AI MSE rain blurring).
-pub const SPATIAL_PRECIP_MODELS: [&str; 5] = [
+/// 6 physics-strong non-redundant models for spatial precipitation maps (excludes AI MSE rain blurring).
+pub const SPATIAL_PRECIP_MODELS: [&str; 6] = [
     "gfs_seamless",
     "ncep_nbm_conus",
     "ecmwf_ifs025",
+    "ukmo_seamless",
     "icon_seamless",
     "gem_seamless",
 ];
@@ -38,27 +41,31 @@ pub fn model_display_name(id: &str) -> &'static str {
     match id {
         "gfs_seamless" => "NOAA GFS+HRRR",
         "ncep_nbm_conus" => "NOAA NBM 2.5km",
+        "ncep_aigfs025" => "NOAA AI-GFS",
         "ecmwf_ifs025" => "ECMWF IFS (Euro)",
         "ecmwf_aifs025_single" => "ECMWF AIFS (Euro AI)",
+        "ukmo_seamless" => "UK Met Office (UKMO)",
         "icon_seamless" => "DWD ICON",
         "gem_seamless" => "CMC RDPS+GEM",
         _ => "NWP Model",
     }
 }
 
-/// Lead-time and variable-specific skill priors grounded in NOAA MDL & ECMWF AIFS verification:
+/// Lead-time and variable-specific skill priors grounded in NOAA MDL & ECMWF AIFS/UKMO verification:
 /// - Hours 0-18: HRRR 3km + NBM 2.5km lead on mesoscale fronts & boundary layer
-/// - Days 2-7 Temps: ECMWF AIFS (AI) + ECMWF IFS + NBM lead on synoptic & 2m temp skill
-/// - Precip: Physics/NBM/HRRR lead; AIFS is down-weighted to prevent AI MSE blurring of storm peaks
+/// - Days 2-7 Temps: Dual-AI (ECMWF AIFS + NOAA AI-GFS) + ECMWF IFS + UKMO + NBM lead on synoptic & 2m temp skill
+/// - Precip: Physics/NBM/HRRR/UKMO lead; AI models are down-weighted to prevent AI MSE blurring of storm peaks
 pub fn prior_model_weight(model: &str, lead_hours: usize, is_precip: bool) -> f64 {
     if is_precip {
         return match model {
             "ncep_nbm_conus" => 1.40,
             "gfs_seamless" => if lead_hours <= 36 { 1.35 } else { 1.05 },
             "ecmwf_ifs025" => 1.25,
+            "ukmo_seamless" => 1.15,
             "icon_seamless" => 1.05,
             "gem_seamless" => 1.00,
             "ecmwf_aifs025_single" => 0.55,
+            "ncep_aigfs025" => 0.55,
             _ => 1.0,
         };
     }
@@ -69,15 +76,19 @@ pub fn prior_model_weight(model: &str, lead_hours: usize, is_precip: bool) -> f6
             "ncep_nbm_conus" => 1.25,
             "gem_seamless" => 1.10,
             "ecmwf_aifs025_single" => 1.05,
+            "ncep_aigfs025" => 1.05,
             "ecmwf_ifs025" => 1.00,
+            "ukmo_seamless" => 1.00,
             "icon_seamless" => 0.95,
             _ => 1.0,
         }
     } else if lead_hours <= 72 {
         match model {
             "ecmwf_aifs025_single" => 1.35,
+            "ncep_aigfs025" => 1.25,
             "ncep_nbm_conus" => 1.25,
             "ecmwf_ifs025" => 1.20,
+            "ukmo_seamless" => 1.15,
             "icon_seamless" => 1.05,
             "gfs_seamless" => 1.00,
             "gem_seamless" => 0.95,
@@ -86,7 +97,9 @@ pub fn prior_model_weight(model: &str, lead_hours: usize, is_precip: bool) -> f6
     } else {
         match model {
             "ecmwf_aifs025_single" => 1.45,
+            "ncep_aigfs025" => 1.35,
             "ecmwf_ifs025" => 1.30,
+            "ukmo_seamless" => 1.20,
             "ncep_nbm_conus" => 1.20,
             "icon_seamless" => 1.10,
             "gfs_seamless" => 0.95,
@@ -152,8 +165,9 @@ fn snap_model_coord(v: f64) -> f64 {
     (v / 0.15).round() * 0.15
 }
 
-/// Fetches & caches (6h TTL) the 133-member true probabilistic ensemble
-/// (51 ECMWF IFS-ENS + 51 ECMWF AIFS-ENS + 31 NOAA GEFS) for temperature & precipitation.
+/// Fetches & caches (6h TTL) the 182-member 4-center Dual-AI probabilistic ensemble
+/// (51 ECMWF IFS-ENS + 51 ECMWF AIFS-ENS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 18 UKMO ENS)
+/// for temperature & precipitation in a single batched Open-Meteo call.
 async fn fetch_133_member_daily_percentiles(
     client: &Client,
     cache: &CacheStore,
@@ -162,7 +176,7 @@ async fn fetch_133_member_daily_percentiles(
 ) -> Option<Vec<DailyEnsemblePercentiles>> {
     let glat = snap_model_coord(lat);
     let glon = snap_model_coord(lon);
-    let cache_key = format!("ens133:v2:{:.2}:{:.2}", glat, glon);
+    let cache_key = format!("ens182:v3:{:.2}:{:.2}", glat, glon);
     if let Some(cached) = cache.get_fresh::<Vec<DailyEnsemblePercentiles>>(&cache_key) {
         return Some(cached);
     }
@@ -171,7 +185,7 @@ async fn fetch_133_member_daily_percentiles(
     }
 
     let url = format!(
-        "https://ensemble-api.open-meteo.com/v1/ensemble?latitude={:.3}&longitude={:.3}&models=ecmwf_ifs025,ecmwf_aifs025,gfs_seamless&hourly=temperature_2m,precipitation&forecast_days=7&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=America%2FChicago",
+        "https://ensemble-api.open-meteo.com/v1/ensemble?latitude={:.3}&longitude={:.3}&models=ecmwf_ifs025,ecmwf_aifs025,gfs_seamless,ncep_aigefs025,ukmo_global_ensemble_20km&hourly=temperature_2m,precipitation&forecast_days=7&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=America%2FChicago",
         glat, glon
     );
 

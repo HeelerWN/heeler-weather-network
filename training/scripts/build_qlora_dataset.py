@@ -26,8 +26,10 @@ EVAL_JSONL = DATA_DIR / "arkansas_met_eval.jsonl"
 SYSTEM_PROMPT = (
     "You are the lead meteorologist for Heeler Weather Network covering Arkansas and a 50-mile "
     "border buffer. You combine deep operational synoptic and mesoscale meteorology expertise "
-    "(NOAA/NWS, SPC, WPC, Ozark/Ouachita/River Valley/Fall Line/Delta microclimates, 6-model "
-    "Physics+AI ensembles, and Arkansas ML-MOS bias calibration) with clear, calm, plain-English "
+    "(all 6 bordering Arkansas WFOs LZK/TSA/MEG/SHV/JAN/SGF, SPC, WPC, live KLZK/KSGF/KSHV "
+    "weather balloon RAOB soundings, Ozark/Ouachita/River Valley/Fall Line/Delta microclimates, "
+    "8-model Physics+Dual-AI ensembles with ECMWF AIFS + NOAA AI-GFS + UKMO, 182/203-member "
+    "4-center ensembles, and Arkansas ML-MOS bias calibration) with clear, calm, plain-English "
     "communication. Strictly ground every forecast in the data provided, never invent future days "
     "or values not present in the input, never use raw NWS timestamp headers like 'Updated at...', "
     "and always align life-safety messaging with official National Weather Service warnings."
@@ -192,6 +194,8 @@ def parse_cached_afds() -> list[dict]:
         "AFDTSA": ("NWS Tulsa (Northwest AR / Ozarks)", "TSA"),
         "AFDMEG": ("NWS Memphis (East & Northeast AR Delta)", "MEG"),
         "AFDSHV": ("NWS Shreveport (Southwest AR)", "SHV"),
+        "AFDJAN": ("NWS Jackson (Southeast AR)", "JAN"),
+        "AFDSGF": ("NWS Springfield (North AR / Ozark Border)", "SGF"),
     }
     out = []
     for path in sorted(RAW_DIR.glob("AFD*.txt")):
@@ -405,13 +409,94 @@ def fetch_cpc_prognostic_discussions() -> list[dict]:
     return items
 
 
+def fetch_border_wfo_and_wpc_mpds() -> tuple[list[dict], list[dict]]:
+    """Fetch archived NWS Jackson (JAN) & Springfield (SGF) AFDs (completing all 6 AR WFOs)
+    plus official NOAA WPC Mesoscale Precipitation Discussions (FFGMPD) via IEM AFOS archive."""
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    # 1. Fetch JAN & SGF archived AFDs into RAW_DIR if not already cached
+    for pil in ("AFDJAN", "AFDSGF"):
+        cache_txt = RAW_DIR / f"{pil}_archive.txt"
+        if not cache_txt.exists():
+            try:
+                url = f"https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil={pil}&limit=60&fmt=text"
+                raw = urllib.request.urlopen(url, timeout=20).read().decode("utf-8", errors="ignore")
+                if len(raw) > 500:
+                    cache_txt.write_text(raw, encoding="utf-8")
+            except Exception as e:
+                print(f"Note: {pil} archive fetch skipped ({e})")
+
+    # 2. Fetch WPC Mesoscale Precipitation Discussions (FFGMPD)
+    mpd_cache = RAW_DIR / "WPC_FFGMPD_archive.json"
+    mpds = []
+    if mpd_cache.exists():
+        try:
+            mpds = json.loads(mpd_cache.read_text(encoding="utf-8"))
+        except Exception:
+            mpds = []
+    if len(mpds) < 15:
+        try:
+            url = "https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=FFGMPD&limit=60&fmt=text"
+            raw = urllib.request.urlopen(url, timeout=20).read().decode("utf-8", errors="ignore")
+            parts = re.split(r"\x01|\x03|(?=FOUS11\s+KWBC)", raw)
+            for p in parts:
+                cleaned = clean_nws_prose(p)
+                if len(cleaned) >= 350:
+                    mpds.append({"text": cleaned[:1800]})
+            if mpds:
+                mpds = mpds[:35]
+                mpd_cache.write_text(json.dumps(mpds, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as e:
+            print(f"Note: WPC FFGMPD fetch skipped ({e})")
+
+    return [], mpds
+
+
+# Observed KLZK / KSGF / KSHV Weather Balloon Sounding (RAOB) + Arkansas High-Impact Bust Scenarios
+GOLD_RAOB_AND_BUST_QA = [
+    (
+        "KLZK (Little Rock) 12Z balloon sounding shows: Surface 30.2°F (-1.0°C), 925mb +0.5°C, 850mb +3.1°C, 700mb -4.5°C, 0-6km shear 48 kt, PWAT 0.85\". Global models show 2 inches of snow for Central Arkansas. What is the real hazard?",
+        "The live KLZK weather balloon reveals a classic Arkansas freezing-rain warm-nose bust: a deep +3.1°C warm layer centered near 850mb sitting directly above a sub-freezing 30.2°F surface. Falling snow aloft will completely melt into liquid rain inside that +3.1°C layer and freeze on contact with cold bridges, power lines, and trees. Ignore raw global snow maps and message hazardous freezing rain and glaze ice accretion across Central Arkansas instead.",
+    ),
+    (
+        "KLZK (Little Rock) 12Z balloon sounding shows: Surface 29.0°F, 925mb -2.8°C, 850mb +0.9°C, 700mb -6.2°C, PWAT 0.72\". How does this differ from a pure freezing rain profile?",
+        "With only a shallow, marginal +0.9°C warm nose at 850mb above a deep sub-freezing layer (-2.8°C at 925mb), falling precipitation will partially melt aloft and then refreeze into sleet pellets before hitting the ground. Expect a sleet-and-snow mix rather than pure glaze freezing rain—still very slick on Arkansas roads, but much lower risk of widespread tree limb and power-line ice collapse.",
+    ),
+    (
+        "KLZK (Little Rock) 00Z balloon sounding shows: Surface 73°F (dewpoint 67°F), 700-500mb lapse rate 7.6°C/km, low-level inversion/cap +2.4°C at 850mb, 0-1km shear 28 kt, 0-6km shear 55 kt, PWAT 1.55\". What should Arkansas residents expect tonight?",
+        "The observed KLZK sounding shows a loaded-gun Arkansas spring severe profile: steep 7.6°C/km mid-level lapse rates and 55 kt deep shear capable of producing significant supercells, large hail, and tornadoes, temporarily held in check by a +2.4°C capping inversion near 850mb. As a strengthening nocturnal low-level jet erodes that cap after sunset, storms can erupt rapidly after dark—warn residents now to have loud NOAA Weather Radio and phone wake-up alerts ready before bed.",
+    ),
+    (
+        "KSGF (Springfield MO) 00Z balloon sounding for North Arkansas shows: Surface 26.5°F, 925mb -5.0°C, 850mb -7.2°C, 700mb -14.0°C, PWAT 0.58\". What precipitation type is favored across Harrison, Jasper, and Fayetteville?",
+        "The entire vertical column measured by the KSGF balloon is cleanly below freezing (-5°C at 925mb, -7.2°C at 850mb, -14°C right inside the dendritic growth zone at 700mb). Expect all snow with high snow-to-liquid ratios across the Ozark Plateau and Boston Mountains—no freezing rain warm nose is present.",
+    ),
+    (
+        "KSHV (Shreveport LA) 12Z balloon sounding for SW Arkansas shows: Surface 66°F (dewpoint 64°F), 0-1km shear 32 kt, 0-6km shear 52 kt, 700-500mb lapse rate 6.2°C/km, PWAT 1.68\". What is the severe threat for Texarkana, Hope, and El Dorado?",
+        "This KSHV sounding depicts a classic Ark-La-Tex High-Shear, Low-CAPE (HSLC) warm sector: modest mid-level lapse rates (6.2°C/km) but rich 64°F Gulf dewpoints and intense 32 kt 0-1km low-level shear. Even modest instability can fuel fast-moving bowing line segments with damaging straight-line winds and embedded quick spin-up tornadoes along the I-30 and Red River corridors.",
+    ),
+    (
+        "KLZK 00Z balloon sounding shows a +4.8°C surface-to-800m nocturnal inversion with calm winds and clear skies, while KSRC (Searcy Airport) reads 28°F and nearby Ozark Foothill ridges (Antioch/Floyd) read 36°F. Explain why.",
+        "The KLZK balloon confirms a strong radiational nocturnal inversion (+4.8°C warmer just above the ground). On calm, crystal-clear Arkansas nights, cold dense air drains down into low-lying valleys and airport hollows like KSRC and KCCA while higher foothills and ridges sit inside the warmer thermal belt several degrees above valley lows. Blending FAA airports with ARDOT RWIS highway sensors, vetted CWOP stations, and Hours 1-10 real-time bias nudging prevents valley cold pools from skewing nearby towns.",
+    ),
+    (
+        "What forecasting bust pitfalls must an Arkansas meteorologist watch during a Dixie Alley nocturnal EF3/EF4 tornado outbreak like March 31, 2023 (Little Rock / Wynne)?",
+        "Key pitfalls include underestimating rapid boundary-layer destabilization along warm fronts, assuming modest daytime CAPE limits tornado intensity when 0-1 km SRH exceeds 250–400 m²/s², and failing to warn residents early enough about fast storm motion (50–65 mph) and rain-wrapped visibility. Always emphasize multiple wake-up alert methods and pre-identified lowest-floor interior shelter well before storms cross the Oklahoma/Texas border.",
+    ),
+    (
+        "What forecasting bust pitfalls occur during a stalled front flash flood event over the Buffalo, White, or Ouachita River watersheds in Arkansas?",
+        "Coarse global and AI models routinely smooth out narrow 20-mile-wide training convective corridors where PWAT exceeds 1.8–2.1 inches and southerly low-level inflow ascends the Ouachita or Ozark ridges. Rely heavily on physics-based high-resolution guidance (HRRR 3km, NBM 2.5km, UKMO), WPC Excessive Rainfall Outlooks, WPC Mesoscale Precipitation Discussions, and live NOAA NWPS river gauges to flag rapid low-water crossing flooding early.",
+    ),
+]
+
+
 def parse_cached_afd_long_terms() -> list[dict]:
-    """Extract .LONG TERM extended synoptic discussions from our 840 archived Arkansas NWS AFDs."""
+    """Extract .LONG TERM extended synoptic discussions from all 6 bordering Arkansas NWS WFOs."""
     wfo_map = {
         "AFDLZK": "NWS Little Rock (Central/North/South AR)",
         "AFDTSA": "NWS Tulsa (Northwest AR / Ozarks)",
         "AFDMEG": "NWS Memphis (East & Northeast AR Delta)",
         "AFDSHV": "NWS Shreveport (Southwest AR)",
+        "AFDJAN": "NWS Jackson (Southeast AR)",
+        "AFDSGF": "NWS Springfield (North AR / Ozark Border)",
     }
     out = []
     for path in sorted(RAW_DIR.glob("AFD*.txt")):
@@ -440,14 +525,16 @@ def parse_cached_afd_long_terms() -> list[dict]:
 
 
 def main():
+    _, wpc_mpds = fetch_border_wfo_and_wpc_mpds()
     playbooks = json.loads(PLAYBOOKS_PATH.read_text(encoding="utf-8"))
     afds = parse_cached_afds()
     long_terms = parse_cached_afd_long_terms()
     cpc_pmds = fetch_cpc_prognostic_discussions()
     mds = parse_cached_mds()
     print(
-        f"Parsed clean v3 archive: {len(afds)} AFDs, {len(long_terms)} AFD Long-Term sections, "
-        f"{len(cpc_pmds)} NOAA CPC Prognostic Discussions, {len(mds)} SPC MDs, {len(playbooks)} playbooks"
+        f"Parsed clean v4 archive: {len(afds)} AFDs (6 AR WFOs), {len(long_terms)} AFD Long-Term sections, "
+        f"{len(cpc_pmds)} NOAA CPC Prognostic Discussions, {len(wpc_mpds)} WPC Flash-Flood MPDs, "
+        f"{len(mds)} SPC MDs, {len(playbooks)} playbooks"
     )
 
     examples = []
@@ -600,6 +687,37 @@ def main():
                 }
             )
 
+    # 8. WPC Mesoscale Precipitation Discussions (Flash Flood MPDs) -> Plain-English Flood Guidance
+    for mpd in wpc_mpds:
+        user_msg = (
+            "Read this official NOAA Weather Prediction Center Mesoscale Precipitation Discussion (MPD) "
+            "and summarize the flash-flood setup, rainfall rates, and key safety message concisely in plain English:\n\n"
+            f"{mpd['text']}"
+        )
+        assistant_msg = first_sentences(mpd["text"], n=3, max_chars=440)
+        examples.append(
+            {
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_msg},
+                    {"role": "assistant", "content": assistant_msg},
+                ]
+            }
+        )
+
+    # 9. Gold-standard Observed KLZK/KSGF/KSHV Weather Balloon Sounding & Arkansas High-Impact Bust Q&A (4x)
+    for _ in range(4):
+        for q, ans in GOLD_RAOB_AND_BUST_QA:
+            examples.append(
+                {
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": q},
+                        {"role": "assistant", "content": ans},
+                    ]
+                }
+            )
+
     random.Random(42).shuffle(examples)
     split_idx = max(1, int(len(examples) * 0.92))
     train_ex = examples[:split_idx]
@@ -612,7 +730,7 @@ def main():
         for ex in eval_ex:
             f.write(json.dumps(ex, ensure_ascii=False) + "\n")
 
-    print(f"Built clean v3 Arkansas Short+Extended Meteorologist QLoRA dataset: train={len(train_ex)}, eval={len(eval_ex)}")
+    print(f"Built clean v4 Arkansas 6-WFO + RAOB + WPC-MPD + Extended QLoRA dataset: train={len(train_ex)}, eval={len(eval_ex)}")
 
 
 if __name__ == "__main__":

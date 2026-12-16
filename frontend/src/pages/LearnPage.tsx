@@ -703,7 +703,7 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'Ensemble Forecast',
     tag: 'Forecast',
     definition:
-      'Running multiple physics/AI models or dozens of slightly varied simulations (like our 133-member ensemble) to show realistic temperature ranges, forecast confidence, and worst-case rainfall ceilings.',
+      'Running multiple physics/AI models or hundreds of slightly varied simulations (like our 182–203 member 4-center ensemble) to show realistic temperature ranges, forecast confidence, and worst-case rainfall ceilings.',
   },
   {
     term: 'Flood Stage (Action / Minor / Moderate / Major)',
@@ -944,7 +944,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
               The atmosphere is chaotic — small differences in cloud cover, fronts, or storm timing can shift highs by
               several degrees or double local rainfall. Instead of a single overconfident number, Heeler blends{' '}
-              <strong>6 physics &amp; AI models</strong> plus <strong>133 ensemble members</strong> to show:
+              <strong>8 physics &amp; dual-AI models</strong> plus <strong>182–203 ensemble members</strong> to show:
             </p>
             <ul className="text-xs space-y-1 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
               <li>
@@ -1380,16 +1380,16 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
 
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              2. Understanding Model Spread &amp; 154-Member 3-Center Range Bars
+              2. Understanding Model Spread &amp; 203-Member 4-Center Range Bars
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              Instead of guessing one single temperature on Day 10, Heeler blends <strong>154 ensemble members across 3 independent centers</strong>{' '}
-              (51 ECMWF Euro IFS + 51 ECMWF Euro AIFS + 31 NOAA GEFS + 21 Canadian CMC GEPS) with skill-balanced weighting and shows the{' '}
+              Instead of guessing one single temperature on Day 10, Heeler blends <strong>203 ensemble members across 4 independent centers</strong>{' '}
+              (51 ECMWF Euro IFS + 51 ECMWF Euro AIFS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 21 Canadian CMC GEPS + 18 UKMO ENS) with skill-balanced weighting and shows the{' '}
               <strong>10th–90th percentile bar</strong>:
             </p>
             <ul className="text-xs space-y-1.5 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
               <li>
-                <strong>Low Spread (narrow bar):</strong> Europe, NOAA, and Canada agree closely — higher confidence in the broad trend.
+                <strong>Low Spread (narrow bar):</strong> Europe, NOAA, Canada, and UK Met Office agree closely — higher confidence in the broad trend.
               </li>
               <li>
                 <strong>High Spread (wide bar):</strong> Models disagree on timing or cold-air depth — treat wintry or storm

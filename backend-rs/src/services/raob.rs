@@ -1,0 +1,367 @@
+use crate::cache::CacheStore;
+use crate::services::rate_limit;
+use chrono::{Duration as ChronoDuration, Timelike, Utc};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Observed upper-air weather balloon sounding diagnostics (00Z / 12Z RAOB via Iowa Mesonet).
+/// Provides real measured atmospheric profiles (KLZK Little Rock, KSGF Springfield, KSHV Shreveport)
+/// to catch model errors in freezing-rain warm noses, EML caps, mid-level lapse rates, and 0-6 km shear.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaobSounding {
+    pub station_id: String,
+    pub station_name: String,
+    pub valid_utc: String,
+    pub levels_count: usize,
+    pub surface_temp_f: Option<f64>,
+    pub t925_c: Option<f64>,
+    pub t850_c: Option<f64>,
+    pub t700_c: Option<f64>,
+    pub t500_c: Option<f64>,
+    pub warm_nose_max_c: Option<f64>,
+    pub lapse_rate_700_500_c_km: Option<f64>,
+    pub freezing_level_agl_ft: Option<i32>,
+    pub shear_0_1km_kt: Option<f64>,
+    pub shear_0_6km_kt: Option<f64>,
+    pub pwat_in: Option<f64>,
+    pub surface_inversion_c: Option<f64>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone)]
+struct RaobLevel {
+    pres: f64,
+    hght: f64,
+    tmpc: Option<f64>,
+    dwpc: Option<f64>,
+    drct: Option<f64>,
+    sknt: Option<f64>,
+}
+
+fn wind_uv(drct_deg: f64, sknt: f64) -> (f64, f64) {
+    let rad = drct_deg.to_radians();
+    (-sknt * rad.sin(), -sknt * rad.cos())
+}
+
+fn vapor_pressure_hpa(td_c: f64) -> f64 {
+    6.112 * ((17.67 * td_c) / (td_c + 243.5)).exp()
+}
+
+fn mixing_ratio(pres_hpa: f64, td_c: f64) -> f64 {
+    let e = vapor_pressure_hpa(td_c);
+    (0.622 * e) / (pres_hpa - e).max(1.0)
+}
+
+/// Parses an IEM `/json/raob.py?station=...&ts=...` response into observed upper-air diagnostics.
+pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding> {
+    let prof = val.get("profiles")?.as_array()?.first()?;
+    let valid_utc = prof
+        .get("valid")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let raw_levels = prof.get("profile")?.as_array()?;
+    let mut levels: Vec<RaobLevel> = Vec::with_capacity(raw_levels.len());
+    for lv in raw_levels {
+        let Some(pres) = lv.get("pres").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        let Some(hght) = lv.get("hght").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        levels.push(RaobLevel {
+            pres,
+            hght,
+            tmpc: lv.get("tmpc").and_then(|v| v.as_f64()),
+            dwpc: lv.get("dwpc").and_then(|v| v.as_f64()),
+            drct: lv.get("drct").and_then(|v| v.as_f64()),
+            sknt: lv.get("sknt").and_then(|v| v.as_f64()),
+        });
+    }
+    if levels.len() < 15 {
+        return None;
+    }
+
+    // Surface reference: first level with a valid temperature
+    let sfc = levels.iter().find(|l| l.tmpc.is_some())?;
+    let sfc_hght = sfc.hght;
+    let sfc_tmpc = sfc.tmpc?;
+    let surface_temp_f = Some(((sfc_tmpc * 9.0 / 5.0 + 32.0) * 10.0).round() / 10.0);
+
+    let temp_at_pres = |target_p: f64| -> Option<(f64, f64)> {
+        levels
+            .iter()
+            .filter(|l| l.tmpc.is_some() && (l.pres - target_p).abs() <= 15.0)
+            .min_by(|a, b| {
+                (a.pres - target_p)
+                    .abs()
+                    .partial_cmp(&(b.pres - target_p).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .and_then(|l| l.tmpc.map(|t| (t, l.hght)))
+    };
+
+    let t925_c = temp_at_pres(925.0).map(|(t, _)| (t * 10.0).round() / 10.0);
+    let t850_c = temp_at_pres(850.0).map(|(t, _)| (t * 10.0).round() / 10.0);
+    let t700 = temp_at_pres(700.0);
+    let t500 = temp_at_pres(500.0);
+    let t700_c = t700.map(|(t, _)| (t * 10.0).round() / 10.0);
+    let t500_c = t500.map(|(t, _)| (t * 10.0).round() / 10.0);
+
+    // Mid-level 700-500mb lapse rate (°C/km)
+    let lapse_rate_700_500_c_km = match (t700, t500) {
+        (Some((t7, h7)), Some((t5, h5))) if h5 > h7 + 500.0 => {
+            let lr = (t7 - t5) / ((h5 - h7) / 1000.0);
+            Some((lr * 10.0).round() / 10.0)
+        }
+        _ => None,
+    };
+
+    // Warm nose detection between 925mb and 700mb (critical for Arkansas freezing rain vs sleet/snow)
+    let warm_nose_max_c = levels
+        .iter()
+        .filter(|l| l.pres <= 940.0 && l.pres >= 680.0)
+        .filter_map(|l| l.tmpc)
+        .fold(None::<f64>, |acc, t| {
+            Some(acc.map(|p| p.max(t)).unwrap_or(t))
+        })
+        .map(|v| (v * 10.0).round() / 10.0);
+
+    // Lowest 1000m AGL inversion / cap strength
+    let max_low_t = levels
+        .iter()
+        .filter(|l| l.hght >= sfc_hght && l.hght <= sfc_hght + 1200.0)
+        .filter_map(|l| l.tmpc)
+        .fold(sfc_tmpc, f64::max);
+    let surface_inversion_c = if max_low_t > sfc_tmpc + 0.5 {
+        Some(((max_low_t - sfc_tmpc) * 10.0).round() / 10.0)
+    } else {
+        Some(0.0)
+    };
+
+    // 0°C Freezing level AGL (ft)
+    let freezing_level_agl_ft = if sfc_tmpc <= 0.0 {
+        // Check if there is an elevated warm nose above freezing; if not, freezing level is at surface (0 ft)
+        Some(0)
+    } else {
+        levels
+            .iter()
+            .filter(|l| l.hght >= sfc_hght)
+            .find(|l| l.tmpc.map(|t| t <= 0.0).unwrap_or(false))
+            .map(|l| ((l.hght - sfc_hght) * 3.28084).round().max(0.0) as i32)
+    };
+
+    // Observed vector wind shear: 0-1 km and 0-6 km AGL (kt)
+    let wind_near_agl = |target_agl_m: f64, tol_m: f64| -> Option<(f64, f64)> {
+        levels
+            .iter()
+            .filter(|l| l.drct.is_some() && l.sknt.is_some())
+            .filter(|l| ((l.hght - sfc_hght) - target_agl_m).abs() <= tol_m)
+            .min_by(|a, b| {
+                ((a.hght - sfc_hght) - target_agl_m)
+                    .abs()
+                    .partial_cmp(&((b.hght - sfc_hght) - target_agl_m).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .and_then(|l| Some(wind_uv(l.drct?, l.sknt?)))
+    };
+
+    let sfc_uv = wind_near_agl(0.0, 250.0);
+    let shear_0_1km_kt = match (sfc_uv, wind_near_agl(1000.0, 350.0)) {
+        (Some((u0, v0)), Some((u1, v1))) => {
+            Some((((u1 - u0).hypot(v1 - v0)) * 10.0).round() / 10.0)
+        }
+        _ => None,
+    };
+    let shear_0_6km_kt = match (sfc_uv, wind_near_agl(6000.0, 650.0)) {
+        (Some((u0, v0)), Some((u6, v6))) => {
+            Some((((u6 - u0).hypot(v6 - v0)) * 10.0).round() / 10.0)
+        }
+        _ => None,
+    };
+
+    // Integrated Precipitable Water (PWAT in inches) across valid (pres, dwpc) layers
+    let moist: Vec<(f64, f64)> = levels
+        .iter()
+        .filter_map(|l| l.dwpc.map(|td| (l.pres, mixing_ratio(l.pres, td))))
+        .filter(|(p, _)| *p >= 200.0)
+        .collect();
+    let pwat_in = if moist.len() >= 5 {
+        let mut pwat_mm = 0.0;
+        for w in moist.windows(2) {
+            let dp_hpa = (w[0].0 - w[1].0).max(0.0);
+            let q_avg = 0.5 * (w[0].1 + w[1].1);
+            // PWAT (mm) = (1 / g) * sum(q * dp_Pa) = (100 / 9.80665) * sum(q * dp_hpa)
+            pwat_mm += q_avg * dp_hpa * (100.0 / 9.80665);
+        }
+        Some(((pwat_mm / 25.4) * 100.0).round() / 100.0)
+    } else {
+        None
+    };
+
+    let station_name = match station_id {
+        "KLZK" => "NWS Little Rock (KLZK) Balloon",
+        "KSGF" => "NWS Springfield (KSGF) Balloon",
+        "KSHV" => "NWS Shreveport (KSHV) Balloon",
+        _ => "NOAA Upper-Air Balloon",
+    }
+    .to_string();
+
+    let mut summary_parts = vec![format!(
+        "{} ({})",
+        station_id,
+        valid_utc.get(0..16).unwrap_or(&valid_utc)
+    )];
+    if let Some(t850) = t850_c {
+        summary_parts.push(format!("850mb {:.1}°C", t850));
+    }
+    if let Some(lr) = lapse_rate_700_500_c_km {
+        summary_parts.push(format!("700-500mb LR {:.1}°C/km", lr));
+    }
+    if let Some(s6) = shear_0_6km_kt {
+        summary_parts.push(format!("0-6km shear {:.0} kt", s6));
+    }
+    if let Some(pw) = pwat_in {
+        summary_parts.push(format!("PWAT {:.2}\"", pw));
+    }
+    if let Some(inv) = surface_inversion_c {
+        if inv >= 1.5 {
+            summary_parts.push(format!("low-level inversion/cap +{:.1}°C", inv));
+        }
+    }
+    if let (Some(sf), Some(wn)) = (surface_temp_f, warm_nose_max_c) {
+        if sf <= 36.0 && wn >= 0.5 {
+            summary_parts.push(format!("WARM NOSE +{:.1}°C (freezing rain/sleet risk)", wn));
+        }
+    }
+
+    Some(RaobSounding {
+        station_id: station_id.to_string(),
+        station_name,
+        valid_utc,
+        levels_count: levels.len(),
+        surface_temp_f,
+        t925_c,
+        t850_c,
+        t700_c,
+        t500_c,
+        warm_nose_max_c,
+        lapse_rate_700_500_c_km,
+        freezing_level_agl_ft,
+        shear_0_1km_kt,
+        shear_0_6km_kt,
+        pwat_in,
+        surface_inversion_c,
+        summary: summary_parts.join(" · "),
+    })
+}
+
+/// Picks the closest Arkansas-domain NOAA radiosonde site for a given WFO/region.
+pub fn sounding_site_for_wfo(wfo: &str) -> &'static str {
+    match wfo {
+        "SGF" | "TSA" => "KSGF",
+        "SHV" => "KSHV",
+        _ => "KLZK",
+    }
+}
+
+/// Fetches the latest 00Z or 12Z observed NOAA weather balloon sounding from Iowa Mesonet (IEM),
+/// cached 3 hours in SQLite. Automatically falls back 12h if the latest balloon is still ascending.
+pub async fn fetch_latest_raob(
+    client: &Client,
+    cache: &CacheStore,
+    station_id: &str,
+) -> Option<RaobSounding> {
+    let st = station_id.to_uppercase();
+    let cache_key = format!("raob_sounding:v1:{}", st);
+    if let Some(cached) = cache.get_fresh::<RaobSounding>(&cache_key) {
+        return Some(cached);
+    }
+    if rate_limit::is_cooling_down("iem") {
+        return cache.get_stale::<RaobSounding>(&cache_key);
+    }
+
+    // Snap current UTC down to latest 00Z or 12Z synoptic launch, then try 12h prior if still uploading
+    let now = Utc::now();
+    let snap_hr = if now.hour() >= 12 { 12 } else { 0 };
+    let base_dt = now
+        .date_naive()
+        .and_hms_opt(snap_hr, 0, 0)
+        .map(|n| n.and_utc())
+        .unwrap_or(now);
+
+    for offset_h in [0_i64, -12, -24] {
+        let dt = base_dt + ChronoDuration::hours(offset_h);
+        let ts = dt.format("%Y%m%d%H00").to_string();
+        let url = format!(
+            "https://mesonet.agron.iastate.edu/json/raob.py?station={}&ts={}",
+            st, ts
+        );
+        let Ok(raw) = client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        let Ok(ok) = rate_limit::check_response("iem", raw, 180, 1800) else {
+            break;
+        };
+        let Ok(val) = ok.json::<Value>().await else {
+            continue;
+        };
+        if let Some(parsed) = parse_iem_raob_json(&val, &st) {
+            cache.set(&cache_key, &parsed, 10_800); // 3-hour cache (balloons launch every 12h)
+            return Some(parsed);
+        }
+    }
+
+    cache.get_stale::<RaobSounding>(&cache_key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_klzk_raob_balloon_and_detects_warm_nose_and_shear() {
+        // Synthetic winter freezing-rain sounding: 30°F (-1.1°C) surface, +2.5°C 850mb warm nose, 40 kt 0-6 km shear
+        let sample = json!({
+            "profiles": [{
+                "station": "KLZK",
+                "valid": "2026-01-15T12:00:00Z",
+                "profile": [
+                    { "pres": 1005.0, "hght": 170.0,  "tmpc": -1.1, "dwpc": -2.0, "drct": 30.0,  "sknt": 10.0 },
+                    { "pres": 975.0,  "hght": 420.0,  "tmpc": -0.5, "dwpc": -1.2, "drct": 60.0,  "sknt": 15.0 },
+                    { "pres": 950.0,  "hght": 640.0,  "tmpc": 0.4,  "dwpc": -0.4, "drct": 120.0, "sknt": 20.0 },
+                    { "pres": 925.0,  "hght": 860.0,  "tmpc": 1.4,  "dwpc": 0.6,  "drct": 170.0, "sknt": 25.0 },
+                    { "pres": 900.0,  "hght": 1150.0, "tmpc": 2.1,  "dwpc": 1.2,  "drct": 200.0, "sknt": 32.0 },
+                    { "pres": 850.0,  "hght": 1500.0, "tmpc": 2.5,  "dwpc": 1.8,  "drct": 220.0, "sknt": 38.0 },
+                    { "pres": 800.0,  "hght": 2000.0, "tmpc": 0.5,  "dwpc": -0.5, "drct": 230.0, "sknt": 40.0 },
+                    { "pres": 750.0,  "hght": 2550.0, "tmpc": -2.0, "dwpc": -3.5, "drct": 240.0, "sknt": 42.0 },
+                    { "pres": 700.0,  "hght": 3100.0, "tmpc": -5.0, "dwpc": -7.0, "drct": 245.0, "sknt": 46.0 },
+                    { "pres": 650.0,  "hght": 3700.0, "tmpc": -9.0, "dwpc": -12.0,"drct": 250.0, "sknt": 50.0 },
+                    { "pres": 600.0,  "hght": 4350.0, "tmpc": -13.5,"dwpc": -17.0,"drct": 250.0, "sknt": 55.0 },
+                    { "pres": 550.0,  "hght": 5050.0, "tmpc": -18.5,"dwpc": -23.0,"drct": 255.0, "sknt": 60.0 },
+                    { "pres": 500.0,  "hght": 5800.0, "tmpc": -24.0,"dwpc": -30.0,"drct": 255.0, "sknt": 65.0 },
+                    { "pres": 450.0,  "hght": 6400.0, "tmpc": -30.0,"dwpc": -36.0,"drct": 260.0, "sknt": 70.0 },
+                    { "pres": 400.0,  "hght": 7200.0, "tmpc": -37.0,"dwpc": -44.0,"drct": 260.0, "sknt": 75.0 },
+                    { "pres": 300.0,  "hght": 9100.0, "tmpc": -49.0,"dwpc": -58.0,"drct": 265.0, "sknt": 90.0 }
+                ]
+            }]
+        });
+
+        let s = parse_iem_raob_json(&sample, "KLZK").expect("parsed RAOB");
+        assert_eq!(s.station_id, "KLZK");
+        assert_eq!(s.t850_c, Some(2.5));
+        assert_eq!(s.warm_nose_max_c, Some(2.5));
+        assert!(s.surface_temp_f.unwrap() < 32.0);
+        assert!(s.lapse_rate_700_500_c_km.unwrap() > 6.8);
+        assert!(s.shear_0_6km_kt.unwrap() > 50.0);
+        assert!(s.pwat_in.unwrap() > 0.3);
+        assert!(s.summary.contains("WARM NOSE"));
+    }
+}
