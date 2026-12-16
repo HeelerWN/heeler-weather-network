@@ -66,10 +66,12 @@ export default {
     const url = new URL(request.url);
     const cache = (caches as unknown as { default: Cache }).default;
     const ttl = request.method === "GET" ? edgeCacheTtl(url.pathname) : 0;
+    const isManualRefresh =
+      url.searchParams.has("live_refresh") || url.searchParams.has("force_refresh");
     const cacheKey = new Request(url.toString(), { method: "GET" });
 
     // 0. Check Cloudflare Edge Cache first (absorbs viral storm-day traffic!)
-    if (ttl > 0 && !url.searchParams.has("force_refresh")) {
+    if (ttl > 0 && !isManualRefresh) {
       const hit = await cache.match(cacheKey);
       if (hit) {
         const hdrs = new Headers(hit.headers);
@@ -79,9 +81,15 @@ export default {
     }
 
     // 1. Try Primary Home Rust + Local FOSS AI Origin via Cloudflare Tunnel
-    const timeoutMs = Number(env.ORIGIN_TIMEOUT_MS || "8500");
+    const timeoutMs = Number(env.ORIGIN_TIMEOUT_MS || "18000");
     try {
-      const originUrl = `${env.ORIGIN_API_URL.replace(/\/$/, "")}${url.pathname}${url.search}`;
+      // Strip frontend cache-bust params (live_refresh, _t) before forwarding to Rust origin
+      // so manual Refresh triggers instant <200ms live-obs overlay without slow full-AI regen.
+      const fwdParams = new URLSearchParams(url.search);
+      fwdParams.delete("live_refresh");
+      fwdParams.delete("_t");
+      const fwdSearch = fwdParams.toString() ? `?${fwdParams.toString()}` : "";
+      const originUrl = `${env.ORIGIN_API_URL.replace(/\/$/, "")}${url.pathname}${fwdSearch}`;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       const reqHeaders: Record<string, string> = {
@@ -104,13 +112,15 @@ export default {
         const headers = new Headers(originResp.headers);
         Object.entries(CORS_HEADERS).forEach(([k, v]) => headers.set(k, v));
         headers.set("X-Heeler-Origin", "home-rust-ai");
-        headers.set("X-Heeler-Edge-Cache", "MISS");
-        if (ttl > 0) {
+        headers.set("X-Heeler-Edge-Cache", isManualRefresh ? "BYPASS" : "MISS");
+        if (isManualRefresh) {
+          headers.set("Cache-Control", "no-store");
+        } else if (ttl > 0) {
           const swr = url.pathname === "/api/home" ? 120 : ttl * 2;
           headers.set("Cache-Control", `public, max-age=${ttl}, stale-while-revalidate=${swr}`);
         }
         const outResp = new Response(originResp.body, { status: originResp.status, headers });
-        if (ttl > 0) {
+        if (ttl > 0 && !isManualRefresh) {
           ctx.waitUntil(cache.put(cacheKey, outResp.clone()));
         }
         return outResp;

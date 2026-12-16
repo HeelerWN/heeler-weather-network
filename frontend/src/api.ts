@@ -42,10 +42,14 @@ async function fetchWithTimeout(url: string, init?: RequestInit, timeoutMs = 300
   }
 }
 
-async function getJson<T>(path: string): Promise<T> {
+async function getJson<T>(path: string, bypassCache = false): Promise<T> {
   const base = getApiBase();
+  const effectivePath = bypassCache
+    ? `${path}${path.includes('?') ? '&' : '?'}live_refresh=1&_t=${Date.now()}`
+    : path;
+  const init: RequestInit | undefined = bypassCache ? { cache: 'no-store' } : undefined;
   try {
-    const res = await fetchWithTimeout(`${base}${path}`);
+    const res = await fetchWithTimeout(`${base}${effectivePath}`, init);
     if (!res.ok) {
       const txt = await res.text().catch(() => res.statusText);
       throw new Error(`API ${res.status}: ${txt}`);
@@ -56,7 +60,7 @@ async function getJson<T>(path: string): Promise<T> {
     // transparently fall back to http://127.0.0.1:8000 so local development/testing works out of the box.
     if (isTauriDesktop() && base !== LOCAL_DEV_SERVER) {
       try {
-        const localRes = await fetchWithTimeout(`${LOCAL_DEV_SERVER}${path}`, undefined, 15000);
+        const localRes = await fetchWithTimeout(`${LOCAL_DEV_SERVER}${effectivePath}`, init, 15000);
         if (localRes.ok) {
           setDesktopApiBase(LOCAL_DEV_SERVER);
           return localRes.json() as Promise<T>;
@@ -102,35 +106,40 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
 
 export const api = {
   locations: () => getJson<{ default_id: string; locations: LocationSpec[] }>('/api/locations'),
-  alerts: () => getJson<AlertsPolygonResponse>('/api/alerts'),
+  alerts: (bypassCache = false) => getJson<AlertsPolygonResponse>('/api/alerts', bypassCache),
   domainGeoJson: () => getJson<DomainGeoJson>('/api/domain-geojson?v=2'),
-  home: (locationId: string, simulateAiDown = false) =>
+  home: (locationId: string, simulateAiDown = false, bypassCache = false) =>
     getJson<HomeResponse>(
-      `/api/home?location=${encodeURIComponent(locationId)}&simulate_ai_down=${simulateAiDown}`
+      `/api/home?location=${encodeURIComponent(locationId)}&simulate_ai_down=${simulateAiDown}`,
+      bypassCache
     ),
-  homeByCoords: (lat: number, lon: number, simulateAiDown = false) =>
+  homeByCoords: (lat: number, lon: number, simulateAiDown = false, bypassCache = false) =>
     getJson<HomeResponse>(
-      `/api/home?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}&simulate_ai_down=${simulateAiDown}`
+      `/api/home?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}&simulate_ai_down=${simulateAiDown}`,
+      bypassCache
     ),
-  precip: (timeframe: string, precipType: string, simulateAiDown = false) =>
+  precip: (timeframe: string, precipType: string, simulateAiDown = false, bypassCache = false) =>
     getJson<PrecipMapResponse>(
-      `/api/precip?timeframe=${encodeURIComponent(timeframe)}&precip_type=${encodeURIComponent(precipType)}&simulate_ai_down=${simulateAiDown}`
+      `/api/precip?timeframe=${encodeURIComponent(timeframe)}&precip_type=${encodeURIComponent(precipType)}&simulate_ai_down=${simulateAiDown}`,
+      bypassCache
     ),
-  severe: (simulateAiDown = false, day = 1) =>
-    getJson<SevereMapResponse>(`/api/severe?simulate_ai_down=${simulateAiDown}&day=${day}`),
-  longRange: (locationId: string, simulateAiDown = false) =>
+  severe: (simulateAiDown = false, day = 1, bypassCache = false) =>
+    getJson<SevereMapResponse>(`/api/severe?simulate_ai_down=${simulateAiDown}&day=${day}`, bypassCache),
+  longRange: (locationId: string, simulateAiDown = false, bypassCache = false) =>
     getJson<LongRangeResponse>(
-      `/api/long-range?location=${encodeURIComponent(locationId)}&simulate_ai_down=${simulateAiDown}`
+      `/api/long-range?location=${encodeURIComponent(locationId)}&simulate_ai_down=${simulateAiDown}`,
+      bypassCache
     ),
-  longRangeByCoords: (lat: number, lon: number, simulateAiDown = false) =>
+  longRangeByCoords: (lat: number, lon: number, simulateAiDown = false, bypassCache = false) =>
     getJson<LongRangeResponse>(
-      `/api/long-range?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}&simulate_ai_down=${simulateAiDown}`
+      `/api/long-range?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}&simulate_ai_down=${simulateAiDown}`,
+      bypassCache
     ),
   ero: (day = 1) => getJson<WpcEroResponse>(`/api/ero?day=${day}`),
   wssi: (day = 1) => getJson<WpcWssiResponse>(`/api/wssi?day=${day}`),
   fireWeather: (day = 1) => getJson<SpcFireWeatherResponse>(`/api/fire-weather?day=${day}`),
-  drought: () => getJson<DroughtResponse>('/api/drought'),
-  wildfire: () => getJson<WildfireResponse>('/api/wildfire'),
+  drought: (bypassCache = false) => getJson<DroughtResponse>('/api/drought', bypassCache),
+  wildfire: (bypassCache = false) => getJson<WildfireResponse>('/api/wildfire', bypassCache),
   radarMeta: () => getJson<RadarMetaResponse>('/api/radar/meta'),
   radarScans: (site: string, frames: number) =>
     getJson<RadarScansResponse>(
@@ -142,12 +151,12 @@ export const api = {
         scanKey ? `&scan_key=${encodeURIComponent(scanKey)}` : ''
       }`
     ),
-  about: () => getJson<AboutResponse>('/api/about'),
+  about: (bypassCache = false) => getJson<AboutResponse>('/api/about', bypassCache),
   verification: () => getJson<VerificationScorecard>('/api/verification'),
   stormReports: () => getJson<StormReportsResponse>('/api/storm-reports'),
   rivers: () => getJson<RiversResponse>('/api/rivers'),
-  aqi: (lat: number, lon: number) =>
-    getJson<AirQualityResponse>(`/api/aqi?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`),
+  aqi: (lat: number, lon: number, bypassCache = false) =>
+    getJson<AirQualityResponse>(`/api/aqi?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`, bypassCache),
   submitFeedback: (payload: {
     category: string;
     name?: string;

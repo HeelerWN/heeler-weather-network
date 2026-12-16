@@ -971,7 +971,7 @@ async fn home_handler(
 
     match build_home_forecast(&state, loc, q.simulate_ai_down).await {
         Ok(resp) => {
-            let ttl = if q.simulate_ai_down { 300 } else { 900 };
+            let ttl = if q.simulate_ai_down { 300 } else { 3600 };
             state.cache.set(&cache_key, &resp, ttl);
             (StatusCode::OK, Json(json!(resp)))
         }

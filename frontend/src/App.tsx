@@ -335,7 +335,7 @@ export function App() {
 
       const tasks: Promise<unknown>[] = [
         api
-          .alerts()
+          .alerts(true)
           .then((res) => {
             if (Array.isArray(res.alerts)) setLiveAlerts(res.alerts);
           })
@@ -347,7 +347,7 @@ export function App() {
       if (lat != null && lon != null) {
         tasks.push(
           api
-            .aqi(lat, lon)
+            .aqi(lat, lon, true)
             .then(setAqiData)
             .catch(() => {})
         );
@@ -355,8 +355,8 @@ export function App() {
 
       if (activeTab === 'home') {
         const req = customCoords
-          ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover)
-          : api.home(selectedLoc, simulateFailover);
+          ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover, true)
+          : api.home(selectedLoc, simulateFailover, true);
         tasks.push(
           req
             .then((d) => {
@@ -369,21 +369,21 @@ export function App() {
       } else if (activeTab === 'precip') {
         tasks.push(
           api
-            .precip(precipTimeframe, precipType, simulateFailover)
+            .precip(precipTimeframe, precipType, simulateFailover, true)
             .then(setPrecipData)
             .catch(() => {})
         );
       } else if (activeTab === 'severe') {
         tasks.push(
           api
-            .severe(simulateFailover, severeDay)
+            .severe(simulateFailover, severeDay, true)
             .then(setSevereData)
             .catch(() => {})
         );
       } else if (activeTab === 'longrange') {
         const req = customCoords
-          ? api.longRangeByCoords(customCoords.lat, customCoords.lon, simulateFailover)
-          : api.longRange(selectedLoc, simulateFailover);
+          ? api.longRangeByCoords(customCoords.lat, customCoords.lon, simulateFailover, true)
+          : api.longRange(selectedLoc, simulateFailover, true);
         tasks.push(
           req
             .then((d) => {
@@ -393,11 +393,11 @@ export function App() {
             .catch(() => {})
         );
       } else if (activeTab === 'drought') {
-        tasks.push(api.drought().then(setDroughtData).catch(() => {}));
+        tasks.push(api.drought(true).then(setDroughtData).catch(() => {}));
       } else if (activeTab === 'wildfire') {
-        tasks.push(api.wildfire().then(setWildfireData).catch(() => {}));
+        tasks.push(api.wildfire(true).then(setWildfireData).catch(() => {}));
       } else if (activeTab === 'about') {
-        tasks.push(api.about().then(setAboutData).catch(() => {}));
+        tasks.push(api.about(true).then(setAboutData).catch(() => {}));
       }
 
       await Promise.all(tasks);
@@ -516,8 +516,8 @@ export function App() {
     let cancelled = false;
     const refreshSilent = () => {
       const req = customCoords
-        ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover)
-        : api.home(selectedLoc, simulateFailover);
+        ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover, true)
+        : api.home(selectedLoc, simulateFailover, true);
       req
         .then((d) => {
           if (!cancelled) {
@@ -528,10 +528,11 @@ export function App() {
         })
         .catch(() => {});
     };
-    if (lastHomeFetchRef.current > 0 && Date.now() - lastHomeFetchRef.current >= 900_000) {
+    // Silent 5-minute live observation refresh (zero Open-Meteo/AI quota; matches 5-min sensor mesh)
+    if (lastHomeFetchRef.current > 0 && Date.now() - lastHomeFetchRef.current >= 300_000) {
       refreshSilent();
     }
-    const id = window.setInterval(refreshSilent, 900_000);
+    const id = window.setInterval(refreshSilent, 300_000);
     return () => {
       cancelled = true;
       window.clearInterval(id);
