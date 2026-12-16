@@ -1106,40 +1106,39 @@ pub async fn fetch_uscrn_batesville_obs(
     parsed
 }
 
-/// Strict 6-gate automated meteorological Quality Control for citizen weather stations (CWOP/PWS).
-/// Rejects unshielded sun-baked sensors, indoor/garage sensors, broken hygrometers, stale feeds,
-/// and bare single-thermistor units before any citizen reading is allowed to influence live temps.
-pub fn qc_validate_citizen_obs(
+/// Strict 6-gate automated meteorological Quality Control for citizen weather stations (CWOP/PWS),
+/// returning `Ok(())` when vetted or `Err(reason)` naming the exact QC gate that rejected the station.
+pub fn qc_validate_citizen_obs_reason(
     candidate: &DomainStationObs,
     faa_mesh: &[DomainStationObs],
     model_local_temp_f: Option<f64>,
     now_ts: i64,
-) -> bool {
+) -> std::result::Result<(), &'static str> {
     // Gate 1: Strict Freshness (<= 60 min old, not > 15 min in future)
     let Some(obs_ts) = obs_timestamp_epoch(&candidate.obs) else {
-        return false;
+        return Err("Gate 1: Missing timestamp");
     };
     if now_ts - obs_ts > 3600 || obs_ts - now_ts > 900 {
-        return false;
+        return Err("Gate 1: Stale (>60m)");
     }
 
     // Gate 2: Physical Plausibility & Mandatory Dewpoint Completeness
     let Some(temp_f) = candidate.obs.temp_f else {
-        return false;
+        return Err("Gate 2: Missing temp");
     };
     if !(-30.0..=125.0).contains(&temp_f) {
-        return false;
+        return Err("Gate 2: Out-of-range temp");
     }
     let Some(dewp_f) = candidate.obs.dewpoint_f else {
         // Immediately rejects bare single-thermistor sensors & broken feeds missing humidity/dewpoint
-        return false;
+        return Err("Gate 2: No dewpoint");
     };
     if !(-40.0..=86.0).contains(&dewp_f) || dewp_f > temp_f + 1.5 {
-        return false;
+        return Err("Gate 2: Bad dewpoint");
     }
     if let Some(rh) = candidate.obs.humidity_pct {
         if !(5..=100).contains(&rh) {
-            return false;
+            return Err("Gate 2: Bad RH");
         }
     }
 
@@ -1152,7 +1151,7 @@ pub fn qc_validate_citizen_obs(
         .collect();
     faa_ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     if faa_ranked.is_empty() {
-        return false; // Never accept an unanchored citizen station without FAA ground truth
+        return Err("Gate 3: No FAA anchor");
     }
 
     let mut wt_t = 0.0;
@@ -1171,7 +1170,7 @@ pub fn qc_validate_citizen_obs(
         }
     }
     if wt_t <= 0.0 {
-        return false;
+        return Err("Gate 3: No FAA temp");
     }
     let faa_temp = sum_t / wt_t;
 
@@ -1188,18 +1187,26 @@ pub fn qc_validate_citizen_obs(
 
     let temp_diff = temp_f - faa_temp;
     if is_daytime {
-        if temp_diff > 6.0 || temp_diff < -6.5 {
-            return false;
+        if temp_diff > 6.0 {
+            return Err("Gate 3: Daytime sun-bake");
         }
-    } else if temp_diff > 8.5 || temp_diff < -7.5 {
-        return false;
+        if temp_diff < -6.5 {
+            return Err("Gate 3: Daytime cold outlier");
+        }
+    } else {
+        if temp_diff > 8.5 {
+            return Err("Gate 3: Warm/indoor outlier");
+        }
+        if temp_diff < -7.5 {
+            return Err("Gate 3: Cold outlier");
+        }
     }
 
     // Gate 4: Dewpoint Spatial Buddy Check (catches indoor/uncalibrated hygrometers)
     if wt_d > 0.0 {
         let faa_dewp = sum_d / wt_d;
         if (dewp_f - faa_dewp).abs() > 9.0 {
-            return false;
+            return Err("Gate 4: Dewpoint mismatch");
         }
     }
 
@@ -1209,13 +1216,23 @@ pub fn qc_validate_citizen_obs(
     if let Some(m_temp) = model_local_temp_f {
         let m_diff = temp_f - m_temp;
         if (temp_diff > 5.5 && m_diff > 6.5) || (temp_diff < -5.5 && m_diff < -6.5) {
-            return false;
+            return Err("Gate 5: Model+FAA double-lock");
         }
     }
 
     // Gate 6 (Trust weight cap <= 0.55, combined CWOP vote cap <= 45%, and strict FAA-only wind isolation)
     // is enforced inside synthesize_spatial_obs.
-    true
+    Ok(())
+}
+
+/// Strict 6-gate automated meteorological Quality Control for citizen weather stations (CWOP/PWS).
+pub fn qc_validate_citizen_obs(
+    candidate: &DomainStationObs,
+    faa_mesh: &[DomainStationObs],
+    model_local_temp_f: Option<f64>,
+    now_ts: i64,
+) -> bool {
+    qc_validate_citizen_obs_reason(candidate, faa_mesh, model_local_temp_f, now_ts).is_ok()
 }
 
 /// On-demand fetcher for up to 3 closest non-airport Arkansas CWOP stations within 15 miles of `(lat, lon)`.
@@ -1299,11 +1316,24 @@ pub async fn fetch_nearby_qc_citizen_obs(
         }
     }
 
-    // Apply all 6 automated meteorological QC gates!
-    let mut vetted: Vec<DomainStationObs> = candidates
-        .into_iter()
-        .filter(|cand| qc_validate_citizen_obs(cand, faa_mesh, model_local_temp_f, now_ts))
-        .collect();
+    // Apply all 6 automated meteorological QC gates and log lightweight audit entries for local monitor
+    let mut vetted: Vec<DomainStationObs> = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        let qc_res = qc_validate_citizen_obs_reason(&cand, faa_mesh, model_local_temp_f, now_ts);
+        let audit_key = format!("cwop_qc_audit:v1:{}", cand.station_id);
+        let audit_payload = serde_json::json!({
+            "station_id": cand.station_id,
+            "temp_f": cand.obs.temp_f.map(|t| (t * 10.0).round() / 10.0),
+            "dewpoint_f": cand.obs.dewpoint_f.map(|d| (d * 10.0).round() / 10.0),
+            "passed": qc_res.is_ok(),
+            "reason": qc_res.err().unwrap_or("Passed all 6 gates"),
+            "checked_at": now_ts,
+        });
+        cache.set(&audit_key, &audit_payload, 1800); // 30-min audit window
+        if qc_res.is_ok() {
+            vetted.push(cand);
+        }
+    }
     vetted.sort_by(|a, b| {
         let da = haversine_miles(lat, lon, a.lat, a.lon);
         let db = haversine_miles(lat, lon, b.lat, b.lon);
