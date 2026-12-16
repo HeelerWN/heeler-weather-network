@@ -14,7 +14,9 @@ import {
   HelpCircle,
   History,
   Moon,
+  Radio,
   ShieldAlert,
+  ShieldCheck,
   Sun,
   Sunrise,
   Sunset,
@@ -211,6 +213,7 @@ export function HomePage({
   const [showMoreHistory, setShowMoreHistory] = useState(false);
   const [showAllHours, setShowAllHours] = useState(false);
   const [showPopTip, setShowPopTip] = useState(false);
+  const [showObsTip, setShowObsTip] = useState(false);
   const [nowDate, setNowDate] = useState(() => new Date());
 
   useEffect(() => {
@@ -399,6 +402,34 @@ export function HomePage({
                       )}
                     </p>
                   )}
+                  {current.observation_station && (
+                    <div className="pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowObsTip((v) => !v)}
+                        title="Live ground-truth sensor sources informing current temperature & conditions. Click for quality-control details."
+                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#6d665b] dark:text-[#a6a095] hover:text-[#2c6e91] dark:hover:text-[#82b8d9] transition cursor-pointer text-left"
+                      >
+                        {current.observation_station.includes('(QC)') ? (
+                          <ShieldCheck className="w-3.5 h-3.5 text-[#3c7a57] dark:text-[#78c096] shrink-0" />
+                        ) : (
+                          <Radio className="w-3.5 h-3.5 text-[#2c6e91] dark:text-[#82b8d9] shrink-0" />
+                        )}
+                        <span>
+                          Live:{' '}
+                          <span className="font-mono text-[10.5px] font-semibold text-[#2c2925] dark:text-[#e6e2da]">
+                            {current.observation_station}
+                          </span>
+                        </span>
+                      </button>
+                      {showObsTip && (
+                        <div className="mt-1.5 max-w-md p-2.5 rounded-xl border border-[#e2dcd0] dark:border-[#393d46] bg-[#faf7f2] dark:bg-[#17191d] text-[11px] leading-relaxed text-[#4f4a42] dark:text-[#c7c2b8] shadow-sm">
+                          <strong className="text-[#1f1d1a] dark:text-[#f2efe8]">Multi-Network Ground Truth & 6-Gate QC:</strong>{' '}
+                          Official FAA airport sensors (K-codes) always hold ≥ 55% vote and 100% of wind readings. Beyond 4 mi from an airport, we blend nearby NOAA USCRN research stations, 2.5km terrain guidance, and citizen CWOP stations marked <span className="font-mono">(QC)</span> only after passing strict freshness, dewpoint, daytime sun-bake, nighttime inversion, and cross-model checks.
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -493,8 +524,8 @@ export function HomePage({
                 <p className="text-lg font-semibold text-[#1f1d1a] dark:text-[#f2efe8] mt-0.5">
                   {Math.round(current.wind_mph)} mph {current.wind_dir}
                 </p>
-                <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
-                  Station {current.observation_station}
+                <p className="text-xs text-[#6d665b] dark:text-[#98938a] truncate" title={`Wind strictly from official FAA ASOS/AWOS (${current.observation_station.split(' ')[0]})`}>
+                  FAA · {current.observation_station.split(' ')[0]}
                 </p>
               </div>
 

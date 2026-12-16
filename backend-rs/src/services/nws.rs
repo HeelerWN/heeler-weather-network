@@ -149,12 +149,30 @@ pub struct NwsObs {
     pub observed_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StationKind {
+    #[default]
+    FaaAsos,
+    GovResearch,
+    CitizenCwop,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DomainStationObs {
     pub station_id: String,
     pub lat: f64,
     pub lon: f64,
     pub obs: NwsObs,
+    #[serde(default)]
+    pub kind: StationKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CitizenStationMeta {
+    pub id: String,
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
 }
 
 pub fn haversine_miles(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
@@ -615,10 +633,11 @@ async fn fetch_iem_latest_obs(client: &Client, station: &str) -> Result<NwsObs> 
         .ok_or_else(|| anyhow::anyhow!("IEM current observation missing for {}", station))
 }
 
-async fn fetch_nws_station_obs_raw(
+async fn fetch_nws_station_obs_with_timeout(
     client: &Client,
     user_agent: &str,
     station: &str,
+    timeout_secs: u64,
 ) -> Result<NwsObs> {
     rate_limit::check_or_err("nws")?;
     let url = format!(
@@ -629,7 +648,7 @@ async fn fetch_nws_station_obs_raw(
         .get(&url)
         .header("User-Agent", user_agent)
         .header("Accept", "application/geo+json")
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(timeout_secs))
         .send()
         .await?;
     let val: Value = rate_limit::check_response("nws", raw_resp, 300, 3600)?
@@ -676,6 +695,14 @@ async fn fetch_nws_station_obs_raw(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
     })
+}
+
+async fn fetch_nws_station_obs_raw(
+    client: &Client,
+    user_agent: &str,
+    station: &str,
+) -> Result<NwsObs> {
+    fetch_nws_station_obs_with_timeout(client, user_agent, station, 10).await
 }
 
 pub async fn fetch_latest_obs(
@@ -811,6 +838,7 @@ pub fn parse_iem_network_mesh(val: &Value, now_ts: i64, max_age_secs: i64) -> Ve
                 description,
                 observed_at,
             },
+            kind: StationKind::FaaAsos,
         });
     }
     out
@@ -873,15 +901,427 @@ pub async fn fetch_domain_station_mesh(client: &Client) -> Result<Vec<DomainStat
     Ok(combined)
 }
 
+/// Fetches the statewide Arkansas non-airport station catalog (CWOP / RAWS / MesoWest stations
+/// exposed via official NOAA `api.weather.gov/stations?state=AR&limit=500`) and caches it for 7 days.
+pub async fn fetch_ar_citizen_station_catalog(
+    client: &Client,
+    cache: &CacheStore,
+    user_agent: &str,
+) -> Vec<CitizenStationMeta> {
+    const CACHE_KEY: &str = "ar_citizen_station_catalog:v1";
+    if let Some(cached) = cache.get_fresh::<Vec<CitizenStationMeta>>(CACHE_KEY) {
+        return cached;
+    }
+    if rate_limit::is_cooling_down("nws") {
+        return cache
+            .get_stale::<Vec<CitizenStationMeta>>(CACHE_KEY)
+            .unwrap_or_default();
+    }
+
+    let url = "https://api.weather.gov/stations?state=AR&limit=500";
+    let parsed: Option<Vec<CitizenStationMeta>> = async {
+        let raw = client
+            .get(url)
+            .header("User-Agent", user_agent)
+            .header("Accept", "application/geo+json")
+            .timeout(std::time::Duration::from_secs(12))
+            .send()
+            .await
+            .ok()?;
+        let ok = rate_limit::check_response("nws", raw, 300, 3600)
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        let val: Value = ok.json().await.ok()?;
+        let features = val.get("features")?.as_array()?;
+        let mut out = Vec::with_capacity(features.len());
+        let mut seen = std::collections::HashSet::new();
+        for feat in features {
+            let coords = feat.pointer("/geometry/coordinates").and_then(|v| v.as_array());
+            let Some(coords) = coords else { continue };
+            if coords.len() < 2 {
+                continue;
+            }
+            let (Some(lon), Some(lat)) = (coords[0].as_f64(), coords[1].as_f64()) else {
+                continue;
+            };
+            if !(32.8..=36.65).contains(&lat) || !(-94.8..=-89.5).contains(&lon) {
+                continue;
+            }
+            let Some(id_raw) = feat
+                .pointer("/properties/stationIdentifier")
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            let id = id_raw.trim().to_uppercase();
+            if id.len() < 4
+                || id.len() > 8
+                || !id.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                continue;
+            }
+            // Exclude official 4-char FAA ICAO airfields (already polled every 5 min via IEM mesh)
+            if id.len() == 4 && id.starts_with('K') {
+                continue;
+            }
+            // Exclude daily-only COOP observers & non-realtime prefixes
+            if id.starts_with("COOP") || id.starts_with("APRS") {
+                continue;
+            }
+            let name = feat
+                .pointer("/properties/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&id)
+                .to_string();
+            if seen.insert(id.clone()) {
+                out.push(CitizenStationMeta { id, name, lat, lon });
+            }
+        }
+        Some(out)
+    }
+    .await;
+
+    if let Some(list) = parsed {
+        if !list.is_empty() {
+            cache.set(CACHE_KEY, &list, 604_800); // 7-day static station catalog cache
+            return list;
+        }
+    }
+    cache
+        .get_stale::<Vec<CitizenStationMeta>>(CACHE_KEY)
+        .unwrap_or_default()
+}
+
+/// Parses the tail of an official NOAA NCEI USCRN sub-hourly (5-min) fixed-column file
+/// (e.g., `CRNS0101-05-YYYY-AR_Batesville_8_WNW.txt`) into a research-grade `DomainStationObs`.
+pub fn parse_uscrn_subhourly_tail(
+    text: &str,
+    station_id: &str,
+    now_ts: i64,
+    max_age_secs: i64,
+) -> Option<DomainStationObs> {
+    // Walk lines in reverse to find the freshest valid measurement row
+    for line in text.lines().rev() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 17 {
+            continue;
+        }
+        let utc_date = cols[1];
+        let utc_time = cols[2];
+        if utc_date.len() != 8 || utc_time.len() != 4 {
+            continue;
+        }
+        let iso = format!(
+            "{}-{}-{}T{}:{}:00Z",
+            &utc_date[0..4],
+            &utc_date[4..6],
+            &utc_date[6..8],
+            &utc_time[0..2],
+            &utc_time[2..4]
+        );
+        let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&iso) else {
+            continue;
+        };
+        let obs_ts = dt.timestamp();
+        if now_ts - obs_ts > max_age_secs || obs_ts - now_ts > 900 {
+            continue;
+        }
+        let Ok(lon) = cols[6].parse::<f64>() else { continue };
+        let Ok(lat) = cols[7].parse::<f64>() else { continue };
+        let Ok(temp_c) = cols[8].parse::<f64>() else { continue };
+        if temp_c <= -90.0 || temp_c >= 60.0 {
+            continue; // -9999.0 missing sentinel
+        }
+        let temp_f = temp_c * 9.0 / 5.0 + 32.0;
+
+        let rh_flag = cols[16];
+        let humidity_pct = if rh_flag == "0" {
+            cols[15]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| (1.0..=100.0).contains(v))
+                .map(|v| v.round() as u8)
+        } else {
+            None
+        };
+        let dewpoint_f = humidity_pct.map(|rh| compute_dewpoint_f(temp_f, rh as f64).min(temp_f));
+
+        return Some(DomainStationObs {
+            station_id: station_id.to_string(),
+            lat,
+            lon,
+            obs: NwsObs {
+                temp_f: Some(temp_f),
+                dewpoint_f,
+                humidity_pct,
+                // USCRN wind sensor is at 1.5 m height (not standard 10 m WMO height) -> leave wind to FAA ASOS
+                wind_mph: None,
+                wind_dir: None,
+                description: None,
+                observed_at: Some(iso),
+            },
+            kind: StationKind::GovResearch,
+        });
+    }
+    None
+}
+
+/// Fetches the live triple-redundant aspirated NOAA NCEI USCRN research station
+/// (`AR_Batesville_8_WNW`, Independence County, 35.82°N, -91.78°W) using a <1 KB HTTP Range tail fetch,
+/// cached for 10 minutes. Only invoked when a requested location is within 30 miles of Batesville.
+pub async fn fetch_uscrn_batesville_obs(
+    client: &Client,
+    cache: &CacheStore,
+) -> Option<DomainStationObs> {
+    const CACHE_KEY: &str = "uscrn_obs:AR_Batesville_8_WNW:v1";
+    if let Some(cached) = cache.get_fresh::<Option<DomainStationObs>>(CACHE_KEY) {
+        return cached;
+    }
+
+    let now = Utc::now();
+    let year = now.format("%Y").to_string();
+    let url = format!(
+        "https://www.ncei.noaa.gov/pub/data/uscrn/products/subhourly01/{}/CRNS0101-05-{}-AR_Batesville_8_WNW.txt",
+        year, year
+    );
+
+    let parsed = async {
+        let resp = client
+            .get(&url)
+            .header("Range", "bytes=-900")
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+            .ok()?;
+        if !(resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT) {
+            return None;
+        }
+        let body = resp.text().await.ok()?;
+        parse_uscrn_subhourly_tail(&body, "USCRN-BVX", now.timestamp(), 5400)
+    }
+    .await;
+
+    cache.set(CACHE_KEY, &parsed, 600); // 10-min cache (including negative sentinel on error)
+    parsed
+}
+
+/// Strict 6-gate automated meteorological Quality Control for citizen weather stations (CWOP/PWS).
+/// Rejects unshielded sun-baked sensors, indoor/garage sensors, broken hygrometers, stale feeds,
+/// and bare single-thermistor units before any citizen reading is allowed to influence live temps.
+pub fn qc_validate_citizen_obs(
+    candidate: &DomainStationObs,
+    faa_mesh: &[DomainStationObs],
+    model_local_temp_f: Option<f64>,
+    now_ts: i64,
+) -> bool {
+    // Gate 1: Strict Freshness (<= 60 min old, not > 15 min in future)
+    let Some(obs_ts) = obs_timestamp_epoch(&candidate.obs) else {
+        return false;
+    };
+    if now_ts - obs_ts > 3600 || obs_ts - now_ts > 900 {
+        return false;
+    }
+
+    // Gate 2: Physical Plausibility & Mandatory Dewpoint Completeness
+    let Some(temp_f) = candidate.obs.temp_f else {
+        return false;
+    };
+    if !(-30.0..=125.0).contains(&temp_f) {
+        return false;
+    }
+    let Some(dewp_f) = candidate.obs.dewpoint_f else {
+        // Immediately rejects bare single-thermistor sensors & broken feeds missing humidity/dewpoint
+        return false;
+    };
+    if !(-40.0..=86.0).contains(&dewp_f) || dewp_f > temp_f + 1.5 {
+        return false;
+    }
+    if let Some(rh) = candidate.obs.humidity_pct {
+        if !(5..=100).contains(&rh) {
+            return false;
+        }
+    }
+
+    // Build 3-station 1/d² official FAA ASOS/AWOS spatial buddy consensus at candidate's (lat, lon)
+    let mut faa_ranked: Vec<(f64, &DomainStationObs)> = faa_mesh
+        .iter()
+        .filter(|s| s.kind == StationKind::FaaAsos && s.obs.temp_f.is_some())
+        .map(|s| (haversine_miles(candidate.lat, candidate.lon, s.lat, s.lon), s))
+        .filter(|(d, _)| *d <= 65.0)
+        .collect();
+    faa_ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    if faa_ranked.is_empty() {
+        return false; // Never accept an unanchored citizen station without FAA ground truth
+    }
+
+    let mut wt_t = 0.0;
+    let mut sum_t = 0.0;
+    let mut wt_d = 0.0;
+    let mut sum_d = 0.0;
+    for (dist, st) in faa_ranked.iter().take(3) {
+        let w = 1.0 / dist.max(3.0).powi(2);
+        if let Some(t) = st.obs.temp_f {
+            sum_t += t * w;
+            wt_t += w;
+        }
+        if let Some(d) = st.obs.dewpoint_f {
+            sum_d += d * w;
+            wt_d += w;
+        }
+    }
+    if wt_t <= 0.0 {
+        return false;
+    }
+    let faa_temp = sum_t / wt_t;
+
+    // Gate 3: Time-of-Day FAA Spatial Buddy Check (Central Time)
+    // Daytime (9 AM – 6 PM Central): tighter +6.0°F warm cap catches unshielded sun-baked sensors.
+    // Nighttime (6 PM – 9 AM Central): +8.5°F warm allowance lets real town/hilltop warmth stand out
+    // above cold airport runway hollows while rejecting indoor/garage/heater sensors.
+    let utc_dt = DateTime::<Utc>::from_timestamp(now_ts, 0).unwrap_or_else(Utc::now);
+    let offset_h = solar::us_central_offset_hours(utc_dt.date_naive());
+    let local_hr = FixedOffset::east_opt(offset_h * 3600)
+        .map(|tz| utc_dt.with_timezone(&tz).hour())
+        .unwrap_or(12);
+    let is_daytime = (9..18).contains(&local_hr);
+
+    let temp_diff = temp_f - faa_temp;
+    if is_daytime {
+        if temp_diff > 6.0 || temp_diff < -6.5 {
+            return false;
+        }
+    } else if temp_diff > 8.5 || temp_diff < -7.5 {
+        return false;
+    }
+
+    // Gate 4: Dewpoint Spatial Buddy Check (catches indoor/uncalibrated hygrometers)
+    if wt_d > 0.0 {
+        let faa_dewp = sum_d / wt_d;
+        if (dewp_f - faa_dewp).abs() > 9.0 {
+            return false;
+        }
+    }
+
+    // Gate 5: Cross-Model Double-Lock (2.5km NBM / 3km HRRR agreement guard)
+    // Reject if citizen sensor disagrees with BOTH FAA consensus (> 5.5°F) AND 2.5km model (> 6.5°F)
+    // in the same direction.
+    if let Some(m_temp) = model_local_temp_f {
+        let m_diff = temp_f - m_temp;
+        if (temp_diff > 5.5 && m_diff > 6.5) || (temp_diff < -5.5 && m_diff < -6.5) {
+            return false;
+        }
+    }
+
+    // Gate 6 (Trust weight cap <= 0.55, combined CWOP vote cap <= 45%, and strict FAA-only wind isolation)
+    // is enforced inside synthesize_spatial_obs.
+    true
+}
+
+/// On-demand fetcher for up to 3 closest non-airport Arkansas CWOP stations within 15 miles of `(lat, lon)`.
+/// Each station's observation is cached in SQLite for 10 minutes (negative results cached 15 minutes)
+/// to avoid hammering api.weather.gov, and every reading MUST pass all 6 `qc_validate_citizen_obs` gates.
+pub async fn fetch_nearby_qc_citizen_obs(
+    client: &Client,
+    cache: &CacheStore,
+    user_agent: &str,
+    lat: f64,
+    lon: f64,
+    faa_mesh: &[DomainStationObs],
+    model_local_temp_f: Option<f64>,
+) -> Vec<DomainStationObs> {
+    // Only bother querying citizen stations inside Arkansas + immediate border
+    if !(32.8..=36.65).contains(&lat) || !(-94.8..=-89.5).contains(&lon) {
+        return Vec::new();
+    }
+    let catalog = fetch_ar_citizen_station_catalog(client, cache, user_agent).await;
+    if catalog.is_empty() {
+        return Vec::new();
+    }
+
+    let mut nearby: Vec<(f64, &CitizenStationMeta)> = catalog
+        .iter()
+        .map(|s| (haversine_miles(lat, lon, s.lat, s.lon), s))
+        .filter(|(d, _)| *d <= 15.0)
+        .collect();
+    nearby.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    nearby.truncate(3);
+    if nearby.is_empty() {
+        return Vec::new();
+    }
+
+    let now_ts = Utc::now().timestamp();
+    let mut set = tokio::task::JoinSet::new();
+    let mut candidates: Vec<DomainStationObs> = Vec::with_capacity(3);
+
+    for (_, meta) in nearby {
+        let key = format!("cwop_obs:v1:{}", meta.id);
+        if let Some(cached_opt) = cache.get_fresh::<Option<NwsObs>>(&key) {
+            if let Some(obs) = cached_opt {
+                candidates.push(DomainStationObs {
+                    station_id: meta.id.clone(),
+                    lat: meta.lat,
+                    lon: meta.lon,
+                    obs,
+                    kind: StationKind::CitizenCwop,
+                });
+            }
+            continue;
+        }
+        if rate_limit::is_cooling_down("nws") {
+            continue;
+        }
+        let http = client.clone();
+        let ua = user_agent.to_string();
+        let meta_owned = meta.clone();
+        set.spawn(async move {
+            let res = fetch_nws_station_obs_with_timeout(&http, &ua, &meta_owned.id, 4).await;
+            (meta_owned, key, res.ok())
+        });
+    }
+
+    while let Some(joined) = set.join_next().await {
+        if let Ok((meta, key, obs_opt)) = joined {
+            let valid_raw = obs_opt.filter(|o| o.temp_f.is_some());
+            if let Some(ref obs) = valid_raw {
+                cache.set(&key, &Some(obs.clone()), 600); // 10-min fresh cache
+                candidates.push(DomainStationObs {
+                    station_id: meta.id,
+                    lat: meta.lat,
+                    lon: meta.lon,
+                    obs: obs.clone(),
+                    kind: StationKind::CitizenCwop,
+                });
+            } else {
+                // Negative cache for 15 minutes so dead/offline citizen stations aren't repeatedly queried
+                cache.set(&key, &None::<NwsObs>, 900);
+            }
+        }
+    }
+
+    // Apply all 6 automated meteorological QC gates!
+    let mut vetted: Vec<DomainStationObs> = candidates
+        .into_iter()
+        .filter(|cand| qc_validate_citizen_obs(cand, faa_mesh, model_local_temp_f, now_ts))
+        .collect();
+    vetted.sort_by(|a, b| {
+        let da = haversine_miles(lat, lon, a.lat, a.lon);
+        let db = haversine_miles(lat, lon, b.lat, b.lon);
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    vetted
+}
+
 /// Synthesizes the most accurate live current observation for any `(lat, lon)` in Arkansas or the 50-mile buffer:
-/// - Within 15 miles of a fresh active ASOS/AWOS station: uses that closest station directly (upgraded with live NWS obs if newer).
-/// - Beyond 15 miles (rural areas without a nearby station): computes an Inverse-Distance-Squared (1/d²) blend of up to
-///   the 3 closest fresh surrounding stations, smoothly blended with the local high-resolution gridded model temperature
-///   (up to 45% weight at 50+ miles) to capture elevation and local terrain (e.g., Ozark/Ouachita highlands).
-/// - FAA 3-knot calm-sensor stall recovery: FAA METARs report any wind < 3 knots (< 3.5 mph) as 0.0 mph calm.
-///   When a station reports < 2.5 mph while BOTH surrounding live stations (within 55 mi) AND the local high-res
-///   HRRR/NBM model independently confirm >= 3.0 mph wind, estimates conservative local wind (`min(peer, model) * 0.85`)
-///   so Wind Chill / Feels Like stays realistic instead of falsely jumping to air temperature.
+/// - Within 4 miles of a fresh official FAA ASOS/AWOS station: anchors directly to that airport
+///   (with a single-airport outlier guard if it disagrees > 7.0°F from BOTH FAA peers AND the 2.5km model).
+/// - Between 4 and 15 miles (suburban / small-town gap zones like Beebe, Cabot, Conway): smoothly blends
+///   up to 3 nearest FAA stations + up to 2 NOAA USCRN / QC-passed CWOP stations + 0%→20% 2.5km terrain model
+///   so a single cold airport runway hollow cannot pull an entire town 6–9°F off reality.
+/// - Beyond 15 miles (rural highlands & deltas): full multi-station IDW blend + 20%→45% 2.5km terrain model.
+/// - Gate 6 safety: official FAA + USCRN stations ALWAYS hold >= 55% of the station vote (combined CWOP capped <= 45%),
+///   and wind speed / sky description are derived strictly from official FAA ASOS/AWOS stations (never backyard anemometers)
+///   with FAA 3-knot calm-sensor stall recovery intact.
 pub fn synthesize_spatial_obs(
     lat: f64,
     lon: f64,
@@ -896,12 +1336,14 @@ pub fn synthesize_spatial_obs(
         .filter(|s| s.obs.temp_f.is_some())
         .map(|s| {
             let mut st = s.clone();
-            if let (Some(pid), Some(pobs)) = (primary_station_id, primary_nws_obs) {
-                if st.station_id.eq_ignore_ascii_case(pid) && pobs.temp_f.is_some() {
-                    let p_ts = obs_timestamp_epoch(pobs).unwrap_or(0);
-                    let m_ts = obs_timestamp_epoch(&st.obs).unwrap_or(0);
-                    if p_ts >= m_ts {
-                        st.obs = pobs.clone();
+            if st.kind == StationKind::FaaAsos {
+                if let (Some(pid), Some(pobs)) = (primary_station_id, primary_nws_obs) {
+                    if st.station_id.eq_ignore_ascii_case(pid) && pobs.temp_f.is_some() {
+                        let p_ts = obs_timestamp_epoch(pobs).unwrap_or(0);
+                        let m_ts = obs_timestamp_epoch(&st.obs).unwrap_or(0);
+                        if p_ts >= m_ts {
+                            st.obs = pobs.clone();
+                        }
                     }
                 }
             }
@@ -912,11 +1354,20 @@ pub fn synthesize_spatial_obs(
         .collect();
 
     ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    if ranked.is_empty() {
+        return None;
+    }
 
-    let (d_min, nearest) = ranked.first()?;
+    let faa_ranked: Vec<&(f64, DomainStationObs)> = ranked
+        .iter()
+        .filter(|(_, s)| s.kind == StationKind::FaaAsos)
+        .collect();
+    let nearest_faa = faa_ranked.first().copied();
+    let d_faa = nearest_faa.map(|(d, _)| *d).unwrap_or(f64::INFINITY);
+    let fallback_nearest = &ranked[0].1;
 
-    // Helper: recover realistic local wind when an individual FAA AWOS/ASOS hits its 3-knot calm cutoff
-    // while BOTH surrounding live stations AND the local 2.5km/3km gridded model independently confirm wind.
+    // Helper: recover realistic local wind strictly from official FAA ASOS/AWOS peers when an airport hits its
+    // 3-knot calm cutoff while BOTH surrounding FAA stations AND the local 2.5km/3km model independently confirm wind.
     let recover_calm_stall_wind = |obs: &mut NwsObs, exclude_station: Option<&str>| {
         let cur_w = obs.wind_mph.unwrap_or(0.0);
         if cur_w >= 2.5 {
@@ -928,7 +1379,7 @@ pub fn synthesize_spatial_obs(
         let mut w_sum = 0.0;
         let mut wind_sum = 0.0;
         let mut best_dir: Option<String> = None;
-        for (dist, st) in ranked.iter().filter(|(d, _)| *d <= 55.0) {
+        for (dist, st) in faa_ranked.iter().filter(|(d, _)| *d <= 55.0) {
             if let Some(ex) = exclude_station {
                 if st.station_id.eq_ignore_ascii_case(ex) {
                     continue;
@@ -956,21 +1407,90 @@ pub fn synthesize_spatial_obs(
         }
     };
 
-    // Case 1: Within 15 miles of a live ASOS/AWOS station -> direct ground-truth observation
-    if *d_min <= 15.0 {
-        let mut out_obs = nearest.obs.clone();
-        recover_calm_stall_wind(&mut out_obs, Some(&nearest.station_id));
-        return Some((out_obs, nearest.station_id.clone()));
+    // Case 1: Within 4.0 miles of a fresh official FAA ASOS/AWOS station -> direct airport ground-truth anchor
+    // (guarded against a broken single-airport thermistor outlier differing > 7.0°F from BOTH FAA peers & model).
+    if let Some((_, faa0)) = nearest_faa {
+        if d_faa <= 4.0 {
+            let mut single_airport_outlier = false;
+            if let (Some(t0), Some(m_temp)) = (faa0.obs.temp_f, model_local_temp_f) {
+                let mut pw = 0.0;
+                let mut pt = 0.0;
+                for (pd, pst) in faa_ranked.iter().skip(1).filter(|(d, _)| *d <= 45.0).take(3) {
+                    if let Some(t) = pst.obs.temp_f {
+                        let w = 1.0 / pd.max(5.0).powi(2);
+                        pt += t * w;
+                        pw += w;
+                    }
+                }
+                if pw > 0.0 {
+                    let peer_avg = pt / pw;
+                    let diff_peer = t0 - peer_avg;
+                    let diff_model = t0 - m_temp;
+                    if (diff_peer > 7.0 && diff_model > 7.0) || (diff_peer < -7.0 && diff_model < -7.0)
+                    {
+                        single_airport_outlier = true;
+                    }
+                }
+            }
+            if !single_airport_outlier {
+                let mut out_obs = faa0.obs.clone();
+                recover_calm_stall_wind(&mut out_obs, Some(&faa0.station_id));
+                return Some((out_obs, faa0.station_id.clone()));
+            }
+        }
     }
 
-    // Case 2: Rural / non-station area (> 15 mi from nearest airport) -> IDW (1/d²) across up to 3 surrounding stations
-    // + smooth terrain-aware blend with the local high-res gridded model (HRRR 3km / NBM 2.5km).
-    let max_peer_dist = d_min * 2.2 + 15.0;
-    let peers: Vec<&(f64, DomainStationObs)> = ranked
+    // Case 2: Graduated Spatial Blending (> 4 mi from airport, or single-airport outlier fallback)
+    // Combine up to 3 FAA ASOS/AWOS + up to 2 NOAA USCRN (<= 25 mi) + up to 2 QC-passed CWOP (<= 15 mi).
+    let max_faa_dist = if d_faa.is_finite() {
+        (d_faa * 2.2 + 18.0).max(35.0)
+    } else {
+        75.0
+    };
+    let faa_peers: Vec<&(f64, DomainStationObs)> = faa_ranked
         .iter()
-        .filter(|(d, _)| *d <= max_peer_dist)
+        .copied()
+        .filter(|(d, _)| *d <= max_faa_dist)
         .take(3)
         .collect();
+    let gov_peers: Vec<&(f64, DomainStationObs)> = ranked
+        .iter()
+        .filter(|(d, s)| s.kind == StationKind::GovResearch && *d <= 25.0)
+        .take(2)
+        .collect();
+    let cwop_peers: Vec<&(f64, DomainStationObs)> = ranked
+        .iter()
+        .filter(|(d, s)| s.kind == StationKind::CitizenCwop && *d <= 15.0)
+        .take(2)
+        .collect();
+
+    // Softened IDW weights: trust / (dist² + 9.0) so a single nearby backyard sensor cannot overwhelm FAA peers.
+    let base_weight = |dist: f64, kind: StationKind| -> f64 {
+        let trust = match kind {
+            StationKind::FaaAsos => 1.0,
+            StationKind::GovResearch => 0.90,
+            StationKind::CitizenCwop => 0.55,
+        };
+        trust / (dist * dist + 9.0)
+    };
+
+    let faa_gov_w_sum: f64 = faa_peers
+        .iter()
+        .chain(gov_peers.iter())
+        .map(|(d, s)| base_weight(*d, s.kind))
+        .sum();
+    let cwop_w_sum: f64 = cwop_peers
+        .iter()
+        .map(|(d, s)| base_weight(*d, s.kind))
+        .sum();
+
+    // Gate 6b: Official FAA + GovResearch stations ALWAYS hold at least 55% of the station vote
+    // (total citizen CWOP contribution is hard-capped at <= 45% of station weights).
+    let cwop_scale = if cwop_w_sum > 0.0 && faa_gov_w_sum > 0.0 {
+        ((0.45 / 0.55) * faa_gov_w_sum / cwop_w_sum).min(1.0)
+    } else {
+        1.0
+    };
 
     let mut w_temp = 0.0;
     let mut t_sum = 0.0;
@@ -978,13 +1498,18 @@ pub fn synthesize_spatial_obs(
     let mut d_sum = 0.0;
     let mut w_rh = 0.0;
     let mut rh_sum = 0.0;
-    let mut w_wind = 0.0;
-    let mut wind_sum = 0.0;
     let mut newest_ts: i64 = 0;
     let mut newest_iso: Option<String> = None;
 
-    for (dist, st) in &peers {
-        let w = 1.0 / dist.max(1.0).powi(2);
+    for (dist, st) in faa_peers
+        .iter()
+        .chain(gov_peers.iter())
+        .chain(cwop_peers.iter())
+    {
+        let mut w = base_weight(*dist, st.kind);
+        if st.kind == StationKind::CitizenCwop {
+            w *= cwop_scale;
+        }
         if let Some(t) = st.obs.temp_f {
             t_sum += t * w;
             w_temp += w;
@@ -997,10 +1522,6 @@ pub fn synthesize_spatial_obs(
             rh_sum += (rh as f64) * w;
             w_rh += w;
         }
-        if let Some(wm) = st.obs.wind_mph {
-            wind_sum += wm * w;
-            w_wind += w;
-        }
         if let Some(ts) = obs_timestamp_epoch(&st.obs) {
             if ts >= newest_ts {
                 newest_ts = ts;
@@ -1009,17 +1530,57 @@ pub fn synthesize_spatial_obs(
         }
     }
 
+    // Wind & sky description strictly from official FAA ASOS/AWOS stations (never backyard anemometers!)
+    let mut w_wind = 0.0;
+    let mut wind_sum = 0.0;
+    let mut best_wind_dir: Option<String> = None;
+    let mut best_desc: Option<String> = None;
+    if d_faa <= 15.0 {
+        if let Some((_, faa0)) = nearest_faa {
+            if let Some(wm) = faa0.obs.wind_mph {
+                wind_sum = wm;
+                w_wind = 1.0;
+            }
+            best_wind_dir = faa0.obs.wind_dir.clone();
+            best_desc = faa0.obs.description.clone();
+        }
+    } else {
+        for (dist, st) in &faa_peers {
+            let w = 1.0 / dist.max(1.0).powi(2);
+            if let Some(wm) = st.obs.wind_mph {
+                wind_sum += wm * w;
+                w_wind += w;
+                if best_wind_dir.is_none() && wm >= 2.0 {
+                    best_wind_dir = st.obs.wind_dir.clone();
+                }
+            }
+            if best_desc.is_none() {
+                best_desc = st.obs.description.clone();
+            }
+        }
+    }
+
     if w_temp <= 0.0 {
-        let mut out_obs = nearest.obs.clone();
-        recover_calm_stall_wind(&mut out_obs, Some(&nearest.station_id));
-        return Some((out_obs, nearest.station_id.clone()));
+        let mut out_obs = nearest_faa.map(|(_, s)| s.obs.clone()).unwrap_or_else(|| fallback_nearest.obs.clone());
+        let st_id = nearest_faa
+            .map(|(_, s)| s.station_id.clone())
+            .unwrap_or_else(|| fallback_nearest.station_id.clone());
+        recover_calm_stall_wind(&mut out_obs, Some(&st_id));
+        return Some((out_obs, st_id));
     }
 
     let idw_temp = t_sum / w_temp;
+
+    // Smooth graduated terrain model weight:
+    // 0% at 4 mi -> 20% at 15 mi -> 45% at 50+ mi (always clamped ±8°F around ground-truth station blend)
+    let model_w = if !d_faa.is_finite() {
+        0.35
+    } else if d_faa <= 15.0 {
+        ((d_faa - 4.0) / 11.0).clamp(0.0, 1.0) * 0.20
+    } else {
+        0.20 + ((d_faa - 15.0) / 35.0).clamp(0.0, 1.0) * 0.25
+    };
     let final_temp = if let Some(m_temp) = model_local_temp_f {
-        // Smoothly increase local terrain/elevation model weight from 0% at 15 mi to 45% at 50+ mi
-        let model_w = ((*d_min - 15.0) / 35.0).clamp(0.0, 0.45);
-        // Guard against an anomalous model outlier pulling more than 8°F away from surrounding stations
         let clamped_model = m_temp.clamp(idw_temp - 8.0, idw_temp + 8.0);
         idw_temp * (1.0 - model_w) + clamped_model * model_w
     } else {
@@ -1029,7 +1590,7 @@ pub fn synthesize_spatial_obs(
     let final_rh = if w_rh > 0.0 {
         Some((rh_sum / w_rh).round().clamp(1.0, 100.0) as u8)
     } else {
-        nearest.obs.humidity_pct
+        nearest_faa.and_then(|(_, s)| s.obs.humidity_pct).or(fallback_nearest.obs.humidity_pct)
     };
     let final_dew = if w_dew > 0.0 {
         Some((d_sum / w_dew).min(final_temp))
@@ -1039,17 +1600,48 @@ pub fn synthesize_spatial_obs(
     let final_wind = if w_wind > 0.0 {
         Some(wind_sum / w_wind)
     } else {
-        nearest.obs.wind_mph
+        nearest_faa.and_then(|(_, s)| s.obs.wind_mph)
     };
 
-    let label = if peers.len() >= 2 {
-        peers
+    // Build crisp, transparent source label for the Home hero card
+    let mut parts: Vec<String> = Vec::new();
+    if !faa_peers.is_empty() {
+        let faa_take = if gov_peers.is_empty() && cwop_peers.is_empty() {
+            3
+        } else {
+            2
+        };
+        let faa_str = faa_peers
             .iter()
-            .map(|(_, st)| st.station_id.as_str())
+            .take(faa_take)
+            .map(|(_, s)| s.station_id.as_str())
             .collect::<Vec<_>>()
-            .join("+")
+            .join("+");
+        parts.push(faa_str);
+    }
+    if !gov_peers.is_empty() {
+        let gov_str = gov_peers
+            .iter()
+            .map(|(_, s)| s.station_id.as_str())
+            .collect::<Vec<_>>()
+            .join("/");
+        parts.push(gov_str);
+    }
+    if !cwop_peers.is_empty() {
+        let cwop_str = cwop_peers
+            .iter()
+            .map(|(_, s)| s.station_id.as_str())
+            .collect::<Vec<_>>()
+            .join("/");
+        parts.push(format!("{} (QC)", cwop_str));
+    }
+    if model_local_temp_f.is_some() && model_w >= 0.12 {
+        parts.push("2.5km".to_string());
+    }
+    let label = if parts.is_empty() {
+        fallback_nearest.station_id.clone()
     } else {
-        format!("{}+Model", nearest.station_id)
+        parts.join(" + ")
     };
 
     let mut out_obs = NwsObs {
@@ -1057,11 +1649,18 @@ pub fn synthesize_spatial_obs(
         dewpoint_f: final_dew,
         humidity_pct: final_rh,
         wind_mph: final_wind,
-        wind_dir: nearest.obs.wind_dir.clone(),
-        description: nearest.obs.description.clone(),
-        observed_at: newest_iso.or_else(|| nearest.obs.observed_at.clone()),
+        wind_dir: best_wind_dir.or_else(|| nearest_faa.and_then(|(_, s)| s.obs.wind_dir.clone())),
+        description: best_desc.or_else(|| nearest_faa.and_then(|(_, s)| s.obs.description.clone())),
+        observed_at: newest_iso
+            .or_else(|| nearest_faa.and_then(|(_, s)| s.obs.observed_at.clone()))
+            .or_else(|| fallback_nearest.obs.observed_at.clone()),
     };
-    recover_calm_stall_wind(&mut out_obs, None);
+    let exclude_wind_st = if d_faa <= 15.0 {
+        nearest_faa.map(|(_, s)| s.station_id.as_str())
+    } else {
+        None
+    };
+    recover_calm_stall_wind(&mut out_obs, exclude_wind_st);
     Some((out_obs, label))
 }
 

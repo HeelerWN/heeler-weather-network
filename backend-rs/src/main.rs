@@ -1031,9 +1031,11 @@ fn apply_live_obs_overlay(
 }
 
 /// Resolves the best live current observation for any city or rural point in Arkansas + 50-mile buffer:
-/// - Uses the 5-minute 110+ station statewide mesh + live api.weather.gov verification.
-/// - Within 15 mi of an active ASOS/AWOS station -> direct ground-truth station reading.
-/// - Beyond 15 mi -> 3-station inverse-distance-squared (1/d²) blend + local high-res model terrain adjustment.
+/// - Uses the 5-minute 110+ station statewide FAA ASOS/AWOS mesh + live api.weather.gov verification.
+/// - Within 4 mi of an active FAA ASOS/AWOS station -> direct airport ground-truth reading (with outlier guard).
+/// - Beyond 4 mi -> graduated multi-station blend combining FAA ASOS/AWOS + NOAA NCEI USCRN Batesville
+///   + strictly 6-gate QC-vetted Arkansas CWOP citizen stations (capped <= 45% vote, FAA-only wind)
+///   + 2.5km NBM/HRRR terrain adjustment.
 async fn resolve_live_obs_for_location(
     state: &Arc<AppState>,
     loc: &LocationSpec,
@@ -1051,22 +1053,59 @@ async fn resolve_live_obs_for_location(
 
     if let Some(ref stations) = mesh {
         if !stations.is_empty() {
-            // Find the geographically closest active station in the statewide mesh to verify via api.weather.gov
-            let closest_id = stations
+            // Find the geographically closest active FAA station in the statewide mesh to verify via api.weather.gov
+            let (d_faa, closest_id) = stations
                 .iter()
-                .min_by(|a, b| {
-                    let da = services::nws::haversine_miles(loc.lat, loc.lon, a.lat, a.lon);
-                    let db = services::nws::haversine_miles(loc.lat, loc.lon, b.lat, b.lon);
-                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|s| s.station_id.clone())
-                .unwrap_or_else(|| loc.asos_station.clone());
+                .map(|s| (services::nws::haversine_miles(loc.lat, loc.lon, s.lat, s.lon), s))
+                .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(d, s)| (d, s.station_id.clone()))
+                .unwrap_or((f64::INFINITY, loc.asos_station.clone()));
 
-            let primary_obs = get_cached_obs(state, &closest_id).await;
+            // Beyond 4 mi from an airport, also query QC-vetted nearby Arkansas CWOP citizen stations
+            // (all 6 automated QC gates enforced) & NOAA USCRN Batesville (within 30 mi) in parallel.
+            let need_cwop = d_faa > 4.0;
+            let near_uscrn =
+                services::nws::haversine_miles(loc.lat, loc.lon, 35.82, -91.78) <= 30.0;
+
+            let (primary_obs, cwop_vetted, uscrn_obs) = tokio::join!(
+                get_cached_obs(state, &closest_id),
+                async {
+                    if need_cwop {
+                        services::nws::fetch_nearby_qc_citizen_obs(
+                            &state.http,
+                            &state.cache,
+                            &state.cfg.nws_user_agent,
+                            loc.lat,
+                            loc.lon,
+                            stations,
+                            model_local_temp_f,
+                        )
+                        .await
+                    } else {
+                        Vec::new()
+                    }
+                },
+                async {
+                    if near_uscrn {
+                        services::nws::fetch_uscrn_batesville_obs(&state.http, &state.cache).await
+                    } else {
+                        None
+                    }
+                }
+            );
+
+            let mut combined: Vec<services::nws::DomainStationObs> =
+                Vec::with_capacity(stations.len() + cwop_vetted.len() + 1);
+            combined.extend_from_slice(stations);
+            if let Some(u) = uscrn_obs {
+                combined.push(u);
+            }
+            combined.extend(cwop_vetted);
+
             if let Some(res) = services::nws::synthesize_spatial_obs(
                 loc.lat,
                 loc.lon,
-                stations,
+                &combined,
                 Some(&closest_id),
                 primary_obs.as_ref(),
                 model_local_temp_f,
@@ -2407,7 +2446,7 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             "NOAA NEXRAD Level II Super-Resolution Radar (AWS Open Data — KLZK, KSRX, KNQA, KSHV, KSGF, KPAH, KDGX with live 4/3-Earth beam height HUD)".into(),
             "NOAA National Water Prediction Service (NWPS — Live Arkansas & border river flood stage gauges)".into(),
             "U.S. EPA AirNow / Arkansas DEQ (Primary official ground-monitor US AQI, Open-Meteo CAMS backup) & U.S. EPA Envirofacts Hourly UV Index".into(),
-            "Iowa Environmental Mesonet (IEM) — 5-Minute Live 110+ Station Arkansas & Border ASOS/AWOS Mesh (Rural Spatial Blending & FAA Calm-Sensor QC), Rolling 30-Day AR_ASOS Verification Archive & Backup Storm-Based Warnings Mirror".into(),
+            "Iowa Environmental Mesonet (IEM) & Multi-Network Arkansas Ground Truth — 5-Minute Live 110+ Station ASOS/AWOS Mesh, NOAA NCEI USCRN Batesville Research Station & NWS-Relayed Arkansas CWOP Citizen Stations (strict 6-gate automated spatial/dewpoint/model QC, graduated 4–15 mi terrain blending & FAA-only wind protection), Rolling 30-Day AR_ASOS Verification Archive & Backup Storm-Based Warnings Mirror".into(),
             "U.S. Drought Monitor (NDMC / drought.gov) & Arkansas Department of Agriculture — Forestry Division (Wildfire Danger & County Burn Bans)".into(),
             "OpenStreetMap (ODbL 1.0) Basemaps, U.S. Census TIGER/Line Boundaries & 100% FOSS RFC 8291/8292 Web Push Alerts (zero ad/tracking SDKs)".into(),
             "Local FOSS Meteorologist LLM (Ollama MIT on Fedora 45: custom QLoRA fine-tuned heeler-met:14b-v2 trained on Arkansas NWS Short & Long-Term AFDs, SPC MDs & NOAA CPC/WPC Extended Prognostic Discussions + 37-chunk Arkansas Operational Meteorology RAG, with gemma4:26b, qwen3.6:35b & qwen3.5:4b automatic failover) — 100% Autonomous 24/7 Scheduler".into(),
@@ -3023,23 +3062,23 @@ mod tests {
         assert_eq!(mesh.len(), 3);
         assert!(mesh.iter().all(|s| s.station_id != "K42A"));
 
-        // 1. Beebe (12.5 mi from KSRC, <= 15 mi): direct KSRC temp (34.0°F), and since peers are calm (<3 mph),
-        // wind stays 0.0 mph (never fabricates wind on a truly calm night)
-        let (beebe_obs, beebe_lbl) = services::nws::synthesize_spatial_obs(
-            35.086,
-            -91.904,
+        // 1. Searcy airport corridor (0.7 mi from KSRC, <= 4 mi): direct KSRC anchor (34.0°F),
+        // and since peers are calm (<3 mph), wind stays 0.0 mph (never fabricates wind on a calm night)
+        let (searcy_obs, searcy_lbl) = services::nws::synthesize_spatial_obs(
+            35.220,
+            -91.740,
             &mesh,
             None,
             None,
             Some(36.0),
             Some(6.0),
         )
-        .expect("beebe obs");
-        assert_eq!(beebe_lbl, "KSRC");
-        assert_eq!(beebe_obs.temp_f, Some(34.0));
-        assert_eq!(beebe_obs.wind_mph, Some(0.0));
+        .expect("searcy direct airport obs");
+        assert_eq!(searcy_lbl, "KSRC");
+        assert_eq!(searcy_obs.temp_f, Some(34.0));
+        assert_eq!(searcy_obs.wind_mph, Some(0.0));
 
-        // 1b. FAA 3-knot calm-sensor stall recovery: KSRC stalled at 0.0 mph while BOTH surrounding stations
+        // 1b. FAA 3-knot calm-sensor stall recovery: KSRC stalled at 0.0 mph while BOTH surrounding FAA stations
         // (KLRF 4.6 mph, K4M3 10.4 mph) AND local HRRR/NBM model (6.0 mph) confirm wind -> recovers ~5.1 mph (~28.7°F chill)
         let windy_peers_mesh = json!({
             "data": [
@@ -3078,6 +3117,235 @@ mod tests {
         assert!(hs_lbl.contains("KCCA") && hs_lbl.contains("KSRC") && hs_lbl.contains("KBVX"));
         let t = hs_obs.temp_f.unwrap();
         assert!(t > 30.0 && t < 33.0, "expected blended rural temp ~31.3F, got {}", t);
+    }
+
+    #[test]
+    fn cwop_six_gate_qc_rejects_sunbaked_stale_and_indoor_sensors() {
+        use services::nws::{
+            parse_uscrn_subhourly_tail, qc_validate_citizen_obs, DomainStationObs, NwsObs,
+            StationKind,
+        };
+
+        // Daytime check: 2026-07-15 20:00:00Z = 3:00 PM CDT (peak afternoon sun!)
+        let day_ts = chrono::DateTime::parse_from_rfc3339("2026-07-15T20:00:00Z")
+            .unwrap()
+            .timestamp();
+        let faa_day = vec![
+            DomainStationObs {
+                station_id: "KSRC".into(),
+                lat: 35.210,
+                lon: -91.740,
+                obs: NwsObs {
+                    temp_f: Some(88.0),
+                    dewpoint_f: Some(72.0),
+                    humidity_pct: Some(59),
+                    wind_mph: Some(7.0),
+                    wind_dir: Some("SW".into()),
+                    description: Some("Partly Cloudy".into()),
+                    observed_at: Some("2026-07-15T19:53:00Z".into()),
+                },
+                kind: StationKind::FaaAsos,
+            },
+            DomainStationObs {
+                station_id: "KLRF".into(),
+                lat: 34.917,
+                lon: -92.147,
+                obs: NwsObs {
+                    temp_f: Some(89.0),
+                    dewpoint_f: Some(71.0),
+                    humidity_pct: Some(56),
+                    wind_mph: Some(8.0),
+                    wind_dir: Some("SW".into()),
+                    description: Some("Partly Cloudy".into()),
+                    observed_at: Some("2026-07-15T19:55:00Z".into()),
+                },
+                kind: StationKind::FaaAsos,
+            },
+        ];
+
+        let mk_cwop = |id: &str, temp: f64, dewp: Option<f64>, ts: &str| DomainStationObs {
+            station_id: id.into(),
+            lat: 35.075,
+            lon: -91.890,
+            obs: NwsObs {
+                temp_f: Some(temp),
+                dewpoint_f: dewp,
+                humidity_pct: Some(58),
+                wind_mph: Some(0.0),
+                wind_dir: None,
+                description: None,
+                observed_at: Some(ts.into()),
+            },
+            kind: StationKind::CitizenCwop,
+        };
+
+        // Healthy Beebe CWOP passes all 6 gates
+        let healthy = mk_cwop("G2926", 89.5, Some(72.5), "2026-07-15T19:45:00Z");
+        assert!(qc_validate_citizen_obs(&healthy, &faa_day, Some(89.0), day_ts));
+
+        // Gate 1: Stale (> 60 min old) rejected
+        let stale = mk_cwop("LNKA4", 89.0, Some(72.0), "2026-07-15T18:30:00Z");
+        assert!(!qc_validate_citizen_obs(&stale, &faa_day, Some(89.0), day_ts));
+
+        // Gate 2: Missing dewpoint (bare single thermistor like UP366) rejected
+        let no_dewp = mk_cwop("UP366", 89.0, None, "2026-07-15T19:50:00Z");
+        assert!(!qc_validate_citizen_obs(&no_dewp, &faa_day, Some(89.0), day_ts));
+
+        // Gate 3 (Daytime): Unshielded sun-baked sensor (+7.5°F over FAA consensus > +6.0°F cap) rejected
+        let sunbaked = mk_cwop("BADSUN", 96.0, Some(72.0), "2026-07-15T19:50:00Z");
+        assert!(!qc_validate_citizen_obs(&sunbaked, &faa_day, Some(89.0), day_ts));
+
+        // Gate 4: Broken/indoor hygrometer (dewpoint off by 15°F) rejected
+        let bad_hygro = mk_cwop("BADRH", 89.0, Some(55.0), "2026-07-15T19:50:00Z");
+        assert!(!qc_validate_citizen_obs(&bad_hygro, &faa_day, Some(89.0), day_ts));
+
+        // Gate 3 (Nighttime): Real evening town warmth (+6°F over cold runway) passes if model agrees,
+        // while an indoor/garage sensor (+14°F) is strictly rejected!
+        let night_ts = chrono::DateTime::parse_from_rfc3339("2026-12-16T02:00:00Z")
+            .unwrap()
+            .timestamp(); // 8:00 PM CST
+        let faa_night = vec![
+            DomainStationObs {
+                station_id: "KSRC".into(),
+                lat: 35.210,
+                lon: -91.740,
+                obs: NwsObs {
+                    temp_f: Some(29.0),
+                    dewpoint_f: Some(27.0),
+                    humidity_pct: Some(92),
+                    wind_mph: Some(0.0),
+                    wind_dir: None,
+                    description: Some("Clear".into()),
+                    observed_at: Some("2026-12-16T01:53:00Z".into()),
+                },
+                kind: StationKind::FaaAsos,
+            },
+            DomainStationObs {
+                station_id: "KLRF".into(),
+                lat: 34.917,
+                lon: -92.147,
+                obs: NwsObs {
+                    temp_f: Some(35.0),
+                    dewpoint_f: Some(29.0),
+                    humidity_pct: Some(78),
+                    wind_mph: Some(4.0),
+                    wind_dir: Some("N".into()),
+                    description: Some("Clear".into()),
+                    observed_at: Some("2026-12-16T01:55:00Z".into()),
+                },
+                kind: StationKind::FaaAsos,
+            },
+        ];
+        let good_night = mk_cwop("G2926", 34.0, Some(28.5), "2026-12-16T01:48:00Z");
+        assert!(qc_validate_citizen_obs(&good_night, &faa_night, Some(33.9), night_ts));
+
+        let garage_sensor = mk_cwop("GARAGE", 46.0, Some(30.0), "2026-12-16T01:48:00Z");
+        assert!(!qc_validate_citizen_obs(&garage_sensor, &faa_night, Some(33.9), night_ts));
+
+        // Gate 5: Cross-model double-lock rejects sensor disagreeing with BOTH FAA (>5.5F) AND model (>6.5F)
+        let double_lock_bad = mk_cwop("WARM8", 39.5, Some(28.0), "2026-12-16T01:48:00Z");
+        assert!(!qc_validate_citizen_obs(&double_lock_bad, &faa_night, Some(32.0), night_ts));
+
+        // USCRN Batesville 5-min tail parser check
+        let uscrn_sample = "23904 20261216 0100 20261215 1900  2.622  -91.78   35.82    -3.4     0.0      0 0    -3.9 C 0    81 0 -99.000 -9999.0   963 0   1.18 0\n";
+        let uscrn = parse_uscrn_subhourly_tail(uscrn_sample, "USCRN-BVX", night_ts, 5400)
+            .expect("parsed USCRN");
+        assert_eq!(uscrn.kind, StationKind::GovResearch);
+        assert!((uscrn.obs.temp_f.unwrap() - 25.88).abs() < 0.1);
+        assert_eq!(uscrn.obs.humidity_pct, Some(81));
+        assert!(uscrn.obs.wind_mph.is_none()); // 1.5m wind never overrides 10m FAA wind
+    }
+
+    #[test]
+    fn graduated_blend_uses_healthy_cwop_without_letting_it_hijack_wind() {
+        use services::nws::{synthesize_spatial_obs, DomainStationObs, NwsObs, StationKind};
+
+        // Beebe real-world evening inversion: KSRC airport hollow drops to 29°F (0 mph),
+        // while KLRF (35°F, 7 mph) + QC-passed CWOP G2926 (33°F, 0 mph backyard) + G5900 (34°F) + 2.5km model (33.9°F)
+        // prove Beebe is ~33°F — NOT 29°F! And CWOP 0.0 mph wind must NEVER drag down FAA wind!
+        let mesh = vec![
+            DomainStationObs {
+                station_id: "KSRC".into(),
+                lat: 35.210,
+                lon: -91.740,
+                obs: NwsObs {
+                    temp_f: Some(29.0),
+                    dewpoint_f: Some(27.0),
+                    humidity_pct: Some(92),
+                    wind_mph: Some(8.0),
+                    wind_dir: Some("N".into()),
+                    description: Some("Clear".into()),
+                    observed_at: Some("2026-12-16T01:53:00Z".into()),
+                },
+                kind: StationKind::FaaAsos,
+            },
+            DomainStationObs {
+                station_id: "KLRF".into(),
+                lat: 34.917,
+                lon: -92.147,
+                obs: NwsObs {
+                    temp_f: Some(35.0),
+                    dewpoint_f: Some(29.0),
+                    humidity_pct: Some(78),
+                    wind_mph: Some(8.0),
+                    wind_dir: Some("N".into()),
+                    description: Some("Clear".into()),
+                    observed_at: Some("2026-12-16T01:55:00Z".into()),
+                },
+                kind: StationKind::FaaAsos,
+            },
+            DomainStationObs {
+                station_id: "G2926".into(),
+                lat: 35.075,
+                lon: -91.890,
+                obs: NwsObs {
+                    temp_f: Some(33.0),
+                    dewpoint_f: Some(28.4),
+                    humidity_pct: Some(83),
+                    wind_mph: Some(0.0), // Tree-blocked backyard anemometer
+                    wind_dir: None,
+                    description: None,
+                    observed_at: Some("2026-12-16T01:48:00Z".into()),
+                },
+                kind: StationKind::CitizenCwop,
+            },
+            DomainStationObs {
+                station_id: "G5900".into(),
+                lat: 34.970,
+                lon: -92.020,
+                obs: NwsObs {
+                    temp_f: Some(34.0),
+                    dewpoint_f: Some(31.6),
+                    humidity_pct: Some(91),
+                    wind_mph: Some(0.0),
+                    wind_dir: None,
+                    description: None,
+                    observed_at: Some("2026-12-16T01:45:00Z".into()),
+                },
+                kind: StationKind::CitizenCwop,
+            },
+        ];
+
+        let (obs, lbl) = synthesize_spatial_obs(
+            35.086,
+            -91.904,
+            &mesh,
+            None,
+            None,
+            Some(33.9),
+            Some(7.0),
+        )
+        .expect("beebe graduated blend");
+
+        let t = obs.temp_f.unwrap();
+        assert!(
+            (31.8..=33.8).contains(&t),
+            "expected graduated Beebe blend ~32.5-33.2F (escaping 29F KSRC hollow), got {}",
+            t
+        );
+        // Gate 6: FAA wind (8.0 mph) is completely unaffected by 0.0 mph CWOP sensors!
+        assert_eq!(obs.wind_mph, Some(8.0));
+        assert!(lbl.contains("KSRC") && lbl.contains("G2926") && lbl.contains("(QC)"));
     }
 
     #[test]
