@@ -23,9 +23,11 @@ interface Props {
   activeState?: string;
   activeCounty?: string;
   activeHubId?: string;
+  hasSavedLocation?: boolean;
   isPhone: boolean;
   onSelectHub: (hubId: string) => void;
   onSelectCoords: (lat: number, lon: number, label?: string, county?: string) => void;
+  onClearSavedLocation?: () => void;
 }
 
 export function LocationSearch({
@@ -36,9 +38,11 @@ export function LocationSearch({
   activeState,
   activeCounty,
   activeHubId,
+  hasSavedLocation,
   isPhone,
   onSelectHub,
   onSelectCoords,
+  onClearSavedLocation,
 }: Props) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -316,6 +320,23 @@ export function LocationSearch({
             </div>
             {geoMsg && (
               <p className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-300 px-1">{geoMsg}</p>
+            )}
+            {hasSavedLocation && onClearSavedLocation && (
+              <div className="mt-2 flex items-center justify-between gap-2 px-1.5 py-1 rounded-lg bg-[#f3efe6] dark:bg-[#141517] border border-[#e2dcd0] dark:border-[#2b2e35] text-[10.5px]">
+                <span className="text-[#5e584e] dark:text-[#b4afa5] truncate">
+                  Saved on this device: <strong className="text-[#1f1d1a] dark:text-[#f2efe8]">{activeName || activeLabel}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearSavedLocation();
+                    setOpen(false);
+                  }}
+                  className="text-[#2c6e91] dark:text-[#82b8d9] font-semibold hover:underline shrink-0 cursor-pointer"
+                >
+                  Auto-detect
+                </button>
+              </div>
             )}
           </div>
 

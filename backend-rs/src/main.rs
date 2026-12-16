@@ -527,6 +527,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut app = Router::new()
         .route("/api/health", get(health_handler))
+        .route("/api/geo-hint", get(geo_hint_handler))
         .route("/api/locations", get(locations_handler))
         .route("/api/alerts", get(alerts_handler))
         .route("/api/storm-reports", get(storm_reports_handler))
@@ -941,6 +942,15 @@ async fn locations_handler() -> impl IntoResponse {
             },
             "locations": domain_locations()
         })),
+    )
+}
+
+async fn geo_hint_handler() -> impl IntoResponse {
+    // Production Cloudflare Edge Worker handles /api/geo-hint via request.cf;
+    // local dev/direct loopback cleanly returns in_domain=false.
+    (
+        [(header::CACHE_CONTROL, "no-cache, no-store, must-revalidate")],
+        Json(json!({ "in_domain": false })),
     )
 }
 

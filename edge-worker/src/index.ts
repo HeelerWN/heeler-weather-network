@@ -74,6 +74,44 @@ export default {
     }
 
     const url = new URL(request.url);
+
+    // Privacy-safe rough location hint directly from Cloudflare Edge `request.cf`
+    // (zero IP logging, zero cookies, zero third-party GeoIP, never cached across visitors)
+    if (url.pathname === "/api/geo-hint") {
+      const cf = (request as unknown as { cf?: Record<string, unknown> }).cf || {};
+      const lat = Number(cf.latitude);
+      const lon = Number(cf.longitude);
+      const inDomain =
+        Number.isFinite(lat) &&
+        Number.isFinite(lon) &&
+        lat >= 32.29 &&
+        lat <= 37.21 &&
+        lon >= -95.52 &&
+        lon <= -88.79;
+      return new Response(
+        JSON.stringify(
+          inDomain
+            ? {
+                in_domain: true,
+                lat: Math.round(lat * 10000) / 10000,
+                lon: Math.round(lon * 10000) / 10000,
+                city: typeof cf.city === "string" ? cf.city : null,
+                state: typeof cf.regionCode === "string" ? cf.regionCode : null,
+                postal_code: typeof cf.postalCode === "string" ? cf.postalCode : null,
+              }
+            : { in_domain: false }
+        ),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            ...CORS_HEADERS,
+          },
+        }
+      );
+    }
+
     const cache = (caches as unknown as { default: Cache }).default;
     const ttl = request.method === "GET" ? edgeCacheTtl(url.pathname) : 0;
     const isStatic = isStaticEdgePath(url.pathname);

@@ -116,7 +116,29 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
   }
 }
 
+export interface GeoHintResponse {
+  in_domain: boolean;
+  lat?: number;
+  lon?: number;
+  city?: string | null;
+  state?: string | null;
+  postal_code?: string | null;
+}
+
 export const api = {
+  geoHint: async (): Promise<GeoHintResponse> => {
+    try {
+      const res = await fetchWithTimeout(
+        resolveApiUrl('/api/geo-hint'),
+        { cache: 'no-store' },
+        1500
+      );
+      if (!res.ok) return { in_domain: false };
+      return (await res.json()) as GeoHintResponse;
+    } catch {
+      return { in_domain: false };
+    }
+  },
   locations: () => getJson<{ default_id: string; locations: LocationSpec[] }>('/api/locations'),
   alerts: (bypassCache = false) => getJson<AlertsPolygonResponse>('/api/alerts', bypassCache),
   domainGeoJson: () => getJson<DomainGeoJson>('/api/domain-geojson?v=2'),

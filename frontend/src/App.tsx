@@ -21,6 +21,7 @@ import {
   Tablet,
 } from 'lucide-react';
 import { api, resolveApiUrl } from './api';
+import { ARKANSAS_PLACES } from './data/arkansasPlaces';
 import { AlertBar } from './components/AlertBar';
 import { DesktopUpdateBanner, DesktopUpdateInfo } from './components/DesktopUpdateBanner';
 import { LocationSearch } from './components/LocationSearch';
@@ -89,6 +90,111 @@ import type {
 
 type TabId = 'home' | 'precip' | 'severe' | 'longrange' | 'drought' | 'wildfire' | 'about' | 'learn' | 'feedback';
 
+type SavedLocation =
+  | { kind: 'hub'; hubId: string }
+  | { kind: 'coords'; lat: number; lon: number; label?: string; county?: string };
+
+const SAVED_LOC_KEY = 'heeler_saved_location_v1';
+
+function readSavedLocation(): SavedLocation | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(SAVED_LOC_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw);
+    if (p?.kind === 'hub' && typeof p.hubId === 'string' && p.hubId.trim()) {
+      return { kind: 'hub', hubId: p.hubId.trim() };
+    }
+    if (
+      p?.kind === 'coords' &&
+      Number.isFinite(Number(p.lat)) &&
+      Number.isFinite(Number(p.lon)) &&
+      Number(p.lat) >= 32.29 &&
+      Number(p.lat) <= 37.21 &&
+      Number(p.lon) >= -95.52 &&
+      Number(p.lon) <= -88.79
+    ) {
+      return {
+        kind: 'coords',
+        lat: Number(p.lat),
+        lon: Number(p.lon),
+        label: typeof p.label === 'string' && p.label.trim() ? p.label.trim() : undefined,
+        county: typeof p.county === 'string' && p.county.trim() ? p.county.trim() : undefined,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writeSavedLocation(loc: SavedLocation | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (loc === null) {
+      localStorage.removeItem(SAVED_LOC_KEY);
+    } else {
+      localStorage.setItem(SAVED_LOC_KEY, JSON.stringify(loc));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function hasExplicitUrlLocation(): boolean {
+  if (typeof window === 'undefined') return false;
+  const sp = new URLSearchParams(window.location.search);
+  if (sp.get('loc')) return true;
+  const lat = Number(sp.get('lat'));
+  const lon = Number(sp.get('lon'));
+  return (
+    sp.has('lat') &&
+    sp.has('lon') &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    lat >= 32.29 &&
+    lat <= 37.21 &&
+    lon >= -95.52 &&
+    lon <= -88.79
+  );
+}
+
+// Match Cloudflare Edge rough IP coordinates to the closest Arkansas hub or town in our offline directory
+function matchGeoHintToPlace(lat: number, lon: number, city?: string | null) {
+  const cosLat = Math.cos((lat * Math.PI) / 180);
+  // 1. Check exact city name match within ~35 miles (prefer primary hubs / incorporated cities)
+  if (city && city.trim()) {
+    const cityLc = city.trim().toLowerCase();
+    let bestNamed: (typeof ARKANSAS_PLACES)[number] | null = null;
+    let bestNamedD2 = Infinity;
+    for (const p of ARKANSAS_PLACES) {
+      if (p.name.toLowerCase() === cityLc) {
+        const d2 = (p.lat - lat) ** 2 + ((p.lon - lon) * cosLat) ** 2;
+        if (d2 < 0.25 && d2 < bestNamedD2) {
+          bestNamed = p;
+          bestNamedD2 = d2;
+        }
+      }
+    }
+    if (bestNamed) return bestNamed;
+  }
+  // 2. Otherwise pick nearest incorporated city/town/hub (tier <= 2) within ~25 miles
+  let nearest: (typeof ARKANSAS_PLACES)[number] | null = null;
+  let bestD2 = Infinity;
+  for (const p of ARKANSAS_PLACES) {
+    if (p.tier > 2) continue;
+    const d2 = (p.lat - lat) ** 2 + ((p.lon - lon) * cosLat) ** 2;
+    if (d2 < bestD2) {
+      bestD2 = d2;
+      nearest = p;
+    }
+  }
+  return bestD2 <= 0.14 ? nearest : null;
+}
+
+const DEFAULT_SAVED = readSavedLocation();
+const INIT_HAS_URL_LOC = hasExplicitUrlLocation();
+
 export function App() {
   // 3-way color theme (Dark / Medium / Light) — defaults to Dark, persisted in localStorage
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -132,10 +238,17 @@ export function App() {
     return 'home';
   });
   const [locations, setLocations] = useState<LocationSpec[]>([]);
+  const [hasSavedLocation, setHasSavedLocation] = useState<boolean>(() => Boolean(DEFAULT_SAVED));
+  const [geoInitPending, setGeoInitPending] = useState<boolean>(
+    () => !INIT_HAS_URL_LOC && !DEFAULT_SAVED
+  );
   const [selectedLoc, setSelectedLoc] = useState<string>(() => {
     if (typeof window !== 'undefined') {
       const l = new URLSearchParams(window.location.search).get('loc');
       if (l) return l;
+    }
+    if (!INIT_HAS_URL_LOC && DEFAULT_SAVED?.kind === 'hub') {
+      return DEFAULT_SAVED.hubId;
     }
     return 'beebe-ar';
   });
@@ -149,11 +262,29 @@ export function App() {
       const sp = new URLSearchParams(window.location.search);
       const lat = Number(sp.get('lat'));
       const lon = Number(sp.get('lon'));
-      if (Number.isFinite(lat) && Number.isFinite(lon) && lat >= 32.29 && lat <= 37.21 && lon >= -95.52 && lon <= -88.79) {
+      if (
+        sp.has('lat') &&
+        sp.has('lon') &&
+        Number.isFinite(lat) &&
+        Number.isFinite(lon) &&
+        lat >= 32.29 &&
+        lat <= 37.21 &&
+        lon >= -95.52 &&
+        lon <= -88.79
+      ) {
         const label = sp.get('label') || undefined;
         const county = sp.get('county') || undefined;
         return { lat, lon, label, county };
       }
+      if (sp.get('loc')) return null;
+    }
+    if (DEFAULT_SAVED?.kind === 'coords') {
+      return {
+        lat: DEFAULT_SAVED.lat,
+        lon: DEFAULT_SAVED.lon,
+        label: DEFAULT_SAVED.label,
+        county: DEFAULT_SAVED.county,
+      };
     }
     return null;
   });
@@ -493,7 +624,46 @@ export function App() {
     api.domainGeoJson().then(setDomainGeo).catch(console.error);
   }, []);
 
+  // First-time visitor rough location auto-detect via privacy-safe Cloudflare Edge /api/geo-hint
+  // (ONLY runs when the visitor has neither a shared URL location nor a saved hometown/map pin).
   useEffect(() => {
+    if (!geoInitPending) return;
+    let cancelled = false;
+    api
+      .geoHint()
+      .then((hint) => {
+        if (cancelled) return;
+        if (hint.in_domain && hint.lat != null && hint.lon != null) {
+          const matched = matchGeoHintToPlace(hint.lat, hint.lon, hint.city);
+          if (matched?.hubId) {
+            setCustomCoords(null);
+            setSelectedLoc(matched.hubId);
+          } else if (matched) {
+            setCustomCoords({
+              lat: matched.lat,
+              lon: matched.lon,
+              label: matched.name,
+              county: matched.county,
+            });
+          } else {
+            setCustomCoords({
+              lat: hint.lat,
+              lon: hint.lon,
+              label: hint.city || undefined,
+            });
+          }
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setGeoInitPending(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [geoInitPending]);
+
+  useEffect(() => {
+    if (geoInitPending) return;
     let cancelled = false;
     setHomeLoading(true);
     setHomeError(null);
@@ -506,6 +676,16 @@ export function App() {
           setHomeData(d);
           setLiveAlerts(d.alerts);
           lastHomeFetchRef.current = Date.now();
+          // If user saved a clicked map point (no initial label), enrich its saved label/county once resolved
+          if (customCoords && !customCoords.label && hasSavedLocation) {
+            writeSavedLocation({
+              kind: 'coords',
+              lat: customCoords.lat,
+              lon: customCoords.lon,
+              label: d.location.name,
+              county: d.location.county,
+            });
+          }
         }
       })
       .catch((e) => {
@@ -517,7 +697,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [selectedLoc, customCoords, simulateFailover]);
+  }, [geoInitPending, selectedLoc, customCoords, simulateFailover]);
 
   // Silent 15-minute Home auto-refresh (+ immediate catch-up if tab was hidden >= 15m)
   useEffect(() => {
@@ -570,7 +750,11 @@ export function App() {
   }, [tabVisible]);
 
   const handleSelectMapPoint = (lat: number, lon: number) => {
-    setCustomCoords({ lat, lon });
+    const next = { lat, lon };
+    setGeoInitPending(false);
+    setCustomCoords(next);
+    writeSavedLocation({ kind: 'coords', lat, lon });
+    setHasSavedLocation(true);
     if (activeTab !== 'home') {
       setActiveTab('home');
     }
@@ -939,14 +1123,28 @@ export function App() {
               activeState={homeData?.location.state ?? currentLocObj?.state}
               activeCounty={homeData?.location.county ?? currentLocObj?.county}
               activeHubId={!customCoords ? selectedLoc : undefined}
+              hasSavedLocation={hasSavedLocation}
               isPhone={isPhone}
               onSelectHub={(hubId) => {
+                setGeoInitPending(false);
                 setCustomCoords(null);
                 setSelectedLoc(hubId);
+                writeSavedLocation({ kind: 'hub', hubId });
+                setHasSavedLocation(true);
               }}
               onSelectCoords={(lat, lon, label, county) => {
+                setGeoInitPending(false);
                 setCustomCoords({ lat, lon, label, county });
+                writeSavedLocation({ kind: 'coords', lat, lon, label, county });
+                setHasSavedLocation(true);
                 if (activeTab !== 'home') setActiveTab('home');
+              }}
+              onClearSavedLocation={() => {
+                writeSavedLocation(null);
+                setHasSavedLocation(false);
+                setCustomCoords(null);
+                setSelectedLoc('beebe-ar');
+                setGeoInitPending(true);
               }}
             />
 
