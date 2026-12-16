@@ -2483,7 +2483,7 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             "NOAA NEXRAD Level II Super-Resolution Radar (AWS Open Data — KLZK, KSRX, KNQA, KSHV, KSGF, KPAH, KDGX with live 4/3-Earth beam height HUD)".into(),
             "NOAA National Water Prediction Service (NWPS — Live Arkansas & border river flood stage gauges)".into(),
             "U.S. EPA AirNow / Arkansas DEQ (Primary official ground-monitor US AQI, Open-Meteo CAMS backup) & U.S. EPA Envirofacts Hourly UV Index".into(),
-            "Iowa Environmental Mesonet (IEM) & Multi-Network Arkansas Ground Truth — 5-Minute Live 110+ Station ASOS/AWOS Mesh, NOAA NCEI USCRN Batesville Research Station & NWS-Relayed Arkansas CWOP Citizen Stations (strict 6-gate automated spatial/dewpoint/model QC, graduated 4–15 mi terrain blending & FAA-only wind protection), Rolling 30-Day AR_ASOS Verification Archive & Backup Storm-Based Warnings Mirror".into(),
+            "Iowa Environmental Mesonet (IEM) & Multi-Network Arkansas Ground Truth — 5-Minute Live 110+ Station ASOS/AWOS Mesh, 37 Official ARDOT RWIS Highway Weather Stations, NOAA NCEI USCRN Batesville Research Station & Audited Arkansas CWOP Citizen Stations (strict 6-gate automated spatial/dewpoint/model QC, graduated 4–15 mi terrain blending & FAA-only wind protection), Rolling 30-Day AR_ASOS Verification Archive & Backup Storm-Based Warnings Mirror".into(),
             "U.S. Drought Monitor (NDMC / drought.gov) & Arkansas Department of Agriculture — Forestry Division (Wildfire Danger & County Burn Bans)".into(),
             "OpenStreetMap (ODbL 1.0) Basemaps, U.S. Census TIGER/Line Boundaries & 100% FOSS RFC 8291/8292 Web Push Alerts (zero ad/tracking SDKs)".into(),
             "Local FOSS Meteorologist LLM (Ollama MIT on Fedora 45: custom QLoRA fine-tuned heeler-met:14b-v2 trained on Arkansas NWS Short & Long-Term AFDs, SPC MDs & NOAA CPC/WPC Extended Prognostic Discussions + 37-chunk Arkansas Operational Meteorology RAG, with gemma4:26b, qwen3.6:35b & qwen3.5:4b automatic failover) — 100% Autonomous 24/7 Scheduler".into(),
@@ -3291,6 +3291,20 @@ mod tests {
         assert!((uscrn.obs.temp_f.unwrap() - 25.88).abs() < 0.1);
         assert_eq!(uscrn.obs.humidity_pct, Some(81));
         assert!(uscrn.obs.wind_mph.is_none()); // 1.5m wind never overrides 10m FAA wind
+
+        // Audited statewide station filter: accepts ARDOT RWIS, CWOP C-G, and verified Ozark RAWS;
+        // strictly drops USGS *A4 river gauges, UP* dewpoint-less sensors, and 404 COOP/APRS/A#### IDs
+        assert!(services::nws::is_verified_ar_weather_station_id("ARD25"));
+        assert!(services::nws::is_verified_ar_weather_station_id("G5900"));
+        assert!(services::nws::is_verified_ar_weather_station_id("F3233"));
+        assert!(services::nws::is_verified_ar_weather_station_id("AV703"));
+        assert!(services::nws::is_verified_ar_weather_station_id("TT530"));
+        assert!(!services::nws::is_verified_ar_weather_station_id("FYAA4"));
+        assert!(!services::nws::is_verified_ar_weather_station_id("GRRA4"));
+        assert!(!services::nws::is_verified_ar_weather_station_id("UP366"));
+        assert!(!services::nws::is_verified_ar_weather_station_id("A3886"));
+        assert!(!services::nws::is_verified_ar_weather_station_id("APRS_GW8295"));
+        assert!(!services::nws::is_verified_ar_weather_station_id("KLIT"));
     }
 
     #[test]

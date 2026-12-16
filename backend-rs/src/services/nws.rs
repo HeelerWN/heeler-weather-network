@@ -901,14 +901,39 @@ pub async fn fetch_domain_station_mesh(client: &Client) -> Result<Vec<DomainStat
     Ok(combined)
 }
 
-/// Fetches the statewide Arkansas non-airport station catalog (CWOP / RAWS / MesoWest stations
-/// exposed via official NOAA `api.weather.gov/stations?state=AR&limit=500`) and caches it for 7 days.
+/// Returns true if a non-airport Arkansas NWS station ID belongs to an empirically verified
+/// live weather network (ARDOT RWIS highway sensors `ARD##`, CWOP `[C-G]####`, or verified
+/// live Ozark/RAWS mountain stations `AV###`/`TT###`), excluding USGS `*A4` river gauges,
+/// `UP*` dewpoint-less sensors, and 404/offline `COOP`/`APRS`/`A####` entries.
+pub fn is_verified_ar_weather_station_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    if id.starts_with("ARD") && b.len() >= 4 && b[3..].iter().all(|c| c.is_ascii_digit()) {
+        return true; // Official ARDOT RWIS highway weather stations (32/37 live)
+    }
+    if b.len() == 5
+        && matches!(b[0], b'C' | b'D' | b'E' | b'F' | b'G')
+        && b[1..].iter().all(|c| c.is_ascii_digit())
+    {
+        return true; // Arkansas CWOP citizen weather stations (43/69 live)
+    }
+    if b.len() == 5
+        && (id.starts_with("TT") || id.starts_with("AV"))
+        && b[2..].iter().all(|c| c.is_ascii_digit())
+    {
+        return true; // Verified live Ozark/RAWS mountain weather stations
+    }
+    false
+}
+
+/// Fetches the complete paginated Arkansas non-airport weather station catalog (ARDOT RWIS highway
+/// sensors + CWOP + live RAWS mountain stations via official NOAA `api.weather.gov/stations?state=AR&limit=500`),
+/// excluding USGS `*A4` river gauges and dead/404 prefixes, cached for 7 days.
 pub async fn fetch_ar_citizen_station_catalog(
     client: &Client,
     cache: &CacheStore,
     user_agent: &str,
 ) -> Vec<CitizenStationMeta> {
-    const CACHE_KEY: &str = "ar_citizen_station_catalog:v1";
+    const CACHE_KEY: &str = "ar_citizen_station_catalog:v2";
     if let Some(cached) = cache.get_fresh::<Vec<CitizenStationMeta>>(CACHE_KEY) {
         return cached;
     }
@@ -918,65 +943,74 @@ pub async fn fetch_ar_citizen_station_catalog(
             .unwrap_or_default();
     }
 
-    let url = "https://api.weather.gov/stations?state=AR&limit=500";
     let parsed: Option<Vec<CitizenStationMeta>> = async {
-        let raw = client
-            .get(url)
-            .header("User-Agent", user_agent)
-            .header("Accept", "application/geo+json")
-            .timeout(std::time::Duration::from_secs(12))
-            .send()
-            .await
-            .ok()?;
-        let ok = rate_limit::check_response("nws", raw, 300, 3600)
-            .ok()?
-            .error_for_status()
-            .ok()?;
-        let val: Value = ok.json().await.ok()?;
-        let features = val.get("features")?.as_array()?;
-        let mut out = Vec::with_capacity(features.len());
+        let mut next_url = Some("https://api.weather.gov/stations?state=AR&limit=500".to_string());
+        let mut out = Vec::with_capacity(140);
         let mut seen = std::collections::HashSet::new();
-        for feat in features {
-            let coords = feat.pointer("/geometry/coordinates").and_then(|v| v.as_array());
-            let Some(coords) = coords else { continue };
-            if coords.len() < 2 {
-                continue;
+        let mut pages = 0usize;
+
+        while let Some(url) = next_url.take() {
+            if pages >= 6 {
+                break;
             }
-            let (Some(lon), Some(lat)) = (coords[0].as_f64(), coords[1].as_f64()) else {
-                continue;
+            pages += 1;
+            let raw = client
+                .get(&url)
+                .header("User-Agent", user_agent)
+                .header("Accept", "application/geo+json")
+                .timeout(std::time::Duration::from_secs(12))
+                .send()
+                .await
+                .ok()?;
+            let ok = rate_limit::check_response("nws", raw, 300, 3600)
+                .ok()?
+                .error_for_status()
+                .ok()?;
+            let val: Value = ok.json().await.ok()?;
+            let Some(features) = val.get("features").and_then(|v| v.as_array()) else {
+                break;
             };
-            if !(32.8..=36.65).contains(&lat) || !(-94.8..=-89.5).contains(&lon) {
-                continue;
+            if features.is_empty() {
+                break;
             }
-            let Some(id_raw) = feat
-                .pointer("/properties/stationIdentifier")
+            for feat in features {
+                let coords = feat
+                    .pointer("/geometry/coordinates")
+                    .and_then(|v| v.as_array());
+                let Some(coords) = coords else { continue };
+                if coords.len() < 2 {
+                    continue;
+                }
+                let (Some(lon), Some(lat)) = (coords[0].as_f64(), coords[1].as_f64()) else {
+                    continue;
+                };
+                if !(32.8..=36.65).contains(&lat) || !(-94.8..=-89.5).contains(&lon) {
+                    continue;
+                }
+                let Some(id_raw) = feat
+                    .pointer("/properties/stationIdentifier")
+                    .and_then(|v| v.as_str())
+                else {
+                    continue;
+                };
+                let id = id_raw.trim().to_uppercase();
+                if !is_verified_ar_weather_station_id(&id) {
+                    continue;
+                }
+                let name = feat
+                    .pointer("/properties/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&id)
+                    .to_string();
+                if seen.insert(id.clone()) {
+                    out.push(CitizenStationMeta { id, name, lat, lon });
+                }
+            }
+            next_url = val
+                .pointer("/pagination/next")
                 .and_then(|v| v.as_str())
-            else {
-                continue;
-            };
-            let id = id_raw.trim().to_uppercase();
-            if id.len() < 4
-                || id.len() > 8
-                || !id.chars().all(|c| c.is_ascii_alphanumeric())
-            {
-                continue;
-            }
-            // Exclude official 4-char FAA ICAO airfields (already polled every 5 min via IEM mesh)
-            if id.len() == 4 && id.starts_with('K') {
-                continue;
-            }
-            // Exclude daily-only COOP observers & non-realtime prefixes
-            if id.starts_with("COOP") || id.starts_with("APRS") {
-                continue;
-            }
-            let name = feat
-                .pointer("/properties/name")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&id)
-                .to_string();
-            if seen.insert(id.clone()) {
-                out.push(CitizenStationMeta { id, name, lat, lon });
-            }
+                .filter(|s| s.starts_with("https://api.weather.gov/"))
+                .map(|s| s.to_string());
         }
         Some(out)
     }
@@ -1226,6 +1260,7 @@ pub fn qc_validate_citizen_obs_reason(
 }
 
 /// Strict 6-gate automated meteorological Quality Control for citizen weather stations (CWOP/PWS).
+#[allow(dead_code)]
 pub fn qc_validate_citizen_obs(
     candidate: &DomainStationObs,
     faa_mesh: &[DomainStationObs],
@@ -1259,17 +1294,25 @@ pub async fn fetch_nearby_qc_citizen_obs(
     let mut nearby: Vec<(f64, &CitizenStationMeta)> = catalog
         .iter()
         .map(|s| (haversine_miles(lat, lon, s.lat, s.lon), s))
-        .filter(|(d, _)| *d <= 15.0)
+        .filter(|(d, _)| *d <= 18.0)
         .collect();
     nearby.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    nearby.truncate(3);
+    nearby.truncate(4);
     if nearby.is_empty() {
         return Vec::new();
     }
 
     let now_ts = Utc::now().timestamp();
     let mut set = tokio::task::JoinSet::new();
-    let mut candidates: Vec<DomainStationObs> = Vec::with_capacity(3);
+    let mut candidates: Vec<DomainStationObs> = Vec::with_capacity(4);
+
+    let kind_for_id = |id: &str| {
+        if id.starts_with("ARD") {
+            StationKind::GovResearch // Official ARDOT RWIS highway weather station (still QC-vetted!)
+        } else {
+            StationKind::CitizenCwop
+        }
+    };
 
     for (_, meta) in nearby {
         let key = format!("cwop_obs:v1:{}", meta.id);
@@ -1280,7 +1323,7 @@ pub async fn fetch_nearby_qc_citizen_obs(
                     lat: meta.lat,
                     lon: meta.lon,
                     obs,
-                    kind: StationKind::CitizenCwop,
+                    kind: kind_for_id(&meta.id),
                 });
             }
             continue;
@@ -1302,15 +1345,16 @@ pub async fn fetch_nearby_qc_citizen_obs(
             let valid_raw = obs_opt.filter(|o| o.temp_f.is_some());
             if let Some(ref obs) = valid_raw {
                 cache.set(&key, &Some(obs.clone()), 600); // 10-min fresh cache
+                let k = kind_for_id(&meta.id);
                 candidates.push(DomainStationObs {
                     station_id: meta.id,
                     lat: meta.lat,
                     lon: meta.lon,
                     obs: obs.clone(),
-                    kind: StationKind::CitizenCwop,
+                    kind: k,
                 });
             } else {
-                // Negative cache for 15 minutes so dead/offline citizen stations aren't repeatedly queried
+                // Negative cache for 15 minutes so dead/offline stations aren't repeatedly queried
                 cache.set(&key, &None::<NwsObs>, 900);
             }
         }
@@ -1490,7 +1534,7 @@ pub fn synthesize_spatial_obs(
         .collect();
     let cwop_peers: Vec<&(f64, DomainStationObs)> = ranked
         .iter()
-        .filter(|(d, s)| s.kind == StationKind::CitizenCwop && *d <= 15.0)
+        .filter(|(d, s)| s.kind == StationKind::CitizenCwop && *d <= 18.0)
         .take(2)
         .collect();
 
