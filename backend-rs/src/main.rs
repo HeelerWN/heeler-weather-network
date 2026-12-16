@@ -2124,11 +2124,15 @@ async fn build_severe_response(
         .to_string()
     };
 
-    let srh_pair = if day == 1 {
-        services::ensemble::fetch_ucar_rap_srh(&state.http, &state.cache).await
+    let (srh_pair, klzk_raob) = if day == 1 {
+        tokio::join!(
+            services::ensemble::fetch_ucar_rap_srh(&state.http, &state.cache),
+            services::raob::fetch_latest_raob(&state.http, &state.cache, "KLZK"),
+        )
     } else {
-        None
+        (None, None)
     };
+    let freezing_level_ft = freezing_level_ft.or_else(|| klzk_raob.as_ref().and_then(|r| r.freezing_level_agl_ft));
     let srh_0_1km = srh_pair.map(|(s1, _)| s1);
     let srh_0_3km = srh_pair.map(|(_, s3)| s3);
     // High-Shear, Low-CAPE (HSLC) Arkansas/Mid-South cool-season tornado signature
@@ -2222,9 +2226,13 @@ async fn build_severe_response(
     });
 
     let facts = if day == 1 {
+        let raob_note = klzk_raob
+            .as_ref()
+            .map(|r| format!(" Live observed KLZK balloon sounding: {}.", r.summary))
+            .unwrap_or_default();
         format!(
-            "SPC Day 1 Arkansas + 50mi peak Heeler severe probabilities: Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph. Active SPC Mesoscale Discussions: {}.",
-            max_t, max_w, max_h, max_cape, max_gust, mesoscale_discussions.len()
+            "SPC Day 1 Arkansas + 50mi peak Heeler severe probabilities: Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph. Active SPC Mesoscale Discussions: {}.{}",
+            max_t, max_w, max_h, max_cape, max_gust, mesoscale_discussions.len(), raob_note
         )
     } else if day == 3 {
         format!(
@@ -2272,6 +2280,9 @@ async fn build_severe_response(
                 models_used.push("DWD ICON".into());
             }
             _ => {}
+        }
+        if let Some(ref sounding) = klzk_raob {
+            models_used.push(format!("Live {} Balloon Sounding (RAOB)", sounding.station_id));
         }
     }
 

@@ -633,6 +633,89 @@ async fn fetch_iem_latest_obs(client: &Client, station: &str) -> Result<NwsObs> 
         .ok_or_else(|| anyhow::anyhow!("IEM current observation missing for {}", station))
 }
 
+fn parse_nws_obs_properties(props: &Value) -> NwsObs {
+    let temp_c = props.pointer("/temperature/value").and_then(|v| v.as_f64());
+    let dew_c = props.pointer("/dewpoint/value").and_then(|v| v.as_f64());
+    let rh = props
+        .pointer("/relativeHumidity/value")
+        .and_then(|v| v.as_f64())
+        .map(|v| v.round().clamp(0.0, 100.0) as u8);
+    let wind_raw = props.pointer("/windSpeed/value").and_then(|v| v.as_f64());
+    let wind_unit = props
+        .pointer("/windSpeed/unitCode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("wmoUnit:km_h-1");
+    let wind_mph = wind_raw.map(|w| {
+        if wind_unit.contains("m_s") {
+            w * 2.23694
+        } else {
+            w * 0.621371
+        }
+    });
+    let wind_deg = props
+        .pointer("/windDirection/value")
+        .and_then(|v| v.as_f64());
+
+    NwsObs {
+        temp_f: temp_c.map(|c| c * 9.0 / 5.0 + 32.0),
+        dewpoint_f: dew_c.map(|c| c * 9.0 / 5.0 + 32.0),
+        humidity_pct: rh,
+        wind_mph,
+        wind_dir: wind_deg.map(degrees_to_cardinal),
+        description: props
+            .get("textDescription")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
+        observed_at: props
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+    }
+}
+
+/// Fetches the most recent observation with a non-null temperature (+ preferably dewpoint)
+/// from `/stations/{station}/observations?limit=5`, avoiding false null dropouts when a CWOP
+/// or ARDOT RWIS station uploads an intermediate rain/pressure-only packet.
+async fn fetch_nws_station_recent_valid_obs(
+    client: &Client,
+    user_agent: &str,
+    station: &str,
+    timeout_secs: u64,
+) -> Result<NwsObs> {
+    rate_limit::check_or_err("nws")?;
+    let url = format!(
+        "https://api.weather.gov/stations/{}/observations?limit=5",
+        station
+    );
+    let raw_resp = client
+        .get(&url)
+        .header("User-Agent", user_agent)
+        .header("Accept", "application/geo+json")
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .send()
+        .await?;
+    let val: Value = rate_limit::check_response("nws", raw_resp, 300, 3600)?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let mut temp_only_fallback: Option<NwsObs> = None;
+    if let Some(features) = val.get("features").and_then(|v| v.as_array()) {
+        for feat in features {
+            let props = feat.get("properties").unwrap_or(&Value::Null);
+            let obs = parse_nws_obs_properties(props);
+            if obs.temp_f.is_some() && obs.dewpoint_f.is_some() {
+                return Ok(obs);
+            }
+            if obs.temp_f.is_some() && temp_only_fallback.is_none() {
+                temp_only_fallback = Some(obs);
+            }
+        }
+    }
+    temp_only_fallback.ok_or_else(|| anyhow::anyhow!("No valid temperature in last 5 obs for {}", station))
+}
+
 async fn fetch_nws_station_obs_with_timeout(
     client: &Client,
     user_agent: &str,
@@ -657,44 +740,7 @@ async fn fetch_nws_station_obs_with_timeout(
         .await?;
 
     let props = val.get("properties").cloned().unwrap_or(Value::Null);
-    let temp_c = props.pointer("/temperature/value").and_then(|v| v.as_f64());
-    let dew_c = props.pointer("/dewpoint/value").and_then(|v| v.as_f64());
-    let rh = props
-        .pointer("/relativeHumidity/value")
-        .and_then(|v| v.as_f64())
-        .map(|v| v.round().clamp(0.0, 100.0) as u8);
-    let wind_raw = props.pointer("/windSpeed/value").and_then(|v| v.as_f64());
-    let wind_unit = props
-        .pointer("/windSpeed/unitCode")
-        .and_then(|v| v.as_str())
-        .unwrap_or("wmoUnit:km_h-1");
-    let wind_mph = wind_raw.map(|w| {
-        if wind_unit.contains("m_s") {
-            w * 2.23694
-        } else {
-            w * 0.621371
-        }
-    });
-    let wind_deg = props
-        .pointer("/windDirection/value")
-        .and_then(|v| v.as_f64());
-
-    Ok(NwsObs {
-        temp_f: temp_c.map(|c| c * 9.0 / 5.0 + 32.0),
-        dewpoint_f: dew_c.map(|c| c * 9.0 / 5.0 + 32.0),
-        humidity_pct: rh,
-        wind_mph,
-        wind_dir: wind_deg.map(degrees_to_cardinal),
-        description: props
-            .get("textDescription")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string()),
-        observed_at: props
-            .get("timestamp")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-    })
+    Ok(parse_nws_obs_properties(&props))
 }
 
 async fn fetch_nws_station_obs_raw(
@@ -1335,7 +1381,7 @@ pub async fn fetch_nearby_qc_citizen_obs(
         let ua = user_agent.to_string();
         let meta_owned = meta.clone();
         set.spawn(async move {
-            let res = fetch_nws_station_obs_with_timeout(&http, &ua, &meta_owned.id, 4).await;
+            let res = fetch_nws_station_recent_valid_obs(&http, &ua, &meta_owned.id, 5).await;
             (meta_owned, key, res.ok())
         });
     }

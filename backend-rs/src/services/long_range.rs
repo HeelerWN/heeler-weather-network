@@ -1381,7 +1381,7 @@ pub async fn build_long_range_outlook(
         (
             "High Spread".to_string(),
             format!(
-                "Large spread across the {} members (Euro + GEFS + Canadian GEPS) — timing and precipitation type are still subject to change.",
+                "Large spread across the {} members (Euro + NOAA + CMC + UKMO) — timing and precipitation type are still subject to change.",
                 ensemble_member_count
             ),
         )
@@ -1591,7 +1591,9 @@ pub async fn build_long_range_outlook(
                         "ECMWF IFS (51m)".into(),
                         "ECMWF AIFS (51m)".into(),
                         "NOAA GEFS (31m)".into(),
+                        "NOAA AI-GEFS (31m)".into(),
                         "Canadian CMC GEPS (21m)".into(),
+                        "UKMO ENS (18m)".into(),
                         "NOAA GFS 500mb".into(),
                         "NOAA CPC AO/NAO/PNA & 8-14d".into(),
                     ],
@@ -1620,7 +1622,9 @@ pub async fn build_long_range_outlook(
                         "ECMWF IFS (51m)".into(),
                         "ECMWF AIFS (51m)".into(),
                         "NOAA GEFS (31m)".into(),
+                        "NOAA AI-GEFS (31m)".into(),
                         "Canadian CMC GEPS (21m)".into(),
+                        "UKMO ENS (18m)".into(),
                         "NOAA GFS 500mb".into(),
                         "NOAA CPC AO/NAO/PNA & 8-14d".into(),
                     ],
