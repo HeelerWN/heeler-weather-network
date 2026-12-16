@@ -307,7 +307,7 @@ impl Refs3kmSnapshot {
     pub fn ai_severe_facts(&self, day: u8) -> Option<String> {
         let s = self.severe_summary(day)?;
         Some(format!(
-            "Native 3km NOAA REFS ({}-member, {}): Day {} AR peak Updraft Helicity >25={}%, >75={}%, >150={}%{}; >50 dBZ cores={}%; CAPE >1000={}%, >2000={}%; 0-3km HLCY >200={}%. {}",
+            "Native 3km NOAA REFS ({}-member, {}): Day {} AR peak rotating updraft probabilities: {}% exceed UH 25, {}% exceed UH 75, {}% exceed UH 150{}; {}% exceed 50 dBZ storm cores; {}% exceed 1000 J/kg CAPE ({}% exceed 2000 J/kg); {}% of members exceed 200 m²/s² 0-3km helicity. Summary: {}",
             s.members,
             s.cycle_label,
             day,

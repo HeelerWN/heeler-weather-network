@@ -71,7 +71,12 @@ pub fn arkansas_time_context() -> (String, &'static str, &'static str) {
     let tz_abbr = if offset_hrs == -5 { "CDT" } else { "CST" };
     let local = now_utc + ChronoDuration::hours(offset_hrs as i64);
     let hr = local.hour();
-    let time_label = format!("{} {}", local.format("%-I:%M %p"), tz_abbr);
+    let time_label = format!(
+        "{} at {} {}",
+        local.format("%A, %b %-d, %Y"),
+        local.format("%-I:%M %p"),
+        tz_abbr
+    );
     let (desc, slug) = match hr {
         5..=11 => ("morning", "morning"),
         12..=16 => ("afternoon", "afternoon"),
@@ -162,8 +167,9 @@ pub async fn synthesize_daily_briefing(
         r#"You are the lead meteorologist for Heeler Weather Network covering Arkansas and a 50-mile border buffer.
 Current Arkansas local time: {local_time} ({daypart}).
 Produce an original, independent probabilistic weather briefing for {city}, {state} ({county} County) — do NOT copy or regurgitate NWS text verbatim.
-Strictly ground every number in the verified multi-model data below. Never invent higher/lower temperatures or probabilities than given.
-Match the current time of day ({daypart}): NEVER say "Good morning" during the afternoon/evening/overnight or "Good evening" in the morning; frame timing appropriately for {local_time}.
+Strictly ground every number in the verified multi-model data below. NEVER invent higher/lower temperatures, probabilities, a different day of the week, a cold front, or rain/showers/storms not present in the verified data.
+If precipitation chance is <= 10% and severe probabilities are 0%, describe conditions as dry/quiet with no severe threat.
+Match the current day and time ({local_time}, {daypart}): NEVER say "Good morning" during the afternoon/evening/overnight or "Good evening" in the morning; frame timing accurately for {local_time}.
 
 VERIFIED MULTI-MODEL ENSEMBLE DATA (Today {date}):
 - Calibrated High Range: {hi_min}–{hi_max}°F | Low Range: {lo_min}–{lo_max}°F
@@ -225,7 +231,7 @@ Respond ONLY as valid JSON with exactly these keys:
             "stream": false,
             "options": {
                 "num_predict": 640,
-                "temperature": 0.25
+                "temperature": 0.15
             }
         });
 
@@ -291,8 +297,11 @@ pub async fn synthesize_short_discussion(
     let prompt = format!(
         "You are a meteorologist for Heeler Weather Network covering Arkansas and a 50-mile buffer. \
          Current Arkansas local time is {local_time_str} ({daypart_desc}). \
-         Match the current time of day ({daypart_desc}) — NEVER use a mismatched greeting like 'Good morning' in the afternoon/evening/overnight; if you include a greeting or time reference, match {daypart_desc}. \
-         In 2-3 concise, plain-English sentences, summarize the {topic} outlook strictly from these verified model numbers (do not invent numbers):\n{facts}"
+         STRICT GROUNDING RULES: Report ONLY what is supported by the verified numbers below. \
+         NEVER invent a day of the week, cold front, showers, storms, or percentages not stated in the facts. \
+         If precipitation/QPF is 0.00\" or severe probabilities are 0%, clearly state conditions are dry/quiet with no severe threat. \
+         Match the current day and time ({local_time_str}, {daypart_desc}) — NEVER use a mismatched greeting. \
+         In 2-3 concise, plain-English sentences, summarize the {topic} outlook strictly from these verified model numbers:\n{facts}"
     );
 
     let url = format!("{}/api/generate", cfg.ollama_url);
@@ -306,7 +315,7 @@ pub async fn synthesize_short_discussion(
             "stream": false,
             "options": {
                 "num_predict": 180,
-                "temperature": 0.25
+                "temperature": 0.15
             }
         });
 
