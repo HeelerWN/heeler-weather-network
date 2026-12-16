@@ -103,7 +103,7 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
 export const api = {
   locations: () => getJson<{ default_id: string; locations: LocationSpec[] }>('/api/locations'),
   alerts: () => getJson<AlertsPolygonResponse>('/api/alerts'),
-  domainGeoJson: () => getJson<DomainGeoJson>('/api/domain-geojson'),
+  domainGeoJson: () => getJson<DomainGeoJson>('/api/domain-geojson?v=2'),
   home: (locationId: string, simulateAiDown = false) =>
     getJson<HomeResponse>(
       `/api/home?location=${encodeURIComponent(locationId)}&simulate_ai_down=${simulateAiDown}`
