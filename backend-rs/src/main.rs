@@ -2410,7 +2410,7 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             "Iowa Environmental Mesonet (IEM) — 5-Minute Live 110+ Station Arkansas & Border ASOS/AWOS Mesh (Rural Spatial Blending & FAA Calm-Sensor QC), Rolling 30-Day AR_ASOS Verification Archive & Backup Storm-Based Warnings Mirror".into(),
             "U.S. Drought Monitor (NDMC / drought.gov) & Arkansas Department of Agriculture — Forestry Division (Wildfire Danger & County Burn Bans)".into(),
             "OpenStreetMap (ODbL 1.0) Basemaps, U.S. Census TIGER/Line Boundaries & 100% FOSS RFC 8291/8292 Web Push Alerts (zero ad/tracking SDKs)".into(),
-            "Local FOSS Meteorologist LLM (Ollama MIT on Fedora 45: custom QLoRA fine-tuned heeler-met:14b v2 trained on Arkansas NWS Short & Long-Term AFDs, SPC MDs & NOAA CPC/WPC Extended Prognostic Discussions + 37-chunk Arkansas Operational Meteorology RAG, with gemma4:26b, qwen3.6:35b & qwen3.5:4b automatic failover) — 100% Autonomous 24/7 Scheduler".into(),
+            "Local FOSS Meteorologist LLM (Ollama MIT on Fedora 45: custom QLoRA fine-tuned heeler-met:14b-v2 trained on Arkansas NWS Short & Long-Term AFDs, SPC MDs & NOAA CPC/WPC Extended Prognostic Discussions + 37-chunk Arkansas Operational Meteorology RAG, with gemma4:26b, qwen3.6:35b & qwen3.5:4b automatic failover) — 100% Autonomous 24/7 Scheduler".into(),
         ],
         verification: Some(scorecard),
     })

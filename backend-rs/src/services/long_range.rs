@@ -1138,7 +1138,7 @@ fn compute_trend_shift(
     }
 }
 
-/// Calls local `heeler-met:14b` (with automatic failover chain) to write crisp, honest Long Range takeaways.
+/// Calls local `heeler-met:14b-v2` (with automatic failover chain) to write crisp, honest Long Range takeaways.
 async fn synthesize_long_range_ai(
     client: &Client,
     cfg: &AppConfig,
@@ -1445,7 +1445,7 @@ pub async fn build_long_range_outlook(
         .collect();
     let special_meta = detect_special_event_meta(&parsed_dates);
 
-    // Try local heeler-met:14b synthesis unless simulating AI failover
+    // Try local heeler-met:14b-v2 synthesis unless simulating AI failover
     let ai_result = if !simulate_ai_down {
         synthesize_long_range_ai(
             client,
