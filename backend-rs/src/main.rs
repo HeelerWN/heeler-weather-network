@@ -397,6 +397,43 @@ fn default_true() -> bool {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Standalone one-shot Web Push sender CLI (`heeler-weather-backend --send-push`):
+    // Allows the local host monitor to deliver RFC 8291/8292 encrypted critical alerts
+    // directly using our persistent VAPID keys even if heeler-weather.service itself is down.
+    if std::env::args().any(|a| a == "--send-push") {
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw)?;
+        let req: Value = serde_json::from_str(&raw)?;
+        let data_dir = req
+            .get("data_dir")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| AppConfig::from_env().data_dir);
+        let vapid = services::webpush::VapidKeys::load_or_create(&data_dir)?;
+        let sub = services::webpush::PushSubscriptionRecord {
+            endpoint: req["endpoint"].as_str().unwrap_or_default().to_string(),
+            p256dh: req["p256dh"].as_str().unwrap_or_default().to_string(),
+            auth: req["auth"].as_str().unwrap_or_default().to_string(),
+            county: "Monitor".into(),
+            location_name: "Host Monitor".into(),
+            alert_scope: "critical".into(),
+        };
+        let urgency = req
+            .get("urgency")
+            .and_then(|v| v.as_str())
+            .unwrap_or("high");
+        let http = Client::builder().timeout(Duration::from_secs(15)).build()?;
+        let outcome =
+            services::webpush::send_webpush(&http, &vapid, &sub, &req["payload"], urgency).await;
+        let out_str = match outcome {
+            services::webpush::PushSendOutcome::Delivered => "delivered",
+            services::webpush::PushSendOutcome::Gone => "gone",
+            services::webpush::PushSendOutcome::Failed => "failed",
+        };
+        println!("{}", json!({ "outcome": out_str }));
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
