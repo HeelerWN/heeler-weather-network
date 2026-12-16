@@ -290,10 +290,30 @@ struct HomeQuery {
     location: Option<String>,
     lat: Option<f64>,
     lon: Option<f64>,
+    label: Option<String>,
+    county: Option<String>,
     #[serde(default)]
     simulate_ai_down: bool,
     #[serde(default)]
     force_refresh: bool,
+}
+
+fn sanitize_place_label(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let clean: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '.' | '\'' | '/'))
+        .take(60)
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -935,7 +955,7 @@ async fn home_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HomeQuery>,
 ) -> impl IntoResponse {
-    // Resolve either arbitrary clicked (lat, lon) or named location ID
+    // Resolve either arbitrary clicked/searched (lat, lon) or named hub ID
     let loc = if let (Some(lat), Some(lon)) = (q.lat, q.lon) {
         if !point_in_domain_bbox(lat, lon) {
             return (
@@ -945,17 +965,30 @@ async fn home_handler(
                 })),
             );
         }
-        services::nws::resolve_point_location(
+        let mut resolved = services::nws::resolve_point_location(
             &state.http,
             &state.cache,
             &state.cfg.nws_user_agent,
             lat,
             lon,
         )
-        .await
+        .await;
+        resolved.lat = lat;
+        resolved.lon = lon;
+        if let Some(lbl) = sanitize_place_label(q.label.as_deref()) {
+            resolved.name = lbl;
+        }
+        if let Some(cnty) = sanitize_place_label(q.county.as_deref()) {
+            resolved.county = cnty;
+        }
+        resolved
     } else {
         find_location(q.location.as_deref())
     };
+    let req_name = loc.name.clone();
+    let req_county = loc.county.clone();
+    let req_lat = loc.lat;
+    let req_lon = loc.lon;
 
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
     let cache_key = format!(
@@ -967,6 +1000,11 @@ async fn home_handler(
 
     if !q.force_refresh {
         if let Some(mut cached) = state.cache.get_fresh::<HomeResponse>(&cache_key) {
+            // Preserve the exact searched town name, county, and coordinates before live 5-min obs overlay
+            cached.location.name = req_name;
+            cached.location.county = req_county;
+            cached.location.lat = req_lat;
+            cached.location.lon = req_lon;
             refresh_live_current_conditions(&state, &mut cached).await;
             return (StatusCode::OK, Json(json!(cached)));
         }
@@ -980,6 +1018,10 @@ async fn home_handler(
         }
         Err(err) => {
             if let Some(mut stale) = state.cache.get_stale::<HomeResponse>(&cache_key) {
+                stale.location.name = req_name;
+                stale.location.county = req_county;
+                stale.location.lat = req_lat;
+                stale.location.lon = req_lon;
                 refresh_live_current_conditions(&state, &mut stale).await;
                 return (StatusCode::OK, Json(json!(stale)));
             }
@@ -1961,14 +2003,23 @@ async fn long_range_handler(
 ) -> impl IntoResponse {
     let loc = if let (Some(lat), Some(lon)) = (q.lat, q.lon) {
         if point_in_domain_bbox(lat, lon) {
-            services::nws::resolve_point_location(
+            let mut resolved = services::nws::resolve_point_location(
                 &state.http,
                 &state.cache,
                 &state.cfg.nws_user_agent,
                 lat,
                 lon,
             )
-            .await
+            .await;
+            resolved.lat = lat;
+            resolved.lon = lon;
+            if let Some(lbl) = sanitize_place_label(q.label.as_deref()) {
+                resolved.name = lbl;
+            }
+            if let Some(cnty) = sanitize_place_label(q.county.as_deref()) {
+                resolved.county = cnty;
+            }
+            resolved
         } else {
             find_location(q.location.as_deref())
         }

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, LocateFixed, MapPin, Search, Star, X } from 'lucide-react';
-import { ARKANSAS_PLACES, type ArPlaceEntry } from '../data/arkansasPlaces';
+import { ARKANSAS_PLACE_COUNT, ARKANSAS_PLACES, type ArPlaceEntry } from '../data/arkansasPlaces';
 
 const FAV_STORAGE_KEY = 'heeler_favorite_places_v1';
 const DOMAIN_BOUNDS = { minLat: 32.29, maxLat: 37.21, minLon: -95.52, maxLon: -88.79 };
@@ -25,7 +25,7 @@ interface Props {
   activeHubId?: string;
   isPhone: boolean;
   onSelectHub: (hubId: string) => void;
-  onSelectCoords: (lat: number, lon: number) => void;
+  onSelectCoords: (lat: number, lon: number, label?: string, county?: string) => void;
 }
 
 export function LocationSearch({
@@ -86,8 +86,16 @@ export function LocationSearch({
     }
   }, [open]);
 
-  const activeFavKey = activeName && activeState ? `${activeName.toLowerCase()}|${activeState.toLowerCase()}` : '';
-  const isCurrentFavorite = Boolean(activeFavKey && favorites.some((f) => f.key === activeFavKey));
+  const activeFavKey =
+    activeName && activeState
+      ? `${activeName.toLowerCase()}|${activeState.toLowerCase()}|${(activeCounty || '').toLowerCase()}`
+      : '';
+  const isCurrentFavorite = Boolean(
+    activeFavKey &&
+      favorites.some(
+        (f) => f.key === activeFavKey || f.key === `${activeName?.toLowerCase()}|${activeState?.toLowerCase()}`
+      )
+  );
 
   const toggleCurrentFavorite = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -113,10 +121,10 @@ export function LocationSearch({
 
   const togglePlaceFavorite = (p: ArPlaceEntry, e: React.MouseEvent) => {
     e.stopPropagation();
-    const key = `${p.name.toLowerCase()}|${p.state.toLowerCase()}`;
+    const key = `${p.name.toLowerCase()}|${p.state.toLowerCase()}|${p.county.toLowerCase()}`;
     setFavorites((prev) => {
-      if (prev.some((f) => f.key === key)) {
-        return prev.filter((f) => f.key !== key);
+      if (prev.some((f) => f.key === key || f.key === `${p.name.toLowerCase()}|${p.state.toLowerCase()}`)) {
+        return prev.filter((f) => f.key !== key && f.key !== `${p.name.toLowerCase()}|${p.state.toLowerCase()}`);
       }
       return [
         {
@@ -136,28 +144,47 @@ export function LocationSearch({
   const results = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) {
-      // Show Arkansas primary hubs + popular towns by default
+      // Show Arkansas primary hubs + key towns by default
       return ARKANSAS_PLACES.slice(0, 24);
     }
     const isZipPrefix = /^\d{2,5}$/.test(q);
-    return ARKANSAS_PLACES.filter((p) => {
-      if (isZipPrefix) return p.zip.startsWith(q);
-      return (
-        p.name.toLowerCase().includes(q) ||
-        p.county.toLowerCase().includes(q) ||
-        p.zip.startsWith(q) ||
-        `${p.name.toLowerCase()}, ${p.state.toLowerCase()}`.includes(q)
-      );
-    }).slice(0, 18);
+    const scored: Array<{ place: ArPlaceEntry; rank: number }> = [];
+    for (let i = 0; i < ARKANSAS_PLACES.length; i++) {
+      const p = ARKANSAS_PLACES[i];
+      if (isZipPrefix) {
+        if (p.zip.startsWith(q)) {
+          scored.push({ place: p, rank: (p.zip === q ? 0 : 10) + p.tier });
+        }
+        continue;
+      }
+      const nLower = p.name.toLowerCase();
+      const cLower = p.county.toLowerCase();
+      const fullLower = `${nLower}, ${p.state.toLowerCase()}`;
+      if (nLower === q || fullLower === q) {
+        scored.push({ place: p, rank: p.tier });
+      } else if (nLower.startsWith(q)) {
+        scored.push({ place: p, rank: 10 + p.tier });
+      } else if (nLower.includes(` ${q}`) || nLower.includes(`-${q}`)) {
+        scored.push({ place: p, rank: 20 + p.tier });
+      } else if (nLower.includes(q) || fullLower.includes(q)) {
+        scored.push({ place: p, rank: 30 + p.tier });
+      } else if (cLower.startsWith(q)) {
+        scored.push({ place: p, rank: 40 + p.tier });
+      } else if (cLower.includes(q) || p.zip.startsWith(q)) {
+        scored.push({ place: p, rank: 50 + p.tier });
+      }
+    }
+    scored.sort((a, b) => a.rank - b.rank || a.place.name.localeCompare(b.place.name));
+    return scored.slice(0, 30).map((s) => s.place);
   }, [query]);
 
-  const choosePlace = (p: { lat: number; lon: number; hubId?: string }) => {
+  const choosePlace = (p: { lat: number; lon: number; name?: string; county?: string; hubId?: string }) => {
     setOpen(false);
     setGeoMsg(null);
     if (p.hubId) {
       onSelectHub(p.hubId);
     } else {
-      onSelectCoords(p.lat, p.lon);
+      onSelectCoords(p.lat, p.lon, p.name, p.county);
     }
   };
 
@@ -273,7 +300,7 @@ export function LocationSearch({
                     setOpen(false);
                   }
                 }}
-                placeholder="Search AR town, county, or ZIP (e.g. 72012)..."
+                placeholder={`Search all ${ARKANSAS_PLACE_COUNT.toLocaleString()} AR cities, towns & ZIPs...`}
                 className="w-full bg-transparent text-xs text-[#1f1d1a] dark:text-[#f5f2eb] placeholder-[#8c8477] dark:placeholder-[#7d7971] focus:outline-none"
               />
               {query && (
@@ -340,7 +367,7 @@ export function LocationSearch({
               <p className="px-2 pb-1 text-[10px] font-bold uppercase tracking-wider text-[#787166] dark:text-[#8f8a82]">
                 {query.trim()
                   ? `Matches (${results.length})`
-                  : 'Arkansas & 50-Mile Communities (140+ Towns & ZIPs)'}
+                  : `All ${ARKANSAS_PLACE_COUNT.toLocaleString()} Arkansas Cities, Towns & Communities + ZIPs`}
               </p>
               {results.length === 0 ? (
                 <p className="px-2 py-3 text-xs text-[#787166] dark:text-[#8f8a82]">
@@ -349,11 +376,13 @@ export function LocationSearch({
               ) : (
                 <div className="space-y-0.5">
                   {results.map((p) => {
-                    const key = `${p.name.toLowerCase()}|${p.state.toLowerCase()}`;
-                    const starred = favorites.some((f) => f.key === key);
+                    const key = `${p.name.toLowerCase()}|${p.state.toLowerCase()}|${p.county.toLowerCase()}`;
+                    const starred = favorites.some(
+                      (f) => f.key === key || f.key === `${p.name.toLowerCase()}|${p.state.toLowerCase()}`
+                    );
                     return (
                       <div
-                        key={`${p.name}-${p.state}-${p.zip}`}
+                        key={`${p.name}-${p.state}-${p.county}-${p.lat}-${p.lon}`}
                         className="flex items-center justify-between gap-1 rounded-lg hover:bg-[#f3efe6] dark:hover:bg-[#25282e] px-2 py-1.5"
                       >
                         <button

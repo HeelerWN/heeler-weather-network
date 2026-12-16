@@ -125,11 +125,23 @@ export const api = {
       `/api/home?location=${encodeURIComponent(locationId)}&simulate_ai_down=${simulateAiDown}`,
       bypassCache
     ),
-  homeByCoords: (lat: number, lon: number, simulateAiDown = false, bypassCache = false) =>
-    getJson<HomeResponse>(
-      `/api/home?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}&simulate_ai_down=${simulateAiDown}`,
-      bypassCache
-    ),
+  homeByCoords: (
+    lat: number,
+    lon: number,
+    simulateAiDown = false,
+    bypassCache = false,
+    label?: string,
+    county?: string
+  ) => {
+    const qs = new URLSearchParams({
+      lat: lat.toFixed(4),
+      lon: lon.toFixed(4),
+      simulate_ai_down: String(simulateAiDown),
+    });
+    if (label) qs.set('label', label);
+    if (county) qs.set('county', county);
+    return getJson<HomeResponse>(`/api/home?${qs.toString()}`, bypassCache);
+  },
   precip: (timeframe: string, precipType: string, simulateAiDown = false, bypassCache = false) =>
     getJson<PrecipMapResponse>(
       `/api/precip?timeframe=${encodeURIComponent(timeframe)}&precip_type=${encodeURIComponent(precipType)}&simulate_ai_down=${simulateAiDown}`,
@@ -142,11 +154,23 @@ export const api = {
       `/api/long-range?location=${encodeURIComponent(locationId)}&simulate_ai_down=${simulateAiDown}`,
       bypassCache
     ),
-  longRangeByCoords: (lat: number, lon: number, simulateAiDown = false, bypassCache = false) =>
-    getJson<LongRangeResponse>(
-      `/api/long-range?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}&simulate_ai_down=${simulateAiDown}`,
-      bypassCache
-    ),
+  longRangeByCoords: (
+    lat: number,
+    lon: number,
+    simulateAiDown = false,
+    bypassCache = false,
+    label?: string,
+    county?: string
+  ) => {
+    const qs = new URLSearchParams({
+      lat: lat.toFixed(4),
+      lon: lon.toFixed(4),
+      simulate_ai_down: String(simulateAiDown),
+    });
+    if (label) qs.set('label', label);
+    if (county) qs.set('county', county);
+    return getJson<LongRangeResponse>(`/api/long-range?${qs.toString()}`, bypassCache);
+  },
   ero: (day = 1) => getJson<WpcEroResponse>(`/api/ero?day=${day}`),
   wssi: (day = 1) => getJson<WpcWssiResponse>(`/api/wssi?day=${day}`),
   fireWeather: (day = 1) => getJson<SpcFireWeatherResponse>(`/api/fire-weather?day=${day}`),

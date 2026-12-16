@@ -97,7 +97,7 @@ export default {
     }
 
     // 1. Try Primary Home Rust + Local FOSS AI Origin via Cloudflare Tunnel
-    const timeoutMs = Number(env.ORIGIN_TIMEOUT_MS || "18000");
+    const timeoutMs = Number(env.ORIGIN_TIMEOUT_MS || "26000");
     try {
       // Strip frontend cache-bust params (live_refresh, _t) before forwarding to Rust origin
       // so manual Refresh triggers instant <200ms live-obs overlay without slow full-AI regen.
@@ -311,7 +311,10 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
   const first = periods[0] || {};
   const firstHr = hrPeriods[0] || first;
 
-  const cityName = ptData?.properties?.relativeLocation?.properties?.city || hub.name;
+  const labelParam = (url.searchParams.get("label") || "").trim().slice(0, 60);
+  const countyParam = (url.searchParams.get("county") || "").trim().slice(0, 60);
+  const cityName = labelParam || ptData?.properties?.relativeLocation?.properties?.city || hub.name;
+  const countyName = countyParam || hub.county;
   const stateCode = ptData?.properties?.relativeLocation?.properties?.state || "AR";
   const wfo = ptData?.properties?.gridId || hub.wfo;
 
@@ -432,7 +435,7 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
       id: hasCoords ? `pt-${lat.toFixed(2)}-${lon.toFixed(2)}` : locId,
       name: cityName,
       state: stateCode,
-      county: hub.county,
+      county: countyName,
       lat,
       lon,
       wfo,

@@ -139,13 +139,20 @@ export function App() {
     }
     return 'beebe-ar';
   });
-  const [customCoords, setCustomCoords] = useState<{ lat: number; lon: number } | null>(() => {
+  const [customCoords, setCustomCoords] = useState<{
+    lat: number;
+    lon: number;
+    label?: string;
+    county?: string;
+  } | null>(() => {
     if (typeof window !== 'undefined') {
       const sp = new URLSearchParams(window.location.search);
       const lat = Number(sp.get('lat'));
       const lon = Number(sp.get('lon'));
       if (Number.isFinite(lat) && Number.isFinite(lon) && lat >= 32.29 && lat <= 37.21 && lon >= -95.52 && lon <= -88.79) {
-        return { lat, lon };
+        const label = sp.get('label') || undefined;
+        const county = sp.get('county') || undefined;
+        return { lat, lon, label, county };
       }
     }
     return null;
@@ -288,6 +295,8 @@ export function App() {
     if (customCoords) {
       sp.set('lat', customCoords.lat.toFixed(4));
       sp.set('lon', customCoords.lon.toFixed(4));
+      if (customCoords.label) sp.set('label', customCoords.label);
+      if (customCoords.county) sp.set('county', customCoords.county);
     } else if (selectedLoc !== 'beebe-ar') {
       sp.set('loc', selectedLoc);
     }
@@ -355,7 +364,7 @@ export function App() {
 
       if (activeTab === 'home') {
         const req = customCoords
-          ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover, true)
+          ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover, true, customCoords.label, customCoords.county)
           : api.home(selectedLoc, simulateFailover, true);
         tasks.push(
           req
@@ -382,7 +391,7 @@ export function App() {
         );
       } else if (activeTab === 'longrange') {
         const req = customCoords
-          ? api.longRangeByCoords(customCoords.lat, customCoords.lon, simulateFailover, true)
+          ? api.longRangeByCoords(customCoords.lat, customCoords.lon, simulateFailover, true, customCoords.label, customCoords.county)
           : api.longRange(selectedLoc, simulateFailover, true);
         tasks.push(
           req
@@ -489,7 +498,7 @@ export function App() {
     setHomeLoading(true);
     setHomeError(null);
     const req = customCoords
-      ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover)
+      ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover, false, customCoords.label, customCoords.county)
       : api.home(selectedLoc, simulateFailover);
     req
       .then((d) => {
@@ -516,7 +525,7 @@ export function App() {
     let cancelled = false;
     const refreshSilent = () => {
       const req = customCoords
-        ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover, true)
+        ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover, true, customCoords.label, customCoords.county)
         : api.home(selectedLoc, simulateFailover, true);
       req
         .then((d) => {
@@ -622,7 +631,7 @@ export function App() {
     const load = (silent: boolean) => {
       if (!silent) setLongRangeLoading(true);
       const req = customCoords
-        ? api.longRangeByCoords(customCoords.lat, customCoords.lon, simulateFailover)
+        ? api.longRangeByCoords(customCoords.lat, customCoords.lon, simulateFailover, false, customCoords.label, customCoords.county)
         : api.longRange(selectedLoc, simulateFailover);
       req
         .then((d) => {
@@ -935,8 +944,8 @@ export function App() {
                 setCustomCoords(null);
                 setSelectedLoc(hubId);
               }}
-              onSelectCoords={(lat, lon) => {
-                setCustomCoords({ lat, lon });
+              onSelectCoords={(lat, lon, label, county) => {
+                setCustomCoords({ lat, lon, label, county });
                 if (activeTab !== 'home') setActiveTab('home');
               }}
             />
