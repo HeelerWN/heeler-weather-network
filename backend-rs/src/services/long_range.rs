@@ -14,8 +14,9 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use tracing::warn;
 
-const GRID_LATS: [f64; 5] = [26.0, 31.0, 36.0, 41.0, 46.0];
-const GRID_LONS: [f64; 7] = [-106.0, -102.0, -98.0, -94.0, -90.0, -86.0, -82.0];
+// Wide regional 7×9 synoptic grid (24°N–48°N, 110°W–78°W) so zoomed map fills edge-to-edge cleanly
+const GRID_LATS: [f64; 7] = [24.0, 28.0, 32.0, 36.0, 40.0, 44.0, 48.0];
+const GRID_LONS: [f64; 9] = [-110.0, -106.0, -102.0, -98.0, -94.0, -90.0, -86.0, -82.0, -78.0];
 
 // Official NOAA CPC 8-14 Day transparent PNG export URLs matching our regional bounds [-108,25,-80,47]
 pub const CPC_TEMP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_8_14_day_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:0&transparent=true&format=png32&f=image";
@@ -772,7 +773,7 @@ async fn fetch_regional_synoptic_maps(
     key_day_offset: u8,
     days: &[LongRangeDayOutlook],
 ) -> (Vec<LongRangeMapSnapshot>, String) {
-    let cache_key = "lr_synoptic_grid_gfs:v1";
+    let cache_key = "lr_synoptic_grid_gfs:v2";
 
     let raw_grid_opt: Option<Value> = if let Some(cached) = cache.get_fresh::<Value>(cache_key) {
         Some(cached)

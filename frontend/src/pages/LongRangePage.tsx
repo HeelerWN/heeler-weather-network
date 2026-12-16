@@ -53,7 +53,20 @@ const REF_CITIES: { name: string; lat: number; lon: number; bold?: boolean }[] =
   { name: 'Nashville', lat: 36.16, lon: -86.78 },
 ];
 
-// Bilinear interpolation helper on a row-major regular lat×lon grid
+// Cubic Catmull-Rom 1D interpolation for smooth atmospheric fields (zero boxy grid kinks!)
+function cubicInterp(p0: number, p1: number, p2: number, p3: number, t: number): number {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return (
+    0.5 *
+    (2 * p1 +
+      (-p0 + p2) * t +
+      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+      (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
+  );
+}
+
+// Bicubic Catmull-Rom 2D interpolation on a row-major regular lat×lon grid
 function sampleGrid(
   snap: LongRangeMapSnapshot,
   lat: number,
@@ -64,60 +77,97 @@ function sampleGrid(
   if (!points.length || rows < 2 || cols < 2) return 0;
   const rPos = Math.max(0, Math.min(rows - 1, ((lat - min_lat) / (max_lat - min_lat)) * (rows - 1)));
   const cPos = Math.max(0, Math.min(cols - 1, ((lon - min_lon) / (max_lon - min_lon)) * (cols - 1)));
-  const r0 = Math.floor(rPos);
-  const r1 = Math.min(rows - 1, r0 + 1);
-  const c0 = Math.floor(cPos);
-  const c1 = Math.min(cols - 1, c0 + 1);
-  const dr = rPos - r0;
-  const dc = cPos - c0;
-  const v00 = getter(points[r0 * cols + c0]);
-  const v01 = getter(points[r0 * cols + c1]);
-  const v10 = getter(points[r1 * cols + c0]);
-  const v11 = getter(points[r1 * cols + c1]);
-  const top = v00 * (1 - dc) + v01 * dc;
-  const bot = v10 * (1 - dc) + v11 * dc;
-  return top * (1 - dr) + bot * dr;
+  const r1 = Math.min(rows - 2, Math.floor(rPos));
+  const c1 = Math.min(cols - 2, Math.floor(cPos));
+  const dr = rPos - r1;
+  const dc = cPos - c1;
+
+  const clampR = (r: number) => Math.max(0, Math.min(rows - 1, r));
+  const clampC = (c: number) => Math.max(0, Math.min(cols - 1, c));
+  const at = (r: number, c: number) => getter(points[clampR(r) * cols + clampC(c)]);
+
+  const rowVals = [-1, 0, 1, 2].map((ro) =>
+    cubicInterp(
+      at(r1 + ro, c1 - 1),
+      at(r1 + ro, c1),
+      at(r1 + ro, c1 + 1),
+      at(r1 + ro, c1 + 2),
+      dc
+    )
+  );
+  return cubicInterp(rowVals[0], rowVals[1], rowVals[2], rowVals[3], dr);
 }
 
-// Smooth RGBA palette for 500mb anomaly / temp anomaly / precip shading
+type ColorStop = [number, number, number, number, number]; // [val, r, g, b, a]
+
+function lerpStops(stops: ColorStop[], val: number): [number, number, number, number] {
+  if (val <= stops[0][0]) return [stops[0][1], stops[0][2], stops[0][3], stops[0][4]];
+  const last = stops[stops.length - 1];
+  if (val >= last[0]) return [last[1], last[2], last[3], last[4]];
+  for (let i = 0; i < stops.length - 1; i++) {
+    const a = stops[i];
+    const b = stops[i + 1];
+    if (val >= a[0] && val <= b[0]) {
+      const t = (val - a[0]) / Math.max(1e-6, b[0] - a[0]);
+      // Smoothstep eases transitions so contours look sharp & organic with zero stair-stepping
+      const s = t * t * (3 - 2 * t);
+      return [
+        Math.round(a[1] + (b[1] - a[1]) * s),
+        Math.round(a[2] + (b[2] - a[2]) * s),
+        Math.round(a[3] + (b[3] - a[3]) * s),
+        Math.round(a[4] + (b[4] - a[4]) * s),
+      ];
+    }
+  }
+  return [0, 0, 0, 0];
+}
+
+const UPPER_AIR_STOPS: ColorStop[] = [
+  [-16, 12, 68, 125, 178],
+  [-10, 22, 114, 168, 160],
+  [-5, 52, 158, 188, 134],
+  [-1.8, 108, 188, 206, 65],
+  [-0.6, 108, 188, 206, 0],
+  [0.6, 250, 214, 96, 0],
+  [2.0, 250, 214, 96, 95],
+  [5.5, 245, 170, 48, 145],
+  [10.0, 232, 116, 26, 168],
+  [15.0, 198, 64, 18, 182],
+];
+
+const TEMP_ANOM_STOPS: ColorStop[] = [
+  [-16, 29, 78, 216, 175],
+  [-9, 37, 99, 235, 148],
+  [-4, 56, 189, 248, 105],
+  [-1.5, 56, 189, 248, 0],
+  [1.5, 251, 191, 36, 0],
+  [4, 251, 191, 36, 105],
+  [9, 249, 115, 22, 148],
+  [16, 220, 38, 38, 175],
+];
+
+const PRECIP_STOPS: ColorStop[] = [
+  [0.04, 52, 211, 153, 0],
+  [0.14, 52, 211, 153, 115],
+  [0.45, 16, 185, 129, 152],
+  [0.95, 5, 150, 105, 175],
+  [1.55, 245, 158, 11, 186],
+  [2.2, 220, 38, 38, 196],
+];
+
+// Smooth continuous RGBA palette for 500mb anomaly / temp anomaly / precip shading
 function colorForLayer(mode: MapLayerMode, val: number): [number, number, number, number] {
-  if (mode === 'upper_air') {
-    // 500mb anomaly in dam: negative = cool blue/teal trough, positive = warm gold/orange ridge
-    if (val <= -12) return [15, 76, 129, 170];
-    if (val <= -7) return [24, 116, 165, 155];
-    if (val <= -3) return [56, 158, 184, 130];
-    if (val <= -1) return [116, 189, 204, 85];
-    if (val < 1.5) return [0, 0, 0, 0];
-    if (val < 4) return [250, 214, 96, 115];
-    if (val < 8) return [245, 170, 48, 145];
-    if (val < 12) return [234, 118, 28, 165];
-    return [204, 72, 20, 178];
-  }
-  if (mode === 'temp_anom') {
-    // Surface 2m temp anomaly °F
-    if (val <= -12) return [29, 78, 216, 168];
-    if (val <= -7) return [37, 99, 235, 145];
-    if (val <= -3) return [56, 189, 248, 115];
-    if (val < 3) return [0, 0, 0, 0];
-    if (val < 7) return [251, 191, 36, 118];
-    if (val < 12) return [249, 115, 22, 148];
-    return [220, 38, 38, 168];
-  }
-  // precip_850: daily precipitation signal in inches
-  if (val < 0.08) return [0, 0, 0, 0];
-  if (val < 0.25) return [52, 211, 153, 120];
-  if (val < 0.6) return [16, 185, 129, 150];
-  if (val < 1.1) return [5, 150, 105, 175];
-  if (val < 1.8) return [245, 158, 11, 185];
-  return [220, 38, 38, 195];
+  if (mode === 'upper_air') return lerpStops(UPPER_AIR_STOPS, val);
+  if (mode === 'temp_anom') return lerpStops(TEMP_ANOM_STOPS, val);
+  return lerpStops(PRECIP_STOPS, val);
 }
 
-// Draws smooth shaded grid + 500mb contours + jet arrows (or 850mb 0°C line) onto a canvas and returns a PNG data URL
+// Draws high-DPI smooth bicubic shaded grid + crisp 500mb contours + jet arrows (or 850mb 0°C line) onto a canvas
 function renderPatternOverlayDataUrl(
   snap: LongRangeMapSnapshot,
   mode: MapLayerMode,
-  width = 760,
-  height = 540
+  width = 1120,
+  height = 800
 ): string {
   if (typeof document === 'undefined') return '';
   const canvas = document.createElement('canvas');
@@ -130,7 +180,7 @@ function renderPatternOverlayDataUrl(
   const latToY = (lat: number) => ((max_lat - lat) / (max_lat - min_lat)) * height;
   const lonToX = (lon: number) => ((lon - min_lon) / (max_lon - min_lon)) * width;
 
-  // 1. Shaded smooth raster (every 2px for crisp speed)
+  // 1. Full 1px-per-pixel bicubic smooth raster (zero stair-stepping / zero boxy blocks!)
   const img = ctx.createImageData(width, height);
   const getter =
     mode === 'upper_air'
@@ -139,28 +189,24 @@ function renderPatternOverlayDataUrl(
         ? (p: LongRangeGridPoint) => p.temp_anom_f
         : (p: LongRangeGridPoint) => p.precip_in;
 
-  const step = 2;
-  for (let py = 0; py < height; py += step) {
+  for (let py = 0; py < height; py++) {
     const lat = max_lat - ((py + 0.5) / height) * (max_lat - min_lat);
-    for (let px = 0; px < width; px += step) {
+    const rowOff = py * width * 4;
+    for (let px = 0; px < width; px++) {
       const lon = min_lon + ((px + 0.5) / width) * (max_lon - min_lon);
       const val = sampleGrid(snap, lat, lon, getter);
       const [r, g, b, a] = colorForLayer(mode, val);
       if (a === 0) continue;
-      for (let dy = 0; dy < step && py + dy < height; dy++) {
-        for (let dx = 0; dx < step && px + dx < width; dx++) {
-          const idx = ((py + dy) * width + (px + dx)) * 4;
-          img.data[idx] = r;
-          img.data[idx + 1] = g;
-          img.data[idx + 2] = b;
-          img.data[idx + 3] = a;
-        }
-      }
+      const idx = rowOff + px * 4;
+      img.data[idx] = r;
+      img.data[idx + 1] = g;
+      img.data[idx + 2] = b;
+      img.data[idx + 3] = a;
     }
   }
   ctx.putImageData(img, 0, 0);
 
-  // 2. Crisp marching-squares iso-contours (500mb height contours in upper_air, or 850mb 0°C freezing line in precip_850)
+  // 2. High-resolution anti-aliased marching-squares iso-contours
   const drawIsoLine = (
     fieldGetter: (p: LongRangeGridPoint) => number,
     levels: number[],
@@ -169,8 +215,8 @@ function renderPatternOverlayDataUrl(
     dashed: boolean,
     labelSuffix?: string
   ) => {
-    const nx = 44;
-    const ny = 32;
+    const nx = 112;
+    const ny = 80;
     const gridVals: number[][] = [];
     for (let j = 0; j <= ny; j++) {
       const row: number[] = [];
@@ -185,8 +231,10 @@ function renderPatternOverlayDataUrl(
     ctx.save();
     ctx.strokeStyle = stroke;
     ctx.lineWidth = lineWidth;
-    ctx.setLineDash(dashed ? [8, 6] : []);
-    ctx.font = '700 12px system-ui, sans-serif';
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.setLineDash(dashed ? [10, 7] : []);
+    ctx.font = '700 13px system-ui, sans-serif';
 
     for (const lvl of levels) {
       let labeled = false;
@@ -496,30 +544,38 @@ function downloadBrandedShareGraphic(
 
       ctx.drawImage(imgObj, mx, my, mw, mh);
 
-      // Draw Arkansas outline from domainGeo
+      // Draw all surrounding US States in crisp black, then Arkansas in bold bright white
       const lonX = (lon: number) => mx + ((lon - snap.min_lon) / (snap.max_lon - snap.min_lon)) * mw;
       const latY = (lat: number) => my + ((snap.max_lat - lat) / (snap.max_lat - snap.min_lat)) * mh;
-      const features = domainGeo?.ar_counties?.features || [];
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
-      ctx.lineWidth = 1.2;
-      for (const f of features) {
-        const geom = f.geometry;
-        if (!geom) continue;
-        const polys = geom.type === 'Polygon' ? [geom.coordinates] : geom.type === 'MultiPolygon' ? geom.coordinates : [];
-        for (const poly of polys) {
-          const ring = poly[0];
-          if (!ring?.length) continue;
-          ctx.beginPath();
-          ring.forEach(([lo, la]: [number, number], idx: number) => {
-            if (idx === 0) ctx.moveTo(lonX(lo), latY(la));
-            else ctx.lineTo(lonX(lo), latY(la));
-          });
-          ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
+      const drawGeoFeatures = (feats: any[], stroke: string, lineW: number, fill?: string) => {
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = lineW;
+        if (fill) ctx.fillStyle = fill;
+        for (const f of feats) {
+          const geom = f.geometry;
+          if (!geom) continue;
+          const polys = geom.type === 'Polygon' ? [geom.coordinates] : geom.type === 'MultiPolygon' ? geom.coordinates : [];
+          for (const poly of polys) {
+            const ring = poly[0];
+            if (!ring?.length) continue;
+            ctx.beginPath();
+            ring.forEach(([lo, la]: [number, number], idx: number) => {
+              if (idx === 0) ctx.moveTo(lonX(lo), latY(la));
+              else ctx.lineTo(lonX(lo), latY(la));
+            });
+            ctx.closePath();
+            if (fill) ctx.fill();
+            ctx.stroke();
+          }
         }
-      }
+      };
+
+      const usStateFeats = domainGeo?.us_states?.features || [];
+      const otherStates = usStateFeats.filter((f: any) => f.properties?.name !== 'Arkansas');
+      const arState = usStateFeats.filter((f: any) => f.properties?.name === 'Arkansas');
+      drawGeoFeatures(otherStates, '#000000', 1.8);
+      drawGeoFeatures(domainGeo?.ar_counties?.features || [], 'rgba(255, 255, 255, 0.55)', 1.0, 'rgba(255, 255, 255, 0.08)');
+      drawGeoFeatures(arState, '#ffffff', 2.6);
 
       // Reference cities
       for (const c of REF_CITIES) {
@@ -618,37 +674,58 @@ export function LongRangePage({
   const overlayLayerRef = useRef<L.LayerGroup | null>(null);
 
   const markerIcons = useMemo(() => {
-    const makeIcon = (kind: string, label: string) =>
+    const makeIcon = (kind: string) =>
       L.divIcon({
         className: 'heeler-synoptic-icon',
         html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);pointer-events:none;">
-          <div style="font-size:28px;font-weight:900;line-height:1;color:${kind === 'L' ? '#ef4444' : '#3b82f6'};text-shadow:0 0 4px #fff, 0 0 8px rgba(0,0,0,0.75);">${kind}</div>
-          <div style="margin-top:2px;padding:1px 6px;border-radius:999px;background:rgba(15,23,42,0.86);color:#f8fafc;font-size:10px;font-weight:700;white-space:nowrap;border:1px solid rgba(255,255,255,0.22);">${label}</div>
+          <div style="font-size:28px;font-weight:900;line-height:1;color:${kind === 'L' ? '#ef4444' : '#3b82f6'};text-shadow:0 0 5px #fff, 0 0 10px rgba(0,0,0,0.85);">${kind}</div>
+          <div style="margin-top:2px;padding:1px 6px;border-radius:999px;background:rgba(15,23,42,0.88);color:#f8fafc;font-size:10px;font-weight:700;white-space:nowrap;border:1px solid rgba(255,255,255,0.28);">${kind === 'L' ? 'Upper Low' : 'Upper Ridge'}</div>
         </div>`,
         iconSize: [0, 0],
       });
     return { makeIcon };
   }, []);
 
-  const tileUrl =
-    theme === 'light'
-      ? 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png'
-      : 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
+  const dark = theme !== 'light';
 
-  // Initialize Leaflet map once when data container mounts
+  // Initialize Leaflet map once when data container mounts (100% FOSS OpenStreetMap — zero API keys/watermarks!)
   useEffect(() => {
     if (!mapDivRef.current || mapRef.current) return;
     const map = L.map(mapDivRef.current, {
-      center: [35.4, -93.6],
-      zoom: compact ? 4 : 5,
-      minZoom: 4,
+      center: [35.3, -93.3],
+      zoom: compact ? 5.0 : 5.75,
+      zoomSnap: 0.25,
+      zoomDelta: 0.5,
+      minZoom: 4.5,
       maxZoom: 8,
+      maxBounds: [
+        [24.5, -109.5],
+        [47.5, -78.5],
+      ],
+      maxBoundsViscosity: 0.85,
       scrollWheelZoom: false,
       zoomControl: true,
     });
-    const tl = L.tileLayer(tileUrl, {
-      attribution: '&copy; OpenStreetMap &copy; CARTO',
+
+    // Dedicated z-index panes so black US state borders & white Arkansas border always sit crisply ABOVE model shading
+    const patternPane = map.createPane('patternOverlayPane');
+    patternPane.style.zIndex = '410';
+    patternPane.style.pointerEvents = 'none';
+    const bordersPane = map.createPane('stateBordersPane');
+    bordersPane.style.zIndex = '450';
+    bordersPane.style.pointerEvents = 'none';
+    const markersPane = map.createPane('synopticMarkerPane');
+    markersPane.style.zIndex = '520';
+
+    const tl = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution:
+        '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> (ODbL) · Heeler Weather Network',
+      maxZoom: 18,
+      detectRetina: true,
+      className: dark ? 'heeler-osm-dark' : 'heeler-osm-light',
     }).addTo(map);
+    tl.bringToBack();
+
     const group = L.layerGroup().addTo(map);
     mapRef.current = map;
     tileLayerRef.current = tl;
@@ -661,13 +738,23 @@ export function LongRangePage({
     };
   }, [Boolean(data)]);
 
-  // Update basemap tiles when Dark/Medium/Light theme changes
+  // Update OpenStreetMap dark/light filter cleanly when theme changes
   useEffect(() => {
-    if (!mapRef.current || !tileLayerRef.current) return;
-    tileLayerRef.current.setUrl(tileUrl);
-  }, [tileUrl]);
+    const map = mapRef.current;
+    if (!map) return;
+    if (tileLayerRef.current) tileLayerRef.current.remove();
+    const tl = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution:
+        '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> (ODbL) · Heeler Weather Network',
+      maxZoom: 18,
+      detectRetina: true,
+      className: dark ? 'heeler-osm-dark' : 'heeler-osm-light',
+    }).addTo(map);
+    tl.bringToBack();
+    tileLayerRef.current = tl;
+  }, [dark]);
 
-  // Sync map overlays (500mb/Temp/Precip canvas OR official NOAA CPC PNG, Arkansas border, L/H markers, location pin)
+  // Sync map overlays: smooth bicubic pattern (or CPC PNG), crisp BLACK surrounding US states, WHITE Arkansas border, L/H markers & pin
   useEffect(() => {
     const group = overlayLayerRef.current;
     if (!group || !data) return;
@@ -680,7 +767,7 @@ export function LongRangePage({
           [activeMap.min_lat, activeMap.min_lon],
           [activeMap.max_lat, activeMap.max_lon],
         ],
-        { opacity: 0.84 }
+        { opacity: 0.78, pane: 'patternOverlayPane' }
       ).addTo(group);
     } else if (layerMode === 'cpc') {
       L.imageOverlay(
@@ -689,17 +776,64 @@ export function LongRangePage({
           [25, -108],
           [47, -80],
         ],
-        { opacity: 0.68 }
+        { opacity: 0.66, pane: 'patternOverlayPane' }
       ).addTo(group);
     }
 
-    if (domainGeo?.ar_counties) {
-      L.geoJSON(domainGeo.ar_counties, {
+    // All surrounding US States outlined in crisp BLACK for instant geographic reference
+    if (domainGeo?.us_states?.features?.length) {
+      const otherStates = {
+        type: 'FeatureCollection',
+        features: domainGeo.us_states.features.filter((f: any) => f.properties?.name !== 'Arkansas'),
+      };
+      const arkansasState = {
+        type: 'FeatureCollection',
+        features: domainGeo.us_states.features.filter((f: any) => f.properties?.name === 'Arkansas'),
+      };
+      L.geoJSON(otherStates as any, {
+        pane: 'stateBordersPane',
         style: {
-          color: theme === 'light' ? '#0f172a' : '#f8fafc',
-          weight: 1.1,
-          opacity: 0.55,
-          fillColor: '#f59e0b',
+          color: '#000000',
+          weight: 1.8,
+          opacity: 0.92,
+          fillOpacity: 0,
+        },
+        interactive: false,
+      }).addTo(group);
+
+      // Arkansas counties subtle white interior + bold bright WHITE outer state border
+      if (domainGeo?.ar_counties) {
+        L.geoJSON(domainGeo.ar_counties, {
+          pane: 'stateBordersPane',
+          style: {
+            color: '#ffffff',
+            weight: 0.85,
+            opacity: 0.62,
+            fillColor: '#ffffff',
+            fillOpacity: 0.06,
+          },
+          interactive: false,
+        }).addTo(group);
+      }
+
+      L.geoJSON(arkansasState as any, {
+        pane: 'stateBordersPane',
+        style: {
+          color: '#ffffff',
+          weight: 2.6,
+          opacity: 1,
+          fillOpacity: 0,
+        },
+        interactive: false,
+      }).addTo(group);
+    } else if (domainGeo?.ar_counties) {
+      L.geoJSON(domainGeo.ar_counties, {
+        pane: 'stateBordersPane',
+        style: {
+          color: '#ffffff',
+          weight: 1.2,
+          opacity: 0.8,
+          fillColor: '#ffffff',
           fillOpacity: 0.08,
         },
         interactive: false,
@@ -708,8 +842,12 @@ export function LongRangePage({
 
     if (layerMode === 'upper_air' && activeMap?.markers) {
       for (const m of activeMap.markers) {
-        L.marker([m.lat, m.lon], {
-          icon: markerIcons.makeIcon(m.kind, m.label),
+        // Keep L/H markers nicely inside the zoomed view margin so badges never clip off-screen
+        const clampedLat = Math.max(27.0, Math.min(44.0, m.lat));
+        const clampedLon = Math.max(-104.5, Math.min(-82.5, m.lon));
+        L.marker([clampedLat, clampedLon], {
+          icon: markerIcons.makeIcon(m.kind),
+          pane: 'synopticMarkerPane',
           interactive: false,
         }).addTo(group);
       }
@@ -721,6 +859,7 @@ export function LongRangePage({
       weight: 2,
       fillColor: '#f59e0b',
       fillOpacity: 1,
+      pane: 'synopticMarkerPane',
     }).addTo(group);
     pin.bindTooltip(`${data.location.name}, ${data.location.state}`, {
       direction: 'top',

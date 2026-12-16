@@ -409,6 +409,7 @@ export interface AirQualityResponse {
 export interface DomainGeoJson {
   domain: any;
   ar_counties: any;
+  us_states?: any;
 }
 
 export interface RadarSiteSpec {

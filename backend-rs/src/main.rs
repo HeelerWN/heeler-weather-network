@@ -413,10 +413,11 @@ async fn main() -> anyhow::Result<()> {
         .pool_idle_timeout(Duration::from_secs(60))
         .build()?;
 
-    // Load static Arkansas + 50-mile GeoJSON once into memory (0 disk I/O per browser visit)
+    // Load static Arkansas + 50-mile + CONUS state GeoJSON once into memory (0 disk I/O per browser visit)
     let domain_geojson = {
         let domain_path = format!("{}/ar_domain.geojson", cfg.data_dir);
         let counties_path = format!("{}/ar_counties.geojson", cfg.data_dir);
+        let us_states_path = format!("{}/us_states.geojson", cfg.data_dir);
         let domain: Value = std::fs::read_to_string(&domain_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -425,9 +426,14 @@ async fn main() -> anyhow::Result<()> {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!({"type": "FeatureCollection", "features": []}));
+        let us_states: Value = std::fs::read_to_string(&us_states_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({"type": "FeatureCollection", "features": []}));
         Arc::new(json!({
             "domain": domain,
-            "ar_counties": counties
+            "ar_counties": counties,
+            "us_states": us_states
         }))
     };
 
