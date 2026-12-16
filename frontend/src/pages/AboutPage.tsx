@@ -86,7 +86,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
           terrain blending, FAA-only wind protection, and 30-day Arkansas verification), pairs them directly with official NOAA NEXRAD Level II dual-pol radar (with live beam
           height), SPC Day 1–3 outlooks &amp; Mesoscale Discussions, WPC Flash Flood outlooks, UCAR/NOAA GFS severe
           diagnostics, and EPA AirNow/Arkansas DEQ air-quality monitors, and synthesizes plain-English briefings using
-          our custom Arkansas-trained FOSS meteorologist LLM (heeler-met:14b-v3 + 48-chunk 6-WFO Meteorology RAG) on self-hosted
+          our custom Arkansas-trained FOSS meteorologist LLM (heeler-met:14b-v3 + 50-chunk 6-WFO Meteorology RAG) on self-hosted
           hardware running a Rust backend.
         </p>
 

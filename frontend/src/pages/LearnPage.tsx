@@ -772,6 +772,24 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'A deep, persistently rotating updraft (typically 2–6 miles wide) inside a supercell thunderstorm — visible on Velocity/SRV radar as a bright green-touching-red rotation couplet.',
   },
   {
+    term: 'NOAA REFS (3 km Storm-Scale Ensemble)',
+    tag: 'Severe',
+    definition:
+      'NOAA’s operational 14-member, 3 km storm-scale ensemble (the 2026 next-generation successor to HREF) running every 6 hours out to 60 hours. Resolves individual rotating supercells, flash-flood rain bands, and heavy winter snow bands across Arkansas.',
+  },
+  {
+    term: 'Updraft Helicity (UH >25 / >75 / >150 m²/s²)',
+    tag: 'Severe',
+    definition:
+      'A 3 km NOAA REFS measure of rotating thunderstorm updrafts (2–5 km altitude). UH >25 flags rotating strong storms, UH >75 marks prime supercell tornado/large-hail corridors, and UH >150 signals intense long-track supercell potential.',
+  },
+  {
+    term: 'FFRI & LPMM QPF (3 km Flash Flood Guidance)',
+    tag: 'Hydro & Fire',
+    definition:
+      'NOAA REFS storm-scale flood diagnostics: FFRI (Flash Flood & Intense Rainfall Index) gives the probability that rain exceeds Arkansas local 1–6 hr Flash Flood Guidance; LPMM (Localized Probability-Matched Mean) preserves sharp 3 km downpour peaks without smearing.',
+  },
+  {
     term: 'NEXRAD (WSR-88D)',
     tag: 'Radar',
     definition:
@@ -1426,6 +1444,59 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
               4th of July, Labor Day, Halloween) enters Days 8–14, Heeler automatically activates a dedicated spotlight card
               showing the cleanest travel window and our <strong>Ozarks vs. Central AR vs. South/Delta</strong> split —
               because northern Arkansas elevation often sees wintry mix while southern Arkansas stays cold rain.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Native 3 km NOAA REFS Storm-Scale Guide (Severe Storms & Flash Floods) */}
+      <section
+        id="learn-refs-3km"
+        className="scroll-mt-28 rounded-2xl border border-fuchsia-500/30 bg-white dark:bg-[#1c1e22] p-6 shadow-sm space-y-4"
+      >
+        <div>
+          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-fuchsia-600 dark:text-fuchsia-400">
+            <BookOpen className="w-4 h-4" /> Storm-Scale Guide · Native 3 km NOAA REFS (14-Member Ensemble)
+          </div>
+          <h3 className="font-editorial text-xl sm:text-2xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-0.5">
+            How to Read Our 3 km Storm-Scale Severe &amp; Flash Flood Cards
+          </h3>
+          <p className="text-xs text-[#6d665b] dark:text-[#98938a] mt-1 leading-relaxed">
+            Global models use 9–25 km grid boxes that blur individual storms. On the <strong>Severe Weather</strong> and{' '}
+            <strong>Precipitation</strong> tabs, Heeler ingests NOAA&apos;s operational <strong>3 km, 14-member REFS</strong>{' '}
+            (the 2026 successor to HREF) every 6 hours to pinpoint individual supercell tracks and flash-flood bands across Arkansas:
+          </p>
+        </div>
+
+        <div className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-3'} gap-4`}>
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
+            <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              1. Supercell Rotation (UH &gt;25 / &gt;75 / &gt;150)
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              <strong>Updraft Helicity (UH)</strong> measures how strongly storm updrafts spin 2–5 km aloft. <strong>UH &gt;25</strong> flags
+              rotating strong storms; <strong>UH &gt;75</strong> highlights prime supercell tornado and large-hail corridors;{' '}
+              <strong>UH &gt;150</strong> marks rare intense supercells. Toggle <em>3km REFS Rotation Swath</em> on the Severe maps to see shaded corridors.
+            </p>
+          </div>
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
+            <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              2. Shear vs. Instability (CAPE &amp; 0–3 km Helicity)
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              You need <strong>both</strong> fuel (CAPE) and spin (Helicity) for tornadoes. If 0–3 km Helicity &gt;200 is high
+              (80–100%) on a cool night while CAPE &gt;1000 and UH are 0%, the atmosphere is sheared but too stable for severe storms.
+              When both climb together, severe risk ramps up fast.
+            </p>
+          </div>
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
+            <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              3. Flash Flood FFRI, LPMM QPF &amp; Snow Bands
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              <strong>FFRI</strong> shows the 3 km probability that rainfall exceeds Arkansas&apos;s local 1–6 hr Flash Flood Guidance.{' '}
+              <strong>LPMM QPF</strong> preserves realistic 2–6&quot; convective rain cores instead of averaging them flat, and 3 km{' '}
+              <strong>&gt;1&quot; / &gt;3&quot; / &gt;6&quot; Snow</strong> probabilities spotlight narrow winter heavy snow bands.
             </p>
           </div>
         </div>

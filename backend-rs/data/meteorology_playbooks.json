@@ -252,7 +252,7 @@
   },
   {
     "id": "models-physics-vs-ai",
-    "topic": "How Our 6-Model Physics + AI Hybrid & 133-Member Ensembles Work Together",
+    "topic": "How Our 8-Model Physics + Dual-AI Hybrid, 3 km NOAA REFS & 182/203-Member Ensembles Work Together",
     "regimes": [
       "general",
       "temperature",
@@ -260,7 +260,7 @@
       "severe"
     ],
     "source": "Heeler Weather Network / NOAA MDL & ECMWF Verification",
-    "content": "Short-range (0\u201318 hours): High-resolution convective-allowing models (NOAA HRRR 3km, NOAA NBM 2.5km) lead on mesoscale fronts, boundary-layer cooling, and storm timing. Medium-range (Days 2\u20137): ECMWF AIFS (Euro AI) and ECMWF IFS (Euro physics) lead synoptic pattern and 2m temperature skill, while physics models + NBM preserve sharp rainfall peaks that AI MSE-trained models can blur. The 182-member 4-center Dual-AI ensemble (51 Euro IFS-ENS + 51 Euro AIFS-ENS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 18 UKMO ENS) paired with our 8-model deterministic hybrid (adding NOAA AI-GFS and UK Met Office 10km) quantifies true forecast spread and confidence."
+    "content": "Short-range (0\u201348 hours): High-resolution convective-allowing models (native 3 km 14-member NOAA REFS, NOAA HRRR 3km, NOAA NBM 2.5km) lead on mesoscale fronts, supercell tracks, flash-flood corridors, and boundary-layer cooling. Medium-range (Days 2\u20137): ECMWF AIFS (Euro AI), NOAA AI-GFS, UKMO 10km, and ECMWF IFS (Euro physics) lead synoptic pattern and 2m temperature skill, while physics models + NBM preserve sharp rainfall peaks that AI MSE-trained models can blur. The 182-to-203-member 4-center Dual-AI ensemble (51 Euro IFS-ENS + 51 Euro AIFS-ENS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 18 UKMO ENS) paired with our 8-model deterministic hybrid (adding NOAA AI-GFS and UK Met Office 10km) quantifies true forecast spread and confidence."
   },
   {
     "id": "radar-beam-height-overshoot",
@@ -427,5 +427,31 @@
     ],
     "source": "NWS Springfield (SGF) Operational Forecaster Guidance",
     "content": "Harrison, Mountain Home, Jasper, and the Buffalo/White River watersheds combine steep karst valleys with exposed 1,500\u20132,200 ft plateaus. Heavy training rain causes dangerously fast flash floods on low-water crossings along the Buffalo River, while winter storms routinely drop the state's heaviest snow totals north of US-62/US-412."
+  },
+  {
+    "id": "refs-3km-supercell-uh",
+    "topic": "Interpreting Native 3 km NOAA REFS Supercell Updraft Helicity (UH) & Storm Cores",
+    "regimes": [
+      "severe",
+      "tornado",
+      "hail",
+      "wind",
+      "storm"
+    ],
+    "source": "NOAA SPC / NCEP Operational 3 km REFS (HREF Successor) Guidance",
+    "content": "NOAA REFS is NOAA's operational 14-member 3 km storm-scale ensemble (successor to HREF). 2\u20135 km Updraft Helicity (MXUPHL) measures storm rotation: UH >25 m\u00b2/s\u00b2 (>=15\u201320% neighborhood prob) highlights rotating strong storms; UH >75 m\u00b2/s\u00b2 (>=10\u201320% prob) marks a prime supercell corridor capable of tornadoes and large hail; UH >150 m\u00b2/s\u00b2 (>=10% prob) signals intense, long-track violent supercell potential. Always cross-check 3 km CAPE >1000 and 0\u20133 km Helicity >200: high shear (HLCY >200 at 80\u2013100%) with 0% CAPE >1000 and 0% UH means a dry/stable sheared night (no severe threat), whereas modest CAPE paired with high HLCY >200 warns of fast-moving Arkansas HSLC/QLCS spin-up tornadoes."
+  },
+  {
+    "id": "refs-3km-flash-flood-lpmm",
+    "topic": "Interpreting Native 3 km NOAA REFS Flash Flood Guidance (FFRI), LPMM QPF & Snow Bands",
+    "regimes": [
+      "flood",
+      "precip",
+      "rain",
+      "winter",
+      "snow"
+    ],
+    "source": "NOAA WPC / NCEP 3 km REFS FFRI & LPMM Operational Guidance",
+    "content": "Standard ensemble means smear out localized convective downpours. NOAA REFS Localized Probability-Matched Mean (LPMM) QPF preserves realistic 3 km convective rainfall peaks (2\u20136\" training bands) that trigger flash flooding in Ozark/Ouachita hollows and urban Arkansas creeks. The Flash Flood & Intense Rainfall Index (FFRI / PPFFG) directly measures the 3 km probability that rainfall exceeds local 1-hr, 3-hr, or 6-hr Flash Flood Guidance (>=20% warrants elevated flood awareness; >=40% or >10-yr/100-yr ARI signals dangerous flash flooding). In winter storms, 3 km REFS >1\" / >3\" / >6\" snow probabilities pinpoint narrow mesoscale heavy snow bands that coarser global models smooth away."
   }
 ]
