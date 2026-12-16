@@ -1380,15 +1380,16 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
 
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              2. Understanding Model Spread &amp; 133-Member Range Bars
+              2. Understanding Model Spread &amp; 154-Member 3-Center Range Bars
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              Instead of guessing one single temperature on Day 10, Heeler blends <strong>133 ensemble members</strong>{' '}
-              (51 ECMWF Euro IFS + 51 ECMWF Euro AIFS + 31 NOAA GEFS) and shows the <strong>10th–90th percentile bar</strong>:
+              Instead of guessing one single temperature on Day 10, Heeler blends <strong>154 ensemble members across 3 independent centers</strong>{' '}
+              (51 ECMWF Euro IFS + 51 ECMWF Euro AIFS + 31 NOAA GEFS + 21 Canadian CMC GEPS) with skill-balanced weighting and shows the{' '}
+              <strong>10th–90th percentile bar</strong>:
             </p>
             <ul className="text-xs space-y-1.5 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
               <li>
-                <strong>Low Spread (narrow bar):</strong> Euro and GEFS agree closely — higher confidence in the broad trend.
+                <strong>Low Spread (narrow bar):</strong> Europe, NOAA, and Canada agree closely — higher confidence in the broad trend.
               </li>
               <li>
                 <strong>High Spread (wide bar):</strong> Models disagree on timing or cold-air depth — treat wintry or storm
@@ -1399,20 +1400,20 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
                 a glance whether the range sits warmer or colder than normal.
               </li>
               <li>
-                <strong>E: / G: Readout:</strong> Compares the Euro ensemble mean high directly against NOAA GEFS.
+                <strong>E: / G: / C: Readout:</strong> Compares Euro (E), NOAA GEFS (G), and Canadian GEPS (C) mean highs side by side.
               </li>
             </ul>
           </div>
 
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              3. 6-Hour Update Cycle &amp; Run-to-Run Trend Badge
+              3. Global Teleconnections (AO / NAO / PNA) &amp; 6-Hour Updates
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              Global forecast models run on <strong>6-hour cycles</strong> (12 AM, 6 AM, 12 PM, and 6 PM Central). The header
-              always tells you when the last run finished and exactly when the next update arrives. Watch the{' '}
-              <strong>6h Run Trend</strong> badge: if multiple 6-hour runs hold steady on a storm window, confidence is
-              building; if it swings warmer/drier each run, the threat may be backing off.
+              We pull live NOAA CPC 14-day forecasts for the <strong>AO</strong> (Arctic air release when negative),{' '}
+              <strong>NAO</strong> (Greenland blocking when negative), and <strong>PNA</strong> (western ridge pushing troughs
+              into Arkansas when positive). Global models refresh on <strong>6-hour cycles</strong> (12 AM, 6 AM, 12 PM, 6 PM
+              Central), and the <strong>6h Run Trend</strong> badge tracks whether a system is locking in or backing off.
             </p>
           </div>
 

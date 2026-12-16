@@ -528,8 +528,18 @@ export interface LongRangeDayOutlook {
   spread_deg_f: number;
   euro_mean_high_f?: number | null;
   gefs_mean_high_f?: number | null;
+  cmc_mean_high_f?: number | null;
   agreement: 'High' | 'Moderate' | 'Low' | string;
   is_key_system_day: boolean;
+}
+
+export interface TeleconnectionIndex {
+  id: string;
+  name: string;
+  current_value: number;
+  day_8_14_mean: number;
+  phase: 'Positive' | 'Negative' | 'Neutral' | string;
+  arkansas_impact: string;
 }
 
 export interface SpecialEventSpotlight {
@@ -578,6 +588,8 @@ export interface LongRangeResponse {
   trend_vs_prev_run: LongRangeTrendShift;
   special_event?: SpecialEventSpotlight | null;
   regional_split: ArkansasRegionalSplit;
+  teleconnections?: TeleconnectionIndex[];
+  ensemble_member_count?: number;
   days: LongRangeDayOutlook[];
   maps: LongRangeMapSnapshot[];
   cpc_temp_overlay_url: string;

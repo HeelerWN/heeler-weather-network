@@ -336,6 +336,69 @@ CURATED_PLAYBOOKS = [
             "latent heat and slows further cooling."
         ),
     },
+    {
+        "id": "longrange-ao-nao-blocking",
+        "topic": "Arctic Oscillation (AO) & North Atlantic Oscillation (NAO) Impacts on Arkansas",
+        "regimes": ["longrange", "teleconnection", "winter", "temperature"],
+        "source": "NOAA Climate Prediction Center (CPC) Teleconnection Guidance",
+        "content": (
+            "In Days 8–14, negative AO (-AO) signals a weakened polar vortex that lets high-latitude Arctic air spill "
+            "southward down the Plains into Arkansas, while negative NAO (-NAO, Greenland blocking) slows storm progression "
+            "and reinforces eastern/Mid-South troughs. Conversely, strongly positive +AO/+NAO keeps the coldest air bottled "
+            "near the Arctic and favors faster, milder Pacific systems across Arkansas."
+        ),
+    },
+    {
+        "id": "longrange-pna-storm-track",
+        "topic": "Pacific-North American (PNA) Pattern & Arkansas Trough vs. Ridge Setup",
+        "regimes": ["longrange", "teleconnection", "precip", "severe", "winter"],
+        "source": "NOAA CPC / NWS Extended-Range Synoptic Climatology",
+        "content": (
+            "A positive +PNA (upper-level ridge over the western U.S. Rockies/Pacific Northwest) forces the 500mb jet "
+            "stream to dip southward across the Plains into Arkansas, bringing cooler air, sharp cold fronts, and active "
+            "rain or winter-mix storm tracks. A negative -PNA (trough in the West) pumps warm southwest flow and ridging "
+            "over Arkansas—often mild and dry, though slow-moving western troughs ejecting east can trigger severe weather "
+            "or heavy rain along stalled fronts."
+        ),
+    },
+    {
+        "id": "longrange-3center-grand-ensemble",
+        "topic": "Why Our 154-Member 3-Center Grand Ensemble Beats Single Models at Days 8–14",
+        "regimes": ["longrange", "general", "temperature", "precip"],
+        "source": "Heeler Weather Network / NAEFS + ECMWF Multi-Center Verification",
+        "content": (
+            "At Days 8–14, no deterministic model run can reliably place an exact rain band or snow line. Blending 154 "
+            "members across 3 independent centers—ECMWF IFS (51m), ECMWF AIFS (51m), NOAA GEFS (31m), and Canadian CMC "
+            "GEPS (21m)—with skill-balanced center weights reduces single-center bias and exposes true forecast spread. "
+            "When all 3 centers cluster tightly (< 11°F spread), confidence in the broad pattern is high; wide spread "
+            "(> 18°F) means timing and precipitation type remain fluid."
+        ),
+    },
+    {
+        "id": "longrange-rain-vs-wintry-honesty",
+        "topic": "Communicating Days 8–14 Rain vs. Wintry Mix Odds Honestly in Arkansas",
+        "regimes": ["longrange", "winter", "precip"],
+        "source": "NWS Little Rock / Heeler Weather Network Extended Guidance Standards",
+        "content": (
+            "Never combine total liquid precipitation probability with a low wintry-member percentage into a misleading "
+            "'80% chance of rain/snow' headline. In Arkansas, Days 8–14 fronts frequently bring mild pre-frontal rain "
+            "(highs in the 50s–60s) followed by a sharp post-frontal chill where only 10–20% of ensemble members overlap "
+            "moisture with sub-freezing air. Always separate rain odds from wintry-mix odds, and note that northern "
+            "Ozark elevation carries higher wintry risk than Central and South Arkansas/Delta."
+        ),
+    },
+    {
+        "id": "longrange-500mb-850mb-diagnostics",
+        "topic": "Using 500mb Heights & the 850mb 0°C Line in Extended Arkansas Patterns",
+        "regimes": ["longrange", "winter", "severe", "temperature"],
+        "source": "NOAA WPC / NWS Extended-Range Forecaster Handbook",
+        "content": (
+            "At Days 8–14, 500mb geopotential height anomalies (troughs 'L' vs. ridges 'H') and 500mb jet-stream flow "
+            "remain far more predictable than surface rain totals. In winter setups, tracking whether the 850mb 0°C "
+            "freezing line pushes south of I-40 simultaneously with Gulf moisture distinguishes a true Arkansas winter "
+            "storm signal from a cold-rain-then-dry-chill frontal passage."
+        ),
+    },
 ]
 
 

@@ -384,7 +384,7 @@ function downloadBrandedShareGraphic(
 
   ctx.fillStyle = '#94a3b8';
   ctx.font = '600 15px system-ui, sans-serif';
-  ctx.fillText(`Avg ±${Math.max(2, Math.round(data.avg_spread_deg_f / 2))}°F across 133 Euro + GEFS members`, lx + 222, ly + 44);
+  ctx.fillText(`Avg ±${Math.max(2, Math.round(data.avg_spread_deg_f / 2))}°F across ${data.ensemble_member_count || 154} Euro + GEFS + CMC members`, lx + 222, ly + 44);
 
   // Word-wrap helper
   const drawWrapped = (text: string, x: number, startY: number, maxW: number, lineH: number, maxLines = 4) => {
@@ -795,7 +795,7 @@ export function LongRangePage({
               {data.pattern_headline}
             </h1>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Centered for <strong className="text-slate-800 dark:text-slate-200">{data.location.name}, {data.location.state}</strong> · Large-scale pattern &amp; probability guidance from 133 Euro + NOAA GEFS members
+              Centered for <strong className="text-slate-800 dark:text-slate-200">{data.location.name}, {data.location.state}</strong> · Large-scale pattern &amp; probability guidance from {data.ensemble_member_count || 154} Euro + NOAA GEFS + Canadian CMC members
             </p>
           </div>
 
@@ -1106,6 +1106,57 @@ export function LongRangePage({
         </div>
       </div>
 
+      {/* Global Pattern Drivers: Live NOAA CPC Days 8–14 AO / NAO / PNA Teleconnections */}
+      {data.teleconnections && data.teleconnections.length > 0 && (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Global Pattern Drivers · Official NOAA CPC Days 8–14 Teleconnections
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                Hemispheric indices steering Arctic cold pools, Pacific troughs, and blocking highs into Arkansas over Days 8–14.
+              </p>
+            </div>
+            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+              31-Member NOAA GEFS Forecast Mean
+            </span>
+          </div>
+          <div className={`grid gap-3 ${compact ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-3'}`}>
+            {data.teleconnections.map((t) => {
+              const phaseClass =
+                t.phase === 'Negative'
+                  ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35'
+                  : t.phase === 'Positive'
+                    ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
+                    : 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30';
+              const fmtIdx = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}`;
+              return (
+                <div
+                  key={t.id}
+                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3.5 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold text-slate-900 dark:text-slate-100">
+                      {t.name}
+                    </span>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${phaseClass}`}>
+                      {t.phase}
+                    </span>
+                  </div>
+                  <div className="text-xs font-mono text-slate-600 dark:text-slate-300">
+                    Now: <strong>{fmtIdx(t.current_value)}</strong> → Days 8–14: <strong className="text-slate-900 dark:text-white">{fmtIdx(t.day_8_14_mean)}</strong>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
+                    {t.arkansas_impact}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Bottom Strip: Days 8–14 Ensemble Spread Range Bars (Zero False Precision!) */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1114,7 +1165,7 @@ export function LongRangePage({
               Days 8–14 Ensemble Temperature Spread &amp; Odds ({data.location.name}, {data.location.state})
             </h2>
             <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-              Each bar shows the 10th–90th percentile range across all 133 Euro + GEFS members. Wider bars = higher uncertainty; tick mark = 30-year Arkansas normal high.
+              Each bar shows the 10th–90th percentile range across all {data.ensemble_member_count || 154} Euro + NOAA GEFS + Canadian CMC members. Wider bars = higher uncertainty; tick mark = 30-year Arkansas normal high.
             </p>
           </div>
           <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
@@ -1231,9 +1282,9 @@ export function LongRangePage({
                     {d.euro_mean_high_f != null && d.gefs_mean_high_f != null && (
                       <span
                         className="text-[10px] font-mono text-slate-500"
-                        title="Euro IFS/AIFS mean high vs. NOAA GEFS mean high"
+                        title="3-Center Mean Highs: Euro IFS/AIFS (E), NOAA GEFS (G), Canadian CMC GEPS (C)"
                       >
-                        E:{d.euro_mean_high_f}° G:{d.gefs_mean_high_f}°
+                        E:{d.euro_mean_high_f}° G:{d.gefs_mean_high_f}°{d.cmc_mean_high_f != null ? ` C:${d.cmc_mean_high_f}°` : ''}
                       </span>
                     )}
                   </div>

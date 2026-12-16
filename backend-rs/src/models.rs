@@ -511,9 +511,21 @@ pub struct LongRangeDayOutlook {
     pub spread_deg_f: i32,
     pub euro_mean_high_f: Option<i32>,
     pub gefs_mean_high_f: Option<i32>,
+    pub cmc_mean_high_f: Option<i32>,
     /// "High" | "Moderate" | "Low"
     pub agreement: String,
     pub is_key_system_day: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeleconnectionIndex {
+    pub id: String,
+    pub name: String,
+    pub current_value: f64,
+    pub day_8_14_mean: f64,
+    /// "Positive" | "Negative" | "Neutral"
+    pub phase: String,
+    pub arkansas_impact: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -568,6 +580,9 @@ pub struct LongRangeResponse {
     pub trend_vs_prev_run: LongRangeTrendShift,
     pub special_event: Option<SpecialEventSpotlight>,
     pub regional_split: ArkansasRegionalSplit,
+    #[serde(default)]
+    pub teleconnections: Vec<TeleconnectionIndex>,
+    pub ensemble_member_count: u16,
     pub days: Vec<LongRangeDayOutlook>,
     pub maps: Vec<LongRangeMapSnapshot>,
     pub cpc_temp_overlay_url: String,
