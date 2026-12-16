@@ -194,6 +194,16 @@ pub struct PrecipPoint {
     pub worst_case_label: String,
     pub dominant_type: String, // "Rain" | "Snow" | "Freezing Rain" | "Sleet" | "Mixed" | "Dry"
     pub prob_pct: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs_lpmm_qpf_in: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs_ffri_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs_apcp2_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs_asnow1_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs_asnow3_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +215,8 @@ pub struct PrecipMapResponse {
     pub points: Vec<PrecipPoint>,
     pub max_most_likely_in: f64,
     pub max_worst_case_in: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs_3km: Option<crate::services::refs::RefsPrecipSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,6 +238,18 @@ pub struct SeverePoint {
     pub end_time: Option<String>,
     pub peak_cape_jkg: i32,
     pub peak_gust_mph: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs_uh25_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs_uh75_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs_uh150_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs_maxref50_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs_cape1000_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs_hlcy200_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +297,8 @@ pub struct SevereMapResponse {
     pub mesoscale_discussions: Vec<MesoscaleDiscussion>,
     #[serde(default)]
     pub storm_environment: Option<StormEnvironment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs_3km: Option<crate::services::refs::RefsSevereSummary>,
 }
 
 fn default_outlook_day() -> u8 {

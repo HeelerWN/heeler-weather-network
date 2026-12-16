@@ -2,7 +2,7 @@ import { useState } from 'react';
 import L from 'leaflet';
 import { AlertTriangle, Clock, ExternalLink, Moon, Radio, RotateCw, ShieldAlert, Sparkles, Thermometer, Wind, Zap } from 'lucide-react';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
-import type { DomainGeoJson, MesoscaleDiscussion, SevereMapResponse, SeverePoint, ViewMode } from '../types';
+import type { DomainGeoJson, MesoscaleDiscussion, RefsSevereSummary, SevereMapResponse, SeverePoint, ViewMode } from '../types';
 
 interface Props {
   data: SevereMapResponse | null;
@@ -65,8 +65,18 @@ function renderSevereHazard(
   spcLayer: any,
   showSpc: boolean,
   mds: MesoscaleDiscussion[],
+  refs: RefsSevereSummary | null | undefined,
+  showRefs: boolean,
   grp: L.LayerGroup
 ) {
+  if (showRefs && refs?.overlay_url) {
+    L.imageOverlay(refs.overlay_url, refs.bounds as L.LatLngBoundsExpression, {
+      pane: 'surfacePane',
+      opacity: 0.72,
+      interactive: false,
+    }).addTo(grp);
+  }
+
   if (showSpc && spcLayer?.features?.length) {
     L.geoJSON(spcLayer, {
       interactive: false,
@@ -128,6 +138,11 @@ function renderSevereHazard(
       fillOpacity: prob === 0 ? 0.5 : 0.9,
     });
 
+    const refsLine =
+      p.refs_uh25_pct != null
+        ? `<div class="text-cyan-300">3km REFS: UH&gt;25 ${p.refs_uh25_pct}% · UH&gt;75 ${p.refs_uh75_pct ?? 0}% · &gt;50dBZ ${p.refs_maxref50_pct ?? 0}%</div>`
+        : '';
+
     marker.bindTooltip(
       `<div class="space-y-0.5">
         <div class="font-bold text-white">${p.name}, ${p.state}</div>
@@ -136,6 +151,7 @@ function renderSevereHazard(
         <div>Intensity: <strong>${intensityLabel(intensity)}</strong></div>
         <div class="text-slate-300">Window: ${p.arrival_time ? `${p.arrival_time} – ${p.end_time ?? 'TBD'}` : 'None projected'}</div>
         <div class="text-slate-400">CAPE: ${p.peak_cape_jkg} J/kg · Gusts: ${p.peak_gust_mph} mph</div>
+        ${refsLine}
       </div>`,
       { className: 'heeler-tooltip', direction: 'top' }
     );
@@ -155,6 +171,8 @@ export function SeverePage({
   selectedPoint,
 }: Props) {
   const [showSpc, setShowSpc] = useState(true);
+  const [showRefs, setShowRefs] = useState(true);
+  const refs = data?.refs_3km ?? null;
   const isCompact = viewMode !== 'desktop';
   const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[460px]' : 'h-[540px]';
   const mapZoom = viewMode === 'phone' ? 6.2 : 7.0;
@@ -241,6 +259,17 @@ export function SeverePage({
             />
             SPC Contours (gold)
           </label>
+          {outlookDay <= 2 && (
+            <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showRefs}
+                onChange={(e) => setShowRefs(e.target.checked)}
+                className="rounded border-slate-400 accent-fuchsia-500"
+              />
+              3km REFS Rotation Swath
+            </label>
+          )}
         </div>
       </div>
 
@@ -408,6 +437,70 @@ export function SeverePage({
         </div>
       )}
 
+      {/* Native 3 km NOAA REFS (14-Member Storm-Scale Ensemble — Operational HREF Successor) */}
+      {refs && effectiveDay <= 2 && (
+        <div className="rounded-2xl border border-fuchsia-500/30 bg-fuchsia-950/10 dark:bg-fuchsia-950/25 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <RotateCw className="w-4 h-4 text-fuchsia-500 shrink-0" />
+              <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                Native {refs.resolution_km} km NOAA REFS ({refs.members}-Member Storm-Scale Ensemble · Day {refs.day})
+              </h3>
+            </div>
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-300 border border-fuchsia-500/30">
+              Cycle {refs.cycle_label} · GRIB2 Direct
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 text-xs">
+            <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Rotating Storms (UH&gt;25)</div>
+              <div className={`mt-0.5 font-mono text-base font-bold ${refs.uh25_peak_pct >= 15 ? 'text-amber-500' : 'text-slate-900 dark:text-white'}`}>
+                {refs.uh25_peak_pct}%
+              </div>
+              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">AR 2–5 km updraft peak</div>
+            </div>
+            <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Supercell Tracks (UH&gt;75)</div>
+              <div className={`mt-0.5 font-mono text-base font-bold ${refs.uh75_peak_pct >= 10 ? 'text-rose-500' : 'text-slate-900 dark:text-white'}`}>
+                {refs.uh75_peak_pct}%{refs.uh150_peak_pct > 0 ? ` (>150: ${refs.uh150_peak_pct}%)` : ''}
+              </div>
+              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                {refs.top_city ? `Peak near ${refs.top_city}` : 'Tornado/hail rotation'}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Intense Cores (&gt;50 dBZ)</div>
+              <div className="mt-0.5 font-mono text-base font-bold text-slate-900 dark:text-white">
+                {refs.maxref50_peak_pct}%
+              </div>
+              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                {refs.day === 1 ? `Lightning prob: ${refs.ltng_peak_pct}%` : 'Simulated 3 km radar'}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">3km CAPE &gt;1000</div>
+              <div className="mt-0.5 font-mono text-base font-bold text-slate-900 dark:text-white">
+                {refs.cape1000_peak_pct}%
+              </div>
+              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                {refs.day === 1 ? `>2000 J/kg: ${refs.cape2000_peak_pct}%` : 'Storm-scale fuel'}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">0–3km Shear (&gt;200)</div>
+              <div className="mt-0.5 font-mono text-base font-bold text-slate-900 dark:text-white">
+                {refs.hlcy200_peak_pct}%
+              </div>
+              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Low-level helicity</div>
+            </div>
+          </div>
+          <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+            {refs.status_note}
+            {refs.overlay_url && showRefs ? ' Shaded 3 km supercell rotation corridor is overlaid on the maps below.' : ''}
+          </p>
+        </div>
+      )}
+
       {data && (
         <div className="rounded-xl border border-rose-500/30 bg-rose-950/15 dark:bg-rose-950/30 px-4 py-3 flex items-start gap-2.5 text-sm">
           <Sparkles className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
@@ -435,9 +528,9 @@ export function SeverePage({
                 initialZoom={mapZoom}
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
-                deps={[data, showSpc]}
+                deps={[data, showSpc, showRefs]}
                 renderOverlays={(_map, grp) =>
-                  renderSevereHazard(data.points, 'wind', data.spc_overlays.wind, showSpc, activeMds, grp)
+                  renderSevereHazard(data.points, 'wind', data.spc_overlays.wind, showSpc, activeMds, null, false, grp)
                 }
                 legend={legend}
               />
@@ -454,9 +547,9 @@ export function SeverePage({
                 initialZoom={mapZoom}
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
-                deps={[data, showSpc]}
+                deps={[data, showSpc, showRefs]}
                 renderOverlays={(_map, grp) =>
-                  renderSevereHazard(data.points, 'tornado', data.spc_overlays.tornado, showSpc, activeMds, grp)
+                  renderSevereHazard(data.points, 'tornado', data.spc_overlays.tornado, showSpc, activeMds, refs, showRefs, grp)
                 }
                 legend={legend}
               />
@@ -472,9 +565,9 @@ export function SeverePage({
                 initialZoom={mapZoom}
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
-                deps={[data, showSpc]}
+                deps={[data, showSpc, showRefs]}
                 renderOverlays={(_map, grp) =>
-                  renderSevereHazard(data.points, 'wind', data.spc_overlays.wind, showSpc, activeMds, grp)
+                  renderSevereHazard(data.points, 'wind', data.spc_overlays.wind, showSpc, activeMds, refs, showRefs, grp)
                 }
                 legend={legend}
               />
@@ -491,9 +584,9 @@ export function SeverePage({
                   initialZoom={mapZoom}
                   onSelectPoint={onSelectPoint}
                   selectedPoint={selectedPoint}
-                  deps={[data, showSpc]}
+                  deps={[data, showSpc, showRefs]}
                   renderOverlays={(_map, grp) =>
-                    renderSevereHazard(data.points, 'hail', data.spc_overlays.hail, showSpc, activeMds, grp)
+                    renderSevereHazard(data.points, 'hail', data.spc_overlays.hail, showSpc, activeMds, refs, showRefs, grp)
                   }
                   legend={legend}
                 />

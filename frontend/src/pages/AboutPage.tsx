@@ -79,7 +79,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
           ECMWF AIFS (Euro AI), UK Met Office 10km, DWD ICON, and CMC RDPS+GEM) with 182–203 member 4-center
           probabilistic ensembles (Euro IFS-ENS, Euro AIFS-ENS, NOAA GEFS, NOAA AI-GEFS, Canadian CMC GEPS, and UKMO ENS),
           applies custom 4-year Arkansas LightGBM ML-MOS v2 bias calibration plus Hours 1–10 real-time ground-truth error nudging,
-          ingests twice-daily live KLZK/KSGF/KSHV weather balloon soundings (RAOB),
+          ingests native 3 km NOAA REFS (14-member storm-scale ensemble GRIB2 for Arkansas supercell rotation swaths, Flash Flood Guidance exceedance, and LPMM QPF) alongside twice-daily live KLZK/KSGF/KSHV weather balloon soundings (RAOB),
           overlays live 5-minute ground-truth readings from 110+ Arkansas &amp; border FAA ASOS/AWOS airports, 37 official
           ARDOT RWIS highway weather stations, the NOAA NCEI USCRN Batesville research station, and audited Arkansas
           CWOP citizen weather stations guarded by a strict 6-gate automated spatial/dewpoint/model quality-control engine (with graduated 4–15 mile 2.5km

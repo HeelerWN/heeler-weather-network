@@ -10,6 +10,7 @@ pub mod radar;
 pub mod rag;
 pub mod raob;
 pub mod rate_limit;
+pub mod refs;
 pub mod solar;
 pub mod spc;
 pub mod verification;

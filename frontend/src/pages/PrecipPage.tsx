@@ -276,6 +276,8 @@ export function PrecipPage({
   const [showEro, setShowEro] = useState<boolean>(true);
   const [wssi, setWssi] = useState<WpcWssiResponse | null>(null);
   const [showWssi, setShowWssi] = useState<boolean>(true);
+  const [showRefs3km, setShowRefs3km] = useState<boolean>(true);
+  const refs3km = data?.refs_3km ?? null;
 
   const eroDay = timeframe === '1d' ? 1 : timeframe === '3d' ? 2 : 3;
 
@@ -381,6 +383,21 @@ export function PrecipPage({
       opacity: dark ? 0.78 : 0.72,
       interactive: false,
     }).addTo(grp);
+
+    // Optional native 3 km NOAA REFS Flash Flood (FFRI) or Heavy Snow Band overlay
+    if (showRefs3km && refs3km) {
+      const overlayUrl =
+        precipType === 'snow' && refs3km.snow_overlay_url
+          ? refs3km.snow_overlay_url
+          : refs3km.ffri_overlay_url || refs3km.snow_overlay_url;
+      if (overlayUrl) {
+        L.imageOverlay(overlayUrl, refs3km.bounds as L.LatLngBoundsExpression, {
+          pane: 'surfacePane',
+          opacity: 0.65,
+          interactive: false,
+        }).addTo(grp);
+      }
+    }
 
     const samples = data.points.map((p) => ({
       lat: p.lat,
@@ -603,6 +620,20 @@ export function PrecipPage({
           </div>
           <button
             type="button"
+            aria-pressed={showRefs3km}
+            onClick={() => setShowRefs3km((v) => !v)}
+            title="Toggle native 3 km NOAA REFS Flash Flood (FFRI) / Heavy Snow band overlay"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+              showRefs3km
+                ? 'bg-fuchsia-600/15 text-fuchsia-700 dark:text-fuchsia-300 border-fuchsia-500/40'
+                : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
+            }`}
+          >
+            <CloudRain className="w-3.5 h-3.5" />
+            3km REFS FFRI{refs3km && refs3km.ffri_peak_pct > 0 ? ` (${refs3km.ffri_peak_pct}%)` : ''}
+          </button>
+          <button
+            type="button"
             aria-pressed={showEro}
             onClick={() => setShowEro((v) => !v)}
             title="Toggle official NOAA WPC Excessive Rainfall Outlook (Flash Flood Risk)"
@@ -732,6 +763,62 @@ export function PrecipPage({
         </div>
       )}
 
+      {/* Native 3 km NOAA REFS Flash Flood & Heavy Precip Panel (14-Member FFRI / LPMM) */}
+      {refs3km && (
+        <div className="rounded-2xl border border-fuchsia-500/30 bg-fuchsia-950/10 dark:bg-fuchsia-950/25 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Droplets className="w-4 h-4 text-fuchsia-500 shrink-0" />
+              <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                Native {refs3km.resolution_km} km NOAA REFS ({refs3km.members}-Member 24h Flash Flood &amp; LPMM)
+              </h3>
+            </div>
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-300 border border-fuchsia-500/30">
+              Cycle {refs3km.cycle_label} · GRIB2 Direct
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+            <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">24h LPMM Peak QPF</div>
+              <div className="mt-0.5 font-mono text-base font-bold text-slate-900 dark:text-white">
+                {refs3km.lpmm_peak_in.toFixed(2)}&quot;
+              </div>
+              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                {refs3km.lpmm_top_city ? `Peak near ${refs3km.lpmm_top_city}` : '3 km storm-core mean'}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Flash Flood (FFRI)</div>
+              <div className={`mt-0.5 font-mono text-base font-bold ${refs3km.ffri_peak_pct >= 20 ? 'text-rose-500' : 'text-slate-900 dark:text-white'}`}>
+                {refs3km.ffri_peak_pct}%
+              </div>
+              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                Exceeds AR FFG{refs3km.ari10_peak_pct > 0 ? ` · 10yr ARI ${refs3km.ari10_peak_pct}%` : ''}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Heavy Rain (24h)</div>
+              <div className="mt-0.5 font-mono text-base font-bold text-slate-900 dark:text-white">
+                &gt;1&quot;: {refs3km.apcp1_peak_pct}% · &gt;3&quot;: {refs3km.apcp3_peak_pct}%
+              </div>
+              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                &gt;2&quot;: {refs3km.apcp2_peak_pct}% · &gt;5&quot;: {refs3km.apcp5_peak_pct}%
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Heavy Snow (24h)</div>
+              <div className="mt-0.5 font-mono text-base font-bold text-slate-900 dark:text-white">
+                &gt;1&quot;: {refs3km.asnow1_peak_pct}% · &gt;3&quot;: {refs3km.asnow3_peak_pct}%
+              </div>
+              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                &gt;6&quot;: {refs3km.asnow6_peak_pct}% (3 km bands)
+              </div>
+            </div>
+          </div>
+          <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">{refs3km.status_note}</p>
+        </div>
+      )}
+
       {/* AI Precipitation Discussion */}
       {data && (
         <div className="rounded-xl border border-cyan-500/30 bg-cyan-950/20 dark:bg-cyan-950/30 px-4 py-3 flex items-start gap-2.5 text-sm">
@@ -761,7 +848,7 @@ export function PrecipPage({
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
                 bottomLeftOverlay={renderHoverHud(likelyHover, 'Most Likely')}
-                deps={[data, likelySurfaceUrl, rivers, showRivers, ero, showEro, wssi, showWssi]}
+                deps={[data, likelySurfaceUrl, rivers, showRivers, ero, showEro, wssi, showWssi, showRefs3km]}
                 renderOverlays={(map, grp) =>
                   renderSurfaceAndHover(likelySurfaceUrl, 'likely', setLikelyHover, map, grp)
                 }
@@ -780,7 +867,7 @@ export function PrecipPage({
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
                 bottomLeftOverlay={renderHoverHud(worstHover, 'Worst-Case')}
-                deps={[data, worstSurfaceUrl, rivers, showRivers, ero, showEro, wssi, showWssi]}
+                deps={[data, worstSurfaceUrl, rivers, showRivers, ero, showEro, wssi, showWssi, showRefs3km]}
                 renderOverlays={(map, grp) =>
                   renderSurfaceAndHover(worstSurfaceUrl, 'worst', setWorstHover, map, grp)
                 }

@@ -49,7 +49,7 @@ function edgeCacheTtl(pathname: string): number {
   if (pathname === "/api/rivers") return 900;
   if (pathname === "/api/aqi") return 1800;
   if (pathname === "/api/home") return 180;
-  if (pathname === "/api/precip" || pathname === "/api/severe") return 900;
+  if (pathname === "/api/precip" || pathname === "/api/severe" || pathname === "/api/refs") return 900;
   if (pathname === "/api/long-range") return 1800;
   if (pathname === "/api/ero" || pathname === "/api/wssi" || pathname === "/api/fire-weather") return 1800;
   if (pathname === "/api/drought" || pathname === "/api/wildfire") return 1800;

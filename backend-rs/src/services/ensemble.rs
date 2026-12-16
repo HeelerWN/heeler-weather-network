@@ -1102,6 +1102,11 @@ pub async fn fetch_domain_spatial_precip(
             } else {
                 5
             },
+            refs_lpmm_qpf_in: None,
+            refs_ffri_pct: None,
+            refs_apcp2_pct: None,
+            refs_asnow1_pct: None,
+            refs_asnow3_pct: None,
         });
     }
 
@@ -1375,6 +1380,12 @@ pub async fn fetch_ucar_gfs_domain_severe(
             end_time: None,
             peak_cape_jkg: peak_cape.round() as i32,
             peak_gust_mph: peak_gust.round() as i32,
+            refs_uh25_pct: None,
+            refs_uh75_pct: None,
+            refs_uh150_pct: None,
+            refs_maxref50_pct: None,
+            refs_cape1000_pct: None,
+            refs_hlcy200_pct: None,
         });
     }
 
@@ -1537,6 +1548,12 @@ pub async fn fetch_domain_spatial_severe(
             end_time: storm_times.last().cloned(),
             peak_cape_jkg: peak_cape.round() as i32,
             peak_gust_mph: peak_gust.round() as i32,
+            refs_uh25_pct: None,
+            refs_uh75_pct: None,
+            refs_uh150_pct: None,
+            refs_maxref50_pct: None,
+            refs_cape1000_pct: None,
+            refs_hlcy200_pct: None,
         });
     }
 

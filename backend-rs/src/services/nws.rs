@@ -2551,6 +2551,11 @@ pub async fn fetch_nws_spatial_precip_backup(
             worst_case_label: wc_label,
             dominant_type,
             prob_pct,
+            refs_lpmm_qpf_in: None,
+            refs_ffri_pct: None,
+            refs_apcp2_pct: None,
+            refs_asnow1_pct: None,
+            refs_asnow3_pct: None,
         });
     }
 

@@ -167,6 +167,48 @@ export interface HomeResponse {
   on_this_day?: OnThisDayWeather | null;
 }
 
+export interface RefsSevereSummary {
+  cycle_label: string;
+  members: number;
+  resolution_km: number;
+  day: number;
+  uh25_peak_pct: number;
+  uh75_peak_pct: number;
+  uh150_peak_pct: number;
+  top_city: string | null;
+  maxref50_peak_pct: number;
+  ltng_peak_pct: number;
+  cape1000_peak_pct: number;
+  cape2000_peak_pct: number;
+  hlcy200_peak_pct: number;
+  overlay_url: string | null;
+  bounds: [[number, number], [number, number]];
+  status_note: string;
+}
+
+export interface RefsPrecipSummary {
+  cycle_label: string;
+  members: number;
+  resolution_km: number;
+  lpmm_peak_in: number;
+  lpmm_top_city: string | null;
+  ffri_peak_pct: number;
+  ffri_top_city: string | null;
+  ari10_peak_pct: number;
+  ari100_peak_pct: number;
+  apcp1_peak_pct: number;
+  apcp2_peak_pct: number;
+  apcp3_peak_pct: number;
+  apcp5_peak_pct: number;
+  asnow1_peak_pct: number;
+  asnow3_peak_pct: number;
+  asnow6_peak_pct: number;
+  ffri_overlay_url: string | null;
+  snow_overlay_url: string | null;
+  bounds: [[number, number], [number, number]];
+  status_note: string;
+}
+
 export interface PrecipPoint {
   id: string;
   name: string;
@@ -182,6 +224,11 @@ export interface PrecipPoint {
   worst_case_label: string;
   dominant_type: string;
   prob_pct: number;
+  refs_lpmm_qpf_in?: number | null;
+  refs_ffri_pct?: number | null;
+  refs_apcp2_pct?: number | null;
+  refs_asnow1_pct?: number | null;
+  refs_asnow3_pct?: number | null;
 }
 
 export interface PrecipMapResponse {
@@ -192,6 +239,7 @@ export interface PrecipMapResponse {
   points: PrecipPoint[];
   max_most_likely_in: number;
   max_worst_case_in: number;
+  refs_3km?: RefsPrecipSummary | null;
 }
 
 export interface SeverePoint {
@@ -212,6 +260,12 @@ export interface SeverePoint {
   end_time: string | null;
   peak_cape_jkg: number;
   peak_gust_mph: number;
+  refs_uh25_pct?: number | null;
+  refs_uh75_pct?: number | null;
+  refs_uh150_pct?: number | null;
+  refs_maxref50_pct?: number | null;
+  refs_cape1000_pct?: number | null;
+  refs_hlcy200_pct?: number | null;
 }
 
 export interface MesoscaleDiscussion {
@@ -253,6 +307,7 @@ export interface SevereMapResponse {
   outlook_day?: number;
   mesoscale_discussions?: MesoscaleDiscussion[];
   storm_environment?: StormEnvironment | null;
+  refs_3km?: RefsSevereSummary | null;
 }
 
 export interface WpcEroResponse {

@@ -516,6 +516,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/home", get(home_handler))
         .route("/api/precip", get(precip_handler))
         .route("/api/severe", get(severe_handler))
+        .route("/api/refs", get(refs_handler))
         .route("/api/long-range", get(long_range_handler))
         .route("/api/ero", get(ero_handler))
         .route("/api/wssi", get(wssi_handler))
@@ -708,6 +709,8 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         state.cache.set(&key, &p, 10900);
                     }
                 }
+                // Pre-warm native 3 km NOAA REFS (14-member storm-scale ensemble) before Precip/Severe so visitors get instant cached hits
+                let _ = services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir).await;
                 let sev_key = format!("severe:day1:false:{}", dp);
                 if !(tick_count == 0 && state.cache.get_fresh::<Value>(&sev_key).is_some()) {
                     if let Ok(s) = build_severe_response(&state, 1, false).await {
@@ -1513,6 +1516,16 @@ async fn build_home_forecast(
                 rag_context = format!("{}{}", raob_line, rag_context);
             }
 
+            let cached_refs = services::refs::get_cached_refs(&state.cache);
+            if let Some(ref snap) = cached_refs {
+                if let Some(storm_note) = snap.ai_home_storm_note(&loc.id) {
+                    rag_context = format!(
+                        "ACTIVE 3 KM STORM-SCALE ENSEMBLE SIGNAL (NOAA REFS): {}\n{}",
+                        storm_note, rag_context
+                    );
+                }
+            }
+
             match services::ai_analyst::synthesize_daily_briefing(
                 &state.http,
                 &effective_cfg,
@@ -1581,6 +1594,12 @@ async fn build_home_forecast(
                     }
                     if let Some(ref sounding) = raob {
                         models_used.push(format!("Live {} Balloon Sounding (RAOB)", sounding.station_id));
+                    }
+                    if let Some(ref snap) = cached_refs {
+                        models_used.push(format!(
+                            "NOAA REFS 3km ({}-Member Storm-Scale Ensemble)",
+                            snap.members
+                        ));
                     }
                     if state.ml_mos.is_active() && data_tier == "open_meteo" {
                         models_used.push("Arkansas ML-MOS (LightGBM)".into());
@@ -1776,7 +1795,7 @@ async fn build_precip_response(
     pt: &str,
     simulate_ai_down: bool,
 ) -> anyhow::Result<PrecipMapResponse> {
-    let ((points, max_likely, max_worst), used_nws_qpf) = match services::ensemble::fetch_domain_spatial_precip(
+    let ((mut points, max_likely, max_worst), used_nws_qpf) = match services::ensemble::fetch_domain_spatial_precip(
         &state.http,
         &state.cache,
         tf,
@@ -1801,6 +1820,25 @@ async fn build_precip_response(
             (res, true)
         }
     };
+    let refs_snap = services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir)
+        .await
+        .ok();
+    if let Some(ref snap) = refs_snap {
+        for p in &mut points {
+            if let Some(cm) = snap.cities.get(&p.id) {
+                p.refs_lpmm_qpf_in = Some(cm.lpmm_qpf_d1_in);
+                p.refs_ffri_pct = Some(cm.ffri_d1);
+                p.refs_apcp2_pct = Some(cm.apcp2_d1);
+                p.refs_asnow1_pct = Some(cm.asnow1_d1);
+                p.refs_asnow3_pct = Some(cm.asnow3_d1);
+            }
+        }
+    }
+    let refs_precip_summary = refs_snap.as_ref().map(|s| s.precip_summary());
+    let refs_precip_note = refs_snap
+        .as_ref()
+        .map(|s| format!(" {}", s.ai_precip_facts()))
+        .unwrap_or_default();
     let mut effective_cfg = state.cfg.clone();
     if simulate_ai_down {
         effective_cfg.force_nws_failover = true;
@@ -1825,8 +1863,8 @@ async fn build_precip_response(
             &effective_cfg,
             &format!("{} ({}) precipitation", tf, pt),
             &format!(
-                "Max Most-Likely={:.2}\", Max Worst-Case={:.2}\". Sample cities: {}",
-                max_likely, max_worst, top_pts
+                "Max Most-Likely={:.2}\", Max Worst-Case={:.2}\". Sample cities: {}{}",
+                max_likely, max_worst, top_pts, refs_precip_note
             ),
         )
         .await
@@ -1859,22 +1897,29 @@ async fn build_precip_response(
             },
             fallback_reason: reason,
             generated_at: Utc::now().to_rfc3339(),
-            models_used: if used_nws_qpf {
-                vec!["NOAA NDFD/WPC Direct QPF Grid (Zero-Quota Backup)".into()]
-            } else {
-                vec![
-                    "NOAA GFS+HRRR".into(),
-                    "NOAA NBM 2.5km".into(),
-                    "ECMWF IFS (Euro)".into(),
-                    "DWD ICON".into(),
-                    "CMC RDPS+GEM".into(),
-                ]
+            models_used: {
+                let mut m = if used_nws_qpf {
+                    vec!["NOAA NDFD/WPC Direct QPF Grid (Zero-Quota Backup)".into()]
+                } else {
+                    vec![
+                        "NOAA GFS+HRRR".into(),
+                        "NOAA NBM 2.5km".into(),
+                        "ECMWF IFS (Euro)".into(),
+                        "DWD ICON".into(),
+                        "CMC RDPS+GEM".into(),
+                    ]
+                };
+                if let Some(ref snap) = refs_snap {
+                    m.push(format!("NOAA REFS 3km ({}-Member LPMM/FFRI)", snap.members));
+                }
+                m
             },
         },
         ai_summary,
         points,
         max_most_likely_in: max_likely,
         max_worst_case_in: max_worst,
+        refs_3km: refs_precip_summary,
     })
 }
 
@@ -2042,12 +2087,18 @@ async fn build_severe_response(
                     spc_category: s.spc_category,
                     peak_cape_jkg: 0,
                     peak_gust_mph: 0,
+                    refs_uh25_pct: None,
+                    refs_uh75_pct: None,
+                    refs_uh150_pct: None,
+                    refs_maxref50_pct: None,
+                    refs_cape1000_pct: None,
+                    refs_hlcy200_pct: None,
                 }
             })
             .collect()
     };
 
-    let (points, ucar_frz_ft, severe_source) = if day == 1 {
+    let (mut points, ucar_frz_ft, severe_source) = if day == 1 {
         // Tier 1 (Primary): Official NOAA/NCEP GFS 0.25° via UCAR/NSF THREDDS (zero Open-Meteo quota)
         match services::ensemble::fetch_ucar_gfs_domain_severe(&state.http, &state.cache, &spc).await {
             Ok((pts, frz)) => (pts, frz, "ucar_gfs"),
@@ -2225,14 +2276,49 @@ async fn build_severe_response(
         environment_note,
     });
 
+    let refs_snap = if day <= 2 {
+        services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir)
+            .await
+            .ok()
+    } else {
+        None
+    };
+    if let Some(ref snap) = refs_snap {
+        for p in &mut points {
+            if let Some(cm) = snap.cities.get(&p.id) {
+                if day == 1 {
+                    p.refs_uh25_pct = Some(cm.uh25_d1);
+                    p.refs_uh75_pct = Some(cm.uh75_d1);
+                    p.refs_uh150_pct = Some(cm.uh150_d1);
+                    p.refs_maxref50_pct = Some(cm.maxref50_d1);
+                    p.refs_cape1000_pct = Some(cm.cape1000_d1);
+                    p.refs_hlcy200_pct = Some(cm.hlcy200_d1);
+                } else if day == 2 && snap.has_day2 {
+                    p.refs_uh25_pct = Some(cm.uh25_d2);
+                    p.refs_uh75_pct = Some(cm.uh75_d2);
+                    p.refs_uh150_pct = Some(cm.uh150_d2);
+                    p.refs_maxref50_pct = Some(cm.maxref50_d2);
+                    p.refs_cape1000_pct = Some(cm.cape1000_d2);
+                    p.refs_hlcy200_pct = Some(cm.hlcy200_d2);
+                }
+            }
+        }
+    }
+    let refs_severe_summary = refs_snap.as_ref().and_then(|s| s.severe_summary(day));
+    let refs_severe_note = refs_snap
+        .as_ref()
+        .and_then(|s| s.ai_severe_facts(day))
+        .map(|f| format!(" {}", f))
+        .unwrap_or_default();
+
     let facts = if day == 1 {
         let raob_note = klzk_raob
             .as_ref()
             .map(|r| format!(" Live observed KLZK balloon sounding: {}.", r.summary))
             .unwrap_or_default();
         format!(
-            "SPC Day 1 Arkansas + 50mi peak Heeler severe probabilities: Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph. Active SPC Mesoscale Discussions: {}.{}",
-            max_t, max_w, max_h, max_cape, max_gust, mesoscale_discussions.len(), raob_note
+            "SPC Day 1 Arkansas + 50mi peak Heeler severe probabilities: Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph. Active SPC Mesoscale Discussions: {}.{}{}",
+            max_t, max_w, max_h, max_cape, max_gust, mesoscale_discussions.len(), raob_note, refs_severe_note
         )
     } else if day == 3 {
         format!(
@@ -2241,8 +2327,8 @@ async fn build_severe_response(
         )
     } else {
         format!(
-            "SPC Day 2 Convective Outlook for Arkansas + 50mi: Peak Tornado {}%, Wind {}%, Hail {}%.",
-            max_t, max_w, max_h
+            "SPC Day 2 Convective Outlook for Arkansas + 50mi: Peak Tornado {}%, Wind {}%, Hail {}%.{}",
+            max_t, max_w, max_h, refs_severe_note
         )
     };
 
@@ -2285,6 +2371,14 @@ async fn build_severe_response(
             models_used.push(format!("Live {} Balloon Sounding (RAOB)", sounding.station_id));
         }
     }
+    if let Some(ref snap) = refs_snap {
+        if day <= 2 && (day == 1 || snap.has_day2) {
+            models_used.push(format!(
+                "NOAA REFS 3km ({}-Member Storm-Scale Ensemble)",
+                snap.members
+            ));
+        }
+    }
 
     Ok(SevereMapResponse {
         meta: FailoverMeta {
@@ -2310,7 +2404,18 @@ async fn build_severe_response(
         outlook_day: day,
         mesoscale_discussions,
         storm_environment,
+        refs_3km: refs_severe_summary,
     })
+}
+
+async fn refs_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir).await {
+        Ok(snap) => (StatusCode::OK, Json(json!(snap))),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": format!("NOAA REFS 3km unavailable: {}", e)})),
+        ),
+    }
 }
 
 async fn drought_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -2543,9 +2648,10 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         failover_ready: true,
         archived_forecasts: state.cache.archived_count(),
         donation_url: state.cfg.donation_url.clone(),
-        disclaimer: "Heeler Weather Network provides independent probabilistic weather guidance synthesized from NOAA/NWS, NBM, NOAA AI-GFS/AI-GEFS, ECMWF IFS/AIFS (Euro), UK Met Office (UKMO), DWD ICON, CMC GEM, 182–203 member 4-center ensembles, live KLZK/KSGF/KSHV RAOB balloons, MET Norway, UCAR/NSF THREDDS NOAA GFS/RAP, SPC Day 1–3 & Mesoscale Discussions, WPC Excessive Rainfall Outlooks, NEXRAD Level II, NWPS river gauges, EPA AirNow/AR DEQ, USDM, and Arkansas Forestry data using local FOSS AI models. For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.".into(),
+        disclaimer: "Heeler Weather Network provides independent probabilistic weather guidance synthesized from NOAA/NWS, NBM, native 3 km NOAA REFS (14-member storm-scale ensemble), NOAA AI-GFS/AI-GEFS, ECMWF IFS/AIFS (Euro), UK Met Office (UKMO), DWD ICON, CMC GEM, 182–203 member 4-center ensembles, live KLZK/KSGF/KSHV RAOB balloons, MET Norway, UCAR/NSF THREDDS NOAA GFS/RAP, SPC Day 1–3 & Mesoscale Discussions, WPC Excessive Rainfall Outlooks, NEXRAD Level II, NWPS river gauges, EPA AirNow/AR DEQ, USDM, and Arkansas Forestry data using local FOSS AI models. For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.".into(),
         data_sources: vec![
             "NOAA / National Weather Service (api.weather.gov — 6 bordering WFOs: LZK, TSA, MEG, SHV, JAN, SGF + IBW Emergency/PDS alerts, HeatRisk, direct-sun WBGT & zero-quota gridpoint/QPF backup)".into(),
+            "Native 3 km NOAA REFS (14-Member Storm-Scale Ensemble — NOAA's operational successor to HREF via NOMADS GRIB2 byte-range extraction): 2–5 km Updraft Helicity supercell rotation swaths (MXUPHL >25/>75/>150 m²/s²), Official Flash Flood & Intense Rainfall Index (FFRI/PPFFG), Localized Probability-Matched Mean (LPMM) QPF, 3 km storm cores (>50 dBZ), CAPE/Helicity & heavy rain/snow bands".into(),
             "8-Model Physics + Dual-AI Hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, NOAA AI-GFS, ECMWF IFS (Euro), ECMWF AIFS (Euro AI), UK Met Office 10km, DWD ICON, CMC RDPS+GEM), 4-Year Arkansas LightGBM ML-MOS v2 Bias Calibration + Hours 1–10 Real-Time Ground-Truth Bias Nudging, 182-Member Short/Medium & 203-Member Days 8–14 4-Center Dual-AI Grand Ensembles (51 Euro IFS + 51 Euro AIFS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 21 CMC GEPS + 18 UKMO ENS) + MET Norway Global ECMWF Tier-3 backup".into(),
             "NOAA Storm Prediction Center (SPC Day 1–3 Convective Outlooks, Hatched Significant Severe, Live Mesoscale Discussions, Day 1–2 Fire Weather Outlooks & Local Storm Reports)".into(),
             "NOAA Weather Prediction Center (WPC Day 1–3 Excessive Rainfall Flash Flood Outlooks & Winter Storm Severity Index WSSI) & NOAA Climate Prediction Center (CPC Live 14-Day AO/NAO/PNA Teleconnections & 8–14 Day Temperature/Precipitation Outlooks)".into(),
