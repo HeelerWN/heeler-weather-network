@@ -1442,6 +1442,14 @@ pub async fn fetch_nearby_qc_citizen_obs(
 /// - Gate 6 safety: official FAA + USCRN stations ALWAYS hold >= 55% of the station vote (combined CWOP capped <= 45%),
 ///   and wind speed / sky description are derived strictly from official FAA ASOS/AWOS stations (never backyard anemometers)
 ///   with FAA 3-knot calm-sensor stall recovery intact.
+/// Optional live topographic elevation + cold-air drainage context passed into spatial interpolation.
+pub struct TopoBlendContext<'a> {
+    pub target_topo: &'a crate::services::topo::TopoProfile,
+    pub station_topos: &'a std::collections::HashMap<String, crate::services::topo::TopoProfile>,
+    pub regime: &'a crate::services::topo::LiveTopoRegime,
+}
+
+#[allow(dead_code)]
 pub fn synthesize_spatial_obs(
     lat: f64,
     lon: f64,
@@ -1450,6 +1458,28 @@ pub fn synthesize_spatial_obs(
     primary_nws_obs: Option<&NwsObs>,
     model_local_temp_f: Option<f64>,
     model_local_wind_mph: Option<f64>,
+) -> Option<(NwsObs, String)> {
+    synthesize_spatial_obs_with_topo(
+        lat,
+        lon,
+        mesh,
+        primary_station_id,
+        primary_nws_obs,
+        model_local_temp_f,
+        model_local_wind_mph,
+        None,
+    )
+}
+
+pub fn synthesize_spatial_obs_with_topo(
+    lat: f64,
+    lon: f64,
+    mesh: &[DomainStationObs],
+    primary_station_id: Option<&str>,
+    primary_nws_obs: Option<&NwsObs>,
+    model_local_temp_f: Option<f64>,
+    model_local_wind_mph: Option<f64>,
+    topo_ctx: Option<&TopoBlendContext<'_>>,
 ) -> Option<(NwsObs, String)> {
     let mut ranked: Vec<(f64, DomainStationObs)> = mesh
         .iter()
@@ -1555,7 +1585,30 @@ pub fn synthesize_spatial_obs(
             if !single_airport_outlier {
                 let mut out_obs = faa0.obs.clone();
                 recover_calm_stall_wind(&mut out_obs, Some(&faa0.station_id));
-                return Some((out_obs, faa0.station_id.clone()));
+                let mut lbl = faa0.station_id.clone();
+                // Even within 4 mi of an airport, adjust if the target sits >= 120 ft higher/lower (ridge overlooking valley runway)
+                if let (Some(tctx), Some(raw_t)) = (topo_ctx, out_obs.temp_f) {
+                    if let Some(st_topo) = tctx.station_topos.get(&faa0.station_id) {
+                        if (tctx.target_topo.elev_ft - st_topo.elev_ft).abs() >= 120.0 {
+                            let adj_t = crate::services::topo::adjust_station_temp_for_topo(
+                                raw_t,
+                                faa0.obs.wind_mph,
+                                st_topo,
+                                tctx.target_topo,
+                                out_obs.wind_mph.or(model_local_wind_mph),
+                                tctx.regime,
+                            );
+                            if (adj_t - raw_t).abs() >= 0.5 {
+                                out_obs.temp_f = Some(adj_t);
+                                if let Some(dp) = out_obs.dewpoint_f {
+                                    out_obs.dewpoint_f = Some(dp.min(adj_t));
+                                }
+                                lbl = format!("{} + Topo", lbl);
+                            }
+                        }
+                    }
+                }
+                return Some((out_obs, lbl));
             }
         }
     }
@@ -1612,8 +1665,18 @@ pub fn synthesize_spatial_obs(
         1.0
     };
 
+    // Estimate target FAA wind first so topographic cold-pool damping knows if air is calm vs mixed
+    let est_target_wind: Option<f64> = if d_faa <= 15.0 {
+        nearest_faa
+            .and_then(|(_, s)| s.obs.wind_mph)
+            .or(model_local_wind_mph)
+    } else {
+        model_local_wind_mph.or_else(|| nearest_faa.and_then(|(_, s)| s.obs.wind_mph))
+    };
+
     let mut w_temp = 0.0;
     let mut t_sum = 0.0;
+    let mut t_raw_sum = 0.0;
     let mut w_dew = 0.0;
     let mut d_sum = 0.0;
     let mut w_rh = 0.0;
@@ -1630,8 +1693,25 @@ pub fn synthesize_spatial_obs(
         if st.kind == StationKind::CitizenCwop {
             w *= cwop_scale;
         }
-        if let Some(t) = st.obs.temp_f {
-            t_sum += t * w;
+        if let Some(raw_t) = st.obs.temp_f {
+            let eff_t = if let Some(tctx) = topo_ctx {
+                if let Some(st_topo) = tctx.station_topos.get(&st.station_id) {
+                    crate::services::topo::adjust_station_temp_for_topo(
+                        raw_t,
+                        st.obs.wind_mph,
+                        st_topo,
+                        tctx.target_topo,
+                        est_target_wind,
+                        tctx.regime,
+                    )
+                } else {
+                    raw_t
+                }
+            } else {
+                raw_t
+            };
+            t_sum += eff_t * w;
+            t_raw_sum += raw_t * w;
             w_temp += w;
         }
         if let Some(dw) = st.obs.dewpoint_f {
@@ -1690,6 +1770,7 @@ pub fn synthesize_spatial_obs(
     }
 
     let idw_temp = t_sum / w_temp;
+    let topo_shift_abs = ((t_sum - t_raw_sum) / w_temp).abs();
 
     // Smooth graduated terrain model weight:
     // 0% at 4 mi -> 20% at 15 mi -> 45% at 50+ mi (always clamped ±8°F around ground-truth station blend)
@@ -1757,6 +1838,9 @@ pub fn synthesize_spatial_obs(
     }
     if model_local_temp_f.is_some() && model_w >= 0.12 {
         parts.push("2.5km".to_string());
+    }
+    if topo_ctx.is_some() && topo_shift_abs >= 0.5 {
+        parts.push("Topo".to_string());
     }
     let label = if parts.is_empty() {
         fallback_nearest.station_id.clone()

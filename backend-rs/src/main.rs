@@ -1184,7 +1184,21 @@ async fn resolve_live_obs_for_location(
             }
             combined.extend(cwop_vetted);
 
-            if let Some(res) = services::nws::synthesize_spatial_obs(
+            let target_topo =
+                services::topo::lookup_point_topo(&state.cfg.data_dir, loc.lat, loc.lon);
+            let station_topos =
+                services::topo::lookup_station_topo_map(&state.cfg.data_dir, &combined);
+            let live_regime = services::topo::compute_live_topo_regime(&combined, &station_topos);
+            let topo_ctx = match (&target_topo, &live_regime) {
+                (Some(tt), Some(reg)) => Some(services::nws::TopoBlendContext {
+                    target_topo: tt,
+                    station_topos: &station_topos,
+                    regime: reg,
+                }),
+                _ => None,
+            };
+
+            if let Some(res) = services::nws::synthesize_spatial_obs_with_topo(
                 loc.lat,
                 loc.lon,
                 &combined,
@@ -1192,6 +1206,7 @@ async fn resolve_live_obs_for_location(
                 primary_obs.as_ref(),
                 model_local_temp_f,
                 model_local_wind_mph,
+                topo_ctx.as_ref(),
             ) {
                 return Some(res);
             }
