@@ -57,6 +57,16 @@ function edgeCacheTtl(pathname: string): number {
   return 0;
 }
 
+function isStaticEdgePath(pathname: string): boolean {
+  return (
+    pathname === "/api/locations" ||
+    pathname === "/api/radar/meta" ||
+    pathname === "/api/domain-geojson" ||
+    pathname === "/api/push/vapid-key" ||
+    pathname.startsWith("/api/radar/image/")
+  );
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (request.method === "OPTIONS") {
@@ -66,6 +76,7 @@ export default {
     const url = new URL(request.url);
     const cache = (caches as unknown as { default: Cache }).default;
     const ttl = request.method === "GET" ? edgeCacheTtl(url.pathname) : 0;
+    const isStatic = isStaticEdgePath(url.pathname);
     const isManualRefresh =
       url.searchParams.has("live_refresh") || url.searchParams.has("force_refresh");
     const cacheKey = new Request(url.toString(), { method: "GET" });
@@ -76,6 +87,11 @@ export default {
       if (hit) {
         const hdrs = new Headers(hit.headers);
         hdrs.set("X-Heeler-Edge-Cache", "HIT");
+        // Never allow Cloudflare's 4-hour default Browser Cache TTL (14400s) to hold stale
+        // live temps, alerts, or NEXRAD radar scans in a visitor's phone/desktop disk cache!
+        if (!isStatic) {
+          hdrs.set("Cache-Control", "no-cache, no-store, must-revalidate");
+        }
         return new Response(hit.body, { status: hit.status, headers: hdrs });
       }
     }
@@ -109,21 +125,29 @@ export default {
       clearTimeout(timer);
 
       if (originResp.ok) {
-        const headers = new Headers(originResp.headers);
-        Object.entries(CORS_HEADERS).forEach(([k, v]) => headers.set(k, v));
-        headers.set("X-Heeler-Origin", "home-rust-ai");
-        headers.set("X-Heeler-Edge-Cache", isManualRefresh ? "BYPASS" : "MISS");
-        if (isManualRefresh) {
-          headers.set("Cache-Control", "no-store");
-        } else if (ttl > 0) {
-          const swr = url.pathname === "/api/home" ? 120 : ttl * 2;
-          headers.set("Cache-Control", `public, max-age=${ttl}, stale-while-revalidate=${swr}`);
+        const bodyBytes = await originResp.arrayBuffer();
+        const clientHeaders = new Headers(originResp.headers);
+        Object.entries(CORS_HEADERS).forEach(([k, v]) => clientHeaders.set(k, v));
+        clientHeaders.set("X-Heeler-Origin", "home-rust-ai");
+        clientHeaders.set("X-Heeler-Edge-Cache", isManualRefresh ? "BYPASS" : "MISS");
+
+        if (isStatic && !isManualRefresh) {
+          clientHeaders.set("Cache-Control", `public, max-age=${ttl}`);
+        } else {
+          clientHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate");
         }
-        const outResp = new Response(originResp.body, { status: originResp.status, headers });
+
         if (ttl > 0 && !isManualRefresh) {
-          ctx.waitUntil(cache.put(cacheKey, outResp.clone()));
+          const edgeHeaders = new Headers(clientHeaders);
+          edgeHeaders.set("Cache-Control", `public, s-maxage=${ttl}, max-age=${ttl}`);
+          ctx.waitUntil(
+            cache.put(
+              cacheKey,
+              new Response(bodyBytes.slice(0), { status: originResp.status, headers: edgeHeaders })
+            )
+          );
         }
-        return outResp;
+        return new Response(bodyBytes, { status: originResp.status, headers: clientHeaders });
       }
     } catch {
       // Origin unreachable or timed out — fall through to live Cloudflare Edge NWS Failover

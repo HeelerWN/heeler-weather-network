@@ -42,12 +42,24 @@ async function fetchWithTimeout(url: string, init?: RequestInit, timeoutMs = 300
   }
 }
 
+function isStaticApiPath(path: string): boolean {
+  return (
+    path.startsWith('/api/locations') ||
+    path.startsWith('/api/domain-geojson') ||
+    path.startsWith('/api/radar/meta') ||
+    path.startsWith('/api/push/vapid-key')
+  );
+}
+
 async function getJson<T>(path: string, bypassCache = false): Promise<T> {
   const base = getApiBase();
   const effectivePath = bypassCache
     ? `${path}${path.includes('?') ? '&' : '?'}live_refresh=1&_t=${Date.now()}`
     : path;
-  const init: RequestInit | undefined = bypassCache ? { cache: 'no-store' } : undefined;
+  // Always disable browser disk caching on dynamic weather/radar/alert endpoints so phones and
+  // desktop WebViews never display stale cached temperatures or warnings.
+  const init: RequestInit | undefined =
+    bypassCache || !isStaticApiPath(path) ? { cache: 'no-store' } : undefined;
   try {
     const res = await fetchWithTimeout(`${base}${effectivePath}`, init);
     if (!res.ok) {
