@@ -88,7 +88,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
           terrain blending, FAA-only wind protection, and 30-day Arkansas verification), pairs them directly with official NOAA NEXRAD Level II dual-pol radar (with live beam
           height) and our custom PyTorch-trained Heeler AI 0–2 Hour Arkansas NEXRAD Storm Nowcaster (trained on 42 multi-season Arkansas tornado, supercell &amp; flash-flood outbreaks using 1 km NOAA MRMS + USGS DEM terrain — outperforming classical optical-flow advection by +20.6% Rain CSI and +92% Severe-Core CSI on unseen 2025–2026 outbreaks), SPC Day 1–3 outlooks &amp; Mesoscale Discussions, WPC Flash Flood outlooks, UCAR/NOAA GFS severe
           diagnostics, and EPA AirNow/Arkansas DEQ air-quality monitors, and synthesizes plain-English briefings using
-          our custom Arkansas-trained FOSS meteorologist LLM (heeler-met:14b-v3 + 50-chunk 6-WFO Meteorology RAG) on self-hosted
+          our custom Arkansas-trained FOSS meteorologist LLM (heeler-met:14b-v3 + 51-chunk 6-WFO Meteorology RAG + live 0–2 hr AI radar nowcast context) on self-hosted
           hardware running a Rust backend.
         </p>
 

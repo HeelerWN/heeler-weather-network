@@ -527,6 +527,23 @@ CURATED_PLAYBOOKS = [
             "snow bands that coarser global models smooth away."
         ),
     },
+    {
+        "id": "ar-ai-nowcast-2hr-radar",
+        "topic": "Interpreting Heeler AI 0–2 Hour NEXRAD Radar Storm Nowcast (Motion, Cores & 2-Hr Rain)",
+        "regimes": ["severe", "flood", "precip", "rain", "tornado", "storm", "general"],
+        "source": "Heeler Weather Network Phase 3 Operational Guidance (ArkansasRadarNowcastNet / NOAA MRMS 1 km RALA)",
+        "content": (
+            "Heeler's Phase 3 AI radar nowcaster (ArkansasRadarNowcastNet) projects live 1 km NOAA MRMS NEXRAD "
+            "reflectivity out 0–2 hours in 15-minute steps using learned semi-Lagrangian storm motion plus residual "
+            "growth/decay. When live nowcast notes are present (>=30 dBZ over Arkansas), translate motion and trend "
+            "into plain-English timing: slow-moving or training echoes (<20 mph) with localized 2-hr radar rainfall "
+            ">=1.0–2.0\" rapidly elevate flash-flood risk along Ozark/Ouachita hollows, low-water crossings, and urban "
+            "creeks; fast-moving >=45–50+ dBZ cores (>40 mph) point to quick-hitting damaging wind, hail, or QLCS "
+            "spin-up timing with shorter lead time. Use the AI radar nowcast strictly for near-term 0–2 hr arrival "
+            "and trend context—never over-extrapolate past 2 hours, never invent radar cells when skies are quiet, "
+            "and always defer immediate life-safety actions to official NWS warnings."
+        ),
+    },
 ]
 
 

@@ -1598,6 +1598,15 @@ async fn build_home_forecast(
                 }
             }
 
+            if let Some(nowcast_snap) = services::nowcast::get_cached_nowcast(&state.cache) {
+                if let Some(nowcast_note) = nowcast_snap.ai_nowcast_note() {
+                    rag_context = format!(
+                        "LIVE 0-2 HR AI RADAR NOWCAST (HEELER NEXRAD): {}\n{}",
+                        nowcast_note, rag_context
+                    );
+                }
+            }
+
             match services::ai_analyst::synthesize_daily_briefing(
                 &state.http,
                 &effective_cfg,
@@ -1914,6 +1923,14 @@ async fn build_precip_response(
         .as_ref()
         .map(|s| format!(" {}", s.ai_precip_facts()))
         .unwrap_or_default();
+    let nowcast_precip_note = if tf == "1d" {
+        services::nowcast::get_cached_nowcast(&state.cache)
+            .and_then(|n| n.ai_nowcast_note())
+            .map(|note| format!(" Live 0-2 hr AI radar nowcast: {}", note))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let mut effective_cfg = state.cfg.clone();
     if simulate_ai_down {
         effective_cfg.force_nws_failover = true;
@@ -1938,8 +1955,8 @@ async fn build_precip_response(
             &effective_cfg,
             &format!("{} ({}) precipitation", tf, pt),
             &format!(
-                "Max Most-Likely={:.2}\", Max Worst-Case={:.2}\". Sample cities: {}{}",
-                max_likely, max_worst, top_pts, refs_precip_note
+                "Max Most-Likely={:.2}\", Max Worst-Case={:.2}\". Sample cities: {}{}{}",
+                max_likely, max_worst, top_pts, refs_precip_note, nowcast_precip_note
             ),
         )
         .await
@@ -2400,9 +2417,13 @@ async fn build_severe_response(
             .as_ref()
             .map(|r| format!(" Live observed KLZK balloon sounding: {}.", r.summary))
             .unwrap_or_default();
+        let nowcast_note = services::nowcast::get_cached_nowcast(&state.cache)
+            .and_then(|n| n.ai_nowcast_note())
+            .map(|note| format!(" Live 0-2 hr AI radar nowcast: {}", note))
+            .unwrap_or_default();
         format!(
-            "SPC Day 1 Arkansas + 50mi peak Heeler severe probabilities: Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph. Active SPC Mesoscale Discussions: {}.{}{}",
-            max_t, max_w, max_h, max_cape, max_gust, mesoscale_discussions.len(), raob_note, refs_severe_note
+            "SPC Day 1 Arkansas + 50mi peak Heeler severe probabilities: Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph. Active SPC Mesoscale Discussions: {}.{}{}{}",
+            max_t, max_w, max_h, max_cape, max_gust, mesoscale_discussions.len(), raob_note, refs_severe_note, nowcast_note
         )
     } else if day == 3 {
         format!(
@@ -2762,7 +2783,7 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             "Iowa Environmental Mesonet (IEM) & Multi-Network Arkansas Ground Truth — 5-Minute Live 110+ Station ASOS/AWOS Mesh, 37 Official ARDOT RWIS Highway Weather Stations, NOAA NCEI USCRN Batesville Research Station, Twice-Daily Live KLZK/KSGF/KSHV Weather Balloon Soundings (RAOB) & Audited Arkansas CWOP Citizen Stations (strict 6-gate automated spatial/dewpoint/model QC, graduated 4–15 mi terrain blending & FAA-only wind protection), Rolling 30-Day AR_ASOS Verification Archive & Backup Storm-Based Warnings Mirror".into(),
             "U.S. Drought Monitor (NDMC / drought.gov) & Arkansas Department of Agriculture — Forestry Division (Wildfire Danger & County Burn Bans)".into(),
             "OpenStreetMap (ODbL 1.0) Basemaps, U.S. Census TIGER/Line Boundaries & 100% FOSS RFC 8291/8292 Web Push Alerts (zero ad/tracking SDKs)".into(),
-            "Local FOSS Meteorologist LLM (Ollama MIT on Fedora 45: custom QLoRA fine-tuned heeler-met:14b-v3 trained on all 6 bordering Arkansas WFO AFDs, WPC Flash-Flood MPDs, SPC MDs, NOAA CPC Extended Discussions & Observed KLZK/KSGF/KSHV RAOB Soundings + 50-chunk Arkansas Operational Meteorology RAG, with gemma4:26b, qwen3.6:35b & qwen3.5:4b automatic failover) — 100% Autonomous 24/7 Scheduler".into(),
+            "Local FOSS Meteorologist LLM (Ollama MIT on Fedora 45: custom QLoRA fine-tuned heeler-met:14b-v3 trained on all 6 bordering Arkansas WFO AFDs, WPC Flash-Flood MPDs, SPC MDs, NOAA CPC Extended Discussions & Observed KLZK/KSGF/KSHV RAOB Soundings + 51-chunk Arkansas Operational Meteorology RAG + live Phase 3 0–2 hr AI radar nowcast context, with gemma4:26b, qwen3.6:35b & qwen3.5:4b automatic failover) — 100% Autonomous 24/7 Scheduler".into(),
         ],
         verification: Some(scorecard),
     })

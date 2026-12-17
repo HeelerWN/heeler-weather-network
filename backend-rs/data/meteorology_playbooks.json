@@ -453,5 +453,20 @@
     ],
     "source": "NOAA WPC / NCEP 3 km REFS FFRI & LPMM Operational Guidance",
     "content": "Standard ensemble means smear out localized convective downpours. NOAA REFS Localized Probability-Matched Mean (LPMM) QPF preserves realistic 3 km convective rainfall peaks (2\u20136\" training bands) that trigger flash flooding in Ozark/Ouachita hollows and urban Arkansas creeks. The Flash Flood & Intense Rainfall Index (FFRI / PPFFG) directly measures the 3 km probability that rainfall exceeds local 1-hr, 3-hr, or 6-hr Flash Flood Guidance (>=20% warrants elevated flood awareness; >=40% or >10-yr/100-yr ARI signals dangerous flash flooding). In winter storms, 3 km REFS >1\" / >3\" / >6\" snow probabilities pinpoint narrow mesoscale heavy snow bands that coarser global models smooth away."
+  },
+  {
+    "id": "ar-ai-nowcast-2hr-radar",
+    "topic": "Interpreting Heeler AI 0\u20132 Hour NEXRAD Radar Storm Nowcast (Motion, Cores & 2-Hr Rain)",
+    "regimes": [
+      "severe",
+      "flood",
+      "precip",
+      "rain",
+      "tornado",
+      "storm",
+      "general"
+    ],
+    "source": "Heeler Weather Network Phase 3 Operational Guidance (ArkansasRadarNowcastNet / NOAA MRMS 1 km RALA)",
+    "content": "Heeler's Phase 3 AI radar nowcaster (ArkansasRadarNowcastNet) projects live 1 km NOAA MRMS NEXRAD reflectivity out 0\u20132 hours in 15-minute steps using learned semi-Lagrangian storm motion plus residual growth/decay. When live nowcast notes are present (>=30 dBZ over Arkansas), translate motion and trend into plain-English timing: slow-moving or training echoes (<20 mph) with localized 2-hr radar rainfall >=1.0\u20132.0\" rapidly elevate flash-flood risk along Ozark/Ouachita hollows, low-water crossings, and urban creeks; fast-moving >=45\u201350+ dBZ cores (>40 mph) point to quick-hitting damaging wind, hail, or QLCS spin-up timing with shorter lead time. Use the AI radar nowcast strictly for near-term 0\u20132 hr arrival and trend context\u2014never over-extrapolate past 2 hours, never invent radar cells when skies are quiet, and always defer immediate life-safety actions to official NWS warnings."
   }
 ]
