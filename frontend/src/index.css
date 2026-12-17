@@ -16,6 +16,24 @@
   font-family: 'Newsreader Variable', Georgia, 'Times New Roman', serif;
 }
 
+/* Website-only top blank spacer so phone status-bar / top-edge blur never obscures the header
+   when no county-specific NWS alert bar is active. Hidden on fine-pointer desktop browsers. */
+.heeler-web-top-spacer {
+  display: none;
+  height: 44px;
+}
+.heeler-web-top-spacer-force {
+  display: block;
+}
+@media (max-width: 1023px), (pointer: coarse) {
+  .heeler-web-top-spacer {
+    display: block;
+  }
+}
+.heeler-safe-top-bar {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
 /* RadarScope-grade crisp nearest-neighbor polar radar gate rendering (zero bilinear blur!) */
 .heeler-radar-crisp {
   image-rendering: -moz-crisp-edges;

@@ -1280,28 +1280,43 @@ export function App() {
       local_match: alertMatchesLocation(a.area_desc, activeCountyName, activeTownName, activeStateCode),
     }));
   }, [liveAlerts, homeData?.alerts, activeCountyName, activeTownName, activeStateCode]);
+  const hasLocalAlert = useMemo(() => effectiveAlerts.some((a) => a.local_match), [effectiveAlerts]);
+
+  // Website-only blank top bar when no county alert is active, so phone OS/browser top-edge blur
+  // never covers the Heeler Weather Network header (never rendered in the native desktop app).
+  const webBlankTopBar =
+    !isDesktopApp && !hasLocalAlert ? (
+      <div
+        aria-hidden="true"
+        className={`heeler-web-top-spacer ${
+          isMobileOrTablet ? 'heeler-web-top-spacer-force' : ''
+        } w-full border-b border-[#e2dcd0]/70 dark:border-[#2b2e35]/80 bg-[#faf8f4]/95 dark:bg-[#181a1e]/95`}
+      />
+    ) : null;
 
   return (
     <div className="min-h-screen overflow-x-clip bg-[#f6f3ec] dark:bg-[#141517] text-[#1f1d1a] dark:text-[#edeae3] transition-colors flex flex-col">
       {/* Desktop: Warning Bar + Header stay sticky together. Phone/Tablet: ONLY Warning Bar stays sticky; Header stays at page top so it never blocks half the screen. */}
       {isMobileOrTablet ? (
         <>
-          <div className="sticky top-0 z-[1000] backdrop-blur-md">
+          <div className="sticky top-0 z-[1000] backdrop-blur-md heeler-safe-top-bar bg-[#faf8f4]/95 dark:bg-[#181a1e]/95">
             <AlertBar
               alerts={effectiveAlerts}
               locationLabel={locationLabel}
               countyLabel={activeCountyLabel}
             />
           </div>
+          {webBlankTopBar}
           {headerElement}
         </>
       ) : (
-        <div className="sticky top-0 z-[1000] backdrop-blur-md">
+        <div className="sticky top-0 z-[1000] backdrop-blur-md heeler-safe-top-bar bg-[#faf8f4]/95 dark:bg-[#181a1e]/95">
           <AlertBar
             alerts={effectiveAlerts}
             locationLabel={locationLabel}
             countyLabel={activeCountyLabel}
           />
+          {webBlankTopBar}
           {headerElement}
         </div>
       )}
