@@ -169,6 +169,44 @@ impl CacheStore {
         payload.and_then(|p| serde_json::from_str(&p).ok())
     }
 
+    /// Returns `(value, age_secs)` for an existing cache entry regardless of TTL,
+    /// enabling bounded Stale-While-Revalidate (SWR) on `/api/home`.
+    pub fn get_stale_with_age<T: DeserializeOwned>(&self, key: &str) -> Option<(T, i64)> {
+        let conn = self.conn.lock().ok()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT payload, updated_at FROM kv_cache WHERE key = ?1")
+            .ok()?;
+        let row: Option<(String, i64)> = stmt
+            .query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .ok();
+        let (payload, updated_at) = row?;
+        let parsed = serde_json::from_str(&payload).ok()?;
+        let age = (Utc::now().timestamp() - updated_at).max(0);
+        Some((parsed, age))
+    }
+
+    /// Returns the most recently updated entry matching `prefix%` (e.g. `home:pt-35.20--91.95:primary:`)
+    /// so daypart transitions (evening -> night -> morning) can still serve SWR instantaneously.
+    pub fn get_latest_by_prefix_with_age<T: DeserializeOwned>(
+        &self,
+        prefix: &str,
+    ) -> Option<(T, i64)> {
+        let conn = self.conn.lock().ok()?;
+        let like_pat = format!("{}%", prefix);
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT payload, updated_at FROM kv_cache WHERE key LIKE ?1 ORDER BY updated_at DESC LIMIT 1",
+            )
+            .ok()?;
+        let row: Option<(String, i64)> = stmt
+            .query_row(params![like_pat], |r| Ok((r.get(0)?, r.get(1)?)))
+            .ok();
+        let (payload, updated_at) = row?;
+        let parsed = serde_json::from_str(&payload).ok()?;
+        let age = (Utc::now().timestamp() - updated_at).max(0);
+        Some((parsed, age))
+    }
+
     pub fn set<T: Serialize>(&self, key: &str, value: &T, ttl_secs: i64) {
         let Ok(payload) = serde_json::to_string(value) else {
             return;

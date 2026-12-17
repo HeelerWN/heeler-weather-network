@@ -48,6 +48,7 @@ pub async fn resolve_point_location(
             .get(&url)
             .header("User-Agent", user_agent)
             .header("Accept", "application/geo+json")
+            .timeout(std::time::Duration::from_secs(5))
             .send()
             .await
         {

@@ -345,6 +345,7 @@ struct AppState {
     traffic: RwLock<TrafficState>,
     rate_limiter: EphemeralRateLimiter,
     radar_sem: Arc<tokio::sync::Semaphore>,
+    home_inflight: std::sync::Mutex<std::collections::HashSet<String>>,
     domain_geojson: Arc<Value>,
 }
 
@@ -575,6 +576,7 @@ async fn main() -> anyhow::Result<()> {
         traffic: RwLock::new(initial_traffic),
         rate_limiter: EphemeralRateLimiter::new(),
         radar_sem: Arc::new(tokio::sync::Semaphore::new(4)),
+        home_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
         domain_geojson,
     });
 
@@ -1086,13 +1088,14 @@ async fn home_handler(
         (l, rn, rc, rla, rlo)
     };
 
+    let mode_tag = if allow_simulate_down {
+        "failover"
+    } else {
+        "primary"
+    };
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
-    let cache_key = format!(
-        "home:{}:{}:{}",
-        loc.id,
-        if allow_simulate_down { "failover" } else { "primary" },
-        dp
-    );
+    let cache_key = format!("home:{}:{}:{}", loc.id, mode_tag, dp);
+    let prefix_key = format!("home:{}:{}:", loc.id, mode_tag);
 
     if !allow_force_refresh {
         if let Some(mut cached) = state.cache.get_fresh::<HomeResponse>(&cache_key) {
@@ -1104,19 +1107,74 @@ async fn home_handler(
             refresh_live_current_conditions(&state, &mut cached).await;
             return (StatusCode::OK, Json(json!(cached)));
         }
+
+        // Stale-While-Revalidate (SWR): if we have a cached forecast for this location (<12h old,
+        // including the immediately preceding daypart across midnight/morning flips), serve it
+        // instantaneously with fresh 5-min live temperatures & alerts while refreshing in a
+        // detached background task that cannot be canceled if the client disconnects!
+        if !allow_simulate_down {
+            let swr_hit = state
+                .cache
+                .get_stale_with_age::<HomeResponse>(&cache_key)
+                .or_else(|| state.cache.get_latest_by_prefix_with_age::<HomeResponse>(&prefix_key))
+                .filter(|(_, age)| *age <= 43_200);
+            if let Some((mut stale, _)) = swr_hit {
+                let should_spawn = state
+                    .home_inflight
+                    .lock()
+                    .map(|mut set| set.insert(cache_key.clone()))
+                    .unwrap_or(false);
+                if should_spawn {
+                    let bg_state = Arc::clone(&state);
+                    let bg_key = cache_key.clone();
+                    let bg_loc = loc.clone();
+                    tokio::spawn(async move {
+                        match build_home_forecast(&bg_state, bg_loc, false).await {
+                            Ok(resp) => {
+                                bg_state.cache.set(&bg_key, &resp, 3600);
+                            }
+                            Err(e) => {
+                                warn!("Background SWR refresh for {} failed: {}", bg_key, e);
+                            }
+                        }
+                        if let Ok(mut set) = bg_state.home_inflight.lock() {
+                            set.remove(&bg_key);
+                        }
+                    });
+                }
+                stale.location.name = req_name;
+                stale.location.county = req_county;
+                stale.location.lat = req_lat;
+                stale.location.lon = req_lon;
+                refresh_live_current_conditions(&state, &mut stale).await;
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+        }
     }
 
-    match build_home_forecast(&state, loc, allow_simulate_down).await {
-        Ok(mut resp) => {
-            let ttl = if allow_simulate_down { 300 } else { 3600 };
-            state.cache.set(&cache_key, &resp, ttl);
+    // Run cold builds inside a detached task so even if a mobile user taps Refresh mid-load,
+    // the forecast finishes writing to SQLite and the immediate retry returns in ~0.25s!
+    let ttl = if allow_simulate_down { 300 } else { 3600 };
+    let build_state = Arc::clone(&state);
+    let build_key = cache_key.clone();
+    let build_loc = loc.clone();
+    let build_handle = tokio::spawn(async move {
+        let res = build_home_forecast(&build_state, build_loc, allow_simulate_down).await;
+        if let Ok(ref resp) = res {
+            build_state.cache.set(&build_key, resp, ttl);
+        }
+        res
+    });
+
+    match build_handle.await {
+        Ok(Ok(mut resp)) => {
             resp.location.name = req_name;
             resp.location.county = req_county;
             resp.location.lat = req_lat;
             resp.location.lon = req_lon;
             (StatusCode::OK, Json(json!(resp)))
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             if let Some(mut stale) = state.cache.get_stale::<HomeResponse>(&cache_key) {
                 stale.location.name = req_name;
                 stale.location.county = req_county;
@@ -1130,6 +1188,10 @@ async fn home_handler(
                 Json(json!({"error": format!("Both Heeler AI and NWS failover failed: {}", err)})),
             )
         }
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("Forecast task failed: {}", join_err)})),
+        ),
     }
 }
 
@@ -1613,12 +1675,36 @@ async fn build_home_forecast(
     simulate_ai_down: bool,
 ) -> anyhow::Result<HomeResponse> {
     let raob_site = services::raob::sounding_site_for_wfo(&loc.wfo);
-    let (alerts, obs_pair, afd, spc, raob) = tokio::join!(
+    let today_central_date = {
+        let now_u = Utc::now();
+        let off = services::solar::us_central_offset_hours_utc(now_u);
+        (now_u + chrono::Duration::hours(off as i64))
+            .format("%Y-%m-%d")
+            .to_string()
+    };
+    let (alerts, obs_pair, afd, spc, raob, prewarmed_history, _) = tokio::join!(
         get_cached_domain_alerts(state, &loc),
         resolve_live_obs_for_location(state, &loc, None, None),
         get_cached_afd(state, &loc.wfo),
         get_cached_spc_day1(state),
         services::raob::fetch_latest_raob(&state.http, &state.cache, raob_site),
+        services::history::fetch_on_this_day(
+            &state.http,
+            &state.cache,
+            &state.cfg.nws_user_agent,
+            &today_central_date,
+        ),
+        async {
+            if !simulate_ai_down && !state.cfg.force_nws_failover {
+                services::ensemble::prewarm_point_open_meteo(
+                    &state.http,
+                    &state.cache,
+                    loc.lat,
+                    loc.lon,
+                )
+                .await;
+            }
+        }
     );
     let obs = obs_pair.as_ref().map(|(o, _)| o.clone());
     let obs_station_label = obs_pair.as_ref().map(|(_, s)| s.clone());
@@ -1775,13 +1861,7 @@ async fn build_home_forecast(
                         today.precip_chance_pct,
                     );
 
-                    let on_this_day = services::history::fetch_on_this_day(
-                        &state.http,
-                        &state.cache,
-                        &state.cfg.nws_user_agent,
-                        &today.date,
-                    )
-                    .await;
+                    let on_this_day = prewarmed_history;
 
                     let mut models_used = match data_tier {
                         "nws_grid" => vec!["NOAA NDFD/NBM Direct Grid (Tier-2 Backup)".into()],

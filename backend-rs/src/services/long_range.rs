@@ -550,7 +550,7 @@ async fn fetch_arkansas_ensemble_days_8_14(
                 "https://ensemble-api.open-meteo.com/v1/ensemble?latitude={:.2},36.06,34.75,33.21&longitude={:.2},-94.16,-92.29,-92.67&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,snowfall_sum&models=ecmwf_ifs025,ecmwf_aifs025,gfs_seamless,ncep_aigefs025,gem_global,ukmo_global_ensemble_20km&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=15",
                 snap_lat, snap_lon
             );
-            match client.get(&url).timeout(Duration::from_secs(16)).send().await {
+            match client.get(&url).timeout(Duration::from_secs(10)).send().await {
                 Ok(resp) => {
                     match rate_limit::check_response("open_meteo", resp, 600, 3600) {
                         Ok(ok_resp) => {
@@ -816,7 +816,7 @@ async fn fetch_regional_synoptic_maps(
             lats.join(","),
             lons.join(",")
         );
-        match client.get(&url).timeout(Duration::from_secs(18)).send().await {
+        match client.get(&url).timeout(Duration::from_secs(10)).send().await {
             Ok(resp) => match rate_limit::check_response("open_meteo", resp, 600, 3600) {
                 Ok(ok_resp) => match ok_resp.error_for_status() {
                     Ok(valid) => match valid.json::<Value>().await {

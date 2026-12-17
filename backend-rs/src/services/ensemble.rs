@@ -191,12 +191,15 @@ async fn fetch_133_member_daily_percentiles(
         glat, glon
     );
 
-    let resp = client
+    let resp = match client
         .get(&url)
-        .timeout(std::time::Duration::from_secs(12))
+        .timeout(std::time::Duration::from_secs(5))
         .send()
         .await
-        .ok()?;
+    {
+        Ok(r) => r,
+        Err(_) => return cache.get_stale::<Vec<DailyEnsemblePercentiles>>(&cache_key),
+    };
     if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
         trip_open_meteo_cooldown_from_resp(cache, &resp);
         return cache.get_stale::<Vec<DailyEnsemblePercentiles>>(&cache_key);
@@ -314,6 +317,40 @@ async fn fetch_133_member_daily_percentiles(
 /// Fetches our 6-model Physics + AI hybrid ensemble (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS,
 /// ECMWF AIFS AI, DWD ICON, CMC RDPS+GEM) + 6h cached 133-member probabilistic ensemble percentiles,
 /// applies real-time ASOS bias correction + rolling 30-day adaptive station calibration.
+/// Pre-warms `om_det` (8s timeout) and `ens182` (5s timeout) concurrently into SQLite so
+/// `build_home_forecast` can overlap Open-Meteo network I/O with NWS/CWOP/AFD/SPC/RAOB fetches.
+pub async fn prewarm_point_open_meteo(client: &Client, cache: &CacheStore, lat: f64, lon: f64) {
+    let glat = snap_model_coord(lat);
+    let glon = snap_model_coord(lon);
+    let det_cache_key = format!("om_det:v3:{:.2}:{:.2}", glat, glon);
+    let det_fut = async {
+        if cache.get_fresh::<Value>(&det_cache_key).is_some() || open_meteo_in_cooldown(cache) {
+            return;
+        }
+        let models_param = ENSEMBLE_MODELS.join(",");
+        let url = format!(
+            "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,sunrise,sunset,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
+            glat, glon, models_param
+        );
+        if let Ok(resp) = client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+        {
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                trip_open_meteo_cooldown_from_resp(cache, &resp);
+            } else if let Ok(ok_resp) = resp.error_for_status() {
+                if let Ok(v) = ok_resp.json::<Value>().await {
+                    cache.set(&det_cache_key, &v, 3600);
+                }
+            }
+        }
+    };
+    let ens_fut = fetch_133_member_daily_percentiles(client, cache, lat, lon);
+    let _ = tokio::join!(det_fut, ens_fut);
+}
+
 pub async fn fetch_point_ensemble(
     client: &Client,
     cache: &CacheStore,
@@ -340,7 +377,12 @@ pub async fn fetch_point_ensemble(
             }
             return Err(anyhow!("Open-Meteo circuit breaker cooldown active"));
         }
-        match client.get(&url).send().await {
+        match client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+        {
             Ok(resp) => {
                 if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     let cd = trip_open_meteo_cooldown_from_resp(cache, &resp);
@@ -1042,7 +1084,12 @@ pub async fn fetch_domain_spatial_precip(
             "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&models={}&hourly=temperature_2m,precipitation,rain,snowfall,precipitation_probability,weather_code&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
             lats, lons, models_param
         );
-        match client.get(&url).send().await {
+        match client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+        {
             Ok(resp) => {
                 if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     let cd = trip_open_meteo_cooldown_from_resp(cache, &resp);
@@ -1544,7 +1591,12 @@ pub async fn fetch_domain_spatial_severe(
             "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&models=gfs_seamless,ecmwf_ifs025,icon_seamless&hourly=cape,wind_gusts_10m,precipitation,weather_code,freezing_level_height&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=2",
             lats, lons
         );
-        match client.get(&url).send().await {
+        match client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+        {
             Ok(resp) => {
                 if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     let cd = trip_open_meteo_cooldown_from_resp(cache, &resp);
