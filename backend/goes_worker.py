@@ -1,0 +1,712 @@
+#!/usr/bin/env python3
+"""
+Live NOAA GOES-19 (GOES-East) ABI Satellite + GLM Total Lightning + Active Fire Hotspot Worker.
+
+100% FOSS & Zero-Quota AWS Open Data (`https://noaa-goes19.s3.amazonaws.com`):
+  - ABI-L2-CMIPC Band 13 (10.3 um Clean IR, 2 km) — convective cloud tops & overshooting tops
+  - ABI-L2-CMIPC Band 7 (3.9 um SWIR, 2 km) — combined with Band 13 for Fog/Low-Stratus BTD
+  - ABI-L2-CMIPC Band 2 (0.64 um Red Visible, 0.5 km) — daytime crisp cloud cover & cumulus towers
+  - ABI-L2-FDCC (Fire/Hot Spot Characterization, 2 km) — verified active wildfire thermal hotspots
+  - GLM-L2-LCFA (Geostationary Lightning Mapper, 20s cadence) — last 5 min real-time total lightning
+    + prior 5 min baseline for real lightning-jump detection!
+
+Outputs:
+  - Crisp Web-Mercator transparent PNG overlays into `<out_dir>/images/goes_*.png`
+  - Compact JSON payload on stdout (including a 32x32 Arkansas cloud/IR/fog grid for Rust
+    Hours 1-6 daytime temp nudging and `heeler-met:14b-v3` live meteorological context).
+"""
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+import time
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import netCDF4
+import numpy as np
+import requests
+from PIL import Image
+
+# Display bounds matching LiveRadarPanel / Nowcast (Arkansas + 55-mile buffer)
+DISP_SOUTH = 32.20
+DISP_NORTH = 37.30
+DISP_WEST = -95.60
+DISP_EAST = -88.70
+DISP_W = 560
+DISP_H = 480
+
+# Exact Arkansas + 50-mile domain bounds for point filtering (GLM & Fire Hotspots)
+DOM_SOUTH = 32.29
+DOM_NORTH = 37.21
+DOM_WEST = -95.52
+DOM_EAST = -88.79
+
+# Compact 32x32 lookup grid for Rust backend point queries (cloud cover, IR top, fog/stratus)
+GRID_N = 32
+
+GOES_S3_BASE = "https://noaa-goes19.s3.amazonaws.com"
+S3_NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+SCAN_TS_RE = re.compile(r"_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})")
+
+# Official GOES ABI Fire Mask categories (only verified real fire pixels; excludes low-prob glint)
+FIRE_MASK_LABELS = {
+    10: "Processed Fire",
+    11: "Saturated Fire",
+    13: "High-Confidence Fire",
+    14: "Medium-Confidence Fire",
+    30: "Filtered Processed Fire",
+    31: "Filtered Saturated Fire",
+    33: "Filtered High-Confidence Fire",
+    34: "Filtered Medium-Confidence Fire",
+}
+
+# Reference Arkansas hubs for nearest-town labeling of fire hotspots & lightning clusters
+AR_HUBS = [
+    ("Little Rock", 34.7465, -92.2896),
+    ("Beebe", 35.0706, -91.8860),
+    ("Fayetteville", 36.0626, -94.1574),
+    ("Fort Smith", 35.3859, -94.3985),
+    ("Jonesboro", 35.8423, -90.7043),
+    ("Conway", 35.0887, -92.4421),
+    ("Hot Springs", 34.5037, -93.0552),
+    ("Pine Bluff", 34.2284, -92.0032),
+    ("Texarkana", 33.4251, -94.0477),
+    ("El Dorado", 33.2076, -92.6663),
+    ("Harrison", 36.2298, -93.1077),
+    ("Mountain Home", 36.3359, -92.3852),
+    ("Batesville", 35.7698, -91.6410),
+    ("Russellville", 35.2784, -93.1338),
+    ("Searcy", 35.2506, -91.7362),
+    ("Mena", 34.5862, -94.2397),
+    ("Monticello", 33.6290, -91.7910),
+    ("West Memphis", 35.1465, -90.1848),
+    ("Blytheville", 35.9273, -89.9190),
+    ("Camden", 33.5846, -92.8343),
+]
+
+# Enhanced Clean IR (Band 13, Celsius) RGBA palette: warm/clear transparent, cold tops vivid
+_IR_STOPS = [
+    (0.0, (130, 145, 165, 0)),
+    (-8.0, (148, 163, 184, 70)),
+    (-20.0, (186, 204, 224, 125)),
+    (-32.0, (56, 189, 248, 175)),    # Deepening cumulus / anvil edge
+    (-42.0, (37, 99, 235, 205)),     # Active convective cloud tops
+    (-52.0, (250, 204, 21, 225)),    # Strong thunderstorm top
+    (-60.0, (249, 115, 22, 238)),    # Severe storm top
+    (-68.0, (239, 68, 68, 248)),     # Intense overshooting core
+    (-75.0, (217, 70, 239, 255)),    # Extreme supercell overshooting top
+    (-85.0, (255, 255, 255, 255)),
+]
+
+
+def _make_session() -> requests.Session:
+    s = requests.Session()
+    s.headers.update({"User-Agent": "HeelerWeatherNetwork/1.0 (+https://heelerwn.com)"})
+    adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=24)
+    s.mount("https://", adapter)
+    return s
+
+
+def _solar_elevation_deg(lat_deg: float, lon_deg: float, dt_utc: datetime) -> float:
+    """Fast NOAA-formula solar elevation angle in degrees over central Arkansas."""
+    doy = dt_utc.timetuple().tm_yday
+    frac_hour = dt_utc.hour + dt_utc.minute / 60.0 + dt_utc.second / 3600.0
+    gamma = 2.0 * math.pi / 365.0 * (doy - 1 + (frac_hour - 12.0) / 24.0)
+    decl = (
+        0.006918
+        - 0.399912 * math.cos(gamma)
+        + 0.070257 * math.sin(gamma)
+        - 0.006758 * math.cos(2 * gamma)
+        + 0.000907 * math.sin(2 * gamma)
+        - 0.002697 * math.cos(3 * gamma)
+        + 0.00148 * math.sin(3 * gamma)
+    )
+    eqtime = 229.18 * (
+        0.000075
+        + 0.001868 * math.cos(gamma)
+        - 0.032077 * math.sin(gamma)
+        - 0.014615 * math.cos(2 * gamma)
+        - 0.040849 * math.sin(2 * gamma)
+    )
+    tst = frac_hour * 60.0 + eqtime + 4.0 * lon_deg
+    ha = math.radians(tst / 4.0 - 180.0)
+    lat_r = math.radians(lat_deg)
+    sin_alt = math.sin(lat_r) * math.sin(decl) + math.cos(lat_r) * math.cos(decl) * math.cos(ha)
+    return math.degrees(math.asin(max(-1.0, min(1.0, sin_alt))))
+
+
+def _us_central_label(dt_utc: datetime) -> str:
+    """Format UTC datetime in Arkansas Central Time (CST/CDT) cleanly."""
+    y = dt_utc.year
+    # 2nd Sunday of March at 08:00 UTC -> 1st Sunday of November at 07:00 UTC
+    mar1 = datetime(y, 3, 1, tzinfo=timezone.utc)
+    dst_start = mar1 + timedelta(days=(6 - mar1.weekday()) % 7 + 7, hours=8)
+    nov1 = datetime(y, 11, 1, tzinfo=timezone.utc)
+    dst_end = nov1 + timedelta(days=(6 - nov1.weekday()) % 7, hours=7)
+    is_cdt = dst_start <= dt_utc < dst_end
+    local = dt_utc + timedelta(hours=-5 if is_cdt else -6)
+    abbr = "CDT" if is_cdt else "CST"
+    hour12 = local.hour % 12 or 12
+    ampm = "AM" if local.hour < 12 else "PM"
+    return f"{hour12}:{local.minute:02d} {ampm} {abbr}"
+
+
+def _parse_scan_utc(key: str) -> datetime | None:
+    m = SCAN_TS_RE.search(key)
+    if not m:
+        return None
+    yr, doy, hh, mm, ss = (int(v) for v in m.groups())
+    return datetime(yr, 1, 1, tzinfo=timezone.utc) + timedelta(days=doy - 1, hours=hh, minutes=mm, seconds=ss)
+
+
+def _list_s3_keys(sess: requests.Session, product: str, dt_utc: datetime, timeout: int = 10) -> list[str]:
+    prefix = f"{product}/{dt_utc.year}/{dt_utc.timetuple().tm_yday:03d}/{dt_utc.hour:02d}/"
+    r = sess.get(f"{GOES_S3_BASE}/?list-type=2&prefix={prefix}", timeout=timeout)
+    r.raise_for_status()
+    root = ET.fromstring(r.content)
+    return [c.find("s3:Key", S3_NS).text for c in root.findall("s3:Contents", S3_NS) if c.find("s3:Key", S3_NS) is not None]
+
+
+def _latlon_to_abi_xy(lats_deg: np.ndarray, lons_deg: np.ndarray, proj) -> tuple[np.ndarray, np.ndarray]:
+    """Exact GOES-R PUG inverse projection: geodetic (lat, lon) -> ABI fixed-grid scan angles (x, y) in rad."""
+    h = float(proj.getncattr("perspective_point_height"))
+    a = float(proj.getncattr("semi_major_axis"))
+    b = float(proj.getncattr("semi_minor_axis"))
+    lon0 = math.radians(float(proj.getncattr("longitude_of_projection_origin")))
+    H = h + a
+    e2 = 1.0 - (b * b) / (a * a)
+
+    lat_r = np.deg2rad(lats_deg)
+    lon_r = np.deg2rad(lons_deg)
+    phi_c = np.arctan((b * b / (a * a)) * np.tan(lat_r))
+    r_c = b / np.sqrt(1.0 - e2 * (np.cos(phi_c) ** 2))
+
+    sx = H - r_c * np.cos(phi_c) * np.cos(lon_r - lon0)
+    sy = -r_c * np.cos(phi_c) * np.sin(lon_r - lon0)
+    sz = r_c * np.sin(phi_c)
+
+    # GOES-East uses sweep_angle_axis = 'x'
+    denom = np.sqrt(sx * sx + sy * sy + sz * sz)
+    x_rad = np.arcsin(-sy / denom)
+    y_rad = np.arctan(sz / sx)
+    return x_rad, y_rad
+
+
+def _abi_xy_to_latlon(x_rad: np.ndarray, y_rad: np.ndarray, proj) -> tuple[np.ndarray, np.ndarray]:
+    """Exact GOES-R PUG forward projection: ABI fixed-grid (x, y) rad -> geodetic (lat, lon) deg."""
+    h = float(proj.getncattr("perspective_point_height"))
+    a = float(proj.getncattr("semi_major_axis"))
+    b = float(proj.getncattr("semi_minor_axis"))
+    lon0 = math.radians(float(proj.getncattr("longitude_of_projection_origin")))
+    H = h + a
+
+    sin_x, cos_x = np.sin(x_rad), np.cos(x_rad)
+    sin_y, cos_y = np.sin(y_rad), np.cos(y_rad)
+    aa = sin_x ** 2 + (cos_x ** 2) * (cos_y ** 2 + (a * a / (b * b)) * (sin_y ** 2))
+    bb = -2.0 * H * cos_x * cos_y
+    cc = H * H - a * a
+    disc = np.maximum(bb * bb - 4.0 * aa * cc, 0.0)
+    rs = (-bb - np.sqrt(disc)) / (2.0 * aa)
+
+    sx = rs * cos_x * cos_y
+    sy = -rs * sin_x
+    sz = rs * cos_x * sin_y
+
+    lat_r = np.arctan((a * a / (b * b)) * (sz / np.sqrt((H - sx) ** 2 + sy ** 2)))
+    lon_r = lon0 - np.arctan(sy / (H - sx))
+    return np.rad2deg(lat_r), np.rad2deg(lon_r)
+
+
+def _mercator_y(lat_deg: float) -> float:
+    rad = math.radians(lat_deg)
+    return math.log(math.tan(math.pi / 4.0 + rad / 2.0))
+
+
+def _build_or_load_lut(cache_dir: Path, ds, shape_tag: str, out_h: int, out_w: int) -> tuple[np.ndarray, np.ndarray]:
+    """Build or load cached nearest-neighbor ABI row/col LUT for Arkansas Web-Mercator overlay."""
+    lut_path = cache_dir / f"goes_ar_lut_{shape_tag}_{out_h}x{out_w}_v1.npz"
+    if lut_path.exists():
+        z = np.load(lut_path)
+        return z["rows"], z["cols"]
+
+    x_arr = np.asarray(ds.variables["x"][:], dtype=np.float64)
+    y_arr = np.asarray(ds.variables["y"][:], dtype=np.float64)
+    proj = ds.variables["goes_imager_projection"]
+
+    # Web-Mercator Y rows (north -> south) + linear lon cols (west -> east)
+    my_n, my_s = _mercator_y(DISP_NORTH), _mercator_y(DISP_SOUTH)
+    my = np.linspace(my_n, my_s, out_h, dtype=np.float64)
+    lats = np.rad2deg(2.0 * np.arctan(np.exp(my)) - math.pi / 2.0)
+    lons = np.linspace(DISP_WEST, DISP_EAST, out_w, dtype=np.float64)
+    lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
+
+    xr, yr = _latlon_to_abi_xy(lat2d, lon2d, proj)
+    # x increases left->right; y decreases top->bottom on GOES-R CONUS
+    dx = float(x_arr[1] - x_arr[0])
+    dy = float(y_arr[1] - y_arr[0])
+    cols = np.clip(np.rint((xr - float(x_arr[0])) / dx).astype(np.int32), 0, len(x_arr) - 1)
+    rows = np.clip(np.rint((yr - float(y_arr[0])) / dy).astype(np.int32), 0, len(y_arr) - 1)
+
+    tmp = cache_dir / f".goes_lut_{os.getpid()}.npz"
+    np.savez_compressed(tmp, rows=rows, cols=cols)
+    os.replace(tmp, lut_path)
+    return rows, cols
+
+
+def _build_or_load_latlon_grid_lut(cache_dir: Path, ds) -> tuple[np.ndarray, np.ndarray]:
+    """Build or load compact 32x32 regular lat/lon LUT across exact Arkansas domain for Rust queries."""
+    lut_path = cache_dir / f"goes_ar_query_lut_{GRID_N}x{GRID_N}_v1.npz"
+    if lut_path.exists():
+        z = np.load(lut_path)
+        return z["rows"], z["cols"]
+
+    x_arr = np.asarray(ds.variables["x"][:], dtype=np.float64)
+    y_arr = np.asarray(ds.variables["y"][:], dtype=np.float64)
+    proj = ds.variables["goes_imager_projection"]
+
+    lats = np.linspace(DOM_NORTH, DOM_SOUTH, GRID_N, dtype=np.float64)
+    lons = np.linspace(DOM_WEST, DOM_EAST, GRID_N, dtype=np.float64)
+    lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
+
+    xr, yr = _latlon_to_abi_xy(lat2d, lon2d, proj)
+    dx = float(x_arr[1] - x_arr[0])
+    dy = float(y_arr[1] - y_arr[0])
+    cols = np.clip(np.rint((xr - float(x_arr[0])) / dx).astype(np.int32), 0, len(x_arr) - 1)
+    rows = np.clip(np.rint((yr - float(y_arr[0])) / dy).astype(np.int32), 0, len(y_arr) - 1)
+
+    tmp = cache_dir / f".goes_qlut_{os.getpid()}.npz"
+    np.savez_compressed(tmp, rows=rows, cols=cols)
+    os.replace(tmp, lut_path)
+    return rows, cols
+
+
+def _atomic_save_png(img: Image.Image, path: Path) -> None:
+    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp.png"
+    try:
+        img.save(tmp, format="PNG", optimize=True)
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _render_ir_png(ir_c: np.ndarray, out_path: Path) -> None:
+    """Render Band 13 Clean IR (Celsius) into a crisp transparent RGBA PNG."""
+    h, w = ir_c.shape
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    valid = np.isfinite(ir_c)
+    for k in range(len(_IR_STOPS) - 1):
+        t0, c0 = _IR_STOPS[k]
+        t1, c1 = _IR_STOPS[k + 1]
+        # t0 is warmer than t1
+        mask = valid & (ir_c <= t0) & (ir_c > t1)
+        if not np.any(mask):
+            continue
+        frac = np.clip((t0 - ir_c[mask]) / max(t0 - t1, 1e-6), 0.0, 1.0)
+        for ch in range(4):
+            rgba[mask, ch] = np.rint(c0[ch] + frac * (c1[ch] - c0[ch])).astype(np.uint8)
+    coldest = valid & (ir_c <= _IR_STOPS[-1][0])
+    if np.any(coldest):
+        rgba[coldest] = _IR_STOPS[-1][1]
+    _atomic_save_png(Image.fromarray(rgba, mode="RGBA"), out_path)
+
+
+def _render_fog_png(btd_c: np.ndarray, ir_c: np.ndarray, out_path: Path) -> None:
+    """
+    Render Low-Cloud Fog & Stratus enhancement using Band 13 - Band 7 BTD.
+    Positive BTD (> +1.5°C) with warm-to-mid cloud tops (> -20°C) cleanly isolates
+    liquid-water low stratus and river-valley fog across Arkansas.
+    """
+    h, w = btd_c.shape
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    # Fog/low stratus: liquid droplets emit less efficiently at 3.9 um -> T13 - T7 > +1.5°C
+    low_cloud = np.isfinite(btd_c) & np.isfinite(ir_c) & (ir_c > -22.0) & (btd_c >= 1.5)
+    if np.any(low_cloud):
+        strength = np.clip((btd_c[low_cloud] - 1.5) / 6.5, 0.0, 1.0)
+        # Soft amber-gold -> vivid aqua-cyan for dense fog/stratus deck
+        rgba[low_cloud, 0] = np.rint(245 - 165 * strength).astype(np.uint8)
+        rgba[low_cloud, 1] = np.rint(210 + 25 * strength).astype(np.uint8)
+        rgba[low_cloud, 2] = np.rint(120 + 115 * strength).astype(np.uint8)
+        rgba[low_cloud, 3] = np.rint(75 + 140 * strength).astype(np.uint8)
+    # Also softly mark cold high clouds in cool translucent blue-gray so context stays clear
+    high_cloud = np.isfinite(ir_c) & (ir_c <= -22.0)
+    if np.any(high_cloud):
+        hstr = np.clip((-22.0 - ir_c[high_cloud]) / 45.0, 0.0, 1.0)
+        rgba[high_cloud, 0] = np.rint(140 - 40 * hstr).astype(np.uint8)
+        rgba[high_cloud, 1] = np.rint(165 + 40 * hstr).astype(np.uint8)
+        rgba[high_cloud, 2] = np.rint(210 + 40 * hstr).astype(np.uint8)
+        rgba[high_cloud, 3] = np.rint(60 + 120 * hstr).astype(np.uint8)
+    _atomic_save_png(Image.fromarray(rgba, mode="RGBA"), out_path)
+
+
+def _render_vis_png(vis_refl: np.ndarray, sun_elev_deg: float, out_path: Path) -> None:
+    """Render Daytime Band 2 Visible Reflectance (solar-zenith corrected) as crisp white clouds."""
+    h, w = vis_refl.shape
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    cos_z = max(math.sin(math.radians(sun_elev_deg)), 0.18)
+    albedo = np.clip(vis_refl / cos_z, 0.0, 1.15)
+    # Land background albedo in Arkansas is ~0.06..0.14; clouds are >= 0.22
+    cloud = np.isfinite(albedo) & (albedo >= 0.20)
+    if np.any(cloud):
+        # Gamma curve keeps wispy cumulus crisp and bright anvil tops vivid
+        norm = np.clip((albedo[cloud] - 0.18) / 0.72, 0.0, 1.0) ** 0.75
+        gray = np.rint(185 + 70 * norm).astype(np.uint8)
+        rgba[cloud, 0] = gray
+        rgba[cloud, 1] = np.rint(192 + 63 * norm).astype(np.uint8)
+        rgba[cloud, 2] = np.rint(202 + 53 * norm).astype(np.uint8)
+        rgba[cloud, 3] = np.rint(45 + 195 * norm).astype(np.uint8)
+    _atomic_save_png(Image.fromarray(rgba, mode="RGBA"), out_path)
+
+
+def _nearest_hub(lat: float, lon: float) -> str:
+    best_name, best_d2 = "Arkansas", 1e9
+    cos_lat = math.cos(math.radians(lat))
+    for name, hlat, hlon in AR_HUBS:
+        d2 = (lat - hlat) ** 2 + ((lon - hlon) * cos_lat) ** 2
+        if d2 < best_d2:
+            best_d2 = d2
+            best_name = name
+    return best_name
+
+
+def _prune_old_goes_images(img_dir: Path, keep_stamp: str) -> None:
+    cutoff = time.time() - 1800
+    try:
+        for p in img_dir.iterdir():
+            if not p.name.startswith("goes_") or keep_stamp in p.name:
+                continue
+            try:
+                if p.is_file() and p.stat().st_mtime < cutoff:
+                    p.unlink(missing_ok=True)
+            except FileNotFoundError:
+                continue
+    except Exception:
+        pass
+
+
+def main() -> None:
+    t_start = time.time()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out-dir", required=True)
+    args = ap.parse_args()
+
+    out_dir = Path(args.out_dir)
+    img_dir = out_dir / "images"
+    img_dir.mkdir(parents=True, exist_ok=True)
+
+    sess = _make_session()
+    now_utc = datetime.now(timezone.utc)
+
+    # 1. Discover latest GOES-19 ABI-L2-CMIPC, ABI-L2-FDCC, and GLM-L2-LCFA keys (current + previous hour)
+    hours_to_check = [now_utc, now_utc - timedelta(hours=1)]
+    cmi_keys: list[str] = []
+    fdcc_keys: list[str] = []
+    glm_keys: list[str] = []
+
+    def _list_all(prod: str) -> list[str]:
+        found = []
+        for dt in reversed(hours_to_check):
+            try:
+                found.extend(_list_s3_keys(sess, prod, dt, timeout=10))
+            except Exception:
+                continue
+        return sorted(found)
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f_cmi = ex.submit(_list_all, "ABI-L2-CMIPC")
+        f_fdcc = ex.submit(_list_all, "ABI-L2-FDCC")
+        f_glm = ex.submit(_list_all, "GLM-L2-LCFA")
+        cmi_keys = f_cmi.result()
+        fdcc_keys = f_fdcc.result()
+        glm_keys = f_glm.result()
+
+    c13_keys = [k for k in cmi_keys if "M6C13" in k]
+    c07_keys = [k for k in cmi_keys if "M6C07" in k]
+    c02_keys = [k for k in cmi_keys if "M6C02" in k]
+    if not c13_keys:
+        raise RuntimeError("No GOES-19 ABI-L2-CMIPC Band 13 scans available on NOAA AWS S3")
+
+    latest_c13 = c13_keys[-1]
+    prev_c13 = c13_keys[-4] if len(c13_keys) >= 4 else (c13_keys[0] if len(c13_keys) >= 2 else None)
+    latest_c07 = c07_keys[-1] if c07_keys else None
+    latest_fdcc = fdcc_keys[-1] if fdcc_keys else None
+
+    scan_dt = _parse_scan_utc(latest_c13) or now_utc
+    sun_elev = _solar_elevation_deg(34.80, -92.20, scan_dt)
+    is_daytime = sun_elev >= 5.0
+    latest_c02 = c02_keys[-1] if (is_daytime and c02_keys) else None
+
+    # Last 10 minutes of GLM (30 files @ 20s): last 5m active + prior 5m baseline for lightning jump
+    # Sample every 2nd file in prior 5m (fast) and every file in latest 5m (exact recent total)
+    recent_glm_10m = glm_keys[-30:] if len(glm_keys) >= 30 else glm_keys
+    recent_glm_5m = recent_glm_10m[-15:]
+    prior_glm_5m = recent_glm_10m[:-15]
+
+    def _download(key: str | None) -> bytes | None:
+        if not key:
+            return None
+        try:
+            r = sess.get(f"{GOES_S3_BASE}/{key}", timeout=20)
+            r.raise_for_status()
+            return r.content
+        except Exception:
+            return None
+
+    # Parallel download of ABI bands + FDCC + GLM files
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        fut_c13 = ex.submit(_download, latest_c13)
+        fut_c13_prev = ex.submit(_download, prev_c13)
+        fut_c07 = ex.submit(_download, latest_c07)
+        fut_c02 = ex.submit(_download, latest_c02)
+        fut_fdcc = ex.submit(_download, latest_fdcc)
+        futs_glm_cur = [ex.submit(_download, k) for k in recent_glm_5m]
+        # Sample up to 8 evenly spaced files from prior 5m and scale proportionally for speed
+        prior_sample = prior_glm_5m[::2] if len(prior_glm_5m) > 8 else prior_glm_5m
+        futs_glm_prev = [ex.submit(_download, k) for k in prior_sample]
+
+        raw_c13 = fut_c13.result()
+        raw_c13_prev = fut_c13_prev.result()
+        raw_c07 = fut_c07.result()
+        raw_c02 = fut_c02.result()
+        raw_fdcc = fut_fdcc.result()
+        glm_cur_raws = [f.result() for f in futs_glm_cur]
+        glm_prev_raws = [f.result() for f in futs_glm_prev]
+
+    if not raw_c13:
+        raise RuntimeError("Failed to download GOES-19 Band 13 file")
+
+    stamp = scan_dt.strftime("%Y%m%d_%H%M")
+
+    # 2. Decode Band 13 Clean IR (2 km) + build/load cached Arkansas LUTs
+    with netCDF4.Dataset("c13.nc", memory=raw_c13) as ds13:
+        rows_2k, cols_2k = _build_or_load_lut(out_dir, ds13, "2km", DISP_H, DISP_W)
+        qrows, qcols = _build_or_load_latlon_grid_lut(out_dir, ds13)
+        cmi13 = ds13.variables["CMI"]
+        # Read only bounding box slice of ABI array for blazing speed!
+        r_min, r_max = int(min(rows_2k.min(), qrows.min())), int(max(rows_2k.max(), qrows.max())) + 1
+        c_min, c_max = int(min(cols_2k.min(), qcols.min())), int(max(cols_2k.max(), qcols.max())) + 1
+        sub13 = np.ma.filled(cmi13[r_min:r_max, c_min:c_max], np.nan).astype(np.float32) - 273.15
+        ir_disp = sub13[rows_2k - r_min, cols_2k - c_min]
+        ir_grid = sub13[qrows - r_min, qcols - c_min]
+
+    # Previous Band 13 (~15 min earlier) for rapid cloud-top cooling (Convective Initiation!)
+    ir_cooling_max_c = 0.0
+    ci_pixel_pct = 0.0
+    if raw_c13_prev:
+        try:
+            with netCDF4.Dataset("c13p.nc", memory=raw_c13_prev) as ds13p:
+                sub13p = np.ma.filled(ds13p.variables["CMI"][r_min:r_max, c_min:c_max], np.nan).astype(np.float32) - 273.15
+                ir_prev_grid = sub13p[qrows - r_min, qcols - c_min]
+                # Positive cooling = prev - now when current top is <= -10°C
+                cooling = np.where((ir_grid <= -10.0) & np.isfinite(ir_prev_grid), ir_prev_grid - ir_grid, 0.0)
+                ir_cooling_max_c = float(np.nanmax(cooling)) if cooling.size else 0.0
+                ci_pixel_pct = float(np.mean(cooling >= 8.0) * 100.0)
+        except Exception:
+            pass
+
+    # 3. Decode Band 7 SWIR (2 km) -> Fog & Low-Stratus BTD = T13 - T7
+    btd_disp = np.full_like(ir_disp, np.nan)
+    btd_grid = np.full_like(ir_grid, np.nan)
+    fog_img_name = None
+    if raw_c07:
+        try:
+            with netCDF4.Dataset("c07.nc", memory=raw_c07) as ds07:
+                sub07 = np.ma.filled(ds07.variables["CMI"][r_min:r_max, c_min:c_max], np.nan).astype(np.float32) - 273.15
+                t07_disp = sub07[rows_2k - r_min, cols_2k - c_min]
+                t07_grid = sub07[qrows - r_min, qcols - c_min]
+                btd_disp = ir_disp - t07_disp
+                btd_grid = ir_grid - t07_grid
+                fog_img_name = f"goes_fog_{stamp}.png"
+                _render_fog_png(btd_disp, ir_disp, img_dir / fog_img_name)
+        except Exception:
+            fog_img_name = None
+
+    # 4. Decode Band 2 Visible (0.5 km, daytime only)
+    vis_img_name = None
+    vis_albedo_grid = np.full((GRID_N, GRID_N), -1.0, dtype=np.float32)
+    if raw_c02 and is_daytime:
+        try:
+            with netCDF4.Dataset("c02.nc", memory=raw_c02) as ds02:
+                rows_05, cols_05 = _build_or_load_lut(out_dir, ds02, "05km", DISP_H, DISP_W)
+                r0_v, r1_v = int(rows_05.min()), int(rows_05.max()) + 1
+                c0_v, c1_v = int(cols_05.min()), int(cols_05.max()) + 1
+                sub02 = np.ma.filled(ds02.variables["CMI"][r0_v:r1_v, c0_v:c1_v], np.nan).astype(np.float32)
+                vis_disp = sub02[rows_05 - r0_v, cols_05 - c0_v]
+                vis_img_name = f"goes_vis_{stamp}.png"
+                _render_vis_png(vis_disp, sun_elev, img_dir / vis_img_name)
+
+                # Downsample visible reflectance to 32x32 query grid (solar-zenith normalized albedo)
+                cos_z = max(math.sin(math.radians(sun_elev)), 0.18)
+                v_albedo = np.clip(vis_disp / cos_z, 0.0, 1.15)
+                # Area average onto 32x32
+                bh, bw = DISP_H // GRID_N, DISP_W // GRID_N
+                cropped = v_albedo[: bh * GRID_N, : bw * GRID_N]
+                vis_albedo_grid = np.nanmean(cropped.reshape(GRID_N, bh, GRID_N, bw), axis=(1, 3)).astype(np.float32)
+        except Exception:
+            vis_img_name = None
+
+    # Render Band 13 Clean IR PNG
+    ir_img_name = f"goes_ir_{stamp}.png"
+    _render_ir_png(ir_disp, img_dir / ir_img_name)
+
+    # 5. Decode GLM-L2-LCFA real-time Total Lightning inside Arkansas + 50-mile domain
+    lightning_points: list[dict] = []
+    cur_flashes_total = 0
+    for idx, raw_g in enumerate(glm_cur_raws):
+        if not raw_g:
+            continue
+        age_min = round((len(glm_cur_raws) - 1 - idx) * (20.0 / 60.0), 1)
+        try:
+            with netCDF4.Dataset("glm.nc", memory=raw_g) as dsg:
+                fl_lat = np.asarray(dsg.variables["flash_lat"][:], dtype=np.float32)
+                fl_lon = np.asarray(dsg.variables["flash_lon"][:], dtype=np.float32)
+                fl_en = np.asarray(dsg.variables["flash_energy"][:], dtype=np.float64) if "flash_energy" in dsg.variables else np.zeros_like(fl_lat, dtype=np.float64)
+                mask = (fl_lat >= DOM_SOUTH) & (fl_lat <= DOM_NORTH) & (fl_lon >= DOM_WEST) & (fl_lon <= DOM_EAST)
+                idxs = np.nonzero(mask)[0]
+                cur_flashes_total += int(len(idxs))
+                for i in idxs:
+                    lightning_points.append({
+                        "lat": round(float(fl_lat[i]), 4),
+                        "lon": round(float(fl_lon[i]), 4),
+                        "energy_fj": round(float(fl_en[i]) * 1e15, 1),
+                        "age_min": age_min,
+                    })
+        except Exception:
+            continue
+
+    # Prior 5-min GLM count (scaled if sampled) for lightning-jump detection
+    prior_flashes_sampled = 0
+    valid_prior_files = 0
+    for raw_g in glm_prev_raws:
+        if not raw_g:
+            continue
+        valid_prior_files += 1
+        try:
+            with netCDF4.Dataset("glmp.nc", memory=raw_g) as dsg:
+                fl_lat = np.asarray(dsg.variables["flash_lat"][:], dtype=np.float32)
+                fl_lon = np.asarray(dsg.variables["flash_lon"][:], dtype=np.float32)
+                mask = (fl_lat >= DOM_SOUTH) & (fl_lat <= DOM_NORTH) & (fl_lon >= DOM_WEST) & (fl_lon <= DOM_EAST)
+                prior_flashes_sampled += int(np.sum(mask))
+        except Exception:
+            continue
+
+    prior_flashes_est = int(round(prior_flashes_sampled * (15.0 / max(valid_prior_files, 1)))) if valid_prior_files > 0 else 0
+    lightning_jump = cur_flashes_total >= 15 and cur_flashes_total >= max(prior_flashes_est * 2, prior_flashes_est + 12)
+
+    # Cap frontend lightning markers cleanly at 350 newest flashes so Leaflet stays 60fps during outbreaks
+    if len(lightning_points) > 350:
+        lightning_points.sort(key=lambda p: p["age_min"])
+        lightning_points = lightning_points[:350]
+
+    # 6. Decode ABI-L2-FDCC Active Fire Hotspots inside Arkansas + 50-mile domain
+    fire_hotspots: list[dict] = []
+    if raw_fdcc:
+        try:
+            with netCDF4.Dataset("fdcc.nc", memory=raw_fdcc) as dsf:
+                mask_sub = np.ma.filled(dsf.variables["Mask"][r_min:r_max, c_min:c_max], 0).astype(np.int32)
+                valid_codes = np.isin(mask_sub, list(FIRE_MASK_LABELS.keys()))
+                fy, fx = np.nonzero(valid_codes)
+                if len(fy) > 0:
+                    x_arr = np.asarray(dsf.variables["x"][:], dtype=np.float64)
+                    y_arr = np.asarray(dsf.variables["y"][:], dtype=np.float64)
+                    proj = dsf.variables["goes_imager_projection"]
+                    px_x = x_arr[c_min + fx]
+                    px_y = y_arr[r_min + fy]
+                    flats, flons = _abi_xy_to_latlon(px_x, px_y, proj)
+                    pow_sub = np.ma.filled(dsf.variables["Power"][r_min:r_max, c_min:c_max], np.nan).astype(np.float32)
+                    tmp_sub = np.ma.filled(dsf.variables["Temp"][r_min:r_max, c_min:c_max], np.nan).astype(np.float32)
+
+                    for k in range(len(fy)):
+                        la, lo = float(flats[k]), float(flons[k])
+                        if not (DOM_SOUTH <= la <= DOM_NORTH and DOM_WEST <= lo <= DOM_EAST):
+                            continue
+                        code = int(mask_sub[fy[k], fx[k]])
+                        frp = float(pow_sub[fy[k], fx[k]])
+                        tk = float(tmp_sub[fy[k], fx[k]])
+                        tf = (tk - 273.15) * 9.0 / 5.0 + 32.0 if math.isfinite(tk) and tk > 250.0 else None
+                        fire_hotspots.append({
+                            "lat": round(la, 4),
+                            "lon": round(lo, 4),
+                            "frp_mw": round(frp, 1) if math.isfinite(frp) else None,
+                            "temp_f": round(tf, 0) if tf is not None else None,
+                            "confidence": FIRE_MASK_LABELS.get(code, "Active Fire"),
+                            "mask_code": code,
+                            "nearest_hub": _nearest_hub(la, lo),
+                        })
+                    # Sort strongest Fire Radiative Power first, cap at 80
+                    fire_hotspots.sort(key=lambda h: h["frp_mw"] if h["frp_mw"] is not None else 0.0, reverse=True)
+                    fire_hotspots = fire_hotspots[:80]
+        except Exception:
+            pass
+
+    # 7. Compute Arkansas 32x32 cloud-fraction grid & summary stats
+    # Estimate cloud fraction (0..100%) from visible albedo (daytime) + IR cloud-top + Fog BTD
+    cloud_grid = np.zeros((GRID_N, GRID_N), dtype=np.float32)
+    ir_cloud = np.clip((5.0 - np.nan_to_num(ir_grid, nan=15.0)) / 35.0, 0.0, 1.0) * 100.0
+    fog_cloud = np.where(
+        np.isfinite(btd_grid) & (btd_grid >= 1.5) & (ir_grid > -22.0),
+        np.clip((btd_grid - 1.5) / 5.0, 0.0, 1.0) * 95.0,
+        0.0,
+    )
+    if is_daytime and np.any(vis_albedo_grid >= 0.0):
+        vis_cloud = np.clip((vis_albedo_grid - 0.16) / 0.44, 0.0, 1.0) * 100.0
+        cloud_grid = np.maximum(vis_cloud, np.maximum(ir_cloud, fog_cloud))
+    else:
+        cloud_grid = np.maximum(ir_cloud, fog_cloud)
+
+    min_ir_c = float(np.nanmin(ir_grid)) if np.any(np.isfinite(ir_grid)) else 15.0
+    cold_top_pct = float(np.mean(np.isfinite(ir_grid) & (ir_grid <= -35.0)) * 100.0)
+    overshoot_pct = float(np.mean(np.isfinite(ir_grid) & (ir_grid <= -60.0)) * 100.0)
+    fog_stratus_pct = float(np.mean(np.isfinite(btd_grid) & (btd_grid >= 2.0) & (ir_grid > -22.0)) * 100.0)
+    statewide_cloud_pct = float(np.nanmean(cloud_grid))
+
+    _prune_old_goes_images(img_dir, stamp)
+
+    payload = {
+        "satellite": "GOES-19 (GOES-East)",
+        "source": "NOAA AWS Open Data (ABI-L2-CMIPC + GLM-L2-LCFA + ABI-L2-FDCC)",
+        "scan_time_utc": scan_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "scan_label_ct": _us_central_label(scan_dt),
+        "generated_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "is_daytime": is_daytime,
+        "sun_elevation_deg": round(sun_elev, 1),
+        "bounds": [[DISP_SOUTH, DISP_WEST], [DISP_NORTH, DISP_EAST]],
+        "domain_bounds": [[DOM_SOUTH, DOM_WEST], [DOM_NORTH, DOM_EAST]],
+        "overlays": {
+            "ir_url": f"/api/radar/image/{ir_img_name}",
+            "fog_url": f"/api/radar/image/{fog_img_name}" if fog_img_name else None,
+            "vis_url": f"/api/radar/image/{vis_img_name}" if vis_img_name else None,
+        },
+        "summary": {
+            "min_cloud_top_c": round(min_ir_c, 1),
+            "cold_top_coverage_pct": round(cold_top_pct, 1),
+            "overshooting_top_pct": round(overshoot_pct, 1),
+            "max_15m_cooling_c": round(ir_cooling_max_c, 1),
+            "convective_initiation_pct": round(ci_pixel_pct, 1),
+            "fog_stratus_coverage_pct": round(fog_stratus_pct, 1),
+            "statewide_cloud_pct": round(statewide_cloud_pct, 1),
+            "glm_flashes_5m": cur_flashes_total,
+            "glm_flashes_prior_5m": prior_flashes_est,
+            "lightning_jump": lightning_jump,
+            "fire_hotspot_count": len(fire_hotspots),
+        },
+        "lightning_points": lightning_points,
+        "fire_hotspots": fire_hotspots,
+        "grid_size": GRID_N,
+        "grid_ir_c": [round(float(v), 1) if math.isfinite(v) else 15.0 for v in ir_grid.ravel()],
+        "grid_btd_c": [round(float(v), 1) if math.isfinite(v) else 0.0 for v in btd_grid.ravel()],
+        "grid_vis_albedo": [round(float(v), 2) if math.isfinite(v) else -1.0 for v in vis_albedo_grid.ravel()],
+        "grid_cloud_pct": [round(float(v), 0) if math.isfinite(v) else 0.0 for v in cloud_grid.ravel()],
+        "elapsed_ms": int(round((time.time() - t_start) * 1000)),
+    }
+    print(json.dumps(payload, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main()

@@ -611,6 +611,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/wildfire", get(wildfire_handler))
         .route("/api/radar/meta", get(radar_meta_handler))
         .route("/api/radar/nowcast", get(radar_nowcast_handler))
+        .route("/api/goes", get(goes_handler))
         .route("/api/radar/scans", get(radar_scans_handler))
         .route("/api/radar/sweep", get(radar_sweep_handler))
         .route("/api/radar/image/{filename}", get(radar_image_handler))
@@ -715,6 +716,14 @@ fn spawn_live_obs_refresher(state: Arc<AppState>) {
                 }
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
+
+            // Pre-warm live NOAA GOES-19 (GOES-East) ABI Satellite + GLM Lightning + Fire Hotspots (5-min cadence)
+            let goes_state = Arc::clone(&state);
+            tokio::spawn(async move {
+                if let Err(e) = services::goes::fetch_goes_snapshot(&goes_state.cache, &goes_state.cfg.data_dir).await {
+                    warn!("Live 5-min GOES-19 satellite refresh failed: {}", e);
+                }
+            });
 
             tokio::time::sleep(Duration::from_secs(300)).await; // 5-minute continuous live cadence
         }
@@ -1562,6 +1571,42 @@ fn apply_realtime_bias_nudging(resp: &mut HomeResponse, live_temp_f: f64) {
     }
 }
 
+/// Hours 1–6 Live GOES-19 Daytime Cloud & Fog/Stratus Temperature Nudging:
+/// When live 2 km GOES-19 Visible + Band 13/7 Fog/Stratus imagery reveals stubborn valley fog
+/// or thick low stratus (or unexpected clear full sun) contradicting the model's Hour-0 sky cover
+/// during daytime heating hours, gently nudges Hours 1–6 (tapered smoothly to 0 by Hour 6) and
+/// Today's High by up to ±2°F so fog/stratus busts are caught before afternoon peak heating.
+fn apply_goes_daytime_cloud_nudging(resp: &mut HomeResponse, goes: &services::goes::GoesResponse) {
+    let Some(h0) = resp.hourly.first() else {
+        return;
+    };
+    let model_cloud = services::goes::GoesResponse::infer_model_cloud_pct(&h0.condition);
+    let base_nudge = goes.daytime_cloud_temp_nudge_f(resp.location.lat, resp.location.lon, model_cloud);
+    if base_nudge.abs() < 0.75 {
+        return;
+    }
+
+    for (h, slot) in resp.hourly.iter_mut().take(6).enumerate() {
+        let decay = (1.0 - (h as f64) / 6.0).max(0.0);
+        let nudge = (base_nudge * decay).round() as i32;
+        if nudge == 0 {
+            continue;
+        }
+        slot.temp_min_f += nudge;
+        slot.temp_max_f += nudge;
+    }
+
+    let high_nudge = (base_nudge * 0.6).round().clamp(-2.0, 2.0) as i32;
+    if high_nudge != 0 {
+        resp.today.high_min_f += high_nudge;
+        resp.today.high_max_f += high_nudge;
+        if let Some(first_day) = resp.weekly.first_mut() {
+            first_day.high_min_f += high_nudge;
+            first_day.high_max_f += high_nudge;
+        }
+    }
+}
+
 async fn build_home_forecast(
     state: &Arc<AppState>,
     loc: LocationSpec,
@@ -1678,6 +1723,16 @@ async fn build_home_forecast(
                     rag_context = format!(
                         "LIVE 0-2 HR AI RADAR NOWCAST (HEELER NEXRAD): {}\n{}",
                         nowcast_note, rag_context
+                    );
+                }
+            }
+
+            let cached_goes = services::goes::get_cached_goes(&state.cache);
+            if let Some(ref goes_snap) = cached_goes {
+                if let Some(goes_note) = goes_snap.ai_satellite_note(loc.lat, loc.lon) {
+                    rag_context = format!(
+                        "LIVE GOES-19 SATELLITE & GLM LIGHTNING: {}\n{}",
+                        goes_note, rag_context
                     );
                 }
             }
@@ -1820,6 +1875,9 @@ async fn build_home_forecast(
                     {
                         if let Some(live_t) = refined_obs.temp_f {
                             apply_realtime_bias_nudging(&mut home_resp, live_t);
+                        }
+                        if let Some(ref goes_snap) = cached_goes {
+                            apply_goes_daytime_cloud_nudging(&mut home_resp, goes_snap);
                         }
                         apply_live_obs_overlay(&mut home_resp, &refined_obs, Some(&refined_lbl));
                     }
@@ -1999,10 +2057,16 @@ async fn build_precip_response(
         .map(|s| format!(" {}", s.ai_precip_facts()))
         .unwrap_or_default();
     let nowcast_precip_note = if tf == "1d" {
-        services::nowcast::get_cached_nowcast(&state.cache)
+        let mut s = services::nowcast::get_cached_nowcast(&state.cache)
             .and_then(|n| n.ai_nowcast_note())
             .map(|note| format!(" Live 0-2 hr AI radar nowcast: {}", note))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(g_note) = services::goes::get_cached_goes(&state.cache)
+            .and_then(|g| g.ai_satellite_note(34.80, -92.20))
+        {
+            s.push_str(&format!(" Live GOES-19 satellite: {}", g_note));
+        }
+        s
     } else {
         String::new()
     };
@@ -2508,10 +2572,15 @@ async fn build_severe_response(
             .as_ref()
             .map(|r| format!(" Live observed KLZK balloon sounding: {}.", r.summary))
             .unwrap_or_default();
-        let nowcast_note = services::nowcast::get_cached_nowcast(&state.cache)
+        let mut nowcast_note = services::nowcast::get_cached_nowcast(&state.cache)
             .and_then(|n| n.ai_nowcast_note())
             .map(|note| format!(" Live 0-2 hr AI radar nowcast: {}", note))
             .unwrap_or_default();
+        if let Some(g_note) = services::goes::get_cached_goes(&state.cache)
+            .and_then(|g| g.ai_satellite_note(34.80, -92.20))
+        {
+            nowcast_note.push_str(&format!(" Live GOES-19 satellite & GLM lightning: {}", g_note));
+        }
         format!(
             "SPC Day 1 Arkansas + 50mi peak Heeler severe probabilities: Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph. Active SPC Mesoscale Discussions: {}.{}{}{}",
             max_t, max_w, max_h, max_cape, max_gust, mesoscale_discussions.len(), raob_note, refs_severe_note, nowcast_note
@@ -2679,6 +2748,20 @@ async fn radar_nowcast_handler(State(state): State<Arc<AppState>>) -> impl IntoR
             (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({ "error": format!("AI Radar Nowcast unavailable: {}", e) })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn goes_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match services::goes::fetch_goes_snapshot(&state.cache, &state.cfg.data_dir).await {
+        Ok(res) => (StatusCode::OK, Json(json!(res))).into_response(),
+        Err(e) => {
+            warn!("GET /api/goes failed: {}", e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("GOES-19 satellite feed unavailable: {}", e) })),
             )
                 .into_response()
         }
@@ -2864,17 +2947,18 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             "Native 3 km NOAA REFS (14-Member Storm-Scale Ensemble — NOAA's operational successor to HREF via NOMADS GRIB2 byte-range extraction): 2–5 km Updraft Helicity supercell rotation swaths (MXUPHL >25/>75/>150 m²/s²), Official Flash Flood & Intense Rainfall Index (FFRI/PPFFG), Localized Probability-Matched Mean (LPMM) QPF, 3 km storm cores (>50 dBZ), CAPE/Helicity & heavy rain/snow bands".into(),
             "8-Model Physics + Dual-AI Hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, NOAA AI-GFS, ECMWF IFS (Euro), ECMWF AIFS (Euro AI), UK Met Office 10km, DWD ICON, CMC RDPS+GEM), Phase 1 Custom 4-Year Arkansas Hourly & Multi-Hazard LightGBM ML-MOS v3 Calibration (321,141 AR hourly METARs + 1 km USGS DEM Cold-Drainage Index: daily High/Low, hourly Temp, hourly Dewpoint/RH, hourly Wind Gusts, and Winter Freezing-Rain/Sleet/Snow P-Type — beating NOAA NBM on all 7 active heads on unseen holdout data) + Hours 1–10 Real-Time Ground-Truth Bias Nudging, 182-Member Short/Medium & 203-Member Days 8–14 4-Center Dual-AI Grand Ensembles (51 Euro IFS + 51 Euro AIFS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 21 CMC GEPS + 18 UKMO ENS) + MET Norway Global ECMWF Tier-3 backup".into(),
             "Phase 2 Custom Arkansas Neural-Kernel 3D Terrain Kriging Microclimate Model (PyTorch GPU -> <25 µs Pure Rust; trained on 487,433 3-year hourly observations across 40 Arkansas ASOS/AWOS stations + 1 km USGS 3DEP DEM; adapts 3D Matérn-3/2 along/cross-wind, elevation & cold-drainage covariance to live weather regimes — beating both raw IDW and IDW+Topo on 8 completely unseen Arkansas stations for both Temperature and Dewpoint)".into(),
-            "Phase 3 Custom Heeler AI 0–2 Hour Arkansas NEXRAD Storm Nowcaster (ArkansasRadarNowcastNet — 2.77M-param semi-Lagrangian optical-flow warp + spatiotemporal residual UNet trained on 42 real 2023–2026 Arkansas tornado, supercell & flash-flood outbreaks using 1 km NOAA MRMS RALA + 1 km USGS DEM; drives the live AI Future (+2 hr) Radar loop with +20.6% Rain CSI, +25.9% Storm CSI, and +92% Severe-Core CSI over classical optical flow on unseen outbreaks)".into(),
+            "Phase 3 v2 Custom Heeler AI 0–2 Hour Multi-Sensor Storm Nowcaster (ArkansasMultiSensorNowcastNet — 3.00M-param semi-Lagrangian optical-flow warp + GOES-19 IR/GLM multi-scale residual fusion network trained on 42 real 2023–2026 Arkansas tornado, supercell & flash-flood outbreaks using 1 km NOAA MRMS RALA + GOES-16/19 Band 13 IR + GLM Total Lightning + 1 km USGS DEM; drives the live AI Future (+2 hr) Radar loop beating both v1 and optical flow on unseen outbreaks: +21.5% Rain CSI, +29.7% Storm CSI, +84% Convective Initiation CSI, +94% Severe-Core CSI, Wet MAE 9.46 dBZ)".into(),
             "NOAA Storm Prediction Center (SPC Day 1–3 Convective Outlooks, Hatched Significant Severe, Live Mesoscale Discussions, Day 1–2 Fire Weather Outlooks & Local Storm Reports)".into(),
             "NOAA Weather Prediction Center (WPC Day 1–3 Excessive Rainfall Flash Flood Outlooks & Winter Storm Severity Index WSSI) & NOAA Climate Prediction Center (CPC Live 14-Day AO/NAO/PNA Teleconnections & 8–14 Day Temperature/Precipitation Outlooks)".into(),
             "UCAR / NSF Unidata THREDDS — Official NOAA GFS 0.25° & RAP 13km (Primary zero-quota Severe CAPE, 0–1/0–3 km Storm-Relative Helicity, 0°C Freezing Level AGL, Wind Gusts & Extended Days 8–14 500mb Upper-Air Steering Grid)".into(),
+            "NOAA GOES-19 (GOES-East) Geostationary Satellite (AWS Open Data — 5-minute 2 km Band 13 Clean IR cloud tops, Band 7/13 Fog & Low-Stratus BTD, 0.5 km Daytime Visible, 20-second GLM Total Lightning & Lightning-Jump detector, and ABI-L2-FDCC Active Wildfire Hotspots feeding Live Radar, Wildfire map, Hours 1–6 daytime cloud/fog temperature nudging, Phase 3 v2 AI Nowcaster & heeler-met:14b-v3)".into(),
             "NOAA NEXRAD Level II Super-Resolution Radar (AWS Open Data — KLZK, KSRX, KNQA, KSHV, KSGF, KPAH, KDGX with live 4/3-Earth beam height HUD)".into(),
             "NOAA National Water Prediction Service (NWPS — Live Arkansas & border river flood stage gauges)".into(),
             "U.S. EPA AirNow / Arkansas DEQ (Primary official ground-monitor US AQI, Open-Meteo CAMS backup) & U.S. EPA Envirofacts Hourly UV Index".into(),
             "Iowa Environmental Mesonet (IEM) & Multi-Network Arkansas Ground Truth — 5-Minute Live 110+ Station ASOS/AWOS Mesh, 37 Official ARDOT RWIS Highway Weather Stations, NOAA NCEI USCRN Batesville Research Station, Twice-Daily Live KLZK/KSGF/KSHV Weather Balloon Soundings (RAOB) & Audited Arkansas CWOP Citizen Stations (strict 6-gate automated spatial/dewpoint/model QC, graduated 4–15 mi terrain blending & FAA-only wind protection), Rolling 30-Day AR_ASOS Verification Archive & Backup Storm-Based Warnings Mirror".into(),
             "U.S. Drought Monitor (NDMC / drought.gov) & Arkansas Department of Agriculture — Forestry Division (Wildfire Danger & County Burn Bans)".into(),
             "OpenStreetMap (ODbL 1.0) Basemaps, U.S. Census TIGER/Line Boundaries & 100% FOSS RFC 8291/8292 Web Push Alerts (zero ad/tracking SDKs)".into(),
-            "Local FOSS Meteorologist LLM (Ollama MIT on Fedora 45: custom QLoRA fine-tuned heeler-met:14b-v3 trained on all 6 bordering Arkansas WFO AFDs, WPC Flash-Flood MPDs, SPC MDs, NOAA CPC Extended Discussions & Observed KLZK/KSGF/KSHV RAOB Soundings + 51-chunk Arkansas Operational Meteorology RAG + live Phase 3 0–2 hr AI radar nowcast context, with gemma4:26b, qwen3.6:35b & qwen3.5:4b automatic failover) — 100% Autonomous 24/7 Scheduler".into(),
+            "Local FOSS Meteorologist LLM (Ollama MIT on Fedora 45: custom QLoRA fine-tuned heeler-met:14b-v3 trained on all 6 bordering Arkansas WFO AFDs, WPC Flash-Flood MPDs, SPC MDs, NOAA CPC Extended Discussions & Observed KLZK/KSGF/KSHV RAOB Soundings + 52-chunk Arkansas Operational Meteorology RAG + live Phase 3 0–2 hr AI radar nowcast & GOES-19 satellite/GLM context, with gemma4:26b, qwen3.6:35b & qwen3.5:4b automatic failover) — 100% Autonomous 24/7 Scheduler".into(),
         ],
         verification: Some(scorecard),
     })

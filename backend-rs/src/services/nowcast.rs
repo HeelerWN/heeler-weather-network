@@ -56,12 +56,24 @@ pub struct NowcastVerifiedMetrics {
     pub optical_flow_csi_35: Option<f64>,
     pub wet_mae_dbz: Option<f64>,
     pub outbreaks_trained: Option<u32>,
+    #[serde(default)]
+    pub ci_recall_35: Option<f64>,
+    #[serde(default)]
+    pub v1_csi_20: Option<f64>,
+    #[serde(default)]
+    pub v1_csi_35: Option<f64>,
+    #[serde(default)]
+    pub v1_csi_45: Option<f64>,
+    #[serde(default)]
+    pub v1_ci_recall_35: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NowcastResponse {
     pub model: String,
     pub source: String,
+    #[serde(default)]
+    pub goes_fused: bool,
     pub base_time_utc: String,
     pub base_label_ct: String,
     pub generated_utc: String,
@@ -181,18 +193,41 @@ pub async fn fetch_radar_nowcast(cache: &CacheStore, data_dir: &str) -> Result<N
     )
     .ok_or_else(|| anyhow!("backend/nowcast_worker.py not found"))?;
 
-    let model_path = resolve_first_existing(
-        "HEELER_NOWCAST_MODEL",
-        &[
-            "/mnt/heeler-data/heeler-weather/training/models/ar_radar_nowcast_v1.pt",
-            "../training/models/ar_radar_nowcast_v1.pt",
-            "training/models/ar_radar_nowcast_v1.pt",
-        ],
-    )
-    .ok_or_else(|| anyhow!("ar_radar_nowcast_v1.pt checkpoint not found"))?;
+    let metrics_path = Path::new(data_dir).join("ar_nowcast_metrics.json");
+    let v2_promoted = std::fs::read_to_string(&metrics_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .map(|v| {
+            v.get("version").and_then(|x| x.as_u64()).unwrap_or(1) >= 2
+                && v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false)
+        })
+        .unwrap_or(false);
+
+    let model_path = if v2_promoted {
+        resolve_first_existing(
+            "HEELER_NOWCAST_MODEL",
+            &[
+                "/mnt/heeler-data/heeler-weather/training/models/ar_radar_nowcast_v2.pt",
+                "../training/models/ar_radar_nowcast_v2.pt",
+                "training/models/ar_radar_nowcast_v2.pt",
+                "/mnt/heeler-data/heeler-weather/training/models/ar_radar_nowcast_v1.pt",
+                "../training/models/ar_radar_nowcast_v1.pt",
+                "training/models/ar_radar_nowcast_v1.pt",
+            ],
+        )
+    } else {
+        resolve_first_existing(
+            "HEELER_NOWCAST_MODEL",
+            &[
+                "/mnt/heeler-data/heeler-weather/training/models/ar_radar_nowcast_v1.pt",
+                "../training/models/ar_radar_nowcast_v1.pt",
+                "training/models/ar_radar_nowcast_v1.pt",
+            ],
+        )
+    }
+    .ok_or_else(|| anyhow!("ar_radar_nowcast checkpoint not found"))?;
 
     let dem_path = Path::new(data_dir).join("ar_dem_grid.bin");
-    let metrics_path = Path::new(data_dir).join("ar_nowcast_metrics.json");
     let radar_cache_dir = Path::new(data_dir).join("radar_cache");
 
     let mut cmd = Command::new(&py_bin);
@@ -308,6 +343,7 @@ mod tests {
         let mut resp = NowcastResponse {
             model: "ArkansasRadarNowcastNet v1".to_string(),
             source: "NOAA MRMS 1km RALA (Live)".to_string(),
+            goes_fused: false,
             base_time_utc: "2026-12-17T02:40:00Z".to_string(),
             base_label_ct: "8:40 PM CST".to_string(),
             generated_utc: "2026-12-17T02:41:00Z".to_string(),

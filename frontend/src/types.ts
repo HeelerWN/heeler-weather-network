@@ -682,11 +682,17 @@ export interface NowcastVerifiedMetrics {
   optical_flow_csi_35?: number | null;
   wet_mae_dbz?: number | null;
   outbreaks_trained?: number | null;
+  ci_recall_35?: number | null;
+  v1_csi_20?: number | null;
+  v1_csi_35?: number | null;
+  v1_csi_45?: number | null;
+  v1_ci_recall_35?: number | null;
 }
 
 export interface RadarNowcastResponse {
   model: string;
   source: string;
+  goes_fused?: boolean;
   base_time_utc: string;
   base_label_ct: string;
   generated_utc: string;
@@ -696,4 +702,58 @@ export interface RadarNowcastResponse {
   summary: NowcastSummary;
   verified_metrics?: NowcastVerifiedMetrics | null;
   frames: NowcastFrame[];
+}
+
+export interface GoesOverlays {
+  ir_url: string;
+  fog_url?: string | null;
+  vis_url?: string | null;
+}
+
+export interface GoesSummary {
+  min_cloud_top_c: number;
+  cold_top_coverage_pct: number;
+  overshooting_top_pct: number;
+  max_15m_cooling_c: number;
+  convective_initiation_pct: number;
+  fog_stratus_coverage_pct: number;
+  statewide_cloud_pct: number;
+  glm_flashes_5m: number;
+  glm_flashes_prior_5m: number;
+  lightning_jump: boolean;
+  fire_hotspot_count: number;
+}
+
+export interface GoesLightningPoint {
+  lat: number;
+  lon: number;
+  energy_fj: number;
+  age_min: number;
+}
+
+export interface GoesFireHotspot {
+  lat: number;
+  lon: number;
+  frp_mw?: number | null;
+  temp_f?: number | null;
+  confidence: string;
+  mask_code: number;
+  nearest_hub: string;
+}
+
+export interface GoesResponse {
+  satellite: string;
+  source: string;
+  scan_time_utc: string;
+  scan_label_ct: string;
+  generated_utc: string;
+  is_daytime: boolean;
+  sun_elevation_deg: number;
+  bounds: [[number, number], [number, number]];
+  domain_bounds: [[number, number], [number, number]];
+  overlays: GoesOverlays;
+  summary: GoesSummary;
+  lightning_points: GoesLightningPoint[];
+  fire_hotspots: GoesFireHotspot[];
+  elapsed_ms: number;
 }

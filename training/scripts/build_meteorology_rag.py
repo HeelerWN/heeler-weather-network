@@ -544,6 +544,24 @@ CURATED_PLAYBOOKS = [
             "and always defer immediate life-safety actions to official NWS warnings."
         ),
     },
+    {
+        "id": "ar-goes19-satellite-glm-nowcast",
+        "topic": "Interpreting Live NOAA GOES-19 Satellite (IR Cloud Tops, Fog/Stratus & GLM Total Lightning)",
+        "regimes": ["severe", "tornado", "storm", "fog", "precip", "wildfire", "general"],
+        "source": "NOAA GOES-19 (GOES-East) ABI & GLM Operational Forecasting Guidance for Arkansas",
+        "content": (
+            "Live GOES-19 (GOES-East) satellite imagery fills two critical short-range gaps that radar and global "
+            "models miss across Arkansas: (1) Pre-storm convective initiation and severe intensification — rapid "
+            "15-minute Band 13 (10.3 um) cloud-top cooling (>=10°C drop), cold tops <= -50°C to -65°C (overshooting "
+            "supercell cores), and a Geostationary Lightning Mapper (GLM) lightning jump (flash rate doubling in 5 min) "
+            "frequently precede severe hail, damaging winds, or tornado warnings by 15–30 minutes; (2) Daytime "
+            "temperature busts from trapped low stratus and river-valley fog (White River, Arkansas River Valley, "
+            "Delta) detected via Band 13 minus Band 7 BTD and daytime Visible albedo, which can hold afternoon highs "
+            "2–5°F cooler than sunny model guidance. When GOES-19 thermal fire hotspots are active during dry or windy "
+            "conditions, note elevated wildfire awareness alongside Arkansas Forestry burn bans. Never invent satellite "
+            "features when live GOES notes are absent."
+        ),
+    },
 ]
 
 

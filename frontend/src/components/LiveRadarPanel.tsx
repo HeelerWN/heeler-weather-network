@@ -25,6 +25,7 @@ import {
   X,
   Zap,
   Sparkles,
+  Satellite,
 } from 'lucide-react';
 import { api, resolveApiUrl } from '../api';
 import { AiFutureRadarPanel } from './AiFutureRadarPanel';
@@ -32,6 +33,7 @@ import { ArkansasBaseMap, type MapSyncState } from './ArkansasBaseMap';
 import type {
   AlertItem,
   DomainGeoJson,
+  GoesResponse,
   LocationSpec,
   RadarMetaResponse,
   RadarScanEntry,
@@ -354,6 +356,9 @@ interface RadarPaneViewProps {
   stormReports: StormReport[];
   showReports: boolean;
   showRangeRings: boolean;
+  goesData: GoesResponse | null;
+  goesLayer: 'off' | 'ir' | 'vis' | 'fog';
+  showGlmLightning: boolean;
   onSelectPoint: (lat: number, lon: number) => void;
   syncView: MapSyncState | null;
   onViewChange?: (center: [number, number], zoom: number, sourceId: string) => void;
@@ -379,6 +384,9 @@ function RadarPaneView({
   stormReports,
   showReports,
   showRangeRings,
+  goesData,
+  goesLayer,
+  showGlmLightning,
   onSelectPoint,
   syncView,
   onViewChange,
@@ -740,10 +748,30 @@ function RadarPaneView({
           showReports,
           stormReports,
           showRangeRings,
+          goesData,
+          goesLayer,
+          showGlmLightning,
           location.lat,
           location.lon,
         ]}
         renderOverlays={(_map, grp) => {
+          // Optional live NOAA GOES-19 Satellite underlay (Clean IR Tops / Daytime Visible / Fog & Stratus)
+          if (goesData && goesLayer !== 'off') {
+            const satUrl =
+              goesLayer === 'ir'
+                ? goesData.overlays.ir_url
+                : goesLayer === 'fog'
+                ? goesData.overlays.fog_url ?? goesData.overlays.ir_url
+                : goesData.overlays.vis_url ?? goesData.overlays.ir_url;
+            if (satUrl) {
+              L.imageOverlay(resolveApiUrl(satUrl), goesData.bounds, {
+                opacity: goesLayer === 'vis' ? 0.62 : 0.68,
+                interactive: false,
+                pane: 'surfacePane',
+              }).addTo(grp);
+            }
+          }
+
           if (isMosaic) {
             const layerName = activeMosaicFrame?.layer ?? 'nexrad-n0q-900913';
             L.tileLayer(
@@ -850,6 +878,26 @@ function RadarPaneView({
             }
           }
 
+          // Live NOAA GOES-19 GLM Total Lightning flashes (last 5 minutes, 20s cadence)
+          if (showGlmLightning && goesData?.lightning_points?.length) {
+            for (const fl of goesData.lightning_points) {
+              const fresh = fl.age_min <= 1.5;
+              const marker = L.circleMarker([fl.lat, fl.lon], {
+                pane: 'alertPane',
+                radius: fresh ? 4.2 : 3.0,
+                color: fresh ? '#fef08a' : '#38bdf8',
+                weight: fresh ? 1.5 : 1.0,
+                fillColor: fresh ? '#facc15' : '#0ea5e9',
+                fillOpacity: fresh ? 0.92 : 0.65,
+              });
+              marker.bindTooltip(
+                `<div class="text-[11px]"><strong class="text-yellow-300">⚡ GOES-19 GLM Flash</strong><div class="text-slate-200">${fl.age_min <= 0.4 ? 'Just now' : `${fl.age_min.toFixed(1)} min ago`} · ${Math.round(fl.energy_fj)} fJ</div></div>`,
+                { className: 'heeler-tooltip', direction: 'top' }
+              );
+              marker.addTo(grp);
+            }
+          }
+
           // Live Confirmed NOAA SPC Storm Reports (Tornado / Hail / Wind)
           if (showReports && stormReports.length > 0) {
             for (const rpt of stormReports) {
@@ -895,6 +943,9 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
   const [stormReports, setStormReports] = useState<StormReport[]>([]);
   const [showReports, setShowReports] = useState<boolean>(true);
   const [showRangeRings, setShowRangeRings] = useState<boolean>(false);
+  const [goesData, setGoesData] = useState<GoesResponse | null>(null);
+  const [goesLayer, setGoesLayer] = useState<'off' | 'ir' | 'vis' | 'fog'>('off');
+  const [showGlmLightning, setShowGlmLightning] = useState<boolean>(true);
   const [chimeEnabled, setChimeEnabled] = useState<boolean>(false);
   const [newAlertBanner, setNewAlertBanner] = useState<string | null>(null);
   const seenAlertIdsRef = useRef<Set<string>>(new Set(alerts.map((a) => a.id)));
@@ -938,6 +989,20 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
     loadReports();
     if (!tabVisible) return;
     const id = window.setInterval(loadReports, 180_000);
+    return () => window.clearInterval(id);
+  }, [tabVisible]);
+
+  // Load live NOAA GOES-19 Satellite + GLM Total Lightning (auto-refreshed every 5 min while tab is visible)
+  useEffect(() => {
+    const loadGoes = () => {
+      api
+        .goes()
+        .then((g) => setGoesData(g))
+        .catch(() => {});
+    };
+    loadGoes();
+    if (!tabVisible) return;
+    const id = window.setInterval(loadGoes, 300_000);
     return () => window.clearInterval(id);
   }, [tabVisible]);
 
@@ -1373,6 +1438,41 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
 
             <button
               type="button"
+              aria-pressed={showGlmLightning}
+              onClick={() => setShowGlmLightning((v) => !v)}
+              title="Toggle live NOAA GOES-19 GLM 20-second Total Lightning flashes (last 5 min)"
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border transition cursor-pointer ${
+                showGlmLightning
+                  ? goesData?.summary.lightning_jump
+                    ? 'bg-amber-500/25 text-amber-200 border-amber-400/70 animate-pulse'
+                    : 'bg-yellow-500/20 text-yellow-700 dark:text-yellow-300 border-yellow-500/45'
+                  : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              <Zap className="w-3 h-3" />
+              GLM{goesData && goesData.summary.glm_flashes_5m > 0 ? ` (${goesData.summary.glm_flashes_5m})` : ''}
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setGoesLayer((cur) =>
+                  cur === 'off' ? 'ir' : cur === 'ir' ? 'fog' : cur === 'fog' ? (goesData?.is_daytime ? 'vis' : 'off') : 'off'
+                )
+              }
+              title="Cycle NOAA GOES-19 Satellite overlay: Off → IR Cloud Tops → Fog/Stratus → Daytime Visible"
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border transition cursor-pointer ${
+                goesLayer !== 'off'
+                  ? 'bg-indigo-600/20 text-indigo-700 dark:text-indigo-300 border-indigo-500/45'
+                  : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              <Satellite className="w-3 h-3" />
+              {goesLayer === 'off' ? 'GOES Sat' : goesLayer === 'ir' ? 'GOES IR' : goesLayer === 'fog' ? 'GOES Fog' : 'GOES Vis'}
+            </button>
+
+            <button
+              type="button"
               aria-pressed={chimeEnabled}
               onClick={toggleAlertChime}
               title={
@@ -1585,6 +1685,65 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                 <Target className="w-3.5 h-3.5" />
                 Range Rings
               </button>
+
+              <button
+                type="button"
+                aria-pressed={showGlmLightning}
+                onClick={() => setShowGlmLightning((v) => !v)}
+                title="Toggle live NOAA GOES-19 GLM 20-second Total Lightning flashes (last 5 min)"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                  showGlmLightning
+                    ? goesData?.summary.lightning_jump
+                      ? 'bg-amber-500/25 text-amber-200 border-amber-400/70 animate-pulse'
+                      : 'bg-yellow-500/15 text-yellow-700 dark:text-yellow-300 border-yellow-500/45'
+                    : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                }`}
+              >
+                <Zap className="w-3.5 h-3.5" />
+                GLM Lightning{goesData && goesData.summary.glm_flashes_5m > 0 ? ` (${goesData.summary.glm_flashes_5m})` : ''}
+                {goesData?.summary.lightning_jump ? ' · JUMP' : ''}
+              </button>
+
+              <div
+                role="group"
+                aria-label="GOES-19 Satellite overlay"
+                className="inline-flex items-center rounded-xl bg-slate-100 dark:bg-slate-950 p-0.5 border border-slate-200 dark:border-slate-700 text-xs"
+              >
+                {(
+                  [
+                    { id: 'off', label: 'Sat Off' },
+                    { id: 'ir', label: 'IR Tops' },
+                    { id: 'fog', label: 'Fog' },
+                    { id: 'vis', label: 'Vis' },
+                  ] as const
+                ).map((opt) => {
+                  const disabledVis = opt.id === 'vis' && goesData !== null && !goesData.is_daytime;
+                  const active = goesLayer === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={disabledVis}
+                      onClick={() => setGoesLayer(opt.id)}
+                      title={
+                        disabledVis
+                          ? 'GOES-19 Daytime Visible is available after sunrise (use Fog or IR Tops at night)'
+                          : `GOES-19 ${opt.label}${goesData ? ` · ${goesData.scan_label_ct}` : ''}`
+                      }
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg font-semibold transition ${
+                        disabledVis
+                          ? 'opacity-40 cursor-not-allowed text-slate-500'
+                          : active
+                          ? 'bg-indigo-600 text-white shadow-sm cursor-pointer'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer'
+                      }`}
+                    >
+                      {opt.id === 'ir' && <Satellite className="w-3 h-3" />}
+                      <span>{opt.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
 
               <button
                 type="button"
@@ -1837,6 +1996,9 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
           stormReports={stormReports}
           showReports={showReports}
           showRangeRings={showRangeRings}
+          goesData={goesData}
+          goesLayer={goesLayer}
+          showGlmLightning={showGlmLightning}
           onSelectPoint={onSelectPoint}
           syncView={dualMode && syncPanZoom ? syncView : null}
           onViewChange={handleMapViewChange}
@@ -1863,6 +2025,9 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
             stormReports={stormReports}
             showReports={showReports}
             showRangeRings={showRangeRings}
+            goesData={goesData}
+            goesLayer={goesLayer}
+            showGlmLightning={showGlmLightning}
             onSelectPoint={onSelectPoint}
             syncView={syncPanZoom ? syncView : null}
             onViewChange={handleMapViewChange}

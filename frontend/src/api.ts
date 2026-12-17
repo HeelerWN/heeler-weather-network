@@ -4,6 +4,7 @@ import type {
   AlertsPolygonResponse,
   DomainGeoJson,
   DroughtResponse,
+  GoesResponse,
   HomeResponse,
   LocationSpec,
   LongRangeResponse,
@@ -200,6 +201,7 @@ export const api = {
   radarMeta: () => getJson<RadarMetaResponse>('/api/radar/meta'),
   radarNowcast: (bypassCache = false) =>
     getJson<RadarNowcastResponse>('/api/radar/nowcast', bypassCache),
+  goes: (bypassCache = false) => getJson<GoesResponse>('/api/goes', bypassCache),
   radarScans: (site: string, frames: number) =>
     getJson<RadarScansResponse>(
       `/api/radar/scans?site=${encodeURIComponent(site)}&frames=${frames}`

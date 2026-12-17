@@ -18,7 +18,7 @@ Environment="HEELER_PYTHON_BIN=/home/HeelerWN/Desktop/HeelerWN AI systm/backend/
 Environment="HEELER_RADAR_SCRIPT=/home/HeelerWN/Desktop/HeelerWN AI systm/backend/radar_worker.py"
 Environment="HEELER_NOWCAST_PYTHON=/home/HeelerWN/Desktop/HeelerWN AI systm/training/.venv/bin/python"
 Environment="HEELER_NOWCAST_SCRIPT=/home/HeelerWN/Desktop/HeelerWN AI systm/backend/nowcast_worker.py"
-Environment="HEELER_NOWCAST_MODEL=/mnt/heeler-data/heeler-weather/training/models/ar_radar_nowcast_v1.pt"
+Environment="HEELER_NOWCAST_MODEL=/mnt/heeler-data/heeler-weather/training/models/ar_radar_nowcast_v2.pt"
 Restart=always
 RestartSec=5
 NoNewPrivileges=true

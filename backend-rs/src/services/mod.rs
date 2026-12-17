@@ -2,6 +2,7 @@ pub mod ai_analyst;
 pub mod drought;
 pub mod ensemble;
 pub mod extras;
+pub mod goes;
 pub mod history;
 pub mod long_range;
 pub mod microclimate;

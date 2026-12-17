@@ -248,6 +248,14 @@ export function AiFutureRadarPanel({
               <Sparkles className="w-3 h-3" />
               HEELER AI NOWCAST · 0–2 HR
             </span>
+            {data?.goes_fused && (
+              <span
+                title="Multi-sensor Phase 3 v2 model fusing 1 km NOAA MRMS radar with GOES-19 Band 13 IR cloud-top cooling and GLM total lightning"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-bold bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/35"
+              >
+                GOES-19 IR + GLM Fused
+              </span>
+            )}
             {data && (
               <span className="text-xs text-slate-500 dark:text-slate-400">
                 Base: <strong className="text-slate-800 dark:text-slate-200">{data.base_label_ct}</strong> · {data.source}

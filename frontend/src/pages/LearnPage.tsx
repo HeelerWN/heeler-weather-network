@@ -730,6 +730,12 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'Freezing rain falls as liquid drops that freeze on contact with sub-freezing roads, trees, and power lines (creating glaze ice). Sleet refreezes into small bouncing ice pellets before hitting the ground.',
   },
   {
+    term: 'GOES-19 Satellite & GLM Total Lightning',
+    tag: 'Radar',
+    definition:
+      'NOAA’s operational GOES-East geostationary weather satellite scanning Arkansas every 5 minutes (2 km Infrared cloud tops, Band 13−7 low-stratus/valley fog, 0.5 km daytime Visible, and Active Fire Hotspots) plus the Geostationary Lightning Mapper (GLM, 20-second cadence) detecting rapid in-cloud lightning jumps before severe storms intensify.',
+  },
+  {
     term: 'Heat Index & Wind Chill (Feels Like)',
     tag: 'Forecast',
     definition:
@@ -1543,13 +1549,14 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
         <div className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-3'} gap-4`}>
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              1. AI Future Radar (+15m to +120m)
+              1. AI Future Radar (+15m to +120m) &amp; GOES-19 Satellite
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              Tap <strong>AI Future (+2 hr)</strong> at the top of the Radar panel to watch our neural storm tracker project
-              live 1 km NOAA MRMS radar forward every 15 minutes for 2 hours. Check the <strong>AI Storm Motion</strong> vector
-              (direction &amp; mph), <strong>Peak Reflectivity</strong>, and <strong>Est. Localized 2-Hr Max Rain</strong> to time
-              arriving storms or flash-flood training — and always rely on official NWS warnings for life-safety actions.
+              Tap <strong>AI Future (+2 hr)</strong> at the top of the Radar panel to watch our Phase 3 v2 multi-sensor
+              neural storm tracker fuse live 1 km NOAA MRMS radar with <strong>GOES-19 Band 13 IR cloud-top cooling</strong>{' '}
+              and <strong>GLM total lightning</strong> every 15 minutes for 2 hours. On Live Radar, toggle{' '}
+              <strong>IR Tops / Fog / Vis</strong> and <strong>GLM Lightning</strong> to spot building storm tops,
+              lightning jumps, and valley fog — and always rely on official NWS warnings for life-safety actions.
             </p>
           </div>
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">

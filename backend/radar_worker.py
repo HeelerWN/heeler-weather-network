@@ -250,8 +250,8 @@ def prune_cache(vol_dir: Path, img_dir: Path, site: str) -> None:
     try:
         img_cutoff = now - 7200
         for p in img_dir.iterdir():
-            # Never prune 3 km REFS or Phase 3 AI Nowcast overlays (they manage their own TTLs!)
-            if p.name.startswith(("refs_", "nowcast_", ".")):
+            # Never prune 3 km REFS, GOES-19 satellite, or Phase 3 AI Nowcast overlays (they manage their own TTLs!)
+            if p.name.startswith(("refs_", "nowcast_", "goes_", ".")):
                 continue
             try:
                 if p.is_file() and p.stat().st_mtime < img_cutoff:

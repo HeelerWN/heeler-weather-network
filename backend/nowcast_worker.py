@@ -24,14 +24,18 @@ import re
 import struct
 import sys
 import tempfile
+import threading
 import time
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import eccodes
+import netCDF4
 import numpy as np
 import requests
+from scipy.ndimage import gaussian_filter
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -179,6 +183,39 @@ class ArkansasRadarNowcastNet(nn.Module):
         resid = self.resid_head(torch.cat([d1, warped], dim=1))
         pred = torch.clamp(warped + resid, 0.0, 1.0)
         return pred, vel_64
+
+
+class ArkansasMultiSensorNowcastNet(nn.Module):
+    """Phase 3 v2: Frozen v1 Radar Backbone + Multi-Scale GOES-19 IR/GLM Residual Fusion Branch."""
+
+    def __init__(self, out_steps: int = OUT_STEPS, goes_c: int = 24):
+        super().__init__()
+        self.v1 = ArkansasRadarNowcastNet(in_ch=9, out_steps=out_steps, base_c=32)
+        self.g_enc1 = ResBlock(out_steps + 1 + 10, goes_c)
+        self.g_enc2 = ResBlock(goes_c, goes_c * 2)
+        self.g_enc3 = ResBlock(goes_c * 2, goes_c * 3)
+        self.g_dec2 = ResBlock(goes_c * 5, goes_c * 2)
+        self.g_dec1 = ResBlock(goes_c * 3, goes_c)
+        self.g_head = nn.Sequential(
+            nn.Conv2d(goes_c, goes_c, 3, padding=1),
+            nn.SiLU(),
+            nn.Conv2d(goes_c, out_steps, 3, padding=1),
+        )
+
+    def forward(self, x_radar: torch.Tensor, x_goes: torch.Tensor, goes_mask: torch.Tensor | None = None):
+        pred_v1, vel_64 = self.v1(x_radar)
+        x_cur = x_radar[:, 3:4]
+        g_in = torch.cat([pred_v1, x_cur, x_goes], dim=1)
+        e1 = self.g_enc1(g_in)
+        e2 = self.g_enc2(F.avg_pool2d(e1, 2))
+        e3 = self.g_enc3(F.avg_pool2d(e2, 2))
+        d2 = self.g_dec2(torch.cat([F.interpolate(e3, scale_factor=2, mode="bilinear", align_corners=False), e2], dim=1))
+        d1 = self.g_dec1(torch.cat([F.interpolate(d2, scale_factor=2, mode="bilinear", align_corners=False), e1], dim=1))
+        delta = 0.35 * torch.tanh(self.g_head(d1))
+        if goes_mask is not None:
+            delta = delta * goes_mask.view(-1, 1, 1, 1)
+        pred_v2 = torch.clamp(pred_v1 + delta, 0.0, 1.0)
+        return pred_v2, vel_64
 
 
 def load_dem_256(dem_path: Path) -> np.ndarray:
@@ -374,16 +411,168 @@ def format_ct_time(dt_utc: datetime) -> str:
     return f"{hr12}:{ct.minute:02d} {ampm} {tz_lbl}"
 
 
+def fetch_live_goes_4frames(base_dt: datetime, cache_dir: Path) -> tuple[np.ndarray, np.ndarray, bool]:
+    """
+    Fetch the 4 live 15-minute GOES-19 Band 13 Clean IR + GLM Total Lightning grids aligned
+    to `(base_dt - 45m, base_dt - 30m, base_dt - 15m, base_dt)` on the exact 256×256 MRMS grid.
+    Matches `build_ar_goes_dataset.py` 1-to-1 mathematically! Returns `(ir_4, glm_4, ok)`.
+    """
+    goes_base = "https://noaa-goes19.s3.amazonaws.com"
+    ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+    ts_re = re.compile(r"_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})")
+    sess = requests.Session()
+    sess.headers.update({"User-Agent": "HeelerWeatherNetwork/1.0 (+https://heelerwn.com)"})
+
+    def _parse_ts(k: str) -> float | None:
+        m = ts_re.search(k)
+        if not m:
+            return None
+        yr, doy, hh, mm, ss = (int(v) for v in m.groups())
+        return (datetime(yr, 1, 1, tzinfo=timezone.utc) + timedelta(days=doy - 1, hours=hh, minutes=mm, seconds=ss)).timestamp()
+
+    hours = sorted({(base_dt - timedelta(minutes=m)).replace(minute=0, second=0, microsecond=0) for m in (0, 60)})
+    c13_all: list[tuple[float, str]] = []
+    glm_all: list[tuple[float, str]] = []
+
+    for hdt in hours:
+        for prod, dest, filt in [("ABI-L2-CMIPC", c13_all, "M6C13"), ("GLM-L2-LCFA", glm_all, "")]:
+            prefix = f"{prod}/{hdt.year}/{hdt.timetuple().tm_yday:03d}/{hdt.hour:02d}/"
+            try:
+                r = sess.get(f"{goes_base}/?list-type=2&prefix={prefix}", timeout=8)
+                r.raise_for_status()
+                root = ET.fromstring(r.content)
+                for c in root.findall("s3:Contents", ns):
+                    k = c.find("s3:Key", ns)
+                    if k is not None and k.text and (not filt or filt in k.text):
+                        ts = _parse_ts(k.text)
+                        if ts is not None:
+                            dest.append((ts, k.text))
+            except Exception:
+                continue
+
+    if not c13_all:
+        return np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), False
+
+    c13_all.sort()
+    glm_all.sort()
+    c13_ts = np.array([t for t, _ in c13_all], dtype=np.float64)
+    glm_ts = np.array([t for t, _ in glm_all], dtype=np.float64)
+    targets = [(base_dt - timedelta(minutes=15 * (IN_STEPS - 1 - i))).timestamp() for i in range(IN_STEPS)]
+
+    c13_keys = []
+    glm_slot_keys = []
+    for t_want in targets:
+        idx = int(np.searchsorted(c13_ts, t_want))
+        best_i = min((c for c in (idx - 1, idx) if 0 <= c < len(c13_ts)), key=lambda c: abs(c13_ts[c] - t_want))
+        if abs(c13_ts[best_i] - t_want) > 900.0:
+            return np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), False
+        c13_keys.append(c13_all[best_i][1])
+
+        picked = []
+        if len(glm_ts) > 0:
+            for off in (-600.0, -300.0, 0.0):
+                tw = t_want + off
+                gi = int(np.searchsorted(glm_ts, tw))
+                cands = [c for c in (gi - 1, gi) if 0 <= c < len(glm_ts)]
+                if cands:
+                    bi = min(cands, key=lambda c: abs(glm_ts[c] - tw))
+                    if abs(glm_ts[bi] - tw) <= 120.0:
+                        picked.append(glm_all[bi][1])
+        glm_slot_keys.append(picked)
+
+    def _dl(key: str) -> bytes | None:
+        try:
+            r = sess.get(f"{goes_base}/{key}", timeout=12)
+            return r.content if r.status_code == 200 else None
+        except Exception:
+            return None
+
+    # Parallel download all 4 IR + up to 12 GLM files
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        ir_futs = [ex.submit(_dl, k) for k in c13_keys]
+        glm_futs = [[ex.submit(_dl, k) for k in ks] for ks in glm_slot_keys]
+        ir_raws = [f.result() for f in ir_futs]
+        glm_raws = [[f.result() for f in fl] for fl in glm_futs]
+
+    if any(r is None for r in ir_raws):
+        return np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), False
+
+    # Load or build cached GOES-19 -> 256×256 MRMS grid LUT
+    lut_path = cache_dir / "goes_mrms256_lut_v1.npz"
+    rel_r = rel_c = r0 = r1 = c0 = c1 = None
+    if lut_path.exists():
+        z = np.load(lut_path)
+        rel_r, rel_c = z["rel_r"], z["rel_c"]
+        r0, r1, c0, c1 = int(z["r0"]), int(z["r1"]), int(z["c0"]), int(z["c1"])
+
+    ir_arr = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+    for i, raw in enumerate(ir_raws):
+        with netCDF4.Dataset(f"ir_{i}.nc", memory=raw) as ds:
+            if rel_r is None:
+                x_arr = np.asarray(ds.variables["x"][:], dtype=np.float64)
+                y_arr = np.asarray(ds.variables["y"][:], dtype=np.float64)
+                proj = ds.variables["goes_imager_projection"]
+                h = float(proj.getncattr("perspective_point_height"))
+                a = float(proj.getncattr("semi_major_axis"))
+                b = float(proj.getncattr("semi_minor_axis"))
+                lon0 = math.radians(float(proj.getncattr("longitude_of_projection_origin")))
+                H = h + a
+                e2 = 1.0 - (b * b) / (a * a)
+                lats = np.linspace(LAT_MAX, LAT_MIN, GRID_SIZE, dtype=np.float64)
+                lons = np.linspace(LON_MIN, LON_MAX, GRID_SIZE, dtype=np.float64)
+                lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
+                phi_c = np.arctan((b * b / (a * a)) * np.tan(np.deg2rad(lat2d)))
+                r_c = b / np.sqrt(1.0 - e2 * (np.cos(phi_c) ** 2))
+                sx = H - r_c * np.cos(phi_c) * np.cos(np.deg2rad(lon2d) - lon0)
+                sy = -r_c * np.cos(phi_c) * np.sin(np.deg2rad(lon2d) - lon0)
+                sz = r_c * np.sin(phi_c)
+                denom = np.sqrt(sx * sx + sy * sy + sz * sz)
+                xr, yr = np.arcsin(-sy / denom), np.arctan(sz / sx)
+                cols = np.clip(np.rint((xr - float(x_arr[0])) / float(x_arr[1] - x_arr[0])).astype(np.int32), 0, len(x_arr) - 1)
+                rows = np.clip(np.rint((yr - float(y_arr[0])) / float(y_arr[1] - y_arr[0])).astype(np.int32), 0, len(y_arr) - 1)
+                r0, r1, c0, c1 = int(rows.min()), int(rows.max()) + 1, int(cols.min()), int(cols.max()) + 1
+                rel_r, rel_c = rows - r0, cols - c0
+                tmp = cache_dir / f".goes_mrms256_lut_{os.getpid()}.npz"
+                np.savez_compressed(tmp, rel_r=rel_r, rel_c=rel_c, r0=r0, r1=r1, c0=c0, c1=c1)
+                os.replace(tmp, lut_path)
+            sub = np.ma.filled(ds.variables["CMI"][r0:r1, c0:c1], np.nan).astype(np.float32) - 273.15
+            grid_c = sub[rel_r, rel_c]
+            ir_arr[i] = np.clip((20.0 - np.nan_to_num(grid_c, nan=20.0)) / 100.0, 0.0, 1.0)
+
+    glm_arr = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+    for i, raws in enumerate(glm_raws):
+        counts = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
+        for raw in raws:
+            if not raw:
+                continue
+            try:
+                with netCDF4.Dataset(f"glm_{i}.nc", memory=raw) as ds:
+                    fl_lat = np.asarray(ds.variables["flash_lat"][:], dtype=np.float32)
+                    fl_lon = np.asarray(ds.variables["flash_lon"][:], dtype=np.float32)
+                m = (fl_lat >= LAT_MIN) & (fl_lat <= LAT_MAX) & (fl_lon >= LON_MIN) & (fl_lon <= LON_MAX)
+                if np.any(m):
+                    rr = np.clip(((LAT_MAX - fl_lat[m]) / (LAT_MAX - LAT_MIN) * (GRID_SIZE - 1)).astype(np.int32), 0, GRID_SIZE - 1)
+                    cc = np.clip(((fl_lon[m] - LON_MIN) / (LON_MAX - LON_MIN) * (GRID_SIZE - 1)).astype(np.int32), 0, GRID_SIZE - 1)
+                    np.add.at(counts, (rr, cc), 1.0)
+            except Exception:
+                continue
+        smooth = gaussian_filter(counts, sigma=1.5)
+        glm_arr[i] = np.clip(np.log1p(smooth * 6.0) / math.log1p(30.0), 0.0, 1.0)
+
+    return ir_arr, glm_arr, True
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", required=True, help="Path to ar_radar_nowcast_v1.pt")
+    ap.add_argument("--model", required=True, help="Path to ar_radar_nowcast_v2.pt or v1.pt")
     ap.add_argument("--dem", required=True, help="Path to ar_dem_grid.bin")
     ap.add_argument("--metrics", default="", help="Optional path to ar_nowcast_metrics.json")
     ap.add_argument("--out-dir", required=True, help="Radar cache dir (PNGs written to <out-dir>/images)")
     args = ap.parse_args()
 
     t0 = time.time()
-    img_dir = Path(args.out_dir) / "images"
+    out_dir = Path(args.out_dir)
+    img_dir = out_dir / "images"
     img_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Fetch 4 live 15-minute radar scans
@@ -393,32 +582,67 @@ def main():
         print(f"[nowcast_worker] MRMS live fetch failed ({exc}), falling back to IEM N0Q", file=sys.stderr)
         frames_dbz, base_dt, source_lbl = fetch_iem_fallback_4frames()
 
-    # 2. Load checkpoint & run inference strictly on CPU (0 MB GPU VRAM, ~0.2s on Ryzen 9!)
+    # 2. Load checkpoint (auto-detects v2 multi-sensor residual vs v1 MRMS-only) strictly on CPU
     torch.set_num_threads(min(8, os.cpu_count() or 4))
     ckpt = torch.load(args.model, map_location="cpu", weights_only=True)
-    model = ArkansasRadarNowcastNet(in_ch=9, out_steps=OUT_STEPS, base_c=32)
-    model.load_state_dict(ckpt["state_dict"])
-    model.eval()
+    arch = str(ckpt.get("arch", "v1"))
+    model_ver = int(ckpt.get("version", 1))
 
     x_in = np.stack([f / DBZ_MAX for f in frames_dbz], axis=0).astype(np.float32)  # [4, 256, 256]
     dem_256 = load_dem_256(Path(args.dem))
     ang = 2.0 * math.pi * (base_dt.timetuple().tm_yday / 365.25)
-    inp = np.concatenate(
+    sd = np.full((1, GRID_SIZE, GRID_SIZE), math.sin(ang), dtype=np.float32)
+    cd = np.full((1, GRID_SIZE, GRID_SIZE), math.cos(ang), dtype=np.float32)
+
+    x_radar = np.concatenate(
         [
             x_in,
             x_in[3:4] - x_in[2:3],
             x_in[3:4] - x_in[0:1],
             dem_256[None, :, :],
-            np.full((1, GRID_SIZE, GRID_SIZE), math.sin(ang), dtype=np.float32),
-            np.full((1, GRID_SIZE, GRID_SIZE), math.cos(ang), dtype=np.float32),
+            sd,
+            cd,
         ],
         axis=0,
     )[None, ...]  # [1, 9, 256, 256]
 
-    t_inf = time.time()
-    with torch.no_grad():
-        pred, vel_64 = model(torch.from_numpy(inp))
-    inf_ms = int(round((time.time() - t_inf) * 1000))
+    goes_fused_live = False
+    if arch == "multi_sensor_residual_v2":
+        model = ArkansasMultiSensorNowcastNet(out_steps=OUT_STEPS, goes_c=int(ckpt.get("goes_c", 24)))
+        model.load_state_dict(ckpt["state_dict"])
+        model.eval()
+        try:
+            ir_in, glm_in, goes_ok = fetch_live_goes_4frames(base_dt, out_dir)
+            goes_fused_live = bool(goes_ok)
+            if goes_fused_live:
+                source_lbl = f"{source_lbl} + GOES-19 IR/GLM"
+        except Exception as exc:
+            print(f"[nowcast_worker] GOES-19 live fetch degraded ({exc}), running exact v1 fallback", file=sys.stderr)
+            ir_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+            glm_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+        x_goes = np.concatenate(
+            [
+                ir_in,
+                ir_in[3:4] - ir_in[2:3],
+                ir_in[3:4] - ir_in[0:1],
+                glm_in,
+            ],
+            axis=0,
+        )[None, ...]  # [1, 10, 256, 256]
+        g_mask = torch.tensor([[1.0 if goes_fused_live else 0.0]], dtype=torch.float32)
+        t_inf = time.time()
+        with torch.no_grad():
+            pred, vel_64 = model(torch.from_numpy(x_radar), torch.from_numpy(x_goes), g_mask)
+        inf_ms = int(round((time.time() - t_inf) * 1000))
+    else:
+        in_ch = int(ckpt.get("in_ch", 9))
+        model = ArkansasRadarNowcastNet(in_ch=in_ch, out_steps=OUT_STEPS, base_c=32)
+        model.load_state_dict(ckpt["state_dict"])
+        model.eval()
+        t_inf = time.time()
+        with torch.no_grad():
+            pred, vel_64 = model(torch.from_numpy(x_radar))
+        inf_ms = int(round((time.time() - t_inf) * 1000))
     pred_dbz = (pred[0].numpy() * DBZ_MAX).astype(np.float32)  # [8, 256, 256]
     vel_np = vel_64[0].numpy()                                  # [8, 2, 64, 64]
 
@@ -487,13 +711,23 @@ def main():
                 "optical_flow_csi_35": m.get("optical_flow", {}).get("csi_35"),
                 "wet_mae_dbz": m.get("heeler_ai", {}).get("wet_mae_dbz"),
                 "outbreaks_trained": m.get("train_days"),
+                "ci_recall_35": m.get("heeler_ai", {}).get("ci_recall_35"),
+                "v1_csi_20": m.get("heeler_ai_v1", {}).get("csi_20"),
+                "v1_csi_35": m.get("heeler_ai_v1", {}).get("csi_35"),
+                "v1_csi_45": m.get("heeler_ai_v1", {}).get("csi_45"),
+                "v1_ci_recall_35": m.get("heeler_ai_v1", {}).get("ci_recall_35"),
             }
         except Exception:
             pass
 
     result = {
-        "model": "ArkansasRadarNowcastNet v1 (Heeler AI 0–2 Hr NEXRAD Nowcaster)",
+        "model": (
+            f"ArkansasRadarNowcastNet v{model_ver} (Heeler AI 0–2 Hr Multi-Sensor NEXRAD + GOES-19 Nowcaster)"
+            if model_ver >= 2
+            else "ArkansasRadarNowcastNet v1 (Heeler AI 0–2 Hr NEXRAD Nowcaster)"
+        ),
         "source": source_lbl,
+        "goes_fused": goes_fused_live,
         "base_time_utc": base_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "base_label_ct": format_ct_time(base_dt),
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

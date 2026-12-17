@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import { escapeHtml } from '../utils/sanitize';
 import L from 'leaflet';
-import { Flame, ExternalLink, Search, Ban, Wind } from 'lucide-react';
+import { Flame, ExternalLink, Search, Ban, Wind, Satellite } from 'lucide-react';
 import { api } from '../api';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
-import type { AirQualityResponse, DomainGeoJson, SpcFireWeatherResponse, ViewMode, WildfireResponse } from '../types';
+import type { AirQualityResponse, DomainGeoJson, GoesResponse, SpcFireWeatherResponse, ViewMode, WildfireResponse } from '../types';
 
 function spcFireStyle(labelOrDn: string | number): { label: string; stroke: string; fill: string } {
   const s = String(labelOrDn).toUpperCase();
@@ -39,8 +39,23 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
   const [fireDay, setFireDay] = useState<1 | 2>(1);
   const [showSpcFire, setShowSpcFire] = useState<boolean>(true);
   const [spcFire, setSpcFire] = useState<SpcFireWeatherResponse | null>(null);
+  const [showGoesFires, setShowGoesFires] = useState<boolean>(true);
+  const [goesData, setGoesData] = useState<GoesResponse | null>(null);
   const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[480px]' : 'h-[660px]';
   const mapZoom = viewMode === 'phone' ? 6.2 : 7.0;
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .goes()
+      .then((res) => {
+        if (!cancelled) setGoesData(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -103,6 +118,20 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
             <Flame className="w-3.5 h-3.5" />
             SPC Fire Wx{spcFire ? ` (${spcFire.max_category})` : ''}
           </button>
+          <button
+            type="button"
+            aria-pressed={showGoesFires}
+            onClick={() => setShowGoesFires((v) => !v)}
+            title="Toggle live NOAA GOES-19 2 km ABI-L2-FDCC Satellite Active Wildfire Hotspots"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+              showGoesFires
+                ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40'
+                : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
+            }`}
+          >
+            <Satellite className="w-3.5 h-3.5" />
+            GOES-19 Hotspots{goesData ? ` (${goesData.summary.fire_hotspot_count})` : ''}
+          </button>
           <a
             href={data?.source_url ?? 'https://mip.agri.arkansas.gov/agtools/Forestry/Fire_Info'}
             target="_blank"
@@ -128,6 +157,25 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
           </div>
           <span className="text-slate-600 dark:text-slate-300">
             Dashed outline shows wind + low-humidity fire spread risk over Arkansas
+          </span>
+        </div>
+      )}
+
+      {showGoesFires && goesData && goesData.fire_hotspots.length > 0 && (
+        <div className="rounded-xl border border-rose-500/50 bg-rose-500/10 dark:bg-rose-950/35 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2">
+            <Satellite className="w-4 h-4 text-rose-500 shrink-0" />
+            <span className="font-bold text-slate-900 dark:text-white">
+              NOAA GOES-19 Satellite Detected {goesData.fire_hotspots.length} Active Thermal Fire Hotspot
+              {goesData.fire_hotspots.length === 1 ? '' : 's'} ({goesData.scan_label_ct})
+            </span>
+          </div>
+          <span className="text-slate-600 dark:text-slate-300">
+            Near:{' '}
+            {Array.from(new Set(goesData.fire_hotspots.map((h) => h.nearest_hub)))
+              .slice(0, 4)
+              .join(', ')}{' '}
+            (includes prescribed burns &amp; wildfires)
           </span>
         </div>
       )}
@@ -209,7 +257,7 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
                 initialZoom={mapZoom}
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
-                deps={[data, spcFire, showSpcFire]}
+                deps={[data, spcFire, showSpcFire, goesData, showGoesFires]}
                 renderOverlays={(_map, grp) => {
                   if (data.geojson?.features?.length) {
                     L.geoJSON(data.geojson, {
@@ -262,6 +310,29 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
                       },
                     }).addTo(grp);
                   }
+                  if (showGoesFires && goesData?.fire_hotspots?.length) {
+                    for (const hs of goesData.fire_hotspots) {
+                      const highConf = hs.confidence.includes('High') || hs.confidence.includes('Processed') || hs.confidence.includes('Saturated');
+                      const marker = L.circleMarker([hs.lat, hs.lon], {
+                        pane: 'alertPane',
+                        radius: highConf ? 6.5 : 5.0,
+                        color: '#fef08a',
+                        weight: 2,
+                        fillColor: highConf ? '#ef4444' : '#f97316',
+                        fillOpacity: 0.9,
+                      });
+                      marker.bindTooltip(
+                        `<div class="space-y-0.5">
+                          <div class="font-bold text-rose-400">🛰️ GOES-19 Thermal Hotspot</div>
+                          <div class="text-slate-200">Near ${escapeHtml(hs.nearest_hub)} · ${escapeHtml(hs.confidence)}</div>
+                          <div class="text-[11px] text-amber-200">${hs.frp_mw != null ? `Fire Power: ${hs.frp_mw} MW` : ''}${hs.frp_mw != null && hs.temp_f != null ? ' · ' : ''}${hs.temp_f != null ? `Est. ${Math.round(hs.temp_f)}°F` : ''}</div>
+                          <div class="text-[10px] text-slate-400">Scan ${escapeHtml(goesData.scan_label_ct)} · May include prescribed burns</div>
+                        </div>`,
+                        { className: 'heeler-tooltip', direction: 'top' }
+                      );
+                      marker.addTo(grp);
+                    }
+                  }
                 }}
                 legend={
                   <div className="flex flex-wrap items-center gap-4 text-xs">
@@ -274,6 +345,10 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
                     <span className="inline-flex items-center gap-1.5 text-rose-500 font-semibold">
                       <span className="w-3.5 h-3.5 rounded border-2 border-rose-500 bg-rose-500/30" />
                       Active Burn Ban Border
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-orange-400 font-semibold">
+                      <span className="w-3 h-3 rounded-full border-2 border-yellow-200 bg-red-500" />
+                      GOES-19 Fire Hotspot
                     </span>
                   </div>
                 }

@@ -47,6 +47,7 @@ function edgeCacheTtl(url: URL): number {
   if (pathname === "/api/radar/meta") return 60;
   if (pathname === "/api/radar/scans") return 90;
   if (pathname === "/api/radar/nowcast") return 300;
+  if (pathname === "/api/goes") return 120;
   if (pathname === "/api/alerts") return 90;
   if (pathname === "/api/storm-reports") return 180;
   if (pathname === "/api/rivers") return 900;
