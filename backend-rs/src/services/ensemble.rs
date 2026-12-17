@@ -2172,18 +2172,40 @@ fn wmo_code_to_label_icon(code: i32, temp_f: i32, snow_in: f64) -> (String, Stri
     }
 }
 
+/// Smooth zero-cliff Apparent Temperature ("Feels Like", °F):
+/// - `T <= 50.0°F` & `wind >= 3.0 mph`: Exact official NOAA Wind Chill (100% NWS advisory parity)
+/// - `50.0°F < T < 68.0°F` & `wind >= 3.0 mph`: C1-smooth cosine taper of NOAA convective wind
+///   cooling down to 0°F at 68°F (eliminates the artificial 3–5°F jump at 50.1°F on crisp breezy days)
+/// - `72.0°F <= T < 80.0°F` & `RH >= 55%`: Smooth quadratic ramp into NOAA Rothfusz Heat Index
+/// - `T >= 80.0°F` & `RH >= 40%`: Exact official NOAA Rothfusz Heat Index
 pub fn compute_feels_like_f(temp_f: f64, rh: f64, wind_mph: f64) -> f64 {
+    let noaa_wc = |t: f64, w: f64| {
+        let v16 = w.powf(0.16);
+        35.74 + 0.6215 * t - 35.75 * v16 + 0.4275 * t * v16
+    };
+    let noaa_hi = |t: f64, r: f64| {
+        -42.379 + 2.04901523 * t + 10.14333127 * r
+            - 0.22475541 * t * r
+            - 0.00683783 * t * t
+            - 0.05481717 * r * r
+            + 0.00122874 * t * t * r
+            + 0.00085282 * t * r * r
+            - 0.00000199 * t * t * r * r
+    };
+
     if temp_f <= 50.0 && wind_mph >= 3.0 {
-        35.74 + 0.6215 * temp_f - 35.75 * wind_mph.powf(0.16)
-            + 0.4275 * temp_f * wind_mph.powf(0.16)
+        noaa_wc(temp_f, wind_mph)
+    } else if temp_f > 50.0 && temp_f < 68.0 && wind_mph >= 3.0 {
+        let u = (temp_f - 50.0) / 18.0;
+        let taper = 0.5 * (1.0 + (std::f64::consts::PI * u).cos());
+        let wc_delta = (noaa_wc(temp_f, wind_mph) - temp_f).min(0.0);
+        temp_f + taper * wc_delta
+    } else if temp_f >= 72.0 && temp_f < 80.0 && rh >= 55.0 {
+        let u = (temp_f - 72.0) / 8.0;
+        let hi_delta = (noaa_hi(80.0, rh) - 80.0).max(0.0);
+        temp_f + (u * u) * hi_delta
     } else if temp_f >= 80.0 && rh >= 40.0 {
-        -42.379 + 2.04901523 * temp_f + 10.14333127 * rh
-            - 0.22475541 * temp_f * rh
-            - 0.00683783 * temp_f * temp_f
-            - 0.05481717 * rh * rh
-            + 0.00122874 * temp_f * temp_f * rh
-            + 0.00085282 * temp_f * rh * rh
-            - 0.00000199 * temp_f * temp_f * rh * rh
+        noaa_hi(temp_f, rh)
     } else {
         temp_f
     }
@@ -2597,6 +2619,10 @@ mod tests {
         // 39.2°F with 10.36 mph wind -> official NOAA Wind Chill = 32.5°F
         let wc = compute_feels_like_f(39.2, 85.0, 10.36);
         assert!((wc - 32.5).abs() < 0.2, "got wind chill {}", wc);
+        // Smooth breeze chill above 50°F (no artificial cliff at 50.1°F!)
+        let fl_50 = compute_feels_like_f(50.0, 35.0, 8.1);
+        let fl_51 = compute_feels_like_f(51.0, 35.0, 8.1);
+        assert!(fl_51 < 49.0 && fl_51 > fl_50, "expected smooth breezy chill at 51F: 50F={}, 51F={}", fl_50, fl_51);
         // 95°F with 65% RH -> official NOAA Rothfusz Heat Index = 117.6°F
         let hi = compute_feels_like_f(95.0, 65.0, 5.0);
         assert!((hi - 117.6).abs() < 0.5, "got heat index {}", hi);

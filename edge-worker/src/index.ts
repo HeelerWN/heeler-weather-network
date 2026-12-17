@@ -573,17 +573,30 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
   const nowTemp = Number(firstHr.temperature ?? today.high_max_f);
   const nowWind = parseInt(String(firstHr.windSpeed || "5"), 10) || 5;
   const nowRh = Math.max(1, Math.min(100, Number(firstHr.relativeHumidity?.value ?? 60)));
-  // Official NOAA Wind Chill / Heat Index & Magnus Dewpoint
+  // Smooth zero-cliff NOAA Wind Chill / Heat Index & Magnus Dewpoint
   const nowFeels = (() => {
+    const noaaWc = (t: number, w: number) => {
+      const v16 = Math.pow(w, 0.16);
+      return 35.74 + 0.6215 * t - 35.75 * v16 + 0.4275 * t * v16;
+    };
+    const noaaHi = (t: number, r: number) =>
+      -42.379 + 2.04901523 * t + 10.14333127 * r - 0.22475541 * t * r - 0.00683783 * t * t - 0.05481717 * r * r + 0.00122874 * t * t * r + 0.00085282 * t * r * r - 0.00000199 * t * t * r * r;
     if (nowTemp <= 50 && nowWind >= 3) {
-      const v16 = Math.pow(nowWind, 0.16);
-      return Math.round((35.74 + 0.6215 * nowTemp - 35.75 * v16 + 0.4275 * nowTemp * v16) * 10) / 10;
+      return Math.round(noaaWc(nowTemp, nowWind) * 10) / 10;
+    }
+    if (nowTemp > 50 && nowTemp < 68 && nowWind >= 3) {
+      const u = (nowTemp - 50) / 18;
+      const taper = 0.5 * (1 + Math.cos(Math.PI * u));
+      const wcDelta = Math.min(noaaWc(nowTemp, nowWind) - nowTemp, 0);
+      return Math.round((nowTemp + taper * wcDelta) * 10) / 10;
+    }
+    if (nowTemp >= 72 && nowTemp < 80 && nowRh >= 55) {
+      const u = (nowTemp - 72) / 8;
+      const hiDelta = Math.max(noaaHi(80, nowRh) - 80, 0);
+      return Math.round((nowTemp + u * u * hiDelta) * 10) / 10;
     }
     if (nowTemp >= 80 && nowRh >= 40) {
-      const t = nowTemp;
-      const r = nowRh;
-      const hi = -42.379 + 2.04901523 * t + 10.14333127 * r - 0.22475541 * t * r - 0.00683783 * t * t - 0.05481717 * r * r + 0.00122874 * t * t * r + 0.00085282 * t * r * r - 0.00000199 * t * t * r * r;
-      return Math.round(hi * 10) / 10;
+      return Math.round(noaaHi(nowTemp, nowRh) * 10) / 10;
     }
     return nowTemp;
   })();
