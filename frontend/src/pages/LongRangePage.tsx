@@ -7,13 +7,16 @@ import {
   CloudRain,
   Compass,
   Download,
+  ExternalLink,
   Info,
   MapPin,
+  Share2,
   Snowflake,
   Sparkles,
   Thermometer,
   TrendingDown,
   TrendingUp,
+  X,
   Activity,
 } from 'lucide-react';
 import L from 'leaflet';
@@ -165,19 +168,19 @@ function colorForLayer(mode: MapLayerMode, val: number): [number, number, number
   return lerpStops(PRECIP_STOPS, val);
 }
 
-// Draws high-DPI smooth bicubic shaded grid + crisp 500mb contours + jet arrows (or 850mb 0°C line) onto a canvas
-function renderPatternOverlayDataUrl(
+// Draws high-DPI smooth bicubic shaded grid + crisp 500mb contours + jet arrows (or 850mb 0°C line) onto an offscreen canvas
+function renderPatternOverlayCanvas(
   snap: LongRangeMapSnapshot,
   mode: MapLayerMode,
   width = 1120,
   height = 800
-): string {
-  if (typeof document === 'undefined') return '';
+): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return '';
+  if (!ctx) return null;
 
   const { min_lat, max_lat, min_lon, max_lon } = snap;
   // Exact EPSG:3857 Web Mercator projection so 500mb contours, jet arrows, and the 850mb 0°C freezing line
@@ -361,23 +364,54 @@ function renderPatternOverlayDataUrl(
     drawIsoLine((p) => p.temp_anom_f, [-10, -5, 0, 5, 10], 'rgba(15, 23, 42, 0.65)', 1.5, true, '°F');
   }
 
-  return canvas.toDataURL('image/png');
+  return canvas;
 }
 
-// One-click 1600×900 Branded Heeler Weather Network Share Graphic PNG exporter
-function downloadBrandedShareGraphic(
+function renderPatternOverlayDataUrl(
+  snap: LongRangeMapSnapshot,
+  mode: MapLayerMode,
+  width = 1120,
+  height = 800
+): string {
+  const canvas = renderPatternOverlayCanvas(snap, mode, width, height);
+  return canvas ? canvas.toDataURL('image/png') : '';
+}
+
+function drawRoundRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  const safeW = Math.max(1, w);
+  const safeH = Math.max(1, h);
+  const rad = Math.min(r, safeW / 2, safeH / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + safeW, y, x + safeW, y + safeH, rad);
+  ctx.arcTo(x + safeW, y + safeH, x, y + safeH, rad);
+  ctx.arcTo(x, y + safeH, x, y, rad);
+  ctx.arcTo(x, y, x + safeW, y, rad);
+  ctx.closePath();
+}
+
+// Synchronous 1600×900 Branded Heeler Weather Network Share Graphic PNG builder
+function buildBrandedShareGraphicCanvas(
   data: LongRangeResponse,
   snap: LongRangeMapSnapshot | null,
   layerMode: MapLayerMode,
   domainGeo: DomainGeoJson | null
-) {
+): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
   const W = 1600;
   const H = 900;
   const canvas = document.createElement('canvas');
   canvas.width = W;
   canvas.height = H;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return;
+  if (!ctx) return null;
 
   // Background
   ctx.fillStyle = '#0c1220';
@@ -423,8 +457,7 @@ function downloadBrandedShareGraphic(
   ctx.fillStyle = '#131d33';
   ctx.strokeStyle = '#243554';
   ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.roundRect(lx, ly, lw, lh, 18);
+  drawRoundRect(ctx, lx, ly, lw, lh, 18);
   ctx.fill();
   ctx.stroke();
 
@@ -436,8 +469,7 @@ function downloadBrandedShareGraphic(
         ? '#f59e0b'
         : '#f43f5e';
   ctx.fillStyle = spreadColor;
-  ctx.beginPath();
-  ctx.roundRect(lx + 24, ly + 22, 185, 34, 17);
+  drawRoundRect(ctx, lx + 24, ly + 22, 185, 34, 17);
   ctx.fill();
   ctx.fillStyle = '#090d16';
   ctx.font = '800 15px system-ui, sans-serif';
@@ -449,7 +481,7 @@ function downloadBrandedShareGraphic(
 
   // Word-wrap helper
   const drawWrapped = (text: string, x: number, startY: number, maxW: number, lineH: number, maxLines = 4) => {
-    const words = text.split(/\s+/);
+    const words = String(text || '').split(/\s+/);
     let line = '';
     let y = startY;
     let lines = 0;
@@ -477,23 +509,24 @@ function downloadBrandedShareGraphic(
   ctx.font = '800 28px Georgia, serif';
   let curY = drawWrapped(data.pattern_headline, lx + 24, ly + 98, lw - 48, 34, 2) + 12;
 
-  // Bullets
-  ctx.font = '500 20px system-ui, sans-serif';
+  // Bullets (clamped so Arkansas Regional Split box always fits cleanly)
+  ctx.font = '500 19px system-ui, sans-serif';
   for (const b of data.bullets.slice(0, 4)) {
+    if (curY > ly + 475) break;
     ctx.fillStyle = '#f59e0b';
     ctx.beginPath();
     ctx.arc(lx + 34, curY - 6, 5, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = '#e2e8f0';
-    curY = drawWrapped(b, lx + 52, curY, lw - 76, 28, 3) + 14;
+    curY = drawWrapped(b, lx + 52, curY, lw - 76, 26, 2) + 12;
   }
 
-  // Arkansas Regional Split box
-  const splitY = Math.max(curY + 8, ly + 505);
+  // Arkansas Regional Split box (safe clamped geometry)
+  const splitY = Math.min(ly + lh - 210, Math.max(curY + 8, ly + 495));
+  const splitH = Math.max(180, ly + lh - splitY - 20);
   ctx.fillStyle = '#0d1526';
   ctx.strokeStyle = '#1e2d4a';
-  ctx.beginPath();
-  ctx.roundRect(lx + 22, splitY, lw - 44, ly + lh - splitY - 22, 12);
+  drawRoundRect(ctx, lx + 22, splitY, lw - 44, splitH, 12);
   ctx.fill();
   ctx.stroke();
 
@@ -510,7 +543,7 @@ function downloadBrandedShareGraphic(
   ctx.fillStyle = '#34d399';
   drawWrapped(`✓ ${data.regional_split.cleanest_travel_window}`, lx + 38, sy, lw - 76, 20, 2);
 
-  // Right panel: Rendered Regional Pattern Map
+  // Right panel: Rendered Regional Pattern Map (100% synchronous Web Mercator)
   const mx = 708;
   const my = 136;
   const mw = 850;
@@ -518,141 +551,166 @@ function downloadBrandedShareGraphic(
   ctx.fillStyle = '#102033';
   ctx.strokeStyle = '#243554';
   ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.roundRect(mx, my, mw, mh, 18);
+  drawRoundRect(ctx, mx, my, mw, mh, 18);
   ctx.fill();
   ctx.stroke();
 
   if (snap) {
-    const mapUrl = renderPatternOverlayDataUrl(
+    const mapCanvas = renderPatternOverlayCanvas(
       snap,
       layerMode === 'cpc' ? 'upper_air' : layerMode,
       mw,
       mh
     );
-    const imgObj = new Image();
-    imgObj.onload = () => {
-      ctx.save();
-      ctx.beginPath();
-      ctx.roundRect(mx, my, mw, mh, 18);
-      ctx.clip();
 
-      // Subtle lat/lon graticule
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
-      ctx.lineWidth = 1;
-      for (let lat = 30; lat <= 45; lat += 5) {
-        const y = my + ((snap.max_lat - lat) / (snap.max_lat - snap.min_lat)) * mh;
-        ctx.beginPath();
-        ctx.moveTo(mx, y);
-        ctx.lineTo(mx + mw, y);
-        ctx.stroke();
-      }
-      for (let lon = -105; lon <= -85; lon += 5) {
-        const x = mx + ((lon - snap.min_lon) / (snap.max_lon - snap.min_lon)) * mw;
-        ctx.beginPath();
-        ctx.moveTo(x, my);
-        ctx.lineTo(x, my + mh);
-        ctx.stroke();
-      }
-
-      ctx.drawImage(imgObj, mx, my, mw, mh);
-
-      // Draw all surrounding US States in crisp black, then Arkansas in bold bright white
-      const lonX = (lon: number) => mx + ((lon - snap.min_lon) / (snap.max_lon - snap.min_lon)) * mw;
-      const latY = (lat: number) => my + ((snap.max_lat - lat) / (snap.max_lat - snap.min_lat)) * mh;
-      const drawGeoFeatures = (feats: any[], stroke: string, lineW: number, fill?: string) => {
-        ctx.strokeStyle = stroke;
-        ctx.lineWidth = lineW;
-        if (fill) ctx.fillStyle = fill;
-        for (const f of feats) {
-          const geom = f.geometry;
-          if (!geom) continue;
-          const polys = geom.type === 'Polygon' ? [geom.coordinates] : geom.type === 'MultiPolygon' ? geom.coordinates : [];
-          for (const poly of polys) {
-            const ring = poly[0];
-            if (!ring?.length) continue;
-            ctx.beginPath();
-            ring.forEach(([lo, la]: [number, number], idx: number) => {
-              if (idx === 0) ctx.moveTo(lonX(lo), latY(la));
-              else ctx.lineTo(lonX(lo), latY(la));
-            });
-            ctx.closePath();
-            if (fill) ctx.fill();
-            ctx.stroke();
-          }
-        }
-      };
-
-      const usStateFeats = domainGeo?.us_states?.features || [];
-      const otherStates = usStateFeats.filter((f: any) => f.properties?.name !== 'Arkansas');
-      const arState = usStateFeats.filter((f: any) => f.properties?.name === 'Arkansas');
-      drawGeoFeatures(otherStates, '#000000', 1.8);
-      drawGeoFeatures(domainGeo?.ar_counties?.features || [], 'rgba(255, 255, 255, 0.55)', 1.0, 'rgba(255, 255, 255, 0.08)');
-      drawGeoFeatures(arState, '#ffffff', 2.6);
-
-      // Reference cities
-      for (const c of REF_CITIES) {
-        const cx = lonX(c.lon);
-        const cy = latY(c.lat);
-        ctx.fillStyle = c.bold ? '#f59e0b' : '#ffffff';
-        ctx.beginPath();
-        ctx.arc(cx, cy, c.bold ? 5 : 3.2, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.font = c.bold ? '800 15px system-ui, sans-serif' : '600 13px system-ui, sans-serif';
-        ctx.fillStyle = 'rgba(9, 13, 22, 0.85)';
-        ctx.fillText(c.name, cx + 8, cy + 5);
-        ctx.fillStyle = c.bold ? '#fde68a' : '#f1f5f9';
-        ctx.fillText(c.name, cx + 7, cy + 4);
-      }
-
-      // Upper-level L / H markers
-      for (const m of snap.markers) {
-        const mxp = lonX(m.lon);
-        const myp = latY(m.lat);
-        ctx.font = '900 44px system-ui, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.lineWidth = 5;
-        ctx.strokeStyle = '#ffffff';
-        ctx.strokeText(m.kind, mxp, myp);
-        ctx.fillStyle = m.kind === 'L' ? '#ef4444' : '#2563eb';
-        ctx.fillText(m.kind, mxp, myp);
-        ctx.font = '700 14px system-ui, sans-serif';
-        ctx.fillStyle = '#ffffff';
-        ctx.fillText(m.label, mxp, myp + 20);
-        ctx.textAlign = 'left';
-      }
-
-      // Valid stamp bottom-right inside map
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
-      ctx.fillRect(mx + mw - 320, my + mh - 42, 306, 30);
-      ctx.fillStyle = '#f8fafc';
-      ctx.font = '700 15px system-ui, sans-serif';
-      ctx.fillText(snap.valid_label, mx + mw - 308, my + mh - 22);
-      ctx.restore();
-
-      // Footer note below map
-      ctx.fillStyle = '#94a3b8';
-      ctx.font = '600 15px system-ui, sans-serif';
-      ctx.fillText(
-        `Model Guidance: ${data.model_sources} · Trend: ${data.trend_vs_prev_run.label}`,
-        mx,
-        my + mh + 34
-      );
-      ctx.fillStyle = '#64748b';
-      ctx.font = '500 14px system-ui, sans-serif';
-      ctx.fillText(
-        'Days 8–14 show large-scale weather patterns & probabilities, not exact rainfall or snowfall totals.',
-        mx,
-        my + mh + 56
-      );
-
-      const a = document.createElement('a');
-      a.download = `heeler-long-range-${snap.valid_date || 'outlook'}.png`;
-      a.href = canvas.toDataURL('image/png');
-      a.click();
+    const latToMercY = (lat: number) => {
+      const rad = (lat * Math.PI) / 180;
+      return Math.log(Math.tan(Math.PI / 4 + rad / 2));
     };
-    imgObj.src = mapUrl;
+    const mercNorth = latToMercY(snap.max_lat);
+    const mercSouth = latToMercY(snap.min_lat);
+    const mercSpan = mercNorth - mercSouth || 1e-6;
+    const lonX = (lon: number) => mx + ((lon - snap.min_lon) / (snap.max_lon - snap.min_lon)) * mw;
+    const latY = (lat: number) => my + ((mercNorth - latToMercY(lat)) / mercSpan) * mh;
+
+    ctx.save();
+    drawRoundRect(ctx, mx, my, mw, mh, 18);
+    ctx.clip();
+
+    // Subtle lat/lon graticule in Web Mercator
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+    ctx.lineWidth = 1;
+    for (let lat = 30; lat <= 45; lat += 5) {
+      const y = latY(lat);
+      ctx.beginPath();
+      ctx.moveTo(mx, y);
+      ctx.lineTo(mx + mw, y);
+      ctx.stroke();
+    }
+    for (let lon = -105; lon <= -85; lon += 5) {
+      const x = lonX(lon);
+      ctx.beginPath();
+      ctx.moveTo(x, my);
+      ctx.lineTo(x, my + mh);
+      ctx.stroke();
+    }
+
+    if (mapCanvas) {
+      ctx.drawImage(mapCanvas, mx, my, mw, mh);
+    }
+
+    // Draw all surrounding US States in crisp black, then Arkansas in bold bright white
+    const drawGeoFeatures = (feats: any[], stroke: string, lineW: number, fill?: string) => {
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = lineW;
+      if (fill) ctx.fillStyle = fill;
+      for (const f of feats) {
+        const geom = f.geometry;
+        if (!geom) continue;
+        const polys = geom.type === 'Polygon' ? [geom.coordinates] : geom.type === 'MultiPolygon' ? geom.coordinates : [];
+        for (const poly of polys) {
+          const ring = poly[0];
+          if (!ring?.length) continue;
+          ctx.beginPath();
+          ring.forEach(([lo, la]: [number, number], idx: number) => {
+            if (idx === 0) ctx.moveTo(lonX(lo), latY(la));
+            else ctx.lineTo(lonX(lo), latY(la));
+          });
+          ctx.closePath();
+          if (fill) ctx.fill();
+          ctx.stroke();
+        }
+      }
+    };
+
+    const usStateFeats = domainGeo?.us_states?.features || [];
+    const otherStates = usStateFeats.filter((f: any) => f.properties?.name !== 'Arkansas');
+    const arState = usStateFeats.filter((f: any) => f.properties?.name === 'Arkansas');
+    drawGeoFeatures(otherStates, '#000000', 1.8);
+    drawGeoFeatures(domainGeo?.ar_counties?.features || [], 'rgba(255, 255, 255, 0.55)', 1.0, 'rgba(255, 255, 255, 0.08)');
+    drawGeoFeatures(arState, '#ffffff', 2.6);
+
+    // Reference cities
+    for (const c of REF_CITIES) {
+      const cx = lonX(c.lon);
+      const cy = latY(c.lat);
+      ctx.fillStyle = c.bold ? '#f59e0b' : '#ffffff';
+      ctx.beginPath();
+      ctx.arc(cx, cy, c.bold ? 5 : 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.font = c.bold ? '800 15px system-ui, sans-serif' : '600 13px system-ui, sans-serif';
+      ctx.fillStyle = 'rgba(9, 13, 22, 0.85)';
+      ctx.fillText(c.name, cx + 8, cy + 5);
+      ctx.fillStyle = c.bold ? '#fde68a' : '#f1f5f9';
+      ctx.fillText(c.name, cx + 7, cy + 4);
+    }
+
+    // Upper-level L / H markers
+    for (const m of snap.markers) {
+      const mxp = lonX(m.lon);
+      const myp = latY(m.lat);
+      ctx.font = '900 44px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = '#ffffff';
+      ctx.strokeText(m.kind, mxp, myp);
+      ctx.fillStyle = m.kind === 'L' ? '#ef4444' : '#2563eb';
+      ctx.fillText(m.kind, mxp, myp);
+      ctx.font = '700 14px system-ui, sans-serif';
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(m.label, mxp, myp + 20);
+      ctx.textAlign = 'left';
+    }
+
+    // Valid stamp bottom-right inside map
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+    ctx.fillRect(mx + mw - 320, my + mh - 42, 306, 30);
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '700 15px system-ui, sans-serif';
+    ctx.fillText(snap.valid_label, mx + mw - 308, my + mh - 22);
+    ctx.restore();
+  } else {
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '600 20px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('Upper-air pattern map temporarily unavailable', mx + mw / 2, my + mh / 2);
+    ctx.textAlign = 'left';
   }
+
+  // Footer note below map
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '600 15px system-ui, sans-serif';
+  ctx.fillText(
+    `Model Guidance: ${data.model_sources} · Trend: ${data.trend_vs_prev_run.label}`,
+    mx,
+    my + mh + 34
+  );
+  ctx.fillStyle = '#64748b';
+  ctx.font = '500 14px system-ui, sans-serif';
+  ctx.fillText(
+    'Days 8–14 show large-scale weather patterns & probabilities, not exact rainfall or snowfall totals.',
+    mx,
+    my + mh + 56
+  );
+
+  return canvas;
+}
+
+function triggerFileDownload(href: string, filename: string) {
+  const a = document.createElement('a');
+  a.href = href;
+  a.download = filename;
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  window.setTimeout(() => {
+    try {
+      document.body.removeChild(a);
+    } catch {
+      // ignore
+    }
+  }, 200);
 }
 
 export function LongRangePage({
@@ -668,6 +726,115 @@ export function LongRangePage({
   const [selectedMapId, setSelectedMapId] = useState<string>('key_system');
   const [layerMode, setLayerMode] = useState<MapLayerMode>('upper_air');
   const [cpcSubLayer, setCpcSubLayer] = useState<CpcSubLayer>('temp');
+  const [sharePreview, setSharePreview] = useState<{
+    url: string;
+    isObjectUrl: boolean;
+    blob: Blob | null;
+    filename: string;
+  } | null>(null);
+  const [shareStatus, setShareStatus] = useState<string | null>(null);
+
+  const closeSharePreview = () => {
+    setSharePreview((prev) => {
+      if (prev?.isObjectUrl) {
+        try {
+          URL.revokeObjectURL(prev.url);
+        } catch {
+          // ignore
+        }
+      }
+      return null;
+    });
+    setShareStatus(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (sharePreview?.isObjectUrl) {
+        try {
+          URL.revokeObjectURL(sharePreview.url);
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [sharePreview]);
+
+  useEffect(() => {
+    if (!sharePreview) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeSharePreview();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [sharePreview]);
+
+  const handleOpenAndDownloadShareGraphic = () => {
+    if (!data) return;
+    setShareStatus(null);
+    const canvas = buildBrandedShareGraphicCanvas(data, activeMap, layerMode, domainGeo);
+    if (!canvas) {
+      setShareStatus('Could not render share graphic on this device.');
+      return;
+    }
+    const filename = `heeler-long-range-${activeMap?.valid_date || 'outlook'}.png`;
+    const finalize = (url: string, isObjectUrl: boolean, blob: Blob | null) => {
+      setSharePreview((prev) => {
+        if (prev?.isObjectUrl) {
+          try {
+            URL.revokeObjectURL(prev.url);
+          } catch {
+            // ignore
+          }
+        }
+        return { url, isObjectUrl, blob, filename };
+      });
+      // Immediately trigger browser download AND keep preview open so iOS/mobile/desktop users can view, share, or save
+      triggerFileDownload(url, filename);
+    };
+
+    if (typeof canvas.toBlob === 'function') {
+      canvas.toBlob(
+        (blob) => {
+          if (blob) {
+            const objUrl = URL.createObjectURL(blob);
+            finalize(objUrl, true, blob);
+          } else {
+            finalize(canvas.toDataURL('image/png'), false, null);
+          }
+        },
+        'image/png'
+      );
+    } else {
+      finalize(canvas.toDataURL('image/png'), false, null);
+    }
+  };
+
+  const handleNativeShareGraphic = async () => {
+    if (!sharePreview?.blob) return;
+    try {
+      const file = new File([sharePreview.blob], sharePreview.filename, { type: 'image/png' });
+      const nav = navigator as Navigator & {
+        canShare?: (d: { files?: File[] }) => boolean;
+        share?: (d: { title?: string; text?: string; files?: File[] }) => Promise<void>;
+      };
+      if (nav.share && (!nav.canShare || nav.canShare({ files: [file] }))) {
+        await nav.share({
+          title: 'Heeler Weather Network — Extended Pattern Outlook',
+          text: data?.pattern_headline || 'Arkansas Days 8–14 Extended Pattern Outlook',
+          files: [file],
+        });
+        setShareStatus('Shared cleanly!');
+        return;
+      }
+      triggerFileDownload(sharePreview.url, sharePreview.filename);
+      setShareStatus('Download triggered — or press & hold the image to save to Photos.');
+    } catch (e) {
+      if ((e as Error)?.name !== 'AbortError') {
+        triggerFileDownload(sharePreview.url, sharePreview.filename);
+      }
+    }
+  };
 
   const compact = viewMode === 'phone' || viewMode === 'tablet';
 
@@ -971,9 +1138,10 @@ export function LongRangePage({
               How to Read This
             </button>
             <button
-              onClick={() => downloadBrandedShareGraphic(data, activeMap, layerMode, domainGeo)}
+              type="button"
+              onClick={handleOpenAndDownloadShareGraphic}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 transition cursor-pointer shadow-sm"
-              title="Download a branded 1600×900 Heeler Weather Network Extended Outlook PNG graphic"
+              title="View, share, or download a branded 1600×900 Heeler Weather Network Extended Outlook PNG graphic"
             >
               <Download className="w-3.5 h-3.5" />
               Save Share Graphic
@@ -1457,6 +1625,82 @@ export function LongRangePage({
           })}
         </div>
       </div>
+
+      {/* Share Graphic Preview & Download Modal (works on Desktop, iOS Safari/PWA, Android & Tauri Desktop) */}
+      {sharePreview && (
+        <div
+          className="fixed inset-0 z-[2000] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Extended Outlook Share Graphic Preview"
+          onClick={closeSharePreview}
+        >
+          <div
+            className="w-full max-w-5xl max-h-[92vh] overflow-y-auto rounded-2xl border border-slate-700 bg-slate-900 text-slate-100 shadow-2xl p-4 sm:p-5 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm sm:text-base font-bold text-white">
+                  Extended Outlook Share Graphic (1600×900 PNG)
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  {shareStatus || 'Download started automatically. On iPhone/iPad, tap Share / Save or press & hold the image to save to Photos.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeSharePreview}
+                aria-label="Close graphic preview"
+                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl overflow-hidden border border-slate-700/80 bg-slate-950">
+              <img
+                src={sharePreview.url}
+                alt="Heeler Weather Network Days 8–14 Extended Pattern Outlook Share Graphic"
+                className="w-full h-auto block"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {sharePreview.blob && typeof navigator !== 'undefined' && 'share' in navigator && (
+                <button
+                  type="button"
+                  onClick={handleNativeShareGraphic}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-400 text-slate-950 transition cursor-pointer"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  Share / Save to Photos
+                </button>
+              )}
+              <a
+                href={sharePreview.url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-100 transition"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                Open Full Size
+              </a>
+              <button
+                type="button"
+                onClick={() => {
+                  triggerFileDownload(sharePreview.url, sharePreview.filename);
+                  setShareStatus('Download triggered again.');
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 transition cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download PNG
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
