@@ -3,6 +3,7 @@ Description=Primary Hardened Ollama LLM Server — 3-GPU Max-VRAM Pool (RTX 4080
 Documentation=https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html
 After=network-online.target
 Wants=network-online.target
+RequiresMountsFor=/mnt/heeler-data
 
 [Container]
 Image=docker.io/ollama/ollama:latest
@@ -13,7 +14,7 @@ PublishPort=127.0.0.1:11434:11434
 Network=weather_ai.network
 
 # Shared SELinux label (:z) matches the shared ollama_data volume
-Volume=ollama_data.volume:/root/.ollama:z
+Volume=/mnt/heeler-data/ollama:/root/.ollama:z
 
 # Expose all 3 GPUs via NVIDIA CDI (36 GB nominal / ~28.1 GiB usable for 25-28 GB models & long context)
 AddDevice=nvidia.com/gpu=all

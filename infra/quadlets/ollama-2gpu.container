@@ -3,6 +3,7 @@ Description=Primary Hardened Ollama LLM Server — 2-GPU Fast Pool (RTX 4080 16G
 Documentation=https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html
 After=network-online.target
 Wants=network-online.target
+RequiresMountsFor=/mnt/heeler-data
 
 [Container]
 Image=docker.io/ollama/ollama:latest
@@ -13,7 +14,7 @@ PublishPort=127.0.0.1:11434:11434
 Network=weather_ai.network
 
 # Shared SELinux label (:z) so optional ollama-aux can safely mount the same model store
-Volume=ollama_data.volume:/root/.ollama:z
+Volume=/mnt/heeler-data/ollama:/root/.ollama:z
 
 # Hardware-isolate strictly to RTX 4080 (16GB, PCIE1) + RTX 4070 Ti (12GB, PCIE3) via NVIDIA CDI UUIDs
 AddDevice=nvidia.com/gpu=GPU-1af7fea7-34ec-9b89-ff42-d22b40992702

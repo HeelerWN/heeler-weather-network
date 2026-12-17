@@ -19,7 +19,7 @@ __pycache__/
 *.db
 *.db-shm
 *.db-wal
-backend-rs/data/radar_cache/
+backend-rs/data/radar_cache
 
 # Secrets & local environment overrides
 .env
@@ -34,10 +34,10 @@ infra/scripts/launch-ai-monitor.sh
 
 # Local ML/LLM training artifacts, downloaded datasets & weights (keep training/scripts/ tracked)
 training/.venv/
-training/data/
-training/models/
-training/output/
-training/checkpoints/
+training/data
+training/models
+training/output
+training/checkpoints
 
 # OS / Editor files
 .DS_Store

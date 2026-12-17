@@ -24,8 +24,15 @@ import requests
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = ROOT / "backend-rs" / "data"
+_DEFAULT_RUNTIME_DIR = Path("/mnt/heeler-data/heeler-weather/data")
+RUNTIME_DATA_DIR = Path(
+    os.environ.get(
+        "HEELER_DATA_DIR",
+        str(_DEFAULT_RUNTIME_DIR if _DEFAULT_RUNTIME_DIR.exists() else DATA_DIR),
+    )
+)
 PLAYBOOKS_JSON = DATA_DIR / "meteorology_playbooks.json"
-RAG_DB = DATA_DIR / "meteorology_rag.db"
+RAG_DB = RUNTIME_DATA_DIR / "meteorology_rag.db"
 OLLAMA_URL = os.environ.get("HEELER_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 EMBED_MODEL = "nomic-embed-text:latest"
 

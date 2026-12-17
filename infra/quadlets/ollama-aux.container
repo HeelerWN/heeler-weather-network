@@ -3,6 +3,7 @@ Description=Auxiliary Isolated Ollama Server (RTX 4060 Ti 8GB - Optional)
 Documentation=https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html
 After=network-online.target
 Wants=network-online.target
+RequiresMountsFor=/mnt/heeler-data
 
 [Container]
 Image=docker.io/ollama/ollama:latest
@@ -13,7 +14,7 @@ PublishPort=127.0.0.1:11435:11434
 Network=weather_ai.network
 
 # Shared SELinux label (:z) matches ollama.container so both share pulled models safely
-Volume=ollama_data.volume:/root/.ollama:z
+Volume=/mnt/heeler-data/ollama:/root/.ollama:z
 
 # Hardware-isolate strictly to RTX 4060 Ti (8GB, PCIE4) via NVIDIA CDI UUID
 AddDevice=nvidia.com/gpu=GPU-abcedb11-2925-09ae-15cf-6c387018a5ed
