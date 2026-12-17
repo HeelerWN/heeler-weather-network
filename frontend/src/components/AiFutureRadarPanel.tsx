@@ -55,7 +55,7 @@ export function AiFutureRadarPanel({
   const mapRef = useRef<L.Map | null>(null);
   const tileRef = useRef<L.TileLayer | null>(null);
   const overlayRef = useRef<L.ImageOverlay | null>(null);
-  const countiesRef = useRef<L.GeoJSON | null>(null);
+  const countiesRef = useRef<L.LayerGroup | null>(null);
   const pinRef = useRef<L.CircleMarker | null>(null);
 
   const loadNowcast = async (bypassCache = false) => {
@@ -120,37 +120,67 @@ export function AiFutureRadarPanel({
     };
   }, []);
 
-  // Basemap tiles synced with dark/light theme
+  // 100% FOSS OpenStreetMap (ODbL) basemap with meteorological dark/light CSS styling (no API key watermarks)
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
     if (tileRef.current) {
       map.removeLayer(tileRef.current);
     }
-    const url = darkMode
-      ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
-      : 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png';
-    tileRef.current = L.tileLayer(url, {
-      attribution: '&copy; OpenStreetMap &copy; CARTO',
+    tileRef.current = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution:
+        '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> (ODbL) · Heeler Weather Network',
       maxZoom: 18,
+      detectRetina: true,
+      className: darkMode ? 'heeler-osm-dark' : 'heeler-osm-light',
     }).addTo(map);
+    tileRef.current.bringToBack();
   }, [darkMode]);
 
-  // Arkansas counties outline
+  // Arkansas counties + crisp state border outline
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !domainGeo?.ar_counties) return;
+    if (!map || !domainGeo) return;
     if (countiesRef.current) {
       map.removeLayer(countiesRef.current);
+      countiesRef.current = null;
     }
-    countiesRef.current = L.geoJSON(domainGeo.ar_counties as GeoJSON.GeoJsonObject, {
-      style: {
-        color: darkMode ? 'rgba(226, 232, 240, 0.35)' : 'rgba(30, 41, 59, 0.45)',
-        weight: 1,
-        fillOpacity: 0,
-      },
-      interactive: false,
-    }).addTo(map);
+    const group = L.layerGroup();
+    if (domainGeo.ar_counties?.features?.length) {
+      L.geoJSON(domainGeo.ar_counties as GeoJSON.GeoJsonObject, {
+        style: {
+          color: darkMode ? '#64748b' : '#475569',
+          weight: 1.25,
+          opacity: darkMode ? 0.85 : 0.78,
+          fillOpacity: 0,
+        },
+        interactive: false,
+      }).addTo(group);
+    }
+    if (domainGeo.domain?.features?.length) {
+      L.geoJSON(domainGeo.domain as GeoJSON.GeoJsonObject, {
+        style: (feat) => {
+          const isBuffer = feat?.properties?.id === 'ar_50mi_buffer';
+          if (isBuffer) {
+            return {
+              color: darkMode ? '#38bdf8' : '#0284c7',
+              weight: 1.6,
+              dashArray: '6 5',
+              opacity: 0.7,
+              fillOpacity: 0,
+            };
+          }
+          return {
+            color: darkMode ? '#f8fafc' : '#0f172a',
+            weight: 2.4,
+            fillOpacity: 0,
+          };
+        },
+        interactive: false,
+      }).addTo(group);
+    }
+    group.addTo(map);
+    countiesRef.current = group;
   }, [domainGeo, darkMode]);
 
   // Active selected town marker
@@ -181,6 +211,7 @@ export function AiFutureRadarPanel({
       overlayRef.current = L.imageOverlay(url, data.bounds, {
         opacity,
         interactive: false,
+        className: 'heeler-radar-crisp',
       }).addTo(map);
     } else {
       overlayRef.current.setUrl(url);
