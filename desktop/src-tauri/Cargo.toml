@@ -1,6 +1,6 @@
 [package]
 name = "heeler-weather-desktop"
-version = "1.0.12"
+version = "1.0.13"
 description = "Heeler Weather Network native desktop client (Linux & Windows) with system-tray 24/7 severe weather warning alerts"
 authors = ["Heeler Weather Network"]
 license = "MIT"

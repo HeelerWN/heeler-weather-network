@@ -1460,7 +1460,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                   </span>
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Compare 1 or 2 live radars side-by-side (e.g., Reflectivity + Velocity/CC), play 3–16 frames, or click anywhere for a point forecast
+                  Compare 1 or 2 live NEXRAD radars side-by-side, switch to AI Future (+2 hr) storm nowcast, or click anywhere for a point forecast
                 </p>
               </div>
             </div>

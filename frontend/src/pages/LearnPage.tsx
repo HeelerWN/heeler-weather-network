@@ -640,10 +640,22 @@ interface GlossaryTerm {
 
 const WEATHER_GLOSSARY: GlossaryTerm[] = [
   {
+    term: '3D Neural Terrain Kriging',
+    tag: 'Forecast',
+    definition:
+      'Heeler Weather Network’s custom Arkansas spatial microclimate model (same mathematical family as NOAA RTMA/PRISM). It adapts a 3D wind, elevation, and valley cold-drainage covariance kernel to live weather conditions to interpolate temperatures and dewpoints between weather stations.',
+  },
+  {
     term: 'AFD (Area Forecast Discussion)',
     tag: 'Forecast',
     definition:
       'A technical forecast discussion published several times daily by local National Weather Service meteorologists (such as NWS Little Rock) explaining the reasoning behind the forecast and model differences.',
+  },
+  {
+    term: 'AI Future Radar (0–2 Hr Storm Nowcast)',
+    tag: 'Radar',
+    definition:
+      'Heeler Weather Network’s proprietary deep-learning NEXRAD storm tracker (ArkansasRadarNowcastNet) trained on 42 real Arkansas severe outbreaks. It projects live 1 km NOAA MRMS radar forward in 15-minute steps (+15m to +120m) along curved storm trajectories with an AI-estimated storm motion vector and 2-hour localized rain maximum.',
   },
   {
     term: 'AQI (Air Quality Index)',
@@ -802,6 +814,12 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'A cool pool of air surging outward from a thunderstorm’s downdraft. Often visible as a thin faint line on radar, it brings sudden gusty winds and can trigger new thunderstorms.',
   },
   {
+    term: 'ML-MOS v3 (Machine Learning Model Output Statistics)',
+    tag: 'Forecast',
+    definition:
+      'Heeler Weather Network’s custom 4-year Arkansas LightGBM bias-correction engine trained on 321,141 hourly Arkansas METARs and 1 km USGS terrain data. It sharpens daily High/Low temperatures, hourly temps, dewpoints/RH, wind gusts, and winter freezing-rain/sleet/snow classification.',
+  },
+  {
     term: 'PoP (Probability of Precipitation)',
     tag: 'Forecast',
     definition:
@@ -903,8 +921,9 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             { href: '#warnings', label: '2. Watches vs. Warnings & SPC Scale' },
             { href: '#radar', label: '3. Reading Live Radar & Tilts' },
             { href: '#learn-long-range', label: '4. Reading Our Long Range Outlook' },
-            { href: '#glossary', label: '5. Common Weather Terms' },
-            { href: '#sources', label: '6. Free Courses & Vetted Sources' },
+            { href: '#learn-ai-models', label: '5. AI Future Radar & Custom AI Models' },
+            { href: '#glossary', label: '6. Common Weather Terms' },
+            { href: '#sources', label: '7. Free Courses & Vetted Sources' },
           ].map((item) => (
             <a
               key={item.href}
@@ -1497,6 +1516,60 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
               <strong>FFRI</strong> shows the 3 km probability that rainfall exceeds Arkansas&apos;s local 1–6 hr Flash Flood Guidance.{' '}
               <strong>LPMM QPF</strong> preserves realistic 2–6&quot; convective rain cores instead of averaging them flat, and 3 km{' '}
               <strong>&gt;1&quot; / &gt;3&quot; / &gt;6&quot; Snow</strong> probabilities spotlight narrow winter heavy snow bands.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Custom Arkansas AI Models & AI Future Radar (+2 hr) Guide */}
+      <section
+        id="learn-ai-models"
+        className="scroll-mt-28 rounded-2xl border border-violet-500/35 bg-white dark:bg-[#1c1e22] p-6 shadow-sm space-y-4"
+      >
+        <div>
+          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400">
+            <BookOpen className="w-4 h-4" /> Heeler AI Guide · Custom Arkansas Models &amp; AI Future Radar (+2 hr)
+          </div>
+          <h3 className="font-editorial text-xl sm:text-2xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-0.5">
+            How to Use AI Future Radar (+2 hr) &amp; Our Custom Arkansas AI Suite
+          </h3>
+          <p className="text-xs text-[#6d665b] dark:text-[#98938a] mt-1 leading-relaxed">
+            In addition to blending 8 global/regional models and 182–203 ensemble members, Heeler Weather Network trains
+            and runs <strong>three custom Arkansas-specific AI weather models</strong> verified strictly on unseen Arkansas
+            storms and weather stations:
+          </p>
+        </div>
+
+        <div className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-3'} gap-4`}>
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
+            <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              1. AI Future Radar (+15m to +120m)
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              Tap <strong>AI Future (+2 hr)</strong> at the top of the Radar panel to watch our neural storm tracker project
+              live 1 km NOAA MRMS radar forward every 15 minutes for 2 hours. Check the <strong>AI Storm Motion</strong> vector
+              (direction &amp; mph), <strong>Peak Reflectivity</strong>, and <strong>Est. Localized 2-Hr Max Rain</strong> to time
+              arriving storms or flash-flood training — and always rely on official NWS warnings for life-safety actions.
+            </p>
+          </div>
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
+            <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              2. Hourly &amp; Winter P-Type ML-MOS v3
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              Trained on 4 years (321,141 observations) of Arkansas METARs + 1 km terrain Cold-Drainage data, ML-MOS v3 corrects
+              systematic model bias across hourly temps, dewpoints, wind gusts, daily High/Low, and tricky Arkansas Fall Line
+              winter transitions (Rain vs. Freezing Rain / Sleet vs. Snow using wet-bulb physics).
+            </p>
+          </div>
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
+            <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              3. 3D Neural Terrain Kriging (3,605 Towns)
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              Between airports, Ozark valleys trap cold air while ridges and Fall Line foothills stay warmer on calm mornings.
+              Our 3D Neural Kriging engine dynamically adapts wind, elevation, and hollow/ridge similarity every 5 minutes so
+              even small rural Arkansas towns without an airport get realistic local temperatures and dewpoints.
             </p>
           </div>
         </div>

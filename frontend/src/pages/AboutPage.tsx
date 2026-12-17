@@ -130,6 +130,48 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
             </p>
           </div>
         </div>
+
+        {/* Custom In-House Arkansas AI Weather Model Suite (Phases 1–3) */}
+        <div className="mt-6 pt-5 border-t border-slate-200 dark:border-slate-800">
+          <div className="text-xs font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400 mb-3">
+            Custom Arkansas AI Weather Model Suite · Trained In-House &amp; Verified on Unseen Data
+          </div>
+          <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-3'} gap-3`}>
+            <div className="rounded-xl border border-cyan-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
+              <div className="text-[11px] font-bold uppercase tracking-wide text-cyan-600 dark:text-cyan-400">
+                Phase 1 · ML-MOS v3 (LightGBM)
+              </div>
+              <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
+                Hourly &amp; Multi-Hazard Calibration
+              </p>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                Trained on 321,141 4-year Arkansas hourly METARs + 1 km USGS DEM Cold-Drainage topography. Beats official NOAA NBM across all 7 active heads on unseen holdout data (Daily Low 3.58→2.86°F, Hourly Temp 2.40→2.19°F, Wind Gusts -40%, Winter Frozen Brier -73%).
+              </p>
+            </div>
+            <div className="rounded-xl border border-emerald-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
+              <div className="text-[11px] font-bold uppercase tracking-wide text-emerald-600 dark:text-emerald-400">
+                Phase 2 · 3D Neural Terrain Kriging
+              </div>
+              <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
+                Arkansas Microclimate Spatial Model
+              </p>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                PyTorch atmospheric-regime hyper-network compiled to &lt;25 µs pure Rust across 487,433 3-year Arkansas station-hours. Adapts 3D wind/elevation/hollow covariance live — beating both raw IDW (2.09→1.92°F) and IDW+Topo on 8 completely unseen Arkansas stations.
+              </p>
+            </div>
+            <div className="rounded-xl border border-violet-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
+              <div className="text-[11px] font-bold uppercase tracking-wide text-violet-600 dark:text-violet-400">
+                Phase 3 · AI Future Radar (+2 hr)
+              </div>
+              <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
+                0–2 Hour NEXRAD Storm Nowcaster
+              </p>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                2.77M-param semi-Lagrangian flow + residual UNet trained on 42 real 2023–2026 Arkansas tornado &amp; flash-flood outbreaks (1 km NOAA MRMS + DEM). Beats classical optical flow by +20.6% Rain CSI and +92% Severe-Core CSI on unseen outbreaks.
+              </p>
+            </div>
+          </div>
+        </div>
       </section>
 
       {/* Support / Donate CTA */}
