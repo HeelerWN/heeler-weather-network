@@ -497,6 +497,7 @@ async fn main() -> anyhow::Result<()> {
     let vapid = Arc::new(services::webpush::VapidKeys::load_or_create(&cfg.data_dir)?);
     let rag = Arc::new(services::rag::MeteorologyRag::load(&cfg.data_dir));
     let ml_mos = Arc::new(services::ml_mos::MlMosEngine::load(&cfg.data_dir));
+    services::microclimate::init(&cfg.data_dir);
 
     let initial_traffic = TrafficState::load_from_cache(&cache, Utc::now().timestamp());
     let state = Arc::new(AppState {
@@ -1670,6 +1671,9 @@ async fn build_home_forecast(
                     }
                     if state.ml_mos.is_active() && data_tier == "open_meteo" {
                         models_used.push(state.ml_mos.model_badge());
+                    }
+                    if services::microclimate::is_active() {
+                        models_used.push("Arkansas Neural Kriging 3D Microclimate".into());
                     }
                     models_used.push(format!("Local AI ({})", ai_model_used));
 

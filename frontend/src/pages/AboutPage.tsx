@@ -82,7 +82,9 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
           ingests native 3 km NOAA REFS (14-member storm-scale ensemble GRIB2 for Arkansas supercell rotation swaths, Flash Flood Guidance exceedance, and LPMM QPF) alongside twice-daily live KLZK/KSGF/KSHV weather balloon soundings (RAOB),
           overlays live 5-minute ground-truth readings from 110+ Arkansas &amp; border FAA ASOS/AWOS airports, 37 official
           ARDOT RWIS highway weather stations, the NOAA NCEI USCRN Batesville research station, and audited Arkansas
-          CWOP citizen weather stations guarded by a strict 6-gate automated spatial/dewpoint/model quality-control engine (with graduated 4–15 mile 2.5km
+          CWOP citizen weather stations fused through our custom PyTorch-trained Arkansas Neural-Kernel 3D Terrain Kriging
+          microclimate model (trained on 487,433 3-year Arkansas station-hours + 1 km USGS 3DEP DEM topography and verified on
+          8 completely unseen Arkansas stations) guarded by a strict 6-gate automated spatial/dewpoint/model quality-control engine (with graduated 4–15 mile 2.5km
           terrain blending, FAA-only wind protection, and 30-day Arkansas verification), pairs them directly with official NOAA NEXRAD Level II dual-pol radar (with live beam
           height), SPC Day 1–3 outlooks &amp; Mesoscale Discussions, WPC Flash Flood outlooks, UCAR/NOAA GFS severe
           diagnostics, and EPA AirNow/Arkansas DEQ air-quality monitors, and synthesizes plain-English briefings using

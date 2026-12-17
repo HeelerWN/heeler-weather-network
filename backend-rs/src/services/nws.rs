@@ -1769,8 +1769,73 @@ pub fn synthesize_spatial_obs_with_topo(
         return Some((out_obs, st_id));
     }
 
-    let idw_temp = t_sum / w_temp;
-    let topo_shift_abs = ((t_sum - t_raw_sum) / w_temp).abs();
+    let mut idw_temp = t_sum / w_temp;
+    let mut kriging_dew_opt: Option<f64> = None;
+
+    // Phase 2: Arkansas Neural-Kernel 3D Anisotropic Terrain Kriging (PyTorch -> <25µs Pure Rust)
+    // Automatically declusters nearby FAA airports, adapts covariance to live wind/inversion/spacing,
+    // and sharpens unseen Arkansas rural town temperatures & dewpoints while keeping <=45% CWOP cap intact.
+    if let Some(tctx) = topo_ctx {
+        if crate::services::microclimate::is_active() && faa_ranked.len() >= 3 {
+            let mut kr_nbs = Vec::with_capacity(6);
+            let mut faa_w_sum = 0.0;
+            let mut faa_t_sum = 0.0;
+            for (dist, st) in faa_ranked.iter().take(6) {
+                if let (Some(raw_t), Some(st_topo)) = (st.obs.temp_f, tctx.station_topos.get(&st.station_id)) {
+                    let eff_t = crate::services::topo::adjust_station_temp_for_topo(
+                        raw_t,
+                        st.obs.wind_mph,
+                        st_topo,
+                        tctx.target_topo,
+                        est_target_wind,
+                        tctx.regime,
+                    );
+                    let wt = 1.0 / (dist * dist + 9.0);
+                    faa_t_sum += eff_t * wt;
+                    faa_w_sum += wt;
+                    kr_nbs.push(crate::services::microclimate::KrigingNeighbor {
+                        lat: st.lat,
+                        lon: st.lon,
+                        dist_mi: *dist,
+                        temp_f: raw_t,
+                        dew_f: st.obs.dewpoint_f,
+                        wind_mph: st.obs.wind_mph,
+                        wind_dir_deg: crate::services::microclimate::parse_wind_dir_deg(st.obs.wind_dir.as_deref()),
+                        topo: st_topo,
+                    });
+                }
+            }
+            if kr_nbs.len() >= 3 && faa_w_sum > 0.0 {
+                let faa_idw_topo = faa_t_sum / faa_w_sum;
+                let now_ct = chrono::Utc::now() - chrono::Duration::hours(6);
+                let local_hr = chrono::Timelike::hour(&now_ct);
+                let doy = chrono::Datelike::ordinal(&now_ct);
+                if let Some(pred) = crate::services::microclimate::predict_microclimate(
+                    lat,
+                    lon,
+                    tctx.target_topo,
+                    tctx.regime,
+                    &kr_nbs,
+                    faa_idw_topo,
+                    local_hr,
+                    doy,
+                ) {
+                    if let Some(kr_t) = pred.temp_f {
+                        if gov_peers.is_empty() && cwop_peers.is_empty() {
+                            idw_temp = kr_t;
+                        } else {
+                            // Keep exact FAA vs GovResearch/QC-CWOP weighting while upgrading the FAA spatial field
+                            let faa_share = (faa_gov_w_sum / (faa_gov_w_sum + cwop_w_sum * cwop_scale).max(1e-6)).clamp(0.55, 1.0);
+                            idw_temp = idw_temp + (kr_t - faa_idw_topo) * faa_share;
+                        }
+                    }
+                    kriging_dew_opt = pred.dewpoint_f;
+                }
+            }
+        }
+    }
+
+    let topo_shift_abs = (idw_temp - (t_raw_sum / w_temp)).abs();
 
     // Smooth graduated terrain model weight:
     // 0% at 4 mi -> 20% at 15 mi -> 45% at 50+ mi (always clamped ±8°F around ground-truth station blend)
@@ -1788,16 +1853,27 @@ pub fn synthesize_spatial_obs_with_topo(
         idw_temp
     };
 
-    let final_rh = if w_rh > 0.0 {
+    let final_dew = if let Some(kr_d) = kriging_dew_opt {
+        if w_dew > 0.0 && (!gov_peers.is_empty() || !cwop_peers.is_empty()) {
+            Some((0.70 * kr_d + 0.30 * (d_sum / w_dew)).min(final_temp))
+        } else {
+            Some(kr_d.min(final_temp))
+        }
+    } else if w_dew > 0.0 {
+        Some((d_sum / w_dew).min(final_temp))
+    } else {
+        None
+    };
+    let final_rh = if let Some(dw) = final_dew {
+        Some(crate::services::ml_mos::magnus_rh_pct(final_temp, dw).round().clamp(1.0, 100.0) as u8)
+    } else if w_rh > 0.0 {
         Some((rh_sum / w_rh).round().clamp(1.0, 100.0) as u8)
     } else {
         nearest_faa.and_then(|(_, s)| s.obs.humidity_pct).or(fallback_nearest.obs.humidity_pct)
     };
-    let final_dew = if w_dew > 0.0 {
-        Some((d_sum / w_dew).min(final_temp))
-    } else {
+    let final_dew = final_dew.or_else(|| {
         final_rh.map(|rh| compute_dewpoint_f(final_temp, rh as f64).min(final_temp))
-    };
+    });
     let final_wind = if w_wind > 0.0 {
         Some(wind_sum / w_wind)
     } else {

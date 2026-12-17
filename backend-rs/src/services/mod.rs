@@ -4,6 +4,7 @@ pub mod ensemble;
 pub mod extras;
 pub mod history;
 pub mod long_range;
+pub mod microclimate;
 pub mod ml_mos;
 pub mod nws;
 pub mod radar;
