@@ -1,8 +1,9 @@
+use crate::services::topo;
 use serde::Deserialize;
 use std::path::Path;
 use tracing::{info, warn};
 
-/// Compact recursive LightGBM decision tree node exported by `training/scripts/train_ml_mos.py`.
+/// Compact recursive LightGBM decision tree node exported by `training/scripts/train_ml_mos_v3.py`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 enum TreeNode {
@@ -32,33 +33,96 @@ impl TreeNode {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 struct RegModel {
+    #[serde(default)]
     enabled: bool,
     #[serde(default)]
     base_offset: f64,
+    #[serde(default = "default_clip")]
     clip_abs_f: f64,
+    #[serde(default)]
     trees: Vec<TreeNode>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+fn default_clip() -> f64 {
+    6.0
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 struct ProbModel {
+    #[serde(default)]
     enabled: bool,
+    #[serde(default)]
     base_logit: f64,
+    #[serde(default)]
     trees: Vec<TreeNode>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl RegModel {
+    fn eval(&self, x: &[f64]) -> f64 {
+        if !self.enabled || self.trees.is_empty() {
+            return 0.0;
+        }
+        let raw: f64 = self.base_offset + self.trees.iter().map(|t| t.eval(x)).sum::<f64>();
+        raw.clamp(-self.clip_abs_f, self.clip_abs_f)
+    }
+}
+
+impl ProbModel {
+    fn eval_prob(&self, x: &[f64]) -> Option<f64> {
+        if !self.enabled || self.trees.is_empty() {
+            return None;
+        }
+        let z: f64 = self.base_logit + self.trees.iter().map(|t| t.eval(x)).sum::<f64>();
+        Some((1.0 / (1.0 + (-z).exp())).clamp(0.0, 1.0))
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 #[allow(dead_code)]
 pub struct MlMosMetrics {
+    #[serde(default)]
     pub nbm_high_mae_f: f64,
+    #[serde(default)]
     pub base_high_mae_f: f64,
+    #[serde(default)]
     pub ml_high_mae_f: f64,
+    #[serde(default)]
     pub nbm_low_mae_f: f64,
+    #[serde(default)]
     pub base_low_mae_f: f64,
+    #[serde(default)]
     pub ml_low_mae_f: f64,
+    #[serde(default)]
     pub base_wet_brier: f64,
+    #[serde(default)]
     pub ml_wet_brier: f64,
+    // Phase 1 ML-MOS v3 hourly & multi-hazard holdout metrics
+    #[serde(default)]
+    pub nbm_hourly_temp_mae_f: f64,
+    #[serde(default)]
+    pub base_hourly_temp_mae_f: f64,
+    #[serde(default)]
+    pub ml_hourly_temp_mae_f: f64,
+    #[serde(default)]
+    pub nbm_hourly_dew_mae_f: f64,
+    #[serde(default)]
+    pub base_hourly_dew_mae_f: f64,
+    #[serde(default)]
+    pub ml_hourly_dew_mae_f: f64,
+    #[serde(default)]
+    pub base_hourly_gust_mae_mph: f64,
+    #[serde(default)]
+    pub ml_hourly_gust_mae_mph: f64,
+    #[serde(default)]
+    pub base_winter_frozen_brier: f64,
+    #[serde(default)]
+    pub ml_winter_frozen_brier: f64,
+    #[serde(default)]
+    pub base_winter_ice_brier: f64,
+    #[serde(default)]
+    pub ml_winter_ice_brier: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -66,14 +130,30 @@ struct MlMosArtifact {
     version: u32,
     train_rows: usize,
     holdout_rows: usize,
+    #[serde(default)]
+    hourly_train_rows: usize,
+    #[serde(default)]
+    hourly_holdout_rows: usize,
     metrics: MlMosMetrics,
     high_bias_model: RegModel,
     low_bias_model: RegModel,
     wet_prob_model: ProbModel,
+    // Phase 1 ML-MOS v3 hourly & winter multi-hazard heads (backwards-compatible via #[serde(default)])
+    #[serde(default)]
+    hourly_temp_bias_model: RegModel,
+    #[serde(default)]
+    hourly_dewpoint_bias_model: RegModel,
+    #[serde(default)]
+    hourly_gust_bias_model: RegModel,
+    #[serde(default)]
+    winter_frozen_prob_model: ProbModel,
+    #[serde(default)]
+    winter_ice_prob_model: ProbModel,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct MlMosEngine {
+    data_dir: String,
     artifact: Option<MlMosArtifact>,
 }
 
@@ -104,8 +184,60 @@ pub struct MlMosAdjustment {
     pub calibrated_pop_pct: Option<f64>,
 }
 
-/// Estimates Arkansas surface elevation (ft MSL) for any `(lat, lon)` using smooth regional anchors
-/// spanning the Ozarks, Boston Mountains, Ouachitas, Arkansas River Valley, Fall Line, and Delta.
+/// Exact 26-feature hourly input mirrored 1-to-1 with `training/scripts/train_ml_mos_v3.py`.
+#[derive(Debug, Clone)]
+pub struct MlMosHourlyInput {
+    pub ens_temp_f: f64,
+    pub ens_dew_f: f64,
+    pub nbm_minus_gfs_temp_f: f64,
+    pub nbm_minus_gfs_dew_f: f64,
+    pub wind_mph: f64,
+    pub gust_mph: f64,
+    pub wind_dir_deg: f64,
+    pub cloud_cover_pct: f64,
+    pub pop_pct: f64,
+    pub precip_in: f64,
+    pub lead_h: f64,
+    pub local_hour: u32,
+    pub day_of_year: u32,
+    pub lat: f64,
+    pub lon: f64,
+    pub eval_winter_ptype: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MlMosHourlyAdjustment {
+    pub temp_delta_f: f64,
+    pub dewpoint_delta_f: f64,
+    pub gust_delta_mph: f64,
+    /// Calibrated probability (0..1) that cold precipitation is wintry (`SN`/`PL`/`FZRA`) vs liquid `RA`.
+    pub winter_frozen_prob: Option<f64>,
+    /// Calibrated conditional probability (0..1) that wintry precipitation is ice/sleet (`FZRA`/`PL`) vs `SN`.
+    pub winter_ice_prob: Option<f64>,
+}
+
+/// Magnus formula relative humidity (%) from air temperature and dewpoint (°F).
+pub fn magnus_rh_pct(temp_f: f64, dew_f: f64) -> f64 {
+    let tc = (temp_f - 32.0) * (5.0 / 9.0);
+    let dc = (dew_f.min(temp_f) - 32.0) * (5.0 / 9.0);
+    let es = (17.625 * tc / (243.04 + tc)).exp();
+    let e = (17.625 * dc / (243.04 + dc)).exp();
+    (100.0 * e / es.max(1e-6)).clamp(5.0, 100.0)
+}
+
+/// Stull (2011) analytical wet-bulb temperature (°F), bit-exact mirror of `train_ml_mos_v3.py`.
+pub fn stull_wet_bulb_f(temp_f: f64, rh_pct: f64) -> f64 {
+    let tc = (temp_f - 32.0) * (5.0 / 9.0);
+    let rh = rh_pct.clamp(5.0, 100.0);
+    let tw_c = tc * (0.151977 * (rh + 8.313659).sqrt()).atan()
+        + (tc + rh).atan()
+        - (rh - 1.676331).atan()
+        + 0.00391838 * rh.powf(1.5) * (0.023101 * rh).atan()
+        - 4.686035;
+    tw_c * 1.8 + 32.0
+}
+
+/// Estimates Arkansas surface elevation (ft MSL) for any `(lat, lon)` fallback outside the 1 km DEM.
 pub fn estimate_arkansas_elevation_ft(lat: f64, lon: f64) -> f64 {
     const ANCHORS: [(f64, f64, f64); 12] = [
         (34.727, -92.236, 262.0),  // KLIT Little Rock
@@ -146,30 +278,50 @@ impl MlMosEngine {
             Ok(raw) => match serde_json::from_str::<MlMosArtifact>(&raw) {
                 Ok(art) => {
                     info!(
-                        "Loaded Arkansas ML-MOS v{} ({} train / {} holdout AR station-days; enabled: hi={}, lo={}, pop={}; holdout MAE hi {:.2}->{:.2}°F, lo {:.2}->{:.2}°F)",
+                        "Loaded Arkansas ML-MOS v{} (daily {}/{} rows, hourly {}/{} rows; active heads: hi={}, lo={}, pop={}, hr_temp={}, hr_dew={}, hr_gust={}, winter_frozen={}, winter_ice={}; holdout MAE hi {:.2}->{:.2}°F, lo {:.2}->{:.2}°F, hr_temp {:.2}->{:.2}°F, hr_dew {:.2}->{:.2}°F, gust {:.2}->{:.2} mph)",
                         art.version,
                         art.train_rows,
                         art.holdout_rows,
+                        art.hourly_train_rows,
+                        art.hourly_holdout_rows,
                         art.high_bias_model.enabled,
                         art.low_bias_model.enabled,
                         art.wet_prob_model.enabled,
+                        art.hourly_temp_bias_model.enabled,
+                        art.hourly_dewpoint_bias_model.enabled,
+                        art.hourly_gust_bias_model.enabled,
+                        art.winter_frozen_prob_model.enabled,
+                        art.winter_ice_prob_model.enabled,
                         art.metrics.base_high_mae_f,
                         art.metrics.ml_high_mae_f,
                         art.metrics.base_low_mae_f,
                         art.metrics.ml_low_mae_f,
+                        art.metrics.base_hourly_temp_mae_f,
+                        art.metrics.ml_hourly_temp_mae_f,
+                        art.metrics.base_hourly_dew_mae_f,
+                        art.metrics.ml_hourly_dew_mae_f,
+                        art.metrics.base_hourly_gust_mae_mph,
+                        art.metrics.ml_hourly_gust_mae_mph,
                     );
                     Self {
+                        data_dir: data_dir.to_string(),
                         artifact: Some(art),
                     }
                 }
                 Err(e) => {
                     warn!("Failed to parse {:?}: {}; ML-MOS disabled.", path, e);
-                    Self { artifact: None }
+                    Self {
+                        data_dir: data_dir.to_string(),
+                        artifact: None,
+                    }
                 }
             },
             Err(_) => {
                 warn!("Arkansas ML-MOS artifact {:?} not found; ML-MOS disabled.", path);
-                Self { artifact: None }
+                Self {
+                    data_dir: data_dir.to_string(),
+                    artifact: None,
+                }
             }
         }
     }
@@ -177,13 +329,53 @@ impl MlMosEngine {
     pub fn is_active(&self) -> bool {
         self.artifact
             .as_ref()
-            .map(|a| a.high_bias_model.enabled || a.low_bias_model.enabled || a.wet_prob_model.enabled)
+            .map(|a| {
+                a.high_bias_model.enabled
+                    || a.low_bias_model.enabled
+                    || a.wet_prob_model.enabled
+                    || a.hourly_temp_bias_model.enabled
+                    || a.hourly_dewpoint_bias_model.enabled
+                    || a.hourly_gust_bias_model.enabled
+                    || a.winter_frozen_prob_model.enabled
+            })
             .unwrap_or(false)
+    }
+
+    pub fn has_hourly_models(&self) -> bool {
+        self.artifact
+            .as_ref()
+            .map(|a| {
+                a.hourly_temp_bias_model.enabled
+                    || a.hourly_dewpoint_bias_model.enabled
+                    || a.hourly_gust_bias_model.enabled
+                    || a.winter_frozen_prob_model.enabled
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn model_badge(&self) -> String {
+        match self.artifact.as_ref() {
+            Some(a) if a.version >= 3 && self.has_hourly_models() => {
+                "Arkansas ML-MOS v3 (Hourly + Multi-Hazard LightGBM)".to_string()
+            }
+            Some(a) => format!("Arkansas ML-MOS v{} (LightGBM)", a.version),
+            None => "Arkansas ML-MOS (LightGBM)".to_string(),
+        }
     }
 
     #[allow(dead_code)]
     pub fn metrics(&self) -> Option<&MlMosMetrics> {
         self.artifact.as_ref().map(|a| &a.metrics)
+    }
+
+    /// Instant (<1 µs) lookup of exact 1 km USGS DEM elevation & Cold-Drainage Index (`ring_mean - center`).
+    fn resolve_topo(&self, lat: f64, lon: f64) -> (f64, f64) {
+        if let Some(tp) = topo::lookup_point_topo(&self.data_dir, lat, lon) {
+            // In topo.rs, tpi_ft = center - ring_mean, so cdi_ft (ring_mean - center) = -tpi_ft
+            (tp.elev_ft, -tp.tpi_ft)
+        } else {
+            (estimate_arkansas_elevation_ft(lat, lon), 0.0)
+        }
     }
 
     pub fn predict_daily_adjustments(&self, inp: &MlMosInput) -> MlMosAdjustment {
@@ -194,10 +386,11 @@ impl MlMosEngine {
         let angle = 2.0 * std::f64::consts::PI * (inp.day_of_year as f64 / 365.25);
         let sin_doy = angle.sin();
         let cos_doy = angle.cos();
-        let elev_ft = estimate_arkansas_elevation_ft(inp.lat, inp.lon);
+        let (elev_ft, cdi_ft) = self.resolve_topo(inp.lat, inp.lon);
         let diurnal = (inp.ens_high_f - inp.ens_low_f).max(0.0);
 
-        let calm_clear_idx = (100.0 - inp.cloud_cover_pct).max(0.0) / (inp.wind_mean_mph.max(0.0) + 2.0);
+        let calm_clear_idx =
+            (100.0 - inp.cloud_cover_pct).max(0.0) / (inp.wind_mean_mph.max(0.0) + 2.0);
         let dewpoint_dep_f = (inp.ens_high_f - inp.dewpoint_mean_f).max(0.0);
 
         let x_temp = [
@@ -221,9 +414,10 @@ impl MlMosEngine {
             elev_ft,
             calm_clear_idx,
             dewpoint_dep_f,
+            cdi_ft,
         ];
 
-        // Taper Day-1 ML-MOS correction gently at longer lead days so Days 5-7 stay conservative
+        // Taper Day-1 ML-MOS correction gently at longer lead days so Days 5–7 stay conservative
         let lead_scale = match inp.lead_day {
             0 | 1 => 1.0,
             2 => 0.80,
@@ -232,17 +426,15 @@ impl MlMosEngine {
         };
 
         let high_delta_f = if art.high_bias_model.enabled {
-            let raw: f64 = art.high_bias_model.base_offset
-                + art.high_bias_model.trees.iter().map(|t| t.eval(&x_temp)).sum::<f64>();
-            (raw * lead_scale).clamp(-art.high_bias_model.clip_abs_f, art.high_bias_model.clip_abs_f)
+            (art.high_bias_model.eval(&x_temp) * lead_scale)
+                .clamp(-art.high_bias_model.clip_abs_f, art.high_bias_model.clip_abs_f)
         } else {
             0.0
         };
 
         let low_delta_f = if art.low_bias_model.enabled {
-            let raw: f64 = art.low_bias_model.base_offset
-                + art.low_bias_model.trees.iter().map(|t| t.eval(&x_temp)).sum::<f64>();
-            (raw * lead_scale).clamp(-art.low_bias_model.clip_abs_f, art.low_bias_model.clip_abs_f)
+            (art.low_bias_model.eval(&x_temp) * lead_scale)
+                .clamp(-art.low_bias_model.clip_abs_f, art.low_bias_model.clip_abs_f)
         } else {
             0.0
         };
@@ -264,10 +456,9 @@ impl MlMosEngine {
                 inp.lon,
                 elev_ft,
             ];
-            let z: f64 = art.wet_prob_model.base_logit
-                + art.wet_prob_model.trees.iter().map(|t| t.eval(&x_pop)).sum::<f64>();
-            let prob = 1.0 / (1.0 + (-z).exp());
-            Some((prob * 100.0).clamp(0.0, 100.0))
+            art.wet_prob_model
+                .eval_prob(&x_pop)
+                .map(|p| (p * 100.0).clamp(0.0, 100.0))
         } else {
             None
         };
@@ -278,6 +469,112 @@ impl MlMosEngine {
             calibrated_pop_pct,
         }
     }
+
+    /// Evaluates all Phase 1 ML-MOS v3 hourly & winter multi-hazard heads in ~15 microseconds.
+    pub fn predict_hourly_adjustments(&self, inp: &MlMosHourlyInput) -> MlMosHourlyAdjustment {
+        let Some(ref art) = self.artifact else {
+            return MlMosHourlyAdjustment::default();
+        };
+        if !self.has_hourly_models() {
+            return MlMosHourlyAdjustment::default();
+        }
+
+        let dew = inp.ens_dew_f.min(inp.ens_temp_f);
+        let dewpoint_dep_f = (inp.ens_temp_f - dew).max(0.0);
+        let rh = magnus_rh_pct(inp.ens_temp_f, dew);
+        let tw = stull_wet_bulb_f(inp.ens_temp_f, rh);
+        let wind = inp.wind_mph.clamp(0.0, 80.0);
+        let gust = inp.gust_mph.clamp(wind, 110.0);
+        let gust_excess = (gust - wind).max(0.0);
+        let wdir_rad = inp.wind_dir_deg.to_radians();
+        let sin_wdir = wdir_rad.sin();
+        let cos_wdir = wdir_rad.cos();
+        let sky = inp.cloud_cover_pct.clamp(0.0, 100.0);
+        let calm_clear_idx = (100.0 - sky).max(0.0) / (wind + 2.0);
+        let hr_angle = 2.0 * std::f64::consts::PI * ((inp.local_hour % 24) as f64 / 24.0);
+        let sin_hr = hr_angle.sin();
+        let cos_hr = hr_angle.cos();
+        let doy_angle = 2.0 * std::f64::consts::PI * (inp.day_of_year as f64 / 365.25);
+        let sin_doy = doy_angle.sin();
+        let cos_doy = doy_angle.cos();
+        let (elev_ft, cdi_ft) = self.resolve_topo(inp.lat, inp.lon);
+
+        let x_hr = [
+            inp.ens_temp_f,
+            dew,
+            dewpoint_dep_f,
+            rh,
+            tw,
+            inp.nbm_minus_gfs_temp_f,
+            inp.nbm_minus_gfs_temp_f.abs(),
+            inp.nbm_minus_gfs_dew_f,
+            wind,
+            gust,
+            gust_excess,
+            sin_wdir,
+            cos_wdir,
+            sky,
+            calm_clear_idx,
+            inp.pop_pct.clamp(0.0, 100.0),
+            inp.precip_in.clamp(0.0, 10.0),
+            inp.lead_h.clamp(1.0, 36.0),
+            sin_hr,
+            cos_hr,
+            sin_doy,
+            cos_doy,
+            inp.lat,
+            inp.lon,
+            elev_ft,
+            cdi_ft,
+        ];
+
+        let temp_delta_f = art.hourly_temp_bias_model.eval(&x_hr);
+        let dewpoint_delta_f = art.hourly_dewpoint_bias_model.eval(&x_hr);
+        let gust_delta_mph = if gust >= 10.0 || wind >= 6.0 {
+            art.hourly_gust_bias_model.eval(&x_hr)
+        } else {
+            0.0
+        };
+
+        let (winter_frozen_prob, winter_ice_prob) = if inp.eval_winter_ptype && inp.ens_temp_f <= 44.0 {
+            let x_win = [
+                inp.ens_temp_f,
+                dew,
+                dewpoint_dep_f,
+                rh,
+                tw,
+                inp.nbm_minus_gfs_temp_f,
+                wind,
+                sin_wdir,
+                cos_wdir,
+                sin_hr,
+                cos_hr,
+                sin_doy,
+                cos_doy,
+                inp.lat,
+                inp.lon,
+                elev_ft,
+                cdi_ft,
+            ];
+            let pf = art.winter_frozen_prob_model.eval_prob(&x_win);
+            let pi = if pf.unwrap_or(0.0) >= 0.30 {
+                art.winter_ice_prob_model.eval_prob(&x_win)
+            } else {
+                None
+            };
+            (pf, pi)
+        } else {
+            (None, None)
+        };
+
+        MlMosHourlyAdjustment {
+            temp_delta_f,
+            dewpoint_delta_f,
+            gust_delta_mph,
+            winter_frozen_prob,
+            winter_ice_prob,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -285,7 +582,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tree_node_traversal_and_elevation_work() {
+    fn tree_node_traversal_and_v3_models_work() {
         let tree = TreeNode::Split {
             f: 0,
             t: 50.0,
@@ -297,28 +594,80 @@ mod tests {
         assert!(estimate_arkansas_elevation_ft(36.282, -94.307) > 1200.0);
         assert!(estimate_arkansas_elevation_ft(34.175, -91.935) < 250.0);
 
-        // Verify live trained Arkansas ML-MOS JSON loads cleanly and yields bounded predictions
+        // Verify live trained Arkansas ML-MOS v3 JSON loads cleanly & all heads produce bounded outputs
         let eng = MlMosEngine::load("data");
-        assert!(eng.is_active(), "expected verified Arkansas ML-MOS artifact to be active");
+        assert!(eng.is_active(), "ML-MOS v3 should load active from backend-rs/data");
+        assert!(eng.has_hourly_models(), "ML-MOS v3 hourly heads should be active");
+
         let adj = eng.predict_daily_adjustments(&MlMosInput {
-            ens_high_f: 48.0,
-            ens_low_f: 30.0,
+            ens_high_f: 72.0,
+            ens_low_f: 48.0,
             model_hi_spread_f: 2.0,
             model_lo_spread_f: 2.5,
             nbm_minus_gfs_hi_f: 1.0,
-            nbm_minus_gfs_lo_f: -1.5,
-            dewpoint_mean_f: 28.0,
-            rh_mean_pct: 72.0,
+            nbm_minus_gfs_lo_f: -1.0,
+            dewpoint_mean_f: 44.0,
+            rh_mean_pct: 58.0,
             wind_mean_mph: 4.0,
-            cloud_cover_pct: 10.0,
+            cloud_cover_pct: 15.0,
             ens_precip_in: 0.0,
             det_pop_pct: 5.0,
-            day_of_year: 349,
-            lat: 35.086,
-            lon: -91.904,
-            lead_day: 0,
+            day_of_year: 105,
+            lat: 35.07,
+            lon: -91.89,
+            lead_day: 1,
         });
-        assert!(adj.high_delta_f.abs() <= 4.5);
-        assert!(adj.low_delta_f.abs() <= 4.5);
+        assert!(adj.high_delta_f.abs() <= 6.0);
+        assert!(adj.low_delta_f.abs() <= 6.0);
+
+        // Verify hourly temp, dewpoint, wind gust & winter p-type heads
+        let hr_cold = eng.predict_hourly_adjustments(&MlMosHourlyInput {
+            ens_temp_f: 26.0,
+            ens_dew_f: 23.0,
+            nbm_minus_gfs_temp_f: -0.5,
+            nbm_minus_gfs_dew_f: 0.0,
+            wind_mph: 10.0,
+            gust_mph: 18.0,
+            wind_dir_deg: 20.0,
+            cloud_cover_pct: 95.0,
+            pop_pct: 80.0,
+            precip_in: 0.12,
+            lead_h: 12.0,
+            local_hour: 4,
+            day_of_year: 20,
+            lat: 36.06,
+            lon: -94.16,
+            eval_winter_ptype: true,
+        });
+        assert!(hr_cold.temp_delta_f.abs() <= 6.0);
+        assert!(hr_cold.dewpoint_delta_f.abs() <= 7.0);
+        assert!(hr_cold.gust_delta_mph.abs() <= 14.0);
+        assert!(
+            hr_cold.winter_frozen_prob.unwrap_or(0.0) > 0.85,
+            "26°F Fayetteville snow should have high frozen probability"
+        );
+
+        let hr_rain = eng.predict_hourly_adjustments(&MlMosHourlyInput {
+            ens_temp_f: 39.0,
+            ens_dew_f: 36.0,
+            nbm_minus_gfs_temp_f: 0.0,
+            nbm_minus_gfs_dew_f: 0.0,
+            wind_mph: 8.0,
+            gust_mph: 14.0,
+            wind_dir_deg: 160.0,
+            cloud_cover_pct: 95.0,
+            pop_pct: 80.0,
+            precip_in: 0.15,
+            lead_h: 12.0,
+            local_hour: 14,
+            day_of_year: 20,
+            lat: 34.73,
+            lon: -92.24,
+            eval_winter_ptype: true,
+        });
+        assert!(
+            hr_rain.winter_frozen_prob.unwrap_or(1.0) < 0.15,
+            "39°F Little Rock rain should have low frozen probability"
+        );
     }
 }

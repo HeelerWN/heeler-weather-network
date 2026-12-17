@@ -1669,7 +1669,7 @@ async fn build_home_forecast(
                         ));
                     }
                     if state.ml_mos.is_active() && data_tier == "open_meteo" {
-                        models_used.push("Arkansas ML-MOS (LightGBM)".into());
+                        models_used.push(state.ml_mos.model_badge());
                     }
                     models_used.push(format!("Local AI ({})", ai_model_used));
 

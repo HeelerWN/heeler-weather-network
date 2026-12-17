@@ -484,23 +484,20 @@ pub async fn fetch_point_ensemble(
         let w_pcp = weights_for(offset, true);
 
         let temps = collect_indexed_models_at(hourly_obj, "temperature_2m", idx);
+        let dews = collect_indexed_models_at(hourly_obj, "dew_point_2m", idx);
         let rhs = collect_indexed_models_at(hourly_obj, "relative_humidity_2m", idx);
         let pops = collect_indexed_models_at(hourly_obj, "precipitation_probability", idx);
         let precips = collect_indexed_models_at(hourly_obj, "precipitation", idx);
         let snows = collect_indexed_models_at(hourly_obj, "snowfall", idx);
         let winds = collect_indexed_models_at(hourly_obj, "wind_speed_10m", idx);
         let gusts = collect_indexed_models_at(hourly_obj, "wind_gusts_10m", idx);
+        let wdirs = collect_indexed_models_at(hourly_obj, "wind_direction_10m", idx);
         let capes = collect_indexed_models_at(hourly_obj, "cape", idx);
         let uvs = collect_indexed_models_at(hourly_obj, "uv_index", idx);
         let wcodes = collect_indexed_models_at(hourly_obj, "weather_code", idx);
 
         let (t_min_raw, t_max_raw) = weighted_range_indexed(&temps, &w_temp, 1.0);
-        let t_min = (t_min_raw - bias_corr).round() as i32;
-        let t_max = ((t_max_raw - bias_corr).round() as i32).max(t_min + 1);
-
-        let (rh_min_f, rh_max_f) = weighted_range_indexed(&rhs, &w_temp, 3.0);
-        let rh_min = rh_min_f.round().clamp(5.0, 100.0) as u8;
-        let rh_max = rh_max_f.round().clamp(rh_min as f64, 100.0) as u8;
+        let (rh_min_raw, rh_max_raw) = weighted_range_indexed(&rhs, &w_temp, 3.0);
 
         let pcp_vals: Vec<f64> = precips.iter().map(|(_, v)| *v).collect();
         let snow_vals: Vec<f64> = snows.iter().map(|(_, v)| *v).collect();
@@ -519,9 +516,95 @@ pub async fn fetch_point_ensemble(
         let pop = pop_raw.round().clamp(0.0, 100.0) as u8;
 
         let cape = capes.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max).round() as i32;
-        let gust = gusts.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max).round() as i32;
-        let wind = weighted_mean_indexed(&winds, &w_temp).unwrap_or(5.0).round() as i32;
+        let gust_raw_max = gusts.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max);
+        let wind_raw_f = weighted_mean_indexed(&winds, &w_temp).unwrap_or(5.0);
+        let wind = wind_raw_f.round() as i32;
         let uv = (uvs.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max) * 10.0).round() / 10.0;
+
+        let wcode_vals: Vec<f64> = wcodes.iter().map(|(_, v)| *v).collect();
+        let wcode = dominant_wcode(&wcode_vals);
+        let hr_date = t_iso.get(0..10).unwrap_or("");
+        let hr_num = t_iso.get(11..13).and_then(|h| h.parse::<u32>().ok());
+
+        // Phase 1 Arkansas Hourly & Multi-Hazard ML-MOS v3 calibration (temp, dewpoint/RH, gusts, winter p-type)
+        let ens_temp_mid = 0.5 * (t_min_raw + t_max_raw);
+        let ens_dew_mid = weighted_mean_indexed(&dews, &w_temp).unwrap_or(ens_temp_mid - 10.0);
+        let hr_ml = if let Some(mos) = ml_mos.filter(|m| m.has_hourly_models()) {
+            let gfs_t = temps.iter().find(|(i, _)| *i == 0).map(|(_, v)| *v).unwrap_or(ens_temp_mid);
+            let nbm_t = temps.iter().find(|(i, _)| *i == 1).map(|(_, v)| *v).unwrap_or(ens_temp_mid);
+            let gfs_d = dews.iter().find(|(i, _)| *i == 0).map(|(_, v)| *v).unwrap_or(ens_dew_mid);
+            let nbm_d = dews.iter().find(|(i, _)| *i == 1).map(|(_, v)| *v).unwrap_or(ens_dew_mid);
+            let wdir_deg = weighted_mean_indexed(&wdirs, &w_temp).unwrap_or(180.0);
+            let cloud_est = match wcode {
+                0 => 10.0,
+                1 => 25.0,
+                2 => 55.0,
+                3 | 45 | 48 => 85.0,
+                _ => 92.0,
+            };
+            let doy = chrono::NaiveDate::parse_from_str(hr_date, "%Y-%m-%d")
+                .map(|d| chrono::Datelike::ordinal(&d))
+                .unwrap_or(180);
+            let gust_for_ml = weighted_mean_indexed(&gusts, &w_temp).unwrap_or(gust_raw_max).max(wind_raw_f);
+            mos.predict_hourly_adjustments(&crate::services::ml_mos::MlMosHourlyInput {
+                ens_temp_f: ens_temp_mid,
+                ens_dew_f: ens_dew_mid,
+                nbm_minus_gfs_temp_f: nbm_t - gfs_t,
+                nbm_minus_gfs_dew_f: nbm_d - gfs_d,
+                wind_mph: wind_raw_f,
+                gust_mph: gust_for_ml,
+                wind_dir_deg: wdir_deg,
+                cloud_cover_pct: cloud_est,
+                pop_pct: pop_raw,
+                precip_in: precip_med,
+                lead_h: (offset + 1) as f64,
+                local_hour: hr_num.unwrap_or(12),
+                day_of_year: doy,
+                lat: loc.lat,
+                lon: loc.lon,
+                eval_winter_ptype: (precip_p90 >= 0.01 || wcode >= 51) && wcode < 95 && ens_temp_mid <= 44.0,
+            })
+        } else {
+            crate::services::ml_mos::MlMosHourlyAdjustment::default()
+        };
+
+        // Smooth handoff from live ASOS bias_corr (Hours 0–5) to full ML-MOS v3 hourly calibration (Hours 6–35)
+        let ml_temp_scale = if offset < 6 {
+            0.45 + 0.55 * (offset as f64 / 6.0)
+        } else {
+            1.0
+        };
+        let ml_temp_shift = hr_ml.temp_delta_f * ml_temp_scale;
+        let t_min = (t_min_raw - bias_corr + ml_temp_shift).round() as i32;
+        let t_max = ((t_max_raw - bias_corr + ml_temp_shift).round() as i32).max(t_min + 1);
+
+        // Apply ML-MOS v3 calibrated dewpoint shift to hourly RH via Magnus formula
+        let rh_shift = if hr_ml.dewpoint_delta_f.abs() > 0.05 || ml_temp_shift.abs() > 0.05 {
+            let rh_base = crate::services::ml_mos::magnus_rh_pct(ens_temp_mid, ens_dew_mid);
+            let rh_cal = crate::services::ml_mos::magnus_rh_pct(
+                ens_temp_mid + ml_temp_shift,
+                ens_dew_mid + hr_ml.dewpoint_delta_f,
+            );
+            (rh_cal - rh_base).clamp(-18.0, 18.0)
+        } else {
+            0.0
+        };
+        let rh_min = (rh_min_raw + rh_shift).round().clamp(5.0, 100.0) as u8;
+        let rh_max = (rh_max_raw + rh_shift).round().clamp(rh_min as f64, 100.0) as u8;
+
+        // Calibrate peak wind gusts with ML-MOS v3 while preserving a strict severe-convective safety floor
+        let gust_cal_f = if hr_ml.gust_delta_mph.abs() > 0.05 {
+            let mean_gust = weighted_mean_indexed(&gusts, &w_temp).unwrap_or(gust_raw_max).max(wind_raw_f);
+            let adjusted = (mean_gust + hr_ml.gust_delta_mph).max(wind_raw_f);
+            if wcode >= 95 || cape >= 800 || gust_raw_max >= 45.0 {
+                adjusted.max(gust_raw_max * 0.85)
+            } else {
+                adjusted
+            }
+        } else {
+            gust_raw_max
+        };
+        let gust = gust_cal_f.round().clamp(wind as f64, 130.0) as i32;
 
         if offset < 24 {
             if cape > peak_cape {
@@ -532,18 +615,22 @@ pub async fn fetch_point_ensemble(
             }
         }
 
-        let wcode_vals: Vec<f64> = wcodes.iter().map(|(_, v)| *v).collect();
-        let wcode = dominant_wcode(&wcode_vals);
         let (cond_text, icon) = wmo_code_to_label_icon(wcode, t_min, snow_med);
-        let precip_type = classify_precip_type(wcode, t_min, t_max, snow_med, precip_p90);
+        let precip_type = classify_precip_type_ml(
+            wcode,
+            t_min,
+            t_max,
+            snow_med,
+            precip_p90,
+            hr_ml.winter_frozen_prob,
+            hr_ml.winter_ice_prob,
+        );
         let severity = classify_precip_severity(pop, precip_med, precip_p90, cape, gust, wcode);
 
         if offset < 24 && (wcode >= 95 || (cape >= 600 && precip_p90 >= 0.08) || gust >= 45) {
             storm_hours.push(format_hour_label(t_iso));
         }
 
-        let hr_date = t_iso.get(0..10).unwrap_or("");
-        let hr_num = t_iso.get(11..13).and_then(|h| h.parse::<u32>().ok());
         let sol = solar::sunrise_sunset_for_str(loc.lat, loc.lon, hr_date);
         let (is_sunrise, sunrise_time) = match (&sol, hr_num) {
             (Some(s), Some(h)) if h == s.sunrise_hour => (true, Some(s.sunrise_label.clone())),
@@ -1792,13 +1879,48 @@ fn dominant_wcode(codes: &[f64]) -> i32 {
 }
 
 fn classify_precip_type(wcode: i32, t_min: i32, _t_max: i32, snow_in: f64, p90: f64) -> String {
+    classify_precip_type_ml(wcode, t_min, _t_max, snow_in, p90, None, None)
+}
+
+fn classify_precip_type_ml(
+    wcode: i32,
+    t_min: i32,
+    _t_max: i32,
+    snow_in: f64,
+    p90: f64,
+    ml_frozen_prob: Option<f64>,
+    ml_ice_prob: Option<f64>,
+) -> String {
     if p90 < 0.01 && wcode < 51 {
         return "None".into();
     }
+    if matches!(wcode, 95 | 96 | 99) {
+        return "Thunderstorms".into();
+    }
+    if matches!(wcode, 56 | 57 | 66 | 67) {
+        return "Freezing Rain".into();
+    }
+    if matches!(wcode, 71 | 73 | 75 | 77 | 85 | 86) {
+        return "Snow".into();
+    }
+    // Phase 1 Arkansas ML-MOS v3 Winter Precip-Type classifier (trained on 2,623 AR winter METARs)
+    if let Some(pf) = ml_frozen_prob {
+        let pi = ml_ice_prob.unwrap_or(0.0);
+        if pf >= 0.55 {
+            if pi >= 0.42 {
+                return "Freezing Rain".into();
+            } else if pi >= 0.28 && t_min >= 29 {
+                return "Wintry Mix".into();
+            } else {
+                return "Snow".into();
+            }
+        } else if pf >= 0.35 && t_min <= 36 {
+            return "Wintry Mix".into();
+        } else if pf < 0.22 && t_min >= 34 && snow_in < 0.02 {
+            return "Rain".into();
+        }
+    }
     match wcode {
-        56 | 57 | 66 | 67 => "Freezing Rain".into(),
-        71 | 73 | 75 | 77 | 85 | 86 => "Snow".into(),
-        95 | 96 | 99 => "Thunderstorms".into(),
         _ if snow_in > 0.05 && t_min <= 33 => "Snow".into(),
         _ if t_min <= 32 && p90 > 0.02 => "Freezing Rain".into(),
         _ => "Rain".into(),
