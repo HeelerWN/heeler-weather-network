@@ -654,3 +654,46 @@ export interface LongRangeResponse {
   ai_model_used?: string | null;
   failover: FailoverMeta;
 }
+
+export interface NowcastFrame {
+  offset_min: number;
+  label: string;
+  valid_time_utc: string;
+  valid_label_ct: string;
+  image_url: string;
+  max_dbz: number;
+}
+
+export interface NowcastSummary {
+  storm_motion: string;
+  storm_speed_mph: number;
+  current_max_dbz_ar: number;
+  forecast_max_dbz_ar: number;
+  rain_coverage_2h_pct: number;
+  storm_coverage_2h_pct: number;
+  peak_2h_rain_in: number;
+}
+
+export interface NowcastVerifiedMetrics {
+  unseen_csi_20?: number | null;
+  unseen_csi_35?: number | null;
+  unseen_csi_45?: number | null;
+  optical_flow_csi_20?: number | null;
+  optical_flow_csi_35?: number | null;
+  wet_mae_dbz?: number | null;
+  outbreaks_trained?: number | null;
+}
+
+export interface RadarNowcastResponse {
+  model: string;
+  source: string;
+  base_time_utc: string;
+  base_label_ct: string;
+  generated_utc: string;
+  inference_ms: number;
+  total_ms: number;
+  bounds: [[number, number], [number, number]];
+  summary: NowcastSummary;
+  verified_metrics?: NowcastVerifiedMetrics | null;
+  frames: NowcastFrame[];
+}

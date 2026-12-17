@@ -9,6 +9,7 @@ import type {
   LongRangeResponse,
   PrecipMapResponse,
   RadarMetaResponse,
+  RadarNowcastResponse,
   RadarScansResponse,
   RadarSweepResponse,
   RiversResponse,
@@ -199,6 +200,8 @@ export const api = {
   drought: (bypassCache = false) => getJson<DroughtResponse>('/api/drought', bypassCache),
   wildfire: (bypassCache = false) => getJson<WildfireResponse>('/api/wildfire', bypassCache),
   radarMeta: () => getJson<RadarMetaResponse>('/api/radar/meta'),
+  radarNowcast: (bypassCache = false) =>
+    getJson<RadarNowcastResponse>('/api/radar/nowcast', bypassCache),
   radarScans: (site: string, frames: number) =>
     getJson<RadarScansResponse>(
       `/api/radar/scans?site=${encodeURIComponent(site)}&frames=${frames}`

@@ -24,8 +24,10 @@ import {
   VolumeX,
   X,
   Zap,
+  Sparkles,
 } from 'lucide-react';
 import { api, resolveApiUrl } from '../api';
+import { AiFutureRadarPanel } from './AiFutureRadarPanel';
 import { ArkansasBaseMap, type MapSyncState } from './ArkansasBaseMap';
 import type {
   AlertItem,
@@ -897,6 +899,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
   const [newAlertBanner, setNewAlertBanner] = useState<string | null>(null);
   const seenAlertIdsRef = useRef<Set<string>>(new Set(alerts.map((a) => a.id)));
   const [dualMode, setDualMode] = useState<boolean>(false);
+  const [aiFutureMode, setAiFutureMode] = useState<boolean>(false);
   const [syncPanZoom, setSyncPanZoom] = useState<boolean>(true);
   const [syncView, setSyncView] = useState<MapSyncState | null>(null);
 
@@ -1471,10 +1474,13 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
               >
                 <button
                   type="button"
-                  aria-pressed={!dualMode}
-                  onClick={() => setDualMode(false)}
+                  aria-pressed={!dualMode && !aiFutureMode}
+                  onClick={() => {
+                    setAiFutureMode(false);
+                    setDualMode(false);
+                  }}
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-                    !dualMode
+                    !dualMode && !aiFutureMode
                       ? 'bg-cyan-600 text-white shadow-sm'
                       : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                   }`}
@@ -1484,16 +1490,36 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                 </button>
                 <button
                   type="button"
-                  aria-pressed={dualMode}
-                  onClick={() => setDualMode(true)}
+                  aria-pressed={dualMode && !aiFutureMode}
+                  onClick={() => {
+                    setAiFutureMode(false);
+                    setDualMode(true);
+                  }}
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-                    dualMode
+                    dualMode && !aiFutureMode
                       ? 'bg-cyan-600 text-white shadow-sm'
                       : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   <Columns2 className="w-3.5 h-3.5" />
                   Dual Radar (2)
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={aiFutureMode}
+                  onClick={() => {
+                    setDualMode(false);
+                    setAiFutureMode(true);
+                  }}
+                  title="Heeler AI 0–2 Hour NEXRAD Storm Nowcaster (+15m to +120m)"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                    aiFutureMode
+                      ? 'bg-violet-600 text-white shadow-sm'
+                      : 'text-violet-700 dark:text-violet-300 hover:bg-violet-500/10'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  AI Future (+2 hr)
                 </button>
               </div>
 
@@ -1769,7 +1795,16 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
         </div>
       )}
 
-      {/* Radar Panes: fills 100% of remaining height in Full Window / Full Screen with razor-thin gap-1 */}
+      {/* Radar Panes OR Heeler AI 0–2 Hr Future Radar Nowcaster */}
+      {aiFutureMode ? (
+        <AiFutureRadarPanel
+          selectedLocation={location}
+          darkMode={dark}
+          viewMode={viewMode}
+          domainGeo={domainGeo}
+          onSelectPoint={onSelectPoint}
+        />
+      ) : (
       <div
         className={`grid ${expandedMode ? 'flex-1 min-h-0' : ''} ${
           dualMode && viewMode !== 'phone'
@@ -1833,6 +1868,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
           />
         )}
       </div>
+      )}
     </section>
   );
 }

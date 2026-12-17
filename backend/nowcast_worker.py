@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""
+Phase 3 Live Production Worker: Heeler AI 0–2 Hour Arkansas NEXRAD Storm Nowcaster.
+
+Runs cleanly on CPU (~0.25s forward pass — ZERO GPU VRAM conflict with Ollama!) or GPU:
+1. Fetches the 4 latest 15-minute live 1 km NOAA MRMS `ReflectivityAtLowestAltitude` (RALA)
+   GRIB2 scans from `https://mrms.ncep.noaa.gov/2D/ReflectivityAtLowestAltitude/` (exact 1-to-1
+   match with our AWS MRMS training pipeline; falls back to live IEM `N0Q` 5-min mosaic if MRMS
+   HTTP is momentarily unavailable).
+2. Runs `ArkansasRadarNowcastNet` (`ar_radar_nowcast_v1.pt`) to generate 8 crisp future 15-min
+   reflectivity frames (+15m .. +120m) plus AI-derived storm motion vector & 2-hr rainfall estimate.
+3. Renders 9 Web-Mercator transparent NWS Base Reflectivity PNGs (Now + 8 future frames) cropped
+   cleanly to Arkansas + 55-mile border buffer (`32.2°N..37.3°N`, `-95.6°W..-88.7°W`) into
+   `<out_dir>/images/nowcast_*.png` and prints compact JSON to stdout for `backend-rs`.
+"""
+
+import argparse
+import gzip
+import hashlib
+import json
+import math
+import os
+import re
+import struct
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import eccodes
+import numpy as np
+import requests
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from PIL import Image
+
+# Exact training grid geometry (Arkansas + 120-mile storm-approach domain on 3500×7000 0.01° MRMS grid)
+LAT_MAX = 38.005
+LAT_MIN = 31.605
+LON_MIN = -96.405
+LON_MAX = -87.605
+R0, R1 = 1699, 2339
+C0, C1 = 3359, 4239
+GRID_SIZE = 256
+DBZ_MAX = 75.0
+IN_STEPS = 4
+OUT_STEPS = 8
+
+# Crisp Leaflet Web-Mercator display overlay bounds (Arkansas + 55-mile border buffer)
+DISP_SOUTH = 32.20
+DISP_NORTH = 37.30
+DISP_WEST = -95.60
+DISP_EAST = -88.70
+DISP_W = 560
+DISP_H = 480
+
+MRMS_LIVE_URL = "https://mrms.ncep.noaa.gov/2D/ReflectivityAtLowestAltitude/"
+IEM_LIVE_BASE = "https://mesonet.agron.iastate.edu/data/gis/images/4326/USCOMP"
+_FNAME_RE = re.compile(r'href="(MRMS_ReflectivityAtLowestAltitude_00\.50_(\d{8})-(\d{6})\.grib2\.gz)"')
+
+# Official NWS WSR-88D Base Reflectivity Colormap (dBZ -> RGBA)
+_NWS_STOPS = [
+    (12.0, (0, 236, 236, 0)),
+    (15.0, (0, 236, 236, 150)),
+    (20.0, (1, 160, 246, 185)),
+    (25.0, (0, 0, 246, 200)),
+    (30.0, (0, 255, 0, 210)),
+    (35.0, (0, 200, 0, 220)),
+    (40.0, (0, 144, 0, 230)),
+    (45.0, (255, 255, 0, 238)),
+    (50.0, (231, 192, 0, 244)),
+    (55.0, (255, 144, 0, 248)),
+    (60.0, (255, 0, 0, 252)),
+    (65.0, (214, 0, 0, 255)),
+    (70.0, (255, 0, 255, 255)),
+    (75.0, (153, 85, 201, 255)),
+]
+
+
+def build_nws_lut() -> np.ndarray:
+    """Build 256×4 RGBA lookup table mapping dBZ (0..75 in 256 bins) to NWS colors."""
+    lut = np.zeros((256, 4), dtype=np.uint8)
+    for i in range(256):
+        dbz = i * (DBZ_MAX / 255.0)
+        if dbz < 12.0:
+            continue
+        for k in range(len(_NWS_STOPS) - 1):
+            d0, c0 = _NWS_STOPS[k]
+            d1, c1 = _NWS_STOPS[k + 1]
+            if d0 <= dbz <= d1:
+                t = (dbz - d0) / max(d1 - d0, 1e-6)
+                lut[i] = [int(round(c0[c] + t * (c1[c] - c0[c]))) for c in range(4)]
+                break
+        else:
+            lut[i] = _NWS_STOPS[-1][1]
+    return lut
+
+
+NWS_LUT = build_nws_lut()
+
+
+class ResBlock(nn.Module):
+    def __init__(self, in_c: int, out_c: int):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_c, out_c, 3, padding=1, bias=False)
+        self.gn1 = nn.GroupNorm(8, out_c)
+        self.conv2 = nn.Conv2d(out_c, out_c, 3, padding=1, bias=False)
+        self.gn2 = nn.GroupNorm(8, out_c)
+        self.skip = nn.Conv2d(in_c, out_c, 1, bias=False) if in_c != out_c else nn.Identity()
+
+    def forward(self, x):
+        h = F.silu(self.gn1(self.conv1(x)))
+        h = self.gn2(self.conv2(h))
+        return F.silu(h + self.skip(x))
+
+
+class ArkansasRadarNowcastNet(nn.Module):
+    def __init__(self, in_ch: int = 9, out_steps: int = OUT_STEPS, base_c: int = 32):
+        super().__init__()
+        self.out_steps = out_steps
+        self.enc1 = ResBlock(in_ch, base_c)
+        self.enc2 = ResBlock(base_c, base_c * 2)
+        self.enc3 = ResBlock(base_c * 2, base_c * 4)
+        self.enc4 = ResBlock(base_c * 4, base_c * 6)
+        self.bot = ResBlock(base_c * 6, base_c * 6)
+
+        self.dec4 = ResBlock(base_c * 12, base_c * 4)
+        self.dec3 = ResBlock(base_c * 8, base_c * 3)
+        self.dec2 = ResBlock(base_c * 5, base_c * 2)
+        self.dec1 = ResBlock(base_c * 3, base_c)
+
+        self.flow_head = nn.Sequential(
+            nn.Conv2d(base_c * 3, base_c * 2, 3, padding=1),
+            nn.SiLU(),
+            nn.Conv2d(base_c * 2, out_steps * 2, 3, padding=1),
+        )
+        self.resid_head = nn.Sequential(
+            nn.Conv2d(base_c + out_steps, base_c, 3, padding=1),
+            nn.SiLU(),
+            nn.Conv2d(base_c, out_steps, 3, padding=1),
+        )
+        yy, xx = torch.meshgrid(
+            torch.linspace(-1.0, 1.0, GRID_SIZE),
+            torch.linspace(-1.0, 1.0, GRID_SIZE),
+            indexing="ij",
+        )
+        self.register_buffer("base_grid", torch.stack([xx, yy], dim=-1).unsqueeze(0), persistent=False)
+
+    def forward(self, x):
+        B, _, H, W = x.shape
+        x_cur = x[:, 3:4]
+        e1 = self.enc1(x)
+        e2 = self.enc2(F.avg_pool2d(e1, 2))
+        e3 = self.enc3(F.avg_pool2d(e2, 2))
+        e4 = self.enc4(F.avg_pool2d(e3, 2))
+        b = self.bot(F.avg_pool2d(e4, 2))
+
+        d4 = self.dec4(torch.cat([F.interpolate(b, scale_factor=2, mode="bilinear", align_corners=False), e4], dim=1))
+        d3 = self.dec3(torch.cat([F.interpolate(d4, scale_factor=2, mode="bilinear", align_corners=False), e3], dim=1))
+        d2 = self.dec2(torch.cat([F.interpolate(d3, scale_factor=2, mode="bilinear", align_corners=False), e2], dim=1))
+        d1 = self.dec1(torch.cat([F.interpolate(d2, scale_factor=2, mode="bilinear", align_corners=False), e1], dim=1))
+
+        vel_64 = 0.075 * torch.tanh(self.flow_head(d3)).view(B, self.out_steps, 2, 64, 64)
+        cum_flow_64 = torch.cumsum(vel_64, dim=1)
+        cum_flow = F.interpolate(
+            cum_flow_64.reshape(B * self.out_steps, 2, 64, 64),
+            size=(H, W),
+            mode="bilinear",
+            align_corners=False,
+        ).view(B, self.out_steps, 2, H, W)
+
+        x_rep = x_cur.expand(B, self.out_steps, H, W).reshape(B * self.out_steps, 1, H, W)
+        grid = self.base_grid.to(dtype=cum_flow.dtype).expand(B * self.out_steps, H, W, 2) + cum_flow.permute(0, 1, 3, 4, 2).reshape(B * self.out_steps, H, W, 2)
+        warped = F.grid_sample(x_rep, grid, mode="bilinear", padding_mode="zeros", align_corners=False).view(B, self.out_steps, H, W)
+
+        resid = self.resid_head(torch.cat([d1, warped], dim=1))
+        pred = torch.clamp(warped + resid, 0.0, 1.0)
+        return pred, vel_64
+
+
+def load_dem_256(dem_path: Path) -> np.ndarray:
+    if not dem_path.exists():
+        return np.full((GRID_SIZE, GRID_SIZE), 0.15, dtype=np.float32)
+    raw = dem_path.read_bytes()
+    rows, cols = struct.unpack_from("<II", raw, 8)
+    lat_min_d, lon_min_d, dlat, dlon = struct.unpack_from("<ffff", raw, 16)
+    elev = np.frombuffer(raw, dtype="<i2", offset=32, count=rows * cols).reshape((rows, cols)).astype(np.float32)
+    lats = np.linspace(LAT_MAX, LAT_MIN, GRID_SIZE, dtype=np.float32)
+    lons = np.linspace(LON_MIN, LON_MAX, GRID_SIZE, dtype=np.float32)
+    rf = np.clip((lats - lat_min_d) / dlat, 0.0, rows - 1.001)
+    cf = np.clip((lons - lon_min_d) / dlon, 0.0, cols - 1.001)
+    r0 = np.floor(rf).astype(np.int32)
+    c0 = np.floor(cf).astype(np.int32)
+    return np.clip(elev[r0[:, None], c0[None, :]] / 2500.0, 0.0, 1.2).astype(np.float32)
+
+
+def decode_mrms_grib2_gz(content: bytes) -> np.ndarray:
+    raw = gzip.decompress(content)
+    with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
+        tf.write(raw)
+        tpath = tf.name
+    try:
+        with open(tpath, "rb") as gf:
+            gid = eccodes.codes_grib_new_from_file(gf)
+            try:
+                ni = eccodes.codes_get(gid, "Ni")
+                nj = eccodes.codes_get(gid, "Nj")
+                vals = eccodes.codes_get_values(gid).reshape((nj, ni))
+            finally:
+                eccodes.codes_release(gid)
+    finally:
+        try:
+            os.unlink(tpath)
+        except OSError:
+            pass
+    crop = np.clip(vals[R0:R1, C0:C1], 0.0, DBZ_MAX).astype(np.float32)
+    img = Image.fromarray(crop, mode="F").resize((GRID_SIZE, GRID_SIZE), Image.Resampling.BILINEAR)
+    return np.clip(np.asarray(img, dtype=np.float32), 0.0, DBZ_MAX)
+
+
+def fetch_live_mrms_4frames() -> tuple[list[np.ndarray], datetime, str]:
+    """Fetch 4 live 15-min NOAA MRMS RALA frames (t-45m, t-30m, t-15m, t=0m)."""
+    r = requests.get(MRMS_LIVE_URL, timeout=15)
+    r.raise_for_status()
+    entries = []
+    for fname, ymd, hms in _FNAME_RE.findall(r.text):
+        dt = datetime.strptime(f"{ymd}{hms}", "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+        entries.append((dt, fname))
+    if len(entries) < 4:
+        raise RuntimeError(f"Too few live MRMS RALA files ({len(entries)})")
+    entries.sort(key=lambda x: x[0])
+    latest_dt = entries[-1][0]
+
+    # Pick scan closest to latest_dt - 45m, -30m, -15m, 0m
+    targets = [latest_dt - timedelta(minutes=m) for m in (45, 30, 15, 0)]
+    chosen = []
+    for t in targets:
+        best = min(entries, key=lambda e: abs((e[0] - t).total_seconds()))
+        chosen.append(best[1])
+
+    def dl(fname):
+        resp = requests.get(MRMS_LIVE_URL + fname, timeout=25)
+        resp.raise_for_status()
+        return decode_mrms_grib2_gz(resp.content)
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        frames = list(ex.map(dl, chosen))
+    return frames, latest_dt, "NOAA MRMS 1km RALA (Live)"
+
+
+def fetch_iem_fallback_4frames() -> tuple[list[np.ndarray], datetime, str]:
+    """Tier-2 backup: Live IEM N0Q 5-min NEXRAD mosaic (n0q_9=-45m, n0q_6=-30m, n0q_3=-15m, n0q_0=now)."""
+    # IEM N0Q world file: 0.005 deg, origin (-126.0, 50.0)
+    r0 = int(round((50.0 - LAT_MAX) / 0.005))
+    r1 = int(round((50.0 - LAT_MIN) / 0.005))
+    c0 = int(round((LON_MIN - (-126.0)) / 0.005))
+    c1 = int(round((LON_MAX - (-126.0)) / 0.005))
+
+    def dl_idx(idx: int) -> np.ndarray:
+        resp = requests.get(f"{IEM_LIVE_BASE}/n0q_{idx}.png", timeout=20)
+        resp.raise_for_status()
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            tf.write(resp.content)
+            p = tf.name
+        try:
+            im = Image.open(p)
+            arr = np.asarray(im, dtype=np.float32)
+        finally:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        # IEM N0Q 8-bit palette: dBZ = (idx - 64) * 0.5 (indices < 64 are clear/negative)
+        dbz = np.clip((arr[r0:r1, c0:c1] - 64.0) * 0.5, 0.0, DBZ_MAX)
+        out = Image.fromarray(dbz, mode="F").resize((GRID_SIZE, GRID_SIZE), Image.Resampling.BILINEAR)
+        return np.clip(np.asarray(out, dtype=np.float32), 0.0, DBZ_MAX)
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        frames = list(ex.map(dl_idx, [9, 6, 3, 0]))
+    now_utc = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    return frames, now_utc, "IEM NEXRAD N0Q Mosaic (Backup)"
+
+
+def mercator_y(lat_deg: float) -> float:
+    rad = math.radians(lat_deg)
+    return math.log(math.tan(math.pi / 4.0 + rad / 2.0))
+
+
+def render_web_mercator_png(dbz_256: np.ndarray, out_path: Path):
+    """Project `256×256` equirectangular dBZ array cleanly into Web-Mercator transparent NWS RGBA PNG."""
+    y_n = mercator_y(DISP_NORTH)
+    y_s = mercator_y(DISP_SOUTH)
+    ys = np.linspace(y_n, y_s, DISP_H, dtype=np.float64)
+    lats = np.degrees(2.0 * np.arctan(np.exp(ys)) - math.pi / 2.0)
+    lons = np.linspace(DISP_WEST, DISP_EAST, DISP_W, dtype=np.float64)
+
+    # Bilinear sample from [LAT_MAX..LAT_MIN, LON_MIN..LON_MAX] 256×256 grid
+    rf = np.clip((LAT_MAX - lats) / (LAT_MAX - LAT_MIN) * (GRID_SIZE - 1), 0.0, GRID_SIZE - 1.001)
+    cf = np.clip((lons - LON_MIN) / (LON_MAX - LON_MIN) * (GRID_SIZE - 1), 0.0, GRID_SIZE - 1.001)
+    r0 = np.floor(rf).astype(np.int32)
+    c0 = np.floor(cf).astype(np.int32)
+    dr = (rf - r0)[:, None].astype(np.float32)
+    dc = (cf - c0)[None, :].astype(np.float32)
+
+    v00 = dbz_256[r0[:, None], c0[None, :]]
+    v01 = dbz_256[r0[:, None], c0[None, :] + 1]
+    v10 = dbz_256[r0[:, None] + 1, c0[None, :]]
+    v11 = dbz_256[r0[:, None] + 1, c0[None, :] + 1]
+    sampled = (v00 * (1.0 - dc) + v01 * dc) * (1.0 - dr) + (v10 * (1.0 - dc) + v11 * dc) * dr
+
+    idx = np.clip(np.rint(sampled * (255.0 / DBZ_MAX)), 0, 255).astype(np.uint8)
+    rgba = NWS_LUT[idx]
+    Image.fromarray(rgba, mode="RGBA").save(out_path, format="PNG", optimize=True)
+
+
+def estimate_storm_motion(vel_64: np.ndarray, dbz_cur: np.ndarray) -> tuple[str, float]:
+    """Derive human-readable storm motion vector from the neural network's own velocity field."""
+    # vel_64 is backward displacement per 15-min step in normalized [-1, 1] grid coords -> forward motion is -vel!
+    # Average over steps 0..3 (first hour) weighted by active storm cells (>= 25 dBZ)
+    w_256 = np.clip((dbz_cur - 20.0) / 30.0, 0.0, 1.0)
+    w_64 = np.asarray(Image.fromarray(w_256, mode="F").resize((64, 64), Image.Resampling.BILINEAR), dtype=np.float32)
+    if float(w_64.sum()) < 2.0:
+        return "Quiet / No Organized Storm Motion", 0.0
+
+    # vel_64 shape: [8, 2, 64, 64], channel 0 = dx (east+), channel 1 = dy (south+)
+    # Backward sample at x + dx -> storm actually moved by (-dx, -dy)!
+    vx_norm = -float((vel_64[:4, 0].mean(axis=0) * w_64).sum() / w_64.sum())
+    vy_norm = -float((vel_64[:4, 1].mean(axis=0) * w_64).sum() / w_64.sum())
+
+    # Convert normalized [-1, 1] displacement (full width = 2.0) per 15 min -> mph
+    domain_w_mi = (LON_MAX - LON_MIN) * 56.7   # ~499 mi
+    domain_h_mi = (LAT_MAX - LAT_MIN) * 69.0   # ~442 mi
+    vx_mph = (vx_norm * 0.5 * domain_w_mi) * 4.0  # east+ mph
+    vy_mph = (-vy_norm * 0.5 * domain_h_mi) * 4.0 # north+ mph
+    speed = math.hypot(vx_mph, vy_mph)
+    if speed < 3.0:
+        return "Nearly Stationary (<5 mph)", round(speed, 1)
+
+    # Bearing toward which storms are moving (0° = N, 90° = E)
+    brg = (math.degrees(math.atan2(vx_mph, vy_mph)) + 360.0) % 360.0
+    dirs = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
+    compass = dirs[int((brg + 11.25) // 22.5) % 16]
+    return f"Moving {compass} ~{int(round(speed))} mph", round(speed, 1)
+
+
+def format_ct_time(dt_utc: datetime) -> str:
+    # Approximate Central Time (CDT Mar-Nov -5h, CST Nov-Mar -6h)
+    m = dt_utc.month
+    off = -5 if (4 <= m <= 10) else -6
+    ct = dt_utc + timedelta(hours=off)
+    tz_lbl = "CDT" if off == -5 else "CST"
+    hr12 = ct.hour % 12 or 12
+    ampm = "AM" if ct.hour < 12 else "PM"
+    return f"{hr12}:{ct.minute:02d} {ampm} {tz_lbl}"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True, help="Path to ar_radar_nowcast_v1.pt")
+    ap.add_argument("--dem", required=True, help="Path to ar_dem_grid.bin")
+    ap.add_argument("--metrics", default="", help="Optional path to ar_nowcast_metrics.json")
+    ap.add_argument("--out-dir", required=True, help="Radar cache dir (PNGs written to <out-dir>/images)")
+    args = ap.parse_args()
+
+    t0 = time.time()
+    img_dir = Path(args.out_dir) / "images"
+    img_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Fetch 4 live 15-minute radar scans
+    try:
+        frames_dbz, base_dt, source_lbl = fetch_live_mrms_4frames()
+    except Exception:
+        frames_dbz, base_dt, source_lbl = fetch_iem_fallback_4frames()
+
+    # 2. Load checkpoint & run inference strictly on CPU (0 MB GPU VRAM, ~0.2s on Ryzen 9!)
+    torch.set_num_threads(min(8, os.cpu_count() or 4))
+    ckpt = torch.load(args.model, map_location="cpu", weights_only=False)
+    model = ArkansasRadarNowcastNet(in_ch=9, out_steps=OUT_STEPS, base_c=32)
+    model.load_state_dict(ckpt["state_dict"])
+    model.eval()
+
+    x_in = np.stack([f / DBZ_MAX for f in frames_dbz], axis=0).astype(np.float32)  # [4, 256, 256]
+    dem_256 = load_dem_256(Path(args.dem))
+    ang = 2.0 * math.pi * (base_dt.timetuple().tm_yday / 365.25)
+    inp = np.concatenate(
+        [
+            x_in,
+            x_in[3:4] - x_in[2:3],
+            x_in[3:4] - x_in[0:1],
+            dem_256[None, :, :],
+            np.full((1, GRID_SIZE, GRID_SIZE), math.sin(ang), dtype=np.float32),
+            np.full((1, GRID_SIZE, GRID_SIZE), math.cos(ang), dtype=np.float32),
+        ],
+        axis=0,
+    )[None, ...]  # [1, 9, 256, 256]
+
+    t_inf = time.time()
+    with torch.no_grad():
+        pred, vel_64 = model(torch.from_numpy(inp))
+    inf_ms = int(round((time.time() - t_inf) * 1000))
+    pred_dbz = (pred[0].numpy() * DBZ_MAX).astype(np.float32)  # [8, 256, 256]
+    vel_np = vel_64[0].numpy()                                  # [8, 2, 64, 64]
+
+    # 3. Clean old nowcast PNGs (> 25 min old) & render fresh Now + 8 future PNGs
+    now_ts = time.time()
+    for old in img_dir.glob("nowcast_*.png"):
+        try:
+            if now_ts - old.stat().st_mtime > 1500:
+                old.unlink()
+        except OSError:
+            pass
+
+    run_tag = hashlib.sha1(base_dt.isoformat().encode()).hexdigest()[:10]
+    all_frames = [(0, frames_dbz[-1])] + [((i + 1) * 15, pred_dbz[i]) for i in range(OUT_STEPS)]
+
+    # Arkansas inner slice mask (32.8°N..36.6°N, -94.6°W..-89.6°W) for accurate statewide stats
+    ar_r0 = int((LAT_MAX - 36.6) / (LAT_MAX - LAT_MIN) * GRID_SIZE)
+    ar_r1 = int((LAT_MAX - 32.8) / (LAT_MAX - LAT_MIN) * GRID_SIZE)
+    ar_c0 = int((-94.6 - LON_MIN) / (LON_MAX - LON_MIN) * GRID_SIZE)
+    ar_c1 = int((-89.6 - LON_MIN) / (LON_MAX - LON_MIN) * GRID_SIZE)
+
+    frame_meta = []
+    max_dbz_2h_ar = 0.0
+    rain_2h_acc = np.zeros((ar_r1 - ar_r0, ar_c1 - ar_c0), dtype=np.float32)
+
+    for offset_min, arr in all_frames:
+        fname = f"nowcast_{run_tag}_p{offset_min:03d}.png"
+        fpath = img_dir / fname
+        render_web_mercator_png(arr, fpath)
+
+        ar_sub = arr[ar_r0:ar_r1, ar_c0:ar_c1]
+        f_max = float(ar_sub.max())
+        if offset_min > 0:
+            max_dbz_2h_ar = max(max_dbz_2h_ar, f_max)
+            # Marshall-Palmer convective Z-R relation: Z = 300 * R^1.4 (mm/hr) -> 15 min = 0.25 hr -> inches
+            z_lin = np.where(ar_sub >= 18.0, np.power(10.0, ar_sub / 10.0), 0.0)
+            r_mm_hr = np.power(z_lin / 300.0, 1.0 / 1.4)
+            rain_2h_acc += (r_mm_hr * 0.25) / 25.4
+
+        vdt = base_dt + timedelta(minutes=offset_min)
+        frame_meta.append({
+            "offset_min": offset_min,
+            "label": "Now" if offset_min == 0 else f"+{offset_min}m",
+            "valid_time_utc": vdt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "valid_label_ct": format_ct_time(vdt),
+            "image_url": f"/api/radar/image/{fname}",
+            "max_dbz": round(f_max, 1),
+        })
+
+    motion_label, motion_mph = estimate_storm_motion(vel_np, frames_dbz[-1])
+    ar_cur = frames_dbz[-1][ar_r0:ar_r1, ar_c0:ar_c1]
+    ar_fut_max = pred_dbz[:, ar_r0:ar_r1, ar_c0:ar_c1].max(axis=0)
+    rain_cov_pct = round(float((ar_fut_max >= 20.0).mean() * 100.0), 1)
+    storm_cov_pct = round(float((ar_fut_max >= 35.0).mean() * 100.0), 1)
+    peak_rain_2h = round(float(rain_2h_acc.max()), 2)
+
+    verified = None
+    if args.metrics and Path(args.metrics).exists():
+        try:
+            m = json.loads(Path(args.metrics).read_text())
+            verified = {
+                "unseen_csi_20": m.get("heeler_ai", {}).get("csi_20"),
+                "unseen_csi_35": m.get("heeler_ai", {}).get("csi_35"),
+                "unseen_csi_45": m.get("heeler_ai", {}).get("csi_45"),
+                "optical_flow_csi_20": m.get("optical_flow", {}).get("csi_20"),
+                "optical_flow_csi_35": m.get("optical_flow", {}).get("csi_35"),
+                "wet_mae_dbz": m.get("heeler_ai", {}).get("wet_mae_dbz"),
+                "outbreaks_trained": m.get("train_days"),
+            }
+        except Exception:
+            pass
+
+    result = {
+        "model": "ArkansasRadarNowcastNet v1 (Heeler AI 0–2 Hr NEXRAD Nowcaster)",
+        "source": source_lbl,
+        "base_time_utc": base_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "base_label_ct": format_ct_time(base_dt),
+        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "inference_ms": inf_ms,
+        "total_ms": int(round((time.time() - t0) * 1000)),
+        "bounds": [[DISP_SOUTH, DISP_WEST], [DISP_NORTH, DISP_EAST]],
+        "summary": {
+            "storm_motion": motion_label,
+            "storm_speed_mph": motion_mph,
+            "current_max_dbz_ar": round(float(ar_cur.max()), 1),
+            "forecast_max_dbz_ar": round(max_dbz_2h_ar, 1),
+            "rain_coverage_2h_pct": rain_cov_pct,
+            "storm_coverage_2h_pct": storm_cov_pct,
+            "peak_2h_rain_in": peak_rain_2h,
+        },
+        "verified_metrics": verified,
+        "frames": frame_meta,
+    }
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

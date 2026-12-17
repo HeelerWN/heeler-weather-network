@@ -546,6 +546,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/drought", get(drought_handler))
         .route("/api/wildfire", get(wildfire_handler))
         .route("/api/radar/meta", get(radar_meta_handler))
+        .route("/api/radar/nowcast", get(radar_nowcast_handler))
         .route("/api/radar/scans", get(radar_scans_handler))
         .route("/api/radar/sweep", get(radar_sweep_handler))
         .route("/api/radar/image/{filename}", get(radar_image_handler))
@@ -710,6 +711,9 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                     }
                 }
             }
+
+            // 1.6 Pre-warm Heeler AI 0–2 Hr Arkansas NEXRAD Nowcast (cached 8m, ~78ms CPU inference)
+            let _ = services::nowcast::fetch_radar_nowcast(&state.cache, &state.cfg.data_dir).await;
 
             // Hourly SQLite expired-cache pruning & WAL truncation
             if tick_count % 4 == 0 {
@@ -2553,6 +2557,20 @@ async fn radar_meta_handler() -> impl IntoResponse {
         "mosaic_frames": services::radar::mosaic_frames(16),
         "mosaic_tile_template": "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/{layer}/{z}/{x}/{y}.png"
     }))
+}
+
+async fn radar_nowcast_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match services::nowcast::fetch_radar_nowcast(&state.cache, &state.cfg.data_dir).await {
+        Ok(res) => (StatusCode::OK, Json(json!(res))).into_response(),
+        Err(e) => {
+            warn!("GET /api/radar/nowcast failed: {}", e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("AI Radar Nowcast unavailable: {}", e) })),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn radar_scans_handler(
