@@ -872,12 +872,12 @@ export function LongRangePage({
   useEffect(() => {
     if (!mapDivRef.current || mapRef.current) return;
     const map = L.map(mapDivRef.current, {
-      center: [35.3, -93.3],
-      zoom: compact ? 5.0 : 5.75,
+      center: [34.8, -92.35],
+      zoom: viewMode === 'phone' ? 6.25 : 6.75,
       zoomSnap: 0.25,
       zoomDelta: 0.5,
       minZoom: 4.5,
-      maxZoom: 8,
+      maxZoom: 9,
       maxBounds: [
         [24.5, -109.5],
         [47.5, -78.5],
@@ -928,6 +928,13 @@ export function LongRangePage({
       overlayLayerRef.current = null;
     };
   }, [Boolean(data)]);
+
+  // Keep Arkansas framed tightly when switching between Phone / Tablet / Desktop view modes
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    map.setView([34.8, -92.35], viewMode === 'phone' ? 6.25 : 6.75, { animate: false });
+  }, [viewMode]);
 
   // Update OpenStreetMap dark/light filter cleanly when theme changes
   useEffect(() => {
