@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   CalendarRange,
@@ -25,6 +25,7 @@ import { ARKANSAS_PLACES } from './data/arkansasPlaces';
 import { AlertBar } from './components/AlertBar';
 import { DesktopUpdateBanner, DesktopUpdateInfo } from './components/DesktopUpdateBanner';
 import { LocationSearch } from './components/LocationSearch';
+import { alertMatchesLocation, safeStorageGet, safeStorageSet } from './utils/sanitize';
 import {
   buildPublicShareUrl,
   desktopInvoke,
@@ -198,7 +199,7 @@ const INIT_HAS_URL_LOC = hasExplicitUrlLocation();
 export function App() {
   // 3-way color theme (Dark / Medium / Light) — defaults to Dark, persisted in localStorage
   const [theme, setTheme] = useState<ThemeMode>(() => {
-    const saved = localStorage.getItem('heeler_theme');
+    const saved = safeStorageGet('heeler_theme');
     if (saved === 'dark' || saved === 'medium' || saved === 'light') return saved;
     return 'dark';
   });
@@ -208,7 +209,7 @@ export function App() {
   // Website-only Desktop / Tablet / Phone layout switcher (completely hidden in native downloadable desktop app)
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
     if (isDesktopApp) return 'desktop';
-    const saved = localStorage.getItem('heeler_view_mode');
+    const saved = safeStorageGet('heeler_view_mode');
     if (saved === 'desktop' || saved === 'tablet' || saved === 'phone') return saved;
     if (typeof window !== 'undefined') {
       if (window.innerWidth < 640) return 'phone';
@@ -293,7 +294,8 @@ export function App() {
   const [manualRefreshing, setManualRefreshing] = useState<boolean>(false);
   const [justRefreshed, setJustRefreshed] = useState<boolean>(false);
   const [aqiData, setAqiData] = useState<AirQualityResponse | null>(null);
-  const [liveAlerts, setLiveAlerts] = useState<AlertItem[]>([]);
+  const [liveAlerts, setLiveAlerts] = useState<AlertItem[] | null>(null);
+  const refreshSeqRef = useRef<number>(0);
   const [tabVisible, setTabVisible] = useState<boolean>(
     typeof document !== 'undefined' ? !document.hidden : true
   );
@@ -411,12 +413,12 @@ export function App() {
     document.documentElement.classList.add('ui-editorial');
     document.documentElement.classList.toggle('dark', theme !== 'light');
     document.documentElement.classList.toggle('theme-medium', theme === 'medium');
-    localStorage.setItem('heeler_theme', theme);
+    safeStorageSet('heeler_theme', theme);
   }, [theme]);
 
   useEffect(() => {
     if (isDesktopApp) return;
-    localStorage.setItem('heeler_view_mode', viewMode);
+    safeStorageSet('heeler_view_mode', viewMode);
   }, [isDesktopApp, viewMode]);
 
   // Keep browser URL cleanly synced so any hometown forecast or tab can be bookmarked or shared
@@ -465,6 +467,7 @@ export function App() {
 
   const handleManualRefresh = async () => {
     if (manualRefreshing) return;
+    const seq = ++refreshSeqRef.current;
     setManualRefreshing(true);
     setJustRefreshed(false);
     try {
@@ -473,14 +476,19 @@ export function App() {
         navigator.serviceWorker.getRegistration().then((reg) => reg?.update()).catch(() => {});
       }
 
-      const tasks: Promise<unknown>[] = [
-        api
-          .alerts(true)
-          .then((res) => {
-            if (Array.isArray(res.alerts)) setLiveAlerts(res.alerts);
-          })
-          .catch(() => {}),
-      ];
+      const tasks: Promise<unknown>[] = [];
+      if (activeTab !== 'home') {
+        tasks.push(
+          api
+            .alerts(true)
+            .then((res) => {
+              if (seq === refreshSeqRef.current && Array.isArray(res.alerts)) {
+                setLiveAlerts(res.alerts);
+              }
+            })
+            .catch(() => {})
+        );
+      }
 
       const lat = homeData?.location.lat ?? customCoords?.lat;
       const lon = homeData?.location.lon ?? customCoords?.lon;
@@ -488,7 +496,9 @@ export function App() {
         tasks.push(
           api
             .aqi(lat, lon, true)
-            .then(setAqiData)
+            .then((res) => {
+              if (seq === refreshSeqRef.current) setAqiData(res);
+            })
             .catch(() => {})
         );
       }
@@ -500,6 +510,7 @@ export function App() {
         tasks.push(
           req
             .then((d) => {
+              if (seq !== refreshSeqRef.current) return;
               setHomeData(d);
               setLiveAlerts(d.alerts);
               lastHomeFetchRef.current = Date.now();
@@ -510,7 +521,9 @@ export function App() {
         tasks.push(
           api
             .precip(precipTimeframe, precipType, simulateFailover, true)
-            .then(setPrecipData)
+            .then((d) => {
+              if (seq === refreshSeqRef.current) setPrecipData(d);
+            })
             .catch(() => {})
         );
       } else if (activeTab === 'severe') {
@@ -1137,7 +1150,7 @@ export function App() {
                 setCustomCoords({ lat, lon, label, county });
                 writeSavedLocation({ kind: 'coords', lat, lon, label, county });
                 setHasSavedLocation(true);
-                if (activeTab !== 'home') setActiveTab('home');
+                if (activeTab !== 'home' && activeTab !== 'longrange') setActiveTab('home');
               }}
               onClearSavedLocation={() => {
                 writeSavedLocation(null);
@@ -1228,6 +1241,19 @@ export function App() {
       </header>
   );
 
+  // Recompute local_match against the user's active county/town/state so Beebe alerts from
+  // /api/alerts NEVER misattribute to Fayetteville/Little Rock, and empty [] clears expired alerts.
+  const effectiveAlerts = useMemo<AlertItem[]>(() => {
+    const raw = liveAlerts ?? homeData?.alerts ?? [];
+    const county = homeData?.location.county ?? customCoords?.county;
+    const town = homeData?.location.name ?? customCoords?.label;
+    const st = homeData?.location.state ?? 'AR';
+    return raw.map((a) => ({
+      ...a,
+      local_match: alertMatchesLocation(a.area_desc, county, town, st),
+    }));
+  }, [liveAlerts, homeData?.alerts, homeData?.location.county, homeData?.location.name, homeData?.location.state, customCoords?.county, customCoords?.label]);
+
   return (
     <div className="min-h-screen overflow-x-clip bg-[#f6f3ec] dark:bg-[#141517] text-[#1f1d1a] dark:text-[#edeae3] transition-colors flex flex-col">
       {/* Desktop: Warning Bar + Header stay sticky together. Phone/Tablet: ONLY Warning Bar stays sticky; Header stays at page top so it never blocks half the screen. */}
@@ -1235,7 +1261,7 @@ export function App() {
         <>
           <div className="sticky top-0 z-[1000] backdrop-blur-md">
             <AlertBar
-              alerts={liveAlerts.length > 0 ? liveAlerts : homeData?.alerts ?? []}
+              alerts={effectiveAlerts}
               locationLabel={locationLabel}
             />
           </div>
@@ -1244,7 +1270,7 @@ export function App() {
       ) : (
         <div className="sticky top-0 z-[1000] backdrop-blur-md">
           <AlertBar
-            alerts={liveAlerts.length > 0 ? liveAlerts : homeData?.alerts ?? []}
+            alerts={effectiveAlerts}
             locationLabel={locationLabel}
           />
           {headerElement}
@@ -1298,7 +1324,7 @@ export function App() {
               homeData && (
                 <HomePage
                   data={homeData}
-                  liveAlerts={liveAlerts.length > 0 ? liveAlerts : homeData.alerts}
+                  liveAlerts={effectiveAlerts}
                   aqi={aqiData}
                   dark={dark}
                   viewMode={effectiveViewMode}

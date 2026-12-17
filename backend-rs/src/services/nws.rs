@@ -258,7 +258,9 @@ pub async fn fetch_domain_alerts(
             .map(geometry_intersects_domain)
             .unwrap_or(false);
         let wfo_in_domain = domain_wfos.iter().any(|w| sender.contains(w));
-        let ar_mentioned = area_desc.contains("AR") || sender.contains("Little Rock");
+        let ar_mentioned = area_desc.contains(", AR")
+            || area_desc.ends_with(" AR")
+            || sender.contains("Little Rock");
 
         if !(geom_in_domain || wfo_in_domain || ar_mentioned) {
             continue;
@@ -281,8 +283,37 @@ pub async fn fetch_domain_alerts(
         }
         .to_string();
 
-        let area_lc = area_desc.to_lowercase();
-        let local_match = area_lc.contains(&county_lc) || area_lc.contains(&city_lc);
+        let state_lc = loc.state.to_ascii_lowercase();
+        let local_match = area_desc.split(';').any(|raw_part| {
+            let part = raw_part.trim();
+            if part.is_empty() {
+                return false;
+            }
+            if let Some((area_name, st)) = part.rsplit_once(',') {
+                let st_lc = st.trim().to_ascii_lowercase();
+                if !state_lc.is_empty() && st_lc != state_lc {
+                    return false;
+                }
+                let norm = area_name
+                    .trim()
+                    .to_ascii_lowercase()
+                    .trim_end_matches(" county")
+                    .trim_end_matches(" parish")
+                    .trim()
+                    .to_string();
+                (!county_lc.is_empty() && norm == county_lc)
+                    || (!city_lc.is_empty() && norm == city_lc)
+            } else {
+                let norm = part
+                    .to_ascii_lowercase()
+                    .trim_end_matches(" county")
+                    .trim_end_matches(" parish")
+                    .trim()
+                    .to_string();
+                (!county_lc.is_empty() && norm == county_lc)
+                    || (!city_lc.is_empty() && norm == city_lc)
+            }
+        });
 
         let geometry = feat
             .get("geometry")
@@ -1089,7 +1120,11 @@ pub fn parse_uscrn_subhourly_tail(
         }
         let utc_date = cols[1];
         let utc_time = cols[2];
-        if utc_date.len() != 8 || utc_time.len() != 4 {
+        if utc_date.len() != 8
+            || utc_time.len() != 4
+            || !utc_date.bytes().all(|b| b.is_ascii_digit())
+            || !utc_time.bytes().all(|b| b.is_ascii_digit())
+        {
             continue;
         }
         let iso = format!(
@@ -1169,12 +1204,13 @@ pub async fn fetch_uscrn_batesville_obs(
     let parsed = async {
         let resp = client
             .get(&url)
-            .header("Range", "bytes=-900")
+            .header("Range", "bytes=-4096")
             .timeout(std::time::Duration::from_secs(5))
             .send()
             .await
             .ok()?;
-        if !(resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT) {
+        // Require 206 Partial Content so a full 20 MB annual file is never buffered if Range is ignored
+        if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             return None;
         }
         let body = resp.text().await.ok()?;
@@ -1559,6 +1595,7 @@ pub fn synthesize_spatial_obs_with_topo(
 
     // Case 1: Within 4.0 miles of a fresh official FAA ASOS/AWOS station -> direct airport ground-truth anchor
     // (guarded against a broken single-airport thermistor outlier differing > 7.0°F from BOTH FAA peers & model).
+    let mut excluded_outlier_id: Option<&str> = None;
     if let Some((_, faa0)) = nearest_faa {
         if d_faa <= 4.0 {
             let mut single_airport_outlier = false;
@@ -1579,6 +1616,7 @@ pub fn synthesize_spatial_obs_with_topo(
                     if (diff_peer > 7.0 && diff_model > 7.0) || (diff_peer < -7.0 && diff_model < -7.0)
                     {
                         single_airport_outlier = true;
+                        excluded_outlier_id = Some(faa0.station_id.as_str());
                     }
                 }
             }
@@ -1623,7 +1661,7 @@ pub fn synthesize_spatial_obs_with_topo(
     let faa_peers: Vec<&(f64, DomainStationObs)> = faa_ranked
         .iter()
         .copied()
-        .filter(|(d, _)| *d <= max_faa_dist)
+        .filter(|(d, s)| *d <= max_faa_dist && Some(s.station_id.as_str()) != excluded_outlier_id)
         .take(3)
         .collect();
     let gov_peers: Vec<&(f64, DomainStationObs)> = ranked
@@ -1780,7 +1818,11 @@ pub fn synthesize_spatial_obs_with_topo(
             let mut kr_nbs = Vec::with_capacity(6);
             let mut faa_w_sum = 0.0;
             let mut faa_t_sum = 0.0;
-            for (dist, st) in faa_ranked.iter().take(6) {
+            for (dist, st) in faa_ranked
+                .iter()
+                .filter(|(_, s)| Some(s.station_id.as_str()) != excluded_outlier_id)
+                .take(6)
+            {
                 if let (Some(raw_t), Some(st_topo)) = (st.obs.temp_f, tctx.station_topos.get(&st.station_id)) {
                     let eff_t = crate::services::topo::adjust_station_temp_for_topo(
                         raw_t,
@@ -1807,7 +1849,9 @@ pub fn synthesize_spatial_obs_with_topo(
             }
             if kr_nbs.len() >= 3 && faa_w_sum > 0.0 {
                 let faa_idw_topo = faa_t_sum / faa_w_sum;
-                let now_ct = chrono::Utc::now() - chrono::Duration::hours(6);
+                let now_utc = chrono::Utc::now();
+                let ct_off = crate::services::solar::us_central_offset_hours_utc(now_utc) as i64;
+                let now_ct = now_utc + chrono::Duration::hours(ct_off);
                 let local_hr = chrono::Timelike::hour(&now_ct);
                 let doy = chrono::Datelike::ordinal(&now_ct);
                 if let Some(pred) = crate::services::microclimate::predict_microclimate(
@@ -2383,6 +2427,8 @@ pub async fn fetch_nws_grid_as_ensemble(
         }],
         peak_cape,
         peak_gust_mph,
+        peak_precip_in: if !storm_hours.is_empty() { 0.08 } else { 0.0 },
+        min_freezing_level_ft: 14_000.0,
         storm_arrival: storm_hours.first().cloned(),
         storm_end: storm_hours.last().cloned(),
         ensemble_member_count: 0,
@@ -2788,8 +2834,30 @@ pub async fn fetch_nws_heat_wbgt(
 
     let now = Utc::now();
     let cutoff = now + ChronoDuration::hours(24);
+    let interval_overlaps = |vt: &str, win_start: DateTime<Utc>, win_end: DateTime<Utc>| -> bool {
+        let mut parts = vt.split('/');
+        let Some(start_s) = parts.next() else { return false };
+        let Ok(start_dt) = DateTime::parse_from_rfc3339(start_s) else { return false };
+        let start_utc = start_dt.with_timezone(&Utc);
+        let dur_hours = parts
+            .next()
+            .and_then(|dur| {
+                let d = dur.trim();
+                if let Some(h) = d.strip_prefix("PT").and_then(|s| s.strip_suffix('H')) {
+                    h.parse::<i64>().ok()
+                } else if let Some(days) = d.strip_prefix('P').and_then(|s| s.strip_suffix('D')) {
+                    days.parse::<i64>().ok().map(|v| v * 24)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(1)
+            .clamp(1, 48);
+        let end_utc = start_utc + ChronoDuration::hours(dur_hours);
+        end_utc > win_start && start_utc < win_end
+    };
 
-    // Peak NWS HeatRisk (0..=4) over next 24h
+    // Peak NWS HeatRisk (0..=4) over next 24h (excludes expired past intervals!)
     let mut max_hr: Option<u8> = None;
     if let Some(vals) = props.pointer("/heatRisk/values").and_then(|v| v.as_array()) {
         for entry in vals {
@@ -2797,35 +2865,33 @@ pub async fn fetch_nws_heat_wbgt(
                 continue;
             };
             let vt = entry.get("validTime").and_then(|v| v.as_str()).unwrap_or("");
-            let start = vt.split('/').next().unwrap_or(vt);
-            let within = DateTime::parse_from_rfc3339(start)
-                .map(|dt| dt.with_timezone(&Utc) < cutoff)
-                .unwrap_or(true);
-            if within {
+            if interval_overlaps(vt, now, cutoff) {
                 let lv = val.min(4) as u8;
                 max_hr = Some(max_hr.map(|p| p.max(lv)).unwrap_or(lv));
             }
         }
     }
 
-    // Current / peak direct-sunlight WBGT (°C -> °F) over next 12h
+    // Current / peak direct-sunlight WBGT over next 12h (respecting uom & excluding past intervals)
     let wbgt_cutoff = now + ChronoDuration::hours(12);
+    let wbgt_is_degf = props
+        .pointer("/wetBulbGlobeTemperature/uom")
+        .and_then(|v| v.as_str())
+        .map(|u| u.contains("degF"))
+        .unwrap_or(false);
     let mut peak_wbgt_f: Option<f64> = None;
     if let Some(vals) = props
         .pointer("/wetBulbGlobeTemperature/values")
         .and_then(|v| v.as_array())
     {
         for entry in vals {
-            let Some(c) = entry.get("value").and_then(|v| v.as_f64()) else {
+            let Some(raw_v) = entry.get("value").and_then(|v| v.as_f64()).filter(|v| v.is_finite()) else {
                 continue;
             };
             let vt = entry.get("validTime").and_then(|v| v.as_str()).unwrap_or("");
-            let start = vt.split('/').next().unwrap_or(vt);
-            let within = DateTime::parse_from_rfc3339(start)
-                .map(|dt| dt.with_timezone(&Utc) < wbgt_cutoff)
-                .unwrap_or(true);
-            if within {
-                let f = ((c * 9.0 / 5.0 + 32.0) * 10.0).round() / 10.0;
+            if interval_overlaps(vt, now, wbgt_cutoff) {
+                let deg_f = if wbgt_is_degf { raw_v } else { raw_v * 9.0 / 5.0 + 32.0 };
+                let f = (deg_f * 10.0).round() / 10.0;
                 peak_wbgt_f = Some(peak_wbgt_f.map(|p| p.max(f)).unwrap_or(f));
             }
         }
@@ -2842,7 +2908,12 @@ pub fn degrees_to_cardinal(deg: f64) -> String {
         "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW",
         "NW", "NNW",
     ];
-    let idx = (((deg + 11.25) % 360.0) / 22.5) as usize % 16;
+    let norm = if deg.is_finite() {
+        (deg + 11.25).rem_euclid(360.0)
+    } else {
+        0.0
+    };
+    let idx = (norm / 22.5).floor() as usize % 16;
     DIRS[idx].to_string()
 }
 

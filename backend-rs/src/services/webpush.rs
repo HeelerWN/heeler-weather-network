@@ -59,19 +59,20 @@ impl VapidKeys {
         let path = dir.join("vapid_keys.json");
 
         if path.exists() {
-            if let Ok(raw) = fs::read_to_string(&path) {
-                if let Ok(disk) = serde_json::from_str::<VapidDiskFile>(&raw) {
-                    if let Ok(priv_bytes) = URL_SAFE_NO_PAD.decode(disk.private_key_b64.trim()) {
-                        if let Ok(secret) = SecretKey::from_slice(&priv_bytes) {
-                            let pub_b64 = encode_uncompressed_pubkey(&secret.public_key());
-                            return Ok(Self {
-                                secret,
-                                public_key_b64: pub_b64,
-                            });
-                        }
-                    }
-                }
-            }
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| anyhow!("Refusing to overwrite existing {:?}: {}", path, e))?;
+            let disk: VapidDiskFile = serde_json::from_str(&raw)
+                .map_err(|e| anyhow!("Invalid existing {:?}: {}", path, e))?;
+            let priv_bytes = URL_SAFE_NO_PAD
+                .decode(disk.private_key_b64.trim())
+                .map_err(|e| anyhow!("Corrupt private key in {:?}: {}", path, e))?;
+            let secret = SecretKey::from_slice(&priv_bytes)
+                .map_err(|e| anyhow!("Invalid P-256 key in {:?}: {}", path, e))?;
+            let pub_b64 = encode_uncompressed_pubkey(&secret.public_key());
+            return Ok(Self {
+                secret,
+                public_key_b64: pub_b64,
+            });
         }
 
         let secret = SecretKey::random(&mut OsRng);
@@ -82,11 +83,20 @@ impl VapidKeys {
             public_key_b64: public_key_b64.clone(),
         };
         let content = serde_json::to_string_pretty(&disk)?;
-        fs::write(&path, content)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            f.write_all(content.as_bytes())?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&path, content)?;
         }
 
         Ok(Self {
@@ -198,6 +208,11 @@ fn encrypt_webpush_deterministic(
         .expand(b"Content-Encoding: nonce\x00", &mut nonce_bytes)
         .map_err(|_| anyhow!("HKDF Nonce expansion failed"))?;
 
+    // RFC 8188 single-record limit (rs = 4096 minus 1-byte delimiter, 16-byte GCM tag, and 86-byte header)
+    if plaintext.len() > 3993 {
+        return Err(anyhow!("Web Push payload exceeds 3993-byte single-record limit"));
+    }
+
     // 4. Pad plaintext with final-record delimiter 0x02 (RFC 8188 §2) and encrypt with AES-128-GCM
     let mut padded = Vec::with_capacity(plaintext.len() + 1);
     padded.extend_from_slice(plaintext);
@@ -220,6 +235,45 @@ fn encrypt_webpush_deterministic(
     Ok(body)
 }
 
+/// Strict allowlist for official browser/OS Web Push endpoints to prevent SSRF/proxy abuse.
+pub fn validate_push_subscription(endpoint: &str, p256dh: &str, auth: &str) -> Result<()> {
+    if endpoint.len() > 2048 {
+        return Err(anyhow!("Push endpoint URL too long"));
+    }
+    let parsed = reqwest::Url::parse(endpoint).map_err(|_| anyhow!("Invalid push endpoint URL"))?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(anyhow!("Push endpoint must be clean https:// URL"));
+    }
+    if let Some(port) = parsed.port() {
+        if port != 443 {
+            return Err(anyhow!("Push endpoint must use default HTTPS port 443"));
+        }
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .ok_or_else(|| anyhow!("Missing push endpoint host"))?;
+    let allowed = host == "fcm.googleapis.com"
+        || host == "android.googleapis.com"
+        || host == "updates.push.services.mozilla.com"
+        || host.ends_with(".push.services.mozilla.com")
+        || host.ends_with(".push.apple.com")
+        || host.ends_with(".notify.windows.com");
+    if !allowed {
+        return Err(anyhow!("Unsupported Web Push provider host"));
+    }
+
+    let pub_bytes = decode_b64_flexible(p256dh)?;
+    if pub_bytes.len() != 65 || PublicKey::from_sec1_bytes(&pub_bytes).is_err() {
+        return Err(anyhow!("Invalid P-256 push public key"));
+    }
+    let auth_bytes = decode_b64_flexible(auth)?;
+    if auth_bytes.len() != 16 {
+        return Err(anyhow!("Invalid 16-byte push auth secret"));
+    }
+    Ok(())
+}
+
 /// Sends an encrypted, VAPID-signed Web Push notification to any browser/phone endpoint
 /// (Google Android FCM, Apple iOS/macOS Web Push, Mozilla Firefox Autopush).
 pub async fn send_webpush(
@@ -229,6 +283,9 @@ pub async fn send_webpush(
     payload_json: &serde_json::Value,
     urgency: &str,
 ) -> PushSendOutcome {
+    if validate_push_subscription(&sub.endpoint, &sub.p256dh, &sub.auth).is_err() {
+        return PushSendOutcome::Failed;
+    }
     let Ok(plaintext) = serde_json::to_vec(payload_json) else {
         return PushSendOutcome::Failed;
     };
@@ -258,11 +315,11 @@ pub async fn send_webpush(
             } else if status == StatusCode::GONE || status == StatusCode::NOT_FOUND {
                 PushSendOutcome::Gone
             } else {
-                tracing::warn!(
-                    "Web Push endpoint returned HTTP {} for {}",
-                    status,
-                    sub.endpoint
-                );
+                let host = reqwest::Url::parse(&sub.endpoint)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "push-host".to_string());
+                tracing::warn!("Web Push endpoint returned HTTP {} for host {}", status, host);
                 PushSendOutcome::Failed
             }
         }

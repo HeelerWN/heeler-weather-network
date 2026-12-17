@@ -336,13 +336,15 @@ impl CacheStore {
             .format("%Y-%m-%d")
             .to_string();
 
-        let provider_order: [(&str, &str); 8] = [
+        let provider_order: [(&str, &str); 10] = [
             ("heeler_ai", "Heeler Weather Network"),
             ("nws_official", "National Weather Service (NWS)"),
             ("ecmwf_aifs025_single", "ECMWF AIFS (Euro AI)"),
+            ("ncep_aigfs025", "NOAA AI-GFS"),
             ("ncep_nbm_conus", "NOAA NBM 2.5km"),
             ("ecmwf_ifs025", "ECMWF IFS (Euro)"),
             ("gfs_seamless", "NOAA GFS+HRRR"),
+            ("ukmo_seamless", "UK Met Office 10km"),
             ("icon_seamless", "DWD ICON"),
             ("gem_seamless", "CMC RDPS+GEM"),
         ];
@@ -808,9 +810,6 @@ impl CacheStore {
                 "INSERT OR IGNORE INTO push_sent_log (alert_id, endpoint, sent_ts) VALUES (?1, ?2, ?3)",
                 params![alert_id, endpoint, now],
             );
-            // Prune sent log older than 7 days
-            let cutoff = now - 604_800;
-            let _ = conn.execute("DELETE FROM push_sent_log WHERE sent_ts < ?1", params![cutoff]);
         }
     }
 

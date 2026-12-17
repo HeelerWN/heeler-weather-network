@@ -206,16 +206,43 @@ pub async fn fetch_radar_nowcast(cache: &CacheStore, data_dir: &str) -> Result<N
         .arg("--out-dir")
         .arg(&radar_cache_dir)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
-    let output = tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output())
-        .await
-        .map_err(|_| anyhow!("nowcast_worker.py timed out after 45s"))??;
+    let bounded_stale = || -> Option<NowcastResponse> {
+        let stale = cache.get_stale::<NowcastResponse>(NOWCAST_CACHE_KEY)?;
+        let ts = chrono::DateTime::parse_from_rfc3339(&stale.generated_utc)
+            .ok()?
+            .with_timezone(&chrono::Utc);
+        if (chrono::Utc::now() - ts).num_minutes() <= 60 {
+            Some(stale)
+        } else {
+            None
+        }
+    };
+
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            warn!("nowcast_worker.py spawn failed: {}", e);
+            if let Some(stale) = bounded_stale() {
+                return Ok(stale);
+            }
+            return Err(anyhow!("nowcast_worker.py spawn failed: {}", e));
+        }
+        Err(_) => {
+            warn!("nowcast_worker.py timed out after 45s (process killed)");
+            if let Some(stale) = bounded_stale() {
+                return Ok(stale);
+            }
+            return Err(anyhow!("nowcast_worker.py timed out after 45s"));
+        }
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         warn!("nowcast_worker.py failed: {}", stderr.trim());
-        if let Some(stale) = cache.get_stale::<NowcastResponse>(NOWCAST_CACHE_KEY) {
+        if let Some(stale) = bounded_stale() {
             return Ok(stale);
         }
         return Err(anyhow!("nowcast_worker.py exited with {}", output.status));

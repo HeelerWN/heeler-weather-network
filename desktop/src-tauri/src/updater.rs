@@ -220,7 +220,7 @@ pub async fn check_latest_release() -> Option<DesktopUpdateInfo> {
     let summary_bullets = summarize_release_notes(rel.body.as_deref().unwrap_or(""), &release_title);
     let download_url = rel
         .html_url
-        .filter(|u| u.starts_with("https://github.com/HeelerWN/"))
+        .filter(|u| is_safe_release_url(u))
         .unwrap_or_else(|| RELEASES_PAGE_URL.to_string());
 
     Some(DesktopUpdateInfo {
@@ -233,9 +233,18 @@ pub async fn check_latest_release() -> Option<DesktopUpdateInfo> {
     })
 }
 
+fn is_safe_release_url(url: &str) -> bool {
+    url.starts_with("https://github.com/HeelerWN/heeler-weather-network/releases")
+        && url.len() <= 256
+        && url.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b':' | b'/' | b'.' | b'-' | b'_' | b'~' | b'%' | b'#')
+        })
+}
+
 /// Safely opens the official Heeler Weather Network GitHub Releases URL in the user's OS browser.
 pub fn open_release_url(url: &str) {
-    let target = if url.starts_with("https://github.com/HeelerWN/heeler-weather-network/releases") {
+    let target = if is_safe_release_url(url) {
         url
     } else {
         RELEASES_PAGE_URL
@@ -243,8 +252,9 @@ pub fn open_release_url(url: &str) {
 
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", target])
+        // Avoid `cmd /C start` shell interpretation; invoke ShellExecute via rundll32 directly
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", target])
             .spawn();
     }
 

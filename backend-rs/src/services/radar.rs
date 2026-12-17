@@ -224,7 +224,7 @@ pub fn is_safe_png_filename(name: &str) -> bool {
 
 fn parse_scan_time_from_key(s3_key: &str) -> String {
     let fname = s3_key.rsplit('/').next().unwrap_or(s3_key);
-    if fname.len() >= 19 {
+    if fname.is_ascii() && fname.len() >= 19 {
         let ts = &fname[4..19]; // YYYYMMDD_HHMMSS
         if ts.as_bytes().get(8) == Some(&b'_')
             && ts[..8].bytes().all(|b| b.is_ascii_digit())

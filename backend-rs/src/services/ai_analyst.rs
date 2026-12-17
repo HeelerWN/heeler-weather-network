@@ -67,7 +67,7 @@ fn ordered_models_with_health(cfg: &AppConfig) -> Vec<String> {
 /// Returns `(local_time_label, daypart_description, daypart_slug)` for current Arkansas Central Time.
 pub fn arkansas_time_context() -> (String, &'static str, &'static str) {
     let now_utc = Utc::now();
-    let offset_hrs = solar::us_central_offset_hours(now_utc.date_naive());
+    let offset_hrs = solar::us_central_offset_hours_utc(now_utc);
     let tz_abbr = if offset_hrs == -5 { "CDT" } else { "CST" };
     let local = now_utc + ChronoDuration::hours(offset_hrs as i64);
     let hr = local.hour();
@@ -109,6 +109,9 @@ pub async fn check_ollama_health(client: &Client, cfg: &AppConfig) -> (bool, Vec
     else {
         return (false, vec![]);
     };
+    if !resp.status().is_success() {
+        return (false, vec![]);
+    }
     let Ok(val) = resp.json::<Value>().await else {
         return (false, vec![]);
     };

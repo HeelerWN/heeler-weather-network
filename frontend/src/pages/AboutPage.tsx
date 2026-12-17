@@ -86,7 +86,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
           microclimate model (trained on 487,433 3-year Arkansas station-hours + 1 km USGS 3DEP DEM topography and verified on
           8 completely unseen Arkansas stations) guarded by a strict 6-gate automated spatial/dewpoint/model quality-control engine (with graduated 4–15 mile 2.5km
           terrain blending, FAA-only wind protection, and 30-day Arkansas verification), pairs them directly with official NOAA NEXRAD Level II dual-pol radar (with live beam
-          height) and our custom PyTorch-trained Heeler AI 0–2 Hour Arkansas NEXRAD Storm Nowcaster (trained on 42 multi-season Arkansas tornado, supercell &amp; flash-flood outbreaks using 1 km NOAA MRMS + USGS DEM terrain — outperforming classical optical-flow advection by +20.6% Rain CSI and +92% Severe-Core CSI on unseen 2025–2026 outbreaks), SPC Day 1–3 outlooks &amp; Mesoscale Discussions, WPC Flash Flood outlooks, UCAR/NOAA GFS severe
+          height) and our custom PyTorch-trained Heeler AI 0–2 Hour Arkansas NEXRAD Storm Nowcaster (trained on 42 multi-season Arkansas tornado, supercell &amp; flash-flood outbreaks using 1 km NOAA MRMS + USGS DEM terrain — outperforming classical optical-flow advection by +20.6% Rain CSI and +91% Severe-Core CSI on unseen 2025–2026 outbreaks), SPC Day 1–3 outlooks &amp; Mesoscale Discussions, WPC Flash Flood outlooks, UCAR/NOAA GFS severe
           diagnostics, and EPA AirNow/Arkansas DEQ air-quality monitors, and synthesizes plain-English briefings using
           our custom Arkansas-trained FOSS meteorologist LLM (heeler-met:14b-v3 + 51-chunk 6-WFO Meteorology RAG + live 0–2 hr AI radar nowcast context) on self-hosted
           hardware running a Rust backend.
@@ -167,7 +167,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
                 0–2 Hour NEXRAD Storm Nowcaster
               </p>
               <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                2.77M-param semi-Lagrangian flow + residual UNet trained on 42 real 2023–2026 Arkansas tornado &amp; flash-flood outbreaks (1 km NOAA MRMS + DEM). Beats classical optical flow by +20.6% Rain CSI and +92% Severe-Core CSI on unseen outbreaks.
+                2.77M-param semi-Lagrangian flow + residual UNet trained on 42 real 2023–2026 Arkansas tornado &amp; flash-flood outbreaks (1 km NOAA MRMS + DEM). Beats classical optical flow by +20.6% Rain CSI and +91% Severe-Core CSI on unseen outbreaks.
               </p>
             </div>
           </div>
@@ -402,7 +402,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
             <p className="leading-relaxed">
               Every 6 hours, Heeler logs Day 1–3 high/low and precipitation probability forecasts for{' '}
               <span className="font-semibold">Heeler Weather Network</span>,{' '}
-              <span className="font-semibold">National Weather Service (NWS)</span>, and all 6 component models across
+              <span className="font-semibold">National Weather Service (NWS)</span>, and all 8 component models across
               10 Arkansas ASOS hubs (KLIT, KSRC, KXNA, KFSM, KJBR, KHOT, KPBF, KTXK, KELD, KHRO). As each target date
               finishes and official IEM <span className="font-mono">AR_ASOS</span> observations publish, head-to-head
               MAE, ±3°F hit rate, Brier scores, and rolling 30-day adaptive skill weights populate automatically here.

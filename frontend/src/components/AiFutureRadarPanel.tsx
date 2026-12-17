@@ -12,6 +12,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { api, resolveApiUrl } from '../api';
+import { escapeHtml } from '../utils/sanitize';
 import type { DomainGeoJson, LocationSpec, RadarNowcastResponse, ViewMode } from '../types';
 
 interface AiFutureRadarPanelProps {
@@ -57,6 +58,8 @@ export function AiFutureRadarPanel({
   const overlayRef = useRef<L.ImageOverlay | null>(null);
   const countiesRef = useRef<L.LayerGroup | null>(null);
   const pinRef = useRef<L.CircleMarker | null>(null);
+  const onSelectPointRef = useRef(onSelectPoint);
+  onSelectPointRef.current = onSelectPoint;
 
   const loadNowcast = async (bypassCache = false) => {
     setLoading(true);
@@ -97,20 +100,29 @@ export function AiFutureRadarPanel({
   // Initialize Leaflet map once
   useEffect(() => {
     if (!mapDivRef.current || mapRef.current) return;
-    const map = L.map(mapDivRef.current, {
+    const container = mapDivRef.current;
+    const map = L.map(container, {
       center: [34.82, -92.35],
       zoom: viewMode === 'phone' ? 6.2 : 7.0,
       minZoom: 5,
       maxZoom: 12,
       zoomSnap: 0.25,
     });
-    if (onSelectPoint) {
-      map.on('click', (e: L.LeafletMouseEvent) => {
-        onSelectPoint(e.latlng.lat, e.latlng.lng);
-      });
-    }
+    map.on('click', (e: L.LeafletMouseEvent) => {
+      const cb = onSelectPointRef.current;
+      if (!cb) return;
+      const { lat, lng } = e.latlng;
+      if (lat >= 32.29 && lat <= 37.21 && lng >= -95.52 && lng <= -88.79) {
+        cb(lat, lng);
+      }
+    });
+    const ro = new ResizeObserver(() => {
+      map.invalidateSize({ animate: false });
+    });
+    ro.observe(container);
     mapRef.current = map;
     return () => {
+      ro.disconnect();
       map.remove();
       mapRef.current = null;
       tileRef.current = null;
@@ -197,7 +209,7 @@ export function AiFutureRadarPanel({
       fillColor: '#06b6d4',
       fillOpacity: 0.95,
     })
-      .bindTooltip(selectedLocation.name, { direction: 'top', offset: [0, -6] })
+      .bindTooltip(escapeHtml(selectedLocation.name), { direction: 'top', offset: [0, -6] })
       .addTo(map);
   }, [selectedLocation]);
 

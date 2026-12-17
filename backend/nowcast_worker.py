@@ -205,10 +205,13 @@ def decode_mrms_grib2_gz(content: bytes) -> np.ndarray:
     try:
         with open(tpath, "rb") as gf:
             gid = eccodes.codes_grib_new_from_file(gf)
+            if gid is None:
+                raise RuntimeError("Empty or corrupt MRMS GRIB2 message")
             try:
-                ni = eccodes.codes_get(gid, "Ni")
-                nj = eccodes.codes_get(gid, "Nj")
-                vals = eccodes.codes_get_values(gid).reshape((nj, ni))
+                ni = int(eccodes.codes_get(gid, "Ni"))
+                nj = int(eccodes.codes_get(gid, "Nj"))
+                missing_val = float(eccodes.codes_get(gid, "missingValue"))
+                vals = np.asarray(eccodes.codes_get_values(gid), dtype=np.float32).reshape((nj, ni))
             finally:
                 eccodes.codes_release(gid)
     finally:
@@ -216,9 +219,15 @@ def decode_mrms_grib2_gz(content: bytes) -> np.ndarray:
             os.unlink(tpath)
         except OSError:
             pass
-    crop = np.clip(vals[R0:R1, C0:C1], 0.0, DBZ_MAX).astype(np.float32)
+    if nj < R1 or ni < C1:
+        raise RuntimeError(f"Unexpected MRMS grid shape ({nj}x{ni})")
+    sub = vals[R0:R1, C0:C1]
+    bad = (~np.isfinite(sub)) | (sub == missing_val) | (sub > 1e5) | (sub < -90.0)
+    sub = np.where(bad, 0.0, sub)
+    crop = np.clip(sub, 0.0, DBZ_MAX).astype(np.float32)
     img = Image.fromarray(crop, mode="F").resize((GRID_SIZE, GRID_SIZE), Image.Resampling.BILINEAR)
-    return np.clip(np.asarray(img, dtype=np.float32), 0.0, DBZ_MAX)
+    out = np.asarray(img, dtype=np.float32)
+    return np.clip(np.where(np.isfinite(out), out, 0.0), 0.0, DBZ_MAX)
 
 
 def fetch_live_mrms_4frames() -> tuple[list[np.ndarray], datetime, str]:
@@ -313,7 +322,16 @@ def render_web_mercator_png(dbz_256: np.ndarray, out_path: Path):
 
     idx = np.clip(np.rint(sampled * (255.0 / DBZ_MAX)), 0, 255).astype(np.uint8)
     rgba = NWS_LUT[idx]
-    Image.fromarray(rgba, mode="RGBA").save(out_path, format="PNG", optimize=True)
+    tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.tmp.png"
+    try:
+        Image.fromarray(rgba, mode="RGBA").save(tmp_path, format="PNG", optimize=True)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def estimate_storm_motion(vel_64: np.ndarray, dbz_cur: np.ndarray) -> tuple[str, float]:
@@ -347,11 +365,10 @@ def estimate_storm_motion(vel_64: np.ndarray, dbz_cur: np.ndarray) -> tuple[str,
 
 
 def format_ct_time(dt_utc: datetime) -> str:
-    # Approximate Central Time (CDT Mar-Nov -5h, CST Nov-Mar -6h)
-    m = dt_utc.month
-    off = -5 if (4 <= m <= 10) else -6
-    ct = dt_utc + timedelta(hours=off)
-    tz_lbl = "CDT" if off == -5 else "CST"
+    from zoneinfo import ZoneInfo
+
+    ct = dt_utc.astimezone(ZoneInfo("America/Chicago"))
+    tz_lbl = ct.tzname() or "CST"
     hr12 = ct.hour % 12 or 12
     ampm = "AM" if ct.hour < 12 else "PM"
     return f"{hr12}:{ct.minute:02d} {ampm} {tz_lbl}"
@@ -372,12 +389,13 @@ def main():
     # 1. Fetch 4 live 15-minute radar scans
     try:
         frames_dbz, base_dt, source_lbl = fetch_live_mrms_4frames()
-    except Exception:
+    except Exception as exc:
+        print(f"[nowcast_worker] MRMS live fetch failed ({exc}), falling back to IEM N0Q", file=sys.stderr)
         frames_dbz, base_dt, source_lbl = fetch_iem_fallback_4frames()
 
     # 2. Load checkpoint & run inference strictly on CPU (0 MB GPU VRAM, ~0.2s on Ryzen 9!)
     torch.set_num_threads(min(8, os.cpu_count() or 4))
-    ckpt = torch.load(args.model, map_location="cpu", weights_only=False)
+    ckpt = torch.load(args.model, map_location="cpu", weights_only=True)
     model = ArkansasRadarNowcastNet(in_ch=9, out_steps=OUT_STEPS, base_c=32)
     model.load_state_dict(ckpt["state_dict"])
     model.eval()

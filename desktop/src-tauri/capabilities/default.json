@@ -4,8 +4,6 @@
   "description": "Default capability for Heeler Weather Network desktop main window",
   "windows": ["main"],
   "permissions": [
-    "core:default",
-    "notification:default",
-    "autostart:default"
+    "core:default"
   ]
 }

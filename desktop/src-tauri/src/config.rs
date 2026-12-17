@@ -65,8 +65,13 @@ impl DesktopConfig {
             return;
         }
         let path = Self::config_path(config_dir);
+        let tmp_path = config_dir.join(format!(".desktop-config.{}.tmp", std::process::id()));
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
+            if fs::write(&tmp_path, json).is_ok() {
+                if fs::rename(&tmp_path, &path).is_err() {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+            }
         }
     }
 }

@@ -164,23 +164,28 @@ def load_or_build_grid_mapping(cache_npz: Path, sample_bytes: bytes) -> Dict[str
     """
     if cache_npz.exists():
         try:
-            d = np.load(cache_npz)
-            if (
-                int(d["img_w"]) == IMG_W
-                and int(d["img_h"]) == IMG_H
-                and abs(float(d["south"]) - SOUTH_LAT) < 1e-4
-                and abs(float(d["west"]) - WEST_LON) < 1e-4
-            ):
-                return {
-                    "sub_flat_idx": d["sub_flat_idx"],
-                    "sub_lats": d["sub_lats"],
-                    "sub_lons": d["sub_lons"],
-                    "img_sub_idx": d["img_sub_idx"],
-                }
+            with np.load(cache_npz) as d:
+                if (
+                    int(d["img_w"]) == IMG_W
+                    and int(d["img_h"]) == IMG_H
+                    and abs(float(d["south"]) - SOUTH_LAT) < 1e-4
+                    and abs(float(d["west"]) - WEST_LON) < 1e-4
+                    and ("north" not in d or abs(float(d["north"]) - NORTH_LAT) < 1e-4)
+                    and ("east" not in d or abs(float(d["east"]) - EAST_LON) < 1e-4)
+                ):
+                    return {
+                        "sub_flat_idx": d["sub_flat_idx"].copy(),
+                        "sub_lats": d["sub_lats"].copy(),
+                        "sub_lons": d["sub_lons"].copy(),
+                        "img_sub_idx": d["img_sub_idx"].copy(),
+                    }
         except Exception:
             pass
 
-    _, lats, lons = decode_grib_values(sample_bytes, need_coords=True)
+    raw_bytes = sample_bytes() if callable(sample_bytes) else sample_bytes
+    if not raw_bytes:
+        raise RuntimeError("Missing REFS sample GRIB2 record to build Arkansas 3 km grid index")
+    _, lats, lons = decode_grib_values(raw_bytes, need_coords=True)
     assert lats is not None and lons is not None
 
     mask = (
@@ -217,17 +222,28 @@ def load_or_build_grid_mapping(cache_npz: Path, sample_bytes: bytes) -> Dict[str
         img_sub_idx[r, :] = band[nearest_in_band]
 
     cache_npz.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        cache_npz,
-        sub_flat_idx=sub_flat_idx,
-        sub_lats=sub_lats,
-        sub_lons=sub_lons,
-        img_sub_idx=img_sub_idx,
-        img_w=np.int32(IMG_W),
-        img_h=np.int32(IMG_H),
-        south=np.float32(SOUTH_LAT),
-        west=np.float32(WEST_LON),
-    )
+    tmp_npz = cache_npz.parent / f".{cache_npz.stem}.{os.getpid()}.tmp.npz"
+    try:
+        np.savez_compressed(
+            tmp_npz,
+            sub_flat_idx=sub_flat_idx,
+            sub_lats=sub_lats,
+            sub_lons=sub_lons,
+            img_sub_idx=img_sub_idx,
+            img_w=np.int32(IMG_W),
+            img_h=np.int32(IMG_H),
+            south=np.float32(SOUTH_LAT),
+            west=np.float32(WEST_LON),
+            north=np.float32(NORTH_LAT),
+            east=np.float32(EAST_LON),
+        )
+        os.replace(tmp_npz, cache_npz)
+    except Exception:
+        try:
+            tmp_npz.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return {
         "sub_flat_idx": sub_flat_idx,
         "sub_lats": sub_lats,
@@ -293,9 +309,16 @@ def render_overlay_png(
     # Gentle 1-px Gaussian blur softens 3 km grid stair-stepping into clean meteorological contours
     img = img.filter(ImageFilter.GaussianBlur(radius=1.1))
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_suffix(".tmp.png")
-    img.save(tmp_path, format="PNG", optimize=True)
-    os.replace(tmp_path, out_path)
+    tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.tmp.png"
+    try:
+        img.save(tmp_path, format="PNG", optimize=True)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return True
 
 
@@ -352,14 +375,19 @@ def main() -> None:
             members = int(m.group(1))
             break
 
-    # Ensure Arkansas 3 km grid index cache exists (fetch one tiny ~10 KB record if cache missing)
+    # Ensure Arkansas 3 km grid index cache exists (fetch one tiny ~10 KB record lazily if cache missing/corrupt)
     cache_npz = data_dir / "radar_cache" / "refs_ar_grid_v1.npz"
-    sample_bytes = b""
-    if not cache_npz.exists():
-        e0 = idx_maps["prob_24"][0]
-        g0_url = f"{base_url}/refs.t{cyc}z.prob.f24.conus.grib2"
-        sample_bytes = http_get(g0_url, byte_range=(e0["offset"], e0["end"]), timeout=20)
-    grid_map = load_or_build_grid_mapping(cache_npz, sample_bytes)
+
+    def _fetch_sample_record() -> bytes:
+        for h_try in ["24", "18", "12", "06", "03"]:
+            entries = idx_maps.get(f"prob_{h_try}", [])
+            if entries:
+                e0 = entries[0]
+                g0_url = f"{base_url}/refs.t{cyc}z.prob.f{h_try}.conus.grib2"
+                return http_get(g0_url, byte_range=(e0["offset"], e0["end"]), timeout=20)
+        raise RuntimeError("No REFS prob .idx manifests available from NOMADS")
+
+    grid_map = load_or_build_grid_mapping(cache_npz, _fetch_sample_record)
     sub_flat_idx = grid_map["sub_flat_idx"]
     sub_lats = grid_map["sub_lats"]
     sub_lons = grid_map["sub_lons"]
@@ -425,6 +453,7 @@ def main() -> None:
 
     # Execute all byte-range downloads + decodes concurrently
     fetched: Dict[str, np.ndarray] = {}
+    failed_count = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         futs = {
             ex.submit(fetch_subgrid_record, gurl, entry, sub_flat_idx): key
@@ -434,8 +463,15 @@ def main() -> None:
             k = futs[fut]
             try:
                 fetched[k] = fut.result()
-            except Exception:
-                pass
+            except Exception as exc:
+                failed_count += 1
+                if failed_count <= 3:
+                    print(f"[refs_worker] subgrid fetch failed for {k}: {exc}", file=sys.stderr)
+
+    if not tasks or len(fetched) < max(1, int(0.5 * len(tasks))):
+        raise RuntimeError(
+            f"NOMADS REFS fetch degraded: only {len(fetched)}/{len(tasks)} records decoded ({failed_count} failed); preserving stale cache"
+        )
 
     def max_group(prefix: str) -> np.ndarray:
         arrs = [v for k, v in fetched.items() if k.startswith(prefix)]

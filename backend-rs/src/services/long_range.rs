@@ -949,11 +949,16 @@ async fn fetch_regional_synoptic_maps(
                 }
 
                 let markers = detect_synoptic_markers(&pts);
+                let ct_slot = if crate::services::solar::us_central_offset_hours(parsed_date) == -5 {
+                    "7 AM CDT"
+                } else {
+                    "6 AM CST"
+                };
                 maps.push(LongRangeMapSnapshot {
                     id: (*id).into(),
                     label: (*label).into(),
                     valid_date: target_date,
-                    valid_label: format!("Valid {} · 6 AM CST", parsed_date.format("%a, %b %-d, %Y")),
+                    valid_label: format!("Valid {} · {}", parsed_date.format("%a, %b %-d, %Y"), ct_slot),
                     rows: GRID_LATS.len(),
                     cols: GRID_LONS.len(),
                     min_lat: GRID_LATS[0],
@@ -1035,9 +1040,11 @@ async fn fetch_ucar_500mb_backup(
                         cols[5].trim().parse::<f64>(),
                         cols[6].trim().parse::<f64>(),
                     ) {
-                        // Prefer 12Z entry per day
-                        if cols[0].contains("T12:00") || !by_day.contains_key(&day_key) {
-                            by_day.insert(day_key, (z_m / 10.0, u_ms * 1.94384, v_ms * 1.94384));
+                        if z_m.is_finite() && u_ms.is_finite() && v_ms.is_finite() {
+                            // Prefer 12Z entry per day
+                            if cols[0].contains("T12:00") || !by_day.contains_key(&day_key) {
+                                by_day.insert(day_key, (z_m / 10.0, u_ms * 1.94384, v_ms * 1.94384));
+                            }
                         }
                     }
                 }
@@ -1407,7 +1414,8 @@ pub async fn build_long_range_outlook(
     };
 
     let max_frozen = days.iter().map(|d| d.frozen_member_pct).max().unwrap_or(0);
-    let is_warm_season = days.iter().any(|d| d.high_p50_f >= 72);
+    let has_cold_air = days.iter().any(|d| d.low_p10_f <= 34);
+    let is_warm_season = days.iter().any(|d| d.high_p50_f >= 72) && max_frozen < 10 && !has_cold_air;
     let (hazard_signal_label, hazard_signal_pct) = if !is_warm_season {
         if max_frozen >= 30 {
             ("Wintry Mix / Snow Watchable".to_string(), max_frozen)
@@ -1445,9 +1453,12 @@ pub async fn build_long_range_outlook(
     );
 
     // Cleanest travel / outdoor window (lowest precip 2-day span)
-    let mut best_travel_pair = (0usize, 1usize, 200u16);
+    let mut best_travel_pair = (0usize, 1usize, u16::MAX);
     for i in 0..days.len().saturating_sub(1) {
-        let score = days[i].precip_prob_pct as u16 + days[i + 1].precip_prob_pct as u16 + (days[i].frozen_member_pct as u16 * 2);
+        let score = days[i].precip_prob_pct as u16
+            + days[i + 1].precip_prob_pct as u16
+            + (days[i].frozen_member_pct as u16 * 2)
+            + (days[i + 1].frozen_member_pct as u16 * 2);
         if score < best_travel_pair.2 {
             best_travel_pair = (i, i + 1, score);
         }

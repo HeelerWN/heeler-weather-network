@@ -45,7 +45,8 @@ fn wind_uv(drct_deg: f64, sknt: f64) -> (f64, f64) {
 }
 
 fn vapor_pressure_hpa(td_c: f64) -> f64 {
-    6.112 * ((17.67 * td_c) / (td_c + 243.5)).exp()
+    let clamped = td_c.clamp(-100.0, 50.0);
+    6.112 * ((17.67 * clamped) / (clamped + 243.5)).exp()
 }
 
 fn mixing_ratio(pres_hpa: f64, td_c: f64) -> f64 {
@@ -64,24 +65,31 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
     let raw_levels = prof.get("profile")?.as_array()?;
     let mut levels: Vec<RaobLevel> = Vec::with_capacity(raw_levels.len());
     for lv in raw_levels {
-        let Some(pres) = lv.get("pres").and_then(|v| v.as_f64()) else {
+        let Some(pres) = lv.get("pres").and_then(|v| v.as_f64()).filter(|p| p.is_finite() && (50.0..=1100.0).contains(p)) else {
             continue;
         };
-        let Some(hght) = lv.get("hght").and_then(|v| v.as_f64()) else {
+        let Some(hght) = lv.get("hght").and_then(|v| v.as_f64()).filter(|h| h.is_finite()) else {
             continue;
         };
         levels.push(RaobLevel {
             pres,
             hght,
-            tmpc: lv.get("tmpc").and_then(|v| v.as_f64()),
-            dwpc: lv.get("dwpc").and_then(|v| v.as_f64()),
-            drct: lv.get("drct").and_then(|v| v.as_f64()),
-            sknt: lv.get("sknt").and_then(|v| v.as_f64()),
+            tmpc: lv.get("tmpc").and_then(|v| v.as_f64()).filter(|v| v.is_finite() && (-110.0..=60.0).contains(v)),
+            dwpc: lv.get("dwpc").and_then(|v| v.as_f64()).filter(|v| v.is_finite() && (-110.0..=50.0).contains(v)),
+            drct: lv.get("drct").and_then(|v| v.as_f64()).filter(|v| v.is_finite()),
+            sknt: lv.get("sknt").and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v >= 0.0),
         });
     }
     if levels.len() < 15 {
         return None;
     }
+    // Sort by descending pressure (surface -> aloft) so surface ref, freezing level & PWAT integral are exact
+    levels.sort_by(|a, b| {
+        b.pres
+            .partial_cmp(&a.pres)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.hght.partial_cmp(&b.hght).unwrap_or(std::cmp::Ordering::Equal))
+    });
 
     // Surface reference: first level with a valid temperature
     let sfc = levels.iter().find(|l| l.tmpc.is_some())?;
@@ -231,7 +239,8 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
         }
     }
     if let (Some(sf), Some(wn)) = (surface_temp_f, warm_nose_max_c) {
-        if sf <= 36.0 && wn >= 0.5 {
+        // Require a true elevated warm-nose inversion above a near/sub-freezing surface (not normal lapse cooling!)
+        if sf <= 35.0 && wn >= 0.5 && wn > sfc_tmpc + 0.5 {
             summary_parts.push(format!("WARM NOSE +{:.1}°C (freezing rain/sleet risk)", wn));
         }
     }

@@ -1,5 +1,4 @@
 // Heeler Weather Network — Lightweight PWA Service Worker (Web Push Severe Alerts; zero stale JS/HTML caching)
-const CACHE_NAME = 'heeler-shell-v3';
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -55,17 +54,33 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = (event.notification.data && event.notification.data.url) || '/';
+  const rawTarget = (event.notification.data && event.notification.data.url) || '/';
+  let resolvedHref = self.location.origin + '/';
+  try {
+    const parsed = new URL(rawTarget, self.location.origin);
+    if (parsed.origin === self.location.origin) {
+      resolvedHref = parsed.href;
+    }
+  } catch {
+    // keep default same-origin root
+  }
 
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clients) => {
       for (const client of clients) {
         if (client.url.startsWith(self.location.origin) && 'focus' in client) {
+          if ('navigate' in client && client.url !== resolvedHref) {
+            try {
+              await client.navigate(resolvedHref);
+            } catch {
+              // ignore navigation errors on unfocused windows
+            }
+          }
           return client.focus();
         }
       }
       if (self.clients.openWindow) {
-        return self.clients.openWindow(targetUrl);
+        return self.clients.openWindow(resolvedHref);
       }
       return undefined;
     })

@@ -624,11 +624,12 @@ def main():
 
     all_docs = CURATED_PLAYBOOKS + afd_docs
 
-    if RAG_DB.exists():
-        RAG_DB.unlink()
+    tmp_db = RAG_DB.with_suffix(".db.tmp")
+    if tmp_db.exists():
+        tmp_db.unlink()
 
-    conn = sqlite3.connect(RAG_DB)
-    conn.execute("PRAGMA journal_mode=WAL;")
+    conn = sqlite3.connect(tmp_db)
+    conn.execute("PRAGMA journal_mode=DELETE;")
     conn.execute(
         """
         CREATE TABLE rag_chunks (
@@ -666,6 +667,7 @@ def main():
         )
     conn.commit()
     conn.close()
+    os.replace(tmp_db, RAG_DB)
     print(
         f"Built SQLite RAG vector store {RAG_DB} with {len(all_docs)} embedded chunks "
         f"({RAG_DB.stat().st_size / 1024:.1f} KB) in {time.time() - t0:.2f}s!"

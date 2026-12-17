@@ -212,24 +212,37 @@ def list_recent_scans(site: str, count: int, cache_dir: Path) -> list[dict]:
 
     unique_sorted = sorted(set(collected))[-16:]
     scans = [{"scan_key": k, "scan_time": parse_scan_time_from_key(k)} for k in unique_sorted]
-    try:
-        cache_file.write_text(json.dumps({"fetched_at": time.time(), "scans": scans}))
-    except Exception:
-        pass
+    _atomic_write_text(cache_file, json.dumps({"fetched_at": time.time(), "scans": scans}))
     return scans[-count:]
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    try:
+        tmp.write_text(text)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def prune_cache(vol_dir: Path, img_dir: Path, site: str) -> None:
-    """Keep disk usage lean: max 12 recent volumes per site (<90m) and PNGs <2h old."""
+    """Keep disk usage lean: max 12 recent volumes per site (<90m) and radar sweep PNGs <2h old."""
     now = time.time()
     try:
-        site_vols = sorted(
-            [p for p in vol_dir.glob(f"{site}_*") if p.is_file() and not p.name.endswith(".json")],
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        for idx, p in enumerate(site_vols):
-            if idx >= 12 or (now - p.stat().st_mtime) > 5400:
+        site_vols = []
+        for p in vol_dir.glob(f"{site}_*"):
+            if not p.is_file() or p.name.endswith(".json"):
+                continue
+            try:
+                site_vols.append((p.stat().st_mtime, p))
+            except FileNotFoundError:
+                continue
+        site_vols.sort(key=lambda t: t[0], reverse=True)
+        for idx, (mtime, p) in enumerate(site_vols):
+            if idx >= 12 or (now - mtime) > 5400:
                 p.unlink(missing_ok=True)
     except Exception:
         pass
@@ -237,8 +250,14 @@ def prune_cache(vol_dir: Path, img_dir: Path, site: str) -> None:
     try:
         img_cutoff = now - 7200
         for p in img_dir.iterdir():
-            if p.is_file() and p.stat().st_mtime < img_cutoff:
-                p.unlink(missing_ok=True)
+            # Never prune 3 km REFS or Phase 3 AI Nowcast overlays (they manage their own TTLs!)
+            if p.name.startswith(("refs_", "nowcast_", ".")):
+                continue
+            try:
+                if p.is_file() and p.stat().st_mtime < img_cutoff:
+                    p.unlink(missing_ok=True)
+            except FileNotFoundError:
+                continue
     except Exception:
         pass
 
@@ -523,11 +542,15 @@ def main():
     out_png = img_dir / filename
 
     bounds_file = img_dir / f"{filename}.bounds.json"
+    bounds = None
     if out_png.exists() and bounds_file.exists():
-        bounds = json.loads(bounds_file.read_text())
-    else:
+        try:
+            bounds = json.loads(bounds_file.read_text())
+        except Exception:
+            bounds = None
+    if bounds is None:
         bounds = render_sweep_png(np, Image, radar, product, chosen, out_png)
-        bounds_file.write_text(json.dumps(bounds))
+        _atomic_write_text(bounds_file, json.dumps(bounds))
 
     result = {
         "site": site,
@@ -547,10 +570,7 @@ def main():
         "image_url": f"/api/radar/image/{filename}",
         "bounds": bounds,
     }
-    try:
-        req_meta_file.write_text(json.dumps(result))
-    except Exception:
-        pass
+    _atomic_write_text(req_meta_file, json.dumps(result))
 
     prune_cache(vol_dir, img_dir, site)
     print(json.dumps(result))

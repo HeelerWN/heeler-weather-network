@@ -9,7 +9,7 @@ use tauri_plugin_notification::NotificationExt;
 use tokio::sync::Notify;
 
 const NWS_AR_ALERTS_URL: &str = "https://api.weather.gov/alerts/active?area=AR";
-const USER_AGENT: &str = "HeelerWeatherNetwork-Desktop/1.0 (https://heelerwn.com)";
+const USER_AGENT: &str = concat!("HeelerWeatherNetwork-Desktop/", env!("CARGO_PKG_VERSION"), " (https://heelerwn.com)");
 const POLL_INTERVAL_SECS: u64 = 90;
 const MAX_SEEN_IDS: usize = 400;
 
@@ -20,6 +20,7 @@ pub struct WarningAlert {
     pub severity: String,
     pub headline: String,
     pub area_desc: String,
+    pub sender_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +53,7 @@ pub fn spawn_background_monitor(app: AppHandle, runtime: Arc<MonitorRuntime>) {
         // Short startup delay so the tray icon and main window finish initializing first
         tokio::time::sleep(Duration::from_secs(4)).await;
 
+        let mut manual_trigger = false;
         loop {
             let cfg = runtime
                 .config
@@ -59,21 +61,13 @@ pub fn spawn_background_monitor(app: AppHandle, runtime: Arc<MonitorRuntime>) {
                 .map(|g| g.clone())
                 .unwrap_or_default();
 
-            let summary = run_alert_check(&app, &http, &cfg, &mut seen_set, &mut seen_order, false).await;
+            let summary = run_alert_check(&app, &http, &cfg, &mut seen_set, &mut seen_order, manual_trigger).await;
             update_tray_status(&app, &runtime.status_menu_item, &cfg, &summary);
 
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(POLL_INTERVAL_SECS)) => {}
-                _ = runtime.wake_now.notified() => {
-                    let fresh_cfg = runtime
-                        .config
-                        .read()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
-                    let manual_summary = run_alert_check(&app, &http, &fresh_cfg, &mut seen_set, &mut seen_order, true).await;
-                    update_tray_status(&app, &runtime.status_menu_item, &fresh_cfg, &manual_summary);
-                }
-            }
+            manual_trigger = tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(POLL_INTERVAL_SECS)) => false,
+                _ = runtime.wake_now.notified() => true,
+            };
         }
     });
 }
@@ -88,19 +82,21 @@ async fn run_alert_check(
 ) -> CheckSummary {
     let (alerts, source_label) = fetch_alerts_with_failover(http, &cfg.server_url).await;
 
+    let active_ids: HashSet<&str> = alerts.iter().map(|a| a.id.as_str()).collect();
     let mut high_priority_active = 0usize;
     let mut new_notifications_sent = 0usize;
 
     for alert in &alerts {
+        let in_ar = alert_affects_arkansas(alert);
         let matches_county = matches_monitored_area(alert, &cfg.monitored_county, &cfg.monitored_name);
         let is_severe = is_life_safety_severe(&alert.event, &alert.severity);
 
-        if is_severe {
+        if is_severe && in_ar {
             high_priority_active += 1;
         }
 
         let should_notify = match cfg.alert_scope {
-            AlertScope::StatewideSevere => is_severe || matches_county,
+            AlertScope::StatewideSevere => (is_severe && in_ar) || matches_county,
             AlertScope::CountyOnly => matches_county && (is_severe || is_county_watch_or_warning(&alert.event)),
         };
 
@@ -112,13 +108,19 @@ async fn run_alert_check(
             continue;
         }
 
-        // Remember ID so we never spam duplicate desktop notifications
+        // Remember ID so we never spam duplicate desktop notifications; protect still-active alerts from eviction
         seen_set.insert(alert.id.clone());
         seen_order.push_back(alert.id.clone());
-        while seen_order.len() > MAX_SEEN_IDS {
+        let mut scanned = 0usize;
+        while seen_order.len() > MAX_SEEN_IDS && scanned < seen_order.len() {
             if let Some(oldest) = seen_order.pop_front() {
-                seen_set.remove(&oldest);
+                if active_ids.contains(oldest.as_str()) {
+                    seen_order.push_back(oldest);
+                } else {
+                    seen_set.remove(&oldest);
+                }
             }
+            scanned += 1;
         }
 
         let title = if matches_county {
@@ -229,6 +231,13 @@ async fn fetch_alerts_with_failover(http: &Client, server_url: &str) -> (Vec<War
     (Vec::new(), "Offline".to_string())
 }
 
+fn normalize_alert_id(raw: Option<&str>, event: &str, area_desc: &str, headline: &str) -> String {
+    raw.map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_prefix("https://api.weather.gov/alerts/").unwrap_or(s).to_string())
+        .unwrap_or_else(|| format!("{}|{}|{}", event, area_desc, headline))
+}
+
 pub fn parse_heeler_alerts(val: &Value) -> Vec<WarningAlert> {
     let Some(arr) = val.get("alerts").and_then(|v| v.as_array()) else {
         return Vec::new();
@@ -254,17 +263,25 @@ pub fn parse_heeler_alerts(val: &Value) -> Vec<WarningAlert> {
                 .unwrap_or("Unknown")
                 .trim()
                 .to_string();
-            let id = item
-                .get("id")
+            let sender_name = item
+                .get("sender_name")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("{}|{}|{}", event, area_desc, headline));
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let id = normalize_alert_id(
+                item.get("id").and_then(|v| v.as_str()),
+                &event,
+                &area_desc,
+                &headline,
+            );
             Some(WarningAlert {
                 id,
                 event,
                 severity,
                 headline,
                 area_desc,
+                sender_name,
             })
         })
         .collect()
@@ -297,18 +314,28 @@ pub fn parse_nws_geojson_alerts(val: &Value) -> Vec<WarningAlert> {
                 .unwrap_or("Unknown")
                 .trim()
                 .to_string();
-            let id = feat
-                .get("id")
+            let sender_name = props
+                .get("senderName")
                 .and_then(|v| v.as_str())
-                .or_else(|| props.get("id").and_then(|v| v.as_str()))
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("{}|{}|{}", event, area_desc, headline));
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let id = normalize_alert_id(
+                props
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| feat.get("id").and_then(|v| v.as_str())),
+                &event,
+                &area_desc,
+                &headline,
+            );
             Some(WarningAlert {
                 id,
                 event,
                 severity,
                 headline,
                 area_desc,
+                sender_name,
             })
         })
         .collect()
@@ -335,15 +362,64 @@ pub fn is_county_watch_or_warning(event: &str) -> bool {
     ev.contains("warning") || ev.contains("watch") || ev.contains("advisory")
 }
 
-pub fn matches_monitored_area(alert: &WarningAlert, county: &str, town_name: &str) -> bool {
-    let area = alert.area_desc.to_ascii_lowercase();
-    let c = county.trim().to_ascii_lowercase();
-    let t = town_name.trim().to_ascii_lowercase();
-    if !c.is_empty() && area.contains(&c) {
+pub fn alert_affects_arkansas(alert: &WarningAlert) -> bool {
+    let sender = alert.sender_name.to_ascii_lowercase();
+    if sender.contains("little rock ar") {
         return true;
     }
-    if !t.is_empty() && area.contains(&t) {
-        return true;
+    let parts: Vec<&str> = alert.area_desc.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return false;
+    }
+    let has_any_state_suffix = parts.iter().any(|p| p.contains(", "));
+    if has_any_state_suffix {
+        return parts.iter().any(|p| {
+            p.ends_with(", AR") || p.to_ascii_lowercase().ends_with(", arkansas")
+        });
+    }
+    // NWS Direct ?area=AR omits state suffixes; treat unqualified tokens as AR unless non-AR WFO explicitly says otherwise
+    true
+}
+
+pub fn matches_monitored_area(alert: &WarningAlert, county: &str, town_name: &str) -> bool {
+    let c = county.trim().to_ascii_lowercase();
+    let t = town_name.trim().to_ascii_lowercase();
+    for raw_part in alert.area_desc.split(';') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        // Reject explicit out-of-state counties (e.g. "White, TN", "Pulaski, MO", "Union, LA")
+        if let Some((area_name, st)) = part.rsplit_once(',') {
+            let st_up = st.trim().to_ascii_uppercase();
+            if st_up != "AR" && st_up != "ARKANSAS" {
+                continue;
+            }
+            let norm = area_name
+                .trim()
+                .to_ascii_lowercase()
+                .trim_end_matches(" county")
+                .trim()
+                .to_string();
+            if !c.is_empty() && norm == c {
+                return true;
+            }
+            if !t.is_empty() && norm == t {
+                return true;
+            }
+        } else {
+            let norm = part
+                .to_ascii_lowercase()
+                .trim_end_matches(" county")
+                .trim()
+                .to_string();
+            if !c.is_empty() && norm == c {
+                return true;
+            }
+            if !t.is_empty() && norm == t {
+                return true;
+            }
+        }
     }
     false
 }
@@ -402,5 +478,18 @@ mod tests {
         assert!(is_life_safety_severe(&nws_list[0].event, &nws_list[0].severity));
         assert!(!matches_monitored_area(&nws_list[0], "White", "Beebe"));
         assert!(matches_monitored_area(&nws_list[0], "Pulaski", "Little Rock"));
+        assert_eq!(nws_list[0].id, "123");
+
+        // Cross-state county name collisions must NEVER trigger Arkansas alerts
+        let tn_white = WarningAlert {
+            id: "urn:oid:tn-1".to_string(),
+            event: "Tornado Warning".to_string(),
+            severity: "Extreme".to_string(),
+            headline: "Tornado Warning for White County, TN".to_string(),
+            area_desc: "White, TN; Putnam, TN".to_string(),
+            sender_name: "NWS Nashville TN".to_string(),
+        };
+        assert!(!alert_affects_arkansas(&tn_white));
+        assert!(!matches_monitored_area(&tn_white, "White", "Beebe"));
     }
 }

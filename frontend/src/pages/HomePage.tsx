@@ -279,13 +279,18 @@ export function HomePage({
     );
     const hasTornRisk = severe_summary.tornado_prob_pct >= 5 || hasTornAlert;
     if (!hasTornRisk) return false;
-    const hrCentral = Number(
-      new Intl.DateTimeFormat('en-US', {
-        timeZone: 'America/Chicago',
-        hour: 'numeric',
-        hour12: false,
-      }).format(nowDate)
-    );
+    let hrCentral = nowDate.getHours();
+    try {
+      hrCentral = Number(
+        new Intl.DateTimeFormat('en-US', {
+          timeZone: 'America/Chicago',
+          hour: 'numeric',
+          hour12: false,
+        }).format(nowDate)
+      );
+    } catch {
+      // Fallback to local clock if IANA timezone database is unavailable
+    }
     const isDarkNow = hrCentral >= 18 || hrCentral <= 6;
     const winTxt = `${severe_summary.arrival_window ?? ''} ${severe_summary.end_window ?? ''}`.toUpperCase();
     const nightWin = /\b(7|8|9|10|11)\s*PM\b|\b(12|1|2|3|4|5|6)\s*AM\b/.test(winTxt);
@@ -553,7 +558,7 @@ export function HomePage({
                     <>
                       UV {today.uv_index_max.toFixed(1)}{' '}
                       <span className={`text-xs font-semibold ${uvIndexCategory(today.uv_index_max).cls}`}>
-                        · {uvIndexCategory(today.uv_index_max).label.split(' ')[0]}
+                        · {uvIndexCategory(today.uv_index_max).label.split(' (')[0]}
                       </span>
                     </>
                   ) : (

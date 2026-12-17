@@ -112,9 +112,8 @@ fn notability_score(year: Option<u16>, text: &str) -> i32 {
 
 fn parse_year_prefix(line: &str) -> (Option<u16>, String) {
     let trimmed = line.trim();
-    if trimmed.len() >= 6 {
-        let first4 = &trimmed[..4];
-        if first4.chars().all(|c| c.is_ascii_digit()) {
+    if let Some(first4) = trimmed.get(..4) {
+        if first4.len() == 4 && first4.bytes().all(|b| b.is_ascii_digit()) {
             if let Ok(y) = first4.parse::<u16>() {
                 if (1700..=2100).contains(&y) {
                     let rest = trimmed[4..]
@@ -178,11 +177,22 @@ fn parse_lzk_day_entries(js: &str, mmdd: &str) -> Vec<OnThisDayItem> {
     items
 }
 
+fn safe_prefix_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn truncate_sentence(text: &str, max_chars: usize) -> String {
     if text.len() <= max_chars {
         return text.to_string();
     }
-    let slice = &text[..max_chars];
+    let slice = safe_prefix_bytes(text, max_chars);
     if let Some(pos) = slice.rfind(". ") {
         if pos >= max_chars / 2 {
             return format!("{}.", &slice[..pos]);
@@ -227,7 +237,7 @@ async fn fetch_national_fallback(
     // Extract U.S.A and Global Events section (fallback when Arkansas had nothing notable)
     let marker = "U.S.A and Global Events";
     let idx = html.find(marker)?;
-    let section = &html[idx..html.len().min(idx + 5000)];
+    let section = safe_prefix_bytes(&html[idx..], 5000);
     let end_idx = section
         .find("Click")
         .or_else(|| section.find("-->"))

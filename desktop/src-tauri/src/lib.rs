@@ -58,16 +58,28 @@ fn sync_monitor_location(
         if !clean_county.is_empty() {
             cfg.monitored_county = clean_county.to_string();
         }
-        cfg.monitored_lat = lat;
-        cfg.monitored_lon = lon;
+        if lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+            cfg.monitored_lat = lat;
+            cfg.monitored_lon = lon;
+        }
         cfg.save(&state.config_dir);
     }
+}
+
+fn is_allowed_server_url(url: &str) -> bool {
+    matches!(
+        url,
+        "https://heelerwn.com"
+            | "https://www.heelerwn.com"
+            | "http://127.0.0.1:8000"
+            | "http://localhost:8000"
+    )
 }
 
 #[tauri::command]
 fn set_server_url(app: AppHandle, state: State<'_, SharedDesktopState>, url: String) {
     let cleaned = url.trim().trim_end_matches('/').to_string();
-    if !(cleaned.starts_with("https://") || cleaned.starts_with("http://")) {
+    if !is_allowed_server_url(&cleaned) {
         return;
     }
     if let Ok(mut cfg) = state.config.write() {

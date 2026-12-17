@@ -773,7 +773,7 @@ function RadarPaneView({
               fillOpacity: 0.95,
             });
             tower.bindTooltip(
-              `<div class="font-bold text-amber-300">${activeSweep.site} NEXRAD Dome</div><div class="text-slate-200">${activeSweep.site_name}</div><div class="text-[11px] text-slate-400">Scan: ${formatFrameFullTime(activeSweep.scan_time)}</div>`,
+              `<div class="font-bold text-amber-300">${escapeHtml(activeSweep.site)} NEXRAD Dome</div><div class="text-slate-200">${escapeHtml(activeSweep.site_name)}</div><div class="text-[11px] text-slate-400">Scan: ${escapeHtml(formatFrameFullTime(activeSweep.scan_time))}</div>`,
               { className: 'heeler-tooltip', direction: 'top' }
             );
             tower.addTo(grp);
@@ -1083,9 +1083,9 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
       .catch(console.error);
   }, [refreshNonce]);
 
-  const paneAData = useRadarPaneData(true, paneACfg, frameCount, refreshNonce, meta, sweepCacheRef);
+  const paneAData = useRadarPaneData(!aiFutureMode, paneACfg, frameCount, refreshNonce, meta, sweepCacheRef);
   const paneBData = useRadarPaneData(
-    dualMode,
+    dualMode && !aiFutureMode,
     paneBCfg,
     frameCount,
     refreshNonce,
@@ -1101,9 +1101,9 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
     }
   }, [totalFrames, activeIdx]);
 
-  // Unified playback timer driving Radar A (and Radar B in lockstep!), paused automatically in background tabs
+  // Unified playback timer driving Radar A (and Radar B in lockstep!), paused automatically in background tabs or AI Future mode
   useEffect(() => {
-    if (!isPlaying || !tabVisible || totalFrames <= 1) return;
+    if (aiFutureMode || !isPlaying || !tabVisible || totalFrames <= 1) return;
 
     const readyIndices = paneAData.isMosaic
       ? Array.from({ length: totalFrames }, (_, i) => i)
@@ -1129,6 +1129,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
 
     return () => window.clearTimeout(timer);
   }, [
+    aiFutureMode,
     isPlaying,
     tabVisible,
     totalFrames,

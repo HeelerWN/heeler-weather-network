@@ -115,6 +115,8 @@ impl MeteorologyRag {
             keywords.extend(["river valley", "channeling", "fog", "i-40"]);
         } else if reg_lc.contains("delta") || reg_lc.contains("east") || reg_lc.contains("northeast") || loc.lon >= -91.35 {
             keywords.extend(["delta", "crowley", "flat", "evapotranspiration"]);
+        } else if reg_lc.contains("south") || reg_lc.contains("arklatex") || loc.lat <= 34.15 {
+            keywords.extend(["south arkansas", "gulf", "coastal plain", "arklatex", "warm front"]);
         } else {
             keywords.extend(["fall line", "central arkansas", "white", "pulaski", "faulkner"]);
         }

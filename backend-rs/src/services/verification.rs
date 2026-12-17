@@ -182,17 +182,19 @@ async fn log_head_to_head_forecasts(
                                 .and_then(|a| a.as_array())
                                 .and_then(|a| a.get(d_idx))
                                 .and_then(|v| v.as_f64());
-                            let pop = daily
+                            let pop_opt = daily
                                 .get(format!("precipitation_probability_max_{}", m))
                                 .and_then(|a| a.as_array())
                                 .and_then(|a| a.get(d_idx))
                                 .and_then(|v| v.as_f64())
-                                .unwrap_or(0.0);
+                                .filter(|v| v.is_finite());
+                            let pop = pop_opt.unwrap_or(0.0);
                             let pcp = daily
                                 .get(format!("precipitation_sum_{}", m))
                                 .and_then(|a| a.as_array())
                                 .and_then(|a| a.get(d_idx))
                                 .and_then(|v| v.as_f64())
+                                .filter(|v| v.is_finite())
                                 .unwrap_or(0.0);
 
                             if let (Some(hf), Some(lf)) = (hi, lo) {
@@ -216,8 +218,11 @@ async fn log_head_to_head_forecasts(
                                 hi_den += wt;
                                 lo_num += lf * wt;
                                 lo_den += wt;
-                                pop_num += pop * wp;
-                                pop_den += wp;
+                                // Only average PoP across models that actually publish PoP (never dilute with 0.0!)
+                                if let Some(p_val) = pop_opt {
+                                    pop_num += p_val * wp;
+                                    pop_den += wp;
+                                }
                                 pcp_num += pcp * wp;
                                 pcp_den += wp;
                             }

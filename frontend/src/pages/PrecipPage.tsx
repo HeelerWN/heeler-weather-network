@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import L from 'leaflet';
 import { AlertTriangle, CloudRain, Droplets, ExternalLink, Snowflake, Sparkles, Waves } from 'lucide-react';
-import { api } from '../api';
+import { api, resolveApiUrl } from '../api';
+import { escapeHtml, safeExternalUrl } from '../utils/sanitize';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
 import type {
   DomainGeoJson,
@@ -302,7 +303,8 @@ export function PrecipPage({
 
   const iceStormImpact = useMemo(() => {
     if (!data) return null;
-    if (precipType === 'ice') {
+    // Gate on the loaded payload's own precip_type so switching to Freezing Rain while Rain is still loaded never flashes a false Ice Storm banner!
+    if (data.precip_type === 'ice') {
       const peakWorst = data.max_worst_case_in;
       const peakLikely = data.max_most_likely_in;
       if (peakWorst >= 0.25 || peakLikely >= 0.25) {
@@ -310,7 +312,7 @@ export function PrecipPage({
       }
       return null;
     }
-    if (precipType === 'all') {
+    if (data.precip_type === 'all') {
       let peakLikely = 0;
       let peakWorst = 0;
       for (const p of data.points) {
@@ -391,7 +393,7 @@ export function PrecipPage({
           ? refs3km.snow_overlay_url
           : refs3km.ffri_overlay_url || refs3km.snow_overlay_url;
       if (overlayUrl) {
-        L.imageOverlay(overlayUrl, refs3km.bounds as L.LatLngBoundsExpression, {
+        L.imageOverlay(resolveApiUrl(overlayUrl), refs3km.bounds as L.LatLngBoundsExpression, {
           pane: 'surfacePane',
           opacity: 0.65,
           interactive: false,
@@ -460,9 +462,9 @@ export function PrecipPage({
         onEachFeature: (feature: any, layer: L.Layer) => {
           const dn = Number(feature?.properties?.dn ?? 1);
           const s = eroCategoryStyle(dn);
-          const vt = feature?.properties?.valid_time ? ` · Valid ${feature.properties.valid_time}` : '';
+          const vt = feature?.properties?.valid_time ? ` · Valid ${escapeHtml(feature.properties.valid_time)}` : '';
           layer.bindTooltip(
-            `<div class="space-y-0.5"><div class="font-bold" style="color:${s.stroke}">NOAA WPC Day ${ero.day} Flash Flood Risk</div><div class="text-[11px] text-slate-200">${s.label}${vt}</div></div>`,
+            `<div class="space-y-0.5"><div class="font-bold" style="color:${s.stroke}">NOAA WPC Day ${ero.day} Flash Flood Risk</div><div class="text-[11px] text-slate-200">${escapeHtml(s.label)}${vt}</div></div>`,
             { className: 'heeler-tooltip', sticky: true }
           );
         },
@@ -486,9 +488,9 @@ export function PrecipPage({
         onEachFeature: (feature: any, layer: L.Layer) => {
           const imp = String(feature?.properties?.impact ?? 'Minor');
           const s = wssiImpactStyle(imp);
-          const vt = feature?.properties?.valid_time ? ` · Valid ${feature.properties.valid_time}` : '';
+          const vt = feature?.properties?.valid_time ? ` · Valid ${escapeHtml(feature.properties.valid_time)}` : '';
           layer.bindTooltip(
-            `<div class="space-y-0.5"><div class="font-bold" style="color:${s.stroke}">NOAA WPC Day ${wssi.day} Winter Impact (WSSI)</div><div class="text-[11px] text-slate-200">${s.label}${vt}</div></div>`,
+            `<div class="space-y-0.5"><div class="font-bold" style="color:${s.stroke}">NOAA WPC Day ${wssi.day} Winter Impact (WSSI)</div><div class="text-[11px] text-slate-200">${escapeHtml(s.label)}${vt}</div></div>`,
             { className: 'heeler-tooltip', sticky: true }
           );
         },
@@ -508,18 +510,20 @@ export function PrecipPage({
           fillColor: meta.color,
           fillOpacity: meta.elevated ? 0.95 : 0.78,
         });
-        const obsStr = g.observed_ft != null ? `${g.observed_ft.toFixed(2)} ${g.observed_unit}` : 'N/A';
-        const fcStr = g.forecast_ft != null ? `${g.forecast_ft.toFixed(2)} ${g.observed_unit}` : null;
+        const unitEsc = escapeHtml(g.observed_unit);
+        const obsStr = g.observed_ft != null ? `${g.observed_ft.toFixed(2)} ${unitEsc}` : 'N/A';
+        const fcStr = g.forecast_ft != null ? `${g.forecast_ft.toFixed(2)} ${unitEsc}` : null;
+        const safeUrl = safeExternalUrl(g.detail_url);
         marker.bindTooltip(
-          `<div class="font-bold" style="color:${meta.color}">${g.name} (${g.lid})</div><div class="text-[11px] text-slate-200">Status: <strong>${meta.label}</strong> · Obs: ${obsStr}${fcStr ? ` · Fcst: ${fcStr}` : ''}</div>`,
+          `<div class="font-bold" style="color:${meta.color}">${escapeHtml(g.name)} (${escapeHtml(g.lid)})</div><div class="text-[11px] text-slate-200">Status: <strong>${escapeHtml(meta.label)}</strong> · Obs: ${obsStr}${fcStr ? ` · Fcst: ${fcStr}` : ''}</div>`,
           { direction: 'top', className: 'heeler-tooltip' }
         );
         marker.bindPopup(
           `<div style="min-width:200px;font-family:system-ui,sans-serif;font-size:12px;line-height:1.4;">
-            <div style="font-weight:800;color:${meta.color};margin-bottom:2px;">${g.name}</div>
-            <div style="font-size:11px;color:#cbd5e1;">NOAA Gauge <strong>${g.lid}</strong> (${g.state}) · ${meta.label}</div>
+            <div style="font-weight:800;color:${meta.color};margin-bottom:2px;">${escapeHtml(g.name)}</div>
+            <div style="font-size:11px;color:#cbd5e1;">NOAA Gauge <strong>${escapeHtml(g.lid)}</strong> (${escapeHtml(g.state)}) · ${escapeHtml(meta.label)}</div>
             <div style="font-size:11px;color:#e2e8f0;margin-top:4px;"><strong>Observed:</strong> ${obsStr}${fcStr ? `<br/><strong>Forecast Peak:</strong> ${fcStr}` : ''}</div>
-            <div style="margin-top:6px;"><a href="${g.detail_url}" target="_blank" rel="noreferrer" style="color:#38bdf8;font-weight:700;text-decoration:underline;">Open NOAA Hydrograph ↗</a></div>
+            ${safeUrl ? `<div style="margin-top:6px;"><a href="${escapeHtml(safeUrl)}" target="_blank" rel="noreferrer" style="color:#38bdf8;font-weight:700;text-decoration:underline;">Open NOAA Hydrograph ↗</a></div>` : ''}
           </div>`,
           { className: 'heeler-tooltip' }
         );
@@ -575,7 +579,7 @@ export function PrecipPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-950 p-1 border border-slate-200 dark:border-slate-800">
+          <div className="inline-flex flex-wrap rounded-xl bg-slate-100 dark:bg-slate-950 p-1 border border-slate-200 dark:border-slate-800">
             {[
               { id: '1d', label: '1-Day' },
               { id: '3d', label: '3-Day' },
@@ -596,7 +600,7 @@ export function PrecipPage({
             ))}
           </div>
 
-          <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-950 p-1 border border-slate-200 dark:border-slate-800">
+          <div className="inline-flex flex-wrap rounded-xl bg-slate-100 dark:bg-slate-950 p-1 border border-slate-200 dark:border-slate-800">
             {[
               { id: 'all', label: 'All Types' },
               { id: 'rain', label: 'Rain' },

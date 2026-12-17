@@ -65,7 +65,12 @@ impl RegModel {
             return 0.0;
         }
         let raw: f64 = self.base_offset + self.trees.iter().map(|t| t.eval(x)).sum::<f64>();
-        raw.clamp(-self.clip_abs_f, self.clip_abs_f)
+        let clip = if self.clip_abs_f.is_finite() { self.clip_abs_f.abs() } else { 0.0 };
+        if raw.is_finite() {
+            raw.clamp(-clip, clip)
+        } else {
+            0.0
+        }
     }
 }
 
@@ -75,6 +80,9 @@ impl ProbModel {
             return None;
         }
         let z: f64 = self.base_logit + self.trees.iter().map(|t| t.eval(x)).sum::<f64>();
+        if !z.is_finite() {
+            return None;
+        }
         Some((1.0 / (1.0 + (-z).exp())).clamp(0.0, 1.0))
     }
 }
@@ -425,16 +433,24 @@ impl MlMosEngine {
             _ => 0.40,
         };
 
+        let hi_clip = if art.high_bias_model.clip_abs_f.is_finite() {
+            art.high_bias_model.clip_abs_f.abs()
+        } else {
+            0.0
+        };
         let high_delta_f = if art.high_bias_model.enabled {
-            (art.high_bias_model.eval(&x_temp) * lead_scale)
-                .clamp(-art.high_bias_model.clip_abs_f, art.high_bias_model.clip_abs_f)
+            (art.high_bias_model.eval(&x_temp) * lead_scale).clamp(-hi_clip, hi_clip)
         } else {
             0.0
         };
 
+        let lo_clip = if art.low_bias_model.clip_abs_f.is_finite() {
+            art.low_bias_model.clip_abs_f.abs()
+        } else {
+            0.0
+        };
         let low_delta_f = if art.low_bias_model.enabled {
-            (art.low_bias_model.eval(&x_temp) * lead_scale)
-                .clamp(-art.low_bias_model.clip_abs_f, art.low_bias_model.clip_abs_f)
+            (art.low_bias_model.eval(&x_temp) * lead_scale).clamp(-lo_clip, lo_clip)
         } else {
             0.0
         };
@@ -483,13 +499,29 @@ impl MlMosEngine {
         let dewpoint_dep_f = (inp.ens_temp_f - dew).max(0.0);
         let rh = magnus_rh_pct(inp.ens_temp_f, dew);
         let tw = stull_wet_bulb_f(inp.ens_temp_f, rh);
-        let wind = inp.wind_mph.clamp(0.0, 80.0);
-        let gust = inp.gust_mph.clamp(wind, 110.0);
+        let wind = if inp.wind_mph.is_finite() {
+            inp.wind_mph.clamp(0.0, 80.0)
+        } else {
+            0.0
+        };
+        let gust = if inp.gust_mph.is_finite() {
+            inp.gust_mph.clamp(wind, 110.0)
+        } else {
+            wind
+        };
         let gust_excess = (gust - wind).max(0.0);
-        let wdir_rad = inp.wind_dir_deg.to_radians();
+        let wdir_rad = if inp.wind_dir_deg.is_finite() {
+            inp.wind_dir_deg.to_radians()
+        } else {
+            std::f64::consts::PI
+        };
         let sin_wdir = wdir_rad.sin();
         let cos_wdir = wdir_rad.cos();
-        let sky = inp.cloud_cover_pct.clamp(0.0, 100.0);
+        let sky = if inp.cloud_cover_pct.is_finite() {
+            inp.cloud_cover_pct.clamp(0.0, 100.0)
+        } else {
+            50.0
+        };
         let calm_clear_idx = (100.0 - sky).max(0.0) / (wind + 2.0);
         let hr_angle = 2.0 * std::f64::consts::PI * ((inp.local_hour % 24) as f64 / 24.0);
         let sin_hr = hr_angle.sin();

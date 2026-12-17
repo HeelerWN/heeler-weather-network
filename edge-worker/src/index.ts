@@ -39,10 +39,12 @@ const HUB_COORDS: Record<string, { name: string; county: string; lat: number; lo
   "searcy-ar": { name: "Searcy", county: "White", lat: 35.2506, lon: -91.7363, wfo: "LZK", asos: "KSRC" },
 };
 
-function edgeCacheTtl(pathname: string): number {
-  if (pathname === "/api/locations" || pathname === "/api/radar/meta" || pathname === "/api/domain-geojson" || pathname === "/api/push/vapid-key") return 86400;
+function edgeCacheTtl(url: URL): number {
+  const pathname = url.pathname;
+  if (pathname === "/api/locations" || pathname === "/api/domain-geojson") return 86400;
   if (pathname.startsWith("/api/radar/image/")) return 3600;
-  if (pathname === "/api/radar/sweep") return 1800;
+  if (pathname === "/api/radar/sweep") return url.searchParams.has("scan_key") ? 1800 : 180;
+  if (pathname === "/api/radar/meta") return 60;
   if (pathname === "/api/radar/scans") return 90;
   if (pathname === "/api/radar/nowcast") return 300;
   if (pathname === "/api/alerts") return 90;
@@ -54,18 +56,34 @@ function edgeCacheTtl(pathname: string): number {
   if (pathname === "/api/long-range") return 1800;
   if (pathname === "/api/ero" || pathname === "/api/wssi" || pathname === "/api/fire-weather") return 1800;
   if (pathname === "/api/drought" || pathname === "/api/wildfire") return 1800;
-  if (pathname === "/api/about" || pathname === "/api/verification") return 300;
+  if (pathname === "/api/about" || pathname === "/api/verification" || pathname === "/api/push/vapid-key") return 300;
+  if (pathname === "/api/snapshot") return 60;
   return 0;
 }
 
 function isStaticEdgePath(pathname: string): boolean {
   return (
     pathname === "/api/locations" ||
-    pathname === "/api/radar/meta" ||
     pathname === "/api/domain-geojson" ||
-    pathname === "/api/push/vapid-key" ||
     pathname.startsWith("/api/radar/image/")
   );
+}
+
+function sanitizeLabel(raw: string | null): string {
+  return (raw || "")
+    .replace(/[<>"'`\x00-\x1f\x7f]/g, "")
+    .trim()
+    .slice(0, 60);
+}
+
+async function fetchWithTimeout(input: string, init: RequestInit, ms = 9000): Promise<Response> {
+  const controller = new AbortController();
+  const t = setTimeout(() => controller.abort(), ms);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(t);
+  }
 }
 
 export default {
@@ -75,6 +93,11 @@ export default {
     }
 
     const url = new URL(request.url);
+
+    // Never expose localhost-only admin endpoints through the public Cloudflare edge
+    if (url.pathname.startsWith("/api/admin/")) {
+      return jsonResp({ error: "Forbidden" }, 403);
+    }
 
     // Privacy-safe rough location hint directly from Cloudflare Edge `request.cf`
     // (zero IP logging, zero cookies, zero third-party GeoIP, never cached across visitors)
@@ -114,11 +137,19 @@ export default {
     }
 
     const cache = (caches as unknown as { default: Cache }).default;
-    const ttl = request.method === "GET" ? edgeCacheTtl(url.pathname) : 0;
+    const ttl = request.method === "GET" ? edgeCacheTtl(url) : 0;
     const isStatic = isStaticEdgePath(url.pathname);
     const isManualRefresh =
       url.searchParams.has("live_refresh") || url.searchParams.has("force_refresh");
-    const cacheKey = new Request(url.toString(), { method: "GET" });
+    // Canonicalize cache key by stripping transient cache-bust params & sorting remaining query keys
+    const canonParams = new URLSearchParams(url.search);
+    canonParams.delete("live_refresh");
+    canonParams.delete("force_refresh");
+    canonParams.delete("simulate_ai_down");
+    canonParams.delete("_t");
+    canonParams.sort();
+    const canonSearch = canonParams.toString() ? `?${canonParams.toString()}` : "";
+    const cacheKey = new Request(`${url.origin}${url.pathname}${canonSearch}`, { method: "GET" });
 
     // 0. Check Cloudflare Edge Cache first (absorbs viral storm-day traffic!)
     if (ttl > 0 && !isManualRefresh) {
@@ -138,12 +169,8 @@ export default {
     // 1. Try Primary Home Rust + Local FOSS AI Origin via Cloudflare Tunnel
     const timeoutMs = Number(env.ORIGIN_TIMEOUT_MS || "26000");
     try {
-      // Strip frontend cache-bust params (live_refresh, _t) before forwarding to Rust origin
-      // so manual Refresh triggers instant <200ms live-obs overlay without slow full-AI regen.
-      const fwdParams = new URLSearchParams(url.search);
-      fwdParams.delete("live_refresh");
-      fwdParams.delete("_t");
-      const fwdSearch = fwdParams.toString() ? `?${fwdParams.toString()}` : "";
+      // Strip cache-bust and admin-only bypass params before forwarding to Rust origin
+      const fwdSearch = canonSearch;
       const originUrl = `${env.ORIGIN_API_URL.replace(/\/$/, "")}${url.pathname}${fwdSearch}`;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -155,28 +182,39 @@ export default {
       const cfIp = request.headers.get("CF-Connecting-IP");
       if (cfIp) reqHeaders["CF-Connecting-IP"] = cfIp;
 
-      const originResp = await fetch(originUrl, {
-        method: request.method,
-        headers: reqHeaders,
-        body: request.method === "POST" ? await request.text() : undefined,
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
+      let originResp: Response;
+      try {
+        originResp = await fetch(originUrl, {
+          method: request.method,
+          headers: reqHeaders,
+          body: request.method === "POST" ? await request.text() : undefined,
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
 
-      if (originResp.ok) {
-        const bodyBytes = await originResp.arrayBuffer();
+      // Pass through all 2xx/3xx/4xx responses from healthy origin (only failover on 5xx or network failure!)
+      if (originResp.status < 500) {
         const clientHeaders = new Headers(originResp.headers);
         Object.entries(CORS_HEADERS).forEach(([k, v]) => clientHeaders.set(k, v));
         clientHeaders.set("X-Heeler-Origin", "home-rust-ai");
         clientHeaders.set("X-Heeler-Edge-Cache", isManualRefresh ? "BYPASS" : "MISS");
 
-        if (isStatic && !isManualRefresh) {
+        const isNullBody = [101, 204, 205, 304].includes(originResp.status);
+        if (isNullBody) {
+          clientHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate");
+          return new Response(null, { status: originResp.status, headers: clientHeaders });
+        }
+
+        const bodyBytes = await originResp.arrayBuffer();
+        if (originResp.ok && isStatic && !isManualRefresh) {
           clientHeaders.set("Cache-Control", `public, max-age=${ttl}`);
         } else {
           clientHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate");
         }
 
-        if (ttl > 0 && !isManualRefresh) {
+        if (originResp.ok && ttl > 0 && !isManualRefresh) {
           const edgeHeaders = new Headers(clientHeaders);
           edgeHeaders.set("Cache-Control", `public, s-maxage=${ttl}, max-age=${ttl}`);
           ctx.waitUntil(
@@ -239,8 +277,45 @@ export default {
   },
 };
 
+const DOMAIN_WFOS = [
+  "nws little rock",
+  "nws tulsa",
+  "nws memphis",
+  "nws shreveport",
+  "nws jackson ms",
+  "nws springfield",
+  "nws paducah",
+];
+
+function geomIntersectsDomain(geom: any): boolean {
+  if (!geom || !geom.coordinates) return false;
+  let found = false;
+  const walk = (node: any) => {
+    if (found || !Array.isArray(node)) return;
+    if (typeof node[0] === "number" && typeof node[1] === "number") {
+      const [lon, lat] = node;
+      if (lat >= 32.29 && lat <= 37.21 && lon >= -95.52 && lon <= -88.79) {
+        found = true;
+      }
+      return;
+    }
+    for (const c of node) walk(c);
+  };
+  walk(geom.coordinates);
+  return found;
+}
+
 function mapAlerts(features: any[]): any[] {
-  return (features || []).slice(0, 25).map((f: any) => {
+  const domainFiltered = (features || []).filter((f: any) => {
+    const p = f?.properties || {};
+    const senderLc = String(p.senderName || "").toLowerCase();
+    const areaDesc = String(p.areaDesc || "");
+    if (DOMAIN_WFOS.some((w) => senderLc.includes(w))) return true;
+    if (areaDesc.includes(", AR") || areaDesc.endsWith(" AR")) return true;
+    return geomIntersectsDomain(f?.geometry);
+  });
+
+  const mapped = domainFiltered.map((f: any) => {
     const p = f.properties || {};
     const ev = String(p.event || "Weather Alert");
     const evLc = ev.toLowerCase();
@@ -257,19 +332,21 @@ function mapAlerts(features: any[]): any[] {
       combinedLc.includes("tornado emergency") ||
       combinedLc.includes("flash flood emergency") ||
       damageThreat === "CATASTROPHIC";
+    const category =
+      evLc.includes("warning") || evLc.includes("emergency")
+        ? "warning"
+        : evLc.includes("watch")
+        ? "watch"
+        : evLc.includes("advisory")
+        ? "advisory"
+        : "statement";
     return {
       id: p.id || "",
       event: ev,
       severity: p.severity || "Unknown",
       urgency: p.urgency || "Unknown",
       certainty: p.certainty || "Unknown",
-      category: evLc.includes("warning") || evLc.includes("emergency")
-        ? "warning"
-        : evLc.includes("watch")
-        ? "watch"
-        : evLc.includes("advisory")
-        ? "advisory"
-        : "statement",
+      category,
       headline: p.headline || ev,
       area_desc: p.areaDesc || "",
       description: p.description || "",
@@ -277,7 +354,7 @@ function mapAlerts(features: any[]): any[] {
       effective: p.effective || null,
       expires: p.expires || null,
       sender_name: p.senderName || "National Weather Service",
-      local_match: String(p.areaDesc || "").includes("AR") || String(p.senderName || "").includes("Little Rock"),
+      local_match: String(p.areaDesc || "").includes(", AR") || String(p.senderName || "").includes("Little Rock"),
       geometry: f.geometry && f.geometry.coordinates ? f.geometry : null,
       tornado_detection: params.tornadoDetection?.[0] || null,
       max_wind_gust: params.maxWindGust?.[0] || null,
@@ -288,6 +365,14 @@ function mapAlerts(features: any[]): any[] {
       is_emergency: isEmergency,
     };
   });
+
+  const rank = (a: any) =>
+    (a.is_emergency ? 100 : 0) +
+    (a.event.toLowerCase().includes("tornado warning") ? 80 : 0) +
+    (a.category === "warning" ? 40 : a.category === "watch" ? 20 : 10) +
+    (a.local_match ? 5 : 0);
+  mapped.sort((a, b) => rank(b) - rank(a));
+  return mapped.slice(0, 40);
 }
 
 function condIcon(desc: string): string {
@@ -304,45 +389,84 @@ function condIcon(desc: string): string {
 
 async function buildEdgeAlertsFailover(env: Env): Promise<Response> {
   const ua = env.NWS_USER_AGENT || "HeelerWeatherNetwork-Edge/1.0";
-  const res = await fetch("https://api.weather.gov/alerts/active?area=AR,MO,TN,MS,LA,TX,OK", {
-    headers: { "User-Agent": ua, Accept: "application/geo+json" },
-  });
-  const data: any = res.ok ? await res.json() : { features: [] };
-  const alerts = mapAlerts(data.features || []);
-  return jsonResp({
-    alerts,
-    polygon_count: alerts.filter((a) => Boolean(a.geometry)).length,
-    fetched_at: new Date().toISOString(),
-  });
+  try {
+    const res = await fetchWithTimeout(
+      "https://api.weather.gov/alerts/active?area=AR,MO,TN,MS,LA,TX,OK",
+      { headers: { "User-Agent": ua, Accept: "application/geo+json" } },
+      9000
+    );
+    const data: any = res.ok ? await res.json() : { features: [] };
+    const alerts = mapAlerts(data.features || []);
+    return jsonResp({
+      alerts,
+      polygon_count: alerts.filter((a) => Boolean(a.geometry)).length,
+      fetched_at: new Date().toISOString(),
+    });
+  } catch {
+    return jsonResp({ alerts: [], polygon_count: 0, fetched_at: new Date().toISOString() }, 503);
+  }
 }
 
 async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
   const locId = url.searchParams.get("location") || "beebe-ar";
   const hub = HUB_COORDS[locId] || HUB_COORDS["beebe-ar"];
+  const hasLat = url.searchParams.has("lat") && url.searchParams.has("lon");
   const latParam = Number(url.searchParams.get("lat"));
   const lonParam = Number(url.searchParams.get("lon"));
-  const hasCoords = Number.isFinite(latParam) && Number.isFinite(lonParam) && latParam !== 0 && lonParam !== 0;
+  if (hasLat) {
+    if (
+      !Number.isFinite(latParam) ||
+      !Number.isFinite(lonParam) ||
+      latParam < 32.29 ||
+      latParam > 37.21 ||
+      lonParam < -95.52 ||
+      lonParam > -88.79
+    ) {
+      return jsonResp({ error: "Coordinates outside Arkansas + 50-mile domain." }, 400);
+    }
+  }
+  const hasCoords = hasLat && Number.isFinite(latParam) && Number.isFinite(lonParam);
   const lat = hasCoords ? latParam : hub.lat;
   const lon = hasCoords ? lonParam : hub.lon;
   const ua = env.NWS_USER_AGENT || "HeelerWeatherNetwork-Edge/1.0";
 
-  const [alertsRes, ptRes] = await Promise.all([
-    fetch("https://api.weather.gov/alerts/active?area=AR,MO,TN,MS,LA,TX,OK", {
-      headers: { "User-Agent": ua, Accept: "application/geo+json" },
-    }),
-    fetch(`https://api.weather.gov/points/${lat.toFixed(4)},${lon.toFixed(4)}`, {
-      headers: { "User-Agent": ua, Accept: "application/geo+json" },
-    }),
-  ]);
+  let alertsData: any = { features: [] };
+  let ptData: any = {};
+  try {
+    const [alertsRes, ptRes] = await Promise.all([
+      fetchWithTimeout(
+        "https://api.weather.gov/alerts/active?area=AR,MO,TN,MS,LA,TX,OK",
+        { headers: { "User-Agent": ua, Accept: "application/geo+json" } },
+        9000
+      ),
+      fetchWithTimeout(
+        `https://api.weather.gov/points/${lat.toFixed(4)},${lon.toFixed(4)}`,
+        { headers: { "User-Agent": ua, Accept: "application/geo+json" } },
+        9000
+      ),
+    ]);
+    if (alertsRes.ok) alertsData = await alertsRes.json();
+    if (ptRes.ok) ptData = await ptRes.json();
+  } catch {
+    return jsonResp({ error: "NWS failover temporarily unreachable." }, 503);
+  }
 
-  const alertsData: any = alertsRes.ok ? await alertsRes.json() : { features: [] };
-  const ptData: any = ptRes.ok ? await ptRes.json() : {};
-  const fcUrl = ptData?.properties?.forecast;
-  const hrUrl = ptData?.properties?.forecastHourly;
+  const rawFcUrl = typeof ptData?.properties?.forecast === "string" ? ptData.properties.forecast : "";
+  const rawHrUrl = typeof ptData?.properties?.forecastHourly === "string" ? ptData.properties.forecastHourly : "";
+  const fcUrl = rawFcUrl.startsWith("https://api.weather.gov/") ? rawFcUrl : "";
+  const hrUrl = rawHrUrl.startsWith("https://api.weather.gov/") ? rawHrUrl : "";
 
   const [fcData, hrData]: [any, any] = await Promise.all([
-    fcUrl ? fetch(fcUrl, { headers: { "User-Agent": ua } }).then((r) => (r.ok ? r.json() : {})) : Promise.resolve({}),
-    hrUrl ? fetch(hrUrl, { headers: { "User-Agent": ua } }).then((r) => (r.ok ? r.json() : {})) : Promise.resolve({}),
+    fcUrl
+      ? fetchWithTimeout(fcUrl, { headers: { "User-Agent": ua } }, 9000)
+          .then((r) => (r.ok ? r.json() : {}))
+          .catch(() => ({}))
+      : Promise.resolve({}),
+    hrUrl
+      ? fetchWithTimeout(hrUrl, { headers: { "User-Agent": ua } }, 9000)
+          .then((r) => (r.ok ? r.json() : {}))
+          .catch(() => ({}))
+      : Promise.resolve({}),
   ]);
 
   const periods: any[] = fcData?.properties?.periods || [];
@@ -350,8 +474,8 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
   const first = periods[0] || {};
   const firstHr = hrPeriods[0] || first;
 
-  const labelParam = (url.searchParams.get("label") || "").trim().slice(0, 60);
-  const countyParam = (url.searchParams.get("county") || "").trim().slice(0, 60);
+  const labelParam = sanitizeLabel(url.searchParams.get("label"));
+  const countyParam = sanitizeLabel(url.searchParams.get("county"));
   const cityName = labelParam || ptData?.properties?.relativeLocation?.properties?.city || hub.name;
   const countyName = countyParam || hub.county;
   const stateCode = ptData?.properties?.relativeLocation?.properties?.state || "AR";
@@ -595,6 +719,7 @@ function buildEdgeDomainGeoFailover(): Response {
       ],
     },
     ar_counties: { type: "FeatureCollection", features: [] },
+    us_states: { type: "FeatureCollection", features: [] },
   });
 }
 
@@ -623,7 +748,7 @@ function jsonResp(data: unknown, status = 200): Response {
     status,
     headers: {
       "Content-Type": "application/json",
-      "Cache-Control": "public, max-age=120",
+      "Cache-Control": "no-cache, no-store, must-revalidate",
       "X-Heeler-Origin": "cloudflare-edge-nws-failover",
       ...CORS_HEADERS,
     },

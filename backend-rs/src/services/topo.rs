@@ -56,12 +56,24 @@ impl DemGrid {
         let lon_min = f32::from_le_bytes(bytes[20..24].try_into().ok()?) as f64;
         let dlat = f32::from_le_bytes(bytes[24..28].try_into().ok()?) as f64;
         let dlon = f32::from_le_bytes(bytes[28..32].try_into().ok()?) as f64;
+        if rows < 2
+            || cols < 2
+            || !lat_min.is_finite()
+            || !lon_min.is_finite()
+            || !dlat.is_finite()
+            || dlat <= 0.0
+            || !dlon.is_finite()
+            || dlon <= 0.0
+        {
+            return None;
+        }
         let expected_cells = rows.checked_mul(cols)?;
-        if bytes.len() < 32 + expected_cells * 2 {
+        let expected_bytes = expected_cells.checked_mul(2)?.checked_add(32)?;
+        if bytes.len() < expected_bytes {
             return None;
         }
         let mut elev_ft = Vec::with_capacity(expected_cells);
-        for chunk in bytes[32..32 + expected_cells * 2].chunks_exact(2) {
+        for chunk in bytes[32..expected_bytes].chunks_exact(2) {
             elev_ft.push(i16::from_le_bytes([chunk[0], chunk[1]]));
         }
         Some(Self {
@@ -77,9 +89,18 @@ impl DemGrid {
 
     /// Bilinear interpolation of ground elevation in feet at any `(lat, lon)` inside the AR + 50mi grid.
     fn sample_ft(&self, lat: f64, lon: f64) -> Option<f64> {
+        if !lat.is_finite() || !lon.is_finite() {
+            return None;
+        }
         let rf = (lat - self.lat_min) / self.dlat;
         let cf = (lon - self.lon_min) / self.dlon;
-        if rf < 0.0 || cf < 0.0 || rf > (self.rows - 1) as f64 || cf > (self.cols - 1) as f64 {
+        if !rf.is_finite()
+            || !cf.is_finite()
+            || rf < 0.0
+            || cf < 0.0
+            || rf > (self.rows - 1) as f64
+            || cf > (self.cols - 1) as f64
+        {
             return None;
         }
         let r0 = (rf.floor() as usize).min(self.rows - 1);

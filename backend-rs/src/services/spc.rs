@@ -139,34 +139,81 @@ fn parse_spc_latlon_polygon(text: &str) -> Option<(Value, bool)> {
     Some((geom, intersects))
 }
 
-fn geojson_geom_intersects_domain(geom: &Value) -> bool {
+fn ring_intersects_domain(ring: &[Value]) -> bool {
     let mut min_lat = f64::INFINITY;
     let mut max_lat = f64::NEG_INFINITY;
     let mut min_lon = f64::INFINITY;
     let mut max_lon = f64::NEG_INFINITY;
-    fn walk(v: &Value, min_lat: &mut f64, max_lat: &mut f64, min_lon: &mut f64, max_lon: &mut f64) {
-        if let Some(arr) = v.as_array() {
-            if arr.len() >= 2 && arr[0].is_f64() && arr[1].is_f64() {
-                let lon = arr[0].as_f64().unwrap_or(0.0);
-                let lat = arr[1].as_f64().unwrap_or(0.0);
-                if lat < *min_lat { *min_lat = lat; }
-                if lat > *max_lat { *max_lat = lat; }
-                if lon < *min_lon { *min_lon = lon; }
-                if lon > *max_lon { *max_lon = lon; }
-            } else {
-                for item in arr {
-                    walk(item, min_lat, max_lat, min_lon, max_lon);
+    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(ring.len());
+    for pt in ring {
+        if let Some(arr) = pt.as_array() {
+            if let (Some(lon), Some(lat)) = (arr.first().and_then(|v| v.as_f64()), arr.get(1).and_then(|v| v.as_f64())) {
+                if lat >= DOMAIN_MIN_LAT && lat <= DOMAIN_MAX_LAT && lon >= DOMAIN_MIN_LON && lon <= DOMAIN_MAX_LON {
+                    return true;
                 }
+                min_lat = min_lat.min(lat);
+                max_lat = max_lat.max(lat);
+                min_lon = min_lon.min(lon);
+                max_lon = max_lon.max(lon);
+                pts.push((lon, lat));
             }
         }
     }
-    if let Some(c) = geom.get("coordinates") {
-        walk(c, &mut min_lat, &mut max_lat, &mut min_lon, &mut max_lon);
-    }
-    if !min_lat.is_finite() {
+    if !min_lat.is_finite()
+        || max_lat < DOMAIN_MIN_LAT
+        || min_lat > DOMAIN_MAX_LAT
+        || max_lon < DOMAIN_MIN_LON
+        || min_lon > DOMAIN_MAX_LON
+    {
         return false;
     }
-    max_lat >= DOMAIN_MIN_LAT && min_lat <= DOMAIN_MAX_LAT && max_lon >= DOMAIN_MIN_LON && min_lon <= DOMAIN_MAX_LON
+    // Check if any corner or center of Arkansas domain lies inside this individual polygon ring
+    let probes = [
+        (34.80, -92.18),
+        (DOMAIN_MIN_LAT, DOMAIN_MIN_LON),
+        (DOMAIN_MIN_LAT, DOMAIN_MAX_LON),
+        (DOMAIN_MAX_LAT, DOMAIN_MIN_LON),
+        (DOMAIN_MAX_LAT, DOMAIN_MAX_LON),
+    ];
+    for (plat, plon) in probes {
+        if point_in_ring(plat, plon, ring) {
+            return true;
+        }
+    }
+    // Also check if any polygon edge crosses the Arkansas bbox
+    if pts.len() >= 2 {
+        for w in pts.windows(2) {
+            let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+            let mid_x = 0.5 * (x0 + x1);
+            let mid_y = 0.5 * (y0 + y1);
+            if mid_y >= DOMAIN_MIN_LAT && mid_y <= DOMAIN_MAX_LAT && mid_x >= DOMAIN_MIN_LON && mid_x <= DOMAIN_MAX_LON {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn geojson_geom_intersects_domain(geom: &Value) -> bool {
+    let gtype = geom.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(coords) = geom.get("coordinates").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    match gtype {
+        "Polygon" => coords
+            .first()
+            .and_then(|r| r.as_array())
+            .map(|r| ring_intersects_domain(r))
+            .unwrap_or(false),
+        "MultiPolygon" => coords.iter().any(|poly| {
+            poly.as_array()
+                .and_then(|rings| rings.first())
+                .and_then(|r| r.as_array())
+                .map(|r| ring_intersects_domain(r))
+                .unwrap_or(false)
+        }),
+        _ => false,
+    }
 }
 
 fn extract_xml_tag(block: &str, tag: &str) -> String {

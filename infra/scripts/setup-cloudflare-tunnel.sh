@@ -53,4 +53,4 @@ systemctl --user enable --now cloudflared.service
 echo ""
 echo "Cloudflare Tunnel (cloudflared.service) is enabled and running!"
 echo "Your Desktop 'Start Heeler Weather Network' launcher will also automatically manage it."
-systemctl --user status cloudflared.service --no-pager -l | head -n 15
+systemctl --user status cloudflared.service -n 10 --no-pager -l || true

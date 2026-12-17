@@ -1,4 +1,4 @@
-use chrono::{Datelike, NaiveDate, Weekday};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Utc, Weekday};
 
 /// Exact local sunrise & sunset times (America/Chicago CST/CDT) computed via the
 /// NOAA astronomical solar position algorithm (accurate to ~1 minute, zero API calls).
@@ -14,26 +14,48 @@ pub struct SolarTimes {
     pub sunset_hour: u32,
 }
 
-/// Exact US Central Time UTC offset (-5 CDT from 2nd Sunday in March through 1st Sunday in November, else -6 CST).
-pub fn us_central_offset_hours(date: NaiveDate) -> i32 {
-    let year = date.year();
+fn dst_bounds_utc(year: i32) -> (DateTime<Utc>, DateTime<Utc>) {
     let march_1 = NaiveDate::from_ymd_opt(year, 3, 1).unwrap();
     let days_to_first_sun_mar = (7 + Weekday::Sun.num_days_from_monday() as i32
         - march_1.weekday().num_days_from_monday() as i32)
         % 7;
-    let dst_start = NaiveDate::from_ymd_opt(year, 3, 1 + days_to_first_sun_mar as u32 + 7).unwrap();
+    // 2:00 AM CST = 08:00 UTC on 2nd Sunday in March
+    let start_date = NaiveDate::from_ymd_opt(year, 3, 1 + days_to_first_sun_mar as u32 + 7).unwrap();
+    let start_utc = DateTime::<Utc>::from_naive_utc_and_offset(
+        NaiveDateTime::new(start_date, NaiveTime::from_hms_opt(8, 0, 0).unwrap()),
+        Utc,
+    );
 
     let nov_1 = NaiveDate::from_ymd_opt(year, 11, 1).unwrap();
     let days_to_first_sun_nov = (7 + Weekday::Sun.num_days_from_monday() as i32
         - nov_1.weekday().num_days_from_monday() as i32)
         % 7;
-    let dst_end = NaiveDate::from_ymd_opt(year, 11, 1 + days_to_first_sun_nov as u32).unwrap();
+    // 2:00 AM CDT = 07:00 UTC on 1st Sunday in November
+    let end_date = NaiveDate::from_ymd_opt(year, 11, 1 + days_to_first_sun_nov as u32).unwrap();
+    let end_utc = DateTime::<Utc>::from_naive_utc_and_offset(
+        NaiveDateTime::new(end_date, NaiveTime::from_hms_opt(7, 0, 0).unwrap()),
+        Utc,
+    );
+    (start_utc, end_utc)
+}
 
-    if date >= dst_start && date < dst_end {
+/// Exact US Central Time UTC offset evaluated at an exact UTC instant (no 7–8h Saturday-night drift).
+pub fn us_central_offset_hours_utc(now_utc: DateTime<Utc>) -> i32 {
+    let (start_utc, end_utc) = dst_bounds_utc(now_utc.year());
+    if now_utc >= start_utc && now_utc < end_utc {
         -5
     } else {
         -6
     }
+}
+
+/// Exact US Central Time UTC offset for a calendar date (used for noon/sunrise calculations).
+pub fn us_central_offset_hours(date: NaiveDate) -> i32 {
+    let noon_utc = DateTime::<Utc>::from_naive_utc_and_offset(
+        NaiveDateTime::new(date, NaiveTime::from_hms_opt(18, 0, 0).unwrap()),
+        Utc,
+    );
+    us_central_offset_hours_utc(noon_utc)
 }
 
 /// Computes local Central Time sunrise and sunset for `(lat, lon, date_str "YYYY-MM-DD")`.

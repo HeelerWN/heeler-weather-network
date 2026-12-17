@@ -2,7 +2,8 @@
 set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
-ROOT="/home/HeelerWN/Desktop/HeelerWN AI systm"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 echo "==> [1/3] Building production React frontend..."
 cd "${ROOT}/frontend"
@@ -16,4 +17,4 @@ cargo build --release
 echo "==> [3/3] Restarting autonomous heeler-weather.service..."
 systemctl --user daemon-reload
 systemctl --user restart heeler-weather.service
-systemctl --user status heeler-weather.service --no-pager | head -n 12
+systemctl --user status heeler-weather.service -n 8 --no-pager || true

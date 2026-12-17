@@ -109,9 +109,9 @@ pub fn prior_model_weight(model: &str, lead_hours: usize, is_precip: bool) -> f6
     }
 }
 
-/// Exact America/Chicago UTC offset (-5 CDT Mar 2nd Sun .. Nov 1st Sun, else -6 CST).
+/// Exact America/Chicago UTC offset evaluated at the exact UTC instant (-5 CDT / -6 CST).
 pub fn central_utc_offset_hours(now: chrono::DateTime<Utc>) -> i64 {
-    solar::us_central_offset_hours(now.date_naive()) as i64
+    solar::us_central_offset_hours_utc(now) as i64
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +138,8 @@ pub struct PointEnsembleResult {
     pub model_weights: Vec<ModelBiasEntry>,
     pub peak_cape: i32,
     pub peak_gust_mph: i32,
+    pub peak_precip_in: f64,
+    pub min_freezing_level_ft: f64,
     pub storm_arrival: Option<String>,
     pub storm_end: Option<String>,
     pub ensemble_member_count: usize,
@@ -471,6 +473,8 @@ pub async fn fetch_point_ensemble(
     let mut hourly = Vec::new();
     let mut peak_cape = 0i32;
     let mut peak_gust = 0i32;
+    let mut peak_precip_in = 0.0_f64;
+    let mut min_freezing_level_ft = 18_000.0_f64;
     let mut storm_hours: Vec<String> = Vec::new();
 
     for offset in 0..36 {
@@ -495,6 +499,7 @@ pub async fn fetch_point_ensemble(
         let capes = collect_indexed_models_at(hourly_obj, "cape", idx);
         let uvs = collect_indexed_models_at(hourly_obj, "uv_index", idx);
         let wcodes = collect_indexed_models_at(hourly_obj, "weather_code", idx);
+        let frz_lvls = collect_indexed_models_at(hourly_obj, "freezing_level_height", idx);
 
         let (t_min_raw, t_max_raw) = weighted_range_indexed(&temps, &w_temp, 1.0);
         let (rh_min_raw, rh_max_raw) = weighted_range_indexed(&rhs, &w_temp, 3.0);
@@ -521,20 +526,19 @@ pub async fn fetch_point_ensemble(
         let wind = wind_raw_f.round() as i32;
         let uv = (uvs.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max) * 10.0).round() / 10.0;
 
-        let wcode_vals: Vec<f64> = wcodes.iter().map(|(_, v)| *v).collect();
-        let wcode = dominant_wcode(&wcode_vals);
+        let wcode = dominant_wcode_weighted(&wcodes, &w_pcp);
         let hr_date = t_iso.get(0..10).unwrap_or("");
         let hr_num = t_iso.get(11..13).and_then(|h| h.parse::<u32>().ok());
 
         // Phase 1 Arkansas Hourly & Multi-Hazard ML-MOS v3 calibration (temp, dewpoint/RH, gusts, winter p-type)
-        let ens_temp_mid = 0.5 * (t_min_raw + t_max_raw);
+        let ens_temp_mid = weighted_mean_indexed(&temps, &w_temp).unwrap_or(0.5 * (t_min_raw + t_max_raw));
         let ens_dew_mid = weighted_mean_indexed(&dews, &w_temp).unwrap_or(ens_temp_mid - 10.0);
         let hr_ml = if let Some(mos) = ml_mos.filter(|m| m.has_hourly_models()) {
             let gfs_t = temps.iter().find(|(i, _)| *i == 0).map(|(_, v)| *v).unwrap_or(ens_temp_mid);
             let nbm_t = temps.iter().find(|(i, _)| *i == 1).map(|(_, v)| *v).unwrap_or(ens_temp_mid);
             let gfs_d = dews.iter().find(|(i, _)| *i == 0).map(|(_, v)| *v).unwrap_or(ens_dew_mid);
             let nbm_d = dews.iter().find(|(i, _)| *i == 1).map(|(_, v)| *v).unwrap_or(ens_dew_mid);
-            let wdir_deg = weighted_mean_indexed(&wdirs, &w_temp).unwrap_or(180.0);
+            let wdir_deg = weighted_circular_mean_indexed(&wdirs, &w_temp).unwrap_or(180.0);
             let cloud_est = match wcode {
                 0 => 10.0,
                 1 => 25.0,
@@ -604,7 +608,9 @@ pub async fn fetch_point_ensemble(
         } else {
             gust_raw_max
         };
-        let gust = gust_cal_f.round().clamp(wind as f64, 130.0) as i32;
+        let gust_min_f = (wind as f64).clamp(0.0, 130.0);
+        let gust_safe = if gust_cal_f.is_finite() { gust_cal_f.round() } else { gust_min_f };
+        let gust = gust_safe.clamp(gust_min_f, 130.0) as i32;
 
         if offset < 24 {
             if cape > peak_cape {
@@ -612,6 +618,15 @@ pub async fn fetch_point_ensemble(
             }
             if gust > peak_gust {
                 peak_gust = gust;
+            }
+            if precip_p90 > peak_precip_in {
+                peak_precip_in = precip_p90;
+            }
+            for (_, fl_m) in &frz_lvls {
+                let fl_ft = *fl_m * 3.28084;
+                if fl_ft.is_finite() && fl_ft > 2000.0 && fl_ft < min_freezing_level_ft {
+                    min_freezing_level_ft = fl_ft;
+                }
             }
         }
 
@@ -979,6 +994,8 @@ pub async fn fetch_point_ensemble(
         model_weights: bias_entries,
         peak_cape,
         peak_gust_mph: peak_gust,
+        peak_precip_in,
+        min_freezing_level_ft,
         storm_arrival,
         storm_end,
         ensemble_member_count,
@@ -1074,6 +1091,19 @@ pub async fn fetch_domain_spatial_precip(
             continue;
         };
 
+        let times: Vec<String> = h
+            .get("time")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        let now_local_str = (Utc::now() + chrono::Duration::hours(central_utc_offset_hours(Utc::now())))
+            .format("%Y-%m-%dT%H:00")
+            .to_string();
+        let start_idx = times
+            .iter()
+            .position(|t| t.as_str() >= now_local_str.as_str())
+            .unwrap_or(0);
+
         let mut model_totals = Vec::new();
         let mut max_pop = 0u8;
         let mut rain_sum_m = 0.0;
@@ -1083,20 +1113,23 @@ pub async fn fetch_domain_spatial_precip(
 
         for m in SPATIAL_PRECIP_MODELS {
             let p_arr = read_f64_vec(h, &format!("precipitation_{}", m));
+            if p_arr.is_empty() {
+                continue;
+            }
             let r_arr = read_f64_vec(h, &format!("rain_{}", m));
             let s_arr = read_f64_vec(h, &format!("snowfall_{}", m));
             let t_arr = read_f64_vec(h, &format!("temperature_2m_{}", m));
             let wc_arr = read_f64_vec(h, &format!("weather_code_{}", m));
             let pop_arr = read_f64_vec(h, &format!("precipitation_probability_{}", m));
 
-            let len = p_arr.len().min(hours_window);
+            let end_idx = (start_idx + hours_window).min(p_arr.len());
             let mut tot_all = 0.0;
             let mut tot_rain = 0.0;
             let mut tot_snow = 0.0;
             let mut tot_ice = 0.0;
             let mut tot_sleet = 0.0;
 
-            for i in 0..len {
+            for i in start_idx..end_idx {
                 let p = p_arr.get(i).copied().unwrap_or(0.0).max(0.0);
                 let r = r_arr.get(i).copied().unwrap_or(0.0).max(0.0);
                 let s = s_arr.get(i).copied().unwrap_or(0.0).max(0.0);
@@ -1108,14 +1141,14 @@ pub async fn fetch_domain_spatial_precip(
                 }
 
                 tot_all += p;
-                if wc == 56 || wc == 57 || wc == 66 || wc == 67 || (t <= 32.0 && r > 0.0) {
+                if wc == 56 || wc == 57 || wc == 66 || wc == 67 || (t <= 32.0 && (r > 0.0 || (p > 0.0 && s == 0.0))) {
                     tot_ice += p;
                 } else if t > 30.0 && t <= 34.0 && s > 0.0 && r > 0.0 {
                     tot_sleet += p;
                 } else if s > 0.0 {
                     tot_snow += s;
                 } else {
-                    tot_rain += r;
+                    tot_rain += if r > 0.0 { r } else { p };
                 }
             }
 
@@ -1572,8 +1605,15 @@ pub async fn fetch_domain_spatial_severe(
                 })
                 .unwrap_or_default();
 
-            let n = times.len().min(36);
-            for i in 0..n {
+            let now_local_str = (Utc::now() + chrono::Duration::hours(central_utc_offset_hours(Utc::now())))
+                .format("%Y-%m-%dT%H:00")
+                .to_string();
+            let start_idx = times
+                .iter()
+                .position(|t| t.as_str() >= now_local_str.as_str())
+                .unwrap_or(0);
+            let end_idx = (start_idx + 24).min(times.len());
+            for i in start_idx..end_idx {
                 let mut hr_cape = 0.0_f64;
                 let mut hr_gust = 0.0_f64;
                 let mut hr_prec = 0.0_f64;
@@ -1713,12 +1753,19 @@ pub fn build_severe_summary(
     loc: &LocationSpec,
     peak_cape: i32,
     peak_gust: i32,
+    peak_precip_in: f64,
+    min_freezing_level_ft: f64,
     arrival: Option<String>,
     end: Option<String>,
 ) -> SevereSummaryCard {
     let spc_pt = evaluate_point(spc, loc.lat, loc.lon);
-    let (tp, ti, wp, wi, hp, hi) =
-        calibrate_severe_scores(&spc_pt, peak_cape as f64, peak_gust as f64, 0.05, 11500.0);
+    let (tp, ti, wp, wi, hp, hi) = calibrate_severe_scores(
+        &spc_pt,
+        peak_cape as f64,
+        peak_gust as f64,
+        peak_precip_in,
+        min_freezing_level_ft,
+    );
 
     let max_i = ti.max(wi).max(hi);
     let headline = match max_i {
@@ -1870,12 +1917,117 @@ pub fn percentile(vals: &[f64], p: f64) -> Option<f64> {
     }
 }
 
-fn dominant_wcode(codes: &[f64]) -> i32 {
-    codes
+fn weighted_circular_mean_indexed(vals: &[(usize, f64)], weights: &[f64]) -> Option<f64> {
+    let mut sx = 0.0;
+    let mut cx = 0.0;
+    let mut wsum = 0.0;
+    for &(idx, deg) in vals {
+        if !deg.is_finite() {
+            continue;
+        }
+        let w = weights.get(idx).copied().unwrap_or(1.0).max(0.05);
+        let r = deg.to_radians();
+        sx += w * r.sin();
+        cx += w * r.cos();
+        wsum += w;
+    }
+    if wsum > 0.0 && sx.hypot(cx) > 1e-6 {
+        Some(sx.atan2(cx).to_degrees().rem_euclid(360.0))
+    } else {
+        None
+    }
+}
+
+fn wmo_severity_rank(c: i32) -> i32 {
+    match c {
+        99 => 100,
+        96 => 95,
+        95 => 90,
+        67 => 85,
+        66 => 82,
+        57 => 80,
+        56 => 78,
+        86 => 75,
+        75 => 74,
+        73 => 72,
+        85 => 70,
+        71 | 77 => 68,
+        82 => 62,
+        65 => 60,
+        81 => 56,
+        63 => 54,
+        80 => 50,
+        61 => 48,
+        55 => 42,
+        53 => 40,
+        51 => 38,
+        48 => 30,
+        45 => 28,
+        3 => 15,
+        2 => 10,
+        1 => 5,
+        _ => 0,
+    }
+}
+
+/// Severity-aware weighted consensus for WMO weather codes so light rain showers (80)
+/// never erase heavy freezing rain (67) or heavy snow (75), and a single rogue model
+/// never overrides 7 agreeing models.
+fn dominant_wcode_weighted(codes: &[(usize, f64)], weights: &[f64]) -> i32 {
+    if codes.is_empty() {
+        return 0;
+    }
+    let total_w: f64 = codes
         .iter()
-        .map(|v| *v as i32)
-        .max()
-        .unwrap_or(0)
+        .map(|(i, _)| weights.get(*i).copied().unwrap_or(1.0).max(0.05))
+        .sum();
+    if total_w <= 0.0 {
+        return 0;
+    }
+    // Check if >=25% ensemble weight supports precipitation/storms; if so, pick the highest-ranked
+    // precip/storm bucket with meaningful support (or weighted mode among wet models).
+    let mut precip_w = 0.0;
+    let mut wet_by_code: Vec<(i32, f64)> = Vec::new();
+    let mut dry_by_code: Vec<(i32, f64)> = Vec::new();
+    for &(idx, v) in codes {
+        let c = v.round() as i32;
+        let w = weights.get(idx).copied().unwrap_or(1.0).max(0.05);
+        if c >= 51 {
+            precip_w += w;
+            if let Some(entry) = wet_by_code.iter_mut().find(|(k, _)| *k == c) {
+                entry.1 += w;
+            } else {
+                wet_by_code.push((c, w));
+            }
+        } else if let Some(entry) = dry_by_code.iter_mut().find(|(k, _)| *k == c) {
+            entry.1 += w;
+        } else {
+            dry_by_code.push((c, w));
+        }
+    }
+    if precip_w / total_w >= 0.25 && !wet_by_code.is_empty() {
+        // Prefer any severe/wintry/precip code backed by >=20% of total weight, ranked by severity
+        wet_by_code.sort_by(|a, b| {
+            wmo_severity_rank(b.0)
+                .cmp(&wmo_severity_rank(a.0))
+                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        if let Some((best_c, _)) = wet_by_code.iter().find(|(_, w)| *w / total_w >= 0.20) {
+            return *best_c;
+        }
+        return wet_by_code[0].0;
+    }
+    dry_by_code.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| wmo_severity_rank(b.0).cmp(&wmo_severity_rank(a.0)))
+    });
+    dry_by_code.first().map(|(c, _)| *c).unwrap_or(0)
+}
+
+fn dominant_wcode(codes: &[f64]) -> i32 {
+    let indexed: Vec<(usize, f64)> = codes.iter().copied().enumerate().collect();
+    dominant_wcode_weighted(&indexed, &[])
 }
 
 fn classify_precip_type(wcode: i32, t_min: i32, _t_max: i32, snow_in: f64, p90: f64) -> String {
@@ -2369,6 +2521,8 @@ pub async fn fetch_met_no_backup_ensemble(
         }],
         peak_cape: 0,
         peak_gust_mph,
+        peak_precip_in: 0.0,
+        min_freezing_level_ft: 18_000.0,
         storm_arrival: None,
         storm_end: None,
         ensemble_member_count: 1,

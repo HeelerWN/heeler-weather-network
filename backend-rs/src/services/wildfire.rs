@@ -24,6 +24,12 @@ pub async fn fetch_wildfire_and_burn_bans(
         .await?;
 
     let (as_of, risk_map, burn_ban_set) = parse_fire_info_html(&html);
+    if risk_map.len() < 40 {
+        return Err(anyhow::anyhow!(
+            "Arkansas Forestry HTML returned only {} counties; refusing to fabricate Moderate danger",
+            risk_map.len()
+        ));
+    }
 
     // Load bundled Arkansas 75-county GeoJSON and join risk_level + burn_ban onto every county feature
     let geo_path = format!("{}/ar_counties.geojson", data_dir);
@@ -133,7 +139,7 @@ pub fn parse_fire_info_html(html: &str) -> (String, HashMap<String, String>, Has
 
     let mut risk_map: HashMap<String, String> = HashMap::new();
     let risk_re = Regex::new(
-        r"(?is)(Low|Moderate|High|Extreme)\s+Risk\s+Counties\s*\(\d+\)\s*</h\d>\s*([^<]+)<",
+        r"(?is)(Low|Moderate|High|Extreme)\s+Risk\s+Counties\s*\(\d+\)\s*</h\d>\s*(?:<[^>]+>\s*)*([^<]+)<",
     )
     .unwrap();
     for cap in risk_re.captures_iter(html) {
@@ -154,16 +160,17 @@ pub fn parse_fire_info_html(html: &str) -> (String, HashMap<String, String>, Has
     }
 
     let mut burn_ban_set: HashSet<String> = HashSet::new();
-    if !html.contains("No Burn Bans in Effect") {
-        let ban_re = Regex::new(r"(?is)Burn Bans?:?\s*</h\d>\s*(?:<[^>]+>\s*)*([^<]+)<").unwrap();
-        if let Some(cap) = ban_re.captures(html) {
-            let txt = cap[1].trim();
-            if !txt.to_lowercase().contains("no burn ban") {
-                for raw_county in txt.split(',') {
-                    let norm = normalize_county(raw_county);
-                    if !norm.is_empty() {
-                        burn_ban_set.insert(norm);
-                    }
+    let ban_re =
+        Regex::new(r"(?is)<h\d[^>]*>\s*(?:Active\s+)?Burn Bans?:?\s*</h\d>\s*(.*?)(?:</div|</section|<h\d|$)")
+            .unwrap();
+    if let Some(cap) = ban_re.captures(html) {
+        let strip_re = Regex::new(r"<[^>]+>").unwrap();
+        let txt = strip_re.replace_all(&cap[1], ",").to_string();
+        if !txt.to_lowercase().contains("no burn ban") {
+            for raw_county in txt.split([',', ';', '\n']) {
+                let norm = normalize_county(raw_county);
+                if !norm.is_empty() {
+                    burn_ban_set.insert(norm);
                 }
             }
         }
@@ -174,10 +181,12 @@ pub fn parse_fire_info_html(html: &str) -> (String, HashMap<String, String>, Has
 
 fn normalize_county(raw: &str) -> String {
     raw.trim()
-        .replace('.', "")
-        .replace("County", "")
-        .trim()
         .to_lowercase()
+        .replace('.', "")
+        .replace("county", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { escapeHtml } from '../utils/sanitize';
 import {
   BookOpen,
   CalendarClock,
@@ -74,9 +75,11 @@ function sampleGrid(
   getter: (p: LongRangeGridPoint) => number
 ): number {
   const { rows, cols, min_lat, max_lat, min_lon, max_lon, points } = snap;
-  if (!points.length || rows < 2 || cols < 2) return 0;
-  const rPos = Math.max(0, Math.min(rows - 1, ((lat - min_lat) / (max_lat - min_lat)) * (rows - 1)));
-  const cPos = Math.max(0, Math.min(cols - 1, ((lon - min_lon) / (max_lon - min_lon)) * (cols - 1)));
+  const latSpan = max_lat - min_lat;
+  const lonSpan = max_lon - min_lon;
+  if (rows < 2 || cols < 2 || points.length < rows * cols || latSpan <= 0 || lonSpan <= 0) return 0;
+  const rPos = Math.max(0, Math.min(rows - 1, ((lat - min_lat) / latSpan) * (rows - 1)));
+  const cPos = Math.max(0, Math.min(cols - 1, ((lon - min_lon) / lonSpan) * (cols - 1)));
   const r1 = Math.min(rows - 2, Math.floor(rPos));
   const c1 = Math.min(cols - 2, Math.floor(cPos));
   const dr = rPos - r1;
@@ -177,10 +180,20 @@ function renderPatternOverlayDataUrl(
   if (!ctx) return '';
 
   const { min_lat, max_lat, min_lon, max_lon } = snap;
-  const latToY = (lat: number) => ((max_lat - lat) / (max_lat - min_lat)) * height;
+  // Exact EPSG:3857 Web Mercator projection so 500mb contours, jet arrows, and the 850mb 0°C freezing line
+  // align pixel-for-pixel with Leaflet's OpenStreetMap basemap (eliminating ~52 mi latitudinal drift!)
+  const latToMercY = (lat: number) => {
+    const rad = (lat * Math.PI) / 180;
+    return Math.log(Math.tan(Math.PI / 4 + rad / 2));
+  };
+  const mercYToLat = (y: number) => ((2 * Math.atan(Math.exp(y)) - Math.PI / 2) * 180) / Math.PI;
+  const mercNorth = latToMercY(max_lat);
+  const mercSouth = latToMercY(min_lat);
+  const mercSpan = mercNorth - mercSouth || 1e-6;
+  const latToY = (lat: number) => ((mercNorth - latToMercY(lat)) / mercSpan) * height;
   const lonToX = (lon: number) => ((lon - min_lon) / (max_lon - min_lon)) * width;
 
-  // 1. Full 1px-per-pixel bicubic smooth raster (zero stair-stepping / zero boxy blocks!)
+  // 1. Full 1px-per-pixel bicubic smooth raster in Web Mercator Y
   const img = ctx.createImageData(width, height);
   const getter =
     mode === 'upper_air'
@@ -190,7 +203,7 @@ function renderPatternOverlayDataUrl(
         : (p: LongRangeGridPoint) => p.precip_in;
 
   for (let py = 0; py < height; py++) {
-    const lat = max_lat - ((py + 0.5) / height) * (max_lat - min_lat);
+    const lat = mercYToLat(mercNorth - ((py + 0.5) / height) * mercSpan);
     const rowOff = py * width * 4;
     for (let px = 0; px < width; px++) {
       const lon = min_lon + ((px + 0.5) / width) * (max_lon - min_lon);
@@ -206,7 +219,7 @@ function renderPatternOverlayDataUrl(
   }
   ctx.putImageData(img, 0, 0);
 
-  // 2. High-resolution anti-aliased marching-squares iso-contours
+  // 2. High-resolution anti-aliased marching-squares iso-contours (in matching Web Mercator Y)
   const drawIsoLine = (
     fieldGetter: (p: LongRangeGridPoint) => number,
     levels: number[],
@@ -220,7 +233,7 @@ function renderPatternOverlayDataUrl(
     const gridVals: number[][] = [];
     for (let j = 0; j <= ny; j++) {
       const row: number[] = [];
-      const lat = max_lat - (j / ny) * (max_lat - min_lat);
+      const lat = mercYToLat(mercNorth - (j / ny) * mercSpan);
       for (let i = 0; i <= nx; i++) {
         const lon = min_lon + (i / nx) * (max_lon - min_lon);
         row.push(sampleGrid(snap, lat, lon, fieldGetter));
@@ -727,11 +740,22 @@ export function LongRangePage({
     tl.bringToBack();
 
     const group = L.layerGroup().addTo(map);
+    const ro = new ResizeObserver(() => {
+      map.invalidateSize({ animate: false });
+    });
+    ro.observe(mapDivRef.current);
     mapRef.current = map;
     tileLayerRef.current = tl;
     overlayLayerRef.current = group;
     return () => {
-      map.remove();
+      ro.disconnect();
+      try {
+        map.stop();
+        map.off();
+        map.remove();
+      } catch {
+        // ignore leaflet teardown race
+      }
       mapRef.current = null;
       tileLayerRef.current = null;
       overlayLayerRef.current = null;
@@ -861,7 +885,7 @@ export function LongRangePage({
       fillOpacity: 1,
       pane: 'synopticMarkerPane',
     }).addTo(group);
-    pin.bindTooltip(`${data.location.name}, ${data.location.state}`, {
+    pin.bindTooltip(`${escapeHtml(data.location.name)}, ${escapeHtml(data.location.state)}`, {
       direction: 'top',
       offset: [0, -6],
       permanent: !compact,

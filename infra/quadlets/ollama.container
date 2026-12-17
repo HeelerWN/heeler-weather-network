@@ -11,6 +11,7 @@ ContainerName=ollama
 
 # Bind strictly to localhost (never expose unauthenticated Ollama to LAN)
 PublishPort=127.0.0.1:11434:11434
+Network=weather_ai.network
 
 # Shared SELinux label (:z) so optional ollama-aux can safely mount the same model store
 Volume=/mnt/heeler-data/ollama:/root/.ollama:z

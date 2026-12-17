@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { escapeHtml } from '../utils/sanitize';
 import L from 'leaflet';
 import { Flame, ExternalLink, Search, Ban, Wind } from 'lucide-react';
 import { api } from '../api';
@@ -228,8 +229,8 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
                         const ban = Boolean(feat?.properties?.burn_ban);
                         layer.bindTooltip(
                           `<div class="space-y-0.5">
-                            <div class="font-bold text-white">${name} County, AR</div>
-                            <div>Wildfire Danger: <strong>${risk}</strong></div>
+                            <div class="font-bold text-white">${escapeHtml(name)} County, AR</div>
+                            <div>Wildfire Danger: <strong>${escapeHtml(risk)}</strong></div>
                             <div>Burn Ban: <strong class="${ban ? 'text-rose-400' : 'text-emerald-300'}">${ban ? 'ACTIVE BURN BAN' : 'No Burn Ban'}</strong></div>
                           </div>`,
                           { className: 'heeler-tooltip', sticky: true }
@@ -279,7 +280,7 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
               />
             </div>
 
-            <div className="lg:col-span-4 space-y-4">
+            <div className={`${viewMode === 'desktop' ? 'lg:col-span-4' : ''} space-y-4`}>
               {/* Official Risk Level Definitions */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 space-y-2.5">
                 <h3 className="font-bold text-sm text-slate-900 dark:text-white">

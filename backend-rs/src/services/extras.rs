@@ -85,7 +85,7 @@ fn parse_spc_csv(csv: &str, kind: &str, out: &mut Vec<StormReport>) {
         }
 
         let raw_time = parts[0].trim();
-        let time_utc = if raw_time.len() == 4 {
+        let time_utc = if raw_time.len() == 4 && raw_time.bytes().all(|b| b.is_ascii_digit()) {
             format!("{}:{}Z", &raw_time[0..2], &raw_time[2..4])
         } else {
             raw_time.to_string()
@@ -102,7 +102,11 @@ fn parse_spc_csv(csv: &str, kind: &str, out: &mut Vec<StormReport>) {
             }
             "hail" => {
                 if let Ok(hundredths) = raw_mag.parse::<f64>() {
-                    format!("{:.2}\" hail", hundredths / 100.0)
+                    if hundredths.is_finite() && hundredths > 0.0 {
+                        format!("{:.2}\" hail", hundredths / 100.0)
+                    } else {
+                        "Hail".into()
+                    }
                 } else {
                     "Hail".into()
                 }
@@ -577,7 +581,17 @@ pub async fn fetch_air_quality(
     };
 
     let cur = val.get("current").cloned().unwrap_or(Value::Null);
-    let us_aqi = cur.get("us_aqi").and_then(|v| v.as_f64()).unwrap_or(25.0).round() as i32;
+    let Some(raw_aqi) = cur
+        .get("us_aqi")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    else {
+        if let Some(stale) = cache.get_stale::<AirQualityResponse>(&key) {
+            return Ok(stale);
+        }
+        return Err(anyhow::anyhow!("Open-Meteo air-quality response missing valid us_aqi"));
+    };
+    let us_aqi = raw_aqi.round().max(0.0) as i32;
     let pm2_5 = cur.get("pm2_5").and_then(|v| v.as_f64()).map(|v| (v * 10.0).round() / 10.0);
     let pm10 = cur.get("pm10").and_then(|v| v.as_f64()).map(|v| (v * 10.0).round() / 10.0);
     let ozone_ugm3 = cur.get("ozone").and_then(|v| v.as_f64()).map(|v| (v * 10.0).round() / 10.0);
@@ -629,9 +643,20 @@ pub async fn fetch_epa_uv_or_estimate(
         .collect();
     let city_slug = clean_city.trim().replace(' ', "%20");
     let st = state.trim().to_uppercase();
-    let key = format!("epa_uv:v1:{}:{}", clean_city.trim().to_lowercase(), st);
+    let now_utc = Utc::now();
+    let off = crate::services::solar::us_central_offset_hours_utc(now_utc);
+    let now_local = now_utc + chrono::Duration::hours(off as i64);
+    let local_date_str = now_local.format("%Y-%m-%d").to_string();
+    let local_hr_now = chrono::Timelike::hour(&now_local);
+    let key = format!("epa_uv:v2:{}:{}:{}", clean_city.trim().to_lowercase(), st, local_date_str);
 
-    if let Some(cached) = cache.get_fresh::<EpaUvSummary>(&key) {
+    if let Some(mut cached) = cache.get_fresh::<EpaUvSummary>(&key) {
+        // Always recompute current_uv for the live local hour instead of freezing a 6h-old reading!
+        if let Some((_, u)) = cached.hourly_uv.iter().find(|(h, _)| *h == local_hr_now) {
+            cached.current_uv = *u;
+        } else {
+            cached.current_uv = 0.0;
+        }
         return cached;
     }
 
@@ -696,7 +721,7 @@ fn parse_epa_uv_rows(rows: &[Value]) -> Option<EpaUvSummary> {
         return None;
     }
     let now_utc = Utc::now();
-    let off = crate::services::solar::us_central_offset_hours(now_utc.date_naive());
+    let off = crate::services::solar::us_central_offset_hours_utc(now_utc);
     let local_hr = (now_utc + chrono::Duration::hours(off as i64)).hour();
     let current_uv = hourly
         .iter()
@@ -714,12 +739,14 @@ fn parse_epa_uv_rows(rows: &[Value]) -> Option<EpaUvSummary> {
 fn estimate_clear_sky_uv(lat: f64, lon: f64) -> EpaUvSummary {
     use chrono::{Datelike, Timelike};
     let now_utc = Utc::now();
-    let d = now_utc.date_naive();
+    let off_i = crate::services::solar::us_central_offset_hours_utc(now_utc);
+    let now_local = now_utc + chrono::Duration::hours(off_i as i64);
+    let d = now_local.date_naive();
     let doy = d.ordinal() as f64;
     let decl = (-23.44_f64).to_radians() * ((2.0 * std::f64::consts::PI / 365.0) * (doy + 10.0)).cos();
     let lat_r = lat.to_radians();
-    let off = crate::services::solar::us_central_offset_hours(d) as f64;
-    let local_hr_now = (now_utc + chrono::Duration::hours(off as i64)).hour();
+    let off = off_i as f64;
+    let local_hr_now = now_local.hour();
 
     let mut hourly = Vec::new();
     let mut max_uv = 0.0_f64;

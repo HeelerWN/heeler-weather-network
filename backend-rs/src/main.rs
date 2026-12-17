@@ -169,7 +169,6 @@ impl TrafficState {
         );
         self.today_pings = self.today_pings.saturating_add(1);
 
-        let mut must_persist = false;
         if self.today_unique.len() < 100_000 && self.today_unique.insert(sid.to_string()) {
             match client {
                 "desktop_app" => self.today_desktop_app += 1,
@@ -177,7 +176,6 @@ impl TrafficState {
                 "mobile_web" => self.today_mobile_web += 1,
                 _ => self.today_desktop_web += 1,
             }
-            must_persist = true;
         }
 
         let active_now = self
@@ -188,10 +186,10 @@ impl TrafficState {
         if active_now > self.today_peak_active {
             self.today_peak_active = active_now;
             self.today_peak_at = Some(clock);
-            must_persist = true;
         }
 
-        if must_persist || now_ts.saturating_sub(self.last_persisted_ts) >= 15 {
+        // Always enforce 15s SQLite write throttle to prevent write-amplification DoS on random sids
+        if now_ts.saturating_sub(self.last_persisted_ts) >= 15 {
             self.last_persisted_ts = now_ts;
             Some(self.daily_record())
         } else {
@@ -271,6 +269,70 @@ impl TrafficState {
     }
 }
 
+/// Ephemeral in-memory salted rate limiter (Zero-Tracker compliant: raw IPs are hashed with
+/// a process-lifetime random salt and NEVER persisted to SQLite or disk).
+struct EphemeralRateLimiter {
+    salt: [u8; 32],
+    buckets: std::sync::Mutex<std::collections::HashMap<([u8; 32], &'static str), Vec<i64>>>,
+}
+
+impl EphemeralRateLimiter {
+    fn new() -> Self {
+        let mut salt = [0u8; 32];
+        use rand_core::{OsRng, RngCore};
+        OsRng.fill_bytes(&mut salt);
+        Self {
+            salt,
+            buckets: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn check_and_record(&self, headers: &HeaderMap, scope: &'static str, max_hits: usize, window_secs: i64) -> bool {
+        use sha2::{Digest, Sha256};
+        let raw_ip = if headers.contains_key("cf-ray") {
+            headers.get("cf-connecting-ip")
+        } else {
+            None
+        }
+        .or_else(|| headers.get("x-forwarded-for"))
+        .or_else(|| headers.get("x-real-ip"))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or("unknown").trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local-loopback");
+
+        let mut h = Sha256::new();
+        h.update(&self.salt);
+        h.update(raw_ip.as_bytes());
+        let key: [u8; 32] = h.finalize().into();
+
+        let now = Utc::now().timestamp();
+        let Ok(mut map) = self.buckets.lock() else {
+            return false;
+        };
+        if map.len() > 8192 {
+            map.retain(|_, v| {
+                v.retain(|&t| now - t <= window_secs);
+                !v.is_empty()
+            });
+        }
+        let hits = map.entry((key, scope)).or_default();
+        hits.retain(|&t| now - t <= window_secs);
+        if hits.len() >= max_hits {
+            return false;
+        }
+        hits.push(now);
+        true
+    }
+}
+
+fn is_proxied_request(headers: &HeaderMap) -> bool {
+    headers.contains_key("cf-connecting-ip")
+        || headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-real-ip")
+        || headers.contains_key("cf-ray")
+}
+
 struct AppState {
     cfg: AppConfig,
     http: Client,
@@ -281,6 +343,7 @@ struct AppState {
     last_auto_refresh: RwLock<Option<String>>,
     last_verification_run: RwLock<Option<String>>,
     traffic: RwLock<TrafficState>,
+    rate_limiter: EphemeralRateLimiter,
     radar_sem: Arc<tokio::sync::Semaphore>,
     domain_geojson: Arc<Value>,
 }
@@ -510,6 +573,7 @@ async fn main() -> anyhow::Result<()> {
         last_auto_refresh: RwLock::new(None),
         last_verification_run: RwLock::new(None),
         traffic: RwLock::new(initial_traffic),
+        rate_limiter: EphemeralRateLimiter::new(),
         radar_sem: Arc::new(tokio::sync::Semaphore::new(4)),
         domain_geojson,
     });
@@ -554,14 +618,15 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/about", get(about_handler))
         .route("/api/snapshot", get(snapshot_handler))
         .route("/api/feedback", post(feedback_submit_handler))
-        .route("/api/admin/feedback", get(admin_feedback_list_handler))
         .route("/api/ping", post(ping_handler))
-        .route("/api/admin/traffic", get(admin_traffic_handler))
         .route("/api/push/vapid-key", get(push_vapid_key_handler))
         .route("/api/push/subscribe", post(push_subscribe_handler))
         .route("/api/push/unsubscribe", post(push_unsubscribe_handler))
         .route("/api/push/test", post(push_test_handler))
         .layer(cors)
+        // Local-only admin routes sit OUTSIDE wildcard CORS so browser pages cannot read PII cross-origin
+        .route("/api/admin/feedback", get(admin_feedback_list_handler))
+        .route("/api/admin/traffic", get(admin_traffic_handler))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
@@ -580,16 +645,18 @@ async fn main() -> anyhow::Result<()> {
                 get(move || {
                     let sw_path = sw_path.clone();
                     async move {
-                        let body = tokio::fs::read_to_string(&sw_path)
-                            .await
-                            .unwrap_or_default();
-                        (
-                            [
-                                (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-                                (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
-                            ],
-                            body,
-                        )
+                        match tokio::fs::read_to_string(&sw_path).await {
+                            Ok(body) => (
+                                StatusCode::OK,
+                                [
+                                    (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+                                    (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
+                                ],
+                                body,
+                            )
+                                .into_response(),
+                            Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "sw.js unavailable").into_response(),
+                        }
                     }
                 }),
             )
@@ -917,8 +984,8 @@ async fn aqi_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<AqiQuery>,
 ) -> impl IntoResponse {
-    let lat = q.lat.unwrap_or(35.0726).clamp(32.0, 37.5);
-    let lon = q.lon.unwrap_or(-91.8915).clamp(-96.0, -88.5);
+    let lat = q.lat.filter(|v| v.is_finite()).unwrap_or(35.0864).clamp(32.0, 37.5);
+    let lon = q.lon.filter(|v| v.is_finite()).unwrap_or(-91.9043).clamp(-96.0, -88.5);
     match services::extras::fetch_air_quality(&state.http, &state.cache, lat, lon).await {
         Ok(resp) => (StatusCode::OK, Json(json!(resp))),
         Err(e) => {
@@ -968,11 +1035,19 @@ async fn domain_geojson_handler(State(state): State<Arc<AppState>>) -> impl Into
 
 async fn home_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(q): Query<HomeQuery>,
 ) -> impl IntoResponse {
-    // Resolve either arbitrary clicked/searched (lat, lon) or named hub ID
-    let loc = if let (Some(lat), Some(lon)) = (q.lat, q.lon) {
-        if !point_in_domain_bbox(lat, lon) {
+    // Only allow cache-bypass / failover simulation from local non-proxied debugging calls
+    let is_local = !is_proxied_request(&headers);
+    let allow_force_refresh = is_local && q.force_refresh;
+    let allow_simulate_down = is_local && q.simulate_ai_down;
+
+    // Resolve either arbitrary clicked/searched (lat, lon) or named hub ID.
+    // Keep trusted NWS name/county during AI briefing & shared cache write (prevents prompt/cache poisoning),
+    // and overlay caller-requested town label ONLY on the returned response.
+    let (loc, req_name, req_county, req_lat, req_lon) = if let (Some(lat), Some(lon)) = (q.lat, q.lon) {
+        if !lat.is_finite() || !lon.is_finite() || !point_in_domain_bbox(lat, lon) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
@@ -990,30 +1065,27 @@ async fn home_handler(
         .await;
         resolved.lat = lat;
         resolved.lon = lon;
-        if let Some(lbl) = sanitize_place_label(q.label.as_deref()) {
-            resolved.name = lbl;
-        }
-        if let Some(cnty) = sanitize_place_label(q.county.as_deref()) {
-            resolved.county = cnty;
-        }
-        resolved
+        let overlay_name = sanitize_place_label(q.label.as_deref()).unwrap_or_else(|| resolved.name.clone());
+        let overlay_county = sanitize_place_label(q.county.as_deref()).unwrap_or_else(|| resolved.county.clone());
+        (resolved, overlay_name, overlay_county, lat, lon)
     } else {
-        find_location(q.location.as_deref())
+        let l = find_location(q.location.as_deref());
+        let rn = l.name.clone();
+        let rc = l.county.clone();
+        let rla = l.lat;
+        let rlo = l.lon;
+        (l, rn, rc, rla, rlo)
     };
-    let req_name = loc.name.clone();
-    let req_county = loc.county.clone();
-    let req_lat = loc.lat;
-    let req_lon = loc.lon;
 
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
     let cache_key = format!(
         "home:{}:{}:{}",
         loc.id,
-        if q.simulate_ai_down { "failover" } else { "primary" },
+        if allow_simulate_down { "failover" } else { "primary" },
         dp
     );
 
-    if !q.force_refresh {
+    if !allow_force_refresh {
         if let Some(mut cached) = state.cache.get_fresh::<HomeResponse>(&cache_key) {
             // Preserve the exact searched town name, county, and coordinates before live 5-min obs overlay
             cached.location.name = req_name;
@@ -1025,10 +1097,14 @@ async fn home_handler(
         }
     }
 
-    match build_home_forecast(&state, loc, q.simulate_ai_down).await {
-        Ok(resp) => {
-            let ttl = if q.simulate_ai_down { 300 } else { 3600 };
+    match build_home_forecast(&state, loc, allow_simulate_down).await {
+        Ok(mut resp) => {
+            let ttl = if allow_simulate_down { 300 } else { 3600 };
             state.cache.set(&cache_key, &resp, ttl);
+            resp.location.name = req_name;
+            resp.location.county = req_county;
+            resp.location.lat = req_lat;
+            resp.location.lon = req_lon;
             (StatusCode::OK, Json(json!(resp)))
         }
         Err(err) => {
@@ -1275,12 +1351,9 @@ async fn get_cached_domain_alerts(state: &Arc<AppState>, loc: &LocationSpec) -> 
                 .unwrap_or_default(),
         }
     };
-    let county_lc = loc.county.to_lowercase();
-    let name_lc = loc.name.to_lowercase();
     for a in &mut alerts {
-        let area_lc = a.area_desc.to_lowercase();
-        a.local_match = (!county_lc.is_empty() && area_lc.contains(&county_lc))
-            || (!name_lc.is_empty() && area_lc.contains(&name_lc));
+        a.local_match = area_matches_county(&a.area_desc, &loc.county)
+            || (!loc.name.is_empty() && area_matches_county(&a.area_desc, &loc.name));
     }
     alerts
 }
@@ -1571,6 +1644,8 @@ async fn build_home_forecast(
                 &loc,
                 ens.peak_cape,
                 ens.peak_gust_mph,
+                ens.peak_precip_in,
+                ens.min_freezing_level_ft,
                 ens.storm_arrival.clone(),
                 ens.storm_end.clone(),
             );
@@ -1788,7 +1863,7 @@ async fn build_home_forecast(
         }
     };
     let severe_summary =
-        services::ensemble::build_severe_summary(&spc, &loc, 0, 15, None, None);
+        services::ensemble::build_severe_summary(&spc, &loc, 0, 15, 0.0, 18_000.0, None, None);
     let reason = if simulate_ai_down {
         format!("Simulated AI outage — showing automatic {} failover", failover_label)
     } else {
@@ -1936,10 +2011,26 @@ async fn build_precip_response(
         effective_cfg.force_nws_failover = true;
     }
 
-    let top_pts: String = points
-        .iter()
-        .filter(|p| p.in_arkansas)
-        .take(10)
+    // Select top wettest Arkansas towns + statewide regional diversity (Ozarks, Central, Delta, South AR)
+    let mut ar_pts: Vec<&models::PrecipPoint> = points.iter().filter(|p| p.in_arkansas).collect();
+    ar_pts.sort_by(|a, b| {
+        b.most_likely_max_in
+            .partial_cmp(&a.most_likely_max_in)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut picked: Vec<&models::PrecipPoint> = ar_pts.into_iter().take(6).collect();
+    for anchor in ["fayetteville-ar", "little-rock-ar", "jonesboro-ar", "texarkana-ar", "fort-smith-ar"] {
+        if picked.len() >= 10 {
+            break;
+        }
+        if let Some(p) = points.iter().find(|p| p.id == anchor) {
+            if !picked.iter().any(|x| x.id == p.id) {
+                picked.push(p);
+            }
+        }
+    }
+    let top_pts: String = picked
+        .into_iter()
         .map(|p| {
             format!(
                 "{}, {}: likely {}, worst-case {}, type {}",
@@ -2169,7 +2260,7 @@ async fn build_severe_response(
         domain_locations()
             .into_iter()
             .map(|loc| {
-                let s = services::ensemble::build_severe_summary(spc_bundle, &loc, 0, 15, None, None);
+                let s = services::ensemble::build_severe_summary(spc_bundle, &loc, 0, 15, 0.0, 18_000.0, None, None);
                 SeverePoint {
                     id: loc.id,
                     name: loc.name,
@@ -2850,17 +2941,8 @@ async fn feedback_submit_handler(
         _ => "general".to_string(),
     };
 
-    let client_key = headers
-        .get("cf-connecting-ip")
-        .or_else(|| headers.get("x-forwarded-for"))
-        .or_else(|| headers.get("x-real-ip"))
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or("unknown").trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "local-loopback".to_string());
-
-    // Rate limit: max 5 feedback submissions per 15 minutes per IP
-    if state.cache.count_recent_feedback_by_client(&client_key, 900) >= 5 {
+    // Zero-Tracker compliant rate limit: max 5 feedback submissions per 15 min via salted in-memory hash
+    if !state.rate_limiter.check_and_record(&headers, "feedback", 5, 900) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({
@@ -2886,7 +2968,7 @@ async fn feedback_submit_handler(
         &contact,
         &location,
         &message,
-        &client_key,
+        "", // Zero-Tracker policy: never persist raw client IPs to SQLite
         &client_app,
     ) {
         Ok((id, received_at)) => {
@@ -2920,12 +3002,8 @@ async fn admin_feedback_list_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // Strict local-only guard: reject any request proxied through Cloudflare / external reverse proxy
-    let is_proxied = headers.contains_key("cf-connecting-ip")
-        || headers.contains_key("x-forwarded-for")
-        || headers.contains_key("x-real-ip")
-        || headers.contains_key("cf-ray");
-    if is_proxied {
+    // Strict local-only guard: reject any proxied OR cross-origin browser request
+    if is_proxied_request(&headers) || headers.contains_key(header::ORIGIN) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "Localhost access only" })),
@@ -2990,12 +3068,8 @@ async fn admin_traffic_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // Strict local-only guard: reject any request proxied through Cloudflare / external reverse proxy
-    let is_proxied = headers.contains_key("cf-connecting-ip")
-        || headers.contains_key("x-forwarded-for")
-        || headers.contains_key("x-real-ip")
-        || headers.contains_key("cf-ray");
-    if is_proxied {
+    // Strict local-only guard: reject any proxied OR cross-origin browser request
+    if is_proxied_request(&headers) || headers.contains_key(header::ORIGIN) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "Localhost access only" })),
@@ -3022,28 +3096,39 @@ async fn push_vapid_key_handler(State(state): State<Arc<AppState>>) -> impl Into
 
 async fn push_subscribe_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<PushSubscribePayload>,
 ) -> impl IntoResponse {
-    let endpoint = payload.endpoint.trim().to_string();
-    if !endpoint.starts_with("https://") || endpoint.len() > 2048 {
+    if !state.rate_limiter.check_and_record(&headers, "push_sub", 15, 900) {
         return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Invalid push subscription endpoint." })),
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "ok": false, "error": "Too many subscription updates. Please wait a few minutes." })),
         );
     }
+    let endpoint = payload.endpoint.trim().to_string();
     let p256dh = payload.keys.p256dh.trim().to_string();
     let auth = payload.keys.auth.trim().to_string();
-    if p256dh.len() < 40 || auth.len() < 16 {
+    if let Err(e) = services::webpush::validate_push_subscription(&endpoint, &p256dh, &auth) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Invalid push encryption keys." })),
+            Json(json!({ "ok": false, "error": format!("Invalid push subscription: {}", e) })),
+        );
+    }
+    if state.cache.get_push_subscription(&endpoint).is_none()
+        && state.cache.push_subscription_count() >= 5000
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "Push subscription capacity reached." })),
         );
     }
 
-    let county = sanitize_field(payload.county, 60)
-        .trim_end_matches(" County")
-        .trim()
-        .to_string();
+    let raw_county = sanitize_field(payload.county, 60);
+    let county = if raw_county.to_ascii_lowercase().ends_with(" county") {
+        raw_county[..raw_county.len() - " county".len()].trim().to_string()
+    } else {
+        raw_county
+    };
     let location_name = sanitize_field(payload.location_name, 80);
     let raw_scope = payload
         .alert_scope
@@ -3106,8 +3191,15 @@ async fn push_unsubscribe_handler(
 
 async fn push_test_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<PushEndpointPayload>,
 ) -> impl IntoResponse {
+    if !state.rate_limiter.check_and_record(&headers, "push_test", 5, 900) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "ok": false, "error": "Please wait a few minutes before sending another test alert." })),
+        );
+    }
     let Some(sub) = state.cache.get_push_subscription(payload.endpoint.trim()) else {
         return (
             StatusCode::NOT_FOUND,
@@ -3189,6 +3281,9 @@ fn spawn_push_alert_dispatcher(state: Arc<AppState>) {
             let subs = state.cache.list_push_subscriptions();
             if !subs.is_empty() {
                 let alerts = get_cached_domain_alerts(&state, &default_loc).await;
+                let sem = Arc::new(tokio::sync::Semaphore::new(16));
+                let mut tasks = tokio::task::JoinSet::new();
+
                 for alert in &alerts {
                     let is_severe =
                         services::webpush::is_high_priority_push_event(&alert.event, &alert.severity);
@@ -3201,10 +3296,9 @@ fn spawn_push_alert_dispatcher(state: Arc<AppState>) {
                         let matches_county = area_matches_county(&alert.area_desc, &sub.county);
 
                         let should_send = if sub.alert_scope == "statewide_severe" {
-                            is_severe || (matches_county && is_watch_or_warn)
+                            is_severe || is_iem_backup_tornado || (matches_county && is_watch_or_warn)
                         } else {
-                            (matches_county && (is_severe || is_watch_or_warn))
-                                || is_iem_backup_tornado
+                            matches_county && (is_severe || is_watch_or_warn || is_iem_backup_tornado)
                         };
 
                         if !should_send {
@@ -3238,25 +3332,36 @@ fn spawn_push_alert_dispatcher(state: Arc<AppState>) {
                             "urgent": is_severe
                         });
 
-                        match services::webpush::send_webpush(
-                            &state.http,
-                            &state.vapid,
-                            sub,
-                            &payload,
-                            if is_severe { "high" } else { "normal" },
-                        )
-                        .await
-                        {
-                            services::webpush::PushSendOutcome::Delivered => {
-                                state.cache.mark_push_alert_sent(&alert.id, &sub.endpoint);
+                        let st = Arc::clone(&state);
+                        let permit_sem = Arc::clone(&sem);
+                        let sub_owned = sub.clone();
+                        let alert_id = alert.id.clone();
+                        let urgency = if is_severe { "high" } else { "normal" };
+                        tasks.spawn(async move {
+                            let Ok(_permit) = permit_sem.acquire_owned().await else {
+                                return;
+                            };
+                            match services::webpush::send_webpush(
+                                &st.http,
+                                &st.vapid,
+                                &sub_owned,
+                                &payload,
+                                urgency,
+                            )
+                            .await
+                            {
+                                services::webpush::PushSendOutcome::Delivered => {
+                                    st.cache.mark_push_alert_sent(&alert_id, &sub_owned.endpoint);
+                                }
+                                services::webpush::PushSendOutcome::Gone => {
+                                    st.cache.delete_push_subscription(&sub_owned.endpoint);
+                                }
+                                services::webpush::PushSendOutcome::Failed => {}
                             }
-                            services::webpush::PushSendOutcome::Gone => {
-                                state.cache.delete_push_subscription(&sub.endpoint);
-                            }
-                            services::webpush::PushSendOutcome::Failed => {}
-                        }
+                        });
                     }
                 }
+                while tasks.join_next().await.is_some() {}
             }
             tokio::time::sleep(Duration::from_secs(90)).await;
         }

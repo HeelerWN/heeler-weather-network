@@ -409,6 +409,7 @@ pub fn predict_microclimate(
     let mut cw_sum = 0.0;
     let mut calm_cnt = 0.0;
     let mut logd_sum = 0.0;
+    let mut dew_em = [0.0f64; K_MAX];
     let mut dew_valid_cnt = 0usize;
 
     for (i, nb) in neighbors.iter().take(k).enumerate() {
@@ -417,6 +418,7 @@ pub fn predict_microclimate(
         let dw = nb.dew_f.unwrap_or(nb.temp_f - 10.0);
         if nb.dew_f.is_some() {
             dew_valid_cnt += 1;
+            dew_em[i] = 1.0;
         }
         ed[i] = dw;
 
@@ -567,10 +569,12 @@ pub fn predict_microclimate(
     };
 
     let temp_f = if art.enabled {
-        eval_kriging_head(&art.temp_head, &temp_inp).map(|kr_t| {
-            let alpha = art.blend_alpha.clamp(0.0, 1.0);
-            alpha * kr_t + (1.0 - alpha) * idw_topo_temp_f
-        })
+        eval_kriging_head(&art.temp_head, &temp_inp)
+            .filter(|v| v.is_finite())
+            .map(|kr_t| {
+                let alpha = art.blend_alpha.clamp(0.0, 1.0);
+                alpha * kr_t + (1.0 - alpha) * idw_topo_temp_f
+            })
     } else {
         None
     };
@@ -578,10 +582,14 @@ pub fn predict_microclimate(
     let dewpoint_f = if art.dew_enabled && dew_valid_cnt >= 3 {
         let mut dew_inp = temp_inp;
         dew_inp.e_val = ed;
-        eval_kriging_head(&art.dew_head, &dew_inp).map(|kr_d| {
-            let cap_t = temp_f.unwrap_or(idw_topo_temp_f);
-            kr_d.min(cap_t)
-        })
+        // Mask out neighbors missing real dewpoint sensors so fabricated temp-10 never gets Kriging weight
+        dew_inp.em = dew_em;
+        eval_kriging_head(&art.dew_head, &dew_inp)
+            .filter(|v| v.is_finite())
+            .map(|kr_d| {
+                let cap_t = temp_f.unwrap_or(idw_topo_temp_f);
+                kr_d.min(cap_t)
+            })
     } else {
         None
     };

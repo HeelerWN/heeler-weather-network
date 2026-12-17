@@ -19,14 +19,26 @@ __pycache__/
 *.db
 *.db-shm
 *.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+**/radar_cache/
 backend-rs/data/radar_cache
+desktop-config.json
 
-# Secrets & local environment overrides
+# Secrets, Wrangler & local environment overrides
 .env
 .env.*
 *.env
 !*.env.example
-backend-rs/data/vapid_keys.json
+.dev.vars
+.dev.vars.*
+.wrangler/
+*.pem
+*.key
+**/vapid_keys*.json
+**/monitor_push_subs.json
 
 # Local-only host system monitor (never tracked in public repo)
 infra/scripts/ai-monitor.py
@@ -38,6 +50,14 @@ training/data
 training/models
 training/output
 training/checkpoints
+*.pt
+*.pth
+*.gguf
+*.safetensors
+*.onnx
+*.parquet
+*.npz
+*.ckpt
 
 # OS / Editor files
 .DS_Store

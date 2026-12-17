@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { escapeHtml } from '../utils/sanitize';
 import L from 'leaflet';
 import type { DomainGeoJson } from '../types';
 
@@ -430,7 +431,7 @@ export function ArkansasBaseMap({
     });
     if (selectedPoint.label) {
       core.bindTooltip(
-        `<div class="font-bold text-white">${selectedPoint.label}</div><div class="text-[11px] text-cyan-300 font-mono">${selectedPoint.lat.toFixed(2)}°N, ${Math.abs(selectedPoint.lon).toFixed(2)}°W</div>`,
+        `<div class="font-bold text-white">${escapeHtml(selectedPoint.label)}</div><div class="text-[11px] text-cyan-300 font-mono">${selectedPoint.lat.toFixed(2)}°N, ${Math.abs(selectedPoint.lon).toFixed(2)}°W</div>`,
         { className: 'heeler-tooltip', direction: 'top' }
       );
     }

@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import L from 'leaflet';
+import { resolveApiUrl } from '../api';
+import { escapeHtml, safeExternalUrl } from '../utils/sanitize';
 import { AlertTriangle, Clock, ExternalLink, Moon, Radio, RotateCw, ShieldAlert, Sparkles, Thermometer, Wind, Zap } from 'lucide-react';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
 import type { DomainGeoJson, MesoscaleDiscussion, RefsSevereSummary, SevereMapResponse, SeverePoint, ViewMode } from '../types';
@@ -70,7 +72,7 @@ function renderSevereHazard(
   grp: L.LayerGroup
 ) {
   if (showRefs && refs?.overlay_url) {
-    L.imageOverlay(refs.overlay_url, refs.bounds as L.LatLngBoundsExpression, {
+    L.imageOverlay(resolveApiUrl(refs.overlay_url), refs.bounds as L.LatLngBoundsExpression, {
       pane: 'surfacePane',
       opacity: 0.72,
       interactive: false,
@@ -107,7 +109,7 @@ function renderSevereHazard(
       }
     );
     mdLayer.bindTooltip(
-      `<div class="space-y-0.5"><div class="font-bold text-purple-300">${md.title}</div><div class="text-[11px] text-slate-200">${md.concerning}</div>${md.watch_probability ? `<div class="text-[11px] text-amber-300 font-semibold">Watch Prob: ${md.watch_probability}</div>` : ''}</div>`,
+      `<div class="space-y-0.5"><div class="font-bold text-purple-300">${escapeHtml(md.title)}</div><div class="text-[11px] text-slate-200">${escapeHtml(md.concerning)}</div>${md.watch_probability ? `<div class="text-[11px] text-amber-300 font-semibold">Watch Prob: ${escapeHtml(md.watch_probability)}</div>` : ''}</div>`,
       { className: 'heeler-tooltip', sticky: true }
     );
     mdLayer.addTo(grp);
@@ -143,14 +145,22 @@ function renderSevereHazard(
         ? `<div class="text-cyan-300">3km REFS: UH&gt;25 ${p.refs_uh25_pct}% · UH&gt;75 ${p.refs_uh75_pct ?? 0}% · &gt;50dBZ ${p.refs_maxref50_pct ?? 0}%</div>`
         : '';
 
+    const winStr = p.arrival_time
+      ? `${escapeHtml(p.arrival_time)} – ${escapeHtml(p.end_time ?? 'TBD')}`
+      : 'None projected';
+    const capeLine =
+      p.peak_cape_jkg > 0 || p.peak_gust_mph > 0
+        ? `<div class="text-slate-400">CAPE: ${p.peak_cape_jkg} J/kg · Gusts: ${p.peak_gust_mph} mph</div>`
+        : '';
+
     marker.bindTooltip(
       `<div class="space-y-0.5">
-        <div class="font-bold text-white">${p.name}, ${p.state}</div>
+        <div class="font-bold text-white">${escapeHtml(p.name)}, ${escapeHtml(p.state)}</div>
         <div>Official SPC Scale: <strong style="color:${spcLevelMeta(p.spc_category).color}">${spcLevelMeta(p.spc_category).label}</strong></div>
         <div>Probability: <strong class="font-mono text-amber-300">${prob}%</strong> (5% steps)</div>
         <div>Intensity: <strong>${intensityLabel(intensity)}</strong></div>
-        <div class="text-slate-300">Window: ${p.arrival_time ? `${p.arrival_time} – ${p.end_time ?? 'TBD'}` : 'None projected'}</div>
-        <div class="text-slate-400">CAPE: ${p.peak_cape_jkg} J/kg · Gusts: ${p.peak_gust_mph} mph</div>
+        <div class="text-slate-300">Window: ${winStr}</div>
+        ${capeLine}
         ${refsLine}
       </div>`,
       { className: 'heeler-tooltip', direction: 'top' }
@@ -318,14 +328,16 @@ export function SeverePage({
                       </span>
                     )}
                   </div>
-                  <a
-                    href={md.link}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-xs font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
-                  >
-                    Official SPC MD <ExternalLink className="w-3 h-3" />
-                  </a>
+                  {safeExternalUrl(md.link) && (
+                    <a
+                      href={safeExternalUrl(md.link)!}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
+                    >
+                      Official SPC MD <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
                 </div>
                 <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
                   {md.concerning} · <span className="font-normal text-slate-600 dark:text-slate-400">{md.areas_affected}</span>

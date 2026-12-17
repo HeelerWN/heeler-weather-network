@@ -178,7 +178,7 @@ pub struct RefsPrecipSummary {
 
 impl Refs3kmSnapshot {
     pub fn severe_summary(&self, day: u8) -> Option<RefsSevereSummary> {
-        if day > 2 || (day == 2 && !self.has_day2) {
+        if day == 0 || day > 2 || (day == 2 && !self.has_day2) {
             return None;
         }
         let (uh25, uh75, uh150, top_city, maxref50, ltng, cape1000, cape2000, hlcy200, overlay_url) =
@@ -223,6 +223,11 @@ impl Refs3kmSnapshot {
             format!(
                 "Isolated to scattered 3 km rotating storm cores signaled: peak UH >25 at {}%, >50 dBZ cores at {}%{}.",
                 uh25, maxref50, loc_tag
+            )
+        } else if uh25 > 0 || uh75 > 0 || uh150 > 0 {
+            format!(
+                "Low-probability 3 km rotating updraft signal across Arkansas: peak UH >25 at {}%, UH >75 at {}%{}.",
+                uh25, uh75, loc_tag
             )
         } else if hlcy200 >= 50 && cape1000 < 10 {
             format!(

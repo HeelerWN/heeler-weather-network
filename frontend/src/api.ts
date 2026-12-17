@@ -46,9 +46,7 @@ async function fetchWithTimeout(url: string, init?: RequestInit, timeoutMs = 300
 function isStaticApiPath(path: string): boolean {
   return (
     path.startsWith('/api/locations') ||
-    path.startsWith('/api/domain-geojson') ||
-    path.startsWith('/api/radar/meta') ||
-    path.startsWith('/api/push/vapid-key')
+    path.startsWith('/api/domain-geojson')
   );
 }
 
