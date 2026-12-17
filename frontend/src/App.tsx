@@ -1241,18 +1241,45 @@ export function App() {
       </header>
   );
 
-  // Recompute local_match against the user's active county/town/state so Beebe alerts from
-  // /api/alerts NEVER misattribute to Fayetteville/Little Rock, and empty [] clears expired alerts.
+  // Resolve the active county immediately from the matching forecast, searched coords, or hub list
+  // so switching counties never briefly flashes alerts from the previously selected county.
+  const homeMatchesActive = Boolean(
+    homeData &&
+      (customCoords
+        ? Math.abs(homeData.location.lat - customCoords.lat) < 0.08 &&
+          Math.abs(homeData.location.lon - customCoords.lon) < 0.08
+        : homeData.location.id === selectedLoc)
+  );
+  const activeCountyName = homeMatchesActive
+    ? homeData?.location.county
+    : customCoords
+    ? customCoords.county
+    : currentLocObj?.county;
+  const activeTownName = homeMatchesActive
+    ? homeData?.location.name
+    : customCoords
+    ? customCoords.label
+    : currentLocObj?.name;
+  const activeStateCode = homeMatchesActive
+    ? homeData?.location.state ?? 'AR'
+    : customCoords
+    ? 'AR'
+    : currentLocObj?.state ?? 'AR';
+  const activeCountyLabel = activeCountyName
+    ? /\b(county|parish)$/i.test(activeCountyName)
+      ? activeCountyName
+      : `${activeCountyName} ${activeStateCode.toUpperCase() === 'LA' ? 'Parish' : 'County'}`
+    : undefined;
+
+  // Recompute local_match against the user's active county/state so the top AlertBar ONLY shows
+  // messages including the selected county while LiveRadarPanel still receives all domain polygons.
   const effectiveAlerts = useMemo<AlertItem[]>(() => {
     const raw = liveAlerts ?? homeData?.alerts ?? [];
-    const county = homeData?.location.county ?? customCoords?.county;
-    const town = homeData?.location.name ?? customCoords?.label;
-    const st = homeData?.location.state ?? 'AR';
     return raw.map((a) => ({
       ...a,
-      local_match: alertMatchesLocation(a.area_desc, county, town, st),
+      local_match: alertMatchesLocation(a.area_desc, activeCountyName, activeTownName, activeStateCode),
     }));
-  }, [liveAlerts, homeData?.alerts, homeData?.location.county, homeData?.location.name, homeData?.location.state, customCoords?.county, customCoords?.label]);
+  }, [liveAlerts, homeData?.alerts, activeCountyName, activeTownName, activeStateCode]);
 
   return (
     <div className="min-h-screen overflow-x-clip bg-[#f6f3ec] dark:bg-[#141517] text-[#1f1d1a] dark:text-[#edeae3] transition-colors flex flex-col">
@@ -1263,6 +1290,7 @@ export function App() {
             <AlertBar
               alerts={effectiveAlerts}
               locationLabel={locationLabel}
+              countyLabel={activeCountyLabel}
             />
           </div>
           {headerElement}
@@ -1272,6 +1300,7 @@ export function App() {
           <AlertBar
             alerts={effectiveAlerts}
             locationLabel={locationLabel}
+            countyLabel={activeCountyLabel}
           />
           {headerElement}
         </div>

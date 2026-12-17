@@ -1,10 +1,11 @@
-import { useState } from 'react';
-import { AlertTriangle, ChevronDown, ChevronUp, ShieldCheck, Info } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { AlertTriangle, ChevronDown, ChevronUp, Info } from 'lucide-react';
 import type { AlertItem } from '../types';
 
 interface Props {
   alerts: AlertItem[];
   locationLabel: string;
+  countyLabel?: string;
 }
 
 const CATEGORY_STYLES: Record<string, { bar: string; badge: string; label: string }> = {
@@ -29,6 +30,17 @@ const CATEGORY_STYLES: Record<string, { bar: string; badge: string; label: strin
     label: 'STATEMENT',
   },
 };
+
+function alertPriority(a: AlertItem): number {
+  if (a.is_emergency || a.damage_threat === 'CATASTROPHIC') return 0;
+  if (a.damage_threat === 'DESTRUCTIVE') return 1;
+  if (a.damage_threat === 'CONSIDERABLE') return 2;
+  if (a.is_pds) return 3;
+  if (a.category === 'warning') return 4;
+  if (a.category === 'watch') return 5;
+  if (a.category === 'advisory') return 6;
+  return 7;
+}
 
 function alertVisualTier(a: AlertItem): { bar: string; badge: string; label: string; urgent: boolean } {
   if (a.is_emergency || a.damage_threat === 'CATASTROPHIC') {
@@ -67,34 +79,34 @@ function alertVisualTier(a: AlertItem): { bar: string; badge: string; label: str
   return { ...base, urgent: false };
 }
 
-export function AlertBar({ alerts, locationLabel }: Props) {
+export function AlertBar({ alerts, locationLabel, countyLabel }: Props) {
   const [expanded, setExpanded] = useState(false);
 
-  if (alerts.length === 0) {
-    return (
-      <div className="w-full border-b border-emerald-500/25 bg-emerald-50/95 dark:bg-emerald-950/95 text-emerald-900 dark:text-emerald-200 px-4 py-2 text-xs sm:text-sm">
-        <div className="max-w-[1520px] mx-auto flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 font-medium">
-            <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0" />
-            <span>
-              No active NWS Advisories, Watches, Warnings, or Special Weather Statements for Arkansas + 50-mile buffer.
-            </span>
-          </div>
-          <span className="hidden md:inline text-xs opacity-75">NWS Live Feed</span>
-        </div>
-      </div>
-    );
+  const localAlerts = alerts
+    .filter((a) => a.local_match)
+    .sort((a, b) => alertPriority(a) - alertPriority(b));
+
+  useEffect(() => {
+    if (localAlerts.length === 0 && expanded) {
+      setExpanded(false);
+    }
+  }, [localAlerts.length, expanded]);
+
+  // Only show the top warnings bar when the user's selected county is included in an active alert.
+  if (localAlerts.length === 0) {
+    return null;
   }
 
-  const top = alerts[0];
+  const top = localAlerts[0];
   const style = alertVisualTier(top);
-  const localCount = alerts.filter((a) => a.local_match).length;
+  const scopeLabel = countyLabel || locationLabel;
 
   return (
     <div className={`w-full border-b ${style.bar} transition-colors`}>
       <div className="max-w-[1520px] mx-auto px-4 py-2.5">
         <button
           type="button"
+          aria-expanded={expanded}
           onClick={() => setExpanded((e) => !e)}
           className="w-full flex items-center justify-between gap-3 text-left cursor-pointer"
         >
@@ -104,8 +116,7 @@ export function AlertBar({ alerts, locationLabel }: Props) {
               {style.label}
             </span>
             <span className="font-semibold text-sm truncate">
-              {top.event}
-              {top.local_match ? ` — ${locationLabel}` : ''}
+              {top.event} — {scopeLabel}
             </span>
             {top.tornado_detection && (
               <span
@@ -139,7 +150,7 @@ export function AlertBar({ alerts, locationLabel }: Props) {
           </div>
           <div className="flex items-center gap-2 shrink-0 text-xs font-medium">
             <span className="px-2 py-0.5 rounded-full bg-white/10">
-              {alerts.length} Active{localCount > 0 ? ` (${localCount} Local)` : ''}
+              {localAlerts.length} Active
             </span>
             {expanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
           </div>
@@ -147,7 +158,7 @@ export function AlertBar({ alerts, locationLabel }: Props) {
 
         {expanded && (
           <div className="mt-3 pt-3 border-t border-white/15 space-y-3 max-h-96 overflow-y-auto pr-1">
-            {alerts.map((a) => {
+            {localAlerts.map((a) => {
               const s = alertVisualTier(a);
               return (
                 <div
@@ -161,11 +172,9 @@ export function AlertBar({ alerts, locationLabel }: Props) {
                       {s.label}
                     </span>
                     <span className="font-bold text-sm text-white">{a.event}</span>
-                    {a.local_match && (
-                      <span className="px-1.5 py-0.5 rounded bg-cyan-500/25 text-cyan-200 font-semibold">
-                        Affects {locationLabel}
-                      </span>
-                    )}
+                    <span className="px-1.5 py-0.5 rounded bg-cyan-500/25 text-cyan-200 font-semibold">
+                      Includes {scopeLabel}
+                    </span>
                     {a.damage_threat && (
                       <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/30 text-fuchsia-200 font-bold uppercase text-[10px]">
                         Threat: {a.damage_threat}
