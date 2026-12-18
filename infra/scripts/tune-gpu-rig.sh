@@ -120,9 +120,9 @@ case "${MODE}" in
     apply_tuning reset
     ;;
   --install)
-    SCRIPT_ABS="$(readlink -f "$0")"
     apply_tuning apply
-    cat >/etc/systemd/system/heeler-gpu-tune.service <<EOF
+    install -m 0755 -o root -g root "$0" /usr/local/sbin/heeler-gpu-tune
+    cat >/etc/systemd/system/heeler-gpu-tune.service <<'EOF'
 [Unit]
 Description=Heeler Weather Network Conservative GPU & CPU Tuner
 After=nvidia-persistenced.service multi-user.target
@@ -130,15 +130,15 @@ Wants=nvidia-persistenced.service
 
 [Service]
 Type=oneshot
-ExecStart=${SCRIPT_ABS}
+ExecStart=/usr/local/sbin/heeler-gpu-tune
 RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    systemctl enable heeler-gpu-tune.service
-    echo "Installed and enabled /etc/systemd/system/heeler-gpu-tune.service"
+    systemctl enable --now heeler-gpu-tune.service
+    echo "Installed and started /etc/systemd/system/heeler-gpu-tune.service (/usr/local/sbin/heeler-gpu-tune)"
     ;;
   apply|"")
     apply_tuning apply
