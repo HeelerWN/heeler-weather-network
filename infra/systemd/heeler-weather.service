@@ -11,7 +11,7 @@ ExecStart="/home/HeelerWN/Desktop/HeelerWN AI systm/backend-rs/target/release/he
 Environment=HEELER_BIND_ADDR=127.0.0.1:8000
 Environment=HEELER_OLLAMA_URL=http://127.0.0.1:11434
 Environment=HEELER_OLLAMA_SURGE_URL=http://127.0.0.1:11435
-Environment=HEELER_OLLAMA_PRIMARY_SLOTS=3
+Environment=HEELER_OLLAMA_PRIMARY_SLOTS=4
 Environment=HEELER_PRIMARY_MODEL=heeler-met:14b-v3
 Environment=HEELER_SURGE_MODEL=heeler-met-surge:7b
 Environment=HEELER_FALLBACK_MODELS=gemma4:26b,qwen3.6:35b,qwen3.5:4b
