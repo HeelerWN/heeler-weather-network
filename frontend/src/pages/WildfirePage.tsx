@@ -4,6 +4,7 @@ import L from 'leaflet';
 import { Flame, ExternalLink, Search, Ban, Wind, Satellite } from 'lucide-react';
 import { api } from '../api';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
+import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
 import type { AirQualityResponse, DomainGeoJson, GoesResponse, SpcFireWeatherResponse, ViewMode, WildfireResponse } from '../types';
 
 function spcFireStyle(labelOrDn: string | number): { label: string; stroke: string; fill: string } {
@@ -238,10 +239,20 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
         </div>
       )}
 
+      {loading && data && (
+        <ForecastUpdatingBanner
+          accent="orange"
+          message="Refreshing Arkansas Wildfire Danger & Burn Bans..."
+          detail="Updating Arkansas Forestry 75-county ratings, SPC Fire Weather, and GOES-19 thermal hotspots..."
+        />
+      )}
+
       {loading && !data ? (
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-12 text-center text-sm text-slate-400">
-          Loading live Arkansas Department of Agriculture county wildfire & burn ban data...
-        </div>
+        <ForecastLoadingCard
+          accent="orange"
+          title="Loading Arkansas Wildfire Danger & Burn Bans..."
+          detail="Fetching live Arkansas Department of Agriculture 75-county wildfire ratings, county burn bans, SPC Day 1–2 Fire Weather outlooks, NOAA GOES-19 active thermal hotspots, and EPA AirNow AQI..."
+        />
       ) : (
         data && (
           <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-12' : 'grid-cols-1'} gap-5`}>

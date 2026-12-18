@@ -4,6 +4,7 @@ import { resolveApiUrl } from '../api';
 import { escapeHtml, safeExternalUrl } from '../utils/sanitize';
 import { AlertTriangle, CalendarRange, Clock, Droplets, ExternalLink, Moon, Radio, RotateCw, ShieldAlert, Sparkles, Thermometer, Wind, Zap } from 'lucide-react';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
+import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
 import type {
   DomainGeoJson,
   MesoscaleDiscussion,
@@ -699,11 +700,20 @@ export function SeverePage({
       {/* DAYS 4–8 EXTENDED SEVERE VIEW (Hybrid Official NOAA SPC Day 4–8 + Independent Heeler Ingredients) */}
       {isExtended ? (
         loading && !extendedData ? (
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-8 text-center text-sm text-slate-500">
-            Loading Official NOAA SPC Day 4–8 Outlooks &amp; 3-Center Severe Ingredients (ECMWF IFS · GFS · GEM)…
-          </div>
+          <ForecastLoadingCard
+            accent="amber"
+            title="Preparing Days 4–8 Extended Severe Weather Outlook..."
+            detail="Loading official NOAA SPC Day 4–8 outlooks, 3-center global severe consensus (ECMWF IFS · NOAA GFS · Canadian GEM), and Arkansas meteorology AI briefing..."
+          />
         ) : extendedData && activeExtDay ? (
           <div className="space-y-5">
+            {loading && (
+              <ForecastUpdatingBanner
+                accent="amber"
+                message="Refreshing Days 4–8 Extended Severe Outlook..."
+                detail="Updating SPC Day 4–8 areas and 3-center global severe consensus..."
+              />
+            )}
             {/* Explicit Greater Forecast Uncertainty Past Days 1–3 Banner */}
             <div className="rounded-xl border-2 border-amber-500/65 bg-amber-500/12 dark:bg-amber-950/35 px-4 py-3.5 flex items-start gap-3">
               <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
@@ -1215,6 +1225,13 @@ export function SeverePage({
         ) : null
       ) : (
       <>
+      {loading && data && (
+        <ForecastUpdatingBanner
+          accent="rose"
+          message={`Loading Day ${outlookDay} Severe Weather Outlook...`}
+          detail="Updating SPC convective polygons, storm-scale CAPE/helicity diagnostics, and AI severe discussion..."
+        />
+      )}
       {/* SPC Hatched Significant Severe Alert Banner */}
       {stormEnv?.significant_severe && (
         <div className="rounded-xl border-2 border-rose-500/70 bg-rose-500/15 dark:bg-rose-950/50 px-4 py-3 flex items-start gap-3">
@@ -1453,9 +1470,11 @@ export function SeverePage({
       )}
 
       {loading && !data ? (
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-12 text-center text-sm text-slate-400">
-          Analyzing convective parameters and SPC/NWP severe probabilities across Arkansas + 50 miles...
-        </div>
+        <ForecastLoadingCard
+          accent="rose"
+          title={`Preparing Day ${outlookDay} Severe Weather Outlook across Arkansas...`}
+          detail="Analyzing official NOAA SPC convective outlooks, Mesoscale Discussions, UCAR GFS/RAP CAPE & helicity, 3 km NOAA REFS supercell rotation swaths, and local AI severe discussion..."
+        />
       ) : (
         data && (
           <>

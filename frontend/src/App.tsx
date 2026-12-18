@@ -24,6 +24,7 @@ import { api, resolveApiUrl } from './api';
 import { ARKANSAS_PLACES } from './data/arkansasPlaces';
 import { AlertBar } from './components/AlertBar';
 import { DesktopUpdateBanner, DesktopUpdateInfo } from './components/DesktopUpdateBanner';
+import { ForecastLoadingCard, ForecastUpdatingBanner } from './components/ForecastLoadingState';
 import { LocationSearch } from './components/LocationSearch';
 import { alertMatchesLocation, safeStorageGet, safeStorageSet } from './utils/sanitize';
 import {
@@ -799,7 +800,12 @@ export function App() {
           if (!cancelled && !silent) setPrecipLoading(false);
         });
     };
-    load(Boolean(precipData));
+    const samePrecipCached = Boolean(
+      precipData &&
+        precipData.timeframe === precipTimeframe &&
+        precipData.precip_type === precipType
+    );
+    load(samePrecipCached);
     if (!tabVisible) return () => { cancelled = true; };
     const id = window.setInterval(() => load(true), 900_000); // Silent 15-min refresh
     return () => {
@@ -1380,28 +1386,36 @@ export function App() {
         {activeTab === 'home' && (
           <>
             {homeLoading && !homeData ? (
-              <div className="rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-14 text-center space-y-3">
-                <RefreshCw className="w-7 h-7 text-[#5b9ac0] animate-spin mx-auto" />
-                <p className="text-sm font-semibold text-[#3d3933] dark:text-[#e6e2da]">
-                  Preparing local probabilistic forecast for {locationLabel}...
-                </p>
-              </div>
+              <ForecastLoadingCard
+                accent="sky"
+                title={`Preparing local probabilistic forecast for ${locationLabel}...`}
+                detail="Blending 8 physics & dual-AI models, 182-member ensembles, live Arkansas ASOS/ARDOT stations, and local AI briefing..."
+              />
             ) : homeError && !homeData ? (
               <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 text-sm text-rose-300">
                 Failed to load forecast: {homeError}
               </div>
             ) : (
               homeData && (
-                <HomePage
-                  data={homeData}
-                  liveAlerts={effectiveAlerts}
-                  aqi={aqiData}
-                  dark={dark}
-                  viewMode={effectiveViewMode}
-                  domainGeo={domainGeo}
-                  onSelectPoint={handleSelectMapPoint}
-                  onOpenSevereTab={() => setActiveTab('severe')}
-                />
+                <div className="space-y-4">
+                  {homeLoading && (
+                    <ForecastUpdatingBanner
+                      accent="sky"
+                      message={`Updating forecast for ${locationLabel}...`}
+                      detail="Loading live local station readings & multi-model forecast..."
+                    />
+                  )}
+                  <HomePage
+                    data={homeData}
+                    liveAlerts={effectiveAlerts}
+                    aqi={aqiData}
+                    dark={dark}
+                    viewMode={effectiveViewMode}
+                    domainGeo={domainGeo}
+                    onSelectPoint={handleSelectMapPoint}
+                    onOpenSevereTab={() => setActiveTab('severe')}
+                  />
+                </div>
               )
             )}
           </>
@@ -1410,9 +1424,11 @@ export function App() {
         {activeTab !== 'home' && (
           <Suspense
             fallback={
-              <div className="rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-12 text-center text-sm text-[#6d665b] dark:text-[#98938a]">
-                Loading view...
-              </div>
+              <ForecastLoadingCard
+                accent="sky"
+                title="Loading forecast view..."
+                detail="Initializing Arkansas weather map and live model overlays..."
+              />
             }
           >
             {activeTab === 'precip' && (

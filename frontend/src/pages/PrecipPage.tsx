@@ -4,6 +4,7 @@ import { AlertTriangle, CloudRain, Droplets, ExternalLink, Snowflake, Sparkles, 
 import { api, resolveApiUrl } from '../api';
 import { escapeHtml, safeExternalUrl } from '../utils/sanitize';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
+import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
 import type {
   DomainGeoJson,
   PrecipMapResponse,
@@ -823,6 +824,14 @@ export function PrecipPage({
         </div>
       )}
 
+      {loading && data && (
+        <ForecastUpdatingBanner
+          accent="cyan"
+          message={`Updating ${tfLabel} precipitation outlook...`}
+          detail="Recalculating Most-Likely & Worst-Case accumulation surfaces and local AI discussion..."
+        />
+      )}
+
       {/* AI Precipitation Discussion */}
       {data && (
         <div className="rounded-xl border border-cyan-500/30 bg-cyan-950/20 dark:bg-cyan-950/30 px-4 py-3 flex items-start gap-2.5 text-sm">
@@ -832,9 +841,11 @@ export function PrecipPage({
       )}
 
       {loading && !data ? (
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-12 text-center text-sm text-slate-400">
-          Computing multi-model precipitation ranges across Arkansas + 50-mile buffer...
-        </div>
+        <ForecastLoadingCard
+          accent="cyan"
+          title={`Preparing ${tfLabel} precipitation forecast across Arkansas...`}
+          detail="Computing multi-model Most-Likely & Worst-Case accumulation surfaces, WPC Excessive Rainfall & Winter Severity outlooks, 3 km NOAA REFS storm-scale rainfall, and live river gauges..."
+        />
       ) : (
         data && (
           <>

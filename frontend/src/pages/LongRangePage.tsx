@@ -21,6 +21,7 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import L from 'leaflet';
+import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
 import type {
   DomainGeoJson,
   LongRangeGridPoint,
@@ -1654,16 +1655,11 @@ export function LongRangePage({
 
   if (loading && !data) {
     return (
-      <div className="space-y-4">
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 animate-pulse">
-          <div className="h-6 w-72 bg-slate-200 dark:bg-slate-800 rounded mb-3" />
-          <div className="h-4 w-full max-w-xl bg-slate-200 dark:bg-slate-800 rounded mb-6" />
-          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-            <div className="xl:col-span-5 h-80 bg-slate-200 dark:bg-slate-800 rounded-xl" />
-            <div className="xl:col-span-7 h-80 bg-slate-200 dark:bg-slate-800 rounded-xl" />
-          </div>
-        </div>
-      </div>
+      <ForecastLoadingCard
+        accent="indigo"
+        title="Preparing Days 8–14 Long Range Pattern Outlook..."
+        detail="Blending 203 ensemble members across 4 global centers (ECMWF IFS/AIFS, NOAA GEFS/AI-GEFS, Canadian GEPS, UKMO), 500mb upper-air steering, NOAA CPC AO/NAO/PNA teleconnections, and 103-member Arkansas snow potential..."
+      />
     );
   }
 
@@ -1701,6 +1697,13 @@ export function LongRangePage({
 
   return (
     <div className="space-y-4">
+      {loading && (
+        <ForecastUpdatingBanner
+          accent="indigo"
+          message="Updating Days 8–14 Long Range Pattern Outlook..."
+          detail="Recalculating 203-member ensemble spread, Arkansas snow potential, and AI briefing..."
+        />
+      )}
       {/* Top Status & 6-Hour Schedule Header */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-sm">
         <div className="flex flex-wrap items-start justify-between gap-3">

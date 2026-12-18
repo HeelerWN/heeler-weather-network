@@ -1,6 +1,7 @@
 import L from 'leaflet';
 import { SunMedium, ExternalLink } from 'lucide-react';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
+import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
 import type { DomainGeoJson, DroughtResponse, ViewMode } from '../types';
 
 interface Props {
@@ -49,10 +50,20 @@ export function DroughtPage({ data, loading, dark, viewMode, domainGeo, onSelect
         </a>
       </div>
 
+      {loading && data && (
+        <ForecastUpdatingBanner
+          accent="amber"
+          message="Refreshing U.S. Drought Monitor polygons..."
+          detail="Checking latest official D0–D4 drought boundaries across Arkansas + 50 miles..."
+        />
+      )}
+
       {loading && !data ? (
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-12 text-center text-sm text-slate-400">
-          Loading U.S. Drought Monitor polygons for Arkansas + 50-mile domain...
-        </div>
+        <ForecastLoadingCard
+          accent="amber"
+          title="Loading Arkansas Drought Monitor Outlook..."
+          detail="Fetching official U.S. Drought Monitor (D0–D4) GIS polygons across Arkansas and the 50-mile border domain..."
+        />
       ) : (
         data && (
           <ArkansasBaseMap
