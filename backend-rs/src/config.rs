@@ -66,7 +66,7 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .filter(|&n: &usize| n >= 1)
-                .unwrap_or(3),
+                .unwrap_or(4),
             primary_model: env::var("HEELER_PRIMARY_MODEL").unwrap_or_else(|_| "heeler-met:14b-v3".into()),
             surge_model: env::var("HEELER_SURGE_MODEL").unwrap_or_else(|_| "heeler-met-surge:7b".into()),
             fallback_models,

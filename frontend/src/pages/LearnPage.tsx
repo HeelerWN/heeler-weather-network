@@ -1601,8 +1601,8 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
               Our plain-English briefings are written by two custom Arkansas-trained FOSS meteorologist LLMs (
-              <strong>heeler-met:14b-v3</strong> primary across 3× parallel GPU slots + dedicated{' '}
-              <strong>heeler-met-surge:7b</strong> overflow analyst for severe weather traffic spikes) trained on all 6
+              <strong>heeler-met:14b-v3</strong> primary across 4× parallel GPU slots + dedicated{' '}
+              <strong>heeler-met-surge:7b</strong> (4× overflow slots for severe weather traffic spikes) trained on all 6
               bordering Arkansas NWS forecast offices, SPC/WPC discussions, and live weather balloon soundings.
             </p>
           </div>
