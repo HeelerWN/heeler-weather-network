@@ -86,9 +86,9 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
           microclimate model (trained on 487,433 3-year Arkansas station-hours + 1 km USGS 3DEP DEM topography and verified on
           8 completely unseen Arkansas stations) guarded by a strict 6-gate automated spatial/dewpoint/model quality-control engine (with graduated 4–15 mile 2.5km
           terrain blending, FAA-only wind protection, and 30-day Arkansas verification), pairs them directly with official NOAA NEXRAD Level II dual-pol radar (with live beam
-          height), live 5-minute NOAA GOES-19 (GOES-East) ABI Satellite (IR Cloud Tops, Fog/Low-Stratus BTD, Daytime Visible, Active Wildfire Hotspots) &amp; 20-second GLM Total Lightning (also powering Hours 1–6 daytime cloud/fog temperature nudging), and our custom PyTorch-trained Phase 3 v2 Heeler AI 0–2 Hour Multi-Sensor Storm Nowcaster (trained on 42 multi-season Arkansas tornado, supercell &amp; flash-flood outbreaks fusing 1 km NOAA MRMS + GOES-16/19 IR &amp; GLM Lightning + USGS DEM terrain — outperforming classical optical-flow advection by +21.5% Rain CSI, +29.7% Storm CSI, +84% Convective Initiation CSI, and +94% Severe-Core CSI on unseen 2025–2026 outbreaks), SPC Day 1–3 outlooks &amp; Mesoscale Discussions, WPC Flash Flood outlooks, UCAR/NOAA GFS severe
+          height), live 5-minute NOAA GOES-19 (GOES-East) ABI Satellite (IR Cloud Tops, Fog/Low-Stratus BTD, Daytime Visible, Active Wildfire Hotspots) &amp; 20-second GLM Total Lightning (also powering Hours 1–6 daytime cloud/fog temperature nudging), and our custom PyTorch-trained Phase 3 v2 Heeler AI 0–2 Hour Multi-Sensor Storm Nowcaster (trained on 42 multi-season Arkansas tornado, supercell &amp; flash-flood outbreaks fusing 1 km NOAA MRMS + GOES-16/19 IR &amp; GLM Lightning + USGS DEM terrain — outperforming classical optical-flow advection by +21.5% Rain CSI, +29.7% Storm CSI, +84% Convective Initiation CSI, and +94% Severe-Core CSI on unseen 2025–2026 outbreaks), SPC Day 1–3 outlooks &amp; Mesoscale Discussions plus hybrid Days 4–8 Severe Outlooks (Official SPC + ECMWF IFS / NOAA GFS / Canadian GEM 3-center consensus), Days 8–14 103-member Arkansas Snow Potential outlooks, WPC Flash Flood outlooks, UCAR/NOAA GFS severe
           diagnostics, and EPA AirNow/Arkansas DEQ air-quality monitors, and synthesizes plain-English briefings using
-          our custom Arkansas-trained FOSS meteorologist LLM (heeler-met:14b-v3 + 52-chunk 6-WFO Meteorology RAG + live 0–2 hr AI radar nowcast &amp; GOES-19 satellite/GLM context) on self-hosted
+          our pair of custom Arkansas-trained FOSS meteorologist LLMs (primary heeler-met:14b-v3 Q8_0 across 3× parallel GPU slots + dedicated heeler-met-surge:7b Q5_K_M storm-surge overflow analyst, backed by our 52-chunk 6-WFO Meteorology RAG + live 0–2 hr AI radar nowcast &amp; GOES-19 satellite/GLM context) on self-hosted
           hardware running a Rust backend.
         </p>
 
@@ -136,7 +136,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
           <div className="text-xs font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400 mb-3">
             Custom Arkansas AI Weather Model Suite · Trained In-House &amp; Verified on Unseen Data
           </div>
-          <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-3'} gap-3`}>
+          <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-3`}>
             <div className="rounded-xl border border-cyan-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
               <div className="text-[11px] font-bold uppercase tracking-wide text-cyan-600 dark:text-cyan-400">
                 Phase 1 · ML-MOS v3 (LightGBM)
@@ -168,6 +168,17 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
               </p>
               <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
                 3.00M-param semi-Lagrangian flow + GOES-19 IR/GLM residual fusion network trained on 42 real 2023–2026 Arkansas tornado &amp; flash-flood outbreaks (1 km MRMS + GOES-16/19 Band 13 IR + GLM Lightning + DEM). Beats both v1 and optical flow (+21.5% Rain CSI, +29.7% Storm CSI, +84% Convective Initiation CSI, +94% Severe-Core CSI, 9.46 dBZ Wet MAE) on unseen outbreaks.
+              </p>
+            </div>
+            <div className="rounded-xl border border-amber-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
+              <div className="text-[11px] font-bold uppercase tracking-wide text-amber-600 dark:text-amber-400">
+                Dual Arkansas Meteorologist LLMs (14B + 7B Surge)
+              </div>
+              <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
+                heeler-met:14b-v3 &amp; heeler-met-surge:7b
+              </p>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                Both custom QLoRA fine-tuned on all 6 bordering Arkansas WFO AFDs (LZK, TSA, MEG, SHV, JAN, SGF), WPC Flash-Flood MPDs, SPC MDs, CPC Extended Discussions &amp; live RAOB soundings. Primary 14.8B Q8_0 serves 3× parallel slots while dedicated 7.6B Q5_K_M surge analyst handles storm-day traffic spikes seamlessly with the same Arkansas meteorology training.
               </p>
             </div>
           </div>

@@ -655,7 +655,13 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'AI Future Radar (0–2 Hr Storm Nowcast)',
     tag: 'Radar',
     definition:
-      'Heeler Weather Network’s proprietary deep-learning NEXRAD storm tracker (ArkansasRadarNowcastNet) trained on 42 real Arkansas severe outbreaks. It projects live 1 km NOAA MRMS radar forward in 15-minute steps (+15m to +120m) along curved storm trajectories with an AI-estimated storm motion vector and 2-hour localized rain maximum.',
+      'Heeler Weather Network’s proprietary Phase 3 v2 multi-sensor deep-learning storm tracker (ArkansasMultiSensorNowcastNet) trained on 42 real Arkansas severe outbreaks. It fuses live 1 km NOAA MRMS radar with GOES-19 Band 13 IR cloud tops and GLM total lightning to project storms forward in 15-minute steps (+15m to +120m) along curved trajectories.',
+  },
+  {
+    term: 'Extended Severe Outlook (Days 4–8)',
+    tag: 'Severe',
+    definition:
+      'Long-lead severe weather guidance combining official NOAA SPC Day 4–8 outlooks (15% / 30%) with Heeler’s 3-Center Global Severe Consensus (ECMWF IFS, NOAA GFS, and Canadian GEM) checking overlapping instability (CAPE), 0–6 km wind shear, and Gulf moisture. Uncertainty is significantly greater past Days 1–3, so watch daily model agreement trends.',
   },
   {
     term: 'AQI (Air Quality Index)',
@@ -1170,6 +1176,16 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
                 scale: 'D0–D4 Drought · AR Forestry + SPC Fire Wx',
                 desc: 'Weekly U.S. Drought Monitor, Arkansas 75-county burn bans, and SPC Elevated/Critical/Extreme fire spread.',
               },
+              {
+                name: 'SPC Day 4–8 Extended Severe',
+                scale: '15% / 30% SPC + 3-Center Model Consensus',
+                desc: 'Pairs official NOAA SPC Day 4–8 areas with independent ECMWF IFS, NOAA GFS & Canadian GEM overlays — greater uncertainty past Days 1–3.',
+              },
+              {
+                name: 'Days 8–14 Snow Potential (103 Members)',
+                scale: '≥0.1" / ≥1" / ≥3" Odds · Extreme Outlier Spread',
+                desc: 'Active Oct 1–Mar 31 (or strong off-season snow signals) blending 103 ECMWF/GEFS/GEPS members with honest outlier caution.',
+              },
             ].map((idx) => (
               <div
                 key={idx.name}
@@ -1541,12 +1557,12 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
           </h3>
           <p className="text-xs text-[#6d665b] dark:text-[#98938a] mt-1 leading-relaxed">
             In addition to blending 8 global/regional models and 182–203 ensemble members, Heeler Weather Network trains
-            and runs <strong>three custom Arkansas-specific AI weather models</strong> verified strictly on unseen Arkansas
-            storms and weather stations:
+            and runs <strong>custom Arkansas-specific AI weather models and dual self-hosted meteorologist LLMs</strong>{' '}
+            verified strictly on unseen Arkansas storms, weather stations, and 6-WFO forecast archives:
           </p>
         </div>
 
-        <div className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-3'} gap-4`}>
+        <div className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-4`}>
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
               1. AI Future Radar (+15m to +120m) &amp; GOES-19 Satellite
@@ -1577,6 +1593,17 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
               Between airports, Ozark valleys trap cold air while ridges and Fall Line foothills stay warmer on calm mornings.
               Our 3D Neural Kriging engine dynamically adapts wind, elevation, and hollow/ridge similarity every 5 minutes so
               even small rural Arkansas towns without an airport get realistic local temperatures and dewpoints.
+            </p>
+          </div>
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
+            <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              4. Dual Arkansas Meteorologist LLMs (14B Primary + 7B Surge)
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              Our plain-English briefings are written by two custom Arkansas-trained FOSS meteorologist LLMs (
+              <strong>heeler-met:14b-v3</strong> primary across 3× parallel GPU slots + dedicated{' '}
+              <strong>heeler-met-surge:7b</strong> overflow analyst for severe weather traffic spikes) trained on all 6
+              bordering Arkansas NWS forecast offices, SPC/WPC discussions, and live weather balloon soundings.
             </p>
           </div>
         </div>

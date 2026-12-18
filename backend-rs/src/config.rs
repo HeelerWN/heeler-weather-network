@@ -68,7 +68,7 @@ impl AppConfig {
                 .filter(|&n: &usize| n >= 1)
                 .unwrap_or(3),
             primary_model: env::var("HEELER_PRIMARY_MODEL").unwrap_or_else(|_| "heeler-met:14b-v3".into()),
-            surge_model: env::var("HEELER_SURGE_MODEL").unwrap_or_else(|_| "qwen3.5:4b".into()),
+            surge_model: env::var("HEELER_SURGE_MODEL").unwrap_or_else(|_| "heeler-met-surge:7b".into()),
             fallback_models,
             fast_model: env::var("HEELER_FAST_MODEL").unwrap_or_else(|_| "qwen3.5:4b".into()),
             ollama_timeout_secs: env::var("HEELER_OLLAMA_TIMEOUT_SECS")

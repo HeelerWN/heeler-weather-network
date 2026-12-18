@@ -35,11 +35,15 @@ ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = ROOT / "training" / "data"
 TRAIN_JSONL = DATA_DIR / "arkansas_met_train.jsonl"
 EVAL_JSONL = DATA_DIR / "arkansas_met_eval.jsonl"
-LORA_OUT = ROOT / "training" / "output" / "heeler-met-14b-lora"
-MERGED_OUT = ROOT / "training" / "models" / "heeler-met-14b-merged"
+LORA_OUT = Path(
+    os.environ.get("HEELER_LORA_OUT", str(ROOT / "training" / "output" / "heeler-met-14b-lora"))
+)
+MERGED_OUT = Path(
+    os.environ.get("HEELER_MERGED_OUT", str(ROOT / "training" / "models" / "heeler-met-14b-merged"))
+)
 
 BASE_MODEL = os.environ.get("HEELER_BASE_MODEL", "Qwen/Qwen2.5-14B-Instruct")
-MAX_LEN = 768
+MAX_LEN = int(os.environ.get("HEELER_MAX_LEN", "768"))
 
 
 def main():
@@ -119,7 +123,14 @@ def main():
         use_kernels=False,
     )
     model.config.use_cache = False
-    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+    if dev_count == 1 and torch.cuda.get_device_properties(0).total_memory < 10 * (1024**3):
+        # Keep embed_tokens & lm_head in native Ada bf16 on 8 GB GPUs (avoids +2.03 GiB fp32 spike!)
+        for p in model.parameters():
+            p.requires_grad = False
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model.enable_input_require_grads()
+    else:
+        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
 
     lora_config = LoraConfig(
         r=16,
