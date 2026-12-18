@@ -36,9 +36,9 @@ Environment=OLLAMA_FLASH_ATTENTION=1
 # (Qwen 3.6 35B-A3B & Gemma 4 26B-A4B use <0.7 GiB FP16 KV cache at 32K).
 # Switch to q8_0 only if running dense 27B/31B models at 64K-128K context.
 Environment=OLLAMA_KV_CACHE_TYPE=f16
-Environment=OLLAMA_CONTEXT_LENGTH=32768
+Environment=OLLAMA_CONTEXT_LENGTH=8192
 Environment=OLLAMA_MAX_LOADED_MODELS=1
-Environment=OLLAMA_NUM_PARALLEL=1
+Environment=OLLAMA_NUM_PARALLEL=3
 Environment=OLLAMA_KEEP_ALIVE=24h
 Environment=OLLAMA_SCHED_SPREAD=0
 

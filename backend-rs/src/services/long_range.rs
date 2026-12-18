@@ -1610,10 +1610,10 @@ async fn synthesize_long_range_ai(
         rag_context = rag_context
     );
 
-    let url = format!("{}/api/generate", cfg.ollama_url);
-    for model in cfg.model_failover_chain() {
+    let call_lr = |target_url: &str, model_name: &str, timeout_s: u64| {
+        let endpoint = format!("{}/api/generate", target_url);
         let body = json!({
-            "model": model,
+            "model": model_name,
             "prompt": prompt,
             "format": "json",
             "stream": false,
@@ -1623,28 +1623,54 @@ async fn synthesize_long_range_ai(
                 "num_predict": 520
             }
         });
-        let Ok(resp) = client
-            .post(&url)
-            .json(&body)
-            .timeout(Duration::from_secs(24))
-            .send()
-            .await
-        else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(val) = resp.json::<Value>().await else {
-            continue;
-        };
-        let Some(raw) = val.get("response").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if let Ok(parsed) = serde_json::from_str::<AiLongRangeJson>(raw.trim()) {
-            if !parsed.pattern_headline.trim().is_empty() && !parsed.bullets.is_empty() {
-                return Some((parsed, model));
+        async move {
+            let resp = client
+                .post(&endpoint)
+                .json(&body)
+                .timeout(Duration::from_secs(timeout_s))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
             }
+            let val = resp.json::<Value>().await.ok()?;
+            let raw = val.get("response").and_then(|v| v.as_str())?;
+            let parsed = serde_json::from_str::<AiLongRangeJson>(raw.trim()).ok()?;
+            if !parsed.pattern_headline.trim().is_empty() && !parsed.bullets.is_empty() {
+                Some(parsed)
+            } else {
+                None
+            }
+        }
+    };
+
+    let primary_permit = match crate::services::ai_analyst::try_acquire_primary_slot(cfg) {
+        Some(p) => Some(p),
+        None => {
+            if let Some(ref surge_url) = cfg.ollama_surge_url {
+                if let Some(parsed) = call_lr(surge_url, &cfg.surge_model, 16).await {
+                    return Some((parsed, format!("{} (4060 Ti surge)", cfg.surge_model)));
+                }
+            }
+            crate::services::ai_analyst::primary_ollama_semaphore(cfg)
+                .acquire()
+                .await
+                .ok()
+        }
+    };
+
+    for model in cfg.model_failover_chain() {
+        if let Some(parsed) = call_lr(&cfg.ollama_url, &model, 24).await {
+            drop(primary_permit);
+            return Some((parsed, model));
+        }
+    }
+    drop(primary_permit);
+
+    if let Some(ref surge_url) = cfg.ollama_surge_url {
+        if let Some(parsed) = call_lr(surge_url, &cfg.surge_model, 16).await {
+            return Some((parsed, format!("{} (4060 Ti backup)", cfg.surge_model)));
         }
     }
     None

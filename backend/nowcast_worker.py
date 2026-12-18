@@ -606,6 +606,10 @@ def main():
         axis=0,
     )[None, ...]  # [1, 9, 256, 256]
 
+    want_dev = os.environ.get("HEELER_NOWCAST_DEVICE", "auto").strip().lower()
+    use_cuda = want_dev in ("auto", "cuda", "gpu") and torch.cuda.is_available()
+    device = torch.device("cuda:0" if use_cuda else "cpu")
+
     goes_fused_live = False
     if arch == "multi_sensor_residual_v2":
         model = ArkansasMultiSensorNowcastNet(out_steps=OUT_STEPS, goes_c=int(ckpt.get("goes_c", 24)))
@@ -629,22 +633,52 @@ def main():
             ],
             axis=0,
         )[None, ...]  # [1, 10, 256, 256]
-        g_mask = torch.tensor([[1.0 if goes_fused_live else 0.0]], dtype=torch.float32)
-        t_inf = time.time()
-        with torch.no_grad():
-            pred, vel_64 = model(torch.from_numpy(x_radar), torch.from_numpy(x_goes), g_mask)
-        inf_ms = int(round((time.time() - t_inf) * 1000))
+        try:
+            model = model.to(device)
+            t_rad = torch.from_numpy(x_radar).to(device)
+            t_goes = torch.from_numpy(x_goes).to(device)
+            g_mask = torch.tensor([[1.0 if goes_fused_live else 0.0]], dtype=torch.float32, device=device)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            t_inf = time.time()
+            with torch.no_grad():
+                pred, vel_64 = model(t_rad, t_goes, g_mask)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            inf_ms = int(round((time.time() - t_inf) * 1000))
+        except Exception as cuda_exc:
+            print(f"[nowcast_worker] CUDA inference fallback to CPU ({cuda_exc})", file=sys.stderr)
+            model = model.to("cpu")
+            g_mask = torch.tensor([[1.0 if goes_fused_live else 0.0]], dtype=torch.float32)
+            t_inf = time.time()
+            with torch.no_grad():
+                pred, vel_64 = model(torch.from_numpy(x_radar), torch.from_numpy(x_goes), g_mask)
+            inf_ms = int(round((time.time() - t_inf) * 1000))
     else:
         in_ch = int(ckpt.get("in_ch", 9))
         model = ArkansasRadarNowcastNet(in_ch=in_ch, out_steps=OUT_STEPS, base_c=32)
         model.load_state_dict(ckpt["state_dict"])
         model.eval()
-        t_inf = time.time()
-        with torch.no_grad():
-            pred, vel_64 = model(torch.from_numpy(x_radar))
-        inf_ms = int(round((time.time() - t_inf) * 1000))
-    pred_dbz = (pred[0].numpy() * DBZ_MAX).astype(np.float32)  # [8, 256, 256]
-    vel_np = vel_64[0].numpy()                                  # [8, 2, 64, 64]
+        try:
+            model = model.to(device)
+            t_rad = torch.from_numpy(x_radar).to(device)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            t_inf = time.time()
+            with torch.no_grad():
+                pred, vel_64 = model(t_rad)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            inf_ms = int(round((time.time() - t_inf) * 1000))
+        except Exception as cuda_exc:
+            print(f"[nowcast_worker] CUDA inference fallback to CPU ({cuda_exc})", file=sys.stderr)
+            model = model.to("cpu")
+            t_inf = time.time()
+            with torch.no_grad():
+                pred, vel_64 = model(torch.from_numpy(x_radar))
+            inf_ms = int(round((time.time() - t_inf) * 1000))
+    pred_dbz = (pred[0].detach().cpu().numpy() * DBZ_MAX).astype(np.float32)  # [8, 256, 256]
+    vel_np = vel_64[0].detach().cpu().numpy()                                  # [8, 2, 64, 64]
 
     # 3. Clean old nowcast PNGs (> 25 min old) & render fresh Now + 8 future PNGs
     now_ts = time.time()

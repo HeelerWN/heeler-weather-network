@@ -23,17 +23,17 @@ AddDevice=nvidia.com/gpu=GPU-abcedb11-2925-09ae-15cf-6c387018a5ed
 NoNewPrivileges=true
 DropCapability=ALL
 
-# Reserve 1.5 GiB (1610612736 bytes) for KDE Plasma Wayland + browser on display GPU
+# Reserve 768 MiB (805306368 bytes) on headless RTX 4060 Ti for CUDA Phase 3 v2 Radar Nowcast
 Environment=OLLAMA_HOST=0.0.0.0:11434
 Environment=OLLAMA_LLM_LIBRARY=cuda_v12
 Environment=OLLAMA_NO_CLOUD=1
 Environment=OLLAMA_FLASH_ATTENTION=1
-Environment=OLLAMA_KV_CACHE_TYPE=q8_0
-Environment=OLLAMA_CONTEXT_LENGTH=16384
+Environment=OLLAMA_KV_CACHE_TYPE=f16
+Environment=OLLAMA_CONTEXT_LENGTH=8192
 Environment=OLLAMA_MAX_LOADED_MODELS=1
-Environment=OLLAMA_NUM_PARALLEL=1
+Environment=OLLAMA_NUM_PARALLEL=3
 Environment=OLLAMA_KEEP_ALIVE=24h
-Environment=OLLAMA_GPU_OVERHEAD=1610612736
+Environment=OLLAMA_GPU_OVERHEAD=805306368
 
 HealthCmd=ollama list
 HealthInterval=30s

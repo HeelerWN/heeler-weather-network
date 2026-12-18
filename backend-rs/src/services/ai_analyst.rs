@@ -9,7 +9,22 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tracing::warn;
+use tokio::sync::{Semaphore, SemaphorePermit};
+use tracing::{info, warn};
+
+/// Tracks active parallel inference slots on primary Ollama (`127.0.0.1:11434`, RTX 4080 + 4070 Ti).
+/// Up to `ollama_primary_slots` (default 3) requests run simultaneously on `heeler-met:14b-v3` (0% accuracy loss);
+/// only when all 3 slots are saturated during a storm surge does overflow route instantly to the RTX 4060 Ti
+/// surge worker (`HEELER_OLLAMA_SURGE_URL`, port `11435`).
+static PRIMARY_OLLAMA_SEM: OnceLock<Semaphore> = OnceLock::new();
+
+pub fn primary_ollama_semaphore(cfg: &AppConfig) -> &'static Semaphore {
+    PRIMARY_OLLAMA_SEM.get_or_init(|| Semaphore::new(cfg.ollama_primary_slots.max(1)))
+}
+
+pub fn try_acquire_primary_slot(cfg: &AppConfig) -> Option<SemaphorePermit<'static>> {
+    primary_ollama_semaphore(cfg).try_acquire().ok()
+}
 
 /// Tracks models that recently crashed or timed out (e.g. if a GPU dropped off the bus)
 /// so requests immediately route to the healthy backup model (`qwen3.5:4b`) in ~2-4s
@@ -222,10 +237,8 @@ Respond ONLY as valid JSON with exactly these keys:
         conf = today.confidence_pct,
     );
 
-    let url = format!("{}/api/generate", cfg.ollama_url);
-    let mut last_err = anyhow!("No Ollama models configured");
-
-    for model_name in ordered_models_with_health(cfg) {
+    let call_briefing = |target_url: &str, model_name: &str, timeout_s: u64| {
+        let endpoint = format!("{}/api/generate", target_url);
         let body = json!({
             "model": model_name,
             "prompt": prompt,
@@ -237,11 +250,11 @@ Respond ONLY as valid JSON with exactly these keys:
                 "temperature": 0.15
             }
         });
-
-        let attempt = async {
+        let m_owned = model_name.to_string();
+        async move {
             let resp: Value = client
-                .post(&url)
-                .timeout(Duration::from_secs(cfg.ollama_timeout_secs))
+                .post(&endpoint)
+                .timeout(Duration::from_secs(timeout_s))
                 .json(&body)
                 .send()
                 .await?
@@ -255,7 +268,7 @@ Respond ONLY as valid JSON with exactly these keys:
                 .ok_or_else(|| anyhow!("Ollama returned empty response"))?;
 
             let parsed: OllamaBriefingJson = serde_json::from_str(raw_text)
-                .map_err(|e| anyhow!("Invalid JSON from Ollama ({}): {}", model_name, e))?;
+                .map_err(|e| anyhow!("Invalid JSON from Ollama ({}): {}", m_owned, e))?;
 
             Ok::<AiBriefing, anyhow::Error>(AiBriefing {
                 headline: parsed.headline,
@@ -265,10 +278,32 @@ Respond ONLY as valid JSON with exactly these keys:
                 confidence_note: parsed.confidence_note,
             })
         }
-        .await;
+    };
 
-        match attempt {
+    // Fast non-blocking surge check: if all 3 primary 14B slots are actively busy during a traffic spike,
+    // immediately serve from the dedicated RTX 4060 Ti surge worker instead of queueing!
+    let primary_permit = match try_acquire_primary_slot(cfg) {
+        Some(p) => Some(p),
+        None => {
+            if let Some(ref surge_url) = cfg.ollama_surge_url {
+                info!(
+                    "Primary Ollama pool saturated ({}/{} slots busy) — routing daily briefing to RTX 4060 Ti surge worker ({}).",
+                    cfg.ollama_primary_slots, cfg.ollama_primary_slots, cfg.surge_model
+                );
+                if let Ok(briefing) = call_briefing(surge_url, &cfg.surge_model, 14).await {
+                    return Ok((briefing, format!("{} (4060 Ti surge)", cfg.surge_model)));
+                }
+            }
+            primary_ollama_semaphore(cfg).acquire().await.ok()
+        }
+    };
+
+    let mut last_err = anyhow!("No Ollama models configured");
+
+    for model_name in ordered_models_with_health(cfg) {
+        match call_briefing(&cfg.ollama_url, &model_name, cfg.ollama_timeout_secs).await {
             Ok(briefing) => {
+                drop(primary_permit);
                 clear_model_failure(&model_name);
                 return Ok((briefing, model_name));
             }
@@ -280,6 +315,14 @@ Respond ONLY as valid JSON with exactly these keys:
                 );
                 last_err = err;
             }
+        }
+    }
+    drop(primary_permit);
+
+    // Final local GPU fallback on RTX 4060 Ti surge worker if primary pool failed/restarting
+    if let Some(ref surge_url) = cfg.ollama_surge_url {
+        if let Ok(briefing) = call_briefing(surge_url, &cfg.surge_model, 14).await {
+            return Ok((briefing, format!("{} (4060 Ti backup)", cfg.surge_model)));
         }
     }
 
@@ -307,10 +350,8 @@ pub async fn synthesize_short_discussion(
          In 2-3 concise, plain-English sentences, summarize the {topic} outlook strictly from these verified model numbers:\n{facts}"
     );
 
-    let url = format!("{}/api/generate", cfg.ollama_url);
-    let mut last_err = anyhow!("No Ollama models configured");
-
-    for model_name in ordered_models_with_health(cfg) {
+    let call_short = |target_url: &str, model_name: &str, timeout_s: u64| {
+        let endpoint = format!("{}/api/generate", target_url);
         let body = json!({
             "model": model_name,
             "prompt": prompt,
@@ -321,11 +362,11 @@ pub async fn synthesize_short_discussion(
                 "temperature": 0.15
             }
         });
-
-        let attempt = async {
+        let m_owned = model_name.to_string();
+        async move {
             let resp: Value = client
-                .post(&url)
-                .timeout(Duration::from_secs(cfg.ollama_timeout_secs))
+                .post(&endpoint)
+                .timeout(Duration::from_secs(timeout_s))
                 .json(&body)
                 .send()
                 .await?
@@ -338,14 +379,34 @@ pub async fn synthesize_short_discussion(
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("Empty AI discussion from {}", model_name))?;
+                .ok_or_else(|| anyhow!("Empty AI discussion from {}", m_owned))?;
 
             Ok::<String, anyhow::Error>(text)
         }
-        .await;
+    };
 
-        match attempt {
+    let primary_permit = match try_acquire_primary_slot(cfg) {
+        Some(p) => Some(p),
+        None => {
+            if let Some(ref surge_url) = cfg.ollama_surge_url {
+                info!(
+                    "Primary Ollama pool saturated — routing short '{}' discussion to RTX 4060 Ti surge worker ({}).",
+                    topic, cfg.surge_model
+                );
+                if let Ok(text) = call_short(surge_url, &cfg.surge_model, 12).await {
+                    return Ok(text);
+                }
+            }
+            primary_ollama_semaphore(cfg).acquire().await.ok()
+        }
+    };
+
+    let mut last_err = anyhow!("No Ollama models configured");
+
+    for model_name in ordered_models_with_health(cfg) {
+        match call_short(&cfg.ollama_url, &model_name, cfg.ollama_timeout_secs).await {
             Ok(text) => {
+                drop(primary_permit);
                 clear_model_failure(&model_name);
                 return Ok(text);
             }
@@ -357,6 +418,13 @@ pub async fn synthesize_short_discussion(
                 );
                 last_err = err;
             }
+        }
+    }
+    drop(primary_permit);
+
+    if let Some(ref surge_url) = cfg.ollama_surge_url {
+        if let Ok(text) = call_short(surge_url, &cfg.surge_model, 12).await {
+            return Ok(text);
         }
     }
 

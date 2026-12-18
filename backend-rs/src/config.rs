@@ -27,7 +27,10 @@ pub struct LocationSpec {
 pub struct AppConfig {
     pub bind_addr: String,
     pub ollama_url: String,
+    pub ollama_surge_url: Option<String>,
+    pub ollama_primary_slots: usize,
     pub primary_model: String,
+    pub surge_model: String,
     pub fallback_models: Vec<String>,
     #[allow(dead_code)]
     pub fast_model: String,
@@ -55,7 +58,17 @@ impl AppConfig {
             bind_addr: env::var("HEELER_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8000".into()),
             ollama_url: env::var("HEELER_OLLAMA_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:11434".into()),
+            ollama_surge_url: env::var("HEELER_OLLAMA_SURGE_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            ollama_primary_slots: env::var("HEELER_OLLAMA_PRIMARY_SLOTS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&n: &usize| n >= 1)
+                .unwrap_or(3),
             primary_model: env::var("HEELER_PRIMARY_MODEL").unwrap_or_else(|_| "heeler-met:14b-v3".into()),
+            surge_model: env::var("HEELER_SURGE_MODEL").unwrap_or_else(|_| "qwen3.5:4b".into()),
             fallback_models,
             fast_model: env::var("HEELER_FAST_MODEL").unwrap_or_else(|_| "qwen3.5:4b".into()),
             ollama_timeout_secs: env::var("HEELER_OLLAMA_TIMEOUT_SECS")

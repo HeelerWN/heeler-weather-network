@@ -746,11 +746,20 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
         loop {
             info!("Autonomous scheduler cycle #{} starting...", tick_count);
 
-            // 1. Refresh primary Arkansas hub points every 90 minutes (every 6th tick)
+            // 1. Refresh top 8 regional Arkansas hub points every 90 minutes (every 6th tick)
             // Skips hubs already fresh in SQLite so PC/service restarts spend 0 extra Open-Meteo quota.
             if tick_count % 6 == 0 {
                 let (_, _, dp) = services::ai_analyst::arkansas_time_context();
-                let hubs = ["beebe-ar", "little-rock-ar", "fayetteville-ar", "jonesboro-ar"];
+                let hubs = [
+                    "beebe-ar",
+                    "little-rock-ar",
+                    "fayetteville-ar",
+                    "fort-smith-ar",
+                    "jonesboro-ar",
+                    "conway-ar",
+                    "hot-springs-ar",
+                    "texarkana-ar",
+                ];
                 for hub_id in hubs {
                     let key = format!("home:{}:primary:{}", hub_id, dp);
                     if tick_count == 0 && state.cache.get_fresh::<HomeResponse>(&key).is_some() {
@@ -802,10 +811,10 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 }
             }
 
-            // 2. Refresh spatial precip (1d, 3d) & severe maps every 3 hours (every 12th tick; skips if already fresh on startup)
+            // 2. Refresh spatial precip (1d, 3d, 7d), severe (Days 1-3 + Days 4-8) & Long Range every 3 hours
             if tick_count % 12 == 0 {
                 let (_, _, dp) = services::ai_analyst::arkansas_time_context();
-                for tf in ["1d", "3d"] {
+                for tf in ["1d", "3d", "7d"] {
                     let key = format!("precip:{}:all:false:{}", tf, dp);
                     if tick_count == 0 && state.cache.get_fresh::<Value>(&key).is_some() {
                         continue;
@@ -816,23 +825,41 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 }
                 // Pre-warm native 3 km NOAA REFS (14-member storm-scale ensemble) before Precip/Severe so visitors get instant cached hits
                 let _ = services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir).await;
-                let sev_key = format!("severe:day1:false:{}", dp);
-                if !(tick_count == 0 && state.cache.get_fresh::<Value>(&sev_key).is_some()) {
-                    if let Ok(s) = build_severe_response(&state, 1, false).await {
-                        state.cache.set(&sev_key, &s, 10900);
+                for sev_day in [1u8, 2u8, 3u8] {
+                    let sev_key = format!("severe:day{}:false:{}", sev_day, dp);
+                    if !(tick_count == 0 && state.cache.get_fresh::<Value>(&sev_key).is_some()) {
+                        if let Ok(s) = build_severe_response(&state, sev_day, false).await {
+                            state.cache.set(&sev_key, &s, 10900);
+                        }
                     }
                 }
-                // Pre-warm the 6-hour Long Range Pattern Outlook for default hub (beebe-ar); internally cached 6h per cycle
-                let default_loc = find_location(Some("beebe-ar"));
-                let _ = services::long_range::build_long_range_outlook(
-                    &state.http,
-                    &state.cfg,
-                    &state.cache,
-                    &state.rag,
-                    &default_loc,
-                    false,
-                )
-                .await;
+                let ext_key = format!("severe_extended:v3:false:{}", dp);
+                if !(tick_count == 0 && state.cache.get_fresh::<Value>(&ext_key).is_some()) {
+                    if let Ok(ext) = build_severe_extended_response(&state, false).await {
+                        state.cache.set(&ext_key, &ext, 10900);
+                    }
+                }
+                // Pre-warm the 6-hour Long Range Pattern Outlook for top Arkansas hubs
+                for lr_hub in ["beebe-ar", "little-rock-ar", "fayetteville-ar"] {
+                    let lr_loc = find_location(Some(lr_hub));
+                    let lr_stale_key = format!(
+                        "long_range_latest:v1:{:.2}:{:.2}",
+                        (lr_loc.lat / 0.15).round() * 0.15,
+                        (lr_loc.lon / 0.15).round() * 0.15
+                    );
+                    if let Ok(resp) = services::long_range::build_long_range_outlook(
+                        &state.http,
+                        &state.cfg,
+                        &state.cache,
+                        &state.rag,
+                        &lr_loc,
+                        false,
+                    )
+                    .await
+                    {
+                        state.cache.set(&lr_stale_key, &resp, 86_400);
+                    }
+                }
             }
 
             // 3. Refresh Drought & Arkansas Forestry Wildfire/Burn Bans every 3 hours (every 12th tick)
@@ -905,6 +932,8 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
         "service": "heeler-weather-backend-rs",
         "ollama_online": ollama_online,
         "ollama_models": models,
+        "primary_parallel_slots": state.cfg.ollama_primary_slots,
+        "surge_worker_configured": state.cfg.ollama_surge_url.is_some(),
         "failover_mode": if ollama_online { "heeler_ai" } else { "nws_failover" },
         "autonomous_scheduler": true,
         "last_auto_refresh": last_refresh,
@@ -2066,8 +2095,41 @@ async fn precip_handler(
 
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
     let cache_key = format!("precip:{}:{}:{}:{}", tf, pt, q.simulate_ai_down, dp);
+    let prefix = format!("precip:{}:{}:{}:", tf, pt, q.simulate_ai_down);
     if let Some(cached) = state.cache.get_fresh::<PrecipMapResponse>(&cache_key) {
         return (StatusCode::OK, Json(json!(cached)));
+    }
+
+    // Stale-While-Revalidate (<12h): return instant cached map & deduplicate 1 background rebuild
+    if !q.simulate_ai_down {
+        if let Some((stale, age_s)) = state
+            .cache
+            .get_stale_with_age::<PrecipMapResponse>(&cache_key)
+            .or_else(|| state.cache.get_latest_by_prefix_with_age::<PrecipMapResponse>(&prefix))
+        {
+            if age_s < 43_200 {
+                let should_spawn = state
+                    .home_inflight
+                    .lock()
+                    .map(|mut s| s.insert(cache_key.clone()))
+                    .unwrap_or(false);
+                if should_spawn {
+                    let bg_state = Arc::clone(&state);
+                    let bg_key = cache_key.clone();
+                    let tf_s = tf.to_string();
+                    let pt_s = pt.to_string();
+                    tokio::spawn(async move {
+                        if let Ok(resp) = build_precip_response(&bg_state, &tf_s, &pt_s, false).await {
+                            bg_state.cache.set(&bg_key, &resp, 3600);
+                        }
+                        if let Ok(mut s) = bg_state.home_inflight.lock() {
+                            s.remove(&bg_key);
+                        }
+                    });
+                }
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+        }
     }
 
     match build_precip_response(&state, tf, pt, q.simulate_ai_down).await {
@@ -2258,12 +2320,46 @@ async fn severe_handler(
     let day = q.day.unwrap_or(1).clamp(1, 3);
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
     let cache_key = format!("severe:day{}:{}:{}", day, q.simulate_ai_down, dp);
+    let prefix = format!("severe:day{}:{}:", day, q.simulate_ai_down);
     if let Some(mut cached) = state.cache.get_fresh::<SevereMapResponse>(&cache_key) {
         if day == 1 {
             // Keep active SPC Mesoscale Discussions fresh (10-min TTL) without re-running Ollama
             cached.mesoscale_discussions = get_cached_spc_mds(&state).await;
         }
         return (StatusCode::OK, Json(json!(cached)));
+    }
+
+    // Stale-While-Revalidate (<12h): instant response + single-flight background refresh
+    if !q.simulate_ai_down {
+        if let Some((mut stale, age_s)) = state
+            .cache
+            .get_stale_with_age::<SevereMapResponse>(&cache_key)
+            .or_else(|| state.cache.get_latest_by_prefix_with_age::<SevereMapResponse>(&prefix))
+        {
+            if age_s < 43_200 {
+                if day == 1 {
+                    stale.mesoscale_discussions = get_cached_spc_mds(&state).await;
+                }
+                let should_spawn = state
+                    .home_inflight
+                    .lock()
+                    .map(|mut s| s.insert(cache_key.clone()))
+                    .unwrap_or(false);
+                if should_spawn {
+                    let bg_state = Arc::clone(&state);
+                    let bg_key = cache_key.clone();
+                    tokio::spawn(async move {
+                        if let Ok(resp) = build_severe_response(&bg_state, day, false).await {
+                            bg_state.cache.set(&bg_key, &resp, 3600);
+                        }
+                        if let Ok(mut s) = bg_state.home_inflight.lock() {
+                            s.remove(&bg_key);
+                        }
+                    });
+                }
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+        }
     }
 
     match build_severe_response(&state, day, q.simulate_ai_down).await {
@@ -2289,8 +2385,39 @@ async fn severe_extended_handler(
 ) -> impl IntoResponse {
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
     let cache_key = format!("severe_extended:v3:{}:{}", q.simulate_ai_down, dp);
+    let prefix = format!("severe_extended:v3:{}:", q.simulate_ai_down);
     if let Some(cached) = state.cache.get_fresh::<models::SevereExtendedResponse>(&cache_key) {
         return (StatusCode::OK, Json(json!(cached)));
+    }
+
+    // Stale-While-Revalidate (<12h): instant response + single-flight background refresh
+    if !q.simulate_ai_down {
+        if let Some((stale, age_s)) = state
+            .cache
+            .get_stale_with_age::<models::SevereExtendedResponse>(&cache_key)
+            .or_else(|| state.cache.get_latest_by_prefix_with_age::<models::SevereExtendedResponse>(&prefix))
+        {
+            if age_s < 43_200 {
+                let should_spawn = state
+                    .home_inflight
+                    .lock()
+                    .map(|mut s| s.insert(cache_key.clone()))
+                    .unwrap_or(false);
+                if should_spawn {
+                    let bg_state = Arc::clone(&state);
+                    let bg_key = cache_key.clone();
+                    tokio::spawn(async move {
+                        if let Ok(resp) = build_severe_extended_response(&bg_state, false).await {
+                            bg_state.cache.set(&bg_key, &resp, 10_800);
+                        }
+                        if let Ok(mut s) = bg_state.home_inflight.lock() {
+                            s.remove(&bg_key);
+                        }
+                    });
+                }
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+        }
     }
 
     match build_severe_extended_response(&state, q.simulate_ai_down).await {
@@ -3026,6 +3153,50 @@ async fn long_range_handler(
         (loc.lat / 0.15).round() * 0.15,
         (loc.lon / 0.15).round() * 0.15
     );
+
+    // Stale-While-Revalidate (<12h): if a recent Long Range outlook exists for this grid cell,
+    // return immediately (<50ms) and deduplicate 1 background refresh when the 6-hour cycle rolls over!
+    if !q.simulate_ai_down {
+        if let Some((mut cached, age_s)) = state
+            .cache
+            .get_stale_with_age::<models::LongRangeResponse>(&stale_fallback_key)
+        {
+            if age_s < 43_200 {
+                cached.location = loc.clone();
+                if age_s >= 18_000 {
+                    let inflight_key = format!("lr_bg:{}", stale_fallback_key);
+                    let should_spawn = state
+                        .home_inflight
+                        .lock()
+                        .map(|mut s| s.insert(inflight_key.clone()))
+                        .unwrap_or(false);
+                    if should_spawn {
+                        let bg_state = Arc::clone(&state);
+                        let bg_loc = loc.clone();
+                        let bg_stale_key = stale_fallback_key.clone();
+                        tokio::spawn(async move {
+                            if let Ok(resp) = services::long_range::build_long_range_outlook(
+                                &bg_state.http,
+                                &bg_state.cfg,
+                                &bg_state.cache,
+                                &bg_state.rag,
+                                &bg_loc,
+                                false,
+                            )
+                            .await
+                            {
+                                bg_state.cache.set(&bg_stale_key, &resp, 86_400);
+                            }
+                            if let Ok(mut s) = bg_state.home_inflight.lock() {
+                                s.remove(&inflight_key);
+                            }
+                        });
+                    }
+                }
+                return (StatusCode::OK, Json(json!(cached)));
+            }
+        }
+    }
 
     match services::long_range::build_long_range_outlook(
         &state.http,
