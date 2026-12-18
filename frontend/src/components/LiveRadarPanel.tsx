@@ -499,14 +499,41 @@ function RadarPaneView({
     </div>
   ) : null;
 
-  const tiltOptions = activeSweep?.tilts?.length
-    ? activeSweep.tilts
-    : [
-        { tilt: 1, sweep_index: 0, angle_deg: 0.5, label: 'Tilt 1 (0.5°)' },
-        { tilt: 2, sweep_index: 2, angle_deg: 0.9, label: 'Tilt 2 (0.9°)' },
-        { tilt: 3, sweep_index: 4, angle_deg: 1.3, label: 'Tilt 3 (1.3°)' },
-        { tilt: 4, sweep_index: 6, angle_deg: 1.8, label: 'Tilt 4 (1.8°)' },
-      ];
+  const stableTiltsRef = useRef<{ site: string; tilts: RadarSweepResponse['tilts'] }>({
+    site: cfg.site,
+    tilts: [],
+  });
+
+  const tiltOptions = useMemo(() => {
+    // Use the most complete tilt list across all loaded frames in the loop (newest full-volume scan wins ties)
+    // so partial SAILS/low-level frames (1 tilt) never collapse the tilt bar and shift the radar map vertically.
+    let best: RadarSweepResponse['tilts'] = [];
+    for (let i = scans.length - 1; i >= 0; i--) {
+      const t = renderedFrames[scans[i].scan_key]?.tilts;
+      if (t && t.length > best.length) {
+        best = t;
+      }
+    }
+    if (!best.length && activeSweep?.tilts?.length) {
+      best = activeSweep.tilts;
+    }
+
+    if (stableTiltsRef.current.site !== cfg.site) {
+      stableTiltsRef.current = { site: cfg.site, tilts: best };
+    } else if (best.length >= stableTiltsRef.current.tilts.length && best.length > 0) {
+      stableTiltsRef.current = { site: cfg.site, tilts: best };
+    } else if (stableTiltsRef.current.tilts.length > 0) {
+      best = stableTiltsRef.current.tilts;
+    }
+
+    if (best.length > 0) return best;
+    return [
+      { tilt: 1, sweep_index: 0, angle_deg: 0.5, label: 'Tilt 1 (0.5°)' },
+      { tilt: 2, sweep_index: 2, angle_deg: 0.9, label: 'Tilt 2 (0.9°)' },
+      { tilt: 3, sweep_index: 4, angle_deg: 1.3, label: 'Tilt 3 (1.3°)' },
+      { tilt: 4, sweep_index: 6, angle_deg: 1.8, label: 'Tilt 4 (1.8°)' },
+    ];
+  }, [cfg.site, scans, renderedFrames, activeSweep]);
 
   return (
     <div
