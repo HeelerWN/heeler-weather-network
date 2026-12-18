@@ -161,6 +161,53 @@ function dewpointComfort(dewF: number): { label: string; cls: string } {
   };
 }
 
+function getCentralCurrentHourUtcMs(now: Date): number {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Chicago',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      hour12: false,
+    }).formatToParts(now);
+    const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+    const yr = get('year');
+    const mo = get('month');
+    const dy = get('day');
+    const hr = get('hour') % 24;
+    if (yr > 2000 && mo >= 1 && dy >= 1) {
+      return Date.UTC(yr, mo - 1, dy, hr);
+    }
+  } catch {
+    // Fallback below if Intl timeZone is unavailable
+  }
+  return Date.UTC(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours());
+}
+
+/**
+ * Returns true once an hourly forecast block's 1-hour window has completed.
+ * Example: at 12:42 PM CST, 11:00 AM (11:00–11:59) is completed and removed,
+ * while 12:00 PM (12:00–12:59) remains visible until 1:00 PM CST.
+ */
+function isHourBlockCompleted(timeIso: string, now: Date, centralNowHourUtcMs: number): boolean {
+  if (!timeIso) return false;
+  // Explicit timezone offset / Z (e.g., direct NWS failover timestamps)
+  if (/(?:Z|[+-]\d{2}:\d{2})$/i.test(timeIso)) {
+    const startMs = Date.parse(timeIso);
+    if (!Number.isNaN(startMs)) {
+      return now.getTime() >= startMs + 3_600_000;
+    }
+  }
+  // Naive Arkansas Central Time ISO (e.g., "2026-12-18T12:00")
+  const m = timeIso.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2})/);
+  if (m) {
+    const blockUtcMs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]));
+    return blockUtcMs < centralNowHourUtcMs;
+  }
+  return false;
+}
+
 function intensityLabel(level: number): { text: string; cls: string } {
   switch (level) {
     case 3:
@@ -259,6 +306,17 @@ export function HomePage({
     const max = Math.max(...weekly.map((d) => d.high_max_f));
     return { min, max, span: Math.max(10, max - min) };
   }, [weekly]);
+
+  const upcomingHourly = useMemo(() => {
+    const centralNowHourUtcMs = getCentralCurrentHourUtcMs(nowDate);
+    const active = hourly.filter((h) => !isHourBlockCompleted(h.time_iso, nowDate, centralNowHourUtcMs));
+    return active.length > 0 ? active : hourly;
+  }, [hourly, nowDate]);
+
+  const visibleHourly = useMemo(
+    () => (showAllHours ? upcomingHourly : upcomingHourly.slice(0, 6)),
+    [upcomingHourly, showAllHours]
+  );
 
   const showHeatStressPill =
     (current.heat_risk_level != null && current.heat_risk_level >= 2) ||
@@ -702,32 +760,56 @@ export function HomePage({
         )}
       </section>
 
-      {/* 2. Hour-by-Hour Outlook */}
+      {/* 2. Hour-by-Hour Outlook (Next 6 Hours Default, Expandable, Completed Blocks Auto-Removed) */}
       <section className="rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-5 shadow-sm">
-        <div className="mb-4">
-          <h3 className="font-editorial text-xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb]">
-            Hour-by-Hour Outlook
-          </h3>
-          <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
-            Next 36 hours · Expected temperature ranges, rain chance, wind &amp; humidity
-          </p>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-editorial text-xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb]">
+              Hour-by-Hour Outlook
+            </h3>
+            <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
+              {showAllHours
+                ? `Next ${upcomingHourly.length} hours`
+                : `Next ${Math.min(6, upcomingHourly.length)} hours`}{' '}
+              · Expected temperature ranges, rain chance, wind &amp; humidity
+            </p>
+          </div>
+          {upcomingHourly.length > 6 && (
+            <button
+              type="button"
+              onClick={() => setShowAllHours((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-[#ddd6c8] dark:border-[#2f333b] bg-[#faf8f4] dark:bg-[#16181b] text-[#2c6e91] dark:text-[#82b8d9] hover:border-[#2c6e91] dark:hover:border-[#82b8d9] transition cursor-pointer"
+            >
+              {showAllHours ? (
+                <>
+                  Show Next 6 Hours
+                  <ChevronUp className="w-3.5 h-3.5" />
+                </>
+              ) : (
+                <>
+                  Expand ({upcomingHourly.length} hrs)
+                  <ChevronDown className="w-3.5 h-3.5" />
+                </>
+              )}
+            </button>
+          )}
         </div>
 
-        {/* Zero horizontal side-scrolling in Phone (3-col grid) & Tablet (4-col grid); clean strip on Desktop */}
+        {/* Zero horizontal side-scrolling across Phone (3-col), Tablet (3-col / 6-col), and Desktop (6-col) */}
         <div
           className={
             isPhone
               ? 'grid grid-cols-3 gap-2'
               : isTablet
-              ? 'grid grid-cols-4 gap-2.5'
-              : 'flex gap-2.5 overflow-x-auto pb-2'
+              ? 'grid grid-cols-3 sm:grid-cols-6 gap-2.5'
+              : 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5'
           }
         >
-          {(isDesktop || showAllHours ? hourly : hourly.slice(0, isPhone ? 12 : 16)).map((h) => (
+          {visibleHourly.map((h) => (
             <div
               key={h.time_iso}
               className={`${
-                isDesktop ? 'min-w-[116px] shrink-0 px-3 py-3' : isPhone ? 'px-2 py-2.5 min-w-0' : 'px-2.5 py-2.5 min-w-0'
+                isPhone ? 'px-2 py-2.5 min-w-0' : 'px-3 py-3 min-w-0'
               } rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] flex flex-col justify-between gap-2 text-center`}
             >
               <span className="text-xs font-semibold text-[#5e584e] dark:text-[#c7c2b8]">
@@ -782,32 +864,30 @@ export function HomePage({
             </div>
           ))}
         </div>
-        {!isDesktop && hourly.length > (isPhone ? 12 : 16) && (
+        {upcomingHourly.length > 6 && (
           <div className="mt-3 text-center">
             <button
               type="button"
               onClick={() => setShowAllHours((v) => !v)}
-              className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-[#ddd6c8] dark:border-[#2f333b] bg-[#faf8f4] dark:bg-[#16181b] text-[#2c6e91] dark:text-[#82b8d9] hover:border-[#2c6e91] transition cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold border border-[#ddd6c8] dark:border-[#2f333b] bg-[#faf8f4] dark:bg-[#16181b] text-[#2c6e91] dark:text-[#82b8d9] hover:border-[#2c6e91] dark:hover:border-[#82b8d9] transition cursor-pointer"
             >
-              {showAllHours ? 'Show Fewer Hours' : `Show All ${hourly.length} Hours`}
+              {showAllHours ? (
+                <>
+                  Show Next 6 Hours
+                  <ChevronUp className="w-3.5 h-3.5" />
+                </>
+              ) : (
+                <>
+                  Show All {upcomingHourly.length} Hours
+                  <ChevronDown className="w-3.5 h-3.5" />
+                </>
+              )}
             </button>
           </div>
         )}
       </section>
 
-      {/* 3. Live Single / Dual NEXRAD Radar + Click-Anywhere Map */}
-      <div id="live-radar-section">
-        <LiveRadarPanel
-          location={location}
-          alerts={liveAlerts ?? data.alerts}
-          dark={dark}
-          viewMode={viewMode}
-          domainGeo={domainGeo}
-          onSelectPoint={onSelectPoint}
-        />
-      </div>
-
-      {/* 4. 7-Day Forecast (Visual Temp Bars) + Local Severe Watch */}
+      {/* 3. 7-Day Forecast (Visual Temp Bars) + Local Severe Watch */}
       <div className={`grid ${isDesktop ? 'grid-cols-1 lg:grid-cols-12' : 'grid-cols-1'} gap-6`}>
         <section
           className={`${
@@ -1006,6 +1086,18 @@ export function HomePage({
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </section>
+      </div>
+
+      {/* 4. Live Single / Dual NEXRAD Radar + Click-Anywhere Map */}
+      <div id="live-radar-section">
+        <LiveRadarPanel
+          location={location}
+          alerts={liveAlerts ?? data.alerts}
+          dark={dark}
+          viewMode={viewMode}
+          domainGeo={domainGeo}
+          onSelectPoint={onSelectPoint}
+        />
       </div>
     </div>
   );
