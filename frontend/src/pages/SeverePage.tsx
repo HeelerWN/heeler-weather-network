@@ -198,7 +198,65 @@ function ingredientsTierBadgeCls(tier: string): string {
   return 'bg-slate-500/15 text-slate-600 dark:text-slate-400 border-slate-500/25';
 }
 
-type ExtendedContourModel = 'consensus' | 'euro' | 'gfs' | 'gem' | 'off';
+type ExtendedModelLayerKey = 'consensus' | 'euro' | 'gfs' | 'gem';
+
+interface ExtendedLayerVisibility {
+  spc: boolean;
+  consensus: boolean;
+  euro: boolean;
+  gfs: boolean;
+  gem: boolean;
+}
+
+const EXTENDED_MODEL_STYLES: Record<
+  ExtendedModelLayerKey,
+  {
+    label: string;
+    shortTag: string;
+    rgb: [number, number, number];
+    strokeHex: string;
+    dash: number[];
+    badgeCls: string;
+    swatchCls: string;
+  }
+> = {
+  consensus: {
+    label: '3-Center Consensus',
+    shortTag: 'CONS',
+    rgb: [16, 185, 129], // emerald
+    strokeHex: '#10b981',
+    dash: [],
+    badgeCls: 'bg-emerald-500/20 border-emerald-500 text-emerald-800 dark:text-emerald-200',
+    swatchCls: 'bg-emerald-500',
+  },
+  euro: {
+    label: 'ECMWF IFS (Euro)',
+    shortTag: 'EURO',
+    rgb: [56, 189, 248], // sky blue
+    strokeHex: '#38bdf8',
+    dash: [],
+    badgeCls: 'bg-sky-500/20 border-sky-500 text-sky-800 dark:text-sky-200',
+    swatchCls: 'bg-sky-400',
+  },
+  gfs: {
+    label: 'NOAA GFS',
+    shortTag: 'GFS',
+    rgb: [251, 113, 133], // rose/coral
+    strokeHex: '#fb7185',
+    dash: [8, 5],
+    badgeCls: 'bg-rose-500/20 border-rose-500 text-rose-800 dark:text-rose-200',
+    swatchCls: 'bg-rose-400',
+  },
+  gem: {
+    label: 'Canadian GEM',
+    shortTag: 'GEM',
+    rgb: [192, 132, 252], // violet
+    strokeHex: '#c084fc',
+    dash: [3, 4],
+    badgeCls: 'bg-purple-500/20 border-purple-500 text-purple-800 dark:text-purple-200',
+    swatchCls: 'bg-purple-400',
+  },
+};
 
 // Curated 14-city statewide Arkansas sample (every major hub & geographic region)
 const EXTENDED_CITY_SAMPLE_IDS = new Set([
@@ -225,32 +283,27 @@ const EXT_CONTOUR_BOUNDS = {
   maxLon: -88.79,
 };
 
-function extendedContourRgba(pct: number): [number, number, number, number] {
-  if (pct < 4.5) return [0, 0, 0, 0];
-  if (pct < 9.5) return [6, 182, 212, 72];    // 5% cyan
-  if (pct < 14.5) return [234, 179, 8, 92];   // 10% yellow
-  if (pct < 24.5) return [249, 115, 22, 108]; // 15–20% orange
-  if (pct < 34.5) return [239, 68, 68, 122];  // 25–30% red
-  return [217, 70, 239, 134];                 // 35%+ fuchsia
-}
-
-// Renders Web-Mercator filled contour polygons + crisp marching-squares outlines for our 3-center models
+// Renders a single model's translucent, see-through Web-Mercator contour polygon + crisp outline
+// in its own signature hue so multiple toggled models remain legible right through each other.
 function buildExtendedModelContourUrl(
   points: SevereExtendedPoint[],
-  model: ExtendedContourModel
+  model: ExtendedModelLayerKey,
+  labelOffsetIdx: number
 ): string | null {
-  if (model === 'off' || typeof document === 'undefined' || points.length === 0) return null;
+  if (typeof document === 'undefined' || points.length === 0) return null;
 
   const getVal = (p: SevereExtendedPoint): number => {
     if (model === 'euro') return p.euro_prob_pct ?? 0;
     if (model === 'gfs') return p.gfs_prob_pct ?? 0;
     if (model === 'gem') return p.gem_prob_pct ?? 0;
-    return p.model_consensus_prob_pct ?? p.combined_prob_pct;
+    return p.model_consensus_prob_pct ?? 0;
   };
 
   const maxVal = points.reduce((m, p) => Math.max(m, getVal(p)), 0);
   if (maxVal < 5) return null;
 
+  const style = EXTENDED_MODEL_STYLES[model];
+  const [cr, cg, cb] = style.rgb;
   const { minLat, maxLat, minLon, maxLon } = EXT_CONTOUR_BOUNDS;
   const latToMercY = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
   const mercYToLat = (y: number) => ((2 * Math.atan(Math.exp(y)) - Math.PI / 2) * 180) / Math.PI;
@@ -264,7 +317,7 @@ function buildExtendedModelContourUrl(
   const pVal = points.map(getVal);
   const nPts = points.length;
 
-  // 1. Coarse smooth IDW scalar field (96×76) in exact Web Mercator Y
+  // 1. Tight-kernel smooth IDW scalar field (96×76) in exact Web Mercator Y so 5% zones don't wash out
   const gw = 96;
   const gh = 76;
   const grid = new Float32Array(gw * gh);
@@ -278,7 +331,7 @@ function buildExtendedModelContourUrl(
         const dLat = lat - pLat[i];
         const dLon = (lon - pLon[i]) * cosLat;
         const d2 = dLat * dLat + dLon * dLon;
-        const w = 1 / Math.pow(d2 + 0.055, 1.55);
+        const w = 1 / Math.pow(d2 + 0.024, 1.75);
         wSum += w;
         vSum += w * pVal[i];
       }
@@ -286,7 +339,7 @@ function buildExtendedModelContourUrl(
     }
   }
 
-  // 2. Bilinearly upscaled filled contour polygons onto 480×380 canvas
+  // 2. Translucent see-through fill bands (alpha 42–92/255 = 16%–36% so stacked models stay transparent!)
   const W = 480;
   const H = 380;
   const canvas = document.createElement('canvas');
@@ -310,77 +363,94 @@ function buildExtendedModelContourUrl(
       const v =
         (grid[r0 + x0] * (1 - dx) + grid[r0 + x0 + 1] * dx) * (1 - dy) +
         (grid[r1 + x0] * (1 - dx) + grid[r1 + x0 + 1] * dx) * dy;
-      const [r, g, b, a] = extendedContourRgba(v);
-      if (a === 0) continue;
+      if (v < 2.6) continue;
+      const alpha =
+        v >= 22 ? 92 : v >= 13 ? 76 : v >= 7.5 ? 60 : 44;
       const idx = (y * W + x) * 4;
-      pxData[idx] = r;
-      pxData[idx + 1] = g;
-      pxData[idx + 2] = b;
-      pxData[idx + 3] = a;
+      pxData[idx] = cr;
+      pxData[idx + 1] = cg;
+      pxData[idx + 2] = cb;
+      pxData[idx + 3] = alpha;
     }
   }
   ctx.putImageData(img, 0, 0);
 
-  // 3. Crisp marching-squares polygon contour outlines & percentage tags
-  const levels: [number, string, string][] = [
-    [4.5, '#06b6d4', '5%'],
-    [9.5, '#eab308', '10%'],
-    [14.5, '#f97316', '15%'],
-    [24.5, '#ef4444', '25%'],
-    [34.5, '#d946ef', '35%'],
+  // 3. Crisp marching-squares polygon contour outlines with model-specific dash style & pill label
+  const levels: [number, string, number][] = [
+    [2.6, `${style.shortTag} 5%`, 2.2],
+    [7.5, `${style.shortTag} 10%`, 2.6],
+    [13.0, `${style.shortTag} 15%`, 3.0],
+    [22.0, `${style.shortTag} 25%`, 3.2],
   ];
 
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  ctx.font = '800 11px system-ui, sans-serif';
+  ctx.font = '800 10.5px system-ui, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
-  for (const [lvl, stroke, tag] of levels) {
+  for (const [lvl, tag, lw] of levels) {
     if (maxVal < lvl) continue;
-    let labelPt: [number, number] | null = null;
-    ctx.strokeStyle = stroke;
-    ctx.lineWidth = 2.1;
-    ctx.beginPath();
-    for (let j = 0; j < gh - 1; j++) {
-      for (let i = 0; i < gw - 1; i++) {
-        const vTL = grid[j * gw + i];
-        const vTR = grid[j * gw + i + 1];
-        const vBR = grid[(j + 1) * gw + i + 1];
-        const vBL = grid[(j + 1) * gw + i];
-        const x0 = ((i + 0.5) / gw) * W;
-        const x1 = ((i + 1.5) / gw) * W;
-        const y0 = ((j + 0.5) / gh) * H;
-        const y1 = ((j + 1.5) / gh) * H;
+    const candidates: [number, number][] = [];
 
-        const seg: [number, number][] = [];
-        const t = (a: number, b: number) => (lvl - a) / (b - a);
-        if ((vTL < lvl) !== (vTR < lvl)) seg.push([x0 + t(vTL, vTR) * (x1 - x0), y0]);
-        if ((vTR < lvl) !== (vBR < lvl)) seg.push([x1, y0 + t(vTR, vBR) * (y1 - y0)]);
-        if ((vBL < lvl) !== (vBR < lvl)) seg.push([x0 + t(vBL, vBR) * (x1 - x0), y1]);
-        if ((vTL < lvl) !== (vBL < lvl)) seg.push([x0, y0 + t(vTL, vBL) * (y1 - y0)]);
+    // Dark subtle backing stroke first so bright lines read on light & dark maps alike
+    const traceContours = () => {
+      ctx.beginPath();
+      for (let j = 0; j < gh - 1; j++) {
+        for (let i = 0; i < gw - 1; i++) {
+          const vTL = grid[j * gw + i];
+          const vTR = grid[j * gw + i + 1];
+          const vBR = grid[(j + 1) * gw + i + 1];
+          const vBL = grid[(j + 1) * gw + i];
+          const x0 = ((i + 0.5) / gw) * W;
+          const x1 = ((i + 1.5) / gw) * W;
+          const y0 = ((j + 0.5) / gh) * H;
+          const y1 = ((j + 1.5) / gh) * H;
 
-        if (seg.length >= 2) {
-          ctx.moveTo(seg[0][0], seg[0][1]);
-          ctx.lineTo(seg[1][0], seg[1][1]);
-          if (!labelPt && i > 10 && i < gw - 12 && j > 8 && j < gh - 10) {
-            labelPt = seg[0];
+          const seg: [number, number][] = [];
+          const t = (a: number, b: number) => (lvl - a) / (b - a);
+          if ((vTL < lvl) !== (vTR < lvl)) seg.push([x0 + t(vTL, vTR) * (x1 - x0), y0]);
+          if ((vTR < lvl) !== (vBR < lvl)) seg.push([x1, y0 + t(vTR, vBR) * (y1 - y0)]);
+          if ((vBL < lvl) !== (vBR < lvl)) seg.push([x0 + t(vBL, vBR) * (x1 - x0), y1]);
+          if ((vTL < lvl) !== (vBL < lvl)) seg.push([x0, y0 + t(vTL, vBL) * (y1 - y0)]);
+
+          if (seg.length >= 2) {
+            ctx.moveTo(seg[0][0], seg[0][1]);
+            ctx.lineTo(seg[1][0], seg[1][1]);
+            if (i > 12 && i < gw - 14 && j > 10 && j < gh - 12) {
+              candidates.push(seg[0]);
+            }
           }
         }
       }
-    }
-    ctx.stroke();
+      ctx.stroke();
+    };
 
-    if (labelPt) {
-      const [lx, ly] = labelPt;
-      const tw = ctx.measureText(tag).width + 8;
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
-      ctx.fillRect(lx - tw / 2, ly - 8, tw, 15);
-      ctx.strokeStyle = stroke;
-      ctx.lineWidth = 1.2;
-      ctx.strokeRect(lx - tw / 2, ly - 8, tw, 15);
-      ctx.fillStyle = '#f8fafc';
+    ctx.setLineDash(style.dash);
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.75)';
+    ctx.lineWidth = lw + 1.6;
+    traceContours();
+
+    ctx.strokeStyle = style.strokeHex;
+    ctx.lineWidth = lw;
+    traceContours();
+
+    if (candidates.length > 0) {
+      // Stagger label positions across models so stacked tags never collide
+      const pickIdx = Math.min(
+        candidates.length - 1,
+        Math.floor(((labelOffsetIdx + 0.5) / 4.5) * candidates.length)
+      );
+      const [lx, ly] = candidates[pickIdx];
+      ctx.setLineDash([]);
+      const tw = ctx.measureText(tag).width + 10;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.90)';
+      ctx.fillRect(lx - tw / 2, ly - 8, tw, 16);
+      ctx.strokeStyle = style.strokeHex;
+      ctx.lineWidth = 1.4;
+      ctx.strokeRect(lx - tw / 2, ly - 8, tw, 16);
+      ctx.fillStyle = '#ffffff';
       ctx.fillText(tag, lx, ly);
     }
   }
@@ -391,41 +461,43 @@ function buildExtendedModelContourUrl(
 
 function renderExtendedSevereLayer(
   day: SevereExtendedDay,
-  showSpc: boolean,
-  contourModel: ExtendedContourModel,
+  layers: ExtendedLayerVisibility,
   showAllCities: boolean,
   grp: L.LayerGroup
 ) {
-  // 1. Model Contour / Polygon Shading Overlay (3-Center Consensus, Euro IFS, GFS, or GEM)
-  const contourUrl = buildExtendedModelContourUrl(day.points, contourModel);
-  if (contourUrl) {
-    L.imageOverlay(
-      contourUrl,
-      [
-        [EXT_CONTOUR_BOUNDS.minLat, EXT_CONTOUR_BOUNDS.minLon],
-        [EXT_CONTOUR_BOUNDS.maxLat, EXT_CONTOUR_BOUNDS.maxLon],
-      ],
-      {
-        pane: 'surfacePane',
-        opacity: 0.92,
-        interactive: false,
-      }
-    ).addTo(grp);
-  }
+  const overlayBounds: L.LatLngBoundsExpression = [
+    [EXT_CONTOUR_BOUNDS.minLat, EXT_CONTOUR_BOUNDS.minLon],
+    [EXT_CONTOUR_BOUNDS.maxLat, EXT_CONTOUR_BOUNDS.maxLon],
+  ];
 
-  // 2. Official NOAA SPC Day 4–8 Polygon Overlay (gold/orange dashed outline on top)
-  if (showSpc && day.spc_geojson?.features?.length) {
+  // 1. Render EVERY enabled global model polygon independently (translucent & see-through!)
+  const modelOrder: ExtendedModelLayerKey[] = ['consensus', 'euro', 'gfs', 'gem'];
+  modelOrder.forEach((key, idx) => {
+    if (!layers[key]) return;
+    const contourUrl = buildExtendedModelContourUrl(day.points, key, idx);
+    if (contourUrl) {
+      L.imageOverlay(contourUrl, overlayBounds, {
+        pane: 'surfacePane',
+        opacity: 0.95,
+        interactive: false,
+      }).addTo(grp);
+    }
+  });
+
+  // 2. Official NOAA SPC Day 4–8 Polygon Overlay (gold/orange dashed translucent polygon on top)
+  if (layers.spc && day.spc_geojson?.features?.length) {
     L.geoJSON(day.spc_geojson, {
+      pane: 'alertPane',
       interactive: false,
       style: (feat: any) => {
         const dn = Number(feat?.properties?.DN ?? feat?.properties?.dn ?? 15);
         const is30 = dn >= 30;
         return {
           color: is30 ? '#f97316' : '#facc15',
-          weight: 2.5,
-          dashArray: '6 4',
+          weight: 2.8,
+          dashArray: '7 5',
           fillColor: is30 ? '#f97316' : '#facc15',
-          fillOpacity: is30 ? 0.18 : 0.12,
+          fillOpacity: is30 ? 0.20 : 0.14,
         };
       },
     }).addTo(grp);
@@ -438,14 +510,7 @@ function renderExtendedSevereLayer(
   );
 
   for (const p of arPoints) {
-    const activeProb =
-      contourModel === 'euro'
-        ? (p.euro_prob_pct ?? 0)
-        : contourModel === 'gfs'
-          ? (p.gfs_prob_pct ?? 0)
-          : contourModel === 'gem'
-            ? (p.gem_prob_pct ?? 0)
-            : p.combined_prob_pct;
+    const activeProb = p.combined_prob_pct;
     const color = severeProbColor(activeProb);
     const radius = activeProb === 0 ? 6.5 : Math.min(16, 8.5 + activeProb * 0.18);
     const marker = L.circleMarker([p.lat, p.lon], {
@@ -460,7 +525,7 @@ function renderExtendedSevereLayer(
         <div class="font-bold text-white">${escapeHtml(p.name)}, ${escapeHtml(p.state)} · Day ${day.day_offset} (${escapeHtml(day.day_label)})</div>
         <div>Official SPC Day ${day.day_offset}: <strong class="text-amber-300">${p.spc_prob_pct >= 15 ? `${p.spc_prob_pct}% Severe` : escapeHtml(day.spc_status)}</strong></div>
         <div>3-Center Combined: <strong class="font-mono text-amber-300">${p.combined_prob_pct}%</strong> (${escapeHtml(p.ingredients_level)})</div>
-        <div class="text-cyan-300 font-mono text-[11px]">Euro IFS: ${p.euro_prob_pct ?? 0}% · GFS: ${p.gfs_prob_pct ?? 0}% · GEM: ${p.gem_prob_pct ?? 0}%</div>
+        <div class="text-cyan-300 font-mono text-[11px]">Cons: ${p.model_consensus_prob_pct ?? 0}% · Euro: ${p.euro_prob_pct ?? 0}% · GFS: ${p.gfs_prob_pct ?? 0}% · GEM: ${p.gem_prob_pct ?? 0}%</div>
         <div class="text-slate-300">CAPE: ${p.peak_cape_jkg} J/kg · 0–6km Shear: ${p.peak_shear_kt} kt · Dew: ${p.peak_dewpoint_f}°F</div>
         <div class="text-slate-400">Peak Gust: ${p.peak_gust_mph} mph · Rain: ${p.precip_in.toFixed(2)}"${p.peak_window ? ` · Window: ${escapeHtml(p.peak_window)}` : ''}</div>
         <div class="text-rose-300 text-[10.5px] font-semibold">Extended Uncertainty (${escapeHtml(day.uncertainty_level)}) — subject to major shifts</div>
@@ -486,7 +551,15 @@ export function SeverePage({
   const [showSpc, setShowSpc] = useState(true);
   const [showRefs, setShowRefs] = useState(true);
   const [selectedExtDayOffset, setSelectedExtDayOffset] = useState<number | null>(null);
-  const [extContourModel, setExtContourModel] = useState<ExtendedContourModel>('consensus');
+  const [extLayers, setExtLayers] = useState<ExtendedLayerVisibility>({
+    spc: true,
+    consensus: true,
+    euro: true,
+    gfs: false,
+    gem: false,
+  });
+  const toggleExtLayer = (key: keyof ExtendedLayerVisibility) =>
+    setExtLayers((prev) => ({ ...prev, [key]: !prev[key] }));
   const [showAllExtCities, setShowAllExtCities] = useState(false);
   const isExtended = outlookDay === '4-8';
   const refs = data?.refs_3km ?? null;
@@ -598,15 +671,17 @@ export function SeverePage({
             ))}
           </div>
 
-          <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={showSpc}
-              onChange={(e) => setShowSpc(e.target.checked)}
-              className="rounded border-slate-400 accent-cyan-500"
-            />
-            SPC Contours (gold)
-          </label>
+          {!isExtended && (
+            <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showSpc}
+                onChange={(e) => setShowSpc(e.target.checked)}
+                className="rounded border-slate-400 accent-cyan-500"
+              />
+              SPC Contours (gold)
+            </label>
+          )}
           {!isExtended && outlookDay <= 2 && (
             <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
               <input
@@ -884,51 +959,96 @@ export function SeverePage({
               </p>
             </div>
 
-            {/* Model Contour / Polygon Layer Selector + Combined Severe Potential Map */}
+            {/* Independent Multi-Model Transparent Polygon Toggles + Combined Severe Potential Map */}
             <div className="space-y-2.5">
-              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
-                  Model Contour Polygons:
-                </span>
-                <div className="flex flex-wrap gap-1.5">
-                  {(
-                    [
-                      ['consensus', '3-Center Consensus'],
-                      ['euro', 'ECMWF IFS (Euro)'],
-                      ['gfs', 'NOAA GFS'],
-                      ['gem', 'Canadian GEM'],
-                      ['off', 'Contours Off'],
-                    ] as [ExtendedContourModel, string][]
-                  ).map(([id, label]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => setExtContourModel(id)}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
-                        extContourModel === id
-                          ? 'bg-sky-600 border-sky-500 text-white shadow-sm'
-                          : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 hover:border-slate-400'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              {(() => {
+                const maxCons = activeExtDay.points.reduce((m, p) => Math.max(m, p.model_consensus_prob_pct ?? 0), 0);
+                const maxEuro = activeExtDay.points.reduce((m, p) => Math.max(m, p.euro_prob_pct ?? 0), 0);
+                const maxGfs = activeExtDay.points.reduce((m, p) => Math.max(m, p.gfs_prob_pct ?? 0), 0);
+                const maxGem = activeExtDay.points.reduce((m, p) => Math.max(m, p.gem_prob_pct ?? 0), 0);
+                const hasSpcPoly = Boolean(activeExtDay.spc_geojson?.features?.length);
+                const activeCount = Object.values(extLayers).filter(Boolean).length;
+                return (
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 px-3.5 py-2.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                        Overlay Polygons (toggle multiple to compare see-through layers):
+                      </span>
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExtLayers({ spc: true, consensus: true, euro: true, gfs: true, gem: true })
+                          }
+                          className="text-sky-600 dark:text-sky-400 font-semibold hover:underline cursor-pointer"
+                        >
+                          All On
+                        </button>
+                        <span className="text-slate-400">·</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExtLayers({ spc: false, consensus: false, euro: false, gfs: false, gem: false })
+                          }
+                          className="text-slate-500 dark:text-slate-400 font-semibold hover:underline cursor-pointer"
+                        >
+                          Clear ({activeCount})
+                        </button>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {/* SPC Day 4–8 independent toggle */}
+                      <button
+                        type="button"
+                        onClick={() => toggleExtLayer('spc')}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                          extLayers.spc
+                            ? 'bg-amber-500/20 border-amber-500 text-amber-900 dark:text-amber-200 shadow-sm'
+                            : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-500 dark:text-slate-400 hover:border-slate-400'
+                        }`}
+                      >
+                        <span className="w-3 h-2 rounded-sm border border-dashed border-amber-400 bg-amber-400/35 inline-block" />
+                        <span>Official SPC</span>
+                        <span className="font-mono opacity-80">
+                          {hasSpcPoly ? `${activeExtDay.spc_max_prob_pct || 15}%` : '0%'}
+                        </span>
+                      </button>
+
+                      {(
+                        [
+                          ['consensus', maxCons],
+                          ['euro', maxEuro],
+                          ['gfs', maxGfs],
+                          ['gem', maxGem],
+                        ] as [ExtendedModelLayerKey, number][]
+                      ).map(([id, maxP]) => {
+                        const st = EXTENDED_MODEL_STYLES[id];
+                        const on = extLayers[id];
+                        return (
+                          <button
+                            key={id}
+                            type="button"
+                            onClick={() => toggleExtLayer(id)}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                              on
+                                ? `${st.badgeCls} shadow-sm`
+                                : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-500 dark:text-slate-400 hover:border-slate-400'
+                            }`}
+                          >
+                            <span className={`w-2.5 h-2.5 rounded-sm ${st.swatchCls} ${on ? 'opacity-100' : 'opacity-45'}`} />
+                            <span>{st.label}</span>
+                            <span className="font-mono opacity-80">{maxP}%</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
 
               <ArkansasBaseMap
                 title={`Day ${activeExtDay.day_offset} (${activeExtDay.day_label}) Combined Severe Potential Map`}
-                subtitle={`Official SPC Day ${activeExtDay.day_offset} (${activeExtDay.spc_status}) + ${
-                  extContourModel === 'consensus'
-                    ? '3-Center Consensus Contours (Euro · GFS · GEM)'
-                    : extContourModel === 'euro'
-                      ? 'ECMWF IFS (Euro) Contours'
-                      : extContourModel === 'gfs'
-                        ? 'NOAA GFS 0.25° Contours'
-                        : extContourModel === 'gem'
-                          ? 'Canadian GEM Contours'
-                          : 'City Markers Only'
-                }`}
+                subtitle={`Multi-layer translucent polygons · Official SPC (${activeExtDay.spc_status}) + 3-Center Global Models (Euro · GFS · GEM)`}
                 badgeText={`DAY ${activeExtDay.day_offset} EXTENDED · ${activeExtDay.uncertainty_level.toUpperCase()} UNCERTAINTY`}
                 badgeVariant="failover"
                 dark={dark}
@@ -937,29 +1057,32 @@ export function SeverePage({
                 initialZoom={mapZoom}
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
-                deps={[activeExtDay, showSpc, extContourModel, showAllExtCities]}
+                deps={[activeExtDay, extLayers, showAllExtCities]}
                 renderOverlays={(_map, grp) =>
-                  renderExtendedSevereLayer(activeExtDay, showSpc, extContourModel, showAllExtCities, grp)
+                  renderExtendedSevereLayer(activeExtDay, extLayers, showAllExtCities, grp)
                 }
                 legend={
                   <div className="flex flex-wrap items-center gap-3 text-[11px]">
-                    <span className="font-semibold text-slate-600 dark:text-slate-300">Model Contours &amp; Dots (0–45%):</span>
-                    {[
-                      { l: '0%', c: '#475569' },
-                      { l: '5%', c: '#06b6d4' },
-                      { l: '10%', c: '#eab308' },
-                      { l: '15–20%', c: '#f97316' },
-                      { l: '25–30%', c: '#ef4444' },
-                      { l: '35–45%', c: '#d946ef' },
-                    ].map((x) => (
-                      <span key={x.l} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
-                        <span className="w-2.5 h-2.5 rounded-full" style={{ background: x.c }} />
-                        <span className="font-mono">{x.l}</span>
-                      </span>
-                    ))}
+                    <span className="font-semibold text-slate-600 dark:text-slate-300">Transparent Polygon Layers:</span>
                     <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300">
-                      <span className="w-3 h-2 rounded-sm border border-dashed border-amber-400 bg-amber-400/20 inline-block" />
-                      SPC 15%/30% Polygon
+                      <span className="w-3.5 h-2 rounded-sm border border-dashed border-amber-400 bg-amber-400/25 inline-block" />
+                      SPC (gold dashed)
+                    </span>
+                    <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300">
+                      <span className="w-3.5 h-2 rounded-sm border border-emerald-500 bg-emerald-500/30 inline-block" />
+                      Consensus (solid)
+                    </span>
+                    <span className="inline-flex items-center gap-1 text-sky-700 dark:text-sky-300">
+                      <span className="w-3.5 h-2 rounded-sm border border-sky-400 bg-sky-400/30 inline-block" />
+                      Euro IFS (solid)
+                    </span>
+                    <span className="inline-flex items-center gap-1 text-rose-700 dark:text-rose-300">
+                      <span className="w-3.5 h-2 rounded-sm border border-dashed border-rose-400 bg-rose-400/30 inline-block" />
+                      GFS (dashed)
+                    </span>
+                    <span className="inline-flex items-center gap-1 text-purple-700 dark:text-purple-300">
+                      <span className="w-3.5 h-2 rounded-sm border border-dotted border-purple-400 bg-purple-400/30 inline-block" />
+                      GEM (dotted)
                     </span>
                   </div>
                 }
