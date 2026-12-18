@@ -49,6 +49,9 @@ DOM_EAST = -88.79
 
 # Compact 32x32 lookup grid for Rust backend point queries (cloud cover, IR top, fog/stratus)
 GRID_N = 32
+# Number of 5-minute GOES-19 frames kept for radar-synced satellite/GLM animation (~90 minutes)
+MAX_TIMELINE_FRAMES = 18
+BACKFILL_TIME_BUDGET_S = 22.0
 
 GOES_S3_BASE = "https://noaa-goes19.s3.amazonaws.com"
 S3_NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
@@ -375,19 +378,82 @@ def _nearest_hub(lat: float, lon: float) -> str:
     return best_name
 
 
-def _prune_old_goes_images(img_dir: Path, keep_stamp: str) -> None:
-    cutoff = time.time() - 1800
+def _prune_old_goes_files(out_dir: Path, img_dir: Path, keep_stamps: set[str]) -> None:
+    cutoff = time.time() - 9000  # Keep ~2.5 hours of rendered GOES PNGs & GLM buckets
+    for folder, prefix in ((img_dir, "goes_"), (out_dir, "goes_glm_")):
+        try:
+            for p in folder.iterdir():
+                if not p.name.startswith(prefix):
+                    continue
+                if any(st in p.name for st in keep_stamps):
+                    continue
+                try:
+                    if p.is_file() and p.stat().st_mtime < cutoff:
+                        p.unlink(missing_ok=True)
+                except FileNotFoundError:
+                    continue
+        except Exception:
+            pass
+
+
+def _atomic_write_json(path: Path, data: object) -> None:
+    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp.json"
     try:
-        for p in img_dir.iterdir():
-            if not p.name.startswith("goes_") or keep_stamp in p.name:
-                continue
-            try:
-                if p.is_file() and p.stat().st_mtime < cutoff:
-                    p.unlink(missing_ok=True)
-            except FileNotFoundError:
-                continue
+        tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, path)
     except Exception:
-        pass
+        tmp.unlink(missing_ok=True)
+
+
+def _match_nearest_key(target_dt: datetime, indexed: list[tuple[datetime, str]], max_delta_s: int = 180) -> str | None:
+    best_key = None
+    best_diff = max_delta_s + 1
+    for dt, key in indexed:
+        diff = abs((dt - target_dt).total_seconds())
+        if diff < best_diff:
+            best_diff = diff
+            best_key = key
+    return best_key
+
+
+def _decode_glm_bucket(raws: list[bytes | None], max_points: int = 180) -> tuple[list[dict], int]:
+    points: list[dict] = []
+    total = 0
+    n_files = max(len(raws), 1)
+    for idx, raw_g in enumerate(raws):
+        if not raw_g:
+            continue
+        age_min = round((n_files - 1 - idx) * (5.0 / n_files), 1)
+        try:
+            with netCDF4.Dataset("glm_hist.nc", memory=raw_g) as dsg:
+                fl_lat = np.asarray(dsg.variables["flash_lat"][:], dtype=np.float32)
+                fl_lon = np.asarray(dsg.variables["flash_lon"][:], dtype=np.float32)
+                fl_en = (
+                    np.asarray(dsg.variables["flash_energy"][:], dtype=np.float64)
+                    if "flash_energy" in dsg.variables
+                    else np.zeros_like(fl_lat, dtype=np.float64)
+                )
+                mask = (
+                    (fl_lat >= DOM_SOUTH)
+                    & (fl_lat <= DOM_NORTH)
+                    & (fl_lon >= DOM_WEST)
+                    & (fl_lon <= DOM_EAST)
+                )
+                idxs = np.nonzero(mask)[0]
+                total += int(len(idxs))
+                for i in idxs:
+                    points.append({
+                        "lat": round(float(fl_lat[i]), 4),
+                        "lon": round(float(fl_lon[i]), 4),
+                        "energy_fj": round(float(fl_en[i]) * 1e15, 1),
+                        "age_min": age_min,
+                    })
+        except Exception:
+            continue
+    if len(points) > max_points:
+        points.sort(key=lambda p: p["age_min"])
+        points = points[:max_points]
+    return points, total
 
 
 def main() -> None:
@@ -403,8 +469,8 @@ def main() -> None:
     sess = _make_session()
     now_utc = datetime.now(timezone.utc)
 
-    # 1. Discover latest GOES-19 ABI-L2-CMIPC, ABI-L2-FDCC, and GLM-L2-LCFA keys (current + previous hour)
-    hours_to_check = [now_utc, now_utc - timedelta(hours=1)]
+    # 1. Discover latest GOES-19 ABI-L2-CMIPC, ABI-L2-FDCC, and GLM-L2-LCFA keys (current + prior 2 hours)
+    hours_to_check = [now_utc, now_utc - timedelta(hours=1), now_utc - timedelta(hours=2)]
     cmi_keys: list[str] = []
     fdcc_keys: list[str] = []
     glm_keys: list[str] = []
@@ -666,7 +732,187 @@ def main() -> None:
     fog_stratus_pct = float(np.mean(np.isfinite(btd_grid) & (btd_grid >= 2.0) & (ir_grid > -22.0)) * 100.0)
     statewide_cloud_pct = float(np.nanmean(cloud_grid))
 
-    _prune_old_goes_images(img_dir, stamp)
+    _atomic_write_json(out_dir / f"goes_glm_{stamp}.json", lightning_points)
+
+    # 8. Build time-indexed GOES-19 timeline frames (up to 18 five-minute scans = ~90 min)
+    #    Reuses already-rendered disk PNGs & GLM JSONs (0ms); downloads missing files in parallel
+    #    and decodes netCDF4 strictly on the main thread (HDF5-safe!).
+    c07_indexed = [(dt, k) for k in c07_keys if (dt := _parse_scan_utc(k)) is not None]
+    c02_indexed = [(dt, k) for k in c02_keys if (dt := _parse_scan_utc(k)) is not None]
+    glm_indexed = [(dt, k) for k in glm_keys if (dt := _parse_scan_utc(k)) is not None]
+
+    rows_05_cached: np.ndarray | None = None
+    cols_05_cached: np.ndarray | None = None
+    lut05_path = out_dir / f"goes_ar_lut_05km_{DISP_H}x{DISP_W}_v1.npz"
+    if lut05_path.exists():
+        z05 = np.load(lut05_path)
+        rows_05_cached, cols_05_cached = z05["rows"], z05["cols"]
+
+    timeline_keys = c13_keys[-MAX_TIMELINE_FRAMES:]
+    keep_stamps: set[str] = {stamp}
+    timeline_frames: list[dict] = [
+        {
+            "scan_time_utc": scan_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "scan_label_ct": _us_central_label(scan_dt),
+            "ir_url": f"/api/radar/image/{ir_img_name}",
+            "fog_url": f"/api/radar/image/{fog_img_name}" if fog_img_name else None,
+            "vis_url": f"/api/radar/image/{vis_img_name}" if vis_img_name else None,
+            "is_daytime": is_daytime,
+            "lightning_points": lightning_points,
+        }
+    ]
+
+    # Plan which historical frames are already disk-cached vs need S3 download (cap cold backfill at 8/run)
+    hist_specs: list[dict] = []
+    keys_to_fetch: set[str] = set()
+    backfill_budget_frames = 8
+
+    for k13 in reversed(timeline_keys[:-1]):
+        h_dt = _parse_scan_utc(k13)
+        if not h_dt:
+            continue
+        h_stamp = h_dt.strftime("%Y%m%d_%H%M")
+        keep_stamps.add(h_stamp)
+
+        h_elev = _solar_elevation_deg(34.80, -92.20, h_dt)
+        h_day = h_elev >= 5.0
+        h_ir_name = f"goes_ir_{h_stamp}.png"
+        h_fog_name = f"goes_fog_{h_stamp}.png"
+        h_vis_name = f"goes_vis_{h_stamp}.png"
+        h_glm_path = out_dir / f"goes_glm_{h_stamp}.json"
+
+        ir_exists = (img_dir / h_ir_name).exists()
+        fog_exists = (img_dir / h_fog_name).exists()
+        vis_exists = (img_dir / h_vis_name).exists() if h_day else True
+        glm_exists = h_glm_path.exists()
+
+        need_fetch = not (ir_exists and fog_exists and vis_exists and glm_exists)
+        k13_dl = k07_dl = k02_dl = None
+        glm_dl: list[str] = []
+
+        if need_fetch and backfill_budget_frames > 0:
+            backfill_budget_frames -= 1
+            if not ir_exists or not fog_exists:
+                k13_dl = k13
+                keys_to_fetch.add(k13)
+            if not fog_exists:
+                k07_dl = _match_nearest_key(h_dt, c07_indexed)
+                if k07_dl:
+                    keys_to_fetch.add(k07_dl)
+            if h_day and not vis_exists:
+                k02_dl = _match_nearest_key(h_dt, c02_indexed)
+                if k02_dl:
+                    keys_to_fetch.add(k02_dl)
+            if not glm_exists:
+                win_start = h_dt - timedelta(minutes=5)
+                in_win = [k for dt_g, k in glm_indexed if win_start < dt_g <= h_dt]
+                glm_dl = in_win[::2] if len(in_win) > 8 else in_win
+                keys_to_fetch.update(glm_dl)
+
+        hist_specs.append({
+            "dt": h_dt,
+            "stamp": h_stamp,
+            "elev": h_elev,
+            "is_day": h_day,
+            "ir_name": h_ir_name,
+            "fog_name": h_fog_name,
+            "vis_name": h_vis_name,
+            "glm_path": h_glm_path,
+            "ir_exists": ir_exists,
+            "fog_exists": fog_exists,
+            "vis_exists": vis_exists,
+            "glm_exists": glm_exists,
+            "k13_dl": k13_dl,
+            "k07_dl": k07_dl,
+            "k02_dl": k02_dl,
+            "glm_dl": glm_dl,
+        })
+
+    # Parallel HTTP download (thread-safe!) of only the uncached historical files
+    fetched_blobs: dict[str, bytes | None] = {}
+    if keys_to_fetch and (time.time() - t_start) < BACKFILL_TIME_BUDGET_S:
+        with ThreadPoolExecutor(max_workers=12) as ex:
+            fut_map = {k: ex.submit(_download, k) for k in keys_to_fetch}
+            for k, fut in fut_map.items():
+                try:
+                    fetched_blobs[k] = fut.result()
+                except Exception:
+                    fetched_blobs[k] = None
+
+    # Sequential main-thread NetCDF4 decode + PNG render (100% HDF5-safe!)
+    for sp in hist_specs:
+        h_dt = sp["dt"]
+        h_day = sp["is_day"]
+        ir_exists = sp["ir_exists"]
+        fog_exists = sp["fog_exists"]
+        vis_exists = sp["vis_exists"]
+        glm_exists = sp["glm_exists"]
+
+        h_ir_disp = None
+        raw_h13 = fetched_blobs.get(sp["k13_dl"]) if sp["k13_dl"] else None
+        if raw_h13:
+            try:
+                with netCDF4.Dataset("h13.nc", memory=raw_h13) as ds13h:
+                    sub13h = np.ma.filled(ds13h.variables["CMI"][r_min:r_max, c_min:c_max], np.nan).astype(np.float32) - 273.15
+                    h_ir_disp = sub13h[rows_2k - r_min, cols_2k - c_min]
+                    if not ir_exists:
+                        _render_ir_png(h_ir_disp, img_dir / sp["ir_name"])
+                        ir_exists = True
+            except Exception:
+                pass
+
+        if not ir_exists:
+            continue
+
+        raw_h07 = fetched_blobs.get(sp["k07_dl"]) if sp["k07_dl"] else None
+        if not fog_exists and raw_h07 and h_ir_disp is not None:
+            try:
+                with netCDF4.Dataset("h07.nc", memory=raw_h07) as ds07h:
+                    sub07h = np.ma.filled(ds07h.variables["CMI"][r_min:r_max, c_min:c_max], np.nan).astype(np.float32) - 273.15
+                    h_t07 = sub07h[rows_2k - r_min, cols_2k - c_min]
+                    _render_fog_png(h_ir_disp - h_t07, h_ir_disp, img_dir / sp["fog_name"])
+                    fog_exists = True
+            except Exception:
+                pass
+
+        raw_h02 = fetched_blobs.get(sp["k02_dl"]) if sp["k02_dl"] else None
+        if h_day and not vis_exists and raw_h02:
+            try:
+                with netCDF4.Dataset("h02.nc", memory=raw_h02) as ds02h:
+                    if rows_05_cached is None or cols_05_cached is None:
+                        rows_05_cached, cols_05_cached = _build_or_load_lut(out_dir, ds02h, "05km", DISP_H, DISP_W)
+                    r0_v, r1_v = int(rows_05_cached.min()), int(rows_05_cached.max()) + 1
+                    c0_v, c1_v = int(cols_05_cached.min()), int(cols_05_cached.max()) + 1
+                    sub02h = np.ma.filled(ds02h.variables["CMI"][r0_v:r1_v, c0_v:c1_v], np.nan).astype(np.float32)
+                    h_vis_disp = sub02h[rows_05_cached - r0_v, cols_05_cached - c0_v]
+                    _render_vis_png(h_vis_disp, sp["elev"], img_dir / sp["vis_name"])
+                    vis_exists = True
+            except Exception:
+                pass
+
+        h_pts: list[dict] = []
+        if glm_exists:
+            try:
+                h_pts = json.loads(sp["glm_path"].read_text(encoding="utf-8"))
+            except Exception:
+                h_pts = []
+        elif sp["glm_dl"] or (sp["k13_dl"] is not None):
+            raws_g = [fetched_blobs.get(gk) for gk in sp["glm_dl"]]
+            h_pts, _ = _decode_glm_bucket(raws_g, max_points=180)
+            _atomic_write_json(sp["glm_path"], h_pts)
+
+        timeline_frames.append({
+            "scan_time_utc": h_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "scan_label_ct": _us_central_label(h_dt),
+            "ir_url": f"/api/radar/image/{sp['ir_name']}",
+            "fog_url": f"/api/radar/image/{sp['fog_name']}" if fog_exists else None,
+            "vis_url": f"/api/radar/image/{sp['vis_name']}" if (h_day and vis_exists) else None,
+            "is_daytime": h_day,
+            "lightning_points": h_pts,
+        })
+
+    timeline_frames.sort(key=lambda f: f["scan_time_utc"])
+    _prune_old_goes_files(out_dir, img_dir, keep_stamps)
 
     payload = {
         "satellite": "GOES-19 (GOES-East)",
@@ -683,6 +929,7 @@ def main() -> None:
             "fog_url": f"/api/radar/image/{fog_img_name}" if fog_img_name else None,
             "vis_url": f"/api/radar/image/{vis_img_name}" if vis_img_name else None,
         },
+        "frames": timeline_frames,
         "summary": {
             "min_cloud_top_c": round(min_ir_c, 1),
             "cold_top_coverage_pct": round(cold_top_pct, 1),

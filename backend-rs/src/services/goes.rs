@@ -22,7 +22,7 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
-const GOES_CACHE_KEY: &str = "goes19_arkansas:v1";
+const GOES_CACHE_KEY: &str = "goes19_arkansas:v2";
 const GOES_TTL_SECS: i64 = 300; // 5 minutes (matches GOES-19 CONUS 5-min cadence)
 const GOES_MAX_STALE_SECS: i64 = 2700; // 45-minute cap on stale fallback
 
@@ -42,6 +42,19 @@ pub struct GoesOverlays {
     pub ir_url: String,
     pub fog_url: Option<String>,
     pub vis_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoesTimelineFrame {
+    pub scan_time_utc: String,
+    pub scan_label_ct: String,
+    pub ir_url: String,
+    pub fog_url: Option<String>,
+    pub vis_url: Option<String>,
+    #[serde(default)]
+    pub is_daytime: bool,
+    #[serde(default)]
+    pub lightning_points: Vec<GoesLightningPoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +103,8 @@ pub struct GoesResponse {
     pub bounds: [[f64; 2]; 2],
     pub domain_bounds: [[f64; 2]; 2],
     pub overlays: GoesOverlays,
+    #[serde(default)]
+    pub frames: Vec<GoesTimelineFrame>,
     pub summary: GoesSummary,
     pub lightning_points: Vec<GoesLightningPoint>,
     pub fire_hotspots: Vec<GoesFireHotspot>,
@@ -430,8 +445,9 @@ pub async fn fetch_goes_snapshot(cache: &CacheStore, data_dir: &str) -> Result<G
     })?;
 
     info!(
-        "GOES-19 refreshed: scan={} cloud={:.0}% fog={:.0}% minIR={:.1}°C GLM5m={} fires={} ({}ms)",
+        "GOES-19 refreshed: scan={} frames={} cloud={:.0}% fog={:.0}% minIR={:.1}°C GLM5m={} fires={} ({}ms)",
         parsed.scan_label_ct,
+        parsed.frames.len(),
         parsed.summary.statewide_cloud_pct,
         parsed.summary.fog_stratus_coverage_pct,
         parsed.summary.min_cloud_top_c,
@@ -465,6 +481,7 @@ mod tests {
                 fog_url: Some("/api/radar/image/goes_fog_test.png".into()),
                 vis_url: if is_daytime { Some("/api/radar/image/goes_vis_test.png".into()) } else { None },
             },
+            frames: vec![],
             summary: GoesSummary {
                 min_cloud_top_c: -55.0,
                 cold_top_coverage_pct: 12.0,

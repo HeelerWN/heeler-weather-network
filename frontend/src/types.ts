@@ -823,6 +823,16 @@ export interface GoesFireHotspot {
   nearest_hub: string;
 }
 
+export interface GoesTimelineFrame {
+  scan_time_utc: string;
+  scan_label_ct: string;
+  ir_url: string;
+  fog_url: string | null;
+  vis_url: string | null;
+  is_daytime: boolean;
+  lightning_points: GoesLightningPoint[];
+}
+
 export interface GoesResponse {
   satellite: string;
   source: string;
@@ -834,6 +844,7 @@ export interface GoesResponse {
   bounds: [[number, number], [number, number]];
   domain_bounds: [[number, number], [number, number]];
   overlays: GoesOverlays;
+  frames?: GoesTimelineFrame[];
   summary: GoesSummary;
   lightning_points: GoesLightningPoint[];
   fire_hotspots: GoesFireHotspot[];

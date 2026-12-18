@@ -34,6 +34,7 @@ import type {
   AlertItem,
   DomainGeoJson,
   GoesResponse,
+  GoesTimelineFrame,
   LocationSpec,
   RadarMetaResponse,
   RadarScanEntry,
@@ -134,6 +135,30 @@ interface PaneConfig {
 }
 
 const FRAME_COUNTS = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+
+function pickSyncedGoesFrame(
+  goesData: GoesResponse | null,
+  activeFrameIso: string
+): GoesTimelineFrame | null {
+  const frames = goesData?.frames;
+  if (!goesData || !frames || frames.length === 0) return null;
+  const targetMs = activeFrameIso ? Date.parse(activeFrameIso) : Number.NaN;
+  if (Number.isNaN(targetMs)) {
+    return frames[frames.length - 1];
+  }
+  let best = frames[frames.length - 1];
+  let bestDiff = Infinity;
+  for (const fr of frames) {
+    const ms = Date.parse(fr.scan_time_utc);
+    if (Number.isNaN(ms)) continue;
+    const diff = Math.abs(ms - targetMs);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = fr;
+    }
+  }
+  return best;
+}
 
 function formatFrameFullTime(iso: string): string {
   try {
@@ -417,6 +442,33 @@ function RadarPaneView({
     ? activeMosaicFrame?.scan_time ?? ''
     : activeSweep?.scan_time ?? activeScan?.scan_time ?? '';
 
+  const syncedGoesFrame = useMemo(
+    () => pickSyncedGoesFrame(goesData, activeFrameIso),
+    [goesData, activeFrameIso]
+  );
+
+  const syncedGoesUrl = useMemo(() => {
+    if (!goesData || goesLayer === 'off') return null;
+    if (syncedGoesFrame) {
+      return goesLayer === 'ir'
+        ? syncedGoesFrame.ir_url
+        : goesLayer === 'fog'
+        ? syncedGoesFrame.fog_url ?? syncedGoesFrame.ir_url
+        : syncedGoesFrame.vis_url ?? syncedGoesFrame.ir_url;
+    }
+    return goesLayer === 'ir'
+      ? goesData.overlays.ir_url
+      : goesLayer === 'fog'
+      ? goesData.overlays.fog_url ?? goesData.overlays.ir_url
+      : goesData.overlays.vis_url ?? goesData.overlays.ir_url;
+  }, [goesData, goesLayer, syncedGoesFrame]);
+
+  const syncedGlmPoints = useMemo(() => {
+    if (!showGlmLightning || !goesData) return [];
+    if (syncedGoesFrame) return syncedGoesFrame.lightning_points ?? [];
+    return goesData.lightning_points ?? [];
+  }, [showGlmLightning, goesData, syncedGoesFrame]);
+
   const activeProductSpec =
     meta?.products.find((p) => p.id === (isMosaic ? 'reflectivity' : cfg.product)) ?? null;
   const activeSiteObj = meta?.sites.find((s) => s.id === cfg.site);
@@ -495,6 +547,14 @@ function RadarPaneView({
             ? 'Regional Mosaic'
             : `${cfg.site} ${activeProductSpec?.short_label ?? ''} ${activeSweep?.tilt_label ?? `T${cfg.tilt}`}`}
         </span>
+        {goesData && (goesLayer !== 'off' || (showGlmLightning && syncedGlmPoints.length > 0)) && (
+          <>
+            <span className="text-slate-500">·</span>
+            <span className="text-indigo-300">
+              GOES {(syncedGoesFrame?.scan_label_ct ?? goesData.scan_label_ct).replace(/\s+(CST|CDT)$/, '')}
+            </span>
+          </>
+        )}
       </div>
     </div>
   ) : null;
@@ -777,26 +837,20 @@ function RadarPaneView({
           showRangeRings,
           goesData,
           goesLayer,
+          syncedGoesUrl,
+          syncedGlmPoints,
           showGlmLightning,
           location.lat,
           location.lon,
         ]}
         renderOverlays={(_map, grp) => {
-          // Optional live NOAA GOES-19 Satellite underlay (Clean IR Tops / Daytime Visible / Fog & Stratus)
-          if (goesData && goesLayer !== 'off') {
-            const satUrl =
-              goesLayer === 'ir'
-                ? goesData.overlays.ir_url
-                : goesLayer === 'fog'
-                ? goesData.overlays.fog_url ?? goesData.overlays.ir_url
-                : goesData.overlays.vis_url ?? goesData.overlays.ir_url;
-            if (satUrl) {
-              L.imageOverlay(resolveApiUrl(satUrl), goesData.bounds, {
-                opacity: goesLayer === 'vis' ? 0.62 : 0.68,
-                interactive: false,
-                pane: 'surfacePane',
-              }).addTo(grp);
-            }
+          // Time-synced NOAA GOES-19 Satellite underlay (moves in lockstep with each radar frame)
+          if (goesData && goesLayer !== 'off' && syncedGoesUrl) {
+            L.imageOverlay(resolveApiUrl(syncedGoesUrl), goesData.bounds, {
+              opacity: goesLayer === 'vis' ? 0.62 : 0.68,
+              interactive: false,
+              pane: 'surfacePane',
+            }).addTo(grp);
           }
 
           if (isMosaic) {
@@ -905,9 +959,9 @@ function RadarPaneView({
             }
           }
 
-          // Live NOAA GOES-19 GLM Total Lightning flashes (last 5 minutes, 20s cadence)
-          if (showGlmLightning && goesData?.lightning_points?.length) {
-            for (const fl of goesData.lightning_points) {
+          // Time-synced NOAA GOES-19 GLM Total Lightning flashes (5-min bucket matched to active radar frame)
+          if (showGlmLightning && syncedGlmPoints.length > 0) {
+            for (const fl of syncedGlmPoints) {
               const fresh = fl.age_min <= 1.5;
               const marker = L.circleMarker([fl.lat, fl.lon], {
                 pane: 'alertPane',
@@ -1032,6 +1086,23 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
     const id = window.setInterval(loadGoes, 300_000);
     return () => window.clearInterval(id);
   }, [tabVisible]);
+
+  // Preload active GOES-19 timeline frame PNGs into browser cache for flicker-free synced radar playback
+  useEffect(() => {
+    if (!goesData?.frames?.length || goesLayer === 'off') return;
+    for (const fr of goesData.frames) {
+      const url =
+        goesLayer === 'ir'
+          ? fr.ir_url
+          : goesLayer === 'fog'
+          ? fr.fog_url ?? fr.ir_url
+          : fr.vis_url ?? fr.ir_url;
+      if (url) {
+        const img = new Image();
+        img.src = resolveApiUrl(url);
+      }
+    }
+  }, [goesData, goesLayer]);
 
   const alertsInitRef = useRef<boolean>(false);
 
