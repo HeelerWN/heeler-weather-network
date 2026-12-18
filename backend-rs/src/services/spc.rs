@@ -757,6 +757,201 @@ fn point_in_ring(lat: f64, lon: f64, ring: &[Value]) -> bool {
     inside
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpcExtendedDayRaw {
+    pub day: u8,
+    pub status: String,
+    pub max_prob_pct: u8,
+    pub geojson: Value,
+}
+
+/// Parses an official NOAA MapServer or SPC Day 4-8 probabilistic GeoJSON, filtering out
+/// NOAA's `dn=0` Atlantic dummy polygon and rejecting expired stale mirror features.
+pub fn parse_spc_extended_geojson(
+    raw: &Value,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> (String, u8, Value) {
+    let mut kept_features: Vec<Value> = Vec::new();
+    let mut max_prob: u8 = 0;
+    let mut saw_pred_low = false;
+
+    if let Some(feats) = raw.get("features").and_then(|v| v.as_array()) {
+        for f in feats {
+            let props = f.get("properties").and_then(|v| v.as_object());
+            // Reject expired polygons if EXPIRE_ISO is explicitly in the past (>1h grace)
+            if let Some(exp_str) = props
+                .and_then(|p| p.get("EXPIRE_ISO").or_else(|| p.get("expire_iso")))
+                .and_then(|v| v.as_str())
+            {
+                if let Ok(exp_dt) = chrono::DateTime::parse_from_rfc3339(exp_str) {
+                    if exp_dt.with_timezone(&chrono::Utc) < now_utc - chrono::Duration::hours(1) {
+                        continue;
+                    }
+                }
+            }
+
+            let dn = props
+                .and_then(|p| p.get("DN").or_else(|| p.get("dn")))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let lbl = props
+                .and_then(|p| {
+                    p.get("LABEL")
+                        .or_else(|| p.get("label"))
+                        .or_else(|| p.get("LABEL2"))
+                        .or_else(|| p.get("label2"))
+                })
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let lbl_lc = lbl.to_lowercase();
+
+            if lbl_lc.contains("predictability") {
+                saw_pred_low = true;
+                continue;
+            }
+
+            let prob: u8 = if dn >= 30 || lbl_lc.contains("0.30") || lbl_lc.contains("30%") {
+                30
+            } else if dn >= 15 || lbl_lc.contains("0.15") || lbl_lc.contains("15%") {
+                15
+            } else {
+                0
+            };
+
+            if prob >= 15 && f.get("geometry").and_then(|g| g.as_object()).is_some() {
+                max_prob = max_prob.max(prob);
+                kept_features.push(f.clone());
+            }
+        }
+    }
+
+    let status = if max_prob >= 30 {
+        "30% Severe".to_string()
+    } else if max_prob >= 15 {
+        "15% Severe".to_string()
+    } else if saw_pred_low {
+        "Predictability Too Low".to_string()
+    } else {
+        "Potential Too Low".to_string()
+    };
+
+    (
+        status,
+        max_prob,
+        json!({
+            "type": "FeatureCollection",
+            "features": kept_features,
+        }),
+    )
+}
+
+/// Evaluates whether a (lat, lon) point falls inside an active SPC Day 4-8 15% or 30% polygon.
+pub fn evaluate_extended_point(geojson: &Value, lat: f64, lon: f64) -> u8 {
+    let mut best: u8 = 0;
+    if let Some(feats) = geojson.get("features").and_then(|v| v.as_array()) {
+        for f in feats {
+            let Some(geom) = f.get("geometry") else {
+                continue;
+            };
+            if !point_in_geojson_geometry(lat, lon, geom) {
+                continue;
+            }
+            let props = f.get("properties").and_then(|v| v.as_object());
+            let dn = props
+                .and_then(|p| p.get("DN").or_else(|| p.get("dn")))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let lbl = props
+                .and_then(|p| p.get("LABEL").or_else(|| p.get("label")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let prob = if dn >= 30 || lbl.contains("0.30") || lbl.contains("30") {
+                30
+            } else if dn >= 15 || lbl.contains("0.15") || lbl.contains("15") {
+                15
+            } else {
+                0
+            };
+            best = best.max(prob);
+        }
+    }
+    best
+}
+
+async fn fetch_single_spc_extended_day(
+    client: &Client,
+    user_agent: &str,
+    day: u8,
+    mapserver_layer: u8,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> SpcExtendedDayRaw {
+    let empty_fc = json!({"type": "FeatureCollection", "features": []});
+    let ms_url = format!(
+        "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/SPC_wx_outlks/MapServer/{}/query?where=1%3D1&outFields=*&f=geojson",
+        mapserver_layer
+    );
+    if let Ok(raw) = fetch_json_or_empty(client, user_agent, &ms_url).await {
+        if raw.get("features").is_some() {
+            let (status, max_prob_pct, geojson) = parse_spc_extended_geojson(&raw, now_utc);
+            return SpcExtendedDayRaw {
+                day,
+                status,
+                max_prob_pct,
+                geojson,
+            };
+        }
+    }
+
+    // Tier-2 fallback: spc.noaa.gov day4-8 GeoJSON (strictly expiration-validated inside parser)
+    let spc_url = format!(
+        "https://www.spc.noaa.gov/products/exper/day4-8/day{}prob.nolyr.geojson",
+        day
+    );
+    if let Ok(raw) = fetch_json_or_empty(client, user_agent, &spc_url).await {
+        let (status, max_prob_pct, geojson) = parse_spc_extended_geojson(&raw, now_utc);
+        return SpcExtendedDayRaw {
+            day,
+            status,
+            max_prob_pct,
+            geojson,
+        };
+    }
+
+    SpcExtendedDayRaw {
+        day,
+        status: "Potential Too Low".into(),
+        max_prob_pct: 0,
+        geojson: empty_fc,
+    }
+}
+
+/// Fetches official NOAA SPC Day 4 through Day 8 probabilistic severe outlooks in parallel.
+pub async fn fetch_spc_day4_8_outlooks(
+    client: &Client,
+    user_agent: &str,
+) -> Vec<SpcExtendedDayRaw> {
+    let now_utc = chrono::Utc::now();
+    if rate_limit::check_or_err("spc").is_err() {
+        return (4..=8)
+            .map(|d| SpcExtendedDayRaw {
+                day: d,
+                status: "Potential Too Low".into(),
+                max_prob_pct: 0,
+                geojson: json!({"type": "FeatureCollection", "features": []}),
+            })
+            .collect();
+    }
+    let (d4, d5, d6, d7, d8) = tokio::join!(
+        fetch_single_spc_extended_day(client, user_agent, 4, 21, now_utc),
+        fetch_single_spc_extended_day(client, user_agent, 5, 22, now_utc),
+        fetch_single_spc_extended_day(client, user_agent, 6, 23, now_utc),
+        fetch_single_spc_extended_day(client, user_agent, 7, 24, now_utc),
+        fetch_single_spc_extended_day(client, user_agent, 8, 25, now_utc),
+    );
+    vec![d4, d5, d6, d7, d8]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,5 +997,54 @@ LAT...LON   34509300 35509300 35509100 34509100 34509300
         assert_eq!(mds[0].title, "SPC MD 0412");
         assert_eq!(mds[0].watch_probability.as_deref(), Some("80 percent"));
         assert!(mds[0].geometry.is_some());
+    }
+
+    #[test]
+    fn parses_spc_day4_8_filtering_dummy_and_expired_features() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-18T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        // NOAA MapServer dn=0 Atlantic dummy polygon -> Potential Too Low with 0 kept features
+        let dummy = json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": {"dn": 0, "label": null},
+                "geometry": {"type": "Polygon", "coordinates": [[[-70.2, 39.5], [-70.1, 39.5], [-70.1, 39.4], [-70.2, 39.5]]]}
+            }]
+        });
+        let (st0, p0, fc0) = parse_spc_extended_geojson(&dummy, now);
+        assert_eq!(st0, "Potential Too Low");
+        assert_eq!(p0, 0);
+        assert_eq!(fc0["features"].as_array().unwrap().len(), 0);
+
+        // Expired stale polygon -> rejected
+        let stale = json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": {"DN": 15, "LABEL": "0.15", "EXPIRE_ISO": "2026-12-06T12:00:00+00:00"},
+                "geometry": {"type": "Polygon", "coordinates": [[[-94.0, 33.0], [-90.0, 33.0], [-90.0, 36.5], [-94.0, 36.5], [-94.0, 33.0]]]}
+            }]
+        });
+        let (st_stale, p_stale, _) = parse_spc_extended_geojson(&stale, now);
+        assert_eq!(st_stale, "Potential Too Low");
+        assert_eq!(p_stale, 0);
+
+        // Live 15% Arkansas polygon -> kept and point-matched
+        let live = json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": {"dn": 15, "label": "0.15", "EXPIRE_ISO": "2026-12-23T12:00:00+00:00"},
+                "geometry": {"type": "Polygon", "coordinates": [[[-94.0, 33.0], [-90.0, 33.0], [-90.0, 36.5], [-94.0, 36.5], [-94.0, 33.0]]]}
+            }]
+        });
+        let (st_live, p_live, fc_live) = parse_spc_extended_geojson(&live, now);
+        assert_eq!(st_live, "15% Severe");
+        assert_eq!(p_live, 15);
+        assert_eq!(evaluate_extended_point(&fc_live, 34.75, -92.29), 15);
+        assert_eq!(evaluate_extended_point(&fc_live, 40.0, -92.29), 0);
     }
 }

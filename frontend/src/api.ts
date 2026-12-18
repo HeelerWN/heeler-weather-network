@@ -14,6 +14,7 @@ import type {
   RadarScansResponse,
   RadarSweepResponse,
   RiversResponse,
+  SevereExtendedResponse,
   SevereMapResponse,
   SpcFireWeatherResponse,
   StormReportsResponse,
@@ -171,6 +172,8 @@ export const api = {
     ),
   severe: (simulateAiDown = false, day = 1, bypassCache = false) =>
     getJson<SevereMapResponse>(`/api/severe?simulate_ai_down=${simulateAiDown}&day=${day}`, bypassCache),
+  severeExtended: (simulateAiDown = false, bypassCache = false) =>
+    getJson<SevereExtendedResponse>(`/api/severe/extended?simulate_ai_down=${simulateAiDown}`, bypassCache),
   longRange: (locationId: string, simulateAiDown = false, bypassCache = false) =>
     getJson<LongRangeResponse>(
       `/api/long-range?location=${encodeURIComponent(locationId)}&simulate_ai_down=${simulateAiDown}`,

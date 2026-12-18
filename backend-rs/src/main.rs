@@ -604,6 +604,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/home", get(home_handler))
         .route("/api/precip", get(precip_handler))
         .route("/api/severe", get(severe_handler))
+        .route("/api/severe/extended", get(severe_extended_handler))
         .route("/api/refs", get(refs_handler))
         .route("/api/long-range", get(long_range_handler))
         .route("/api/ero", get(ero_handler))
@@ -2280,6 +2281,485 @@ async fn severe_handler(
             )
         }
     }
+}
+
+async fn severe_extended_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SevereQuery>,
+) -> impl IntoResponse {
+    let (_, _, dp) = services::ai_analyst::arkansas_time_context();
+    let cache_key = format!("severe_extended:v1:{}:{}", q.simulate_ai_down, dp);
+    if let Some(cached) = state.cache.get_fresh::<models::SevereExtendedResponse>(&cache_key) {
+        return (StatusCode::OK, Json(json!(cached)));
+    }
+
+    match build_severe_extended_response(&state, q.simulate_ai_down).await {
+        Ok(resp) => {
+            state.cache.set(&cache_key, &resp, 10_800); // 3-hour cache
+            (StatusCode::OK, Json(json!(resp)))
+        }
+        Err(e) => {
+            if let Some(stale) = state.cache.get_stale::<models::SevereExtendedResponse>(&cache_key) {
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": format!("Extended Day 4-8 severe outlook failed: {}", e)})),
+            )
+        }
+    }
+}
+
+/// Computes 0-6 km bulk wind shear (kt) from 500 hPa wind and 10m surface wind (both in mph & deg-from).
+fn compute_bulk_shear_kt(spd10_mph: f64, dir10_deg: f64, spd500_mph: f64, dir500_deg: f64) -> f64 {
+    const MPH_TO_KT: f64 = 0.868_976;
+    let s10 = spd10_mph.max(0.0) * MPH_TO_KT;
+    let s500 = spd500_mph.max(0.0) * MPH_TO_KT;
+    let r10 = dir10_deg.to_radians();
+    let r500 = dir500_deg.to_radians();
+    let u10 = -s10 * r10.sin();
+    let v10 = -s10 * r10.cos();
+    let u500 = -s500 * r500.sin();
+    let v500 = -s500 * r500.cos();
+    ((u500 - u10).powi(2) + (v500 - v10).powi(2)).sqrt()
+}
+
+/// Evaluates simultaneous hourly severe ingredients (instability + 0-6 km shear + moisture) -> 0..100 score.
+fn evaluate_extended_hour_ingredients(
+    cape_jkg: f64,
+    shear_kt: f64,
+    dewpoint_f: f64,
+    precip_in: f64,
+) -> f64 {
+    if dewpoint_f < 52.0 || shear_kt < 25.0 {
+        return 0.0;
+    }
+    let instab = if cape_jkg >= 200.0 {
+        ((cape_jkg - 100.0) / 1700.0).clamp(0.18, 1.0)
+    } else if dewpoint_f >= 57.0 && shear_kt >= 42.0 && precip_in >= 0.08 {
+        // Cool-season Arkansas High-Shear Low-CAPE (HSLC) forcing signal
+        0.36
+    } else {
+        return 0.0;
+    };
+    let shear_f = ((shear_kt - 20.0) / 38.0).clamp(0.20, 1.0);
+    let moist_f = ((dewpoint_f - 48.0) / 20.0).clamp(0.20, 1.0);
+    let pcp_boost = if precip_in >= 0.05 { 15.0 } else { 0.0 };
+    (instab * shear_f * moist_f * 85.0 + pcp_boost).clamp(0.0, 100.0)
+}
+
+fn format_ct_hour_window(peak_hr: usize) -> String {
+    let start = peak_hr.saturating_sub(2);
+    let end = (peak_hr + 2).min(23);
+    let fmt_h = |h: usize| -> String {
+        let h12 = match h % 12 {
+            0 => 12,
+            x => x,
+        };
+        let ampm = if h < 12 { "AM" } else { "PM" };
+        format!("{} {}", h12, ampm)
+    };
+    format!("{} – {} CT", fmt_h(start), fmt_h(end))
+}
+
+async fn build_severe_extended_response(
+    state: &Arc<AppState>,
+    simulate_ai_down: bool,
+) -> anyhow::Result<models::SevereExtendedResponse> {
+    let locs = domain_locations();
+    let gfs_cache_key = "severe_ext_gfs:v1";
+
+    let fetch_gfs_9d = async {
+        if let Some(cached) = state.cache.get_fresh::<Value>(gfs_cache_key) {
+            return Some(cached);
+        }
+        if services::rate_limit::is_cooling_down("open_meteo") {
+            return state.cache.get_stale::<Value>(gfs_cache_key);
+        }
+        let lats: String = locs
+            .iter()
+            .map(|l| format!("{:.2}", l.lat))
+            .collect::<Vec<_>>()
+            .join(",");
+        let lons: String = locs
+            .iter()
+            .map(|l| format!("{:.2}", l.lon))
+            .collect::<Vec<_>>()
+            .join(",");
+        let url = format!(
+            "https://api.open-meteo.com/v1/gfs?latitude={}&longitude={}&hourly=cape,dew_point_2m,wind_gusts_10m,wind_speed_10m,wind_direction_10m,wind_speed_500hPa,wind_direction_500hPa,precipitation&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=9",
+            lats, lons
+        );
+        match state.http.get(&url).timeout(Duration::from_secs(10)).send().await {
+            Ok(resp) => match services::rate_limit::check_response("open_meteo", resp, 600, 3600) {
+                Ok(ok_r) => match ok_r.error_for_status() {
+                    Ok(v) => match v.json::<Value>().await {
+                        Ok(j) => {
+                            state.cache.set(gfs_cache_key, &j, 10_800);
+                            Some(j)
+                        }
+                        Err(_) => state.cache.get_stale::<Value>(gfs_cache_key),
+                    },
+                    Err(_) => state.cache.get_stale::<Value>(gfs_cache_key),
+                },
+                Err(_) => state.cache.get_stale::<Value>(gfs_cache_key),
+            },
+            Err(_) => state.cache.get_stale::<Value>(gfs_cache_key),
+        }
+    };
+
+    let (spc_days, gfs_opt) = tokio::join!(
+        services::spc::fetch_spc_day4_8_outlooks(&state.http, &state.cfg.nws_user_agent),
+        fetch_gfs_9d,
+    );
+
+    let gfs_arr = gfs_opt.as_ref().and_then(|v| v.as_array());
+    let has_gfs = gfs_arr.map(|a| a.len() >= locs.len()).unwrap_or(false);
+
+    // Base local Central date (approximate CST/CDT offset for clean date labels)
+    let now_ct = chrono::Utc::now() - chrono::Duration::hours(6);
+    let today_ct = now_ct.date_naive();
+
+    let mut days: Vec<models::SevereExtendedDay> = Vec::with_capacity(5);
+
+    for (slot, day_offset) in (4u8..=8u8).enumerate() {
+        let spc_day = spc_days.get(slot);
+        let spc_geojson = spc_day
+            .map(|s| s.geojson.clone())
+            .unwrap_or_else(|| json!({"type": "FeatureCollection", "features": []}));
+        let spc_raw_status = spc_day
+            .map(|s| s.status.clone())
+            .unwrap_or_else(|| "Potential Too Low".into());
+
+        let target_date = today_ct + chrono::Duration::days((day_offset as i64) - 1);
+        let date_iso = target_date.format("%Y-%m-%d").to_string();
+        let day_label = target_date.format("%a, %b %-d").to_string();
+
+        let hr_start = ((day_offset as usize) - 1) * 24;
+        let hr_end = hr_start + 24;
+
+        let mut points: Vec<models::SevereExtendedPoint> = Vec::with_capacity(locs.len());
+        let mut ar_spc_max: u8 = 0;
+        let mut ar_heeler_max: u8 = 0;
+        let mut ar_peak_cape: i32 = 0;
+        let mut ar_peak_shear: i32 = 0;
+        let mut ar_peak_dew: i32 = 0;
+        let mut ar_peak_gust: i32 = 0;
+        let mut ar_nocturnal = false;
+
+        for (loc_idx, loc) in locs.iter().enumerate() {
+            let spc_prob = services::spc::evaluate_extended_point(&spc_geojson, loc.lat, loc.lon);
+
+            let mut max_cape = 0.0_f64;
+            let mut max_shear = 0.0_f64;
+            let mut max_dew = -99.0_f64;
+            let mut max_gust = 0.0_f64;
+            let mut sum_precip = 0.0_f64;
+            let mut best_score = 0.0_f64;
+            let mut best_hr: Option<usize> = None;
+
+            if let Some(hourly) = gfs_arr
+                .and_then(|a| a.get(loc_idx))
+                .and_then(|entry| entry.get("hourly"))
+                .and_then(|h| h.as_object())
+            {
+                let get_f = |k: &str, i: usize| -> f64 {
+                    hourly
+                        .get(k)
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.get(i))
+                        .and_then(|v| v.as_f64())
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0)
+                };
+                for h_idx in hr_start..hr_end {
+                    let cape = get_f("cape", h_idx).max(0.0);
+                    let dew = get_f("dew_point_2m", h_idx);
+                    let gust = get_f("wind_gusts_10m", h_idx).max(0.0);
+                    let s10 = get_f("wind_speed_10m", h_idx);
+                    let d10 = get_f("wind_direction_10m", h_idx);
+                    let s500 = get_f("wind_speed_500hPa", h_idx);
+                    let d500 = get_f("wind_direction_500hPa", h_idx);
+                    let pcp = get_f("precipitation", h_idx).max(0.0);
+                    let shear = compute_bulk_shear_kt(s10, d10, s500, d500);
+
+                    if cape > max_cape { max_cape = cape; }
+                    if shear > max_shear { max_shear = shear; }
+                    if dew > max_dew { max_dew = dew; }
+                    if gust > max_gust { max_gust = gust; }
+                    sum_precip += pcp;
+
+                    let score = evaluate_extended_hour_ingredients(cape, shear, dew, pcp);
+                    if score > best_score {
+                        best_score = score;
+                        best_hr = Some(h_idx - hr_start);
+                    }
+                }
+            }
+
+            let heeler_ing_prob: u8 = if best_score >= 83.0 {
+                35
+            } else if best_score >= 65.0 {
+                25
+            } else if best_score >= 45.0 {
+                15
+            } else if best_score >= 25.0 {
+                10
+            } else if best_score >= 10.0 {
+                5
+            } else {
+                0
+            };
+
+            let mut combined = spc_prob.max(heeler_ing_prob);
+            if spc_prob >= 15 && heeler_ing_prob >= 15 {
+                combined = (combined + 5).min(45);
+            }
+            combined = ((combined + 2) / 5) * 5;
+            combined = combined.min(45);
+
+            let ingredients_level = if combined >= 30 || best_score >= 75.0 {
+                "Significant"
+            } else if combined >= 15 || best_score >= 45.0 {
+                "Elevated"
+            } else if combined >= 5 || best_score >= 10.0 {
+                "Low"
+            } else {
+                "None"
+            };
+
+            let nocturnal_risk = combined >= 10
+                && best_hr.map(|h| h >= 20 || h <= 5).unwrap_or(false);
+            let peak_window = if combined >= 5 {
+                best_hr.map(format_ct_hour_window)
+            } else {
+                None
+            };
+
+            let cape_i = max_cape.round() as i32;
+            let shear_i = max_shear.round() as i32;
+            let dew_i = if max_dew > -90.0 { max_dew.round() as i32 } else { 0 };
+            let gust_i = max_gust.round() as i32;
+
+            if loc.in_arkansas {
+                ar_spc_max = ar_spc_max.max(spc_prob);
+                ar_heeler_max = ar_heeler_max.max(combined);
+                ar_peak_cape = ar_peak_cape.max(cape_i);
+                ar_peak_shear = ar_peak_shear.max(shear_i);
+                ar_peak_dew = ar_peak_dew.max(dew_i);
+                ar_peak_gust = ar_peak_gust.max(gust_i);
+                if nocturnal_risk {
+                    ar_nocturnal = true;
+                }
+            }
+
+            points.push(models::SevereExtendedPoint {
+                id: loc.id.clone(),
+                name: loc.name.clone(),
+                state: loc.state.clone(),
+                lat: loc.lat,
+                lon: loc.lon,
+                in_arkansas: loc.in_arkansas,
+                spc_prob_pct: spc_prob,
+                combined_prob_pct: combined,
+                ingredients_level: ingredients_level.into(),
+                peak_cape_jkg: cape_i,
+                peak_shear_kt: shear_i,
+                peak_dewpoint_f: dew_i,
+                peak_gust_mph: gust_i,
+                precip_in: (sum_precip * 100.0).round() / 100.0,
+                nocturnal_risk,
+                peak_window,
+            });
+        }
+
+        // Arkansas-specific SPC status (avoid alarming AR users if a Day 4-8 polygon only covers another region)
+        let spc_status = if ar_spc_max >= 30 {
+            "30% Severe".to_string()
+        } else if ar_spc_max >= 15 {
+            "15% Severe".to_string()
+        } else if spc_raw_status == "Predictability Too Low" {
+            "Predictability Too Low".to_string()
+        } else {
+            "Potential Too Low".to_string()
+        };
+
+        let ingredients_tier = if ar_heeler_max >= 30 {
+            "Significant"
+        } else if ar_heeler_max >= 15 {
+            "Elevated"
+        } else if ar_heeler_max >= 5 {
+            "Low / Watchable"
+        } else {
+            "Quiet"
+        };
+
+        let uncertainty_level = if day_offset <= 5 { "High" } else { "Very High" };
+
+        let summary = if ar_spc_max >= 15 {
+            format!(
+                "Official NOAA SPC highlights a {}% severe probability area intersecting Arkansas on Day {} ({}), with GFS ingredients peaking near {} J/kg CAPE, {} kt deep-layer shear, and {}°F dewpoints. Forecast uncertainty remains {} at this lead time — storm timing, track, and hazard type can shift considerably before Day 1–3.",
+                ar_spc_max, day_offset, day_label, ar_peak_cape, ar_peak_shear, ar_peak_dew, uncertainty_level.to_lowercase()
+            )
+        } else if ar_heeler_max >= 15 {
+            format!(
+                "SPC currently lists '{}' for Arkansas on Day {} ({}), but independent GFS ingredients hint at a watchable severe setup (up to {}% combined potential, CAPE {} J/kg, 0–6 km shear {} kt, dewpoints {}°F). Uncertainty is {} — monitor closely as it approaches Days 1–3.",
+                spc_status, day_offset, day_label, ar_heeler_max, ar_peak_cape, ar_peak_shear, ar_peak_dew, uncertainty_level.to_lowercase()
+            )
+        } else if ar_heeler_max >= 5 {
+            format!(
+                "Low/conditional severe ingredients signal ({}% max) on Day {} ({}) with peak CAPE {} J/kg, {} kt shear, and {}°F dewpoints. Uncertainty is {} and organized severe storms are not currently favored.",
+                ar_heeler_max, day_offset, day_label, ar_peak_cape, ar_peak_shear, ar_peak_dew, uncertainty_level.to_lowercase()
+            )
+        } else {
+            format!(
+                "Quiet severe signal across Arkansas on Day {} ({}) — SPC '{}' with limited overlapping instability and moisture (peak CAPE {} J/kg, dewpoints {}°F, shear {} kt). Extended guidance remains subject to change.",
+                day_offset, day_label, spc_status, ar_peak_cape, ar_peak_dew, ar_peak_shear
+            )
+        };
+
+        days.push(models::SevereExtendedDay {
+            day_offset,
+            date: date_iso,
+            day_label,
+            spc_status,
+            spc_max_prob_pct: ar_spc_max,
+            heeler_max_prob_pct: ar_heeler_max,
+            ingredients_tier: ingredients_tier.into(),
+            uncertainty_level: uncertainty_level.into(),
+            peak_cape_jkg: ar_peak_cape,
+            peak_shear_kt: ar_peak_shear,
+            peak_dewpoint_f: ar_peak_dew,
+            peak_gust_mph: ar_peak_gust,
+            nocturnal_risk: ar_nocturnal,
+            summary,
+            spc_geojson,
+            points,
+        });
+    }
+
+    let window_label = format!(
+        "{} – {}",
+        days.first().map(|d| d.day_label.as_str()).unwrap_or("Day 4"),
+        days.last().map(|d| d.day_label.as_str()).unwrap_or("Day 8")
+    );
+
+    let uncertainty_notice = "Greater Forecast Uncertainty Past Days 1–3: Outlooks at Days 4–8 track broad severe-weather ingredients (instability, deep-layer wind shear, and Gulf moisture return) rather than pinpoint storm tracks or individual tornado/wind/hail percentages. Exact timing, storm mode, and severe coverage frequently shift significantly between runs — use Days 4–8 for early awareness and check back once any potential system enters the Day 1–3 window.".to_string();
+
+    let active_days: Vec<String> = days
+        .iter()
+        .filter(|d| d.spc_max_prob_pct >= 15 || d.heeler_max_prob_pct >= 5)
+        .map(|d| {
+            format!(
+                "Day {} ({}): SPC {}, Heeler combined potential {}% ({}), peak CAPE {} J/kg, 0-6 km shear {} kt, dewpoint {}°F, gusts {} mph{}",
+                d.day_offset,
+                d.day_label,
+                d.spc_status,
+                d.heeler_max_prob_pct,
+                d.ingredients_tier,
+                d.peak_cape_jkg,
+                d.peak_shear_kt,
+                d.peak_dewpoint_f,
+                d.peak_gust_mph,
+                if d.nocturnal_risk { " (overnight window possible)" } else { "" }
+            )
+        })
+        .collect();
+    let quiet_days: Vec<String> = days
+        .iter()
+        .filter(|d| d.spc_max_prob_pct < 15 && d.heeler_max_prob_pct < 5)
+        .map(|d| format!("Day {} ({})", d.day_offset, d.day_label))
+        .collect();
+
+    let facts = if active_days.is_empty() {
+        format!(
+            "Arkansas Days 4-8 extended severe window ({}): All 5 days currently show 0% severe potential with no SPC Day 4-8 severe areas and limited instability/moisture overlap. Forecast uncertainty is High to Very High past Days 1-3.",
+            window_label
+        )
+    } else {
+        format!(
+            "Arkansas Days 4-8 extended severe window ({}). Active or watchable days: {}. Quiet 0% days: {}. Forecast uncertainty is High (Days 4-5) to Very High (Days 6-8) past Days 1-3; exact storm timing, track, and mode remain fluid.",
+            window_label,
+            active_days.join("; "),
+            if quiet_days.is_empty() { "None".to_string() } else { quiet_days.join(", ") }
+        )
+    };
+
+    let mut effective_cfg = state.cfg.clone();
+    if simulate_ai_down {
+        effective_cfg.force_nws_failover = true;
+    }
+
+    let peak_day = days
+        .iter()
+        .max_by_key(|d| (d.spc_max_prob_pct, d.heeler_max_prob_pct, d.peak_cape_jkg))
+        .cloned();
+    let fallback_discussion = match peak_day {
+        Some(ref pd) if pd.heeler_max_prob_pct >= 15 || pd.spc_max_prob_pct >= 15 => format!(
+            "Across Days 4–8 ({}), the strongest Arkansas severe ingredients currently focus around Day {} ({}, SPC: {}, Heeler Combined Potential up to {}%, peak CAPE {} J/kg, 0–6 km shear {} kt, dewpoints {}°F). Remember that forecast uncertainty is significantly greater past Days 1–3 — exact timing, moisture return, and storm mode remain subject to major shifts before entering the Day 1–3 window.",
+            window_label, pd.day_offset, pd.day_label, pd.spc_status, pd.heeler_max_prob_pct, pd.peak_cape_jkg, pd.peak_shear_kt, pd.peak_dewpoint_f
+        ),
+        _ => format!(
+            "Across Days 4–8 ({}), severe thunderstorm potential currently appears low across Arkansas with no active SPC Day 4–8 severe areas and limited overlapping instability and Gulf moisture. Because forecast uncertainty is significantly greater past Days 1–3, continue checking daily updates in case a stronger mid-level trough or moisture surge develops.",
+            window_label
+        ),
+    };
+
+    let (ai_discussion, ai_active, source_mode, reason) =
+        match services::ai_analyst::synthesize_short_discussion(
+            &state.http,
+            &effective_cfg,
+            "Days 4-8 extended severe weather potential in plain English (clearly state greater forecast uncertainty past Days 1-3)",
+            &facts,
+        )
+        .await
+        {
+            Ok(txt) => {
+                let clean = txt.trim();
+                // Guard against raw facts echoing
+                let looks_echoed = clean.starts_with("Arkansas Days 4-8 extended severe window")
+                    || clean.contains("Active or watchable days:")
+                    || clean.len() < 40;
+                if looks_echoed {
+                    (fallback_discussion.clone(), true, "heeler_ai".to_string(), None)
+                } else {
+                    (clean.to_string(), true, "heeler_ai".to_string(), None)
+                }
+            }
+            Err(e) => (
+                fallback_discussion,
+                false,
+                "nws_failover".to_string(),
+                Some(format!(
+                    "AI extended severe discussion unavailable ({}); displaying calibrated NOAA SPC Day 4–8 & GFS ingredients.",
+                    e
+                )),
+            ),
+        };
+
+    let mut models_used = vec!["NOAA SPC Day 4–8 Probabilistic Outlooks".to_string()];
+    if has_gfs {
+        models_used.push("NOAA GFS 0.25° 9-Day Severe Ingredients (CAPE, 0–6 km Shear, Dewpoint)".to_string());
+    }
+
+    Ok(models::SevereExtendedResponse {
+        meta: FailoverMeta {
+            source_mode,
+            ai_active,
+            ai_model: if ai_active {
+                Some(state.cfg.primary_model.clone())
+            } else {
+                None
+            },
+            fallback_reason: reason,
+            generated_at: chrono::Utc::now().to_rfc3339(),
+            models_used,
+        },
+        window_label,
+        uncertainty_notice,
+        ai_discussion,
+        days,
+    })
 }
 
 async fn long_range_handler(
@@ -4155,5 +4635,23 @@ mod tests {
         assert_eq!(snap3["today_unique"], 0);
         assert_eq!(snap3["today_peak_active"], 0);
         assert_eq!(snap3["today_pings"], 0);
+    }
+
+    #[test]
+    fn extended_severe_ingredients_require_overlapping_moisture_shear_and_instability() {
+        // Directional veering: 15 mph S (180 deg) at 10m vs 60 mph WSW (250 deg) at 500mb -> ~49 kt shear
+        let shear = compute_bulk_shear_kt(15.0, 180.0, 60.0, 250.0);
+        assert!(shear > 45.0 && shear < 60.0, "expected ~50 kt shear, got {}", shear);
+
+        // Cold dry windy day (huge shear, zero moisture) -> 0
+        assert_eq!(evaluate_extended_hour_ingredients(0.0, 65.0, 35.0, 0.2), 0.0);
+        // Warm humid calm summer day (high CAPE, weak shear) -> 0
+        assert_eq!(evaluate_extended_hour_ingredients(2200.0, 12.0, 72.0, 0.3), 0.0);
+        // Classic Arkansas spring/winter setup (1500 CAPE + 50 kt shear + 64°F dew + precip) -> elevated/significant!
+        let strong = evaluate_extended_hour_ingredients(1500.0, 50.0, 64.0, 0.2);
+        assert!(strong >= 55.0, "expected strong ingredients score, got {}", strong);
+        // Cool-season Arkansas HSLC (low CAPE + 50 kt shear + 60°F dew + rain) -> watchable signal
+        let hslc = evaluate_extended_hour_ingredients(80.0, 50.0, 60.0, 0.15);
+        assert!(hslc >= 20.0, "expected HSLC signal, got {}", hslc);
     }
 }

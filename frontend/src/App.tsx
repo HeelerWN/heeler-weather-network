@@ -83,6 +83,7 @@ import type {
   LocationSpec,
   LongRangeResponse,
   PrecipMapResponse,
+  SevereExtendedResponse,
   SevereMapResponse,
   ThemeMode,
   ViewMode,
@@ -392,8 +393,9 @@ export function App() {
   const [precipData, setPrecipData] = useState<PrecipMapResponse | null>(null);
   const [precipLoading, setPrecipLoading] = useState<boolean>(false);
 
-  const [severeDay, setSevereDay] = useState<1 | 2 | 3>(1);
+  const [severeDay, setSevereDay] = useState<1 | 2 | 3 | '4-8'>(1);
   const [severeData, setSevereData] = useState<SevereMapResponse | null>(null);
+  const [severeExtendedData, setSevereExtendedData] = useState<SevereExtendedResponse | null>(null);
   const [severeLoading, setSevereLoading] = useState<boolean>(false);
 
   const [longRangeData, setLongRangeData] = useState<LongRangeResponse | null>(null);
@@ -527,12 +529,21 @@ export function App() {
             .catch(() => {})
         );
       } else if (activeTab === 'severe') {
-        tasks.push(
-          api
-            .severe(simulateFailover, severeDay, true)
-            .then(setSevereData)
-            .catch(() => {})
-        );
+        if (severeDay === '4-8') {
+          tasks.push(
+            api
+              .severeExtended(simulateFailover, true)
+              .then(setSevereExtendedData)
+              .catch(() => {})
+          );
+        } else {
+          tasks.push(
+            api
+              .severe(simulateFailover, severeDay, true)
+              .then(setSevereData)
+              .catch(() => {})
+          );
+        }
       } else if (activeTab === 'longrange') {
         const req = customCoords
           ? api.longRangeByCoords(customCoords.lat, customCoords.lon, simulateFailover, true, customCoords.label, customCoords.county)
@@ -802,17 +813,32 @@ export function App() {
     let cancelled = false;
     const load = (silent: boolean) => {
       if (!silent) setSevereLoading(true);
-      api
-        .severe(simulateFailover, severeDay)
-        .then((d) => {
-          if (!cancelled) setSevereData(d);
-        })
-        .catch(console.error)
-        .finally(() => {
-          if (!cancelled && !silent) setSevereLoading(false);
-        });
+      if (severeDay === '4-8') {
+        api
+          .severeExtended(simulateFailover)
+          .then((d) => {
+            if (!cancelled) setSevereExtendedData(d);
+          })
+          .catch(console.error)
+          .finally(() => {
+            if (!cancelled && !silent) setSevereLoading(false);
+          });
+      } else {
+        api
+          .severe(simulateFailover, severeDay)
+          .then((d) => {
+            if (!cancelled) setSevereData(d);
+          })
+          .catch(console.error)
+          .finally(() => {
+            if (!cancelled && !silent) setSevereLoading(false);
+          });
+      }
     };
-    const sameDayCached = Boolean(severeData && (severeData.outlook_day ?? 1) === severeDay);
+    const sameDayCached =
+      severeDay === '4-8'
+        ? Boolean(severeExtendedData && severeExtendedData.days.length > 0)
+        : Boolean(severeData && (severeData.outlook_day ?? 1) === severeDay);
     load(sameDayCached);
     if (!tabVisible) return () => { cancelled = true; };
     const id = window.setInterval(() => load(true), 900_000); // Silent 15-min refresh
@@ -1408,6 +1434,7 @@ export function App() {
             {activeTab === 'severe' && (
               <SeverePage
                 data={severeData}
+                extendedData={severeExtendedData}
                 loading={severeLoading}
                 outlookDay={severeDay}
                 onChangeOutlookDay={setSevereDay}

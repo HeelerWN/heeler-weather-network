@@ -2,20 +2,33 @@ import { useState } from 'react';
 import L from 'leaflet';
 import { resolveApiUrl } from '../api';
 import { escapeHtml, safeExternalUrl } from '../utils/sanitize';
-import { AlertTriangle, Clock, ExternalLink, Moon, Radio, RotateCw, ShieldAlert, Sparkles, Thermometer, Wind, Zap } from 'lucide-react';
+import { AlertTriangle, CalendarRange, Clock, Droplets, ExternalLink, Moon, Radio, RotateCw, ShieldAlert, Sparkles, Thermometer, Wind, Zap } from 'lucide-react';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
-import type { DomainGeoJson, MesoscaleDiscussion, RefsSevereSummary, SevereMapResponse, SeverePoint, ViewMode } from '../types';
+import type {
+  DomainGeoJson,
+  MesoscaleDiscussion,
+  RefsSevereSummary,
+  SevereExtendedDay,
+  SevereExtendedPoint,
+  SevereExtendedResponse,
+  SevereMapResponse,
+  SeverePoint,
+  ViewMode,
+} from '../types';
+
+export type SevereOutlookSelection = 1 | 2 | 3 | '4-8';
 
 interface Props {
   data: SevereMapResponse | null;
+  extendedData: SevereExtendedResponse | null;
   loading: boolean;
-  outlookDay: 1 | 2 | 3;
-  onChangeOutlookDay: (day: 1 | 2 | 3) => void;
+  outlookDay: SevereOutlookSelection;
+  onChangeOutlookDay: (day: SevereOutlookSelection) => void;
   dark: boolean;
   viewMode: ViewMode;
   domainGeo: DomainGeoJson | null;
   onSelectPoint: (lat: number, lon: number) => void;
-  selectedPoint: { lat: number; lon: number; label?: string } | null;
+  selectedPoint: { lat: number, lon: number; label?: string } | null;
 }
 
 // Heeler distinct 0%-90% (5% step) severe probability color ramp
@@ -169,8 +182,73 @@ function renderSevereHazard(
   }
 }
 
+function spcExtendedBadgeCls(status: string): string {
+  const s = status.toLowerCase();
+  if (s.includes('30%')) return 'bg-orange-500/20 text-orange-700 dark:text-orange-300 border-orange-500/45';
+  if (s.includes('15%')) return 'bg-amber-500/20 text-amber-800 dark:text-amber-300 border-amber-500/45';
+  if (s.includes('predictability')) return 'bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/35';
+  return 'bg-slate-500/15 text-slate-600 dark:text-slate-300 border-slate-500/30';
+}
+
+function ingredientsTierBadgeCls(tier: string): string {
+  const t = tier.toLowerCase();
+  if (t.includes('significant')) return 'bg-rose-500/20 text-rose-700 dark:text-rose-300 border-rose-500/45';
+  if (t.includes('elevated')) return 'bg-orange-500/20 text-orange-700 dark:text-orange-300 border-orange-500/45';
+  if (t.includes('low') || t.includes('watchable')) return 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35';
+  return 'bg-slate-500/15 text-slate-600 dark:text-slate-400 border-slate-500/25';
+}
+
+function renderExtendedSevereLayer(
+  day: SevereExtendedDay,
+  showSpc: boolean,
+  grp: L.LayerGroup
+) {
+  if (showSpc && day.spc_geojson?.features?.length) {
+    L.geoJSON(day.spc_geojson, {
+      interactive: false,
+      style: (feat: any) => {
+        const dn = Number(feat?.properties?.DN ?? feat?.properties?.dn ?? 15);
+        const is30 = dn >= 30;
+        return {
+          color: is30 ? '#f97316' : '#facc15',
+          weight: 2.2,
+          dashArray: '5 4',
+          fillColor: is30 ? '#f97316' : '#facc15',
+          fillOpacity: is30 ? 0.22 : 0.16,
+        };
+      },
+    }).addTo(grp);
+  }
+
+  for (const p of day.points.filter((pt: SevereExtendedPoint) => pt.in_arkansas)) {
+    const prob = p.combined_prob_pct;
+    const color = severeProbColor(prob);
+    const radius = prob === 0 ? 7 : Math.min(18, 9 + prob * 0.2);
+    const marker = L.circleMarker([p.lat, p.lon], {
+      radius,
+      color: p.spc_prob_pct >= 15 ? '#fde047' : '#f8fafc',
+      weight: p.spc_prob_pct >= 15 ? 2.4 : 1.3,
+      fillColor: color,
+      fillOpacity: prob === 0 ? 0.52 : 0.9,
+    });
+    marker.bindTooltip(
+      `<div class="space-y-0.5">
+        <div class="font-bold text-white">${escapeHtml(p.name)}, ${escapeHtml(p.state)} · Day ${day.day_offset} (${escapeHtml(day.day_label)})</div>
+        <div>Official SPC Day ${day.day_offset}: <strong class="text-amber-300">${p.spc_prob_pct >= 15 ? `${p.spc_prob_pct}% Severe` : escapeHtml(day.spc_status)}</strong></div>
+        <div>Heeler Combined Potential: <strong class="font-mono text-amber-300">${prob}%</strong> (${escapeHtml(p.ingredients_level)})</div>
+        <div class="text-slate-300">CAPE: ${p.peak_cape_jkg} J/kg · 0–6km Shear: ${p.peak_shear_kt} kt · Dew: ${p.peak_dewpoint_f}°F</div>
+        <div class="text-slate-400">Peak Gust: ${p.peak_gust_mph} mph · Rain: ${p.precip_in.toFixed(2)}"${p.peak_window ? ` · Window: ${escapeHtml(p.peak_window)}` : ''}</div>
+        <div class="text-rose-300 text-[10.5px] font-semibold">Extended Uncertainty (${escapeHtml(day.uncertainty_level)}) — subject to major shifts</div>
+      </div>`,
+      { className: 'heeler-tooltip', direction: 'top' }
+    );
+    marker.addTo(grp);
+  }
+}
+
 export function SeverePage({
   data,
+  extendedData,
   loading,
   outlookDay,
   onChangeOutlookDay,
@@ -182,13 +260,31 @@ export function SeverePage({
 }: Props) {
   const [showSpc, setShowSpc] = useState(true);
   const [showRefs, setShowRefs] = useState(true);
+  const [selectedExtDayOffset, setSelectedExtDayOffset] = useState<number | null>(null);
+  const isExtended = outlookDay === '4-8';
   const refs = data?.refs_3km ?? null;
   const isCompact = viewMode !== 'desktop';
   const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[460px]' : 'h-[540px]';
   const mapZoom = viewMode === 'phone' ? 6.2 : 7.0;
   const activeMds = data?.mesoscale_discussions ?? [];
   const stormEnv = data?.storm_environment ?? null;
-  const effectiveDay = data?.outlook_day ?? outlookDay;
+  const effectiveDay = isExtended ? 4 : (data?.outlook_day ?? outlookDay);
+
+  // Pick selected day inside Days 4-8 (default to highest-signal day, or Day 4 if all quiet)
+  const extDays = extendedData?.days ?? [];
+  const defaultExtDay =
+    extDays.reduce<SevereExtendedDay | null>((best, d) => {
+      if (!best) return d;
+      if (d.spc_max_prob_pct !== best.spc_max_prob_pct) {
+        return d.spc_max_prob_pct > best.spc_max_prob_pct ? d : best;
+      }
+      if (d.heeler_max_prob_pct !== best.heeler_max_prob_pct) {
+        return d.heeler_max_prob_pct > best.heeler_max_prob_pct ? d : best;
+      }
+      return best;
+    }, null) ?? extDays[0] ?? null;
+  const activeExtDay =
+    extDays.find((d) => d.day_offset === selectedExtDayOffset) ?? defaultExtDay;
   const maxSpcMeta = (data?.points ?? [])
     .filter((p) => p.in_arkansas)
     .reduce((best, p) => {
@@ -223,35 +319,50 @@ export function SeverePage({
           <ShieldAlert className="w-5 h-5 text-rose-500 shrink-0" />
           <div>
             <h2 className="font-bold text-lg text-slate-900 dark:text-white flex flex-wrap items-center gap-2">
-              <span>Severe Weather Probabilistic Maps — Day {outlookDay} Outlook</span>
-              {data && (
-                <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${maxSpcMeta.badgeCls}`}>
-                  Official SPC: {maxSpcMeta.label}
+              <span>
+                {isExtended
+                  ? 'Severe Weather Extended Outlook — Days 4–8'
+                  : `Severe Weather Probabilistic Maps — Day ${outlookDay} Outlook`}
+              </span>
+              {isExtended ? (
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-bold border bg-amber-500/20 text-amber-800 dark:text-amber-300 border-amber-500/45">
+                  Greater Uncertainty Past Days 1–3
                 </span>
+              ) : (
+                data && (
+                  <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${maxSpcMeta.badgeCls}`}>
+                    Official SPC: {maxSpcMeta.label}
+                  </span>
+                )
               )}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Independent 0%–90% probabilities (5% increments) · Intensity 0–3 · Official SPC Day 1–3 &amp; Live Mesoscale Discussions
+              {isExtended
+                ? 'Hybrid Official NOAA SPC Day 4–8 Outlooks + Heeler GFS Severe Ingredients Index (Combined Potential Only)'
+                : 'Independent 0%–90% probabilities (5% increments) · Intensity 0–3 · Official SPC Day 1–3 & Live Mesoscale Discussions'}
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-950 p-1 border border-slate-200 dark:border-slate-800">
+          <div className="inline-flex flex-wrap rounded-xl bg-slate-100 dark:bg-slate-950 p-1 border border-slate-200 dark:border-slate-800">
             {(
               [
                 { day: 1 as const, label: 'Day 1 (Today)' },
                 { day: 2 as const, label: 'Day 2 (Tomorrow)' },
                 { day: 3 as const, label: 'Day 3' },
+                { day: '4-8' as const, label: 'Days 4–8' },
               ]
             ).map((opt) => (
               <button
-                key={opt.day}
+                key={String(opt.day)}
                 type="button"
                 onClick={() => onChangeOutlookDay(opt.day)}
                 className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
                   outlookDay === opt.day
-                    ? 'bg-rose-600 text-white shadow'
+                    ? opt.day === '4-8'
+                      ? 'bg-amber-600 text-white shadow'
+                      : 'bg-rose-600 text-white shadow'
                     : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
@@ -269,7 +380,7 @@ export function SeverePage({
             />
             SPC Contours (gold)
           </label>
-          {outlookDay <= 2 && (
+          {!isExtended && outlookDay <= 2 && (
             <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
               <input
                 type="checkbox"
@@ -283,6 +394,368 @@ export function SeverePage({
         </div>
       </div>
 
+      {/* DAYS 4–8 EXTENDED SEVERE VIEW (Hybrid Official NOAA SPC Day 4–8 + Independent Heeler Ingredients) */}
+      {isExtended ? (
+        loading && !extendedData ? (
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-8 text-center text-sm text-slate-500">
+            Loading Official NOAA SPC Day 4–8 Outlooks &amp; GFS Severe Ingredients across Arkansas…
+          </div>
+        ) : extendedData && activeExtDay ? (
+          <div className="space-y-5">
+            {/* Explicit Greater Forecast Uncertainty Past Days 1–3 Banner */}
+            <div className="rounded-xl border-2 border-amber-500/65 bg-amber-500/12 dark:bg-amber-950/35 px-4 py-3.5 flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-bold text-sm text-amber-900 dark:text-amber-200 flex flex-wrap items-center gap-2">
+                  <span>Greater Forecast Uncertainty Past Days 1–3</span>
+                  <span className="px-2 py-0.5 rounded-full text-[10.5px] font-extrabold uppercase bg-amber-500/25 text-amber-900 dark:text-amber-100 border border-amber-500/45">
+                    Early Awareness Only · {extendedData.window_label}
+                  </span>
+                </p>
+                <p className="text-xs text-amber-950/90 dark:text-amber-100/90 leading-relaxed">
+                  {extendedData.uncertainty_notice}
+                </p>
+              </div>
+            </div>
+
+            {/* Interactive 5-Day Selector Strip Inside Days 4–8 */}
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <CalendarRange className="w-4 h-4 text-amber-500 shrink-0" />
+                  <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                    Select Extended Outlook Day (Days 4–8)
+                  </h3>
+                </div>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Tap any day below to inspect its SPC polygon &amp; Arkansas severe ingredients
+                </span>
+              </div>
+
+              <div className={`grid gap-2.5 ${isCompact ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-5'}`}>
+                {extendedData.days.map((d) => {
+                  const selected = d.day_offset === activeExtDay.day_offset;
+                  return (
+                    <button
+                      key={d.day_offset}
+                      type="button"
+                      onClick={() => setSelectedExtDayOffset(d.day_offset)}
+                      className={`text-left rounded-xl border p-3 transition cursor-pointer space-y-1.5 ${
+                        selected
+                          ? 'border-amber-500 bg-amber-500/12 dark:bg-amber-950/35 ring-2 ring-amber-500/35 shadow-sm'
+                          : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 hover:border-slate-400 dark:hover:border-slate-600'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-extrabold text-slate-900 dark:text-white">
+                          Day {d.day_offset}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold uppercase ${
+                            d.uncertainty_level === 'Very High'
+                              ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                              : 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                          }`}
+                        >
+                          {d.uncertainty_level} Unc.
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                        {d.day_label}
+                      </div>
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${spcExtendedBadgeCls(d.spc_status)}`}>
+                          SPC: {d.spc_status}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between pt-1 border-t border-slate-200/70 dark:border-slate-800 text-[11px]">
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${ingredientsTierBadgeCls(d.ingredients_tier)}`}>
+                          {d.ingredients_tier}
+                        </span>
+                        <span className="font-mono font-bold text-slate-900 dark:text-white">
+                          {d.heeler_max_prob_pct}%
+                        </span>
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                        CAPE {d.peak_cape_jkg} · Shear {d.peak_shear_kt}kt
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* AI Extended Severe Discussion */}
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-amber-500 shrink-0" />
+                  <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                    Days 4–8 Arkansas Severe Pattern Briefing
+                  </h3>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${
+                    extendedData.meta.ai_active
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35'
+                      : 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
+                  }`}
+                >
+                  {extendedData.meta.ai_active
+                    ? `Heeler AI (${extendedData.meta.ai_model ?? 'heeler-met'})`
+                    : 'Calibrated SPC + GFS Guidance'}
+                </span>
+              </div>
+              <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+                {extendedData.ai_discussion}
+              </p>
+            </div>
+
+            {/* Overnight Window Notice if Selected Extended Day Peaks After Dark */}
+            {activeExtDay.nocturnal_risk && (
+              <div className="rounded-xl border border-purple-500/50 bg-purple-950/15 dark:bg-purple-950/40 px-4 py-3 flex items-start gap-3">
+                <Moon className="w-5 h-5 text-purple-500 dark:text-purple-300 shrink-0 mt-0.5" />
+                <div className="text-xs text-purple-950 dark:text-purple-100 leading-relaxed">
+                  <strong>Potential Overnight Storm Window (Day {activeExtDay.day_offset} · {activeExtDay.day_label}):</strong>{' '}
+                  Current extended GFS timing favors peak ingredients during evening or overnight hours. Timing at Day {activeExtDay.day_offset} can shift significantly — check back in Days 1–3 for exact arrival windows.
+                </div>
+              </div>
+            )}
+
+            {/* Selected Day 5-Card Severe Ingredients Diagnostics Strip */}
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Day {activeExtDay.day_offset} ({activeExtDay.day_label}) Severe Ingredients Diagnostics
+                </h3>
+                <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${spcExtendedBadgeCls(activeExtDay.spc_status)}`}>
+                  Official SPC Day {activeExtDay.day_offset}: {activeExtDay.spc_status}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
+                <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
+                  <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
+                    <Zap className="w-3.5 h-3.5 text-amber-500" /> Peak CAPE
+                  </div>
+                  <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-white">
+                    {activeExtDay.peak_cape_jkg.toLocaleString()} J/kg
+                  </div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                    {activeExtDay.peak_cape_jkg >= 1500
+                      ? 'Strong instability'
+                      : activeExtDay.peak_cape_jkg >= 500
+                        ? 'Moderate instability'
+                        : activeExtDay.peak_cape_jkg >= 200
+                          ? 'Weak / conditional'
+                          : 'Stable / limited'}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
+                  <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
+                    <RotateCw className={`w-3.5 h-3.5 ${activeExtDay.peak_shear_kt >= 40 ? 'text-amber-500' : 'text-emerald-500'}`} /> 0–6 km Shear
+                  </div>
+                  <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-white">
+                    {activeExtDay.peak_shear_kt} kt
+                  </div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                    {activeExtDay.peak_shear_kt >= 45
+                      ? 'Strong storm organization'
+                      : activeExtDay.peak_shear_kt >= 30
+                        ? 'Organized storm capable'
+                        : 'Weak deep-layer shear'}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
+                  <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
+                    <Droplets className="w-3.5 h-3.5 text-sky-500" /> Peak Dew Point
+                  </div>
+                  <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-white">
+                    {activeExtDay.peak_dewpoint_f}°F
+                  </div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                    {activeExtDay.peak_dewpoint_f >= 63
+                      ? 'Rich Gulf moisture'
+                      : activeExtDay.peak_dewpoint_f >= 56
+                        ? 'Modest moisture return'
+                        : 'Dry / limited fuel'}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
+                  <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
+                    <Wind className="w-3.5 h-3.5 text-cyan-500" /> Peak Gusts
+                  </div>
+                  <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-white">
+                    {activeExtDay.peak_gust_mph} mph
+                  </div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                    GFS 0.25° AR peak
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 dark:bg-amber-950/30 p-3 col-span-2 md:col-span-1">
+                  <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-amber-800 dark:text-amber-300 font-semibold">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-500" /> Uncertainty
+                  </div>
+                  <div className="mt-1 text-base font-bold text-amber-900 dark:text-amber-200">
+                    {activeExtDay.uncertainty_level}
+                  </div>
+                  <div className="text-[11px] text-amber-800/90 dark:text-amber-300/90">
+                    Day {activeExtDay.day_offset} · Track &amp; timing fluid
+                  </div>
+                </div>
+              </div>
+
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                {activeExtDay.summary}
+              </p>
+            </div>
+
+            {/* Single Clean Combined Severe Potential Map for Selected Day (4–8) */}
+            <ArkansasBaseMap
+              title={`Day ${activeExtDay.day_offset} (${activeExtDay.day_label}) Combined Severe Potential Map`}
+              subtitle={`Official SPC Day ${activeExtDay.day_offset} (${activeExtDay.spc_status}) + Heeler GFS Severe Ingredients (0%–45% · High Uncertainty)`}
+              badgeText={`DAY ${activeExtDay.day_offset} EXTENDED · ${activeExtDay.uncertainty_level.toUpperCase()} UNCERTAINTY`}
+              badgeVariant="failover"
+              dark={dark}
+              domainGeo={domainGeo}
+              heightClass={mapHeight}
+              initialZoom={mapZoom}
+              onSelectPoint={onSelectPoint}
+              selectedPoint={selectedPoint}
+              deps={[activeExtDay, showSpc]}
+              renderOverlays={(_map, grp) => renderExtendedSevereLayer(activeExtDay, showSpc, grp)}
+              legend={
+                <div className="flex flex-wrap items-center gap-3 text-[11px]">
+                  <span className="font-semibold text-slate-600 dark:text-slate-300">Combined Day 4–8 Potential (capped 45%):</span>
+                  {[
+                    { l: '0%', c: '#475569' },
+                    { l: '5%', c: '#06b6d4' },
+                    { l: '10–15%', c: '#eab308' },
+                    { l: '20–30%', c: '#f97316' },
+                    { l: '35–45%', c: '#ef4444' },
+                  ].map((x) => (
+                    <span key={x.l} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                      <span className="w-2.5 h-2.5 rounded-full" style={{ background: x.c }} />
+                      <span className="font-mono">{x.l}</span>
+                    </span>
+                  ))}
+                  <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300">
+                    <span className="w-3 h-2 rounded-sm border border-dashed border-amber-400 bg-amber-400/20 inline-block" />
+                    SPC 15%/30% Polygon
+                  </span>
+                </div>
+              }
+            />
+
+            {/* Town-by-Town Extended Severe Ingredients Breakdown */}
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-amber-500 shrink-0" />
+                  <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                    Day {activeExtDay.day_offset} ({activeExtDay.day_label}) Severe Ingredients by Arkansas City
+                  </h3>
+                </div>
+                <span className="text-[11px] text-amber-700 dark:text-amber-300 font-semibold">
+                  {activeExtDay.uncertainty_level} Uncertainty — Combined Severe Signal Only (No Individual Tornado/Wind/Hail Split)
+                </span>
+              </div>
+
+              {isCompact ? (
+                <div className={`p-3 grid ${viewMode === 'tablet' ? 'grid-cols-2' : 'grid-cols-1'} gap-2.5 text-xs`}>
+                  {activeExtDay.points.filter((p) => p.in_arkansas).map((p) => (
+                    <div
+                      key={p.id}
+                      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3 space-y-1.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900 dark:text-white">
+                          {p.name}, {p.state}
+                        </span>
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${ingredientsTierBadgeCls(p.ingredients_level)}`}>
+                          {p.combined_prob_pct}% · {p.ingredients_level}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5 font-mono text-[11px]">
+                        <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2 py-1 border border-slate-200/70 dark:border-slate-800">
+                          <div className="text-[10px] text-slate-500">CAPE</div>
+                          <div>{p.peak_cape_jkg}</div>
+                        </div>
+                        <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2 py-1 border border-slate-200/70 dark:border-slate-800">
+                          <div className="text-[10px] text-slate-500">Shear</div>
+                          <div>{p.peak_shear_kt} kt</div>
+                        </div>
+                        <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2 py-1 border border-slate-200/70 dark:border-slate-800">
+                          <div className="text-[10px] text-slate-500">Dew Pt</div>
+                          <div>{p.peak_dewpoint_f}°F</div>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                        <span>SPC: {p.spc_prob_pct >= 15 ? `${p.spc_prob_pct}%` : '—'}</span>
+                        <span>{p.peak_window ?? 'No severe window'}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-slate-50 dark:bg-slate-950/70 text-slate-500 dark:text-slate-400 uppercase text-[11px]">
+                      <tr>
+                        <th className="px-4 py-2.5">Town / City</th>
+                        <th className="px-4 py-2.5">SPC Day {activeExtDay.day_offset}</th>
+                        <th className="px-4 py-2.5">Combined Potential</th>
+                        <th className="px-4 py-2.5">Peak CAPE</th>
+                        <th className="px-4 py-2.5">0–6 km Shear</th>
+                        <th className="px-4 py-2.5">Peak Dew Pt</th>
+                        <th className="px-4 py-2.5">Peak Gust / Rain</th>
+                        <th className="px-4 py-2.5">Rough Window</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {activeExtDay.points.filter((p) => p.in_arkansas).map((p) => (
+                        <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                          <td className="px-4 py-2 font-semibold text-slate-900 dark:text-white">
+                            {p.name}, {p.state}
+                          </td>
+                          <td className="px-4 py-2">
+                            {p.spc_prob_pct >= 15 ? (
+                              <span className={`px-2 py-0.5 rounded text-[10.5px] font-bold border ${spcExtendedBadgeCls(`${p.spc_prob_pct}%`)}`}>
+                                {p.spc_prob_pct}% Severe
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-2">
+                            <span className={`px-2 py-0.5 rounded text-[10.5px] font-bold border ${ingredientsTierBadgeCls(p.ingredients_level)}`}>
+                              {p.combined_prob_pct}% · {p.ingredients_level}
+                            </span>
+                          </td>
+                          <td className="px-4 py-2 font-mono">{p.peak_cape_jkg} J/kg</td>
+                          <td className="px-4 py-2 font-mono">{p.peak_shear_kt} kt</td>
+                          <td className="px-4 py-2 font-mono">{p.peak_dewpoint_f}°F</td>
+                          <td className="px-4 py-2 font-mono text-slate-500 dark:text-slate-400">
+                            {p.peak_gust_mph} mph · {p.precip_in.toFixed(2)}&quot;
+                          </td>
+                          <td className="px-4 py-2 font-mono text-cyan-600 dark:text-cyan-400">
+                            {p.peak_window ?? '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        ) : null
+      ) : (
+      <>
       {/* SPC Hatched Significant Severe Alert Banner */}
       {stormEnv?.significant_severe && (
         <div className="rounded-xl border-2 border-rose-500/70 bg-rose-500/15 dark:bg-rose-950/50 px-4 py-3 flex items-start gap-3">
@@ -718,6 +1191,8 @@ export function SeverePage({
             </div>
           </>
         )
+      )}
+      </>
       )}
     </div>
   );

@@ -306,6 +306,55 @@ fn default_outlook_day() -> u8 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SevereExtendedPoint {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub in_arkansas: bool,
+    pub spc_prob_pct: u8,       // 0 | 15 | 30
+    pub combined_prob_pct: u8,  // 0..=45, step 5 (honest Day 4-8 cap)
+    pub ingredients_level: String, // "None" | "Low" | "Elevated" | "Significant"
+    pub peak_cape_jkg: i32,
+    pub peak_shear_kt: i32,     // 0-6 km bulk shear (500mb - 10m vector)
+    pub peak_dewpoint_f: i32,
+    pub peak_gust_mph: i32,
+    pub precip_in: f64,
+    pub nocturnal_risk: bool,
+    pub peak_window: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SevereExtendedDay {
+    pub day_offset: u8,         // 4..=8
+    pub date: String,
+    pub day_label: String,
+    pub spc_status: String,     // "Potential Too Low" | "Predictability Too Low" | "15% Severe" | "30% Severe"
+    pub spc_max_prob_pct: u8,
+    pub heeler_max_prob_pct: u8,
+    pub ingredients_tier: String, // "Quiet" | "Low / Watchable" | "Elevated" | "Significant"
+    pub uncertainty_level: String, // "High" (Days 4-5) | "Very High" (Days 6-8)
+    pub peak_cape_jkg: i32,
+    pub peak_shear_kt: i32,
+    pub peak_dewpoint_f: i32,
+    pub peak_gust_mph: i32,
+    pub nocturnal_risk: bool,
+    pub summary: String,
+    pub spc_geojson: Value,
+    pub points: Vec<SevereExtendedPoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SevereExtendedResponse {
+    pub meta: FailoverMeta,
+    pub window_label: String,
+    pub uncertainty_notice: String,
+    pub ai_discussion: String,
+    pub days: Vec<SevereExtendedDay>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WpcEroResponse {
     pub day: u8,
     pub max_category: String,

@@ -310,6 +310,52 @@ export interface SevereMapResponse {
   refs_3km?: RefsSevereSummary | null;
 }
 
+export interface SevereExtendedPoint {
+  id: string;
+  name: string;
+  state: string;
+  lat: number;
+  lon: number;
+  in_arkansas: boolean;
+  spc_prob_pct: number;
+  combined_prob_pct: number;
+  ingredients_level: string;
+  peak_cape_jkg: number;
+  peak_shear_kt: number;
+  peak_dewpoint_f: number;
+  peak_gust_mph: number;
+  precip_in: number;
+  nocturnal_risk: boolean;
+  peak_window: string | null;
+}
+
+export interface SevereExtendedDay {
+  day_offset: number;
+  date: string;
+  day_label: string;
+  spc_status: string;
+  spc_max_prob_pct: number;
+  heeler_max_prob_pct: number;
+  ingredients_tier: string;
+  uncertainty_level: string;
+  peak_cape_jkg: number;
+  peak_shear_kt: number;
+  peak_dewpoint_f: number;
+  peak_gust_mph: number;
+  nocturnal_risk: boolean;
+  summary: string;
+  spc_geojson: any;
+  points: SevereExtendedPoint[];
+}
+
+export interface SevereExtendedResponse {
+  meta: FailoverMeta;
+  window_label: string;
+  uncertainty_notice: string;
+  ai_discussion: string;
+  days: SevereExtendedDay[];
+}
+
 export interface WpcEroResponse {
   day: number;
   max_category: string;
