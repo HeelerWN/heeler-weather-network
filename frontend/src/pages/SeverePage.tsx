@@ -198,11 +198,222 @@ function ingredientsTierBadgeCls(tier: string): string {
   return 'bg-slate-500/15 text-slate-600 dark:text-slate-400 border-slate-500/25';
 }
 
+type ExtendedContourModel = 'consensus' | 'euro' | 'gfs' | 'gem' | 'off';
+
+// Curated 14-city statewide Arkansas sample (every major hub & geographic region)
+const EXTENDED_CITY_SAMPLE_IDS = new Set([
+  'little-rock-ar',
+  'fayetteville-ar',
+  'fort-smith-ar',
+  'jonesboro-ar',
+  'conway-ar',
+  'searcy-ar',
+  'hot-springs-ar',
+  'pine-bluff-ar',
+  'west-memphis-ar',
+  'texarkana-ar',
+  'el-dorado-ar',
+  'harrison-ar',
+  'batesville-ar',
+  'monticello-ar',
+]);
+
+const EXT_CONTOUR_BOUNDS = {
+  minLat: 32.29,
+  maxLat: 37.21,
+  minLon: -95.52,
+  maxLon: -88.79,
+};
+
+function extendedContourRgba(pct: number): [number, number, number, number] {
+  if (pct < 4.5) return [0, 0, 0, 0];
+  if (pct < 9.5) return [6, 182, 212, 72];    // 5% cyan
+  if (pct < 14.5) return [234, 179, 8, 92];   // 10% yellow
+  if (pct < 24.5) return [249, 115, 22, 108]; // 15–20% orange
+  if (pct < 34.5) return [239, 68, 68, 122];  // 25–30% red
+  return [217, 70, 239, 134];                 // 35%+ fuchsia
+}
+
+// Renders Web-Mercator filled contour polygons + crisp marching-squares outlines for our 3-center models
+function buildExtendedModelContourUrl(
+  points: SevereExtendedPoint[],
+  model: ExtendedContourModel
+): string | null {
+  if (model === 'off' || typeof document === 'undefined' || points.length === 0) return null;
+
+  const getVal = (p: SevereExtendedPoint): number => {
+    if (model === 'euro') return p.euro_prob_pct ?? 0;
+    if (model === 'gfs') return p.gfs_prob_pct ?? 0;
+    if (model === 'gem') return p.gem_prob_pct ?? 0;
+    return p.model_consensus_prob_pct ?? p.combined_prob_pct;
+  };
+
+  const maxVal = points.reduce((m, p) => Math.max(m, getVal(p)), 0);
+  if (maxVal < 5) return null;
+
+  const { minLat, maxLat, minLon, maxLon } = EXT_CONTOUR_BOUNDS;
+  const latToMercY = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
+  const mercYToLat = (y: number) => ((2 * Math.atan(Math.exp(y)) - Math.PI / 2) * 180) / Math.PI;
+  const mercNorth = latToMercY(maxLat);
+  const mercSouth = latToMercY(minLat);
+  const mercSpan = mercNorth - mercSouth || 1e-6;
+  const cosLat = Math.cos((34.8 * Math.PI) / 180);
+
+  const pLat = points.map((p) => p.lat);
+  const pLon = points.map((p) => p.lon);
+  const pVal = points.map(getVal);
+  const nPts = points.length;
+
+  // 1. Coarse smooth IDW scalar field (96×76) in exact Web Mercator Y
+  const gw = 96;
+  const gh = 76;
+  const grid = new Float32Array(gw * gh);
+  for (let gy = 0; gy < gh; gy++) {
+    const lat = mercYToLat(mercNorth - ((gy + 0.5) / gh) * mercSpan);
+    for (let gx = 0; gx < gw; gx++) {
+      const lon = minLon + ((gx + 0.5) / gw) * (maxLon - minLon);
+      let wSum = 0;
+      let vSum = 0;
+      for (let i = 0; i < nPts; i++) {
+        const dLat = lat - pLat[i];
+        const dLon = (lon - pLon[i]) * cosLat;
+        const d2 = dLat * dLat + dLon * dLon;
+        const w = 1 / Math.pow(d2 + 0.055, 1.55);
+        wSum += w;
+        vSum += w * pVal[i];
+      }
+      grid[gy * gw + gx] = wSum > 0 ? vSum / wSum : 0;
+    }
+  }
+
+  // 2. Bilinearly upscaled filled contour polygons onto 480×380 canvas
+  const W = 480;
+  const H = 380;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const img = ctx.createImageData(W, H);
+  const pxData = img.data;
+  for (let y = 0; y < H; y++) {
+    const fy = (y / H) * (gh - 1);
+    const y0 = Math.min(gh - 2, Math.floor(fy));
+    const dy = fy - y0;
+    const r0 = y0 * gw;
+    const r1 = (y0 + 1) * gw;
+    for (let x = 0; x < W; x++) {
+      const fx = (x / W) * (gw - 1);
+      const x0 = Math.min(gw - 2, Math.floor(fx));
+      const dx = fx - x0;
+      const v =
+        (grid[r0 + x0] * (1 - dx) + grid[r0 + x0 + 1] * dx) * (1 - dy) +
+        (grid[r1 + x0] * (1 - dx) + grid[r1 + x0 + 1] * dx) * dy;
+      const [r, g, b, a] = extendedContourRgba(v);
+      if (a === 0) continue;
+      const idx = (y * W + x) * 4;
+      pxData[idx] = r;
+      pxData[idx + 1] = g;
+      pxData[idx + 2] = b;
+      pxData[idx + 3] = a;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+
+  // 3. Crisp marching-squares polygon contour outlines & percentage tags
+  const levels: [number, string, string][] = [
+    [4.5, '#06b6d4', '5%'],
+    [9.5, '#eab308', '10%'],
+    [14.5, '#f97316', '15%'],
+    [24.5, '#ef4444', '25%'],
+    [34.5, '#d946ef', '35%'],
+  ];
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.font = '800 11px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  for (const [lvl, stroke, tag] of levels) {
+    if (maxVal < lvl) continue;
+    let labelPt: [number, number] | null = null;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 2.1;
+    ctx.beginPath();
+    for (let j = 0; j < gh - 1; j++) {
+      for (let i = 0; i < gw - 1; i++) {
+        const vTL = grid[j * gw + i];
+        const vTR = grid[j * gw + i + 1];
+        const vBR = grid[(j + 1) * gw + i + 1];
+        const vBL = grid[(j + 1) * gw + i];
+        const x0 = ((i + 0.5) / gw) * W;
+        const x1 = ((i + 1.5) / gw) * W;
+        const y0 = ((j + 0.5) / gh) * H;
+        const y1 = ((j + 1.5) / gh) * H;
+
+        const seg: [number, number][] = [];
+        const t = (a: number, b: number) => (lvl - a) / (b - a);
+        if ((vTL < lvl) !== (vTR < lvl)) seg.push([x0 + t(vTL, vTR) * (x1 - x0), y0]);
+        if ((vTR < lvl) !== (vBR < lvl)) seg.push([x1, y0 + t(vTR, vBR) * (y1 - y0)]);
+        if ((vBL < lvl) !== (vBR < lvl)) seg.push([x0 + t(vBL, vBR) * (x1 - x0), y1]);
+        if ((vTL < lvl) !== (vBL < lvl)) seg.push([x0, y0 + t(vTL, vBL) * (y1 - y0)]);
+
+        if (seg.length >= 2) {
+          ctx.moveTo(seg[0][0], seg[0][1]);
+          ctx.lineTo(seg[1][0], seg[1][1]);
+          if (!labelPt && i > 10 && i < gw - 12 && j > 8 && j < gh - 10) {
+            labelPt = seg[0];
+          }
+        }
+      }
+    }
+    ctx.stroke();
+
+    if (labelPt) {
+      const [lx, ly] = labelPt;
+      const tw = ctx.measureText(tag).width + 8;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+      ctx.fillRect(lx - tw / 2, ly - 8, tw, 15);
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(lx - tw / 2, ly - 8, tw, 15);
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(tag, lx, ly);
+    }
+  }
+  ctx.restore();
+
+  return canvas.toDataURL('image/png');
+}
+
 function renderExtendedSevereLayer(
   day: SevereExtendedDay,
   showSpc: boolean,
+  contourModel: ExtendedContourModel,
+  showAllCities: boolean,
   grp: L.LayerGroup
 ) {
+  // 1. Model Contour / Polygon Shading Overlay (3-Center Consensus, Euro IFS, GFS, or GEM)
+  const contourUrl = buildExtendedModelContourUrl(day.points, contourModel);
+  if (contourUrl) {
+    L.imageOverlay(
+      contourUrl,
+      [
+        [EXT_CONTOUR_BOUNDS.minLat, EXT_CONTOUR_BOUNDS.minLon],
+        [EXT_CONTOUR_BOUNDS.maxLat, EXT_CONTOUR_BOUNDS.maxLon],
+      ],
+      {
+        pane: 'surfacePane',
+        opacity: 0.92,
+        interactive: false,
+      }
+    ).addTo(grp);
+  }
+
+  // 2. Official NOAA SPC Day 4–8 Polygon Overlay (gold/orange dashed outline on top)
   if (showSpc && day.spc_geojson?.features?.length) {
     L.geoJSON(day.spc_geojson, {
       interactive: false,
@@ -211,31 +422,45 @@ function renderExtendedSevereLayer(
         const is30 = dn >= 30;
         return {
           color: is30 ? '#f97316' : '#facc15',
-          weight: 2.2,
-          dashArray: '5 4',
+          weight: 2.5,
+          dashArray: '6 4',
           fillColor: is30 ? '#f97316' : '#facc15',
-          fillOpacity: is30 ? 0.22 : 0.16,
+          fillOpacity: is30 ? 0.18 : 0.12,
         };
       },
     }).addTo(grp);
   }
 
-  for (const p of day.points.filter((pt: SevereExtendedPoint) => pt.in_arkansas)) {
-    const prob = p.combined_prob_pct;
-    const color = severeProbColor(prob);
-    const radius = prob === 0 ? 7 : Math.min(18, 9 + prob * 0.2);
+  // 3. Curated Statewide Sample (14 major Arkansas cities) or full 43-city view
+  const arPoints = day.points.filter(
+    (pt: SevereExtendedPoint) =>
+      pt.in_arkansas && (showAllCities || EXTENDED_CITY_SAMPLE_IDS.has(pt.id))
+  );
+
+  for (const p of arPoints) {
+    const activeProb =
+      contourModel === 'euro'
+        ? (p.euro_prob_pct ?? 0)
+        : contourModel === 'gfs'
+          ? (p.gfs_prob_pct ?? 0)
+          : contourModel === 'gem'
+            ? (p.gem_prob_pct ?? 0)
+            : p.combined_prob_pct;
+    const color = severeProbColor(activeProb);
+    const radius = activeProb === 0 ? 6.5 : Math.min(16, 8.5 + activeProb * 0.18);
     const marker = L.circleMarker([p.lat, p.lon], {
       radius,
       color: p.spc_prob_pct >= 15 ? '#fde047' : '#f8fafc',
-      weight: p.spc_prob_pct >= 15 ? 2.4 : 1.3,
+      weight: p.spc_prob_pct >= 15 ? 2.4 : 1.4,
       fillColor: color,
-      fillOpacity: prob === 0 ? 0.52 : 0.9,
+      fillOpacity: activeProb === 0 ? 0.6 : 0.92,
     });
     marker.bindTooltip(
       `<div class="space-y-0.5">
         <div class="font-bold text-white">${escapeHtml(p.name)}, ${escapeHtml(p.state)} · Day ${day.day_offset} (${escapeHtml(day.day_label)})</div>
         <div>Official SPC Day ${day.day_offset}: <strong class="text-amber-300">${p.spc_prob_pct >= 15 ? `${p.spc_prob_pct}% Severe` : escapeHtml(day.spc_status)}</strong></div>
-        <div>Heeler Combined Potential: <strong class="font-mono text-amber-300">${prob}%</strong> (${escapeHtml(p.ingredients_level)})</div>
+        <div>3-Center Combined: <strong class="font-mono text-amber-300">${p.combined_prob_pct}%</strong> (${escapeHtml(p.ingredients_level)})</div>
+        <div class="text-cyan-300 font-mono text-[11px]">Euro IFS: ${p.euro_prob_pct ?? 0}% · GFS: ${p.gfs_prob_pct ?? 0}% · GEM: ${p.gem_prob_pct ?? 0}%</div>
         <div class="text-slate-300">CAPE: ${p.peak_cape_jkg} J/kg · 0–6km Shear: ${p.peak_shear_kt} kt · Dew: ${p.peak_dewpoint_f}°F</div>
         <div class="text-slate-400">Peak Gust: ${p.peak_gust_mph} mph · Rain: ${p.precip_in.toFixed(2)}"${p.peak_window ? ` · Window: ${escapeHtml(p.peak_window)}` : ''}</div>
         <div class="text-rose-300 text-[10.5px] font-semibold">Extended Uncertainty (${escapeHtml(day.uncertainty_level)}) — subject to major shifts</div>
@@ -261,6 +486,8 @@ export function SeverePage({
   const [showSpc, setShowSpc] = useState(true);
   const [showRefs, setShowRefs] = useState(true);
   const [selectedExtDayOffset, setSelectedExtDayOffset] = useState<number | null>(null);
+  const [extContourModel, setExtContourModel] = useState<ExtendedContourModel>('consensus');
+  const [showAllExtCities, setShowAllExtCities] = useState(false);
   const isExtended = outlookDay === '4-8';
   const refs = data?.refs_3km ?? null;
   const isCompact = viewMode !== 'desktop';
@@ -657,60 +884,120 @@ export function SeverePage({
               </p>
             </div>
 
-            {/* Single Clean Combined Severe Potential Map for Selected Day (4–8) */}
-            <ArkansasBaseMap
-              title={`Day ${activeExtDay.day_offset} (${activeExtDay.day_label}) Combined Severe Potential Map`}
-              subtitle={`Official SPC Day ${activeExtDay.day_offset} (${activeExtDay.spc_status}) + 3-Center Severe Consensus (Euro · GFS · GEM · 0%–45%)`}
-              badgeText={`DAY ${activeExtDay.day_offset} EXTENDED · ${activeExtDay.uncertainty_level.toUpperCase()} UNCERTAINTY`}
-              badgeVariant="failover"
-              dark={dark}
-              domainGeo={domainGeo}
-              heightClass={mapHeight}
-              initialZoom={mapZoom}
-              onSelectPoint={onSelectPoint}
-              selectedPoint={selectedPoint}
-              deps={[activeExtDay, showSpc]}
-              renderOverlays={(_map, grp) => renderExtendedSevereLayer(activeExtDay, showSpc, grp)}
-              legend={
-                <div className="flex flex-wrap items-center gap-3 text-[11px]">
-                  <span className="font-semibold text-slate-600 dark:text-slate-300">Combined Day 4–8 Potential (capped 45%):</span>
-                  {[
-                    { l: '0%', c: '#475569' },
-                    { l: '5%', c: '#06b6d4' },
-                    { l: '10–15%', c: '#eab308' },
-                    { l: '20–30%', c: '#f97316' },
-                    { l: '35–45%', c: '#ef4444' },
-                  ].map((x) => (
-                    <span key={x.l} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
-                      <span className="w-2.5 h-2.5 rounded-full" style={{ background: x.c }} />
-                      <span className="font-mono">{x.l}</span>
-                    </span>
+            {/* Model Contour / Polygon Layer Selector + Combined Severe Potential Map */}
+            <div className="space-y-2.5">
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                  Model Contour Polygons:
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      ['consensus', '3-Center Consensus'],
+                      ['euro', 'ECMWF IFS (Euro)'],
+                      ['gfs', 'NOAA GFS'],
+                      ['gem', 'Canadian GEM'],
+                      ['off', 'Contours Off'],
+                    ] as [ExtendedContourModel, string][]
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setExtContourModel(id)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                        extContourModel === id
+                          ? 'bg-sky-600 border-sky-500 text-white shadow-sm'
+                          : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 hover:border-slate-400'
+                      }`}
+                    >
+                      {label}
+                    </button>
                   ))}
-                  <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300">
-                    <span className="w-3 h-2 rounded-sm border border-dashed border-amber-400 bg-amber-400/20 inline-block" />
-                    SPC 15%/30% Polygon
-                  </span>
                 </div>
-              }
-            />
+              </div>
 
-            {/* Town-by-Town Extended Severe Ingredients Breakdown */}
+              <ArkansasBaseMap
+                title={`Day ${activeExtDay.day_offset} (${activeExtDay.day_label}) Combined Severe Potential Map`}
+                subtitle={`Official SPC Day ${activeExtDay.day_offset} (${activeExtDay.spc_status}) + ${
+                  extContourModel === 'consensus'
+                    ? '3-Center Consensus Contours (Euro · GFS · GEM)'
+                    : extContourModel === 'euro'
+                      ? 'ECMWF IFS (Euro) Contours'
+                      : extContourModel === 'gfs'
+                        ? 'NOAA GFS 0.25° Contours'
+                        : extContourModel === 'gem'
+                          ? 'Canadian GEM Contours'
+                          : 'City Markers Only'
+                }`}
+                badgeText={`DAY ${activeExtDay.day_offset} EXTENDED · ${activeExtDay.uncertainty_level.toUpperCase()} UNCERTAINTY`}
+                badgeVariant="failover"
+                dark={dark}
+                domainGeo={domainGeo}
+                heightClass={mapHeight}
+                initialZoom={mapZoom}
+                onSelectPoint={onSelectPoint}
+                selectedPoint={selectedPoint}
+                deps={[activeExtDay, showSpc, extContourModel, showAllExtCities]}
+                renderOverlays={(_map, grp) =>
+                  renderExtendedSevereLayer(activeExtDay, showSpc, extContourModel, showAllExtCities, grp)
+                }
+                legend={
+                  <div className="flex flex-wrap items-center gap-3 text-[11px]">
+                    <span className="font-semibold text-slate-600 dark:text-slate-300">Model Contours &amp; Dots (0–45%):</span>
+                    {[
+                      { l: '0%', c: '#475569' },
+                      { l: '5%', c: '#06b6d4' },
+                      { l: '10%', c: '#eab308' },
+                      { l: '15–20%', c: '#f97316' },
+                      { l: '25–30%', c: '#ef4444' },
+                      { l: '35–45%', c: '#d946ef' },
+                    ].map((x) => (
+                      <span key={x.l} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                        <span className="w-2.5 h-2.5 rounded-full" style={{ background: x.c }} />
+                        <span className="font-mono">{x.l}</span>
+                      </span>
+                    ))}
+                    <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300">
+                      <span className="w-3 h-2 rounded-sm border border-dashed border-amber-400 bg-amber-400/20 inline-block" />
+                      SPC 15%/30% Polygon
+                    </span>
+                  </div>
+                }
+              />
+            </div>
+
+            {/* Town-by-Town Extended Severe Ingredients Breakdown (Curated 14-City Statewide Sample) */}
+            {(() => {
+              const allAr = activeExtDay.points.filter((p) => p.in_arkansas);
+              const displayedCities = showAllExtCities
+                ? allAr
+                : allAr.filter((p) => EXTENDED_CITY_SAMPLE_IDS.has(p.id));
+              return (
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Clock className="w-4 h-4 text-amber-500 shrink-0" />
                   <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                    Day {activeExtDay.day_offset} ({activeExtDay.day_label}) Severe Ingredients by Arkansas City
+                    Day {activeExtDay.day_offset} ({activeExtDay.day_label}) Severe Ingredients — {showAllExtCities ? `All ${allAr.length} Arkansas Cities` : `Statewide Sample (${displayedCities.length} Cities)`}
                   </h3>
                 </div>
-                <span className="text-[11px] text-amber-700 dark:text-amber-300 font-semibold">
-                  {activeExtDay.uncertainty_level} Uncertainty — Combined Severe Signal Only (No Individual Tornado/Wind/Hail Split)
-                </span>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="text-[11px] text-amber-700 dark:text-amber-300 font-semibold">
+                    {activeExtDay.uncertainty_level} Uncertainty · Combined Signal Only
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowAllExtCities((v) => !v)}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 hover:border-sky-500 transition cursor-pointer"
+                  >
+                    {showAllExtCities ? 'Show 14-City Sample' : `Show All ${allAr.length} Cities`}
+                  </button>
+                </div>
               </div>
 
               {isCompact ? (
                 <div className={`p-3 grid ${viewMode === 'tablet' ? 'grid-cols-2' : 'grid-cols-1'} gap-2.5 text-xs`}>
-                  {activeExtDay.points.filter((p) => p.in_arkansas).map((p) => (
+                  {displayedCities.map((p) => (
                     <div
                       key={p.id}
                       className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3 space-y-1.5"
@@ -738,8 +1025,8 @@ export function SeverePage({
                         </div>
                       </div>
                       <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                        <span>SPC: {p.spc_prob_pct >= 15 ? `${p.spc_prob_pct}%` : '—'}</span>
-                        <span>{p.peak_window ?? 'No severe window'}</span>
+                        <span>E:{p.euro_prob_pct ?? 0}% G:{p.gfs_prob_pct ?? 0}% C:{p.gem_prob_pct ?? 0}%</span>
+                        <span>{p.peak_window ?? 'Quiet'}</span>
                       </div>
                     </div>
                   ))}
@@ -749,18 +1036,19 @@ export function SeverePage({
                   <table className="w-full text-xs text-left">
                     <thead className="bg-slate-50 dark:bg-slate-950/70 text-slate-500 dark:text-slate-400 uppercase text-[11px]">
                       <tr>
-                        <th className="px-4 py-2.5">Town / City</th>
+                        <th className="px-4 py-2.5">City</th>
                         <th className="px-4 py-2.5">SPC Day {activeExtDay.day_offset}</th>
-                        <th className="px-4 py-2.5">Combined Potential</th>
+                        <th className="px-4 py-2.5">Combined</th>
+                        <th className="px-4 py-2.5">Euro / GFS / GEM</th>
                         <th className="px-4 py-2.5">Peak CAPE</th>
                         <th className="px-4 py-2.5">0–6 km Shear</th>
                         <th className="px-4 py-2.5">Peak Dew Pt</th>
-                        <th className="px-4 py-2.5">Peak Gust / Rain</th>
+                        <th className="px-4 py-2.5">Gust / Rain</th>
                         <th className="px-4 py-2.5">Rough Window</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                      {activeExtDay.points.filter((p) => p.in_arkansas).map((p) => (
+                      {displayedCities.map((p) => (
                         <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                           <td className="px-4 py-2 font-semibold text-slate-900 dark:text-white">
                             {p.name}, {p.state}
@@ -779,6 +1067,9 @@ export function SeverePage({
                               {p.combined_prob_pct}% · {p.ingredients_level}
                             </span>
                           </td>
+                          <td className="px-4 py-2 font-mono text-slate-600 dark:text-slate-300">
+                            {p.euro_prob_pct ?? 0}% / {p.gfs_prob_pct ?? 0}% / {p.gem_prob_pct ?? 0}%
+                          </td>
                           <td className="px-4 py-2 font-mono">{p.peak_cape_jkg} J/kg</td>
                           <td className="px-4 py-2 font-mono">{p.peak_shear_kt} kt</td>
                           <td className="px-4 py-2 font-mono">{p.peak_dewpoint_f}°F</td>
@@ -795,6 +1086,8 @@ export function SeverePage({
                 </div>
               )}
             </div>
+              );
+            })()}
           </div>
         ) : null
       ) : (

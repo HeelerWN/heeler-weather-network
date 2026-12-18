@@ -319,6 +319,10 @@ export interface SevereExtendedPoint {
   in_arkansas: boolean;
   spc_prob_pct: number;
   combined_prob_pct: number;
+  model_consensus_prob_pct?: number;
+  euro_prob_pct?: number;
+  gfs_prob_pct?: number;
+  gem_prob_pct?: number;
   ingredients_level: string;
   peak_cape_jkg: number;
   peak_shear_kt: number;

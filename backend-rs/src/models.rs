@@ -315,6 +315,14 @@ pub struct SevereExtendedPoint {
     pub in_arkansas: bool,
     pub spc_prob_pct: u8,       // 0 | 15 | 30
     pub combined_prob_pct: u8,  // 0..=45, step 5 (honest Day 4-8 cap)
+    #[serde(default)]
+    pub model_consensus_prob_pct: u8, // 3-center consensus ingredients % (Euro 45% + GFS 35% + GEM 20%)
+    #[serde(default)]
+    pub euro_prob_pct: u8,
+    #[serde(default)]
+    pub gfs_prob_pct: u8,
+    #[serde(default)]
+    pub gem_prob_pct: u8,
     pub ingredients_level: String, // "None" | "Low" | "Elevated" | "Significant"
     pub peak_cape_jkg: i32,
     pub peak_shear_kt: i32,     // 0-6 km bulk shear (500mb - 10m vector)

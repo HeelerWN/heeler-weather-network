@@ -2288,7 +2288,7 @@ async fn severe_extended_handler(
     Query(q): Query<SevereQuery>,
 ) -> impl IntoResponse {
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
-    let cache_key = format!("severe_extended:v2:{}:{}", q.simulate_ai_down, dp);
+    let cache_key = format!("severe_extended:v3:{}:{}", q.simulate_ai_down, dp);
     if let Some(cached) = state.cache.get_fresh::<models::SevereExtendedResponse>(&cache_key) {
         return (StatusCode::OK, Json(json!(cached)));
     }
@@ -2748,6 +2748,10 @@ async fn build_severe_extended_response(
                 in_arkansas: loc.in_arkansas,
                 spc_prob_pct: spc_prob,
                 combined_prob_pct: combined,
+                model_consensus_prob_pct: heeler_ing_prob,
+                euro_prob_pct: ev_euro.map(|m| m.prob_pct).unwrap_or(0),
+                gfs_prob_pct: ev_gfs.map(|m| m.prob_pct).unwrap_or(0),
+                gem_prob_pct: ev_gem.map(|m| m.prob_pct).unwrap_or(0),
                 ingredients_level: ingredients_level.into(),
                 peak_cape_jkg: cape_i,
                 peak_shear_kt: shear_i,
