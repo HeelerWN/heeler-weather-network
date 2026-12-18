@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BellRing,
   BookOpen,
   CalendarRange,
   Check,
@@ -461,9 +462,50 @@ export function App() {
     };
   }, [homeData?.location.lat, homeData?.location.lon, customCoords?.lat, customCoords?.lon]);
 
-  const handleCopyShareLink = () => {
+  const handleOpenAlertsSignup = () => {
+    setActiveTab('about');
+    window.setTimeout(() => {
+      document.getElementById('severe-alerts-signup')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 220);
+  };
+
+  const handleCopyShareLink = async () => {
     if (typeof window === 'undefined') return;
-    navigator.clipboard?.writeText(buildPublicShareUrl()).catch(() => {});
+    const url = buildPublicShareUrl();
+    const loc = homeData
+      ? `${homeData.location.name}, ${homeData.location.state}`
+      : locationLabel;
+    const summaryText = homeData
+      ? `${loc} Forecast (Heeler Weather Network): Now ${Math.round(homeData.current.temp_f)}°F (${homeData.current.condition}) · High ${homeData.today.high_min_f}–${homeData.today.high_max_f}° / Low ${homeData.today.low_min_f}–${homeData.today.low_max_f}° · ${homeData.today.precip_chance_pct}% precip.\n${url}`
+      : `Heeler Weather Network — ${loc} Forecast\n${url}`;
+
+    // Use native OS Share Sheet on mobile browsers when available; fall back to rich clipboard copy
+    const canNativeShare =
+      typeof navigator !== 'undefined' &&
+      typeof navigator.share === 'function' &&
+      !isTauriDesktop() &&
+      (effectiveViewMode === 'phone' || effectiveViewMode === 'tablet');
+
+    if (canNativeShare) {
+      try {
+        await navigator.share({
+          title: `Heeler Weather Network — ${loc}`,
+          text: summaryText.replace(`\n${url}`, ''),
+          url,
+        });
+        setCopiedLink(true);
+        window.setTimeout(() => setCopiedLink(false), 1800);
+        return;
+      } catch {
+        // User dismissed or share unavailable — fall through to clipboard copy
+      }
+    }
+
+    try {
+      await navigator.clipboard?.writeText(summaryText);
+    } catch {
+      // ignore clipboard restrictions
+    }
     setCopiedLink(true);
     window.setTimeout(() => setCopiedLink(false), 1800);
   };
@@ -1196,8 +1238,8 @@ export function App() {
             <button
               type="button"
               onClick={handleCopyShareLink}
-              title="Copy shareable link to this hometown forecast"
-              aria-label="Copy shareable link"
+              title="Share or copy forecast summary + link for this hometown"
+              aria-label="Share forecast summary and link"
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer bg-[#efeae0] dark:bg-[#141517] text-[#5e584e] dark:text-[#b4afa5] border-[#ddd6c8] dark:border-[#2f333b] hover:border-[#2c6e91] dark:hover:border-[#82b8d9]"
             >
               {copiedLink ? (
@@ -1414,6 +1456,7 @@ export function App() {
                     domainGeo={domainGeo}
                     onSelectPoint={handleSelectMapPoint}
                     onOpenSevereTab={() => setActiveTab('severe')}
+                    onOpenAlertsSignup={handleOpenAlertsSignup}
                   />
                 </div>
               )
@@ -1528,9 +1571,21 @@ export function App() {
           <span>
             Heeler Weather Network · 100% FOSS Local Weather Desk · Arkansas + 50-Mile Border Coverage
           </span>
-          <span>
-            Independent probabilistic guidance — always follow official NWS warnings for life-safety actions.
-          </span>
+          <div className="flex flex-wrap items-center gap-3">
+            {!isTauriDesktop() && (
+              <button
+                type="button"
+                onClick={handleOpenAlertsSignup}
+                className="inline-flex items-center gap-1 font-semibold text-[#2c6e91] dark:text-[#82b8d9] hover:underline cursor-pointer"
+              >
+                <BellRing className="w-3.5 h-3.5" />
+                Free Lock-Screen Severe Alerts
+              </button>
+            )}
+            <span>
+              Independent probabilistic guidance — always follow official NWS warnings for life-safety actions.
+            </span>
+          </div>
         </div>
       </footer>
     </div>

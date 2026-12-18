@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertOctagon,
   ArrowRight,
+  BellRing,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -34,6 +35,7 @@ interface Props {
   domainGeo: DomainGeoJson | null;
   onSelectPoint: (lat: number, lon: number) => void;
   onOpenSevereTab: () => void;
+  onOpenAlertsSignup?: () => void;
 }
 
 export function WeatherGlyph({ icon, className = 'w-5 h-5' }: { icon: string; className?: string }) {
@@ -242,6 +244,7 @@ export function HomePage({
   domainGeo,
   onSelectPoint,
   onOpenSevereTab,
+  onOpenAlertsSignup,
 }: Props) {
   const {
     location,
@@ -1077,14 +1080,26 @@ export function HomePage({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onOpenSevereTab}
-            className="mt-5 w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold bg-[#2c6e91] hover:bg-[#367fa6] text-white transition cursor-pointer"
-          >
-            Open Full Severe Maps
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
+          <div className="mt-5 space-y-2">
+            <button
+              type="button"
+              onClick={onOpenSevereTab}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold bg-[#2c6e91] hover:bg-[#367fa6] text-white transition cursor-pointer"
+            >
+              Open Full Severe Maps
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+            {onOpenAlertsSignup && (
+              <button
+                type="button"
+                onClick={onOpenAlertsSignup}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border border-[#ddd6c8] dark:border-[#2f333b] bg-[#faf8f4] dark:bg-[#16181b] text-[#2c6e91] dark:text-[#82b8d9] hover:border-[#2c6e91] dark:hover:border-[#82b8d9] transition cursor-pointer"
+              >
+                <BellRing className="w-3.5 h-3.5" />
+                Enable Free County Severe Alerts
+              </button>
+            )}
+          </div>
         </section>
       </div>
 

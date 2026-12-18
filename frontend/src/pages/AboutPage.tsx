@@ -423,11 +423,13 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
       </section>
 
       {/* Phone & Tablet Home Screen Install Guide + Free Web Push Severe Alerts */}
-      <MobileInstallAndPushCard
-        activeCounty={activeCounty}
-        locationLabel={locationLabel}
-        viewMode={viewMode}
-      />
+      <div id="severe-alerts-signup" className="scroll-mt-28">
+        <MobileInstallAndPushCard
+          activeCounty={activeCounty}
+          locationLabel={locationLabel}
+          viewMode={viewMode}
+        />
+      </div>
 
       {/* Native Desktop App (Linux & Windows) */}
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-6 shadow-sm">
