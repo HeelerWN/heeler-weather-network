@@ -622,6 +622,31 @@ export interface LongRangeTrendShift {
   delta_precip_pct: number;
 }
 
+export interface LongRangeSnowPoint {
+  name: string;
+  lat: number;
+  lon: number;
+  region: string;
+  prob_dusting_pct: number;
+  prob_1in_pct: number;
+  prob_3in_pct: number;
+  p50_in: number;
+  p90_in: number;
+  max_outlier_in: number;
+}
+
+export interface LongRangeSnowOutlook {
+  window_label: string;
+  member_count: number;
+  peak_day_label?: string | null;
+  max_dusting_prob_pct: number;
+  max_1in_prob_pct: number;
+  max_outlier_in: number;
+  headline: string;
+  bullets: string[];
+  points: LongRangeSnowPoint[];
+}
+
 export interface LongRangeResponse {
   location: LocationSpec;
   generated_at: string;
@@ -648,6 +673,7 @@ export interface LongRangeResponse {
   ensemble_member_count?: number;
   days: LongRangeDayOutlook[];
   maps: LongRangeMapSnapshot[];
+  snow_potential?: LongRangeSnowOutlook | null;
   cpc_temp_overlay_url: string;
   cpc_precip_overlay_url: string;
   model_sources: string;

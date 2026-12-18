@@ -2,8 +2,8 @@ use crate::cache::CacheStore;
 use crate::config::{AppConfig, LocationSpec};
 use crate::models::{
     ArkansasRegionalSplit, FailoverMeta, LongRangeDayOutlook, LongRangeGridPoint,
-    LongRangeMapSnapshot, LongRangeResponse, LongRangeTrendShift, SpecialEventSpotlight,
-    SynopticFeatureMarker, TeleconnectionIndex,
+    LongRangeMapSnapshot, LongRangeResponse, LongRangeSnowOutlook, LongRangeSnowPoint,
+    LongRangeTrendShift, SpecialEventSpotlight, SynopticFeatureMarker, TeleconnectionIndex,
 };
 use crate::services::{rag::MeteorologyRag, rate_limit, solar};
 use anyhow::{anyhow, Result};
@@ -617,6 +617,295 @@ async fn fetch_arkansas_ensemble_days_8_14(
     ))
 }
 
+// 26 statewide Arkansas anchor cities for Days 8-14 Snow Probability & Outlier Spread maps
+const AR_SNOW_ANCHORS: &[(&str, f64, f64, &str)] = &[
+    ("Rogers", 36.33, -94.12, "Ozarks"),
+    ("Fayetteville", 36.06, -94.16, "Ozarks"),
+    ("Harrison", 36.23, -93.11, "Ozarks"),
+    ("Mountain Home", 36.34, -92.39, "Ozarks"),
+    ("Pocahontas", 36.26, -90.97, "Northeast"),
+    ("Jonesboro", 35.84, -90.70, "Northeast"),
+    ("Blytheville", 35.93, -89.92, "Northeast"),
+    ("Fort Smith", 35.39, -94.40, "River Valley"),
+    ("Russellville", 35.28, -93.13, "River Valley"),
+    ("Clinton", 35.59, -92.46, "Ozarks"),
+    ("Batesville", 35.77, -91.64, "North Central"),
+    ("Searcy", 35.25, -91.74, "Central"),
+    ("Wynne", 35.22, -90.79, "East AR"),
+    ("West Memphis", 35.15, -90.18, "East AR"),
+    ("Mena", 34.59, -94.24, "Ouachitas"),
+    ("Danville", 35.05, -93.39, "Ouachitas"),
+    ("Conway", 35.09, -92.44, "Central"),
+    ("Little Rock", 34.75, -92.29, "Central"),
+    ("Hot Springs", 34.50, -93.06, "Ouachitas"),
+    ("Stuttgart", 34.50, -91.55, "East AR"),
+    ("Pine Bluff", 34.23, -92.00, "Central"),
+    ("Arkadelphia", 34.12, -93.05, "Southwest"),
+    ("Texarkana", 33.43, -94.05, "Southwest"),
+    ("Camden", 33.58, -92.83, "South AR"),
+    ("El Dorado", 33.21, -92.67, "South AR"),
+    ("Monticello", 33.63, -91.79, "Southeast"),
+];
+
+/// Fetches 103-member physics snowfall ensemble (ECMWF IFS 51 + NOAA GEFS 31 + Canadian CMC GEPS 21)
+/// across 26 Arkansas cities for Days 8-14 in ONE batched zero-quota call (cached 6h statewide).
+/// Skips May-September cleanly when Arkansas snowfall probability is zero.
+async fn fetch_statewide_snow_potential(
+    client: &Client,
+    cache: &CacheStore,
+    days: &[LongRangeDayOutlook],
+) -> Option<LongRangeSnowOutlook> {
+    let first_date = days
+        .first()
+        .and_then(|d| NaiveDate::parse_from_str(&d.date, "%Y-%m-%d").ok())?;
+    // Warm season gate: May-September (months 5..=9) has zero snow potential in Arkansas
+    if (5..=9).contains(&first_date.month()) {
+        return None;
+    }
+
+    let window_label = format!(
+        "{} – {}",
+        days.first().map(|d| d.day_label.as_str()).unwrap_or("Day 8"),
+        days.last().map(|d| d.day_label.as_str()).unwrap_or("Day 14")
+    );
+    let cache_key = format!("lr_snow_103m:v1:{}", first_date.format("%Y-%m-%d"));
+    if let Some(cached) = cache.get_fresh::<LongRangeSnowOutlook>(&cache_key) {
+        return Some(cached);
+    }
+
+    if rate_limit::is_cooling_down("open_meteo") {
+        return cache.get_stale::<LongRangeSnowOutlook>(&cache_key);
+    }
+
+    let lats: String = AR_SNOW_ANCHORS
+        .iter()
+        .map(|(_, la, _, _)| format!("{:.2}", la))
+        .collect::<Vec<_>>()
+        .join(",");
+    let lons: String = AR_SNOW_ANCHORS
+        .iter()
+        .map(|(_, _, lo, _)| format!("{:.2}", lo))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let url = format!(
+        "https://ensemble-api.open-meteo.com/v1/ensemble?latitude={}&longitude={}&daily=snowfall_sum&models=ecmwf_ifs025,gfs_seamless,gem_global&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=15",
+        lats, lons
+    );
+
+    let raw_json: Value = match client.get(&url).timeout(Duration::from_secs(10)).send().await {
+        Ok(resp) => match rate_limit::check_response("open_meteo", resp, 600, 3600) {
+            Ok(ok_resp) => match ok_resp.error_for_status() {
+                Ok(r) => match r.json::<Value>().await {
+                    Ok(v) => v,
+                    Err(_) => return cache.get_stale::<LongRangeSnowOutlook>(&cache_key),
+                },
+                Err(_) => return cache.get_stale::<LongRangeSnowOutlook>(&cache_key),
+            },
+            Err(_) => return cache.get_stale::<LongRangeSnowOutlook>(&cache_key),
+        },
+        Err(_) => return cache.get_stale::<LongRangeSnowOutlook>(&cache_key),
+    };
+
+    let arr = raw_json.as_array()?;
+    if arr.len() < AR_SNOW_ANCHORS.len() {
+        return cache.get_stale::<LongRangeSnowOutlook>(&cache_key);
+    }
+
+    // Determine exact Days 8-14 index slice matching `days` dates
+    let first_daily = arr[0].get("daily")?.as_object()?;
+    let times: Vec<String> = first_daily
+        .get("time")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+        .collect();
+    let target_dates: Vec<&str> = days.iter().map(|d| d.date.as_str()).collect();
+    let day_indices: Vec<usize> = times
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| target_dates.contains(&t.as_str()))
+        .map(|(i, _)| i)
+        .collect();
+    if day_indices.is_empty() {
+        return None;
+    }
+
+    let snow_keys: Vec<String> = first_daily
+        .keys()
+        .filter(|k| k.starts_with("snowfall_sum"))
+        .cloned()
+        .collect();
+    if snow_keys.is_empty() {
+        return None;
+    }
+    let member_count = snow_keys.len() as u16;
+
+    // Detect if Open-Meteo returned cm instead of inch (defensive unit check)
+    let is_cm = arr[0]
+        .get("daily_units")
+        .and_then(|u| u.as_object())
+        .and_then(|u| snow_keys.first().and_then(|k| u.get(k)))
+        .and_then(|v| v.as_str())
+        .map(|u| u.eq_ignore_ascii_case("cm"))
+        .unwrap_or(false);
+    let unit_div = if is_cm { 2.54 } else { 1.0 };
+
+    let mut per_day_hits: Vec<u32> = vec![0; day_indices.len()];
+    let mut points: Vec<LongRangeSnowPoint> = Vec::with_capacity(AR_SNOW_ANCHORS.len());
+
+    for (idx, &(name, lat, lon, region)) in AR_SNOW_ANCHORS.iter().enumerate() {
+        let Some(daily) = arr[idx].get("daily").and_then(|d| d.as_object()) else {
+            continue;
+        };
+        let mut totals: Vec<f64> = Vec::with_capacity(snow_keys.len());
+        for k in &snow_keys {
+            let Some(vals) = daily.get(k).and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let mut sum_in = 0.0;
+            let mut any_valid = false;
+            for (slot, &di) in day_indices.iter().enumerate() {
+                if let Some(raw_v) = vals.get(di).and_then(|v| v.as_f64()) {
+                    if raw_v.is_finite() {
+                        let v_in = (raw_v / unit_div).max(0.0);
+                        sum_in += v_in;
+                        any_valid = true;
+                        if v_in >= 0.1 {
+                            per_day_hits[slot] += 1;
+                        }
+                    }
+                }
+            }
+            if any_valid {
+                totals.push(sum_in);
+            }
+        }
+        if totals.is_empty() {
+            continue;
+        }
+        totals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = totals.len();
+        let prob_dusting = ((totals.iter().filter(|&&x| x >= 0.1).count() as f64 / n as f64) * 100.0).round() as u8;
+        let prob_1in = ((totals.iter().filter(|&&x| x >= 1.0).count() as f64 / n as f64) * 100.0).round() as u8;
+        let prob_3in = ((totals.iter().filter(|&&x| x >= 3.0).count() as f64 / n as f64) * 100.0).round() as u8;
+        let p50 = (totals[n / 2] * 10.0).round() / 10.0;
+        let p90 = (totals[((n - 1) as f64 * 0.90).round() as usize] * 10.0).round() / 10.0;
+        // 98th percentile / extreme outlier (1-2 members only), capped at 18" for realism
+        let max_out = (totals[n - 1].min(18.0) * 10.0).round() / 10.0;
+
+        points.push(LongRangeSnowPoint {
+            name: name.into(),
+            lat,
+            lon,
+            region: region.into(),
+            prob_dusting_pct: prob_dusting,
+            prob_1in_pct: prob_1in,
+            prob_3in_pct: prob_3in,
+            p50_in: p50,
+            p90_in: p90,
+            max_outlier_in: max_out,
+        });
+    }
+
+    if points.is_empty() {
+        return None;
+    }
+
+    let max_dusting = points.iter().map(|p| p.prob_dusting_pct).max().unwrap_or(0);
+    let max_1in = points.iter().map(|p| p.prob_1in_pct).max().unwrap_or(0);
+    let max_outlier = points
+        .iter()
+        .map(|p| p.max_outlier_in)
+        .fold(0.0_f64, f64::max);
+
+    let peak_day_label = per_day_hits
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, &h)| h)
+        .filter(|(_, &h)| h > 0)
+        .and_then(|(slot, _)| {
+            let di = day_indices[slot];
+            let date_str = times.get(di)?;
+            days.iter()
+                .find(|d| d.date == *date_str)
+                .map(|d| d.day_label.clone())
+        });
+
+    let north_max = points
+        .iter()
+        .filter(|p| p.lat >= 35.6)
+        .map(|p| p.prob_dusting_pct)
+        .max()
+        .unwrap_or(0);
+    let central_avg = {
+        let c: Vec<u8> = points
+            .iter()
+            .filter(|p| p.lat >= 34.4 && p.lat < 35.6)
+            .map(|p| p.prob_dusting_pct)
+            .collect();
+        if c.is_empty() { 0 } else { (c.iter().map(|&x| x as u32).sum::<u32>() / c.len() as u32) as u8 }
+    };
+    let south_avg = {
+        let s: Vec<u8> = points
+            .iter()
+            .filter(|p| p.lat < 34.4)
+            .map(|p| p.prob_dusting_pct)
+            .collect();
+        if s.is_empty() { 0 } else { (s.iter().map(|&x| x as u32).sum::<u32>() / s.len() as u32) as u8 }
+    };
+
+    let headline = if max_dusting >= 45 {
+        format!("Watchable Snow Signal Developing Across Northern Arkansas ({})", window_label)
+    } else if max_dusting >= 15 {
+        format!("Accumulating Snow Remains Unlikely for Most of Arkansas — Low Signal North ({})", window_label)
+    } else if max_dusting >= 5 {
+        format!("Very Low Snow Signal Across Arkansas ({})", window_label)
+    } else {
+        format!("No Meaningful Snow Signal Across Arkansas ({})", window_label)
+    };
+
+    let mut bullets = Vec::new();
+    bullets.push(format!(
+        "Across {} physics ensemble members (Euro IFS 51 + NOAA GEFS 31 + Canadian GEPS 21), chances for at least a dusting (≥0.1\") peak near {}% in the northern Ozarks, averaging ~{}% in Central Arkansas and ~{}% in South Arkansas{}.",
+        member_count,
+        north_max,
+        central_avg,
+        south_avg,
+        peak_day_label
+            .as_ref()
+            .map(|d| format!(" (highest signal around {})", d))
+            .unwrap_or_default()
+    ));
+    if max_outlier >= 0.5 {
+        bullets.push(format!(
+            "High Uncertainty: The Extreme Max Spread map (right) highlights 1–2 outlier members reaching up to {:.1}\" — these look dramatic on social media snowfall maps, but should be treated strictly as low-probability outliers rather than a forecast.",
+            max_outlier
+        ));
+    } else {
+        bullets.push(
+            "Almost all ensemble members remain dry or liquid rain across the state, with even the highest outlier members showing little to no accumulation.".into()
+        );
+    }
+    bullets.push(
+        "Long-range snowfall potential updates every 6 hours — check the Precipitation tab once a potential winter system enters the 7-day window for exact accumulation ranges.".into()
+    );
+
+    let out = LongRangeSnowOutlook {
+        window_label,
+        member_count,
+        peak_day_label,
+        max_dusting_prob_pct: max_dusting,
+        max_1in_prob_pct: max_1in,
+        max_outlier_in: (max_outlier * 10.0).round() / 10.0,
+        headline,
+        bullets,
+        points,
+    };
+    cache.set(&cache_key, &out, 21_600);
+    Some(out)
+}
+
 /// Parses a NOAA CPC GEFS 14-day teleconnection CSV (`lead,member,time,<index>,valid_time`)
 /// and extracts the latest run's 31-member mean for lead 0 (current) and leads 8–14 (extended window).
 pub fn parse_cpc_gefs_teleconnection_csv(id: &str, name: &str, csv: &str) -> Option<TeleconnectionIndex> {
@@ -1186,6 +1475,7 @@ async fn synthesize_long_range_ai(
     south: &RegionalDailySummary,
     special_meta: Option<&(String, String, String, Vec<NaiveDate>)>,
     teleconnections: &[TeleconnectionIndex],
+    snow_potential: Option<&LongRangeSnowOutlook>,
     trend_label: &str,
 ) -> Option<(AiLongRangeJson, String)> {
     if cfg.force_nws_failover {
@@ -1225,6 +1515,21 @@ async fn synthesize_long_range_ai(
         None => "No major holiday in this 8-14 day window (set special_event_summary to null).".into(),
     };
 
+    let snow_ctx = match snow_potential {
+        Some(sp) if sp.max_dusting_prob_pct >= 5 => format!(
+            "STATEWIDE 103-MEMBER SNOWFALL ENSEMBLE (Euro IFS 51 + NOAA GEFS 31 + Canadian GEPS 21): Peak dusting (≥0.1\") odds {}% (≥1\" peak {}%), extreme 1–2 member outlier max {:.1}\" (HIGH UNCERTAINTY — outliers only, NOT a forecast){}.",
+            sp.max_dusting_prob_pct,
+            sp.max_1in_prob_pct,
+            sp.max_outlier_in,
+            sp.peak_day_label
+                .as_ref()
+                .map(|d| format!(" around {}", d))
+                .unwrap_or_default()
+        ),
+        Some(_) => "STATEWIDE 103-MEMBER SNOWFALL ENSEMBLE: Negligible snow signal (<5% dusting odds statewide).".into(),
+        None => "STATEWIDE SNOWFALL ENSEMBLE: Warm season (no snow threat).".into(),
+    };
+
     let prompt = format!(
         "You are the Lead Meteorologist for Heeler Weather Network in Arkansas. Write an honest, calm, plain-English Days 8-14 Extended Pattern Outlook for {loc_name}, {loc_state}.\n\
         RULES:\n\
@@ -1241,6 +1546,7 @@ async fn synthesize_long_range_ai(
         6-HOUR TREND: {trend_label}\n\
         NOAA CPC TELECONNECTIONS (DAYS 8-14 GEFS MEAN):\n{tele_lines}\n\
         REGIONAL ANCHORS (Days 8-14 avg): Ozarks (Fayetteville) avg {oz_hi}/{oz_lo}°F max precip {oz_p}% frozen {oz_f}%; Central (Little Rock) avg {ct_hi}/{ct_lo}°F max precip {ct_p}% frozen {ct_f}%; South/Delta (El Dorado) avg {so_hi}/{so_lo}°F max precip {so_p}% frozen {so_f}%.\n\
+        {snow_ctx}\n\
         {holiday_ctx}\n\
         DAILY 203-MEMBER 4-CENTER DUAL-AI ENSEMBLE:\n{days_txt}\n\
         ARKANSAS METEOROLOGY CONTEXT:\n{rag_context}",
@@ -1258,6 +1564,7 @@ async fn synthesize_long_range_ai(
         oz_hi = ozarks.avg_high_f, oz_lo = ozarks.avg_low_f, oz_p = ozarks.max_precip_pct, oz_f = ozarks.max_frozen_pct,
         ct_hi = central.avg_high_f, ct_lo = central.avg_low_f, ct_p = central.max_precip_pct, ct_f = central.max_frozen_pct,
         so_hi = south.avg_high_f, so_lo = south.avg_low_f, so_p = south.max_precip_pct, so_f = south.max_frozen_pct,
+        snow_ctx = snow_ctx,
         holiday_ctx = holiday_ctx,
         days_txt = day_lines.join("\n"),
         rag_context = rag_context
@@ -1362,9 +1669,10 @@ pub async fn build_long_range_outlook(
     }
     let key_day = days[key_idx].clone();
 
-    let ((maps, grid_source), teleconnections) = tokio::join!(
+    let ((maps, grid_source), teleconnections, snow_potential) = tokio::join!(
         fetch_regional_synoptic_maps(client, cache, key_day.day_offset, &days),
         fetch_cpc_teleconnections(client, cache),
+        fetch_statewide_snow_potential(client, cache, &days),
     );
 
     let window_label = format!(
@@ -1498,6 +1806,7 @@ pub async fn build_long_range_outlook(
             &south,
             special_meta.as_ref(),
             &teleconnections,
+            snow_potential.as_ref(),
             &trend_vs_prev_run.label,
         )
         .await
@@ -1712,6 +2021,7 @@ pub async fn build_long_range_outlook(
         ensemble_member_count,
         days,
         maps,
+        snow_potential,
         cpc_temp_overlay_url: CPC_TEMP_OVERLAY_URL.into(),
         cpc_precip_overlay_url: CPC_PRECIP_OVERLAY_URL.into(),
         model_sources: format!("{} + {} + Official NOAA CPC AO/NAO/PNA & 8-14 Day", ens_source, grid_source),
@@ -1777,5 +2087,18 @@ mod tests {
         assert!((idx.current_value - 0.30).abs() < 0.01);
         assert!((idx.day_8_14_mean - 1.00).abs() < 0.01);
         assert!(idx.arkansas_impact.contains("Arkansas"));
+    }
+
+    #[test]
+    fn snow_anchors_cover_all_arkansas_regions() {
+        assert_eq!(AR_SNOW_ANCHORS.len(), 26);
+        assert!(AR_SNOW_ANCHORS.iter().any(|(n, _, _, _)| *n == "Fayetteville"));
+        assert!(AR_SNOW_ANCHORS.iter().any(|(n, _, _, _)| *n == "Little Rock"));
+        assert!(AR_SNOW_ANCHORS.iter().any(|(n, _, _, _)| *n == "Jonesboro"));
+        assert!(AR_SNOW_ANCHORS.iter().any(|(n, _, _, _)| *n == "El Dorado"));
+        for &(_, lat, lon, _) in AR_SNOW_ANCHORS {
+            assert!((33.0..=36.6).contains(&lat));
+            assert!((-94.6..=-89.7).contains(&lon));
+        }
     }
 }

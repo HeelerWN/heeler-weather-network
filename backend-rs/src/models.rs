@@ -583,6 +583,33 @@ pub struct LongRangeTrendShift {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LongRangeSnowPoint {
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub region: String,
+    pub prob_dusting_pct: u8,
+    pub prob_1in_pct: u8,
+    pub prob_3in_pct: u8,
+    pub p50_in: f64,
+    pub p90_in: f64,
+    pub max_outlier_in: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LongRangeSnowOutlook {
+    pub window_label: String,
+    pub member_count: u16,
+    pub peak_day_label: Option<String>,
+    pub max_dusting_prob_pct: u8,
+    pub max_1in_prob_pct: u8,
+    pub max_outlier_in: f64,
+    pub headline: String,
+    pub bullets: Vec<String>,
+    pub points: Vec<LongRangeSnowPoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LongRangeResponse {
     pub location: LocationSpec,
     pub generated_at: String,
@@ -611,6 +638,8 @@ pub struct LongRangeResponse {
     pub ensemble_member_count: u16,
     pub days: Vec<LongRangeDayOutlook>,
     pub maps: Vec<LongRangeMapSnapshot>,
+    #[serde(default)]
+    pub snow_potential: Option<LongRangeSnowOutlook>,
     pub cpc_temp_overlay_url: String,
     pub cpc_precip_overlay_url: String,
     pub model_sources: String,

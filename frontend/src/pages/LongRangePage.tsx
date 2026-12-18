@@ -18,6 +18,7 @@ import {
   TrendingUp,
   X,
   Activity,
+  AlertTriangle,
 } from 'lucide-react';
 import L from 'leaflet';
 import type {
@@ -25,6 +26,8 @@ import type {
   LongRangeGridPoint,
   LongRangeMapSnapshot,
   LongRangeResponse,
+  LongRangeSnowOutlook,
+  LongRangeSnowPoint,
   ThemeMode,
   ViewMode,
 } from '../types';
@@ -711,6 +714,589 @@ function triggerFileDownload(href: string, filename: string) {
       // ignore
     }
   }, 200);
+}
+
+type SnowProbThreshold = 'dusting' | '1in' | '3in';
+type SnowSpreadMetric = 'max' | 'p90';
+
+// 21 well-spaced Arkansas cities displayed as on-map labels (all 26 points drive the smooth IDW surface + hover/tap readout)
+const SNOW_MAP_LABELED_CITIES = new Set([
+  'Fayetteville',
+  'Harrison',
+  'Mountain Home',
+  'Pocahontas',
+  'Jonesboro',
+  'Blytheville',
+  'Fort Smith',
+  'Russellville',
+  'Batesville',
+  'Searcy',
+  'Wynne',
+  'West Memphis',
+  'Mena',
+  'Little Rock',
+  'Hot Springs',
+  'Stuttgart',
+  'Pine Bluff',
+  'Texarkana',
+  'Camden',
+  'El Dorado',
+  'Monticello',
+]);
+
+const SNOW_MAP_BOUNDS = {
+  minLat: 32.72,
+  maxLat: 36.75,
+  minLon: -94.82,
+  maxLon: -89.42,
+};
+
+function snowProbBandColor(pct: number): [number, number, number] {
+  if (pct < 5) return [63, 68, 76];      // charcoal gray (<5%)
+  if (pct < 15) return [224, 236, 252];  // pale frost blue (5-14%)
+  if (pct < 25) return [186, 217, 254];  // ice blue (15-24%)
+  if (pct < 40) return [134, 188, 252];  // sky blue (25-39%)
+  if (pct < 55) return [78, 146, 246];   // medium blue (40-54%)
+  if (pct < 70) return [37, 99, 235];    // cobalt blue (55-69%)
+  return [29, 78, 216];                  // deep royal blue (70%+)
+}
+
+function snowSpreadBandColor(inches: number): [number, number, number] {
+  if (inches < 0.5) return [63, 68, 76];    // charcoal gray (<0.5")
+  if (inches < 1.5) return [154, 158, 50];  // olive-gold (0.5-1.4")
+  if (inches < 2.5) return [250, 204, 21];  // bright yellow (1.5-2.4")
+  if (inches < 4.0) return [251, 146, 60];  // orange (2.5-3.9")
+  if (inches < 6.0) return [220, 38, 38];   // red (4.0-5.9")
+  return [107, 16, 55];                     // deep burgundy (6.0"+)
+}
+
+function drawArkansasSnowCanvas(
+  canvas: HTMLCanvasElement,
+  points: LongRangeSnowPoint[],
+  mode: 'prob' | 'spread',
+  probThreshold: SnowProbThreshold,
+  spreadMetric: SnowSpreadMetric,
+  domainGeo: DomainGeoJson | null,
+  selectedCity: string | null,
+  userLoc: { name: string; lat: number; lon: number } | null
+) {
+  const W = 880;
+  const H = 704;
+  if (canvas.width !== W || canvas.height !== H) {
+    canvas.width = W;
+    canvas.height = H;
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx || points.length === 0) return;
+
+  const { minLat, maxLat, minLon, maxLon } = SNOW_MAP_BOUNDS;
+  const latToMercY = (lat: number) => {
+    const rad = (lat * Math.PI) / 180;
+    return Math.log(Math.tan(Math.PI / 4 + rad / 2));
+  };
+  const mercYToLat = (y: number) => ((2 * Math.atan(Math.exp(y)) - Math.PI / 2) * 180) / Math.PI;
+  const mercNorth = latToMercY(maxLat);
+  const mercSouth = latToMercY(minLat);
+  const mercSpan = mercNorth - mercSouth || 1e-6;
+  const lonToX = (lon: number) => ((lon - minLon) / (maxLon - minLon)) * W;
+  const latToY = (lat: number) => ((mercNorth - latToMercY(lat)) / mercSpan) * H;
+
+  const getVal = (p: LongRangeSnowPoint): number => {
+    if (mode === 'prob') {
+      if (probThreshold === '1in') return p.prob_1in_pct;
+      if (probThreshold === '3in') return p.prob_3in_pct;
+      return p.prob_dusting_pct;
+    }
+    return spreadMetric === 'p90' ? p.p90_in : p.max_outlier_in;
+  };
+
+  // Precompute values and cosine-scaled longitude factor for isotropic distance in Arkansas (~34.8°N)
+  const cosLat = Math.cos((34.8 * Math.PI) / 180);
+  const pLat = points.map((p) => p.lat);
+  const pLon = points.map((p) => p.lon);
+  const pVal = points.map(getVal);
+  const nPts = points.length;
+
+  // 1. Compute smooth IDW scalar field on a 110×88 grid, then bilinearly upscale to 440×352 for crisp NWS contour bands
+  const gw = 110;
+  const gh = 88;
+  const coarse = new Float32Array(gw * gh);
+  for (let gy = 0; gy < gh; gy++) {
+    const lat = mercYToLat(mercNorth - ((gy + 0.5) / gh) * mercSpan);
+    for (let gx = 0; gx < gw; gx++) {
+      const lon = minLon + ((gx + 0.5) / gw) * (maxLon - minLon);
+      let wSum = 0;
+      let vSum = 0;
+      for (let i = 0; i < nPts; i++) {
+        const dLat = lat - pLat[i];
+        const dLon = (lon - pLon[i]) * cosLat;
+        const d2 = dLat * dLat + dLon * dLon;
+        // Soft regularization kernel (0.045 deg^2 ≈ 14 mi) prevents sharp bullseyes around individual cities
+        const w = 1 / Math.pow(d2 + 0.045, 1.45);
+        wSum += w;
+        vSum += w * pVal[i];
+      }
+      coarse[gy * gw + gx] = wSum > 0 ? vSum / wSum : 0;
+    }
+  }
+
+  const rw = 440;
+  const rh = 352;
+  const off = document.createElement('canvas');
+  off.width = rw;
+  off.height = rh;
+  const octx = off.getContext('2d');
+  if (octx) {
+    const img = octx.createImageData(rw, rh);
+    const data = img.data;
+    for (let y = 0; y < rh; y++) {
+      const fy = (y / rh) * (gh - 1);
+      const y0 = Math.min(gh - 2, Math.floor(fy));
+      const dy = fy - y0;
+      const row0 = y0 * gw;
+      const row1 = (y0 + 1) * gw;
+      for (let x = 0; x < rw; x++) {
+        const fx = (x / rw) * (gw - 1);
+        const x0 = Math.min(gw - 2, Math.floor(fx));
+        const dx = fx - x0;
+        const v00 = coarse[row0 + x0];
+        const v10 = coarse[row0 + x0 + 1];
+        const v01 = coarse[row1 + x0];
+        const v11 = coarse[row1 + x0 + 1];
+        const v = (v00 * (1 - dx) + v10 * dx) * (1 - dy) + (v01 * (1 - dx) + v11 * dx) * dy;
+        const [r, g, b] = mode === 'prob' ? snowProbBandColor(v) : snowSpreadBandColor(v);
+        const idx = (y * rw + x) * 4;
+        data[idx] = r;
+        data[idx + 1] = g;
+        data[idx + 2] = b;
+        data[idx + 3] = 255;
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(off, 0, 0, W, H);
+  }
+
+  // 2. Draw Arkansas county lines, surrounding state borders (black), and bold Arkansas state outline
+  const drawFeats = (feats: any[], stroke: string, lineW: number) => {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = lineW;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    for (const f of feats) {
+      const geom = f.geometry;
+      if (!geom) continue;
+      const polys =
+        geom.type === 'Polygon'
+          ? [geom.coordinates]
+          : geom.type === 'MultiPolygon'
+            ? geom.coordinates
+            : [];
+      for (const poly of polys) {
+        const ring = poly[0];
+        if (!ring?.length) continue;
+        ctx.beginPath();
+        for (let i = 0; i < ring.length; i++) {
+          const [lo, la] = ring[i] as [number, number];
+          const px = lonToX(lo);
+          const py = latToY(la);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.stroke();
+      }
+    }
+  };
+
+  const usFeats = domainGeo?.us_states?.features || [];
+  const otherStates = usFeats.filter((f: any) => f.properties?.name !== 'Arkansas');
+  const arState = usFeats.filter((f: any) => f.properties?.name === 'Arkansas');
+  const arCounties = domainGeo?.ar_counties?.features || [];
+
+  // Subtle county boundaries readable over both pale blue/yellow and dark charcoal
+  drawFeats(arCounties, 'rgba(255, 255, 255, 0.22)', 1.5);
+  drawFeats(arCounties, 'rgba(15, 23, 42, 0.52)', 1.0);
+  drawFeats(otherStates, '#000000', 2.4);
+  drawFeats(arState, '#000000', 4.4);
+  drawFeats(arState, '#ffffff', 2.1);
+
+  // 3. Highlight user's selected Arkansas location pin if inside map bounds
+  if (
+    userLoc &&
+    userLoc.lat >= minLat + 0.1 &&
+    userLoc.lat <= maxLat - 0.1 &&
+    userLoc.lon >= minLon + 0.1 &&
+    userLoc.lon <= maxLon - 0.1
+  ) {
+    const ux = lonToX(userLoc.lon);
+    const uy = latToY(userLoc.lat);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(ux, uy, 8, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(245, 158, 11, 0.32)';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(ux, uy, 4.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#f59e0b';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 4. Draw crisp, non-overlapping city value + name labels
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round';
+
+  for (const pt of points) {
+    const isSelected = selectedCity === pt.name;
+    if (!SNOW_MAP_LABELED_CITIES.has(pt.name) && !isSelected) continue;
+    const cx = lonToX(pt.lon);
+    const cy = latToY(pt.lat);
+    const rawVal = getVal(pt);
+    const valStr =
+      mode === 'prob'
+        ? `${Math.round(rawVal)}%`
+        : rawVal < 0.05
+          ? '0"'
+          : rawVal >= 10
+            ? `${Math.round(rawVal)}"`
+            : `${rawVal.toFixed(1)}"`;
+
+    // Value label (bold, high-contrast halo)
+    ctx.font = isSelected ? '900 22px system-ui, sans-serif' : '800 18px system-ui, sans-serif';
+    ctx.lineWidth = 4.5;
+    ctx.strokeStyle = 'rgba(9, 13, 22, 0.92)';
+    ctx.strokeText(valStr, cx, cy - 7);
+    ctx.fillStyle = isSelected ? '#fde047' : '#ffffff';
+    ctx.fillText(valStr, cx, cy - 7);
+
+    // City name right underneath
+    ctx.font = isSelected ? '800 13.5px system-ui, sans-serif' : '700 12.5px system-ui, sans-serif';
+    ctx.lineWidth = 3.8;
+    ctx.strokeStyle = 'rgba(9, 13, 22, 0.92)';
+    ctx.strokeText(pt.name, cx, cy + 10);
+    ctx.fillStyle = isSelected ? '#fef08a' : '#f1f5f9';
+    ctx.fillText(pt.name, cx, cy + 10);
+  }
+  ctx.restore();
+}
+
+function ArkansasSnowPotentialSection({
+  snow,
+  domainGeo,
+  userLoc,
+  compact,
+}: {
+  snow: LongRangeSnowOutlook;
+  domainGeo: DomainGeoJson | null;
+  userLoc: { name: string; lat: number; lon: number };
+  compact: boolean;
+}) {
+  const [probThreshold, setProbThreshold] = useState<SnowProbThreshold>('dusting');
+  const [spreadMetric, setSpreadMetric] = useState<SnowSpreadMetric>('max');
+  const [selectedCity, setSelectedCity] = useState<string | null>(null);
+
+  const probCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const spreadCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    if (probCanvasRef.current) {
+      drawArkansasSnowCanvas(
+        probCanvasRef.current,
+        snow.points,
+        'prob',
+        probThreshold,
+        spreadMetric,
+        domainGeo,
+        selectedCity,
+        userLoc
+      );
+    }
+    if (spreadCanvasRef.current) {
+      drawArkansasSnowCanvas(
+        spreadCanvasRef.current,
+        snow.points,
+        'spread',
+        probThreshold,
+        spreadMetric,
+        domainGeo,
+        selectedCity,
+        userLoc
+      );
+    }
+  }, [snow, probThreshold, spreadMetric, domainGeo, selectedCity, userLoc]);
+
+  const handleCanvasPointer = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = (e.clientX - rect.left) / rect.width;
+    const ny = (e.clientY - rect.top) / rect.height;
+    const { minLat, maxLat, minLon, maxLon } = SNOW_MAP_BOUNDS;
+    const latToMercY = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
+    const mercYToLat = (y: number) => ((2 * Math.atan(Math.exp(y)) - Math.PI / 2) * 180) / Math.PI;
+    const mercNorth = latToMercY(maxLat);
+    const mercSouth = latToMercY(minLat);
+    const lon = minLon + nx * (maxLon - minLon);
+    const lat = mercYToLat(mercNorth - ny * (mercNorth - mercSouth));
+
+    let best: LongRangeSnowPoint | null = null;
+    let bestD2 = Infinity;
+    for (const pt of snow.points) {
+      const d2 = (pt.lat - lat) ** 2 + (pt.lon - lon) ** 2;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        best = pt;
+      }
+    }
+    if (best && bestD2 < 0.35) {
+      setSelectedCity(best.name);
+    } else {
+      setSelectedCity(null);
+    }
+  };
+
+  const activePoint = useMemo(() => {
+    if (selectedCity) {
+      return snow.points.find((p) => p.name === selectedCity) || null;
+    }
+    // Default readout to the nearest Arkansas anchor to the user's selected location
+    let best: LongRangeSnowPoint | null = null;
+    let bestD2 = Infinity;
+    for (const pt of snow.points) {
+      const d2 = (pt.lat - userLoc.lat) ** 2 + (pt.lon - userLoc.lon) ** 2;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        best = pt;
+      }
+    }
+    return best;
+  }, [snow.points, selectedCity, userLoc.lat, userLoc.lon]);
+
+  const probTitle =
+    probThreshold === 'dusting'
+      ? 'Probability of At Least a Dusting (≥ 0.1")'
+      : probThreshold === '1in'
+        ? 'Probability of At Least 1 Inch (≥ 1")'
+        : 'Probability of At Least 3 Inches (≥ 3")';
+
+  const spreadTitle =
+    spreadMetric === 'max'
+      ? 'Extreme Max Spread (1–2 Model Members Only)'
+      : '90th Percentile High-End Spread (Top 10% Members)';
+
+  return (
+    <div className="rounded-2xl border border-sky-500/30 dark:border-sky-500/25 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4 shadow-sm">
+      {/* Header Bar */}
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold uppercase tracking-wider bg-sky-500/15 text-sky-800 dark:text-sky-300 border border-sky-500/35">
+              <Snowflake className="w-3.5 h-3.5" />
+              Days 8–14 Arkansas Snow Potential
+            </span>
+            {snow.peak_day_label && snow.max_dusting_prob_pct >= 5 && (
+              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/35">
+                Peak Signal: {snow.peak_day_label}
+              </span>
+            )}
+          </div>
+          <h2 className="font-editorial text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
+            {snow.headline}
+          </h2>
+        </div>
+
+        <span className="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+          {snow.member_count}-Member Physics Ensemble · Euro IFS + GEFS + CMC
+        </span>
+      </div>
+
+      {/* Side-by-Side Dual Arkansas Maps (Stacks cleanly on Phone & Tablet — Zero Side Scroll!) */}
+      <div className={`grid gap-4 ${compact ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-2'}`}>
+        {/* LEFT PANEL: Probability of Snow */}
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 overflow-hidden flex flex-col">
+          <div className="bg-gradient-to-r from-[#102a54] to-[#1d447d] text-white px-3.5 py-2.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs sm:text-sm font-bold tracking-tight">{probTitle}</span>
+              <span className="text-[10px] font-mono text-sky-200">{snow.window_label}</span>
+            </div>
+            {/* Threshold Pills */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap gap-1">
+                {(
+                  [
+                    ['dusting', '≥ 0.1" Dusting'],
+                    ['1in', '≥ 1"'],
+                    ['3in', '≥ 3"'],
+                  ] as [SnowProbThreshold, string][]
+                ).map(([id, lbl]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setProbThreshold(id)}
+                    className={`px-2 py-0.5 rounded text-[11px] font-bold transition cursor-pointer ${
+                      probThreshold === id
+                        ? 'bg-sky-300 text-slate-950 shadow-sm'
+                        : 'bg-slate-900/45 text-slate-200 hover:bg-slate-900/70'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+              {/* Compact Color Scale */}
+              <div className="flex items-center gap-1 text-[10px] font-mono text-sky-100">
+                <span className="inline-block w-3 h-2.5 rounded-sm bg-[#3f444c] border border-white/25" title="<5%" />
+                <span>&lt;5%</span>
+                <span className="inline-block w-3 h-2.5 rounded-sm bg-[#e0ecfc]" title="5–14%" />
+                <span className="inline-block w-3 h-2.5 rounded-sm bg-[#86bcfc]" title="25–39%" />
+                <span className="inline-block w-3 h-2.5 rounded-sm bg-[#2563eb]" title="55–69%" />
+                <span className="inline-block w-3 h-2.5 rounded-sm bg-[#1d4ed8]" title="70%+" />
+                <span>70%+</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="relative w-full aspect-[5/4] bg-[#3f444c]">
+            <canvas
+              ref={probCanvasRef}
+              onClick={handleCanvasPointer}
+              onMouseMove={handleCanvasPointer}
+              onMouseLeave={() => setSelectedCity(null)}
+              className="w-full h-full block cursor-crosshair"
+              aria-label={probTitle}
+            />
+          </div>
+        </div>
+
+        {/* RIGHT PANEL: Extreme Max / High-End Outlier Spread */}
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 overflow-hidden flex flex-col">
+          <div className="bg-gradient-to-r from-[#231942] to-[#3b1d54] text-white px-3.5 py-2.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs sm:text-sm font-bold tracking-tight">{spreadTitle}</span>
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-500/25 border border-rose-400/50 text-[10px] font-extrabold text-rose-200 uppercase">
+                <AlertTriangle className="w-3 h-3" />
+                High Uncertainty
+              </span>
+            </div>
+            {/* Spread Mode Pills + Color Scale */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap gap-1">
+                {(
+                  [
+                    ['max', 'Extreme Max (1–2 Members)'],
+                    ['p90', '90th Percentile'],
+                  ] as [SnowSpreadMetric, string][]
+                ).map(([id, lbl]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setSpreadMetric(id)}
+                    className={`px-2 py-0.5 rounded text-[11px] font-bold transition cursor-pointer ${
+                      spreadMetric === id
+                        ? 'bg-amber-400 text-slate-950 shadow-sm'
+                        : 'bg-slate-900/45 text-slate-200 hover:bg-slate-900/70'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-1 text-[10px] font-mono text-amber-100">
+                <span className="inline-block w-3 h-2.5 rounded-sm bg-[#3f444c] border border-white/25" title='<0.5"' />
+                <span>0&quot;</span>
+                <span className="inline-block w-3 h-2.5 rounded-sm bg-[#9a9e32]" title='0.5-1.4"' />
+                <span className="inline-block w-3 h-2.5 rounded-sm bg-[#facc15]" title='1.5-2.4"' />
+                <span className="inline-block w-3 h-2.5 rounded-sm bg-[#fb923c]" title='2.5-3.9"' />
+                <span className="inline-block w-3 h-2.5 rounded-sm bg-[#dc2626]" title='4-5.9"' />
+                <span className="inline-block w-3 h-2.5 rounded-sm bg-[#6b1037]" title='6"+' />
+                <span>6&quot;+</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="relative w-full aspect-[5/4] bg-[#3f444c]">
+            <canvas
+              ref={spreadCanvasRef}
+              onClick={handleCanvasPointer}
+              onMouseMove={handleCanvasPointer}
+              onMouseLeave={() => setSelectedCity(null)}
+              className="w-full h-full block cursor-crosshair"
+              aria-label={spreadTitle}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Live City Readout Strip (Hover or Tap Anywhere Across All 26 Arkansas Anchors) */}
+      {activePoint && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-slate-100/90 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700/80 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-bold text-slate-900 dark:text-white">
+              {selectedCity ? 'Inspecting:' : `Nearest Anchor to ${userLoc.name}:`} {activePoint.name} ({activePoint.region})
+            </span>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              (Hover or tap map to inspect all 26 cities)
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 font-mono text-[11px]">
+            <span className="text-sky-700 dark:text-sky-300 font-bold">
+              Dusting: {activePoint.prob_dusting_pct}%
+            </span>
+            <span className="text-indigo-700 dark:text-indigo-300 font-bold">
+              ≥1&quot;: {activePoint.prob_1in_pct}%
+            </span>
+            <span className="text-slate-700 dark:text-slate-300">
+              ≥3&quot;: {activePoint.prob_3in_pct}%
+            </span>
+            <span className="text-amber-700 dark:text-amber-300 font-bold">
+              90th Pct: {activePoint.p90_in.toFixed(1)}&quot;
+            </span>
+            <span className="text-rose-700 dark:text-rose-300 font-bold">
+              Outlier Max: {activePoint.max_outlier_in.toFixed(1)}&quot;
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Meteorologist Caution Box (NWS-Style Plain-English Context & High-Uncertainty Warning) */}
+      <div className="rounded-xl border-2 border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/75 p-3.5 sm:p-4 space-y-2">
+        <ul className="space-y-2">
+          {snow.bullets.map((bullet, idx) => {
+            const isUncertainty = bullet.startsWith('High Uncertainty:');
+            return (
+              <li
+                key={idx}
+                className="flex items-start gap-2.5 text-xs sm:text-sm text-slate-800 dark:text-slate-200 leading-relaxed"
+              >
+                <span
+                  className={`mt-1.5 w-2 h-2 rounded-full shrink-0 ${
+                    isUncertainty ? 'bg-rose-500' : 'bg-sky-500'
+                  }`}
+                />
+                <span>
+                  {isUncertainty ? (
+                    <>
+                      <strong className="text-rose-700 dark:text-rose-400 underline decoration-rose-500/60 underline-offset-2">
+                        High Uncertainty:
+                      </strong>
+                      {bullet.slice('High Uncertainty:'.length)}
+                    </>
+                  ) : (
+                    bullet
+                  )}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+    </div>
+  );
 }
 
 export function LongRangePage({
@@ -1443,6 +2029,16 @@ export function LongRangePage({
           </div>
         </div>
       </div>
+
+      {/* Days 8–14 Arkansas Snow Potential (103-Member Physics Ensemble Dual-Map Graphic) */}
+      {data.snow_potential && data.snow_potential.points.length > 0 && (
+        <ArkansasSnowPotentialSection
+          snow={data.snow_potential}
+          domainGeo={domainGeo}
+          userLoc={data.location}
+          compact={compact}
+        />
+      )}
 
       {/* Global Pattern Drivers: Live NOAA CPC Days 8–14 AO / NAO / PNA Teleconnections */}
       {data.teleconnections && data.teleconnections.length > 0 && (
