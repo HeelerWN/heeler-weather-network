@@ -647,20 +647,46 @@ const AR_SNOW_ANCHORS: &[(&str, f64, f64, &str)] = &[
     ("Monticello", 33.63, -91.79, "Southeast"),
 ];
 
+/// Returns true when any day in the Days 8-14 window falls within Arkansas snow season (Oct 1 - Mar 31).
+fn is_snow_season_window(days: &[LongRangeDayOutlook]) -> bool {
+    days.iter()
+        .filter_map(|d| NaiveDate::parse_from_str(&d.date, "%Y-%m-%d").ok())
+        .any(|dt| matches!(dt.month(), 10 | 11 | 12 | 1 | 2 | 3))
+}
+
+/// Shows the Snow Potential card unconditionally Oct 1 - Mar 31, and outside that window
+/// only when a strong snow signal is detected (>=30% dusting or >=15% >=1" across 103 members).
+fn should_show_snow_potential(in_season: bool, max_dusting_pct: u8, max_1in_pct: u8) -> bool {
+    in_season || max_dusting_pct >= 30 || max_1in_pct >= 15
+}
+
 /// Fetches 103-member physics snowfall ensemble (ECMWF IFS 51 + NOAA GEFS 31 + Canadian CMC GEPS 21)
 /// across 26 Arkansas cities for Days 8-14 in ONE batched zero-quota call (cached 6h statewide).
-/// Skips May-September cleanly when Arkansas snowfall probability is zero.
+/// Displays Oct 1 - Mar 31, or outside that window only when a strong snow signal is detected.
 async fn fetch_statewide_snow_potential(
     client: &Client,
     cache: &CacheStore,
     days: &[LongRangeDayOutlook],
+    ozarks: &RegionalDailySummary,
 ) -> Option<LongRangeSnowOutlook> {
     let first_date = days
         .first()
         .and_then(|d| NaiveDate::parse_from_str(&d.date, "%Y-%m-%d").ok())?;
-    // Warm season gate: May-September (months 5..=9) has zero snow potential in Arkansas
-    if (5..=9).contains(&first_date.month()) {
-        return None;
+    let in_season = is_snow_season_window(days);
+
+    // Outside Oct 1 - Mar 31: skip deep summer (Jun-Aug) completely, and in shoulder months (Apr/May/Sep)
+    // only query the 26-city snowfall ensemble if cold air or wintry members are already flagged.
+    if !in_season {
+        if matches!(first_date.month(), 6 | 7 | 8) {
+            return None;
+        }
+        let has_offseason_wintry_hint = ozarks.max_frozen_pct >= 15
+            || days
+                .iter()
+                .any(|d| d.frozen_member_pct >= 15 || d.low_p10_f <= 36);
+        if !has_offseason_wintry_hint {
+            return None;
+        }
     }
 
     let window_label = format!(
@@ -670,11 +696,18 @@ async fn fetch_statewide_snow_potential(
     );
     let cache_key = format!("lr_snow_103m:v1:{}", first_date.format("%Y-%m-%d"));
     if let Some(cached) = cache.get_fresh::<LongRangeSnowOutlook>(&cache_key) {
-        return Some(cached);
+        return should_show_snow_potential(
+            in_season,
+            cached.max_dusting_prob_pct,
+            cached.max_1in_prob_pct,
+        )
+        .then_some(cached);
     }
 
     if rate_limit::is_cooling_down("open_meteo") {
-        return cache.get_stale::<LongRangeSnowOutlook>(&cache_key);
+        return cache
+            .get_stale::<LongRangeSnowOutlook>(&cache_key)
+            .filter(|c| should_show_snow_potential(in_season, c.max_dusting_prob_pct, c.max_1in_prob_pct));
     }
 
     let lats: String = AR_SNOW_ANCHORS
@@ -693,23 +726,29 @@ async fn fetch_statewide_snow_potential(
         lats, lons
     );
 
+    let stale_filtered = || {
+        cache
+            .get_stale::<LongRangeSnowOutlook>(&cache_key)
+            .filter(|c| should_show_snow_potential(in_season, c.max_dusting_prob_pct, c.max_1in_prob_pct))
+    };
+
     let raw_json: Value = match client.get(&url).timeout(Duration::from_secs(10)).send().await {
         Ok(resp) => match rate_limit::check_response("open_meteo", resp, 600, 3600) {
             Ok(ok_resp) => match ok_resp.error_for_status() {
                 Ok(r) => match r.json::<Value>().await {
                     Ok(v) => v,
-                    Err(_) => return cache.get_stale::<LongRangeSnowOutlook>(&cache_key),
+                    Err(_) => return stale_filtered(),
                 },
-                Err(_) => return cache.get_stale::<LongRangeSnowOutlook>(&cache_key),
+                Err(_) => return stale_filtered(),
             },
-            Err(_) => return cache.get_stale::<LongRangeSnowOutlook>(&cache_key),
+            Err(_) => return stale_filtered(),
         },
-        Err(_) => return cache.get_stale::<LongRangeSnowOutlook>(&cache_key),
+        Err(_) => return stale_filtered(),
     };
 
     let arr = raw_json.as_array()?;
     if arr.len() < AR_SNOW_ANCHORS.len() {
-        return cache.get_stale::<LongRangeSnowOutlook>(&cache_key);
+        return stale_filtered();
     }
 
     // Determine exact Days 8-14 index slice matching `days` dates
@@ -903,7 +942,8 @@ async fn fetch_statewide_snow_potential(
         points,
     };
     cache.set(&cache_key, &out, 21_600);
-    Some(out)
+    should_show_snow_potential(in_season, out.max_dusting_prob_pct, out.max_1in_prob_pct)
+        .then_some(out)
 }
 
 /// Parses a NOAA CPC GEFS 14-day teleconnection CSV (`lead,member,time,<index>,valid_time`)
@@ -1672,7 +1712,7 @@ pub async fn build_long_range_outlook(
     let ((maps, grid_source), teleconnections, snow_potential) = tokio::join!(
         fetch_regional_synoptic_maps(client, cache, key_day.day_offset, &days),
         fetch_cpc_teleconnections(client, cache),
-        fetch_statewide_snow_potential(client, cache, &days),
+        fetch_statewide_snow_potential(client, cache, &days, &ozarks),
     );
 
     let window_label = format!(
@@ -2100,5 +2140,11 @@ mod tests {
             assert!((33.0..=36.6).contains(&lat));
             assert!((-94.6..=-89.7).contains(&lon));
         }
+
+        // Oct 1 - Mar 31 always shows; outside that window requires strong snow signal (>=30% dusting or >=15% >=1")
+        assert!(should_show_snow_potential(true, 0, 0));
+        assert!(!should_show_snow_potential(false, 25, 10));
+        assert!(should_show_snow_potential(false, 30, 8));
+        assert!(should_show_snow_potential(false, 22, 15));
     }
 }

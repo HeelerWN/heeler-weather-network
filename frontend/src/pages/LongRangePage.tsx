@@ -1798,10 +1798,10 @@ export function LongRangePage({
         </div>
       )}
 
-      {/* Main 2-Column Hero Split: Left Takeaways + Right Regional Pattern Map */}
+      {/* Main 2-Column Hero Split: Left Takeaways & Regional Split + Right Regional Pattern Map + Days 8–14 Temp Spread */}
       <div className={`grid gap-4 ${compact ? 'grid-cols-1' : 'grid-cols-1 xl:grid-cols-12'}`}>
         {/* Left Panel: Plain-English Takeaways, Gauges, & Arkansas Regional Split */}
-        <div className={`${compact ? '' : 'xl:col-span-5'} space-y-4`}>
+        <div className={`order-1 ${compact ? '' : 'xl:col-span-5'} space-y-4`}>
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
@@ -1907,7 +1907,7 @@ export function LongRangePage({
         </div>
 
         {/* Right Panel: Interactive Regional Upper-Air Pattern Map */}
-        <div className={`${compact ? '' : 'xl:col-span-7'} rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 flex flex-col gap-3`}>
+        <div className={`${compact ? 'order-3' : 'order-3 xl:order-2 xl:col-span-7'} rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 flex flex-col gap-3`}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
@@ -2028,6 +2028,144 @@ export function LongRangePage({
             )}
           </div>
         </div>
+
+        {/* Days 8–14 Ensemble Temperature Spread & Odds — directly under Arkansas Regional Split on Phone, Tablet & Desktop */}
+        <div className={`${compact ? 'order-2' : 'order-2 xl:order-3 xl:col-span-12'} rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-3`}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Days 8–14 Ensemble Temperature Spread &amp; Odds ({data.location.name}, {data.location.state})
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                Each bar shows the 10th–90th percentile range across all {data.ensemble_member_count || 203} Euro + NOAA GEFS/AI-GEFS + Canadian CMC + UKMO members. Wider bars = higher uncertainty; tick mark = 30-year Arkansas normal high.
+              </p>
+            </div>
+            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+              {data.model_sources}
+            </span>
+          </div>
+
+          <div className={`grid gap-2.5 ${compact ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-2 md:grid-cols-4 lg:grid-cols-7'}`}>
+            {data.days.map((d) => {
+              const hiLeft = pctOnScale(d.high_p10_f);
+              const hiWidth = Math.max(8, pctOnScale(d.high_p90_f) - hiLeft);
+              const loLeft = pctOnScale(d.low_p10_f);
+              const loWidth = Math.max(8, pctOnScale(d.low_p90_f) - loLeft);
+              const normTick = pctOnScale(d.normal_high_f);
+
+              const agreeClass =
+                d.agreement === 'High'
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : d.agreement === 'Moderate'
+                    ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                    : 'bg-rose-500/15 text-rose-700 dark:text-rose-300';
+
+              return (
+                <div
+                  key={d.date}
+                  className={`rounded-xl border p-3 flex flex-col justify-between gap-2 ${
+                    d.is_key_system_day
+                      ? 'border-amber-500/60 bg-amber-500/5 dark:bg-amber-500/10'
+                      : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-xs font-extrabold text-slate-900 dark:text-slate-100">
+                        {d.day_label}
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-500">D{d.day_offset}</span>
+                    </div>
+                    {d.is_key_system_day && (
+                      <span className="inline-block mt-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950">
+                        Key System Day
+                      </span>
+                    )}
+                  </div>
+
+                  {/* High & Low Spread Range Bars */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-slate-500">High</span>
+                      <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
+                        {d.high_p10_f}–{d.high_p90_f}°
+                      </span>
+                    </div>
+                    <div className="relative h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className="absolute top-0 bottom-0 rounded-full bg-gradient-to-r from-amber-400 to-orange-500 opacity-85"
+                        style={{ left: `${hiLeft}%`, width: `${hiWidth}%` }}
+                      />
+                      <div
+                        className="absolute top-0 bottom-0 w-0.5 bg-slate-900 dark:bg-white"
+                        style={{ left: `${normTick}%` }}
+                        title={`Normal high: ${d.normal_high_f}°F`}
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-slate-500">Low</span>
+                      <span className="font-mono text-slate-700 dark:text-slate-300">
+                        {d.low_p10_f}–{d.low_p90_f}°
+                      </span>
+                    </div>
+                    <div className="relative h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className="absolute top-0 bottom-0 rounded-full bg-gradient-to-r from-sky-400 to-indigo-500 opacity-80"
+                        style={{ left: `${loLeft}%`, width: `${loWidth}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Anomaly, Precip, Frozen & Agreement Footer */}
+                  <div className="pt-1.5 border-t border-slate-200/80 dark:border-slate-800 space-y-1 text-[11px]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-500">vs Normal</span>
+                      <span
+                        className={`font-mono font-bold ${
+                          d.temp_anomaly_f <= -3
+                            ? 'text-sky-600 dark:text-sky-400'
+                            : d.temp_anomaly_f >= 3
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {d.temp_anomaly_f > 0 ? `+${d.temp_anomaly_f}°F` : `${d.temp_anomaly_f}°F`}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-500">Precip</span>
+                      <span className="font-mono font-bold text-sky-700 dark:text-sky-300">
+                        {d.precip_prob_pct}%
+                      </span>
+                    </div>
+                    {d.frozen_member_pct > 0 && (
+                      <div className="flex items-center justify-between">
+                        <span className="text-cyan-600 dark:text-cyan-400">Wintry</span>
+                        <span className="font-mono font-bold text-cyan-600 dark:text-cyan-300">
+                          {d.frozen_member_pct}%
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between pt-0.5">
+                      <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${agreeClass}`}>
+                        {d.agreement} Agr.
+                      </span>
+                      {d.euro_mean_high_f != null && d.gefs_mean_high_f != null && (
+                        <span
+                          className="text-[10px] font-mono text-slate-500"
+                          title="4-Center Mean Highs: Euro IFS/AIFS (E), NOAA GEFS/AI-GEFS (G), Canadian CMC GEPS (C) + UKMO balanced"
+                        >
+                          E:{d.euro_mean_high_f}° G:{d.gefs_mean_high_f}°{d.cmc_mean_high_f != null ? ` C:${d.cmc_mean_high_f}°` : ''}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
       </div>
 
       {/* Days 8–14 Arkansas Snow Potential (103-Member Physics Ensemble Dual-Map Graphic) */}
@@ -2090,144 +2228,6 @@ export function LongRangePage({
           </div>
         </div>
       )}
-
-      {/* Bottom Strip: Days 8–14 Ensemble Spread Range Bars (Zero False Precision!) */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Days 8–14 Ensemble Temperature Spread &amp; Odds ({data.location.name}, {data.location.state})
-            </h2>
-            <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-              Each bar shows the 10th–90th percentile range across all {data.ensemble_member_count || 203} Euro + NOAA GEFS/AI-GEFS + Canadian CMC + UKMO members. Wider bars = higher uncertainty; tick mark = 30-year Arkansas normal high.
-            </p>
-          </div>
-          <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-            {data.model_sources}
-          </span>
-        </div>
-
-        <div className={`grid gap-2.5 ${compact ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-2 md:grid-cols-4 lg:grid-cols-7'}`}>
-          {data.days.map((d) => {
-            const hiLeft = pctOnScale(d.high_p10_f);
-            const hiWidth = Math.max(8, pctOnScale(d.high_p90_f) - hiLeft);
-            const loLeft = pctOnScale(d.low_p10_f);
-            const loWidth = Math.max(8, pctOnScale(d.low_p90_f) - loLeft);
-            const normTick = pctOnScale(d.normal_high_f);
-
-            const agreeClass =
-              d.agreement === 'High'
-                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                : d.agreement === 'Moderate'
-                  ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
-                  : 'bg-rose-500/15 text-rose-700 dark:text-rose-300';
-
-            return (
-              <div
-                key={d.date}
-                className={`rounded-xl border p-3 flex flex-col justify-between gap-2 ${
-                  d.is_key_system_day
-                    ? 'border-amber-500/60 bg-amber-500/5 dark:bg-amber-500/10'
-                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50'
-                }`}
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-xs font-extrabold text-slate-900 dark:text-slate-100">
-                      {d.day_label}
-                    </span>
-                    <span className="text-[10px] font-mono text-slate-500">D{d.day_offset}</span>
-                  </div>
-                  {d.is_key_system_day && (
-                    <span className="inline-block mt-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950">
-                      Key System Day
-                    </span>
-                  )}
-                </div>
-
-                {/* High & Low Spread Range Bars */}
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-slate-500">High</span>
-                    <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
-                      {d.high_p10_f}–{d.high_p90_f}°
-                    </span>
-                  </div>
-                  <div className="relative h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                    <div
-                      className="absolute top-0 bottom-0 rounded-full bg-gradient-to-r from-amber-400 to-orange-500 opacity-85"
-                      style={{ left: `${hiLeft}%`, width: `${hiWidth}%` }}
-                    />
-                    <div
-                      className="absolute top-0 bottom-0 w-0.5 bg-slate-900 dark:bg-white"
-                      style={{ left: `${normTick}%` }}
-                      title={`Normal high: ${d.normal_high_f}°F`}
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-slate-500">Low</span>
-                    <span className="font-mono text-slate-700 dark:text-slate-300">
-                      {d.low_p10_f}–{d.low_p90_f}°
-                    </span>
-                  </div>
-                  <div className="relative h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                    <div
-                      className="absolute top-0 bottom-0 rounded-full bg-gradient-to-r from-sky-400 to-indigo-500 opacity-80"
-                      style={{ left: `${loLeft}%`, width: `${loWidth}%` }}
-                    />
-                  </div>
-                </div>
-
-                {/* Anomaly, Precip, Frozen & Agreement Footer */}
-                <div className="pt-1.5 border-t border-slate-200/80 dark:border-slate-800 space-y-1 text-[11px]">
-                  <div className="flex items-center justify-between">
-                    <span className="text-slate-500">vs Normal</span>
-                    <span
-                      className={`font-mono font-bold ${
-                        d.temp_anomaly_f <= -3
-                          ? 'text-sky-600 dark:text-sky-400'
-                          : d.temp_anomaly_f >= 3
-                            ? 'text-amber-600 dark:text-amber-400'
-                            : 'text-slate-600 dark:text-slate-300'
-                      }`}
-                    >
-                      {d.temp_anomaly_f > 0 ? `+${d.temp_anomaly_f}°F` : `${d.temp_anomaly_f}°F`}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-slate-500">Precip</span>
-                    <span className="font-mono font-bold text-sky-700 dark:text-sky-300">
-                      {d.precip_prob_pct}%
-                    </span>
-                  </div>
-                  {d.frozen_member_pct > 0 && (
-                    <div className="flex items-center justify-between">
-                      <span className="text-cyan-600 dark:text-cyan-400">Wintry</span>
-                      <span className="font-mono font-bold text-cyan-600 dark:text-cyan-300">
-                        {d.frozen_member_pct}%
-                      </span>
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between pt-0.5">
-                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${agreeClass}`}>
-                      {d.agreement} Agr.
-                    </span>
-                    {d.euro_mean_high_f != null && d.gefs_mean_high_f != null && (
-                      <span
-                        className="text-[10px] font-mono text-slate-500"
-                        title="4-Center Mean Highs: Euro IFS/AIFS (E), NOAA GEFS/AI-GEFS (G), Canadian CMC GEPS (C) + UKMO balanced"
-                      >
-                        E:{d.euro_mean_high_f}° G:{d.gefs_mean_high_f}°{d.cmc_mean_high_f != null ? ` C:${d.cmc_mean_high_f}°` : ''}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
 
       {/* Share Graphic Preview & Download Modal (works on Desktop, iOS Safari/PWA, Android & Tauri Desktop) */}
       {sharePreview && (
