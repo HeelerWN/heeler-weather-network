@@ -2288,7 +2288,7 @@ async fn severe_extended_handler(
     Query(q): Query<SevereQuery>,
 ) -> impl IntoResponse {
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
-    let cache_key = format!("severe_extended:v1:{}:{}", q.simulate_ai_down, dp);
+    let cache_key = format!("severe_extended:v2:{}:{}", q.simulate_ai_down, dp);
     if let Some(cached) = state.cache.get_fresh::<models::SevereExtendedResponse>(&cache_key) {
         return (StatusCode::OK, Json(json!(cached)));
     }
@@ -2362,59 +2362,287 @@ fn format_ct_hour_window(peak_hr: usize) -> String {
     format!("{} – {} CT", fmt_h(start), fmt_h(end))
 }
 
+fn score_to_extended_prob_pct(score: f64) -> u8 {
+    if score >= 83.0 {
+        35
+    } else if score >= 65.0 {
+        25
+    } else if score >= 45.0 {
+        15
+    } else if score >= 25.0 {
+        10
+    } else if score >= 10.0 {
+        5
+    } else {
+        0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ModelDayPointEval {
+    score: f64,
+    prob_pct: u8,
+    max_cape: f64,
+    max_shear: f64,
+    max_dew: f64,
+    max_gust: f64,
+    sum_precip: f64,
+    best_hr: Option<usize>,
+}
+
+/// Evaluates one global model's 24-hour severe ingredients at a single point, carrying forward
+/// 3-hourly CAPE (as used by Canadian GEM) up to ±2 hours so valid CAPE is never treated as zero.
+fn evaluate_model_day_point(
+    hourly: &serde_json::Map<String, Value>,
+    hr_start: usize,
+    hr_end: usize,
+) -> ModelDayPointEval {
+    let get_opt = |k: &str, i: usize| -> Option<f64> {
+        hourly
+            .get(k)
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.get(i))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+    };
+    let get_f = |k: &str, i: usize| -> f64 { get_opt(k, i).unwrap_or(0.0) };
+    let get_cape = |i: usize| -> f64 {
+        if let Some(v) = get_opt("cape", i) {
+            return v.max(0.0);
+        }
+        // Carry nearest 3-hourly value within ±2h (handles Canadian GEM 3-hourly CAPE cleanly)
+        for off in [1usize, 2usize] {
+            if let Some(v) = get_opt("cape", i.saturating_sub(off)) {
+                return v.max(0.0);
+            }
+            if let Some(v) = get_opt("cape", i + off) {
+                return v.max(0.0);
+            }
+        }
+        0.0
+    };
+
+    let mut out = ModelDayPointEval {
+        max_dew: -99.0,
+        ..Default::default()
+    };
+
+    for h_idx in hr_start..hr_end {
+        let cape = get_cape(h_idx);
+        let dew = get_f("dew_point_2m", h_idx);
+        let gust = get_f("wind_gusts_10m", h_idx).max(0.0);
+        let s10 = get_f("wind_speed_10m", h_idx);
+        let d10 = get_f("wind_direction_10m", h_idx);
+        let s500 = get_f("wind_speed_500hPa", h_idx);
+        let d500 = get_f("wind_direction_500hPa", h_idx);
+        let pcp = get_f("precipitation", h_idx).max(0.0);
+        let shear = compute_bulk_shear_kt(s10, d10, s500, d500);
+
+        if cape > out.max_cape { out.max_cape = cape; }
+        if shear > out.max_shear { out.max_shear = shear; }
+        if dew > out.max_dew { out.max_dew = dew; }
+        if gust > out.max_gust { out.max_gust = gust; }
+        out.sum_precip += pcp;
+
+        let sc = evaluate_extended_hour_ingredients(cape, shear, dew, pcp);
+        if sc > out.score {
+            out.score = sc;
+            out.best_hr = Some(h_idx - hr_start);
+        }
+    }
+    out.prob_pct = score_to_extended_prob_pct(out.score);
+    out
+}
+
+/// Blends up to 3 global models (ECMWF IFS 45% + NOAA GFS 35% + Canadian GEM 20%) with
+/// anti-false-alarm outlier dampening when only 1 of 3 models fires while the other 2 are quiet.
+fn blend_three_center_scores(
+    euro: Option<ModelDayPointEval>,
+    gfs: Option<ModelDayPointEval>,
+    gem: Option<ModelDayPointEval>,
+) -> (f64, f64, f64, f64, f64, f64, Option<usize>) {
+    let entries: Vec<(f64, ModelDayPointEval)> = [
+        euro.map(|m| (0.45, m)),
+        gfs.map(|m| (0.35, m)),
+        gem.map(|m| (0.20, m)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    if entries.is_empty() {
+        return (0.0, 0.0, 0.0, -99.0, 0.0, 0.0, None);
+    }
+
+    let w_sum: f64 = entries.iter().map(|(w, _)| *w).sum();
+    let mut score = entries.iter().map(|(w, m)| w * m.score).sum::<f64>() / w_sum;
+    let cape = entries.iter().map(|(w, m)| w * m.max_cape).sum::<f64>() / w_sum;
+    let shear = entries.iter().map(|(w, m)| w * m.max_shear).sum::<f64>() / w_sum;
+    let gust = entries.iter().map(|(w, m)| w * m.max_gust).sum::<f64>() / w_sum;
+    let precip = entries.iter().map(|(w, m)| w * m.sum_precip).sum::<f64>() / w_sum;
+    let dew_entries: Vec<(f64, f64)> = entries
+        .iter()
+        .filter(|(_, m)| m.max_dew > -90.0)
+        .map(|(w, m)| (*w, m.max_dew))
+        .collect();
+    let dew = if dew_entries.is_empty() {
+        -99.0
+    } else {
+        let dw: f64 = dew_entries.iter().map(|(w, _)| *w).sum();
+        dew_entries.iter().map(|(w, d)| w * d).sum::<f64>() / dw
+    };
+
+    // Single-model outlier dampening: if 3 models are available and only 1 shows >=10% while the other 2 are 0%,
+    // dampen the blended score by 0.70x to curb classic single-run GFS/GEM phantom Day 6-8 severe troughs.
+    if entries.len() >= 3 {
+        let active_n = entries.iter().filter(|(_, m)| m.prob_pct >= 10).count();
+        let zero_n = entries.iter().filter(|(_, m)| m.prob_pct == 0).count();
+        if active_n == 1 && zero_n == 2 {
+            score *= 0.70;
+        }
+    }
+
+    // Peak window taken from the highest-scoring (preferring Euro on ties) available model
+    let best_hr = entries
+        .iter()
+        .max_by(|a, b| a.1.score.partial_cmp(&b.1.score).unwrap_or(std::cmp::Ordering::Equal))
+        .and_then(|(_, m)| m.best_hr);
+
+    (score, cape, shear, dew, gust, precip, best_hr)
+}
+
+/// Classifies 3-center global model agreement across Arkansas for a given Day 4-8 window.
+fn classify_extended_model_agreement(
+    euro_max: Option<u8>,
+    gfs_max: Option<u8>,
+    gem_max: Option<u8>,
+) -> (String, String) {
+    let present: Vec<(&str, u8)> = [
+        euro_max.map(|v| ("Euro IFS", v)),
+        gfs_max.map(|v| ("NOAA GFS", v)),
+        gem_max.map(|v| ("Canadian GEM", v)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    if present.is_empty() {
+        return ("Low".into(), "Global model profiles unavailable — relying on SPC outlook only.".into());
+    }
+    if present.len() == 1 {
+        return (
+            "Low".into(),
+            format!("Single-model guidance only ({} {}%) — treat with extra caution.", present[0].0, present[0].1),
+        );
+    }
+
+    let max_p = present.iter().map(|(_, v)| *v).max().unwrap_or(0);
+    let min_p = present.iter().map(|(_, v)| *v).min().unwrap_or(0);
+    let spread = max_p.saturating_sub(min_p);
+    let active: Vec<&(&str, u8)> = present.iter().filter(|(_, v)| *v >= 10).collect();
+
+    if max_p <= 5 {
+        let names = present.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ");
+        (
+            "High".into(),
+            format!("All {} centers ({}) agree on quiet severe conditions.", present.len(), names),
+        )
+    } else if active.len() >= 2 && spread <= 10 {
+        let names = active.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(" & ");
+        (
+            "High".into(),
+            format!("{} agree on a watchable severe setup across Arkansas.", names),
+        )
+    } else if active.len() >= 2 {
+        let parts = present.iter().map(|(n, v)| format!("{} {}%", n, v)).collect::<Vec<_>>().join(" · ");
+        (
+            "Moderate".into(),
+            format!("Multi-model signal present ({}), though strength and timing spread remain.", parts),
+        )
+    } else {
+        let leader = active[0];
+        let others = present
+            .iter()
+            .filter(|(n, _)| *n != leader.0)
+            .map(|(n, v)| format!("{} {}%", n, v))
+            .collect::<Vec<_>>()
+            .join(" & ");
+        (
+            "Low".into(),
+            format!(
+                "{} outlier ({}%) while {} remain quieter — watch for convergence before relying on it.",
+                leader.0, leader.1, others
+            ),
+        )
+    }
+}
+
+async fn fetch_open_meteo_9d_severe(
+    state: &Arc<AppState>,
+    endpoint: &str,
+    cache_key: &str,
+    lats: &str,
+    lons: &str,
+) -> Option<Value> {
+    if let Some(cached) = state.cache.get_fresh::<Value>(cache_key) {
+        return Some(cached);
+    }
+    if services::rate_limit::is_cooling_down("open_meteo") {
+        return state.cache.get_stale::<Value>(cache_key);
+    }
+    let url = format!(
+        "https://api.open-meteo.com/v1/{}?latitude={}&longitude={}&hourly=cape,dew_point_2m,wind_gusts_10m,wind_speed_10m,wind_direction_10m,wind_speed_500hPa,wind_direction_500hPa,precipitation&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=9",
+        endpoint, lats, lons
+    );
+    match state.http.get(&url).timeout(Duration::from_secs(10)).send().await {
+        Ok(resp) => match services::rate_limit::check_response("open_meteo", resp, 600, 3600) {
+            Ok(ok_r) => match ok_r.error_for_status() {
+                Ok(v) => match v.json::<Value>().await {
+                    Ok(j) => {
+                        state.cache.set(cache_key, &j, 10_800);
+                        Some(j)
+                    }
+                    Err(_) => state.cache.get_stale::<Value>(cache_key),
+                },
+                Err(_) => state.cache.get_stale::<Value>(cache_key),
+            },
+            Err(_) => state.cache.get_stale::<Value>(cache_key),
+        },
+        Err(_) => state.cache.get_stale::<Value>(cache_key),
+    }
+}
+
 async fn build_severe_extended_response(
     state: &Arc<AppState>,
     simulate_ai_down: bool,
 ) -> anyhow::Result<models::SevereExtendedResponse> {
     let locs = domain_locations();
-    let gfs_cache_key = "severe_ext_gfs:v1";
+    let lats: String = locs
+        .iter()
+        .map(|l| format!("{:.2}", l.lat))
+        .collect::<Vec<_>>()
+        .join(",");
+    let lons: String = locs
+        .iter()
+        .map(|l| format!("{:.2}", l.lon))
+        .collect::<Vec<_>>()
+        .join(",");
 
-    let fetch_gfs_9d = async {
-        if let Some(cached) = state.cache.get_fresh::<Value>(gfs_cache_key) {
-            return Some(cached);
-        }
-        if services::rate_limit::is_cooling_down("open_meteo") {
-            return state.cache.get_stale::<Value>(gfs_cache_key);
-        }
-        let lats: String = locs
-            .iter()
-            .map(|l| format!("{:.2}", l.lat))
-            .collect::<Vec<_>>()
-            .join(",");
-        let lons: String = locs
-            .iter()
-            .map(|l| format!("{:.2}", l.lon))
-            .collect::<Vec<_>>()
-            .join(",");
-        let url = format!(
-            "https://api.open-meteo.com/v1/gfs?latitude={}&longitude={}&hourly=cape,dew_point_2m,wind_gusts_10m,wind_speed_10m,wind_direction_10m,wind_speed_500hPa,wind_direction_500hPa,precipitation&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=9",
-            lats, lons
-        );
-        match state.http.get(&url).timeout(Duration::from_secs(10)).send().await {
-            Ok(resp) => match services::rate_limit::check_response("open_meteo", resp, 600, 3600) {
-                Ok(ok_r) => match ok_r.error_for_status() {
-                    Ok(v) => match v.json::<Value>().await {
-                        Ok(j) => {
-                            state.cache.set(gfs_cache_key, &j, 10_800);
-                            Some(j)
-                        }
-                        Err(_) => state.cache.get_stale::<Value>(gfs_cache_key),
-                    },
-                    Err(_) => state.cache.get_stale::<Value>(gfs_cache_key),
-                },
-                Err(_) => state.cache.get_stale::<Value>(gfs_cache_key),
-            },
-            Err(_) => state.cache.get_stale::<Value>(gfs_cache_key),
-        }
-    };
-
-    let (spc_days, gfs_opt) = tokio::join!(
+    let (spc_days, euro_opt, gfs_opt, gem_opt) = tokio::join!(
         services::spc::fetch_spc_day4_8_outlooks(&state.http, &state.cfg.nws_user_agent),
-        fetch_gfs_9d,
+        fetch_open_meteo_9d_severe(state, "ecmwf", "severe_ext_ecmwf:v1", &lats, &lons),
+        fetch_open_meteo_9d_severe(state, "gfs", "severe_ext_gfs:v1", &lats, &lons),
+        fetch_open_meteo_9d_severe(state, "gem", "severe_ext_gem:v1", &lats, &lons),
     );
 
-    let gfs_arr = gfs_opt.as_ref().and_then(|v| v.as_array());
-    let has_gfs = gfs_arr.map(|a| a.len() >= locs.len()).unwrap_or(false);
+    let euro_arr = euro_opt.as_ref().and_then(|v| v.as_array()).filter(|a| a.len() >= locs.len());
+    let gfs_arr = gfs_opt.as_ref().and_then(|v| v.as_array()).filter(|a| a.len() >= locs.len());
+    let gem_arr = gem_opt.as_ref().and_then(|v| v.as_array()).filter(|a| a.len() >= locs.len());
+
+    let mut models_available = Vec::new();
+    if euro_arr.is_some() { models_available.push("ECMWF IFS".to_string()); }
+    if gfs_arr.is_some() { models_available.push("NOAA GFS".to_string()); }
+    if gem_arr.is_some() { models_available.push("Canadian GEM".to_string()); }
 
     // Base local Central date (approximate CST/CDT offset for clean date labels)
     let now_ct = chrono::Utc::now() - chrono::Duration::hours(6);
@@ -2441,6 +2669,9 @@ async fn build_severe_extended_response(
         let mut points: Vec<models::SevereExtendedPoint> = Vec::with_capacity(locs.len());
         let mut ar_spc_max: u8 = 0;
         let mut ar_heeler_max: u8 = 0;
+        let mut ar_euro_max: u8 = 0;
+        let mut ar_gfs_max: u8 = 0;
+        let mut ar_gem_max: u8 = 0;
         let mut ar_peak_cape: i32 = 0;
         let mut ar_peak_shear: i32 = 0;
         let mut ar_peak_dew: i32 = 0;
@@ -2450,66 +2681,18 @@ async fn build_severe_extended_response(
         for (loc_idx, loc) in locs.iter().enumerate() {
             let spc_prob = services::spc::evaluate_extended_point(&spc_geojson, loc.lat, loc.lon);
 
-            let mut max_cape = 0.0_f64;
-            let mut max_shear = 0.0_f64;
-            let mut max_dew = -99.0_f64;
-            let mut max_gust = 0.0_f64;
-            let mut sum_precip = 0.0_f64;
-            let mut best_score = 0.0_f64;
-            let mut best_hr: Option<usize> = None;
-
-            if let Some(hourly) = gfs_arr
-                .and_then(|a| a.get(loc_idx))
-                .and_then(|entry| entry.get("hourly"))
-                .and_then(|h| h.as_object())
-            {
-                let get_f = |k: &str, i: usize| -> f64 {
-                    hourly
-                        .get(k)
-                        .and_then(|v| v.as_array())
-                        .and_then(|a| a.get(i))
-                        .and_then(|v| v.as_f64())
-                        .filter(|v| v.is_finite())
-                        .unwrap_or(0.0)
-                };
-                for h_idx in hr_start..hr_end {
-                    let cape = get_f("cape", h_idx).max(0.0);
-                    let dew = get_f("dew_point_2m", h_idx);
-                    let gust = get_f("wind_gusts_10m", h_idx).max(0.0);
-                    let s10 = get_f("wind_speed_10m", h_idx);
-                    let d10 = get_f("wind_direction_10m", h_idx);
-                    let s500 = get_f("wind_speed_500hPa", h_idx);
-                    let d500 = get_f("wind_direction_500hPa", h_idx);
-                    let pcp = get_f("precipitation", h_idx).max(0.0);
-                    let shear = compute_bulk_shear_kt(s10, d10, s500, d500);
-
-                    if cape > max_cape { max_cape = cape; }
-                    if shear > max_shear { max_shear = shear; }
-                    if dew > max_dew { max_dew = dew; }
-                    if gust > max_gust { max_gust = gust; }
-                    sum_precip += pcp;
-
-                    let score = evaluate_extended_hour_ingredients(cape, shear, dew, pcp);
-                    if score > best_score {
-                        best_score = score;
-                        best_hr = Some(h_idx - hr_start);
-                    }
-                }
-            }
-
-            let heeler_ing_prob: u8 = if best_score >= 83.0 {
-                35
-            } else if best_score >= 65.0 {
-                25
-            } else if best_score >= 45.0 {
-                15
-            } else if best_score >= 25.0 {
-                10
-            } else if best_score >= 10.0 {
-                5
-            } else {
-                0
+            let eval_at = |arr: Option<&Vec<Value>>| -> Option<ModelDayPointEval> {
+                let h = arr?.get(loc_idx)?.get("hourly")?.as_object()?;
+                Some(evaluate_model_day_point(h, hr_start, hr_end))
             };
+            let ev_euro = eval_at(euro_arr);
+            let ev_gfs = eval_at(gfs_arr);
+            let ev_gem = eval_at(gem_arr);
+
+            let (best_score, max_cape, max_shear, max_dew, max_gust, sum_precip, best_hr) =
+                blend_three_center_scores(ev_euro, ev_gfs, ev_gem);
+
+            let heeler_ing_prob = score_to_extended_prob_pct(best_score);
 
             let mut combined = spc_prob.max(heeler_ing_prob);
             if spc_prob >= 15 && heeler_ing_prob >= 15 {
@@ -2544,6 +2727,9 @@ async fn build_severe_extended_response(
             if loc.in_arkansas {
                 ar_spc_max = ar_spc_max.max(spc_prob);
                 ar_heeler_max = ar_heeler_max.max(combined);
+                if let Some(m) = ev_euro { ar_euro_max = ar_euro_max.max(m.prob_pct); }
+                if let Some(m) = ev_gfs { ar_gfs_max = ar_gfs_max.max(m.prob_pct); }
+                if let Some(m) = ev_gem { ar_gem_max = ar_gem_max.max(m.prob_pct); }
                 ar_peak_cape = ar_peak_cape.max(cape_i);
                 ar_peak_shear = ar_peak_shear.max(shear_i);
                 ar_peak_dew = ar_peak_dew.max(dew_i);
@@ -2573,6 +2759,12 @@ async fn build_severe_extended_response(
             });
         }
 
+        let (model_agreement, model_agreement_note) = classify_extended_model_agreement(
+            euro_arr.map(|_| ar_euro_max),
+            gfs_arr.map(|_| ar_gfs_max),
+            gem_arr.map(|_| ar_gem_max),
+        );
+
         // Arkansas-specific SPC status (avoid alarming AR users if a Day 4-8 polygon only covers another region)
         let spc_status = if ar_spc_max >= 30 {
             "30% Severe".to_string()
@@ -2598,23 +2790,23 @@ async fn build_severe_extended_response(
 
         let summary = if ar_spc_max >= 15 {
             format!(
-                "Official NOAA SPC highlights a {}% severe probability area intersecting Arkansas on Day {} ({}), with GFS ingredients peaking near {} J/kg CAPE, {} kt deep-layer shear, and {}°F dewpoints. Forecast uncertainty remains {} at this lead time — storm timing, track, and hazard type can shift considerably before Day 1–3.",
-                ar_spc_max, day_offset, day_label, ar_peak_cape, ar_peak_shear, ar_peak_dew, uncertainty_level.to_lowercase()
+                "Official NOAA SPC highlights a {}% severe probability area intersecting Arkansas on Day {} ({}), backed by our 3-center global consensus ({}; consensus CAPE {} J/kg, 0–6 km shear {} kt, dewpoints {}°F). Forecast uncertainty remains {} at this lead time — storm timing, track, and hazard type can shift considerably before Day 1–3.",
+                ar_spc_max, day_offset, day_label, model_agreement_note, ar_peak_cape, ar_peak_shear, ar_peak_dew, uncertainty_level.to_lowercase()
             )
         } else if ar_heeler_max >= 15 {
             format!(
-                "SPC currently lists '{}' for Arkansas on Day {} ({}), but independent GFS ingredients hint at a watchable severe setup (up to {}% combined potential, CAPE {} J/kg, 0–6 km shear {} kt, dewpoints {}°F). Uncertainty is {} — monitor closely as it approaches Days 1–3.",
-                spc_status, day_offset, day_label, ar_heeler_max, ar_peak_cape, ar_peak_shear, ar_peak_dew, uncertainty_level.to_lowercase()
+                "SPC currently lists '{}' for Arkansas on Day {} ({}), while our 3-center consensus (Euro IFS {}% · GFS {}% · GEM {}%) flags a watchable severe setup up to {}% combined potential (CAPE {} J/kg, 0–6 km shear {} kt, dewpoints {}°F). Model agreement is {} and forecast uncertainty is {} — monitor closely as it nears Days 1–3.",
+                spc_status, day_offset, day_label, ar_euro_max, ar_gfs_max, ar_gem_max, ar_heeler_max, ar_peak_cape, ar_peak_shear, ar_peak_dew, model_agreement.to_lowercase(), uncertainty_level.to_lowercase()
             )
         } else if ar_heeler_max >= 5 {
             format!(
-                "Low/conditional severe ingredients signal ({}% max) on Day {} ({}) with peak CAPE {} J/kg, {} kt shear, and {}°F dewpoints. Uncertainty is {} and organized severe storms are not currently favored.",
-                ar_heeler_max, day_offset, day_label, ar_peak_cape, ar_peak_shear, ar_peak_dew, uncertainty_level.to_lowercase()
+                "Low/conditional severe ingredients signal ({}% max) on Day {} ({}) across Euro IFS ({}%), GFS ({}%), and GEM ({}%) with consensus CAPE {} J/kg, {} kt shear, and {}°F dewpoints. {} Forecast uncertainty is {}.",
+                ar_heeler_max, day_offset, day_label, ar_euro_max, ar_gfs_max, ar_gem_max, ar_peak_cape, ar_peak_shear, ar_peak_dew, model_agreement_note, uncertainty_level.to_lowercase()
             )
         } else {
             format!(
-                "Quiet severe signal across Arkansas on Day {} ({}) — SPC '{}' with limited overlapping instability and moisture (peak CAPE {} J/kg, dewpoints {}°F, shear {} kt). Extended guidance remains subject to change.",
-                day_offset, day_label, spc_status, ar_peak_cape, ar_peak_dew, ar_peak_shear
+                "Quiet severe signal across Arkansas on Day {} ({}) — SPC '{}' with limited overlapping instability and moisture (consensus CAPE {} J/kg, dewpoints {}°F, shear {} kt). {}",
+                day_offset, day_label, spc_status, ar_peak_cape, ar_peak_dew, ar_peak_shear, model_agreement_note
             )
         };
 
@@ -2632,6 +2824,12 @@ async fn build_severe_extended_response(
             peak_dewpoint_f: ar_peak_dew,
             peak_gust_mph: ar_peak_gust,
             nocturnal_risk: ar_nocturnal,
+            model_agreement,
+            model_agreement_note,
+            euro_max_prob_pct: ar_euro_max,
+            gfs_max_prob_pct: ar_gfs_max,
+            gem_max_prob_pct: ar_gem_max,
+            models_available: models_available.clone(),
             summary,
             spc_geojson,
             points,
@@ -2644,19 +2842,23 @@ async fn build_severe_extended_response(
         days.last().map(|d| d.day_label.as_str()).unwrap_or("Day 8")
     );
 
-    let uncertainty_notice = "Greater Forecast Uncertainty Past Days 1–3: Outlooks at Days 4–8 track broad severe-weather ingredients (instability, deep-layer wind shear, and Gulf moisture return) rather than pinpoint storm tracks or individual tornado/wind/hail percentages. Exact timing, storm mode, and severe coverage frequently shift significantly between runs — use Days 4–8 for early awareness and check back once any potential system enters the Day 1–3 window.".to_string();
+    let uncertainty_notice = "Greater Forecast Uncertainty Past Days 1–3: Outlooks at Days 4–8 blend 3 global weather centers (ECMWF IFS, NOAA GFS, and Canadian GEM) with official NOAA SPC Day 4–8 outlooks to track broad severe-weather ingredients rather than pinpoint storm tracks or individual tornado/wind/hail percentages. Exact timing, storm mode, and severe coverage frequently shift significantly between runs — use Days 4–8 for early awareness and check back once any potential system enters the Day 1–3 window.".to_string();
 
     let active_days: Vec<String> = days
         .iter()
         .filter(|d| d.spc_max_prob_pct >= 15 || d.heeler_max_prob_pct >= 5)
         .map(|d| {
             format!(
-                "Day {} ({}): SPC {}, Heeler combined potential {}% ({}), peak CAPE {} J/kg, 0-6 km shear {} kt, dewpoint {}°F, gusts {} mph{}",
+                "Day {} ({}): SPC {}, 3-center combined {}% ({}, agreement={}, Euro {}% / GFS {}% / GEM {}%), consensus CAPE {} J/kg, 0-6 km shear {} kt, dewpoint {}°F, gusts {} mph{}",
                 d.day_offset,
                 d.day_label,
                 d.spc_status,
                 d.heeler_max_prob_pct,
                 d.ingredients_tier,
+                d.model_agreement,
+                d.euro_max_prob_pct,
+                d.gfs_max_prob_pct,
+                d.gem_max_prob_pct,
                 d.peak_cape_jkg,
                 d.peak_shear_kt,
                 d.peak_dewpoint_f,
@@ -2671,17 +2873,35 @@ async fn build_severe_extended_response(
         .map(|d| format!("Day {} ({})", d.day_offset, d.day_label))
         .collect();
 
+    // Retrieve Arkansas Severe / HSLC / Nocturnal meteorology RAG context for heeler-met:14b-v3
+    let has_hslc_hint = days
+        .iter()
+        .any(|d| d.heeler_max_prob_pct >= 5 && d.peak_cape_jkg < 500 && d.peak_shear_kt >= 40);
+    let rag_query = if has_hslc_hint {
+        "Arkansas severe thunderstorm HSLC high shear low CAPE cool season wind shear nocturnal tornado"
+    } else {
+        "Arkansas severe thunderstorm supercell CAPE wind shear Gulf moisture nocturnal tornado"
+    };
+    let rag_ctx = state.rag.retrieve_by_keywords(rag_query, 2);
+    let rag_snippet = if rag_ctx.trim().is_empty() {
+        String::new()
+    } else {
+        let short: String = rag_ctx.chars().take(420).collect();
+        format!(" Arkansas meteorology reference: {}", short.replace('\n', " "))
+    };
+
     let facts = if active_days.is_empty() {
         format!(
-            "Arkansas Days 4-8 extended severe window ({}): All 5 days currently show 0% severe potential with no SPC Day 4-8 severe areas and limited instability/moisture overlap. Forecast uncertainty is High to Very High past Days 1-3.",
+            "Arkansas Days 4-8 3-center extended severe window ({}): All 5 days currently show 0% severe potential across Euro IFS, NOAA GFS, and Canadian GEM with no SPC Day 4-8 severe areas. Forecast uncertainty is High to Very High past Days 1-3.",
             window_label
         )
     } else {
         format!(
-            "Arkansas Days 4-8 extended severe window ({}). Active or watchable days: {}. Quiet 0% days: {}. Forecast uncertainty is High (Days 4-5) to Very High (Days 6-8) past Days 1-3; exact storm timing, track, and mode remain fluid.",
+            "Arkansas Days 4-8 3-center extended severe window ({}). Active or watchable days: {}. Quiet 0% days: {}. Forecast uncertainty is High (Days 4-5) to Very High (Days 6-8) past Days 1-3; exact storm timing, track, and mode remain fluid.{}",
             window_label,
             active_days.join("; "),
-            if quiet_days.is_empty() { "None".to_string() } else { quiet_days.join(", ") }
+            if quiet_days.is_empty() { "None".to_string() } else { quiet_days.join(", ") },
+            rag_snippet
         )
     };
 
@@ -2696,11 +2916,11 @@ async fn build_severe_extended_response(
         .cloned();
     let fallback_discussion = match peak_day {
         Some(ref pd) if pd.heeler_max_prob_pct >= 15 || pd.spc_max_prob_pct >= 15 => format!(
-            "Across Days 4–8 ({}), the strongest Arkansas severe ingredients currently focus around Day {} ({}, SPC: {}, Heeler Combined Potential up to {}%, peak CAPE {} J/kg, 0–6 km shear {} kt, dewpoints {}°F). Remember that forecast uncertainty is significantly greater past Days 1–3 — exact timing, moisture return, and storm mode remain subject to major shifts before entering the Day 1–3 window.",
-            window_label, pd.day_offset, pd.day_label, pd.spc_status, pd.heeler_max_prob_pct, pd.peak_cape_jkg, pd.peak_shear_kt, pd.peak_dewpoint_f
+            "Across Days 4–8 ({}), the strongest Arkansas severe signal focuses around Day {} ({}, SPC: {}, 3-Center Combined Potential up to {}% with {} model agreement — Euro {}% / GFS {}% / GEM {}%; consensus CAPE {} J/kg, 0–6 km shear {} kt, dewpoints {}°F). Remember that forecast uncertainty is significantly greater past Days 1–3 — exact timing, moisture return, and storm mode remain subject to major shifts before entering the Day 1–3 window.",
+            window_label, pd.day_offset, pd.day_label, pd.spc_status, pd.heeler_max_prob_pct, pd.model_agreement.to_lowercase(), pd.euro_max_prob_pct, pd.gfs_max_prob_pct, pd.gem_max_prob_pct, pd.peak_cape_jkg, pd.peak_shear_kt, pd.peak_dewpoint_f
         ),
         _ => format!(
-            "Across Days 4–8 ({}), severe thunderstorm potential currently appears low across Arkansas with no active SPC Day 4–8 severe areas and limited overlapping instability and Gulf moisture. Because forecast uncertainty is significantly greater past Days 1–3, continue checking daily updates in case a stronger mid-level trough or moisture surge develops.",
+            "Across Days 4–8 ({}), severe thunderstorm potential currently appears low across Arkansas across all three global centers (ECMWF IFS, NOAA GFS, and Canadian GEM) with no active SPC Day 4–8 severe areas. Because forecast uncertainty is significantly greater past Days 1–3, continue checking daily updates in case a stronger mid-level trough or moisture surge develops.",
             window_label
         ),
     };
@@ -2709,15 +2929,14 @@ async fn build_severe_extended_response(
         match services::ai_analyst::synthesize_short_discussion(
             &state.http,
             &effective_cfg,
-            "Days 4-8 extended severe weather potential in plain English (clearly state greater forecast uncertainty past Days 1-3)",
+            "Days 4-8 extended severe weather potential from our 3-center Euro/GFS/GEM consensus in plain English (clearly state model agreement and greater forecast uncertainty past Days 1-3)",
             &facts,
         )
         .await
         {
             Ok(txt) => {
                 let clean = txt.trim();
-                // Guard against raw facts echoing
-                let looks_echoed = clean.starts_with("Arkansas Days 4-8 extended severe window")
+                let looks_echoed = clean.starts_with("Arkansas Days 4-8")
                     || clean.contains("Active or watchable days:")
                     || clean.len() < 40;
                 if looks_echoed {
@@ -2731,15 +2950,21 @@ async fn build_severe_extended_response(
                 false,
                 "nws_failover".to_string(),
                 Some(format!(
-                    "AI extended severe discussion unavailable ({}); displaying calibrated NOAA SPC Day 4–8 & GFS ingredients.",
+                    "AI extended severe discussion unavailable ({}); displaying calibrated NOAA SPC Day 4–8 & 3-center global ingredients.",
                     e
                 )),
             ),
         };
 
     let mut models_used = vec!["NOAA SPC Day 4–8 Probabilistic Outlooks".to_string()];
-    if has_gfs {
-        models_used.push("NOAA GFS 0.25° 9-Day Severe Ingredients (CAPE, 0–6 km Shear, Dewpoint)".to_string());
+    if euro_arr.is_some() {
+        models_used.push("ECMWF IFS (Euro) 9-Day Severe Ingredients (45% wt)".to_string());
+    }
+    if gfs_arr.is_some() {
+        models_used.push("NOAA GFS 0.25° 9-Day Severe Ingredients (35% wt)".to_string());
+    }
+    if gem_arr.is_some() {
+        models_used.push("Canadian GEM 9-Day Severe Ingredients (20% wt)".to_string());
     }
 
     Ok(models::SevereExtendedResponse {
@@ -4653,5 +4878,20 @@ mod tests {
         // Cool-season Arkansas HSLC (low CAPE + 50 kt shear + 60°F dew + rain) -> watchable signal
         let hslc = evaluate_extended_hour_ingredients(80.0, 50.0, 60.0, 0.15);
         assert!(hslc >= 20.0, "expected HSLC signal, got {}", hslc);
+
+        // 3-Center outlier dampening: single GFS outlier (score=60) while Euro=0 & GEM=0 -> dampened cleanly
+        let quiet = ModelDayPointEval { score: 0.0, prob_pct: 0, max_dew: 50.0, ..Default::default() };
+        let gfs_spike = ModelDayPointEval { score: 60.0, prob_pct: 15, max_cape: 1200.0, max_shear: 45.0, max_dew: 62.0, ..Default::default() };
+        let (dampened, _, _, _, _, _, _) = blend_three_center_scores(Some(quiet), Some(gfs_spike), Some(quiet));
+        assert!(dampened < 16.0, "single-model GFS outlier should be heavily dampened, got {}", dampened);
+
+        // Model agreement classifier checks
+        let (ag_quiet, _) = classify_extended_model_agreement(Some(0), Some(0), Some(0));
+        assert_eq!(ag_quiet, "High");
+        let (ag_out, note_out) = classify_extended_model_agreement(Some(0), Some(15), Some(0));
+        assert_eq!(ag_out, "Low");
+        assert!(note_out.contains("NOAA GFS outlier"));
+        let (ag_both, _) = classify_extended_model_agreement(Some(15), Some(15), Some(10));
+        assert_eq!(ag_both, "High");
     }
 }

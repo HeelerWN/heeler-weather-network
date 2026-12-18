@@ -343,6 +343,12 @@ export interface SevereExtendedDay {
   peak_dewpoint_f: number;
   peak_gust_mph: number;
   nocturnal_risk: boolean;
+  model_agreement?: string;
+  model_agreement_note?: string;
+  euro_max_prob_pct?: number;
+  gfs_max_prob_pct?: number;
+  gem_max_prob_pct?: number;
+  models_available?: string[];
   summary: string;
   spc_geojson: any;
   points: SevereExtendedPoint[];

@@ -340,6 +340,18 @@ pub struct SevereExtendedDay {
     pub peak_dewpoint_f: i32,
     pub peak_gust_mph: i32,
     pub nocturnal_risk: bool,
+    #[serde(default)]
+    pub model_agreement: String,      // "High" | "Moderate" | "Low"
+    #[serde(default)]
+    pub model_agreement_note: String,
+    #[serde(default)]
+    pub euro_max_prob_pct: u8,
+    #[serde(default)]
+    pub gfs_max_prob_pct: u8,
+    #[serde(default)]
+    pub gem_max_prob_pct: u8,
+    #[serde(default)]
+    pub models_available: Vec<String>,
     pub summary: String,
     pub spc_geojson: Value,
     pub points: Vec<SevereExtendedPoint>,

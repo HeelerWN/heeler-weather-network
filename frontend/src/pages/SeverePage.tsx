@@ -338,7 +338,7 @@ export function SeverePage({
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {isExtended
-                ? 'Hybrid Official NOAA SPC Day 4–8 Outlooks + Heeler GFS Severe Ingredients Index (Combined Potential Only)'
+                ? 'Hybrid Official NOAA SPC Day 4–8 Outlooks + 3-Center Global Consensus (ECMWF IFS · NOAA GFS · Canadian GEM)'
                 : 'Independent 0%–90% probabilities (5% increments) · Intensity 0–3 · Official SPC Day 1–3 & Live Mesoscale Discussions'}
             </p>
           </div>
@@ -398,7 +398,7 @@ export function SeverePage({
       {isExtended ? (
         loading && !extendedData ? (
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-8 text-center text-sm text-slate-500">
-            Loading Official NOAA SPC Day 4–8 Outlooks &amp; GFS Severe Ingredients across Arkansas…
+            Loading Official NOAA SPC Day 4–8 Outlooks &amp; 3-Center Severe Ingredients (ECMWF IFS · GFS · GEM)…
           </div>
         ) : extendedData && activeExtDay ? (
           <div className="space-y-5">
@@ -476,6 +476,22 @@ export function SeverePage({
                           {d.heeler_max_prob_pct}%
                         </span>
                       </div>
+                      <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                        <span>E:{d.euro_max_prob_pct ?? 0}% G:{d.gfs_max_prob_pct ?? 0}% C:{d.gem_max_prob_pct ?? 0}%</span>
+                        {d.model_agreement && (
+                          <span
+                            className={`px-1 py-0.5 rounded text-[9px] font-bold uppercase ${
+                              d.model_agreement === 'High'
+                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                : d.model_agreement === 'Moderate'
+                                  ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                  : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                            }`}
+                          >
+                            {d.model_agreement} Agr.
+                          </span>
+                        )}
+                      </div>
                       <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
                         CAPE {d.peak_cape_jkg} · Shear {d.peak_shear_kt}kt
                       </div>
@@ -503,7 +519,7 @@ export function SeverePage({
                 >
                   {extendedData.meta.ai_active
                     ? `Heeler AI (${extendedData.meta.ai_model ?? 'heeler-met'})`
-                    : 'Calibrated SPC + GFS Guidance'}
+                    : 'Calibrated SPC + 3-Center Guidance'}
                 </span>
               </div>
               <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
@@ -517,7 +533,7 @@ export function SeverePage({
                 <Moon className="w-5 h-5 text-purple-500 dark:text-purple-300 shrink-0 mt-0.5" />
                 <div className="text-xs text-purple-950 dark:text-purple-100 leading-relaxed">
                   <strong>Potential Overnight Storm Window (Day {activeExtDay.day_offset} · {activeExtDay.day_label}):</strong>{' '}
-                  Current extended GFS timing favors peak ingredients during evening or overnight hours. Timing at Day {activeExtDay.day_offset} can shift significantly — check back in Days 1–3 for exact arrival windows.
+                  Current 3-center extended timing favors peak ingredients during evening or overnight hours. Timing at Day {activeExtDay.day_offset} can shift significantly — check back in Days 1–3 for exact arrival windows.
                 </div>
               </div>
             )}
@@ -592,7 +608,7 @@ export function SeverePage({
                     {activeExtDay.peak_gust_mph} mph
                   </div>
                   <div className="text-[11px] text-slate-600 dark:text-slate-400">
-                    GFS 0.25° AR peak
+                    3-Center AR consensus
                   </div>
                 </div>
 
@@ -609,6 +625,33 @@ export function SeverePage({
                 </div>
               </div>
 
+              {/* 3-Center Global Model Agreement Strip */}
+              {activeExtDay.model_agreement && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10.5px] font-extrabold uppercase border ${
+                        activeExtDay.model_agreement === 'High'
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35'
+                          : activeExtDay.model_agreement === 'Moderate'
+                            ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
+                            : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35'
+                      }`}
+                    >
+                      Model Agreement: {activeExtDay.model_agreement}
+                    </span>
+                    <span className="text-slate-700 dark:text-slate-300">
+                      {activeExtDay.model_agreement_note}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                    <span>Euro IFS (45%): <strong>{activeExtDay.euro_max_prob_pct ?? 0}%</strong></span>
+                    <span>NOAA GFS (35%): <strong>{activeExtDay.gfs_max_prob_pct ?? 0}%</strong></span>
+                    <span>GEM (20%): <strong>{activeExtDay.gem_max_prob_pct ?? 0}%</strong></span>
+                  </div>
+                </div>
+              )}
+
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                 {activeExtDay.summary}
               </p>
@@ -617,7 +660,7 @@ export function SeverePage({
             {/* Single Clean Combined Severe Potential Map for Selected Day (4–8) */}
             <ArkansasBaseMap
               title={`Day ${activeExtDay.day_offset} (${activeExtDay.day_label}) Combined Severe Potential Map`}
-              subtitle={`Official SPC Day ${activeExtDay.day_offset} (${activeExtDay.spc_status}) + Heeler GFS Severe Ingredients (0%–45% · High Uncertainty)`}
+              subtitle={`Official SPC Day ${activeExtDay.day_offset} (${activeExtDay.spc_status}) + 3-Center Severe Consensus (Euro · GFS · GEM · 0%–45%)`}
               badgeText={`DAY ${activeExtDay.day_offset} EXTENDED · ${activeExtDay.uncertainty_level.toUpperCase()} UNCERTAINTY`}
               badgeVariant="failover"
               dark={dark}
