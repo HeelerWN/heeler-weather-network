@@ -1,6 +1,17 @@
 # Heeler Weather Network — Complete Maintainer & AI Handoff Guide
 
-> **Purpose:** Give this document (also synced live to `/home/HeelerWN/Desktop/HeelerWN-Maintainer-Guide.md`) to any future FOSS coding LLM (such as `qwen3.8:27b`, `qwen3.6:35b`, or `devstral-small-2:24b` via OpenCode / Roo Code / Cline / Aider) at the start of a session so it understands the entire live system, hardware, architecture, multi-tier failover, design rules, security boundaries, and GitHub release process without breaking anything.
+> **Purpose:** Give this document (also synced live to `/home/HeelerWN/Desktop/HeelerWN-Maintainer-Guide.md`) to any future FOSS coding LLM (such as `qwen3.8:27b` or `qwen3.6:35b` via OpenCode / Roo Code / Cline / Aider) at the start of a session so it understands what this project is, the entire live system, hardware, architecture, multi-tier failover, design rules, security boundaries, troubleshooting steps, and GitHub release process without breaking anything.
+
+---
+
+## 0. What Is Heeler Weather Network?
+
+**Heeler Weather Network** (`https://heelerwn.com`) is an independent, **100% free, zero-tracker, open-data Arkansas weather platform** built around the founder's two Australian Cattle Dogs (Heelers) and self-hosted on a 3-GPU Fedora 45 workstation in Arkansas. Rather than reskinning a single commercial weather API, it blends 8 global/regional numerical & AI weather models with 182–203 ensemble members, live 5-minute Arkansas airport/highway/citizen weather stations, twice-daily weather balloon soundings, raw Super-Resolution NEXRAD Level II dual radar, time-synced GOES-19 satellite & GLM lightning, 3 km NOAA REFS storm-scale guidance, and three custom Arkansas-trained ML/PyTorch models — then writes plain-English Arkansas briefings using two custom QLoRA-trained local meteorologist LLMs (`heeler-met:14b-v3` and `heeler-met-surge:7b`).
+
+Users access it through **three channels** sharing one unified backend and Cloudflare edge failover layer:
+1. **Public Web App & PWA** (`https://heelerwn.com`) — responsive Desktop/Tablet/Phone web app with clean SEO URLs (`/`, `/severe`, `/long-range`, `/weather/<city>`), zero ads/cookies/trackers, and free lock-screen county Web Push severe weather alerts.
+2. **Native Desktop App** (Linux `.rpm`/`.deb`/`.AppImage` & Windows `.exe`/`.msi`, Tauri v2) — runs in the system tray with 24/7 native OS tornado/severe warning notifications and direct NWS failover.
+3. **Autonomous AI Facebook Page** (`https://www.facebook.com/1573147412540180`) — automatically posts daily morning Arkansas forecasts, dual-layer Official NWS + Heeler Ensemble severe & long-range outlooks, and high-impact NWS warnings with 1200×630 Arkansas county maps directly from the home workstation via the free Meta Graph API.
 
 ---
 
@@ -8,6 +19,7 @@
 
 - **Project Name:** Heeler Weather Network
 - **Live Public Domains:** `https://heelerwn.com` and `https://www.heelerwn.com` (live via unified Cloudflare Worker + Static Assets `heeler-weather-edge-failover` auto-deployed from `main` → proxying `/api/*` with edge caching to Cloudflare Tunnel `https://origin.heelerwn.com` → `http://127.0.0.1:8000`, with automatic Cloudflare-edge live NWS/Mosaic failover during any home power or internet outage)
+- **Official Facebook Page:** `https://www.facebook.com/1573147412540180` (autonomous AI poster via free Meta Graph API)
 - **Contact / Admin Email:** `admin@heelerwn.com` (Cloudflare Email Routing)
 - **GitHub Repository:** `https://github.com/HeelerWN/heeler-weather-network` (Public, MIT License)
 - **Desktop Releases URL:** `https://github.com/HeelerWN/heeler-weather-network/releases/latest` (latest published release: `v1.0.21`)
@@ -35,15 +47,19 @@
   - **RTX 4070 Ti (12 GB, `0000:0c:00.0`)** — headless Ollama compute
   - **RTX 4060 Ti (8 GB, `0000:03:00.0`)** — headless dedicated **surge Ollama worker (`ollama-aux.service`, port `11435`, custom `heeler-met-surge:7b` `Q5_K_M`, 4× parallel overflow slots at 6144 ctx `q8_0` KV, 100% VRAM at `5,889 MiB` with `~2.30 GB` free)** + **CUDA Phase 3 v2 AI Radar+GOES Nowcast** (`cuda:0`, 768 MiB reserved headroom)
 - **Workspace Path:** `/home/HeelerWN/Desktop/HeelerWN AI systm`
-- **Storage Layout (2 TB WD_BLACK NVMe `/dev/nvme0n1`, Legacy BIOS GPT):**
+- **Storage Layout (2 TB WD_BLACK NVMe `/dev/nvme0n1`, Legacy BIOS GPT — keep motherboard BIOS CSM enabled; disabling CSM hides the Legacy BIOS NVMe boot drive!):**
   - `nvme0n1p1` (`466 GiB` Btrfs `/`, `compress=zstd:1`) — Fedora 45 OS & source repo (~415 GB free).
   - `nvme0n1p2` (`48 MiB` `BIOS boot`) — GRUB2 Legacy BIOS bootloader (**do not delete or overwrite**).
   - `nvme0n1p3` (`1.4 TiB` Btrfs `HeelerData`, auto-mounted at **`/mnt/heeler-data`** with `compress=zstd:1,noatime,nofail`, ~1.26 TB free) — holds all heavy AI & Heeler Weather data:
     - **`/mnt/heeler-data/ollama`** — Ollama LLM model store (bind-mounted `:z` to `/root/.ollama` in `ollama.container` & `infra/quadlets/ollama*.container`, with `RequiresMountsFor=/mnt/heeler-data`).
     - **`/mnt/heeler-data/cache/huggingface`** — HuggingFace base model cache (symlinked from `~/.cache/huggingface`).
     - **`/mnt/heeler-data/heeler-weather/training/{models,output,data}`** — QLoRA/ML weights, outputs & datasets (symlinked from `training/{models,output,data}`, gitignored).
-    - **`/mnt/heeler-data/heeler-weather/data`** — Active `HEELER_DATA_DIR` for `heeler-weather.service`, `heeler-ai-monitor.service`, and `build_meteorology_rag.py` (`heeler_cache.db`, `meteorology_rag.db`, `radar_cache/`, `vapid_keys.json`, plus symlinks to the 9 git-tracked static GeoJSON/DEM/MOS/Microclimate/Nowcast/playbook files in `backend-rs/data/`).
-- **Toolchains:** Rust (`~/.cargo/bin`), Node.js + pnpm (`~/.local/bin`), Python venv (`backend/.venv/bin/python`), GitHub CLI (`gh`, logged in as `HeelerWN`).
+    - **`/mnt/heeler-data/heeler-weather/data`** — Active `HEELER_DATA_DIR` for `heeler-weather.service`, `heeler-ai-monitor.service`, `heeler-fb-poster.service`, and `build_meteorology_rag.py` (`heeler_cache.db`, `meteorology_rag.db`, `radar_cache/`, `vapid_keys.json`, `fb_autoposter_state.json`, `fb_previews/`, plus symlinks to the 9 git-tracked static GeoJSON/DEM/MOS/Microclimate/Nowcast/playbook files in `backend-rs/data/`).
+- **GPU Kernel & Safe Tuning Services (System-Level):**
+  - `gpu-unlock-dkms` (`v2.0.0`, BF16 Tensor Core unlock active on all 3 Ada GPUs; auto-rebuilds via DKMS across Fedora kernel updates).
+  - `nvidia-persistenced.service` (enabled/active; Persistence Mode ON across all 3 GPUs).
+  - `heeler-gpu-tune.service` (`/usr/local/sbin/heeler-gpu-tune`, installed via `infra/scripts/tune-gpu-rig.sh --install`; applies safe Wayland-native NVML VRAM clock offsets `+1600 / +1600 / +1200 MHz`, power ceilings `355W / 305W / 160W`, and CPU `schedutil` governor on boot).
+- **Toolchains:** Rust (`~/.cargo/bin`), Node.js v26 (`/home/HeelerWN/.local/share/fnm/node-versions/v26.15.0/installation/bin`) + pnpm (`~/.local/bin`), Python venv (`backend/.venv/bin/python`), GitHub CLI (`gh`, logged in as `HeelerWN`).
 - **Live Systemd User Services (`systemctl --user`, all enabled & auto-start on boot):**
   - `ollama.service` — Hardened rootless Podman Quadlet (`127.0.0.1:11434`, RTX 4080 + RTX 4070 Ti, `OLLAMA_LLM_LIBRARY=cuda_v12`, `OLLAMA_NO_CLOUD=1`, `OLLAMA_FLASH_ATTENTION=1`, **`OLLAMA_KV_CACHE_TYPE=q8_0`**, **`OLLAMA_CONTEXT_LENGTH=8192`**, **`OLLAMA_NUM_PARALLEL=4`** for 4× simultaneous `heeler-met:14b-v3` briefings, `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_KEEP_ALIVE=24h`).
   - `ollama-aux.service` — Dedicated RTX 4060 Ti (8 GB, `GPU-abcedb11-2925-09ae-15cf-6c387018a5ed`) rootless Podman Quadlet (`127.0.0.1:11435`, custom **`heeler-met-surge:7b`** `7.6B Q5_K_M`, **`OLLAMA_KV_CACHE_TYPE=q8_0`**, `OLLAMA_CONTEXT_LENGTH=6144`, **`OLLAMA_NUM_PARALLEL=4`**, `768 MiB` `OLLAMA_GPU_OVERHEAD` leaving `~2.30 GB` free VRAM for CUDA Phase 3 v2 Nowcast) acting as an automatic **storm-surge overflow & local backup worker** whenever all 4 primary `heeler-met:14b-v3` slots are saturated (8 total concurrent AI slots across the 3 GPUs).
@@ -184,7 +200,7 @@
 
 Always export toolchain paths when running from non-interactive shells:
 ```bash
-export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+export PATH="$HOME/.cargo/bin:/home/HeelerWN/.local/share/fnm/node-versions/v26.15.0/installation/bin:$HOME/.local/bin:$PATH"
 cd "/home/HeelerWN/Desktop/HeelerWN AI systm"
 ```
 
@@ -220,10 +236,30 @@ cd "/home/HeelerWN/Desktop/HeelerWN AI systm"
 
 ### E. Check All Live Services & Cloudflare Tunnel
 ```bash
-systemctl --user status ollama.service ollama-aux.service heeler-weather.service cloudflared.service heeler-ai-monitor.service
+systemctl --user status ollama.service ollama-aux.service heeler-weather.service cloudflared.service heeler-ai-monitor.service heeler-fb-poster.timer
+sudo systemctl status nvidia-persistenced.service heeler-gpu-tune.service --no-pager
 # If adding a new subdomain on Cloudflare Tunnel and Fedora caches an old NXDOMAIN locally:
 resolvectl flush-caches
 ```
+
+### F. Manage the Autonomous Facebook AI Auto-Poster
+```bash
+backend/.venv/bin/python infra/scripts/fb-autoposter.py --verify-token        # Verify live Page connection
+backend/.venv/bin/python infra/scripts/fb-autoposter.py --dry-run all         # Generate preview PNGs & copy without posting
+backend/.venv/bin/python infra/scripts/fb-autoposter.py --post-now morning    # Force immediate morning/severe/longrange post
+journalctl --user -u heeler-fb-poster.service -n 30 --no-pager                # Inspect recent auto-poster logs
+# Pause/resume anytime: toggle FB_ENABLED=0/1 in ~/.config/heeler-weather/facebook.env (or click Pause in monitor.heelerwn.com)
+```
+
+### G. Quick Troubleshooting Table ("If X Breaks → Check Y")
+| Symptom | Likely Cause | Fast Fix |
+| :--- | :--- | :--- |
+| Website shows old temps/layout after deploy | Browser cached old SW or Cloudflare deploy still running (~60s) | Wait 60s, check `curl -sI https://heelerwn.com/ \| grep X-Heeler-SEO`, click **Refresh** in header |
+| `npm` / `cargo` not found in coding tool | Non-interactive shell missing `fnm` / Cargo `PATH` | Export `PATH="$HOME/.cargo/bin:/home/HeelerWN/.local/share/fnm/node-versions/v26.15.0/installation/bin:$HOME/.local/bin:$PATH"` |
+| `heeler-weather` schema change not visible immediately | Cached `home:%` JSON rows in SQLite (60m TTL) | `sqlite3 /mnt/heeler-data/heeler-weather/data/heeler_cache.db "DELETE FROM kv_cache WHERE key LIKE 'home:%';"` then restart `heeler-weather.service` |
+| After Fedora kernel upgrade, GPU clocks/unlock reset | `akmods`/`dkms` or `nvidia-persistenced` lagged reboot | Verify `dkms status`, `systemctl status nvidia-persistenced heeler-gpu-tune`, restart if needed |
+| `heelerwn.com` says `NWS Failover` | Home `ollama.service` or `heeler-weather.service` stopped/restarting | Run `systemctl --user status ollama heeler-weather cloudflared` & check `http://127.0.0.1:8000/api/health` |
+| Facebook poster stopped posting | Cooldown active, `FB_ENABLED=0`, or Meta token revoked | Run `fb-autoposter.py --verify-token` and inspect `journalctl --user -u heeler-fb-poster.service -n 30` |
 
 ---
 
@@ -275,7 +311,7 @@ Whenever you change `frontend/` or `desktop/` and want new downloadable Linux & 
 
 - **Primary Coding Model (Already Installed! — `2gpu` or `3gpu` pool):** **`qwen3.8:27b`** (Apache 2.0, `17.3 GB` VRAM, **100% GPU**, verified **94.7 tok/s** — fits in `2gpu` 23.2 GiB with 32K context, or in `3gpu` 28.1 GiB with 64K+ context using `OLLAMA_KV_CACHE_TYPE=q8_0`). Best overall Rust + TypeScript + Tauri + Cloudflare Worker maintainer accuracy.
 - **Fast MoE Alternative (Already Installed!):** **`qwen3.6:35b`** (Apache 2.0, `20.3 GB` VRAM, **99% GPU**, verified **135.4 tok/s** — blazing fast streaming & frontend/multi-file edits).
-- **Verified Weather LLM Fleet Baselines:** Primary `2gpu` RTX 4080 + 4070 Ti (`:11434`, `8192×3` `f16`): **`heeler-met:14b-v3`** (`Q8_0`, 20.5 GB, **100% GPU**, **35.5 tok/s**, primary), **`gemma4:26b`** (**100% GPU**, **148.0 tok/s**, Tier-2 backup), **`qwen3.6:35b`** (**99% GPU**, **135.4 tok/s**, Tier-3 backup), **`qwen3.5:4b`** (3.9 GB, **100% GPU**, **160.4 tok/s**, Tier-4 emergency backup), **`nomic-embed-text:latest`** (768-dim RAG embedder). Dedicated Surge RTX 4060 Ti (`:11435`, `6144×3` `f16`): **`heeler-met-surge:7b`** (`Q5_K_M`, 5.4 GB weight / `6,179 MiB` VRAM, **100% GPU**, **50.3 tok/s**, `2.01 GB` headroom for CUDA Phase 3 v2 Nowcast).
+- **Verified Weather LLM Fleet Baselines (Post-`gpu-unlock` + `q8_0` KV + `heeler-gpu-tune`):** Primary `2gpu` RTX 4080 + 4070 Ti (`:11434`, `8192×4` parallel slots, `OLLAMA_KV_CACHE_TYPE=q8_0`): **`heeler-met:14b-v3`** (`Q8_0`, 15.7 GB weight, **100% GPU**, **38.6 tok/s**, primary), **`gemma4:26b`** (**100% GPU**, **148.0 tok/s**, Tier-2 backup), **`qwen3.6:35b`** (**99% GPU**, **135.4 tok/s**, Tier-3 backup), **`qwen3.5:4b`** (3.3 GB, **100% GPU**, **160.4 tok/s**, Tier-4 emergency backup), **`nomic-embed-text:latest`** (768-dim RAG embedder). Dedicated Surge RTX 4060 Ti (`:11435`, `6144×4` parallel slots, `OLLAMA_KV_CACHE_TYPE=q8_0`): **`heeler-met-surge:7b`** (`Q5_K_M`, 5.4 GB weight / `5,889 MiB` VRAM, **100% GPU**, **53.9 tok/s**, `2.30 GB` free VRAM headroom for CUDA Phase 3 v2 Nowcast).
 - **Compact Agentic Specialist (Optional Pull):** **`devstral-small-2:24b`** (Apache 2.0, `15.2 GB` — strong autonomous tool-calling precision with maximum KV-cache headroom even in `2gpu` mode).
 - **Recommended 100% FOSS Coding Harnesses on Fedora 45:** **OpenCode** (MIT, CLI), **Roo Code / Cline** in **VSCodium** (Apache-2.0, GUI), or **Aider** (Apache-2.0, Git-native CLI) pointed at `http://127.0.0.1:11434`.
 - **Important Note:** `heeler-weather.service` runs **`heeler-met:14b-v3`** (`Q8_0`, with `gemma4:26b` / `qwen3.6:35b` / `qwen3.5:4b` fallbacks) on the same Ollama instance (`OLLAMA_MAX_LOADED_MODELS=1`). Keep `heeler-met:14b-v3` strictly for Arkansas meteorology briefings and `qwen3.8:27b` / `qwen3.6:35b` for code maintenance. During a coding session, Ollama cleanly swaps models while cached forecasts (60m), live 5-minute ASOS/AWOS overlays, NWS/MET Norway backups, and 24h stale SQLite cache keep `heelerwn.com` uninterrupted.
