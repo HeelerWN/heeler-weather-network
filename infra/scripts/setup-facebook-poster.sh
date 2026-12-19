@@ -67,8 +67,44 @@ if not long_user_tok:
 # Step B: Fetch Pages & Never-Expiring Page Access Tokens
 q2 = urllib.parse.urlencode({"fields": "id,name,access_token", "access_token": long_user_tok})
 pages = get_json(f"https://graph.facebook.com/{ver}/me/accounts?{q2}").get("data", [])
+
+# Fallback: if Page is owned by a Meta Business Portfolio, check /me/businesses
 if not pages:
-    print("No Facebook Pages returned. Make sure you granted pages_show_list and selected your Page!", file=sys.stderr)
+    try:
+        qb = urllib.parse.urlencode({
+            "fields": "id,name,owned_pages{id,name,access_token},client_pages{id,name,access_token}",
+            "access_token": long_user_tok,
+        })
+        biz_data = get_json(f"https://graph.facebook.com/{ver}/me/businesses?{qb}").get("data", [])
+        seen = set()
+        for b in biz_data:
+            for grp in ("owned_pages", "client_pages"):
+                for p in (b.get(grp) or {}).get("data", []):
+                    if p.get("id") and p.get("access_token") and p["id"] not in seen:
+                        seen.add(p["id"])
+                        pages.append(p)
+    except SystemExit:
+        pass
+    except Exception:
+        pass
+
+if not pages:
+    try:
+        qp = urllib.parse.urlencode({"access_token": long_user_tok})
+        perms = get_json(f"https://graph.facebook.com/{ver}/me/permissions?{qp}").get("data", [])
+        granted = [p["permission"] for p in perms if p.get("status") == "granted"]
+        print(f"Granted permissions on this token: {', '.join(granted) or 'none'}", file=sys.stderr)
+    except Exception:
+        pass
+    print(
+        "No Facebook Pages returned.\n"
+        "Fix in Graph API Explorer:\n"
+        "  1. Add 'business_management' to Permissions too (if your Page is in a Business Portfolio).\n"
+        "  2. Click 'User or Page' dropdown -> 'Get Page Access Token' (this opens the Page checkbox popup).\n"
+        "  3. In the popup, click 'Edit previous settings' and CHECK your Heeler Weather Network Page (or 'Opt in to all current and future Pages').\n"
+        "  4. After approving, switch 'User or Page' back to 'User Token', copy that token, and re-run this script!",
+        file=sys.stderr,
+    )
     sys.exit(3)
 
 print(json.dumps(pages))
