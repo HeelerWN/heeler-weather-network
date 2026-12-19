@@ -70,6 +70,7 @@ REGIONAL_HUBS = [
     ("jonesboro-ar", "Jonesboro", 35.8423, -90.7043),
     ("harrison-ar", "Harrison", 36.2298, -93.1077),
     ("hot-springs-ar", "Hot Springs", 34.5037, -93.0552),
+    ("russellville-ar", "Russellville", 35.2784, -93.1338),
     ("pine-bluff-ar", "Pine Bluff", 34.2284, -92.0032),
     ("texarkana-ar", "Texarkana", 33.4418, -94.0377),
     ("el-dorado-ar", "El Dorado", 33.2076, -92.6663),
@@ -224,8 +225,12 @@ def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFo
     return ImageFont.load_default()
 
 
+def clean_glyphs(text: str) -> str:
+    return text.replace("≥", ">=").replace("≤", "<=").replace("–", "-").replace("—", "-")
+
+
 def wrap_text(draw: ImageDraw.ImageDraw, text: str, font: Any, max_width: int, max_lines: int = 4) -> list[str]:
-    words = text.split()
+    words = clean_glyphs(text).split()
     lines: list[str] = []
     cur = ""
     for w in words:
@@ -460,6 +465,7 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
         ("harrison-ar", "Harrison", 36.2298, -93.1077, 8, -10),
         ("jonesboro-ar", "Jonesboro", 35.8423, -90.7043, 0, 0),
         ("fort-smith-ar", "Fort Smith", 35.3859, -94.3985, 8, 6),
+        ("russellville-ar", "Russellville", 35.2784, -93.1338, 0, -2),
         ("beebe-ar", "Beebe", 35.0726, -91.8915, 22, -16),
         ("little-rock-ar", "Little Rock", 34.7465, -92.2896, -8, 12),
         ("hot-springs-ar", "Hot Springs", 34.5037, -93.0552, -16, 10),
@@ -742,8 +748,9 @@ def render_severe_graphic(
         "Fayetteville": (-14, -4),
         "Harrison": (16, -12),
         "Jonesboro": (4, 0),
-        "Fort Smith": (8, 4),
-        "Beebe": (34, -22),
+        "Fort Smith": (-22, 4),
+        "Russellville": (14, -18),
+        "Beebe": (48, -14),
         "Little Rock": (12, 2),
         "Hot Springs": (-38, 22),
         "Pine Bluff": (38, 24),
@@ -867,7 +874,7 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
                 od.line(pts + [pts[0]], fill=(255, 255, 255, 255), width=4)
 
     # Reference city dots
-    for _, name, lat, lon in REGIONAL_HUBS[:8]:
+    for _, name, lat, lon in REGIONAL_HUBS[:10]:
         px, py = proj.pt(lon, lat)
         od.ellipse((px - 4, py - 4, px + 4, py + 4), fill=(226, 232, 240, 220))
         od.text((px + 7, py - 8), name, fill=(203, 213, 225, 220), font=load_font(12, bold=True))
@@ -965,8 +972,9 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
         "Fayetteville": (-14, -4),
         "Harrison": (16, -12),
         "Jonesboro": (4, 0),
-        "Fort Smith": (10, 6),
-        "Little Rock": (4, -6),
+        "Fort Smith": (-18, 4),
+        "Russellville": (22, -6),
+        "Little Rock": (10, -4),
         "Hot Springs": (-26, 12),
         "Pine Bluff": (26, 18),
         "Texarkana": (12, -10),
@@ -985,7 +993,7 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
             lbl = f"{dust}% dust · {one_in}% 1\"" if one_in >= 5 else f"{dust}% snow odds"
             draw_city_pill(od, px + dx, py + dy, name, lbl, val_color=col, border_color=(96, 165, 250, 220))
     else:
-        for _, name, lat, lon in REGIONAL_HUBS[:9]:
+        for _, name, lat, lon in REGIONAL_HUBS:
             if name not in lr_offsets:
                 continue
             dx, dy = lr_offsets[name]
