@@ -126,6 +126,7 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
       "@id": `${SITE_ORIGIN}/#organization`,
       name: "Heeler Weather Network",
       url: `${SITE_ORIGIN}/`,
+      logo: `${SITE_ORIGIN}/icon-512.png`,
       description:
         "Independent open-data Arkansas weather intelligence powered by local FOSS meteorological AI, multi-center ensembles, NEXRAD Level II dual radar, and GOES-19 satellite.",
     },

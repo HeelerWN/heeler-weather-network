@@ -396,11 +396,20 @@ def draw_header_footer(
     d.text((36, 98), subtitle, fill=(148, 163, 184), font=f_sub)
 
     # Footer bar
-    d.line((36, 588, 1164, 588), fill=(40, 56, 82), width=1)
+    d.line((36, 584, 1164, 584), fill=(40, 56, 82), width=1)
     f_brand = load_font(17, bold=True)
     f_url = load_font(16, bold=False)
-    d.text((36, 597), "HEELER WEATHER NETWORK", fill=(56, 189, 248), font=f_brand)
-    d.text((285, 598), "100% Free · Zero Trackers · Independent Arkansas AI Weather", fill=(148, 163, 184), font=f_url)
+    logo_path = REPO_ROOT / "frontend" / "public" / "logo-heelerwn.png"
+    text_x = 36
+    if logo_path.exists():
+        try:
+            badge = Image.open(logo_path).convert("RGBA").resize((34, 34), Image.Resampling.LANCZOS)
+            canvas.alpha_composite(badge, dest=(36, 590))
+            text_x = 78
+        except Exception:
+            pass
+    d.text((text_x, 597), "HEELER WEATHER NETWORK", fill=(56, 189, 248), font=f_brand)
+    d.text((text_x + 248, 598), "100% Free · Zero Trackers · Independent Arkansas AI Weather", fill=(148, 163, 184), font=f_url)
     rb = d.textbbox((0, 0), footer_right, font=f_brand)
     d.text((1164 - (rb[2] - rb[0]), 597), footer_right, fill=(226, 232, 240), font=f_brand)
 

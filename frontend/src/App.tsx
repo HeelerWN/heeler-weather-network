@@ -1191,22 +1191,23 @@ export function App() {
           {/* Top Row: Brand Masthead (Left) + Compact Donate Button (Upper-Right) */}
           <div className="w-full flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <div
+              <a
+                href="/"
+                onClick={(e) => {
+                  e.preventDefault();
+                  setActiveTab('home');
+                }}
+                aria-label="Heeler Weather Network Home"
                 className={`${
-                  isPhone ? 'w-8 h-8' : 'w-9 h-9'
-                } rounded-full bg-[#efe8da] dark:bg-[#23262c] border border-[#ddd4c2] dark:border-[#343841] flex items-center justify-center shrink-0`}
-                aria-hidden="true"
+                  isPhone ? 'w-9 h-9' : 'w-11 h-11'
+                } rounded-full overflow-hidden ring-1 ring-[#ddd4c2] dark:ring-[#343841] shadow-sm shrink-0 hover:opacity-95 transition`}
               >
-                <svg viewBox="0 0 24 24" className="w-5 h-5" fill="none">
-                  <circle cx="12" cy="11" r="4.2" fill="#e5a44c" />
-                  <path
-                    d="M4.5 16.2h15M6.8 19h10.4"
-                    stroke="#5b9ac0"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                  />
-                </svg>
-              </div>
+                <img
+                  src="/logo-heelerwn.png"
+                  alt="Heeler Weather Network emblem"
+                  className="w-full h-full object-cover"
+                />
+              </a>
               <div className="min-w-0">
                 <a
                   href="/"
