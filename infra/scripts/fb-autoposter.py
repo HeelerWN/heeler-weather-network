@@ -550,53 +550,129 @@ def draw_ensemble_idw_layer(
     color_low: tuple[int, int, int] = (56, 189, 248),
     color_high: tuple[int, int, int] = (192, 132, 252),
 ) -> bool:
-    """Render translucent smooth IDW contour shading + crisp contour outline for our Heeler model ensemble."""
+    """Render shader-grade anti-aliased IDW contour polygons + crisp uniform-width SDF borders."""
     valid = [(lon, lat, val) for lon, lat, val in samples if val is not None]
     if not valid or max(v for _, _, v in valid) < min_threshold:
         return False
 
     x0, y0, x1, y1 = map_box
-    step = 4
-    gw = max(1, (x1 - x0) // step)
-    gh = max(1, (y1 - y0) // step)
+    W = max(1, int(x1 - x0))
+    H = max(1, int(y1 - y0))
+
+    # Compute smooth IDW field at half-res, then bicubic-upsample to native 1:1 float32 grid
+    step = 2
+    gw = max(2, W // step)
+    gh = max(2, H // step)
 
     px_pts = np.array([proj.pt(lon, lat) for lon, lat, _ in valid], dtype=np.float32)
     vals = np.array([val for _, _, val in valid], dtype=np.float32)
 
-    xs = np.linspace(x0 + step / 2.0, x1 - step / 2.0, gw, dtype=np.float32)
-    ys = np.linspace(y0 + step / 2.0, y1 - step / 2.0, gh, dtype=np.float32)
+    xs = np.linspace(x0 + 0.5, x1 - 0.5, gw, dtype=np.float32)
+    ys = np.linspace(y0 + 0.5, y1 - 0.5, gh, dtype=np.float32)
     gx, gy = np.meshgrid(xs, ys)
 
     dx = gx[:, :, None] - px_pts[None, None, :, 0]
     dy = gy[:, :, None] - px_pts[None, None, :, 1]
-    dist2 = dx * dx + dy * dy + 180.0
+    dist2 = dx * dx + dy * dy + 220.0
     w = 1.0 / (dist2 ** 1.35)
-    grid = np.sum(w * vals[None, None, :], axis=2) / np.sum(w, axis=2)
+    grid_lo = (np.sum(w * vals[None, None, :], axis=2) / np.sum(w, axis=2)).astype(np.float32)
 
-    # Smooth translucent RGBA field
-    rgba = np.zeros((gh, gw, 4), dtype=np.uint8)
-    mask_hi = grid >= min_threshold
-    if not np.any(mask_hi):
+    if float(np.max(grid_lo)) < min_threshold:
+        return False
+
+    # Bicubic upsample scalar field to exact pixel resolution for sub-pixel anti-aliased edges
+    grid = np.array(
+        Image.fromarray(grid_lo, mode="F").resize((W, H), Image.Resampling.BICUBIC),
+        dtype=np.float32,
+    )
+    grad_y, grad_x = np.gradient(grid)
+    grad_mag = np.hypot(grad_x, grad_y)
+    # Guard against flat plateaus (clamp minimum gradient so borders never bloat)
+    safe_grad = np.maximum(grad_mag, 0.025)
+
+    # 1. Anti-aliased translucent polygon fill (sub-pixel smooth edge at min_threshold)
+    sdf_min = (grid - min_threshold) / safe_grad
+    fill_cov = np.clip(0.5 + sdf_min, 0.0, 1.0)
+    if float(np.max(fill_cov)) <= 0.01:
         return False
 
     t = np.clip((grid - min_threshold) / max(15.0, 35.0 - min_threshold), 0.0, 1.0)
-    rgba[:, :, 0] = np.where(mask_hi, (color_low[0] * (1.0 - t) + color_high[0] * t).astype(np.uint8), 0)
-    rgba[:, :, 1] = np.where(mask_hi, (color_low[1] * (1.0 - t) + color_high[1] * t).astype(np.uint8), 0)
-    rgba[:, :, 2] = np.where(mask_hi, (color_low[2] * (1.0 - t) + color_high[2] * t).astype(np.uint8), 0)
-    rgba[:, :, 3] = np.where(mask_hi, (72 + 88 * t).astype(np.uint8), 0)
+    out_r = color_low[0] * (1.0 - t) + color_high[0] * t
+    out_g = color_low[1] * (1.0 - t) + color_high[1] * t
+    out_b = color_low[2] * (1.0 - t) + color_high[2] * t
+    out_a = (66.0 + 78.0 * t) * fill_cov
 
-    # Crisp contour edge at min_threshold (and 15% if reached)
-    for lvl, edge_col in ((min_threshold, (103, 232, 249, 235)), (15.0, (232, 121, 249, 245))):
-        above = grid >= lvl
-        if not np.any(above):
-            continue
-        edge = np.zeros_like(above)
-        edge[1:, :] |= above[1:, :] ^ above[:-1, :]
-        edge[:, 1:] |= above[:, 1:] ^ above[:, :-1]
-        rgba[edge] = edge_col
-
-    field_img = Image.fromarray(rgba, mode="RGBA").resize((x1 - x0, y1 - y0), Image.Resampling.BILINEAR)
+    # 2. Translucent polygon fill (bicubic smooth + sub-pixel anti-aliased boundary)
+    rgba = np.stack(
+        [
+            np.clip(out_r, 0, 255).astype(np.uint8),
+            np.clip(out_g, 0, 255).astype(np.uint8),
+            np.clip(out_b, 0, 255).astype(np.uint8),
+            np.clip(out_a, 0, 255).astype(np.uint8),
+        ],
+        axis=-1,
+    )
+    field_img = Image.fromarray(rgba, mode="RGBA")
     overlay.alpha_composite(field_img, dest=(x0, y0))
+
+    # 3. Uniform-width vector Marching Squares contour borders (2x supersampled + LANCZOS anti-aliased)
+    ss = 2
+    stroke_hi = Image.new("RGBA", (W * ss, H * ss), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(stroke_hi)
+    # Sample every 4 px on the smooth native grid for clean, continuous vector curves
+    c_step = 4
+    cg = grid[::c_step, ::c_step]
+    ch, cw = cg.shape
+    scale_x = (W * ss) / max(1, cw - 1)
+    scale_y = (H * ss) / max(1, ch - 1)
+
+    for lvl, edge_col, width_px in (
+        (min_threshold, (103, 232, 249, 245), 2.2),
+        (15.0, (232, 121, 249, 250), 2.5),
+    ):
+        if float(np.max(cg)) < lvl:
+            continue
+        segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        for j in range(ch - 1):
+            row0 = cg[j]
+            row1 = cg[j + 1]
+            y_a = j * scale_y
+            y_b = (j + 1) * scale_y
+            for i in range(cw - 1):
+                vTL = float(row0[i])
+                vTR = float(row0[i + 1])
+                vBR = float(row1[i + 1])
+                vBL = float(row1[i])
+                if (vTL < lvl and vTR < lvl and vBR < lvl and vBL < lvl) or (
+                    vTL >= lvl and vTR >= lvl and vBR >= lvl and vBL >= lvl
+                ):
+                    continue
+                x_a = i * scale_x
+                x_b = (i + 1) * scale_x
+                pts: list[tuple[float, float]] = []
+                if (vTL < lvl) != (vTR < lvl):
+                    pts.append((x_a + ((lvl - vTL) / (vTR - vTL)) * (x_b - x_a), y_a))
+                if (vTR < lvl) != (vBR < lvl):
+                    pts.append((x_b, y_a + ((lvl - vTR) / (vBR - vTR)) * (y_b - y_a)))
+                if (vBL < lvl) != (vBR < lvl):
+                    pts.append((x_a + ((lvl - vBL) / (vBR - vBL)) * (x_b - x_a), y_b))
+                if (vTL < lvl) != (vBL < lvl):
+                    pts.append((x_a, y_a + ((lvl - vTL) / (vBL - vTL)) * (y_b - y_a)))
+                if len(pts) >= 2:
+                    segs.append((pts[0], pts[1]))
+                    if len(pts) == 4:
+                        segs.append((pts[2], pts[3]))
+
+        if segs:
+            halo_w = max(2, int(round((width_px + 1.8) * ss)))
+            line_w = max(2, int(round(width_px * ss)))
+            for p1, p2 in segs:
+                sd.line([p1, p2], fill=(10, 16, 30, 195), width=halo_w)
+            for p1, p2 in segs:
+                sd.line([p1, p2], fill=edge_col, width=line_w)
+
+    stroke_img = stroke_hi.resize((W, H), Image.Resampling.LANCZOS)
+    overlay.alpha_composite(stroke_img, dest=(x0, y0))
     return True
 
 
