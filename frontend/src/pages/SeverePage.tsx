@@ -43,6 +43,196 @@ function severeProbColor(prob: number): string {
   return '#a855f7';
 }
 
+function severeProbRgb(prob: number): [number, number, number, number] {
+  if (prob >= 62) return [168, 85, 247, 138]; // 65-90% purple
+  if (prob >= 47) return [217, 70, 239, 128]; // 50-60% magenta
+  if (prob >= 32) return [239, 68, 68, 120]; // 35-45% red
+  if (prob >= 17) return [249, 115, 22, 112]; // 20-30% orange
+  if (prob >= 7.5) return [234, 179, 8, 102]; // 10-15% yellow
+  return [6, 182, 212, 86]; // 5% cyan
+}
+
+const SEVERE_DOMAIN_BOUNDS = {
+  minLat: 32.29,
+  maxLat: 37.21,
+  minLon: -95.52,
+  maxLon: -88.79,
+};
+
+// Renders continuous Web-Mercator area probability polygons + crisp marching-squares contour
+// outlines across the entire affected Arkansas + 50-mile region (no isolated town circles).
+function buildDay13HazardContourUrl(
+  points: SeverePoint[],
+  hazard: 'tornado' | 'wind' | 'hail'
+): string | null {
+  if (typeof document === 'undefined' || points.length === 0) return null;
+
+  const getVal = (p: SeverePoint): number =>
+    hazard === 'tornado'
+      ? p.tornado_prob_pct ?? 0
+      : hazard === 'wind'
+      ? p.wind_prob_pct ?? 0
+      : p.hail_prob_pct ?? 0;
+
+  const maxVal = points.reduce((m, p) => Math.max(m, getVal(p)), 0);
+  if (maxVal < 5) return null;
+
+  const { minLat, maxLat, minLon, maxLon } = SEVERE_DOMAIN_BOUNDS;
+  const latToMercY = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
+  const mercYToLat = (y: number) => ((2 * Math.atan(Math.exp(y)) - Math.PI / 2) * 180) / Math.PI;
+  const mercNorth = latToMercY(maxLat);
+  const mercSouth = latToMercY(minLat);
+  const mercSpan = mercNorth - mercSouth || 1e-6;
+  const cosLat = Math.cos((34.8 * Math.PI) / 180);
+
+  const pLat = points.map((p) => p.lat);
+  const pLon = points.map((p) => p.lon);
+  const pVal = points.map(getVal);
+  const nPts = points.length;
+
+  // 1. Smooth IDW scalar field (104×82) in exact Web Mercator Y across all AR + border stations
+  const gw = 104;
+  const gh = 82;
+  const grid = new Float32Array(gw * gh);
+  for (let gy = 0; gy < gh; gy++) {
+    const lat = mercYToLat(mercNorth - ((gy + 0.5) / gh) * mercSpan);
+    for (let gx = 0; gx < gw; gx++) {
+      const lon = minLon + ((gx + 0.5) / gw) * (maxLon - minLon);
+      let wSum = 0;
+      let vSum = 0;
+      for (let i = 0; i < nPts; i++) {
+        const dLat = lat - pLat[i];
+        const dLon = (lon - pLon[i]) * cosLat;
+        const d2 = dLat * dLat + dLon * dLon;
+        const w = 1 / Math.pow(d2 + 0.022, 1.75);
+        wSum += w;
+        vSum += w * pVal[i];
+      }
+      grid[gy * gw + gx] = wSum > 0 ? vSum / wSum : 0;
+    }
+  }
+
+  // 2. Translucent filled probability area polygons covering all rural & urban counties continuously
+  const W = 520;
+  const H = 410;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const img = ctx.createImageData(W, H);
+  const pxData = img.data;
+  for (let y = 0; y < H; y++) {
+    const fy = (y / H) * (gh - 1);
+    const y0 = Math.min(gh - 2, Math.floor(fy));
+    const dy = fy - y0;
+    const r0 = y0 * gw;
+    const r1 = (y0 + 1) * gw;
+    for (let x = 0; x < W; x++) {
+      const fx = (x / W) * (gw - 1);
+      const x0 = Math.min(gw - 2, Math.floor(fx));
+      const dx = fx - x0;
+      const v =
+        (grid[r0 + x0] * (1 - dx) + grid[r0 + x0 + 1] * dx) * (1 - dy) +
+        (grid[r1 + x0] * (1 - dx) + grid[r1 + x0 + 1] * dx) * dy;
+      if (v < 2.6) continue;
+      const [cr, cg, cb, ca] = severeProbRgb(v);
+      const idx = (y * W + x) * 4;
+      pxData[idx] = cr;
+      pxData[idx + 1] = cg;
+      pxData[idx + 2] = cb;
+      pxData[idx + 3] = ca;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+
+  // 3. Crisp marching-squares polygon contour outlines + inline probability labels
+  const levels: [number, string, string, number][] = [
+    [2.6, '5%', '#22d3ee', 2.0],
+    [7.5, '10%', '#facc15', 2.3],
+    [13.0, '15%', '#facc15', 2.5],
+    [17.5, '20%', '#fb923c', 2.6],
+    [27.5, '30%', '#f97316', 2.8],
+    [42.5, '45%', '#ef4444', 3.0],
+    [57.5, '60%', '#e879f9', 3.2],
+    [72.5, '75%', '#c084fc', 3.4],
+  ];
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.font = '800 11px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  let labelSlot = 0;
+  for (const [lvl, tag, strokeHex, lw] of levels) {
+    if (maxVal < lvl) continue;
+    const candidates: [number, number][] = [];
+
+    const traceContours = () => {
+      ctx.beginPath();
+      for (let j = 0; j < gh - 1; j++) {
+        for (let i = 0; i < gw - 1; i++) {
+          const vTL = grid[j * gw + i];
+          const vTR = grid[j * gw + i + 1];
+          const vBR = grid[(j + 1) * gw + i + 1];
+          const vBL = grid[(j + 1) * gw + i];
+          const x0 = ((i + 0.5) / gw) * W;
+          const x1 = ((i + 1.5) / gw) * W;
+          const y0 = ((j + 0.5) / gh) * H;
+          const y1 = ((j + 1.5) / gh) * H;
+
+          const seg: [number, number][] = [];
+          const t = (a: number, b: number) => (lvl - a) / (b - a);
+          if ((vTL < lvl) !== (vTR < lvl)) seg.push([x0 + t(vTL, vTR) * (x1 - x0), y0]);
+          if ((vTR < lvl) !== (vBR < lvl)) seg.push([x1, y0 + t(vTR, vBR) * (y1 - y0)]);
+          if ((vBL < lvl) !== (vBR < lvl)) seg.push([x0 + t(vBL, vBR) * (x1 - x0), y1]);
+          if ((vTL < lvl) !== (vBL < lvl)) seg.push([x0, y0 + t(vTL, vBL) * (y1 - y0)]);
+
+          if (seg.length >= 2) {
+            ctx.moveTo(seg[0][0], seg[0][1]);
+            ctx.lineTo(seg[1][0], seg[1][1]);
+            if (i > 12 && i < gw - 14 && j > 10 && j < gh - 12) {
+              candidates.push(seg[0]);
+            }
+          }
+        }
+      }
+      ctx.stroke();
+    };
+
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.78)';
+    ctx.lineWidth = lw + 1.6;
+    traceContours();
+
+    ctx.strokeStyle = strokeHex;
+    ctx.lineWidth = lw;
+    traceContours();
+
+    if (candidates.length > 0) {
+      const pickIdx = Math.min(
+        candidates.length - 1,
+        Math.floor((((labelSlot % 4) + 0.5) / 4.2) * candidates.length)
+      );
+      labelSlot += 1;
+      const [lx, ly] = candidates[pickIdx];
+      const tw = ctx.measureText(tag).width + 10;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.90)';
+      ctx.fillRect(lx - tw / 2, ly - 8, tw, 16);
+      ctx.strokeStyle = strokeHex;
+      ctx.lineWidth = 1.4;
+      ctx.strokeRect(lx - tw / 2, ly - 8, tw, 16);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(tag, lx, ly);
+    }
+  }
+  ctx.restore();
+
+  return canvas.toDataURL('image/png');
+}
+
 function spcLevelMeta(cat: string): { rank: number; short: string; label: string; color: string; badgeCls: string } {
   switch ((cat || '').toUpperCase()) {
     case 'HIGH':
@@ -85,28 +275,51 @@ function renderSevereHazard(
   showRefs: boolean,
   grp: L.LayerGroup
 ) {
-  if (showRefs && refs?.overlay_url) {
-    L.imageOverlay(resolveApiUrl(refs.overlay_url), refs.bounds as L.LatLngBoundsExpression, {
+  const overlayBounds: L.LatLngBoundsExpression = [
+    [SEVERE_DOMAIN_BOUNDS.minLat, SEVERE_DOMAIN_BOUNDS.minLon],
+    [SEVERE_DOMAIN_BOUNDS.maxLat, SEVERE_DOMAIN_BOUNDS.maxLon],
+  ];
+
+  // 1. Continuous Heeler area probability polygons covering all urban & rural counties
+  const hazardPolygonUrl = buildDay13HazardContourUrl(points, hazard);
+  if (hazardPolygonUrl) {
+    L.imageOverlay(hazardPolygonUrl, overlayBounds, {
       pane: 'surfacePane',
-      opacity: 0.72,
+      opacity: 0.95,
       interactive: false,
     }).addTo(grp);
   }
 
+  // 2. Native 3 km NOAA REFS storm-scale supercell rotation swath overlay
+  if (showRefs && refs?.overlay_url) {
+    L.imageOverlay(resolveApiUrl(refs.overlay_url), refs.bounds as L.LatLngBoundsExpression, {
+      pane: 'surfacePane',
+      opacity: 0.68,
+      interactive: false,
+    }).addTo(grp);
+  }
+
+  // 3. Official NOAA SPC probability polygon overlay (dashed outline + subtle fill on top)
   if (showSpc && spcLayer?.features?.length) {
     L.geoJSON(spcLayer, {
+      pane: 'alertPane',
       interactive: false,
-      style: {
-        color: '#facc15',
-        weight: 1.5,
-        dashArray: '4 4',
-        fillColor: '#facc15',
-        fillOpacity: 0.12,
+      style: (feat: any) => {
+        const dn = Number(feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
+        const col =
+          dn >= 45 ? '#ef4444' : dn >= 30 ? '#f97316' : dn >= 15 ? '#facc15' : '#38bdf8';
+        return {
+          color: col,
+          weight: 2.2,
+          dashArray: '6 4',
+          fillColor: col,
+          fillOpacity: 0.11,
+        };
       },
     }).addTo(grp);
   }
 
-  // Render active SPC Mesoscale Discussion (MD) polygons when present for Arkansas
+  // 4. Render active SPC Mesoscale Discussion (MD) polygons when present for Arkansas
   for (const md of mds) {
     if (!md.geometry) continue;
     const mdLayer = L.geoJSON(
@@ -129,7 +342,8 @@ function renderSevereHazard(
     mdLayer.addTo(grp);
   }
 
-  // Show location dots strictly inside Arkansas only (no out-of-state markers)
+  // 5. Subtle uniform town reference pins strictly inside Arkansas for hover/tap inspection
+  //    (area coverage is shown by the continuous polygons above — never isolated town circles)
   for (const p of points.filter((pt) => pt.in_arkansas)) {
     const prob =
       hazard === 'tornado'
@@ -144,14 +358,13 @@ function renderSevereHazard(
         ? p.wind_intensity
         : p.hail_intensity;
     const color = severeProbColor(prob);
-    const radius = prob === 0 ? 7 : Math.min(20, 9 + prob * 0.18);
 
     const marker = L.circleMarker([p.lat, p.lon], {
-      radius,
-      color: intensity >= 2 ? '#fef08a' : '#f8fafc',
-      weight: intensity >= 2 ? 2.2 : 1.3,
-      fillColor: color,
-      fillOpacity: prob === 0 ? 0.5 : 0.9,
+      radius: 4,
+      color: intensity >= 2 ? '#fef08a' : '#0f172a',
+      weight: intensity >= 2 ? 1.8 : 1.3,
+      fillColor: prob > 0 ? color : '#cbd5e1',
+      fillOpacity: prob > 0 ? 0.95 : 0.65,
     });
 
     const refsLine =
@@ -504,7 +717,7 @@ function renderExtendedSevereLayer(
     }).addTo(grp);
   }
 
-  // 3. Curated Statewide Sample (14 major Arkansas cities) or full 43-city view
+  // 3. Subtle uniform town reference pins (area coverage is displayed by continuous polygons above)
   const arPoints = day.points.filter(
     (pt: SevereExtendedPoint) =>
       pt.in_arkansas && (showAllCities || EXTENDED_CITY_SAMPLE_IDS.has(pt.id))
@@ -513,13 +726,12 @@ function renderExtendedSevereLayer(
   for (const p of arPoints) {
     const activeProb = p.combined_prob_pct;
     const color = severeProbColor(activeProb);
-    const radius = activeProb === 0 ? 6.5 : Math.min(16, 8.5 + activeProb * 0.18);
     const marker = L.circleMarker([p.lat, p.lon], {
-      radius,
-      color: p.spc_prob_pct >= 15 ? '#fde047' : '#f8fafc',
-      weight: p.spc_prob_pct >= 15 ? 2.4 : 1.4,
-      fillColor: color,
-      fillOpacity: activeProb === 0 ? 0.6 : 0.92,
+      radius: 4,
+      color: p.spc_prob_pct >= 15 ? '#fde047' : '#0f172a',
+      weight: p.spc_prob_pct >= 15 ? 1.8 : 1.3,
+      fillColor: activeProb > 0 ? color : '#cbd5e1',
+      fillOpacity: activeProb > 0 ? 0.95 : 0.65,
     });
     marker.bindTooltip(
       `<div class="space-y-0.5">
@@ -595,9 +807,8 @@ export function SeverePage({
 
   const legend = (
     <div className="flex flex-wrap items-center gap-3 text-[11px]">
-      <span className="font-semibold text-slate-600 dark:text-slate-300">Prob (0–90%, 5% step):</span>
+      <span className="font-semibold text-slate-600 dark:text-slate-300">Area Risk Polygons (5%–90%):</span>
       {[
-        { l: '0%', c: '#475569' },
         { l: '5%', c: '#06b6d4' },
         { l: '10–15%', c: '#eab308' },
         { l: '20–30%', c: '#f97316' },
@@ -606,10 +817,14 @@ export function SeverePage({
         { l: '65–90%', c: '#a855f7' },
       ].map((x) => (
         <span key={x.l} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
-          <span className="w-2.5 h-2.5 rounded-full" style={{ background: x.c }} />
+          <span className="w-3 h-2.5 rounded-sm border border-white/40" style={{ background: x.c }} />
           <span className="font-mono">{x.l}</span>
         </span>
       ))}
+      <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
+        <span className="w-2 h-2 rounded-full bg-slate-300 border border-slate-700" />
+        <span>Town pins (hover for details)</span>
+      </span>
     </div>
   );
 
@@ -1482,7 +1697,7 @@ export function SeverePage({
             {effectiveDay === 3 ? (
               <ArkansasBaseMap
                 title="Day 3 Combined Severe Probability Map"
-                subtitle="Official NOAA SPC Day 3 Combined Tornado, Wind & Hail Probability (0%–90%)"
+                subtitle="Continuous area risk polygons (5%–90%) + Official NOAA SPC Day 3 Severe Polygons · Hover any town pin for details"
                 badgeText="SPC DAY 3 SEVERE"
                 badgeVariant={data.meta.ai_active ? 'ai' : 'official'}
                 dark={dark}
@@ -1501,7 +1716,7 @@ export function SeverePage({
             <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} gap-5`}>
               <ArkansasBaseMap
                 title={`Day ${effectiveDay} Tornado Risk Map`}
-                subtitle="0%–90% probability (5% increments) · Intensity 0–3"
+                subtitle="Continuous area risk polygons (5%–90%, 5% steps) · Intensity 0–3 · Hover any town pin for details"
                 badgeText={`DAY ${effectiveDay} TORNADO`}
                 badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                 dark={dark}
@@ -1519,7 +1734,7 @@ export function SeverePage({
 
               <ArkansasBaseMap
                 title={`Day ${effectiveDay} Damaging Wind Risk Map`}
-                subtitle="0%–90% probability (5% increments) · Intensity 0–3"
+                subtitle="Continuous area risk polygons (5%–90%, 5% steps) · Intensity 0–3 · Hover any town pin for details"
                 badgeText={`DAY ${effectiveDay} WIND`}
                 badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                 dark={dark}
@@ -1538,7 +1753,7 @@ export function SeverePage({
               <div className={viewMode === 'desktop' ? 'lg:col-span-2' : ''}>
                 <ArkansasBaseMap
                   title={`Day ${effectiveDay} Hail Risk Map`}
-                  subtitle="0%–90% probability (5% increments) · Intensity 0–3"
+                  subtitle="Continuous area risk polygons (5%–90%, 5% steps) · Intensity 0–3 · Hover any town pin for details"
                   badgeText={`DAY ${effectiveDay} HAIL`}
                   badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                   dark={dark}
