@@ -1256,6 +1256,21 @@ export function App() {
               )}
 
               <a
+                href="https://www.facebook.com/1573147412540180"
+                target="_blank"
+                rel="noreferrer"
+                title="Follow Heeler Weather Network on Facebook"
+                className={`shrink-0 inline-flex items-center gap-1.5 ${
+                  isPhone ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+                } rounded-xl font-semibold border transition bg-[#e8f0fe] hover:bg-[#d8e6fd] dark:bg-[#192438] dark:hover:bg-[#22324d] text-[#1877f2] dark:text-[#60a5fa] border-[#bdd4fb] dark:border-[#2c456b] shadow-sm`}
+              >
+                <svg viewBox="0 0 24 24" className="w-3.5 h-3.5 fill-current shrink-0" aria-hidden="true">
+                  <path d="M22 12.06C22 6.505 17.523 2 12 2S2 6.505 2 12.06c0 5.02 3.657 9.183 8.438 9.94v-7.03H7.898v-2.91h2.54V9.845c0-2.522 1.492-3.915 3.777-3.915 1.094 0 2.238.196 2.238.196v2.475h-1.26c-1.243 0-1.63.776-1.63 1.572v1.887h2.773l-.443 2.91h-2.33V22c4.78-.757 8.437-4.92 8.437-9.94Z" />
+                </svg>
+                <span>{isPhone ? 'FB' : 'Facebook'}</span>
+              </a>
+
+              <a
                 href="https://www.paypal.com/donate/?hosted_button_id=W68MUXQBX9PRC"
                 target="_blank"
                 rel="noreferrer"
