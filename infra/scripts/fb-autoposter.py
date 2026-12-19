@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import io
 import json
 import math
 import mimetypes
@@ -36,6 +37,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 # ---------------------------------------------------------------------------
@@ -524,6 +526,124 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
     return out_path
 
 
+def draw_ensemble_idw_layer(
+    overlay: Image.Image,
+    proj: MapProjector,
+    map_box: tuple[int, int, int, int],
+    samples: list[tuple[float, float, float]],
+    min_threshold: float = 5.0,
+    color_low: tuple[int, int, int] = (56, 189, 248),
+    color_high: tuple[int, int, int] = (192, 132, 252),
+) -> bool:
+    """Render translucent smooth IDW contour shading + crisp contour outline for our Heeler model ensemble."""
+    valid = [(lon, lat, val) for lon, lat, val in samples if val is not None]
+    if not valid or max(v for _, _, v in valid) < min_threshold:
+        return False
+
+    x0, y0, x1, y1 = map_box
+    step = 4
+    gw = max(1, (x1 - x0) // step)
+    gh = max(1, (y1 - y0) // step)
+
+    px_pts = np.array([proj.pt(lon, lat) for lon, lat, _ in valid], dtype=np.float32)
+    vals = np.array([val for _, _, val in valid], dtype=np.float32)
+
+    xs = np.linspace(x0 + step / 2.0, x1 - step / 2.0, gw, dtype=np.float32)
+    ys = np.linspace(y0 + step / 2.0, y1 - step / 2.0, gh, dtype=np.float32)
+    gx, gy = np.meshgrid(xs, ys)
+
+    dx = gx[:, :, None] - px_pts[None, None, :, 0]
+    dy = gy[:, :, None] - px_pts[None, None, :, 1]
+    dist2 = dx * dx + dy * dy + 180.0
+    w = 1.0 / (dist2 ** 1.35)
+    grid = np.sum(w * vals[None, None, :], axis=2) / np.sum(w, axis=2)
+
+    # Smooth translucent RGBA field
+    rgba = np.zeros((gh, gw, 4), dtype=np.uint8)
+    mask_hi = grid >= min_threshold
+    if not np.any(mask_hi):
+        return False
+
+    t = np.clip((grid - min_threshold) / max(15.0, 35.0 - min_threshold), 0.0, 1.0)
+    rgba[:, :, 0] = np.where(mask_hi, (color_low[0] * (1.0 - t) + color_high[0] * t).astype(np.uint8), 0)
+    rgba[:, :, 1] = np.where(mask_hi, (color_low[1] * (1.0 - t) + color_high[1] * t).astype(np.uint8), 0)
+    rgba[:, :, 2] = np.where(mask_hi, (color_low[2] * (1.0 - t) + color_high[2] * t).astype(np.uint8), 0)
+    rgba[:, :, 3] = np.where(mask_hi, (72 + 88 * t).astype(np.uint8), 0)
+
+    # Crisp contour edge at min_threshold (and 15% if reached)
+    for lvl, edge_col in ((min_threshold, (103, 232, 249, 235)), (15.0, (232, 121, 249, 245))):
+        above = grid >= lvl
+        if not np.any(above):
+            continue
+        edge = np.zeros_like(above)
+        edge[1:, :] |= above[1:, :] ^ above[:-1, :]
+        edge[:, 1:] |= above[:, 1:] ^ above[:, :-1]
+        rgba[edge] = edge_col
+
+    field_img = Image.fromarray(rgba, mode="RGBA").resize((x1 - x0, y1 - y0), Image.Resampling.BILINEAR)
+    overlay.alpha_composite(field_img, dest=(x0, y0))
+    return True
+
+
+def fetch_noaa_cpc_overlay(
+    proj: MapProjector,
+    map_box: tuple[int, int, int, int],
+    layer_id: int = 0,
+    timeout: int = 12,
+) -> tuple[Image.Image, tuple[int, int]] | None:
+    """Fetch official NWS / NOAA CPC 8-14 Day transparent PNG filling the full map_box edge-to-edge."""
+    x0, y0, x1, y1 = map_box
+    w = max(64, int(x1 - x0))
+    h = max(64, int(y1 - y0))
+    # Inverse-project map_box corners to exact EPSG:4326 bounds so there are zero left/right seams
+    lon_min = math.degrees(proj.mx0 + (x0 - proj.pad_x) / proj.scale)
+    lon_max = math.degrees(proj.mx0 + (x1 - proj.pad_x) / proj.scale)
+    my_top = proj.my0 + (y0 - proj.pad_y) / proj.scale
+    my_bot = proj.my0 + (y1 - proj.pad_y) / proj.scale
+    lat_max = math.degrees(2.0 * math.atan(math.exp(-my_top)) - math.pi / 2.0)
+    lat_min = math.degrees(2.0 * math.atan(math.exp(-my_bot)) - math.pi / 2.0)
+    url = (
+        "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_8_14_day_outlk/MapServer/export?"
+        f"bbox={lon_min:.4f},{lat_min:.4f},{lon_max:.4f},{lat_max:.4f}&bboxSR=4326&imageSR=3857"
+        f"&size={w},{h}&layers=show:{layer_id}&transparent=true&format=png32&f=image"
+    )
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "HeelerFBPoster/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+        img = Image.open(io.BytesIO(raw)).convert("RGBA")
+        # Soften opacity so 75 Arkansas counties & city pills stay ultra-readable
+        alpha = img.getchannel("A").point(lambda a: int(a * 0.42))
+        img.putalpha(alpha)
+        return img, (x0, y0)
+    except Exception as exc:
+        print(f"[fb-poster] NOAA CPC overlay fetch skipped: {exc}", file=sys.stderr)
+        return None
+
+
+def draw_map_legend(
+    d: ImageDraw.ImageDraw,
+    map_box: tuple[int, int, int, int],
+    items: list[tuple[tuple[int, int, int], str]],
+) -> None:
+    """Compact translucent legend bar pinned cleanly at the bottom-left of the map panel."""
+    x0, _, _, y1 = map_box
+    f = load_font(12, bold=True)
+    cur_x = x0 + 14
+    total_w = 16
+    for _, label in items:
+        bb = d.textbbox((0, 0), label, font=f)
+        total_w += 18 + (bb[2] - bb[0]) + 16
+    ly0 = y1 - 34
+    ly1 = y1 - 8
+    d.rounded_rectangle((x0 + 8, ly0, min(x0 + 8 + total_w, map_box[2] - 8), ly1), radius=8, fill=(9, 14, 26, 225), outline=(71, 85, 105, 220), width=1)
+    for col, label in items:
+        d.rounded_rectangle((cur_x, ly0 + 7, cur_x + 12, ly0 + 19), radius=3, fill=(*col, 235), outline=(255, 255, 255, 200), width=1)
+        d.text((cur_x + 17, ly0 + 5), label, fill=(226, 232, 240, 255), font=f)
+        bb = d.textbbox((0, 0), label, font=f)
+        cur_x += 17 + (bb[2] - bb[0]) + 16
+
+
 def render_severe_graphic(
     severe_payload: dict[str, Any],
     mode_label: str,
@@ -538,9 +658,9 @@ def render_severe_graphic(
         badge_color=(180, 83, 9) if is_extended else (185, 28, 28),
         title=headline,
         subtitle=(
-            "Greater Uncertainty Past Days 1–3 · Official SPC + 3-Center Global Consensus (ECMWF · GFS · GEM)"
+            "Official NWS / NOAA SPC + Heeler 3-Center Model Ensemble (ECMWF · GFS · GEM) · Higher Uncertainty Past Days 1–3"
             if is_extended
-            else "Official NOAA SPC Polygons + Independent 0%–90% Probabilities · Live RAP/REFS Ingredients"
+            else "Official NWS / NOAA SPC Polygons + Heeler Multi-Model Ensemble Probabilities · Live RAP/REFS Ingredients"
         ),
         footer_right="heelerwn.com/severe",
     )
@@ -550,7 +670,7 @@ def render_severe_graphic(
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
 
-    # Draw SPC polygons if present
+    # Layer 1: Official NWS / NOAA SPC polygons
     spc_geo = severe_payload.get("spc_geojson") if is_extended else (severe_payload.get("spc_overlays") or {}).get("categorical")
     if isinstance(spc_geo, dict):
         for feat in spc_geo.get("features", []):
@@ -558,65 +678,143 @@ def render_severe_graphic(
             label = str(props.get("LABEL") or props.get("label") or props.get("LABEL2") or "").upper()
             dn = int(props.get("DN") or 0)
             if is_extended:
-                fill = (235, 135, 45, 155) if dn >= 30 else (244, 208, 63, 135)
-                outline = (255, 210, 80, 230)
+                fill = (235, 135, 45, 130) if dn >= 30 else (244, 208, 63, 115)
+                outline = (255, 210, 80, 235)
             else:
-                fill = SPC_COLORS.get(label, (244, 208, 63, 110))
+                fill = SPC_COLORS.get(label, (244, 208, 63, 105))
                 outline = (fill[0], fill[1], fill[2], 235)
             for ring in iter_geojson_rings(feat.get("geometry") or {}):
                 pts = [proj.pt(lon, lat) for lon, lat in ring]
                 if len(pts) >= 3:
                     od.polygon(pts, fill=fill, outline=outline)
+                    od.line(pts + [pts[0]], fill=outline, width=3)
 
-    # Plot top Arkansas city probabilities
-    pts_list = [p for p in (severe_payload.get("points") or []) if p.get("in_arkansas", True)]
-    chosen_names = {"Little Rock", "Fayetteville", "Fort Smith", "Jonesboro", "Hot Springs", "Pine Bluff", "Texarkana", "El Dorado", "Harrison", "Beebe"}
+    # Layer 2: Heeler Model Ensemble translucent contour overlay
+    all_pts = severe_payload.get("points") or []
+    pts_list = [p for p in all_pts if p.get("in_arkansas", True)]
+    if is_extended:
+        ens_samples = [
+            (
+                float(p["lon"]),
+                float(p["lat"]),
+                float(
+                    max(
+                        int(p.get("model_consensus_prob_pct") or 0),
+                        int(p.get("euro_prob_pct") or 0),
+                        int(p.get("gfs_prob_pct") or 0),
+                        int(p.get("gem_prob_pct") or 0),
+                    )
+                ),
+            )
+            for p in all_pts
+            if p.get("lon") is not None and p.get("lat") is not None
+        ]
+    else:
+        ens_samples = [
+            (
+                float(p["lon"]),
+                float(p["lat"]),
+                float(
+                    max(
+                        int(p.get("tornado_prob_pct") or 0),
+                        int(p.get("wind_prob_pct") or 0),
+                        int(p.get("hail_prob_pct") or 0),
+                    )
+                ),
+            )
+            for p in all_pts
+            if p.get("lon") is not None and p.get("lat") is not None
+        ]
+    draw_ensemble_idw_layer(overlay, proj, map_box, ens_samples, min_threshold=5.0)
+
+    # Plot top Arkansas city probabilities (showing BOTH NWS SPC & Heeler Ensemble clearly)
+    od = ImageDraw.Draw(overlay)
+    city_offsets = {
+        "Fayetteville": (-14, -4),
+        "Harrison": (16, -12),
+        "Jonesboro": (4, 0),
+        "Fort Smith": (8, 4),
+        "Beebe": (34, -22),
+        "Little Rock": (12, 2),
+        "Hot Springs": (-38, 22),
+        "Pine Bluff": (38, 24),
+        "Texarkana": (-12, -16),
+        "El Dorado": (42, -16),
+    }
     for pt in pts_list:
-        if pt.get("name") not in chosen_names:
+        cname = pt.get("name")
+        if cname not in city_offsets:
             continue
+        dx, dy = city_offsets[cname]
         px, py = proj.pt(float(pt["lon"]), float(pt["lat"]))
         if is_extended:
-            val = f"{int(pt.get('heeler_prob_pct') or pt.get('combined_prob_pct') or 0)}%"
-            vcol = (251, 191, 36)
+            spc_p = int(pt.get("spc_prob_pct") or 0)
+            ens_p = int(pt.get("model_consensus_prob_pct") or 0)
+            peak_m = max(ens_p, int(pt.get("euro_prob_pct") or 0), int(pt.get("gfs_prob_pct") or 0), int(pt.get("gem_prob_pct") or 0))
+            if spc_p > 0 or peak_m > 0:
+                val = f"SPC {spc_p}% · Ens {peak_m}%"
+            else:
+                val = "0%"
+            vcol = (251, 191, 36) if spc_p >= 15 else ((103, 232, 249) if peak_m >= 5 else (203, 213, 225))
+            bcol = (250, 204, 21, 225) if spc_p >= 15 else (56, 189, 248, 215)
         else:
             tor = int(pt.get("tornado_prob_pct") or 0)
             wnd = int(pt.get("wind_prob_pct") or 0)
             hil = int(pt.get("hail_prob_pct") or 0)
             cat = str(pt.get("spc_category") or "NONE").upper()
             top = max(tor, wnd, hil)
-            val = f"{cat} · {top}%" if cat not in ("NONE", "TSTM") else f"{top}% risk"
+            val = f"{cat} · Ens {top}%" if cat not in ("NONE", "TSTM") else f"Ens {top}%"
             vcol = (248, 113, 113) if top >= 25 else (251, 191, 36)
-        draw_city_pill(od, px, py, pt["name"], val, val_color=vcol, border_color=(248, 113, 113, 210))
+            bcol = (248, 113, 113, 215)
+        draw_city_pill(od, px + dx, py + dy, cname, val, val_color=vcol, border_color=bcol)
 
+    draw_map_legend(
+        od,
+        map_box,
+        [
+            ((244, 208, 63), "Official NWS / NOAA SPC"),
+            ((56, 189, 248), "Heeler Model Ensemble (ECMWF · GFS · GEM)" if is_extended else "Heeler Multi-Model Ensemble"),
+        ],
+    )
     composite_clipped(canvas, overlay, map_box)
 
-    # Right panel
+    # Right panel — explicit side-by-side NWS SPC vs Heeler Model Ensemble comparison
     d = ImageDraw.Draw(canvas)
     d.rounded_rectangle((764, 132, 1164, 572), radius=18, fill=(24, 20, 34), outline=(100, 48, 62), width=2)
-    f_sec = load_font(15, bold=True)
-    f_body = load_font(16, bold=False)
+    f_sec = load_font(14, bold=True)
+    f_body = load_font(15, bold=False)
     f_small = load_font(14, bold=False)
 
-    d.text((788, 152), "HAZARD SUMMARY", fill=(248, 113, 113), font=f_sec)
+    d.text((788, 148), "NWS SPC VS. HEELER ENSEMBLE", fill=(248, 113, 113), font=f_sec)
     if is_extended:
-        d.text((788, 182), f"Window: {severe_payload.get('day_label', mode_label)}", fill=(248, 250, 252), font=load_font(22, bold=True))
-        d.text((788, 216), f"SPC Day 4–8: {severe_payload.get('spc_status', 'Monitoring')}", fill=(251, 191, 36), font=f_body)
-        d.text((788, 244), f"3-Center Consensus Peak: {severe_payload.get('heeler_max_prob_pct', 0)}%", fill=(226, 232, 240), font=f_body)
-        d.text((788, 272), f"Model Agreement: {severe_payload.get('model_agreement', 'Moderate')}", fill=(148, 163, 184), font=f_body)
+        d.text((788, 174), f"Window: {severe_payload.get('day_label', mode_label)}", fill=(248, 250, 252), font=load_font(21, bold=True))
+        d.rounded_rectangle((788, 206, 1140, 240), radius=8, fill=(66, 48, 18), outline=(244, 208, 63), width=1)
+        d.text((800, 214), f"Official NWS SPC: {severe_payload.get('spc_status', 'Monitoring')}", fill=(254, 240, 138), font=load_font(14, bold=True))
+
+        euro_p = int(severe_payload.get("euro_max_prob_pct") or 0)
+        gfs_p = int(severe_payload.get("gfs_max_prob_pct") or 0)
+        gem_p = int(severe_payload.get("gem_max_prob_pct") or 0)
+        hlr_p = int(severe_payload.get("heeler_max_prob_pct") or 0)
+        d.rounded_rectangle((788, 248, 1140, 304), radius=8, fill=(18, 38, 56), outline=(56, 189, 248), width=1)
+        d.text((800, 256), f"Heeler 3-Center Ensemble: {hlr_p}% Combined", fill=(125, 211, 252), font=load_font(14, bold=True))
+        d.text((800, 278), f"ECMWF {euro_p}% · GFS {gfs_p}% · GEM {gem_p}% ({severe_payload.get('model_agreement', 'Low')})", fill=(203, 213, 225), font=load_font(13, bold=False))
         disc = str(severe_payload.get("summary") or "Extended severe signal detected; track daily updates as higher-resolution models come into range.")
     else:
         max_tor = max((int(p.get("tornado_prob_pct") or 0) for p in pts_list), default=0)
         max_wnd = max((int(p.get("wind_prob_pct") or 0) for p in pts_list), default=0)
         max_hil = max((int(p.get("hail_prob_pct") or 0) for p in pts_list), default=0)
-        d.text((788, 184), f"Peak Tornado Prob: {max_tor}%", fill=(248, 113, 113), font=load_font(20, bold=True))
-        d.text((788, 216), f"Peak Wind Prob: {max_wnd}%", fill=(251, 191, 36), font=load_font(20, bold=True))
-        d.text((788, 248), f"Peak Hail Prob: {max_hil}%", fill=(56, 189, 248), font=load_font(20, bold=True))
+        top_cat = max(pts_list, key=lambda p: SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0), default={}).get("spc_category", "NONE")
+        d.rounded_rectangle((788, 176, 1140, 212), radius=8, fill=(66, 48, 18), outline=(244, 208, 63), width=1)
+        d.text((800, 185), f"Official NWS SPC: {SPC_LABELS.get(str(top_cat).upper(), str(top_cat))}", fill=(254, 240, 138), font=load_font(14, bold=True))
+        d.rounded_rectangle((788, 222, 1140, 294), radius=8, fill=(18, 38, 56), outline=(56, 189, 248), width=1)
+        d.text((800, 230), "Heeler Multi-Model Ensemble Peaks:", fill=(125, 211, 252), font=load_font(14, bold=True))
+        d.text((800, 252), f"Tornado {max_tor}% · Wind {max_wnd}% · Hail {max_hil}%", fill=(248, 250, 252), font=load_font(16, bold=True))
         disc = str(severe_payload.get("ai_discussion") or "Review live radar, county alerts, and timing breakdown at heelerwn.com/severe.")
 
-    d.line((788, 304, 1140, 304), fill=(72, 42, 56), width=1)
-    d.text((788, 318), "FORECASTER BRIEFING", fill=(251, 191, 36), font=f_sec)
-    y_txt = 344
-    for line in wrap_text(d, disc.replace("\n", " ")[:320], f_small, 352, max_lines=8):
+    d.line((788, 316, 1140, 316), fill=(72, 42, 56), width=1)
+    d.text((788, 326), "FORECASTER BRIEFING", fill=(251, 191, 36), font=f_sec)
+    y_txt = 350
+    for line in wrap_text(d, disc.replace("\n", " ")[:300], f_small, 352, max_lines=7):
         d.text((788, y_txt), line, fill=(226, 232, 240), font=f_small)
         y_txt += 21
 
@@ -729,8 +927,31 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
     map_box = (36, 132, 740, 572)
     proj = draw_arkansas_base(canvas, map_box)
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-    od = ImageDraw.Draw(overlay)
 
+    # Layer 1: Official NWS / NOAA CPC 8-14 Day Outlook transparent overlay
+    cpc_layer = fetch_noaa_cpc_overlay(proj, map_box, layer_id=0)
+    if cpc_layer is not None:
+        cpc_img, cpc_xy = cpc_layer
+        overlay.alpha_composite(cpc_img, dest=cpc_xy)
+
+    # Layer 2: Heeler 203-member ensemble snow contour shading (if any >=10% snow odds)
+    if snow.get("points"):
+        snow_samples = [
+            (float(p["lon"]), float(p["lat"]), float(p.get("prob_dusting_pct") or 0))
+            for p in snow.get("points", [])
+            if p.get("lon") is not None and p.get("lat") is not None
+        ]
+        draw_ensemble_idw_layer(
+            overlay,
+            proj,
+            map_box,
+            snow_samples,
+            min_threshold=10.0,
+            color_low=(96, 165, 250),
+            color_high=(191, 219, 254),
+        )
+
+    od = ImageDraw.Draw(overlay)
     lr_offsets = {
         "Fayetteville": (-14, -4),
         "Harrison": (16, -12),
@@ -739,8 +960,8 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
         "Little Rock": (4, -6),
         "Hot Springs": (-26, 12),
         "Pine Bluff": (26, 18),
-        "Texarkana": (12, 0),
-        "El Dorado": (16, 0),
+        "Texarkana": (12, -10),
+        "El Dorado": (16, -16),
     }
     if snow.get("points"):
         by_name = {pt.get("name"): pt for pt in snow.get("points", [])}
@@ -762,6 +983,14 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
             px, py = proj.pt(lon, lat)
             draw_city_pill(od, px + dx, py + dy, name, f"{lr.get('temp_trend_pct', 50)}% signal")
 
+    draw_map_legend(
+        od,
+        map_box,
+        [
+            ((249, 115, 22), "Official NWS / NOAA CPC 8–14d"),
+            ((96, 165, 250), f"Heeler {lr.get('ensemble_member_count', 203)}-Member Ensemble"),
+        ],
+    )
     composite_clipped(canvas, overlay, map_box)
 
     d = ImageDraw.Draw(canvas)
@@ -926,10 +1155,11 @@ def build_severe_post(force_preview: bool = False) -> tuple[str, Path, int, str]
         headline = f"Arkansas Extended Severe Watch — {mode_label}"
         facts = (
             f"Extended Window: {mode_label} ({payload.get('date', '')})\n"
-            f"SPC Day 4–8 Status: {payload.get('spc_status', '')} (max {payload.get('spc_max_prob_pct', 0)}%)\n"
-            f"3-Center Consensus Peak: {payload.get('heeler_max_prob_pct', 0)}% (Agreement: {payload.get('model_agreement', '')})\n"
+            f"Official NWS / NOAA SPC Day 4–8 Outlook: {payload.get('spc_status', '')} (max {payload.get('spc_max_prob_pct', 0)}%)\n"
+            f"Heeler 3-Center Global Model Ensemble: {payload.get('heeler_max_prob_pct', 0)}% combined peak "
+            f"(ECMWF IFS {payload.get('euro_max_prob_pct', 0)}%, NOAA GFS {payload.get('gfs_max_prob_pct', 0)}%, Canadian GEM {payload.get('gem_max_prob_pct', 0)}% — Model Agreement: {payload.get('model_agreement', '')})\n"
             f"Summary: {payload.get('summary', '')}\n"
-            "IMPORTANT: Clearly note that uncertainty is much higher past Days 1–3.\n"
+            "IMPORTANT: Explicitly compare BOTH the Official NWS/SPC outlook AND our Heeler 3-center model ensemble (ECMWF, GFS, GEM), and clearly note that uncertainty is much higher past Days 1–3.\n"
             "Required link at end: https://heelerwn.com/severe"
         )
     else:
