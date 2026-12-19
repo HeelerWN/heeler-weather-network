@@ -145,8 +145,66 @@ function writeSavedLocation(loc: SavedLocation | null): void {
   }
 }
 
+function slugifyPlace(name: string, state = 'AR'): string {
+  const base = name
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  const st = state.toLowerCase().trim() || 'ar';
+  return base.endsWith(`-${st}`) ? base : `${base}-${st}`;
+}
+
+const PATH_TO_TAB: Record<string, TabId> = {
+  '/': 'home',
+  '/precip': 'precip',
+  '/precipitation': 'precip',
+  '/severe': 'severe',
+  '/severe-weather': 'severe',
+  '/long-range': 'longrange',
+  '/longrange': 'longrange',
+  '/drought': 'drought',
+  '/wildfire': 'wildfire',
+  '/burn-bans': 'wildfire',
+  '/about': 'about',
+  '/learn': 'learn',
+  '/feedback': 'feedback',
+};
+
+const TAB_TO_PATH: Record<TabId, string> = {
+  home: '/',
+  precip: '/precip',
+  severe: '/severe',
+  longrange: '/long-range',
+  drought: '/drought',
+  wildfire: '/wildfire',
+  about: '/about',
+  learn: '/learn',
+  feedback: '/feedback',
+};
+
+function parseWeatherPathSlug(): string | null {
+  if (typeof window === 'undefined') return null;
+  const m = window.location.pathname.toLowerCase().match(/^\/weather\/([a-z0-9-]+)\/?$/);
+  return m ? m[1] : null;
+}
+
+function resolveSlugPlace(slug: string): (typeof ARKANSAS_PLACES)[number] | null {
+  const s = slug.toLowerCase().trim();
+  const byHub = ARKANSAS_PLACES.find((p) => p.hubId && p.hubId.toLowerCase() === s);
+  if (byHub) return byHub;
+  let best: (typeof ARKANSAS_PLACES)[number] | null = null;
+  for (const p of ARKANSAS_PLACES) {
+    if (slugifyPlace(p.name, p.state) === s) {
+      if (!best || p.tier < best.tier) best = p;
+    }
+  }
+  return best;
+}
+
 function hasExplicitUrlLocation(): boolean {
   if (typeof window === 'undefined') return false;
+  if (parseWeatherPathSlug()) return true;
   const sp = new URLSearchParams(window.location.search);
   if (sp.get('loc')) return true;
   const lat = Number(sp.get('lat'));
@@ -224,20 +282,23 @@ export function App() {
 
   const [activeTab, setActiveTab] = useState<TabId>(() => {
     if (typeof window !== 'undefined') {
-      const t = new URLSearchParams(window.location.search).get('tab');
+      const spTab = new URLSearchParams(window.location.search).get('tab');
       if (
-        t === 'home' ||
-        t === 'precip' ||
-        t === 'severe' ||
-        t === 'longrange' ||
-        t === 'drought' ||
-        t === 'wildfire' ||
-        t === 'about' ||
-        t === 'learn' ||
-        t === 'feedback'
+        spTab === 'home' ||
+        spTab === 'precip' ||
+        spTab === 'severe' ||
+        spTab === 'longrange' ||
+        spTab === 'drought' ||
+        spTab === 'wildfire' ||
+        spTab === 'about' ||
+        spTab === 'learn' ||
+        spTab === 'feedback'
       ) {
-        return t;
+        return spTab;
       }
+      const cleanPath = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
+      if (cleanPath.startsWith('/weather/')) return 'home';
+      if (PATH_TO_TAB[cleanPath]) return PATH_TO_TAB[cleanPath];
     }
     return 'home';
   });
@@ -248,6 +309,11 @@ export function App() {
   );
   const [selectedLoc, setSelectedLoc] = useState<string>(() => {
     if (typeof window !== 'undefined') {
+      const slug = parseWeatherPathSlug();
+      if (slug) {
+        const place = resolveSlugPlace(slug);
+        if (place?.hubId) return place.hubId;
+      }
       const l = new URLSearchParams(window.location.search).get('loc');
       if (l) return l;
     }
@@ -263,6 +329,14 @@ export function App() {
     county?: string;
   } | null>(() => {
     if (typeof window !== 'undefined') {
+      const slug = parseWeatherPathSlug();
+      if (slug) {
+        const place = resolveSlugPlace(slug);
+        if (place && !place.hubId) {
+          return { lat: place.lat, lon: place.lon, label: place.name, county: place.county };
+        }
+        return null;
+      }
       const sp = new URLSearchParams(window.location.search);
       const lat = Number(sp.get('lat'));
       const lon = Number(sp.get('lon'));
@@ -425,25 +499,87 @@ export function App() {
     safeStorageSet('heeler_view_mode', viewMode);
   }, [isDesktopApp, viewMode]);
 
-  // Keep browser URL cleanly synced so any hometown forecast or tab can be bookmarked or shared
+  // Keep browser URL cleanly synced (clean SEO paths on web, query params inside Tauri desktop)
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    if (isDesktopApp) {
+      const sp = new URLSearchParams();
+      if (customCoords) {
+        sp.set('lat', customCoords.lat.toFixed(4));
+        sp.set('lon', customCoords.lon.toFixed(4));
+        if (customCoords.label) sp.set('label', customCoords.label);
+        if (customCoords.county) sp.set('county', customCoords.county);
+      } else if (selectedLoc !== 'beebe-ar') {
+        sp.set('loc', selectedLoc);
+      }
+      if (activeTab !== 'home') sp.set('tab', activeTab);
+      const qs = sp.toString();
+      const nextUrl = qs ? `${window.location.pathname}?${qs}` : window.location.pathname;
+      window.history.replaceState(null, '', nextUrl);
+      return;
+    }
+
+    let nextPath = TAB_TO_PATH[activeTab] || '/';
     const sp = new URLSearchParams();
-    if (customCoords) {
-      sp.set('lat', customCoords.lat.toFixed(4));
-      sp.set('lon', customCoords.lon.toFixed(4));
-      if (customCoords.label) sp.set('label', customCoords.label);
-      if (customCoords.county) sp.set('county', customCoords.county);
-    } else if (selectedLoc !== 'beebe-ar') {
-      sp.set('loc', selectedLoc);
+
+    if (activeTab === 'home') {
+      if (customCoords) {
+        if (customCoords.label) {
+          const slug = slugifyPlace(customCoords.label, 'AR');
+          if (resolveSlugPlace(slug)) {
+            nextPath = `/weather/${slug}`;
+          } else {
+            sp.set('lat', customCoords.lat.toFixed(4));
+            sp.set('lon', customCoords.lon.toFixed(4));
+            sp.set('label', customCoords.label);
+            if (customCoords.county) sp.set('county', customCoords.county);
+          }
+        } else {
+          sp.set('lat', customCoords.lat.toFixed(4));
+          sp.set('lon', customCoords.lon.toFixed(4));
+        }
+      } else if (selectedLoc && selectedLoc !== 'beebe-ar') {
+        nextPath = `/weather/${selectedLoc}`;
+      } else if (window.location.pathname.toLowerCase() === '/weather/beebe-ar') {
+        nextPath = '/weather/beebe-ar';
+      }
     }
-    if (activeTab !== 'home') {
-      sp.set('tab', activeTab);
-    }
+
     const qs = sp.toString();
-    const nextUrl = qs ? `${window.location.pathname}?${qs}` : window.location.pathname;
-    window.history.replaceState(null, '', nextUrl);
-  }, [selectedLoc, customCoords, activeTab]);
+    const nextUrl = qs ? `${nextPath}?${qs}` : nextPath;
+    if (`${window.location.pathname}${window.location.search}` !== nextUrl) {
+      window.history.replaceState(null, '', nextUrl);
+    }
+
+    // Keep document title & canonical URL synchronized with active view for browsers & JS crawlers
+    const locName = homeData
+      ? `${homeData.location.name}, ${homeData.location.state}`
+      : customCoords?.label
+      ? `${customCoords.label}, AR`
+      : locations.find((l) => l.id === selectedLoc)
+      ? `${locations.find((l) => l.id === selectedLoc)!.name}, ${locations.find((l) => l.id === selectedLoc)!.state}`
+      : 'Arkansas';
+
+    const titleByTab: Record<TabId, string> = {
+      home:
+        nextPath.startsWith('/weather/')
+          ? `${locName} Weather Forecast & Live NEXRAD Radar | Heeler Weather Network`
+          : 'Heeler Weather Network — Arkansas AI Probabilistic Weather & Live Radar',
+      precip: 'Arkansas Precipitation, Rainfall & Snowfall Forecast | Heeler Weather Network',
+      severe: 'Arkansas Severe Weather Outlook (SPC Day 1–8 & 3km REFS) | Heeler Weather Network',
+      longrange: 'Arkansas Days 8–14 Long Range & Snow Potential Outlook | Heeler Weather Network',
+      drought: 'Arkansas Drought Monitor Map (USDM D0–D4) | Heeler Weather Network',
+      wildfire: 'Arkansas Wildfire Danger & 75-County Burn Ban Map | Heeler Weather Network',
+      about: 'About Heeler Weather Network — Custom Arkansas AI Weather Models & Free Alerts',
+      learn: 'Arkansas Weather & Dual-Pol NEXRAD Radar Learning Guide | Heeler Weather Network',
+      feedback: 'Feedback & Suggestions | Heeler Weather Network',
+    };
+    document.title = titleByTab[activeTab] || titleByTab.home;
+    const canonEl = document.querySelector('link[rel="canonical"]');
+    if (canonEl) {
+      canonEl.setAttribute('href', `https://heelerwn.com${nextPath}`);
+    }
+  }, [isDesktopApp, selectedLoc, customCoords, activeTab, homeData, locations]);
 
   // Fetch lightweight 60-min cached Air Quality Index for active forecast point
   useEffect(() => {
@@ -1072,13 +1208,18 @@ export function App() {
                 </svg>
               </div>
               <div className="min-w-0">
-                <h1
-                  className={`font-editorial font-semibold ${
+                <a
+                  href="/"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setActiveTab('home');
+                  }}
+                  className={`block font-editorial font-semibold ${
                     isPhone ? 'text-base' : 'text-xl'
-                  } leading-tight tracking-tight text-[#1f1d1a] dark:text-[#f5f2eb]`}
+                  } leading-tight tracking-tight text-[#1f1d1a] dark:text-[#f5f2eb] hover:opacity-90 transition`}
                 >
                   Heeler Weather Network
-                </h1>
+                </a>
                 <p className="text-[11px] text-[#6d665b] dark:text-[#98938a] truncate">
                   {isAiLive
                     ? 'Arkansas Local Weather Desk · Statewide + 50-Mile Coverage'

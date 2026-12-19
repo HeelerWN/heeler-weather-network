@@ -14,6 +14,497 @@ export interface Env {
   ORIGIN_API_URL: string;
   ORIGIN_TIMEOUT_MS: string;
   NWS_USER_AGENT: string;
+  ASSETS?: { fetch(input: Request | string): Promise<Response> };
+}
+
+interface SeoRouteMeta {
+  title: string;
+  description: string;
+  canonical: string;
+  h1: string;
+  intro: string;
+  jsonLd: Record<string, unknown>;
+}
+
+const SITE_ORIGIN = "https://heelerwn.com";
+const STATE_NAMES: Record<string, string> = {
+  ar: "Arkansas",
+  mo: "Missouri",
+  tn: "Tennessee",
+  ms: "Mississippi",
+  la: "Louisiana",
+  tx: "Texas",
+  ok: "Oklahoma",
+};
+const SPECIAL_CITY_TOKENS: Record<string, string> = {
+  de: "De",
+  van: "Van",
+  st: "St.",
+  mt: "Mt.",
+  mcgehee: "McGehee",
+  mcrae: "McRae",
+  mccrory: "McCrory",
+  mcnab: "McNab",
+  mcneil: "McNeil",
+  dequeen: "De Queen",
+  dewitt: "DeWitt",
+  eldorado: "El Dorado",
+};
+
+function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function safeJsonLd(obj: Record<string, unknown>): string {
+  return JSON.stringify(obj).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+}
+
+function parseWeatherSlug(rawSlug: string): {
+  slug: string;
+  city: string;
+  stateCode: string;
+  stateName: string;
+  county?: string;
+  lat?: number;
+  lon?: number;
+} | null {
+  const slug = rawSlug.trim().toLowerCase();
+  if (!slug || slug.length > 72 || !/^[a-z0-9-]+$/.test(slug)) return null;
+  const hub = HUB_COORDS[slug];
+  if (hub) {
+    return {
+      slug,
+      city: hub.name,
+      stateCode: "AR",
+      stateName: "Arkansas",
+      county: hub.county,
+      lat: hub.lat,
+      lon: hub.lon,
+    };
+  }
+  const parts = slug.split("-").filter(Boolean);
+  if (parts.length < 2) return null;
+  const maybeState = parts[parts.length - 1];
+  const stateName = STATE_NAMES[maybeState];
+  if (!stateName) return null;
+  const cityTokens = parts.slice(0, -1).map((tok) => {
+    if (SPECIAL_CITY_TOKENS[tok]) return SPECIAL_CITY_TOKENS[tok];
+    return tok.charAt(0).toUpperCase() + tok.slice(1);
+  });
+  const city = cityTokens.join(" ");
+  if (!city) return null;
+  return {
+    slug,
+    city,
+    stateCode: maybeState.toUpperCase(),
+    stateName,
+  };
+}
+
+function resolveSeoMetadata(url: URL): SeoRouteMeta {
+  const path = url.pathname.replace(/\/+$/, "") || "/";
+  const tabParam = (url.searchParams.get("tab") || "").trim().toLowerCase();
+  const locParam = (url.searchParams.get("loc") || "").trim().toLowerCase();
+
+  const websiteGraph: Record<string, unknown>[] = [
+    {
+      "@type": "WebSite",
+      "@id": `${SITE_ORIGIN}/#website`,
+      url: `${SITE_ORIGIN}/`,
+      name: "Heeler Weather Network",
+      description:
+        "Independent 100% free & zero-tracker AI-calibrated probabilistic weather forecasting for Arkansas and the 50-mile border buffer.",
+      inLanguage: "en-US",
+    },
+    {
+      "@type": "Organization",
+      "@id": `${SITE_ORIGIN}/#organization`,
+      name: "Heeler Weather Network",
+      url: `${SITE_ORIGIN}/`,
+      description:
+        "Independent open-data Arkansas weather intelligence powered by local FOSS meteorological AI, multi-center ensembles, NEXRAD Level II dual radar, and GOES-19 satellite.",
+    },
+  ];
+
+  // Clean city weather pages: /weather/<slug> or legacy /?loc=<slug> (when no explicit non-home tab)
+  let weatherSlug: string | null = null;
+  if (path.startsWith("/weather/")) {
+    weatherSlug = decodeURIComponent(path.slice("/weather/".length)).split("/")[0] || null;
+  } else if (path === "/" && locParam && (!tabParam || tabParam === "home")) {
+    weatherSlug = locParam;
+  }
+
+  if (weatherSlug) {
+    const place = parseWeatherSlug(weatherSlug);
+    if (place) {
+      const placeLabel = `${place.city}, ${place.stateCode}`;
+      const countyNote = place.county ? ` (${place.county} County)` : "";
+      const canonical = `${SITE_ORIGIN}/weather/${place.slug}`;
+      const title = `${placeLabel} Weather Forecast, Radar & Alerts — Heeler Weather Network`;
+      const description = `Live AI-calibrated probabilistic weather forecast for ${placeLabel}${countyNote}: hour-by-hour & 7-day forecast, NEXRAD Level II dual radar, GOES-19 satellite & lightning, severe weather risk, and free NWS county alerts.`;
+      const h1 = `${placeLabel} Weather Forecast & Live Radar`;
+      const intro = `Live probabilistic weather forecast for ${placeLabel}${countyNote} powered by Heeler Weather Network: 8-model multi-center ensembles, local AI bias calibration, live NEXRAD Level II dual radar, time-synced GOES-19 satellite and GLM lightning, and zero-tracker severe weather alerts.`;
+      const placeEntity: Record<string, unknown> = {
+        "@type": "Place",
+        name: placeLabel,
+        address: {
+          "@type": "PostalAddress",
+          addressLocality: place.city,
+          addressRegion: place.stateCode,
+          addressCountry: "US",
+        },
+      };
+      if (place.lat !== undefined && place.lon !== undefined) {
+        placeEntity.geo = {
+          "@type": "GeoCoordinates",
+          latitude: place.lat,
+          longitude: place.lon,
+        };
+      }
+      return {
+        title,
+        description,
+        canonical,
+        h1,
+        intro,
+        jsonLd: {
+          "@context": "https://schema.org",
+          "@graph": [
+            ...websiteGraph,
+            {
+              "@type": "WebPage",
+              "@id": `${canonical}#webpage`,
+              url: canonical,
+              name: title,
+              description,
+              isPartOf: { "@id": `${SITE_ORIGIN}/#website` },
+              about: placeEntity,
+              inLanguage: "en-US",
+            },
+          ],
+        },
+      };
+    }
+  }
+
+  // Feature tab routes (clean paths + legacy ?tab= query fallback)
+  let routeKey = path;
+  if (path === "/" && tabParam) {
+    const tabMap: Record<string, string> = {
+      precip: "/precip",
+      severe: "/severe",
+      longrange: "/long-range",
+      "long-range": "/long-range",
+      drought: "/drought",
+      wildfire: "/wildfire",
+      about: "/about",
+      learn: "/learn",
+      feedback: "/feedback",
+    };
+    routeKey = tabMap[tabParam] || "/";
+  }
+
+  const staticRoutes: Record<
+    string,
+    { title: string; description: string; h1: string; intro: string }
+  > = {
+    "/precip": {
+      title: "Arkansas Precipitation & QPF Forecast — Heeler Weather Network",
+      description:
+        "Multi-model Arkansas rainfall, winter precipitation, and WPC Excessive Rainfall Outlook (ERO) with 8-model QPF consensus, radar accumulation, and probabilistic rain timing.",
+      h1: "Arkansas Precipitation, Rainfall & QPF Forecast",
+      intro:
+        "Hourly and multi-day Arkansas precipitation probabilities, quantitative precipitation forecasts (QPF), WPC Excessive Rainfall Outlooks, and multi-model rain/snow spread across all 75 Arkansas counties.",
+    },
+    "/severe": {
+      title: "Arkansas Severe Weather Outlook (Days 1–8) — Heeler Weather Network",
+      description:
+        "Live Arkansas severe weather probabilities for Days 1–3 and extended Days 4–8: NOAA SPC outlooks, tornado, hail & wind probabilities, mesoscale discussions, and multi-center convective consensus.",
+      h1: "Arkansas Severe Weather Probabilistic Outlook — Days 1–8",
+      intro:
+        "Independent 0%–90% Arkansas severe thunderstorm, tornado, hail, and damaging wind probabilities blended with official NOAA SPC Day 1–3 & Day 4–8 outlooks, live Mesoscale Discussions, and 3-center global severe consensus.",
+    },
+    "/long-range": {
+      title: "Arkansas Long-Range Forecast & Days 8–14 Snow Outlook — Heeler Weather Network",
+      description:
+        "Days 8–14 Arkansas ensemble temperature spread, precipitation odds, North vs. South Arkansas regional split, and seasonal winter snow potential powered by ECMWF, GFS, and GEFS ensembles.",
+      h1: "Arkansas Long-Range Ensemble Forecast & Days 8–14 Snow Potential",
+      intro:
+        "Extended Days 8–14 Arkansas weather outlook combining global ensemble temperature anomalies, North vs. South regional splits, precipitation probability contours, and seasonal snowfall potential.",
+    },
+    "/drought": {
+      title: "Arkansas Drought Monitor & Soil Moisture — Heeler Weather Network",
+      description:
+        "Current U.S. Drought Monitor conditions across all 75 Arkansas counties, precipitation departures, river stage context, and long-range drought relief probabilities.",
+      h1: "Arkansas Drought Monitor & Precipitation Departure",
+      intro:
+        "County-by-county Arkansas drought severity classifications, rainfall deficits, soil moisture trends, and multi-week precipitation outlook from open federal meteorological archives.",
+    },
+    "/wildfire": {
+      title: "Arkansas Wildfire Risk, Fire Weather & Smoke — Heeler Weather Network",
+      description:
+        "Live Arkansas fire weather outlooks, SPC critical fire zones, wind and relative humidity risk, AirNow smoke/AQI alerts, and prescribed burn awareness across Arkansas.",
+      h1: "Arkansas Wildfire Risk, Fire Weather & Smoke Outlook",
+      intro:
+        "Real-time Arkansas wildfire danger tracking combining NOAA SPC Fire Weather outlooks, surface wind and humidity forecasts, live Air Quality Index (AQI) smoke monitors, and active Red Flag Warnings.",
+    },
+    "/about": {
+      title: "About Heeler Weather Network — Open-Data Arkansas AI Weather",
+      description:
+        "Learn how Heeler Weather Network delivers 100% free, zero-tracker, open-data Arkansas weather forecasts using local FOSS AI models, NEXRAD Level II radar, GOES-19 satellite, and Cloudflare edge failover.",
+      h1: "About Heeler Weather Network",
+      intro:
+        "Heeler Weather Network is an independent, 100% free and zero-tracker weather platform for Arkansas built on open NOAA/NWS/ECMWF/NEXRAD/GOES-19 data and locally hosted open-weights meteorological AI.",
+    },
+    "/learn": {
+      title: "Learn Arkansas Meteorology & Forecasting FAQ — Heeler Weather Network",
+      description:
+        "Plain-English guide to reading NEXRAD dual-pol radar, GOES-19 satellite, severe storm CAPE/shear ingredients, multi-model ensembles, and AI probabilistic weather calibration in Arkansas.",
+      h1: "Learn Arkansas Meteorology, Radar & AI Forecasting",
+      intro:
+        "Educational guides and frequently asked questions covering NEXRAD reflectivity and velocity tilts, GOES-19 infrared/visible satellite, severe weather ingredients, ensemble snow probabilities, and open-data AI calibration.",
+    },
+    "/feedback": {
+      title: "Feedback & Bug Reports — Heeler Weather Network",
+      description:
+        "Share forecast verification observations, feature requests, or bug reports directly with Heeler Weather Network for Arkansas weather coverage.",
+      h1: "Heeler Weather Network Feedback & Forecast Reports",
+      intro:
+        "Submit ground-truth weather reports, forecast accuracy feedback, or site suggestions to help continuously improve Arkansas forecasting on Heeler Weather Network.",
+    },
+  };
+
+  if (routeKey === "/learn") {
+    const meta = staticRoutes["/learn"];
+    const canonical = `${SITE_ORIGIN}/learn`;
+    return {
+      ...meta,
+      canonical,
+      jsonLd: {
+        "@context": "https://schema.org",
+        "@graph": [
+          ...websiteGraph,
+          {
+            "@type": "WebPage",
+            "@id": `${canonical}#webpage`,
+            url: canonical,
+            name: meta.title,
+            description: meta.description,
+            isPartOf: { "@id": `${SITE_ORIGIN}/#website` },
+            inLanguage: "en-US",
+          },
+          {
+            "@type": "FAQPage",
+            "@id": `${canonical}#faq`,
+            mainEntity: [
+              {
+                "@type": "Question",
+                name: "How does Heeler Weather Network forecast Arkansas weather?",
+                acceptedAnswer: {
+                  "@type": "Answer",
+                  text: "Heeler Weather Network blends 8 open numerical weather prediction models (including HRRR, NAM, GFS, ECMWF, GEM, and NBM) with live NOAA/NWS observations, GOES-19 satellite data, and local open-weights meteorological AI calibration to output probabilistic forecasts for all 75 Arkansas counties plus a 50-mile border buffer.",
+                },
+              },
+              {
+                "@type": "Question",
+                name: "What radar and satellite data are shown on the live map?",
+                acceptedAnswer: {
+                  "@type": "Answer",
+                  text: "The live radar combines raw NEXRAD Level II dual-polarization sweeps (Reflectivity, Velocity, SRV, Correlation Coefficient, ZDR, and Spectrum Width) from Arkansas-covering sites (KLZK, KSRX, KNQA, KSHV, KSGF) with time-synced GOES-19 infrared, fog, and 0.5 km visible satellite frames plus GLM lightning strikes.",
+                },
+              },
+              {
+                "@type": "Question",
+                name: "How do the Days 4–8 severe outlook and Days 8–14 snow potential work?",
+                acceptedAnswer: {
+                  "@type": "Answer",
+                  text: "Extended severe outlooks (Days 4–8) pair official NOAA Storm Prediction Center Day 4–8 contours with a 3-center global consensus (ECMWF IFS, NOAA GFS, and Canadian GEM), while Days 8–14 snow potential tracks multi-member winter ensemble odds and North vs. South Arkansas spread with clear uncertainty badges.",
+                },
+              },
+              {
+                "@type": "Question",
+                name: "Are county severe weather alerts really free and private?",
+                acceptedAnswer: {
+                  "@type": "Answer",
+                  text: "Yes. Heeler Weather Network is 100% free with zero ads, zero third-party trackers, and zero cookies. Free county-level severe weather Web Push alerts run directly via open VAPID standards and only alert for your selected county.",
+                },
+              },
+              {
+                "@type": "Question",
+                name: "Does Heeler Weather Network replace official National Weather Service warnings?",
+                acceptedAnswer: {
+                  "@type": "Answer",
+                  text: "No. Official NOAA/National Weather Service Tornado, Severe Thunderstorm, and Flash Flood Warnings are always authoritative and are displayed directly with storm-based polygons and automatic Cloudflare edge failover.",
+                },
+              },
+            ],
+          },
+        ],
+      },
+    };
+  }
+
+  const matched = staticRoutes[routeKey];
+  if (matched) {
+    const canonical = `${SITE_ORIGIN}${routeKey}`;
+    return {
+      ...matched,
+      canonical,
+      jsonLd: {
+        "@context": "https://schema.org",
+        "@graph": [
+          ...websiteGraph,
+          {
+            "@type": "WebPage",
+            "@id": `${canonical}#webpage`,
+            url: canonical,
+            name: matched.title,
+            description: matched.description,
+            isPartOf: { "@id": `${SITE_ORIGIN}/#website` },
+            inLanguage: "en-US",
+          },
+        ],
+      },
+    };
+  }
+
+  // Homepage default
+  const title = "Heeler Weather Network — Arkansas AI Probabilistic Weather";
+  const description =
+    "Independent 100% free & zero-tracker AI-calibrated probabilistic weather forecasting for Arkansas + 50-mile border buffer: live NEXRAD Level II dual radar, time-synced GOES-19 satellite & GLM lightning, 8-model ensembles, Days 4–8 severe & Days 8–14 snow outlooks, and free county severe alerts.";
+  return {
+    title,
+    description,
+    canonical: `${SITE_ORIGIN}/`,
+    h1: "Heeler Weather Network — Arkansas AI Probabilistic Weather",
+    intro:
+      "Independent 100% free and zero-tracker AI-calibrated probabilistic weather forecasting for all 75 Arkansas counties plus a 50-mile border buffer: live NEXRAD Level II dual radar, time-synced GOES-19 satellite and GLM lightning, 8-model ensembles, Days 1–8 severe outlooks, Days 8–14 winter snow probabilities, and free county severe alerts.",
+    jsonLd: {
+      "@context": "https://schema.org",
+      "@graph": [
+        ...websiteGraph,
+        {
+          "@type": "WebApplication",
+          "@id": `${SITE_ORIGIN}/#app`,
+          name: "Heeler Weather Network",
+          url: `${SITE_ORIGIN}/`,
+          applicationCategory: "WeatherApplication",
+          operatingSystem: "Web, Linux, Windows",
+          isAccessibleForFree: true,
+          offers: {
+            "@type": "Offer",
+            price: "0",
+            priceCurrency: "USD",
+          },
+          areaServed: {
+            "@type": "State",
+            name: "Arkansas",
+          },
+        },
+      ],
+    },
+  };
+}
+
+function injectSeoIntoHtml(html: string, meta: SeoRouteMeta): string {
+  const escTitle = escapeHtml(meta.title);
+  const escDesc = escapeHtml(meta.description);
+  const escCanon = escapeHtml(meta.canonical);
+  const escH1 = escapeHtml(meta.h1);
+  const escIntro = escapeHtml(meta.intro);
+  const jsonLdStr = safeJsonLd(meta.jsonLd);
+
+  let out = html;
+  out = out.replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${escTitle}</title>`);
+  out = out.replace(
+    /<meta\s+name="description"[\s\S]*?\/>/i,
+    () => `<meta name="description" content="${escDesc}" />`
+  );
+  out = out.replace(
+    /<link\s+rel="canonical"[\s\S]*?\/>/i,
+    () => `<link rel="canonical" href="${escCanon}" />`
+  );
+  out = out.replace(
+    /<meta\s+property="og:url"[\s\S]*?\/>/i,
+    () => `<meta property="og:url" content="${escCanon}" />`
+  );
+  out = out.replace(
+    /<meta\s+property="og:title"[\s\S]*?\/>/i,
+    () => `<meta property="og:title" content="${escTitle}" />`
+  );
+  out = out.replace(
+    /<meta\s+property="og:description"[\s\S]*?\/>/i,
+    () => `<meta property="og:description" content="${escDesc}" />`
+  );
+  out = out.replace(
+    /<meta\s+name="twitter:title"[\s\S]*?\/>/i,
+    () => `<meta name="twitter:title" content="${escTitle}" />`
+  );
+  out = out.replace(
+    /<meta\s+name="twitter:description"[\s\S]*?\/>/i,
+    () => `<meta name="twitter:description" content="${escDesc}" />`
+  );
+  out = out.replace(
+    /<script\s+id="heeler-jsonld"\s+type="application\/ld\+json">[\s\S]*?<\/script>/i,
+    () => `<script id="heeler-jsonld" type="application/ld+json">${jsonLdStr}</script>`
+  );
+  out = out.replace(
+    /(<h1\s+id="seo-h1"[^>]*>)[\s\S]*?(<\/h1>)/i,
+    (_m, open: string, close: string) => `${open}${escH1}${close}`
+  );
+  out = out.replace(
+    /(<p\s+id="seo-intro"[^>]*>)[\s\S]*?(<\/p>)/i,
+    (_m, open: string, close: string) => `${open}${escIntro}${close}`
+  );
+  return out;
+}
+
+async function serveSeoHtml(request: Request, url: URL, env: Env): Promise<Response> {
+  if (!env.ASSETS) {
+    return new Response("Not Found", { status: 404 });
+  }
+  // Never rewrite static asset files (JS, CSS, images, XML, TXT, manifests)
+  const lastSeg = url.pathname.split("/").pop() || "";
+  if (lastSeg.includes(".") || (request.method !== "GET" && request.method !== "HEAD")) {
+    return env.ASSETS.fetch(request);
+  }
+
+  let assetResp = await env.ASSETS.fetch(new Request(`${url.origin}/`, { method: "GET" }));
+  if (assetResp.status >= 300 && assetResp.status < 400) {
+    const loc = assetResp.headers.get("location");
+    if (loc) {
+      assetResp = await env.ASSETS.fetch(
+        new Request(new URL(loc, url.origin).toString(), { method: "GET" })
+      );
+    }
+  }
+  if (!assetResp.ok) {
+    return env.ASSETS.fetch(request);
+  }
+  const ctype = assetResp.headers.get("content-type") || "";
+  if (!ctype.toLowerCase().includes("text/html")) {
+    return assetResp;
+  }
+
+  const rawHtml = await assetResp.text();
+  const meta = resolveSeoMetadata(url);
+  const rewritten = injectSeoIntoHtml(rawHtml, meta);
+  const headers = new Headers(assetResp.headers);
+  headers.set("Content-Type", "text/html; charset=utf-8");
+  headers.set("Cache-Control", "no-cache, no-store, must-revalidate");
+  headers.set("X-Heeler-SEO", "edge-ssr-meta");
+  headers.delete("Content-Length");
+  headers.delete("ETag");
+
+  return new Response(request.method === "HEAD" ? null : rewritten, {
+    status: 200,
+    headers,
+  });
 }
 
 const CORS_HEADERS: Record<string, string> = {
@@ -94,6 +585,11 @@ export default {
     }
 
     const url = new URL(request.url);
+
+    // Dynamic Edge SEO metadata + semantic pre-JS H1 + JSON-LD for clean HTML routes
+    if (!url.pathname.startsWith("/api/")) {
+      return serveSeoHtml(request, url, env);
+    }
 
     // Never expose localhost-only admin endpoints through the public Cloudflare edge
     if (url.pathname.startsWith("/api/admin/")) {

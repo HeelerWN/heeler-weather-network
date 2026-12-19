@@ -81,9 +81,9 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
         <div className="flex items-center gap-2.5">
           <Flame className="w-5 h-5 text-orange-500" />
           <div>
-            <h2 className="font-bold text-lg text-slate-900 dark:text-white">
+            <h1 className="font-bold text-lg text-slate-900 dark:text-white">
               Arkansas Consolidated Wildfire Risk & County Burn Ban Map
-            </h2>
+            </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Arkansas Department of Agriculture — Forestry Division {data?.as_of ? `· Updated ${data.as_of}` : ''}
             </p>

@@ -66,9 +66,9 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
         <p className="text-xs font-bold uppercase tracking-wider text-cyan-600 dark:text-cyan-400">
           About the Project
         </p>
-        <h2 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white mt-1">
+        <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white mt-1">
           Heeler Weather Network
-        </h2>
+        </h1>
         <p className="text-sm text-slate-600 dark:text-slate-300 mt-3 leading-relaxed">
           {data?.domain_description ??
             'Independent AI-calibrated probabilistic weather forecasting for the entire State of Arkansas plus a 50-mile border buffer in all directions.'}

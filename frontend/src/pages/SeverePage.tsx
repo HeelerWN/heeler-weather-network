@@ -619,7 +619,7 @@ export function SeverePage({
         <div className="flex items-center gap-2.5">
           <ShieldAlert className="w-5 h-5 text-rose-500 shrink-0" />
           <div>
-            <h2 className="font-bold text-lg text-slate-900 dark:text-white flex flex-wrap items-center gap-2">
+            <h1 className="font-bold text-lg text-slate-900 dark:text-white flex flex-wrap items-center gap-2">
               <span>
                 {isExtended
                   ? 'Severe Weather Extended Outlook — Days 4–8'
@@ -636,7 +636,7 @@ export function SeverePage({
                   </span>
                 )
               )}
-            </h2>
+            </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {isExtended
                 ? 'Hybrid Official NOAA SPC Day 4–8 Outlooks + 3-Center Global Consensus (ECMWF IFS · NOAA GFS · Canadian GEM)'

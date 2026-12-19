@@ -31,9 +31,80 @@
       name="twitter:description"
       content="Independent AI-calibrated Arkansas weather: live NEXRAD dual radar, synced GOES-19 satellite & GLM lightning, 8-model ensembles, and free county severe alerts."
     />
+    <script id="heeler-jsonld" type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "https://heelerwn.com/#website",
+            "url": "https://heelerwn.com/",
+            "name": "Heeler Weather Network",
+            "description": "Independent 100% free & zero-tracker AI-calibrated probabilistic weather forecasting for Arkansas and the 50-mile border buffer.",
+            "inLanguage": "en-US"
+          },
+          {
+            "@type": "Organization",
+            "@id": "https://heelerwn.com/#organization",
+            "name": "Heeler Weather Network",
+            "url": "https://heelerwn.com/",
+            "description": "Independent open-data Arkansas weather intelligence powered by local FOSS meteorological AI, multi-center ensembles, NEXRAD Level II dual radar, and GOES-19 satellite."
+          },
+          {
+            "@type": "WebApplication",
+            "@id": "https://heelerwn.com/#app",
+            "name": "Heeler Weather Network",
+            "url": "https://heelerwn.com/",
+            "applicationCategory": "WeatherApplication",
+            "operatingSystem": "Web, Linux, Windows",
+            "isAccessibleForFree": true,
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            },
+            "areaServed": {
+              "@type": "State",
+              "name": "Arkansas"
+            }
+          }
+        ]
+      }
+    </script>
   </head>
   <body class="bg-slate-950 text-slate-100 antialiased selection:bg-cyan-500/30">
-    <div id="root"></div>
+    <div id="root">
+      <main style="max-width:960px;margin:0 auto;padding:24px 16px;font-family:system-ui,-apple-system,sans-serif;color:#e2e8f0;background:#020617;min-height:100vh;">
+        <h1 id="seo-h1" style="font-size:1.5rem;font-weight:700;margin:0 0 8px;color:#f8fafc;">Heeler Weather Network — Arkansas AI Probabilistic Weather</h1>
+        <p id="seo-intro" style="font-size:0.95rem;line-height:1.5;margin:0 0 16px;color:#94a3b8;">Independent 100% free and zero-tracker AI-calibrated probabilistic weather forecasting for all 75 Arkansas counties plus a 50-mile border buffer: live NEXRAD Level II dual radar, time-synced GOES-19 satellite and GLM lightning, 8-model ensembles, Days 1–8 severe outlooks, Days 8–14 winter snow probabilities, and free county severe alerts.</p>
+        <nav aria-label="Heeler Weather Network Sections" style="display:flex;flex-wrap:wrap;gap:10px;font-size:0.875rem;margin-bottom:14px;">
+          <a href="/" style="color:#38bdf8;">Arkansas Forecast</a>
+          <a href="/precip" style="color:#38bdf8;">Precipitation &amp; QPF</a>
+          <a href="/severe" style="color:#38bdf8;">Severe Weather (Days 1–8)</a>
+          <a href="/long-range" style="color:#38bdf8;">Long-Range &amp; Snow (Days 8–14)</a>
+          <a href="/drought" style="color:#38bdf8;">Drought Monitor</a>
+          <a href="/wildfire" style="color:#38bdf8;">Wildfire &amp; Smoke</a>
+          <a href="/learn" style="color:#38bdf8;">Learn Meteorology &amp; FAQ</a>
+          <a href="/about" style="color:#38bdf8;">About &amp; Open Data</a>
+        </nav>
+        <nav aria-label="Arkansas Cities" style="display:flex;flex-wrap:wrap;gap:10px;font-size:0.8rem;color:#94a3b8;">
+          <a href="/weather/little-rock-ar" style="color:#7dd3fc;">Little Rock</a>
+          <a href="/weather/fayetteville-ar" style="color:#7dd3fc;">Fayetteville</a>
+          <a href="/weather/fort-smith-ar" style="color:#7dd3fc;">Fort Smith</a>
+          <a href="/weather/jonesboro-ar" style="color:#7dd3fc;">Jonesboro</a>
+          <a href="/weather/conway-ar" style="color:#7dd3fc;">Conway</a>
+          <a href="/weather/bentonville-ar" style="color:#7dd3fc;">Bentonville</a>
+          <a href="/weather/hot-springs-ar" style="color:#7dd3fc;">Hot Springs</a>
+          <a href="/weather/pine-bluff-ar" style="color:#7dd3fc;">Pine Bluff</a>
+          <a href="/weather/texarkana-ar" style="color:#7dd3fc;">Texarkana</a>
+          <a href="/weather/beebe-ar" style="color:#7dd3fc;">Beebe</a>
+          <a href="/weather/searcy-ar" style="color:#7dd3fc;">Searcy</a>
+          <a href="/weather/harrison-ar" style="color:#7dd3fc;">Harrison</a>
+          <a href="/weather/russellville-ar" style="color:#7dd3fc;">Russellville</a>
+          <a href="/weather/el-dorado-ar" style="color:#7dd3fc;">El Dorado</a>
+        </nav>
+      </main>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

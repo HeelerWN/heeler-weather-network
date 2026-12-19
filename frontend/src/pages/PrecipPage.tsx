@@ -570,9 +570,9 @@ export function PrecipPage({
         <div className="flex items-center gap-2.5">
           <CloudRain className="w-5 h-5 text-cyan-500" />
           <div>
-            <h2 className="font-bold text-lg text-slate-900 dark:text-white">
+            <h1 className="font-bold text-lg text-slate-900 dark:text-white">
               Side-by-Side Precipitation Maps (AR + 50mi Buffer)
-            </h2>
+            </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Full-map continuous accumulation bands comparing Most Likely alongside Worst-Case (90th percentile)
             </p>

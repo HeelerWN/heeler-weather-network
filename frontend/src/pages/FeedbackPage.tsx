@@ -114,9 +114,9 @@ export function FeedbackPage({ defaultLocation, viewMode }: Props) {
         <p className="text-xs font-bold uppercase tracking-wider text-cyan-600 dark:text-cyan-400">
           Community Input
         </p>
-        <h2 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white mt-1">
+        <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white mt-1">
           Suggestions &amp; Feedback
-        </h2>
+        </h1>
         <p className="text-sm text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">
           Heeler Weather Network is built for Arkansas and surrounding border communities. Share ideas for new tools,
           let us know how a forecast verified in your hometown, or report a radar or app bug — every note goes

@@ -31,9 +31,9 @@ export function DroughtPage({ data, loading, dark, viewMode, domainGeo, onSelect
         <div className="flex items-center gap-2.5">
           <SunMedium className="w-5 h-5 text-amber-500" />
           <div>
-            <h2 className="font-bold text-lg text-slate-900 dark:text-white">
+            <h1 className="font-bold text-lg text-slate-900 dark:text-white">
               Arkansas & 50-Mile Buffer — U.S. Drought Monitor
-            </h2>
+            </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {data?.published_label ?? 'Official weekly U.S. Drought Monitor (drought.gov / NDMC)'}
             </p>

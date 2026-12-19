@@ -403,13 +403,13 @@ export function HomePage({
                 {location.county} County · {location.region}
               </p>
               <div className="mt-1 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-                <h2
+                <h1
                   className={`font-editorial ${
                     isPhone ? 'text-3xl' : 'text-4xl'
                   } font-semibold tracking-tight text-[#1f1d1a] dark:text-[#f5f2eb]`}
                 >
                   {location.name}, {stateFull}
-                </h2>
+                </h1>
                 <div className="inline-flex items-center gap-1.5 text-right shrink-0">
                   <Clock className="w-3.5 h-3.5 text-[#787166] dark:text-[#98938a]" />
                   <span className="font-mono text-sm sm:text-base font-semibold text-[#2c2925] dark:text-[#e6e2da]">

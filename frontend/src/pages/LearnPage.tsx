@@ -918,9 +918,9 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
         <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#2c6e91] dark:text-[#82b8d9]">
           <GraduationCap className="w-4 h-4" /> Free Weather &amp; Radar Guide
         </div>
-        <h2 className="font-editorial text-2xl sm:text-3xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-1">
+        <h1 className="font-editorial text-2xl sm:text-3xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-1">
           Weather &amp; Radar Learning Center
-        </h2>
+        </h1>
         <p className="text-sm text-[#5e584e] dark:text-[#b4afa5] mt-2 leading-relaxed max-w-3xl">
           Learn how to read probabilistic forecasts, interpret every layer of our live NEXRAD Level II &amp; Dual-Pol
           weather radar, and explore 100% free, vetted meteorology courses from NOAA, the National Weather Service,
