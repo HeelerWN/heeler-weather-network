@@ -1,0 +1,1335 @@
+#!/usr/bin/env python3
+"""
+Heeler Weather Network — Autonomous AI Facebook Page Poster
+
+Runs locally on the Fedora 45 workstation via systemd user timer (every 5 min).
+Uses 100% FOSS Python + Pillow + NumPy + local Ollama (`heeler-met:14b-v3` with
+`heeler-met-surge:7b` overflow) + official Meta Graph API (free, $0/month).
+
+Credentials are read strictly from ~/.config/heeler-weather/facebook.env (chmod 600,
+never committed to git).
+
+Post types (all automatic with smart anti-spam cooldowns):
+  1. morning   — Daily morning Arkansas forecast briefing (~6:30–8:30 AM Central)
+  2. severe    — Severe weather outlook (SPC Day 1–3 Slight+ or Days 4–8 signal)
+  3. alert     — High-impact NWS alerts (Tornado/PDS Watch, Tornado Warning,
+                 Destructive/Considerable SVR, Flash Flood Emergency, Ice/Winter Storm)
+  4. longrange — Days 8–14 pattern shifts, holiday spotlights & winter snow potential
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime as dt
+import json
+import math
+import mimetypes
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from PIL import Image, ImageChops, ImageDraw, ImageFont
+
+# ---------------------------------------------------------------------------
+# Paths & Environment
+# ---------------------------------------------------------------------------
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DATA_GEO_DIR = REPO_ROOT / "backend-rs" / "data"
+RUNTIME_DATA_DIR = Path(
+    os.environ.get("HEELER_DATA_DIR", "/mnt/heeler-data/heeler-weather/data")
+)
+if not RUNTIME_DATA_DIR.exists():
+    RUNTIME_DATA_DIR = DATA_GEO_DIR
+
+ENV_FILE = Path.home() / ".config" / "heeler-weather" / "facebook.env"
+STATE_FILE = RUNTIME_DATA_DIR / "fb_autoposter_state.json"
+PREVIEW_DIR = RUNTIME_DATA_DIR / "fb_previews"
+
+CT = ZoneInfo("America/Chicago")
+
+API_BASE = os.environ.get("HEELER_LOCAL_API", "http://127.0.0.1:8000").rstrip("/")
+OLLAMA_PRIMARY = os.environ.get("HEELER_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+OLLAMA_SURGE = os.environ.get("HEELER_OLLAMA_SURGE_URL", "http://127.0.0.1:11435").rstrip("/")
+PRIMARY_MODEL = os.environ.get("HEELER_PRIMARY_MODEL", "heeler-met:14b-v3")
+SURGE_MODEL = os.environ.get("HEELER_SURGE_MODEL", "heeler-met-surge:7b")
+
+REGIONAL_HUBS = [
+    ("little-rock-ar", "Little Rock", 34.7465, -92.2896),
+    ("fayetteville-ar", "Fayetteville", 36.0626, -94.1574),
+    ("fort-smith-ar", "Fort Smith", 35.3859, -94.3985),
+    ("jonesboro-ar", "Jonesboro", 35.8423, -90.7043),
+    ("harrison-ar", "Harrison", 36.2298, -93.1077),
+    ("hot-springs-ar", "Hot Springs", 34.5037, -93.0552),
+    ("pine-bluff-ar", "Pine Bluff", 34.2284, -92.0032),
+    ("texarkana-ar", "Texarkana", 33.4418, -94.0377),
+    ("el-dorado-ar", "El Dorado", 33.2076, -92.6663),
+    ("beebe-ar", "Beebe", 35.0726, -91.8915),
+]
+
+SPC_RANK = {
+    "NONE": 0,
+    "TSTM": 0,
+    "MRGL": 1,
+    "SLGT": 2,
+    "ENH": 3,
+    "MDT": 4,
+    "HIGH": 5,
+}
+SPC_LABELS = {
+    "MRGL": "Marginal Risk (Level 1/5)",
+    "SLGT": "Slight Risk (Level 2/5)",
+    "ENH": "Enhanced Risk (Level 3/5)",
+    "MDT": "Moderate Risk (Level 4/5)",
+    "HIGH": "High Risk (Level 5/5)",
+}
+SPC_COLORS = {
+    "TSTM": (148, 196, 148, 85),
+    "MRGL": (74, 165, 92, 130),
+    "SLGT": (244, 208, 63, 155),
+    "ENH": (235, 135, 45, 175),
+    "MDT": (220, 56, 56, 185),
+    "HIGH": (217, 70, 239, 195),
+}
+
+
+def load_env_file(path: Path) -> dict[str, str]:
+    cfg: dict[str, str] = {}
+    if not path.exists():
+        return cfg
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        cfg[k] = v
+    return cfg
+
+
+def load_state() -> dict[str, Any]:
+    if STATE_FILE.exists():
+        try:
+            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {
+        "last_morning_date": "",
+        "last_severe_ts": 0,
+        "last_severe_rank": 0,
+        "last_severe_sig": "",
+        "last_longrange_ts": 0,
+        "last_longrange_snow_pct": 0,
+        "posted_alert_ids": {},
+        "last_alert_county_ts": {},
+        "recent_posts": [],
+    }
+
+
+def save_state(state: dict[str, Any]) -> None:
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    # Prune posted_alert_ids older than 72h
+    now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
+    state["posted_alert_ids"] = {
+        k: v for k, v in state.get("posted_alert_ids", {}).items() if now_ts - float(v) < 72 * 3600
+    }
+    state["last_alert_county_ts"] = {
+        k: v for k, v in state.get("last_alert_county_ts", {}).items() if now_ts - float(v) < 12 * 3600
+    }
+    state["recent_posts"] = state.get("recent_posts", [])[-30:]
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp.replace(STATE_FILE)
+
+
+def http_get_json(url: str, timeout: int = 25) -> Any:
+    req = urllib.request.Request(url, headers={"User-Agent": "HeelerFBPoster/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Local Ollama Meteorologist AI Writer (heeler-met:14b-v3 -> surge fallback)
+# ---------------------------------------------------------------------------
+def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens: int = 380) -> str | None:
+    targets = [
+        (OLLAMA_PRIMARY, PRIMARY_MODEL, 45),
+        (OLLAMA_SURGE, SURGE_MODEL, 35),
+    ]
+    for base, model, timeout in targets:
+        payload = json.dumps(
+            {
+                "model": model,
+                "stream": False,
+                "options": {"temperature": 0.25, "num_predict": max_tokens},
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base}/api/chat",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                txt = (data.get("message", {}).get("content") or "").strip()
+                if txt and len(txt) >= 40:
+                    # Clean accidental markdown headings/code fences for Facebook readability
+                    txt = re.sub(r"^```[a-zA-Z]*\n?|```$", "", txt).strip()
+                    txt = re.sub(r"\*\*(.+?)\*\*", r"\1", txt)
+                    txt = re.sub(r"^#+\s*", "", txt, flags=re.MULTILINE)
+                    return txt
+        except Exception as exc:
+            print(f"[fb-poster] Ollama {model} at {base} skipped: {exc}", file=sys.stderr)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Crisp 1200x630 Broadcast Graphic Renderer (PIL + Exact AR County GeoJSON)
+# ---------------------------------------------------------------------------
+FONT_CANDIDATES_BOLD = [
+    "/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+]
+FONT_CANDIDATES_REG = [
+    "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+]
+
+
+def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for p in (FONT_CANDIDATES_BOLD if bold else FONT_CANDIDATES_REG):
+        if os.path.exists(p):
+            try:
+                return ImageFont.truetype(p, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def wrap_text(draw: ImageDraw.ImageDraw, text: str, font: Any, max_width: int, max_lines: int = 4) -> list[str]:
+    words = text.split()
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        test = (cur + " " + w).strip()
+        bbox = draw.textbbox((0, 0), test, font=font)
+        if bbox[2] - bbox[0] <= max_width or not cur:
+            cur = test
+        else:
+            lines.append(cur)
+            cur = w
+            if len(lines) >= max_lines - 1:
+                break
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    return lines
+
+
+def load_geojson(name: str) -> dict[str, Any]:
+    p = DATA_GEO_DIR / name
+    if not p.exists():
+        return {"type": "FeatureCollection", "features": []}
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+class MapProjector:
+    """Web Mercator projector mapping Arkansas + tight border into a target pixel box."""
+
+    def __init__(
+        self,
+        box: tuple[int, int, int, int],
+        lat_min: float = 32.85,
+        lat_max: float = 36.65,
+        lon_min: float = -94.85,
+        lon_max: float = -89.45,
+    ):
+        self.x0, self.y0, self.x1, self.y1 = box
+        self.w = self.x1 - self.x0
+        self.h = self.y1 - self.y0
+        self.mx0 = self._merc_x(lon_min)
+        self.mx1 = self._merc_x(lon_max)
+        self.my0 = self._merc_y(lat_max)  # top
+        self.my1 = self._merc_y(lat_min)  # bottom
+        scale_x = self.w / (self.mx1 - self.mx0)
+        scale_y = self.h / (self.my1 - self.my0)
+        self.scale = min(scale_x, scale_y)
+        used_w = (self.mx1 - self.mx0) * self.scale
+        used_h = (self.my1 - self.my0) * self.scale
+        self.pad_x = self.x0 + (self.w - used_w) / 2.0
+        self.pad_y = self.y0 + (self.h - used_h) / 2.0
+
+    @staticmethod
+    def _merc_x(lon: float) -> float:
+        return math.radians(lon)
+
+    @staticmethod
+    def _merc_y(lat: float) -> float:
+        lat_c = max(-85.0, min(85.0, lat))
+        return -math.log(math.tan(math.pi / 4.0 + math.radians(lat_c) / 2.0))
+
+    def pt(self, lon: float, lat: float) -> tuple[float, float]:
+        x = self.pad_x + (self._merc_x(lon) - self.mx0) * self.scale
+        y = self.pad_y + (self._merc_y(lat) - self.my0) * self.scale
+        return (x, y)
+
+
+def iter_geojson_rings(geom: dict[str, Any]) -> list[list[tuple[float, float]]]:
+    if not geom:
+        return []
+    gtype = geom.get("type")
+    coords = geom.get("coordinates") or []
+    rings: list[list[tuple[float, float]]] = []
+    if gtype == "Polygon":
+        if coords:
+            rings.append([(c[0], c[1]) for c in coords[0]])
+    elif gtype == "MultiPolygon":
+        for poly in coords:
+            if poly:
+                rings.append([(c[0], c[1]) for c in poly[0]])
+    return rings
+
+
+def composite_clipped(
+    canvas: Image.Image,
+    overlay: Image.Image,
+    map_box: tuple[int, int, int, int],
+) -> None:
+    """Alpha-composite overlay onto canvas clipped cleanly to map_box rounded rect."""
+    mask = Image.new("L", canvas.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle(map_box, radius=18, fill=255)
+    clipped_alpha = ImageChops.multiply(overlay.getchannel("A"), mask)
+    clipped = overlay.copy()
+    clipped.putalpha(clipped_alpha)
+    canvas.alpha_composite(clipped)
+
+
+def draw_arkansas_base(
+    canvas: Image.Image,
+    map_box: tuple[int, int, int, int],
+) -> MapProjector:
+    proj = MapProjector(map_box)
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(overlay)
+
+    # Subtle map panel card
+    d.rounded_rectangle(map_box, radius=18, fill=(13, 21, 36, 255), outline=(45, 62, 92, 255), width=2)
+
+    # Surrounding US states (soft background)
+    states = load_geojson("us_states.geojson")
+    for feat in states.get("features", []):
+        name = (feat.get("properties", {}).get("name") or feat.get("properties", {}).get("NAME") or "").lower()
+        fill = (24, 38, 62, 255) if name == "arkansas" else (16, 25, 42, 255)
+        outline = (72, 102, 146, 210) if name == "arkansas" else (34, 48, 72, 180)
+        for ring in iter_geojson_rings(feat.get("geometry") or {}):
+            pts = [proj.pt(lon, lat) for lon, lat in ring]
+            if len(pts) >= 3:
+                d.polygon(pts, fill=fill, outline=outline)
+
+    # All 75 Arkansas counties
+    counties = load_geojson("ar_counties.geojson")
+    for feat in counties.get("features", []):
+        for ring in iter_geojson_rings(feat.get("geometry") or {}):
+            pts = [proj.pt(lon, lat) for lon, lat in ring]
+            if len(pts) >= 3:
+                d.polygon(pts, fill=(26, 42, 68, 255), outline=(58, 82, 118, 175))
+
+    # Crisp Arkansas state outline on top
+    for feat in states.get("features", []):
+        name = (feat.get("properties", {}).get("name") or feat.get("properties", {}).get("NAME") or "").lower()
+        if name == "arkansas":
+            for ring in iter_geojson_rings(feat.get("geometry") or {}):
+                pts = [proj.pt(lon, lat) for lon, lat in ring]
+                if len(pts) >= 3:
+                    d.line(pts + [pts[0]], fill=(148, 188, 238, 240), width=3)
+
+    composite_clipped(canvas, overlay, map_box)
+    return proj
+
+
+def draw_header_footer(
+    canvas: Image.Image,
+    badge_text: str,
+    badge_color: tuple[int, int, int],
+    title: str,
+    subtitle: str,
+    footer_right: str,
+) -> None:
+    d = ImageDraw.Draw(canvas)
+    # Top bar accent strip
+    d.rectangle((0, 0, 1200, 6), fill=badge_color)
+
+    # Badge pill
+    f_badge = load_font(15, bold=True)
+    bb = d.textbbox((0, 0), badge_text, font=f_badge)
+    bw = (bb[2] - bb[0]) + 24
+    d.rounded_rectangle((36, 22, 36 + bw, 50), radius=14, fill=badge_color)
+    d.text((48, 26), badge_text, fill=(255, 255, 255), font=f_badge)
+
+    # Timestamp top-right
+    now_str = dt.datetime.now(CT).strftime("%a, %b %-d · %-I:%M %p %Z")
+    f_time = load_font(16, bold=False)
+    tb = d.textbbox((0, 0), now_str, font=f_time)
+    d.text((1164 - (tb[2] - tb[0]), 26), now_str, fill=(148, 163, 184), font=f_time)
+
+    # Main Title & Subtitle
+    f_title = load_font(31, bold=True)
+    f_sub = load_font(17, bold=False)
+    d.text((36, 58), title, fill=(248, 250, 252), font=f_title)
+    d.text((36, 98), subtitle, fill=(148, 163, 184), font=f_sub)
+
+    # Footer bar
+    d.line((36, 588, 1164, 588), fill=(40, 56, 82), width=1)
+    f_brand = load_font(17, bold=True)
+    f_url = load_font(16, bold=False)
+    d.text((36, 597), "HEELER WEATHER NETWORK", fill=(56, 189, 248), font=f_brand)
+    d.text((285, 598), "100% Free · Zero Trackers · Independent Arkansas AI Weather", fill=(148, 163, 184), font=f_url)
+    rb = d.textbbox((0, 0), footer_right, font=f_brand)
+    d.text((1164 - (rb[2] - rb[0]), 597), footer_right, fill=(226, 232, 240), font=f_brand)
+
+
+def draw_city_pill(
+    d: ImageDraw.ImageDraw,
+    x: float,
+    y: float,
+    city: str,
+    value: str,
+    pill_bg: tuple[int, int, int, int] = (15, 23, 42, 230),
+    val_color: tuple[int, int, int] = (248, 250, 252),
+    border_color: tuple[int, int, int, int] = (56, 189, 248, 210),
+) -> None:
+    f_val = load_font(16, bold=True)
+    f_city = load_font(13, bold=True)
+    vb = d.textbbox((0, 0), value, font=f_val)
+    cb = d.textbbox((0, 0), city, font=f_city)
+    pw = max(vb[2] - vb[0], cb[2] - cb[0]) + 18
+    ph = 38
+    x0 = int(x - pw / 2)
+    y0 = int(y - ph / 2)
+    d.rounded_rectangle((x0, y0, x0 + pw, y0 + ph), radius=9, fill=pill_bg, outline=border_color, width=2)
+    d.text((x0 + (pw - (cb[2] - cb[0])) / 2, y0 + 2), city, fill=(203, 213, 225), font=f_city)
+    d.text((x0 + (pw - (vb[2] - vb[0])) / 2, y0 + 17), value, fill=val_color, font=f_val)
+
+
+def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) -> Path:
+    canvas = Image.new("RGBA", (1200, 630), (10, 15, 28, 255))
+    today_label = dt.datetime.now(CT).strftime("%A, %B %-d")
+    draw_header_footer(
+        canvas,
+        badge_text="ARKANSAS MORNING BRIEFING",
+        badge_color=(14, 116, 144),
+        title=f"Arkansas Forecast — {today_label}",
+        subtitle="8-Model Physics + Dual-AI Ensemble · ML-MOS v3 Calibrated · Live 5-Min Station Mesh",
+        footer_right="heelerwn.com",
+    )
+
+    map_box = (36, 132, 740, 572)
+    proj = draw_arkansas_base(canvas, map_box)
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+
+    # Plot 8 key Arkansas hubs without label collisions
+    plot_hubs = [
+        ("fayetteville-ar", "Fayetteville", 36.0626, -94.1574, 0, -4),
+        ("harrison-ar", "Harrison", 36.2298, -93.1077, 8, -10),
+        ("jonesboro-ar", "Jonesboro", 35.8423, -90.7043, 0, 0),
+        ("fort-smith-ar", "Fort Smith", 35.3859, -94.3985, 8, 6),
+        ("beebe-ar", "Beebe", 35.0726, -91.8915, 22, -16),
+        ("little-rock-ar", "Little Rock", 34.7465, -92.2896, -8, 12),
+        ("hot-springs-ar", "Hot Springs", 34.5037, -93.0552, -16, 10),
+        ("pine-bluff-ar", "Pine Bluff", 34.2284, -92.0032, 24, 14),
+        ("texarkana-ar", "Texarkana", 33.4418, -94.0377, 8, 0),
+        ("el-dorado-ar", "El Dorado", 33.2076, -92.6663, 12, 0),
+    ]
+    highs, lows, pops = [], [], []
+    for hid, name, lat, lon, dx, dy in plot_hubs:
+        h = hub_data.get(hid)
+        if not h:
+            continue
+        td = h.get("today") or {}
+        hi = round((td.get("high_min_f", 50) + td.get("high_max_f", 50)) / 2)
+        lo = round((td.get("low_min_f", 35) + td.get("low_max_f", 35)) / 2)
+        pop = int(td.get("precip_chance_pct") or 0)
+        highs.append(hi)
+        lows.append(lo)
+        pops.append(pop)
+        px, py = proj.pt(lon, lat)
+        color = (251, 191, 36) if hi >= 70 else ((56, 189, 248) if hi <= 45 else (248, 250, 252))
+        draw_city_pill(od, px + dx, py + dy, name, f"{hi}° / {lo}°", val_color=color)
+    canvas.alpha_composite(overlay)
+
+    # Right summary card
+    d = ImageDraw.Draw(canvas)
+    d.rounded_rectangle((764, 132, 1164, 572), radius=18, fill=(17, 26, 44), outline=(45, 62, 92), width=2)
+
+    lr_home = hub_data.get("little-rock-ar") or next(iter(hub_data.values()), {})
+    lr_td = lr_home.get("today") or {}
+    sev = lr_home.get("severe_summary") or {}
+
+    f_sec = load_font(15, bold=True)
+    f_big = load_font(26, bold=True)
+    f_body = load_font(16, bold=False)
+    f_small = load_font(14, bold=False)
+
+    d.text((788, 152), "STATEWIDE SNAPSHOT", fill=(56, 189, 248), font=f_sec)
+    if highs and lows:
+        d.text((788, 180), f"Highs {min(highs)}°–{max(highs)}°F", fill=(251, 191, 36), font=f_big)
+        d.text((788, 214), f"Lows {min(lows)}°–{max(lows)}°F", fill=(125, 211, 252), font=f_big)
+
+    cond = lr_td.get("condition") or "Variable Sky"
+    max_pop = max(pops) if pops else int(lr_td.get("precip_chance_pct") or 0)
+    d.line((788, 258, 1140, 258), fill=(40, 56, 82), width=1)
+    d.text((788, 272), f"Sky / Precip: {cond}", fill=(226, 232, 240), font=f_body)
+    d.text((788, 298), f"Peak Rain/Precip Odds: {max_pop}%", fill=(148, 163, 184), font=f_body)
+    d.text((788, 324), f"Sunrise {lr_td.get('sunrise', '--')} · Sunset {lr_td.get('sunset', '--')}", fill=(148, 163, 184), font=f_body)
+
+    # Severe status chip
+    spc_cat = (sev.get("spc_category") or "NONE").upper()
+    sev_ok = SPC_RANK.get(spc_cat, 0) == 0
+    chip_bg = (20, 83, 45) if sev_ok else (153, 27, 27)
+    chip_txt = "SEVERE RISK: NONE EXPECTED" if sev_ok else f"SPC OUTLOOK: {SPC_LABELS.get(spc_cat, spc_cat).upper()}"
+    d.rounded_rectangle((788, 360, 1140, 396), radius=10, fill=chip_bg)
+    d.text((802, 369), chip_txt, fill=(248, 250, 252), font=load_font(14, bold=True))
+
+    # Key bullets from AI briefing or special events
+    d.text((788, 414), "KEY TAKEAWAYS", fill=(56, 189, 248), font=f_sec)
+    ab = lr_home.get("ai_briefing")
+    if isinstance(ab, dict):
+        brief = f"{ab.get('headline', '')}: {ab.get('summary', '')}".strip(": ")
+    else:
+        brief = str(ab or "").strip()
+    snippet = brief.replace("\n", " ")[:220] if brief else "Check your exact town hourly & 7-day forecast plus live NEXRAD radar on heelerwn.com."
+    y_txt = 438
+    for line in wrap_text(d, snippet, f_small, 352, max_lines=5):
+        d.text((788, y_txt), line, fill=(203, 213, 225), font=f_small)
+        y_txt += 21
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(out_path, "PNG", optimize=True)
+    return out_path
+
+
+def render_severe_graphic(
+    severe_payload: dict[str, Any],
+    mode_label: str,
+    headline: str,
+    is_extended: bool,
+    out_path: Path,
+) -> Path:
+    canvas = Image.new("RGBA", (1200, 630), (14, 12, 22, 255))
+    draw_header_footer(
+        canvas,
+        badge_text="EXTENDED SEVERE (DAYS 4–8)" if is_extended else f"ARKANSAS SEVERE OUTLOOK · {mode_label.upper()}",
+        badge_color=(180, 83, 9) if is_extended else (185, 28, 28),
+        title=headline,
+        subtitle=(
+            "Greater Uncertainty Past Days 1–3 · Official SPC + 3-Center Global Consensus (ECMWF · GFS · GEM)"
+            if is_extended
+            else "Official NOAA SPC Polygons + Independent 0%–90% Probabilities · Live RAP/REFS Ingredients"
+        ),
+        footer_right="heelerwn.com/severe",
+    )
+
+    map_box = (36, 132, 740, 572)
+    proj = draw_arkansas_base(canvas, map_box)
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+
+    # Draw SPC polygons if present
+    spc_geo = severe_payload.get("spc_geojson") if is_extended else (severe_payload.get("spc_overlays") or {}).get("categorical")
+    if isinstance(spc_geo, dict):
+        for feat in spc_geo.get("features", []):
+            props = feat.get("properties") or {}
+            label = str(props.get("LABEL") or props.get("label") or props.get("LABEL2") or "").upper()
+            dn = int(props.get("DN") or 0)
+            if is_extended:
+                fill = (235, 135, 45, 155) if dn >= 30 else (244, 208, 63, 135)
+                outline = (255, 210, 80, 230)
+            else:
+                fill = SPC_COLORS.get(label, (244, 208, 63, 110))
+                outline = (fill[0], fill[1], fill[2], 235)
+            for ring in iter_geojson_rings(feat.get("geometry") or {}):
+                pts = [proj.pt(lon, lat) for lon, lat in ring]
+                if len(pts) >= 3:
+                    od.polygon(pts, fill=fill, outline=outline)
+
+    # Plot top Arkansas city probabilities
+    pts_list = [p for p in (severe_payload.get("points") or []) if p.get("in_arkansas", True)]
+    chosen_names = {"Little Rock", "Fayetteville", "Fort Smith", "Jonesboro", "Hot Springs", "Pine Bluff", "Texarkana", "El Dorado", "Harrison", "Beebe"}
+    for pt in pts_list:
+        if pt.get("name") not in chosen_names:
+            continue
+        px, py = proj.pt(float(pt["lon"]), float(pt["lat"]))
+        if is_extended:
+            val = f"{int(pt.get('heeler_prob_pct') or pt.get('combined_prob_pct') or 0)}%"
+            vcol = (251, 191, 36)
+        else:
+            tor = int(pt.get("tornado_prob_pct") or 0)
+            wnd = int(pt.get("wind_prob_pct") or 0)
+            hil = int(pt.get("hail_prob_pct") or 0)
+            cat = str(pt.get("spc_category") or "NONE").upper()
+            top = max(tor, wnd, hil)
+            val = f"{cat} · {top}%" if cat not in ("NONE", "TSTM") else f"{top}% risk"
+            vcol = (248, 113, 113) if top >= 25 else (251, 191, 36)
+        draw_city_pill(od, px, py, pt["name"], val, val_color=vcol, border_color=(248, 113, 113, 210))
+
+    composite_clipped(canvas, overlay, map_box)
+
+    # Right panel
+    d = ImageDraw.Draw(canvas)
+    d.rounded_rectangle((764, 132, 1164, 572), radius=18, fill=(24, 20, 34), outline=(100, 48, 62), width=2)
+    f_sec = load_font(15, bold=True)
+    f_body = load_font(16, bold=False)
+    f_small = load_font(14, bold=False)
+
+    d.text((788, 152), "HAZARD SUMMARY", fill=(248, 113, 113), font=f_sec)
+    if is_extended:
+        d.text((788, 182), f"Window: {severe_payload.get('day_label', mode_label)}", fill=(248, 250, 252), font=load_font(22, bold=True))
+        d.text((788, 216), f"SPC Day 4–8: {severe_payload.get('spc_status', 'Monitoring')}", fill=(251, 191, 36), font=f_body)
+        d.text((788, 244), f"3-Center Consensus Peak: {severe_payload.get('heeler_max_prob_pct', 0)}%", fill=(226, 232, 240), font=f_body)
+        d.text((788, 272), f"Model Agreement: {severe_payload.get('model_agreement', 'Moderate')}", fill=(148, 163, 184), font=f_body)
+        disc = str(severe_payload.get("summary") or "Extended severe signal detected; track daily updates as higher-resolution models come into range.")
+    else:
+        max_tor = max((int(p.get("tornado_prob_pct") or 0) for p in pts_list), default=0)
+        max_wnd = max((int(p.get("wind_prob_pct") or 0) for p in pts_list), default=0)
+        max_hil = max((int(p.get("hail_prob_pct") or 0) for p in pts_list), default=0)
+        d.text((788, 184), f"Peak Tornado Prob: {max_tor}%", fill=(248, 113, 113), font=load_font(20, bold=True))
+        d.text((788, 216), f"Peak Wind Prob: {max_wnd}%", fill=(251, 191, 36), font=load_font(20, bold=True))
+        d.text((788, 248), f"Peak Hail Prob: {max_hil}%", fill=(56, 189, 248), font=load_font(20, bold=True))
+        disc = str(severe_payload.get("ai_discussion") or "Review live radar, county alerts, and timing breakdown at heelerwn.com/severe.")
+
+    d.line((788, 304, 1140, 304), fill=(72, 42, 56), width=1)
+    d.text((788, 318), "FORECASTER BRIEFING", fill=(251, 191, 36), font=f_sec)
+    y_txt = 344
+    for line in wrap_text(d, disc.replace("\n", " ")[:320], f_small, 352, max_lines=8):
+        d.text((788, y_txt), line, fill=(226, 232, 240), font=f_small)
+        y_txt += 21
+
+    d.rounded_rectangle((788, 522, 1140, 558), radius=10, fill=(127, 29, 29))
+    d.text((800, 531), "Follow official NWS warnings for life safety", fill=(254, 226, 226), font=load_font(14, bold=True))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(out_path, "PNG", optimize=True)
+    return out_path
+
+
+def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
+    event = str(alert.get("event") or "Severe Weather Alert")
+    is_tor = "tornado" in event.lower()
+    is_ffw = "flash flood" in event.lower()
+    is_win = any(k in event.lower() for k in ("winter", "ice", "blizzard"))
+    accent = (220, 38, 38) if is_tor else ((16, 185, 129) if is_ffw else ((59, 130, 246) if is_win else (234, 88, 12)))
+
+    canvas = Image.new("RGBA", (1200, 630), (18, 10, 14, 255))
+    tag = "EMERGENCY ALERT" if alert.get("is_emergency") else ("PDS WATCH" if alert.get("is_pds") else "OFFICIAL NWS ALERT")
+    draw_header_footer(
+        canvas,
+        badge_text=tag,
+        badge_color=accent,
+        title=event.upper(),
+        subtitle=str(alert.get("headline") or alert.get("area_desc") or "Active Arkansas Warning")[:100],
+        footer_right="heelerwn.com",
+    )
+
+    map_box = (36, 132, 740, 572)
+    proj = draw_arkansas_base(canvas, map_box)
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+
+    geom = alert.get("geometry")
+    if isinstance(geom, dict):
+        for ring in iter_geojson_rings(geom):
+            pts = [proj.pt(lon, lat) for lon, lat in ring]
+            if len(pts) >= 3:
+                od.polygon(pts, fill=(accent[0], accent[1], accent[2], 175), outline=(255, 255, 255, 255))
+                od.line(pts + [pts[0]], fill=(255, 255, 255, 255), width=4)
+
+    # Reference city dots
+    for _, name, lat, lon in REGIONAL_HUBS[:8]:
+        px, py = proj.pt(lon, lat)
+        od.ellipse((px - 4, py - 4, px + 4, py + 4), fill=(226, 232, 240, 220))
+        od.text((px + 7, py - 8), name, fill=(203, 213, 225, 220), font=load_font(12, bold=True))
+
+    composite_clipped(canvas, overlay, map_box)
+
+    # Right panel
+    d = ImageDraw.Draw(canvas)
+    d.rounded_rectangle((764, 132, 1164, 572), radius=18, fill=(30, 16, 22), outline=accent, width=2)
+    f_sec = load_font(15, bold=True)
+    f_body = load_font(16, bold=True)
+    f_small = load_font(14, bold=False)
+
+    d.text((788, 152), "AFFECTED AREAS", fill=(252, 165, 165), font=f_sec)
+    y_txt = 178
+    for line in wrap_text(d, str(alert.get("area_desc") or "Arkansas"), f_body, 352, max_lines=4):
+        d.text((788, y_txt), line, fill=(248, 250, 252), font=f_body)
+        y_txt += 22
+
+    y_txt = max(y_txt + 12, 276)
+    details = []
+    if alert.get("tornado_detection"):
+        details.append(f"Tornado: {alert['tornado_detection']}")
+    if alert.get("damage_threat"):
+        details.append(f"Threat Tier: {alert['damage_threat']}")
+    if alert.get("max_wind_gust"):
+        details.append(f"Max Wind: {alert['max_wind_gust']}")
+    if alert.get("max_hail_size"):
+        details.append(f"Max Hail: {alert['max_hail_size']}")
+    if alert.get("storm_motion"):
+        details.append(f"Motion: {alert['storm_motion']}")
+    if alert.get("expires"):
+        details.append(f"Expires: {str(alert['expires'])[:19].replace('T', ' ')}")
+
+    for item in details[:5]:
+        d.text((788, y_txt), f"• {item}", fill=(253, 224, 71), font=f_small)
+        y_txt += 22
+
+    instr = str(alert.get("instruction") or "Move to an interior room on the lowest floor away from windows immediately. Monitor live NEXRAD radar on heelerwn.com.")
+    d.text((788, 404), "SAFETY ACTION", fill=(252, 165, 165), font=f_sec)
+    yi = 428
+    for line in wrap_text(d, instr.replace("\n", " ")[:240], f_small, 352, max_lines=5):
+        d.text((788, yi), line, fill=(226, 232, 240), font=f_small)
+        yi += 20
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(out_path, "PNG", optimize=True)
+    return out_path
+
+
+def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
+    snow = lr.get("snow_potential") or {}
+    has_snow = int(snow.get("max_dusting_prob_pct") or 0) >= 20
+    accent = (37, 99, 235) if has_snow else (79, 70, 229)
+
+    canvas = Image.new("RGBA", (1200, 630), (10, 16, 30, 255))
+    draw_header_footer(
+        canvas,
+        badge_text="DAYS 8–14 SNOW & PATTERN OUTLOOK" if has_snow else "DAYS 8–14 EXTENDED PATTERN",
+        badge_color=accent,
+        title=str(snow.get("headline") if has_snow else lr.get("pattern_headline") or "Arkansas Days 8–14 Ensemble Outlook")[:58],
+        subtitle=f"{lr.get('window_label', 'Days 8–14')} · {lr.get('ensemble_member_count', 203)}-Member 4-Center Ensemble · High Long-Range Uncertainty",
+        footer_right="heelerwn.com/long-range",
+    )
+
+    map_box = (36, 132, 740, 572)
+    proj = draw_arkansas_base(canvas, map_box)
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+
+    lr_offsets = {
+        "Fayetteville": (-14, -4),
+        "Harrison": (16, -12),
+        "Jonesboro": (4, 0),
+        "Fort Smith": (10, 6),
+        "Little Rock": (4, -6),
+        "Hot Springs": (-26, 12),
+        "Pine Bluff": (26, 18),
+        "Texarkana": (12, 0),
+        "El Dorado": (16, 0),
+    }
+    if snow.get("points"):
+        by_name = {pt.get("name"): pt for pt in snow.get("points", [])}
+        for name, (dx, dy) in lr_offsets.items():
+            pt = by_name.get(name)
+            if not pt:
+                continue
+            px, py = proj.pt(float(pt["lon"]), float(pt["lat"]))
+            dust = int(pt.get("prob_dusting_pct") or 0)
+            one_in = int(pt.get("prob_1in_pct") or 0)
+            col = (147, 197, 253) if dust >= 20 else (203, 213, 225)
+            lbl = f"{dust}% dust · {one_in}% 1\"" if one_in >= 5 else f"{dust}% snow odds"
+            draw_city_pill(od, px + dx, py + dy, name, lbl, val_color=col, border_color=(96, 165, 250, 220))
+    else:
+        for _, name, lat, lon in REGIONAL_HUBS[:9]:
+            if name not in lr_offsets:
+                continue
+            dx, dy = lr_offsets[name]
+            px, py = proj.pt(lon, lat)
+            draw_city_pill(od, px + dx, py + dy, name, f"{lr.get('temp_trend_pct', 50)}% signal")
+
+    composite_clipped(canvas, overlay, map_box)
+
+    d = ImageDraw.Draw(canvas)
+    d.rounded_rectangle((764, 132, 1164, 572), radius=18, fill=(16, 25, 44), outline=(59, 130, 246), width=2)
+    f_sec = load_font(15, bold=True)
+    f_small = load_font(14, bold=False)
+
+    d.text((788, 152), "EXTENDED SIGNALS", fill=(96, 165, 250), font=f_sec)
+    d.text((788, 180), f"Temp: {lr.get('temp_trend_label', 'Near Normal')} ({lr.get('temp_trend_pct', 50)}%)", fill=(248, 250, 252), font=load_font(17, bold=True))
+    d.text((788, 208), f"Precip: {lr.get('precip_signal_label', 'Near Normal')} ({lr.get('precip_signal_pct', 50)}%)", fill=(125, 211, 252), font=load_font(17, bold=True))
+    if has_snow:
+        d.text(
+            (788, 238),
+            f"Peak Snow Signal: {snow.get('max_dusting_prob_pct', 0)}% Dusting / {snow.get('max_1in_prob_pct', 0)}% >=1\"",
+            fill=(191, 219, 254),
+            font=load_font(15, bold=True),
+        )
+        d.text(
+            (788, 264),
+            f"Outlier Max (1–2 members): {snow.get('max_outlier_in', 0):.1f}\" · Peak {snow.get('peak_day_label', 'Window')}",
+            fill=(251, 191, 36),
+            font=f_small,
+        )
+
+    split = lr.get("regional_split") or {}
+    d.line((788, 294, 1140, 294), fill=(40, 58, 92), width=1)
+    d.text((788, 308), "NORTH VS. SOUTH ARKANSAS", fill=(96, 165, 250), font=f_sec)
+    y_txt = 334
+    for key in ("ozarks_note", "central_note", "south_delta_note"):
+        note = split.get(key)
+        if not note:
+            continue
+        for line in wrap_text(d, f"• {note}", f_small, 352, max_lines=3):
+            d.text((788, y_txt), line, fill=(226, 232, 240), font=f_small)
+            y_txt += 20
+        y_txt += 6
+
+    d.rounded_rectangle((788, 522, 1140, 558), radius=10, fill=(120, 53, 15))
+    d.text((800, 531), "Days 8–14 = Pattern Trends (High Uncertainty)", fill=(254, 243, 199), font=load_font(14, bold=True))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(out_path, "PNG", optimize=True)
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# Post Builders (Facts + AI Copy + Graphic)
+# ---------------------------------------------------------------------------
+FB_SYSTEM_PROMPT = (
+    "You are the Lead Meteorologist for Heeler Weather Network writing an official Facebook Page post for Arkansas residents. "
+    "Write in a clear, calm, neighborly Arkansas tone. "
+    "STRICT RULES: "
+    "1) ONLY state temperatures, probabilities, dates, cities, counties, and hazards present in the provided data — NEVER invent numbers, future rain days, towns, or storms. "
+    "2) Keep posts scannable with 1 short headline line + 3–4 short bullet lines (~80–140 words max). "
+    "3) Plain text only (no markdown **bold** or # headers; modest weather emojis are fine). "
+    "4) On warnings, say 'NOAA Weather Radio' and official National Weather Service alerts (never misspell). "
+    "5) Always end with the exact heelerwn.com link provided."
+)
+
+
+def build_morning_post() -> tuple[str, Path]:
+    hub_data: dict[str, dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+        futs = {
+            ex.submit(http_get_json, f"{API_BASE}/api/home?location={hid}", 25): hid
+            for hid, _, _, _ in REGIONAL_HUBS
+        }
+        for fut, hid in futs.items():
+            try:
+                hub_data[hid] = fut.result()
+            except Exception as exc:
+                print(f"[fb-poster] hub {hid} fetch failed: {exc}", file=sys.stderr)
+
+    if not hub_data:
+        raise RuntimeError("No local /api/home hub data available")
+
+    now_ct = dt.datetime.now(CT)
+    facts_lines = [f"Date: {now_ct.strftime('%A, %B %-d, %Y')} (Central Time)"]
+    for hid, name, _, _ in REGIONAL_HUBS:
+        h = hub_data.get(hid)
+        if not h:
+            continue
+        td = h.get("today") or {}
+        cur = h.get("current") or {}
+        hi = round((td.get("high_min_f", 50) + td.get("high_max_f", 50)) / 2)
+        lo = round((td.get("low_min_f", 35) + td.get("low_max_f", 35)) / 2)
+        facts_lines.append(
+            f"- {name}: Current {round(cur.get('temp_f', hi))}°F ({cur.get('condition', '')}), "
+            f"Today High {hi}°F / Low {lo}°F, {td.get('condition', '')}, Precip {td.get('precip_chance_pct', 0)}%"
+        )
+
+    lr_home = hub_data.get("little-rock-ar") or next(iter(hub_data.values()))
+    sev = lr_home.get("severe_summary") or {}
+    facts_lines.append(f"Severe Outlook: {sev.get('spc_category', 'NONE')} — {sev.get('headline', '')}")
+    facts_lines.append("Required link at end: https://heelerwn.com/")
+
+    ai_text = call_local_meteorologist_ai(
+        FB_SYSTEM_PROMPT,
+        "Write today's Arkansas Morning Weather Briefing Facebook post from these exact facts:\n"
+        + "\n".join(facts_lines),
+    )
+    if not ai_text:
+        lr_td = lr_home.get("today") or {}
+        ai_text = (
+            f"Good morning Arkansas! Here is your {now_ct.strftime('%A, %B %-d')} statewide outlook from Heeler Weather Network:\n\n"
+            f"• Central AR (Little Rock): {lr_td.get('condition', '')}, High around {round((lr_td.get('high_min_f',50)+lr_td.get('high_max_f',50))/2)}°F / Low {round((lr_td.get('low_min_f',35)+lr_td.get('low_max_f',35))/2)}°F ({lr_td.get('precip_chance_pct',0)}% precip).\n"
+            f"• Severe Outlook: {sev.get('headline', 'No significant severe weather expected')}.\n\n"
+            "Check your exact town hourly forecast & live NEXRAD radar (100% free, zero trackers): https://heelerwn.com/"
+        )
+    elif "heelerwn.com" not in ai_text:
+        ai_text += "\n\nLive radar & town-by-town forecast: https://heelerwn.com/"
+
+    img_path = render_morning_graphic(hub_data, PREVIEW_DIR / "fb_morning_latest.png")
+    return ai_text, img_path
+
+
+def evaluate_severe_candidate() -> tuple[int, str, dict[str, Any], bool, str] | None:
+    """Returns (rank, signature, payload, is_extended, mode_label) if severe threshold is met."""
+    best: tuple[int, str, dict[str, Any], bool, str] | None = None
+    for day in (1, 2, 3):
+        try:
+            s = http_get_json(f"{API_BASE}/api/severe?day={day}", 25)
+        except Exception:
+            continue
+        ar_pts = [p for p in (s.get("points") or []) if p.get("in_arkansas", True)]
+        max_rank = max((SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0) for p in ar_pts), default=0)
+        max_tor = max((int(p.get("tornado_prob_pct") or 0) for p in ar_pts), default=0)
+        max_wh = max((max(int(p.get("wind_prob_pct") or 0), int(p.get("hail_prob_pct") or 0)) for p in ar_pts), default=0)
+        if max_rank >= 2 or max_tor >= 10 or max_wh >= 25:
+            score = max(max_rank, 2)
+            sig = f"day{day}:rank{max_rank}:tor{max_tor}:wh{max_wh}"
+            if best is None or score > best[0]:
+                best = (score, sig, s, False, f"Day {day}")
+
+    if best is not None:
+        return best
+
+    # Check Days 4-8 extended
+    try:
+        se = http_get_json(f"{API_BASE}/api/severe/extended", 25)
+        for d_item in se.get("days") or []:
+            spc_p = int(d_item.get("spc_max_prob_pct") or 0)
+            hlr_p = int(d_item.get("heeler_max_prob_pct") or 0)
+            if spc_p >= 15 or hlr_p >= 25:
+                sig = f"ext:{d_item.get('date')}:spc{spc_p}:hlr{hlr_p}"
+                return (2, sig, d_item, True, str(d_item.get("day_label") or "Days 4–8"))
+    except Exception:
+        pass
+    return None
+
+
+def build_severe_post(force_preview: bool = False) -> tuple[str, Path, int, str] | None:
+    cand = evaluate_severe_candidate()
+    if cand is None:
+        if not force_preview:
+            return None
+        s = http_get_json(f"{API_BASE}/api/severe?day=1", 25)
+        cand = (0, "preview:day1", s, False, "Day 1")
+
+    rank, sig, payload, is_ext, mode_label = cand
+    if is_ext:
+        headline = f"Arkansas Extended Severe Watch — {mode_label}"
+        facts = (
+            f"Extended Window: {mode_label} ({payload.get('date', '')})\n"
+            f"SPC Day 4–8 Status: {payload.get('spc_status', '')} (max {payload.get('spc_max_prob_pct', 0)}%)\n"
+            f"3-Center Consensus Peak: {payload.get('heeler_max_prob_pct', 0)}% (Agreement: {payload.get('model_agreement', '')})\n"
+            f"Summary: {payload.get('summary', '')}\n"
+            "IMPORTANT: Clearly note that uncertainty is much higher past Days 1–3.\n"
+            "Required link at end: https://heelerwn.com/severe"
+        )
+    else:
+        ar_pts = [p for p in (payload.get("points") or []) if p.get("in_arkansas", True)]
+        top_cat = max(ar_pts, key=lambda p: SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0), default={}).get("spc_category", "NONE")
+        max_tor = max((int(p.get("tornado_prob_pct") or 0) for p in ar_pts), default=0)
+        max_wnd = max((int(p.get("wind_prob_pct") or 0) for p in ar_pts), default=0)
+        max_hil = max((int(p.get("hail_prob_pct") or 0) for p in ar_pts), default=0)
+        headline = f"Arkansas {mode_label} Severe Outlook — {SPC_LABELS.get(str(top_cat).upper(), 'Active Monitoring')}"
+        facts = (
+            f"Outlook: {mode_label}\n"
+            f"Highest Official SPC Category in AR: {SPC_LABELS.get(str(top_cat).upper(), top_cat)}\n"
+            f"Peak Heeler Probabilities: Tornado {max_tor}%, Damaging Wind {max_wnd}%, Large Hail {max_hil}%\n"
+            f"Forecaster Discussion: {str(payload.get('ai_discussion') or '')[:500]}\n"
+            "Required link at end: https://heelerwn.com/severe"
+        )
+
+    ai_text = call_local_meteorologist_ai(
+        FB_SYSTEM_PROMPT,
+        "Write an Arkansas Severe Weather Outlook Facebook post from these exact facts:\n" + facts,
+    )
+    if not ai_text:
+        ai_text = f"⚠️ {headline}\n\nTrack county-level severe probabilities, official SPC polygons, and live NEXRAD radar: https://heelerwn.com/severe"
+    elif "heelerwn.com" not in ai_text:
+        ai_text += "\n\nFull severe maps & live radar: https://heelerwn.com/severe"
+
+    img_path = render_severe_graphic(payload, mode_label, headline, is_ext, PREVIEW_DIR / "fb_severe_latest.png")
+    return ai_text, img_path, rank, sig
+
+
+def is_high_impact_ar_alert(alert: dict[str, Any]) -> bool:
+    area = str(alert.get("area_desc") or "")
+    sender = str(alert.get("sender_name") or "")
+    # Must affect Arkansas (either AR in area/sender or Arkansas WFOs)
+    ar_match = (
+        ", AR" in area
+        or "Arkansas" in area
+        or "Little Rock AR" in sender
+        or any(w in sender for w in ("Little Rock", "Tulsa", "Memphis", "Shreveport", "Jackson MS", "Springfield MO"))
+    )
+    if not ar_match:
+        return False
+
+    ev = str(alert.get("event") or "").lower()
+    dmg = str(alert.get("damage_threat") or "").upper()
+    if alert.get("is_emergency") or alert.get("is_pds"):
+        return True
+    if "tornado warning" in ev or "tornado watch" in ev:
+        return True
+    if "severe thunderstorm warning" in ev and dmg in ("DESTRUCTIVE", "CONSIDERABLE"):
+        return True
+    if "flash flood warning" in ev and dmg in ("CATASTROPHIC", "CONSIDERABLE"):
+        return True
+    if any(k in ev for k in ("ice storm warning", "blizzard warning", "winter storm warning")):
+        return True
+    return False
+
+
+def build_alert_post(alert: dict[str, Any]) -> tuple[str, Path]:
+    ev = str(alert.get("event") or "Severe Weather Warning")
+    facts = (
+        f"Event: {ev}\n"
+        f"Headline: {alert.get('headline', '')}\n"
+        f"Affected Areas: {alert.get('area_desc', '')}\n"
+        f"Tornado Detection: {alert.get('tornado_detection', 'N/A')}\n"
+        f"Damage Threat: {alert.get('damage_threat', 'Standard')}\n"
+        f"Max Wind / Hail: {alert.get('max_wind_gust', 'N/A')} / {alert.get('max_hail_size', 'N/A')}\n"
+        f"Storm Motion: {alert.get('storm_motion', 'N/A')}\n"
+        f"Expires: {alert.get('expires', '')}\n"
+        f"Safety Instruction: {str(alert.get('instruction') or '')[:260]}\n"
+        "Include a clear life-safety reminder to follow official National Weather Service instructions.\n"
+        "Required link at end: https://heelerwn.com/"
+    )
+    ai_text = call_local_meteorologist_ai(
+        FB_SYSTEM_PROMPT,
+        "Write an urgent, concise Arkansas severe weather alert Facebook post from these exact official NWS facts:\n" + facts,
+        max_tokens=240,
+    )
+    if not ai_text:
+        ai_text = (
+            f"🚨 {ev.upper()} — {alert.get('area_desc', 'Arkansas')}\n"
+            f"{alert.get('headline', '')}\n"
+            f"{str(alert.get('instruction') or 'Take shelter immediately and follow official NWS warnings.')[:220]}\n\n"
+            "Live NEXRAD radar & county alerts: https://heelerwn.com/"
+        )
+    elif "heelerwn.com" not in ai_text:
+        ai_text += "\n\nLive NEXRAD radar & alerts: https://heelerwn.com/"
+
+    img_path = render_alert_graphic(alert, PREVIEW_DIR / "fb_alert_latest.png")
+    return ai_text, img_path
+
+
+def build_longrange_post(force_preview: bool = False) -> tuple[str, Path, int] | None:
+    lr = http_get_json(f"{API_BASE}/api/long-range", 30)
+    snow = lr.get("snow_potential") or {}
+    snow_dust = int(snow.get("max_dusting_prob_pct") or 0)
+    snow_1in = int(snow.get("max_1in_prob_pct") or 0)
+    has_strong_snow = snow_dust >= 30 or snow_1in >= 15
+    has_pattern = (
+        bool(lr.get("special_event"))
+        or int(lr.get("hazard_signal_pct") or 0) >= 45
+        or int(lr.get("temp_trend_pct") or 0) >= 65
+        or int(lr.get("precip_signal_pct") or 0) >= 65
+    )
+    if not (has_strong_snow or has_pattern or force_preview):
+        return None
+
+    split = lr.get("regional_split") or {}
+    facts = (
+        f"Window: {lr.get('window_label', 'Days 8–14')}\n"
+        f"Headline: {lr.get('pattern_headline', '')}\n"
+        f"Temp Signal: {lr.get('temp_trend_label', '')} ({lr.get('temp_trend_pct', 0)}%)\n"
+        f"Precip Signal: {lr.get('precip_signal_label', '')} ({lr.get('precip_signal_pct', 0)}%)\n"
+        f"Snow Potential: max {snow_dust}% dusting, {snow_1in}% >=1\", outlier max {snow.get('max_outlier_in', 0)} in ({snow.get('peak_day_label', '')})\n"
+        f"North AR: {split.get('ozarks_note', '')}\n"
+        f"Central AR: {split.get('central_note', '')}\n"
+        f"South AR: {split.get('south_delta_note', '')}\n"
+        "IMPORTANT: Emphasize high uncertainty at Days 8–14 — these are ensemble trend probabilities, not locked-in totals.\n"
+        "Required link at end: https://heelerwn.com/long-range"
+    )
+    ai_text = call_local_meteorologist_ai(
+        FB_SYSTEM_PROMPT,
+        "Write an Arkansas Days 8–14 Long-Range Outlook Facebook post from these exact facts:\n" + facts,
+    )
+    if not ai_text:
+        ai_text = (
+            f"📅 Arkansas Days 8–14 Outlook ({lr.get('window_label', '')})\n"
+            f"• {lr.get('pattern_headline', 'Pattern update')}\n"
+            f"• Temp: {lr.get('temp_trend_label', '')} | Precip: {lr.get('precip_signal_label', '')}\n"
+            "Note: Long-range ensembles carry high uncertainty and will refine over the coming days.\n\n"
+            "Interactive ensemble & snow maps: https://heelerwn.com/long-range"
+        )
+    elif "heelerwn.com" not in ai_text:
+        ai_text += "\n\nFull Days 8–14 maps: https://heelerwn.com/long-range"
+
+    img_path = render_longrange_graphic(lr, PREVIEW_DIR / "fb_longrange_latest.png")
+    return ai_text, img_path, snow_dust
+
+
+# ---------------------------------------------------------------------------
+# Official Meta Graph API Publisher (Zero Third-Party SaaS)
+# ---------------------------------------------------------------------------
+def fb_verify_token(page_id: str, token: str, version: str = "v22.0") -> dict[str, Any]:
+    q = urllib.parse.urlencode({"fields": "id,name,link", "access_token": token})
+    return http_get_json(f"https://graph.facebook.com/{version}/{page_id}?{q}", timeout=20)
+
+
+def fb_publish_photo_post(
+    page_id: str,
+    token: str,
+    message: str,
+    image_path: Path,
+    version: str = "v22.0",
+) -> dict[str, Any]:
+    boundary = f"----HeelerFB{uuid.uuid4().hex}"
+    parts: list[bytes] = []
+
+    def add_field(name: str, value: str) -> None:
+        parts.append(f"--{boundary}\r\n".encode())
+        parts.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
+        parts.append(value.encode("utf-8"))
+        parts.append(b"\r\n")
+
+    add_field("message", message)
+    add_field("published", "true")
+    add_field("access_token", token)
+
+    ctype = mimetypes.guess_type(str(image_path))[0] or "image/png"
+    parts.append(f"--{boundary}\r\n".encode())
+    parts.append(
+        f'Content-Disposition: form-data; name="source"; filename="{image_path.name}"\r\n'.encode()
+    )
+    parts.append(f"Content-Type: {ctype}\r\n\r\n".encode())
+    parts.append(image_path.read_bytes())
+    parts.append(f"\r\n--{boundary}--\r\n".encode())
+
+    body = b"".join(parts)
+    req = urllib.request.Request(
+        f"https://graph.facebook.com/{version}/{page_id}/photos",
+        data=body,
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": "HeelerFBPoster/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        detail = err.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Meta Graph API HTTP {err.code}: {detail}") from err
+
+
+def deliver(
+    cfg: dict[str, str],
+    state: dict[str, Any],
+    kind: str,
+    message: str,
+    img_path: Path,
+    dry_run: bool,
+) -> bool:
+    page_id = cfg.get("FB_PAGE_ID", "").strip()
+    token = cfg.get("FB_PAGE_ACCESS_TOKEN", "").strip()
+    ver = cfg.get("FB_GRAPH_VERSION", "v22.0").strip() or "v22.0"
+
+    if dry_run or cfg.get("FB_DRY_RUN") == "1" or not (page_id and token):
+        print(f"\n=== [DRY-RUN:{kind.upper()}] Graphic: {img_path} ===")
+        print(message)
+        print("=" * 60)
+        return False
+
+    res = fb_publish_photo_post(page_id, token, message, img_path, ver)
+    post_id = res.get("post_id") or res.get("id") or "unknown"
+    print(f"[fb-poster] Published {kind} post -> Meta post_id={post_id}")
+    state.setdefault("recent_posts", []).append(
+        {
+            "kind": kind,
+            "post_id": post_id,
+            "ts": dt.datetime.now(CT).isoformat(),
+            "preview": message[:120],
+        }
+    )
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Autonomous 5-Minute Scheduler Tick
+# ---------------------------------------------------------------------------
+def run_daemon_tick(cfg: dict[str, str]) -> None:
+    if cfg.get("FB_ENABLED", "1") != "1":
+        print("[fb-poster] Disabled (FB_ENABLED != 1); skipping.")
+        return
+    if not (cfg.get("FB_PAGE_ID") and cfg.get("FB_PAGE_ACCESS_TOKEN")):
+        print("[fb-poster] Waiting for Meta credentials in ~/.config/heeler-weather/facebook.env")
+        return
+
+    state = load_state()
+    now_ct = dt.datetime.now(CT)
+    now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
+    today_str = now_ct.strftime("%Y-%m-%d")
+    changed = False
+
+    # 1. Urgent High-Impact NWS Alerts (highest priority, checked every 5 min)
+    try:
+        alerts_resp = http_get_json(f"{API_BASE}/api/alerts", 15)
+        alerts = alerts_resp.get("alerts") if isinstance(alerts_resp, dict) else []
+        for al in alerts or []:
+            aid = str(al.get("id") or "")
+            if not aid or aid in state.get("posted_alert_ids", {}):
+                continue
+            if not is_high_impact_ar_alert(al):
+                continue
+            area_key = str(al.get("area_desc") or "ar")[:48]
+            last_cty = float(state.get("last_alert_county_ts", {}).get(area_key, 0))
+            is_urgent_tor = "tornado warning" in str(al.get("event") or "").lower() or bool(al.get("is_emergency"))
+            if not is_urgent_tor and (now_ts - last_cty) < 15 * 60:
+                continue
+            msg, img = build_alert_post(al)
+            if deliver(cfg, state, "alert", msg, img, dry_run=False):
+                state.setdefault("posted_alert_ids", {})[aid] = now_ts
+                state.setdefault("last_alert_county_ts", {})[area_key] = now_ts
+                changed = True
+                break  # Max 1 alert post per 5-min tick so feed stays clean
+    except Exception as exc:
+        print(f"[fb-poster] Alert check error: {exc}", file=sys.stderr)
+
+    # 2. Daily Morning Briefing (6:25 AM – 8:30 AM Central, strictly once/day)
+    m_hour = int(cfg.get("FB_MORNING_HOUR", "6"))
+    m_min = int(cfg.get("FB_MORNING_MIN", "30"))
+    in_morning_window = (
+        (now_ct.hour > m_hour or (now_ct.hour == m_hour and now_ct.minute >= m_min))
+        and now_ct.hour < 9
+    )
+    if in_morning_window and state.get("last_morning_date") != today_str:
+        try:
+            msg, img = build_morning_post()
+            if deliver(cfg, state, "morning", msg, img, dry_run=False):
+                state["last_morning_date"] = today_str
+                changed = True
+        except Exception as exc:
+            print(f"[fb-poster] Morning post error: {exc}", file=sys.stderr)
+
+    # 3. Severe Weather Outlook (6h cooldown, or immediate on SPC category upgrade)
+    try:
+        res = build_severe_post(force_preview=False)
+        if res is not None:
+            msg, img, rank, sig = res
+            elapsed = now_ts - float(state.get("last_severe_ts", 0))
+            upgraded = rank > int(state.get("last_severe_rank", 0))
+            if (elapsed >= 6 * 3600 or upgraded) and sig != state.get("last_severe_sig"):
+                if deliver(cfg, state, "severe", msg, img, dry_run=False):
+                    state["last_severe_ts"] = now_ts
+                    state["last_severe_rank"] = rank
+                    state["last_severe_sig"] = sig
+                    changed = True
+    except Exception as exc:
+        print(f"[fb-poster] Severe outlook check error: {exc}", file=sys.stderr)
+
+    # 4. Long-Range / Winter Snow Potential (48h cooldown, or +20% snow jump; daytime only 9 AM–8 PM CT)
+    if 9 <= now_ct.hour <= 20:
+        try:
+            res_lr = build_longrange_post(force_preview=False)
+            if res_lr is not None:
+                msg, img, snow_pct = res_lr
+                elapsed = now_ts - float(state.get("last_longrange_ts", 0))
+                snow_jump = snow_pct >= int(state.get("last_longrange_snow_pct", 0)) + 20
+                if elapsed >= 48 * 3600 or snow_jump:
+                    if deliver(cfg, state, "longrange", msg, img, dry_run=False):
+                        state["last_longrange_ts"] = now_ts
+                        state["last_longrange_snow_pct"] = snow_pct
+                        changed = True
+        except Exception as exc:
+            print(f"[fb-poster] Long-range check error: {exc}", file=sys.stderr)
+
+    if changed:
+        save_state(state)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Heeler Weather Network AI Facebook Page Poster")
+    ap.add_argument("--daemon-tick", action="store_true", help="Run one scheduled 5-min check")
+    ap.add_argument("--dry-run", choices=["morning", "severe", "alert", "longrange", "all"], help="Generate preview text + PNG graphics without posting")
+    ap.add_argument("--post-now", choices=["morning", "severe", "longrange"], help="Immediately publish one post type")
+    ap.add_argument("--verify-token", action="store_true", help="Verify saved Meta Page token & print connected Page")
+    args = ap.parse_args()
+
+    cfg = load_env_file(ENV_FILE)
+    state = load_state()
+
+    if args.verify_token:
+        pid = cfg.get("FB_PAGE_ID", "")
+        tok = cfg.get("FB_PAGE_ACCESS_TOKEN", "")
+        if not (pid and tok):
+            print(f"Missing FB_PAGE_ID or FB_PAGE_ACCESS_TOKEN in {ENV_FILE}", file=sys.stderr)
+            return 1
+        info = fb_verify_token(pid, tok, cfg.get("FB_GRAPH_VERSION", "v22.0"))
+        print(f"CONNECTED OK -> Page: {info.get('name')} (ID: {info.get('id')}) | {info.get('link', '')}")
+        return 0
+
+    if args.dry_run:
+        targets = ["morning", "severe", "alert", "longrange"] if args.dry_run == "all" else [args.dry_run]
+        for t in targets:
+            if t == "morning":
+                msg, img = build_morning_post()
+                deliver(cfg, state, "morning", msg, img, dry_run=True)
+            elif t == "severe":
+                res = build_severe_post(force_preview=True)
+                if res:
+                    deliver(cfg, state, "severe", res[0], res[1], dry_run=True)
+            elif t == "alert":
+                sample_alert = {
+                    "event": "Tornado Warning",
+                    "headline": "Tornado Warning issued for Central White County including Beebe and Searcy",
+                    "area_desc": "White County, AR (Beebe, Searcy, McRae)",
+                    "tornado_detection": "RADAR INDICATED",
+                    "damage_threat": "CONSIDERABLE",
+                    "max_wind_gust": "65 mph",
+                    "max_hail_size": "1.25 in",
+                    "storm_motion": "NE at 40 mph",
+                    "expires": dt.datetime.now(CT).strftime("%Y-%m-%dT%H:%M:%S"),
+                    "instruction": "TAKE COVER NOW! Move to an interior room on the lowest floor of a sturdy building and avoid windows.",
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[[-92.05, 34.98], [-91.68, 35.15], [-91.62, 35.30], [-91.95, 35.22], [-92.05, 34.98]]],
+                    },
+                }
+                msg, img = build_alert_post(sample_alert)
+                deliver(cfg, state, "alert", msg, img, dry_run=True)
+            elif t == "longrange":
+                res_lr = build_longrange_post(force_preview=True)
+                if res_lr:
+                    deliver(cfg, state, "longrange", res_lr[0], res_lr[1], dry_run=True)
+        return 0
+
+    if args.post_now:
+        if args.post_now == "morning":
+            msg, img = build_morning_post()
+            deliver(cfg, state, "morning", msg, img, dry_run=False)
+            state["last_morning_date"] = dt.datetime.now(CT).strftime("%Y-%m-%d")
+        elif args.post_now == "severe":
+            res = build_severe_post(force_preview=True)
+            if res:
+                deliver(cfg, state, "severe", res[0], res[1], dry_run=False)
+                state["last_severe_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
+        elif args.post_now == "longrange":
+            res_lr = build_longrange_post(force_preview=True)
+            if res_lr:
+                deliver(cfg, state, "longrange", res_lr[0], res_lr[1], dry_run=False)
+                state["last_longrange_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
+        save_state(state)
+        return 0
+
+    if args.daemon_tick:
+        run_daemon_tick(cfg)
+        return 0
+
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
