@@ -243,7 +243,8 @@ def wrap_text(draw: ImageDraw.ImageDraw, text: str, font: Any, max_width: int, m
     words = clean_glyphs(text or "").split()
     lines: list[str] = []
     cur = ""
-    for w in words:
+    truncated = False
+    for idx, w in enumerate(words):
         test = (cur + " " + w).strip()
         bbox = draw.textbbox((0, 0), test, font=font)
         if bbox[2] - bbox[0] <= max_width or not cur:
@@ -251,11 +252,24 @@ def wrap_text(draw: ImageDraw.ImageDraw, text: str, font: Any, max_width: int, m
         else:
             lines.append(cur)
             if len(lines) >= max_lines:
+                truncated = True
                 cur = ""
                 break
             cur = w
     if cur and len(lines) < max_lines:
         lines.append(cur)
+    elif cur and len(lines) >= max_lines:
+        truncated = True
+    if truncated and lines:
+        # Cleanly finish the final line on a full word boundary with an ellipsis (never mid-word!)
+        last = lines[-1].rstrip(".,;:—- ")
+        while last:
+            cand = last + "..."
+            bbox = draw.textbbox((0, 0), cand, font=font)
+            if bbox[2] - bbox[0] <= max_width or " " not in last:
+                lines[-1] = cand
+                break
+            last = last.rsplit(" ", 1)[0].rstrip(".,;:—- ")
     return lines
 
 
@@ -898,8 +912,9 @@ def render_severe_graphic(
         gfs_p = int(severe_payload.get("gfs_max_prob_pct") or 0)
         gem_p = int(severe_payload.get("gem_max_prob_pct") or 0)
         hlr_p = int(severe_payload.get("heeler_max_prob_pct") or 0)
+        ens_peak_p = max(euro_p, gfs_p, gem_p)
         d.rounded_rectangle((788, 248, 1140, 304), radius=8, fill=(18, 38, 56), outline=(56, 189, 248), width=1)
-        d.text((800, 256), f"Heeler 3-Center Ensemble: {hlr_p}% Combined", fill=(125, 211, 252), font=load_font(14, bold=True))
+        d.text((800, 256), f"Heeler 3-Center Peak: {ens_peak_p}% (Combined {hlr_p}%)", fill=(125, 211, 252), font=load_font(14, bold=True))
         d.text((800, 278), f"ECMWF {euro_p}% · GFS {gfs_p}% · GEM {gem_p}% ({severe_payload.get('model_agreement', 'Low')})", fill=(203, 213, 225), font=load_font(13, bold=False))
         disc = str(severe_payload.get("summary") or "Extended severe signal detected; track daily updates as higher-resolution models come into range.")
     else:
@@ -917,7 +932,7 @@ def render_severe_graphic(
     d.line((788, 316, 1140, 316), fill=(72, 42, 56), width=1)
     d.text((788, 326), "FORECASTER BRIEFING", fill=(251, 191, 36), font=f_sec)
     y_txt = 350
-    for line in wrap_text(d, disc.replace("\n", " ")[:300], f_small, 352, max_lines=7):
+    for line in wrap_text(d, disc.replace("\n", " "), f_small, 352, max_lines=7):
         d.text((788, y_txt), line, fill=(226, 232, 240), font=f_small)
         y_txt += 21
 
@@ -1003,7 +1018,7 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
     instr = str(alert.get("instruction") or "Move to an interior room on the lowest floor away from windows immediately. Monitor live NEXRAD radar on heelerwn.com.")
     d.text((788, 404), "SAFETY ACTION", fill=(252, 165, 165), font=f_sec)
     yi = 428
-    for line in wrap_text(d, instr.replace("\n", " ")[:240], f_small, 352, max_lines=5):
+    for line in wrap_text(d, instr.replace("\n", " "), f_small, 352, max_lines=5):
         d.text((788, yi), line, fill=(226, 232, 240), font=f_small)
         yi += 20
 

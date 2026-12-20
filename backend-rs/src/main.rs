@@ -2904,6 +2904,44 @@ async fn fetch_open_meteo_9d_severe(
     }
 }
 
+/// Parses SPC GeoJSON `valid` (`YYYYMMDDHHMM` UTC) into its exact convective-day start date (`YYYY-MM-DD`).
+fn extract_spc_valid_date_iso(geojson: &Value) -> Option<String> {
+    let feats = geojson.get("features")?.as_array()?;
+    for f in feats {
+        let props = f.get("properties")?;
+        let raw = props
+            .get("valid")
+            .or_else(|| props.get("VALID"))
+            .and_then(|v| v.as_str())?
+            .trim();
+        if raw.len() >= 8 && raw.as_bytes()[..8].iter().all(|b| b.is_ascii_digit()) {
+            return Some(format!("{}-{}-{}", &raw[0..4], &raw[4..6], &raw[6..8]));
+        }
+    }
+    None
+}
+
+/// Finds the exact 24-hour convective-day index window (`date_iso 06:00 CT` -> `next_day 06:00 CT`,
+/// matching official NOAA SPC 12Z-to-12Z convective days) inside an Open-Meteo `hourly.time` array.
+fn find_convective_day_window(
+    hourly: &serde_json::Map<String, Value>,
+    date_iso: &str,
+    fallback_start: usize,
+) -> (usize, usize) {
+    let Some(times) = hourly.get("time").and_then(|v| v.as_array()) else {
+        return (fallback_start, fallback_start + 24);
+    };
+    let start_marker = format!("{}T06:00", date_iso);
+    if let Some(pos) = times.iter().position(|v| v.as_str() == Some(start_marker.as_str())) {
+        return (pos, (pos + 24).min(times.len()));
+    }
+    let midnight_marker = format!("{}T00:00", date_iso);
+    if let Some(pos) = times.iter().position(|v| v.as_str() == Some(midnight_marker.as_str())) {
+        return (pos, (pos + 24).min(times.len()));
+    }
+    (fallback_start.min(times.len()), (fallback_start + 24).min(times.len()))
+}
+
 async fn build_severe_extended_response(
     state: &Arc<AppState>,
     simulate_ai_down: bool,
@@ -2936,15 +2974,39 @@ async fn build_severe_extended_response(
     if gfs_arr.is_some() { models_available.push("NOAA GFS".to_string()); }
     if gem_arr.is_some() { models_available.push("Canadian GEM".to_string()); }
 
-    // Exact DST-aware US Central date (CST = UTC-6, CDT = UTC-5)
+    // Anchor on the active SPC convective day (rolls around 10Z / 4 AM CST, NOT midnight CT!)
+    // so overnight between midnight and 4 AM CT, SPC Day 4 (e.g. Tue Dec 22) never shifts onto Wed Dec 23.
     let now_u = chrono::Utc::now();
     let ct_off = services::solar::us_central_offset_hours_utc(now_u);
-    let today_ct = (now_u + chrono::Duration::hours(ct_off as i64)).date_naive();
+    let mut base_day_ct = (now_u + chrono::Duration::hours(ct_off as i64)).date_naive();
+    if chrono::Timelike::hour(&now_u) < 10 {
+        base_day_ct -= chrono::Duration::days(1);
+    }
+
+    // Index any SPC Day 4–8 GeoJSON layers that carry an explicit `valid` date by exact YYYY-MM-DD
+    let mut spc_by_date: std::collections::HashMap<String, &services::spc::SpcExtendedDayRaw> =
+        std::collections::HashMap::new();
+    for sd in &spc_days {
+        if let Some(vdate) = extract_spc_valid_date_iso(&sd.geojson) {
+            spc_by_date.insert(vdate, sd);
+        }
+    }
 
     let mut days: Vec<models::SevereExtendedDay> = Vec::with_capacity(5);
 
     for (slot, day_offset) in (4u8..=8u8).enumerate() {
-        let spc_day = spc_days.get(slot);
+        let target_date = base_day_ct + chrono::Duration::days((day_offset as i64) - 1);
+        let date_iso = target_date.format("%Y-%m-%d").to_string();
+        let day_label = target_date.format("%a, %b %-d").to_string();
+
+        // Match SPC layer by exact valid date when present; never mismatch a dated polygon onto the wrong day!
+        let spc_day = spc_by_date.get(&date_iso).copied().or_else(|| {
+            let slot_d = spc_days.get(slot)?;
+            match extract_spc_valid_date_iso(&slot_d.geojson) {
+                Some(vd) if vd != date_iso => None,
+                _ => Some(slot_d),
+            }
+        });
         let spc_geojson = spc_day
             .map(|s| s.geojson.clone())
             .unwrap_or_else(|| json!({"type": "FeatureCollection", "features": []}));
@@ -2952,12 +3014,7 @@ async fn build_severe_extended_response(
             .map(|s| s.status.clone())
             .unwrap_or_else(|| "Potential Too Low".into());
 
-        let target_date = today_ct + chrono::Duration::days((day_offset as i64) - 1);
-        let date_iso = target_date.format("%Y-%m-%d").to_string();
-        let day_label = target_date.format("%a, %b %-d").to_string();
-
-        let hr_start = ((day_offset as usize) - 1) * 24;
-        let hr_end = hr_start + 24;
+        let fallback_hr_start = ((day_offset as usize) - 1) * 24;
 
         let mut points: Vec<models::SevereExtendedPoint> = Vec::with_capacity(locs.len());
         let mut ar_spc_max: u8 = 0;
@@ -2976,7 +3033,8 @@ async fn build_severe_extended_response(
 
             let eval_at = |arr: Option<&Vec<Value>>| -> Option<ModelDayPointEval> {
                 let h = arr?.get(loc_idx)?.get("hourly")?.as_object()?;
-                Some(evaluate_model_day_point(h, hr_start, hr_end))
+                let (hr_s, hr_e) = find_convective_day_window(h, &date_iso, fallback_hr_start);
+                Some(evaluate_model_day_point(h, hr_s, hr_e))
             };
             let ev_euro = eval_at(euro_arr);
             let ev_gfs = eval_at(gfs_arr);
@@ -3085,10 +3143,11 @@ async fn build_severe_extended_response(
 
         let uncertainty_level = if day_offset <= 5 { "High" } else { "Very High" };
 
+        let agreement_clean = model_agreement_note.trim().trim_end_matches('.');
         let summary = if ar_spc_max >= 15 {
             format!(
                 "Official NOAA SPC highlights a {}% severe probability area intersecting Arkansas on Day {} ({}), backed by our 3-center global consensus ({}; consensus CAPE {} J/kg, 0–6 km shear {} kt, dewpoints {}°F). Forecast uncertainty remains {} at this lead time — storm timing, track, and hazard type can shift considerably before Day 1–3.",
-                ar_spc_max, day_offset, day_label, model_agreement_note, ar_peak_cape, ar_peak_shear, ar_peak_dew, uncertainty_level.to_lowercase()
+                ar_spc_max, day_offset, day_label, agreement_clean, ar_peak_cape, ar_peak_shear, ar_peak_dew, uncertainty_level.to_lowercase()
             )
         } else if ar_heeler_max >= 15 {
             format!(
