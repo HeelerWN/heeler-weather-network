@@ -34,24 +34,26 @@ interface Props {
   selectedPoint: { lat: number, lon: number; label?: string } | null;
 }
 
-// Heeler distinct 0%-90% (5% step) severe probability color ramp
+// Heeler distinct cool-spectrum 0%-90% (5% step) severe probability color ramp
+// (Cyan -> Royal Blue -> Indigo -> Violet -> Purple) so ZERO tiers ever collide with
+// Official NWS SPC's warm green -> yellow -> orange -> red palette!
 function severeProbColor(prob: number): string {
   if (prob === 0) return '#475569';
   if (prob <= 5) return '#06b6d4';
-  if (prob <= 15) return '#eab308';
-  if (prob <= 30) return '#f97316';
-  if (prob <= 45) return '#ef4444';
-  if (prob <= 60) return '#d946ef';
-  return '#a855f7';
+  if (prob <= 15) return '#3b82f6';
+  if (prob <= 30) return '#6366f1';
+  if (prob <= 45) return '#9333ea';
+  if (prob <= 60) return '#c026d3';
+  return '#e879f9';
 }
 
 function severeProbRgb(prob: number): [number, number, number, number] {
-  if (prob >= 62) return [168, 85, 247, 118]; // 65-90% purple
-  if (prob >= 47) return [217, 70, 239, 110]; // 50-60% magenta
-  if (prob >= 32) return [239, 68, 68, 102]; // 35-45% red
-  if (prob >= 17) return [249, 115, 22, 96]; // 20-30% orange
-  if (prob >= 7.5) return [234, 179, 8, 88]; // 10-15% yellow
-  return [6, 182, 212, 74]; // 5% cyan
+  if (prob >= 62) return [232, 121, 249, 122]; // 65-90% bright orchid
+  if (prob >= 47) return [192, 38, 211, 114]; // 50-60% electric purple
+  if (prob >= 32) return [147, 51, 234, 108]; // 35-45% vivid violet
+  if (prob >= 17) return [99, 102, 241, 102]; // 20-30% electric indigo
+  if (prob >= 7.5) return [59, 130, 246, 96]; // 10-15% royal blue
+  return [6, 182, 212, 78]; // 5% cyan
 }
 
 const SEVERE_DOMAIN_BOUNDS = {
@@ -76,7 +78,7 @@ interface NormalizedSpcFeature {
 }
 
 function spcTierStyle(dn: number): { hex: string; rgb: [number, number, number] } {
-  if (dn >= 60) return { hex: '#d946ef', rgb: [217, 70, 239] };
+  if (dn >= 60) return { hex: '#f43f5e', rgb: [244, 63, 94] };
   if (dn >= 45) return { hex: '#ef4444', rgb: [239, 68, 68] };
   if (dn >= 30) return { hex: '#f97316', rgb: [249, 115, 22] };
   if (dn >= 15) return { hex: '#facc15', rgb: [250, 204, 21] };
@@ -448,13 +450,13 @@ function buildDay13HazardContourUrl(
   // 3. Crisp marching-squares contour outlines + Retina pill anchor extraction (no blurry canvas text!)
   const levels: [number, number, string, string, number][] = [
     [2.6, 7.5, 'Heeler 5%', '#22d3ee', 1.7],
-    [7.5, 13.0, 'Heeler 10%', '#facc15', 2.0],
-    [13.0, 17.5, 'Heeler 15%', '#facc15', 2.1],
-    [17.5, 27.5, 'Heeler 20%', '#fb923c', 2.2],
-    [27.5, 42.5, 'Heeler 30%', '#f97316', 2.4],
-    [42.5, 57.5, 'Heeler 45%', '#ef4444', 2.6],
-    [57.5, 72.5, 'Heeler 60%', '#e879f9', 2.7],
-    [72.5, 999.0, 'Heeler 75%', '#c084fc', 2.8],
+    [7.5, 13.0, 'Heeler 10%', '#60a5fa', 2.0],
+    [13.0, 17.5, 'Heeler 15%', '#3b82f6', 2.1],
+    [17.5, 27.5, 'Heeler 20%', '#818cf8', 2.2],
+    [27.5, 42.5, 'Heeler 30%', '#6366f1', 2.4],
+    [42.5, 57.5, 'Heeler 45%', '#a855f7', 2.6],
+    [57.5, 72.5, 'Heeler 60%', '#d946ef', 2.7],
+    [72.5, 999.0, 'Heeler 75%', '#f0abfc', 2.8],
   ];
 
   ctx.save();
@@ -1129,14 +1131,14 @@ export function SeverePage({
     <div className="space-y-1.5 text-[11px]">
       {compareMode !== 'spc' && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <span className="font-semibold text-slate-700 dark:text-slate-200">Heeler Model (Shaded Area):</span>
+          <span className="font-semibold text-slate-700 dark:text-slate-200">Heeler Model (Cool Blue–Purple Fill):</span>
           {[
             { l: '5%', c: '#06b6d4' },
-            { l: '10–15%', c: '#eab308' },
-            { l: '20–30%', c: '#f97316' },
-            { l: '35–45%', c: '#ef4444' },
-            { l: '50–60%', c: '#d946ef' },
-            { l: '65–90%', c: '#a855f7' },
+            { l: '10–15%', c: '#3b82f6' },
+            { l: '20–30%', c: '#6366f1' },
+            { l: '35–45%', c: '#9333ea' },
+            { l: '50–60%', c: '#c026d3' },
+            { l: '65–90%', c: '#e879f9' },
           ].map((x) => (
             <span key={x.l} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
               <span className="w-3 h-2.5 rounded-sm border border-white/40" style={{ background: x.c }} />
@@ -1148,13 +1150,14 @@ export function SeverePage({
       {compareMode === 'both' && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600 dark:text-slate-300">
           <span className="font-semibold text-slate-800 dark:text-white">
-            Official NWS SPC (Colored Dashed Border + Light Tint):
+            Official NWS SPC (Dashed Border + Warm Tint):
           </span>
           {[
-            { l: '5%', c: '#22c55e' },
+            { l: '5%', c: '#4ade80' },
             { l: '15%', c: '#facc15' },
             { l: '30%', c: '#f97316' },
             { l: '45%', c: '#ef4444' },
+            { l: '60%+', c: '#f43f5e' },
           ].map((x) => (
             <span key={x.l} className="inline-flex items-center gap-1">
               <span className="w-4 h-0 border-t-2 border-dashed inline-block shrink-0" style={{ borderColor: x.c }} />
@@ -1167,11 +1170,11 @@ export function SeverePage({
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span className="font-semibold text-slate-700 dark:text-slate-200">Official NWS SPC Risk:</span>
           {[
-            { l: '5% Marginal', c: '#22c55e' },
+            { l: '5% Marginal', c: '#4ade80' },
             { l: '15% Slight', c: '#facc15' },
             { l: '30% Enhanced', c: '#f97316' },
             { l: '45% Moderate', c: '#ef4444' },
-            { l: '60%+ High', c: '#d946ef' },
+            { l: '60%+ High', c: '#f43f5e' },
           ].map((x) => (
             <span key={x.l} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
               <span className="w-3 h-2.5 rounded-sm border border-white/40" style={{ background: x.c }} />
