@@ -23,15 +23,66 @@ pub struct TrafficDailyRecord {
 
 #[derive(Debug, Clone, Default)]
 pub struct AdaptiveCalibration {
-    /// Per-model rolling 30-day skill weight multiplier (centered around 1.0, clamped 0.70..=1.30)
+    /// Combined rolling 30-day skill weight multiplier (fallback / display)
     pub model_multipliers: HashMap<String, f64>,
-    /// Damped diurnal high-temperature bias correction (°F to subtract from raw ensemble)
+    /// Separate High-temperature verified skill multiplier (clamped 0.40..=1.75)
+    pub high_model_multipliers: HashMap<String, f64>,
+    /// Separate Low-temperature verified skill multiplier (clamped 0.40..=1.75)
+    pub low_model_multipliers: HashMap<String, f64>,
+    /// Separate Precipitation Brier-skill weight multiplier (clamped 0.55..=1.55)
+    pub precip_model_multipliers: HashMap<String, f64>,
+    /// Overall exogenous diurnal high-temperature bias correction (°F to subtract)
     pub high_bias_corr_f: f64,
-    /// Damped diurnal low-temperature bias correction (°F to subtract from raw ensemble)
+    /// Overall exogenous diurnal low-temperature bias correction (°F to subtract)
     pub low_bias_corr_f: f64,
+    /// Clear/Dry radiative-regime diurnal high & low bias corrections (°F to subtract)
+    pub clear_high_bias_corr_f: f64,
+    pub clear_low_bias_corr_f: f64,
+    /// Cloudy/Wet damped-regime diurnal high & low bias corrections (°F to subtract)
+    pub cloudy_high_bias_corr_f: f64,
+    pub cloudy_low_bias_corr_f: f64,
+    /// Rolling 14-day hourly temperature bias (°F to subtract) across 4 local CT diurnal blocks:
+    /// [0]=Night 0-5 AM, [1]=Morning 6-11 AM, [2]=Afternoon 12-5 PM, [3]=Evening 6-11 PM
+    pub hourly_temp_bias_by_block: [f64; 4],
+    /// Rolling 14-day hourly wind-speed bias (mph to subtract)
+    pub hourly_wind_bias_mph: f64,
     /// Number of verified station-day samples informing this calibration
     #[allow(dead_code)]
     pub sample_count: usize,
+}
+
+impl AdaptiveCalibration {
+    /// Smoothly blends Clear/Dry vs Cloudy/Wet regime diurnal High & Low bias corrections
+    /// based on forecasted `clear_frac` in `0.0..=1.0` (1.0 = sunny/dry, 0.0 = overcast/rainy).
+    pub fn daily_bias_for_sky(&self, clear_frac: f64) -> (f64, f64) {
+        let cf = clear_frac.clamp(0.0, 1.0);
+        let hi = self.clear_high_bias_corr_f * cf + self.cloudy_high_bias_corr_f * (1.0 - cf);
+        let lo = self.clear_low_bias_corr_f * cf + self.cloudy_low_bias_corr_f * (1.0 - cf);
+        (hi, lo)
+    }
+
+    pub fn high_mult(&self, model: &str) -> f64 {
+        self.high_model_multipliers
+            .get(model)
+            .or_else(|| self.model_multipliers.get(model))
+            .copied()
+            .unwrap_or(1.0)
+    }
+
+    pub fn low_mult(&self, model: &str) -> f64 {
+        self.low_model_multipliers
+            .get(model)
+            .or_else(|| self.model_multipliers.get(model))
+            .copied()
+            .unwrap_or(1.0)
+    }
+
+    pub fn precip_mult(&self, model: &str) -> f64 {
+        self.precip_model_multipliers
+            .get(model)
+            .copied()
+            .unwrap_or(1.0)
+    }
 }
 
 pub struct CacheStore {
@@ -95,6 +146,19 @@ impl CacheStore {
                 recorded_at TEXT NOT NULL,
                 PRIMARY KEY(station_id, obs_date)
             );
+            CREATE TABLE IF NOT EXISTS verification_hourly (
+                station_id TEXT NOT NULL,
+                target_hour_ct TEXT NOT NULL,
+                local_hour_ct INTEGER NOT NULL,
+                pred_temp_f REAL NOT NULL,
+                pred_wind_mph REAL,
+                actual_temp_f REAL,
+                actual_wind_mph REAL,
+                issued_at TEXT NOT NULL,
+                PRIMARY KEY(station_id, target_hour_ct)
+            );
+            CREATE INDEX IF NOT EXISTS idx_verif_hourly_ct
+                ON verification_hourly(target_hour_ct);
             CREATE TABLE IF NOT EXISTS feedback_submissions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 created_at TEXT NOT NULL,
@@ -579,11 +643,21 @@ impl CacheStore {
             return AdaptiveCalibration::default();
         };
 
-        // 1. Statewide 30-day model MAE for adaptive skill multipliers
-        let mut model_maes: HashMap<String, (f64, usize)> = HashMap::new();
+        // 1. Statewide 30-day per-model High MAE, Low MAE, Combined MAE & Precip Brier skill multipliers
+        let mut model_comb: HashMap<String, (f64, usize)> = HashMap::new();
+        let mut model_hi: HashMap<String, (f64, usize)> = HashMap::new();
+        let mut model_lo: HashMap<String, (f64, usize)> = HashMap::new();
+        let mut model_brier: HashMap<String, (f64, usize)> = HashMap::new();
+
         if let Ok(mut stmt) = conn.prepare(
             "SELECT vf.provider,
-                    AVG(ABS(vf.high_f - vo.actual_high_f) + ABS(vf.low_f - vo.actual_low_f)) * 0.5 AS mae,
+                    AVG(ABS(vf.high_f - vo.actual_high_f)) AS hi_mae,
+                    AVG(ABS(vf.low_f - vo.actual_low_f)) AS lo_mae,
+                    AVG(ABS(vf.high_f - vo.actual_high_f) + ABS(vf.low_f - vo.actual_low_f)) * 0.5 AS comb_mae,
+                    AVG(CASE WHEN vo.actual_precip_in IS NOT NULL THEN
+                        ((vf.precip_prob_pct / 100.0) - (CASE WHEN vo.actual_precip_in >= 0.01 THEN 1.0 ELSE 0.0 END)) *
+                        ((vf.precip_prob_pct / 100.0) - (CASE WHEN vo.actual_precip_in >= 0.01 THEN 1.0 ELSE 0.0 END))
+                    ELSE NULL END) AS brier,
                     COUNT(*) AS n
              FROM verification_forecasts vf
              INNER JOIN verification_observations vo
@@ -597,64 +671,76 @@ impl CacheStore {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, f64>(1)?,
-                    r.get::<_, usize>(2)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, f64>(3)?,
+                    r.get::<_, Option<f64>>(4)?,
+                    r.get::<_, usize>(5)?,
                 ))
             }) {
-                for (prov, mae, n) in rows.flatten() {
+                for (prov, hi_m, lo_m, comb_m, brier_opt, n) in rows.flatten() {
                     if n >= 5 {
-                        model_maes.insert(prov, (mae.max(0.5), n));
+                        model_hi.insert(prov.clone(), (hi_m.max(0.5), n));
+                        model_lo.insert(prov.clone(), (lo_m.max(0.5), n));
+                        model_comb.insert(prov.clone(), (comb_m.max(0.5), n));
+                        if let Some(b) = brier_opt {
+                            // Add 0.025 baseline floor so dry streaks with 0.01 vs 0.02 Brier never swing wildly
+                            model_brier.insert(prov, (b.max(0.0) + 0.025, n));
+                        }
                     }
                 }
             }
         }
 
-        let mut multipliers = HashMap::new();
-        let mut total_samples = 0usize;
-        if !model_maes.is_empty() {
-            let avg_mae: f64 =
-                model_maes.values().map(|(m, _)| *m).sum::<f64>() / model_maes.len() as f64;
-            for (prov, (mae, n)) in &model_maes {
-                total_samples = total_samples.max(*n);
-                let shrink = (*n as f64) / (*n as f64 + 10.0);
-                // Lower MAE than peer mean -> sharper multiplier boost; lagging models -> real downweight
-                let raw_ratio = (avg_mae / mae).powf(1.4).clamp(0.40, 1.75);
-                let damped = 1.0 + (raw_ratio - 1.0) * shrink;
-                multipliers.insert(prov.clone(), damped.clamp(0.40, 1.75));
+        let build_mults = |scores: &HashMap<String, (f64, usize)>, exp: f64, lo_c: f64, hi_c: f64| -> (HashMap<String, f64>, usize) {
+            let mut out = HashMap::new();
+            let mut max_n = 0usize;
+            if !scores.is_empty() {
+                let avg: f64 = scores.values().map(|(m, _)| *m).sum::<f64>() / scores.len() as f64;
+                for (prov, (m, n)) in scores {
+                    max_n = max_n.max(*n);
+                    let shrink = (*n as f64) / (*n as f64 + 10.0);
+                    let raw_ratio = (avg / m).powf(exp).clamp(lo_c, hi_c);
+                    let damped = 1.0 + (raw_ratio - 1.0) * shrink;
+                    out.insert(prov.clone(), damped.clamp(lo_c, hi_c));
+                }
             }
-        }
+            (out, max_n)
+        };
+
+        let (multipliers, n_comb) = build_mults(&model_comb, 1.4, 0.40, 1.75);
+        let (high_multipliers, _) = build_mults(&model_hi, 1.4, 0.40, 1.75);
+        let (low_multipliers, _) = build_mults(&model_lo, 1.4, 0.40, 1.75);
+        let (precip_multipliers, _) = build_mults(&model_brier, 1.0, 0.55, 1.55);
+        let mut total_samples = n_comb;
 
         // 2. Exogenous (feedback-loop-free) diurnal High & Low bias measured against the raw core
-        // Arkansas NWP/AI models (NOT against `heeler_ai` itself, preventing correction oscillation).
-        // Pools recent 14-day statewide synoptic-regime bias with 30-day station microclimate bias
-        // via Empirical Bayes shrinkage so Arkansas forecasts adapt within days to dry/sunny vs cloudy regimes.
+        // Arkansas NWP/AI models, split by Clear/Dry vs Cloudy/Wet sky regime via Empirical Bayes pooling.
         let regime_cutoff = (Utc::now() - ChronoDuration::days(window_days.min(14)))
             .format("%Y-%m-%d")
             .to_string();
 
-        let query_raw_bias = |since: &str, stn: Option<&str>| -> Option<(f64, f64, usize)> {
-            let sql = if stn.is_some() {
-                "SELECT AVG(vf.high_f - vo.actual_high_f),
-                        AVG(vf.low_f - vo.actual_low_f),
-                        COUNT(DISTINCT vf.station_id || '|' || vf.target_date || '|' || vf.lead_days)
-                 FROM verification_forecasts vf
-                 INNER JOIN verification_observations vo
-                   ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
-                 WHERE vf.target_date >= ?1
-                   AND vf.station_id = ?2
-                   AND vf.provider IN ('ncep_nbm_conus', 'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless')
-                   AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL"
-            } else {
-                "SELECT AVG(vf.high_f - vo.actual_high_f),
-                        AVG(vf.low_f - vo.actual_low_f),
-                        COUNT(DISTINCT vf.station_id || '|' || vf.target_date || '|' || vf.lead_days)
-                 FROM verification_forecasts vf
-                 INNER JOIN verification_observations vo
-                   ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
-                 WHERE vf.target_date >= ?1
-                   AND vf.provider IN ('ncep_nbm_conus', 'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless')
-                   AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL"
+        // regime_filter: 0 = all days, 1 = clear/dry radiative days, 2 = cloudy/wet damped days
+        let query_raw_bias = |since: &str, stn: Option<&str>, regime: u8| -> Option<(f64, f64, usize)> {
+            let regime_clause = match regime {
+                1 => " AND COALESCE(vo.actual_precip_in, 0.0) < 0.05 AND (vo.actual_high_f - vo.actual_low_f) >= 18.0",
+                2 => " AND (COALESCE(vo.actual_precip_in, 0.0) >= 0.05 OR (vo.actual_high_f - vo.actual_low_f) < 18.0)",
+                _ => "",
             };
-            let mut stmt = conn.prepare(sql).ok()?;
+            let stn_clause = if stn.is_some() { " AND vf.station_id = ?2" } else { "" };
+            let sql = format!(
+                "SELECT AVG(vf.high_f - vo.actual_high_f),
+                        AVG(vf.low_f - vo.actual_low_f),
+                        COUNT(DISTINCT vf.station_id || '|' || vf.target_date || '|' || vf.lead_days)
+                 FROM verification_forecasts vf
+                 INNER JOIN verification_observations vo
+                   ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
+                 WHERE vf.target_date >= ?1
+                   {stn_clause}
+                   AND vf.provider IN ('ncep_nbm_conus', 'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless')
+                   AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
+                   {regime_clause}"
+            );
+            let mut stmt = conn.prepare(&sql).ok()?;
             let res = if let Some(s) = stn {
                 stmt.query_row(params![since, s], |r| {
                     Ok((
@@ -678,37 +764,178 @@ impl CacheStore {
             }
         };
 
-        let sw = query_raw_bias(&regime_cutoff, None);
-        let st = query_raw_bias(&cutoff, Some(station_id));
-
-        let mut high_bias_corr = 0.0;
-        let mut low_bias_corr = 0.0;
-        let (pooled_hb, pooled_lb, eff_n) = match (sw, st) {
-            (Some((sw_h, sw_l, sw_n)), Some((st_h, st_l, st_n))) => {
-                let st_w = (st_n as f64) / (st_n as f64 + 12.0);
+        let pool_regime = |regime: u8| -> (f64, f64, usize) {
+            let sw = query_raw_bias(&regime_cutoff, None, regime);
+            let st = query_raw_bias(&cutoff, Some(station_id), regime);
+            let (hb, lb, eff_n) = match (sw, st) {
+                (Some((sw_h, sw_l, sw_n)), Some((st_h, st_l, st_n))) => {
+                    let st_w = (st_n as f64) / (st_n as f64 + 12.0);
+                    (
+                        st_w * st_h + (1.0 - st_w) * sw_h,
+                        st_w * st_l + (1.0 - st_w) * sw_l,
+                        sw_n.max(st_n),
+                    )
+                }
+                (Some((sw_h, sw_l, sw_n)), None) => (sw_h, sw_l, sw_n),
+                (None, Some((st_h, st_l, st_n))) => (st_h, st_l, st_n),
+                (None, None) => (0.0, 0.0, 0),
+            };
+            if eff_n >= 5 {
+                let shrink = (eff_n as f64) / (eff_n as f64 + 12.0);
                 (
-                    st_w * st_h + (1.0 - st_w) * sw_h,
-                    st_w * st_l + (1.0 - st_w) * sw_l,
-                    sw_n.max(st_n),
+                    (hb * shrink * 0.75).clamp(-3.5, 3.5),
+                    (lb * shrink * 0.75).clamp(-3.5, 3.5),
+                    eff_n,
                 )
+            } else {
+                (0.0, 0.0, eff_n)
             }
-            (Some((sw_h, sw_l, sw_n)), None) => (sw_h, sw_l, sw_n),
-            (None, Some((st_h, st_l, st_n))) => (st_h, st_l, st_n),
-            (None, None) => (0.0, 0.0, 0),
         };
-        if eff_n >= 5 {
-            let shrink = (eff_n as f64) / (eff_n as f64 + 12.0);
-            high_bias_corr = (pooled_hb * shrink * 0.75).clamp(-3.5, 3.5);
-            low_bias_corr = (pooled_lb * shrink * 0.75).clamp(-3.5, 3.5);
-            total_samples = total_samples.max(eff_n);
+
+        let (high_bias_corr, low_bias_corr, eff_all) = pool_regime(0);
+        total_samples = total_samples.max(eff_all);
+
+        let (clr_h, clr_l, eff_clr) = pool_regime(1);
+        let (clear_high_bias_corr_f, clear_low_bias_corr_f) = if eff_clr >= 5 {
+            (clr_h, clr_l)
+        } else {
+            (high_bias_corr, low_bias_corr)
+        };
+
+        let (cld_h, cld_l, eff_cld) = pool_regime(2);
+        // If we haven't seen 5+ cloudy/wet days yet in the recent window, gently damp to 35% of overall bias
+        // so a dry sunny week's diurnal correction never overshoots an incoming overcast/rainy day!
+        let (cloudy_high_bias_corr_f, cloudy_low_bias_corr_f) = if eff_cld >= 5 {
+            (cld_h, cld_l)
+        } else {
+            (high_bias_corr * 0.35, low_bias_corr * 0.35)
+        };
+
+        // 3. Rolling 14-day hourly diurnal block temperature & wind-speed self-calibration
+        let mut hourly_temp_bias_by_block = [0.0_f64; 4];
+        let mut hourly_wind_bias_mph = 0.0_f64;
+        let hr_cutoff = format!("{}T00:00", regime_cutoff);
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT CAST(local_hour_ct / 6 AS INTEGER) AS blk,
+                    AVG(pred_temp_f - actual_temp_f),
+                    COUNT(*)
+             FROM verification_hourly
+             WHERE target_hour_ct >= ?1
+               AND actual_temp_f IS NOT NULL
+             GROUP BY blk",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![hr_cutoff], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<f64>>(1)?,
+                    r.get::<_, usize>(2)?,
+                ))
+            }) {
+                for (blk, bias_opt, n) in rows.flatten() {
+                    if (0..4).contains(&blk) && n >= 8 {
+                        if let Some(b) = bias_opt {
+                            let shrink = (n as f64) / (n as f64 + 16.0);
+                            hourly_temp_bias_by_block[blk as usize] = (b * shrink * 0.65).clamp(-2.5, 2.5);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT AVG(pred_wind_mph - actual_wind_mph), COUNT(*)
+             FROM verification_hourly
+             WHERE target_hour_ct >= ?1
+               AND pred_wind_mph IS NOT NULL AND actual_wind_mph IS NOT NULL",
+        ) {
+            if let Ok((Some(wb), n)) = stmt.query_row(params![hr_cutoff], |r| {
+                Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, usize>(1)?))
+            }) {
+                if n >= 12 {
+                    let shrink = (n as f64) / (n as f64 + 20.0);
+                    hourly_wind_bias_mph = (wb * shrink * 0.60).clamp(-4.0, 4.0);
+                }
+            }
         }
 
         AdaptiveCalibration {
             model_multipliers: multipliers,
+            high_model_multipliers: high_multipliers,
+            low_model_multipliers: low_multipliers,
+            precip_model_multipliers: precip_multipliers,
             high_bias_corr_f: high_bias_corr,
             low_bias_corr_f: low_bias_corr,
+            clear_high_bias_corr_f,
+            clear_low_bias_corr_f,
+            cloudy_high_bias_corr_f,
+            cloudy_low_bias_corr_f,
+            hourly_temp_bias_by_block,
+            hourly_wind_bias_mph,
             sample_count: total_samples,
         }
+    }
+
+    /// Logs a pre-arrival hourly temperature & wind forecast for one of our tracked Arkansas ASOS hubs.
+    /// Uses INSERT OR IGNORE so the original pre-hour forecast stays locked once written (zero leakage).
+    pub fn upsert_hourly_verification_forecast(
+        &self,
+        station_id: &str,
+        target_hour_ct: &str,
+        local_hour_ct: u32,
+        pred_temp_f: f64,
+        pred_wind_mph: Option<f64>,
+    ) {
+        if let Ok(conn) = self.conn.lock() {
+            let now_iso = Utc::now().to_rfc3339();
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO verification_hourly
+                 (station_id, target_hour_ct, local_hour_ct, pred_temp_f, pred_wind_mph, issued_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    station_id,
+                    target_hour_ct,
+                    local_hour_ct as i64,
+                    pred_temp_f,
+                    pred_wind_mph,
+                    now_iso
+                ],
+            );
+        }
+    }
+
+    /// Records live FAA ASOS observed temperature & wind against any matching pre-logged hourly forecast
+    /// and prunes hourly rows older than 30 days to keep SQLite compact.
+    pub fn record_hourly_verification_obs(
+        &self,
+        station_id: &str,
+        target_hour_ct: &str,
+        actual_temp_f: f64,
+        actual_wind_mph: Option<f64>,
+    ) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        let changed = conn
+            .execute(
+                "UPDATE verification_hourly
+                 SET actual_temp_f = ?1,
+                     actual_wind_mph = COALESCE(?2, actual_wind_mph)
+                 WHERE station_id = ?3
+                   AND target_hour_ct = ?4
+                   AND actual_temp_f IS NULL",
+                params![actual_temp_f, actual_wind_mph, station_id, target_hour_ct],
+            )
+            .unwrap_or(0);
+        if changed > 0 {
+            let cutoff = format!(
+                "{}T00:00",
+                (Utc::now() - ChronoDuration::days(30)).format("%Y-%m-%d")
+            );
+            let _ = conn.execute(
+                "DELETE FROM verification_hourly WHERE target_hour_ct < ?1",
+                params![cutoff],
+            );
+        }
+        changed > 0
     }
 
     pub fn count_recent_feedback_by_client(&self, client_key: &str, window_secs: i64) -> usize {
@@ -1053,8 +1280,24 @@ mod tests {
         let cal = store.compute_adaptive_calibration("KHRO", 30);
         assert!(cal.high_bias_corr_f < -0.7, "expected cold-high correction, got {}", cal.high_bias_corr_f);
         assert!(cal.low_bias_corr_f > 0.6, "expected warm-low correction, got {}", cal.low_bias_corr_f);
-        let nbm_m = cal.model_multipliers.get("ncep_nbm_conus").copied().unwrap_or(1.0);
-        let ukmo_m = cal.model_multipliers.get("ukmo_seamless").copied().unwrap_or(1.0);
+        // Cloudy/wet fallback should be gentler (~35%) than clear/dry when no rainy days logged yet
+        let (clr_hi, _) = cal.daily_bias_for_sky(1.0);
+        let (cld_hi, _) = cal.daily_bias_for_sky(0.0);
+        assert!(clr_hi.abs() > cld_hi.abs() * 2.0, "expected clear bias ({clr_hi}) > cloudy ({cld_hi})");
+        let nbm_m = cal.high_mult("ncep_nbm_conus");
+        let ukmo_m = cal.low_mult("ukmo_seamless");
         assert!(nbm_m > 1.20 && ukmo_m < 0.90, "expected NBM boost ({nbm_m}) > UKMO ({ukmo_m})");
+
+        // Verify hourly temp + wind self-calibration across diurnal blocks
+        let hr_date = Utc::now().format("%Y-%m-%d").to_string();
+        for h in 0..12u32 {
+            let key = format!("{hr_date}T{:02}:00", 12 + (h % 6));
+            let stn = format!("KST{h}");
+            store.upsert_hourly_verification_forecast(&stn, &key, 14, 52.0, Some(12.0));
+            assert!(store.record_hourly_verification_obs(&stn, &key, 55.0, Some(8.0)));
+        }
+        let cal2 = store.compute_adaptive_calibration("KHRO", 30);
+        assert!(cal2.hourly_temp_bias_by_block[2] < -0.5, "expected afternoon cold bias, got {:?}", cal2.hourly_temp_bias_by_block);
+        assert!(cal2.hourly_wind_bias_mph > 0.5, "expected high wind bias, got {}", cal2.hourly_wind_bias_mph);
     }
 }

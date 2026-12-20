@@ -530,8 +530,38 @@ pub async fn fetch_point_ensemble(
             .enumerate()
             .map(|(i, m)| {
                 let prior = prior_model_weight(m, lead_hours, is_precip);
+                if is_precip {
+                    prior * adaptive.precip_mult(m)
+                } else {
+                    let live_factor = 1.0 + (live_obs_weights[i] - 1.0) * obs_blend;
+                    prior * live_factor * adaptive_mults[i]
+                }
+            })
+            .collect()
+    };
+
+    let weights_for_high = |lead_hours: usize| -> Vec<f64> {
+        let obs_blend = (1.0 - (lead_hours as f64 / 18.0)).clamp(0.0, 1.0);
+        ENSEMBLE_MODELS
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let prior = prior_model_weight(m, lead_hours, false);
                 let live_factor = 1.0 + (live_obs_weights[i] - 1.0) * obs_blend;
-                prior * live_factor * adaptive_mults[i]
+                prior * live_factor * adaptive.high_mult(m)
+            })
+            .collect()
+    };
+
+    let weights_for_low = |lead_hours: usize| -> Vec<f64> {
+        let obs_blend = (1.0 - (lead_hours as f64 / 18.0)).clamp(0.0, 1.0);
+        ENSEMBLE_MODELS
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let prior = prior_model_weight(m, lead_hours, false);
+                let live_factor = 1.0 + (live_obs_weights[i] - 1.0) * obs_blend;
+                prior * live_factor * adaptive.low_mult(m)
             })
             .collect()
     };
@@ -588,7 +618,10 @@ pub async fn fetch_point_ensemble(
 
         let cape = capes.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max).round() as i32;
         let gust_raw_max = gusts.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max);
-        let wind_raw_f = weighted_mean_indexed(&winds, &w_temp).unwrap_or(5.0);
+        let hr_adapt_scale = ((offset as f64 - 2.0) / 6.0).clamp(0.0, 1.0);
+        let wind_raw_f = (weighted_mean_indexed(&winds, &w_temp).unwrap_or(5.0)
+            - adaptive.hourly_wind_bias_mph * hr_adapt_scale)
+            .max(0.0);
         let wind = wind_raw_f.round() as i32;
         let uv = (uvs.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max) * 10.0).round() / 10.0;
 
@@ -638,15 +671,18 @@ pub async fn fetch_point_ensemble(
             crate::services::ml_mos::MlMosHourlyAdjustment::default()
         };
 
-        // Smooth handoff from live ASOS bias_corr (Hours 0–5) to full ML-MOS v3 hourly calibration (Hours 6–35)
+        // Smooth handoff from live ASOS bias_corr (Hours 0–5) to ML-MOS v3 + 14-day hourly diurnal block calibration (Hours 6–35)
         let ml_temp_scale = if offset < 6 {
             0.45 + 0.55 * (offset as f64 / 6.0)
         } else {
             1.0
         };
         let ml_temp_shift = hr_ml.temp_delta_f * ml_temp_scale;
-        let t_min = (t_min_raw - bias_corr + ml_temp_shift).round() as i32;
-        let t_max = ((t_max_raw - bias_corr + ml_temp_shift).round() as i32).max(t_min + 1);
+        let hr_blk = ((hr_num.unwrap_or(12) / 6) as usize).min(3);
+        let hr_diurnal_corr = adaptive.hourly_temp_bias_by_block[hr_blk] * hr_adapt_scale;
+        let net_hr_shift = combine_daily_temp_shift(bias_corr + hr_diurnal_corr, ml_temp_shift);
+        let t_min = (t_min_raw + net_hr_shift).round() as i32;
+        let t_max = ((t_max_raw + net_hr_shift).round() as i32).max(t_min + 1);
 
         // Apply ML-MOS v3 calibrated dewpoint shift to hourly RH via Magnus formula
         let rh_shift = if hr_ml.dewpoint_delta_f.abs() > 0.05 || ml_temp_shift.abs() > 0.05 {
@@ -767,6 +803,8 @@ pub async fn fetch_point_ensemble(
     for (d_idx, date_str) in dates.iter().take(7).enumerate() {
         let lead_h = d_idx * 24 + 12;
         let w_temp = weights_for(lead_h, false);
+        let w_high = weights_for_high(lead_h);
+        let w_low = weights_for_low(lead_h);
         let w_pcp = weights_for(lead_h, true);
 
         let highs = collect_indexed_models_at(daily_obj, "temperature_2m_max", d_idx);
@@ -777,11 +815,9 @@ pub async fn fetch_point_ensemble(
         let wcodes = collect_indexed_models_at(daily_obj, "weather_code", d_idx);
 
         let live_bias_d = if d_idx == 0 { avg_bias * 0.5 } else { 0.0 };
-        let hi_corr = live_bias_d + adaptive.high_bias_corr_f;
-        let lo_corr = live_bias_d + adaptive.low_bias_corr_f;
 
-        let (mut hi_min_f, mut hi_max_f) = weighted_range_indexed(&highs, &w_temp, 1.5);
-        let (mut lo_min_f, mut lo_max_f) = weighted_range_indexed(&lows, &w_temp, 1.5);
+        let (mut hi_min_f, mut hi_max_f) = weighted_range_indexed(&highs, &w_high, 1.5);
+        let (mut lo_min_f, mut lo_max_f) = weighted_range_indexed(&lows, &w_low, 1.5);
 
         // Preserve our sharp NBM/adaptive-calibrated center while using true 133-member global ensemble IQR
         // strictly to calibrate uncertainty spread width (prevents coarse 0.25°-0.5° global ensembles from
@@ -911,6 +947,14 @@ pub async fn fetch_point_ensemble(
         } else {
             crate::services::ml_mos::MlMosAdjustment::default()
         };
+
+        // Sky-regime conditioned adaptive diurnal bias (Clear/Dry vs Cloudy/Wet)
+        let clear_frac = ((100.0 - cloud_est) / 80.0).clamp(0.0, 1.0)
+            * (1.0 - (det_pop / 80.0).clamp(0.0, 1.0))
+            * if ens_precip_mean >= 0.10 { 0.25 } else { 1.0 };
+        let (regime_hi_corr, regime_lo_corr) = adaptive.daily_bias_for_sky(clear_frac);
+        let hi_corr = live_bias_d + regime_hi_corr;
+        let lo_corr = live_bias_d + regime_lo_corr;
 
         let hi_shift = combine_daily_temp_shift(hi_corr, ml_adj.high_delta_f);
         let lo_shift = combine_daily_temp_shift(lo_corr, ml_adj.low_delta_f);

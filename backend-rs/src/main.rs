@@ -699,9 +699,11 @@ fn spawn_live_obs_refresher(state: Arc<AppState>) {
                 Ok(mesh) => {
                     let count = mesh.len();
                     state.cache.set("domain_obs_mesh:v1", &mesh, 600);
+                    let hr_matched =
+                        services::verification::verify_hourly_against_live_mesh(&state.cache, &mesh);
                     info!(
-                        "Live 5-min ASOS/AWOS observation mesh refreshed: {} fresh AR + border stations.",
-                        count
+                        "Live 5-min ASOS/AWOS observation mesh refreshed: {} fresh AR + border stations ({} hourly verifications matched).",
+                        count, hr_matched
                     );
                 }
                 Err(e) => {
@@ -1668,14 +1670,22 @@ fn apply_realtime_bias_nudging(resp: &mut HomeResponse, live_temp_f: f64) {
 
 /// Hours 1–6 Live GOES-19 Daytime Cloud & Fog/Stratus Temperature Nudging:
 /// When live 2 km GOES-19 Visible + Band 13/7 Fog/Stratus imagery reveals stubborn valley fog
-/// or thick low stratus (or unexpected clear full sun) contradicting the model's Hour-0 sky cover
-/// during daytime heating hours, gently nudges Hours 1–6 (tapered smoothly to 0 by Hour 6) and
-/// Today's High by up to ±2°F so fog/stratus busts are caught before afternoon peak heating.
+/// or thick low stratus (or unexpected clear full sun) contradicting the model's daytime sky cover
+/// during solar heating hours, nudges Hours 1–6 (tapered smoothly to 0 by Hour 6) and Today's High
+/// (up to -3°F for midday persistent stratus / +2°F for unexpected full sun, never below live temp).
 fn apply_goes_daytime_cloud_nudging(resp: &mut HomeResponse, goes: &services::goes::GoesResponse) {
-    let Some(h0) = resp.hourly.first() else {
+    if resp.hourly.is_empty() {
         return;
-    };
-    let model_cloud = services::goes::GoesResponse::infer_model_cloud_pct(&h0.condition);
+    }
+    let window_clouds: Vec<f64> = resp
+        .hourly
+        .iter()
+        .take(4)
+        .map(|h| services::goes::GoesResponse::infer_model_cloud_pct(&h.condition))
+        .collect();
+    let avg_hr_cloud = window_clouds.iter().sum::<f64>() / window_clouds.len().max(1) as f64;
+    let today_cloud = services::goes::GoesResponse::infer_model_cloud_pct(&resp.today.condition);
+    let model_cloud = 0.65 * avg_hr_cloud + 0.35 * today_cloud;
     let base_nudge = goes.daytime_cloud_temp_nudge_f(resp.location.lat, resp.location.lon, model_cloud);
     if base_nudge.abs() < 0.75 {
         return;
@@ -1691,13 +1701,17 @@ fn apply_goes_daytime_cloud_nudging(resp: &mut HomeResponse, goes: &services::go
         slot.temp_max_f += nudge;
     }
 
-    let high_nudge = (base_nudge * 0.6).round().clamp(-2.0, 2.0) as i32;
+    // Stronger afternoon-high authority when sun is high (midday persistent stratus vs unexpected full sun)
+    let high_mult = if goes.sun_elevation_deg >= 18.0 { 1.05 } else { 0.65 };
+    let high_nudge = (base_nudge * high_mult).round().clamp(-3.0, 2.0) as i32;
     if high_nudge != 0 {
+        let obs_floor = resp.current.temp_f.round() as i32;
         resp.today.high_min_f += high_nudge;
-        resp.today.high_max_f += high_nudge;
+        resp.today.high_max_f = (resp.today.high_max_f + high_nudge).max(obs_floor);
+        resp.today.high_min_f = resp.today.high_min_f.min(resp.today.high_max_f - 1);
         if let Some(first_day) = resp.weekly.first_mut() {
-            first_day.high_min_f += high_nudge;
-            first_day.high_max_f += high_nudge;
+            first_day.high_min_f = resp.today.high_min_f;
+            first_day.high_max_f = resp.today.high_max_f;
         }
     }
 }
@@ -1993,6 +2007,14 @@ async fn build_home_forecast(
                             apply_goes_daytime_cloud_nudging(&mut home_resp, goes_snap);
                         }
                         apply_live_obs_overlay(&mut home_resp, &refined_obs, Some(&refined_lbl));
+                    }
+                    if !simulate_ai_down {
+                        services::verification::log_home_hourly_predictions(
+                            &state.cache,
+                            &home_resp.location.id,
+                            &home_resp.location.asos_station,
+                            &home_resp.hourly,
+                        );
                     }
                     return Ok(home_resp);
                 }

@@ -1,10 +1,12 @@
 use crate::cache::CacheStore;
 use crate::config::{find_location, LocationSpec};
+use crate::models::HourlyForecast;
 use crate::services::ensemble::{
     central_utc_offset_hours, combine_daily_temp_shift, open_meteo_in_cooldown,
     prior_model_weight, trip_open_meteo_cooldown_from_resp, ENSEMBLE_MODELS,
 };
 use crate::services::ml_mos::{MlMosAdjustment, MlMosEngine, MlMosInput};
+use crate::services::nws::DomainStationObs;
 use chrono::{Duration as ChronoDuration, Utc};
 use reqwest::Client;
 use serde_json::Value;
@@ -249,13 +251,13 @@ async fn log_head_to_head_forecasts(
                                 );
                                 logged += 1;
 
-                                let adapt_m = adaptive.model_multipliers.get(m).copied().unwrap_or(1.0);
-                                let wt = prior_model_weight(m, lead_h, false) * adapt_m;
-                                let wp = prior_model_weight(m, lead_h, true) * adapt_m;
-                                hi_num += hf * wt;
-                                hi_den += wt;
-                                lo_num += lf * wt;
-                                lo_den += wt;
+                                let wt_hi = prior_model_weight(m, lead_h, false) * adaptive.high_mult(m);
+                                let wt_lo = prior_model_weight(m, lead_h, false) * adaptive.low_mult(m);
+                                let wp = prior_model_weight(m, lead_h, true) * adaptive.precip_mult(m);
+                                hi_num += hf * wt_hi;
+                                hi_den += wt_hi;
+                                lo_num += lf * wt_lo;
+                                lo_den += wt_lo;
                                 // Only average PoP across models that actually publish PoP (never dilute with 0.0!)
                                 if let Some(p_val) = pop_opt {
                                     pop_num += p_val * wp;
@@ -264,12 +266,12 @@ async fn log_head_to_head_forecasts(
                                 pcp_num += pcp * wp;
                                 pcp_den += wp;
                                 if let Some(rv) = rh_opt {
-                                    rh_num += rv * wt;
-                                    rh_den += wt;
+                                    rh_num += rv * wt_hi;
+                                    rh_den += wt_hi;
                                 }
                                 if let Some(wv) = wind_opt {
-                                    wind_num += wv * wt;
-                                    wind_den += wt;
+                                    wind_num += wv * wt_hi;
+                                    wind_den += wt_hi;
                                 }
                             }
                         }
@@ -320,8 +322,12 @@ async fn log_head_to_head_forecasts(
                                 MlMosAdjustment::default()
                             };
 
-                            let heeler_hi = ens_hi + combine_daily_temp_shift(adaptive.high_bias_corr_f, ml_adj.high_delta_f);
-                            let heeler_lo = ens_lo + combine_daily_temp_shift(adaptive.low_bias_corr_f, ml_adj.low_delta_f);
+                            let clear_frac = ((100.0 - cloud_est) / 80.0).clamp(0.0, 1.0)
+                                * (1.0 - (det_pop / 80.0).clamp(0.0, 1.0))
+                                * if ens_pcp >= 0.10 { 0.25 } else { 1.0 };
+                            let (regime_hi_corr, regime_lo_corr) = adaptive.daily_bias_for_sky(clear_frac);
+                            let heeler_hi = ens_hi + combine_daily_temp_shift(regime_hi_corr, ml_adj.high_delta_f);
+                            let heeler_lo = ens_lo + combine_daily_temp_shift(regime_lo_corr, ml_adj.low_delta_f);
                             let heeler_pop = ml_adj
                                 .calibrated_pop_pct
                                 .map(|p| 0.55 * det_pop + 0.45 * p)
@@ -470,4 +476,58 @@ async fn fetch_nws_daily_benchmark(
         }
     }
     Some(out)
+}
+
+/// Logs future pre-arrival hourly temperature & wind predictions (Hours +1..+12) for any of our
+/// 10 tracked Arkansas ASOS hubs. Zero extra API calls — piggybacks on normal Home pre-warming.
+pub fn log_home_hourly_predictions(
+    cache: &CacheStore,
+    location_id: &str,
+    station_id: &str,
+    hourly: &[HourlyForecast],
+) {
+    if !VERIFICATION_HUB_IDS.contains(&location_id) || station_id.is_empty() {
+        return;
+    }
+    for slot in hourly.iter().skip(1).take(12) {
+        let Some(target_hour_ct) = slot.time_iso.get(0..16) else {
+            continue;
+        };
+        let Some(local_hour_ct) = slot.time_iso.get(11..13).and_then(|h| h.parse::<u32>().ok()) else {
+            continue;
+        };
+        let pred_temp = 0.5 * (slot.temp_min_f as f64 + slot.temp_max_f as f64);
+        cache.upsert_hourly_verification_forecast(
+            station_id,
+            target_hour_ct,
+            local_hour_ct,
+            pred_temp,
+            Some(slot.wind_mph as f64),
+        );
+    }
+}
+
+/// Matches live 5-minute FAA ASOS observations against pre-logged hourly forecasts for the
+/// current Central Time hour across all tracked Arkansas ASOS hubs (zero extra API calls).
+pub fn verify_hourly_against_live_mesh(cache: &CacheStore, mesh: &[DomainStationObs]) -> usize {
+    let now_utc = Utc::now();
+    let now_ct = now_utc + ChronoDuration::hours(central_utc_offset_hours(now_utc));
+    let cur_hour_ct = now_ct.format("%Y-%m-%dT%H:00").to_string();
+
+    let tracked_stations: [&str; 10] = [
+        "KLIT", "KSRC", "KXNA", "KFSM", "KJBR", "KHOT", "KPBF", "KTXK", "KELD", "KHRO",
+    ];
+    let mut matched = 0usize;
+    for st in mesh {
+        let sid = st.station_id.trim().to_uppercase();
+        if !tracked_stations.iter().any(|&t| t == sid) {
+            continue;
+        }
+        if let Some(temp_f) = st.obs.temp_f {
+            if cache.record_hourly_verification_obs(&sid, &cur_hour_ct, temp_f, st.obs.wind_mph) {
+                matched += 1;
+            }
+        }
+    }
+    matched
 }
