@@ -732,6 +732,30 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'Running multiple physics/AI models or hundreds of slightly varied simulations (like our 182–203 member 4-center ensemble) to show realistic temperature ranges, forecast confidence, and worst-case rainfall ceilings.',
   },
   {
+    term: 'ECMWF EC46 & SEAS5 (1-Month & 3-Month Climate Ensembles)',
+    tag: 'Forecast',
+    definition:
+      'European sub-seasonal (EC46, 51 members out to 45 days) and seasonal climate (SEAS5, 51 members out to 92 days) ensemble models that power Heeler’s 1-Month and 3-Month Arkansas temperature and precipitation outlooks alongside Official NOAA CPC.',
+  },
+  {
+    term: 'ENSO / ONI (El Niño & La Niña)',
+    tag: 'Forecast',
+    definition:
+      'El Niño–Southern Oscillation measured by NOAA CPC’s Oceanic Niño Index (ONI). El Niño (+0.5°C or higher) strengthens the southern jet stream across Arkansas (often wetter/cloudier late winter), while La Niña (−0.5°C or lower) shifts active storm tracks north into the Mid-South/Ohio Valley.',
+  },
+  {
+    term: 'Key System Day (Long Range)',
+    tag: 'Forecast',
+    definition:
+      'The highest-signal day inside our Days 6–14 window based on precipitation odds, wintry-member percentage, and temperature departure from normal — automatically highlighted in amber and paired with our 500mb upper-air synoptic map.',
+  },
+  {
+    term: 'Meteor Shower Radiant & Dark-Sky Window',
+    tag: 'Forecast',
+    definition:
+      'The compass direction and constellation where meteors appear to originate. Heeler scans 15-minute dark-sky intervals (sun below −9°) to compute each shower’s best Arkansas Central Time viewing window accounting for radiant elevation and moonlight.',
+  },
+  {
     term: 'Flood Stage (Action / Minor / Moderate / Major)',
     tag: 'Hydro & Fire',
     definition:
@@ -1190,9 +1214,19 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
                 desc: 'Pairs official NOAA SPC Day 4–8 areas with independent ECMWF IFS, NOAA GFS & Canadian GEM overlays — greater uncertainty past Days 1–3.',
               },
               {
-                name: 'Days 8–14 Snow Potential (103 Members)',
+                name: 'Days 6–14 Snow Potential (103 Members)',
                 scale: '≥0.1" / ≥1" / ≥3" Odds · Extreme Outlier Spread',
                 desc: 'Active Oct 1–Mar 31 (or strong off-season snow signals) blending 103 ECMWF/GEFS/GEPS members with honest outlier caution.',
+              },
+              {
+                name: '1-Month & 3-Month Seasonal Outlooks',
+                scale: 'ECMWF EC46 (51m) + SEAS5 (51m) + NOAA CPC + ENSO',
+                desc: 'Compares Heeler’s independent sub-seasonal & climate ensembles against Official NOAA CPC contours with Half-Month, Month-by-Month, and North/Central/South Arkansas splits.',
+              },
+              {
+                name: 'Space Weather, Moon Phases & Meteor Showers',
+                scale: 'NOAA SWPC G/R/S · 7-Day Moon · 13 Arkansas Showers',
+                desc: 'Tracks geomagnetic aurora odds for Arkansas (~35°N), 7-day moonrise/moonset & illumination, interactive Arkansas Star Dome, and optimal Central Time meteor-viewing windows.',
               },
             ].map((idx) => (
               <div
@@ -1398,29 +1432,28 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
         </div>
       </section>
 
-      {/* Section 4: Common Weather & Radar Terms Glossary */}
-      {/* Section 4: How to Read Our Long Range Outlook (Days 8–14) */}
+      {/* Section 4: How to Read Our Long Range & Seasonal Outlooks (6–14 Days, 1-Month & 3-Month) */}
       <section
         id="learn-long-range"
         className="scroll-mt-28 rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-6 shadow-sm space-y-5"
       >
         <div>
           <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-            <BookOpen className="w-4 h-4" /> Part 4 · Extended Pattern Guide (Days 8–14)
+            <BookOpen className="w-4 h-4" /> Part 4 · Long Range &amp; Seasonal Guide (6–14 Days, 1-Month &amp; 3-Month)
           </div>
           <h3 className="font-editorial text-xl sm:text-2xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-0.5">
-            How to Read Our Long Range Outlook
+            How to Read Our Long Range &amp; Seasonal Outlooks
           </h3>
           <p className="text-xs text-[#6d665b] dark:text-[#98938a] mt-1 leading-relaxed">
-            Days 8–14 are about spotting <strong>large-scale weather patterns, storm tracks, and honest odds</strong> —
-            never fake pinpoint snowfall or rainfall totals 10 days out. Here is how to get the most out of our Long Range tab:
+            Days 6–14, 1-Month, and 3-Month outlooks are about spotting <strong>large-scale weather patterns, storm tracks, and honest seasonal odds</strong> —
+            never fake pinpoint snowfall or rainfall totals weeks out. Here is how to get the most out of our Long Range tab:
           </p>
         </div>
 
         <div className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-4`}>
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              1. Reading the 500mb Upper-Air Pattern Map
+              1. Reading the 500mb Upper-Air Map &amp; NOAA CPC Overlays
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
               Our Long Range map zooms out across the Rockies, Plains, Arkansas, and Southeast because major storms
@@ -1436,35 +1469,29 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
                 aloft that usually favors milder temperatures, sinking air, and quieter weather.
               </li>
               <li>
-                <strong>Golden Steering Arrows:</strong> The 500mb jet stream showing the highway storms travel along.
+                <strong>Golden Steering Arrows &amp; 850mb 0°C Line:</strong> Jet stream highway + the 5,000 ft freezing line separating cold rain from wintry mix.
               </li>
               <li>
-                <strong>Dashed Cyan 850mb 0°C Line:</strong> On the <em>Precip &amp; 850mb 0°C</em> layer, air north of this line
-                is below freezing roughly 5,000 ft up — a key ingredient for snow/sleet versus cold rain.
+                <strong>Official NOAA CPC 6–10d &amp; 8–14d Layers:</strong> Automatically matches your active window (First Half = CPC 6–10d; Second Half = CPC 8–14d; All = toggle both).
               </li>
             </ul>
           </div>
 
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              2. Understanding Model Spread &amp; 203-Member 4-Center Range Bars
+              2. 203-Member Spread Bars, Window Filter &amp; Key System Day
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              Instead of guessing one single temperature on Day 10, Heeler blends <strong>203 ensemble members across 4 independent centers</strong>{' '}
-              (51 ECMWF Euro IFS + 51 ECMWF Euro AIFS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 21 Canadian CMC GEPS + 18 UKMO ENS) with skill-balanced weighting and shows the{' '}
-              <strong>10th–90th percentile bar</strong>:
+              Switch between <strong>All (Days 6–14)</strong>, <strong>First Half (Days 6–10)</strong>, and{' '}
+              <strong>Second Half (Days 11–14)</strong> to inspect <strong>203 ensemble members across 4 independent centers</strong>{' '}
+              (51 ECMWF IFS + 51 ECMWF AIFS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 21 Canadian GEPS + 18 UKMO ENS):
             </p>
             <ul className="text-xs space-y-1.5 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
               <li>
-                <strong>Low Spread (narrow bar):</strong> Europe, NOAA, Canada, and UK Met Office agree closely — higher confidence in the broad trend.
+                <strong>10th–90th Percentile Bar &amp; Normal Tick:</strong> Narrow bars = high center agreement; wide bars = higher uncertainty; vertical tick = 30-year Arkansas normal high.
               </li>
               <li>
-                <strong>High Spread (wide bar):</strong> Models disagree on timing or cold-air depth — treat wintry or storm
-                details as early signals that can still swing significantly.
-              </li>
-              <li>
-                <strong>Vertical Tick Mark:</strong> Shows Arkansas&apos;s 30-year normal high for that date so you can tell at
-                a glance whether the range sits warmer or colder than normal.
+                <strong>Key System Day (Amber Card):</strong> Automatically flags the single day with the strongest combined rain, wintry-member, and temperature-swing signal in the 6–14 day window.
               </li>
               <li>
                 <strong>E: / G: / C: Readout:</strong> Compares Euro (E), NOAA GEFS (G), and Canadian GEPS (C) mean highs side by side.
@@ -1474,25 +1501,23 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
 
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              3. Global Teleconnections (AO / NAO / PNA) &amp; 6-Hour Updates
+              3. 1-Month (EC46 + SEAS5) &amp; 3-Month Seasonal Outlooks
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              We pull live NOAA CPC 14-day forecasts for the <strong>AO</strong> (Arctic air release when negative),{' '}
-              <strong>NAO</strong> (Greenland blocking when negative), and <strong>PNA</strong> (western ridge pushing troughs
-              into Arkansas when positive). Global models refresh on <strong>6-hour cycles</strong> (12 AM, 6 AM, 12 PM, 6 PM
-              Central), and the <strong>6h Run Trend</strong> badge tracks whether a system is locking in or backing off.
+              Use the top horizon tabs to look beyond 2 weeks. Our <strong>1-Month Outlook</strong> blends 51-member{' '}
+              <strong>ECMWF EC46</strong> (70%, 45-day) + <strong>ECMWF SEAS5</strong> (30%, 92-day) with First/Second Half slicing; our{' '}
+              <strong>3-Month Seasonal Outlook</strong> runs 51-member <strong>ECMWF SEAS5</strong> month by month — both paired directly
+              against <strong>Official NOAA CPC</strong> contours, North/Central/South Arkansas regional pins, and live{' '}
+              <strong>Pacific ENSO (El Niño / La Niña)</strong> ONI readings.
             </p>
           </div>
 
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              4. Special Holiday &amp; Arkansas Regional Spotlights
+              4. Teleconnections (AO / NAO / PNA) &amp; Multi-Holiday Spotlights
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              Whenever a major holiday or peak travel window (Christmas, Thanksgiving, New Year&apos;s, Easter, Memorial Day,
-              4th of July, Labor Day, Halloween) enters Days 8–14, Heeler automatically activates a dedicated spotlight card
-              showing the cleanest travel window and our <strong>Ozarks vs. Central AR vs. South/Delta</strong> split —
-              because northern Arkansas elevation often sees wintry mix while southern Arkansas stays cold rain.
+              Live NOAA CPC <strong>AO</strong>, <strong>NAO</strong>, and <strong>PNA</strong> indices track hemispheric cold-air and blocking drivers across 6-hour global model cycles. Whenever one or more major holidays (such as <strong>both Christmas and New Year&apos;s</strong>) fall inside Days 6–14, Heeler activates individual spotlight cards — showing both on <em>All (Days 6–14)</em> and filtering cleanly to each half when you view <em>First Half</em> or <em>Second Half</em>.
             </p>
           </div>
         </div>
@@ -1612,7 +1637,8 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
               Our plain-English briefings are written by two custom Arkansas-trained FOSS meteorologist LLMs (
               <strong>heeler-met:14b-v3</strong> primary across 4× parallel GPU slots + dedicated{' '}
               <strong>heeler-met-surge:7b</strong> across 4× overflow slots for severe weather traffic spikes), trained on all 6
-              bordering Arkansas NWS forecast offices, SPC/WPC discussions, and live weather balloon soundings.
+              bordering Arkansas NWS forecast offices, SPC/WPC discussions, and live weather balloon soundings — backed by our
+              42-playbook Arkansas Meteorology, Seasonal ENSO &amp; Space Weather RAG.
             </p>
           </div>
         </div>

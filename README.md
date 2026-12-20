@@ -20,7 +20,7 @@ Independent, 100% Free & Open-Source Software (FOSS) AI-calibrated probabilistic
 - `infra/` — Hardened systemd user services/timers, Podman Quadlets, Cloudflare Tunnel setup, autonomous Facebook poster, and desktop build scripts.
 
 ## Desktop Downloads (Linux & Windows)
-Pre-built native installers for Linux (`.rpm`, `.deb`, `.AppImage`) and Windows (`.exe`, `.msi`) plus `SHA256SUMS.txt` verification checksums are built automatically via SHA-pinned GitHub Actions on every release tag (`v*`) and published at **[GitHub Releases](https://github.com/HeelerWN/heeler-weather-network/releases/latest)** (`v1.1.0` latest).
+Pre-built native installers for Linux (`.rpm`, `.deb`, `.AppImage`) and Windows (`.exe`, `.msi`) plus `SHA256SUMS.txt` verification checksums are built automatically via SHA-pinned GitHub Actions on every release tag (`v*`) and published at **[GitHub Releases](https://github.com/HeelerWN/heeler-weather-network/releases/latest)** (`v1.1.1` latest).
 
 ## Disclaimer
 Heeler Weather Network provides independent probabilistic weather guidance. For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.
