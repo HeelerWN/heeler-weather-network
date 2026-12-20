@@ -22,7 +22,7 @@ Users access it through **three channels** sharing one unified backend and Cloud
 - **Official Facebook Page:** `https://www.facebook.com/1573147412540180` (autonomous AI poster via free Meta Graph API)
 - **Contact / Admin Email:** `admin@heelerwn.com` (Cloudflare Email Routing)
 - **GitHub Repository:** `https://github.com/HeelerWN/heeler-weather-network` (Public, MIT License)
-- **Desktop Releases URL:** `https://github.com/HeelerWN/heeler-weather-network/releases/latest` (latest published release: `v1.0.22`)
+- **Desktop Releases URL:** `https://github.com/HeelerWN/heeler-weather-network/releases/latest` (latest published release: `v1.0.23`)
 - **PayPal Donate Button ID:** `W68MUXQBX9PRC` (`https://www.paypal.com/donate/?hosted_button_id=W68MUXQBX9PRC`, POST form) — **no** tracking `pixel.gif`.
 - **Geographic Forecast Domain:** Entire State of Arkansas + 50-mile border buffer in all directions (`32.29°N–37.21°N`, `95.52°W–88.79°W`, covering bordering parts of MO, TN, MS, LA, TX, OK). Map location dots only highlight Arkansas cities (no dots outside AR unless clicked).
 - **100% FOSS & Open-Data Rule:** Every library, model, font, map tile, push encryption crate, and weather feed inside the application MUST be Free & Open-Source Software or public-domain / open data. *(Explicit user exceptions outside the app: Cloudflare edge/tunnel/Access hosting and NVIDIA Linux GPU drivers.)*
