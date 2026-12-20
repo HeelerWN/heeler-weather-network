@@ -14,6 +14,7 @@ import type {
   RadarScansResponse,
   RadarSweepResponse,
   RiversResponse,
+  SeasonalOutlookResponse,
   SevereExtendedResponse,
   SevereMapResponse,
   SpaceWeatherResponse,
@@ -212,6 +213,11 @@ export const api = {
     if (county) qs.set('county', county);
     return getJson<LongRangeResponse>(`/api/long-range?${qs.toString()}`, bypassCache);
   },
+  longRangeSeasonal: (simulateAiDown = false, bypassCache = false) =>
+    getJson<SeasonalOutlookResponse>(
+      `/api/long-range/seasonal?simulate_ai_down=${simulateAiDown}`,
+      bypassCache
+    ),
   ero: (day = 1) => getJson<WpcEroResponse>(`/api/ero?day=${day}`),
   wssi: (day = 1) => getJson<WpcWssiResponse>(`/api/wssi?day=${day}`),
   fireWeather: (day = 1) => getJson<SpcFireWeatherResponse>(`/api/fire-weather?day=${day}`),

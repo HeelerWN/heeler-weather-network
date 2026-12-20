@@ -89,6 +89,7 @@ import type {
   LocationSpec,
   LongRangeResponse,
   PrecipMapResponse,
+  SeasonalOutlookResponse,
   SevereExtendedResponse,
   SevereMapResponse,
   SpaceWeatherResponse,
@@ -518,6 +519,10 @@ export function App() {
   const [longRangeLoading, setLongRangeLoading] = useState<boolean>(false);
   const [longRangeError, setLongRangeError] = useState<string | null>(null);
   const [longRangeRetryNonce, setLongRangeRetryNonce] = useState<number>(0);
+  const [seasonalData, setSeasonalData] = useState<SeasonalOutlookResponse | null>(null);
+  const [seasonalLoading, setSeasonalLoading] = useState<boolean>(false);
+  const [seasonalError, setSeasonalError] = useState<string | null>(null);
+  const [seasonalRetryNonce, setSeasonalRetryNonce] = useState<number>(0);
 
   const [droughtData, setDroughtData] = useState<DroughtResponse | null>(null);
   const [droughtLoading, setDroughtLoading] = useState<boolean>(false);
@@ -1121,6 +1126,40 @@ export function App() {
       window.clearInterval(id);
     };
   }, [desktopServerReady, activeTab, selectedLoc, customCoords, simulateFailover, tabVisible, longRangeRetryNonce]);
+
+  useEffect(() => {
+    if (!desktopServerReady || activeTab !== 'longrange') return;
+    let cancelled = false;
+    const cacheKey = `seasonal:${simulateFailover}`;
+    const load = (silent: boolean) => {
+      if (!silent) setSeasonalLoading(true);
+      api
+        .longRangeSeasonal(simulateFailover)
+        .then((d) => {
+          if (!cancelled) {
+            setSeasonalData(d);
+            setSeasonalError(null);
+            tabLastFetchRef.current[cacheKey] = Date.now();
+          }
+        })
+        .catch((e) => {
+          if (!cancelled) setSeasonalError(e instanceof Error ? e.message : String(e));
+        })
+        .finally(() => {
+          if (!cancelled && !silent) setSeasonalLoading(false);
+        });
+    };
+    const lastTs = tabLastFetchRef.current[cacheKey] ?? 0;
+    if (!seasonalData || Date.now() - lastTs >= 1_800_000 || seasonalRetryNonce > 0) {
+      load(Boolean(seasonalData));
+    }
+    if (!tabVisible) return () => { cancelled = true; };
+    const id = window.setInterval(() => load(true), 3_600_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [desktopServerReady, activeTab, simulateFailover, tabVisible, seasonalRetryNonce]);
 
   useEffect(() => {
     if (!desktopServerReady || activeTab !== 'drought') return;
@@ -1783,10 +1822,14 @@ export function App() {
                 data={longRangeData}
                 loading={longRangeLoading}
                 error={longRangeError}
+                seasonalData={seasonalData}
+                seasonalLoading={seasonalLoading}
+                seasonalError={seasonalError}
                 domainGeo={domainGeo}
                 theme={theme}
                 viewMode={effectiveViewMode}
                 onRetry={() => setLongRangeRetryNonce((n) => n + 1)}
+                onRetrySeasonal={() => setSeasonalRetryNonce((n) => n + 1)}
                 onOpenLearnLongRange={() => {
                   setActiveTab('learn');
                   window.setTimeout(() => {

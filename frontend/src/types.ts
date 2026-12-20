@@ -732,8 +732,83 @@ export interface LongRangeResponse {
   snow_potential?: LongRangeSnowOutlook | null;
   cpc_temp_overlay_url: string;
   cpc_precip_overlay_url: string;
+  cpc_6_10_temp_overlay_url?: string;
+  cpc_6_10_precip_overlay_url?: string;
   model_sources: string;
   ai_model_used?: string | null;
+  failover: FailoverMeta;
+}
+
+export interface CpcVerdict {
+  valid_label: string;
+  category: string;
+  probability_pct: number;
+}
+
+export interface EnsoStatus {
+  season_label: string;
+  oni_c: number;
+  phase: string;
+  arkansas_impact: string;
+}
+
+export interface SeasonalRegionOutlook {
+  region: string;
+  temp_anomaly_f: number;
+  precip_anomaly_pct: number;
+  prob_above_temp_pct: number;
+  prob_below_temp_pct: number;
+  prob_above_precip_pct: number;
+  prob_below_precip_pct: number;
+}
+
+export interface SeasonalMonthSlice {
+  month_label: string;
+  temp_anomaly_f: number;
+  avg_high_f: number;
+  avg_low_f: number;
+  normal_high_f: number;
+  normal_low_f: number;
+  total_precip_in: number;
+  precip_anomaly_pct: number;
+  prob_above_temp_pct: number;
+  prob_above_precip_pct: number;
+}
+
+export interface SeasonalHorizonOutlook {
+  horizon_id: string;
+  title: string;
+  window_label: string;
+  model_name: string;
+  member_count: number;
+  temp_anomaly_f: number;
+  temp_verdict: string;
+  prob_above_temp_pct: number;
+  prob_near_temp_pct: number;
+  prob_below_temp_pct: number;
+  precip_anomaly_pct: number;
+  precip_verdict: string;
+  prob_above_precip_pct: number;
+  prob_near_precip_pct: number;
+  prob_below_precip_pct: number;
+  cpc_temp: CpcVerdict;
+  cpc_precip: CpcVerdict;
+  cpc_temp_overlay_url: string;
+  cpc_precip_overlay_url: string;
+  regions: SeasonalRegionOutlook[];
+  months: SeasonalMonthSlice[];
+  bullets: string[];
+}
+
+export interface SeasonalOutlookResponse {
+  generated_at: string;
+  updated_at_label: string;
+  enso: EnsoStatus;
+  one_month: SeasonalHorizonOutlook;
+  three_month: SeasonalHorizonOutlook;
+  ai_briefing: string;
+  ai_model_used?: string | null;
+  model_sources: string;
   failover: FailoverMeta;
 }
 

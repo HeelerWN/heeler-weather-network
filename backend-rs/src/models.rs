@@ -711,8 +711,91 @@ pub struct LongRangeResponse {
     pub snow_potential: Option<LongRangeSnowOutlook>,
     pub cpc_temp_overlay_url: String,
     pub cpc_precip_overlay_url: String,
+    #[serde(default)]
+    pub cpc_6_10_temp_overlay_url: String,
+    #[serde(default)]
+    pub cpc_6_10_precip_overlay_url: String,
     pub model_sources: String,
     pub ai_model_used: Option<String>,
+    pub failover: FailoverMeta,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CpcVerdict {
+    pub valid_label: String,
+    pub category: String,
+    pub probability_pct: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnsoStatus {
+    pub season_label: String,
+    pub oni_c: f64,
+    pub phase: String,
+    pub arkansas_impact: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeasonalRegionOutlook {
+    pub region: String,
+    pub temp_anomaly_f: f64,
+    pub precip_anomaly_pct: i32,
+    pub prob_above_temp_pct: u8,
+    pub prob_below_temp_pct: u8,
+    pub prob_above_precip_pct: u8,
+    pub prob_below_precip_pct: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeasonalMonthSlice {
+    pub month_label: String,
+    pub temp_anomaly_f: f64,
+    pub avg_high_f: i32,
+    pub avg_low_f: i32,
+    pub normal_high_f: i32,
+    pub normal_low_f: i32,
+    pub total_precip_in: f64,
+    pub precip_anomaly_pct: i32,
+    pub prob_above_temp_pct: u8,
+    pub prob_above_precip_pct: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeasonalHorizonOutlook {
+    pub horizon_id: String,
+    pub title: String,
+    pub window_label: String,
+    pub model_name: String,
+    pub member_count: u16,
+    pub temp_anomaly_f: f64,
+    pub temp_verdict: String,
+    pub prob_above_temp_pct: u8,
+    pub prob_near_temp_pct: u8,
+    pub prob_below_temp_pct: u8,
+    pub precip_anomaly_pct: i32,
+    pub precip_verdict: String,
+    pub prob_above_precip_pct: u8,
+    pub prob_near_precip_pct: u8,
+    pub prob_below_precip_pct: u8,
+    pub cpc_temp: CpcVerdict,
+    pub cpc_precip: CpcVerdict,
+    pub cpc_temp_overlay_url: String,
+    pub cpc_precip_overlay_url: String,
+    pub regions: Vec<SeasonalRegionOutlook>,
+    pub months: Vec<SeasonalMonthSlice>,
+    pub bullets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeasonalOutlookResponse {
+    pub generated_at: String,
+    pub updated_at_label: String,
+    pub enso: EnsoStatus,
+    pub one_month: SeasonalHorizonOutlook,
+    pub three_month: SeasonalHorizonOutlook,
+    pub ai_briefing: String,
+    pub ai_model_used: Option<String>,
+    pub model_sources: String,
     pub failover: FailoverMeta,
 }
 

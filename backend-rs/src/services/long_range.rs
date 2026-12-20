@@ -1,9 +1,11 @@
 use crate::cache::CacheStore;
 use crate::config::{AppConfig, LocationSpec};
 use crate::models::{
-    ArkansasRegionalSplit, FailoverMeta, LongRangeDayOutlook, LongRangeGridPoint,
-    LongRangeMapSnapshot, LongRangeResponse, LongRangeSnowOutlook, LongRangeSnowPoint,
-    LongRangeTrendShift, SpecialEventSpotlight, SynopticFeatureMarker, TeleconnectionIndex,
+    ArkansasRegionalSplit, CpcVerdict, EnsoStatus, FailoverMeta, LongRangeDayOutlook,
+    LongRangeGridPoint, LongRangeMapSnapshot, LongRangeResponse, LongRangeSnowOutlook,
+    LongRangeSnowPoint, LongRangeTrendShift, SeasonalHorizonOutlook, SeasonalMonthSlice,
+    SeasonalOutlookResponse, SeasonalRegionOutlook, SpecialEventSpotlight, SynopticFeatureMarker,
+    TeleconnectionIndex,
 };
 use crate::services::{rag::MeteorologyRag, rate_limit, solar};
 use anyhow::{anyhow, Result};
@@ -18,9 +20,15 @@ use tracing::warn;
 const GRID_LATS: [f64; 7] = [24.0, 28.0, 32.0, 36.0, 40.0, 44.0, 48.0];
 const GRID_LONS: [f64; 9] = [-110.0, -106.0, -102.0, -98.0, -94.0, -90.0, -86.0, -82.0, -78.0];
 
-// Official NOAA CPC 8-14 Day transparent PNG export URLs matching our regional bounds [-108,25,-80,47]
+// Official NOAA CPC transparent PNG export URLs matching our regional bounds [-108,25,-80,47]
+pub const CPC_6_10_TEMP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_6_10_day_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:0&transparent=true&format=png32&f=image";
+pub const CPC_6_10_PRECIP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_6_10_day_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:1&transparent=true&format=png32&f=image";
 pub const CPC_TEMP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_8_14_day_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:0&transparent=true&format=png32&f=image";
 pub const CPC_PRECIP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_8_14_day_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:1&transparent=true&format=png32&f=image";
+pub const CPC_1M_TEMP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_mthly_temp_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:0&transparent=true&format=png32&f=image";
+pub const CPC_1M_PRECIP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_mthly_precip_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:0&transparent=true&format=png32&f=image";
+pub const CPC_3M_TEMP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_sea_temp_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:0&transparent=true&format=png32&f=image";
+pub const CPC_3M_PRECIP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_sea_precip_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:0&transparent=true&format=png32&f=image";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PrevRunSummary {
@@ -286,8 +294,8 @@ fn parse_ensemble_days_8_14(
     }
 
     let mut out = Vec::new();
-    // Days 8..=14 correspond to 0-based indices 7..=13 (Day 1 = index 0 = today)
-    for idx in 7..14 {
+    // Days 6..=14 correspond to 0-based indices 5..=13 (Day 1 = index 0 = today)
+    for idx in 5..14 {
         let Some(date_str) = times.get(idx).and_then(|v| v.as_str()) else {
             break;
         };
@@ -1175,8 +1183,8 @@ async fn fetch_regional_synoptic_maps(
     };
 
     let targets: Vec<(&str, &str, u8)> = vec![
-        ("key_system", "Key System Day", key_day_offset.clamp(8, 14)),
-        ("days_8_10", "Days 8–10 Pattern", 9),
+        ("days_6_10", "Days 6–10 Pattern", 7),
+        ("key_system", "Key System Day", key_day_offset.clamp(6, 14)),
         ("days_11_14", "Days 11–14 Pattern", 12),
     ];
 
@@ -1556,7 +1564,7 @@ async fn synthesize_long_range_ai(
 
     let holiday_ctx = match special_meta {
         Some((name, _, range, _)) => format!("SPECIAL EVENT IN WINDOW: {} ({}). Write a 1-2 sentence special_event_summary tailored to this holiday/event.", name, range),
-        None => "No major holiday in this 8-14 day window (set special_event_summary to null).".into(),
+        None => "No major holiday in this 6-14 day window (set special_event_summary to null).".into(),
     };
 
     let snow_ctx = match snow_potential {
@@ -1575,12 +1583,12 @@ async fn synthesize_long_range_ai(
     };
 
     let prompt = format!(
-        "You are the Lead Meteorologist for Heeler Weather Network in Arkansas. Write an honest, calm, plain-English Days 8-14 Extended Pattern Outlook for {loc_name}, {loc_state}.\n\
+        "You are the Lead Meteorologist for Heeler Weather Network in Arkansas. Write an honest, calm, plain-English Days 6-14 Extended Pattern Outlook for {loc_name}, {loc_state}.\n\
         RULES:\n\
         - ONLY discuss dates strictly inside WINDOW ({window_label}). NEVER mention dates outside this window (such as New Year's Eve if Dec 31 is not in the table).\n\
-        - NEVER invent exact snowfall/rainfall totals at Day 8-14. Speak in patterns, storm tracks, temperature trends, and honest odds.\n\
+        - NEVER invent exact snowfall/rainfall totals at Days 6-14. Speak in patterns, storm tracks, temperature trends, and honest odds.\n\
         - NEVER write 'X% chance of rain/snow' by combining liquid rain % with a low wintry %. Always separate liquid rain odds from wintry-member % (for example: 'up to 85% rain odds on Wed Dec 23, while wintry mix remains unlikely with <20% of members showing frozen precip').\n\
-        - Stay strictly faithful to the exact day-by-day temperatures and precip % in the table below (note warm-to-cold swings accurately!).\n\
+        - Stay strictly faithful to the exact day-by-day temperatures and precip % in the table below (note warm-to-cold swings accurately, contrasting Days 6-10 vs Days 11-14 when relevant!).\n\
         - Highlight model spread ({spread_level}, avg {avg_spread}°F spread) and Euro vs GEFS agreement clearly.\n\
         - Make ozarks_note, central_note, and south_delta_note DISTINCT using the exact regional anchor averages provided below.\n\
         - Return STRICT JSON ONLY matching this exact schema:\n\
@@ -1589,7 +1597,7 @@ async fn synthesize_long_range_ai(
         KEY SYSTEM DAY: {key_label} ({key_pop}% precip, {key_frz}% frozen members, spread {key_spr}°F)\n\
         6-HOUR TREND: {trend_label}\n\
         NOAA CPC TELECONNECTIONS (DAYS 8-14 GEFS MEAN):\n{tele_lines}\n\
-        REGIONAL ANCHORS (Days 8-14 avg): Ozarks (Fayetteville) avg {oz_hi}/{oz_lo}°F max precip {oz_p}% frozen {oz_f}%; Central (Little Rock) avg {ct_hi}/{ct_lo}°F max precip {ct_p}% frozen {ct_f}%; South/Delta (El Dorado) avg {so_hi}/{so_lo}°F max precip {so_p}% frozen {so_f}%.\n\
+        REGIONAL ANCHORS (Days 6-14 avg): Ozarks (Fayetteville) avg {oz_hi}/{oz_lo}°F max precip {oz_p}% frozen {oz_f}%; Central (Little Rock) avg {ct_hi}/{ct_lo}°F max precip {ct_p}% frozen {ct_f}%; South/Delta (El Dorado) avg {so_hi}/{so_lo}°F max precip {so_p}% frozen {so_f}%.\n\
         {snow_ctx}\n\
         {holiday_ctx}\n\
         DAILY 203-MEMBER 4-CENTER DUAL-AI ENSEMBLE:\n{days_txt}\n\
@@ -1692,7 +1700,7 @@ pub async fn build_long_range_outlook(
     let now_utc = Utc::now();
     let (cycle_id, updated_at_label, next_update_label, next_update_iso) = compute_update_schedule(now_utc);
     let cache_key = format!(
-        "long_range:v1:{:.2}:{:.2}:{}:sim{}",
+        "long_range:v2:{:.2}:{:.2}:{}:sim{}",
         (loc.lat / 0.15).round() * 0.15,
         (loc.lon / 0.15).round() * 0.15,
         cycle_id,
@@ -2094,12 +2102,815 @@ pub async fn build_long_range_outlook(
         snow_potential,
         cpc_temp_overlay_url: CPC_TEMP_OVERLAY_URL.into(),
         cpc_precip_overlay_url: CPC_PRECIP_OVERLAY_URL.into(),
-        model_sources: format!("{} + {} + Official NOAA CPC AO/NAO/PNA & 8-14 Day", ens_source, grid_source),
+        cpc_6_10_temp_overlay_url: CPC_6_10_TEMP_OVERLAY_URL.into(),
+        cpc_6_10_precip_overlay_url: CPC_6_10_PRECIP_OVERLAY_URL.into(),
+        model_sources: format!("{} + {} + Official NOAA CPC AO/NAO/PNA & 6–14 Day", ens_source, grid_source),
         ai_model_used,
         failover,
     };
 
     cache.set(&cache_key, &resp, 21_600); // 6-hour cache aligned with model cycle
+    Ok(resp)
+}
+
+// ---------------------------------------------------------------------------
+// 1-Month (ECMWF EC46 + SEAS5 + CPC) & 3-Month Seasonal (ECMWF SEAS5 + CPC + ENSO)
+// ---------------------------------------------------------------------------
+
+/// Arkansas 30-year monthly average precipitation (inches/month, NOAA NCEI statewide climatology).
+fn arkansas_normal_monthly_precip_in(month: u32) -> f64 {
+    match month {
+        1 => 3.7,
+        2 => 3.9,
+        3 => 4.9,
+        4 => 5.3,
+        5 => 5.1,
+        6 => 3.8,
+        7 => 3.4,
+        8 => 3.1,
+        9 => 3.5,
+        10 => 4.2,
+        11 => 4.9,
+        12 => 4.6,
+        _ => 4.2,
+    }
+}
+
+fn arkansas_normal_daily_precip_in(date: NaiveDate) -> f64 {
+    arkansas_normal_monthly_precip_in(date.month()) / 30.44
+}
+
+fn parse_cpc_enso_oni(raw: &str) -> Option<EnsoStatus> {
+    let mut last_valid: Option<(String, i32, f64)> = None;
+    for line in raw.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let seas = parts[0];
+        if seas.len() != 3 || !seas.chars().all(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        let Ok(yr) = parts[1].parse::<i32>() else {
+            continue;
+        };
+        let Ok(anom) = parts[3].parse::<f64>() else {
+            continue;
+        };
+        if anom.is_finite() {
+            last_valid = Some((seas.to_string(), yr, anom));
+        }
+    }
+    let (seas, yr, oni) = last_valid?;
+    let (phase, impact) = if oni <= -0.5 {
+        (
+            "La Niña".to_string(),
+            "La Niña often steers the storm track toward the Mid-South/Ohio Valley, favoring milder spells across southern Arkansas alongside active winter/spring storm & severe-weather corridors.".to_string(),
+        )
+    } else if oni >= 0.5 {
+        (
+            "El Niño".to_string(),
+            "El Niño strengthens the southern subtropical jet stream, often bringing cooler, wetter winter/early-spring periods across Arkansas and suppressing extreme late-season drought.".to_string(),
+        )
+    } else {
+        (
+            "ENSO-Neutral".to_string(),
+            "ENSO-Neutral Pacific temperatures leave Arkansas more sensitive to shorter-range Arctic (AO/NAO) and Pacific (PNA/MJO) swings rather than a single dominant seasonal jet track.".to_string(),
+        )
+    };
+    Some(EnsoStatus {
+        season_label: format!("{} {}", seas, yr),
+        oni_c: (oni * 100.0).round() / 100.0,
+        phase,
+        arkansas_impact: impact,
+    })
+}
+
+async fn fetch_cpc_enso_status(client: &Client, cache: &CacheStore) -> EnsoStatus {
+    let key = "cpc_enso_oni:v1";
+    if let Some(cached) = cache.get_fresh::<EnsoStatus>(key) {
+        return cached;
+    }
+    if let Ok(resp) = client
+        .get("https://www.cpc.ncep.noaa.gov/data/indices/oni.ascii.txt")
+        .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    {
+        if let Ok(ok_r) = resp.error_for_status() {
+            if let Ok(txt) = ok_r.text().await {
+                if let Some(st) = parse_cpc_enso_oni(&txt) {
+                    cache.set(key, &st, 86_400);
+                    return st;
+                }
+            }
+        }
+    }
+    cache.get_stale::<EnsoStatus>(key).unwrap_or_else(|| EnsoStatus {
+        season_label: "Latest".into(),
+        oni_c: 0.0,
+        phase: "ENSO-Neutral".into(),
+        arkansas_impact: "Pacific ENSO index temporarily unavailable; rely on ensemble temperature and precipitation spreads.".into(),
+    })
+}
+
+async fn query_cpc_point_verdict(
+    client: &Client,
+    service: &str,
+    layer: u8,
+    fallback_valid: &str,
+) -> CpcVerdict {
+    let url = format!(
+        "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/{}/MapServer/{}/query?geometry=-92.29,34.75&geometryType=esriGeometryPoint&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=*&returnGeometry=false&f=json",
+        service, layer
+    );
+    if let Ok(resp) = client
+        .get(&url)
+        .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    {
+        if let Ok(ok_r) = resp.error_for_status() {
+            if let Ok(val) = ok_r.json::<Value>().await {
+                if let Some(attrs) = val
+                    .get("features")
+                    .and_then(|f| f.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|f| f.get("attributes"))
+                {
+                    let raw_cat = attrs
+                        .get("cat")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("EC")
+                        .trim();
+                    let category = match raw_cat.to_uppercase().as_str() {
+                        "ABOVE" => "Above Normal".to_string(),
+                        "BELOW" => "Below Normal".to_string(),
+                        "NORMAL" => "Near Normal".to_string(),
+                        _ => "Equal Chances".to_string(),
+                    };
+                    let prob = attrs
+                        .get("prob")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(33.0)
+                        .clamp(33.0, 90.0)
+                        .round() as u8;
+                    let valid_label = attrs
+                        .get("valid_seas")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| fallback_valid.to_string());
+                    return CpcVerdict {
+                        valid_label,
+                        category,
+                        probability_pct: prob,
+                    };
+                }
+            }
+        }
+    }
+    CpcVerdict {
+        valid_label: fallback_valid.to_string(),
+        category: "Equal Chances".to_string(),
+        probability_pct: 33,
+    }
+}
+
+async fn fetch_open_meteo_seasonal_model(
+    client: &Client,
+    cache: &CacheStore,
+    model: &str,
+    forecast_days: u16,
+    ttl_secs: i64,
+) -> Option<Value> {
+    let key = format!("seasonal_{}:v1", model);
+    if let Some(cached) = cache.get_fresh::<Value>(&key) {
+        return Some(cached);
+    }
+    if rate_limit::check_or_err("open_meteo_seasonal").is_err() {
+        return cache.get_stale::<Value>(&key);
+    }
+    // 3 Arkansas regional anchors: North AR (Fayetteville), Central AR (Little Rock), South AR (El Dorado)
+    let url = format!(
+        "https://seasonal-api.open-meteo.com/v1/seasonal?latitude=36.06,34.75,33.21&longitude=-94.16,-92.29,-92.67&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&models={}&temperature_unit=fahrenheit&precipitation_unit=inch&forecast_days={}",
+        model, forecast_days
+    );
+    match client.get(&url).timeout(Duration::from_secs(15)).send().await {
+        Ok(resp) => match rate_limit::check_response("open_meteo_seasonal", resp, 90, 600) {
+            Ok(ok_r) => match ok_r.error_for_status() {
+                Ok(v) => match v.json::<Value>().await {
+                    Ok(j) => {
+                        cache.set(&key, &j, ttl_secs);
+                        Some(j)
+                    }
+                    Err(e) => {
+                        warn!("Open-Meteo seasonal {} JSON parse error: {}", model, e);
+                        cache.get_stale::<Value>(&key)
+                    }
+                },
+                Err(e) => {
+                    warn!("Open-Meteo seasonal {} HTTP error: {}", model, e);
+                    cache.get_stale::<Value>(&key)
+                }
+            },
+            Err(_) => cache.get_stale::<Value>(&key),
+        },
+        Err(e) => {
+            warn!("Open-Meteo seasonal {} network error: {}", model, e);
+            cache.get_stale::<Value>(&key)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct SeasonalSliceStats {
+    members: usize,
+    temp_anom_f: f64,
+    avg_high_f: f64,
+    avg_low_f: f64,
+    norm_high_f: f64,
+    norm_low_f: f64,
+    total_precip_in: f64,
+    precip_anom_pct: f64,
+    prob_above_temp: u8,
+    prob_below_temp: u8,
+    prob_above_precip: u8,
+    prob_below_precip: u8,
+}
+
+fn evaluate_seasonal_entry_window(
+    entry: &Value,
+    lat: f64,
+    day_start: usize,
+    day_end: usize,
+) -> Option<SeasonalSliceStats> {
+    let daily = entry.get("daily")?.as_object()?;
+    let times = daily.get("time")?.as_array()?;
+    let end = day_end.min(times.len());
+    if day_start >= end {
+        return None;
+    }
+
+    let mut max_keys: Vec<&String> = daily
+        .keys()
+        .filter(|k| k.starts_with("temperature_2m_max"))
+        .collect();
+    let mut min_keys: Vec<&String> = daily
+        .keys()
+        .filter(|k| k.starts_with("temperature_2m_min"))
+        .collect();
+    let mut pcp_keys: Vec<&String> = daily
+        .keys()
+        .filter(|k| k.starts_with("precipitation_sum"))
+        .collect();
+    max_keys.sort();
+    min_keys.sort();
+    pcp_keys.sort();
+
+    if max_keys.is_empty() || min_keys.is_empty() {
+        return None;
+    }
+
+    let mut dates = Vec::new();
+    let mut norm_hi_sum = 0.0_f64;
+    let mut norm_lo_sum = 0.0_f64;
+    let mut norm_pcp_sum = 0.0_f64;
+    for idx in day_start..end {
+        let Some(ds) = times.get(idx).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(d) = NaiveDate::parse_from_str(ds, "%Y-%m-%d") else {
+            continue;
+        };
+        let (nh, nl) = arkansas_normal_temps(lat, d);
+        dates.push((idx, nh as f64, nl as f64));
+        norm_hi_sum += nh as f64;
+        norm_lo_sum += nl as f64;
+        norm_pcp_sum += arkansas_normal_daily_precip_in(d);
+    }
+    if dates.is_empty() {
+        return None;
+    }
+    let nd = dates.len() as f64;
+    let norm_high = norm_hi_sum / nd;
+    let norm_low = norm_lo_sum / nd;
+    let norm_mean = 0.5 * (norm_high + norm_low);
+
+    let m_count = max_keys.len().min(min_keys.len());
+    let mut member_temp_anoms = Vec::with_capacity(m_count);
+    let mut member_hi_means = Vec::with_capacity(m_count);
+    let mut member_lo_means = Vec::with_capacity(m_count);
+    let mut above_t = 0usize;
+    let mut below_t = 0usize;
+
+    for mi in 0..m_count {
+        let Some(hi_arr) = daily.get(max_keys[mi]).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let Some(lo_arr) = daily.get(min_keys[mi]).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let mut s_hi = 0.0_f64;
+        let mut s_lo = 0.0_f64;
+        let mut valid_n = 0usize;
+        for &(idx, _, _) in &dates {
+            if let (Some(h), Some(l)) = (
+                hi_arr.get(idx).and_then(|v| v.as_f64()).filter(|v| v.is_finite()),
+                lo_arr.get(idx).and_then(|v| v.as_f64()).filter(|v| v.is_finite()),
+            ) {
+                s_hi += h;
+                s_lo += l;
+                valid_n += 1;
+            }
+        }
+        if valid_n >= (dates.len() / 2).max(1) {
+            let mh = s_hi / valid_n as f64;
+            let ml = s_lo / valid_n as f64;
+            let anom = 0.5 * (mh + ml) - norm_mean;
+            member_hi_means.push(mh);
+            member_lo_means.push(ml);
+            member_temp_anoms.push(anom);
+            if anom >= 1.2 {
+                above_t += 1;
+            } else if anom <= -1.2 {
+                below_t += 1;
+            }
+        }
+    }
+    if member_temp_anoms.is_empty() {
+        return None;
+    }
+
+    let mut member_pcps = Vec::with_capacity(pcp_keys.len());
+    let mut above_p = 0usize;
+    let mut below_p = 0usize;
+    for pk in &pcp_keys {
+        let Some(p_arr) = daily.get(*pk).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let mut s_p = 0.0_f64;
+        let mut valid_n = 0usize;
+        for &(idx, _, _) in &dates {
+            if let Some(p) = p_arr.get(idx).and_then(|v| v.as_f64()).filter(|v| v.is_finite()) {
+                s_p += p.max(0.0);
+                valid_n += 1;
+            }
+        }
+        if valid_n >= (dates.len() / 2).max(1) {
+            let scaled = s_p * (nd / valid_n as f64);
+            member_pcps.push(scaled);
+            let ratio = scaled / norm_pcp_sum.max(0.1);
+            if ratio >= 1.12 {
+                above_p += 1;
+            } else if ratio <= 0.88 {
+                below_p += 1;
+            }
+        }
+    }
+
+    let tm = member_temp_anoms.len() as f64;
+    let mean_anom = member_temp_anoms.iter().sum::<f64>() / tm;
+    let mean_hi = member_hi_means.iter().sum::<f64>() / tm;
+    let mean_lo = member_lo_means.iter().sum::<f64>() / tm;
+
+    let (mean_pcp, pcp_anom_pct, prob_ab_p, prob_bl_p) = if !member_pcps.is_empty() {
+        let pm = member_pcps.len() as f64;
+        let mp = member_pcps.iter().sum::<f64>() / pm;
+        let pa = ((mp - norm_pcp_sum) / norm_pcp_sum.max(0.1)) * 100.0;
+        (
+            mp,
+            pa.clamp(-75.0, 120.0),
+            ((above_p as f64 / pm) * 100.0).round() as u8,
+            ((below_p as f64 / pm) * 100.0).round() as u8,
+        )
+    } else {
+        (norm_pcp_sum, 0.0, 33, 33)
+    };
+
+    Some(SeasonalSliceStats {
+        members: member_temp_anoms.len(),
+        temp_anom_f: (mean_anom * 10.0).round() / 10.0,
+        avg_high_f: mean_hi,
+        avg_low_f: mean_lo,
+        norm_high_f: norm_high,
+        norm_low_f: norm_low,
+        total_precip_in: (mean_pcp * 100.0).round() / 100.0,
+        precip_anom_pct: pcp_anom_pct.round(),
+        prob_above_temp: ((above_t as f64 / tm) * 100.0).round() as u8,
+        prob_below_temp: ((below_t as f64 / tm) * 100.0).round() as u8,
+        prob_above_precip: prob_ab_p,
+        prob_below_precip: prob_bl_p,
+    })
+}
+
+fn blend_seasonal_stats(a: Option<SeasonalSliceStats>, wa: f64, b: Option<SeasonalSliceStats>, wb: f64) -> Option<SeasonalSliceStats> {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            let ws = wa + wb;
+            let mix = |vx: f64, vy: f64| (vx * wa + vy * wb) / ws;
+            Some(SeasonalSliceStats {
+                members: x.members + y.members,
+                temp_anom_f: (mix(x.temp_anom_f, y.temp_anom_f) * 10.0).round() / 10.0,
+                avg_high_f: mix(x.avg_high_f, y.avg_high_f),
+                avg_low_f: mix(x.avg_low_f, y.avg_low_f),
+                norm_high_f: mix(x.norm_high_f, y.norm_high_f),
+                norm_low_f: mix(x.norm_low_f, y.norm_low_f),
+                total_precip_in: (mix(x.total_precip_in, y.total_precip_in) * 100.0).round() / 100.0,
+                precip_anom_pct: mix(x.precip_anom_pct, y.precip_anom_pct).round(),
+                prob_above_temp: mix(x.prob_above_temp as f64, y.prob_above_temp as f64).round() as u8,
+                prob_below_temp: mix(x.prob_below_temp as f64, y.prob_below_temp as f64).round() as u8,
+                prob_above_precip: mix(x.prob_above_precip as f64, y.prob_above_precip as f64).round() as u8,
+                prob_below_precip: mix(x.prob_below_precip as f64, y.prob_below_precip as f64).round() as u8,
+            })
+        }
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn classify_temp_verdict(anom_f: f64, prob_above: u8, prob_below: u8) -> String {
+    if anom_f >= 1.5 || prob_above >= 55 {
+        "Leaning Warmer Than Normal".into()
+    } else if anom_f <= -1.5 || prob_below >= 55 {
+        "Leaning Cooler Than Normal".into()
+    } else {
+        "Near Seasonal Normal".into()
+    }
+}
+
+fn classify_precip_verdict(anom_pct: i32, prob_above: u8, prob_below: u8) -> String {
+    if anom_pct >= 12 || prob_above >= 55 {
+        "Leaning Wetter Than Normal".into()
+    } else if anom_pct <= -12 || prob_below >= 55 {
+        "Leaning Drier Than Normal".into()
+    } else {
+        "Near Normal Precipitation".into()
+    }
+}
+
+/// Builds the 1-Month (ECMWF EC46 + SEAS5 + CPC) and 3-Month Seasonal (ECMWF SEAS5 + CPC + ENSO) outlook for Arkansas.
+pub async fn build_seasonal_outlook(
+    client: &Client,
+    cfg: &AppConfig,
+    cache: &CacheStore,
+    simulate_ai_down: bool,
+) -> Result<SeasonalOutlookResponse> {
+    let now_utc = Utc::now();
+    let (_, updated_at_label, _, _) = compute_update_schedule(now_utc);
+    let cache_key = format!("seasonal_outlook:v2:sim{}", if simulate_ai_down { 1 } else { 0 });
+    if let Some(cached) = cache.get_fresh::<SeasonalOutlookResponse>(&cache_key) {
+        return Ok(cached);
+    }
+
+    let ct_today = (now_utc + ChronoDuration::hours(solar::us_central_offset_hours_utc(now_utc) as i64)).date_naive();
+    let m1_start = ct_today + ChronoDuration::days(1);
+    let m1_end = ct_today + ChronoDuration::days(30);
+    let m3_end = ct_today + ChronoDuration::days(90);
+    let m1_window = format!("{} – {}", m1_start.format("%b %-d"), m1_end.format("%b %-d"));
+    let m3_window = format!("{} – {}", m1_start.format("%b %-d"), m3_end.format("%b %-d, %Y"));
+
+    // Fetch EC46 & SEAS5 sequentially with a tiny polite pause so seasonal-api.open-meteo.com never trips per-second 429 burst limits
+    let seasonal_models_fut = async {
+        let ec46 = fetch_open_meteo_seasonal_model(client, cache, "ecmwf_ec46", 45, 43_200).await;
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        let seas5 = fetch_open_meteo_seasonal_model(client, cache, "ecmwf_seas5", 92, 86_400).await;
+        (ec46, seas5)
+    };
+    let ((ec46_opt, seas5_opt), enso, cpc_1m_t, cpc_1m_p, cpc_3m_t, cpc_3m_p) = tokio::join!(
+        seasonal_models_fut,
+        fetch_cpc_enso_status(client, cache),
+        query_cpc_point_verdict(client, "cpc_mthly_temp_outlk", 0, &m1_window),
+        query_cpc_point_verdict(client, "cpc_mthly_precip_outlk", 0, &m1_window),
+        query_cpc_point_verdict(client, "cpc_sea_temp_outlk", 0, &m3_window),
+        query_cpc_point_verdict(client, "cpc_sea_precip_outlk", 0, &m3_window),
+    );
+
+    let ec46_arr = ec46_opt.as_ref().and_then(|v| v.as_array()).filter(|a| a.len() >= 3);
+    let seas5_arr = seas5_opt.as_ref().and_then(|v| v.as_array()).filter(|a| a.len() >= 3);
+
+    let region_defs: [(&str, f64, usize); 3] = [
+        ("North AR (Ozarks)", 36.06, 0),
+        ("Central Arkansas", 34.75, 1),
+        ("South AR & Delta", 33.21, 2),
+    ];
+
+    // Helper to build a horizon (1-Month: days 1..31 blending EC46 70% + SEAS5 30%; 3-Month: days 1..91 SEAS5)
+    let build_horizon = |horizon_id: &str,
+                         title: &str,
+                         window_label: &str,
+                         use_ec46: bool,
+                         day_end: usize,
+                         slices: &[(&str, usize, usize)],
+                         cpc_t: CpcVerdict,
+                         cpc_p: CpcVerdict,
+                         cpc_t_url: &str,
+                         cpc_p_url: &str|
+     -> SeasonalHorizonOutlook {
+        let mut regions = Vec::with_capacity(3);
+        let mut center_stat = SeasonalSliceStats::default();
+        let mut have_center = false;
+
+        for &(rname, rlat, ridx) in &region_defs {
+            let s_ec46 = if use_ec46 {
+                ec46_arr.and_then(|a| evaluate_seasonal_entry_window(&a[ridx], rlat, 1, day_end))
+            } else {
+                None
+            };
+            let s_seas = seas5_arr.and_then(|a| evaluate_seasonal_entry_window(&a[ridx], rlat, 1, day_end));
+            let blended = if use_ec46 {
+                blend_seasonal_stats(s_ec46, 0.70, s_seas, 0.30)
+            } else {
+                s_seas
+            };
+            if let Some(st) = blended {
+                if ridx == 1 {
+                    center_stat = st.clone();
+                    have_center = true;
+                }
+                regions.push(SeasonalRegionOutlook {
+                    region: rname.to_string(),
+                    temp_anomaly_f: st.temp_anom_f,
+                    precip_anomaly_pct: st.precip_anom_pct as i32,
+                    prob_above_temp_pct: st.prob_above_temp,
+                    prob_below_temp_pct: st.prob_below_temp,
+                    prob_above_precip_pct: st.prob_above_precip,
+                    prob_below_precip_pct: st.prob_below_precip,
+                });
+            }
+        }
+
+        let mut months = Vec::with_capacity(slices.len());
+        for &(mlabel, s_idx, e_idx) in slices {
+            let s_ec46 = if use_ec46 {
+                ec46_arr.and_then(|a| evaluate_seasonal_entry_window(&a[1], 34.75, s_idx, e_idx))
+            } else {
+                None
+            };
+            let s_seas = seas5_arr.and_then(|a| evaluate_seasonal_entry_window(&a[1], 34.75, s_idx, e_idx));
+            let blended = if use_ec46 {
+                blend_seasonal_stats(s_ec46, 0.70, s_seas, 0.30)
+            } else {
+                s_seas
+            };
+            if let Some(st) = blended {
+                months.push(SeasonalMonthSlice {
+                    month_label: mlabel.to_string(),
+                    temp_anomaly_f: st.temp_anom_f,
+                    avg_high_f: st.avg_high_f.round() as i32,
+                    avg_low_f: st.avg_low_f.round() as i32,
+                    normal_high_f: st.norm_high_f.round() as i32,
+                    normal_low_f: st.norm_low_f.round() as i32,
+                    total_precip_in: st.total_precip_in,
+                    precip_anomaly_pct: st.precip_anom_pct as i32,
+                    prob_above_temp_pct: st.prob_above_temp,
+                    prob_above_precip_pct: st.prob_above_precip,
+                });
+            }
+        }
+
+        let model_name = if use_ec46 && ec46_arr.is_some() && seas5_arr.is_some() {
+            "ECMWF EC46 (51m) + ECMWF SEAS5 (51m)".to_string()
+        } else if use_ec46 && ec46_arr.is_some() {
+            "ECMWF EC46 (51-Member Sub-Seasonal)".to_string()
+        } else if seas5_arr.is_some() {
+            "ECMWF SEAS5 (51-Member Seasonal Climate)".to_string()
+        } else {
+            "Official NOAA CPC Seasonal Guidance".to_string()
+        };
+
+        let (prob_ab_t, prob_bl_t, prob_nr_t) = if have_center {
+            let nr = 100u8.saturating_sub(center_stat.prob_above_temp.saturating_add(center_stat.prob_below_temp));
+            (center_stat.prob_above_temp, center_stat.prob_below_temp, nr)
+        } else {
+            (33, 33, 34)
+        };
+        let (prob_ab_p, prob_bl_p, prob_nr_p) = if have_center {
+            let nr = 100u8.saturating_sub(center_stat.prob_above_precip.saturating_add(center_stat.prob_below_precip));
+            (center_stat.prob_above_precip, center_stat.prob_below_precip, nr)
+        } else {
+            (33, 33, 34)
+        };
+
+        let temp_verdict = if have_center {
+            classify_temp_verdict(center_stat.temp_anom_f, prob_ab_t, prob_bl_t)
+        } else {
+            cpc_t.category.clone()
+        };
+        let precip_verdict = if have_center {
+            classify_precip_verdict(center_stat.precip_anom_pct as i32, prob_ab_p, prob_bl_p)
+        } else {
+            cpc_p.category.clone()
+        };
+
+        let bullets = vec![
+            format!(
+                "Temperature Signal ({}): Heeler {} projects {:+.1}°F vs. Arkansas 30-year normal ({}% warmer / {}% near / {}% cooler); Official NOAA CPC ({}) calls {} ({}%).",
+                window_label, model_name, center_stat.temp_anom_f, prob_ab_t, prob_nr_t, prob_bl_t, cpc_t.valid_label, cpc_t.category, cpc_t.probability_pct
+            ),
+            format!(
+                "Precipitation Signal: Heeler ensemble averages {:+}% vs. seasonal normal (~{:.1}\" projected in Central AR; {}% wetter / {}% drier); Official NOAA CPC ({}) calls {} ({}%).",
+                center_stat.precip_anom_pct as i32, center_stat.total_precip_in, prob_ab_p, prob_bl_p, cpc_p.valid_label, cpc_p.category, cpc_p.probability_pct
+            ),
+            format!(
+                "Global Climate Driver: {} (ONI {:+.2}°C for {}) — seasonal outlooks represent broad 30–90 day temperature and rainfall leanings, not day-by-day storms.",
+                enso.phase, enso.oni_c, enso.season_label
+            ),
+        ];
+
+        SeasonalHorizonOutlook {
+            horizon_id: horizon_id.to_string(),
+            title: title.to_string(),
+            window_label: window_label.to_string(),
+            model_name,
+            member_count: center_stat.members as u16,
+            temp_anomaly_f: center_stat.temp_anom_f,
+            temp_verdict,
+            prob_above_temp_pct: prob_ab_t,
+            prob_near_temp_pct: prob_nr_t,
+            prob_below_temp_pct: prob_bl_t,
+            precip_anomaly_pct: center_stat.precip_anom_pct as i32,
+            precip_verdict,
+            prob_above_precip_pct: prob_ab_p,
+            prob_near_precip_pct: prob_nr_p,
+            prob_below_precip_pct: prob_bl_p,
+            cpc_temp: cpc_t,
+            cpc_precip: cpc_p,
+            cpc_temp_overlay_url: cpc_t_url.to_string(),
+            cpc_precip_overlay_url: cpc_p_url.to_string(),
+            regions,
+            months,
+            bullets,
+        }
+    };
+
+    let m1_mid_label = format!(
+        "First Half ({} – {})",
+        m1_start.format("%b %-d"),
+        (ct_today + ChronoDuration::days(15)).format("%b %-d")
+    );
+    let m1_late_label = format!(
+        "Second Half ({} – {})",
+        (ct_today + ChronoDuration::days(16)).format("%b %-d"),
+        m1_end.format("%b %-d")
+    );
+    let one_month = build_horizon(
+        "1m",
+        "1-Month Temperature & Precipitation Outlook",
+        &m1_window,
+        true,
+        31,
+        &[(&m1_mid_label, 1, 16), (&m1_late_label, 16, 31)],
+        cpc_1m_t,
+        cpc_1m_p,
+        CPC_1M_TEMP_OVERLAY_URL,
+        CPC_1M_PRECIP_OVERLAY_URL,
+    );
+
+    let mo1_lbl = format!(
+        "Month 1 ({} – {})",
+        m1_start.format("%b %-d"),
+        (ct_today + ChronoDuration::days(30)).format("%b %-d")
+    );
+    let mo2_lbl = format!(
+        "Month 2 ({} – {})",
+        (ct_today + ChronoDuration::days(31)).format("%b %-d"),
+        (ct_today + ChronoDuration::days(60)).format("%b %-d")
+    );
+    let mo3_lbl = format!(
+        "Month 3 ({} – {})",
+        (ct_today + ChronoDuration::days(61)).format("%b %-d"),
+        m3_end.format("%b %-d")
+    );
+    let three_month = build_horizon(
+        "3m",
+        "3-Month Seasonal Temperature & Precipitation Outlook",
+        &m3_window,
+        false,
+        91,
+        &[(&mo1_lbl, 1, 31), (&mo2_lbl, 31, 61), (&mo3_lbl, 61, 91)],
+        cpc_3m_t,
+        cpc_3m_p,
+        CPC_3M_TEMP_OVERLAY_URL,
+        CPC_3M_PRECIP_OVERLAY_URL,
+    );
+
+    let facts = format!(
+        "Arkansas 1-Month ({}) outlook: Heeler {} projects {:+.1}°F temp anomaly ({}% warmer / {}% cooler) and {:+}% precip anomaly; Official NOAA CPC ({}) calls {} Temp ({}%) and {} Precip ({}%). Arkansas 3-Month Seasonal ({}) outlook: Heeler {} projects {:+.1}°F temp anomaly ({}% warmer / {}% cooler) and {:+}% precip anomaly; Official NOAA CPC ({}) calls {} Temp ({}%) and {} Precip ({}%). Current Pacific ENSO phase: {} (ONI {:+.2}°C for {}).",
+        one_month.window_label,
+        one_month.model_name,
+        one_month.temp_anomaly_f,
+        one_month.prob_above_temp_pct,
+        one_month.prob_below_temp_pct,
+        one_month.precip_anomaly_pct,
+        one_month.cpc_temp.valid_label,
+        one_month.cpc_temp.category,
+        one_month.cpc_temp.probability_pct,
+        one_month.cpc_precip.category,
+        one_month.cpc_precip.probability_pct,
+        three_month.window_label,
+        three_month.model_name,
+        three_month.temp_anomaly_f,
+        three_month.prob_above_temp_pct,
+        three_month.prob_below_temp_pct,
+        three_month.precip_anomaly_pct,
+        three_month.cpc_temp.valid_label,
+        three_month.cpc_temp.category,
+        three_month.cpc_temp.probability_pct,
+        three_month.cpc_precip.category,
+        three_month.cpc_precip.probability_pct,
+        enso.phase,
+        enso.oni_c,
+        enso.season_label
+    );
+
+    let mut eff_cfg = cfg.clone();
+    if simulate_ai_down {
+        eff_cfg.force_nws_failover = true;
+    }
+
+    let (ai_briefing, ai_active, source_mode, fallback_reason) =
+        match crate::services::ai_analyst::synthesize_short_discussion(
+            client,
+            &eff_cfg,
+            "1-Month and 3-Month Seasonal Arkansas temperature and precipitation climate outlook",
+            &facts,
+        )
+        .await
+        {
+            Ok(txt) => (txt, true, "heeler_ai".to_string(), None),
+            Err(e) => (
+                format!(
+                    "Over the next 30 days ({}), our ECMWF EC46 + SEAS5 seasonal ensemble leans {} ({:+.1}°F vs. normal) with {} ({:+}% vs. normal), compared alongside Official NOAA CPC ({} Temp / {} Precip). Over the full 3-month season ({}), SEAS5 leans {} ({:+.1}°F) with {} ({:+}%) under {} Pacific conditions (ONI {:+.2}°C).",
+                    one_month.window_label,
+                    one_month.temp_verdict.to_lowercase(),
+                    one_month.temp_anomaly_f,
+                    one_month.precip_verdict.to_lowercase(),
+                    one_month.precip_anomaly_pct,
+                    one_month.cpc_temp.category,
+                    one_month.cpc_precip.category,
+                    three_month.window_label,
+                    three_month.temp_verdict.to_lowercase(),
+                    three_month.temp_anomaly_f,
+                    three_month.precip_verdict.to_lowercase(),
+                    three_month.precip_anomaly_pct,
+                    enso.phase,
+                    enso.oni_c
+                ),
+                false,
+                "nws_failover".to_string(),
+                Some(format!("Seasonal AI summary fallback ({}); displaying full EC46/SEAS5 + NOAA CPC climate data.", e)),
+            ),
+        };
+
+    let mut models_used = Vec::new();
+    if ec46_arr.is_some() {
+        models_used.push("ECMWF EC46 (51-Member 45-Day Sub-Seasonal)".into());
+    }
+    if seas5_arr.is_some() {
+        models_used.push("ECMWF SEAS5 (51-Member 92-Day Seasonal)".into());
+    }
+    models_used.push("Official NOAA CPC 1-Month & 3-Month Outlooks".into());
+    models_used.push(format!("NOAA CPC ENSO ONI ({} {:+.2}°C)", enso.phase, enso.oni_c));
+
+    let resp = SeasonalOutlookResponse {
+        generated_at: now_utc.to_rfc3339(),
+        updated_at_label,
+        enso,
+        one_month,
+        three_month,
+        ai_briefing,
+        ai_model_used: if ai_active {
+            Some(eff_cfg.primary_model.clone())
+        } else {
+            None
+        },
+        model_sources: models_used.join(" + "),
+        failover: FailoverMeta {
+            source_mode,
+            ai_active,
+            ai_model: if ai_active {
+                Some(eff_cfg.primary_model)
+            } else {
+                None
+            },
+            fallback_reason,
+            generated_at: now_utc.to_rfc3339(),
+            models_used,
+        },
+    };
+
+    let ttl_secs = if resp.one_month.member_count > 0 && resp.three_month.member_count > 0 {
+        43_200 // Full 12-hour cache when both EC46 and SEAS5 climate ensembles succeeded
+    } else if resp.one_month.member_count > 0 || resp.three_month.member_count > 0 {
+        1_800 // Partial ensemble cache: retry missing model in 30m
+    } else {
+        90 // Transient upstream 429/timeout: short 90s cache so it self-heals rapidly!
+    };
+    cache.set(&cache_key, &resp, ttl_secs);
     Ok(resp)
 }
 
@@ -2176,5 +2987,24 @@ mod tests {
         assert!(!should_show_snow_potential(false, 25, 10));
         assert!(should_show_snow_potential(false, 30, 8));
         assert!(should_show_snow_potential(false, 22, 15));
+    }
+
+    #[test]
+    fn parses_cpc_enso_oni_and_classifies_seasonal_verdicts() {
+        let sample = " SEAS    YR   TOTAL   ANOM\n\
+                       ASO  2026   26.10  -0.62\n\
+                       SON  2026   25.95  -0.78\n";
+        let st = parse_cpc_enso_oni(sample).expect("parsed ONI");
+        assert_eq!(st.season_label, "SON 2026");
+        assert!((st.oni_c - (-0.78)).abs() < 0.001);
+        assert_eq!(st.phase, "La Niña");
+        assert!(st.arkansas_impact.contains("Arkansas"));
+
+        assert!(classify_temp_verdict(2.1, 60, 15).contains("Warmer"));
+        assert!(classify_temp_verdict(-1.8, 12, 58).contains("Cooler"));
+        assert!(classify_temp_verdict(0.4, 38, 30).contains("Normal"));
+        assert!(classify_precip_verdict(18, 56, 20).contains("Wetter"));
+        assert!(classify_precip_verdict(-16, 15, 58).contains("Drier"));
+        assert!(classify_precip_verdict(3, 35, 32).contains("Normal"));
     }
 }

@@ -241,12 +241,12 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
         "Independent 0%–90% Arkansas severe thunderstorm, tornado, hail, and damaging wind probabilities from our 3-center ensemble compared directly alongside official NOAA SPC Day 1–3 & Day 4–8 outlooks, 3 km REFS supercell rotation swaths, and live Mesoscale Discussions.",
     },
     "/long-range": {
-      title: "Arkansas Long-Range Forecast & Days 8–14 Snow Outlook — Heeler Weather Network",
+      title: "Arkansas Long-Range & Seasonal Forecast (6–14 Days, 1-Month & 3-Month) — Heeler Weather Network",
       description:
-        "Days 8–14 Arkansas ensemble temperature spread, precipitation odds, North vs. South Arkansas regional split, and seasonal winter snow potential powered by ECMWF, GFS, and GEFS ensembles.",
-      h1: "Arkansas Long-Range Ensemble Forecast & Days 8–14 Snow Potential",
+        "Arkansas 6–14 day ensemble pattern outlook, 1-month sub-seasonal (ECMWF EC46 + SEAS5), and 3-month seasonal temperature & precipitation forecasts alongside official NOAA CPC outlooks and live Pacific ENSO.",
+      h1: "Arkansas Long-Range & Seasonal Weather Outlook (6–14 Days, 1-Month & 3-Month)",
       intro:
-        "Extended Days 8–14 Arkansas weather outlook combining global ensemble temperature anomalies, North vs. South regional splits, precipitation probability contours, and seasonal snowfall potential.",
+        "Multi-horizon Arkansas weather outlooks combining 203-member Days 6–14 ensembles (with First Half / Second Half view), 51-member ECMWF EC46 1-month and SEAS5 3-month climate ensembles, official NOAA CPC outlooks, and live ENSO climate drivers.",
     },
     "/drought": {
       title: "Arkansas Drought Monitor & Soil Moisture — Heeler Weather Network",
@@ -629,6 +629,7 @@ function normalizePathname(rawPathname: string): string {
 const ALLOWED_QUERY_PARAMS: Record<string, string[]> = {
   "/api/home": ["location", "lat", "lon", "label", "county"],
   "/api/long-range": ["location", "lat", "lon", "label", "county"],
+  "/api/long-range/seasonal": [],
   "/api/aqi": ["lat", "lon"],
   "/api/precip": ["timeframe", "precip_type"],
   "/api/severe": ["day"],
@@ -694,6 +695,7 @@ function edgeCacheTtl(pathname: string, searchParams: URLSearchParams): number {
   if (pathname === "/api/home") return 180;
   if (pathname === "/api/precip" || pathname === "/api/severe" || pathname === "/api/severe/extended" || pathname === "/api/refs") return 900;
   if (pathname === "/api/long-range") return 1800;
+  if (pathname === "/api/long-range/seasonal") return 3600;
   if (pathname === "/api/ero" || pathname === "/api/wssi" || pathname === "/api/fire-weather") return 1800;
   if (pathname === "/api/drought" || pathname === "/api/wildfire") return 1800;
   if (pathname === "/api/space-weather") return 600;

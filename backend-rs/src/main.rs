@@ -660,6 +660,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/severe/extended", get(severe_extended_handler))
         .route("/api/refs", get(refs_handler))
         .route("/api/long-range", get(long_range_handler))
+        .route("/api/long-range/seasonal", get(long_range_seasonal_handler))
         .route("/api/ero", get(ero_handler))
         .route("/api/wssi", get(wssi_handler))
         .route("/api/fire-weather", get(fire_weather_handler))
@@ -911,11 +912,11 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         state.cache.set(&ext_key, &ext, 10900);
                     }
                 }
-                // Pre-warm the 6-hour Long Range Pattern Outlook for top Arkansas hubs
+                // Pre-warm the 6-hour Long Range Pattern Outlook (Days 6–14) for top Arkansas hubs
                 for lr_hub in ["beebe-ar", "little-rock-ar", "fayetteville-ar"] {
                     let lr_loc = find_location(Some(lr_hub));
                     let lr_stale_key = format!(
-                        "long_range_latest:v1:{:.2}:{:.2}",
+                        "long_range_latest:v2:{:.2}:{:.2}",
                         (lr_loc.lat / 0.15).round() * 0.15,
                         (lr_loc.lon / 0.15).round() * 0.15
                     );
@@ -930,6 +931,26 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                     .await
                     {
                         state.cache.set(&lr_stale_key, &resp, 86_400);
+                    }
+                }
+                // Pre-warm the 12-hour 1-Month (EC46+SEAS5) & 3-Month (SEAS5) Seasonal Outlook
+                if state
+                    .cache
+                    .get_fresh::<models::SeasonalOutlookResponse>("seasonal_outlook:v2:sim0")
+                    .map(|s| s.one_month.member_count == 0 || s.three_month.member_count == 0)
+                    .unwrap_or(true)
+                {
+                    if let Ok(seas) = services::long_range::build_seasonal_outlook(
+                        &state.http,
+                        &state.cfg,
+                        &state.cache,
+                        false,
+                    )
+                    .await
+                    {
+                        if seas.one_month.member_count > 0 || seas.three_month.member_count > 0 {
+                            state.cache.set("seasonal_latest:v1", &seas, 172_800);
+                        }
                     }
                 }
             }
@@ -3404,7 +3425,7 @@ async fn long_range_handler(
     };
 
     let stale_fallback_key = format!(
-        "long_range_latest:v1:{:.2}:{:.2}",
+        "long_range_latest:v2:{:.2}:{:.2}",
         (loc.lat / 0.15).round() * 0.15,
         (loc.lon / 0.15).round() * 0.15
     );
@@ -3495,6 +3516,93 @@ async fn long_range_handler(
             (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({"error": "Long Range outlook is temporarily unavailable. Please try again shortly."})),
+            )
+        }
+    }
+}
+
+async fn long_range_seasonal_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HomeQuery>,
+) -> impl IntoResponse {
+    let allow_simulate_down = !is_proxied_request(&headers) && q.simulate_ai_down;
+    let stale_key = "seasonal_latest:v1";
+
+    // Stale-While-Revalidate (<36h): return instant cached 1-Month & 3-Month outlook (only if real ensemble members are present),
+    // and deduplicate 1 background refresh once it ages past 12 hours!
+    if !allow_simulate_down {
+        if let Some((cached, age_s)) = state
+            .cache
+            .get_stale_with_age::<models::SeasonalOutlookResponse>(stale_key)
+        {
+            if age_s < 129_600 && (cached.one_month.member_count > 0 || cached.three_month.member_count > 0) {
+                if age_s >= 43_200 {
+                    let inflight_key = "seasonal_bg:v1".to_string();
+                    let should_spawn = state
+                        .home_inflight
+                        .lock()
+                        .map(|mut s| s.insert(inflight_key.clone()))
+                        .unwrap_or(false);
+                    if should_spawn {
+                        if let Ok(permit) = Arc::clone(&state.swr_sem).try_acquire_owned() {
+                            let bg_state = Arc::clone(&state);
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let _guard = InflightGuard {
+                                    state: Arc::clone(&bg_state),
+                                    key: inflight_key,
+                                };
+                                if let Ok(resp) = services::long_range::build_seasonal_outlook(
+                                    &bg_state.http,
+                                    &bg_state.cfg,
+                                    &bg_state.cache,
+                                    false,
+                                )
+                                .await
+                                {
+                                    bg_state.cache.set(stale_key, &resp, 172_800);
+                                }
+                            });
+                        } else if let Ok(mut s) = state.home_inflight.lock() {
+                            s.remove(&inflight_key);
+                        }
+                    }
+                }
+                return (StatusCode::OK, Json(json!(cached)));
+            }
+        }
+    }
+
+    match services::long_range::build_seasonal_outlook(
+        &state.http,
+        &state.cfg,
+        &state.cache,
+        allow_simulate_down,
+    )
+    .await
+    {
+        Ok(resp) => {
+            if !allow_simulate_down && (resp.one_month.member_count > 0 || resp.three_month.member_count > 0) {
+                state.cache.set(stale_key, &resp, 172_800);
+            }
+            (StatusCode::OK, Json(json!(resp)))
+        }
+        Err(e) => {
+            if let Some(stale) = state
+                .cache
+                .get_stale::<models::SeasonalOutlookResponse>(stale_key)
+            {
+                warn!(
+                    "GET /api/long-range/seasonal upstream hiccup ({}); serving stale seasonal outlook.",
+                    e
+                );
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+            warn!("GET /api/long-range/seasonal returning 502 Bad Gateway: {}", e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": "Seasonal outlook is temporarily unavailable. Please try again shortly."})),
             )
         }
     }

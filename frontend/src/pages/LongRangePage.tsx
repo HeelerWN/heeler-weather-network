@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import L from 'leaflet';
 import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
+import { SeasonalOutlookView } from '../components/SeasonalOutlookView';
 import type {
   DomainGeoJson,
   LongRangeGridPoint,
@@ -29,6 +30,7 @@ import type {
   LongRangeResponse,
   LongRangeSnowOutlook,
   LongRangeSnowPoint,
+  SeasonalOutlookResponse,
   ThemeMode,
   ViewMode,
 } from '../types';
@@ -37,15 +39,22 @@ interface LongRangePageProps {
   data: LongRangeResponse | null;
   loading: boolean;
   error: string | null;
+  seasonalData: SeasonalOutlookResponse | null;
+  seasonalLoading: boolean;
+  seasonalError: string | null;
   domainGeo: DomainGeoJson | null;
   theme: ThemeMode;
   viewMode: ViewMode;
   onRetry: () => void;
+  onRetrySeasonal: () => void;
   onOpenLearnLongRange: () => void;
 }
 
+type HorizonTab = '6-14' | '1m' | '3m';
+type DayWindowSlice = 'all' | 'first_half' | 'second_half';
 type MapLayerMode = 'upper_air' | 'temp_anom' | 'precip_850' | 'cpc';
 type CpcSubLayer = 'temp' | 'precip';
+type CpcRangeMode = '6_10' | '8_14';
 
 const REF_CITIES: { name: string; lat: number; lon: number; bold?: boolean }[] = [
   { name: 'Denver', lat: 39.74, lon: -104.99 },
@@ -440,7 +449,7 @@ function buildBrandedShareGraphicCanvas(
   ctx.font = '600 20px system-ui, sans-serif';
   const subTitle = data.special_event
     ? `${data.special_event.name} · Extended Pattern Outlook (${data.window_label})`
-    : `Extended Pattern Outlook · Days 8–14 (${data.window_label})`;
+    : `Extended Pattern Outlook · Days 6–14 (${data.window_label})`;
   ctx.fillText(subTitle, 42, 86);
 
   // Right header timestamp + 6h schedule
@@ -1304,15 +1313,22 @@ export function LongRangePage({
   data,
   loading,
   error,
+  seasonalData,
+  seasonalLoading,
+  seasonalError,
   domainGeo,
   theme,
   viewMode,
   onRetry,
+  onRetrySeasonal,
   onOpenLearnLongRange,
 }: LongRangePageProps) {
+  const [horizon, setHorizon] = useState<HorizonTab>('6-14');
+  const [daySlice, setDaySlice] = useState<DayWindowSlice>('all');
   const [selectedMapId, setSelectedMapId] = useState<string>('key_system');
   const [layerMode, setLayerMode] = useState<MapLayerMode>('upper_air');
   const [cpcSubLayer, setCpcSubLayer] = useState<CpcSubLayer>('temp');
+  const [cpcRangeMode, setCpcRangeMode] = useState<CpcRangeMode>('6_10');
   const [sharePreview, setSharePreview] = useState<{
     url: string;
     isObjectUrl: boolean;
@@ -1320,6 +1336,19 @@ export function LongRangePage({
     filename: string;
   } | null>(null);
   const [shareStatus, setShareStatus] = useState<string | null>(null);
+
+  const handleDaySliceChange = (next: DayWindowSlice) => {
+    setDaySlice(next);
+    if (next === 'first_half') {
+      setCpcRangeMode('6_10');
+      if (data?.maps?.some((m) => m.id === 'days_6_10')) setSelectedMapId('days_6_10');
+    } else if (next === 'second_half') {
+      setCpcRangeMode('8_14');
+      if (data?.maps?.some((m) => m.id === 'days_11_14')) setSelectedMapId('days_11_14');
+    } else {
+      if (data?.maps?.some((m) => m.id === 'key_system')) setSelectedMapId('key_system');
+    }
+  };
 
   const closeSharePreview = () => {
     setSharePreview((prev) => {
@@ -1408,7 +1437,7 @@ export function LongRangePage({
       if (nav.share && (!nav.canShare || nav.canShare({ files: [file] }))) {
         await nav.share({
           title: 'Heeler Weather Network — Extended Pattern Outlook',
-          text: data?.pattern_headline || 'Arkansas Days 8–14 Extended Pattern Outlook',
+          text: data?.pattern_headline || 'Arkansas Days 6–14 Extended Pattern Outlook',
           files: [file],
         });
         setShareStatus('Shared cleanly!');
@@ -1455,9 +1484,82 @@ export function LongRangePage({
 
   const dark = theme !== 'light';
 
-  // Initialize Leaflet map once when data container mounts (100% FOSS OpenStreetMap — zero API keys/watermarks!)
+  const activeCpcRange: CpcRangeMode =
+    daySlice === 'first_half' ? '6_10' : daySlice === 'second_half' ? '8_14' : cpcRangeMode;
+
+  const filteredDays = useMemo(() => {
+    if (!data?.days?.length) return [];
+    if (daySlice === 'first_half') {
+      const sub = data.days.filter((d) => d.day_offset <= 10);
+      return sub.length > 0 ? sub : data.days;
+    }
+    if (daySlice === 'second_half') {
+      const sub = data.days.filter((d) => d.day_offset >= 11);
+      return sub.length > 0 ? sub : data.days;
+    }
+    return data.days;
+  }, [data, daySlice]);
+
+  const filteredStats = useMemo(() => {
+    if (!data) return null;
+    const list = filteredDays.length > 0 ? filteredDays : data.days;
+    if (!list.length) return null;
+    const windowLabel =
+      daySlice === 'all'
+        ? data.window_label
+        : list.length === 1
+          ? list[0].day_label
+          : `${list[0].day_label} – ${list[list.length - 1].day_label}`;
+    const avgSpread = Math.round(
+      list.reduce((s, d) => s + d.spread_deg_f, 0) / Math.max(1, list.length)
+    );
+    const avgAnom =
+      list.reduce((s, d) => s + d.temp_anomaly_f, 0) / Math.max(1, list.length);
+    const maxPrecip = Math.max(...list.map((d) => d.precip_prob_pct));
+    const maxFrozen = Math.max(...list.map((d) => d.frozen_member_pct));
+    const tempTrendLabel =
+      daySlice === 'all'
+        ? data.temp_trend_label
+        : avgAnom >= 3
+          ? `Warmer (+${Math.round(avgAnom)}°F vs avg)`
+          : avgAnom <= -3
+            ? `Cooler (${Math.round(avgAnom)}°F vs avg)`
+            : 'Near Seasonal Normal';
+    const tempTrendPct =
+      daySlice === 'all'
+        ? data.temp_trend_pct
+        : Math.max(18, Math.min(95, Math.round(50 + avgAnom * 4)));
+    const precipLabel =
+      daySlice === 'all'
+        ? data.precip_signal_label
+        : maxPrecip >= 60
+          ? 'Active Rain Signal'
+          : maxPrecip >= 35
+            ? 'Passing Shower Odds'
+            : 'Mostly Dry Pattern';
+    const hazardLabel =
+      daySlice === 'all'
+        ? data.hazard_signal_label
+        : maxFrozen >= 25
+          ? 'Wintry Mix Signal'
+          : maxFrozen >= 10
+            ? 'Low Wintry Signal'
+            : 'No Major Winter Signal';
+    return {
+      windowLabel,
+      avgSpread,
+      tempTrendLabel,
+      tempTrendPct,
+      precipLabel,
+      maxPrecip,
+      hazardLabel,
+      maxFrozen,
+    };
+  }, [data, filteredDays, daySlice]);
+
+  // Initialize Leaflet map once when 6–14 Day container mounts (100% FOSS OpenStreetMap — zero API keys/watermarks!)
   useEffect(() => {
-    if (!mapDivRef.current || mapRef.current) return;
+    if (horizon !== '6-14' || !mapDivRef.current || mapRef.current) return;
     const map = L.map(mapDivRef.current, {
       center: [34.8, -92.35],
       zoom: viewMode === 'phone' ? 6.25 : 6.75,
@@ -1514,7 +1616,7 @@ export function LongRangePage({
       tileLayerRef.current = null;
       overlayLayerRef.current = null;
     };
-  }, [Boolean(data)]);
+  }, [Boolean(data), horizon]);
 
   // Keep Arkansas framed tightly when switching between Phone / Tablet / Desktop view modes
   useEffect(() => {
@@ -1555,8 +1657,16 @@ export function LongRangePage({
         { opacity: 0.78, pane: 'patternOverlayPane' }
       ).addTo(group);
     } else if (layerMode === 'cpc') {
+      const cpcUrl =
+        activeCpcRange === '6_10'
+          ? cpcSubLayer === 'temp'
+            ? data.cpc_6_10_temp_overlay_url || data.cpc_temp_overlay_url
+            : data.cpc_6_10_precip_overlay_url || data.cpc_precip_overlay_url
+          : cpcSubLayer === 'temp'
+            ? data.cpc_temp_overlay_url
+            : data.cpc_precip_overlay_url;
       L.imageOverlay(
-        cpcSubLayer === 'temp' ? data.cpc_temp_overlay_url : data.cpc_precip_overlay_url,
+        cpcUrl,
         [
           [25, -108],
           [47, -80],
@@ -1651,31 +1761,129 @@ export function LongRangePage({
       offset: [0, -6],
       permanent: !compact,
     });
-  }, [data, activeMap, overlayDataUrl, layerMode, cpcSubLayer, domainGeo, theme, compact, markerIcons]);
+  }, [data, horizon, activeMap, overlayDataUrl, layerMode, cpcSubLayer, activeCpcRange, domainGeo, theme, compact, markerIcons]);
+
+  const horizonSwitcher = (
+    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2 sm:p-2.5 shadow-sm flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Long-Range Forecast Horizon">
+        {(
+          [
+            ['6-14', '6–14 Days', '203-Member Ensemble'],
+            ['1m', '1-Month Outlook', 'EC46 + SEAS5 + CPC'],
+            ['3m', '3-Month Seasonal', 'SEAS5 + CPC + ENSO'],
+          ] as [HorizonTab, string, string][]
+        ).map(([id, title, sub]) => {
+          const active = horizon === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setHorizon(id)}
+              className={`px-3 py-2 rounded-xl text-left transition cursor-pointer border ${
+                active
+                  ? 'bg-indigo-600 text-white border-indigo-500 shadow-sm'
+                  : 'bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+              }`}
+            >
+              <div className="text-xs font-extrabold leading-tight">{title}</div>
+              <div
+                className={`text-[10px] font-mono leading-tight mt-0.5 ${
+                  active ? 'text-indigo-100' : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                {sub}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+      <div className="text-[11px] text-slate-500 dark:text-slate-400 px-1">
+        100% Independent Multi-Center Ensembles + Official NOAA CPC
+      </div>
+    </div>
+  );
+
+  if (horizon === '1m' || horizon === '3m') {
+    const activeSeasonal =
+      seasonalData ? (horizon === '1m' ? seasonalData.one_month : seasonalData.three_month) : null;
+    return (
+      <div className="space-y-4">
+        {horizonSwitcher}
+        {seasonalLoading && !seasonalData && (
+          <ForecastLoadingCard
+            accent="indigo"
+            title={
+              horizon === '1m'
+                ? 'Loading 1-Month Sub-Seasonal Outlook...'
+                : 'Loading 3-Month Seasonal Climate Outlook...'
+            }
+            detail="Blending 51-member ECMWF EC46 (45-day) and ECMWF SEAS5 (92-day) climate ensembles with Official NOAA CPC outlooks and live Pacific ENSO ONI..."
+          />
+        )}
+        {seasonalError && !seasonalData && (
+          <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-6 text-center space-y-3">
+            <p className="text-sm font-semibold text-rose-700 dark:text-rose-300">
+              Could not load the {horizon === '1m' ? '1-Month' : '3-Month Seasonal'} Outlook right now.
+            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-400">{seasonalError}</p>
+            <button
+              type="button"
+              onClick={onRetrySeasonal}
+              className="px-4 py-2 rounded-lg bg-sky-600 text-white text-xs font-bold hover:bg-sky-500 transition cursor-pointer"
+            >
+              Retry Seasonal Model
+            </button>
+          </div>
+        )}
+        {seasonalData && activeSeasonal && (
+          <SeasonalOutlookView
+            horizon={activeSeasonal}
+            enso={seasonalData.enso}
+            aiBriefing={seasonalData.ai_briefing}
+            aiModelUsed={seasonalData.ai_model_used}
+            updatedAtLabel={seasonalData.updated_at_label}
+            modelSources={seasonalData.model_sources}
+            domainGeo={domainGeo}
+            theme={theme}
+            viewMode={viewMode}
+            userLoc={data?.location ?? null}
+          />
+        )}
+      </div>
+    );
+  }
 
   if (loading && !data) {
     return (
-      <ForecastLoadingCard
-        accent="indigo"
-        title="Preparing Days 8–14 Long Range Pattern Outlook..."
-        detail="Blending 203 ensemble members across 4 global centers (ECMWF IFS/AIFS, NOAA GEFS/AI-GEFS, Canadian GEPS, UKMO), 500mb upper-air steering, NOAA CPC AO/NAO/PNA teleconnections, and 103-member Arkansas snow potential..."
-      />
+      <div className="space-y-4">
+        {horizonSwitcher}
+        <ForecastLoadingCard
+          accent="indigo"
+          title="Preparing Days 6–14 Long Range Pattern Outlook..."
+          detail="Blending 203 ensemble members across 4 global centers (ECMWF IFS/AIFS, NOAA GEFS/AI-GEFS, Canadian GEPS, UKMO), 500mb upper-air steering, NOAA CPC AO/NAO/PNA teleconnections, and 103-member Arkansas snow potential..."
+        />
+      </div>
     );
   }
 
   if (error && !data) {
     return (
-      <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-6 text-center space-y-3">
-        <p className="text-sm font-semibold text-rose-700 dark:text-rose-300">
-          Could not load the Days 8–14 Long Range Pattern Outlook right now.
-        </p>
-        <p className="text-xs text-slate-600 dark:text-slate-400">{error}</p>
-        <button
-          onClick={onRetry}
-          className="px-4 py-2 rounded-lg bg-sky-600 text-white text-xs font-bold hover:bg-sky-500 transition"
-        >
-          Retry Long Range Model
-        </button>
+      <div className="space-y-4">
+        {horizonSwitcher}
+        <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-6 text-center space-y-3">
+          <p className="text-sm font-semibold text-rose-700 dark:text-rose-300">
+            Could not load the Days 6–14 Long Range Pattern Outlook right now.
+          </p>
+          <p className="text-xs text-slate-600 dark:text-slate-400">{error}</p>
+          <button
+            onClick={onRetry}
+            className="px-4 py-2 rounded-lg bg-sky-600 text-white text-xs font-bold hover:bg-sky-500 transition"
+          >
+            Retry Long Range Model
+          </button>
+        </div>
       </div>
     );
   }
@@ -1689,18 +1897,26 @@ export function LongRangePage({
         ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
         : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35';
 
-  // Global temperature scale across Days 8-14 for proportional range bars
-  const allTemps = data.days.flatMap((d) => [d.low_p10_f, d.high_p90_f, d.normal_high_f, d.normal_low_f]);
+  // Global temperature scale across Days 6-14 for proportional range bars
+  const allTemps = filteredDays.flatMap((d) => [d.low_p10_f, d.high_p90_f, d.normal_high_f, d.normal_low_f]);
   const scaleMin = Math.min(...allTemps, 20) - 4;
   const scaleMax = Math.max(...allTemps, 65) + 4;
   const pctOnScale = (t: number) => Math.max(0, Math.min(100, ((t - scaleMin) / Math.max(1, scaleMax - scaleMin)) * 100));
 
+  const sliceBadgeText =
+    daySlice === 'first_half'
+      ? `Days 6–10 (First Half) · ${filteredStats?.windowLabel || data.window_label}`
+      : daySlice === 'second_half'
+        ? `Days 11–14 (Second Half) · ${filteredStats?.windowLabel || data.window_label}`
+        : `Days 6–14 Extended Pattern · ${data.window_label}`;
+
   return (
     <div className="space-y-4">
+      {horizonSwitcher}
       {loading && (
         <ForecastUpdatingBanner
           accent="indigo"
-          message="Updating Days 8–14 Long Range Pattern Outlook..."
+          message="Updating Days 6–14 Long Range Pattern Outlook..."
           detail="Recalculating 203-member ensemble spread, Arkansas snow potential, and AI briefing..."
         />
       )}
@@ -1711,10 +1927,10 @@ export function LongRangePage({
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wide bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30">
                 <CalendarRange className="w-3.5 h-3.5" />
-                Days 8–14 Extended Pattern · {data.window_label}
+                {sliceBadgeText}
               </span>
               <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${spreadTone}`}>
-                {data.spread_level} (±{Math.max(2, Math.round(data.avg_spread_deg_f / 2))}°F)
+                {data.spread_level} (±{Math.max(2, Math.round((filteredStats?.avgSpread ?? data.avg_spread_deg_f) / 2))}°F)
               </span>
             </div>
             <h1 className="font-editorial text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100">
@@ -1742,6 +1958,35 @@ export function LongRangePage({
               <Download className="w-3.5 h-3.5" />
               Save Share Graphic
             </button>
+          </div>
+        </div>
+
+        {/* 6–14 Day Half-at-a-Time / All-at-Once Window Filter */}
+        <div className="mt-3 pt-3 border-t border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            6–14 Day Window Filter
+          </span>
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                ['all', 'All (Days 6–14)'],
+                ['first_half', 'First Half (Days 6–10)'],
+                ['second_half', 'Second Half (Days 11–14)'],
+              ] as [DayWindowSlice, string][]
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => handleDaySliceChange(id)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                  daySlice === id
+                    ? 'bg-sky-600 text-white shadow-sm'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
           </div>
         </div>
 
@@ -1842,12 +2087,12 @@ export function LongRangePage({
                   Temp Trend
                 </div>
                 <div className="mt-1 text-xs font-bold text-slate-900 dark:text-slate-100">
-                  {data.temp_trend_label}
+                  {filteredStats?.tempTrendLabel ?? data.temp_trend_label}
                 </div>
                 <div className="mt-1.5 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                   <div
                     className="h-full bg-amber-500 rounded-full"
-                    style={{ width: `${data.temp_trend_pct}%` }}
+                    style={{ width: `${filteredStats?.tempTrendPct ?? data.temp_trend_pct}%` }}
                   />
                 </div>
               </div>
@@ -1858,12 +2103,12 @@ export function LongRangePage({
                   Precip Signal
                 </div>
                 <div className="mt-1 text-xs font-bold text-slate-900 dark:text-slate-100">
-                  {data.precip_signal_label} ({data.precip_signal_pct}%)
+                  {filteredStats?.precipLabel ?? data.precip_signal_label} ({filteredStats?.maxPrecip ?? data.precip_signal_pct}%)
                 </div>
                 <div className="mt-1.5 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                   <div
                     className="h-full bg-sky-500 rounded-full"
-                    style={{ width: `${Math.max(8, data.precip_signal_pct)}%` }}
+                    style={{ width: `${Math.max(8, filteredStats?.maxPrecip ?? data.precip_signal_pct)}%` }}
                   />
                 </div>
               </div>
@@ -1874,12 +2119,12 @@ export function LongRangePage({
                   Winter / Storm
                 </div>
                 <div className="mt-1 text-xs font-bold text-slate-900 dark:text-slate-100">
-                  {data.hazard_signal_label} ({data.hazard_signal_pct}%)
+                  {filteredStats?.hazardLabel ?? data.hazard_signal_label} ({filteredStats?.maxFrozen ?? data.hazard_signal_pct}%)
                 </div>
                 <div className="mt-1.5 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                   <div
                     className="h-full bg-cyan-500 rounded-full"
-                    style={{ width: `${Math.max(5, data.hazard_signal_pct)}%` }}
+                    style={{ width: `${Math.max(5, filteredStats?.maxFrozen ?? data.hazard_signal_pct)}%` }}
                   />
                 </div>
               </div>
@@ -1920,7 +2165,7 @@ export function LongRangePage({
               {activeMap && (
                 <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
                   {layerMode === 'cpc'
-                    ? 'Official NOAA Climate Prediction Center 8–14 Day Outlook'
+                    ? `Official NOAA Climate Prediction Center ${activeCpcRange === '6_10' ? '6–10 Day' : '8–14 Day'} Outlook`
                     : activeMap.valid_label}
                 </p>
               )}
@@ -1954,7 +2199,7 @@ export function LongRangePage({
                   ['upper_air', '500mb Pattern + Jet'],
                   ['temp_anom', 'Temp Anomaly'],
                   ['precip_850', 'Precip & 850mb 0°C'],
-                  ['cpc', 'NOAA CPC 8–14 Day'],
+                  ['cpc', activeCpcRange === '6_10' ? 'NOAA CPC 6–10d' : 'NOAA CPC 8–14d'],
                 ] as [MapLayerMode, string][]
               ).map(([id, label]) => (
                 <button
@@ -1972,7 +2217,31 @@ export function LongRangePage({
             </div>
 
             {layerMode === 'cpc' && (
-              <div className="flex gap-1">
+              <div className="flex flex-wrap gap-1">
+                {daySlice === 'all' && (
+                  <>
+                    <button
+                      onClick={() => setCpcRangeMode('6_10')}
+                      className={`px-2 py-1 rounded text-[11px] font-bold cursor-pointer ${
+                        cpcRangeMode === '6_10'
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      6–10d
+                    </button>
+                    <button
+                      onClick={() => setCpcRangeMode('8_14')}
+                      className={`px-2 py-1 rounded text-[11px] font-bold cursor-pointer ${
+                        cpcRangeMode === '8_14'
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      8–14d
+                    </button>
+                  </>
+                )}
                 <button
                   onClick={() => setCpcSubLayer('temp')}
                   className={`px-2 py-1 rounded text-[11px] font-bold cursor-pointer ${
@@ -2026,18 +2295,24 @@ export function LongRangePage({
             )}
             {layerMode === 'cpc' && (
               <span>
-                Official NOAA CPC 8–14 Day {cpcSubLayer === 'temp' ? 'Temperature' : 'Precipitation'} probability contours (Blue/Green = Below/Wet, Red/Brown = Above/Dry).
+                Official NOAA CPC {activeCpcRange === '6_10' ? '6–10 Day' : '8–14 Day'}{' '}
+                {cpcSubLayer === 'temp' ? 'Temperature' : 'Precipitation'} probability contours (Blue/Green = Below/Wet, Red/Brown = Above/Dry).
               </span>
             )}
           </div>
         </div>
 
-        {/* Days 8–14 Ensemble Temperature Spread & Odds — directly under Arkansas Regional Split on Phone, Tablet & Desktop */}
+        {/* Days 6–14 Ensemble Temperature Spread & Odds — directly under Arkansas Regional Split on Phone, Tablet & Desktop */}
         <div className={`${compact ? 'order-2' : 'order-2 xl:order-3 xl:col-span-12'} rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-3`}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Days 8–14 Ensemble Temperature Spread &amp; Odds ({data.location.name}, {data.location.state})
+                {daySlice === 'first_half'
+                  ? 'Days 6–10 (First Half)'
+                  : daySlice === 'second_half'
+                    ? 'Days 11–14 (Second Half)'
+                    : 'Days 6–14'}{' '}
+                Ensemble Temperature Spread &amp; Odds ({data.location.name}, {data.location.state})
               </h2>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
                 Each bar shows the 10th–90th percentile range across all {data.ensemble_member_count || 203} Euro + NOAA GEFS/AI-GEFS + Canadian CMC + UKMO members. Wider bars = higher uncertainty; tick mark = 30-year Arkansas normal high.
@@ -2048,8 +2323,16 @@ export function LongRangePage({
             </span>
           </div>
 
-          <div className={`grid gap-2.5 ${compact ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-2 md:grid-cols-4 lg:grid-cols-7'}`}>
-            {data.days.map((d) => {
+          <div
+            className={`grid gap-2.5 ${
+              compact
+                ? 'grid-cols-1 sm:grid-cols-2'
+                : filteredDays.length <= 4
+                  ? 'grid-cols-2 md:grid-cols-4'
+                  : 'grid-cols-2 md:grid-cols-3 lg:grid-cols-5'
+            }`}
+          >
+            {filteredDays.map((d) => {
               const hiLeft = pctOnScale(d.high_p10_f);
               const hiWidth = Math.max(8, pctOnScale(d.high_p90_f) - hiLeft);
               const loLeft = pctOnScale(d.low_p10_f);
@@ -2267,7 +2550,7 @@ export function LongRangePage({
             <div className="rounded-xl overflow-hidden border border-slate-700/80 bg-slate-950">
               <img
                 src={sharePreview.url}
-                alt="Heeler Weather Network Days 8–14 Extended Pattern Outlook Share Graphic"
+                alt="Heeler Weather Network Days 6–14 Extended Pattern Outlook Share Graphic"
                 className="w-full h-auto block"
               />
             </div>
