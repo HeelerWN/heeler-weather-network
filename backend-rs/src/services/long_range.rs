@@ -1184,14 +1184,16 @@ async fn fetch_regional_synoptic_maps(
         if arr.len() == GRID_LATS.len() * GRID_LONS.len() {
             let mut maps = Vec::new();
             for (id, label, day_off) in &targets {
+                let now_utc = Utc::now();
+                let ct_today = (now_utc + ChronoDuration::hours(solar::us_central_offset_hours_utc(now_utc) as i64)).date_naive();
                 let target_date = days
                     .iter()
                     .find(|d| d.day_offset == *day_off)
                     .or_else(|| days.first())
                     .map(|d| d.date.clone())
-                    .unwrap_or_else(|| (Utc::now().date_naive() + ChronoDuration::days((*day_off as i64) - 1)).format("%Y-%m-%d").to_string());
+                    .unwrap_or_else(|| (ct_today + ChronoDuration::days((*day_off as i64) - 1)).format("%Y-%m-%d").to_string());
                 let parsed_date = NaiveDate::parse_from_str(&target_date, "%Y-%m-%d")
-                    .unwrap_or_else(|_| Utc::now().date_naive() + ChronoDuration::days((*day_off as i64) - 1));
+                    .unwrap_or_else(|_| ct_today + ChronoDuration::days((*day_off as i64) - 1));
                 let target_noon_iso = format!("{}T12:00", target_date);
 
                 let mut pts = Vec::with_capacity(arr.len());
@@ -1394,8 +1396,10 @@ async fn fetch_ucar_500mb_backup(
             .or_else(|| days.first())
             .map(|d| d.date.clone())
             .unwrap_or_else(|| first_date.clone());
+        let now_utc = Utc::now();
+        let ct_today = (now_utc + ChronoDuration::hours(solar::us_central_offset_hours_utc(now_utc) as i64)).date_naive();
         let parsed_date = NaiveDate::parse_from_str(&target_date, "%Y-%m-%d")
-            .unwrap_or_else(|_| Utc::now().date_naive() + ChronoDuration::days((*day_off as i64) - 1));
+            .unwrap_or_else(|_| ct_today + ChronoDuration::days((*day_off as i64) - 1));
         let mut pts = Vec::with_capacity(u_lats.len() * u_lons.len());
         for (r, &lat) in u_lats.iter().enumerate() {
             for (c, &lon) in u_lons.iter().enumerate() {

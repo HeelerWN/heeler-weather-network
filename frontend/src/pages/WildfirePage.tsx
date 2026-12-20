@@ -21,6 +21,8 @@ interface Props {
   aqi?: AirQualityResponse | null;
   locationLabel?: string;
   loading: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   dark: boolean;
   viewMode: ViewMode;
   domainGeo: DomainGeoJson | null;
@@ -35,7 +37,7 @@ const RISK_COLORS: Record<string, string> = {
   Extreme: '#dc2626',
 };
 
-export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode, domainGeo, onSelectPoint, selectedPoint }: Props) {
+export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry, dark, viewMode, domainGeo, onSelectPoint, selectedPoint }: Props) {
   const [filter, setFilter] = useState('');
   const [fireDay, setFireDay] = useState<1 | 2>(1);
   const [showSpcFire, setShowSpcFire] = useState<boolean>(true);
@@ -253,8 +255,7 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
           title="Loading Arkansas Wildfire Danger & Burn Bans..."
           detail="Fetching live Arkansas Department of Agriculture 75-county wildfire ratings, county burn bans, SPC Day 1–2 Fire Weather outlooks, NOAA GOES-19 active thermal hotspots, and EPA AirNow AQI..."
         />
-      ) : (
-        data && (
+      ) : data ? (
           <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-12' : 'grid-cols-1'} gap-5`}>
             <div className={viewMode === 'desktop' ? 'lg:col-span-8' : ''}>
               <ArkansasBaseMap
@@ -421,7 +422,28 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
               </div>
             </div>
           </div>
-        )
+      ) : (
+        <div className="rounded-2xl border border-orange-500/30 bg-white dark:bg-slate-900/80 p-6 flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <p className="font-semibold text-slate-900 dark:text-white">
+              Wildfire danger &amp; burn ban map is temporarily unavailable
+            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              {error
+                ? 'The home AI workstation may be reconnecting. Please retry in a moment.'
+                : 'No Arkansas Forestry dataset returned yet.'}
+            </p>
+          </div>
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-orange-600 hover:bg-orange-500 text-white transition cursor-pointer"
+            >
+              Retry
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

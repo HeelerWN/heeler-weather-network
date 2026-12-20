@@ -273,6 +273,26 @@ def wrap_text(draw: ImageDraw.ImageDraw, text: str, font: Any, max_width: int, m
     return lines
 
 
+def fit_single_line(draw: ImageDraw.ImageDraw, text: str, font: Any, max_width: int) -> str:
+    lines = wrap_text(draw, (text or "").replace("\n", " "), font, max_width, max_lines=1)
+    return lines[0] if lines else ""
+
+
+def format_ct_timestamp(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    try:
+        parsed = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=CT)
+        else:
+            parsed = parsed.astimezone(CT)
+        return parsed.strftime("%a, %b %-d · %-I:%M %p %Z")
+    except Exception:
+        return s[:19].replace("T", " ")
+
+
 def load_geojson(name: str) -> dict[str, Any]:
     p = DATA_GEO_DIR / name
     if not p.exists():
@@ -419,11 +439,13 @@ def draw_header_footer(
     tb = d.textbbox((0, 0), now_str, font=f_time)
     d.text((1164 - (tb[2] - tb[0]), 26), now_str, fill=(148, 163, 184), font=f_time)
 
-    # Main Title & Subtitle
+    # Main Title & Subtitle (word-boundary fitted so nothing ever clips mid-word or off-canvas)
     f_title = load_font(31, bold=True)
     f_sub = load_font(17, bold=False)
-    d.text((36, 58), title, fill=(248, 250, 252), font=f_title)
-    d.text((36, 98), subtitle, fill=(148, 163, 184), font=f_sub)
+    safe_title = fit_single_line(d, title, f_title, 1128)
+    safe_sub = fit_single_line(d, subtitle, f_sub, 1128)
+    d.text((36, 58), safe_title, fill=(248, 250, 252), font=f_title)
+    d.text((36, 98), safe_sub, fill=(148, 163, 184), font=f_sub)
 
     # Footer bar
     d.line((36, 584, 1164, 584), fill=(40, 56, 82), width=1)
@@ -555,7 +577,7 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
         brief = f"{ab.get('headline', '')}: {ab.get('summary', '')}".strip(": ")
     else:
         brief = str(ab or "").strip()
-    snippet = brief.replace("\n", " ")[:220] if brief else "Check your exact town hourly & 7-day forecast plus live NEXRAD radar on heelerwn.com."
+    snippet = brief.replace("\n", " ").strip() if brief else "Check your exact town hourly & 7-day forecast plus live NEXRAD radar on heelerwn.com."
     y_txt = 438
     for line in wrap_text(d, snippet, f_small, 352, max_lines=5):
         d.text((788, y_txt), line, fill=(203, 213, 225), font=f_small)
@@ -958,7 +980,7 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
         badge_text=tag,
         badge_color=accent,
         title=event.upper(),
-        subtitle=str(alert.get("headline") or alert.get("area_desc") or "Active Arkansas Warning")[:100],
+        subtitle=str(alert.get("headline") or alert.get("area_desc") or "Active Arkansas Warning"),
         footer_right="heelerwn.com",
     )
 
@@ -975,8 +997,8 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
                 od.polygon(pts, fill=(accent[0], accent[1], accent[2], 175), outline=(255, 255, 255, 255))
                 od.line(pts + [pts[0]], fill=(255, 255, 255, 255), width=4)
 
-    # Reference city dots
-    for _, name, lat, lon in REGIONAL_HUBS[:10]:
+    # Reference city dots (include all 11 regional hubs, including Beebe & Russellville)
+    for _, name, lat, lon in REGIONAL_HUBS:
         px, py = proj.pt(lon, lat)
         od.ellipse((px - 4, py - 4, px + 4, py + 4), fill=(226, 232, 240, 220))
         od.text((px + 7, py - 8), name, fill=(203, 213, 225, 220), font=load_font(12, bold=True))
@@ -996,7 +1018,7 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
         d.text((788, y_txt), line, fill=(248, 250, 252), font=f_body)
         y_txt += 22
 
-    y_txt = max(y_txt + 12, 276)
+    y_txt = max(y_txt + 8, 266)
     details = []
     if alert.get("tornado_detection"):
         details.append(f"Tornado: {alert['tornado_detection']}")
@@ -1009,11 +1031,11 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
     if alert.get("storm_motion"):
         details.append(f"Motion: {alert['storm_motion']}")
     if alert.get("expires"):
-        details.append(f"Expires: {str(alert['expires'])[:19].replace('T', ' ')}")
+        details.append(f"Expires: {format_ct_timestamp(alert['expires'])}")
 
-    for item in details[:5]:
+    for item in details[:6]:
         d.text((788, y_txt), f"• {item}", fill=(253, 224, 71), font=f_small)
-        y_txt += 22
+        y_txt += 21
 
     instr = str(alert.get("instruction") or "Move to an interior room on the lowest floor away from windows immediately. Monitor live NEXRAD radar on heelerwn.com.")
     d.text((788, 404), "SAFETY ACTION", fill=(252, 165, 165), font=f_sec)
@@ -1037,7 +1059,7 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
         canvas,
         badge_text="DAYS 8–14 SNOW & PATTERN OUTLOOK" if has_snow else "DAYS 8–14 EXTENDED PATTERN",
         badge_color=accent,
-        title=str(snow.get("headline") if has_snow else lr.get("pattern_headline") or "Arkansas Days 8–14 Ensemble Outlook")[:58],
+        title=str(snow.get("headline") if has_snow else lr.get("pattern_headline") or "Arkansas Days 8–14 Ensemble Outlook"),
         subtitle=f"{lr.get('window_label', 'Days 8–14')} · {lr.get('ensemble_member_count', 203)}-Member 4-Center Ensemble · High Long-Range Uncertainty",
         footer_right="heelerwn.com/long-range",
     )
@@ -1138,11 +1160,15 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
     d.line((788, 294, 1140, 294), fill=(40, 58, 92), width=1)
     d.text((788, 308), "NORTH VS. SOUTH ARKANSAS", fill=(96, 165, 250), font=f_sec)
     y_txt = 334
+    max_y = 514  # Keep strictly above the bottom uncertainty banner at y=522
     for key in ("ozarks_note", "central_note", "south_delta_note"):
         note = split.get(key)
         if not note:
             continue
-        for line in wrap_text(d, f"• {note}", f_small, 352, max_lines=3):
+        remaining_lines = max(0, (max_y - y_txt) // 20)
+        if remaining_lines <= 0:
+            break
+        for line in wrap_text(d, f"• {note}", f_small, 352, max_lines=min(2, remaining_lines)):
             d.text((788, y_txt), line, fill=(226, 232, 240), font=f_small)
             y_txt += 20
         y_txt += 6
@@ -1423,15 +1449,21 @@ def evaluate_severe_candidate() -> tuple[int, str, dict[str, Any], bool, str] | 
     if best is not None:
         return best
 
-    # Check Days 4-8 extended
+    # Check Days 4-8 extended (pick the highest-probability active day instead of stopping on the first)
     try:
         se = http_get_json(f"{API_BASE}/api/severe/extended", 25)
+        best_ext: tuple[tuple[int, int], tuple[int, str, dict[str, Any], bool, str]] | None = None
         for d_item in se.get("days") or []:
             spc_p = int(d_item.get("spc_max_prob_pct") or 0)
             hlr_p = int(d_item.get("heeler_max_prob_pct") or 0)
             if spc_p >= 15 or hlr_p >= 25:
+                key = (spc_p, hlr_p)
                 sig = f"ext:{d_item.get('date')}:spc{spc_p}:hlr{hlr_p}"
-                return (2, sig, d_item, True, str(d_item.get("day_label") or "Days 4–8"))
+                cand_ext = (2, sig, d_item, True, str(d_item.get("day_label") or "Days 4–8"))
+                if best_ext is None or key > best_ext[0]:
+                    best_ext = (key, cand_ext)
+        if best_ext is not None:
+            return best_ext[1]
     except Exception:
         pass
     return None
@@ -1925,11 +1957,14 @@ def main() -> int:
             res = build_severe_post(force_preview=True)
             if res and deliver(cfg, state, "severe", res[0], res[1], dry_run=False):
                 state["last_severe_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
+                state["last_severe_rank"] = res[2]
+                state["last_severe_sig"] = res[3]
                 posted = True
         elif args.post_now == "longrange":
             res_lr = build_longrange_post(force_preview=True)
             if res_lr and deliver(cfg, state, "longrange", res_lr[0], res_lr[1], dry_run=False):
                 state["last_longrange_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
+                state["last_longrange_snow_pct"] = res_lr[2]
                 posted = True
         elif args.post_now == "santa":
             day_n = 24 if (now_ct.month == 12 and now_ct.day >= 24) else 23

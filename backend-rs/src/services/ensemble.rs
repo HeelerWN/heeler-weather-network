@@ -256,20 +256,31 @@ async fn fetch_133_member_daily_percentiles(
         return None;
     }
 
-    let num_days = (times.len() / 24).min(7);
-    let mut out = Vec::with_capacity(num_days);
+    // Group hourly timestamps by calendar date prefix ("YYYY-MM-DD") so 23h/25h DST days never shift later days
+    let mut day_ranges: Vec<(String, Vec<usize>)> = Vec::new();
+    for (idx, t) in times.iter().enumerate() {
+        let Some(d_key) = t.get(0..10) else {
+            continue;
+        };
+        if let Some(last) = day_ranges.last_mut().filter(|(k, _)| k == d_key) {
+            last.1.push(idx);
+        } else {
+            if day_ranges.len() >= 7 {
+                break;
+            }
+            day_ranges.push((d_key.to_string(), vec![idx]));
+        }
+    }
 
-    for d in 0..num_days {
-        let s = d * 24;
-        let e = ((d + 1) * 24).min(times.len());
-        let date = times[s].get(0..10).unwrap_or("").to_string();
+    let mut out = Vec::with_capacity(day_ranges.len());
 
+    for (date, indices) in day_ranges {
         let mut member_highs = Vec::with_capacity(temp_series.len());
         let mut member_lows = Vec::with_capacity(temp_series.len());
         for series in &temp_series {
             let mut hi = f64::NEG_INFINITY;
             let mut lo = f64::INFINITY;
-            for i in s..e {
+            for &i in &indices {
                 if let Some(t) = series.get(i).and_then(|x| *x) {
                     if t > hi {
                         hi = t;
@@ -289,7 +300,7 @@ async fn fetch_133_member_daily_percentiles(
         for series in &precip_series {
             let mut sum = 0.0;
             let mut any = false;
-            for i in s..e {
+            for &i in &indices {
                 if let Some(p) = series.get(i).and_then(|x| *x) {
                     sum += p.max(0.0);
                     any = true;

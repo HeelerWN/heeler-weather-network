@@ -2293,7 +2293,10 @@ pub async fn fetch_nws_failover_forecast(
         wbgt_f: None,
     };
 
-    let today_date = Utc::now().format("%Y-%m-%d").to_string();
+    let now_utc = Utc::now();
+    let today_date = (now_utc + chrono::Duration::hours(solar::us_central_offset_hours_utc(now_utc) as i64))
+        .format("%Y-%m-%d")
+        .to_string();
     let fallback_solar = solar::sunrise_sunset_for_str(loc.lat, loc.lon, &today_date);
     let today = weekly.first().cloned().unwrap_or(DailyForecast {
         date: today_date,

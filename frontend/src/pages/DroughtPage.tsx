@@ -8,6 +8,8 @@ import type { DomainGeoJson, DroughtResponse, ViewMode } from '../types';
 interface Props {
   data: DroughtResponse | null;
   loading: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   dark: boolean;
   viewMode: ViewMode;
   domainGeo: DomainGeoJson | null;
@@ -23,7 +25,7 @@ const USDM_COLORS: Record<number, { color: string; label: string }> = {
   4: { color: '#730000', label: 'D4 — Exceptional Drought' },
 };
 
-export function DroughtPage({ data, loading, dark, viewMode, domainGeo, onSelectPoint, selectedPoint }: Props) {
+export function DroughtPage({ data, loading, error, onRetry, dark, viewMode, domainGeo, onSelectPoint, selectedPoint }: Props) {
   const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[480px]' : 'h-[660px]';
   const mapZoom = viewMode === 'phone' ? 6.2 : 7.0;
   return (
@@ -65,8 +67,7 @@ export function DroughtPage({ data, loading, dark, viewMode, domainGeo, onSelect
           title="Loading Arkansas Drought Monitor Outlook..."
           detail="Fetching official U.S. Drought Monitor (D0–D4) GIS polygons across Arkansas and the 50-mile border domain..."
         />
-      ) : (
-        data && (
+      ) : data ? (
           <ArkansasBaseMap
             title="Current U.S. Drought Monitor Conditions (AR + 50-Mile Buffer)"
             subtitle="Hover over any shaded drought zone for official USDM classification"
@@ -121,7 +122,28 @@ export function DroughtPage({ data, loading, dark, viewMode, domainGeo, onSelect
               </div>
             }
           />
-        )
+      ) : (
+        <div className="rounded-2xl border border-amber-500/30 bg-white dark:bg-slate-900/80 p-6 flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <p className="font-semibold text-slate-900 dark:text-white">
+              Drought Monitor map is temporarily unavailable
+            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              {error
+                ? 'The home AI workstation may be reconnecting. Please retry in a moment.'
+                : 'No U.S. Drought Monitor data returned yet.'}
+            </p>
+          </div>
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white transition cursor-pointer"
+            >
+              Retry
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

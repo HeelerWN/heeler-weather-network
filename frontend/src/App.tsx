@@ -508,11 +508,13 @@ export function App() {
   const [precipType, setPrecipType] = useState<string>('all');
   const [precipData, setPrecipData] = useState<PrecipMapResponse | null>(null);
   const [precipLoading, setPrecipLoading] = useState<boolean>(false);
+  const [precipError, setPrecipError] = useState<string | null>(null);
 
   const [severeDay, setSevereDay] = useState<1 | 2 | 3 | '4-8'>(1);
   const [severeData, setSevereData] = useState<SevereMapResponse | null>(null);
   const [severeExtendedData, setSevereExtendedData] = useState<SevereExtendedResponse | null>(null);
   const [severeLoading, setSevereLoading] = useState<boolean>(false);
+  const [severeError, setSevereError] = useState<string | null>(null);
 
   const [longRangeData, setLongRangeData] = useState<LongRangeResponse | null>(null);
   const [longRangeLoading, setLongRangeLoading] = useState<boolean>(false);
@@ -521,14 +523,22 @@ export function App() {
 
   const [droughtData, setDroughtData] = useState<DroughtResponse | null>(null);
   const [droughtLoading, setDroughtLoading] = useState<boolean>(false);
+  const [droughtError, setDroughtError] = useState<string | null>(null);
 
   const [wildfireData, setWildfireData] = useState<WildfireResponse | null>(null);
   const [wildfireLoading, setWildfireLoading] = useState<boolean>(false);
+  const [wildfireError, setWildfireError] = useState<string | null>(null);
 
   const [spaceWeatherData, setSpaceWeatherData] = useState<SpaceWeatherResponse | null>(null);
   const [spaceWeatherLoading, setSpaceWeatherLoading] = useState<boolean>(false);
 
   const [aboutData, setAboutData] = useState<AboutResponse | null>(null);
+  const [tabRetryNonce, setTabRetryNonce] = useState<number>(0);
+  const [desktopServerReady, setDesktopServerReady] = useState<boolean>(() => !isDesktopApp);
+  const tabLastFetchRef = useRef<Record<string, number>>({});
+  const droughtLoadedRef = useRef<boolean>(false);
+  const wildfireLoadedRef = useRef<boolean>(false);
+  const aboutLoadedRef = useRef<boolean>(false);
 
   useEffect(() => {
     document.documentElement.classList.add('ui-editorial');
@@ -810,37 +820,56 @@ export function App() {
     if (!isTauriDesktop()) return;
     let active = true;
     const unsubs: Array<() => void> = [];
+    const registerUnlisten = (p: Promise<() => void>) => {
+      p.then((u) => {
+        if (!active) {
+          u();
+        } else {
+          unsubs.push(u);
+        }
+      });
+    };
 
-    // Pull configured server URL from native config.json on startup
-    desktopInvoke<{ server_url: string }>('get_desktop_config').then((cfg) => {
-      if (active && cfg?.server_url) {
-        setDesktopApiBase(cfg.server_url);
-      }
-    });
+    // Pull configured server URL from native config.json BEFORE initial API fetches fire
+    desktopInvoke<{ server_url: string }>('get_desktop_config')
+      .then((cfg) => {
+        if (active && cfg?.server_url) {
+          setDesktopApiBase(cfg.server_url);
+        }
+      })
+      .finally(() => {
+        if (active) setDesktopServerReady(true);
+      });
 
-    desktopListen<string>('heeler://server-changed', (newUrl) => {
-      if (!active || !newUrl) return;
-      setDesktopApiBase(newUrl);
-      window.location.reload();
-    }).then((u) => unsubs.push(u));
+    registerUnlisten(
+      desktopListen<string>('heeler://server-changed', (newUrl) => {
+        if (!active || !newUrl) return;
+        setDesktopApiBase(newUrl);
+        window.location.reload();
+      })
+    );
 
-    desktopListen('heeler://open-radar', () => {
-      if (!active) return;
-      setActiveTab('home');
-      window.setTimeout(() => {
-        document.getElementById('live-radar-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }, 150);
-    }).then((u) => unsubs.push(u));
+    registerUnlisten(
+      desktopListen('heeler://open-radar', () => {
+        if (!active) return;
+        setActiveTab('home');
+        window.setTimeout(() => {
+          document.getElementById('live-radar-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 150);
+      })
+    );
 
-    desktopListen('heeler://refresh-alerts', () => {
-      if (!active) return;
-      api
-        .alerts()
-        .then((res) => {
-          if (active && Array.isArray(res.alerts)) setLiveAlerts(res.alerts);
-        })
-        .catch(() => {});
-    }).then((u) => unsubs.push(u));
+    registerUnlisten(
+      desktopListen('heeler://refresh-alerts', () => {
+        if (!active) return;
+        api
+          .alerts()
+          .then((res) => {
+            if (active && Array.isArray(res.alerts)) setLiveAlerts(res.alerts);
+          })
+          .catch(() => {});
+      })
+    );
 
     // Check GitHub Releases once on desktop startup & listen for tray "Check for Updates" events
     desktopInvoke<DesktopUpdateInfo | null>('get_desktop_update_status').then((info) => {
@@ -849,16 +878,18 @@ export function App() {
       }
     });
 
-    desktopListen<DesktopUpdateInfo>('heeler://update-available', (info) => {
-      if (!active || !info?.update_available) return;
-      setDesktopUpdate(info);
-      setDismissedUpdateVer(null);
-      try {
-        sessionStorage.removeItem('heeler_dismissed_update_ver');
-      } catch {
-        // ignore storage errors
-      }
-    }).then((u) => unsubs.push(u));
+    registerUnlisten(
+      desktopListen<DesktopUpdateInfo>('heeler://update-available', (info) => {
+        if (!active || !info?.update_available) return;
+        setDesktopUpdate(info);
+        setDismissedUpdateVer(null);
+        try {
+          sessionStorage.removeItem('heeler_dismissed_update_ver');
+        } catch {
+          // ignore storage errors
+        }
+      })
+    );
 
     return () => {
       active = false;
@@ -877,9 +908,10 @@ export function App() {
   }, [homeData?.location.name, homeData?.location.county, homeData?.location.lat, homeData?.location.lon]);
 
   useEffect(() => {
+    if (!desktopServerReady) return;
     api.locations().then((r) => setLocations(r.locations)).catch(console.error);
     api.domainGeoJson().then(setDomainGeo).catch(console.error);
-  }, []);
+  }, [desktopServerReady]);
 
   // First-time visitor rough location auto-detect via privacy-safe Cloudflare Edge /api/geo-hint
   // (ONLY runs when the visitor has neither a shared URL location nor a saved hometown/map pin).
@@ -920,7 +952,7 @@ export function App() {
   }, [geoInitPending]);
 
   useEffect(() => {
-    if (geoInitPending) return;
+    if (!desktopServerReady || geoInitPending) return;
     let cancelled = false;
     setHomeLoading(true);
     setHomeError(null);
@@ -954,16 +986,17 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [geoInitPending, selectedLoc, customCoords, simulateFailover]);
+  }, [desktopServerReady, geoInitPending, selectedLoc, customCoords, simulateFailover]);
 
-  // Silent 15-minute Home auto-refresh (+ immediate catch-up if tab was hidden >= 15m)
+  // Silent 5-minute Home auto-refresh (+ immediate catch-up if tab was hidden >= 5m)
+  // NOTE: Uses bypassCache=false so Cloudflare Edge absorbs viral storm-day traffic (180s Edge TTL + browser cache:'no-store').
   useEffect(() => {
-    if (!tabVisible) return;
+    if (!desktopServerReady || !tabVisible) return;
     let cancelled = false;
     const refreshSilent = () => {
       const req = customCoords
-        ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover, true, customCoords.label, customCoords.county)
-        : api.home(selectedLoc, simulateFailover, true);
+        ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover, false, customCoords.label, customCoords.county)
+        : api.home(selectedLoc, simulateFailover, false);
       req
         .then((d) => {
           if (!cancelled) {
@@ -983,7 +1016,7 @@ export function App() {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [tabVisible, selectedLoc, customCoords, simulateFailover]);
+  }, [desktopServerReady, tabVisible, selectedLoc, customCoords, simulateFailover]);
 
   // Global sticky NWS Warning Bar auto-refresh every 2 minutes across ALL tabs (paused when hidden)
   useEffect(() => {
@@ -1018,16 +1051,27 @@ export function App() {
   };
 
   useEffect(() => {
-    if (activeTab !== 'precip') return;
+    if (!desktopServerReady || activeTab !== 'precip') return;
     let cancelled = false;
+    const cacheKey = `precip:${precipTimeframe}:${precipType}:${simulateFailover}`;
     const load = (silent: boolean) => {
-      if (!silent) setPrecipLoading(true);
+      if (!silent) {
+        setPrecipLoading(true);
+        setPrecipError(null);
+      }
       api
         .precip(precipTimeframe, precipType, simulateFailover)
         .then((d) => {
-          if (!cancelled) setPrecipData(d);
+          if (!cancelled) {
+            setPrecipData(d);
+            setPrecipError(null);
+            tabLastFetchRef.current[cacheKey] = Date.now();
+          }
         })
-        .catch(console.error)
+        .catch((e) => {
+          console.error(e);
+          if (!cancelled) setPrecipError(e instanceof Error ? e.message : String(e));
+        })
         .finally(() => {
           if (!cancelled && !silent) setPrecipLoading(false);
         });
@@ -1037,27 +1081,41 @@ export function App() {
         precipData.timeframe === precipTimeframe &&
         precipData.precip_type === precipType
     );
-    load(samePrecipCached);
+    const lastTs = tabLastFetchRef.current[cacheKey] ?? 0;
+    if (!samePrecipCached || Date.now() - lastTs >= 300_000 || tabRetryNonce > 0) {
+      load(samePrecipCached);
+    }
     if (!tabVisible) return () => { cancelled = true; };
     const id = window.setInterval(() => load(true), 900_000); // Silent 15-min refresh
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [activeTab, precipTimeframe, precipType, simulateFailover, tabVisible]);
+  }, [desktopServerReady, activeTab, precipTimeframe, precipType, simulateFailover, tabVisible, tabRetryNonce]);
 
   useEffect(() => {
-    if (activeTab !== 'severe') return;
+    if (!desktopServerReady || activeTab !== 'severe') return;
     let cancelled = false;
+    const cacheKey = `severe:${severeDay}:${simulateFailover}`;
     const load = (silent: boolean) => {
-      if (!silent) setSevereLoading(true);
+      if (!silent) {
+        setSevereLoading(true);
+        setSevereError(null);
+      }
       if (severeDay === '4-8') {
         api
           .severeExtended(simulateFailover)
           .then((d) => {
-            if (!cancelled) setSevereExtendedData(d);
+            if (!cancelled) {
+              setSevereExtendedData(d);
+              setSevereError(null);
+              tabLastFetchRef.current[cacheKey] = Date.now();
+            }
           })
-          .catch(console.error)
+          .catch((e) => {
+            console.error(e);
+            if (!cancelled) setSevereError(e instanceof Error ? e.message : String(e));
+          })
           .finally(() => {
             if (!cancelled && !silent) setSevereLoading(false);
           });
@@ -1065,9 +1123,16 @@ export function App() {
         api
           .severe(simulateFailover, severeDay)
           .then((d) => {
-            if (!cancelled) setSevereData(d);
+            if (!cancelled) {
+              setSevereData(d);
+              setSevereError(null);
+              tabLastFetchRef.current[cacheKey] = Date.now();
+            }
           })
-          .catch(console.error)
+          .catch((e) => {
+            console.error(e);
+            if (!cancelled) setSevereError(e instanceof Error ? e.message : String(e));
+          })
           .finally(() => {
             if (!cancelled && !silent) setSevereLoading(false);
           });
@@ -1077,18 +1142,25 @@ export function App() {
       severeDay === '4-8'
         ? Boolean(severeExtendedData && severeExtendedData.days.length > 0)
         : Boolean(severeData && (severeData.outlook_day ?? 1) === severeDay);
-    load(sameDayCached);
+    const lastTs = tabLastFetchRef.current[cacheKey] ?? 0;
+    if (!sameDayCached || Date.now() - lastTs >= 300_000 || tabRetryNonce > 0) {
+      load(sameDayCached);
+    }
     if (!tabVisible) return () => { cancelled = true; };
     const id = window.setInterval(() => load(true), 900_000); // Silent 15-min refresh
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [activeTab, simulateFailover, severeDay, tabVisible]);
+  }, [desktopServerReady, activeTab, simulateFailover, severeDay, tabVisible, tabRetryNonce]);
 
   useEffect(() => {
-    if (activeTab !== 'longrange') return;
+    if (!desktopServerReady || activeTab !== 'longrange') return;
     let cancelled = false;
+    const locKey = customCoords
+      ? `${customCoords.lat.toFixed(2)},${customCoords.lon.toFixed(2)}`
+      : selectedLoc;
+    const cacheKey = `longrange:${locKey}:${simulateFailover}`;
     const load = (silent: boolean) => {
       if (!silent) setLongRangeLoading(true);
       const req = customCoords
@@ -1099,6 +1171,7 @@ export function App() {
           if (!cancelled) {
             setLongRangeData(d);
             setLongRangeError(null);
+            tabLastFetchRef.current[cacheKey] = Date.now();
           }
         })
         .catch((e) => {
@@ -1115,106 +1188,151 @@ export function App() {
             Math.abs(longRangeData.location.lon - customCoords.lon) < 0.08
           : longRangeData.location.id === selectedLoc)
     );
-    load(sameLocCached);
+    const lastTs = tabLastFetchRef.current[cacheKey] ?? 0;
+    if (!sameLocCached || Date.now() - lastTs >= 900_000 || longRangeRetryNonce > 0) {
+      load(sameLocCached);
+    }
     if (!tabVisible) return () => { cancelled = true; };
     const id = window.setInterval(() => load(true), 1_800_000); // Silent 30-min check for 6-hour global cycle
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [activeTab, selectedLoc, customCoords, simulateFailover, tabVisible, longRangeRetryNonce]);
+  }, [desktopServerReady, activeTab, selectedLoc, customCoords, simulateFailover, tabVisible, longRangeRetryNonce]);
 
   useEffect(() => {
-    if (activeTab !== 'drought') return;
+    if (!desktopServerReady || activeTab !== 'drought') return;
     let cancelled = false;
     const load = (silent: boolean) => {
-      if (!silent) setDroughtLoading(true);
+      if (!silent) {
+        setDroughtLoading(true);
+        setDroughtError(null);
+      }
       api
         .drought()
         .then((d) => {
-          if (!cancelled) setDroughtData(d);
+          if (!cancelled) {
+            setDroughtData(d);
+            setDroughtError(null);
+            droughtLoadedRef.current = true;
+            tabLastFetchRef.current.drought = Date.now();
+          }
         })
-        .catch(console.error)
+        .catch((e) => {
+          console.error(e);
+          if (!cancelled) setDroughtError(e instanceof Error ? e.message : String(e));
+        })
         .finally(() => {
           if (!cancelled && !silent) setDroughtLoading(false);
         });
     };
-    if (!droughtData) load(false);
+    const lastTs = tabLastFetchRef.current.drought ?? 0;
+    if (!droughtLoadedRef.current || Date.now() - lastTs >= 1_800_000 || tabRetryNonce > 0) {
+      load(droughtLoadedRef.current);
+    }
     if (!tabVisible) return () => { cancelled = true; };
     const id = window.setInterval(() => load(true), 3_600_000); // Silent 60-min refresh
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [activeTab, droughtData, tabVisible]);
+  }, [desktopServerReady, activeTab, tabVisible, tabRetryNonce]);
 
   useEffect(() => {
-    if (activeTab !== 'wildfire') return;
+    if (!desktopServerReady || activeTab !== 'wildfire') return;
     let cancelled = false;
     const load = (silent: boolean) => {
-      if (!silent) setWildfireLoading(true);
+      if (!silent) {
+        setWildfireLoading(true);
+        setWildfireError(null);
+      }
       api
         .wildfire()
         .then((d) => {
-          if (!cancelled) setWildfireData(d);
+          if (!cancelled) {
+            setWildfireData(d);
+            setWildfireError(null);
+            wildfireLoadedRef.current = true;
+            tabLastFetchRef.current.wildfire = Date.now();
+          }
         })
-        .catch(console.error)
+        .catch((e) => {
+          console.error(e);
+          if (!cancelled) setWildfireError(e instanceof Error ? e.message : String(e));
+        })
         .finally(() => {
           if (!cancelled && !silent) setWildfireLoading(false);
         });
     };
-    if (!wildfireData) load(false);
+    const lastTs = tabLastFetchRef.current.wildfire ?? 0;
+    if (!wildfireLoadedRef.current || Date.now() - lastTs >= 1_800_000 || tabRetryNonce > 0) {
+      load(wildfireLoadedRef.current);
+    }
     if (!tabVisible) return () => { cancelled = true; };
     const id = window.setInterval(() => load(true), 3_600_000); // Silent 60-min refresh
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [activeTab, wildfireData, tabVisible]);
+  }, [desktopServerReady, activeTab, tabVisible, tabRetryNonce]);
 
   useEffect(() => {
-    if (activeTab !== 'spaceweather') return;
+    if (!desktopServerReady || activeTab !== 'spaceweather') return;
     let cancelled = false;
+    const cacheKey = `spaceweather:${simulateFailover}`;
     const load = (silent: boolean) => {
       if (!silent) setSpaceWeatherLoading(true);
       api
         .spaceWeather(simulateFailover)
         .then((d) => {
-          if (!cancelled) setSpaceWeatherData(d);
+          if (!cancelled) {
+            setSpaceWeatherData(d);
+            tabLastFetchRef.current[cacheKey] = Date.now();
+          }
         })
         .catch(console.error)
         .finally(() => {
           if (!cancelled && !silent) setSpaceWeatherLoading(false);
         });
     };
-    load(Boolean(spaceWeatherData));
+    const lastTs = tabLastFetchRef.current[cacheKey] ?? 0;
+    if (!spaceWeatherData || Date.now() - lastTs >= 300_000) {
+      load(Boolean(spaceWeatherData));
+    }
     if (!tabVisible) return () => { cancelled = true; };
     const id = window.setInterval(() => load(true), 900_000); // Silent 15-min refresh
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [activeTab, simulateFailover, tabVisible]);
+  }, [desktopServerReady, activeTab, simulateFailover, tabVisible]);
 
   useEffect(() => {
-    if (activeTab !== 'about') return;
+    if (!desktopServerReady || activeTab !== 'about') return;
     let cancelled = false;
     const load = () => {
       api
         .about()
         .then((d) => {
-          if (!cancelled) setAboutData(d);
+          if (!cancelled) {
+            setAboutData(d);
+            aboutLoadedRef.current = true;
+            tabLastFetchRef.current.about = Date.now();
+          }
         })
         .catch(console.error);
     };
-    if (!aboutData) load();
+    const lastTs = tabLastFetchRef.current.about ?? 0;
+    if (!aboutLoadedRef.current || Date.now() - lastTs >= 1_800_000) {
+      load();
+    }
     if (!tabVisible) return () => { cancelled = true; };
     const id = window.setInterval(load, 3_600_000); // Silent 60-min scorecard refresh
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [activeTab, aboutData, tabVisible]);
+  }, [desktopServerReady, activeTab, tabVisible]);
 
   const currentLocObj = locations.find((l) => l.id === selectedLoc);
   const locationLabel = homeData
@@ -1718,6 +1836,8 @@ export function App() {
               <PrecipPage
                 data={precipData}
                 loading={precipLoading}
+                error={precipError}
+                onRetry={() => setTabRetryNonce((n) => n + 1)}
                 timeframe={precipTimeframe}
                 precipType={precipType}
                 onChangeTimeframe={setPrecipTimeframe}
@@ -1735,6 +1855,8 @@ export function App() {
                 data={severeData}
                 extendedData={severeExtendedData}
                 loading={severeLoading}
+                error={severeError}
+                onRetry={() => setTabRetryNonce((n) => n + 1)}
                 outlookDay={severeDay}
                 onChangeOutlookDay={setSevereDay}
                 dark={dark}
@@ -1767,6 +1889,8 @@ export function App() {
               <DroughtPage
                 data={droughtData}
                 loading={droughtLoading}
+                error={droughtError}
+                onRetry={() => setTabRetryNonce((n) => n + 1)}
                 dark={dark}
                 viewMode={effectiveViewMode}
                 domainGeo={domainGeo}
@@ -1781,6 +1905,8 @@ export function App() {
                 aqi={aqiData}
                 locationLabel={locationLabel}
                 loading={wildfireLoading}
+                error={wildfireError}
+                onRetry={() => setTabRetryNonce((n) => n + 1)}
                 dark={dark}
                 viewMode={effectiveViewMode}
                 domainGeo={domainGeo}

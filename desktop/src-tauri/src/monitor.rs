@@ -125,7 +125,11 @@ async fn run_alert_check(
         }
 
         let title = if matches_county {
-            format!("⚠ {} — {} Co., AR", alert.event, cfg.monitored_county)
+            if in_ar {
+                format!("⚠ {} — {} Co., AR", alert.event, cfg.monitored_county)
+            } else {
+                format!("⚠ {} — {} Co.", alert.event, cfg.monitored_county)
+            }
         } else {
             format!("⚠ {} (Arkansas)", alert.event)
         };

@@ -592,7 +592,7 @@ const EDGE_CSP =
   "default-src 'self'; " +
   "script-src 'self'; " +
   "style-src 'self' 'unsafe-inline'; " +
-  "img-src 'self' data: blob: https://*.tile.openstreetmap.org https://tile.openstreetmap.org https://*.basemaps.cartocdn.com https://mesonet.agron.iastate.edu https://services.swpc.noaa.gov https://www.cpc.ncep.noaa.gov https://www.wpc.ncep.noaa.gov https://www.spc.noaa.gov https://droughtmonitor.unl.edu https://cdn.star.nesdis.noaa.gov; " +
+  "img-src 'self' data: blob: https://*.tile.openstreetmap.org https://tile.openstreetmap.org https://*.basemaps.cartocdn.com https://mesonet.agron.iastate.edu https://services.swpc.noaa.gov https://mapservices.weather.noaa.gov https://www.cpc.ncep.noaa.gov https://www.wpc.ncep.noaa.gov https://www.spc.noaa.gov https://droughtmonitor.unl.edu https://cdn.star.nesdis.noaa.gov; " +
   "connect-src 'self' https://heelerwn.com https://www.heelerwn.com https://nominatim.openstreetmap.org; " +
   "font-src 'self' data:; " +
   "worker-src 'self'; " +
@@ -629,12 +629,13 @@ function normalizePathname(rawPathname: string): string {
 const ALLOWED_QUERY_PARAMS: Record<string, string[]> = {
   "/api/home": ["location", "lat", "lon", "label", "county"],
   "/api/long-range": ["location", "lat", "lon", "label", "county"],
+  "/api/aqi": ["lat", "lon"],
   "/api/precip": ["timeframe", "precip_type"],
   "/api/severe": ["day"],
   "/api/ero": ["day"],
   "/api/wssi": ["day"],
   "/api/fire-weather": ["day"],
-  "/api/radar/scans": ["site"],
+  "/api/radar/scans": ["site", "frames"],
   "/api/radar/sweep": ["site", "product", "tilt", "scan_key"],
   "/api/verification": ["days"],
   "/api/verification/storms": ["days"],
@@ -678,11 +679,10 @@ const HUB_COORDS: Record<string, { name: string; county: string; lat: number; lo
   "searcy-ar": { name: "Searcy", county: "White", lat: 35.2506, lon: -91.7363, wfo: "LZK", asos: "KSRC" },
 };
 
-function edgeCacheTtl(url: URL): number {
-  const pathname = url.pathname;
+function edgeCacheTtl(pathname: string, searchParams: URLSearchParams): number {
   if (pathname === "/api/locations" || pathname === "/api/domain-geojson") return 86400;
   if (pathname.startsWith("/api/radar/image/")) return 3600;
-  if (pathname === "/api/radar/sweep") return url.searchParams.has("scan_key") ? 1800 : 180;
+  if (pathname === "/api/radar/sweep") return searchParams.has("scan_key") ? 1800 : 180;
   if (pathname === "/api/radar/meta") return 60;
   if (pathname === "/api/radar/scans") return 90;
   if (pathname === "/api/radar/nowcast") return 300;
@@ -813,7 +813,7 @@ export default {
 
     const activeCors = corsHeadersFor(request, isRestrictedRoute || request.method === "POST");
     const cache = (caches as unknown as { default: Cache }).default;
-    const ttl = request.method === "GET" ? edgeCacheTtl(url) : 0;
+    const ttl = request.method === "GET" ? edgeCacheTtl(normPath, url.searchParams) : 0;
     const isStatic = isStaticEdgePath(normPath);
     const isManualRefresh =
       url.searchParams.has("live_refresh") || url.searchParams.has("force_refresh");
@@ -1112,6 +1112,13 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
     }
   }
   const hasCoords = hasLat && Number.isFinite(latParam) && Number.isFinite(lonParam);
+  const nearestHub = hasCoords
+    ? Object.values(HUB_COORDS).reduce((best, cand) => {
+        const dCand = (cand.lat - latParam) ** 2 + (cand.lon - lonParam) ** 2;
+        const dBest = (best.lat - latParam) ** 2 + (best.lon - lonParam) ** 2;
+        return dCand < dBest ? cand : best;
+      }, hub)
+    : hub;
   const lat = hasCoords ? latParam : hub.lat;
   const lon = hasCoords ? lonParam : hub.lon;
   const ua = env.NWS_USER_AGENT || "HeelerWeatherNetwork-Edge/1.0";
@@ -1162,10 +1169,10 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
 
   const labelParam = sanitizeLabel(url.searchParams.get("label"));
   const countyParam = sanitizeLabel(url.searchParams.get("county"));
-  const cityName = labelParam || ptData?.properties?.relativeLocation?.properties?.city || hub.name;
-  const countyName = countyParam || hub.county;
+  const cityName = labelParam || ptData?.properties?.relativeLocation?.properties?.city || nearestHub.name;
+  const countyName = countyParam || nearestHub.county;
   const stateCode = ptData?.properties?.relativeLocation?.properties?.state || "AR";
-  const wfo = ptData?.properties?.gridId || hub.wfo;
+  const wfo = ptData?.properties?.gridId || nearestHub.wfo;
 
   const hourly = hrPeriods.slice(0, 24).map((hp: any) => {
     const t = Number(hp.temperature ?? 60);
@@ -1301,7 +1308,7 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
       lat,
       lon,
       wfo,
-      asos_station: hub.asos,
+      asos_station: nearestHub.asos,
       in_arkansas: stateCode === "AR",
       region: "Cloudflare Edge Failover",
     },
@@ -1323,7 +1330,7 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
       wind_dir: String(firstHr.windDirection || "S"),
       condition: String(firstHr.shortForecast || today.condition),
       uv_index: 0,
-      observation_station: hub.asos,
+      observation_station: nearestHub.asos,
       observed_at: new Date().toISOString(),
     },
     today,

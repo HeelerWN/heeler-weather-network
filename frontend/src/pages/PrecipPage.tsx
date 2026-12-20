@@ -81,6 +81,8 @@ function effectiveRiverCat(g: RiverGauge): string {
 interface Props {
   data: PrecipMapResponse | null;
   loading: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   timeframe: string;
   precipType: string;
   onChangeTimeframe: (tf: string) => void;
@@ -260,6 +262,8 @@ interface CursorReadout {
 export function PrecipPage({
   data,
   loading,
+  error,
+  onRetry,
   timeframe,
   precipType,
   onChangeTimeframe,
@@ -846,8 +850,7 @@ export function PrecipPage({
           title={`Preparing ${tfLabel} precipitation forecast across Arkansas...`}
           detail="Computing multi-model Most-Likely & Worst-Case accumulation surfaces, WPC Excessive Rainfall & Winter Severity outlooks, 3 km NOAA REFS storm-scale rainfall, and live river gauges..."
         />
-      ) : (
-        data && (
+      ) : data ? (
           <>
             {/* Side-by-Side Full-Map Color-Filled Contour Maps */}
             <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} gap-5`}>
@@ -1090,7 +1093,28 @@ export function PrecipPage({
               )}
             </div>
           </>
-        )
+      ) : (
+        <div className="rounded-2xl border border-cyan-500/30 bg-white dark:bg-slate-900/80 p-6 flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <p className="font-semibold text-slate-900 dark:text-white">
+              Precipitation maps are temporarily unavailable
+            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              {error
+                ? 'The home AI workstation may be reconnecting. Core NWS forecasts and live warnings remain available on the Home tab.'
+                : 'No precipitation dataset returned yet. Please retry in a moment.'}
+            </p>
+          </div>
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white transition cursor-pointer"
+            >
+              Retry
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

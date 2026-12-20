@@ -23,6 +23,8 @@ interface Props {
   data: SevereMapResponse | null;
   extendedData: SevereExtendedResponse | null;
   loading: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   outlookDay: SevereOutlookSelection;
   onChangeOutlookDay: (day: SevereOutlookSelection) => void;
   dark: boolean;
@@ -753,6 +755,8 @@ export function SeverePage({
   data,
   extendedData,
   loading,
+  error,
+  onRetry,
   outlookDay,
   onChangeOutlookDay,
   dark,
@@ -1690,8 +1694,7 @@ export function SeverePage({
           title={`Preparing Day ${outlookDay} Severe Weather Outlook across Arkansas...`}
           detail="Analyzing official NOAA SPC convective outlooks, Mesoscale Discussions, UCAR GFS/RAP CAPE & helicity, 3 km NOAA REFS supercell rotation swaths, and local AI severe discussion..."
         />
-      ) : (
-        data && (
+      ) : data ? (
           <>
             {/* Day 1 & Day 2: Three Dedicated Maps (Tornado, Damaging Wind, Hail) · Day 3: Combined Severe Probability Map */}
             {effectiveDay === 3 ? (
@@ -1883,7 +1886,28 @@ export function SeverePage({
               )}
             </div>
           </>
-        )
+      ) : (
+        <div className="rounded-2xl border border-rose-500/30 bg-white dark:bg-slate-900/80 p-6 flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <p className="font-semibold text-slate-900 dark:text-white">
+              Severe outlook maps are temporarily unavailable
+            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              {error
+                ? 'The home AI workstation may be reconnecting. Official NWS warnings and live radar remain available on the Home tab.'
+                : 'No severe outlook dataset returned yet. Please retry in a moment.'}
+            </p>
+          </div>
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition cursor-pointer"
+            >
+              Retry
+            </button>
+          )}
+        </div>
       )}
       </>
       )}
