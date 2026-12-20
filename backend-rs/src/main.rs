@@ -898,14 +898,14 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 // Pre-warm native 3 km NOAA REFS (14-member storm-scale ensemble) before Precip/Severe so visitors get instant cached hits
                 let _ = services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir).await;
                 for sev_day in [1u8, 2u8, 3u8] {
-                    let sev_key = format!("severe:day{}:false:{}", sev_day, dp);
+                    let sev_key = format!("severe:v2:day{}:false:{}", sev_day, dp);
                     if !(tick_count == 0 && state.cache.get_fresh::<Value>(&sev_key).is_some()) {
                         if let Ok(s) = build_severe_response(&state, sev_day, false).await {
                             state.cache.set(&sev_key, &s, 10900);
                         }
                     }
                 }
-                let ext_key = format!("severe_extended:v3:false:{}", dp);
+                let ext_key = format!("severe_extended:v4:false:{}", dp);
                 if !(tick_count == 0 && state.cache.get_fresh::<Value>(&ext_key).is_some()) {
                     if let Ok(ext) = build_severe_extended_response(&state, false).await {
                         state.cache.set(&ext_key, &ext, 10900);
@@ -2489,8 +2489,8 @@ async fn severe_handler(
     let allow_simulate_down = !is_proxied_request(&headers) && q.simulate_ai_down;
     let day = q.day.unwrap_or(1).clamp(1, 3);
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
-    let cache_key = format!("severe:day{}:{}:{}", day, allow_simulate_down, dp);
-    let prefix = format!("severe:day{}:{}:", day, allow_simulate_down);
+    let cache_key = format!("severe:v2:day{}:{}:{}", day, allow_simulate_down, dp);
+    let prefix = format!("severe:v2:day{}:{}:", day, allow_simulate_down);
     if let Some(mut cached) = state.cache.get_fresh::<SevereMapResponse>(&cache_key) {
         if day == 1 {
             // Keep active SPC Mesoscale Discussions fresh (10-min TTL) without re-running Ollama
@@ -2563,8 +2563,8 @@ async fn severe_extended_handler(
 ) -> impl IntoResponse {
     let allow_simulate_down = !is_proxied_request(&headers) && q.simulate_ai_down;
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
-    let cache_key = format!("severe_extended:v3:{}:{}", allow_simulate_down, dp);
-    let prefix = format!("severe_extended:v3:{}:", allow_simulate_down);
+    let cache_key = format!("severe_extended:v4:{}:{}", allow_simulate_down, dp);
+    let prefix = format!("severe_extended:v4:{}:", allow_simulate_down);
     if let Some(cached) = state.cache.get_fresh::<models::SevereExtendedResponse>(&cache_key) {
         return (StatusCode::OK, Json(json!(cached)));
     }
@@ -3103,7 +3103,7 @@ async fn build_severe_extended_response(
 
             if loc.in_arkansas {
                 ar_spc_max = ar_spc_max.max(spc_prob);
-                ar_heeler_max = ar_heeler_max.max(combined);
+                ar_heeler_max = ar_heeler_max.max(heeler_ing_prob);
                 if let Some(m) = ev_euro { ar_euro_max = ar_euro_max.max(m.prob_pct); }
                 if let Some(m) = ev_gfs { ar_gfs_max = ar_gfs_max.max(m.prob_pct); }
                 if let Some(m) = ev_gem { ar_gem_max = ar_gem_max.max(m.prob_pct); }
@@ -3541,6 +3541,274 @@ fn extract_domain_freezing_level_ft(state: &Arc<AppState>, day: u8) -> Option<i3
     Some(((avg_ft / 100.0).round() * 100.0) as i32)
 }
 
+fn format_ct_hour_single(hr: usize) -> String {
+    let h = hr % 24;
+    let h12 = match h % 12 {
+        0 => 12,
+        x => x,
+    };
+    let ampm = if h < 12 { "AM" } else { "PM" };
+    format!("{} {} CT", h12, ampm)
+}
+
+fn score_independent_day13_hazards(
+    day: u8,
+    score: f64,
+    cape: f64,
+    shear: f64,
+    dew: f64,
+    gust: f64,
+    precip: f64,
+    frz_ft: f64,
+    refs_uh25: u8,
+    refs_uh75: u8,
+    refs_maxref50: u8,
+    refs_hlcy200: u8,
+) -> (u8, u8, u8, u8, u8, u8) {
+    let q5 = services::ensemble::quantize_5pct;
+    let inten = |p: u8, t1: u8, t2: u8, t3: u8| -> u8 {
+        if p == 0 {
+            0
+        } else if p >= t3 {
+            3
+        } else if p >= t2 {
+            2
+        } else if p >= t1 {
+            1
+        } else {
+            0
+        }
+    };
+
+    if day == 3 {
+        // Day 3 Combined Severe Probability (100% independent Heeler 3-center model signal)
+        let mut raw: f64 = if score >= 88.0 {
+            45.0
+        } else if score >= 75.0 {
+            30.0
+        } else if score >= 60.0 {
+            20.0
+        } else if score >= 45.0 {
+            15.0
+        } else if score >= 25.0 {
+            10.0
+        } else if score >= 10.0 {
+            5.0
+        } else {
+            0.0
+        };
+        if gust >= 55.0 && cape >= 500.0 && precip >= 0.05 {
+            raw = raw.max(25.0);
+        } else if gust >= 45.0 && cape >= 300.0 && precip >= 0.05 {
+            raw = raw.max(10.0);
+        }
+        let comb_p = q5(raw);
+        let comb_i = inten(comb_p, 5, 15, 30);
+        return (0, 0, comb_p, comb_i, 0, 0);
+    }
+
+    // Days 1–2: Independent Heeler Tornado, Damaging Wind, and Hail probabilities
+    let conv_active = (cape >= 250.0 || (dew >= 57.0 && shear >= 42.0)) && precip >= 0.04;
+
+    // 1. Tornado (CAPE/HSLC + deep-layer shear + moisture + 3 km REFS supercell rotation)
+    let mut torn_raw = 0.0_f64;
+    if score >= 78.0 && shear >= 42.0 && dew >= 62.0 {
+        torn_raw = 20.0;
+    } else if score >= 58.0 && shear >= 36.0 && dew >= 60.0 {
+        torn_raw = 10.0;
+    } else if score >= 32.0 && shear >= 32.0 && dew >= 57.0 {
+        torn_raw = 5.0;
+    }
+    if refs_uh75 >= 25 && refs_hlcy200 >= 30 {
+        torn_raw = torn_raw.max(25.0);
+    } else if refs_uh75 >= 10 && refs_hlcy200 >= 20 {
+        torn_raw = torn_raw.max(15.0);
+    } else if refs_uh25 >= 25 && refs_hlcy200 >= 20 {
+        torn_raw = torn_raw.max(10.0);
+    } else if refs_uh25 >= 15 && shear >= 32.0 && dew >= 56.0 {
+        torn_raw = torn_raw.max(5.0);
+    }
+    let torn_p = q5(torn_raw);
+    let torn_i = inten(torn_p, 5, 15, 30);
+
+    // 2. Damaging Wind (gusts + convective score + 3 km REFS intense cores)
+    let mut wind_raw: f64 = if score >= 82.0 {
+        40.0
+    } else if score >= 62.0 {
+        25.0
+    } else if score >= 42.0 {
+        15.0
+    } else if score >= 24.0 {
+        10.0
+    } else if score >= 12.0 {
+        5.0
+    } else {
+        0.0
+    };
+    if gust >= 58.0 {
+        wind_raw = wind_raw.max(45.0);
+    } else if gust >= 48.0 && conv_active {
+        wind_raw = wind_raw.max(25.0);
+    } else if gust >= 40.0 && conv_active {
+        wind_raw = wind_raw.max(10.0);
+    }
+    if refs_maxref50 >= 50 && conv_active {
+        wind_raw = wind_raw.max(25.0);
+    } else if refs_maxref50 >= 30 && conv_active {
+        wind_raw = wind_raw.max(15.0);
+    } else if refs_maxref50 >= 15 && conv_active {
+        wind_raw = wind_raw.max(5.0);
+    }
+    let wind_p = q5(wind_raw);
+    let wind_i = inten(wind_p, 5, 25, 45);
+
+    // 3. Hail (CAPE + shear + favorable freezing level + 3 km REFS updrafts)
+    let favorable_frz = frz_ft <= 12_500.0;
+    let mut hail_raw = 0.0_f64;
+    if conv_active && cape >= 2000.0 && shear >= 32.0 && favorable_frz {
+        hail_raw = 30.0;
+    } else if conv_active && cape >= 1200.0 && shear >= 28.0 && favorable_frz {
+        hail_raw = 15.0;
+    } else if conv_active && cape >= 750.0 && shear >= 25.0 {
+        hail_raw = 10.0;
+    } else if conv_active && cape >= 450.0 && (favorable_frz || shear >= 30.0) {
+        hail_raw = 5.0;
+    }
+    if refs_uh25 >= 25 && refs_maxref50 >= 30 && cape >= 500.0 {
+        hail_raw = hail_raw.max(15.0);
+    } else if refs_uh25 >= 15 && cape >= 400.0 {
+        hail_raw = hail_raw.max(5.0);
+    }
+    let hail_p = q5(hail_raw);
+    let hail_i = inten(hail_p, 5, 20, 40);
+
+    (torn_p, torn_i, wind_p, wind_i, hail_p, hail_i)
+}
+
+async fn build_independent_day13_severe_points(
+    state: &Arc<AppState>,
+    day: u8,
+    spc: &services::spc::SpcBundle,
+    refs_snap: Option<&services::refs::Refs3kmSnapshot>,
+    frz_ft_opt: Option<i32>,
+) -> Option<(Vec<SeverePoint>, Vec<String>)> {
+    let locs = domain_locations();
+    let lats: String = locs
+        .iter()
+        .map(|l| format!("{:.2}", l.lat))
+        .collect::<Vec<_>>()
+        .join(",");
+    let lons: String = locs
+        .iter()
+        .map(|l| format!("{:.2}", l.lon))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let (euro_opt, gfs_opt, gem_opt) = tokio::join!(
+        fetch_open_meteo_9d_severe(state, "ecmwf", "severe_ext_ecmwf:v1", &lats, &lons),
+        fetch_open_meteo_9d_severe(state, "gfs", "severe_ext_gfs:v1", &lats, &lons),
+        fetch_open_meteo_9d_severe(state, "gem", "severe_ext_gem:v1", &lats, &lons),
+    );
+
+    let euro_arr = euro_opt.as_ref().and_then(|v| v.as_array()).filter(|a| a.len() >= locs.len());
+    let gfs_arr = gfs_opt.as_ref().and_then(|v| v.as_array()).filter(|a| a.len() >= locs.len());
+    let gem_arr = gem_opt.as_ref().and_then(|v| v.as_array()).filter(|a| a.len() >= locs.len());
+
+    let mut used = Vec::new();
+    if euro_arr.is_some() { used.push("ECMWF IFS (Euro)".to_string()); }
+    if gfs_arr.is_some() { used.push("NOAA GFS".to_string()); }
+    if gem_arr.is_some() { used.push("Canadian GEM".to_string()); }
+    if used.is_empty() {
+        return None;
+    }
+
+    let now_u = chrono::Utc::now();
+    let ct_off = services::solar::us_central_offset_hours_utc(now_u);
+    let mut base_day_ct = (now_u + chrono::Duration::hours(ct_off as i64)).date_naive();
+    if chrono::Timelike::hour(&now_u) < 10 {
+        base_day_ct -= chrono::Duration::days(1);
+    }
+    let fallback_date = (base_day_ct + chrono::Duration::days((day as i64) - 1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let date_iso = extract_spc_valid_date_iso(&spc.cat)
+        .or_else(|| extract_spc_valid_date_iso(&spc.wind))
+        .unwrap_or(fallback_date);
+    let fallback_hr_start = ((day as usize).saturating_sub(1)) * 24;
+    let frz_ft = frz_ft_opt.unwrap_or(12_000) as f64;
+
+    let mut out = Vec::with_capacity(locs.len());
+    for (loc_idx, loc) in locs.iter().enumerate() {
+        let spc_pt = services::spc::evaluate_point(spc, loc.lat, loc.lon);
+
+        let eval_at = |arr: Option<&Vec<Value>>| -> Option<ModelDayPointEval> {
+            let h = arr?.get(loc_idx)?.get("hourly")?.as_object()?;
+            let (hr_s, hr_e) = find_convective_day_window(h, &date_iso, fallback_hr_start);
+            Some(evaluate_model_day_point(h, hr_s, hr_e))
+        };
+        let ev_euro = eval_at(euro_arr);
+        let ev_gfs = eval_at(gfs_arr);
+        let ev_gem = eval_at(gem_arr);
+        let (score, max_cape, max_shear, max_dew, max_gust, sum_precip, best_hr) =
+            blend_three_center_scores(ev_euro, ev_gfs, ev_gem);
+
+        let cm = refs_snap.and_then(|s| s.cities.get(&loc.id));
+        let (uh25, uh75, maxref50, hlcy200) = match (day, cm, refs_snap.map(|s| s.has_day2).unwrap_or(false)) {
+            (1, Some(c), _) => (c.uh25_d1, c.uh75_d1, c.maxref50_d1, c.hlcy200_d1),
+            (2, Some(c), true) => (c.uh25_d2, c.uh75_d2, c.maxref50_d2, c.hlcy200_d2),
+            _ => (0, 0, 0, 0),
+        };
+
+        let (torn_p, torn_i, wind_p, wind_i, hail_p, hail_i) = score_independent_day13_hazards(
+            day, score, max_cape, max_shear, max_dew, max_gust, sum_precip, frz_ft, uh25, uh75, maxref50, hlcy200,
+        );
+
+        let has_signal = torn_p >= 5 || wind_p >= 5 || hail_p >= 5;
+        let (arrival_time, end_time) = if has_signal {
+            if let Some(rel_hr) = best_hr {
+                // Convective day starts at 06:00 CT
+                let ct_hr = (6 + rel_hr) % 24;
+                (
+                    Some(format_ct_hour_single((ct_hr + 22) % 24)),
+                    Some(format_ct_hour_single((ct_hr + 2) % 24)),
+                )
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        out.push(SeverePoint {
+            id: loc.id.clone(),
+            name: loc.name.clone(),
+            state: loc.state.clone(),
+            lat: loc.lat,
+            lon: loc.lon,
+            in_arkansas: loc.in_arkansas,
+            tornado_prob_pct: torn_p,
+            tornado_intensity: torn_i,
+            wind_prob_pct: wind_p,
+            wind_intensity: wind_i,
+            hail_prob_pct: hail_p,
+            hail_intensity: hail_i,
+            arrival_time,
+            end_time,
+            spc_category: spc_pt.category,
+            peak_cape_jkg: max_cape.round() as i32,
+            peak_gust_mph: max_gust.round() as i32,
+            refs_uh25_pct: None,
+            refs_uh75_pct: None,
+            refs_uh150_pct: None,
+            refs_maxref50_pct: None,
+            refs_cape1000_pct: None,
+            refs_hlcy200_pct: None,
+        });
+    }
+
+    Some((out, used))
+}
+
 async fn build_severe_response(
     state: &Arc<AppState>,
     day: u8,
@@ -3552,6 +3820,13 @@ async fn build_severe_response(
         get_cached_spc_mds(state).await
     } else {
         Vec::new()
+    };
+    let refs_snap = if day <= 2 {
+        services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir)
+            .await
+            .ok()
+    } else {
+        None
     };
 
     let synthesize_from_spc = |spc_bundle: &services::spc::SpcBundle| -> Vec<SeverePoint> {
@@ -3588,30 +3863,39 @@ async fn build_severe_response(
             .collect()
     };
 
-    let (mut points, ucar_frz_ft, severe_source) = if day == 1 {
-        // Tier 1 (Primary): Official NOAA/NCEP GFS 0.25° via UCAR/NSF THREDDS (zero Open-Meteo quota)
-        match services::ensemble::fetch_ucar_gfs_domain_severe(&state.http, &state.cache, &spc).await {
-            Ok((pts, frz)) => (pts, frz, "ucar_gfs"),
-            Err(e_ucar) => {
-                warn!(
-                    "UCAR THREDDS NOAA GFS severe unavailable ({}); falling back to Tier-2 Open-Meteo multi-model.",
-                    e_ucar
-                );
-                match services::ensemble::fetch_domain_spatial_severe(&state.http, &state.cache, &spc).await {
-                    Ok(pts) => (pts, None, "open_meteo"),
-                    Err(e_om) => {
-                        warn!(
-                            "Tier-2 Open-Meteo spatial severe also unavailable ({}); synthesizing points directly from live NOAA SPC Day 1 polygons.",
-                            e_om
-                        );
-                        (synthesize_from_spc(&spc), None, "spc_only")
+    let pre_frz_ft = extract_domain_freezing_level_ft(state, day);
+
+    // Primary for ALL Days 1–3: True independent Heeler 3-Center Ensemble (ECMWF IFS + NOAA GFS + Canadian GEM)
+    // + 3 km NOAA REFS on Days 1–2 — NEVER echoes Official NWS SPC polygons into Heeler's model layer!
+    let (mut points, ucar_frz_ft, severe_source, three_center_models) =
+        if let Some((pts, used_models)) =
+            build_independent_day13_severe_points(state, day, &spc, refs_snap.as_ref(), pre_frz_ft).await
+        {
+            (pts, None, "three_center", used_models)
+        } else if day == 1 {
+            // Tier-2 fallback on Day 1: Official NOAA/NCEP GFS 0.25° via UCAR/NSF THREDDS
+            match services::ensemble::fetch_ucar_gfs_domain_severe(&state.http, &state.cache, &spc).await {
+                Ok((pts, frz)) => (pts, frz, "ucar_gfs", Vec::new()),
+                Err(e_ucar) => {
+                    warn!(
+                        "UCAR THREDDS NOAA GFS severe unavailable ({}); falling back to Open-Meteo spatial severe.",
+                        e_ucar
+                    );
+                    match services::ensemble::fetch_domain_spatial_severe(&state.http, &state.cache, &spc).await {
+                        Ok(pts) => (pts, None, "open_meteo", Vec::new()),
+                        Err(e_om) => {
+                            warn!(
+                                "All NWP severe models unavailable ({}); falling back to live NOAA SPC Day 1 polygons.",
+                                e_om
+                            );
+                            (synthesize_from_spc(&spc), None, "spc_only", Vec::new())
+                        }
                     }
                 }
             }
-        }
-    } else {
-        (synthesize_from_spc(&spc), None, "spc_outlook")
-    };
+        } else {
+            (synthesize_from_spc(&spc), None, "spc_outlook", Vec::new())
+        };
 
     // Detect official SPC Hatched Significant Severe areas across Arkansas + 50-mile buffer
     let mut sig_torn = false;
@@ -3710,13 +3994,21 @@ async fn build_severe_response(
             max_cape,
             srh_0_1km.unwrap_or(0)
         )
+    } else if day > 1 && severe_source == "spc_outlook" {
+        let frz_str = freezing_level_ft
+            .map(|f| format!(" Mid-level freezing level near {} ft AGL.", f))
+            .unwrap_or_default();
+        format!(
+            "Official NOAA SPC Day {} Convective Outlook across Arkansas.{}",
+            day, frz_str
+        )
     } else if day > 1 {
         let frz_str = freezing_level_ft
             .map(|f| format!(" Mid-level freezing level near {} ft AGL.", f))
             .unwrap_or_default();
         format!(
-            "Official NOAA SPC Day {} Convective Outlook across Arkansas + 50-mile buffer.{}",
-            day, frz_str
+            "Heeler 3-Center Ensemble (Euro IFS · GFS · GEM) Day {} diagnostics: peak CAPE {} J/kg ({}), peak gusts {} mph.{} Official NOAA SPC Day {} outlook is shown alongside for comparison.",
+            day, max_cape, cape_label.to_lowercase(), max_gust, frz_str, day
         )
     } else if max_cape >= 1000 {
         let frz_str = freezing_level_ft
@@ -3766,13 +4058,6 @@ async fn build_severe_response(
         environment_note,
     });
 
-    let refs_snap = if day <= 2 {
-        services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir)
-            .await
-            .ok()
-    } else {
-        None
-    };
     if let Some(ref snap) = refs_snap {
         for p in &mut points {
             if let Some(cm) = snap.cities.get(&p.id) {
@@ -3821,13 +4106,13 @@ async fn build_severe_response(
         )
     } else if day == 3 {
         format!(
-            "SPC Day 3 Convective Outlook for Arkansas + 50mi: Peak combined severe probability {}%.",
-            max_w
+            "Day 3 Severe Outlook across Arkansas: Independent Heeler 3-Center Ensemble peak severe probability {}% (peak CAPE {} J/kg, peak gusts {} mph), compared alongside Official NOAA SPC Day 3 outlook.",
+            max_w, max_cape, max_gust
         )
     } else {
         format!(
-            "SPC Day 2 Convective Outlook for Arkansas + 50mi: Peak Tornado {}%, Wind {}%, Hail {}%.{}",
-            max_t, max_w, max_h, refs_severe_note
+            "Day 2 Severe Outlook across Arkansas: Independent Heeler 3-Center Ensemble peak Tornado {}%, Wind {}%, Hail {}% (peak CAPE {} J/kg, peak gusts {} mph), compared alongside Official NOAA SPC Day 2 outlook.{}",
+            max_t, max_w, max_h, max_cape, max_gust, refs_severe_note
         )
     };
 
@@ -3852,20 +4137,25 @@ async fn build_severe_response(
             ),
         };
 
-    let mut models_used = vec![format!("SPC Day {} Outlooks", day)];
+    let mut models_used = vec![format!("SPC Day {} Outlooks (Reference)", day)];
+    match severe_source {
+        "three_center" => {
+            for m in three_center_models {
+                models_used.push(m);
+            }
+        }
+        "ucar_gfs" => {
+            models_used.push("NOAA GFS 0.25° (UCAR THREDDS)".into());
+        }
+        "open_meteo" => {
+            models_used.push("NOAA GFS+HRRR".into());
+            models_used.push("ECMWF IFS (Euro)".into());
+            models_used.push("DWD ICON".into());
+        }
+        _ => {}
+    }
     if day == 1 {
         models_used.push("SPC Mesoscale Discussions".into());
-        match severe_source {
-            "ucar_gfs" => {
-                models_used.push("NOAA GFS 0.25° (UCAR THREDDS Primary)".into());
-            }
-            "open_meteo" => {
-                models_used.push("NOAA GFS+HRRR (Tier-2 Backup)".into());
-                models_used.push("ECMWF IFS (Euro)".into());
-                models_used.push("DWD ICON".into());
-            }
-            _ => {}
-        }
         if let Some(ref sounding) = klzk_raob {
             models_used.push(format!("Live {} Balloon Sounding (RAOB)", sounding.station_id));
         }
