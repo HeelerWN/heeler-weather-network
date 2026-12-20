@@ -160,17 +160,75 @@ function pointInPolygons(lon: number, lat: number, polygons: GeoPolygonCoords[])
   return false;
 }
 
+// Major Arkansas city label centers so floating NWS SPC & Heeler pills avoid colliding with town names
+const AR_MAJOR_LABEL_ANCHORS: [number, number][] = [
+  [34.75, -92.10], // Little Rock (shifted slightly east for right-anchored text)
+  [35.09, -91.75], // Beebe
+  [34.23, -91.85], // Pine Bluff
+  [34.50, -92.85], // Hot Springs
+  [35.28, -92.95], // Russellville
+  [35.39, -94.20], // Fort Smith
+  [36.06, -93.95], // Fayetteville
+  [36.23, -92.95], // Harrison
+  [35.84, -90.55], // Jonesboro
+  [33.63, -91.62], // Monticello
+  [33.21, -92.48], // El Dorado
+  [33.44, -93.85], // Texarkana
+];
+
+function pickCleanArkansasAnchor(
+  candidates: [number, number][],
+  usedAnchors: [number, number][]
+): [number, number] | null {
+  if (candidates.length === 0) return null;
+
+  let avgLat = 0;
+  let avgLon = 0;
+  for (const [lat, lon] of candidates) {
+    avgLat += lat;
+    avgLon += lon;
+  }
+  avgLat /= candidates.length;
+  avgLon /= candidates.length;
+
+  let best = candidates[0];
+  let bestScore = -Infinity;
+  for (const [lat, lon] of candidates) {
+    // Prefer points near the interior centroid while staying well clear of city text and other pills
+    const distCentroid = Math.hypot(lat - avgLat, (lon - avgLon) * 0.82);
+    let minCityDist = Infinity;
+    for (const [cLat, cLon] of AR_MAJOR_LABEL_ANCHORS) {
+      const d = Math.hypot((lat - cLat) * 1.15, (lon - cLon) * 0.72);
+      if (d < minCityDist) minCityDist = d;
+    }
+    let minPillDist = Infinity;
+    for (const [pLat, pLon] of usedAnchors) {
+      const d = Math.hypot((lat - pLat) * 1.15, (lon - pLon) * 0.65);
+      if (d < minPillDist) minPillDist = d;
+    }
+    const cityPenalty = minCityDist < 0.38 ? (0.38 - minCityDist) * 10.0 : 0;
+    const pillPenalty = minPillDist < 0.55 ? (0.55 - minPillDist) * 16.0 : 0;
+    const score = -distCentroid * 0.65 - cityPenalty - pillPenalty;
+    if (score > bestScore) {
+      bestScore = score;
+      best = [lat, lon];
+    }
+  }
+  return best;
+}
+
 function findSpcArkansasBadgeAnchor(
   feat: NormalizedSpcFeature,
-  higherFeatures: NormalizedSpcFeature[]
+  higherFeatures: NormalizedSpcFeature[],
+  usedAnchors: [number, number][]
 ): [number, number] | null {
   const hits: [number, number][] = [];
-  const latMin = 33.15;
-  const latMax = 36.35;
-  const lonMin = -94.45;
-  const lonMax = -90.05;
-  const rows = 13;
-  const cols = 16;
+  const latMin = 33.20;
+  const latMax = 36.30;
+  const lonMin = -94.35;
+  const lonMax = -90.15;
+  const rows = 15;
+  const cols = 18;
 
   for (let r = 0; r < rows; r++) {
     const lat = latMin + ((r + 0.5) / rows) * (latMax - latMin);
@@ -181,37 +239,36 @@ function findSpcArkansasBadgeAnchor(
       hits.push([lat, lon]);
     }
   }
-  if (hits.length === 0) return null;
-
-  let avgLat = 0;
-  let avgLon = 0;
-  for (const [lat, lon] of hits) {
-    avgLat += lat;
-    avgLon += lon;
-  }
-  avgLat /= hits.length;
-  avgLon /= hits.length;
-
-  let best = hits[0];
-  let bestD2 = Infinity;
-  for (const h of hits) {
-    const dLat = h[0] - avgLat;
-    const dLon = h[1] - avgLon;
-    const d2 = dLat * dLat + dLon * dLon;
-    if (d2 < bestD2) {
-      bestD2 = d2;
-      best = h;
-    }
-  }
-  return best;
+  return pickCleanArkansasAnchor(hits, usedAnchors);
 }
 
-// Clean, zero-stripe Official NWS SPC polygon renderer:
-// - Compare mode (over Heeler shaded fills): crisp dark-haloed white dashed OUTLINE ONLY (no stripes, no competing fill!)
-// - NWS SPC Only mode: classic familiar NOAA SPC translucent solid fill (green 5%, gold 15%, orange 30%, red 45%) + clean border
+interface FloatingMapPill {
+  lat: number;
+  lon: number;
+  tag: string;
+  accentHex: string;
+}
+
+function addRetinaModelPill(pill: FloatingMapPill, grp: L.LayerGroup) {
+  L.marker([pill.lat, pill.lon], {
+    pane: 'alertPane',
+    interactive: false,
+    icon: L.divIcon({
+      className: 'heeler-model-pill',
+      html: `<div style="display:inline-flex;align-items:center;gap:5px;white-space:nowrap;padding:2px 7px;border-radius:6px;background:rgba(9,13,22,0.94);border:1.6px solid ${pill.accentHex};box-shadow:0 2px 6px rgba(0,0,0,0.55);color:#ffffff;font:800 10.5px/1.2 system-ui,sans-serif;letter-spacing:0.01em;transform:translate(-50%,-50%);"><span style="width:7px;height:7px;border-radius:2px;background:${pill.accentHex};display:inline-block;flex-shrink:0;"></span><span>${escapeHtml(pill.tag)}</span></div>`,
+      iconSize: [0, 0],
+      iconAnchor: [0, 0],
+    }),
+  }).addTo(grp);
+}
+
+// Clean Official NWS SPC polygon renderer (zero stripes):
+// - Compare mode: soft translucent SPC tier tint (13%) + vivid dark-haloed COLORED dashed outline so you see NWS color AND Heeler's fill clearly
+// - NWS SPC Only mode: classic NOAA SPC shaded fill (green 5%, gold 15%, orange 30%, red 45%) + solid colored border
 function renderOfficialSpcPolygons(
   spcLayer: any,
   soloMode: boolean,
+  usedAnchors: [number, number][],
   grp: L.LayerGroup
 ) {
   const features = normalizeSpcFeatures(spcLayer);
@@ -222,25 +279,31 @@ function renderOfficialSpcPolygons(
     features: features.map((f) => f.rawFeature),
   } as any;
 
-  // 1. In NWS SPC Only mode, render clean classic NOAA SPC shaded polygons (zero stripes)
-  if (soloMode) {
-    L.geoJSON(validGeoJson, {
-      pane: 'surfacePane',
-      interactive: false,
-      style: (feat: any) => {
-        const dn = Number(feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
-        const tier = spcTierStyle(dn);
-        return {
-          color: tier.hex,
-          weight: 0,
-          fillColor: tier.hex,
-          fillOpacity: dn >= 30 ? 0.34 : dn >= 15 ? 0.28 : 0.22,
-        };
-      },
-    }).addTo(grp);
-  }
+  // 1. Translucent SPC color fill (soft 13% tint in Compare mode so Heeler shines through; richer 26–34% in NWS SPC Only)
+  L.geoJSON(validGeoJson, {
+    pane: 'surfacePane',
+    interactive: false,
+    style: (feat: any) => {
+      const dn = Number(feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
+      const tier = spcTierStyle(dn);
+      return {
+        color: tier.hex,
+        weight: 0,
+        fillColor: tier.hex,
+        fillOpacity: soloMode
+          ? dn >= 30
+            ? 0.34
+            : dn >= 15
+            ? 0.28
+            : 0.22
+          : dn >= 30
+          ? 0.16
+          : 0.12,
+      };
+    },
+  }).addTo(grp);
 
-  // 2. Vector-sharp double-stroke outline: thick dark casing + crisp bright dashed line
+  // 2. Vector-sharp double-stroke outline: thick dark casing + vivid SPC-tier COLORED dashed border
   L.geoJSON(validGeoJson, {
     pane: 'alertPane',
     interactive: false,
@@ -248,8 +311,8 @@ function renderOfficialSpcPolygons(
       const dn = Number(feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
       return {
         color: '#090d16',
-        weight: dn >= 15 ? 6.0 : 4.8,
-        opacity: 0.90,
+        weight: dn >= 15 ? 6.4 : 5.2,
+        opacity: 0.92,
         fillOpacity: 0,
       };
     },
@@ -262,21 +325,22 @@ function renderOfficialSpcPolygons(
       const dn = Number(feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
       const tier = spcTierStyle(dn);
       return {
-        color: soloMode ? tier.hex : '#ffffff',
-        weight: dn >= 15 ? 3.0 : 2.2,
-        dashArray: soloMode ? undefined : dn >= 15 ? '11 7' : '7 7',
-        opacity: 0.98,
+        color: tier.hex,
+        weight: dn >= 15 ? 3.2 : 2.4,
+        dashArray: soloMode ? undefined : dn >= 15 ? '11 6' : '8 6',
+        opacity: 1.0,
         fillOpacity: 0,
       };
     },
   }).addTo(grp);
 
-  // 3. Explicit floating "NWS SPC XX%" pill badge inside each SPC band covering Arkansas
+  // 3. Explicit floating Retina "NWS SPC XX%" pill badge inside each SPC band covering Arkansas
   features.forEach((feat, idx) => {
     const higher = features.slice(idx + 1);
-    const anchor = findSpcArkansasBadgeAnchor(feat, higher);
+    const anchor = findSpcArkansasBadgeAnchor(feat, higher, usedAnchors);
     if (!anchor) return;
-    const pillBorder = soloMode ? `1.5px solid ${feat.tierHex}` : '1.5px dashed #ffffff';
+    usedAnchors.push(anchor);
+    const pillBorder = soloMode ? `1.6px solid ${feat.tierHex}` : `1.6px dashed ${feat.tierHex}`;
     L.marker(anchor, {
       pane: 'alertPane',
       interactive: false,
@@ -291,11 +355,12 @@ function renderOfficialSpcPolygons(
 }
 
 // Renders continuous Web-Mercator area probability polygons + crisp marching-squares contour
-// outlines across the entire affected Arkansas + 50-mile region (no isolated town circles).
+// outlines across Arkansas (returning separate Retina DOM pill anchors so labels are never blurry!).
 function buildDay13HazardContourUrl(
   points: SeverePoint[],
-  hazard: 'tornado' | 'wind' | 'hail'
-): string | null {
+  hazard: 'tornado' | 'wind' | 'hail',
+  usedAnchors: [number, number][]
+): { url: string; pills: FloatingMapPill[] } | null {
   if (typeof document === 'undefined' || points.length === 0) return null;
 
   const getVal = (p: SeverePoint): number =>
@@ -321,7 +386,7 @@ function buildDay13HazardContourUrl(
   const pVal = points.map(getVal);
   const nPts = points.length;
 
-  // 1. Smooth IDW scalar field (104×82) in exact Web Mercator Y across all AR + border stations
+  // 1. Smooth mesoscale IDW scalar field (104×82) in exact Web Mercator Y (~18mi smoothing avoids pinholes)
   const gw = 104;
   const gh = 82;
   const grid = new Float32Array(gw * gh);
@@ -335,7 +400,7 @@ function buildDay13HazardContourUrl(
         const dLat = lat - pLat[i];
         const dLon = (lon - pLon[i]) * cosLat;
         const d2 = dLat * dLat + dLon * dLon;
-        const w = 1 / Math.pow(d2 + 0.022, 1.75);
+        const w = 1 / Math.pow(d2 + 0.085, 1.75);
         wSum += w;
         vSum += w * pVal[i];
       }
@@ -378,29 +443,25 @@ function buildDay13HazardContourUrl(
   }
   ctx.putImageData(img, 0, 0);
 
-  // 3. Crisp marching-squares polygon contour outlines + explicit "Heeler X%" labels
-  const levels: [number, string, string, number][] = [
-    [2.6, 'Heeler 5%', '#22d3ee', 1.7],
-    [7.5, 'Heeler 10%', '#facc15', 2.0],
-    [13.0, 'Heeler 15%', '#facc15', 2.1],
-    [17.5, 'Heeler 20%', '#fb923c', 2.2],
-    [27.5, 'Heeler 30%', '#f97316', 2.4],
-    [42.5, 'Heeler 45%', '#ef4444', 2.6],
-    [57.5, 'Heeler 60%', '#e879f9', 2.7],
-    [72.5, 'Heeler 75%', '#c084fc', 2.8],
+  // 3. Crisp marching-squares contour outlines + Retina pill anchor extraction (no blurry canvas text!)
+  const levels: [number, number, string, string, number][] = [
+    [2.6, 7.5, 'Heeler 5%', '#22d3ee', 1.7],
+    [7.5, 13.0, 'Heeler 10%', '#facc15', 2.0],
+    [13.0, 17.5, 'Heeler 15%', '#facc15', 2.1],
+    [17.5, 27.5, 'Heeler 20%', '#fb923c', 2.2],
+    [27.5, 42.5, 'Heeler 30%', '#f97316', 2.4],
+    [42.5, 57.5, 'Heeler 45%', '#ef4444', 2.6],
+    [57.5, 72.5, 'Heeler 60%', '#e879f9', 2.7],
+    [72.5, 999.0, 'Heeler 75%', '#c084fc', 2.8],
   ];
 
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  ctx.font = '800 11px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
 
-  let labelSlot = 0;
-  for (const [lvl, tag, strokeHex, lw] of levels) {
+  const pills: FloatingMapPill[] = [];
+  for (const [lvl, nextLvl, tag, strokeHex, lw] of levels) {
     if (maxVal < lvl) continue;
-    const candidates: [number, number][] = [];
 
     const traceContours = () => {
       ctx.beginPath();
@@ -425,9 +486,6 @@ function buildDay13HazardContourUrl(
           if (seg.length >= 2) {
             ctx.moveTo(seg[0][0], seg[0][1]);
             ctx.lineTo(seg[1][0], seg[1][1]);
-            if (i > 12 && i < gw - 14 && j > 10 && j < gh - 12) {
-              candidates.push(seg[0]);
-            }
           }
         }
       }
@@ -442,26 +500,29 @@ function buildDay13HazardContourUrl(
     ctx.lineWidth = lw;
     traceContours();
 
-    if (candidates.length > 0) {
-      const pickIdx = Math.min(
-        candidates.length - 1,
-        Math.floor((((labelSlot % 4) + 0.5) / 4.2) * candidates.length)
-      );
-      labelSlot += 1;
-      const [lx, ly] = candidates[pickIdx];
-      const tw = ctx.measureText(tag).width + 10;
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.90)';
-      ctx.fillRect(lx - tw / 2, ly - 8, tw, 16);
-      ctx.strokeStyle = strokeHex;
-      ctx.lineWidth = 1.4;
-      ctx.strokeRect(lx - tw / 2, ly - 8, tw, 16);
-      ctx.fillStyle = '#ffffff';
-      ctx.fillText(tag, lx, ly);
+    // Find clean interior Arkansas cells in this probability band for a crisp Retina pill
+    const bandCandidates: [number, number][] = [];
+    for (let gy = 0; gy < gh; gy += 2) {
+      const lat = mercYToLat(mercNorth - ((gy + 0.5) / gh) * mercSpan);
+      if (lat < 33.25 || lat > 36.25) continue;
+      for (let gx = 0; gx < gw; gx += 2) {
+        const lon = minLon + ((gx + 0.5) / gw) * (maxLon - minLon);
+        if (lon < -94.30 || lon > -90.20) continue;
+        const v = grid[gy * gw + gx];
+        if (v >= lvl && v < nextLvl) {
+          bandCandidates.push([lat, lon]);
+        }
+      }
+    }
+    const anchor = pickCleanArkansasAnchor(bandCandidates, usedAnchors);
+    if (anchor) {
+      usedAnchors.push(anchor);
+      pills.push({ lat: anchor[0], lon: anchor[1], tag, accentHex: strokeHex });
     }
   }
   ctx.restore();
 
-  return canvas.toDataURL('image/png');
+  return { url: canvas.toDataURL('image/png'), pills };
 }
 
 function spcLevelMeta(cat: string): { rank: number; short: string; label: string; color: string; badgeCls: string } {
@@ -513,31 +574,35 @@ function renderSevereHazard(
   ];
   const showHeeler = compareMode !== 'spc';
   const showSpc = compareMode !== 'heeler';
+  const usedPillAnchors: [number, number][] = [];
 
-  // 1. Continuous Heeler area probability polygons covering all urban & rural counties
+  // 1. Official NOAA SPC polygon overlay first so SPC pills reserve clean interior spots
+  if (showSpc && spcLayer?.features?.length) {
+    renderOfficialSpcPolygons(spcLayer, compareMode === 'spc', usedPillAnchors, grp);
+  }
+
+  // 2. Continuous Heeler area probability polygons + crisp Retina DOM "Heeler X%" pills
   if (showHeeler) {
-    const hazardPolygonUrl = buildDay13HazardContourUrl(points, hazard);
-    if (hazardPolygonUrl) {
-      L.imageOverlay(hazardPolygonUrl, overlayBounds, {
+    const hazardOverlay = buildDay13HazardContourUrl(points, hazard, usedPillAnchors);
+    if (hazardOverlay) {
+      L.imageOverlay(hazardOverlay.url, overlayBounds, {
         pane: 'surfacePane',
         opacity: 0.94,
         interactive: false,
       }).addTo(grp);
+      for (const pill of hazardOverlay.pills) {
+        addRetinaModelPill(pill, grp);
+      }
     }
   }
 
-  // 2. Native 3 km NOAA REFS storm-scale supercell rotation swath overlay
+  // 3. Native 3 km NOAA REFS storm-scale supercell rotation swath overlay
   if (showRefs && showHeeler && refs?.overlay_url) {
     L.imageOverlay(resolveApiUrl(refs.overlay_url), refs.bounds as L.LatLngBoundsExpression, {
       pane: 'surfacePane',
       opacity: 0.65,
       interactive: false,
     }).addTo(grp);
-  }
-
-  // 3. Official NOAA SPC probability polygon overlay (diagonal white hatch + dark-haloed white dashed outline + NWS SPC pill)
-  if (showSpc && spcLayer?.features?.length) {
-    renderOfficialSpcPolygons(spcLayer, compareMode === 'spc', grp);
   }
 
   // 4. Render active SPC Mesoscale Discussion (MD) polygons when present for Arkansas
@@ -740,8 +805,8 @@ const EXT_CONTOUR_BOUNDS = {
 function buildExtendedModelContourUrl(
   points: SevereExtendedPoint[],
   model: ExtendedModelLayerKey,
-  labelOffsetIdx: number
-): string | null {
+  usedAnchors: [number, number][]
+): { url: string; pills: FloatingMapPill[] } | null {
   if (typeof document === 'undefined' || points.length === 0) return null;
 
   const getVal = (p: SevereExtendedPoint): number => {
@@ -827,24 +892,21 @@ function buildExtendedModelContourUrl(
   }
   ctx.putImageData(img, 0, 0);
 
-  // 3. Crisp marching-squares polygon contour outlines with model-specific dash style & pill label
-  const levels: [number, string, number][] = [
-    [2.6, `${style.shortTag} 5%`, 2.2],
-    [7.5, `${style.shortTag} 10%`, 2.6],
-    [13.0, `${style.shortTag} 15%`, 3.0],
-    [22.0, `${style.shortTag} 25%`, 3.2],
+  // 3. Crisp marching-squares polygon contour outlines + Retina DOM pill anchors (no blurry canvas text!)
+  const levels: [number, number, string, number][] = [
+    [2.6, 7.5, `${style.shortTag} 5%`, 2.2],
+    [7.5, 13.0, `${style.shortTag} 10%`, 2.6],
+    [13.0, 22.0, `${style.shortTag} 15%`, 3.0],
+    [22.0, 999.0, `${style.shortTag} 25%`, 3.2],
   ];
 
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  ctx.font = '800 10.5px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
 
-  for (const [lvl, tag, lw] of levels) {
+  const pills: FloatingMapPill[] = [];
+  for (const [lvl, nextLvl, tag, lw] of levels) {
     if (maxVal < lvl) continue;
-    const candidates: [number, number][] = [];
 
     // Dark subtle backing stroke first so bright lines read on light & dark maps alike
     const traceContours = () => {
@@ -870,9 +932,6 @@ function buildExtendedModelContourUrl(
           if (seg.length >= 2) {
             ctx.moveTo(seg[0][0], seg[0][1]);
             ctx.lineTo(seg[1][0], seg[1][1]);
-            if (i > 12 && i < gw - 14 && j > 10 && j < gh - 12) {
-              candidates.push(seg[0]);
-            }
           }
         }
       }
@@ -888,27 +947,28 @@ function buildExtendedModelContourUrl(
     ctx.lineWidth = lw;
     traceContours();
 
-    if (candidates.length > 0) {
-      // Stagger label positions across models so stacked tags never collide
-      const pickIdx = Math.min(
-        candidates.length - 1,
-        Math.floor(((labelOffsetIdx + 0.5) / 4.5) * candidates.length)
-      );
-      const [lx, ly] = candidates[pickIdx];
-      ctx.setLineDash([]);
-      const tw = ctx.measureText(tag).width + 10;
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.90)';
-      ctx.fillRect(lx - tw / 2, ly - 8, tw, 16);
-      ctx.strokeStyle = style.strokeHex;
-      ctx.lineWidth = 1.4;
-      ctx.strokeRect(lx - tw / 2, ly - 8, tw, 16);
-      ctx.fillStyle = '#ffffff';
-      ctx.fillText(tag, lx, ly);
+    const bandCandidates: [number, number][] = [];
+    for (let gy = 0; gy < gh; gy += 2) {
+      const lat = mercYToLat(mercNorth - ((gy + 0.5) / gh) * mercSpan);
+      if (lat < 33.25 || lat > 36.25) continue;
+      for (let gx = 0; gx < gw; gx += 2) {
+        const lon = minLon + ((gx + 0.5) / gw) * (maxLon - minLon);
+        if (lon < -94.30 || lon > -90.20) continue;
+        const v = grid[gy * gw + gx];
+        if (v >= lvl && v < nextLvl) {
+          bandCandidates.push([lat, lon]);
+        }
+      }
+    }
+    const anchor = pickCleanArkansasAnchor(bandCandidates, usedAnchors);
+    if (anchor) {
+      usedAnchors.push(anchor);
+      pills.push({ lat: anchor[0], lon: anchor[1], tag, accentHex: style.strokeHex });
     }
   }
   ctx.restore();
 
-  return canvas.toDataURL('image/png');
+  return { url: canvas.toDataURL('image/png'), pills };
 }
 
 function renderExtendedSevereLayer(
@@ -922,25 +982,30 @@ function renderExtendedSevereLayer(
     [EXT_CONTOUR_BOUNDS.maxLat, EXT_CONTOUR_BOUNDS.maxLon],
   ];
 
-  // 1. Render EVERY enabled global model polygon independently (translucent & see-through!)
+  const usedPillAnchors: [number, number][] = [];
+
+  // 1. Official NOAA SPC Day 4–8 Polygon Overlay first so SPC pills reserve clean interior spots
+  if (layers.spc && day.spc_geojson?.features?.length) {
+    const anyHeelerModelOn = layers.consensus || layers.euro || layers.gfs || layers.gem;
+    renderOfficialSpcPolygons(day.spc_geojson, !anyHeelerModelOn, usedPillAnchors, grp);
+  }
+
+  // 2. Render EVERY enabled global model polygon independently + crisp Retina DOM pills
   const modelOrder: ExtendedModelLayerKey[] = ['consensus', 'euro', 'gfs', 'gem'];
-  modelOrder.forEach((key, idx) => {
+  modelOrder.forEach((key) => {
     if (!layers[key]) return;
-    const contourUrl = buildExtendedModelContourUrl(day.points, key, idx);
-    if (contourUrl) {
-      L.imageOverlay(contourUrl, overlayBounds, {
+    const overlay = buildExtendedModelContourUrl(day.points, key, usedPillAnchors);
+    if (overlay) {
+      L.imageOverlay(overlay.url, overlayBounds, {
         pane: 'surfacePane',
         opacity: 0.95,
         interactive: false,
       }).addTo(grp);
+      for (const pill of overlay.pills) {
+        addRetinaModelPill(pill, grp);
+      }
     }
   });
-
-  // 2. Official NOAA SPC Day 4–8 Polygon Overlay (diagonal white hatch + dark-haloed white dashed border + NWS SPC pill)
-  if (layers.spc && day.spc_geojson?.features?.length) {
-    const anyHeelerModelOn = layers.consensus || layers.euro || layers.gfs || layers.gem;
-    renderOfficialSpcPolygons(day.spc_geojson, !anyHeelerModelOn, grp);
-  }
 
   // 3. Subtle uniform town reference pins (area coverage is displayed by continuous polygons above)
   const arPoints = day.points.filter(
@@ -1073,13 +1138,20 @@ export function SeverePage({
       )}
       {compareMode === 'both' && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600 dark:text-slate-300">
-          <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-white">
-            <span className="w-5 h-0 border-t-2 border-dashed border-slate-900 dark:border-white inline-block shrink-0" />
-            <span>Official NWS SPC (White Dashed Outline Only)</span>
+          <span className="font-semibold text-slate-800 dark:text-white">
+            Official NWS SPC (Colored Dashed Border + Light Tint):
           </span>
-          <span className="text-slate-500 dark:text-slate-400">
-            · Shaded area = Heeler · Dashed white line = NWS SPC
-          </span>
+          {[
+            { l: '5%', c: '#22c55e' },
+            { l: '15%', c: '#facc15' },
+            { l: '30%', c: '#f97316' },
+            { l: '45%', c: '#ef4444' },
+          ].map((x) => (
+            <span key={x.l} className="inline-flex items-center gap-1">
+              <span className="w-4 h-0 border-t-2 border-dashed inline-block shrink-0" style={{ borderColor: x.c }} />
+              <span className="font-mono">{x.l}</span>
+            </span>
+          ))}
         </div>
       )}
       {compareMode === 'spc' && (
@@ -1580,7 +1652,7 @@ export function SeverePage({
                             : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-500 dark:text-slate-400 hover:border-slate-400'
                         }`}
                       >
-                        <span className="w-4 h-0 border-t-2 border-dashed border-white inline-block shrink-0" />
+                        <span className="w-4 h-0 border-t-2 border-dashed border-amber-400 inline-block shrink-0" />
                         <span>Official NWS SPC</span>
                         <span className="font-mono opacity-85">
                           {activeExtDay.spc_max_prob_pct}%
@@ -1654,8 +1726,8 @@ export function SeverePage({
                   <div className="flex flex-wrap items-center gap-3 text-[11px]">
                     <span className="font-semibold text-slate-600 dark:text-slate-300">Polygon Layers:</span>
                     <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-white">
-                      <span className="w-4 h-0 border-t-2 border-dashed border-slate-900 dark:border-white inline-block shrink-0" />
-                      Official NWS SPC (white dashed outline)
+                      <span className="w-4 h-0 border-t-2 border-dashed border-amber-400 inline-block shrink-0" />
+                      Official NWS SPC (colored dashed border + light tint)
                     </span>
                     <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300">
                       <span className="w-3.5 h-2 rounded-sm border border-emerald-500 bg-emerald-500/30 inline-block" />
