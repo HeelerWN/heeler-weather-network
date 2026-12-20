@@ -206,6 +206,7 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
       about: "/about",
       learn: "/learn",
       feedback: "/feedback",
+      santa: "/santa",
     };
     routeKey = tabMap[tabParam] || "/";
   }
@@ -277,6 +278,14 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
       h1: "Heeler Weather Network Feedback & Forecast Reports",
       intro:
         "Submit ground-truth weather reports, forecast accuracy feedback, or site suggestions to help continuously improve Arkansas forecasting on Heeler Weather Network.",
+    },
+    "/santa": {
+      title: "Worldwide Santa Tracker (Dec 23–26) — Heeler Weather Network",
+      description:
+        "Track Santa live around the entire world on Christmas Eve with Heeler Weather Network's NORAD-style global flight map, live presents counter, Arkansas arrival countdown, and sleigh flight weather.",
+      h1: "Heeler Weather Worldwide Santa Tracker",
+      intro:
+        "Follow Santa's worldwide Christmas Eve flight across every continent and time zone — complete with live presents delivered, Arkansas arrival countdown, and live Arkansas weather conditions.",
     },
   };
 

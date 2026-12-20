@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { api, resolveApiUrl } from './api';
 import { ARKANSAS_PLACES } from './data/arkansasPlaces';
+import { isSantaTrackerSeason } from './data/santaRoute';
 import { AlertBar } from './components/AlertBar';
 import { DesktopUpdateBanner, DesktopUpdateInfo } from './components/DesktopUpdateBanner';
 import { ForecastLoadingCard, ForecastUpdatingBanner } from './components/ForecastLoadingState';
@@ -75,6 +76,7 @@ const WildfirePage = lazyWithRetry(() => import('./pages/WildfirePage').then((m)
 const AboutPage = lazyWithRetry(() => import('./pages/AboutPage').then((m) => ({ default: m.AboutPage })));
 const LearnPage = lazyWithRetry(() => import('./pages/LearnPage').then((m) => ({ default: m.LearnPage })));
 const FeedbackPage = lazyWithRetry(() => import('./pages/FeedbackPage').then((m) => ({ default: m.FeedbackPage })));
+const SantaTrackerPage = lazyWithRetry(() => import('./pages/SantaTrackerPage').then((m) => ({ default: m.SantaTrackerPage })));
 import type {
   AboutResponse,
   AirQualityResponse,
@@ -92,7 +94,7 @@ import type {
   WildfireResponse,
 } from './types';
 
-type TabId = 'home' | 'precip' | 'severe' | 'longrange' | 'drought' | 'wildfire' | 'about' | 'learn' | 'feedback';
+type TabId = 'home' | 'precip' | 'severe' | 'longrange' | 'drought' | 'wildfire' | 'about' | 'learn' | 'feedback' | 'santa';
 
 type SavedLocation =
   | { kind: 'hub'; hubId: string }
@@ -169,6 +171,8 @@ const PATH_TO_TAB: Record<string, TabId> = {
   '/about': 'about',
   '/learn': 'learn',
   '/feedback': 'feedback',
+  '/santa': 'santa',
+  '/santa-tracker': 'santa',
 };
 
 const TAB_TO_PATH: Record<TabId, string> = {
@@ -181,6 +185,7 @@ const TAB_TO_PATH: Record<TabId, string> = {
   about: '/about',
   learn: '/learn',
   feedback: '/feedback',
+  santa: '/santa',
 };
 
 function parseWeatherPathSlug(): string | null {
@@ -292,7 +297,8 @@ export function App() {
         spTab === 'wildfire' ||
         spTab === 'about' ||
         spTab === 'learn' ||
-        spTab === 'feedback'
+        spTab === 'feedback' ||
+        spTab === 'santa'
       ) {
         return spTab;
       }
@@ -597,6 +603,7 @@ export function App() {
       about: 'About Heeler Weather Network — Custom Arkansas AI Weather Models & Free Alerts',
       learn: 'Arkansas Weather & Dual-Pol NEXRAD Radar Learning Guide | Heeler Weather Network',
       feedback: 'Feedback & Suggestions | Heeler Weather Network',
+      santa: 'Worldwide Santa Tracker (Dec 23–26) | Heeler Weather Network',
     };
     document.title = titleByTab[activeTab] || titleByTab.home;
     const canonEl = document.querySelector('link[rel="canonical"]');
@@ -1176,6 +1183,7 @@ export function App() {
       }
     : null;
 
+  const showSantaTab = isSantaTrackerSeason() || activeTab === 'santa';
   const tabs: { id: TabId; label: string; icon: React.ReactNode }[] = [
     { id: 'home', label: 'Home', icon: <Home className="w-4 h-4" /> },
     { id: 'precip', label: 'Precipitation', icon: <CloudRain className="w-4 h-4" /> },
@@ -1186,6 +1194,9 @@ export function App() {
     { id: 'about', label: 'About', icon: <Info className="w-4 h-4" /> },
     { id: 'learn', label: 'Learn', icon: <BookOpen className="w-4 h-4" /> },
     { id: 'feedback', label: 'Feedback', icon: <MessageSquarePlus className="w-4 h-4" /> },
+    ...(showSantaTab
+      ? [{ id: 'santa' as TabId, label: 'Santa Tracker', icon: <span aria-hidden="true" className="text-sm leading-none">🎅</span> }]
+      : []),
   ];
 
   const isAiLive = homeData?.meta.ai_active ?? !simulateFailover;
@@ -1742,6 +1753,10 @@ export function App() {
             {activeTab === 'learn' && <LearnPage viewMode={effectiveViewMode} />}
 
             {activeTab === 'feedback' && <FeedbackPage defaultLocation={locationLabel} viewMode={effectiveViewMode} />}
+
+            {activeTab === 'santa' && (
+              <SantaTrackerPage dark={dark} viewMode={effectiveViewMode} homeData={homeData} />
+            )}
           </Suspense>
         )}
       </main>

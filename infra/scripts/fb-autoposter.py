@@ -1129,6 +1129,182 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
     return out_path
 
 
+def render_santa_graphic(day_num: int, out_path: Path) -> Path:
+    """Festive 1200x630 Worldwide Santa Tracker announcement graphic (Dec 23 & Dec 24)."""
+    is_eve = day_num >= 24
+    canvas = Image.new("RGBA", (1200, 630), (14, 15, 29, 255))
+    draw_header_footer(
+        canvas,
+        badge_text="CHRISTMAS EVE LIVE TRACKING" if is_eve else "ANNUAL HOLIDAY SPECIAL · DEC 23–26",
+        badge_color=(185, 28, 28) if is_eve else (21, 128, 61),
+        title=(
+            "Santa Is Flying! Track Him Live Worldwide"
+            if is_eve
+            else "Track Santa Around the World at HeelerWN!"
+        ),
+        subtitle="NORAD-Style Global Christmas Eve Route · Live Presents Counter · Arkansas Arrival Countdown (CST)",
+        footer_right="heelerwn.com/santa",
+    )
+
+    # Left world-radar panel (global equirectangular grid + glowing flight arc across all continents)
+    map_box = (36, 132, 740, 572)
+    x0, y0, x1, y1 = map_box
+    mw, mh = x1 - x0, y1 - y0
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    od.rounded_rectangle(map_box, radius=18, fill=(11, 20, 38, 255), outline=(180, 83, 9, 220), width=2)
+
+    def wpt(lon: float, lat: float) -> tuple[float, float]:
+        px = x0 + ((lon + 180.0) / 360.0) * mw
+        py = y0 + ((86.0 - lat) / 146.0) * mh
+        return (px, py)
+
+    # Subtle lat/lon graticule lines
+    for lon in range(-150, 180, 30):
+        p_top = wpt(lon, 85)
+        p_bot = wpt(lon, -55)
+        od.line([p_top, p_bot], fill=(30, 48, 78, 130), width=1)
+    for lat in (-30, 0, 30, 60):
+        p_l = wpt(-180, lat)
+        p_r = wpt(180, lat)
+        od.line([p_l, p_r], fill=(30, 48, 78, 130), width=1)
+
+    # Stylized festive radar rings centered on the globe
+    cx, cy = x0 + mw * 0.5, y0 + mh * 0.48
+    for rad in (85, 165, 245, 325):
+        od.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), outline=(56, 189, 248, 45), width=1)
+
+    # Stylized continental landmasses (clean dark-emerald/slate silhouettes)
+    continents = [
+        # North America
+        [(-165, 65), (-140, 70), (-95, 70), (-60, 52), (-75, 35), (-82, 25), (-98, 22), (-105, 18), (-118, 32), (-125, 48), (-150, 60)],
+        # South America
+        [(-80, 10), (-60, 10), (-35, -6), (-42, -23), (-55, -36), (-68, -52), (-75, -45), (-72, -18), (-81, -4)],
+        # Europe
+        [(-10, 36), (25, 36), (45, 48), (55, 65), (20, 70), (5, 60), (-8, 48)],
+        # Africa
+        [(-17, 15), (10, 36), (35, 31), (50, 11), (40, -15), (20, -35), (12, -20), (8, 4), (-12, 6)],
+        # Asia
+        [(45, 45), (75, 72), (140, 70), (170, 62), (142, 42), (122, 24), (104, 2), (78, 8), (60, 24), (42, 30)],
+        # Australia
+        [(114, -22), (132, -12), (153, -24), (148, -38), (115, -34)],
+    ]
+    for poly in continents:
+        pts = [wpt(lo, la) for lo, la in poly]
+        od.polygon(pts, fill=(24, 44, 68, 235), outline=(66, 100, 138, 210))
+
+    # Global Christmas Eve flight path (east-to-west around Earth)
+    flight_legs = [
+        [(168, 82), (175, 62), (174, -36), (151, -34), (139, 35), (116, 40), (103, 1), (77, 28), (55, 25), (37, 55), (2, 48), (0, 51), (-22, 64), (-43, -22), (-58, -34), (-74, 4), (-74, 40), (-84, 33), (-92.3, 34.8), (-105, 39), (-118, 34), (-150, 61), (-157, 21)],
+    ]
+    for leg in flight_legs:
+        pts = [wpt(lo, la) for lo, la in leg]
+        od.line(pts, fill=(251, 191, 36, 235), width=4)
+
+    # Highlight iconic world stops + bright Arkansas star pin
+    world_stops = [
+        ("North Pole", 0, 81, (248, 113, 113)),
+        ("Sydney", 151, -34, (251, 191, 36)),
+        ("Tokyo", 139, 35, (251, 191, 36)),
+        ("Paris", 2, 48, (251, 191, 36)),
+        ("Rio", -43, -22, (251, 191, 36)),
+        ("New York", -74, 40, (251, 191, 36)),
+        ("Hawaii", -157, 21, (251, 191, 36)),
+    ]
+    f_lbl = load_font(12, bold=True)
+    for cname, lo, la, col in world_stops:
+        px, py = wpt(lo, la)
+        od.ellipse((px - 5, py - 5, px + 5, py + 5), fill=(*col, 255), outline=(255, 255, 255, 255), width=2)
+        od.text((px + 8, py - 8), cname, fill=(226, 232, 240, 240), font=f_lbl)
+
+    # Bright Arkansas target pin
+    ax, ay = wpt(-92.3, 34.8)
+    od.ellipse((ax - 14, ay - 14, ax + 14, ay + 14), fill=(239, 68, 68, 90), outline=(56, 189, 248, 245), width=2)
+    od.ellipse((ax - 6, ay - 6, ax + 6, ay + 6), fill=(239, 68, 68, 255), outline=(255, 255, 255, 255), width=2)
+    draw_city_pill(od, ax + 18, ay + 36, "ARKANSAS", "Midnight CST!", pill_bg=(127, 29, 29, 240), val_color=(254, 240, 138), border_color=(56, 189, 248, 245))
+
+    # Festive subtle snow dots across top of map
+    for sx, sy, sr in ((80, 165, 2), (160, 152, 3), (290, 160, 2), (450, 150, 3), (610, 168, 2), (695, 158, 3), (120, 215, 2), (540, 195, 2)):
+        od.ellipse((sx - sr, sy - sr, sx + sr, sy + sr), fill=(248, 250, 252, 160))
+
+    composite_clipped(canvas, overlay, map_box)
+
+    # Right festive feature card
+    d = ImageDraw.Draw(canvas)
+    d.rounded_rectangle((764, 132, 1164, 572), radius=18, fill=(28, 18, 32), outline=(220, 38, 38), width=2)
+    f_sec = load_font(15, bold=True)
+    f_big = load_font(22, bold=True)
+    f_body = load_font(15, bold=False)
+
+    d.text((788, 152), "LIVE SANTA TRACKER TAB", fill=(252, 165, 165), font=f_sec)
+    d.text((788, 180), "Open Dec 23 – Dec 26", fill=(254, 240, 138), font=f_big)
+    d.line((788, 218, 1140, 218), fill=(88, 42, 56), width=1)
+
+    features = [
+        "• Tracks Santa around the ENTIRE globe",
+        "• NORAD-style worldwide time-zone route",
+        "• Live Presents Delivered counter",
+        "• Countdown to Arkansas midnight flyover",
+        "• Live Arkansas Christmas Eve weather",
+        "• 100% Free & Zero Trackers for families",
+    ]
+    yt = 236
+    for feat in features:
+        d.text((788, yt), feat, fill=(241, 245, 249), font=f_body)
+        yt += 34
+
+    d.rounded_rectangle((788, 464, 1140, 512), radius=12, fill=(185, 28, 28), outline=(251, 191, 36), width=2)
+    f_cta = load_font(17, bold=True)
+    cta_txt = "Track Live: heelerwn.com/santa"
+    cb = d.textbbox((0, 0), cta_txt, font=f_cta)
+    d.text((788 + (352 - (cb[2] - cb[0])) / 2, 478), cta_txt, fill=(255, 255, 255), font=f_cta)
+    d.text((788, 526), "Official military radar: noradsanta.org", fill=(148, 163, 184), font=load_font(13, bold=False))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(out_path, "PNG", optimize=True)
+    return out_path
+
+
+def build_santa_post(day_num: int) -> tuple[str, Path]:
+    is_eve = day_num >= 24
+    year = dt.datetime.now(CT).year
+    facts = (
+        f"Event: Annual Heeler Weather Network Worldwide Santa Tracker ({year})\n"
+        f"Day: {'December 24 (Christmas Eve — LIVE TRACKING TODAY!)' if is_eve else 'December 23 (Tomorrow is Christmas Eve — Santa Tracker tab is NOW OPEN!)'}\n"
+        "Features: Tracks Santa everywhere around the world (not just Arkansas!), NORAD-style global time-zone flight map, live presents delivered counter, Arkansas arrival countdown (Central Time), and live Arkansas Christmas Eve weather.\n"
+        "100% free, kid-friendly, zero ads, zero trackers.\n"
+        "Required link at end: https://heelerwn.com/santa"
+    )
+    ai_text = call_local_meteorologist_ai(
+        FB_SYSTEM_PROMPT,
+        "Write a warm, festive, family-friendly Arkansas Facebook Page reminder post inviting families to track Santa around the world on our website:\n"
+        + facts,
+        max_tokens=260,
+    )
+    if not ai_text:
+        if is_eve:
+            ai_text = (
+                "🎅 Christmas Eve is HERE — track Santa live around the world on Heeler Weather Network!\n\n"
+                "• Follow Santa's sleigh across every continent on our interactive global radar map\n"
+                "• Watch the live presents counter and countdown to his Arkansas midnight flyover\n"
+                "• Check live Arkansas Christmas Eve temperatures & radar — 100% free & zero trackers\n\n"
+                "Track Santa live now: https://heelerwn.com/santa"
+            )
+        else:
+            ai_text = (
+                "🎅 Our Worldwide Santa Tracker tab is NOW LIVE on Heeler Weather Network (Dec 23–26)!\n\n"
+                "• Follow Santa's global journey across every continent & time zone starting Christmas Eve\n"
+                "• Live North Pole takeoff countdown, presents delivered counter, and Arkansas arrival ETA\n"
+                "• 100% free, kid-friendly, and zero trackers for Arkansas families\n\n"
+                "Bookmark & check the countdown now: https://heelerwn.com/santa"
+            )
+    elif "heelerwn.com/santa" not in ai_text:
+        ai_text += "\n\nTrack Santa worldwide: https://heelerwn.com/santa"
+
+    img_path = render_santa_graphic(day_num, PREVIEW_DIR / "fb_santa_latest.png")
+    return ai_text, img_path
+
+
 # ---------------------------------------------------------------------------
 # Post Builders (Facts + AI Copy + Graphic)
 # ---------------------------------------------------------------------------
@@ -1568,6 +1744,26 @@ def run_daemon_tick(cfg: dict[str, str]) -> None:
         except Exception as exc:
             print(f"[fb-poster] Long-range check error: {exc}", file=sys.stderr)
 
+    # 5. Annual Santa Tracker Reminder Posts (every year on Dec 23 and Dec 24)
+    if now_ct.month == 12 and now_ct.day == 23 and 10 <= now_ct.hour <= 20:
+        if int(state.get("last_santa_dec23_year") or 0) != now_ct.year:
+            try:
+                msg, img = build_santa_post(23)
+                if deliver(cfg, state, "santa", msg, img, dry_run=False):
+                    state["last_santa_dec23_year"] = now_ct.year
+                    changed = True
+            except Exception as exc:
+                print(f"[fb-poster] Santa Dec 23 post error: {exc}", file=sys.stderr)
+    elif now_ct.month == 12 and now_ct.day == 24 and 9 <= now_ct.hour <= 20:
+        if int(state.get("last_santa_dec24_year") or 0) != now_ct.year:
+            try:
+                msg, img = build_santa_post(24)
+                if deliver(cfg, state, "santa", msg, img, dry_run=False):
+                    state["last_santa_dec24_year"] = now_ct.year
+                    changed = True
+            except Exception as exc:
+                print(f"[fb-poster] Santa Dec 24 post error: {exc}", file=sys.stderr)
+
     if changed:
         save_state(state)
 
@@ -1575,8 +1771,8 @@ def run_daemon_tick(cfg: dict[str, str]) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Heeler Weather Network AI Facebook Page Poster")
     ap.add_argument("--daemon-tick", action="store_true", help="Run one scheduled 5-min check")
-    ap.add_argument("--dry-run", choices=["morning", "severe", "alert", "longrange", "all"], help="Generate preview text + PNG graphics without posting")
-    ap.add_argument("--post-now", choices=["morning", "severe", "longrange"], help="Immediately publish one post type")
+    ap.add_argument("--dry-run", choices=["morning", "severe", "alert", "longrange", "santa", "all"], help="Generate preview text + PNG graphics without posting")
+    ap.add_argument("--post-now", choices=["morning", "severe", "longrange", "santa"], help="Immediately publish one post type")
     ap.add_argument("--verify-token", action="store_true", help="Verify saved Meta Page token & print connected Page")
     args = ap.parse_args()
 
@@ -1626,6 +1822,9 @@ def main() -> int:
                 res_lr = build_longrange_post(force_preview=True)
                 if res_lr:
                     deliver(cfg, state, "longrange", res_lr[0], res_lr[1], dry_run=True)
+            elif t == "santa":
+                msg, img = build_santa_post(24 if dt.datetime.now(CT).day >= 24 else 23)
+                deliver(cfg, state, "santa", msg, img, dry_run=True)
         return 0
 
     if args.post_now:
@@ -1643,6 +1842,14 @@ def main() -> int:
             if res_lr:
                 deliver(cfg, state, "longrange", res_lr[0], res_lr[1], dry_run=False)
                 state["last_longrange_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
+        elif args.post_now == "santa":
+            day_n = 24 if dt.datetime.now(CT).day >= 24 else 23
+            msg, img = build_santa_post(day_n)
+            deliver(cfg, state, "santa", msg, img, dry_run=False)
+            if day_n == 23:
+                state["last_santa_dec23_year"] = dt.datetime.now(CT).year
+            else:
+                state["last_santa_dec24_year"] = dt.datetime.now(CT).year
         save_state(state)
         return 0
 
