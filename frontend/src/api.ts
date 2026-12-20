@@ -53,15 +53,30 @@ function isStaticApiPath(path: string): boolean {
   );
 }
 
+const MANUAL_REFRESH_KEY = 'heeler_force_live_refresh';
+let forceLiveBypassUntil = 0;
+try {
+  if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem(MANUAL_REFRESH_KEY) === '1') {
+    sessionStorage.removeItem(MANUAL_REFRESH_KEY);
+    // Bypass Cloudflare's Edge cache once across the initial burst of API calls after a manual reload,
+    // then automatically return to Edge-cached requests so viral storm traffic stays protected.
+    forceLiveBypassUntil = Date.now() + 10_000;
+  }
+} catch {
+  // Ignore restricted storage environments
+}
+
 async function getJson<T>(path: string, bypassCache = false): Promise<T> {
   const base = getApiBase();
-  const effectivePath = bypassCache
+  const effectiveBypass =
+    bypassCache || (!isStaticApiPath(path) && Date.now() < forceLiveBypassUntil);
+  const effectivePath = effectiveBypass
     ? `${path}${path.includes('?') ? '&' : '?'}live_refresh=1&_t=${Date.now()}`
     : path;
   // Always disable browser disk caching on dynamic weather/radar/alert endpoints so phones and
   // desktop WebViews never display stale cached temperatures or warnings.
   const init: RequestInit | undefined =
-    bypassCache || !isStaticApiPath(path) ? { cache: 'no-store' } : undefined;
+    effectiveBypass || !isStaticApiPath(path) ? { cache: 'no-store' } : undefined;
   try {
     const res = await fetchWithTimeout(`${base}${effectivePath}`, init);
     if (!res.ok) {

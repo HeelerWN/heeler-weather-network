@@ -385,10 +385,8 @@ export function App() {
   const [simulateFailover, setSimulateFailover] = useState<boolean>(false);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [manualRefreshing, setManualRefreshing] = useState<boolean>(false);
-  const [justRefreshed, setJustRefreshed] = useState<boolean>(false);
   const [aqiData, setAqiData] = useState<AirQualityResponse | null>(null);
   const [liveAlerts, setLiveAlerts] = useState<AlertItem[] | null>(null);
-  const refreshSeqRef = useRef<number>(0);
   const [tabVisible, setTabVisible] = useState<boolean>(
     typeof document !== 'undefined' ? !document.hidden : true
   );
@@ -703,115 +701,39 @@ export function App() {
 
   const handleManualRefresh = async () => {
     if (manualRefreshing) return;
-    const seq = ++refreshSeqRef.current;
     setManualRefreshing(true);
-    setJustRefreshed(false);
     try {
-      // Check for PWA service worker updates silently when installed as an app
+      try {
+        sessionStorage.setItem('heeler_force_live_refresh', '1');
+      } catch {
+        // Ignore restricted storage environments
+      }
+      // Best-effort Service Worker update check & legacy cache purge (capped at 500ms so slow links never stall)
+      const cleanupTasks: Promise<unknown>[] = [];
       if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-        navigator.serviceWorker.getRegistration().then((reg) => reg?.update()).catch(() => {});
-      }
-
-      const tasks: Promise<unknown>[] = [];
-      if (activeTab !== 'home') {
-        tasks.push(
-          api
-            .alerts(true)
-            .then((res) => {
-              if (seq === refreshSeqRef.current && Array.isArray(res.alerts)) {
-                setLiveAlerts(res.alerts);
-              }
-            })
+        cleanupTasks.push(
+          navigator.serviceWorker
+            .getRegistration()
+            .then((reg) => reg?.update())
             .catch(() => {})
         );
       }
-
-      const lat = homeData?.location.lat ?? customCoords?.lat;
-      const lon = homeData?.location.lon ?? customCoords?.lon;
-      if (lat != null && lon != null) {
-        tasks.push(
-          api
-            .aqi(lat, lon, true)
-            .then((res) => {
-              if (seq === refreshSeqRef.current) setAqiData(res);
-            })
+      if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
+        cleanupTasks.push(
+          caches
+            .keys()
+            .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
             .catch(() => {})
         );
       }
-
-      if (activeTab === 'home') {
-        const req = customCoords
-          ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover, true, customCoords.label, customCoords.county)
-          : api.home(selectedLoc, simulateFailover, true);
-        tasks.push(
-          req
-            .then((d) => {
-              if (seq !== refreshSeqRef.current) return;
-              setHomeData(d);
-              setLiveAlerts(d.alerts);
-              lastHomeFetchRef.current = Date.now();
-            })
-            .catch(() => {})
-        );
-      } else if (activeTab === 'precip') {
-        tasks.push(
-          api
-            .precip(precipTimeframe, precipType, simulateFailover, true)
-            .then((d) => {
-              if (seq === refreshSeqRef.current) setPrecipData(d);
-            })
-            .catch(() => {})
-        );
-      } else if (activeTab === 'severe') {
-        if (severeDay === '4-8') {
-          tasks.push(
-            api
-              .severeExtended(simulateFailover, true)
-              .then(setSevereExtendedData)
-              .catch(() => {})
-          );
-        } else {
-          tasks.push(
-            api
-              .severe(simulateFailover, severeDay, true)
-              .then(setSevereData)
-              .catch(() => {})
-          );
-        }
-      } else if (activeTab === 'longrange') {
-        const req = customCoords
-          ? api.longRangeByCoords(customCoords.lat, customCoords.lon, simulateFailover, true, customCoords.label, customCoords.county)
-          : api.longRange(selectedLoc, simulateFailover, true);
-        tasks.push(
-          req
-            .then((d) => {
-              setLongRangeData(d);
-              setLongRangeError(null);
-            })
-            .catch(() => {})
-        );
-      } else if (activeTab === 'drought') {
-        tasks.push(api.drought(true).then(setDroughtData).catch(() => {}));
-      } else if (activeTab === 'wildfire') {
-        tasks.push(api.wildfire(true).then(setWildfireData).catch(() => {}));
-      } else if (activeTab === 'spaceweather') {
-        tasks.push(
-          api
-            .spaceWeather(simulateFailover, true)
-            .then((d) => {
-              if (seq === refreshSeqRef.current) setSpaceWeatherData(d);
-            })
-            .catch(() => {})
-        );
-      } else if (activeTab === 'about') {
-        tasks.push(api.about(true).then(setAboutData).catch(() => {}));
+      if (cleanupTasks.length > 0) {
+        await Promise.race([
+          Promise.all(cleanupTasks),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 500)),
+        ]);
       }
-
-      await Promise.all(tasks);
-      setJustRefreshed(true);
-      window.setTimeout(() => setJustRefreshed(false), 1800);
     } finally {
-      setManualRefreshing(false);
+      window.location.reload();
     }
   };
 
@@ -1431,30 +1353,19 @@ export function App() {
             </div>
 
             <div className="shrink-0 flex items-center gap-1.5">
-              {isMobileOrTablet && (
-                <button
-                  type="button"
-                  onClick={handleManualRefresh}
-                  disabled={manualRefreshing}
-                  aria-label="Refresh weather data"
-                  title="Refresh live weather data and alerts"
-                  className={`inline-flex items-center gap-1 ${
-                    isPhone ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
-                  } rounded-xl font-semibold border transition cursor-pointer bg-[#efeae0] hover:bg-[#e5dfd2] dark:bg-[#22252b] dark:hover:bg-[#2c3038] text-[#2c6e91] dark:text-[#82b8d9] border-[#ddd6c8] dark:border-[#343944] shadow-sm disabled:opacity-60`}
-                >
-                  {justRefreshed ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-emerald-500" />
-                      <span className="text-emerald-600 dark:text-emerald-400">Updated</span>
-                    </>
-                  ) : (
-                    <>
-                      <RefreshCw className={`w-3.5 h-3.5 ${manualRefreshing ? 'animate-spin' : ''}`} />
-                      <span>{manualRefreshing ? 'Updating' : 'Refresh'}</span>
-                    </>
-                  )}
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={handleManualRefresh}
+                disabled={manualRefreshing}
+                aria-label="Reload page and live weather data"
+                title="Reload page and fetch fresh live weather data, radar, and updates"
+                className={`inline-flex items-center gap-1 ${
+                  isPhone ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+                } rounded-xl font-semibold border transition cursor-pointer bg-[#efeae0] hover:bg-[#e5dfd2] dark:bg-[#22252b] dark:hover:bg-[#2c3038] text-[#2c6e91] dark:text-[#82b8d9] border-[#ddd6c8] dark:border-[#343944] shadow-sm disabled:opacity-60`}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${manualRefreshing ? 'animate-spin' : ''}`} />
+                <span>{manualRefreshing ? 'Reloading' : 'Refresh'}</span>
+              </button>
 
               <a
                 href="https://www.facebook.com/1573147412540180"
