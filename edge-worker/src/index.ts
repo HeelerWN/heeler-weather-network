@@ -203,6 +203,9 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
       "long-range": "/long-range",
       drought: "/drought",
       wildfire: "/wildfire",
+      spaceweather: "/space-weather",
+      "space-weather": "/space-weather",
+      aurora: "/space-weather",
       about: "/about",
       learn: "/learn",
       feedback: "/feedback",
@@ -254,6 +257,14 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
       h1: "Arkansas Wildfire Risk, Fire Weather & Smoke Outlook",
       intro:
         "Real-time Arkansas wildfire danger tracking combining NOAA SPC Fire Weather outlooks, surface wind and humidity forecasts, live Air Quality Index (AQI) smoke monitors, and active Red Flag Warnings.",
+    },
+    "/space-weather": {
+      title: "Arkansas Space Weather, Solar Storms & Aurora Forecast — Heeler Weather Network",
+      description:
+        "Plain-English Arkansas space weather briefing powered by live NOAA SWPC solar wind, Kp index, G/R/S storm scales, GOES-19 SUVI sun imagery, OVATION aurora oval map, and Arkansas Northern Lights viewing odds.",
+      h1: "Arkansas Space Weather, Solar Storms & Aurora Forecast",
+      intro:
+        "Live NOAA Space Weather Prediction Center geomagnetic storm (G), radio blackout (R), and radiation storm (S) scales translated into plain-English Arkansas impacts — including Northern Lights viewing odds, live GOES-19 SUVI sun photos, and the OVATION aurora map.",
     },
     "/about": {
       title: "About Heeler Weather Network — Open-Data Arkansas AI Weather",
@@ -579,6 +590,7 @@ function edgeCacheTtl(url: URL): number {
   if (pathname === "/api/long-range") return 1800;
   if (pathname === "/api/ero" || pathname === "/api/wssi" || pathname === "/api/fire-weather") return 1800;
   if (pathname === "/api/drought" || pathname === "/api/wildfire") return 1800;
+  if (pathname === "/api/space-weather") return 600;
   if (pathname === "/api/about" || pathname === "/api/verification" || pathname === "/api/push/vapid-key") return 300;
   if (pathname === "/api/snapshot") return 60;
   return 0;

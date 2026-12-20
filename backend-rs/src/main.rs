@@ -612,6 +612,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/fire-weather", get(fire_weather_handler))
         .route("/api/drought", get(drought_handler))
         .route("/api/wildfire", get(wildfire_handler))
+        .route("/api/space-weather", get(space_weather_handler))
         .route("/api/radar/meta", get(radar_meta_handler))
         .route("/api/radar/nowcast", get(radar_nowcast_handler))
         .route("/api/goes", get(goes_handler))
@@ -3692,6 +3693,45 @@ async fn wildfire_handler(State(state): State<Arc<AppState>>) -> impl IntoRespon
     }
 }
 
+#[derive(Deserialize)]
+struct SpaceWeatherQuery {
+    #[serde(default)]
+    simulate_ai_down: bool,
+    #[serde(default)]
+    force_refresh: bool,
+}
+
+async fn space_weather_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SpaceWeatherQuery>,
+) -> impl IntoResponse {
+    let cache_key = if q.simulate_ai_down {
+        "space_weather:v1:noai"
+    } else {
+        "space_weather:v1"
+    };
+    if !q.force_refresh {
+        if let Some(cached) = state.cache.get_fresh::<models::SpaceWeatherResponse>(cache_key) {
+            return (StatusCode::OK, Json(json!(cached)));
+        }
+    }
+    match services::space_weather::fetch_space_weather(&state.http, &state.cfg, q.simulate_ai_down).await {
+        Ok(resp) => {
+            state.cache.set(cache_key, &resp, 900); // 15-min cache
+            (StatusCode::OK, Json(json!(resp)))
+        }
+        Err(e) => {
+            if let Some(stale) = state.cache.get_stale::<models::SpaceWeatherResponse>(cache_key) {
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": format!("NOAA SWPC space weather error: {}", e)})),
+            )
+        }
+    }
+}
+
 async fn radar_meta_handler() -> impl IntoResponse {
     Json(json!({
         "sites": services::radar::radar_sites(),
@@ -4080,7 +4120,7 @@ async fn ping_handler(
         return StatusCode::NO_CONTENT;
     }
     let tab = match payload.tab.as_deref().unwrap_or("home") {
-        "home" | "precip" | "severe" | "longrange" | "drought" | "wildfire" | "about" | "learn" | "feedback" => {
+        "home" | "precip" | "severe" | "longrange" | "drought" | "wildfire" | "spaceweather" | "about" | "learn" | "feedback" | "santa" => {
             payload.tab.as_deref().unwrap_or("home")
         }
         _ => "home",

@@ -15,6 +15,7 @@ pub mod raob;
 pub mod rate_limit;
 pub mod refs;
 pub mod solar;
+pub mod space_weather;
 pub mod spc;
 pub mod topo;
 pub mod verification;

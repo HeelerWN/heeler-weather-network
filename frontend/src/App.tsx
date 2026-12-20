@@ -17,6 +17,7 @@ import {
   Share2,
   ShieldAlert,
   Smartphone,
+  Sparkles,
   Sun,
   SunMedium,
   Tablet,
@@ -73,6 +74,7 @@ const SeverePage = lazyWithRetry(() => import('./pages/SeverePage').then((m) => 
 const LongRangePage = lazyWithRetry(() => import('./pages/LongRangePage').then((m) => ({ default: m.LongRangePage })));
 const DroughtPage = lazyWithRetry(() => import('./pages/DroughtPage').then((m) => ({ default: m.DroughtPage })));
 const WildfirePage = lazyWithRetry(() => import('./pages/WildfirePage').then((m) => ({ default: m.WildfirePage })));
+const SpaceWeatherPage = lazyWithRetry(() => import('./pages/SpaceWeatherPage').then((m) => ({ default: m.SpaceWeatherPage })));
 const AboutPage = lazyWithRetry(() => import('./pages/AboutPage').then((m) => ({ default: m.AboutPage })));
 const LearnPage = lazyWithRetry(() => import('./pages/LearnPage').then((m) => ({ default: m.LearnPage })));
 const FeedbackPage = lazyWithRetry(() => import('./pages/FeedbackPage').then((m) => ({ default: m.FeedbackPage })));
@@ -89,12 +91,13 @@ import type {
   PrecipMapResponse,
   SevereExtendedResponse,
   SevereMapResponse,
+  SpaceWeatherResponse,
   ThemeMode,
   ViewMode,
   WildfireResponse,
 } from './types';
 
-type TabId = 'home' | 'precip' | 'severe' | 'longrange' | 'drought' | 'wildfire' | 'about' | 'learn' | 'feedback' | 'santa';
+type TabId = 'home' | 'precip' | 'severe' | 'longrange' | 'drought' | 'wildfire' | 'spaceweather' | 'about' | 'learn' | 'feedback' | 'santa';
 
 type SavedLocation =
   | { kind: 'hub'; hubId: string }
@@ -168,6 +171,9 @@ const PATH_TO_TAB: Record<string, TabId> = {
   '/drought': 'drought',
   '/wildfire': 'wildfire',
   '/burn-bans': 'wildfire',
+  '/space-weather': 'spaceweather',
+  '/spaceweather': 'spaceweather',
+  '/aurora': 'spaceweather',
   '/about': 'about',
   '/learn': 'learn',
   '/feedback': 'feedback',
@@ -182,6 +188,7 @@ const TAB_TO_PATH: Record<TabId, string> = {
   longrange: '/long-range',
   drought: '/drought',
   wildfire: '/wildfire',
+  spaceweather: '/space-weather',
   about: '/about',
   learn: '/learn',
   feedback: '/feedback',
@@ -295,6 +302,7 @@ export function App() {
         spTab === 'longrange' ||
         spTab === 'drought' ||
         spTab === 'wildfire' ||
+        spTab === 'spaceweather' ||
         spTab === 'about' ||
         spTab === 'learn' ||
         spTab === 'feedback' ||
@@ -517,6 +525,9 @@ export function App() {
   const [wildfireData, setWildfireData] = useState<WildfireResponse | null>(null);
   const [wildfireLoading, setWildfireLoading] = useState<boolean>(false);
 
+  const [spaceWeatherData, setSpaceWeatherData] = useState<SpaceWeatherResponse | null>(null);
+  const [spaceWeatherLoading, setSpaceWeatherLoading] = useState<boolean>(false);
+
   const [aboutData, setAboutData] = useState<AboutResponse | null>(null);
 
   useEffect(() => {
@@ -602,6 +613,7 @@ export function App() {
       longrange: 'Arkansas Days 8–14 Long Range & Snow Potential Outlook | Heeler Weather Network',
       drought: 'Arkansas Drought Monitor Map (USDM D0–D4) | Heeler Weather Network',
       wildfire: 'Arkansas Wildfire Danger & 75-County Burn Ban Map | Heeler Weather Network',
+      spaceweather: 'Arkansas Space Weather, Solar Storms & Aurora Forecast | Heeler Weather Network',
       about: 'About Heeler Weather Network — Custom Arkansas AI Weather Models & Free Alerts',
       learn: 'Arkansas Weather & Dual-Pol NEXRAD Radar Learning Guide | Heeler Weather Network',
       feedback: 'Feedback & Suggestions | Heeler Weather Network',
@@ -772,6 +784,15 @@ export function App() {
         tasks.push(api.drought(true).then(setDroughtData).catch(() => {}));
       } else if (activeTab === 'wildfire') {
         tasks.push(api.wildfire(true).then(setWildfireData).catch(() => {}));
+      } else if (activeTab === 'spaceweather') {
+        tasks.push(
+          api
+            .spaceWeather(simulateFailover, true)
+            .then((d) => {
+              if (seq === refreshSeqRef.current) setSpaceWeatherData(d);
+            })
+            .catch(() => {})
+        );
       } else if (activeTab === 'about') {
         tasks.push(api.about(true).then(setAboutData).catch(() => {}));
       }
@@ -1152,6 +1173,30 @@ export function App() {
   }, [activeTab, wildfireData, tabVisible]);
 
   useEffect(() => {
+    if (activeTab !== 'spaceweather') return;
+    let cancelled = false;
+    const load = (silent: boolean) => {
+      if (!silent) setSpaceWeatherLoading(true);
+      api
+        .spaceWeather(simulateFailover)
+        .then((d) => {
+          if (!cancelled) setSpaceWeatherData(d);
+        })
+        .catch(console.error)
+        .finally(() => {
+          if (!cancelled && !silent) setSpaceWeatherLoading(false);
+        });
+    };
+    load(Boolean(spaceWeatherData));
+    if (!tabVisible) return () => { cancelled = true; };
+    const id = window.setInterval(() => load(true), 900_000); // Silent 15-min refresh
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [activeTab, simulateFailover, tabVisible]);
+
+  useEffect(() => {
     if (activeTab !== 'about') return;
     let cancelled = false;
     const load = () => {
@@ -1193,6 +1238,7 @@ export function App() {
     { id: 'longrange', label: 'Long Range', icon: <CalendarRange className="w-4 h-4" /> },
     { id: 'drought', label: 'Drought', icon: <SunMedium className="w-4 h-4" /> },
     { id: 'wildfire', label: 'Wildfire & Burn Bans', icon: <Flame className="w-4 h-4" /> },
+    { id: 'spaceweather', label: 'Space Weather', icon: <Sparkles className="w-4 h-4" /> },
     { id: 'about', label: 'About', icon: <Info className="w-4 h-4" /> },
     { id: 'learn', label: 'Learn', icon: <BookOpen className="w-4 h-4" /> },
     { id: 'feedback', label: 'Feedback', icon: <MessageSquarePlus className="w-4 h-4" /> },
@@ -1740,6 +1786,15 @@ export function App() {
                 domainGeo={domainGeo}
                 onSelectPoint={handleSelectMapPoint}
                 selectedPoint={activeMapPin}
+              />
+            )}
+
+            {activeTab === 'spaceweather' && (
+              <SpaceWeatherPage
+                data={spaceWeatherData}
+                loading={spaceWeatherLoading}
+                viewMode={effectiveViewMode}
+                homeData={homeData}
               />
             )}
 

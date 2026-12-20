@@ -16,6 +16,7 @@ import type {
   RiversResponse,
   SevereExtendedResponse,
   SevereMapResponse,
+  SpaceWeatherResponse,
   SpcFireWeatherResponse,
   StormReportsResponse,
   VerificationScorecard,
@@ -201,6 +202,11 @@ export const api = {
   fireWeather: (day = 1) => getJson<SpcFireWeatherResponse>(`/api/fire-weather?day=${day}`),
   drought: (bypassCache = false) => getJson<DroughtResponse>('/api/drought', bypassCache),
   wildfire: (bypassCache = false) => getJson<WildfireResponse>('/api/wildfire', bypassCache),
+  spaceWeather: (simulateAiDown = false, bypassCache = false) =>
+    getJson<SpaceWeatherResponse>(
+      `/api/space-weather?simulate_ai_down=${simulateAiDown}`,
+      bypassCache
+    ),
   radarMeta: () => getJson<RadarMetaResponse>('/api/radar/meta'),
   radarNowcast: (bypassCache = false) =>
     getJson<RadarNowcastResponse>('/api/radar/nowcast', bypassCache),

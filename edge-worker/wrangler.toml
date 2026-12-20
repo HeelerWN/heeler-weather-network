@@ -14,6 +14,7 @@ run_worker_first = [
   "/long-range",
   "/drought",
   "/wildfire",
+  "/space-weather",
   "/about",
   "/learn",
   "/feedback",

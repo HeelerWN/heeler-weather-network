@@ -430,3 +430,98 @@ pub async fn synthesize_short_discussion(
 
     Err(last_err)
 }
+
+pub async fn synthesize_chat_briefing(
+    client: &Client,
+    cfg: &AppConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<String> {
+    if cfg.force_nws_failover {
+        return Err(anyhow!("Forced NWS failover enabled"));
+    }
+
+    let call_chat = |target_url: &str, model_name: &str, timeout_s: u64| {
+        let endpoint = format!("{}/api/chat", target_url);
+        let body = json!({
+            "model": model_name,
+            "stream": false,
+            "think": false,
+            "options": {
+                "num_predict": 180,
+                "temperature": 0.2
+            },
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ]
+        });
+        let m_owned = model_name.to_string();
+        async move {
+            let resp: Value = client
+                .post(&endpoint)
+                .timeout(Duration::from_secs(timeout_s))
+                .json(&body)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+
+            let text = resp
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Empty AI chat briefing from {}", m_owned))?;
+
+            Ok::<String, anyhow::Error>(text)
+        }
+    };
+
+    let primary_permit = match try_acquire_primary_slot(cfg) {
+        Some(p) => Some(p),
+        None => {
+            if let Some(ref surge_url) = cfg.ollama_surge_url {
+                info!(
+                    "Primary Ollama pool saturated — routing chat briefing to RTX 4060 Ti surge worker ({}).",
+                    cfg.surge_model
+                );
+                if let Ok(text) = call_chat(surge_url, &cfg.surge_model, 14).await {
+                    return Ok(text);
+                }
+            }
+            primary_ollama_semaphore(cfg).acquire().await.ok()
+        }
+    };
+
+    let mut last_err = anyhow!("No Ollama models configured");
+
+    for model_name in ordered_models_with_health(cfg) {
+        match call_chat(&cfg.ollama_url, &model_name, cfg.ollama_timeout_secs).await {
+            Ok(text) => {
+                drop(primary_permit);
+                clear_model_failure(&model_name);
+                return Ok(text);
+            }
+            Err(err) => {
+                mark_model_failed(&model_name, 300);
+                warn!(
+                    "Ollama model '{}' failed chat briefing ({}); cooling down 5m and switching to backup model.",
+                    model_name, err
+                );
+                last_err = err;
+            }
+        }
+    }
+    drop(primary_permit);
+
+    if let Some(ref surge_url) = cfg.ollama_surge_url {
+        if let Ok(text) = call_chat(surge_url, &cfg.surge_model, 14).await {
+            return Ok(text);
+        }
+    }
+
+    Err(last_err)
+}

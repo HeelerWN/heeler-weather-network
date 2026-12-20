@@ -715,3 +715,82 @@ pub struct LongRangeResponse {
     pub ai_model_used: Option<String>,
     pub failover: FailoverMeta,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpaceWeatherScale {
+    /// "G" | "R" | "S"
+    pub code: String,
+    pub level: u8,
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpaceWeatherDayForecast {
+    pub date: String,
+    pub g_scale: u8,
+    pub g_text: String,
+    pub r_minor_prob_pct: u8,
+    pub r_major_prob_pct: u8,
+    pub s_prob_pct: u8,
+    pub max_kp: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpaceWeatherKpPoint {
+    pub time_tag: String,
+    pub kp: f64,
+    /// "observed" | "estimated" | "predicted"
+    pub observed: String,
+    pub noaa_scale: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpaceWeatherAlert {
+    pub product_id: String,
+    pub issue_datetime: String,
+    pub headline: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpaceWeatherImpact {
+    pub category: String,
+    pub status: String,
+    /// "quiet" | "minor" | "moderate" | "high"
+    pub severity: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpaceWeatherResponse {
+    pub updated_at: String,
+    pub g_scale: SpaceWeatherScale,
+    pub r_scale: SpaceWeatherScale,
+    pub s_scale: SpaceWeatherScale,
+    pub past_24h_max_g: u8,
+    pub past_24h_max_r: u8,
+    pub past_24h_max_s: u8,
+    pub kp_current: f64,
+    pub kp_label: String,
+    pub kp_3day_max: f64,
+    pub solar_wind_speed_kms: Option<f64>,
+    pub solar_wind_bt_nt: Option<f64>,
+    pub solar_wind_bz_nt: Option<f64>,
+    pub solar_wind_bz_label: String,
+    pub xray_flux_wm2: Option<f64>,
+    pub xray_class: String,
+    pub arkansas_aurora_level: String,
+    pub arkansas_aurora_verdict: String,
+    pub arkansas_aurora_detail: String,
+    pub impacts: Vec<SpaceWeatherImpact>,
+    pub ai_briefing: String,
+    pub ai_active: bool,
+    pub forecast_3day: Vec<SpaceWeatherDayForecast>,
+    pub kp_series: Vec<SpaceWeatherKpPoint>,
+    pub alerts: Vec<SpaceWeatherAlert>,
+    pub aurora_north_image_url: String,
+    pub sun_suvi_195_url: String,
+    pub sun_suvi_131_url: String,
+    pub data_source_note: String,
+}

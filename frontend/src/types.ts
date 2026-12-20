@@ -850,3 +850,73 @@ export interface GoesResponse {
   fire_hotspots: GoesFireHotspot[];
   elapsed_ms: number;
 }
+
+export interface SpaceWeatherScale {
+  code: string;
+  level: number;
+  label: string;
+  description: string;
+}
+
+export interface SpaceWeatherDayForecast {
+  date: string;
+  g_scale: number;
+  g_text: string;
+  r_minor_prob_pct: number;
+  r_major_prob_pct: number;
+  s_prob_pct: number;
+  max_kp: number;
+}
+
+export interface SpaceWeatherKpPoint {
+  time_tag: string;
+  kp: number;
+  observed: string;
+  noaa_scale: string | null;
+}
+
+export interface SpaceWeatherAlert {
+  product_id: string;
+  issue_datetime: string;
+  headline: string;
+  message: string;
+}
+
+export interface SpaceWeatherImpact {
+  category: string;
+  status: string;
+  severity: 'quiet' | 'minor' | 'moderate' | 'high' | string;
+  summary: string;
+}
+
+export interface SpaceWeatherResponse {
+  updated_at: string;
+  g_scale: SpaceWeatherScale;
+  r_scale: SpaceWeatherScale;
+  s_scale: SpaceWeatherScale;
+  past_24h_max_g: number;
+  past_24h_max_r: number;
+  past_24h_max_s: number;
+  kp_current: number;
+  kp_label: string;
+  kp_3day_max: number;
+  solar_wind_speed_kms: number | null;
+  solar_wind_bt_nt: number | null;
+  solar_wind_bz_nt: number | null;
+  solar_wind_bz_label: string;
+  xray_flux_wm2: number | null;
+  xray_class: string;
+  arkansas_aurora_level: 'none' | 'low' | 'watch' | 'likely' | string;
+  arkansas_aurora_verdict: string;
+  arkansas_aurora_detail: string;
+  impacts: SpaceWeatherImpact[];
+  ai_briefing: string;
+  ai_active: boolean;
+  forecast_3day: SpaceWeatherDayForecast[];
+  kp_series: SpaceWeatherKpPoint[];
+  alerts: SpaceWeatherAlert[];
+  aurora_north_image_url: string;
+  sun_suvi_195_url: string;
+  sun_suvi_131_url: string;
+  data_source_note: string;
+}
