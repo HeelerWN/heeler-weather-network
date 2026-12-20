@@ -163,6 +163,14 @@ const EDUCATION_GROUPS: { heading: string; subtitle: string; items: ResourceLink
         cost: '100% Free',
       },
       {
+        title: 'NOAA Space Weather Scales & Aurora Forecast (SWPC)',
+        org: 'NOAA Space Weather Prediction Center',
+        url: 'https://www.swpc.noaa.gov/noaa-scales-explanation',
+        summary:
+          'Official plain-English guide to NOAA Geomagnetic Storm (G1–G5), Radio Blackout (R1–R5), and Solar Radiation (S1–S5) scales and Kp aurora thresholds.',
+        cost: '100% Free',
+      },
+      {
         title: 'NWS Weather Safety & Ready.gov Severe Weather',
         org: 'National Weather Service / FEMA',
         url: 'https://www.weather.gov/safety/',
@@ -1580,9 +1588,10 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
               2. Hourly &amp; Winter P-Type ML-MOS v3
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              Trained on 4 years (321,141 observations) of Arkansas METARs + 1 km terrain Cold-Drainage data, ML-MOS v3 corrects
-              systematic model bias across hourly temps, dewpoints, wind gusts, daily High/Low, and tricky Arkansas Fall Line
-              winter transitions (Rain vs. Freezing Rain / Sleet vs. Snow using wet-bulb physics).
+              Trained on 4 years (321,141 observations) of Arkansas METARs + 1 km terrain Cold-Drainage data with a 30-day
+              automatic holdout-gated retrainer, ML-MOS v3 corrects systematic model bias across hourly temps, dewpoints,
+              wind gusts, daily High/Low, and tricky Arkansas Fall Line winter transitions (Rain vs. Freezing Rain / Sleet vs.
+              Snow using wet-bulb physics).
             </p>
           </div>
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
@@ -1602,7 +1611,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
               Our plain-English briefings are written by two custom Arkansas-trained FOSS meteorologist LLMs (
               <strong>heeler-met:14b-v3</strong> primary across 4× parallel GPU slots + dedicated{' '}
-              <strong>heeler-met-surge:7b</strong> (4× overflow slots for severe weather traffic spikes) trained on all 6
+              <strong>heeler-met-surge:7b</strong> across 4× overflow slots for severe weather traffic spikes), trained on all 6
               bordering Arkansas NWS forecast offices, SPC/WPC discussions, and live weather balloon soundings.
             </p>
           </div>

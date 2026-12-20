@@ -89,17 +89,17 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
           blends an 8-model Physics + Dual-AI hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, NOAA AI-GFS, ECMWF IFS (Euro),
           ECMWF AIFS (Euro AI), UK Met Office 10km, DWD ICON, and CMC RDPS+GEM) with 182–203 member 4-center
           probabilistic ensembles (Euro IFS-ENS, Euro AIFS-ENS, NOAA GEFS, NOAA AI-GEFS, Canadian CMC GEPS, and UKMO ENS),
-          applies custom 4-year Arkansas Hourly &amp; Multi-Hazard LightGBM ML-MOS v3 calibration (trained on 321,141 Arkansas hourly METARs + 1 km USGS DEM Cold-Drainage topography for hourly temperature, dewpoint/RH, wind gusts, winter freezing-rain/sleet/snow precipitation type, and daily High/Low — beating official NOAA NBM across all 7 active heads on unseen holdout data) plus Hours 1–10 real-time ground-truth error nudging,
+          applies custom 4-year Arkansas Hourly &amp; Multi-Hazard LightGBM ML-MOS v3 calibration (trained on 321,141 Arkansas hourly METARs + 1 km USGS DEM Cold-Drainage topography + a 30-day automatic holdout-gated retrainer for hourly temperature, dewpoint/RH, wind gusts, winter freezing-rain/sleet/snow precipitation type, and daily High/Low — beating official NOAA NBM across all 7 active heads on unseen holdout data) with Low-specific nocturnal inversion priors, real continuous hourly cloud cover, selection-bias-free forecasted sky-regime calibration, and diurnal-aware Hours 1–10 real-time ground-truth error nudging,
           ingests native 3 km NOAA REFS (14-member storm-scale ensemble GRIB2 for Arkansas supercell rotation swaths, Flash Flood Guidance exceedance, and LPMM QPF) alongside twice-daily live KLZK/KSGF/KSHV weather balloon soundings (RAOB),
           overlays live 5-minute ground-truth readings from 110+ Arkansas &amp; border FAA ASOS/AWOS airports, 37 official
           ARDOT RWIS highway weather stations, the NOAA NCEI USCRN Batesville research station, and audited Arkansas
           CWOP citizen weather stations fused through our custom PyTorch-trained Arkansas Neural-Kernel 3D Terrain Kriging
           microclimate model (trained on 487,433 3-year Arkansas station-hours + 1 km USGS 3DEP DEM topography and verified on
           8 completely unseen Arkansas stations) guarded by a strict 6-gate automated spatial/dewpoint/model quality-control engine (with graduated 4–15 mile 2.5km
-          terrain blending, FAA-only wind protection, and 30-day Arkansas verification), pairs them directly with official NOAA NEXRAD Level II dual-pol radar (with live beam
-          height), live 5-minute NOAA GOES-19 (GOES-East) ABI Satellite (IR Cloud Tops, Fog/Low-Stratus BTD, Daytime Visible, Active Wildfire Hotspots) &amp; 20-second GLM Total Lightning (also powering Hours 1–6 daytime cloud/fog temperature nudging), and our custom PyTorch-trained Phase 3 v2 Heeler AI 0–2 Hour Multi-Sensor Storm Nowcaster (trained on 42 multi-season Arkansas tornado, supercell &amp; flash-flood outbreaks fusing 1 km NOAA MRMS + GOES-16/19 IR &amp; GLM Lightning + USGS DEM terrain — outperforming classical optical-flow advection by +21.5% Rain CSI, +29.7% Storm CSI, +84% Convective Initiation CSI, and +94% Severe-Core CSI on unseen 2025–2026 outbreaks), SPC Day 1–3 outlooks &amp; Mesoscale Discussions plus hybrid Days 4–8 Severe Outlooks (Official SPC + ECMWF IFS / NOAA GFS / Canadian GEM 3-center consensus), Days 8–14 103-member Arkansas Snow Potential outlooks, WPC Flash Flood outlooks, UCAR/NOAA GFS severe
+          terrain blending, FAA-only wind protection, and rolling 30-day daily, hourly &amp; MRMS QPE/SPC storm verification), pairs them directly with official NOAA NEXRAD Level II dual-pol radar (with live beam
+          height), live 5-minute NOAA GOES-19 (GOES-East) ABI Satellite (IR Cloud Tops, Fog/Low-Stratus BTD, Daytime Visible, Active Wildfire Hotspots) &amp; 20-second GLM Total Lightning (also powering Hours 1–6 daytime cloud/fog temperature nudging), and our custom PyTorch-trained Phase 3 v2 Heeler AI 0–2 Hour Multi-Sensor Storm Nowcaster (trained on 42 multi-season Arkansas tornado, supercell &amp; flash-flood outbreaks fusing 1 km NOAA MRMS + GOES-16/19 IR &amp; GLM Lightning + USGS DEM terrain — outperforming classical optical-flow advection by +21.5% Rain CSI, +29.7% Storm CSI, +84% Convective Initiation CSI, and +94% Severe-Core CSI on unseen 2025–2026 outbreaks), SPC Day 1–3 outlooks &amp; Mesoscale Discussions plus hybrid Days 4–8 Severe Outlooks (Official SPC + ECMWF IFS / NOAA GFS / Canadian GEM 3-center consensus), Days 8–14 103-member Arkansas Snow Potential outlooks, WPC Flash Flood outlooks, NOAA SWPC Space Weather, Aurora &amp; Interactive Arkansas Night Sky Star Guide, UCAR/NOAA GFS severe
           diagnostics, and EPA AirNow/Arkansas DEQ air-quality monitors, and synthesizes plain-English briefings using
-          our pair of custom Arkansas-trained FOSS meteorologist LLMs (primary heeler-met:14b-v3 Q8_0 across 4× parallel GPU slots + dedicated heeler-met-surge:7b Q5_K_M across 4× storm-surge overflow slots, backed by our 52-chunk 6-WFO Meteorology RAG + live 0–2 hr AI radar nowcast &amp; GOES-19 satellite/GLM context) on self-hosted
+          our pair of custom Arkansas-trained FOSS meteorologist LLMs (primary heeler-met:14b-v3 Q8_0 across 4× parallel GPU slots + dedicated heeler-met-surge:7b Q5_K_M across 4× storm-surge overflow slots, backed by our 40-playbook 6-WFO Meteorology RAG + live 0–2 hr AI radar nowcast &amp; GOES-19 satellite/GLM context) on self-hosted
           hardware running a Rust backend.
         </p>
 
@@ -425,7 +425,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
               Every 6 hours, Heeler logs Day 1–3 high/low and precipitation probability forecasts for{' '}
               <span className="font-semibold">Heeler Weather Network</span>,{' '}
               <span className="font-semibold">National Weather Service (NWS)</span>, and all 8 component models across
-              10 Arkansas ASOS hubs (KLIT, KSRC, KXNA, KFSM, KJBR, KHOT, KPBF, KTXK, KELD, KHRO). As each target date
+              10 Arkansas ASOS hubs (KLIT, KSRC, KFYV, KFSM, KJBR, KHOT, KPBF, KTXK, KELD, KHRO). As each target date
               finishes and official IEM <span className="font-mono">AR_ASOS</span> observations publish, head-to-head
               MAE, ±3°F hit rate, Brier scores, and rolling 30-day adaptive skill weights populate automatically here.
             </p>
@@ -516,7 +516,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
           </div>
         </div>
         <div className="mt-3 pt-3 border-t border-slate-200/70 dark:border-slate-800/70 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-          <span>100% Free &amp; Open-Source Software (MIT License) · Built in Rust &amp; React</span>
+          <span>100% Free &amp; Open-Source Software (MIT License) · Built in Rust &amp; React · SHA256 Checksums &amp; Built-In Update Alerts</span>
           <a
             href="https://github.com/HeelerWN/heeler-weather-network"
             target="_blank"
