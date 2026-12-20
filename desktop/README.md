@@ -6,7 +6,8 @@
 - **Default Server (`https://heelerwn.com`):** Connects directly to your Cloudflare-hosted Heeler Weather Network server for AI probabilistic forecasts and 2048×2048 NEXRAD dual radar.
 - **24/7 System-Tray Background Mode:** Closing the window minimizes it to the system tray instead of exiting. Left-click the tray icon to show/hide; right-click for quick actions or **Quit**.
 - **Native OS Severe Weather Warning Notifications:** A lightweight background Rust task polls `https://heelerwn.com/api/alerts` every 90 seconds — and automatically fails over directly to `https://api.weather.gov/alerts/active?area=AR` if `heelerwn.com` is unreachable. Sends native Linux (`libnotify`/KDE Plasma/GNOME) and Windows Action Center alerts for Tornado, Severe Thunderstorm, Flash Flood, Ice/Winter Storm Warnings, and alerts in your selected Arkansas county.
-- **Tray Controls:** Switch between `heelerwn.com` and `Local Dev (127.0.0.1:8000)`, toggle **All AR Severe + My County** vs **My County Only**, test native notifications, open Live Radar, or enable **Launch at Login**.
+- **Tray Controls:** Switch between `heelerwn.com` and `Local Dev (127.0.0.1:8000)`, toggle **All AR Severe + My County** vs **My County Only**, test native notifications, open Live Radar, check for GitHub Releases updates (with expandable plain-English "See changes" notes), or enable **Launch at Login**.
+- **Security Hardening:** Explicit Tauri v2 CSP, least-privilege `core:event:default` capabilities, validated server/release URLs, Pango-escaped Linux notifications with outbreak toast capping, and `SHA256SUMS.txt` checksums published on every release.
 
 ## Building Locally on Fedora Linux
 Install the one-time Fedora Tauri v2 development headers:
