@@ -996,3 +996,704 @@ export function projectToSkyDome(
     y: cy - r * Math.cos(azRad),
   };
 }
+
+// ---------------------------------------------------------------------------
+// 7-Day Moon Phase Calendar & Arkansas Meteor Shower Forecast (100% local math)
+// ---------------------------------------------------------------------------
+
+export interface DailyMoonPhase {
+  isoDate: string;
+  dayLabel: string;
+  dateLabel: string;
+  phaseName: string;
+  emoji: string;
+  illuminationPct: number;
+  ageDays: number;
+  skyImpact: MoonInfo['skyImpact'];
+  moonriseCt: string;
+  moonsetCt: string;
+}
+
+export interface WeeklyMoonForecast {
+  days: DailyMoonPhase[];
+  nextFullMoonLabel: string;
+  nextNewMoonLabel: string;
+}
+
+export interface MeteorShowerForecast {
+  id: string;
+  name: string;
+  parentBody: string;
+  radiantConstellation: string;
+  speedKms: number;
+  zhr: number;
+  status: 'peaking' | 'active' | 'upcoming';
+  statusLabel: string;
+  daysUntilPeak: number;
+  peakIsoDate: string;
+  peakDateLabel: string;
+  activeRangeLabel: string;
+  bestWindowCt: string;
+  radiantDirection: string;
+  expectedRateAr: string;
+  moonPctOnPeak: number;
+  moonEmojiOnPeak: string;
+  moonInterference:
+    | 'Ideal (Dark Moon)'
+    | 'Moon Sets Before Window'
+    | 'Good (Low Moon)'
+    | 'Moderate Moon'
+    | 'Bright Moon';
+  weatherNote: string | null;
+  viewingTip: string;
+}
+
+interface MeteorShowerCatalogEntry {
+  id: string;
+  name: string;
+  parentBody: string;
+  radiantConstellation: string;
+  ra: number; // decimal hours
+  dec: number; // degrees
+  speedKms: number;
+  zhr: number;
+  startMonth: number;
+  startDay: number;
+  peakMonth: number;
+  peakDay: number;
+  endMonth: number;
+  endDay: number;
+  eveningFavor?: boolean;
+  tip: string;
+}
+
+const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
+  {
+    id: 'quadrantids',
+    name: 'Quadrantids',
+    parentBody: 'Asteroid 2003 EH1',
+    radiantConstellation: 'Boötes (NE)',
+    ra: 15.33,
+    dec: 49.5,
+    speedKms: 41,
+    zhr: 110,
+    startMonth: 12,
+    startDay: 28,
+    peakMonth: 1,
+    peakDay: 4,
+    endMonth: 1,
+    endDay: 12,
+    tip: 'Sharp ~6-hour peak with bright blue-white fireballs; bundle up and look high northeast in the pre-dawn hours.',
+  },
+  {
+    id: 'lyrids',
+    name: 'Lyrids',
+    parentBody: 'Comet C/1861 G1 Thatcher',
+    radiantConstellation: 'Lyra (near Vega)',
+    ra: 18.07,
+    dec: 34.0,
+    speedKms: 49,
+    zhr: 18,
+    startMonth: 4,
+    startDay: 14,
+    peakMonth: 4,
+    peakDay: 22,
+    endMonth: 4,
+    endDay: 30,
+    tip: 'Fast spring meteors that occasionally leave glowing dust trails for several seconds; look toward bright blue-white Vega.',
+  },
+  {
+    id: 'eta-aquariids',
+    name: 'Eta Aquariids',
+    parentBody: 'Halley’s Comet (1P/Halley)',
+    radiantConstellation: 'Aquarius (SE)',
+    ra: 22.53,
+    dec: -1.0,
+    speedKms: 66,
+    zhr: 50,
+    startMonth: 4,
+    startDay: 19,
+    peakMonth: 5,
+    peakDay: 6,
+    endMonth: 5,
+    endDay: 28,
+    tip: 'Ultra-fast Halley’s Comet debris producing dramatic long “earthgrazer” streaks skimming up from the southeastern horizon before dawn.',
+  },
+  {
+    id: 'southern-delta-aquariids',
+    name: 'Southern Delta Aquariids',
+    parentBody: 'Comet 96P/Machholz',
+    radiantConstellation: 'Aquarius (S)',
+    ra: 22.67,
+    dec: -16.0,
+    speedKms: 41,
+    zhr: 20,
+    startMonth: 7,
+    startDay: 12,
+    peakMonth: 7,
+    peakDay: 30,
+    endMonth: 8,
+    endDay: 23,
+    tip: 'Steady midsummer meteors overlapping with early Perseids and bright Alpha Capricornid fireballs in the southern sky.',
+  },
+  {
+    id: 'alpha-capricornids',
+    name: 'Alpha Capricornids',
+    parentBody: 'Comet 169P/NEAT',
+    radiantConstellation: 'Capricornus (S)',
+    ra: 20.47,
+    dec: -10.0,
+    speedKms: 23,
+    zhr: 5,
+    startMonth: 7,
+    startDay: 3,
+    peakMonth: 7,
+    peakDay: 31,
+    endMonth: 8,
+    endDay: 15,
+    tip: 'Low hourly count, but famous across Arkansas for slow, bright yellow-gold fireballs that glide smoothly across the sky.',
+  },
+  {
+    id: 'perseids',
+    name: 'Perseids',
+    parentBody: 'Comet 109P/Swift-Tuttle',
+    radiantConstellation: 'Perseus (NE)',
+    ra: 3.2,
+    dec: 58.0,
+    speedKms: 59,
+    zhr: 100,
+    startMonth: 7,
+    startDay: 17,
+    peakMonth: 8,
+    peakDay: 13,
+    endMonth: 8,
+    endDay: 24,
+    tip: 'The premier warm-weather shower of the year — bright, fast, and rich in fireballs. Activity ramps up strongly after midnight.',
+  },
+  {
+    id: 'draconids',
+    name: 'Draconids',
+    parentBody: 'Comet 21P/Giacobini-Zinner',
+    radiantConstellation: 'Draco (NW)',
+    ra: 17.47,
+    dec: 54.0,
+    speedKms: 20,
+    zhr: 10,
+    startMonth: 10,
+    startDay: 6,
+    peakMonth: 10,
+    peakDay: 8,
+    endMonth: 10,
+    endDay: 10,
+    eveningFavor: true,
+    tip: 'A rare evening-friendly shower — unlike most showers, the Draconids are best right after sunset as soon as the sky gets dark.',
+  },
+  {
+    id: 'orionids',
+    name: 'Orionids',
+    parentBody: 'Halley’s Comet (1P/Halley)',
+    radiantConstellation: 'Orion (SE)',
+    ra: 6.33,
+    dec: 16.0,
+    speedKms: 66,
+    zhr: 20,
+    startMonth: 10,
+    startDay: 2,
+    peakMonth: 10,
+    peakDay: 21,
+    endMonth: 11,
+    endDay: 7,
+    tip: 'Crisp October meteors from Halley’s Comet radiating just above Orion’s shoulder (Betelgeuse); look slightly away from Orion for the longest streaks.',
+  },
+  {
+    id: 'southern-taurids',
+    name: 'Southern Taurids',
+    parentBody: 'Comet 2P/Encke',
+    radiantConstellation: 'Taurus (S)',
+    ra: 3.47,
+    dec: 14.0,
+    speedKms: 27,
+    zhr: 7,
+    startMonth: 9,
+    startDay: 10,
+    peakMonth: 11,
+    peakDay: 5,
+    endMonth: 11,
+    endDay: 20,
+    tip: 'Known as the “Halloween fireballs” — slow, dramatic, bright meteors that are easy to spot even from suburban Arkansas yards.',
+  },
+  {
+    id: 'northern-taurids',
+    name: 'Northern Taurids',
+    parentBody: 'Asteroid 2004 TG10',
+    radiantConstellation: 'Taurus (S)',
+    ra: 3.87,
+    dec: 22.0,
+    speedKms: 29,
+    zhr: 5,
+    startMonth: 10,
+    startDay: 20,
+    peakMonth: 11,
+    peakDay: 12,
+    endMonth: 12,
+    endDay: 10,
+    tip: 'Overlaps with the Southern Taurids in early-to-mid November, boosting the odds of slow, bright autumn fireballs near midnight.',
+  },
+  {
+    id: 'leonids',
+    name: 'Leonids',
+    parentBody: 'Comet 55P/Tempel-Tuttle',
+    radiantConstellation: 'Leo (E)',
+    ra: 10.13,
+    dec: 22.0,
+    speedKms: 71,
+    zhr: 15,
+    startMonth: 11,
+    startDay: 6,
+    peakMonth: 11,
+    peakDay: 17,
+    endMonth: 11,
+    endDay: 30,
+    tip: 'Fastest major meteor shower of the year (71 km/s), famous for razor-sharp green-blue streaks and persistent smoky trains before dawn.',
+  },
+  {
+    id: 'geminids',
+    name: 'Geminids',
+    parentBody: 'Asteroid 3200 Phaethon',
+    radiantConstellation: 'Gemini (overhead)',
+    ra: 7.47,
+    dec: 33.0,
+    speedKms: 35,
+    zhr: 120,
+    startMonth: 12,
+    startDay: 4,
+    peakMonth: 12,
+    peakDay: 14,
+    endMonth: 12,
+    endDay: 20,
+    tip: 'The strongest, most reliable meteor shower of the year — bright, multicolored meteors start showing up as early as 9–10 PM CT and peak near 2 AM.',
+  },
+  {
+    id: 'ursids',
+    name: 'Ursids',
+    parentBody: 'Comet 8P/Tuttle',
+    radiantConstellation: 'Ursa Minor (Little Dipper · N)',
+    ra: 14.47,
+    dec: 76.0,
+    speedKms: 33,
+    zhr: 10,
+    startMonth: 12,
+    startDay: 17,
+    peakMonth: 12,
+    peakDay: 22,
+    endMonth: 12,
+    endDay: 26,
+    tip: 'Solstice-week shower radiating near the Little Dipper — stays above Arkansas’s northern horizon all night and peaks cleanly in the pre-dawn hours.',
+  },
+];
+
+function readChicagoDateParts(d: Date): { year: number; month: number; day: number } {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Chicago',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(d);
+  return {
+    year: Number(parts.find((p) => p.type === 'year')?.value ?? '2026'),
+    month: Number(parts.find((p) => p.type === 'month')?.value ?? '1'),
+    day: Number(parts.find((p) => p.type === 'day')?.value ?? '1'),
+  };
+}
+
+/** Construct an exact UTC Date corresponding to (year, month 1..12, day, hourCt) in America/Chicago */
+function chicagoWallTimeToDate(
+  year: number,
+  month: number,
+  day: number,
+  hourCt: number,
+  minuteCt = 0
+): Date {
+  // Start with CST (-6h) approximation, then adjust cleanly if date is in CDT (-5h)
+  let guess = new Date(Date.UTC(year, month - 1, day, hourCt + 6, minuteCt, 0));
+  const clk = readChicagoClock(guess);
+  let diff = hourCt - clk.hour;
+  if (diff > 12) diff -= 24;
+  if (diff < -12) diff += 24;
+  if (diff !== 0) {
+    guess = new Date(guess.getTime() + diff * 3_600_000);
+  }
+  return guess;
+}
+
+function formatCtShortClock(d: Date): string {
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Chicago',
+      hour: 'numeric',
+      minute: '2-digit',
+    }).format(d);
+  } catch {
+    return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  }
+}
+
+function formatCtTzAbbr(d: Date): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Chicago',
+      timeZoneName: 'short',
+    }).formatToParts(d);
+    return parts.find((p) => p.type === 'timeZoneName')?.value ?? 'CT';
+  } catch {
+    return 'CT';
+  }
+}
+
+function formatCtMonthDay(d: Date, withWeekday = false): string {
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Chicago',
+      ...(withWeekday ? { weekday: 'short' as const } : {}),
+      month: 'short',
+      day: 'numeric',
+    }).format(d);
+  } catch {
+    return d.toDateString();
+  }
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function findMoonRiseSetForCtDay(
+  year: number,
+  month: number,
+  day: number,
+  lat: number,
+  lon: number
+): { rise: string; set: string } {
+  const start = chicagoWallTimeToDate(year, month, day, 0, 0);
+  const stepMs = 15 * 60_000;
+  const horizonDeg = -0.3;
+  let prevAlt = computeMoonInfo(start, lat, lon).alt - horizonDeg;
+  let rise: string | null = null;
+  let set: string | null = null;
+
+  for (let i = 1; i <= 96; i++) {
+    const t = new Date(start.getTime() + i * stepMs);
+    const curAlt = computeMoonInfo(t, lat, lon).alt - horizonDeg;
+    if (prevAlt < 0 && curAlt >= 0 && !rise) {
+      const frac = -prevAlt / (curAlt - prevAlt || 1e-6);
+      rise = formatCtShortClock(new Date(start.getTime() + (i - 1 + frac) * stepMs));
+    } else if (prevAlt >= 0 && curAlt < 0 && !set) {
+      const frac = prevAlt / (prevAlt - curAlt || 1e-6);
+      set = formatCtShortClock(new Date(start.getTime() + (i - 1 + frac) * stepMs));
+    }
+    prevAlt = curAlt;
+  }
+
+  return {
+    rise: rise ?? 'No rise',
+    set: set ?? 'No set',
+  };
+}
+
+/** Compute Moon info at 9:00 PM Central Time for any YYYY-MM-DD calendar date */
+export function computeMoonForIsoDate(isoDate: string, lat = 34.7465, lon = -92.2896): MoonInfo {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate.trim());
+  if (!m) return computeMoonInfo(new Date(), lat, lon);
+  const d = chicagoWallTimeToDate(Number(m[1]), Number(m[2]), Number(m[3]), 21, 0);
+  return computeMoonInfo(d, lat, lon);
+}
+
+/** 7-day Arkansas Moon Phase Calendar with Moonrise/Moonset & next Full/New Moon milestones */
+export function computeWeeklyMoonPhases(
+  lat = 34.7465,
+  lon = -92.2896,
+  now: Date = new Date()
+): WeeklyMoonForecast {
+  const todayCt = readChicagoDateParts(now);
+  const days: DailyMoonPhase[] = [];
+
+  for (let offset = 0; offset < 7; offset++) {
+    const baseUtc = new Date(Date.UTC(todayCt.year, todayCt.month - 1, todayCt.day + offset, 12, 0, 0));
+    const y = baseUtc.getUTCFullYear();
+    const mo = baseUtc.getUTCMonth() + 1;
+    const da = baseUtc.getUTCDate();
+    const eveningCt = chicagoWallTimeToDate(y, mo, da, 21, 0);
+    const moon = computeMoonInfo(eveningCt, lat, lon);
+    const { rise, set } = findMoonRiseSetForCtDay(y, mo, da, lat, lon);
+
+    const weekday = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Chicago',
+      weekday: 'short',
+    }).format(eveningCt);
+
+    days.push({
+      isoDate: `${y}-${pad2(mo)}-${pad2(da)}`,
+      dayLabel: offset === 0 ? 'Today' : weekday,
+      dateLabel: formatCtMonthDay(eveningCt, false),
+      phaseName: moon.phaseName,
+      emoji: moon.emoji,
+      illuminationPct: moon.illuminationPct,
+      ageDays: moon.ageDays,
+      skyImpact: moon.skyImpact,
+      moonriseCt: rise,
+      moonsetCt: set,
+    });
+  }
+
+  // Exact upcoming Full Moon & New Moon dates from synodic phase
+  const synodic = 29.530588853;
+  const refNewMoon = 2451550.09765;
+  const jdNow = julianDate(now);
+  let ageNow = (jdNow - refNewMoon) % synodic;
+  if (ageNow < 0) ageNow += synodic;
+
+  const daysToFull = ageNow <= synodic / 2 ? synodic / 2 - ageNow : synodic * 1.5 - ageNow;
+  const daysToNew = synodic - ageNow;
+  const nextFullDate = new Date(now.getTime() + daysToFull * 86_400_000);
+  const nextNewDate = new Date(now.getTime() + daysToNew * 86_400_000);
+
+  return {
+    days,
+    nextFullMoonLabel: formatCtMonthDay(nextFullDate, true),
+    nextNewMoonLabel: formatCtMonthDay(nextNewDate, true),
+  };
+}
+
+function dayOfYearUtc(y: number, m: number, d: number): number {
+  return Math.floor((Date.UTC(y, m - 1, d) - Date.UTC(y, 0, 1)) / 86_400_000);
+}
+
+function monthShortName(m: number): string {
+  return ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][(m - 1) % 12];
+}
+
+/** Compute Arkansas Meteor Shower Forecast with dynamically calculated optimal Central Time viewing windows */
+export function computeMeteorShowerForecast(
+  lat = 34.7465,
+  lon = -92.2896,
+  now: Date = new Date(),
+  dailyWeather?: Array<{ date: string; condition: string; precip_chance_pct: number }>
+): MeteorShowerForecast[] {
+  const todayCt = readChicagoDateParts(now);
+  const todayMidnightUtc = Date.UTC(todayCt.year, todayCt.month - 1, todayCt.day);
+  const weatherByIso = new Map<string, { condition: string; precip_chance_pct: number }>();
+  if (dailyWeather) {
+    for (const d of dailyWeather) {
+      weatherByIso.set(d.date, { condition: d.condition, precip_chance_pct: d.precip_chance_pct });
+    }
+  }
+
+  const results: MeteorShowerForecast[] = [];
+
+  for (const s of ARKANSAS_METEOR_SHOWERS) {
+    // Resolve the nearest active or upcoming occurrence across year boundaries (e.g., Dec 28 -> Jan 12 Quadrantids)
+    let chosenStartMs = 0;
+    let chosenPeakMs = 0;
+    let chosenEndMs = 0;
+
+    for (const candidateYear of [todayCt.year - 1, todayCt.year, todayCt.year + 1]) {
+      const startYr = s.startMonth > s.peakMonth ? candidateYear - 1 : candidateYear;
+      const endYr = s.endMonth < s.peakMonth ? candidateYear + 1 : candidateYear;
+      const startMs = Date.UTC(startYr, s.startMonth - 1, s.startDay);
+      const peakMs = Date.UTC(candidateYear, s.peakMonth - 1, s.peakDay);
+      const endMs = Date.UTC(endYr, s.endMonth - 1, s.endDay);
+      if (endMs >= todayMidnightUtc) {
+        chosenStartMs = startMs;
+        chosenPeakMs = peakMs;
+        chosenEndMs = endMs;
+        break;
+      }
+    }
+
+    const daysUntilPeak = Math.round((chosenPeakMs - todayMidnightUtc) / 86_400_000);
+    const isActive = todayMidnightUtc >= chosenStartMs && todayMidnightUtc <= chosenEndMs;
+    const isPeaking = isActive && Math.abs(daysUntilPeak) <= 1;
+
+    let status: MeteorShowerForecast['status'] = 'upcoming';
+    let statusLabel = `Peaks in ${daysUntilPeak} days`;
+    if (isPeaking) {
+      status = 'peaking';
+      statusLabel =
+        daysUntilPeak === 0
+          ? 'Peak Night Tonight!'
+          : daysUntilPeak === 1
+          ? 'Peaks Tomorrow Night!'
+          : 'Peak Night (Active)';
+    } else if (isActive) {
+      status = 'active';
+      statusLabel =
+        daysUntilPeak > 0
+          ? `Active Now · Peaks in ${daysUntilPeak}d`
+          : `Active Now · Fading (${Math.abs(daysUntilPeak)}d past peak)`;
+    } else if (daysUntilPeak === 1) {
+      statusLabel = 'Peaks Tomorrow Night';
+    }
+
+    // Evaluate night-sky geometry on the target viewing night:
+    // If active right now, evaluate TONIGHT; if upcoming, evaluate the night leading into peak morning!
+    const evalBaseMs = isActive
+      ? todayMidnightUtc
+      : s.eveningFavor
+      ? chosenPeakMs
+      : chosenPeakMs - 86_400_000;
+    const evalDateObj = new Date(evalBaseMs);
+    const ey = evalDateObj.getUTCFullYear();
+    const em = evalDateObj.getUTCMonth() + 1;
+    const ed = evalDateObj.getUTCDate();
+    const evalIso = `${ey}-${pad2(em)}-${pad2(ed)}`;
+
+    // Scan 6:30 PM CT through 6:45 AM CT (next morning) at 15-min steps to find exact dark + high-radiant window
+    const startScan = chicagoWallTimeToDate(ey, em, ed, 18, 30);
+    const stepMs = 15 * 60_000;
+    const slots: Array<{
+      date: Date;
+      score: number;
+      radAlt: number;
+      radAz: number;
+      moonUp: boolean;
+      moonIllum: number;
+    }> = [];
+
+    for (let i = 0; i <= 49; i++) {
+      const t = new Date(startScan.getTime() + i * stepMs);
+      const sun = computeSunPosition(t, lat, lon);
+      if (sun.alt > -9) continue; // Only true dark sky (past civil/early nautical twilight)
+      const lst = localSiderealTimeDeg(t, lon);
+      const rad = equatorialToHorizontal(s.ra, s.dec, lat, lst);
+      const moon = computeMoonInfo(t, lat, lon);
+      if (rad.alt < 10) continue;
+
+      const radFactor = Math.sin(Math.max(10, rad.alt) * DEG2RAD);
+      const moonPenalty = moon.isUp ? 1 - 0.68 * (moon.illuminationPct / 100) : 1.0;
+      // Earth's morning leading hemisphere boosts meteor rates after midnight (unless evening-favored Draconids)
+      const clk = readChicagoClock(t);
+      const afterMidnight = clk.hour >= 0 && clk.hour <= 6;
+      const apexBoost = s.eveningFavor ? (clk.hour >= 19 && clk.hour <= 22 ? 1.35 : 0.85) : afterMidnight ? 1.30 : 0.92;
+      const score = radFactor * moonPenalty * apexBoost;
+      slots.push({
+        date: t,
+        score,
+        radAlt: rad.alt,
+        radAz: rad.az,
+        moonUp: moon.isUp,
+        moonIllum: moon.illuminationPct,
+      });
+    }
+
+    let bestWindowCt = s.eveningFavor ? '7:30 PM – 10:30 PM CT' : '1:00 AM – 5:00 AM CT';
+    let peakRadAlt = 45;
+    let peakRadAz = 45;
+    let avgMoonUpPct = 0;
+
+    if (slots.length > 0) {
+      const peakSlot = slots.reduce((best, cur) => (cur.score > best.score ? cur : best), slots[0]);
+      peakRadAlt = peakSlot.radAlt;
+      peakRadAz = peakSlot.radAz;
+      const cutoff = peakSlot.score * 0.72;
+      const goodSlots = slots.filter((sl) => sl.score >= cutoff);
+      const firstGood = goodSlots[0] ?? peakSlot;
+      const lastGood = goodSlots[goodSlots.length - 1] ?? peakSlot;
+      const candidateEnd = new Date(lastGood.date.getTime() + stepMs);
+      const endDate =
+        computeSunPosition(candidateEnd, lat, lon).alt <= -9 ? candidateEnd : lastGood.date;
+      const tz = formatCtTzAbbr(firstGood.date);
+      bestWindowCt = `${formatCtShortClock(firstGood.date)} – ${formatCtShortClock(endDate)} ${tz}`;
+      avgMoonUpPct = Math.round(
+        goodSlots.reduce((acc, sl) => acc + (sl.moonUp ? sl.moonIllum : 0), 0) / goodSlots.length
+      );
+    }
+
+    const peakMidNight = chicagoWallTimeToDate(ey, em, ed, 23, 30);
+    const peakMoon = computeMoonInfo(peakMidNight, lat, lon);
+    const effectiveMoonGlare = slots.length > 0 ? avgMoonUpPct : peakMoon.illuminationPct;
+
+    let moonInterference: MeteorShowerForecast['moonInterference'] = 'Ideal (Dark Moon)';
+    if (effectiveMoonGlare >= 70) {
+      moonInterference = 'Bright Moon';
+    } else if (effectiveMoonGlare >= 40) {
+      moonInterference = 'Moderate Moon';
+    } else if (effectiveMoonGlare >= 15) {
+      moonInterference = 'Good (Low Moon)';
+    } else if (peakMoon.illuminationPct >= 40) {
+      moonInterference = 'Moon Sets Before Window';
+    }
+
+    // Realistic Arkansas hourly rate adjusted for peak radiant elevation & moonlight
+    const altScale = Math.max(0.25, Math.sin(Math.max(15, peakRadAlt) * DEG2RAD));
+    const moonScale = 1 - 0.58 * (effectiveMoonGlare / 100);
+    const dayDecay = isActive && !isPeaking ? Math.max(0.28, 1 - Math.abs(daysUntilPeak) * 0.14) : 1.0;
+    const estPeak = Math.max(2, Math.round(s.zhr * 0.65 * altScale * moonScale * dayDecay));
+    const estLo = Math.max(1, Math.round(estPeak * 0.65));
+    const expectedRateAr = estPeak <= 4 ? `~${estLo}–${estPeak} / hr` : `~${estLo}–${estPeak} / hr`;
+
+    // Cross-check live Arkansas 7-day forecast if peak/active night is within our forecast horizon
+    let weatherNote: string | null = null;
+    const wx = weatherByIso.get(evalIso);
+    if (wx) {
+      const c = wx.condition.toLowerCase();
+      if (c.includes('clear') || c.includes('fair') || c.includes('sunny')) {
+        weatherNote = `Forecast skies: ${wx.condition} (${wx.precip_chance_pct}% precip) — favorable Arkansas viewing!`;
+      } else if (c.includes('partly')) {
+        weatherNote = `Forecast skies: ${wx.condition} (${wx.precip_chance_pct}% precip) — watch for clear breaks.`;
+      } else {
+        weatherNote = `Forecast skies: ${wx.condition} (${wx.precip_chance_pct}% precip) — clouds may limit viewing.`;
+      }
+    }
+
+    const peakDateObj = new Date(chosenPeakMs);
+    const prevNightObj = new Date(chosenPeakMs - 86_400_000);
+    const peakIsoDate = `${peakDateObj.getUTCFullYear()}-${pad2(peakDateObj.getUTCMonth() + 1)}-${pad2(peakDateObj.getUTCDate())}`;
+    const peakDateLabel = s.eveningFavor
+      ? `${monthShortName(s.peakMonth)} ${s.peakDay} evening`
+      : `${monthShortName(prevNightObj.getUTCMonth() + 1)} ${prevNightObj.getUTCDate()}–${
+          prevNightObj.getUTCMonth() === peakDateObj.getUTCMonth()
+            ? String(peakDateObj.getUTCDate())
+            : `${monthShortName(s.peakMonth)} ${s.peakDay}`
+        }`;
+
+    results.push({
+      id: s.id,
+      name: s.name,
+      parentBody: s.parentBody,
+      radiantConstellation: s.radiantConstellation,
+      speedKms: s.speedKms,
+      zhr: s.zhr,
+      status,
+      statusLabel,
+      daysUntilPeak,
+      peakIsoDate,
+      peakDateLabel,
+      activeRangeLabel: `${monthShortName(s.startMonth)} ${s.startDay} – ${monthShortName(s.endMonth)} ${s.endDay}`,
+      bestWindowCt,
+      radiantDirection: `${azToCompassFull(peakRadAz)} (${azToCompass(peakRadAz)}) · ${Math.round(peakRadAlt)}° high`,
+      expectedRateAr,
+      moonPctOnPeak: peakMoon.illuminationPct,
+      moonEmojiOnPeak: peakMoon.emoji,
+      moonInterference,
+      weatherNote,
+      viewingTip: s.tip,
+    });
+  }
+
+  // Sort: Peaking first, then Active (soonest peak first), then Upcoming chronologically
+  const rankStatus = (st: MeteorShowerForecast['status']) =>
+    st === 'peaking' ? 0 : st === 'active' ? 1 : 2;
+  results.sort((a, b) => {
+    const rs = rankStatus(a.status) - rankStatus(b.status);
+    if (rs !== 0) return rs;
+    // Within active/upcoming, prioritize soonest upcoming peak, then recently passed
+    const da = a.daysUntilPeak >= 0 ? a.daysUntilPeak : 365 + Math.abs(a.daysUntilPeak);
+    const db = b.daysUntilPeak >= 0 ? b.daysUntilPeak : 365 + Math.abs(b.daysUntilPeak);
+    return da - db;
+  });
+
+  // Ensure helper `dayOfYearUtc` is referenced cleanly without unused warnings
+  void dayOfYearUtc;
+
+  return results;
+}

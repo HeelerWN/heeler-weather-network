@@ -24,7 +24,7 @@ import {
   Wind,
 } from 'lucide-react';
 import { LiveRadarPanel } from '../components/LiveRadarPanel';
-import { computeMoonInfo } from '../utils/nightSky';
+import { computeMoonForIsoDate, computeMoonInfo } from '../utils/nightSky';
 import type { AirQualityResponse, AlertItem, DomainGeoJson, HomeResponse, ViewMode } from '../types';
 
 interface Props {
@@ -937,6 +937,7 @@ export function HomePage({
                 Math.min(100, ((d.high_max_f - weekEnvelope.min) / weekEnvelope.span) * 100)
               );
               const widthPct = Math.max(8, rightPct - leftPct);
+              const dayMoon = computeMoonForIsoDate(d.date, location.lat, location.lon);
 
               return (
                 <div key={d.date} className="py-3 space-y-1.5 text-sm">
@@ -1021,6 +1022,10 @@ export function HomePage({
                           Sunset {d.sunset}
                         </span>
                       )}
+                      <span className="inline-flex items-center gap-1">
+                        <span aria-hidden="true" className="text-[11px] leading-none">{dayMoon.emoji}</span>
+                        {dayMoon.phaseName} ({dayMoon.illuminationPct}%)
+                      </span>
                     </div>
                   )}
                 </div>

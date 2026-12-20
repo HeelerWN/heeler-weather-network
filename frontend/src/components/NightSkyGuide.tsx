@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Compass, Eye, Hand, Moon, Sparkles, Star, Telescope } from 'lucide-react';
+import { CalendarDays, Clock, Compass, Eye, Flame, Hand, Moon, Sparkles, Star, Telescope } from 'lucide-react';
 import type { HomeResponse, ViewMode } from '../types';
 import {
+  computeMeteorShowerForecast,
   computeNightSkySnapshot,
+  computeWeeklyMoonPhases,
   isCurrentlyDarkInArkansas,
   projectToSkyDome,
   type SkyStar,
@@ -65,6 +67,7 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
   );
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showAllConstellations, setShowAllConstellations] = useState<boolean>(false);
+  const [showAllShowers, setShowAllShowers] = useState<boolean>(false);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
   // Refresh the live sky dome every 60 seconds when viewing "Right Now"
@@ -78,6 +81,26 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
   const snapshot = useMemo(
     () => computeNightSkySnapshot(lat, lon, preset, new Date(nowTick)),
     [lat, lon, preset, nowTick]
+  );
+
+  const weeklyMoon = useMemo(
+    () => computeWeeklyMoonPhases(lat, lon, new Date(nowTick)),
+    [lat, lon, nowTick]
+  );
+
+  const meteorShowers = useMemo(
+    () =>
+      computeMeteorShowerForecast(
+        lat,
+        lon,
+        new Date(nowTick),
+        homeData?.weekly.map((d) => ({
+          date: d.date,
+          condition: d.condition,
+          precip_chance_pct: d.precip_chance_pct,
+        }))
+      ),
+    [lat, lon, nowTick, homeData?.weekly]
   );
 
   const selectedConstellation: VisibleConstellation | null = useMemo(() => {
@@ -585,6 +608,168 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
           </div>
         </div>
       )}
+
+      {/* 7-Day Arkansas Moon Phase Calendar */}
+      <div className="space-y-2.5 pt-3 border-t border-slate-200 dark:border-slate-800">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+            <CalendarDays className="w-3.5 h-3.5 text-amber-500" />
+            7-Day Moon Phase Calendar ({locationName})
+          </h3>
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30 font-semibold">
+              🌕 Next Full: {weeklyMoon.nextFullMoonLabel}
+            </span>
+            <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 font-semibold">
+              🌑 Next New (Darkest): {weeklyMoon.nextNewMoonLabel}
+            </span>
+          </div>
+        </div>
+
+        <div className={`grid ${isPhone ? 'grid-cols-2' : isDesktop ? 'grid-cols-7' : 'grid-cols-4'} gap-2`}>
+          {weeklyMoon.days.map((d, idx) => {
+            const impactCls =
+              d.skyImpact === 'Dark Skies'
+                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                : d.skyImpact === 'Mild Glow'
+                ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30'
+                : 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/30';
+            return (
+              <div
+                key={d.isoDate}
+                className={`rounded-xl border p-2.5 text-center space-y-1.5 ${
+                  idx === 0
+                    ? 'border-indigo-500/60 bg-indigo-500/10 dark:bg-indigo-950/30 shadow-sm'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1 text-[11px]">
+                  <span className="font-bold text-slate-900 dark:text-white">{d.dayLabel}</span>
+                  <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">{d.dateLabel}</span>
+                </div>
+                <div className="text-2xl leading-none py-0.5" aria-hidden="true">
+                  {d.emoji}
+                </div>
+                <div className="text-[11px] font-bold text-slate-900 dark:text-white leading-tight">
+                  {d.phaseName}
+                </div>
+                <div className="text-[10.5px] font-mono text-slate-600 dark:text-slate-300">
+                  {d.illuminationPct}% lit
+                </div>
+                <div className="text-[9.5px] font-mono text-slate-500 dark:text-slate-400 leading-snug pt-0.5 border-t border-slate-200/70 dark:border-slate-800/80">
+                  <div>Rise {d.moonriseCt}</div>
+                  <div>Set {d.moonsetCt}</div>
+                </div>
+                <div className={`inline-block px-1.5 py-0.5 rounded-full text-[9.5px] font-bold border ${impactCls}`}>
+                  {d.skyImpact}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Arkansas Meteor Shower Forecast & Best Time to View */}
+      <div className="space-y-2.5 pt-3 border-t border-slate-200 dark:border-slate-800">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+              <Flame className="w-3.5 h-3.5 text-cyan-500" />
+              Arkansas Meteor Shower Forecast &amp; Best Viewing Times
+            </h3>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              Optimal Central Time dark-sky windows calculated from radiant altitude, moonlight interference, and your Arkansas forecast
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowAllShowers((v) => !v)}
+            className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+          >
+            {showAllShowers ? 'Show Next 4 Showers' : `Show Full Year (${meteorShowers.length})`}
+          </button>
+        </div>
+
+        <div className={`grid ${isPhone ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-2'} gap-3`}>
+          {(showAllShowers ? meteorShowers : meteorShowers.slice(0, 4)).map((sh) => {
+            const statusCls =
+              sh.status === 'peaking'
+                ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/45'
+                : sh.status === 'active'
+                ? 'bg-cyan-500/20 text-cyan-700 dark:text-cyan-300 border-cyan-500/45'
+                : 'bg-slate-500/15 text-slate-600 dark:text-slate-300 border-slate-500/30';
+            const moonCls =
+              sh.moonInterference === 'Ideal (Dark Moon)' ||
+              sh.moonInterference === 'Moon Sets Before Window'
+                ? 'text-emerald-700 dark:text-emerald-300'
+                : sh.moonInterference === 'Good (Low Moon)'
+                ? 'text-sky-700 dark:text-sky-300'
+                : sh.moonInterference === 'Moderate Moon'
+                ? 'text-amber-700 dark:text-amber-300'
+                : 'text-rose-700 dark:text-rose-300';
+            return (
+              <div
+                key={sh.id}
+                className={`rounded-xl border p-3.5 space-y-2 ${
+                  sh.status === 'peaking'
+                    ? 'border-emerald-500/50 bg-emerald-500/8 dark:bg-emerald-950/20'
+                    : sh.status === 'active'
+                    ? 'border-cyan-500/45 bg-cyan-500/8 dark:bg-cyan-950/20'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60'
+                }`}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <span>{sh.name}</span>
+                      <span className="text-[10.5px] font-mono font-normal text-slate-500 dark:text-slate-400">
+                        Peak {sh.peakDateLabel}
+                      </span>
+                    </div>
+                    <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                      Active {sh.activeRangeLabel} · {sh.parentBody} · {sh.speedKms} km/s
+                    </div>
+                  </div>
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border shrink-0 ${statusCls}`}>
+                    {sh.statusLabel}
+                  </span>
+                </div>
+
+                {/* Highlighted Best Time to View in Arkansas */}
+                <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/10 dark:bg-indigo-950/40 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 font-bold text-indigo-800 dark:text-indigo-200">
+                    <Clock className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                    Best Time to View: <span className="font-mono">{sh.bestWindowCt}</span>
+                  </span>
+                  <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                    AR Rate: <strong className="font-mono">{sh.expectedRateAr}</strong>
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+                  <div className="text-slate-600 dark:text-slate-300">
+                    <span className="font-semibold text-slate-800 dark:text-slate-100">Where to look:</span>{' '}
+                    {sh.radiantDirection} ({sh.radiantConstellation})
+                  </div>
+                  <div className={`font-semibold ${moonCls}`}>
+                    <span aria-hidden="true">{sh.moonEmojiOnPeak}</span> {sh.moonInterference} ({sh.moonPctOnPeak}% lit)
+                  </div>
+                </div>
+
+                {sh.weatherNote && (
+                  <div className="text-[11px] font-medium text-cyan-800 dark:text-cyan-200 bg-cyan-500/10 border border-cyan-500/25 rounded-lg px-2.5 py-1.5">
+                    {sh.weatherNote}
+                  </div>
+                )}
+
+                <p className="text-[11.5px] text-slate-600 dark:text-slate-300 leading-snug">
+                  {sh.viewingTip}
+                </p>
+              </div>
+            );
+          })}
+        </div>
+      </div>
     </section>
   );
 }
