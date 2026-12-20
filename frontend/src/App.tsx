@@ -409,6 +409,30 @@ export function App() {
   // Zero-tracker anonymous presence heartbeat (45s while open, reporting foreground/background + pagehide beacon on tab close)
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    // Allow owner devices to opt out cleanly via ?ignore_traffic=1 (saved on-device in localStorage)
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      const optParam = sp.get('ignore_traffic');
+      if (optParam === '1' || optParam === 'true') {
+        localStorage.setItem('heeler_ignore_traffic', '1');
+        sp.delete('ignore_traffic');
+        const nextSearch = sp.toString();
+        window.history.replaceState(null, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`);
+      } else if (optParam === '0' || optParam === 'false') {
+        localStorage.removeItem('heeler_ignore_traffic');
+        sp.delete('ignore_traffic');
+        const nextSearch = sp.toString();
+        window.history.replaceState(null, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`);
+      }
+      if (localStorage.getItem('heeler_ignore_traffic') === '1') return;
+    } catch {
+      // ignore storage errors
+    }
+    // Automatically skip traffic counting for local development / host loopback sessions
+    const host = window.location.hostname.toLowerCase();
+    if (!isTauriDesktop() && (host === 'localhost' || host === '127.0.0.1' || host === '::1')) {
+      return;
+    }
     const detectClient = (): string => {
       if (isTauriDesktop()) return 'desktop_app';
       const isStandalone =

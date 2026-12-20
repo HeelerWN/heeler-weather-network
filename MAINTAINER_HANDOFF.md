@@ -191,7 +191,7 @@ Users access it through **three channels** sharing one unified backend and Cloud
    - Keep `/`, `/index.html`, and `/sw.js` served with `Cache-Control: no-cache, no-store, must-revalidate` (in both `backend-rs/src/main.rs` and `frontend/public/_headers`), and never add cache-first HTML/JS fetch interception to `public/sw.js`, so Cloudflare edge deploys never strand open tabs on stale hashed chunk URLs.
 9. **Security & Secrets Guardrails:**
    - Keep `/api/admin/feedback` and `/api/admin/traffic` strictly blocking proxied requests (`cf-connecting-ip`, `x-forwarded-for`, `x-real-ip`, `cf-ray` → `403`).
-   - Keep `POST /api/ping` strictly zero-tracker (ephemeral in-memory tab UUID only — never cookies, `localStorage`, visitor IPs, or disk writes).
+   - Keep `POST /api/ping` strictly zero-tracker (ephemeral in-memory tab UUID only — never cookies, visitor IPs, or disk logs; auto-skips `localhost`/`127.0.0.1` web sessions and supports on-device owner exclusion via `https://heelerwn.com/?ignore_traffic=1` → `localStorage.heeler_ignore_traffic`).
    - **NEVER commit** `backend-rs/data/vapid_keys.json`, `~/.config/heeler-weather/cloudflared.env`, `~/.config/heeler-weather/facebook.env`, `infra/scripts/ai-monitor.py`, or `infra/scripts/launch-ai-monitor.sh` to GitHub.
 10. **SEO & Single-`<h1>` Invariant:** Keep `<meta name="msvalidate.01" content="6A33EE753979B9C019F65293D222F352" />`, `#heeler-jsonld`, `#seo-h1`, and `#seo-intro` intact in `frontend/index.html`; never put an `<h1>` in `App.tsx`'s global header (each page owns its single semantic `<h1>`), and keep `edge-worker/src/index.ts` rewriting clean HTML routes without intercepting static assets (`/assets/*`, `.js`, `.css`, `.png`, `.svg`, `.xml`, `.txt`, `.webmanifest`).
 
