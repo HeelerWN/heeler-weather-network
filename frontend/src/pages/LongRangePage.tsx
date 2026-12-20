@@ -2206,15 +2206,15 @@ export function LongRangePage({
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3">
                 <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-500 dark:text-slate-400">
                   <Thermometer className="w-3.5 h-3.5 text-amber-500" />
-                  Temp Trend
+                  Temp vs. Normal
                 </div>
                 <div className="mt-1 text-xs font-bold text-slate-900 dark:text-slate-100">
-                  {filteredStats?.tempTrendLabel ?? data.temp_trend_label}
+                  {formatCpcStyle(activeHeelerTemp) ?? (filteredStats?.tempTrendLabel ?? data.temp_trend_label)}
                 </div>
                 <div className="mt-1.5 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                   <div
                     className="h-full bg-amber-500 rounded-full"
-                    style={{ width: `${filteredStats?.tempTrendPct ?? data.temp_trend_pct}%` }}
+                    style={{ width: `${activeHeelerTemp?.probability_pct ?? filteredStats?.tempTrendPct ?? data.temp_trend_pct}%` }}
                   />
                 </div>
               </div>
@@ -2222,10 +2222,10 @@ export function LongRangePage({
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3">
                 <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-500 dark:text-slate-400">
                   <CloudRain className="w-3.5 h-3.5 text-sky-500" />
-                  Precip Signal
+                  Peak Daily Rain
                 </div>
                 <div className="mt-1 text-xs font-bold text-slate-900 dark:text-slate-100">
-                  {filteredStats?.precipLabel ?? data.precip_signal_label} ({filteredStats?.maxPrecip ?? data.precip_signal_pct}%)
+                  {filteredStats?.maxPrecip ?? data.precip_signal_pct}% ({filteredStats?.precipLabel ?? data.precip_signal_label})
                 </div>
                 <div className="mt-1.5 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                   <div
@@ -2238,10 +2238,10 @@ export function LongRangePage({
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3">
                 <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-500 dark:text-slate-400">
                   <Snowflake className="w-3.5 h-3.5 text-cyan-500" />
-                  Winter / Storm
+                  Wintry Members
                 </div>
                 <div className="mt-1 text-xs font-bold text-slate-900 dark:text-slate-100">
-                  {filteredStats?.hazardLabel ?? data.hazard_signal_label} ({filteredStats?.maxFrozen ?? data.hazard_signal_pct}%)
+                  {filteredStats?.maxFrozen ?? data.hazard_signal_pct}% ({filteredStats?.hazardLabel ?? data.hazard_signal_label})
                 </div>
                 <div className="mt-1.5 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                   <div

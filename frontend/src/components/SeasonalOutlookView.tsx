@@ -287,7 +287,18 @@ export function SeasonalOutlookView({
               </span>
             </div>
             <h1 className="font-editorial text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100">
-              {horizon.temp_verdict} &amp; {horizon.precip_verdict}
+              {formatCpcMatchedVerdict(
+                horizon.prob_above_temp_pct,
+                horizon.prob_near_temp_pct,
+                horizon.prob_below_temp_pct
+              ).replace(/ \(\d+%\)/, '')}{' '}
+              Temperatures &amp;{' '}
+              {formatCpcMatchedVerdict(
+                horizon.prob_above_precip_pct,
+                horizon.prob_near_precip_pct,
+                horizon.prob_below_precip_pct
+              ).replace(/ \(\d+%\)/, '')}{' '}
+              Precipitation
             </h1>
             <p className="text-xs text-slate-600 dark:text-slate-400">
               Independent <strong className="text-slate-800 dark:text-slate-200">{horizon.model_name}</strong> ({horizon.member_count} climate ensemble members) compared directly alongside Official NOAA Climate Prediction Center ({isOneMonth ? '1-Month' : '3-Month'}) outlooks.
@@ -523,7 +534,7 @@ export function SeasonalOutlookView({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                {isOneMonth ? '1-Month Breakdown (First Half vs. Second Half)' : '3-Month Month-by-Month Breakdown'}
+                {isOneMonth ? '1-Month Progression (Weeks 1–2 vs. Weeks 3–4)' : '3-Month Month-by-Month Breakdown'}
               </h2>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
                 Projected Central Arkansas average highs/lows and rainfall totals vs. 30-year normals from {horizon.member_count} ECMWF climate members.
@@ -550,7 +561,7 @@ export function SeasonalOutlookView({
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-sm font-extrabold text-slate-900 dark:text-white">
-                    {m.month_label}
+                    {m.month_label.replace('First Half', 'Weeks 1–2').replace('Second Half', 'Weeks 3–4')}
                   </span>
                   <span
                     className={`px-2 py-0.5 rounded-full text-[11px] font-mono font-bold ${
@@ -587,8 +598,8 @@ export function SeasonalOutlookView({
                 </div>
 
                 <div className="flex items-center justify-between text-[11px] font-mono text-slate-600 dark:text-slate-400 pt-1 border-t border-slate-200/70 dark:border-slate-800">
-                  <span>Warmer odds: <strong className="text-amber-600 dark:text-amber-400">{m.prob_above_temp_pct}%</strong></span>
-                  <span>Wetter odds: <strong className="text-emerald-600 dark:text-emerald-400">{m.prob_above_precip_pct}%</strong></span>
+                  <span>Above Normal Temp: <strong className="text-amber-600 dark:text-amber-400">{m.prob_above_temp_pct}%</strong></span>
+                  <span>Above Normal Precip: <strong className="text-emerald-600 dark:text-emerald-400">{m.prob_above_precip_pct}%</strong></span>
                 </div>
               </div>
             ))}
@@ -620,8 +631,8 @@ export function SeasonalOutlookView({
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-[10px] font-mono text-slate-500">
-                    <span>Warm {r.prob_above_temp_pct}%</span>
-                    <span>Cool {r.prob_below_temp_pct}%</span>
+                    <span>Above {r.prob_above_temp_pct}%</span>
+                    <span>Below {r.prob_below_temp_pct}%</span>
                   </div>
                   <div className="flex items-center justify-between pt-1 border-t border-slate-200/70 dark:border-slate-800">
                     <span className="text-slate-500">Precip</span>
@@ -630,8 +641,8 @@ export function SeasonalOutlookView({
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-[10px] font-mono text-slate-500">
-                    <span>Wet {r.prob_above_precip_pct}%</span>
-                    <span>Dry {r.prob_below_precip_pct}%</span>
+                    <span>Above {r.prob_above_precip_pct}%</span>
+                    <span>Below {r.prob_below_precip_pct}%</span>
                   </div>
                 </div>
               </div>

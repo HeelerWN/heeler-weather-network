@@ -1221,7 +1221,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
               {
                 name: '1-Month & 3-Month Seasonal Outlooks',
                 scale: 'ECMWF EC46 (51m) + SEAS5 (51m) + NOAA CPC + ENSO',
-                desc: 'Compares Heeler’s independent sub-seasonal & climate ensembles against Official NOAA CPC contours with Half-Month, Month-by-Month, and North/Central/South Arkansas splits.',
+                desc: 'Compares Heeler’s independent sub-seasonal & climate ensembles against Official NOAA CPC contours with Weeks 1–2 / 3–4, Month-by-Month, and North/Central/South Arkansas splits.',
               },
               {
                 name: 'Space Weather, Moon Phases & Meteor Showers',

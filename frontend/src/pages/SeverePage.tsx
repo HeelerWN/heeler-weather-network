@@ -1232,7 +1232,7 @@ export function SeverePage({
               ) : (
                 data && (
                   <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${maxSpcMeta.badgeCls}`}>
-                    Official SPC: {maxSpcMeta.label}
+                    Official NWS SPC: {maxSpcMeta.label}
                   </span>
                 )
               )}
@@ -1240,7 +1240,7 @@ export function SeverePage({
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {isExtended
                 ? 'Hybrid Official NOAA SPC Day 4–8 Outlooks + 3-Center Global Consensus (ECMWF IFS · NOAA GFS · Canadian GEM)'
-                : 'Independent 0%–90% probabilities (5% increments) · Intensity 0–3 · Official SPC Day 1–3 & Live Mesoscale Discussions'}
+                : 'Independent 0%–90% probabilities (5% increments) · Intensity 0–3 · Official NWS SPC Day 1–3 & Live Mesoscale Discussions'}
             </p>
           </div>
         </div>
@@ -2182,7 +2182,7 @@ export function SeverePage({
             {effectiveDay === 3 ? (
               <ArkansasBaseMap
                 title="Day 3 Combined Severe Probability Map"
-                subtitle="Shaded Area = Heeler 3-Center Model · White Dashed Outline = Official NWS SPC"
+                subtitle="Cool Shaded Area = Heeler 3-Center Model · Colored Dashed Border + Warm Tint = Official NWS SPC"
                 badgeText="DAY 3 SEVERE"
                 badgeVariant={data.meta.ai_active ? 'ai' : 'official'}
                 dark={dark}
@@ -2203,7 +2203,7 @@ export function SeverePage({
             <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} gap-5`}>
               <ArkansasBaseMap
                 title={`Day ${effectiveDay} Tornado Risk Map`}
-                subtitle="Shaded Area = Heeler Model · White Dashed Outline = Official NWS SPC"
+                subtitle="Cool Shaded Area = Heeler Model · Colored Dashed Border + Warm Tint = Official NWS SPC"
                 badgeText={`DAY ${effectiveDay} TORNADO`}
                 badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                 dark={dark}
@@ -2223,7 +2223,7 @@ export function SeverePage({
 
               <ArkansasBaseMap
                 title={`Day ${effectiveDay} Damaging Wind Risk Map`}
-                subtitle="Shaded Area = Heeler Model · White Dashed Outline = Official NWS SPC"
+                subtitle="Cool Shaded Area = Heeler Model · Colored Dashed Border + Warm Tint = Official NWS SPC"
                 badgeText={`DAY ${effectiveDay} WIND`}
                 badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                 dark={dark}
@@ -2244,7 +2244,7 @@ export function SeverePage({
               <div className={viewMode === 'desktop' ? 'lg:col-span-2' : ''}>
                 <ArkansasBaseMap
                   title={`Day ${effectiveDay} Hail Risk Map`}
-                  subtitle="Shaded Area = Heeler Model · White Dashed Outline = Official NWS SPC"
+                  subtitle="Cool Shaded Area = Heeler Model · Colored Dashed Border + Warm Tint = Official NWS SPC"
                   badgeText={`DAY ${effectiveDay} HAIL`}
                   badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                   dark={dark}
