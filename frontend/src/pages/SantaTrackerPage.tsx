@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+import { escapeHtml } from '../utils/sanitize';
 import {
   Compass,
   ExternalLink,
@@ -74,8 +76,14 @@ function splitAtAntimeridian(coords: [number, number][]): [number, number][][] {
     const prev = coords[i - 1];
     const next = coords[i];
     if (Math.abs(next[1] - prev[1]) > 170) {
+      // Interpolate exact latitude where shortest-path geodesic crosses ±180° so opening & return legs remain visible
+      const unwrappedNextLon = next[1] < prev[1] ? next[1] + 360 : next[1] - 360;
+      const boundary = unwrappedNextLon > 180 ? 180 : -180;
+      const frac = Math.max(0, Math.min(1, (boundary - prev[1]) / (unwrappedNextLon - prev[1] || 1e-6)));
+      const crossLat = prev[0] + (next[0] - prev[0]) * frac;
+      cur.push([crossLat, boundary]);
       if (cur.length >= 2) segs.push(cur);
-      cur = [next];
+      cur = [[crossLat, -boundary], next];
     } else {
       cur.push(next);
     }
@@ -347,8 +355,8 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
       const stopUtcMs = takeoffUtcMs + stop.arr * 1000;
       dot.bindTooltip(
         `<div class="space-y-0.5">
-          <div class="font-bold text-white">${stop.city}, ${stop.region}</div>
-          <div class="text-amber-300 text-[11px]">${visited ? 'Visited' : 'Scheduled'}: ${formatCentralTime(stopUtcMs)}</div>
+          <div class="font-bold text-white">${escapeHtml(stop.city)}, ${escapeHtml(stop.region)}</div>
+          <div class="text-amber-300 text-[11px]">${visited ? 'Visited' : 'Scheduled'}: ${escapeHtml(formatCentralTime(stopUtcMs))}</div>
           <div class="text-slate-300 text-[11px]">Presents Delivered: ${stop.presents.toLocaleString()}</div>
         </div>`,
         { className: 'heeler-tooltip', direction: 'top' }
@@ -384,12 +392,12 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
           ? 'North Pole Launch Prep'
           : santa.phase === 'completed'
           ? 'Back at North Pole'
-          : `Near ${santa.currentStop.city}, ${santa.currentStop.region}`
+          : `Near ${escapeHtml(santa.currentStop.city)}, ${escapeHtml(santa.currentStop.region)}`
       }</div>
       <div class="text-white text-[11px]">Presents: ${santa.presents.toLocaleString()}</div>
       ${
         santa.nextStop
-          ? `<div class="text-cyan-300 text-[11px]">Next: ${santa.nextStop.city}, ${santa.nextStop.region}</div>`
+          ? `<div class="text-cyan-300 text-[11px]">Next: ${escapeHtml(santa.nextStop.city)}, ${escapeHtml(santa.nextStop.region)}</div>`
           : ''
       }
     </div>`;
@@ -533,7 +541,9 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
           </div>
           <div className="text-xs text-slate-500 dark:text-slate-400">
             {santa.phase === 'inflight'
-              ? `Sleigh Speed ~${santa.speedMph.toLocaleString()} mph · ${santa.progressPct.toFixed(0)}% complete`
+              ? santa.speedMph === 0
+                ? `Delivering Presents · ${santa.progressPct.toFixed(0)}% complete`
+                : `Sleigh Speed ~${santa.speedMph.toLocaleString()} mph · ${santa.progressPct.toFixed(0)}% complete`
               : santa.phase === 'completed'
               ? '100% of global route completed'
               : 'Elves loading sleigh at the North Pole'}
@@ -620,8 +630,14 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
             <button
               type="button"
               onClick={() => {
-                if (simElapsedSec === null) setSimElapsedSec(0);
-                setSimPlaying((p) => !p);
+                if (simPlaying) {
+                  setSimPlaying(false);
+                } else {
+                  if (simElapsedSec === null || simElapsedSec >= FLIGHT_DURATION_SEC) {
+                    setSimElapsedSec(0);
+                  }
+                  setSimPlaying(true);
+                }
               }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition cursor-pointer"
             >

@@ -439,9 +439,15 @@ pub fn predict_microclimate(
         if wm <= 4.5 {
             calm_cnt += 1.0;
         }
-        let wdir_rad = nb.wind_dir_deg.unwrap_or(180.0).to_radians();
-        sw_sum += wdir_rad.sin();
-        cw_sum += wdir_rad.cos();
+        // Only accumulate real wind vectors when wind >= 2.5 mph (avoids injecting fake 180° southerly
+        // anisotropy on dead-calm radiative inversion nights!)
+        if wm >= 2.5 {
+            if let Some(wd) = nb.wind_dir_deg {
+                let wdir_rad = wd.to_radians();
+                sw_sum += wdir_rad.sin();
+                cw_sum += wdir_rad.cos();
+            }
+        }
 
         let wt = 1.0 / (d * d + 9.0);
         t_idw_sum += nb.temp_f * wt;

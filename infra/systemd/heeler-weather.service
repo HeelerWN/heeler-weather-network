@@ -22,10 +22,12 @@ Environment="HEELER_RADAR_SCRIPT=/home/HeelerWN/Desktop/HeelerWN AI systm/backen
 Environment="HEELER_NOWCAST_PYTHON=/home/HeelerWN/Desktop/HeelerWN AI systm/training/.venv/bin/python"
 Environment="HEELER_NOWCAST_SCRIPT=/home/HeelerWN/Desktop/HeelerWN AI systm/backend/nowcast_worker.py"
 Environment="HEELER_NOWCAST_MODEL=/mnt/heeler-data/heeler-weather/training/models/ar_radar_nowcast_v2.pt"
-Environment=HEELER_NOWCAST_DEVICE=cuda
-Environment=CUDA_VISIBLE_DEVICES=GPU-abcedb11-2925-09ae-15cf-6c387018a5ed
+Environment=HEELER_NOWCAST_DEVICE=cpu
 Restart=always
 RestartSec=5
+TimeoutStopSec=20
+MemoryMax=4G
+TasksMax=256
 NoNewPrivileges=true
 UMask=0077
 RestrictSUIDSGID=yes

@@ -45,6 +45,14 @@ jobs:
         with:
           version: 10
 
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/pnpm/store
+          key: pnpm-${{ runner.os }}-${{ hashFiles('frontend/pnpm-lock.yaml', 'desktop/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-${{ runner.os }}-
+
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
@@ -75,9 +83,9 @@ jobs:
         shell: bash
         run: |
           TAG_VER="${GITHUB_REF_NAME#v}"
-          PKG_VER="$(node -p "require('./desktop/package.json').version")"
-          TAURI_VER="$(node -p "require('./desktop/src-tauri/tauri.conf.json').version")"
-          CARGO_VER="$(grep -m1 '^version = ' desktop/src-tauri/Cargo.toml | sed 's/version = "\(.*\)"/\1/')"
+          PKG_VER="$(node -p "require('./desktop/package.json').version" | tr -d '\r')"
+          TAURI_VER="$(node -p "require('./desktop/src-tauri/tauri.conf.json').version" | tr -d '\r')"
+          CARGO_VER="$(grep -m1 '^version = ' desktop/src-tauri/Cargo.toml | sed 's/version = "\(.*\)"/\1/' | tr -d '\r')"
           printf 'Tag=%s pkg=%s tauri=%s cargo=%s\n' "$TAG_VER" "$PKG_VER" "$TAURI_VER" "$CARGO_VER"
           if [ "$TAG_VER" != "$PKG_VER" ] || [ "$TAG_VER" != "$TAURI_VER" ] || [ "$TAG_VER" != "$CARGO_VER" ]; then
             echo "ERROR: Tag v$TAG_VER does not match desktop manifests!" >&2
@@ -95,7 +103,7 @@ jobs:
 
       - name: Build native installers (${{ matrix.bundles }})
         working-directory: desktop
-        run: pnpm exec tauri build --bundles ${{ matrix.bundles }}
+        run: pnpm exec tauri build --bundles ${{ matrix.bundles }} -- --locked
 
       - name: Upload Linux installers (.AppImage, .rpm, .deb)
         if: matrix.target == 'linux'
@@ -135,7 +143,10 @@ jobs:
       - name: Prepare plain-English release notes
         id: notes
         run: |
-          TAG_MSG="$(git for-each-ref --format='%(contents)' "refs/tags/${GITHUB_REF_NAME}" | sed '/^$/d')"
+          TAG_MSG="$(git for-each-ref --format='%(contents:body)' "refs/tags/${GITHUB_REF_NAME}" 2>/dev/null | sed '/^-----BEGIN /,$d; /^$/d')"
+          if [ -z "$TAG_MSG" ]; then
+            TAG_MSG="$(git for-each-ref --format='%(contents:subject)' "refs/tags/${GITHUB_REF_NAME}" | sed '/^$/d')"
+          fi
           {
             printf '## What'\''s New\n'
             if [ -n "$TAG_MSG" ]; then
@@ -168,7 +179,16 @@ jobs:
             cp "$f" dist-release/
           done
           (cd dist-release && sha256sum * > SHA256SUMS.txt)
-          gh release create "${GITHUB_REF_NAME}" dist-release/* \
-            --title "Heeler Weather Network ${GITHUB_REF_NAME}" \
-            --notes-file release_body.md \
-            --generate-notes
+          PRE_FLAG=""
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            PRE_FLAG="--prerelease"
+          fi
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist-release/* --clobber
+            gh release edit "${GITHUB_REF_NAME}" --title "Heeler Weather Network ${GITHUB_REF_NAME}" --notes-file release_body.md ${PRE_FLAG}
+          else
+            gh release create "${GITHUB_REF_NAME}" dist-release/* \
+              --title "Heeler Weather Network ${GITHUB_REF_NAME}" \
+              --notes-file release_body.md \
+              --generate-notes ${PRE_FLAG}
+          fi

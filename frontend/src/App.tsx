@@ -23,8 +23,8 @@ import {
   Tablet,
 } from 'lucide-react';
 import { api, resolveApiUrl } from './api';
-import { ARKANSAS_PLACES } from './data/arkansasPlaces';
-import { isSantaTrackerSeason } from './data/santaRoute';
+import type { ArPlaceEntry } from './data/arkansasPlaces';
+import { isSantaTrackerSeason } from './utils/santaSeason';
 import { AlertBar } from './components/AlertBar';
 import { DesktopUpdateBanner, DesktopUpdateInfo } from './components/DesktopUpdateBanner';
 import { ForecastLoadingCard, ForecastUpdatingBanner } from './components/ForecastLoadingState';
@@ -102,7 +102,7 @@ type TabId = 'home' | 'precip' | 'severe' | 'longrange' | 'drought' | 'wildfire'
 
 type SavedLocation =
   | { kind: 'hub'; hubId: string }
-  | { kind: 'coords'; lat: number; lon: number; label?: string; county?: string };
+  | { kind: 'coords'; lat: number; lon: number; label?: string; county?: string; state?: string };
 
 const SAVED_LOC_KEY = 'heeler_saved_location_v1';
 
@@ -130,6 +130,7 @@ function readSavedLocation(): SavedLocation | null {
         lon: Number(p.lon),
         label: typeof p.label === 'string' && p.label.trim() ? p.label.trim() : undefined,
         county: typeof p.county === 'string' && p.county.trim() ? p.county.trim() : undefined,
+        state: typeof p.state === 'string' && p.state.trim() ? p.state.trim().toUpperCase() : undefined,
       };
     }
   } catch {
@@ -202,18 +203,41 @@ function parseWeatherPathSlug(): string | null {
   return m ? m[1] : null;
 }
 
-function resolveSlugPlace(slug: string): (typeof ARKANSAS_PLACES)[number] | null {
+let cachedPlacesPromise: Promise<ArPlaceEntry[]> | null = null;
+function loadArkansasPlaces(): Promise<ArPlaceEntry[]> {
+  if (!cachedPlacesPromise) {
+    cachedPlacesPromise = import('./data/arkansasPlaces')
+      .then((m) => m.ARKANSAS_PLACES)
+      .catch(() => []);
+  }
+  return cachedPlacesPromise;
+}
+
+function resolveSlugPlaceIn(places: ArPlaceEntry[], slug: string): ArPlaceEntry | null {
   const s = slug.toLowerCase().trim();
-  const byHub = ARKANSAS_PLACES.find((p) => p.hubId && p.hubId.toLowerCase() === s);
+  const byHub = places.find((p) => p.hubId && p.hubId.toLowerCase() === s);
   if (byHub) return byHub;
-  let best: (typeof ARKANSAS_PLACES)[number] | null = null;
-  for (const p of ARKANSAS_PLACES) {
+  let best: ArPlaceEntry | null = null;
+  for (const p of places) {
     if (slugifyPlace(p.name, p.state) === s) {
       if (!best || p.tier < best.tier) best = p;
     }
   }
   return best;
 }
+
+const KNOWN_PRIMARY_HUB_SLUGS = new Set([
+  'beebe-ar', 'little-rock-ar', 'fayetteville-ar', 'fort-smith-ar', 'jonesboro-ar',
+  'conway-ar', 'bentonville-ar', 'hot-springs-ar', 'pine-bluff-ar', 'texarkana-ar',
+  'el-dorado-ar', 'harrison-ar', 'russellville-ar', 'searcy-ar', 'rogers-ar',
+  'springdale-ar', 'north-little-rock-ar', 'west-memphis-ar', 'paragould-ar',
+  'cabot-ar', 'bryant-ar', 'benton-ar', 'mountain-home-ar', 'batesville-ar',
+  'blytheville-ar', 'forrest-city-ar', 'helena-west-helena-ar', 'stuttgart-ar',
+  'arkadelphia-ar', 'camden-ar', 'magnolia-ar', 'monticello-ar', 'crossett-ar',
+  'mena-ar', 'siloam-springs-ar', 'clarksville-ar', 'morrilton-ar', 'van-buren-ar',
+  'memphis-tn', 'shreveport-la', 'springfield-mo', 'branson-mo', 'poplar-bluff-mo',
+  'joplin-mo', 'monroe-la', 'greenville-ms', 'tupelo-ms', 'texarkana-tx', 'muskogee-ok',
+]);
 
 function hasExplicitUrlLocation(): boolean {
   if (typeof window === 'undefined') return false;
@@ -235,14 +259,15 @@ function hasExplicitUrlLocation(): boolean {
 }
 
 // Match Cloudflare Edge rough IP coordinates to the closest Arkansas hub or town in our offline directory
-function matchGeoHintToPlace(lat: number, lon: number, city?: string | null) {
+async function matchGeoHintToPlace(lat: number, lon: number, city?: string | null): Promise<ArPlaceEntry | null> {
+  const places = await loadArkansasPlaces();
   const cosLat = Math.cos((lat * Math.PI) / 180);
   // 1. Check exact city name match within ~35 miles (prefer primary hubs / incorporated cities)
   if (city && city.trim()) {
     const cityLc = city.trim().toLowerCase();
-    let bestNamed: (typeof ARKANSAS_PLACES)[number] | null = null;
+    let bestNamed: ArPlaceEntry | null = null;
     let bestNamedD2 = Infinity;
-    for (const p of ARKANSAS_PLACES) {
+    for (const p of places) {
       if (p.name.toLowerCase() === cityLc) {
         const d2 = (p.lat - lat) ** 2 + ((p.lon - lon) * cosLat) ** 2;
         if (d2 < 0.25 && d2 < bestNamedD2) {
@@ -254,9 +279,9 @@ function matchGeoHintToPlace(lat: number, lon: number, city?: string | null) {
     if (bestNamed) return bestNamed;
   }
   // 2. Otherwise pick nearest incorporated city/town/hub (tier <= 2) within ~25 miles
-  let nearest: (typeof ARKANSAS_PLACES)[number] | null = null;
+  let nearest: ArPlaceEntry | null = null;
   let bestD2 = Infinity;
-  for (const p of ARKANSAS_PLACES) {
+  for (const p of places) {
     if (p.tier > 2) continue;
     const d2 = (p.lat - lat) ** 2 + ((p.lon - lon) * cosLat) ** 2;
     if (d2 < bestD2) {
@@ -324,12 +349,15 @@ export function App() {
   const [geoInitPending, setGeoInitPending] = useState<boolean>(
     () => !INIT_HAS_URL_LOC && !DEFAULT_SAVED
   );
+  const [slugInitPending, setSlugInitPending] = useState<boolean>(() => {
+    const slug = parseWeatherPathSlug();
+    return Boolean(slug && !KNOWN_PRIMARY_HUB_SLUGS.has(slug));
+  });
   const [selectedLoc, setSelectedLoc] = useState<string>(() => {
     if (typeof window !== 'undefined') {
       const slug = parseWeatherPathSlug();
-      if (slug) {
-        const place = resolveSlugPlace(slug);
-        if (place?.hubId) return place.hubId;
+      if (slug && KNOWN_PRIMARY_HUB_SLUGS.has(slug)) {
+        return slug;
       }
       const l = new URLSearchParams(window.location.search).get('loc');
       if (l) return l;
@@ -344,16 +372,11 @@ export function App() {
     lon: number;
     label?: string;
     county?: string;
+    state?: string;
   } | null>(() => {
     if (typeof window !== 'undefined') {
       const slug = parseWeatherPathSlug();
-      if (slug) {
-        const place = resolveSlugPlace(slug);
-        if (place && !place.hubId) {
-          return { lat: place.lat, lon: place.lon, label: place.name, county: place.county };
-        }
-        return null;
-      }
+      if (slug) return null;
       const sp = new URLSearchParams(window.location.search);
       const lat = Number(sp.get('lat'));
       const lon = Number(sp.get('lon'));
@@ -369,7 +392,8 @@ export function App() {
       ) {
         const label = sp.get('label') || undefined;
         const county = sp.get('county') || undefined;
-        return { lat, lon, label, county };
+        const state = sp.get('state') || undefined;
+        return { lat, lon, label, county, state };
       }
       if (sp.get('loc')) return null;
     }
@@ -379,11 +403,14 @@ export function App() {
         lon: DEFAULT_SAVED.lon,
         label: DEFAULT_SAVED.label,
         county: DEFAULT_SAVED.county,
+        state: DEFAULT_SAVED.state,
       };
     }
     return null;
   });
   const [simulateFailover, setSimulateFailover] = useState<boolean>(false);
+  const [mapPinNotice, setMapPinNotice] = useState<string | null>(null);
+  const [homeRefreshNonce, setHomeRefreshNonce] = useState<number>(0);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [manualRefreshing, setManualRefreshing] = useState<boolean>(false);
   const [aqiData, setAqiData] = useState<AirQualityResponse | null>(null);
@@ -581,14 +608,15 @@ export function App() {
     if (activeTab === 'home') {
       if (customCoords) {
         if (customCoords.label) {
-          const slug = slugifyPlace(customCoords.label, 'AR');
-          if (resolveSlugPlace(slug)) {
+          const slug = slugifyPlace(customCoords.label, customCoords.state || 'AR');
+          if (KNOWN_PRIMARY_HUB_SLUGS.has(slug)) {
             nextPath = `/weather/${slug}`;
           } else {
             sp.set('lat', customCoords.lat.toFixed(4));
             sp.set('lon', customCoords.lon.toFixed(4));
             sp.set('label', customCoords.label);
             if (customCoords.county) sp.set('county', customCoords.county);
+            if (customCoords.state) sp.set('state', customCoords.state);
           }
         } else {
           sp.set('lat', customCoords.lat.toFixed(4));
@@ -611,7 +639,7 @@ export function App() {
     const locName = homeData
       ? `${homeData.location.name}, ${homeData.location.state}`
       : customCoords?.label
-      ? `${customCoords.label}, AR`
+      ? `${customCoords.label}, ${customCoords.state || 'AR'}`
       : locations.find((l) => l.id === selectedLoc)
       ? `${locations.find((l) => l.id === selectedLoc)!.name}, ${locations.find((l) => l.id === selectedLoc)!.state}`
       : 'Arkansas';
@@ -665,7 +693,12 @@ export function App() {
 
   const handleCopyShareLink = async () => {
     if (typeof window === 'undefined') return;
-    const url = buildPublicShareUrl();
+    const shareSlug = homeData?.location.id && KNOWN_PRIMARY_HUB_SLUGS.has(homeData.location.id)
+      ? homeData.location.id
+      : !customCoords
+      ? selectedLoc
+      : null;
+    const url = buildPublicShareUrl(shareSlug);
     const loc = homeData
       ? `${homeData.location.name}, ${homeData.location.state}`
       : locationLabel;
@@ -708,37 +741,29 @@ export function App() {
     if (manualRefreshing) return;
     setManualRefreshing(true);
     try {
-      try {
-        sessionStorage.setItem('heeler_force_live_refresh', '1');
-      } catch {
-        // Ignore restricted storage environments
-      }
-      // Best-effort Service Worker update check & legacy cache purge (capped at 500ms so slow links never stall)
-      const cleanupTasks: Promise<unknown>[] = [];
+      // Soft in-place refresh: clears tab freshness timers & re-fetches active tab + alerts without destroying radar zoom/layers
+      tabLastFetchRef.current = {};
+      setHomeRefreshNonce((n) => n + 1);
+      setTabRetryNonce((n) => n + 1);
+      setLongRangeRetryNonce((n) => n + 1);
+      setSeasonalRetryNonce((n) => n + 1);
+      api
+        .alerts()
+        .then((res) => {
+          if (Array.isArray(res.alerts)) setLiveAlerts(res.alerts);
+        })
+        .catch(() => {});
       if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-        cleanupTasks.push(
+        await Promise.race([
           navigator.serviceWorker
             .getRegistration()
             .then((reg) => reg?.update())
-            .catch(() => {})
-        );
-      }
-      if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
-        cleanupTasks.push(
-          caches
-            .keys()
-            .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
-            .catch(() => {})
-        );
-      }
-      if (cleanupTasks.length > 0) {
-        await Promise.race([
-          Promise.all(cleanupTasks),
-          new Promise<void>((resolve) => window.setTimeout(resolve, 500)),
+            .catch(() => {}),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 400)),
         ]);
       }
     } finally {
-      window.location.reload();
+      window.setTimeout(() => setManualRefreshing(false), 650);
     }
   };
 
@@ -829,10 +854,44 @@ export function App() {
     syncDesktopMonitorLocation({
       name: homeData.location.name,
       county: homeData.location.county,
+      state: homeData.location.state,
       lat: homeData.location.lat,
       lon: homeData.location.lon,
     });
-  }, [homeData?.location.name, homeData?.location.county, homeData?.location.lat, homeData?.location.lon]);
+  }, [homeData?.location.name, homeData?.location.county, homeData?.location.state, homeData?.location.lat, homeData?.location.lon]);
+
+  // Lazily resolve non-hub /weather/<slug> URLs via dynamic arkansasPlaces chunk (saves 196 KB off initial Home bundle)
+  useEffect(() => {
+    if (!slugInitPending) return;
+    const slug = parseWeatherPathSlug();
+    if (!slug) {
+      setSlugInitPending(false);
+      return;
+    }
+    let cancelled = false;
+    loadArkansasPlaces()
+      .then((places) => {
+        if (cancelled) return;
+        const place = resolveSlugPlaceIn(places, slug);
+        if (place?.hubId) {
+          setSelectedLoc(place.hubId);
+        } else if (place) {
+          setCustomCoords({
+            lat: place.lat,
+            lon: place.lon,
+            label: place.name,
+            county: place.county,
+            state: place.state,
+          });
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setSlugInitPending(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [slugInitPending]);
 
   useEffect(() => {
     if (!desktopServerReady) return;
@@ -847,10 +906,11 @@ export function App() {
     let cancelled = false;
     api
       .geoHint()
-      .then((hint) => {
+      .then(async (hint) => {
         if (cancelled) return;
         if (hint.in_domain && hint.lat != null && hint.lon != null) {
-          const matched = matchGeoHintToPlace(hint.lat, hint.lon, hint.city);
+          const matched = await matchGeoHintToPlace(hint.lat, hint.lon, hint.city);
+          if (cancelled) return;
           if (matched?.hubId) {
             setCustomCoords(null);
             setSelectedLoc(matched.hubId);
@@ -860,6 +920,7 @@ export function App() {
               lon: matched.lon,
               label: matched.name,
               county: matched.county,
+              state: matched.state,
             });
           } else {
             setCustomCoords({
@@ -879,7 +940,7 @@ export function App() {
   }, [geoInitPending]);
 
   useEffect(() => {
-    if (!desktopServerReady || geoInitPending) return;
+    if (!desktopServerReady || geoInitPending || slugInitPending) return;
     let cancelled = false;
     setHomeLoading(true);
     setHomeError(null);
@@ -900,6 +961,7 @@ export function App() {
               lon: customCoords.lon,
               label: d.location.name,
               county: d.location.county,
+              state: d.location.state,
             });
           }
         }
@@ -913,7 +975,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [desktopServerReady, geoInitPending, selectedLoc, customCoords, simulateFailover]);
+  }, [desktopServerReady, geoInitPending, slugInitPending, selectedLoc, customCoords, simulateFailover, homeRefreshNonce]);
 
   // Silent 5-minute Home auto-refresh (+ immediate catch-up if tab was hidden >= 5m)
   // NOTE: Uses bypassCache=false so Cloudflare Edge absorbs viral storm-day traffic (180s Edge TTL + browser cache:'no-store').
@@ -973,7 +1035,7 @@ export function App() {
     writeSavedLocation({ kind: 'coords', lat, lon });
     setHasSavedLocation(true);
     if (activeTab !== 'home') {
-      setActiveTab('home');
+      setMapPinNotice(`Pinned ${lat.toFixed(2)}°N, ${Math.abs(lon).toFixed(2)}°W for your local forecast.`);
     }
   };
 
@@ -1012,10 +1074,11 @@ export function App() {
     if (!samePrecipCached || Date.now() - lastTs >= 300_000 || tabRetryNonce > 0) {
       load(samePrecipCached);
     }
-    if (!tabVisible) return () => { cancelled = true; };
+    if (!tabVisible) return () => { cancelled = true; setPrecipLoading(false); };
     const id = window.setInterval(() => load(true), 900_000); // Silent 15-min refresh
     return () => {
       cancelled = true;
+      setPrecipLoading(false);
       window.clearInterval(id);
     };
   }, [desktopServerReady, activeTab, precipTimeframe, precipType, simulateFailover, tabVisible, tabRetryNonce]);
@@ -1073,10 +1136,11 @@ export function App() {
     if (!sameDayCached || Date.now() - lastTs >= 300_000 || tabRetryNonce > 0) {
       load(sameDayCached);
     }
-    if (!tabVisible) return () => { cancelled = true; };
+    if (!tabVisible) return () => { cancelled = true; setSevereLoading(false); };
     const id = window.setInterval(() => load(true), 900_000); // Silent 15-min refresh
     return () => {
       cancelled = true;
+      setSevereLoading(false);
       window.clearInterval(id);
     };
   }, [desktopServerReady, activeTab, simulateFailover, severeDay, tabVisible, tabRetryNonce]);
@@ -1119,10 +1183,11 @@ export function App() {
     if (!sameLocCached || Date.now() - lastTs >= 900_000 || longRangeRetryNonce > 0) {
       load(sameLocCached);
     }
-    if (!tabVisible) return () => { cancelled = true; };
+    if (!tabVisible) return () => { cancelled = true; setLongRangeLoading(false); };
     const id = window.setInterval(() => load(true), 1_800_000); // Silent 30-min check for 6-hour global cycle
     return () => {
       cancelled = true;
+      setLongRangeLoading(false);
       window.clearInterval(id);
     };
   }, [desktopServerReady, activeTab, selectedLoc, customCoords, simulateFailover, tabVisible, longRangeRetryNonce]);
@@ -1153,10 +1218,11 @@ export function App() {
     if (!seasonalData || Date.now() - lastTs >= 1_800_000 || seasonalRetryNonce > 0) {
       load(Boolean(seasonalData));
     }
-    if (!tabVisible) return () => { cancelled = true; };
+    if (!tabVisible) return () => { cancelled = true; setSeasonalLoading(false); };
     const id = window.setInterval(() => load(true), 3_600_000);
     return () => {
       cancelled = true;
+      setSeasonalLoading(false);
       window.clearInterval(id);
     };
   }, [desktopServerReady, activeTab, simulateFailover, tabVisible, seasonalRetryNonce]);
@@ -1191,10 +1257,11 @@ export function App() {
     if (!droughtLoadedRef.current || Date.now() - lastTs >= 1_800_000 || tabRetryNonce > 0) {
       load(droughtLoadedRef.current);
     }
-    if (!tabVisible) return () => { cancelled = true; };
+    if (!tabVisible) return () => { cancelled = true; setDroughtLoading(false); };
     const id = window.setInterval(() => load(true), 3_600_000); // Silent 60-min refresh
     return () => {
       cancelled = true;
+      setDroughtLoading(false);
       window.clearInterval(id);
     };
   }, [desktopServerReady, activeTab, tabVisible, tabRetryNonce]);
@@ -1229,10 +1296,11 @@ export function App() {
     if (!wildfireLoadedRef.current || Date.now() - lastTs >= 1_800_000 || tabRetryNonce > 0) {
       load(wildfireLoadedRef.current);
     }
-    if (!tabVisible) return () => { cancelled = true; };
+    if (!tabVisible) return () => { cancelled = true; setWildfireLoading(false); };
     const id = window.setInterval(() => load(true), 3_600_000); // Silent 60-min refresh
     return () => {
       cancelled = true;
+      setWildfireLoading(false);
       window.clearInterval(id);
     };
   }, [desktopServerReady, activeTab, tabVisible, tabRetryNonce]);
@@ -1257,16 +1325,17 @@ export function App() {
         });
     };
     const lastTs = tabLastFetchRef.current[cacheKey] ?? 0;
-    if (!spaceWeatherData || Date.now() - lastTs >= 300_000) {
+    if (!spaceWeatherData || Date.now() - lastTs >= 300_000 || tabRetryNonce > 0) {
       load(Boolean(spaceWeatherData));
     }
-    if (!tabVisible) return () => { cancelled = true; };
+    if (!tabVisible) return () => { cancelled = true; setSpaceWeatherLoading(false); };
     const id = window.setInterval(() => load(true), 900_000); // Silent 15-min refresh
     return () => {
       cancelled = true;
+      setSpaceWeatherLoading(false);
       window.clearInterval(id);
     };
-  }, [desktopServerReady, activeTab, simulateFailover, tabVisible]);
+  }, [desktopServerReady, activeTab, simulateFailover, tabVisible, tabRetryNonce]);
 
   useEffect(() => {
     if (!desktopServerReady || activeTab !== 'about') return;
@@ -1509,7 +1578,7 @@ export function App() {
             <LocationSearch
               activeLabel={
                 homeData?.location.county
-                  ? `${locationLabel} (${homeData.location.county} Co.)`
+                  ? `${locationLabel} (${homeData.location.county} ${homeData.location.state?.toUpperCase() === 'LA' ? 'Parish' : 'Co.'})`
                   : locationLabel
               }
               activeLat={homeData?.location.lat ?? currentLocObj?.lat}
@@ -1527,10 +1596,10 @@ export function App() {
                 writeSavedLocation({ kind: 'hub', hubId });
                 setHasSavedLocation(true);
               }}
-              onSelectCoords={(lat, lon, label, county) => {
+              onSelectCoords={(lat, lon, label, county, state) => {
                 setGeoInitPending(false);
-                setCustomCoords({ lat, lon, label, county });
-                writeSavedLocation({ kind: 'coords', lat, lon, label, county });
+                setCustomCoords({ lat, lon, label, county, state });
+                writeSavedLocation({ kind: 'coords', lat, lon, label, county, state });
                 setHasSavedLocation(true);
                 if (activeTab !== 'home' && activeTab !== 'longrange') setActiveTab('home');
               }}
@@ -1563,18 +1632,20 @@ export function App() {
               )}
             </button>
 
-            <button
-              type="button"
-              onClick={() => setSimulateFailover((v) => !v)}
-              title="Toggle simulated AI outage to verify automatic NWS failover"
-              className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
-                simulateFailover
-                  ? 'bg-[#c97e35] text-white border-[#c97e35]'
-                  : 'bg-[#efeae0] dark:bg-[#141517] text-[#5e584e] dark:text-[#b4afa5] border-[#ddd6c8] dark:border-[#2f333b] hover:border-[#c97e35]/60'
-              }`}
-            >
-              {simulateFailover ? 'Exit Failover' : isPhone ? 'Failover' : 'Test NWS Failover'}
-            </button>
+            {import.meta.env.DEV && (
+              <button
+                type="button"
+                onClick={() => setSimulateFailover((v) => !v)}
+                title="Toggle simulated AI outage to verify automatic NWS failover"
+                className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                  simulateFailover
+                    ? 'bg-[#c97e35] text-white border-[#c97e35]'
+                    : 'bg-[#efeae0] dark:bg-[#141517] text-[#5e584e] dark:text-[#b4afa5] border-[#ddd6c8] dark:border-[#2f333b] hover:border-[#c97e35]/60'
+                }`}
+              >
+                {simulateFailover ? 'Exit Failover' : isPhone ? 'Failover' : 'Test NWS Failover'}
+              </button>
+            )}
           </div>
         </div>
 
@@ -1645,7 +1716,7 @@ export function App() {
   const activeStateCode = homeMatchesActive
     ? homeData?.location.state ?? 'AR'
     : customCoords
-    ? 'AR'
+    ? customCoords.state ?? 'AR'
     : currentLocObj?.state ?? 'AR';
   const activeCountyLabel = activeCountyName
     ? /\b(county|parish)$/i.test(activeCountyName)
@@ -1653,15 +1724,28 @@ export function App() {
       : `${activeCountyName} ${activeStateCode.toUpperCase() === 'LA' ? 'Parish' : 'County'}`
     : undefined;
 
+  const activeWfo = homeMatchesActive
+    ? homeData?.location.wfo
+    : currentLocObj?.wfo;
+
   // Recompute local_match against the user's active county/state so the top AlertBar ONLY shows
   // messages including the selected county while LiveRadarPanel still receives all domain polygons.
   const effectiveAlerts = useMemo<AlertItem[]>(() => {
     const raw = liveAlerts ?? homeData?.alerts ?? [];
     return raw.map((a) => ({
       ...a,
-      local_match: alertMatchesLocation(a.area_desc, activeCountyName, activeTownName, activeStateCode),
+      local_match: alertMatchesLocation(
+        a.area_desc,
+        activeCountyName,
+        activeTownName,
+        activeStateCode,
+        a.sender_name,
+        a.ugc_codes,
+        activeWfo,
+        a.local_match
+      ),
     }));
-  }, [liveAlerts, homeData?.alerts, activeCountyName, activeTownName, activeStateCode]);
+  }, [liveAlerts, homeData?.alerts, activeCountyName, activeTownName, activeStateCode, activeWfo]);
   const hasLocalAlert = useMemo(() => effectiveAlerts.some((a) => a.local_match), [effectiveAlerts]);
 
   // Website-only blank top bar when no county alert is active, so phone OS/browser top-edge blur
@@ -1733,6 +1817,32 @@ export function App() {
             : 'px-4 py-6'
         } transition-all`}
       >
+        {mapPinNotice && activeTab !== 'home' && (
+          <div className="mb-4 rounded-xl border border-cyan-500/40 bg-cyan-500/10 dark:bg-cyan-950/40 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-medium text-slate-800 dark:text-slate-100">
+              {mapPinNotice} ({locationLabel})
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setMapPinNotice(null);
+                  setActiveTab('home');
+                }}
+                className="px-3 py-1 rounded-lg bg-[#2c6e91] hover:bg-[#367fa6] text-white font-semibold cursor-pointer transition"
+              >
+                View Home Forecast →
+              </button>
+              <button
+                type="button"
+                onClick={() => setMapPinNotice(null)}
+                className="px-2 py-1 rounded-lg text-slate-600 dark:text-slate-300 hover:underline cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
         {activeTab === 'home' && (
           <>
             {homeLoading && !homeData ? (
@@ -1873,6 +1983,7 @@ export function App() {
               <SpaceWeatherPage
                 data={spaceWeatherData}
                 loading={spaceWeatherLoading}
+                onRetry={() => setTabRetryNonce((n) => n + 1)}
                 viewMode={effectiveViewMode}
                 homeData={homeData}
               />
@@ -1883,6 +1994,7 @@ export function App() {
                 data={aboutData}
                 viewMode={effectiveViewMode}
                 activeCounty={homeData?.location.county ?? currentLocObj?.county ?? 'White'}
+                activeState={activeStateCode}
                 locationLabel={locationLabel}
               />
             )}

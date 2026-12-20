@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Bug,
   CheckCircle2,
@@ -66,6 +66,11 @@ export function FeedbackPage({ defaultLocation, viewMode }: Props) {
   const [name, setName] = useState('');
   const [contact, setContact] = useState('');
   const [location, setLocation] = useState(defaultLocation);
+  const [locationTouched, setLocationTouched] = useState(false);
+
+  useEffect(() => {
+    if (!locationTouched) setLocation(defaultLocation);
+  }, [defaultLocation, locationTouched]);
   const [message, setMessage] = useState('');
   const [website, setWebsite] = useState(''); // Invisible honeypot field
   const [submitting, setSubmitting] = useState(false);
@@ -127,11 +132,11 @@ export function FeedbackPage({ defaultLocation, viewMode }: Props) {
       {/* Main Feedback Form */}
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-6 sm:p-8 shadow-sm">
         {receipt ? (
-          <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-6 text-center space-y-3">
+          <div role="status" className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-6 text-center space-y-3">
             <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto" />
-            <h3 className="text-xl font-bold text-slate-900 dark:text-white">
+            <h2 className="text-xl font-bold text-slate-900 dark:text-white">
               Thank you — your feedback was received!
-            </h3>
+            </h2>
             <p className="text-sm text-slate-600 dark:text-slate-300 max-w-lg mx-auto">
               Reference <span className="font-mono font-bold">#{receipt.id}</span> logged at{' '}
               {new Date(receipt.received_at).toLocaleString()}. We appreciate you helping improve Heeler Weather
@@ -230,7 +235,10 @@ export function FeedbackPage({ defaultLocation, viewMode }: Props) {
                   type="text"
                   maxLength={80}
                   value={location}
-                  onChange={(e) => setLocation(e.target.value)}
+                  onChange={(e) => {
+                    setLocationTouched(true);
+                    setLocation(e.target.value);
+                  }}
                   placeholder="e.g., Beebe, AR"
                   className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-cyan-500"
                 />
@@ -259,7 +267,10 @@ export function FeedbackPage({ defaultLocation, viewMode }: Props) {
                 >
                   Your Suggestion or Feedback <span className="text-rose-500">*</span>
                 </label>
-                <span className="text-[11px] font-mono text-slate-400">{message.length} / 2500</span>
+                <span className="text-[11px] font-mono text-slate-400">
+                  {message.trim().length < 5 ? 'Min 5 chars · ' : ''}
+                  {message.length} / 2500
+                </span>
               </div>
               <textarea
                 id="fb-message"
@@ -274,7 +285,7 @@ export function FeedbackPage({ defaultLocation, viewMode }: Props) {
             </div>
 
             {error && (
-              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs font-medium text-rose-700 dark:text-rose-300">
+              <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs font-medium text-rose-700 dark:text-rose-300">
                 {error}
               </div>
             )}
@@ -303,7 +314,7 @@ export function FeedbackPage({ defaultLocation, viewMode }: Props) {
             <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-cyan-600 dark:text-cyan-400">
               <Mail className="w-4 h-4" /> Direct Email
             </div>
-            <h3 className="font-bold text-base text-slate-900 dark:text-white mt-1">Email the Weather Desk</h3>
+            <h2 className="font-bold text-base text-slate-900 dark:text-white mt-1">Email the Weather Desk</h2>
             <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
               Want to attach radar screenshots or reach out directly? Send an email anytime.
             </p>
@@ -322,7 +333,7 @@ export function FeedbackPage({ defaultLocation, viewMode }: Props) {
             <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400">
               <Bug className="w-4 h-4" /> Open-Source Issue Tracker
             </div>
-            <h3 className="font-bold text-base text-slate-900 dark:text-white mt-1">GitHub Issues &amp; Roadmap</h3>
+            <h2 className="font-bold text-base text-slate-900 dark:text-white mt-1">GitHub Issues &amp; Roadmap</h2>
             <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
               Track public feature requests, desktop app updates, or file technical bug reports on GitHub.
             </p>

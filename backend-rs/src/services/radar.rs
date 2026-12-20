@@ -262,7 +262,41 @@ fn extract_s3_keys_from_xml(xml: &str, site: &str) -> Vec<String> {
     keys
 }
 
+fn extract_s3_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let start = xml.find(&open)? + open.len();
+    let rest = &xml[start..];
+    let end = rest.find(&close)?;
+    let val = rest[..end]
+        .trim()
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'");
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
 /// Pure-Rust anonymous HTTPS S3 listing for NEXRAD Level II scans (~250ms, <1 MB RAM — zero Python spawn!).
+/// Paginates S3 ListObjectsV2 (`IsTruncated` / `NextContinuationToken`) so all-day tornado outbreaks
+/// exceeding 1,000 VCP 12/212 + SAILS + `_MDM` files per UTC day never truncate evening scans.
 pub async fn list_level2_scans(client: &Client, site: &str, frames: u8) -> Result<Value> {
     crate::services::rate_limit::check_or_err("nexrad")?;
     let site_v = validate_site(site)?;
@@ -281,28 +315,62 @@ pub async fn list_level2_scans(client: &Client, site: &str, frames: u8) -> Resul
         }
         let d = now - ChronoDuration::days(day_offset);
         let prefix = format!("{}/{:02}/{:02}/{}/", d.format("%Y"), d.format("%m"), d.format("%d"), site_v);
-        let url = format!(
-            "https://unidata-nexrad-level2.s3.amazonaws.com/?list-type=2&prefix={}",
-            prefix
-        );
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(12))
-            .send()
-            .await
-        {
-            if let Ok(resp) = crate::services::rate_limit::check_response("nexrad", resp, 120, 1800) {
-                if resp.status().is_success() {
-                    if let Ok(xml) = resp.text().await {
-                        let mut found = extract_s3_keys_from_xml(&xml, &site_v);
-                        found.sort();
-                        found.extend(collected);
-                        collected = found;
-                        if collected.len() >= 16 {
-                            break;
-                        }
-                    }
+        let mut day_keys: Vec<String> = Vec::new();
+        let mut continuation_token: Option<String> = None;
+
+        // Follow up to 6 S3 ListObjectsV2 pages (~6,000 objects) per UTC day
+        for _page in 0..6 {
+            if crate::services::rate_limit::is_cooling_down("nexrad") {
+                break;
+            }
+            let url = match continuation_token.as_deref() {
+                Some(tok) => format!(
+                    "https://unidata-nexrad-level2.s3.amazonaws.com/?list-type=2&prefix={}&continuation-token={}",
+                    prefix,
+                    percent_encode_query_value(tok)
+                ),
+                None => format!(
+                    "https://unidata-nexrad-level2.s3.amazonaws.com/?list-type=2&prefix={}",
+                    prefix
+                ),
+            };
+            let Ok(resp) = client
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(12))
+                .send()
+                .await
+            else {
+                break;
+            };
+            let Ok(resp) = crate::services::rate_limit::check_response("nexrad", resp, 120, 1800) else {
+                break;
+            };
+            if !resp.status().is_success() {
+                break;
+            }
+            let Ok(xml) = resp.text().await else {
+                break;
+            };
+            day_keys.extend(extract_s3_keys_from_xml(&xml, &site_v));
+            let is_truncated = extract_s3_tag_text(&xml, "IsTruncated")
+                .map(|s| s.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if is_truncated {
+                continuation_token = extract_s3_tag_text(&xml, "NextContinuationToken");
+                if continuation_token.is_none() {
+                    break;
                 }
+            } else {
+                break;
+            }
+        }
+
+        if !day_keys.is_empty() {
+            day_keys.sort();
+            day_keys.extend(collected);
+            collected = day_keys;
+            if collected.len() >= 16 {
+                break;
             }
         }
     }

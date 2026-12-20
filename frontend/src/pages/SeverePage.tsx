@@ -77,7 +77,20 @@ interface NormalizedSpcFeature {
   rawFeature: any;
 }
 
-function spcTierStyle(dn: number): { hex: string; rgb: [number, number, number] } {
+function spcTierStyle(
+  dn: number,
+  isTornado = false
+): { hex: string; rgb: [number, number, number] } {
+  if (isTornado) {
+    // Official NOAA SPC Tornado probability scale:
+    // 2% MRGL (green), 5% SLGT (amber-brown), 10% ENH (gold), 15% MDT (red), 30% HIGH (magenta), 45%+ (purple)
+    if (dn >= 45) return { hex: '#9333ea', rgb: [147, 51, 234] };
+    if (dn >= 30) return { hex: '#d946ef', rgb: [217, 70, 239] };
+    if (dn >= 15) return { hex: '#ef4444', rgb: [239, 68, 68] };
+    if (dn >= 10) return { hex: '#facc15', rgb: [250, 204, 21] };
+    if (dn >= 5) return { hex: '#d97706', rgb: [217, 119, 6] };
+    return { hex: '#22c55e', rgb: [34, 197, 94] };
+  }
   if (dn >= 60) return { hex: '#f43f5e', rgb: [244, 63, 94] };
   if (dn >= 45) return { hex: '#ef4444', rgb: [239, 68, 68] };
   if (dn >= 30) return { hex: '#f97316', rgb: [249, 115, 22] };
@@ -103,7 +116,7 @@ function extractPolygonsFromGeometry(geom: any): GeoPolygonCoords[] {
   return [];
 }
 
-function normalizeSpcFeatures(spcLayer: any): NormalizedSpcFeature[] {
+function normalizeSpcFeatures(spcLayer: any, isTornado = false): NormalizedSpcFeature[] {
   const feats = Array.isArray(spcLayer?.features) ? spcLayer.features : [];
   const out: NormalizedSpcFeature[] = [];
   for (const f of feats) {
@@ -119,7 +132,7 @@ function normalizeSpcFeatures(spcLayer: any): NormalizedSpcFeature[] {
     if (inferredDn <= 0) continue;
     const polygons = extractPolygonsFromGeometry(f?.geometry);
     if (polygons.length === 0) continue;
-    const tier = spcTierStyle(inferredDn);
+    const tier = spcTierStyle(inferredDn, isTornado);
     out.push({
       dn: inferredDn,
       label: `NWS SPC ${inferredDn}%`,
@@ -271,9 +284,10 @@ function renderOfficialSpcPolygons(
   spcLayer: any,
   soloMode: boolean,
   usedAnchors: [number, number][],
-  grp: L.LayerGroup
+  grp: L.LayerGroup,
+  isTornado = false
 ) {
-  const features = normalizeSpcFeatures(spcLayer);
+  const features = normalizeSpcFeatures(spcLayer, isTornado);
   if (features.length === 0) return;
 
   const validGeoJson = {
@@ -287,21 +301,23 @@ function renderOfficialSpcPolygons(
     interactive: false,
     style: (feat: any) => {
       const dn = Number(feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
-      const tier = spcTierStyle(dn);
+      const tier = spcTierStyle(dn, isTornado);
+      const highTier = isTornado ? dn >= 10 : dn >= 30;
+      const midTier = isTornado ? dn >= 5 : dn >= 15;
       return {
         color: tier.hex,
         weight: 0,
         fillColor: tier.hex,
         fillOpacity: soloMode
-          ? dn >= 30
-            ? 0.40
-            : dn >= 15
-            ? 0.34
+          ? highTier
+            ? 0.42
+            : midTier
+            ? 0.35
             : 0.30
-          : dn >= 30
-          ? 0.26
-          : dn >= 15
-          ? 0.21
+          : highTier
+          ? 0.28
+          : midTier
+          ? 0.22
           : 0.23,
       };
     },
@@ -313,9 +329,10 @@ function renderOfficialSpcPolygons(
     interactive: false,
     style: (feat: any) => {
       const dn = Number(feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
+      const prominent = isTornado ? dn >= 10 : dn >= 15;
       return {
         color: '#090d16',
-        weight: dn >= 15 ? 6.4 : 5.2,
+        weight: prominent ? 6.4 : 5.2,
         opacity: 0.92,
         fillOpacity: 0,
       };
@@ -327,11 +344,12 @@ function renderOfficialSpcPolygons(
     interactive: false,
     style: (feat: any) => {
       const dn = Number(feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
-      const tier = spcTierStyle(dn);
+      const tier = spcTierStyle(dn, isTornado);
+      const prominent = isTornado ? dn >= 10 : dn >= 15;
       return {
         color: tier.hex,
-        weight: dn >= 15 ? 3.2 : 2.4,
-        dashArray: soloMode ? undefined : dn >= 15 ? '11 6' : '8 6',
+        weight: prominent ? 3.2 : 2.4,
+        dashArray: soloMode ? undefined : prominent ? '11 6' : '8 6',
         opacity: 1.0,
         fillOpacity: 0,
       };
@@ -603,7 +621,7 @@ function renderSevereHazard(
 
   // 3. Official NOAA SPC polygon overlay (soft green/gold tint + vivid colored dashed border + Retina NWS SPC pills)
   if (showSpc && spcLayer?.features?.length) {
-    renderOfficialSpcPolygons(spcLayer, compareMode === 'spc', usedPillAnchors, grp);
+    renderOfficialSpcPolygons(spcLayer, compareMode === 'spc', usedPillAnchors, grp, hazard === 'tornado');
   }
 
   // 4. Crisp Retina DOM "Heeler X%" pills on alertPane
@@ -1127,64 +1145,98 @@ export function SeverePage({
       return m.rank > best.rank ? m : best;
     }, spcLevelMeta('NONE'));
 
-  const legend = (
-    <div className="space-y-1.5 text-[11px]">
-      {compareMode !== 'spc' && (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <span className="font-semibold text-slate-700 dark:text-slate-200">Heeler Model (Cool Blue–Purple Fill):</span>
-          {[
-            { l: '5%', c: '#06b6d4' },
-            { l: '10–15%', c: '#3b82f6' },
-            { l: '20–30%', c: '#6366f1' },
-            { l: '35–45%', c: '#9333ea' },
-            { l: '50–60%', c: '#c026d3' },
-            { l: '65–90%', c: '#e879f9' },
-          ].map((x) => (
-            <span key={x.l} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
-              <span className="w-3 h-2.5 rounded-sm border border-white/40" style={{ background: x.c }} />
-              <span className="font-mono">{x.l}</span>
+  const renderHazardLegend = (isTornado: boolean) => {
+    const spcItemsBoth = isTornado
+      ? [
+          { l: '2%', c: '#22c55e' },
+          { l: '5%', c: '#d97706' },
+          { l: '10%', c: '#facc15' },
+          { l: '15%', c: '#ef4444' },
+          { l: '30%+', c: '#d946ef' },
+        ]
+      : [
+          { l: '5%', c: '#4ade80' },
+          { l: '15%', c: '#facc15' },
+          { l: '30%', c: '#f97316' },
+          { l: '45%', c: '#ef4444' },
+          { l: '60%+', c: '#f43f5e' },
+        ];
+    const spcItemsSolo = isTornado
+      ? [
+          { l: '2% Marginal', c: '#22c55e' },
+          { l: '5% Slight', c: '#d97706' },
+          { l: '10% Enhanced', c: '#facc15' },
+          { l: '15% Moderate', c: '#ef4444' },
+          { l: '30%+ High', c: '#d946ef' },
+        ]
+      : [
+          { l: '5% Marginal', c: '#4ade80' },
+          { l: '15% Slight', c: '#facc15' },
+          { l: '30% Enhanced', c: '#f97316' },
+          { l: '45% Moderate', c: '#ef4444' },
+          { l: '60%+ High', c: '#f43f5e' },
+        ];
+    return (
+      <div className="space-y-1.5 text-[11px]">
+        {compareMode !== 'spc' && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span className="font-semibold text-slate-700 dark:text-slate-200">Heeler Model (Cool Blue–Purple Fill):</span>
+            {[
+              { l: '5%', c: '#06b6d4' },
+              { l: '10–15%', c: '#3b82f6' },
+              { l: '20–30%', c: '#6366f1' },
+              { l: '35–45%', c: '#9333ea' },
+              { l: '50–60%', c: '#c026d3' },
+              { l: '65–90%', c: '#e879f9' },
+            ].map((x) => (
+              <span key={x.l} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                <span className="w-3 h-2.5 rounded-sm border border-white/40" style={{ background: x.c }} />
+                <span className="font-mono">{x.l}</span>
+              </span>
+            ))}
+          </div>
+        )}
+        {compareMode === 'both' && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600 dark:text-slate-300">
+            <span className="font-semibold text-slate-800 dark:text-white">
+              Official NWS SPC {isTornado ? 'Tornado ' : ''}(Dashed Border + Tint):
             </span>
-          ))}
-        </div>
-      )}
-      {compareMode === 'both' && (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600 dark:text-slate-300">
-          <span className="font-semibold text-slate-800 dark:text-white">
-            Official NWS SPC (Dashed Border + Warm Tint):
-          </span>
-          {[
-            { l: '5%', c: '#4ade80' },
-            { l: '15%', c: '#facc15' },
-            { l: '30%', c: '#f97316' },
-            { l: '45%', c: '#ef4444' },
-            { l: '60%+', c: '#f43f5e' },
-          ].map((x) => (
-            <span key={x.l} className="inline-flex items-center gap-1">
-              <span className="w-4 h-0 border-t-2 border-dashed inline-block shrink-0" style={{ borderColor: x.c }} />
-              <span className="font-mono">{x.l}</span>
+            {spcItemsBoth.map((x) => (
+              <span key={x.l} className="inline-flex items-center gap-1">
+                <span className="w-4 h-0 border-t-2 border-dashed inline-block shrink-0" style={{ borderColor: x.c }} />
+                <span className="font-mono">{x.l}</span>
+              </span>
+            ))}
+          </div>
+        )}
+        {compareMode === 'spc' && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span className="font-semibold text-slate-700 dark:text-slate-200">
+              Official NWS SPC {isTornado ? 'Tornado' : ''} Risk:
             </span>
-          ))}
-        </div>
-      )}
-      {compareMode === 'spc' && (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <span className="font-semibold text-slate-700 dark:text-slate-200">Official NWS SPC Risk:</span>
-          {[
-            { l: '5% Marginal', c: '#4ade80' },
-            { l: '15% Slight', c: '#facc15' },
-            { l: '30% Enhanced', c: '#f97316' },
-            { l: '45% Moderate', c: '#ef4444' },
-            { l: '60%+ High', c: '#f43f5e' },
-          ].map((x) => (
-            <span key={x.l} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
-              <span className="w-3 h-2.5 rounded-sm border border-white/40" style={{ background: x.c }} />
-              <span className="font-mono">{x.l}</span>
-            </span>
-          ))}
-        </div>
-      )}
-    </div>
-  );
+            {spcItemsSolo.map((x) => (
+              <span key={x.l} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                <span className="w-3 h-2.5 rounded-sm border border-white/40" style={{ background: x.c }} />
+                <span className="font-mono">{x.l}</span>
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+  const legend = renderHazardLegend(false);
+  const tornadoLegend = renderHazardLegend(true);
+  const mapCompareSubtitle = (isDay3: boolean) =>
+    compareMode === 'heeler'
+      ? isDay3
+        ? 'Showing Heeler 3-Center Independent Model Ensemble Only'
+        : 'Showing Heeler Independent Model Ensemble Only'
+      : compareMode === 'spc'
+      ? 'Showing Official NOAA / NWS Storm Prediction Center Outlook Only'
+      : isDay3
+      ? 'Cool Shaded Area = Heeler 3-Center Model · Colored Dashed Border + Tint = Official NWS SPC'
+      : 'Cool Shaded Area = Heeler Model · Colored Dashed Border + Tint = Official NWS SPC';
 
   const renderMapStatusPill = (hazard: 'tornado' | 'wind' | 'hail', spcLayer: any) => {
     const arPts = (data?.points ?? []).filter((p) => p.in_arkansas);
@@ -1196,7 +1248,7 @@ export function SeverePage({
         ),
       0
     );
-    const spcFeats = normalizeSpcFeatures(spcLayer);
+    const spcFeats = normalizeSpcFeatures(spcLayer, hazard === 'tornado');
     const spcMax = spcFeats.reduce((m, f) => Math.max(m, f.dn), 0);
     const label =
       compareMode === 'heeler'
@@ -1885,7 +1937,25 @@ export function SeverePage({
               );
             })()}
           </div>
-        ) : null
+        ) : (
+          <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 p-6 text-center space-y-3">
+            <p className="text-sm font-semibold text-amber-800 dark:text-amber-200">
+              Days 4–8 Extended Severe Outlook is temporarily unavailable.
+            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              {error || 'Unable to load SPC Day 4–8 & 3-center global severe guidance right now.'}
+            </p>
+            {onRetry && (
+              <button
+                type="button"
+                onClick={onRetry}
+                className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold transition cursor-pointer"
+              >
+                Retry Days 4–8 Outlook
+              </button>
+            )}
+          </div>
+        )
       ) : (
       <>
       {loading && data && (
@@ -2182,7 +2252,7 @@ export function SeverePage({
             {effectiveDay === 3 ? (
               <ArkansasBaseMap
                 title="Day 3 Combined Severe Probability Map"
-                subtitle="Cool Shaded Area = Heeler 3-Center Model · Colored Dashed Border + Warm Tint = Official NWS SPC"
+                subtitle={mapCompareSubtitle(true)}
                 badgeText="DAY 3 SEVERE"
                 badgeVariant={data.meta.ai_active ? 'ai' : 'official'}
                 dark={dark}
@@ -2203,7 +2273,7 @@ export function SeverePage({
             <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} gap-5`}>
               <ArkansasBaseMap
                 title={`Day ${effectiveDay} Tornado Risk Map`}
-                subtitle="Cool Shaded Area = Heeler Model · Colored Dashed Border + Warm Tint = Official NWS SPC"
+                subtitle={mapCompareSubtitle(false)}
                 badgeText={`DAY ${effectiveDay} TORNADO`}
                 badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                 dark={dark}
@@ -2218,12 +2288,12 @@ export function SeverePage({
                 renderOverlays={(_map, grp) =>
                   renderSevereHazard(data.points, 'tornado', data.spc_overlays.tornado, compareMode, activeMds, refs, showRefs, isCompact, grp)
                 }
-                legend={legend}
+                legend={tornadoLegend}
               />
 
               <ArkansasBaseMap
                 title={`Day ${effectiveDay} Damaging Wind Risk Map`}
-                subtitle="Cool Shaded Area = Heeler Model · Colored Dashed Border + Warm Tint = Official NWS SPC"
+                subtitle={mapCompareSubtitle(false)}
                 badgeText={`DAY ${effectiveDay} WIND`}
                 badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                 dark={dark}
@@ -2244,7 +2314,7 @@ export function SeverePage({
               <div className={viewMode === 'desktop' ? 'lg:col-span-2' : ''}>
                 <ArkansasBaseMap
                   title={`Day ${effectiveDay} Hail Risk Map`}
-                  subtitle="Cool Shaded Area = Heeler Model · Colored Dashed Border + Warm Tint = Official NWS SPC"
+                  subtitle={mapCompareSubtitle(false)}
                   badgeText={`DAY ${effectiveDay} HAIL`}
                   badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                   dark={dark}

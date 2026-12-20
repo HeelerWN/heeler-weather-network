@@ -13,12 +13,16 @@ run_worker_first = [
   "!/manifest.webmanifest",
   "!/favicon*",
   "!/icon-*.png",
+  "!/icon.svg",
+  "!/logo-heelerwn.png",
   "!/og-banner.*",
+  "!/radar-examples/*",
+  "!/data/*",
   "!/robots.txt",
   "!/sitemap.xml"
 ]
 
 [vars]
 ORIGIN_API_URL = "https://origin.heelerwn.com"
-ORIGIN_TIMEOUT_MS = "26000"
+ORIGIN_TIMEOUT_MS = "22000"
 NWS_USER_AGENT = "HeelerWeatherNetwork-Edge/1.0 (admin@heelerwn.com)"

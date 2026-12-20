@@ -830,18 +830,11 @@ function RadarPaneView({
           activeMosaicFrame?.layer,
           cfg.site,
           clampedIdx,
-          showWarnings,
-          alerts,
-          showReports,
-          stormReports,
-          showRangeRings,
           goesData,
           goesLayer,
           syncedGoesUrl,
           syncedGlmPoints,
           showGlmLightning,
-          location.lat,
-          location.lon,
         ]}
         renderOverlays={(_map, grp) => {
           // Time-synced NOAA GOES-19 Satellite underlay (moves in lockstep with each radar frame)
@@ -888,7 +881,29 @@ function RadarPaneView({
             tower.addTo(grp);
           }
 
-          // Live NWS Storm-Based Warning Polygons rendered cleanly above radar & county borders
+          // Time-synced NOAA GOES-19 GLM Total Lightning flashes (5-min bucket matched to active radar frame)
+          if (showGlmLightning && syncedGlmPoints.length > 0) {
+            for (const fl of syncedGlmPoints) {
+              const fresh = fl.age_min <= 1.5;
+              const marker = L.circleMarker([fl.lat, fl.lon], {
+                pane: 'alertPane',
+                radius: fresh ? 4.2 : 3.0,
+                color: fresh ? '#fef08a' : '#38bdf8',
+                weight: fresh ? 1.5 : 1.0,
+                fillColor: fresh ? '#facc15' : '#0ea5e9',
+                fillOpacity: fresh ? 0.92 : 0.65,
+              });
+              marker.bindTooltip(
+                `<div class="text-[11px]"><strong class="text-yellow-300">⚡ GOES-19 GLM Flash</strong><div class="text-slate-200">${fl.age_min <= 0.4 ? 'Just now' : `${fl.age_min.toFixed(1)} min ago`} · ${Math.round(fl.energy_fj)} fJ</div></div>`,
+                { className: 'heeler-tooltip', direction: 'top' }
+              );
+              marker.addTo(grp);
+            }
+          }
+        }}
+        staticDeps={[showWarnings, alerts, showReports, stormReports, showRangeRings, location.lat, location.lon]}
+        renderStaticOverlays={(_map, grp) => {
+          // Live NWS Storm-Based Warning Polygons (persistent across radar frame animation so popups never auto-close!)
           if (showWarnings && alerts.length > 0) {
             for (const al of alerts) {
               if (!al.geometry || !al.geometry.coordinates) continue;
@@ -898,8 +913,13 @@ function RadarPaneView({
               if (al.max_wind_gust) tags.push(`Max Wind: ${al.max_wind_gust}`);
               if (al.max_hail_size) tags.push(`Max Hail: ${al.max_hail_size}`);
               if (al.storm_motion) tags.push(al.storm_motion);
-              const expTxt = al.expires
-                ? new Date(al.expires).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+              const expTxt = al.expires && !Number.isNaN(Date.parse(al.expires))
+                ? new Date(al.expires).toLocaleTimeString('en-US', {
+                    timeZone: 'America/Chicago',
+                    hour: 'numeric',
+                    minute: '2-digit',
+                    timeZoneName: 'short',
+                  })
                 : '';
 
               const poly = L.geoJSON(al.geometry, {
@@ -956,26 +976,6 @@ function RadarPaneView({
                   iconSize: [0, 0],
                 }),
               }).addTo(grp);
-            }
-          }
-
-          // Time-synced NOAA GOES-19 GLM Total Lightning flashes (5-min bucket matched to active radar frame)
-          if (showGlmLightning && syncedGlmPoints.length > 0) {
-            for (const fl of syncedGlmPoints) {
-              const fresh = fl.age_min <= 1.5;
-              const marker = L.circleMarker([fl.lat, fl.lon], {
-                pane: 'alertPane',
-                radius: fresh ? 4.2 : 3.0,
-                color: fresh ? '#fef08a' : '#38bdf8',
-                weight: fresh ? 1.5 : 1.0,
-                fillColor: fresh ? '#facc15' : '#0ea5e9',
-                fillOpacity: fresh ? 0.92 : 0.65,
-              });
-              marker.bindTooltip(
-                `<div class="text-[11px]"><strong class="text-yellow-300">⚡ GOES-19 GLM Flash</strong><div class="text-slate-200">${fl.age_min <= 0.4 ? 'Just now' : `${fl.age_min.toFixed(1)} min ago`} · ${Math.round(fl.energy_fj)} fJ</div></div>`,
-                { className: 'heeler-tooltip', direction: 'top' }
-              );
-              marker.addTo(grp);
             }
           }
 
@@ -1061,30 +1061,42 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
 
   // Load live NOAA SPC confirmed storm reports (auto-refreshed every 3 min while tab is visible)
   useEffect(() => {
+    if (!tabVisible) return;
+    let cancelled = false;
     const loadReports = () => {
       api
         .stormReports()
-        .then((r) => setStormReports(r.reports ?? []))
+        .then((r) => {
+          if (!cancelled) setStormReports(r.reports ?? []);
+        })
         .catch(() => {});
     };
     loadReports();
-    if (!tabVisible) return;
     const id = window.setInterval(loadReports, 180_000);
-    return () => window.clearInterval(id);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
   }, [tabVisible]);
 
   // Load live NOAA GOES-19 Satellite + GLM Total Lightning (auto-refreshed every 5 min while tab is visible)
   useEffect(() => {
+    if (!tabVisible) return;
+    let cancelled = false;
     const loadGoes = () => {
       api
         .goes()
-        .then((g) => setGoesData(g))
+        .then((g) => {
+          if (!cancelled) setGoesData(g);
+        })
         .catch(() => {});
     };
     loadGoes();
-    if (!tabVisible) return;
     const id = window.setInterval(loadGoes, 300_000);
-    return () => window.clearInterval(id);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
   }, [tabVisible]);
 
   // Preload active GOES-19 timeline frame PNGs into browser cache for flicker-free synced radar playback
@@ -1542,7 +1554,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border transition cursor-pointer ${
                 showGlmLightning
                   ? goesData?.summary.lightning_jump
-                    ? 'bg-amber-500/25 text-amber-200 border-amber-400/70 animate-pulse'
+                    ? 'bg-amber-500/25 text-amber-900 dark:text-amber-200 border-amber-500/70 animate-pulse'
                     : 'bg-yellow-500/20 text-yellow-700 dark:text-yellow-300 border-yellow-500/45'
                   : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
               }`}
@@ -1722,6 +1734,8 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                 </button>
               </div>
 
+              {!aiFutureMode && (
+                <>
               {dualMode && (
                 <button
                   type="button"
@@ -1792,7 +1806,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
                   showGlmLightning
                     ? goesData?.summary.lightning_jump
-                      ? 'bg-amber-500/25 text-amber-200 border-amber-400/70 animate-pulse'
+                      ? 'bg-amber-500/25 text-amber-900 dark:text-amber-200 border-amber-500/70 animate-pulse'
                       : 'bg-yellow-500/15 text-yellow-700 dark:text-yellow-300 border-yellow-500/45'
                     : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
                 }`}
@@ -1915,10 +1929,13 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                   Full Screen
                 </button>
               </div>
+                </>
+              )}
             </div>
           </div>
 
           {/* Row 2: Unified Playback Controls — Play/Pause, Step, 3-16 Frame Picker, Speed & Active Frame Time */}
+          {!aiFutureMode && (
           <div className="pt-2.5 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex flex-wrap items-center gap-2">
@@ -2035,6 +2052,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
               </div>
             )}
           </div>
+          )}
         </div>
       )}
 

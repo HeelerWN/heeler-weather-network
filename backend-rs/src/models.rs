@@ -47,6 +47,8 @@ pub struct AlertItem {
     pub is_pds: bool,
     #[serde(default)]
     pub is_emergency: bool,
+    #[serde(default)]
+    pub ugc_codes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

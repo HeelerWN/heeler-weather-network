@@ -16,12 +16,23 @@ fi
 apply_tuning() {
   local reset_flag="$1"
 
-  # 1. CPU Governor (Ryzen 9 5900XT: schedutil for fast wake/token scheduling with low idle power)
+  # 1. CPU Governor & AMD P-State EPP (Ryzen 9 5900XT)
+  local avail_govs=""
+  avail_govs="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors 2>/dev/null || true)"
+  if [[ -f /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference ]]; then
+    local target_epp="balance_performance"
+    [[ "${reset_flag}" == "reset" ]] && target_epp="power"
+    for epp_f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/energy_performance_preference; do
+      echo "${target_epp}" > "${epp_f}" 2>/dev/null || true
+    done
+  fi
   if command -v cpupower >/dev/null 2>&1; then
     if [[ "${reset_flag}" == "reset" ]]; then
       cpupower frequency-set -g powersave >/dev/null 2>&1 || true
-    else
+    elif [[ " ${avail_govs} " == *" schedutil "* ]]; then
       cpupower frequency-set -g schedutil >/dev/null 2>&1 || true
+    else
+      cpupower frequency-set -g powersave >/dev/null 2>&1 || true
     fi
   fi
 
@@ -58,11 +69,17 @@ PROFILES = {
 }
 
 count = ctypes.c_uint(0)
-nvml.nvmlDeviceGetCount_v2(ctypes.byref(count))
+if nvml.nvmlDeviceGetCount_v2(ctypes.byref(count)) != 0:
+    nvml.nvmlShutdown()
+    raise SystemExit("nvmlDeviceGetCount_v2 failed")
 
+any_err = False
 for i in range(count.value):
     h = ctypes.c_void_p()
-    nvml.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(h))
+    if nvml.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(h)) != 0:
+        print(f"GPU {i}: failed to get handle", file=sys.stderr)
+        any_err = True
+        continue
     buf = ctypes.create_string_buffer(96)
     nvml.nvmlDeviceGetName(h, buf, 96)
     name = buf.value.decode("utf-8", "replace")
@@ -87,6 +104,15 @@ for i in range(count.value):
 
     rc_p = nvml.nvmlDeviceSetPowerManagementLimit(h, ctypes.c_uint(target_mw))
 
+    # Query allowed clock offset bounds before applying so we never exceed driver limits
+    bounds = ClockOffset()
+    bounds.version = NVML_CLOCK_OFFSET_V1
+    bounds.type = NVML_CLOCK_MEM
+    bounds.pstate = 0
+    if nvml.nvmlDeviceGetClockOffsets(h, ctypes.byref(bounds)) == 0:
+        if bounds.minClockOffsetMHz <= bounds.maxClockOffsetMHz and bounds.maxClockOffsetMHz > 0:
+            target_off = max(bounds.minClockOffsetMHz, min(bounds.maxClockOffsetMHz, target_off))
+
     co = ClockOffset()
     co.version = NVML_CLOCK_OFFSET_V1
     co.type = NVML_CLOCK_MEM
@@ -104,15 +130,19 @@ for i in range(count.value):
     cur_p = ctypes.c_uint(0)
     nvml.nvmlDeviceGetPowerManagementLimit(h, ctypes.byref(cur_p))
 
+    if rc_p != 0 or rc_m != 0:
+        any_err = True
     print(
         f"GPU {i} ({name}): mem_offset={chk.clockOffsetMHz:+d} MHz (rc={rc_m}) | "
         f"power_limit={cur_p.value/1000:.0f} W (rc={rc_p})"
     )
 
 nvml.nvmlShutdown()
+if any_err:
+    raise SystemExit(1)
 PY
 
-  echo "CPU governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
+  echo "CPU governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown) | EPP: $(cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null || echo n/a)"
 }
 
 case "${MODE}" in

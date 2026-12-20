@@ -54,32 +54,14 @@ function isStaticApiPath(path: string): boolean {
   );
 }
 
-const MANUAL_REFRESH_KEY = 'heeler_force_live_refresh';
-let forceLiveBypassUntil = 0;
-try {
-  if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem(MANUAL_REFRESH_KEY) === '1') {
-    sessionStorage.removeItem(MANUAL_REFRESH_KEY);
-    // Bypass Cloudflare's Edge cache once across the initial burst of API calls after a manual reload,
-    // then automatically return to Edge-cached requests so viral storm traffic stays protected.
-    forceLiveBypassUntil = Date.now() + 10_000;
-  }
-} catch {
-  // Ignore restricted storage environments
-}
-
-async function getJson<T>(path: string, bypassCache = false): Promise<T> {
+async function getJson<T>(path: string, _bypassCache = false): Promise<T> {
   const base = getApiBase();
-  const effectiveBypass =
-    bypassCache || (!isStaticApiPath(path) && Date.now() < forceLiveBypassUntil);
-  const effectivePath = effectiveBypass
-    ? `${path}${path.includes('?') ? '&' : '?'}live_refresh=1&_t=${Date.now()}`
-    : path;
   // Always disable browser disk caching on dynamic weather/radar/alert endpoints so phones and
-  // desktop WebViews never display stale cached temperatures or warnings.
-  const init: RequestInit | undefined =
-    effectiveBypass || !isStaticApiPath(path) ? { cache: 'no-store' } : undefined;
+  // desktop WebViews never display stale cached temperatures or warnings, while Cloudflare Edge
+  // still shields our origin server during storm-day traffic surges.
+  const init: RequestInit | undefined = !isStaticApiPath(path) ? { cache: 'no-store' } : undefined;
   try {
-    const res = await fetchWithTimeout(`${base}${effectivePath}`, init);
+    const res = await fetchWithTimeout(`${base}${path}`, init);
     if (!res.ok) {
       const txt = await res.text().catch(() => res.statusText);
       throw new Error(`API ${res.status}: ${txt}`);
@@ -90,7 +72,7 @@ async function getJson<T>(path: string, bypassCache = false): Promise<T> {
     // transparently fall back to http://127.0.0.1:8000 so local development/testing works out of the box.
     if (isTauriDesktop() && base !== LOCAL_DEV_SERVER) {
       try {
-        const localRes = await fetchWithTimeout(`${LOCAL_DEV_SERVER}${effectivePath}`, init, 15000);
+        const localRes = await fetchWithTimeout(`${LOCAL_DEV_SERVER}${path}`, init, 15000);
         if (localRes.ok) {
           setDesktopApiBase(LOCAL_DEV_SERVER);
           return localRes.json() as Promise<T>;

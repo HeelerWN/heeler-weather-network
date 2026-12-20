@@ -46,6 +46,7 @@ export interface AlertItem {
   damage_threat?: string | null;
   is_pds?: boolean;
   is_emergency?: boolean;
+  ugc_codes?: string[];
 }
 
 export interface AlertsPolygonResponse {

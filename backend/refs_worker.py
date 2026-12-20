@@ -28,15 +28,20 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import eccodes
 import numpy as np
+import requests
 from PIL import Image, ImageFilter
+
+_ECCODES_LOCK = threading.Lock()
+_HTTP_SESSION = requests.Session()
+_HTTP_SESSION.headers.update({"User-Agent": "HeelerWeatherNetwork/1.0 (https://heelerwn.com; admin@heelerwn.com)"})
+_HTTP_SESSION.mount("https://", requests.adapters.HTTPAdapter(pool_connections=12, pool_maxsize=16))
 
 NOMADS_REFS_BASE = "https://nomads.ncep.noaa.gov/pub/data/nccf/com/refs/prod"
 USER_AGENT = "HeelerWeatherNetwork/1.0 (https://heelerwn.com; admin@heelerwn.com)"
@@ -53,20 +58,26 @@ IMG_H = 300
 
 
 def http_get(url: str, byte_range: Optional[Tuple[int, Optional[int]]] = None, timeout: int = 18) -> bytes:
-    headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
+    headers = {"Accept-Encoding": "identity"}
     if byte_range is not None:
         start, end = byte_range
         headers["Range"] = f"bytes={start}-{end}" if end is not None else f"bytes={start}-"
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    resp = _HTTP_SESSION.get(url, headers=headers, timeout=timeout, stream=(byte_range is not None))
+    try:
+        if byte_range is not None:
+            if resp.status_code != 206:
+                raise RuntimeError(f"Expected HTTP 206 Partial Content for GRIB2 byte range, got {resp.status_code}")
+        else:
+            resp.raise_for_status()
+        return resp.content
+    finally:
+        resp.close()
 
 
 def http_exists(url: str, timeout: int = 8) -> bool:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT}, method="HEAD")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status == 200
+        resp = _HTTP_SESSION.head(url, timeout=timeout)
+        return resp.status_code == 200
     except Exception:
         return False
 
@@ -80,13 +91,17 @@ def discover_latest_cycle() -> Tuple[str, str, str, bool]:
     ]
     for day_str in candidate_days:
         for cyc in ("18", "12", "06", "00"):
+            cyc_dt = dt.datetime.strptime(f"{day_str}{cyc}", "%Y%m%d%H").replace(tzinfo=dt.timezone.utc)
+            if cyc_dt > now_utc:
+                continue
             base = f"{NOMADS_REFS_BASE}/refs.{day_str}/{cyc}/ensprod"
             prob_f24_idx = f"{base}/refs.t{cyc}z.prob.f24.conus.grib2.idx"
             ffri_f24_idx = f"{base}/refs.t{cyc}z.ffri.f24.conus.grib2.idx"
-            if http_exists(prob_f24_idx) and http_exists(ffri_f24_idx):
+            lpmm_f24_idx = f"{base}/refs.t{cyc}z.lpmm.f24.conus.grib2.idx"
+            if http_exists(prob_f24_idx) and http_exists(ffri_f24_idx) and http_exists(lpmm_f24_idx):
                 has_d2 = http_exists(f"{base}/refs.t{cyc}z.prob.f48.conus.grib2.idx")
                 return day_str, cyc, base, has_d2
-    raise RuntimeError("No complete NOAA REFS cycle (f24 prob+ffri) found on NOMADS")
+    raise RuntimeError("No complete NOAA REFS cycle (f24 prob+ffri+lpmm) found on NOMADS")
 
 
 def parse_idx(idx_text: str) -> List[Dict[str, Any]]:
@@ -116,34 +131,35 @@ def parse_idx(idx_text: str) -> List[Dict[str, Any]]:
 
 
 def decode_grib_values(raw_bytes: bytes, need_coords: bool = False) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
-    """Decodes a single GRIB2 message directly from bytes via ecCodes."""
-    gid = None
-    try:
-        if hasattr(eccodes, "codes_new_from_message"):
-            gid = eccodes.codes_new_from_message(raw_bytes)
-        else:
-            with tempfile.NamedTemporaryFile(suffix=".grib2") as tf:
-                tf.write(raw_bytes)
-                tf.flush()
-                with open(tf.name, "rb") as gf:
-                    gid = eccodes.codes_grib_new_from_file(gf)
-        if gid is None:
-            raise RuntimeError("ecCodes returned null GRIB handle")
-        vals = np.asarray(eccodes.codes_get_array(gid, "values"), dtype=np.float32)
-        missing = eccodes.codes_get(gid, "missingValue")
-        vals = np.where((vals == missing) | ~np.isfinite(vals) | (vals > 1e10), 0.0, vals)
-        if need_coords:
-            lats = np.asarray(eccodes.codes_get_array(gid, "latitudes"), dtype=np.float32)
-            lons = np.asarray(eccodes.codes_get_array(gid, "longitudes"), dtype=np.float32)
-            lons = np.where(lons > 180.0, lons - 360.0, lons)
-            return vals, lats, lons
-        return vals, None, None
-    finally:
-        if gid is not None:
-            try:
-                eccodes.codes_release(gid)
-            except Exception:
-                pass
+    """Decodes a single GRIB2 message directly from bytes via ecCodes (serialized under _ECCODES_LOCK)."""
+    with _ECCODES_LOCK:
+        gid = None
+        try:
+            if hasattr(eccodes, "codes_new_from_message"):
+                gid = eccodes.codes_new_from_message(raw_bytes)
+            else:
+                with tempfile.NamedTemporaryFile(suffix=".grib2") as tf:
+                    tf.write(raw_bytes)
+                    tf.flush()
+                    with open(tf.name, "rb") as gf:
+                        gid = eccodes.codes_grib_new_from_file(gf)
+            if gid is None:
+                raise RuntimeError("ecCodes returned null GRIB handle")
+            vals = np.asarray(eccodes.codes_get_array(gid, "values"), dtype=np.float32)
+            missing = eccodes.codes_get(gid, "missingValue")
+            vals = np.where((vals == missing) | ~np.isfinite(vals) | (vals > 1e10), 0.0, vals)
+            if need_coords:
+                lats = np.asarray(eccodes.codes_get_array(gid, "latitudes"), dtype=np.float32)
+                lons = np.asarray(eccodes.codes_get_array(gid, "longitudes"), dtype=np.float32)
+                lons = np.where(lons > 180.0, lons - 360.0, lons)
+                return vals, lats, lons
+            return vals, None, None
+        finally:
+            if gid is not None:
+                try:
+                    eccodes.codes_release(gid)
+                except Exception:
+                    pass
 
 
 def lat_to_merc_y(lat_deg: float) -> float:
@@ -168,6 +184,7 @@ def load_or_build_grid_mapping(cache_npz: Path, sample_bytes: bytes) -> Dict[str
                 if (
                     int(d["img_w"]) == IMG_W
                     and int(d["img_h"]) == IMG_H
+                    and "src_grid_size" in d
                     and abs(float(d["south"]) - SOUTH_LAT) < 1e-4
                     and abs(float(d["west"]) - WEST_LON) < 1e-4
                     and ("north" not in d or abs(float(d["north"]) - NORTH_LAT) < 1e-4)
@@ -178,6 +195,7 @@ def load_or_build_grid_mapping(cache_npz: Path, sample_bytes: bytes) -> Dict[str
                         "sub_lats": d["sub_lats"].copy(),
                         "sub_lons": d["sub_lons"].copy(),
                         "img_sub_idx": d["img_sub_idx"].copy(),
+                        "src_grid_size": int(d["src_grid_size"]),
                     }
         except Exception:
             pass
@@ -185,8 +203,9 @@ def load_or_build_grid_mapping(cache_npz: Path, sample_bytes: bytes) -> Dict[str
     raw_bytes = sample_bytes() if callable(sample_bytes) else sample_bytes
     if not raw_bytes:
         raise RuntimeError("Missing REFS sample GRIB2 record to build Arkansas 3 km grid index")
-    _, lats, lons = decode_grib_values(raw_bytes, need_coords=True)
+    vals_sample, lats, lons = decode_grib_values(raw_bytes, need_coords=True)
     assert lats is not None and lons is not None
+    src_grid_size = int(vals_sample.size)
 
     mask = (
         (lats >= SOUTH_LAT - 0.35)
@@ -230,6 +249,7 @@ def load_or_build_grid_mapping(cache_npz: Path, sample_bytes: bytes) -> Dict[str
             sub_lats=sub_lats,
             sub_lons=sub_lons,
             img_sub_idx=img_sub_idx,
+            src_grid_size=np.int64(src_grid_size),
             img_w=np.int32(IMG_W),
             img_h=np.int32(IMG_H),
             south=np.float32(SOUTH_LAT),
@@ -249,6 +269,7 @@ def load_or_build_grid_mapping(cache_npz: Path, sample_bytes: bytes) -> Dict[str
         "sub_lats": sub_lats,
         "sub_lons": sub_lons,
         "img_sub_idx": img_sub_idx,
+        "src_grid_size": src_grid_size,
     }
 
 
@@ -281,9 +302,14 @@ def fetch_subgrid_record(
     grib_url: str,
     entry: Dict[str, Any],
     sub_flat_idx: np.ndarray,
+    expected_grid_size: Optional[int] = None,
 ) -> np.ndarray:
     raw = http_get(grib_url, byte_range=(entry["offset"], entry["end"]), timeout=20)
     vals, _, _ = decode_grib_values(raw, need_coords=False)
+    if expected_grid_size is not None and int(vals.size) != expected_grid_size:
+        raise RuntimeError(
+            f"REFS upstream grid size changed ({vals.size} vs cached {expected_grid_size}); delete refs_ar_grid_v1.npz to rebuild"
+        )
     return vals[sub_flat_idx]
 
 
@@ -307,9 +333,9 @@ def render_overlay_png(
         if np.any(m):
             rgba[m] = color
 
-    img = Image.fromarray(rgba, mode="RGBA")
-    # Gentle 1-px Gaussian blur softens 3 km grid stair-stepping into clean meteorological contours
-    img = img.filter(ImageFilter.GaussianBlur(radius=1.1))
+    # Blur in premultiplied RGBa space so transparent pixels never bleed black fringes around contour edges
+    img = Image.fromarray(rgba, mode="RGBA").convert("RGBa")
+    img = img.filter(ImageFilter.GaussianBlur(radius=1.1)).convert("RGBA")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.tmp.png"
     try:
@@ -331,6 +357,12 @@ def cleanup_old_overlays(img_dir: Path, keep_names: set[str]) -> None:
             if p.name in keep_names:
                 continue
             if now - p.stat().st_mtime > 18 * 3600:
+                p.unlink(missing_ok=True)
+        for p in img_dir.glob(".refs_*.tmp*"):
+            if now - p.stat().st_mtime > 600:
+                p.unlink(missing_ok=True)
+        for p in img_dir.parent.glob(".refs_*.tmp*"):
+            if now - p.stat().st_mtime > 600:
                 p.unlink(missing_ok=True)
     except Exception:
         pass
@@ -394,6 +426,7 @@ def main() -> None:
     sub_lats = grid_map["sub_lats"]
     sub_lons = grid_map["sub_lons"]
     img_sub_idx = grid_map["img_sub_idx"]
+    expected_grid_size = grid_map.get("src_grid_size")
     n_sub = int(sub_flat_idx.size)
 
     # Queue all byte-range fetches
@@ -458,7 +491,7 @@ def main() -> None:
     failed_count = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         futs = {
-            ex.submit(fetch_subgrid_record, gurl, entry, sub_flat_idx): key
+            ex.submit(fetch_subgrid_record, gurl, entry, sub_flat_idx, expected_grid_size): key
             for (key, gurl, entry) in tasks
         }
         for fut in concurrent.futures.as_completed(futs):

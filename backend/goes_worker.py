@@ -265,12 +265,19 @@ def _build_or_load_lut(cache_dir: Path, ds, shape_tag: str, out_h: int, out_w: i
     return rows, cols
 
 
-def _build_or_load_latlon_grid_lut(cache_dir: Path, ds) -> tuple[np.ndarray, np.ndarray]:
+def _build_or_load_latlon_grid_lut(cache_dir: Path, ds, tag: str = "2km") -> tuple[np.ndarray, np.ndarray]:
     """Build or load compact 32x32 regular lat/lon LUT across exact Arkansas domain for Rust queries."""
-    lut_path = cache_dir / f"goes_ar_query_lut_{GRID_N}x{GRID_N}_v1.npz"
+    suffix = "" if tag == "2km" else f"_{tag}"
+    lut_path = cache_dir / f"goes_ar_query_lut_{GRID_N}x{GRID_N}{suffix}_v1.npz"
     if lut_path.exists():
-        z = np.load(lut_path)
-        return z["rows"], z["cols"]
+        try:
+            with np.load(lut_path) as z:
+                return z["rows"].copy(), z["cols"].copy()
+        except Exception:
+            try:
+                lut_path.unlink()
+            except OSError:
+                pass
 
     x_arr = np.asarray(ds.variables["x"][:], dtype=np.float64)
     y_arr = np.asarray(ds.variables["y"][:], dtype=np.float64)
@@ -323,18 +330,21 @@ def _render_ir_png(ir_c: np.ndarray, out_path: Path) -> None:
     _atomic_save_png(Image.fromarray(rgba, mode="RGBA"), out_path)
 
 
-def _render_fog_png(btd_c: np.ndarray, ir_c: np.ndarray, out_path: Path) -> None:
+def _render_fog_png(btd_c: np.ndarray, ir_c: np.ndarray, out_path: Path, is_daytime: bool = False) -> None:
     """
     Render Low-Cloud Fog & Stratus enhancement using Band 13 - Band 7 BTD.
-    Positive BTD (> +1.5°C) with warm-to-mid cloud tops (> -20°C) cleanly isolates
-    liquid-water low stratus and river-valley fog across Arkansas.
+    - Nighttime: liquid droplets emit less efficiently at 3.9 um -> T13 - T7 >= +1.5°C.
+    - Daytime: solar reflection at 3.9 um makes T7 >> T13 -> T13 - T7 <= -4.0°C (warm tops > -15°C).
     """
     h, w = btd_c.shape
     rgba = np.zeros((h, w, 4), dtype=np.uint8)
-    # Fog/low stratus: liquid droplets emit less efficiently at 3.9 um -> T13 - T7 > +1.5°C
-    low_cloud = np.isfinite(btd_c) & np.isfinite(ir_c) & (ir_c > -22.0) & (btd_c >= 1.5)
-    if np.any(low_cloud):
-        strength = np.clip((btd_c[low_cloud] - 1.5) / 6.5, 0.0, 1.0)
+    if is_daytime:
+        low_cloud = np.isfinite(btd_c) & np.isfinite(ir_c) & (ir_c > -15.0) & (btd_c <= -4.0)
+        strength = np.clip((-btd_c[low_cloud] - 4.0) / 14.0, 0.0, 1.0) if np.any(low_cloud) else None
+    else:
+        low_cloud = np.isfinite(btd_c) & np.isfinite(ir_c) & (ir_c > -22.0) & (btd_c >= 1.5)
+        strength = np.clip((btd_c[low_cloud] - 1.5) / 6.5, 0.0, 1.0) if np.any(low_cloud) else None
+    if strength is not None and np.any(low_cloud):
         # Soft amber-gold -> vivid aqua-cyan for dense fog/stratus deck
         rgba[low_cloud, 0] = np.rint(245 - 165 * strength).astype(np.uint8)
         rgba[low_cloud, 1] = np.rint(210 + 25 * strength).astype(np.uint8)
@@ -382,10 +392,19 @@ def _nearest_hub(lat: float, lon: float) -> str:
 
 
 def _prune_old_goes_files(out_dir: Path, img_dir: Path, keep_stamps: set[str]) -> None:
-    cutoff = time.time() - 9000  # Keep ~2.5 hours of rendered GOES PNGs & GLM buckets
+    now = time.time()
+    cutoff = now - 9000  # Keep ~2.5 hours of rendered GOES PNGs & GLM buckets
+    tmp_cutoff = now - 600  # Clean orphaned temp dotfiles > 10 min old
     for folder, prefix in ((img_dir, "goes_"), (out_dir, "goes_glm_")):
         try:
             for p in folder.iterdir():
+                if p.name.startswith(".goes_"):
+                    try:
+                        if p.is_file() and p.stat().st_mtime < tmp_cutoff:
+                            p.unlink(missing_ok=True)
+                    except FileNotFoundError:
+                        pass
+                    continue
                 if not p.name.startswith(prefix):
                     continue
                 if any(st in p.name for st in keep_stamps):
@@ -402,7 +421,7 @@ def _prune_old_goes_files(out_dir: Path, img_dir: Path, keep_stamps: set[str]) -
 def _atomic_write_json(path: Path, data: object) -> None:
     tmp = path.parent / f".{path.name}.{os.getpid()}.tmp.json"
     try:
-        tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        tmp.write_text(json.dumps(data, separators=(",", ":"), allow_nan=False), encoding="utf-8")
         os.replace(tmp, path)
     except Exception:
         tmp.unlink(missing_ok=True)
@@ -495,9 +514,10 @@ def main() -> None:
         fdcc_keys = f_fdcc.result()
         glm_keys = f_glm.result()
 
-    c13_keys = [k for k in cmi_keys if "M6C13" in k]
-    c07_keys = [k for k in cmi_keys if "M6C07" in k]
-    c02_keys = [k for k in cmi_keys if "M6C02" in k]
+    # Match ABI Mode 6 (default) as well as Mode 3 (flex) & Mode 4 (continuous full disk)
+    c13_keys = [k for k in cmi_keys if any(tag in k for tag in ("M6C13", "M3C13", "M4C13"))]
+    c07_keys = [k for k in cmi_keys if any(tag in k for tag in ("M6C07", "M3C07", "M4C07"))]
+    c02_keys = [k for k in cmi_keys if any(tag in k for tag in ("M6C02", "M3C02", "M4C02"))]
     if not c13_keys:
         raise RuntimeError("No GOES-19 ABI-L2-CMIPC Band 13 scans available on NOAA AWS S3")
 
@@ -511,11 +531,18 @@ def main() -> None:
     is_daytime = sun_elev >= 5.0
     latest_c02 = c02_keys[-1] if (is_daytime and c02_keys) else None
 
-    # Last 10 minutes of GLM (30 files @ 20s): last 5m active + prior 5m baseline for lightning jump
-    # Sample every 2nd file in prior 5m (fast) and every file in latest 5m (exact recent total)
-    recent_glm_10m = glm_keys[-30:] if len(glm_keys) >= 30 else glm_keys
-    recent_glm_5m = recent_glm_10m[-15:]
-    prior_glm_5m = recent_glm_10m[:-15]
+    # Filter GLM by exact scan timestamp relative to scan_dt (not raw list tail!)
+    # so S3 listing gaps or delayed files never skew the 5-min active vs prior-5-min lightning jump baseline.
+    glm_with_ts = [(dt, k) for k in glm_keys if (dt := _parse_scan_utc(k)) is not None]
+    glm_anchor = max(scan_dt, glm_with_ts[-1][0]) if glm_with_ts else scan_dt
+    t_5m = glm_anchor - timedelta(minutes=5)
+    t_10m = glm_anchor - timedelta(minutes=10)
+    recent_glm_5m = [k for dt, k in glm_with_ts if t_5m < dt <= glm_anchor]
+    prior_glm_5m = [k for dt, k in glm_with_ts if t_10m < dt <= t_5m]
+    if not recent_glm_5m and glm_keys:
+        recent_glm_10m = glm_keys[-30:] if len(glm_keys) >= 30 else glm_keys
+        recent_glm_5m = recent_glm_10m[-15:]
+        prior_glm_5m = recent_glm_10m[:-15]
 
     def _download(key: str | None) -> bytes | None:
         if not key:
@@ -592,7 +619,7 @@ def main() -> None:
                 btd_disp = ir_disp - t07_disp
                 btd_grid = ir_grid - t07_grid
                 fog_img_name = f"goes_fog_{stamp}.png"
-                _render_fog_png(btd_disp, ir_disp, img_dir / fog_img_name)
+                _render_fog_png(btd_disp, ir_disp, img_dir / fog_img_name, is_daytime=is_daytime)
         except Exception:
             fog_img_name = None
 
@@ -603,20 +630,21 @@ def main() -> None:
         try:
             with netCDF4.Dataset("c02.nc", memory=raw_c02) as ds02:
                 rows_05, cols_05 = _build_or_load_lut(out_dir, ds02, "05km", DISP_H, DISP_W)
-                r0_v, r1_v = int(rows_05.min()), int(rows_05.max()) + 1
-                c0_v, c1_v = int(cols_05.min()), int(cols_05.max()) + 1
+                qrows_05, qcols_05 = _build_or_load_latlon_grid_lut(out_dir, ds02, tag="05km")
+                r0_v = int(min(rows_05.min(), qrows_05.min()))
+                r1_v = int(max(rows_05.max(), qrows_05.max())) + 1
+                c0_v = int(min(cols_05.min(), qcols_05.min()))
+                c1_v = int(max(cols_05.max(), qcols_05.max())) + 1
                 sub02 = np.ma.filled(ds02.variables["CMI"][r0_v:r1_v, c0_v:c1_v], np.nan).astype(np.float32)
                 vis_disp = sub02[rows_05 - r0_v, cols_05 - c0_v]
                 vis_img_name = f"goes_vis_{stamp}.png"
                 _render_vis_png(vis_disp, sun_elev, img_dir / vis_img_name)
 
-                # Downsample visible reflectance to 32x32 query grid (solar-zenith normalized albedo)
+                # Sample Band 2 onto the EXACT same 32x32 equirectangular DOM grid as IR/BTD
+                # (eliminates the 10–15 mile Web-Mercator DISP vs DOM misalignment & east-column crop!)
                 cos_z = max(math.sin(math.radians(sun_elev)), 0.18)
-                v_albedo = np.clip(vis_disp / cos_z, 0.0, 1.15)
-                # Area average onto 32x32
-                bh, bw = DISP_H // GRID_N, DISP_W // GRID_N
-                cropped = v_albedo[: bh * GRID_N, : bw * GRID_N]
-                vis_albedo_grid = np.nanmean(cropped.reshape(GRID_N, bh, GRID_N, bw), axis=(1, 3)).astype(np.float32)
+                vis_dom = sub02[qrows_05 - r0_v, qcols_05 - c0_v]
+                vis_albedo_grid = np.clip(vis_dom / cos_z, 0.0, 1.15).astype(np.float32)
         except Exception:
             vis_img_name = None
 
@@ -655,13 +683,13 @@ def main() -> None:
     for raw_g in glm_prev_raws:
         if not raw_g:
             continue
-        valid_prior_files += 1
         try:
             with netCDF4.Dataset("glmp.nc", memory=raw_g) as dsg:
                 fl_lat = np.asarray(dsg.variables["flash_lat"][:], dtype=np.float32)
                 fl_lon = np.asarray(dsg.variables["flash_lon"][:], dtype=np.float32)
                 mask = (fl_lat >= DOM_SOUTH) & (fl_lat <= DOM_NORTH) & (fl_lon >= DOM_WEST) & (fl_lon <= DOM_EAST)
                 prior_flashes_sampled += int(np.sum(mask))
+                valid_prior_files += 1
         except Exception:
             continue
 
@@ -714,15 +742,18 @@ def main() -> None:
         except Exception:
             pass
 
-    # 7. Compute Arkansas 32x32 cloud-fraction grid & summary stats
-    # Estimate cloud fraction (0..100%) from visible albedo (daytime) + IR cloud-top + Fog BTD
-    cloud_grid = np.zeros((GRID_N, GRID_N), dtype=np.float32)
-    ir_cloud = np.clip((5.0 - np.nan_to_num(ir_grid, nan=15.0)) / 35.0, 0.0, 1.0) * 100.0
-    fog_cloud = np.where(
-        np.isfinite(btd_grid) & (btd_grid >= 1.5) & (ir_grid > -22.0),
-        np.clip((btd_grid - 1.5) / 5.0, 0.0, 1.0) * 95.0,
-        0.0,
-    )
+    # 7. Compute Arkansas 32x32 cloud-fraction grid & summary stats (daytime vs nighttime BTD physics!)
+    # Reference IR cloud threshold against the domain's warm clear-ground 85th percentile (capped -2..+12°C)
+    # so cold 15°F winter clear ground is NOT misclassified as 41% overcast!
+    valid_ir = ir_grid[np.isfinite(ir_grid)]
+    clear_ground_ref = float(np.clip(np.percentile(valid_ir, 85) - 6.0, -4.0, 8.0)) if valid_ir.size else 5.0
+    ir_cloud = np.clip((clear_ground_ref - np.nan_to_num(ir_grid, nan=15.0)) / 35.0, 0.0, 1.0) * 100.0
+    if is_daytime:
+        fog_mask = np.isfinite(btd_grid) & (btd_grid <= -4.0) & (ir_grid > -15.0)
+        fog_cloud = np.where(fog_mask, np.clip((-btd_grid - 4.0) / 12.0, 0.0, 1.0) * 95.0, 0.0)
+    else:
+        fog_mask = np.isfinite(btd_grid) & (btd_grid >= 1.5) & (ir_grid > -22.0)
+        fog_cloud = np.where(fog_mask, np.clip((btd_grid - 1.5) / 5.0, 0.0, 1.0) * 95.0, 0.0)
     if is_daytime and np.any(vis_albedo_grid >= 0.0):
         vis_cloud = np.clip((vis_albedo_grid - 0.16) / 0.44, 0.0, 1.0) * 100.0
         cloud_grid = np.fmax(vis_cloud, np.fmax(ir_cloud, fog_cloud))
@@ -732,8 +763,12 @@ def main() -> None:
     min_ir_c = float(np.nanmin(ir_grid)) if np.any(np.isfinite(ir_grid)) else 15.0
     cold_top_pct = float(np.mean(np.isfinite(ir_grid) & (ir_grid <= -35.0)) * 100.0)
     overshoot_pct = float(np.mean(np.isfinite(ir_grid) & (ir_grid <= -60.0)) * 100.0)
-    fog_stratus_pct = float(np.mean(np.isfinite(btd_grid) & (btd_grid >= 2.0) & (ir_grid > -22.0)) * 100.0)
-    statewide_cloud_pct = float(np.nanmean(cloud_grid))
+    if is_daytime:
+        fog_stratus_pct = float(np.mean(np.isfinite(btd_grid) & (btd_grid <= -4.5) & (ir_grid > -15.0)) * 100.0)
+    else:
+        fog_stratus_pct = float(np.mean(np.isfinite(btd_grid) & (btd_grid >= 2.0) & (ir_grid > -22.0)) * 100.0)
+    sw_mean = float(np.nanmean(cloud_grid)) if np.any(np.isfinite(cloud_grid)) else 0.0
+    statewide_cloud_pct = sw_mean if math.isfinite(sw_mean) else 0.0
 
     _atomic_write_json(out_dir / f"goes_glm_{stamp}.json", lightning_points)
 
@@ -873,7 +908,7 @@ def main() -> None:
                 with netCDF4.Dataset("h07.nc", memory=raw_h07) as ds07h:
                     sub07h = np.ma.filled(ds07h.variables["CMI"][r_min:r_max, c_min:c_max], np.nan).astype(np.float32) - 273.15
                     h_t07 = sub07h[rows_2k - r_min, cols_2k - c_min]
-                    _render_fog_png(h_ir_disp - h_t07, h_ir_disp, img_dir / sp["fog_name"])
+                    _render_fog_png(h_ir_disp - h_t07, h_ir_disp, img_dir / sp["fog_name"], is_daytime=h_day)
                     fog_exists = True
             except Exception:
                 pass
@@ -935,13 +970,13 @@ def main() -> None:
         },
         "frames": timeline_frames,
         "summary": {
-            "min_cloud_top_c": round(min_ir_c, 1),
-            "cold_top_coverage_pct": round(cold_top_pct, 1),
-            "overshooting_top_pct": round(overshoot_pct, 1),
-            "max_15m_cooling_c": round(ir_cooling_max_c, 1),
-            "convective_initiation_pct": round(ci_pixel_pct, 1),
-            "fog_stratus_coverage_pct": round(fog_stratus_pct, 1),
-            "statewide_cloud_pct": round(statewide_cloud_pct, 1),
+            "min_cloud_top_c": round(min_ir_c, 1) if math.isfinite(min_ir_c) else 15.0,
+            "cold_top_coverage_pct": round(cold_top_pct, 1) if math.isfinite(cold_top_pct) else 0.0,
+            "overshooting_top_pct": round(overshoot_pct, 1) if math.isfinite(overshoot_pct) else 0.0,
+            "max_15m_cooling_c": round(ir_cooling_max_c, 1) if math.isfinite(ir_cooling_max_c) else 0.0,
+            "convective_initiation_pct": round(ci_pixel_pct, 1) if math.isfinite(ci_pixel_pct) else 0.0,
+            "fog_stratus_coverage_pct": round(fog_stratus_pct, 1) if math.isfinite(fog_stratus_pct) else 0.0,
+            "statewide_cloud_pct": round(statewide_cloud_pct, 1) if math.isfinite(statewide_cloud_pct) else 0.0,
             "glm_flashes_5m": cur_flashes_total,
             "glm_flashes_prior_5m": prior_flashes_est,
             "lightning_jump": lightning_jump,
@@ -956,7 +991,7 @@ def main() -> None:
         "grid_cloud_pct": [round(float(v), 0) if math.isfinite(v) else 0.0 for v in cloud_grid.ravel()],
         "elapsed_ms": int(round((time.time() - t_start) * 1000)),
     }
-    print(json.dumps(payload, separators=(",", ":")))
+    print(json.dumps(payload, separators=(",", ":"), allow_nan=False))
 
 
 if __name__ == "__main__":

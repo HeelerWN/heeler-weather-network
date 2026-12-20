@@ -538,6 +538,12 @@ pub async fn fetch_spc_fire_weather(
         fetch_json_or_empty(client, user_agent, u_wind),
         fetch_json_or_empty(client, user_agent, u_dryt),
     );
+    if r1.is_err() && r2.is_err() {
+        return Err(anyhow::anyhow!(
+            "Both SPC Fire Weather Day {} endpoints failed",
+            clamped_day
+        ));
+    }
 
     let mut filtered = Vec::new();
     let mut best_rank = 0u8;

@@ -13,6 +13,350 @@ use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, Timelike, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::OnceLock;
+
+const AR_COUNTIES_GEOJSON: &str = include_str!("../../data/ar_counties.geojson");
+
+struct CountyPolygon {
+    name: String,
+    min_lat: f64,
+    max_lat: f64,
+    min_lon: f64,
+    max_lon: f64,
+    rings: Vec<Vec<(f64, f64)>>, // exterior rings as (lon, lat)
+}
+
+static AR_COUNTY_POLYGONS: OnceLock<Vec<CountyPolygon>> = OnceLock::new();
+
+fn ar_county_polygons() -> &'static [CountyPolygon] {
+    AR_COUNTY_POLYGONS.get_or_init(|| {
+        let Ok(val) = serde_json::from_str::<Value>(AR_COUNTIES_GEOJSON) else {
+            return Vec::new();
+        };
+        let Some(feats) = val.get("features").and_then(|v| v.as_array()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(feats.len());
+        for f in feats {
+            let Some(name) = f.pointer("/properties/NAME").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(geom) = f.get("geometry") else {
+                continue;
+            };
+            let gtype = geom.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(coords) = geom.get("coordinates").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let mut rings: Vec<Vec<(f64, f64)>> = Vec::new();
+            let parse_ring = |arr: &Vec<Value>| -> Vec<(f64, f64)> {
+                arr.iter()
+                    .filter_map(|pt| {
+                        let a = pt.as_array()?;
+                        Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+                    })
+                    .collect()
+            };
+            if gtype == "Polygon" {
+                if let Some(ext) = coords.first().and_then(|v| v.as_array()) {
+                    let r = parse_ring(ext);
+                    if r.len() >= 3 {
+                        rings.push(r);
+                    }
+                }
+            } else if gtype == "MultiPolygon" {
+                for poly in coords {
+                    if let Some(ext) = poly.as_array().and_then(|p| p.first()).and_then(|v| v.as_array()) {
+                        let r = parse_ring(ext);
+                        if r.len() >= 3 {
+                            rings.push(r);
+                        }
+                    }
+                }
+            }
+            if rings.is_empty() {
+                continue;
+            }
+            let mut min_lat = f64::INFINITY;
+            let mut max_lat = f64::NEG_INFINITY;
+            let mut min_lon = f64::INFINITY;
+            let mut max_lon = f64::NEG_INFINITY;
+            for r in &rings {
+                for &(lon, lat) in r {
+                    if lat < min_lat { min_lat = lat; }
+                    if lat > max_lat { max_lat = lat; }
+                    if lon < min_lon { min_lon = lon; }
+                    if lon > max_lon { max_lon = lon; }
+                }
+            }
+            out.push(CountyPolygon {
+                name: name.to_string(),
+                min_lat,
+                max_lat,
+                min_lon,
+                max_lon,
+                rings,
+            });
+        }
+        out
+    })
+}
+
+fn point_in_ring(lon: f64, lat: f64, ring: &[(f64, f64)]) -> bool {
+    let mut inside = false;
+    let n = ring.len();
+    if n < 3 {
+        return false;
+    }
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = ring[i];
+        let (xj, yj) = ring[j];
+        let intersects = ((yi > lat) != (yj > lat))
+            && (lon < (xj - xi) * (lat - yi) / ((yj - yi) + 1e-12) + xi);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Exact 0ms in-memory point-in-polygon lookup against all 75 Arkansas counties.
+pub fn resolve_ar_county_pip(lat: f64, lon: f64) -> Option<String> {
+    for c in ar_county_polygons() {
+        if lat < c.min_lat || lat > c.max_lat || lon < c.min_lon || lon > c.max_lon {
+            continue;
+        }
+        if c.rings.iter().any(|r| point_in_ring(lon, lat, r)) {
+            return Some(c.name.clone());
+        }
+    }
+    None
+}
+
+/// Normalizes county/parish tokens cleanly (`"St. Francis County"` -> `"saint francis"`).
+pub fn normalize_county_token(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    for suffix in [" county", " parish", " co.", " co"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim().to_string();
+        }
+    }
+    if let Some(rest) = s.strip_prefix("st. ") {
+        s = format!("saint {}", rest.trim());
+    } else if let Some(rest) = s.strip_prefix("st ") {
+        s = format!("saint {}", rest.trim());
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_us_state_code(s: &str) -> bool {
+    matches!(
+        s,
+        "AL" | "AK" | "AZ" | "AR" | "CA" | "CO" | "CT" | "DE" | "FL" | "GA"
+            | "HI" | "ID" | "IL" | "IN" | "IA" | "KS" | "KY" | "LA" | "ME" | "MD"
+            | "MA" | "MI" | "MN" | "MS" | "MO" | "MT" | "NE" | "NV" | "NH" | "NJ"
+            | "NM" | "NY" | "NC" | "ND" | "OH" | "OK" | "OR" | "PA" | "RI" | "SC"
+            | "SD" | "TN" | "TX" | "UT" | "VT" | "VA" | "WA" | "WV" | "WI" | "WY"
+            | "DC"
+    )
+}
+
+fn state_name_to_code(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ar" | "arkansas" => Some("AR"),
+        "mo" | "missouri" => Some("MO"),
+        "tn" | "tennessee" => Some("TN"),
+        "ms" | "mississippi" => Some("MS"),
+        "la" | "louisiana" => Some("LA"),
+        "tx" | "texas" => Some("TX"),
+        "ok" | "oklahoma" => Some("OK"),
+        "ky" | "kentucky" => Some("KY"),
+        "ks" | "kansas" => Some("KS"),
+        "al" | "alabama" => Some("AL"),
+        _ => None,
+    }
+}
+
+/// Splits a trailing `, ST` state suffix ONLY when the segment after the last comma is
+/// actually a valid US state code/name (preserving Oxford commas in NWS forecast zones like
+/// `"Eastern, Central, and Southern Searcy County Higher Elevations"`).
+fn split_trailing_state(part: &str) -> (&str, Option<String>) {
+    let trimmed = part.trim();
+    if let Some((head, tail)) = trimmed.rsplit_once(',') {
+        let t = tail.trim();
+        let up = t.to_ascii_uppercase();
+        if t.len() == 2 && is_us_state_code(&up) {
+            return (head.trim(), Some(up));
+        }
+        if let Some(code) = state_name_to_code(t) {
+            return (head.trim(), Some(code.to_string()));
+        }
+    }
+    (trimmed, None)
+}
+
+fn word_boundary_county_match(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    // Reject river/mountain/creek/lake/bayou geographic features that share county names
+    // (e.g. "White River at Newport" must NOT trigger White County; "Arkansas River at Van Buren"
+    // must NOT trigger Arkansas County; "Ouachita Mountains" must NOT trigger Ouachita County).
+    const EXCLUDED_FOLLOWERS: [&str; 10] = [
+        "river",
+        "mountains",
+        "mountain",
+        "creek",
+        "lake",
+        "bayou",
+        "basin",
+        "valley",
+        "national forest",
+        "dam",
+    ];
+    let mut start = 0usize;
+    while let Some(pos) = hay[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let left_ok = hay[..abs]
+            .chars()
+            .next_back()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        let right_ok = hay[end..]
+            .chars()
+            .next()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        if left_ok && right_ok {
+            let after = hay[end..].trim_start();
+            let is_feature = EXCLUDED_FOLLOWERS.iter().any(|f| {
+                after.starts_with(f)
+                    && after[f.len()..]
+                        .chars()
+                        .next()
+                        .map(|c| !c.is_alphanumeric())
+                        .unwrap_or(true)
+            });
+            if !is_feature {
+                return true;
+            }
+        }
+        let step = hay[abs..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        start = abs + step;
+    }
+    false
+}
+
+/// Authoritative life-safety alert matcher shared across `/api/alerts`, `/api/home`, and Web Push:
+/// 1. Preserves IEM Backup Mirror WFO-level alerts when `api.weather.gov` is down.
+/// 2. Matches county/parish ONLY when `county` is non-empty (prevents city-vs-county collisions like
+///    Benton/Saline Co -> Benton Co, Searcy/White Co -> Searcy Co, Conway/Faulkner Co -> Conway Co).
+/// 3. Validates explicit `, ST` state suffixes AND NWS `geocode.UGC` state prefixes (prevents
+///    cross-state collisions like Union Parish LA -> Union Co AR or Washington Co OK -> Washington Co AR).
+/// 4. Handles directional/elevation NWS forecast zones (`"Northern White"`, `"Eastern, Central, and
+///    Southern Searcy County Higher Elevations"`) while excluding river/mountain false matches.
+pub fn alert_matches_location(
+    area_desc: &str,
+    sender_name: &str,
+    ugc_codes: &[String],
+    county: &str,
+    state: &str,
+    town_name: &str,
+    wfo: &str,
+) -> bool {
+    let area_lc = area_desc.to_ascii_lowercase();
+    let sender_lc = sender_name.to_ascii_lowercase();
+
+    // 1. Preserve IEM Backup Mirror WFO-level warnings when api.weather.gov is unreachable
+    if area_lc.contains("iem backup") || sender_lc.contains("iem backup") {
+        let wfo_up = wfo.trim().to_ascii_uppercase();
+        if !wfo_up.is_empty()
+            && (area_desc.to_ascii_uppercase().contains(&format!("NWS {}", wfo_up))
+                || sender_name.to_ascii_uppercase().contains(&format!("NWS {}", wfo_up)))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    let county_norm = normalize_county_token(county);
+    let target = if !county_norm.is_empty() {
+        county_norm
+    } else {
+        normalize_county_token(town_name)
+    };
+    if target.is_empty() {
+        return false;
+    }
+
+    let target_state = state_name_to_code(state)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| state.trim().to_ascii_uppercase());
+
+    // Authoritative UGC state prefixes (e.g. "ARC145", "ARZ033", "OKC147", "LAC111")
+    let ugc_states: Vec<String> = ugc_codes
+        .iter()
+        .filter_map(|code| {
+            let c = code.trim();
+            if c.len() >= 2 && c.as_bytes()[0].is_ascii_alphabetic() && c.as_bytes()[1].is_ascii_alphabetic() {
+                let st = c[0..2].to_ascii_uppercase();
+                if is_us_state_code(&st) {
+                    return Some(st);
+                }
+            }
+            None
+        })
+        .collect();
+
+    // If NWS supplied authoritative UGC codes and NONE are in the user's state, reject immediately!
+    if !target_state.is_empty() && !ugc_states.is_empty() && !ugc_states.iter().any(|s| s == &target_state) {
+        return false;
+    }
+
+    // Fallback WFO state when neither `, ST` nor UGC is present
+    let sender_single_state: Option<&'static str> = if sender_lc.contains("little rock") {
+        Some("AR")
+    } else {
+        None
+    };
+
+    area_desc.split(';').any(|raw_part| {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            return false;
+        }
+        let (area_head, explicit_state) = split_trailing_state(part);
+        if !target_state.is_empty() {
+            if let Some(ref st) = explicit_state {
+                if st != &target_state {
+                    return false;
+                }
+            } else if ugc_states.is_empty() {
+                // No explicit `, ST` and no UGC: check single-state WFO if known
+                if let Some(wfo_st) = sender_single_state {
+                    if wfo_st != target_state {
+                        return false;
+                    }
+                }
+            }
+        }
+        let norm_head = normalize_county_token(area_head);
+        if norm_head == target {
+            return true;
+        }
+        // Normalize "st." -> "saint" inside multi-word forecast zones too
+        let hay = area_head
+            .to_ascii_lowercase()
+            .replace("st. ", "saint ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        word_boundary_county_match(&hay, &target)
+    })
+}
 
 /// Resolves any clicked (lat, lon) inside the Arkansas + 50-mile domain to its exact
 /// city/town, state, county, WFO, and nearest ASOS station using official NWS /points metadata.
@@ -102,11 +446,17 @@ pub async fn resolve_point_location(
                         }
                     }
 
+                    let resolved_county = if in_ar {
+                        resolve_ar_county_pip(snapped_lat, snapped_lon)
+                            .unwrap_or_else(|| nearest.county.clone())
+                    } else {
+                        nearest.county.clone()
+                    };
                     let resolved = LocationSpec {
                         id,
                         name: city,
                         state: state.clone(),
-                        county: nearest.county,
+                        county: resolved_county,
                         lat: snapped_lat,
                         lon: snapped_lon,
                         wfo,
@@ -125,11 +475,13 @@ pub async fn resolve_point_location(
         }
     }
 
+    let fallback_county = resolve_ar_county_pip(snapped_lat, snapped_lon)
+        .unwrap_or_else(|| nearest.county.clone());
     LocationSpec {
         id,
         name: format!("Near {}", nearest.name),
         state: nearest.state,
-        county: nearest.county,
+        county: fallback_county,
         lat: snapped_lat,
         lon: snapped_lon,
         wfo: nearest.wfo,
@@ -236,9 +588,6 @@ pub async fn fetch_domain_alerts(
         "NWS Paducah KY",
     ];
 
-    let county_lc = loc.county.to_lowercase();
-    let city_lc = loc.name.to_lowercase();
-
     let mut alerts = Vec::new();
     for feat in features {
         let Some(props) = feat.get("properties") else {
@@ -252,6 +601,16 @@ pub async fn fetch_domain_alerts(
             .get("areaDesc")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
+        let ugc_codes: Vec<String> = props
+            .pointer("/geocode/UGC")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_uppercase()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         // Include if geometry intersects AR + 50-mile bbox, OR issued by one of the 7 domain WFOs
         let geom_in_domain = feat
@@ -261,7 +620,8 @@ pub async fn fetch_domain_alerts(
         let wfo_in_domain = domain_wfos.iter().any(|w| sender.contains(w));
         let ar_mentioned = area_desc.contains(", AR")
             || area_desc.ends_with(" AR")
-            || sender.contains("Little Rock");
+            || sender.contains("Little Rock")
+            || ugc_codes.iter().any(|u| u.starts_with("AR"));
 
         if !(geom_in_domain || wfo_in_domain || ar_mentioned) {
             continue;
@@ -284,37 +644,15 @@ pub async fn fetch_domain_alerts(
         }
         .to_string();
 
-        let state_lc = loc.state.to_ascii_lowercase();
-        let local_match = area_desc.split(';').any(|raw_part| {
-            let part = raw_part.trim();
-            if part.is_empty() {
-                return false;
-            }
-            if let Some((area_name, st)) = part.rsplit_once(',') {
-                let st_lc = st.trim().to_ascii_lowercase();
-                if !state_lc.is_empty() && st_lc != state_lc {
-                    return false;
-                }
-                let norm = area_name
-                    .trim()
-                    .to_ascii_lowercase()
-                    .trim_end_matches(" county")
-                    .trim_end_matches(" parish")
-                    .trim()
-                    .to_string();
-                (!county_lc.is_empty() && norm == county_lc)
-                    || (!city_lc.is_empty() && norm == city_lc)
-            } else {
-                let norm = part
-                    .to_ascii_lowercase()
-                    .trim_end_matches(" county")
-                    .trim_end_matches(" parish")
-                    .trim()
-                    .to_string();
-                (!county_lc.is_empty() && norm == county_lc)
-                    || (!city_lc.is_empty() && norm == city_lc)
-            }
-        });
+        let local_match = alert_matches_location(
+            area_desc,
+            sender,
+            &ugc_codes,
+            &loc.county,
+            &loc.state,
+            &loc.name,
+            &loc.wfo,
+        );
 
         let geometry = feat
             .get("geometry")
@@ -410,6 +748,7 @@ pub async fn fetch_domain_alerts(
             damage_threat,
             is_pds,
             is_emergency,
+            ugc_codes,
         });
     }
 
@@ -561,6 +900,7 @@ async fn fetch_iem_sbw_backup_alerts(
             damage_threat: None,
             is_pds: false,
             is_emergency: false,
+            ugc_codes: Vec::new(),
         });
     }
 
@@ -1444,20 +1784,45 @@ pub async fn fetch_nearby_qc_citizen_obs(
     }
 
     // Apply all 6 automated meteorological QC gates and log lightweight audit entries for local monitor
+    // Deduplicate SQLite audit writes in memory (10-min TTL per station, or immediately if pass/fail flips)
+    // so cached /api/home traffic never hammers the SQLite write mutex.
+    static CWOP_AUDIT_WRITES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (i64, bool)>>> =
+        std::sync::OnceLock::new();
+    let audit_tracker = CWOP_AUDIT_WRITES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
     let mut vetted: Vec<DomainStationObs> = Vec::with_capacity(candidates.len());
     for cand in candidates {
         let qc_res = qc_validate_citizen_obs_reason(&cand, faa_mesh, model_local_temp_f, now_ts);
-        let audit_key = format!("cwop_qc_audit:v1:{}", cand.station_id);
-        let audit_payload = serde_json::json!({
-            "station_id": cand.station_id,
-            "temp_f": cand.obs.temp_f.map(|t| (t * 10.0).round() / 10.0),
-            "dewpoint_f": cand.obs.dewpoint_f.map(|d| (d * 10.0).round() / 10.0),
-            "passed": qc_res.is_ok(),
-            "reason": qc_res.err().unwrap_or("Passed all 6 gates"),
-            "checked_at": now_ts,
-        });
-        cache.set(&audit_key, &audit_payload, 1800); // 30-min audit window
-        if qc_res.is_ok() {
+        let passed = qc_res.is_ok();
+        let should_write_audit = audit_tracker
+            .lock()
+            .ok()
+            .map(|mut map| {
+                if map.len() > 512 {
+                    map.retain(|_, (ts, _)| now_ts - *ts < 900);
+                }
+                match map.get(&cand.station_id) {
+                    Some(&(last_ts, last_passed)) if now_ts - last_ts < 600 && last_passed == passed => false,
+                    _ => {
+                        map.insert(cand.station_id.clone(), (now_ts, passed));
+                        true
+                    }
+                }
+            })
+            .unwrap_or(false);
+        if should_write_audit {
+            let audit_key = format!("cwop_qc_audit:v1:{}", cand.station_id);
+            let audit_payload = serde_json::json!({
+                "station_id": cand.station_id,
+                "temp_f": cand.obs.temp_f.map(|t| (t * 10.0).round() / 10.0),
+                "dewpoint_f": cand.obs.dewpoint_f.map(|d| (d * 10.0).round() / 10.0),
+                "passed": passed,
+                "reason": qc_res.err().unwrap_or("Passed all 6 gates"),
+                "checked_at": now_ts,
+            });
+            cache.set(&audit_key, &audit_payload, 1800); // 30-min audit window
+        }
+        if passed {
             vetted.push(cand);
         }
     }
@@ -2093,6 +2458,11 @@ pub async fn fetch_nws_failover_forecast(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let hr_periods = hr_val
+        .pointer("/properties/periods")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
 
     let mut weekly = Vec::new();
     let mut detailed_summary = String::new();
@@ -2139,7 +2509,22 @@ pub async fn fetch_nws_failover_forecast(
             (temp1.max(temp2), temp1.min(temp2), pop1.max(pop2))
         } else {
             i += 1;
-            (temp1 + 10, temp1, pop1)
+            // Nighttime first period: derive today's remaining max from hourly gridpoints + live obs
+            // rather than fabricating a bogus `temp1 + 10` high.
+            let mut obs_or_hr_max = obs
+                .as_ref()
+                .and_then(|o| o.temp_f)
+                .map(|t| t.round() as i32)
+                .unwrap_or(temp1);
+            for hp in hr_periods.iter().take(12) {
+                let st = hp.get("startTime").and_then(|v| v.as_str()).unwrap_or("");
+                if st.starts_with(&date) {
+                    if let Some(ht) = hp.get("temperature").and_then(|v| v.as_i64()) {
+                        obs_or_hr_max = obs_or_hr_max.max(ht as i32);
+                    }
+                }
+            }
+            (obs_or_hr_max.max(temp1), temp1.min(obs_or_hr_max), pop1)
         };
 
         let day_solar = solar::sunrise_sunset_for_str(loc.lat, loc.lon, &date);
@@ -2163,12 +2548,6 @@ pub async fn fetch_nws_failover_forecast(
             confidence_pct: 75,
         });
     }
-
-    let hr_periods = hr_val
-        .pointer("/properties/periods")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
 
     let mut hourly = Vec::new();
     for hp in hr_periods.iter().take(36) {
@@ -2482,11 +2861,32 @@ fn sum_nws_grid_mm_within(prop: Option<&Value>, now: DateTime<Utc>, max_hours: i
         if val <= 0.0 {
             continue;
         }
-        let start_str = vt.split('/').next().unwrap_or(vt);
+        let mut parts = vt.split('/');
+        let start_str = parts.next().unwrap_or(vt);
+        let dur_hrs = parts
+            .next()
+            .and_then(|d| {
+                let d = d.trim();
+                if let Some(rest) = d.strip_prefix("PT").and_then(|r| r.strip_suffix('H')) {
+                    rest.parse::<i64>().ok()
+                } else if let Some(rest) = d.strip_prefix('P').and_then(|r| r.strip_suffix('D')) {
+                    rest.parse::<i64>().ok().map(|days| days * 24)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(6)
+            .max(1);
         if let Ok(dt) = DateTime::parse_from_rfc3339(start_str) {
-            let utc_dt = dt.with_timezone(&Utc);
-            if utc_dt >= now - ChronoDuration::hours(6) && utc_dt < cutoff {
-                sum_mm += val;
+            let start_utc = dt.with_timezone(&Utc);
+            let end_utc = start_utc + ChronoDuration::hours(dur_hrs);
+            // Only accumulate the future fraction overlapping [now, cutoff) so expired past QPF is excluded
+            let ov_start = start_utc.max(now);
+            let ov_end = end_utc.min(cutoff);
+            if ov_end > ov_start {
+                let frac = (ov_end - ov_start).num_seconds() as f64
+                    / (end_utc - start_utc).num_seconds().max(1) as f64;
+                sum_mm += val * frac;
             }
         }
     }
@@ -2962,5 +3362,141 @@ pub fn condition_to_icon(desc: &str) -> String {
         "partly-cloudy".into()
     } else {
         "clear".into()
+    }
+}
+
+#[cfg(test)]
+mod alert_matching_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_city_vs_county_and_cross_state_collisions() {
+        // Benton (Saline Co) must NOT match Benton County, AR
+        assert!(!alert_matches_location(
+            "Benton, AR",
+            "NWS Tulsa OK",
+            &["ARC007".into()],
+            "Saline",
+            "AR",
+            "Benton",
+            "LZK"
+        ));
+        // Searcy (White Co) must NOT match Searcy County, AR
+        assert!(!alert_matches_location(
+            "Searcy, AR",
+            "NWS Little Rock AR",
+            &["ARC129".into()],
+            "White",
+            "AR",
+            "Searcy",
+            "LZK"
+        ));
+        // Union Parish, LA must NOT match Union County, AR
+        assert!(!alert_matches_location(
+            "Union, LA",
+            "NWS Shreveport LA",
+            &["LAC111".into()],
+            "Union",
+            "AR",
+            "El Dorado",
+            "SHV"
+        ));
+        // Washington Co, OK (unqualified areaDesc, OKC147 UGC) must NOT match Washington Co, AR
+        assert!(!alert_matches_location(
+            "Washington; Osage",
+            "NWS Tulsa OK",
+            &["OKC147".into(), "OKC113".into()],
+            "Washington",
+            "AR",
+            "Fayetteville",
+            "TSA"
+        ));
+    }
+
+    #[test]
+    fn rejects_river_and_mountain_false_positives() {
+        assert!(!alert_matches_location(
+            "White River at Newport, AR",
+            "NWS Little Rock AR",
+            &["ARC067".into()],
+            "White",
+            "AR",
+            "Beebe",
+            "LZK"
+        ));
+        assert!(!alert_matches_location(
+            "Arkansas River at Van Buren, AR",
+            "NWS Tulsa OK",
+            &["ARC033".into()],
+            "Arkansas",
+            "AR",
+            "Stuttgart",
+            "LZK"
+        ));
+        assert!(!alert_matches_location(
+            "Ouachita Mountains, AR",
+            "NWS Little Rock AR",
+            &["ARZ040".into()],
+            "Ouachita",
+            "AR",
+            "Camden",
+            "SHV"
+        ));
+    }
+
+    #[test]
+    fn matches_directional_elevation_zones_parishes_and_iem_backup() {
+        assert!(alert_matches_location(
+            "Northern White, AR",
+            "NWS Little Rock AR",
+            &["ARZ033".into()],
+            "White",
+            "AR",
+            "Beebe",
+            "LZK"
+        ));
+        assert!(alert_matches_location(
+            "Eastern, Central, and Southern Searcy County Higher Elevations",
+            "NWS Little Rock AR",
+            &["ARZ112".into()],
+            "Searcy",
+            "AR",
+            "Marshall",
+            "LZK"
+        ));
+        assert!(alert_matches_location(
+            "St. Francis, AR",
+            "NWS Memphis TN",
+            &["ARC123".into()],
+            "Saint Francis",
+            "AR",
+            "Forrest City",
+            "MEG"
+        ));
+        assert!(alert_matches_location(
+            "Caddo Parish, LA",
+            "NWS Shreveport LA",
+            &["LAC017".into()],
+            "Caddo",
+            "LA",
+            "Shreveport",
+            "SHV"
+        ));
+        assert!(alert_matches_location(
+            "NWS LZK Forecast Area (via IEM Backup Mirror)",
+            "NWS LZK (IEM Backup)",
+            &[],
+            "White",
+            "AR",
+            "Beebe",
+            "LZK"
+        ));
+    }
+
+    #[test]
+    fn pip_resolves_exact_arkansas_county() {
+        assert_eq!(resolve_ar_county_pip(35.07, -91.89).as_deref(), Some("White"));
+        assert_eq!(resolve_ar_county_pip(34.7465, -92.2896).as_deref(), Some("Pulaski"));
+        assert_eq!(resolve_ar_county_pip(36.0626, -94.1574).as_deref(), Some("Washington"));
     }
 }

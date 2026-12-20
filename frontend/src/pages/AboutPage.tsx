@@ -21,6 +21,7 @@ interface Props {
   data: AboutResponse | null;
   viewMode: ViewMode;
   activeCounty: string;
+  activeState?: string;
   locationLabel: string;
 }
 
@@ -40,7 +41,7 @@ function fmtBrier(v?: number | null): string {
   return v.toFixed(3);
 }
 
-export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props) {
+export function AboutPage({ data, viewMode, activeCounty, activeState, locationLabel }: Props) {
   const isCompact = viewMode !== 'desktop';
   const donationUrl =
     safeExternalUrl(
@@ -84,24 +85,37 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
           {data?.domain_description ??
             'Independent AI-calibrated probabilistic weather forecasting for the entire State of Arkansas plus a 50-mile border buffer in all directions.'}
         </p>
-        <p className="text-sm text-slate-600 dark:text-slate-300 mt-3 leading-relaxed">
-          Rather than re-packaging single-source forecasts from existing weather websites, Heeler Weather Network
-          blends an 8-model Physics + Dual-AI hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, NOAA AI-GFS, ECMWF IFS (Euro),
-          ECMWF AIFS (Euro AI), UK Met Office 10km, DWD ICON, and CMC RDPS+GEM) with 182–203 member 4-center
-          probabilistic ensembles (Euro IFS-ENS, Euro AIFS-ENS, NOAA GEFS, NOAA AI-GEFS, Canadian CMC GEPS, and UKMO ENS),
-          applies custom 4-year Arkansas Hourly &amp; Multi-Hazard LightGBM ML-MOS v3 calibration (trained on 321,141 Arkansas hourly METARs + 1 km USGS DEM Cold-Drainage topography + a 30-day automatic holdout-gated retrainer for hourly temperature, dewpoint/RH, wind gusts, winter freezing-rain/sleet/snow precipitation type, and daily High/Low — beating official NOAA NBM across all 7 active heads on unseen holdout data) with Low-specific nocturnal inversion priors, real continuous hourly cloud cover, selection-bias-free forecasted sky-regime calibration, and diurnal-aware Hours 1–10 real-time ground-truth error nudging,
-          ingests native 3 km NOAA REFS (14-member storm-scale ensemble GRIB2 for Arkansas supercell rotation swaths, Flash Flood Guidance exceedance, and LPMM QPF) alongside twice-daily live KLZK/KSGF/KSHV weather balloon soundings (RAOB),
-          overlays live 5-minute ground-truth readings from 110+ Arkansas &amp; border FAA ASOS/AWOS airports, 37 official
-          ARDOT RWIS highway weather stations, the NOAA NCEI USCRN Batesville research station, and audited Arkansas
-          CWOP citizen weather stations fused through our custom PyTorch-trained Arkansas Neural-Kernel 3D Terrain Kriging
-          microclimate model (trained on 487,433 3-year Arkansas station-hours + 1 km USGS 3DEP DEM topography and verified on
-          8 completely unseen Arkansas stations) guarded by a strict 6-gate automated spatial/dewpoint/model quality-control engine (with graduated 4–15 mile 2.5km
-          terrain blending, FAA-only wind protection, and rolling 30-day daily, hourly &amp; MRMS QPE/SPC storm verification), pairs them directly with official NOAA NEXRAD Level II dual-pol radar (with live beam
-          height), live 5-minute NOAA GOES-19 (GOES-East) ABI Satellite (IR Cloud Tops, Fog/Low-Stratus BTD, Daytime Visible, Active Wildfire Hotspots) &amp; 20-second GLM Total Lightning (also powering Hours 1–6 daytime cloud/fog temperature nudging), and our custom PyTorch-trained Phase 3 v2 Heeler AI 0–2 Hour Multi-Sensor Storm Nowcaster (trained on 42 multi-season Arkansas tornado, supercell &amp; flash-flood outbreaks fusing 1 km NOAA MRMS + GOES-16/19 IR &amp; GLM Lightning + USGS DEM terrain — outperforming classical optical-flow advection by +21.5% Rain CSI, +29.7% Storm CSI, +84% Convective Initiation CSI, and +94% Severe-Core CSI on unseen 2025–2026 outbreaks), SPC Day 1–3 &amp; Days 4–8 outlooks &amp; Mesoscale Discussions compared side-by-side against our independent Heeler 3-Center Severe Ensemble (ECMWF IFS · NOAA GFS · Canadian GEM), Days 6–10 &amp; 8–14 203-member pattern, 3-model IFS/AIFS/GFS upper-air steering &amp; 103-member Arkansas Snow Potential outlooks plus 1-Month (ECMWF EC46 + SEAS5) and 3-Month Seasonal (ECMWF SEAS5 + NOAA CPC + live Pacific ENSO) outlooks, WPC Flash Flood outlooks, NOAA SWPC Space Weather, Aurora, Interactive Arkansas Star Dome, 7-Day Moon Phase Calendar &amp; 13-Shower Meteor Forecast, UCAR/NOAA GFS severe
-          diagnostics, and EPA AirNow/Arkansas DEQ air-quality monitors, and synthesizes plain-English briefings using
-          our pair of custom Arkansas-trained FOSS meteorologist LLMs (primary heeler-met:14b-v3 Q8_0 across 4× parallel GPU slots + dedicated heeler-met-surge:7b Q5_K_M across 4× storm-surge overflow slots, backed by our 42-playbook 6-WFO Meteorology RAG + live 0–2 hr AI radar nowcast &amp; GOES-19 satellite/GLM context) on self-hosted
-          hardware running a Rust backend.
-        </p>
+        <div className="mt-3 space-y-2.5 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+          <p>
+            Rather than re-packaging single-source forecasts from ad-heavy weather portals, Heeler Weather Network is
+            an independent, 100% FOSS Arkansas weather desk running on self-hosted Rust &amp; GPU hardware:
+          </p>
+          <ul className="list-disc pl-5 space-y-1.5 text-xs sm:text-sm">
+            <li>
+              <strong>Multi-Model Physics &amp; AI Blending:</strong> Combines 8 global &amp; regional models (NOAA GFS+HRRR,
+              NOAA NBM 2.5km, NOAA AI-GFS, ECMWF IFS, ECMWF AIFS, UK Met Office 10km, DWD ICON, CMC RDPS+GEM) with
+              182–203 member 4-center ensembles and custom 4-year Arkansas LightGBM ML-MOS v3 calibration (beating NBM /
+              raw multi-model baselines across all 7 active heads with a 30-day holdout-gated retrainer).
+            </li>
+            <li>
+              <strong>5-Minute Ground Truth &amp; Remote Sensing:</strong> Fuses 110+ FAA ASOS/AWOS airports, 37 ARDOT RWIS
+              highway stations, NOAA USCRN, and 6-gate QC&apos;d CWOP stations via 3D Neural Terrain Kriging — paired with
+              live NEXRAD Level II dual-pol radar, 5-minute GOES-19 ABI Satellite &amp; 20-second GLM Total Lightning,
+              native 3 km 14-member NOAA REFS storm-scale guidance, and live KLZK/KSGF/KSHV RAOB soundings.
+            </li>
+            <li>
+              <strong>Severe, Long-Range, Seasonal &amp; Space Weather:</strong> Pairs official SPC Day 1–8 outlooks
+              side-by-side with our independent 3-center Severe Ensemble, provides Days 6–10, 8–14, 1-Month (EC46/SEAS5)
+              and 3-Month Seasonal (SEAS5/CPC/ENSO) outlooks, plus live NOAA SWPC Aurora, Interactive Arkansas Star Dome,
+              7-Day Moon Phases, and 13-Shower Meteor forecasts.
+            </li>
+            <li>
+              <strong>Arkansas-Trained Meteorologist LLMs:</strong> Plain-English briefings written by our dual
+              self-hosted FOSS LLMs (primary <code>heeler-met:14b-v3</code> + overflow <code>heeler-met-surge:7b</code>)
+              trained on all 6 bordering Arkansas NWS offices and backed by a 42-playbook Arkansas meteorology RAG.
+            </li>
+          </ul>
+        </div>
 
         {/* Live System & Redundancy Health */}
         <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-3'} gap-3 mt-6`}>
@@ -110,10 +124,10 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
               <Cpu className="w-4 h-4 text-cyan-500" /> Local FOSS AI Engine
             </div>
             <p className="text-lg font-extrabold mt-1 text-slate-900 dark:text-white">
-              {data?.ollama_online ? 'Online (GPU Pool)' : 'Failover Standby'}
+              {!data ? 'Checking status...' : data.ollama_online ? 'Online (GPU Pool)' : 'Failover Standby'}
             </p>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono mt-0.5 truncate">
-              {data?.active_models.join(', ') || 'NWS Redundant Failover'}
+              {!data ? 'Connecting to telemetry...' : data.active_models.join(', ') || 'NWS Redundant Failover'}
             </p>
           </div>
 
@@ -134,7 +148,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
               <Database className="w-4 h-4 text-violet-500" /> Verification Archive
             </div>
             <p className="text-lg font-extrabold font-mono mt-1 text-slate-900 dark:text-white">
-              {data?.archived_forecasts ?? 0}
+              {data ? data.archived_forecasts.toLocaleString() : '—'}
             </p>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
               Forecasts logged in SQLite for skill verification
@@ -156,7 +170,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
                 Hourly &amp; Multi-Hazard Calibration
               </p>
               <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                Trained on 321,141 4-year Arkansas hourly METARs + 1 km USGS DEM Cold-Drainage topography. Beats official NOAA NBM across all 7 active heads on unseen holdout data (Daily Low 3.58→2.86°F, Hourly Temp 2.40→2.19°F, Wind Gusts -40%, Winter Frozen Brier -73%).
+                Trained on 321,141 4-year Arkansas hourly METARs + 1 km USGS DEM Cold-Drainage topography. Beats NBM / raw multi-model baselines across all 7 active heads on unseen holdout data (Daily High 2.47→2.29°F, Daily Low 3.58→2.87°F, Hourly Temp 2.40→2.19°F, Peak Gusts 4.04→2.80 mph, Winter Frozen Brier 0.020).
               </p>
             </div>
             <div className="rounded-xl border border-emerald-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
@@ -202,7 +216,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
           <div className="flex items-center gap-2 text-cyan-300 text-xs font-bold uppercase tracking-wider">
             <Heart className="w-4 h-4 text-rose-400" /> Community-Supported Independent Weather
           </div>
-          <h3 className="text-xl font-extrabold mt-1">Support Heeler Weather Network</h3>
+          <h2 className="text-xl font-extrabold mt-1">Support Heeler Weather Network</h2>
           <p className="text-xs sm:text-sm text-slate-300 mt-1 max-w-xl">
             Heeler Weather Network is independently built and hosted on self-owned FOSS AI hardware with no invasive
             ad trackers. Contributions help cover electricity, server infrastructure, and Cloudflare hosting.
@@ -246,9 +260,9 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
             <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
               <Trophy className="w-4 h-4" /> Head-to-Head Verification
             </div>
-            <h3 className="font-bold text-lg text-slate-900 dark:text-white mt-0.5">
+            <h2 className="font-bold text-lg text-slate-900 dark:text-white mt-0.5">
               Arkansas Forecast Accuracy Scorecard (Rolling {ver?.window_days ?? 30}-Day)
-            </h3>
+            </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               Automated Day 1–3 grading against official Arkansas ASOS daily observations (IEM AR_ASOS) — Heeler
               Weather Network vs. National Weather Service &amp; each individual model.
@@ -437,6 +451,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
       <div id="severe-alerts-signup" className="scroll-mt-28">
         <MobileInstallAndPushCard
           activeCounty={activeCounty}
+          activeState={activeState}
           locationLabel={locationLabel}
           viewMode={viewMode}
         />

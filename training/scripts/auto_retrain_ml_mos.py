@@ -161,7 +161,7 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
             hi_den += w
             lo_num += lf * w_lo
             lo_den += w_lo
-            if pop >= 0.0 and (pop > 0.0 or prov in ("ncep_nbm_conus", "gfs_seamless", "ecmwf_ifs025")):
+            if pop >= 0.0:
                 pop_num += pop * w
                 pop_den += w
             pcp_num += pcp * w
@@ -237,14 +237,16 @@ def load_baseline_4yr_df(csv_path: Path, dem: OfflineDem) -> pd.DataFrame:
     gfs_lo = raw["gfs_lo"].fillna(raw["nbs_lo"]).to_numpy(dtype=np.float64)
     nbm_hi = raw["nbs_hi"].to_numpy(dtype=np.float64)
     nbm_lo = raw["nbs_lo"].to_numpy(dtype=np.float64)
-    ens_hi = 0.65 * nbm_hi + 0.35 * gfs_hi
-    ens_lo = 0.65 * nbm_lo + 0.35 * gfs_lo
+    ens_hi = 0.55 * nbm_hi + 0.45 * gfs_hi
+    ens_lo = 0.55 * nbm_lo + 0.45 * gfs_lo
 
     dew = raw["nbs_dpt"].fillna(raw["gfs_dpt"]).fillna(0.5 * (ens_hi + ens_lo) - 10.0).to_numpy(dtype=np.float64)
     wind = raw["nbs_wind"].fillna(raw["gfs_wind"]).fillna(7.0).clip(0.0, 50.0).to_numpy(dtype=np.float64)
     cloud = raw["nbs_sky"].fillna(raw["gfs_sky"]).fillna(45.0).clip(0.0, 100.0).to_numpy(dtype=np.float64)
     pop = raw["nbs_pop"].fillna(raw["gfs_pop"]).fillna(15.0).clip(0.0, 100.0).to_numpy(dtype=np.float64)
-    qpf = raw["nbs_qpf"].fillna(raw["gfs_qpf"]).fillna(0.0).clip(0.0, 10.0).to_numpy(dtype=np.float64)
+    qpf = raw["nbs_qpf"].fillna(raw["gfs_qpf"]).fillna(0.0).to_numpy(dtype=np.float64)
+    legacy_hundredths = (qpf >= 1.0) & (qpf <= 15.0) & (np.abs(qpf - np.round(qpf)) < 1e-6)
+    qpf = np.clip(np.where(legacy_hundredths, qpf / 100.0, qpf), 0.0, 10.0)
 
     tc = (0.5 * (ens_hi + ens_lo) - 32.0) * (5.0 / 9.0)
     dc = (np.minimum(dew, 0.5 * (ens_hi + ens_lo)) - 32.0) * (5.0 / 9.0)
@@ -326,9 +328,9 @@ def main() -> int:
     live_n = len(live_df)
     live_days = int(live_df["day"].nunique()) if live_n > 0 else 0
 
-    if live_n < args.min_samples or live_days < 14:
+    if live_n < args.min_samples or live_days < 60:
         msg = (
-            f"Waiting for {args.min_samples}+ matched live 8-model station-days across 14+ days "
+            f"Waiting for {args.min_samples}+ matched live 8-model station-days across 60+ unique calendar days "
             f"(currently {live_n} station-days across {live_days} days); keeping verified ML-MOS v{current_art.get('version', 3)}."
         )
         print(msg, flush=True)
@@ -362,9 +364,12 @@ def main() -> int:
         live_es = live_tr.tail(max(10, len(live_tr) // 5)).copy()
 
     base_df = load_baseline_4yr_df(BASELINE_CSV, dem)
-    tr_all = pd.concat([base_df, live_tr], ignore_index=True) if not base_df.empty else live_tr
+    base_tr = base_df[base_df["day"] <= "2026-01-31"].copy() if not base_df.empty else pd.DataFrame()
+    base_va = base_df[base_df["day"] > "2026-01-31"].copy() if not base_df.empty else pd.DataFrame()
+    tr_all = pd.concat([base_tr, live_tr], ignore_index=True) if not base_tr.empty else live_tr
 
     X_va = live_va[DAILY_TEMP_FEATURES].to_numpy(dtype=np.float64)
+    X_base_va = base_va[DAILY_TEMP_FEATURES].to_numpy(dtype=np.float64) if not base_va.empty else None
     promoted_heads = []
     report: dict[str, dict] = {}
     new_art = json.loads(json.dumps(current_art))
@@ -408,13 +413,24 @@ def main() -> int:
         obs = live_va[obs_col].to_numpy(dtype=np.float64)
         raw_mae = float(np.mean(np.abs(obs - raw_base)))
 
-        cur_pred = eval_json_model(current_art.get(head_key, {}), X_va)
+        # Match Rust ml_mos.rs lead_scale (Day 1 = 1.0, Day 2 = 0.80, Day 3+ = 0.60)
+        lead_scales = np.where(live_va.get("lead", 1) <= 1, 1.0, np.where(live_va.get("lead", 1) == 2, 0.80, 0.60))
+        cur_pred = eval_json_model(current_art.get(head_key, {}), X_va) * lead_scales
         cur_mae = float(np.mean(np.abs(obs - (raw_base + cur_pred))))
 
-        cand_pred = np.clip(booster.predict(live_va[DAILY_TEMP_FEATURES]), -6.0, 6.0)
+        cand_pred = np.clip(booster.predict(live_va[DAILY_TEMP_FEATURES]), -6.0, 6.0) * lead_scales
         cand_mae = float(np.mean(np.abs(obs - (raw_base + cand_pred))))
 
-        wins = (cand_mae <= cur_mae - 0.05) and (cand_mae < raw_mae)
+        # Multi-season safety gate: candidate must NOT regress on the 4-year multi-season holdout!
+        multi_season_ok = True
+        if X_base_va is not None and len(base_va) >= 100:
+            b_raw = base_va[base_col].to_numpy(dtype=np.float64)
+            b_obs = base_va[obs_col].to_numpy(dtype=np.float64)
+            b_cur_mae = float(np.mean(np.abs(b_obs - (b_raw + eval_json_model(current_art.get(head_key, {}), X_base_va)))))
+            b_cand_mae = float(np.mean(np.abs(b_obs - (b_raw + np.clip(booster.predict(base_va[DAILY_TEMP_FEATURES]), -6.0, 6.0)))))
+            multi_season_ok = b_cand_mae <= b_cur_mae + 0.05
+
+        wins = (cand_mae <= cur_mae - 0.05) and (cand_mae < raw_mae) and multi_season_ok
         report[head_key] = {
             "raw_holdout_mae_f": round(raw_mae, 3),
             "current_holdout_mae_f": round(cur_mae, 3),

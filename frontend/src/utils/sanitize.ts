@@ -80,9 +80,25 @@ export function alertMatchesLocation(
   areaDesc: string | undefined | null,
   county: string | undefined | null,
   townName: string | undefined | null,
-  stateCode: string | undefined | null = 'AR'
+  stateCode: string | undefined | null = 'AR',
+  senderName?: string | null,
+  ugcCodes?: string[] | null,
+  wfo?: string | null,
+  backendLocalMatch?: boolean
 ): boolean {
   if (!areaDesc) return false;
+  const areaLc = areaDesc.toLowerCase();
+  const senderLc = (senderName || '').toLowerCase();
+
+  // Preserve IEM Backup Mirror WFO-level Tornado/Severe/Flash Flood warnings during api.weather.gov outages
+  if (areaLc.includes('iem backup') || senderLc.includes('iem backup')) {
+    const wfoUp = (wfo || '').trim().toUpperCase();
+    if (wfoUp && (areaDesc.toUpperCase().includes(`NWS ${wfoUp}`) || (senderName || '').toUpperCase().includes(`NWS ${wfoUp}`))) {
+      return true;
+    }
+    return Boolean(backendLocalMatch);
+  }
+
   const c = normalizeCountyToken(county || '');
   const fallbackTown = !c ? normalizeCountyToken(townName || '') : '';
   const target = c || fallbackTown;
@@ -90,7 +106,22 @@ export function alertMatchesLocation(
 
   const stTarget = (stateCode || 'AR').trim().toUpperCase();
   const stFull = STATE_FULL_NAMES[stTarget] || stTarget;
-  const targetPattern = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(target)}(?:[^a-z0-9]|$)`);
+
+  // Validate authoritative NWS geocode.UGC state prefixes when present
+  if (Array.isArray(ugcCodes) && ugcCodes.length > 0) {
+    const ugcStates = ugcCodes
+      .map((code) => (typeof code === 'string' && code.length >= 2 ? code.slice(0, 2).toUpperCase() : ''))
+      .filter((s) => /^[A-Z]{2}$/.test(s));
+    if (ugcStates.length > 0 && !ugcStates.includes(stTarget)) {
+      return false;
+    }
+  }
+
+  // Word-boundary county match excluding river/mountain/creek/lake/bayou geographic false positives
+  // (e.g. "White River at Newport" must NOT match White County; "Ouachita Mountains" != Ouachita County)
+  const targetPattern = new RegExp(
+    `(?:^|[^a-z0-9])${escapeRegExp(target)}(?!\\s+(?:river|mountains?|creek|lake|bayou|basin|valley|national\\s+forest|dam)\\b)(?:[^a-z0-9]|$)`
+  );
 
   for (const rawPart of areaDesc.split(';')) {
     const part = rawPart.trim();
@@ -107,10 +138,12 @@ export function alertMatchesLocation(
         continue;
       }
       areaToken = part.slice(0, trailingState.index).trim();
+    } else if (senderLc.includes('little rock') && stTarget !== 'AR') {
+      continue;
     }
 
     const norm = normalizeCountyToken(areaToken);
-    if (norm && targetPattern.test(norm)) {
+    if (norm && (norm === target || targetPattern.test(norm))) {
       return true;
     }
   }

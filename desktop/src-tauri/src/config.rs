@@ -31,16 +31,24 @@ impl Default for AlertScope {
     }
 }
 
+fn default_monitored_state() -> String {
+    "AR".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopConfig {
     pub server_url: String,
     pub monitored_name: String,
     pub monitored_county: String,
+    #[serde(default = "default_monitored_state")]
+    pub monitored_state: String,
     pub monitored_lat: f64,
     pub monitored_lon: f64,
     pub alert_scope: AlertScope,
     #[serde(default)]
     pub tray_notice_shown: bool,
+    #[serde(default)]
+    pub seen_alert_ids: Vec<String>,
 }
 
 impl Default for DesktopConfig {
@@ -49,10 +57,12 @@ impl Default for DesktopConfig {
             server_url: DEFAULT_SERVER_URL.to_string(),
             monitored_name: "Beebe".to_string(),
             monitored_county: "White".to_string(),
+            monitored_state: "AR".to_string(),
             monitored_lat: 35.0726,
             monitored_lon: -91.8915,
             alert_scope: AlertScope::StatewideSevere,
             tray_notice_shown: false,
+            seen_alert_ids: Vec::new(),
         }
     }
 }

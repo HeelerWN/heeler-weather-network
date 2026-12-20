@@ -42,19 +42,21 @@ export const DesktopUpdateBanner: React.FC<DesktopUpdateBannerProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setExpanded((v) => !v)}
-              aria-expanded={expanded}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border border-[#c3d5e2] dark:border-[#344957] bg-white/80 dark:bg-[#1d2b35] text-[#245773] dark:text-[#a6d1ea] hover:bg-white dark:hover:bg-[#233542] transition cursor-pointer"
-            >
-              <span>{expanded ? 'Hide changes' : 'See changes'}</span>
-              {expanded ? (
-                <ChevronUp className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5" />
-              )}
-            </button>
+            {update.summary_bullets.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setExpanded((v) => !v)}
+                aria-expanded={expanded}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border border-[#c3d5e2] dark:border-[#344957] bg-white/80 dark:bg-[#1d2b35] text-[#245773] dark:text-[#a6d1ea] hover:bg-white dark:hover:bg-[#233542] transition cursor-pointer"
+              >
+                <span>{expanded ? 'Hide changes' : 'See changes'}</span>
+                {expanded ? (
+                  <ChevronUp className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                )}
+              </button>
+            )}
 
             <button
               type="button"
@@ -77,7 +79,7 @@ export const DesktopUpdateBanner: React.FC<DesktopUpdateBannerProps> = ({
           </div>
         </div>
 
-        {expanded && (
+        {expanded && update.summary_bullets.length > 0 && (
           <div className="mt-2 pt-2 border-t border-[#d4e1ea] dark:border-[#2a3b47] text-xs text-[#3b4750] dark:text-[#c7d4de]">
             <p className="font-semibold text-[#1f1d1a] dark:text-[#eef3f7] mb-1">
               What&apos;s in v{update.latest_version}:

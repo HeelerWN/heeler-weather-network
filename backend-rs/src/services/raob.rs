@@ -126,15 +126,40 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
         _ => None,
     };
 
-    // Warm nose detection between 925mb and 700mb (critical for Arkansas freezing rain vs sleet/snow)
+    // Wet-bulb approximation (°C) from T (°C) and Td (°C) so dry warm layers above a cold surface
+    // do NOT trigger false freezing-rain/sleet warnings when wet-bulb Tw <= 0°C!
+    let approx_tw_c = |t_c: f64, td_opt: Option<f64>| -> f64 {
+        let Some(td_c) = td_opt else {
+            return t_c;
+        };
+        let rh = (100.0
+            * ((17.625 * td_c) / (243.04 + td_c) - (17.625 * t_c) / (243.04 + t_c)).exp())
+        .clamp(5.0, 100.0);
+        // Stull (2011) empirical wet-bulb formula (accurate within ±0.3°C across Arkansas winter range)
+        let tw = t_c * (0.151977 * (rh + 8.313659).sqrt()).atan()
+            + (t_c + rh).atan()
+            - (rh - 1.676331).atan()
+            + 0.00391838 * rh.powf(1.5) * (0.023101 * rh).atan()
+            - 4.686035;
+        tw.min(t_c)
+    };
+
+    // Warm nose detection between 960mb and 680mb (captures shallow Arkansas Fall-Line warm noses!)
     let warm_nose_max_c = levels
         .iter()
-        .filter(|l| l.pres <= 940.0 && l.pres >= 680.0)
+        .filter(|l| l.pres <= 960.0 && l.pres >= 680.0)
         .filter_map(|l| l.tmpc)
         .fold(None::<f64>, |acc, t| {
             Some(acc.map(|p| p.max(t)).unwrap_or(t))
         })
         .map(|v| (v * 10.0).round() / 10.0);
+    let warm_nose_max_tw_c = levels
+        .iter()
+        .filter(|l| l.pres <= 960.0 && l.pres >= 680.0)
+        .filter_map(|l| l.tmpc.map(|t| approx_tw_c(t, l.dwpc)))
+        .fold(None::<f64>, |acc, tw| {
+            Some(acc.map(|p| p.max(tw)).unwrap_or(tw))
+        });
 
     // Lowest 1000m AGL inversion / cap strength
     let max_low_t = levels
@@ -148,16 +173,31 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
         Some(0.0)
     };
 
-    // 0°C Freezing level AGL (ft)
-    let freezing_level_agl_ft = if sfc_tmpc <= 0.0 {
-        // Check if there is an elevated warm nose above freezing; if not, freezing level is at surface (0 ft)
-        Some(0)
-    } else {
-        levels
+    // Linearly interpolated 0°C Freezing level AGL (ft) — handles elevated warm noses & avoids 5,000-ft snapping!
+    let freezing_level_agl_ft = {
+        let valid_t: Vec<(f64, f64)> = levels
             .iter()
             .filter(|l| l.hght >= sfc_hght)
-            .find(|l| l.tmpc.map(|t| t <= 0.0).unwrap_or(false))
-            .map(|l| ((l.hght - sfc_hght) * 3.28084).round().max(0.0) as i32)
+            .filter_map(|l| l.tmpc.map(|t| (l.hght - sfc_hght, t)))
+            .collect();
+        let mut crossed_ft: Option<i32> = None;
+        // Find highest downward 0°C crossing (correctly locates top of elevated warm nose when surface <= 0°C)
+        for pair in valid_t.windows(2) {
+            let (h0, t0) = pair[0];
+            let (h1, t1) = pair[1];
+            if t0 > 0.0 && t1 <= 0.0 && h1 > h0 {
+                let frac = t0 / (t0 - t1);
+                let h_zero = h0 + frac * (h1 - h0);
+                crossed_ft = Some((h_zero * 3.28084).round().max(0.0) as i32);
+            }
+        }
+        if crossed_ft.is_some() {
+            crossed_ft
+        } else if sfc_tmpc <= 0.0 {
+            Some(0)
+        } else {
+            None
+        }
     };
 
     // Observed vector wind shear: 0-1 km and 0-6 km AGL (kt)
@@ -238,10 +278,12 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
             summary_parts.push(format!("low-level inversion/cap +{:.1}°C", inv));
         }
     }
-    if let (Some(sf), Some(wn)) = (surface_temp_f, warm_nose_max_c) {
-        // Require a true elevated warm-nose inversion above a near/sub-freezing surface (not normal lapse cooling!)
-        if sf <= 35.0 && wn >= 0.5 && wn > sfc_tmpc + 0.5 {
-            summary_parts.push(format!("WARM NOSE +{:.1}°C (freezing rain/sleet risk)", wn));
+    if let (Some(sf), Some(wn), Some(wn_tw)) = (surface_temp_f, warm_nose_max_c, warm_nose_max_tw_c) {
+        // Require BOTH a true elevated warm-nose inversion AND wet-bulb Tw > 0°C (plus moisture PWAT >= 0.35")
+        // so dry clear-sky radiational inversions never trigger false freezing-rain/sleet alarms!
+        let has_moisture = pwat_in.unwrap_or(0.5) >= 0.35;
+        if sf <= 35.0 && wn >= 0.5 && wn_tw >= 0.1 && wn > sfc_tmpc + 0.5 && has_moisture {
+            summary_parts.push(format!("WARM NOSE +{:.1}°C (Tw +{:.1}°C — freezing rain/sleet risk)", wn, wn_tw));
         }
     }
 
@@ -267,9 +309,10 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
 }
 
 /// Picks the closest Arkansas-domain NOAA radiosonde site for a given WFO/region.
+/// Fort Smith (TSA) sits in the Arkansas River Valley closer to KLZK than across the Ozarks at KSGF.
 pub fn sounding_site_for_wfo(wfo: &str) -> &'static str {
     match wfo {
-        "SGF" | "TSA" => "KSGF",
+        "SGF" => "KSGF",
         "SHV" => "KSHV",
         _ => "KLZK",
     }
@@ -300,7 +343,8 @@ pub async fn fetch_latest_raob(
         .map(|n| n.and_utc())
         .unwrap_or(now);
 
-    for offset_h in [0_i64, -12, -24] {
+    // Only fetch current or -12h synoptic balloon (never label a 24h-old sounding as "LIVE")
+    for offset_h in [0_i64, -12] {
         let dt = base_dt + ChronoDuration::hours(offset_h);
         let ts = dt.format("%Y%m%d%H00").to_string();
         let url = format!(

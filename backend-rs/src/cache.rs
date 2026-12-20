@@ -34,6 +34,10 @@ pub struct AdaptiveCalibration {
     pub low_model_multipliers: HashMap<String, f64>,
     /// Separate Precipitation Brier-skill weight multiplier (clamped 0.55..=1.55)
     pub precip_model_multipliers: HashMap<String, f64>,
+    /// Per-model rolling 14-day High & Low online bias (`forecast - actual`, °F to subtract BEFORE blending)
+    /// across ALL 8 models so biased global models (GFS/AI-GFS/UKMO/GEM) stop compressing diurnal range!
+    pub model_high_bias_f: HashMap<String, f64>,
+    pub model_low_bias_f: HashMap<String, f64>,
     /// Overall exogenous diurnal high-temperature bias correction (°F to subtract)
     pub high_bias_corr_f: f64,
     /// Overall exogenous diurnal low-temperature bias correction (°F to subtract)
@@ -630,10 +634,13 @@ impl CacheStore {
                         }
                     }
                     if let Some(op) = a_pcp {
-                        let p = (f_pop / 100.0).clamp(0.0, 1.0);
-                        let y = if op >= 0.01 { 1.0 } else { 0.0 };
-                        entry.n_pcp += 1;
-                        entry.brier_sum += (p - y).powi(2);
+                        // Skip `-1.0` missing-PoP sentinel (verification.rs writes -1.0 when PoP is unavailable)
+                        if (0.0..=100.0).contains(&f_pop) {
+                            let p = (f_pop / 100.0).clamp(0.0, 1.0);
+                            let y = if op >= 0.01 { 1.0 } else { 0.0 };
+                            entry.n_pcp += 1;
+                            entry.brier_sum += (p - y).powi(2);
+                        }
                     }
                 }
             }
@@ -796,48 +803,105 @@ impl CacheStore {
         let (precip_multipliers, _) = build_mults(&model_brier, 1.0, 0.55, 1.55);
         let mut total_samples = n_comb;
 
-        // 2. Exogenous (feedback-loop-free) diurnal High & Low bias measured against the raw core
-        // Arkansas NWP/AI models, split by Clear/Dry vs Cloudy/Wet sky regime via Empirical Bayes pooling.
+        // 1b. Per-model rolling 14-day online High & Low bias (`forecast - actual`) across ALL 8 models
+        // so subtracting each model's own bias BEFORE weighted blending eliminates the +5-7°F GFS/AI-GFS/UKMO
+        // warm-low drag and -4°F UKMO/GEM cold-high drag while preserving synoptic diversity!
         let regime_cutoff = (Utc::now() - ChronoDuration::days(window_days.min(14)))
             .format("%Y-%m-%d")
             .to_string();
+        let mut model_high_bias_f: HashMap<String, f64> = HashMap::new();
+        let mut model_low_bias_f: HashMap<String, f64> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT vf.provider,
+                    AVG(vf.high_f - vo.actual_high_f) AS hi_bias,
+                    AVG(vf.low_f - vo.actual_low_f) AS lo_bias,
+                    COUNT(*) AS n
+             FROM verification_forecasts vf
+             INNER JOIN verification_observations vo
+               ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
+             WHERE vf.target_date >= ?1
+               AND vf.lead_days <= 3
+               AND vf.provider IN (
+                   'ncep_nbm_conus', 'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless',
+                   'gfs_seamless', 'ncep_aigfs025', 'ukmo_seamless', 'gem_seamless'
+               )
+               AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
+             GROUP BY vf.provider",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![regime_cutoff], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<f64>>(1)?,
+                    r.get::<_, Option<f64>>(2)?,
+                    r.get::<_, usize>(3)?,
+                ))
+            }) {
+                for (prov, hb_opt, lb_opt, n) in rows.flatten() {
+                    if n >= 5 {
+                        let shrink = (n as f64) / (n as f64 + 8.0);
+                        if let Some(hb) = hb_opt.filter(|v| v.is_finite()) {
+                            model_high_bias_f.insert(prov.clone(), (hb * shrink * 0.85).clamp(-6.0, 6.0));
+                        }
+                        if let Some(lb) = lb_opt.filter(|v| v.is_finite()) {
+                            model_low_bias_f.insert(prov, (lb * shrink * 0.85).clamp(-6.0, 6.0));
+                        }
+                    }
+                }
+            }
+        }
 
-        // regime_filter: 0 = all days, 1 = clear/dry radiative days, 2 = cloudy/wet damped days
+        // 2. Exogenous (feedback-loop-free) diurnal High & Low bias measured across ALL 8 core
+        // Arkansas NWP/AI models matching ensemble.rs prior weights, split by Clear/Dry vs Cloudy/Wet sky regime.
         // IMPORTANT: Condition strictly on FORECASTED diurnal range & precip (known pre-event),
         // NEVER on observed actual_high - actual_low (which causes target-conditioned selection bias!).
         let query_raw_bias = |since: &str, stn: Option<&str>, regime: u8| -> Option<(f64, f64, usize)> {
             let regime_clause = match regime {
-                1 => " AND vf.precip_in < 0.05 AND (vf.precip_prob_pct < 0.0 OR vf.precip_prob_pct < 35.0) AND (vf.high_f - vf.low_f) >= 18.0",
-                2 => " AND (vf.precip_in >= 0.05 OR vf.precip_prob_pct >= 35.0 OR (vf.high_f - vf.low_f) < 18.0)",
+                1 => " AND vf.precip_in < 0.05 AND (vf.precip_prob_pct < 0.0 OR vf.precip_prob_pct < 35.0)",
+                2 => " AND (vf.precip_in >= 0.05 OR vf.precip_prob_pct >= 35.0)",
                 _ => "",
             };
             let stn_clause = if stn.is_some() { " AND vf.station_id = ?2" } else { "" };
-            // Weight exogenous raw bias to mirror our core High/Low prior weights (2.5km NBM leads, especially on lows)
             let sql = format!(
                 "SELECT
                     SUM((vf.high_f - vo.actual_high_f) * CASE vf.provider
                         WHEN 'ncep_nbm_conus' THEN 2.20
-                        WHEN 'ecmwf_ifs025' THEN 1.20
-                        WHEN 'ecmwf_aifs025_single' THEN 1.20
+                        WHEN 'ecmwf_ifs025' THEN 1.25
+                        WHEN 'ecmwf_aifs025_single' THEN 1.25
                         WHEN 'icon_seamless' THEN 0.90
+                        WHEN 'gem_seamless' THEN 0.85
+                        WHEN 'gfs_seamless' THEN 0.70
+                        WHEN 'ncep_aigfs025' THEN 0.55
+                        WHEN 'ukmo_seamless' THEN 0.55
                         ELSE 0.0 END) /
                     NULLIF(SUM(CASE vf.provider
                         WHEN 'ncep_nbm_conus' THEN 2.20
-                        WHEN 'ecmwf_ifs025' THEN 1.20
-                        WHEN 'ecmwf_aifs025_single' THEN 1.20
+                        WHEN 'ecmwf_ifs025' THEN 1.25
+                        WHEN 'ecmwf_aifs025_single' THEN 1.25
                         WHEN 'icon_seamless' THEN 0.90
+                        WHEN 'gem_seamless' THEN 0.85
+                        WHEN 'gfs_seamless' THEN 0.70
+                        WHEN 'ncep_aigfs025' THEN 0.55
+                        WHEN 'ukmo_seamless' THEN 0.55
                         ELSE 0.0 END), 0.0),
                     SUM((vf.low_f - vo.actual_low_f) * CASE vf.provider
                         WHEN 'ncep_nbm_conus' THEN 3.20
-                        WHEN 'ecmwf_aifs025_single' THEN 1.15
-                        WHEN 'ecmwf_ifs025' THEN 1.10
-                        WHEN 'icon_seamless' THEN 0.75
+                        WHEN 'ecmwf_aifs025_single' THEN 1.35
+                        WHEN 'ecmwf_ifs025' THEN 1.30
+                        WHEN 'icon_seamless' THEN 0.90
+                        WHEN 'gem_seamless' THEN 0.85
+                        WHEN 'gfs_seamless' THEN 0.60
+                        WHEN 'ncep_aigfs025' THEN 0.45
+                        WHEN 'ukmo_seamless' THEN 0.45
                         ELSE 0.0 END) /
                     NULLIF(SUM(CASE vf.provider
                         WHEN 'ncep_nbm_conus' THEN 3.20
-                        WHEN 'ecmwf_aifs025_single' THEN 1.15
-                        WHEN 'ecmwf_ifs025' THEN 1.10
-                        WHEN 'icon_seamless' THEN 0.75
+                        WHEN 'ecmwf_aifs025_single' THEN 1.35
+                        WHEN 'ecmwf_ifs025' THEN 1.30
+                        WHEN 'icon_seamless' THEN 0.90
+                        WHEN 'gem_seamless' THEN 0.85
+                        WHEN 'gfs_seamless' THEN 0.60
+                        WHEN 'ncep_aigfs025' THEN 0.45
+                        WHEN 'ukmo_seamless' THEN 0.45
                         ELSE 0.0 END), 0.0),
                     COUNT(DISTINCT vf.station_id || '|' || vf.target_date || '|' || vf.lead_days)
                  FROM verification_forecasts vf
@@ -845,7 +909,10 @@ impl CacheStore {
                    ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
                  WHERE vf.target_date >= ?1
                    {stn_clause}
-                   AND vf.provider IN ('ncep_nbm_conus', 'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless')
+                   AND vf.provider IN (
+                       'ncep_nbm_conus', 'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless',
+                       'gfs_seamless', 'ncep_aigfs025', 'ukmo_seamless', 'gem_seamless'
+                   )
                    AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
                    {regime_clause}"
             );
@@ -924,6 +991,7 @@ impl CacheStore {
         let mut hourly_temp_bias_by_block = [0.0_f64; 4];
         let mut hourly_wind_bias_mph = 0.0_f64;
         let hr_cutoff = format!("{}T00:00", regime_cutoff);
+        // Heavily damp hourly self-calibration (`0.30` max ±1.5°F) so post-calibrated logs never oscillate!
         if let Ok(mut stmt) = conn.prepare(
             "SELECT CAST(local_hour_ct / 6 AS INTEGER) AS blk,
                     AVG(pred_temp_f - actual_temp_f),
@@ -944,7 +1012,7 @@ impl CacheStore {
                     if (0..4).contains(&blk) && n >= 8 {
                         if let Some(b) = bias_opt {
                             let shrink = (n as f64) / (n as f64 + 16.0);
-                            hourly_temp_bias_by_block[blk as usize] = (b * shrink * 0.65).clamp(-2.5, 2.5);
+                            hourly_temp_bias_by_block[blk as usize] = (b * shrink * 0.42).clamp(-1.8, 1.8);
                         }
                     }
                 }
@@ -971,6 +1039,8 @@ impl CacheStore {
             high_model_multipliers: high_multipliers,
             low_model_multipliers: low_multipliers,
             precip_model_multipliers: precip_multipliers,
+            model_high_bias_f,
+            model_low_bias_f,
             high_bias_corr_f: high_bias_corr,
             low_bias_corr_f: low_bias_corr,
             clear_high_bias_corr_f,
@@ -1302,7 +1372,7 @@ impl CacheStore {
                     MAX(pred_severe_prob_pct),
                     SUM(COALESCE(actual_spc_reports, 0)),
                     AVG(pred_qpf_in),
-                    AVG(COALESCE(actual_qpe_in, 0.0)),
+                    COALESCE(AVG(actual_qpe_in), 0.0),
                     MAX(COALESCE(qpe_source, 'ASOS'))
              FROM verification_storm_events
              WHERE target_date >= ?1 AND verified_at IS NOT NULL

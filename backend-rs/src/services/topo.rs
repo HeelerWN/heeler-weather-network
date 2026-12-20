@@ -243,16 +243,52 @@ pub fn lookup_station_topo_map(
     out
 }
 
+/// Solves a small 4×4 linear system `A x = b` via Gauss-Jordan partial pivoting.
+fn solve_4x4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
+    for col in 0..4 {
+        let mut piv = col;
+        for row in (col + 1)..4 {
+            if a[row][col].abs() > a[piv][col].abs() {
+                piv = row;
+            }
+        }
+        if a[piv][col].abs() < 1e-9 {
+            return None;
+        }
+        a.swap(col, piv);
+        b.swap(col, piv);
+        let diag = a[col][col];
+        for j in col..4 {
+            a[col][j] /= diag;
+        }
+        b[col] /= diag;
+        for row in 0..4 {
+            if row == col {
+                continue;
+            }
+            let f = a[row][col];
+            for j in col..4 {
+                a[row][j] -= f * a[col][j];
+            }
+            b[row] -= f * b[col];
+        }
+    }
+    if b.iter().all(|v| v.is_finite()) {
+        Some(b)
+    } else {
+        None
+    }
+}
+
 /// Empirically measures the live Arkansas vertical temperature lapse rate (`°F / 1,000 ft`) and
-/// calm-hollow vs. exposed-ridge inversion contrast directly from the live FAA station mesh.
+/// calm-hollow vs. exposed-ridge inversion contrast via 3-variable detrended OLS
+/// (`T ~ β0 + β_lat·lat + β_lon·lon + γ·elev_kft`) so Arkansas's strong N-S latitude-elevation
+/// correlation (`r ≈ +0.70`) NEVER confounds frontal gradients with elevation lapse!
 pub fn compute_live_topo_regime(
     stations: &[DomainStationObs],
     station_topos: &HashMap<String, TopoProfile>,
 ) -> Option<LiveTopoRegime> {
-    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(stations.len());
-    let mut calm_low_temps: Vec<f64> = Vec::new();
-    let mut exposed_temps: Vec<f64> = Vec::new();
-
+    let mut rows: Vec<(f64, f64, f64, f64, Option<f64>, f64)> = Vec::with_capacity(stations.len());
     for st in stations {
         if st.kind != crate::services::nws::StationKind::FaaAsos {
             continue;
@@ -261,30 +297,54 @@ pub fn compute_live_topo_regime(
         let Some(topo) = station_topos.get(&st.station_id) else {
             continue;
         };
-        pts.push((topo.elev_ft / 1000.0, t));
-
-        let w = st.obs.wind_mph.unwrap_or(0.0);
-        if w <= 2.0 && topo.cold_drainage_index <= 0.05 {
-            calm_low_temps.push(t);
-        } else if w >= 4.5 || topo.cold_drainage_index >= 0.35 {
-            exposed_temps.push(t);
-        }
+        rows.push((
+            st.lat - 34.8,
+            st.lon + 92.2,
+            topo.elev_ft / 1000.0,
+            t,
+            st.obs.wind_mph,
+            topo.cold_drainage_index,
+        ));
     }
 
-    if pts.len() < 8 {
+    if rows.len() < 8 {
         return None;
     }
 
-    let n = pts.len() as f64;
-    let mx = pts.iter().map(|(x, _)| *x).sum::<f64>() / n;
-    let my = pts.iter().map(|(_, y)| *y).sum::<f64>() / n;
-    let var_x: f64 = pts.iter().map(|(x, _)| (x - mx).powi(2)).sum();
-    let lapse = if var_x > 0.15 {
-        let cov: f64 = pts.iter().map(|(x, y)| (x - mx) * (y - my)).sum();
-        (cov / var_x).clamp(-5.5, 12.0)
-    } else {
-        -3.5
-    };
+    // Build normal equations X^T X β = X^T y for [1, dlat, dlon, elev_kft] with light ridge on slopes
+    let mut xtx = [[0.0_f64; 4]; 4];
+    let mut xty = [0.0_f64; 4];
+    for &(dlat, dlon, elev, t, _, _) in &rows {
+        let x = [1.0, dlat, dlon, elev];
+        for i in 0..4 {
+            xty[i] += x[i] * t;
+            for j in 0..4 {
+                xtx[i][j] += x[i] * x[j];
+            }
+        }
+    }
+    // Gentle Tikhonov regularization on spatial/elevation slopes for numerical stability
+    xtx[1][1] += 0.05;
+    xtx[2][2] += 0.05;
+    xtx[3][3] += 0.10;
+
+    let beta = solve_4x4(xtx, xty).unwrap_or([rows[0].3, 0.0, 0.0, -3.5]);
+    let lapse = beta[3].clamp(-5.5, 8.0);
+
+    // Compute elevation- and latitude-detrended residuals for calm-hollow vs exposed-ridge inversion contrast
+    // (skips stations with missing wind_mph so broken anemometers never pollute calm_low_temps!)
+    let mut calm_res: Vec<f64> = Vec::new();
+    let mut exposed_res: Vec<f64> = Vec::new();
+    for &(dlat, dlon, elev, t, wind_opt, cdi) in &rows {
+        let Some(w) = wind_opt else { continue };
+        let pred = beta[0] + beta[1] * dlat + beta[2] * dlon + lapse * elev;
+        let resid = t - pred;
+        if w <= 2.0 && cdi <= 0.05 {
+            calm_res.push(resid);
+        } else if w >= 4.5 || cdi >= 0.35 {
+            exposed_res.push(resid);
+        }
+    }
 
     let median = |v: &mut Vec<f64>| -> Option<f64> {
         if v.is_empty() {
@@ -293,16 +353,12 @@ pub fn compute_live_topo_regime(
         v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         Some(v[v.len() / 2])
     };
-    let inversion_contrast_f = if lapse >= 0.8 {
-        if let (Some(c_med), Some(e_med)) = (median(&mut calm_low_temps), median(&mut exposed_temps))
-        {
-            (e_med - c_med).clamp(0.0, 8.0)
+    let inversion_contrast_f =
+        if let (Some(c_med), Some(e_med)) = (median(&mut calm_res), median(&mut exposed_res)) {
+            (e_med - c_med).clamp(0.0, 6.5)
         } else {
             0.0
-        }
-    } else {
-        0.0
-    };
+        };
 
     Some(LiveTopoRegime {
         lapse_f_per_1000ft: (lapse * 100.0).round() / 100.0,

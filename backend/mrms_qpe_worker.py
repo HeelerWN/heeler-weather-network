@@ -47,6 +47,7 @@ def _safe_gunzip(gz_bytes: bytes) -> bytes:
 HUBS = {
     "KLIT": (34.727, -92.236),
     "KSRC": (35.211, -91.737),
+    "KFYV": (36.005, -94.170),
     "KXNA": (36.282, -94.307),
     "KFSM": (35.337, -94.367),
     "KJBR": (35.836, -90.644),
@@ -58,21 +59,28 @@ HUBS = {
 }
 
 S3_BASE = "https://noaa-mrms-pds.s3.amazonaws.com"
+MAX_GZ_BYTES = 25 * 1024 * 1024
 
 
 def find_mrms_24h_key(target_date_str: str) -> str | None:
     """
     For an Arkansas CST/CDT calendar date (YYYY-MM-DD), the 24-hour QPE ending at
-    06:00 UTC the next morning (midnight CST) matches the local calendar day best.
-    Falls back to the latest available Pass2 file on that next morning (05Z-12Z) or late target_date.
+    midnight Central Time (05:00 UTC during CDT Mar-Nov, 06:00 UTC during CST Nov-Mar)
+    matches the local calendar day exactly. Never falls back to late next-day hours!
     """
+    from zoneinfo import ZoneInfo
+
     dt = datetime.strptime(target_date_str, "%Y-%m-%d")
-    next_day = (dt + timedelta(days=1)).strftime("%Y%m%d")
+    ct_end = datetime(dt.year, dt.month, dt.day, 0, 0, tzinfo=ZoneInfo("America/Chicago")) + timedelta(days=1)
+    utc_end = ct_end.astimezone(ZoneInfo("UTC"))
+    exact_hh = f"{utc_end.hour:02d}0000"
+    next_day = utc_end.strftime("%Y%m%d")
     same_day = dt.strftime("%Y%m%d")
+    prefer_next = (exact_hh, "050000", "060000", "070000", "040000", "080000")
 
     for ymd, prefer_hours in [
-        (next_day, ("060000", "050000", "070000", "120000")),
-        (same_day, ("230000", "220000", "180000")),
+        (next_day, prefer_next),
+        (same_day, ("230000", "220000", "210000")),
     ]:
         prefix = f"CONUS/MultiSensor_QPE_24H_Pass2_00.00/{ymd}/"
         url = f"{S3_BASE}/?list-type=2&prefix={prefix}&max-keys=40"
@@ -80,9 +88,9 @@ def find_mrms_24h_key(target_date_str: str) -> str | None:
             req = urllib.request.Request(url, headers={"User-Agent": "HeelerWeatherNetwork/1.0"})
             with urllib.request.urlopen(req, timeout=12) as resp:
                 xml_bytes = resp.read(MAX_XML_BYTES + 1)
+            root = _safe_parse_xml(xml_bytes)
         except Exception:
             continue
-        root = _safe_parse_xml(xml_bytes)
         keys = []
         for elem in root.iter():
             if elem.tag.endswith("Key") and elem.text and elem.text.endswith(".grib2.gz"):
@@ -93,7 +101,6 @@ def find_mrms_24h_key(target_date_str: str) -> str | None:
             for k in keys:
                 if f"-{hh}." in k:
                     return k
-        return keys[-1]
     return None
 
 
@@ -101,58 +108,49 @@ def sample_mrms_grib2(key: str) -> dict[str, float]:
     url = f"{S3_BASE}/{key}"
     req = urllib.request.Request(url, headers={"User-Agent": "HeelerWeatherNetwork/1.0"})
     with urllib.request.urlopen(req, timeout=25) as resp:
-        gz_bytes = resp.read()
+        gz_bytes = resp.read(MAX_GZ_BYTES + 1)
+    if len(gz_bytes) > MAX_GZ_BYTES:
+        raise ValueError(f"MRMS gzip payload exceeded safety cap ({MAX_GZ_BYTES} bytes)")
 
     raw_grib = _safe_gunzip(gz_bytes)
-    with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
-        tf.write(raw_grib)
-        tmp_path = tf.name
-
+    gid = eccodes.codes_new_from_message(raw_grib)
+    if gid is None:
+        raise RuntimeError("Empty MRMS GRIB2 file")
     try:
-        with open(tmp_path, "rb") as f:
-            gid = eccodes.codes_grib_new_from_file(f)
-            if gid is None:
-                raise RuntimeError("Empty MRMS GRIB2 file")
-            try:
-                ni = int(eccodes.codes_get(gid, "Ni"))
-                nj = int(eccodes.codes_get(gid, "Nj"))
-                lat_first = float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees"))
-                lat_last = float(eccodes.codes_get(gid, "latitudeOfLastGridPointInDegrees"))
-                lon_first = float(eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees"))
-                lon_last = float(eccodes.codes_get(gid, "longitudeOfLastGridPointInDegrees"))
-                vals = eccodes.codes_get_values(gid).reshape((nj, ni))
-            finally:
-                eccodes.codes_release(gid)
-
-        # Normalize longitudes to [-180, 180]
-        if lon_first > 180.0:
-            lon_first -= 360.0
-        if lon_last > 180.0:
-            lon_last -= 360.0
-
-        dlat = (lat_last - lat_first) / max(1, nj - 1)
-        dlon = (lon_last - lon_first) / max(1, ni - 1)
-
-        out: dict[str, float] = {}
-        for stn, (lat, lon) in HUBS.items():
-            r = int(round((lat - lat_first) / dlat))
-            c = int(round((lon - lon_first) / dlon))
-            if 0 <= r < nj and 0 <= c < ni:
-                # Sample 3x3 (~3 km) neighborhood median to suppress single-pixel radar clutter
-                r0, r1 = max(0, r - 1), min(nj, r + 2)
-                c0, c1 = max(0, c - 1), min(ni, c + 2)
-                patch = vals[r0:r1, c0:c1]
-                valid = patch[(patch >= 0.0) & (patch < 1500.0)]
-                if valid.size == 0:
-                    continue
-                mm = float(np.median(valid))
-                out[stn] = round(mm / 25.4, 3)
-        return out
+        ni = int(eccodes.codes_get(gid, "Ni"))
+        nj = int(eccodes.codes_get(gid, "Nj"))
+        lat_first = float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees"))
+        lat_last = float(eccodes.codes_get(gid, "latitudeOfLastGridPointInDegrees"))
+        lon_first = float(eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees"))
+        lon_last = float(eccodes.codes_get(gid, "longitudeOfLastGridPointInDegrees"))
+        vals = eccodes.codes_get_values(gid).reshape((nj, ni))
     finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        eccodes.codes_release(gid)
+
+    # Normalize longitudes to [-180, 180]
+    if lon_first > 180.0:
+        lon_first -= 360.0
+    if lon_last > 180.0:
+        lon_last -= 360.0
+
+    dlat = (lat_last - lat_first) / max(1, nj - 1)
+    dlon = (lon_last - lon_first) / max(1, ni - 1)
+
+    out: dict[str, float] = {}
+    for stn, (lat, lon) in HUBS.items():
+        r = int(round((lat - lat_first) / dlat))
+        c = int(round((lon - lon_first) / dlon))
+        if 0 <= r < nj and 0 <= c < ni:
+            # Sample 3x3 (~3 km) neighborhood median to suppress single-pixel radar clutter
+            r0, r1 = max(0, r - 1), min(nj, r + 2)
+            c0, c1 = max(0, c - 1), min(ni, c + 2)
+            patch = vals[r0:r1, c0:c1]
+            valid = patch[(patch >= 0.0) & (patch < 1500.0)]
+            if valid.size == 0:
+                continue
+            mm = float(np.median(valid))
+            out[stn] = round(mm / 25.4, 3)
+    return out
 
 
 def main() -> int:

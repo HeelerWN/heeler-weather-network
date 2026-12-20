@@ -96,6 +96,7 @@ export async function desktopListen<T = unknown>(
 export function syncDesktopMonitorLocation(loc: {
   name: string;
   county?: string;
+  state?: string;
   lat: number;
   lon: number;
 }): void {
@@ -103,14 +104,23 @@ export function syncDesktopMonitorLocation(loc: {
   void desktopInvoke('sync_monitor_location', {
     name: loc.name,
     county: loc.county ?? '',
+    stateCode: loc.state ?? 'AR',
     lat: loc.lat,
     lon: loc.lon,
   });
 }
 
-export function buildPublicShareUrl(): string {
+export function buildPublicShareUrl(locSlug?: string | null): string {
   if (typeof window === 'undefined') return DEFAULT_DESKTOP_SERVER;
   if (!isTauriDesktop()) return window.location.href;
+  if (locSlug && /^[a-z0-9-]+$/i.test(locSlug)) {
+    return `${DEFAULT_DESKTOP_SERVER}/weather/${locSlug.toLowerCase()}`;
+  }
+  const sp = new URLSearchParams(window.location.search);
+  const loc = sp.get('loc');
+  if (loc && /^[a-z0-9-]+$/i.test(loc)) {
+    return `${DEFAULT_DESKTOP_SERVER}/weather/${loc.toLowerCase()}`;
+  }
   const qs = window.location.search || '';
   return `${DEFAULT_DESKTOP_SERVER}/${qs}`;
 }

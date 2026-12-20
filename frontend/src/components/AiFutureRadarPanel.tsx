@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
 import {
   CloudLightning,
   Compass,
@@ -51,6 +52,15 @@ export function AiFutureRadarPanel({
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [speedMs, setSpeedMs] = useState<number>(750);
   const [opacity, setOpacity] = useState<number>(0.82);
+  const [tabVisible, setTabVisible] = useState<boolean>(
+    typeof document !== 'undefined' ? !document.hidden : true
+  );
+
+  useEffect(() => {
+    const onVis = () => setTabVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
 
   const mapDivRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -80,22 +90,23 @@ export function AiFutureRadarPanel({
   };
 
   useEffect(() => {
+    if (!tabVisible) return;
     loadNowcast(false);
     const iv = window.setInterval(() => loadNowcast(false), 5 * 60 * 1000);
     return () => window.clearInterval(iv);
-  }, []);
+  }, [tabVisible]);
 
-  // Playback timer
+  // Playback timer (paused when tab is hidden)
   const totalFrames = data?.frames.length ?? 0;
   useEffect(() => {
-    if (!isPlaying || totalFrames <= 1) return;
+    if (!isPlaying || !tabVisible || totalFrames <= 1) return;
     const isLast = activeIdx === totalFrames - 1;
     const t = window.setTimeout(
       () => setActiveIdx((prev) => (prev + 1) % totalFrames),
       isLast ? speedMs * 2.1 : speedMs
     );
     return () => window.clearTimeout(t);
-  }, [isPlaying, totalFrames, activeIdx, speedMs]);
+  }, [isPlaying, tabVisible, totalFrames, activeIdx, speedMs]);
 
   // Initialize Leaflet map once
   useEffect(() => {
@@ -107,7 +118,11 @@ export function AiFutureRadarPanel({
       minZoom: 5,
       maxZoom: 12,
       zoomSnap: 0.25,
+      scrollWheelZoom: false,
     });
+    const surfacePane = map.createPane('surfacePane');
+    surfacePane.style.zIndex = '320';
+    surfacePane.style.pointerEvents = 'none';
     map.on('click', (e: L.LeafletMouseEvent) => {
       const cb = onSelectPointRef.current;
       if (!cb) return;
@@ -221,6 +236,7 @@ export function AiFutureRadarPanel({
     const url = resolveApiUrl(activeFrame.image_url);
     if (!overlayRef.current) {
       overlayRef.current = L.imageOverlay(url, data.bounds, {
+        pane: 'surfacePane',
         opacity,
         interactive: false,
         className: 'heeler-radar-crisp',
@@ -398,11 +414,11 @@ export function AiFutureRadarPanel({
       </div>
 
       {/* Interactive Future Radar Map */}
-      <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-950 shadow-sm">
-        <div
-          ref={mapDivRef}
-          className={viewMode === 'phone' ? 'h-[390px] w-full' : 'h-[560px] w-full'}
-        />
+      <div className="relative isolate rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-950 shadow-sm">
+        <div className={viewMode === 'phone' ? 'h-[390px] w-full' : 'h-[560px] w-full'}>
+          {/* Keep Leaflet mount container class static so React never wipes .leaflet-container classes on viewMode change */}
+          <div ref={mapDivRef} style={{ width: '100%', height: '100%' }} />
+        </div>
 
         {/* Top-Right Active Forecast Timestamp HUD */}
         {activeFrame && (

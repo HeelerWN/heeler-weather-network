@@ -172,7 +172,7 @@ def http_get_json(url: str, timeout: int = 25) -> Any:
 # ---------------------------------------------------------------------------
 # Local Ollama Meteorologist AI Writer (heeler-met:14b-v3 -> surge fallback)
 # ---------------------------------------------------------------------------
-def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens: int = 380) -> str | None:
+def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens: int = 440) -> str | None:
     targets = [
         (OLLAMA_PRIMARY, PRIMARY_MODEL, 45),
         (OLLAMA_SURGE, SURGE_MODEL, 35),
@@ -182,7 +182,8 @@ def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens
             {
                 "model": model,
                 "stream": False,
-                "options": {"temperature": 0.25, "num_predict": max_tokens},
+                "think": False,
+                "options": {"temperature": 0.2, "num_predict": max_tokens},
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
@@ -199,12 +200,30 @@ def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 txt = (data.get("message", {}).get("content") or "").strip()
-                if txt and len(txt) >= 40:
-                    # Clean accidental markdown headings/code fences for Facebook readability
-                    txt = re.sub(r"^```[a-zA-Z]*\n?|```$", "", txt).strip()
-                    txt = re.sub(r"\*\*(.+?)\*\*", r"\1", txt)
-                    txt = re.sub(r"^#+\s*", "", txt, flags=re.MULTILINE)
-                    return txt
+                # Strip any leaked <think>...</think> reasoning blocks
+                txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL).strip()
+                if not txt or len(txt) < 40:
+                    continue
+                # Reject truncated mid-sentence outputs when num_predict was exhausted
+                if data.get("done_reason") == "length":
+                    # Trim back to last clean sentence boundary if mostly complete, else reject
+                    last_end = max(txt.rfind("."), txt.rfind("!"), txt.rfind("?"))
+                    if last_end >= int(len(txt) * 0.65):
+                        txt = txt[: last_end + 1].strip()
+                    else:
+                        print(f"[fb-poster] Ollama {model} truncated mid-sentence (done_reason=length); retrying fallback.", file=sys.stderr)
+                        continue
+                # Clean accidental markdown headings/code fences for Facebook readability
+                txt = re.sub(r"^```[a-zA-Z]*\n?|```$", "", txt).strip()
+                txt = re.sub(r"\*\*(.+?)\*\*", r"\1", txt)
+                txt = re.sub(r"^#+\s*", "", txt, flags=re.MULTILINE)
+                # Verify final non-URL line ends cleanly (never publish a dangling mid-word fragment like "Fore")
+                last_line = [ln.strip() for ln in txt.splitlines() if ln.strip()][-1]
+                if "http" not in last_line and last_line[-1] not in ".!?)°\"'":
+                    last_end = max(txt.rfind("."), txt.rfind("!"), txt.rfind("?"))
+                    if last_end >= 40:
+                        txt = txt[: last_end + 1].strip()
+                return txt
         except Exception as exc:
             print(f"[fb-poster] Ollama {model} at {base} skipped: {exc}", file=sys.stderr)
     return None
@@ -526,8 +545,10 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
         if not h:
             continue
         td = h.get("today") or {}
-        hi = round((td.get("high_min_f", 50) + td.get("high_max_f", 50)) / 2)
-        lo = round((td.get("low_min_f", 35) + td.get("low_max_f", 35)) / 2)
+        if td.get("high_min_f") is None or td.get("low_min_f") is None:
+            continue
+        hi = round((float(td["high_min_f"]) + float(td.get("high_max_f", td["high_min_f"]))) / 2)
+        lo = round((float(td["low_min_f"]) + float(td.get("low_max_f", td["low_min_f"]))) / 2)
         pop = int(td.get("precip_chance_pct") or 0)
         highs.append(hi)
         lows.append(lo)
@@ -543,7 +564,13 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
 
     lr_home = hub_data.get("little-rock-ar") or next(iter(hub_data.values()), {})
     lr_td = lr_home.get("today") or {}
-    sev = lr_home.get("severe_summary") or {}
+
+    # Aggregate statewide MAX SPC severe risk across ALL hubs (never read Little Rock alone!)
+    best_spc_cat = "NONE"
+    for h_val in hub_data.values():
+        cat = str(((h_val.get("severe_summary") or {}).get("spc_category")) or "NONE").upper()
+        if SPC_RANK.get(cat, 0) > SPC_RANK.get(best_spc_cat, 0):
+            best_spc_cat = cat
 
     f_sec = load_font(15, bold=True)
     f_big = load_font(26, bold=True)
@@ -552,23 +579,27 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
 
     d.text((788, 152), "STATEWIDE SNAPSHOT", fill=(56, 189, 248), font=f_sec)
     if highs and lows:
-        d.text((788, 180), f"Highs {min(highs)}°–{max(highs)}°F", fill=(251, 191, 36), font=f_big)
-        d.text((788, 214), f"Lows {min(lows)}°–{max(lows)}°F", fill=(125, 211, 252), font=f_big)
+        hi_txt = f"Highs {min(highs)}°F" if min(highs) == max(highs) else f"Highs {min(highs)}°–{max(highs)}°F"
+        lo_txt = f"Lows {min(lows)}°F" if min(lows) == max(lows) else f"Lows {min(lows)}°–{max(lows)}°F"
+        d.text((788, 180), hi_txt, fill=(251, 191, 36), font=f_big)
+        d.text((788, 214), lo_txt, fill=(125, 211, 252), font=f_big)
 
-    cond = lr_td.get("condition") or "Variable Sky"
     max_pop = max(pops) if pops else int(lr_td.get("precip_chance_pct") or 0)
+    # Pick representative statewide sky condition (use wettest hub if statewide rain >= 50%)
+    wettest_home = max(hub_data.values(), key=lambda hv: int(((hv.get("today") or {}).get("precip_chance_pct")) or 0), default=lr_home)
+    cond = (wettest_home.get("today") or {}).get("condition") if max_pop >= 50 else (lr_td.get("condition") or "Variable Sky")
     d.line((788, 258, 1140, 258), fill=(40, 56, 82), width=1)
-    d.text((788, 272), f"Sky / Precip: {cond}", fill=(226, 232, 240), font=f_body)
-    d.text((788, 298), f"Peak Rain/Precip Odds: {max_pop}%", fill=(148, 163, 184), font=f_body)
-    d.text((788, 324), f"Sunrise {lr_td.get('sunrise', '--')} · Sunset {lr_td.get('sunset', '--')}", fill=(148, 163, 184), font=f_body)
+    d.text((788, 272), fit_single_line(d, f"Sky / Precip: {cond}", f_body, 352), fill=(226, 232, 240), font=f_body)
+    d.text((788, 298), fit_single_line(d, f"Peak Rain/Precip Odds: {max_pop}%", f_body, 352), fill=(148, 163, 184), font=f_body)
+    d.text((788, 324), fit_single_line(d, f"Sunrise {lr_td.get('sunrise', '--')} · Sunset {lr_td.get('sunset', '--')}", f_body, 352), fill=(148, 163, 184), font=f_body)
 
-    # Severe status chip
-    spc_cat = (sev.get("spc_category") or "NONE").upper()
-    sev_ok = SPC_RANK.get(spc_cat, 0) == 0
+    # Severe status chip (statewide max across all Arkansas hubs)
+    sev_ok = SPC_RANK.get(best_spc_cat, 0) == 0
     chip_bg = (20, 83, 45) if sev_ok else (153, 27, 27)
-    chip_txt = "SEVERE RISK: NONE EXPECTED" if sev_ok else f"SPC OUTLOOK: {SPC_LABELS.get(spc_cat, spc_cat).upper()}"
+    chip_txt = "SEVERE RISK: NONE EXPECTED" if sev_ok else f"SPC OUTLOOK: {SPC_LABELS.get(best_spc_cat, best_spc_cat).upper()}"
+    f_chip = load_font(14, bold=True)
     d.rounded_rectangle((788, 360, 1140, 396), radius=10, fill=chip_bg)
-    d.text((802, 369), chip_txt, fill=(248, 250, 252), font=load_font(14, bold=True))
+    d.text((802, 369), fit_single_line(d, chip_txt, f_chip, 330), fill=(248, 250, 252), font=f_chip)
 
     # Key bullets from AI briefing or special events
     d.text((788, 414), "KEY TAKEAWAYS", fill=(56, 189, 248), font=f_sec)
@@ -1022,11 +1053,11 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
 
     d.text((788, 152), "AFFECTED AREAS", fill=(252, 165, 165), font=f_sec)
     y_txt = 178
-    for line in wrap_text(d, str(alert.get("area_desc") or "Arkansas"), f_body, 352, max_lines=4):
+    for line in wrap_text(d, str(alert.get("area_desc") or "Arkansas"), f_body, 352, max_lines=3):
         d.text((788, y_txt), line, fill=(248, 250, 252), font=f_body)
         y_txt += 22
 
-    y_txt = max(y_txt + 8, 266)
+    y_txt = max(y_txt + 8, 250)
     details = []
     if alert.get("tornado_detection"):
         details.append(f"Tornado: {alert['tornado_detection']}")
@@ -1042,13 +1073,17 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
         details.append(f"Expires: {format_ct_timestamp(alert['expires'])}")
 
     for item in details[:6]:
-        d.text((788, y_txt), f"• {item}", fill=(253, 224, 71), font=f_small)
-        y_txt += 21
+        if y_txt > 382:
+            break
+        d.text((788, y_txt), fit_single_line(d, f"• {item}", f_small, 352), fill=(253, 224, 71), font=f_small)
+        y_txt += 20
 
     instr = str(alert.get("instruction") or "Move to an interior room on the lowest floor away from windows immediately. Monitor live NEXRAD radar on heelerwn.com.")
-    d.text((788, 404), "SAFETY ACTION", fill=(252, 165, 165), font=f_sec)
-    yi = 428
-    for line in wrap_text(d, instr.replace("\n", " "), f_small, 352, max_lines=5):
+    safety_y = max(y_txt + 10, 404)
+    d.text((788, safety_y), "SAFETY ACTION", fill=(252, 165, 165), font=f_sec)
+    yi = safety_y + 24
+    max_instr_lines = max(2, (556 - yi) // 20)
+    for line in wrap_text(d, instr.replace("\n", " "), f_small, 352, max_lines=min(5, max_instr_lines)):
         d.text((788, yi), line, fill=(226, 232, 240), font=f_small)
         yi += 20
 
@@ -1065,10 +1100,10 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
     canvas = Image.new("RGBA", (1200, 630), (10, 16, 30, 255))
     draw_header_footer(
         canvas,
-        badge_text="DAYS 8–14 SNOW & PATTERN OUTLOOK" if has_snow else "DAYS 8–14 EXTENDED PATTERN",
+        badge_text="DAYS 6–14 SNOW & PATTERN OUTLOOK" if has_snow else "DAYS 6–14 EXTENDED PATTERN",
         badge_color=accent,
-        title=str(snow.get("headline") if has_snow else lr.get("pattern_headline") or "Arkansas Days 8–14 Ensemble Outlook"),
-        subtitle=f"{lr.get('window_label', 'Days 8–14')} · {lr.get('ensemble_member_count', 203)}-Member 4-Center Ensemble · High Long-Range Uncertainty",
+        title=str(snow.get("headline") if has_snow else lr.get("pattern_headline") or "Arkansas Days 6–14 Ensemble Outlook"),
+        subtitle=f"{lr.get('window_label', 'Days 6–14')} · {lr.get('ensemble_member_count', 203)}-Member 4-Center Dual-AI Ensemble · High Long-Range Uncertainty",
         footer_right="heelerwn.com/long-range",
     )
 
@@ -1137,7 +1172,7 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
         map_box,
         [
             ((249, 115, 22), "Official NWS / NOAA CPC 8–14d"),
-            ((96, 165, 250), f"Heeler {lr.get('ensemble_member_count', 203)}-Member Ensemble"),
+            ((96, 165, 250), f"Heeler {lr.get('ensemble_member_count', 203)}-Member Ensemble (6–14d)"),
         ],
     )
     composite_clipped(canvas, overlay, map_box)
@@ -1145,21 +1180,25 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
     d = ImageDraw.Draw(canvas)
     d.rounded_rectangle((764, 132, 1164, 572), radius=18, fill=(16, 25, 44), outline=(59, 130, 246), width=2)
     f_sec = load_font(15, bold=True)
+    f_sig = load_font(17, bold=True)
+    f_sub = load_font(15, bold=True)
     f_small = load_font(14, bold=False)
 
-    d.text((788, 152), "EXTENDED SIGNALS", fill=(96, 165, 250), font=f_sec)
-    d.text((788, 180), f"Temp: {lr.get('temp_trend_label', 'Near Normal')} ({lr.get('temp_trend_pct', 50)}%)", fill=(248, 250, 252), font=load_font(17, bold=True))
-    d.text((788, 208), f"Precip: {lr.get('precip_signal_label', 'Near Normal')} ({lr.get('precip_signal_pct', 50)}%)", fill=(125, 211, 252), font=load_font(17, bold=True))
+    d.text((788, 152), "EXTENDED SIGNALS (DAYS 6–14)", fill=(96, 165, 250), font=f_sec)
+    d.text((788, 180), fit_single_line(d, f"Temp: {lr.get('temp_trend_label', 'Near Normal')} ({lr.get('temp_trend_pct', 50)}%)", f_sig, 352), fill=(248, 250, 252), font=f_sig)
+    d.text((788, 208), fit_single_line(d, f"Precip: {lr.get('precip_signal_label', 'Near Normal')} ({lr.get('precip_signal_pct', 50)}%)", f_sig, 352), fill=(125, 211, 252), font=f_sig)
     if has_snow:
+        peak_day_txt = snow.get("peak_day_label") or "Window"
+        outlier_in = float(snow.get("max_outlier_in") or 0.0)
         d.text(
             (788, 238),
-            f"Peak Snow Signal: {snow.get('max_dusting_prob_pct', 0)}% Dusting / {snow.get('max_1in_prob_pct', 0)}% >=1\"",
+            fit_single_line(d, f"Peak Snow: {snow.get('max_dusting_prob_pct', 0)}% Dusting / {snow.get('max_1in_prob_pct', 0)}% >=1\"", f_sub, 352),
             fill=(191, 219, 254),
-            font=load_font(15, bold=True),
+            font=f_sub,
         )
         d.text(
             (788, 264),
-            f"Outlier Max (1–2 members): {snow.get('max_outlier_in', 0):.1f}\" · Peak {snow.get('peak_day_label', 'Window')}",
+            fit_single_line(d, f"Outlier Max (1–2 members): {outlier_in:.1f}\" · Peak {peak_day_txt}", f_small, 352),
             fill=(251, 191, 36),
             font=f_small,
         )
@@ -1182,7 +1221,7 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
         y_txt += 6
 
     d.rounded_rectangle((788, 522, 1140, 558), radius=10, fill=(120, 53, 15))
-    d.text((800, 531), "Days 8–14 = Pattern Trends (High Uncertainty)", fill=(254, 243, 199), font=load_font(14, bold=True))
+    d.text((800, 531), "Days 6–14 = Pattern Trends (High Uncertainty)", fill=(254, 243, 199), font=load_font(14, bold=True))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.convert("RGB").save(out_path, "PNG", optimize=True)
@@ -1397,23 +1436,41 @@ def build_morning_post() -> tuple[str, Path]:
         raise RuntimeError("No local /api/home hub data available")
 
     now_ct = dt.datetime.now(CT)
+    today_iso = now_ct.strftime("%Y-%m-%d")
     facts_lines = [f"Date: {now_ct.strftime('%A, %B %-d, %Y')} (Central Time)"]
+    best_spc_cat = "NONE"
+    best_sev_headline = "No significant severe weather expected"
+    valid_hubs = 0
     for hid, name, _, _ in REGIONAL_HUBS:
         h = hub_data.get(hid)
         if not h:
             continue
         td = h.get("today") or {}
+        if td.get("date") and str(td.get("date")) != today_iso:
+            continue  # Never publish stale yesterday SWR numbers under today's date!
+        if td.get("high_min_f") is None or td.get("low_min_f") is None:
+            continue
+        valid_hubs += 1
         cur = h.get("current") or {}
-        hi = round((td.get("high_min_f", 50) + td.get("high_max_f", 50)) / 2)
-        lo = round((td.get("low_min_f", 35) + td.get("low_max_f", 35)) / 2)
+        hi = round((float(td["high_min_f"]) + float(td.get("high_max_f", td["high_min_f"]))) / 2)
+        lo = round((float(td["low_min_f"]) + float(td.get("low_max_f", td["low_min_f"]))) / 2)
+        cur_t = cur.get("temp_f")
+        cur_t_str = f"{round(float(cur_t))}°F" if cur_t is not None else f"{hi}°F"
         facts_lines.append(
-            f"- {name}: Current {round(cur.get('temp_f', hi))}°F ({cur.get('condition', '')}), "
+            f"- {name}: Current {cur_t_str} ({cur.get('condition', '')}), "
             f"Today High {hi}°F / Low {lo}°F, {td.get('condition', '')}, Precip {td.get('precip_chance_pct', 0)}%"
         )
+        sev_h = h.get("severe_summary") or {}
+        cat_h = str(sev_h.get("spc_category") or "NONE").upper()
+        if SPC_RANK.get(cat_h, 0) > SPC_RANK.get(best_spc_cat, 0):
+            best_spc_cat = cat_h
+            best_sev_headline = str(sev_h.get("headline") or SPC_LABELS.get(cat_h, cat_h))
+
+    if valid_hubs == 0:
+        raise RuntimeError(f"All local /api/home hub payloads were stale or missing for {today_iso}")
 
     lr_home = hub_data.get("little-rock-ar") or next(iter(hub_data.values()))
-    sev = lr_home.get("severe_summary") or {}
-    facts_lines.append(f"Severe Outlook: {sev.get('spc_category', 'NONE')} — {sev.get('headline', '')}")
+    facts_lines.append(f"Statewide Max Official SPC Severe Outlook: {best_spc_cat} — {best_sev_headline}")
     facts_lines.append("Required link at end: https://heelerwn.com/")
 
     ai_text = call_local_meteorologist_ai(
@@ -1423,10 +1480,12 @@ def build_morning_post() -> tuple[str, Path]:
     )
     if not ai_text:
         lr_td = lr_home.get("today") or {}
+        lr_hi = round((float(lr_td.get("high_min_f", 60)) + float(lr_td.get("high_max_f", 60))) / 2)
+        lr_lo = round((float(lr_td.get("low_min_f", 40)) + float(lr_td.get("low_max_f", 40))) / 2)
         ai_text = (
             f"Good morning Arkansas! Here is your {now_ct.strftime('%A, %B %-d')} statewide outlook from Heeler Weather Network:\n\n"
-            f"• Central AR (Little Rock): {lr_td.get('condition', '')}, High around {round((lr_td.get('high_min_f',50)+lr_td.get('high_max_f',50))/2)}°F / Low {round((lr_td.get('low_min_f',35)+lr_td.get('low_max_f',35))/2)}°F ({lr_td.get('precip_chance_pct',0)}% precip).\n"
-            f"• Severe Outlook: {sev.get('headline', 'No significant severe weather expected')}.\n\n"
+            f"• Central AR (Little Rock): {lr_td.get('condition', '')}, High around {lr_hi}°F / Low {lr_lo}°F ({lr_td.get('precip_chance_pct', 0)}% precip).\n"
+            f"• Severe Outlook: {best_sev_headline}.\n\n"
             "Check your exact town hourly forecast & live NEXRAD radar (100% free, zero trackers): https://heelerwn.com/"
         )
     elif "heelerwn.com" not in ai_text:
@@ -1489,10 +1548,12 @@ def build_severe_post(
         cand = (0, "preview:day1", s, False, "Day 1")
 
     rank, sig, payload, is_ext, mode_label = cand
+    now_ct = dt.datetime.now(CT)
     if is_ext:
         headline = f"Arkansas Extended Severe Watch — {mode_label}"
         facts = (
-            f"Extended Window: {mode_label} ({payload.get('date', '')})\n"
+            f"Today's Date: {now_ct.strftime('%A, %B %-d, %Y')} (Central Time)\n"
+            f"Extended Target Date: {mode_label} ({payload.get('date', '')}) — ONLY refer to {mode_label}, NEVER call it today!\n"
             f"Official NWS / NOAA SPC Day 4–8 Outlook: {payload.get('spc_status', '')} (max {payload.get('spc_max_prob_pct', 0)}%)\n"
             f"Heeler 3-Center Global Model Ensemble: {payload.get('heeler_max_prob_pct', 0)}% combined peak "
             f"(ECMWF IFS {payload.get('euro_max_prob_pct', 0)}%, NOAA GFS {payload.get('gfs_max_prob_pct', 0)}%, Canadian GEM {payload.get('gem_max_prob_pct', 0)}% — Model Agreement: {payload.get('model_agreement', '')})\n"
@@ -1501,17 +1562,34 @@ def build_severe_post(
             "Required link at end: https://heelerwn.com/severe"
         )
     else:
+        day_num = int(payload.get("outlook_day") or (3 if "3" in mode_label else 2 if "2" in mode_label else 1))
+        # Compute exact valid convective day weekday/date so LLM NEVER hallucinates the wrong weekday!
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        base_ct = now_ct.date() - dt.timedelta(days=1 if now_utc.hour < 10 else 0)
+        target_d = base_ct + dt.timedelta(days=day_num - 1)
+        target_label = target_d.strftime("%A, %B %-d, %Y")
         ar_pts = [p for p in (payload.get("points") or []) if p.get("in_arkansas", True)]
         top_cat = max(ar_pts, key=lambda p: SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0), default={}).get("spc_category", "NONE")
         max_tor = max((int(p.get("tornado_prob_pct") or 0) for p in ar_pts), default=0)
         max_wnd = max((int(p.get("wind_prob_pct") or 0) for p in ar_pts), default=0)
         max_hil = max((int(p.get("hail_prob_pct") or 0) for p in ar_pts), default=0)
-        headline = f"Arkansas {mode_label} Severe Outlook — {SPC_LABELS.get(str(top_cat).upper(), 'Active Monitoring')}"
+        headline = f"Arkansas {mode_label} ({target_d.strftime('%a, %b %-d')}) Severe Outlook — {SPC_LABELS.get(str(top_cat).upper(), 'Active Monitoring')}"
+        # On Day 3, wind_prob_pct holds Combined Severe probability (SPC & Heeler do not split Tor/Wind/Hail on Day 3!)
+        if day_num == 3:
+            prob_line = f"Peak Heeler Day 3 Combined Severe Probability (all hazards combined — NOT wind-only): {max_wnd}%"
+        else:
+            prob_line = f"Peak Heeler Probabilities: Tornado {max_tor}%, Damaging Wind {max_wnd}%, Large Hail {max_hil}%"
+        raw_disc = str(payload.get("ai_discussion") or "").strip()
+        if len(raw_disc) > 650:
+            cut = raw_disc[:650]
+            end_p = max(cut.rfind("."), cut.rfind("!"))
+            raw_disc = cut[: end_p + 1] if end_p > 120 else cut.rsplit(" ", 1)[0] + "."
         facts = (
-            f"Outlook: {mode_label}\n"
+            f"Today's Date: {now_ct.strftime('%A, %B %-d, %Y')} (Central Time)\n"
+            f"Outlook Target: {mode_label} — Valid {target_label} (STRICT RULE: Refer ONLY to {target_d.strftime('%A, %b %-d')}!)\n"
             f"Highest Official SPC Category in AR: {SPC_LABELS.get(str(top_cat).upper(), top_cat)}\n"
-            f"Peak Heeler Probabilities: Tornado {max_tor}%, Damaging Wind {max_wnd}%, Large Hail {max_hil}%\n"
-            f"Forecaster Discussion: {str(payload.get('ai_discussion') or '')[:500]}\n"
+            f"{prob_line}\n"
+            f"Forecaster Discussion: {raw_disc}\n"
             "Required link at end: https://heelerwn.com/severe"
         )
 
@@ -1531,16 +1609,31 @@ def build_severe_post(
 def is_high_impact_ar_alert(alert: dict[str, Any]) -> bool:
     area = str(alert.get("area_desc") or "")
     sender = str(alert.get("sender_name") or "")
-    # Only Little Rock WFO is 100% Arkansas; bordering WFOs (Tulsa/Memphis/Shreveport/Jackson/Springfield)
-    # must explicitly include an Arkansas county (", AR" / "Arkansas") so out-of-state alerts never post!
+    ugcs = alert.get("ugc_codes") or []
+    # Match Arkansas explicitly, Little Rock WFO (including IEM Backup Mirror "NWS LZK"), or ARC/ARZ UGC codes!
     ar_match = (
         ", AR" in area
         or area.endswith(" AR")
         or "Arkansas" in area
         or "Little Rock AR" in sender
+        or "NWS LZK" in sender
+        or "NWS LZK" in area
+        or any(isinstance(u, str) and u.upper().startswith("AR") for u in ugcs)
     )
     if not ar_match:
         return False
+
+    # Reject already-expired alerts from stale caches
+    exp_raw = str(alert.get("expires") or "").strip()
+    if exp_raw:
+        try:
+            exp_dt = dt.datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=CT)
+            if exp_dt <= dt.datetime.now(dt.timezone.utc):
+                return False
+        except Exception:
+            pass
 
     ev = str(alert.get("event") or "").lower()
     dmg = str(alert.get("damage_threat") or "").upper()
@@ -1559,6 +1652,7 @@ def is_high_impact_ar_alert(alert: dict[str, Any]) -> bool:
 
 def build_alert_post(alert: dict[str, Any]) -> tuple[str, Path]:
     ev = str(alert.get("event") or "Severe Weather Warning")
+    exp_ct = format_ct_timestamp(alert.get("expires")) or "See official NWS warning"
     facts = (
         f"Event: {ev}\n"
         f"Headline: {alert.get('headline', '')}\n"
@@ -1567,7 +1661,7 @@ def build_alert_post(alert: dict[str, Any]) -> tuple[str, Path]:
         f"Damage Threat: {alert.get('damage_threat', 'Standard')}\n"
         f"Max Wind / Hail: {alert.get('max_wind_gust', 'N/A')} / {alert.get('max_hail_size', 'N/A')}\n"
         f"Storm Motion: {alert.get('storm_motion', 'N/A')}\n"
-        f"Expires: {alert.get('expires', '')}\n"
+        f"Expires (Central Time): {exp_ct}\n"
         f"Safety Instruction: {str(alert.get('instruction') or '')[:260]}\n"
         "Include a clear life-safety reminder to follow official National Weather Service instructions.\n"
         "Required link at end: https://heelerwn.com/"
@@ -1631,32 +1725,57 @@ def build_longrange_post(
             return None
 
     split = lr.get("regional_split") or {}
+    events_list = lr.get("special_events") or ([lr["special_event"]] if lr.get("special_event") else [])
+    events_line = ""
+    if events_list:
+        ev_bits = [f"{e.get('name', 'Holiday')} ({e.get('date_range', '')}): {e.get('summary', '')}" for e in events_list]
+        events_line = "Special Holiday Spotlight(s): " + " | ".join(ev_bits) + "\n"
+    snow_line = (
+        f"Snow Potential: max {snow_dust}% dusting, {snow_1in}% >=1\", outlier max {float(snow.get('max_outlier_in') or 0.0):.1f} in ({snow.get('peak_day_label') or 'Window'})\n"
+        if lr.get("snow_potential")
+        else ""
+    )
+    def _fmt_verdict(v: Any) -> str:
+        if not isinstance(v, dict) or not v.get("category"):
+            return "n/a"
+        cat = str(v["category"])
+        pct = int(v.get("probability_pct") or 0)
+        return cat if (cat == "Equal Chances" or pct == 0) else f"{cat} ({pct}%)"
+
+    v_lines = (
+        f"6–10 Day Temp: Heeler {_fmt_verdict(lr.get('heeler_6_10_temp'))} vs Official NOAA CPC {_fmt_verdict(lr.get('cpc_6_10_temp'))}\n"
+        f"6–10 Day Precip: Heeler {_fmt_verdict(lr.get('heeler_6_10_precip'))} vs Official NOAA CPC {_fmt_verdict(lr.get('cpc_6_10_precip'))}\n"
+        f"8–14 Day Temp: Heeler {_fmt_verdict(lr.get('heeler_8_14_temp'))} vs Official NOAA CPC {_fmt_verdict(lr.get('cpc_8_14_temp'))}\n"
+        f"8–14 Day Precip: Heeler {_fmt_verdict(lr.get('heeler_8_14_precip'))} vs Official NOAA CPC {_fmt_verdict(lr.get('cpc_8_14_precip'))}\n"
+    )
     facts = (
-        f"Window: {lr.get('window_label', 'Days 8–14')}\n"
+        f"Window: Days 6–14 ({lr.get('window_label', 'Days 6–14')})\n"
         f"Headline: {lr.get('pattern_headline', '')}\n"
-        f"Temp Signal: {lr.get('temp_trend_label', '')} ({lr.get('temp_trend_pct', 0)}%)\n"
-        f"Precip Signal: {lr.get('precip_signal_label', '')} ({lr.get('precip_signal_pct', 0)}%)\n"
-        f"Snow Potential: max {snow_dust}% dusting, {snow_1in}% >=1\", outlier max {snow.get('max_outlier_in', 0)} in ({snow.get('peak_day_label', '')})\n"
+        f"{v_lines}"
+        f"Overall Temp Signal: {lr.get('temp_trend_label', '')} ({lr.get('temp_trend_pct', 0)}%)\n"
+        f"Overall Precip Signal: {lr.get('precip_signal_label', '')} ({lr.get('precip_signal_pct', 0)}%)\n"
+        f"{snow_line}"
+        f"{events_line}"
         f"North AR: {split.get('ozarks_note', '')}\n"
         f"Central AR: {split.get('central_note', '')}\n"
         f"South AR: {split.get('south_delta_note', '')}\n"
-        "IMPORTANT: Emphasize high uncertainty at Days 8–14 — these are ensemble trend probabilities, not locked-in totals.\n"
+        "IMPORTANT: Emphasize high uncertainty at Days 6–14 — these are ensemble trend probabilities, not locked-in totals.\n"
         "Required link at end: https://heelerwn.com/long-range"
     )
     ai_text = call_local_meteorologist_ai(
         FB_SYSTEM_PROMPT,
-        "Write an Arkansas Days 8–14 Long-Range Outlook Facebook post from these exact facts:\n" + facts,
+        "Write an Arkansas Days 6–14 Long-Range Outlook Facebook post from these exact facts:\n" + facts,
     )
     if not ai_text:
         ai_text = (
-            f"📅 Arkansas Days 8–14 Outlook ({lr.get('window_label', '')})\n"
+            f"📅 Arkansas Days 6–14 Outlook ({lr.get('window_label', '')})\n"
             f"• {lr.get('pattern_headline', 'Pattern update')}\n"
             f"• Temp: {lr.get('temp_trend_label', '')} | Precip: {lr.get('precip_signal_label', '')}\n"
             "Note: Long-range ensembles carry high uncertainty and will refine over the coming days.\n\n"
-            "Interactive ensemble & snow maps: https://heelerwn.com/long-range"
+            "Interactive 6–10d, 8–14d & seasonal maps: https://heelerwn.com/long-range"
         )
     elif "heelerwn.com" not in ai_text:
-        ai_text += "\n\nFull Days 8–14 maps: https://heelerwn.com/long-range"
+        ai_text += "\n\nFull Days 6–14 & seasonal maps: https://heelerwn.com/long-range"
 
     img_path = render_longrange_graphic(lr, PREVIEW_DIR / "fb_longrange_latest.png")
     return ai_text, img_path, snow_dust
@@ -1795,19 +1914,32 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
     now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
     today_str = now_ct.strftime("%Y-%m-%d")
 
-    # 1. Urgent High-Impact NWS Alerts (highest priority, checked every 5 min)
+    # 1. Urgent High-Impact NWS Alerts (highest priority, sorted Warning > Watch before picking!)
     try:
         alerts_resp = http_get_json(f"{API_BASE}/api/alerts", 15)
         alerts = alerts_resp.get("alerts") if isinstance(alerts_resp, dict) else []
-        for al in alerts or []:
+        def _alert_sort_key(a: dict[str, Any]) -> tuple[int, int]:
+            ev_l = str(a.get("event") or "").lower()
+            if a.get("is_emergency"):
+                return (0, 0)
+            if "tornado warning" in ev_l:
+                return (1, 0)
+            if "warning" in ev_l:
+                return (2, 0 if a.get("damage_threat") in ("DESTRUCTIVE", "CONSIDERABLE") else 1)
+            if "tornado watch" in ev_l:
+                return (3, 0 if a.get("is_pds") else 1)
+            return (4, 0)
+
+        for al in sorted(alerts or [], key=_alert_sort_key):
             aid = str(al.get("id") or "")
             if not aid or aid in state.get("posted_alert_ids", {}):
                 continue
             if not is_high_impact_ar_alert(al):
                 continue
-            area_key = str(al.get("area_desc") or "ar")[:48]
+            ev_lower = str(al.get("event") or "").lower()
+            area_key = f"{ev_lower[:24]}:{str(al.get('area_desc') or 'ar')[:48]}"
             last_cty = float(state.get("last_alert_county_ts", {}).get(area_key, 0))
-            is_urgent_tor = "tornado warning" in str(al.get("event") or "").lower() or bool(al.get("is_emergency"))
+            is_urgent_tor = "tornado warning" in ev_lower or bool(al.get("is_emergency"))
             if not is_urgent_tor and (now_ts - last_cty) < 15 * 60:
                 continue
             msg, img = build_alert_post(al)
@@ -1819,6 +1951,9 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
     except Exception as exc:
         print(f"[fb-poster] Alert check error: {exc}", file=sys.stderr)
 
+    # Cap non-alert posts to 1 per 5-min daemon tick so one tick never exceeds systemd TimeoutStartSec
+    non_alert_posted = False
+
     # 2. Daily Morning Briefing (6:25 AM – 8:30 AM Central, strictly once/day)
     m_hour = int(cfg.get("FB_MORNING_HOUR", "6"))
     m_min = int(cfg.get("FB_MORNING_MIN", "30"))
@@ -1826,42 +1961,50 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
         (now_ct.hour > m_hour or (now_ct.hour == m_hour and now_ct.minute >= m_min))
         and now_ct.hour < 9
     )
-    if in_morning_window and state.get("last_morning_date") != today_str:
+    if not non_alert_posted and in_morning_window and state.get("last_morning_date") != today_str:
         try:
             msg, img = build_morning_post()
             if deliver(cfg, state, "morning", msg, img, dry_run=False):
                 state["last_morning_date"] = today_str
                 save_state(state)
+                non_alert_posted = True
         except Exception as exc:
             print(f"[fb-poster] Morning post error: {exc}", file=sys.stderr)
 
-    # 3. Severe Weather Outlook (check cooldown BEFORE running 14B LLM inference & PNG render!)
-    try:
-        cand = evaluate_severe_candidate()
-        if cand is not None:
-            rank, sig = cand[0], cand[1]
-            elapsed = now_ts - float(state.get("last_severe_ts", 0))
-            upgraded = rank > int(state.get("last_severe_rank", 0))
-            if (elapsed >= 6 * 3600 or upgraded) and sig != state.get("last_severe_sig"):
-                res = build_severe_post(force_preview=False, precomputed=cand)
-                if res is not None:
-                    msg, img, rank, sig = res
-                    if deliver(cfg, state, "severe", msg, img, dry_run=False):
-                        state["last_severe_ts"] = now_ts
-                        state["last_severe_rank"] = rank
-                        state["last_severe_sig"] = sig
-                        save_state(state)
-    except Exception as exc:
-        print(f"[fb-poster] Severe outlook check error: {exc}", file=sys.stderr)
+    # 3. Severe Weather Outlook (enforce quiet hours 9 AM–9 PM CT for Days 2–8 & 24h cooldown on Days 4–8!)
+    if not non_alert_posted:
+        try:
+            cand = evaluate_severe_candidate()
+            if cand is not None:
+                rank, sig, payload_c, is_ext_c, _ = cand
+                # Never post routine Days 2–8 severe outlooks at midnight/4 AM CT! (Day 1 Enhanced+ may post anytime)
+                quiet_ok = (8 <= now_ct.hour <= 21) or (not is_ext_c and str(payload_c.get("outlook_day")) == "1" and rank >= 3)
+                elapsed = now_ts - float(state.get("last_severe_ts", 0))
+                min_cd = 24 * 3600 if is_ext_c else 6 * 3600
+                upgraded = rank > int(state.get("last_severe_rank", 0))
+                # Use coarse signature (tier/date, not volatile 5% wobble) to prevent midnight flapping
+                coarse_sig = f"ext:{payload_c.get('date')}:r{rank}" if is_ext_c else f"d{payload_c.get('outlook_day')}:r{rank}"
+                if quiet_ok and (elapsed >= min_cd or upgraded) and coarse_sig != state.get("last_severe_sig"):
+                    res = build_severe_post(force_preview=False, precomputed=cand)
+                    if res is not None:
+                        msg, img, rank, _ = res
+                        if deliver(cfg, state, "severe", msg, img, dry_run=False):
+                            state["last_severe_ts"] = now_ts
+                            state["last_severe_rank"] = rank
+                            state["last_severe_sig"] = coarse_sig
+                            save_state(state)
+                            non_alert_posted = True
+        except Exception as exc:
+            print(f"[fb-poster] Severe outlook check error: {exc}", file=sys.stderr)
 
     # 4. Long-Range / Winter Snow Potential (check cooldown BEFORE running 14B LLM inference & PNG render!)
-    if 9 <= now_ct.hour <= 20:
+    if not non_alert_posted and 9 <= now_ct.hour <= 20:
         try:
             cand_lr = evaluate_longrange_candidate()
             if cand_lr is not None:
                 snow_pct = cand_lr[1]
                 elapsed = now_ts - float(state.get("last_longrange_ts", 0))
-                snow_jump = snow_pct >= int(state.get("last_longrange_snow_pct", 0)) + 20
+                snow_jump = snow_pct >= 30 and snow_pct >= int(state.get("last_longrange_snow_pct", 0)) + 20 and elapsed >= 12 * 3600
                 if elapsed >= 48 * 3600 or snow_jump:
                     res_lr = build_longrange_post(force_preview=False, precomputed=cand_lr)
                     if res_lr is not None:
@@ -1870,11 +2013,12 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
                             state["last_longrange_ts"] = now_ts
                             state["last_longrange_snow_pct"] = snow_pct
                             save_state(state)
+                            non_alert_posted = True
         except Exception as exc:
             print(f"[fb-poster] Long-range check error: {exc}", file=sys.stderr)
 
     # 5. Annual Santa Tracker Reminder Posts (every year on Dec 23 and Dec 24)
-    if now_ct.month == 12 and now_ct.day == 23 and 10 <= now_ct.hour <= 20:
+    if not non_alert_posted and now_ct.month == 12 and now_ct.day == 23 and 10 <= now_ct.hour <= 20:
         if int(state.get("last_santa_dec23_year") or 0) != now_ct.year:
             try:
                 msg, img = build_santa_post(23)
@@ -1954,37 +2098,49 @@ def main() -> int:
         return 0
 
     if args.post_now:
-        now_ct = dt.datetime.now(CT)
-        posted = False
-        if args.post_now == "morning":
-            msg, img = build_morning_post()
-            if deliver(cfg, state, "morning", msg, img, dry_run=False):
-                state["last_morning_date"] = now_ct.strftime("%Y-%m-%d")
-                posted = True
-        elif args.post_now == "severe":
-            res = build_severe_post(force_preview=True)
-            if res and deliver(cfg, state, "severe", res[0], res[1], dry_run=False):
-                state["last_severe_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
-                state["last_severe_rank"] = res[2]
-                state["last_severe_sig"] = res[3]
-                posted = True
-        elif args.post_now == "longrange":
-            res_lr = build_longrange_post(force_preview=True)
-            if res_lr and deliver(cfg, state, "longrange", res_lr[0], res_lr[1], dry_run=False):
-                state["last_longrange_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
-                state["last_longrange_snow_pct"] = res_lr[2]
-                posted = True
-        elif args.post_now == "santa":
-            day_n = 24 if (now_ct.month == 12 and now_ct.day >= 24) else 23
-            msg, img = build_santa_post(day_n)
-            if deliver(cfg, state, "santa", msg, img, dry_run=False):
-                if day_n == 23:
-                    state["last_santa_dec23_year"] = now_ct.year
-                else:
-                    state["last_santa_dec24_year"] = now_ct.year
-                posted = True
-        if posted:
-            save_state(state)
+        import fcntl
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = STATE_FILE.parent / ".fb_autoposter.lock"
+        lock_fp = open(lock_path, "w")
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+            state = load_state()
+            now_ct = dt.datetime.now(CT)
+            posted = False
+            if args.post_now == "morning":
+                msg, img = build_morning_post()
+                if deliver(cfg, state, "morning", msg, img, dry_run=False):
+                    state["last_morning_date"] = now_ct.strftime("%Y-%m-%d")
+                    posted = True
+            elif args.post_now == "severe":
+                res = build_severe_post(force_preview=True)
+                if res and deliver(cfg, state, "severe", res[0], res[1], dry_run=False):
+                    state["last_severe_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
+                    state["last_severe_rank"] = res[2]
+                    state["last_severe_sig"] = res[3]
+                    posted = True
+            elif args.post_now == "longrange":
+                res_lr = build_longrange_post(force_preview=True)
+                if res_lr and deliver(cfg, state, "longrange", res_lr[0], res_lr[1], dry_run=False):
+                    state["last_longrange_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
+                    state["last_longrange_snow_pct"] = res_lr[2]
+                    posted = True
+            elif args.post_now == "santa":
+                day_n = 24 if (now_ct.month == 12 and now_ct.day >= 24) else 23
+                msg, img = build_santa_post(day_n)
+                if deliver(cfg, state, "santa", msg, img, dry_run=False):
+                    if day_n == 23:
+                        state["last_santa_dec23_year"] = now_ct.year
+                    else:
+                        state["last_santa_dec24_year"] = now_ct.year
+                    posted = True
+            if posted:
+                save_state(state)
+        finally:
+            try:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_fp.close()
         return 0
 
     if args.daemon_tick:

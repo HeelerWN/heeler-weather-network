@@ -25,7 +25,8 @@ impl TreeNode {
             match cur {
                 TreeNode::Leaf { v } => return *v,
                 TreeNode::Split { f, t, l, r } => {
-                    let val = x.get(*f).copied().unwrap_or(0.0);
+                    let raw = x.get(*f).copied().unwrap_or(0.0);
+                    let val = if raw.is_finite() { raw } else { 0.0 };
                     cur = if val <= *t { l } else { r };
                 }
             }

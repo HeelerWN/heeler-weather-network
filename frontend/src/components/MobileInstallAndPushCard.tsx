@@ -14,6 +14,7 @@ import { safeStorageGet, safeStorageSet } from '../utils/sanitize';
 
 interface Props {
   activeCounty: string;
+  activeState?: string;
   locationLabel: string;
   viewMode: ViewMode;
 }
@@ -47,9 +48,17 @@ function detectIsStandalone(): boolean {
   );
 }
 
-export function MobileInstallAndPushCard({ activeCounty, locationLabel, viewMode }: Props) {
+export function MobileInstallAndPushCard({ activeCounty, activeState, locationLabel, viewMode }: Props) {
   const isPhone = viewMode === 'phone';
   const desktopApp = isTauriDesktop();
+  const stateCode = (
+    activeState ||
+    locationLabel.match(/,\s*([A-Z]{2})\b/)?.[1] ||
+    'AR'
+  ).toUpperCase();
+  const countyUnit = stateCode === 'LA' ? 'Parish' : 'County';
+  const countyShort = stateCode === 'LA' ? 'Parish' : 'Co.';
+  const cleanActiveCounty = activeCounty.replace(/\s+(County|Parish)$/i, '').trim() || 'White';
 
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [installDone, setInstallDone] = useState(false);
@@ -58,6 +67,12 @@ export function MobileInstallAndPushCard({ activeCounty, locationLabel, viewMode
     const saved = safeStorageGet('heeler_push_scope');
     return saved === 'statewide_severe' ? 'statewide_severe' : 'county_only';
   });
+  const [subscribedCounty, setSubscribedCounty] = useState<string | null>(() =>
+    safeStorageGet('heeler_push_county')
+  );
+  const [subscribedLocation, setSubscribedLocation] = useState<string | null>(() =>
+    safeStorageGet('heeler_push_location')
+  );
   const [subscribedEndpoint, setSubscribedEndpoint] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -145,7 +160,7 @@ export function MobileInstallAndPushCard({ activeCounty, locationLabel, viewMode
         throw new Error('Browser returned an incomplete push subscription.');
       }
 
-      const cleanCounty = activeCounty.replace(/\s+County$/i, '').trim() || 'White';
+      const cleanCounty = cleanActiveCounty;
       await api.pushSubscribe({
         endpoint: json.endpoint,
         keys: { p256dh: json.keys.p256dh, auth: json.keys.auth },
@@ -155,11 +170,15 @@ export function MobileInstallAndPushCard({ activeCounty, locationLabel, viewMode
       });
 
       safeStorageSet('heeler_push_scope', nextScope);
+      safeStorageSet('heeler_push_county', cleanCounty);
+      safeStorageSet('heeler_push_location', locationLabel);
       setScope(nextScope);
+      setSubscribedCounty(cleanCounty);
+      setSubscribedLocation(locationLabel);
       setSubscribedEndpoint(json.endpoint);
       setStatusMsg(
         `Lock-screen severe weather alerts enabled for ${locationLabel} (${
-          nextScope === 'statewide_severe' ? `All Arkansas Severe + ${cleanCounty} Co.` : `${cleanCounty} County`
+          nextScope === 'statewide_severe' ? `All Arkansas Severe + ${cleanCounty} ${countyShort}` : `${cleanCounty} ${countyUnit}`
         }).`
       );
     } catch (err) {
@@ -184,6 +203,14 @@ export function MobileInstallAndPushCard({ activeCounty, locationLabel, viewMode
         await sub.unsubscribe().catch(() => {});
       }
       setSubscribedEndpoint(null);
+      setSubscribedCounty(null);
+      setSubscribedLocation(null);
+      try {
+        localStorage.removeItem('heeler_push_county');
+        localStorage.removeItem('heeler_push_location');
+      } catch {
+        // ignore storage errors
+      }
       setStatusMsg('Push notifications disabled for this device.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to disable push notifications.');
@@ -330,10 +357,21 @@ export function MobileInstallAndPushCard({ activeCounty, locationLabel, viewMode
             Get instant push notifications from our self-hosted Rust server for Tornado, Severe Thunderstorm, Flash
             Flood, and Ice/Winter Storm Warnings — zero third-party ad networks or trackers. Currently monitoring:{' '}
             <strong className="text-slate-900 dark:text-white">
-              {locationLabel} ({activeCounty.replace(/\s+County$/i, '')} Co., AR)
+              {locationLabel} ({cleanActiveCounty} {countyShort}, {stateCode})
             </strong>
             .
           </p>
+
+          {subscribedEndpoint &&
+            subscribedCounty &&
+            subscribedCounty.toLowerCase() !== cleanActiveCounty.toLowerCase() && (
+              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+                Push alerts on this device are currently registered for{' '}
+                <strong>{subscribedLocation || subscribedCounty}</strong>. Tap{' '}
+                <strong>Update {countyUnit} / Scope</strong> below to switch alerts to{' '}
+                <strong>{locationLabel}</strong>.
+              </div>
+            )}
 
           {isIos && !isStandalone && (
             <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
@@ -359,7 +397,7 @@ export function MobileInstallAndPushCard({ activeCounty, locationLabel, viewMode
                   : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
               }`}
             >
-              My County Only ({activeCounty.replace(/\s+County$/i, '')} Co.)
+              My {countyUnit} Only ({cleanActiveCounty} {countyShort})
             </button>
             <button
               type="button"

@@ -884,9 +884,20 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 }
             }
 
-            // 2. Refresh spatial precip (1d, 3d, 7d), severe (Days 1-3 + Days 4-8) & Long Range every 3 hours
-            if tick_count % 12 == 0 {
-                let (_, _, dp) = services::ai_analyst::arkansas_time_context();
+            // 2. Stagger heavy Open-Meteo & NOAA jobs across the 12-tick (3-hour) cycle
+            //    so multi-model bursts never collide on tick % 12 == 0 and trigger Open-Meteo 429 cooldowns.
+            //    Slot map (15-min ticks):
+            //      tick % 6 == 0 (0, 6): Top 8 regional Arkansas hubs
+            //      tick % 12 == 1 (or startup cold miss): Spatial Precip (1d/3d/7d) + native 3 km REFS
+            //      tick % 12 == 3 (or startup cold miss): Severe Day 1–3 + Extended Severe Days 4–8
+            //      tick % 12 == 5 (or startup cold miss): Long Range Days 6–14 + 12h Seasonal Outlook
+            //      tick % 12 == 7 (or startup cold miss): Drought + Wildfire/Burn Bans
+            //      tick % 6 == 4 (4, 10): Verification cycle (every 6h via verification_last_run:v1)
+            let (_, _, dp) = services::ai_analyst::arkansas_time_context();
+
+            if tick_count == 0 || tick_count % 12 == 1 {
+                // Pre-warm native 3 km NOAA REFS (14-member storm-scale ensemble) before Precip/Severe
+                let _ = services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir).await;
                 for tf in ["1d", "3d", "7d"] {
                     let key = format!("precip:{}:all:false:{}", tf, dp);
                     if tick_count == 0 && state.cache.get_fresh::<Value>(&key).is_some() {
@@ -896,8 +907,9 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         state.cache.set(&key, &p, 10900);
                     }
                 }
-                // Pre-warm native 3 km NOAA REFS (14-member storm-scale ensemble) before Precip/Severe so visitors get instant cached hits
-                let _ = services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir).await;
+            }
+
+            if tick_count == 0 || tick_count % 12 == 3 {
                 for sev_day in [1u8, 2u8, 3u8] {
                     let sev_key = format!("severe:v3:day{}:false:{}", sev_day, dp);
                     if !(tick_count == 0 && state.cache.get_fresh::<Value>(&sev_key).is_some()) {
@@ -912,6 +924,9 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         state.cache.set(&ext_key, &ext, 10900);
                     }
                 }
+            }
+
+            if tick_count == 0 || tick_count % 12 == 5 {
                 // Pre-warm the 6-hour Long Range Pattern Outlook (Days 6–14) for top Arkansas hubs
                 for lr_hub in ["beebe-ar", "little-rock-ar", "fayetteville-ar"] {
                     let lr_loc = find_location(Some(lr_hub));
@@ -920,6 +935,9 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         (lr_loc.lat / 0.15).round() * 0.15,
                         (lr_loc.lon / 0.15).round() * 0.15
                     );
+                    if tick_count == 0 && state.cache.get_fresh::<models::LongRangeResponse>(&lr_stale_key).is_some() {
+                        continue;
+                    }
                     if let Ok(resp) = services::long_range::build_long_range_outlook(
                         &state.http,
                         &state.cfg,
@@ -956,8 +974,8 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 }
             }
 
-            // 3. Refresh Drought & Arkansas Forestry Wildfire/Burn Bans every 3 hours (every 12th tick)
-            if tick_count % 12 == 0 {
+            // 3. Refresh Drought & Arkansas Forestry Wildfire/Burn Bans every 3 hours (dedicated slot)
+            if tick_count == 0 || tick_count % 12 == 7 {
                 if !(tick_count == 0 && state.cache.get_fresh::<Value>("drought").is_some()) {
                     if let Ok(dr) =
                         services::drought::fetch_drought_map(&state.http, &state.cfg.nws_user_agent)
@@ -979,11 +997,11 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 }
             }
 
-            // 4. Head-to-head Arkansas ASOS verification & Day 1–3 forecast logging every 6 hours.
-            // Only marks the 6h window complete once BOTH NWS and Heeler AI + 6 models are logged
-            // (>= 100 station-day forecasts), so if Open-Meteo was cooling down it catches up automatically on reset!
+            // 4. Head-to-head Arkansas ASOS verification & Day 1–3 forecast logging every 6 hours
+            //    on dedicated off-peak slot (tick % 6 == 4: ticks 4, 10, 16, 22) so it never collides
+            //    with Hubs, Precip, Severe, or Long-Range Open-Meteo fetches.
             if state.cache.get_fresh::<bool>("verification_last_run:v1").is_none()
-                && (tick_count % 2 == 0)
+                && (tick_count % 6 == 4)
             {
                 let (obs_saved, fcsts_saved) = services::verification::run_verification_cycle(
                     &state.http,
@@ -1243,11 +1261,18 @@ async fn home_handler(
         // instantaneously with fresh 5-min live temperatures & alerts while refreshing in a
         // detached background task that cannot be canceled if the client disconnects!
         if !allow_simulate_down {
+            let today_ct_iso = {
+                let now_u = Utc::now();
+                let off = services::solar::us_central_offset_hours_utc(now_u);
+                (now_u + chrono::Duration::hours(off as i64))
+                    .format("%Y-%m-%d")
+                    .to_string()
+            };
             let swr_hit = state
                 .cache
                 .get_stale_with_age::<HomeResponse>(&cache_key)
                 .or_else(|| state.cache.get_latest_by_prefix_with_age::<HomeResponse>(&prefix_key))
-                .filter(|(_, age)| *age <= 43_200);
+                .filter(|(resp, age)| *age <= 43_200 && resp.today.date == today_ct_iso);
             if let Some((mut stale, _)) = swr_hit {
                 let should_spawn = state
                     .home_inflight
@@ -1521,6 +1546,22 @@ async fn resolve_live_obs_for_location(
 }
 
 async fn refresh_live_current_conditions(state: &Arc<AppState>, resp: &mut HomeResponse) {
+    // Prune already-elapsed past hourly slots so cached/SWR responses always start at the current CT hour
+    let now_ct = {
+        let now_u = Utc::now();
+        let off = services::solar::us_central_offset_hours_utc(now_u);
+        now_u + chrono::Duration::hours(off as i64)
+    };
+    let cur_hour_prefix = now_ct.format("%Y-%m-%dT%H:00").to_string();
+    if let Some(first_future) = resp
+        .hourly
+        .iter()
+        .position(|h| h.time_iso.as_str() >= cur_hour_prefix.as_str())
+    {
+        if first_future > 0 && resp.hourly.len() - first_future >= 6 {
+            resp.hourly.drain(0..first_future);
+        }
+    }
     let local_model_temp = resp
         .hourly
         .first()
@@ -1563,8 +1604,15 @@ async fn get_cached_domain_alerts(state: &Arc<AppState>, loc: &LocationSpec) -> 
         }
     };
     for a in &mut alerts {
-        a.local_match = area_matches_county(&a.area_desc, &loc.county)
-            || (!loc.name.is_empty() && area_matches_county(&a.area_desc, &loc.name));
+        a.local_match = services::nws::alert_matches_location(
+            &a.area_desc,
+            &a.sender_name,
+            &a.ugc_codes,
+            &loc.county,
+            &loc.state,
+            &loc.name,
+            &loc.wfo,
+        );
     }
     alerts
 }
@@ -1772,19 +1820,12 @@ fn apply_realtime_bias_nudging(resp: &mut HomeResponse, live_temp_f: f64) -> i32
             chrono::Timelike::hour(&(now_u + chrono::Duration::hours(off as i64)))
         });
     let today_nudge = (delta * 0.35).round().clamp(-2.0, 2.0) as i32;
-    let (nudge_hi, nudge_lo) = if (11..=17).contains(&local_hr) {
-        (today_nudge, 0)
-    } else if local_hr <= 9 || local_hr >= 18 {
-        (0, today_nudge)
-    } else {
-        (0, 0)
-    };
-    if nudge_hi != 0 || nudge_lo != 0 {
-        let adjust_day = |day: &mut models::DailyForecast| {
-            day.high_min_f += nudge_hi;
-            day.high_max_f += nudge_hi;
-            day.low_min_f += nudge_lo;
-            day.low_max_f += nudge_lo;
+    if today_nudge != 0 {
+        let adjust_day = |day: &mut models::DailyForecast, dh: i32, dl: i32| {
+            day.high_min_f += dh;
+            day.high_max_f += dh;
+            day.low_min_f += dl;
+            day.low_max_f += dl;
             if day.low_min_f > day.high_min_f {
                 day.low_min_f = day.high_min_f;
             }
@@ -1792,12 +1833,28 @@ fn apply_realtime_bias_nudging(resp: &mut HomeResponse, live_temp_f: f64) -> i32
                 day.low_max_f = day.high_max_f;
             }
         };
-        adjust_day(&mut resp.today);
-        if let Some(first_day) = resp.weekly.first_mut() {
-            adjust_day(first_day);
+        if (10..=17).contains(&local_hr) {
+            adjust_day(&mut resp.today, today_nudge, 0);
+            if let Some(first_day) = resp.weekly.first_mut() {
+                adjust_day(first_day, today_nudge, 0);
+            }
+            return today_nudge;
+        } else if local_hr <= 9 {
+            adjust_day(&mut resp.today, 0, today_nudge);
+            if let Some(first_day) = resp.weekly.first_mut() {
+                adjust_day(first_day, 0, today_nudge);
+            }
+            return 0;
+        } else if local_hr >= 18 {
+            // Evening persistence informs TONIGHT / TOMORROW MORNING'S low (`weekly[1]`),
+            // NOT today's calendar morning low that already passed 12+ hours ago!
+            if let Some(tmrw) = resp.weekly.get_mut(1) {
+                adjust_day(tmrw, 0, today_nudge);
+            }
+            return 0;
         }
     }
-    nudge_hi
+    0
 }
 
 /// Hours 1–5 Live GOES-19 Daytime Cloud & Fog/Stratus Temperature Nudging:
@@ -1828,7 +1885,23 @@ fn apply_goes_daytime_cloud_nudging(
     }
 
     // Start at Hour 1 (skip Hour 0 which is anchored directly to live ground truth)
+    // and ONLY nudge daytime pre-sunset hours (clouds cool during solar heating, NOT after dark!)
+    let sunset_hr = resp
+        .hourly
+        .iter()
+        .find(|h| h.is_sunset_hour)
+        .and_then(|h| h.time_iso.get(11..13))
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(18);
     for (idx, slot) in resp.hourly.iter_mut().skip(1).take(5).enumerate() {
+        let slot_hr = slot
+            .time_iso
+            .get(11..13)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(12);
+        if slot_hr >= sunset_hr || slot_hr < 7 {
+            continue;
+        }
         let h = idx + 1;
         let decay = (1.0 - (h as f64) / 6.0).max(0.0);
         let nudge = (base_nudge * decay).round() as i32;
@@ -1851,12 +1924,64 @@ fn apply_goes_daytime_cloud_nudging(
     };
     if high_nudge != 0 {
         let obs_floor = resp.current.temp_f.round() as i32;
+        let low_floor = resp.today.low_max_f;
         resp.today.high_min_f += high_nudge;
-        resp.today.high_max_f = (resp.today.high_max_f + high_nudge).max(obs_floor);
-        resp.today.high_min_f = resp.today.high_min_f.min(resp.today.high_max_f - 1);
+        resp.today.high_max_f = (resp.today.high_max_f + high_nudge).max(obs_floor).max(low_floor);
+        resp.today.high_min_f = resp.today.high_min_f.min(resp.today.high_max_f - 1).max(resp.today.low_min_f);
         if let Some(first_day) = resp.weekly.first_mut() {
             first_day.high_min_f = resp.today.high_min_f;
             first_day.high_max_f = resp.today.high_max_f;
+        }
+    }
+}
+
+/// Single-pass mathematical reconciliation ensuring `current`, `today`, `hourly`, and `weekly[0]`
+/// never contradict each other on screen or in the AI briefing prompt.
+fn reconcile_home_forecast(resp: &mut HomeResponse) {
+    let today_date = resp.today.date.clone();
+    let mut today_hr_max = resp.current.temp_f.round() as i32;
+    let mut today_hr_min = resp.current.temp_f.round() as i32;
+    let mut today_hr_max_pop: u8 = 0;
+    let mut saw_today_hr = false;
+    for h in &resp.hourly {
+        if h.time_iso.starts_with(&today_date) {
+            saw_today_hr = true;
+            today_hr_max = today_hr_max.max(h.temp_max_f);
+            today_hr_min = today_hr_min.min(h.temp_min_f);
+            today_hr_max_pop = today_hr_max_pop.max(h.precip_chance_pct);
+        }
+    }
+    if saw_today_hr {
+        if resp.today.high_max_f < today_hr_max {
+            resp.today.high_max_f = today_hr_max;
+            resp.today.high_min_f = resp.today.high_min_f.min(resp.today.high_max_f - 1);
+        }
+        if resp.today.low_min_f > today_hr_min {
+            resp.today.low_min_f = today_hr_min;
+            resp.today.low_max_f = resp.today.low_max_f.max(resp.today.low_min_f + 1);
+        }
+        if resp.today.precip_chance_pct < today_hr_max_pop {
+            resp.today.precip_chance_pct = today_hr_max_pop;
+        }
+    }
+    if resp.today.high_min_f > resp.today.high_max_f {
+        resp.today.high_min_f = resp.today.high_max_f - 1;
+    }
+    if resp.today.low_min_f > resp.today.low_max_f {
+        resp.today.low_max_f = resp.today.low_min_f + 1;
+    }
+    if resp.today.low_max_f > resp.today.high_max_f {
+        resp.today.low_max_f = resp.today.high_max_f;
+        resp.today.low_min_f = resp.today.low_min_f.min(resp.today.low_max_f);
+    }
+    // Keep weekly[0] synchronized with today
+    if let Some(first_day) = resp.weekly.first_mut() {
+        if first_day.date == resp.today.date {
+            first_day.high_min_f = resp.today.high_min_f;
+            first_day.high_max_f = resp.today.high_max_f;
+            first_day.low_min_f = resp.today.low_min_f;
+            first_day.low_max_f = resp.today.low_max_f;
+            first_day.precip_chance_pct = resp.today.precip_chance_pct;
         }
     }
 }
@@ -1973,10 +2098,133 @@ async fn build_home_forecast(
                 ens.storm_end.clone(),
             );
 
+            let cached_refs = services::refs::get_cached_refs(&state.cache);
+            let cached_goes = services::goes::get_cached_goes(&state.cache);
+
+            // Build preliminary HomeResponse & apply live obs + GOES nudging + reconciliation FIRST
+            // so the AI meteorologist reads the EXACT final numbers displayed on screen!
+            let mut current = ens.current;
+            if let Some(ref lbl) = obs_station_label {
+                current.observation_station = lbl.clone();
+            }
+            if current.temp_f >= 75.0 || ens.today.high_max_f >= 78 {
+                if let Some((hr_lv, hr_lbl, wbgt)) = services::nws::fetch_nws_heat_wbgt(
+                    &state.http,
+                    &state.cache,
+                    &state.cfg.nws_user_agent,
+                    &loc,
+                )
+                .await
+                {
+                    current.heat_risk_level = hr_lv;
+                    current.heat_risk_label = hr_lbl;
+                    current.wbgt_f = wbgt;
+                }
+            }
+
+            let mut home_resp = HomeResponse {
+                location: loc.clone(),
+                meta: FailoverMeta {
+                    source_mode: "heeler_ai".into(),
+                    ai_active: true,
+                    ai_model: None,
+                    fallback_reason: None,
+                    generated_at: Utc::now().to_rfc3339(),
+                    models_used: Vec::new(),
+                },
+                alerts: alerts.clone(),
+                current,
+                today: ens.today,
+                hourly: ens.hourly,
+                weekly: ens.weekly,
+                severe_summary: severe_summary.clone(),
+                ai_briefing: AiBriefing {
+                    headline: String::new(),
+                    summary: String::new(),
+                    model_reasoning: String::new(),
+                    special_events: Vec::new(),
+                    confidence_note: String::new(),
+                },
+                model_weights: ens.model_weights.clone(),
+                on_this_day: prewarmed_history,
+            };
+
+            let local_model_temp = home_resp
+                .hourly
+                .first()
+                .map(|h| (h.temp_min_f + h.temp_max_f) as f64 / 2.0);
+            let local_model_wind = home_resp.hourly.first().map(|h| h.wind_mph as f64);
+            if let Some((refined_obs, refined_lbl)) = resolve_live_obs_for_location(
+                state,
+                &home_resp.location,
+                local_model_temp,
+                local_model_wind,
+            )
+            .await
+            {
+                let prior_high_nudge = if let Some(live_t) = refined_obs.temp_f {
+                    apply_realtime_bias_nudging(&mut home_resp, live_t)
+                } else {
+                    0
+                };
+                apply_live_obs_overlay(&mut home_resp, &refined_obs, Some(&refined_lbl));
+                if let Some(ref goes_snap) = cached_goes {
+                    apply_goes_daytime_cloud_nudging(
+                        &mut home_resp,
+                        goes_snap,
+                        prior_high_nudge,
+                    );
+                }
+            }
+            reconcile_home_forecast(&mut home_resp);
+
+            // Derive Tonight's Upcoming Low strictly aligned with tomorrow morning's calibrated
+            // ML-MOS daily low (`weekly[1]`) so the AI briefing ALWAYS matches the 7-day forecast card
+            // and never confuses today's already-passed morning low with tonight's temperature!
+            let now_ct_hr = {
+                let now_u = Utc::now();
+                let off = services::solar::us_central_offset_hours_utc(now_u);
+                chrono::Timelike::hour(&(now_u + chrono::Duration::hours(off as i64)))
+            };
+            let tonight_low = home_resp
+                .weekly
+                .get(1)
+                .map(|d| (d.low_min_f, d.low_max_f))
+                .or_else(|| {
+                    let mut lo_min = i32::MAX;
+                    let mut lo_max = i32::MAX;
+                    for h in &home_resp.hourly {
+                        let hr = h.time_iso.get(11..13).and_then(|s| s.parse::<u32>().ok()).unwrap_or(12);
+                        if hr >= 18 || hr <= 8 {
+                            lo_min = lo_min.min(h.temp_min_f);
+                            lo_max = lo_max.min(h.temp_max_f);
+                        }
+                    }
+                    if lo_min < i32::MAX {
+                        Some((lo_min, lo_max.max(lo_min + 1)))
+                    } else {
+                        None
+                    }
+                });
+            let tomorrow_high = home_resp.weekly.get(1).map(|d| (d.high_min_f, d.high_max_f));
+            let local_alert_labels: Vec<String> = home_resp
+                .alerts
+                .iter()
+                .filter(|a| a.local_match)
+                .take(4)
+                .map(|a| {
+                    if a.headline.is_empty() {
+                        a.event.clone()
+                    } else {
+                        format!("{} ({})", a.event, a.headline)
+                    }
+                })
+                .collect();
+
             let (_, _, dp_tag) = services::ai_analyst::arkansas_time_context();
             let rag_chunks = state
                 .rag
-                .retrieve_for_forecast(&loc, &ens.today, &severe_summary, dp_tag, 3);
+                .retrieve_for_forecast(&loc, &home_resp.today, &severe_summary, dp_tag, 3);
             let mut rag_context = state.rag.format_prompt_context(&rag_chunks);
             if let Some(ref sounding) = raob {
                 let raob_line = format!(
@@ -1986,9 +2234,8 @@ async fn build_home_forecast(
                 rag_context = format!("{}{}", raob_line, rag_context);
             }
 
-            let cached_refs = services::refs::get_cached_refs(&state.cache);
             if let Some(ref snap) = cached_refs {
-                if let Some(storm_note) = snap.ai_home_storm_note(&loc.id) {
+                if let Some(storm_note) = snap.ai_home_storm_note_at(&loc.id, loc.lat, loc.lon) {
                     rag_context = format!(
                         "ACTIVE 3 KM STORM-SCALE ENSEMBLE SIGNAL (NOAA REFS): {}\n{}",
                         storm_note, rag_context
@@ -1996,16 +2243,21 @@ async fn build_home_forecast(
                 }
             }
 
-            if let Some(nowcast_snap) = services::nowcast::get_cached_nowcast(&state.cache) {
-                if let Some(nowcast_note) = nowcast_snap.ai_nowcast_note() {
-                    rag_context = format!(
-                        "LIVE 0-2 HR AI RADAR NOWCAST (HEELER NEXRAD): {}\n{}",
-                        nowcast_note, rag_context
-                    );
+            // Only include statewide radar nowcast in a city's Home briefing when this town
+            // has meaningful precipitation/storm odds (prevents distant storms bleeding into dry cities)
+            if home_resp.today.precip_chance_pct >= 20
+                || home_resp.hourly.iter().take(4).any(|h| h.precip_chance_pct >= 20)
+            {
+                if let Some(nowcast_snap) = services::nowcast::get_cached_nowcast(&state.cache) {
+                    if let Some(nowcast_note) = nowcast_snap.ai_nowcast_note() {
+                        rag_context = format!(
+                            "LIVE 0-2 HR AI RADAR NOWCAST (HEELER NEXRAD): {}\n{}",
+                            nowcast_note, rag_context
+                        );
+                    }
                 }
             }
 
-            let cached_goes = services::goes::get_cached_goes(&state.cache);
             if let Some(ref goes_snap) = cached_goes {
                 if let Some(goes_note) = goes_snap.ai_satellite_note(loc.lat, loc.lon) {
                     rag_context = format!(
@@ -2015,45 +2267,51 @@ async fn build_home_forecast(
                 }
             }
 
+            let home_ai_ctx = services::ai_analyst::HomeAiContext {
+                current: &home_resp.current,
+                tonight_low,
+                tomorrow_high,
+                local_alerts: &local_alert_labels,
+                local_hour_ct: now_ct_hr,
+            };
+
             match services::ai_analyst::synthesize_daily_briefing(
                 &state.http,
                 &effective_cfg,
                 &loc,
-                &ens.today,
+                &home_resp.today,
                 &severe_summary,
-                &ens.model_weights,
+                &home_resp.model_weights,
                 afd.as_deref(),
                 if rag_context.is_empty() {
                     None
                 } else {
                     Some(rag_context.as_str())
                 },
+                Some(&home_ai_ctx),
             )
             .await
             {
                 Ok((mut ai_briefing, ai_model_used)) => {
-                    let mut today = ens.today;
                     for ev in &ai_briefing.special_events {
-                        if !today.special_events.contains(ev) {
-                            today.special_events.push(ev.clone());
+                        if !home_resp.today.special_events.contains(ev) {
+                            home_resp.today.special_events.push(ev.clone());
                         }
                     }
                     if ai_briefing.special_events.is_empty() {
-                        ai_briefing.special_events = today.special_events.clone();
+                        ai_briefing.special_events = home_resp.today.special_events.clone();
                     }
 
                     state.cache.archive_forecast(
                         &loc.id,
-                        &today.date,
+                        &home_resp.today.date,
                         "heeler_ai",
-                        today.high_min_f,
-                        today.high_max_f,
-                        today.low_min_f,
-                        today.low_max_f,
-                        today.precip_chance_pct,
+                        home_resp.today.high_min_f,
+                        home_resp.today.high_max_f,
+                        home_resp.today.low_min_f,
+                        home_resp.today.low_max_f,
+                        home_resp.today.precip_chance_pct,
                     );
-
-                    let on_this_day = prewarmed_history;
 
                     let mut models_used = match data_tier {
                         "nws_grid" => vec!["NOAA NDFD/NBM Direct Grid (Tier-2 Backup)".into()],
@@ -2092,74 +2350,10 @@ async fn build_home_forecast(
                     }
                     models_used.push(format!("Local AI ({})", ai_model_used));
 
-                    let mut current = ens.current;
-                    if let Some(ref lbl) = obs_station_label {
-                        current.observation_station = lbl.clone();
-                    }
-                    if current.temp_f >= 75.0 || today.high_max_f >= 78 {
-                        if let Some((hr_lv, hr_lbl, wbgt)) = services::nws::fetch_nws_heat_wbgt(
-                            &state.http,
-                            &state.cache,
-                            &state.cfg.nws_user_agent,
-                            &loc,
-                        )
-                        .await
-                        {
-                            current.heat_risk_level = hr_lv;
-                            current.heat_risk_label = hr_lbl;
-                            current.wbgt_f = wbgt;
-                        }
-                    }
+                    home_resp.meta.ai_model = Some(ai_model_used);
+                    home_resp.meta.models_used = models_used;
+                    home_resp.ai_briefing = ai_briefing;
 
-                    let mut home_resp = HomeResponse {
-                        location: loc,
-                        meta: FailoverMeta {
-                            source_mode: "heeler_ai".into(),
-                            ai_active: true,
-                            ai_model: Some(ai_model_used),
-                            fallback_reason: None,
-                            generated_at: Utc::now().to_rfc3339(),
-                            models_used,
-                        },
-                        alerts,
-                        current,
-                        today,
-                        hourly: ens.hourly,
-                        weekly: ens.weekly,
-                        severe_summary,
-                        ai_briefing,
-                        model_weights: ens.model_weights,
-                        on_this_day,
-                    };
-                    // Apply distance-aware rural IDW + local gridded model terrain & calm-stall wind recovery
-                    let local_model_temp = home_resp
-                        .hourly
-                        .first()
-                        .map(|h| (h.temp_min_f + h.temp_max_f) as f64 / 2.0);
-                    let local_model_wind = home_resp.hourly.first().map(|h| h.wind_mph as f64);
-                    if let Some((refined_obs, refined_lbl)) = resolve_live_obs_for_location(
-                        state,
-                        &home_resp.location,
-                        local_model_temp,
-                        local_model_wind,
-                    )
-                    .await
-                    {
-                        let prior_high_nudge = if let Some(live_t) = refined_obs.temp_f {
-                            apply_realtime_bias_nudging(&mut home_resp, live_t)
-                        } else {
-                            0
-                        };
-                        // Overlay live obs first so GOES daytime cloud nudging floors against real live temp
-                        apply_live_obs_overlay(&mut home_resp, &refined_obs, Some(&refined_lbl));
-                        if let Some(ref goes_snap) = cached_goes {
-                            apply_goes_daytime_cloud_nudging(
-                                &mut home_resp,
-                                goes_snap,
-                                prior_high_nudge,
-                            );
-                        }
-                    }
                     if !simulate_ai_down {
                         services::verification::log_home_hourly_predictions(
                             &state.cache,
@@ -2366,9 +2560,15 @@ async fn build_precip_response(
             (res, true)
         }
     };
-    let refs_snap = services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir)
-        .await
-        .ok();
+    // Only attach 24-hour Day-1 REFS storm-scale QPF/FFRI on the `1d` timeframe
+    // (never inject Day-1 REFS rain totals into 3d/7d/ice/sleet AI discussions!)
+    let refs_snap = if tf == "1d" {
+        services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir)
+            .await
+            .ok()
+    } else {
+        None
+    };
     if let Some(ref snap) = refs_snap {
         for p in &mut points {
             if let Some(cm) = snap.cities.get(&p.id) {
@@ -2381,10 +2581,14 @@ async fn build_precip_response(
         }
     }
     let refs_precip_summary = refs_snap.as_ref().map(|s| s.precip_summary());
-    let refs_precip_note = refs_snap
-        .as_ref()
-        .map(|s| format!(" {}", s.ai_precip_facts()))
-        .unwrap_or_default();
+    let refs_precip_note = if tf == "1d" && (pt == "all" || pt == "rain") {
+        refs_snap
+            .as_ref()
+            .map(|s| format!(" {}", s.ai_precip_facts()))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let nowcast_precip_note = if tf == "1d" {
         let mut s = services::nowcast::get_cached_nowcast(&state.cache)
             .and_then(|n| n.ai_nowcast_note())
@@ -2683,9 +2887,10 @@ fn evaluate_extended_hour_ingredients(
     (instab * shear_f * moist_f * 85.0 + pcp_boost).clamp(0.0, 100.0)
 }
 
-fn format_ct_hour_window(peak_hr: usize) -> String {
-    let start = peak_hr.saturating_sub(2);
-    let end = (peak_hr + 2).min(23);
+fn format_ct_hour_window(peak_ct_hr: usize) -> String {
+    let ct = peak_ct_hr % 24;
+    let start = (ct + 22) % 24;
+    let end = (ct + 2) % 24;
     let fmt_h = |h: usize| -> String {
         let h12 = match h % 12 {
             0 => 12,
@@ -2952,7 +3157,8 @@ async fn fetch_open_meteo_9d_severe(
     }
 }
 
-/// Parses SPC GeoJSON `valid` (`YYYYMMDDHHMM` UTC) into its exact convective-day start date (`YYYY-MM-DD`).
+/// Parses SPC GeoJSON `valid` (`YYYYMMDDHHMM` UTC) into its exact `12Z–12Z` convective-day start date (`YYYY-MM-DD`).
+/// Handles evening `0100Z`/`0600Z` Day 1 issuances cleanly (`HH < 12` belongs to the prior UTC calendar day!).
 fn extract_spc_valid_date_iso(geojson: &Value) -> Option<String> {
     let feats = geojson.get("features")?.as_array()?;
     for f in feats {
@@ -2963,7 +3169,17 @@ fn extract_spc_valid_date_iso(geojson: &Value) -> Option<String> {
             .and_then(|v| v.as_str())?
             .trim();
         if raw.len() >= 8 && raw.as_bytes()[..8].iter().all(|b| b.is_ascii_digit()) {
-            return Some(format!("{}-{}-{}", &raw[0..4], &raw[4..6], &raw[6..8]));
+            let y: i32 = raw[0..4].parse().ok()?;
+            let m: u32 = raw[4..6].parse().ok()?;
+            let d: u32 = raw[6..8].parse().ok()?;
+            let mut date = chrono::NaiveDate::from_ymd_opt(y, m, d)?;
+            if raw.len() >= 10 && raw.as_bytes()[8..10].iter().all(|b| b.is_ascii_digit()) {
+                let hh: u32 = raw[8..10].parse().unwrap_or(12);
+                if hh < 12 {
+                    date -= chrono::Duration::days(1);
+                }
+            }
+            return Some(date.format("%Y-%m-%d").to_string());
         }
     }
     None
@@ -3110,10 +3326,12 @@ async fn build_severe_extended_response(
                 "None"
             };
 
+            // `best_hr` is an offset from 06:00 CT (convective day start), so convert to clock CT hour!
+            let peak_ct_hr = best_hr.map(|rel| (6 + rel) % 24);
             let nocturnal_risk = combined >= 10
-                && best_hr.map(|h| h >= 20 || h <= 5).unwrap_or(false);
+                && peak_ct_hr.map(|h| h >= 20 || h <= 5).unwrap_or(false);
             let peak_window = if combined >= 5 {
-                best_hr.map(format_ct_hour_window)
+                peak_ct_hr.map(format_ct_hour_window)
             } else {
                 None
             };
@@ -3563,7 +3781,9 @@ async fn long_range_seasonal_handler(
                                 )
                                 .await
                                 {
-                                    bg_state.cache.set(stale_key, &resp, 172_800);
+                                    if resp.one_month.member_count > 0 || resp.three_month.member_count > 0 {
+                                        bg_state.cache.set(stale_key, &resp, 172_800);
+                                    }
                                 }
                             });
                         } else if let Ok(mut s) = state.home_inflight.lock() {
@@ -3612,32 +3832,55 @@ async fn long_range_seasonal_handler(
 }
 
 fn extract_domain_freezing_level_ft(state: &Arc<AppState>, day: u8) -> Option<i32> {
-    let raw = state
-        .cache
-        .get_fresh::<Value>("om_spatial_severe:v2")
-        .or_else(|| state.cache.get_stale::<Value>("om_spatial_severe:v2"))?;
-    let entries = raw.as_array()?;
     let (start_hr, end_hr) = match day {
         1 => (0usize, 24usize),
         2 => (24usize, 48usize),
         _ => return None,
     };
-    let mut sum_m = 0.0_f64;
+    // Read from spatial severe cache OR live central-AR deterministic hub cache (`om_det:v4:*`)
+    // and check `hourly_units` (`"ft"` vs `"m"`) so Open-Meteo feet are NEVER triple-multiplied by 3.28084!
+    let mut entries: Vec<Value> = Vec::new();
+    for key in [
+        "om_spatial_severe:v2",
+        "om_det:v4:34.75:-92.25",
+        "om_det:v4:35.05:-91.90",
+        "om_det:v4:36.05:-94.15",
+    ] {
+        if let Some(raw) = state
+            .cache
+            .get_fresh::<Value>(key)
+            .or_else(|| state.cache.get_stale::<Value>(key))
+        {
+            if let Some(arr) = raw.as_array() {
+                entries.extend(arr.iter().cloned());
+            } else if raw.is_object() {
+                entries.push(raw);
+            }
+        }
+    }
+    let mut sum_ft = 0.0_f64;
     let mut count = 0usize;
-    for entry in entries {
+    for entry in &entries {
         let Some(h) = entry.get("hourly").and_then(|v| v.as_object()) else {
             continue;
         };
+        let units = entry.get("hourly_units").and_then(|v| v.as_object());
         for (k, v) in h {
             if !k.starts_with("freezing_level_height") {
                 continue;
             }
+            let unit_is_m = units
+                .and_then(|u| u.get(k))
+                .and_then(|u| u.as_str())
+                .map(|s| s.eq_ignore_ascii_case("m"))
+                .unwrap_or(false);
             if let Some(arr) = v.as_array() {
                 let hi = end_hr.min(arr.len());
                 for item in arr.iter().take(hi).skip(start_hr.min(hi)) {
-                    if let Some(m) = item.as_f64() {
-                        if (0.0..=10000.0).contains(&m) {
-                            sum_m += m;
+                    if let Some(raw_v) = item.as_f64().filter(|x| x.is_finite()) {
+                        let ft = if unit_is_m { raw_v * 3.28084 } else { raw_v };
+                        if (0.0..=24_000.0).contains(&ft) {
+                            sum_ft += ft;
                             count += 1;
                         }
                     }
@@ -3648,7 +3891,7 @@ fn extract_domain_freezing_level_ft(state: &Arc<AppState>, day: u8) -> Option<i3
     if count == 0 {
         return None;
     }
-    let avg_ft = (sum_m / count as f64) * 3.28084;
+    let avg_ft = sum_ft / count as f64;
     Some(((avg_ft / 100.0).round() * 100.0) as i32)
 }
 
@@ -4040,8 +4283,6 @@ async fn build_severe_response(
     }
 
     let max_t = points.iter().map(|p| p.tornado_prob_pct).max().unwrap_or(0);
-    let max_w = points.iter().map(|p| p.wind_prob_pct).max().unwrap_or(0);
-    let max_h = points.iter().map(|p| p.hail_prob_pct).max().unwrap_or(0);
     let max_cape = points.iter().map(|p| p.peak_cape_jkg).max().unwrap_or(0);
     let max_gust = points.iter().map(|p| p.peak_gust_mph).max().unwrap_or(0);
     let freezing_level_ft = ucar_frz_ft.or_else(|| extract_domain_freezing_level_ft(state, day));
@@ -4165,7 +4406,7 @@ async fn build_severe_response(
         hslc_risk,
         nocturnal_tornado_risk,
         significant_severe,
-        significant_hazards,
+        significant_hazards: significant_hazards.clone(),
         environment_note,
     });
 
@@ -4209,6 +4450,46 @@ async fn build_severe_response(
         .unwrap_or_else(|| base_day_ct + chrono::Duration::days((day as i64) - 1));
     let target_day_label = target_date.format("%A, %b %-d").to_string();
 
+    // Compute Arkansas-specific maxima separately from border-buffer cities so AI wording
+    // never describes a 50-mile border-state signal as "across Arkansas", and include Official SPC
+    // category, Hatched Significant Severe, HSLC/SRH, freezing level, and nocturnal risk!
+    let spc_rank = |cat: &str| -> u8 {
+        match cat {
+            "HIGH" => 6,
+            "MDT" => 5,
+            "ENH" => 4,
+            "SLGT" => 3,
+            "MRGL" => 2,
+            "TSTM" => 1,
+            _ => 0,
+        }
+    };
+    let ar_pts: Vec<&SeverePoint> = points.iter().filter(|p| p.in_arkansas).collect();
+    let ar_max_t = ar_pts.iter().map(|p| p.tornado_prob_pct).max().unwrap_or(0);
+    let ar_max_w = ar_pts.iter().map(|p| p.wind_prob_pct).max().unwrap_or(0);
+    let ar_max_h = ar_pts.iter().map(|p| p.hail_prob_pct).max().unwrap_or(0);
+    let ar_spc_cat = ar_pts
+        .iter()
+        .max_by_key(|p| spc_rank(&p.spc_category))
+        .map(|p| p.spc_category.as_str())
+        .unwrap_or("NONE");
+    let sig_str = if significant_severe {
+        format!(" Official SPC Hatched Significant Severe: {}.", significant_hazards.join(", "))
+    } else {
+        String::new()
+    };
+    let diag_str = format!(
+        "{}{}{}{}",
+        freezing_level_ft
+            .map(|f| format!(" Freezing level ~{} ft.", f))
+            .unwrap_or_default(),
+        srh_0_1km
+            .map(|s| format!(" 0-1 km SRH {} m²/s².", s))
+            .unwrap_or_default(),
+        if hslc_risk { " High-Shear Low-CAPE (HSLC) tornado potential active." } else { "" },
+        if nocturnal_tornado_risk { " Nocturnal/after-dark tornado window present." } else { "" },
+    );
+
     let facts = if day == 1 {
         let raob_note = klzk_raob
             .as_ref()
@@ -4224,18 +4505,35 @@ async fn build_severe_response(
             nowcast_note.push_str(&format!(" Live GOES-19 satellite & GLM lightning: {}", g_note));
         }
         format!(
-            "Day 1 ({}) Severe Outlook across Arkansas: Independent Heeler peak probabilities Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph. Active SPC Mesoscale Discussions: {}.{}{}{}",
-            target_day_label, max_t, max_w, max_h, max_cape, max_gust, mesoscale_discussions.len(), raob_note, refs_severe_note, nowcast_note
+            "Day 1 ({}) Severe Outlook across Arkansas: Official NOAA SPC max category {}.{} Independent Heeler Arkansas peak probabilities Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph.{} Active SPC Mesoscale Discussions: {}.{}{}{}",
+            target_day_label, ar_spc_cat, sig_str, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, diag_str, mesoscale_discussions.len(), raob_note, refs_severe_note, nowcast_note
         )
     } else if day == 3 {
         format!(
-            "Day 3 ({}) Severe Outlook across Arkansas (valid {}, NOT today): Independent Heeler 3-Center Ensemble peak combined severe probability {}% (peak CAPE {} J/kg, peak gusts {} mph), compared alongside Official NOAA SPC Day 3 outlook.",
-            target_day_label, target_day_label, max_w, max_cape, max_gust
+            "Day 3 ({}) Severe Outlook across Arkansas (valid {}): Official NOAA SPC Day 3 max category {}.{} Independent Heeler 3-Center Ensemble peak combined severe probability in Arkansas {}% (peak CAPE {} J/kg, peak gusts {} mph).{}",
+            target_day_label, target_day_label, ar_spc_cat, sig_str, ar_max_w, max_cape, max_gust, diag_str
         )
     } else {
         format!(
-            "Day 2 ({}) Severe Outlook across Arkansas (valid {}, NOT today): Independent Heeler 3-Center Ensemble peak Tornado {}%, Wind {}%, Hail {}% (peak CAPE {} J/kg, peak gusts {} mph), compared alongside Official NOAA SPC Day 2 outlook.{}",
-            target_day_label, target_day_label, max_t, max_w, max_h, max_cape, max_gust, refs_severe_note
+            "Day 2 ({}) Severe Outlook across Arkansas (valid {}): Official NOAA SPC Day 2 max category {}.{} Independent Heeler 3-Center Ensemble Arkansas peak Tornado {}%, Wind {}%, Hail {}% (peak CAPE {} J/kg, peak gusts {} mph).{}{}",
+            target_day_label, target_day_label, ar_spc_cat, sig_str, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, diag_str, refs_severe_note
+        )
+    };
+
+    let clean_fallback = if ar_max_t == 0 && ar_max_w == 0 && ar_max_h == 0 && spc_rank(ar_spc_cat) <= 1 {
+        format!(
+            "For Day {} ({}), conditions across Arkansas look quiet with no organized severe thunderstorm threat (Official SPC: {}; Heeler Ensemble: 0%).",
+            day, target_day_label, ar_spc_cat
+        )
+    } else if day == 3 {
+        format!(
+            "For Day 3 ({}), Official NOAA SPC lists {} across Arkansas while Heeler's 3-Center Ensemble peaks at {}% combined severe potential (CAPE up to {} J/kg, gusts up to {} mph).{}",
+            target_day_label, ar_spc_cat, ar_max_w, max_cape, max_gust, sig_str
+        )
+    } else {
+        format!(
+            "For Day {} ({}), Official NOAA SPC lists {} across Arkansas while Heeler's independent ensemble peaks at Tornado {}%, Wind {}%, Hail {}% (CAPE up to {} J/kg, gusts up to {} mph).{}",
+            day, target_day_label, ar_spc_cat, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, sig_str
         )
     };
 
@@ -4250,7 +4548,7 @@ async fn build_severe_response(
         {
             Ok(txt) => (txt, true, "heeler_ai".to_string(), None),
             Err(e) => (
-                facts,
+                clean_fallback,
                 false,
                 "nws_failover".to_string(),
                 Some(format!(
@@ -5097,7 +5395,15 @@ fn spawn_push_alert_dispatcher(state: Arc<AppState>) {
                         && ev_lc.contains("tornado warning");
 
                     for sub in &subs {
-                        let matches_county = area_matches_county(&alert.area_desc, &sub.county);
+                        let matches_county = services::nws::alert_matches_location(
+                            &alert.area_desc,
+                            &alert.sender_name,
+                            &alert.ugc_codes,
+                            &sub.county,
+                            "AR",
+                            "",
+                            "LZK",
+                        );
 
                         let should_send = if sub.alert_scope == "statewide_severe" {
                             is_severe || is_iem_backup_tornado || (matches_county && is_watch_or_warn)

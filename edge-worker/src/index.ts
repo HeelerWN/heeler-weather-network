@@ -1,13 +1,12 @@
 /**
- * Heeler Weather Network — Cloudflare Edge Caching & Redundant NWS Failover Worker
+ * Heeler Weather Network — Cloudflare Edge Caching, Security, SEO SSR & Redundant NWS Failover Worker
  *
- * 1. Primary Path: Proxies requests to your home Fedora 45 Rust + Local FOSS Ollama origin
- *    (via Cloudflare Tunnel) with route-aware Cloudflare Edge Caching so viral severe-weather
- *    traffic never overwhelms your home internet connection.
- * 2. Automatic Edge Failover Path: If your home workstation loses power, internet, or Ollama
- *    stalls, this Worker seamlessly fails over at Cloudflare's edge directly to official
- *    NOAA/NWS (api.weather.gov) with full location resolution, hourly/7-day forecasts, and
- *    storm-based GeoJSON warning polygons so Heeler Weather Network NEVER goes dark.
+ * 1. Primary Path: Proxies requests to the home Rust + Local FOSS Ollama origin (via Cloudflare Tunnel)
+ *    with route-aware Cloudflare Edge Caching, in-isolate singleflight coalescing, and Stale-If-Error
+ *    backup so viral severe-weather traffic never overwhelms the home internet connection.
+ * 2. Automatic Edge Failover Path: If the home workstation loses power or internet, this Worker
+ *    seamlessly fails over at Cloudflare's edge directly to official NOAA/NWS (api.weather.gov) across
+ *    all 49 domain hubs + static county GeoJSON so Heeler Weather Network NEVER goes dark.
  */
 
 export interface Env {
@@ -17,6 +16,11 @@ export interface Env {
   ASSETS?: { fetch(input: Request | string): Promise<Response> };
 }
 
+interface ExecutionContext {
+  waitUntil(promise: Promise<unknown>): void;
+  passThroughOnException?(): void;
+}
+
 interface SeoRouteMeta {
   title: string;
   description: string;
@@ -24,6 +28,21 @@ interface SeoRouteMeta {
   h1: string;
   intro: string;
   jsonLd: Record<string, unknown>;
+  status?: number;
+  noindex?: boolean;
+  weatherSlug?: string;
+}
+
+interface HubMeta {
+  name: string;
+  state: string;
+  county: string;
+  lat: number;
+  lon: number;
+  wfo: string;
+  asos: string;
+  in_arkansas: boolean;
+  region: string;
 }
 
 const SITE_ORIGIN = "https://heelerwn.com";
@@ -51,6 +70,86 @@ const SPECIAL_CITY_TOKENS: Record<string, string> = {
   eldorado: "El Dorado",
 };
 
+const WFO_NEXRAD_LABEL: Record<string, string> = {
+  LZK: "NWS Little Rock (KLZK)",
+  TSA: "NWS Tulsa (KSRX)",
+  MEG: "NWS Memphis (KNQA)",
+  SHV: "NWS Shreveport (KSHV)",
+  SGF: "NWS Springfield (KSGF)",
+  JAN: "NWS Jackson (KDGX)",
+  PAH: "NWS Paducah (KPAH)",
+};
+
+// All 49 backend domain_locations() synced 1:1 with backend-rs/src/config.rs
+const HUB_COORDS: Record<string, HubMeta> = {
+  "beebe-ar": { name: "Beebe", state: "AR", county: "White", lat: 35.0864, lon: -91.9043, wfo: "LZK", asos: "KSRC", in_arkansas: true, region: "Central AR" },
+  "little-rock-ar": { name: "Little Rock", state: "AR", county: "Pulaski", lat: 34.7465, lon: -92.2896, wfo: "LZK", asos: "KLIT", in_arkansas: true, region: "Central AR" },
+  "north-little-rock-ar": { name: "North Little Rock", state: "AR", county: "Pulaski", lat: 34.7695, lon: -92.2671, wfo: "LZK", asos: "KORK", in_arkansas: true, region: "Central AR" },
+  "conway-ar": { name: "Conway", state: "AR", county: "Faulkner", lat: 35.0887, lon: -92.4421, wfo: "LZK", asos: "KCXW", in_arkansas: true, region: "Central AR" },
+  "searcy-ar": { name: "Searcy", state: "AR", county: "White", lat: 35.2506, lon: -91.7363, wfo: "LZK", asos: "KSRC", in_arkansas: true, region: "Central AR" },
+  "cabot-ar": { name: "Cabot", state: "AR", county: "Lonoke", lat: 34.9745, lon: -92.0165, wfo: "LZK", asos: "KLRF", in_arkansas: true, region: "Central AR" },
+  "jacksonville-ar": { name: "Jacksonville", state: "AR", county: "Pulaski", lat: 34.8662, lon: -92.1101, wfo: "LZK", asos: "KLRF", in_arkansas: true, region: "Central AR" },
+  "benton-ar": { name: "Benton", state: "AR", county: "Saline", lat: 34.5645, lon: -92.5868, wfo: "LZK", asos: "KSUZ", in_arkansas: true, region: "Central AR" },
+  "heber-springs-ar": { name: "Heber Springs", state: "AR", county: "Cleburne", lat: 35.4915, lon: -92.0327, wfo: "LZK", asos: "KSRC", in_arkansas: true, region: "North Central AR" },
+  "morrilton-ar": { name: "Morrilton", state: "AR", county: "Conway", lat: 35.1512, lon: -92.7421, wfo: "LZK", asos: "KBDQ", in_arkansas: true, region: "AR River Valley" },
+  "hot-springs-ar": { name: "Hot Springs", state: "AR", county: "Garland", lat: 34.5037, lon: -93.0552, wfo: "LZK", asos: "KHOT", in_arkansas: true, region: "Ouachitas" },
+  "malvern-ar": { name: "Malvern", state: "AR", county: "Hot Spring", lat: 34.3623, lon: -92.8130, wfo: "LZK", asos: "KHOT", in_arkansas: true, region: "Central AR" },
+  "arkadelphia-ar": { name: "Arkadelphia", state: "AR", county: "Clark", lat: 34.1209, lon: -93.0538, wfo: "LZK", asos: "KADF", in_arkansas: true, region: "Southwest AR" },
+  "mena-ar": { name: "Mena", state: "AR", county: "Polk", lat: 34.5862, lon: -94.2397, wfo: "LZK", asos: "KMEZ", in_arkansas: true, region: "West AR / Ouachitas" },
+  "de-queen-ar": { name: "De Queen", state: "AR", county: "Sevier", lat: 34.0379, lon: -94.3413, wfo: "SHV", asos: "KDEQ", in_arkansas: true, region: "Southwest AR" },
+  "hope-ar": { name: "Hope", state: "AR", county: "Hempstead", lat: 33.6671, lon: -93.5916, wfo: "SHV", asos: "KTXK", in_arkansas: true, region: "Southwest AR" },
+  "texarkana-ar": { name: "Texarkana", state: "AR", county: "Miller", lat: 33.4418, lon: -94.0377, wfo: "SHV", asos: "KTXK", in_arkansas: true, region: "Southwest AR" },
+  "camden-ar": { name: "Camden", state: "AR", county: "Ouachita", lat: 33.5846, lon: -92.8343, wfo: "LZK", asos: "KCDH", in_arkansas: true, region: "South AR" },
+  "magnolia-ar": { name: "Magnolia", state: "AR", county: "Columbia", lat: 33.2671, lon: -93.2393, wfo: "SHV", asos: "KAGO", in_arkansas: true, region: "South AR" },
+  "el-dorado-ar": { name: "El Dorado", state: "AR", county: "Union", lat: 33.2076, lon: -92.6663, wfo: "SHV", asos: "KELD", in_arkansas: true, region: "South AR" },
+  "pine-bluff-ar": { name: "Pine Bluff", state: "AR", county: "Jefferson", lat: 34.2284, lon: -92.0032, wfo: "LZK", asos: "KPBF", in_arkansas: true, region: "Southeast AR" },
+  "stuttgart-ar": { name: "Stuttgart", state: "AR", county: "Arkansas", lat: 34.5004, lon: -91.5526, wfo: "LZK", asos: "KSGT", in_arkansas: true, region: "East AR / Grand Prairie" },
+  "monticello-ar": { name: "Monticello", state: "AR", county: "Drew", lat: 33.6290, lon: -91.7910, wfo: "LZK", asos: "KLLQ", in_arkansas: true, region: "Southeast AR" },
+  "crossett-ar": { name: "Crossett", state: "AR", county: "Ashley", lat: 33.1287, lon: -91.9646, wfo: "JAN", asos: "KCRT", in_arkansas: true, region: "Southeast AR" },
+  "helena-ar": { name: "Helena-West Helena", state: "AR", county: "Phillips", lat: 34.5295, lon: -90.5918, wfo: "MEG", asos: "KHEE", in_arkansas: true, region: "East AR / Delta" },
+  "helena-west-helena-ar": { name: "Helena-West Helena", state: "AR", county: "Phillips", lat: 34.5295, lon: -90.5918, wfo: "MEG", asos: "KHEE", in_arkansas: true, region: "East AR / Delta" },
+  "forrest-city-ar": { name: "Forrest City", state: "AR", county: "St. Francis", lat: 35.0081, lon: -90.7898, wfo: "MEG", asos: "KDRP", in_arkansas: true, region: "East AR / Delta" },
+  "west-memphis-ar": { name: "West Memphis", state: "AR", county: "Crittenden", lat: 35.1465, lon: -90.1848, wfo: "MEG", asos: "KAWM", in_arkansas: true, region: "East AR / Delta" },
+  "jonesboro-ar": { name: "Jonesboro", state: "AR", county: "Craighead", lat: 35.8423, lon: -90.7043, wfo: "MEG", asos: "KJBR", in_arkansas: true, region: "Northeast AR / Delta" },
+  "paragould-ar": { name: "Paragould", state: "AR", county: "Greene", lat: 36.0584, lon: -90.4973, wfo: "MEG", asos: "KPGR", in_arkansas: true, region: "Northeast AR" },
+  "blytheville-ar": { name: "Blytheville", state: "AR", county: "Mississippi", lat: 35.9273, lon: -89.9190, wfo: "MEG", asos: "KHKA", in_arkansas: true, region: "Northeast AR / Delta" },
+  "pocahontas-ar": { name: "Pocahontas", state: "AR", county: "Randolph", lat: 36.2615, lon: -90.9712, wfo: "MEG", asos: "KARG", in_arkansas: true, region: "Northeast AR" },
+  "batesville-ar": { name: "Batesville", state: "AR", county: "Independence", lat: 35.7698, lon: -91.6410, wfo: "LZK", asos: "KBVX", in_arkansas: true, region: "North Central AR" },
+  "mountain-home-ar": { name: "Mountain Home", state: "AR", county: "Baxter", lat: 36.3353, lon: -92.3852, wfo: "LZK", asos: "KBPK", in_arkansas: true, region: "North AR / Ozarks" },
+  "harrison-ar": { name: "Harrison", state: "AR", county: "Boone", lat: 36.2298, lon: -93.1077, wfo: "LZK", asos: "KHRO", in_arkansas: true, region: "North AR / Ozarks" },
+  "russellville-ar": { name: "Russellville", state: "AR", county: "Pope", lat: 35.2784, lon: -93.1338, wfo: "LZK", asos: "KRUE", in_arkansas: true, region: "AR River Valley" },
+  "clarksville-ar": { name: "Clarksville", state: "AR", county: "Johnson", lat: 35.4715, lon: -93.4666, wfo: "LZK", asos: "KRUE", in_arkansas: true, region: "AR River Valley" },
+  "fort-smith-ar": { name: "Fort Smith", state: "AR", county: "Sebastian", lat: 35.3859, lon: -94.3985, wfo: "TSA", asos: "KFSM", in_arkansas: true, region: "AR River Valley" },
+  "van-buren-ar": { name: "Van Buren", state: "AR", county: "Crawford", lat: 35.4368, lon: -94.3483, wfo: "TSA", asos: "KFSM", in_arkansas: true, region: "AR River Valley" },
+  "fayetteville-ar": { name: "Fayetteville", state: "AR", county: "Washington", lat: 36.0626, lon: -94.1574, wfo: "TSA", asos: "KFYV", in_arkansas: true, region: "Ozarks / NW AR" },
+  "springdale-ar": { name: "Springdale", state: "AR", county: "Washington", lat: 36.1867, lon: -94.1288, wfo: "TSA", asos: "KASG", in_arkansas: true, region: "Ozarks / NW AR" },
+  "rogers-ar": { name: "Rogers", state: "AR", county: "Benton", lat: 36.3320, lon: -94.1185, wfo: "TSA", asos: "KROG", in_arkansas: true, region: "Ozarks / NW AR" },
+  "bentonville-ar": { name: "Bentonville", state: "AR", county: "Benton", lat: 36.3729, lon: -94.2088, wfo: "TSA", asos: "KXNA", in_arkansas: true, region: "Ozarks / NW AR" },
+  "siloam-springs-ar": { name: "Siloam Springs", state: "AR", county: "Benton", lat: 36.1881, lon: -94.5405, wfo: "TSA", asos: "KSLG", in_arkansas: true, region: "Ozarks / NW AR" },
+  "memphis-tn": { name: "Memphis", state: "TN", county: "Shelby", lat: 35.1495, lon: -90.0490, wfo: "MEG", asos: "KMEM", in_arkansas: false, region: "50mi Buffer (TN)" },
+  "shreveport-la": { name: "Shreveport", state: "LA", county: "Caddo", lat: 32.5252, lon: -93.7502, wfo: "SHV", asos: "KSHV", in_arkansas: false, region: "50mi Buffer (LA)" },
+  "branson-mo": { name: "Branson", state: "MO", county: "Taney", lat: 36.6437, lon: -93.2185, wfo: "SGF", asos: "KBBG", in_arkansas: false, region: "50mi Buffer (MO)" },
+  "springfield-mo": { name: "Springfield", state: "MO", county: "Greene", lat: 37.2090, lon: -93.2923, wfo: "SGF", asos: "KSGF", in_arkansas: false, region: "50mi Buffer (MO)" },
+  "greenville-ms": { name: "Greenville", state: "MS", county: "Washington", lat: 33.4101, lon: -91.0618, wfo: "JAN", asos: "KGLH", in_arkansas: false, region: "50mi Buffer (MS)" },
+  "muskogee-ok": { name: "Muskogee", state: "OK", county: "Muskogee", lat: 35.7479, lon: -95.3697, wfo: "TSA", asos: "KMKO", in_arkansas: false, region: "50mi Buffer (OK)" },
+};
+
+// Verified Arkansas + 50-mile border city slug allowlist (blocks SEO spam / soft-404 slug injection!)
+const KNOWN_WEATHER_SLUGS = new Set<string>([
+  ...Object.keys(HUB_COORDS),
+  "alma-ar", "arkansas-city-ar", "ash-flat-ar", "ashdown-ar", "augusta-ar", "bella-vista-ar",
+  "berryville-ar", "bryant-ar", "centerton-ar", "clarendon-ar", "clinton-ar", "danville-ar",
+  "des-arc-ar", "dewitt-ar", "dumas-ar", "eureka-springs-ar", "farmington-ar", "fordyce-ar",
+  "greenbrier-ar", "greenwood-ar", "hamburg-ar", "hampton-ar", "harrisburg-ar", "hot-springs-village-ar",
+  "huntsville-ar", "jasper-ar", "lake-village-ar", "lewisville-ar", "lonoke-ar", "lowell-ar",
+  "marianna-ar", "marion-ar", "marshall-ar", "maumelle-ar", "mcgehee-ar", "melbourne-ar",
+  "mount-ida-ar", "mountain-view-ar", "murfreesboro-ar", "nashville-ar", "newport-ar", "osceola-ar",
+  "ozark-ar", "paris-ar", "perryville-ar", "piggott-ar", "prescott-ar", "rison-ar", "salem-ar",
+  "sheridan-ar", "sherwood-ar", "star-city-ar", "trumann-ar", "waldron-ar", "walnut-ridge-ar",
+  "warren-ar", "wynne-ar", "yellville-ar", "texarkana-tx", "monroe-la", "joplin-mo",
+  "poplar-bluff-mo", "tupelo-ms",
+]);
+
 function escapeHtml(input: string): string {
   return input
     .replace(/&/g, "&amp;")
@@ -70,19 +169,22 @@ function parseWeatherSlug(rawSlug: string): {
   stateCode: string;
   stateName: string;
   county?: string;
+  wfo?: string;
   lat?: number;
   lon?: number;
 } | null {
   const slug = rawSlug.trim().toLowerCase();
   if (!slug || slug.length > 72 || !/^[a-z0-9-]+$/.test(slug)) return null;
+  if (!KNOWN_WEATHER_SLUGS.has(slug)) return null;
   if (Object.hasOwn(HUB_COORDS, slug)) {
     const hub = HUB_COORDS[slug];
     return {
       slug,
       city: hub.name,
-      stateCode: "AR",
-      stateName: "Arkansas",
+      stateCode: hub.state,
+      stateName: STATE_NAMES[hub.state.toLowerCase()] || hub.state,
       county: hub.county,
+      wfo: hub.wfo,
       lat: hub.lat,
       lon: hub.lon,
     };
@@ -107,7 +209,7 @@ function parseWeatherSlug(rawSlug: string): {
 }
 
 function resolveSeoMetadata(url: URL): SeoRouteMeta {
-  const path = url.pathname.replace(/\/+$/, "") || "/";
+  const path = url.pathname.toLowerCase().replace(/\/+$/, "") || "/";
   const tabParam = (url.searchParams.get("tab") || "").trim().toLowerCase();
   const locParam = (url.searchParams.get("loc") || "").trim().toLowerCase();
 
@@ -127,18 +229,34 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
       name: "Heeler Weather Network",
       url: `${SITE_ORIGIN}/`,
       logo: `${SITE_ORIGIN}/icon-512.png`,
+      sameAs: [
+        "https://github.com/HeelerWN/heeler-weather-network",
+        "https://www.facebook.com/1573147412540180",
+      ],
       description:
         "Independent open-data Arkansas weather intelligence powered by local FOSS meteorological AI, multi-center ensembles, NEXRAD Level II dual radar, and GOES-19 satellite.",
     },
   ];
 
-  // Clean city weather pages: /weather/<slug> or legacy /?loc=<slug> (when no explicit non-home tab)
+  // Clean city weather pages: /weather/<slug> or legacy /?loc=<slug>
   let weatherSlug: string | null = null;
   if (path.startsWith("/weather/")) {
     try {
       weatherSlug = decodeURIComponent(path.slice("/weather/".length)).split("/")[0] || null;
     } catch {
       weatherSlug = null;
+    }
+    if (!weatherSlug || !parseWeatherSlug(weatherSlug)) {
+      return {
+        title: "Location Not Found — Heeler Weather Network",
+        description: "The requested weather location is outside our Arkansas + 50-mile border domain.",
+        canonical: `${SITE_ORIGIN}/`,
+        h1: "Location Not Found",
+        intro: "That town is outside our Arkansas + 50-mile weather coverage domain. Choose any Arkansas city or county below.",
+        status: 404,
+        noindex: true,
+        jsonLd: { "@context": "https://schema.org", "@graph": websiteGraph },
+      };
     }
   } else if (path === "/" && locParam && (!tabParam || tabParam === "home")) {
     weatherSlug = locParam;
@@ -148,12 +266,14 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
     const place = parseWeatherSlug(weatherSlug);
     if (place) {
       const placeLabel = `${place.city}, ${place.stateCode}`;
-      const countyNote = place.county ? ` (${place.county} County)` : "";
+      const countySuffix = place.stateCode === "LA" ? "Parish" : "County";
+      const countyNote = place.county ? ` (${place.county} ${countySuffix})` : "";
+      const wfoNote = place.wfo && WFO_NEXRAD_LABEL[place.wfo] ? ` · ${WFO_NEXRAD_LABEL[place.wfo]}` : "";
       const canonical = `${SITE_ORIGIN}/weather/${place.slug}`;
       const title = `${placeLabel} Weather Forecast, Radar & Alerts — Heeler Weather Network`;
-      const description = `Live AI-calibrated probabilistic weather forecast for ${placeLabel}${countyNote}: hour-by-hour & 7-day forecast, NEXRAD Level II dual radar, GOES-19 satellite & lightning, severe weather risk, and free NWS county alerts.`;
+      const description = `Live AI-calibrated probabilistic weather forecast for ${placeLabel}${countyNote}${wfoNote}: hour-by-hour & 7-day forecast, NEXRAD Level II dual radar, GOES-19 satellite & lightning, severe weather risk, and free county alerts.`;
       const h1 = `${placeLabel} Weather Forecast & Live Radar`;
-      const intro = `Live probabilistic weather forecast for ${placeLabel}${countyNote} powered by Heeler Weather Network: 8-model multi-center ensembles, local AI bias calibration, live NEXRAD Level II dual radar, time-synced GOES-19 satellite and GLM lightning, and zero-tracker severe weather alerts.`;
+      const intro = `Live probabilistic weather forecast for ${placeLabel}${countyNote}${wfoNote} powered by Heeler Weather Network: 8-model multi-center ensembles, ML-MOS v3 calibration, live NEXRAD Level II dual radar, time-synced GOES-19 satellite and GLM lightning, and zero-tracker severe weather alerts.`;
       const placeEntity: Record<string, unknown> = {
         "@type": "Place",
         name: placeLabel,
@@ -177,10 +297,18 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
         canonical,
         h1,
         intro,
+        weatherSlug: place.slug,
         jsonLd: {
           "@context": "https://schema.org",
           "@graph": [
             ...websiteGraph,
+            {
+              "@type": "BreadcrumbList",
+              itemListElement: [
+                { "@type": "ListItem", position: 1, name: "Arkansas Weather", item: `${SITE_ORIGIN}/` },
+                { "@type": "ListItem", position: 2, name: placeLabel, item: canonical },
+              ],
+            },
             {
               "@type": "WebPage",
               "@id": `${canonical}#webpage`,
@@ -197,8 +325,17 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
     }
   }
 
-  // Feature tab routes (clean paths + legacy ?tab= query fallback)
-  let routeKey = path;
+  // Feature tab routes (clean paths + route aliases + legacy ?tab= query fallback)
+  const routeAliases: Record<string, string> = {
+    "/precipitation": "/precip",
+    "/severe-weather": "/severe",
+    "/longrange": "/long-range",
+    "/burn-bans": "/wildfire",
+    "/spaceweather": "/space-weather",
+    "/aurora": "/space-weather",
+    "/santa-tracker": "/santa",
+  };
+  let routeKey = Object.hasOwn(routeAliases, path) ? routeAliases[path] : path;
   if (path === "/" && tabParam) {
     const tabMap: Record<string, string> = {
       precip: "/precip",
@@ -218,27 +355,28 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
     };
     routeKey = Object.hasOwn(tabMap, tabParam) ? tabMap[tabParam] : "/";
   }
-  if (routeKey === "/santa-tracker") routeKey = "/santa";
 
   const staticRoutes: Record<
     string,
-    { title: string; description: string; h1: string; intro: string }
+    { title: string; description: string; h1: string; intro: string; crumb: string }
   > = {
     "/precip": {
-      title: "Arkansas Precipitation & QPF Forecast — Heeler Weather Network",
+      title: "Arkansas Precipitation, Rainfall, Snow & Ice Forecast — Heeler Weather Network",
       description:
-        "Multi-model Arkansas rainfall, winter precipitation, and WPC Excessive Rainfall Outlook (ERO) with 8-model QPF consensus, radar accumulation, and probabilistic rain timing.",
-      h1: "Arkansas Precipitation, Rainfall & QPF Forecast",
+        "Multi-model Arkansas rainfall, snow, freezing rain, and WPC Excessive Rainfall (ERO) / Winter Storm Severity (WSSI) outlooks with 3 km NOAA REFS flash-flood guidance and live NWPS river flood gauges.",
+      h1: "Arkansas Precipitation, Rainfall, Snow & Ice Forecast",
       intro:
-        "Hourly and multi-day Arkansas precipitation probabilities, quantitative precipitation forecasts (QPF), WPC Excessive Rainfall Outlooks, and multi-model rain/snow spread across all 75 Arkansas counties.",
+        "Side-by-side Most-Likely and 90th-percentile High-End Arkansas accumulation maps for rain, snow, freezing rain, and sleet — paired with WPC ERO/WSSI outlooks, 3 km NOAA REFS, and live Arkansas river flood gauges.",
+      crumb: "Precipitation",
     },
     "/severe": {
       title: "Arkansas Severe Weather Outlook (Days 1–8) — Heeler Weather Network",
       description:
-        "Live Arkansas severe weather probabilities for Days 1–3 and extended Days 4–8: independent Heeler 3-center ensemble compared side-by-side with official NOAA SPC outlooks, tornado, hail & wind probabilities, and live Mesoscale Discussions.",
+        "Live Arkansas severe weather probabilities for Days 1–3 and extended Days 4–8: independent Heeler 3-center ensemble compared side-by-side with official NOAA SPC outlooks, tornado, hail & wind probabilities, 3 km REFS supercell tracks, and live Mesoscale Discussions.",
       h1: "Arkansas Severe Weather Probabilistic Outlook — Days 1–8",
       intro:
         "Independent 0%–90% Arkansas severe thunderstorm, tornado, hail, and damaging wind probabilities from our 3-center ensemble compared directly alongside official NOAA SPC Day 1–3 & Day 4–8 outlooks, 3 km REFS supercell rotation swaths, and live Mesoscale Discussions.",
+      crumb: "Severe Weather",
     },
     "/long-range": {
       title: "Arkansas Long-Range & Seasonal Forecast (6–10d, 8–14d, 1-Month & 3-Month) — Heeler Weather Network",
@@ -247,22 +385,25 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
       h1: "Arkansas Long-Range & Seasonal Weather Outlook (6–10d, 8–14d, 1-Month & 3-Month)",
       intro:
         "NOAA CPC-matched Arkansas outlooks comparing Heeler's 203-member 6–10 Day and 8–14 Day ensembles, 51-member ECMWF EC46 1-Month and SEAS5 3-Month climate ensembles directly side-by-side against Official NOAA CPC outlooks and live ENSO climate drivers.",
+      crumb: "Long Range & Seasonal",
     },
     "/drought": {
-      title: "Arkansas Drought Monitor & Soil Moisture — Heeler Weather Network",
+      title: "Arkansas Drought Monitor Map (USDM D0–D4) — Heeler Weather Network",
       description:
-        "Current U.S. Drought Monitor conditions across all 75 Arkansas counties, precipitation departures, river stage context, and long-range drought relief probabilities.",
-      h1: "Arkansas Drought Monitor & Precipitation Departure",
+        "Current official U.S. Drought Monitor (USDM D0–D4) GIS map across all 75 Arkansas counties and the 50-mile border buffer.",
+      h1: "Arkansas Drought Monitor Map (U.S. Drought Monitor D0–D4)",
       intro:
-        "County-by-county Arkansas drought severity classifications, rainfall deficits, soil moisture trends, and multi-week precipitation outlook from open federal meteorological archives.",
+        "Interactive official weekly U.S. Drought Monitor (D0 Abnormally Dry through D4 Exceptional Drought) boundaries across all 75 Arkansas counties and the 50-mile border domain.",
+      crumb: "Drought Monitor",
     },
     "/wildfire": {
-      title: "Arkansas Wildfire Risk, Fire Weather & Smoke — Heeler Weather Network",
+      title: "Arkansas Wildfire Danger, 75-County Burn Bans & Smoke — Heeler Weather Network",
       description:
-        "Live Arkansas fire weather outlooks, SPC critical fire zones, wind and relative humidity risk, AirNow smoke/AQI alerts, and prescribed burn awareness across Arkansas.",
-      h1: "Arkansas Wildfire Risk, Fire Weather & Smoke Outlook",
+        "Live Arkansas Department of Agriculture 75-county wildfire danger & burn ban map, NOAA SPC Day 1–2 Fire Weather outlooks, live GOES-19 2 km thermal fire hotspots, and EPA AirNow AQI smoke index.",
+      h1: "Arkansas Wildfire Danger, 75-County Burn Bans & Smoke Map",
       intro:
-        "Real-time Arkansas wildfire danger tracking combining NOAA SPC Fire Weather outlooks, surface wind and humidity forecasts, live Air Quality Index (AQI) smoke monitors, and active Red Flag Warnings.",
+        "Real-time Arkansas wildfire danger tracking combining official Arkansas Forestry 75-county burn ban status, NOAA SPC Day 1–2 Fire Weather outlooks, live GOES-19 thermal fire hotspots, and EPA AirNow smoke/AQI monitors.",
+      crumb: "Wildfire & Burn Bans",
     },
     "/space-weather": {
       title: "Arkansas Space Weather, Aurora, Meteor Showers & Moon Phases — Heeler Weather Network",
@@ -270,31 +411,35 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
         "Plain-English Arkansas space weather & aurora outlook (live NOAA SWPC Kp, G/R/S scales, GOES-19 SUVI sun photos), interactive Arkansas star dome, 7-day Moon phase & moonrise/moonset calendar, and 13-shower meteor forecast with best Central Time viewing windows.",
       h1: "Arkansas Space Weather, Aurora, Meteor Showers & Night Sky Guide",
       intro:
-        "Live NOAA Space Weather Prediction Center geomagnetic storm (G), radio blackout (R), and radiation storm (S) scales translated into plain-English Arkansas impacts — plus tonight's interactive Arkansas star dome, visible constellations, 7-day Moon phase calendar, and Arkansas meteor shower forecast with optimal Central Time viewing windows.",
+        "Live NOAA Space Weather Prediction Center geomagnetic storm (G), radio blackout (R), and radiation storm (S) scales translated into plain-English Arkansas impacts — plus tonight's interactive Arkansas star dome, visible constellations, 7-day Moon phase calendar, and Arkansas meteor shower forecast.",
+      crumb: "Space Weather",
     },
     "/about": {
       title: "About Heeler Weather Network — Open-Data Arkansas AI Weather",
       description:
-        "Learn how Heeler Weather Network delivers 100% free, zero-tracker, open-data Arkansas weather forecasts using local FOSS AI models, NEXRAD Level II radar, GOES-19 satellite, and Cloudflare edge failover.",
+        "Learn how Heeler Weather Network delivers 100% free, zero-tracker, open-data Arkansas weather forecasts using local FOSS AI models, ML-MOS v3, NEXRAD Level II radar, GOES-19 satellite, and Cloudflare edge failover.",
       h1: "About Heeler Weather Network",
       intro:
-        "Heeler Weather Network is an independent, 100% free and zero-tracker weather platform for Arkansas built on open NOAA/NWS/ECMWF/NEXRAD/GOES-19 data and locally hosted open-weights meteorological AI.",
+        "Heeler Weather Network is an independent, 100% free and zero-tracker weather platform for Arkansas built on open NOAA/NWS/ECMWF/NEXRAD/GOES-19 data, custom Arkansas LightGBM & PyTorch models, and self-hosted open-weights meteorological LLMs.",
+      crumb: "About",
     },
     "/learn": {
       title: "Learn Arkansas Meteorology & Forecasting FAQ — Heeler Weather Network",
       description:
-        "Plain-English guide to reading NEXRAD dual-pol radar, GOES-19 satellite, severe storm CAPE/shear ingredients, multi-model ensembles, and AI probabilistic weather calibration in Arkansas.",
+        "Plain-English guide to reading NEXRAD dual-pol radar, GOES-19 satellite, 3 km NOAA REFS, severe storm CAPE/shear ingredients, multi-model ensembles, and AI probabilistic weather calibration in Arkansas.",
       h1: "Learn Arkansas Meteorology, Radar & AI Forecasting",
       intro:
-        "Educational guides and frequently asked questions covering NEXRAD reflectivity and velocity tilts, GOES-19 infrared/visible satellite, severe weather ingredients, ensemble snow probabilities, and open-data AI calibration.",
+        "Educational guides and frequently asked questions covering NEXRAD reflectivity and velocity tilts, GOES-19 infrared/visible satellite, 3 km NOAA REFS, severe weather ingredients, long-range & seasonal outlooks, and open-data AI calibration.",
+      crumb: "Learn",
     },
     "/feedback": {
-      title: "Feedback & Bug Reports — Heeler Weather Network",
+      title: "Feedback & Forecast Reports — Heeler Weather Network",
       description:
         "Share forecast verification observations, feature requests, or bug reports directly with Heeler Weather Network for Arkansas weather coverage.",
       h1: "Heeler Weather Network Feedback & Forecast Reports",
       intro:
         "Submit ground-truth weather reports, forecast accuracy feedback, or site suggestions to help continuously improve Arkansas forecasting on Heeler Weather Network.",
+      crumb: "Feedback",
     },
     "/santa": {
       title: "Worldwide Santa Tracker (Dec 23–26) — Heeler Weather Network",
@@ -303,6 +448,7 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
       h1: "Heeler Weather Worldwide Santa Tracker",
       intro:
         "Follow Santa's worldwide Christmas Eve flight across every continent and time zone — complete with live presents delivered, Arkansas arrival countdown, and live Arkansas weather conditions.",
+      crumb: "Santa Tracker",
     },
   };
 
@@ -316,6 +462,13 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
         "@context": "https://schema.org",
         "@graph": [
           ...websiteGraph,
+          {
+            "@type": "BreadcrumbList",
+            itemListElement: [
+              { "@type": "ListItem", position: 1, name: "Home", item: `${SITE_ORIGIN}/` },
+              { "@type": "ListItem", position: 2, name: meta.crumb, item: canonical },
+            ],
+          },
           {
             "@type": "WebPage",
             "@id": `${canonical}#webpage`,
@@ -334,7 +487,7 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
                 name: "How does Heeler Weather Network forecast Arkansas weather?",
                 acceptedAnswer: {
                   "@type": "Answer",
-                  text: "Heeler Weather Network blends 8 open numerical weather prediction models (including HRRR, NAM, GFS, ECMWF, GEM, and NBM) with live NOAA/NWS observations, GOES-19 satellite data, and local open-weights meteorological AI calibration to output probabilistic forecasts for all 75 Arkansas counties plus a 50-mile border buffer.",
+                  text: "Heeler Weather Network blends 8 open physics and AI weather models (NOAA GFS+HRRR, NOAA NBM 2.5km, NOAA AI-GFS, ECMWF IFS, ECMWF AIFS, UK Met Office 10km, DWD ICON, and CMC RDPS+GEM) with 182–203 ensemble members, live Arkansas ASOS/ARDOT observations, GOES-19 satellite data, and custom 4-year Arkansas LightGBM ML-MOS v3 calibration for all 75 Arkansas counties plus a 50-mile border buffer.",
                 },
               },
               {
@@ -342,15 +495,15 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
                 name: "What radar and satellite data are shown on the live map?",
                 acceptedAnswer: {
                   "@type": "Answer",
-                  text: "The live radar combines raw NEXRAD Level II dual-polarization sweeps (Reflectivity, Velocity, SRV, Correlation Coefficient, ZDR, and Spectrum Width) from Arkansas-covering sites (KLZK, KSRX, KNQA, KSHV, KSGF) with time-synced GOES-19 infrared, fog, and 0.5 km visible satellite frames plus GLM lightning strikes.",
+                  text: "The live radar combines raw NEXRAD Level II dual-polarization sweeps (Reflectivity, Velocity, SRV, Correlation Coefficient, ZDR, and Spectrum Width) from all 7 Arkansas-covering sites (KLZK, KSRX, KNQA, KSHV, KSGF, KDGX, and KPAH) with time-synced GOES-19 infrared, fog, and 0.5 km visible satellite frames plus GLM total lightning strikes.",
                 },
               },
               {
                 "@type": "Question",
-                name: "How do the Days 4–8 severe outlook and Days 8–14 snow potential work?",
+                name: "How do the Days 4–8 severe outlook and Long-Range / Seasonal outlooks work?",
                 acceptedAnswer: {
                   "@type": "Answer",
-                  text: "Extended severe outlooks (Days 4–8) pair official NOAA Storm Prediction Center Day 4–8 contours with a 3-center global consensus (ECMWF IFS, NOAA GFS, and Canadian GEM), while Days 8–14 snow potential tracks multi-member winter ensemble odds and North vs. South Arkansas spread with clear uncertainty badges.",
+                  text: "Extended severe outlooks (Days 4–8) pair official NOAA Storm Prediction Center Day 4–8 contours with a 3-center global consensus (ECMWF IFS, NOAA GFS, and Canadian GEM), while Long Range compares Heeler's 203-member 6–10 Day and 8–14 Day ensembles plus 1-Month (EC46) and 3-Month Seasonal (SEAS5 + ENSO) outlooks side-by-side with Official NOAA CPC.",
                 },
               },
               {
@@ -387,6 +540,13 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
         "@graph": [
           ...websiteGraph,
           {
+            "@type": "BreadcrumbList",
+            itemListElement: [
+              { "@type": "ListItem", position: 1, name: "Home", item: `${SITE_ORIGIN}/` },
+              { "@type": "ListItem", position: 2, name: matched.crumb, item: canonical },
+            ],
+          },
+          {
             "@type": "WebPage",
             "@id": `${canonical}#webpage`,
             url: canonical,
@@ -400,17 +560,31 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
     };
   }
 
+  // Unknown non-root path -> real HTTP 404 + noindex (prevents soft-404s!)
+  if (routeKey !== "/") {
+    return {
+      title: "Page Not Found — Heeler Weather Network",
+      description: "The requested page does not exist on Heeler Weather Network.",
+      canonical: `${SITE_ORIGIN}/`,
+      h1: "Page Not Found",
+      intro: "That page could not be found on Heeler Weather Network. Use the navigation links below to return to Arkansas weather forecasts.",
+      status: 404,
+      noindex: true,
+      jsonLd: { "@context": "https://schema.org", "@graph": websiteGraph },
+    };
+  }
+
   // Homepage default
   const title = "Heeler Weather Network — Arkansas AI Probabilistic Weather";
   const description =
-    "Independent 100% free & zero-tracker AI-calibrated probabilistic weather forecasting for Arkansas + 50-mile border buffer: live NEXRAD Level II dual radar, time-synced GOES-19 satellite & GLM lightning, 8-model ensembles, Days 4–8 severe & Days 8–14 snow outlooks, and free county severe alerts.";
+    "Independent 100% free & zero-tracker AI-calibrated probabilistic weather forecasting for Arkansas + 50-mile border buffer: live NEXRAD Level II dual radar, time-synced GOES-19 satellite & GLM lightning, 8-model ensembles, Days 1–8 severe, 6–10d/8–14d/1-Month/3-Month seasonal outlooks, Space Weather & meteor showers, and free county severe alerts.";
   return {
     title,
     description,
     canonical: `${SITE_ORIGIN}/`,
     h1: "Heeler Weather Network — Arkansas AI Probabilistic Weather",
     intro:
-      "Independent 100% free and zero-tracker AI-calibrated probabilistic weather forecasting for all 75 Arkansas counties plus a 50-mile border buffer: live NEXRAD Level II dual radar, time-synced GOES-19 satellite and GLM lightning, 8-model ensembles, Days 1–8 severe outlooks, Days 8–14 winter snow probabilities, and free county severe alerts.",
+      "Independent 100% free and zero-tracker AI-calibrated probabilistic weather forecasting for all 75 Arkansas counties plus a 50-mile border buffer: live NEXRAD Level II dual radar, time-synced GOES-19 satellite and GLM lightning, 8-model ensembles, Days 1–8 severe outlooks, 6–10d/8–14d/1-Month/3-Month seasonal outlooks, Space Weather, Moon Phases & Meteor Showers, and free county severe alerts.",
     jsonLd: {
       "@context": "https://schema.org",
       "@graph": [
@@ -452,6 +626,9 @@ function injectSeoIntoHtml(html: string, meta: SeoRouteMeta): string {
     /<meta\s+name="description"[\s\S]*?\/>/i,
     () => `<meta name="description" content="${escDesc}" />`
   );
+  if (meta.noindex) {
+    out = out.replace(/<\/head>/i, () => `    <meta name="robots" content="noindex, nofollow" />\n  </head>`);
+  }
   out = out.replace(
     /<link\s+rel="canonical"[\s\S]*?\/>/i,
     () => `<link rel="canonical" href="${escCanon}" />`
@@ -506,17 +683,47 @@ function isSantaSeasonNow(now: Date = new Date()): boolean {
   }
 }
 
+async function enrichCitySeoFromEdgeCache(url: URL, meta: SeoRouteMeta): Promise<SeoRouteMeta> {
+  if (!meta.weatherSlug) return meta;
+  try {
+    const cache = (caches as unknown as { default: Cache }).default;
+    const hit = await cache.match(new Request(`${url.origin}/api/home?location=${encodeURIComponent(meta.weatherSlug)}`, { method: "GET" }));
+    if (!hit || !hit.ok) return meta;
+    const data: any = await hit.json();
+    const curT = typeof data?.current?.temp_f === "number" ? Math.round(data.current.temp_f) : null;
+    const cond = typeof data?.current?.condition === "string" ? data.current.condition : null;
+    const hiMin = data?.today?.high_min_f;
+    const hiMax = data?.today?.high_max_f;
+    const loMin = data?.today?.low_min_f;
+    const loMax = data?.today?.low_max_f;
+    if (curT === null || !cond) return meta;
+    const localAlerts = Array.isArray(data?.alerts) ? data.alerts.filter((a: any) => a?.local_match).length : 0;
+    const alertNote = localAlerts > 0 ? ` ${localAlerts} active NWS alert${localAlerts === 1 ? "" : "s"}.` : "";
+    const rangeNote =
+      typeof hiMin === "number" && typeof hiMax === "number" && typeof loMin === "number" && typeof loMax === "number"
+        ? ` Today's High ${hiMin}–${hiMax}°F, Low ${loMin}–${loMax}°F.`
+        : "";
+    const liveSnippet = `Currently ${curT}°F (${cond}).${rangeNote}${alertNote}`;
+    return {
+      ...meta,
+      description: `${liveSnippet} ${meta.description}`.slice(0, 300),
+      intro: `${liveSnippet} ${meta.intro}`,
+    };
+  } catch {
+    return meta;
+  }
+}
+
 async function serveSeoHtml(request: Request, url: URL, env: Env): Promise<Response> {
   if (!env.ASSETS) {
     return new Response("Not Found", { status: 404 });
   }
-  // Hide /santa completely outside December 23–26 (Central Time) every year
   const cleanPath = url.pathname.replace(/\/+$/, "").toLowerCase() || "/";
   const tabParam = (url.searchParams.get("tab") || "").trim().toLowerCase();
   if ((cleanPath === "/santa" || cleanPath === "/santa-tracker" || tabParam === "santa") && !isSantaSeasonNow()) {
     return Response.redirect(`${SITE_ORIGIN}/`, 302);
   }
-  // Never rewrite static asset files (JS, CSS, images, XML, TXT, manifests)
+  // Never rewrite static asset files (JS, CSS, images, XML, TXT, manifests, JSON)
   const lastSeg = url.pathname.split("/").pop() || "";
   if (lastSeg.includes(".") || (request.method !== "GET" && request.method !== "HEAD")) {
     return env.ASSETS.fetch(request);
@@ -540,18 +747,20 @@ async function serveSeoHtml(request: Request, url: URL, env: Env): Promise<Respo
   }
 
   const rawHtml = await assetResp.text();
-  const meta = resolveSeoMetadata(url);
+  const baseMeta = resolveSeoMetadata(url);
+  const meta = await enrichCitySeoFromEdgeCache(url, baseMeta);
   const rewritten = injectSeoIntoHtml(rawHtml, meta);
   const headers = new Headers(assetResp.headers);
   headers.set("Content-Type", "text/html; charset=utf-8");
-  headers.set("Cache-Control", "no-cache, no-store, must-revalidate");
-  headers.set("X-Heeler-SEO", "edge-ssr-meta");
+  // Allow bfcache while still revalidating fresh HTML on navigation
+  headers.set("Cache-Control", "no-cache, must-revalidate");
+  headers.set("X-Heeler-SEO", meta.status === 404 ? "edge-404" : "edge-ssr-meta");
   applySecurityHeaders(headers, true);
   headers.delete("Content-Length");
   headers.delete("ETag");
 
   return new Response(request.method === "HEAD" ? null : rewritten, {
-    status: 200,
+    status: meta.status ?? 200,
     headers,
   });
 }
@@ -592,8 +801,8 @@ const EDGE_CSP =
   "default-src 'self'; " +
   "script-src 'self'; " +
   "style-src 'self' 'unsafe-inline'; " +
-  "img-src 'self' data: blob: https://*.tile.openstreetmap.org https://tile.openstreetmap.org https://*.basemaps.cartocdn.com https://mesonet.agron.iastate.edu https://services.swpc.noaa.gov https://mapservices.weather.noaa.gov https://www.cpc.ncep.noaa.gov https://www.wpc.ncep.noaa.gov https://www.spc.noaa.gov https://droughtmonitor.unl.edu https://cdn.star.nesdis.noaa.gov; " +
-  "connect-src 'self' https://heelerwn.com https://www.heelerwn.com https://nominatim.openstreetmap.org; " +
+  "img-src 'self' data: blob: https://*.tile.openstreetmap.org https://tile.openstreetmap.org https://services.swpc.noaa.gov; " +
+  "connect-src 'self' https://heelerwn.com https://www.heelerwn.com; " +
   "font-src 'self' data:; " +
   "worker-src 'self'; " +
   "manifest-src 'self'; " +
@@ -608,21 +817,38 @@ function applySecurityHeaders(headers: Headers, isHtml: boolean): void {
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("X-Frame-Options", "DENY");
   headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  headers.set("Cross-Origin-Opener-Policy", "same-origin");
+  headers.set("Cross-Origin-Resource-Policy", "same-origin");
   headers.set("Permissions-Policy", "geolocation=(self), camera=(), microphone=(), payment=(), usb=()");
   if (isHtml) {
     headers.set("Content-Security-Policy", EDGE_CSP);
   }
 }
 
-/** Normalize and percent-decode path safely so `/api/%61dmin/`, `/api//admin/`, `/api/Admin` cannot bypass guards. */
-function normalizePathname(rawPathname: string): string {
+/**
+ * Safely percent-decode and resolve RFC 3986 dot-segments so `/api/%61dmin/`,
+ * `/api/home/%2e%2e/admin/`, or `/api//admin` can NEVER bypass security guards.
+ */
+function normalizePathname(rawPathname: string): { path: string; suspiciousTraversal: boolean } {
+  const rawLc = rawPathname.toLowerCase();
+  const hasEncodedDotOrSlash = rawLc.includes("%2e") || rawLc.includes("%2f") || rawLc.includes("%5c") || rawLc.includes("..");
   let decoded = rawPathname;
-  try {
-    decoded = decodeURIComponent(rawPathname);
-  } catch {
-    decoded = rawPathname;
+  for (let pass = 0; pass < 2; pass++) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) break;
+      decoded = next;
+    } catch {
+      return { path: "/", suspiciousTraversal: true };
+    }
   }
-  return decoded.replace(/\/{2,}/g, "/");
+  const suspicious = hasEncodedDotOrSlash || decoded.includes("..") || decoded.includes("\\") || decoded.includes("\0");
+  try {
+    const resolved = new URL(decoded.replace(/\\+/g, "/"), "https://example.invalid").pathname;
+    return { path: resolved.replace(/\/{2,}/g, "/"), suspiciousTraversal: suspicious };
+  } catch {
+    return { path: "/", suspiciousTraversal: true };
+  }
 }
 
 /** Per-route query parameter allowlist to prevent cache-bypass query floods (`?fbclid=...`, `?rand=...`). */
@@ -630,6 +856,7 @@ const ALLOWED_QUERY_PARAMS: Record<string, string[]> = {
   "/api/home": ["location", "lat", "lon", "label", "county"],
   "/api/long-range": ["location", "lat", "lon", "label", "county"],
   "/api/long-range/seasonal": [],
+  "/api/domain-geojson": ["v"],
   "/api/aqi": ["lat", "lon"],
   "/api/precip": ["timeframe", "precip_type"],
   "/api/severe": ["day"],
@@ -638,8 +865,9 @@ const ALLOWED_QUERY_PARAMS: Record<string, string[]> = {
   "/api/fire-weather": ["day"],
   "/api/radar/scans": ["site", "frames"],
   "/api/radar/sweep": ["site", "product", "tilt", "scan_key"],
-  "/api/verification": ["days"],
-  "/api/verification/storms": ["days"],
+  "/api/verification": [],
+  "/api/verification/storms": [],
+  "/api/desktop/latest": [],
 };
 
 function buildCanonicalSearch(pathname: string, params: URLSearchParams): string {
@@ -660,25 +888,14 @@ function buildCanonicalSearch(pathname: string, params: URLSearchParams): string
   return s ? `?${s}` : "";
 }
 
-// Isolate-level 20s circuit breaker so an origin outage doesn't stall every visitor for 26s
+// Scoped isolate-level circuit breaker + in-isolate singleflight coalescing for viral traffic
 let originCircuitOpenUntil = 0;
-
-const HUB_COORDS: Record<string, { name: string; county: string; lat: number; lon: number; wfo: string; asos: string }> = {
-  "beebe-ar": { name: "Beebe", county: "White", lat: 35.0726, lon: -91.8915, wfo: "LZK", asos: "KSRC" },
-  "little-rock-ar": { name: "Little Rock", county: "Pulaski", lat: 34.7465, lon: -92.2896, wfo: "LZK", asos: "KLIT" },
-  "fayetteville-ar": { name: "Fayetteville", county: "Washington", lat: 36.0626, lon: -94.1574, wfo: "TSA", asos: "KXNA" },
-  "fort-smith-ar": { name: "Fort Smith", county: "Sebastian", lat: 35.3859, lon: -94.3985, wfo: "TSA", asos: "KFSM" },
-  "jonesboro-ar": { name: "Jonesboro", county: "Craighead", lat: 35.8423, lon: -90.7043, wfo: "MEG", asos: "KJBR" },
-  "hot-springs-ar": { name: "Hot Springs", county: "Garland", lat: 34.5037, lon: -93.0552, wfo: "LZK", asos: "KHOT" },
-  "pine-bluff-ar": { name: "Pine Bluff", county: "Jefferson", lat: 34.2284, lon: -92.0032, wfo: "LZK", asos: "KPBF" },
-  "texarkana-ar": { name: "Texarkana", county: "Miller", lat: 33.4418, lon: -94.0377, wfo: "SHV", asos: "KTXK" },
-  "el-dorado-ar": { name: "El Dorado", county: "Union", lat: 33.2076, lon: -92.6663, wfo: "SHV", asos: "KELD" },
-  "harrison-ar": { name: "Harrison", county: "Boone", lat: 36.2298, lon: -93.1077, wfo: "LZK", asos: "KHRO" },
-  "conway-ar": { name: "Conway", county: "Faulkner", lat: 35.0887, lon: -92.4421, wfo: "LZK", asos: "KCXW" },
-  "bentonville-ar": { name: "Bentonville", county: "Benton", lat: 36.3729, lon: -94.2088, wfo: "TSA", asos: "KXNA" },
-  "russellville-ar": { name: "Russellville", county: "Pope", lat: 35.2784, lon: -93.1338, wfo: "LZK", asos: "KRUE" },
-  "searcy-ar": { name: "Searcy", county: "White", lat: 35.2506, lon: -91.7363, wfo: "LZK", asos: "KSRC" },
-};
+let consecutiveCore5xx = 0;
+const CORE_BREAKER_ROUTES = new Set(["/api/home", "/api/alerts", "/api/health", "/api/locations"]);
+const inflightGets = new Map<
+  string,
+  Promise<{ status: number; headers: [string, string][]; body: ArrayBuffer } | null>
+>();
 
 function edgeCacheTtl(pathname: string, searchParams: URLSearchParams): number {
   if (pathname === "/api/locations" || pathname === "/api/domain-geojson") return 86400;
@@ -702,6 +919,12 @@ function edgeCacheTtl(pathname: string, searchParams: URLSearchParams): number {
   if (pathname === "/api/about" || pathname === "/api/verification" || pathname === "/api/verification/storms" || pathname === "/api/push/vapid-key") return 300;
   if (pathname === "/api/snapshot") return 60;
   return 0;
+}
+
+function routeOriginTimeoutMs(pathname: string, envDefault: number): number {
+  if (pathname === "/api/alerts" || pathname === "/api/health") return Math.min(envDefault, 6500);
+  if (pathname === "/api/home") return Math.min(envDefault, 15000);
+  return envDefault;
 }
 
 function isStaticEdgePath(pathname: string): boolean {
@@ -732,8 +955,19 @@ async function fetchWithTimeout(input: string, init: RequestInit, ms = 9000): Pr
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    const normPath = normalizePathname(url.pathname);
+
+    // Canonicalize www.heelerwn.com -> heelerwn.com (301 permanent redirect for SEO authority)
+    if (url.hostname.toLowerCase() === "www.heelerwn.com") {
+      const target = `${SITE_ORIGIN}${url.pathname}${url.search}`;
+      return Response.redirect(target, 301);
+    }
+
+    const { path: normPath, suspiciousTraversal } = normalizePathname(url.pathname);
     const normPathLc = normPath.toLowerCase();
+    if (suspiciousTraversal) {
+      return jsonResp({ error: "Bad Request" }, 400, corsHeadersFor(request, true));
+    }
+
     const isRestrictedRoute =
       normPathLc === "/api/geo-hint" ||
       normPathLc === "/api/feedback" ||
@@ -761,8 +995,12 @@ export default {
       return jsonResp({ error: "Forbidden" }, 403, corsHeadersFor(request, true));
     }
 
+    // Edge-cached Desktop App Release Proxy (15-min TTL protects CGNAT users from GitHub's 60 req/hr IP cap!)
+    if (normPathLc === "/api/desktop/latest" && request.method === "GET") {
+      return handleDesktopLatestProxy(url, env, ctx);
+    }
+
     // Privacy-safe rough location hint directly from Cloudflare Edge `request.cf`
-    // (restricted to first-party origins so third-party sites cannot abuse it as a free GeoIP oracle)
     if (normPathLc === "/api/geo-hint") {
       const cf = (request as unknown as { cf?: Record<string, unknown> }).cf || {};
       const lat = Number(cf.latitude);
@@ -793,10 +1031,7 @@ export default {
               }
             : { in_domain: false }
         ),
-        {
-          status: 200,
-          headers: geoHdrs,
-        }
+        { status: 200, headers: geoHdrs }
       );
     }
 
@@ -817,14 +1052,13 @@ export default {
     const cache = (caches as unknown as { default: Cache }).default;
     const ttl = request.method === "GET" ? edgeCacheTtl(normPath, url.searchParams) : 0;
     const isStatic = isStaticEdgePath(normPath);
-    const isManualRefresh =
-      url.searchParams.has("live_refresh") || url.searchParams.has("force_refresh");
-    // Allowlist query parameters per route so random tracking/spam params cannot bypass Edge cache
     const canonSearch = buildCanonicalSearch(normPath, url.searchParams);
-    const cacheKey = new Request(`${url.origin}${normPath}${canonSearch}`, { method: "GET" });
+    const cacheUrlStr = `${url.origin}${normPath}${canonSearch}`;
+    const cacheKey = new Request(cacheUrlStr, { method: "GET" });
+    const staleKey = new Request(`${url.origin}/__stale${normPath}${canonSearch}`, { method: "GET" });
 
-    // 0. Check Cloudflare Edge Cache first (absorbs viral storm-day traffic!)
-    if (ttl > 0 && !isManualRefresh) {
+    // 0. Check Cloudflare Edge Cache first (absorbs viral storm-day traffic; no public cache-bypass query param!)
+    if (ttl > 0) {
       const hit = await cache.match(cacheKey);
       if (hit) {
         const hdrs = new Headers(hit.headers);
@@ -838,11 +1072,12 @@ export default {
       }
     }
 
-    // 1. Try Primary Home Rust + Local FOSS AI Origin via Cloudflare Tunnel (guarded by 20s circuit breaker)
-    const timeoutMs = Number(env.ORIGIN_TIMEOUT_MS || "26000");
+    // 1. Try Primary Home Rust + Local FOSS AI Origin via Cloudflare Tunnel (with singleflight coalescing & smart breaker)
+    const defaultTimeoutMs = Number(env.ORIGIN_TIMEOUT_MS || "22000");
+    const timeoutMs = routeOriginTimeoutMs(normPath, defaultTimeoutMs);
     if (Date.now() >= originCircuitOpenUntil) {
-      try {
-        const originUrl = `${env.ORIGIN_API_URL.replace(/\/$/, "")}${normPath}${canonSearch}`;
+      const originUrl = `${env.ORIGIN_API_URL.replace(/\/$/, "")}${normPath}${canonSearch}`;
+      const doOriginFetch = async (): Promise<{ status: number; headers: [string, string][]; body: ArrayBuffer } | null> => {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         const reqHeaders: Record<string, string> = {
@@ -852,62 +1087,109 @@ export default {
         if (ct) reqHeaders["Content-Type"] = ct;
         const cfIp = request.headers.get("CF-Connecting-IP");
         if (cfIp) reqHeaders["CF-Connecting-IP"] = cfIp;
-
-        let originResp: Response;
         try {
-          originResp = await fetch(originUrl, {
+          const originResp = await fetch(originUrl, {
             method: request.method,
             headers: reqHeaders,
             body: postBody,
             signal: controller.signal,
           });
+          if (originResp.status < 500) {
+            consecutiveCore5xx = 0;
+            const isNullBody = [101, 204, 205, 304].includes(originResp.status);
+            const bodyBytes = isNullBody ? new ArrayBuffer(0) : await originResp.arrayBuffer();
+            const hdrPairs: [string, string][] = [];
+            originResp.headers.forEach((v, k) => hdrPairs.push([k, v]));
+            return { status: originResp.status, headers: hdrPairs, body: bodyBytes };
+          }
+          // Only trip global breaker on tunnel/connectivity 52x/530/502/504 OR >= 3 consecutive core-route 5xxs
+          const isConnectivity5xx =
+            originResp.status === 502 ||
+            originResp.status === 504 ||
+            originResp.status >= 520;
+          if (isConnectivity5xx) {
+            originCircuitOpenUntil = Date.now() + 20_000;
+          } else if (CORE_BREAKER_ROUTES.has(normPath)) {
+            consecutiveCore5xx += 1;
+            if (consecutiveCore5xx >= 3) {
+              originCircuitOpenUntil = Date.now() + 20_000;
+            }
+          }
+          return null;
+        } catch {
+          originCircuitOpenUntil = Date.now() + 20_000;
+          return null;
         } finally {
           clearTimeout(timer);
         }
+      };
 
-        // Pass through all 2xx/3xx/4xx responses from healthy origin (only failover on 5xx or network failure!)
-        if (originResp.status < 500) {
-          const clientHeaders = new Headers(originResp.headers);
-          Object.entries(activeCors).forEach(([k, v]) => clientHeaders.set(k, v));
-          applySecurityHeaders(clientHeaders, false);
-          clientHeaders.set("X-Heeler-Origin", "home-rust-ai");
-          clientHeaders.set("X-Heeler-Edge-Cache", isManualRefresh ? "BYPASS" : "MISS");
-
-          const isNullBody = [101, 204, 205, 304].includes(originResp.status);
-          if (isNullBody) {
-            clientHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate");
-            return new Response(null, { status: originResp.status, headers: clientHeaders });
-          }
-
-          const bodyBytes = await originResp.arrayBuffer();
-          if (originResp.ok && isStatic && !isManualRefresh) {
-            clientHeaders.set("Cache-Control", `public, max-age=${ttl}`);
-          } else {
-            clientHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate");
-          }
-
-          if (originResp.ok && ttl > 0 && !isManualRefresh) {
-            const edgeHeaders = new Headers(clientHeaders);
-            edgeHeaders.set("Cache-Control", `public, s-maxage=${ttl}, max-age=${ttl}`);
-            ctx.waitUntil(
-              cache.put(
-                cacheKey,
-                new Response(bodyBytes.slice(0), { status: originResp.status, headers: edgeHeaders })
-              )
-            );
-          }
-          return new Response(bodyBytes, { status: originResp.status, headers: clientHeaders });
+      let originResult: { status: number; headers: [string, string][]; body: ArrayBuffer } | null = null;
+      if (request.method === "GET" && ttl > 0) {
+        let p = inflightGets.get(cacheUrlStr);
+        if (!p) {
+          p = doOriginFetch().finally(() => inflightGets.delete(cacheUrlStr));
+          inflightGets.set(cacheUrlStr, p);
         }
-        // 5xx from origin -> open circuit briefly for 20s so failover stays instant
-        originCircuitOpenUntil = Date.now() + 20_000;
-      } catch {
-        originCircuitOpenUntil = Date.now() + 20_000;
+        originResult = await p;
+      } else {
+        originResult = await doOriginFetch();
+      }
+
+      if (originResult) {
+        const clientHeaders = new Headers(originResult.headers);
+        Object.entries(activeCors).forEach(([k, v]) => clientHeaders.set(k, v));
+        applySecurityHeaders(clientHeaders, false);
+        clientHeaders.set("X-Heeler-Origin", "home-rust-ai");
+        clientHeaders.set("X-Heeler-Edge-Cache", "MISS");
+
+        const isNullBody = [101, 204, 205, 304].includes(originResult.status);
+        if (isNullBody) {
+          clientHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate");
+          return new Response(null, { status: originResult.status, headers: clientHeaders });
+        }
+
+        if (originResult.status >= 200 && originResult.status < 300 && isStatic) {
+          clientHeaders.set("Cache-Control", `public, max-age=${ttl}`);
+        } else {
+          clientHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate");
+        }
+
+        if (originResult.status >= 200 && originResult.status < 300 && ttl > 0) {
+          const edgeHeaders = new Headers(clientHeaders);
+          edgeHeaders.set("Cache-Control", `public, s-maxage=${ttl}, max-age=${ttl}`);
+          const staleHeaders = new Headers(clientHeaders);
+          const staleTtl = Math.max(ttl * 3, 1800);
+          staleHeaders.set("Cache-Control", `public, s-maxage=${staleTtl}, max-age=${staleTtl}`);
+          ctx.waitUntil(
+            Promise.all([
+              cache.put(cacheKey, new Response(originResult.body.slice(0), { status: originResult.status, headers: edgeHeaders })),
+              cache.put(staleKey, new Response(originResult.body.slice(0), { status: originResult.status, headers: staleHeaders })),
+            ])
+          );
+        }
+        return new Response(originResult.body.slice(0), { status: originResult.status, headers: clientHeaders });
       }
     }
 
-    // 2. Automatic Cloudflare Edge NWS Failover (briefly cached 60-300s to protect NWS from rate-limiting during outages)
+    // 1.5. Stale-If-Error Edge Backup: serve recent cached Heeler AI data during transient origin blips!
+    if (ttl > 0 && request.method === "GET") {
+      const staleHit = await cache.match(staleKey);
+      if (staleHit && staleHit.ok) {
+        const hdrs = new Headers(staleHit.headers);
+        Object.entries(activeCors).forEach(([k, v]) => hdrs.set(k, v));
+        applySecurityHeaders(hdrs, false);
+        hdrs.set("X-Heeler-Edge-Cache", "STALE-IF-ERROR");
+        hdrs.set("Cache-Control", "no-cache, no-store, must-revalidate");
+        return new Response(staleHit.body, { status: staleHit.status, headers: hdrs });
+      }
+    }
+
+    // 2. Automatic Cloudflare Edge NWS Failover
     if (normPath === "/api/ping") {
-      return new Response(null, { status: 204, headers: activeCors });
+      const h = new Headers(activeCors);
+      applySecurityHeaders(h, false);
+      return new Response(null, { status: 204, headers: h });
     }
     const cacheFailover = async (failResp: Response, failTtl: number): Promise<Response> => {
       if (failResp.ok && failTtl > 0 && request.method === "GET") {
@@ -935,7 +1217,7 @@ export default {
       return cacheFailover(buildEdgeRadarMetaFailover(), 60);
     }
     if (normPath === "/api/domain-geojson") {
-      return cacheFailover(buildEdgeDomainGeoFailover(), 300);
+      return cacheFailover(await buildEdgeDomainGeoFailover(url, env), 300);
     }
     if (normPath === "/api/about") {
       return cacheFailover(buildEdgeAboutFailover(), 300);
@@ -960,10 +1242,53 @@ export default {
           models_used: ["National Weather Service (Cloudflare Edge Failover)"],
         },
       },
-      503
+      503,
+      activeCors
     );
   },
 };
+
+async function handleDesktopLatestProxy(url: URL, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const cache = (caches as unknown as { default: Cache }).default;
+  const key = new Request(`${url.origin}/api/desktop/latest`, { method: "GET" });
+  const hit = await cache.match(key);
+  if (hit) {
+    const hdrs = new Headers(hit.headers);
+    Object.entries(PUBLIC_GET_CORS_HEADERS).forEach(([k, v]) => hdrs.set(k, v));
+    applySecurityHeaders(hdrs, false);
+    hdrs.set("X-Heeler-Edge-Cache", "HIT");
+    return new Response(hit.body, { status: hit.status, headers: hdrs });
+  }
+  try {
+    const res = await fetchWithTimeout(
+      "https://api.github.com/repos/HeelerWN/heeler-weather-network/releases/latest",
+      {
+        headers: {
+          "User-Agent": env.NWS_USER_AGENT || "HeelerWeatherNetwork-Edge/1.0",
+          Accept: "application/vnd.github+json",
+        },
+      },
+      7000
+    );
+    if (!res.ok) {
+      return jsonResp({ error: `GitHub API returned ${res.status}` }, res.status === 404 ? 404 : 502);
+    }
+    const body = await res.arrayBuffer();
+    const hdrs = new Headers({
+      "Content-Type": "application/json",
+      "Cache-Control": "public, max-age=300",
+      "X-Heeler-Edge-Cache": "MISS",
+      ...PUBLIC_GET_CORS_HEADERS,
+    });
+    applySecurityHeaders(hdrs, false);
+    const edgeHdrs = new Headers(hdrs);
+    edgeHdrs.set("Cache-Control", "public, s-maxage=900, max-age=900");
+    ctx.waitUntil(cache.put(key, new Response(body.slice(0), { status: 200, headers: edgeHdrs })));
+    return new Response(body, { status: 200, headers: hdrs });
+  } catch {
+    return jsonResp({ error: "Release server temporarily unreachable." }, 503);
+  }
+}
 
 const DOMAIN_WFOS = [
   "nws little rock",
@@ -1008,6 +1333,7 @@ function mapAlerts(features: any[]): any[] {
     const ev = String(p.event || "Weather Alert");
     const evLc = ev.toLowerCase();
     const params = p.parameters || {};
+    const ugcCodes: string[] = Array.isArray(p.geocode?.UGC) ? p.geocode.UGC.map(String) : [];
     const damageThreatRaw =
       params.tornadoDamageThreat?.[0] ||
       params.thunderstormDamageThreat?.[0] ||
@@ -1037,6 +1363,7 @@ function mapAlerts(features: any[]): any[] {
       category,
       headline: p.headline || ev,
       area_desc: p.areaDesc || "",
+      ugc_codes: ugcCodes,
       description: p.description || "",
       instruction: p.instruction || null,
       effective: p.effective || null,
@@ -1070,9 +1397,70 @@ function condIcon(desc: string): string {
   if (lc.includes("snow")) return "snow";
   if (lc.includes("rain") || lc.includes("shower")) return "rain";
   if (lc.includes("fog")) return "fog";
-  if (lc.includes("cloudy") || lc.includes("overcast")) return "cloudy";
   if (lc.includes("partly")) return "partly-cloudy";
+  if (lc.includes("cloudy") || lc.includes("overcast")) return "cloudy";
   return "clear";
+}
+
+function classifyNwsPrecipType(desc: string, pop: number): string {
+  const lc = desc.toLowerCase();
+  if (lc.includes("freezing")) return "Freezing Rain";
+  if (lc.includes("sleet") || lc.includes("ice pellet")) return "Sleet";
+  if (lc.includes("snow") || lc.includes("flurr")) return "Snow";
+  if (lc.includes("wintry") || lc.includes("mix")) return "Wintry Mix";
+  if (lc.includes("rain") || lc.includes("shower") || lc.includes("thunder") || pop >= 20) return "Rain";
+  return "None";
+}
+
+function parseNwsWindMph(raw: unknown): number {
+  const m = String(raw ?? "").match(/\d+/);
+  return m ? Number(m[0]) : 0;
+}
+
+/** Fast NOAA solar sunrise/sunset calculator in America/Chicago so Edge failover keeps sunrise/sunset live */
+function computeSunriseSunsetCt(lat: number, lon: number, dateIso: string): { sunrise: string | null; sunset: string | null } {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateIso);
+  if (!m) return { sunrise: null, sunset: null };
+  const yr = Number(m[1]);
+  const mo = Number(m[2]);
+  const da = Number(m[3]);
+  const doy = Math.floor((Date.UTC(yr, mo - 1, da) - Date.UTC(yr, 0, 1)) / 86_400_000) + 1;
+  const rad = Math.PI / 180;
+  const gamma = ((2 * Math.PI) / 365) * (doy - 1);
+  const eqtime =
+    229.18 *
+    (0.000075 +
+      0.001868 * Math.cos(gamma) -
+      0.032077 * Math.sin(gamma) -
+      0.014615 * Math.cos(2 * gamma) -
+      0.040849 * Math.sin(2 * gamma));
+  const decl =
+    0.006918 -
+    0.399912 * Math.cos(gamma) +
+    0.070257 * Math.sin(gamma) -
+    0.006758 * Math.cos(2 * gamma) +
+    0.000907 * Math.sin(2 * gamma) -
+    0.002697 * Math.cos(3 * gamma) +
+    0.00148 * Math.sin(3 * gamma);
+  const cosHa =
+    Math.cos(90.833 * rad) / (Math.cos(lat * rad) * Math.cos(decl)) - Math.tan(lat * rad) * Math.tan(decl);
+  if (cosHa < -1 || cosHa > 1) return { sunrise: null, sunset: null };
+  const haDeg = Math.acos(cosHa) / rad;
+  const riseUtcMin = 720 - 4 * (lon + haDeg) - eqtime;
+  const setUtcMin = 720 - 4 * (lon - haDeg) - eqtime;
+  const fmt = (utcMin: number) => {
+    const d = new Date(Date.UTC(yr, mo - 1, da, 0, Math.round(utcMin)));
+    try {
+      return new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Chicago",
+        hour: "numeric",
+        minute: "2-digit",
+      }).format(d);
+    } catch {
+      return null;
+    }
+  };
+  return { sunrise: fmt(riseUtcMin), sunset: fmt(setUtcMin) };
 }
 
 async function buildEdgeAlertsFailover(env: Env): Promise<Response> {
@@ -1096,7 +1484,7 @@ async function buildEdgeAlertsFailover(env: Env): Promise<Response> {
 }
 
 async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
-  const locId = url.searchParams.get("location") || "beebe-ar";
+  const locId = (url.searchParams.get("location") || "beebe-ar").toLowerCase();
   const hub = Object.hasOwn(HUB_COORDS, locId) ? HUB_COORDS[locId] : HUB_COORDS["beebe-ar"];
   const hasLat = url.searchParams.has("lat") && url.searchParams.has("lon");
   const latParam = Number(url.searchParams.get("lat"));
@@ -1132,12 +1520,12 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
       fetchWithTimeout(
         "https://api.weather.gov/alerts/active?area=AR,MO,TN,MS,LA,TX,OK",
         { headers: { "User-Agent": ua, Accept: "application/geo+json" } },
-        9000
+        8000
       ),
       fetchWithTimeout(
         `https://api.weather.gov/points/${lat.toFixed(4)},${lon.toFixed(4)}`,
         { headers: { "User-Agent": ua, Accept: "application/geo+json" } },
-        9000
+        8000
       ),
     ]);
     if (alertsRes.ok) alertsData = await alertsRes.json();
@@ -1153,12 +1541,12 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
 
   const [fcData, hrData]: [any, any] = await Promise.all([
     fcUrl
-      ? fetchWithTimeout(fcUrl, { headers: { "User-Agent": ua } }, 9000)
+      ? fetchWithTimeout(fcUrl, { headers: { "User-Agent": ua } }, 8000)
           .then((r) => (r.ok ? r.json() : {}))
           .catch(() => ({}))
       : Promise.resolve({}),
     hrUrl
-      ? fetchWithTimeout(hrUrl, { headers: { "User-Agent": ua } }, 9000)
+      ? fetchWithTimeout(hrUrl, { headers: { "User-Agent": ua } }, 8000)
           .then((r) => (r.ok ? r.json() : {}))
           .catch(() => ({}))
       : Promise.resolve({}),
@@ -1166,22 +1554,27 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
 
   const periods: any[] = fcData?.properties?.periods || [];
   const hrPeriods: any[] = hrData?.properties?.periods || [];
-  const first = periods[0] || {};
+  // Never fabricate fake 60-62°F "Fair" forecasts when NWS fails upstream -> return uncached 503!
+  if (periods.length === 0 && hrPeriods.length === 0) {
+    return jsonResp({ error: "Upstream NWS forecast feed temporarily empty." }, 503);
+  }
+
+  const first = periods[0] || hrPeriods[0];
   const firstHr = hrPeriods[0] || first;
 
   const labelParam = sanitizeLabel(url.searchParams.get("label"));
   const countyParam = sanitizeLabel(url.searchParams.get("county"));
   const cityName = labelParam || ptData?.properties?.relativeLocation?.properties?.city || nearestHub.name;
   const countyName = countyParam || nearestHub.county;
-  const stateCode = ptData?.properties?.relativeLocation?.properties?.state || "AR";
+  const stateCode = ptData?.properties?.relativeLocation?.properties?.state || nearestHub.state || "AR";
   const wfo = ptData?.properties?.gridId || nearestHub.wfo;
 
   const hourly = hrPeriods.slice(0, 24).map((hp: any) => {
-    const t = Number(hp.temperature ?? 60);
+    const t = Number(hp.temperature ?? first.temperature ?? 55);
     const pop = Number(hp.probabilityOfPrecipitation?.value ?? 0);
     const rh = Number(hp.relativeHumidity?.value ?? 60);
     const shortFc = String(hp.shortForecast || "Fair");
-    const windMph = parseInt(String(hp.windSpeed || "5"), 10) || 5;
+    const windMph = parseNwsWindMph(hp.windSpeed);
     return {
       time_iso: hp.startTime || new Date().toISOString(),
       hour_label: hp.startTime ? new Date(hp.startTime).toLocaleTimeString("en-US", { hour: "numeric", timeZone: "America/Chicago" }) : "Now",
@@ -1189,7 +1582,7 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
       temp_max_f: t + 1,
       precip_chance_pct: pop,
       precip_severity: pop >= 60 ? "Moderate" : pop >= 25 ? "Light" : "None",
-      precip_type: shortFc.toLowerCase().includes("snow") ? "Snow" : pop >= 20 ? "Rain" : "None",
+      precip_type: classifyNwsPrecipType(shortFc, pop),
       humidity_min_pct: Math.max(0, rh - 4),
       humidity_max_pct: Math.min(100, rh + 4),
       condition: shortFc,
@@ -1201,30 +1594,37 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
     };
   });
 
+  const nowTemp = Number(firstHr.temperature ?? first.temperature ?? 55);
   const weekly: any[] = [];
   for (let i = 0; i < periods.length && weekly.length < 7; ) {
     const p1 = periods[i];
-    const t1 = Number(p1.temperature ?? 60);
+    const t1 = Number(p1.temperature ?? nowTemp);
     const pop1 = Number(p1.probabilityOfPrecipitation?.value ?? 0);
     const isDay = Boolean(p1.isDaytime);
+    const dateIso = String(p1.startTime || "").slice(0, 10) || new Date().toISOString().slice(0, 10);
     let hi = t1;
-    let lo = t1 - 12;
+    let lo = t1;
     let pop = pop1;
     if (isDay && i + 1 < periods.length) {
       const p2 = periods[i + 1];
-      const t2 = Number(p2.temperature ?? t1 - 15);
+      const t2 = Number(p2.temperature ?? t1 - 12);
       hi = Math.max(t1, t2);
       lo = Math.min(t1, t2);
       pop = Math.max(pop1, Number(p2.probabilityOfPrecipitation?.value ?? 0));
       i += 2;
     } else {
-      hi = t1 + 10;
-      lo = t1;
+      // Nighttime first period: use observed/hourly max for today instead of fabricating t1 + 10
+      const todayHourlyMax = hourly
+        .filter((h) => h.time_iso.slice(0, 10) === dateIso)
+        .reduce((m, h) => Math.max(m, h.temp_max_f), Math.round(nowTemp));
+      hi = Math.max(t1, todayHourlyMax);
+      lo = Math.min(t1, Math.round(nowTemp));
       i += 1;
     }
     const shortFc = String(p1.shortForecast || "Fair");
+    const sun = computeSunriseSunsetCt(lat, lon, dateIso);
     weekly.push({
-      date: String(p1.startTime || "").slice(0, 10) || new Date().toISOString().slice(0, 10),
+      date: dateIso,
       day_label: String(p1.name || "Today"),
       high_min_f: hi - 1,
       high_max_f: hi + 1,
@@ -1233,41 +1633,20 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
       condition: shortFc,
       icon: condIcon(shortFc),
       precip_chance_pct: pop,
-      precip_type: shortFc.toLowerCase().includes("snow") ? "Snow" : pop >= 20 ? "Rain" : "None",
+      precip_type: classifyNwsPrecipType(shortFc, pop),
       humidity_min_pct: 45,
       humidity_max_pct: 80,
       uv_index_max: null,
-      sunrise: null,
-      sunset: null,
+      sunrise: sun.sunrise,
+      sunset: sun.sunset,
       special_events: [],
       confidence_pct: 75,
     });
   }
 
-  const today = weekly[0] || {
-    date: new Date().toISOString().slice(0, 10),
-    day_label: "Today",
-    high_min_f: 60,
-    high_max_f: 62,
-    low_min_f: 42,
-    low_max_f: 44,
-    condition: String(first.shortForecast || "Fair"),
-    icon: condIcon(String(first.shortForecast || "Fair")),
-    precip_chance_pct: Number(first.probabilityOfPrecipitation?.value ?? 10),
-    precip_type: "None",
-    humidity_min_pct: 45,
-    humidity_max_pct: 80,
-    uv_index_max: null,
-    sunrise: null,
-    sunset: null,
-    special_events: [],
-    confidence_pct: 75,
-  };
-
-  const nowTemp = Number(firstHr.temperature ?? today.high_max_f);
-  const nowWind = parseInt(String(firstHr.windSpeed || "5"), 10) || 5;
+  const today = weekly[0];
+  const nowWind = parseNwsWindMph(firstHr.windSpeed);
   const nowRh = Math.max(1, Math.min(100, Number(firstHr.relativeHumidity?.value ?? 60)));
-  // Smooth zero-cliff NOAA Wind Chill / Heat Index & Magnus Dewpoint
   const nowFeels = (() => {
     const noaaWc = (t: number, w: number) => {
       const v16 = Math.pow(w, 0.16);
@@ -1312,13 +1691,13 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
       wfo,
       asos_station: nearestHub.asos,
       in_arkansas: stateCode === "AR",
-      region: "Cloudflare Edge Failover",
+      region: nearestHub.region || "Cloudflare Edge Failover",
     },
     meta: {
       source_mode: "nws_failover",
       ai_active: false,
       ai_model: null,
-      fallback_reason: "Home workstation offline — Cloudflare Edge failed over directly to live NWS.",
+      fallback_reason: "Primary Heeler weather desk offline — Cloudflare Edge failed over directly to live NWS.",
       generated_at: new Date().toISOString(),
       models_used: ["National Weather Service (Cloudflare Edge Failover)"],
     },
@@ -1329,10 +1708,10 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
       humidity_pct: nowRh,
       dewpoint_f: nowDew,
       wind_mph: nowWind,
-      wind_dir: String(firstHr.windDirection || "S"),
+      wind_dir: String(firstHr.windDirection || "Calm"),
       condition: String(firstHr.shortForecast || today.condition),
       uv_index: 0,
-      observation_station: nearestHub.asos,
+      observation_station: "NWS Gridpoint (Edge Failover)",
       observed_at: new Date().toISOString(),
     },
     today,
@@ -1347,12 +1726,12 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
       hail_intensity: 0,
       arrival_window: null,
       end_window: null,
-      spc_category: "NONE",
-      headline: "Cloudflare Edge NWS Failover — monitor official NWS warnings above.",
+      spc_category: "UNAVAILABLE",
+      headline: "Severe outlook unavailable in Edge Failover — monitor official NWS warnings above.",
     },
     ai_briefing: {
       headline: `${cityName}, ${stateCode} — Official NWS Edge Failover`,
-      summary: String(first.detailedForecast || "Live NWS guidance active while Heeler AI workstation reconnects."),
+      summary: String(first.detailedForecast || "Live NWS guidance active while Heeler weather desk reconnects."),
       model_reasoning: "Direct Cloudflare Edge Worker failover to official api.weather.gov.",
       special_events: [],
       confidence_note: "Official National Weather Service point guidance active.",
@@ -1363,18 +1742,26 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
 }
 
 function buildEdgeLocationsFailover(): Response {
-  const locations = Object.entries(HUB_COORDS).map(([id, h]) => ({
-    id,
-    name: h.name,
-    state: "AR",
-    county: h.county,
-    lat: h.lat,
-    lon: h.lon,
-    wfo: h.wfo,
-    asos_station: h.asos,
-    in_arkansas: true,
-    region: "Arkansas",
-  }));
+  const seen = new Set<string>();
+  const locations = Object.entries(HUB_COORDS)
+    .filter(([id]) => {
+      if (id === "helena-west-helena-ar") return false;
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    })
+    .map(([id, h]) => ({
+      id,
+      name: h.name,
+      state: h.state,
+      county: h.county,
+      lat: h.lat,
+      lon: h.lon,
+      wfo: h.wfo,
+      asos_station: h.asos,
+      in_arkansas: h.in_arkansas,
+      region: h.region,
+    }));
   return jsonResp({ default_id: "beebe-ar", locations });
 }
 
@@ -1411,7 +1798,25 @@ function buildEdgeRadarMetaFailover(): Response {
   });
 }
 
-function buildEdgeDomainGeoFailover(): Response {
+async function buildEdgeDomainGeoFailover(url: URL, env: Env): Promise<Response> {
+  // Serve bundled static Arkansas 75-county + 50-mile buffer GeoJSON directly from Cloudflare Assets!
+  if (env.ASSETS) {
+    try {
+      const staticResp = await env.ASSETS.fetch(new Request(`${url.origin}/data/domain-geojson.json`, { method: "GET" }));
+      if (staticResp.ok) {
+        const hdrs = new Headers({
+          "Content-Type": "application/json",
+          "Cache-Control": "public, max-age=3600",
+          "X-Heeler-Origin": "cloudflare-edge-static-geojson",
+          ...PUBLIC_GET_CORS_HEADERS,
+        });
+        applySecurityHeaders(hdrs, false);
+        return new Response(staticResp.body, { status: 200, headers: hdrs });
+      }
+    } catch {
+      // fall through to minimal bbox
+    }
+  }
   return jsonResp({
     domain: {
       type: "FeatureCollection",
@@ -1427,7 +1832,7 @@ function buildEdgeDomainGeoFailover(): Response {
       ],
     },
     ar_counties: { type: "FeatureCollection", features: [] },
-    us_states: { type: "FeatureCollection", features: [] },
+    buffer_counties: { type: "FeatureCollection", features: [] },
   });
 }
 
@@ -1435,7 +1840,7 @@ function buildEdgeAboutFailover(): Response {
   return jsonResp({
     project_name: "Heeler Weather Network",
     domain_description:
-      "Independent AI-calibrated probabilistic forecasting for Arkansas + 50-mile buffer. Currently operating in automatic Cloudflare Edge NWS Failover mode while the home AI workstation reconnects.",
+      "Independent AI-calibrated probabilistic forecasting for Arkansas + 50-mile buffer. Currently operating in automatic Cloudflare Edge NWS Failover mode while the primary weather desk reconnects.",
     ollama_online: false,
     active_models: [],
     failover_ready: true,

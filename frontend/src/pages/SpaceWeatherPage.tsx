@@ -28,6 +28,7 @@ import type { HomeResponse, SpaceWeatherResponse, ViewMode } from '../types';
 interface Props {
   data: SpaceWeatherResponse | null;
   loading: boolean;
+  onRetry?: () => void;
   viewMode: ViewMode;
   homeData: HomeResponse | null;
 }
@@ -116,13 +117,21 @@ function skyViewingNote(homeData: HomeResponse | null): string | null {
   if (!homeData) return null;
   const cond = (homeData.current.condition || '').toLowerCase();
   const loc = `${homeData.location.name}, ${homeData.location.state}`;
-  if (cond.includes('clear') || cond.includes('fair') || cond.includes('sunny')) {
-    return `Live Sky Check (${loc}): ${homeData.current.condition} — great transparency for stargazing or scanning the northern horizon after dark!`;
-  }
   if (cond.includes('partly') || cond.includes('few') || cond.includes('scattered')) {
     return `Live Sky Check (${loc}): ${homeData.current.condition} — partial sky breaks available for viewing between clouds.`;
   }
+  if (cond.includes('clear') || cond.includes('fair') || cond.includes('sunny')) {
+    return `Live Sky Check (${loc}): ${homeData.current.condition} — great transparency for stargazing or scanning the northern horizon after dark!`;
+  }
   return `Live Sky Check (${loc}): ${homeData.current.condition} — cloud cover would likely block faint horizon aurora right now; check our hourly forecast for clearing.`;
+}
+
+function cleanSwpcBulletinText(raw: string): string {
+  return (raw || '')
+    .split(/\r?\n/)
+    .filter((line) => !/^(Space Weather Message Code|Serial Number|Issue Time)\s*:/i.test(line.trim()))
+    .join('\n')
+    .trim();
 }
 
 function formatDayShort(isoDate: string): string {
@@ -132,24 +141,50 @@ function formatDayShort(isoDate: string): string {
   return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
 }
 
-export function SpaceWeatherPage({ data, loading, viewMode, homeData }: Props) {
+export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }: Props) {
   const [sunBand, setSunBand] = useState<'195' | '131'>('195');
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
+  const [expandedAlertIdx, setExpandedAlertIdx] = useState<number | null>(null);
+  const [auroraImgErr, setAuroraImgErr] = useState<boolean>(false);
+  const [sunImgErr, setSunImgErr] = useState<boolean>(false);
 
   if (loading && !data) {
     return (
-      <ForecastLoadingCard
-        accent="indigo"
-        title="Loading Live NOAA Space Weather & Arkansas Aurora Outlook..."
-        detail="Fetching official NOAA Space Weather Prediction Center (SWPC) G/R/S scales, DSCOVR solar wind telemetry, GOES X-ray solar flare readings, live GOES-19 Sun imagery, and Northern Hemisphere OVATION aurora oval..."
-      />
+      <div className="space-y-5">
+        <ForecastLoadingCard
+          accent="indigo"
+          title="Loading Live NOAA Space Weather & Arkansas Aurora Outlook..."
+          detail="Fetching official NOAA Space Weather Prediction Center (SWPC) G/R/S scales, DSCOVR solar wind telemetry, GOES X-ray solar flare readings, live GOES-19 Sun imagery, and Northern Hemisphere OVATION aurora oval..."
+        />
+        {/* 100% client-side Star Dome, 7-Day Moon Phases & Meteor Showers load instantaneously even while SWPC fetches */}
+        <NightSkyGuide homeData={homeData} viewMode={viewMode} />
+      </div>
     );
   }
 
   if (!data) {
     return (
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-6 text-sm text-slate-600 dark:text-slate-300">
-        Space weather feeds are temporarily unavailable. Please click Refresh to try again.
+      <div className="space-y-5">
+        <div className="rounded-2xl border border-amber-500/40 bg-white dark:bg-slate-900/80 p-5 flex flex-wrap items-center justify-between gap-3 text-sm text-slate-700 dark:text-slate-300">
+          <div>
+            <h1 className="font-bold text-base text-slate-900 dark:text-white">
+              Live NOAA SWPC Space Weather Feeds Temporarily Unavailable
+            </h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Our 100% offline Arkansas Star Dome, 7-Day Moon Phase Calendar, and Meteor Shower Forecast remain fully live below.
+            </p>
+          </div>
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer transition"
+            >
+              Retry NOAA SWPC
+            </button>
+          )}
+        </div>
+        <NightSkyGuide homeData={homeData} viewMode={viewMode} />
       </div>
     );
   }
@@ -308,13 +343,20 @@ export function SpaceWeatherPage({ data, loading, viewMode, homeData }: Props) {
               LIVE NOAA
             </span>
           </div>
-          <div className="bg-slate-950 flex items-center justify-center p-2">
-            <img
-              src={withCacheBust(data.aurora_north_image_url, cacheBust)}
-              alt="Live NOAA SWPC Northern Hemisphere OVATION Aurora Probability Map"
-              loading="lazy"
-              className="w-full max-h-[420px] object-contain rounded-lg"
-            />
+          <div className="bg-slate-950 flex items-center justify-center p-2 min-h-[220px]">
+            {auroraImgErr ? (
+              <div className="p-6 text-center text-xs text-slate-400">
+                NOAA OVATION aurora oval imagery is temporarily unavailable upstream.
+              </div>
+            ) : (
+              <img
+                src={withCacheBust(data.aurora_north_image_url, cacheBust)}
+                alt="Live NOAA SWPC Northern Hemisphere OVATION Aurora Probability Map"
+                loading="lazy"
+                onError={() => setAuroraImgErr(true)}
+                className="w-full max-h-[420px] object-contain rounded-lg"
+              />
+            )}
           </div>
           <p className="px-4 py-2.5 text-[11px] text-slate-500 dark:text-slate-400">
             Green = low/moderate aurora overhead · Red = intense aurora. Even when the green oval stays over
@@ -336,7 +378,7 @@ export function SpaceWeatherPage({ data, loading, viewMode, homeData }: Props) {
             <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-950 p-0.5 border border-slate-200 dark:border-slate-800">
               <button
                 type="button"
-                onClick={() => setSunBand('195')}
+                onClick={() => { setSunBand('195'); setSunImgErr(false); }}
                 className={`px-2 py-0.5 text-[11px] font-semibold rounded-md transition cursor-pointer ${
                   sunBand === '195'
                     ? 'bg-emerald-600 text-white'
@@ -347,7 +389,7 @@ export function SpaceWeatherPage({ data, loading, viewMode, homeData }: Props) {
               </button>
               <button
                 type="button"
-                onClick={() => setSunBand('131')}
+                onClick={() => { setSunBand('131'); setSunImgErr(false); }}
                 className={`px-2 py-0.5 text-[11px] font-semibold rounded-md transition cursor-pointer ${
                   sunBand === '131'
                     ? 'bg-cyan-600 text-white'
@@ -358,13 +400,20 @@ export function SpaceWeatherPage({ data, loading, viewMode, homeData }: Props) {
               </button>
             </div>
           </div>
-          <div className="bg-slate-950 flex items-center justify-center p-2">
-            <img
-              src={withCacheBust(sunBand === '195' ? data.sun_suvi_195_url : data.sun_suvi_131_url, cacheBust)}
-              alt={`Live NOAA GOES Solar Ultraviolet Imager (${sunBand} Angstrom) view of the Sun`}
-              loading="lazy"
-              className="w-full max-h-[420px] object-contain rounded-lg"
-            />
+          <div className="bg-slate-950 flex items-center justify-center p-2 min-h-[220px]">
+            {sunImgErr ? (
+              <div className="p-6 text-center text-xs text-slate-400">
+                NOAA GOES SUVI solar imagery is temporarily unavailable upstream.
+              </div>
+            ) : (
+              <img
+                src={withCacheBust(sunBand === '195' ? data.sun_suvi_195_url : data.sun_suvi_131_url, cacheBust)}
+                alt={`Live NOAA GOES Solar Ultraviolet Imager (${sunBand} Angstrom) view of the Sun`}
+                loading="lazy"
+                onError={() => setSunImgErr(true)}
+                className="w-full max-h-[420px] object-contain rounded-lg"
+              />
+            )}
           </div>
           <p className="px-4 py-2.5 text-[11px] text-slate-500 dark:text-slate-400">
             Live extreme-ultraviolet view of the Sun from NOAA&apos;s GOES weather satellite (22,236 miles above
@@ -522,7 +571,7 @@ export function SpaceWeatherPage({ data, loading, viewMode, homeData }: Props) {
                     className="absolute left-0 right-0 border-t border-dashed border-rose-500/75 pointer-events-none"
                     style={{ bottom: `${(7 / 9) * 100}%` }}
                   />
-                  {data.kp_series.slice(-24).map((pt) => {
+                  {data.kp_series.slice(-32).map((pt) => {
                     const pct = Math.max(6, Math.min(100, (pt.kp / 9) * 100));
                     const isPred = pt.observed === 'predicted';
                     return (
@@ -555,7 +604,10 @@ export function SpaceWeatherPage({ data, loading, viewMode, homeData }: Props) {
                   Recent Official NOAA SWPC Bulletins
                 </div>
                 <div className="space-y-2">
-                  {data.alerts.slice(0, 4).map((al, idx) => (
+                  {data.alerts.slice(0, 4).map((al, idx) => {
+                    const cleanedMsg = cleanSwpcBulletinText(al.message);
+                    const isExpanded = expandedAlertIdx === idx;
+                    return (
                     <div
                       key={`${al.product_id}-${idx}`}
                       className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 text-xs space-y-1"
@@ -564,11 +616,21 @@ export function SpaceWeatherPage({ data, loading, viewMode, homeData }: Props) {
                         <span className="font-bold text-slate-900 dark:text-white">{al.headline}</span>
                         <span className="font-mono text-[10.5px] text-slate-500">{al.issue_datetime.slice(0, 16)} UTC</span>
                       </div>
-                      <p className="text-[11px] text-slate-600 dark:text-slate-400 whitespace-pre-line line-clamp-3">
-                        {al.message}
+                      <p className={`text-[11px] text-slate-600 dark:text-slate-400 whitespace-pre-line ${isExpanded ? '' : 'line-clamp-3'}`}>
+                        {cleanedMsg}
                       </p>
+                      {cleanedMsg.length > 180 && (
+                        <button
+                          type="button"
+                          onClick={() => setExpandedAlertIdx(isExpanded ? null : idx)}
+                          className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                        >
+                          {isExpanded ? 'Show less' : 'Read full bulletin'}
+                        </button>
+                      )}
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}

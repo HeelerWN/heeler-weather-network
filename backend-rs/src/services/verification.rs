@@ -263,9 +263,12 @@ async fn log_head_to_head_forecasts(
                                 let wt_hi = prior_model_weight(m, lead_h, false) * adaptive.high_mult(m);
                                 let wt_lo = prior_low_model_weight(m, lead_h) * adaptive.low_mult(m);
                                 let wp = prior_model_weight(m, lead_h, true) * adaptive.precip_mult(m);
-                                hi_num += hf * wt_hi;
+                                // Match ensemble.rs per-model online debiasing BEFORE weighted blending!
+                                let mb_hi = adaptive.model_high_bias_f.get(m).copied().unwrap_or(0.0);
+                                let mb_lo = adaptive.model_low_bias_f.get(m).copied().unwrap_or(0.0);
+                                hi_num += (hf - mb_hi) * wt_hi;
                                 hi_den += wt_hi;
-                                lo_num += lf * wt_lo;
+                                lo_num += (lf - mb_lo) * wt_lo;
                                 lo_den += wt_lo;
                                 // Only average PoP across models that actually publish PoP (never dilute with 0.0!)
                                 if let Some(p_val) = pop_opt {
@@ -352,9 +355,20 @@ async fn log_head_to_head_forecasts(
                             let clear_frac = ((100.0 - cloud_est) / 80.0).clamp(0.0, 1.0)
                                 * (1.0 - (det_pop / 80.0).clamp(0.0, 1.0))
                                 * if ens_pcp >= 0.10 { 0.25 } else { 1.0 };
-                            let (regime_hi_corr, regime_lo_corr) = adaptive.daily_bias_for_sky(clear_frac);
+                            let has_per_model_bias =
+                                !adaptive.model_high_bias_f.is_empty() && !adaptive.model_low_bias_f.is_empty();
+                            let (regime_hi_raw, regime_lo_raw) = adaptive.daily_bias_for_sky(clear_frac);
+                            let (regime_hi_corr, regime_lo_corr) = if has_per_model_bias {
+                                (
+                                    (regime_hi_raw - adaptive.high_bias_corr_f).clamp(-2.0, 2.0),
+                                    (regime_lo_raw - adaptive.low_bias_corr_f).clamp(-2.0, 2.0),
+                                )
+                            } else {
+                                (regime_hi_raw, regime_lo_raw)
+                            };
                             let heeler_hi = ens_hi + combine_daily_temp_shift(regime_hi_corr, ml_adj.high_delta_f);
-                            let heeler_lo = ens_lo + combine_daily_temp_shift(regime_lo_corr, ml_adj.low_delta_f);
+                            let heeler_lo = (ens_lo + combine_daily_temp_shift(regime_lo_corr, ml_adj.low_delta_f))
+                                .min(heeler_hi);
                             let heeler_pop = ml_adj
                                 .calibrated_pop_pct
                                 .map(|p| 0.55 * det_pop + 0.45 * p)

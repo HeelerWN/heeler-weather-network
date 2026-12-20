@@ -250,7 +250,7 @@ export function SeasonalOutlookView({
     }
 
     if (userLoc) {
-      L.circleMarker([userLoc.lat, userLoc.lon], {
+      const m = L.circleMarker([userLoc.lat, userLoc.lon], {
         radius: 5,
         color: '#ffffff',
         weight: 2,
@@ -258,6 +258,10 @@ export function SeasonalOutlookView({
         fillOpacity: 1,
         pane: 'seasonalPinsPane',
       }).addTo(group);
+      m.bindTooltip(
+        `<div class="font-bold text-white">${escapeHtml(userLoc.name)}, ${escapeHtml(userLoc.state)}</div><div class="text-[11px] text-amber-300 font-mono">Your selected location</div>`,
+        { className: 'heeler-tooltip', direction: 'top' }
+      );
     }
   }, [horizon, mapMetric, domainGeo, userLoc]);
 
@@ -268,7 +272,20 @@ export function SeasonalOutlookView({
         ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
         : 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30';
 
-  const isOneMonth = horizon.horizon_id === 'one_month';
+  const isOneMonth = horizon.horizon_id === '1m' || horizon.horizon_id === 'one_month';
+  const hasMembers = horizon.member_count > 0;
+  const tempAnomTone =
+    horizon.temp_anomaly_f <= -0.5
+      ? 'text-sky-600 dark:text-sky-400'
+      : horizon.temp_anomaly_f >= 0.5
+        ? 'text-amber-600 dark:text-amber-400'
+        : 'text-slate-600 dark:text-slate-300';
+  const precipAnomTone =
+    horizon.precip_anomaly_pct <= -5
+      ? 'text-amber-600 dark:text-amber-400'
+      : horizon.precip_anomaly_pct >= 5
+        ? 'text-emerald-600 dark:text-emerald-400'
+        : 'text-slate-600 dark:text-slate-300';
 
   return (
     <div className="space-y-4">
@@ -301,7 +318,15 @@ export function SeasonalOutlookView({
               Precipitation
             </h1>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Independent <strong className="text-slate-800 dark:text-slate-200">{horizon.model_name}</strong> ({horizon.member_count} climate ensemble members) compared directly alongside Official NOAA Climate Prediction Center ({isOneMonth ? '1-Month' : '3-Month'}) outlooks.
+              {hasMembers ? (
+                <>
+                  Independent <strong className="text-slate-800 dark:text-slate-200">{horizon.model_name}</strong> ({horizon.member_count} climate ensemble members) compared directly alongside Official NOAA Climate Prediction Center ({isOneMonth ? '1-Month' : '3-Month'}) outlooks.
+                </>
+              ) : (
+                <>
+                  Official NOAA Climate Prediction Center ({isOneMonth ? '1-Month' : '3-Month'}) outlooks shown while ECMWF climate ensemble refreshes.
+                </>
+              )}
             </p>
           </div>
           <div className="text-right text-[11px] font-mono text-slate-500 dark:text-slate-400">
@@ -322,7 +347,7 @@ export function SeasonalOutlookView({
                 <Thermometer className="w-4 h-4 text-amber-500" />
                 Temperature Outlook (Heeler vs. NOAA CPC)
               </h2>
-              <span className="font-mono text-sm font-extrabold text-amber-600 dark:text-amber-400">
+              <span className={`font-mono text-sm font-extrabold ${tempAnomTone}`}>
                 {fmtSigned(horizon.temp_anomaly_f, '°F', 1)}
               </span>
             </div>
@@ -388,7 +413,7 @@ export function SeasonalOutlookView({
                 <CloudRain className="w-4 h-4 text-emerald-500" />
                 Precipitation Outlook (Heeler vs. NOAA CPC)
               </h2>
-              <span className="font-mono text-sm font-extrabold text-emerald-600 dark:text-emerald-400">
+              <span className={`font-mono text-sm font-extrabold ${precipAnomTone}`}>
                 {fmtSigned(horizon.precip_anomaly_pct, '%', 0)}
               </span>
             </div>
@@ -597,9 +622,19 @@ export function SeasonalOutlookView({
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between text-[11px] font-mono text-slate-600 dark:text-slate-400 pt-1 border-t border-slate-200/70 dark:border-slate-800">
-                  <span>Above Normal Temp: <strong className="text-amber-600 dark:text-amber-400">{m.prob_above_temp_pct}%</strong></span>
-                  <span>Above Normal Precip: <strong className="text-emerald-600 dark:text-emerald-400">{m.prob_above_precip_pct}%</strong></span>
+                <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] font-mono text-slate-600 dark:text-slate-400 pt-1 border-t border-slate-200/70 dark:border-slate-800">
+                  <span>
+                    {m.prob_above_temp_pct >= 50 ? 'Above Normal Temp: ' : 'Below Normal Temp: '}
+                    <strong className={m.prob_above_temp_pct >= 50 ? 'text-amber-600 dark:text-amber-400' : 'text-sky-600 dark:text-sky-400'}>
+                      {m.prob_above_temp_pct >= 50 ? m.prob_above_temp_pct : Math.max(0, 100 - m.prob_above_temp_pct)}%
+                    </strong>
+                  </span>
+                  <span>
+                    {m.prob_above_precip_pct >= 50 ? 'Above Normal Precip: ' : 'Below Normal Precip: '}
+                    <strong className={m.prob_above_precip_pct >= 50 ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+                      {m.prob_above_precip_pct >= 50 ? m.prob_above_precip_pct : Math.max(0, 100 - m.prob_above_precip_pct)}%
+                    </strong>
+                  </span>
                 </div>
               </div>
             ))}
@@ -636,7 +671,7 @@ export function SeasonalOutlookView({
                   </div>
                   <div className="flex items-center justify-between pt-1 border-t border-slate-200/70 dark:border-slate-800">
                     <span className="text-slate-500">Precip</span>
-                    <span className="font-mono font-bold text-emerald-700 dark:text-emerald-300">
+                    <span className={`font-mono font-bold ${r.precip_anomaly_pct <= -5 ? 'text-amber-600 dark:text-amber-400' : r.precip_anomaly_pct >= 5 ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-700 dark:text-slate-300'}`}>
                       {fmtSigned(r.precip_anomaly_pct, '%', 0)}
                     </span>
                   </div>

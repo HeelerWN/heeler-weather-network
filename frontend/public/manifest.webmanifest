@@ -1,4 +1,6 @@
 {
+  "id": "/",
+  "scope": "/",
   "name": "Heeler Weather Network",
   "short_name": "Heeler Weather",
   "description": "Independent AI-calibrated probabilistic weather forecasting and live Super-Resolution NEXRAD radar for Arkansas and a 50-mile border buffer.",
@@ -12,13 +14,45 @@
       "src": "/icon-192.png",
       "sizes": "192x192",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
     },
     {
       "src": "/icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Severe Weather",
+      "short_name": "Severe",
+      "url": "/severe",
+      "description": "Live SPC Day 1-8 and Heeler Severe Weather maps"
+    },
+    {
+      "name": "Precipitation & Radar",
+      "short_name": "Precip",
+      "url": "/precip",
+      "description": "Arkansas rain, snow, ice and river flood gauges"
+    },
+    {
+      "name": "Long Range & Seasonal",
+      "short_name": "Long Range",
+      "url": "/long-range",
+      "description": "Days 6-10, 8-14, 1-Month and 3-Month outlooks"
     }
   ]
 }

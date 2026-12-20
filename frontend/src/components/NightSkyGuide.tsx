@@ -115,21 +115,25 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
   const isPhone = viewMode === 'phone';
   const isDesktop = viewMode === 'desktop';
 
-  // Live sky / cloud visibility check from active Arkansas city
+  // Live sky / cloud visibility check from active Arkansas city (check partly/cloudy BEFORE sunny!)
   const liveCond = homeData?.current.condition ?? '';
   const condLc = liveCond.toLowerCase();
+  const isPartlyNow = condLc.includes('partly') || condLc.includes('scattered') || condLc.includes('few');
   const isCloudyNow =
-    condLc.includes('overcast') ||
-    condLc.includes('cloudy') ||
-    condLc.includes('rain') ||
-    condLc.includes('storm') ||
-    condLc.includes('fog') ||
-    condLc.includes('snow');
+    !isPartlyNow &&
+    (condLc.includes('overcast') ||
+      condLc.includes('cloudy') ||
+      condLc.includes('rain') ||
+      condLc.includes('storm') ||
+      condLc.includes('fog') ||
+      condLc.includes('snow'));
   const isClearNow =
-    condLc.includes('clear') ||
-    condLc.includes('fair') ||
-    condLc.includes('sunny') ||
-    condLc.includes('mostly clear');
+    !isPartlyNow &&
+    !isCloudyNow &&
+    (condLc.includes('clear') ||
+      condLc.includes('fair') ||
+      condLc.includes('sunny') ||
+      condLc.includes('mostly clear'));
 
   const presets: { id: SkyTimePreset; label: string }[] = [
     { id: 'now', label: 'Right Now' },
@@ -198,11 +202,13 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
         </div>
       </div>
 
-      {/* Daylight Notice when viewing 'Right Now' during the day */}
+      {/* Daylight / Civil Twilight Notice when viewing 'Right Now' before dusk */}
       {snapshot.isSunUp && (
         <div className="rounded-xl border border-amber-500/40 bg-amber-50/80 dark:bg-amber-950/30 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
           <span>
-            The Sun is above the horizon at this time ({Math.round(snapshot.sunAlt)}° up), so stars are hidden by daylight.
+            {snapshot.sunAlt >= 0
+              ? `The Sun is above the horizon at this time (${Math.round(snapshot.sunAlt)}° up), so stars are hidden by daylight.`
+              : `It is currently twilight (Sun ${Math.abs(Math.round(snapshot.sunAlt))}° just below the horizon), so fainter stars are still washed out by skyglow.`}
           </span>
           <button
             type="button"
@@ -303,7 +309,7 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
 
           <svg
             viewBox="0 0 360 360"
-            role="img"
+            role="group"
             aria-label={`Interactive star chart for ${locationName} at ${snapshot.timeLabelCt}`}
             className="w-full max-w-[360px] h-auto select-none"
           >
@@ -346,8 +352,17 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
                 return (
                   <g
                     key={c.def.id}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`Select constellation ${c.def.name}`}
                     onClick={() => setSelectedId(c.def.id)}
-                    className="cursor-pointer"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedId(c.def.id);
+                      }
+                    }}
+                    className="cursor-pointer focus:outline-none"
                   >
                     {/* Stick-figure lines */}
                     {c.lines.map(([i, j], idx) => {
@@ -700,7 +715,8 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
                 : 'bg-slate-500/15 text-slate-600 dark:text-slate-300 border-slate-500/30';
             const moonCls =
               sh.moonInterference === 'Ideal (Dark Moon)' ||
-              sh.moonInterference === 'Moon Sets Before Window'
+              sh.moonInterference === 'Moon Sets Before Window' ||
+              sh.moonInterference === 'Moon Rises After Window'
                 ? 'text-emerald-700 dark:text-emerald-300'
                 : sh.moonInterference === 'Good (Low Moon)'
                 ? 'text-sky-700 dark:text-sky-300'
@@ -752,7 +768,7 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
                     {sh.radiantDirection} ({sh.radiantConstellation})
                   </div>
                   <div className={`font-semibold ${moonCls}`}>
-                    <span aria-hidden="true">{sh.moonEmojiOnPeak}</span> {sh.moonInterference} ({sh.moonPctOnPeak}% lit)
+                    <span aria-hidden="true">{sh.moonEmojiOnPeak}</span> {sh.evalNightLabel}: {sh.moonInterference} ({sh.moonPctOnPeak}% lit)
                   </div>
                 </div>
 

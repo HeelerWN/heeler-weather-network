@@ -109,7 +109,7 @@ interface PrecipBand {
   rgba: [number, number, number, number];
 }
 
-// Official National Weather Service / WPC QPF precipitation color ramp (green -> blue -> purple -> magenta -> red -> orange -> yellow)
+// Official National Weather Service / WPC QPF liquid precipitation color ramp
 const PRECIP_BANDS: PrecipBand[] = [
   { min: 0.01, label: '0.01–0.10"', hex: '#7fff7f', rgba: [127, 255, 127, 138] },
   { min: 0.10, label: '0.10–0.25"', hex: '#00cd00', rgba: [0, 205, 0, 165] },
@@ -124,10 +124,37 @@ const PRECIP_BANDS: PrecipBand[] = [
   { min: 6.00, label: '6.0"+', hex: '#ffff00', rgba: [255, 255, 0, 232] },
 ];
 
-function bandIndexForInches(val: number): number {
-  if (val < PRECIP_BANDS[0].min) return -1;
-  for (let i = PRECIP_BANDS.length - 1; i >= 0; i--) {
-    if (val >= PRECIP_BANDS[i].min) return i;
+// Meteorological Snowfall color ramp (icy blue -> cobalt -> indigo -> violet -> magenta)
+const SNOW_BANDS: PrecipBand[] = [
+  { min: 0.10, label: '0.1–0.5"', hex: '#bae6fd', rgba: [186, 230, 253, 155] },
+  { min: 0.50, label: '0.5–1.0"', hex: '#7dd3fc', rgba: [125, 211, 252, 172] },
+  { min: 1.00, label: '1–2"', hex: '#38bdf8', rgba: [56, 189, 248, 188] },
+  { min: 2.00, label: '2–4"', hex: '#3b82f6', rgba: [59, 130, 246, 198] },
+  { min: 4.00, label: '4–6"', hex: '#6366f1', rgba: [99, 102, 241, 208] },
+  { min: 6.00, label: '6–8"', hex: '#8b5cf6', rgba: [139, 92, 246, 216] },
+  { min: 8.00, label: '8–12"', hex: '#c026d3', rgba: [192, 38, 211, 224] },
+  { min: 12.0, label: '12"+', hex: '#ec4899', rgba: [236, 72, 153, 232] },
+];
+
+// NWS/NSSL Freezing Rain (Glaze Ice) impact color ramp (0.25"+ = power-outage threshold)
+const ICE_BANDS: PrecipBand[] = [
+  { min: 0.01, label: '0.01–0.05"', hex: '#7dd3fc', rgba: [125, 211, 252, 155] },
+  { min: 0.05, label: '0.05–0.10"', hex: '#facc15', rgba: [250, 204, 21, 185] },
+  { min: 0.10, label: '0.10–0.25"', hex: '#fb923c', rgba: [251, 146, 60, 204] },
+  { min: 0.25, label: '0.25–0.50"', hex: '#ef4444', rgba: [239, 68, 68, 218] },
+  { min: 0.50, label: '0.50"+', hex: '#d946ef', rgba: [217, 70, 239, 232] },
+];
+
+function bandsForPrecipType(pt: string): PrecipBand[] {
+  if (pt === 'snow') return SNOW_BANDS;
+  if (pt === 'ice') return ICE_BANDS;
+  return PRECIP_BANDS;
+}
+
+function bandIndexForInches(val: number, bands: PrecipBand[] = PRECIP_BANDS): number {
+  if (val < bands[0].min) return -1;
+  for (let i = bands.length - 1; i >= 0; i--) {
+    if (val >= bands[i].min) return i;
   }
   return -1;
 }
@@ -169,7 +196,8 @@ function interpolatePrecipAt(
  */
 function buildPrecipSurfaceDataUrl(
   points: PrecipPoint[],
-  mode: 'likely' | 'worst'
+  mode: 'likely' | 'worst',
+  bands: PrecipBand[]
 ): string | null {
   if (!points.length || typeof document === 'undefined') return null;
 
@@ -210,7 +238,7 @@ function buildPrecipSurfaceDataUrl(
     const rowOff = py * width;
     for (let px = 0; px < width; px++) {
       const val = interpolatePrecipAt(lat, lons[px], samples);
-      bandGrid[rowOff + px] = bandIndexForInches(val);
+      bandGrid[rowOff + px] = bandIndexForInches(val, bands);
     }
   }
 
@@ -228,7 +256,7 @@ function buildPrecipSurfaceDataUrl(
         (px + 1 < width && bandGrid[idx + 1] !== b) ||
         (py + 1 < height && bandGrid[idx + width] !== b);
 
-      const [r, g, bl, a] = PRECIP_BANDS[b].rgba;
+      const [r, g, bl, a] = bands[b].rgba;
       const p4 = idx * 4;
       if (isEdge) {
         // Subtle crisp contour edge between rainfall bands
@@ -360,14 +388,17 @@ export function PrecipPage({
   const tfLabel =
     timeframe === '3d' ? '3-Day (72h)' : timeframe === '7d' ? '7-Day / Event Total' : '1-Day (24h)';
 
+  const activePrecipType = data?.precip_type ?? precipType;
+  const activeBands = useMemo(() => bandsForPrecipType(activePrecipType), [activePrecipType]);
+
   // Precompute both full-map continuous contour PNGs whenever data changes (~12ms each)
   const likelySurfaceUrl = useMemo(
-    () => (data?.points?.length ? buildPrecipSurfaceDataUrl(data.points, 'likely') : null),
-    [data]
+    () => (data?.points?.length ? buildPrecipSurfaceDataUrl(data.points, 'likely', activeBands) : null),
+    [data, activeBands]
   );
   const worstSurfaceUrl = useMemo(
-    () => (data?.points?.length ? buildPrecipSurfaceDataUrl(data.points, 'worst') : null),
-    [data]
+    () => (data?.points?.length ? buildPrecipSurfaceDataUrl(data.points, 'worst', activeBands) : null),
+    [data, activeBands]
   );
 
   const renderSurfaceAndHover = (
@@ -417,16 +448,18 @@ export function PrecipPage({
 
     const arPoints = data.points.filter((p) => p.in_arkansas);
 
-    // Lightweight transparent interactive layer for instant cursor amount readout anywhere on the map
-    const hitRect = L.rectangle(bounds, {
-      stroke: false,
-      fillOpacity: 0,
-      interactive: true,
-    });
-    hitRect.on('mousemove', (e: L.LeafletMouseEvent) => {
+    // Attach cursor hover readout directly on map so active ERO/WSSI overlays never block Hover HUD updates
+    const mapAny = map as L.Map & {
+      __heelerPrecipMove?: (e: L.LeafletMouseEvent) => void;
+      __heelerPrecipOut?: () => void;
+    };
+    if (mapAny.__heelerPrecipMove) map.off('mousemove', mapAny.__heelerPrecipMove);
+    if (mapAny.__heelerPrecipOut) map.off('mouseout', mapAny.__heelerPrecipOut);
+
+    const onMove = (e: L.LeafletMouseEvent) => {
       const { lat, lng } = e.latlng;
       const valIn = interpolatePrecipAt(lat, lng, samples);
-      const bIdx = bandIndexForInches(valIn);
+      const bIdx = bandIndexForInches(valIn, activeBands);
       let nearest = arPoints[0] ?? data.points[0];
       let bestD2 = Infinity;
       for (const p of arPoints) {
@@ -440,14 +473,22 @@ export function PrecipPage({
         lat,
         lon: lng,
         valIn,
-        bandLabel: bIdx >= 0 ? PRECIP_BANDS[bIdx].label : 'Dry (<0.01")',
+        bandLabel:
+          bIdx >= 0
+            ? activeBands[bIdx].label
+            : activePrecipType === 'snow'
+            ? 'Trace / None (<0.1")'
+            : 'Dry (<0.01")',
         nearestCity: `${nearest.name}, ${nearest.state}`,
         nearestRange: mode === 'likely' ? nearest.most_likely_label : nearest.worst_case_label,
         dominantType: nearest.dominant_type,
       });
-    });
-    hitRect.on('mouseout', () => setHover(null));
-    hitRect.addTo(grp);
+    };
+    const onOut = () => setHover(null);
+    mapAny.__heelerPrecipMove = onMove;
+    mapAny.__heelerPrecipOut = onOut;
+    map.on('mousemove', onMove);
+    map.on('mouseout', onOut);
 
     // Optional NOAA WPC Excessive Rainfall Outlook (Flash Flood Risk) polygon overlay
     if (showEro && ero?.geojson?.features?.length) {
@@ -555,10 +596,17 @@ export function PrecipPage({
       </div>
     );
 
+  const scaleTitle =
+    activePrecipType === 'snow'
+      ? 'Snowfall Scale:'
+      : activePrecipType === 'ice'
+      ? 'Freezing Rain (Glaze Ice) Scale:'
+      : 'Accumulation Scale:';
+
   const legendEl = (
     <div className="flex flex-wrap items-center gap-2.5 text-xs">
-      <span className="font-semibold text-slate-600 dark:text-slate-300">Accumulation Scale:</span>
-      {PRECIP_BANDS.map((item) => (
+      <span className="font-semibold text-slate-600 dark:text-slate-300">{scaleTitle}</span>
+      {activeBands.map((item) => (
         <span key={item.label} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
           <span className="w-3.5 h-3 rounded-sm border border-white/30" style={{ background: item.hex }} />
           <span className="font-mono text-[11px]">{item.label}</span>
@@ -874,7 +922,7 @@ export function PrecipPage({
               />
 
               <ArkansasBaseMap
-                title={`Most Likely Worst-Case Scenario — ${tfLabel}`}
+                title={`High-End / Worst-Case Scenario (90th Percentile) — ${tfLabel}`}
                 subtitle={`90th percentile upper-tail envelope (peak ${data.max_worst_case_in.toFixed(2)}")`}
                 badgeText="HEELER WORST-CASE (90TH%)"
                 badgeVariant="failover"

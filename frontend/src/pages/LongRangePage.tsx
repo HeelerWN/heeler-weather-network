@@ -287,7 +287,7 @@ function renderPatternOverlayCanvas(
           if (pts.length >= 2) {
             ctx.moveTo(pts[0][0], pts[0][1]);
             ctx.lineTo(pts[1][0], pts[1][1]);
-            if (!labeled && labelSuffix && i >= 6 && i <= nx - 8 && j >= 4 && j <= ny - 5) {
+            if (!labeled && labelSuffix !== undefined && i >= 6 && i <= nx - 8 && j >= 4 && j <= ny - 5) {
               labeled = true;
               const lx = pts[0][0];
               const ly = pts[0][1];
@@ -492,8 +492,12 @@ function buildBrandedShareGraphicCanvas(
   ctx.fillText(data.spread_level.toUpperCase(), lx + 42, ly + 44);
 
   ctx.fillStyle = '#94a3b8';
-  ctx.font = '600 15px system-ui, sans-serif';
-  ctx.fillText(`Avg ±${Math.max(2, Math.round(data.avg_spread_deg_f / 2))}°F across ${data.ensemble_member_count || 203} 4-center Euro + NOAA + CMC + UKMO members`, lx + 222, ly + 44);
+  ctx.font = '600 14px system-ui, sans-serif';
+  ctx.fillText(
+    `Avg ±${Math.max(2, Math.round(data.avg_spread_deg_f / 2))}°F · ${data.ensemble_member_count || 203}m 4-Center Dual-AI Ensemble`,
+    lx + 220,
+    ly + 44
+  );
 
   // Word-wrap helper
   const drawWrapped = (text: string, x: number, startY: number, maxW: number, lineH: number, maxLines = 4) => {
@@ -551,13 +555,16 @@ function buildBrandedShareGraphicCanvas(
   ctx.fillText('ARKANSAS REGIONAL BREAKDOWN & TRAVEL WINDOW', lx + 38, splitY + 26);
 
   ctx.fillStyle = '#cbd5e1';
-  ctx.font = '500 15px system-ui, sans-serif';
-  let sy = splitY + 52;
-  sy = drawWrapped(`• ${data.regional_split.ozarks_note}`, lx + 38, sy, lw - 76, 20, 2) + 4;
-  sy = drawWrapped(`• ${data.regional_split.central_note}`, lx + 38, sy, lw - 76, 20, 2) + 4;
-  sy = drawWrapped(`• ${data.regional_split.south_delta_note}`, lx + 38, sy, lw - 76, 20, 2) + 4;
-  ctx.fillStyle = '#34d399';
-  drawWrapped(`✓ ${data.regional_split.cleanest_travel_window}`, lx + 38, sy, lw - 76, 20, 2);
+  ctx.font = '500 14px system-ui, sans-serif';
+  let sy = splitY + 48;
+  const maxSy = splitY + splitH - 12;
+  if (sy <= maxSy) sy = drawWrapped(`• ${data.regional_split.ozarks_note}`, lx + 38, sy, lw - 76, 18, 2) + 3;
+  if (sy <= maxSy) sy = drawWrapped(`• ${data.regional_split.central_note}`, lx + 38, sy, lw - 76, 18, 2) + 3;
+  if (sy <= maxSy) sy = drawWrapped(`• ${data.regional_split.south_delta_note}`, lx + 38, sy, lw - 76, 18, 2) + 3;
+  if (sy <= maxSy) {
+    ctx.fillStyle = '#34d399';
+    drawWrapped(`✓ ${data.regional_split.cleanest_travel_window}`, lx + 38, sy, lw - 76, 18, 1);
+  }
 
   // Right panel: Rendered Regional Pattern Map (100% synchronous Web Mercator)
   const mx = 708;
@@ -1343,7 +1350,9 @@ export function LongRangePage({
     if (next === '6-10') {
       if (data?.maps?.some((m) => m.id === 'days_6_10')) setSelectedMapId('days_6_10');
     } else if (next === '8-14') {
-      if (data?.maps?.some((m) => m.id === 'key_system')) {
+      const keyMap = data?.maps?.find((m) => m.id === 'key_system');
+      const keyIn814 = keyMap && data?.days?.some((d) => d.date === keyMap.valid_date && d.day_offset >= 8);
+      if (keyIn814) {
         setSelectedMapId('key_system');
       } else if (data?.maps?.some((m) => m.id === 'days_8_14')) {
         setSelectedMapId('days_8_14');
@@ -1542,8 +1551,19 @@ export function LongRangePage({
     const avgSpread = Math.round(
       list.reduce((s, d) => s + d.spread_deg_f, 0) / Math.max(1, list.length)
     );
+    const spreadLevel =
+      avgSpread <= 11
+        ? 'Low Spread'
+        : avgSpread <= 19
+          ? 'Moderate Spread'
+          : 'High Spread';
+    // Match Official NOAA CPC by using daily MEAN temp ((high + low)/2 - (normal_high + normal_low)/2)
     const avgAnom =
-      list.reduce((s, d) => s + d.temp_anomaly_f, 0) / Math.max(1, list.length);
+      list.reduce(
+        (s, d) =>
+          s + ((d.high_p50_f + d.low_p50_f) / 2 - (d.normal_high_f + d.normal_low_f) / 2),
+        0
+      ) / Math.max(1, list.length);
     const maxPrecip = Math.max(...list.map((d) => d.precip_prob_pct));
     const avgPrecip = Math.round(
       list.reduce((s, d) => s + d.precip_prob_pct, 0) / Math.max(1, list.length)
@@ -1573,6 +1593,7 @@ export function LongRangePage({
     return {
       windowLabel,
       avgSpread,
+      spreadLevel,
       avgAnom,
       tempTrendLabel,
       tempTrendPct,
@@ -1865,6 +1886,13 @@ export function LongRangePage({
             </button>
           </div>
         )}
+        {seasonalLoading && seasonalData && (
+          <ForecastUpdatingBanner
+            accent="indigo"
+            message={`Refreshing ${horizon === '1m' ? '1-Month' : '3-Month Seasonal'} Climate Outlook...`}
+            detail="Updating ECMWF EC46/SEAS5 climate ensemble members and Official NOAA CPC outlooks..."
+          />
+        )}
         {seasonalData && activeSeasonal && (
           <SeasonalOutlookView
             horizon={activeSeasonal}
@@ -1916,12 +1944,24 @@ export function LongRangePage({
     );
   }
 
-  if (!data) return null;
+  if (!data) {
+    return (
+      <div className="space-y-4">
+        {horizonSwitcher}
+        <ForecastLoadingCard
+          accent="indigo"
+          title="Preparing Days 6–14 Long Range Pattern Outlook..."
+          detail="Loading 4-center Dual-AI ensemble spreads, 500mb steering maps, and Official NOAA CPC comparisons..."
+        />
+      </div>
+    );
+  }
 
+  const activeSpreadLevel = filteredStats?.spreadLevel ?? data.spread_level;
   const spreadTone =
-    data.spread_level === 'Low Spread'
+    activeSpreadLevel === 'Low Spread'
       ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35'
-      : data.spread_level === 'Moderate Spread'
+      : activeSpreadLevel === 'Moderate Spread'
         ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
         : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35';
 
@@ -1962,7 +2002,7 @@ export function LongRangePage({
                 {sliceBadgeText}
               </span>
               <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${spreadTone}`}>
-                {data.spread_level} (±{Math.max(2, Math.round((filteredStats?.avgSpread ?? data.avg_spread_deg_f) / 2))}°F)
+                {activeSpreadLevel} (±{Math.max(2, Math.round((filteredStats?.avgSpread ?? data.avg_spread_deg_f) / 2))}°F)
               </span>
             </div>
             <h1 className="font-editorial text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100">
@@ -2010,7 +2050,7 @@ export function LongRangePage({
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div className="rounded-lg border border-sky-500/30 bg-sky-500/5 dark:bg-sky-500/10 p-2.5">
                 <div className="text-[10px] font-extrabold uppercase text-sky-700 dark:text-sky-300">
-                  Heeler 203-Member
+                  Heeler {data.ensemble_member_count || 203}-Member
                 </div>
                 <div className="font-bold text-slate-900 dark:text-white mt-0.5">
                   {formatCpcStyle(activeHeelerTemp) ?? (filteredStats?.tempTrendLabel ?? data.temp_trend_label)}
@@ -2213,7 +2253,11 @@ export function LongRangePage({
                 </div>
                 <div className="mt-1.5 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                   <div
-                    className="h-full bg-amber-500 rounded-full"
+                    className={`h-full rounded-full ${
+                      (activeHeelerTemp?.category === 'Below Normal' || (filteredStats?.avgAnom ?? 0) <= -1.2)
+                        ? 'bg-sky-500'
+                        : 'bg-amber-500'
+                    }`}
                     style={{ width: `${activeHeelerTemp?.probability_pct ?? filteredStats?.tempTrendPct ?? data.temp_trend_pct}%` }}
                   />
                 </div>

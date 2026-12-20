@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import "leaflet/dist/leaflet.css";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -191,7 +190,10 @@ html.ui-editorial .hover\:bg-cyan-500:hover {
   background-color: #367fa6 !important;
 }
 html.ui-editorial .bg-violet-600 {
-  background-color: #9a6533 !important;
+  background-color: #6d4c9c !important;
+}
+html.ui-editorial .hover\:bg-violet-500:hover {
+  background-color: #7e5bb0 !important;
 }
 html.ui-editorial .text-cyan-500 {
   color: #5b9ac0 !important;
@@ -209,7 +211,7 @@ html.ui-editorial.dark .text-amber-400 {
 .leaflet-container {
   font-family: 'Inter Variable', 'Inter', system-ui, sans-serif !important;
   background: #0b1220;
-  z-index: 1;
+  z-index: auto;
 }
 
 html.ui-editorial.dark .leaflet-container {

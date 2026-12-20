@@ -374,7 +374,11 @@ def fetch_mos_3hourly(session: requests.Session, icao: str, model: str) -> pd.Da
         sub.loc[(sub["sky"] < 0) | (sub["sky"] > 100), "sky"] = np.nan
         sub["pop"] = sub["p06"].fillna(sub["p12"])
         q = sub["q06"].fillna(sub["q12"]).fillna(0.0)
-        q = np.where(q > 10.0, q / 100.0, q)
+        # NOAA NBS MOS q06/q12 are always integer hundredths of an inch (1 = 0.01", 10 = 0.10", 100 = 1.00")
+        if model == "NBS":
+            q = q / 100.0
+        else:
+            q = np.where(q > 10.0, q / 100.0, q)
         sub["qpf_in"] = np.clip(q, 0.0, 15.0)
 
         keep = sub[["runtime_dt", "ftime_dt", "lead_h", "tmp", "dpt", "wdr", "wind_mph", "gust_mph", "sky", "pop", "qpf_in"]].copy()
@@ -515,7 +519,14 @@ def engineer_hourly_features(df: pd.DataFrame) -> pd.DataFrame:
     })
     out["target_temp_bias_f"] = out["obs_temp_f"] - out["ens_temp_f"]
     out["target_dew_bias_f"] = out["obs_dew_f"] - out["ens_dew_f"]
-    out["target_gust_bias_mph"] = out["obs_peak_wind_mph"] - out["gust_mph"]
+    # True gust bias strictly against observed METAR Gxx gusts (never sustained-wind fallback!)
+    out["target_gust_bias_mph"] = out["obs_gust_mph"] - out["gust_mph"]
+    # Repair legacy cached parquet rows where NBS q06/q12 values 1..10 hundredths were un-divided
+    q_arr = out["precip_in"].to_numpy(dtype=np.float64)
+    legacy_hundredths = (q_arr >= 1.0) & (q_arr <= 15.0) & (np.abs(q_arr - np.round(q_arr)) < 1e-6)
+    if np.any(legacy_hundredths):
+        q_arr = np.where(legacy_hundredths, q_arr / 100.0, q_arr)
+        out["precip_in"] = q_arr
     return out
 
 
@@ -721,6 +732,9 @@ def train_daily_heads(dem: OfflineDem):
         sky = float(r["nbs_sky"]) if pd.notna(r.get("nbs_sky")) else 45.0
         pop = float(r["nbs_pop"]) if pd.notna(r.get("nbs_pop")) else 15.0
         qpf = float(r["nbs_qpf"]) if pd.notna(r.get("nbs_qpf")) else 0.0
+        # Repair legacy CSV rows where 1..15 hundredths of an inch were left un-divided
+        if 1.0 <= qpf <= 15.0 and abs(qpf - round(qpf)) < 1e-6:
+            qpf = qpf / 100.0
 
         dt = datetime.strptime(str(r["day"]), "%Y-%m-%d")
         doy = dt.timetuple().tm_yday
@@ -855,12 +869,13 @@ def main():
     )
     nbm_hr_dew_mae = float(np.mean(np.abs(va_h.dropna(subset=["obs_dew_f"])["obs_dew_f"] - va_h.dropna(subset=["obs_dew_f"])["nbm_dew_f"])))
 
-    # Wind gusts: evaluate across all hours with forecasted gust >= 10 mph or wind >= 6 mph
-    tr_g = tr_h[(tr_h["gust_mph"] >= 10.0) | (tr_h["wind_mph"] >= 6.0)].copy()
-    va_g = va_h[(va_h["gust_mph"] >= 10.0) | (va_h["wind_mph"] >= 6.0)].copy()
+    # Wind gusts: train strictly on real observed METAR Gxx gusts (never sustained-wind fallback
+    # which occurs 89% of hours and would falsely pull real gusts down by 4-10 mph!)
+    tr_g = tr_h[tr_h["obs_gust_mph"].notna() & ((tr_h["gust_mph"] >= 10.0) | (tr_h["wind_mph"] >= 6.0))].copy()
+    va_g = va_h[va_h["obs_gust_mph"].notna() & ((va_h["gust_mph"] >= 10.0) | (va_h["wind_mph"] >= 6.0))].copy()
     hr_gust_mod, hr_gust_m = train_reg_head(
-        "hourly_gust_bias", tr_g, va_g, HOURLY_FEATURES, "target_gust_bias_mph", "gust_mph", "obs_peak_wind_mph",
-        clip_abs=14.0, num_leaves=31, min_child=100, lr=0.035, n_rounds=500, min_gain=0.10,
+        "hourly_gust_bias", tr_g, va_g, HOURLY_FEATURES, "target_gust_bias_mph", "gust_mph", "obs_gust_mph",
+        clip_abs=14.0, num_leaves=23, min_child=80, lr=0.035, n_rounds=500, min_gain=0.10,
     )
 
     # 4. Train Arkansas Winter Precipitation-Type Classifiers (METAR ground-truth RA vs ICE vs SNOW!)

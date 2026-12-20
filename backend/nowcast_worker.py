@@ -241,26 +241,34 @@ def decode_mrms_grib2_gz(content: bytes) -> np.ndarray:
         raw = gz.read(max_grib + 1)
     if len(raw) > max_grib:
         raise RuntimeError("Decompressed MRMS GRIB2 exceeds safety limit")
-    with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
-        tf.write(raw)
-        tpath = tf.name
+    gid = None
+    tpath = None
     try:
-        with open(tpath, "rb") as gf:
-            gid = eccodes.codes_grib_new_from_file(gf)
-            if gid is None:
-                raise RuntimeError("Empty or corrupt MRMS GRIB2 message")
-            try:
-                ni = int(eccodes.codes_get(gid, "Ni"))
-                nj = int(eccodes.codes_get(gid, "Nj"))
-                missing_val = float(eccodes.codes_get(gid, "missingValue"))
-                vals = np.asarray(eccodes.codes_get_values(gid), dtype=np.float32).reshape((nj, ni))
-            finally:
-                eccodes.codes_release(gid)
+        if hasattr(eccodes, "codes_new_from_message"):
+            gid = eccodes.codes_new_from_message(raw)
+        else:
+            with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
+                tf.write(raw)
+                tpath = tf.name
+            with open(tpath, "rb") as gf:
+                gid = eccodes.codes_grib_new_from_file(gf)
+        if gid is None:
+            raise RuntimeError("Empty or corrupt MRMS GRIB2 message")
+        ni = int(eccodes.codes_get(gid, "Ni"))
+        nj = int(eccodes.codes_get(gid, "Nj"))
+        missing_val = float(eccodes.codes_get(gid, "missingValue"))
+        vals = np.asarray(eccodes.codes_get_values(gid), dtype=np.float32).reshape((nj, ni))
     finally:
-        try:
-            os.unlink(tpath)
-        except OSError:
-            pass
+        if gid is not None:
+            try:
+                eccodes.codes_release(gid)
+            except Exception:
+                pass
+        if tpath:
+            try:
+                os.unlink(tpath)
+            except OSError:
+                pass
     if nj < R1 or ni < C1:
         raise RuntimeError(f"Unexpected MRMS grid shape ({nj}x{ni})")
     sub = vals[R0:R1, C0:C1]
@@ -273,7 +281,7 @@ def decode_mrms_grib2_gz(content: bytes) -> np.ndarray:
 
 
 def fetch_live_mrms_4frames() -> tuple[list[np.ndarray], datetime, str]:
-    """Fetch 4 live 15-min NOAA MRMS RALA frames (t-45m, t-30m, t-15m, t=0m)."""
+    """Fetch 4 live 15-min NOAA MRMS RALA frames (t-45m, t-30m, t-15m, t=0m) with staleness & gap validation."""
     r = requests.get(MRMS_LIVE_URL, timeout=15)
     r.raise_for_status()
     entries = []
@@ -284,18 +292,28 @@ def fetch_live_mrms_4frames() -> tuple[list[np.ndarray], datetime, str]:
         raise RuntimeError(f"Too few live MRMS RALA files ({len(entries)})")
     entries.sort(key=lambda x: x[0])
     latest_dt = entries[-1][0]
+    age_s = (datetime.now(timezone.utc) - latest_dt).total_seconds()
+    if age_s > 30 * 60:
+        raise RuntimeError(f"Live MRMS RALA feed is stale ({age_s / 60:.1f} min old); falling back to IEM")
 
-    # Pick scan closest to latest_dt - 45m, -30m, -15m, 0m
+    # Pick scan closest to latest_dt - 45m, -30m, -15m, 0m and verify no duplicated/missing time slots
     targets = [latest_dt - timedelta(minutes=m) for m in (45, 30, 15, 0)]
     chosen = []
+    seen_names: set[str] = set()
     for t in targets:
         best = min(entries, key=lambda e: abs((e[0] - t).total_seconds()))
+        if abs((best[0] - t).total_seconds()) > 9 * 60 or best[1] in seen_names:
+            raise RuntimeError("Live MRMS RALA has a frame gap >9 min; falling back to IEM for clean motion vectors")
+        seen_names.add(best[1])
         chosen.append(best[1])
+
+    _ecc_lock = threading.Lock()
 
     def dl(fname):
         resp = requests.get(MRMS_LIVE_URL + fname, timeout=25)
         resp.raise_for_status()
-        return decode_mrms_grib2_gz(resp.content)
+        with _ecc_lock:
+            return decode_mrms_grib2_gz(resp.content)
 
     with ThreadPoolExecutor(max_workers=4) as ex:
         frames = list(ex.map(dl, chosen))
@@ -304,6 +322,8 @@ def fetch_live_mrms_4frames() -> tuple[list[np.ndarray], datetime, str]:
 
 def fetch_iem_fallback_4frames() -> tuple[list[np.ndarray], datetime, str]:
     """Tier-2 backup: Live IEM N0Q 5-min NEXRAD mosaic (n0q_9=-45m, n0q_6=-30m, n0q_3=-15m, n0q_0=now)."""
+    import io
+
     # IEM N0Q world file: 0.005 deg, origin (-126.0, 50.0)
     r0 = int(round((50.0 - LAT_MAX) / 0.005))
     r1 = int(round((50.0 - LAT_MIN) / 0.005))
@@ -313,19 +333,14 @@ def fetch_iem_fallback_4frames() -> tuple[list[np.ndarray], datetime, str]:
     def dl_idx(idx: int) -> np.ndarray:
         resp = requests.get(f"{IEM_LIVE_BASE}/n0q_{idx}.png", timeout=20)
         resp.raise_for_status()
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
-            tf.write(resp.content)
-            p = tf.name
-        try:
-            im = Image.open(p)
-            arr = np.asarray(im, dtype=np.float32)
-        finally:
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
-        # IEM N0Q 8-bit palette: dBZ = (idx - 64) * 0.5 (indices < 64 are clear/negative)
-        dbz = np.clip((arr[r0:r1, c0:c1] - 64.0) * 0.5, 0.0, DBZ_MAX)
+        im = Image.open(io.BytesIO(resp.content))
+        if im.mode != "P":
+            im = im.convert("L")
+        arr = np.asarray(im, dtype=np.float32)[r0:r1, c0:c1]
+        # IEM N0Q 8-bit palette: index 255 = missing/range-folded (MUST be 0 dBZ, never 75 dBZ hail!),
+        # valid indices 65..254 map to dBZ = (idx - 65) * 0.5.
+        valid = (arr >= 65.0) & (arr < 255.0)
+        dbz = np.where(valid, np.clip((arr - 65.0) * 0.5, 0.0, DBZ_MAX), 0.0).astype(np.float32)
         out = Image.fromarray(dbz, mode="F").resize((GRID_SIZE, GRID_SIZE), Image.Resampling.BILINEAR)
         return np.clip(np.asarray(out, dtype=np.float32), 0.0, DBZ_MAX)
 
@@ -439,24 +454,37 @@ def fetch_live_goes_4frames(base_dt: datetime, cache_dir: Path) -> tuple[np.ndar
     c13_all: list[tuple[float, str]] = []
     glm_all: list[tuple[float, str]] = []
 
+    def _list_goes_prefix(args: tuple[str, datetime, tuple[str, ...]]) -> tuple[str, list[tuple[float, str]]]:
+        prod, hdt, filts = args
+        prefix = f"{prod}/{hdt.year}/{hdt.timetuple().tm_yday:03d}/{hdt.hour:02d}/"
+        found: list[tuple[float, str]] = []
+        try:
+            r = sess.get(f"{goes_base}/?list-type=2&prefix={prefix}", timeout=8)
+            r.raise_for_status()
+            raw_xml = r.content
+            if len(raw_xml) > 4 * 1024 * 1024 or b"<!DOCTYPE" in raw_xml[:4096].upper() or b"<!ENTITY" in raw_xml[:4096].upper():
+                return prod, found
+            root = ET.fromstring(raw_xml)
+            for c in root.findall("s3:Contents", ns):
+                k = c.find("s3:Key", ns)
+                if k is not None and k.text and (not filts or any(ft in k.text for ft in filts)):
+                    ts = _parse_ts(k.text)
+                    if ts is not None:
+                        found.append((ts, k.text))
+        except Exception:
+            pass
+        return prod, found
+
+    tasks = []
     for hdt in hours:
-        for prod, dest, filt in [("ABI-L2-CMIPC", c13_all, "M6C13"), ("GLM-L2-LCFA", glm_all, "")]:
-            prefix = f"{prod}/{hdt.year}/{hdt.timetuple().tm_yday:03d}/{hdt.hour:02d}/"
-            try:
-                r = sess.get(f"{goes_base}/?list-type=2&prefix={prefix}", timeout=8)
-                r.raise_for_status()
-                raw_xml = r.content
-                if len(raw_xml) > 4 * 1024 * 1024 or b"<!DOCTYPE" in raw_xml[:4096].upper() or b"<!ENTITY" in raw_xml[:4096].upper():
-                    continue
-                root = ET.fromstring(raw_xml)
-                for c in root.findall("s3:Contents", ns):
-                    k = c.find("s3:Key", ns)
-                    if k is not None and k.text and (not filt or filt in k.text):
-                        ts = _parse_ts(k.text)
-                        if ts is not None:
-                            dest.append((ts, k.text))
-            except Exception:
-                continue
+        tasks.append(("ABI-L2-CMIPC", hdt, ("M6C13", "M3C13", "M4C13")))
+        tasks.append(("GLM-L2-LCFA", hdt, ()))
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for prod, found in ex.map(_list_goes_prefix, tasks):
+            if prod == "ABI-L2-CMIPC":
+                c13_all.extend(found)
+            else:
+                glm_all.extend(found)
 
     if not c13_all:
         return np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), False
@@ -660,7 +688,15 @@ def main():
             inf_ms = int(round((time.time() - t_inf) * 1000))
         except Exception as cuda_exc:
             print(f"[nowcast_worker] CUDA inference fallback to CPU ({cuda_exc})", file=sys.stderr)
-            model = model.to("cpu")
+            # Rebuild a fresh CPU model from CPU state_dict rather than moving tensors off a poisoned CUDA context
+            if torch.cuda.is_available():
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            model = ArkansasMultiSensorNowcastNet(out_steps=OUT_STEPS, goes_c=int(ckpt.get("goes_c", 24)))
+            model.load_state_dict(ckpt["state_dict"])
+            model.eval()
             g_mask = torch.tensor([[1.0 if goes_fused_live else 0.0]], dtype=torch.float32)
             t_inf = time.time()
             with torch.no_grad():
@@ -684,7 +720,14 @@ def main():
             inf_ms = int(round((time.time() - t_inf) * 1000))
         except Exception as cuda_exc:
             print(f"[nowcast_worker] CUDA inference fallback to CPU ({cuda_exc})", file=sys.stderr)
-            model = model.to("cpu")
+            if torch.cuda.is_available():
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            model = ArkansasRadarNowcastNet(in_ch=in_ch, out_steps=OUT_STEPS, base_c=32)
+            model.load_state_dict(ckpt["state_dict"])
+            model.eval()
             t_inf = time.time()
             with torch.no_grad():
                 pred, vel_64 = model(torch.from_numpy(x_radar))
@@ -692,12 +735,18 @@ def main():
     pred_dbz = (pred[0].detach().cpu().numpy() * DBZ_MAX).astype(np.float32)  # [8, 256, 256]
     vel_np = vel_64[0].detach().cpu().numpy()                                  # [8, 2, 64, 64]
 
-    # 3. Clean old nowcast PNGs (> 25 min old) & render fresh Now + 8 future PNGs
+    # 3. Clean old nowcast PNGs (> 25 min old) & orphaned temp dotfiles (> 10 min old)
     now_ts = time.time()
     for old in img_dir.glob("nowcast_*.png"):
         try:
             if now_ts - old.stat().st_mtime > 1500:
                 old.unlink()
+        except OSError:
+            pass
+    for tmpf in img_dir.glob(".nowcast_*.tmp*"):
+        try:
+            if now_ts - tmpf.stat().st_mtime > 600:
+                tmpf.unlink()
         except OSError:
             pass
 
@@ -723,8 +772,10 @@ def main():
         f_max = float(ar_sub.max())
         if offset_min > 0:
             max_dbz_2h_ar = max(max_dbz_2h_ar, f_max)
-            # Marshall-Palmer convective Z-R relation: Z = 300 * R^1.4 (mm/hr) -> 15 min = 0.25 hr -> inches
-            z_lin = np.where(ar_sub >= 18.0, np.power(10.0, ar_sub / 10.0), 0.0)
+            # Marshall-Palmer convective Z-R relation with official NWS 53 dBZ hail cap
+            # (prevents 65 dBZ hail cores from producing bogus 10–15" 2-hour rainfall peaks!)
+            ar_rain_dbz = np.minimum(ar_sub, 53.0)
+            z_lin = np.where(ar_rain_dbz >= 18.0, np.power(10.0, ar_rain_dbz / 10.0), 0.0)
             r_mm_hr = np.power(z_lin / 300.0, 1.0 / 1.4)
             rain_2h_acc += (r_mm_hr * 0.25) / 25.4
 

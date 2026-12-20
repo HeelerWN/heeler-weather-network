@@ -55,6 +55,13 @@ switch_pool() {
     exit 1
   fi
 
+  # Refuse entering 3gpu mode while Coding Mode drop-in is active (would stop ollama-aux and break live heelerwn.com AI!)
+  if [[ "${target}" == "3gpu" ]] && [[ -f "${HOME}/.config/systemd/user/heeler-weather.service.d/coding-mode.conf" ]]; then
+    echo "ERROR: Coding Mode is currently ON (live site is pinned to RTX 4060 Ti ollama-aux)." >&2
+    echo "       Run 'coding-mode.sh off' first before switching to 3gpu mode." >&2
+    exit 1
+  fi
+
   # Prevent RTX 4060 Ti VRAM collision if optional ollama-aux is active when entering 3gpu mode
   if [[ "${target}" == "3gpu" ]] && systemctl --user is-active --quiet ollama-aux.service 2>/dev/null; then
     echo "==> Stopping ollama-aux.service to free RTX 4060 Ti for 3-GPU pool..."
@@ -70,12 +77,19 @@ switch_pool() {
   systemctl --user daemon-reload
   systemctl --user restart ollama.service
 
-  for _ in $(seq 1 30); do
-    if curl -sf http://127.0.0.1:11434/api/version >/dev/null 2>&1; then
+  local ready=0
+  for _ in $(seq 1 40); do
+    if curl -sf --max-time 2 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then
+      ready=1
       break
     fi
     sleep 0.5
   done
+  if [[ "${ready}" -ne 1 ]]; then
+    echo "ERROR: ollama.service did not become ready on http://127.0.0.1:11434 within 20s!" >&2
+    systemctl --user status ollama.service -n 12 --no-pager >&2 || true
+    exit 1
+  fi
 
   echo "==> Ready!"
   echo ""

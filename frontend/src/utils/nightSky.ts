@@ -152,38 +152,61 @@ export function computeSunPosition(date: Date, latDeg: number, lonDeg: number): 
   return equatorialToHorizontal(raHours, decDeg, latDeg, lst);
 }
 
-/** Compute Moon phase, illumination, and approximate sky Alt/Az (Meeus low-precision, ~1° accuracy) */
+function computeSunMoonEcliptic(jd: number): { sunLonDeg: number; moonLonDeg: number; moonLatDeg: number; elongDeg: number } {
+  const d = jd - 2451545.0;
+  // Sun ecliptic longitude
+  const g = normDeg(357.529 + 0.98560028 * d) * DEG2RAD;
+  const q = normDeg(280.459 + 0.98564736 * d);
+  const sunLonDeg = normDeg(q + 1.915 * Math.sin(g) + 0.02 * Math.sin(2 * g));
+
+  // Moon ecliptic longitude & latitude with top 4 Meeus perturbation terms (center, evection, variation, annual)
+  const L = normDeg(218.316 + 13.176396 * d);
+  const M = normDeg(134.963 + 13.064993 * d) * DEG2RAD;
+  const F = normDeg(93.272 + 13.22935 * d) * DEG2RAD;
+  const D = normDeg(L - q) * DEG2RAD;
+
+  const moonLonDeg = normDeg(
+    L +
+      6.289 * Math.sin(M) +
+      1.274 * Math.sin(2 * D - M) +
+      0.658 * Math.sin(2 * D) -
+      0.186 * Math.sin(g)
+  );
+  const moonLatDeg = 5.128 * Math.sin(F);
+  const elongDeg = normDeg(moonLonDeg - sunLonDeg);
+  return { sunLonDeg, moonLonDeg, moonLatDeg, elongDeg };
+}
+
+/** Compute Moon phase, illumination, and approximate sky Alt/Az (Meeus perturbation-corrected) */
 export function computeMoonInfo(date: Date, latDeg: number, lonDeg: number): MoonInfo {
   const jd = julianDate(date);
   const synodic = 29.530588853;
-  const refNewMoon = 2451550.09765; // Jan 6, 2000 18:14 UTC
-  let age = (jd - refNewMoon) % synodic;
-  if (age < 0) age += synodic;
+  const { moonLonDeg, moonLatDeg, elongDeg } = computeSunMoonEcliptic(jd);
 
-  const phaseFrac = age / synodic;
-  const illum = Math.round(((1 - Math.cos(phaseFrac * 2 * Math.PI)) / 2) * 100);
+  const age = (elongDeg / 360) * synodic;
+  const illum = Math.round(((1 - Math.cos(elongDeg * DEG2RAD)) / 2) * 100);
 
   let phaseName = 'New Moon';
   let emoji = '🌑';
-  if (age < 1.85 || age >= 27.68) {
+  if (elongDeg < 9 || elongDeg >= 351) {
     phaseName = 'New Moon';
     emoji = '🌑';
-  } else if (age < 5.54) {
+  } else if (elongDeg < 81) {
     phaseName = 'Waxing Crescent';
     emoji = '🌒';
-  } else if (age < 9.23) {
+  } else if (elongDeg < 99) {
     phaseName = 'First Quarter';
     emoji = '🌓';
-  } else if (age < 12.92) {
+  } else if (elongDeg < 171) {
     phaseName = 'Waxing Gibbous';
     emoji = '🌔';
-  } else if (age < 16.61) {
+  } else if (elongDeg < 189) {
     phaseName = 'Full Moon';
     emoji = '🌕';
-  } else if (age < 20.3) {
+  } else if (elongDeg < 261) {
     phaseName = 'Waning Gibbous';
     emoji = '🌖';
-  } else if (age < 23.99) {
+  } else if (elongDeg < 279) {
     phaseName = 'Last Quarter';
     emoji = '🌗';
   } else {
@@ -191,14 +214,9 @@ export function computeMoonInfo(date: Date, latDeg: number, lonDeg: number): Moo
     emoji = '🌘';
   }
 
-  // Approximate Moon ecliptic -> equatorial -> horizontal
-  const d = jd - 2451545.0;
-  const L = normDeg(218.316 + 13.176396 * d);
-  const M = normDeg(134.963 + 13.064993 * d) * DEG2RAD;
-  const F = normDeg(93.272 + 13.22935 * d) * DEG2RAD;
-
-  const lonEcl = normDeg(L + 6.289 * Math.sin(M)) * DEG2RAD;
-  const latEcl = 5.128 * Math.sin(F) * DEG2RAD;
+  // Moon ecliptic -> equatorial -> horizontal
+  const lonEcl = moonLonDeg * DEG2RAD;
+  const latEcl = moonLatDeg * DEG2RAD;
   const obliq = 23.439 * DEG2RAD;
 
   const sinDec =
@@ -1038,9 +1056,11 @@ export interface MeteorShowerForecast {
   expectedRateAr: string;
   moonPctOnPeak: number;
   moonEmojiOnPeak: string;
+  evalNightLabel: string;
   moonInterference:
     | 'Ideal (Dark Moon)'
     | 'Moon Sets Before Window'
+    | 'Moon Rises After Window'
     | 'Good (Low Moon)'
     | 'Moderate Moon'
     | 'Bright Moon';
@@ -1072,7 +1092,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     id: 'quadrantids',
     name: 'Quadrantids',
     parentBody: 'Asteroid 2003 EH1',
-    radiantConstellation: 'Boötes (NE)',
+    radiantConstellation: 'Boötes',
     ra: 15.33,
     dec: 49.5,
     speedKms: 41,
@@ -1106,7 +1126,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     id: 'eta-aquariids',
     name: 'Eta Aquariids',
     parentBody: 'Halley’s Comet (1P/Halley)',
-    radiantConstellation: 'Aquarius (SE)',
+    radiantConstellation: 'Aquarius',
     ra: 22.53,
     dec: -1.0,
     speedKms: 66,
@@ -1123,7 +1143,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     id: 'southern-delta-aquariids',
     name: 'Southern Delta Aquariids',
     parentBody: 'Comet 96P/Machholz',
-    radiantConstellation: 'Aquarius (S)',
+    radiantConstellation: 'Aquarius',
     ra: 22.67,
     dec: -16.0,
     speedKms: 41,
@@ -1140,7 +1160,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     id: 'alpha-capricornids',
     name: 'Alpha Capricornids',
     parentBody: 'Comet 169P/NEAT',
-    radiantConstellation: 'Capricornus (S)',
+    radiantConstellation: 'Capricornus',
     ra: 20.47,
     dec: -10.0,
     speedKms: 23,
@@ -1157,7 +1177,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     id: 'perseids',
     name: 'Perseids',
     parentBody: 'Comet 109P/Swift-Tuttle',
-    radiantConstellation: 'Perseus (NE)',
+    radiantConstellation: 'Perseus',
     ra: 3.2,
     dec: 58.0,
     speedKms: 59,
@@ -1174,7 +1194,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     id: 'draconids',
     name: 'Draconids',
     parentBody: 'Comet 21P/Giacobini-Zinner',
-    radiantConstellation: 'Draco (NW)',
+    radiantConstellation: 'Draco',
     ra: 17.47,
     dec: 54.0,
     speedKms: 20,
@@ -1192,7 +1212,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     id: 'orionids',
     name: 'Orionids',
     parentBody: 'Halley’s Comet (1P/Halley)',
-    radiantConstellation: 'Orion (SE)',
+    radiantConstellation: 'Orion',
     ra: 6.33,
     dec: 16.0,
     speedKms: 66,
@@ -1209,7 +1229,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     id: 'southern-taurids',
     name: 'Southern Taurids',
     parentBody: 'Comet 2P/Encke',
-    radiantConstellation: 'Taurus (S)',
+    radiantConstellation: 'Taurus',
     ra: 3.47,
     dec: 14.0,
     speedKms: 27,
@@ -1226,7 +1246,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     id: 'northern-taurids',
     name: 'Northern Taurids',
     parentBody: 'Asteroid 2004 TG10',
-    radiantConstellation: 'Taurus (S)',
+    radiantConstellation: 'Taurus',
     ra: 3.87,
     dec: 22.0,
     speedKms: 29,
@@ -1243,7 +1263,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     id: 'leonids',
     name: 'Leonids',
     parentBody: 'Comet 55P/Tempel-Tuttle',
-    radiantConstellation: 'Leo (E)',
+    radiantConstellation: 'Leo',
     ra: 10.13,
     dec: 22.0,
     speedKms: 71,
@@ -1260,7 +1280,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     id: 'geminids',
     name: 'Geminids',
     parentBody: 'Asteroid 3200 Phaethon',
-    radiantConstellation: 'Gemini (overhead)',
+    radiantConstellation: 'Gemini',
     ra: 7.47,
     dec: 33.0,
     speedKms: 35,
@@ -1277,7 +1297,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     id: 'ursids',
     name: 'Ursids',
     parentBody: 'Comet 8P/Tuttle',
-    radiantConstellation: 'Ursa Minor (Little Dipper · N)',
+    radiantConstellation: 'Ursa Minor (Little Dipper)',
     ra: 14.47,
     dec: 76.0,
     speedKms: 33,
@@ -1374,30 +1394,60 @@ function findMoonRiseSetForCtDay(
   lat: number,
   lon: number
 ): { rise: string; set: string } {
+  // Exact Central Time midnight-to-midnight bounds (handles 23h Spring Forward & 25h Fall Back DST transitions cleanly)
   const start = chicagoWallTimeToDate(year, month, day, 0, 0);
-  const stepMs = 15 * 60_000;
-  const horizonDeg = -0.3;
+  const nextUtc = new Date(Date.UTC(year, month - 1, day + 1, 12, 0, 0));
+  const end = chicagoWallTimeToDate(
+    nextUtc.getUTCFullYear(),
+    nextUtc.getUTCMonth() + 1,
+    nextUtc.getUTCDate(),
+    0,
+    0
+  );
+  const stepMs = 10 * 60_000;
+  // Geocentric altitude at visible lunar rise/set: +0.95° horizontal parallax - 0.57° refraction - 0.25° semidiameter ≈ +0.13°
+  const horizonDeg = 0.13;
+  let prevTime = start.getTime();
   let prevAlt = computeMoonInfo(start, lat, lon).alt - horizonDeg;
   let rise: string | null = null;
   let set: string | null = null;
 
-  for (let i = 1; i <= 96; i++) {
-    const t = new Date(start.getTime() + i * stepMs);
-    const curAlt = computeMoonInfo(t, lat, lon).alt - horizonDeg;
+  const endMs = end.getTime();
+  for (let tMs = prevTime + stepMs; tMs <= endMs; tMs += stepMs) {
+    const curMs = Math.min(tMs, endMs);
+    const curAlt = computeMoonInfo(new Date(curMs), lat, lon).alt - horizonDeg;
     if (prevAlt < 0 && curAlt >= 0 && !rise) {
       const frac = -prevAlt / (curAlt - prevAlt || 1e-6);
-      rise = formatCtShortClock(new Date(start.getTime() + (i - 1 + frac) * stepMs));
+      rise = formatCtShortClock(new Date(prevTime + frac * (curMs - prevTime)));
     } else if (prevAlt >= 0 && curAlt < 0 && !set) {
       const frac = prevAlt / (prevAlt - curAlt || 1e-6);
-      set = formatCtShortClock(new Date(start.getTime() + (i - 1 + frac) * stepMs));
+      set = formatCtShortClock(new Date(prevTime + frac * (curMs - prevTime)));
     }
     prevAlt = curAlt;
+    prevTime = curMs;
   }
 
   return {
     rise: rise ?? 'No rise',
     set: set ?? 'No set',
   };
+}
+
+function findNextMoonElongationCrossing(now: Date, targetDeg: number): Date {
+  const stepMs = 6 * 3_600_000;
+  let prevMs = now.getTime();
+  let prevDiff = normDeg(computeSunMoonEcliptic(julianDate(now)).elongDeg - targetDeg + 180) - 180;
+  for (let i = 1; i <= 128; i++) {
+    const curMs = now.getTime() + i * stepMs;
+    const curDiff = normDeg(computeSunMoonEcliptic(julianDate(new Date(curMs))).elongDeg - targetDeg + 180) - 180;
+    if (prevDiff < 0 && curDiff >= 0 && curDiff - prevDiff < 120) {
+      const frac = -prevDiff / (curDiff - prevDiff || 1e-6);
+      return new Date(prevMs + frac * (curMs - prevMs));
+    }
+    prevMs = curMs;
+    prevDiff = curDiff;
+  }
+  return new Date(now.getTime() + 14.76 * 86_400_000);
 }
 
 /** Compute Moon info at 9:00 PM Central Time for any YYYY-MM-DD calendar date */
@@ -1426,6 +1476,17 @@ export function computeWeeklyMoonPhases(
     const moon = computeMoonInfo(eveningCt, lat, lon);
     const { rise, set } = findMoonRiseSetForCtDay(y, mo, da, lat, lon);
 
+    // Evaluate full dark astronomical night (9 PM – 4 AM CT) so a bright Moon rising at 10 PM isn't labeled "Dark Skies"
+    let maxNightUpIllum = 0;
+    for (let hOff = 0; hOff <= 7; hOff++) {
+      const sample = computeMoonInfo(new Date(eveningCt.getTime() + hOff * 3_600_000), lat, lon);
+      if (sample.isUp && sample.illuminationPct > maxNightUpIllum) {
+        maxNightUpIllum = sample.illuminationPct;
+      }
+    }
+    const nightSkyImpact: MoonInfo['skyImpact'] =
+      maxNightUpIllum >= 70 ? 'Bright Moon' : maxNightUpIllum >= 30 ? 'Mild Glow' : 'Dark Skies';
+
     const weekday = new Intl.DateTimeFormat('en-US', {
       timeZone: 'America/Chicago',
       weekday: 'short',
@@ -1439,23 +1500,15 @@ export function computeWeeklyMoonPhases(
       emoji: moon.emoji,
       illuminationPct: moon.illuminationPct,
       ageDays: moon.ageDays,
-      skyImpact: moon.skyImpact,
+      skyImpact: nightSkyImpact,
       moonriseCt: rise,
       moonsetCt: set,
     });
   }
 
-  // Exact upcoming Full Moon & New Moon dates from synodic phase
-  const synodic = 29.530588853;
-  const refNewMoon = 2451550.09765;
-  const jdNow = julianDate(now);
-  let ageNow = (jdNow - refNewMoon) % synodic;
-  if (ageNow < 0) ageNow += synodic;
-
-  const daysToFull = ageNow <= synodic / 2 ? synodic / 2 - ageNow : synodic * 1.5 - ageNow;
-  const daysToNew = synodic - ageNow;
-  const nextFullDate = new Date(now.getTime() + daysToFull * 86_400_000);
-  const nextNewDate = new Date(now.getTime() + daysToNew * 86_400_000);
+  // Exact upcoming Full Moon (180° elongation) & New Moon (0° elongation) dates
+  const nextFullDate = findNextMoonElongationCrossing(now, 180);
+  const nextNewDate = findNextMoonElongationCrossing(now, 0);
 
   return {
     days,
@@ -1510,9 +1563,11 @@ export function computeMeteorShowerForecast(
       }
     }
 
-    const daysUntilPeak = Math.round((chosenPeakMs - todayMidnightUtc) / 86_400_000);
+    // For pre-dawn showers (e.g., Perseids peaking Aug 13 AM), the peak NIGHT begins on the evening of peakDay - 1 (Aug 12–13)!
+    const peakNightMs = s.eveningFavor ? chosenPeakMs : chosenPeakMs - 86_400_000;
+    const daysUntilPeak = Math.round((peakNightMs - todayMidnightUtc) / 86_400_000);
     const isActive = todayMidnightUtc >= chosenStartMs && todayMidnightUtc <= chosenEndMs;
-    const isPeaking = isActive && Math.abs(daysUntilPeak) <= 1;
+    const isPeaking = isActive && (daysUntilPeak === 0 || daysUntilPeak === 1 || daysUntilPeak === -1);
 
     let status: MeteorShowerForecast['status'] = 'upcoming';
     let statusLabel = `Peaks in ${daysUntilPeak} days`;
@@ -1523,7 +1578,7 @@ export function computeMeteorShowerForecast(
           ? 'Peak Night Tonight!'
           : daysUntilPeak === 1
           ? 'Peaks Tomorrow Night!'
-          : 'Peak Night (Active)';
+          : 'Just Past Peak (Active)';
     } else if (isActive) {
       status = 'active';
       statusLabel =
@@ -1535,12 +1590,9 @@ export function computeMeteorShowerForecast(
     }
 
     // Evaluate night-sky geometry on the target viewing night:
-    // If active right now, evaluate TONIGHT; if upcoming, evaluate the night leading into peak morning!
-    const evalBaseMs = isActive
-      ? todayMidnightUtc
-      : s.eveningFavor
-      ? chosenPeakMs
-      : chosenPeakMs - 86_400_000;
+    // If active right now, evaluate TONIGHT; if upcoming, evaluate the peak viewing night!
+    const evalBaseMs = isActive ? todayMidnightUtc : peakNightMs;
+    const evalNightLabel = isActive ? 'Tonight' : 'Peak Night';
     const evalDateObj = new Date(evalBaseMs);
     const ey = evalDateObj.getUTCFullYear();
     const em = evalDateObj.getUTCMonth() + 1;
@@ -1589,6 +1641,8 @@ export function computeMeteorShowerForecast(
     let peakRadAlt = 45;
     let peakRadAz = 45;
     let avgMoonUpPct = 0;
+    let firstGoodDate: Date | null = null;
+    let lastGoodDate: Date | null = null;
 
     if (slots.length > 0) {
       const peakSlot = slots.reduce((best, cur) => (cur.score > best.score ? cur : best), slots[0]);
@@ -1601,6 +1655,8 @@ export function computeMeteorShowerForecast(
       const candidateEnd = new Date(lastGood.date.getTime() + stepMs);
       const endDate =
         computeSunPosition(candidateEnd, lat, lon).alt <= -9 ? candidateEnd : lastGood.date;
+      firstGoodDate = firstGood.date;
+      lastGoodDate = endDate;
       const tz = formatCtTzAbbr(firstGood.date);
       bestWindowCt = `${formatCtShortClock(firstGood.date)} – ${formatCtShortClock(endDate)} ${tz}`;
       avgMoonUpPct = Math.round(
@@ -1620,7 +1676,15 @@ export function computeMeteorShowerForecast(
     } else if (effectiveMoonGlare >= 15) {
       moonInterference = 'Good (Low Moon)';
     } else if (peakMoon.illuminationPct >= 40) {
-      moonInterference = 'Moon Sets Before Window';
+      // Distinguish evening Moon setting before a pre-dawn window vs late Moon rising after an evening window
+      const moonUpBefore =
+        firstGoodDate != null &&
+        computeMoonInfo(new Date(firstGoodDate.getTime() - 2 * 3_600_000), lat, lon).isUp;
+      const moonUpAfter =
+        lastGoodDate != null &&
+        computeMoonInfo(new Date(lastGoodDate.getTime() + 2 * 3_600_000), lat, lon).isUp;
+      moonInterference =
+        moonUpAfter && !moonUpBefore ? 'Moon Rises After Window' : 'Moon Sets Before Window';
     }
 
     // Realistic Arkansas hourly rate adjusted for peak radiant elevation & moonlight
@@ -1674,6 +1738,7 @@ export function computeMeteorShowerForecast(
       expectedRateAr,
       moonPctOnPeak: peakMoon.illuminationPct,
       moonEmojiOnPeak: peakMoon.emoji,
+      evalNightLabel,
       moonInterference,
       weatherNote,
       viewingTip: s.tip,

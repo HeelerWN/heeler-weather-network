@@ -3,6 +3,7 @@ use std::time::Duration;
 
 pub const RELEASES_PAGE_URL: &str =
     "https://github.com/HeelerWN/heeler-weather-network/releases/latest";
+const EDGE_RELEASES_API_URL: &str = "https://heelerwn.com/api/desktop/latest";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/HeelerWN/heeler-weather-network/releases/latest";
 
@@ -26,20 +27,33 @@ struct GitHubRelease {
     prerelease: Option<bool>,
 }
 
-/// Parses a SemVer string like `"v1.0.6"` or `"1.2.3-beta"` into `(major, minor, patch)`.
-pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
+/// Parses a SemVer string like `"v1.0.6"` or `"1.2.3-beta"` into `(major, minor, patch, is_prerelease)`.
+pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32, bool)> {
     let cleaned = raw.trim().trim_start_matches(['v', 'V']);
-    let core = cleaned.split(['-', '+']).next()?;
+    let (core, has_pre) = match cleaned.split_once('-') {
+        Some((c, _)) => (c, true),
+        None => (cleaned.split('+').next()?, false),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
     let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
-    Some((major, minor, patch))
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, has_pre))
 }
 
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
     match (parse_semver(latest), parse_semver(current)) {
-        (Some(l), Some(c)) => l > c,
+        (Some((lm, ln, lp, lpre)), Some((cm, cn, cp, cpre))) => {
+            if (lm, ln, lp) != (cm, cn, cp) {
+                (lm, ln, lp) > (cm, cn, cp)
+            } else {
+                // Stable release is newer than same-version prerelease
+                !lpre && cpre
+            }
+        }
         _ => false,
     }
 }
@@ -48,12 +62,17 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
 /// returning at most 3 short, plain-English basic highlights for the expandable banner.
 pub fn summarize_release_notes(body: &str, title: &str) -> Vec<String> {
     let mut bullets: Vec<String> = Vec::new();
+    let mut in_code_block = false;
 
     for raw_line in body.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.is_empty()
+        if trimmed.starts_with("```") {
+            in_code_block = !in_code_block;
+            continue;
+        }
+        if in_code_block
+            || trimmed.is_empty()
             || trimmed.starts_with('#')
-            || trimmed.starts_with("```")
             || trimmed.starts_with("---")
             || trimmed.starts_with('|')
             || trimmed.starts_with("<!--")
@@ -105,7 +124,6 @@ pub fn summarize_release_notes(body: &str, title: &str) -> Vec<String> {
             || lc.contains("sudo ")
             || lc.contains("dnf ")
             || lc.contains("apt ")
-            || lc.contains("critical")
             || lc.contains("cve-")
             || lc.contains("security advisory")
         {
@@ -204,18 +222,25 @@ pub async fn check_latest_release() -> Option<DesktopUpdateInfo> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let client = updater_http_client();
 
-    let resp = client
-        .get(RELEASES_API_URL)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .ok()?;
-
-    if !resp.status().is_success() {
-        return None;
+    // Try 15-min Edge-cached proxy first (avoids GitHub's 60 req/hr unauthenticated IP cap on shared/CGNAT ISPs),
+    // then transparently fall back to direct GitHub Releases API if Edge is unreachable.
+    let mut rel_opt: Option<GitHubRelease> = None;
+    for url in [EDGE_RELEASES_API_URL, RELEASES_API_URL] {
+        if let Ok(resp) = client
+            .get(url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(parsed) = resp.json::<GitHubRelease>().await {
+                    rel_opt = Some(parsed);
+                    break;
+                }
+            }
+        }
     }
-
-    let rel: GitHubRelease = resp.json().await.ok()?;
+    let rel = rel_opt?;
     if rel.draft.unwrap_or(false) || rel.prerelease.unwrap_or(false) {
         return None;
     }

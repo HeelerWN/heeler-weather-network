@@ -212,11 +212,18 @@ impl GoesResponse {
         };
 
         // Scale solar heating sensitivity by sun elevation (10° -> 0.45, 35°+ -> 1.0)
+        // Daytime liquid fog/stratus has NEGATIVE (T13 - T7) BTD due to 3.9 µm solar reflection!
         let sun_scale = ((self.sun_elevation_deg - 5.0) / 30.0).clamp(0.4, 1.0);
-        let is_fog_or_stratus = pt.btd_c >= 1.8 && pt.ir_c > -22.0;
+        let is_fog_or_stratus = if self.is_daytime {
+            pt.btd_c <= -3.5 && pt.ir_c > -15.0 && pt.vis_albedo >= 0.42
+        } else {
+            pt.btd_c >= 1.8 && pt.ir_c > -22.0
+        };
 
         // Case 1: Stubborn overcast / valley fog / thick stratus where model expects mostly sunny
-        if pt.cloud_pct >= 72.0 && model_cloud_pct <= 45.0 {
+        // Guard against winter snowpack false positives by requiring IR <= -5°C OR daytime negative BTD stratus signature
+        let not_clear_snowpack = pt.ir_c <= -5.0 || is_fog_or_stratus;
+        if pt.cloud_pct >= 72.0 && model_cloud_pct <= 45.0 && not_clear_snowpack {
             let gap = ((pt.cloud_pct - model_cloud_pct) / 60.0).clamp(0.5, 1.0);
             let boost = if is_fog_or_stratus || pt.vis_albedo >= 0.45 {
                 1.0
@@ -267,26 +274,44 @@ impl GoesResponse {
             }
         }
 
-        if s.min_cloud_top_c <= -60.0 {
+        // Gate convective cloud-top & CI alerts against thin advecting winter cirrus (e.g. sunny 7%-cloud days!)
+        // by requiring either active GLM lightning, opaque daytime cloud, or widespread/deep cold tops.
+        let opaque_convection = s.glm_flashes_5m > 0
+            || s.cold_top_coverage_pct >= 8.0
+            || (s.statewide_cloud_pct >= 30.0 && s.cold_top_coverage_pct >= 3.0);
+
+        if s.min_cloud_top_c <= -60.0 && (s.glm_flashes_5m > 0 || s.cold_top_coverage_pct >= 2.0) {
             signals.push(format!(
                 "deep severe overshooting cloud tops down to {:.0}°C on Band 13 IR",
                 s.min_cloud_top_c
             ));
-        } else if s.min_cloud_top_c <= -38.0 && s.cold_top_coverage_pct >= 1.5 {
+        } else if s.min_cloud_top_c <= -42.0 && opaque_convection {
             signals.push(format!(
                 "active convective cloud tops down to {:.0}°C covering ~{:.0}% of domain",
                 s.min_cloud_top_c, s.cold_top_coverage_pct
             ));
         }
 
-        if s.max_15m_cooling_c >= 10.0 && s.convective_initiation_pct >= 1.5 && s.min_cloud_top_c <= -25.0 {
+        if s.max_15m_cooling_c >= 12.0
+            && s.convective_initiation_pct >= 2.5
+            && s.min_cloud_top_c <= -30.0
+            && opaque_convection
+        {
             signals.push(format!(
                 "rapid 15-min cloud-top cooling up to -{:.0}°C (early convective initiation signal)",
                 s.max_15m_cooling_c
             ));
         }
 
-        let local_fog = pt.map(|p| p.btd_c >= 2.0 && p.ir_c > -22.0).unwrap_or(false);
+        let local_fog = pt
+            .map(|p| {
+                if self.is_daytime {
+                    p.btd_c <= -4.0 && p.ir_c > -15.0 && p.vis_albedo >= 0.45
+                } else {
+                    p.btd_c >= 2.0 && p.ir_c > -22.0
+                }
+            })
+            .unwrap_or(false);
         if local_fog || s.fog_stratus_coverage_pct >= 15.0 {
             signals.push(format!(
                 "low stratus / river-valley fog deck visible on GOES-19 (covering ~{:.0}% of domain{})",

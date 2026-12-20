@@ -38,18 +38,25 @@ export class ErrorBoundary extends Component<Props, State> {
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
+              onClick={() => this.setState({ hasError: false, message: '' })}
+              className="px-4 py-2 rounded-xl border border-cyan-500/50 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 text-sm font-bold cursor-pointer"
+            >
+              Try Recovering View
+            </button>
+            <button
+              type="button"
               onClick={() => window.location.reload()}
               className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-bold cursor-pointer"
             >
-              Reload Forecast
+              Reload Page
             </button>
             <a
-              href="https://www.weather.gov/lzk/"
+              href="https://www.weather.gov/"
               target="_blank"
               rel="noopener noreferrer"
               className="px-4 py-2 rounded-xl border border-slate-700 hover:border-amber-400 text-slate-200 text-sm font-semibold"
             >
-              Official NWS Little Rock ↗
+              Official NWS Alerts ↗
             </a>
           </div>
           <p className="text-[11px] text-slate-400">

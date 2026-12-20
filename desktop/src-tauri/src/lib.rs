@@ -22,6 +22,9 @@ struct SharedDesktopState {
     config_dir: PathBuf,
     wake_now: Arc<Notify>,
     latest_update: Arc<RwLock<Option<DesktopUpdateInfo>>>,
+    update_check_lock: Arc<tokio::sync::Mutex<()>>,
+    srv_prod_item: CheckMenuItem<tauri::Wry>,
+    srv_local_item: CheckMenuItem<tauri::Wry>,
 }
 
 fn show_and_focus_main(app: &AppHandle) {
@@ -46,23 +49,44 @@ fn sync_monitor_location(
     state: State<'_, SharedDesktopState>,
     name: String,
     county: String,
+    state_code: Option<String>,
     lat: f64,
     lon: f64,
 ) {
+    let mut county_changed = false;
     if let Ok(mut cfg) = state.config.write() {
         let clean_name = name.trim();
         if !clean_name.is_empty() {
             cfg.monitored_name = clean_name.to_string();
         }
-        let clean_county = county.trim().trim_end_matches(" County").trim();
+        let clean_county = county
+            .trim()
+            .trim_end_matches(" County")
+            .trim_end_matches(" Parish")
+            .trim();
         if !clean_county.is_empty() {
+            if !cfg.monitored_county.eq_ignore_ascii_case(clean_county) {
+                county_changed = true;
+            }
             cfg.monitored_county = clean_county.to_string();
+        }
+        if let Some(st) = state_code {
+            let clean_st = st.trim().to_ascii_uppercase();
+            if clean_st.len() == 2 && clean_st.chars().all(|c| c.is_ascii_alphabetic()) {
+                if cfg.monitored_state != clean_st {
+                    county_changed = true;
+                }
+                cfg.monitored_state = clean_st;
+            }
         }
         if lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
             cfg.monitored_lat = lat;
             cfg.monitored_lon = lon;
         }
         cfg.save(&state.config_dir);
+    }
+    if county_changed {
+        state.wake_now.notify_one();
     }
 }
 
@@ -76,6 +100,8 @@ fn set_server_url(app: AppHandle, state: State<'_, SharedDesktopState>, url: Str
         cfg.server_url = cleaned.clone();
         cfg.save(&state.config_dir);
     }
+    let _ = state.srv_prod_item.set_checked(cleaned == DEFAULT_SERVER_URL);
+    let _ = state.srv_local_item.set_checked(cleaned == LOCAL_DEV_SERVER_URL);
     let _ = app.emit("heeler://server-changed", cleaned);
     state.wake_now.notify_one();
 }
@@ -92,13 +118,14 @@ fn send_test_notification(app: AppHandle, state: State<'_, SharedDesktopState>) 
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let unit_short = if cfg.monitored_state.eq_ignore_ascii_case("LA") { "Parish" } else { "Co." };
     let _ = app
         .notification()
         .builder()
         .title("Heeler Weather — Native Alert Test")
         .body(&format!(
-            "Native OS severe weather alerts are active for {}, AR ({} Co.) via {}.",
-            cfg.monitored_name, cfg.monitored_county, cfg.server_url
+            "Native OS severe weather alerts are active for {}, {} ({} {}) via {}.",
+            cfg.monitored_name, cfg.monitored_state, cfg.monitored_county, unit_short, cfg.server_url
         ))
         .show();
 }
@@ -107,6 +134,7 @@ fn send_test_notification(app: AppHandle, state: State<'_, SharedDesktopState>) 
 async fn get_desktop_update_status(
     state: State<'_, SharedDesktopState>,
 ) -> Result<Option<DesktopUpdateInfo>, String> {
+    let _guard = state.update_check_lock.lock().await;
     if let Ok(guard) = state.latest_update.read() {
         if guard.is_some() {
             return Ok(guard.clone());
@@ -179,13 +207,7 @@ pub fn run() {
             let config = Arc::new(RwLock::new(initial_cfg.clone()));
             let wake_now = Arc::new(Notify::new());
             let latest_update: Arc<RwLock<Option<DesktopUpdateInfo>>> = Arc::new(RwLock::new(None));
-
-            app.manage(SharedDesktopState {
-                config: Arc::clone(&config),
-                config_dir: config_dir.clone(),
-                wake_now: Arc::clone(&wake_now),
-                latest_update: Arc::clone(&latest_update),
-            });
+            let update_check_lock = Arc::new(tokio::sync::Mutex::new(()));
 
             // Build native System Tray menu
             let status_item = MenuItem::with_id(
@@ -246,6 +268,16 @@ pub fn run() {
                 initial_cfg.server_url == LOCAL_DEV_SERVER_URL,
                 None::<&str>,
             )?;
+
+            app.manage(SharedDesktopState {
+                config: Arc::clone(&config),
+                config_dir: config_dir.clone(),
+                wake_now: Arc::clone(&wake_now),
+                latest_update: Arc::clone(&latest_update),
+                update_check_lock: Arc::clone(&update_check_lock),
+                srv_prod_item: srv_prod.clone(),
+                srv_local_item: srv_local.clone(),
+            });
 
             let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
             let autostart_item = CheckMenuItem::with_id(
@@ -341,13 +373,14 @@ pub fn run() {
                     }
                     "test_notification" => {
                         let cur = cfg_for_menu.read().map(|g| g.clone()).unwrap_or_default();
+                        let unit_short = if cur.monitored_state.eq_ignore_ascii_case("LA") { "Parish" } else { "Co." };
                         let _ = app
                             .notification()
                             .builder()
                             .title("Heeler Weather — Native Alert Test")
                             .body(&format!(
-                                "24/7 Severe Weather Alerts are active for {}, AR ({} Co.).",
-                                cur.monitored_name, cur.monitored_county
+                                "24/7 Severe Weather Alerts are active for {}, {} ({} {}).",
+                                cur.monitored_name, cur.monitored_state, cur.monitored_county, unit_short
                             ))
                             .show();
                     }
@@ -390,14 +423,13 @@ pub fn run() {
                     "toggle_autostart" => {
                         let mgr = app.autolaunch();
                         let currently = mgr.is_enabled().unwrap_or(false);
-                        let next = if currently {
-                            let _ = mgr.disable();
-                            false
+                        let res = if currently { mgr.disable() } else { mgr.enable() };
+                        let actual = if res.is_ok() {
+                            mgr.is_enabled().unwrap_or(!currently)
                         } else {
-                            let _ = mgr.enable();
-                            true
+                            currently
                         };
-                        let _ = autostart_cb.set_checked(next);
+                        let _ = autostart_cb.set_checked(actual);
                     }
                     "check_updates" => {
                         let app_handle = app.clone();
@@ -438,31 +470,47 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            // Start minimized to tray when launched automatically at OS login
+            // Main window starts hidden in tauri.conf.json so `--minimized` OS login has ZERO window flash;
+            // explicitly show it on normal interactive launch.
             let start_minimized = std::env::args().any(|arg| arg == "--minimized");
-            if start_minimized {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.hide();
-                }
+            if !start_minimized {
+                show_and_focus_main(app.handle());
             }
 
             // Spawn the 24/7 native Rust severe weather warning monitor
             let runtime = Arc::new(MonitorRuntime {
                 config: Arc::clone(&config),
+                config_dir: config_dir.clone(),
                 wake_now: Arc::clone(&wake_now),
                 status_menu_item: status_item,
             });
             spawn_background_monitor(app.handle().clone(), runtime);
 
-            // Quietly check GitHub Releases once on startup (8s delay) and once every 24 hours
+            // Quietly check Releases once on startup (shared lock prevents duplicate startup calls) and every 24h
             let update_app = app.handle().clone();
+            let update_lock_bg = Arc::clone(&update_check_lock);
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                let mut first_pass = true;
                 loop {
-                    if let Some(info) = check_latest_release().await {
-                        if let Ok(mut g) = latest_update_bg.write() {
-                            *g = Some(info.clone());
+                    let info_opt = {
+                        let _guard = update_lock_bg.lock().await;
+                        let already_cached = first_pass
+                            && latest_update_bg.read().ok().and_then(|g| g.clone()).is_some();
+                        first_pass = false;
+                        if already_cached {
+                            latest_update_bg.read().ok().and_then(|g| g.clone())
+                        } else {
+                            let fresh = check_latest_release().await;
+                            if let Some(ref info) = fresh {
+                                if let Ok(mut g) = latest_update_bg.write() {
+                                    *g = Some(info.clone());
+                                }
+                            }
+                            fresh
                         }
+                    };
+                    if let Some(info) = info_opt {
                         if info.update_available {
                             let _ = update_item_bg.set_text(format!(
                                 "Update Available (v{}) — View Changes",

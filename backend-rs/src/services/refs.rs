@@ -260,7 +260,14 @@ impl Refs3kmSnapshot {
 
     pub fn precip_summary(&self) -> RefsPrecipSummary {
         let p = &self.peaks;
-        let status_note = if p.ffri_d1_pct >= 25 || p.apcp3_d1_pct >= 20 {
+        let has_flood = p.ffri_d1_pct >= 25 || p.apcp3_d1_pct >= 20;
+        let has_snow = p.asnow3_d1_pct >= 15 || p.asnow1_d1_pct >= 30;
+        let status_note = if has_flood && has_snow {
+            format!(
+                "Split-storm 3 km signal across Arkansas: {}% FFG flash-flood risk (LPMM {:.2}\") in warm sector, alongside {}% >1\" / {}% >3\" snow band odds in cold sector.",
+                p.ffri_d1_pct, p.lpmm_qpf_d1_in, p.asnow1_d1_pct, p.asnow3_d1_pct
+            )
+        } else if has_flood {
             let loc = p
                 .ffri_d1_top_city
                 .as_ref()
@@ -271,7 +278,7 @@ impl Refs3kmSnapshot {
                 "Elevated 3 km flash-flood risk{}: {}% prob of exceeding Flash Flood Guidance, 24h LPMM peak {:.2}\" ({}% prob >3\").",
                 loc, p.ffri_d1_pct, p.lpmm_qpf_d1_in, p.apcp3_d1_pct
             )
-        } else if p.asnow3_d1_pct >= 15 || p.asnow1_d1_pct >= 30 {
+        } else if has_snow {
             format!(
                 "3 km winter snow band signal across Arkansas: {}% prob >1\" snow, {}% prob >3\" snow over next 24h.",
                 p.asnow1_d1_pct, p.asnow3_d1_pct
@@ -352,23 +359,39 @@ impl Refs3kmSnapshot {
     }
 
     /// Emits a concise 1-line 3 km REFS storm/flash-flood/snow heads-up for Home AI briefings ONLY
-    /// when active storm-scale signals exist for the location or statewide.
-    pub fn ai_home_storm_note(&self, city_id: &str) -> Option<String> {
-        let c = self.cities.get(city_id);
+    /// when active local storm-scale signals exist for the requested city or nearest rural hub within 45 mi.
+    pub fn ai_home_storm_note_at(&self, city_id: &str, lat: f64, lon: f64) -> Option<String> {
+        let direct = self.cities.get(city_id);
+        let resolved = direct.or_else(|| {
+            // For clicked rural/GPS points (`pt-35.20--91.95`), resolve nearest hub present in REFS within 45 mi
+            let mut best: Option<(f64, &RefsCityMetrics)> = None;
+            for loc in crate::config::domain_locations() {
+                if let Some(m) = self.cities.get(&loc.id) {
+                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                    if d <= 45.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                        best = Some((d, m));
+                    }
+                }
+            }
+            best.map(|(_, m)| m)
+        });
+        let Some(c) = resolved else {
+            return None;
+        };
         let p = &self.peaks;
-        let city_uh25 = c.map(|m| m.uh25_d1).unwrap_or(0);
-        let city_uh75 = c.map(|m| m.uh75_d1).unwrap_or(0);
-        let city_ffri = c.map(|m| m.ffri_d1).unwrap_or(0);
-        let city_lpmm = c.map(|m| m.lpmm_qpf_d1_in).unwrap_or(0.0);
-        let city_snow1 = c.map(|m| m.asnow1_d1).unwrap_or(0);
+        let city_uh25 = c.uh25_d1;
+        let city_uh75 = c.uh75_d1;
+        let city_ffri = c.ffri_d1;
+        let city_lpmm = c.lpmm_qpf_d1_in;
+        let city_snow1 = c.asnow1_d1;
 
+        // Require actual LOCAL storm/heavy-precip/snow signal so distant statewide activity
+        // does not bleed into a dry Arkansas town's Home AI briefing!
         if city_uh25 >= 10
             || city_uh75 >= 5
             || city_ffri >= 15
             || city_lpmm >= 0.75
             || city_snow1 >= 20
-            || p.uh75_d1_pct >= 15
-            || p.ffri_d1_pct >= 25
         {
             Some(format!(
                 "3km NOAA REFS ({}-member {}): Local 24h UH>25={}%, UH>75={}%, FFG Flash Flood={}%, LPMM QPF={:.2}\", Snow>1\"={}%; Statewide peak UH>75={}%, FFRI={}%.",
@@ -386,13 +409,22 @@ impl Refs3kmSnapshot {
             None
         }
     }
+
+    pub fn ai_home_storm_note(&self, city_id: &str) -> Option<String> {
+        self.ai_home_storm_note_at(city_id, 34.75, -92.29)
+    }
 }
 
-/// Returns cached 3 km REFS snapshot if fresh (zero latency for visitors).
+/// Returns cached 3 km REFS snapshot if fresh or stale within 12 hours (zero latency for visitors,
+/// and never injects multi-day-old storm tracks during extended NOMADS outages).
 pub fn get_cached_refs(cache: &CacheStore) -> Option<Refs3kmSnapshot> {
+    if let Some(fresh) = cache.get_fresh::<Refs3kmSnapshot>(REFS_CACHE_KEY) {
+        return Some(fresh);
+    }
     cache
-        .get_fresh::<Refs3kmSnapshot>(REFS_CACHE_KEY)
-        .or_else(|| cache.get_stale::<Refs3kmSnapshot>(REFS_CACHE_KEY))
+        .get_stale_with_age::<Refs3kmSnapshot>(REFS_CACHE_KEY)
+        .filter(|(_, age_secs)| *age_secs <= 43_200)
+        .map(|(snap, _)| snap)
 }
 
 fn resolve_python_and_script() -> (String, String) {

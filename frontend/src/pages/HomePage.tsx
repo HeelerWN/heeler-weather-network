@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import {
   AlertOctagon,
   ArrowRight,
@@ -23,9 +23,12 @@ import {
   Sunset,
   Wind,
 } from 'lucide-react';
-import { LiveRadarPanel } from '../components/LiveRadarPanel';
-import { computeMoonForIsoDate, computeMoonInfo } from '../utils/nightSky';
+import { computeMoonBasic, computeMoonForIsoDateBasic } from '../utils/moon';
 import type { AirQualityResponse, AlertItem, DomainGeoJson, HomeResponse, ViewMode } from '../types';
+
+const LiveRadarPanel = lazy(() =>
+  import('../components/LiveRadarPanel').then((m) => ({ default: m.LiveRadarPanel }))
+);
 
 interface Props {
   data: HomeResponse;
@@ -43,6 +46,8 @@ export function WeatherGlyph({ icon, className = 'w-5 h-5' }: { icon: string; cl
   switch (icon) {
     case 'clear':
       return <Sun className={`${className} text-[#e5a852]`} />;
+    case 'clear-night':
+      return <Moon className={`${className} text-[#82b8d9]`} />;
     case 'partly-cloudy':
       return <Cloud className={`${className} text-[#82b8d9]`} />;
     case 'cloudy':
@@ -59,6 +64,70 @@ export function WeatherGlyph({ icon, className = 'w-5 h-5' }: { icon: string; cl
     default:
       return <Cloud className={`${className} text-[#82b8d9]`} />;
   }
+}
+
+function parseClockMinutes(label?: string | null): number | null {
+  if (!label) return null;
+  const m = label.trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+  if (!m) return null;
+  let hr = Number(m[1]) % 12;
+  const min = Number(m[2]);
+  if (m[3].toUpperCase() === 'PM') hr += 12;
+  return hr * 60 + min;
+}
+
+function getCentralMinutesOfDay(now: Date): number {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Chicago',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(now);
+    const hr = Number(parts.find((p) => p.type === 'hour')?.value ?? 12) % 24;
+    const min = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
+    return hr * 60 + min;
+  } catch {
+    return now.getHours() * 60 + now.getMinutes();
+  }
+}
+
+function deriveCurrentHeroIcon(
+  condition: string,
+  fallbackIcon: string,
+  now: Date,
+  sunrise?: string | null,
+  sunset?: string | null
+): string {
+  const c = (condition || '').toLowerCase();
+  const nowMin = getCentralMinutesOfDay(now);
+  const riseMin = parseClockMinutes(sunrise) ?? 7 * 60;
+  const setMin = parseClockMinutes(sunset) ?? 19 * 60;
+  const isNight = nowMin < riseMin || nowMin >= setMin;
+
+  if (c.includes('thunder') || c.includes('t-storm') || c.includes('storm') || c.includes('lightning')) return 'storm';
+  if (c.includes('freezing') || c.includes('ice') || c.includes('sleet')) return 'ice';
+  if (c.includes('snow') || c.includes('flurr')) return 'snow';
+  if (c.includes('rain') || c.includes('shower') || c.includes('drizzle')) return 'rain';
+  if (c.includes('fog') || c.includes('mist') || c.includes('haze')) return 'fog';
+  if (c.includes('overcast') || c.includes('mostly cloudy') || c === 'cloudy') return 'cloudy';
+  if (c.includes('partly') || c.includes('scattered')) return 'partly-cloudy';
+  if (c.includes('clear') || c.includes('fair') || c.includes('sunny')) {
+    return isNight ? 'clear-night' : 'clear';
+  }
+  if (fallbackIcon === 'clear' && isNight) return 'clear-night';
+  return fallbackIcon;
+}
+
+function formatObservedAge(observedAt?: string | null, nowMs: number = Date.now()): string | null {
+  if (!observedAt) return null;
+  const ms = Date.parse(observedAt);
+  if (Number.isNaN(ms)) return null;
+  const diffMin = Math.round((nowMs - ms) / 60_000);
+  if (diffMin < 2) return 'just now';
+  if (diffMin < 90) return `${diffMin}m ago`;
+  const hrs = Math.round(diffMin / 60);
+  return hrs <= 24 ? `${hrs}h ago` : null;
 }
 
 const STATE_NAMES: Record<string, string> = {
@@ -122,6 +191,8 @@ function spcCategoryBadge(cat: string): { label: string; cls: string } {
       return { label: 'SPC 1/5 · Marginal', cls: 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/40' };
     case 'TSTM':
       return { label: 'SPC TSTM · General', cls: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35' };
+    case 'UNAVAILABLE':
+      return { label: 'SPC Unavailable · Edge Failover', cls: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40' };
     default:
       return { label: 'SPC 0/5 · None', cls: 'bg-stone-500/10 text-stone-600 dark:text-stone-400 border-stone-500/25' };
   }
@@ -216,22 +287,22 @@ function intensityLabel(level: number): { text: string; cls: string } {
     case 3:
       return {
         text: 'Extreme (3/3)',
-        cls: 'bg-[#b84339]/15 text-[#e07a70] border-[#b84339]/35',
+        cls: 'bg-[#b84339]/15 text-[#9f2e25] dark:text-[#f08b81] border-[#b84339]/35',
       };
     case 2:
       return {
         text: 'Significant (2/3)',
-        cls: 'bg-[#c97e35]/15 text-[#e5a852] border-[#c97e35]/35',
+        cls: 'bg-[#c97e35]/15 text-[#9a5718] dark:text-[#e5a852] border-[#c97e35]/35',
       };
     case 1:
       return {
         text: 'Marginal (1/3)',
-        cls: 'bg-[#4f8eb5]/15 text-[#82b8d9] border-[#4f8eb5]/35',
+        cls: 'bg-[#4f8eb5]/15 text-[#1f5979] dark:text-[#82b8d9] border-[#4f8eb5]/35',
       };
     default:
       return {
         text: 'Quiet (0/3)',
-        cls: 'bg-stone-500/10 text-stone-500 dark:text-stone-400 border-stone-500/20',
+        cls: 'bg-stone-500/10 text-stone-600 dark:text-stone-400 border-stone-500/20',
       };
   }
 }
@@ -267,10 +338,7 @@ export function HomePage({
   const [showObsTip, setShowObsTip] = useState(false);
   const [nowDate, setNowDate] = useState(() => new Date());
 
-  const moonNow = useMemo(
-    () => computeMoonInfo(nowDate, location.lat, location.lon),
-    [nowDate, location.lat, location.lon]
-  );
+  const moonNow = useMemo(() => computeMoonBasic(nowDate), [nowDate]);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowDate(new Date()), 15_000);
@@ -308,6 +376,17 @@ export function HomePage({
   const isTablet = viewMode === 'tablet';
   const isDesktop = viewMode === 'desktop';
   const stateFull = STATE_NAMES[location.state] ?? location.state;
+  const countySuffix = (location.state || '').toUpperCase() === 'LA' ? 'Parish' : 'County';
+  const heroIcon = useMemo(
+    () => deriveCurrentHeroIcon(current.condition, today.icon, nowDate, today.sunrise, today.sunset),
+    [current.condition, today.icon, nowDate, today.sunrise, today.sunset]
+  );
+  const observedAgeLabel = useMemo(
+    () => formatObservedAge(current.observed_at, nowDate.getTime()),
+    [current.observed_at, nowDate]
+  );
+  const obsLeadingCode = (current.observation_station || '').trim().split(/\s+/)[0] || '';
+  const isFaaIcaoStation = /^K[A-Z0-9]{3}$/i.test(obsLeadingCode);
 
   const weekEnvelope = useMemo(() => {
     if (!weekly.length) return { min: 30, max: 80, span: 50 };
@@ -394,7 +473,7 @@ export function HomePage({
 
       {/* 1. Warm Editorial Weather Hero Card */}
       <section
-        style={{ backgroundImage: atmosphericWash(today.icon, dark) }}
+        style={{ backgroundImage: atmosphericWash(heroIcon, dark) }}
         className="rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] shadow-sm overflow-hidden"
       >
         <div
@@ -406,7 +485,7 @@ export function HomePage({
           <div className={`${isDesktop ? 'lg:col-span-7' : ''} flex flex-col justify-between`}>
             <div>
               <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#6d665b] dark:text-[#98938a]">
-                {location.county} County · {location.region}
+                {/\b(county|parish)$/i.test(location.county) ? location.county : `${location.county} ${countySuffix}`} · {location.region}
               </p>
               <div className="mt-1 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
                 <h1
@@ -429,7 +508,7 @@ export function HomePage({
 
               <div className="mt-5 flex flex-wrap items-center gap-x-6 gap-y-3">
                 <div className="flex items-center gap-3.5">
-                  <WeatherGlyph icon={today.icon} className={isPhone ? 'w-11 h-11' : 'w-12 h-12'} />
+                  <WeatherGlyph icon={heroIcon} className={isPhone ? 'w-11 h-11' : 'w-12 h-12'} />
                   <span
                     className={`font-editorial ${
                       isPhone ? 'text-6xl' : 'text-7xl'
@@ -504,6 +583,9 @@ export function HomePage({
                           <span className="font-mono text-[10.5px] font-semibold text-[#2c2925] dark:text-[#e6e2da]">
                             {current.observation_station}
                           </span>
+                          {observedAgeLabel && (
+                            <span className="opacity-75"> · {observedAgeLabel}</span>
+                          )}
                         </span>
                       </button>
                       {showObsTip && (
@@ -608,8 +690,19 @@ export function HomePage({
                 <p className="text-lg font-semibold text-[#1f1d1a] dark:text-[#f2efe8] mt-0.5">
                   {Math.round(current.wind_mph)} mph {current.wind_dir}
                 </p>
-                <p className="text-xs text-[#6d665b] dark:text-[#98938a] truncate" title={`Wind strictly from official FAA ASOS/AWOS (${current.observation_station.split(' ')[0]})`}>
-                  FAA · {current.observation_station.split(' ')[0]}
+                <p
+                  className="text-xs text-[#6d665b] dark:text-[#98938a] truncate"
+                  title={
+                    isFaaIcaoStation
+                      ? `Wind strictly from official FAA ASOS/AWOS (${obsLeadingCode})`
+                      : `Surface wind guidance (${current.observation_station || 'Model Blend'})`
+                  }
+                >
+                  {isFaaIcaoStation
+                    ? `FAA · ${obsLeadingCode}`
+                    : current.observation_station
+                    ? `Surface · ${obsLeadingCode}`
+                    : 'Model Surface'}
                 </p>
               </div>
 
@@ -937,7 +1030,7 @@ export function HomePage({
                 Math.min(100, ((d.high_max_f - weekEnvelope.min) / weekEnvelope.span) * 100)
               );
               const widthPct = Math.max(8, rightPct - leftPct);
-              const dayMoon = computeMoonForIsoDate(d.date, location.lat, location.lon);
+              const dayMoon = computeMoonForIsoDateBasic(d.date);
 
               return (
                 <div key={d.date} className="py-3 space-y-1.5 text-sm">
@@ -1126,16 +1219,24 @@ export function HomePage({
         </section>
       </div>
 
-      {/* 4. Live Single / Dual NEXRAD Radar + Click-Anywhere Map */}
+      {/* 4. Live Single / Dual NEXRAD Radar + Click-Anywhere Map (lazy-loaded below the fold) */}
       <div id="live-radar-section">
-        <LiveRadarPanel
-          location={location}
-          alerts={liveAlerts ?? data.alerts}
-          dark={dark}
-          viewMode={viewMode}
-          domainGeo={domainGeo}
-          onSelectPoint={onSelectPoint}
-        />
+        <Suspense
+          fallback={
+            <div className="rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-6 text-center text-xs text-[#6d665b] dark:text-[#98938a]">
+              Loading live NEXRAD Level II dual-pol radar &amp; GOES-19 satellite map…
+            </div>
+          }
+        >
+          <LiveRadarPanel
+            location={location}
+            alerts={liveAlerts ?? data.alerts}
+            dark={dark}
+            viewMode={viewMode}
+            domainGeo={domainGeo}
+            onSelectPoint={onSelectPoint}
+          />
+        </Suspense>
       </div>
     </div>
   );

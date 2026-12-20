@@ -51,16 +51,43 @@ ollama_preload() {
   local base="$1"
   local model="$2"
   local keep="${3:-2h}"
-  curl -fsS --max-time 60 -X POST "$base/api/generate" \
+  if ! curl -fsS --max-time 90 -X POST "$base/api/generate" \
     -H "Content-Type: application/json" \
-    -d "{\"model\":\"$model\",\"keep_alive\":\"$keep\"}" >/dev/null 2>&1 || true
+    -d "{\"model\":\"$model\",\"keep_alive\":\"$keep\"}" >/dev/null 2>&1; then
+    echo "ERROR: Failed to preload model '$model' on $base" >&2
+    return 1
+  fi
+}
+
+is_3gpu_pool() {
+  local active_q="$HOME/.config/containers/systemd/ollama.container"
+  [[ -f "$active_q" ]] && grep -q '^AddDevice=nvidia\.com/gpu=all$' "$active_q"
+}
+
+wait_ollama_ready() {
+  local base="$1"
+  local label="$2"
+  for _ in $(seq 1 30); do
+    if curl -fsS --max-time 2 "$base/api/version" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "ERROR: $label ($base) did not respond within 15s" >&2
+  return 1
 }
 
 ensure_aux_running() {
+  if is_3gpu_pool; then
+    echo "ERROR: Ollama is currently in 3gpu mode (claiming the RTX 4060 Ti)." >&2
+    echo "       Switch back to 2gpu first ('switch-ollama-pool.sh 2gpu') before enabling Coding Mode." >&2
+    notify "$APP_TITLE — Blocked" "Switch Ollama from 3gpu to 2gpu pool before enabling Coding Mode." "critical"
+    exit 1
+  fi
   if ! systemctl --user is-active --quiet ollama-aux.service; then
     systemctl --user start ollama-aux.service
-    sleep 2
   fi
+  wait_ollama_ready "$OLLAMA_AUX" "RTX 4060 Ti Surge Ollama"
   ollama_preload "$OLLAMA_AUX" "$SURGE_WEATHER_MODEL" "24h"
 }
 
@@ -110,15 +137,20 @@ disable_coding_mode() {
   systemctl --user daemon-reload
   systemctl --user restart heeler-weather.service
 
-  # Unload coding models and restore primary Arkansas meteorologist LLM
-  ollama_unload "$OLLAMA_PRIMARY" "$CODING_MODEL"
-  ollama_unload "$OLLAMA_PRIMARY" "qwen3.6:35b"
+  # Dynamically unload ALL non-weather models currently resident on :11434 and restore primary meteorologist LLM
+  local loaded_models
+  loaded_models="$(curl -fsS --max-time 3 "$OLLAMA_PRIMARY/api/ps" 2>/dev/null | python3 -c 'import sys,json; print("\n".join(m.get("name","") for m in json.load(sys.stdin).get("models",[])))' 2>/dev/null || true)"
+  while IFS= read -r m; do
+    if [[ -n "$m" && "$m" != "$PRIMARY_WEATHER_MODEL" ]]; then
+      ollama_unload "$OLLAMA_PRIMARY" "$m"
+    fi
+  done <<< "$loaded_models"
   ollama_preload "$OLLAMA_PRIMARY" "$PRIMARY_WEATHER_MODEL" "24h"
 
   local msg="Normal Weather Mode RESTORED!
 
 • RTX 4080 + 4070 Ti (:11434): $PRIMARY_WEATHER_MODEL loaded (4× parallel slots)
-• RTX 4060 Ti (:11435): $SURGE_WEATHER_MODEL surge overflow + CUDA Nowcast"
+• RTX 4060 Ti (:11435): $SURGE_WEATHER_MODEL surge overflow (Phase 3 Nowcast runs on CPU)"
   notify "$APP_TITLE — OFF" "Normal Weather Mode restored ($PRIMARY_WEATHER_MODEL back on RTX 4080 + 4070 Ti)."
   echo "$msg"
   if [[ "${SHOW_DIALOG:-0}" == "1" ]] && command -v kdialog >/dev/null 2>&1; then

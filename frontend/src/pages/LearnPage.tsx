@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ViewMode } from '../types';
 import {
   AlertTriangle,
@@ -681,7 +681,7 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'ASOS / METAR',
     tag: 'Forecast',
     definition:
-      'Automated Surface Observing Systems at airports (such as KLIT Little Rock, KSRC Searcy, and KXNA Fayetteville) that report live temperature, dew point, wind, and precipitation used to calibrate our forecasts.',
+      'Automated Surface Observing Systems at airports (such as KLIT Little Rock, KSRC Searcy, and KFYV Fayetteville) that report live temperature, dew point, wind, and precipitation used to calibrate our forecasts.',
   },
   {
     term: 'Bow Echo',
@@ -931,6 +931,15 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
   const [glossaryQuery, setGlossaryQuery] = useState('');
   const [glossaryTag, setGlossaryTag] = useState<string>('All');
 
+  useEffect(() => {
+    if (!zoomedExample) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setZoomedExample(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [zoomedExample]);
+
   const filteredGlossary = useMemo(() => {
     const q = glossaryQuery.trim().toLowerCase();
     return WEATHER_GLOSSARY.filter((item) => {
@@ -941,7 +950,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
         item.definition.toLowerCase().includes(q) ||
         item.tag.toLowerCase().includes(q)
       );
-    });
+    }).sort((a, b) => a.term.localeCompare(b.term));
   }, [glossaryQuery, glossaryTag]);
   return (
     <div className="max-w-5xl mx-auto space-y-6">
@@ -965,9 +974,10 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             { href: '#warnings', label: '2. Watches vs. Warnings & SPC Scale' },
             { href: '#radar', label: '3. Reading Live Radar & Tilts' },
             { href: '#learn-long-range', label: '4. Reading Our Long Range Outlook' },
-            { href: '#learn-ai-models', label: '5. AI Future Radar & Custom AI Models' },
-            { href: '#glossary', label: '6. Common Weather Terms' },
-            { href: '#sources', label: '7. Free Courses & Vetted Sources' },
+            { href: '#learn-refs-3km', label: '5. 3 km NOAA REFS Storm-Scale Guide' },
+            { href: '#learn-ai-models', label: '6. AI Future Radar & Custom AI Models' },
+            { href: '#glossary', label: '7. A–Z Weather Glossary' },
+            { href: '#sources', label: '8. Free Courses & Vetted Sources' },
           ].map((item) => (
             <a
               key={item.href}
@@ -1530,7 +1540,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
       >
         <div>
           <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-fuchsia-600 dark:text-fuchsia-400">
-            <BookOpen className="w-4 h-4" /> Storm-Scale Guide · Native 3 km NOAA REFS (14-Member Ensemble)
+            <BookOpen className="w-4 h-4" /> Part 5 · Native 3 km NOAA REFS (14-Member Storm-Scale Ensemble)
           </div>
           <h3 className="font-editorial text-xl sm:text-2xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-0.5">
             How to Read Our 3 km Storm-Scale Severe &amp; Flash Flood Cards
@@ -1583,7 +1593,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
       >
         <div>
           <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400">
-            <BookOpen className="w-4 h-4" /> Heeler AI Guide · Custom Arkansas Models &amp; AI Future Radar (+2 hr)
+            <BookOpen className="w-4 h-4" /> Part 6 · Custom Arkansas AI Models &amp; AI Future Radar (+2 hr)
           </div>
           <h3 className="font-editorial text-xl sm:text-2xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-0.5">
             How to Use AI Future Radar (+2 hr) &amp; Our Custom Arkansas AI Suite
@@ -1652,7 +1662,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
           <div>
             <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400">
-              <BookOpen className="w-4 h-4" /> Part 5 · A–Z Weather Glossary
+              <BookOpen className="w-4 h-4" /> Part 7 · A–Z Weather Glossary
             </div>
             <h3 className="font-editorial text-xl sm:text-2xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-0.5">
               Common Weather &amp; Radar Terms Explained
@@ -1738,7 +1748,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
       >
         <div>
           <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
-            <GraduationCap className="w-4 h-4" /> Part 6 · Vetted Free Resources
+            <GraduationCap className="w-4 h-4" /> Part 8 · Vetted Free Resources
           </div>
           <h3 className="font-editorial text-xl sm:text-2xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-0.5">
             Free Further Education &amp; Authoritative Sources
@@ -1817,7 +1827,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-4xl rounded-2xl border border-slate-700 bg-[#181a1e] overflow-hidden shadow-2xl"
+            className="w-full max-w-4xl max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-700 bg-[#181a1e] shadow-2xl"
           >
             <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-3">
               <div>

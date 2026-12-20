@@ -42,6 +42,7 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
   const [fireDay, setFireDay] = useState<1 | 2>(1);
   const [showSpcFire, setShowSpcFire] = useState<boolean>(true);
   const [spcFire, setSpcFire] = useState<SpcFireWeatherResponse | null>(null);
+  const [spcFireError, setSpcFireError] = useState<boolean>(false);
   const [showGoesFires, setShowGoesFires] = useState<boolean>(true);
   const [goesData, setGoesData] = useState<GoesResponse | null>(null);
   const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[480px]' : 'h-[660px]';
@@ -62,12 +63,18 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
 
   useEffect(() => {
     let cancelled = false;
+    setSpcFireError(false);
     api
       .fireWeather(fireDay)
       .then((res) => {
-        if (!cancelled) setSpcFire(res);
+        if (!cancelled) {
+          setSpcFire(res);
+          setSpcFireError(false);
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setSpcFireError(true);
+      });
     return () => {
       cancelled = true;
     };
@@ -119,7 +126,7 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
             }`}
           >
             <Flame className="w-3.5 h-3.5" />
-            SPC Fire Wx{spcFire ? ` (${spcFire.max_category})` : ''}
+            SPC Fire Wx{spcFire ? ` (${spcFire.max_category})` : spcFireError ? ' (Unavailable)' : ''}
           </button>
           <button
             type="button"
@@ -191,7 +198,9 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
               <p className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-2">
                 <span>Local Air Quality &amp; Smoke Index{locationLabel ? ` — ${locationLabel}` : ''}</span>
                 <span
-                  className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold text-slate-950"
+                  className={`px-2 py-0.5 rounded-full text-[11px] font-mono font-bold ${
+                    aqi.us_aqi >= 151 ? 'text-white' : 'text-slate-950'
+                  }`}
                   style={{ backgroundColor: aqi.color }}
                 >
                   AQI {aqi.us_aqi} · {aqi.category}
@@ -218,7 +227,11 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
               {data.burn_ban_count}
             </p>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              {data.burn_ban_count === 0 ? 'None in effect' : data.burn_ban_counties.slice(0, 3).join(', ')}
+              {data.burn_ban_count === 0
+                ? 'None in effect'
+                : data.burn_ban_counties.length > 3
+                ? `${data.burn_ban_counties.slice(0, 3).join(', ')} + ${data.burn_ban_counties.length - 3} more`
+                : data.burn_ban_counties.join(', ')}
             </p>
           </div>
           {(['Low', 'Moderate', 'High', 'Extreme'] as const).map((lvl) => (
@@ -358,7 +371,11 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
                       <span className="w-3.5 h-3.5 rounded border-2 border-rose-500 bg-rose-500/30" />
                       Active Burn Ban Border
                     </span>
-                    <span className="inline-flex items-center gap-1.5 text-orange-400 font-semibold">
+                    <span className="inline-flex items-center gap-1.5 text-orange-500 dark:text-orange-400 font-semibold">
+                      <span className="w-4 h-3 rounded border-2 border-dashed border-orange-500 bg-orange-500/20" />
+                      SPC Fire Wx Outlook
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-rose-500 dark:text-orange-400 font-semibold">
                       <span className="w-3 h-3 rounded-full border-2 border-yellow-200 bg-red-500" />
                       GOES-19 Fire Hotspot
                     </span>
@@ -410,7 +427,9 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
                           </span>
                         )}
                         <span
-                          className="px-2 py-0.5 rounded text-[10px] font-bold text-slate-950"
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            c.risk_level === 'Extreme' ? 'text-white' : 'text-slate-950'
+                          }`}
                           style={{ background: RISK_COLORS[c.risk_level] ?? '#94a3b8' }}
                         >
                           {c.risk_level}
@@ -430,7 +449,7 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400">
               {error
-                ? 'The home AI workstation may be reconnecting. Please retry in a moment.'
+                ? 'Unable to reach the Arkansas Forestry dataset right now. Please retry in a moment.'
                 : 'No Arkansas Forestry dataset returned yet.'}
             </p>
           </div>

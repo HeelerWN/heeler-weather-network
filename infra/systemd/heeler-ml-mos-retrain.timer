@@ -2,8 +2,7 @@
 Description=Heeler Weather Network — 30-Day Automatic ML-MOS Retraining Timer
 
 [Timer]
-OnBootSec=25min
-OnUnitActiveSec=30d
+OnCalendar=*-*-01 03:30:00
 RandomizedDelaySec=15min
 Persistent=true
 Unit=heeler-ml-mos-retrain.service

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { escapeHtml } from '../utils/sanitize';
 import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
 import type { DomainGeoJson } from '../types';
 
 function haversineMilesAndBearing(
@@ -74,6 +75,8 @@ interface Props {
   initialZoom?: number;
   renderOverlays: MapOverlayCallback;
   deps: unknown[];
+  renderStaticOverlays?: MapOverlayCallback;
+  staticDeps?: unknown[];
   legend?: React.ReactNode;
   bottomLeftOverlay?: React.ReactNode;
   onSelectPoint?: (lat: number, lon: number) => void;
@@ -133,6 +136,8 @@ export function ArkansasBaseMap({
   initialZoom = 7.0,
   renderOverlays,
   deps,
+  renderStaticOverlays,
+  staticDeps = [],
   legend,
   bottomLeftOverlay,
   onSelectPoint,
@@ -151,6 +156,7 @@ export function ArkansasBaseMap({
   const tileRef = useRef<L.TileLayer | null>(null);
   const baseGeoRef = useRef<L.LayerGroup | null>(null);
   const overlayRef = useRef<L.LayerGroup | null>(null);
+  const staticOverlayRef = useRef<L.LayerGroup | null>(null);
   const pinRef = useRef<L.LayerGroup | null>(null);
   const onSelectRef = useRef(onSelectPoint);
   const onViewChangeRef = useRef(onViewChange);
@@ -202,6 +208,7 @@ export function ArkansasBaseMap({
 
     baseGeoRef.current = L.layerGroup().addTo(map);
     overlayRef.current = L.layerGroup().addTo(map);
+    staticOverlayRef.current = L.layerGroup().addTo(map);
     pinRef.current = L.layerGroup().addTo(map);
 
     map.on('click', (e: L.LeafletMouseEvent) => {
@@ -285,6 +292,7 @@ export function ArkansasBaseMap({
       tileRef.current = null;
       baseGeoRef.current = null;
       overlayRef.current = null;
+      staticOverlayRef.current = null;
       pinRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -426,6 +434,19 @@ export function ArkansasBaseMap({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dark, ...deps]);
 
+  // Draw persistent interactive overlays (e.g. NWS Warning Polygons & SPC Storm Reports)
+  // in an isolated LayerGroup so radar frame animation never destroys open warning popups!
+  useEffect(() => {
+    const map = mapRef.current;
+    const grp = staticOverlayRef.current;
+    if (!map || !grp) return;
+    grp.clearLayers();
+    if (renderStaticOverlays) {
+      renderStaticOverlays(map, grp, dark);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dark, ...staticDeps]);
+
   // Draw active forecast point pin whenever selectedPoint changes
   useEffect(() => {
     const grp = pinRef.current;
@@ -460,10 +481,10 @@ export function ArkansasBaseMap({
 
   const badgeCls =
     badgeVariant === 'failover'
-      ? 'bg-amber-500/20 text-amber-300 border-amber-400/40'
+      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40'
       : badgeVariant === 'official'
-      ? 'bg-indigo-500/20 text-indigo-300 border-indigo-400/40'
-      : 'bg-cyan-500/20 text-cyan-300 border-cyan-400/40';
+      ? 'bg-indigo-500/15 text-indigo-800 dark:text-indigo-300 border-indigo-500/40'
+      : 'bg-cyan-500/15 text-cyan-800 dark:text-cyan-300 border-cyan-500/40';
 
   return (
     <div
@@ -484,7 +505,7 @@ export function ArkansasBaseMap({
           </span>
         </div>
       )}
-      <div className={compact ? 'relative flex-1 min-h-0' : 'relative'}>
+      <div className={compact ? 'relative isolate flex-1 min-h-0' : 'relative isolate'}>
         <div className={`w-full ${compact ? 'h-full' : heightClass} ${onSelectPoint ? 'cursor-crosshair' : ''}`}>
           {/* Never bind a dynamic React className on the Leaflet mount node or React will wipe Leaflet's .leaflet-container classes on resize/mode toggle */}
           <div ref={containerRef} style={{ width: '100%', height: '100%' }} />

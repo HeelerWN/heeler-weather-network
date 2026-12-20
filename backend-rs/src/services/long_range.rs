@@ -1384,6 +1384,7 @@ async fn fetch_synoptic_model_grid(
 fn extract_synoptic_cell_sample(
     cell: &Value,
     lat: f64,
+    lon: f64,
     day_off: u8,
     target_date: &str,
     target_noon_iso: &str,
@@ -1440,8 +1441,15 @@ fn extract_synoptic_cell_sample(
         }
     }
     let (norm_hi, _) = arkansas_normal_temps(lat, parsed_date);
+    // Adjust reference climatology for High Plains / Rockies terrain west of -101°W so
+    // mountain elevation does not paint a permanent false -20°F cold anomaly on the steering map.
+    let terrain_norm_shift: f64 = if lon < -101.0 {
+        ((-101.0 - lon) * 2.6).min(18.0)
+    } else {
+        0.0
+    };
     let temp_anom_f = if t2m_max.is_finite() {
-        t2m_max - norm_hi as f64
+        t2m_max - (norm_hi as f64 - terrain_norm_shift)
     } else {
         0.0
     };
@@ -1555,6 +1563,7 @@ async fn fetch_regional_synoptic_maps(
                     if let Some((z500, u, v, t850, tanom, pcp)) = extract_synoptic_cell_sample(
                         &arr[idx],
                         lat,
+                        lon,
                         *day_off,
                         &target_date,
                         &target_noon_iso,
@@ -1973,7 +1982,14 @@ async fn synthesize_long_range_ai(
             }
             let val = resp.json::<Value>().await.ok()?;
             let raw = val.get("response").and_then(|v| v.as_str())?;
-            let parsed = serde_json::from_str::<AiLongRangeJson>(raw.trim()).ok()?;
+            let mut parsed = serde_json::from_str::<AiLongRangeJson>(raw.trim()).ok()?;
+            parsed.pattern_headline = crate::services::ai_analyst::sanitize_ai_prose(&parsed.pattern_headline);
+            parsed.bullets = parsed
+                .bullets
+                .into_iter()
+                .map(|b| crate::services::ai_analyst::sanitize_ai_prose(&b))
+                .filter(|b| !b.is_empty())
+                .collect();
             if !parsed.pattern_headline.trim().is_empty() && !parsed.bullets.is_empty() {
                 Some(parsed)
             } else {
@@ -1990,10 +2006,13 @@ async fn synthesize_long_range_ai(
                     return Some((parsed, format!("{} (4060 Ti surge)", cfg.surge_model)));
                 }
             }
-            crate::services::ai_analyst::primary_ollama_semaphore(cfg)
-                .acquire()
-                .await
-                .ok()
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                crate::services::ai_analyst::primary_ollama_semaphore(cfg).acquire(),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
         }
     };
 
@@ -2607,6 +2626,10 @@ async fn query_cpc_point_verdict(
     query_cpc_point_verdict_at(client, service, layer, 34.75, -92.29, fallback_valid).await
 }
 
+static CPC_VERDICT_MEM_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, CpcVerdict)>>,
+> = std::sync::OnceLock::new();
+
 async fn query_cpc_point_verdict_at(
     client: &Client,
     service: &str,
@@ -2615,6 +2638,15 @@ async fn query_cpc_point_verdict_at(
     lon: f64,
     fallback_valid: &str,
 ) -> CpcVerdict {
+    let mem_key = format!("{}:{}:{:.1}:{:.1}", service, layer, lat, lon);
+    let cache_map = CPC_VERDICT_MEM_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache_map.lock() {
+        if let Some((ts, cached)) = guard.get(&mem_key) {
+            if ts.elapsed() < Duration::from_secs(3600) {
+                return cached.clone();
+            }
+        }
+    }
     let url = format!(
         "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/{}/MapServer/{}/query?geometry={:.4},{:.4}&geometryType=esriGeometryPoint&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=*&returnGeometry=false&f=json",
         service, layer, lon, lat
@@ -2674,19 +2706,32 @@ async fn query_cpc_point_verdict_at(
                             }
                         })
                         .unwrap_or_else(|| fallback_valid.to_string());
-                    return CpcVerdict {
+                    let verdict = CpcVerdict {
                         valid_label,
                         category,
                         probability_pct: prob,
                     };
+                    if let Ok(mut guard) = cache_map.lock() {
+                        if guard.len() > 256 {
+                            guard.clear();
+                        }
+                        guard.insert(mem_key, (std::time::Instant::now(), verdict.clone()));
+                    }
+                    return verdict;
                 }
             }
         }
     }
+    // Fall back to stale cached verdict if available; never fabricate "Equal Chances (33%)" on outage
+    if let Ok(guard) = cache_map.lock() {
+        if let Some((_, stale)) = guard.get(&mem_key) {
+            return stale.clone();
+        }
+    }
     CpcVerdict {
         valid_label: fallback_valid.to_string(),
-        category: "Equal Chances".to_string(),
-        probability_pct: 33,
+        category: "Temporarily Unavailable".to_string(),
+        probability_pct: 0,
     }
 }
 
@@ -3118,20 +3163,44 @@ pub async fn build_seasonal_outlook(
             cpc_p.category.clone()
         };
 
-        let bullets = vec![
-            format!(
-                "Temperature Signal ({}): Heeler {} projects {:+.1}°F vs. Arkansas 30-year normal ({}% warmer / {}% near / {}% cooler); Official NOAA CPC ({}) calls {} ({}%).",
-                window_label, model_name, center_stat.temp_anom_f, prob_ab_t, prob_nr_t, prob_bl_t, cpc_t.valid_label, cpc_t.category, cpc_t.probability_pct
-            ),
-            format!(
-                "Precipitation Signal: Heeler ensemble averages {:+}% vs. seasonal normal (~{:.1}\" projected in Central AR; {}% wetter / {}% drier); Official NOAA CPC ({}) calls {} ({}%).",
-                center_stat.precip_anom_pct as i32, center_stat.total_precip_in, prob_ab_p, prob_bl_p, cpc_p.valid_label, cpc_p.category, cpc_p.probability_pct
-            ),
-            format!(
-                "Global Climate Driver: {} (ONI {:+.2}°C for {}) — seasonal outlooks represent broad 30–90 day temperature and rainfall leanings, not day-by-day storms.",
-                enso.phase, enso.oni_c, enso.season_label
-            ),
-        ];
+        let fmt_cpc_label = |v: &CpcVerdict| -> String {
+            if v.category == "Equal Chances" || v.probability_pct == 0 {
+                v.category.clone()
+            } else {
+                format!("{} ({}%)", v.category, v.probability_pct)
+            }
+        };
+        let bullets = if have_center {
+            vec![
+                format!(
+                    "Temperature Signal ({}): Heeler {} projects {:+.1}°F vs. Arkansas 30-year normal ({}% warmer / {}% near / {}% cooler); Official NOAA CPC ({}) calls {}.",
+                    window_label, model_name, center_stat.temp_anom_f, prob_ab_t, prob_nr_t, prob_bl_t, cpc_t.valid_label, fmt_cpc_label(&cpc_t)
+                ),
+                format!(
+                    "Precipitation Signal: Heeler ensemble averages {:+}% vs. seasonal normal (~{:.1}\" projected in Central AR; {}% wetter / {}% drier); Official NOAA CPC ({}) calls {}.",
+                    center_stat.precip_anom_pct as i32, center_stat.total_precip_in, prob_ab_p, prob_bl_p, cpc_p.valid_label, fmt_cpc_label(&cpc_p)
+                ),
+                format!(
+                    "Global Climate Driver: {} (ONI {:+.2}°C for {}) — seasonal outlooks represent broad 30–90 day temperature and rainfall leanings, not day-by-day storms.",
+                    enso.phase, enso.oni_c, enso.season_label
+                ),
+            ]
+        } else {
+            vec![
+                format!(
+                    "Temperature Signal ({}): ECMWF climate ensemble is refreshing; Official NOAA CPC ({}) currently calls {}.",
+                    window_label, cpc_t.valid_label, fmt_cpc_label(&cpc_t)
+                ),
+                format!(
+                    "Precipitation Signal: Official NOAA CPC ({}) currently calls {} across Arkansas.",
+                    cpc_p.valid_label, fmt_cpc_label(&cpc_p)
+                ),
+                format!(
+                    "Global Climate Driver: {} (ONI {:+.2}°C for {}) — seasonal outlooks represent broad 30–90 day temperature and rainfall leanings, not day-by-day storms.",
+                    enso.phase, enso.oni_c, enso.season_label
+                ),
+            ]
+        };
 
         SeasonalHorizonOutlook {
             horizon_id: horizon_id.to_string(),

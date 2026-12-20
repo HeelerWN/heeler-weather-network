@@ -19,6 +19,7 @@ import math
 import os
 import re
 import time
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
@@ -189,19 +190,29 @@ def list_recent_scans(site: str, count: int, cache_dir: Path) -> list[dict]:
     for day_offset in (0, 1):
         d = now - timedelta(days=day_offset)
         prefix = f"{d.year}/{d.month:02d}/{d.day:02d}/{site}/"
-        url = f"{S3_BASE_URL}/?list-type=2&prefix={prefix}"
+        day_found: list[str] = []
+        token: str | None = None
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "HeelerWeatherNetwork/1.0"})
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                raw_xml = resp.read(4 * 1024 * 1024 + 1)
-                if len(raw_xml) > 4 * 1024 * 1024 or b"<!DOCTYPE" in raw_xml[:4096].upper() or b"<!ENTITY" in raw_xml[:4096].upper():
-                    continue
-                root = ET.fromstring(raw_xml)
-            found = sorted(
-                f"unidata-nexrad-level2/{el.text}"
-                for el in root.findall("s3:Contents/s3:Key", ns)
-                if el.text and not el.text.endswith("_MDM")
-            )
+            for _page in range(6):
+                url = f"{S3_BASE_URL}/?list-type=2&prefix={prefix}"
+                if token:
+                    url += f"&continuation-token={urllib.parse.quote(token, safe='')}"
+                req = urllib.request.Request(url, headers={"User-Agent": "HeelerWeatherNetwork/1.0"})
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    raw_xml = resp.read(4 * 1024 * 1024 + 1)
+                    if len(raw_xml) > 4 * 1024 * 1024 or b"<!DOCTYPE" in raw_xml[:4096].upper() or b"<!ENTITY" in raw_xml[:4096].upper():
+                        break
+                    root = ET.fromstring(raw_xml)
+                for el in root.findall("s3:Contents/s3:Key", ns):
+                    if el.text and not el.text.endswith("_MDM"):
+                        day_found.append(f"unidata-nexrad-level2/{el.text}")
+                trunc_el = root.find("s3:IsTruncated", ns)
+                next_tok_el = root.find("s3:NextContinuationToken", ns)
+                if trunc_el is not None and (trunc_el.text or "").lower() == "true" and next_tok_el is not None and next_tok_el.text:
+                    token = next_tok_el.text
+                else:
+                    break
+            found = sorted(day_found)
             collected = found + collected
             if len(collected) >= 16:
                 break
@@ -252,12 +263,26 @@ def prune_cache(vol_dir: Path, img_dir: Path, site: str) -> None:
 
     try:
         img_cutoff = now - 7200
+        tmp_cutoff = now - 600
         for p in img_dir.iterdir():
+            if p.name.startswith("."):
+                try:
+                    if p.is_file() and p.stat().st_mtime < tmp_cutoff:
+                        p.unlink(missing_ok=True)
+                except FileNotFoundError:
+                    pass
+                continue
             # Never prune 3 km REFS, GOES-19 satellite, or Phase 3 AI Nowcast overlays (they manage their own TTLs!)
-            if p.name.startswith(("refs_", "nowcast_", "goes_", ".")):
+            if p.name.startswith(("refs_", "nowcast_", "goes_")):
                 continue
             try:
                 if p.is_file() and p.stat().st_mtime < img_cutoff:
+                    p.unlink(missing_ok=True)
+            except FileNotFoundError:
+                continue
+        for p in vol_dir.glob(".*.tmp*"):
+            try:
+                if p.is_file() and p.stat().st_mtime < tmp_cutoff:
                     p.unlink(missing_ok=True)
             except FileNotFoundError:
                 continue
@@ -382,22 +407,44 @@ def render_sweep_png(
         vals = vals * np.float32(spec["scale"])
 
     if spec.get("storm_relative"):
-        finite_mask = np.isfinite(vals)
-        if finite_mask.sum() > 200:
-            az_rad_2d = np.broadcast_to(np.radians(az)[:, None], vals.shape)
-            v_f = vals[finite_mask]
-            a_f = az_rad_2d[finite_mask]
-            A = np.column_stack([np.sin(a_f), np.cos(a_f)])
-            coeffs, *_ = np.linalg.lstsq(A, v_f, rcond=None)
-            storm_vr = coeffs[0] * np.sin(az_rad_2d) + coeffs[1] * np.cos(az_rad_2d)
-            vals = vals - storm_vr
+        # Fast closed-form 2x2 normal-equations VAD fit on the 15-120 km storm annulus
+        # (avoids near-radar ground clutter & distant beam widening; capped <= 65 kt)
+        rng_annulus = (rng >= 15_000.0) & (rng <= 120_000.0)
+        annulus_mask = np.isfinite(vals) & rng_annulus[None, :]
+        if int(annulus_mask.sum()) < 200:
+            annulus_mask = np.isfinite(vals)
+        if int(annulus_mask.sum()) > 200:
+            az_rad = np.radians(az).astype(np.float64)
+            az_rad_2d = np.broadcast_to(az_rad[:, None], vals.shape)
+            v_f = vals[annulus_mask].astype(np.float64)
+            s_f = np.sin(az_rad_2d[annulus_mask])
+            c_f = np.cos(az_rad_2d[annulus_mask])
+            s11 = float(np.dot(s_f, s_f))
+            s12 = float(np.dot(s_f, c_f))
+            s22 = float(np.dot(c_f, c_f))
+            b1 = float(np.dot(s_f, v_f))
+            b2 = float(np.dot(c_f, v_f))
+            det = s11 * s22 - s12 * s12
+            if abs(det) > 1e-6:
+                u_mot = (s22 * b1 - s12 * b2) / det
+                v_mot = (-s12 * b1 + s11 * b2) / det
+                spd = math.hypot(u_mot, v_mot)
+                if spd > 65.0:
+                    scale_c = 65.0 / spd
+                    u_mot *= scale_c
+                    v_mot *= scale_c
+                storm_vr = (u_mot * np.sin(az_rad) + v_mot * np.cos(az_rad)).astype(np.float32)[:, None]
+                vals = vals - storm_vr
 
     if spec["min_visible"] is not None:
         vals = np.where(vals < np.float32(spec["min_visible"]), np.nan, vals)
 
-    max_range_m = min(float(rng[-1]), 250_000.0)
+    elev_rad = math.radians(max(0.0, float(tilt_info.get("angle_deg", 0.5))))
+    cos_elev = max(math.cos(elev_rad), 0.5)
+    max_range_m = min(float(rng[-1]) * cos_elev, 250_000.0)
     cos_lat = math.cos(math.radians(rlat))
-    deg_lat = max_range_m / 111_320.0
+    # WGS84 meridian meters/degree at ~35°N Arkansas = 110,941 m (vs 111,320 m equatorial)
+    deg_lat = max_range_m / 110_941.0
     deg_lon = max_range_m / (111_320.0 * cos_lat)
 
     south = rlat - deg_lat
@@ -411,11 +458,12 @@ def render_sweep_png(
     lats_grid = np.degrees(2.0 * np.arctan(np.exp(ys / np.float32(6378137.0))) - np.float32(math.pi / 2.0))[:, None]
     lons_grid = np.linspace(west, east, img_size, dtype=np.float32)[None, :]
 
-    # Per-row exact cos(lat) eliminates ~4% E-W distortion at distant 200-250 km counties
+    # Per-row exact cos(lat) + WGS84 meridian scale eliminates E-W & N-S distortion at distant counties
     cos_lat_grid = np.cos(np.radians(lats_grid)).astype(np.float32)
     dx = (lons_grid - np.float32(rlon)) * (np.float32(111_320.0) * cos_lat_grid)
-    dy = (lats_grid - np.float32(rlat)) * np.float32(111_320.0)
-    pixel_rng = np.hypot(dx, dy)
+    dy = (lats_grid - np.float32(rlat)) * np.float32(110_941.0)
+    pixel_rng_ground = np.hypot(dx, dy)
+    pixel_rng = pixel_rng_ground / np.float32(cos_elev)
     pixel_az = (np.degrees(np.arctan2(dx, dy)) + np.float32(360.0)) % np.float32(360.0)
 
     # True nearest-azimuth lookup with circular 360°/0° wraparound (zero half-radial shift or north seam)
@@ -437,8 +485,10 @@ def render_sweep_png(
 
     r0 = float(rng[0])
     dr = float(rng[1] - rng[0]) if len(rng) > 1 else 250.0
+    if not math.isfinite(dr) or dr <= 0.0:
+        dr = 250.0
     gate_idx = np.rint((pixel_rng - np.float32(r0)) / np.float32(dr)).astype(np.int32)
-    in_bounds = (pixel_rng <= np.float32(max_range_m)) & (gate_idx >= 0) & (gate_idx < len(rng))
+    in_bounds = (pixel_rng_ground <= np.float32(max_range_m)) & (gate_idx >= 0) & (gate_idx < len(rng))
     gate_idx_safe = np.clip(gate_idx, 0, len(rng) - 1)
 
     grid_vals = np.where(in_bounds, vals_sorted[ray_idx, gate_idx_safe], np.nan)
@@ -531,7 +581,16 @@ def main():
     from PIL import Image
 
     vol_path, scan_time = fetch_volume_for_key(site, scan_key, cache_dir)
-    radar = pyart.io.read_nexrad_archive(str(vol_path), include_fields=[spec["field"]])
+    try:
+        radar = pyart.io.read_nexrad_archive(str(vol_path), include_fields=[spec["field"]])
+    except Exception:
+        # Cached volume may have been truncated/corrupted — delete once and re-download cleanly
+        try:
+            vol_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        vol_path, scan_time = fetch_volume_for_key(site, scan_key, cache_dir)
+        radar = pyart.io.read_nexrad_archive(str(vol_path), include_fields=[spec["field"]])
     tilts = discover_tilts_for_field(np, radar, spec["field"])
     if not tilts:
         raise RuntimeError(f"Product {product} not available in {site} scan {scan_time}")

@@ -68,6 +68,12 @@ export function DroughtPage({ data, loading, error, onRetry, dark, viewMode, dom
           detail="Fetching official U.S. Drought Monitor (D0–D4) GIS polygons across Arkansas and the 50-mile border domain..."
         />
       ) : data ? (
+          <>
+          {(!data.geojson?.features || data.geojson.features.length === 0) && (
+            <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 dark:bg-emerald-950/30 px-4 py-3 text-xs sm:text-sm text-emerald-900 dark:text-emerald-200 font-medium">
+              No active drought or abnormally dry (D0–D4) areas are currently mapped across Arkansas and the 50-mile border domain.
+            </div>
+          )}
           <ArkansasBaseMap
             title="Current U.S. Drought Monitor Conditions (AR + 50-Mile Buffer)"
             subtitle="Hover over any shaded drought zone for official USDM classification"
@@ -122,6 +128,7 @@ export function DroughtPage({ data, loading, error, onRetry, dark, viewMode, dom
               </div>
             }
           />
+          </>
       ) : (
         <div className="rounded-2xl border border-amber-500/30 bg-white dark:bg-slate-900/80 p-6 flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1">
@@ -130,7 +137,7 @@ export function DroughtPage({ data, loading, error, onRetry, dark, viewMode, dom
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400">
               {error
-                ? 'The home AI workstation may be reconnecting. Please retry in a moment.'
+                ? 'Unable to reach the U.S. Drought Monitor feed right now. Please retry in a moment.'
                 : 'No U.S. Drought Monitor data returned yet.'}
             </p>
           </div>

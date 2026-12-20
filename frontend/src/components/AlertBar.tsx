@@ -71,7 +71,7 @@ function alertVisualTier(a: AlertItem): { bar: string; badge: string; label: str
     return {
       bar: 'bg-orange-950 border-orange-400 text-orange-50 shadow-md',
       badge: 'bg-orange-500 text-slate-950',
-      label: 'PDS WATCH',
+      label: a.category === 'warning' ? 'PDS WARNING' : 'PDS WATCH',
       urgent: true,
     };
   }
@@ -118,6 +118,17 @@ export function AlertBar({ alerts, locationLabel, countyLabel }: Props) {
             <span className="font-semibold text-sm truncate">
               {top.event} — {scopeLabel}
             </span>
+            {top.expires && !Number.isNaN(Date.parse(top.expires)) && (
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-white/15 text-white/95 shrink-0">
+                Until{' '}
+                {new Date(top.expires).toLocaleTimeString('en-US', {
+                  timeZone: 'America/Chicago',
+                  hour: 'numeric',
+                  minute: '2-digit',
+                  timeZoneName: 'short',
+                })}
+              </span>
+            )}
             {top.tornado_detection && (
               <span
                 className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
