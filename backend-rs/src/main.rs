@@ -898,7 +898,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 // Pre-warm native 3 km NOAA REFS (14-member storm-scale ensemble) before Precip/Severe so visitors get instant cached hits
                 let _ = services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir).await;
                 for sev_day in [1u8, 2u8, 3u8] {
-                    let sev_key = format!("severe:v2:day{}:false:{}", sev_day, dp);
+                    let sev_key = format!("severe:v3:day{}:false:{}", sev_day, dp);
                     if !(tick_count == 0 && state.cache.get_fresh::<Value>(&sev_key).is_some()) {
                         if let Ok(s) = build_severe_response(&state, sev_day, false).await {
                             state.cache.set(&sev_key, &s, 10900);
@@ -2489,8 +2489,8 @@ async fn severe_handler(
     let allow_simulate_down = !is_proxied_request(&headers) && q.simulate_ai_down;
     let day = q.day.unwrap_or(1).clamp(1, 3);
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
-    let cache_key = format!("severe:v2:day{}:{}:{}", day, allow_simulate_down, dp);
-    let prefix = format!("severe:v2:day{}:{}:", day, allow_simulate_down);
+    let cache_key = format!("severe:v3:day{}:{}:{}", day, allow_simulate_down, dp);
+    let prefix = format!("severe:v3:day{}:{}:", day, allow_simulate_down);
     if let Some(mut cached) = state.cache.get_fresh::<SevereMapResponse>(&cache_key) {
         if day == 1 {
             // Keep active SPC Mesoscale Discussions fresh (10-min TTL) without re-running Ollama
@@ -4086,6 +4086,18 @@ async fn build_severe_response(
         .map(|f| format!(" {}", f))
         .unwrap_or_default();
 
+    let now_u = chrono::Utc::now();
+    let ct_off = services::solar::us_central_offset_hours_utc(now_u);
+    let mut base_day_ct = (now_u + chrono::Duration::hours(ct_off as i64)).date_naive();
+    if chrono::Timelike::hour(&now_u) < 10 {
+        base_day_ct -= chrono::Duration::days(1);
+    }
+    let target_date = extract_spc_valid_date_iso(&spc.cat)
+        .or_else(|| extract_spc_valid_date_iso(&spc.wind))
+        .and_then(|s| chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok())
+        .unwrap_or_else(|| base_day_ct + chrono::Duration::days((day as i64) - 1));
+    let target_day_label = target_date.format("%A, %b %-d").to_string();
+
     let facts = if day == 1 {
         let raob_note = klzk_raob
             .as_ref()
@@ -4101,18 +4113,18 @@ async fn build_severe_response(
             nowcast_note.push_str(&format!(" Live GOES-19 satellite & GLM lightning: {}", g_note));
         }
         format!(
-            "SPC Day 1 Arkansas + 50mi peak Heeler severe probabilities: Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph. Active SPC Mesoscale Discussions: {}.{}{}{}",
-            max_t, max_w, max_h, max_cape, max_gust, mesoscale_discussions.len(), raob_note, refs_severe_note, nowcast_note
+            "Day 1 ({}) Severe Outlook across Arkansas: Independent Heeler peak probabilities Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph. Active SPC Mesoscale Discussions: {}.{}{}{}",
+            target_day_label, max_t, max_w, max_h, max_cape, max_gust, mesoscale_discussions.len(), raob_note, refs_severe_note, nowcast_note
         )
     } else if day == 3 {
         format!(
-            "Day 3 Severe Outlook across Arkansas: Independent Heeler 3-Center Ensemble peak severe probability {}% (peak CAPE {} J/kg, peak gusts {} mph), compared alongside Official NOAA SPC Day 3 outlook.",
-            max_w, max_cape, max_gust
+            "Day 3 ({}) Severe Outlook across Arkansas (valid {}, NOT today): Independent Heeler 3-Center Ensemble peak combined severe probability {}% (peak CAPE {} J/kg, peak gusts {} mph), compared alongside Official NOAA SPC Day 3 outlook.",
+            target_day_label, target_day_label, max_w, max_cape, max_gust
         )
     } else {
         format!(
-            "Day 2 Severe Outlook across Arkansas: Independent Heeler 3-Center Ensemble peak Tornado {}%, Wind {}%, Hail {}% (peak CAPE {} J/kg, peak gusts {} mph), compared alongside Official NOAA SPC Day 2 outlook.{}",
-            max_t, max_w, max_h, max_cape, max_gust, refs_severe_note
+            "Day 2 ({}) Severe Outlook across Arkansas (valid {}, NOT today): Independent Heeler 3-Center Ensemble peak Tornado {}%, Wind {}%, Hail {}% (peak CAPE {} J/kg, peak gusts {} mph), compared alongside Official NOAA SPC Day 2 outlook.{}",
+            target_day_label, target_day_label, max_t, max_w, max_h, max_cape, max_gust, refs_severe_note
         )
     };
 
@@ -4120,7 +4132,7 @@ async fn build_severe_response(
         match services::ai_analyst::synthesize_short_discussion(
             &state.http,
             &effective_cfg,
-            &format!("Day {} severe thunderstorm (tornado, damaging wind, hail)", day),
+            &format!("Day {} ({}) severe thunderstorm outlook", day, target_day_label),
             &facts,
         )
         .await

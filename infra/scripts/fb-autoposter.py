@@ -620,11 +620,14 @@ def draw_ensemble_idw_layer(
 
     dx = gx[:, :, None] - px_pts[None, None, :, 0]
     dy = gy[:, :, None] - px_pts[None, None, :, 1]
-    dist2 = dx * dx + dy * dy + 220.0
-    w = 1.0 / (dist2 ** 1.35)
+    dist2 = dx * dx + dy * dy + 160.0
+    w = 1.0 / (dist2 ** 1.45)
     grid_lo = (np.sum(w * vals[None, None, :], axis=2) / np.sum(w, axis=2)).astype(np.float32)
 
-    if float(np.max(grid_lo)) < min_threshold:
+    # Convex IDW of quantized 5% points beside 0% border points always peaks slightly below 5.0 (e.g. 4.85),
+    # so use the exact midpoint cutoff (2.6% for 5% steps, matching SeverePage.tsx) for rendering.
+    render_threshold = (min_threshold - 2.4) if min_threshold <= 5.0 else (min_threshold * 0.85)
+    if float(np.max(grid_lo)) < render_threshold:
         return False
 
     # Bicubic upsample scalar field to exact pixel resolution for sub-pixel anti-aliased edges
@@ -637,17 +640,17 @@ def draw_ensemble_idw_layer(
     # Guard against flat plateaus (clamp minimum gradient so borders never bloat)
     safe_grad = np.maximum(grad_mag, 0.025)
 
-    # 1. Anti-aliased translucent polygon fill (sub-pixel smooth edge at min_threshold)
-    sdf_min = (grid - min_threshold) / safe_grad
+    # 1. Anti-aliased translucent polygon fill (sub-pixel smooth edge at render_threshold)
+    sdf_min = (grid - render_threshold) / safe_grad
     fill_cov = np.clip(0.5 + sdf_min, 0.0, 1.0)
     if float(np.max(fill_cov)) <= 0.01:
         return False
 
-    t = np.clip((grid - min_threshold) / max(15.0, 35.0 - min_threshold), 0.0, 1.0)
+    t = np.clip((grid - render_threshold) / max(15.0, 35.0 - render_threshold), 0.0, 1.0)
     out_r = color_low[0] * (1.0 - t) + color_high[0] * t
     out_g = color_low[1] * (1.0 - t) + color_high[1] * t
     out_b = color_low[2] * (1.0 - t) + color_high[2] * t
-    out_a = (66.0 + 78.0 * t) * fill_cov
+    out_a = (74.0 + 78.0 * t) * fill_cov
 
     # 2. Translucent polygon fill (bicubic smooth + sub-pixel anti-aliased boundary)
     rgba = np.stack(
@@ -674,8 +677,8 @@ def draw_ensemble_idw_layer(
     scale_y = (H * ss) / max(1, ch - 1)
 
     for lvl, edge_col, width_px in (
-        (min_threshold, (103, 232, 249, 245), 2.2),
-        (15.0, (232, 121, 249, 250), 2.5),
+        (render_threshold, (103, 232, 249, 245), 2.4),
+        (12.5, (232, 121, 249, 250), 2.5),
     ):
         if float(np.max(cg)) < lvl:
             continue
@@ -946,9 +949,14 @@ def render_severe_graphic(
         top_cat = max(pts_list, key=lambda p: SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0), default={}).get("spc_category", "NONE")
         d.rounded_rectangle((788, 176, 1140, 212), radius=8, fill=(66, 48, 18), outline=(244, 208, 63), width=1)
         d.text((800, 185), f"Official NWS SPC: {SPC_LABELS.get(str(top_cat).upper(), str(top_cat))}", fill=(254, 240, 138), font=load_font(14, bold=True))
+        is_day3 = int(severe_payload.get("outlook_day") or 0) == 3 or "day 3" in mode_label.lower()
         d.rounded_rectangle((788, 222, 1140, 294), radius=8, fill=(18, 38, 56), outline=(56, 189, 248), width=1)
-        d.text((800, 230), "Heeler Multi-Model Ensemble Peaks:", fill=(125, 211, 252), font=load_font(14, bold=True))
-        d.text((800, 252), f"Tornado {max_tor}% · Wind {max_wnd}% · Hail {max_hil}%", fill=(248, 250, 252), font=load_font(16, bold=True))
+        if is_day3:
+            d.text((800, 230), "Heeler 3-Center Ensemble (ECMWF · GFS · GEM):", fill=(125, 211, 252), font=load_font(13, bold=True))
+            d.text((800, 254), f"Combined Severe Peak: {max_wnd}%", fill=(248, 250, 252), font=load_font(17, bold=True))
+        else:
+            d.text((800, 230), "Heeler Multi-Model Ensemble Peaks:", fill=(125, 211, 252), font=load_font(14, bold=True))
+            d.text((800, 252), f"Tornado {max_tor}% · Wind {max_wnd}% · Hail {max_hil}%", fill=(248, 250, 252), font=load_font(16, bold=True))
         disc = str(severe_payload.get("ai_discussion") or "Review live radar, county alerts, and timing breakdown at heelerwn.com/severe.")
 
     d.line((788, 316, 1140, 316), fill=(72, 42, 56), width=1)
