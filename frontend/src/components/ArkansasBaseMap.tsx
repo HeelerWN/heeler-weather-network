@@ -103,8 +103,8 @@ const AR_REFERENCE_TOWNS: { name: string; lat: number; lon: number; major?: bool
   { name: 'Searcy', lat: 35.2506, lon: -91.7363 },
   { name: 'Hot Springs', lat: 34.5037, lon: -93.0552, major: true },
   { name: 'Pine Bluff', lat: 34.2284, lon: -92.0032, major: true },
-  { name: 'Russellville', lat: 35.2784, lon: -93.1338 },
-  { name: 'Harrison', lat: 36.2298, lon: -93.1077 },
+  { name: 'Russellville', lat: 35.2784, lon: -93.1338, major: true },
+  { name: 'Harrison', lat: 36.2298, lon: -93.1077, major: true },
   { name: 'Mountain Home', lat: 36.3353, lon: -92.3852 },
   { name: 'Batesville', lat: 35.7698, lon: -91.6410 },
   { name: 'Paragould', lat: 36.0584, lon: -90.4973 },
@@ -113,7 +113,7 @@ const AR_REFERENCE_TOWNS: { name: string; lat: number; lon: number; major?: bool
   { name: 'Forrest City', lat: 35.0081, lon: -90.7898 },
   { name: 'Stuttgart', lat: 34.5004, lon: -91.5526 },
   { name: 'Helena', lat: 34.5295, lon: -90.5918 },
-  { name: 'Monticello', lat: 33.6290, lon: -91.7910 },
+  { name: 'Monticello', lat: 33.6290, lon: -91.7910, major: true },
   { name: 'Crossett', lat: 33.1287, lon: -91.9646 },
   { name: 'El Dorado', lat: 33.2076, lon: -92.6663, major: true },
   { name: 'Camden', lat: 33.5846, lon: -92.8343 },
@@ -159,6 +159,7 @@ export function ArkansasBaseMap({
   const showCursorRangeRef = useRef(showCursorRange);
   const radarBeamRef = useRef(radarBeamContext);
   const applyingSyncRef = useRef(false);
+  const [showMinorTowns, setShowMinorTowns] = useState<boolean>(() => initialZoom >= 6.6);
   const [cursorReadout, setCursorReadout] = useState<{
     text: string;
     beamFt: number | null;
@@ -214,6 +215,10 @@ export function ArkansasBaseMap({
       ) {
         onSelectRef.current(lat, lng);
       }
+    });
+
+    map.on('zoomend', () => {
+      setShowMinorTowns(map.getZoom() >= 6.6);
     });
 
     map.on('moveend', () => {
@@ -386,7 +391,10 @@ export function ArkansasBaseMap({
     }
 
     const labelCls = dark ? 'heeler-city-label-dark' : 'heeler-city-label-light';
-    for (const town of AR_REFERENCE_TOWNS) {
+    const visibleTowns = showMinorTowns
+      ? AR_REFERENCE_TOWNS
+      : AR_REFERENCE_TOWNS.filter((t) => t.major);
+    for (const town of visibleTowns) {
       L.circleMarker([town.lat, town.lon], {
         radius: town.major ? 2.6 : 1.8,
         color: dark ? '#e2e8f0' : '#0f172a',
@@ -406,7 +414,7 @@ export function ArkansasBaseMap({
         }),
       }).addTo(grp);
     }
-  }, [domainGeo, dark, showBufferBorder]);
+  }, [domainGeo, dark, showBufferBorder, showMinorTowns]);
 
   // Draw data overlays whenever data or theme updates
   useEffect(() => {
