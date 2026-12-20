@@ -184,8 +184,11 @@ export function SpaceWeatherPage({ data, loading, viewMode, homeData }: Props) {
             </div>
 
             <h1 className="font-editorial text-xl sm:text-2xl font-bold text-white">
-              Space Weather &amp; Arkansas Aurora Outlook
+              Space Weather, Arkansas Aurora &amp; Night Sky Guide
             </h1>
+            <p className="text-[11.5px] text-indigo-200/90">
+              Live NOAA SWPC Solar &amp; Aurora Outlook · Interactive Star Dome · 7-Day Moon Phases · Arkansas Meteor Shower Forecast
+            </p>
             <p className="text-sm font-semibold text-amber-200">
               {data.arkansas_aurora_verdict}
             </p>

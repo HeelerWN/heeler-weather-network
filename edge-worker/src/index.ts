@@ -235,10 +235,10 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
     "/severe": {
       title: "Arkansas Severe Weather Outlook (Days 1–8) — Heeler Weather Network",
       description:
-        "Live Arkansas severe weather probabilities for Days 1–3 and extended Days 4–8: NOAA SPC outlooks, tornado, hail & wind probabilities, mesoscale discussions, and multi-center convective consensus.",
+        "Live Arkansas severe weather probabilities for Days 1–3 and extended Days 4–8: independent Heeler 3-center ensemble compared side-by-side with official NOAA SPC outlooks, tornado, hail & wind probabilities, and live Mesoscale Discussions.",
       h1: "Arkansas Severe Weather Probabilistic Outlook — Days 1–8",
       intro:
-        "Independent 0%–90% Arkansas severe thunderstorm, tornado, hail, and damaging wind probabilities blended with official NOAA SPC Day 1–3 & Day 4–8 outlooks, live Mesoscale Discussions, and 3-center global severe consensus.",
+        "Independent 0%–90% Arkansas severe thunderstorm, tornado, hail, and damaging wind probabilities from our 3-center ensemble compared directly alongside official NOAA SPC Day 1–3 & Day 4–8 outlooks, 3 km REFS supercell rotation swaths, and live Mesoscale Discussions.",
     },
     "/long-range": {
       title: "Arkansas Long-Range Forecast & Days 8–14 Snow Outlook — Heeler Weather Network",
@@ -265,12 +265,12 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
         "Real-time Arkansas wildfire danger tracking combining NOAA SPC Fire Weather outlooks, surface wind and humidity forecasts, live Air Quality Index (AQI) smoke monitors, and active Red Flag Warnings.",
     },
     "/space-weather": {
-      title: "Arkansas Space Weather, Aurora & Night Sky Star Guide — Heeler Weather Network",
+      title: "Arkansas Space Weather, Aurora, Meteor Showers & Moon Phases — Heeler Weather Network",
       description:
-        "Plain-English Arkansas space weather briefing (live NOAA SWPC Kp, G/R/S scales, GOES-19 SUVI sun photos, OVATION aurora map) plus an interactive Arkansas night-sky star dome & constellation finder.",
-      h1: "Arkansas Space Weather, Aurora & Night Sky Guide",
+        "Plain-English Arkansas space weather & aurora outlook (live NOAA SWPC Kp, G/R/S scales, GOES-19 SUVI sun photos), interactive Arkansas star dome, 7-day Moon phase & moonrise/moonset calendar, and 13-shower meteor forecast with best Central Time viewing windows.",
+      h1: "Arkansas Space Weather, Aurora, Meteor Showers & Night Sky Guide",
       intro:
-        "Live NOAA Space Weather Prediction Center geomagnetic storm (G), radio blackout (R), and radiation storm (S) scales translated into plain-English Arkansas impacts — plus tonight's interactive Arkansas star dome, visible constellations, brightest guide stars, and Moon phase.",
+        "Live NOAA Space Weather Prediction Center geomagnetic storm (G), radio blackout (R), and radiation storm (S) scales translated into plain-English Arkansas impacts — plus tonight's interactive Arkansas star dome, visible constellations, 7-day Moon phase calendar, and Arkansas meteor shower forecast with optimal Central Time viewing windows.",
     },
     "/about": {
       title: "About Heeler Weather Network — Open-Data Arkansas AI Weather",
