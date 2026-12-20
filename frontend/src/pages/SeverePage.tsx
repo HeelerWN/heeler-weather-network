@@ -76,11 +76,11 @@ interface NormalizedSpcFeature {
 }
 
 function spcTierStyle(dn: number): { hex: string; rgb: [number, number, number] } {
+  if (dn >= 60) return { hex: '#d946ef', rgb: [217, 70, 239] };
   if (dn >= 45) return { hex: '#ef4444', rgb: [239, 68, 68] };
   if (dn >= 30) return { hex: '#f97316', rgb: [249, 115, 22] };
   if (dn >= 15) return { hex: '#facc15', rgb: [250, 204, 21] };
-  if (dn >= 5) return { hex: '#38bdf8', rgb: [56, 189, 248] };
-  return { hex: '#4ade80', rgb: [74, 222, 128] };
+  return { hex: '#22c55e', rgb: [34, 197, 94] };
 }
 
 function extractPolygonsFromGeometry(geom: any): GeoPolygonCoords[] {
@@ -206,80 +206,9 @@ function findSpcArkansasBadgeAnchor(
   return best;
 }
 
-// Renders crisp 45° diagonal white hatch stripes clipped strictly inside Official NWS SPC polygons.
-// When comparing against Heeler solid fills, stripes make overlap 100% unmistakable at a glance.
-function buildSpcHatchOverlayUrl(
-  features: NormalizedSpcFeature[],
-  soloMode: boolean
-): string | null {
-  if (typeof document === 'undefined' || features.length === 0) return null;
-
-  const { minLat, maxLat, minLon, maxLon } = SEVERE_DOMAIN_BOUNDS;
-  const latToMercY = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
-  const mercNorth = latToMercY(maxLat);
-  const mercSouth = latToMercY(minLat);
-  const mercSpan = mercNorth - mercSouth || 1e-6;
-
-  const W = 640;
-  const H = 504;
-  const canvas = document.createElement('canvas');
-  canvas.width = W;
-  canvas.height = H;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-
-  const projectX = (lon: number) => ((lon - minLon) / (maxLon - minLon)) * W;
-  const projectY = (lat: number) => ((mercNorth - latToMercY(lat)) / mercSpan) * H;
-
-  for (const feat of features) {
-    ctx.save();
-    ctx.beginPath();
-    for (const poly of feat.polygons) {
-      for (const ring of poly) {
-        if (ring.length < 3) continue;
-        ctx.moveTo(projectX(ring[0][0]), projectY(ring[0][1]));
-        for (let i = 1; i < ring.length; i++) {
-          ctx.lineTo(projectX(ring[i][0]), projectY(ring[i][1]));
-        }
-        ctx.closePath();
-      }
-    }
-    ctx.clip('evenodd');
-
-    // NEVER use Heeler's blue/yellow solid color fills for Official NWS SPC — keep NWS SPC
-    // 100% visually distinct (crisp white diagonal hatch + white dashed border) in BOTH
-    // Compare mode and NWS SPC Only mode so the two sources can never look alike!
-    if (soloMode) {
-      // Subtle neutral charcoal tint inside SPC polygon so white stripes pop crisply over OSM tiles
-      ctx.fillStyle = `rgba(15, 23, 42, ${feat.dn >= 30 ? 0.30 : feat.dn >= 15 ? 0.22 : 0.14})`;
-      ctx.fillRect(0, 0, W, H);
-    }
-
-    // Distinct stripe density by SPC probability tier (5% wider, 15% medium, 30%+ tight)
-    const step = feat.dn >= 30 ? 8 : feat.dn >= 15 ? 11 : 17;
-    const strokeHatch = (strokeStyle: string, lineWidth: number, offset: number) => {
-      ctx.beginPath();
-      for (let d = -H; d < W + H; d += step) {
-        ctx.moveTo(d + offset, 0);
-        ctx.lineTo(d - H + offset, H);
-      }
-      ctx.strokeStyle = strokeStyle;
-      ctx.lineWidth = lineWidth;
-      ctx.stroke();
-    };
-    strokeHatch('rgba(9, 13, 22, 0.52)', feat.dn >= 15 ? 3.2 : 2.5, 0.8);
-    strokeHatch(
-      feat.dn >= 15 ? 'rgba(255, 255, 255, 0.82)' : 'rgba(255, 255, 255, 0.58)',
-      feat.dn >= 15 ? 1.6 : 1.2,
-      0
-    );
-
-    ctx.restore();
-  }
-
-  return canvas.toDataURL('image/png');
-}
-
+// Clean, zero-stripe Official NWS SPC polygon renderer:
+// - Compare mode (over Heeler shaded fills): crisp dark-haloed white dashed OUTLINE ONLY (no stripes, no competing fill!)
+// - NWS SPC Only mode: classic familiar NOAA SPC translucent solid fill (green 5%, gold 15%, orange 30%, red 45%) + clean border
 function renderOfficialSpcPolygons(
   spcLayer: any,
   soloMode: boolean,
@@ -288,27 +217,30 @@ function renderOfficialSpcPolygons(
   const features = normalizeSpcFeatures(spcLayer);
   if (features.length === 0) return;
 
-  const overlayBounds: L.LatLngBoundsExpression = [
-    [SEVERE_DOMAIN_BOUNDS.minLat, SEVERE_DOMAIN_BOUNDS.minLon],
-    [SEVERE_DOMAIN_BOUNDS.maxLat, SEVERE_DOMAIN_BOUNDS.maxLon],
-  ];
-
-  // 1. Diagonal white hatch fill clipped strictly inside official SPC polygons
-  const hatchUrl = buildSpcHatchOverlayUrl(features, soloMode);
-  if (hatchUrl) {
-    L.imageOverlay(hatchUrl, overlayBounds, {
-      pane: 'surfacePane',
-      opacity: 0.96,
-      interactive: false,
-    }).addTo(grp);
-  }
-
-  // 2. Vector-sharp double-stroke high-contrast border (dark casing + bright white dashed outline)
   const validGeoJson = {
     type: 'FeatureCollection',
     features: features.map((f) => f.rawFeature),
   } as any;
 
+  // 1. In NWS SPC Only mode, render clean classic NOAA SPC shaded polygons (zero stripes)
+  if (soloMode) {
+    L.geoJSON(validGeoJson, {
+      pane: 'surfacePane',
+      interactive: false,
+      style: (feat: any) => {
+        const dn = Number(feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
+        const tier = spcTierStyle(dn);
+        return {
+          color: tier.hex,
+          weight: 0,
+          fillColor: tier.hex,
+          fillOpacity: dn >= 30 ? 0.34 : dn >= 15 ? 0.28 : 0.22,
+        };
+      },
+    }).addTo(grp);
+  }
+
+  // 2. Vector-sharp double-stroke outline: thick dark casing + crisp bright dashed line
   L.geoJSON(validGeoJson, {
     pane: 'alertPane',
     interactive: false,
@@ -316,7 +248,7 @@ function renderOfficialSpcPolygons(
       const dn = Number(feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
       return {
         color: '#090d16',
-        weight: dn >= 15 ? 5.6 : 4.6,
+        weight: dn >= 15 ? 6.0 : 4.8,
         opacity: 0.90,
         fillOpacity: 0,
       };
@@ -328,10 +260,11 @@ function renderOfficialSpcPolygons(
     interactive: false,
     style: (feat: any) => {
       const dn = Number(feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
+      const tier = spcTierStyle(dn);
       return {
-        color: '#ffffff',
-        weight: dn >= 15 ? 2.8 : 2.1,
-        dashArray: dn >= 15 ? '9 6' : '6 6',
+        color: soloMode ? tier.hex : '#ffffff',
+        weight: dn >= 15 ? 3.0 : 2.2,
+        dashArray: soloMode ? undefined : dn >= 15 ? '11 7' : '7 7',
         opacity: 0.98,
         fillOpacity: 0,
       };
@@ -343,12 +276,13 @@ function renderOfficialSpcPolygons(
     const higher = features.slice(idx + 1);
     const anchor = findSpcArkansasBadgeAnchor(feat, higher);
     if (!anchor) return;
+    const pillBorder = soloMode ? `1.5px solid ${feat.tierHex}` : '1.5px dashed #ffffff';
     L.marker(anchor, {
       pane: 'alertPane',
       interactive: false,
       icon: L.divIcon({
         className: 'heeler-spc-pill',
-        html: `<div style="display:inline-flex;align-items:center;gap:5px;white-space:nowrap;padding:2px 7px;border-radius:6px;background:rgba(9,13,22,0.94);border:1.5px dashed #ffffff;box-shadow:0 2px 6px rgba(0,0,0,0.55);color:#ffffff;font:800 10.5px/1.2 system-ui,sans-serif;letter-spacing:0.01em;transform:translate(-50%,-50%);"><span style="width:7px;height:7px;border-radius:9999px;background:${feat.tierHex};display:inline-block;flex-shrink:0;"></span><span>${escapeHtml(feat.label)}</span></div>`,
+        html: `<div style="display:inline-flex;align-items:center;gap:5px;white-space:nowrap;padding:2px 7px;border-radius:6px;background:rgba(9,13,22,0.94);border:${pillBorder};box-shadow:0 2px 6px rgba(0,0,0,0.55);color:#ffffff;font:800 10.5px/1.2 system-ui,sans-serif;letter-spacing:0.01em;transform:translate(-50%,-50%);"><span style="width:7px;height:7px;border-radius:9999px;background:${feat.tierHex};display:inline-block;flex-shrink:0;"></span><span>${escapeHtml(feat.label)}</span></div>`,
         iconSize: [0, 0],
         iconAnchor: [0, 0],
       }),
@@ -570,6 +504,7 @@ function renderSevereHazard(
   mds: MesoscaleDiscussion[],
   refs: RefsSevereSummary | null | undefined,
   showRefs: boolean,
+  isCompact: boolean,
   grp: L.LayerGroup
 ) {
   const overlayBounds: L.LatLngBoundsExpression = [
@@ -629,8 +564,11 @@ function renderSevereHazard(
   }
 
   // 5. Subtle uniform town reference pins strictly inside Arkansas for hover/tap inspection
-  //    (area coverage is shown by the continuous polygons above — never isolated town circles)
-  for (const p of points.filter((pt) => pt.in_arkansas)) {
+  //    (on phone/tablet, show the 14 well-spaced statewide hubs to keep the map uncluttered)
+  const arPins = points.filter(
+    (pt) => pt.in_arkansas && (!isCompact || EXTENDED_CITY_SAMPLE_IDS.has(pt.id))
+  );
+  for (const p of arPins) {
     const prob =
       hazard === 'tornado'
         ? p.tornado_prob_pct
@@ -648,7 +586,7 @@ function renderSevereHazard(
     const pinFill =
       compareMode === 'spc'
         ? inSpcRisk
-          ? '#ffffff'
+          ? spcMeta.color
           : '#64748b'
         : prob > 0
         ? severeProbColor(prob)
@@ -1117,7 +1055,7 @@ export function SeverePage({
     <div className="space-y-1.5 text-[11px]">
       {compareMode !== 'spc' && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <span className="font-semibold text-slate-700 dark:text-slate-200">Heeler Model (Solid Fill):</span>
+          <span className="font-semibold text-slate-700 dark:text-slate-200">Heeler Model (Shaded Area):</span>
           {[
             { l: '5%', c: '#06b6d4' },
             { l: '10–15%', c: '#eab308' },
@@ -1133,28 +1071,32 @@ export function SeverePage({
           ))}
         </div>
       )}
-      {compareMode !== 'heeler' && (
+      {compareMode === 'both' && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600 dark:text-slate-300">
           <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-white">
-            <span
-              className="w-5 h-3 rounded-sm border border-dashed border-white shadow-sm inline-block shrink-0"
-              style={{
-                backgroundColor: '#0f172a',
-                backgroundImage:
-                  'repeating-linear-gradient(-45deg, rgba(255,255,255,0.85) 0 1.5px, transparent 1.5px 5px)',
-              }}
-            />
-            <span>Official NWS SPC (White Dashed Border + Diagonal Stripes)</span>
+            <span className="w-5 h-0 border-t-2 border-dashed border-slate-900 dark:border-white inline-block shrink-0" />
+            <span>Official NWS SPC (White Dashed Outline Only)</span>
           </span>
           <span className="text-slate-500 dark:text-slate-400">
-            {compareMode === 'both' ? (
-              <>
-                · Stripes over color = <strong>Both agree</strong> · Tighter stripes = higher SPC %
-              </>
-            ) : (
-              <>· Wider stripes = 5% · Medium stripes = 15% · Tight stripes = 30%+</>
-            )}
+            · Shaded area = Heeler · Dashed white line = NWS SPC
           </span>
+        </div>
+      )}
+      {compareMode === 'spc' && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span className="font-semibold text-slate-700 dark:text-slate-200">Official NWS SPC Risk:</span>
+          {[
+            { l: '5% Marginal', c: '#22c55e' },
+            { l: '15% Slight', c: '#facc15' },
+            { l: '30% Enhanced', c: '#f97316' },
+            { l: '45% Moderate', c: '#ef4444' },
+            { l: '60%+ High', c: '#d946ef' },
+          ].map((x) => (
+            <span key={x.l} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
+              <span className="w-3 h-2.5 rounded-sm border border-white/40" style={{ background: x.c }} />
+              <span className="font-mono">{x.l}</span>
+            </span>
+          ))}
         </div>
       )}
     </div>
@@ -1638,14 +1580,7 @@ export function SeverePage({
                             : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-500 dark:text-slate-400 hover:border-slate-400'
                         }`}
                       >
-                        <span
-                          className="w-4 h-2.5 rounded-sm border border-dashed border-white inline-block shrink-0"
-                          style={{
-                            backgroundColor: '#0f172a',
-                            backgroundImage:
-                              'repeating-linear-gradient(-45deg, rgba(255,255,255,0.85) 0 1.5px, transparent 1.5px 4.5px)',
-                          }}
-                        />
+                        <span className="w-4 h-0 border-t-2 border-dashed border-white inline-block shrink-0" />
                         <span>Official NWS SPC</span>
                         <span className="font-mono opacity-85">
                           {activeExtDay.spc_max_prob_pct}%
@@ -1719,15 +1654,8 @@ export function SeverePage({
                   <div className="flex flex-wrap items-center gap-3 text-[11px]">
                     <span className="font-semibold text-slate-600 dark:text-slate-300">Polygon Layers:</span>
                     <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-white">
-                      <span
-                        className="w-4 h-2.5 rounded-sm border border-dashed border-white inline-block shrink-0"
-                        style={{
-                          backgroundColor: '#0f172a',
-                          backgroundImage:
-                            'repeating-linear-gradient(-45deg, rgba(255,255,255,0.85) 0 1.5px, transparent 1.5px 4.5px)',
-                        }}
-                      />
-                      Official NWS SPC (white dashed + stripes)
+                      <span className="w-4 h-0 border-t-2 border-dashed border-slate-900 dark:border-white inline-block shrink-0" />
+                      Official NWS SPC (white dashed outline)
                     </span>
                     <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300">
                       <span className="w-3.5 h-2 rounded-sm border border-emerald-500 bg-emerald-500/30 inline-block" />
@@ -2170,7 +2098,7 @@ export function SeverePage({
             {effectiveDay === 3 ? (
               <ArkansasBaseMap
                 title="Day 3 Combined Severe Probability Map"
-                subtitle="Independent Heeler 3-Center Model (solid color fill) vs Official NWS SPC (white dashed border + diagonal stripes)"
+                subtitle="Shaded Area = Heeler 3-Center Model · White Dashed Outline = Official NWS SPC"
                 badgeText="DAY 3 SEVERE"
                 badgeVariant={data.meta.ai_active ? 'ai' : 'official'}
                 dark={dark}
@@ -2181,9 +2109,9 @@ export function SeverePage({
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
                 bottomLeftOverlay={renderMapStatusPill('wind', data.spc_overlays.wind)}
-                deps={[data, compareMode, showRefs]}
+                deps={[data, compareMode, showRefs, isCompact]}
                 renderOverlays={(_map, grp) =>
-                  renderSevereHazard(data.points, 'wind', data.spc_overlays.wind, compareMode, activeMds, null, false, grp)
+                  renderSevereHazard(data.points, 'wind', data.spc_overlays.wind, compareMode, activeMds, null, false, isCompact, grp)
                 }
                 legend={legend}
               />
@@ -2191,7 +2119,7 @@ export function SeverePage({
             <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} gap-5`}>
               <ArkansasBaseMap
                 title={`Day ${effectiveDay} Tornado Risk Map`}
-                subtitle="Independent Heeler Model (solid fill) vs Official NWS SPC (white dashed + stripes) · Tap any town pin to compare"
+                subtitle="Shaded Area = Heeler Model · White Dashed Outline = Official NWS SPC"
                 badgeText={`DAY ${effectiveDay} TORNADO`}
                 badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                 dark={dark}
@@ -2202,16 +2130,16 @@ export function SeverePage({
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
                 bottomLeftOverlay={renderMapStatusPill('tornado', data.spc_overlays.tornado)}
-                deps={[data, compareMode, showRefs]}
+                deps={[data, compareMode, showRefs, isCompact]}
                 renderOverlays={(_map, grp) =>
-                  renderSevereHazard(data.points, 'tornado', data.spc_overlays.tornado, compareMode, activeMds, refs, showRefs, grp)
+                  renderSevereHazard(data.points, 'tornado', data.spc_overlays.tornado, compareMode, activeMds, refs, showRefs, isCompact, grp)
                 }
                 legend={legend}
               />
 
               <ArkansasBaseMap
                 title={`Day ${effectiveDay} Damaging Wind Risk Map`}
-                subtitle="Independent Heeler Model (solid fill) vs Official NWS SPC (white dashed + stripes) · Tap any town pin to compare"
+                subtitle="Shaded Area = Heeler Model · White Dashed Outline = Official NWS SPC"
                 badgeText={`DAY ${effectiveDay} WIND`}
                 badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                 dark={dark}
@@ -2222,9 +2150,9 @@ export function SeverePage({
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
                 bottomLeftOverlay={renderMapStatusPill('wind', data.spc_overlays.wind)}
-                deps={[data, compareMode, showRefs]}
+                deps={[data, compareMode, showRefs, isCompact]}
                 renderOverlays={(_map, grp) =>
-                  renderSevereHazard(data.points, 'wind', data.spc_overlays.wind, compareMode, activeMds, refs, showRefs, grp)
+                  renderSevereHazard(data.points, 'wind', data.spc_overlays.wind, compareMode, activeMds, refs, showRefs, isCompact, grp)
                 }
                 legend={legend}
               />
@@ -2232,7 +2160,7 @@ export function SeverePage({
               <div className={viewMode === 'desktop' ? 'lg:col-span-2' : ''}>
                 <ArkansasBaseMap
                   title={`Day ${effectiveDay} Hail Risk Map`}
-                  subtitle="Independent Heeler Model (solid fill) vs Official NWS SPC (white dashed + stripes) · Tap any town pin to compare"
+                  subtitle="Shaded Area = Heeler Model · White Dashed Outline = Official NWS SPC"
                   badgeText={`DAY ${effectiveDay} HAIL`}
                   badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                   dark={dark}
@@ -2243,9 +2171,9 @@ export function SeverePage({
                   onSelectPoint={onSelectPoint}
                   selectedPoint={selectedPoint}
                   bottomLeftOverlay={renderMapStatusPill('hail', data.spc_overlays.hail)}
-                  deps={[data, compareMode, showRefs]}
+                  deps={[data, compareMode, showRefs, isCompact]}
                   renderOverlays={(_map, grp) =>
-                    renderSevereHazard(data.points, 'hail', data.spc_overlays.hail, compareMode, activeMds, refs, showRefs, grp)
+                    renderSevereHazard(data.points, 'hail', data.spc_overlays.hail, compareMode, activeMds, refs, showRefs, isCompact, grp)
                   }
                   legend={legend}
                 />
