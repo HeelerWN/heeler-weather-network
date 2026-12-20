@@ -24,6 +24,7 @@ import {
   Wind,
 } from 'lucide-react';
 import { LiveRadarPanel } from '../components/LiveRadarPanel';
+import { computeMoonInfo } from '../utils/nightSky';
 import type { AirQualityResponse, AlertItem, DomainGeoJson, HomeResponse, ViewMode } from '../types';
 
 interface Props {
@@ -266,6 +267,11 @@ export function HomePage({
   const [showObsTip, setShowObsTip] = useState(false);
   const [nowDate, setNowDate] = useState(() => new Date());
 
+  const moonNow = useMemo(
+    () => computeMoonInfo(nowDate, location.lat, location.lon),
+    [nowDate, location.lat, location.lon]
+  );
+
   useEffect(() => {
     const id = window.setInterval(() => setNowDate(new Date()), 15_000);
     return () => window.clearInterval(id);
@@ -453,20 +459,32 @@ export function HomePage({
                     </strong>
                   </p>
                   {(today.sunrise || today.sunset) && (
-                    <p className="text-xs text-[#6d665b] dark:text-[#a6a095] flex flex-wrap items-center gap-x-3 gap-y-0.5">
-                      {today.sunrise && (
+                    <div className="space-y-0.5">
+                      <p className="text-xs text-[#6d665b] dark:text-[#a6a095] flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                        {today.sunrise && (
+                          <span className="inline-flex items-center gap-1">
+                            <Sunrise className="w-3.5 h-3.5 text-[#d4923f]" />
+                            Sunrise <strong className="font-semibold text-[#2c2925] dark:text-[#e6e2da]">{today.sunrise}</strong>
+                          </span>
+                        )}
+                        {today.sunset && (
+                          <span className="inline-flex items-center gap-1">
+                            <Sunset className="w-3.5 h-3.5 text-[#c96e35]" />
+                            Sunset <strong className="font-semibold text-[#2c2925] dark:text-[#e6e2da]">{today.sunset}</strong>
+                          </span>
+                        )}
+                      </p>
+                      <p className="text-xs text-[#6d665b] dark:text-[#a6a095] flex flex-wrap items-center gap-x-2 gap-y-0.5">
                         <span className="inline-flex items-center gap-1">
-                          <Sunrise className="w-3.5 h-3.5 text-[#d4923f]" />
-                          Sunrise <strong className="font-semibold text-[#2c2925] dark:text-[#e6e2da]">{today.sunrise}</strong>
+                          <span aria-hidden="true" className="text-[13px] leading-none">{moonNow.emoji}</span>
+                          Moon{' '}
+                          <strong className="font-semibold text-[#2c2925] dark:text-[#e6e2da]">
+                            {moonNow.phaseName}
+                          </strong>
+                          <span className="opacity-75">({moonNow.illuminationPct}% lit)</span>
                         </span>
-                      )}
-                      {today.sunset && (
-                        <span className="inline-flex items-center gap-1">
-                          <Sunset className="w-3.5 h-3.5 text-[#c96e35]" />
-                          Sunset <strong className="font-semibold text-[#2c2925] dark:text-[#e6e2da]">{today.sunset}</strong>
-                        </span>
-                      )}
-                    </p>
+                      </p>
+                    </div>
                   )}
                   {current.observation_station && (
                     <div className="pt-0.5">
