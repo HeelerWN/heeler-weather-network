@@ -165,6 +165,7 @@ export function MobileInstallAndPushCard({ activeCounty, activeState, locationLa
         endpoint: json.endpoint,
         keys: { p256dh: json.keys.p256dh, auth: json.keys.auth },
         county: cleanCounty,
+        state: stateCode,
         location_name: locationLabel,
         alert_scope: nextScope,
       });
@@ -412,7 +413,7 @@ export function MobileInstallAndPushCard({ activeCounty, activeState, locationLa
                   : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
               }`}
             >
-              All Arkansas Severe + My County
+              All Arkansas Severe + My {countyUnit}
             </button>
           </div>
 
@@ -437,7 +438,7 @@ export function MobileInstallAndPushCard({ activeCounty, activeState, locationLa
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white font-bold text-xs transition cursor-pointer"
                 >
                   <BellRing className="w-3.5 h-3.5" />
-                  Update County / Scope
+                  Update {countyUnit} / Scope
                 </button>
                 <button
                   type="button"

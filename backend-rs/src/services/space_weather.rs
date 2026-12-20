@@ -521,7 +521,7 @@ pub async fn fetch_space_weather(
             rag_ctx
         );
         match ai_analyst::synthesize_chat_briefing(client, cfg, &sys_prompt, &facts).await {
-            Ok(txt) => {
+            Ok((txt, _model_used)) => {
                 let cleaned = txt.trim().to_string();
                 let looks_like_echo = cleaned.len() < 30
                     || cleaned.starts_with('-')

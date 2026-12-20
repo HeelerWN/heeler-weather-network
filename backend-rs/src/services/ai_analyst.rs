@@ -48,19 +48,19 @@ fn is_model_cooling_down(model: &str) -> bool {
     false
 }
 
-fn mark_model_failed(model: &str, secs: u64) {
+pub(crate) fn mark_model_failed(model: &str, secs: u64) {
     if let Ok(mut guard) = cooldown_map().lock() {
         guard.insert(model.to_string(), Instant::now() + Duration::from_secs(secs));
     }
 }
 
-fn clear_model_failure(model: &str) {
+pub(crate) fn clear_model_failure(model: &str) {
     if let Ok(mut guard) = cooldown_map().lock() {
         guard.remove(model);
     }
 }
 
-fn ordered_models_with_health(cfg: &AppConfig) -> Vec<String> {
+pub(crate) fn ordered_models_with_health(cfg: &AppConfig) -> Vec<String> {
     let chain = cfg.model_failover_chain();
     let mut healthy = Vec::new();
     let mut cooled = Vec::new();
@@ -155,6 +155,49 @@ pub struct HomeAiContext<'a> {
 
 /// Strips accidental `<think>...</think>` blocks and raw timestamp prefixes like
 /// `"Sunday, Dec 20, 2026 at 3:17 PM CST (afternoon): "` that local LLMs occasionally echo.
+fn floor_char_boundary_idx(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut i = max_bytes;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Strips `<think>...</think>` blocks (including unclosed `<think>`) and markdown code fences
+/// before JSON deserialization so reasoning/fence wrappers never trigger JSON parse fallbacks.
+pub fn strip_json_wrappers(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    while let Some(start) = s.find("<think>") {
+        if let Some(end_rel) = s[start..].find("</think>") {
+            let end = start + end_rel + "</think>".len();
+            s.replace_range(start..end, "");
+        } else {
+            s.truncate(start);
+            break;
+        }
+    }
+    let mut t = s.trim();
+    if let Some(rest) = t.strip_prefix("```json") {
+        t = rest.trim();
+    } else if let Some(rest) = t.strip_prefix("```JSON") {
+        t = rest.trim();
+    } else if let Some(rest) = t.strip_prefix("```") {
+        t = rest.trim();
+    }
+    if let Some(rest) = t.strip_suffix("```") {
+        t = rest.trim();
+    }
+    if let (Some(a), Some(b)) = (t.find('{'), t.rfind('}')) {
+        if a < b {
+            return t[a..=b].to_string();
+        }
+    }
+    t.to_string()
+}
+
 pub fn sanitize_ai_prose(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     // Remove any leaked <think>...</think> blocks
@@ -178,11 +221,13 @@ pub fn sanitize_ai_prose(raw: &str) -> String {
         || s.starts_with("Saturday,"))
         && s.len() > 25
     {
-        if let Some(colon_pos) = s[..s.len().min(72)].find("): ") {
+        let p72 = &s[..floor_char_boundary_idx(s, 72)];
+        let p60 = &s[..floor_char_boundary_idx(s, 60)];
+        if let Some(colon_pos) = p72.find("): ") {
             s[colon_pos + 3..].trim()
-        } else if let Some(cst_pos) = s[..s.len().min(60)].find("CST: ") {
+        } else if let Some(cst_pos) = p60.find("CST: ") {
             s[cst_pos + 5..].trim()
-        } else if let Some(cdt_pos) = s[..s.len().min(60)].find("CDT: ") {
+        } else if let Some(cdt_pos) = p60.find("CDT: ") {
             s[cdt_pos + 5..].trim()
         } else {
             s
@@ -210,17 +255,24 @@ fn reconcile_home_ai_briefing(
         .unwrap_or((today.low_min_f, today.low_max_f));
     let effective_low = tn_lo;
     let is_afternoon_or_later = home_ctx.map(|c| c.local_hour_ct >= 11).unwrap_or(false);
+    // Morning/overnight (<11 AM) checks both today's dawn low and tonight's low so valid 3 AM freeze headlines survive;
+    // afternoon/evening (>=11 AM) checks strictly tonight's upcoming low so passed dawn freezes don't linger!
+    let check_low = if is_afternoon_or_later {
+        effective_low
+    } else {
+        effective_low.min(today.low_min_f)
+    };
     let has_freeze_claim = |s: &str| {
         let lc = s.to_ascii_lowercase();
         lc.contains("sub-freezing") || lc.contains("below freezing") || lc.contains("hard freeze")
     };
-    if effective_low >= 34 && has_freeze_claim(&b.headline) {
+    if check_low >= 34 && has_freeze_claim(&b.headline) {
         b.headline = format!(
             "{} Today, Lows Near {}–{}°F Tonight",
             today.condition, tn_lo, tn_hi,
         );
     }
-    if effective_low >= 34 && has_freeze_claim(&b.summary) {
+    if check_low >= 34 && has_freeze_claim(&b.summary) {
         let rain_note = if today.precip_chance_pct >= 20 {
             format!(" Rain/precipitation odds sit near {}%.", today.precip_chance_pct)
         } else {
@@ -231,11 +283,6 @@ fn reconcile_home_ai_briefing(
             today.condition, today.high_min_f, today.high_max_f, tn_lo, tn_hi, rain_note
         );
     }
-    let check_low = if is_afternoon_or_later {
-        effective_low
-    } else {
-        effective_low.min(today.low_min_f)
-    };
     if check_low >= 34 {
         b.special_events.retain(|ev| {
             let e = ev.to_ascii_lowercase();
@@ -356,7 +403,7 @@ Respond ONLY as valid JSON with exactly these keys:
 {{
   "headline": "concise 6-12 word meteorological headline grounded in verified temperatures/conditions",
   "summary": "2-3 clear sentences explaining the forecast for this {daypart} and tonight using exact verified ranges",
-  "model_reasoning": "1-2 sentences explaining how our 8-model Physics + Dual-AI hybrid (NOAA GFS+HRRR, NOAA NBM 2.5km, NOAA AI-GFS, ECMWF IFS (Euro), ECMWF AIFS (Euro AI), UK Met Office 10km, DWD ICON, CMC RDPS+GEM), 182-member 4-center ensembles, live KLZK/KSGF/KSHV weather balloon soundings, and live multi-network bias-correction shaped the temperature/precip ranges",
+  "model_reasoning": "1-2 concise sentences explaining how our top-weighted ensemble models, upper-air balloon soundings, and live local station bias-correction shaped today's temperature and rain ranges (highlight only the 1-2 lead models that matter most; do NOT recite a long catalog list)",
   "special_events": ["0 to 3 short tags like 'Morning Fog' or 'Sub-Freezing Low' ONLY if supported by verified numbers, empty array if none"],
   "confidence_note": "1 short sentence stating forecast confidence ({conf}%) and primary uncertainty driver"
 }}"#,
@@ -449,7 +496,8 @@ VERIFIED MULTI-MODEL ENSEMBLE DATA (Today {date}):
                 .or_else(|| resp.get("response").and_then(|v| v.as_str()))
                 .ok_or_else(|| anyhow!("Ollama returned empty response"))?;
 
-            let parsed: OllamaBriefingJson = serde_json::from_str(raw_text)
+            let cleaned_json = strip_json_wrappers(raw_text);
+            let parsed: OllamaBriefingJson = serde_json::from_str(&cleaned_json)
                 .map_err(|e| anyhow!("Invalid JSON from Ollama ({}): {}", m_owned, e))?;
 
             Ok::<AiBriefing, anyhow::Error>(reconcile_home_ai_briefing(
@@ -527,7 +575,7 @@ pub async fn synthesize_short_discussion(
     cfg: &AppConfig,
     topic: &str,
     facts: &str,
-) -> Result<String> {
+) -> Result<(String, String)> {
     if cfg.force_nws_failover {
         return Err(anyhow!("Forced NWS failover enabled"));
     }
@@ -597,7 +645,7 @@ pub async fn synthesize_short_discussion(
                     topic, cfg.surge_model
                 );
                 if let Ok(text) = call_short(surge_url, &cfg.surge_model, 12).await {
-                    return Ok(text);
+                    return Ok((text, format!("{} (4060 Ti surge)", cfg.surge_model)));
                 }
             }
             match tokio::time::timeout(Duration::from_secs(8), primary_ollama_semaphore(cfg).acquire()).await {
@@ -614,7 +662,7 @@ pub async fn synthesize_short_discussion(
             Ok(text) => {
                 drop(primary_permit);
                 clear_model_failure(&model_name);
-                return Ok(text);
+                return Ok((text, model_name));
             }
             Err(err) => {
                 mark_model_failed(&model_name, 300);
@@ -630,7 +678,7 @@ pub async fn synthesize_short_discussion(
 
     if let Some(ref surge_url) = cfg.ollama_surge_url {
         if let Ok(text) = call_short(surge_url, &cfg.surge_model, 12).await {
-            return Ok(text);
+            return Ok((text, format!("{} (4060 Ti backup)", cfg.surge_model)));
         }
     }
 
@@ -642,7 +690,7 @@ pub async fn synthesize_chat_briefing(
     cfg: &AppConfig,
     system_prompt: &str,
     user_prompt: &str,
-) -> Result<String> {
+) -> Result<(String, String)> {
     if cfg.force_nws_failover {
         return Err(anyhow!("Forced NWS failover enabled"));
     }
@@ -695,7 +743,7 @@ pub async fn synthesize_chat_briefing(
                     cfg.surge_model
                 );
                 if let Ok(text) = call_chat(surge_url, &cfg.surge_model, 14).await {
-                    return Ok(text);
+                    return Ok((text, format!("{} (4060 Ti surge)", cfg.surge_model)));
                 }
             }
             match tokio::time::timeout(Duration::from_secs(8), primary_ollama_semaphore(cfg).acquire()).await {
@@ -712,7 +760,7 @@ pub async fn synthesize_chat_briefing(
             Ok(text) => {
                 drop(primary_permit);
                 clear_model_failure(&model_name);
-                return Ok(text);
+                return Ok((text, model_name));
             }
             Err(err) => {
                 mark_model_failed(&model_name, 300);
@@ -728,7 +776,7 @@ pub async fn synthesize_chat_briefing(
 
     if let Some(ref surge_url) = cfg.ollama_surge_url {
         if let Ok(text) = call_chat(surge_url, &cfg.surge_model, 14).await {
-            return Ok(text);
+            return Ok((text, format!("{} (4060 Ti backup)", cfg.surge_model)));
         }
     }
 

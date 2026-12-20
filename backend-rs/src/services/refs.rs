@@ -219,7 +219,7 @@ impl Refs3kmSnapshot {
                 "Active 3 km supercell rotation corridor across Arkansas: peak UH >75 at {}% and UH >150 at {}%{}.",
                 uh75, uh150, loc_tag
             )
-        } else if uh25 >= 10 || maxref50 >= 25 {
+        } else if uh25 >= 10 {
             format!(
                 "Isolated to scattered 3 km rotating storm cores signaled: peak UH >25 at {}%, >50 dBZ cores at {}%{}.",
                 uh25, maxref50, loc_tag
@@ -228,6 +228,11 @@ impl Refs3kmSnapshot {
             format!(
                 "Low-probability 3 km rotating updraft signal across Arkansas: peak UH >25 at {}%, UH >75 at {}%{}.",
                 uh25, uh75, loc_tag
+            )
+        } else if maxref50 >= 25 {
+            format!(
+                "Strong 3 km convective storm cores (>50 dBZ at {}%), with 0% rotating supercell updraft tracks signaled across Arkansas.",
+                maxref50
             )
         } else if hlcy200 >= 50 && cape1000 < 10 {
             format!(
@@ -530,7 +535,7 @@ pub async fn fetch_refs_3km_snapshot(cache: &CacheStore, data_dir: &str) -> Resu
         }
         Err(e) => {
             warn!("NOAA REFS 3km refresh error: {}", e);
-            if let Some(stale) = cache.get_stale::<Refs3kmSnapshot>(REFS_CACHE_KEY) {
+            if let Some(stale) = get_cached_refs(cache) {
                 return Ok(stale);
             }
             Err(e)

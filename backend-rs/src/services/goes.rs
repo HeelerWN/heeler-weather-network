@@ -339,6 +339,45 @@ impl GoesResponse {
         ))
     }
 
+    /// Strict town-local GOES-19 satellite & GLM lightning note for `/api/home` briefings so
+    /// distant 150-mile storms, fog banks, or wildfires NEVER bleed into dry/clear town forecasts.
+    pub fn ai_local_satellite_note(&self, lat: f64, lon: f64) -> Option<String> {
+        if self.scan_age_minutes().unwrap_or(99.0) > 45.0 {
+            return None;
+        }
+        let pt = self.sample_point(lat, lon)?;
+        let mut signals: Vec<String> = Vec::new();
+        if pt.nearby_glm_flashes > 0 {
+            signals.push(format!(
+                "GOES-19 GLM active lightning: {} flashes detected within 25 mi of this town in last 5 min",
+                pt.nearby_glm_flashes
+            ));
+        }
+        if pt.ir_c <= -42.0 && pt.cloud_pct >= 65.0 && (pt.nearby_glm_flashes > 0 || pt.ir_c <= -52.0) {
+            signals.push(format!(
+                "deep convective cloud tops near {:.0}°C overhead on GOES-19 IR",
+                pt.ir_c
+            ));
+        }
+        let local_fog = if self.is_daytime {
+            pt.btd_c <= -4.0 && pt.ir_c > -15.0 && pt.vis_albedo >= 0.45
+        } else {
+            pt.btd_c >= 2.0 && pt.ir_c > -22.0
+        };
+        if local_fog {
+            signals.push("low stratus / river-valley fog deck directly overhead on GOES-19".to_string());
+        }
+        if signals.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "As of {} ({}): {}.",
+            self.scan_label_ct,
+            self.satellite,
+            signals.join("; ")
+        ))
+    }
+
     /// Infer approximate forecast model cloud percentage from an hourly sky condition string.
     pub fn infer_model_cloud_pct(condition: &str) -> f64 {
         let c = condition.to_lowercase();

@@ -611,8 +611,8 @@ function RadarPaneView({
               <span
                 className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold uppercase tracking-wider ${
                   paneId === 'A'
-                    ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                    : 'bg-violet-500/20 text-violet-300 border border-violet-500/40'
+                    ? 'bg-cyan-500/15 text-cyan-800 dark:text-cyan-300 border border-cyan-500/40'
+                    : 'bg-violet-500/15 text-violet-800 dark:text-violet-300 border border-violet-500/40'
                 }`}
               >
                 {paneId}
@@ -674,7 +674,7 @@ function RadarPaneView({
           )}
 
           {error && (
-            <span className="text-[10.5px] text-amber-300 truncate max-w-full">
+            <span className="text-[10.5px] text-amber-700 dark:text-amber-300 truncate max-w-full">
               Warning: {error}
             </span>
           )}
@@ -687,8 +687,8 @@ function RadarPaneView({
                 <span
                   className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase tracking-wider ${
                     paneId === 'A'
-                      ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                      : 'bg-violet-500/20 text-violet-300 border border-violet-500/40'
+                      ? 'bg-cyan-500/15 text-cyan-800 dark:text-cyan-300 border border-cyan-500/40'
+                      : 'bg-violet-500/15 text-violet-800 dark:text-violet-300 border border-violet-500/40'
                   }`}
                 >
                   Radar {paneId}

@@ -672,10 +672,9 @@ def main():
         json.dump(CURATED_PLAYBOOKS, f, indent=2)
     print(f"Saved {len(CURATED_PLAYBOOKS)} curated playbooks to {PLAYBOOKS_JSON}")
 
-    afd_docs = fetch_recent_nws_afd_snippets()
-    print(f"Fetched {len(afd_docs)} recent Arkansas WFO AFD synoptic excerpts")
-
-    all_docs = CURATED_PLAYBOOKS + afd_docs
+    # Keep RAG strictly curated operational meteorology playbooks (no frozen past-date AFD rows;
+    # fresh live AFDs are injected directly at runtime so stale dates never contaminate briefings).
+    all_docs = list(CURATED_PLAYBOOKS)
 
     tmp_db = RAG_DB.with_suffix(".db.tmp")
     if tmp_db.exists():

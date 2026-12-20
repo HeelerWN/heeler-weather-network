@@ -68,13 +68,43 @@ async fn fetch_text(client: &Client, user_agent: &str, url: &str) -> Result<Stri
     Ok(txt)
 }
 
+/// RFC-4180 quote-aware CSV splitter for SPC storm report rows (handles commas inside quoted Location/Comments).
+fn split_csv_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::with_capacity(8);
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' && cur.is_empty() {
+            in_quotes = true;
+        } else if c == ',' && fields.len() < 7 {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
 fn parse_spc_csv(csv: &str, kind: &str, out: &mut Vec<StormReport>) {
     for (idx, line) in csv.lines().enumerate() {
         if idx == 0 || line.trim().is_empty() {
             continue;
         }
-        // SPC CSV has 8 fields where field 7 (Comments) may contain commas
-        let parts: Vec<&str> = line.splitn(8, ',').collect();
+        // SPC CSV has 8 fields where Location or Comments may be quoted or contain commas
+        let parts = split_csv_line(line);
         if parts.len() < 7 {
             continue;
         }

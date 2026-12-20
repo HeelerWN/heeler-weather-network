@@ -133,11 +133,8 @@ Zero model ping-pong while you code. Click the Desktop button again when done to
 disable_coding_mode() {
   notify "$APP_TITLE" "Restoring Normal Weather Mode — reloading $PRIMARY_WEATHER_MODEL on RTX 4080 + 4070 Ti..."
 
-  rm -f "$WEATHER_DROPIN" "$FB_DROPIN"
-  systemctl --user daemon-reload
-  systemctl --user restart heeler-weather.service
-
-  # Dynamically unload ALL non-weather models currently resident on :11434 and restore primary meteorologist LLM
+  # Unload coding models and preload primary meteorologist LLM BEFORE restarting heeler-weather.service
+  # so live site traffic stays on RTX 4060 Ti during the swap with ZERO timeout or VRAM contention!
   local loaded_models
   loaded_models="$(curl -fsS --max-time 3 "$OLLAMA_PRIMARY/api/ps" 2>/dev/null | python3 -c 'import sys,json; print("\n".join(m.get("name","") for m in json.load(sys.stdin).get("models",[])))' 2>/dev/null || true)"
   while IFS= read -r m; do
@@ -146,6 +143,10 @@ disable_coding_mode() {
     fi
   done <<< "$loaded_models"
   ollama_preload "$OLLAMA_PRIMARY" "$PRIMARY_WEATHER_MODEL" "24h"
+
+  rm -f "$WEATHER_DROPIN" "$FB_DROPIN"
+  systemctl --user daemon-reload
+  systemctl --user restart heeler-weather.service
 
   local msg="Normal Weather Mode RESTORED!
 

@@ -153,7 +153,8 @@ export const api = {
     simulateAiDown = false,
     bypassCache = false,
     label?: string,
-    county?: string
+    county?: string,
+    state?: string
   ) => {
     const qs = new URLSearchParams({
       lat: lat.toFixed(4),
@@ -162,6 +163,7 @@ export const api = {
     });
     if (label) qs.set('label', label);
     if (county) qs.set('county', county);
+    if (state) qs.set('state', state);
     return getJson<HomeResponse>(`/api/home?${qs.toString()}`, bypassCache);
   },
   precip: (timeframe: string, precipType: string, simulateAiDown = false, bypassCache = false) =>
@@ -184,7 +186,8 @@ export const api = {
     simulateAiDown = false,
     bypassCache = false,
     label?: string,
-    county?: string
+    county?: string,
+    state?: string
   ) => {
     const qs = new URLSearchParams({
       lat: lat.toFixed(4),
@@ -193,6 +196,7 @@ export const api = {
     });
     if (label) qs.set('label', label);
     if (county) qs.set('county', county);
+    if (state) qs.set('state', state);
     return getJson<LongRangeResponse>(`/api/long-range?${qs.toString()}`, bypassCache);
   },
   longRangeSeasonal: (simulateAiDown = false, bypassCache = false) =>
@@ -244,6 +248,7 @@ export const api = {
     endpoint: string;
     keys: { p256dh: string; auth: string };
     county: string;
+    state?: string;
     location_name: string;
     alert_scope: 'county_only' | 'statewide_severe';
   }) => postJson<{ ok: boolean; county: string; alert_scope: string }>('/api/push/subscribe', payload),

@@ -506,6 +506,7 @@ struct PushSubscribePayload {
     endpoint: String,
     keys: PushSubscribeKeys,
     county: Option<String>,
+    state: Option<String>,
     location_name: Option<String>,
     alert_scope: Option<String>,
 }
@@ -801,6 +802,14 @@ fn spawn_live_obs_refresher(state: Arc<AppState>) {
                 }
             });
 
+            // Pre-warm Heeler AI 0-2 Hr NEXRAD Radar Nowcast every 5 min (matches 8-min cache TTL so it stays 100% warm!)
+            let nc_state = Arc::clone(&state);
+            tokio::spawn(async move {
+                if let Err(e) = services::nowcast::fetch_radar_nowcast(&nc_state.cache, &nc_state.cfg.data_dir).await {
+                    warn!("Live 5-min AI Radar Nowcast refresh failed: {}", e);
+                }
+            });
+
             tokio::time::sleep(Duration::from_secs(300)).await; // 5-minute continuous live cadence
         }
     });
@@ -900,7 +909,10 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 let _ = services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir).await;
                 for tf in ["1d", "3d", "7d"] {
                     let key = format!("precip:{}:all:false:{}", tf, dp);
-                    if tick_count == 0 && state.cache.get_fresh::<Value>(&key).is_some() {
+                    if tick_count == 0
+                        && (state.cache.get_fresh::<Value>(&key).is_some()
+                            || state.cache.get_stale::<Value>(&key).is_some())
+                    {
                         continue;
                     }
                     if let Ok(p) = build_precip_response(&state, tf, "all", false).await {
@@ -912,14 +924,18 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
             if tick_count == 0 || tick_count % 12 == 3 {
                 for sev_day in [1u8, 2u8, 3u8] {
                     let sev_key = format!("severe:v3:day{}:false:{}", sev_day, dp);
-                    if !(tick_count == 0 && state.cache.get_fresh::<Value>(&sev_key).is_some()) {
+                    let has_cached = state.cache.get_fresh::<Value>(&sev_key).is_some()
+                        || state.cache.get_stale::<Value>(&sev_key).is_some();
+                    if !(tick_count == 0 && has_cached) {
                         if let Ok(s) = build_severe_response(&state, sev_day, false).await {
                             state.cache.set(&sev_key, &s, 10900);
                         }
                     }
                 }
                 let ext_key = format!("severe_extended:v4:false:{}", dp);
-                if !(tick_count == 0 && state.cache.get_fresh::<Value>(&ext_key).is_some()) {
+                let has_ext_cached = state.cache.get_fresh::<Value>(&ext_key).is_some()
+                    || state.cache.get_stale::<Value>(&ext_key).is_some();
+                if !(tick_count == 0 && has_ext_cached) {
                     if let Ok(ext) = build_severe_extended_response(&state, false).await {
                         state.cache.set(&ext_key, &ext, 10900);
                     }
@@ -935,7 +951,10 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         (lr_loc.lat / 0.15).round() * 0.15,
                         (lr_loc.lon / 0.15).round() * 0.15
                     );
-                    if tick_count == 0 && state.cache.get_fresh::<models::LongRangeResponse>(&lr_stale_key).is_some() {
+                    if tick_count == 0
+                        && (state.cache.get_fresh::<models::LongRangeResponse>(&lr_stale_key).is_some()
+                            || state.cache.get_stale::<models::LongRangeResponse>(&lr_stale_key).is_some())
+                    {
                         continue;
                     }
                     if let Ok(resp) = services::long_range::build_long_range_outlook(
@@ -1915,10 +1934,10 @@ fn apply_goes_daytime_cloud_nudging(
     // Stronger afternoon-high authority when sun is high, capped so combined realtime+GOES nudge stays within [-3, +2]°F
     let high_mult = if goes.sun_elevation_deg >= 18.0 { 1.05 } else { 0.65 };
     let desired_total = (base_nudge * high_mult).round().clamp(-3.0, 2.0) as i32;
-    let high_nudge = if (desired_total < 0 && prior_high_nudge < 0)
-        || (desired_total > 0 && prior_high_nudge > 0)
-    {
-        (desired_total - prior_high_nudge).clamp(-3, 2)
+    let high_nudge = if desired_total < 0 && prior_high_nudge < 0 {
+        (desired_total - prior_high_nudge).min(0).clamp(-3, 0)
+    } else if desired_total > 0 && prior_high_nudge > 0 {
+        (desired_total - prior_high_nudge).max(0).clamp(0, 2)
     } else {
         desired_total
     };
@@ -2186,26 +2205,36 @@ async fn build_home_forecast(
                 let off = services::solar::us_central_offset_hours_utc(now_u);
                 chrono::Timelike::hour(&(now_u + chrono::Duration::hours(off as i64)))
             };
-            let tonight_low = home_resp
-                .weekly
-                .get(1)
-                .map(|d| (d.low_min_f, d.low_max_f))
-                .or_else(|| {
-                    let mut lo_min = i32::MAX;
-                    let mut lo_max = i32::MAX;
-                    for h in &home_resp.hourly {
-                        let hr = h.time_iso.get(11..13).and_then(|s| s.parse::<u32>().ok()).unwrap_or(12);
-                        if hr >= 18 || hr <= 8 {
-                            lo_min = lo_min.min(h.temp_min_f);
-                            lo_max = lo_max.min(h.temp_max_f);
+            let tonight_low = if now_ct_hr < 6 {
+                // Between midnight and 5:59 AM CT, the upcoming dawn low is still `today`'s low!
+                Some((home_resp.today.low_min_f, home_resp.today.low_max_f))
+            } else {
+                home_resp
+                    .weekly
+                    .get(1)
+                    .map(|d| (d.low_min_f, d.low_max_f))
+                    .or_else(|| {
+                        let mut lo_min = i32::MAX;
+                        let mut lo_max = i32::MAX;
+                        for h in &home_resp.hourly {
+                            let hr = h.time_iso.get(11..13).and_then(|s| s.parse::<u32>().ok()).unwrap_or(12);
+                            if hr >= 18 || hr <= 8 {
+                                lo_min = lo_min.min(h.temp_min_f);
+                                lo_max = lo_max.min(h.temp_max_f);
+                            }
                         }
-                    }
-                    if lo_min < i32::MAX {
-                        Some((lo_min, lo_max.max(lo_min + 1)))
-                    } else {
-                        None
-                    }
-                });
+                        if lo_min < i32::MAX {
+                            Some((lo_min, lo_max.max(lo_min + 1)))
+                        } else {
+                            None
+                        }
+                    })
+            };
+            let effective_upcoming_low = if now_ct_hr >= 11 {
+                tonight_low.map(|(l, _)| l).unwrap_or(home_resp.today.low_min_f)
+            } else {
+                home_resp.today.low_min_f
+            };
             let tomorrow_high = home_resp.weekly.get(1).map(|d| (d.high_min_f, d.high_max_f));
             let local_alert_labels: Vec<String> = home_resp
                 .alerts
@@ -2222,9 +2251,14 @@ async fn build_home_forecast(
                 .collect();
 
             let (_, _, dp_tag) = services::ai_analyst::arkansas_time_context();
-            let rag_chunks = state
-                .rag
-                .retrieve_for_forecast(&loc, &home_resp.today, &severe_summary, dp_tag, 3);
+            let rag_chunks = state.rag.retrieve_for_forecast_with_low(
+                &loc,
+                &home_resp.today,
+                &severe_summary,
+                dp_tag,
+                effective_upcoming_low,
+                3,
+            );
             let mut rag_context = state.rag.format_prompt_context(&rag_chunks);
             if let Some(ref sounding) = raob {
                 let raob_line = format!(
@@ -2259,9 +2293,9 @@ async fn build_home_forecast(
             }
 
             if let Some(ref goes_snap) = cached_goes {
-                if let Some(goes_note) = goes_snap.ai_satellite_note(loc.lat, loc.lon) {
+                if let Some(goes_note) = goes_snap.ai_local_satellite_note(loc.lat, loc.lon) {
                     rag_context = format!(
-                        "LIVE GOES-19 SATELLITE & GLM LIGHTNING: {}\n{}",
+                        "LIVE LOCAL GOES-19 SATELLITE & GLM LIGHTNING: {}\n{}",
                         goes_note, rag_context
                     );
                 }
@@ -2293,6 +2327,13 @@ async fn build_home_forecast(
             .await
             {
                 Ok((mut ai_briefing, ai_model_used)) => {
+                    // After 11 AM, strip already-passed morning freeze tags when tonight's upcoming low is >= 34°F
+                    if now_ct_hr >= 11 && effective_upcoming_low >= 34 {
+                        home_resp.today.special_events.retain(|ev| {
+                            let e = ev.to_ascii_lowercase();
+                            !e.contains("sub-freezing") && !e.contains("hard freeze") && !e.contains("freeze")
+                        });
+                    }
                     for ev in &ai_briefing.special_events {
                         if !home_resp.today.special_events.contains(ev) {
                             home_resp.today.special_events.push(ev.clone());
@@ -2637,7 +2678,7 @@ async fn build_precip_response(
         .collect::<Vec<_>>()
         .join(" | ");
 
-    let (ai_summary, ai_active, source_mode, reason) =
+    let (ai_summary, ai_active, ai_model_used, source_mode, reason) =
         match services::ai_analyst::synthesize_short_discussion(
             &state.http,
             &effective_cfg,
@@ -2649,13 +2690,14 @@ async fn build_precip_response(
         )
         .await
         {
-            Ok(txt) => (txt, true, "heeler_ai".to_string(), None),
+            Ok((txt, used_model)) => (txt, true, Some(used_model), "heeler_ai".to_string(), None),
             Err(e) => (
                 format!(
                     "Across Arkansas and the 50-mile border buffer over the next {}, ensemble most-likely peaks near {:.2}\" with an upper-tail worst-case ceiling near {:.2}\".",
                     tf, max_likely, max_worst
                 ),
                 false,
+                None,
                 "nws_failover".to_string(),
                 Some(format!(
                     "AI summary unavailable ({}); showing deterministic ensemble envelope.",
@@ -2674,11 +2716,7 @@ async fn build_precip_response(
         meta: FailoverMeta {
             source_mode,
             ai_active,
-            ai_model: if ai_active {
-                Some(effective_cfg.primary_model)
-            } else {
-                None
-            },
+            ai_model: ai_model_used,
             fallback_reason: reason,
             generated_at: Utc::now().to_rfc3339(),
             models_used: {
@@ -3238,14 +3276,10 @@ async fn build_severe_extended_response(
     if gfs_arr.is_some() { models_available.push("NOAA GFS".to_string()); }
     if gem_arr.is_some() { models_available.push("Canadian GEM".to_string()); }
 
-    // Anchor on the active SPC convective day (rolls around 10Z / 4 AM CST, NOT midnight CT!)
-    // so overnight between midnight and 4 AM CT, SPC Day 4 (e.g. Tue Dec 22) never shifts onto Wed Dec 23.
+    // Anchor on the active SPC convective day (rolls cleanly at 10:00 UTC = 4 AM CST / 5 AM CDT,
+    // without double-subtracting between 6 PM and midnight CT!).
     let now_u = chrono::Utc::now();
-    let ct_off = services::solar::us_central_offset_hours_utc(now_u);
-    let mut base_day_ct = (now_u + chrono::Duration::hours(ct_off as i64)).date_naive();
-    if chrono::Timelike::hour(&now_u) < 10 {
-        base_day_ct -= chrono::Duration::days(1);
-    }
+    let base_day_ct = (now_u - chrono::Duration::hours(10)).date_naive();
 
     // Index any SPC Day 4–8 GeoJSON layers that carry an explicit `valid` date by exact YYYY-MM-DD
     let mut spc_by_date: std::collections::HashMap<String, &services::spc::SpcExtendedDayRaw> =
@@ -3547,7 +3581,7 @@ async fn build_severe_extended_response(
         ),
     };
 
-    let (ai_discussion, ai_active, source_mode, reason) =
+    let (ai_discussion, ai_active, ai_model_used, source_mode, reason) =
         match services::ai_analyst::synthesize_short_discussion(
             &state.http,
             &effective_cfg,
@@ -3556,20 +3590,27 @@ async fn build_severe_extended_response(
         )
         .await
         {
-            Ok(txt) => {
+            Ok((txt, used_model)) => {
                 let clean = txt.trim();
                 let looks_echoed = clean.starts_with("Arkansas Days 4-8")
                     || clean.contains("Active or watchable days:")
                     || clean.len() < 40;
                 if looks_echoed {
-                    (fallback_discussion.clone(), true, "heeler_ai".to_string(), None)
+                    (
+                        fallback_discussion.clone(),
+                        false,
+                        None,
+                        "nws_failover".to_string(),
+                        Some("AI extended severe output echoed prompt; displaying deterministic 3-center consensus.".to_string()),
+                    )
                 } else {
-                    (clean.to_string(), true, "heeler_ai".to_string(), None)
+                    (clean.to_string(), true, Some(used_model), "heeler_ai".to_string(), None)
                 }
             }
             Err(e) => (
                 fallback_discussion,
                 false,
+                None,
                 "nws_failover".to_string(),
                 Some(format!(
                     "AI extended severe discussion unavailable ({}); displaying calibrated NOAA SPC Day 4–8 & 3-center global ingredients.",
@@ -3593,11 +3634,7 @@ async fn build_severe_extended_response(
         meta: FailoverMeta {
             source_mode,
             ai_active,
-            ai_model: if ai_active {
-                Some(state.cfg.primary_model.clone())
-            } else {
-                None
-            },
+            ai_model: ai_model_used,
             fallback_reason: reason,
             generated_at: chrono::Utc::now().to_rfc3339(),
             models_used,
@@ -3842,9 +3879,9 @@ fn extract_domain_freezing_level_ft(state: &Arc<AppState>, day: u8) -> Option<i3
     let mut entries: Vec<Value> = Vec::new();
     for key in [
         "om_spatial_severe:v2",
-        "om_det:v4:34.75:-92.25",
-        "om_det:v4:35.05:-91.90",
-        "om_det:v4:36.05:-94.15",
+        "om_det:v4:34.80:-92.25",
+        "om_det:v4:35.10:-91.95",
+        "om_det:v4:36.00:-94.20",
     ] {
         if let Some(raw) = state
             .cache
@@ -4077,11 +4114,7 @@ async fn build_independent_day13_severe_points(
     }
 
     let now_u = chrono::Utc::now();
-    let ct_off = services::solar::us_central_offset_hours_utc(now_u);
-    let mut base_day_ct = (now_u + chrono::Duration::hours(ct_off as i64)).date_naive();
-    if chrono::Timelike::hour(&now_u) < 10 {
-        base_day_ct -= chrono::Duration::days(1);
-    }
+    let base_day_ct = (now_u - chrono::Duration::hours(10)).date_naive();
     let fallback_date = (base_day_ct + chrono::Duration::days((day as i64) - 1))
         .format("%Y-%m-%d")
         .to_string();
@@ -4439,11 +4472,7 @@ async fn build_severe_response(
         .unwrap_or_default();
 
     let now_u = chrono::Utc::now();
-    let ct_off = services::solar::us_central_offset_hours_utc(now_u);
-    let mut base_day_ct = (now_u + chrono::Duration::hours(ct_off as i64)).date_naive();
-    if chrono::Timelike::hour(&now_u) < 10 {
-        base_day_ct -= chrono::Duration::days(1);
-    }
+    let base_day_ct = (now_u - chrono::Duration::hours(10)).date_naive();
     let target_date = extract_spc_valid_date_iso(&spc.cat)
         .or_else(|| extract_spc_valid_date_iso(&spc.wind))
         .and_then(|s| chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok())
@@ -4490,6 +4519,24 @@ async fn build_severe_response(
         if nocturnal_tornado_risk { " Nocturnal/after-dark tornado window present." } else { "" },
     );
 
+    let affected_ar_cities: Vec<String> = ar_pts
+        .iter()
+        .filter(|p| {
+            p.tornado_prob_pct > 0
+                || p.wind_prob_pct > 0
+                || p.hail_prob_pct > 0
+                || spc_rank(&p.spc_category) >= 2
+        })
+        .take(6)
+        .map(|p| p.name.clone())
+        .collect();
+    let cities_str = if affected_ar_cities.is_empty() {
+        String::new()
+    } else {
+        format!(" Affected Arkansas cities: {}.", affected_ar_cities.join(", "))
+    };
+    let is_quiet_severe = ar_max_t == 0 && ar_max_w == 0 && ar_max_h == 0 && spc_rank(ar_spc_cat) <= 1;
+
     let facts = if day == 1 {
         let raob_note = klzk_raob
             .as_ref()
@@ -4505,22 +4552,22 @@ async fn build_severe_response(
             nowcast_note.push_str(&format!(" Live GOES-19 satellite & GLM lightning: {}", g_note));
         }
         format!(
-            "Day 1 ({}) Severe Outlook across Arkansas: Official NOAA SPC max category {}.{} Independent Heeler Arkansas peak probabilities Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph.{} Active SPC Mesoscale Discussions: {}.{}{}{}",
-            target_day_label, ar_spc_cat, sig_str, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, diag_str, mesoscale_discussions.len(), raob_note, refs_severe_note, nowcast_note
+            "Day 1 ({}) Severe Outlook across Arkansas: Official NOAA SPC max category {}.{} Independent Heeler Arkansas peak probabilities Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph.{}{} Active SPC Mesoscale Discussions: {}.{}{}{}",
+            target_day_label, ar_spc_cat, sig_str, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, diag_str, cities_str, mesoscale_discussions.len(), raob_note, refs_severe_note, nowcast_note
         )
     } else if day == 3 {
         format!(
-            "Day 3 ({}) Severe Outlook across Arkansas (valid {}): Official NOAA SPC Day 3 max category {}.{} Independent Heeler 3-Center Ensemble peak combined severe probability in Arkansas {}% (peak CAPE {} J/kg, peak gusts {} mph).{}",
-            target_day_label, target_day_label, ar_spc_cat, sig_str, ar_max_w, max_cape, max_gust, diag_str
+            "Day 3 ({}) Severe Outlook across Arkansas (valid {}): Official NOAA SPC Day 3 max category {}.{} Independent Heeler 3-Center Ensemble peak combined severe probability in Arkansas {}% (peak CAPE {} J/kg, peak gusts {} mph).{}{}",
+            target_day_label, target_day_label, ar_spc_cat, sig_str, ar_max_w, max_cape, max_gust, diag_str, cities_str
         )
     } else {
         format!(
-            "Day 2 ({}) Severe Outlook across Arkansas (valid {}): Official NOAA SPC Day 2 max category {}.{} Independent Heeler 3-Center Ensemble Arkansas peak Tornado {}%, Wind {}%, Hail {}% (peak CAPE {} J/kg, peak gusts {} mph).{}{}",
-            target_day_label, target_day_label, ar_spc_cat, sig_str, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, diag_str, refs_severe_note
+            "Day 2 ({}) Severe Outlook across Arkansas (valid {}): Official NOAA SPC Day 2 max category {}.{} Independent Heeler 3-Center Ensemble Arkansas peak Tornado {}%, Wind {}%, Hail {}% (peak CAPE {} J/kg, peak gusts {} mph).{}{}{}",
+            target_day_label, target_day_label, ar_spc_cat, sig_str, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, diag_str, cities_str, refs_severe_note
         )
     };
 
-    let clean_fallback = if ar_max_t == 0 && ar_max_w == 0 && ar_max_h == 0 && spc_rank(ar_spc_cat) <= 1 {
+    let clean_fallback = if is_quiet_severe {
         format!(
             "For Day {} ({}), conditions across Arkansas look quiet with no organized severe thunderstorm threat (Official SPC: {}; Heeler Ensemble: 0%).",
             day, target_day_label, ar_spc_cat
@@ -4537,7 +4584,7 @@ async fn build_severe_response(
         )
     };
 
-    let (ai_discussion, ai_active, source_mode, reason) =
+    let (ai_discussion, ai_active, ai_model_used, source_mode, reason) =
         match services::ai_analyst::synthesize_short_discussion(
             &state.http,
             &effective_cfg,
@@ -4546,10 +4593,32 @@ async fn build_severe_response(
         )
         .await
         {
-            Ok(txt) => (txt, true, "heeler_ai".to_string(), None),
+            Ok((txt, used_model)) => {
+                let lc = txt.to_ascii_lowercase();
+                // Reject hallucinated temperatures/non-severe AFD memorized prose on quiet 0% / NONE days
+                let hallucinated_quiet = is_quiet_severe
+                    && (lc.contains("upper 30s")
+                        || lc.contains("lower 40s")
+                        || lc.contains("mid-40s")
+                        || lc.contains("slight risk")
+                        || lc.contains("enhanced risk")
+                        || lc.contains("tornado watch"));
+                if hallucinated_quiet || txt.trim().len() < 30 {
+                    (
+                        clean_fallback,
+                        false,
+                        None,
+                        "nws_failover".to_string(),
+                        Some("AI severe discussion failed grounding check; displaying verified SPC + NWP summary.".to_string()),
+                    )
+                } else {
+                    (txt, true, Some(used_model), "heeler_ai".to_string(), None)
+                }
+            }
             Err(e) => (
                 clean_fallback,
                 false,
+                None,
                 "nws_failover".to_string(),
                 Some(format!(
                     "AI severe discussion unavailable ({}); displaying calibrated SPC + NWP diagnostics.",
@@ -4598,11 +4667,7 @@ async fn build_severe_response(
         meta: FailoverMeta {
             source_mode,
             ai_active,
-            ai_model: if ai_active {
-                Some(effective_cfg.primary_model)
-            } else {
-                None
-            },
+            ai_model: ai_model_used,
             fallback_reason: reason,
             generated_at: Utc::now().to_rfc3339(),
             models_used,
@@ -5216,12 +5281,28 @@ async fn push_subscribe_handler(
     }
 
     let raw_county = sanitize_place_label(payload.county.as_deref()).unwrap_or_default();
-    let county = if raw_county.to_ascii_lowercase().ends_with(" county") {
+    let county_lc = raw_county.to_ascii_lowercase();
+    let county = if county_lc.ends_with(" county") {
         raw_county[..raw_county.len() - " county".len()].trim().to_string()
+    } else if county_lc.ends_with(" parish") {
+        raw_county[..raw_county.len() - " parish".len()].trim().to_string()
     } else {
         raw_county
     };
-    let location_name = sanitize_place_label(payload.location_name.as_deref()).unwrap_or_default();
+    let explicit_state = payload
+        .state
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()));
+    let mut location_name = sanitize_place_label(payload.location_name.as_deref()).unwrap_or_default();
+    if location_name.is_empty() {
+        let st = explicit_state.as_deref().unwrap_or("AR");
+        location_name = format!("{}, {}", if county.is_empty() { "Beebe" } else { &county }, st);
+    } else if let Some(ref st) = explicit_state {
+        if !location_name.contains(',') {
+            location_name = format!("{}, {}", location_name, st);
+        }
+    }
     let raw_scope = payload
         .alert_scope
         .unwrap_or_else(|| "county_only".into())
@@ -5308,10 +5389,13 @@ async fn push_test_handler(
         );
     };
 
+    let sub_state = extract_push_sub_state(&sub.location_name);
+    let unit_short = if sub_state == "LA" { "Parish" } else { "Co." };
+    let unit_long = if sub_state == "LA" { "Parish" } else { "County" };
     let scope_note = if sub.alert_scope == "statewide_severe" {
-        format!("All Arkansas Severe Warnings + {} Co.", sub.county)
+        format!("All Arkansas Severe Warnings + {} {}, {}", sub.county, unit_short, sub_state)
     } else {
-        format!("{} County, AR Warnings & Watches", sub.county)
+        format!("{} {}, {} Warnings & Watches", sub.county, unit_long, sub_state)
     };
     let msg = json!({
         "title": "Heeler Weather — Test Alert Active",
@@ -5342,8 +5426,47 @@ async fn push_test_handler(
     }
 }
 
+/// Extracts 2-letter US state code from a Web Push subscriber's `location_name` (e.g. `"Shreveport, LA"` -> `"LA"`).
+fn extract_push_sub_state(location_name: &str) -> String {
+    if let Some((_, tail)) = location_name.rsplit_once(',') {
+        let st = tail.trim().to_ascii_uppercase();
+        if st.len() == 2 && st.chars().all(|c| c.is_ascii_alphabetic()) {
+            return st;
+        }
+    }
+    "AR".to_string()
+}
+
+/// Resolves exact NWS WFO (`LZK`/`TSA`/`MEG`/`SHV`/`JAN`/`SGF`/`PAH`) for a subscriber's county + state.
+fn resolve_push_sub_wfo(county: &str, state: &str) -> &'static str {
+    let target_c = services::nws::normalize_county_token(county);
+    for loc in domain_locations() {
+        if loc.state.eq_ignore_ascii_case(state)
+            && services::nws::normalize_county_token(&loc.county) == target_c
+        {
+            return match loc.wfo.as_str() {
+                "TSA" => "TSA",
+                "MEG" => "MEG",
+                "SHV" => "SHV",
+                "JAN" => "JAN",
+                "SGF" => "SGF",
+                "PAH" => "PAH",
+                _ => "LZK",
+            };
+        }
+    }
+    match state {
+        "LA" | "TX" => "SHV",
+        "OK" => "TSA",
+        "TN" | "MS" => "MEG",
+        "MO" => "SGF",
+        _ => "LZK",
+    }
+}
+
 /// Word-boundary county matcher so "White" matches "White, AR" / "White County"
 /// without false-matching unrelated substrings like "Whitehall".
+#[cfg(test)]
 fn area_matches_county(area_desc: &str, county: &str) -> bool {
     let needle = county
         .trim()
@@ -5395,14 +5518,16 @@ fn spawn_push_alert_dispatcher(state: Arc<AppState>) {
                         && ev_lc.contains("tornado warning");
 
                     for sub in &subs {
+                        let sub_state = extract_push_sub_state(&sub.location_name);
+                        let sub_wfo = resolve_push_sub_wfo(&sub.county, &sub_state);
                         let matches_county = services::nws::alert_matches_location(
                             &alert.area_desc,
                             &alert.sender_name,
                             &alert.ugc_codes,
                             &sub.county,
-                            "AR",
+                            &sub_state,
                             "",
-                            "LZK",
+                            sub_wfo,
                         );
 
                         let should_send = if sub.alert_scope == "statewide_severe" {
@@ -5418,8 +5543,9 @@ fn spawn_push_alert_dispatcher(state: Arc<AppState>) {
                             continue;
                         }
 
+                        let unit_short = if sub_state == "LA" { "Parish" } else { "Co." };
                         let title = if matches_county {
-                            format!("⚠ {} — {} Co., AR", alert.event, sub.county)
+                            format!("⚠ {} — {} {}, {}", alert.event, sub.county, unit_short, sub_state)
                         } else {
                             format!("⚠ {} (Arkansas)", alert.event)
                         };

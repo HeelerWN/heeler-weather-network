@@ -521,12 +521,9 @@ def engineer_hourly_features(df: pd.DataFrame) -> pd.DataFrame:
     out["target_dew_bias_f"] = out["obs_dew_f"] - out["ens_dew_f"]
     # True gust bias strictly against observed METAR Gxx gusts (never sustained-wind fallback!)
     out["target_gust_bias_mph"] = out["obs_gust_mph"] - out["gust_mph"]
-    # Repair legacy cached parquet rows where NBS q06/q12 values 1..10 hundredths were un-divided
+    # Only repair genuinely un-divided hundredths (>15.0) — NEVER divide exact 1.00"-3.00" storms by 100 twice!
     q_arr = out["precip_in"].to_numpy(dtype=np.float64)
-    legacy_hundredths = (q_arr >= 1.0) & (q_arr <= 15.0) & (np.abs(q_arr - np.round(q_arr)) < 1e-6)
-    if np.any(legacy_hundredths):
-        q_arr = np.where(legacy_hundredths, q_arr / 100.0, q_arr)
-        out["precip_in"] = q_arr
+    out["precip_in"] = np.where(q_arr > 15.0, q_arr / 100.0, q_arr)
     return out
 
 
@@ -732,8 +729,7 @@ def train_daily_heads(dem: OfflineDem):
         sky = float(r["nbs_sky"]) if pd.notna(r.get("nbs_sky")) else 45.0
         pop = float(r["nbs_pop"]) if pd.notna(r.get("nbs_pop")) else 15.0
         qpf = float(r["nbs_qpf"]) if pd.notna(r.get("nbs_qpf")) else 0.0
-        # Repair legacy CSV rows where 1..15 hundredths of an inch were left un-divided
-        if 1.0 <= qpf <= 15.0 and abs(qpf - round(qpf)) < 1e-6:
+        if qpf > 15.0:
             qpf = qpf / 100.0
 
         dt = datetime.strptime(str(r["day"]), "%Y-%m-%d")

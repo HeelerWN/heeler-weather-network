@@ -194,6 +194,7 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
         records.append(
             {
                 "day": rec["day"],
+                "lead": int(rec["lead"]),
                 "ens_high_f": ens_hi,
                 "ens_low_f": ens_lo,
                 "diurnal_range_f": diurnal,
@@ -219,7 +220,7 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
                 "actual_low_f": float(rec["al"]),
                 "target_high_bias_f": float(rec["ah"]) - ens_hi,
                 "target_low_bias_f": float(rec["al"]) - ens_lo,
-                "sample_weight": 4.0,
+                "sample_weight": 1.5,
             }
         )
     df = pd.DataFrame(records)
@@ -245,8 +246,7 @@ def load_baseline_4yr_df(csv_path: Path, dem: OfflineDem) -> pd.DataFrame:
     cloud = raw["nbs_sky"].fillna(raw["gfs_sky"]).fillna(45.0).clip(0.0, 100.0).to_numpy(dtype=np.float64)
     pop = raw["nbs_pop"].fillna(raw["gfs_pop"]).fillna(15.0).clip(0.0, 100.0).to_numpy(dtype=np.float64)
     qpf = raw["nbs_qpf"].fillna(raw["gfs_qpf"]).fillna(0.0).to_numpy(dtype=np.float64)
-    legacy_hundredths = (qpf >= 1.0) & (qpf <= 15.0) & (np.abs(qpf - np.round(qpf)) < 1e-6)
-    qpf = np.clip(np.where(legacy_hundredths, qpf / 100.0, qpf), 0.0, 10.0)
+    qpf = np.clip(np.where(qpf > 15.0, qpf / 100.0, qpf), 0.0, 10.0)
 
     tc = (0.5 * (ens_hi + ens_lo) - 32.0) * (5.0 / 9.0)
     dc = (np.minimum(dew, 0.5 * (ens_hi + ens_lo)) - 32.0) * (5.0 / 9.0)
@@ -414,7 +414,8 @@ def main() -> int:
         raw_mae = float(np.mean(np.abs(obs - raw_base)))
 
         # Match Rust ml_mos.rs lead_scale (Day 1 = 1.0, Day 2 = 0.80, Day 3+ = 0.60)
-        lead_scales = np.where(live_va.get("lead", 1) <= 1, 1.0, np.where(live_va.get("lead", 1) == 2, 0.80, 0.60))
+        leads_arr = live_va["lead"].to_numpy(dtype=np.int32) if "lead" in live_va.columns else np.ones(len(live_va), dtype=np.int32)
+        lead_scales = np.where(leads_arr <= 1, 1.0, np.where(leads_arr == 2, 0.80, 0.60))
         cur_pred = eval_json_model(current_art.get(head_key, {}), X_va) * lead_scales
         cur_mae = float(np.mean(np.abs(obs - (raw_base + cur_pred))))
 

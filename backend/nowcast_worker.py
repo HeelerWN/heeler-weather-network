@@ -537,9 +537,16 @@ def fetch_live_goes_4frames(base_dt: datetime, cache_dir: Path) -> tuple[np.ndar
     lut_path = cache_dir / "goes_mrms256_lut_v1.npz"
     rel_r = rel_c = r0 = r1 = c0 = c1 = None
     if lut_path.exists():
-        z = np.load(lut_path)
-        rel_r, rel_c = z["rel_r"], z["rel_c"]
-        r0, r1, c0, c1 = int(z["r0"]), int(z["r1"]), int(z["c0"]), int(z["c1"])
+        try:
+            with np.load(lut_path) as z:
+                rel_r, rel_c = z["rel_r"].copy(), z["rel_c"].copy()
+                r0, r1, c0, c1 = int(z["r0"]), int(z["r1"]), int(z["c0"]), int(z["c1"])
+        except Exception:
+            try:
+                lut_path.unlink()
+            except OSError:
+                pass
+            rel_r = rel_c = r0 = r1 = c0 = c1 = None
 
     ir_arr = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
     for i, raw in enumerate(ir_raws):
@@ -744,6 +751,12 @@ def main():
         except OSError:
             pass
     for tmpf in img_dir.glob(".nowcast_*.tmp*"):
+        try:
+            if now_ts - tmpf.stat().st_mtime > 600:
+                tmpf.unlink()
+        except OSError:
+            pass
+    for tmpf in out_dir.glob(".goes_mrms256_lut_*.npz"):
         try:
             if now_ts - tmpf.stat().st_mtime > 600:
                 tmpf.unlink()

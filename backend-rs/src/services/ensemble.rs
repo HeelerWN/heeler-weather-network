@@ -633,8 +633,21 @@ pub async fn fetch_point_ensemble(
             break;
         }
         let t_iso = &times[idx];
+        let hr_date = t_iso.get(0..10).unwrap_or("");
+        let hr_num = t_iso.get(11..13).and_then(|h| h.parse::<u32>().ok());
         let bias_corr = avg_bias * (1.0 - (offset as f64 / 18.0)).max(0.0) * 0.65;
-        let w_temp = weights_for(offset, false);
+        // Smooth diurnal weighting: afternoon high weights near 3:30 PM, nocturnal low weights near 3:30 AM
+        let high_phase = (0.5
+            * (1.0
+                + (((hr_num.unwrap_or(12) as f64) - 15.5) * std::f64::consts::PI / 12.0).cos()))
+            .clamp(0.0, 1.0);
+        let w_hi_hr = weights_for_high(offset);
+        let w_lo_hr = weights_for_low(offset);
+        let w_temp: Vec<f64> = w_hi_hr
+            .iter()
+            .zip(w_lo_hr.iter())
+            .map(|(wh, wl)| wh * high_phase + wl * (1.0 - high_phase))
+            .collect();
         let w_pcp = weights_for(offset, true);
 
         let temps = collect_indexed_models_at(hourly_obj, "temperature_2m", idx);
@@ -651,7 +664,31 @@ pub async fn fetch_point_ensemble(
         let wcodes = collect_indexed_models_at(hourly_obj, "weather_code", idx);
         let frz_lvls = collect_indexed_models_at(hourly_obj, "freezing_level_height", idx);
 
-        let (t_min_raw, t_max_raw) = weighted_range_indexed(&temps, &w_temp, 1.0);
+        let has_hr_model_bias =
+            !adaptive.model_high_bias_f.is_empty() && !adaptive.model_low_bias_f.is_empty();
+        let debiased_temps: Vec<(usize, f64)> = temps
+            .iter()
+            .map(|&(mi, v)| {
+                let b_hi = ENSEMBLE_MODELS
+                    .get(mi)
+                    .and_then(|m| adaptive.model_high_bias_f.get(*m))
+                    .copied()
+                    .unwrap_or(0.0);
+                let b_lo = ENSEMBLE_MODELS
+                    .get(mi)
+                    .and_then(|m| adaptive.model_low_bias_f.get(*m))
+                    .copied()
+                    .unwrap_or(0.0);
+                let b = high_phase * b_hi + (1.0 - high_phase) * b_lo;
+                (mi, v - b)
+            })
+            .collect();
+        let ens_temp_raw = weighted_mean_indexed(&temps, &w_temp)
+            .unwrap_or_else(|| temps.first().map(|(_, v)| *v).unwrap_or(55.0));
+        let ens_temp_deb = weighted_mean_indexed(&debiased_temps, &w_temp).unwrap_or(ens_temp_raw);
+        let applied_hr_online_bias = ens_temp_raw - ens_temp_deb;
+        let t_half_raw =
+            weighted_half_spread_indexed(&debiased_temps, &w_temp, ens_temp_deb, 1.0, 5.5);
         let (rh_min_raw, rh_max_raw) = weighted_range_indexed(&rhs, &w_temp, 3.0);
 
         let pcp_vals: Vec<f64> = precips.iter().map(|(_, v)| *v).collect();
@@ -680,11 +717,9 @@ pub async fn fetch_point_ensemble(
         let uv = (uvs.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max) * 10.0).round() / 10.0;
 
         let wcode = dominant_wcode_weighted(&wcodes, &w_pcp);
-        let hr_date = t_iso.get(0..10).unwrap_or("");
-        let hr_num = t_iso.get(11..13).and_then(|h| h.parse::<u32>().ok());
 
-        // Phase 1 Arkansas Hourly & Multi-Hazard ML-MOS v3 calibration (temp, dewpoint/RH, gusts, winter p-type)
-        let ens_temp_mid = weighted_mean_indexed(&temps, &w_temp).unwrap_or(0.5 * (t_min_raw + t_max_raw));
+        // Phase 1 Arkansas Hourly & Multi-Hazard ML-MOS v3 calibration (fed raw un-debiased temps matching training)
+        let ens_temp_mid = ens_temp_raw;
         let ens_dew_mid = weighted_mean_indexed(&dews, &w_temp).unwrap_or(ens_temp_mid - 10.0);
         let clouds_h = collect_indexed_models_at(hourly_obj, "cloud_cover", idx);
         let cloud_est = weighted_mean_indexed(&clouds_h, &w_temp)
@@ -748,10 +783,19 @@ pub async fn fetch_point_ensemble(
         };
         let ml_temp_shift = hr_ml.temp_delta_f * ml_temp_scale;
         let hr_blk = ((hr_num.unwrap_or(12) / 6) as usize).min(3);
-        let hr_diurnal_corr = adaptive.hourly_temp_bias_by_block[hr_blk] * hr_adapt_scale;
-        let net_hr_shift = combine_daily_temp_shift(bias_corr + hr_diurnal_corr, ml_temp_shift);
-        let t_min = (t_min_raw + net_hr_shift).round() as i32;
-        let t_max = ((t_max_raw + net_hr_shift).round() as i32).max(t_min + 1);
+        let block_mean_bias = 0.25 * adaptive.hourly_temp_bias_by_block.iter().sum::<f64>();
+        let hr_diurnal_corr = if has_hr_model_bias {
+            (adaptive.hourly_temp_bias_by_block[hr_blk] - block_mean_bias).clamp(-2.0, 2.0) * hr_adapt_scale
+        } else {
+            adaptive.hourly_temp_bias_by_block[hr_blk] * hr_adapt_scale
+        };
+        let net_hr_shift = combine_daily_temp_shift(
+            applied_hr_online_bias + bias_corr + hr_diurnal_corr,
+            ml_temp_shift,
+        );
+        let t_center_final = ens_temp_raw + net_hr_shift;
+        let t_min = (t_center_final - t_half_raw).round() as i32;
+        let t_max = ((t_center_final + t_half_raw).round() as i32).max(t_min + 1);
 
         // Apply full net temperature shift + ML-MOS v3 calibrated dewpoint shift to hourly RH via Magnus formula
         let rh_shift = if hr_ml.dewpoint_delta_f.abs() > 0.05 || net_hr_shift.abs() > 0.05 {
@@ -955,15 +999,21 @@ pub async fn fetch_point_ensemble(
             })
             .collect();
 
-        // Anchor daily High/Low centers explicitly on the debiased adaptive skill-weighted mean
-        let (hi_raw_min, hi_raw_max) = weighted_range_indexed(&debiased_highs, &w_high, 1.5);
-        let (lo_raw_min, lo_raw_max) = weighted_range_indexed(&debiased_lows, &w_low, 1.5);
-        let hi_center = weighted_mean_indexed(&debiased_highs, &w_high).unwrap_or(0.5 * (hi_raw_min + hi_raw_max));
-        let lo_center = weighted_mean_indexed(&debiased_lows, &w_low).unwrap_or(0.5 * (lo_raw_min + lo_raw_max));
+        // Track raw un-debiased consensus alongside per-model debiased consensus so LightGBM ML-MOS
+        // receives raw inputs matching its training distribution and combine_daily_temp_shift sees the
+        // full online debiasing shift (preventing 2x bias double-correction!).
+        let hi_center_raw = weighted_mean_indexed(&highs, &w_high)
+            .unwrap_or_else(|| highs.first().map(|(_, v)| *v).unwrap_or(58.0));
+        let lo_center_raw = weighted_mean_indexed(&lows, &w_low)
+            .unwrap_or_else(|| lows.first().map(|(_, v)| *v).unwrap_or(38.0));
+        let hi_center = weighted_mean_indexed(&debiased_highs, &w_high).unwrap_or(hi_center_raw);
+        let lo_center = weighted_mean_indexed(&debiased_lows, &w_low).unwrap_or(lo_center_raw);
+        let applied_online_hi_bias = hi_center_raw - hi_center;
+        let applied_online_lo_bias = lo_center_raw - lo_center;
         let mut hi_half = weighted_half_spread_indexed(&debiased_highs, &w_high, hi_center, 1.25, 5.5);
         let mut lo_half = weighted_half_spread_indexed(&debiased_lows, &w_low, lo_center, 1.25, 5.5);
 
-        // Preserve our sharp NBM/adaptive-calibrated center while using true 133-member global ensemble IQR
+        // Preserve our sharp NBM/adaptive-calibrated center while using true 182-member global ensemble IQR
         // strictly to calibrate uncertainty spread width (prevents coarse 0.25°-0.5° global ensembles from
         // re-injecting cold-high / warm-low diurnal bias into Arkansas forecasts).
         if let Some(e133) = ens_by_date.get(date_str) {
@@ -974,10 +1024,10 @@ pub async fn fetch_point_ensemble(
             let lo_half_ens = (0.5 * (e133.low_p75 - e133.low_p25)).clamp(1.0, 6.0);
             lo_half = (lo_half * (1.0 - spread_w) + lo_half_ens * spread_w).max(1.0);
         }
-        let hi_min_f = hi_center - hi_half;
-        let hi_max_f = hi_center + hi_half;
-        let lo_min_f = lo_center - lo_half;
-        let lo_max_f = lo_center + lo_half;
+        let hi_min_f = hi_center_raw - hi_half;
+        let hi_max_f = hi_center_raw + hi_half;
+        let lo_min_f = lo_center_raw - lo_half;
+        let lo_max_f = lo_center_raw + lo_half;
 
         // Group hourly steps by exact calendar date prefix (DST-safe on 23h/25h transition days)
         let mut day_rh_vals = Vec::new();
@@ -1066,9 +1116,10 @@ pub async fn fetch_point_ensemble(
             .unwrap_or_else(|| if p90_sum >= 0.1 { 50.0 } else { 10.0 });
 
         // Apply verified Arkansas ML-MOS (LightGBM) conditional bias & wet-day calibration
+        // Feed raw un-debiased centers matching training distribution.
         let ml_adj = if let Some(mos) = ml_mos.filter(|m| m.is_active()) {
-            let ens_hi_mid = 0.5 * (hi_min_f + hi_max_f);
-            let ens_lo_mid = 0.5 * (lo_min_f + lo_max_f);
+            let ens_hi_mid = hi_center_raw;
+            let ens_lo_mid = lo_center_raw;
             let gfs_hi = highs.iter().find(|(i, _)| *i == 0).map(|(_, v)| *v).unwrap_or(ens_hi_mid);
             let nbm_hi = highs.iter().find(|(i, _)| *i == 1).map(|(_, v)| *v).unwrap_or(ens_hi_mid);
             let gfs_lo = lows.iter().find(|(i, _)| *i == 0).map(|(_, v)| *v).unwrap_or(ens_lo_mid);
@@ -1117,8 +1168,8 @@ pub async fn fetch_point_ensemble(
         } else {
             (regime_hi_raw, regime_lo_raw)
         };
-        let hi_corr = live_bias_hi + regime_hi_corr;
-        let lo_corr = live_bias_lo + regime_lo_corr;
+        let hi_corr = applied_online_hi_bias + live_bias_hi + regime_hi_corr;
+        let lo_corr = applied_online_lo_bias + live_bias_lo + regime_lo_corr;
 
         let hi_shift = combine_daily_temp_shift(hi_corr, ml_adj.high_delta_f);
         let lo_shift = combine_daily_temp_shift(lo_corr, ml_adj.low_delta_f);
@@ -1206,10 +1257,8 @@ pub async fn fetch_point_ensemble(
             .round()
             .clamp(55.0, 96.0) as u8;
 
-        let uv_max = if d_idx == 0 {
-            Some(
-                (uvs.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max) * 10.0).round() / 10.0,
-            )
+        let uv_max = if !uvs.is_empty() {
+            Some((uvs.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max) * 10.0).round() / 10.0)
         } else {
             None
         };
@@ -1434,7 +1483,7 @@ pub async fn fetch_domain_spatial_precip(
                 continue;
             }
             let r_arr = read_f64_vec(h, &format!("rain_{}", m));
-            let s_arr = read_f64_vec(h, &format!("snowfall_{}", m));
+            let s_opt_arr = read_opt_f64_vec(h, &format!("snowfall_{}", m));
             // Keep null temperature slots as None so missing data defaults to 50°F (never 0°F false freezing rain!)
             let t_arr = read_opt_f64_vec(h, &format!("temperature_2m_{}", m));
             let wc_arr = read_f64_vec(h, &format!("weather_code_{}", m));
@@ -1450,7 +1499,8 @@ pub async fn fetch_domain_spatial_precip(
             for i in start_idx..end_idx {
                 let p = p_arr.get(i).copied().unwrap_or(0.0).max(0.0);
                 let r = r_arr.get(i).copied().unwrap_or(0.0).max(0.0);
-                let s = s_arr.get(i).copied().unwrap_or(0.0).max(0.0);
+                let s_opt = s_opt_arr.get(i).copied().flatten().map(|v| v.max(0.0));
+                let s = s_opt.unwrap_or(0.0);
                 let t = t_arr.get(i).copied().flatten().unwrap_or(50.0);
                 let wc = wc_arr.get(i).copied().unwrap_or(0.0) as i32;
                 let pop = pop_arr.get(i).copied().unwrap_or(0.0).round() as u8;
@@ -1459,13 +1509,23 @@ pub async fn fetch_domain_spatial_precip(
                 }
 
                 tot_all += p;
-                if wc == 56 || wc == 57 || wc == 66 || wc == 67 || (t <= 32.0 && (r > 0.0 || (p > 0.0 && s == 0.0))) {
+                if wc == 56 || wc == 57 || wc == 66 || wc == 67 {
                     tot_ice += p;
                 } else if t >= 20.0 && t <= 34.0 && s > 0.0 && r > 0.0 {
                     // Classic Arkansas Fall-Line sleet/mixed zone (20–34°F under shallow warm nose)
                     tot_sleet += p;
                 } else if s > 0.0 {
                     tot_snow += s;
+                } else if t <= 32.0 && p > 0.0 {
+                    if s_opt.is_some() {
+                        // Model explicitly reported 0.0 snow at/below 32°F with liquid precip -> freezing rain
+                        tot_ice += p;
+                    } else if t <= 31.0 {
+                        // Model omits snowfall field (e.g. UKMO): sub-freezing cold air defaults to snow, not fake ice!
+                        tot_snow += p * 10.0;
+                    } else {
+                        tot_sleet += p;
+                    }
                 } else {
                     tot_rain += if r > 0.0 { r } else { p };
                 }
@@ -1504,18 +1564,24 @@ pub async fn fetch_domain_spatial_precip(
             max_worst = wc_max;
         }
 
+        // Normalize multi-model totals to per-model averages before comparing against physical thresholds
+        let n_m = model_totals.len().max(1) as f64;
+        let rain_avg = rain_sum_m / n_m;
+        let snow_avg = snow_sum_m / n_m;
+        let ice_avg = ice_sum_m / n_m;
+        let sleet_avg = sleet_sum_m / n_m;
         // Compare snow in liquid-equivalent inches (~10:1 ratio) against liquid rain so trace snow
         // doesn't mislabel a mostly-rain event as "Snow"!
-        let snow_liq_eq = snow_sum_m * 0.10;
+        let snow_liq_eq = snow_avg * 0.10;
         let dominant_type = if pmax < 0.02 {
             "Dry".into()
-        } else if ice_sum_m >= rain_sum_m * 0.3 && ice_sum_m > 0.05 {
+        } else if ice_avg >= rain_avg * 0.3 && ice_avg > 0.05 {
             "Freezing Rain".into()
-        } else if sleet_sum_m > 0.05 {
+        } else if sleet_avg > 0.05 {
             "Sleet".into()
-        } else if snow_liq_eq > rain_sum_m && snow_sum_m > 0.2 {
+        } else if snow_liq_eq > rain_avg && snow_avg > 0.2 {
             "Snow".into()
-        } else if snow_sum_m > 0.2 && rain_sum_m > 0.1 {
+        } else if snow_avg > 0.2 && rain_avg > 0.1 {
             "Mixed".into()
         } else {
             "Rain".into()
@@ -2275,11 +2341,9 @@ fn weighted_range_indexed(
         return (55.0, 58.0);
     }
     let mean = weighted_mean_indexed(vals, weights).unwrap_or(vals[0].1);
-    let lo = vals.iter().map(|(_, v)| *v).fold(f64::INFINITY, f64::min);
-    let hi = vals.iter().map(|(_, v)| *v).fold(f64::NEG_INFINITY, f64::max);
-    let r_lo = lo.min(mean - min_half_spread);
-    let r_hi = hi.max(mean + min_half_spread);
-    (r_lo, r_hi)
+    let max_half = (min_half_spread * 5.0).max(6.0);
+    let half = weighted_half_spread_indexed(vals, weights, mean, min_half_spread, max_half);
+    (mean - half, mean + half)
 }
 
 pub fn percentile(vals: &[f64], p: f64) -> Option<f64> {
@@ -2515,6 +2579,11 @@ pub fn compute_feels_like_f(temp_f: f64, rh: f64, wind_mph: f64) -> f64 {
         35.74 + 0.6215 * t - 35.75 * v16 + 0.4275 * t * v16
     };
     let noaa_hi = |t: f64, r: f64| -> f64 {
+        // Official NWS Steadman screening + Rothfusz polynomial (valid across ALL RH including <40%!)
+        let simple = 0.5 * (t + 61.0 + (t - 68.0) * 1.2 + r * 0.094);
+        if 0.5 * (simple + t) < 80.0 {
+            return simple.max(t);
+        }
         let mut hi = -42.379 + 2.04901523 * t + 10.14333127 * r
             - 0.22475541 * t * r
             - 0.00683783 * t * t
@@ -2522,7 +2591,7 @@ pub fn compute_feels_like_f(temp_f: f64, rh: f64, wind_mph: f64) -> f64 {
             + 0.00122874 * t * t * r
             + 0.00085282 * t * r * r
             - 0.00000199 * t * t * r * r;
-        // Official NWS Rothfusz low-RH and high-RH boundary adjustments
+        // Official NWS Rothfusz low-RH (<13%) and high-RH (>85%) boundary adjustments
         if r < 13.0 && (80.0..=112.0).contains(&t) {
             hi -= ((13.0 - r) / 4.0) * ((17.0 - (t - 95.0).abs()) / 17.0).max(0.0).sqrt();
         } else if r > 85.0 && (80.0..=87.0).contains(&t) {
@@ -2538,11 +2607,11 @@ pub fn compute_feels_like_f(temp_f: f64, rh: f64, wind_mph: f64) -> f64 {
         let taper = 0.5 * (1.0 + (std::f64::consts::PI * u).cos());
         let wc_delta = (noaa_wc(temp_f, wind_mph) - temp_f).min(0.0);
         temp_f + taper * wc_delta
-    } else if temp_f >= 72.0 && temp_f < 80.0 && rh >= 40.0 {
+    } else if temp_f >= 72.0 && temp_f < 80.0 {
         let u = (temp_f - 72.0) / 8.0;
         let hi_delta = (noaa_hi(80.0, rh) - 80.0).max(0.0);
         temp_f + (u * u) * hi_delta
-    } else if temp_f >= 80.0 && rh >= 40.0 {
+    } else if temp_f >= 80.0 {
         noaa_hi(temp_f, rh)
     } else {
         temp_f

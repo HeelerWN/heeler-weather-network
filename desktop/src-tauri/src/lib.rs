@@ -6,6 +6,7 @@ use config::{is_allowed_server_url, AlertScope, DesktopConfig, DEFAULT_SERVER_UR
 use monitor::{spawn_background_monitor, MonitorRuntime};
 use updater::{check_latest_release, open_release_url, DesktopUpdateInfo, RELEASES_PAGE_URL};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use tauri::{
     image::Image,
@@ -21,6 +22,7 @@ struct SharedDesktopState {
     config: Arc<RwLock<DesktopConfig>>,
     config_dir: PathBuf,
     wake_now: Arc<Notify>,
+    manual_check_requested: Arc<AtomicBool>,
     latest_update: Arc<RwLock<Option<DesktopUpdateInfo>>>,
     update_check_lock: Arc<tokio::sync::Mutex<()>>,
     srv_prod_item: CheckMenuItem<tauri::Wry>,
@@ -108,6 +110,7 @@ fn set_server_url(app: AppHandle, state: State<'_, SharedDesktopState>, url: Str
 
 #[tauri::command]
 fn trigger_alert_check(state: State<'_, SharedDesktopState>) {
+    state.manual_check_requested.store(true, Ordering::SeqCst);
     state.wake_now.notify_one();
 }
 
@@ -206,6 +209,7 @@ pub fn run() {
             let initial_cfg = DesktopConfig::load(&config_dir);
             let config = Arc::new(RwLock::new(initial_cfg.clone()));
             let wake_now = Arc::new(Notify::new());
+            let manual_check_requested = Arc::new(AtomicBool::new(false));
             let latest_update: Arc<RwLock<Option<DesktopUpdateInfo>>> = Arc::new(RwLock::new(None));
             let update_check_lock = Arc::new(tokio::sync::Mutex::new(()));
 
@@ -273,6 +277,7 @@ pub fn run() {
                 config: Arc::clone(&config),
                 config_dir: config_dir.clone(),
                 wake_now: Arc::clone(&wake_now),
+                manual_check_requested: Arc::clone(&manual_check_requested),
                 latest_update: Arc::clone(&latest_update),
                 update_check_lock: Arc::clone(&update_check_lock),
                 srv_prod_item: srv_prod.clone(),
@@ -339,6 +344,7 @@ pub fn run() {
             let cfg_for_menu = Arc::clone(&config);
             let cfg_dir_for_menu = config_dir.clone();
             let wake_for_menu = Arc::clone(&wake_now);
+            let manual_check_for_menu = Arc::clone(&manual_check_requested);
 
             let _tray = TrayIconBuilder::with_id("main-tray")
                 .icon(tray_icon)
@@ -369,6 +375,7 @@ pub fn run() {
                         let _ = app.emit("heeler://open-radar", ());
                     }
                     "check_warnings" => {
+                        manual_check_for_menu.store(true, Ordering::SeqCst);
                         wake_for_menu.notify_one();
                     }
                     "test_notification" => {
@@ -482,6 +489,7 @@ pub fn run() {
                 config: Arc::clone(&config),
                 config_dir: config_dir.clone(),
                 wake_now: Arc::clone(&wake_now),
+                manual_check_requested: Arc::clone(&manual_check_requested),
                 status_menu_item: status_item,
             });
             spawn_background_monitor(app.handle().clone(), runtime);

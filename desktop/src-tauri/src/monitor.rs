@@ -2,6 +2,7 @@ use crate::config::{is_allowed_server_url, AlertScope, DesktopConfig};
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -37,6 +38,7 @@ pub struct MonitorRuntime {
     pub config: Arc<RwLock<DesktopConfig>>,
     pub config_dir: std::path::PathBuf,
     pub wake_now: Arc<Notify>,
+    pub manual_check_requested: Arc<AtomicBool>,
     pub status_menu_item: tauri::menu::MenuItem<tauri::Wry>,
 }
 
@@ -84,7 +86,7 @@ pub fn spawn_background_monitor(app: AppHandle, runtime: Arc<MonitorRuntime>) {
 
             manual_trigger = tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(POLL_INTERVAL_SECS)) => false,
-                _ = runtime.wake_now.notified() => true,
+                _ = runtime.wake_now.notified() => runtime.manual_check_requested.swap(false, Ordering::SeqCst),
             };
         }
     });
@@ -386,6 +388,11 @@ pub fn parse_heeler_alerts(val: &Value) -> Vec<WarningAlert> {
 }
 
 pub fn parse_nws_geojson_alerts(val: &Value) -> Vec<WarningAlert> {
+    const DOMAIN_WFO_TOKENS: &[&str] = &[
+        "little rock", "nws lzk", "tulsa", "nws tsa", "memphis", "nws meg",
+        "shreveport", "nws shv", "springfield", "nws sgf", "jackson", "nws jan",
+        "paducah", "nws pah",
+    ];
     let Some(features) = val.get("features").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
@@ -418,16 +425,7 @@ pub fn parse_nws_geojson_alerts(val: &Value) -> Vec<WarningAlert> {
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let id = normalize_alert_id(
-                props
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| feat.get("id").and_then(|v| v.as_str())),
-                &event,
-                &area_desc,
-                &headline,
-            );
-            let ugc_codes = props
+            let ugc_codes: Vec<String> = props
                 .get("geocode")
                 .and_then(|g| g.get("UGC"))
                 .and_then(|v| v.as_array())
@@ -437,6 +435,24 @@ pub fn parse_nws_geojson_alerts(val: &Value) -> Vec<WarningAlert> {
                         .collect()
                 })
                 .unwrap_or_default();
+            // Filter 7-state NWS direct failover strictly to AR + bordering domain WFOs
+            // so alerts in El Paso / New Orleans / St. Louis never inflate tray counts!
+            let sender_lc = sender_name.to_ascii_lowercase();
+            let in_domain = ugc_codes.iter().any(|u| u.starts_with("AR"))
+                || area_desc.contains(", AR")
+                || DOMAIN_WFO_TOKENS.iter().any(|w| sender_lc.contains(w));
+            if !in_domain && !sender_lc.is_empty() {
+                return None;
+            }
+            let id = normalize_alert_id(
+                props
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| feat.get("id").and_then(|v| v.as_str())),
+                &event,
+                &area_desc,
+                &headline,
+            );
             Some(WarningAlert {
                 id,
                 event,
@@ -483,6 +499,10 @@ fn state_code_from_token(tok: &str) -> Option<&'static str> {
         "LA" | "LOUISIANA" => Some("LA"),
         "TX" | "TEXAS" => Some("TX"),
         "OK" | "OKLAHOMA" => Some("OK"),
+        "IL" | "ILLINOIS" => Some("IL"),
+        "KY" | "KENTUCKY" => Some("KY"),
+        "KS" | "KANSAS" => Some("KS"),
+        "IN" | "INDIANA" => Some("IN"),
         _ => None,
     }
 }
@@ -518,8 +538,15 @@ fn has_word_boundary_match(haystack: &str, needle: &str) -> bool {
             let after_ok = after_idx == h_bytes.len() || !h_bytes[after_idx].is_ascii_alphanumeric();
             if before_ok && after_ok {
                 let tail = &haystack[after_idx..];
-                let first_next = tail.split_whitespace().next().unwrap_or("");
-                if matches!(first_next, "river" | "mountain" | "mountains" | "lake" | "creek" | "valley" | "reservoir") {
+                let first_next = tail
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                if matches!(
+                    first_next,
+                    "river" | "mountain" | "mountains" | "lake" | "creek" | "valley" | "reservoir" | "bayou" | "basin" | "dam" | "national"
+                ) {
                     i += 1;
                     continue;
                 }

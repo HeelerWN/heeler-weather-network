@@ -238,8 +238,14 @@ def _build_or_load_lut(cache_dir: Path, ds, shape_tag: str, out_h: int, out_w: i
     """Build or load cached nearest-neighbor ABI row/col LUT for Arkansas Web-Mercator overlay."""
     lut_path = cache_dir / f"goes_ar_lut_{shape_tag}_{out_h}x{out_w}_v1.npz"
     if lut_path.exists():
-        z = np.load(lut_path)
-        return z["rows"], z["cols"]
+        try:
+            with np.load(lut_path) as z:
+                return z["rows"].copy(), z["cols"].copy()
+        except Exception:
+            try:
+                lut_path.unlink()
+            except OSError:
+                pass
 
     x_arr = np.asarray(ds.variables["x"][:], dtype=np.float64)
     y_arr = np.asarray(ds.variables["y"][:], dtype=np.float64)
@@ -330,16 +336,25 @@ def _render_ir_png(ir_c: np.ndarray, out_path: Path) -> None:
     _atomic_save_png(Image.fromarray(rgba, mode="RGBA"), out_path)
 
 
-def _render_fog_png(btd_c: np.ndarray, ir_c: np.ndarray, out_path: Path, is_daytime: bool = False) -> None:
+def _render_fog_png(
+    btd_c: np.ndarray,
+    ir_c: np.ndarray,
+    out_path: Path,
+    is_daytime: bool = False,
+    vis_albedo: np.ndarray | None = None,
+) -> None:
     """
     Render Low-Cloud Fog & Stratus enhancement using Band 13 - Band 7 BTD.
     - Nighttime: liquid droplets emit less efficiently at 3.9 um -> T13 - T7 >= +1.5°C.
-    - Daytime: solar reflection at 3.9 um makes T7 >> T13 -> T13 - T7 <= -4.0°C (warm tops > -15°C).
+    - Daytime: solar reflection at 3.9 um makes T7 >> T13 -> T13 - T7 <= -4.0°C (warm tops > -15°C),
+      strictly gated on Band 2 visible albedo >= 0.30 so sunny soil/dormant grass never paints as fog!
     """
     h, w = btd_c.shape
     rgba = np.zeros((h, w, 4), dtype=np.uint8)
     if is_daytime:
         low_cloud = np.isfinite(btd_c) & np.isfinite(ir_c) & (ir_c > -15.0) & (btd_c <= -4.0)
+        if vis_albedo is not None and vis_albedo.shape == btd_c.shape:
+            low_cloud &= np.isfinite(vis_albedo) & (vis_albedo >= 0.30)
         strength = np.clip((-btd_c[low_cloud] - 4.0) / 14.0, 0.0, 1.0) if np.any(low_cloud) else None
     else:
         low_cloud = np.isfinite(btd_c) & np.isfinite(ir_c) & (ir_c > -22.0) & (btd_c >= 1.5)
@@ -448,15 +463,17 @@ def _decode_glm_bucket(raws: list[bytes | None], max_points: int = 180) -> tuple
         age_min = round((n_files - 1 - idx) * (5.0 / n_files), 1)
         try:
             with netCDF4.Dataset("glm_hist.nc", memory=raw_g) as dsg:
-                fl_lat = np.asarray(dsg.variables["flash_lat"][:], dtype=np.float32)
-                fl_lon = np.asarray(dsg.variables["flash_lon"][:], dtype=np.float32)
+                fl_lat = np.ma.filled(dsg.variables["flash_lat"][:], np.nan).astype(np.float32)
+                fl_lon = np.ma.filled(dsg.variables["flash_lon"][:], np.nan).astype(np.float32)
                 fl_en = (
-                    np.asarray(dsg.variables["flash_energy"][:], dtype=np.float64)
+                    np.ma.filled(dsg.variables["flash_energy"][:], 0.0).astype(np.float64)
                     if "flash_energy" in dsg.variables
                     else np.zeros_like(fl_lat, dtype=np.float64)
                 )
                 mask = (
-                    (fl_lat >= DOM_SOUTH)
+                    np.isfinite(fl_lat)
+                    & np.isfinite(fl_lon)
+                    & (fl_lat >= DOM_SOUTH)
                     & (fl_lat <= DOM_NORTH)
                     & (fl_lon >= DOM_WEST)
                     & (fl_lon <= DOM_EAST)
@@ -464,10 +481,11 @@ def _decode_glm_bucket(raws: list[bytes | None], max_points: int = 180) -> tuple
                 idxs = np.nonzero(mask)[0]
                 total += int(len(idxs))
                 for i in idxs:
+                    en_val = float(fl_en[i]) * 1e15
                     points.append({
                         "lat": round(float(fl_lat[i]), 4),
                         "lon": round(float(fl_lon[i]), 4),
-                        "energy_fj": round(float(fl_en[i]) * 1e15, 1),
+                        "energy_fj": round(en_val, 1) if math.isfinite(en_val) else 0.0,
                         "age_min": age_min,
                     })
         except Exception:
@@ -606,25 +624,10 @@ def main() -> None:
         except Exception:
             pass
 
-    # 3. Decode Band 7 SWIR (2 km) -> Fog & Low-Stratus BTD = T13 - T7
-    btd_disp = np.full_like(ir_disp, np.nan)
-    btd_grid = np.full_like(ir_grid, np.nan)
-    fog_img_name = None
-    if raw_c07:
-        try:
-            with netCDF4.Dataset("c07.nc", memory=raw_c07) as ds07:
-                sub07 = np.ma.filled(ds07.variables["CMI"][r_min:r_max, c_min:c_max], np.nan).astype(np.float32) - 273.15
-                t07_disp = sub07[rows_2k - r_min, cols_2k - c_min]
-                t07_grid = sub07[qrows - r_min, qcols - c_min]
-                btd_disp = ir_disp - t07_disp
-                btd_grid = ir_grid - t07_grid
-                fog_img_name = f"goes_fog_{stamp}.png"
-                _render_fog_png(btd_disp, ir_disp, img_dir / fog_img_name, is_daytime=is_daytime)
-        except Exception:
-            fog_img_name = None
-
-    # 4. Decode Band 2 Visible (0.5 km, daytime only)
+    # 3. Decode Band 2 Visible (0.5 km, daytime only) FIRST so daytime fog rendering & metrics
+    #    can gate strictly on visible albedo >= 0.30 (eliminates sunny-soil false daytime fog!)
     vis_img_name = None
+    vis_albedo_disp: np.ndarray | None = None
     vis_albedo_grid = np.full((GRID_N, GRID_N), -1.0, dtype=np.float32)
     if raw_c02 and is_daytime:
         try:
@@ -640,13 +643,37 @@ def main() -> None:
                 vis_img_name = f"goes_vis_{stamp}.png"
                 _render_vis_png(vis_disp, sun_elev, img_dir / vis_img_name)
 
-                # Sample Band 2 onto the EXACT same 32x32 equirectangular DOM grid as IR/BTD
-                # (eliminates the 10–15 mile Web-Mercator DISP vs DOM misalignment & east-column crop!)
                 cos_z = max(math.sin(math.radians(sun_elev)), 0.18)
+                vis_albedo_disp = np.clip(vis_disp / cos_z, 0.0, 1.15).astype(np.float32)
+                # Sample Band 2 onto the EXACT same 32x32 equirectangular DOM grid as IR/BTD
                 vis_dom = sub02[qrows_05 - r0_v, qcols_05 - c0_v]
                 vis_albedo_grid = np.clip(vis_dom / cos_z, 0.0, 1.15).astype(np.float32)
         except Exception:
             vis_img_name = None
+            vis_albedo_disp = None
+
+    # 4. Decode Band 7 SWIR (2 km) -> Fog & Low-Stratus BTD = T13 - T7
+    btd_disp = np.full_like(ir_disp, np.nan)
+    btd_grid = np.full_like(ir_grid, np.nan)
+    fog_img_name = None
+    if raw_c07:
+        try:
+            with netCDF4.Dataset("c07.nc", memory=raw_c07) as ds07:
+                sub07 = np.ma.filled(ds07.variables["CMI"][r_min:r_max, c_min:c_max], np.nan).astype(np.float32) - 273.15
+                t07_disp = sub07[rows_2k - r_min, cols_2k - c_min]
+                t07_grid = sub07[qrows - r_min, qcols - c_min]
+                btd_disp = ir_disp - t07_disp
+                btd_grid = ir_grid - t07_grid
+                fog_img_name = f"goes_fog_{stamp}.png"
+                _render_fog_png(
+                    btd_disp,
+                    ir_disp,
+                    img_dir / fog_img_name,
+                    is_daytime=is_daytime,
+                    vis_albedo=vis_albedo_disp,
+                )
+        except Exception:
+            fog_img_name = None
 
     # Render Band 13 Clean IR PNG
     ir_img_name = f"goes_ir_{stamp}.png"
@@ -661,17 +688,18 @@ def main() -> None:
         age_min = round((len(glm_cur_raws) - 1 - idx) * (20.0 / 60.0), 1)
         try:
             with netCDF4.Dataset("glm.nc", memory=raw_g) as dsg:
-                fl_lat = np.asarray(dsg.variables["flash_lat"][:], dtype=np.float32)
-                fl_lon = np.asarray(dsg.variables["flash_lon"][:], dtype=np.float32)
-                fl_en = np.asarray(dsg.variables["flash_energy"][:], dtype=np.float64) if "flash_energy" in dsg.variables else np.zeros_like(fl_lat, dtype=np.float64)
-                mask = (fl_lat >= DOM_SOUTH) & (fl_lat <= DOM_NORTH) & (fl_lon >= DOM_WEST) & (fl_lon <= DOM_EAST)
+                fl_lat = np.ma.filled(dsg.variables["flash_lat"][:], np.nan).astype(np.float32)
+                fl_lon = np.ma.filled(dsg.variables["flash_lon"][:], np.nan).astype(np.float32)
+                fl_en = np.ma.filled(dsg.variables["flash_energy"][:], 0.0).astype(np.float64) if "flash_energy" in dsg.variables else np.zeros_like(fl_lat, dtype=np.float64)
+                mask = np.isfinite(fl_lat) & np.isfinite(fl_lon) & (fl_lat >= DOM_SOUTH) & (fl_lat <= DOM_NORTH) & (fl_lon >= DOM_WEST) & (fl_lon <= DOM_EAST)
                 idxs = np.nonzero(mask)[0]
                 cur_flashes_total += int(len(idxs))
                 for i in idxs:
+                    en_val = float(fl_en[i]) * 1e15
                     lightning_points.append({
                         "lat": round(float(fl_lat[i]), 4),
                         "lon": round(float(fl_lon[i]), 4),
-                        "energy_fj": round(float(fl_en[i]) * 1e15, 1),
+                        "energy_fj": round(en_val, 1) if math.isfinite(en_val) else 0.0,
                         "age_min": age_min,
                     })
         except Exception:
@@ -748,13 +776,16 @@ def main() -> None:
     valid_ir = ir_grid[np.isfinite(ir_grid)]
     clear_ground_ref = float(np.clip(np.percentile(valid_ir, 85) - 6.0, -4.0, 8.0)) if valid_ir.size else 5.0
     ir_cloud = np.clip((clear_ground_ref - np.nan_to_num(ir_grid, nan=15.0)) / 35.0, 0.0, 1.0) * 100.0
+    has_vis_grid = is_daytime and bool(np.any(vis_albedo_grid >= 0.0))
     if is_daytime:
         fog_mask = np.isfinite(btd_grid) & (btd_grid <= -4.0) & (ir_grid > -15.0)
+        if has_vis_grid:
+            fog_mask &= np.isfinite(vis_albedo_grid) & (vis_albedo_grid >= 0.30)
         fog_cloud = np.where(fog_mask, np.clip((-btd_grid - 4.0) / 12.0, 0.0, 1.0) * 95.0, 0.0)
     else:
         fog_mask = np.isfinite(btd_grid) & (btd_grid >= 1.5) & (ir_grid > -22.0)
         fog_cloud = np.where(fog_mask, np.clip((btd_grid - 1.5) / 5.0, 0.0, 1.0) * 95.0, 0.0)
-    if is_daytime and np.any(vis_albedo_grid >= 0.0):
+    if has_vis_grid:
         vis_cloud = np.clip((vis_albedo_grid - 0.16) / 0.44, 0.0, 1.0) * 100.0
         cloud_grid = np.fmax(vis_cloud, np.fmax(ir_cloud, fog_cloud))
     else:
@@ -764,7 +795,10 @@ def main() -> None:
     cold_top_pct = float(np.mean(np.isfinite(ir_grid) & (ir_grid <= -35.0)) * 100.0)
     overshoot_pct = float(np.mean(np.isfinite(ir_grid) & (ir_grid <= -60.0)) * 100.0)
     if is_daytime:
-        fog_stratus_pct = float(np.mean(np.isfinite(btd_grid) & (btd_grid <= -4.5) & (ir_grid > -15.0)) * 100.0)
+        day_fog_stat_mask = np.isfinite(btd_grid) & (btd_grid <= -4.5) & (ir_grid > -15.0)
+        if has_vis_grid:
+            day_fog_stat_mask &= np.isfinite(vis_albedo_grid) & (vis_albedo_grid >= 0.30)
+        fog_stratus_pct = float(np.mean(day_fog_stat_mask) * 100.0)
     else:
         fog_stratus_pct = float(np.mean(np.isfinite(btd_grid) & (btd_grid >= 2.0) & (ir_grid > -22.0)) * 100.0)
     sw_mean = float(np.nanmean(cloud_grid)) if np.any(np.isfinite(cloud_grid)) else 0.0
@@ -783,8 +817,14 @@ def main() -> None:
     cols_05_cached: np.ndarray | None = None
     lut05_path = out_dir / f"goes_ar_lut_05km_{DISP_H}x{DISP_W}_v1.npz"
     if lut05_path.exists():
-        z05 = np.load(lut05_path)
-        rows_05_cached, cols_05_cached = z05["rows"], z05["cols"]
+        try:
+            with np.load(lut05_path) as z05:
+                rows_05_cached, cols_05_cached = z05["rows"].copy(), z05["cols"].copy()
+        except Exception:
+            try:
+                lut05_path.unlink()
+            except OSError:
+                pass
 
     timeline_keys = c13_keys[-MAX_TIMELINE_FRAMES:]
     keep_stamps: set[str] = {stamp}

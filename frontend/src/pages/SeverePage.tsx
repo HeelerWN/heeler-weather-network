@@ -1249,7 +1249,19 @@ export function SeverePage({
       0
     );
     const spcFeats = normalizeSpcFeatures(spcLayer, hazard === 'tornado');
-    const spcMax = spcFeats.reduce((m, f) => Math.max(m, f.dn), 0);
+    const polyTouchesAr = (polys: NormalizedSpcFeature['polygons']): boolean => {
+      if (arPts.some((p) => pointInPolygons(p.lon, p.lat, polys))) return true;
+      for (const poly of polys) {
+        for (const ring of poly) {
+          for (const pt of ring) {
+            const [lon, lat] = pt;
+            if (lat >= 32.95 && lat <= 36.55 && lon >= -94.68 && lon <= -89.60) return true;
+          }
+        }
+      }
+      return false;
+    };
+    const spcMax = spcFeats.reduce((m, f) => (polyTouchesAr(f.polygons) ? Math.max(m, f.dn) : m), 0);
     const label =
       compareMode === 'heeler'
         ? `Heeler Only · AR max ${heelerMax}%`

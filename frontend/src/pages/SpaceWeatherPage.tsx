@@ -87,28 +87,28 @@ function kpBarColor(kp: number): string {
 function auroraBannerStyle(level: string): { box: string; pill: string; pillText: string } {
   if (level === 'likely') {
     return {
-      box: 'border-fuchsia-500/50 bg-gradient-to-br from-fuchsia-950/40 via-slate-900/85 to-emerald-950/40',
-      pill: 'bg-fuchsia-500/25 text-fuchsia-200 border-fuchsia-400/50',
+      box: 'bg-slate-950 border-fuchsia-500/50 bg-gradient-to-br from-fuchsia-950/75 via-slate-900/95 to-emerald-950/75',
+      pill: 'bg-fuchsia-500/25 text-fuchsia-100 border-fuchsia-400/50',
       pillText: 'HIGH ARKANSAS AURORA CHANCE',
     };
   }
   if (level === 'watch') {
     return {
-      box: 'border-emerald-500/45 bg-gradient-to-br from-emerald-950/40 via-slate-900/85 to-cyan-950/35',
-      pill: 'bg-emerald-500/25 text-emerald-200 border-emerald-400/50',
+      box: 'bg-slate-950 border-emerald-500/45 bg-gradient-to-br from-emerald-950/75 via-slate-900/95 to-cyan-950/70',
+      pill: 'bg-emerald-500/25 text-emerald-100 border-emerald-400/50',
       pillText: 'NORTHERN AR HORIZON WATCH',
     };
   }
   if (level === 'low') {
     return {
-      box: 'border-amber-500/40 bg-gradient-to-br from-amber-950/25 via-slate-900/85 to-indigo-950/35',
-      pill: 'bg-amber-500/20 text-amber-200 border-amber-400/45',
+      box: 'bg-slate-950 border-amber-500/40 bg-gradient-to-br from-amber-950/65 via-slate-900/95 to-indigo-950/70',
+      pill: 'bg-amber-500/25 text-amber-100 border-amber-400/50',
       pillText: 'STORM FORECAST IN NEXT 3 DAYS',
     };
   }
   return {
-    box: 'border-indigo-500/30 bg-gradient-to-br from-slate-900/90 via-indigo-950/35 to-slate-900/90',
-    pill: 'bg-indigo-500/20 text-indigo-200 border-indigo-400/35',
+    box: 'bg-slate-950 border-indigo-500/35 bg-gradient-to-br from-slate-900 via-indigo-950/80 to-slate-900',
+    pill: 'bg-indigo-500/25 text-indigo-100 border-indigo-400/45',
     pillText: 'QUIET SOLAR CONDITIONS',
   };
 }

@@ -132,9 +132,10 @@ export function LocationSearch({
   const toggleCurrentFavorite = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!activeFavKey || activeLat == null || activeLon == null || !activeName || !activeState) return;
+    const legacyKey = `${activeName.toLowerCase()}|${activeState.toLowerCase()}`;
     setFavorites((prev) => {
-      if (prev.some((f) => f.key === activeFavKey)) {
-        return prev.filter((f) => f.key !== activeFavKey);
+      if (prev.some((f) => f.key === activeFavKey || f.key === legacyKey)) {
+        return prev.filter((f) => f.key !== activeFavKey && f.key !== legacyKey);
       }
       return [
         {
@@ -174,7 +175,8 @@ export function LocationSearch({
   };
 
   const results = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const rawQ = query.trim().toLowerCase();
+    const q = rawQ.replace(/\s+(?:county|co\.?|parish)$/i, '').trim() || rawQ;
     if (!q) {
       // Show Arkansas primary hubs + key towns by default
       return places.slice(0, 24);

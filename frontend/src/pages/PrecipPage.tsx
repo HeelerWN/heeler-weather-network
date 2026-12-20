@@ -425,8 +425,10 @@ export function PrecipPage({
     // Optional native 3 km NOAA REFS Flash Flood (FFRI) or Heavy Snow Band overlay
     if (showRefs3km && refs3km) {
       const overlayUrl =
-        precipType === 'snow' && refs3km.snow_overlay_url
+        activePrecipType === 'snow'
           ? refs3km.snow_overlay_url
+          : activePrecipType === 'ice' || activePrecipType === 'sleet'
+          ? null
           : refs3km.ffri_overlay_url || refs3km.snow_overlay_url;
       if (overlayUrl) {
         L.imageOverlay(resolveApiUrl(overlayUrl), refs3km.bounds as L.LatLngBoundsExpression, {

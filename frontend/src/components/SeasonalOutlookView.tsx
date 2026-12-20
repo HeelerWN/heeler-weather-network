@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
 import {
   CloudRain,
   Compass,
@@ -397,7 +398,10 @@ export function SeasonalOutlookView({
                 </div>
                 <div className="text-xs font-bold text-slate-900 dark:text-white">
                   {horizon.cpc_temp.category}{' '}
-                  {horizon.cpc_temp.category !== 'Equal Chances' && `(${horizon.cpc_temp.probability_pct}%)`}
+                  {horizon.cpc_temp.category !== 'Equal Chances' &&
+                    horizon.cpc_temp.category !== 'Temporarily Unavailable' &&
+                    horizon.cpc_temp.probability_pct > 0 &&
+                    `(${horizon.cpc_temp.probability_pct}%)`}
                 </div>
                 <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
                   Valid: {horizon.cpc_temp.valid_label}
@@ -463,7 +467,10 @@ export function SeasonalOutlookView({
                 </div>
                 <div className="text-xs font-bold text-slate-900 dark:text-white">
                   {horizon.cpc_precip.category}{' '}
-                  {horizon.cpc_precip.category !== 'Equal Chances' && `(${horizon.cpc_precip.probability_pct}%)`}
+                  {horizon.cpc_precip.category !== 'Equal Chances' &&
+                    horizon.cpc_precip.category !== 'Temporarily Unavailable' &&
+                    horizon.cpc_precip.probability_pct > 0 &&
+                    `(${horizon.cpc_precip.probability_pct}%)`}
                 </div>
                 <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
                   Valid: {horizon.cpc_precip.valid_label}
@@ -623,18 +630,32 @@ export function SeasonalOutlookView({
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] font-mono text-slate-600 dark:text-slate-400 pt-1 border-t border-slate-200/70 dark:border-slate-800">
-                  <span>
-                    {m.prob_above_temp_pct >= 50 ? 'Above Normal Temp: ' : 'Below Normal Temp: '}
-                    <strong className={m.prob_above_temp_pct >= 50 ? 'text-amber-600 dark:text-amber-400' : 'text-sky-600 dark:text-sky-400'}>
-                      {m.prob_above_temp_pct >= 50 ? m.prob_above_temp_pct : Math.max(0, 100 - m.prob_above_temp_pct)}%
-                    </strong>
-                  </span>
-                  <span>
-                    {m.prob_above_precip_pct >= 50 ? 'Above Normal Precip: ' : 'Below Normal Precip: '}
-                    <strong className={m.prob_above_precip_pct >= 50 ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
-                      {m.prob_above_precip_pct >= 50 ? m.prob_above_precip_pct : Math.max(0, 100 - m.prob_above_precip_pct)}%
-                    </strong>
-                  </span>
+                  {(() => {
+                    const belowT = m.prob_below_temp_pct;
+                    const showBelowT = typeof belowT === 'number' && belowT > m.prob_above_temp_pct && belowT >= 40;
+                    const showAboveT = m.prob_above_temp_pct >= 40 && (!showBelowT);
+                    return (
+                      <span>
+                        {showBelowT ? 'Below Normal Temp: ' : showAboveT ? 'Above Normal Temp: ' : 'Temp Lean (Above): '}
+                        <strong className={showBelowT ? 'text-sky-600 dark:text-sky-400' : showAboveT ? 'text-amber-600 dark:text-amber-400' : 'text-slate-700 dark:text-slate-300'}>
+                          {showBelowT ? belowT : m.prob_above_temp_pct}%
+                        </strong>
+                      </span>
+                    );
+                  })()}
+                  {(() => {
+                    const belowP = m.prob_below_precip_pct;
+                    const showBelowP = typeof belowP === 'number' && belowP > m.prob_above_precip_pct && belowP >= 40;
+                    const showAboveP = m.prob_above_precip_pct >= 40 && (!showBelowP);
+                    return (
+                      <span>
+                        {showBelowP ? 'Below Normal Precip: ' : showAboveP ? 'Above Normal Precip: ' : 'Precip Lean (Above): '}
+                        <strong className={showBelowP ? 'text-amber-600 dark:text-amber-400' : showAboveP ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-700 dark:text-slate-300'}>
+                          {showBelowP ? belowP : m.prob_above_precip_pct}%
+                        </strong>
+                      </span>
+                    );
+                  })()}
                 </div>
               </div>
             ))}

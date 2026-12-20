@@ -786,6 +786,8 @@ export interface SeasonalMonthSlice {
   precip_anomaly_pct: number;
   prob_above_temp_pct: number;
   prob_above_precip_pct: number;
+  prob_below_temp_pct?: number;
+  prob_below_precip_pct?: number;
 }
 
 export interface SeasonalHorizonOutlook {

@@ -19,6 +19,7 @@ const AR_COUNTIES_GEOJSON: &str = include_str!("../../data/ar_counties.geojson")
 
 struct CountyPolygon {
     name: String,
+    fips_county: String,
     min_lat: f64,
     max_lat: f64,
     min_lon: f64,
@@ -41,6 +42,12 @@ fn ar_county_polygons() -> &'static [CountyPolygon] {
             let Some(name) = f.pointer("/properties/NAME").and_then(|v| v.as_str()) else {
                 continue;
             };
+            let fips_county = f
+                .pointer("/properties/COUNTY")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
             let Some(geom) = f.get("geometry") else {
                 continue;
             };
@@ -91,6 +98,7 @@ fn ar_county_polygons() -> &'static [CountyPolygon] {
             }
             out.push(CountyPolygon {
                 name: name.to_string(),
+                fips_county,
                 min_lat,
                 max_lat,
                 min_lon,
@@ -130,6 +138,20 @@ pub fn resolve_ar_county_pip(lat: f64, lon: f64) -> Option<String> {
         }
         if c.rings.iter().any(|r| point_in_ring(lon, lat, r)) {
             return Some(c.name.clone());
+        }
+    }
+    None
+}
+
+/// Exact 6-char NWS county UGC FIPS code (`ARC###`) for any of the 75 Arkansas counties.
+pub fn ar_county_ugc_code(county: &str) -> Option<String> {
+    let target = normalize_county_token(county);
+    if target.is_empty() {
+        return None;
+    }
+    for c in ar_county_polygons() {
+        if !c.fips_county.is_empty() && normalize_county_token(&c.name) == target {
+            return Some(format!("ARC{:0>3}", c.fips_county));
         }
     }
     None
@@ -316,6 +338,27 @@ pub fn alert_matches_location(
         return false;
     }
 
+    // Authoritative 6-char county UGC FIPS primary matching for all 75 Arkansas counties (`ARC###`):
+    // Eliminates multi-state WFO collisions (e.g. SHV "Miller; Union" with ARC091 + LAC111 matching Union Co AR)
+    // and generic "Arkansas" word collisions whenever county-level UGC codes are present.
+    if target_state == "AR" {
+        if let Some(expected_ugc) = ar_county_ugc_code(&target) {
+            let has_county_ugcs = ugc_codes.iter().any(|code| {
+                let b = code.trim().as_bytes();
+                b.len() == 6
+                    && b[0].is_ascii_alphabetic()
+                    && b[1].is_ascii_alphabetic()
+                    && b[2].eq_ignore_ascii_case(&b'C')
+                    && b[3..6].iter().all(|d| d.is_ascii_digit())
+            });
+            if has_county_ugcs {
+                return ugc_codes
+                    .iter()
+                    .any(|c| c.trim().eq_ignore_ascii_case(&expected_ugc));
+            }
+        }
+    }
+
     // Fallback WFO state when neither `, ST` nor UGC is present
     let sender_single_state: Option<&'static str> = if sender_lc.contains("little rock") {
         Some("AR")
@@ -347,10 +390,15 @@ pub fn alert_matches_location(
         if norm_head == target {
             return true;
         }
-        // Normalize "st." -> "saint" inside multi-word forecast zones too
-        let hay = area_head
+        // Normalize both "st." and "st " -> "saint " inside multi-word forecast zones too
+        let mut hay = area_head
             .to_ascii_lowercase()
-            .replace("st. ", "saint ")
+            .replace("st. ", "saint ");
+        if let Some(rest) = hay.strip_prefix("st ") {
+            hay = format!("saint {}", rest);
+        }
+        hay = hay
+            .replace(" st ", " saint ")
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
@@ -1729,12 +1777,10 @@ pub async fn fetch_nearby_qc_citizen_obs(
     let mut set = tokio::task::JoinSet::new();
     let mut candidates: Vec<DomainStationObs> = Vec::with_capacity(4);
 
-    let kind_for_id = |id: &str| {
-        if id.starts_with("ARD") {
-            StationKind::GovResearch // Official ARDOT RWIS highway weather station (still QC-vetted!)
-        } else {
-            StationKind::CitizenCwop
-        }
+    let kind_for_id = |_id: &str| {
+        // ARDOT RWIS highway sensors (`ARD##`) sit beside interstate asphalt (radiative heat bias)
+        // and must stay inside the capped non-official pool rather than sharing aspirated USCRN trust.
+        StationKind::CitizenCwop
     };
 
     for (_, meta) in nearby {
@@ -2005,7 +2051,12 @@ pub fn synthesize_spatial_obs_with_topo(
                             if (adj_t - raw_t).abs() >= 0.5 {
                                 out_obs.temp_f = Some(adj_t);
                                 if let Some(dp) = out_obs.dewpoint_f {
-                                    out_obs.dewpoint_f = Some(dp.min(adj_t));
+                                    let clamped_dp = dp.min(adj_t);
+                                    out_obs.dewpoint_f = Some(clamped_dp);
+                                    let new_rh = crate::services::ml_mos::magnus_rh_pct(adj_t, clamped_dp)
+                                        .round()
+                                        .clamp(1.0, 100.0) as u8;
+                                    out_obs.humidity_pct = Some(new_rh);
                                 }
                                 lbl = format!("{} + Topo", lbl);
                             }
@@ -2041,11 +2092,12 @@ pub fn synthesize_spatial_obs_with_topo(
         .take(2)
         .collect();
 
-    // Softened IDW weights: trust / (dist² + 9.0) so a single nearby backyard sensor cannot overwhelm FAA peers.
-    let base_weight = |dist: f64, kind: StationKind| -> f64 {
+    // Softened IDW weights: trust / (dist² + 9.0) so a single nearby backyard or roadside sensor cannot overwhelm FAA peers.
+    let base_weight = |dist: f64, kind: StationKind, station_id: &str| -> f64 {
         let trust = match kind {
             StationKind::FaaAsos => 1.0,
             StationKind::GovResearch => 0.90,
+            StationKind::CitizenCwop if station_id.starts_with("ARD") => 0.35,
             StationKind::CitizenCwop => 0.55,
         };
         trust / (dist * dist + 9.0)
@@ -2054,11 +2106,11 @@ pub fn synthesize_spatial_obs_with_topo(
     let faa_gov_w_sum: f64 = faa_peers
         .iter()
         .chain(gov_peers.iter())
-        .map(|(d, s)| base_weight(*d, s.kind))
+        .map(|(d, s)| base_weight(*d, s.kind, &s.station_id))
         .sum();
     let cwop_w_sum: f64 = cwop_peers
         .iter()
-        .map(|(d, s)| base_weight(*d, s.kind))
+        .map(|(d, s)| base_weight(*d, s.kind, &s.station_id))
         .sum();
 
     // Gate 6b: Official FAA + GovResearch stations ALWAYS hold at least 55% of the station vote
@@ -2093,7 +2145,7 @@ pub fn synthesize_spatial_obs_with_topo(
         .chain(gov_peers.iter())
         .chain(cwop_peers.iter())
     {
-        let mut w = base_weight(*dist, st.kind);
+        let mut w = base_weight(*dist, st.kind, &st.station_id);
         if st.kind == StationKind::CitizenCwop {
             w *= cwop_scale;
         }
@@ -2388,11 +2440,37 @@ pub async fn fetch_latest_afd(client: &Client, user_agent: &str, wfo: &str) -> R
         .json()
         .await?;
 
-    let text = prod
+    let raw_text = prod
         .get("productText")
         .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
+        .unwrap_or_default();
+
+    // Strip leading WMO routing/header lines (`000`, `FXUS64 KLZK`, `AFDLZK`, `Area Forecast Discussion`,
+    // `National Weather Service...`) so raw bulletins never leak into LLM prompts or copy.
+    let mut started = false;
+    let mut cleaned_lines = Vec::new();
+    for line in raw_text.lines() {
+        let t = line.trim();
+        if !started {
+            if t.is_empty()
+                || t == "000"
+                || (t.len() <= 24 && t.starts_with("FXUS"))
+                || (t.len() <= 8 && t.starts_with("AFD") && t.chars().all(|c| c.is_ascii_alphanumeric()))
+                || t.eq_ignore_ascii_case("area forecast discussion")
+                || t.to_ascii_lowercase().starts_with("national weather service")
+                || (t.ends_with("CST") || t.ends_with("CDT")) && t.len() <= 40
+            {
+                continue;
+            }
+            started = true;
+        }
+        cleaned_lines.push(line);
+    }
+    let text = if cleaned_lines.is_empty() {
+        raw_text.to_string()
+    } else {
+        cleaned_lines.join("\n")
+    };
 
     // Trim to first ~3500 chars to keep AI prompt crisp
     Ok(text.chars().take(3500).collect())
@@ -3282,14 +3360,17 @@ pub async fn fetch_nws_heat_wbgt(
         }
     }
 
-    // Current / peak direct-sunlight WBGT over next 12h (respecting uom & excluding past intervals)
-    let wbgt_cutoff = now + ChronoDuration::hours(12);
+    // Current direct-sunlight WBGT (active interval overlapping [now, now+90m], fallback to next 3h;
+    // NEVER report next-12h afternoon peak WBGT as the current 7 AM reading!)
+    let wbgt_now_end = now + ChronoDuration::minutes(90);
+    let wbgt_near_end = now + ChronoDuration::hours(3);
     let wbgt_is_degf = props
         .pointer("/wetBulbGlobeTemperature/uom")
         .and_then(|v| v.as_str())
         .map(|u| u.contains("degF"))
         .unwrap_or(false);
-    let mut peak_wbgt_f: Option<f64> = None;
+    let mut current_wbgt_f: Option<f64> = None;
+    let mut near_wbgt_f: Option<f64> = None;
     if let Some(vals) = props
         .pointer("/wetBulbGlobeTemperature/values")
         .and_then(|v| v.as_array())
@@ -3299,13 +3380,16 @@ pub async fn fetch_nws_heat_wbgt(
                 continue;
             };
             let vt = entry.get("validTime").and_then(|v| v.as_str()).unwrap_or("");
-            if interval_overlaps(vt, now, wbgt_cutoff) {
-                let deg_f = if wbgt_is_degf { raw_v } else { raw_v * 9.0 / 5.0 + 32.0 };
-                let f = (deg_f * 10.0).round() / 10.0;
-                peak_wbgt_f = Some(peak_wbgt_f.map(|p| p.max(f)).unwrap_or(f));
+            let deg_f = if wbgt_is_degf { raw_v } else { raw_v * 9.0 / 5.0 + 32.0 };
+            let f = (deg_f * 10.0).round() / 10.0;
+            if current_wbgt_f.is_none() && interval_overlaps(vt, now, wbgt_now_end) {
+                current_wbgt_f = Some(f);
+            } else if near_wbgt_f.is_none() && interval_overlaps(vt, now, wbgt_near_end) {
+                near_wbgt_f = Some(f);
             }
         }
     }
+    let peak_wbgt_f = current_wbgt_f.or(near_wbgt_f);
 
     let hr_lbl = max_hr.map(|l| heat_risk_label(l).to_string());
     let out = (max_hr, hr_lbl, peak_wbgt_f);

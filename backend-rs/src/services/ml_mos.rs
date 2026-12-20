@@ -563,8 +563,12 @@ impl MlMosEngine {
 
         let temp_delta_f = art.hourly_temp_bias_model.eval(&x_hr);
         let dewpoint_delta_f = art.hourly_dewpoint_bias_model.eval(&x_hr);
-        let gust_delta_mph = if gust >= 10.0 || wind >= 6.0 {
-            art.hourly_gust_bias_model.eval(&x_hr)
+        // ASOS METARs only emit Gxx gust tokens when gusts reach ~18.5-21 mph and exceed sustained wind by >=10 kt.
+        // Smoothly gate the gust head to truly gusty/breezy regimes (>=18-23 mph gust or >=12-16 mph sustained) so
+        // truncated-sample selection bias never inflates calm/light afternoon winds by +5 to +9 mph.
+        let gust_gate = ((gust - 18.0) / 5.0).max((wind - 12.0) / 4.0).clamp(0.0, 1.0);
+        let gust_delta_mph = if gust_gate > 0.0 {
+            art.hourly_gust_bias_model.eval(&x_hr) * gust_gate
         } else {
             0.0
         };

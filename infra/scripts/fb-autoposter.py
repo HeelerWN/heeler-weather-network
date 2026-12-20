@@ -200,8 +200,9 @@ def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 txt = (data.get("message", {}).get("content") or "").strip()
-                # Strip any leaked <think>...</think> reasoning blocks
-                txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL).strip()
+                # Strip any leaked <think>...</think> reasoning blocks (including unclosed <think>)
+                txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL)
+                txt = re.sub(r"<think>.*$", "", txt, flags=re.DOTALL).strip()
                 if not txt or len(txt) < 40:
                     continue
                 # Reject truncated mid-sentence outputs when num_predict was exhausted
@@ -213,16 +214,27 @@ def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens
                     else:
                         print(f"[fb-poster] Ollama {model} truncated mid-sentence (done_reason=length); retrying fallback.", file=sys.stderr)
                         continue
-                # Clean accidental markdown headings/code fences for Facebook readability
+                # Clean accidental markdown headings/code fences and raw SPC acronyms for Facebook readability
                 txt = re.sub(r"^```[a-zA-Z]*\n?|```$", "", txt).strip()
                 txt = re.sub(r"\*\*(.+?)\*\*", r"\1", txt)
                 txt = re.sub(r"^#+\s*", "", txt, flags=re.MULTILINE)
-                # Verify final non-URL line ends cleanly (never publish a dangling mid-word fragment like "Fore")
-                last_line = [ln.strip() for ln in txt.splitlines() if ln.strip()][-1]
-                if "http" not in last_line and last_line[-1] not in ".!?)°\"'":
-                    last_end = max(txt.rfind("."), txt.rfind("!"), txt.rfind("?"))
-                    if last_end >= 40:
-                        txt = txt[: last_end + 1].strip()
+                txt = re.sub(r"\bMRGL\b", "Marginal Risk", txt)
+                txt = re.sub(r"\bSLGT\b", "Slight Risk", txt)
+                txt = re.sub(r"\bENH\b", "Enhanced Risk", txt)
+                txt = re.sub(r"\bMDT\b", "Moderate Risk", txt)
+                # Verify final non-URL prose line ends cleanly without chopping URLs like heelerwn.com/severe or emojis
+                raw_lines = txt.splitlines()
+                url_tail: list[str] = []
+                while raw_lines and (not raw_lines[-1].strip() or "http" in raw_lines[-1] or "heelerwn.com" in raw_lines[-1]):
+                    url_tail.insert(0, raw_lines.pop())
+                prose = "\n".join(raw_lines).strip()
+                if prose:
+                    last_ch = prose[-1]
+                    if last_ch not in ".!?)°\"'%" and ord(last_ch) < 128:
+                        last_end = max(prose.rfind("."), prose.rfind("!"), prose.rfind("?"))
+                        if last_end >= 40:
+                            prose = prose[: last_end + 1].strip()
+                txt = "\n".join([p for p in [prose, "\n".join(url_tail).strip()] if p]).strip()
                 return txt
         except Exception as exc:
             print(f"[fb-poster] Ollama {model} at {base} skipped: {exc}", file=sys.stderr)
@@ -1441,6 +1453,7 @@ def build_morning_post() -> tuple[str, Path]:
     best_spc_cat = "NONE"
     best_sev_headline = "No significant severe weather expected"
     valid_hubs = 0
+    valid_hub_data: dict[str, dict[str, Any]] = {}
     for hid, name, _, _ in REGIONAL_HUBS:
         h = hub_data.get(hid)
         if not h:
@@ -1451,6 +1464,7 @@ def build_morning_post() -> tuple[str, Path]:
         if td.get("high_min_f") is None or td.get("low_min_f") is None:
             continue
         valid_hubs += 1
+        valid_hub_data[hid] = h
         cur = h.get("current") or {}
         hi = round((float(td["high_min_f"]) + float(td.get("high_max_f", td["high_min_f"]))) / 2)
         lo = round((float(td["low_min_f"]) + float(td.get("low_max_f", td["low_min_f"]))) / 2)
@@ -1469,7 +1483,7 @@ def build_morning_post() -> tuple[str, Path]:
     if valid_hubs == 0:
         raise RuntimeError(f"All local /api/home hub payloads were stale or missing for {today_iso}")
 
-    lr_home = hub_data.get("little-rock-ar") or next(iter(hub_data.values()))
+    lr_home = valid_hub_data.get("little-rock-ar") or next(iter(valid_hub_data.values()))
     facts_lines.append(f"Statewide Max Official SPC Severe Outlook: {best_spc_cat} — {best_sev_headline}")
     facts_lines.append("Required link at end: https://heelerwn.com/")
 
@@ -1491,8 +1505,22 @@ def build_morning_post() -> tuple[str, Path]:
     elif "heelerwn.com" not in ai_text:
         ai_text += "\n\nLive radar & town-by-town forecast: https://heelerwn.com/"
 
-    img_path = render_morning_graphic(hub_data, PREVIEW_DIR / "fb_morning_latest.png")
+    img_path = render_morning_graphic(valid_hub_data, PREVIEW_DIR / "fb_morning_latest.png")
     return ai_text, img_path
+
+
+def _active_convective_base_date() -> dt.date:
+    """Exact SPC convective day anchor (rolls cleanly at 10:00 UTC = 4 AM CST / 5 AM CDT)."""
+    return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=10)).date()
+
+
+def compute_severe_coarse_sig(cand: tuple[int, str, dict[str, Any], bool, str]) -> str:
+    rank, _sig, payload_c, is_ext_c, mode_lbl = cand
+    if is_ext_c:
+        return f"ext:{payload_c.get('date')}:r{rank}"
+    day_num = int(payload_c.get("outlook_day") or (3 if "3" in mode_lbl else 2 if "2" in mode_lbl else 1))
+    target_d = _active_convective_base_date() + dt.timedelta(days=day_num - 1)
+    return f"d{day_num}:{target_d.isoformat()}:r{rank}"
 
 
 def evaluate_severe_candidate() -> tuple[int, str, dict[str, Any], bool, str] | None:
@@ -1564,9 +1592,9 @@ def build_severe_post(
     else:
         day_num = int(payload.get("outlook_day") or (3 if "3" in mode_label else 2 if "2" in mode_label else 1))
         # Compute exact valid convective day weekday/date so LLM NEVER hallucinates the wrong weekday!
-        now_utc = dt.datetime.now(dt.timezone.utc)
-        base_ct = now_ct.date() - dt.timedelta(days=1 if now_utc.hour < 10 else 0)
+        base_ct = _active_convective_base_date()
         target_d = base_ct + dt.timedelta(days=day_num - 1)
+        sig = compute_severe_coarse_sig(cand)
         target_label = target_d.strftime("%A, %B %-d, %Y")
         ar_pts = [p for p in (payload.get("points") or []) if p.get("in_arkansas", True)]
         top_cat = max(ar_pts, key=lambda p: SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0), default={}).get("spc_category", "NONE")
@@ -1982,8 +2010,8 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
                 elapsed = now_ts - float(state.get("last_severe_ts", 0))
                 min_cd = 24 * 3600 if is_ext_c else 6 * 3600
                 upgraded = rank > int(state.get("last_severe_rank", 0))
-                # Use coarse signature (tier/date, not volatile 5% wobble) to prevent midnight flapping
-                coarse_sig = f"ext:{payload_c.get('date')}:r{rank}" if is_ext_c else f"d{payload_c.get('outlook_day')}:r{rank}"
+                # Use coarse signature with exact target date (not volatile 5% wobble or dateless d1:r2)
+                coarse_sig = compute_severe_coarse_sig(cand)
                 if quiet_ok and (elapsed >= min_cd or upgraded) and coarse_sig != state.get("last_severe_sig"):
                     res = build_severe_post(force_preview=False, precomputed=cand)
                     if res is not None:
@@ -2027,7 +2055,7 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
                     save_state(state)
             except Exception as exc:
                 print(f"[fb-poster] Santa Dec 23 post error: {exc}", file=sys.stderr)
-    elif now_ct.month == 12 and now_ct.day == 24 and 9 <= now_ct.hour <= 20:
+    elif not non_alert_posted and now_ct.month == 12 and now_ct.day == 24 and 9 <= now_ct.hour <= 20:
         if int(state.get("last_santa_dec24_year") or 0) != now_ct.year:
             try:
                 msg, img = build_santa_post(24)

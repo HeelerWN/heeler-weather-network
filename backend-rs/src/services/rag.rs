@@ -48,7 +48,12 @@ impl MeteorologyRag {
                         })
                         .ok();
                     if let Some(iter) = rows {
-                        let chunks: Vec<RagChunk> = iter.filter_map(|r| r.ok()).collect();
+                        // Exclude frozen historical AFD rows from RAG retrieval so stale past-date synoptic
+                        // forecasts never contaminate live AI briefings (fresh live AFD is injected directly).
+                        let chunks: Vec<RagChunk> = iter
+                            .filter_map(|r| r.ok())
+                            .filter(|c| !c.id.starts_with("afd-"))
+                            .collect();
                         if !chunks.is_empty() {
                             info!(
                                 "Loaded Arkansas Meteorology RAG knowledge base: {} chunks from {:?}",
@@ -97,6 +102,18 @@ impl MeteorologyRag {
         daypart: &str,
         top_k: usize,
     ) -> Vec<RagChunk> {
+        self.retrieve_for_forecast_with_low(loc, today, severe, daypart, today.low_min_f, top_k)
+    }
+
+    pub fn retrieve_for_forecast_with_low(
+        &self,
+        loc: &LocationSpec,
+        today: &DailyForecast,
+        severe: &SevereSummaryCard,
+        daypart: &str,
+        effective_low_f: i32,
+        top_k: usize,
+    ) -> Vec<RagChunk> {
         if self.chunks.is_empty() || top_k == 0 {
             return Vec::new();
         }
@@ -135,7 +152,7 @@ impl MeteorologyRag {
             keywords.extend(["warm nose", "sleet", "snow", "arctic", "refreeze"]);
         }
 
-        if today.low_min_f <= 34 {
+        if effective_low_f <= 34 {
             active_regimes.push(("frost", 2.8));
             active_regimes.push(("freeze", 2.8));
             active_regimes.push(("temperature", 2.0));
@@ -213,29 +230,65 @@ impl MeteorologyRag {
     }
 
     pub fn retrieve_by_keywords(&self, query: &str, top_k: usize) -> String {
-        let words: Vec<String> = query
+        use std::collections::HashSet;
+        const STOPWORDS: &[&str] = &[
+            "arkansas", "the", "and", "for", "with", "from", "day", "days", "weather",
+            "pattern", "outlook", "model", "models", "spread", "track", "signal", "near",
+            "across", "noaa", "cpc", "live", "today", "tonight", "this", "that", "into",
+            "over", "high", "low", "max", "min", "avg", "extended", "season", "active",
+        ];
+        let stop: HashSet<&str> = STOPWORDS.iter().copied().collect();
+        let query_words: Vec<String> = query
             .to_lowercase()
             .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| w.len() >= 3)
+            .filter(|w| w.len() >= 2 && !stop.contains(w))
             .map(|w| w.to_string())
             .collect();
+        if query_words.is_empty() {
+            return String::new();
+        }
+        let is_extended_sev = query.to_ascii_lowercase().contains("hslc")
+            || query.to_ascii_lowercase().contains("supercell");
         let mut scored: Vec<(f64, &RagChunk)> = self
             .chunks
             .iter()
+            .filter(|c| !c.id.starts_with("afd-"))
+            .filter(|c| !(is_extended_sev && c.id.contains("refs")))
             .map(|chunk| {
-                let hay = format!("{} {} {}", chunk.topic, chunk.regimes.join(" "), chunk.content).to_lowercase();
+                let topic_tokens: HashSet<String> = chunk
+                    .topic
+                    .to_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .map(|w| w.to_string())
+                    .collect();
+                let regime_tokens: HashSet<String> = chunk
+                    .regimes
+                    .iter()
+                    .flat_map(|r| r.split(|c: char| !c.is_alphanumeric()))
+                    .filter(|w| !w.is_empty())
+                    .map(|w| w.to_lowercase())
+                    .collect();
+                let content_tokens: HashSet<String> = chunk
+                    .content
+                    .to_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .map(|w| w.to_string())
+                    .collect();
                 let mut score = 0.0;
-                for w in &words {
-                    if hay.contains(w.as_str()) {
-                        score += 1.5;
+                for w in &query_words {
+                    if regime_tokens.contains(w.as_str()) {
+                        score += 3.0;
+                    } else if topic_tokens.contains(w.as_str()) {
+                        score += 2.2;
+                    } else if content_tokens.contains(w.as_str()) {
+                        score += 1.2;
                     }
-                }
-                if chunk.id.starts_with("afd-") {
-                    score *= 0.7;
                 }
                 (score, chunk)
             })
-            .filter(|(s, _)| *s > 0.0)
+            .filter(|(s, _)| *s >= 2.2)
             .collect();
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         let top: Vec<RagChunk> = scored.into_iter().take(top_k).map(|(_, c)| c.clone()).collect();

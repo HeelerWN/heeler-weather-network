@@ -783,7 +783,11 @@ pub struct SeasonalMonthSlice {
     pub total_precip_in: f64,
     pub precip_anomaly_pct: i32,
     pub prob_above_temp_pct: u8,
+    #[serde(default)]
+    pub prob_below_temp_pct: u8,
     pub prob_above_precip_pct: u8,
+    #[serde(default)]
+    pub prob_below_precip_pct: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -208,7 +208,10 @@ function loadArkansasPlaces(): Promise<ArPlaceEntry[]> {
   if (!cachedPlacesPromise) {
     cachedPlacesPromise = import('./data/arkansasPlaces')
       .then((m) => m.ARKANSAS_PLACES)
-      .catch(() => []);
+      .catch(() => {
+        cachedPlacesPromise = null;
+        return [];
+      });
   }
   return cachedPlacesPromise;
 }
@@ -226,18 +229,25 @@ function resolveSlugPlaceIn(places: ArPlaceEntry[], slug: string): ArPlaceEntry 
   return best;
 }
 
+// Synced 1:1 with all 49 backend domain_locations() in backend-rs/src/config.rs
 const KNOWN_PRIMARY_HUB_SLUGS = new Set([
-  'beebe-ar', 'little-rock-ar', 'fayetteville-ar', 'fort-smith-ar', 'jonesboro-ar',
-  'conway-ar', 'bentonville-ar', 'hot-springs-ar', 'pine-bluff-ar', 'texarkana-ar',
-  'el-dorado-ar', 'harrison-ar', 'russellville-ar', 'searcy-ar', 'rogers-ar',
-  'springdale-ar', 'north-little-rock-ar', 'west-memphis-ar', 'paragould-ar',
-  'cabot-ar', 'bryant-ar', 'benton-ar', 'mountain-home-ar', 'batesville-ar',
-  'blytheville-ar', 'forrest-city-ar', 'helena-west-helena-ar', 'stuttgart-ar',
-  'arkadelphia-ar', 'camden-ar', 'magnolia-ar', 'monticello-ar', 'crossett-ar',
-  'mena-ar', 'siloam-springs-ar', 'clarksville-ar', 'morrilton-ar', 'van-buren-ar',
-  'memphis-tn', 'shreveport-la', 'springfield-mo', 'branson-mo', 'poplar-bluff-mo',
-  'joplin-mo', 'monroe-la', 'greenville-ms', 'tupelo-ms', 'texarkana-tx', 'muskogee-ok',
+  'beebe-ar', 'little-rock-ar', 'north-little-rock-ar', 'conway-ar', 'searcy-ar',
+  'cabot-ar', 'jacksonville-ar', 'benton-ar', 'heber-springs-ar', 'morrilton-ar',
+  'hot-springs-ar', 'malvern-ar', 'arkadelphia-ar', 'mena-ar', 'de-queen-ar',
+  'hope-ar', 'texarkana-ar', 'camden-ar', 'magnolia-ar', 'el-dorado-ar',
+  'pine-bluff-ar', 'stuttgart-ar', 'monticello-ar', 'crossett-ar', 'helena-ar',
+  'forrest-city-ar', 'west-memphis-ar', 'jonesboro-ar', 'paragould-ar', 'blytheville-ar',
+  'pocahontas-ar', 'batesville-ar', 'mountain-home-ar', 'harrison-ar', 'russellville-ar',
+  'clarksville-ar', 'fort-smith-ar', 'van-buren-ar', 'fayetteville-ar', 'springdale-ar',
+  'rogers-ar', 'bentonville-ar', 'siloam-springs-ar',
+  'memphis-tn', 'shreveport-la', 'branson-mo', 'springfield-mo', 'greenville-ms', 'muskogee-ok',
 ]);
+
+function normalizePrimaryHubSlug(slug: string | null): string | null {
+  if (!slug) return null;
+  if (slug === 'helena-west-helena-ar') return 'helena-ar';
+  return KNOWN_PRIMARY_HUB_SLUGS.has(slug) ? slug : null;
+}
 
 function hasExplicitUrlLocation(): boolean {
   if (typeof window === 'undefined') return false;
@@ -349,21 +359,22 @@ export function App() {
   const [geoInitPending, setGeoInitPending] = useState<boolean>(
     () => !INIT_HAS_URL_LOC && !DEFAULT_SAVED
   );
+  const initialWeatherSlugRef = useRef<string | null>(parseWeatherPathSlug());
   const [slugInitPending, setSlugInitPending] = useState<boolean>(() => {
-    const slug = parseWeatherPathSlug();
-    return Boolean(slug && !KNOWN_PRIMARY_HUB_SLUGS.has(slug));
+    const slug = initialWeatherSlugRef.current;
+    return Boolean(slug && !normalizePrimaryHubSlug(slug));
   });
   const [selectedLoc, setSelectedLoc] = useState<string>(() => {
     if (typeof window !== 'undefined') {
-      const slug = parseWeatherPathSlug();
-      if (slug && KNOWN_PRIMARY_HUB_SLUGS.has(slug)) {
-        return slug;
+      const hub = normalizePrimaryHubSlug(initialWeatherSlugRef.current);
+      if (hub) {
+        return hub;
       }
       const l = new URLSearchParams(window.location.search).get('loc');
-      if (l) return l;
+      if (l) return normalizePrimaryHubSlug(l.toLowerCase()) || l;
     }
     if (!INIT_HAS_URL_LOC && DEFAULT_SAVED?.kind === 'hub') {
-      return DEFAULT_SAVED.hubId;
+      return normalizePrimaryHubSlug(DEFAULT_SAVED.hubId) || DEFAULT_SAVED.hubId;
     }
     return 'beebe-ar';
   });
@@ -585,6 +596,8 @@ export function App() {
   // Keep browser URL cleanly synced (clean SEO paths on web, query params inside Tauri desktop)
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    // Never overwrite the landing URL before lazy /weather/<slug> or Edge geo-hint resolution finishes!
+    if (slugInitPending || geoInitPending) return;
     if (isDesktopApp) {
       const sp = new URLSearchParams();
       if (customCoords) {
@@ -592,6 +605,7 @@ export function App() {
         sp.set('lon', customCoords.lon.toFixed(4));
         if (customCoords.label) sp.set('label', customCoords.label);
         if (customCoords.county) sp.set('county', customCoords.county);
+        if (customCoords.state) sp.set('state', customCoords.state);
       } else if (selectedLoc !== 'beebe-ar') {
         sp.set('loc', selectedLoc);
       }
@@ -609,7 +623,8 @@ export function App() {
       if (customCoords) {
         if (customCoords.label) {
           const slug = slugifyPlace(customCoords.label, customCoords.state || 'AR');
-          if (KNOWN_PRIMARY_HUB_SLUGS.has(slug)) {
+          const curPathSlug = parseWeatherPathSlug();
+          if (KNOWN_PRIMARY_HUB_SLUGS.has(slug) || (curPathSlug && curPathSlug === slug)) {
             nextPath = `/weather/${slug}`;
           } else {
             sp.set('lat', customCoords.lat.toFixed(4));
@@ -863,7 +878,7 @@ export function App() {
   // Lazily resolve non-hub /weather/<slug> URLs via dynamic arkansasPlaces chunk (saves 196 KB off initial Home bundle)
   useEffect(() => {
     if (!slugInitPending) return;
-    const slug = parseWeatherPathSlug();
+    const slug = initialWeatherSlugRef.current || parseWeatherPathSlug();
     if (!slug) {
       setSlugInitPending(false);
       return;
@@ -873,8 +888,9 @@ export function App() {
       .then((places) => {
         if (cancelled) return;
         const place = resolveSlugPlaceIn(places, slug);
-        if (place?.hubId) {
-          setSelectedLoc(place.hubId);
+        const normalizedHub = place?.hubId ? normalizePrimaryHubSlug(place.hubId) : null;
+        if (normalizedHub) {
+          setSelectedLoc(normalizedHub);
         } else if (place) {
           setCustomCoords({
             lat: place.lat,
@@ -945,7 +961,7 @@ export function App() {
     setHomeLoading(true);
     setHomeError(null);
     const req = customCoords
-      ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover, false, customCoords.label, customCoords.county)
+      ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover, false, customCoords.label, customCoords.county, customCoords.state)
       : api.home(selectedLoc, simulateFailover);
     req
       .then((d) => {
@@ -984,7 +1000,7 @@ export function App() {
     let cancelled = false;
     const refreshSilent = () => {
       const req = customCoords
-        ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover, false, customCoords.label, customCoords.county)
+        ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover, false, customCoords.label, customCoords.county, customCoords.state)
         : api.home(selectedLoc, simulateFailover, false);
       req
         .then((d) => {
@@ -1071,7 +1087,7 @@ export function App() {
         precipData.precip_type === precipType
     );
     const lastTs = tabLastFetchRef.current[cacheKey] ?? 0;
-    if (!samePrecipCached || Date.now() - lastTs >= 300_000 || tabRetryNonce > 0) {
+    if (!samePrecipCached || Date.now() - lastTs >= 300_000) {
       load(samePrecipCached);
     }
     if (!tabVisible) return () => { cancelled = true; setPrecipLoading(false); };
@@ -1133,7 +1149,7 @@ export function App() {
         ? Boolean(severeExtendedData && severeExtendedData.days.length > 0)
         : Boolean(severeData && (severeData.outlook_day ?? 1) === severeDay);
     const lastTs = tabLastFetchRef.current[cacheKey] ?? 0;
-    if (!sameDayCached || Date.now() - lastTs >= 300_000 || tabRetryNonce > 0) {
+    if (!sameDayCached || Date.now() - lastTs >= 300_000) {
       load(sameDayCached);
     }
     if (!tabVisible) return () => { cancelled = true; setSevereLoading(false); };
@@ -1155,7 +1171,7 @@ export function App() {
     const load = (silent: boolean) => {
       if (!silent) setLongRangeLoading(true);
       const req = customCoords
-        ? api.longRangeByCoords(customCoords.lat, customCoords.lon, simulateFailover, false, customCoords.label, customCoords.county)
+        ? api.longRangeByCoords(customCoords.lat, customCoords.lon, simulateFailover, false, customCoords.label, customCoords.county, customCoords.state)
         : api.longRange(selectedLoc, simulateFailover);
       req
         .then((d) => {
@@ -1180,7 +1196,7 @@ export function App() {
           : longRangeData.location.id === selectedLoc)
     );
     const lastTs = tabLastFetchRef.current[cacheKey] ?? 0;
-    if (!sameLocCached || Date.now() - lastTs >= 900_000 || longRangeRetryNonce > 0) {
+    if (!sameLocCached || Date.now() - lastTs >= 900_000) {
       load(sameLocCached);
     }
     if (!tabVisible) return () => { cancelled = true; setLongRangeLoading(false); };
@@ -1215,7 +1231,7 @@ export function App() {
         });
     };
     const lastTs = tabLastFetchRef.current[cacheKey] ?? 0;
-    if (!seasonalData || Date.now() - lastTs >= 1_800_000 || seasonalRetryNonce > 0) {
+    if (!seasonalData || Date.now() - lastTs >= 1_800_000) {
       load(Boolean(seasonalData));
     }
     if (!tabVisible) return () => { cancelled = true; setSeasonalLoading(false); };
@@ -1254,7 +1270,7 @@ export function App() {
         });
     };
     const lastTs = tabLastFetchRef.current.drought ?? 0;
-    if (!droughtLoadedRef.current || Date.now() - lastTs >= 1_800_000 || tabRetryNonce > 0) {
+    if (!droughtLoadedRef.current || Date.now() - lastTs >= 1_800_000) {
       load(droughtLoadedRef.current);
     }
     if (!tabVisible) return () => { cancelled = true; setDroughtLoading(false); };
@@ -1293,7 +1309,7 @@ export function App() {
         });
     };
     const lastTs = tabLastFetchRef.current.wildfire ?? 0;
-    if (!wildfireLoadedRef.current || Date.now() - lastTs >= 1_800_000 || tabRetryNonce > 0) {
+    if (!wildfireLoadedRef.current || Date.now() - lastTs >= 1_800_000) {
       load(wildfireLoadedRef.current);
     }
     if (!tabVisible) return () => { cancelled = true; setWildfireLoading(false); };
@@ -1325,7 +1341,7 @@ export function App() {
         });
     };
     const lastTs = tabLastFetchRef.current[cacheKey] ?? 0;
-    if (!spaceWeatherData || Date.now() - lastTs >= 300_000 || tabRetryNonce > 0) {
+    if (!spaceWeatherData || Date.now() - lastTs >= 300_000) {
       load(Boolean(spaceWeatherData));
     }
     if (!tabVisible) return () => { cancelled = true; setSpaceWeatherLoading(false); };
@@ -1362,7 +1378,7 @@ export function App() {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [desktopServerReady, activeTab, tabVisible]);
+  }, [desktopServerReady, activeTab, tabVisible, tabRetryNonce]);
 
   const currentLocObj = locations.find((l) => l.id === selectedLoc);
   const locationLabel = homeData
@@ -1852,7 +1868,7 @@ export function App() {
                 detail="Blending 8 physics & dual-AI models, 182-member ensembles, live Arkansas ASOS/ARDOT stations, and local AI briefing..."
               />
             ) : homeError && !homeData ? (
-              <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 text-sm text-rose-300">
+              <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 text-sm text-rose-700 dark:text-rose-300">
                 Failed to load forecast: {homeError}
               </div>
             ) : (

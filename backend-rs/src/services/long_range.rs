@@ -1857,21 +1857,25 @@ async fn synthesize_long_range_ai(
     if cfg.force_nws_failover {
         return None;
     }
+    let has_winter = days.iter().any(|d| d.frozen_member_pct >= 15);
     let rag_query = format!(
-        "Arkansas extended day 8-14 pattern teleconnection AO NAO PNA {} trough ridge winter precip spread {}",
+        "Arkansas extended day 8-14 teleconnection AO NAO PNA {} trough ridge {}",
         loc.name,
-        if days.iter().any(|d| d.frozen_member_pct >= 15) { "winter sleet freezing rain snow" } else { "rain storm track" }
+        if has_winter { "winter sleet freezing rain snow" } else { "rain storm track" }
     );
     let rag_context = rag.retrieve_by_keywords(&rag_query, 3);
 
+    let fmt_opt_f = |v: Option<i32>| -> String {
+        v.map(|x| format!("{}°F", x)).unwrap_or_else(|| "n/a".into())
+    };
     let day_lines: Vec<String> = days
         .iter()
         .map(|d| {
             format!(
-                "{} (Day {}): Highs {}-{}°F (consensus {}°F, normal {}°F), Lows {}-{}°F, Precip {}%, Frozen {}%, Euro={:?} GEFS={:?} CMC={:?}, Agreement={}",
+                "{} (Day {}): Highs {}-{}°F (consensus {}°F, normal {}°F), Lows {}-{}°F, Precip {}%, Frozen {}%, Euro={} GEFS={} CMC={}, Agreement={}",
                 d.day_label, d.day_offset, d.high_p10_f, d.high_p90_f, d.high_p50_f, d.normal_high_f,
                 d.low_p10_f, d.low_p90_f, d.precip_prob_pct, d.frozen_member_pct,
-                d.euro_mean_high_f, d.gefs_mean_high_f, d.cmc_mean_high_f, d.agreement
+                fmt_opt_f(d.euro_mean_high_f), fmt_opt_f(d.gefs_mean_high_f), fmt_opt_f(d.cmc_mean_high_f), d.agreement
             )
         })
         .collect();
@@ -1886,16 +1890,32 @@ async fn synthesize_long_range_ai(
             .join("\n")
     };
 
+    let in_window_dates: std::collections::HashSet<&str> =
+        days.iter().map(|d| d.date.as_str()).collect();
     let holiday_ctx = if special_metas.is_empty() {
         "No major holiday in this 6-14 day window (set special_event_summaries to []).".into()
     } else {
         let items: Vec<String> = special_metas
             .iter()
             .enumerate()
-            .map(|(i, (name, _, range, _))| format!("{}. {} ({})", i + 1, name, range))
+            .map(|(i, (name, _, range, dates))| {
+                let clipped: Vec<String> = dates
+                    .iter()
+                    .filter(|dt| in_window_dates.contains(dt.format("%Y-%m-%d").to_string().as_str()))
+                    .map(|dt| dt.format("%b %-d").to_string())
+                    .collect();
+                let lbl = if clipped.is_empty() {
+                    range.clone()
+                } else if clipped.len() == 1 {
+                    clipped[0].clone()
+                } else {
+                    format!("{} – {}", clipped.first().unwrap(), clipped.last().unwrap())
+                };
+                format!("{}. {} (in-window dates ONLY: {})", i + 1, name, lbl)
+            })
             .collect();
         format!(
-            "SPECIAL HOLIDAYS IN WINDOW: {}. Populate special_event_summaries with EXACTLY {} element(s) in that exact order — each a tailored 1-2 sentence outlook strictly matching that holiday's dates in the table.",
+            "SPECIAL HOLIDAYS IN WINDOW: {}. Populate special_event_summaries with EXACTLY {} element(s) in that exact order — each a tailored 1-2 sentence outlook strictly matching ONLY the in-window dates listed above.",
             items.join("; "),
             special_metas.len()
         )
@@ -1916,18 +1936,25 @@ async fn synthesize_long_range_ai(
         None => "STATEWIDE SNOWFALL ENSEMBLE: Warm season (no snow threat).".into(),
     };
 
-    let prompt = format!(
+    let sys_prompt = format!(
         "You are the Lead Meteorologist for Heeler Weather Network in Arkansas. Write an honest, calm, plain-English Days 6-14 Extended Pattern Outlook for {loc_name}, {loc_state}.\n\
         RULES:\n\
         - ONLY discuss dates strictly inside WINDOW ({window_label}). NEVER mention dates outside this window (such as New Year's Eve if Dec 31 is not in the table).\n\
         - NEVER invent exact snowfall/rainfall totals at Days 6-14. Speak in patterns, storm tracks, temperature trends, and honest odds.\n\
         - NEVER write 'X% chance of rain/snow' by combining liquid rain % with a low wintry %. Always separate liquid rain odds from wintry-member % (for example: 'up to 85% rain odds on Wed Dec 23, while wintry mix remains unlikely with <20% of members showing frozen precip').\n\
-        - Stay strictly faithful to the exact day-by-day temperatures and precip % in the table below (note warm-to-cold swings accurately, contrasting Days 6-10 vs Days 11-14 when relevant!).\n\
+        - Stay strictly faithful to the exact day-by-day temperatures and precip % in the table below (note warm-to-cold swings accurately, contrasting Days 6-10 vs Days 8-14 when relevant!).\n\
         - Highlight model spread ({spread_level}, avg {avg_spread}°F spread) and Euro vs GEFS agreement clearly.\n\
         - Make ozarks_note, central_note, and south_delta_note DISTINCT using the exact regional anchor averages provided below.\n\
         - Return STRICT JSON ONLY matching this exact schema:\n\
-        {{\"pattern_headline\":\"short 5-9 word title\",\"bullets\":[\"bullet 1\",\"bullet 2\",\"bullet 3\",\"bullet 4\"],\"special_event_summaries\":[\"1-2 sentence summary for each listed holiday in order, or []\"],\"ozarks_note\":\"1 short sentence\",\"central_note\":\"1 short sentence\",\"south_delta_note\":\"1 short sentence\"}}\n\n\
-        WINDOW: {window_label}\n\
+        {{\"pattern_headline\":\"short 5-9 word title\",\"bullets\":[\"bullet 1\",\"bullet 2\",\"bullet 3\",\"bullet 4\"],\"special_event_summaries\":[\"1-2 sentence summary for each listed holiday in order, or []\"],\"ozarks_note\":\"1 short sentence\",\"central_note\":\"1 short sentence\",\"south_delta_note\":\"1 short sentence\"}}",
+        loc_name = loc.name,
+        loc_state = loc.state,
+        spread_level = spread_level,
+        avg_spread = avg_spread,
+        window_label = window_label,
+    );
+    let user_prompt = format!(
+        "WINDOW: {window_label}\n\
         KEY SYSTEM DAY: {key_label} ({key_pop}% precip, {key_frz}% frozen members, spread {key_spr}°F)\n\
         6-HOUR TREND: {trend_label}\n\
         NOAA CPC TELECONNECTIONS (DAYS 8-14 GEFS MEAN):\n{tele_lines}\n\
@@ -1936,10 +1963,6 @@ async fn synthesize_long_range_ai(
         {holiday_ctx}\n\
         DAILY 203-MEMBER 4-CENTER DUAL-AI ENSEMBLE:\n{days_txt}\n\
         ARKANSAS METEOROLOGY CONTEXT:\n{rag_context}",
-        loc_name = loc.name,
-        loc_state = loc.state,
-        spread_level = spread_level,
-        avg_spread = avg_spread,
         window_label = window_label,
         key_label = key_day.day_label,
         key_pop = key_day.precip_prob_pct,
@@ -1956,18 +1979,85 @@ async fn synthesize_long_range_ai(
         rag_context = rag_context
     );
 
+    let max_frozen_win = days.iter().map(|d| d.frozen_member_pct).max().unwrap_or(0);
+    let min_low_p50_win = days.iter().map(|d| d.low_p50_f).min().unwrap_or(40);
+    let sanitize_lr = |mut parsed: AiLongRangeJson| -> Option<AiLongRangeJson> {
+        let san = crate::services::ai_analyst::sanitize_ai_prose;
+        parsed.pattern_headline = san(&parsed.pattern_headline);
+        parsed.bullets = parsed
+            .bullets
+            .into_iter()
+            .map(|b| san(&b))
+            .filter(|b| !b.is_empty())
+            .collect();
+        parsed.special_event_summaries = parsed
+            .special_event_summaries
+            .into_iter()
+            .map(|s| san(&s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        parsed.special_event_summary = parsed
+            .special_event_summary
+            .map(|s| san(&s))
+            .filter(|s| !s.is_empty());
+        parsed.ozarks_note = parsed.ozarks_note.map(|s| san(&s)).filter(|s| !s.is_empty());
+        parsed.central_note = parsed.central_note.map(|s| san(&s)).filter(|s| !s.is_empty());
+        parsed.south_delta_note = parsed.south_delta_note.map(|s| san(&s)).filter(|s| !s.is_empty());
+
+        // Hallucination guardrail: if <20% frozen members across the entire window, reject any bullet/summary
+        // claiming an unqualified rain/snow mix or sub-freezing snap when consensus lows stay >= 35°F.
+        let bad_winter_claim = |txt: &str| -> bool {
+            let lc = txt.to_ascii_lowercase();
+            let neg = lc.contains("unlikely")
+                || lc.contains("low")
+                || lc.contains("<20%")
+                || lc.contains("little to no")
+                || lc.contains("no major")
+                || lc.contains("minimal")
+                || lc.contains("remains liquid");
+            if max_frozen_win < 20
+                && !neg
+                && (lc.contains("rain/snow") || lc.contains("snow mix") || lc.contains("wintry mix"))
+            {
+                return true;
+            }
+            if min_low_p50_win >= 36
+                && !neg
+                && (lc.contains("sub-freezing air returns") || lc.contains("arctic blast"))
+            {
+                return true;
+            }
+            false
+        };
+        parsed.bullets.retain(|b| !bad_winter_claim(b));
+        for s in &mut parsed.special_event_summaries {
+            if bad_winter_claim(s) {
+                s.clear();
+            }
+        }
+        parsed.special_event_summaries.retain(|s| !s.is_empty());
+        if !parsed.pattern_headline.trim().is_empty() && !parsed.bullets.is_empty() {
+            Some(parsed)
+        } else {
+            None
+        }
+    };
+
     let call_lr = |target_url: &str, model_name: &str, timeout_s: u64| {
-        let endpoint = format!("{}/api/generate", target_url);
+        let endpoint = format!("{}/api/chat", target_url.trim_end_matches('/'));
         let body = json!({
             "model": model_name,
-            "prompt": prompt,
             "format": "json",
             "stream": false,
             "think": false,
             "options": {
                 "temperature": 0.15,
-                "num_predict": 520
-            }
+                "num_predict": 720
+            },
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_prompt}
+            ]
         });
         async move {
             let resp = client
@@ -1981,20 +2071,14 @@ async fn synthesize_long_range_ai(
                 return None;
             }
             let val = resp.json::<Value>().await.ok()?;
-            let raw = val.get("response").and_then(|v| v.as_str())?;
-            let mut parsed = serde_json::from_str::<AiLongRangeJson>(raw.trim()).ok()?;
-            parsed.pattern_headline = crate::services::ai_analyst::sanitize_ai_prose(&parsed.pattern_headline);
-            parsed.bullets = parsed
-                .bullets
-                .into_iter()
-                .map(|b| crate::services::ai_analyst::sanitize_ai_prose(&b))
-                .filter(|b| !b.is_empty())
-                .collect();
-            if !parsed.pattern_headline.trim().is_empty() && !parsed.bullets.is_empty() {
-                Some(parsed)
-            } else {
-                None
-            }
+            let raw = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|v| v.as_str())
+                .or_else(|| val.get("response").and_then(|v| v.as_str()))?;
+            let cleaned = crate::services::ai_analyst::strip_json_wrappers(raw);
+            let parsed = serde_json::from_str::<AiLongRangeJson>(&cleaned).ok()?;
+            sanitize_lr(parsed)
         }
     };
 
@@ -2016,10 +2100,13 @@ async fn synthesize_long_range_ai(
         }
     };
 
-    for model in cfg.model_failover_chain() {
+    for model in crate::services::ai_analyst::ordered_models_with_health(cfg) {
         if let Some(parsed) = call_lr(&cfg.ollama_url, &model, 24).await {
             drop(primary_permit);
+            crate::services::ai_analyst::clear_model_failure(&model);
             return Some((parsed, model));
+        } else {
+            crate::services::ai_analyst::mark_model_failed(&model, 45);
         }
     }
     drop(primary_permit);
@@ -3124,7 +3211,9 @@ pub async fn build_seasonal_outlook(
                     total_precip_in: st.total_precip_in,
                     precip_anomaly_pct: st.precip_anom_pct as i32,
                     prob_above_temp_pct: st.prob_above_temp,
+                    prob_below_temp_pct: st.prob_below_temp,
                     prob_above_precip_pct: st.prob_above_precip,
+                    prob_below_precip_pct: st.prob_below_precip,
                 });
             }
         }
@@ -3279,30 +3368,49 @@ pub async fn build_seasonal_outlook(
         CPC_3M_PRECIP_OVERLAY_URL,
     );
 
+    let fmt_cpc_fact = |v: &CpcVerdict| -> String {
+        if v.category == "Equal Chances" || v.category == "Temporarily Unavailable" || v.probability_pct == 0 {
+            v.category.clone()
+        } else {
+            format!("{} ({}%)", v.category, v.probability_pct)
+        }
+    };
+    let m1_heeler_str = if one_month.member_count > 0 {
+        format!(
+            "Heeler {} projects {:+.1}°F temp anomaly ({}% warmer / {}% cooler) and {:+}% precip anomaly",
+            one_month.model_name,
+            one_month.temp_anomaly_f,
+            one_month.prob_above_temp_pct,
+            one_month.prob_below_temp_pct,
+            one_month.precip_anomaly_pct,
+        )
+    } else {
+        "Heeler ECMWF climate ensemble is refreshing".to_string()
+    };
+    let m3_heeler_str = if three_month.member_count > 0 {
+        format!(
+            "Heeler {} projects {:+.1}°F temp anomaly ({}% warmer / {}% cooler) and {:+}% precip anomaly",
+            three_month.model_name,
+            three_month.temp_anomaly_f,
+            three_month.prob_above_temp_pct,
+            three_month.prob_below_temp_pct,
+            three_month.precip_anomaly_pct,
+        )
+    } else {
+        "Heeler ECMWF SEAS5 climate ensemble is refreshing".to_string()
+    };
     let facts = format!(
-        "Arkansas 1-Month ({}) outlook: Heeler {} projects {:+.1}°F temp anomaly ({}% warmer / {}% cooler) and {:+}% precip anomaly; Official NOAA CPC ({}) calls {} Temp ({}%) and {} Precip ({}%). Arkansas 3-Month Seasonal ({}) outlook: Heeler {} projects {:+.1}°F temp anomaly ({}% warmer / {}% cooler) and {:+}% precip anomaly; Official NOAA CPC ({}) calls {} Temp ({}%) and {} Precip ({}%). Current Pacific ENSO phase: {} (ONI {:+.2}°C for {}).",
+        "Arkansas 1-Month ({}) outlook: {}; Official NOAA CPC ({}) calls {} Temp and {} Precip. Arkansas 3-Month Seasonal ({}) outlook: {}; Official NOAA CPC ({}) calls {} Temp and {} Precip. Current Pacific ENSO phase: {} (ONI {:+.2}°C for {}).",
         one_month.window_label,
-        one_month.model_name,
-        one_month.temp_anomaly_f,
-        one_month.prob_above_temp_pct,
-        one_month.prob_below_temp_pct,
-        one_month.precip_anomaly_pct,
+        m1_heeler_str,
         one_month.cpc_temp.valid_label,
-        one_month.cpc_temp.category,
-        one_month.cpc_temp.probability_pct,
-        one_month.cpc_precip.category,
-        one_month.cpc_precip.probability_pct,
+        fmt_cpc_fact(&one_month.cpc_temp),
+        fmt_cpc_fact(&one_month.cpc_precip),
         three_month.window_label,
-        three_month.model_name,
-        three_month.temp_anomaly_f,
-        three_month.prob_above_temp_pct,
-        three_month.prob_below_temp_pct,
-        three_month.precip_anomaly_pct,
+        m3_heeler_str,
         three_month.cpc_temp.valid_label,
-        three_month.cpc_temp.category,
-        three_month.cpc_temp.probability_pct,
-        three_month.cpc_precip.category,
-        three_month.cpc_precip.probability_pct,
+        fmt_cpc_fact(&three_month.cpc_temp),
+        fmt_cpc_fact(&three_month.cpc_precip),
         enso.phase,
         enso.oni_c,
         enso.season_label
@@ -3315,8 +3423,8 @@ pub async fn build_seasonal_outlook(
         one_month.temp_anomaly_f,
         one_month.precip_verdict.to_lowercase(),
         one_month.precip_anomaly_pct,
-        one_month.cpc_temp.category,
-        one_month.cpc_precip.category,
+        fmt_cpc_fact(&one_month.cpc_temp),
+        fmt_cpc_fact(&one_month.cpc_precip),
         three_month.window_label,
         three_month.temp_verdict.to_lowercase(),
         three_month.temp_anomaly_f,
@@ -3331,10 +3439,11 @@ pub async fn build_seasonal_outlook(
         eff_cfg.force_nws_failover = true;
     }
 
-    let (ai_briefing, ai_active, source_mode, fallback_reason) = if eff_cfg.force_nws_failover {
+    let (ai_briefing, ai_active, ai_model_used_opt, source_mode, fallback_reason) = if eff_cfg.force_nws_failover {
         (
             fallback_briefing,
             false,
+            None,
             "nws_failover".to_string(),
             Some("Seasonal AI summary in failover mode; displaying full EC46/SEAS5 + NOAA CPC climate data.".to_string()),
         )
@@ -3346,7 +3455,7 @@ pub async fn build_seasonal_outlook(
         let sys_prompt = format!(
             "You are the Lead Meteorologist for Heeler Weather Network covering Arkansas. \
             Write 2 to 3 crisp, conversational, plain-English sentences summarizing the 1-Month and 3-Month seasonal outlook for Arkansas residents. \
-            Cover: (1) how our 1-Month ECMWF EC46+SEAS5 ensemble compares with the 3-Month SEAS5 outlook for Arkansas temperatures and rainfall, \
+            Cover ALL THREE points: (1) how our 1-Month ECMWF EC46+SEAS5 ensemble compares with the 3-Month SEAS5 outlook for Arkansas temperatures and rainfall, \
             (2) how the current Pacific ENSO phase ({phase}, ONI {oni:+.2}°C) shapes the Arkansas storm track, and \
             (3) whether our independent ECMWF ensemble agrees with or leans differently than Official NOAA CPC. \
             Strict rules: Use ONLY the verified numbers provided. Speak in seasonal odds and broad trends—NEVER invent specific storm dates or snow totals. \
@@ -3357,26 +3466,37 @@ pub async fn build_seasonal_outlook(
             rag_ctx = rag_ctx
         );
         match crate::services::ai_analyst::synthesize_chat_briefing(client, &eff_cfg, &sys_prompt, &facts).await {
-            Ok(txt) => {
+            Ok((txt, used_model)) => {
                 let cleaned = txt.trim().to_string();
+                let lc = cleaned.to_ascii_lowercase();
+                let mentions_enso = lc.contains("el niño")
+                    || lc.contains("el nino")
+                    || lc.contains("la niña")
+                    || lc.contains("la nina")
+                    || lc.contains("enso")
+                    || lc.contains("oni");
+                let mentions_cpc = lc.contains("cpc") || lc.contains("noaa");
                 let looks_like_echo = cleaned.len() < 40
                     || cleaned.starts_with('-')
                     || cleaned.contains("\n- ")
-                    || cleaned.starts_with("Arkansas 1-Month (");
+                    || cleaned.starts_with("Arkansas 1-Month (")
+                    || (!mentions_enso && !mentions_cpc);
                 if looks_like_echo {
                     (
                         fallback_briefing,
                         false,
+                        None,
                         "nws_failover".to_string(),
-                        Some("Seasonal AI returned non-narrative output; displaying deterministic summary.".to_string()),
+                        Some("Seasonal AI omitted required ENSO/CPC context; displaying verified seasonal summary.".to_string()),
                     )
                 } else {
-                    (cleaned, true, "heeler_ai".to_string(), None)
+                    (cleaned, true, Some(used_model), "heeler_ai".to_string(), None)
                 }
             }
             Err(e) => (
                 fallback_briefing,
                 false,
+                None,
                 "nws_failover".to_string(),
                 Some(format!("Seasonal AI summary fallback ({}); displaying full EC46/SEAS5 + NOAA CPC climate data.", e)),
             ),
@@ -3400,20 +3520,12 @@ pub async fn build_seasonal_outlook(
         one_month,
         three_month,
         ai_briefing,
-        ai_model_used: if ai_active {
-            Some(eff_cfg.primary_model.clone())
-        } else {
-            None
-        },
+        ai_model_used: ai_model_used_opt.clone(),
         model_sources: models_used.join(" + "),
         failover: FailoverMeta {
             source_mode,
             ai_active,
-            ai_model: if ai_active {
-                Some(eff_cfg.primary_model)
-            } else {
-                None
-            },
+            ai_model: ai_model_used_opt,
             fallback_reason,
             generated_at: now_utc.to_rfc3339(),
             models_used,

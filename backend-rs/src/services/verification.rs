@@ -168,6 +168,8 @@ async fn log_head_to_head_forecasts(
                             continue;
                         };
                         let lead_h = d_idx * 24 + 12;
+                        let mut hi_raw_num = 0.0;
+                        let mut lo_raw_num = 0.0;
                         let mut hi_num = 0.0;
                         let mut hi_den = 0.0;
                         let mut lo_num = 0.0;
@@ -263,9 +265,12 @@ async fn log_head_to_head_forecasts(
                                 let wt_hi = prior_model_weight(m, lead_h, false) * adaptive.high_mult(m);
                                 let wt_lo = prior_low_model_weight(m, lead_h) * adaptive.low_mult(m);
                                 let wp = prior_model_weight(m, lead_h, true) * adaptive.precip_mult(m);
-                                // Match ensemble.rs per-model online debiasing BEFORE weighted blending!
+                                // Track both raw and per-model debiased sums so ML-MOS receives raw inputs
+                                // and combine_daily_temp_shift sees the full online bias (no 2x double-correction!)
                                 let mb_hi = adaptive.model_high_bias_f.get(m).copied().unwrap_or(0.0);
                                 let mb_lo = adaptive.model_low_bias_f.get(m).copied().unwrap_or(0.0);
+                                hi_raw_num += hf * wt_hi;
+                                lo_raw_num += lf * wt_lo;
                                 hi_num += (hf - mb_hi) * wt_hi;
                                 hi_den += wt_hi;
                                 lo_num += (lf - mb_lo) * wt_lo;
@@ -296,8 +301,12 @@ async fn log_head_to_head_forecasts(
                         }
 
                         if hi_den > 0.0 && lo_den > 0.0 {
+                            let ens_hi_raw = hi_raw_num / hi_den;
+                            let ens_lo_raw = lo_raw_num / lo_den;
                             let ens_hi = hi_num / hi_den;
                             let ens_lo = lo_num / lo_den;
+                            let applied_online_hi_bias = ens_hi_raw - ens_hi;
+                            let applied_online_lo_bias = ens_lo_raw - ens_lo;
                             let det_pop = if pop_den > 0.0 { pop_num / pop_den } else { 0.0 };
                             let ens_pcp = if pcp_den > 0.0 { pcp_num / pcp_den } else { 0.0 };
                             let rh_mean = if rh_den > 0.0 { (rh_num / rh_den).clamp(15.0, 100.0) } else { 65.0 };
@@ -318,21 +327,21 @@ async fn log_head_to_head_forecasts(
                                     _ => 90.0,
                                 }
                             };
-                            let dew_est = compute_dewpoint_f(0.5 * (ens_hi + ens_lo), rh_mean);
+                            let dew_est = compute_dewpoint_f(0.5 * (ens_hi_raw + ens_lo_raw), rh_mean);
 
                             let ml_adj = if let Some(mos) = ml_mos.filter(|m| m.is_active()) {
-                                let gfs_hi = gfs_hi_opt.unwrap_or(ens_hi);
-                                let nbm_hi = nbm_hi_opt.unwrap_or(ens_hi);
-                                let gfs_lo = gfs_lo_opt.unwrap_or(ens_lo);
-                                let nbm_lo = nbm_lo_opt.unwrap_or(ens_lo);
+                                let gfs_hi = gfs_hi_opt.unwrap_or(ens_hi_raw);
+                                let nbm_hi = nbm_hi_opt.unwrap_or(ens_hi_raw);
+                                let gfs_lo = gfs_lo_opt.unwrap_or(ens_lo_raw);
+                                let nbm_lo = nbm_lo_opt.unwrap_or(ens_lo_raw);
                                 let diff_hi = (nbm_hi - gfs_hi).clamp(-3.5, 3.5);
                                 let diff_lo = (nbm_lo - gfs_lo).clamp(-3.0, 3.0);
                                 let doy = chrono::NaiveDate::parse_from_str(target_date, "%Y-%m-%d")
                                     .map(|d| chrono::Datelike::ordinal(&d))
                                     .unwrap_or(180);
                                 mos.predict_daily_adjustments(&MlMosInput {
-                                    ens_high_f: ens_hi,
-                                    ens_low_f: ens_lo,
+                                    ens_high_f: ens_hi_raw,
+                                    ens_low_f: ens_lo_raw,
                                     model_hi_spread_f: diff_hi.abs(),
                                     model_lo_spread_f: diff_lo.abs(),
                                     nbm_minus_gfs_hi_f: diff_hi,
@@ -366,8 +375,16 @@ async fn log_head_to_head_forecasts(
                             } else {
                                 (regime_hi_raw, regime_lo_raw)
                             };
-                            let heeler_hi = ens_hi + combine_daily_temp_shift(regime_hi_corr, ml_adj.high_delta_f);
-                            let heeler_lo = (ens_lo + combine_daily_temp_shift(regime_lo_corr, ml_adj.low_delta_f))
+                            let heeler_hi = ens_hi_raw
+                                + combine_daily_temp_shift(
+                                    applied_online_hi_bias + regime_hi_corr,
+                                    ml_adj.high_delta_f,
+                                );
+                            let heeler_lo = (ens_lo_raw
+                                + combine_daily_temp_shift(
+                                    applied_online_lo_bias + regime_lo_corr,
+                                    ml_adj.low_delta_f,
+                                ))
                                 .min(heeler_hi);
                             let heeler_pop = ml_adj
                                 .calibrated_pop_pct

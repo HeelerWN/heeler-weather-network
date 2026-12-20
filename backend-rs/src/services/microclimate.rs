@@ -480,9 +480,13 @@ pub fn predict_microclimate(
 
     let mean_sw = sw_sum / kf;
     let mean_cw = cw_sum / kf;
-    let w_norm = mean_sw.hypot(mean_cw) + 1e-6;
-    let ux = -mean_sw / w_norm;
-    let uy = -mean_cw / w_norm;
+    let w_mag = mean_sw.hypot(mean_cw);
+    let calm_isotropic = w_mag < 1e-3;
+    let (ux, uy) = if calm_isotropic {
+        (1.0, 0.0)
+    } else {
+        (-mean_sw / w_mag, -mean_cw / w_mag)
+    };
 
     let mut d2_along_ij = [[0.0_f64; K_MAX]; K_MAX];
     let mut d2_cross_ij = [[0.0_f64; K_MAX]; K_MAX];
@@ -514,10 +518,16 @@ pub fn predict_microclimate(
         };
         calm_couple[i] = sc.max(tgt_calm);
 
-        let along_q = x_i[i] * ux + y_i[i] * uy;
-        let cross_q = -x_i[i] * uy + y_i[i] * ux;
-        d2_along_q[i] = (along_q / 30.0).powi(2);
-        d2_cross_q[i] = (cross_q / 30.0).powi(2);
+        if calm_isotropic {
+            let r2_q = (x_i[i].powi(2) + y_i[i].powi(2)) / 900.0;
+            d2_along_q[i] = 0.5 * r2_q;
+            d2_cross_q[i] = 0.5 * r2_q;
+        } else {
+            let along_q = x_i[i] * ux + y_i[i] * uy;
+            let cross_q = -x_i[i] * uy + y_i[i] * ux;
+            d2_along_q[i] = (along_q / 30.0).powi(2);
+            d2_cross_q[i] = (cross_q / 30.0).powi(2);
+        }
         d2_elev_q[i] = z_i[i].powi(2);
         d2_cdi_q[i] = cdi_i[i].powi(2);
         d2_tpi_q[i] = tpi_i[i].powi(2);
@@ -525,10 +535,16 @@ pub fn predict_microclimate(
         for j in 0..k {
             let dx = x_i[i] - x_i[j];
             let dy = y_i[i] - y_i[j];
-            let along = dx * ux + dy * uy;
-            let cross = -dx * uy + dy * ux;
-            d2_along_ij[i][j] = (along / 30.0).powi(2);
-            d2_cross_ij[i][j] = (cross / 30.0).powi(2);
+            if calm_isotropic {
+                let r2_ij = (dx * dx + dy * dy) / 900.0;
+                d2_along_ij[i][j] = 0.5 * r2_ij;
+                d2_cross_ij[i][j] = 0.5 * r2_ij;
+            } else {
+                let along = dx * ux + dy * uy;
+                let cross = -dx * uy + dy * ux;
+                d2_along_ij[i][j] = (along / 30.0).powi(2);
+                d2_cross_ij[i][j] = (cross / 30.0).powi(2);
+            }
             d2_elev_ij[i][j] = (z_i[i] - z_i[j]).powi(2);
             d2_cdi_ij[i][j] = (cdi_i[i] - cdi_i[j]).powi(2);
             d2_tpi_ij[i][j] = (tpi_i[i] - tpi_i[j]).powi(2);

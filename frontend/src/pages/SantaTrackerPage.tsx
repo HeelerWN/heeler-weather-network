@@ -444,7 +444,7 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
   return (
     <div className="space-y-5">
       {/* Hero Banner */}
-      <div className="rounded-2xl border border-rose-500/35 bg-gradient-to-br from-rose-950/35 via-slate-900/90 to-emerald-950/35 p-4 sm:p-5 shadow-sm">
+      <div className="rounded-2xl border border-rose-500/35 bg-slate-950 bg-gradient-to-br from-rose-950/75 via-slate-900/95 to-emerald-950/75 p-4 sm:p-5 shadow-sm">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1.5 min-w-0">
             <div className="flex flex-wrap items-center gap-2">

@@ -21,6 +21,7 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
 import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
 import { SeasonalOutlookView } from '../components/SeasonalOutlookView';
 import type {
@@ -413,7 +414,9 @@ function buildBrandedShareGraphicCanvas(
   data: LongRangeResponse,
   snap: LongRangeMapSnapshot | null,
   layerMode: MapLayerMode,
-  domainGeo: DomainGeoJson | null
+  domainGeo: DomainGeoJson | null,
+  horizonLabel = 'Days 6–14',
+  windowLabelOverride?: string
 ): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null;
   const W = 1600;
@@ -450,9 +453,10 @@ function buildBrandedShareGraphicCanvas(
     : data.special_event
       ? [data.special_event]
       : [];
+  const activeWinLabel = windowLabelOverride || data.window_label;
   const subTitle = allShareEvents.length > 0
-    ? `${allShareEvents.map((e) => e.name.replace(/ Pattern$/, '')).join(' & ')} · Extended Pattern Outlook (${data.window_label})`
-    : `Extended Pattern Outlook · Days 6–14 (${data.window_label})`;
+    ? `${allShareEvents.map((e) => e.name.replace(/ Pattern$/, '')).join(' & ')} · ${horizonLabel} Outlook (${activeWinLabel})`
+    : `Extended Pattern Outlook · ${horizonLabel} (${activeWinLabel})`;
   ctx.fillText(subTitle, 42, 86);
 
   // Right header timestamp + 6h schedule
@@ -1398,7 +1402,15 @@ export function LongRangePage({
   const handleOpenAndDownloadShareGraphic = () => {
     if (!data) return;
     setShareStatus(null);
-    const canvas = buildBrandedShareGraphicCanvas(data, activeMap, layerMode, domainGeo);
+    const shareHorizonLabel = horizon === '6-10' ? 'Days 6–10' : 'Days 8–14';
+    const canvas = buildBrandedShareGraphicCanvas(
+      data,
+      activeMap,
+      layerMode,
+      domainGeo,
+      shareHorizonLabel,
+      filteredStats?.windowLabel
+    );
     if (!canvas) {
       setShareStatus('Could not render share graphic on this device.');
       return;
@@ -1980,7 +1992,15 @@ export function LongRangePage({
   const activeHeelerTemp = isSixToTen ? data.heeler_6_10_temp : data.heeler_8_14_temp;
   const activeHeelerPrecip = isSixToTen ? data.heeler_6_10_precip : data.heeler_8_14_precip;
   const formatCpcStyle = (v?: { category: string; probability_pct: number } | null) =>
-    v ? `${v.category}${v.category !== 'Equal Chances' ? ` (${v.probability_pct}%)` : ''}` : null;
+    v
+      ? `${v.category}${
+          v.category !== 'Equal Chances' &&
+          v.category !== 'Temporarily Unavailable' &&
+          v.probability_pct > 0
+            ? ` (${v.probability_pct}%)`
+            : ''
+        }`
+      : null;
 
   return (
     <div className="space-y-4">
@@ -2093,7 +2113,7 @@ export function LongRangePage({
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 dark:bg-emerald-500/10 p-2.5">
                 <div className="text-[10px] font-extrabold uppercase text-emerald-700 dark:text-emerald-300">
-                  Heeler 203-Member
+                  Heeler {data.ensemble_member_count || 203}-Member
                 </div>
                 <div className="font-bold text-slate-900 dark:text-white mt-0.5">
                   {formatCpcStyle(activeHeelerPrecip) ?? 'Equal Chances'}
