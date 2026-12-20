@@ -1100,7 +1100,7 @@ export function SeverePage({
   const refs = data?.refs_3km ?? null;
   const isCompact = viewMode !== 'desktop';
   const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[460px]' : 'h-[540px]';
-  const mapZoom = viewMode === 'phone' ? 6.2 : 7.0;
+  const mapZoom = viewMode === 'phone' ? 6.5 : viewMode === 'tablet' ? 7.2 : 7.4;
   const activeMds = data?.mesoscale_discussions ?? [];
   const stormEnv = data?.storm_environment ?? null;
   const effectiveDay = isExtended ? 4 : (data?.outlook_day ?? outlookDay);
