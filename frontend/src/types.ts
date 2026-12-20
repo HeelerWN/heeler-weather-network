@@ -662,6 +662,8 @@ export interface SpecialEventSpotlight {
   precip_outlook: string;
   temp_outlook: string;
   best_travel_note: string;
+  dates?: string[];
+  day_offsets?: number[];
 }
 
 export interface ArkansasRegionalSplit {
@@ -724,6 +726,7 @@ export interface LongRangeResponse {
   hazard_signal_pct: number;
   trend_vs_prev_run: LongRangeTrendShift;
   special_event?: SpecialEventSpotlight | null;
+  special_events?: SpecialEventSpotlight[];
   regional_split: ArkansasRegionalSplit;
   teleconnections?: TeleconnectionIndex[];
   ensemble_member_count?: number;

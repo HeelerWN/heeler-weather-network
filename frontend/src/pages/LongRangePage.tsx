@@ -447,8 +447,13 @@ function buildBrandedShareGraphicCanvas(
 
   ctx.fillStyle = '#cbd5e1';
   ctx.font = '600 20px system-ui, sans-serif';
-  const subTitle = data.special_event
-    ? `${data.special_event.name} · Extended Pattern Outlook (${data.window_label})`
+  const allShareEvents = data.special_events?.length
+    ? data.special_events
+    : data.special_event
+      ? [data.special_event]
+      : [];
+  const subTitle = allShareEvents.length > 0
+    ? `${allShareEvents.map((e) => e.name.replace(/ Pattern$/, '')).join(' & ')} · Extended Pattern Outlook (${data.window_label})`
     : `Extended Pattern Outlook · Days 6–14 (${data.window_label})`;
   ctx.fillText(subTitle, 42, 86);
 
@@ -1500,6 +1505,23 @@ export function LongRangePage({
     return data.days;
   }, [data, daySlice]);
 
+  const visibleSpecialEvents = useMemo(() => {
+    if (!data) return [];
+    const list = data.special_events?.length
+      ? data.special_events
+      : data.special_event
+        ? [data.special_event]
+        : [];
+    if (daySlice === 'all') return list;
+    return list.filter((ev) => {
+      const offsets = ev.day_offsets ?? [];
+      if (offsets.length === 0) return daySlice === 'first_half';
+      return daySlice === 'first_half'
+        ? offsets.some((o) => o <= 10)
+        : offsets.some((o) => o >= 11);
+    });
+  }, [data, daySlice]);
+
   const filteredStats = useMemo(() => {
     if (!data) return null;
     const list = filteredDays.length > 0 ? filteredDays : data.days;
@@ -2015,34 +2037,65 @@ export function LongRangePage({
         </div>
       </div>
 
-      {/* Automatic Special Holiday / Major Event Spotlight */}
-      {data.special_event && (
-        <div className="rounded-2xl border-2 border-amber-500/40 bg-gradient-to-r from-amber-500/10 via-sky-500/10 to-indigo-500/10 p-4 sm:p-5 shadow-sm">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold uppercase tracking-wider bg-amber-500 text-slate-950">
-                <Sparkles className="w-3.5 h-3.5" />
-                {data.special_event.badge}
-              </span>
-              <h2 className="font-editorial text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
-                {data.special_event.name} ({data.special_event.date_range})
-              </h2>
-            </div>
-            <div className="flex flex-wrap gap-2 text-[11px] font-semibold">
-              <span className="px-2.5 py-1 rounded-lg bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200">
-                {data.special_event.temp_outlook}
-              </span>
-              <span className="px-2.5 py-1 rounded-lg bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 text-sky-800 dark:text-sky-300">
-                {data.special_event.precip_outlook}
-              </span>
-            </div>
-          </div>
-          <p className="text-sm text-slate-800 dark:text-slate-200 leading-relaxed">
-            {data.special_event.summary}
-          </p>
-          <p className="mt-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-            Travel &amp; Outdoor Window: {data.special_event.best_travel_note}
-          </p>
+      {/* Automatic Special Holiday / Major Event Spotlights (shows all matching holidays on Full 6–14, or only that half's holidays on First/Second Half) */}
+      {visibleSpecialEvents.length > 0 && (
+        <div
+          className={`grid gap-4 ${
+            visibleSpecialEvents.length > 1 && !compact ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'
+          }`}
+        >
+          {visibleSpecialEvents.map((ev) => {
+            const offsets = ev.day_offsets ?? [];
+            const inFirst = offsets.some((o) => o <= 10);
+            const inSecond = offsets.some((o) => o >= 11);
+            const halfTag =
+              inFirst && inSecond
+                ? 'Spans Both Halves'
+                : inFirst
+                  ? 'First Half · Days 6–10'
+                  : inSecond
+                    ? 'Second Half · Days 11–14'
+                    : null;
+            return (
+              <div
+                key={`${ev.name}-${ev.date_range}`}
+                className="rounded-2xl border-2 border-amber-500/40 bg-gradient-to-r from-amber-500/10 via-sky-500/10 to-indigo-500/10 p-4 sm:p-5 shadow-sm flex flex-col justify-between gap-2"
+              >
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold uppercase tracking-wider bg-amber-500 text-slate-950">
+                        <Sparkles className="w-3.5 h-3.5" />
+                        {ev.badge}
+                      </span>
+                      {halfTag && (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30">
+                          {halfTag}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
+                      <span className="px-2.5 py-1 rounded-lg bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200">
+                        {ev.temp_outlook}
+                      </span>
+                      <span className="px-2.5 py-1 rounded-lg bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 text-sky-800 dark:text-sky-300">
+                        {ev.precip_outlook}
+                      </span>
+                    </div>
+                  </div>
+                  <h2 className="font-editorial text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
+                    {ev.name} ({ev.date_range})
+                  </h2>
+                  <p className="text-sm text-slate-800 dark:text-slate-200 leading-relaxed">
+                    {ev.summary}
+                  </p>
+                </div>
+                <p className="pt-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                  Travel &amp; Outdoor Window: {ev.best_travel_note}
+                </p>
+              </div>
+            );
+          })}
         </div>
       )}
 

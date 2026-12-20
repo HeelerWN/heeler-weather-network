@@ -53,6 +53,8 @@ struct AiLongRangeJson {
     #[serde(default)]
     special_event_summary: Option<String>,
     #[serde(default)]
+    special_event_summaries: Vec<String>,
+    #[serde(default)]
     ozarks_note: Option<String>,
     #[serde(default)]
     central_note: Option<String>,
@@ -138,9 +140,12 @@ fn last_weekday_of_month(year: i32, month: u32, wd: Weekday) -> NaiveDate {
     last_day - ChronoDuration::days(back as i64)
 }
 
-/// Detects major US holidays & peak Arkansas travel/outdoor events overlapping the Days 8–14 window.
-pub fn detect_special_event_meta(dates: &[NaiveDate]) -> Option<(String, String, String, Vec<NaiveDate>)> {
-    let (&start, &end) = (dates.first()?, dates.last()?);
+/// Detects ALL major US holidays & peak Arkansas travel/outdoor events overlapping the Days 6–14 window,
+/// returned in chronological order without cross-year duplicates (e.g. Christmas AND New Year's both appear!).
+pub fn detect_special_events_meta(dates: &[NaiveDate]) -> Vec<(String, String, String, Vec<NaiveDate>)> {
+    let (Some(&start), Some(&end)) = (dates.first(), dates.last()) else {
+        return Vec::new();
+    };
     let mut years = vec![start.year()];
     if end.year() != start.year() {
         years.push(end.year());
@@ -157,13 +162,13 @@ pub fn detect_special_event_meta(dates: &[NaiveDate]) -> Option<(String, String,
         ));
         // New Year's Holiday Pattern (Dec 31 – Jan 2)
         candidates.push((
-            "New Year's Holiday Pattern".into(),
+            "New Year's Eve & Day Pattern".into(),
             "Special Holiday Outlook".into(),
             NaiveDate::from_ymd_opt(y, 12, 31).unwrap(),
             NaiveDate::from_ymd_opt(y + 1, 1, 2).unwrap(),
         ));
         candidates.push((
-            "New Year's Holiday Pattern".into(),
+            "New Year's Eve & Day Pattern".into(),
             "Special Holiday Outlook".into(),
             NaiveDate::from_ymd_opt(y - 1, 12, 31).unwrap(),
             NaiveDate::from_ymd_opt(y, 1, 2).unwrap(),
@@ -225,7 +230,12 @@ pub fn detect_special_event_meta(dates: &[NaiveDate]) -> Option<(String, String,
         ));
     }
 
+    let mut found: Vec<(NaiveDate, String, String, String, Vec<NaiveDate>)> = Vec::new();
+    let mut seen_keys: std::collections::HashSet<(String, NaiveDate)> = std::collections::HashSet::new();
     for (name, badge, ev_start, ev_end) in candidates {
+        if !seen_keys.insert((name.clone(), ev_start)) {
+            continue;
+        }
         let overlap: Vec<NaiveDate> = dates
             .iter()
             .copied()
@@ -237,10 +247,14 @@ pub fn detect_special_event_meta(dates: &[NaiveDate]) -> Option<(String, String,
             } else {
                 format!("{} {} – {} {}", ev_start.format("%b"), ev_start.day(), ev_end.format("%b"), ev_end.day())
             };
-            return Some((name, badge, range_lbl, overlap));
+            found.push((overlap[0], name, badge, range_lbl, overlap));
         }
     }
-    None
+    found.sort_by_key(|x| x.0);
+    found
+        .into_iter()
+        .map(|(_, name, badge, range_lbl, overlap)| (name, badge, range_lbl, overlap))
+        .collect()
 }
 
 fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
@@ -1525,7 +1539,7 @@ async fn synthesize_long_range_ai(
     ozarks: &RegionalDailySummary,
     central: &RegionalDailySummary,
     south: &RegionalDailySummary,
-    special_meta: Option<&(String, String, String, Vec<NaiveDate>)>,
+    special_metas: &[(String, String, String, Vec<NaiveDate>)],
     teleconnections: &[TeleconnectionIndex],
     snow_potential: Option<&LongRangeSnowOutlook>,
     trend_label: &str,
@@ -1562,9 +1576,19 @@ async fn synthesize_long_range_ai(
             .join("\n")
     };
 
-    let holiday_ctx = match special_meta {
-        Some((name, _, range, _)) => format!("SPECIAL EVENT IN WINDOW: {} ({}). Write a 1-2 sentence special_event_summary tailored to this holiday/event.", name, range),
-        None => "No major holiday in this 6-14 day window (set special_event_summary to null).".into(),
+    let holiday_ctx = if special_metas.is_empty() {
+        "No major holiday in this 6-14 day window (set special_event_summaries to []).".into()
+    } else {
+        let items: Vec<String> = special_metas
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _, range, _))| format!("{}. {} ({})", i + 1, name, range))
+            .collect();
+        format!(
+            "SPECIAL HOLIDAYS IN WINDOW: {}. Populate special_event_summaries with EXACTLY {} element(s) in that exact order — each a tailored 1-2 sentence outlook strictly matching that holiday's dates in the table.",
+            items.join("; "),
+            special_metas.len()
+        )
     };
 
     let snow_ctx = match snow_potential {
@@ -1592,7 +1616,7 @@ async fn synthesize_long_range_ai(
         - Highlight model spread ({spread_level}, avg {avg_spread}°F spread) and Euro vs GEFS agreement clearly.\n\
         - Make ozarks_note, central_note, and south_delta_note DISTINCT using the exact regional anchor averages provided below.\n\
         - Return STRICT JSON ONLY matching this exact schema:\n\
-        {{\"pattern_headline\":\"short 5-9 word title\",\"bullets\":[\"bullet 1\",\"bullet 2\",\"bullet 3\",\"bullet 4\"],\"special_event_summary\":\"...or null\",\"ozarks_note\":\"1 short sentence\",\"central_note\":\"1 short sentence\",\"south_delta_note\":\"1 short sentence\"}}\n\n\
+        {{\"pattern_headline\":\"short 5-9 word title\",\"bullets\":[\"bullet 1\",\"bullet 2\",\"bullet 3\",\"bullet 4\"],\"special_event_summaries\":[\"1-2 sentence summary for each listed holiday in order, or []\"],\"ozarks_note\":\"1 short sentence\",\"central_note\":\"1 short sentence\",\"south_delta_note\":\"1 short sentence\"}}\n\n\
         WINDOW: {window_label}\n\
         KEY SYSTEM DAY: {key_label} ({key_pop}% precip, {key_frz}% frozen members, spread {key_spr}°F)\n\
         6-HOUR TREND: {trend_label}\n\
@@ -1700,7 +1724,7 @@ pub async fn build_long_range_outlook(
     let now_utc = Utc::now();
     let (cycle_id, updated_at_label, next_update_label, next_update_iso) = compute_update_schedule(now_utc);
     let cache_key = format!(
-        "long_range:v2:{:.2}:{:.2}:{}:sim{}",
+        "long_range:v3:{:.2}:{:.2}:{}:sim{}",
         (loc.lat / 0.15).round() * 0.15,
         (loc.lon / 0.15).round() * 0.15,
         cycle_id,
@@ -1860,14 +1884,14 @@ pub async fn build_long_range_outlook(
         "Quiet stretch expected across most of the window".into()
     };
 
-    // Detect Holiday / Major Event in Days 8-14
+    // Detect ALL Holidays / Major Events in Days 6-14 (e.g. both Christmas and New Year's!)
     let parsed_dates: Vec<NaiveDate> = days
         .iter()
         .filter_map(|d| NaiveDate::parse_from_str(&d.date, "%Y-%m-%d").ok())
         .collect();
-    let special_meta = detect_special_event_meta(&parsed_dates);
+    let special_metas = detect_special_events_meta(&parsed_dates);
 
-    // Try local heeler-met:14b-v2 synthesis unless simulating AI failover
+    // Try local heeler-met:14b-v3 synthesis unless simulating AI failover
     let ai_result = if !simulate_ai_down {
         synthesize_long_range_ai(
             client,
@@ -1882,7 +1906,7 @@ pub async fn build_long_range_outlook(
             &ozarks,
             &central,
             &south,
-            special_meta.as_ref(),
+            &special_metas,
             &teleconnections,
             snow_potential.as_ref(),
             &trend_vs_prev_run.label,
@@ -1967,14 +1991,20 @@ pub async fn build_long_range_outlook(
         south.avg_high_f, south.avg_low_f, south.max_precip_pct, south.max_frozen_pct
     );
 
-    let (pattern_headline, bullets, ai_special_sum, ozarks_note, central_note, south_delta_note, ai_model_used, failover) =
+    let (pattern_headline, bullets, ai_special_sums, ozarks_note, central_note, south_delta_note, ai_model_used, failover) =
         if let Some((ai, model_name)) = ai_result {
             let distinct_regional = ai.ozarks_note.as_deref() != ai.south_delta_note.as_deref()
                 && !ai.bullets.iter().any(|b| Some(b.as_str()) == ai.ozarks_note.as_deref());
+            let mut sums = ai.special_event_summaries;
+            if sums.is_empty() {
+                if let Some(s) = ai.special_event_summary.filter(|s| !s.trim().is_empty()) {
+                    sums.push(s);
+                }
+            }
             (
                 ai.pattern_headline,
                 ai.bullets.into_iter().take(4).collect(),
-                ai.special_event_summary,
+                sums,
                 if distinct_regional { ai.ozarks_note.filter(|s| !s.trim().is_empty()).unwrap_or(fallback_ozarks) } else { fallback_ozarks },
                 if distinct_regional { ai.central_note.filter(|s| !s.trim().is_empty()).unwrap_or(fallback_central) } else { fallback_central },
                 if distinct_regional { ai.south_delta_note.filter(|s| !s.trim().is_empty()).unwrap_or(fallback_south) } else { fallback_south },
@@ -2001,7 +2031,7 @@ pub async fn build_long_range_outlook(
             (
                 fallback_headline,
                 fallback_bullets,
-                None,
+                Vec::new(),
                 fallback_ozarks,
                 fallback_central,
                 fallback_south,
@@ -2030,43 +2060,82 @@ pub async fn build_long_range_outlook(
             )
         };
 
-    let special_event = special_meta.map(|(name, badge, date_range, ev_dates)| {
-        let ev_days: Vec<&LongRangeDayOutlook> = days
-            .iter()
-            .filter(|d| {
-                NaiveDate::parse_from_str(&d.date, "%Y-%m-%d")
-                    .map(|nd| ev_dates.contains(&nd))
-                    .unwrap_or(false)
-            })
-            .collect();
-        let ev_max_p = ev_days.iter().map(|d| d.precip_prob_pct).max().unwrap_or(max_precip);
-        let ev_max_f = ev_days.iter().map(|d| d.frozen_member_pct).max().unwrap_or(max_frozen);
-        let ev_hi_min = ev_days.iter().map(|d| d.high_p10_f).min().unwrap_or(key_day.high_p10_f);
-        let ev_hi_max = ev_days.iter().map(|d| d.high_p90_f).max().unwrap_or(key_day.high_p90_f);
+    let special_events: Vec<SpecialEventSpotlight> = special_metas
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (name, badge, date_range, ev_dates))| {
+            let ev_days: Vec<&LongRangeDayOutlook> = days
+                .iter()
+                .filter(|d| {
+                    NaiveDate::parse_from_str(&d.date, "%Y-%m-%d")
+                        .map(|nd| ev_dates.contains(&nd))
+                        .unwrap_or(false)
+                })
+                .collect();
+            let ev_max_p = ev_days.iter().map(|d| d.precip_prob_pct).max().unwrap_or(max_precip);
+            let ev_max_f = ev_days.iter().map(|d| d.frozen_member_pct).max().unwrap_or(max_frozen);
+            let ev_hi_min = ev_days.iter().map(|d| d.high_p10_f).min().unwrap_or(key_day.high_p10_f);
+            let ev_hi_max = ev_days.iter().map(|d| d.high_p90_f).max().unwrap_or(key_day.high_p90_f);
+            let ev_date_strs: Vec<String> = ev_days.iter().map(|d| d.date.clone()).collect();
+            let ev_offsets: Vec<u8> = ev_days.iter().map(|d| d.day_offset).collect();
 
-        let default_sum = if ev_max_p >= 40 {
-            format!(
-                "Long-range models are tracking an active system near {} ({}) with up to {}% precip odds. {} — check back every 6 hours as timing sharpens.",
-                name, date_range, ev_max_p,
-                if ev_max_f >= 20 { "A cold-air/wintry signal exists mainly in northern AR, though spread remains high" } else { "Guidance currently favors liquid rain over winter weather" }
-            )
-        } else {
-            format!(
-                "Early extended signals for {} ({}) lean relatively quiet with precip odds near {}% and wide ensemble temperature spread ({}–{}°F).",
-                name, date_range, ev_max_p, ev_hi_min, ev_hi_max
-            )
-        };
+            // Pick cleanest/driest day within this holiday's dates (or window fallback)
+            let holiday_travel_note = ev_days
+                .iter()
+                .min_by_key(|d| d.precip_prob_pct)
+                .map(|best| {
+                    if best.precip_prob_pct <= 25 {
+                        format!(
+                            "{} looks driest for {} travel/plans ({}% precip odds)",
+                            best.day_label, name, best.precip_prob_pct
+                        )
+                    } else {
+                        format!(
+                            "Keep plans flexible near {} — lowest precip odds currently {} ({}%)",
+                            name, best.day_label, best.precip_prob_pct
+                        )
+                    }
+                })
+                .unwrap_or_else(|| cleanest_travel_window.clone());
 
-        SpecialEventSpotlight {
-            name,
-            date_range,
-            badge,
-            summary: ai_special_sum.filter(|s| !s.trim().is_empty()).unwrap_or(default_sum),
-            precip_outlook: format!("Up to {}% precip ({}% wintry members)", ev_max_p, ev_max_f),
-            temp_outlook: format!("Ensemble highs {}–{}°F", ev_hi_min, ev_hi_max),
-            best_travel_note: cleanest_travel_window.clone(),
-        }
-    });
+            let default_sum = if ev_max_p >= 40 {
+                format!(
+                    "Long-range models are tracking an active system near {} ({}) with up to {}% precip odds. {} — check back every 6 hours as timing sharpens.",
+                    name,
+                    date_range,
+                    ev_max_p,
+                    if ev_max_f >= 20 {
+                        "A cold-air/wintry signal exists mainly in northern AR, though spread remains high"
+                    } else {
+                        "Guidance currently favors liquid rain over winter weather"
+                    }
+                )
+            } else {
+                format!(
+                    "Early extended signals for {} ({}) lean relatively quiet with precip odds near {}% and ensemble highs spanning {}–{}°F.",
+                    name, date_range, ev_max_p, ev_hi_min, ev_hi_max
+                )
+            };
+
+            let ai_sum = ai_special_sums
+                .get(idx)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            SpecialEventSpotlight {
+                name,
+                date_range,
+                badge,
+                summary: ai_sum.unwrap_or(default_sum),
+                precip_outlook: format!("Up to {}% precip ({}% wintry members)", ev_max_p, ev_max_f),
+                temp_outlook: format!("Ensemble highs {}–{}°F", ev_hi_min, ev_hi_max),
+                best_travel_note: holiday_travel_note,
+                dates: ev_date_strs,
+                day_offsets: ev_offsets,
+            }
+        })
+        .collect();
+    let special_event = special_events.first().cloned();
 
     let resp = LongRangeResponse {
         location: loc.clone(),
@@ -2089,6 +2158,7 @@ pub async fn build_long_range_outlook(
         hazard_signal_pct,
         trend_vs_prev_run,
         special_event,
+        special_events,
         regional_split: ArkansasRegionalSplit {
             ozarks_note,
             central_note,
@@ -2919,18 +2989,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_christmas_and_thanksgiving_in_window() {
-        let dec_window: Vec<NaiveDate> = (23..=29)
-            .map(|d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap())
+    fn detects_multiple_holidays_in_6_14_window_without_duplicates() {
+        // Dec 25 – Jan 2 spans BOTH Christmas (First Half) AND New Year's Eve/Day (Second Half)
+        let dec_jan_window: Vec<NaiveDate> = (0..9)
+            .map(|i| NaiveDate::from_ymd_opt(2026, 12, 25).unwrap() + ChronoDuration::days(i))
             .collect();
-        let ev = detect_special_event_meta(&dec_window).expect("Christmas should be detected");
-        assert!(ev.0.contains("Christmas"));
+        let evs = detect_special_events_meta(&dec_jan_window);
+        assert_eq!(evs.len(), 2, "Should detect both Christmas and New Year's without dupes");
+        assert!(evs[0].0.contains("Christmas"));
+        assert!(evs[1].0.contains("New Year"));
 
         let nov_window: Vec<NaiveDate> = (24..=30)
             .map(|d| NaiveDate::from_ymd_opt(2026, 11, d).unwrap())
             .collect();
-        let thx = detect_special_event_meta(&nov_window).expect("Thanksgiving should be detected");
-        assert!(thx.0.contains("Thanksgiving"));
+        let thx = detect_special_events_meta(&nov_window);
+        assert_eq!(thx.len(), 1);
+        assert!(thx[0].0.contains("Thanksgiving"));
     }
 
     #[test]

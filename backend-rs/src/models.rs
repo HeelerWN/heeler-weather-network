@@ -632,6 +632,10 @@ pub struct SpecialEventSpotlight {
     pub precip_outlook: String,
     pub temp_outlook: String,
     pub best_travel_note: String,
+    #[serde(default)]
+    pub dates: Vec<String>,
+    #[serde(default)]
+    pub day_offsets: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -701,6 +705,8 @@ pub struct LongRangeResponse {
     pub hazard_signal_pct: u8,
     pub trend_vs_prev_run: LongRangeTrendShift,
     pub special_event: Option<SpecialEventSpotlight>,
+    #[serde(default)]
+    pub special_events: Vec<SpecialEventSpotlight>,
     pub regional_split: ArkansasRegionalSplit,
     #[serde(default)]
     pub teleconnections: Vec<TeleconnectionIndex>,
