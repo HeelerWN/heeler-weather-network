@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use chrono::Utc;
 use reqwest::Client;
 use serde_json::Value;
@@ -10,7 +10,7 @@ use crate::models::{
     SpaceWeatherAlert, SpaceWeatherDayForecast, SpaceWeatherImpact, SpaceWeatherKpPoint,
     SpaceWeatherResponse, SpaceWeatherScale,
 };
-use crate::services::ai_analyst;
+use crate::services::{ai_analyst, rate_limit};
 
 const SWPC_SCALES_URL: &str = "https://services.swpc.noaa.gov/products/noaa-scales.json";
 const SWPC_KP_1M_URL: &str = "https://services.swpc.noaa.gov/json/planetary_k_index_1m.json";
@@ -31,6 +31,9 @@ pub const SUN_SUVI_131_IMG: &str =
     "https://services.swpc.noaa.gov/images/animations/suvi/primary/131/latest.png";
 
 async fn fetch_json_opt(client: &Client, url: &str, user_agent: &str) -> Option<Value> {
+    if rate_limit::is_cooling_down("noaa_swpc") {
+        return None;
+    }
     let resp = client
         .get(url)
         .header("User-Agent", user_agent)
@@ -38,6 +41,7 @@ async fn fetch_json_opt(client: &Client, url: &str, user_agent: &str) -> Option<
         .send()
         .await
         .ok()?;
+    let resp = rate_limit::check_response("noaa_swpc", resp, 120, 600).ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -261,6 +265,11 @@ pub async fn fetch_space_weather(
         fetch_json_opt(client, SWPC_ALERTS_URL, ua),
     );
 
+    // Prevent overwriting valid cached space weather with a synthetic "G0/Kp 0.0 all-clear" during a SWPC outage
+    if scales_v.is_none() && kp_1m_v.is_none() && kp_fcst_v.is_none() {
+        return Err(anyhow!("All core NOAA SWPC endpoints unavailable"));
+    }
+
     // 1. Parse NOAA R/S/G Scales (current "0", past 24h "-1", forecast "1".."3")
     let cur_obj = scales_v.as_ref().and_then(|v| v.get("0"));
     let past_obj = scales_v.as_ref().and_then(|v| v.get("-1"));
@@ -287,26 +296,29 @@ pub async fn fetch_space_weather(
         })
         .unwrap_or(0.0);
 
-    // 3. Parse 3-hourly observed + predicted Kp forecast series
+    // 3. Parse 3-hourly observed + predicted Kp forecast series (handles both object rows and array-of-arrays)
     let mut kp_series: Vec<SpaceWeatherKpPoint> = Vec::new();
     let mut day_kp_max: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
     if let Some(arr) = kp_fcst_v.as_ref().and_then(|v| v.as_array()) {
         for row in arr {
-            let Some(tt) = row.get("time_tag").and_then(|x| x.as_str()) else {
+            let (tt_opt, kp_opt, obs_str, ns_opt) = if let Some(cols) = row.as_array() {
+                (
+                    cols.first().and_then(|x| x.as_str()),
+                    parse_f64(cols.get(1)),
+                    cols.get(2).and_then(|x| x.as_str()).unwrap_or("observed"),
+                    cols.get(3).and_then(|x| x.as_str()).map(|s| s.to_string()),
+                )
+            } else {
+                (
+                    row.get("time_tag").and_then(|x| x.as_str()),
+                    parse_f64(row.get("kp")),
+                    row.get("observed").and_then(|x| x.as_str()).unwrap_or("observed"),
+                    row.get("noaa_scale").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                )
+            };
+            let (Some(tt), Some(kp)) = (tt_opt, kp_opt) else {
                 continue;
             };
-            let Some(kp) = parse_f64(row.get("kp")) else {
-                continue;
-            };
-            let obs = row
-                .get("observed")
-                .and_then(|x| x.as_str())
-                .unwrap_or("observed")
-                .to_string();
-            let ns = row
-                .get("noaa_scale")
-                .and_then(|x| x.as_str())
-                .map(|s| s.to_string());
             let date_key = tt.get(0..10).unwrap_or("").to_string();
             let entry = day_kp_max.entry(date_key).or_insert(0.0);
             if kp > *entry {
@@ -315,8 +327,8 @@ pub async fn fetch_space_weather(
             kp_series.push(SpaceWeatherKpPoint {
                 time_tag: tt.to_string(),
                 kp: (kp * 100.0).round() / 100.0,
-                observed: obs,
-                noaa_scale: ns,
+                observed: obs_str.to_string(),
+                noaa_scale: ns_opt,
             });
         }
     }
@@ -346,7 +358,9 @@ pub async fn fetch_space_weather(
             let r_min = parse_u8(d_obj.get("R").and_then(|x| x.get("MinorProb")));
             let r_maj = parse_u8(d_obj.get("R").and_then(|x| x.get("MajorProb")));
             let s_prb = parse_u8(d_obj.get("S").and_then(|x| x.get("Prob")));
-            let max_kp = *day_kp_max.get(&date).unwrap_or(&(g_sc as f64 + 2.0));
+            // NOAA G-scale mapping: G1=Kp5, G2=Kp6, G3=Kp7, G4=Kp8, G5=Kp9
+            let fallback_kp = if g_sc > 0 { g_sc as f64 + 4.0 } else { 2.0 };
+            let max_kp = *day_kp_max.get(&date).unwrap_or(&fallback_kp);
             if g_sc > g_3day_max {
                 g_3day_max = g_sc;
             }

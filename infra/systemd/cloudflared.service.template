@@ -6,10 +6,20 @@ Wants=network-online.target heeler-weather.service
 [Service]
 Type=simple
 EnvironmentFile=%h/.config/heeler-weather/cloudflared.env
-ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run
 Restart=always
 RestartSec=5
-NoNewPrivileges=true
+NoNewPrivileges=yes
+UMask=0077
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+MemoryDenyWriteExecute=yes
+TasksMax=128
+MemoryMax=512M
 
 [Install]
 WantedBy=default.target

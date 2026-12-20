@@ -2,6 +2,7 @@ import L from 'leaflet';
 import { SunMedium, ExternalLink } from 'lucide-react';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
 import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
+import { safeExternalUrl } from '../utils/sanitize';
 import type { DomainGeoJson, DroughtResponse, ViewMode } from '../types';
 
 interface Props {
@@ -40,9 +41,9 @@ export function DroughtPage({ data, loading, dark, viewMode, domainGeo, onSelect
           </div>
         </div>
         <a
-          href={data?.source_url ?? 'https://www.drought.gov/states/arkansas'}
+          href={safeExternalUrl(data?.source_url) ?? 'https://www.drought.gov/states/arkansas'}
           target="_blank"
-          rel="noreferrer"
+          rel="noopener noreferrer"
           className="inline-flex items-center gap-1.5 text-xs font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
         >
           Official Drought.gov Portal

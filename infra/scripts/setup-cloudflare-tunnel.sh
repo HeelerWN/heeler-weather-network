@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Heeler Weather Network — One-Command Cloudflare Tunnel Setup (Fedora 45, Rootless User Service)
-# Usage: ./setup-cloudflare-tunnel.sh <YOUR_CLOUDFLARE_TUNNEL_TOKEN>
+# Usage: ./setup-cloudflare-tunnel.sh   (prompts securely without storing token in shell history)
 #
 # Prerequisites in Cloudflare Zero Trust Dashboard (https://one.dash.cloudflare.com):
 #   1. Networks -> Tunnels -> Create a Tunnel (Cloudflared) -> Name: "heeler-weather"
@@ -12,10 +12,11 @@ set -euo pipefail
 
 RAW_INPUT="${*:-}"
 if [[ -z "$RAW_INPUT" ]]; then
-    echo "Usage: $0 <CLOUDFLARE_TUNNEL_TOKEN>" >&2
-    echo "" >&2
-    echo "Get your token from Cloudflare Zero Trust -> Networks -> Tunnels -> Create a Tunnel." >&2
-    echo "You can pass either the raw eyJ... token OR the full 'cloudflared service install ...' line." >&2
+    read -r -s -p "Paste Cloudflare Tunnel Token (or full install line, hidden): " RAW_INPUT
+    echo ""
+fi
+if [[ -z "$RAW_INPUT" ]]; then
+    echo "ERROR: A Cloudflare Tunnel token is required." >&2
     exit 1
 fi
 
@@ -23,8 +24,6 @@ fi
 TOKEN="$(printf '%s' "$RAW_INPUT" | grep -oE 'eyJ[A-Za-z0-9_=-]+' | head -n 1 || true)"
 if [[ -z "$TOKEN" || ${#TOKEN} -lt 40 ]]; then
     echo "ERROR: That does not look like a valid Cloudflare Tunnel token (it should start with 'eyJ...')." >&2
-    echo "Copy the command from Cloudflare's 'Install and run a connector' box and pass it in quotes:" >&2
-    echo "  $0 \"<paste command or eyJ token here>\"" >&2
     exit 1
 fi
 
@@ -42,7 +41,13 @@ TEMPLATE="$SCRIPT_DIR/../systemd/cloudflared.service.template"
 mkdir -p "$CONF_DIR" "$UNIT_DIR"
 chmod 700 "$CONF_DIR"
 
-printf 'CLOUDFLARE_TUNNEL_TOKEN=%s\n' "$TOKEN" > "$CONF_DIR/cloudflared.env"
+# Write atomically with mode 0600 using TUNNEL_TOKEN so cloudflared never exposes the secret in ps/cmdline
+(
+  umask 077
+  TMP_FILE="$(mktemp "$CONF_DIR/.cloudflared.env.XXXXXX")"
+  printf 'TUNNEL_TOKEN=%s\n' "$TOKEN" > "$TMP_FILE"
+  mv -f "$TMP_FILE" "$CONF_DIR/cloudflared.env"
+)
 chmod 600 "$CONF_DIR/cloudflared.env"
 
 cp "$TEMPLATE" "$UNIT_DIR/cloudflared.service"

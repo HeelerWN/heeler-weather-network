@@ -15,6 +15,14 @@ import {
 } from 'lucide-react';
 import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
 import { NightSkyGuide } from '../components/NightSkyGuide';
+import { safeExternalUrl } from '../utils/sanitize';
+
+function withCacheBust(rawUrl: string | undefined | null, token: string): string {
+  const safe = safeExternalUrl(rawUrl);
+  if (!safe) return '';
+  const sep = safe.includes('?') ? '&' : '?';
+  return `${safe}${sep}t=${encodeURIComponent(token)}`;
+}
 import type { HomeResponse, SpaceWeatherResponse, ViewMode } from '../types';
 
 interface Props {
@@ -194,7 +202,7 @@ export function SpaceWeatherPage({ data, loading, viewMode, homeData }: Props) {
           <a
             href="https://www.swpc.noaa.gov/"
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-800/80 hover:bg-slate-700 text-slate-200 border border-slate-600/60 transition"
           >
             <span>NOAA SWPC</span>
@@ -299,7 +307,7 @@ export function SpaceWeatherPage({ data, loading, viewMode, homeData }: Props) {
           </div>
           <div className="bg-slate-950 flex items-center justify-center p-2">
             <img
-              src={`${data.aurora_north_image_url}?t=${encodeURIComponent(cacheBust)}`}
+              src={withCacheBust(data.aurora_north_image_url, cacheBust)}
               alt="Live NOAA SWPC Northern Hemisphere OVATION Aurora Probability Map"
               loading="lazy"
               className="w-full max-h-[420px] object-contain rounded-lg"
@@ -349,7 +357,7 @@ export function SpaceWeatherPage({ data, loading, viewMode, homeData }: Props) {
           </div>
           <div className="bg-slate-950 flex items-center justify-center p-2">
             <img
-              src={`${sunBand === '195' ? data.sun_suvi_195_url : data.sun_suvi_131_url}?t=${encodeURIComponent(cacheBust)}`}
+              src={withCacheBust(sunBand === '195' ? data.sun_suvi_195_url : data.sun_suvi_131_url, cacheBust)}
               alt={`Live NOAA GOES Solar Ultraviolet Imager (${sunBand} Angstrom) view of the Sun`}
               loading="lazy"
               className="w-full max-h-[420px] object-contain rounded-lg"
@@ -504,7 +512,8 @@ export function SpaceWeatherPage({ data, loading, viewMode, homeData }: Props) {
                     Dashed line = Kp 7 (Arkansas Northern Horizon Threshold)
                   </span>
                 </div>
-                <div className="relative h-32 pt-2 flex items-end gap-0.5 sm:gap-1">
+                <div className="pt-2">
+                <div className="relative h-32 flex items-end gap-0.5 sm:gap-1">
                   {/* Kp 7 reference line */}
                   <div
                     className="absolute left-0 right-0 border-t border-dashed border-rose-500/75 pointer-events-none"
@@ -526,6 +535,7 @@ export function SpaceWeatherPage({ data, loading, viewMode, homeData }: Props) {
                       </div>
                     );
                   })}
+                </div>
                 </div>
                 <div className="flex items-center justify-between text-[10.5px] text-slate-500 font-mono">
                   <span>Recent Observed (Solid)</span>

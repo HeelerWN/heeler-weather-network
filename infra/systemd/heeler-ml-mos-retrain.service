@@ -1,11 +1,21 @@
 [Unit]
 Description=Heeler Weather Network — 30-Day Automatic Safe Arkansas ML-MOS Retrainer
 After=network-online.target heeler-weather.service
+RequiresMountsFor=/mnt/heeler-data
 
 [Service]
 Type=oneshot
 WorkingDirectory=/home/HeelerWN/Desktop/HeelerWN AI systm
 Environment=HEELER_DATA_DIR=/mnt/heeler-data/heeler-weather/data
-ExecStart=/home/HeelerWN/Desktop/HeelerWN AI systm/training/.venv/bin/python /home/HeelerWN/Desktop/HeelerWN AI systm/training/scripts/auto_retrain_ml_mos.py
+ExecStart="/home/HeelerWN/Desktop/HeelerWN AI systm/training/.venv/bin/python" "/home/HeelerWN/Desktop/HeelerWN AI systm/training/scripts/auto_retrain_ml_mos.py"
 Nice=15
 IOSchedulingClass=idle
+TimeoutStartSec=900
+NoNewPrivileges=yes
+UMask=0077
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

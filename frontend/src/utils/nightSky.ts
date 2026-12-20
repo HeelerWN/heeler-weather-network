@@ -791,39 +791,55 @@ const BRIGHT_GUIDE_STARS: GuideStarMeta[] = [
 ];
 
 /** Resolve a target Date in Arkansas Central Time (America/Chicago) for a viewing preset */
+function readChicagoClock(d: Date): { hour: number; minute: number } {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Chicago',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(d);
+  const rawHour = Number(parts.find((p) => p.type === 'hour')?.value ?? '12');
+  const rawMin = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
+  return {
+    hour: Number.isFinite(rawHour) ? rawHour % 24 : 12,
+    minute: Number.isFinite(rawMin) ? rawMin : 0,
+  };
+}
+
 export function resolveTargetDate(preset: SkyTimePreset, now: Date = new Date()): Date {
   if (preset === 'now') return now;
 
-  // Read current local wall clock in America/Chicago
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/Chicago',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).formatToParts(now);
-
-  const curHour = Number(parts.find((p) => p.type === 'hour')?.value ?? '12');
-  const curMin = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
+  const { hour: curHour, minute: curMin } = readChicagoClock(now);
 
   let targetHour = 21;
-  if (preset === 'midnight') targetHour = 24;
-  if (preset === 'predawn_5am') targetHour = 29; // 5 AM tomorrow morning
+  let desiredClockHour = 21;
+  if (preset === 'midnight') {
+    targetHour = 24;
+    desiredClockHour = 0;
+  } else if (preset === 'predawn_5am') {
+    targetHour = 29; // 5 AM tomorrow morning
+    desiredClockHour = 5;
+  }
 
-  // If it's currently between midnight and 4 AM and user selects "Tonight 9 PM", use next 9 PM;
-  // if user selects "Pre-Dawn 5 AM" at 2 AM, use upcoming 5 AM (3 hours ahead).
   let deltaHours = targetHour - (curHour + curMin / 60);
   if (preset === 'predawn_5am' && curHour < 5) {
     deltaHours = 5 - (curHour + curMin / 60);
   } else if (preset === 'midnight' && curHour < 3) {
-    deltaHours = 0; // already near midnight
+    deltaHours = -(curHour + curMin / 60); // snap cleanly to 12:00 AM CT
   } else if (preset === 'tonight_9pm' && curHour >= 21) {
     deltaHours = 21 - (curHour + curMin / 60);
   }
 
-  return new Date(now.getTime() + deltaHours * 3_600_000);
+  // Compensate ±1h if the delta crosses a US Central DST transition (spring-forward / fall-back)
+  let candidate = new Date(now.getTime() + deltaHours * 3_600_000);
+  const actual = readChicagoClock(candidate);
+  let hourDiff = desiredClockHour - actual.hour;
+  if (hourDiff > 12) hourDiff -= 24;
+  if (hourDiff < -12) hourDiff += 24;
+  if (Math.abs(hourDiff) === 1) {
+    candidate = new Date(candidate.getTime() + hourDiff * 3_600_000);
+  }
+  return candidate;
 }
 
 export function formatCtTimeLabel(date: Date): string {
@@ -972,7 +988,8 @@ export function projectToSkyDome(
   cy: number,
   radius: number
 ): { x: number; y: number } {
-  const r = (Math.max(0, 90 - Math.max(0, alt)) / 90) * radius;
+  // Keep true angular radius past 90° so SVG circular clipPath cleanly slices partially risen constellations
+  const r = (Math.max(0, 90 - alt) / 90) * radius;
   const azRad = az * DEG2RAD;
   return {
     x: cx - r * Math.sin(azRad),

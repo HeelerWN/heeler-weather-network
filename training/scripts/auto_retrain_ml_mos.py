@@ -29,6 +29,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -107,21 +108,25 @@ def eval_json_model(model_obj: dict, X: np.ndarray) -> np.ndarray:
 def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
     if not db_path.exists():
         return pd.DataFrame()
-    conn = sqlite3.connect(str(db_path))
-    rows = conn.execute(
-        """
-        SELECT vf.station_id, vf.target_date, vf.lead_days, vf.provider,
-               vf.high_f, vf.low_f, vf.precip_prob_pct, vf.precip_in,
-               vo.actual_high_f, vo.actual_low_f, vo.actual_precip_in
-        FROM verification_forecasts vf
-        INNER JOIN verification_observations vo
-          ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
-        WHERE vf.provider NOT IN ('heeler_ai', 'nws_official')
-          AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
-        ORDER BY vf.target_date ASC
-        """
-    ).fetchall()
-    conn.close()
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    try:
+        rows = conn.execute(
+            """
+            SELECT vf.station_id, vf.target_date, vf.lead_days, vf.provider,
+                   vf.high_f, vf.low_f, vf.precip_prob_pct, vf.precip_in,
+                   vo.actual_high_f, vo.actual_low_f, vo.actual_precip_in
+            FROM verification_forecasts vf
+            INNER JOIN verification_observations vo
+              ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
+            WHERE vf.provider NOT IN ('heeler_ai', 'nws_official', 'heeler_long_range_154m')
+              AND vf.lead_days <= 3
+              AND vf.high_f IS NOT NULL AND vf.low_f IS NOT NULL
+              AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
+            ORDER BY vf.target_date ASC
+            """
+        ).fetchall()
+    finally:
+        conn.close()
 
     grouped: dict[tuple[str, str, int], dict] = {}
     for stn, dt, ld, prov, hf, lf, pop, pcp, ah, al, ap in rows:
@@ -143,7 +148,7 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
             hi_den += w
             lo_num += lf * w
             lo_den += w
-            if pop > 0.0 or prov in ("ncep_nbm_conus", "gfs_seamless", "ecmwf_ifs025"):
+            if pop >= 0.0 and (pop > 0.0 or prov in ("ncep_nbm_conus", "gfs_seamless", "ecmwf_ifs025")):
                 pop_num += pop * w
                 pop_den += w
             pcp_num += pcp * w
@@ -275,9 +280,18 @@ def load_baseline_4yr_df(csv_path: Path, dem: OfflineDem) -> pd.DataFrame:
 
 def write_status(payload: dict) -> None:
     STATUS_JSON.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATUS_JSON.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp, STATUS_JSON)
+    fd, tmp_name = tempfile.mkstemp(dir=str(STATUS_JSON.parent), prefix=".ml_mos_status.")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(payload, indent=2))
+        os.replace(tmp_name, STATUS_JSON)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def main() -> int:
@@ -319,12 +333,18 @@ def main() -> int:
         )
         return 0
 
-    # Chronological 75/25 split on LIVE 8-model rows (strictly unseen holdout!)
+    # Strictly 3-way chronological split on LIVE 8-model rows (zero early-stopping holdout leakage!):
+    # 60% train | 15% LightGBM early-stopping validation | 25% strictly untouched final holdout test
     unique_days = sorted(live_df["day"].unique())
-    split_idx = max(1, int(len(unique_days) * 0.75))
-    cutoff_day = unique_days[split_idx - 1]
-    live_tr = live_df[live_df["day"] <= cutoff_day].copy()
-    live_va = live_df[live_df["day"] > cutoff_day].copy()
+    tr_idx = max(1, int(len(unique_days) * 0.60))
+    es_idx = max(tr_idx + 1, int(len(unique_days) * 0.75))
+    tr_cutoff = unique_days[tr_idx - 1]
+    es_cutoff = unique_days[min(es_idx - 1, len(unique_days) - 2)]
+    live_tr = live_df[live_df["day"] <= tr_cutoff].copy()
+    live_es = live_df[(live_df["day"] > tr_cutoff) & (live_df["day"] <= es_cutoff)].copy()
+    live_va = live_df[live_df["day"] > es_cutoff].copy()
+    if live_es.empty:
+        live_es = live_tr.tail(max(10, len(live_tr) // 5)).copy()
 
     base_df = load_baseline_4yr_df(BASELINE_CSV, dem)
     tr_all = pd.concat([base_df, live_tr], ignore_index=True) if not base_df.empty else live_tr
@@ -344,7 +364,7 @@ def main() -> int:
             label=tr_sub[target_col],
             weight=tr_sub["sample_weight"],
         )
-        dval = lgb.Dataset(live_va[DAILY_TEMP_FEATURES], label=live_va[target_col], reference=dtrain)
+        dval = lgb.Dataset(live_es[DAILY_TEMP_FEATURES], label=live_es[target_col], reference=dtrain)
         params = {
             "objective": "regression_l1",
             "metric": "l1",
@@ -406,15 +426,24 @@ def main() -> int:
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         shutil.copy2(ARTIFACT_JSON, BACKUP_DIR / f"ml_mos_arkansas_{ts}.json")
-        new_art["version"] = max(4, int(current_art.get("version", 3)))
+        new_art["version"] = max(4, int(current_art.get("version", 3)) + 1)
         new_art["trained_utc"] = now_iso
         new_art["source"] = (
             f"Auto-retrained 4-year IEM + {live_n} live 8-model Arkansas ASOS station-days "
             f"(promoted: {', '.join(promoted_heads)})"
         )
-        tmp = ARTIFACT_JSON.with_suffix(".tmp")
-        tmp.write_text(json.dumps(new_art, separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, ARTIFACT_JSON)
+        fd, tmp_name = tempfile.mkstemp(dir=str(ARTIFACT_JSON.parent), prefix=".ml_mos_arkansas.")
+        try:
+            os.fchmod(fd, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(new_art, separators=(",", ":")))
+            os.replace(tmp_name, ARTIFACT_JSON)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
         print(f"Promoted ML-MOS v{new_art['version']} ({', '.join(promoted_heads)}). Restarting backend...", flush=True)
         subprocess.run(["systemctl", "--user", "restart", "heeler-weather.service"], check=False)
 

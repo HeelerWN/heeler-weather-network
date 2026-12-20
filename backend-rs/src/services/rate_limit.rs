@@ -28,51 +28,56 @@ pub fn cache_key_for(provider: &str) -> String {
 /// Parses an HTTP `Retry-After` header value (either delta-seconds like `"11612"`
 /// or an RFC 2822 HTTP-date like `"Mon, 14 Dec 2026 23:00:00 GMT"`), clamped cleanly.
 pub fn parse_retry_after_value(raw: Option<&str>, default_secs: i64, max_secs: i64) -> i64 {
-    let min_secs = default_secs.min(60).max(30);
+    let safe_max = max_secs.max(1);
+    let min_secs = default_secs.min(60).max(30).min(safe_max);
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return default_secs.clamp(min_secs, max_secs);
+        return default_secs.clamp(min_secs, safe_max);
     };
 
     if let Ok(secs) = s.parse::<i64>() {
-        return secs.clamp(min_secs, max_secs);
+        return secs.clamp(min_secs, safe_max);
     }
 
     if let Ok(dt) = DateTime::parse_from_rfc2822(s) {
         let delta = dt.with_timezone(&Utc).timestamp() - Utc::now().timestamp();
-        return delta.clamp(min_secs, max_secs);
+        return delta.clamp(min_secs, safe_max);
     }
 
-    default_secs.clamp(min_secs, max_secs)
+    default_secs.clamp(min_secs, safe_max)
 }
 
 /// Returns remaining cooldown seconds if this upstream provider recently returned HTTP 429.
+/// Caches non-cooled status (`0`) in memory after cold-start lookup so steady-state checks perform zero SQLite I/O.
 pub fn remaining_cooldown_secs(provider: &str) -> Option<i64> {
     let now = Utc::now().timestamp();
 
     if let Ok(guard) = mem_map().lock() {
         if let Some(&exp) = guard.get(provider) {
-            if exp > now {
-                return Some(exp - now);
-            }
+            return if exp > now { Some(exp - now) } else { None };
         }
     }
 
+    let mut resolved_exp = 0_i64;
     if let Some(cache) = STORE.get() {
         let key = cache_key_for(provider);
         if let Some(exp) = cache.get_fresh::<i64>(&key) {
             if exp > now {
-                if let Ok(mut guard) = mem_map().lock() {
-                    guard.insert(provider.to_string(), exp);
-                }
-                return Some(exp - now);
+                resolved_exp = exp;
             }
         } else if cache.get_fresh::<bool>(&key).unwrap_or(false) {
             // Backwards compatibility with legacy boolean `om_rate_limit_cooldown:v1` entries
-            return Some(60);
+            resolved_exp = now + 60;
         }
     }
 
-    None
+    if let Ok(mut guard) = mem_map().lock() {
+        guard.insert(provider.to_string(), resolved_exp);
+    }
+    if resolved_exp > now {
+        Some(resolved_exp - now)
+    } else {
+        None
+    }
 }
 
 pub fn is_cooling_down(provider: &str) -> bool {

@@ -24,7 +24,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self' tauri: asset:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://heelerwn.com https://www.heelerwn.com http://127.0.0.1:8000 http://localhost:8000 https://*.tile.openstreetmap.org https://tile.openstreetmap.org https://*.basemaps.cartocdn.com https://mesonet.agron.iastate.edu https://services.swpc.noaa.gov https://www.cpc.ncep.noaa.gov https://www.wpc.ncep.noaa.gov https://www.spc.noaa.gov https://droughtmonitor.unl.edu https://cdn.star.nesdis.noaa.gov; connect-src 'self' https://heelerwn.com https://www.heelerwn.com http://127.0.0.1:8000 http://localhost:8000 https://nominatim.openstreetmap.org; font-src 'self' data:; form-action 'self' https://www.paypal.com; object-src 'none'; base-uri 'self'"
     }
   },
   "bundle": {

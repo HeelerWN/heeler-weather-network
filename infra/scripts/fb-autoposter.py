@@ -138,6 +138,7 @@ def load_state() -> dict[str, Any]:
 
 
 def save_state(state: dict[str, Any]) -> None:
+    import tempfile
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     # Prune posted_alert_ids older than 72h
     now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
@@ -148,9 +149,18 @@ def save_state(state: dict[str, Any]) -> None:
         k: v for k, v in state.get("last_alert_county_ts", {}).items() if now_ts - float(v) < 12 * 3600
     }
     state["recent_posts"] = state.get("recent_posts", [])[-30:]
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    tmp.replace(STATE_FILE)
+    fd, tmp_name = tempfile.mkstemp(dir=str(STATE_FILE.parent), prefix=".fb_state.")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(state, indent=2))
+        os.replace(tmp_name, STATE_FILE)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def http_get_json(url: str, timeout: int = 25) -> Any:
@@ -230,7 +240,7 @@ def clean_glyphs(text: str) -> str:
 
 
 def wrap_text(draw: ImageDraw.ImageDraw, text: str, font: Any, max_width: int, max_lines: int = 4) -> list[str]:
-    words = clean_glyphs(text).split()
+    words = clean_glyphs(text or "").split()
     lines: list[str] = []
     cur = ""
     for w in words:
@@ -240,9 +250,10 @@ def wrap_text(draw: ImageDraw.ImageDraw, text: str, font: Any, max_width: int, m
             cur = test
         else:
             lines.append(cur)
-            cur = w
-            if len(lines) >= max_lines - 1:
+            if len(lines) >= max_lines:
+                cur = ""
                 break
+            cur = w
     if cur and len(lines) < max_lines:
         lines.append(cur)
     return lines
@@ -1411,8 +1422,11 @@ def evaluate_severe_candidate() -> tuple[int, str, dict[str, Any], bool, str] | 
     return None
 
 
-def build_severe_post(force_preview: bool = False) -> tuple[str, Path, int, str] | None:
-    cand = evaluate_severe_candidate()
+def build_severe_post(
+    force_preview: bool = False,
+    precomputed: tuple[int, str, dict[str, Any], bool, str] | None = None,
+) -> tuple[str, Path, int, str] | None:
+    cand = precomputed if precomputed is not None else evaluate_severe_candidate()
     if cand is None:
         if not force_preview:
             return None
@@ -1462,12 +1476,13 @@ def build_severe_post(force_preview: bool = False) -> tuple[str, Path, int, str]
 def is_high_impact_ar_alert(alert: dict[str, Any]) -> bool:
     area = str(alert.get("area_desc") or "")
     sender = str(alert.get("sender_name") or "")
-    # Must affect Arkansas (either AR in area/sender or Arkansas WFOs)
+    # Only Little Rock WFO is 100% Arkansas; bordering WFOs (Tulsa/Memphis/Shreveport/Jackson/Springfield)
+    # must explicitly include an Arkansas county (", AR" / "Arkansas") so out-of-state alerts never post!
     ar_match = (
         ", AR" in area
+        or area.endswith(" AR")
         or "Arkansas" in area
         or "Little Rock AR" in sender
-        or any(w in sender for w in ("Little Rock", "Tulsa", "Memphis", "Shreveport", "Jackson MS", "Springfield MO"))
     )
     if not ar_match:
         return False
@@ -1521,7 +1536,7 @@ def build_alert_post(alert: dict[str, Any]) -> tuple[str, Path]:
     return ai_text, img_path
 
 
-def build_longrange_post(force_preview: bool = False) -> tuple[str, Path, int] | None:
+def evaluate_longrange_candidate() -> tuple[dict[str, Any], int] | None:
     lr = http_get_json(f"{API_BASE}/api/long-range", 30)
     snow = lr.get("snow_potential") or {}
     snow_dust = int(snow.get("max_dusting_prob_pct") or 0)
@@ -1533,8 +1548,32 @@ def build_longrange_post(force_preview: bool = False) -> tuple[str, Path, int] |
         or int(lr.get("temp_trend_pct") or 0) >= 65
         or int(lr.get("precip_signal_pct") or 0) >= 65
     )
-    if not (has_strong_snow or has_pattern or force_preview):
+    if not (has_strong_snow or has_pattern):
         return None
+    return lr, snow_dust
+
+
+def build_longrange_post(
+    force_preview: bool = False,
+    precomputed: tuple[dict[str, Any], int] | None = None,
+) -> tuple[str, Path, int] | None:
+    if precomputed is not None:
+        lr, snow_dust = precomputed
+        snow = lr.get("snow_potential") or {}
+        snow_1in = int(snow.get("max_1in_prob_pct") or 0)
+    else:
+        cand = evaluate_longrange_candidate()
+        if cand is not None:
+            lr, snow_dust = cand
+            snow = lr.get("snow_potential") or {}
+            snow_1in = int(snow.get("max_1in_prob_pct") or 0)
+        elif force_preview:
+            lr = http_get_json(f"{API_BASE}/api/long-range", 30)
+            snow = lr.get("snow_potential") or {}
+            snow_dust = int(snow.get("max_dusting_prob_pct") or 0)
+            snow_1in = int(snow.get("max_1in_prob_pct") or 0)
+        else:
+            return None
 
     split = lr.get("regional_split") or {}
     facts = (
@@ -1572,8 +1611,16 @@ def build_longrange_post(force_preview: bool = False) -> tuple[str, Path, int] |
 # Official Meta Graph API Publisher (Zero Third-Party SaaS)
 # ---------------------------------------------------------------------------
 def fb_verify_token(page_id: str, token: str, version: str = "v22.0") -> dict[str, Any]:
-    q = urllib.parse.urlencode({"fields": "id,name,link", "access_token": token})
-    return http_get_json(f"https://graph.facebook.com/{version}/{page_id}?{q}", timeout=20)
+    # Pass Page Access Token in Authorization: Bearer header (never in URL query string)
+    req = urllib.request.Request(
+        f"https://graph.facebook.com/{version}/{page_id}?fields=id,name,link",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "HeelerFBPoster/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode("utf-8"))
 
 
 def fb_publish_photo_post(
@@ -1659,6 +1706,8 @@ def deliver(
 # Autonomous 5-Minute Scheduler Tick
 # ---------------------------------------------------------------------------
 def run_daemon_tick(cfg: dict[str, str]) -> None:
+    import fcntl
+
     if cfg.get("FB_ENABLED", "1") != "1":
         print("[fb-poster] Disabled (FB_ENABLED != 1); skipping.")
         return
@@ -1666,11 +1715,30 @@ def run_daemon_tick(cfg: dict[str, str]) -> None:
         print("[fb-poster] Waiting for Meta credentials in ~/.config/heeler-weather/facebook.env")
         return
 
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = STATE_FILE.parent / ".fb_autoposter.lock"
+    lock_fp = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_fp.close()
+        print("[fb-poster] Previous tick still running; skipping overlapping tick.")
+        return
+
+    try:
+        _run_daemon_tick_locked(cfg)
+    finally:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_fp.close()
+
+
+def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
     state = load_state()
     now_ct = dt.datetime.now(CT)
     now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
     today_str = now_ct.strftime("%Y-%m-%d")
-    changed = False
 
     # 1. Urgent High-Impact NWS Alerts (highest priority, checked every 5 min)
     try:
@@ -1691,7 +1759,7 @@ def run_daemon_tick(cfg: dict[str, str]) -> None:
             if deliver(cfg, state, "alert", msg, img, dry_run=False):
                 state.setdefault("posted_alert_ids", {})[aid] = now_ts
                 state.setdefault("last_alert_county_ts", {})[area_key] = now_ts
-                changed = True
+                save_state(state)  # Persist immediately so a later timeout can never double-post
                 break  # Max 1 alert post per 5-min tick so feed stays clean
     except Exception as exc:
         print(f"[fb-poster] Alert check error: {exc}", file=sys.stderr)
@@ -1708,39 +1776,45 @@ def run_daemon_tick(cfg: dict[str, str]) -> None:
             msg, img = build_morning_post()
             if deliver(cfg, state, "morning", msg, img, dry_run=False):
                 state["last_morning_date"] = today_str
-                changed = True
+                save_state(state)
         except Exception as exc:
             print(f"[fb-poster] Morning post error: {exc}", file=sys.stderr)
 
-    # 3. Severe Weather Outlook (6h cooldown, or immediate on SPC category upgrade)
+    # 3. Severe Weather Outlook (check cooldown BEFORE running 14B LLM inference & PNG render!)
     try:
-        res = build_severe_post(force_preview=False)
-        if res is not None:
-            msg, img, rank, sig = res
+        cand = evaluate_severe_candidate()
+        if cand is not None:
+            rank, sig = cand[0], cand[1]
             elapsed = now_ts - float(state.get("last_severe_ts", 0))
             upgraded = rank > int(state.get("last_severe_rank", 0))
             if (elapsed >= 6 * 3600 or upgraded) and sig != state.get("last_severe_sig"):
-                if deliver(cfg, state, "severe", msg, img, dry_run=False):
-                    state["last_severe_ts"] = now_ts
-                    state["last_severe_rank"] = rank
-                    state["last_severe_sig"] = sig
-                    changed = True
+                res = build_severe_post(force_preview=False, precomputed=cand)
+                if res is not None:
+                    msg, img, rank, sig = res
+                    if deliver(cfg, state, "severe", msg, img, dry_run=False):
+                        state["last_severe_ts"] = now_ts
+                        state["last_severe_rank"] = rank
+                        state["last_severe_sig"] = sig
+                        save_state(state)
     except Exception as exc:
         print(f"[fb-poster] Severe outlook check error: {exc}", file=sys.stderr)
 
-    # 4. Long-Range / Winter Snow Potential (48h cooldown, or +20% snow jump; daytime only 9 AM–8 PM CT)
+    # 4. Long-Range / Winter Snow Potential (check cooldown BEFORE running 14B LLM inference & PNG render!)
     if 9 <= now_ct.hour <= 20:
         try:
-            res_lr = build_longrange_post(force_preview=False)
-            if res_lr is not None:
-                msg, img, snow_pct = res_lr
+            cand_lr = evaluate_longrange_candidate()
+            if cand_lr is not None:
+                snow_pct = cand_lr[1]
                 elapsed = now_ts - float(state.get("last_longrange_ts", 0))
                 snow_jump = snow_pct >= int(state.get("last_longrange_snow_pct", 0)) + 20
                 if elapsed >= 48 * 3600 or snow_jump:
-                    if deliver(cfg, state, "longrange", msg, img, dry_run=False):
-                        state["last_longrange_ts"] = now_ts
-                        state["last_longrange_snow_pct"] = snow_pct
-                        changed = True
+                    res_lr = build_longrange_post(force_preview=False, precomputed=cand_lr)
+                    if res_lr is not None:
+                        msg, img, snow_pct = res_lr
+                        if deliver(cfg, state, "longrange", msg, img, dry_run=False):
+                            state["last_longrange_ts"] = now_ts
+                            state["last_longrange_snow_pct"] = snow_pct
+                            save_state(state)
         except Exception as exc:
             print(f"[fb-poster] Long-range check error: {exc}", file=sys.stderr)
 
@@ -1751,7 +1825,7 @@ def run_daemon_tick(cfg: dict[str, str]) -> None:
                 msg, img = build_santa_post(23)
                 if deliver(cfg, state, "santa", msg, img, dry_run=False):
                     state["last_santa_dec23_year"] = now_ct.year
-                    changed = True
+                    save_state(state)
             except Exception as exc:
                 print(f"[fb-poster] Santa Dec 23 post error: {exc}", file=sys.stderr)
     elif now_ct.month == 12 and now_ct.day == 24 and 9 <= now_ct.hour <= 20:
@@ -1760,12 +1834,9 @@ def run_daemon_tick(cfg: dict[str, str]) -> None:
                 msg, img = build_santa_post(24)
                 if deliver(cfg, state, "santa", msg, img, dry_run=False):
                     state["last_santa_dec24_year"] = now_ct.year
-                    changed = True
+                    save_state(state)
             except Exception as exc:
                 print(f"[fb-poster] Santa Dec 24 post error: {exc}", file=sys.stderr)
-
-    if changed:
-        save_state(state)
 
 
 def main() -> int:
@@ -1828,29 +1899,34 @@ def main() -> int:
         return 0
 
     if args.post_now:
+        now_ct = dt.datetime.now(CT)
+        posted = False
         if args.post_now == "morning":
             msg, img = build_morning_post()
-            deliver(cfg, state, "morning", msg, img, dry_run=False)
-            state["last_morning_date"] = dt.datetime.now(CT).strftime("%Y-%m-%d")
+            if deliver(cfg, state, "morning", msg, img, dry_run=False):
+                state["last_morning_date"] = now_ct.strftime("%Y-%m-%d")
+                posted = True
         elif args.post_now == "severe":
             res = build_severe_post(force_preview=True)
-            if res:
-                deliver(cfg, state, "severe", res[0], res[1], dry_run=False)
+            if res and deliver(cfg, state, "severe", res[0], res[1], dry_run=False):
                 state["last_severe_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
+                posted = True
         elif args.post_now == "longrange":
             res_lr = build_longrange_post(force_preview=True)
-            if res_lr:
-                deliver(cfg, state, "longrange", res_lr[0], res_lr[1], dry_run=False)
+            if res_lr and deliver(cfg, state, "longrange", res_lr[0], res_lr[1], dry_run=False):
                 state["last_longrange_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
+                posted = True
         elif args.post_now == "santa":
-            day_n = 24 if dt.datetime.now(CT).day >= 24 else 23
+            day_n = 24 if (now_ct.month == 12 and now_ct.day >= 24) else 23
             msg, img = build_santa_post(day_n)
-            deliver(cfg, state, "santa", msg, img, dry_run=False)
-            if day_n == 23:
-                state["last_santa_dec23_year"] = dt.datetime.now(CT).year
-            else:
-                state["last_santa_dec24_year"] = dt.datetime.now(CT).year
-        save_state(state)
+            if deliver(cfg, state, "santa", msg, img, dry_run=False):
+                if day_n == 23:
+                    state["last_santa_dec23_year"] = now_ct.year
+                else:
+                    state["last_santa_dec24_year"] = now_ct.year
+                posted = True
+        if posted:
+            save_state(state)
         return 0
 
     if args.daemon_tick:

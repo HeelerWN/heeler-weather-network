@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Compass, Eye, Hand, Moon, Sparkles, Star, Telescope } from 'lucide-react';
 import type { HomeResponse, ViewMode } from '../types';
 import {
@@ -65,10 +65,19 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
   );
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showAllConstellations, setShowAllConstellations] = useState<boolean>(false);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+
+  // Refresh the live sky dome every 60 seconds when viewing "Right Now"
+  useEffect(() => {
+    if (preset !== 'now') return;
+    setNowTick(Date.now());
+    const id = window.setInterval(() => setNowTick(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, [preset]);
 
   const snapshot = useMemo(
-    () => computeNightSkySnapshot(lat, lon, preset),
-    [lat, lon, preset]
+    () => computeNightSkySnapshot(lat, lon, preset, new Date(nowTick)),
+    [lat, lon, preset, nowTick]
   );
 
   const selectedConstellation: VisibleConstellation | null = useMemo(() => {

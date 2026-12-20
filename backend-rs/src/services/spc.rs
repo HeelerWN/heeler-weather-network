@@ -42,6 +42,9 @@ pub async fn fetch_spc_outlook_day(
                 fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day2otlk_wind.nolyr.geojson"),
                 fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day2otlk_hail.nolyr.geojson"),
             );
+            if r_cat.is_err() && r_torn.is_err() && r_wind.is_err() && r_hail.is_err() {
+                return Err(anyhow::anyhow!("All SPC Day 2 outlook feeds unavailable"));
+            }
             Ok(SpcBundle {
                 cat: r_cat.unwrap_or_else(|_| empty()),
                 torn: r_torn.unwrap_or_else(|_| empty()),
@@ -55,6 +58,9 @@ pub async fn fetch_spc_outlook_day(
                 fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day3otlk_cat.nolyr.geojson"),
                 fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day3otlk_prob.nolyr.geojson"),
             );
+            if r_cat.is_err() && r_prob.is_err() {
+                return Err(anyhow::anyhow!("All SPC Day 3 outlook feeds unavailable"));
+            }
             let prob = r_prob.unwrap_or_else(|_| empty());
             Ok(SpcBundle {
                 cat: r_cat.unwrap_or_else(|_| empty()),
@@ -70,6 +76,9 @@ pub async fn fetch_spc_outlook_day(
                 fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day1otlk_wind.nolyr.geojson"),
                 fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day1otlk_hail.nolyr.geojson"),
             );
+            if r_cat.is_err() && r_torn.is_err() && r_wind.is_err() && r_hail.is_err() {
+                return Err(anyhow::anyhow!("All SPC Day 1 outlook feeds unavailable"));
+            }
             Ok(SpcBundle {
                 cat: r_cat.unwrap_or_else(|_| empty()),
                 torn: r_torn.unwrap_or_else(|_| empty()),

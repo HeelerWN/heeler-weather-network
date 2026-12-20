@@ -193,7 +193,10 @@ def list_recent_scans(site: str, count: int, cache_dir: Path) -> list[dict]:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "HeelerWeatherNetwork/1.0"})
             with urllib.request.urlopen(req, timeout=12) as resp:
-                root = ET.fromstring(resp.read())
+                raw_xml = resp.read(4 * 1024 * 1024 + 1)
+                if len(raw_xml) > 4 * 1024 * 1024 or b"<!DOCTYPE" in raw_xml[:4096].upper() or b"<!ENTITY" in raw_xml[:4096].upper():
+                    continue
+                root = ET.fromstring(raw_xml)
             found = sorted(
                 f"unidata-nexrad-level2/{el.text}"
                 for el in root.findall("s3:Contents/s3:Key", ns)

@@ -1486,7 +1486,7 @@ export function LongRangePage({
 
     const tl = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution:
-        '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> (ODbL) · Heeler Weather Network',
+        '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> (ODbL) · Heeler Weather Network',
       maxZoom: 18,
       detectRetina: true,
       className: dark ? 'heeler-osm-dark' : 'heeler-osm-light',
@@ -1530,7 +1530,7 @@ export function LongRangePage({
     if (tileLayerRef.current) tileLayerRef.current.remove();
     const tl = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution:
-        '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> (ODbL) · Heeler Weather Network',
+        '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> (ODbL) · Heeler Weather Network',
       maxZoom: 18,
       detectRetina: true,
       className: dark ? 'heeler-osm-dark' : 'heeler-osm-light',
@@ -2286,7 +2286,7 @@ export function LongRangePage({
               <a
                 href={sharePreview.url}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-100 transition"
               >
                 <ExternalLink className="w-3.5 h-3.5" />

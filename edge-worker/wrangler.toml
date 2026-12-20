@@ -8,18 +8,15 @@ binding = "ASSETS"
 not_found_handling = "single-page-application"
 run_worker_first = [
   "/api/*",
-  "/",
-  "/precip",
-  "/severe",
-  "/long-range",
-  "/drought",
-  "/wildfire",
-  "/space-weather",
-  "/about",
-  "/learn",
-  "/feedback",
-  "/santa",
-  "/weather/*"
+  "/*",
+  "!/assets/*",
+  "!/sw.js",
+  "!/manifest.webmanifest",
+  "!/favicon*",
+  "!/icon-*.png",
+  "!/og-banner.*",
+  "!/robots.txt",
+  "!/sitemap.xml"
 ]
 
 [vars]

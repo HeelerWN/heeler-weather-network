@@ -1,4 +1,4 @@
-use crate::config::{AlertScope, DesktopConfig};
+use crate::config::{is_allowed_server_url, AlertScope, DesktopConfig};
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
@@ -43,6 +43,7 @@ pub fn spawn_background_monitor(app: AppHandle, runtime: Arc<MonitorRuntime>) {
     tauri::async_runtime::spawn(async move {
         let http = Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(USER_AGENT)
             .build()
             .unwrap_or_else(|_| Client::new());
@@ -129,8 +130,17 @@ async fn run_alert_check(
             format!("⚠ {} (Arkansas)", alert.event)
         };
 
-        let body = build_notification_body(alert);
-        let _ = app.notification().builder().title(&title).body(&body).show();
+        // Cap OS notification popups to 6 per 90s cycle to prevent desktop toast storms during major outbreaks
+        if new_notifications_sent < 6 {
+            let body = sanitize_notification_text(&build_notification_body(alert));
+            let safe_title = sanitize_notification_text(&title);
+            let _ = app
+                .notification()
+                .builder()
+                .title(&safe_title)
+                .body(&body)
+                .show();
+        }
         new_notifications_sent += 1;
     }
 
@@ -198,7 +208,7 @@ fn update_tray_status(
 
 async fn fetch_alerts_with_failover(http: &Client, server_url: &str) -> (Vec<WarningAlert>, String) {
     let base = server_url.trim().trim_end_matches('/');
-    if !base.is_empty() {
+    if !base.is_empty() && is_allowed_server_url(base) {
         let url = format!("{}/api/alerts", base);
         if let Ok(resp) = http.get(&url).send().await {
             if resp.status().is_success() {
@@ -422,6 +432,19 @@ pub fn matches_monitored_area(alert: &WarningAlert, county: &str, town_name: &st
         }
     }
     false
+}
+
+fn sanitize_notification_text(raw: &str) -> String {
+    // Strip control chars and neutralize Pango markup chars (`&`, `<`, `>`) used by Linux notification daemons
+    raw.chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .map(|c| match c {
+            '<' => '(',
+            '>' => ')',
+            '&' => '+',
+            other => other,
+        })
+        .collect()
 }
 
 fn build_notification_body(alert: &WarningAlert) -> String {

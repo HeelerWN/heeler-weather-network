@@ -172,7 +172,10 @@ def _list_s3_keys(sess: requests.Session, product: str, dt_utc: datetime, timeou
     prefix = f"{product}/{dt_utc.year}/{dt_utc.timetuple().tm_yday:03d}/{dt_utc.hour:02d}/"
     r = sess.get(f"{GOES_S3_BASE}/?list-type=2&prefix={prefix}", timeout=timeout)
     r.raise_for_status()
-    root = ET.fromstring(r.content)
+    raw = r.content
+    if len(raw) > 4 * 1024 * 1024 or b"<!DOCTYPE" in raw[:4096].upper() or b"<!ENTITY" in raw[:4096].upper():
+        raise ValueError("Unsafe or oversized S3 XML listing")
+    root = ET.fromstring(raw)
     return [c.find("s3:Key", S3_NS).text for c in root.findall("s3:Contents", S3_NS) if c.find("s3:Key", S3_NS) is not None]
 
 
@@ -722,9 +725,9 @@ def main() -> None:
     )
     if is_daytime and np.any(vis_albedo_grid >= 0.0):
         vis_cloud = np.clip((vis_albedo_grid - 0.16) / 0.44, 0.0, 1.0) * 100.0
-        cloud_grid = np.maximum(vis_cloud, np.maximum(ir_cloud, fog_cloud))
+        cloud_grid = np.fmax(vis_cloud, np.fmax(ir_cloud, fog_cloud))
     else:
-        cloud_grid = np.maximum(ir_cloud, fog_cloud)
+        cloud_grid = np.fmax(ir_cloud, fog_cloud)
 
     min_ir_c = float(np.nanmin(ir_grid)) if np.any(np.isfinite(ir_grid)) else 15.0
     cold_top_pct = float(np.mean(np.isfinite(ir_grid) & (ir_grid <= -35.0)) * 100.0)
@@ -896,10 +899,11 @@ def main() -> None:
                 h_pts = json.loads(sp["glm_path"].read_text(encoding="utf-8"))
             except Exception:
                 h_pts = []
-        elif sp["glm_dl"] or (sp["k13_dl"] is not None):
+        elif sp["glm_dl"]:
             raws_g = [fetched_blobs.get(gk) for gk in sp["glm_dl"]]
-            h_pts, _ = _decode_glm_bucket(raws_g, max_points=180)
-            _atomic_write_json(sp["glm_path"], h_pts)
+            if any(b is not None for b in raws_g):
+                h_pts, _ = _decode_glm_bucket(raws_g, max_points=180)
+                _atomic_write_json(sp["glm_path"], h_pts)
 
         timeline_frames.append({
             "scan_time_utc": h_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),

@@ -59,6 +59,12 @@ impl VapidKeys {
         let path = dir.join("vapid_keys.json");
 
         if path.exists() {
+            // Ensure existing VAPID private key file stays strictly owner-only (0600)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
             let raw = fs::read_to_string(&path)
                 .map_err(|e| anyhow!("Refusing to overwrite existing {:?}: {}", path, e))?;
             let disk: VapidDiskFile = serde_json::from_str(&raw)
@@ -274,10 +280,24 @@ pub fn validate_push_subscription(endpoint: &str, p256dh: &str, auth: &str) -> R
     Ok(())
 }
 
+/// Dedicated HTTPS-only, zero-redirect client for Web Push so a compromised push
+/// host can never redirect VAPID-signed POSTs to internal loopback or non-HTTPS URLs.
+fn webpush_http_client() -> &'static Client {
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(12))
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+}
+
 /// Sends an encrypted, VAPID-signed Web Push notification to any browser/phone endpoint
 /// (Google Android FCM, Apple iOS/macOS Web Push, Mozilla Firefox Autopush).
 pub async fn send_webpush(
-    client: &Client,
+    _client: &Client,
     vapid: &VapidKeys,
     sub: &PushSubscriptionRecord,
     payload_json: &serde_json::Value,
@@ -296,7 +316,8 @@ pub async fn send_webpush(
         return PushSendOutcome::Failed;
     };
 
-    match client
+    let push_client = webpush_http_client();
+    match push_client
         .post(&sub.endpoint)
         .header("Authorization", auth_header)
         .header("Content-Encoding", "aes128gcm")
@@ -324,7 +345,8 @@ pub async fn send_webpush(
             }
         }
         Err(e) => {
-            tracing::warn!("Web Push delivery error: {}", e);
+            // Strip secret subscription endpoint URL from transport error logs
+            tracing::warn!("Web Push delivery error: {}", e.without_url());
             PushSendOutcome::Failed
         }
     }

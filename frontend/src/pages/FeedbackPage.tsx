@@ -330,7 +330,7 @@ export function FeedbackPage({ defaultLocation, viewMode }: Props) {
           <a
             href="https://github.com/HeelerWN/heeler-weather-network/issues"
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="inline-flex items-center gap-1.5 text-xs font-bold text-cyan-700 dark:text-cyan-400 hover:underline"
           >
             github.com/HeelerWN/heeler-weather-network/issues

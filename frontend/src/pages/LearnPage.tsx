@@ -1727,7 +1727,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
                     key={item.url}
                     href={item.url}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="group rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] hover:border-[#2c6e91] dark:hover:border-[#82b8d9] p-4 transition flex flex-col justify-between gap-2"
                   >
                     <div>

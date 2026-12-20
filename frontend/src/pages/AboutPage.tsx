@@ -13,6 +13,7 @@ import {
   Download,
 } from 'lucide-react';
 import { MobileInstallAndPushCard } from '../components/MobileInstallAndPushCard';
+import { safeExternalUrl } from '../utils/sanitize';
 import { getApiBase, isTauriDesktop } from '../desktop';
 import type { AboutResponse, ViewMode } from '../types';
 
@@ -42,14 +43,15 @@ function fmtBrier(v?: number | null): string {
 export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props) {
   const isCompact = viewMode !== 'desktop';
   const donationUrl =
-    (import.meta.env.VITE_DONATION_URL as string | undefined) ||
-    data?.donation_url ||
-    'https://www.paypal.com/donate/?hosted_button_id=W68MUXQBX9PRC';
+    safeExternalUrl(
+      (import.meta.env.VITE_DONATION_URL as string | undefined) || data?.donation_url
+    ) || 'https://www.paypal.com/donate/?hosted_button_id=W68MUXQBX9PRC';
 
   const paypalButtonId = (() => {
     try {
       const u = new URL(donationUrl);
-      if (u.hostname.endsWith('paypal.com')) {
+      const host = u.hostname.toLowerCase();
+      if (u.protocol === 'https:' && (host === 'paypal.com' || host.endsWith('.paypal.com'))) {
         return u.searchParams.get('hosted_button_id') || 'W68MUXQBX9PRC';
       }
     } catch {
@@ -211,7 +213,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
             action="https://www.paypal.com/donate"
             method="post"
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="shrink-0"
           >
             <input type="hidden" name="hosted_button_id" value={paypalButtonId} />
@@ -228,7 +230,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
           <a
             href={donationUrl}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="shrink-0 inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-sm transition shadow-lg shadow-cyan-500/20"
           >
             Donate via PayPal
@@ -466,7 +468,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
             <a
               href="https://github.com/HeelerWN/heeler-weather-network/releases/latest"
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="shrink-0 inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-xs transition shadow-sm"
             >
               <Download className="w-4 h-4" />
@@ -488,7 +490,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
             <a
               href="https://github.com/HeelerWN/heeler-weather-network/releases/latest"
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 font-semibold text-cyan-700 dark:text-cyan-400 hover:underline"
             >
               <Download className="w-3.5 h-3.5" /> Get Linux Installer (.rpm / .deb / .AppImage)
@@ -506,7 +508,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
             <a
               href="https://github.com/HeelerWN/heeler-weather-network/releases/latest"
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 font-semibold text-cyan-700 dark:text-cyan-400 hover:underline"
             >
               <Download className="w-3.5 h-3.5" /> Get Windows Installer (.exe / .msi)
@@ -518,7 +520,7 @@ export function AboutPage({ data, viewMode, activeCounty, locationLabel }: Props
           <a
             href="https://github.com/HeelerWN/heeler-weather-network"
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="inline-flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-300 hover:underline"
           >
             github.com/HeelerWN/heeler-weather-network <ExternalLink className="w-3 h-3" />

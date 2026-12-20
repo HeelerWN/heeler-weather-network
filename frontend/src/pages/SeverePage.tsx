@@ -1496,7 +1496,7 @@ export function SeverePage({
                     <a
                       href={safeExternalUrl(md.link)!}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-xs font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
                     >
                       Official SPC MD <ExternalLink className="w-3 h-3" />

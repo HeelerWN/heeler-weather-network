@@ -295,8 +295,10 @@ def render_overlay_png(
 ) -> bool:
     """Renders a smooth, crisp transparent 3 km RGBA PNG overlay. Returns True if signal >= first stop."""
     grid = field_sub[img_sub_idx]  # (IMG_H, IMG_W)
-    max_val = float(np.nanmax(grid)) if grid.size else 0.0
-    if max_val < ramp[0][0]:
+    if grid.size == 0 or not np.any(np.isfinite(grid)):
+        return False
+    max_val = float(np.nanmax(grid))
+    if not np.isfinite(max_val) or max_val < ramp[0][0]:
         return False
 
     rgba = np.zeros((IMG_H, IMG_W, 4), dtype=np.uint8)

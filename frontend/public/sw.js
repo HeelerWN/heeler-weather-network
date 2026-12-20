@@ -30,11 +30,25 @@ self.addEventListener('push', (event) => {
     try {
       const parsed = event.data.json();
       if (parsed && typeof parsed === 'object') {
-        data = { ...data, ...parsed };
+        if (typeof parsed.title === 'string' && parsed.title.trim()) {
+          data.title = parsed.title.trim().slice(0, 140);
+        }
+        if (typeof parsed.body === 'string' && parsed.body.trim()) {
+          data.body = parsed.body.trim().slice(0, 400);
+        }
+        if (typeof parsed.tag === 'string' && /^[a-zA-Z0-9._:-]{1,80}$/.test(parsed.tag)) {
+          data.tag = parsed.tag;
+        }
+        if (typeof parsed.url === 'string' && parsed.url.startsWith('/') && !parsed.url.startsWith('//')) {
+          data.url = parsed.url.slice(0, 200);
+        }
+        if (typeof parsed.urgent === 'boolean') {
+          data.urgent = parsed.urgent;
+        }
       }
     } catch {
       const txt = event.data.text();
-      if (txt) data.body = txt;
+      if (txt) data.body = String(txt).trim().slice(0, 400);
     }
   }
 
@@ -68,7 +82,13 @@ self.addEventListener('notificationclick', (event) => {
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clients) => {
       for (const client of clients) {
-        if (client.url.startsWith(self.location.origin) && 'focus' in client) {
+        let sameOrigin = false;
+        try {
+          sameOrigin = new URL(client.url).origin === self.location.origin;
+        } catch {
+          sameOrigin = false;
+        }
+        if (sameOrigin && 'focus' in client) {
           if ('navigate' in client && client.url !== resolvedHref) {
             try {
               await client.navigate(resolvedHref);

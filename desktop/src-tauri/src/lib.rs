@@ -2,7 +2,7 @@ mod config;
 mod monitor;
 mod updater;
 
-use config::{AlertScope, DesktopConfig, DEFAULT_SERVER_URL, LOCAL_DEV_SERVER_URL};
+use config::{is_allowed_server_url, AlertScope, DesktopConfig, DEFAULT_SERVER_URL, LOCAL_DEV_SERVER_URL};
 use monitor::{spawn_background_monitor, MonitorRuntime};
 use updater::{check_latest_release, open_release_url, DesktopUpdateInfo, RELEASES_PAGE_URL};
 use std::path::PathBuf;
@@ -64,16 +64,6 @@ fn sync_monitor_location(
         }
         cfg.save(&state.config_dir);
     }
-}
-
-fn is_allowed_server_url(url: &str) -> bool {
-    matches!(
-        url,
-        "https://heelerwn.com"
-            | "https://www.heelerwn.com"
-            | "http://127.0.0.1:8000"
-            | "http://localhost:8000"
-    )
 }
 
 #[tauri::command]

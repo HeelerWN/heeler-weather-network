@@ -816,28 +816,30 @@ pub async fn fetch_point_ensemble(
 
         let live_bias_d = if d_idx == 0 { avg_bias * 0.5 } else { 0.0 };
 
-        let (mut hi_min_f, mut hi_max_f) = weighted_range_indexed(&highs, &w_high, 1.5);
-        let (mut lo_min_f, mut lo_max_f) = weighted_range_indexed(&lows, &w_low, 1.5);
+        // Anchor daily High/Low centers explicitly on the adaptive skill-weighted mean (never unweighted min..max
+        // where a single down-weighted outlier could drag the midpoint & ML-MOS input off by 3-4°F).
+        let (hi_raw_min, hi_raw_max) = weighted_range_indexed(&highs, &w_high, 1.5);
+        let (lo_raw_min, lo_raw_max) = weighted_range_indexed(&lows, &w_low, 1.5);
+        let hi_center = weighted_mean_indexed(&highs, &w_high).unwrap_or(0.5 * (hi_raw_min + hi_raw_max));
+        let lo_center = weighted_mean_indexed(&lows, &w_low).unwrap_or(0.5 * (lo_raw_min + lo_raw_max));
+        let mut hi_half = weighted_half_spread_indexed(&highs, &w_high, hi_center, 1.25, 5.5);
+        let mut lo_half = weighted_half_spread_indexed(&lows, &w_low, lo_center, 1.25, 5.5);
 
         // Preserve our sharp NBM/adaptive-calibrated center while using true 133-member global ensemble IQR
         // strictly to calibrate uncertainty spread width (prevents coarse 0.25°-0.5° global ensembles from
         // re-injecting cold-high / warm-low diurnal bias into Arkansas forecasts).
         if let Some(e133) = ens_by_date.get(date_str) {
             let spread_w = if d_idx == 0 { 0.30 } else { 0.50 };
-            let hi_mid = 0.5 * (hi_min_f + hi_max_f);
-            let hi_half_det = 0.5 * (hi_max_f - hi_min_f);
             let hi_half_ens = (0.5 * (e133.high_p75 - e133.high_p25)).clamp(1.0, 6.0);
-            let hi_half = (hi_half_det * (1.0 - spread_w) + hi_half_ens * spread_w).max(1.0);
-            hi_min_f = hi_mid - hi_half;
-            hi_max_f = hi_mid + hi_half;
+            hi_half = (hi_half * (1.0 - spread_w) + hi_half_ens * spread_w).max(1.0);
 
-            let lo_mid = 0.5 * (lo_min_f + lo_max_f);
-            let lo_half_det = 0.5 * (lo_max_f - lo_min_f);
             let lo_half_ens = (0.5 * (e133.low_p75 - e133.low_p25)).clamp(1.0, 6.0);
-            let lo_half = (lo_half_det * (1.0 - spread_w) + lo_half_ens * spread_w).max(1.0);
-            lo_min_f = lo_mid - lo_half;
-            lo_max_f = lo_mid + lo_half;
+            lo_half = (lo_half * (1.0 - spread_w) + lo_half_ens * spread_w).max(1.0);
         }
+        let hi_min_f = hi_center - hi_half;
+        let hi_max_f = hi_center + hi_half;
+        let lo_min_f = lo_center - lo_half;
+        let lo_max_f = lo_center + lo_half;
 
         let day_h_start = d_idx * 24;
         let day_h_end = ((d_idx + 1) * 24).min(times.len());
@@ -900,8 +902,7 @@ pub async fn fetch_point_ensemble(
             p90_sum = p90_sum * 0.6 + e133.precip_p90 * 0.4;
         }
         let ens_precip_mean = weighted_mean_indexed(&psums, &w_pcp).unwrap_or(0.0).max(0.0);
-        let wcode_vals: Vec<f64> = wcodes.iter().map(|(_, v)| *v).collect();
-        let wcode = dominant_wcode(&wcode_vals);
+        let wcode = dominant_wcode_weighted(&wcodes, &w_pcp);
         let cloud_est = match wcode {
             0 => 10.0,
             1 => 25.0,
@@ -962,6 +963,17 @@ pub async fn fetch_point_ensemble(
         let mut high_max = ((hi_max_f + hi_shift).round() as i32).max(high_min + 2);
         let mut low_min = (lo_min_f + lo_shift).round() as i32;
         let mut low_max = ((lo_max_f + lo_shift).round() as i32).max(low_min + 2);
+
+        // Enforce physical low <= high ordering after independent high/low bias & ML-MOS shifts
+        if low_min > high_min {
+            low_min = high_min;
+        }
+        if low_max > high_max {
+            low_max = high_max;
+        }
+        if low_max < low_min {
+            low_max = low_min;
+        }
 
         // On Today (d_idx == 0), anchor forecast bounds against live observed ASOS temperature
         // so today's high/low range never contradicts the temperature already observed outside.
@@ -1246,7 +1258,8 @@ pub async fn fetch_domain_spatial_precip(
             }
             let r_arr = read_f64_vec(h, &format!("rain_{}", m));
             let s_arr = read_f64_vec(h, &format!("snowfall_{}", m));
-            let t_arr = read_f64_vec(h, &format!("temperature_2m_{}", m));
+            // Keep null temperature slots as None so missing data defaults to 50°F (never 0°F false freezing rain!)
+            let t_arr = read_opt_f64_vec(h, &format!("temperature_2m_{}", m));
             let wc_arr = read_f64_vec(h, &format!("weather_code_{}", m));
             let pop_arr = read_f64_vec(h, &format!("precipitation_probability_{}", m));
 
@@ -1261,7 +1274,7 @@ pub async fn fetch_domain_spatial_precip(
                 let p = p_arr.get(i).copied().unwrap_or(0.0).max(0.0);
                 let r = r_arr.get(i).copied().unwrap_or(0.0).max(0.0);
                 let s = s_arr.get(i).copied().unwrap_or(0.0).max(0.0);
-                let t = t_arr.get(i).copied().unwrap_or(50.0);
+                let t = t_arr.get(i).copied().flatten().unwrap_or(50.0);
                 let wc = wc_arr.get(i).copied().unwrap_or(0.0) as i32;
                 let pop = pop_arr.get(i).copied().unwrap_or(0.0).round() as u8;
                 if pop > max_pop {
@@ -1976,6 +1989,13 @@ fn read_f64_vec(obj: &Value, key: &str) -> Vec<f64> {
         .unwrap_or_default()
 }
 
+fn read_opt_f64_vec(obj: &Value, key: &str) -> Vec<Option<f64>> {
+    obj.get(key)
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().map(|x| x.as_f64().filter(|v| v.is_finite())).collect())
+        .unwrap_or_default()
+}
+
 fn read_str_at(obj: &Value, key: &str, idx: usize) -> Option<String> {
     obj.get(key)?
         .as_array()?
@@ -2015,6 +2035,35 @@ fn weighted_mean_indexed(vals: &[(usize, f64)], weights: &[f64]) -> Option<f64> 
     } else {
         None
     }
+}
+
+fn weighted_half_spread_indexed(
+    vals: &[(usize, f64)],
+    weights: &[f64],
+    mean: f64,
+    min_half_spread: f64,
+    max_half_spread: f64,
+) -> f64 {
+    if vals.len() <= 1 {
+        return min_half_spread;
+    }
+    let mut var_sum = 0.0;
+    let mut wsum = 0.0;
+    for &(mi, v) in vals {
+        if !v.is_finite() {
+            continue;
+        }
+        let w = weights.get(mi).copied().unwrap_or(1.0).max(0.0);
+        let d = v - mean;
+        var_sum += w * d * d;
+        wsum += w;
+    }
+    if wsum <= 0.0 {
+        return min_half_spread;
+    }
+    let std = (var_sum / wsum).sqrt();
+    // 1.15σ covers ~75% of weighted model consensus without letting a low-weight outlier explode the range
+    (std * 1.15).clamp(min_half_spread, max_half_spread)
 }
 
 fn weighted_range_indexed(
@@ -2158,6 +2207,7 @@ fn dominant_wcode_weighted(codes: &[(usize, f64)], weights: &[f64]) -> i32 {
     dry_by_code.first().map(|(c, _)| *c).unwrap_or(0)
 }
 
+#[allow(dead_code)]
 fn dominant_wcode(codes: &[f64]) -> i32 {
     let indexed: Vec<(usize, f64)> = codes.iter().copied().enumerate().collect();
     dominant_wcode_weighted(&indexed, &[])

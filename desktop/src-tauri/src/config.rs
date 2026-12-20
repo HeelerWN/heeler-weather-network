@@ -5,6 +5,16 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_SERVER_URL: &str = "https://heelerwn.com";
 pub const LOCAL_DEV_SERVER_URL: &str = "http://127.0.0.1:8000";
 
+pub fn is_allowed_server_url(url: &str) -> bool {
+    matches!(
+        url.trim().trim_end_matches('/'),
+        "https://heelerwn.com"
+            | "https://www.heelerwn.com"
+            | "http://127.0.0.1:8000"
+            | "http://localhost:8000"
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertScope {
@@ -54,10 +64,17 @@ impl DesktopConfig {
 
     pub fn load(config_dir: &Path) -> Self {
         let path = Self::config_path(config_dir);
-        fs::read_to_string(&path)
+        let mut cfg = fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<DesktopConfig>(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let cleaned = cfg.server_url.trim().trim_end_matches('/').to_string();
+        if is_allowed_server_url(&cleaned) {
+            cfg.server_url = cleaned;
+        } else {
+            cfg.server_url = DEFAULT_SERVER_URL.to_string();
+        }
+        cfg
     }
 
     pub fn save(&self, config_dir: &Path) {
@@ -68,6 +85,11 @@ impl DesktopConfig {
         let tmp_path = config_dir.join(format!(".desktop-config.{}.tmp", std::process::id()));
         if let Ok(json) = serde_json::to_string_pretty(self) {
             if fs::write(&tmp_path, json).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+                }
                 if fs::rename(&tmp_path, &path).is_err() {
                     let _ = fs::remove_file(&tmp_path);
                 }

@@ -474,18 +474,18 @@ export function HomePage({
                           </span>
                         )}
                       </p>
-                      <p className="text-xs text-[#6d665b] dark:text-[#a6a095] flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                        <span className="inline-flex items-center gap-1">
-                          <span aria-hidden="true" className="text-[13px] leading-none">{moonNow.emoji}</span>
-                          Moon{' '}
-                          <strong className="font-semibold text-[#2c2925] dark:text-[#e6e2da]">
-                            {moonNow.phaseName}
-                          </strong>
-                          <span className="opacity-75">({moonNow.illuminationPct}% lit)</span>
-                        </span>
-                      </p>
                     </div>
                   )}
+                  <p className="text-xs text-[#6d665b] dark:text-[#a6a095] flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-0.5">
+                    <span className="inline-flex items-center gap-1">
+                      <span aria-hidden="true" className="text-[13px] leading-none">{moonNow.emoji}</span>
+                      Moon{' '}
+                      <strong className="font-semibold text-[#2c2925] dark:text-[#e6e2da]">
+                        {moonNow.phaseName}
+                      </strong>
+                      <span className="opacity-75">({moonNow.illuminationPct}% lit)</span>
+                    </span>
+                  </p>
                   {current.observation_station && (
                     <div className="pt-0.5">
                       <button

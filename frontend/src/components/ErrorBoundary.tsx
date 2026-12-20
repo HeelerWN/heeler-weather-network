@@ -46,7 +46,7 @@ export class ErrorBoundary extends Component<Props, State> {
             <a
               href="https://www.weather.gov/lzk/"
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="px-4 py-2 rounded-xl border border-slate-700 hover:border-amber-400 text-slate-200 text-sm font-semibold"
             >
               Official NWS Little Rock ↗

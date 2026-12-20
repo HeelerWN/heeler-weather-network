@@ -2058,11 +2058,13 @@ pub async fn fetch_nws_failover_forecast(
     let forecast_url = pt
         .pointer("/properties/forecast")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("NWS missing forecast URL"))?;
+        .filter(|u| u.starts_with("https://api.weather.gov/"))
+        .ok_or_else(|| anyhow::anyhow!("NWS missing or untrusted forecast URL"))?;
     let hourly_url = pt
         .pointer("/properties/forecastHourly")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("NWS missing forecastHourly URL"))?;
+        .filter(|u| u.starts_with("https://api.weather.gov/"))
+        .ok_or_else(|| anyhow::anyhow!("NWS missing or untrusted forecastHourly URL"))?;
 
     let (fc_res, hr_res, obs_res) = tokio::join!(
         client
@@ -2383,20 +2385,24 @@ pub async fn fetch_nws_grid_as_ensemble(
         _ => None,
     };
 
-    // Apply damped live ASOS bias correction + 30-day adaptive station diurnal correction
+    // Apply damped live ASOS bias correction ONLY to Day 0 (Today); apply 30-day adaptive station diurnal correction across Days 0–6
     let live_corr = live_bias_f.unwrap_or(0.0).clamp(-4.0, 4.0) * 0.45;
-    let hi_corr = (live_corr * 0.5 + adaptive.high_bias_corr_f).round() as i32;
-    let lo_corr = (live_corr * 0.5 + adaptive.low_bias_corr_f).round() as i32;
+    let hi_corr_d0 = (live_corr * 0.5 + adaptive.high_bias_corr_f).round() as i32;
+    let lo_corr_d0 = (live_corr * 0.5 + adaptive.low_bias_corr_f).round() as i32;
+    let hi_corr_later = adaptive.high_bias_corr_f.round() as i32;
+    let lo_corr_later = adaptive.low_bias_corr_f.round() as i32;
 
-    today.high_min_f -= hi_corr;
-    today.high_max_f -= hi_corr;
-    today.low_min_f -= lo_corr;
-    today.low_max_f -= lo_corr;
-    for d in &mut weekly {
-        d.high_min_f -= hi_corr;
-        d.high_max_f -= hi_corr;
-        d.low_min_f -= lo_corr;
-        d.low_max_f -= lo_corr;
+    today.high_min_f -= hi_corr_d0;
+    today.high_max_f -= hi_corr_d0;
+    today.low_min_f -= lo_corr_d0;
+    today.low_max_f -= lo_corr_d0;
+    for (d_idx, d) in weekly.iter_mut().enumerate() {
+        let hc = if d_idx == 0 { hi_corr_d0 } else { hi_corr_later };
+        let lc = if d_idx == 0 { lo_corr_d0 } else { lo_corr_later };
+        d.high_min_f -= hc;
+        d.high_max_f -= hc;
+        d.low_min_f -= lc;
+        d.low_max_f -= lc;
     }
     let hr_corr = live_corr.round() as i32;
     for (idx, h) in hourly.iter_mut().enumerate() {

@@ -17,6 +17,7 @@ Runs cleanly on CPU (~0.25s forward pass — ZERO GPU VRAM conflict with Ollama!
 import argparse
 import gzip
 import hashlib
+import io
 import json
 import math
 import os
@@ -235,7 +236,11 @@ def load_dem_256(dem_path: Path) -> np.ndarray:
 
 
 def decode_mrms_grib2_gz(content: bytes) -> np.ndarray:
-    raw = gzip.decompress(content)
+    max_grib = 128 * 1024 * 1024
+    with gzip.GzipFile(fileobj=io.BytesIO(content)) as gz:
+        raw = gz.read(max_grib + 1)
+    if len(raw) > max_grib:
+        raise RuntimeError("Decompressed MRMS GRIB2 exceeds safety limit")
     with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
         tf.write(raw)
         tpath = tf.name
@@ -440,7 +445,10 @@ def fetch_live_goes_4frames(base_dt: datetime, cache_dir: Path) -> tuple[np.ndar
             try:
                 r = sess.get(f"{goes_base}/?list-type=2&prefix={prefix}", timeout=8)
                 r.raise_for_status()
-                root = ET.fromstring(r.content)
+                raw_xml = r.content
+                if len(raw_xml) > 4 * 1024 * 1024 or b"<!DOCTYPE" in raw_xml[:4096].upper() or b"<!ENTITY" in raw_xml[:4096].upper():
+                    continue
+                root = ET.fromstring(raw_xml)
                 for c in root.findall("s3:Contents", ns):
                     k = c.find("s3:Key", ns)
                     if k is not None and k.text and (not filt or filt in k.text):
@@ -615,13 +623,17 @@ def main():
         model = ArkansasMultiSensorNowcastNet(out_steps=OUT_STEPS, goes_c=int(ckpt.get("goes_c", 24)))
         model.load_state_dict(ckpt["state_dict"])
         model.eval()
-        try:
-            ir_in, glm_in, goes_ok = fetch_live_goes_4frames(base_dt, out_dir)
-            goes_fused_live = bool(goes_ok)
-            if goes_fused_live:
-                source_lbl = f"{source_lbl} + GOES-19 IR/GLM"
-        except Exception as exc:
-            print(f"[nowcast_worker] GOES-19 live fetch degraded ({exc}), running exact v1 fallback", file=sys.stderr)
+        if ckpt.get("enabled", True):
+            try:
+                ir_in, glm_in, goes_ok = fetch_live_goes_4frames(base_dt, out_dir)
+                goes_fused_live = bool(goes_ok)
+                if goes_fused_live:
+                    source_lbl = f"{source_lbl} + GOES-19 IR/GLM"
+            except Exception as exc:
+                print(f"[nowcast_worker] GOES-19 live fetch degraded ({exc}), running exact v1 fallback", file=sys.stderr)
+                ir_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+                glm_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+        else:
             ir_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
             glm_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
         x_goes = np.concatenate(

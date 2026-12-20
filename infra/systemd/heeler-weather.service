@@ -27,6 +27,13 @@ Environment=CUDA_VISIBLE_DEVICES=GPU-abcedb11-2925-09ae-15cf-6c387018a5ed
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
+UMask=0077
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 
 [Install]
 WantedBy=default.target

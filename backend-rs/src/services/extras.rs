@@ -26,6 +26,10 @@ pub async fn fetch_spc_storm_reports(
         fetch_text(client, user_agent, urls[2].1),
     );
 
+    if torn_res.is_err() && hail_res.is_err() && wind_res.is_err() {
+        return Err(anyhow::anyhow!("All SPC live storm report CSV feeds unavailable"));
+    }
+
     let mut reports = Vec::new();
     if let Ok(csv) = torn_res {
         parse_spc_csv(&csv, "tornado", &mut reports);

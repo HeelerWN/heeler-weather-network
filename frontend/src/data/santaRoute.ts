@@ -124,7 +124,7 @@ const RAW_SANTA_STOPS: RawSantaTuple[] = [
   ["Nashville", "Tennessee, United States", 36.1654, -86.7834, 70380, 70440, 7131970275],
   ["San Pedro Sula", "Honduras", 15.5115, -88.0257, 71460, 71520, 7177955462],
   ["Santa Tecla", "El Salvador", 13.6758, -89.2895, 72540, 72600, 7185663037],
-  ["Little Rock", "Arkansas, USA", 34.7465, -92.2896, 73825, 73875, 7183651374],
+  ["Little Rock", "Arkansas, USA", 34.7465, -92.2896, 73825, 73875, 7190651374],
   ["Fayetteville", "Arkansas, USA", 36.0638, -94.1573, 73920, 73980, 7196151374],
   ["Chicago", "Illinois, USA", 41.8795, -87.6243, 74640, 74700, 7234716791],
   ["Minneapolis", "Minnesota, USA", 44.9775, -93.2644, 75360, 75420, 7248394073],

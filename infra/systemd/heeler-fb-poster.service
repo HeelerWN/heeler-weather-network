@@ -1,0 +1,21 @@
+[Unit]
+Description=Heeler Weather Network — Autonomous AI Facebook Page Poster
+After=heeler-weather.service ollama.service
+RequiresMountsFor=/mnt/heeler-data
+
+[Service]
+Type=oneshot
+Environment=HEELER_DATA_DIR=/mnt/heeler-data/heeler-weather/data
+ExecStart="/home/HeelerWN/Desktop/HeelerWN AI systm/backend/.venv/bin/python" "/home/HeelerWN/Desktop/HeelerWN AI systm/infra/scripts/fb-autoposter.py" --daemon-tick
+Nice=10
+TimeoutStartSec=120
+NoNewPrivileges=yes
+UMask=0077
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+TasksMax=64
+MemoryMax=1G

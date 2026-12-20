@@ -15,6 +15,7 @@ Outputs JSON to stdout:
 """
 
 import gzip
+import io
 import json
 import os
 import sys
@@ -25,6 +26,23 @@ from datetime import datetime, timedelta
 
 import eccodes
 import numpy as np
+
+MAX_XML_BYTES = 4 * 1024 * 1024
+MAX_GRIB_BYTES = 128 * 1024 * 1024
+
+
+def _safe_parse_xml(raw: bytes) -> ET.Element:
+    if len(raw) > MAX_XML_BYTES or b"<!DOCTYPE" in raw[:4096].upper() or b"<!ENTITY" in raw[:4096].upper():
+        raise ValueError("Unsafe or oversized S3 XML response")
+    return ET.fromstring(raw)
+
+
+def _safe_gunzip(gz_bytes: bytes) -> bytes:
+    with gzip.GzipFile(fileobj=io.BytesIO(gz_bytes)) as gz:
+        out = gz.read(MAX_GRIB_BYTES + 1)
+    if len(out) > MAX_GRIB_BYTES:
+        raise ValueError("Decompressed GRIB2 exceeds safety limit")
+    return out
 
 HUBS = {
     "KLIT": (34.727, -92.236),
@@ -61,10 +79,10 @@ def find_mrms_24h_key(target_date_str: str) -> str | None:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "HeelerWeatherNetwork/1.0"})
             with urllib.request.urlopen(req, timeout=12) as resp:
-                xml_bytes = resp.read()
+                xml_bytes = resp.read(MAX_XML_BYTES + 1)
         except Exception:
             continue
-        root = ET.fromstring(xml_bytes)
+        root = _safe_parse_xml(xml_bytes)
         keys = []
         for elem in root.iter():
             if elem.tag.endswith("Key") and elem.text and elem.text.endswith(".grib2.gz"):
@@ -85,7 +103,7 @@ def sample_mrms_grib2(key: str) -> dict[str, float]:
     with urllib.request.urlopen(req, timeout=25) as resp:
         gz_bytes = resp.read()
 
-    raw_grib = gzip.decompress(gz_bytes)
+    raw_grib = _safe_gunzip(gz_bytes)
     with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
         tf.write(raw_grib)
         tmp_path = tf.name
@@ -125,7 +143,9 @@ def sample_mrms_grib2(key: str) -> dict[str, float]:
                 c0, c1 = max(0, c - 1), min(ni, c + 2)
                 patch = vals[r0:r1, c0:c1]
                 valid = patch[(patch >= 0.0) & (patch < 1500.0)]
-                mm = float(np.median(valid)) if valid.size > 0 else 0.0
+                if valid.size == 0:
+                    continue
+                mm = float(np.median(valid))
                 out[stn] = round(mm / 25.4, 3)
         return out
     finally:

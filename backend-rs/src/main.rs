@@ -4,9 +4,11 @@ mod models;
 mod services;
 
 use axum::{
-    extract::{Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
-    response::IntoResponse,
+    body::Bytes,
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -20,6 +22,7 @@ use models::{
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -273,7 +276,7 @@ impl TrafficState {
 /// a process-lifetime random salt and NEVER persisted to SQLite or disk).
 struct EphemeralRateLimiter {
     salt: [u8; 32],
-    buckets: std::sync::Mutex<std::collections::HashMap<([u8; 32], &'static str), Vec<i64>>>,
+    state: std::sync::Mutex<(std::collections::HashMap<([u8; 32], &'static str), Vec<i64>>, i64)>,
 }
 
 impl EphemeralRateLimiter {
@@ -283,23 +286,30 @@ impl EphemeralRateLimiter {
         OsRng.fill_bytes(&mut salt);
         Self {
             salt,
-            buckets: std::sync::Mutex::new(std::collections::HashMap::new()),
+            state: std::sync::Mutex::new((std::collections::HashMap::new(), 0)),
         }
     }
 
-    fn check_and_record(&self, headers: &HeaderMap, scope: &'static str, max_hits: usize, window_secs: i64) -> bool {
+    fn check_and_record(
+        &self,
+        headers: &HeaderMap,
+        peer_ip: IpAddr,
+        scope: &'static str,
+        max_hits: usize,
+        window_secs: i64,
+    ) -> bool {
         use sha2::{Digest, Sha256};
+        // Only trust cf-connecting-ip when Cloudflare Tunnel added cf-ray; never trust arbitrary X-Forwarded-For
         let raw_ip = if headers.contains_key("cf-ray") {
-            headers.get("cf-connecting-ip")
+            headers
+                .get("cf-connecting-ip")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| peer_ip.to_string())
         } else {
-            None
-        }
-        .or_else(|| headers.get("x-forwarded-for"))
-        .or_else(|| headers.get("x-real-ip"))
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or("unknown").trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("local-loopback");
+            peer_ip.to_string()
+        };
 
         let mut h = Sha256::new();
         h.update(&self.salt);
@@ -307,14 +317,20 @@ impl EphemeralRateLimiter {
         let key: [u8; 32] = h.finalize().into();
 
         let now = Utc::now().timestamp();
-        let Ok(mut map) = self.buckets.lock() else {
+        let Ok(mut guard) = self.state.lock() else {
             return false;
         };
-        if map.len() > 8192 {
+        let (ref mut map, ref mut last_sweep) = *guard;
+        // Throttle full sweep to at most once every 30s and cap total buckets to prevent O(N)/OOM DoS
+        if map.len() > 8192 && now - *last_sweep >= 30 {
             map.retain(|_, v| {
-                v.retain(|&t| now - t <= window_secs);
+                v.retain(|&t| now - t <= 900);
                 !v.is_empty()
             });
+            *last_sweep = now;
+        }
+        if map.len() >= 16_384 && !map.contains_key(&(key, scope)) {
+            return false;
         }
         let hits = map.entry((key, scope)).or_default();
         hits.retain(|&t| now - t <= window_secs);
@@ -333,6 +349,40 @@ fn is_proxied_request(headers: &HeaderMap) -> bool {
         || headers.contains_key("cf-ray")
 }
 
+/// RAII guard that guarantees background SWR inflight keys are always released even on panic.
+struct InflightGuard {
+    state: Arc<AppState>,
+    key: String,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.state.home_inflight.lock() {
+            set.remove(&self.key);
+        }
+    }
+}
+
+/// Zero-allocation static security headers middleware applied to all backend responses.
+async fn security_headers_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("geolocation=(self), camera=(), microphone=(), payment=(), usb=()"),
+    );
+    resp
+}
+
 struct AppState {
     cfg: AppConfig,
     http: Client,
@@ -345,8 +395,9 @@ struct AppState {
     traffic: RwLock<TrafficState>,
     rate_limiter: EphemeralRateLimiter,
     radar_sem: Arc<tokio::sync::Semaphore>,
+    swr_sem: Arc<tokio::sync::Semaphore>,
     home_inflight: std::sync::Mutex<std::collections::HashSet<String>>,
-    domain_geojson: Arc<Value>,
+    domain_geojson_bytes: Bytes,
 }
 
 #[derive(Debug, Deserialize)]
@@ -534,8 +585,8 @@ async fn main() -> anyhow::Result<()> {
         .pool_idle_timeout(Duration::from_secs(60))
         .build()?;
 
-    // Load static Arkansas + 50-mile + CONUS state GeoJSON once into memory (0 disk I/O per browser visit)
-    let domain_geojson = {
+    // Pre-serialize static Arkansas + 50-mile + CONUS state GeoJSON once into Bytes (0 disk I/O or JSON serialization per visit)
+    let domain_geojson_bytes = {
         let domain_path = format!("{}/ar_domain.geojson", cfg.data_dir);
         let counties_path = format!("{}/ar_counties.geojson", cfg.data_dir);
         let us_states_path = format!("{}/us_states.geojson", cfg.data_dir);
@@ -551,11 +602,12 @@ async fn main() -> anyhow::Result<()> {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!({"type": "FeatureCollection", "features": []}));
-        Arc::new(json!({
+        let bundle = json!({
             "domain": domain,
             "ar_counties": counties,
             "us_states": us_states
-        }))
+        });
+        Bytes::from(serde_json::to_vec(&bundle).unwrap_or_else(|_| b"{}".to_vec()))
     };
 
     let vapid = Arc::new(services::webpush::VapidKeys::load_or_create(&cfg.data_dir)?);
@@ -576,8 +628,9 @@ async fn main() -> anyhow::Result<()> {
         traffic: RwLock::new(initial_traffic),
         rate_limiter: EphemeralRateLimiter::new(),
         radar_sem: Arc::new(tokio::sync::Semaphore::new(4)),
+        swr_sem: Arc::new(tokio::sync::Semaphore::new(8)),
         home_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
-        domain_geojson,
+        domain_geojson_bytes,
     });
 
     // Spawn 100% autonomous background scheduler (zero manual tasks required)
@@ -633,7 +686,18 @@ async fn main() -> anyhow::Result<()> {
         // Local-only admin routes sit OUTSIDE wildcard CORS so browser pages cannot read PII cross-origin
         .route("/api/admin/feedback", get(admin_feedback_list_handler))
         .route("/api/admin/traffic", get(admin_traffic_handler))
-        .layer(TraceLayer::new_for_http())
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &Request<axum::body::Body>| {
+                // Zero-Tracker log hygiene: omit query strings (coordinates/towns) from HTTP trace spans
+                tracing::info_span!(
+                    "http_request",
+                    method = %req.method(),
+                    path = %req.uri().path()
+                )
+            }),
+        )
         .with_state(state);
 
     // Serve built React frontend directly from Rust when frontend/dist exists (single autonomous server!)
@@ -679,7 +743,11 @@ async fn main() -> anyhow::Result<()> {
         "Heeler Weather Network autonomous Rust server listening on http://{} (Ollama: {}, model: {})",
         cfg.bind_addr, cfg.ollama_url, cfg.primary_model
     );
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -1075,8 +1143,12 @@ async fn geo_hint_handler() -> impl IntoResponse {
 
 async fn domain_geojson_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     (
-        [(header::CACHE_CONTROL, "public, max-age=86400")],
-        Json((*state.domain_geojson).clone()),
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        state.domain_geojson_bytes.clone(),
     )
 }
 
@@ -1161,22 +1233,28 @@ async fn home_handler(
                     .map(|mut set| set.insert(cache_key.clone()))
                     .unwrap_or(false);
                 if should_spawn {
-                    let bg_state = Arc::clone(&state);
-                    let bg_key = cache_key.clone();
-                    let bg_loc = loc.clone();
-                    tokio::spawn(async move {
-                        match build_home_forecast(&bg_state, bg_loc, false).await {
-                            Ok(resp) => {
-                                bg_state.cache.set(&bg_key, &resp, 3600);
+                    if let Ok(permit) = Arc::clone(&state.swr_sem).try_acquire_owned() {
+                        let bg_state = Arc::clone(&state);
+                        let bg_key = cache_key.clone();
+                        let bg_loc = loc.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _guard = InflightGuard {
+                                state: Arc::clone(&bg_state),
+                                key: bg_key.clone(),
+                            };
+                            match build_home_forecast(&bg_state, bg_loc, false).await {
+                                Ok(resp) => {
+                                    bg_state.cache.set(&bg_key, &resp, 3600);
+                                }
+                                Err(e) => {
+                                    warn!("Background SWR refresh for {} failed: {}", bg_key, e);
+                                }
                             }
-                            Err(e) => {
-                                warn!("Background SWR refresh for {} failed: {}", bg_key, e);
-                            }
-                        }
-                        if let Ok(mut set) = bg_state.home_inflight.lock() {
-                            set.remove(&bg_key);
-                        }
-                    });
+                        });
+                    } else if let Ok(mut set) = state.home_inflight.lock() {
+                        set.remove(&cache_key);
+                    }
                 }
                 stale.location.name = req_name;
                 stale.location.county = req_county;
@@ -1219,15 +1297,19 @@ async fn home_handler(
                 refresh_live_current_conditions(&state, &mut stale).await;
                 return (StatusCode::OK, Json(json!(stale)));
             }
+            warn!("GET /api/home forecast build failed: {}", err);
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": format!("Both Heeler AI and NWS failover failed: {}", err)})),
+                Json(json!({"error": "Forecast services are temporarily unavailable. Please try again in a moment."})),
             )
         }
-        Err(join_err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": format!("Forecast task failed: {}", join_err)})),
-        ),
+        Err(join_err) => {
+            warn!("GET /api/home background task join error: {}", join_err);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "Forecast service encountered an internal error. Please retry."})),
+            )
+        }
     }
 }
 
@@ -1632,14 +1714,14 @@ async fn fire_weather_handler(
 /// differs from the raw Hour-0 model midpoint by >= 1.5°F, smoothly decays that measured
 /// real-time bias (`delta * exp(-h / 4.0)`, clamped ±7°F) across the next 10 forecast hours
 /// so same-day Highs and tonight's Lows track real Arkansas boundary-layer conditions tightly.
-fn apply_realtime_bias_nudging(resp: &mut HomeResponse, live_temp_f: f64) {
+fn apply_realtime_bias_nudging(resp: &mut HomeResponse, live_temp_f: f64) -> i32 {
     let Some(h0) = resp.hourly.first() else {
-        return;
+        return 0;
     };
     let h0_mid = (h0.temp_min_f + h0.temp_max_f) as f64 / 2.0;
     let delta = (live_temp_f - h0_mid).clamp(-7.0, 7.0);
     if delta.abs() < 1.5 {
-        return;
+        return 0;
     }
 
     for (h, slot) in resp.hourly.iter_mut().take(10).enumerate() {
@@ -1667,15 +1749,20 @@ fn apply_realtime_bias_nudging(resp: &mut HomeResponse, live_temp_f: f64) {
             adjust_day(first_day);
         }
     }
+    today_nudge
 }
 
-/// Hours 1–6 Live GOES-19 Daytime Cloud & Fog/Stratus Temperature Nudging:
+/// Hours 1–5 Live GOES-19 Daytime Cloud & Fog/Stratus Temperature Nudging:
 /// When live 2 km GOES-19 Visible + Band 13/7 Fog/Stratus imagery reveals stubborn valley fog
 /// or thick low stratus (or unexpected clear full sun) contradicting the model's daytime sky cover
-/// during solar heating hours, nudges Hours 1–6 (tapered smoothly to 0 by Hour 6) and Today's High
-/// (up to -3°F for midday persistent stratus / +2°F for unexpected full sun, never below live temp).
-fn apply_goes_daytime_cloud_nudging(resp: &mut HomeResponse, goes: &services::goes::GoesResponse) {
-    if resp.hourly.is_empty() {
+/// during solar heating hours, nudges Hours 1–5 (never altering Hour-0 live obs) and Today's High
+/// (bounded together with realtime obs nudging to [-3°F, +2°F], never below live temp).
+fn apply_goes_daytime_cloud_nudging(
+    resp: &mut HomeResponse,
+    goes: &services::goes::GoesResponse,
+    prior_high_nudge: i32,
+) {
+    if resp.hourly.len() < 2 {
         return;
     }
     let window_clouds: Vec<f64> = resp
@@ -1692,7 +1779,9 @@ fn apply_goes_daytime_cloud_nudging(resp: &mut HomeResponse, goes: &services::go
         return;
     }
 
-    for (h, slot) in resp.hourly.iter_mut().take(6).enumerate() {
+    // Start at Hour 1 (skip Hour 0 which is anchored directly to live ground truth)
+    for (idx, slot) in resp.hourly.iter_mut().skip(1).take(5).enumerate() {
+        let h = idx + 1;
         let decay = (1.0 - (h as f64) / 6.0).max(0.0);
         let nudge = (base_nudge * decay).round() as i32;
         if nudge == 0 {
@@ -1702,9 +1791,16 @@ fn apply_goes_daytime_cloud_nudging(resp: &mut HomeResponse, goes: &services::go
         slot.temp_max_f += nudge;
     }
 
-    // Stronger afternoon-high authority when sun is high (midday persistent stratus vs unexpected full sun)
+    // Stronger afternoon-high authority when sun is high, capped so combined realtime+GOES nudge stays within [-3, +2]°F
     let high_mult = if goes.sun_elevation_deg >= 18.0 { 1.05 } else { 0.65 };
-    let high_nudge = (base_nudge * high_mult).round().clamp(-3.0, 2.0) as i32;
+    let desired_total = (base_nudge * high_mult).round().clamp(-3.0, 2.0) as i32;
+    let high_nudge = if (desired_total < 0 && prior_high_nudge < 0)
+        || (desired_total > 0 && prior_high_nudge > 0)
+    {
+        (desired_total - prior_high_nudge).clamp(-3, 2)
+    } else {
+        desired_total
+    };
     if high_nudge != 0 {
         let obs_floor = resp.current.temp_f.round() as i32;
         resp.today.high_min_f += high_nudge;
@@ -2001,13 +2097,20 @@ async fn build_home_forecast(
                     )
                     .await
                     {
-                        if let Some(live_t) = refined_obs.temp_f {
-                            apply_realtime_bias_nudging(&mut home_resp, live_t);
-                        }
-                        if let Some(ref goes_snap) = cached_goes {
-                            apply_goes_daytime_cloud_nudging(&mut home_resp, goes_snap);
-                        }
+                        let prior_high_nudge = if let Some(live_t) = refined_obs.temp_f {
+                            apply_realtime_bias_nudging(&mut home_resp, live_t)
+                        } else {
+                            0
+                        };
+                        // Overlay live obs first so GOES daytime cloud nudging floors against real live temp
                         apply_live_obs_overlay(&mut home_resp, &refined_obs, Some(&refined_lbl));
+                        if let Some(ref goes_snap) = cached_goes {
+                            apply_goes_daytime_cloud_nudging(
+                                &mut home_resp,
+                                goes_snap,
+                                prior_high_nudge,
+                            );
+                        }
                     }
                     if !simulate_ai_down {
                         services::verification::log_home_hourly_predictions(
@@ -2104,8 +2207,10 @@ async fn build_home_forecast(
 
 async fn precip_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(q): Query<PrecipQuery>,
 ) -> impl IntoResponse {
+    let allow_simulate_down = !is_proxied_request(&headers) && q.simulate_ai_down;
     let tf = match q.timeframe.as_deref() {
         Some("3d") => "3d",
         Some("7d") => "7d",
@@ -2120,14 +2225,14 @@ async fn precip_handler(
     };
 
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
-    let cache_key = format!("precip:{}:{}:{}:{}", tf, pt, q.simulate_ai_down, dp);
-    let prefix = format!("precip:{}:{}:{}:", tf, pt, q.simulate_ai_down);
+    let cache_key = format!("precip:{}:{}:{}:{}", tf, pt, allow_simulate_down, dp);
+    let prefix = format!("precip:{}:{}:{}:", tf, pt, allow_simulate_down);
     if let Some(cached) = state.cache.get_fresh::<PrecipMapResponse>(&cache_key) {
         return (StatusCode::OK, Json(json!(cached)));
     }
 
     // Stale-While-Revalidate (<12h): return instant cached map & deduplicate 1 background rebuild
-    if !q.simulate_ai_down {
+    if !allow_simulate_down {
         if let Some((stale, age_s)) = state
             .cache
             .get_stale_with_age::<PrecipMapResponse>(&cache_key)
@@ -2140,36 +2245,43 @@ async fn precip_handler(
                     .map(|mut s| s.insert(cache_key.clone()))
                     .unwrap_or(false);
                 if should_spawn {
-                    let bg_state = Arc::clone(&state);
-                    let bg_key = cache_key.clone();
-                    let tf_s = tf.to_string();
-                    let pt_s = pt.to_string();
-                    tokio::spawn(async move {
-                        if let Ok(resp) = build_precip_response(&bg_state, &tf_s, &pt_s, false).await {
-                            bg_state.cache.set(&bg_key, &resp, 3600);
-                        }
-                        if let Ok(mut s) = bg_state.home_inflight.lock() {
-                            s.remove(&bg_key);
-                        }
-                    });
+                    if let Ok(permit) = Arc::clone(&state.swr_sem).try_acquire_owned() {
+                        let bg_state = Arc::clone(&state);
+                        let bg_key = cache_key.clone();
+                        let tf_s = tf.to_string();
+                        let pt_s = pt.to_string();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _guard = InflightGuard {
+                                state: Arc::clone(&bg_state),
+                                key: bg_key.clone(),
+                            };
+                            if let Ok(resp) = build_precip_response(&bg_state, &tf_s, &pt_s, false).await {
+                                bg_state.cache.set(&bg_key, &resp, 3600);
+                            }
+                        });
+                    } else if let Ok(mut s) = state.home_inflight.lock() {
+                        s.remove(&cache_key);
+                    }
                 }
                 return (StatusCode::OK, Json(json!(stale)));
             }
         }
     }
 
-    match build_precip_response(&state, tf, pt, q.simulate_ai_down).await {
+    match build_precip_response(&state, tf, pt, allow_simulate_down).await {
         Ok(resp) => {
             state.cache.set(&cache_key, &resp, 3600);
             (StatusCode::OK, Json(json!(resp)))
         }
         Err(e) => {
+            warn!("GET /api/precip failed: {}", e);
             if let Some(stale) = state.cache.get_stale::<PrecipMapResponse>(&cache_key) {
                 return (StatusCode::OK, Json(json!(stale)));
             }
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": format!("Failed to compute precipitation map: {}", e)})),
+                Json(json!({"error": "Precipitation map is temporarily unavailable. Please try again in a moment."})),
             )
         }
     }
@@ -2345,12 +2457,14 @@ async fn build_precip_response(
 
 async fn severe_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(q): Query<SevereQuery>,
 ) -> impl IntoResponse {
+    let allow_simulate_down = !is_proxied_request(&headers) && q.simulate_ai_down;
     let day = q.day.unwrap_or(1).clamp(1, 3);
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
-    let cache_key = format!("severe:day{}:{}:{}", day, q.simulate_ai_down, dp);
-    let prefix = format!("severe:day{}:{}:", day, q.simulate_ai_down);
+    let cache_key = format!("severe:day{}:{}:{}", day, allow_simulate_down, dp);
+    let prefix = format!("severe:day{}:{}:", day, allow_simulate_down);
     if let Some(mut cached) = state.cache.get_fresh::<SevereMapResponse>(&cache_key) {
         if day == 1 {
             // Keep active SPC Mesoscale Discussions fresh (10-min TTL) without re-running Ollama
@@ -2360,7 +2474,7 @@ async fn severe_handler(
     }
 
     // Stale-While-Revalidate (<12h): instant response + single-flight background refresh
-    if !q.simulate_ai_down {
+    if !allow_simulate_down {
         if let Some((mut stale, age_s)) = state
             .cache
             .get_stale_with_age::<SevereMapResponse>(&cache_key)
@@ -2376,34 +2490,41 @@ async fn severe_handler(
                     .map(|mut s| s.insert(cache_key.clone()))
                     .unwrap_or(false);
                 if should_spawn {
-                    let bg_state = Arc::clone(&state);
-                    let bg_key = cache_key.clone();
-                    tokio::spawn(async move {
-                        if let Ok(resp) = build_severe_response(&bg_state, day, false).await {
-                            bg_state.cache.set(&bg_key, &resp, 3600);
-                        }
-                        if let Ok(mut s) = bg_state.home_inflight.lock() {
-                            s.remove(&bg_key);
-                        }
-                    });
+                    if let Ok(permit) = Arc::clone(&state.swr_sem).try_acquire_owned() {
+                        let bg_state = Arc::clone(&state);
+                        let bg_key = cache_key.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _guard = InflightGuard {
+                                state: Arc::clone(&bg_state),
+                                key: bg_key.clone(),
+                            };
+                            if let Ok(resp) = build_severe_response(&bg_state, day, false).await {
+                                bg_state.cache.set(&bg_key, &resp, 3600);
+                            }
+                        });
+                    } else if let Ok(mut s) = state.home_inflight.lock() {
+                        s.remove(&cache_key);
+                    }
                 }
                 return (StatusCode::OK, Json(json!(stale)));
             }
         }
     }
 
-    match build_severe_response(&state, day, q.simulate_ai_down).await {
+    match build_severe_response(&state, day, allow_simulate_down).await {
         Ok(resp) => {
             state.cache.set(&cache_key, &resp, 3600);
             (StatusCode::OK, Json(json!(resp)))
         }
         Err(e) => {
+            warn!("GET /api/severe failed: {}", e);
             if let Some(stale) = state.cache.get_stale::<SevereMapResponse>(&cache_key) {
                 return (StatusCode::OK, Json(json!(stale)));
             }
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": format!("Severe weather computation failed: {}", e)})),
+                Json(json!({"error": "Severe weather outlook is temporarily unavailable. Please try again in a moment."})),
             )
         }
     }
@@ -2411,17 +2532,19 @@ async fn severe_handler(
 
 async fn severe_extended_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(q): Query<SevereQuery>,
 ) -> impl IntoResponse {
+    let allow_simulate_down = !is_proxied_request(&headers) && q.simulate_ai_down;
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
-    let cache_key = format!("severe_extended:v3:{}:{}", q.simulate_ai_down, dp);
-    let prefix = format!("severe_extended:v3:{}:", q.simulate_ai_down);
+    let cache_key = format!("severe_extended:v3:{}:{}", allow_simulate_down, dp);
+    let prefix = format!("severe_extended:v3:{}:", allow_simulate_down);
     if let Some(cached) = state.cache.get_fresh::<models::SevereExtendedResponse>(&cache_key) {
         return (StatusCode::OK, Json(json!(cached)));
     }
 
     // Stale-While-Revalidate (<12h): instant response + single-flight background refresh
-    if !q.simulate_ai_down {
+    if !allow_simulate_down {
         if let Some((stale, age_s)) = state
             .cache
             .get_stale_with_age::<models::SevereExtendedResponse>(&cache_key)
@@ -2434,34 +2557,41 @@ async fn severe_extended_handler(
                     .map(|mut s| s.insert(cache_key.clone()))
                     .unwrap_or(false);
                 if should_spawn {
-                    let bg_state = Arc::clone(&state);
-                    let bg_key = cache_key.clone();
-                    tokio::spawn(async move {
-                        if let Ok(resp) = build_severe_extended_response(&bg_state, false).await {
-                            bg_state.cache.set(&bg_key, &resp, 10_800);
-                        }
-                        if let Ok(mut s) = bg_state.home_inflight.lock() {
-                            s.remove(&bg_key);
-                        }
-                    });
+                    if let Ok(permit) = Arc::clone(&state.swr_sem).try_acquire_owned() {
+                        let bg_state = Arc::clone(&state);
+                        let bg_key = cache_key.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _guard = InflightGuard {
+                                state: Arc::clone(&bg_state),
+                                key: bg_key.clone(),
+                            };
+                            if let Ok(resp) = build_severe_extended_response(&bg_state, false).await {
+                                bg_state.cache.set(&bg_key, &resp, 10_800);
+                            }
+                        });
+                    } else if let Ok(mut s) = state.home_inflight.lock() {
+                        s.remove(&cache_key);
+                    }
                 }
                 return (StatusCode::OK, Json(json!(stale)));
             }
         }
     }
 
-    match build_severe_extended_response(&state, q.simulate_ai_down).await {
+    match build_severe_extended_response(&state, allow_simulate_down).await {
         Ok(resp) => {
             state.cache.set(&cache_key, &resp, 10_800); // 3-hour cache
             (StatusCode::OK, Json(json!(resp)))
         }
         Err(e) => {
+            warn!("GET /api/severe/extended failed: {}", e);
             if let Some(stale) = state.cache.get_stale::<models::SevereExtendedResponse>(&cache_key) {
                 return (StatusCode::OK, Json(json!(stale)));
             }
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": format!("Extended Day 4-8 severe outlook failed: {}", e)})),
+                Json(json!({"error": "Extended Day 4-8 severe outlook is temporarily unavailable. Please try again in a moment."})),
             )
         }
     }
@@ -2716,8 +2846,7 @@ fn classify_extended_model_agreement(
             "Moderate".into(),
             format!("Multi-model signal present ({}), though strength and timing spread remain.", parts),
         )
-    } else {
-        let leader = active[0];
+    } else if let Some(leader) = active.first() {
         let others = present
             .iter()
             .filter(|(n, _)| *n != leader.0)
@@ -2730,6 +2859,12 @@ fn classify_extended_model_agreement(
                 "{} outlier ({}%) while {} remain quieter — watch for convergence before relying on it.",
                 leader.0, leader.1, others
             ),
+        )
+    } else {
+        let parts = present.iter().map(|(n, v)| format!("{} {}%", n, v)).collect::<Vec<_>>().join(" · ");
+        (
+            "Moderate".into(),
+            format!("Marginal severe signal across global models ({}) — low overall probability.", parts),
         )
     }
 }
@@ -2801,9 +2936,10 @@ async fn build_severe_extended_response(
     if gfs_arr.is_some() { models_available.push("NOAA GFS".to_string()); }
     if gem_arr.is_some() { models_available.push("Canadian GEM".to_string()); }
 
-    // Base local Central date (approximate CST/CDT offset for clean date labels)
-    let now_ct = chrono::Utc::now() - chrono::Duration::hours(6);
-    let today_ct = now_ct.date_naive();
+    // Exact DST-aware US Central date (CST = UTC-6, CDT = UTC-5)
+    let now_u = chrono::Utc::now();
+    let ct_off = services::solar::us_central_offset_hours_utc(now_u);
+    let today_ct = (now_u + chrono::Duration::hours(ct_off as i64)).date_naive();
 
     let mut days: Vec<models::SevereExtendedDay> = Vec::with_capacity(5);
 
@@ -3150,10 +3286,14 @@ async fn build_severe_extended_response(
 
 async fn long_range_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(q): Query<HomeQuery>,
 ) -> impl IntoResponse {
-    let loc = if let (Some(lat), Some(lon)) = (q.lat, q.lon) {
-        if point_in_domain_bbox(lat, lon) {
+    let allow_simulate_down = !is_proxied_request(&headers) && q.simulate_ai_down;
+    // Keep trusted NWS-resolved name/county during AI briefing & shared cache write (prevents prompt/cache poisoning),
+    // and overlay caller-requested sanitized town label ONLY on the returned response.
+    let (loc, req_name, req_county, req_lat, req_lon) = if let (Some(lat), Some(lon)) = (q.lat, q.lon) {
+        if lat.is_finite() && lon.is_finite() && point_in_domain_bbox(lat, lon) {
             let mut resolved = services::nws::resolve_point_location(
                 &state.http,
                 &state.cache,
@@ -3164,18 +3304,18 @@ async fn long_range_handler(
             .await;
             resolved.lat = lat;
             resolved.lon = lon;
-            if let Some(lbl) = sanitize_place_label(q.label.as_deref()) {
-                resolved.name = lbl;
-            }
-            if let Some(cnty) = sanitize_place_label(q.county.as_deref()) {
-                resolved.county = cnty;
-            }
-            resolved
+            let overlay_name = sanitize_place_label(q.label.as_deref()).unwrap_or_else(|| resolved.name.clone());
+            let overlay_county = sanitize_place_label(q.county.as_deref()).unwrap_or_else(|| resolved.county.clone());
+            (resolved, overlay_name, overlay_county, lat, lon)
         } else {
-            find_location(q.location.as_deref())
+            let l = find_location(q.location.as_deref());
+            let (rn, rc, rla, rlo) = (l.name.clone(), l.county.clone(), l.lat, l.lon);
+            (l, rn, rc, rla, rlo)
         }
     } else {
-        find_location(q.location.as_deref())
+        let l = find_location(q.location.as_deref());
+        let (rn, rc, rla, rlo) = (l.name.clone(), l.county.clone(), l.lat, l.lon);
+        (l, rn, rc, rla, rlo)
     };
 
     let stale_fallback_key = format!(
@@ -3186,13 +3326,16 @@ async fn long_range_handler(
 
     // Stale-While-Revalidate (<12h): if a recent Long Range outlook exists for this grid cell,
     // return immediately (<50ms) and deduplicate 1 background refresh when the 6-hour cycle rolls over!
-    if !q.simulate_ai_down {
+    if !allow_simulate_down {
         if let Some((mut cached, age_s)) = state
             .cache
             .get_stale_with_age::<models::LongRangeResponse>(&stale_fallback_key)
         {
             if age_s < 43_200 {
-                cached.location = loc.clone();
+                cached.location.name = req_name;
+                cached.location.county = req_county;
+                cached.location.lat = req_lat;
+                cached.location.lon = req_lon;
                 if age_s >= 18_000 {
                     let inflight_key = format!("lr_bg:{}", stale_fallback_key);
                     let should_spawn = state
@@ -3201,26 +3344,32 @@ async fn long_range_handler(
                         .map(|mut s| s.insert(inflight_key.clone()))
                         .unwrap_or(false);
                     if should_spawn {
-                        let bg_state = Arc::clone(&state);
-                        let bg_loc = loc.clone();
-                        let bg_stale_key = stale_fallback_key.clone();
-                        tokio::spawn(async move {
-                            if let Ok(resp) = services::long_range::build_long_range_outlook(
-                                &bg_state.http,
-                                &bg_state.cfg,
-                                &bg_state.cache,
-                                &bg_state.rag,
-                                &bg_loc,
-                                false,
-                            )
-                            .await
-                            {
-                                bg_state.cache.set(&bg_stale_key, &resp, 86_400);
-                            }
-                            if let Ok(mut s) = bg_state.home_inflight.lock() {
-                                s.remove(&inflight_key);
-                            }
-                        });
+                        if let Ok(permit) = Arc::clone(&state.swr_sem).try_acquire_owned() {
+                            let bg_state = Arc::clone(&state);
+                            let bg_loc = loc.clone();
+                            let bg_stale_key = stale_fallback_key.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let _guard = InflightGuard {
+                                    state: Arc::clone(&bg_state),
+                                    key: inflight_key,
+                                };
+                                if let Ok(resp) = services::long_range::build_long_range_outlook(
+                                    &bg_state.http,
+                                    &bg_state.cfg,
+                                    &bg_state.cache,
+                                    &bg_state.rag,
+                                    &bg_loc,
+                                    false,
+                                )
+                                .await
+                                {
+                                    bg_state.cache.set(&bg_stale_key, &resp, 86_400);
+                                }
+                            });
+                        } else if let Ok(mut s) = state.home_inflight.lock() {
+                            s.remove(&inflight_key);
+                        }
                     }
                 }
                 return (StatusCode::OK, Json(json!(cached)));
@@ -3234,23 +3383,33 @@ async fn long_range_handler(
         &state.cache,
         &state.rag,
         &loc,
-        q.simulate_ai_down,
+        allow_simulate_down,
     )
     .await
     {
-        Ok(resp) => {
-            state.cache.set(&stale_fallback_key, &resp, 86_400);
+        Ok(mut resp) => {
+            if !allow_simulate_down {
+                state.cache.set(&stale_fallback_key, &resp, 86_400);
+            }
+            resp.location.name = req_name;
+            resp.location.county = req_county;
+            resp.location.lat = req_lat;
+            resp.location.lon = req_lon;
             (StatusCode::OK, Json(json!(resp)))
         }
         Err(e) => {
-            if let Some(stale) = state.cache.get_stale::<models::LongRangeResponse>(&stale_fallback_key) {
+            if let Some(mut stale) = state.cache.get_stale::<models::LongRangeResponse>(&stale_fallback_key) {
                 warn!("GET /api/long-range upstream hiccup ({}); serving stale 6h outlook.", e);
+                stale.location.name = req_name;
+                stale.location.county = req_county;
+                stale.location.lat = req_lat;
+                stale.location.lon = req_lon;
                 return (StatusCode::OK, Json(json!(stale)));
             }
             warn!("GET /api/long-range returning 502 Bad Gateway: {}", e);
             (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("Long Range outlook generation failed: {}", e)})),
+                Json(json!({"error": "Long Range outlook is temporarily unavailable. Please try again shortly."})),
             )
         }
     }
@@ -3735,30 +3894,35 @@ struct SpaceWeatherQuery {
 
 async fn space_weather_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(q): Query<SpaceWeatherQuery>,
 ) -> impl IntoResponse {
-    let cache_key = if q.simulate_ai_down {
+    let is_local = !is_proxied_request(&headers);
+    let allow_simulate_down = is_local && q.simulate_ai_down;
+    let allow_force_refresh = is_local && q.force_refresh;
+    let cache_key = if allow_simulate_down {
         "space_weather:v1:noai"
     } else {
         "space_weather:v1"
     };
-    if !q.force_refresh {
+    if !allow_force_refresh {
         if let Some(cached) = state.cache.get_fresh::<models::SpaceWeatherResponse>(cache_key) {
             return (StatusCode::OK, Json(json!(cached)));
         }
     }
-    match services::space_weather::fetch_space_weather(&state.http, &state.cfg, q.simulate_ai_down).await {
+    match services::space_weather::fetch_space_weather(&state.http, &state.cfg, allow_simulate_down).await {
         Ok(resp) => {
             state.cache.set(cache_key, &resp, 900); // 15-min cache
             (StatusCode::OK, Json(json!(resp)))
         }
         Err(e) => {
+            warn!("GET /api/space-weather failed: {}", e);
             if let Some(stale) = state.cache.get_stale::<models::SpaceWeatherResponse>(cache_key) {
                 return (StatusCode::OK, Json(json!(stale)));
             }
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": format!("NOAA SWPC space weather error: {}", e)})),
+                Json(json!({"error": "NOAA SWPC space weather feed is temporarily unavailable."})),
             )
         }
     }
@@ -3780,7 +3944,7 @@ async fn radar_nowcast_handler(State(state): State<Arc<AppState>>) -> impl IntoR
             warn!("GET /api/radar/nowcast failed: {}", e);
             (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": format!("AI Radar Nowcast unavailable: {}", e) })),
+                Json(json!({ "error": "AI Radar Nowcast is temporarily unavailable." })),
             )
                 .into_response()
         }
@@ -4024,6 +4188,7 @@ fn sanitize_field(raw: Option<String>, max_chars: usize) -> String {
 
 async fn feedback_submit_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(payload): Json<FeedbackSubmitPayload>,
 ) -> impl IntoResponse {
@@ -4063,7 +4228,7 @@ async fn feedback_submit_handler(
     };
 
     // Zero-Tracker compliant rate limit: max 5 feedback submissions per 15 min via salted in-memory hash
-    if !state.rate_limiter.check_and_record(&headers, "feedback", 5, 900) {
+    if !state.rate_limiter.check_and_record(&headers, peer.ip(), "feedback", 5, 900) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({
@@ -4121,10 +4286,11 @@ async fn feedback_submit_handler(
 
 async fn admin_feedback_list_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // Strict local-only guard: reject any proxied OR cross-origin browser request
-    if is_proxied_request(&headers) || headers.contains_key(header::ORIGIN) {
+    // Strict local-only guard: require true loopback socket peer AND reject any proxied/cross-origin request
+    if !peer.ip().is_loopback() || is_proxied_request(&headers) || headers.contains_key(header::ORIGIN) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "Localhost access only" })),
@@ -4142,8 +4308,14 @@ async fn admin_feedback_list_handler(
 
 async fn ping_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
+    // Rate-limit anonymous pings (120/min per salted IP) to prevent synthetic traffic floods
+    if !state.rate_limiter.check_and_record(&headers, peer.ip(), "ping", 120, 60) {
+        return StatusCode::NO_CONTENT;
+    }
     // Accept both application/json (fetch) and text/plain (navigator.sendBeacon on tab close)
     if body.len() > 2048 {
         return StatusCode::NO_CONTENT;
@@ -4187,10 +4359,11 @@ async fn ping_handler(
 
 async fn admin_traffic_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // Strict local-only guard: reject any proxied OR cross-origin browser request
-    if is_proxied_request(&headers) || headers.contains_key(header::ORIGIN) {
+    // Strict local-only guard: require true loopback socket peer AND reject any proxied/cross-origin request
+    if !peer.ip().is_loopback() || is_proxied_request(&headers) || headers.contains_key(header::ORIGIN) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "Localhost access only" })),
@@ -4217,10 +4390,11 @@ async fn push_vapid_key_handler(State(state): State<Arc<AppState>>) -> impl Into
 
 async fn push_subscribe_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(payload): Json<PushSubscribePayload>,
 ) -> impl IntoResponse {
-    if !state.rate_limiter.check_and_record(&headers, "push_sub", 15, 900) {
+    if !state.rate_limiter.check_and_record(&headers, peer.ip(), "push_sub", 15, 900) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({ "ok": false, "error": "Too many subscription updates. Please wait a few minutes." })),
@@ -4244,13 +4418,13 @@ async fn push_subscribe_handler(
         );
     }
 
-    let raw_county = sanitize_field(payload.county, 60);
+    let raw_county = sanitize_place_label(payload.county.as_deref()).unwrap_or_default();
     let county = if raw_county.to_ascii_lowercase().ends_with(" county") {
         raw_county[..raw_county.len() - " county".len()].trim().to_string()
     } else {
         raw_county
     };
-    let location_name = sanitize_field(payload.location_name, 80);
+    let location_name = sanitize_place_label(payload.location_name.as_deref()).unwrap_or_default();
     let raw_scope = payload
         .alert_scope
         .unwrap_or_else(|| "county_only".into())
@@ -4304,18 +4478,27 @@ async fn push_subscribe_handler(
 
 async fn push_unsubscribe_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(payload): Json<PushEndpointPayload>,
 ) -> impl IntoResponse {
+    if !state.rate_limiter.check_and_record(&headers, peer.ip(), "push_unsub", 20, 900) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "ok": false, "error": "Too many unsubscribe requests. Please wait a moment." })),
+        );
+    }
     let removed = state.cache.delete_push_subscription(payload.endpoint.trim());
     (StatusCode::OK, Json(json!({ "ok": true, "removed": removed })))
 }
 
 async fn push_test_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(payload): Json<PushEndpointPayload>,
 ) -> impl IntoResponse {
-    if !state.rate_limiter.check_and_record(&headers, "push_test", 5, 900) {
+    if !state.rate_limiter.check_and_record(&headers, peer.ip(), "push_test", 5, 900) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({ "ok": false, "error": "Please wait a few minutes before sending another test alert." })),
@@ -4374,18 +4557,19 @@ fn area_matches_county(area_desc: &str, county: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
-    let hay = area_desc.to_ascii_lowercase();
-    let bytes = hay.as_bytes();
+    let hay = area_desc.to_lowercase();
     let mut start = 0;
     while let Some(pos) = hay[start..].find(&needle) {
         let abs = start + pos;
         let end = abs + needle.len();
-        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
-        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        let left_ok = hay[..abs].chars().next_back().map(|c| !c.is_alphanumeric()).unwrap_or(true);
+        let right_ok = hay[end..].chars().next().map(|c| !c.is_alphanumeric()).unwrap_or(true);
         if left_ok && right_ok {
             return true;
         }
-        start = abs + 1;
+        // Advance safely by full UTF-8 character width to prevent multi-byte char-boundary panics
+        let step = hay[abs..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        start = abs + step;
     }
     false
 }
@@ -4500,6 +4684,16 @@ mod tests {
         assert!(!area_matches_county("Whitehall, AR; Jefferson, AR", "White"));
         assert!(area_matches_county("Pulaski County", "Pulaski"));
         assert!(!area_matches_county("Pulaski County", ""));
+        // Regression test: multi-byte UTF-8 input must never trigger char-boundary panic
+        assert!(!area_matches_county("ééhall, AR", "é"));
+        assert!(area_matches_county("ééhall; White, AR", "White"));
+    }
+
+    #[test]
+    fn extended_model_agreement_handles_marginal_probabilities_without_panic() {
+        let (conf, summary) = classify_extended_model_agreement(Some(7), Some(6), Some(0));
+        assert_eq!(conf, "Moderate");
+        assert!(summary.contains("Euro IFS 7%"));
     }
 
     #[test]

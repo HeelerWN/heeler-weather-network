@@ -88,6 +88,19 @@ impl AdaptiveCalibration {
     }
 }
 
+/// Computes the tight exclusive lexicographical upper bound for a UTF-8 prefix string
+/// so SQLite can use an O(log N) B-tree range scan (`key >= prefix AND key < upper`).
+fn prefix_range_upper_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(c) = chars.pop() {
+        if let Some(next_c) = char::from_u32(c as u32 + 1) {
+            chars.push(next_c);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
 pub struct CacheStore {
     conn: Mutex<Connection>,
 }
@@ -106,6 +119,7 @@ impl CacheStore {
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -4000;
             PRAGMA wal_autocheckpoint = 250;
+            PRAGMA journal_size_limit = 67108864;
             CREATE TABLE IF NOT EXISTS kv_cache (
                 key TEXT PRIMARY KEY,
                 payload TEXT NOT NULL,
@@ -149,6 +163,8 @@ impl CacheStore {
                 recorded_at TEXT NOT NULL,
                 PRIMARY KEY(station_id, obs_date)
             );
+            CREATE INDEX IF NOT EXISTS idx_vo_obs_date
+                ON verification_observations(obs_date);
             CREATE TABLE IF NOT EXISTS verification_hourly (
                 station_id TEXT NOT NULL,
                 target_hour_ct TEXT NOT NULL,
@@ -273,22 +289,37 @@ impl CacheStore {
         Some((parsed, age))
     }
 
-    /// Returns the most recently updated entry matching `prefix%` (e.g. `home:pt-35.20--91.95:primary:`)
-    /// so daypart transitions (evening -> night -> morning) can still serve SWR instantaneously.
+    /// Returns the most recently updated entry matching `prefix*` (e.g. `home:pt-35.20--91.95:primary:`)
+    /// using an O(log N) binary B-tree range scan on the PRIMARY KEY index instead of a LIKE full-table scan.
     pub fn get_latest_by_prefix_with_age<T: DeserializeOwned>(
         &self,
         prefix: &str,
     ) -> Option<(T, i64)> {
+        if prefix.is_empty() {
+            return None;
+        }
         let conn = self.conn.lock().ok()?;
-        let like_pat = format!("{}%", prefix);
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT payload, updated_at FROM kv_cache WHERE key LIKE ?1 ORDER BY updated_at DESC LIMIT 1",
-            )
-            .ok()?;
-        let row: Option<(String, i64)> = stmt
-            .query_row(params![like_pat], |r| Ok((r.get(0)?, r.get(1)?)))
-            .ok();
+        let row: Option<(String, i64)> = if let Some(upper) = prefix_range_upper_bound(prefix) {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT payload, updated_at FROM kv_cache
+                     WHERE key >= ?1 AND key < ?2
+                     ORDER BY updated_at DESC LIMIT 1",
+                )
+                .ok()?;
+            stmt.query_row(params![prefix, upper], |r| Ok((r.get(0)?, r.get(1)?)))
+                .ok()
+        } else {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT payload, updated_at FROM kv_cache
+                     WHERE key >= ?1
+                     ORDER BY updated_at DESC LIMIT 1",
+                )
+                .ok()?;
+            stmt.query_row(params![prefix], |r| Ok((r.get(0)?, r.get(1)?)))
+                .ok()
+        };
         let (payload, updated_at) = row?;
         let parsed = serde_json::from_str(&payload).ok()?;
         let age = (Utc::now().timestamp() - updated_at).max(0);
@@ -328,10 +359,24 @@ impl CacheStore {
                 params![grace_secs, now],
             )
             .unwrap_or(0);
-        // Prune old push_sent_log rows (> 7 days) so 24/7 operation stays lean
+        // Prune old push_sent_log (> 7d), forecast_archive (> 180d), and verification_hourly (> 90d)
         let _ = conn.execute(
             "DELETE FROM push_sent_log WHERE sent_ts < ?1",
             params![now - 7 * 86400],
+        );
+        let archive_cutoff = (Utc::now() - ChronoDuration::days(180))
+            .format("%Y-%m-%d")
+            .to_string();
+        let _ = conn.execute(
+            "DELETE FROM forecast_archive WHERE target_date < ?1",
+            params![archive_cutoff],
+        );
+        let hourly_cutoff = (Utc::now() - ChronoDuration::days(90))
+            .format("%Y-%m-%d")
+            .to_string();
+        let _ = conn.execute(
+            "DELETE FROM verification_hourly WHERE target_hour_ct < ?1",
+            params![hourly_cutoff],
         );
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         deleted
@@ -391,6 +436,19 @@ impl CacheStore {
         precip_prob_pct: f64,
         precip_in: f64,
     ) {
+        if !high_f.is_finite() || !low_f.is_finite() {
+            return;
+        }
+        let safe_pop = if precip_prob_pct.is_finite() {
+            precip_prob_pct
+        } else {
+            -1.0
+        };
+        let safe_precip = if precip_in.is_finite() {
+            precip_in.max(0.0)
+        } else {
+            0.0
+        };
         if let Ok(conn) = self.conn.lock() {
             if let Ok(mut stmt) = conn.prepare_cached(
                 "INSERT INTO verification_forecasts
@@ -411,8 +469,8 @@ impl CacheStore {
                     provider,
                     high_f,
                     low_f,
-                    precip_prob_pct,
-                    precip_in,
+                    safe_pop,
+                    safe_precip,
                     Utc::now().to_rfc3339()
                 ]);
             }
@@ -678,7 +736,7 @@ impl CacheStore {
                     AVG(ABS(vf.high_f - vo.actual_high_f)) AS hi_mae,
                     AVG(ABS(vf.low_f - vo.actual_low_f)) AS lo_mae,
                     AVG(ABS(vf.high_f - vo.actual_high_f) + ABS(vf.low_f - vo.actual_low_f)) * 0.5 AS comb_mae,
-                    AVG(CASE WHEN vo.actual_precip_in IS NOT NULL THEN
+                    AVG(CASE WHEN vo.actual_precip_in IS NOT NULL AND vf.precip_prob_pct >= 0.0 AND vf.precip_prob_pct <= 100.0 THEN
                         ((vf.precip_prob_pct / 100.0) - (CASE WHEN vo.actual_precip_in >= 0.01 THEN 1.0 ELSE 0.0 END)) *
                         ((vf.precip_prob_pct / 100.0) - (CASE WHEN vo.actual_precip_in >= 0.01 THEN 1.0 ELSE 0.0 END))
                     ELSE NULL END) AS brier,
@@ -687,7 +745,8 @@ impl CacheStore {
              INNER JOIN verification_observations vo
                ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
              WHERE vf.target_date >= ?1
-               AND vf.provider NOT IN ('heeler_ai', 'nws_official')
+               AND vf.lead_days <= 3
+               AND vf.provider NOT IN ('heeler_ai', 'nws_official', 'heeler_long_range_154m')
                AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
              GROUP BY vf.provider",
         ) {
@@ -702,11 +761,11 @@ impl CacheStore {
                 ))
             }) {
                 for (prov, hi_m, lo_m, comb_m, brier_opt, n) in rows.flatten() {
-                    if n >= 5 {
+                    if n >= 5 && hi_m.is_finite() && lo_m.is_finite() && comb_m.is_finite() {
                         model_hi.insert(prov.clone(), (hi_m.max(0.5), n));
                         model_lo.insert(prov.clone(), (lo_m.max(0.5), n));
                         model_comb.insert(prov.clone(), (comb_m.max(0.5), n));
-                        if let Some(b) = brier_opt {
+                        if let Some(b) = brier_opt.filter(|v| v.is_finite()) {
                             // Add 0.025 baseline floor so dry streaks with 0.01 vs 0.02 Brier never swing wildly
                             model_brier.insert(prov, (b.max(0.0) + 0.025, n));
                         }
@@ -979,7 +1038,9 @@ impl CacheStore {
     ) {
         if let Ok(conn) = self.conn.lock() {
             let now_iso = Utc::now().to_rfc3339();
-            let qpf_val = pred_qpf_in.unwrap_or(-1.0);
+            let qpf_val = pred_qpf_in
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(-1.0);
             let _ = conn.execute(
                 "INSERT INTO verification_storm_events
                  (target_date, location_id, station_id, pred_severe_prob_pct,
@@ -1000,7 +1061,7 @@ impl CacheStore {
                      WHEN verified_at IS NULL AND excluded.pred_hail_prob_pct > pred_hail_prob_pct
                      THEN excluded.pred_hail_prob_pct ELSE pred_hail_prob_pct END,
                    pred_qpf_in = CASE
-                     WHEN verified_at IS NULL AND ?8 >= 0.0 THEN ?8 ELSE pred_qpf_in END",
+                     WHEN verified_at IS NULL AND ?8 >= 0.0 THEN MAX(pred_qpf_in, ?8) ELSE pred_qpf_in END",
                 params![
                     target_date,
                     location_id,
@@ -1027,12 +1088,13 @@ impl CacheStore {
         actual_tornado_reports: usize,
         actual_wind_reports: usize,
         actual_hail_reports: usize,
-        actual_qpe_in: f64,
+        actual_qpe_in: Option<f64>,
         qpe_source: &str,
     ) -> bool {
         let Ok(conn) = self.conn.lock() else {
             return false;
         };
+        let safe_qpe = actual_qpe_in.filter(|v| v.is_finite() && *v >= 0.0);
         let now_iso = Utc::now().to_rfc3339();
         let updated = conn
             .execute(
@@ -1050,7 +1112,7 @@ impl CacheStore {
                     actual_tornado_reports as i64,
                     actual_wind_reports as i64,
                     actual_hail_reports as i64,
-                    actual_qpe_in,
+                    safe_qpe,
                     qpe_source,
                     now_iso,
                     target_date,
@@ -1127,6 +1189,7 @@ impl CacheStore {
         let mut misses = 0usize;
         let mut false_alarms = 0usize;
         let mut n_verified = 0usize;
+        let mut n_qpe_verified = 0usize;
 
         if let Ok(mut stmt) = conn.prepare(
             "SELECT pred_severe_prob_pct, pred_qpf_in, actual_spc_reports, actual_qpe_in
@@ -1137,13 +1200,13 @@ impl CacheStore {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, f64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, f64>(3)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<f64>>(3)?,
                 ))
             }) {
-                for (p_sev, p_qpf, rpts, a_qpe) in rows.flatten() {
+                for (p_sev, p_qpf, rpts_opt, a_qpe_opt) in rows.flatten() {
                     n_verified += 1;
-                    let rpts_u = rpts.max(0) as usize;
+                    let rpts_u = rpts_opt.unwrap_or(0).max(0) as usize;
                     out.total_spc_reports_25mi += rpts_u;
                     let p_prob = (p_sev.clamp(0, 100) as f64) / 100.0;
                     let obs_sev = if rpts_u > 0 { 1.0 } else { 0.0 };
@@ -1159,11 +1222,16 @@ impl CacheStore {
                         (false, false) => {}
                     }
 
-                    qpf_abs_sum += (p_qpf - a_qpe).abs();
-                    qpf_bias_sum += p_qpf - a_qpe;
-                    if p_qpf >= 0.05 || a_qpe >= 0.05 {
-                        qpf_pred_wet_sum += p_qpf;
-                        qpf_obs_wet_sum += a_qpe;
+                    if let Some(a_qpe) = a_qpe_opt.filter(|v| v.is_finite() && *v >= 0.0) {
+                        if p_qpf.is_finite() {
+                            n_qpe_verified += 1;
+                            qpf_abs_sum += (p_qpf - a_qpe).abs();
+                            qpf_bias_sum += p_qpf - a_qpe;
+                            if p_qpf >= 0.05 || a_qpe >= 0.05 {
+                                qpf_pred_wet_sum += p_qpf;
+                                qpf_obs_wet_sum += a_qpe;
+                            }
+                        }
                     }
                 }
             }
@@ -1174,8 +1242,11 @@ impl CacheStore {
         if n_verified > 0 {
             let nf = n_verified as f64;
             out.severe_brier_score = Some(((brier_sum / nf) * 1000.0).round() / 1000.0);
-            out.qpf_mae_in = Some(((qpf_abs_sum / nf) * 100.0).round() / 100.0);
-            out.qpf_bias_in = Some(((qpf_bias_sum / nf) * 100.0).round() / 100.0);
+            if n_qpe_verified > 0 {
+                let nqf = n_qpe_verified as f64;
+                out.qpf_mae_in = Some(((qpf_abs_sum / nqf) * 100.0).round() / 100.0);
+                out.qpf_bias_in = Some(((qpf_bias_sum / nqf) * 100.0).round() / 100.0);
+            }
             if hits + misses > 0 {
                 out.severe_hit_rate_pct =
                     Some(((hits as f64 / (hits + misses) as f64) * 1000.0).round() / 10.0);
@@ -1595,7 +1666,7 @@ mod tests {
 
         // Verify Storm & MRMS QPE verification table & scorecard (#6)
         store.upsert_storm_verification_forecast(&today, "little-rock-ar", "KLIT", 30, 5, 25, 15, Some(1.20));
-        assert!(store.record_storm_verification_obs(&today, "little-rock-ar", "KLIT", 2, 0, 2, 0, 1.05, "NOAA MRMS 1km"));
+        assert!(store.record_storm_verification_obs(&today, "little-rock-ar", "KLIT", 2, 0, 2, 0, Some(1.05), "NOAA MRMS 1km"));
         let sc = store.compute_storm_verification_scorecard(60);
         assert_eq!(sc.verified_hub_days, 1);
         assert_eq!(sc.total_spc_reports_25mi, 2);

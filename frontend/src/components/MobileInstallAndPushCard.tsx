@@ -10,6 +10,7 @@ import {
 import { api } from '../api';
 import { isTauriDesktop } from '../desktop';
 import type { ViewMode } from '../types';
+import { safeStorageGet, safeStorageSet } from '../utils/sanitize';
 
 interface Props {
   activeCounty: string;
@@ -54,7 +55,7 @@ export function MobileInstallAndPushCard({ activeCounty, locationLabel, viewMode
   const [installDone, setInstallDone] = useState(false);
 
   const [scope, setScope] = useState<'county_only' | 'statewide_severe'>(() => {
-    const saved = localStorage.getItem('heeler_push_scope');
+    const saved = safeStorageGet('heeler_push_scope');
     return saved === 'statewide_severe' ? 'statewide_severe' : 'county_only';
   });
   const [subscribedEndpoint, setSubscribedEndpoint] = useState<string | null>(null);
@@ -153,7 +154,7 @@ export function MobileInstallAndPushCard({ activeCounty, locationLabel, viewMode
         alert_scope: nextScope,
       });
 
-      localStorage.setItem('heeler_push_scope', nextScope);
+      safeStorageSet('heeler_push_scope', nextScope);
       setScope(nextScope);
       setSubscribedEndpoint(json.endpoint);
       setStatusMsg(

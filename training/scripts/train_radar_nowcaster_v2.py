@@ -390,6 +390,9 @@ def main():
     print(f"\n  Composite CSI: v1={comp_v1:.4f} -> v2={comp_v2:.4f} | PROMOTED={promoted}", flush=True)
 
     MODEL_V2.parent.mkdir(parents=True, exist_ok=True)
+    # Never overwrite the production v2 checkpoint if the candidate failed promotion gates
+    save_target = MODEL_V2 if promoted else MODEL_V2.with_suffix(".candidate.pt")
+    tmp_ckpt = save_target.with_suffix(save_target.suffix + ".tmp")
     torch.save(
         {
             "version": 2,
@@ -405,9 +408,10 @@ def main():
             "out_steps": OUT_STEPS,
             "enabled": promoted,
         },
-        MODEL_V2,
+        tmp_ckpt,
     )
-    print(f"Saved v2 checkpoint -> {MODEL_V2} ({MODEL_V2.stat().st_size/1e6:.2f} MB)", flush=True)
+    os.replace(tmp_ckpt, save_target)
+    print(f"Saved v2 checkpoint -> {save_target} ({save_target.stat().st_size/1e6:.2f} MB)", flush=True)
 
     if promoted:
         metrics_doc = {

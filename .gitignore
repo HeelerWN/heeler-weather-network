@@ -17,9 +17,7 @@ __pycache__/
 
 # Runtime SQLite caches & rendered radar image caches
 *.db
-*.db-shm
-*.db-wal
-*.db-journal
+*.db-*
 *.sqlite
 *.sqlite3
 *.sqlite3-*
@@ -39,6 +37,11 @@ desktop-config.json
 *.key
 **/vapid_keys*.json
 **/monitor_push_subs.json
+**/ml_mos_backups/
+**/fb_previews/
+**/fb_autoposter_state.json
+**/ml_mos_retrain_status.json
+*.tmp
 
 # Local-only host system monitor (never tracked in public repo)
 infra/scripts/ai-monitor.py

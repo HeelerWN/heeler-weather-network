@@ -325,7 +325,7 @@ export function ArkansasBaseMap({
 
     tileRef.current = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution:
-        '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> (ODbL) · Heeler Weather Network',
+        '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> (ODbL) · Heeler Weather Network',
       maxZoom: 18,
       detectRetina: true,
       className: dark ? 'heeler-osm-dark' : 'heeler-osm-light',

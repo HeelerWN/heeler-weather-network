@@ -524,7 +524,7 @@ export function PrecipPage({
             <div style="font-weight:800;color:${meta.color};margin-bottom:2px;">${escapeHtml(g.name)}</div>
             <div style="font-size:11px;color:#cbd5e1;">NOAA Gauge <strong>${escapeHtml(g.lid)}</strong> (${escapeHtml(g.state)}) · ${escapeHtml(meta.label)}</div>
             <div style="font-size:11px;color:#e2e8f0;margin-top:4px;"><strong>Observed:</strong> ${obsStr}${fcStr ? `<br/><strong>Forecast Peak:</strong> ${fcStr}` : ''}</div>
-            ${safeUrl ? `<div style="margin-top:6px;"><a href="${escapeHtml(safeUrl)}" target="_blank" rel="noreferrer" style="color:#38bdf8;font-weight:700;text-decoration:underline;">Open NOAA Hydrograph ↗</a></div>` : ''}
+            ${safeUrl ? `<div style="margin-top:6px;"><a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;font-weight:700;text-decoration:underline;">Open NOAA Hydrograph ↗</a></div>` : ''}
           </div>`,
           { className: 'heeler-tooltip' }
         );
@@ -937,14 +937,16 @@ export function PrecipPage({
                                 ({g.lid} · {g.state})
                               </span>
                             </span>
+                            {safeExternalUrl(g.detail_url) && (
                             <a
-                              href={g.detail_url}
+                              href={safeExternalUrl(g.detail_url)!}
                               target="_blank"
-                              rel="noreferrer"
+                              rel="noopener noreferrer"
                               className="shrink-0 inline-flex items-center gap-0.5 text-[11px] font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
                             >
                               NOAA <ExternalLink className="w-3 h-3" />
                             </a>
+                            )}
                           </div>
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                             <span className="inline-flex items-center gap-1 font-bold" style={{ color: meta.color }}>
@@ -1000,14 +1002,16 @@ export function PrecipPage({
                               {g.forecast_ft != null ? `${g.forecast_ft.toFixed(2)} ${g.observed_unit}` : '—'}
                             </td>
                             <td className="px-4 py-2 text-right">
+                              {safeExternalUrl(g.detail_url) ? (
                               <a
-                                href={g.detail_url}
+                                href={safeExternalUrl(g.detail_url)!}
                                 target="_blank"
-                                rel="noreferrer"
+                                rel="noopener noreferrer"
                                 className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
                               >
                                 NOAA <ExternalLink className="w-3 h-3" />
                               </a>
+                              ) : '—'}
                             </td>
                           </tr>
                         );

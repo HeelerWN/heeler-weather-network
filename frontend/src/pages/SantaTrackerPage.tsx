@@ -229,7 +229,8 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const tileRef = useRef<L.TileLayer | null>(null);
-  const overlayGroupRef = useRef<L.LayerGroup | null>(null);
+  const routeGroupRef = useRef<L.LayerGroup | null>(null);
+  const trailGroupRef = useRef<L.LayerGroup | null>(null);
   const santaMarkerRef = useRef<L.Marker | null>(null);
 
   const inSeason = useMemo(() => isSantaTrackerSeason(new Date(nowMs)), [nowMs]);
@@ -276,22 +277,31 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
       worldCopyJump: true,
       zoomControl: true,
     });
-    const tiles = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    const tiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; OpenStreetMap contributors · Global Santa Radar',
       maxZoom: 18,
       className: dark ? 'heeler-osm-dark' : '',
     }).addTo(map);
-    const group = L.layerGroup().addTo(map);
+    const routeGrp = L.layerGroup().addTo(map);
+    const trailGrp = L.layerGroup().addTo(map);
 
     mapRef.current = map;
     tileRef.current = tiles;
-    overlayGroupRef.current = group;
+    routeGroupRef.current = routeGrp;
+    trailGroupRef.current = trailGrp;
+
+    const ro = new ResizeObserver(() => {
+      map.invalidateSize({ pan: false });
+    });
+    ro.observe(mapContainerRef.current);
 
     return () => {
+      ro.disconnect();
       map.remove();
       mapRef.current = null;
       tileRef.current = null;
-      overlayGroupRef.current = null;
+      routeGroupRef.current = null;
+      trailGroupRef.current = null;
       santaMarkerRef.current = null;
     };
   }, []);
@@ -305,14 +315,12 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
     }
   }, [dark]);
 
-  // Render worldwide flight path, visited/upcoming stops & live Santa sleigh marker
+  // Render static worldwide dashed route & stop pins ONLY when phase/stop/theme changes (not every 1s!)
   useEffect(() => {
-    const map = mapRef.current;
-    const grp = overlayGroupRef.current;
-    if (!map || !grp) return;
+    const grp = routeGroupRef.current;
+    if (!grp) return;
     grp.clearLayers();
 
-    // Upcoming full global route (subtle dashed festive blue/white path)
     const allCoords: [number, number][] = SANTA_ROUTE.map((s) => [s.lat, s.lon]);
     for (const seg of splitAtAntimeridian(allCoords)) {
       L.polyline(seg, {
@@ -323,22 +331,6 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
       }).addTo(grp);
     }
 
-    // Completed trail (glowing crimson-gold path)
-    if (santa.lastVisitedIdx > 0) {
-      const doneCoords: [number, number][] = SANTA_ROUTE.slice(0, santa.lastVisitedIdx + 1).map(
-        (s) => [s.lat, s.lon]
-      );
-      doneCoords.push([santa.lat, santa.lon]);
-      for (const seg of splitAtAntimeridian(doneCoords)) {
-        L.polyline(seg, {
-          color: '#f59e0b',
-          weight: 3.5,
-          opacity: 0.88,
-        }).addTo(grp);
-      }
-    }
-
-    // Iconic stop pins across the globe (visited = gold, Arkansas = bright cyan ring, upcoming = subtle slate)
     SANTA_ROUTE.forEach((stop, i) => {
       const isAr = stop.region.includes('Arkansas');
       const visited = i <= santa.lastVisitedIdx && santa.phase !== 'prelaunch';
@@ -363,39 +355,63 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
       );
       dot.addTo(grp);
     });
+  }, [santa.lastVisitedIdx, santa.phase, dark, takeoffUtcMs]);
 
-    // Live Santa Sleigh Marker
-    const sleighIcon = L.divIcon({
-      className: 'heeler-santa-marker',
-      html: `<div style="position:relative;width:44px;height:44px;display:flex;align-items:center;justify-content:center;">
-        <span style="position:absolute;inset:0;border-radius:9999px;background:rgba(239,68,68,0.28);border:2px solid #fbbf24;box-shadow:0 0 18px rgba(239,68,68,0.85);"></span>
-        <span style="position:relative;font-size:24px;line-height:1;filter:drop-shadow(0 2px 4px rgba(0,0,0,0.65));">🎅</span>
-      </div>`,
-      iconSize: [44, 44],
-      iconAnchor: [22, 22],
-    });
+  // Smoothly update completed gold trail & move Santa sleigh marker without tearing down route pins
+  useEffect(() => {
+    const map = mapRef.current;
+    const trailGrp = trailGroupRef.current;
+    if (!map || !trailGrp) return;
+    trailGrp.clearLayers();
 
-    const marker = L.marker([santa.lat, santa.lon], { icon: sleighIcon, zIndexOffset: 1000 });
-    marker.bindTooltip(
-      `<div class="space-y-0.5">
-        <div class="font-bold text-amber-300">Santa's Sleigh · ${
-          santa.phase === 'prelaunch'
-            ? 'North Pole Launch Prep'
-            : santa.phase === 'completed'
-            ? 'Back at North Pole'
-            : `Near ${santa.currentStop.city}, ${santa.currentStop.region}`
-        }</div>
-        <div class="text-white text-[11px]">Presents: ${santa.presents.toLocaleString()}</div>
-        ${
-          santa.nextStop
-            ? `<div class="text-cyan-300 text-[11px]">Next: ${santa.nextStop.city}, ${santa.nextStop.region}</div>`
-            : ''
-        }
-      </div>`,
-      { className: 'heeler-tooltip', direction: 'top' }
-    );
-    marker.addTo(grp);
-    santaMarkerRef.current = marker;
+    if (santa.lastVisitedIdx > 0) {
+      const doneCoords: [number, number][] = SANTA_ROUTE.slice(0, santa.lastVisitedIdx + 1).map(
+        (s) => [s.lat, s.lon]
+      );
+      doneCoords.push([santa.lat, santa.lon]);
+      for (const seg of splitAtAntimeridian(doneCoords)) {
+        L.polyline(seg, {
+          color: '#f59e0b',
+          weight: 3.5,
+          opacity: 0.88,
+        }).addTo(trailGrp);
+      }
+    }
+
+    const tooltipHtml = `<div class="space-y-0.5">
+      <div class="font-bold text-amber-300">Santa's Sleigh · ${
+        santa.phase === 'prelaunch'
+          ? 'North Pole Launch Prep'
+          : santa.phase === 'completed'
+          ? 'Back at North Pole'
+          : `Near ${santa.currentStop.city}, ${santa.currentStop.region}`
+      }</div>
+      <div class="text-white text-[11px]">Presents: ${santa.presents.toLocaleString()}</div>
+      ${
+        santa.nextStop
+          ? `<div class="text-cyan-300 text-[11px]">Next: ${santa.nextStop.city}, ${santa.nextStop.region}</div>`
+          : ''
+      }
+    </div>`;
+
+    if (!santaMarkerRef.current) {
+      const sleighIcon = L.divIcon({
+        className: 'heeler-santa-marker',
+        html: `<div style="position:relative;width:44px;height:44px;display:flex;align-items:center;justify-content:center;">
+          <span style="position:absolute;inset:0;border-radius:9999px;background:rgba(239,68,68,0.28);border:2px solid #fbbf24;box-shadow:0 0 18px rgba(239,68,68,0.85);"></span>
+          <span style="position:relative;font-size:24px;line-height:1;filter:drop-shadow(0 2px 4px rgba(0,0,0,0.65));">🎅</span>
+        </div>`,
+        iconSize: [44, 44],
+        iconAnchor: [22, 22],
+      });
+      const marker = L.marker([santa.lat, santa.lon], { icon: sleighIcon, zIndexOffset: 1000 });
+      marker.bindTooltip(tooltipHtml, { className: 'heeler-tooltip', direction: 'top' });
+      marker.addTo(map);
+      santaMarkerRef.current = marker;
+    } else {
+      santaMarkerRef.current.setLatLng([santa.lat, santa.lon]);
+      santaMarkerRef.current.setTooltipContent(tooltipHtml);
+    }
 
     if (followSanta) {
       const targetZoom = Math.max(map.getZoom(), viewMode === 'phone' ? 3 : 4);
@@ -404,7 +420,7 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
         map.setZoom(targetZoom);
       }
     }
-  }, [santa, dark, followSanta, takeoffUtcMs, viewMode]);
+  }, [santa, followSanta, viewMode]);
 
   const mapHeight =
     viewMode === 'phone' ? 'h-[360px]' : viewMode === 'tablet' ? 'h-[450px]' : 'h-[540px]';
@@ -458,7 +474,7 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
           <a
             href="https://www.noradsanta.org/"
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="shrink-0 inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/45 transition"
           >
             <span>Official NORAD Radar</span>
@@ -594,7 +610,9 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
           </div>
         </div>
 
-        <div ref={mapContainerRef} className={`w-full ${mapHeight} z-0`} />
+        <div className={`w-full ${mapHeight} relative z-0`}>
+          <div ref={mapContainerRef} className="w-full h-full" />
+        </div>
 
         {/* Flight Preview / Replay Scrubber Bar */}
         <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex flex-wrap items-center gap-3">
@@ -729,7 +747,7 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
             <a
               href="https://www.noradsanta.org/"
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="text-cyan-600 dark:text-cyan-400 hover:underline font-semibold"
             >
               noradsanta.org

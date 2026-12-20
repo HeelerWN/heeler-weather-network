@@ -1,0 +1,11 @@
+[Unit]
+Description=Heeler Weather Network — Autonomous AI Facebook Page Poster Timer (Every 5 Minutes)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=heeler-fb-poster.service
+
+[Install]
+WantedBy=timers.target

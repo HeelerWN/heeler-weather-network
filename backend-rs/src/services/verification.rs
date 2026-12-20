@@ -202,7 +202,8 @@ async fn log_head_to_head_forecasts(
                                 .and_then(|a| a.get(d_idx))
                                 .and_then(|v| v.as_f64())
                                 .filter(|v| v.is_finite());
-                            let pop = pop_opt.unwrap_or(0.0);
+                            // Store -1.0 sentinel when a model does not publish PoP so Brier scoring skips it
+                            let pop = pop_opt.unwrap_or(-1.0);
                             let pcp = daily
                                 .get(format!("precipitation_sum_{}", m))
                                 .and_then(|a| a.as_array())
@@ -515,8 +516,8 @@ pub fn verify_hourly_against_live_mesh(cache: &CacheStore, mesh: &[DomainStation
     let now_ct = now_utc + ChronoDuration::hours(central_utc_offset_hours(now_utc));
     let cur_hour_ct = now_ct.format("%Y-%m-%dT%H:00").to_string();
 
-    let tracked_stations: [&str; 10] = [
-        "KLIT", "KSRC", "KXNA", "KFSM", "KJBR", "KHOT", "KPBF", "KTXK", "KELD", "KHRO",
+    let tracked_stations: [&str; 11] = [
+        "KLIT", "KSRC", "KFYV", "KXNA", "KFSM", "KJBR", "KHOT", "KPBF", "KTXK", "KELD", "KHRO",
     ];
     let mut matched = 0usize;
     for st in mesh {
@@ -589,6 +590,32 @@ pub fn log_day1_precip_predictions(cache: &CacheStore, points: &[PrecipPoint]) {
     }
 }
 
+/// RFC-4180 aware CSV line splitter so quoted commas in SPC Location/Comments never shift Lat/Lon columns.
+fn split_csv_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    let _ = chars.next();
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => {
+                fields.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(c),
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
 /// Parse official NOAA SPC storm report CSV (`Time,F_Scale/Speed/Size,Location,County,State,Lat,Lon,Comments`)
 /// returning `(lat, lon)` coordinates for every valid report row.
 fn parse_spc_report_coords(csv_text: &str) -> Vec<(f64, f64)> {
@@ -597,7 +624,7 @@ fn parse_spc_report_coords(csv_text: &str) -> Vec<(f64, f64)> {
         if idx == 0 || line.trim().is_empty() {
             continue;
         }
-        let cols: Vec<&str> = line.split(',').collect();
+        let cols = split_csv_line(line);
         if cols.len() < 7 {
             continue;
         }
@@ -612,41 +639,58 @@ fn parse_spc_report_coords(csv_text: &str) -> Vec<(f64, f64)> {
     coords
 }
 
-async fn fetch_spc_yesterday_coords(client: &Client, user_agent: &str, kind: &str) -> Vec<(f64, f64)> {
-    let url = format!("https://www.spc.noaa.gov/climo/reports/yesterday_{}.csv", kind);
-    match client
-        .get(&url)
-        .header("User-Agent", user_agent)
-        .timeout(std::time::Duration::from_secs(12))
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => resp
-            .text()
+async fn fetch_spc_dated_coords(
+    client: &Client,
+    user_agent: &str,
+    yymmdd: &str,
+    kind: &str,
+) -> Option<Vec<(f64, f64)>> {
+    let urls = [
+        format!("https://www.spc.noaa.gov/climo/reports/{}_rpts_filtered_{}.csv", yymmdd, kind),
+        format!("https://www.spc.noaa.gov/climo/reports/{}_rpts_{}.csv", yymmdd, kind),
+    ];
+    for url in urls {
+        if let Ok(resp) = client
+            .get(&url)
+            .header("User-Agent", user_agent)
+            .timeout(std::time::Duration::from_secs(12))
+            .send()
             .await
-            .map(|t| parse_spc_report_coords(&t))
-            .unwrap_or_default(),
-        _ => Vec::new(),
+        {
+            if resp.status().is_success() {
+                if let Ok(text) = resp.text().await {
+                    return Some(parse_spc_report_coords(&text));
+                }
+            }
+        }
     }
+    None
 }
 
 /// Samples NOAA MRMS 1 km Multi-Sensor 24h QPE (Pass2) from AWS Open Data for all 10 Arkansas hubs.
 async fn fetch_mrms_24h_qpe_for_date(target_date: &str) -> HashMap<String, f64> {
     let mut out = HashMap::new();
-    let py = if std::path::Path::new("../backend/.venv/bin/python").exists() {
-        "../backend/.venv/bin/python"
-    } else if std::path::Path::new("backend/.venv/bin/python").exists() {
-        "backend/.venv/bin/python"
-    } else {
-        "python3"
-    };
+    // Strictly validate YYYY-MM-DD before invoking worker subprocess
+    if chrono::NaiveDate::parse_from_str(target_date, "%Y-%m-%d").is_err() {
+        return out;
+    }
+    let env_py = std::env::var("HEELER_PYTHON_BIN").ok().filter(|p| std::path::Path::new(p).exists());
+    let py = env_py.unwrap_or_else(|| {
+        if std::path::Path::new("../backend/.venv/bin/python").exists() {
+            "../backend/.venv/bin/python".to_string()
+        } else if std::path::Path::new("backend/.venv/bin/python").exists() {
+            "backend/.venv/bin/python".to_string()
+        } else {
+            "python3".to_string()
+        }
+    });
     let script = if std::path::Path::new("../backend/mrms_qpe_worker.py").exists() {
         "../backend/mrms_qpe_worker.py"
     } else {
         "backend/mrms_qpe_worker.py"
     };
 
-    let mut cmd = tokio::process::Command::new(py);
+    let mut cmd = tokio::process::Command::new(&py);
     cmd.arg(script).arg(target_date).kill_on_drop(true);
     let Ok(Ok(output)) =
         tokio::time::timeout(std::time::Duration::from_secs(35), cmd.output()).await
@@ -677,18 +721,31 @@ pub async fn verify_yesterday_storms_and_qpe(
     cache: &CacheStore,
     user_agent: &str,
 ) -> usize {
+    use chrono::Timelike;
     let now_utc = Utc::now();
-    let yesterday_ct = (now_utc + ChronoDuration::hours(central_utc_offset_hours(now_utc))
+    // SPC convective day runs 12Z -> 12Z; wait until >= 12Z before finalizing yesterday's exact dated CSV
+    if now_utc.hour() < 12 {
+        return 0;
+    }
+    let yest_date = (now_utc + ChronoDuration::hours(central_utc_offset_hours(now_utc))
         - ChronoDuration::days(1))
-    .format("%Y-%m-%d")
-    .to_string();
+    .date_naive();
+    let yesterday_ct = yest_date.format("%Y-%m-%d").to_string();
+    let yymmdd = yest_date.format("%y%m%d").to_string();
 
-    let (torn_pts, wind_pts, hail_pts, mrms_qpe) = tokio::join!(
-        fetch_spc_yesterday_coords(client, user_agent, "torn"),
-        fetch_spc_yesterday_coords(client, user_agent, "wind"),
-        fetch_spc_yesterday_coords(client, user_agent, "hail"),
+    let (torn_opt, wind_opt, hail_opt, mrms_qpe) = tokio::join!(
+        fetch_spc_dated_coords(client, user_agent, &yymmdd, "torn"),
+        fetch_spc_dated_coords(client, user_agent, &yymmdd, "wind"),
+        fetch_spc_dated_coords(client, user_agent, &yymmdd, "hail"),
         fetch_mrms_24h_qpe_for_date(&yesterday_ct),
     );
+    // Do not finalize storm verification with synthetic 0 reports if all SPC CSV downloads failed
+    if torn_opt.is_none() && wind_opt.is_none() && hail_opt.is_none() {
+        return 0;
+    }
+    let torn_pts = torn_opt.unwrap_or_default();
+    let wind_pts = wind_opt.unwrap_or_default();
+    let hail_pts = hail_opt.unwrap_or_default();
 
     let mut verified = 0usize;
     for hub_id in VERIFICATION_HUB_IDS {
@@ -704,11 +761,11 @@ pub async fn verify_yesterday_storms_and_qpe(
         let total_rpts = n_torn + n_wind + n_hail;
 
         let (actual_qpe, qpe_src) = if let Some(m) = mrms_qpe.get(&loc.asos_station).copied() {
-            (m, "NOAA MRMS 1km")
+            (Some(m), "NOAA MRMS 1km")
         } else if let Some(a) = cache.get_observed_precip_in(&loc.asos_station, &yesterday_ct) {
-            (a, "AR ASOS Gauge")
+            (Some(a), "AR ASOS Gauge")
         } else {
-            (0.0, "AR ASOS Gauge")
+            (None, "Unavailable")
         };
 
         if cache.record_storm_verification_obs(
@@ -735,7 +792,7 @@ mod tests {
     #[test]
     fn parses_spc_csv_and_counts_25mi_reports() {
         let sample = "Time,Speed,Location,County,State,Lat,Lon,Comments\n\
-                      2130,65,2 N Little Rock,Pulaski,AR,34.77,-92.29,Tree down\n\
+                      2130,65,\"2 N Little Rock, Near I-40\",Pulaski,AR,34.77,-92.29,\"Tree down, power out\"\n\
                       2215,70,5 E Memphis,Shelby,TN,35.15,-89.95,Power lines\n";
         let coords = parse_spc_report_coords(sample);
         assert_eq!(coords.len(), 2);

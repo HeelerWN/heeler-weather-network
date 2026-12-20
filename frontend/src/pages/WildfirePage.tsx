@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { escapeHtml } from '../utils/sanitize';
+import { escapeHtml, safeExternalUrl } from '../utils/sanitize';
 import L from 'leaflet';
 import { Flame, ExternalLink, Search, Ban, Wind, Satellite } from 'lucide-react';
 import { api } from '../api';
@@ -134,9 +134,9 @@ export function WildfirePage({ data, aqi, locationLabel, loading, dark, viewMode
             GOES-19 Hotspots{goesData ? ` (${goesData.summary.fire_hotspot_count})` : ''}
           </button>
           <a
-            href={data?.source_url ?? 'https://mip.agri.arkansas.gov/agtools/Forestry/Fire_Info'}
+            href={safeExternalUrl(data?.source_url) ?? 'https://mip.agri.arkansas.gov/agtools/Forestry/Fire_Info'}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="inline-flex items-center gap-1.5 text-xs font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
           >
             Official AR Forestry

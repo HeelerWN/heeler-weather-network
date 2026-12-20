@@ -9,8 +9,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-desktop:
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -26,23 +31,25 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 10
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Rust build artifacts
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: desktop/src-tauri -> target
 
@@ -71,7 +78,7 @@ jobs:
           PKG_VER="$(node -p "require('./desktop/package.json').version")"
           TAURI_VER="$(node -p "require('./desktop/src-tauri/tauri.conf.json').version")"
           CARGO_VER="$(grep -m1 '^version = ' desktop/src-tauri/Cargo.toml | sed 's/version = "\(.*\)"/\1/')"
-          echo "Tag=$TAG_VER pkg=$PKG_VER tauri=$TAURI_VER cargo=$CARGO_VER"
+          printf 'Tag=%s pkg=%s tauri=%s cargo=%s\n' "$TAG_VER" "$PKG_VER" "$TAURI_VER" "$CARGO_VER"
           if [ "$TAG_VER" != "$PKG_VER" ] || [ "$TAG_VER" != "$TAURI_VER" ] || [ "$TAG_VER" != "$CARGO_VER" ]; then
             echo "ERROR: Tag v$TAG_VER does not match desktop manifests!" >&2
             exit 1
@@ -92,7 +99,7 @@ jobs:
 
       - name: Upload Linux installers (.AppImage, .rpm, .deb)
         if: matrix.target == 'linux'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: heeler-weather-linux-installers
           if-no-files-found: error
@@ -103,7 +110,7 @@ jobs:
 
       - name: Upload Windows installers (.exe, .msi)
         if: matrix.target == 'windows'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: heeler-weather-windows-installers
           if-no-files-found: error
@@ -115,49 +122,53 @@ jobs:
     needs: build-desktop
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
       - name: Checkout tag for release summary
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Prepare plain-English release notes
         id: notes
         run: |
-          TAG_MSG="$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" | sed '/^$/d')"
+          TAG_MSG="$(git for-each-ref --format='%(contents)' "refs/tags/${GITHUB_REF_NAME}" | sed '/^$/d')"
           {
-            echo "## What's New"
+            printf '## What'\''s New\n'
             if [ -n "$TAG_MSG" ]; then
-              echo "$TAG_MSG"
+              printf '%s\n' "$TAG_MSG"
             else
-              echo "- General desktop app improvements, refreshed weather displays, and stability updates."
+              printf '%s\n' '- General desktop app improvements, refreshed weather displays, and stability updates.'
             fi
-            echo ""
-            echo "Native Linux and Windows desktop installers for **Heeler Weather Network** (\`https://heelerwn.com\`)."
-            echo ""
-            echo "- **Windows 10 / 11:** Download the \`*-setup.exe\` (recommended) or \`.msi\` installer."
-            echo "- **Fedora / RHEL / openSUSE:** Download the \`.rpm\` package."
-            echo "- **Ubuntu / Debian / Mint:** Download the \`.deb\` package."
-            echo "- **Universal Linux:** Download the \`.AppImage\`, make it executable (\`chmod +x\`), and run it."
+            printf '\n'
+            printf 'Native Linux and Windows desktop installers for **Heeler Weather Network** (`https://heelerwn.com`).\n\n'
+            printf -- '- **Windows 10 / 11:** Download the `*-setup.exe` (recommended) or `.msi` installer.\n'
+            printf -- '- **Fedora / RHEL / openSUSE:** Download the `.rpm` package.\n'
+            printf -- '- **Ubuntu / Debian / Mint:** Download the `.deb` package.\n'
+            printf -- '- **Universal Linux:** Download the `.AppImage`, make it executable (`chmod +x`), and run it.\n'
+            printf -- '- **Integrity:** Verify downloads against `SHA256SUMS.txt`.\n'
           } > release_body.md
 
       - name: Download all built installers
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Publish GitHub Release with Linux & Windows installers
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          name: "Heeler Weather Network ${{ github.ref_name }}"
-          body_path: release_body.md
-          files: |
-            release-assets/**/*.exe
-            release-assets/**/*.msi
-            release-assets/**/*.rpm
-            release-assets/**/*.deb
-            release-assets/**/*.AppImage
+      - name: Generate SHA256SUMS.txt and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s nullglob globstar
+          mkdir -p dist-release
+          for f in release-assets/**/*.{exe,msi,rpm,deb,AppImage}; do
+            cp "$f" dist-release/
+          done
+          (cd dist-release && sha256sum * > SHA256SUMS.txt)
+          gh release create "${GITHUB_REF_NAME}" dist-release/* \
+            --title "Heeler Weather Network ${GITHUB_REF_NAME}" \
+            --notes-file release_body.md \
+            --generate-notes

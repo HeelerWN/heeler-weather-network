@@ -1341,7 +1341,7 @@ export function App() {
               <a
                 href="https://www.facebook.com/1573147412540180"
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 title="Follow Heeler Weather Network on Facebook"
                 className={`shrink-0 inline-flex items-center gap-1.5 ${
                   isPhone ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
@@ -1356,7 +1356,7 @@ export function App() {
               <a
                 href="https://www.paypal.com/donate/?hosted_button_id=W68MUXQBX9PRC"
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 title="Support Heeler Weather Network via PayPal (100% free & ad-free)"
                 className={`shrink-0 inline-flex items-center gap-1.5 ${
                   isPhone ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
