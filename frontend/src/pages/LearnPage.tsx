@@ -1456,7 +1456,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
               1. Reading the 500mb Upper-Air Map &amp; NOAA CPC Overlays
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              Our Long Range map zooms out across the Rockies, Plains, Arkansas, and Southeast because major storms
+              Our Long Range map blends <strong>ECMWF IFS (40%) + ECMWF AIFS (30%) + NOAA GFS (30%)</strong> across the Rockies, Plains, Arkansas, and Southeast because major storms
               steer in from thousands of miles away at ~18,000 ft altitude (<strong>500mb</strong>):
             </p>
             <ul className="text-xs space-y-1.5 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
@@ -1505,7 +1505,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
               Use the top horizon tabs to look beyond 2 weeks. Our <strong>1-Month Outlook</strong> blends 51-member{' '}
-              <strong>ECMWF EC46</strong> (70%, 45-day) + <strong>ECMWF SEAS5</strong> (30%, 92-day) with First/Second Half slicing; our{' '}
+              <strong>ECMWF EC46</strong> (70%, 45-day) + <strong>ECMWF SEAS5</strong> (30%, 92-day) with early-vs-late month progression; our{' '}
               <strong>3-Month Seasonal Outlook</strong> runs 51-member <strong>ECMWF SEAS5</strong> month by month — both paired directly
               against <strong>Official NOAA CPC</strong> contours, North/Central/South Arkansas regional pins, and live{' '}
               <strong>Pacific ENSO (El Niño / La Niña)</strong> ONI readings.

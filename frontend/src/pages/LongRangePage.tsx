@@ -704,7 +704,7 @@ function buildBrandedShareGraphicCanvas(
   ctx.fillStyle = '#64748b';
   ctx.font = '500 14px system-ui, sans-serif';
   ctx.fillText(
-    'Days 8–14 show large-scale weather patterns & probabilities, not exact rainfall or snowfall totals.',
+    'Days 6–14 show large-scale weather patterns & probabilities, not exact rainfall or snowfall totals.',
     mx,
     my + mh + 56
   );
@@ -1110,7 +1110,7 @@ function ArkansasSnowPotentialSection({
           <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold uppercase tracking-wider bg-sky-500/15 text-sky-800 dark:text-sky-300 border border-sky-500/35">
               <Snowflake className="w-3.5 h-3.5" />
-              Days 8–14 Arkansas Snow Potential
+              Days 6–14 Arkansas Snow Potential
             </span>
             {snow.peak_day_label && snow.max_dusting_prob_pct >= 5 && (
               <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/35">
