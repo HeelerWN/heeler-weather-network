@@ -1937,6 +1937,10 @@ export function LongRangePage({
 
   const activeCpcTemp = isSixToTen ? data.cpc_6_10_temp : data.cpc_8_14_temp;
   const activeCpcPrecip = isSixToTen ? data.cpc_6_10_precip : data.cpc_8_14_precip;
+  const activeHeelerTemp = isSixToTen ? data.heeler_6_10_temp : data.heeler_8_14_temp;
+  const activeHeelerPrecip = isSixToTen ? data.heeler_6_10_precip : data.heeler_8_14_precip;
+  const formatCpcStyle = (v?: { category: string; probability_pct: number } | null) =>
+    v ? `${v.category}${v.category !== 'Equal Chances' ? ` (${v.probability_pct}%)` : ''}` : null;
 
   return (
     <div className="space-y-4">
@@ -1989,7 +1993,7 @@ export function LongRangePage({
           </div>
         </div>
 
-        {/* Side-by-Side Comparison: Heeler 203-Member Ensemble vs. Official NOAA CPC (Matched Horizon) */}
+        {/* Side-by-Side Comparison: Heeler 203-Member Ensemble vs. Official NOAA CPC (Matched Horizon & Wording) */}
         <div className="mt-3 pt-3 border-t border-slate-200/80 dark:border-slate-800 grid grid-cols-1 md:grid-cols-2 gap-3">
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 p-3 space-y-2">
             <div className="flex items-center justify-between gap-2">
@@ -1997,9 +2001,9 @@ export function LongRangePage({
                 <Thermometer className="w-3.5 h-3.5 text-amber-500" />
                 {isSixToTen ? '6–10 Day' : '8–14 Day'} Temperature: Heeler vs. NOAA CPC
               </span>
-              {activeCpcTemp?.valid_label && (
+              {(activeHeelerTemp?.valid_label || activeCpcTemp?.valid_label) && (
                 <span className="text-[10px] font-mono text-slate-500">
-                  CPC {activeCpcTemp.valid_label}
+                  {activeHeelerTemp?.valid_label || activeCpcTemp?.valid_label}
                 </span>
               )}
             </div>
@@ -2009,18 +2013,27 @@ export function LongRangePage({
                   Heeler 203-Member
                 </div>
                 <div className="font-bold text-slate-900 dark:text-white mt-0.5">
-                  {filteredStats?.tempTrendLabel ?? data.temp_trend_label}
+                  {formatCpcStyle(activeHeelerTemp) ?? (filteredStats?.tempTrendLabel ?? data.temp_trend_label)}
                 </div>
+                {filteredStats && (
+                  <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
+                    Avg {filteredStats.avgAnom >= 0 ? '+' : ''}
+                    {filteredStats.avgAnom.toFixed(1)}°F vs. normal
+                  </div>
+                )}
               </div>
               <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2.5">
                 <div className="text-[10px] font-extrabold uppercase text-slate-500 dark:text-slate-400">
                   Official NOAA CPC
                 </div>
                 <div className="font-bold text-slate-900 dark:text-white mt-0.5">
-                  {activeCpcTemp
-                    ? `${activeCpcTemp.category}${activeCpcTemp.category !== 'Equal Chances' ? ` (${activeCpcTemp.probability_pct}%)` : ''}`
-                    : 'View NOAA CPC Map Layer'}
+                  {formatCpcStyle(activeCpcTemp) ?? 'View NOAA CPC Map Layer'}
                 </div>
+                {activeCpcTemp?.valid_label && (
+                  <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
+                    Valid {activeCpcTemp.valid_label}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -2031,9 +2044,9 @@ export function LongRangePage({
                 <CloudRain className="w-3.5 h-3.5 text-emerald-500" />
                 {isSixToTen ? '6–10 Day' : '8–14 Day'} Precipitation: Heeler vs. NOAA CPC
               </span>
-              {activeCpcPrecip?.valid_label && (
+              {(activeHeelerPrecip?.valid_label || activeCpcPrecip?.valid_label) && (
                 <span className="text-[10px] font-mono text-slate-500">
-                  CPC {activeCpcPrecip.valid_label}
+                  {activeHeelerPrecip?.valid_label || activeCpcPrecip?.valid_label}
                 </span>
               )}
             </div>
@@ -2043,18 +2056,26 @@ export function LongRangePage({
                   Heeler 203-Member
                 </div>
                 <div className="font-bold text-slate-900 dark:text-white mt-0.5">
-                  {filteredStats?.precipLabel ?? data.precip_signal_label} (Peak {filteredStats?.maxPrecip ?? data.precip_signal_pct}%)
+                  {formatCpcStyle(activeHeelerPrecip) ?? 'Equal Chances'}
                 </div>
+                {filteredStats && (
+                  <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
+                    Peak daily rain {filteredStats.maxPrecip}%
+                  </div>
+                )}
               </div>
               <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2.5">
                 <div className="text-[10px] font-extrabold uppercase text-slate-500 dark:text-slate-400">
                   Official NOAA CPC
                 </div>
                 <div className="font-bold text-slate-900 dark:text-white mt-0.5">
-                  {activeCpcPrecip
-                    ? `${activeCpcPrecip.category}${activeCpcPrecip.category !== 'Equal Chances' ? ` (${activeCpcPrecip.probability_pct}%)` : ''}`
-                    : 'View NOAA CPC Map Layer'}
+                  {formatCpcStyle(activeCpcPrecip) ?? 'View NOAA CPC Map Layer'}
                 </div>
+                {activeCpcPrecip?.valid_label && (
+                  <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
+                    Valid {activeCpcPrecip.valid_label}
+                  </div>
+                )}
               </div>
             </div>
           </div>

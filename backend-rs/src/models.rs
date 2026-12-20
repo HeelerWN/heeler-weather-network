@@ -731,6 +731,14 @@ pub struct LongRangeResponse {
     pub cpc_8_14_temp: Option<CpcVerdict>,
     #[serde(default)]
     pub cpc_8_14_precip: Option<CpcVerdict>,
+    #[serde(default)]
+    pub heeler_6_10_temp: Option<CpcVerdict>,
+    #[serde(default)]
+    pub heeler_6_10_precip: Option<CpcVerdict>,
+    #[serde(default)]
+    pub heeler_8_14_temp: Option<CpcVerdict>,
+    #[serde(default)]
+    pub heeler_8_14_precip: Option<CpcVerdict>,
     pub model_sources: String,
     pub ai_model_used: Option<String>,
     pub failover: FailoverMeta,

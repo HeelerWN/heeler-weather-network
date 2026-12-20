@@ -43,6 +43,21 @@ function fmtSigned(n: number, unit: string, decimals = 1): string {
   return `${n > 0 ? '+' : ''}${fixed}${unit}`;
 }
 
+function formatCpcMatchedVerdict(above: number, near: number, below: number): string {
+  const cats: [string, number][] = [
+    ['Above Normal', above],
+    ['Below Normal', below],
+    ['Near Normal', near],
+  ];
+  cats.sort((a, b) => b[1] - a[1]);
+  const [topCat, topPct] = cats[0];
+  const runnerPct = cats[1][1];
+  if (topPct >= 36 && topPct - runnerPct >= 3) {
+    return `${topCat} (${Math.min(90, Math.max(33, topPct))}%)`;
+  }
+  return 'Equal Chances';
+}
+
 export function SeasonalOutlookView({
   horizon,
   enso,
@@ -307,13 +322,20 @@ export function SeasonalOutlookView({
                   Heeler {isOneMonth ? 'EC46 + SEAS5' : 'ECMWF SEAS5'}
                 </div>
                 <div className="text-xs font-bold text-slate-900 dark:text-white">
-                  {horizon.temp_verdict}
+                  {formatCpcMatchedVerdict(
+                    horizon.prob_above_temp_pct,
+                    horizon.prob_near_temp_pct,
+                    horizon.prob_below_temp_pct
+                  )}
+                </div>
+                <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                  Avg {fmtSigned(horizon.temp_anomaly_f, '°F', 1)} vs. normal
                 </div>
                 <div className="h-2 rounded-full overflow-hidden flex bg-slate-200 dark:bg-slate-800">
                   <div
                     className="bg-sky-500"
                     style={{ width: `${horizon.prob_below_temp_pct}%` }}
-                    title={`Cooler: ${horizon.prob_below_temp_pct}%`}
+                    title={`Below Normal: ${horizon.prob_below_temp_pct}%`}
                   />
                   <div
                     className="bg-slate-400 dark:bg-slate-600"
@@ -323,13 +345,13 @@ export function SeasonalOutlookView({
                   <div
                     className="bg-amber-500"
                     style={{ width: `${horizon.prob_above_temp_pct}%` }}
-                    title={`Warmer: ${horizon.prob_above_temp_pct}%`}
+                    title={`Above Normal: ${horizon.prob_above_temp_pct}%`}
                   />
                 </div>
                 <div className="flex justify-between text-[10px] font-mono text-slate-600 dark:text-slate-400">
-                  <span className="text-sky-600 dark:text-sky-400">Cool {horizon.prob_below_temp_pct}%</span>
+                  <span className="text-sky-600 dark:text-sky-400">Below {horizon.prob_below_temp_pct}%</span>
                   <span>Near {horizon.prob_near_temp_pct}%</span>
-                  <span className="text-amber-600 dark:text-amber-400">Warm {horizon.prob_above_temp_pct}%</span>
+                  <span className="text-amber-600 dark:text-amber-400">Above {horizon.prob_above_temp_pct}%</span>
                 </div>
               </div>
 
@@ -366,13 +388,20 @@ export function SeasonalOutlookView({
                   Heeler {isOneMonth ? 'EC46 + SEAS5' : 'ECMWF SEAS5'}
                 </div>
                 <div className="text-xs font-bold text-slate-900 dark:text-white">
-                  {horizon.precip_verdict}
+                  {formatCpcMatchedVerdict(
+                    horizon.prob_above_precip_pct,
+                    horizon.prob_near_precip_pct,
+                    horizon.prob_below_precip_pct
+                  )}
+                </div>
+                <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                  Avg {fmtSigned(horizon.precip_anomaly_pct, '%', 0)} vs. normal
                 </div>
                 <div className="h-2 rounded-full overflow-hidden flex bg-slate-200 dark:bg-slate-800">
                   <div
                     className="bg-amber-600"
                     style={{ width: `${horizon.prob_below_precip_pct}%` }}
-                    title={`Drier: ${horizon.prob_below_precip_pct}%`}
+                    title={`Below Normal: ${horizon.prob_below_precip_pct}%`}
                   />
                   <div
                     className="bg-slate-400 dark:bg-slate-600"
@@ -382,13 +411,13 @@ export function SeasonalOutlookView({
                   <div
                     className="bg-emerald-500"
                     style={{ width: `${horizon.prob_above_precip_pct}%` }}
-                    title={`Wetter: ${horizon.prob_above_precip_pct}%`}
+                    title={`Above Normal: ${horizon.prob_above_precip_pct}%`}
                   />
                 </div>
                 <div className="flex justify-between text-[10px] font-mono text-slate-600 dark:text-slate-400">
-                  <span className="text-amber-600 dark:text-amber-400">Dry {horizon.prob_below_precip_pct}%</span>
+                  <span className="text-amber-600 dark:text-amber-400">Below {horizon.prob_below_precip_pct}%</span>
                   <span>Near {horizon.prob_near_precip_pct}%</span>
-                  <span className="text-emerald-600 dark:text-emerald-400">Wet {horizon.prob_above_precip_pct}%</span>
+                  <span className="text-emerald-600 dark:text-emerald-400">Above {horizon.prob_above_precip_pct}%</span>
                 </div>
               </div>
 

@@ -308,8 +308,8 @@ fn parse_ensemble_days_8_14(
     }
 
     let mut out = Vec::new();
-    // Days 6..=14 correspond to 0-based indices 5..=13 (Day 1 = index 0 = today)
-    for idx in 5..14 {
+    // NOAA CPC convention: Day 1 = tomorrow (idx 1), so Days 6–10 = idx 6..=10 and Days 8–14 = idx 8..=14
+    for idx in 6..15 {
         let Some(date_str) = times.get(idx).and_then(|v| v.as_str()) else {
             break;
         };
@@ -502,7 +502,7 @@ fn parse_ensemble_days_8_14(
         let temp_anomaly_f = high_p50 - normal_high_f;
 
         out.push(LongRangeDayOutlook {
-            day_offset: (idx + 1) as u8,
+            day_offset: idx as u8,
             date: date_str.to_string(),
             day_label: date.format("%a %b %-d").to_string(),
             high_p10_f: high_p10,
@@ -545,6 +545,184 @@ fn parse_ensemble_days_8_14(
     ))
 }
 
+/// Converts Above / Near / Below Normal member percentages into exact Official NOAA CPC
+/// category & probability wording ("Above Normal", "Below Normal", "Near Normal", or "Equal Chances").
+fn tercile_to_cpc_verdict(above_pct: u8, near_pct: u8, below_pct: u8, valid_label: String) -> CpcVerdict {
+    let mut cats = [
+        ("Above Normal", above_pct),
+        ("Below Normal", below_pct),
+        ("Near Normal", near_pct),
+    ];
+    cats.sort_by(|a, b| b.1.cmp(&a.1));
+    let (top_cat, top_pct) = cats[0];
+    let runner_pct = cats[1].1;
+    if top_pct >= 36 && top_pct.saturating_sub(runner_pct) >= 3 {
+        CpcVerdict {
+            valid_label,
+            category: top_cat.to_string(),
+            probability_pct: top_pct.clamp(33, 90),
+        }
+    } else {
+        CpcVerdict {
+            valid_label,
+            category: "Equal Chances".to_string(),
+            probability_pct: 33,
+        }
+    }
+}
+
+/// Computes apples-to-apples NOAA-CPC-style Temperature & Precipitation tercile verdicts
+/// directly across all individual ensemble members over `idx_start..=idx_end`.
+fn compute_ensemble_window_verdicts(
+    daily_obj: &serde_json::Map<String, Value>,
+    lat: f64,
+    idx_start: usize,
+    idx_end: usize,
+) -> (CpcVerdict, CpcVerdict) {
+    let Some(times) = daily_obj.get("time").and_then(|v| v.as_array()) else {
+        let fb = CpcVerdict {
+            valid_label: String::new(),
+            category: "Equal Chances".into(),
+            probability_pct: 33,
+        };
+        return (fb.clone(), fb);
+    };
+
+    let end = idx_end.min(times.len().saturating_sub(1));
+    let mut dates: Vec<(usize, NaiveDate, f64, f64)> = Vec::new();
+    for idx in idx_start..=end {
+        if let Some(ds) = times.get(idx).and_then(|v| v.as_str()) {
+            if let Ok(d) = NaiveDate::parse_from_str(ds, "%Y-%m-%d") {
+                let (nh, nl) = arkansas_normal_temps(lat, d);
+                dates.push((idx, d, 0.5 * (nh as f64 + nl as f64), arkansas_normal_daily_precip_in(d)));
+            }
+        }
+    }
+    if dates.is_empty() {
+        let fb = CpcVerdict {
+            valid_label: String::new(),
+            category: "Equal Chances".into(),
+            probability_pct: 33,
+        };
+        return (fb.clone(), fb);
+    }
+
+    let first_d = dates.first().unwrap().1;
+    let last_d = dates.last().unwrap().1;
+    let valid_label = if first_d.month() == last_d.month() {
+        format!("{} {}–{}", first_d.format("%b"), first_d.day(), last_d.day())
+    } else {
+        format!(
+            "{} {} – {} {}",
+            first_d.format("%b"),
+            first_d.day(),
+            last_d.format("%b"),
+            last_d.day()
+        )
+    };
+
+    let norm_temp_mean = dates.iter().map(|x| x.2).sum::<f64>() / dates.len() as f64;
+    let norm_pcp_sum = dates.iter().map(|x| x.3).sum::<f64>().max(0.15);
+
+    // Pair temperature_2m_max* with its matching temperature_2m_min* suffix when available
+    let mut above_t = 0usize;
+    let mut below_t = 0usize;
+    let mut total_t = 0usize;
+    for (k, v) in daily_obj {
+        if !k.starts_with("temperature_2m_max") {
+            continue;
+        }
+        let Some(hi_arr) = v.as_array() else { continue };
+        let min_key = k.replacen("temperature_2m_max", "temperature_2m_min", 1);
+        let lo_arr = daily_obj.get(&min_key).and_then(|x| x.as_array());
+        let mut sum_mean = 0.0_f64;
+        let mut n = 0usize;
+        for &(idx, _, _, _) in &dates {
+            if let Some(hi) = hi_arr.get(idx).and_then(|x| x.as_f64()).filter(|x| x.is_finite()) {
+                let lo = lo_arr
+                    .and_then(|a| a.get(idx))
+                    .and_then(|x| x.as_f64())
+                    .filter(|x| x.is_finite())
+                    .unwrap_or(hi - 18.0);
+                sum_mean += 0.5 * (hi + lo);
+                n += 1;
+            }
+        }
+        if n >= (dates.len() / 2).max(1) {
+            total_t += 1;
+            let anom = (sum_mean / n as f64) - norm_temp_mean;
+            if anom >= 1.5 {
+                above_t += 1;
+            } else if anom <= -1.5 {
+                below_t += 1;
+            }
+        }
+    }
+
+    let mut above_p = 0usize;
+    let mut below_p = 0usize;
+    let mut total_p = 0usize;
+    for (k, v) in daily_obj {
+        if !k.starts_with("precipitation_sum") {
+            continue;
+        }
+        let Some(p_arr) = v.as_array() else { continue };
+        let mut sum_p = 0.0_f64;
+        let mut n = 0usize;
+        for &(idx, _, _, _) in &dates {
+            if let Some(p) = p_arr.get(idx).and_then(|x| x.as_f64()).filter(|x| x.is_finite()) {
+                sum_p += p.max(0.0);
+                n += 1;
+            }
+        }
+        if n >= (dates.len() / 2).max(1) {
+            total_p += 1;
+            let scaled = sum_p * (dates.len() as f64 / n as f64);
+            let ratio = scaled / norm_pcp_sum;
+            if ratio >= 1.15 {
+                above_p += 1;
+            } else if ratio <= 0.85 {
+                below_p += 1;
+            }
+        }
+    }
+
+    let temp_v = if total_t > 0 {
+        let ab = ((above_t as f64 / total_t as f64) * 100.0).round() as u8;
+        let bl = ((below_t as f64 / total_t as f64) * 100.0).round() as u8;
+        let nr = 100u8.saturating_sub(ab.saturating_add(bl));
+        tercile_to_cpc_verdict(ab, nr, bl, valid_label.clone())
+    } else {
+        CpcVerdict {
+            valid_label: valid_label.clone(),
+            category: "Equal Chances".into(),
+            probability_pct: 33,
+        }
+    };
+
+    let precip_v = if total_p > 0 {
+        let ab = ((above_p as f64 / total_p as f64) * 100.0).round() as u8;
+        let bl = ((below_p as f64 / total_p as f64) * 100.0).round() as u8;
+        let nr = 100u8.saturating_sub(ab.saturating_add(bl));
+        tercile_to_cpc_verdict(ab, nr, bl, valid_label)
+    } else {
+        CpcVerdict {
+            valid_label,
+            category: "Equal Chances".into(),
+            probability_pct: 33,
+        }
+    };
+
+    (temp_v, precip_v)
+}
+
+struct HeelerWindowVerdicts {
+    t_6_10: CpcVerdict,
+    p_6_10: CpcVerdict,
+    t_8_14: CpcVerdict,
+    p_8_14: CpcVerdict,
+}
+
 /// Fetches 203-member 4-Center Dual-AI Grand Ensemble
 /// (ECMWF IFS 51 + ECMWF AIFS 51 + NOAA GEFS 31 + NOAA AI-GEFS 31 + Canadian CMC GEPS 21 + UKMO ENS 18)
 /// for the selected town + 3 Arkansas anchors in ONE batched call (cached 6h).
@@ -552,7 +730,15 @@ async fn fetch_arkansas_ensemble_days_8_14(
     client: &Client,
     cache: &CacheStore,
     loc: &LocationSpec,
-) -> Result<(Vec<LongRangeDayOutlook>, RegionalDailySummary, RegionalDailySummary, RegionalDailySummary, u16, String)> {
+) -> Result<(
+    Vec<LongRangeDayOutlook>,
+    RegionalDailySummary,
+    RegionalDailySummary,
+    RegionalDailySummary,
+    u16,
+    String,
+    HeelerWindowVerdicts,
+)> {
     let snap_lat = (loc.lat / 0.15).round() * 0.15;
     let snap_lon = (loc.lon / 0.15).round() * 0.15;
     let cache_key = format!("lr_ens203:v2:{:.2}:{:.2}", snap_lat, snap_lon);
@@ -626,6 +812,13 @@ async fn fetch_arkansas_ensemble_days_8_14(
     let (_, central) = parse_at(2, 34.75)?;
     let (_, south) = parse_at(3, 33.21)?;
 
+    let loc_daily = arr[0]
+        .get("daily")
+        .and_then(|d| d.as_object())
+        .ok_or_else(|| anyhow!("Missing daily object at index 0"))?;
+    let (t_6_10, p_6_10) = compute_ensemble_window_verdicts(loc_daily, loc.lat, 6, 10);
+    let (t_8_14, p_8_14) = compute_ensemble_window_verdicts(loc_daily, loc.lat, 8, 14);
+
     Ok((
         days,
         ozarks,
@@ -636,6 +829,12 @@ async fn fetch_arkansas_ensemble_days_8_14(
             "{}-Member 4-Center Dual-AI Grand Ensemble (Euro IFS 51 + Euro AIFS 51 + NOAA GEFS 31 + NOAA AI-GEFS 31 + Canadian CMC 21 + UKMO 18)",
             member_count
         ),
+        HeelerWindowVerdicts {
+            t_6_10,
+            p_6_10,
+            t_8_14,
+            p_8_14,
+        },
     ))
 }
 
@@ -1826,7 +2025,7 @@ pub async fn build_long_range_outlook(
     let now_utc = Utc::now();
     let (cycle_id, updated_at_label, next_update_label, next_update_iso) = compute_update_schedule(now_utc);
     let cache_key = format!(
-        "long_range:v5:{:.2}:{:.2}:{}:sim{}",
+        "long_range:v6:{:.2}:{:.2}:{}:sim{}",
         (loc.lat / 0.15).round() * 0.15,
         (loc.lon / 0.15).round() * 0.15,
         cycle_id,
@@ -1837,7 +2036,7 @@ pub async fn build_long_range_outlook(
         return Ok(cached);
     }
 
-    let (mut days, ozarks, central, south, ensemble_member_count, ens_source) =
+    let (mut days, ozarks, central, south, ensemble_member_count, ens_source, heeler_verdicts) =
         fetch_arkansas_ensemble_days_8_14(client, cache, loc).await?;
 
     // Log Days 8-14 consensus forecasts into SQLite verification_forecasts for ground-truth scoring vs IEM AR_ASOS
@@ -2284,6 +2483,10 @@ pub async fn build_long_range_outlook(
         cpc_6_10_precip: Some(cpc_6_10_precip),
         cpc_8_14_temp: Some(cpc_8_14_temp),
         cpc_8_14_precip: Some(cpc_8_14_precip),
+        heeler_6_10_temp: Some(heeler_verdicts.t_6_10),
+        heeler_6_10_precip: Some(heeler_verdicts.p_6_10),
+        heeler_8_14_temp: Some(heeler_verdicts.t_8_14),
+        heeler_8_14_precip: Some(heeler_verdicts.p_8_14),
         model_sources: format!("{} + {} + Official NOAA CPC AO/NAO/PNA & 6–14 Day", ens_source, grid_source),
         ai_model_used,
         failover,
@@ -3255,5 +3458,13 @@ mod tests {
         assert!(classify_precip_verdict(18, 56, 20).contains("Wetter"));
         assert!(classify_precip_verdict(-16, 15, 58).contains("Drier"));
         assert!(classify_precip_verdict(3, 35, 32).contains("Normal"));
+
+        let v_ab = tercile_to_cpc_verdict(58, 24, 18, "Dec 26–30".into());
+        assert_eq!(v_ab.category, "Above Normal");
+        assert_eq!(v_ab.probability_pct, 58);
+
+        let v_ec = tercile_to_cpc_verdict(34, 33, 33, "Dec 26–30".into());
+        assert_eq!(v_ec.category, "Equal Chances");
+        assert_eq!(v_ec.probability_pct, 33);
     }
 }
