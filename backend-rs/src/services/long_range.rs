@@ -1142,59 +1142,168 @@ fn detect_synoptic_markers(points: &[LongRangeGridPoint]) -> Vec<SynopticFeature
     markers
 }
 
-/// Fetches the regional 5×7 Rockies→Southeast 500mb/850mb/surface synoptic grid for 3 key windows (cached 6h globally).
+async fn fetch_synoptic_model_grid(
+    client: &Client,
+    cache: &CacheStore,
+    cache_key: &str,
+    url: &str,
+    tag: &str,
+) -> Option<(Value, bool)> {
+    if let Some(cached) = cache.get_fresh::<Value>(cache_key) {
+        return Some((cached, false));
+    }
+    if rate_limit::check_or_err("open_meteo").is_err() {
+        return cache.get_stale::<Value>(cache_key).map(|v| (v, false));
+    }
+    match client.get(url).timeout(Duration::from_secs(12)).send().await {
+        Ok(resp) => match rate_limit::check_response("open_meteo", resp, 600, 3600) {
+            Ok(ok_resp) => match ok_resp.error_for_status() {
+                Ok(valid) => match valid.json::<Value>().await {
+                    Ok(val) => {
+                        cache.set(cache_key, &val, 21_600);
+                        Some((val, true))
+                    }
+                    Err(e) => {
+                        warn!("Long-range {} synoptic JSON parse failed: {}", tag, e);
+                        cache.get_stale::<Value>(cache_key).map(|v| (v, false))
+                    }
+                },
+                Err(e) => {
+                    warn!("Long-range {} synoptic HTTP error: {}", tag, e);
+                    cache.get_stale::<Value>(cache_key).map(|v| (v, false))
+                }
+            },
+            Err(_) => cache.get_stale::<Value>(cache_key).map(|v| (v, false)),
+        },
+        Err(e) => {
+            warn!("Long-range {} synoptic network error: {}", tag, e);
+            cache.get_stale::<Value>(cache_key).map(|v| (v, false))
+        }
+    }
+}
+
+fn extract_synoptic_cell_sample(
+    cell: &Value,
+    lat: f64,
+    day_off: u8,
+    target_date: &str,
+    target_noon_iso: &str,
+    parsed_date: NaiveDate,
+) -> Option<(f64, f64, f64, f64, f64, f64)> {
+    let hourly = cell.get("hourly")?;
+    let times = hourly.get("time").and_then(|v| v.as_array());
+    let hr_idx = times
+        .and_then(|ts| {
+            ts.iter()
+                .position(|t| t.as_str() == Some(target_noon_iso))
+                .or_else(|| ts.iter().position(|t| t.as_str().map(|s| s.starts_with(target_date)).unwrap_or(false)))
+        })
+        .unwrap_or_else(|| (((day_off as usize).saturating_sub(1)) * 24 + 12).min(336));
+
+    let get_f = |field: &str, i: usize| -> Option<f64> {
+        hourly
+            .get(field)?
+            .as_array()?
+            .get(i)?
+            .as_f64()
+            .filter(|v| v.is_finite())
+    };
+
+    let z500_raw = get_f("geopotential_height_500hPa", hr_idx)?;
+    let z500_m = if z500_raw > 9000.0 {
+        z500_raw * 0.3048
+    } else {
+        z500_raw
+    };
+    let z500_dam = z500_m / 10.0;
+
+    let spd_kt = get_f("wind_speed_500hPa", hr_idx).unwrap_or(35.0);
+    let dir_deg = get_f("wind_direction_500hPa", hr_idx).unwrap_or(270.0);
+    let rad = (dir_deg + 180.0).to_radians();
+    let u_kt = spd_kt * rad.sin();
+    let v_kt = spd_kt * rad.cos();
+
+    let t850_f = get_f("temperature_850hPa", hr_idx).unwrap_or(36.0);
+    let t850_c = (t850_f - 32.0) * 5.0 / 9.0;
+
+    let start_h = hr_idx.saturating_sub(12);
+    let end_h = hr_idx + 12;
+    let mut precip_24h = 0.0;
+    let mut t2m_max = f64::NEG_INFINITY;
+    for hi in start_h..end_h {
+        if let Some(p) = get_f("precipitation", hi) {
+            precip_24h += p.max(0.0);
+        }
+        if let Some(t) = get_f("temperature_2m", hi) {
+            if t > t2m_max {
+                t2m_max = t;
+            }
+        }
+    }
+    let (norm_hi, _) = arkansas_normal_temps(lat, parsed_date);
+    let temp_anom_f = if t2m_max.is_finite() {
+        t2m_max - norm_hi as f64
+    } else {
+        0.0
+    };
+
+    Some((z500_dam, u_kt, v_kt, t850_c, temp_anom_f, precip_24h))
+}
+
+/// Fetches the regional 7×9 Rockies→Southeast 500mb/850mb/surface synoptic grid blended across
+/// ECMWF IFS 0.25° (40%) + ECMWF AIFS 0.25° (30%) + NOAA GFS 0.25° (30%), cached 6h globally.
 async fn fetch_regional_synoptic_maps(
     client: &Client,
     cache: &CacheStore,
     key_day_offset: u8,
     days: &[LongRangeDayOutlook],
 ) -> (Vec<LongRangeMapSnapshot>, String) {
-    let cache_key = "lr_synoptic_grid_gfs:v3";
+    let mut lats = Vec::with_capacity(GRID_LATS.len() * GRID_LONS.len());
+    let mut lons = Vec::with_capacity(GRID_LATS.len() * GRID_LONS.len());
+    for &lat in &GRID_LATS {
+        for &lon in &GRID_LONS {
+            lats.push(format!("{:.1}", lat));
+            lons.push(format!("{:.1}", lon));
+        }
+    }
+    let lat_q = lats.join(",");
+    let lon_q = lons.join(",");
+    let common_q = "hourly=geopotential_height_500hPa,wind_speed_500hPa,wind_direction_500hPa,temperature_850hPa,temperature_2m,precipitation&wind_speed_unit=kn&temperature_unit=fahrenheit&precipitation_unit=inch&forecast_days=15&timezone=UTC";
 
-    let raw_grid_opt: Option<Value> = if let Some(cached) = cache.get_fresh::<Value>(cache_key) {
-        Some(cached)
-    } else if rate_limit::check_or_err("open_meteo").is_ok() {
-        let mut lats = Vec::with_capacity(GRID_LATS.len() * GRID_LONS.len());
-        let mut lons = Vec::with_capacity(GRID_LATS.len() * GRID_LONS.len());
-        for &lat in &GRID_LATS {
-            for &lon in &GRID_LONS {
-                lats.push(format!("{:.1}", lat));
-                lons.push(format!("{:.1}", lon));
-            }
-        }
-        let url = format!(
-            "https://api.open-meteo.com/v1/gfs?latitude={}&longitude={}&hourly=geopotential_height_500hPa,wind_speed_500hPa,wind_direction_500hPa,temperature_850hPa,temperature_2m,precipitation&wind_speed_unit=kn&temperature_unit=fahrenheit&precipitation_unit=inch&forecast_days=15&timezone=UTC",
-            lats.join(","),
-            lons.join(",")
-        );
-        match client.get(&url).timeout(Duration::from_secs(10)).send().await {
-            Ok(resp) => match rate_limit::check_response("open_meteo", resp, 600, 3600) {
-                Ok(ok_resp) => match ok_resp.error_for_status() {
-                    Ok(valid) => match valid.json::<Value>().await {
-                        Ok(val) => {
-                            cache.set(cache_key, &val, 21_600);
-                            Some(val)
-                        }
-                        Err(e) => {
-                            warn!("Long-range GFS synoptic JSON parse failed: {}", e);
-                            cache.get_stale::<Value>(cache_key)
-                        }
-                    },
-                    Err(e) => {
-                        warn!("Long-range GFS synoptic HTTP error: {}", e);
-                        cache.get_stale::<Value>(cache_key)
-                    }
-                },
-                Err(_) => cache.get_stale::<Value>(cache_key),
-            },
-            Err(e) => {
-                warn!("Long-range GFS synoptic network error: {}", e);
-                cache.get_stale::<Value>(cache_key)
-            }
-        }
-    } else {
-        cache.get_stale::<Value>(cache_key)
-    };
+    let ifs_url = format!(
+        "https://api.open-meteo.com/v1/ecmwf?latitude={}&longitude={}&{}&models=ecmwf_ifs025",
+        lat_q, lon_q, common_q
+    );
+    let aifs_url = format!(
+        "https://api.open-meteo.com/v1/ecmwf?latitude={}&longitude={}&{}&models=ecmwf_aifs025_single",
+        lat_q, lon_q, common_q
+    );
+    let gfs_url = format!(
+        "https://api.open-meteo.com/v1/gfs?latitude={}&longitude={}&{}",
+        lat_q, lon_q, common_q
+    );
+
+    let ifs_res = fetch_synoptic_model_grid(client, cache, "lr_synoptic_grid_ifs:v1", &ifs_url, "ECMWF IFS").await;
+    if ifs_res.as_ref().map(|x| x.1).unwrap_or(false) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let aifs_res = fetch_synoptic_model_grid(client, cache, "lr_synoptic_grid_aifs:v1", &aifs_url, "ECMWF AIFS").await;
+    if aifs_res.as_ref().map(|x| x.1).unwrap_or(false) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let gfs_res = fetch_synoptic_model_grid(client, cache, "lr_synoptic_grid_gfs:v3", &gfs_url, "NOAA GFS").await;
+
+    let expected_len = GRID_LATS.len() * GRID_LONS.len();
+    let mut active_grids: Vec<(&str, f64, Vec<Value>)> = Vec::new();
+    if let Some(arr) = ifs_res.and_then(|(v, _)| v.as_array().cloned()).filter(|a| a.len() == expected_len) {
+        active_grids.push(("ECMWF IFS", 0.40, arr));
+    }
+    if let Some(arr) = aifs_res.and_then(|(v, _)| v.as_array().cloned()).filter(|a| a.len() == expected_len) {
+        active_grids.push(("ECMWF AIFS", 0.30, arr));
+    }
+    if let Some(arr) = gfs_res.and_then(|(v, _)| v.as_array().cloned()).filter(|a| a.len() == expected_len) {
+        active_grids.push(("NOAA GFS", 0.30, arr));
+    }
 
     let targets: Vec<(&str, &str, u8)> = vec![
         ("days_6_10", "Days 6–10 Pattern", 7),
@@ -1202,128 +1311,120 @@ async fn fetch_regional_synoptic_maps(
         ("days_8_14", "Days 8–14 Pattern", 11),
     ];
 
-    if let Some(arr) = raw_grid_opt.as_ref().and_then(|v| v.as_array()) {
-        if arr.len() == GRID_LATS.len() * GRID_LONS.len() {
-            let mut maps = Vec::new();
-            for (id, label, day_off) in &targets {
-                let now_utc = Utc::now();
-                let ct_today = (now_utc + ChronoDuration::hours(solar::us_central_offset_hours_utc(now_utc) as i64)).date_naive();
-                let target_date = days
-                    .iter()
-                    .find(|d| d.day_offset == *day_off)
-                    .or_else(|| days.first())
-                    .map(|d| d.date.clone())
-                    .unwrap_or_else(|| (ct_today + ChronoDuration::days((*day_off as i64) - 1)).format("%Y-%m-%d").to_string());
-                let parsed_date = NaiveDate::parse_from_str(&target_date, "%Y-%m-%d")
-                    .unwrap_or_else(|_| ct_today + ChronoDuration::days((*day_off as i64) - 1));
-                let target_noon_iso = format!("{}T12:00", target_date);
+    if !active_grids.is_empty() {
+        let total_w: f64 = active_grids.iter().map(|(_, w, _)| *w).sum();
+        let parts: Vec<String> = active_grids
+            .iter()
+            .map(|(name, w, _)| format!("{} {}%", name, ((*w / total_w) * 100.0).round() as u32))
+            .collect();
+        let blend_label = if active_grids.len() > 1 {
+            format!("Heeler Multi-Center Blend ({})", parts.join(" · "))
+        } else {
+            format!("{} 0.25° 500mb/850mb Upper-Air Grid", active_grids[0].0)
+        };
 
-                let mut pts = Vec::with_capacity(arr.len());
-                for (idx, cell) in arr.iter().enumerate() {
-                    let r = idx / GRID_LONS.len();
-                    let c = idx % GRID_LONS.len();
-                    let lat = GRID_LATS[r];
-                    let lon = GRID_LONS[c];
+        let mut maps = Vec::new();
+        for (id, label, day_off) in &targets {
+            let now_utc = Utc::now();
+            let ct_today = (now_utc + ChronoDuration::hours(solar::us_central_offset_hours_utc(now_utc) as i64)).date_naive();
+            let target_date = days
+                .iter()
+                .find(|d| d.day_offset == *day_off)
+                .or_else(|| days.first())
+                .map(|d| d.date.clone())
+                .unwrap_or_else(|| (ct_today + ChronoDuration::days((*day_off as i64) - 1)).format("%Y-%m-%d").to_string());
+            let parsed_date = NaiveDate::parse_from_str(&target_date, "%Y-%m-%d")
+                .unwrap_or_else(|_| ct_today + ChronoDuration::days((*day_off as i64) - 1));
+            let target_noon_iso = format!("{}T12:00", target_date);
 
-                    let hourly = cell.get("hourly");
-                    let times = hourly.and_then(|h| h.get("time")).and_then(|v| v.as_array());
-                    let hr_idx = times
-                        .and_then(|ts| {
-                            ts.iter()
-                                .position(|t| t.as_str() == Some(target_noon_iso.as_str()))
-                                .or_else(|| ts.iter().position(|t| t.as_str().map(|s| s.starts_with(&target_date)).unwrap_or(false)))
-                        })
-                        .unwrap_or_else(|| (((*day_off as usize).saturating_sub(1)) * 24 + 12).min(312));
+            let mut pts = Vec::with_capacity(expected_len);
+            for idx in 0..expected_len {
+                let r = idx / GRID_LONS.len();
+                let c = idx % GRID_LONS.len();
+                let lat = GRID_LATS[r];
+                let lon = GRID_LONS[c];
 
-                    let get_f = |field: &str, i: usize| -> Option<f64> {
-                        hourly?
-                            .get(field)?
-                            .as_array()?
-                            .get(i)?
-                            .as_f64()
-                            .filter(|v| v.is_finite())
-                    };
+                let mut w_sum = 0.0_f64;
+                let mut z_sum = 0.0_f64;
+                let mut u_sum = 0.0_f64;
+                let mut v_sum = 0.0_f64;
+                let mut t850_sum = 0.0_f64;
+                let mut tanom_sum = 0.0_f64;
+                let mut pcp_sum = 0.0_f64;
 
-                    // Open-Meteo returns geopotential_height_500hPa in feet (~17,000–19,500 ft) when imperial/inch units are requested; convert ft -> meters cleanly
-                    let z500_raw = get_f("geopotential_height_500hPa", hr_idx).unwrap_or(normal_z500_dam(lat, parsed_date) * 10.0);
-                    let z500_m = if z500_raw > 9000.0 {
-                        z500_raw * 0.3048
-                    } else {
-                        z500_raw
-                    };
-                    let z500_dam = (z500_m / 10.0 * 10.0).round() / 10.0;
-                    let z500_anom = ((z500_dam - normal_z500_dam(lat, parsed_date)) * 10.0).round() / 10.0;
-
-                    let spd_kt = get_f("wind_speed_500hPa", hr_idx).unwrap_or(35.0);
-                    let dir_deg = get_f("wind_direction_500hPa", hr_idx).unwrap_or(270.0);
-                    // Meteorological wind direction is "from", so vector blowing "toward" is dir + 180°
-                    let rad = (dir_deg + 180.0).to_radians();
-                    let u_kt = (spd_kt * rad.sin() * 10.0).round() / 10.0;
-                    let v_kt = (spd_kt * rad.cos() * 10.0).round() / 10.0;
-
-                    // temperature_850hPa was returned in Fahrenheit because temperature_unit=fahrenheit; convert to °C!
-                    let t850_f = get_f("temperature_850hPa", hr_idx).unwrap_or(36.0);
-                    let t850_c = (((t850_f - 32.0) * 5.0 / 9.0) * 10.0).round() / 10.0;
-
-                    // 24h mean 2m temp & 24h precip sum centered around hr_idx
-                    let start_h = hr_idx.saturating_sub(12);
-                    let end_h = hr_idx + 12;
-                    let mut precip_24h = 0.0;
-                    let mut t2m_max = f64::NEG_INFINITY;
-                    for hi in start_h..end_h {
-                        if let Some(p) = get_f("precipitation", hi) {
-                            precip_24h += p;
-                        }
-                        if let Some(t) = get_f("temperature_2m", hi) {
-                            if t > t2m_max {
-                                t2m_max = t;
-                            }
-                        }
-                    }
-                    let (norm_hi, _) = arkansas_normal_temps(lat, parsed_date);
-                    let temp_anom_f = if t2m_max.is_finite() {
-                        ((t2m_max - norm_hi as f64) * 10.0).round() / 10.0
-                    } else {
-                        0.0
-                    };
-
-                    pts.push(LongRangeGridPoint {
+                for (_, w, arr) in &active_grids {
+                    if let Some((z500, u, v, t850, tanom, pcp)) = extract_synoptic_cell_sample(
+                        &arr[idx],
                         lat,
-                        lon,
-                        z500_dam,
-                        z500_anom_dam: z500_anom,
-                        u500_kt: u_kt,
-                        v500_kt: v_kt,
-                        wind500_kt: (spd_kt * 10.0).round() / 10.0,
-                        t850_c,
-                        temp_anom_f,
-                        precip_in: (precip_24h * 100.0).round() / 100.0,
-                    });
+                        *day_off,
+                        &target_date,
+                        &target_noon_iso,
+                        parsed_date,
+                    ) {
+                        w_sum += *w;
+                        z_sum += z500 * *w;
+                        u_sum += u * *w;
+                        v_sum += v * *w;
+                        t850_sum += t850 * *w;
+                        tanom_sum += tanom * *w;
+                        pcp_sum += pcp * *w;
+                    }
                 }
 
-                let markers = detect_synoptic_markers(&pts);
-                let ct_slot = if crate::services::solar::us_central_offset_hours(parsed_date) == -5 {
-                    "7 AM CDT"
+                let (z500_dam, u_kt, v_kt, t850_c, temp_anom_f, precip_24h) = if w_sum > 0.0 {
+                    (
+                        z_sum / w_sum,
+                        u_sum / w_sum,
+                        v_sum / w_sum,
+                        t850_sum / w_sum,
+                        tanom_sum / w_sum,
+                        pcp_sum / w_sum,
+                    )
                 } else {
-                    "6 AM CST"
+                    (normal_z500_dam(lat, parsed_date), 30.0, 0.0, 2.0, 0.0, 0.0)
                 };
-                maps.push(LongRangeMapSnapshot {
-                    id: (*id).into(),
-                    label: (*label).into(),
-                    valid_date: target_date,
-                    valid_label: format!("Valid {} · {}", parsed_date.format("%a, %b %-d, %Y"), ct_slot),
-                    rows: GRID_LATS.len(),
-                    cols: GRID_LONS.len(),
-                    min_lat: GRID_LATS[0],
-                    max_lat: GRID_LATS[GRID_LATS.len() - 1],
-                    min_lon: GRID_LONS[0],
-                    max_lon: GRID_LONS[GRID_LONS.len() - 1],
-                    points: pts,
-                    markers,
+
+                let z500_dam_r = (z500_dam * 10.0).round() / 10.0;
+                let z500_anom = ((z500_dam_r - normal_z500_dam(lat, parsed_date)) * 10.0).round() / 10.0;
+                let spd_kt = (u_kt * u_kt + v_kt * v_kt).sqrt();
+
+                pts.push(LongRangeGridPoint {
+                    lat,
+                    lon,
+                    z500_dam: z500_dam_r,
+                    z500_anom_dam: z500_anom,
+                    u500_kt: (u_kt * 10.0).round() / 10.0,
+                    v500_kt: (v_kt * 10.0).round() / 10.0,
+                    wind500_kt: (spd_kt * 10.0).round() / 10.0,
+                    t850_c: (t850_c * 10.0).round() / 10.0,
+                    temp_anom_f: (temp_anom_f * 10.0).round() / 10.0,
+                    precip_in: (precip_24h * 100.0).round() / 100.0,
                 });
             }
-            return (maps, "NOAA GFS 0.25° 500mb/850mb Upper-Air Grid".into());
+
+            let markers = detect_synoptic_markers(&pts);
+            let ct_slot = if crate::services::solar::us_central_offset_hours(parsed_date) == -5 {
+                "7 AM CDT"
+            } else {
+                "6 AM CST"
+            };
+            maps.push(LongRangeMapSnapshot {
+                id: (*id).into(),
+                label: (*label).into(),
+                valid_date: target_date,
+                valid_label: format!("Valid {} · {}", parsed_date.format("%a, %b %-d, %Y"), ct_slot),
+                rows: GRID_LATS.len(),
+                cols: GRID_LONS.len(),
+                min_lat: GRID_LATS[0],
+                max_lat: GRID_LATS[GRID_LATS.len() - 1],
+                min_lon: GRID_LONS[0],
+                max_lon: GRID_LONS[GRID_LONS.len() - 1],
+                points: pts,
+                markers,
+                model_source: blend_label.clone(),
+            });
         }
+        return (maps, blend_label);
     }
 
     // Independent zero-quota UCAR/NSF THREDDS GFS 0.25° backup on a 3×4 regional grid
@@ -1460,6 +1561,7 @@ async fn fetch_ucar_500mb_backup(
             max_lon: u_lons[u_lons.len() - 1],
             points: pts,
             markers,
+            model_source: "UCAR/NSF THREDDS NOAA GFS 0.25° Direct Backup".into(),
         });
     }
     maps
@@ -1724,7 +1826,7 @@ pub async fn build_long_range_outlook(
     let now_utc = Utc::now();
     let (cycle_id, updated_at_label, next_update_label, next_update_iso) = compute_update_schedule(now_utc);
     let cache_key = format!(
-        "long_range:v4:{:.2}:{:.2}:{}:sim{}",
+        "long_range:v5:{:.2}:{:.2}:{}:sim{}",
         (loc.lat / 0.15).round() * 0.15,
         (loc.lon / 0.15).round() * 0.15,
         cycle_id,

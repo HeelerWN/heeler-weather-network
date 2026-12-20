@@ -620,6 +620,7 @@ export interface LongRangeMapSnapshot {
   max_lon: number;
   points: LongRangeGridPoint[];
   markers: SynopticFeatureMarker[];
+  model_source?: string;
 }
 
 export interface LongRangeDayOutlook {

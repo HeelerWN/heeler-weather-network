@@ -585,6 +585,8 @@ pub struct LongRangeMapSnapshot {
     pub max_lon: f64,
     pub points: Vec<LongRangeGridPoint>,
     pub markers: Vec<SynopticFeatureMarker>,
+    #[serde(default)]
+    pub model_source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

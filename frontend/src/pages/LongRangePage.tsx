@@ -2267,7 +2267,7 @@ export function LongRangePage({
                 <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
                   {layerMode === 'cpc'
                     ? `Official NOAA Climate Prediction Center ${activeCpcRange === '6_10' ? '6–10 Day' : '8–14 Day'} Outlook`
-                    : activeMap.valid_label}
+                    : `${activeMap.valid_label}${activeMap.model_source ? ` · ${activeMap.model_source}` : ''}`}
                 </p>
               )}
             </div>
