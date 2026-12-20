@@ -1282,6 +1282,7 @@ export function SeverePage({
                 badgeVariant="failover"
                 dark={dark}
                 domainGeo={domainGeo}
+                showBufferBorder={false}
                 heightClass={mapHeight}
                 initialZoom={mapZoom}
                 onSelectPoint={onSelectPoint}
@@ -1705,6 +1706,7 @@ export function SeverePage({
                 badgeVariant={data.meta.ai_active ? 'ai' : 'official'}
                 dark={dark}
                 domainGeo={domainGeo}
+                showBufferBorder={false}
                 heightClass={mapHeight}
                 initialZoom={mapZoom}
                 onSelectPoint={onSelectPoint}
@@ -1724,6 +1726,7 @@ export function SeverePage({
                 badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                 dark={dark}
                 domainGeo={domainGeo}
+                showBufferBorder={false}
                 heightClass={mapHeight}
                 initialZoom={mapZoom}
                 onSelectPoint={onSelectPoint}
@@ -1742,6 +1745,7 @@ export function SeverePage({
                 badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                 dark={dark}
                 domainGeo={domainGeo}
+                showBufferBorder={false}
                 heightClass={mapHeight}
                 initialZoom={mapZoom}
                 onSelectPoint={onSelectPoint}
@@ -1761,6 +1765,7 @@ export function SeverePage({
                   badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                   dark={dark}
                   domainGeo={domainGeo}
+                  showBufferBorder={false}
                   heightClass={mapHeight}
                   initialZoom={mapZoom}
                   onSelectPoint={onSelectPoint}

@@ -85,6 +85,7 @@ interface Props {
   compact?: boolean;
   showCursorRange?: boolean;
   radarBeamContext?: RadarBeamContext | null;
+  showBufferBorder?: boolean;
 }
 
 const AR_CENTER: [number, number] = [34.80, -92.18];
@@ -143,6 +144,7 @@ export function ArkansasBaseMap({
   compact = false,
   showCursorRange = false,
   radarBeamContext = null,
+  showBufferBorder = true,
 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -352,25 +354,35 @@ export function ArkansasBaseMap({
     }
 
     if (domainGeo.domain?.features?.length) {
-      L.geoJSON(domainGeo.domain, {
-        interactive: false,
-        style: (feat) => {
-          const isBuffer = feat?.properties?.id === 'ar_50mi_buffer';
-          if (isBuffer) {
+      const domainFeatures = showBufferBorder
+        ? domainGeo.domain
+        : {
+            ...domainGeo.domain,
+            features: domainGeo.domain.features.filter(
+              (f: { properties?: { id?: string } }) => f?.properties?.id !== 'ar_50mi_buffer'
+            ),
+          };
+      if (domainFeatures.features.length) {
+        L.geoJSON(domainFeatures, {
+          interactive: false,
+          style: (feat) => {
+            const isBuffer = feat?.properties?.id === 'ar_50mi_buffer';
+            if (isBuffer) {
+              return {
+                color: dark ? '#38bdf8' : '#0284c7',
+                weight: 2.0,
+                dashArray: '7 5',
+                fillOpacity: 0,
+              };
+            }
             return {
-              color: dark ? '#38bdf8' : '#0284c7',
-              weight: 2.0,
-              dashArray: '7 5',
+              color: dark ? '#f8fafc' : '#0f172a',
+              weight: 2.8,
               fillOpacity: 0,
             };
-          }
-          return {
-            color: dark ? '#f8fafc' : '#0f172a',
-            weight: 2.8,
-            fillOpacity: 0,
-          };
-        },
-      }).addTo(grp);
+          },
+        }).addTo(grp);
+      }
     }
 
     const labelCls = dark ? 'heeler-city-label-dark' : 'heeler-city-label-light';
@@ -394,7 +406,7 @@ export function ArkansasBaseMap({
         }),
       }).addTo(grp);
     }
-  }, [domainGeo, dark]);
+  }, [domainGeo, dark, showBufferBorder]);
 
   // Draw data overlays whenever data or theme updates
   useEffect(() => {
@@ -471,9 +483,11 @@ export function ArkansasBaseMap({
         </div>
         {!compact && (
           <div className="pointer-events-none absolute top-2.5 right-2.5 z-[400] flex flex-col items-end gap-1">
-            <div className="px-2 py-1 rounded bg-slate-950/80 text-[10px] font-mono text-slate-300 border border-white/10">
-              Solid = AR · Dashed = +50mi Buffer
-            </div>
+            {showBufferBorder && (
+              <div className="px-2 py-1 rounded bg-slate-950/80 text-[10px] font-mono text-slate-300 border border-white/10">
+                Solid = AR · Dashed = +50mi Buffer
+              </div>
+            )}
             {onSelectPoint && (
               <div className="px-2 py-0.5 rounded bg-cyan-950/90 text-[10px] font-semibold text-cyan-200 border border-cyan-400/35">
                 Click anywhere on map for forecast
