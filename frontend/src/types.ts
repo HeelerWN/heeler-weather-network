@@ -737,6 +737,10 @@ export interface LongRangeResponse {
   cpc_precip_overlay_url: string;
   cpc_6_10_temp_overlay_url?: string;
   cpc_6_10_precip_overlay_url?: string;
+  cpc_6_10_temp?: CpcVerdict | null;
+  cpc_6_10_precip?: CpcVerdict | null;
+  cpc_8_14_temp?: CpcVerdict | null;
+  cpc_8_14_precip?: CpcVerdict | null;
   model_sources: string;
   ai_model_used?: string | null;
   failover: FailoverMeta;

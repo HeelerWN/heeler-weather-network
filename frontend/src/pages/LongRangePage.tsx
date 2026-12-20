@@ -50,11 +50,9 @@ interface LongRangePageProps {
   onOpenLearnLongRange: () => void;
 }
 
-type HorizonTab = '6-14' | '1m' | '3m';
-type DayWindowSlice = 'all' | 'first_half' | 'second_half';
+type HorizonTab = '6-10' | '8-14' | '1m' | '3m';
 type MapLayerMode = 'upper_air' | 'temp_anom' | 'precip_850' | 'cpc';
 type CpcSubLayer = 'temp' | 'precip';
-type CpcRangeMode = '6_10' | '8_14';
 
 const REF_CITIES: { name: string; lat: number; lon: number; bold?: boolean }[] = [
   { name: 'Denver', lat: 39.74, lon: -104.99 },
@@ -1328,12 +1326,10 @@ export function LongRangePage({
   onRetrySeasonal,
   onOpenLearnLongRange,
 }: LongRangePageProps) {
-  const [horizon, setHorizon] = useState<HorizonTab>('6-14');
-  const [daySlice, setDaySlice] = useState<DayWindowSlice>('all');
-  const [selectedMapId, setSelectedMapId] = useState<string>('key_system');
+  const [horizon, setHorizon] = useState<HorizonTab>('6-10');
+  const [selectedMapId, setSelectedMapId] = useState<string>('days_6_10');
   const [layerMode, setLayerMode] = useState<MapLayerMode>('upper_air');
   const [cpcSubLayer, setCpcSubLayer] = useState<CpcSubLayer>('temp');
-  const [cpcRangeMode, setCpcRangeMode] = useState<CpcRangeMode>('6_10');
   const [sharePreview, setSharePreview] = useState<{
     url: string;
     isObjectUrl: boolean;
@@ -1342,16 +1338,16 @@ export function LongRangePage({
   } | null>(null);
   const [shareStatus, setShareStatus] = useState<string | null>(null);
 
-  const handleDaySliceChange = (next: DayWindowSlice) => {
-    setDaySlice(next);
-    if (next === 'first_half') {
-      setCpcRangeMode('6_10');
+  const handleHorizonChange = (next: HorizonTab) => {
+    setHorizon(next);
+    if (next === '6-10') {
       if (data?.maps?.some((m) => m.id === 'days_6_10')) setSelectedMapId('days_6_10');
-    } else if (next === 'second_half') {
-      setCpcRangeMode('8_14');
-      if (data?.maps?.some((m) => m.id === 'days_11_14')) setSelectedMapId('days_11_14');
-    } else {
-      if (data?.maps?.some((m) => m.id === 'key_system')) setSelectedMapId('key_system');
+    } else if (next === '8-14') {
+      if (data?.maps?.some((m) => m.id === 'key_system')) {
+        setSelectedMapId('key_system');
+      } else if (data?.maps?.some((m) => m.id === 'days_8_14')) {
+        setSelectedMapId('days_8_14');
+      }
     }
   };
 
@@ -1489,21 +1485,35 @@ export function LongRangePage({
 
   const dark = theme !== 'light';
 
-  const activeCpcRange: CpcRangeMode =
-    daySlice === 'first_half' ? '6_10' : daySlice === 'second_half' ? '8_14' : cpcRangeMode;
+  const isSixToTen = horizon === '6-10';
+  const isShortRangeTab = horizon === '6-10' || horizon === '8-14';
+  const activeCpcRange: '6_10' | '8_14' = isSixToTen ? '6_10' : '8_14';
 
   const filteredDays = useMemo(() => {
     if (!data?.days?.length) return [];
-    if (daySlice === 'first_half') {
-      const sub = data.days.filter((d) => d.day_offset <= 10);
+    if (horizon === '6-10') {
+      const sub = data.days.filter((d) => d.day_offset >= 6 && d.day_offset <= 10);
       return sub.length > 0 ? sub : data.days;
     }
-    if (daySlice === 'second_half') {
-      const sub = data.days.filter((d) => d.day_offset >= 11);
-      return sub.length > 0 ? sub : data.days;
+    const sub = data.days.filter((d) => d.day_offset >= 8 && d.day_offset <= 14);
+    return sub.length > 0 ? sub : data.days;
+  }, [data, horizon]);
+
+  const activeKeyDayDate = useMemo(() => {
+    if (!filteredDays.length) return null;
+    const explicit = filteredDays.find((d) => d.is_key_system_day);
+    if (explicit) return explicit.date;
+    let best = filteredDays[0];
+    let bestScore = -1;
+    for (const d of filteredDays) {
+      const score = d.precip_prob_pct * 3 + d.frozen_member_pct * 4 + Math.abs(d.temp_anomaly_f);
+      if (score > bestScore) {
+        bestScore = score;
+        best = d;
+      }
     }
-    return data.days;
-  }, [data, daySlice]);
+    return best.date;
+  }, [filteredDays]);
 
   const visibleSpecialEvents = useMemo(() => {
     if (!data) return [];
@@ -1512,76 +1522,71 @@ export function LongRangePage({
       : data.special_event
         ? [data.special_event]
         : [];
-    if (daySlice === 'all') return list;
     return list.filter((ev) => {
       const offsets = ev.day_offsets ?? [];
-      if (offsets.length === 0) return daySlice === 'first_half';
-      return daySlice === 'first_half'
-        ? offsets.some((o) => o <= 10)
-        : offsets.some((o) => o >= 11);
+      if (offsets.length === 0) return true;
+      return horizon === '6-10'
+        ? offsets.some((o) => o >= 6 && o <= 10)
+        : offsets.some((o) => o >= 8 && o <= 14);
     });
-  }, [data, daySlice]);
+  }, [data, horizon]);
 
   const filteredStats = useMemo(() => {
     if (!data) return null;
     const list = filteredDays.length > 0 ? filteredDays : data.days;
     if (!list.length) return null;
     const windowLabel =
-      daySlice === 'all'
-        ? data.window_label
-        : list.length === 1
-          ? list[0].day_label
-          : `${list[0].day_label} – ${list[list.length - 1].day_label}`;
+      list.length === 1
+        ? list[0].day_label
+        : `${list[0].day_label} – ${list[list.length - 1].day_label}`;
     const avgSpread = Math.round(
       list.reduce((s, d) => s + d.spread_deg_f, 0) / Math.max(1, list.length)
     );
     const avgAnom =
       list.reduce((s, d) => s + d.temp_anomaly_f, 0) / Math.max(1, list.length);
     const maxPrecip = Math.max(...list.map((d) => d.precip_prob_pct));
+    const avgPrecip = Math.round(
+      list.reduce((s, d) => s + d.precip_prob_pct, 0) / Math.max(1, list.length)
+    );
     const maxFrozen = Math.max(...list.map((d) => d.frozen_member_pct));
     const tempTrendLabel =
-      daySlice === 'all'
-        ? data.temp_trend_label
-        : avgAnom >= 3
-          ? `Warmer (+${Math.round(avgAnom)}°F vs avg)`
-          : avgAnom <= -3
-            ? `Cooler (${Math.round(avgAnom)}°F vs avg)`
-            : 'Near Seasonal Normal';
-    const tempTrendPct =
-      daySlice === 'all'
-        ? data.temp_trend_pct
-        : Math.max(18, Math.min(95, Math.round(50 + avgAnom * 4)));
+      avgAnom >= 2.5
+        ? `Warmer (+${avgAnom.toFixed(1)}°F vs avg)`
+        : avgAnom <= -2.5
+          ? `Cooler (${avgAnom.toFixed(1)}°F vs avg)`
+          : `Near Normal (${avgAnom >= 0 ? '+' : ''}${avgAnom.toFixed(1)}°F)`;
+    const tempTrendPct = Math.max(18, Math.min(95, Math.round(50 + avgAnom * 4)));
     const precipLabel =
-      daySlice === 'all'
-        ? data.precip_signal_label
-        : maxPrecip >= 60
-          ? 'Active Rain Signal'
-          : maxPrecip >= 35
-            ? 'Passing Shower Odds'
+      maxPrecip >= 60
+        ? 'Active Rain Signal'
+        : maxPrecip >= 35
+          ? 'Passing Shower Odds'
+          : maxPrecip >= 20
+            ? 'Light / Spotty Odds'
             : 'Mostly Dry Pattern';
     const hazardLabel =
-      daySlice === 'all'
-        ? data.hazard_signal_label
-        : maxFrozen >= 25
-          ? 'Wintry Mix Signal'
-          : maxFrozen >= 10
-            ? 'Low Wintry Signal'
-            : 'No Major Winter Signal';
+      maxFrozen >= 25
+        ? 'Wintry Mix Signal'
+        : maxFrozen >= 10
+          ? 'Low Wintry Signal'
+          : 'No Major Winter Signal';
     return {
       windowLabel,
       avgSpread,
+      avgAnom,
       tempTrendLabel,
       tempTrendPct,
       precipLabel,
       maxPrecip,
+      avgPrecip,
       hazardLabel,
       maxFrozen,
     };
-  }, [data, filteredDays, daySlice]);
+  }, [data, filteredDays]);
 
-  // Initialize Leaflet map once when 6–14 Day container mounts (100% FOSS OpenStreetMap — zero API keys/watermarks!)
+  // Initialize Leaflet map once when 6–10 or 8–14 Day container mounts (100% FOSS OpenStreetMap — zero API keys/watermarks!)
   useEffect(() => {
-    if (horizon !== '6-14' || !mapDivRef.current || mapRef.current) return;
+    if (!isShortRangeTab || !mapDivRef.current || mapRef.current) return;
     const map = L.map(mapDivRef.current, {
       center: [34.8, -92.35],
       zoom: viewMode === 'phone' ? 6.25 : 6.75,
@@ -1638,7 +1643,7 @@ export function LongRangePage({
       tileLayerRef.current = null;
       overlayLayerRef.current = null;
     };
-  }, [Boolean(data), horizon]);
+  }, [Boolean(data), isShortRangeTab]);
 
   // Keep Arkansas framed tightly when switching between Phone / Tablet / Desktop view modes
   useEffect(() => {
@@ -1790,9 +1795,10 @@ export function LongRangePage({
       <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Long-Range Forecast Horizon">
         {(
           [
-            ['6-14', '6–14 Days', '203-Member Ensemble'],
-            ['1m', '1-Month Outlook', 'EC46 + SEAS5 + CPC'],
-            ['3m', '3-Month Seasonal', 'SEAS5 + CPC + ENSO'],
+            ['6-10', '6–10 Days', 'Heeler 203m vs. CPC'],
+            ['8-14', '8–14 Days', 'Heeler 203m vs. CPC'],
+            ['1m', '1-Month Outlook', 'EC46+SEAS5 vs. CPC'],
+            ['3m', '3-Month Seasonal', 'SEAS5 vs. CPC + ENSO'],
           ] as [HorizonTab, string, string][]
         ).map(([id, title, sub]) => {
           const active = horizon === id;
@@ -1802,7 +1808,7 @@ export function LongRangePage({
               type="button"
               role="tab"
               aria-selected={active}
-              onClick={() => setHorizon(id)}
+              onClick={() => handleHorizonChange(id)}
               className={`px-3 py-2 rounded-xl text-left transition cursor-pointer border ${
                 active
                   ? 'bg-indigo-600 text-white border-indigo-500 shadow-sm'
@@ -1822,7 +1828,7 @@ export function LongRangePage({
         })}
       </div>
       <div className="text-[11px] text-slate-500 dark:text-slate-400 px-1">
-        100% Independent Multi-Center Ensembles + Official NOAA CPC
+        Matched to Official NOAA CPC Horizons · Heeler Independent Data Side-by-Side
       </div>
     </div>
   );
@@ -1925,12 +1931,12 @@ export function LongRangePage({
   const scaleMax = Math.max(...allTemps, 65) + 4;
   const pctOnScale = (t: number) => Math.max(0, Math.min(100, ((t - scaleMin) / Math.max(1, scaleMax - scaleMin)) * 100));
 
-  const sliceBadgeText =
-    daySlice === 'first_half'
-      ? `Days 6–10 (First Half) · ${filteredStats?.windowLabel || data.window_label}`
-      : daySlice === 'second_half'
-        ? `Days 11–14 (Second Half) · ${filteredStats?.windowLabel || data.window_label}`
-        : `Days 6–14 Extended Pattern · ${data.window_label}`;
+  const sliceBadgeText = isSixToTen
+    ? `Days 6–10 Outlook · ${filteredStats?.windowLabel || data.window_label}`
+    : `Days 8–14 Outlook · ${filteredStats?.windowLabel || data.window_label}`;
+
+  const activeCpcTemp = isSixToTen ? data.cpc_6_10_temp : data.cpc_8_14_temp;
+  const activeCpcPrecip = isSixToTen ? data.cpc_6_10_precip : data.cpc_8_14_precip;
 
   return (
     <div className="space-y-4">
@@ -1983,32 +1989,74 @@ export function LongRangePage({
           </div>
         </div>
 
-        {/* 6–14 Day Half-at-a-Time / All-at-Once Window Filter */}
-        <div className="mt-3 pt-3 border-t border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            6–14 Day Window Filter
-          </span>
-          <div className="flex flex-wrap gap-1.5">
-            {(
-              [
-                ['all', 'All (Days 6–14)'],
-                ['first_half', 'First Half (Days 6–10)'],
-                ['second_half', 'Second Half (Days 11–14)'],
-              ] as [DayWindowSlice, string][]
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => handleDaySliceChange(id)}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
-                  daySlice === id
-                    ? 'bg-sky-600 text-white shadow-sm'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+        {/* Side-by-Side Comparison: Heeler 203-Member Ensemble vs. Official NOAA CPC (Matched Horizon) */}
+        <div className="mt-3 pt-3 border-t border-slate-200/80 dark:border-slate-800 grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                <Thermometer className="w-3.5 h-3.5 text-amber-500" />
+                {isSixToTen ? '6–10 Day' : '8–14 Day'} Temperature: Heeler vs. NOAA CPC
+              </span>
+              {activeCpcTemp?.valid_label && (
+                <span className="text-[10px] font-mono text-slate-500">
+                  CPC {activeCpcTemp.valid_label}
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div className="rounded-lg border border-sky-500/30 bg-sky-500/5 dark:bg-sky-500/10 p-2.5">
+                <div className="text-[10px] font-extrabold uppercase text-sky-700 dark:text-sky-300">
+                  Heeler 203-Member
+                </div>
+                <div className="font-bold text-slate-900 dark:text-white mt-0.5">
+                  {filteredStats?.tempTrendLabel ?? data.temp_trend_label}
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2.5">
+                <div className="text-[10px] font-extrabold uppercase text-slate-500 dark:text-slate-400">
+                  Official NOAA CPC
+                </div>
+                <div className="font-bold text-slate-900 dark:text-white mt-0.5">
+                  {activeCpcTemp
+                    ? `${activeCpcTemp.category}${activeCpcTemp.category !== 'Equal Chances' ? ` (${activeCpcTemp.probability_pct}%)` : ''}`
+                    : 'View NOAA CPC Map Layer'}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                <CloudRain className="w-3.5 h-3.5 text-emerald-500" />
+                {isSixToTen ? '6–10 Day' : '8–14 Day'} Precipitation: Heeler vs. NOAA CPC
+              </span>
+              {activeCpcPrecip?.valid_label && (
+                <span className="text-[10px] font-mono text-slate-500">
+                  CPC {activeCpcPrecip.valid_label}
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 dark:bg-emerald-500/10 p-2.5">
+                <div className="text-[10px] font-extrabold uppercase text-emerald-700 dark:text-emerald-300">
+                  Heeler 203-Member
+                </div>
+                <div className="font-bold text-slate-900 dark:text-white mt-0.5">
+                  {filteredStats?.precipLabel ?? data.precip_signal_label} (Peak {filteredStats?.maxPrecip ?? data.precip_signal_pct}%)
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2.5">
+                <div className="text-[10px] font-extrabold uppercase text-slate-500 dark:text-slate-400">
+                  Official NOAA CPC
+                </div>
+                <div className="font-bold text-slate-900 dark:text-white mt-0.5">
+                  {activeCpcPrecip
+                    ? `${activeCpcPrecip.category}${activeCpcPrecip.category !== 'Equal Chances' ? ` (${activeCpcPrecip.probability_pct}%)` : ''}`
+                    : 'View NOAA CPC Map Layer'}
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -2046,15 +2094,15 @@ export function LongRangePage({
         >
           {visibleSpecialEvents.map((ev) => {
             const offsets = ev.day_offsets ?? [];
-            const inFirst = offsets.some((o) => o <= 10);
-            const inSecond = offsets.some((o) => o >= 11);
+            const inSixTen = offsets.some((o) => o >= 6 && o <= 10);
+            const inEightFourteen = offsets.some((o) => o >= 8 && o <= 14);
             const halfTag =
-              inFirst && inSecond
-                ? 'Spans Both Halves'
-                : inFirst
-                  ? 'First Half · Days 6–10'
-                  : inSecond
-                    ? 'Second Half · Days 11–14'
+              inSixTen && inEightFourteen
+                ? 'Days 6–10 & 8–14'
+                : inSixTen
+                  ? 'Days 6–10 Window'
+                  : inEightFourteen
+                    ? 'Days 8–14 Window'
                     : null;
             return (
               <div
@@ -2271,30 +2319,6 @@ export function LongRangePage({
 
             {layerMode === 'cpc' && (
               <div className="flex flex-wrap gap-1">
-                {daySlice === 'all' && (
-                  <>
-                    <button
-                      onClick={() => setCpcRangeMode('6_10')}
-                      className={`px-2 py-1 rounded text-[11px] font-bold cursor-pointer ${
-                        cpcRangeMode === '6_10'
-                          ? 'bg-indigo-600 text-white'
-                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                      }`}
-                    >
-                      6–10d
-                    </button>
-                    <button
-                      onClick={() => setCpcRangeMode('8_14')}
-                      className={`px-2 py-1 rounded text-[11px] font-bold cursor-pointer ${
-                        cpcRangeMode === '8_14'
-                          ? 'bg-indigo-600 text-white'
-                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                      }`}
-                    >
-                      8–14d
-                    </button>
-                  </>
-                )}
                 <button
                   onClick={() => setCpcSubLayer('temp')}
                   className={`px-2 py-1 rounded text-[11px] font-bold cursor-pointer ${
@@ -2360,11 +2384,7 @@ export function LongRangePage({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                {daySlice === 'first_half'
-                  ? 'Days 6–10 (First Half)'
-                  : daySlice === 'second_half'
-                    ? 'Days 11–14 (Second Half)'
-                    : 'Days 6–14'}{' '}
+                {isSixToTen ? 'Days 6–10' : 'Days 8–14'}{' '}
                 Ensemble Temperature Spread &amp; Odds ({data.location.name}, {data.location.state})
               </h2>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
@@ -2380,12 +2400,13 @@ export function LongRangePage({
             className={`grid gap-2.5 ${
               compact
                 ? 'grid-cols-1 sm:grid-cols-2'
-                : filteredDays.length <= 4
-                  ? 'grid-cols-2 md:grid-cols-4'
-                  : 'grid-cols-2 md:grid-cols-3 lg:grid-cols-5'
+                : filteredDays.length <= 5
+                  ? 'grid-cols-2 md:grid-cols-3 lg:grid-cols-5'
+                  : 'grid-cols-2 md:grid-cols-4 lg:grid-cols-7'
             }`}
           >
             {filteredDays.map((d) => {
+              const isCardKeyDay = d.date === activeKeyDayDate;
               const hiLeft = pctOnScale(d.high_p10_f);
               const hiWidth = Math.max(8, pctOnScale(d.high_p90_f) - hiLeft);
               const loLeft = pctOnScale(d.low_p10_f);
@@ -2403,7 +2424,7 @@ export function LongRangePage({
                 <div
                   key={d.date}
                   className={`rounded-xl border p-3 flex flex-col justify-between gap-2 ${
-                    d.is_key_system_day
+                    isCardKeyDay
                       ? 'border-amber-500/60 bg-amber-500/5 dark:bg-amber-500/10'
                       : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50'
                   }`}
@@ -2415,7 +2436,7 @@ export function LongRangePage({
                       </span>
                       <span className="text-[10px] font-mono text-slate-500">D{d.day_offset}</span>
                     </div>
-                    {d.is_key_system_day && (
+                    {isCardKeyDay && (
                       <span className="inline-block mt-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950">
                         Key System Day
                       </span>

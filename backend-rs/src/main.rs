@@ -916,7 +916,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 for lr_hub in ["beebe-ar", "little-rock-ar", "fayetteville-ar"] {
                     let lr_loc = find_location(Some(lr_hub));
                     let lr_stale_key = format!(
-                        "long_range_latest:v3:{:.2}:{:.2}",
+                        "long_range_latest:v4:{:.2}:{:.2}",
                         (lr_loc.lat / 0.15).round() * 0.15,
                         (lr_loc.lon / 0.15).round() * 0.15
                     );
@@ -3426,7 +3426,7 @@ async fn long_range_handler(
     };
 
     let stale_fallback_key = format!(
-        "long_range_latest:v3:{:.2}:{:.2}",
+        "long_range_latest:v4:{:.2}:{:.2}",
         (loc.lat / 0.15).round() * 0.15,
         (loc.lon / 0.15).round() * 0.15
     );

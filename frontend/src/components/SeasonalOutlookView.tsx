@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
   CloudRain,
@@ -56,24 +56,10 @@ export function SeasonalOutlookView({
   userLoc,
 }: SeasonalOutlookViewProps) {
   const [mapMetric, setMapMetric] = useState<'temp' | 'precip'>('temp');
-  const [sliceFilter, setSliceFilter] = useState<string>('all');
-
-  // Reset slice filter when switching between 1-Month and 3-Month horizons
-  useEffect(() => {
-    setSliceFilter('all');
-  }, [horizon.horizon_id]);
 
   const compact = viewMode === 'phone' || viewMode === 'tablet';
   const dark = theme !== 'light';
-
-  const visibleSlices = useMemo(() => {
-    if (sliceFilter === 'all') return horizon.months;
-    const idx = Number(sliceFilter);
-    if (Number.isInteger(idx) && horizon.months[idx]) {
-      return [horizon.months[idx]];
-    }
-    return horizon.months;
-  }, [horizon.months, sliceFilter]);
+  const visibleSlices = horizon.months;
 
   const mapDivRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -297,46 +283,6 @@ export function SeasonalOutlookView({
             <div className="text-[10px]">Refreshes every 12h</div>
           </div>
         </div>
-
-        {/* Sub-period Slice Switcher (same All vs Half / Month-by-Month UX as 6–14d) */}
-        {horizon.months.length > 1 && (
-          <div className="pt-3 border-t border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              {isOneMonth ? '1-Month Window View' : '3-Month Seasonal Slice'}
-            </span>
-            <div className="flex flex-wrap gap-1.5">
-              <button
-                type="button"
-                onClick={() => setSliceFilter('all')}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
-                  sliceFilter === 'all'
-                    ? 'bg-sky-600 text-white shadow-sm'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                }`}
-              >
-                {isOneMonth ? 'All (Full Month)' : 'All 3 Months'}
-              </button>
-              {horizon.months.map((m, idx) => (
-                <button
-                  key={m.month_label}
-                  type="button"
-                  onClick={() => setSliceFilter(String(idx))}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
-                    sliceFilter === String(idx)
-                      ? 'bg-sky-600 text-white shadow-sm'
-                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                  }`}
-                >
-                  {isOneMonth
-                    ? idx === 0
-                      ? 'First Half'
-                      : 'Second Half'
-                    : m.month_label}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
       </div>
 
       {/* Main 2-Column Hero Split: Left Comparison & Briefing + Right Official CPC + Heeler Map */}

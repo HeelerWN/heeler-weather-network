@@ -1199,7 +1199,7 @@ async fn fetch_regional_synoptic_maps(
     let targets: Vec<(&str, &str, u8)> = vec![
         ("days_6_10", "Days 6–10 Pattern", 7),
         ("key_system", "Key System Day", key_day_offset.clamp(6, 14)),
-        ("days_11_14", "Days 11–14 Pattern", 12),
+        ("days_8_14", "Days 8–14 Pattern", 11),
     ];
 
     if let Some(arr) = raw_grid_opt.as_ref().and_then(|v| v.as_array()) {
@@ -1724,7 +1724,7 @@ pub async fn build_long_range_outlook(
     let now_utc = Utc::now();
     let (cycle_id, updated_at_label, next_update_label, next_update_iso) = compute_update_schedule(now_utc);
     let cache_key = format!(
-        "long_range:v3:{:.2}:{:.2}:{}:sim{}",
+        "long_range:v4:{:.2}:{:.2}:{}:sim{}",
         (loc.lat / 0.15).round() * 0.15,
         (loc.lon / 0.15).round() * 0.15,
         cycle_id,
@@ -1771,10 +1771,14 @@ pub async fn build_long_range_outlook(
     }
     let key_day = days[key_idx].clone();
 
-    let ((maps, grid_source), teleconnections, snow_potential) = tokio::join!(
+    let ((maps, grid_source), teleconnections, snow_potential, cpc_6_10_temp, cpc_6_10_precip, cpc_8_14_temp, cpc_8_14_precip) = tokio::join!(
         fetch_regional_synoptic_maps(client, cache, key_day.day_offset, &days),
         fetch_cpc_teleconnections(client, cache),
         fetch_statewide_snow_potential(client, cache, &days, &ozarks),
+        query_cpc_point_verdict_at(client, "cpc_6_10_day_outlk", 0, loc.lat, loc.lon, "Days 6–10"),
+        query_cpc_point_verdict_at(client, "cpc_6_10_day_outlk", 1, loc.lat, loc.lon, "Days 6–10"),
+        query_cpc_point_verdict_at(client, "cpc_8_14_day_outlk", 0, loc.lat, loc.lon, "Days 8–14"),
+        query_cpc_point_verdict_at(client, "cpc_8_14_day_outlk", 1, loc.lat, loc.lon, "Days 8–14"),
     );
 
     let window_label = format!(
@@ -2174,6 +2178,10 @@ pub async fn build_long_range_outlook(
         cpc_precip_overlay_url: CPC_PRECIP_OVERLAY_URL.into(),
         cpc_6_10_temp_overlay_url: CPC_6_10_TEMP_OVERLAY_URL.into(),
         cpc_6_10_precip_overlay_url: CPC_6_10_PRECIP_OVERLAY_URL.into(),
+        cpc_6_10_temp: Some(cpc_6_10_temp),
+        cpc_6_10_precip: Some(cpc_6_10_precip),
+        cpc_8_14_temp: Some(cpc_8_14_temp),
+        cpc_8_14_precip: Some(cpc_8_14_precip),
         model_sources: format!("{} + {} + Official NOAA CPC AO/NAO/PNA & 6–14 Day", ens_source, grid_source),
         ai_model_used,
         failover,
@@ -2291,9 +2299,20 @@ async fn query_cpc_point_verdict(
     layer: u8,
     fallback_valid: &str,
 ) -> CpcVerdict {
+    query_cpc_point_verdict_at(client, service, layer, 34.75, -92.29, fallback_valid).await
+}
+
+async fn query_cpc_point_verdict_at(
+    client: &Client,
+    service: &str,
+    layer: u8,
+    lat: f64,
+    lon: f64,
+    fallback_valid: &str,
+) -> CpcVerdict {
     let url = format!(
-        "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/{}/MapServer/{}/query?geometry=-92.29,34.75&geometryType=esriGeometryPoint&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=*&returnGeometry=false&f=json",
-        service, layer
+        "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/{}/MapServer/{}/query?geometry={:.4},{:.4}&geometryType=esriGeometryPoint&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=*&returnGeometry=false&f=json",
+        service, layer, lon, lat
     );
     if let Ok(resp) = client
         .get(&url)
@@ -2332,6 +2351,23 @@ async fn query_cpc_point_verdict(
                         .and_then(|v| v.as_str())
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let s_ms = attrs.get("start_date").and_then(|v| v.as_i64())?;
+                            let e_ms = attrs.get("end_date").and_then(|v| v.as_i64())?;
+                            let sd = chrono::DateTime::from_timestamp_millis(s_ms)?.date_naive();
+                            let ed = chrono::DateTime::from_timestamp_millis(e_ms)?.date_naive();
+                            if sd.month() == ed.month() {
+                                Some(format!("{} {}–{}", sd.format("%b"), sd.day(), ed.day()))
+                            } else {
+                                Some(format!(
+                                    "{} {} – {} {}",
+                                    sd.format("%b"),
+                                    sd.day(),
+                                    ed.format("%b"),
+                                    ed.day()
+                                ))
+                            }
+                        })
                         .unwrap_or_else(|| fallback_valid.to_string());
                     return CpcVerdict {
                         valid_label,

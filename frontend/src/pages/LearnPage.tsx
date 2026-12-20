@@ -1439,7 +1439,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
       >
         <div>
           <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-            <BookOpen className="w-4 h-4" /> Part 4 · Long Range &amp; Seasonal Guide (6–14 Days, 1-Month &amp; 3-Month)
+            <BookOpen className="w-4 h-4" /> Part 4 · Long Range &amp; Seasonal Guide (6–10d, 8–14d, 1-Month &amp; 3-Month)
           </div>
           <h3 className="font-editorial text-xl sm:text-2xl font-semibold text-[#1f1d1a] dark:text-[#f5f2eb] mt-0.5">
             How to Read Our Long Range &amp; Seasonal Outlooks
@@ -1472,18 +1472,18 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
                 <strong>Golden Steering Arrows &amp; 850mb 0°C Line:</strong> Jet stream highway + the 5,000 ft freezing line separating cold rain from wintry mix.
               </li>
               <li>
-                <strong>Official NOAA CPC 6–10d &amp; 8–14d Layers:</strong> Automatically matches your active window (First Half = CPC 6–10d; Second Half = CPC 8–14d; All = toggle both).
+                <strong>Official NOAA CPC 6–10d &amp; 8–14d Layers:</strong> Automatically matches your active horizon tab (6–10 Days = CPC 6–10d; 8–14 Days = CPC 8–14d) with live Heeler vs. NOAA CPC verdicts side-by-side.
               </li>
             </ul>
           </div>
 
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              2. 203-Member Spread Bars, Window Filter &amp; Key System Day
+              2. 203-Member Spread Bars, NOAA-Matched Horizons &amp; Key System Day
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              Switch between <strong>All (Days 6–14)</strong>, <strong>First Half (Days 6–10)</strong>, and{' '}
-              <strong>Second Half (Days 11–14)</strong> to inspect <strong>203 ensemble members across 4 independent centers</strong>{' '}
+              Switch between <strong>6–10 Days</strong> and <strong>8–14 Days</strong> — matching Official NOAA CPC&apos;s standard windows — to compare{' '}
+              <strong>203 ensemble members across 4 independent centers</strong>{' '}
               (51 ECMWF IFS + 51 ECMWF AIFS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 21 Canadian GEPS + 18 UKMO ENS):
             </p>
             <ul className="text-xs space-y-1.5 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
@@ -1517,7 +1517,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
               4. Teleconnections (AO / NAO / PNA) &amp; Multi-Holiday Spotlights
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              Live NOAA CPC <strong>AO</strong>, <strong>NAO</strong>, and <strong>PNA</strong> indices track hemispheric cold-air and blocking drivers across 6-hour global model cycles. Whenever one or more major holidays (such as <strong>both Christmas and New Year&apos;s</strong>) fall inside Days 6–14, Heeler activates individual spotlight cards — showing both on <em>All (Days 6–14)</em> and filtering cleanly to each half when you view <em>First Half</em> or <em>Second Half</em>.
+              Live NOAA CPC <strong>AO</strong>, <strong>NAO</strong>, and <strong>PNA</strong> indices track hemispheric cold-air and blocking drivers across 6-hour global model cycles. Whenever one or more major holidays (such as <strong>Christmas</strong> in Days 6–10 or <strong>New Year&apos;s</strong> in Days 8–14) overlap your active horizon, Heeler activates tailored spotlight cards for every matching holiday in that window.
             </p>
           </div>
         </div>
