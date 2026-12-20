@@ -620,6 +620,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/radar/sweep", get(radar_sweep_handler))
         .route("/api/radar/image/{filename}", get(radar_image_handler))
         .route("/api/verification", get(verification_handler))
+        .route("/api/verification/storms", get(storm_verification_handler))
         .route("/api/about", get(about_handler))
         .route("/api/snapshot", get(snapshot_handler))
         .route("/api/feedback", post(feedback_submit_handler))
@@ -2299,6 +2300,10 @@ async fn build_precip_response(
             ),
         };
 
+    if tf == "1d" && pt == "all" && !simulate_ai_down {
+        services::verification::log_day1_precip_predictions(&state.cache, &points);
+    }
+
     Ok(PrecipMapResponse {
         timeframe: tf.into(),
         precip_type: pt.into(),
@@ -3630,6 +3635,10 @@ async fn build_severe_response(
         }
     }
 
+    if day == 1 && !simulate_ai_down {
+        services::verification::log_day1_severe_predictions(&state.cache, &points);
+    }
+
     Ok(SevereMapResponse {
         meta: FailoverMeta {
             source_mode,
@@ -3942,6 +3951,10 @@ async fn verification_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
         last_ver_run,
     );
     Json(scorecard)
+}
+
+async fn storm_verification_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.cache.compute_storm_verification_scorecard(60))
 }
 
 async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {

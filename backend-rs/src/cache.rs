@@ -1,4 +1,7 @@
-use crate::models::{VerificationProviderStat, VerificationScorecard};
+use crate::models::{
+    StormVerificationDayRow, StormVerificationScorecard, VerificationProviderStat,
+    VerificationScorecard,
+};
 use crate::services::webpush::PushSubscriptionRecord;
 use anyhow::Result;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -159,6 +162,27 @@ impl CacheStore {
             );
             CREATE INDEX IF NOT EXISTS idx_verif_hourly_ct
                 ON verification_hourly(target_hour_ct);
+            CREATE TABLE IF NOT EXISTS verification_storm_events (
+                target_date TEXT NOT NULL,
+                location_id TEXT NOT NULL,
+                station_id TEXT NOT NULL,
+                pred_severe_prob_pct INTEGER NOT NULL,
+                pred_tornado_prob_pct INTEGER NOT NULL,
+                pred_wind_prob_pct INTEGER NOT NULL,
+                pred_hail_prob_pct INTEGER NOT NULL,
+                pred_qpf_in REAL NOT NULL,
+                actual_spc_reports INTEGER,
+                actual_tornado_reports INTEGER,
+                actual_wind_reports INTEGER,
+                actual_hail_reports INTEGER,
+                actual_qpe_in REAL,
+                qpe_source TEXT,
+                verified_at TEXT,
+                issued_at TEXT NOT NULL,
+                PRIMARY KEY(target_date, location_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_vse_date
+                ON verification_storm_events(target_date);
             CREATE TABLE IF NOT EXISTS feedback_submissions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 created_at TEXT NOT NULL,
@@ -938,6 +962,275 @@ impl CacheStore {
         changed > 0
     }
 
+    /// Logs Day 1 Severe probabilities & Day 1 QPF for a tracked Arkansas hub.
+    /// Locks pre-storm predictions (`INSERT OR IGNORE`) while allowing QPF or Severe fields
+    /// to fill in if one arrived first before the storm window closes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_storm_verification_forecast(
+        &self,
+        target_date: &str,
+        location_id: &str,
+        station_id: &str,
+        pred_severe_prob_pct: u8,
+        pred_tornado_prob_pct: u8,
+        pred_wind_prob_pct: u8,
+        pred_hail_prob_pct: u8,
+        pred_qpf_in: Option<f64>,
+    ) {
+        if let Ok(conn) = self.conn.lock() {
+            let now_iso = Utc::now().to_rfc3339();
+            let qpf_val = pred_qpf_in.unwrap_or(-1.0);
+            let _ = conn.execute(
+                "INSERT INTO verification_storm_events
+                 (target_date, location_id, station_id, pred_severe_prob_pct,
+                  pred_tornado_prob_pct, pred_wind_prob_pct, pred_hail_prob_pct,
+                  pred_qpf_in, issued_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, MAX(0.0, ?8), ?9)
+                 ON CONFLICT(target_date, location_id) DO UPDATE SET
+                   pred_severe_prob_pct = CASE
+                     WHEN verified_at IS NULL AND excluded.pred_severe_prob_pct > pred_severe_prob_pct
+                     THEN excluded.pred_severe_prob_pct ELSE pred_severe_prob_pct END,
+                   pred_tornado_prob_pct = CASE
+                     WHEN verified_at IS NULL AND excluded.pred_tornado_prob_pct > pred_tornado_prob_pct
+                     THEN excluded.pred_tornado_prob_pct ELSE pred_tornado_prob_pct END,
+                   pred_wind_prob_pct = CASE
+                     WHEN verified_at IS NULL AND excluded.pred_wind_prob_pct > pred_wind_prob_pct
+                     THEN excluded.pred_wind_prob_pct ELSE pred_wind_prob_pct END,
+                   pred_hail_prob_pct = CASE
+                     WHEN verified_at IS NULL AND excluded.pred_hail_prob_pct > pred_hail_prob_pct
+                     THEN excluded.pred_hail_prob_pct ELSE pred_hail_prob_pct END,
+                   pred_qpf_in = CASE
+                     WHEN verified_at IS NULL AND ?8 >= 0.0 THEN ?8 ELSE pred_qpf_in END",
+                params![
+                    target_date,
+                    location_id,
+                    station_id,
+                    pred_severe_prob_pct as i64,
+                    pred_tornado_prob_pct as i64,
+                    pred_wind_prob_pct as i64,
+                    pred_hail_prob_pct as i64,
+                    qpf_val,
+                    now_iso
+                ],
+            );
+        }
+    }
+
+    /// Records verified NOAA SPC 25-mile storm report counts + MRMS/ASOS 24h rainfall (QPE) for a hub-day.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_storm_verification_obs(
+        &self,
+        target_date: &str,
+        location_id: &str,
+        station_id: &str,
+        actual_spc_reports: usize,
+        actual_tornado_reports: usize,
+        actual_wind_reports: usize,
+        actual_hail_reports: usize,
+        actual_qpe_in: f64,
+        qpe_source: &str,
+    ) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        let now_iso = Utc::now().to_rfc3339();
+        let updated = conn
+            .execute(
+                "UPDATE verification_storm_events
+                 SET actual_spc_reports = ?1,
+                     actual_tornado_reports = ?2,
+                     actual_wind_reports = ?3,
+                     actual_hail_reports = ?4,
+                     actual_qpe_in = ?5,
+                     qpe_source = ?6,
+                     verified_at = ?7
+                 WHERE target_date = ?8 AND location_id = ?9",
+                params![
+                    actual_spc_reports as i64,
+                    actual_tornado_reports as i64,
+                    actual_wind_reports as i64,
+                    actual_hail_reports as i64,
+                    actual_qpe_in,
+                    qpe_source,
+                    now_iso,
+                    target_date,
+                    location_id
+                ],
+            )
+            .unwrap_or(0);
+        if updated == 0 {
+            // Also seed observed ground truth when a calm day wasn't pre-logged yet? No — only score pre-logged forecasts!
+            let _ = station_id;
+            return false;
+        }
+        true
+    }
+
+    pub fn get_observed_precip_in(&self, station_id: &str, obs_date: &str) -> Option<f64> {
+        let Ok(conn) = self.conn.lock() else {
+            return None;
+        };
+        conn.query_row(
+            "SELECT actual_precip_in FROM verification_observations WHERE station_id = ?1 AND obs_date = ?2",
+            params![station_id, obs_date],
+            |r| r.get::<_, Option<f64>>(0),
+        )
+        .ok()
+        .flatten()
+    }
+
+    /// Computes rolling 60-day Severe Storm & Rainfall QPF verification scorecard + safe auto-calibration factors.
+    pub fn compute_storm_verification_scorecard(
+        &self,
+        window_days: i64,
+    ) -> StormVerificationScorecard {
+        let cutoff = (Utc::now() - ChronoDuration::days(window_days))
+            .format("%Y-%m-%d")
+            .to_string();
+        let mut out = StormVerificationScorecard {
+            window_days: window_days as u32,
+            logged_hub_days: 0,
+            verified_hub_days: 0,
+            pending_hub_days: 0,
+            total_spc_reports_25mi: 0,
+            severe_brier_score: None,
+            severe_hit_rate_pct: None,
+            severe_false_alarm_pct: None,
+            qpf_mae_in: None,
+            qpf_bias_in: None,
+            calibration_active: false,
+            severe_prob_scale: 1.0,
+            qpf_scale: 1.0,
+            qpe_source: "NOAA MRMS 1km Multi-Sensor QPE + AR ASOS".to_string(),
+            recent_days: Vec::new(),
+        };
+        let Ok(conn) = self.conn.lock() else {
+            return out;
+        };
+
+        out.logged_hub_days = conn
+            .query_row(
+                "SELECT COUNT(*) FROM verification_storm_events WHERE target_date >= ?1",
+                params![cutoff],
+                |r| r.get::<_, usize>(0),
+            )
+            .unwrap_or(0);
+
+        let mut brier_sum = 0.0_f64;
+        let mut pred_sev_sum = 0.0_f64;
+        let mut obs_sev_sum = 0.0_f64;
+        let mut qpf_abs_sum = 0.0_f64;
+        let mut qpf_bias_sum = 0.0_f64;
+        let mut qpf_pred_wet_sum = 0.0_f64;
+        let mut qpf_obs_wet_sum = 0.0_f64;
+        let mut hits = 0usize;
+        let mut misses = 0usize;
+        let mut false_alarms = 0usize;
+        let mut n_verified = 0usize;
+
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT pred_severe_prob_pct, pred_qpf_in, actual_spc_reports, actual_qpe_in
+             FROM verification_storm_events
+             WHERE target_date >= ?1 AND verified_at IS NOT NULL",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![cutoff], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, f64>(3)?,
+                ))
+            }) {
+                for (p_sev, p_qpf, rpts, a_qpe) in rows.flatten() {
+                    n_verified += 1;
+                    let rpts_u = rpts.max(0) as usize;
+                    out.total_spc_reports_25mi += rpts_u;
+                    let p_prob = (p_sev.clamp(0, 100) as f64) / 100.0;
+                    let obs_sev = if rpts_u > 0 { 1.0 } else { 0.0 };
+                    brier_sum += (p_prob - obs_sev) * (p_prob - obs_sev);
+                    pred_sev_sum += p_prob;
+                    obs_sev_sum += obs_sev;
+
+                    let fcst_sev = p_sev >= 15;
+                    match (fcst_sev, rpts_u > 0) {
+                        (true, true) => hits += 1,
+                        (false, true) => misses += 1,
+                        (true, false) => false_alarms += 1,
+                        (false, false) => {}
+                    }
+
+                    qpf_abs_sum += (p_qpf - a_qpe).abs();
+                    qpf_bias_sum += p_qpf - a_qpe;
+                    if p_qpf >= 0.05 || a_qpe >= 0.05 {
+                        qpf_pred_wet_sum += p_qpf;
+                        qpf_obs_wet_sum += a_qpe;
+                    }
+                }
+            }
+        }
+
+        out.verified_hub_days = n_verified;
+        out.pending_hub_days = out.logged_hub_days.saturating_sub(n_verified);
+        if n_verified > 0 {
+            let nf = n_verified as f64;
+            out.severe_brier_score = Some(((brier_sum / nf) * 1000.0).round() / 1000.0);
+            out.qpf_mae_in = Some(((qpf_abs_sum / nf) * 100.0).round() / 100.0);
+            out.qpf_bias_in = Some(((qpf_bias_sum / nf) * 100.0).round() / 100.0);
+            if hits + misses > 0 {
+                out.severe_hit_rate_pct =
+                    Some(((hits as f64 / (hits + misses) as f64) * 1000.0).round() / 10.0);
+            }
+            if hits + false_alarms > 0 {
+                out.severe_false_alarm_pct = Some(
+                    ((false_alarms as f64 / (hits + false_alarms) as f64) * 1000.0).round() / 10.0,
+                );
+            }
+            // Safe, heavily damped auto-calibration once 40+ verified Arkansas hub-days exist
+            if n_verified >= 40 {
+                out.calibration_active = true;
+                if pred_sev_sum >= 1.5 && obs_sev_sum >= 1.0 {
+                    let raw_s = (obs_sev_sum / pred_sev_sum).clamp(0.85, 1.15);
+                    out.severe_prob_scale = ((1.0 + (raw_s - 1.0) * 0.5) * 100.0).round() / 100.0;
+                }
+                if qpf_pred_wet_sum >= 2.0 && qpf_obs_wet_sum >= 0.5 {
+                    let raw_q = (qpf_obs_wet_sum / qpf_pred_wet_sum).clamp(0.80, 1.20);
+                    out.qpf_scale = ((1.0 + (raw_q - 1.0) * 0.5) * 100.0).round() / 100.0;
+                }
+            }
+        }
+
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT target_date,
+                    COUNT(*),
+                    MAX(pred_severe_prob_pct),
+                    SUM(COALESCE(actual_spc_reports, 0)),
+                    AVG(pred_qpf_in),
+                    AVG(COALESCE(actual_qpe_in, 0.0)),
+                    MAX(COALESCE(qpe_source, 'ASOS'))
+             FROM verification_storm_events
+             WHERE target_date >= ?1 AND verified_at IS NOT NULL
+             GROUP BY target_date
+             ORDER BY target_date DESC
+             LIMIT 14",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![cutoff], |r| {
+                Ok(StormVerificationDayRow {
+                    date: r.get(0)?,
+                    hubs_verified: r.get::<_, usize>(1)?,
+                    max_pred_severe_pct: r.get::<_, i64>(2)?.clamp(0, 100) as u8,
+                    spc_reports_25mi: r.get::<_, usize>(3)?,
+                    mean_pred_qpf_in: ((r.get::<_, f64>(4)? * 100.0).round()) / 100.0,
+                    mean_actual_qpe_in: ((r.get::<_, f64>(5)? * 100.0).round()) / 100.0,
+                    qpe_source: r.get(6)?,
+                })
+            }) {
+                out.recent_days = rows.flatten().collect();
+            }
+        }
+
+        out
+    }
+
     pub fn count_recent_feedback_by_client(&self, client_key: &str, window_secs: i64) -> usize {
         let Ok(conn) = self.conn.lock() else {
             return 0;
@@ -1299,5 +1592,14 @@ mod tests {
         let cal2 = store.compute_adaptive_calibration("KHRO", 30);
         assert!(cal2.hourly_temp_bias_by_block[2] < -0.5, "expected afternoon cold bias, got {:?}", cal2.hourly_temp_bias_by_block);
         assert!(cal2.hourly_wind_bias_mph > 0.5, "expected high wind bias, got {}", cal2.hourly_wind_bias_mph);
+
+        // Verify Storm & MRMS QPE verification table & scorecard (#6)
+        store.upsert_storm_verification_forecast(&today, "little-rock-ar", "KLIT", 30, 5, 25, 15, Some(1.20));
+        assert!(store.record_storm_verification_obs(&today, "little-rock-ar", "KLIT", 2, 0, 2, 0, 1.05, "NOAA MRMS 1km"));
+        let sc = store.compute_storm_verification_scorecard(60);
+        assert_eq!(sc.verified_hub_days, 1);
+        assert_eq!(sc.total_spc_reports_25mi, 2);
+        assert_eq!(sc.severe_hit_rate_pct, Some(100.0));
+        assert_eq!(sc.qpf_mae_in, Some(0.15));
     }
 }

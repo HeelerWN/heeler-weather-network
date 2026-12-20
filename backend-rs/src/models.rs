@@ -794,3 +794,33 @@ pub struct SpaceWeatherResponse {
     pub sun_suvi_131_url: String,
     pub data_source_note: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StormVerificationDayRow {
+    pub date: String,
+    pub hubs_verified: usize,
+    pub max_pred_severe_pct: u8,
+    pub spc_reports_25mi: usize,
+    pub mean_pred_qpf_in: f64,
+    pub mean_actual_qpe_in: f64,
+    pub qpe_source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StormVerificationScorecard {
+    pub window_days: u32,
+    pub logged_hub_days: usize,
+    pub verified_hub_days: usize,
+    pub pending_hub_days: usize,
+    pub total_spc_reports_25mi: usize,
+    pub severe_brier_score: Option<f64>,
+    pub severe_hit_rate_pct: Option<f64>,
+    pub severe_false_alarm_pct: Option<f64>,
+    pub qpf_mae_in: Option<f64>,
+    pub qpf_bias_in: Option<f64>,
+    pub calibration_active: bool,
+    pub severe_prob_scale: f64,
+    pub qpf_scale: f64,
+    pub qpe_source: String,
+    pub recent_days: Vec<StormVerificationDayRow>,
+}

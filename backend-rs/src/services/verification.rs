@@ -1,12 +1,12 @@
 use crate::cache::CacheStore;
 use crate::config::{find_location, LocationSpec};
-use crate::models::HourlyForecast;
+use crate::models::{HourlyForecast, PrecipPoint, SeverePoint};
 use crate::services::ensemble::{
     central_utc_offset_hours, combine_daily_temp_shift, open_meteo_in_cooldown,
     prior_model_weight, trip_open_meteo_cooldown_from_resp, ENSEMBLE_MODELS,
 };
 use crate::services::ml_mos::{MlMosAdjustment, MlMosEngine, MlMosInput};
-use crate::services::nws::DomainStationObs;
+use crate::services::nws::{haversine_miles, DomainStationObs};
 use chrono::{Duration as ChronoDuration, Utc};
 use reqwest::Client;
 use serde_json::Value;
@@ -39,9 +39,10 @@ pub async fn run_verification_cycle(
 ) -> (usize, usize) {
     let obs_logged = ingest_recent_ar_observations(client, cache, user_agent).await;
     let fcsts_logged = log_head_to_head_forecasts(client, cache, user_agent, ml_mos).await;
+    let storms_verified = verify_yesterday_storms_and_qpe(client, cache, user_agent).await;
     info!(
-        "Verification cycle complete: {} AR ASOS observations ingested, {} Day 1-3 head-to-head forecasts logged.",
-        obs_logged, fcsts_logged
+        "Verification cycle complete: {} AR ASOS observations ingested, {} Day 1-3 head-to-head forecasts logged, {} storm/MRMS QPE hub-days verified.",
+        obs_logged, fcsts_logged, storms_verified
     );
     (obs_logged, fcsts_logged)
 }
@@ -530,4 +531,219 @@ pub fn verify_hourly_against_live_mesh(cache: &CacheStore, mesh: &[DomainStation
         }
     }
     matched
+}
+
+fn today_central_date_str() -> String {
+    let now_utc = Utc::now();
+    (now_utc + ChronoDuration::hours(central_utc_offset_hours(now_utc)))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// Logs Day 1 Severe probabilities (Tornado/Wind/Hail/Combined) for all tracked Arkansas hubs
+/// into `verification_storm_events` (zero extra API calls; piggybacks on Day 1 Severe map).
+pub fn log_day1_severe_predictions(cache: &CacheStore, points: &[SeverePoint]) {
+    let target_date = today_central_date_str();
+    for pt in points {
+        if !VERIFICATION_HUB_IDS.contains(&pt.id.as_str()) {
+            continue;
+        }
+        let loc = find_location(Some(&pt.id));
+        let combined_sev = pt
+            .tornado_prob_pct
+            .max(pt.wind_prob_pct)
+            .max(pt.hail_prob_pct);
+        cache.upsert_storm_verification_forecast(
+            &target_date,
+            &pt.id,
+            &loc.asos_station,
+            combined_sev,
+            pt.tornado_prob_pct,
+            pt.wind_prob_pct,
+            pt.hail_prob_pct,
+            None,
+        );
+    }
+}
+
+/// Logs Day 1 QPF (Most-Likely midpoint rainfall in inches) for all tracked Arkansas hubs
+/// into `verification_storm_events` (zero extra API calls; piggybacks on Day 1 Precip map).
+pub fn log_day1_precip_predictions(cache: &CacheStore, points: &[PrecipPoint]) {
+    let target_date = today_central_date_str();
+    for pt in points {
+        if !VERIFICATION_HUB_IDS.contains(&pt.id.as_str()) {
+            continue;
+        }
+        let loc = find_location(Some(&pt.id));
+        let mid_qpf = 0.5 * (pt.most_likely_min_in + pt.most_likely_max_in);
+        cache.upsert_storm_verification_forecast(
+            &target_date,
+            &pt.id,
+            &loc.asos_station,
+            0,
+            0,
+            0,
+            0,
+            Some(mid_qpf.max(0.0)),
+        );
+    }
+}
+
+/// Parse official NOAA SPC storm report CSV (`Time,F_Scale/Speed/Size,Location,County,State,Lat,Lon,Comments`)
+/// returning `(lat, lon)` coordinates for every valid report row.
+fn parse_spc_report_coords(csv_text: &str) -> Vec<(f64, f64)> {
+    let mut coords = Vec::new();
+    for (idx, line) in csv_text.lines().enumerate() {
+        if idx == 0 || line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let lat = cols[5].trim().parse::<f64>().ok();
+        let lon = cols[6].trim().parse::<f64>().ok();
+        if let (Some(la), Some(lo)) = (lat, lon) {
+            if la.is_finite() && lo.is_finite() && (20.0..=55.0).contains(&la) && (-130.0..=-60.0).contains(&lo) {
+                coords.push((la, lo));
+            }
+        }
+    }
+    coords
+}
+
+async fn fetch_spc_yesterday_coords(client: &Client, user_agent: &str, kind: &str) -> Vec<(f64, f64)> {
+    let url = format!("https://www.spc.noaa.gov/climo/reports/yesterday_{}.csv", kind);
+    match client
+        .get(&url)
+        .header("User-Agent", user_agent)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .text()
+            .await
+            .map(|t| parse_spc_report_coords(&t))
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Samples NOAA MRMS 1 km Multi-Sensor 24h QPE (Pass2) from AWS Open Data for all 10 Arkansas hubs.
+async fn fetch_mrms_24h_qpe_for_date(target_date: &str) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    let py = if std::path::Path::new("../backend/.venv/bin/python").exists() {
+        "../backend/.venv/bin/python"
+    } else if std::path::Path::new("backend/.venv/bin/python").exists() {
+        "backend/.venv/bin/python"
+    } else {
+        "python3"
+    };
+    let script = if std::path::Path::new("../backend/mrms_qpe_worker.py").exists() {
+        "../backend/mrms_qpe_worker.py"
+    } else {
+        "backend/mrms_qpe_worker.py"
+    };
+
+    let mut cmd = tokio::process::Command::new(py);
+    cmd.arg(script).arg(target_date).kill_on_drop(true);
+    let Ok(Ok(output)) =
+        tokio::time::timeout(std::time::Duration::from_secs(35), cmd.output()).await
+    else {
+        return out;
+    };
+    if !output.status.success() {
+        return out;
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(&output.stdout) else {
+        return out;
+    };
+    if let Some(obj) = val.get("stations").and_then(|v| v.as_object()) {
+        for (stn, q) in obj {
+            if let Some(inches) = q.as_f64().filter(|v| v.is_finite() && *v >= 0.0) {
+                out.insert(stn.clone(), inches);
+            }
+        }
+    }
+    out
+}
+
+/// Verifies yesterday's Day 1 Severe & QPF predictions against official NOAA SPC Local Storm Reports
+/// (exact 25-statute-mile SPC verification radius) and NOAA MRMS 1 km Multi-Sensor 24h QPE
+/// (with automatic AR ASOS rain-gauge backup).
+pub async fn verify_yesterday_storms_and_qpe(
+    client: &Client,
+    cache: &CacheStore,
+    user_agent: &str,
+) -> usize {
+    let now_utc = Utc::now();
+    let yesterday_ct = (now_utc + ChronoDuration::hours(central_utc_offset_hours(now_utc))
+        - ChronoDuration::days(1))
+    .format("%Y-%m-%d")
+    .to_string();
+
+    let (torn_pts, wind_pts, hail_pts, mrms_qpe) = tokio::join!(
+        fetch_spc_yesterday_coords(client, user_agent, "torn"),
+        fetch_spc_yesterday_coords(client, user_agent, "wind"),
+        fetch_spc_yesterday_coords(client, user_agent, "hail"),
+        fetch_mrms_24h_qpe_for_date(&yesterday_ct),
+    );
+
+    let mut verified = 0usize;
+    for hub_id in VERIFICATION_HUB_IDS {
+        let loc = find_location(Some(hub_id));
+        let count_25mi = |pts: &[(f64, f64)]| -> usize {
+            pts.iter()
+                .filter(|(la, lo)| haversine_miles(loc.lat, loc.lon, *la, *lo) <= 25.0)
+                .count()
+        };
+        let n_torn = count_25mi(&torn_pts);
+        let n_wind = count_25mi(&wind_pts);
+        let n_hail = count_25mi(&hail_pts);
+        let total_rpts = n_torn + n_wind + n_hail;
+
+        let (actual_qpe, qpe_src) = if let Some(m) = mrms_qpe.get(&loc.asos_station).copied() {
+            (m, "NOAA MRMS 1km")
+        } else if let Some(a) = cache.get_observed_precip_in(&loc.asos_station, &yesterday_ct) {
+            (a, "AR ASOS Gauge")
+        } else {
+            (0.0, "AR ASOS Gauge")
+        };
+
+        if cache.record_storm_verification_obs(
+            &yesterday_ct,
+            &loc.id,
+            &loc.asos_station,
+            total_rpts,
+            n_torn,
+            n_wind,
+            n_hail,
+            actual_qpe,
+            qpe_src,
+        ) {
+            verified += 1;
+        }
+    }
+    verified
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_spc_csv_and_counts_25mi_reports() {
+        let sample = "Time,Speed,Location,County,State,Lat,Lon,Comments\n\
+                      2130,65,2 N Little Rock,Pulaski,AR,34.77,-92.29,Tree down\n\
+                      2215,70,5 E Memphis,Shelby,TN,35.15,-89.95,Power lines\n";
+        let coords = parse_spc_report_coords(sample);
+        assert_eq!(coords.len(), 2);
+        let lit = find_location(Some("little-rock-ar"));
+        let near_lit = coords
+            .iter()
+            .filter(|(la, lo)| haversine_miles(lit.lat, lit.lon, *la, *lo) <= 25.0)
+            .count();
+        assert_eq!(near_lit, 1);
+    }
 }

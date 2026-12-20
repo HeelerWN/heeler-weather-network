@@ -591,7 +591,7 @@ function edgeCacheTtl(url: URL): number {
   if (pathname === "/api/ero" || pathname === "/api/wssi" || pathname === "/api/fire-weather") return 1800;
   if (pathname === "/api/drought" || pathname === "/api/wildfire") return 1800;
   if (pathname === "/api/space-weather") return 600;
-  if (pathname === "/api/about" || pathname === "/api/verification" || pathname === "/api/push/vapid-key") return 300;
+  if (pathname === "/api/about" || pathname === "/api/verification" || pathname === "/api/verification/storms" || pathname === "/api/push/vapid-key") return 300;
   if (pathname === "/api/snapshot") return 60;
   return 0;
 }
