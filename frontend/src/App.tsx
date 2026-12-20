@@ -258,11 +258,11 @@ const DEFAULT_SAVED = readSavedLocation();
 const INIT_HAS_URL_LOC = hasExplicitUrlLocation();
 
 export function App() {
-  // 3-way color theme (Dark / Medium / Light) — defaults to Dark, persisted in localStorage
+  // 3-way color theme (Dark / Medium / Light) — defaults to Medium, persisted in localStorage
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = safeStorageGet('heeler_theme');
     if (saved === 'dark' || saved === 'medium' || saved === 'light') return saved;
-    return 'dark';
+    return 'medium';
   });
   const dark = theme !== 'light';
   const isDesktopApp = isTauriDesktop();

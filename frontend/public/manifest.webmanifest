@@ -4,8 +4,8 @@
   "description": "Independent AI-calibrated probabilistic weather forecasting and live Super-Resolution NEXRAD radar for Arkansas and a 50-mile border buffer.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#141517",
-  "theme_color": "#181a1e",
+  "background_color": "#2f343c",
+  "theme_color": "#2d323a",
   "orientation": "any",
   "icons": [
     {
