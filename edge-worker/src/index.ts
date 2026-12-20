@@ -474,9 +474,30 @@ function injectSeoIntoHtml(html: string, meta: SeoRouteMeta): string {
   return out;
 }
 
+function isSantaSeasonNow(now: Date = new Date()): boolean {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/Chicago",
+      month: "numeric",
+      day: "numeric",
+    }).formatToParts(now);
+    const m = Number(parts.find((p) => p.type === "month")?.value ?? 0);
+    const d = Number(parts.find((p) => p.type === "day")?.value ?? 0);
+    return m === 12 && d >= 23 && d <= 26;
+  } catch {
+    return now.getUTCMonth() === 11 && now.getUTCDate() >= 23 && now.getUTCDate() <= 26;
+  }
+}
+
 async function serveSeoHtml(request: Request, url: URL, env: Env): Promise<Response> {
   if (!env.ASSETS) {
     return new Response("Not Found", { status: 404 });
+  }
+  // Hide /santa completely outside December 23–26 (Central Time) every year
+  const cleanPath = url.pathname.replace(/\/+$/, "").toLowerCase() || "/";
+  const tabParam = (url.searchParams.get("tab") || "").trim().toLowerCase();
+  if ((cleanPath === "/santa" || cleanPath === "/santa-tracker" || tabParam === "santa") && !isSantaSeasonNow()) {
+    return Response.redirect(`${SITE_ORIGIN}/`, 302);
   }
   // Never rewrite static asset files (JS, CSS, images, XML, TXT, manifests)
   const lastSeg = url.pathname.split("/").pop() || "";

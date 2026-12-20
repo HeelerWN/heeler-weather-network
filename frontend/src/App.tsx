@@ -298,13 +298,15 @@ export function App() {
         spTab === 'about' ||
         spTab === 'learn' ||
         spTab === 'feedback' ||
-        spTab === 'santa'
+        (spTab === 'santa' && isSantaTrackerSeason())
       ) {
         return spTab;
       }
       const cleanPath = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
       if (cleanPath.startsWith('/weather/')) return 'home';
-      if (PATH_TO_TAB[cleanPath]) return PATH_TO_TAB[cleanPath];
+      const mapped = PATH_TO_TAB[cleanPath];
+      if (mapped === 'santa' && !isSantaTrackerSeason()) return 'home';
+      if (mapped) return mapped;
     }
     return 'home';
   });
@@ -1183,7 +1185,7 @@ export function App() {
       }
     : null;
 
-  const showSantaTab = isSantaTrackerSeason() || activeTab === 'santa';
+  const showSantaTab = isSantaTrackerSeason();
   const tabs: { id: TabId; label: string; icon: React.ReactNode }[] = [
     { id: 'home', label: 'Home', icon: <Home className="w-4 h-4" /> },
     { id: 'precip', label: 'Precipitation', icon: <CloudRain className="w-4 h-4" /> },
@@ -1754,7 +1756,7 @@ export function App() {
 
             {activeTab === 'feedback' && <FeedbackPage defaultLocation={locationLabel} viewMode={effectiveViewMode} />}
 
-            {activeTab === 'santa' && (
+            {activeTab === 'santa' && isSantaTrackerSeason() && (
               <SantaTrackerPage dark={dark} viewMode={effectiveViewMode} homeData={homeData} />
             )}
           </Suspense>
