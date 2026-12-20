@@ -803,17 +803,43 @@ impl CacheStore {
             .to_string();
 
         // regime_filter: 0 = all days, 1 = clear/dry radiative days, 2 = cloudy/wet damped days
+        // IMPORTANT: Condition strictly on FORECASTED diurnal range & precip (known pre-event),
+        // NEVER on observed actual_high - actual_low (which causes target-conditioned selection bias!).
         let query_raw_bias = |since: &str, stn: Option<&str>, regime: u8| -> Option<(f64, f64, usize)> {
             let regime_clause = match regime {
-                1 => " AND COALESCE(vo.actual_precip_in, 0.0) < 0.05 AND (vo.actual_high_f - vo.actual_low_f) >= 18.0",
-                2 => " AND (COALESCE(vo.actual_precip_in, 0.0) >= 0.05 OR (vo.actual_high_f - vo.actual_low_f) < 18.0)",
+                1 => " AND vf.precip_in < 0.05 AND (vf.precip_prob_pct < 0.0 OR vf.precip_prob_pct < 35.0) AND (vf.high_f - vf.low_f) >= 18.0",
+                2 => " AND (vf.precip_in >= 0.05 OR vf.precip_prob_pct >= 35.0 OR (vf.high_f - vf.low_f) < 18.0)",
                 _ => "",
             };
             let stn_clause = if stn.is_some() { " AND vf.station_id = ?2" } else { "" };
+            // Weight exogenous raw bias to mirror our core High/Low prior weights (2.5km NBM leads, especially on lows)
             let sql = format!(
-                "SELECT AVG(vf.high_f - vo.actual_high_f),
-                        AVG(vf.low_f - vo.actual_low_f),
-                        COUNT(DISTINCT vf.station_id || '|' || vf.target_date || '|' || vf.lead_days)
+                "SELECT
+                    SUM((vf.high_f - vo.actual_high_f) * CASE vf.provider
+                        WHEN 'ncep_nbm_conus' THEN 2.20
+                        WHEN 'ecmwf_ifs025' THEN 1.20
+                        WHEN 'ecmwf_aifs025_single' THEN 1.20
+                        WHEN 'icon_seamless' THEN 0.90
+                        ELSE 0.0 END) /
+                    NULLIF(SUM(CASE vf.provider
+                        WHEN 'ncep_nbm_conus' THEN 2.20
+                        WHEN 'ecmwf_ifs025' THEN 1.20
+                        WHEN 'ecmwf_aifs025_single' THEN 1.20
+                        WHEN 'icon_seamless' THEN 0.90
+                        ELSE 0.0 END), 0.0),
+                    SUM((vf.low_f - vo.actual_low_f) * CASE vf.provider
+                        WHEN 'ncep_nbm_conus' THEN 3.20
+                        WHEN 'ecmwf_aifs025_single' THEN 1.15
+                        WHEN 'ecmwf_ifs025' THEN 1.10
+                        WHEN 'icon_seamless' THEN 0.75
+                        ELSE 0.0 END) /
+                    NULLIF(SUM(CASE vf.provider
+                        WHEN 'ncep_nbm_conus' THEN 3.20
+                        WHEN 'ecmwf_aifs025_single' THEN 1.15
+                        WHEN 'ecmwf_ifs025' THEN 1.10
+                        WHEN 'icon_seamless' THEN 0.75
+                        ELSE 0.0 END), 0.0),
+                    COUNT(DISTINCT vf.station_id || '|' || vf.target_date || '|' || vf.lead_days)
                  FROM verification_forecasts vf
                  INNER JOIN verification_observations vo
                    ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
@@ -864,10 +890,10 @@ impl CacheStore {
                 (None, None) => (0.0, 0.0, 0),
             };
             if eff_n >= 5 {
-                let shrink = (eff_n as f64) / (eff_n as f64 + 12.0);
+                let shrink = (eff_n as f64) / (eff_n as f64 + 10.0);
                 (
-                    (hb * shrink * 0.75).clamp(-3.5, 3.5),
-                    (lb * shrink * 0.75).clamp(-3.5, 3.5),
+                    (hb * shrink * 0.85).clamp(-4.0, 4.0),
+                    (lb * shrink * 0.85).clamp(-4.0, 4.0),
                     eff_n,
                 )
             } else {

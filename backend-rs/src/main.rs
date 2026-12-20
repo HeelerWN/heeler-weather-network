@@ -1734,22 +1734,48 @@ fn apply_realtime_bias_nudging(resp: &mut HomeResponse, live_temp_f: f64) -> i32
         slot.temp_max_f += nudge;
     }
 
-    // Gently nudge Today's High/Low bounds by up to 35% of the Hour-0 error (max ±2°F)
-    // so short-term persistence stays consistent with Today's summary card without distorting synoptic fronts.
+    // Gently nudge Today's High OR Low (never cross-diurnal!) by up to 35% of Hour-0 residual error (max ±2°F):
+    // - Overnight/early morning (00:00–09:00 & 18:00–23:00 CT): shallow inversions/cooling inform Today's Low ONLY
+    //   (never drag down the 3 PM sunny afternoon High from a 1 AM clear-sky cold pocket!).
+    // - Midday/afternoon (11:00–17:00 CT): boundary-layer mixing informs Today's High ONLY
+    //   (never warm up tonight's radiative Low from afternoon warmth!).
+    let local_hr = resp
+        .hourly
+        .first()
+        .and_then(|h| h.time_iso.get(11..13))
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or_else(|| {
+            let now_u = Utc::now();
+            let off = services::solar::us_central_offset_hours_utc(now_u);
+            chrono::Timelike::hour(&(now_u + chrono::Duration::hours(off as i64)))
+        });
     let today_nudge = (delta * 0.35).round().clamp(-2.0, 2.0) as i32;
-    if today_nudge != 0 {
+    let (nudge_hi, nudge_lo) = if (11..=17).contains(&local_hr) {
+        (today_nudge, 0)
+    } else if local_hr <= 9 || local_hr >= 18 {
+        (0, today_nudge)
+    } else {
+        (0, 0)
+    };
+    if nudge_hi != 0 || nudge_lo != 0 {
         let adjust_day = |day: &mut models::DailyForecast| {
-            day.high_min_f += today_nudge;
-            day.high_max_f += today_nudge;
-            day.low_min_f += today_nudge;
-            day.low_max_f += today_nudge;
+            day.high_min_f += nudge_hi;
+            day.high_max_f += nudge_hi;
+            day.low_min_f += nudge_lo;
+            day.low_max_f += nudge_lo;
+            if day.low_min_f > day.high_min_f {
+                day.low_min_f = day.high_min_f;
+            }
+            if day.low_max_f > day.high_max_f {
+                day.low_max_f = day.high_max_f;
+            }
         };
         adjust_day(&mut resp.today);
         if let Some(first_day) = resp.weekly.first_mut() {
             adjust_day(first_day);
         }
     }
-    today_nudge
+    nudge_hi
 }
 
 /// Hours 1–5 Live GOES-19 Daytime Cloud & Fog/Stratus Temperature Nudging:
@@ -5267,13 +5293,23 @@ mod tests {
             on_this_day: None,
         };
 
-        // Live ground truth is +6°F warmer than raw Hour-0 model midpoint (30°F -> 36°F)
-        apply_realtime_bias_nudging(&mut resp, 36.0);
+        // Live ground truth at midnight (00:00 CT) is +6°F warmer than raw Hour-0 model midpoint (30°F -> 36°F)
+        let hi_nudge = apply_realtime_bias_nudging(&mut resp, 36.0);
         // Hour 0 gets full +6°F nudge, Hour 4 decays to ~+2°F, Hour 11 is untouched (outside 10h window)
         assert_eq!(resp.hourly[0].temp_min_f, 35);
         assert_eq!(resp.hourly[4].temp_min_f, 31);
         assert_eq!(resp.hourly[11].temp_min_f, 29);
-        // Today's High/Low gently nudged +2°F
+        // Midnight nudges Today's Low (+2°F) ONLY — never distorts Today's 3 PM afternoon High!
+        assert_eq!(hi_nudge, 0);
+        assert_eq!(resp.today.high_max_f, 52);
+        assert_eq!(resp.today.low_min_f, 28);
+
+        // Afternoon (14:00 CT) nudges Today's High ONLY — never distorts tonight's Low!
+        resp.hourly[0].time_iso = "2026-12-16T14:00".into();
+        resp.hourly[0].temp_min_f = 49;
+        resp.hourly[0].temp_max_f = 51;
+        let pm_hi_nudge = apply_realtime_bias_nudging(&mut resp, 56.0);
+        assert_eq!(pm_hi_nudge, 2);
         assert_eq!(resp.today.high_max_f, 54);
         assert_eq!(resp.today.low_min_f, 28);
     }

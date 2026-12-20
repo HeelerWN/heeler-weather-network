@@ -57,6 +57,7 @@ ARTIFACT_JSON = ROOT / "backend-rs" / "data" / "ml_mos_arkansas.json"
 HUB_COORDS = {
     "KLIT": (34.727, -92.236),
     "KSRC": (35.211, -91.737),
+    "KFYV": (36.005, -94.170),
     "KXNA": (36.282, -94.307),
     "KFSM": (35.337, -94.367),
     "KJBR": (35.836, -90.644),
@@ -76,6 +77,17 @@ PRIOR_DAY_WEIGHTS = {
     "gfs_seamless": 0.75,
     "ncep_aigfs025": 0.55,
     "ukmo_seamless": 0.50,
+}
+
+PRIOR_LOW_WEIGHTS = {
+    "ncep_nbm_conus": 3.20,
+    "ecmwf_aifs025_single": 1.15,
+    "ecmwf_ifs025": 1.10,
+    "gem_seamless": 0.85,
+    "icon_seamless": 0.75,
+    "gfs_seamless": 0.45,
+    "ncep_aigfs025": 0.25,
+    "ukmo_seamless": 0.25,
 }
 
 
@@ -144,10 +156,11 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
         hi_num = hi_den = lo_num = lo_den = pop_num = pop_den = pcp_num = pcp_den = 0.0
         for prov, (hf, lf, pop, pcp) in m.items():
             w = PRIOR_DAY_WEIGHTS.get(prov, 0.8)
+            w_lo = PRIOR_LOW_WEIGHTS.get(prov, 0.8)
             hi_num += hf * w
             hi_den += w
-            lo_num += lf * w
-            lo_den += w
+            lo_num += lf * w_lo
+            lo_den += w_lo
             if pop >= 0.0 and (pop > 0.0 or prov in ("ncep_nbm_conus", "gfs_seamless", "ecmwf_ifs025")):
                 pop_num += pop * w
                 pop_den += w
@@ -176,16 +189,18 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
         dew_est = 0.5 * (ens_hi + ens_lo) - ((100.0 - rh_est) / 5.0) * 1.8
         wind_est = 8.5 if det_pop >= 45 else 6.5
 
+        diff_hi = max(-3.5, min(3.5, nbm_hi - gfs_hi))
+        diff_lo = max(-3.0, min(3.0, nbm_lo - gfs_lo))
         records.append(
             {
                 "day": rec["day"],
                 "ens_high_f": ens_hi,
                 "ens_low_f": ens_lo,
                 "diurnal_range_f": diurnal,
-                "model_hi_spread_f": abs(nbm_hi - gfs_hi),
-                "model_lo_spread_f": abs(nbm_lo - gfs_lo),
-                "nbm_minus_gfs_hi_f": nbm_hi - gfs_hi,
-                "nbm_minus_gfs_lo_f": nbm_lo - gfs_lo,
+                "model_hi_spread_f": abs(diff_hi),
+                "model_lo_spread_f": abs(diff_lo),
+                "nbm_minus_gfs_hi_f": diff_hi,
+                "nbm_minus_gfs_lo_f": diff_lo,
                 "dewpoint_mean_f": dew_est,
                 "rh_mean_pct": rh_est,
                 "wind_mean_mph": wind_est,

@@ -2,8 +2,9 @@ use crate::cache::CacheStore;
 use crate::config::{find_location, LocationSpec};
 use crate::models::{HourlyForecast, PrecipPoint, SeverePoint};
 use crate::services::ensemble::{
-    central_utc_offset_hours, combine_daily_temp_shift, open_meteo_in_cooldown,
-    prior_model_weight, trip_open_meteo_cooldown_from_resp, ENSEMBLE_MODELS,
+    central_utc_offset_hours, combine_daily_temp_shift, compute_dewpoint_f,
+    open_meteo_in_cooldown, prior_low_model_weight, prior_model_weight,
+    trip_open_meteo_cooldown_from_resp, ENSEMBLE_MODELS,
 };
 use crate::services::ml_mos::{MlMosAdjustment, MlMosEngine, MlMosInput};
 use crate::services::nws::{haversine_miles, DomainStationObs};
@@ -136,7 +137,7 @@ async fn log_head_to_head_forecasts(
         .join(",");
     let models_param = ENSEMBLE_MODELS.join(",");
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&models={}&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,relative_humidity_2m_mean,wind_speed_10m_mean,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=4",
+        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&models={}&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,relative_humidity_2m_mean,wind_speed_10m_mean,cloud_cover_mean,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=4",
         lats, lons, models_param
     );
 
@@ -179,7 +180,9 @@ async fn log_head_to_head_forecasts(
                         let mut rh_den = 0.0;
                         let mut wind_num = 0.0;
                         let mut wind_den = 0.0;
-                        let mut wcode_sample: Option<u8> = None;
+                        let mut cloud_num = 0.0;
+                        let mut cloud_den = 0.0;
+                        let mut wcode_votes: HashMap<u8, f64> = HashMap::new();
                         let mut gfs_hi_opt: Option<f64> = None;
                         let mut nbm_hi_opt: Option<f64> = None;
                         let mut gfs_lo_opt: Option<f64> = None;
@@ -223,14 +226,18 @@ async fn log_head_to_head_forecasts(
                                 .and_then(|a| a.get(d_idx))
                                 .and_then(|v| v.as_f64())
                                 .filter(|v| v.is_finite());
-                            if wcode_sample.is_none() {
-                                wcode_sample = daily
-                                    .get(format!("weather_code_{}", m))
-                                    .and_then(|a| a.as_array())
-                                    .and_then(|a| a.get(d_idx))
-                                    .and_then(|v| v.as_u64())
-                                    .map(|u| u as u8);
-                            }
+                            let cloud_opt = daily
+                                .get(format!("cloud_cover_mean_{}", m))
+                                .and_then(|a| a.as_array())
+                                .and_then(|a| a.get(d_idx))
+                                .and_then(|v| v.as_f64())
+                                .filter(|v| v.is_finite());
+                            let wcode_opt = daily
+                                .get(format!("weather_code_{}", m))
+                                .and_then(|a| a.as_array())
+                                .and_then(|a| a.get(d_idx))
+                                .and_then(|v| v.as_u64())
+                                .map(|u| u as u8);
 
                             if let (Some(hf), Some(lf)) = (hi, lo) {
                                 if m == "gfs_seamless" {
@@ -254,7 +261,7 @@ async fn log_head_to_head_forecasts(
                                 logged += 1;
 
                                 let wt_hi = prior_model_weight(m, lead_h, false) * adaptive.high_mult(m);
-                                let wt_lo = prior_model_weight(m, lead_h, false) * adaptive.low_mult(m);
+                                let wt_lo = prior_low_model_weight(m, lead_h) * adaptive.low_mult(m);
                                 let wp = prior_model_weight(m, lead_h, true) * adaptive.precip_mult(m);
                                 hi_num += hf * wt_hi;
                                 hi_den += wt_hi;
@@ -275,6 +282,13 @@ async fn log_head_to_head_forecasts(
                                     wind_num += wv * wt_hi;
                                     wind_den += wt_hi;
                                 }
+                                if let Some(cv) = cloud_opt {
+                                    cloud_num += cv.clamp(0.0, 100.0) * wt_hi;
+                                    cloud_den += wt_hi;
+                                }
+                                if let Some(wc) = wcode_opt {
+                                    *wcode_votes.entry(wc).or_insert(0.0) += wp;
+                                }
                             }
                         }
 
@@ -285,30 +299,41 @@ async fn log_head_to_head_forecasts(
                             let ens_pcp = if pcp_den > 0.0 { pcp_num / pcp_den } else { 0.0 };
                             let rh_mean = if rh_den > 0.0 { (rh_num / rh_den).clamp(15.0, 100.0) } else { 65.0 };
                             let wind_mean = if wind_den > 0.0 { (wind_num / wind_den).max(0.0) } else { 7.0 };
-                            let cloud_est = match wcode_sample.unwrap_or(1) {
-                                0 => 10.0,
-                                1 => 25.0,
-                                2 => 55.0,
-                                3 | 45 | 48 => 85.0,
-                                _ => 90.0,
+                            let dom_wcode = wcode_votes
+                                .iter()
+                                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                                .map(|(&c, _)| c)
+                                .unwrap_or(1);
+                            let cloud_est = if cloud_den > 0.0 {
+                                (cloud_num / cloud_den).clamp(0.0, 100.0)
+                            } else {
+                                match dom_wcode {
+                                    0 => 10.0,
+                                    1 => 25.0,
+                                    2 => 55.0,
+                                    3 | 45 | 48 => 85.0,
+                                    _ => 90.0,
+                                }
                             };
-                            let dew_est = (0.5 * (ens_hi + ens_lo)) - ((100.0 - rh_mean) / 5.0) * 1.8;
+                            let dew_est = compute_dewpoint_f(0.5 * (ens_hi + ens_lo), rh_mean);
 
                             let ml_adj = if let Some(mos) = ml_mos.filter(|m| m.is_active()) {
                                 let gfs_hi = gfs_hi_opt.unwrap_or(ens_hi);
                                 let nbm_hi = nbm_hi_opt.unwrap_or(ens_hi);
                                 let gfs_lo = gfs_lo_opt.unwrap_or(ens_lo);
                                 let nbm_lo = nbm_lo_opt.unwrap_or(ens_lo);
+                                let diff_hi = (nbm_hi - gfs_hi).clamp(-3.5, 3.5);
+                                let diff_lo = (nbm_lo - gfs_lo).clamp(-3.0, 3.0);
                                 let doy = chrono::NaiveDate::parse_from_str(target_date, "%Y-%m-%d")
                                     .map(|d| chrono::Datelike::ordinal(&d))
                                     .unwrap_or(180);
                                 mos.predict_daily_adjustments(&MlMosInput {
                                     ens_high_f: ens_hi,
                                     ens_low_f: ens_lo,
-                                    model_hi_spread_f: (nbm_hi - gfs_hi).abs(),
-                                    model_lo_spread_f: (nbm_lo - gfs_lo).abs(),
-                                    nbm_minus_gfs_hi_f: nbm_hi - gfs_hi,
-                                    nbm_minus_gfs_lo_f: nbm_lo - gfs_lo,
+                                    model_hi_spread_f: diff_hi.abs(),
+                                    model_lo_spread_f: diff_lo.abs(),
+                                    nbm_minus_gfs_hi_f: diff_hi,
+                                    nbm_minus_gfs_lo_f: diff_lo,
                                     dewpoint_mean_f: dew_est,
                                     rh_mean_pct: rh_mean,
                                     wind_mean_mph: wind_mean,
@@ -448,7 +473,7 @@ async fn fetch_nws_daily_benchmark(
         let Some(start) = p.get("startTime").and_then(|v| v.as_str()) else {
             continue;
         };
-        let Some(date) = start.get(0..10) else {
+        let Some(date_str) = start.get(0..10) else {
             continue;
         };
         let Some(temp) = p.get("temperature").and_then(|v| v.as_f64()) else {
@@ -460,7 +485,25 @@ async fn fetch_nws_daily_benchmark(
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
 
-        let entry = by_date.entry(date.to_string()).or_insert((None, None, 0.0));
+        // NWS nighttime periods ("Saturday Night", startTime 18:00 local) reach their minimum temp
+        // on the FOLLOWING calendar morning (Sunday ~6 AM), matching IEM AR_ASOS daily `min_tmpf`.
+        let target_date = if !is_day {
+            let start_hr = start
+                .get(11..13)
+                .and_then(|h| h.parse::<u32>().ok())
+                .unwrap_or(18);
+            if start_hr >= 15 {
+                chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+                    .map(|d| (d + ChronoDuration::days(1)).format("%Y-%m-%d").to_string())
+                    .unwrap_or_else(|_| date_str.to_string())
+            } else {
+                date_str.to_string()
+            }
+        } else {
+            date_str.to_string()
+        };
+
+        let entry = by_date.entry(target_date).or_insert((None, None, 0.0));
         if is_day {
             entry.0 = Some(temp);
         } else {

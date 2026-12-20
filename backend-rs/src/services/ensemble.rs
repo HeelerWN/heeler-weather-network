@@ -111,6 +111,49 @@ pub fn prior_model_weight(model: &str, lead_hours: usize, is_precip: bool) -> f6
     }
 }
 
+/// Overnight Low-specific prior weights verified against Arkansas ASOS nocturnal inversions:
+/// 2.5 km NOAA NBM leads strongly on shallow radiative cooling; coarse global models with
+/// verified +5°F to +7°F warm-low bias (GFS, UKMO, AI-GFS) stay sharply down-weighted on lows.
+pub fn prior_low_model_weight(model: &str, lead_hours: usize) -> f64 {
+    if lead_hours <= 18 {
+        match model {
+            "ncep_nbm_conus" => 2.80,
+            "ecmwf_aifs025_single" => 1.15,
+            "ecmwf_ifs025" => 1.10,
+            "gem_seamless" => 0.85,
+            "icon_seamless" => 0.75,
+            "gfs_seamless" => 0.50,
+            "ncep_aigfs025" => 0.25,
+            "ukmo_seamless" => 0.25,
+            _ => 0.8,
+        }
+    } else if lead_hours <= 72 {
+        match model {
+            "ncep_nbm_conus" => 3.20,
+            "ecmwf_aifs025_single" => 1.15,
+            "ecmwf_ifs025" => 1.10,
+            "gem_seamless" => 0.85,
+            "icon_seamless" => 0.75,
+            "gfs_seamless" => 0.45,
+            "ncep_aigfs025" => 0.25,
+            "ukmo_seamless" => 0.25,
+            _ => 0.8,
+        }
+    } else {
+        match model {
+            "ncep_nbm_conus" => 2.20,
+            "ecmwf_aifs025_single" => 1.35,
+            "ecmwf_ifs025" => 1.30,
+            "icon_seamless" => 0.90,
+            "gem_seamless" => 0.85,
+            "gfs_seamless" => 0.60,
+            "ncep_aigfs025" => 0.45,
+            "ukmo_seamless" => 0.45,
+            _ => 0.8,
+        }
+    }
+}
+
 /// Safely combines exogenous 14-day adaptive bias correction (`bias_corr_f = forecast - actual`)
 /// with Arkansas LightGBM ML-MOS conditional delta (`ml_delta_f = actual - forecast`) without
 /// double-correcting when both push in the same direction.
@@ -353,14 +396,14 @@ async fn fetch_133_member_daily_percentiles(
 pub async fn prewarm_point_open_meteo(client: &Client, cache: &CacheStore, lat: f64, lon: f64) {
     let glat = snap_model_coord(lat);
     let glon = snap_model_coord(lon);
-    let det_cache_key = format!("om_det:v3:{:.2}:{:.2}", glat, glon);
+    let det_cache_key = format!("om_det:v4:{:.2}:{:.2}", glat, glon);
     let det_fut = async {
         if cache.get_fresh::<Value>(&det_cache_key).is_some() || open_meteo_in_cooldown(cache) {
             return;
         }
         let models_param = ENSEMBLE_MODELS.join(",");
         let url = format!(
-            "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,sunrise,sunset,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
+            "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,cloud_cover,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,sunrise,sunset,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
             glat, glon, models_param
         );
         if let Ok(resp) = client
@@ -393,11 +436,11 @@ pub async fn fetch_point_ensemble(
     let glon = snap_model_coord(loc.lon);
     let models_param = ENSEMBLE_MODELS.join(",");
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,sunrise,sunset,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
+        "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,cloud_cover,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,sunrise,sunset,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
         glat, glon, models_param
     );
 
-    let det_cache_key = format!("om_det:v3:{:.2}:{:.2}", glat, glon);
+    let det_cache_key = format!("om_det:v4:{:.2}:{:.2}", glat, glon);
     let det_fut = async {
         if let Some(cached) = cache.get_fresh::<Value>(&det_cache_key) {
             return Ok::<Value, anyhow::Error>(cached);
@@ -570,7 +613,7 @@ pub async fn fetch_point_ensemble(
             .iter()
             .enumerate()
             .map(|(i, m)| {
-                let prior = prior_model_weight(m, lead_hours, false);
+                let prior = prior_low_model_weight(m, lead_hours);
                 let live_factor = 1.0 + (live_obs_weights[i] - 1.0) * obs_blend;
                 prior * live_factor * adaptive.low_mult(m)
             })
@@ -649,13 +692,26 @@ pub async fn fetch_point_ensemble(
             let gfs_d = dews.iter().find(|(i, _)| *i == 0).map(|(_, v)| *v).unwrap_or(ens_dew_mid);
             let nbm_d = dews.iter().find(|(i, _)| *i == 1).map(|(_, v)| *v).unwrap_or(ens_dew_mid);
             let wdir_deg = weighted_circular_mean_indexed(&wdirs, &w_temp).unwrap_or(180.0);
-            let cloud_est = match wcode {
-                0 => 10.0,
-                1 => 25.0,
-                2 => 55.0,
-                3 | 45 | 48 => 85.0,
-                _ => 92.0,
-            };
+            let clouds_h = collect_indexed_models_at(hourly_obj, "cloud_cover", idx);
+            let cloud_est = weighted_mean_indexed(&clouds_h, &w_temp)
+                .map(|c| c.clamp(0.0, 100.0))
+                .unwrap_or_else(|| match wcode {
+                    0 => 10.0,
+                    1 => 25.0,
+                    2 => 55.0,
+                    3 | 45 | 48 => 85.0,
+                    _ => 92.0,
+                });
+            // Match train_ml_mos_v3.py 6-hour QPF (`q06`) scale by summing up to 6 hours ending at/around `idx`
+            let q6_start = idx.saturating_sub(2);
+            let q6_end = (q6_start + 6).min(times.len());
+            let mut precip_6h = 0.0_f64;
+            for qi in q6_start..q6_end {
+                let qp = collect_indexed_models_at(hourly_obj, "precipitation", qi);
+                if let Some(m) = weighted_mean_indexed(&qp, &w_pcp) {
+                    precip_6h += m.max(0.0);
+                }
+            }
             let doy = chrono::NaiveDate::parse_from_str(hr_date, "%Y-%m-%d")
                 .map(|d| chrono::Datelike::ordinal(&d))
                 .unwrap_or(180);
@@ -663,14 +719,14 @@ pub async fn fetch_point_ensemble(
             mos.predict_hourly_adjustments(&crate::services::ml_mos::MlMosHourlyInput {
                 ens_temp_f: ens_temp_mid,
                 ens_dew_f: ens_dew_mid,
-                nbm_minus_gfs_temp_f: nbm_t - gfs_t,
-                nbm_minus_gfs_dew_f: nbm_d - gfs_d,
+                nbm_minus_gfs_temp_f: (nbm_t - gfs_t).clamp(-4.0, 4.0),
+                nbm_minus_gfs_dew_f: (nbm_d - gfs_d).clamp(-4.0, 4.0),
                 wind_mph: wind_raw_f,
                 gust_mph: gust_for_ml,
                 wind_dir_deg: wdir_deg,
                 cloud_cover_pct: cloud_est,
                 pop_pct: pop_raw,
-                precip_in: precip_med,
+                precip_in: precip_6h.max(precip_med),
                 lead_h: (offset + 1) as f64,
                 local_hour: hr_num.unwrap_or(12),
                 day_of_year: doy,
@@ -825,7 +881,21 @@ pub async fn fetch_point_ensemble(
         let uvs = collect_indexed_models_at(daily_obj, "uv_index_max", d_idx);
         let wcodes = collect_indexed_models_at(daily_obj, "weather_code", d_idx);
 
-        let live_bias_d = if d_idx == 0 { avg_bias * 0.5 } else { 0.0 };
+        // Diurnal-aware live ASOS persistence for Today (d_idx == 0):
+        // Overnight/early morning inversions only inform Today's Low (never drag down 3 PM High!);
+        // midday/afternoon heating only informs Today's High (never warm up tonight's Low!).
+        let local_hr_now = chrono::Timelike::hour(&now_central);
+        let (live_bias_hi, live_bias_lo) = if d_idx == 0 {
+            if (11..=17).contains(&local_hr_now) {
+                (avg_bias * 0.45, 0.0)
+            } else if local_hr_now <= 9 || local_hr_now >= 19 {
+                (0.0, avg_bias * 0.45)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
 
         // Anchor daily High/Low centers explicitly on the adaptive skill-weighted mean (never unweighted min..max
         // where a single down-weighted outlier could drag the midpoint & ML-MOS input off by 3-4°F).
@@ -852,13 +922,16 @@ pub async fn fetch_point_ensemble(
         let lo_min_f = lo_center - lo_half;
         let lo_max_f = lo_center + lo_half;
 
-        let day_h_start = d_idx * 24;
-        let day_h_end = ((d_idx + 1) * 24).min(times.len());
+        // Group hourly steps by exact calendar date prefix (DST-safe on 23h/25h transition days)
         let mut day_rh_vals = Vec::new();
         let mut day_dew_vals = Vec::new();
         let mut day_wind_vals = Vec::new();
+        let mut day_cloud_vals = Vec::new();
         let mut day_snow_in = 0.0_f64;
-        for hi in day_h_start..day_h_end {
+        for (hi, ts) in times.iter().enumerate() {
+            if ts.get(0..10) != Some(date_str.as_str()) {
+                continue;
+            }
             let rhs_h = collect_indexed_models_at(hourly_obj, "relative_humidity_2m", hi);
             if let Some(m) = weighted_mean_indexed(&rhs_h, &w_temp) {
                 day_rh_vals.push(m);
@@ -870,6 +943,10 @@ pub async fn fetch_point_ensemble(
             let winds_h = collect_indexed_models_at(hourly_obj, "wind_speed_10m", hi);
             if let Some(wm) = weighted_mean_indexed(&winds_h, &w_temp) {
                 day_wind_vals.push(wm);
+            }
+            let clouds_h = collect_indexed_models_at(hourly_obj, "cloud_cover", hi);
+            if let Some(cm) = weighted_mean_indexed(&clouds_h, &w_temp) {
+                day_cloud_vals.push(cm.clamp(0.0, 100.0));
             }
             let snow_h = collect_indexed_models_at(hourly_obj, "snowfall", hi);
             if let Some(sm) = weighted_mean_indexed(&snow_h, &w_pcp) {
@@ -914,12 +991,16 @@ pub async fn fetch_point_ensemble(
         }
         let ens_precip_mean = weighted_mean_indexed(&psums, &w_pcp).unwrap_or(0.0).max(0.0);
         let wcode = dominant_wcode_weighted(&wcodes, &w_pcp);
-        let cloud_est = match wcode {
-            0 => 10.0,
-            1 => 25.0,
-            2 => 55.0,
-            3 | 45 | 48 => 85.0,
-            _ => 90.0,
+        let cloud_est = if !day_cloud_vals.is_empty() {
+            (day_cloud_vals.iter().sum::<f64>() / day_cloud_vals.len() as f64).clamp(0.0, 100.0)
+        } else {
+            match wcode {
+                0 => 10.0,
+                1 => 25.0,
+                2 => 55.0,
+                3 | 45 | 48 => 85.0,
+                _ => 90.0,
+            }
         };
 
         // Blend NBM/GFS deterministic PoP with true 133-member multi-center wet-fraction probability (>= 0.01")
@@ -938,13 +1019,17 @@ pub async fn fetch_point_ensemble(
             let doy = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
                 .map(|d| chrono::Datelike::ordinal(&d))
                 .unwrap_or(180);
+            // Clamp raw Open-Meteo NBM-vs-GFS diff to the IEM MOS training distribution (~[-3, +3]°F)
+            // so raw GFS nocturnal warm bias (+5°F) doesn't push LightGBM into extreme out-of-distribution leaves.
+            let diff_hi = (nbm_hi - gfs_hi).clamp(-3.5, 3.5);
+            let diff_lo = (nbm_lo - gfs_lo).clamp(-3.0, 3.0);
             mos.predict_daily_adjustments(&crate::services::ml_mos::MlMosInput {
                 ens_high_f: ens_hi_mid,
                 ens_low_f: ens_lo_mid,
-                model_hi_spread_f: (nbm_hi - gfs_hi).abs(),
-                model_lo_spread_f: (nbm_lo - gfs_lo).abs(),
-                nbm_minus_gfs_hi_f: nbm_hi - gfs_hi,
-                nbm_minus_gfs_lo_f: nbm_lo - gfs_lo,
+                model_hi_spread_f: diff_hi.abs(),
+                model_lo_spread_f: diff_lo.abs(),
+                nbm_minus_gfs_hi_f: diff_hi,
+                nbm_minus_gfs_lo_f: diff_lo,
                 dewpoint_mean_f: day_dew_mean,
                 rh_mean_pct: day_rh_mean,
                 wind_mean_mph: day_wind_mean,
@@ -965,8 +1050,8 @@ pub async fn fetch_point_ensemble(
             * (1.0 - (det_pop / 80.0).clamp(0.0, 1.0))
             * if ens_precip_mean >= 0.10 { 0.25 } else { 1.0 };
         let (regime_hi_corr, regime_lo_corr) = adaptive.daily_bias_for_sky(clear_frac);
-        let hi_corr = live_bias_d + regime_hi_corr;
-        let lo_corr = live_bias_d + regime_lo_corr;
+        let hi_corr = live_bias_hi + regime_hi_corr;
+        let lo_corr = live_bias_lo + regime_lo_corr;
 
         let hi_shift = combine_daily_temp_shift(hi_corr, ml_adj.high_delta_f);
         let lo_shift = combine_daily_temp_shift(lo_corr, ml_adj.low_delta_f);
