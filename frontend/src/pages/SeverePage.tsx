@@ -80,7 +80,7 @@ function spcTierStyle(dn: number): { hex: string; rgb: [number, number, number] 
   if (dn >= 45) return { hex: '#ef4444', rgb: [239, 68, 68] };
   if (dn >= 30) return { hex: '#f97316', rgb: [249, 115, 22] };
   if (dn >= 15) return { hex: '#facc15', rgb: [250, 204, 21] };
-  return { hex: '#22c55e', rgb: [34, 197, 94] };
+  return { hex: '#4ade80', rgb: [74, 222, 128] };
 }
 
 function extractPolygonsFromGeometry(geom: any): GeoPolygonCoords[] {
@@ -279,7 +279,7 @@ function renderOfficialSpcPolygons(
     features: features.map((f) => f.rawFeature),
   } as any;
 
-  // 1. Translucent SPC color fill (soft 13% tint in Compare mode so Heeler shines through; richer 26–34% in NWS SPC Only)
+  // 1. Translucent SPC color fill (visible tint in Compare mode while keeping Heeler legible; richer in NWS SPC Only)
   L.geoJSON(validGeoJson, {
     pane: 'surfacePane',
     interactive: false,
@@ -292,13 +292,15 @@ function renderOfficialSpcPolygons(
         fillColor: tier.hex,
         fillOpacity: soloMode
           ? dn >= 30
-            ? 0.34
+            ? 0.40
             : dn >= 15
-            ? 0.28
-            : 0.22
+            ? 0.34
+            : 0.30
           : dn >= 30
-          ? 0.16
-          : 0.12,
+          ? 0.26
+          : dn >= 15
+          ? 0.21
+          : 0.23,
       };
     },
   }).addTo(grp);
@@ -576,33 +578,37 @@ function renderSevereHazard(
   const showSpc = compareMode !== 'heeler';
   const usedPillAnchors: [number, number][] = [];
 
-  // 1. Official NOAA SPC polygon overlay first so SPC pills reserve clean interior spots
-  if (showSpc && spcLayer?.features?.length) {
-    renderOfficialSpcPolygons(spcLayer, compareMode === 'spc', usedPillAnchors, grp);
+  // 1. Continuous Heeler area probability polygons first on surfacePane so NWS SPC's soft color tint sits cleanly above it
+  const hazardOverlay = showHeeler
+    ? buildDay13HazardContourUrl(points, hazard, usedPillAnchors)
+    : null;
+  if (hazardOverlay) {
+    L.imageOverlay(hazardOverlay.url, overlayBounds, {
+      pane: 'surfacePane',
+      opacity: 0.94,
+      interactive: false,
+    }).addTo(grp);
   }
 
-  // 2. Continuous Heeler area probability polygons + crisp Retina DOM "Heeler X%" pills
-  if (showHeeler) {
-    const hazardOverlay = buildDay13HazardContourUrl(points, hazard, usedPillAnchors);
-    if (hazardOverlay) {
-      L.imageOverlay(hazardOverlay.url, overlayBounds, {
-        pane: 'surfacePane',
-        opacity: 0.94,
-        interactive: false,
-      }).addTo(grp);
-      for (const pill of hazardOverlay.pills) {
-        addRetinaModelPill(pill, grp);
-      }
-    }
-  }
-
-  // 3. Native 3 km NOAA REFS storm-scale supercell rotation swath overlay
+  // 2. Native 3 km NOAA REFS storm-scale supercell rotation swath overlay
   if (showRefs && showHeeler && refs?.overlay_url) {
     L.imageOverlay(resolveApiUrl(refs.overlay_url), refs.bounds as L.LatLngBoundsExpression, {
       pane: 'surfacePane',
       opacity: 0.65,
       interactive: false,
     }).addTo(grp);
+  }
+
+  // 3. Official NOAA SPC polygon overlay (soft green/gold tint + vivid colored dashed border + Retina NWS SPC pills)
+  if (showSpc && spcLayer?.features?.length) {
+    renderOfficialSpcPolygons(spcLayer, compareMode === 'spc', usedPillAnchors, grp);
+  }
+
+  // 4. Crisp Retina DOM "Heeler X%" pills on alertPane
+  if (hazardOverlay) {
+    for (const pill of hazardOverlay.pills) {
+      addRetinaModelPill(pill, grp);
+    }
   }
 
   // 4. Render active SPC Mesoscale Discussion (MD) polygons when present for Arkansas
@@ -984,14 +990,9 @@ function renderExtendedSevereLayer(
 
   const usedPillAnchors: [number, number][] = [];
 
-  // 1. Official NOAA SPC Day 4–8 Polygon Overlay first so SPC pills reserve clean interior spots
-  if (layers.spc && day.spc_geojson?.features?.length) {
-    const anyHeelerModelOn = layers.consensus || layers.euro || layers.gfs || layers.gem;
-    renderOfficialSpcPolygons(day.spc_geojson, !anyHeelerModelOn, usedPillAnchors, grp);
-  }
-
-  // 2. Render EVERY enabled global model polygon independently + crisp Retina DOM pills
+  // 1. Render EVERY enabled global model polygon independently first on surfacePane
   const modelOrder: ExtendedModelLayerKey[] = ['consensus', 'euro', 'gfs', 'gem'];
+  const extPills: FloatingMapPill[] = [];
   modelOrder.forEach((key) => {
     if (!layers[key]) return;
     const overlay = buildExtendedModelContourUrl(day.points, key, usedPillAnchors);
@@ -1001,11 +1002,19 @@ function renderExtendedSevereLayer(
         opacity: 0.95,
         interactive: false,
       }).addTo(grp);
-      for (const pill of overlay.pills) {
-        addRetinaModelPill(pill, grp);
-      }
+      extPills.push(...overlay.pills);
     }
   });
+
+  // 2. Official NOAA SPC Day 4–8 Polygon Overlay above model fills so its soft tint & colored dashed border stay crisp
+  if (layers.spc && day.spc_geojson?.features?.length) {
+    const anyHeelerModelOn = layers.consensus || layers.euro || layers.gfs || layers.gem;
+    renderOfficialSpcPolygons(day.spc_geojson, !anyHeelerModelOn, usedPillAnchors, grp);
+  }
+
+  for (const pill of extPills) {
+    addRetinaModelPill(pill, grp);
+  }
 
   // 3. Subtle uniform town reference pins (area coverage is displayed by continuous polygons above)
   const arPoints = day.points.filter(
