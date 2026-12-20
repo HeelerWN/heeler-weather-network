@@ -498,7 +498,7 @@ pub async fn fetch_space_weather(
             Write 2 to 3 concise, everyday plain-English sentences explaining today's space weather for Arkansas residents: \
             whether Northern Lights might be visible in Arkansas (remember Arkansas at ~35N usually needs Kp 7+ / G3-G5), \
             and what it means for GPS/farm equipment, radio, and the power grid. \
-            Strict rules: Use ONLY the verified NOAA SWPC facts provided. Never invent storms, dates, or probabilities. Never use bullet lists or repeat raw key=value labels.";
+            Strict rules: Use ONLY the verified NOAA SWPC facts provided. If current G/R/S are all 0 (Quiet), clearly state that GPS, radio, and Arkansas power grids have zero impacts right now (even if a minor G1 storm is in the 3-day outlook, mention it only as a future high-latitude watch). Never invent storms, dates, or probabilities. Never use bullet lists or repeat raw key=value labels.";
         match ai_analyst::synthesize_chat_briefing(client, cfg, sys_prompt, &facts).await {
             Ok(txt) => {
                 let cleaned = txt.trim().to_string();

@@ -14,6 +14,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
+import { NightSkyGuide } from '../components/NightSkyGuide';
 import type { HomeResponse, SpaceWeatherResponse, ViewMode } from '../types';
 
 interface Props {
@@ -420,6 +421,9 @@ export function SpaceWeatherPage({ data, loading, viewMode, homeData }: Props) {
           </div>
         </div>
       )}
+
+      {/* Tonight's Arkansas Night Sky — Interactive Star Dome, Constellations & How to Find Them */}
+      <NightSkyGuide homeData={homeData} viewMode={viewMode} />
 
       {/* Expandable Advanced Solar Telemetry (Collapsed by Default for Everyday Visitors) */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 overflow-hidden">

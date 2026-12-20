@@ -1,0 +1,981 @@
+// Pure spherical-astronomy engine for Arkansas night-sky viewing (100% local math, zero external APIs)
+
+export type SkyTimePreset = 'now' | 'tonight_9pm' | 'midnight' | 'predawn_5am';
+
+export interface SkyStar {
+  id: string;
+  name?: string;
+  ra: number; // Right Ascension in decimal hours (0..24)
+  dec: number; // Declination in degrees (-90..+90)
+  mag: number; // Apparent visual magnitude (lower = brighter)
+  color?: 'blue' | 'white' | 'yellow' | 'orange' | 'red';
+}
+
+export interface ConstellationDef {
+  id: string;
+  name: string;
+  nickname: string;
+  bestSeason: 'Year-Round' | 'Winter' | 'Spring' | 'Summer' | 'Autumn';
+  difficulty: 'Easy' | 'Medium';
+  shapeHint: string;
+  starHopTip: string;
+  funFact: string;
+  stars: SkyStar[];
+  lines: [number, number][]; // Index pairs into `stars`
+}
+
+export interface ProjectedStar {
+  id: string;
+  name?: string;
+  mag: number;
+  color: 'blue' | 'white' | 'yellow' | 'orange' | 'red';
+  alt: number;
+  az: number;
+  visible: boolean;
+}
+
+export interface VisibleConstellation {
+  def: ConstellationDef;
+  centerAlt: number;
+  centerAz: number;
+  compass: string;
+  compassFull: string;
+  fistsUp: number;
+  heightLabel: string;
+  visibilityRank: number;
+  isHigh: boolean;
+  howToFind: string;
+  brightestStarName: string;
+  brightestStarMag: number;
+  stars: ProjectedStar[];
+  lines: [number, number][];
+}
+
+export interface GuideStar {
+  name: string;
+  constellation: string;
+  mag: number;
+  color: 'blue' | 'white' | 'yellow' | 'orange' | 'red';
+  colorLabel: string;
+  alt: number;
+  az: number;
+  compass: string;
+  compassFull: string;
+  fistsUp: number;
+  heightLabel: string;
+  tip: string;
+}
+
+export interface MoonInfo {
+  phaseName: string;
+  emoji: string;
+  illuminationPct: number;
+  ageDays: number;
+  alt: number;
+  az: number;
+  isUp: boolean;
+  compass: string;
+  skyImpact: 'Dark Skies' | 'Mild Glow' | 'Bright Moon';
+  skyImpactDetail: string;
+}
+
+export interface NightSkySnapshot {
+  targetDate: Date;
+  timeLabelCt: string;
+  isSunUp: boolean;
+  sunAlt: number;
+  lat: number;
+  lon: number;
+  moon: MoonInfo;
+  constellations: VisibleConstellation[];
+  guideStars: GuideStar[];
+}
+
+const DEG2RAD = Math.PI / 180;
+const RAD2DEG = 180 / Math.PI;
+
+function normDeg(d: number): number {
+  const m = d % 360;
+  return m < 0 ? m + 360 : m;
+}
+
+function julianDate(date: Date): number {
+  return date.getTime() / 86_400_000 + 2440587.5;
+}
+
+/** Local Sidereal Time in degrees (0..360) */
+export function localSiderealTimeDeg(date: Date, lonDeg: number): number {
+  const jd = julianDate(date);
+  const d = jd - 2451545.0;
+  const gmst = 280.46061837 + 360.98564736629 * d;
+  return normDeg(gmst + lonDeg);
+}
+
+/** Convert J2000 Equatorial (RA hours, Dec deg) -> Horizontal (alt deg, az deg) */
+export function equatorialToHorizontal(
+  raHours: number,
+  decDeg: number,
+  latDeg: number,
+  lstDeg: number
+): { alt: number; az: number } {
+  const haRad = normDeg(lstDeg - raHours * 15) * DEG2RAD;
+  const decRad = decDeg * DEG2RAD;
+  const latRad = latDeg * DEG2RAD;
+
+  const sinAlt =
+    Math.sin(decRad) * Math.sin(latRad) +
+    Math.cos(decRad) * Math.cos(latRad) * Math.cos(haRad);
+  const altRad = Math.asin(Math.max(-1, Math.min(1, sinAlt)));
+
+  const y = -Math.sin(haRad) * Math.cos(decRad);
+  const x =
+    Math.sin(decRad) * Math.cos(latRad) -
+    Math.cos(decRad) * Math.sin(latRad) * Math.cos(haRad);
+  const azDeg = normDeg(Math.atan2(y, x) * RAD2DEG);
+
+  return { alt: altRad * RAD2DEG, az: azDeg };
+}
+
+/** Approximate Sun Alt/Az (accurate to <0.5°, plenty for daylight/twilight checks) */
+export function computeSunPosition(date: Date, latDeg: number, lonDeg: number): { alt: number; az: number } {
+  const d = julianDate(date) - 2451545.0;
+  const g = normDeg(357.529 + 0.98560028 * d) * DEG2RAD;
+  const q = normDeg(280.459 + 0.98564736 * d);
+  const L = normDeg(q + 1.915 * Math.sin(g) + 0.02 * Math.sin(2 * g)) * DEG2RAD;
+  const e = (23.439 - 0.00000036 * d) * DEG2RAD;
+
+  const raRad = Math.atan2(Math.cos(e) * Math.sin(L), Math.cos(L));
+  const decRad = Math.asin(Math.sin(e) * Math.sin(L));
+  const raHours = normDeg(raRad * RAD2DEG) / 15;
+  const decDeg = decRad * RAD2DEG;
+  const lst = localSiderealTimeDeg(date, lonDeg);
+  return equatorialToHorizontal(raHours, decDeg, latDeg, lst);
+}
+
+/** Compute Moon phase, illumination, and approximate sky Alt/Az (Meeus low-precision, ~1° accuracy) */
+export function computeMoonInfo(date: Date, latDeg: number, lonDeg: number): MoonInfo {
+  const jd = julianDate(date);
+  const synodic = 29.530588853;
+  const refNewMoon = 2451550.09765; // Jan 6, 2000 18:14 UTC
+  let age = (jd - refNewMoon) % synodic;
+  if (age < 0) age += synodic;
+
+  const phaseFrac = age / synodic;
+  const illum = Math.round(((1 - Math.cos(phaseFrac * 2 * Math.PI)) / 2) * 100);
+
+  let phaseName = 'New Moon';
+  let emoji = '🌑';
+  if (age < 1.85 || age >= 27.68) {
+    phaseName = 'New Moon';
+    emoji = '🌑';
+  } else if (age < 5.54) {
+    phaseName = 'Waxing Crescent';
+    emoji = '🌒';
+  } else if (age < 9.23) {
+    phaseName = 'First Quarter';
+    emoji = '🌓';
+  } else if (age < 12.92) {
+    phaseName = 'Waxing Gibbous';
+    emoji = '🌔';
+  } else if (age < 16.61) {
+    phaseName = 'Full Moon';
+    emoji = '🌕';
+  } else if (age < 20.3) {
+    phaseName = 'Waning Gibbous';
+    emoji = '🌖';
+  } else if (age < 23.99) {
+    phaseName = 'Last Quarter';
+    emoji = '🌗';
+  } else {
+    phaseName = 'Waning Crescent';
+    emoji = '🌘';
+  }
+
+  // Approximate Moon ecliptic -> equatorial -> horizontal
+  const d = jd - 2451545.0;
+  const L = normDeg(218.316 + 13.176396 * d);
+  const M = normDeg(134.963 + 13.064993 * d) * DEG2RAD;
+  const F = normDeg(93.272 + 13.22935 * d) * DEG2RAD;
+
+  const lonEcl = normDeg(L + 6.289 * Math.sin(M)) * DEG2RAD;
+  const latEcl = 5.128 * Math.sin(F) * DEG2RAD;
+  const obliq = 23.439 * DEG2RAD;
+
+  const sinDec =
+    Math.sin(latEcl) * Math.cos(obliq) +
+    Math.cos(latEcl) * Math.sin(obliq) * Math.sin(lonEcl);
+  const decDeg = Math.asin(Math.max(-1, Math.min(1, sinDec))) * RAD2DEG;
+  const y =
+    Math.sin(lonEcl) * Math.cos(obliq) - Math.tan(latEcl) * Math.sin(obliq);
+  const x = Math.cos(lonEcl);
+  const raHours = normDeg(Math.atan2(y, x) * RAD2DEG) / 15;
+
+  const lst = localSiderealTimeDeg(date, lonDeg);
+  const { alt, az } = equatorialToHorizontal(raHours, decDeg, latDeg, lst);
+  const isUp = alt > 0;
+
+  let skyImpact: MoonInfo['skyImpact'] = 'Dark Skies';
+  let skyImpactDetail =
+    'Dark moonless or crescent sky — ideal conditions for faint constellations, the Milky Way, and any potential aurora.';
+  if (isUp && illum >= 70) {
+    skyImpact = 'Bright Moon';
+    skyImpactDetail =
+      'Bright moonlight washes out faint stars — focus on the brightest guide stars and major constellations like Orion, the Big Dipper, and Cassiopeia.';
+  } else if (isUp && illum >= 30) {
+    skyImpact = 'Mild Glow';
+    skyImpactDetail =
+      'Moderate moonlight brightens part of the sky — all major constellations and bright stars remain easy to spot.';
+  } else if (!isUp && illum >= 60) {
+    skyImpactDetail =
+      'The Moon is currently below the horizon, giving you darker skies for stargazing right now.';
+  }
+
+  return {
+    phaseName,
+    emoji,
+    illuminationPct: illum,
+    ageDays: Math.round(age * 10) / 10,
+    alt,
+    az,
+    isUp,
+    compass: azToCompass(az),
+    skyImpact,
+    skyImpactDetail,
+  };
+}
+
+export function azToCompass(az: number): string {
+  const dirs = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+  return dirs[Math.round(normDeg(az) / 22.5) % 16];
+}
+
+export function azToCompassFull(az: number): string {
+  const dirs = [
+    'North',
+    'North-Northeast',
+    'Northeast',
+    'East-Northeast',
+    'East',
+    'East-Southeast',
+    'Southeast',
+    'South-Southeast',
+    'South',
+    'South-Southwest',
+    'Southwest',
+    'West-Southwest',
+    'West',
+    'West-Northwest',
+    'Northwest',
+    'North-Northwest',
+  ];
+  return dirs[Math.round(normDeg(az) / 22.5) % 16];
+}
+
+export function altToFists(alt: number): number {
+  return Math.max(1, Math.min(9, Math.round(alt / 10)));
+}
+
+export function altToHeightLabel(alt: number): string {
+  if (alt >= 75) return 'Nearly straight overhead';
+  if (alt >= 55) return 'High in the sky';
+  if (alt >= 35) return 'Midway up the sky';
+  if (alt >= 18) return 'Lower-mid sky (above trees)';
+  return 'Low near the horizon';
+}
+
+function colorToLabel(c: SkyStar['color']): string {
+  switch (c) {
+    case 'blue':
+      return 'Blue-white';
+    case 'orange':
+      return 'Golden-orange';
+    case 'red':
+      return 'Red-orange';
+    case 'yellow':
+      return 'Warm yellow';
+    default:
+      return 'Crisp white';
+  }
+}
+
+/** 18 iconic constellations visible from Arkansas (~35°N) across all four seasons */
+export const ARKANSAS_CONSTELLATIONS: ConstellationDef[] = [
+  {
+    id: 'orion',
+    name: 'Orion',
+    nickname: 'The Hunter',
+    bestSeason: 'Winter',
+    difficulty: 'Easy',
+    shapeHint: 'Tall hourglass shape with 3 bright stars lined up straight in a row across the middle (Orion’s Belt).',
+    starHopTip: 'Follow Orion’s Belt down-left to Sirius (brightest star in the sky), or up-right to orange Aldebaran and the Pleiades.',
+    funFact: 'Betelgeuse (top-left shoulder) is a red supergiant so huge that if it replaced our Sun, it would swallow Mars.',
+    stars: [
+      { id: 'betelgeuse', name: 'Betelgeuse', ra: 5.919, dec: 7.407, mag: 0.45, color: 'red' },
+      { id: 'bellatrix', name: 'Bellatrix', ra: 5.419, dec: 6.35, mag: 1.64, color: 'blue' },
+      { id: 'mintaka', name: 'Mintaka', ra: 5.533, dec: -0.299, mag: 2.25, color: 'blue' },
+      { id: 'alnilam', name: 'Alnilam', ra: 5.604, dec: -1.202, mag: 1.69, color: 'blue' },
+      { id: 'alnitak', name: 'Alnitak', ra: 5.679, dec: -1.943, mag: 1.74, color: 'blue' },
+      { id: 'saiph', name: 'Saiph', ra: 5.796, dec: -9.67, mag: 2.07, color: 'blue' },
+      { id: 'rigel', name: 'Rigel', ra: 5.242, dec: -8.202, mag: 0.18, color: 'blue' },
+    ],
+    lines: [
+      [0, 1],
+      [0, 4],
+      [1, 2],
+      [2, 3],
+      [3, 4],
+      [4, 5],
+      [2, 6],
+      [5, 6],
+    ],
+  },
+  {
+    id: 'ursa-major',
+    name: 'Ursa Major',
+    nickname: 'The Big Dipper',
+    bestSeason: 'Year-Round',
+    difficulty: 'Easy',
+    shapeHint: 'Seven bright stars forming a giant ladle or saucepan (4-star bowl + 3-star bent handle).',
+    starHopTip: 'Draw an imaginary line through the 2 front stars of the Dipper’s bowl (Merak → Dubhe) and extend it 5× to hit Polaris, the North Star!',
+    funFact: 'The Big Dipper is always circling the North Star — in Arkansas it swings low near the northern horizon on autumn evenings and climbs high overhead in spring.',
+    stars: [
+      { id: 'dubhe', name: 'Dubhe', ra: 11.062, dec: 61.751, mag: 1.81, color: 'orange' },
+      { id: 'merak', name: 'Merak', ra: 11.031, dec: 56.382, mag: 2.34, color: 'white' },
+      { id: 'phecda', name: 'Phecda', ra: 11.897, dec: 53.695, mag: 2.41, color: 'white' },
+      { id: 'megrez', name: 'Megrez', ra: 12.257, dec: 57.033, mag: 3.32, color: 'white' },
+      { id: 'alioth', name: 'Alioth', ra: 12.901, dec: 55.96, mag: 1.76, color: 'white' },
+      { id: 'mizar', name: 'Mizar', ra: 13.399, dec: 54.925, mag: 2.23, color: 'white' },
+      { id: 'alkaid', name: 'Alkaid', ra: 13.792, dec: 49.313, mag: 1.85, color: 'blue' },
+    ],
+    lines: [
+      [0, 1],
+      [1, 2],
+      [2, 3],
+      [3, 0],
+      [3, 4],
+      [4, 5],
+      [5, 6],
+    ],
+  },
+  {
+    id: 'ursa-minor',
+    name: 'Ursa Minor',
+    nickname: 'Little Dipper & North Star',
+    bestSeason: 'Year-Round',
+    difficulty: 'Medium',
+    shapeHint: 'A smaller, fainter dipper hanging from Polaris (the North Star) at the very tip of its handle.',
+    starHopTip: 'Polaris never moves! From anywhere in Arkansas, face due North and look about 3.5 fists (35°) up — that steady medium-bright star is Polaris.',
+    funFact: 'Polaris sits almost directly above Earth’s North Pole, so its height in degrees above your horizon always matches your latitude (~35° in Arkansas).',
+    stars: [
+      { id: 'polaris', name: 'Polaris', ra: 2.53, dec: 89.264, mag: 1.97, color: 'yellow' },
+      { id: 'yildun', ra: 17.537, dec: 86.586, mag: 4.35, color: 'white' },
+      { id: 'eps-umi', ra: 16.766, dec: 82.037, mag: 4.21, color: 'yellow' },
+      { id: 'zeta-umi', ra: 15.734, dec: 77.794, mag: 4.29, color: 'white' },
+      { id: 'eta-umi', ra: 16.292, dec: 75.755, mag: 4.95, color: 'white' },
+      { id: 'pherkad', ra: 15.346, dec: 71.834, mag: 3.0, color: 'white' },
+      { id: 'kochab', name: 'Kochab', ra: 14.845, dec: 74.156, mag: 2.07, color: 'orange' },
+    ],
+    lines: [
+      [0, 1],
+      [1, 2],
+      [2, 3],
+      [3, 4],
+      [4, 5],
+      [5, 6],
+      [6, 3],
+    ],
+  },
+  {
+    id: 'cassiopeia',
+    name: 'Cassiopeia',
+    nickname: 'The Giant W / M',
+    bestSeason: 'Year-Round',
+    difficulty: 'Easy',
+    shapeHint: 'Five bright stars making a crisp zigzag "W" (or upside-down "M") across the northern sky.',
+    starHopTip: 'Always sits on the opposite side of the North Star from the Big Dipper. When the Big Dipper is low, Cassiopeia rides high in the North!',
+    funFact: 'The Milky Way runs straight through Cassiopeia, making it a binocular goldmine under dark Arkansas country skies.',
+    stars: [
+      { id: 'caph', name: 'Caph', ra: 0.153, dec: 59.15, mag: 2.28, color: 'white' },
+      { id: 'schedar', name: 'Schedar', ra: 0.675, dec: 56.537, mag: 2.24, color: 'orange' },
+      { id: 'gamma-cas', name: 'Navi', ra: 0.945, dec: 60.717, mag: 2.15, color: 'blue' },
+      { id: 'ruchbah', name: 'Ruchbah', ra: 1.43, dec: 60.235, mag: 2.66, color: 'white' },
+      { id: 'segin', ra: 1.907, dec: 63.67, mag: 3.35, color: 'blue' },
+    ],
+    lines: [
+      [0, 1],
+      [1, 2],
+      [2, 3],
+      [3, 4],
+    ],
+  },
+  {
+    id: 'canis-major',
+    name: 'Canis Major',
+    nickname: 'The Great Dog (Sirius)',
+    bestSeason: 'Winter',
+    difficulty: 'Easy',
+    shapeHint: 'Anchored by Sirius — a dazzling, twinkling blue-white beacon that outshines every other star in the sky.',
+    starHopTip: 'Trace a straight line down and left from Orion’s 3-star Belt; the blazing diamond you hit is Sirius!',
+    funFact: 'Sirius is only 8.6 light-years away and twinkles in flashes of red, blue, and white when low because of Earth’s turbulent air.',
+    stars: [
+      { id: 'sirius', name: 'Sirius', ra: 6.752, dec: -16.716, mag: -1.46, color: 'blue' },
+      { id: 'mirzam', ra: 6.378, dec: -17.956, mag: 1.98, color: 'blue' },
+      { id: 'muliphein', ra: 7.063, dec: -15.633, mag: 4.11, color: 'blue' },
+      { id: 'wezen', ra: 7.14, dec: -26.393, mag: 1.83, color: 'yellow' },
+      { id: 'adhara', name: 'Adhara', ra: 6.977, dec: -28.972, mag: 1.5, color: 'blue' },
+      { id: 'aludra', ra: 7.402, dec: -29.303, mag: 2.45, color: 'blue' },
+    ],
+    lines: [
+      [1, 0],
+      [0, 2],
+      [0, 3],
+      [3, 4],
+      [3, 5],
+    ],
+  },
+  {
+    id: 'taurus',
+    name: 'Taurus',
+    nickname: 'The Bull & Pleiades',
+    bestSeason: 'Winter',
+    difficulty: 'Easy',
+    shapeHint: 'A sharp V-shaped face anchored by fiery orange Aldebaran, with the tiny glittering Pleiades ("Seven Sisters") cluster nearby.',
+    starHopTip: 'Follow Orion’s Belt up and right — first you hit the V-shaped Hyades and orange Aldebaran, then keep going a fist further to the tiny dipper-like Pleiades cluster.',
+    funFact: 'The Pleiades looks like a tiny, sparkling mini-dipper to the naked eye and is often mistaken for the Little Dipper!',
+    stars: [
+      { id: 'aldebaran', name: 'Aldebaran', ra: 4.599, dec: 16.509, mag: 0.87, color: 'orange' },
+      { id: 'elnath', name: 'Elnath', ra: 5.438, dec: 28.608, mag: 1.65, color: 'blue' },
+      { id: 'zeta-tau', ra: 5.627, dec: 21.143, mag: 2.97, color: 'blue' },
+      { id: 'ain', ra: 4.477, dec: 19.18, mag: 3.53, color: 'orange' },
+      { id: 'hyadum1', ra: 4.33, dec: 15.628, mag: 3.65, color: 'orange' },
+      { id: 'alcyone', name: 'Pleiades', ra: 3.791, dec: 24.105, mag: 2.85, color: 'blue' },
+    ],
+    lines: [
+      [1, 3],
+      [3, 4],
+      [4, 0],
+      [0, 2],
+      [3, 5],
+    ],
+  },
+  {
+    id: 'gemini',
+    name: 'Gemini',
+    nickname: 'The Twins',
+    bestSeason: 'Winter',
+    difficulty: 'Easy',
+    shapeHint: 'Two side-by-side bright stars (Castor & Pollux) forming the "heads" of twin stick-figures standing above Orion.',
+    starHopTip: 'Draw a diagonal line from blue Rigel (Orion’s bottom-right foot) through red Betelgeuse (top-left shoulder) and keep going — you land right on Castor and golden Pollux.',
+    funFact: 'Castor looks like one star to your eye, but through a telescope it’s actually a wild 6-star system orbiting together!',
+    stars: [
+      { id: 'castor', name: 'Castor', ra: 7.577, dec: 31.888, mag: 1.58, color: 'white' },
+      { id: 'pollux', name: 'Pollux', ra: 7.755, dec: 28.026, mag: 1.16, color: 'orange' },
+      { id: 'alhena', name: 'Alhena', ra: 6.629, dec: 16.399, mag: 1.93, color: 'white' },
+      { id: 'wasat', ra: 7.335, dec: 21.982, mag: 3.5, color: 'white' },
+      { id: 'mebsuta', ra: 6.732, dec: 25.131, mag: 3.06, color: 'yellow' },
+      { id: 'tejat', ra: 6.383, dec: 22.514, mag: 2.87, color: 'red' },
+    ],
+    lines: [
+      [0, 1],
+      [0, 4],
+      [4, 5],
+      [1, 3],
+      [3, 2],
+    ],
+  },
+  {
+    id: 'auriga',
+    name: 'Auriga',
+    nickname: 'The Charioteer (Capella)',
+    bestSeason: 'Winter',
+    difficulty: 'Easy',
+    shapeHint: 'A bright pentagon (home-plate shape) high above Orion, crowned by brilliant golden-yellow Capella.',
+    starHopTip: 'Look straight up from Orion toward the top of the sky — the brightest warm-gold star overhead in winter is Capella.',
+    funFact: 'Capella is the 6th-brightest star in the entire night sky and is actually a pair of giant yellow suns orbiting each other.',
+    stars: [
+      { id: 'capella', name: 'Capella', ra: 5.278, dec: 45.998, mag: 0.08, color: 'yellow' },
+      { id: 'menkalinan', name: 'Menkalinan', ra: 5.992, dec: 44.947, mag: 1.9, color: 'white' },
+      { id: 'theta-aur', ra: 5.995, dec: 37.213, mag: 2.65, color: 'white' },
+      { id: 'elnath-aur', ra: 5.438, dec: 28.608, mag: 1.65, color: 'blue' },
+      { id: 'hassaleh', ra: 4.95, dec: 33.166, mag: 2.69, color: 'orange' },
+    ],
+    lines: [
+      [0, 1],
+      [1, 2],
+      [2, 3],
+      [3, 4],
+      [4, 0],
+    ],
+  },
+  {
+    id: 'perseus',
+    name: 'Perseus',
+    nickname: 'The Hero',
+    bestSeason: 'Autumn',
+    difficulty: 'Medium',
+    shapeHint: 'A curved Y-shaped arc of stars sweeping down from Cassiopeia toward the Pleiades.',
+    starHopTip: 'Start at Cassiopeia’s "W" and follow its left point downward toward Capella and the Pleiades — bright yellow Mirfak marks Perseus’s chest.',
+    funFact: 'Every August, the famous Perseid meteor shower appears to radiate right out of this constellation.',
+    stars: [
+      { id: 'mirfak', name: 'Mirfak', ra: 3.405, dec: 49.861, mag: 1.79, color: 'yellow' },
+      { id: 'algol', name: 'Algol', ra: 3.136, dec: 40.956, mag: 2.12, color: 'blue' },
+      { id: 'delta-per', ra: 3.715, dec: 47.788, mag: 3.01, color: 'blue' },
+      { id: 'eps-per', ra: 3.964, dec: 40.01, mag: 2.9, color: 'blue' },
+      { id: 'zeta-per', ra: 3.902, dec: 31.884, mag: 2.84, color: 'blue' },
+      { id: 'gamma-per', ra: 3.08, dec: 53.506, mag: 2.91, color: 'yellow' },
+    ],
+    lines: [
+      [5, 0],
+      [0, 2],
+      [2, 3],
+      [3, 4],
+      [0, 1],
+    ],
+  },
+  {
+    id: 'leo',
+    name: 'Leo',
+    nickname: 'The Lion',
+    bestSeason: 'Spring',
+    difficulty: 'Easy',
+    shapeHint: 'A backwards question mark (the Lion’s head & mane, called the Sickle) with bright Regulus at the dot, plus a triangle tail behind it.',
+    starHopTip: 'Use the Big Dipper’s bowl like a leaky bucket — drop straight down out of the bottom of the bowl (the opposite way from Polaris) to land right on Leo’s back!',
+    funFact: 'Regulus spins so ridiculously fast (once every 16 hours) that it bulges out at its equator like a squashed pumpkin.',
+    stars: [
+      { id: 'regulus', name: 'Regulus', ra: 10.14, dec: 11.967, mag: 1.36, color: 'blue' },
+      { id: 'eta-leo', ra: 10.122, dec: 16.763, mag: 3.48, color: 'white' },
+      { id: 'algieba', name: 'Algieba', ra: 10.333, dec: 19.842, mag: 2.01, color: 'orange' },
+      { id: 'adhafera', ra: 10.278, dec: 23.417, mag: 3.44, color: 'white' },
+      { id: 'rasalas', ra: 9.879, dec: 26.007, mag: 3.88, color: 'orange' },
+      { id: 'zosma', ra: 11.235, dec: 20.524, mag: 2.56, color: 'white' },
+      { id: 'chertan', ra: 11.237, dec: 15.43, mag: 3.34, color: 'white' },
+      { id: 'denebola', name: 'Denebola', ra: 11.818, dec: 14.572, mag: 2.14, color: 'white' },
+    ],
+    lines: [
+      [0, 1],
+      [1, 2],
+      [2, 3],
+      [3, 4],
+      [2, 5],
+      [0, 6],
+      [5, 7],
+      [6, 7],
+      [5, 6],
+    ],
+  },
+  {
+    id: 'bootes',
+    name: 'Boötes',
+    nickname: 'The Kite (Arcturus)',
+    bestSeason: 'Spring',
+    difficulty: 'Easy',
+    shapeHint: 'A giant kite or ice-cream cone anchored at the bottom point by brilliant orange-gold Arcturus.',
+    starHopTip: 'Remember the classic sky rhyme: "Follow the arc of the Big Dipper’s handle to Arcturus!"',
+    funFact: 'Arcturus is the brightest star in the northern half of the sky and glows a distinct warm apricot color.',
+    stars: [
+      { id: 'arcturus', name: 'Arcturus', ra: 14.261, dec: 19.182, mag: -0.05, color: 'orange' },
+      { id: 'izar', ra: 14.75, dec: 27.074, mag: 2.35, color: 'orange' },
+      { id: 'delta-boo', ra: 15.258, dec: 33.315, mag: 3.46, color: 'yellow' },
+      { id: 'nekkar', ra: 15.032, dec: 40.391, mag: 3.49, color: 'yellow' },
+      { id: 'seginus', ra: 14.535, dec: 38.308, mag: 3.04, color: 'white' },
+      { id: 'muphrid', ra: 13.911, dec: 18.398, mag: 2.68, color: 'yellow' },
+    ],
+    lines: [
+      [0, 1],
+      [1, 2],
+      [2, 3],
+      [3, 4],
+      [4, 0],
+      [0, 5],
+    ],
+  },
+  {
+    id: 'virgo',
+    name: 'Virgo',
+    nickname: 'The Maiden (Spica)',
+    bestSeason: 'Spring',
+    difficulty: 'Medium',
+    shapeHint: 'A sprawling Y-shaped constellation highlighted by piercing blue-white Spica.',
+    starHopTip: '"Arc to Arcturus, then SPEED ON to Spica!" — keep curving past orange Arcturus in the same direction to find bright blue Spica.',
+    funFact: 'The bowl of Virgo holds the Virgo Cluster — over 1,300 distant galaxies packed into one patch of sky.',
+    stars: [
+      { id: 'spica', name: 'Spica', ra: 13.42, dec: -11.161, mag: 0.98, color: 'blue' },
+      { id: 'porrima', ra: 12.694, dec: -1.45, mag: 2.74, color: 'white' },
+      { id: 'vindemiatrix', ra: 13.036, dec: 10.959, mag: 2.85, color: 'yellow' },
+      { id: 'heze', ra: 13.578, dec: -0.596, mag: 3.38, color: 'white' },
+      { id: 'auva', ra: 12.927, dec: 3.398, mag: 3.39, color: 'red' },
+    ],
+    lines: [
+      [0, 1],
+      [0, 3],
+      [1, 4],
+      [4, 2],
+      [4, 3],
+    ],
+  },
+  {
+    id: 'lyra',
+    name: 'Lyra',
+    nickname: 'The Harp (Vega)',
+    bestSeason: 'Summer',
+    difficulty: 'Easy',
+    shapeHint: 'A tiny, neat parallelogram hanging right off dazzling blue-white Vega — one corner of the Summer Triangle.',
+    starHopTip: 'In summer and early autumn, look high overhead for the brightest blue-white diamond up there — that’s Vega!',
+    funFact: 'Because Earth’s axis slowly wobbles over 26,000 years, bright Vega will replace Polaris as our North Star in about 12,000 years.',
+    stars: [
+      { id: 'vega', name: 'Vega', ra: 18.616, dec: 38.784, mag: 0.03, color: 'blue' },
+      { id: 'eps-lyr', ra: 18.739, dec: 39.613, mag: 4.67, color: 'white' },
+      { id: 'zeta-lyr', ra: 18.746, dec: 37.605, mag: 4.34, color: 'white' },
+      { id: 'sheliak', ra: 18.835, dec: 33.363, mag: 3.52, color: 'blue' },
+      { id: 'sulafat', ra: 18.982, dec: 32.69, mag: 3.25, color: 'blue' },
+      { id: 'delta-lyr', ra: 18.908, dec: 36.899, mag: 4.22, color: 'red' },
+    ],
+    lines: [
+      [0, 1],
+      [0, 2],
+      [1, 2],
+      [2, 3],
+      [3, 4],
+      [4, 5],
+      [5, 2],
+    ],
+  },
+  {
+    id: 'cygnus',
+    name: 'Cygnus',
+    nickname: 'The Swan / Northern Cross',
+    bestSeason: 'Summer',
+    difficulty: 'Easy',
+    shapeHint: 'A huge, unmistakable cross gliding straight down the Milky Way, with bright Deneb at its tail.',
+    starHopTip: 'Find bright Vega, then jump about 2.5 fists east/left to Deneb — the top of the giant Northern Cross.',
+    funFact: 'Deneb is one of the most luminous stars visible to the naked eye — roughly 200,000 times brighter than our Sun!',
+    stars: [
+      { id: 'deneb', name: 'Deneb', ra: 20.691, dec: 45.28, mag: 1.25, color: 'white' },
+      { id: 'sadr', name: 'Sadr', ra: 20.37, dec: 40.257, mag: 2.23, color: 'yellow' },
+      { id: 'albireo', name: 'Albireo', ra: 19.512, dec: 27.96, mag: 3.05, color: 'orange' },
+      { id: 'gienah-cyg', ra: 20.77, dec: 33.97, mag: 2.48, color: 'orange' },
+      { id: 'fawaris', ra: 19.75, dec: 45.131, mag: 2.86, color: 'blue' },
+    ],
+    lines: [
+      [0, 1],
+      [1, 2],
+      [4, 1],
+      [1, 3],
+    ],
+  },
+  {
+    id: 'aquila',
+    name: 'Aquila',
+    nickname: 'The Eagle (Altair)',
+    bestSeason: 'Summer',
+    difficulty: 'Easy',
+    shapeHint: 'A kite/diamond eagle centered on bright Altair, closely flanked on each side by two smaller "wingman" stars in a neat line.',
+    starHopTip: 'Altair forms the southern tip of the giant Summer Triangle alongside Vega and Deneb.',
+    funFact: 'Altair is one of our closest bright star neighbors at just 16.7 light-years away.',
+    stars: [
+      { id: 'altair', name: 'Altair', ra: 19.846, dec: 8.868, mag: 0.76, color: 'white' },
+      { id: 'tarazed', ra: 19.771, dec: 10.613, mag: 2.72, color: 'orange' },
+      { id: 'alshain', ra: 19.922, dec: 6.407, mag: 3.71, color: 'yellow' },
+      { id: 'okab', ra: 19.09, dec: 13.863, mag: 2.99, color: 'white' },
+      { id: 'theta-aql', ra: 20.188, dec: -0.821, mag: 3.24, color: 'blue' },
+      { id: 'lambda-aql', ra: 19.104, dec: -4.883, mag: 3.43, color: 'blue' },
+    ],
+    lines: [
+      [1, 0],
+      [0, 2],
+      [1, 3],
+      [2, 4],
+      [0, 5],
+    ],
+  },
+  {
+    id: 'scorpius',
+    name: 'Scorpius',
+    nickname: 'The Scorpion (Antares)',
+    bestSeason: 'Summer',
+    difficulty: 'Easy',
+    shapeHint: 'One of the few constellations that actually looks like its name — a giant curved fishhook ("Maui’s Hook") with ruby-red Antares at its heart.',
+    starHopTip: 'On warm summer evenings in Arkansas, look low toward the South — glowing red Antares and the curving scorpion tail skim right above the southern trees.',
+    funFact: 'Antares literally means "Rival of Mars" because its deep red color often fools stargazers into thinking it’s the Red Planet.',
+    stars: [
+      { id: 'antares', name: 'Antares', ra: 16.49, dec: -26.432, mag: 0.96, color: 'red' },
+      { id: 'dschubba', ra: 16.006, dec: -22.622, mag: 2.29, color: 'blue' },
+      { id: 'acrab', ra: 16.091, dec: -19.805, mag: 2.56, color: 'blue' },
+      { id: 'larawag', ra: 16.836, dec: -34.293, mag: 2.29, color: 'orange' },
+      { id: 'sargas', ra: 17.622, dec: -42.998, mag: 1.86, color: 'yellow' },
+      { id: 'shaula', name: 'Shaula', ra: 17.56, dec: -37.104, mag: 1.62, color: 'blue' },
+    ],
+    lines: [
+      [2, 1],
+      [1, 0],
+      [0, 3],
+      [3, 4],
+      [4, 5],
+    ],
+  },
+  {
+    id: 'pegasus',
+    name: 'Pegasus',
+    nickname: 'The Great Square',
+    bestSeason: 'Autumn',
+    difficulty: 'Easy',
+    shapeHint: 'A giant, almost empty diamond/square of 4 evenly bright stars spanning roughly 1.5 fists wide.',
+    starHopTip: 'Look high in the autumn sky south of Cassiopeia’s "W" — the huge open square stands out right away because almost no bright stars sit inside it.',
+    funFact: 'The Great Square of Pegasus is a classic sky-darkness test: under city lights you see 0 stars inside it, while in rural Arkansas you can count 10+!',
+    stars: [
+      { id: 'markab', name: 'Markab', ra: 23.079, dec: 15.205, mag: 2.49, color: 'blue' },
+      { id: 'scheat', name: 'Scheat', ra: 23.063, dec: 28.083, mag: 2.44, color: 'red' },
+      { id: 'algenib', name: 'Algenib', ra: 0.221, dec: 15.184, mag: 2.83, color: 'blue' },
+      { id: 'alpheratz', name: 'Alpheratz', ra: 0.14, dec: 29.091, mag: 2.07, color: 'blue' },
+      { id: 'enif', name: 'Enif', ra: 21.736, dec: 9.875, mag: 2.38, color: 'orange' },
+    ],
+    lines: [
+      [0, 1],
+      [1, 3],
+      [3, 2],
+      [2, 0],
+      [0, 4],
+    ],
+  },
+  {
+    id: 'andromeda',
+    name: 'Andromeda',
+    nickname: 'The Princess & Galaxy',
+    bestSeason: 'Autumn',
+    difficulty: 'Medium',
+    shapeHint: 'Two gentle diverging chains of stars streaming eastward off the top-left corner of the Great Square of Pegasus.',
+    starHopTip: 'Find the top-left corner of Pegasus’s Great Square (Alpheratz), hop 2 stars east to Mirach, then hop 2 faint stars north — on dark Arkansas nights, the fuzzy smudge there is the Andromeda Galaxy!',
+    funFact: 'The Andromeda Galaxy (M31) is 2.5 million light-years away — the farthest object you can see with your bare eyes!',
+    stars: [
+      { id: 'alpheratz-and', name: 'Alpheratz', ra: 0.14, dec: 29.091, mag: 2.07, color: 'blue' },
+      { id: 'mirach', name: 'Mirach', ra: 1.162, dec: 35.621, mag: 2.07, color: 'red' },
+      { id: 'almach', name: 'Almach', ra: 2.065, dec: 42.33, mag: 2.1, color: 'orange' },
+      { id: 'delta-and', ra: 0.656, dec: 30.861, mag: 3.27, color: 'orange' },
+      { id: 'mu-and', ra: 0.946, dec: 38.499, mag: 3.86, color: 'white' },
+    ],
+    lines: [
+      [0, 3],
+      [3, 1],
+      [1, 2],
+      [1, 4],
+    ],
+  },
+];
+
+interface GuideStarMeta {
+  name: string;
+  constellation: string;
+  ra: number;
+  dec: number;
+  mag: number;
+  color: SkyStar['color'];
+  tip: string;
+}
+
+const BRIGHT_GUIDE_STARS: GuideStarMeta[] = [
+  { name: 'Sirius', constellation: 'Canis Major', ra: 6.752, dec: -16.716, mag: -1.46, color: 'blue', tip: 'Brightest star in the entire night sky — follow Orion’s 3-star belt down-left.' },
+  { name: 'Arcturus', constellation: 'Boötes', ra: 14.261, dec: 19.182, mag: -0.05, color: 'orange', tip: 'Follow the curve ("arc") of the Big Dipper’s handle straight to this glowing orange beacon.' },
+  { name: 'Vega', constellation: 'Lyra', ra: 18.616, dec: 38.784, mag: 0.03, color: 'blue', tip: 'Blazing blue-white anchor of the Summer Triangle; rides near the top of the summer sky.' },
+  { name: 'Capella', constellation: 'Auriga', ra: 5.278, dec: 45.998, mag: 0.08, color: 'yellow', tip: 'Warm golden star riding high above Orion on winter evenings.' },
+  { name: 'Rigel', constellation: 'Orion', ra: 5.242, dec: -8.202, mag: 0.18, color: 'blue', tip: 'Dazzling blue-white star marking Orion’s lower-right knee/foot below the Belt.' },
+  { name: 'Procyon', constellation: 'Canis Minor', ra: 7.655, dec: 5.225, mag: 0.34, color: 'yellow', tip: 'Forms the bright "Winter Triangle" with Betelgeuse and Sirius.' },
+  { name: 'Betelgeuse', constellation: 'Orion', ra: 5.919, dec: 7.407, mag: 0.45, color: 'red', tip: 'Unmistakable orange-red supergiant at Orion’s upper-left shoulder.' },
+  { name: 'Altair', constellation: 'Aquila', ra: 19.846, dec: 8.868, mag: 0.76, color: 'white', tip: 'Southern tip of the Summer Triangle, framed closely by two smaller companion stars.' },
+  { name: 'Aldebaran', constellation: 'Taurus', ra: 4.599, dec: 16.509, mag: 0.87, color: 'orange', tip: 'Follow Orion’s Belt up-right to spot the fiery orange eye of Taurus the Bull.' },
+  { name: 'Antares', constellation: 'Scorpius', ra: 16.49, dec: -26.432, mag: 0.96, color: 'red', tip: 'Glowing ruby-red heart of Scorpius skimming above Arkansas’s southern horizon in summer.' },
+  { name: 'Spica', constellation: 'Virgo', ra: 13.42, dec: -11.161, mag: 0.98, color: 'blue', tip: 'Continue past Arcturus ("arc to Arcturus, speed on to Spica") to hit this crisp blue star.' },
+  { name: 'Pollux', constellation: 'Gemini', ra: 7.755, dec: 28.026, mag: 1.16, color: 'orange', tip: 'Brighter golden twin paired right next to Castor above Orion.' },
+  { name: 'Deneb', constellation: 'Cygnus', ra: 20.691, dec: 45.28, mag: 1.25, color: 'white', tip: 'Tail of Cygnus the Swan and the top star of the giant Northern Cross.' },
+  { name: 'Regulus', constellation: 'Leo', ra: 10.14, dec: 11.967, mag: 1.36, color: 'blue', tip: 'Bottom dot of the backwards question mark forming Leo the Lion’s head.' },
+  { name: 'Polaris (North Star)', constellation: 'Ursa Minor', ra: 2.53, dec: 89.264, mag: 1.97, color: 'yellow', tip: 'Always due North, ~3.5 fists up from Arkansas — trace the Big Dipper’s two front bowl stars straight to it.' },
+];
+
+/** Resolve a target Date in Arkansas Central Time (America/Chicago) for a viewing preset */
+export function resolveTargetDate(preset: SkyTimePreset, now: Date = new Date()): Date {
+  if (preset === 'now') return now;
+
+  // Read current local wall clock in America/Chicago
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Chicago',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+
+  const curHour = Number(parts.find((p) => p.type === 'hour')?.value ?? '12');
+  const curMin = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
+
+  let targetHour = 21;
+  if (preset === 'midnight') targetHour = 24;
+  if (preset === 'predawn_5am') targetHour = 29; // 5 AM tomorrow morning
+
+  // If it's currently between midnight and 4 AM and user selects "Tonight 9 PM", use next 9 PM;
+  // if user selects "Pre-Dawn 5 AM" at 2 AM, use upcoming 5 AM (3 hours ahead).
+  let deltaHours = targetHour - (curHour + curMin / 60);
+  if (preset === 'predawn_5am' && curHour < 5) {
+    deltaHours = 5 - (curHour + curMin / 60);
+  } else if (preset === 'midnight' && curHour < 3) {
+    deltaHours = 0; // already near midnight
+  } else if (preset === 'tonight_9pm' && curHour >= 21) {
+    deltaHours = 21 - (curHour + curMin / 60);
+  }
+
+  return new Date(now.getTime() + deltaHours * 3_600_000);
+}
+
+export function formatCtTimeLabel(date: Date): string {
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Chicago',
+      weekday: 'short',
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      timeZoneName: 'short',
+    }).format(date);
+  } catch {
+    return date.toLocaleString();
+  }
+}
+
+export function isCurrentlyDarkInArkansas(lat = 34.7465, lon = -92.2896, now: Date = new Date()): boolean {
+  return computeSunPosition(now, lat, lon).alt < -4;
+}
+
+export function computeNightSkySnapshot(
+  lat: number,
+  lon: number,
+  preset: SkyTimePreset,
+  now: Date = new Date()
+): NightSkySnapshot {
+  const targetDate = resolveTargetDate(preset, now);
+  const lst = localSiderealTimeDeg(targetDate, lon);
+  const sun = computeSunPosition(targetDate, lat, lon);
+  const moon = computeMoonInfo(targetDate, lat, lon);
+
+  const constellations: VisibleConstellation[] = [];
+
+  for (const def of ARKANSAS_CONSTELLATIONS) {
+    const projected: ProjectedStar[] = def.stars.map((s) => {
+      const { alt, az } = equatorialToHorizontal(s.ra, s.dec, lat, lst);
+      return {
+        id: s.id,
+        name: s.name,
+        mag: s.mag,
+        color: s.color ?? 'white',
+        alt,
+        az,
+        visible: alt >= 3,
+      };
+    });
+
+    const aboveCount = projected.filter((s) => s.alt >= 8).length;
+    if (aboveCount < Math.ceil(projected.length * 0.55)) continue;
+
+    // Circular mean for Azimuth + arithmetic mean for Altitude
+    let sinAz = 0;
+    let cosAz = 0;
+    let sumAlt = 0;
+    let bestStar = def.stars[0];
+    for (let i = 0; i < projected.length; i++) {
+      const p = projected[i];
+      sinAz += Math.sin(p.az * DEG2RAD);
+      cosAz += Math.cos(p.az * DEG2RAD);
+      sumAlt += p.alt;
+      if (def.stars[i].mag < bestStar.mag) bestStar = def.stars[i];
+    }
+
+    const centerAlt = sumAlt / projected.length;
+    if (centerAlt < 13) continue; // Keep clear of Arkansas trees & hills
+    const centerAz = normDeg(Math.atan2(sinAz, cosAz) * RAD2DEG);
+    const compass = azToCompass(centerAz);
+    const compassFull = azToCompassFull(centerAz);
+    const fistsUp = altToFists(centerAlt);
+    const heightLabel = altToHeightLabel(centerAlt);
+
+    const howToFind =
+      centerAlt >= 75
+        ? `Tilt your head nearly straight up overhead (~${fistsUp} fists above the ${compassFull} horizon). ${def.shapeHint}`
+        : `Face ${compassFull} (${compass}) and hold your closed fist at arm’s length about ${fistsUp} ${
+            fistsUp === 1 ? 'fist' : 'fists'
+          } (${Math.round(centerAlt)}°) above the horizon. ${def.shapeHint}`;
+
+    // Rank by ease + elevation + brightest star prominence
+    const elevationBonus = Math.min(40, centerAlt * 0.7);
+    const brightnessBonus = (2.5 - Math.min(2.5, bestStar.mag)) * 12;
+    const easyBonus = def.difficulty === 'Easy' ? 14 : 0;
+    const visibilityRank = elevationBonus + brightnessBonus + easyBonus;
+
+    constellations.push({
+      def,
+      centerAlt,
+      centerAz,
+      compass,
+      compassFull,
+      fistsUp,
+      heightLabel,
+      visibilityRank,
+      isHigh: centerAlt >= 35,
+      howToFind,
+      brightestStarName: bestStar.name ?? def.name,
+      brightestStarMag: bestStar.mag,
+      stars: projected,
+      lines: def.lines,
+    });
+  }
+
+  constellations.sort((a, b) => b.visibilityRank - a.visibilityRank);
+
+  const guideStars: GuideStar[] = [];
+  for (const s of BRIGHT_GUIDE_STARS) {
+    const { alt, az } = equatorialToHorizontal(s.ra, s.dec, lat, lst);
+    if (alt < 10) continue;
+    guideStars.push({
+      name: s.name,
+      constellation: s.constellation,
+      mag: s.mag,
+      color: s.color ?? 'white',
+      colorLabel: colorToLabel(s.color),
+      alt,
+      az,
+      compass: azToCompass(az),
+      compassFull: azToCompassFull(az),
+      fistsUp: altToFists(alt),
+      heightLabel: altToHeightLabel(alt),
+      tip: s.tip,
+    });
+  }
+  guideStars.sort((a, b) => a.mag - b.mag);
+
+  return {
+    targetDate,
+    timeLabelCt: formatCtTimeLabel(targetDate),
+    isSunUp: sun.alt > -4,
+    sunAlt: sun.alt,
+    lat,
+    lon,
+    moon,
+    constellations,
+    guideStars,
+  };
+}
+
+/** Project (alt, az) onto a circular zenith-centered sky dome SVG (East left, West right when looking up) */
+export function projectToSkyDome(
+  alt: number,
+  az: number,
+  cx: number,
+  cy: number,
+  radius: number
+): { x: number; y: number } {
+  const r = (Math.max(0, 90 - Math.max(0, alt)) / 90) * radius;
+  const azRad = az * DEG2RAD;
+  return {
+    x: cx - r * Math.sin(azRad),
+    y: cy - r * Math.cos(azRad),
+  };
+}

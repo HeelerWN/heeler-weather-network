@@ -259,12 +259,12 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
         "Real-time Arkansas wildfire danger tracking combining NOAA SPC Fire Weather outlooks, surface wind and humidity forecasts, live Air Quality Index (AQI) smoke monitors, and active Red Flag Warnings.",
     },
     "/space-weather": {
-      title: "Arkansas Space Weather, Solar Storms & Aurora Forecast — Heeler Weather Network",
+      title: "Arkansas Space Weather, Aurora & Night Sky Star Guide — Heeler Weather Network",
       description:
-        "Plain-English Arkansas space weather briefing powered by live NOAA SWPC solar wind, Kp index, G/R/S storm scales, GOES-19 SUVI sun imagery, OVATION aurora oval map, and Arkansas Northern Lights viewing odds.",
-      h1: "Arkansas Space Weather, Solar Storms & Aurora Forecast",
+        "Plain-English Arkansas space weather briefing (live NOAA SWPC Kp, G/R/S scales, GOES-19 SUVI sun photos, OVATION aurora map) plus an interactive Arkansas night-sky star dome & constellation finder.",
+      h1: "Arkansas Space Weather, Aurora & Night Sky Guide",
       intro:
-        "Live NOAA Space Weather Prediction Center geomagnetic storm (G), radio blackout (R), and radiation storm (S) scales translated into plain-English Arkansas impacts — including Northern Lights viewing odds, live GOES-19 SUVI sun photos, and the OVATION aurora map.",
+        "Live NOAA Space Weather Prediction Center geomagnetic storm (G), radio blackout (R), and radiation storm (S) scales translated into plain-English Arkansas impacts — plus tonight's interactive Arkansas star dome, visible constellations, brightest guide stars, and Moon phase.",
     },
     "/about": {
       title: "About Heeler Weather Network — Open-Data Arkansas AI Weather",
