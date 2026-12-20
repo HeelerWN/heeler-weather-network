@@ -223,7 +223,8 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [simElapsedSec, setSimElapsedSec] = useState<number | null>(null);
   const [simPlaying, setSimPlaying] = useState<boolean>(false);
-  const [followSanta, setFollowSanta] = useState<boolean>(true);
+  const [followSanta, setFollowSanta] = useState<boolean>(false);
+  const fullWorldZoom = viewMode === 'phone' ? 1.25 : viewMode === 'tablet' ? 1.5 : 1.75;
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -262,14 +263,16 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
     return () => window.clearInterval(id);
   }, [simPlaying]);
 
-  // Initialize global Leaflet world map (100% FOSS OpenStreetMap)
+  // Initialize global Leaflet world map (100% FOSS OpenStreetMap) — starts zoomed out showing full world route
   useEffect(() => {
     if (!mapContainerRef.current || mapRef.current) return;
     const map = L.map(mapContainerRef.current, {
-      center: [30, -25],
-      zoom: viewMode === 'phone' ? 2 : 3,
-      minZoom: 2,
+      center: [25, 0],
+      zoom: fullWorldZoom,
+      minZoom: 1,
       maxZoom: 11,
+      zoomSnap: 0.25,
+      zoomDelta: 0.5,
       worldCopyJump: true,
       zoomControl: true,
     });
@@ -572,7 +575,7 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
               type="button"
               onClick={() => {
                 setFollowSanta(false);
-                mapRef.current?.setView([20, 0], viewMode === 'phone' ? 2 : 2.5, { animate: true });
+                mapRef.current?.setView([25, 0], fullWorldZoom, { animate: true });
               }}
               className="px-2.5 py-1 rounded-lg text-xs font-semibold border bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 transition cursor-pointer"
             >
