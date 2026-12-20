@@ -483,5 +483,34 @@
     ],
     "source": "NOAA GOES-19 (GOES-East) ABI & GLM Operational Forecasting Guidance for Arkansas",
     "content": "Live GOES-19 (GOES-East) satellite imagery fills two critical short-range gaps that radar and global models miss across Arkansas: (1) Pre-storm convective initiation and severe intensification \u2014 rapid 15-minute Band 13 (10.3 um) cloud-top cooling (>=10\u00b0C drop), cold tops <= -50\u00b0C to -65\u00b0C (overshooting supercell cores), and a Geostationary Lightning Mapper (GLM) lightning jump (flash rate doubling in 5 min) frequently precede severe hail, damaging winds, or tornado warnings by 15\u201330 minutes; (2) Daytime temperature busts from trapped low stratus and river-valley fog (White River, Arkansas River Valley, Delta) detected via Band 13 minus Band 7 BTD and daytime Visible albedo, which can hold afternoon highs 2\u20135\u00b0F cooler than sunny model guidance. When GOES-19 thermal fire hotspots are active during dry or windy conditions, note elevated wildfire awareness alongside Arkansas Forestry burn bans. Never invent satellite features when live GOES notes are absent."
+  },
+  {
+    "id": "ar-seasonal-enso-climate",
+    "topic": "Arkansas 1-Month & 3-Month Seasonal Outlooks (ECMWF EC46, SEAS5, NOAA CPC & Pacific ENSO)",
+    "regimes": [
+      "seasonal",
+      "long-range",
+      "climate",
+      "enso",
+      "temperature",
+      "precip",
+      "drought",
+      "general"
+    ],
+    "source": "NOAA CPC ENSO Climatology / ECMWF EC46 & SEAS5 Arkansas Seasonal Guidance",
+    "content": "Monthly and 3-month seasonal outlooks describe broad temperature and precipitation odds rather than day-specific storms. Heeler's 1-Month outlook blends 51-member ECMWF EC46 (70%, 45-day sub-seasonal) with 51-member ECMWF SEAS5 (30%, 92-day seasonal), while the 3-Month outlook uses 51-member SEAS5 compared directly alongside Official NOAA CPC contours. Pacific ENSO (ONI) strongly shapes Arkansas seasons: El Ni\u00f1o (+0.5\u00b0C or higher) strengthens the southern subtropical jet, often favoring wetter and cloudier late-winter/early-spring periods across Arkansas while helping suppress extreme winter drought; La Ni\u00f1a (-0.5\u00b0C or lower) shifts the storm track north toward the Mid-South/Ohio Valley, frequently bringing milder southern Arkansas spells alongside active winter/spring severe-weather corridors; ENSO-Neutral leaves Arkansas governed more by shorter-range Arctic (AO/NAO) and Pacific (PNA/MJO) swings. Always state seasonal trends honestly in terms of odds and departures from 30-year Arkansas normals\u2014never predict specific storm dates or snow totals a month ahead."
+  },
+  {
+    "id": "ar-space-weather-aurora",
+    "topic": "NOAA SWPC Space Weather, Geomagnetic Storms & Arkansas Aurora Visibility (~33\u00b0N\u201336.5\u00b0N)",
+    "regimes": [
+      "space-weather",
+      "aurora",
+      "solar",
+      "geomagnetic",
+      "general"
+    ],
+    "source": "NOAA Space Weather Prediction Center (SWPC) Mid-Latitude Guidance",
+    "content": "Arkansas sits at mid-latitudes (~33\u00b0N to 36.5\u00b0N, geomagnetic ~43\u00b0N\u201347\u00b0N), so routine G1 (Kp 5) and G2 (Kp 6) geomagnetic storms almost never produce visible Northern Lights over Arkansas\u2014they remain confined to the northern US tier. Genuine Arkansas aurora viewing generally requires at least a G3 Strong storm (Kp 7+) with sustained southward interplanetary magnetic field (negative Bz <= -10 nT) and fast solar wind (>550 km/s) for a faint northern-horizon glow (best seen on camera from dark Ozark/rural north-facing horizons), while G4 Severe (Kp 8) to G5 Extreme (Kp 9) storms can bring vivid overhead red/green displays across the state. For daily life in Arkansas: G0\u2013G2 has zero noticeable impact on phones, power, or GPS; G3\u2013G5 can briefly affect precision agricultural RTK-GPS, HF/amateur radio, and prompt routine utility voltage monitoring, while normal consumer cell phones and household electronics remain unaffected."
   }
 ]

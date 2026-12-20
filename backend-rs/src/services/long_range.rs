@@ -1149,7 +1149,7 @@ async fn fetch_regional_synoptic_maps(
     key_day_offset: u8,
     days: &[LongRangeDayOutlook],
 ) -> (Vec<LongRangeMapSnapshot>, String) {
-    let cache_key = "lr_synoptic_grid_gfs:v2";
+    let cache_key = "lr_synoptic_grid_gfs:v3";
 
     let raw_grid_opt: Option<Value> = if let Some(cached) = cache.get_fresh::<Value>(cache_key) {
         Some(cached)
@@ -1163,7 +1163,7 @@ async fn fetch_regional_synoptic_maps(
             }
         }
         let url = format!(
-            "https://api.open-meteo.com/v1/gfs?latitude={}&longitude={}&hourly=geopotential_height_500hPa,wind_speed_500hPa,wind_direction_500hPa,temperature_850hPa,temperature_2m,precipitation&wind_speed_unit=kn&temperature_unit=fahrenheit&precipitation_unit=inch&forecast_days=14&timezone=UTC",
+            "https://api.open-meteo.com/v1/gfs?latitude={}&longitude={}&hourly=geopotential_height_500hPa,wind_speed_500hPa,wind_direction_500hPa,temperature_850hPa,temperature_2m,precipitation&wind_speed_unit=kn&temperature_unit=fahrenheit&precipitation_unit=inch&forecast_days=15&timezone=UTC",
             lats.join(","),
             lons.join(",")
         );
@@ -2627,11 +2627,12 @@ pub async fn build_seasonal_outlook(
     client: &Client,
     cfg: &AppConfig,
     cache: &CacheStore,
+    rag: &MeteorologyRag,
     simulate_ai_down: bool,
 ) -> Result<SeasonalOutlookResponse> {
     let now_utc = Utc::now();
     let (_, updated_at_label, _, _) = compute_update_schedule(now_utc);
-    let cache_key = format!("seasonal_outlook:v2:sim{}", if simulate_ai_down { 1 } else { 0 });
+    let cache_key = format!("seasonal_outlook:v3:sim{}", if simulate_ai_down { 1 } else { 0 });
     if let Some(cached) = cache.get_fresh::<SeasonalOutlookResponse>(&cache_key) {
         return Ok(cached);
     }
@@ -2897,44 +2898,80 @@ pub async fn build_seasonal_outlook(
         enso.season_label
     );
 
+    let fallback_briefing = format!(
+        "Over the next 30 days ({}), our ECMWF EC46 + SEAS5 seasonal ensemble leans {} ({:+.1}°F vs. normal) with {} ({:+}% vs. normal), compared alongside Official NOAA CPC ({} Temp / {} Precip). Over the full 3-month season ({}), SEAS5 leans {} ({:+.1}°F) with {} ({:+}%) under {} Pacific conditions (ONI {:+.2}°C).",
+        one_month.window_label,
+        one_month.temp_verdict.to_lowercase(),
+        one_month.temp_anomaly_f,
+        one_month.precip_verdict.to_lowercase(),
+        one_month.precip_anomaly_pct,
+        one_month.cpc_temp.category,
+        one_month.cpc_precip.category,
+        three_month.window_label,
+        three_month.temp_verdict.to_lowercase(),
+        three_month.temp_anomaly_f,
+        three_month.precip_verdict.to_lowercase(),
+        three_month.precip_anomaly_pct,
+        enso.phase,
+        enso.oni_c
+    );
+
     let mut eff_cfg = cfg.clone();
     if simulate_ai_down {
         eff_cfg.force_nws_failover = true;
     }
 
-    let (ai_briefing, ai_active, source_mode, fallback_reason) =
-        match crate::services::ai_analyst::synthesize_short_discussion(
-            client,
-            &eff_cfg,
-            "1-Month and 3-Month Seasonal Arkansas temperature and precipitation climate outlook",
-            &facts,
+    let (ai_briefing, ai_active, source_mode, fallback_reason) = if eff_cfg.force_nws_failover {
+        (
+            fallback_briefing,
+            false,
+            "nws_failover".to_string(),
+            Some("Seasonal AI summary in failover mode; displaying full EC46/SEAS5 + NOAA CPC climate data.".to_string()),
         )
-        .await
-        {
-            Ok(txt) => (txt, true, "heeler_ai".to_string(), None),
+    } else {
+        let rag_ctx = rag.retrieve_by_keywords(
+            &format!("Arkansas seasonal climate ENSO {} EC46 SEAS5 NOAA CPC", enso.phase),
+            2,
+        );
+        let sys_prompt = format!(
+            "You are the Lead Meteorologist for Heeler Weather Network covering Arkansas. \
+            Write 2 to 3 crisp, conversational, plain-English sentences summarizing the 1-Month and 3-Month seasonal outlook for Arkansas residents. \
+            Cover: (1) how our 1-Month ECMWF EC46+SEAS5 ensemble compares with the 3-Month SEAS5 outlook for Arkansas temperatures and rainfall, \
+            (2) how the current Pacific ENSO phase ({phase}, ONI {oni:+.2}°C) shapes the Arkansas storm track, and \
+            (3) whether our independent ECMWF ensemble agrees with or leans differently than Official NOAA CPC. \
+            Strict rules: Use ONLY the verified numbers provided. Speak in seasonal odds and broad trends—NEVER invent specific storm dates or snow totals. \
+            NEVER repeat raw key=value labels, NEVER start with 'Arkansas 1-Month', and NEVER use bullet lists.\n\
+            ARKANSAS SEASONAL CONTEXT:\n{rag_ctx}",
+            phase = enso.phase,
+            oni = enso.oni_c,
+            rag_ctx = rag_ctx
+        );
+        match crate::services::ai_analyst::synthesize_chat_briefing(client, &eff_cfg, &sys_prompt, &facts).await {
+            Ok(txt) => {
+                let cleaned = txt.trim().to_string();
+                let looks_like_echo = cleaned.len() < 40
+                    || cleaned.starts_with('-')
+                    || cleaned.contains("\n- ")
+                    || cleaned.starts_with("Arkansas 1-Month (");
+                if looks_like_echo {
+                    (
+                        fallback_briefing,
+                        false,
+                        "nws_failover".to_string(),
+                        Some("Seasonal AI returned non-narrative output; displaying deterministic summary.".to_string()),
+                    )
+                } else {
+                    (cleaned, true, "heeler_ai".to_string(), None)
+                }
+            }
             Err(e) => (
-                format!(
-                    "Over the next 30 days ({}), our ECMWF EC46 + SEAS5 seasonal ensemble leans {} ({:+.1}°F vs. normal) with {} ({:+}% vs. normal), compared alongside Official NOAA CPC ({} Temp / {} Precip). Over the full 3-month season ({}), SEAS5 leans {} ({:+.1}°F) with {} ({:+}%) under {} Pacific conditions (ONI {:+.2}°C).",
-                    one_month.window_label,
-                    one_month.temp_verdict.to_lowercase(),
-                    one_month.temp_anomaly_f,
-                    one_month.precip_verdict.to_lowercase(),
-                    one_month.precip_anomaly_pct,
-                    one_month.cpc_temp.category,
-                    one_month.cpc_precip.category,
-                    three_month.window_label,
-                    three_month.temp_verdict.to_lowercase(),
-                    three_month.temp_anomaly_f,
-                    three_month.precip_verdict.to_lowercase(),
-                    three_month.precip_anomaly_pct,
-                    enso.phase,
-                    enso.oni_c
-                ),
+                fallback_briefing,
                 false,
                 "nws_failover".to_string(),
                 Some(format!("Seasonal AI summary fallback ({}); displaying full EC46/SEAS5 + NOAA CPC climate data.", e)),
             ),
-        };
+        }
+    };
 
     let mut models_used = Vec::new();
     if ec46_arr.is_some() {

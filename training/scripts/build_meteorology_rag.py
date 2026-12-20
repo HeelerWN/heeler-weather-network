@@ -562,6 +562,41 @@ CURATED_PLAYBOOKS = [
             "features when live GOES notes are absent."
         ),
     },
+    {
+        "id": "ar-seasonal-enso-climate",
+        "topic": "Arkansas 1-Month & 3-Month Seasonal Outlooks (ECMWF EC46, SEAS5, NOAA CPC & Pacific ENSO)",
+        "regimes": ["seasonal", "long-range", "climate", "enso", "temperature", "precip", "drought", "general"],
+        "source": "NOAA CPC ENSO Climatology / ECMWF EC46 & SEAS5 Arkansas Seasonal Guidance",
+        "content": (
+            "Monthly and 3-month seasonal outlooks describe broad temperature and precipitation odds rather than "
+            "day-specific storms. Heeler's 1-Month outlook blends 51-member ECMWF EC46 (70%, 45-day sub-seasonal) with "
+            "51-member ECMWF SEAS5 (30%, 92-day seasonal), while the 3-Month outlook uses 51-member SEAS5 compared directly "
+            "alongside Official NOAA CPC contours. Pacific ENSO (ONI) strongly shapes Arkansas seasons: El Niño (+0.5°C or "
+            "higher) strengthens the southern subtropical jet, often favoring wetter and cloudier late-winter/early-spring "
+            "periods across Arkansas while helping suppress extreme winter drought; La Niña (-0.5°C or lower) shifts the "
+            "storm track north toward the Mid-South/Ohio Valley, frequently bringing milder southern Arkansas spells "
+            "alongside active winter/spring severe-weather corridors; ENSO-Neutral leaves Arkansas governed more by "
+            "shorter-range Arctic (AO/NAO) and Pacific (PNA/MJO) swings. Always state seasonal trends honestly in terms of "
+            "odds and departures from 30-year Arkansas normals—never predict specific storm dates or snow totals a month ahead."
+        ),
+    },
+    {
+        "id": "ar-space-weather-aurora",
+        "topic": "NOAA SWPC Space Weather, Geomagnetic Storms & Arkansas Aurora Visibility (~33°N–36.5°N)",
+        "regimes": ["space-weather", "aurora", "solar", "geomagnetic", "general"],
+        "source": "NOAA Space Weather Prediction Center (SWPC) Mid-Latitude Guidance",
+        "content": (
+            "Arkansas sits at mid-latitudes (~33°N to 36.5°N, geomagnetic ~43°N–47°N), so routine G1 (Kp 5) and G2 (Kp 6) "
+            "geomagnetic storms almost never produce visible Northern Lights over Arkansas—they remain confined to the "
+            "northern US tier. Genuine Arkansas aurora viewing generally requires at least a G3 Strong storm (Kp 7+) with "
+            "sustained southward interplanetary magnetic field (negative Bz <= -10 nT) and fast solar wind (>550 km/s) "
+            "for a faint northern-horizon glow (best seen on camera from dark Ozark/rural north-facing horizons), while "
+            "G4 Severe (Kp 8) to G5 Extreme (Kp 9) storms can bring vivid overhead red/green displays across the state. "
+            "For daily life in Arkansas: G0–G2 has zero noticeable impact on phones, power, or GPS; G3–G5 can briefly "
+            "affect precision agricultural RTK-GPS, HF/amateur radio, and prompt routine utility voltage monitoring, "
+            "while normal consumer cell phones and household electronics remain unaffected."
+        ),
+    },
 ]
 
 

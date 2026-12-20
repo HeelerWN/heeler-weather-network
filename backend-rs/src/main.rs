@@ -936,7 +936,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 // Pre-warm the 12-hour 1-Month (EC46+SEAS5) & 3-Month (SEAS5) Seasonal Outlook
                 if state
                     .cache
-                    .get_fresh::<models::SeasonalOutlookResponse>("seasonal_outlook:v2:sim0")
+                    .get_fresh::<models::SeasonalOutlookResponse>("seasonal_outlook:v3:sim0")
                     .map(|s| s.one_month.member_count == 0 || s.three_month.member_count == 0)
                     .unwrap_or(true)
                 {
@@ -944,12 +944,13 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         &state.http,
                         &state.cfg,
                         &state.cache,
+                        &state.rag,
                         false,
                     )
                     .await
                     {
                         if seas.one_month.member_count > 0 || seas.three_month.member_count > 0 {
-                            state.cache.set("seasonal_latest:v1", &seas, 172_800);
+                            state.cache.set("seasonal_latest:v2", &seas, 172_800);
                         }
                     }
                 }
@@ -3527,7 +3528,7 @@ async fn long_range_seasonal_handler(
     Query(q): Query<HomeQuery>,
 ) -> impl IntoResponse {
     let allow_simulate_down = !is_proxied_request(&headers) && q.simulate_ai_down;
-    let stale_key = "seasonal_latest:v1";
+    let stale_key = "seasonal_latest:v2";
 
     // Stale-While-Revalidate (<36h): return instant cached 1-Month & 3-Month outlook (only if real ensemble members are present),
     // and deduplicate 1 background refresh once it ages past 12 hours!
@@ -3557,6 +3558,7 @@ async fn long_range_seasonal_handler(
                                     &bg_state.http,
                                     &bg_state.cfg,
                                     &bg_state.cache,
+                                    &bg_state.rag,
                                     false,
                                 )
                                 .await
@@ -3578,6 +3580,7 @@ async fn long_range_seasonal_handler(
         &state.http,
         &state.cfg,
         &state.cache,
+        &state.rag,
         allow_simulate_down,
     )
     .await
@@ -4405,7 +4408,7 @@ async fn space_weather_handler(
             return (StatusCode::OK, Json(json!(cached)));
         }
     }
-    match services::space_weather::fetch_space_weather(&state.http, &state.cfg, allow_simulate_down).await {
+    match services::space_weather::fetch_space_weather(&state.http, &state.cfg, &state.rag, allow_simulate_down).await {
         Ok(resp) => {
             state.cache.set(cache_key, &resp, 900); // 15-min cache
             (StatusCode::OK, Json(json!(resp)))

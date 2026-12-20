@@ -10,6 +10,7 @@ use crate::models::{
     SpaceWeatherAlert, SpaceWeatherDayForecast, SpaceWeatherImpact, SpaceWeatherKpPoint,
     SpaceWeatherResponse, SpaceWeatherScale,
 };
+use crate::services::rag::MeteorologyRag;
 use crate::services::{ai_analyst, rate_limit};
 
 const SWPC_SCALES_URL: &str = "https://services.swpc.noaa.gov/products/noaa-scales.json";
@@ -252,6 +253,7 @@ fn kp_word(kp: f64) -> String {
 pub async fn fetch_space_weather(
     client: &Client,
     cfg: &AppConfig,
+    rag: &MeteorologyRag,
     simulate_ai_down: bool,
 ) -> Result<SpaceWeatherResponse> {
     let ua = &cfg.nws_user_agent;
@@ -508,12 +510,17 @@ pub async fn fetch_space_weather(
     let (ai_briefing, ai_active) = if simulate_ai_down || cfg.force_nws_failover {
         (fallback_briefing, false)
     } else {
-        let sys_prompt = "You are a friendly meteorologist for Heeler Weather Network covering Arkansas. \
+        let rag_ctx = rag.retrieve_by_keywords("space weather aurora Arkansas Kp Bz geomagnetic", 2);
+        let sys_prompt = format!(
+            "You are a friendly meteorologist for Heeler Weather Network covering Arkansas. \
             Write 2 to 3 concise, everyday plain-English sentences explaining today's space weather for Arkansas residents: \
             whether Northern Lights might be visible in Arkansas (remember Arkansas at ~35N usually needs Kp 7+ / G3-G5), \
             and what it means for GPS/farm equipment, radio, and the power grid. \
-            Strict rules: Use ONLY the verified NOAA SWPC facts provided. If current G/R/S are all 0 (Quiet), clearly state that GPS, radio, and Arkansas power grids have zero impacts right now (even if a minor G1 storm is in the 3-day outlook, mention it only as a future high-latitude watch). Never invent storms, dates, or probabilities. Never use bullet lists or repeat raw key=value labels.";
-        match ai_analyst::synthesize_chat_briefing(client, cfg, sys_prompt, &facts).await {
+            Strict rules: Use ONLY the verified NOAA SWPC facts provided. If current G/R/S are all 0 (Quiet), clearly state that GPS, radio, and Arkansas power grids have zero impacts right now (even if a minor G1 storm is in the 3-day outlook, mention it only as a future high-latitude watch). Never invent storms, dates, or probabilities. Never use bullet lists or repeat raw key=value labels.\n\
+            ARKANSAS SPACE WEATHER CONTEXT:\n{}",
+            rag_ctx
+        );
+        match ai_analyst::synthesize_chat_briefing(client, cfg, &sys_prompt, &facts).await {
             Ok(txt) => {
                 let cleaned = txt.trim().to_string();
                 let looks_like_echo = cleaned.len() < 30
