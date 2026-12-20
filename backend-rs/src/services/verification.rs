@@ -1,10 +1,10 @@
 use crate::cache::CacheStore;
 use crate::config::{find_location, LocationSpec};
 use crate::services::ensemble::{
-    central_utc_offset_hours, open_meteo_in_cooldown, prior_model_weight,
-    trip_open_meteo_cooldown_from_resp,
-    ENSEMBLE_MODELS,
+    central_utc_offset_hours, combine_daily_temp_shift, open_meteo_in_cooldown,
+    prior_model_weight, trip_open_meteo_cooldown_from_resp, ENSEMBLE_MODELS,
 };
+use crate::services::ml_mos::{MlMosAdjustment, MlMosEngine, MlMosInput};
 use chrono::{Duration as ChronoDuration, Utc};
 use reqwest::Client;
 use serde_json::Value;
@@ -33,9 +33,10 @@ pub async fn run_verification_cycle(
     client: &Client,
     cache: &CacheStore,
     user_agent: &str,
+    ml_mos: Option<&MlMosEngine>,
 ) -> (usize, usize) {
     let obs_logged = ingest_recent_ar_observations(client, cache, user_agent).await;
-    let fcsts_logged = log_head_to_head_forecasts(client, cache, user_agent).await;
+    let fcsts_logged = log_head_to_head_forecasts(client, cache, user_agent, ml_mos).await;
     info!(
         "Verification cycle complete: {} AR ASOS observations ingested, {} Day 1-3 head-to-head forecasts logged.",
         obs_logged, fcsts_logged
@@ -110,6 +111,7 @@ async fn log_head_to_head_forecasts(
     client: &Client,
     cache: &CacheStore,
     user_agent: &str,
+    ml_mos: Option<&MlMosEngine>,
 ) -> usize {
     let hubs: Vec<LocationSpec> = VERIFICATION_HUB_IDS
         .iter()
@@ -131,7 +133,7 @@ async fn log_head_to_head_forecasts(
         .join(",");
     let models_param = ENSEMBLE_MODELS.join(",");
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&models={}&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=4",
+        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&models={}&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,relative_humidity_2m_mean,wind_speed_10m_mean,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=4",
         lats, lons, models_param
     );
 
@@ -170,6 +172,15 @@ async fn log_head_to_head_forecasts(
                         let mut pop_den = 0.0;
                         let mut pcp_num = 0.0;
                         let mut pcp_den = 0.0;
+                        let mut rh_num = 0.0;
+                        let mut rh_den = 0.0;
+                        let mut wind_num = 0.0;
+                        let mut wind_den = 0.0;
+                        let mut wcode_sample: Option<u8> = None;
+                        let mut gfs_hi_opt: Option<f64> = None;
+                        let mut nbm_hi_opt: Option<f64> = None;
+                        let mut gfs_lo_opt: Option<f64> = None;
+                        let mut nbm_lo_opt: Option<f64> = None;
 
                         for m in ENSEMBLE_MODELS {
                             let hi = daily
@@ -196,8 +207,35 @@ async fn log_head_to_head_forecasts(
                                 .and_then(|v| v.as_f64())
                                 .filter(|v| v.is_finite())
                                 .unwrap_or(0.0);
+                            let rh_opt = daily
+                                .get(format!("relative_humidity_2m_mean_{}", m))
+                                .and_then(|a| a.as_array())
+                                .and_then(|a| a.get(d_idx))
+                                .and_then(|v| v.as_f64())
+                                .filter(|v| v.is_finite());
+                            let wind_opt = daily
+                                .get(format!("wind_speed_10m_mean_{}", m))
+                                .and_then(|a| a.as_array())
+                                .and_then(|a| a.get(d_idx))
+                                .and_then(|v| v.as_f64())
+                                .filter(|v| v.is_finite());
+                            if wcode_sample.is_none() {
+                                wcode_sample = daily
+                                    .get(format!("weather_code_{}", m))
+                                    .and_then(|a| a.as_array())
+                                    .and_then(|a| a.get(d_idx))
+                                    .and_then(|v| v.as_u64())
+                                    .map(|u| u as u8);
+                            }
 
                             if let (Some(hf), Some(lf)) = (hi, lo) {
+                                if m == "gfs_seamless" {
+                                    gfs_hi_opt = Some(hf);
+                                    gfs_lo_opt = Some(lf);
+                                } else if m == "ncep_nbm_conus" {
+                                    nbm_hi_opt = Some(hf);
+                                    nbm_lo_opt = Some(lf);
+                                }
                                 cache.upsert_verification_forecast(
                                     &loc.asos_station,
                                     &loc.id,
@@ -225,14 +263,70 @@ async fn log_head_to_head_forecasts(
                                 }
                                 pcp_num += pcp * wp;
                                 pcp_den += wp;
+                                if let Some(rv) = rh_opt {
+                                    rh_num += rv * wt;
+                                    rh_den += wt;
+                                }
+                                if let Some(wv) = wind_opt {
+                                    wind_num += wv * wt;
+                                    wind_den += wt;
+                                }
                             }
                         }
 
                         if hi_den > 0.0 && lo_den > 0.0 {
-                            let heeler_hi = (hi_num / hi_den) - adaptive.high_bias_corr_f;
-                            let heeler_lo = (lo_num / lo_den) - adaptive.low_bias_corr_f;
-                            let heeler_pop = if pop_den > 0.0 { pop_num / pop_den } else { 0.0 };
-                            let heeler_pcp = if pcp_den > 0.0 { pcp_num / pcp_den } else { 0.0 };
+                            let ens_hi = hi_num / hi_den;
+                            let ens_lo = lo_num / lo_den;
+                            let det_pop = if pop_den > 0.0 { pop_num / pop_den } else { 0.0 };
+                            let ens_pcp = if pcp_den > 0.0 { pcp_num / pcp_den } else { 0.0 };
+                            let rh_mean = if rh_den > 0.0 { (rh_num / rh_den).clamp(15.0, 100.0) } else { 65.0 };
+                            let wind_mean = if wind_den > 0.0 { (wind_num / wind_den).max(0.0) } else { 7.0 };
+                            let cloud_est = match wcode_sample.unwrap_or(1) {
+                                0 => 10.0,
+                                1 => 25.0,
+                                2 => 55.0,
+                                3 | 45 | 48 => 85.0,
+                                _ => 90.0,
+                            };
+                            let dew_est = (0.5 * (ens_hi + ens_lo)) - ((100.0 - rh_mean) / 5.0) * 1.8;
+
+                            let ml_adj = if let Some(mos) = ml_mos.filter(|m| m.is_active()) {
+                                let gfs_hi = gfs_hi_opt.unwrap_or(ens_hi);
+                                let nbm_hi = nbm_hi_opt.unwrap_or(ens_hi);
+                                let gfs_lo = gfs_lo_opt.unwrap_or(ens_lo);
+                                let nbm_lo = nbm_lo_opt.unwrap_or(ens_lo);
+                                let doy = chrono::NaiveDate::parse_from_str(target_date, "%Y-%m-%d")
+                                    .map(|d| chrono::Datelike::ordinal(&d))
+                                    .unwrap_or(180);
+                                mos.predict_daily_adjustments(&MlMosInput {
+                                    ens_high_f: ens_hi,
+                                    ens_low_f: ens_lo,
+                                    model_hi_spread_f: (nbm_hi - gfs_hi).abs(),
+                                    model_lo_spread_f: (nbm_lo - gfs_lo).abs(),
+                                    nbm_minus_gfs_hi_f: nbm_hi - gfs_hi,
+                                    nbm_minus_gfs_lo_f: nbm_lo - gfs_lo,
+                                    dewpoint_mean_f: dew_est,
+                                    rh_mean_pct: rh_mean,
+                                    wind_mean_mph: wind_mean,
+                                    cloud_cover_pct: cloud_est,
+                                    ens_precip_in: ens_pcp,
+                                    det_pop_pct: det_pop,
+                                    day_of_year: doy,
+                                    lat: loc.lat,
+                                    lon: loc.lon,
+                                    lead_day: d_idx,
+                                })
+                            } else {
+                                MlMosAdjustment::default()
+                            };
+
+                            let heeler_hi = ens_hi + combine_daily_temp_shift(adaptive.high_bias_corr_f, ml_adj.high_delta_f);
+                            let heeler_lo = ens_lo + combine_daily_temp_shift(adaptive.low_bias_corr_f, ml_adj.low_delta_f);
+                            let heeler_pop = ml_adj
+                                .calibrated_pop_pct
+                                .map(|p| 0.55 * det_pop + 0.45 * p)
+                                .unwrap_or(det_pop)
+                                .clamp(0.0, 100.0);
                             cache.upsert_verification_forecast(
                                 &loc.asos_station,
                                 &loc.id,
@@ -242,7 +336,7 @@ async fn log_head_to_head_forecasts(
                                 heeler_hi,
                                 heeler_lo,
                                 heeler_pop,
-                                heeler_pcp,
+                                ens_pcp,
                             );
                             logged += 1;
                         }

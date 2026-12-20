@@ -52,16 +52,18 @@ pub fn model_display_name(id: &str) -> &'static str {
 }
 
 /// Lead-time and variable-specific skill priors grounded in NOAA MDL & ECMWF AIFS/UKMO verification:
-/// - Hours 0-18: HRRR 3km + NBM 2.5km lead on mesoscale fronts & boundary layer
-/// - Days 2-7 Temps: Dual-AI (ECMWF AIFS + NOAA AI-GFS) + ECMWF IFS + UKMO + NBM lead on synoptic & 2m temp skill
-/// - Precip: Physics/NBM/HRRR/UKMO lead; AI models are down-weighted to prevent AI MSE blurring of storm peaks
+/// Lead-time-aware & verified-skill meteorological prior weights:
+/// - Hours 0-18: NOAA NBM 2.5km + HRRR/GFS 3km lead on mesoscale fronts & boundary layer
+/// - Days 1-3 Temps: NOAA NBM 2.5km (verified #1 in AR) + ECMWF IFS/AIFS anchor the center;
+///   higher-diurnal-bias global models (UKMO, AI-GFS) stay down-weighted until verified skill improves
+/// - Precip: Physics/NBM/HRRR/ECMWF lead; AI models stay down-weighted to prevent storm-peak blurring
 pub fn prior_model_weight(model: &str, lead_hours: usize, is_precip: bool) -> f64 {
     if is_precip {
         return match model {
-            "ncep_nbm_conus" => 1.40,
+            "ncep_nbm_conus" => 1.55,
             "gfs_seamless" => if lead_hours <= 36 { 1.35 } else { 1.05 },
-            "ecmwf_ifs025" => 1.25,
-            "ukmo_seamless" => 1.15,
+            "ecmwf_ifs025" => 1.30,
+            "ukmo_seamless" => 1.10,
             "icon_seamless" => 1.05,
             "gem_seamless" => 1.00,
             "ecmwf_aifs025_single" => 0.55,
@@ -72,41 +74,59 @@ pub fn prior_model_weight(model: &str, lead_hours: usize, is_precip: bool) -> f6
 
     if lead_hours <= 18 {
         match model {
-            "gfs_seamless" => 1.35,
-            "ncep_nbm_conus" => 1.25,
-            "gem_seamless" => 1.10,
+            "ncep_nbm_conus" => 1.85,
+            "gfs_seamless" => 1.25,
+            "ecmwf_ifs025" => 1.10,
             "ecmwf_aifs025_single" => 1.05,
-            "ncep_aigfs025" => 1.05,
-            "ecmwf_ifs025" => 1.00,
-            "ukmo_seamless" => 1.00,
-            "icon_seamless" => 0.95,
+            "gem_seamless" => 0.95,
+            "icon_seamless" => 0.90,
+            "ncep_aigfs025" => 0.65,
+            "ukmo_seamless" => 0.60,
             _ => 1.0,
         }
     } else if lead_hours <= 72 {
         match model {
-            "ecmwf_aifs025_single" => 1.35,
-            "ncep_aigfs025" => 1.25,
-            "ncep_nbm_conus" => 1.25,
+            "ncep_nbm_conus" => 2.20,
             "ecmwf_ifs025" => 1.20,
-            "ukmo_seamless" => 1.15,
-            "icon_seamless" => 1.05,
-            "gfs_seamless" => 1.00,
-            "gem_seamless" => 0.95,
+            "ecmwf_aifs025_single" => 1.20,
+            "icon_seamless" => 0.90,
+            "gem_seamless" => 0.80,
+            "gfs_seamless" => 0.75,
+            "ncep_aigfs025" => 0.55,
+            "ukmo_seamless" => 0.50,
             _ => 1.0,
         }
     } else {
         match model {
-            "ecmwf_aifs025_single" => 1.45,
-            "ncep_aigfs025" => 1.35,
-            "ecmwf_ifs025" => 1.30,
-            "ukmo_seamless" => 1.20,
-            "ncep_nbm_conus" => 1.20,
-            "icon_seamless" => 1.10,
-            "gfs_seamless" => 0.95,
-            "gem_seamless" => 0.90,
+            "ncep_nbm_conus" => 1.65,
+            "ecmwf_aifs025_single" => 1.40,
+            "ecmwf_ifs025" => 1.35,
+            "icon_seamless" => 1.00,
+            "ncep_aigfs025" => 0.85,
+            "gfs_seamless" => 0.85,
+            "ukmo_seamless" => 0.80,
+            "gem_seamless" => 0.80,
             _ => 1.0,
         }
     }
+}
+
+/// Safely combines exogenous 14-day adaptive bias correction (`bias_corr_f = forecast - actual`)
+/// with Arkansas LightGBM ML-MOS conditional delta (`ml_delta_f = actual - forecast`) without
+/// double-correcting when both push in the same direction.
+pub fn combine_daily_temp_shift(bias_corr_f: f64, ml_delta_f: f64) -> f64 {
+    let adapt_shift = -bias_corr_f; // positive means warm up forecast
+    let combined = if adapt_shift * ml_delta_f > 0.0 {
+        // Same sign: let the stronger term lead and add 45% of the secondary term to avoid overshoot
+        if adapt_shift.abs() >= ml_delta_f.abs() {
+            adapt_shift + 0.45 * ml_delta_f
+        } else {
+            ml_delta_f + 0.45 * adapt_shift
+        }
+    } else {
+        adapt_shift + ml_delta_f
+    };
+    combined.clamp(-4.5, 4.5)
 }
 
 /// Exact America/Chicago UTC offset evaluated at the exact UTC instant (-5 CDT / -6 CST).
@@ -461,25 +481,28 @@ pub async fn fetch_point_ensemble(
         let model_temp = read_series_at(hourly_obj, &format!("temperature_2m_{}", m), start_idx);
         let adapt_mult = adaptive.model_multipliers.get(m).copied().unwrap_or(1.0);
         let prior_short = prior_model_weight(m, 6, false);
+        let prior_day = prior_model_weight(m, 24, false);
 
         let (bias, obs_w) = match (model_temp, obs_temp) {
             (Some(mt), Some(ot)) => {
                 let b = mt - ot;
-                let w = 1.0 / (1.0 + b.abs() * 0.45);
+                // Gentle damping so a single nighttime reading never lets a weak global model hijack weights
+                let w = (1.0 / (1.0 + b.abs() * 0.25)).clamp(0.55, 1.0);
                 (Some(b), w)
             }
             (Some(_), None) => (None, 1.0),
             (None, _) => (None, 0.2),
         };
 
-        let eff_w = prior_short * obs_w * adapt_mult;
+        let eff_w_short = prior_short * obs_w * adapt_mult;
+        let eff_w_display = prior_day * adapt_mult;
         if let Some(b) = bias {
-            weighted_bias_sum += b * eff_w;
-            weight_sum += eff_w;
+            weighted_bias_sum += b * eff_w_short;
+            weight_sum += eff_w_short;
         }
         live_obs_weights.push(obs_w);
         adaptive_mults.push(adapt_mult);
-        display_weights.push(eff_w);
+        display_weights.push(eff_w_display);
         bias_entries.push(ModelBiasEntry {
             model: model_display_name(m).into(),
             current_temp_f: model_temp.map(|v| (v * 10.0).round() / 10.0),
@@ -500,7 +523,8 @@ pub async fn fetch_point_ensemble(
     };
 
     let weights_for = |lead_hours: usize, is_precip: bool| -> Vec<f64> {
-        let obs_blend = (1.0 - (lead_hours as f64 / 24.0)).clamp(0.0, 1.0);
+        // Live instantaneous ASOS reading only nudges Hours 0–18; Days 1–7 rely strictly on verified skill!
+        let obs_blend = (1.0 - (lead_hours as f64 / 18.0)).clamp(0.0, 1.0);
         ENSEMBLE_MODELS
             .iter()
             .enumerate()
@@ -759,13 +783,24 @@ pub async fn fetch_point_ensemble(
         let (mut hi_min_f, mut hi_max_f) = weighted_range_indexed(&highs, &w_temp, 1.5);
         let (mut lo_min_f, mut lo_max_f) = weighted_range_indexed(&lows, &w_temp, 1.5);
 
-        // Fuse true 133-member ensemble IQR (p25..p75) into temperature ranges for calibrated probabilistic spread
+        // Preserve our sharp NBM/adaptive-calibrated center while using true 133-member global ensemble IQR
+        // strictly to calibrate uncertainty spread width (prevents coarse 0.25°-0.5° global ensembles from
+        // re-injecting cold-high / warm-low diurnal bias into Arkansas forecasts).
         if let Some(e133) = ens_by_date.get(date_str) {
-            let ens_w = if d_idx == 0 { 0.25 } else { 0.40 };
-            hi_min_f = hi_min_f * (1.0 - ens_w) + e133.high_p25 * ens_w;
-            hi_max_f = hi_max_f * (1.0 - ens_w) + e133.high_p75 * ens_w;
-            lo_min_f = lo_min_f * (1.0 - ens_w) + e133.low_p25 * ens_w;
-            lo_max_f = lo_max_f * (1.0 - ens_w) + e133.low_p75 * ens_w;
+            let spread_w = if d_idx == 0 { 0.30 } else { 0.50 };
+            let hi_mid = 0.5 * (hi_min_f + hi_max_f);
+            let hi_half_det = 0.5 * (hi_max_f - hi_min_f);
+            let hi_half_ens = (0.5 * (e133.high_p75 - e133.high_p25)).clamp(1.0, 6.0);
+            let hi_half = (hi_half_det * (1.0 - spread_w) + hi_half_ens * spread_w).max(1.0);
+            hi_min_f = hi_mid - hi_half;
+            hi_max_f = hi_mid + hi_half;
+
+            let lo_mid = 0.5 * (lo_min_f + lo_max_f);
+            let lo_half_det = 0.5 * (lo_max_f - lo_min_f);
+            let lo_half_ens = (0.5 * (e133.low_p75 - e133.low_p25)).clamp(1.0, 6.0);
+            let lo_half = (lo_half_det * (1.0 - spread_w) + lo_half_ens * spread_w).max(1.0);
+            lo_min_f = lo_mid - lo_half;
+            lo_max_f = lo_mid + lo_half;
         }
 
         let day_h_start = d_idx * 24;
@@ -877,10 +912,12 @@ pub async fn fetch_point_ensemble(
             crate::services::ml_mos::MlMosAdjustment::default()
         };
 
-        let mut high_min = (hi_min_f - hi_corr + ml_adj.high_delta_f).round() as i32;
-        let mut high_max = ((hi_max_f - hi_corr + ml_adj.high_delta_f).round() as i32).max(high_min + 2);
-        let mut low_min = (lo_min_f - lo_corr + ml_adj.low_delta_f).round() as i32;
-        let mut low_max = ((lo_max_f - lo_corr + ml_adj.low_delta_f).round() as i32).max(low_min + 2);
+        let hi_shift = combine_daily_temp_shift(hi_corr, ml_adj.high_delta_f);
+        let lo_shift = combine_daily_temp_shift(lo_corr, ml_adj.low_delta_f);
+        let mut high_min = (hi_min_f + hi_shift).round() as i32;
+        let mut high_max = ((hi_max_f + hi_shift).round() as i32).max(high_min + 2);
+        let mut low_min = (lo_min_f + lo_shift).round() as i32;
+        let mut low_max = ((lo_max_f + lo_shift).round() as i32).max(low_min + 2);
 
         // On Today (d_idx == 0), anchor forecast bounds against live observed ASOS temperature
         // so today's high/low range never contradicts the temperature already observed outside.

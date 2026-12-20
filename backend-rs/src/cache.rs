@@ -615,43 +615,92 @@ impl CacheStore {
                 model_maes.values().map(|(m, _)| *m).sum::<f64>() / model_maes.len() as f64;
             for (prov, (mae, n)) in &model_maes {
                 total_samples = total_samples.max(*n);
-                let shrink = (*n as f64) / (*n as f64 + 12.0);
-                // Lower MAE than peer mean -> multiplier > 1.0; higher MAE -> multiplier < 1.0
-                let raw_ratio = (avg_mae / mae).clamp(0.70, 1.30);
+                let shrink = (*n as f64) / (*n as f64 + 10.0);
+                // Lower MAE than peer mean -> sharper multiplier boost; lagging models -> real downweight
+                let raw_ratio = (avg_mae / mae).powf(1.4).clamp(0.40, 1.75);
                 let damped = 1.0 + (raw_ratio - 1.0) * shrink;
-                multipliers.insert(prov.clone(), damped.clamp(0.70, 1.30));
+                multipliers.insert(prov.clone(), damped.clamp(0.40, 1.75));
             }
         }
 
-        // 2. Per-station (shrunk toward statewide) 30-day Heeler diurnal High & Low bias
+        // 2. Exogenous (feedback-loop-free) diurnal High & Low bias measured against the raw core
+        // Arkansas NWP/AI models (NOT against `heeler_ai` itself, preventing correction oscillation).
+        // Pools recent 14-day statewide synoptic-regime bias with 30-day station microclimate bias
+        // via Empirical Bayes shrinkage so Arkansas forecasts adapt within days to dry/sunny vs cloudy regimes.
+        let regime_cutoff = (Utc::now() - ChronoDuration::days(window_days.min(14)))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        let query_raw_bias = |since: &str, stn: Option<&str>| -> Option<(f64, f64, usize)> {
+            let sql = if stn.is_some() {
+                "SELECT AVG(vf.high_f - vo.actual_high_f),
+                        AVG(vf.low_f - vo.actual_low_f),
+                        COUNT(DISTINCT vf.station_id || '|' || vf.target_date || '|' || vf.lead_days)
+                 FROM verification_forecasts vf
+                 INNER JOIN verification_observations vo
+                   ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
+                 WHERE vf.target_date >= ?1
+                   AND vf.station_id = ?2
+                   AND vf.provider IN ('ncep_nbm_conus', 'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless')
+                   AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL"
+            } else {
+                "SELECT AVG(vf.high_f - vo.actual_high_f),
+                        AVG(vf.low_f - vo.actual_low_f),
+                        COUNT(DISTINCT vf.station_id || '|' || vf.target_date || '|' || vf.lead_days)
+                 FROM verification_forecasts vf
+                 INNER JOIN verification_observations vo
+                   ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
+                 WHERE vf.target_date >= ?1
+                   AND vf.provider IN ('ncep_nbm_conus', 'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless')
+                   AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL"
+            };
+            let mut stmt = conn.prepare(sql).ok()?;
+            let res = if let Some(s) = stn {
+                stmt.query_row(params![since, s], |r| {
+                    Ok((
+                        r.get::<_, Option<f64>>(0)?,
+                        r.get::<_, Option<f64>>(1)?,
+                        r.get::<_, usize>(2)?,
+                    ))
+                })
+            } else {
+                stmt.query_row(params![since], |r| {
+                    Ok((
+                        r.get::<_, Option<f64>>(0)?,
+                        r.get::<_, Option<f64>>(1)?,
+                        r.get::<_, usize>(2)?,
+                    ))
+                })
+            };
+            match res {
+                Ok((Some(hb), Some(lb), n)) if n > 0 => Some((hb, lb, n)),
+                _ => None,
+            }
+        };
+
+        let sw = query_raw_bias(&regime_cutoff, None);
+        let st = query_raw_bias(&cutoff, Some(station_id));
+
         let mut high_bias_corr = 0.0;
         let mut low_bias_corr = 0.0;
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT AVG(vf.high_f - vo.actual_high_f),
-                    AVG(vf.low_f - vo.actual_low_f),
-                    COUNT(*)
-             FROM verification_forecasts vf
-             INNER JOIN verification_observations vo
-               ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
-             WHERE vf.target_date >= ?1
-               AND vf.provider = 'heeler_ai'
-               AND vf.station_id = ?2
-               AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL",
-        ) {
-            if let Ok((Some(hb), Some(lb), n)) = stmt.query_row(params![cutoff, station_id], |r| {
-                Ok((
-                    r.get::<_, Option<f64>>(0)?,
-                    r.get::<_, Option<f64>>(1)?,
-                    r.get::<_, usize>(2)?,
-                ))
-            }) {
-                if n >= 5 {
-                    let shrink = (n as f64) / (n as f64 + 10.0);
-                    high_bias_corr = (hb * shrink * 0.55).clamp(-3.0, 3.0);
-                    low_bias_corr = (lb * shrink * 0.55).clamp(-3.0, 3.0);
-                    total_samples = total_samples.max(n);
-                }
+        let (pooled_hb, pooled_lb, eff_n) = match (sw, st) {
+            (Some((sw_h, sw_l, sw_n)), Some((st_h, st_l, st_n))) => {
+                let st_w = (st_n as f64) / (st_n as f64 + 12.0);
+                (
+                    st_w * st_h + (1.0 - st_w) * sw_h,
+                    st_w * st_l + (1.0 - st_w) * sw_l,
+                    sw_n.max(st_n),
+                )
             }
+            (Some((sw_h, sw_l, sw_n)), None) => (sw_h, sw_l, sw_n),
+            (None, Some((st_h, st_l, st_n))) => (st_h, st_l, st_n),
+            (None, None) => (0.0, 0.0, 0),
+        };
+        if eff_n >= 5 {
+            let shrink = (eff_n as f64) / (eff_n as f64 + 12.0);
+            high_bias_corr = (pooled_hb * shrink * 0.75).clamp(-3.5, 3.5);
+            low_bias_corr = (pooled_lb * shrink * 0.75).clamp(-3.5, 3.5);
+            total_samples = total_samples.max(eff_n);
         }
 
         AdaptiveCalibration {
@@ -990,5 +1039,22 @@ mod tests {
         assert_eq!(nws.within_3f_pct, Some(0.0));
         // Heeler should rank above NWS when lower MAE
         assert_eq!(card.providers[0].provider_id, "heeler_ai");
+
+        // Verify exogenous statewide-pooled adaptive bias & sharper skill multipliers
+        for day_off in 1..=6i64 {
+            let d = (Utc::now() - ChronoDuration::days(day_off)).format("%Y-%m-%d").to_string();
+            store.upsert_verification_observation("KSRC", &d, Some(55.0), Some(30.0), Some(0.0));
+            // Core model runs 3.5°F cold on highs and 3.0°F warm on lows
+            store.upsert_verification_forecast("KSRC", "beebe-ar", &d, 1, "ncep_nbm_conus", 51.5, 33.0, 0.0, 0.0);
+            // Weak model runs 6.5°F off
+            store.upsert_verification_forecast("KSRC", "beebe-ar", &d, 1, "ukmo_seamless", 48.5, 36.5, 0.0, 0.0);
+        }
+        // Even a station without its own history inherits the statewide Arkansas diurnal bias cleanly
+        let cal = store.compute_adaptive_calibration("KHRO", 30);
+        assert!(cal.high_bias_corr_f < -0.7, "expected cold-high correction, got {}", cal.high_bias_corr_f);
+        assert!(cal.low_bias_corr_f > 0.6, "expected warm-low correction, got {}", cal.low_bias_corr_f);
+        let nbm_m = cal.model_multipliers.get("ncep_nbm_conus").copied().unwrap_or(1.0);
+        let ukmo_m = cal.model_multipliers.get("ukmo_seamless").copied().unwrap_or(1.0);
+        assert!(nbm_m > 1.20 && ukmo_m < 0.90, "expected NBM boost ({nbm_m}) > UKMO ({ukmo_m})");
     }
 }

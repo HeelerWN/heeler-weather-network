@@ -896,6 +896,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                     &state.http,
                     &state.cache,
                     &state.cfg.nws_user_agent,
+                    Some(&state.ml_mos),
                 )
                 .await;
                 if fcsts_saved >= 100 {
