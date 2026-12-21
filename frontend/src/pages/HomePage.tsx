@@ -284,24 +284,34 @@ function isHourBlockCompleted(timeIso: string, now: Date, centralNowHourUtcMs: n
 
 function intensityLabel(level: number): { text: string; cls: string } {
   switch (level) {
+    case 5:
+      return {
+        text: 'High (5/5)',
+        cls: 'bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-300 border-fuchsia-500/40',
+      };
+    case 4:
+      return {
+        text: 'Moderate (4/5)',
+        cls: 'bg-[#b84339]/15 text-[#9f2e25] dark:text-[#f08b81] border-[#b84339]/35',
+      };
     case 3:
       return {
-        text: 'Extreme (3/3)',
-        cls: 'bg-[#b84339]/15 text-[#9f2e25] dark:text-[#f08b81] border-[#b84339]/35',
+        text: 'Enhanced (3/5)',
+        cls: 'bg-[#c97e35]/15 text-[#9a5718] dark:text-[#e5a852] border-[#c97e35]/35',
       };
     case 2:
       return {
-        text: 'Significant (2/3)',
-        cls: 'bg-[#c97e35]/15 text-[#9a5718] dark:text-[#e5a852] border-[#c97e35]/35',
+        text: 'Slight (2/5)',
+        cls: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35',
       };
     case 1:
       return {
-        text: 'Marginal (1/3)',
-        cls: 'bg-[#4f8eb5]/15 text-[#1f5979] dark:text-[#82b8d9] border-[#4f8eb5]/35',
+        text: 'Marginal (1/5)',
+        cls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35',
       };
     default:
       return {
-        text: 'Quiet (0/3)',
+        text: 'Quiet (0/5)',
         cls: 'bg-stone-500/10 text-stone-600 dark:text-stone-400 border-stone-500/20',
       };
   }
@@ -1159,23 +1169,26 @@ export function HomePage({
                   name: 'Tornado Risk',
                   prob: severe_summary.tornado_prob_pct,
                   intensity: severe_summary.tornado_intensity,
+                  sig: severe_summary.tornado_sig ?? 0,
                 },
                 {
                   name: 'Damaging Wind',
                   prob: severe_summary.wind_prob_pct,
                   intensity: severe_summary.wind_intensity,
+                  sig: severe_summary.wind_sig ?? 0,
                 },
                 {
                   name: 'Large Hail',
                   prob: severe_summary.hail_prob_pct,
                   intensity: severe_summary.hail_intensity,
+                  sig: severe_summary.hail_sig ?? 0,
                 },
               ].map((item) => {
                 const badge = intensityLabel(item.intensity);
                 return (
                   <div
                     key={item.name}
-                    className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] px-3.5 py-2.5 flex items-center justify-between"
+                    className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] px-3.5 py-2.5 flex items-center justify-between gap-2"
                   >
                     <div>
                       <p className="text-xs font-medium text-[#6d665b] dark:text-[#98938a]">
@@ -1185,11 +1198,18 @@ export function HomePage({
                         {item.prob}%
                       </p>
                     </div>
-                    <span
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${badge.cls}`}
-                    >
-                      {badge.text}
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {item.sig >= 1 && (
+                        <span className="px-2 py-1 rounded-lg text-[10.5px] font-bold border bg-pink-500/15 text-pink-600 dark:text-pink-300 border-pink-500/40">
+                          {item.sig >= 2 ? 'High Sig' : 'Sig'}
+                        </span>
+                      )}
+                      <span
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${badge.cls}`}
+                      >
+                        {badge.text}
+                      </span>
+                    </div>
                   </div>
                 );
               })}

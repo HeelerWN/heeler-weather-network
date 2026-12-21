@@ -4323,21 +4323,8 @@ fn score_independent_day13_hazards(
     refs_maxref50: u8,
     refs_hlcy200: u8,
     obs_srh_0_1km: Option<i32>,
-) -> (u8, u8, u8, u8, u8, u8) {
+) -> (u8, u8, u8, u8, u8, u8, u8, u8, u8) {
     let q5 = services::ensemble::quantize_5pct;
-    let inten = |p: u8, t1: u8, t2: u8, t3: u8| -> u8 {
-        if p == 0 {
-            0
-        } else if p >= t3 {
-            3
-        } else if p >= t2 {
-            2
-        } else if p >= t1 {
-            1
-        } else {
-            0
-        }
-    };
 
     if day == 3 {
         // Day 3 Combined Severe Probability (100% independent Heeler 3-center model signal)
@@ -4362,8 +4349,9 @@ fn score_independent_day13_hazards(
             raw = raw.max(10.0);
         }
         let comb_p = q5(raw);
-        let comb_i = inten(comb_p, 5, 15, 30);
-        return (0, 0, comb_p, comb_i, 0, 0);
+        let comb_sig = if comb_p >= 15 && cape >= 1500.0 && shear >= 45.0 && dew >= 62.0 { 1 } else { 0 };
+        let comb_i = services::ensemble::severe_risk_level_5(comb_p, comb_sig, false);
+        return (0, 0, 0, comb_p, comb_i, comb_sig, 0, 0, 0);
     }
 
     // Days 1–2: Independent Heeler Tornado, Damaging Wind, and Hail probabilities
@@ -4397,7 +4385,8 @@ fn score_independent_day13_hazards(
         torn_raw = torn_raw.max(5.0);
     }
     let torn_p = services::ensemble::quantize_tornado_pct(torn_raw);
-    let torn_i = inten(torn_p, 2, 10, 30);
+    let torn_sig = if torn_p >= 2 && refs_uh75 >= 10 && refs_hlcy200 >= 25 { 1 } else { 0 };
+    let torn_i = services::ensemble::severe_risk_level_5(torn_p, torn_sig, true);
 
     // 2. Damaging Wind (gusts + convective score + 3 km REFS intense cores) — strictly gated on conv_active!
     let mut wind_raw: f64 = if score >= 82.0 {
@@ -4428,7 +4417,8 @@ fn score_independent_day13_hazards(
         wind_raw = wind_raw.max(5.0);
     }
     let wind_p = q5(wind_raw);
-    let wind_i = inten(wind_p, 5, 25, 45);
+    let wind_sig = if wind_p >= 5 && conv_active && (gust >= 58.0 || (shear >= 48.0 && cape >= 1000.0 && refs_maxref50 >= 30)) { 1 } else { 0 };
+    let wind_i = services::ensemble::severe_risk_level_5(wind_p, wind_sig, false);
 
     // 3. Hail (CAPE + shear + favorable freezing level + 3 km REFS updrafts)
     let favorable_frz = frz_ft <= 12_500.0;
@@ -4448,9 +4438,10 @@ fn score_independent_day13_hazards(
         hail_raw = hail_raw.max(5.0);
     }
     let hail_p = q5(hail_raw);
-    let hail_i = inten(hail_p, 5, 20, 40);
+    let hail_sig = if hail_p >= 5 && conv_active && cape >= 2000.0 && shear >= 35.0 && favorable_frz { 1 } else { 0 };
+    let hail_i = services::ensemble::severe_risk_level_5(hail_p, hail_sig, false);
 
-    (torn_p, torn_i, wind_p, wind_i, hail_p, hail_i)
+    (torn_p, torn_i, torn_sig, wind_p, wind_i, wind_sig, hail_p, hail_i, hail_sig)
 }
 
 async fn build_independent_day13_severe_points(
@@ -4550,7 +4541,7 @@ async fn build_independent_day13_severe_points(
         } else {
             obs_srh_0_1km
         };
-        let (mut torn_p, mut torn_i, mut wind_p, mut wind_i, mut hail_p, mut hail_i) =
+        let (mut torn_p, mut torn_i, mut torn_sig, mut wind_p, mut wind_i, mut wind_sig, mut hail_p, mut hail_i, mut hail_sig) =
             score_independent_day13_hazards(
                 day, score, max_cape, max_shear, max_dew, max_gust, sum_precip, frz_ft, uh25, uh75, maxref50, hlcy200, local_srh01,
             );
@@ -4624,16 +4615,21 @@ async fn build_independent_day13_severe_points(
                 if day == 3 {
                     if let Some(c_ml) = pred.combined_pct {
                         wind_p = services::ensemble::quantize_5pct(c_ml);
-                        // True Day 3 Conditional Intensity (matches NOAA SPC: Sig only inside >=15% corridors!)
-                        wind_i = if wind_p < 5 {
-                            0
-                        } else if wind_p >= 30 && (sig_t_ml >= 5.5 || sig_w_ml >= 16.0 || (stp_live >= 3.0 && max_dew >= 64.0)) {
-                            3
-                        } else if wind_p >= 15 && (sig_t_ml >= 2.4 || sig_w_ml >= 7.0 || (conv_active && max_cape >= 1500.0 && max_shear >= 45.0 && max_dew >= 62.0)) {
+                        // Independent Day 3 Heeler Sig tier (0=None, 1=Sig, 2=High Sig; matches SPC >=15% floor)
+                        wind_sig = if wind_p >= 30
+                            && (sig_t_ml >= 5.5 || sig_w_ml >= 16.0 || (stp_live >= 3.0 && max_dew >= 64.0))
+                        {
                             2
-                        } else {
+                        } else if wind_p >= 15
+                            && (sig_t_ml >= 2.4
+                                || sig_w_ml >= 7.0
+                                || (conv_active && max_cape >= 1500.0 && max_shear >= 45.0 && max_dew >= 62.0))
+                        {
                             1
+                        } else {
+                            0
                         };
+                        wind_i = services::ensemble::severe_risk_level_5(wind_p, wind_sig, false);
                     }
                 } else {
                     if let Some(t_ml) = pred.tornado_pct {
@@ -4655,9 +4651,9 @@ async fn build_independent_day13_severe_points(
                             t_raw = t_raw.max(10.0);
                         }
                         torn_p = services::ensemble::quantize_tornado_pct(t_raw);
-                        // True Conditional Tornado Intensity (EF2+ = 2/3 Heeler Sig, rare EF3+ outbreak = 3/3 High Sig)
+                        // True Conditional Tornado Intensity (1 = Heeler Sig EF2+, 2 = Heeler High Sig EF3+ outbreak)
                         let srh1 = local_srh01.unwrap_or(0);
-                        torn_i = if torn_p < 2 {
+                        torn_sig = if torn_p < 2 {
                             0
                         } else if torn_p >= 20
                             && max_cape >= 1000.0
@@ -4665,17 +4661,18 @@ async fn build_independent_day13_severe_points(
                                 || (uh150 >= 25 && hlcy200 >= 40)
                                 || (stp_live >= 4.0 && ml_inp.coinc_shear01_kt >= 32.0 && max_dew >= 65.0))
                         {
-                            3
+                            2
                         } else if sig_t_ml >= 2.4
                             || (uh75 >= 10 && hlcy200 >= 25)
                             || (stp_live >= 1.2 && ml_inp.coinc_shear01_kt >= 22.0 && max_dew >= 60.0)
                             || (day == 1 && conv_active && srh1 >= 250 && max_cape >= 300.0 && max_dew >= 60.0)
                             || (conv_active && eff_llj >= 48.0 && ml_inp.coinc_shear01_kt >= 26.0 && max_cape >= 400.0 && max_dew >= 60.0)
                         {
-                            2
-                        } else {
                             1
+                        } else {
+                            0
                         };
+                        torn_i = services::ensemble::severe_risk_level_5(torn_p, torn_sig, true);
                     }
                     if let Some(w_ml) = pred.wind_pct {
                         let mut w_raw = w_ml;
@@ -4685,21 +4682,22 @@ async fn build_independent_day13_severe_points(
                             w_raw = w_raw.max(15.0);
                         }
                         wind_p = services::ensemble::quantize_5pct(w_raw);
-                        // True Conditional Wind Intensity (75+ mph = 2/3 Heeler Sig, 85+ mph / Derecho = 3/3)
-                        wind_i = if wind_p < 5 {
+                        // True Conditional Wind Intensity (1 = Heeler Sig 75+ mph, 2 = High Sig 85+ mph / Derecho)
+                        wind_sig = if wind_p < 5 {
                             0
                         } else if wind_p >= 25
                             && (sig_w_ml >= 16.0 || (conv_active && max_gust >= 72.0 && max_shear >= 55.0))
                         {
-                            3
+                            2
                         } else if sig_w_ml >= 6.5
                             || (conv_active && max_gust >= 58.0)
                             || (conv_active && max_shear >= 48.0 && max_cape >= 1000.0 && maxref50 >= 30)
                         {
-                            2
-                        } else {
                             1
+                        } else {
+                            0
                         };
+                        wind_i = services::ensemble::severe_risk_level_5(wind_p, wind_sig, false);
                     }
                     if let Some(h_ml) = pred.hail_pct {
                         let mut h_raw = h_ml;
@@ -4707,9 +4705,8 @@ async fn build_independent_day13_severe_points(
                             h_raw = h_raw.max(15.0);
                         }
                         hail_p = services::ensemble::quantize_5pct(h_raw);
-                        // True Conditional Hail Intensity (2.00"+ = 2/3 Heeler Sig, 2.75"+ = 3/3)
-                        // Combines ECMWF 700-500 hPa mid-level lapse rates, 0°C freezing level, CAPE, shear & REFS UH
-                        hail_i = if hail_p < 5 {
+                        // True Conditional Hail Intensity (1 = Heeler Sig 2.00"+, 2 = High Sig 2.75"+)
+                        hail_sig = if hail_p < 5 {
                             0
                         } else if hail_p >= 25
                             && (sig_h_ml >= 6.5
@@ -4719,7 +4716,7 @@ async fn build_independent_day13_severe_points(
                                     && frz_ft <= 11800.0
                                     && (lr75 >= 7.4 || uh150 >= 15)))
                         {
-                            3
+                            2
                         } else if sig_h_ml >= 2.5
                             || (conv_active
                                 && max_cape >= 1400.0
@@ -4728,10 +4725,11 @@ async fn build_independent_day13_severe_points(
                                 && (lr75 >= 6.8 || max_cape >= 2000.0))
                             || (uh75 >= 15 && max_cape >= 1000.0 && frz_ft <= 12000.0)
                         {
-                            2
-                        } else {
                             1
+                        } else {
+                            0
                         };
+                        hail_i = services::ensemble::severe_risk_level_5(hail_p, hail_sig, false);
                     }
                 }
             }
@@ -4762,10 +4760,13 @@ async fn build_independent_day13_severe_points(
             in_arkansas: loc.in_arkansas,
             tornado_prob_pct: torn_p,
             tornado_intensity: torn_i,
+            tornado_sig: torn_sig,
             wind_prob_pct: wind_p,
             wind_intensity: wind_i,
+            wind_sig: wind_sig,
             hail_prob_pct: hail_p,
             hail_intensity: hail_i,
+            hail_sig: hail_sig,
             arrival_time,
             end_time,
             spc_category: spc_pt.category,
@@ -4817,10 +4818,13 @@ async fn build_severe_response(
                     in_arkansas: loc.in_arkansas,
                     tornado_prob_pct: s.tornado_prob_pct,
                     tornado_intensity: s.tornado_intensity,
+                    tornado_sig: s.tornado_sig,
                     wind_prob_pct: s.wind_prob_pct,
                     wind_intensity: s.wind_intensity,
+                    wind_sig: s.wind_sig,
                     hail_prob_pct: s.hail_prob_pct,
                     hail_intensity: s.hail_intensity,
+                    hail_sig: s.hail_sig,
                     arrival_time: s.arrival_window,
                     end_time: s.end_window,
                     spc_category: s.spc_category,
@@ -5128,9 +5132,9 @@ async fn build_severe_response(
         .map(|p| p.spc_category.as_str())
         .unwrap_or("NONE");
     let is_quiet_severe = ar_max_t == 0 && ar_max_w == 0 && ar_max_h == 0 && spc_rank(ar_spc_cat) <= 1;
-    let ar_sig_t = ar_pts.iter().filter(|p| p.tornado_intensity >= 2).count();
-    let ar_sig_w = ar_pts.iter().filter(|p| p.wind_intensity >= 2).count();
-    let ar_sig_h = ar_pts.iter().filter(|p| p.hail_intensity >= 2).count();
+    let ar_sig_t = ar_pts.iter().filter(|p| p.tornado_sig >= 1).count();
+    let ar_sig_w = ar_pts.iter().filter(|p| p.wind_sig >= 1).count();
+    let ar_sig_h = ar_pts.iter().filter(|p| p.hail_sig >= 1).count();
     let mut heeler_sig_hazards: Vec<&str> = Vec::new();
     if day == 3 {
         if ar_sig_w > 0 { heeler_sig_hazards.push("Significant Severe"); }
@@ -6439,10 +6443,13 @@ mod tests {
             severe_summary: models::SevereSummaryCard {
                 tornado_prob_pct: 0,
                 tornado_intensity: 0,
+                tornado_sig: 0,
                 wind_prob_pct: 0,
                 wind_intensity: 0,
+                wind_sig: 0,
                 hail_prob_pct: 0,
                 hail_intensity: 0,
+                hail_sig: 0,
                 headline: "Quiet".into(),
                 arrival_window: None,
                 end_window: None,
@@ -6882,10 +6889,13 @@ mod tests {
             severe_summary: models::SevereSummaryCard {
                 tornado_prob_pct: 0,
                 tornado_intensity: 0,
+                tornado_sig: 0,
                 wind_prob_pct: 0,
                 wind_intensity: 0,
+                wind_sig: 0,
                 hail_prob_pct: 0,
                 hail_intensity: 0,
+                hail_sig: 0,
                 headline: "Quiet".into(),
                 arrival_window: None,
                 end_window: None,

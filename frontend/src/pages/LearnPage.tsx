@@ -1703,7 +1703,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
               6. Arkansas Severe Storm ML v2 (Heeler Sig) &amp; Nightly Verification
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              Our Day 1–3 severe probabilities and pink dash-dot <strong>Heeler Sig</strong> higher-intensity contours
+              Our Day 1–3 severe probabilities, <strong>0–5 Risk Levels</strong> (aligned apples-to-apples with NOAA SPC), and pink dash-dot <strong>Heeler Sig</strong> higher-intensity contours
               (our independent equivalent to NWS SPC hatched/CIG areas) are powered by a{' '}
               <strong>4-year Arkansas Severe Storm LightGBM model</strong> trained on 62,823 station-days of 3 km HRRR
               storm environments against official NOAA SPC WCM verified reports (unseen 2025 ROC-AUC:{' '}

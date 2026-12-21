@@ -338,10 +338,13 @@ mod tests {
         SevereSummaryCard {
             tornado_prob_pct: 0,
             tornado_intensity: 0,
+            tornado_sig: 0,
             wind_prob_pct: 0,
             wind_intensity: 0,
+            wind_sig: 0,
             hail_prob_pct: 0,
             hail_intensity: 0,
+            hail_sig: 0,
             headline: "Quiet".into(),
             arrival_window: None,
             end_window: None,

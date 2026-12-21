@@ -541,16 +541,16 @@ function buildDay13HazardContourUrl(
       ? p.wind_prob_pct ?? 0
       : p.hail_prob_pct ?? 0;
 
-  const getInt = (p: SeverePoint): number =>
+  const getSig = (p: SeverePoint): number =>
     hazard === 'tornado'
-      ? p.tornado_intensity ?? 0
+      ? p.tornado_sig ?? 0
       : hazard === 'wind'
-      ? p.wind_intensity ?? 0
-      : p.hail_intensity ?? 0;
+      ? p.wind_sig ?? 0
+      : p.hail_sig ?? 0;
 
   const maxVal = points.reduce((m, p) => Math.max(m, getVal(p)), 0);
-  const maxInt = points.reduce((m, p) => Math.max(m, getInt(p)), 0);
-  if (maxVal < 5 && maxInt < 2) return null;
+  const maxSig = points.reduce((m, p) => Math.max(m, getSig(p)), 0);
+  if (maxVal < 5 && maxSig < 1) return null;
 
   const { minLat, maxLat, minLon, maxLon } = SEVERE_DOMAIN_BOUNDS;
   const latToMercY = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
@@ -563,10 +563,10 @@ function buildDay13HazardContourUrl(
   const pLat = points.map((p) => p.lat);
   const pLon = points.map((p) => p.lon);
   const pVal = points.map(getVal);
-  const pInt = points.map(getInt);
+  const pSig = points.map(getSig);
   const nPts = points.length;
 
-  // 1. Smooth mesoscale IDW scalar fields (104×82) in exact Web Mercator Y: probability + conditional intensity
+  // 1. Smooth mesoscale IDW scalar fields (104×82) in exact Web Mercator Y: probability + independent Heeler Sig (0..2)
   const gw = 104;
   const gh = 82;
   const grid = new Float32Array(gw * gh);
@@ -585,7 +585,7 @@ function buildDay13HazardContourUrl(
         const w = 1 / Math.pow(d2 + 0.085, 1.75);
         wSum += w;
         vSum += w * pVal[i];
-        iSum += w * pInt[i];
+        iSum += w * pSig[i];
       }
       grid[gy * gw + gx] = wSum > 0 ? vSum / wSum : 0;
       sigGrid[gy * gw + gx] = wSum > 0 ? iSum / wSum : 0;
@@ -702,14 +702,14 @@ function buildDay13HazardContourUrl(
   }
 
   // 4. Heeler Significant Severe Intensity contour (ML v2 + REFS/ECMWF Physics equivalent to NWS CIG/Hatched)
-  //    Draws ONE clean dark-haloed electric-pink dash-dot outline (0% fill) where intensity >= 2/3 (Significant),
-  //    matching the map key 1-to-1 with zero mystery single-town inner bullseye rings.
+  //    Draws ONE clean dark-haloed electric-pink dash-dot outline (0% fill) where independent Heeler Sig >= 1,
+  //    decoupled from the 0–5 risk level ladder so map contours and risk tiers never tangle.
   let sigPillEntry: { tag: string; strokeHex: string; candidates: [number, number][] } | null = null;
-  if (maxInt >= 2) {
-    const lvl = 1.55;
+  if (maxSig >= 1) {
+    const lvl = 0.55;
     const strokeHex = '#f472b6';
     const lw = 2.8;
-    const tag = maxInt >= 3 ? 'Heeler High Sig' : 'Heeler Sig';
+    const tag = maxSig >= 2 ? 'Heeler High Sig' : 'Heeler Sig';
     const traceSig = () => {
       ctx.beginPath();
       for (let j = 0; j < gh - 1; j++) {
@@ -817,7 +817,7 @@ function spcLevelMeta(cat: string): { rank: number; short: string; label: string
   }
 }
 
-function intensityLabel(i: number, hazard?: 'tornado' | 'wind' | 'hail'): string {
+function intensityLabel(level: number, sig = 0, hazard?: 'tornado' | 'wind' | 'hail'): string {
   const sigTag =
     hazard === 'tornado'
       ? 'EF2+ Potential'
@@ -826,16 +826,30 @@ function intensityLabel(i: number, hazard?: 'tornado' | 'wind' | 'hail'): string
       : hazard === 'hail'
       ? '2"+ Hail Potential'
       : 'Significant Severe';
-  switch (i) {
-    case 3:
-      return `3 — Extremely Severe (Heeler High Sig)`;
-    case 2:
-      return `2 — Significant (Heeler Sig · ${sigTag})`;
-    case 1:
-      return '1 — Marginal';
-    default:
-      return '0 — Not Happening';
-  }
+  const base =
+    level >= 5
+      ? '5/5 — High'
+      : level === 4
+      ? '4/5 — Moderate'
+      : level === 3
+      ? '3/5 — Enhanced'
+      : level === 2
+      ? '2/5 — Slight'
+      : level === 1
+      ? '1/5 — Marginal'
+      : '0/5 — None';
+  if (sig >= 2) return `${base} · Heeler High Sig (${sigTag})`;
+  if (sig >= 1) return `${base} · Heeler Sig (${sigTag})`;
+  return base;
+}
+
+function heelerLevelTextCls(level: number): string {
+  if (level >= 5) return 'text-fuchsia-600 dark:text-fuchsia-300';
+  if (level === 4) return 'text-rose-600 dark:text-rose-400';
+  if (level === 3) return 'text-orange-600 dark:text-orange-400';
+  if (level === 2) return 'text-amber-700 dark:text-amber-300';
+  if (level === 1) return 'text-emerald-700 dark:text-emerald-400';
+  return 'text-slate-500 dark:text-slate-400';
 }
 
 function renderSevereHazard(
@@ -941,6 +955,12 @@ function renderSevereHazard(
         : hazard === 'wind'
         ? p.wind_intensity
         : p.hail_intensity;
+    const sigTier =
+      hazard === 'tornado'
+        ? p.tornado_sig ?? 0
+        : hazard === 'wind'
+        ? p.wind_sig ?? 0
+        : p.hail_sig ?? 0;
     const spcMeta = spcLevelMeta(p.spc_category);
     const hasActiveSignal =
       (showHeeler && prob > 0) || (showSpc && spcMeta.rank >= 2);
@@ -969,7 +989,7 @@ function renderSevereHazard(
     marker.bindTooltip(
       `<div class="space-y-0.5">
         <div class="font-bold text-white">${escapeHtml(p.name)}, ${escapeHtml(p.state)}</div>
-        <div>Heeler Model: <strong class="font-mono text-cyan-300">${prob}%</strong> (Intensity: ${intensityLabel(intensity, hazard)})</div>
+        <div>Heeler Model: <strong class="font-mono text-cyan-300">${prob}%</strong> (Level ${intensityLabel(intensity, sigTier, hazard)})</div>
         <div>Official NWS SPC: <strong style="color:${spcMeta.color}">${spcMeta.label}</strong></div>
         <div class="text-slate-300">Window: ${winStr}</div>
         ${capeLine}
@@ -1457,7 +1477,7 @@ export function SeverePage({
               <span className="w-4 h-0 border-t-2 border-dashed inline-block shrink-0" style={{ borderColor: '#f472b6' }} />
             </span>
             <span>
-              <strong className="text-pink-600 dark:text-pink-300">Pink Dash-Dot Outline (Heeler Sig · 2–3/3):</strong>{' '}
+              <strong className="text-pink-600 dark:text-pink-300">Pink Dash-Dot Outline (Heeler Sig):</strong>{' '}
               {isTornado
                 ? 'Heeler ML + REFS higher-intensity area — stronger EF2+ tornadoes possible.'
                 : 'Heeler ML + Physics higher-intensity area — significant severe (75+ mph wind or 2"+ hail) possible.'}
@@ -1539,15 +1559,15 @@ export function SeverePage({
         ),
       0
     );
-    const heelerMaxInt = arPts.reduce(
+    const heelerMaxSig = arPts.reduce(
       (m, p) =>
         Math.max(
           m,
-          hazard === 'tornado' ? p.tornado_intensity : hazard === 'wind' ? p.wind_intensity : p.hail_intensity
+          hazard === 'tornado' ? p.tornado_sig ?? 0 : hazard === 'wind' ? p.wind_sig ?? 0 : p.hail_sig ?? 0
         ),
       0
     );
-    const heelerSigTag = heelerMaxInt >= 3 ? ' (High Sig)' : heelerMaxInt >= 2 ? ' (Sig)' : '';
+    const heelerSigTag = heelerMaxSig >= 2 ? ' (High Sig)' : heelerMaxSig >= 1 ? ' (Sig)' : '';
     const spcFeats = normalizeSpcFeatures(spcLayer, hazard === 'tornado').filter((f) => !f.isIntensity);
     const polyTouchesAr = (polys: NormalizedSpcFeature['polygons']): boolean => {
       if (arPts.some((p) => pointInPolygons(p.lon, p.lat, polys))) return true;
@@ -1606,7 +1626,7 @@ export function SeverePage({
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {isExtended
                 ? 'Hybrid Official NOAA SPC Day 4–8 Outlooks + 3-Center Global Consensus (ECMWF IFS · NOAA GFS · Canadian GEM)'
-                : 'Independent 0%–90% probabilities (5% increments) · Intensity 0–3 · Official NWS SPC Day 1–3 & Live Mesoscale Discussions'}
+                : 'Independent 0%–90% probabilities (5% increments) · Risk Level 0–5 + Sig · Official NWS SPC Day 1–3 & Live Mesoscale Discussions'}
             </p>
           </div>
         </div>
@@ -2688,11 +2708,11 @@ export function SeverePage({
                 <div className="flex items-center gap-2">
                   <Clock className="w-4 h-4 text-cyan-400 shrink-0" />
                   <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                    Projected Storm Arrival &amp; End Times + Intensity Grades by Town/City
+                    Projected Storm Arrival &amp; End Times + Risk Levels by Town/City
                   </h3>
                 </div>
                 <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Intensity: 0 = None · 1 = Marginal · 2 = Significant · 3 = Extremely Severe
+                  Risk Level: 0 = None · 1 = Marginal · 2 = Slight · 3 = Enhanced · 4 = Moderate · 5 = High
                 </span>
               </div>
               {isCompact ? (
@@ -2718,20 +2738,38 @@ export function SeverePage({
                       <div className="grid grid-cols-3 gap-1.5 font-mono text-[11px]">
                         <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2 py-1 border border-slate-200/70 dark:border-slate-800">
                           <div className="text-[10px] text-slate-500">Tornado</div>
-                          <div>
-                            {p.tornado_prob_pct}% · <strong className={p.tornado_intensity >= 3 ? 'text-rose-500' : p.tornado_intensity >= 2 ? 'text-pink-500 dark:text-pink-300' : ''}>{p.tornado_intensity}/3{p.tornado_intensity >= 2 ? ' Sig' : ''}</strong>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span>{p.tornado_prob_pct}% ·</span>
+                            <strong className={heelerLevelTextCls(p.tornado_intensity)}>{p.tornado_intensity}/5</strong>
+                            {(p.tornado_sig ?? 0) >= 1 && (
+                              <span className="px-1 rounded text-[9px] font-bold bg-pink-500/20 text-pink-600 dark:text-pink-300 border border-pink-500/40">
+                                {(p.tornado_sig ?? 0) >= 2 ? 'High Sig' : 'Sig'}
+                              </span>
+                            )}
                           </div>
                         </div>
                         <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2 py-1 border border-slate-200/70 dark:border-slate-800">
                           <div className="text-[10px] text-slate-500">Wind</div>
-                          <div>
-                            {p.wind_prob_pct}% · <strong className={p.wind_intensity >= 3 ? 'text-rose-500' : p.wind_intensity >= 2 ? 'text-pink-500 dark:text-pink-300' : ''}>{p.wind_intensity}/3{p.wind_intensity >= 2 ? ' Sig' : ''}</strong>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span>{p.wind_prob_pct}% ·</span>
+                            <strong className={heelerLevelTextCls(p.wind_intensity)}>{p.wind_intensity}/5</strong>
+                            {(p.wind_sig ?? 0) >= 1 && (
+                              <span className="px-1 rounded text-[9px] font-bold bg-pink-500/20 text-pink-600 dark:text-pink-300 border border-pink-500/40">
+                                {(p.wind_sig ?? 0) >= 2 ? 'High Sig' : 'Sig'}
+                              </span>
+                            )}
                           </div>
                         </div>
                         <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2 py-1 border border-slate-200/70 dark:border-slate-800">
                           <div className="text-[10px] text-slate-500">Hail</div>
-                          <div>
-                            {p.hail_prob_pct}% · <strong className={p.hail_intensity >= 3 ? 'text-rose-500' : p.hail_intensity >= 2 ? 'text-pink-500 dark:text-pink-300' : ''}>{p.hail_intensity}/3{p.hail_intensity >= 2 ? ' Sig' : ''}</strong>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span>{p.hail_prob_pct}% ·</span>
+                            <strong className={heelerLevelTextCls(p.hail_intensity)}>{p.hail_intensity}/5</strong>
+                            {(p.hail_sig ?? 0) >= 1 && (
+                              <span className="px-1 rounded text-[9px] font-bold bg-pink-500/20 text-pink-600 dark:text-pink-300 border border-pink-500/40">
+                                {(p.hail_sig ?? 0) >= 2 ? 'High Sig' : 'Sig'}
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -2750,9 +2788,9 @@ export function SeverePage({
                       <th className="px-4 py-2.5">SPC Level (0–5)</th>
                       <th className="px-4 py-2.5">Projected Arrival</th>
                       <th className="px-4 py-2.5">Projected End</th>
-                      <th className="px-4 py-2.5">Tornado (Prob / Int)</th>
-                      <th className="px-4 py-2.5">Wind (Prob / Int)</th>
-                      <th className="px-4 py-2.5">Hail (Prob / Int)</th>
+                      <th className="px-4 py-2.5">Tornado (Prob / Level)</th>
+                      <th className="px-4 py-2.5">Wind (Prob / Level)</th>
+                      <th className="px-4 py-2.5">Hail (Prob / Level)</th>
                       <th className="px-4 py-2.5">Peak CAPE / Gust</th>
                     </tr>
                   </thead>
@@ -2774,13 +2812,28 @@ export function SeverePage({
                           {p.end_time ?? '—'}
                         </td>
                         <td className="px-4 py-2 font-mono">
-                          {p.tornado_prob_pct}% · <strong className={p.tornado_intensity >= 3 ? 'text-rose-500' : p.tornado_intensity >= 2 ? 'text-pink-600 dark:text-pink-300' : ''}>{p.tornado_intensity}/3{p.tornado_intensity >= 2 ? ' Sig' : ''}</strong>
+                          {p.tornado_prob_pct}% · <strong className={heelerLevelTextCls(p.tornado_intensity)}>{p.tornado_intensity}/5</strong>
+                          {(p.tornado_sig ?? 0) >= 1 && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded text-[9.5px] font-bold bg-pink-500/20 text-pink-600 dark:text-pink-300 border border-pink-500/40">
+                              {(p.tornado_sig ?? 0) >= 2 ? 'High Sig' : 'Sig'}
+                            </span>
+                          )}
                         </td>
                         <td className="px-4 py-2 font-mono">
-                          {p.wind_prob_pct}% · <strong className={p.wind_intensity >= 3 ? 'text-rose-500' : p.wind_intensity >= 2 ? 'text-pink-600 dark:text-pink-300' : ''}>{p.wind_intensity}/3{p.wind_intensity >= 2 ? ' Sig' : ''}</strong>
+                          {p.wind_prob_pct}% · <strong className={heelerLevelTextCls(p.wind_intensity)}>{p.wind_intensity}/5</strong>
+                          {(p.wind_sig ?? 0) >= 1 && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded text-[9.5px] font-bold bg-pink-500/20 text-pink-600 dark:text-pink-300 border border-pink-500/40">
+                              {(p.wind_sig ?? 0) >= 2 ? 'High Sig' : 'Sig'}
+                            </span>
+                          )}
                         </td>
                         <td className="px-4 py-2 font-mono">
-                          {p.hail_prob_pct}% · <strong className={p.hail_intensity >= 3 ? 'text-rose-500' : p.hail_intensity >= 2 ? 'text-pink-600 dark:text-pink-300' : ''}>{p.hail_intensity}/3{p.hail_intensity >= 2 ? ' Sig' : ''}</strong>
+                          {p.hail_prob_pct}% · <strong className={heelerLevelTextCls(p.hail_intensity)}>{p.hail_intensity}/5</strong>
+                          {(p.hail_sig ?? 0) >= 1 && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded text-[9.5px] font-bold bg-pink-500/20 text-pink-600 dark:text-pink-300 border border-pink-500/40">
+                              {(p.hail_sig ?? 0) >= 2 ? 'High Sig' : 'Sig'}
+                            </span>
+                          )}
                         </td>
                         <td className="px-4 py-2 font-mono text-slate-500 dark:text-slate-400">
                           {p.peak_cape_jkg} J/kg · {p.peak_gust_mph} mph

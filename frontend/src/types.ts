@@ -122,10 +122,13 @@ export interface HourlyForecast {
 export interface SevereSummaryCard {
   tornado_prob_pct: number;
   tornado_intensity: number;
+  tornado_sig?: number;
   wind_prob_pct: number;
   wind_intensity: number;
+  wind_sig?: number;
   hail_prob_pct: number;
   hail_intensity: number;
+  hail_sig?: number;
   headline: string;
   arrival_window: string | null;
   end_window: string | null;
@@ -252,10 +255,13 @@ export interface SeverePoint {
   in_arkansas: boolean;
   tornado_prob_pct: number;
   tornado_intensity: number;
+  tornado_sig?: number;
   wind_prob_pct: number;
   wind_intensity: number;
+  wind_sig?: number;
   hail_prob_pct: number;
   hail_intensity: number;
+  hail_sig?: number;
   spc_category: string;
   arrival_time: string | null;
   end_time: string | null;

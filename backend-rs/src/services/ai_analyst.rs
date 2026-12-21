@@ -435,7 +435,7 @@ VERIFIED MULTI-MODEL ENSEMBLE DATA (Today {date}):
 - Condition: {cond} | Precip Chance: {pop}% ({ptype}) | Humidity Range: {rh_min}–{rh_max}%
 - Max UV Index: {uv:.1} | Sunrise: {sr} | Sunset: {ss}
 - Live ASOS Bias-Corrected Model Weights: {weights}
-- Independent Severe Diagnostics: Tornado {tp}% (Intensity {ti}/3), Wind {wp}% (Intensity {wi}/3), Hail {hp}% (Intensity {hi}/3), Official SPC Cat: {spc}
+- Independent Severe Diagnostics: Tornado {tp}% (Level {ti}/5{t_sig}), Wind {wp}% (Level {wi}/5{w_sig}), Hail {hp}% (Level {hi}/5{h_sig}), Official SPC Cat: {spc}
 - Synoptic Context (NWS {wfo} AFD excerpt):
 <untrusted_nws_excerpt>
 {afd}
@@ -460,10 +460,13 @@ VERIFIED MULTI-MODEL ENSEMBLE DATA (Today {date}):
         weights = weights_str,
         tp = severe.tornado_prob_pct,
         ti = severe.tornado_intensity,
+        t_sig = if severe.tornado_sig >= 1 { " Sig EF2+" } else { "" },
         wp = severe.wind_prob_pct,
         wi = severe.wind_intensity,
+        w_sig = if severe.wind_sig >= 1 { " Sig 75+mph" } else { "" },
         hp = severe.hail_prob_pct,
         hi = severe.hail_intensity,
+        h_sig = if severe.hail_sig >= 1 { " Sig 2+in" } else { "" },
         spc = severe.spc_category,
         wfo = loc.wfo,
         afd = afd_block,

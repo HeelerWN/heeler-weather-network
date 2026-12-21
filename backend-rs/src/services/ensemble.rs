@@ -2272,7 +2272,7 @@ pub async fn fetch_ucar_gfs_domain_severe(
         } else {
             0.0
         };
-        let (torn_p, torn_i, wind_p, wind_i, hail_p, hail_i) =
+        let (torn_p, torn_i, torn_sig, wind_p, wind_i, wind_sig, hail_p, hail_i, hail_sig) =
             calibrate_severe_scores(&spc_pt, peak_cape, peak_gust, est_precip, min_frz_ft);
 
         out.push(SeverePoint {
@@ -2284,10 +2284,13 @@ pub async fn fetch_ucar_gfs_domain_severe(
             in_arkansas: loc.in_arkansas,
             tornado_prob_pct: torn_p,
             tornado_intensity: torn_i,
+            tornado_sig: torn_sig,
             wind_prob_pct: wind_p,
             wind_intensity: wind_i,
+            wind_sig: wind_sig,
             hail_prob_pct: hail_p,
             hail_intensity: hail_i,
+            hail_sig: hail_sig,
             spc_category: spc_pt.category,
             arrival_time: None,
             end_time: None,
@@ -2306,7 +2309,7 @@ pub async fn fetch_ucar_gfs_domain_severe(
 }
 
 /// Computes Heeler Weather Network's independent 0%-90% (5% step) Severe Weather Probabilities,
-/// 0-3 Intensity scale, and town arrival/end times across all 28 AR + 50-mile domain cities.
+/// 0-5 Risk Level scale (aligned with NOAA SPC) + independent Sig tier, and town arrival/end times.
 pub async fn fetch_domain_spatial_severe(
     client: &Client,
     cache: &CacheStore,
@@ -2455,7 +2458,7 @@ pub async fn fetch_domain_spatial_severe(
             }
         }
 
-        let (torn_p, torn_i, wind_p, wind_i, hail_p, hail_i) = calibrate_severe_scores(
+        let (torn_p, torn_i, torn_sig, wind_p, wind_i, wind_sig, hail_p, hail_i, hail_sig) = calibrate_severe_scores(
             &spc_pt,
             peak_cape,
             peak_gust,
@@ -2472,10 +2475,13 @@ pub async fn fetch_domain_spatial_severe(
             in_arkansas: loc.in_arkansas,
             tornado_prob_pct: torn_p,
             tornado_intensity: torn_i,
+            tornado_sig: torn_sig,
             wind_prob_pct: wind_p,
             wind_intensity: wind_i,
+            wind_sig: wind_sig,
             hail_prob_pct: hail_p,
             hail_intensity: hail_i,
+            hail_sig: hail_sig,
             spc_category: spc_pt.category,
             arrival_time: storm_times.first().cloned(),
             end_time: storm_times.last().cloned(),
@@ -2493,7 +2499,8 @@ pub async fn fetch_domain_spatial_severe(
     Ok(out)
 }
 
-/// Calibrates independent Heeler severe probabilities onto 0%-90% (5% increments) and 0-3 intensity
+/// Calibrates independent Heeler severe probabilities onto 0%-90% (5% increments),
+/// 0-5 Risk Level (aligned with NOAA SPC), and independent 0-2 Heeler Sig tiers
 /// by combining multi-model CAPE/gust/convective-rate/freezing-level diagnostics with SPC outlooks.
 pub fn calibrate_severe_scores(
     spc: &crate::services::spc::SpcPointRisk,
@@ -2501,11 +2508,11 @@ pub fn calibrate_severe_scores(
     peak_gust: f64,
     peak_precip: f64,
     min_frz_ft: f64,
-) -> (u8, u8, u8, u8, u8, u8) {
+) -> (u8, u8, u8, u8, u8, u8, u8, u8, u8) {
     // Independent NWP convective signal
     let conv_active = peak_cape >= 350.0 && peak_precip >= 0.04;
 
-    // Tornado probability (0..=90, 5% step)
+    // Tornado probability (0..=90, 5% step; preserves 2% Marginal)
     let mut torn_raw = spc.torn_prob as f64;
     if conv_active && peak_cape >= 1500.0 && peak_gust >= 40.0 {
         torn_raw = torn_raw.max(10.0);
@@ -2516,7 +2523,8 @@ pub fn calibrate_severe_scores(
         torn_raw = (torn_raw * 1.25).min(90.0);
     }
     let torn_p = quantize_tornado_pct(torn_raw);
-    let torn_i = intensity_scale(torn_p, spc.torn_sig, 2, 10, 30);
+    let torn_sig = if torn_p >= 2 && spc.torn_sig { 1 } else { 0 };
+    let torn_i = severe_risk_level_5(torn_p, torn_sig, true);
 
     // Damaging wind probability (0..=90, 5% step) — strictly gated on convective activity so dry gradient wind never false-alarms!
     let mut wind_raw = spc.wind_prob as f64;
@@ -2533,7 +2541,12 @@ pub fn calibrate_severe_scores(
         wind_raw = (wind_raw * 1.2).min(90.0);
     }
     let wind_p = quantize_5pct(wind_raw);
-    let wind_i = intensity_scale(wind_p, spc.wind_sig, 5, 25, 45);
+    let wind_sig = if wind_p >= 5 && (spc.wind_sig || (conv_active && peak_gust >= 58.0)) {
+        1
+    } else {
+        0
+    };
+    let wind_i = severe_risk_level_5(wind_p, wind_sig, false);
 
     // Hail probability (0..=90, 5% step)
     let mut hail_raw = spc.hail_prob as f64;
@@ -2549,9 +2562,16 @@ pub fn calibrate_severe_scores(
         hail_raw = (hail_raw * 1.2).min(90.0);
     }
     let hail_p = quantize_5pct(hail_raw);
-    let hail_i = intensity_scale(hail_p, spc.hail_sig, 5, 20, 40);
+    let hail_sig = if hail_p >= 5
+        && (spc.hail_sig || (conv_active && peak_cape >= 2000.0 && favorable_hail_frz))
+    {
+        1
+    } else {
+        0
+    };
+    let hail_i = severe_risk_level_5(hail_p, hail_sig, false);
 
-    (torn_p, torn_i, wind_p, wind_i, hail_p, hail_i)
+    (torn_p, torn_i, torn_sig, wind_p, wind_i, wind_sig, hail_p, hail_i, hail_sig)
 }
 
 pub fn build_severe_summary(
@@ -2565,7 +2585,7 @@ pub fn build_severe_summary(
     end: Option<String>,
 ) -> SevereSummaryCard {
     let spc_pt = evaluate_point(spc, loc.lat, loc.lon);
-    let (tp, ti, wp, wi, hp, hi) = calibrate_severe_scores(
+    let (tp, ti, ts, wp, wi, ws, hp, hi, hs) = calibrate_severe_scores(
         &spc_pt,
         peak_cape as f64,
         peak_gust as f64,
@@ -2575,19 +2595,24 @@ pub fn build_severe_summary(
 
     let max_i = ti.max(wi).max(hi);
     let headline = match max_i {
-        3 => "High-Impact Severe Weather Threat — Stay Alert".into(),
-        2 => "Significant Severe Thunderstorms Possible".into(),
-        1 => "Marginal / Isolated Severe Storm Potential".into(),
+        5 => "High Severe Weather Risk (Level 5/5) — Take Immediate Precautions".into(),
+        4 => "Moderate Severe Weather Risk (Level 4/5) — High-Impact Storms Likely".into(),
+        3 => "Enhanced Severe Weather Risk (Level 3/5) — Stay Alert".into(),
+        2 => "Slight Severe Weather Risk (Level 2/5) — Scattered Severe Storms Possible".into(),
+        1 => "Marginal Severe Weather Risk (Level 1/5) — Isolated Severe Storm Potential".into(),
         _ => "No Significant Severe Weather Expected".into(),
     };
 
     SevereSummaryCard {
         tornado_prob_pct: tp,
         tornado_intensity: ti,
+        tornado_sig: ts,
         wind_prob_pct: wp,
         wind_intensity: wi,
+        wind_sig: ws,
         hail_prob_pct: hp,
         hail_intensity: hi,
+        hail_sig: hs,
         headline,
         arrival_window: arrival,
         end_window: end,
@@ -2616,15 +2641,38 @@ pub fn quantize_tornado_pct(raw: f64) -> u8 {
     quantize_5pct(raw)
 }
 
-/// Maps probability + significant flag onto the 0-3 severity intensity scale.
-fn intensity_scale(prob: u8, sig: bool, t1: u8, t2: u8, t3: u8) -> u8 {
+/// Maps calibrated severe probability + independent Heeler Sig tier (0..=2) onto the
+/// 0-5 severe risk scale aligned 1-to-1 with NOAA SPC's official probabilistic-to-categorical matrix:
+///   0 = None · 1 = Marginal · 2 = Slight · 3 = Enhanced · 4 = Moderate · 5 = High
+/// Tornado: 2% = 1/5, 5% = 2/5, 10% (or 15% non-Sig) = 3/5, 15%+ Sig (or 30% non-Sig) = 4/5, 30%+ Sig (or 45%+) = 5/5.
+/// Wind / Hail / Day 3: 5–10% = 1/5, 15–25% = 2/5, 30–40% (or 45% non-Sig) = 3/5, 45%+ Sig (or 60% non-Sig) = 4/5, 60%+ Sig (or 70%+) = 5/5.
+pub fn severe_risk_level_5(prob: u8, sig_tier: u8, is_tornado: bool) -> u8 {
     if prob == 0 {
-        0
-    } else if prob >= t3 || (sig && prob >= t2) {
+        return 0;
+    }
+    if is_tornado {
+        if prob >= 45 || (sig_tier >= 1 && prob >= 30) || (sig_tier >= 2 && prob >= 15) {
+            5
+        } else if prob >= 30 || (sig_tier >= 1 && prob >= 15) {
+            4
+        } else if prob >= 10 {
+            3
+        } else if prob >= 5 {
+            2
+        } else if prob >= 2 {
+            1
+        } else {
+            0
+        }
+    } else if prob >= 70 || (sig_tier >= 1 && prob >= 60) || (sig_tier >= 2 && prob >= 45) {
+        5
+    } else if prob >= 60 || (sig_tier >= 1 && prob >= 45) {
+        4
+    } else if prob >= 30 {
         3
-    } else if prob >= t2 || sig {
+    } else if prob >= 15 {
         2
-    } else if prob >= t1 {
+    } else if prob >= 5 {
         1
     } else {
         0

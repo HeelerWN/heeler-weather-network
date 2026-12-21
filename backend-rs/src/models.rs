@@ -126,12 +126,18 @@ pub struct HourlyForecast {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SevereSummaryCard {
-    pub tornado_prob_pct: u8,     // 0..=90 in 5% increments
-    pub tornado_intensity: u8,    // 0..=3
+    pub tornado_prob_pct: u8,     // 0..=90 in 5% increments (plus 2% marginal tornado)
+    pub tornado_intensity: u8,    // 0..=5 (aligned with 0-5 severe risk scale)
+    #[serde(default)]
+    pub tornado_sig: u8,          // 0=None, 1=Heeler Sig (EF2+), 2=Heeler High Sig (EF3+)
     pub wind_prob_pct: u8,        // 0..=90 in 5% increments
-    pub wind_intensity: u8,       // 0..=3
+    pub wind_intensity: u8,       // 0..=5
+    #[serde(default)]
+    pub wind_sig: u8,             // 0=None, 1=Heeler Sig (75+ mph), 2=Heeler High Sig (85+ mph)
     pub hail_prob_pct: u8,        // 0..=90 in 5% increments
-    pub hail_intensity: u8,       // 0..=3
+    pub hail_intensity: u8,       // 0..=5
+    #[serde(default)]
+    pub hail_sig: u8,             // 0=None, 1=Heeler Sig (2"+), 2=Heeler High Sig (2.75"+)
     pub headline: String,
     pub arrival_window: Option<String>,
     pub end_window: Option<String>,
@@ -229,12 +235,18 @@ pub struct SeverePoint {
     pub lat: f64,
     pub lon: f64,
     pub in_arkansas: bool,
-    pub tornado_prob_pct: u8,   // 0..=90, step 5
-    pub tornado_intensity: u8,  // 0..=3
+    pub tornado_prob_pct: u8,   // 0..=90, step 5 (plus 2% tornado marginal)
+    pub tornado_intensity: u8,  // 0..=5 (aligned with 0-5 severe risk scale)
+    #[serde(default)]
+    pub tornado_sig: u8,        // 0=None, 1=Heeler Sig, 2=Heeler High Sig
     pub wind_prob_pct: u8,      // 0..=90, step 5
-    pub wind_intensity: u8,     // 0..=3
+    pub wind_intensity: u8,     // 0..=5
+    #[serde(default)]
+    pub wind_sig: u8,           // 0=None, 1=Heeler Sig, 2=Heeler High Sig
     pub hail_prob_pct: u8,      // 0..=90, step 5
-    pub hail_intensity: u8,     // 0..=3
+    pub hail_intensity: u8,     // 0..=5
+    #[serde(default)]
+    pub hail_sig: u8,           // 0=None, 1=Heeler Sig, 2=Heeler High Sig
     pub spc_category: String,
     pub arrival_time: Option<String>,
     pub end_time: Option<String>,
