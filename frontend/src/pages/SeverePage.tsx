@@ -1376,6 +1376,19 @@ export function SeverePage({
             ))}
           </div>
         )}
+        {compareMode !== 'heeler' && (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-slate-600 dark:text-slate-300">
+            <span className="inline-flex items-center px-1.5 py-1 rounded bg-slate-900 border border-slate-700/80 shrink-0">
+              <span className="w-4 h-0 border-t-2 border-dotted border-white inline-block shrink-0" />
+            </span>
+            <span>
+              <strong className="text-slate-800 dark:text-white">White Dotted Outline (NWS CIG / Hatched):</strong>{' '}
+              {isTornado
+                ? 'Official NWS SPC higher-intensity area — stronger EF2+ tornadoes possible.'
+                : 'Official NWS SPC higher-intensity area — significant severe (75+ mph wind or 2"+ hail) possible.'}
+            </span>
+          </div>
+        )}
       </div>
     );
   };
