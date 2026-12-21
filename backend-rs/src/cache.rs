@@ -524,17 +524,20 @@ impl CacheStore {
             .format("%Y-%m-%d")
             .to_string();
 
-        let provider_order: [(&str, &str); 10] = [
+        let provider_order: [(&str, &str); 13] = [
             ("heeler_ai", "Heeler Weather Network"),
             ("nws_official", "National Weather Service (NWS)"),
-            ("ecmwf_aifs025_single", "ECMWF AIFS (Euro AI)"),
-            ("ncep_aigfs025", "NOAA AI-GFS"),
             ("ncep_nbm_conus", "NOAA NBM 2.5km"),
-            ("ecmwf_ifs025", "ECMWF IFS (Euro)"),
-            ("gfs_seamless", "NOAA GFS+HRRR"),
-            ("ukmo_seamless", "UK Met Office 10km"),
+            ("gfs_hrrr", "NOAA HRRR 3km"),
+            ("ncep_rrfs_conus", "NOAA RRFS 3km"),
+            ("ecmwf_ifs", "ECMWF IFS 9km (Euro)"),
+            ("ecmwf_aifs025_single", "ECMWF AIFS (Euro AI)"),
+            ("gfs_seamless", "NOAA GFS"),
             ("icon_seamless", "DWD ICON"),
             ("gem_seamless", "CMC RDPS+GEM"),
+            ("ukmo_seamless", "UK Met Office 10km"),
+            ("ncep_aigfs025", "NOAA AI-GFS"),
+            ("ecmwf_ifs025", "ECMWF IFS 25km (Legacy)"),
         ];
 
         let Ok(conn) = self.conn.lock() else {
@@ -822,8 +825,9 @@ impl CacheStore {
              WHERE vf.target_date >= ?1
                AND vf.lead_days <= 3
                AND vf.provider IN (
-                   'ncep_nbm_conus', 'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless',
-                   'gfs_seamless', 'ncep_aigfs025', 'ukmo_seamless', 'gem_seamless'
+                   'ncep_nbm_conus', 'gfs_hrrr', 'ncep_rrfs_conus', 'ecmwf_ifs', 'ecmwf_ifs025',
+                   'ecmwf_aifs025_single', 'icon_seamless', 'gfs_seamless', 'ncep_aigfs025',
+                   'ukmo_seamless', 'gem_seamless'
                )
                AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
              GROUP BY vf.provider",
@@ -864,44 +868,48 @@ impl CacheStore {
             let sql = format!(
                 "SELECT
                     SUM((vf.high_f - vo.actual_high_f) * CASE vf.provider
-                        WHEN 'ncep_nbm_conus' THEN 2.20
+                        WHEN 'ncep_nbm_conus' THEN 2.40
+                        WHEN 'gfs_hrrr' THEN 1.55
+                        WHEN 'ncep_rrfs_conus' THEN 1.45
+                        WHEN 'ecmwf_ifs' THEN 1.35
                         WHEN 'ecmwf_ifs025' THEN 1.25
-                        WHEN 'ecmwf_aifs025_single' THEN 1.25
+                        WHEN 'ecmwf_aifs025_single' THEN 1.15
                         WHEN 'icon_seamless' THEN 0.90
-                        WHEN 'gem_seamless' THEN 0.85
-                        WHEN 'gfs_seamless' THEN 0.70
-                        WHEN 'ncep_aigfs025' THEN 0.55
-                        WHEN 'ukmo_seamless' THEN 0.55
+                        WHEN 'gem_seamless' THEN 0.65
+                        WHEN 'gfs_seamless' THEN 0.65
                         ELSE 0.0 END) /
                     NULLIF(SUM(CASE vf.provider
-                        WHEN 'ncep_nbm_conus' THEN 2.20
+                        WHEN 'ncep_nbm_conus' THEN 2.40
+                        WHEN 'gfs_hrrr' THEN 1.55
+                        WHEN 'ncep_rrfs_conus' THEN 1.45
+                        WHEN 'ecmwf_ifs' THEN 1.35
                         WHEN 'ecmwf_ifs025' THEN 1.25
-                        WHEN 'ecmwf_aifs025_single' THEN 1.25
+                        WHEN 'ecmwf_aifs025_single' THEN 1.15
                         WHEN 'icon_seamless' THEN 0.90
-                        WHEN 'gem_seamless' THEN 0.85
-                        WHEN 'gfs_seamless' THEN 0.70
-                        WHEN 'ncep_aigfs025' THEN 0.55
-                        WHEN 'ukmo_seamless' THEN 0.55
+                        WHEN 'gem_seamless' THEN 0.65
+                        WHEN 'gfs_seamless' THEN 0.65
                         ELSE 0.0 END), 0.0),
                     SUM((vf.low_f - vo.actual_low_f) * CASE vf.provider
-                        WHEN 'ncep_nbm_conus' THEN 3.20
-                        WHEN 'ecmwf_aifs025_single' THEN 1.35
-                        WHEN 'ecmwf_ifs025' THEN 1.30
-                        WHEN 'icon_seamless' THEN 0.90
-                        WHEN 'gem_seamless' THEN 0.85
-                        WHEN 'gfs_seamless' THEN 0.60
-                        WHEN 'ncep_aigfs025' THEN 0.45
-                        WHEN 'ukmo_seamless' THEN 0.45
+                        WHEN 'ncep_nbm_conus' THEN 3.10
+                        WHEN 'gfs_hrrr' THEN 1.65
+                        WHEN 'ncep_rrfs_conus' THEN 1.45
+                        WHEN 'ecmwf_aifs025_single' THEN 1.20
+                        WHEN 'ecmwf_ifs' THEN 1.15
+                        WHEN 'ecmwf_ifs025' THEN 1.10
+                        WHEN 'gem_seamless' THEN 0.95
+                        WHEN 'icon_seamless' THEN 0.70
+                        WHEN 'gfs_seamless' THEN 0.35
                         ELSE 0.0 END) /
                     NULLIF(SUM(CASE vf.provider
-                        WHEN 'ncep_nbm_conus' THEN 3.20
-                        WHEN 'ecmwf_aifs025_single' THEN 1.35
-                        WHEN 'ecmwf_ifs025' THEN 1.30
-                        WHEN 'icon_seamless' THEN 0.90
-                        WHEN 'gem_seamless' THEN 0.85
-                        WHEN 'gfs_seamless' THEN 0.60
-                        WHEN 'ncep_aigfs025' THEN 0.45
-                        WHEN 'ukmo_seamless' THEN 0.45
+                        WHEN 'ncep_nbm_conus' THEN 3.10
+                        WHEN 'gfs_hrrr' THEN 1.65
+                        WHEN 'ncep_rrfs_conus' THEN 1.45
+                        WHEN 'ecmwf_aifs025_single' THEN 1.20
+                        WHEN 'ecmwf_ifs' THEN 1.15
+                        WHEN 'ecmwf_ifs025' THEN 1.10
+                        WHEN 'gem_seamless' THEN 0.95
+                        WHEN 'icon_seamless' THEN 0.70
+                        WHEN 'gfs_seamless' THEN 0.35
                         ELSE 0.0 END), 0.0),
                     COUNT(DISTINCT vf.station_id || '|' || vf.target_date || '|' || vf.lead_days)
                  FROM verification_forecasts vf
@@ -910,8 +918,8 @@ impl CacheStore {
                  WHERE vf.target_date >= ?1
                    {stn_clause}
                    AND vf.provider IN (
-                       'ncep_nbm_conus', 'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless',
-                       'gfs_seamless', 'ncep_aigfs025', 'ukmo_seamless', 'gem_seamless'
+                       'ncep_nbm_conus', 'gfs_hrrr', 'ncep_rrfs_conus', 'ecmwf_ifs', 'ecmwf_ifs025',
+                       'ecmwf_aifs025_single', 'icon_seamless', 'gfs_seamless', 'gem_seamless'
                    )
                    AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
                    {regime_clause}"

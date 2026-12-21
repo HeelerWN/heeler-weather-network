@@ -198,6 +198,15 @@ pub fn strip_json_wrappers(raw: &str) -> String {
     t.to_string()
 }
 
+/// Detects accidental CJK / full-width code-switch tokens so local Qwen2.5 models never emit non-English characters.
+pub fn contains_cjk_leak(s: &str) -> bool {
+    s.chars().any(|c| {
+        ('\u{3000}'..='\u{30FF}').contains(&c)
+            || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+            || ('\u{FF00}'..='\u{FFEF}').contains(&c)
+    })
+}
+
 pub fn sanitize_ai_prose(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     // Remove any leaked <think>...</think> blocks
@@ -470,7 +479,10 @@ VERIFIED MULTI-MODEL ENSEMBLE DATA (Today {date}):
             "stream": false,
             "options": {
                 "num_predict": 640,
-                "temperature": 0.15
+                "temperature": 0.15,
+                "top_p": 0.85,
+                "top_k": 30,
+                "min_p": 0.05
             },
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -496,6 +508,9 @@ VERIFIED MULTI-MODEL ENSEMBLE DATA (Today {date}):
                 .or_else(|| resp.get("response").and_then(|v| v.as_str()))
                 .ok_or_else(|| anyhow!("Ollama returned empty response"))?;
 
+            if contains_cjk_leak(raw_text) {
+                return Err(anyhow!("Invalid JSON from Ollama ({}): non-English CJK token leak", m_owned));
+            }
             let cleaned_json = strip_json_wrappers(raw_text);
             let parsed: OllamaBriefingJson = serde_json::from_str(&cleaned_json)
                 .map_err(|e| anyhow!("Invalid JSON from Ollama ({}): {}", m_owned, e))?;
@@ -604,7 +619,10 @@ pub async fn synthesize_short_discussion(
             "stream": false,
             "options": {
                 "num_predict": 260,
-                "temperature": 0.15
+                "temperature": 0.15,
+                "top_p": 0.85,
+                "top_k": 30,
+                "min_p": 0.05
             },
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -629,8 +647,8 @@ pub async fn synthesize_short_discussion(
                 .and_then(|v| v.as_str())
                 .or_else(|| resp.get("response").and_then(|v| v.as_str()))
                 .map(sanitize_ai_prose)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("Empty AI discussion from {}", m_owned))?;
+                .filter(|s| !s.is_empty() && !contains_cjk_leak(s))
+                .ok_or_else(|| anyhow!("Empty or non-English AI discussion from {}", m_owned))?;
 
             Ok::<String, anyhow::Error>(text)
         }
@@ -703,7 +721,10 @@ pub async fn synthesize_chat_briefing(
             "think": false,
             "options": {
                 "num_predict": 260,
-                "temperature": 0.2
+                "temperature": 0.2,
+                "top_p": 0.85,
+                "top_k": 30,
+                "min_p": 0.05
             },
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -727,8 +748,8 @@ pub async fn synthesize_chat_briefing(
                 .and_then(|m| m.get("content"))
                 .and_then(|v| v.as_str())
                 .map(sanitize_ai_prose)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("Empty AI chat briefing from {}", m_owned))?;
+                .filter(|s| !s.is_empty() && !contains_cjk_leak(s))
+                .ok_or_else(|| anyhow!("Empty or non-English AI chat briefing from {}", m_owned))?;
 
             Ok::<String, anyhow::Error>(text)
         }

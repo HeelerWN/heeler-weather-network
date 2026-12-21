@@ -15,23 +15,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// 8 non-redundant deterministic models (Physics + Dual-AI Hybrid: ECMWF AIFS + NOAA AI-GFS + UKMO 10km).
-pub const ENSEMBLE_MODELS: [&str; 8] = [
-    "gfs_seamless",         // NOAA HRRR 3km (0-48h) + GFS global
-    "ncep_nbm_conus",       // NOAA National Blend of Models 2.5km
-    "ncep_aigfs025",        // NOAA Operational AI-GFS 0.25° (US Global AI!)
-    "ecmwf_ifs025",         // ECMWF IFS Physics
-    "ecmwf_aifs025_single", // ECMWF AIFS Graph-NN AI (Euro Global AI!)
-    "ukmo_seamless",        // UK Met Office Global 10km (#3 global NWP physics!)
+/// 10 non-redundant deterministic models (High-Res 3km CONUS HRRR + RRFS + 2.5km NBM + 9km ECMWF IFS + Dual-AI).
+pub const ENSEMBLE_MODELS: [&str; 10] = [
+    "gfs_seamless",         // NOAA GFS Global (index 0 for ML-MOS reference)
+    "ncep_nbm_conus",       // NOAA National Blend of Models 2.5km (index 1 for ML-MOS reference)
+    "gfs_hrrr",             // Standalone NOAA HRRR 3km CONUS (0-61h!)
+    "ncep_rrfs_conus",      // Standalone NOAA RRFS 3km CONUS (0-91h!)
+    "ncep_aigfs025",        // NOAA Operational AI-GFS 0.25° (precip & Days 4-7)
+    "ecmwf_ifs",            // ECMWF IFS Operational 9km Physics!
+    "ecmwf_aifs025_single", // ECMWF AIFS Graph-NN AI 0.25°
+    "ukmo_seamless",        // UK Met Office Global 10km (#1 PoP Brier 0.0074!)
     "icon_seamless",        // DWD ICON Physics (not in NBM v4.3!)
     "gem_seamless",         // CMC RDPS 10km + GEM Global
 ];
 
-/// 6 physics-strong non-redundant models for spatial precipitation maps (excludes AI MSE rain blurring).
-pub const SPATIAL_PRECIP_MODELS: [&str; 6] = [
+/// 7 physics-strong non-redundant models for spatial precipitation maps (excludes AI MSE rain blurring).
+pub const SPATIAL_PRECIP_MODELS: [&str; 7] = [
     "gfs_seamless",
+    "ncep_rrfs_conus",
     "ncep_nbm_conus",
-    "ecmwf_ifs025",
+    "ecmwf_ifs",
     "ukmo_seamless",
     "icon_seamless",
     "gem_seamless",
@@ -39,10 +42,12 @@ pub const SPATIAL_PRECIP_MODELS: [&str; 6] = [
 
 pub fn model_display_name(id: &str) -> &'static str {
     match id {
-        "gfs_seamless" => "NOAA GFS+HRRR",
+        "gfs_seamless" => "NOAA GFS",
+        "gfs_hrrr" => "NOAA HRRR 3km",
+        "ncep_rrfs_conus" => "NOAA RRFS 3km",
         "ncep_nbm_conus" => "NOAA NBM 2.5km",
         "ncep_aigfs025" => "NOAA AI-GFS",
-        "ecmwf_ifs025" => "ECMWF IFS (Euro)",
+        "ecmwf_ifs" | "ecmwf_ifs025" => "ECMWF IFS 9km (Euro)",
         "ecmwf_aifs025_single" => "ECMWF AIFS (Euro AI)",
         "ukmo_seamless" => "UK Met Office (UKMO)",
         "icon_seamless" => "DWD ICON",
@@ -51,104 +56,115 @@ pub fn model_display_name(id: &str) -> &'static str {
     }
 }
 
-/// Lead-time and variable-specific skill priors grounded in NOAA MDL & ECMWF AIFS/UKMO verification:
-/// Lead-time-aware & verified-skill meteorological prior weights:
-/// - Hours 0-18: NOAA NBM 2.5km + HRRR/GFS 3km lead on mesoscale fronts & boundary layer
-/// - Days 1-3 Temps: NOAA NBM 2.5km (verified #1 in AR) + ECMWF IFS/AIFS anchor the center;
-///   higher-diurnal-bias global models (UKMO, AI-GFS) stay down-weighted until verified skill improves
-/// - Precip: Physics/NBM/HRRR/ECMWF lead; AI models stay down-weighted to prevent storm-peak blurring
+/// Lead-time and variable-specific skill priors grounded in live Arkansas ASOS verification:
+/// - Days 0-2 Temps: 2.5 km NBM + 3 km HRRR + 3 km RRFS + 9 km ECMWF IFS anchor the center;
+///   `ncep_aigfs025` (+7.2°F warm-low bias) and `ukmo_seamless` (-4.6°F high / +6.5°F low diurnal crush)
+///   are strictly ZEROED on Day 0-2 temps while kept for precip/PoP (where UKMO Brier 0.0074 is #1!).
+/// - Days 4-7 Temps: NBM + 9 km ECMWF IFS + ECMWF AIFS lead synoptic guidance.
 pub fn prior_model_weight(model: &str, lead_hours: usize, is_precip: bool) -> f64 {
     if is_precip {
         return match model {
-            "ncep_nbm_conus" => 1.55,
-            "gfs_seamless" => if lead_hours <= 36 { 1.35 } else { 1.05 },
-            "ecmwf_ifs025" => 1.30,
-            "ukmo_seamless" => 1.10,
-            "icon_seamless" => 1.05,
-            "gem_seamless" => 1.00,
+            "ncep_nbm_conus" => 1.65,
+            "ukmo_seamless" => 1.45,
+            "ncep_rrfs_conus" => if lead_hours <= 84 { 1.40 } else { 0.0 },
+            "gfs_hrrr" => if lead_hours <= 48 { 1.35 } else { 0.0 },
+            "ecmwf_ifs" | "ecmwf_ifs025" => 1.35,
+            "gem_seamless" => 1.25,
+            "gfs_seamless" => 1.00,
+            "icon_seamless" => 1.00,
+            "ncep_aigfs025" => 0.70,
             "ecmwf_aifs025_single" => 0.55,
-            "ncep_aigfs025" => 0.55,
             _ => 1.0,
         };
     }
 
     if lead_hours <= 18 {
         match model {
-            "ncep_nbm_conus" => 1.85,
-            "gfs_seamless" => 1.25,
-            "ecmwf_ifs025" => 1.10,
-            "ecmwf_aifs025_single" => 1.05,
-            "gem_seamless" => 0.95,
+            "ncep_nbm_conus" => 2.10,
+            "gfs_hrrr" => 1.80,
+            "ncep_rrfs_conus" => 1.50,
+            "ecmwf_ifs" | "ecmwf_ifs025" => 1.30,
+            "ecmwf_aifs025_single" => 1.00,
             "icon_seamless" => 0.90,
-            "ncep_aigfs025" => 0.65,
-            "ukmo_seamless" => 0.60,
+            "gem_seamless" => 0.65,
+            "gfs_seamless" => 0.60,
+            "ncep_aigfs025" => 0.0,
+            "ukmo_seamless" => 0.0,
             _ => 1.0,
         }
     } else if lead_hours <= 72 {
         match model {
-            "ncep_nbm_conus" => 2.20,
-            "ecmwf_ifs025" => 1.20,
-            "ecmwf_aifs025_single" => 1.20,
+            "ncep_nbm_conus" => 2.40,
+            "gfs_hrrr" => 1.55,
+            "ncep_rrfs_conus" => 1.45,
+            "ecmwf_ifs" | "ecmwf_ifs025" => 1.35,
+            "ecmwf_aifs025_single" => 1.15,
             "icon_seamless" => 0.90,
-            "gem_seamless" => 0.80,
-            "gfs_seamless" => 0.75,
-            "ncep_aigfs025" => 0.55,
-            "ukmo_seamless" => 0.50,
+            "gem_seamless" => 0.65,
+            "gfs_seamless" => 0.65,
+            "ncep_aigfs025" => 0.0,
+            "ukmo_seamless" => 0.0,
             _ => 1.0,
         }
     } else {
         match model {
-            "ncep_nbm_conus" => 1.65,
+            "ncep_nbm_conus" => 1.75,
+            "ecmwf_ifs" | "ecmwf_ifs025" => 1.45,
             "ecmwf_aifs025_single" => 1.40,
-            "ecmwf_ifs025" => 1.35,
             "icon_seamless" => 1.00,
-            "ncep_aigfs025" => 0.85,
             "gfs_seamless" => 0.85,
-            "ukmo_seamless" => 0.80,
             "gem_seamless" => 0.80,
+            "ncep_aigfs025" => 0.50,
+            "ukmo_seamless" => 0.45,
+            "gfs_hrrr" | "ncep_rrfs_conus" => 0.0,
             _ => 1.0,
         }
     }
 }
 
 /// Overnight Low-specific prior weights verified against Arkansas ASOS nocturnal inversions:
-/// 2.5 km NOAA NBM leads strongly on shallow radiative cooling; coarse global models with
-/// verified +5°F to +7°F warm-low bias (GFS, UKMO, AI-GFS) stay sharply down-weighted on lows.
+/// 2.5 km NOAA NBM + 3 km HRRR + 3 km RRFS capture shallow radiative cooling; coarse global models
+/// with verified +6°F to +7°F warm-low bias (UKMO, AI-GFS) are zeroed on Days 0-2 lows!
 pub fn prior_low_model_weight(model: &str, lead_hours: usize) -> f64 {
     if lead_hours <= 18 {
         match model {
-            "ncep_nbm_conus" => 2.80,
-            "ecmwf_aifs025_single" => 1.15,
-            "ecmwf_ifs025" => 1.10,
-            "gem_seamless" => 0.85,
-            "icon_seamless" => 0.75,
-            "gfs_seamless" => 0.50,
-            "ncep_aigfs025" => 0.25,
-            "ukmo_seamless" => 0.25,
+            "ncep_nbm_conus" => 3.10,
+            "gfs_hrrr" => 1.85,
+            "ncep_rrfs_conus" => 1.50,
+            "ecmwf_aifs025_single" => 1.20,
+            "ecmwf_ifs" | "ecmwf_ifs025" => 1.15,
+            "gem_seamless" => 0.95,
+            "icon_seamless" => 0.70,
+            "gfs_seamless" => 0.35,
+            "ncep_aigfs025" => 0.0,
+            "ukmo_seamless" => 0.0,
             _ => 0.8,
         }
     } else if lead_hours <= 72 {
         match model {
-            "ncep_nbm_conus" => 3.20,
-            "ecmwf_aifs025_single" => 1.15,
-            "ecmwf_ifs025" => 1.10,
-            "gem_seamless" => 0.85,
-            "icon_seamless" => 0.75,
-            "gfs_seamless" => 0.45,
-            "ncep_aigfs025" => 0.25,
-            "ukmo_seamless" => 0.25,
+            "ncep_nbm_conus" => 3.10,
+            "gfs_hrrr" => 1.65,
+            "ncep_rrfs_conus" => 1.45,
+            "ecmwf_aifs025_single" => 1.20,
+            "ecmwf_ifs" | "ecmwf_ifs025" => 1.15,
+            "gem_seamless" => 0.95,
+            "icon_seamless" => 0.70,
+            "gfs_seamless" => 0.35,
+            "ncep_aigfs025" => 0.0,
+            "ukmo_seamless" => 0.0,
             _ => 0.8,
         }
     } else {
         match model {
-            "ncep_nbm_conus" => 2.20,
+            "ncep_nbm_conus" => 2.30,
             "ecmwf_aifs025_single" => 1.35,
-            "ecmwf_ifs025" => 1.30,
-            "icon_seamless" => 0.90,
-            "gem_seamless" => 0.85,
-            "gfs_seamless" => 0.60,
-            "ncep_aigfs025" => 0.45,
-            "ukmo_seamless" => 0.45,
+            "ecmwf_ifs" | "ecmwf_ifs025" => 1.30,
+            "gem_seamless" => 0.90,
+            "icon_seamless" => 0.85,
+            "gfs_seamless" => 0.55,
+            "ncep_aigfs025" => 0.30,
+            "ukmo_seamless" => 0.30,
+            "gfs_hrrr" | "ncep_rrfs_conus" => 0.0,
             _ => 0.8,
         }
     }
@@ -396,14 +412,14 @@ async fn fetch_133_member_daily_percentiles(
 pub async fn prewarm_point_open_meteo(client: &Client, cache: &CacheStore, lat: f64, lon: f64) {
     let glat = snap_model_coord(lat);
     let glon = snap_model_coord(lon);
-    let det_cache_key = format!("om_det:v4:{:.2}:{:.2}", glat, glon);
+    let det_cache_key = format!("om_det:v5:{:.2}:{:.2}", glat, glon);
     let det_fut = async {
         if cache.get_fresh::<Value>(&det_cache_key).is_some() || open_meteo_in_cooldown(cache) {
             return;
         }
         let models_param = ENSEMBLE_MODELS.join(",");
         let url = format!(
-            "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,cloud_cover,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,sunrise,sunset,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
+            "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,cloud_cover,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,convective_inhibition,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,sunrise,sunset,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
             glat, glon, models_param
         );
         if let Ok(resp) = client
@@ -436,11 +452,11 @@ pub async fn fetch_point_ensemble(
     let glon = snap_model_coord(loc.lon);
     let models_param = ENSEMBLE_MODELS.join(",");
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,cloud_cover,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,sunrise,sunset,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
+        "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,cloud_cover,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,convective_inhibition,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,sunrise,sunset,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
         glat, glon, models_param
     );
 
-    let det_cache_key = format!("om_det:v4:{:.2}:{:.2}", glat, glon);
+    let det_cache_key = format!("om_det:v5:{:.2}:{:.2}", glat, glon);
     let det_fut = async {
         if let Some(cached) = cache.get_fresh::<Value>(&det_cache_key) {
             return Ok::<Value, anyhow::Error>(cached);
@@ -940,6 +956,7 @@ pub async fn fetch_point_ensemble(
         .map(|e| e.member_count)
         .unwrap_or(0);
 
+    let nbm_s3_snap = crate::services::s3_nwp::get_cached_nbm_s3(cache);
     let mut weekly = Vec::new();
     for (d_idx, date_str) in dates.iter().take(7).enumerate() {
         let lead_h = d_idx * 24 + 12;
@@ -1178,7 +1195,49 @@ pub async fn fetch_point_ensemble(
         let mut low_min = (lo_min_f + lo_shift).round() as i32;
         let mut low_max = ((lo_max_f + lo_shift).round() as i32).max(low_min + 2);
 
-        // Enforce physical low <= high ordering after independent high/low bias & ML-MOS shifts
+        // Anchor 7-day daily High/Low & PoP against Direct AWS S3 NOAA NBM v4.3 true 12-hour continuous
+        // TMAX/TMIN & calibrated PoP12 (eliminates Open-Meteo 1-hour snapshot high/low clipping!).
+        let nbm_s3_day = nbm_s3_snap
+            .as_ref()
+            .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, date_str));
+        if let Some(nbm_d) = nbm_s3_day {
+            if let Some(nbm_hi) = nbm_d.tmax_f.filter(|v| v.is_finite() && (-30.0..=125.0).contains(v)) {
+                let cur_mid = 0.5 * (high_min as f64 + high_max as f64);
+                let hw = (0.5 * (high_max - high_min) as f64).max(1.0);
+                let blended = cur_mid * 0.65 + nbm_hi * 0.35;
+                high_min = (blended - hw).round() as i32;
+                high_max = ((blended + hw).round() as i32).max(high_min + 2);
+            }
+            if let Some(nbm_lo) = nbm_d.tmin_f.filter(|v| v.is_finite() && (-30.0..=110.0).contains(v)) {
+                let cur_mid = 0.5 * (low_min as f64 + low_max as f64);
+                let hw = (0.5 * (low_max - low_min) as f64).max(1.0);
+                let blended = cur_mid * 0.65 + nbm_lo * 0.35;
+                low_min = (blended - hw).round() as i32;
+                low_max = ((blended + hw).round() as i32).max(low_min + 2);
+            }
+            // Log direct AWS S3 NBM v4.3 on Days 1–3 for tracked Arkansas ASOS hubs so our verification scorecard tracks it!
+            if loc.in_arkansas
+                && !loc.asos_station.is_empty()
+                && loc.id != "custom-point"
+                && (1..=3).contains(&d_idx)
+            {
+                if let (Some(nbm_hi), Some(nbm_lo)) = (nbm_d.tmax_f, nbm_d.tmin_f) {
+                    cache.upsert_verification_forecast(
+                        &loc.asos_station,
+                        &loc.id,
+                        date_str,
+                        d_idx as i32,
+                        "noaa_nbm_s3",
+                        nbm_hi,
+                        nbm_lo,
+                        nbm_d.pop12_max_pct as f64,
+                        nbm_d.qpf_in,
+                    );
+                }
+            }
+        }
+
+        // Enforce physical low <= high ordering after independent high/low bias, ML-MOS & NBM S3 anchoring
         if low_min > high_min {
             low_min = high_min;
         }
@@ -1214,6 +1273,9 @@ pub async fn fetch_point_ensemble(
         };
         if let Some(mos_pop) = ml_adj.calibrated_pop_pct {
             blended_pop = blended_pop * 0.65 + mos_pop * 0.35;
+        }
+        if let Some(nbm_d) = nbm_s3_day {
+            blended_pop = blended_pop * 0.75 + (nbm_d.pop12_max_pct as f64) * 0.25;
         }
         let pop = blended_pop.round().clamp(0.0, 100.0) as u8;
 
@@ -1378,7 +1440,7 @@ pub async fn fetch_domain_spatial_precip(
         _ => 24,
     };
 
-    let raw_key = "om_spatial_precip:v2";
+    let raw_key = "om_spatial_precip:v3";
     let val: Value = if let Some(cached) = cache.get_fresh::<Value>(raw_key) {
         cached
     } else if open_meteo_in_cooldown(cache) {
@@ -1400,7 +1462,7 @@ pub async fn fetch_domain_spatial_precip(
             .join(",");
         let models_param = SPATIAL_PRECIP_MODELS.join(",");
         let url = format!(
-            "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&models={}&hourly=temperature_2m,precipitation,rain,snowfall,precipitation_probability,weather_code&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
+            "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&models={}&hourly=temperature_2m,precipitation,rain,snowfall,precipitation_probability,weather_code&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=8",
             lats, lons, models_param
         );
         match client
@@ -1479,7 +1541,8 @@ pub async fn fetch_domain_spatial_precip(
 
         for m in SPATIAL_PRECIP_MODELS {
             let p_arr = read_f64_vec(h, &format!("precipitation_{}", m));
-            if p_arr.is_empty() {
+            // Skip short-horizon 3km models (e.g. RRFS 91h / HRRR 48h) on 7d windows so they never bias full-week sums low!
+            if p_arr.is_empty() || (hours_window > 96 && (m == "ncep_rrfs_conus" || m == "gfs_hrrr")) {
                 continue;
             }
             let r_arr = read_f64_vec(h, &format!("rain_{}", m));
@@ -1922,7 +1985,7 @@ pub async fn fetch_domain_spatial_severe(
     spc: &SpcBundle,
 ) -> Result<Vec<SeverePoint>> {
     let locs = domain_locations();
-    let raw_key = "om_spatial_severe:v2";
+    let raw_key = "om_spatial_severe:v3";
     let val: Value = if let Some(cached) = cache.get_fresh::<Value>(raw_key) {
         cached
     } else if open_meteo_in_cooldown(cache) {
@@ -1943,7 +2006,7 @@ pub async fn fetch_domain_spatial_severe(
             .collect::<Vec<_>>()
             .join(",");
         let url = format!(
-            "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&models=gfs_seamless,ecmwf_ifs025,icon_seamless&hourly=cape,wind_gusts_10m,precipitation,weather_code,freezing_level_height&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=2",
+            "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&models=gfs_seamless,ncep_rrfs_conus,ecmwf_ifs,icon_seamless&hourly=cape,convective_inhibition,wind_gusts_10m,precipitation,weather_code,freezing_level_height&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=2",
             lats, lons
         );
         match client
@@ -2031,16 +2094,19 @@ pub async fn fetch_domain_spatial_severe(
                     .and_then(|v| v.as_str())
                     .map(|s| s.eq_ignore_ascii_case("m"))
                     .unwrap_or(false);
-                for m in ["gfs_seamless", "ecmwf_ifs025", "icon_seamless"] {
+                for m in ["gfs_seamless", "ncep_rrfs_conus", "ecmwf_ifs", "icon_seamless"] {
                     let c = read_series_at(h, &format!("cape_{}", m), i).unwrap_or(0.0);
+                    let cin = read_series_at(h, &format!("convective_inhibition_{}", m), i).unwrap_or(0.0);
                     let g = read_series_at(h, &format!("wind_gusts_10m_{}", m), i).unwrap_or(0.0);
                     let p = read_series_at(h, &format!("precipitation_{}", m), i).unwrap_or(0.0);
                     let wc = read_series_at(h, &format!("weather_code_{}", m), i).unwrap_or(0.0) as i32;
                     let fl_raw = read_series_at(h, &format!("freezing_level_height_{}", m), i)
                         .unwrap_or(13_000.0);
                     let fl = if frz_is_m { fl_raw * 3.28084 } else { fl_raw };
+                    // Suppress capped non-precipitating CAPE when CIN < -175 J/kg
+                    let eff_c = if cin < -175.0 && p < 0.04 && wc < 95 { c * 0.25 } else { c };
 
-                    hr_cape = hr_cape.max(c);
+                    hr_cape = hr_cape.max(eff_c);
                     hr_gust = hr_gust.max(g);
                     hr_prec = hr_prec.max(p);
                     if fl >= 0.0 && fl < min_frz_ft {
@@ -2121,12 +2187,12 @@ pub fn calibrate_severe_scores(
     if spc.torn_sig {
         torn_raw = (torn_raw * 1.25).min(90.0);
     }
-    let torn_p = quantize_5pct(torn_raw);
-    let torn_i = intensity_scale(torn_p, spc.torn_sig, 5, 15, 30);
+    let torn_p = quantize_tornado_pct(torn_raw);
+    let torn_i = intensity_scale(torn_p, spc.torn_sig, 2, 10, 30);
 
-    // Damaging wind probability (0..=90, 5% step)
+    // Damaging wind probability (0..=90, 5% step) — strictly gated on convective activity so dry gradient wind never false-alarms!
     let mut wind_raw = spc.wind_prob as f64;
-    if peak_gust >= 58.0 {
+    if peak_gust >= 58.0 && conv_active {
         wind_raw = wind_raw.max(45.0);
     } else if peak_gust >= 48.0 && conv_active {
         wind_raw = wind_raw.max(25.0);
@@ -2209,6 +2275,17 @@ pub fn quantize_5pct(raw: f64) -> u8 {
     let clamped = raw.clamp(0.0, 90.0);
     let stepped = ((clamped / 5.0).round() * 5.0).clamp(5.0, 90.0);
     stepped as u8
+}
+
+/// Tornado probability quantizer preserving official SPC 2% Marginal Tornado tier (never inflates 2% -> 5%).
+pub fn quantize_tornado_pct(raw: f64) -> u8 {
+    if raw < 1.5 {
+        return 0;
+    }
+    if raw < 3.5 {
+        return 2;
+    }
+    quantize_5pct(raw)
 }
 
 /// Maps probability + significant flag onto the 0-3 severity intensity scale.

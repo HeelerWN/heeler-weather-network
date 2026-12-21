@@ -92,27 +92,32 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
           </p>
           <ul className="list-disc pl-5 space-y-1.5 text-xs sm:text-sm">
             <li>
-              <strong>Multi-Model Physics &amp; AI Blending:</strong> Combines 8 global &amp; regional models (NOAA GFS+HRRR,
-              NOAA NBM 2.5km, NOAA AI-GFS, ECMWF IFS, ECMWF AIFS, UK Met Office 10km, DWD ICON, CMC RDPS+GEM) with
-              182–203 member 4-center ensembles and custom 4-year Arkansas LightGBM ML-MOS v3 calibration (beating NBM /
-              raw multi-model baselines across all 7 active heads with a 30-day holdout-gated retrainer).
+              <strong>10-Model Physics &amp; Dual-AI Blending + Direct AWS S3 NOAA Feeds:</strong> Combines 10 global &amp;
+              storm-scale models (NOAA NBM 2.5km, standalone NOAA HRRR 3km, NOAA RRFS 3km, ECMWF IFS 9km, ECMWF AIFS AI,
+              NOAA GFS, DWD ICON, CMC RDPS+GEM, UK Met Office PoP/Precip &amp; NOAA AI-GFS Days 4–7) anchored by direct
+              zero-quota AWS S3 <strong>NOAA NBM v4.3 2.5 km true 12-hour continuous TMAX/TMIN</strong>, 182–203 member
+              4-center ensembles, and custom 4-year Arkansas LightGBM ML-MOS v3 calibration (beating NBM / raw multi-model
+              baselines across all 7 active heads with a 30-day holdout-gated retrainer).
             </li>
             <li>
-              <strong>5-Minute Ground Truth &amp; Remote Sensing:</strong> Fuses 110+ FAA ASOS/AWOS airports, 37 ARDOT RWIS
-              highway stations, NOAA USCRN, and 6-gate QC&apos;d CWOP stations via 3D Neural Terrain Kriging — paired with
-              live NEXRAD Level II dual-pol radar, 5-minute GOES-19 ABI Satellite &amp; 20-second GLM Total Lightning,
-              native 3 km 14-member NOAA REFS storm-scale guidance, and live KLZK/KSGF/KSHV RAOB soundings.
+              <strong>5-Minute Ground Truth, RTMA 2.5 km &amp; Remote Sensing:</strong> Fuses 110+ FAA ASOS/AWOS airports,
+              37 ARDOT RWIS highway stations, NOAA USCRN, 6-gate QC&apos;d CWOP stations, and direct hourly{' '}
+              <strong>NOAA RTMA 2.5 km terrain analysis</strong> via 3D Neural Terrain Kriging — paired with live NEXRAD
+              Level II dual-pol radar, 2-minute <strong>NSSL MRMS 1 km severe radar (MESH hail, 0–2 km AzShear, PrecipFlag)</strong>,
+              direct <strong>3 km HRRR</strong> (STP/SRH/Smoke/Winter P-Type), 5-minute GOES-19 ABI Satellite &amp; 20-second
+              GLM Total Lightning, native 3 km 14-member NOAA REFS storm-scale guidance, and live KLZK/KSGF/KSHV RAOB soundings.
             </li>
             <li>
               <strong>Severe, Long-Range, Seasonal &amp; Space Weather:</strong> Pairs official SPC Day 1–8 outlooks
-              side-by-side with our independent 3-center Severe Ensemble, provides Days 6–10, 8–14, 1-Month (EC46/SEAS5)
-              and 3-Month Seasonal (SEAS5/CPC/ENSO) outlooks, plus live NOAA SWPC Aurora, Interactive Arkansas Star Dome,
-              7-Day Moon Phases, and 13-Shower Meteor forecasts.
+              side-by-side with our independent 3-center Severe Ensemble (with CIN cap-suppression &amp; coincident hourly
+              ingredient scoring), provides Days 6–10, 8–14, 1-Month (EC46/SEAS5) and 3-Month Seasonal (SEAS5/CPC/ENSO)
+              outlooks, plus live NOAA SWPC Aurora, Interactive Arkansas Star Dome, 7-Day Moon Phases, and 13-Shower Meteor forecasts.
             </li>
             <li>
-              <strong>Arkansas-Trained Meteorologist LLMs:</strong> Plain-English briefings written by our dual
-              self-hosted FOSS LLMs (primary <code>heeler-met:14b-v3</code> + overflow <code>heeler-met-surge:7b</code>)
-              trained on all 6 bordering Arkansas NWS offices and backed by a 42-playbook Arkansas meteorology RAG.
+              <strong>Arkansas-Trained Meteorologist LLMs (v4):</strong> Plain-English briefings written by our dual
+              self-hosted FOSS LLMs (primary <code>heeler-met:14b-v4</code> + overflow <code>heeler-met-surge:7b-v2</code>)
+              QLoRA-trained at 2048 context across all 9 live forecast tasks, 6 bordering Arkansas NWS offices, and backed by
+              a 42-playbook Arkansas meteorology RAG (eval-gated at 98.3% across 60 Arkansas scenarios).
             </li>
           </ul>
         </div>
@@ -200,10 +205,10 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
                 Dual Arkansas Meteorologist LLMs (14B + 7B Surge)
               </div>
               <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                heeler-met:14b-v3 &amp; heeler-met-surge:7b
+                heeler-met:14b-v4 &amp; heeler-met-surge:7b-v2
               </p>
               <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                Both custom QLoRA fine-tuned on all 6 bordering Arkansas WFO AFDs (LZK, TSA, MEG, SHV, JAN, SGF), WPC Flash-Flood MPDs, SPC MDs, CPC Extended Discussions &amp; live RAOB soundings. Primary 14.8B Q8_0 serves 4× parallel slots while dedicated 7.6B Q5_K_M surge analyst adds 4× overflow slots (8 concurrent AI slots total) to handle storm-day traffic spikes seamlessly with the same Arkansas meteorology training.
+                Both custom QLoRA v4 fine-tuned at full 2048-token context (0% truncation, 0% prompt leakage) across all 9 live Arkansas forecast tasks, all 6 bordering WFO AFDs (LZK, TSA, MEG, SHV, JAN, SGF), SPC MDs, 42 playbooks &amp; live RAOB soundings — verified at 98.3% on our 60-case Arkansas meteorological eval harness. Primary 14.8B Q8_0 serves 4× parallel slots while dedicated 7.6B Q5_K_M surge analyst adds 4× overflow slots (8 concurrent AI slots total).
               </p>
             </div>
           </div>

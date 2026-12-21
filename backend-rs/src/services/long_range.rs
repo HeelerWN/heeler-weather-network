@@ -459,7 +459,7 @@ fn parse_ensemble_days_8_14(
         } else {
             0.0
         };
-        let frozen_member_pct = if raw_frozen > 0.0 {
+        let frozen_member_pct = if frozen_cnt >= 2 && raw_frozen > 0.0 {
             (raw_frozen.round() as u8).clamp(5, 90)
         } else if low_p10 <= 32 && precip_prob_pct >= 25 && high_p50 <= 44 {
             10
@@ -571,6 +571,22 @@ fn tercile_to_cpc_verdict(above_pct: u8, near_pct: u8, below_pct: u8, valid_labe
     }
 }
 
+/// Season-aware Arkansas ±0.43σ temperature tercile half-width (°F) so winter variability
+/// (higher σ) doesn't under-report Near Normal and summer variability (lower σ) catches real heat shifts.
+fn arkansas_temp_tercile_halfwidth_f(month: u32, is_seasonal: bool) -> f64 {
+    let base_6_14: f64 = match month {
+        12 | 1 | 2 => 2.8,   // Winter Arkansas σ ≈ 6.5°F -> 0.43σ ≈ 2.8°F
+        3 | 4 | 10 | 11 => 2.2, // Spring/Fall σ ≈ 5.1°F -> 0.43σ ≈ 2.2°F
+        5 | 9 => 1.8,
+        _ => 1.4,            // Summer σ ≈ 3.3°F -> 0.43σ ≈ 1.4°F
+    };
+    if is_seasonal {
+        (base_6_14 * 0.68).max(1.0)
+    } else {
+        base_6_14
+    }
+}
+
 /// Computes apples-to-apples NOAA-CPC-style Temperature & Precipitation tercile verdicts
 /// directly across all individual ensemble members over `idx_start..=idx_end`.
 fn compute_ensemble_window_verdicts(
@@ -651,9 +667,10 @@ fn compute_ensemble_window_verdicts(
         if n >= (dates.len() / 2).max(1) {
             total_t += 1;
             let anom = (sum_mean / n as f64) - norm_temp_mean;
-            if anom >= 1.5 {
+            let t_thresh = arkansas_temp_tercile_halfwidth_f(first_d.month(), false);
+            if anom >= t_thresh {
                 above_t += 1;
-            } else if anom <= -1.5 {
+            } else if anom <= -t_thresh {
                 below_t += 1;
             }
         }
@@ -679,9 +696,10 @@ fn compute_ensemble_window_verdicts(
             total_p += 1;
             let scaled = sum_p * (dates.len() as f64 / n as f64);
             let ratio = scaled / norm_pcp_sum;
-            if ratio >= 1.15 {
+            // Right-skewed Gamma-consistent precip terciles (avoids symmetric-ratio dry bias!)
+            if ratio >= 1.25 {
                 above_p += 1;
-            } else if ratio <= 0.85 {
+            } else if ratio <= 0.72 {
                 below_p += 1;
             }
         }
@@ -2052,6 +2070,9 @@ async fn synthesize_long_range_ai(
             "think": false,
             "options": {
                 "temperature": 0.15,
+                "top_p": 0.85,
+                "top_k": 30,
+                "min_p": 0.05,
                 "num_predict": 720
             },
             "messages": [
@@ -2076,6 +2097,9 @@ async fn synthesize_long_range_ai(
                 .and_then(|m| m.get("content"))
                 .and_then(|v| v.as_str())
                 .or_else(|| val.get("response").and_then(|v| v.as_str()))?;
+            if crate::services::ai_analyst::contains_cjk_leak(raw) {
+                return None;
+            }
             let cleaned = crate::services::ai_analyst::strip_json_wrappers(raw);
             let parsed = serde_json::from_str::<AiLongRangeJson>(&cleaned).ok()?;
             sanitize_lr(parsed)
@@ -2829,7 +2853,7 @@ async fn fetch_open_meteo_seasonal_model(
     forecast_days: u16,
     ttl_secs: i64,
 ) -> Option<Value> {
-    let key = format!("seasonal_{}:v1", model);
+    let key = format!("seasonal_{}:v2", model);
     if let Some(cached) = cache.get_fresh::<Value>(&key) {
         return Some(cached);
     }
@@ -2838,7 +2862,7 @@ async fn fetch_open_meteo_seasonal_model(
     }
     // 3 Arkansas regional anchors: North AR (Fayetteville), Central AR (Little Rock), South AR (El Dorado)
     let url = format!(
-        "https://seasonal-api.open-meteo.com/v1/seasonal?latitude=36.06,34.75,33.21&longitude=-94.16,-92.29,-92.67&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&models={}&temperature_unit=fahrenheit&precipitation_unit=inch&forecast_days={}",
+        "https://seasonal-api.open-meteo.com/v1/seasonal?latitude=36.06,34.75,33.21&longitude=-94.16,-92.29,-92.67&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&models={}&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=America%2FChicago&forecast_days={}",
         model, forecast_days
     );
     match client.get(&url).timeout(Duration::from_secs(15)).send().await {
@@ -2973,12 +2997,19 @@ fn evaluate_seasonal_entry_window(
             let mh = s_hi / valid_n as f64;
             let ml = s_lo / valid_n as f64;
             let anom = 0.5 * (mh + ml) - norm_mean;
+            let mid_month = times
+                .get(dates[dates.len() / 2].0)
+                .and_then(|v| v.as_str())
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                .map(|d| d.month())
+                .unwrap_or(6);
+            let s_thresh = arkansas_temp_tercile_halfwidth_f(mid_month, true);
             member_hi_means.push(mh);
             member_lo_means.push(ml);
             member_temp_anoms.push(anom);
-            if anom >= 1.2 {
+            if anom >= s_thresh {
                 above_t += 1;
-            } else if anom <= -1.2 {
+            } else if anom <= -s_thresh {
                 below_t += 1;
             }
         }
@@ -3006,9 +3037,10 @@ fn evaluate_seasonal_entry_window(
             let scaled = s_p * (nd / valid_n as f64);
             member_pcps.push(scaled);
             let ratio = scaled / norm_pcp_sum.max(0.1);
-            if ratio >= 1.12 {
+            // Right-skewed Gamma-consistent seasonal precip terciles
+            if ratio >= 1.18 {
                 above_p += 1;
-            } else if ratio <= 0.88 {
+            } else if ratio <= 0.80 {
                 below_p += 1;
             }
         }

@@ -14,6 +14,7 @@ pub mod rag;
 pub mod raob;
 pub mod rate_limit;
 pub mod refs;
+pub mod s3_nwp;
 pub mod solar;
 pub mod space_weather;
 pub mod spc;

@@ -1645,9 +1645,10 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
               Our plain-English briefings are written by two custom Arkansas-trained FOSS meteorologist LLMs (
-              <strong>heeler-met:14b-v3</strong> primary across 4× parallel GPU slots + dedicated{' '}
-              <strong>heeler-met-surge:7b</strong> across 4× overflow slots for severe weather traffic spikes), trained on all 6
-              bordering Arkansas NWS forecast offices, SPC/WPC discussions, and live weather balloon soundings — backed by our
+              <strong>heeler-met:14b-v4</strong> primary across 4× parallel GPU slots + dedicated{' '}
+              <strong>heeler-met-surge:7b-v2</strong> across 4× overflow slots for severe weather traffic spikes), QLoRA-trained
+              across all 9 live Arkansas forecast tasks, all 6 bordering NWS offices, SPC discussions, and live weather balloon
+              soundings — backed by direct AWS S3 NOAA NBM v4.3, HRRR 3 km, RTMA 2.5 km, NSSL MRMS 1 km severe radar, and our
               42-playbook Arkansas Meteorology, Seasonal ENSO &amp; Space Weather RAG.
             </p>
           </div>

@@ -60,8 +60,8 @@ CT = ZoneInfo("America/Chicago")
 API_BASE = os.environ.get("HEELER_LOCAL_API", "http://127.0.0.1:8000").rstrip("/")
 OLLAMA_PRIMARY = os.environ.get("HEELER_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_SURGE = os.environ.get("HEELER_OLLAMA_SURGE_URL", "http://127.0.0.1:11435").rstrip("/")
-PRIMARY_MODEL = os.environ.get("HEELER_PRIMARY_MODEL", "heeler-met:14b-v3")
-SURGE_MODEL = os.environ.get("HEELER_SURGE_MODEL", "heeler-met-surge:7b")
+PRIMARY_MODEL = os.environ.get("HEELER_PRIMARY_MODEL", "heeler-met:14b-v4")
+SURGE_MODEL = os.environ.get("HEELER_SURGE_MODEL", "heeler-met-surge:7b-v2")
 
 REGIONAL_HUBS = [
     ("little-rock-ar", "Little Rock", 34.7465, -92.2896),
@@ -183,7 +183,7 @@ def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens
                 "model": model,
                 "stream": False,
                 "think": False,
-                "options": {"temperature": 0.2, "num_predict": max_tokens},
+                "options": {"temperature": 0.18, "top_p": 0.85, "top_k": 30, "min_p": 0.05, "num_predict": max_tokens},
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
@@ -203,7 +203,7 @@ def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens
                 # Strip any leaked <think>...</think> reasoning blocks (including unclosed <think>)
                 txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL)
                 txt = re.sub(r"<think>.*$", "", txt, flags=re.DOTALL).strip()
-                if not txt or len(txt) < 40:
+                if not txt or len(txt) < 40 or re.search(r"[\u3000-\u30ff\u4e00-\u9fff\uff00-\uffef]", txt):
                     continue
                 # Reject truncated mid-sentence outputs when num_predict was exhausted
                 if data.get("done_reason") == "length":
