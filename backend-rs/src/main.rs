@@ -4181,7 +4181,25 @@ async fn build_severe_extended_response(
 
         let fallback_hr_start = ((day_offset as usize) - 1) * 24;
 
-        let mut points: Vec<models::SevereExtendedPoint> = Vec::with_capacity(locs.len());
+        struct RawExtPoint {
+            loc: config::LocationSpec,
+            spc_prob: u8,
+            heeler_raw: f64,
+            euro_raw: f64,
+            gfs_raw: f64,
+            gem_raw: f64,
+            has_euro: bool,
+            has_gfs: bool,
+            has_gem: bool,
+            cape_i: i32,
+            shear_i: i32,
+            dew_i: i32,
+            gust_i: i32,
+            precip_in: f64,
+            peak_ct_hr: Option<usize>,
+        }
+
+        let mut raw_ext: Vec<RawExtPoint> = Vec::with_capacity(locs.len());
         let mut ar_spc_max: u8 = 0;
         let mut ar_heeler_max: u8 = 0;
         let mut ar_euro_max: u8 = 0;
@@ -4215,13 +4233,13 @@ async fn build_severe_extended_response(
             let (best_score, max_cape, max_shear, max_dew, max_gust, sum_precip, peak_ct_hr) =
                 blend_three_center_scores(ev_euro, ev_gfs, ev_gem);
 
-            let phys_ing_prob = score_to_extended_prob_pct(best_score);
+            let phys_ing_prob = score_to_extended_prob_pct(best_score) as f64;
             // Days 4–8 Severe ML:
             // Primary: True Operational GEFS v12 `geavg` + `gespr` + ~180 km neighborhood model
             //          (Hill et al. 2023 WAF; Clark et al. 2025 WAF — ZERO train-serve domain shift!).
             // Decoupled from Day 1-3 `sev_ml.is_active()` via `has_gefs_d48()`.
             // Fallback: Synoptic `day48_combined` head when GEFS S3 snapshot hasn't refreshed yet.
-            let heeler_ing_prob = if let Some(sev_ml) = services::severe_ml::global() {
+            let heeler_raw = if let Some(sev_ml) = services::severe_ml::global() {
                 let op_gefs_prob = if sev_ml.has_gefs_d48() {
                     gefs_d48_snap
                         .as_ref()
@@ -4238,8 +4256,7 @@ async fn build_severe_extended_response(
                         6 => 0.55,
                         _ => 0.50,
                     };
-                    let blended = (w_ml * g_ml + (1.0 - w_ml) * phys_ing_prob as f64).clamp(0.0, 45.0);
-                    services::ensemble::quantize_5pct(blended).min(45)
+                    (w_ml * g_ml + (1.0 - w_ml) * phys_ing_prob).clamp(0.0, 45.0)
                 } else if sev_ml.is_active() {
                     let entries: Vec<(f64, ModelDayPointEval)> = [
                         ev_euro.map(|m| (0.45, m)),
@@ -4265,6 +4282,8 @@ async fn build_severe_extended_response(
                             let cw: f64 = cin_entries.iter().map(|(w, _)| *w).sum();
                             cin_entries.iter().map(|(w, c)| w * c).sum::<f64>() / cw
                         };
+                        let coinc_pcp_pairs: Vec<(f64, f64)> = entries.iter().map(|(w, m)| (*w, m.coinc_precip)).collect();
+                        let coinc_pcp_robust = robust_precip_wavg(&coinc_pcp_pairs, 0.25);
                         let doy = chrono::Datelike::ordinal(&target_date);
                         let est_frz_ft = (12_000.0 + (max_dew - 58.0) * 160.0).clamp(6_500.0, 15_500.0);
                         let ml_inp = services::severe_ml::SevereMlInput {
@@ -4278,7 +4297,7 @@ async fn build_severe_extended_response(
                             max_dew_f: wavg(|m| m.max_dew_24h),
                             coinc_gust_mph: max_gust,
                             max_gust_mph: wavg(|m| m.max_gust_24h),
-                            coinc_precip_in: wavg(|m| m.coinc_precip),
+                            coinc_precip_in: coinc_pcp_robust,
                             sum_precip_in: sum_precip,
                             min_frz_ft: est_frz_ft,
                             day_of_year: doy,
@@ -4293,9 +4312,7 @@ async fn build_severe_extended_response(
                                 6 => (0.35, 0.78),
                                 _ => (0.25, 0.70),
                             };
-                            let blended = (w_ml * (d48_ml * decay) + (1.0 - w_ml) * phys_ing_prob as f64)
-                                .clamp(0.0, 45.0);
-                            services::ensemble::quantize_5pct(blended).min(45)
+                            (w_ml * (d48_ml * decay) + (1.0 - w_ml) * phys_ing_prob).clamp(0.0, 45.0)
                         } else {
                             phys_ing_prob
                         }
@@ -4308,6 +4325,41 @@ async fn build_severe_extended_response(
             } else {
                 phys_ing_prob
             };
+
+            raw_ext.push(RawExtPoint {
+                loc: loc.clone(),
+                spc_prob,
+                heeler_raw,
+                euro_raw: ev_euro.map(|m| m.prob_pct as f64).unwrap_or(0.0),
+                gfs_raw: ev_gfs.map(|m| m.prob_pct as f64).unwrap_or(0.0),
+                gem_raw: ev_gem.map(|m| m.prob_pct as f64).unwrap_or(0.0),
+                has_euro: ev_euro.is_some(),
+                has_gfs: ev_gfs.is_some(),
+                has_gem: ev_gem.is_some(),
+                cape_i: max_cape.round() as i32,
+                shear_i: max_shear.round() as i32,
+                dew_i: if max_dew > -90.0 { max_dew.round() as i32 } else { 0 },
+                gust_i: max_gust.round() as i32,
+                precip_in: (sum_precip * 100.0).round() / 100.0,
+                peak_ct_hr,
+            });
+        }
+
+        // Apply the same 25-mile (38 km) Gaussian mesoscale neighborhood smoothing across Days 4–8
+        // raw probabilities BEFORE quantization so extended severe maps never fracture into isolated single-town dots!
+        let ext_coords: Vec<(f64, f64)> = raw_ext.iter().map(|r| (r.loc.lat, r.loc.lon)).collect();
+        let h_sm = smooth_mesoscale_25mi(&ext_coords, &raw_ext.iter().map(|r| r.heeler_raw).collect::<Vec<_>>());
+        let eu_sm = smooth_mesoscale_25mi(&ext_coords, &raw_ext.iter().map(|r| r.euro_raw).collect::<Vec<_>>());
+        let gf_sm = smooth_mesoscale_25mi(&ext_coords, &raw_ext.iter().map(|r| r.gfs_raw).collect::<Vec<_>>());
+        let gm_sm = smooth_mesoscale_25mi(&ext_coords, &raw_ext.iter().map(|r| r.gem_raw).collect::<Vec<_>>());
+
+        let mut points: Vec<models::SevereExtendedPoint> = Vec::with_capacity(raw_ext.len());
+        for (i, rp) in raw_ext.into_iter().enumerate() {
+            let spc_prob = rp.spc_prob;
+            let heeler_ing_prob = services::ensemble::quantize_5pct(h_sm[i]).min(45);
+            let euro_p = if rp.has_euro { services::ensemble::quantize_5pct(eu_sm[i]).min(45) } else { 0 };
+            let gfs_p = if rp.has_gfs { services::ensemble::quantize_5pct(gf_sm[i]).min(45) } else { 0 };
+            let gem_p = if rp.has_gem { services::ensemble::quantize_5pct(gm_sm[i]).min(45) } else { 0 };
 
             let mut combined = spc_prob.max(heeler_ing_prob);
             if spc_prob >= 15 && heeler_ing_prob >= 15 {
@@ -4329,52 +4381,47 @@ async fn build_severe_extended_response(
 
             // `peak_ct_hr` is already an exact CT hour (0..23) computed from the winning valid model's `start_ct_hr`
             let nocturnal_risk = combined >= 10
-                && peak_ct_hr.map(|h| h >= 20 || h <= 5).unwrap_or(false);
+                && rp.peak_ct_hr.map(|h| h >= 20 || h <= 5).unwrap_or(false);
             let peak_window = if combined >= 5 {
-                peak_ct_hr.map(format_ct_hour_window)
+                rp.peak_ct_hr.map(format_ct_hour_window)
             } else {
                 None
             };
 
-            let cape_i = max_cape.round() as i32;
-            let shear_i = max_shear.round() as i32;
-            let dew_i = if max_dew > -90.0 { max_dew.round() as i32 } else { 0 };
-            let gust_i = max_gust.round() as i32;
-
-            if loc.in_arkansas {
+            if rp.loc.in_arkansas {
                 ar_spc_max = ar_spc_max.max(spc_prob);
                 ar_heeler_max = ar_heeler_max.max(heeler_ing_prob);
-                if let Some(m) = ev_euro { ar_euro_max = ar_euro_max.max(m.prob_pct); }
-                if let Some(m) = ev_gfs { ar_gfs_max = ar_gfs_max.max(m.prob_pct); }
-                if let Some(m) = ev_gem { ar_gem_max = ar_gem_max.max(m.prob_pct); }
-                ar_peak_cape = ar_peak_cape.max(cape_i);
-                ar_peak_shear = ar_peak_shear.max(shear_i);
-                ar_peak_dew = ar_peak_dew.max(dew_i);
-                ar_peak_gust = ar_peak_gust.max(gust_i);
+                if rp.has_euro { ar_euro_max = ar_euro_max.max(euro_p); }
+                if rp.has_gfs { ar_gfs_max = ar_gfs_max.max(gfs_p); }
+                if rp.has_gem { ar_gem_max = ar_gem_max.max(gem_p); }
+                ar_peak_cape = ar_peak_cape.max(rp.cape_i);
+                ar_peak_shear = ar_peak_shear.max(rp.shear_i);
+                ar_peak_dew = ar_peak_dew.max(rp.dew_i);
+                ar_peak_gust = ar_peak_gust.max(rp.gust_i);
                 if nocturnal_risk {
                     ar_nocturnal = true;
                 }
             }
 
             points.push(models::SevereExtendedPoint {
-                id: loc.id.clone(),
-                name: loc.name.clone(),
-                state: loc.state.clone(),
-                lat: loc.lat,
-                lon: loc.lon,
-                in_arkansas: loc.in_arkansas,
+                id: rp.loc.id,
+                name: rp.loc.name,
+                state: rp.loc.state,
+                lat: rp.loc.lat,
+                lon: rp.loc.lon,
+                in_arkansas: rp.loc.in_arkansas,
                 spc_prob_pct: spc_prob,
                 combined_prob_pct: combined,
                 model_consensus_prob_pct: heeler_ing_prob,
-                euro_prob_pct: ev_euro.map(|m| m.prob_pct).unwrap_or(0),
-                gfs_prob_pct: ev_gfs.map(|m| m.prob_pct).unwrap_or(0),
-                gem_prob_pct: ev_gem.map(|m| m.prob_pct).unwrap_or(0),
+                euro_prob_pct: euro_p,
+                gfs_prob_pct: gfs_p,
+                gem_prob_pct: gem_p,
                 ingredients_level: ingredients_level.into(),
-                peak_cape_jkg: cape_i,
-                peak_shear_kt: shear_i,
-                peak_dewpoint_f: dew_i,
-                peak_gust_mph: gust_i,
-                precip_in: (sum_precip * 100.0).round() / 100.0,
+                peak_cape_jkg: rp.cape_i,
+                peak_shear_kt: rp.shear_i,
+                peak_dewpoint_f: rp.dew_i,
+                peak_gust_mph: rp.gust_i,
+                precip_in: rp.precip_in,
                 nocturnal_risk,
                 peak_window,
             });
