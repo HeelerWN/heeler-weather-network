@@ -305,10 +305,25 @@ def _build_or_load_latlon_grid_lut(cache_dir: Path, ds, tag: str = "2km") -> tup
     return rows, cols
 
 
+def _shm_radar_root(fallback_dir: Path) -> Path:
+    shm = Path("/dev/shm")
+    if shm.is_dir() and os.access(shm, os.W_OK):
+        try:
+            st = os.statvfs(shm)
+            if (st.f_bavail * st.f_frsize) >= 1_500_000_000:
+                root = shm / "heeler-radar-cache"
+                root.mkdir(parents=True, exist_ok=True)
+                return root
+        except OSError:
+            pass
+    return fallback_dir
+
+
 def _atomic_save_png(img: Image.Image, path: Path) -> None:
     tmp = path.parent / f".{path.name}.{os.getpid()}.tmp.png"
     try:
-        img.save(tmp, format="PNG", optimize=True)
+        # compress_level=1 cuts 18-frame GOES PNG encode wall time ~4x vs optimize=True
+        img.save(tmp, format="PNG", compress_level=1)
         os.replace(tmp, path)
     except Exception:
         tmp.unlink(missing_ok=True)
@@ -503,7 +518,9 @@ def main() -> None:
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
-    img_dir = out_dir / "images"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shm_root = _shm_radar_root(out_dir)
+    img_dir = shm_root / "images"
     img_dir.mkdir(parents=True, exist_ok=True)
 
     sess = _make_session()

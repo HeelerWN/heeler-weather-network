@@ -263,7 +263,7 @@ def main() -> None:
         first_key: (vals0[hub_idxs].copy(), vals0[grid_idxs].copy())
     }
     if len(sorted_items) > 1:
-        decoded_map.update(parallel_decode_grib_blobs(sorted_items[1:], hub_idxs, grid_idxs, max_workers=8))
+        decoded_map.update(parallel_decode_grib_blobs(sorted_items[1:], hub_idxs, grid_idxs, max_workers=12))
     decoded_count = len(decoded_map)
 
     # hub_id -> date_iso (America/Chicago) -> daily dict

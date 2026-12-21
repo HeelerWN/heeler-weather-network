@@ -211,7 +211,7 @@ def main() -> None:
     cropped_25: Dict[int, Dict[str, np.ndarray]] = {}
     decoded_n = 0
     if decode_tasks:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pex:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=min(12, os.cpu_count() or 4)) as pex:
             for ld, tag, arr in pex.map(_decode_and_crop_item, decode_tasks, chunksize=4):
                 if arr is None:
                     continue

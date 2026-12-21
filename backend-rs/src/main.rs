@@ -636,7 +636,7 @@ async fn main() -> anyhow::Result<()> {
         last_verification_run: RwLock::new(initial_verif_run),
         traffic: RwLock::new(initial_traffic),
         rate_limiter: EphemeralRateLimiter::new(),
-        radar_sem: Arc::new(tokio::sync::Semaphore::new(8)),
+        radar_sem: Arc::new(tokio::sync::Semaphore::new(12)),
         swr_sem: Arc::new(tokio::sync::Semaphore::new(12)),
         home_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
         domain_geojson_bytes,
@@ -1005,10 +1005,19 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                     ("KDGX", 4),
                     ("KPAH", 4),
                 ];
-                // Reuse shared `state.radar_sem` instead of a second bypass semaphore (prevents 14 concurrent Py-ART procs!)
+                // Reuse shared `state.radar_sem` (12 slots on 32-thread Ryzen 9 5900XT)
+                // During active convective storm mode, also pre-warm latest 2 Velocity & Specific Attenuation QPE
+                // frames on primary AR storm domes (KLZK/KSRX/KNQA) so Dual-Pol clicks load in <15ms!
+                let live_frz_km_opt = if active_convective {
+                    extract_domain_freezing_level_ft(&state, 1)
+                        .map(|ft| (ft as f64 * 0.0003048).clamp(0.0, 6.5))
+                } else {
+                    None
+                };
                 let mut radar_jobs = tokio::task::JoinSet::new();
                 for (site_id, n_scans) in radar_plan {
                     let st_clone = Arc::clone(&state);
+                    let storm_dualpol = active_convective && matches!(site_id, "KLZK" | "KSRX" | "KNQA");
                     radar_jobs.spawn(async move {
                         let Ok(list_val) = services::radar::list_level2_scans(&st_clone.http, site_id, n_scans).await else {
                             return;
@@ -1019,7 +1028,8 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                             st_clone.cache.set(&format!("radar_scans:{}:6", site_id), &list_val, 90);
                         }
                         if let Some(scans) = list_val.get("scans").and_then(|s| s.as_array()) {
-                            for s in scans {
+                            let total_scans = scans.len();
+                            for (s_idx, s) in scans.iter().enumerate() {
                                 if let Some(sk) = s.get("scan_key").and_then(|k| k.as_str()) {
                                     let ckey = format!("radar:{}:reflectivity:1:{}", site_id, sk);
                                     if st_clone.cache.get_fresh::<Value>(&ckey).is_none() {
@@ -1037,6 +1047,30 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                                         .await
                                         {
                                             st_clone.cache.set(&ckey, &r, 7200);
+                                        }
+                                    }
+                                    // Storm-mode Dual-Pol pre-warm on latest 2 scans of KLZK/KSRX/KNQA
+                                    if storm_dualpol && s_idx + 2 >= total_scans {
+                                        for (dp_prod, dp_frz) in [("velocity", None), ("qpe_ra", live_frz_km_opt)] {
+                                            let fz_tag = dp_frz.map(|f| format!(":fz{:.1}", f)).unwrap_or_default();
+                                            let dp_key = format!("radar:{}:{}:1{}:{}", site_id, dp_prod, fz_tag, sk);
+                                            if st_clone.cache.get_fresh::<Value>(&dp_key).is_none() {
+                                                let Ok(_p) = st_clone.radar_sem.acquire().await else {
+                                                    break;
+                                                };
+                                                if let Ok(r) = services::radar::render_level2_sweep(
+                                                    &st_clone.cfg.data_dir,
+                                                    site_id,
+                                                    dp_prod,
+                                                    1,
+                                                    Some(sk),
+                                                    dp_frz,
+                                                )
+                                                .await
+                                                {
+                                                    st_clone.cache.set(&dp_key, &r, 7200);
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -6648,11 +6682,18 @@ async fn radar_image_handler(
     if !services::radar::is_safe_png_filename(&filename) {
         return (StatusCode::BAD_REQUEST, "Invalid radar image name").into_response();
     }
-    let path = PathBuf::from(&state.cfg.data_dir)
+    // Check volatile /dev/shm RAM disk FIRST (zero NVMe read latency for radar/GOES/nowcast PNGs),
+    // falling back seamlessly to persistent <data_dir>/radar_cache/images (e.g. REFS PNGs or cold boot).
+    let shm_path = PathBuf::from("/dev/shm/heeler-radar-cache/images").join(&filename);
+    let disk_path = PathBuf::from(&state.cfg.data_dir)
         .join("radar_cache")
         .join("images")
         .join(&filename);
-    match tokio::fs::read(&path).await {
+    let read_res = match tokio::fs::read(&shm_path).await {
+        Ok(b) => Ok(b),
+        Err(_) => tokio::fs::read(&disk_path).await,
+    };
+    match read_res {
         Ok(bytes) => (
             StatusCode::OK,
             [

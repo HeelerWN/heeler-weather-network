@@ -553,9 +553,25 @@ VERIFIED MULTI-MODEL ENSEMBLE DATA (Today {date}):
         }
     };
 
+    // Try primary model first (`heeler-met:14b-v4`). If it has a soft JSON/CJK hiccup or is cooling down,
+    // immediately serve from the ALREADY-HOT RTX 4060 Ti surge worker (`heeler-met-surge:7b-v2`, ~1.2s)
+    // BEFORE walking `:11434` fallback models (`gemma4:26b`) — prevents 18 GB <-> 23 GB VRAM eviction thrashing!
     let mut last_err = anyhow!("No Ollama models configured");
+    let mut tried_surge_on_err = false;
 
-    for model_name in ordered_models_with_health(cfg) {
+    for (idx, model_name) in ordered_models_with_health(cfg).into_iter().enumerate() {
+        let is_primary_model = model_name == cfg.primary_model;
+        // Before loading a heavy backup model onto `:11434` (which evicts `14b-v4` from VRAM!),
+        // try the already-warm RTX 4060 Ti surge worker first!
+        if !is_primary_model && !tried_surge_on_err {
+            tried_surge_on_err = true;
+            if let Some(ref surge_url) = cfg.ollama_surge_url {
+                if let Ok(briefing) = call_briefing(surge_url, &cfg.surge_model, 14).await {
+                    drop(primary_permit);
+                    return Ok((briefing, format!("{} (4060 Ti backup)", cfg.surge_model)));
+                }
+            }
+        }
         match call_briefing(&cfg.ollama_url, &model_name, cfg.ollama_timeout_secs).await {
             Ok(briefing) => {
                 drop(primary_permit);
@@ -563,25 +579,36 @@ VERIFIED MULTI-MODEL ENSEMBLE DATA (Today {date}):
                 return Ok((briefing, model_name));
             }
             Err(err) => {
-                // Do not blacklist primary 14B for 5 minutes over a one-off JSON formatting hiccup;
-                // use a short 20s cooldown for parse glitches vs 180s for transport/GPU timeouts.
                 let err_s = err.to_string();
-                let cd_secs = if err_s.starts_with("Invalid JSON from Ollama") { 20 } else { 180 };
-                mark_model_failed(&model_name, cd_secs);
-                warn!(
-                    "Ollama model '{}' failed daily briefing ({}); cooling down {}s and switching to backup model.",
-                    model_name, err, cd_secs
-                );
+                let is_soft_parse = err_s.starts_with("Invalid JSON from Ollama")
+                    || err_s.starts_with("Ollama returned empty");
+                // For a one-off soft parse/CJK hiccup on primary when surge is configured, do NOT
+                // blacklist `14b-v4` or evict it from VRAM — route this single request to surge!
+                if is_primary_model && is_soft_parse && cfg.ollama_surge_url.is_some() {
+                    warn!(
+                        "Primary '{}' had soft JSON/CJK hiccup ({}); serving from warm RTX 4060 Ti surge without evicting VRAM.",
+                        model_name, err
+                    );
+                } else {
+                    let cd_secs = if is_soft_parse { 20 } else { 180 };
+                    mark_model_failed(&model_name, cd_secs);
+                    warn!(
+                        "Ollama model '{}' (#{}) failed daily briefing ({}); cooling down {}s and switching to backup.",
+                        model_name, idx, err, cd_secs
+                    );
+                }
                 last_err = err;
             }
         }
     }
     drop(primary_permit);
 
-    // Final local GPU fallback on RTX 4060 Ti surge worker if primary pool failed/restarting
-    if let Some(ref surge_url) = cfg.ollama_surge_url {
-        if let Ok(briefing) = call_briefing(surge_url, &cfg.surge_model, 14).await {
-            return Ok((briefing, format!("{} (4060 Ti backup)", cfg.surge_model)));
+    // Final local GPU fallback on RTX 4060 Ti surge worker if not yet tried
+    if !tried_surge_on_err {
+        if let Some(ref surge_url) = cfg.ollama_surge_url {
+            if let Ok(briefing) = call_briefing(surge_url, &cfg.surge_model, 14).await {
+                return Ok((briefing, format!("{} (4060 Ti backup)", cfg.surge_model)));
+            }
         }
     }
 
@@ -678,8 +705,19 @@ pub async fn synthesize_short_discussion(
     };
 
     let mut last_err = anyhow!("No Ollama models configured");
+    let mut tried_surge_on_err = false;
 
     for model_name in ordered_models_with_health(cfg) {
+        let is_primary_model = model_name == cfg.primary_model;
+        if !is_primary_model && !tried_surge_on_err {
+            tried_surge_on_err = true;
+            if let Some(ref surge_url) = cfg.ollama_surge_url {
+                if let Ok(text) = call_short(surge_url, &cfg.surge_model, 12).await {
+                    drop(primary_permit);
+                    return Ok((text, format!("{} (4060 Ti backup)", cfg.surge_model)));
+                }
+            }
+        }
         match call_short(&cfg.ollama_url, &model_name, cfg.ollama_timeout_secs).await {
             Ok(text) => {
                 drop(primary_permit);
@@ -688,21 +726,31 @@ pub async fn synthesize_short_discussion(
             }
             Err(err) => {
                 let err_s = err.to_string();
-                let cd_secs = if err_s.starts_with("Empty or non-English") { 20 } else { 180 };
-                mark_model_failed(&model_name, cd_secs);
-                warn!(
-                    "Ollama model '{}' failed short discussion ({}); cooling down {}s and switching to backup model.",
-                    model_name, err, cd_secs
-                );
+                let is_soft = err_s.starts_with("Empty or non-English");
+                if is_primary_model && is_soft && cfg.ollama_surge_url.is_some() {
+                    warn!(
+                        "Primary '{}' had soft empty/CJK hiccup on short discussion ({}); serving from warm RTX 4060 Ti surge without evicting VRAM.",
+                        model_name, err
+                    );
+                } else {
+                    let cd_secs = if is_soft { 20 } else { 180 };
+                    mark_model_failed(&model_name, cd_secs);
+                    warn!(
+                        "Ollama model '{}' failed short discussion ({}); cooling down {}s and switching to backup model.",
+                        model_name, err, cd_secs
+                    );
+                }
                 last_err = err;
             }
         }
     }
     drop(primary_permit);
 
-    if let Some(ref surge_url) = cfg.ollama_surge_url {
-        if let Ok(text) = call_short(surge_url, &cfg.surge_model, 12).await {
-            return Ok((text, format!("{} (4060 Ti backup)", cfg.surge_model)));
+    if !tried_surge_on_err {
+        if let Some(ref surge_url) = cfg.ollama_surge_url {
+            if let Ok(text) = call_short(surge_url, &cfg.surge_model, 12).await {
+                return Ok((text, format!("{} (4060 Ti backup)", cfg.surge_model)));
+            }
         }
     }
 
@@ -781,8 +829,19 @@ pub async fn synthesize_chat_briefing(
     };
 
     let mut last_err = anyhow!("No Ollama models configured");
+    let mut tried_surge_on_err = false;
 
     for model_name in ordered_models_with_health(cfg) {
+        let is_primary_model = model_name == cfg.primary_model;
+        if !is_primary_model && !tried_surge_on_err {
+            tried_surge_on_err = true;
+            if let Some(ref surge_url) = cfg.ollama_surge_url {
+                if let Ok(text) = call_chat(surge_url, &cfg.surge_model, 14).await {
+                    drop(primary_permit);
+                    return Ok((text, format!("{} (4060 Ti backup)", cfg.surge_model)));
+                }
+            }
+        }
         match call_chat(&cfg.ollama_url, &model_name, cfg.ollama_timeout_secs).await {
             Ok(text) => {
                 drop(primary_permit);
@@ -791,21 +850,31 @@ pub async fn synthesize_chat_briefing(
             }
             Err(err) => {
                 let err_s = err.to_string();
-                let cd_secs = if err_s.starts_with("Empty or non-English") { 20 } else { 180 };
-                mark_model_failed(&model_name, cd_secs);
-                warn!(
-                    "Ollama model '{}' failed chat briefing ({}); cooling down {}s and switching to backup model.",
-                    model_name, err, cd_secs
-                );
+                let is_soft = err_s.starts_with("Empty or non-English");
+                if is_primary_model && is_soft && cfg.ollama_surge_url.is_some() {
+                    warn!(
+                        "Primary '{}' had soft empty/CJK hiccup on chat briefing ({}); serving from warm RTX 4060 Ti surge without evicting VRAM.",
+                        model_name, err
+                    );
+                } else {
+                    let cd_secs = if is_soft { 20 } else { 180 };
+                    mark_model_failed(&model_name, cd_secs);
+                    warn!(
+                        "Ollama model '{}' failed chat briefing ({}); cooling down {}s and switching to backup model.",
+                        model_name, err, cd_secs
+                    );
+                }
                 last_err = err;
             }
         }
     }
     drop(primary_permit);
 
-    if let Some(ref surge_url) = cfg.ollama_surge_url {
-        if let Ok(text) = call_chat(surge_url, &cfg.surge_model, 14).await {
-            return Ok((text, format!("{} (4060 Ti backup)", cfg.surge_model)));
+    if !tried_surge_on_err {
+        if let Some(ref surge_url) = cfg.ollama_surge_url {
+            if let Ok(text) = call_chat(surge_url, &cfg.surge_model, 14).await {
+                return Ok((text, format!("{} (4060 Ti backup)", cfg.surge_model)));
+            }
         }
     }
 

@@ -3188,20 +3188,34 @@ async fn synthesize_long_range_ai(
         }
     };
 
+    let mut tried_surge_on_err = false;
     for model in crate::services::ai_analyst::ordered_models_with_health(cfg) {
+        let is_primary_model = model == cfg.primary_model;
+        // Prefer already-hot RTX 4060 Ti surge worker before evicting primary `14b-v4` from VRAM!
+        if !is_primary_model && !tried_surge_on_err {
+            tried_surge_on_err = true;
+            if let Some(ref surge_url) = cfg.ollama_surge_url {
+                if let Some(parsed) = call_lr(surge_url, &cfg.surge_model, 16).await {
+                    drop(primary_permit);
+                    return Some((parsed, format!("{} (4060 Ti backup)", cfg.surge_model)));
+                }
+            }
+        }
         if let Some(parsed) = call_lr(&cfg.ollama_url, &model, 24).await {
             drop(primary_permit);
             crate::services::ai_analyst::clear_model_failure(&model);
             return Some((parsed, model));
-        } else {
+        } else if !(is_primary_model && cfg.ollama_surge_url.is_some()) {
             crate::services::ai_analyst::mark_model_failed(&model, 45);
         }
     }
     drop(primary_permit);
 
-    if let Some(ref surge_url) = cfg.ollama_surge_url {
-        if let Some(parsed) = call_lr(surge_url, &cfg.surge_model, 16).await {
-            return Some((parsed, format!("{} (4060 Ti backup)", cfg.surge_model)));
+    if !tried_surge_on_err {
+        if let Some(ref surge_url) = cfg.ollama_surge_url {
+            if let Some(parsed) = call_lr(surge_url, &cfg.surge_model, 16).await {
+                return Some((parsed, format!("{} (4060 Ti backup)", cfg.surge_model)));
+            }
         }
     }
     None

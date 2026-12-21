@@ -440,7 +440,7 @@ def parallel_decode_grib_blobs(
     items: List[Tuple[Any, bytes]],
     hub_idxs: np.ndarray,
     grid_idxs: Optional[np.ndarray] = None,
-    max_workers: int = 8,
+    max_workers: int = 12,
 ) -> Dict[Any, Tuple[np.ndarray, Optional[np.ndarray]]]:
     """
     Multi-core parallel ecCodes GRIB2 decoding across independent forkserver worker processes
@@ -558,7 +558,7 @@ def _mp_decode_one_regular(item: Tuple[Any, bytes]) -> Optional[Tuple[Any, np.nd
 
 def parallel_decode_regular_grid_blobs(
     items: List[Tuple[Any, bytes]],
-    max_workers: int = 8,
+    max_workers: int = 12,
 ) -> Dict[Any, np.ndarray]:
     """Multi-core parallel decoding for regular 0.25° ECMWF IFS / AIFS GRIB2 messages."""
     out: Dict[Any, np.ndarray] = {}
@@ -612,7 +612,7 @@ def parallel_decode_subgrid_blobs(
     items: List[Tuple[Any, bytes]],
     sub_flat_idx: np.ndarray,
     expected_grid_size: int,
-    max_workers: int = 8,
+    max_workers: int = 12,
 ) -> Dict[Any, np.ndarray]:
     """Multi-core parallel CONUS->Arkansas subgrid GRIB2 decoder for NOAA REFS 3 km."""
     out: Dict[Any, np.ndarray] = {}

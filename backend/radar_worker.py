@@ -284,6 +284,20 @@ def _atomic_write_text(path: Path, text: str) -> None:
             pass
 
 
+def _shm_radar_root(fallback_dir: Path) -> Path:
+    shm = Path("/dev/shm")
+    if shm.is_dir() and os.access(shm, os.W_OK):
+        try:
+            st = os.statvfs(shm)
+            if (st.f_bavail * st.f_frsize) >= 1_500_000_000:
+                root = shm / "heeler-radar-cache"
+                root.mkdir(parents=True, exist_ok=True)
+                return root
+        except OSError:
+            pass
+    return fallback_dir
+
+
 def prune_cache(vol_dir: Path, img_dir: Path, site: str) -> None:
     """Keep disk usage lean: max 12 recent volumes per site (<90m) and radar sweep PNGs <2h old."""
     now = time.time()
@@ -889,7 +903,7 @@ def render_sweep_png(
     tmp_png = out_png.parent / f".{out_png.name}.{os.getpid()}.tmp.png"
     pim = Image.fromarray(idx_u8, mode="P")
     pim.putpalette(pal_rgb)
-    pim.save(tmp_png, format="PNG", transparency=pal_a, compress_level=4)
+    pim.save(tmp_png, format="PNG", transparency=pal_a, compress_level=1)
     os.replace(tmp_png, out_png)
     return [[south, west], [north, east]]
 
@@ -927,9 +941,10 @@ def main():
     if product not in PRODUCTS:
         raise ValueError(f"Unsupported radar product: {product}")
 
-    img_dir = cache_dir / "images"
+    shm_root = _shm_radar_root(cache_dir)
+    img_dir = shm_root / "images"
     img_dir.mkdir(parents=True, exist_ok=True)
-    vol_dir = cache_dir / "volumes"
+    vol_dir = shm_root / "volumes"
     vol_dir.mkdir(parents=True, exist_ok=True)
 
     scan_key = args.scan_key.strip()
@@ -968,7 +983,7 @@ def main():
     import pyart
     from PIL import Image
 
-    vol_path, scan_time = fetch_volume_for_key(site, scan_key, cache_dir)
+    vol_path, scan_time = fetch_volume_for_key(site, scan_key, shm_root)
     inc_fields = list(dict.fromkeys([spec["field"]] + list(spec.get("extra_fields", []))))
     try:
         radar = pyart.io.read_nexrad_archive(str(vol_path), include_fields=inc_fields)
@@ -978,7 +993,7 @@ def main():
             vol_path.unlink(missing_ok=True)
         except OSError:
             pass
-        vol_path, scan_time = fetch_volume_for_key(site, scan_key, cache_dir)
+        vol_path, scan_time = fetch_volume_for_key(site, scan_key, shm_root)
         radar = pyart.io.read_nexrad_archive(str(vol_path), include_fields=inc_fields)
     tilts = discover_tilts_for_field(np, radar, spec["field"])
     if not tilts:

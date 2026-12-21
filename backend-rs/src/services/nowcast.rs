@@ -487,7 +487,10 @@ pub async fn fetch_radar_nowcast(cache: &CacheStore, data_dir: &str) -> Result<N
     let radar_cache_dir = Path::new(data_dir).join("radar_cache");
 
     let mut cmd = Command::new(&py_bin);
-    cmd.arg(&worker_script)
+    cmd.env("OMP_NUM_THREADS", "16")
+        .env("MKL_NUM_THREADS", "16")
+        .env("OPENBLAS_NUM_THREADS", "16")
+        .arg(&worker_script)
         .arg("--model")
         .arg(&model_path)
         .arg("--dem")

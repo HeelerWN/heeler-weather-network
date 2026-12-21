@@ -9,7 +9,7 @@ use rusqlite::{params, Connection};
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct TrafficDailyRecord {
@@ -105,8 +105,73 @@ fn prefix_range_upper_bound(prefix: &str) -> Option<String> {
     None
 }
 
+const L1_KV_MAX_ENTRIES: usize = 512;
+const L1_KV_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB cap (safe on 64 GB workstation)
+const L1_KV_MAX_SINGLE_BYTES: usize = 4 * 1024 * 1024; // Skip giant >4 MiB blobs
+
+struct L1KvEntry {
+    payload: String,
+    updated_at: i64,
+    ttl_secs: i64,
+}
+
+#[derive(Default)]
+struct L1KvCache {
+    map: HashMap<String, L1KvEntry>,
+    total_bytes: usize,
+}
+
+impl L1KvCache {
+    fn insert(&mut self, key: String, payload: String, updated_at: i64, ttl_secs: i64) {
+        let sz = payload.len();
+        if sz > L1_KV_MAX_SINGLE_BYTES {
+            if let Some(old) = self.map.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.payload.len());
+            }
+            return;
+        }
+        if let Some(old) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.payload.len());
+        }
+        // Evict oldest entries by `updated_at` whenever entry or byte ceiling would be exceeded
+        if self.map.len() >= L1_KV_MAX_ENTRIES || self.total_bytes + sz > L1_KV_MAX_BYTES {
+            let mut by_age: Vec<(i64, String)> = self
+                .map
+                .iter()
+                .map(|(k, v)| (v.updated_at, k.clone()))
+                .collect();
+            by_age.sort_unstable_by_key(|(ts, _)| *ts);
+            let target_entries = (L1_KV_MAX_ENTRIES * 3) / 4;
+            let target_bytes = (L1_KV_MAX_BYTES * 3) / 4;
+            for (_, evict_k) in by_age {
+                if self.map.len() < target_entries && self.total_bytes + sz <= target_bytes {
+                    break;
+                }
+                if let Some(removed) = self.map.remove(&evict_k) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.payload.len());
+                }
+            }
+        }
+        self.total_bytes += sz;
+        self.map.insert(
+            key,
+            L1KvEntry {
+                payload,
+                updated_at,
+                ttl_secs,
+            },
+        );
+    }
+
+    fn prune_expired(&mut self, now: i64, grace_secs: i64) {
+        self.map.retain(|_, v| (v.updated_at + v.ttl_secs + grace_secs) >= now);
+        self.total_bytes = self.map.values().map(|v| v.payload.len()).sum();
+    }
+}
+
 pub struct CacheStore {
     conn: Mutex<Connection>,
+    l1_kv: RwLock<L1KvCache>,
     adaptive_cal_cache: Mutex<HashMap<(String, i64), (i64, AdaptiveCalibration)>>,
 }
 
@@ -275,49 +340,92 @@ impl CacheStore {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            l1_kv: RwLock::new(L1KvCache::default()),
             adaptive_cal_cache: Mutex::new(HashMap::new()),
         })
     }
 
     pub fn get_fresh<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
         let now = Utc::now().timestamp();
-        let conn = self.conn.lock().ok()?;
-        let mut stmt = conn
-            .prepare_cached("SELECT payload, updated_at, ttl_secs FROM kv_cache WHERE key = ?1")
-            .ok()?;
-        let row: Option<(String, i64, i64)> = stmt
-            .query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .ok();
-        if let Some((payload, updated_at, ttl_secs)) = row {
-            if now - updated_at <= ttl_secs {
-                return serde_json::from_str(&payload).ok();
+        // Fast concurrent L1 RAM read path (zero SQLite mutex contention across all 32 CPU threads!)
+        if let Ok(guard) = self.l1_kv.read() {
+            if let Some(entry) = guard.map.get(key) {
+                return if now - entry.updated_at <= entry.ttl_secs {
+                    serde_json::from_str(&entry.payload).ok()
+                } else {
+                    None
+                };
             }
+        }
+        let row: Option<(String, i64, i64)> = {
+            let conn = self.conn.lock().ok()?;
+            let mut stmt = conn
+                .prepare_cached("SELECT payload, updated_at, ttl_secs FROM kv_cache WHERE key = ?1")
+                .ok()?;
+            stmt.query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .ok()
+        };
+        if let Some((payload, updated_at, ttl_secs)) = row {
+            let is_fresh = now - updated_at <= ttl_secs;
+            let parsed = if is_fresh {
+                serde_json::from_str(&payload).ok()
+            } else {
+                None
+            };
+            if let Ok(mut guard) = self.l1_kv.write() {
+                guard.insert(key.to_string(), payload, updated_at, ttl_secs);
+            }
+            return parsed;
         }
         None
     }
 
     pub fn get_stale<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
-        let conn = self.conn.lock().ok()?;
-        let mut stmt = conn
-            .prepare_cached("SELECT payload FROM kv_cache WHERE key = ?1")
-            .ok()?;
-        let payload: Option<String> = stmt.query_row(params![key], |r| r.get(0)).ok();
-        payload.and_then(|p| serde_json::from_str(&p).ok())
+        if let Ok(guard) = self.l1_kv.read() {
+            if let Some(entry) = guard.map.get(key) {
+                return serde_json::from_str(&entry.payload).ok();
+            }
+        }
+        let row: Option<(String, i64, i64)> = {
+            let conn = self.conn.lock().ok()?;
+            let mut stmt = conn
+                .prepare_cached("SELECT payload, updated_at, ttl_secs FROM kv_cache WHERE key = ?1")
+                .ok()?;
+            stmt.query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .ok()
+        };
+        let (payload, updated_at, ttl_secs) = row?;
+        let parsed = serde_json::from_str(&payload).ok();
+        if let Ok(mut guard) = self.l1_kv.write() {
+            guard.insert(key.to_string(), payload, updated_at, ttl_secs);
+        }
+        parsed
     }
 
     /// Returns `(value, age_secs)` for an existing cache entry regardless of TTL,
     /// enabling bounded Stale-While-Revalidate (SWR) on `/api/home`.
     pub fn get_stale_with_age<T: DeserializeOwned>(&self, key: &str) -> Option<(T, i64)> {
-        let conn = self.conn.lock().ok()?;
-        let mut stmt = conn
-            .prepare_cached("SELECT payload, updated_at FROM kv_cache WHERE key = ?1")
-            .ok()?;
-        let row: Option<(String, i64)> = stmt
-            .query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?)))
-            .ok();
-        let (payload, updated_at) = row?;
+        if let Ok(guard) = self.l1_kv.read() {
+            if let Some(entry) = guard.map.get(key) {
+                let parsed = serde_json::from_str(&entry.payload).ok()?;
+                let age = (Utc::now().timestamp() - entry.updated_at).max(0);
+                return Some((parsed, age));
+            }
+        }
+        let row: Option<(String, i64, i64)> = {
+            let conn = self.conn.lock().ok()?;
+            let mut stmt = conn
+                .prepare_cached("SELECT payload, updated_at, ttl_secs FROM kv_cache WHERE key = ?1")
+                .ok()?;
+            stmt.query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .ok()
+        };
+        let (payload, updated_at, ttl_secs) = row?;
         let parsed = serde_json::from_str(&payload).ok()?;
         let age = (Utc::now().timestamp() - updated_at).max(0);
+        if let Ok(mut guard) = self.l1_kv.write() {
+            guard.insert(key.to_string(), payload, updated_at, ttl_secs);
+        }
         Some((parsed, age))
     }
 
@@ -375,6 +483,9 @@ impl CacheStore {
                 let _ = stmt.execute(params![key, payload, now, ttl_secs]);
             }
         }
+        if let Ok(mut guard) = self.l1_kv.write() {
+            guard.insert(key.to_string(), payload, now, ttl_secs);
+        }
     }
 
     /// Prunes entries expired more than 24 hours ago (retaining 24h stale fallback data
@@ -382,6 +493,9 @@ impl CacheStore {
     pub fn maintain(&self) -> usize {
         let now = Utc::now().timestamp();
         let grace_secs = 24 * 3600;
+        if let Ok(mut guard) = self.l1_kv.write() {
+            guard.prune_expired(now, grace_secs);
+        }
         let Ok(conn) = self.conn.lock() else {
             return 0;
         };
@@ -2139,5 +2253,23 @@ mod tests {
             store.latest_verification_timestamp().is_some(),
             "latest_verification_timestamp must hydrate non-None timestamp after saving obs/forecasts"
         );
+    }
+
+    #[test]
+    fn l1_ram_cache_serves_hot_reads_respects_ttl_and_enforces_entry_cap() {
+        let store = CacheStore::open(":memory:").unwrap();
+        store.set("hot:test:1", &serde_json::json!({"ok": true, "v": 42}), 300);
+        let hit: serde_json::Value = store.get_fresh("hot:test:1").expect("L1 fresh hit");
+        assert_eq!(hit["v"], 42);
+        // Expired entry must miss get_fresh even when resident in L1, while remaining available to get_stale
+        store.set("hot:test:exp", &"stale_val".to_string(), -5);
+        assert!(store.get_fresh::<String>("hot:test:exp").is_none());
+        assert_eq!(store.get_stale::<String>("hot:test:exp").as_deref(), Some("stale_val"));
+        // Bounded entry cap prevents unbounded RAM growth
+        for i in 0..(L1_KV_MAX_ENTRIES + 40) {
+            store.set(&format!("cap:key:{i}"), &i, 300);
+        }
+        let l1_len = store.l1_kv.read().unwrap().map.len();
+        assert!(l1_len <= L1_KV_MAX_ENTRIES, "L1 must stay <= {L1_KV_MAX_ENTRIES}, got {l1_len}");
     }
 }

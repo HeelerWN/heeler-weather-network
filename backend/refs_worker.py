@@ -342,7 +342,7 @@ def render_overlay_png(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.tmp.png"
     try:
-        img.save(tmp_path, format="PNG", optimize=True)
+        img.save(tmp_path, format="PNG", compress_level=1)
         os.replace(tmp_path, out_path)
     except Exception:
         try:
@@ -510,7 +510,7 @@ def main() -> None:
         raw_items,
         sub_flat_idx,
         int(expected_grid_size or 0),
-        max_workers=8,
+        max_workers=12,
     )
     failed_count += max(0, len(raw_items) - len(fetched))
 

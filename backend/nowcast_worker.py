@@ -911,9 +911,19 @@ def main():
 
     t0 = time.time()
     out_dir = Path(args.out_dir)
-    img_dir = out_dir / "images"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shm = Path("/dev/shm")
+    if shm.is_dir() and os.access(shm, os.W_OK):
+        try:
+            st = os.statvfs(shm)
+            shm_root = (shm / "heeler-radar-cache") if (st.f_bavail * st.f_frsize) >= 1_500_000_000 else out_dir
+        except OSError:
+            shm_root = out_dir
+    else:
+        shm_root = out_dir
+    img_dir = shm_root / "images"
     img_dir.mkdir(parents=True, exist_ok=True)
-    frame_cache_dir = out_dir / "nowcast_frames"
+    frame_cache_dir = shm_root / "nowcast_frames"
     frame_cache_dir.mkdir(parents=True, exist_ok=True)
     # Prune old cached decoded MRMS frames (> 90 min old)
     for cf in frame_cache_dir.glob("*.npy"):
@@ -932,7 +942,7 @@ def main():
 
     # 2. Load lightweight PyTorch checkpoint metadata FIRST (~28 ms) so we ONLY submit GOES-19
     #    when the checkpoint actually uses it, and manage io_ex via deterministic context manager!
-    torch.set_num_threads(min(12, os.cpu_count() or 8))
+    torch.set_num_threads(min(16, os.cpu_count() or 8))
     ckpt = torch.load(args.model, map_location="cpu", weights_only=True)
     arch = str(ckpt.get("arch", "v1"))
     model_ver = int(ckpt.get("version", 1))
