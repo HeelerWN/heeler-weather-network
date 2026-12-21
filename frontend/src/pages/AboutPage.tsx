@@ -184,12 +184,14 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
             <div className="mt-3 space-y-4">
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 text-xs text-slate-600 dark:text-slate-300 space-y-2 leading-relaxed">
                 <p>
-                  <strong>10-Model Physics &amp; Dual-AI + 8 Direct Zero-Quota GRIB2 Feeds:</strong> NOAA NBM v4.3 2.5 km,
+                  <strong>10-Model Physics &amp; Dual-AI + 10 Direct Zero-Quota GRIB2 Feeds:</strong> NOAA NBM v4.3 2.5 km,
                   NOAA HRRR 3 km + 15-min sub-hourly, Operational NOAA RRFS 3 km CONUS, ECMWF IFS 0.25° (925/850/700/500 hPa
-                  warm-nose, 850 hPa LLJ, lapse rates &amp; PWAT), ECMWF AIFS 0.25° Graph-NN AI, NOAA RTMA 2.5 km, and
-                  2-min NSSL MRMS 1 km severe radar (MESH/AzShear/PrecipFlag) — decoded in parallel into native 128×128
-                  statewide Arkansas rasters plus 182–203 member 4-center ensembles, 1 km USGS DEM downscaling,
-                  snowpack/dry-soil bust protection, and front-aware Kalman bias persistence.
+                  pressure-aware wet-bulb Birk warm-nose/ice-nucleation, 850 hPa LLJ, 0–3 &amp; 7–5 km lapse rates &amp; PWAT),
+                  ECMWF AIFS 0.25° &amp; AIFS-ENS 0.25° (CRPS-trained probabilistic AI ensemble), Operational NOAA AIGFS 0.25°,
+                  NOAA RTMA 2.5 km, 2-min NSSL MRMS 1 km severe radar, and 2-min NOAA/CIMSS ProbSevere v3 — decoded in parallel
+                  into native 128×128 statewide Arkansas rasters plus 182–203 member 4-center ensembles, UK Met Office IMPROVER
+                  seamless 0–2 hr radar-to-NWP blending, live NOAA PSL MJO &amp; 10/100 hPa stratospheric SSW coupling, 1 km
+                  USGS DEM/PCAPS cold-pool downscaling, MET Norway titanlib SCT station QC, and front-aware Kalman bias persistence.
                 </p>
                 {data && data.active_models.length > 0 && (
                   <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
@@ -200,13 +202,13 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
               <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-3`}>
                 <div className="rounded-xl border border-cyan-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
                   <div className="text-[11px] font-bold uppercase tracking-wide text-cyan-600 dark:text-cyan-400">
-                    Phase 1 · Quantile ML-MOS v4 (LightGBM)
+                    Phase 1 · Quantile ML-MOS v5 (Asymmetric CV+ Split-CQR)
                   </div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
                     Quantile p10/p50/p90, Hourly &amp; Multi-Hazard Calibration
                   </p>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                    Trained on 321,141 4-year Arkansas hourly METARs + 1 km USGS DEM Cold-Drainage topography with strict zero-leakage chronological holdout. Beats NBM / raw baselines across daily High (2.47→2.30°F), daily Low (3.58→2.88°F), calibrated p10/p90 uncertainty bands, hourly Temp (2.40→2.19°F), Peak Gusts (4.04→2.80 mph), and Winter Frozen/Ice Brier (0.019 / 0.083).
+                    Trained on 321,141 4-year Arkansas hourly METARs + 1 km USGS DEM Cold-Drainage topography with strict zero-leakage chronological holdout &amp; 4-season Asymmetric CV+ Split-CQR conformal calibration. Beats NBM / raw baselines across daily High (2.47→2.30°F, 78.9% 80%-band coverage, ≥92°F extreme heat 3.95→2.82°F), daily Low (3.58→2.88°F, ≤28°F hard freeze 2.81→2.45°F), hourly Temp (2.40→2.19°F), Peak Gusts (4.04→2.80 mph), and Winter Frozen/Ice Brier (0.019 / 0.083).
                   </p>
                 </div>
                 <div className="rounded-xl border border-emerald-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
@@ -233,13 +235,13 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
                 </div>
                 <div className="rounded-xl border border-rose-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
                   <div className="text-[11px] font-bold uppercase tracking-wide text-rose-600 dark:text-rose-400">
-                    Arkansas Severe Storm Probability ML v2 (LightGBM)
+                    Arkansas Severe Storm Probability ML v3 (Population-Debiased)
                   </div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                    Calibrated 25-Mile Severe Probabilities + 0–5 Risk Levels + Heeler Sig
+                    Zero-Lat/Lon 25-Mile Severe Probabilities + Days 4–8 Synoptic ML + Heeler Sig
                   </p>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                    Trained on 62,823 station-days (2022–2025) of direct AWS S3 HRRR 3 km environments against official NOAA SPC WCM verified reports. On unseen 2025 AR weather, 6 of 7 heads passed strict holdout gating (Tornado AUC 0.964, Hail 0.935, Wind 0.906, Combined 0.921, plus EF2+ Significant Tornado AUC 0.978 &amp; ≥75 mph Significant Wind AUC 0.949 driving our pink dash-dot Heeler Sig map outline alongside 3 km REFS &amp; ECMWF lapse rates).
+                    Trained on 62,823 station-days (2022–2025) of direct AWS S3 HRRR 3 km environments against official NOAA SPC WCM verified reports with raw coordinates removed so rural Arkansas counties are never under-warned relative to metro corridors. On unseen 2025 AR weather, 7 of 8 heads passed strict holdout gating (Tornado AUC 0.965, Hail 0.933 / rural 0.935, Wind 0.908 / rural 0.910, Combined 0.920, EF2+ Sig Tornado 0.978, ≥75 mph Sig Wind 0.926, plus new Days 4–8 Synoptic Combined BSS +0.191 / AUC 0.920) — fused with SHERBS3 cool-season HSLC, live 2-min ProbSevere v3, 3 km REFS, and March 2026 SPC CIG1–3.
                   </p>
                 </div>
                 <div className="rounded-xl border border-amber-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">

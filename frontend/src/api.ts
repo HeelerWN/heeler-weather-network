@@ -10,6 +10,7 @@ import type {
   LongRangeResponse,
   PrecipMapResponse,
   ProbSevereResponse,
+  GroundStormReportsResponse,
   RadarMetaResponse,
   RadarNowcastResponse,
   RadarScansResponse,
@@ -233,6 +234,7 @@ export const api = {
   about: (bypassCache = false) => getJson<AboutResponse>('/api/about', bypassCache),
   verification: () => getJson<VerificationScorecard>('/api/verification'),
   stormReports: () => getJson<StormReportsResponse>('/api/storm-reports'),
+  groundReports: () => getJson<GroundStormReportsResponse>('/api/ground-reports'),
   rivers: () => getJson<RiversResponse>('/api/rivers'),
   aqi: (lat: number, lon: number, bypassCache = false) =>
     getJson<AirQualityResponse>(`/api/aqi?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`, bypassCache),

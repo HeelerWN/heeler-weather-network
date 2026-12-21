@@ -38,6 +38,7 @@ import type {
   DomainGeoJson,
   GoesResponse,
   GoesTimelineFrame,
+  GroundStormReport,
   LocationSpec,
   ProbSevereCell,
   RadarMetaResponse,
@@ -453,6 +454,7 @@ interface RadarPaneViewProps {
   alerts: AlertItem[];
   showWarnings: boolean;
   stormReports: StormReport[];
+  groundReports: GroundStormReport[];
   showReports: boolean;
   probSevereCells: ProbSevereCell[];
   showProbSevere: boolean;
@@ -483,6 +485,7 @@ function RadarPaneView({
   alerts,
   showWarnings,
   stormReports,
+  groundReports,
   showReports,
   probSevereCells,
   showProbSevere,
@@ -595,12 +598,22 @@ function RadarPaneView({
             <span className="font-mono text-[10px]">{lbl}</span>
           </span>
         ))}
-        {showReports && stormReports.length > 0 && (
+        {showReports && (stormReports.length > 0 || groundReports.length > 0) && (
           <span className="inline-flex items-center gap-1.5 pl-1.5 ml-1 border-l border-slate-300 dark:border-slate-700 text-[10.5px] text-slate-600 dark:text-slate-300">
             <span className="font-semibold text-slate-700 dark:text-slate-200">Reports:</span>
             <span className="text-rose-600 dark:text-rose-400 font-bold">T</span>=Tornado
             <span className="text-emerald-600 dark:text-emerald-400 font-bold">H</span>=Hail
             <span className="text-sky-600 dark:text-sky-400 font-bold">W</span>=Wind
+            {groundReports.some((r) => r.category === 'winter') && (
+              <>
+                <span className="text-violet-600 dark:text-violet-400 font-bold">S</span>=Winter
+              </>
+            )}
+            {groundReports.some((r) => r.category === 'flood') && (
+              <>
+                <span className="text-amber-600 dark:text-amber-400 font-bold">F</span>=Flood
+              </>
+            )}
           </span>
         )}
       </div>
@@ -995,7 +1008,7 @@ function RadarPaneView({
             }
           }
         }}
-        staticDeps={[showWarnings, alerts, showReports, stormReports, showProbSevere, probSevereCells, showRangeRings, location.lat, location.lon]}
+        staticDeps={[showWarnings, alerts, showReports, stormReports, groundReports, showProbSevere, probSevereCells, showRangeRings, location.lat, location.lon]}
         renderStaticOverlays={(_map, grp) => {
           // Live NWS Storm-Based Warning Polygons (persistent across radar frame animation so popups never auto-close!)
           if (showWarnings && alerts.length > 0) {
@@ -1107,6 +1120,39 @@ function RadarPaneView({
             }
           }
 
+          // Live Official NWS Local Storm Reports & CoCoRaHS/mPING Winter + Flood Ground Truth
+          if (showReports && groundReports.length > 0) {
+            for (const gr of groundReports) {
+              if (gr.category !== 'winter' && gr.category !== 'flood') continue;
+              const isWinter = gr.category === 'winter';
+              const isIce = gr.event.toLowerCase().includes('freezing') || gr.event.toLowerCase().includes('ice') || gr.event.toLowerCase().includes('sleet');
+              const fill = isIce ? '#e879f9' : isWinter ? '#a78bfa' : '#f59e0b';
+              const badge = isIce ? 'I' : isWinter ? 'S' : 'F';
+              const m = L.marker([gr.lat, gr.lon], {
+                pane: 'alertPane',
+                icon: L.divIcon({
+                  className: '',
+                  html: `<div style="width:18px;height:18px;border-radius:9999px;background:${fill};color:#020617;font:800 10px system-ui,sans-serif;display:flex;align-items:center;justify-content:center;border:1.5px solid #ffffff;box-shadow:0 1px 4px rgba(0,0,0,0.65);transform:translate(-50%,-50%);">${badge}</div>`,
+                  iconSize: [0, 0],
+                }),
+              });
+              m.bindPopup(
+                `<div style="min-width:190px;max-width:260px;font-family:system-ui,sans-serif;font-size:12px;line-height:1.4;">
+                  <div style="font-weight:800;color:${fill};margin-bottom:2px;">${escapeHtml(gr.event)}${gr.magnitude ? `: ${escapeHtml(gr.magnitude)}` : ''}</div>
+                  <div style="font-size:11px;color:#e2e8f0;">${escapeHtml(gr.location)}${gr.county ? ` (${escapeHtml(gr.county)} Co., ${escapeHtml(gr.state)})` : ''}</div>
+                  <div style="font-size:10.5px;color:#94a3b8;margin-bottom:4px;">${escapeHtml(gr.date_label)} ${escapeHtml(gr.time_label)} · ${escapeHtml(gr.source)}</div>
+                  ${gr.remarks ? `<div style="font-size:11px;color:#cbd5e1;border-top:1px solid #334155;padding-top:4px;">${escapeHtml(gr.remarks)}</div>` : ''}
+                </div>`,
+                { className: 'heeler-tooltip' }
+              );
+              m.bindTooltip(
+                `<div class="font-bold" style="color:${fill}">${escapeHtml(gr.event)}${gr.magnitude ? ` (${escapeHtml(gr.magnitude)})` : ''}</div><div class="text-[11px] text-slate-200">${escapeHtml(gr.location)} · ${escapeHtml(gr.source)}</div>`,
+                { direction: 'top', className: 'heeler-tooltip' }
+              );
+              m.addTo(grp);
+            }
+          }
+
           // Live 2-Minute NOAA/CIMSS ProbSevere v3 Storm-Cell Polygons
           if (showProbSevere && probSevereCells.length > 0) {
             for (const cell of probSevereCells) {
@@ -1159,6 +1205,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
   const [liveAlerts, setLiveAlerts] = useState<AlertItem[]>(alerts);
   const [showWarnings, setShowWarnings] = useState<boolean>(true);
   const [stormReports, setStormReports] = useState<StormReport[]>([]);
+  const [groundReports, setGroundReports] = useState<GroundStormReport[]>([]);
   const [showReports, setShowReports] = useState<boolean>(true);
   const [probSevereCells, setProbSevereCells] = useState<ProbSevereCell[]>([]);
   const [showProbSevere, setShowProbSevere] = useState<boolean>(true);
@@ -1209,6 +1256,12 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
         .stormReports()
         .then((r) => {
           if (!cancelled) setStormReports(r.reports ?? []);
+        })
+        .catch(() => {});
+      api
+        .groundReports()
+        .then((g) => {
+          if (!cancelled) setGroundReports(g.reports ?? []);
         })
         .catch(() => {});
     };
@@ -2316,6 +2369,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
           alerts={liveAlerts}
           showWarnings={showWarnings}
           stormReports={stormReports}
+          groundReports={groundReports}
           showReports={showReports}
           probSevereCells={probSevereCells}
           showProbSevere={showProbSevere}
@@ -2347,6 +2401,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
             alerts={liveAlerts}
             showWarnings={showWarnings}
             stormReports={stormReports}
+            groundReports={groundReports}
             showReports={showReports}
             probSevereCells={probSevereCells}
             showProbSevere={showProbSevere}

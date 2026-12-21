@@ -574,6 +574,34 @@ export interface RadarScansResponse {
   scans: RadarScanEntry[];
 }
 
+export interface GroundStormReport {
+  id: string;
+  event: string;
+  category: 'winter' | 'severe' | 'flood' | 'other' | string;
+  magnitude: string;
+  location: string;
+  county: string;
+  state: string;
+  lat: number;
+  lon: number;
+  time_label: string;
+  date_label: string;
+  source: string;
+  wfo: string;
+  remarks: string;
+}
+
+export interface GroundStormReportsResponse {
+  source: string;
+  window_hours: number;
+  fetched_utc: string;
+  count: number;
+  winter_count: number;
+  severe_count: number;
+  flood_count: number;
+  reports: GroundStormReport[];
+}
+
 export interface RadarSweepResponse {
   site: string;
   site_name: string;

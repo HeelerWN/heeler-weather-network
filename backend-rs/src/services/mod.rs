@@ -12,6 +12,7 @@ pub mod nowcast;
 pub mod nws;
 pub mod probsevere;
 pub mod radar;
+pub mod storm_reports;
 pub mod rag;
 pub mod raob;
 pub mod rate_limit;

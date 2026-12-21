@@ -675,6 +675,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/goes", get(goes_handler))
         .route("/api/mrms-severe", get(mrms_severe_handler))
         .route("/api/probsevere", get(probsevere_handler))
+        .route("/api/ground-reports", get(ground_reports_handler))
+        .route("/api/mping", get(ground_reports_handler))
         .route("/api/ecmwf-upper-air", get(ecmwf_upper_air_handler))
         .route("/api/rrfs-3km", get(rrfs_3km_handler))
         .route("/api/ecmwf-aifs", get(ecmwf_aifs_handler))
@@ -5683,6 +5685,16 @@ async fn probsevere_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
             Json(json!({"error": format!("NOAA ProbSevere v3 unavailable: {}", e)})),
         ),
     }
+}
+
+async fn ground_reports_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let res = services::storm_reports::fetch_arkansas_storm_reports(
+        &state.http,
+        &state.cache,
+        &state.cfg.nws_user_agent,
+    )
+    .await;
+    (StatusCode::OK, Json(json!(res)))
 }
 
 async fn refs_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {

@@ -128,6 +128,36 @@ pub fn radar_products() -> Vec<RadarProductSpec> {
             ],
         },
         RadarProductSpec {
+            id: "zdr_col".into(),
+            label: "3D ZDR Column Depth".into(),
+            short_label: "3D Updraft (ZDR Col)".into(),
+            unit: "km".into(),
+            description: "Depth of lofted supercooled raindrops above 0°C freezing level (10–25 min hail/tornado updraft precursor)".into(),
+            legend: vec![
+                ("0.5".into(), "#0ea5e9".into()),
+                ("1.2".into(), "#22d3ee".into()),
+                ("2.0".into(), "#facc15".into()),
+                ("3.0".into(), "#f97316".into()),
+                ("3.8".into(), "#ec4899".into()),
+                ("4.5+".into(), "#ffffff".into()),
+            ],
+        },
+        RadarProductSpec {
+            id: "qpe_ra".into(),
+            label: "Hail-Immune Rain Rate R(A)".into(),
+            short_label: "Rain Rate (R(A))".into(),
+            unit: "in/hr".into(),
+            description: "Dual-Pol Specific Attenuation rainfall rate — immune to giant-hail inflation and partial beam blockage".into(),
+            legend: vec![
+                ("0.1".into(), "#38bdf8".into()),
+                ("0.5".into(), "#22c55e".into()),
+                ("1.3".into(), "#facc15".into()),
+                ("2.3".into(), "#f97316".into()),
+                ("3.5".into(), "#ef4444".into()),
+                ("5.0+".into(), "#d946ef".into()),
+            ],
+        },
+        RadarProductSpec {
             id: "sw".into(),
             label: "Spectrum Width".into(),
             short_label: "Spec Width".into(),
@@ -413,7 +443,7 @@ pub async fn render_level2_sweep(
 ) -> Result<Value> {
     let site_v = validate_site(site)?;
     let prod_v = validate_product(product)?;
-    let tilt_clamped = tilt.clamp(1, 8);
+    let tilt_clamped = tilt.clamp(1, 14);
     let valid_key = match scan_key {
         Some(k) if !k.trim().is_empty() => Some(validate_scan_key(&site_v, k)?),
         _ => None,
