@@ -2651,17 +2651,19 @@ export function LongRangePage({
               </p>
             </div>
             <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              Source: NOAA Climate Center
+              Source: NOAA CPC · PSL MJO · GFS 10/100 hPa
             </span>
           </div>
-          <div className={`grid gap-3 ${compact ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-3'}`}>
+          <div className={`grid gap-3 ${compact ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2 lg:grid-cols-3'}`}>
             {data.teleconnections.map((t) => {
               const phaseClass =
-                t.phase === 'Negative'
+                t.phase === 'Negative' || t.phase === 'SSW Coupled'
                   ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35'
-                  : t.phase === 'Positive'
+                  : t.phase === 'Positive' || t.phase === 'SSW Uncoupled' || t.phase === 'Weakened'
                     ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
-                    : 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30';
+                    : t.phase.startsWith('Phase ')
+                      ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/35'
+                      : 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30';
               const fmtIdx = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}`;
               return (
                 <div
@@ -2672,12 +2674,27 @@ export function LongRangePage({
                     <span className="text-xs font-extrabold text-slate-900 dark:text-slate-100">
                       {t.name}
                     </span>
-                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${phaseClass}`}>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${phaseClass}`}>
                       {t.phase}
                     </span>
                   </div>
                   <div className="text-xs font-mono text-slate-600 dark:text-slate-300">
-                    Now: <strong>{fmtIdx(t.current_value)}</strong> → Days 8–14: <strong className="text-slate-900 dark:text-white">{fmtIdx(t.day_8_14_mean)}</strong>
+                    {t.id === 'MJO' ? (
+                      <>
+                        Amplitude: <strong>{t.current_value.toFixed(2)}</strong> · Phase:{' '}
+                        <strong className="text-slate-900 dark:text-white">{Math.round(t.day_8_14_mean)}</strong>
+                      </>
+                    ) : t.id === 'SPV' ? (
+                      <>
+                        60°N U10 Now: <strong>{t.current_value >= 0 ? '+' : ''}{t.current_value.toFixed(1)} m/s</strong> → 10d Min:{' '}
+                        <strong className="text-slate-900 dark:text-white">{t.day_8_14_mean >= 0 ? '+' : ''}{t.day_8_14_mean.toFixed(1)} m/s</strong>
+                      </>
+                    ) : (
+                      <>
+                        Now: <strong>{fmtIdx(t.current_value)}</strong> → Days 8–14:{' '}
+                        <strong className="text-slate-900 dark:text-white">{fmtIdx(t.day_8_14_mean)}</strong>
+                      </>
+                    )}
                   </div>
                   <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
                     {t.arkansas_impact}

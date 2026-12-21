@@ -96,6 +96,8 @@ pub struct SevereMlBundle {
     sig_wind_model: CalibratedProbHead,
     #[serde(default)]
     sig_hail_model: CalibratedProbHead,
+    #[serde(default)]
+    day48_combined_model: CalibratedProbHead,
 }
 
 /// Exact 25-feature input matching `training/scripts/train_severe_ml_arkansas.py::SEVERE_FEATURES`.
@@ -132,6 +134,7 @@ pub struct SevereMlPrediction {
     pub sig_tornado_pct: Option<f64>,
     pub sig_wind_pct: Option<f64>,
     pub sig_hail_pct: Option<f64>,
+    pub day48_combined_pct: Option<f64>,
 }
 
 impl SevereMlInput {
@@ -256,6 +259,7 @@ impl SevereMlEngine {
                 sig_tornado_pct: b.sig_tornado_model.enabled.then_some(0.0),
                 sig_wind_pct: b.sig_wind_model.enabled.then_some(0.0),
                 sig_hail_pct: b.sig_hail_model.enabled.then_some(0.0),
+                day48_combined_pct: b.day48_combined_model.enabled.then_some(0.0),
             };
         }
         let x = inp.to_feature_vec();
@@ -267,6 +271,7 @@ impl SevereMlEngine {
             sig_tornado_pct: b.sig_tornado_model.eval_prob_pct(&x),
             sig_wind_pct: b.sig_wind_model.eval_prob_pct(&x),
             sig_hail_pct: b.sig_hail_model.eval_prob_pct(&x),
+            day48_combined_pct: b.day48_combined_model.eval_prob_pct(&x),
         }
     }
 }

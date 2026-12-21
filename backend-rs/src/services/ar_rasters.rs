@@ -176,7 +176,6 @@ impl ArRasterBundle {
     /// Spatial Neighborhood Maximum & Exceedance Probability (`NEP`, UK Met Office IMPROVER /
     /// NOAA HREF standard) within `radius_km` of `(lat, lon)` so convective QPF, UH, and MESH
     /// are never distorted by single-cell displacement jitter.
-    #[allow(dead_code)]
     pub fn sample_neighborhood_stats(
         &self,
         layer: &str,

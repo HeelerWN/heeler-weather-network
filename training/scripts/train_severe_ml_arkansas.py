@@ -67,7 +67,9 @@ MS_TO_MPH = 2.23694
 # All 43 in-state Arkansas cities from AR_HUBS (indices 0..42)
 AR_IN_STATE_INDICES: List[int] = [i for i, h in enumerate(AR_HUBS) if h[4]]
 
-# Exact 25-feature order shared 1:1 with backend-rs/src/services/severe_ml.rs!
+# Population-Debiased 23-feature meteorological vector (indices 0..22 of SevereMlInput::to_feature_vec).
+# Raw `lat`/`lon` (indices 23..24) are intentionally EXCLUDED from tree splits so LightGBM NEVER
+# memorizes Little Rock / I-40 / NWA urban storm-spotter reporting density over rural AR counties!
 SEVERE_FEATURES: List[str] = [
     "physics_score",
     "coinc_cape",
@@ -92,9 +94,38 @@ SEVERE_FEATURES: List[str] = [
     "peak_hr_cos",
     "sin_doy",
     "cos_doy",
-    "lat",
-    "lon",
 ]
+
+# Days 4–8 Synoptic-Only feature indices (subset of SEVERE_FEATURES reliably available from
+# ECMWF/GFS/GEFS at Days 4–8, excluding microscale 0–1 km shear/SRH and diurnal peak hour).
+DAY48_SYNOPTIC_FEATURES: List[str] = [
+    "physics_score",
+    "coinc_cape",
+    "max_cape",
+    "coinc_cin",
+    "coinc_shear06_kt",
+    "max_shear06_kt",
+    "coinc_dew_f",
+    "max_dew_f",
+    "coinc_gust_mph",
+    "max_gust_mph",
+    "coinc_precip_in",
+    "sum_precip_in",
+    "min_frz_ft",
+    "hail_proxy",
+    "sin_doy",
+    "cos_doy",
+]
+DAY48_FEATURE_IDX_MAP: Dict[int, int] = {
+    i: SEVERE_FEATURES.index(f) for i, f in enumerate(DAY48_SYNOPTIC_FEATURES)
+}
+
+# Major metro AR hubs used strictly for rural-vs-urban fairness diagnostics (never fed to model!)
+URBAN_METRO_HUBS = {
+    "little-rock-ar", "north-little-rock-ar", "conway-ar", "benton-ar", "bryant-ar",
+    "fayetteville-ar", "springdale-ar", "rogers-ar", "bentonville-ar",
+    "fort-smith-ar", "jonesboro-ar", "west-memphis-ar", "hot-springs-ar", "pine-bluff-ar",
+}
 
 # 12Z forecast steps covering Midday (18Z=12/1 PM CT), Peak Afternoon (22Z=4/5 PM CT), Nocturnal HSLC (03Z=9/10 PM CT)
 FHS = (6, 10, 15)
@@ -554,14 +585,15 @@ def attach_sig_targets(df: pd.DataFrame, sess: requests.Session) -> pd.DataFrame
     return df
 
 
-def export_tree_exact(node: dict) -> dict:
+def export_tree_exact(node: dict, idx_remap: Optional[Dict[int, int]] = None) -> dict:
     if "leaf_value" in node:
         return {"v": float(node["leaf_value"])}
+    f_raw = int(node["split_feature"])
     return {
-        "f": int(node["split_feature"]),
+        "f": idx_remap[f_raw] if idx_remap is not None else f_raw,
         "t": float(node["threshold"]),
-        "l": export_tree_exact(node["left_child"]),
-        "r": export_tree_exact(node["right_child"]),
+        "l": export_tree_exact(node["left_child"], idx_remap),
+        "r": export_tree_exact(node["right_child"], idx_remap),
     }
 
 
@@ -616,12 +648,26 @@ def train_and_gate_head(
     va_df: pd.DataFrame,
     te_df: pd.DataFrame,
     base_te_probs: np.ndarray,
+    feature_cols: Optional[List[str]] = None,
+    idx_remap: Optional[Dict[int, int]] = None,
+    day48_noise: bool = False,
 ) -> Tuple[dict, dict]:
-    X_tr = tr_df[SEVERE_FEATURES].to_numpy(dtype=np.float64)
+    fcols = feature_cols if feature_cols is not None else SEVERE_FEATURES
+    X_tr = tr_df[fcols].to_numpy(dtype=np.float64).copy()
+    if day48_noise:
+        # Simulate Day 4–8 synoptic forecast uncertainty during training (CSU/GEFS-MLP sharpness decay!)
+        rng = np.random.default_rng(42)
+        for ci, fn in enumerate(fcols):
+            if "cape" in fn or "shear" in fn or "gust" in fn or "precip" in fn:
+                X_tr[:, ci] = np.maximum(0.0, X_tr[:, ci] * rng.normal(1.0, 0.16, size=len(X_tr)))
+            elif "dew" in fn:
+                X_tr[:, ci] = X_tr[:, ci] + rng.normal(0.0, 2.2, size=len(X_tr))
     y_tr = tr_df[y_col].to_numpy(dtype=np.int32)
-    X_va = va_df[SEVERE_FEATURES].to_numpy(dtype=np.float64)
+    X_va = va_df[fcols].to_numpy(dtype=np.float64)
     y_va = va_df[y_col].to_numpy(dtype=np.int32)
-    X_te = te_df[SEVERE_FEATURES].to_numpy(dtype=np.float64)
+    X_te = te_df[fcols].to_numpy(dtype=np.float64)
+    X_te_full = te_df[SEVERE_FEATURES].to_numpy(dtype=np.float64)
+    X_va_full = va_df[SEVERE_FEATURES].to_numpy(dtype=np.float64)
     y_te = te_df[y_col].to_numpy(dtype=np.int32)
 
     pos_tr, pos_va, pos_te = int(y_tr.sum()), int(y_va.sum()), int(y_te.sum())
@@ -631,20 +677,20 @@ def train_and_gate_head(
     params = {
         "objective": "binary",
         "metric": "binary_logloss",
-        "learning_rate": 0.02 if is_sig else 0.025,
-        "num_leaves": 8 if is_sig else (15 if name == "tornado" else 23),
-        "max_depth": 3 if is_sig else (4 if name == "tornado" else 5),
-        "min_child_samples": 140 if is_sig else (80 if name == "tornado" else 60),
+        "learning_rate": 0.02 if (is_sig or day48_noise) else 0.025,
+        "num_leaves": 8 if is_sig else (12 if day48_noise else (15 if name == "tornado" else 23)),
+        "max_depth": 3 if is_sig else (4 if (name == "tornado" or day48_noise) else 5),
+        "min_child_samples": 140 if is_sig else (100 if day48_noise else (80 if name == "tornado" else 60)),
         "subsample": 0.80,
         "subsample_freq": 1,
         "colsample_bytree": 0.65 if is_sig else 0.75,
-        "reg_alpha": 4.0 if is_sig else 2.0,
-        "reg_lambda": 16.0 if is_sig else 6.0,
+        "reg_alpha": 4.0 if (is_sig or day48_noise) else 2.0,
+        "reg_lambda": 16.0 if (is_sig or day48_noise) else 6.0,
         "n_jobs": min(32, os.cpu_count() or 16),
         "verbose": -1,
         "random_state": 42,
     }
-    dtrain = lgb.Dataset(X_tr, label=y_tr, feature_name=SEVERE_FEATURES)
+    dtrain = lgb.Dataset(X_tr, label=y_tr, feature_name=fcols)
     dval = lgb.Dataset(X_va, label=y_va, reference=dtrain)
     booster = lgb.train(
         params,
@@ -655,16 +701,16 @@ def train_and_gate_head(
     )
 
     dump = booster.dump_model()
-    trees = [export_tree_exact(t["tree_structure"]) for t in dump["tree_info"]]
+    trees = [export_tree_exact(t["tree_structure"], idx_remap) for t in dump["tree_info"]]
     va_raw_lgb = booster.predict(X_va, raw_score=True)
-    va_raw_exp = eval_trees_raw(trees, X_va)
+    va_raw_exp = eval_trees_raw(trees, X_va_full if idx_remap is not None else X_va)
     parity_diff = float(np.max(np.abs(va_raw_lgb - va_raw_exp)))
     assert parity_diff < 1e-6, f"Tree export parity mismatch on {name}: {parity_diff}"
 
     # Fit Platt calibration strictly on 2024 validation set (ZERO peek at 2025!)
     cal_a, cal_b = fit_platt_calibration(va_raw_exp, y_va)
 
-    te_raw = eval_trees_raw(trees, X_te)
+    te_raw = eval_trees_raw(trees, X_te_full if idx_remap is not None else X_te)
     te_z = np.clip(cal_a * te_raw + cal_b, -20.0, 20.0)
     ml_probs = 1.0 / (1.0 + np.exp(-te_z))
     dry_mask = te_df["max_dew_f"].to_numpy() < 46.0
@@ -680,6 +726,11 @@ def train_and_gate_head(
     ml_auc = float(roc_auc_score(y_te, ml_probs)) if pos_te > 0 else 0.5
     base_ap = float(average_precision_score(y_te, base_te_probs)) if pos_te > 0 else 0.0
     ml_ap = float(average_precision_score(y_te, ml_probs)) if pos_te > 0 else 0.0
+
+    # Rural vs Urban Arkansas fairness audit on strictly unseen 2025 test set
+    rural_mask = ~te_df["hub_id"].isin(URBAN_METRO_HUBS).to_numpy() if "hub_id" in te_df.columns else np.ones(len(te_df), dtype=bool)
+    rural_auc = float(roc_auc_score(y_te[rural_mask], ml_probs[rural_mask])) if y_te[rural_mask].sum() > 0 else 0.5
+    rural_brier = float(brier_score_loss(y_te[rural_mask], ml_probs[rural_mask])) if rural_mask.any() else ml_brier
 
     thr_list = (
         [0.01, 0.02, 0.03, 0.05, 0.08, 0.10, 0.15]
@@ -697,12 +748,11 @@ def train_and_gate_head(
     )
 
     print(
-        f"  [{name.upper():11s}] pos(tr/va/te)={pos_tr}/{pos_va}/{pos_te} ({base_rate*100:.2f}%) | "
+        f"  [{name.upper():14s}] pos(tr/va/te)={pos_tr}/{pos_va}/{pos_te} ({base_rate*100:.2f}%) | "
         f"Brier {base_brier:.5f}->{ml_brier:.5f} (BSS {base_bss:+.3f}->{ml_bss:+.3f}) | "
-        f"AUC {base_auc:.3f}->{ml_auc:.3f} | PR-AUC {base_ap:.3f}->{ml_ap:.3f} | "
+        f"AUC {base_auc:.3f}->{ml_auc:.3f} (rural {rural_auc:.3f}) | PR-AUC {base_ap:.3f}->{ml_ap:.3f} | "
         f"CSI {base_csi_v:.3f}->{ml_csi_v:.3f} (@{ml_csi_t*100:.0f}%) | "
-        f"meanP={ml_probs.mean()*100:.2f}% p99={np.percentile(ml_probs, 99)*100:.2f}% max={ml_probs.max()*100:.1f}% | "
-        f"PROMOTED={promoted} (trees={len(trees)}, parity={parity_diff:.1e})",
+        f"PROMOTED={promoted} (trees={len(trees)})",
         flush=True,
     )
 
@@ -720,10 +770,12 @@ def train_and_gate_head(
         "test_base_rate": round(base_rate, 5),
         "base_brier": round(base_brier, 5),
         "ml_brier": round(ml_brier, 5),
+        "rural_brier": round(rural_brier, 5),
         "base_bss": round(base_bss, 4),
         "ml_bss": round(ml_bss, 4),
         "base_auc": round(base_auc, 4),
         "ml_auc": round(ml_auc, 4),
+        "rural_auc": round(rural_auc, 4),
         "base_pr_auc": round(base_ap, 4),
         "ml_pr_auc": round(ml_ap, 4),
         "base_csi": round(base_csi_v, 4),
@@ -770,12 +822,32 @@ def main() -> None:
         heads[name] = h_obj
         metrics_by_head[name] = m_obj
 
+    # Back up deployed v2 artifact before exporting v3
+    v2_bak = ROOT / "training" / "data" / "severe_ml_v2_backup.json"
+    if OUT_JSON.exists() and not v2_bak.exists():
+        v2_bak.write_text(OUT_JSON.read_text())
+
+    # Train additional holdout-gated Days 4–8 Synoptic Severe head (CSU GEFS-MLP-inspired uncertainty-regularized GBDT)
+    d48_head, d48_met = train_and_gate_head(
+        "day48_combined",
+        "y_combined",
+        tr_df,
+        va_df,
+        te_df,
+        base_te["combined"],
+        feature_cols=DAY48_SYNOPTIC_FEATURES,
+        idx_remap=DAY48_FEATURE_IDX_MAP,
+        day48_noise=True,
+    )
+    heads["day48_combined"] = d48_head
+    metrics_by_head["day48_combined"] = d48_met
+
     any_enabled = any(h["enabled"] for h in heads.values())
     bundle = {
-        "version": 2,
+        "version": 3,
         "enabled": any_enabled,
         "trained_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "source": "Direct AWS S3 NOAA HRRR 3km + Official NOAA SPC WCM (2022–2025)",
+        "source": "Direct AWS S3 NOAA HRRR 3km + Official NOAA SPC WCM (2022–2025, Population-Debiased Zero-Lat/Lon + Days 4–8 Synoptic Head)",
         "features": SEVERE_FEATURES,
         "train_years": "2022-2023",
         "val_year": "2024",
@@ -791,6 +863,7 @@ def main() -> None:
             "sig_tornado_auc": metrics_by_head["sig_tornado"]["ml_auc"],
             "sig_wind_auc": metrics_by_head["sig_wind"]["ml_auc"],
             "sig_hail_auc": metrics_by_head["sig_hail"]["ml_auc"],
+            "day48_combined_auc": metrics_by_head["day48_combined"]["ml_auc"],
             "heads": metrics_by_head,
         },
         "tornado_model": heads["tornado"],
@@ -800,6 +873,7 @@ def main() -> None:
         "sig_tornado_model": heads["sig_tornado"],
         "sig_wind_model": heads["sig_wind"],
         "sig_hail_model": heads["sig_hail"],
+        "day48_combined_model": heads["day48_combined"],
     }
 
     OUT_JSON.parent.mkdir(parents=True, exist_ok=True)

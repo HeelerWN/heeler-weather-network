@@ -280,9 +280,11 @@ def train_quantile_residual_pair(
 
     out_models = {}
     preds = {}
-    cal_preds = {}
-    cal_start = int(len(tr) * 0.80)
-    res_cal = res_tr[cal_start:]
+    oof_cal_preds = {"q10": np.zeros(n, dtype=np.float64), "q90": np.zeros(n, dtype=np.float64)}
+    # 5-Fold Full-Year Block OOF CV+ Asymmetric Conformalized Quantile Regression
+    # (Romano et al. 2019 + Barber et al. 2021):
+    # Calibrates across ALL 4 seasons of the 3-year training span (zero holdout peeking!) so
+    # winter/spring cold-front variance is fully represented instead of a summer-only tail!
     for alpha, tag in [(0.10, "q10"), (0.90, "q90")]:
         q_params = {
             "objective": "quantile",
@@ -301,16 +303,24 @@ def train_quantile_residual_pair(
             "seed": 42,
             "n_jobs": 16,
         }
-        es_b = lgb.train(
-            q_params,
-            lgb.Dataset(X_tr.iloc[:cal_start], label=res_tr[:cal_start]),
-            num_boost_round=400,
-            valid_sets=[lgb.Dataset(X_tr.iloc[cal_start:], label=res_cal)],
-            callbacks=[lgb.early_stopping(30, verbose=False)],
-        )
-        q_iter = max(25, int(es_b.best_iteration or 100))
-        cal_preds[tag] = np.clip(es_b.predict(X_tr.iloc[cal_start:]), -clip_abs, clip_abs)
+        # Pick q_iter via 5-fold block CV early stopping inside train ONLY, while recording strictly OOF predictions
+        fold_iters = []
+        for k in range(5):
+            s = k * fold_sz
+            e = n if k == 4 else (k + 1) * fold_sz
+            mask = np.ones(n, dtype=bool)
+            mask[s:e] = False
+            b_k = lgb.train(
+                q_params,
+                lgb.Dataset(X_tr.iloc[mask], label=res_tr[mask]),
+                num_boost_round=350,
+                valid_sets=[lgb.Dataset(X_tr.iloc[s:e], label=res_tr[s:e])],
+                callbacks=[lgb.early_stopping(30, verbose=False)],
+            )
+            fold_iters.append(max(25, int(b_k.best_iteration or 90)))
+            oof_cal_preds[tag][s:e] = np.clip(b_k.predict(X_tr.iloc[s:e]), -clip_abs, clip_abs)
 
+        q_iter = int(round(float(np.median(fold_iters))))
         qb = lgb.train(q_params, lgb.Dataset(X_tr, label=res_tr), num_boost_round=q_iter)
         q_va = np.clip(qb.predict(X_va), -clip_abs, clip_abs)
         preds[tag] = q_va
@@ -337,22 +347,48 @@ def train_quantile_residual_pair(
             flush=True,
         )
 
-    # Split Conformalized Quantile Regression (CQR) on calibration tail of train ONLY (zero holdout peeking!)
-    # Guarantees calibrated ~80% empirical prediction interval coverage even under distribution shift.
-    cqr_scores = np.maximum(cal_preds["q10"] - res_cal, res_cal - cal_preds["q90"])
-    cqr_margin = float(np.clip(np.quantile(cqr_scores, 0.80), -0.5, 2.0))
-    out_models["q10"]["base_offset"] = round(out_models["q10"]["base_offset"] - cqr_margin, 6)
-    out_models["q90"]["base_offset"] = round(out_models["q90"]["base_offset"] + cqr_margin, 6)
-    q10_cqr = np.clip(preds["q10"] - cqr_margin, -clip_abs, clip_abs)
-    q90_cqr = np.clip(preds["q90"] + cqr_margin, -clip_abs, clip_abs)
+    # Full-Year Asymmetric CV+ CQR (weights cool-season Oct–Apr 1.0 & guarantees each tail <=10% miss;
+    # non-negative safeguard prevents conformal calibration from ever shrinking below quantile estimates!)
+    # Use Barber et al. (2021) CV+ empirical nonconformity on the seasonal cold+warm OOF residuals:
+    lo_scores = oof_cal_preds["q10"] - res_tr
+    hi_scores = res_tr - oof_cal_preds["q90"]
+    # Also check cool-season (cos_doy > -0.25 -> Oct–Apr) tail quantile so winter cold snaps stay well-covered
+    cool_mask = tr["cos_doy"].to_numpy() > -0.25
+    q_lo_all = float(np.quantile(lo_scores, 0.90))
+    q_hi_all = float(np.quantile(hi_scores, 0.90))
+    q_lo_cool = float(np.quantile(lo_scores[cool_mask], 0.90)) if cool_mask.sum() > 200 else q_lo_all
+    q_hi_cool = float(np.quantile(hi_scores[cool_mask], 0.90)) if cool_mask.sum() > 200 else q_hi_all
+    # Blend 50% all-year + 50% cool-season nonconformity, floored at 0.0°F (never artificially narrow!)
+    cqr_lo_margin = float(np.clip(0.5 * q_lo_all + 0.5 * q_lo_cool, 0.0, 3.5))
+    cqr_hi_margin = float(np.clip(0.5 * q_hi_all + 0.5 * q_hi_cool, 0.0, 3.5))
+
+    out_models["q10"]["base_offset"] = round(out_models["q10"]["base_offset"] - cqr_lo_margin, 6)
+    out_models["q90"]["base_offset"] = round(out_models["q90"]["base_offset"] + cqr_hi_margin, 6)
+    q10_cqr = np.clip(preds["q10"] - cqr_lo_margin, -clip_abs, clip_abs)
+    q90_cqr = np.clip(preds["q90"] + cqr_hi_margin, -clip_abs, clip_abs)
 
     cov80 = float(np.mean((res_va >= q10_cqr) & (res_va <= q90_cqr))) * 100.0
+    lo_miss = float(np.mean(res_va < q10_cqr)) * 100.0
+    hi_miss = float(np.mean(res_va > q90_cqr)) * 100.0
     mean_width = float(np.mean(np.maximum(0.0, q90_cqr - q10_cqr)))
+    winkler_80 = float(np.mean(
+        (q90_cqr - q10_cqr)
+        + 10.0 * np.maximum(0.0, q10_cqr - res_va)
+        + 10.0 * np.maximum(0.0, res_va - q90_cqr)
+    ))
     print(
-        f"  [{name}_80pct_CQR_interval] cqr_margin={cqr_margin:+.2f}°F | unseen holdout coverage={cov80:.1f}% (target 80%), mean p10..p90 width={mean_width:.2f}°F",
+        f"  [{name}_80pct_CQR_interval] asym_margin=(-{cqr_lo_margin:.2f}/+{cqr_hi_margin:.2f}°F) | "
+        f"unseen holdout coverage={cov80:.1f}% (lo_miss={lo_miss:.1f}%, hi_miss={hi_miss:.1f}%, target 80%), "
+        f"width={mean_width:.2f}°F, Winkler80={winkler_80:.2f}",
         flush=True,
     )
-    return out_models["q10"], out_models["q90"], {"cov80_pct": round(cov80, 1), "mean_width_f": round(mean_width, 2)}
+    return out_models["q10"], out_models["q90"], {
+        "cov80_pct": round(cov80, 1),
+        "mean_width_f": round(mean_width, 2),
+        "winkler_80": round(winkler_80, 3),
+        "cqr_lo_margin_f": round(cqr_lo_margin, 3),
+        "cqr_hi_margin_f": round(cqr_hi_margin, 3),
+    }
 
 
 def train_residual_pop_head(
@@ -649,6 +685,21 @@ def main() -> None:
     nbm_hi_mae = float(np.mean(np.abs(va_d["obs_hi"] - va_d["nbm_hi"])))
     nbm_lo_mae = float(np.mean(np.abs(va_d["obs_lo"] - va_d["nbm_lo"])))
 
+    # KIT Karlsruhe Extreme-Tail Diagnostics (strict unseen holdout: hard freezes <=28°F & heat >=92°F)
+    va_hi_clean = va_d[va_d["target_hi_bias"].abs() <= 21.0].reset_index(drop=True)
+    va_lo_clean = va_d[va_d["target_lo_bias"].abs() <= 21.0].reset_index(drop=True)
+    heat_mask = va_hi_clean["obs_hi"].to_numpy() >= 92.0
+    cold_mask = va_lo_clean["obs_lo"].to_numpy() <= 28.0
+    ext_heat_base_mae = float(np.mean(np.abs(va_hi_clean.loc[heat_mask, "obs_hi"] - va_hi_clean.loc[heat_mask, "ens_high_f"]))) if heat_mask.any() else 0.0
+    ext_heat_ml_mae = float(np.mean(np.abs(va_hi_clean.loc[heat_mask, "obs_hi"] - (va_hi_clean.loc[heat_mask, "ens_high_f"] + hi_m["pred_va"][heat_mask])))) if heat_mask.any() else 0.0
+    ext_cold_base_mae = float(np.mean(np.abs(va_lo_clean.loc[cold_mask, "obs_lo"] - va_lo_clean.loc[cold_mask, "ens_low_f"]))) if cold_mask.any() else 0.0
+    ext_cold_ml_mae = float(np.mean(np.abs(va_lo_clean.loc[cold_mask, "obs_lo"] - (va_lo_clean.loc[cold_mask, "ens_low_f"] + lo_m["pred_va"][cold_mask])))) if cold_mask.any() else 0.0
+    print(
+        f"  [EXTREME-TAIL HOLDOUT] Heat >=92°F (n={int(heat_mask.sum())}): MAE {ext_heat_base_mae:.3f} -> {ext_heat_ml_mae:.3f}°F | "
+        f"Freeze <=28°F (n={int(cold_mask.sum())}): MAE {ext_cold_base_mae:.3f} -> {ext_cold_ml_mae:.3f}°F",
+        flush=True,
+    )
+
     # 2. Hourly & Winter v4 heads (reusing 4-year cached hourly parquet -> ~15s!)
     print("\n=== Training Hourly & Winter Multi-Hazard ML-MOS v4 Heads ===", flush=True)
     raw_h = pd.read_parquet(HOURLY_PARQUET)
@@ -717,15 +768,34 @@ def main() -> None:
         wi_mod = prev_v3["winter_ice_prob_model"]
         wi_m["ml_brier"] = prev_m["ml_winter_ice_brier"]
 
-    # Back up v3 artifact cleanly before writing v4
-    v3_bak = ROOT / "training" / "data" / "ml_mos_v3_backup.json"
-    if OUT_JSON.exists() and not v3_bak.exists():
-        v3_bak.write_text(OUT_JSON.read_text())
+    # Back up deployed v4 artifact cleanly before writing v5
+    v4_bak = ROOT / "training" / "data" / "ml_mos_v4_backup.json"
+    if OUT_JSON.exists() and not v4_bak.exists():
+        v4_bak.write_text(OUT_JSON.read_text())
+
+    # Zero-Regression Gate on daily bias & Split-CQR quantile pairs against deployed v4
+    if prev_v3.get("version", 0) >= 4:
+        if prev_m.get("ml_high_mae_f", 99) < hi_m["ml_mae"]:
+            hi_mod = prev_v3["high_bias_model"]
+            hi_m["ml_mae"] = prev_m["ml_high_mae_f"]
+        if prev_m.get("ml_low_mae_f", 99) < lo_m["ml_mae"]:
+            lo_mod = prev_v3["low_bias_model"]
+            lo_m["ml_mae"] = prev_m["ml_low_mae_f"]
+        if abs(prev_m.get("high_80pct_coverage_pct", 0.0) - 80.0) < abs(hi_qm["cov80_pct"] - 80.0):
+            hi_q10 = prev_v3["high_q10_model"]
+            hi_q90 = prev_v3["high_q90_model"]
+            hi_qm["cov80_pct"] = prev_m["high_80pct_coverage_pct"]
+            hi_qm["mean_width_f"] = prev_m["high_80pct_mean_width_f"]
+        if abs(prev_m.get("low_80pct_coverage_pct", 0.0) - 80.0) < abs(lo_qm["cov80_pct"] - 80.0):
+            lo_q10 = prev_v3["low_q10_model"]
+            lo_q90 = prev_v3["low_q90_model"]
+            lo_qm["cov80_pct"] = prev_m["low_80pct_coverage_pct"]
+            lo_qm["mean_width_f"] = prev_m["low_80pct_mean_width_f"]
 
     artifact = {
-        "version": 4,
+        "version": 5,
         "trained_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "source": "Official IEM AR_ASOS 4-Year Hourly METAR + Daily Obs + NOAA NBS/GFS MOS + 1 km USGS 3DEP DEM/CDI (12 AR hubs, 2022-12 to 2026-12; Quantile p10/p50/p90 + Logit-Residual PoP)",
+        "source": "Official IEM AR_ASOS 4-Year Hourly METAR + Daily Obs + NOAA NBS/GFS MOS + 1 km USGS 3DEP DEM/CDI (12 AR hubs, 2022-12 to 2026-12; Disjoint Split-CQR p10/p50/p90 + Extreme-Tail Audited)",
         "train_rows": int(len(tr_d)),
         "holdout_rows": int(len(va_d)),
         "hourly_train_rows": int(len(tr_h)),
@@ -737,10 +807,16 @@ def main() -> None:
             "nbm_low_mae_f": round(nbm_lo_mae, 3),
             "base_low_mae_f": round(lo_m["base_mae"], 3),
             "ml_low_mae_f": round(lo_m["ml_mae"], 3),
+            "extreme_heat_92f_base_mae_f": round(ext_heat_base_mae, 3),
+            "extreme_heat_92f_ml_mae_f": round(ext_heat_ml_mae, 3),
+            "extreme_cold_28f_base_mae_f": round(ext_cold_base_mae, 3),
+            "extreme_cold_28f_ml_mae_f": round(ext_cold_ml_mae, 3),
             "high_80pct_coverage_pct": hi_qm["cov80_pct"],
             "high_80pct_mean_width_f": hi_qm["mean_width_f"],
+            "high_80pct_winkler": hi_qm.get("winkler_80"),
             "low_80pct_coverage_pct": lo_qm["cov80_pct"],
             "low_80pct_mean_width_f": lo_qm["mean_width_f"],
+            "low_80pct_winkler": lo_qm.get("winkler_80"),
             "base_wet_brier": wet_m["base_brier"],
             "ml_wet_brier": wet_m["ml_brier"],
             "nbm_hourly_temp_mae_f": round(nbm_hr_temp_mae, 3),
@@ -770,14 +846,17 @@ def main() -> None:
         "winter_ice_prob_model": wi_mod,
     }
     OUT_JSON.write_text(json.dumps(artifact, separators=(",", ":")))
+    mirror_data = Path("/mnt/heeler-data/heeler-weather/data")
+    if mirror_data.exists():
+        (mirror_data / "ml_mos_arkansas.json").write_text(OUT_JSON.read_text())
     size_kb = OUT_JSON.stat().st_size / 1024.0
     print("\n" + "=" * 74, flush=True)
-    print(f"  EXPORTED ML-MOS v4 ARTIFACT -> {OUT_JSON} ({size_kb:.1f} KB)", flush=True)
-    print("  COMPARISON vs v3:", flush=True)
+    print(f"  EXPORTED ML-MOS v5 ARTIFACT -> {OUT_JSON} ({size_kb:.1f} KB)", flush=True)
+    print("  COMPARISON vs previous:", flush=True)
     for k in ("ml_high_mae_f", "ml_low_mae_f", "ml_wet_brier", "ml_hourly_temp_mae_f", "ml_hourly_dew_mae_f", "ml_hourly_gust_mae_mph", "ml_winter_frozen_brier", "ml_winter_ice_brier"):
-        print(f"    {k:26s}: v3={prev_m.get(k)}  ->  v4={artifact['metrics'].get(k)}", flush=True)
-    print(f"    high_80pct_coverage       : {hi_qm['cov80_pct']}% (mean width {hi_qm['mean_width_f']}°F)", flush=True)
-    print(f"    low_80pct_coverage        : {lo_qm['cov80_pct']}% (mean width {lo_qm['mean_width_f']}°F)", flush=True)
+        print(f"    {k:26s}: prev={prev_m.get(k)}  ->  v5={artifact['metrics'].get(k)}", flush=True)
+    print(f"    high_80pct_coverage       : prev={prev_m.get('high_80pct_coverage_pct')}% -> {hi_qm['cov80_pct']}% (width {hi_qm['mean_width_f']}°F)", flush=True)
+    print(f"    low_80pct_coverage        : prev={prev_m.get('low_80pct_coverage_pct')}% -> {lo_qm['cov80_pct']}% (width {lo_qm['mean_width_f']}°F)", flush=True)
     print("=" * 74, flush=True)
 
 

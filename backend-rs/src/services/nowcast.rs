@@ -134,6 +134,200 @@ impl NowcastResponse {
             parts.join("; ")
         ))
     }
+
+    /// Point-scoped (25-mile / 40 km radius) 0–2 hr AI radar nowcast note for a specific Arkansas
+    /// town's `/api/home` briefing. Samples our native `128×128` `nowcast_ar128.bin` raster so
+    /// storms in Pine Bluff NEVER leak into a dry Fayetteville briefing.
+    pub fn ai_nowcast_note_for_point(&self, lat: f64, lon: f64, city_name: &str) -> Option<String> {
+        let b = crate::services::ar_rasters::load_raster_bundle("nowcast_ar128.bin")?;
+        let scan_ts = chrono::DateTime::parse_from_rfc3339(&b.timestamp_utc)
+            .ok()?
+            .with_timezone(&chrono::Utc);
+        if (chrono::Utc::now() - scan_ts).num_minutes().abs() > 25 {
+            return None;
+        }
+        let cur_max = b
+            .sample_neighborhood_stats("f:000:dbz", lat, lon, 40.0, 20.0)
+            .map(|(mx, _, _)| mx)
+            .unwrap_or(0.0);
+        let mut fut_max = 0.0_f64;
+        let mut first_arrival_min: Option<i32> = None;
+        let mut local_2h_qpf = 0.0_f64;
+        for step in [15, 30, 45, 60, 75, 90, 105, 120] {
+            let dbz_layer = format!("f:{:03}:dbz", step);
+            if let Some((mx, _, _)) = b.sample_neighborhood_stats(&dbz_layer, lat, lon, 40.0, 20.0) {
+                if mx > fut_max {
+                    fut_max = mx;
+                }
+            }
+            if first_arrival_min.is_none() {
+                if let Some((near_mx, _, _)) =
+                    b.sample_neighborhood_stats(&dbz_layer, lat, lon, 20.0, 22.0)
+                {
+                    if near_mx >= 22.0 {
+                        first_arrival_min = Some(step);
+                    }
+                }
+            }
+            let qpf_layer = format!("f:{:03}:qpf_in", step);
+            if let Some((qmx, _, _)) = b.sample_neighborhood_stats(&qpf_layer, lat, lon, 25.0, 0.01)
+            {
+                local_2h_qpf += qmx.max(0.0);
+            }
+        }
+        if cur_max < 28.0 && fut_max < 28.0 {
+            return None;
+        }
+        let peak = cur_max.max(fut_max);
+        let intensity = if peak >= 50.0 {
+            "intense thunderstorm cores"
+        } else if peak >= 40.0 {
+            "strong thunderstorm cores"
+        } else {
+            "moderate-to-heavy rain echoes"
+        };
+        let timing_str = if cur_max >= 28.0 {
+            "already within 25 miles now".to_string()
+        } else if let Some(arr_m) = first_arrival_min {
+            format!("approaching within ~{} minutes", arr_m)
+        } else {
+            "tracking within 25 miles over the next 2 hours".to_string()
+        };
+        let mut parts = vec![format!(
+            "Within 25 miles of {} as of {}, {} ({}) are {}, peaking near {:.0} dBZ now and {:.0} dBZ over the next 2 hours",
+            city_name,
+            self.base_label_ct,
+            intensity,
+            self.summary.storm_motion,
+            timing_str,
+            cur_max,
+            fut_max,
+        )];
+        if local_2h_qpf >= 0.10 {
+            parts.push(format!(
+                "localized 2-hr radar rainfall up to ~{:.2}\"",
+                local_2h_qpf.min(6.0)
+            ));
+        }
+        Some(format!(
+            "{}. (Near-term 0–2 hr local radar timing guidance only; defer life-safety actions to official NWS warnings.)",
+            parts.join("; ")
+        ))
+    }
+}
+
+/// IMPROVER / PySTEPS seamless 0–2 hr local hourly nowcast sample (`16 km` neighborhood
+/// exceedance probability + Marshall-Palmer QPF + peak storm intensity).
+#[derive(Debug, Clone, Copy)]
+pub struct NowcastHourlySample {
+    pub pop_pct: f64,
+    pub qpf_in: f64,
+    pub peak_dbz: f64,
+    pub storm_nep: f64,
+    pub lead_mid_min: f64,
+}
+
+/// Samples our live `128×128` `nowcast_ar128.bin` raster over a 1-hour Central Time slot
+/// (`slot_start_utc` .. `slot_start_utc + 60m`) using UK Met Office IMPROVER neighborhood
+/// exceedance probability (`NEP`, 16 km radius) so convective cells don't miss towns by 5 miles.
+/// Returns `None` if the raster is absent, stale (>25 min old), or outside the 0–135 min horizon.
+pub fn sample_nowcast_hourly_window(
+    lat: f64,
+    lon: f64,
+    slot_start_utc: chrono::DateTime<chrono::Utc>,
+) -> Option<NowcastHourlySample> {
+    let b = crate::services::ar_rasters::load_raster_bundle("nowcast_ar128.bin")?;
+    let scan_ts = chrono::DateTime::parse_from_rfc3339(&b.timestamp_utc)
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    let age_min = (chrono::Utc::now() - scan_ts).num_minutes();
+    if !(-5..=25).contains(&age_min) {
+        return None;
+    }
+
+    let start_min = (slot_start_utc - scan_ts).num_minutes();
+    let end_min = start_min + 60;
+    let lead_mid_min = (start_min + end_min) as f64 * 0.5;
+    if lead_mid_min < -20.0 || lead_mid_min > 135.0 {
+        return None;
+    }
+
+    let mut max_nep_rain = 0.0_f64;
+    let mut max_nep_storm = 0.0_f64;
+    let mut peak_dbz = 0.0_f64;
+    let mut point_peak_dbz = 0.0_f64;
+    let mut qpf_sum = 0.0_f64;
+    let mut step_hits = 0usize;
+
+    for step in [0, 15, 30, 45, 60, 75, 90, 105, 120] {
+        if step < start_min - 7 || step > end_min + 7 {
+            continue;
+        }
+        let dbz_layer = format!("f:{:03}:dbz", step);
+        if let Some((mx, _mean, nep)) =
+            b.sample_neighborhood_stats(&dbz_layer, lat, lon, 16.0, 20.0)
+        {
+            max_nep_rain = max_nep_rain.max(nep);
+            peak_dbz = peak_dbz.max(mx);
+            step_hits += 1;
+        }
+        if let Some((_, _, snep)) =
+            b.sample_neighborhood_stats(&dbz_layer, lat, lon, 18.0, 38.0)
+        {
+            max_nep_storm = max_nep_storm.max(snep);
+        }
+        if let Some(pt_dbz) = b.sample_bilinear(&dbz_layer, lat, lon) {
+            point_peak_dbz = point_peak_dbz.max(pt_dbz);
+        }
+        let qpf_layer = format!("f:{:03}:qpf_in", step);
+        if let Some(q) = b.sample_bilinear(&qpf_layer, lat, lon) {
+            qpf_sum += q.max(0.0);
+        }
+    }
+
+    if step_hits == 0 {
+        return None;
+    }
+
+    // Scale summed 15-min QPF proportionally to a full 60-minute slot (4 steps)
+    let qpf_in = (qpf_sum * (4.0 / step_hits as f64)).clamp(0.0, 4.0);
+    // Calibrated IMPROVER rain probability: combines 16 km neighborhood coverage (NEP)
+    // with direct over-town echo confirmation, keeping completely dry skies at 0%.
+    let mut pop_pct = if peak_dbz < 15.0 {
+        0.0
+    } else {
+        (max_nep_rain * 100.0).clamp(0.0, 100.0)
+    };
+    if point_peak_dbz >= 42.0 {
+        pop_pct = pop_pct.max(95.0);
+    } else if point_peak_dbz >= 35.0 {
+        pop_pct = pop_pct.max(85.0);
+    } else if point_peak_dbz >= 25.0 {
+        pop_pct = pop_pct.max(65.0);
+    } else if peak_dbz >= 22.0 {
+        pop_pct = pop_pct.max((max_nep_rain * 85.0).max(15.0));
+    }
+
+    Some(NowcastHourlySample {
+        pop_pct: pop_pct.clamp(0.0, 100.0),
+        qpf_in,
+        peak_dbz,
+        storm_nep: max_nep_storm,
+        lead_mid_min,
+    })
+}
+
+/// IMPROVER / PySTEPS smooth cosine blending weight between radar nowcast (1.0) and NWP (0.0)
+/// as a function of lead time in minutes (`0–30m -> 0.85`, `68m -> 0.50`, `>=125m -> 0.0`).
+pub fn improver_nowcast_weight(lead_mid_min: f64) -> f64 {
+    if lead_mid_min <= 30.0 {
+        0.85
+    } else if lead_mid_min >= 125.0 {
+        0.0
+    } else {
+        let u = (lead_mid_min - 30.0) / (125.0 - 30.0);
+        0.85 * 0.5 * (1.0 + (std::f64::consts::PI * u).cos())
+    }
 }
 
 /// Non-blocking fresh cache lookup for live AI prompt injection (never triggers worker subprocess
@@ -401,5 +595,15 @@ mod tests {
         assert!(note.contains("52 dBZ"));
         assert!(note.contains("1.15\""));
         assert!(note.contains("official NWS warnings"));
+    }
+
+    #[test]
+    fn improver_nowcast_weight_decays_smoothly() {
+        assert!((improver_nowcast_weight(15.0) - 0.85).abs() < 1e-6);
+        assert!((improver_nowcast_weight(30.0) - 0.85).abs() < 1e-6);
+        let w75 = improver_nowcast_weight(77.5);
+        assert!((w75 - 0.425).abs() < 0.01, "midpoint cosine weight expected ~0.425, got {}", w75);
+        assert_eq!(improver_nowcast_weight(125.0), 0.0);
+        assert_eq!(improver_nowcast_weight(180.0), 0.0);
     }
 }

@@ -678,6 +678,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/ecmwf-upper-air", get(ecmwf_upper_air_handler))
         .route("/api/rrfs-3km", get(rrfs_3km_handler))
         .route("/api/ecmwf-aifs", get(ecmwf_aifs_handler))
+        .route("/api/aifs-ens", get(ecmwf_aifs_ens_handler))
+        .route("/api/aigfs", get(noaa_aigfs_handler))
         .route("/api/hrrr-subhourly", get(hrrr_subhourly_handler))
         .route("/api/radar/scans", get(radar_scans_handler))
         .route("/api/radar/sweep", get(radar_sweep_handler))
@@ -877,6 +879,12 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 );
             } else {
                 let _ = services::s3_nwp::fetch_ecmwf_aifs_snapshot(&state.cache, &state.cfg.data_dir).await;
+            }
+            if tick_count % 8 == 2 {
+                let _ = tokio::join!(
+                    services::s3_nwp::fetch_ecmwf_aifs_ens_snapshot(&state.cache, &state.cfg.data_dir),
+                    services::s3_nwp::fetch_noaa_aigfs_snapshot(&state.cache, &state.cfg.data_dir),
+                );
             }
 
             // 1. Pre-warm ALL 43 Arkansas cities quota-safely into RAM-mapped SQLite:
@@ -2131,6 +2139,88 @@ fn apply_goes_daytime_cloud_nudging(
     }
 }
 
+/// UK Met Office IMPROVER / PySTEPS seamless 0–2 hr radar-to-NWP hourly cross-fade.
+/// Blends live `nowcast_ar128.bin` 16 km neighborhood exceedance probability (`NEP`) & echo
+/// intensity smoothly into the first 2–3 hourly forecast slots (`85%` radar at +0–30m decaying
+/// via cosine taper to `50%` near +68m and `0%` by +125m) while preserving thermal precip types.
+fn apply_nowcast_seamless_blend(resp: &mut HomeResponse) {
+    let lat = resp.location.lat;
+    let lon = resp.location.lon;
+    for h in resp.hourly.iter_mut().take(3) {
+        let key = h.time_iso.get(0..16).unwrap_or(&h.time_iso);
+        let Ok(naive_ct) = chrono::NaiveDateTime::parse_from_str(key, "%Y-%m-%dT%H:%M") else {
+            continue;
+        };
+        let approx_utc = naive_ct.and_utc() + chrono::Duration::hours(6);
+        let off_hr = services::solar::us_central_offset_hours_utc(approx_utc);
+        let slot_utc = naive_ct.and_utc() - chrono::Duration::hours(off_hr as i64);
+
+        let Some(nc) = services::nowcast::sample_nowcast_hourly_window(lat, lon, slot_utc) else {
+            continue;
+        };
+        let w = services::nowcast::improver_nowcast_weight(nc.lead_mid_min);
+        if w <= 0.02 {
+            continue;
+        }
+        let nwp_pop = h.precip_chance_pct as f64;
+        let blended_pop = (w * nc.pop_pct + (1.0 - w) * nwp_pop)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        h.precip_chance_pct = blended_pop;
+
+        let is_winter = matches!(
+            h.precip_type.as_str(),
+            "Snow" | "Sleet" | "Freezing Rain" | "Wintry Mix"
+        );
+        if nc.peak_dbz >= 40.0
+            && (nc.storm_nep >= 0.12 || nc.peak_dbz >= 48.0)
+            && w >= 0.30
+            && blended_pop >= 40
+        {
+            h.precip_severity = if nc.peak_dbz >= 52.0 {
+                "Severe".into()
+            } else {
+                "Heavy".into()
+            };
+            if !is_winter {
+                h.precip_type = "Rain / Storms".into();
+                h.condition = if nc.peak_dbz >= 52.0 {
+                    "Severe Thunderstorms".into()
+                } else {
+                    "Thunderstorms".into()
+                };
+                h.icon = "thunderstorm".into();
+            }
+        } else if nc.peak_dbz >= 25.0
+            && w >= 0.35
+            && blended_pop >= 45
+            && h.precip_severity == "None"
+        {
+            h.precip_severity = if nc.qpf_in >= 0.20 || nc.peak_dbz >= 35.0 {
+                "Moderate".into()
+            } else {
+                "Light".into()
+            };
+            if !is_winter
+                && !h.condition.to_lowercase().contains("rain")
+                && !h.condition.to_lowercase().contains("storm")
+            {
+                h.precip_type = "Rain".into();
+                h.condition = "Rain Showers".into();
+                h.icon = "rain".into();
+            }
+        } else if nc.peak_dbz < 12.0 && w >= 0.65 && blended_pop < 25 && !is_winter {
+            // Live radar confirms clear local skies right now — clear phantom NWP rain icons
+            h.precip_severity = "None".into();
+            if h.icon == "rain" || h.icon == "thunderstorm" {
+                h.precip_type = "None".into();
+                h.condition = "Partly Cloudy".into();
+                h.icon = "partly-cloudy".into();
+            }
+        }
+    }
+}
+
 /// Single-pass mathematical reconciliation ensuring `current`, `today`, `hourly`, and `weekly[0]`
 /// never contradict each other on screen or in the AI briefing prompt.
 fn reconcile_home_forecast(resp: &mut HomeResponse) {
@@ -2373,6 +2463,7 @@ async fn build_home_forecast(
                     );
                 }
             }
+            apply_nowcast_seamless_blend(&mut home_resp);
             reconcile_home_forecast(&mut home_resp);
 
             // Derive Tonight's Upcoming Low strictly aligned with tomorrow morning's calibrated
@@ -2455,18 +2546,16 @@ async fn build_home_forecast(
                 }
             }
 
-            // Only include statewide radar nowcast in a city's Home briefing when this town
-            // has meaningful precipitation/storm odds (prevents distant storms bleeding into dry cities)
-            if home_resp.today.precip_chance_pct >= 20
-                || home_resp.hourly.iter().take(4).any(|h| h.precip_chance_pct >= 20)
-            {
-                if let Some(nowcast_snap) = services::nowcast::get_cached_nowcast(&state.cache) {
-                    if let Some(nowcast_note) = nowcast_snap.ai_nowcast_note() {
-                        rag_context = format!(
-                            "LIVE 0-2 HR AI RADAR NOWCAST (HEELER NEXRAD): {}\n{}",
-                            nowcast_note, rag_context
-                        );
-                    }
+            // Inject strictly point-scoped (25-mile radius) 0–2 hr AI radar nowcast so distant
+            // storms across Arkansas never bleed into a dry city's local briefing!
+            if let Some(nowcast_snap) = services::nowcast::get_cached_nowcast(&state.cache) {
+                if let Some(nowcast_note) =
+                    nowcast_snap.ai_nowcast_note_for_point(loc.lat, loc.lon, &loc.name)
+                {
+                    rag_context = format!(
+                        "LIVE 0-2 HR LOCAL AI RADAR NOWCAST (HEELER NEXRAD, 25-MI RADIUS): {}\n{}",
+                        nowcast_note, rag_context
+                    );
                 }
             }
 
@@ -3746,7 +3835,66 @@ async fn build_severe_extended_response(
             let (best_score, max_cape, max_shear, max_dew, max_gust, sum_precip, best_hr) =
                 blend_three_center_scores(ev_euro, ev_gfs, ev_gem);
 
-            let heeler_ing_prob = score_to_extended_prob_pct(best_score);
+            let phys_ing_prob = score_to_extended_prob_pct(best_score);
+            // Blend holdout-gated Days 4–8 Synoptic Severe ML (`day48_combined`, CSU GEFS-MLP-style
+            // uncertainty-regularized GBDT with lead-time sharpness decay: D4 50% -> D5 45% -> D6 35% -> D7–8 25%)!
+            let heeler_ing_prob = if let Some(sev_ml) =
+                services::severe_ml::global().filter(|m| m.is_active())
+            {
+                let entries: Vec<(f64, ModelDayPointEval)> = [
+                    ev_euro.map(|m| (0.45, m)),
+                    ev_gfs.map(|m| (0.35, m)),
+                    ev_gem.map(|m| (0.20, m)),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                if !entries.is_empty() {
+                    let w_sum: f64 = entries.iter().map(|(w, _)| *w).sum();
+                    let wavg = |f: fn(&ModelDayPointEval) -> f64| -> f64 {
+                        entries.iter().map(|(w, m)| w * f(m)).sum::<f64>() / w_sum
+                    };
+                    let doy = chrono::Datelike::ordinal(&target_date);
+                    let est_frz_ft = (12_000.0 + (max_dew - 58.0) * 160.0).clamp(6_500.0, 15_500.0);
+                    let ml_inp = services::severe_ml::SevereMlInput {
+                        physics_score: best_score,
+                        coinc_cape: max_cape,
+                        max_cape: wavg(|m| m.max_cape_24h),
+                        coinc_cin: wavg(|m| m.coinc_cin),
+                        coinc_shear06_kt: max_shear,
+                        max_shear06_kt: wavg(|m| m.max_shear_24h),
+                        coinc_dew_f: max_dew,
+                        max_dew_f: wavg(|m| m.max_dew_24h),
+                        coinc_gust_mph: max_gust,
+                        max_gust_mph: wavg(|m| m.max_gust_24h),
+                        coinc_precip_in: wavg(|m| m.coinc_precip),
+                        sum_precip_in: sum_precip,
+                        min_frz_ft: est_frz_ft,
+                        day_of_year: doy,
+                        lat: loc.lat,
+                        lon: loc.lon,
+                        ..Default::default()
+                    };
+                    if let Some(d48_ml) = sev_ml.predict(&ml_inp).day48_combined_pct {
+                        // Lead-time sharpness decay: longer leads pull gently toward climatology/physics
+                        let (w_ml, decay) = match day_offset {
+                            4 => (0.50, 0.92),
+                            5 => (0.45, 0.85),
+                            6 => (0.35, 0.78),
+                            _ => (0.25, 0.70),
+                        };
+                        let blended = (w_ml * (d48_ml * decay) + (1.0 - w_ml) * phys_ing_prob as f64)
+                            .clamp(0.0, 45.0);
+                        services::ensemble::quantize_5pct(blended).min(45)
+                    } else {
+                        phys_ing_prob
+                    }
+                } else {
+                    phys_ing_prob
+                }
+            } else {
+                phys_ing_prob
+            };
 
             let mut combined = spc_prob.max(heeler_ing_prob);
             if spc_prob >= 15 && heeler_ing_prob >= 15 {
@@ -5726,6 +5874,34 @@ async fn ecmwf_aifs_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
             (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({ "error": "ECMWF AIFS 0.25° direct feed temporarily unavailable." })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn ecmwf_aifs_ens_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match services::s3_nwp::fetch_ecmwf_aifs_ens_snapshot(&state.cache, &state.cfg.data_dir).await {
+        Ok(res) => (StatusCode::OK, Json(json!(res))).into_response(),
+        Err(e) => {
+            warn!("GET /api/aifs-ens failed: {}", e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "ECMWF AIFS-ENS 0.25° direct feed temporarily unavailable." })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn noaa_aigfs_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match services::s3_nwp::fetch_noaa_aigfs_snapshot(&state.cache, &state.cfg.data_dir).await {
+        Ok(res) => (StatusCode::OK, Json(json!(res))).into_response(),
+        Err(e) => {
+            warn!("GET /api/aigfs failed: {}", e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "NOAA AIGFS 0.25° direct feed temporarily unavailable." })),
             )
                 .into_response()
         }

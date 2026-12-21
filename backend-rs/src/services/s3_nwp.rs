@@ -27,6 +27,8 @@ pub const MRMS_SEVERE_CACHE_KEY: &str = "noaa_mrms_severe:v1";
 pub const ECMWF_S3_CACHE_KEY: &str = "ecmwf_s3_upper_air:v1";
 pub const RRFS_S3_CACHE_KEY: &str = "noaa_rrfs_s3:v1";
 pub const ECMWF_AIFS_CACHE_KEY: &str = "ecmwf_aifs_s3:v1";
+pub const ECMWF_AIFS_ENS_CACHE_KEY: &str = "ecmwf_aifs_ens_s3:v1";
+pub const NOAA_AIGFS_CACHE_KEY: &str = "noaa_aigfs_s3:v1";
 pub const HRRR_SUBHF_CACHE_KEY: &str = "noaa_hrrr_subhf:v1";
 
 const NBM_TTL_SECS: i64 = 10_800; // 3 hours
@@ -36,6 +38,8 @@ const MRMS_TTL_SECS: i64 = 600; // 10 minutes
 const ECMWF_TTL_SECS: i64 = 21_600; // 6 hours
 const RRFS_TTL_SECS: i64 = 7_200; // 2 hours
 const ECMWF_AIFS_TTL_SECS: i64 = 21_600; // 6 hours
+const ECMWF_AIFS_ENS_TTL_SECS: i64 = 21_600; // 6 hours
+const NOAA_AIGFS_TTL_SECS: i64 = 21_600; // 6 hours
 const HRRR_SUBHF_TTL_SECS: i64 = 1_800; // 30 minutes
 
 static NBM_SEM: OnceLock<Semaphore> = OnceLock::new();
@@ -45,6 +49,8 @@ static MRMS_SEM: OnceLock<Semaphore> = OnceLock::new();
 static ECMWF_SEM: OnceLock<Semaphore> = OnceLock::new();
 static RRFS_SEM: OnceLock<Semaphore> = OnceLock::new();
 static ECMWF_AIFS_SEM: OnceLock<Semaphore> = OnceLock::new();
+static ECMWF_AIFS_ENS_SEM: OnceLock<Semaphore> = OnceLock::new();
+static NOAA_AIGFS_SEM: OnceLock<Semaphore> = OnceLock::new();
 static HRRR_SUBHF_SEM: OnceLock<Semaphore> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -819,6 +825,94 @@ impl EcmwfAifsSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AifsEnsCityDay {
+    pub date: String,
+    pub high_p10_f: Option<f64>,
+    pub high_p50_f: Option<f64>,
+    pub high_p90_f: Option<f64>,
+    pub low_p10_f: Option<f64>,
+    pub low_p50_f: Option<f64>,
+    pub low_p90_f: Option<f64>,
+    #[serde(default)]
+    pub pop_pct: u8,
+    #[serde(default)]
+    pub snow_prob_pct: u8,
+    #[serde(default)]
+    pub qpf_p50_in: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcmwfAifsEnsSnapshot {
+    pub cycle_utc: String,
+    pub cycle_label: String,
+    pub member_count: usize,
+    pub records_decoded: usize,
+    pub elapsed_ms: u64,
+    pub cities: HashMap<String, Vec<AifsEnsCityDay>>,
+}
+
+impl EcmwfAifsEnsSnapshot {
+    #[allow(dead_code)]
+    pub fn lookup_day(&self, city_id: &str, lat: f64, lon: f64, date_iso: &str) -> Option<&AifsEnsCityDay> {
+        let rows = self.cities.get(city_id).or_else(|| {
+            let mut best: Option<(f64, &Vec<AifsEnsCityDay>)> = None;
+            for loc in domain_locations() {
+                if let Some(r) = self.cities.get(&loc.id) {
+                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                    if d <= 35.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                        best = Some((d, r));
+                    }
+                }
+            }
+            best.map(|(_, r)| r)
+        })?;
+        rows.iter().find(|r| r.date == date_iso)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AigfsCityDay {
+    pub date: String,
+    pub tmax_f: Option<f64>,
+    pub tmin_f: Option<f64>,
+    pub dew_max_f: Option<f64>,
+    #[serde(default)]
+    pub qpf_in: f64,
+    #[serde(default)]
+    pub wind_max_mph: i32,
+    pub gh500_dam: Option<f64>,
+    pub t850_c: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoaaAigfsSnapshot {
+    pub cycle_utc: String,
+    pub cycle_label: String,
+    pub records_decoded: usize,
+    pub elapsed_ms: u64,
+    pub cities: HashMap<String, Vec<AigfsCityDay>>,
+}
+
+impl NoaaAigfsSnapshot {
+    #[allow(dead_code)]
+    pub fn lookup_day(&self, city_id: &str, lat: f64, lon: f64, date_iso: &str) -> Option<&AigfsCityDay> {
+        let rows = self.cities.get(city_id).or_else(|| {
+            let mut best: Option<(f64, &Vec<AigfsCityDay>)> = None;
+            for loc in domain_locations() {
+                if let Some(r) = self.cities.get(&loc.id) {
+                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                    if d <= 35.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                        best = Some((d, r));
+                    }
+                }
+            }
+            best.map(|(_, r)| r)
+        })?;
+        rows.iter().find(|r| r.date == date_iso)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct HrrrSubhfCity {
     pub peak_refc_dbz: f64,
@@ -926,6 +1020,26 @@ pub fn get_cached_ecmwf_aifs(cache: &CacheStore) -> Option<EcmwfAifsSnapshot> {
         .map(|(v, _)| v)
 }
 
+pub fn get_cached_ecmwf_aifs_ens(cache: &CacheStore) -> Option<EcmwfAifsEnsSnapshot> {
+    if let Some(f) = cache.get_fresh::<EcmwfAifsEnsSnapshot>(ECMWF_AIFS_ENS_CACHE_KEY) {
+        return Some(f);
+    }
+    cache
+        .get_stale_with_age::<EcmwfAifsEnsSnapshot>(ECMWF_AIFS_ENS_CACHE_KEY)
+        .filter(|(_, age)| *age <= 86_400)
+        .map(|(v, _)| v)
+}
+
+pub fn get_cached_noaa_aigfs(cache: &CacheStore) -> Option<NoaaAigfsSnapshot> {
+    if let Some(f) = cache.get_fresh::<NoaaAigfsSnapshot>(NOAA_AIGFS_CACHE_KEY) {
+        return Some(f);
+    }
+    cache
+        .get_stale_with_age::<NoaaAigfsSnapshot>(NOAA_AIGFS_CACHE_KEY)
+        .filter(|(_, age)| *age <= 86_400)
+        .map(|(v, _)| v)
+}
+
 pub fn get_cached_hrrr_subhf(cache: &CacheStore) -> Option<HrrrSubhourlySnapshot> {
     if let Some(f) = cache.get_fresh::<HrrrSubhourlySnapshot>(HRRR_SUBHF_CACHE_KEY) {
         return Some(f);
@@ -997,6 +1111,76 @@ pub async fn fetch_ecmwf_aifs_snapshot(
         Err(e) => {
             warn!("Direct ECMWF AIFS 0.25° refresh error: {}", e);
             if let Some(stale) = get_cached_ecmwf_aifs(cache) {
+                return Ok(stale);
+            }
+            Err(e)
+        }
+    }
+}
+
+pub async fn fetch_ecmwf_aifs_ens_snapshot(
+    cache: &CacheStore,
+    data_dir: &str,
+) -> Result<EcmwfAifsEnsSnapshot> {
+    if let Some(f) = cache.get_fresh::<EcmwfAifsEnsSnapshot>(ECMWF_AIFS_ENS_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = ECMWF_AIFS_ENS_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("ECMWF AIFS-ENS semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<EcmwfAifsEnsSnapshot>(ECMWF_AIFS_ENS_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker::<EcmwfAifsEnsSnapshot>("aifs_ens_worker.py", &lut_dir, 150).await {
+        Ok(snap) => {
+            info!(
+                "Direct AWS S3 {} refreshed in {}ms ({} members, {} records, {} AR hubs).",
+                snap.cycle_label, snap.elapsed_ms, snap.member_count, snap.records_decoded, snap.cities.len()
+            );
+            cache.set(ECMWF_AIFS_ENS_CACHE_KEY, &snap, ECMWF_AIFS_ENS_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Direct ECMWF AIFS-ENS 0.25° refresh error: {}", e);
+            if let Some(stale) = get_cached_ecmwf_aifs_ens(cache) {
+                return Ok(stale);
+            }
+            Err(e)
+        }
+    }
+}
+
+pub async fn fetch_noaa_aigfs_snapshot(
+    cache: &CacheStore,
+    data_dir: &str,
+) -> Result<NoaaAigfsSnapshot> {
+    if let Some(f) = cache.get_fresh::<NoaaAigfsSnapshot>(NOAA_AIGFS_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = NOAA_AIGFS_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("NOAA AIGFS semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<NoaaAigfsSnapshot>(NOAA_AIGFS_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker::<NoaaAigfsSnapshot>("aigfs_worker.py", &lut_dir, 120).await {
+        Ok(snap) => {
+            info!(
+                "Direct AWS S3 {} refreshed in {}ms ({} records, {} AR hubs).",
+                snap.cycle_label, snap.elapsed_ms, snap.records_decoded, snap.cities.len()
+            );
+            cache.set(NOAA_AIGFS_CACHE_KEY, &snap, NOAA_AIGFS_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Direct NOAA AIGFS 0.25° refresh error: {}", e);
+            if let Some(stale) = get_cached_noaa_aigfs(cache) {
                 return Ok(stale);
             }
             Err(e)
