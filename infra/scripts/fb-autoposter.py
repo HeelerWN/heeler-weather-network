@@ -180,16 +180,43 @@ def sanitize_public_weather_text(text: str) -> str:
     t = re.sub(r"\bSLGT(?:\s+risk)?\b", "Slight Risk", t, flags=re.IGNORECASE)
     t = re.sub(r"\bENH(?:\s+risk)?\b", "Enhanced Risk", t, flags=re.IGNORECASE)
     t = re.sub(r"\bMDT(?:\s+risk)?\b", "Moderate Risk", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bHatched\s*/\s*CIG\s*Significant\s+Severe\b", "Stronger-Storm Zone", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bHatched\s*/\s*CIG\b", "Stronger-Storm Zone", t, flags=re.IGNORECASE)
     t = re.sub(r"\bCIG3\b", "NWS Extreme Intensity Zone (Tier 3)", t, flags=re.IGNORECASE)
     t = re.sub(r"\bCIG2\b", "NWS High-End Intensity Zone (Tier 2)", t, flags=re.IGNORECASE)
     t = re.sub(r"\bCIG1\b", "NWS Stronger-Storm Zone (Tier 1)", t, flags=re.IGNORECASE)
+    t = re.sub(r"(?:/|\s)\bCIG\b\s*", " ", t, flags=re.IGNORECASE)
     t = re.sub(r"\bHSLC\b", "fast-moving low-instability storms", t)
     t = re.sub(r"\b(?:live\s+)?NEXRAD(?:\s+radar)?\b", "live radar", t, flags=re.IGNORECASE)
     t = re.sub(r"\blive\s+live\b", "live", t, flags=re.IGNORECASE)
     t = re.sub(r"\s*\bHatched\b\s*", " ", t, flags=re.IGNORECASE)
     t = re.sub(r"\s+\)", ")", t)
-    # Scrub raw storm-scale physics jargon from public Facebook captions
-    t = re.sub(r"\b(\d{3,4})\s*J/kg\b", r"\1 storm energy", t, flags=re.IGNORECASE)
+    # Scrub raw internal model names & storm-scale physics jargon from public Facebook captions
+    t = re.sub(r"\bHeeler\s+Severe\s+ML\s+v\d+(?:\.\d+)?\b", "Heeler Model", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bML-MOS\s+v\d+(?:\.\d+)?\b", "Arkansas AI calibration", t, flags=re.IGNORECASE)
+
+    def _cape_plain(m: re.Match[str]) -> str:
+        try:
+            v = int(m.group(1))
+        except Exception:
+            return "moderate storm energy"
+        if v >= 2500:
+            return "high storm energy"
+        if v >= 1200:
+            return "strong storm energy"
+        if v >= 500:
+            return "moderate storm energy"
+        if v >= 150:
+            return "modest storm energy"
+        return "limited storm energy"
+
+    t = re.sub(
+        r"\bCAPE(?:\s+values)?(?:\s+(?:up\s+to|of|near|around|reaching))?\s*(\d{3,4})\s*(?:J/kg|storm\s+energy)\b",
+        _cape_plain,
+        t,
+        flags=re.IGNORECASE,
+    )
+    t = re.sub(r"\b(\d{3,4})\s*J/kg\b", _cape_plain, t, flags=re.IGNORECASE)
     t = re.sub(r"\b0[-–]1\s*km\s*SRH\s*(?:of\s*)?\d+\s*m[²2]/s[²2]\b", "strong low-level wind spin", t, flags=re.IGNORECASE)
     t = re.sub(r"\bSRH\s*(?:of\s*)?\d+\s*m[²2]/s[²2]\b", "low-level wind spin", t, flags=re.IGNORECASE)
     t = re.sub(r"\bexceed\s+UH\s*[>≥]?\s*25\b", "show rotating storms", t, flags=re.IGNORECASE)
@@ -205,8 +232,12 @@ def sanitize_public_weather_text(text: str) -> str:
         except Exception:
             return m.group(0)
     t = re.sub(r"\b(\d{2,3})\s*kt\b", _kt_repl, t, flags=re.IGNORECASE)
+    # Ensure bullets never glue inline onto the end of a headline ("... — • Bullet") or leave dangling trailing dashes
+    t = re.sub(r"[ \t]*[—–-][ \t]*•[ \t]*", "\n\n• ", t)
+    t = re.sub(r"[ \t]*[—–-][ \t]*(?=\n+[ \t]*•)", "", t)
+    t = re.sub(r"(?<=[:.!?])[ \t]+•[ \t]*", "\n• ", t)
     # Clean stray double spaces and glued em-dashes (preserving newlines)
-    t = re.sub(r"\s*—\s*", " — ", t)
+    t = re.sub(r"[ \t]*—[ \t]*", " — ", t)
     t = re.sub(r"[ \t]{2,}", " ", t)
     return t
 
@@ -368,6 +399,11 @@ def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens
                         break
                 if hallucinated_tier:
                     print(f"[fb-poster] Rejected ungrounded tier in Ollama {model} caption; falling back.", file=sys.stderr)
+                    continue
+                # Reject hallucinated features Heeler Weather Network does not offer (e.g., "daily video updates")
+                phantom_features = ("video update", "daily video", "livestream", "live stream", "podcast", "tv broadcast")
+                if any(pf in txt_lc and pf not in prompt_lc for pf in phantom_features):
+                    print(f"[fb-poster] Rejected hallucinated feature in Ollama {model} caption; falling back.", file=sys.stderr)
                     continue
                 return txt
         except Exception as exc:
@@ -604,12 +640,21 @@ def draw_header_footer(
     tb = d.textbbox((0, 0), now_str, font=f_time)
     d.text((1164 - (tb[2] - tb[0]), 26), now_str, fill=(148, 163, 184), font=f_time)
 
-    # Main Title & Subtitle (word-boundary fitted so nothing ever clips mid-word or off-canvas)
+    # Main Title & Subtitle (auto-step title size 31->28->25->22 so long headlines fit cleanly without "...")
+    clean_title = clean_glyphs((title or "").replace("\n", " ").strip())
     f_title = load_font(31, bold=True)
+    title_y = 58
+    for sz, ty in ((31, 58), (28, 60), (25, 62), (22, 64)):
+        cand_font = load_font(sz, bold=True)
+        tb_t = d.textbbox((0, 0), clean_title, font=cand_font)
+        f_title = cand_font
+        title_y = ty
+        if (tb_t[2] - tb_t[0]) <= 1128:
+            break
     f_sub = load_font(17, bold=False)
-    safe_title = fit_single_line(d, title, f_title, 1128)
+    safe_title = fit_single_line(d, clean_title, f_title, 1128)
     safe_sub = fit_single_line(d, subtitle, f_sub, 1128)
-    d.text((36, 58), safe_title, fill=(248, 250, 252), font=f_title)
+    d.text((36, title_y), safe_title, fill=(248, 250, 252), font=f_title)
     d.text((36, 98), safe_sub, fill=(148, 163, 184), font=f_sub)
 
     # Footer bar
@@ -662,7 +707,7 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
         badge_text="ARKANSAS MORNING BRIEFING",
         badge_color=(14, 116, 144),
         title=f"Arkansas Forecast — {today_label}",
-        subtitle="10-Model Blend + Dual-AI · ML-MOS v5.1 Calibrated · 143+ Live Arkansas Stations",
+        subtitle="10 Weather Models · 7 Custom Arkansas AI Models · 143+ Live Stations",
         footer_right="heelerwn.com",
     )
 
@@ -679,8 +724,8 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
         ("fort-smith-ar", "Fort Smith", 35.3859, -94.3985, 8, 6),
         ("russellville-ar", "Russellville", 35.2784, -93.1338, 0, -2),
         ("beebe-ar", "Beebe", 35.0726, -91.8915, 22, -16),
-        ("little-rock-ar", "Little Rock", 34.7465, -92.2896, -8, 12),
-        ("hot-springs-ar", "Hot Springs", 34.5037, -93.0552, -16, 10),
+        ("little-rock-ar", "Little Rock", 34.7465, -92.2896, 14, 2),
+        ("hot-springs-ar", "Hot Springs", 34.5037, -93.0552, -28, 16),
         ("pine-bluff-ar", "Pine Bluff", 34.2284, -92.0032, 24, 14),
         ("texarkana-ar", "Texarkana", 33.4418, -94.0377, 8, 0),
         ("el-dorado-ar", "El Dorado", 33.2076, -92.6663, 12, 0),
@@ -771,18 +816,37 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
     d.rounded_rectangle((788, 360, 1140, 396), radius=10, fill=chip_bg)
     d.text((800, 370), fit_single_line(d, chip_txt, f_chip, 332), fill=(248, 250, 252), font=f_chip)
 
-    # Key bullets from AI briefing or special events
+    # Key bullets from AI briefing or special events (clean sentence-boundary trim, never awkward mid-clause "...")
     d.text((788, 414), "KEY TAKEAWAYS", fill=(56, 189, 248), font=f_sec)
     ab = lr_home.get("ai_briefing")
-    if isinstance(ab, dict):
-        brief = f"{ab.get('headline', '')}: {ab.get('summary', '')}".strip(": ")
-    else:
-        brief = str(ab or "").strip()
-    snippet = sanitize_public_weather_text(brief.replace("\n", " ").strip()) if brief else "Check your exact town hourly & 7-day forecast plus live radar on heelerwn.com."
     y_txt = 438
-    for line in wrap_text(d, snippet, f_small, 352, max_lines=5):
+    if isinstance(ab, dict) and str(ab.get("headline") or "").strip():
+        hd_clean = sanitize_public_weather_text(str(ab.get("headline") or "").strip())
+        f_hd = load_font(14, bold=True)
+        for hsz in (14, 13, 12):
+            cand_hd = load_font(hsz, bold=True)
+            hb = d.textbbox((0, 0), clean_glyphs(hd_clean), font=cand_hd)
+            f_hd = cand_hd
+            if (hb[2] - hb[0]) <= 352:
+                break
+        d.text((788, y_txt), fit_single_line(d, hd_clean, f_hd, 352), fill=(241, 245, 249), font=f_hd)
+        y_txt += 22
+        body_raw = sanitize_public_weather_text(str(ab.get("summary") or "").replace("\n", " ").strip())
+        max_body_lines = 4
+    else:
+        body_raw = sanitize_public_weather_text(str(ab or "").replace("\n", " ").strip()) if ab else ""
+        max_body_lines = 5
+    if not body_raw:
+        body_raw = "Check your exact town hourly & 7-day forecast plus live radar on heelerwn.com."
+    wrapped_lines = wrap_text(d, body_raw, f_small, 352, max_lines=max_body_lines)
+    if wrapped_lines and wrapped_lines[-1].endswith("..."):
+        joined = " ".join(wrapped_lines)
+        last_sent = max(joined.rfind(". "), joined.rfind("! "), joined.rfind("? "))
+        if last_sent >= 60:
+            wrapped_lines = wrap_text(d, joined[: last_sent + 1], f_small, 352, max_lines=max_body_lines)
+    for line in wrapped_lines:
         d.text((788, y_txt), line, fill=(203, 213, 225), font=f_small)
-        y_txt += 21
+        y_txt += 20
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.convert("RGB").save(out_path, "PNG", optimize=True)
@@ -894,8 +958,8 @@ def draw_ensemble_idw_layer(
         )
         if cool_severe_ramp
         else (
-            (render_threshold, (103, 232, 249, 245), 2.4),
-            (12.5, (232, 121, 249, 250), 2.5),
+            (render_threshold, (96, 165, 250, 240), 2.2),
+            (20.0, (191, 219, 254, 250), 2.4),
         )
     )
     for lvl, edge_col, width_px in contour_levels:
@@ -1379,7 +1443,7 @@ def render_severe_graphic(
         subtitle=(
             "Official NWS SPC (Dashed) + Heeler 3-Center Ensemble (Shaded) · % = Chance Within 25 Miles"
             if is_extended
-            else "Official NWS SPC (Dashed) + Heeler Severe ML v4 (Shaded, 0-5 Scale) · % = Chance Within 25 Miles"
+            else "Official NWS SPC (Dashed) + Heeler Model (Shaded, 0-5 Scale) · % = Chance Within 25 Miles"
         ),
         footer_right="heelerwn.com/severe",
     )
@@ -1503,10 +1567,10 @@ def render_severe_graphic(
                 val = f"Hlr {hlr_lvl}/5 Sig · {top}%"
                 vcol = (249, 168, 212)  # bright pink
                 bcol = (244, 114, 182, 240)
-            elif spc_lvl >= 1 and hlr_lvl >= 1 and not is_day3:
+            elif spc_lvl >= 1 and not is_day3:
                 val = f"NWS {spc_lvl}/5 · Hlr {hlr_lvl}/5"
-                vcol = (254, 240, 138) if max(spc_lvl, hlr_lvl) >= 2 else (125, 211, 252)
-                bcol = (250, 204, 21, 225) if spc_lvl >= 2 else (99, 102, 241, 220)
+                vcol = (254, 240, 138) if max(spc_lvl, hlr_lvl) >= 2 else ((125, 211, 252) if hlr_lvl >= 1 else (134, 239, 172))
+                bcol = (250, 204, 21, 225) if spc_lvl >= 2 else ((99, 102, 241, 220) if hlr_lvl >= 1 else (74, 222, 128, 220))
             elif spc_lvl >= 1:
                 val = f"NWS {spc_lvl}/5 · Hlr {top}%"
                 vcol = (254, 240, 138) if spc_lvl >= 2 else (134, 239, 172)
@@ -1583,7 +1647,8 @@ def render_severe_graphic(
             font=load_font(14, bold=True),
         )
         if drew_cig or sig_haz:
-            cig_note = f"NWS Stronger-Storm Zone: {', '.join(sig_haz[:2])}" if sig_haz else "Includes NWS Stronger-Storm Zone (White Dotted)"
+            compact_haz = [re.sub(r"^Stronger\s+", "", h, flags=re.IGNORECASE).replace(" Potential", "") for h in sig_haz[:2]]
+            cig_note = f"Stronger-Storm Zone: {', '.join(compact_haz)}" if compact_haz else "Includes NWS Stronger-Storm Zone (White Dotted)"
             d.text((800, 198), fit_single_line(d, clean_glyphs(sanitize_public_weather_text(cig_note)), load_font(12, bold=False), 328), fill=(254, 249, 195), font=load_font(12, bold=False))
 
         # Box 2: Heeler Severe ML v4 (0-5 Level + Sig + Peaks + 3km REFS)
@@ -1668,11 +1733,12 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
                 od.polygon(pts, fill=(accent[0], accent[1], accent[2], 175), outline=(255, 255, 255, 255))
                 od.line(pts + [pts[0]], fill=(255, 255, 255, 255), width=4)
 
-    # Reference city dots (include all 11 regional hubs, including Beebe & Russellville)
+    # Reference city dots (include all 11 regional hubs with crisp dark halo so names stay readable over red warning polygons)
+    f_ref_city = load_font(12, bold=True)
     for _, name, lat, lon in REGIONAL_HUBS:
         px, py = proj.pt(lon, lat)
-        od.ellipse((px - 4, py - 4, px + 4, py + 4), fill=(226, 232, 240, 220))
-        od.text((px + 7, py - 8), name, fill=(203, 213, 225, 220), font=load_font(12, bold=True))
+        od.ellipse((px - 4, py - 4, px + 4, py + 4), fill=(248, 250, 252, 235), outline=(10, 15, 28, 245), width=2)
+        od.text((px + 7, py - 8), name, fill=(241, 245, 249, 240), font=f_ref_city, stroke_width=2, stroke_fill=(10, 15, 28, 235))
 
     composite_clipped(canvas, overlay, map_box)
 
@@ -1751,6 +1817,7 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
     accent = (37, 99, 235) if has_snow else (79, 70, 229)
     conf_label, conf_col = confidence_from_spread(lr.get("spread_level"), lr.get("avg_spread_deg_f"))
     mem_cnt = int(lr.get("ensemble_member_count") or 203)
+    lr_family = "U.S., Euro, Canadian & U.K." if mem_cnt >= 100 else "Euro AIFS-ENS & NOAA AI-GEFS"
 
     canvas = Image.new("RGBA", (1200, 630), (10, 16, 30, 255))
     draw_header_footer(
@@ -1758,7 +1825,7 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
         badge_text="DAYS 6-14 SNOW & PATTERN OUTLOOK" if has_snow else "DAYS 6-14 EXTENDED PATTERN",
         badge_color=accent,
         title=str(snow.get("headline") if has_snow else lr.get("pattern_headline") or "Arkansas Days 6-14 Pattern Outlook"),
-        subtitle=f"{lr.get('window_label', 'Days 6-14')} · {mem_cnt} Global Forecast Runs (U.S., Euro, Canadian & U.K.) · {conf_label}",
+        subtitle=f"{lr.get('window_label', 'Days 6-14')} · {mem_cnt} Global Forecast Runs ({lr_family}) · {conf_label}",
         footer_right="heelerwn.com/long-range",
     )
 
@@ -1843,13 +1910,13 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
     f_row_val = load_font(13, bold=False)
     f_small = load_font(13, bold=False)
 
-    d.text((788, 146), "HEELER VS. OFFICIAL NOAA", fill=(96, 165, 250), font=f_sec)
-    # Compact Confidence badge top-right of panel
-    f_conf = load_font(12, bold=True)
+    d.text((788, 146), "HEELER VS. NOAA", fill=(96, 165, 250), font=f_sec)
+    # Compact Confidence badge top-right of panel (plenty of horizontal breathing room)
+    f_conf = load_font(11, bold=True)
     cb = d.textbbox((0, 0), conf_label, font=f_conf)
-    cw = (cb[2] - cb[0]) + 16
+    cw = (cb[2] - cb[0]) + 14
     d.rounded_rectangle((1140 - cw, 142, 1140, 164), radius=8, fill=(30, 41, 59), outline=conf_col, width=1)
-    d.text((1140 - cw + 8, 146), conf_label, fill=conf_col, font=f_conf)
+    d.text((1140 - cw + 7, 147), conf_label, fill=conf_col, font=f_conf)
 
     # Card 1: Days 6-10
     h6t = _short_cpc_verdict(lr.get("heeler_6_10_temp"))
@@ -2109,7 +2176,8 @@ FB_SYSTEM_PROMPT = (
     "4) Use plain English — NEVER dump raw meteorology codes like MRGL, SLGT, ENH, MDT, CIG1, HSLC, UH>75, CAPE J/kg, kt, NEXRAD, or unexplained PDS. "
     "5) On severe outlooks, frame risk on the 0–5 scale (e.g., Level 2/5 Slight Risk), clearly separate Official NWS SPC from our Heeler model (including Heeler Sig stronger-storm zones when active), and note that severe percentages mean the chance within 25 miles. "
     "6) On warnings, say 'NOAA Weather Radio' and official National Weather Service warnings (never misspell), and put shelter action first. "
-    "7) Always end with the exact heelerwn.com link provided."
+    "7) Always end with the exact heelerwn.com link provided. "
+    "8) NEVER mention features we do not offer (such as video updates, livestreams, podcasts, or TV broadcasts) and NEVER output internal build tags like 'Severe ML v4' or 'ML-MOS' — simply call it 'Heeler Model'."
 )
 
 
@@ -2364,7 +2432,7 @@ def build_severe_post(
             )
         else:
             prob_line = (
-                f"Heeler Severe ML v4 (0–5 scale): {heeler_level_label(max_hlr_lvl, max_hlr_sig)}\n"
+                f"Heeler Model (0–5 scale): {heeler_level_label(max_hlr_lvl, max_hlr_sig)}\n"
                 f"Peak Heeler Probabilities (chance within 25 miles): "
                 f"Tornado {max_tor}% ({max_tor_lvl}/5), Damaging Wind {max_wnd}% ({max_wnd_lvl}/5), Large Hail {max_hil}% ({max_hil_lvl}/5)"
             )
@@ -2573,9 +2641,11 @@ def build_longrange_post(
         f"8–14 Day Temp: Heeler {_fmt_verdict(lr.get('heeler_8_14_temp'))} vs Official NOAA {_fmt_verdict(lr.get('cpc_8_14_temp'))}\n"
         f"8–14 Day Precip: Heeler {_fmt_verdict(lr.get('heeler_8_14_precip'))} vs Official NOAA {_fmt_verdict(lr.get('cpc_8_14_precip'))}\n"
     )
+    mem_cnt_lr = int(lr.get("ensemble_member_count") or 203)
+    lr_family_txt = "U.S., Euro, Canadian & U.K." if mem_cnt_lr >= 100 else "Euro AIFS-ENS & NOAA AI-GEFS"
     facts = (
         f"Window: Days 6–14 ({lr.get('window_label', 'Days 6–14')})\n"
-        f"Forecast Confidence: {conf_label} (from {lr.get('ensemble_member_count', 203)} global forecast runs across U.S., Euro, Canadian & U.K. models)\n"
+        f"Forecast Confidence: {conf_label} (from {mem_cnt_lr} global forecast runs across {lr_family_txt} models)\n"
         f"Headline: {lr.get('pattern_headline', '')}\n"
         f"{v_lines}"
         f"{snow_line}"

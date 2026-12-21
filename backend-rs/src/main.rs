@@ -6073,20 +6073,53 @@ async fn build_severe_response(
         )
     };
 
+    let spc_plain = match ar_spc_cat {
+        "HIGH" => "a Level 5/5 High Risk",
+        "MDT" => "a Level 4/5 Moderate Risk",
+        "ENH" => "a Level 3/5 Enhanced Risk",
+        "SLGT" => "a Level 2/5 Slight Risk",
+        "MRGL" => "a Level 1/5 Marginal Risk",
+        "TSTM" => "general thunderstorms (Level 0/5)",
+        _ => "no organized severe risk (Level 0/5)",
+    };
+    let energy_plain = if max_cape >= 2500 {
+        "high storm energy"
+    } else if max_cape >= 1200 {
+        "strong storm energy"
+    } else if max_cape >= 500 {
+        "moderate storm energy"
+    } else if max_cape >= 150 {
+        "modest storm energy"
+    } else {
+        "limited storm energy"
+    };
+    let sig_plain = format!(
+        "{}{}",
+        if significant_severe {
+            format!(" Official NOAA SPC Stronger-Storm Zone: {}.", significant_hazards.join(", "))
+        } else {
+            String::new()
+        },
+        if !heeler_sig_hazards.is_empty() {
+            format!(" Heeler Sig Stronger-Storm Zone: {}.", heeler_sig_hazards.join(", "))
+        } else {
+            String::new()
+        }
+    );
     let clean_fallback = if is_quiet_severe {
         format!(
-            "For Day {} ({}), conditions across Arkansas look quiet with no organized severe thunderstorm threat (Official SPC: {}; Heeler Ensemble: 0%).",
-            day, target_day_label, ar_spc_cat
+            "For Day {} ({}), conditions across Arkansas look quiet with no organized severe thunderstorm threat (Official NWS SPC: {}; Heeler Model: 0%).",
+            day, target_day_label, spc_plain
         )
     } else if day == 3 {
         format!(
-            "For Day 3 ({}), Official NOAA SPC lists {} across Arkansas while Heeler's 3-Center Ensemble peaks at {}% combined severe potential (CAPE up to {} J/kg, gusts up to {} mph).{}",
-            target_day_label, ar_spc_cat, ar_max_w, max_cape, max_gust, sig_str
+            "For Day 3 ({}), Official NOAA SPC outlines {} across Arkansas while Heeler's independent model peaks at {}% combined severe potential ({}, gusts up to {} mph).{}",
+            target_day_label, spc_plain, ar_max_w, energy_plain, max_gust, sig_plain
         )
     } else {
         format!(
-            "For Day {} ({}), Official NOAA SPC lists {} across Arkansas while Heeler's independent ensemble peaks at Tornado {}%, Wind {}%, Hail {}% (CAPE up to {} J/kg, gusts up to {} mph).{}",
-            day, target_day_label, ar_spc_cat, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, sig_str
+            "For Day {} ({}), Official NOAA SPC outlines {} across Arkansas while Heeler's independent model peaks at Tornado {}%, Wind {}%, Hail {}% ({}, gusts up to {} mph).{}",
+            day, target_day_label, spc_plain, ar_max_t, ar_max_w, ar_max_h, energy_plain, max_gust, sig_plain
         )
     };
 
