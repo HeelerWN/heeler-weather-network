@@ -39,6 +39,7 @@ import type {
   GoesResponse,
   GoesTimelineFrame,
   LocationSpec,
+  ProbSevereCell,
   RadarMetaResponse,
   RadarScanEntry,
   RadarSweepResponse,
@@ -453,6 +454,8 @@ interface RadarPaneViewProps {
   showWarnings: boolean;
   stormReports: StormReport[];
   showReports: boolean;
+  probSevereCells: ProbSevereCell[];
+  showProbSevere: boolean;
   showRangeRings: boolean;
   goesData: GoesResponse | null;
   goesLayer: 'off' | 'ir' | 'vis' | 'fog';
@@ -481,6 +484,8 @@ function RadarPaneView({
   showWarnings,
   stormReports,
   showReports,
+  probSevereCells,
+  showProbSevere,
   showRangeRings,
   goesData,
   goesLayer,
@@ -990,7 +995,7 @@ function RadarPaneView({
             }
           }
         }}
-        staticDeps={[showWarnings, alerts, showReports, stormReports, showRangeRings, location.lat, location.lon]}
+        staticDeps={[showWarnings, alerts, showReports, stormReports, showProbSevere, probSevereCells, showRangeRings, location.lat, location.lon]}
         renderStaticOverlays={(_map, grp) => {
           // Live NWS Storm-Based Warning Polygons (persistent across radar frame animation so popups never auto-close!)
           if (showWarnings && alerts.length > 0) {
@@ -1101,6 +1106,47 @@ function RadarPaneView({
               m.addTo(grp);
             }
           }
+
+          // Live 2-Minute NOAA/CIMSS ProbSevere v3 Storm-Cell Polygons
+          if (showProbSevere && probSevereCells.length > 0) {
+            for (const cell of probSevereCells) {
+              if (!cell.geometry || cell.prob_severe < 15) continue;
+              const col =
+                cell.prob_severe >= 90
+                  ? '#d946ef'
+                  : cell.prob_severe >= 70
+                  ? '#ef4444'
+                  : cell.prob_severe >= 50
+                  ? '#f97316'
+                  : '#facc15';
+              const poly = L.geoJSON(cell.geometry, {
+                pane: 'alertPane',
+                style: {
+                  color: col,
+                  weight: cell.prob_severe >= 70 ? 2.4 : 1.8,
+                  fillColor: col,
+                  fillOpacity: 0.16,
+                  dashArray: cell.prob_severe >= 50 ? undefined : '4 3',
+                },
+              });
+              const hailTxt = cell.mesh_in >= 0.5 ? ` · Est. Hail: ${cell.mesh_in.toFixed(2)}"` : '';
+              const ljTxt = cell.lightning_jump ? ' · Lightning Surging' : '';
+              poly.bindPopup(
+                `<div style="min-width:195px;max-width:255px;font-family:system-ui,sans-serif;font-size:12px;line-height:1.4;">
+                  <div style="font-weight:800;color:${col};margin-bottom:3px;">Live Storm Cell — ${cell.prob_severe}% Severe</div>
+                  <div style="font-size:11px;color:#e2e8f0;">Tornado: <strong>${cell.prob_tor}%</strong> · Wind: <strong>${cell.prob_wind}%</strong> · Hail: <strong>${cell.prob_hail}%</strong></div>
+                  <div style="font-size:10.5px;color:#cbd5e1;margin-top:2px;">Peak Reflectivity: ${cell.comp_ref_dbz.toFixed(0)} dBZ${escapeHtml(hailTxt)}${escapeHtml(ljTxt)}</div>
+                  <div style="font-size:10px;color:#94a3b8;margin-top:3px;">NOAA / CIMSS ProbSevere v3 (2-min storm track)</div>
+                </div>`,
+                { className: 'heeler-tooltip' }
+              );
+              poly.bindTooltip(
+                `<div class="font-bold" style="color:${col}">Storm Cell: ${cell.prob_severe}% Severe</div><div class="text-[11px] text-slate-200">Tor ${cell.prob_tor}% · Wind ${cell.prob_wind}% · Hail ${cell.prob_hail}%${escapeHtml(hailTxt)}</div>`,
+                { sticky: true, className: 'heeler-tooltip' }
+              );
+              poly.addTo(grp);
+            }
+          }
         }}
         legend={legend}
       />
@@ -1114,6 +1160,8 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
   const [showWarnings, setShowWarnings] = useState<boolean>(true);
   const [stormReports, setStormReports] = useState<StormReport[]>([]);
   const [showReports, setShowReports] = useState<boolean>(true);
+  const [probSevereCells, setProbSevereCells] = useState<ProbSevereCell[]>([]);
+  const [showProbSevere, setShowProbSevere] = useState<boolean>(true);
   const [showRangeRings, setShowRangeRings] = useState<boolean>(false);
   const [goesData, setGoesData] = useState<GoesResponse | null>(null);
   const [goesLayer, setGoesLayer] = useState<'off' | 'ir' | 'vis' | 'fog'>('off');
@@ -1166,6 +1214,26 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
     };
     loadReports();
     const id = window.setInterval(loadReports, 180_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [tabVisible]);
+
+  // Load live 2-minute NOAA/CIMSS ProbSevere v3 storm-cell tracks while tab is visible
+  useEffect(() => {
+    if (!tabVisible) return;
+    let cancelled = false;
+    const loadProbSevere = () => {
+      api
+        .probSevere()
+        .then((r) => {
+          if (!cancelled) setProbSevereCells(r.domain_cells ?? []);
+        })
+        .catch(() => {});
+    };
+    loadProbSevere();
+    const id = window.setInterval(loadProbSevere, 120_000);
     return () => {
       cancelled = true;
       window.clearInterval(id);
@@ -1902,6 +1970,21 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
 
               <button
                 type="button"
+                aria-pressed={showProbSevere}
+                onClick={() => setShowProbSevere((v) => !v)}
+                title="Toggle live 2-minute NOAA ProbSevere v3 severe storm cell tracks"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                  showProbSevere
+                    ? 'bg-amber-600/15 text-amber-800 dark:text-amber-300 border-amber-500/40'
+                    : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Storm Cells{probSevereCells.filter((c) => c.prob_severe >= 15).length > 0 ? ` (${probSevereCells.filter((c) => c.prob_severe >= 15).length})` : ''}
+              </button>
+
+              <button
+                type="button"
                 aria-pressed={showRangeRings}
                 onClick={() => setShowRangeRings((v) => !v)}
                 title="Toggle 25 / 50 / 100-mile Range Rings centered on selected town"
@@ -2234,6 +2317,8 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
           showWarnings={showWarnings}
           stormReports={stormReports}
           showReports={showReports}
+          probSevereCells={probSevereCells}
+          showProbSevere={showProbSevere}
           showRangeRings={showRangeRings}
           goesData={goesData}
           goesLayer={goesLayer}
@@ -2263,6 +2348,8 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
             showWarnings={showWarnings}
             stormReports={stormReports}
             showReports={showReports}
+            probSevereCells={probSevereCells}
+            showProbSevere={showProbSevere}
             showRangeRings={showRangeRings}
             goesData={goesData}
             goesLayer={goesLayer}

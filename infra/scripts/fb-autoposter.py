@@ -180,13 +180,18 @@ def sanitize_public_weather_text(text: str) -> str:
     t = re.sub(r"\bSLGT(?:\s+risk)?\b", "Slight Risk", t, flags=re.IGNORECASE)
     t = re.sub(r"\bENH(?:\s+risk)?\b", "Enhanced Risk", t, flags=re.IGNORECASE)
     t = re.sub(r"\bMDT(?:\s+risk)?\b", "Moderate Risk", t, flags=re.IGNORECASE)
-    t = re.sub(r"\bCIG([1-3])\b", r"NWS Stronger-Storm Zone (Tier \1)", t)
+    t = re.sub(r"\bCIG3\b", "NWS Extreme Intensity Zone (Tier 3)", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bCIG2\b", "NWS High-End Intensity Zone (Tier 2)", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bCIG1\b", "NWS Stronger-Storm Zone (Tier 1)", t, flags=re.IGNORECASE)
     t = re.sub(r"\bHSLC\b", "fast-moving low-instability storms", t)
     t = re.sub(r"\b(?:live\s+)?NEXRAD(?:\s+radar)?\b", "live radar", t, flags=re.IGNORECASE)
     t = re.sub(r"\blive\s+live\b", "live", t, flags=re.IGNORECASE)
     t = re.sub(r"\s*\bHatched\b\s*", " ", t, flags=re.IGNORECASE)
     t = re.sub(r"\s+\)", ")", t)
-    # Translate raw storm-scale UH jargon if present in backend discussion
+    # Scrub raw storm-scale physics jargon from public Facebook captions
+    t = re.sub(r"\b(\d{3,4})\s*J/kg\b", r"\1 storm energy", t, flags=re.IGNORECASE)
+    t = re.sub(r"\b0[-–]1\s*km\s*SRH\s*(?:of\s*)?\d+\s*m[²2]/s[²2]\b", "strong low-level wind spin", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bSRH\s*(?:of\s*)?\d+\s*m[²2]/s[²2]\b", "low-level wind spin", t, flags=re.IGNORECASE)
     t = re.sub(r"\bexceed\s+UH\s*[>≥]?\s*25\b", "show rotating storms", t, flags=re.IGNORECASE)
     t = re.sub(r"\bexceed\s+UH\s*[>≥]?\s*75\b", "show strong supercells", t, flags=re.IGNORECASE)
     t = re.sub(r"\bUH\s*[>≥]?\s*150\b", "intense supercell rotation", t, flags=re.IGNORECASE)
@@ -337,6 +342,18 @@ def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens
                         if last_end >= 40:
                             prose = prose[: last_end + 1].strip()
                 txt = "\n".join([p for p in [prose, "\n".join(url_tail).strip()] if p]).strip()
+                # Active numeric/tier sanity guard before publishing: reject ungrounded SPC tiers
+                # that were not present anywhere in the structured prompt facts!
+                prompt_lc = (user_prompt or "").lower()
+                txt_lc = txt.lower()
+                hallucinated_tier = False
+                for tier_phrase in ("high risk", "moderate risk", "tornado emergency", "flash flood emergency"):
+                    if tier_phrase in txt_lc and f"no {tier_phrase}" not in txt_lc and tier_phrase not in prompt_lc:
+                        hallucinated_tier = True
+                        break
+                if hallucinated_tier:
+                    print(f"[fb-poster] Rejected ungrounded tier in Ollama {model} caption; falling back.", file=sys.stderr)
+                    continue
                 return txt
         except Exception as exc:
             print(f"[fb-poster] Ollama {model} at {base} skipped: {exc}", file=sys.stderr)

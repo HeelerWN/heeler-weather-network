@@ -2832,21 +2832,19 @@ pub fn calibrate_severe_scores(
     // Independent NWP convective signal
     let conv_active = peak_cape >= 350.0 && peak_precip >= 0.04;
 
-    // Tornado probability (0..=90, 5% step; preserves 2% Marginal)
+    // Tornado probability (0..=60, 5% step; preserves 2% Marginal)
+    // March 3, 2026 NOAA SPC rule: Conditional Intensity (CIG1-3) is strictly DECOUPLED from probability!
     let mut torn_raw = spc.torn_prob as f64;
     if conv_active && peak_cape >= 1500.0 && peak_gust >= 40.0 {
         torn_raw = torn_raw.max(10.0);
     } else if conv_active && peak_cape >= 900.0 && peak_gust >= 35.0 {
         torn_raw = torn_raw.max(5.0);
     }
-    if spc.torn_sig {
-        torn_raw = (torn_raw * 1.25).min(90.0);
-    }
-    let torn_p = quantize_tornado_pct(torn_raw);
-    let torn_sig = if torn_p >= 2 && spc.torn_sig { 1 } else { 0 };
+    let torn_p = quantize_tornado_pct(torn_raw.min(60.0));
+    let torn_sig = if torn_p >= 2 { spc.torn_sig.min(3) } else { 0 };
     let torn_i = severe_risk_level_5(torn_p, torn_sig, true);
 
-    // Damaging wind probability (0..=90, 5% step) — strictly gated on convective activity so dry gradient wind never false-alarms!
+    // Damaging wind probability (0..=90, 5% step; supports March 2026 SPC 75%/90% wind tiers!)
     let mut wind_raw = spc.wind_prob as f64;
     if peak_gust >= 58.0 && conv_active {
         wind_raw = wind_raw.max(45.0);
@@ -2857,18 +2855,15 @@ pub fn calibrate_severe_scores(
     } else if conv_active && peak_cape >= 1000.0 {
         wind_raw = wind_raw.max(5.0);
     }
-    if spc.wind_sig {
-        wind_raw = (wind_raw * 1.2).min(90.0);
-    }
-    let wind_p = quantize_5pct(wind_raw);
-    let wind_sig = if wind_p >= 5 && (spc.wind_sig || (conv_active && peak_gust >= 58.0)) {
-        1
+    let wind_p = quantize_5pct(wind_raw.min(90.0));
+    let wind_sig = if wind_p >= 5 {
+        spc.wind_sig.max(if conv_active && peak_gust >= 58.0 { 1 } else { 0 }).min(3)
     } else {
         0
     };
     let wind_i = severe_risk_level_5(wind_p, wind_sig, false);
 
-    // Hail probability (0..=90, 5% step)
+    // Hail probability (0..=60, 5% step — official SPC hail max is 60%)
     let mut hail_raw = spc.hail_prob as f64;
     let favorable_hail_frz = min_frz_ft <= 12500.0;
     if conv_active && peak_cape >= 2000.0 && favorable_hail_frz {
@@ -2878,14 +2873,11 @@ pub fn calibrate_severe_scores(
     } else if conv_active && peak_cape >= 650.0 {
         hail_raw = hail_raw.max(5.0);
     }
-    if spc.hail_sig {
-        hail_raw = (hail_raw * 1.2).min(90.0);
-    }
-    let hail_p = quantize_5pct(hail_raw);
-    let hail_sig = if hail_p >= 5
-        && (spc.hail_sig || (conv_active && peak_cape >= 2000.0 && favorable_hail_frz))
-    {
-        1
+    let hail_p = quantize_5pct(hail_raw.min(60.0));
+    let hail_sig = if hail_p >= 5 {
+        spc.hail_sig
+            .max(if conv_active && peak_cape >= 2000.0 && favorable_hail_frz { 1 } else { 0 })
+            .min(3)
     } else {
         0
     };

@@ -9,6 +9,7 @@ import type {
   LocationSpec,
   LongRangeResponse,
   PrecipMapResponse,
+  ProbSevereResponse,
   RadarMetaResponse,
   RadarNowcastResponse,
   RadarScansResponse,
@@ -218,6 +219,7 @@ export const api = {
   radarNowcast: (bypassCache = false) =>
     getJson<RadarNowcastResponse>('/api/radar/nowcast', bypassCache),
   goes: (bypassCache = false) => getJson<GoesResponse>('/api/goes', bypassCache),
+  probSevere: (bypassCache = false) => getJson<ProbSevereResponse>('/api/probsevere', bypassCache),
   radarScans: (site: string, frames: number) =>
     getJson<RadarScansResponse>(
       `/api/radar/scans?site=${encodeURIComponent(site)}&frames=${frames}`

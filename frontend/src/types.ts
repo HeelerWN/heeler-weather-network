@@ -1016,3 +1016,33 @@ export interface SpaceWeatherResponse {
   sun_suvi_131_url: string;
   data_source_note: string;
 }
+
+export interface ProbSevereCell {
+  id: string;
+  lat: number;
+  lon: number;
+  prob_severe: number;
+  prob_tor: number;
+  prob_hail: number;
+  prob_wind: number;
+  mesh_in: number;
+  max_llaz_e3: number;
+  comp_ref_dbz: number;
+  flash_rate: number;
+  lightning_jump: boolean;
+  motion_east_ms: number;
+  motion_south_ms: number;
+  geometry: any;
+}
+
+export interface ProbSevereResponse {
+  product: string;
+  valid_time: string;
+  fetched_at: string;
+  total_conus_cells: number;
+  domain_cells: ProbSevereCell[];
+  max_prob_severe: number;
+  max_prob_tor: number;
+  max_prob_hail: number;
+  max_prob_wind: number;
+}

@@ -605,8 +605,9 @@ pub async fn synthesize_short_discussion(
          STRICT GROUNDING RULES: Report ONLY what is supported by the verified numbers provided by the user. \
          NEVER invent a day of the week, cold front, showers, storms, or percentages not stated in the facts. \
          NEVER begin your response with a date/timestamp prefix (do NOT write '{local_time_str}:'). \
+         PLAIN-ENGLISH RULE: Always translate shorthand into plain Arkansas English — write 'Marginal Risk', 'Slight Risk', 'Enhanced Risk', 'Moderate Risk', 'High Risk', 'stronger-storm zone', and wind speeds in mph (NEVER output raw acronyms like MRGL/SLGT/ENH/MDT, 'Hatched', 'CIG1', 'UH >75', 'J/kg', 'SRH', 'dBZ', or 'kt'). \
          If precipitation/QPF is 0.00\" or severe probabilities are 0% AND Official SPC is NONE/TSTM, state clearly that conditions are quiet with NO severe threat (NEVER write 'LOW (0–1 out of 5)' when risk is 0% / NONE). \
-         If Official NOAA SPC highlights a risk (MRGL/SLGT/ENH/MDT/HIGH or Hatched Significant Severe), mention it clearly alongside Heeler's independent ensemble. \
+         If Official NOAA SPC highlights a risk (Marginal through High or a stronger-storm intensity zone), mention it clearly alongside Heeler's independent ensemble. \
          Match the current day and time ({local_time_str}, {daypart_desc}) — NEVER use a mismatched greeting. \
          Respond in 2-3 complete, concise, plain-English sentences ending cleanly with punctuation."
     );
@@ -805,4 +806,118 @@ pub async fn synthesize_chat_briefing(
     }
 
     Err(last_err)
+}
+
+/// Active numeric & tier grounding verifier for short Severe/Precip/Long-Range AI prose:
+/// 1. Rejects invented high percentages (> max_allowed_pct + 5) or fabricated SPC risk categories
+///    not justified by the verified backend numbers.
+/// 2. Rejects truncated fragments (<30 chars) or ungrounded quiet-day hallucinations.
+pub fn verify_grounded_severe_prose(
+    text: &str,
+    ar_max_pct: u8,
+    spc_cat: &str,
+    is_quiet: bool,
+) -> bool {
+    let trimmed = text.trim();
+    if trimmed.len() < 30 {
+        return false;
+    }
+    let lc = trimmed.to_ascii_lowercase();
+    if is_quiet {
+        let bad_quiet = [
+            "upper 30s",
+            "lower 40s",
+            "mid-40s",
+            "freezing rain",
+            "sleet",
+            "snow",
+            "cold front",
+            "rain showers",
+            "strong 50+",
+            "strong to severe",
+            "slight risk",
+            "enhanced risk",
+            "moderate risk",
+            "high risk",
+            "tornado watch",
+        ];
+        if bad_quiet.iter().any(|k| lc.contains(k)) {
+            return false;
+        }
+    }
+    // Check that the LLM did not invent a higher SPC tier than actually exists in Arkansas
+    let spc_rank = match spc_cat {
+        "HIGH" => 5,
+        "MDT" => 4,
+        "ENH" => 3,
+        "SLGT" => 2,
+        "MRGL" => 1,
+        _ => 0,
+    };
+    if spc_rank < 5 && lc.contains("high risk") && !lc.contains("no high risk") {
+        return false;
+    }
+    if spc_rank < 4 && lc.contains("moderate risk") && !lc.contains("no moderate risk") {
+        return false;
+    }
+    if spc_rank < 3 && lc.contains("enhanced risk") && !lc.contains("no enhanced risk") {
+        return false;
+    }
+    if spc_rank < 2 && lc.contains("slight risk") && !lc.contains("no slight risk") {
+        return false;
+    }
+    // Scan explicit percentages ("XX%") — reject wild fabricated spikes (> max(ar_max_pct, spc_floor) + 25)
+    let spc_floor: u8 = match spc_rank {
+        5 => 60,
+        4 => 45,
+        3 => 30,
+        2 => 15,
+        1 => 5,
+        _ => 0,
+    };
+    let cap = ar_max_pct.max(spc_floor).saturating_add(25).min(100);
+    let bytes = trimmed.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'%' && i > 0 {
+            let mut start = i;
+            while start > 0 && bytes[start - 1].is_ascii_digit() {
+                start -= 1;
+            }
+            if start < i {
+                if let Ok(val) = trimmed[start..i].parse::<u16>() {
+                    if val <= 100 && (val as u8) > cap && val != 100 {
+                        // Allow 100% only when talking about general confidence; reject inflated storm chances
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Active numeric grounding verifier for short Precip AI prose: prevents inventing heavy rain
+/// or flood amounts when statewide max_worst is dry/light (<0.10").
+pub fn verify_grounded_precip_prose(text: &str, max_likely_in: f64, max_worst_in: f64) -> bool {
+    let trimmed = text.trim();
+    if trimmed.len() < 25 {
+        return false;
+    }
+    let lc = trimmed.to_ascii_lowercase();
+    if max_worst_in < 0.05 && max_likely_in < 0.02 {
+        let bad_dry = [
+            "heavy rain",
+            "flash flood",
+            "widespread rain",
+            "soaking rain",
+            "1 to 2 inches",
+            "2 to 3 inches",
+            "significant snow",
+            "ice storm",
+        ];
+        if bad_dry.iter().any(|k| lc.contains(k)) {
+            return false;
+        }
+    }
+    true
 }

@@ -18,11 +18,12 @@ pub struct SpcBundle {
 pub struct SpcPointRisk {
     pub category: String,
     pub torn_prob: u8,
-    pub torn_sig: bool,
+    /// Official March 2026 NOAA SPC Conditional Intensity Group (0 = None, 1 = CIG1/SIGN, 2 = CIG2, 3 = CIG3)
+    pub torn_sig: u8,
     pub wind_prob: u8,
-    pub wind_sig: bool,
+    pub wind_sig: u8,
     pub hail_prob: u8,
-    pub hail_sig: bool,
+    pub hail_sig: u8,
 }
 
 /// Fetches official NOAA SPC Day 1, Day 2, or Day 3 Convective Outlook GeoJSON layers.
@@ -672,11 +673,31 @@ pub fn evaluate_point(bundle: &SpcBundle, lat: f64, lon: f64) -> SpcPointRisk {
     risk
 }
 
-fn max_prob_in_fc(fc: &Value, lat: f64, lon: f64) -> (u8, bool) {
+fn parse_spc_cig_tier(label: &str, label2: &str) -> u8 {
+    let l1 = label.trim().to_ascii_uppercase();
+    let l2 = label2.trim().to_ascii_uppercase();
+    if l1.contains("CIG3") || l2.contains("CIG3") || l2.contains("INTENSITY GROUP 3") {
+        3
+    } else if l1.contains("CIG2") || l2.contains("CIG2") || l2.contains("INTENSITY GROUP 2") {
+        2
+    } else if l1.contains("CIG1")
+        || l2.contains("CIG1")
+        || l1 == "SIGN"
+        || l1.contains("CIG")
+        || l2.contains("CONDITIONAL INTENSITY")
+        || l2.contains("SIGNIFICANT")
+    {
+        1
+    } else {
+        0
+    }
+}
+
+fn max_prob_in_fc(fc: &Value, lat: f64, lon: f64) -> (u8, u8) {
     let mut max_p = 0u8;
-    let mut sig = false;
+    let mut max_cig = 0u8;
     let Some(feats) = fc.get("features").and_then(|v| v.as_array()) else {
-        return (0, false);
+        return (0, 0);
     };
     for f in feats {
         let Some(g) = f.get("geometry") else {
@@ -689,8 +710,13 @@ fn max_prob_in_fc(fc: &Value, lat: f64, lon: f64) -> (u8, bool) {
             .pointer("/properties/LABEL")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        if label.eq_ignore_ascii_case("SIGN") || label.contains("CIG") {
-            sig = true;
+        let label2 = f
+            .pointer("/properties/LABEL2")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let cig = parse_spc_cig_tier(label, label2);
+        if cig > 0 {
+            max_cig = max_cig.max(cig);
             continue;
         }
         if let Ok(frac) = label.parse::<f64>() {
@@ -709,7 +735,7 @@ fn max_prob_in_fc(fc: &Value, lat: f64, lon: f64) -> (u8, bool) {
             }
         }
     }
-    (max_p, sig)
+    (max_p, max_cig)
 }
 
 pub fn point_in_geojson_geometry(lat: f64, lon: f64, geom: &Value) -> bool {
@@ -1061,5 +1087,25 @@ LAT...LON   34509300 35509300 35509100 34509100 34509300
         assert_eq!(p_live, 15);
         assert_eq!(evaluate_extended_point(&fc_live, 34.75, -92.29), 15);
         assert_eq!(evaluate_extended_point(&fc_live, 40.0, -92.29), 0);
+    }
+
+    #[test]
+    fn parses_march_2026_spc_cig1_2_3_and_90pct_wind_tiers() {
+        let poly = json!({"type": "Polygon", "coordinates": [[[-94.0, 33.0], [-90.0, 33.0], [-90.0, 36.5], [-94.0, 36.5], [-94.0, 33.0]]]});
+        let fc = json!({
+            "type": "FeatureCollection",
+            "features": [
+                { "type": "Feature", "properties": { "DN": 75, "LABEL": "0.75" }, "geometry": poly },
+                { "type": "Feature", "properties": { "DN": 90, "LABEL": "0.90" }, "geometry": poly },
+                { "type": "Feature", "properties": { "LABEL": "CIG1", "LABEL2": "Conditional Intensity Group 1" }, "geometry": poly },
+                { "type": "Feature", "properties": { "LABEL": "CIG2", "LABEL2": "Conditional Intensity Group 2" }, "geometry": poly },
+                { "type": "Feature", "properties": { "LABEL": "CIG3", "LABEL2": "Conditional Intensity Group 3" }, "geometry": poly }
+            ]
+        });
+        let (p, cig) = max_prob_in_fc(&fc, 34.75, -92.29);
+        assert_eq!(p, 90);
+        assert_eq!(cig, 3);
+        assert_eq!(parse_spc_cig_tier("SIGN", ""), 1);
+        assert_eq!(parse_spc_cig_tier("cig2", ""), 2);
     }
 }

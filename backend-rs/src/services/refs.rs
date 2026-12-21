@@ -216,31 +216,31 @@ impl Refs3kmSnapshot {
             .unwrap_or_default();
         let status_note = if uh150 >= 10 || uh75 >= 20 {
             format!(
-                "Active 3 km supercell rotation corridor across Arkansas: peak UH >75 at {}% and UH >150 at {}%{}.",
+                "Active high-resolution supercell rotation corridor across Arkansas: {}% chance of strong rotating storms ({}% intense supercell signal){}.",
                 uh75, uh150, loc_tag
             )
         } else if uh25 >= 10 {
             format!(
-                "Isolated to scattered 3 km rotating storm cores signaled: peak UH >25 at {}%, >50 dBZ cores at {}%{}.",
+                "Isolated to scattered rotating storm cores signaled: {}% chance of rotating updrafts and {}% chance of heavy storm/hail cores{}.",
                 uh25, maxref50, loc_tag
             )
         } else if uh25 > 0 || uh75 > 0 || uh150 > 0 {
             format!(
-                "Low-probability 3 km rotating updraft signal across Arkansas: peak UH >25 at {}%, UH >75 at {}%{}.",
+                "Low-probability rotating storm signal across Arkansas: {}% chance of isolated rotating storms ({}% strong supercells){}.",
                 uh25, uh75, loc_tag
             )
         } else if maxref50 >= 25 {
             format!(
-                "Strong 3 km convective storm cores (>50 dBZ at {}%), with 0% rotating supercell updraft tracks signaled across Arkansas.",
+                "Strong thunderstorm cores signaled ({}% heavy core chance), with 0% organized rotating supercell tracks across Arkansas.",
                 maxref50
             )
         } else if hlcy200 >= 50 && cape1000 < 10 {
             format!(
-                "Strong low-level shear (0–3 km Helicity >200 at {}%), but insufficient storm-scale instability (CAPE >1000 at {}%) — 0% supercell tracks across Arkansas.",
+                "Strong low-level wind shear ({}% chance of strong spin), but insufficient storm fuel ({}% chance of strong instability) — 0% rotating storm tracks across Arkansas.",
                 hlcy200, cape1000
             )
         } else {
-            "Quiet 3 km storm-scale guidance: 0% rotating supercell updraft tracks across Arkansas.".into()
+            "Quiet high-resolution storm-scale guidance: 0% rotating supercell tracks across Arkansas.".into()
         };
 
         Some(RefsSevereSummary {

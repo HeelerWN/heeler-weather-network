@@ -74,6 +74,7 @@ interface NormalizedSpcFeature {
   tierHex: string;
   tierRgb: [number, number, number];
   isIntensity: boolean;
+  cigTier?: 1 | 2 | 3;
   polygons: GeoPolygonCoords[];
   rawFeature: any;
 }
@@ -92,6 +93,9 @@ function spcTierStyle(
     if (dn >= 5) return { hex: '#d97706', rgb: [217, 119, 6] };
     return { hex: '#22c55e', rgb: [34, 197, 94] };
   }
+  // March 3, 2026 NOAA SPC Wind / Hail scale (including new 75% & 90% Extreme Wind tiers!)
+  if (dn >= 90) return { hex: '#9333ea', rgb: [147, 51, 234] };
+  if (dn >= 75) return { hex: '#d946ef', rgb: [217, 70, 239] };
   if (dn >= 60) return { hex: '#f43f5e', rgb: [244, 63, 94] };
   if (dn >= 45) return { hex: '#ef4444', rgb: [239, 68, 68] };
   if (dn >= 30) return { hex: '#f97316', rgb: [249, 115, 22] };
@@ -135,15 +139,25 @@ function normalizeSpcFeatures(spcLayer: any, isTornado = false): NormalizedSpcFe
     if (polygons.length === 0) continue;
 
     if (isIntensity) {
-      const tag = /^CIG\d+$/i.test(labelStr)
-        ? `NWS Sig (${labelStr.toUpperCase()})`
-        : 'NWS Stronger Storms';
+      const upper = `${labelStr} ${label2Str}`.toUpperCase();
+      const cigTier: 1 | 2 | 3 = upper.includes('CIG3') || upper.includes('GROUP 3')
+        ? 3
+        : upper.includes('CIG2') || upper.includes('GROUP 2')
+        ? 2
+        : 1;
+      const cigStyle =
+        cigTier === 3
+          ? { tag: 'NWS Extreme Intensity (Tier 3)', hex: '#f472b6', rgb: [244, 114, 182] as [number, number, number] }
+          : cigTier === 2
+          ? { tag: 'NWS High-End Intensity (Tier 2)', hex: '#fde047', rgb: [253, 224, 71] as [number, number, number] }
+          : { tag: 'NWS Stronger Storms (Tier 1)', hex: '#f8fafc', rgb: [248, 250, 252] as [number, number, number] };
       out.push({
-        dn: rawDn > 0 ? rawDn : 1,
-        label: tag,
-        tierHex: '#e2e8f0',
-        tierRgb: [226, 232, 240],
+        dn: cigTier,
+        label: cigStyle.tag,
+        tierHex: cigStyle.hex,
+        tierRgb: cigStyle.rgb,
         isIntensity: true,
+        cigTier,
         polygons,
         rawFeature: f,
       });
@@ -460,35 +474,35 @@ function renderOfficialSpcPolygons(
     }).addTo(grp);
   }
 
-  // Optional NOAA SPC Conditional Intensity / Hatched (CIG1/CIG2/CIG3/SIGN) — crisp white-dotted outline only
+  // March 3, 2026 NOAA SPC Conditional Intensity Groups (CIG1 / CIG2 / CIG3) — distinct visual stroke per tier!
   if (intensityFeatures.length > 0) {
-    const intGeoJson = {
-      type: 'FeatureCollection',
-      features: intensityFeatures.map((f) => f.rawFeature),
-    } as any;
-    L.geoJSON(intGeoJson, {
-      pane: 'spcBorderPane',
-      interactive: false,
-      style: {
-        renderer: spcBorderRenderer,
-        color: '#090d16',
-        weight: 4.0,
-        opacity: 0.85,
-        fillOpacity: 0,
-      },
-    }).addTo(grp);
-    L.geoJSON(intGeoJson, {
-      pane: 'spcBorderPane',
-      interactive: false,
-      style: {
-        renderer: spcBorderRenderer,
-        color: '#f8fafc',
-        weight: 2.0,
-        dashArray: '3 5',
-        opacity: 0.95,
-        fillOpacity: 0,
-      },
-    }).addTo(grp);
+    for (const feat of intensityFeatures) {
+      const tier = feat.cigTier ?? 1;
+      const singleFc = { type: 'FeatureCollection', features: [feat.rawFeature] } as any;
+      L.geoJSON(singleFc, {
+        pane: 'spcBorderPane',
+        interactive: false,
+        style: {
+          renderer: spcBorderRenderer,
+          color: '#090d16',
+          weight: tier === 3 ? 5.2 : tier === 2 ? 4.6 : 4.0,
+          opacity: 0.90,
+          fillOpacity: 0,
+        },
+      }).addTo(grp);
+      L.geoJSON(singleFc, {
+        pane: 'spcBorderPane',
+        interactive: false,
+        style: {
+          renderer: spcBorderRenderer,
+          color: feat.tierHex,
+          weight: tier === 3 ? 3.2 : tier === 2 ? 2.6 : 2.0,
+          dashArray: tier === 3 ? '8 3 2 3' : tier === 2 ? '6 4 2 4' : '3 5',
+          opacity: 0.98,
+          fillOpacity: 0,
+        },
+      }).addTo(grp);
+    }
   }
 
   // Explicit floating Retina "NWS XX%" pill badge inside spcPillPane (probability bands first, then CIG/Hatched)
@@ -1423,7 +1437,10 @@ export function SeverePage({
       return m.rank > best.rank ? m : best;
     }, spcLevelMeta('NONE'));
 
-  const renderHazardLegend = (isTornado: boolean) => {
+  const renderHazardLegend = (hazardKind: 'tornado' | 'wind' | 'hail' | 'combined') => {
+    const isTornado = hazardKind === 'tornado';
+    const isWind = hazardKind === 'wind';
+    const isHail = hazardKind === 'hail';
     const spcItemsBoth = isTornado
       ? [
           { l: '2%', c: '#22c55e' },
@@ -1432,12 +1449,22 @@ export function SeverePage({
           { l: '15%', c: '#ef4444' },
           { l: '30%+', c: '#d946ef' },
         ]
+      : isWind
+      ? [
+          { l: '5%', c: '#4ade80' },
+          { l: '15%', c: '#facc15' },
+          { l: '30%', c: '#f97316' },
+          { l: '45%', c: '#ef4444' },
+          { l: '60%', c: '#f43f5e' },
+          { l: '75%', c: '#d946ef' },
+          { l: '90%', c: '#9333ea' },
+        ]
       : [
           { l: '5%', c: '#4ade80' },
           { l: '15%', c: '#facc15' },
           { l: '30%', c: '#f97316' },
           { l: '45%', c: '#ef4444' },
-          { l: '60%+', c: '#f43f5e' },
+          { l: '60%', c: '#f43f5e' },
         ];
     const spcItemsSolo = isTornado
       ? [
@@ -1447,26 +1474,44 @@ export function SeverePage({
           { l: '15% Moderate', c: '#ef4444' },
           { l: '30%+ High', c: '#d946ef' },
         ]
+      : isWind
+      ? [
+          { l: '5% Marginal', c: '#4ade80' },
+          { l: '15% Slight', c: '#facc15' },
+          { l: '30% Enhanced', c: '#f97316' },
+          { l: '45% Moderate', c: '#ef4444' },
+          { l: '60% High', c: '#f43f5e' },
+          { l: '75%–90% Extreme Wind', c: '#d946ef' },
+        ]
       : [
           { l: '5% Marginal', c: '#4ade80' },
           { l: '15% Slight', c: '#facc15' },
           { l: '30% Enhanced', c: '#f97316' },
           { l: '45% Moderate', c: '#ef4444' },
-          { l: '60%+ High', c: '#f43f5e' },
+          { l: '60% Max Hail', c: '#f43f5e' },
         ];
     return (
       <div className="space-y-1.5 text-[11px]">
         {compareMode !== 'spc' && (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <span className="font-semibold text-slate-700 dark:text-slate-200">Heeler Model (Cool Blue–Purple Fill):</span>
-            {[
-              { l: '5%', c: '#06b6d4' },
-              { l: '10–15%', c: '#3b82f6' },
-              { l: '20–30%', c: '#6366f1' },
-              { l: '35–45%', c: '#9333ea' },
-              { l: '50–60%', c: '#c026d3' },
-              { l: '65–90%', c: '#e879f9' },
-            ].map((x) => (
+            {(isHail
+              ? [
+                  { l: '5%', c: '#06b6d4' },
+                  { l: '10–15%', c: '#3b82f6' },
+                  { l: '20–30%', c: '#6366f1' },
+                  { l: '35–45%', c: '#9333ea' },
+                  { l: '50–60%', c: '#c026d3' },
+                ]
+              : [
+                  { l: '5%', c: '#06b6d4' },
+                  { l: '10–15%', c: '#3b82f6' },
+                  { l: '20–30%', c: '#6366f1' },
+                  { l: '35–45%', c: '#9333ea' },
+                  { l: '50–60%', c: '#c026d3' },
+                  { l: '65–90%', c: '#e879f9' },
+                ]
+            ).map((x) => (
               <span key={x.l} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
                 <span className="w-3 h-2.5 rounded-sm border border-white/40" style={{ background: x.c }} />
                 <span className="font-mono">{x.l}</span>
@@ -1483,6 +1528,10 @@ export function SeverePage({
               <strong className="text-pink-600 dark:text-pink-300">Pink Dash-Dot Outline (Heeler Sig):</strong>{' '}
               {isTornado
                 ? 'Heeler stronger-storm zone — higher chance of stronger EF2+ tornadoes.'
+                : isWind
+                ? 'Heeler stronger-storm zone — higher chance of 75+ mph damaging winds.'
+                : isHail
+                ? 'Heeler stronger-storm zone — higher chance of 2"+ hail.'
                 : 'Heeler stronger-storm zone — higher chance of 75+ mph wind or 2"+ hail.'}
             </span>
           </div>
@@ -1490,7 +1539,7 @@ export function SeverePage({
         {compareMode === 'overlay' && (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600 dark:text-slate-300">
             <span className="font-semibold text-slate-800 dark:text-white">
-              Official NWS SPC {isTornado ? 'Tornado ' : ''}(Dashed Outline + Inner Edge Ribbon):
+              Official NWS SPC {isTornado ? 'Tornado ' : isWind ? 'Wind ' : isHail ? 'Hail ' : ''}(Dashed Outline + Inner Edge Ribbon):
             </span>
             {spcItemsBoth.map((x) => (
               <span key={x.l} className="inline-flex items-center gap-1">
@@ -1503,7 +1552,7 @@ export function SeverePage({
         {(compareMode === 'spc' || compareMode === 'split') && (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <span className="font-semibold text-slate-700 dark:text-slate-200">
-              Official NWS SPC {isTornado ? 'Tornado ' : ''}{compareMode === 'split' ? '(Right Side of Slider):' : 'Risk:'}
+              Official NWS SPC {isTornado ? 'Tornado ' : isWind ? 'Wind ' : isHail ? 'Hail ' : ''}{compareMode === 'split' ? '(Right Side of Slider):' : 'Risk:'}
             </span>
             {spcItemsSolo.map((x) => (
               <span key={x.l} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
@@ -1515,25 +1564,33 @@ export function SeverePage({
         )}
         {compareMode !== 'heeler' && (
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-slate-600 dark:text-slate-300">
-            <span className="inline-flex items-center px-1.5 py-1 rounded bg-slate-900 border border-slate-700/80 shrink-0">
-              <span className="w-4 h-0 border-t-2 border-dotted border-white inline-block shrink-0" />
+            <span className="inline-flex items-center gap-1 px-1.5 py-1 rounded bg-slate-900 border border-slate-700/80 shrink-0">
+              <span className="w-3 h-0 border-t-2 border-dotted border-white inline-block" />
+              <span className="w-3 h-0 border-t-2 border-dashed border-yellow-300 inline-block" />
+              <span className="w-3 h-0 border-t-2 border-dashed border-pink-400 inline-block" />
             </span>
             <span>
-              <strong className="text-slate-800 dark:text-white">White Dotted Outline (NWS Stronger-Storm Zone / CIG):</strong>{' '}
+              <strong className="text-slate-800 dark:text-white">NWS Stronger-Storm Intensity Tiers (1–3):</strong>{' '}
               {isTornado
-                ? 'Official NWS SPC higher-intensity area — stronger EF2+ tornadoes possible.'
-                : 'Official NWS SPC higher-intensity area — significant severe (75+ mph wind or 2"+ hail) possible.'}
+                ? 'White = Tier 1 (stronger EF2+ possible) · Yellow = Tier 2 (high-end EF2–EF3+) · Pink = Tier 3 (violent tornado potential).'
+                : isWind
+                ? 'White = Tier 1 (75+ mph gusts) · Yellow = Tier 2 (widespread 75–85+ mph) · Pink = Tier 3 (extreme derecho gusts).'
+                : isHail
+                ? 'White = Tier 1 (2"+ hail) · Yellow = Tier 2 (2.5"+ hail) · Pink = Tier 3 (extreme giant hail).'
+                : 'White = Tier 1 · Yellow = Tier 2 · Pink = Tier 3 higher-end severe storm intensity.'}
             </span>
           </div>
         )}
         <p className="text-[10.5px] text-slate-500 dark:text-slate-400">
-          Percentages = chance of severe weather within 25 miles of any point (a 5%–10% tornado risk is serious, unlike a 10% rain chance).
+          Percentages = chance of severe weather within 25 miles of any point (separate from storm intensity tiers).
         </p>
       </div>
     );
   };
-  const legend = renderHazardLegend(false);
-  const tornadoLegend = renderHazardLegend(true);
+  const legend = renderHazardLegend('combined');
+  const windLegend = renderHazardLegend('wind');
+  const hailLegend = renderHazardLegend('hail');
+  const tornadoLegend = renderHazardLegend('tornado');
   const mapCompareSubtitle = (isDay3: boolean) =>
     compareMode === 'heeler'
       ? isDay3
@@ -2406,7 +2463,7 @@ export function SeverePage({
 
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
               <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
-                <RotateCw className={`w-3.5 h-3.5 ${(stormEnv.srh_0_1km ?? 0) >= 200 ? 'text-amber-500' : 'text-emerald-500'}`} /> Tornado Spin (SRH)
+                <RotateCw className={`w-3.5 h-3.5 ${(stormEnv.srh_0_1km ?? 0) >= 200 ? 'text-amber-500' : 'text-emerald-500'}`} /> Low-Level Spin
               </div>
               <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-white">
                 {effectiveDay === 1 && stormEnv.srh_0_1km != null
@@ -2682,7 +2739,7 @@ export function SeverePage({
                 renderOverlays={(map, grp) =>
                   renderSevereHazard(map, data.points, 'wind', data.spc_overlays.wind, compareMode, activeMds, refs, showRefs, grp)
                 }
-                legend={legend}
+                legend={windLegend}
               />
 
               <div className={viewMode === 'desktop' ? 'lg:col-span-2' : ''}>
@@ -2707,7 +2764,7 @@ export function SeverePage({
                   renderOverlays={(map, grp) =>
                     renderSevereHazard(map, data.points, 'hail', data.spc_overlays.hail, compareMode, activeMds, refs, showRefs, grp)
                   }
-                  legend={legend}
+                  legend={hailLegend}
                 />
               </div>
             </div>
@@ -2785,7 +2842,7 @@ export function SeverePage({
                         </div>
                       </div>
                       <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                        Peak CAPE: {p.peak_cape_jkg} J/kg · Peak Gust: {p.peak_gust_mph} mph
+                        Storm Fuel: {p.peak_cape_jkg.toLocaleString()} · Peak Gust: {p.peak_gust_mph} mph
                       </div>
                     </div>
                   ))}
@@ -2802,7 +2859,7 @@ export function SeverePage({
                       <th className="px-4 py-2.5">Tornado (Prob / Level)</th>
                       <th className="px-4 py-2.5">Wind (Prob / Level)</th>
                       <th className="px-4 py-2.5">Hail (Prob / Level)</th>
-                      <th className="px-4 py-2.5">Peak CAPE / Gust</th>
+                      <th className="px-4 py-2.5">Storm Fuel / Gust</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -2847,7 +2904,7 @@ export function SeverePage({
                           )}
                         </td>
                         <td className="px-4 py-2 font-mono text-slate-500 dark:text-slate-400">
-                          {p.peak_cape_jkg} J/kg · {p.peak_gust_mph} mph
+                          {p.peak_cape_jkg.toLocaleString()} · {p.peak_gust_mph} mph
                         </td>
                       </tr>
                     ))}

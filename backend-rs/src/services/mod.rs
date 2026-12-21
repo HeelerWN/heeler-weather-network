@@ -10,6 +10,7 @@ pub mod microclimate;
 pub mod ml_mos;
 pub mod nowcast;
 pub mod nws;
+pub mod probsevere;
 pub mod radar;
 pub mod rag;
 pub mod raob;

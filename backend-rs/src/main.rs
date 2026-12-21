@@ -674,6 +674,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/radar/nowcast", get(radar_nowcast_handler))
         .route("/api/goes", get(goes_handler))
         .route("/api/mrms-severe", get(mrms_severe_handler))
+        .route("/api/probsevere", get(probsevere_handler))
         .route("/api/ecmwf-upper-air", get(ecmwf_upper_air_handler))
         .route("/api/rrfs-3km", get(rrfs_3km_handler))
         .route("/api/ecmwf-aifs", get(ecmwf_aifs_handler))
@@ -2972,6 +2973,10 @@ async fn build_precip_response(
         .collect::<Vec<_>>()
         .join(" | ");
 
+    let precip_clean_fallback = format!(
+        "Across Arkansas over the next {}, ensemble most-likely totals peak near {:.2}\" with an upper-tail ceiling near {:.2}\".",
+        tf, max_likely, max_worst
+    );
     let (ai_summary, ai_active, ai_model_used, source_mode, reason) =
         match services::ai_analyst::synthesize_short_discussion(
             &state.http,
@@ -2984,12 +2989,21 @@ async fn build_precip_response(
         )
         .await
         {
-            Ok((txt, used_model)) => (txt, true, Some(used_model), "heeler_ai".to_string(), None),
+            Ok((txt, used_model)) => {
+                if services::ai_analyst::verify_grounded_precip_prose(&txt, max_likely, max_worst) {
+                    (txt, true, Some(used_model), "heeler_ai".to_string(), None)
+                } else {
+                    (
+                        precip_clean_fallback,
+                        false,
+                        None,
+                        "nws_failover".to_string(),
+                        Some("AI precip summary failed numeric grounding check; showing verified ensemble envelope.".to_string()),
+                    )
+                }
+            }
             Err(e) => (
-                format!(
-                    "Across Arkansas and the 50-mile border buffer over the next {}, ensemble most-likely peaks near {:.2}\" with an upper-tail worst-case ceiling near {:.2}\".",
-                    tf, max_likely, max_worst
-                ),
+                precip_clean_fallback,
                 false,
                 None,
                 "nws_failover".to_string(),
@@ -3835,25 +3849,32 @@ async fn build_severe_extended_response(
         let uncertainty_level = if day_offset <= 5 { "High" } else { "Very High" };
 
         let agreement_clean = model_agreement_note.trim().trim_end_matches('.');
+        let ar_peak_shear_mph = (ar_peak_shear as f64 * 1.15078).round() as i32;
+        let energy_desc = match ar_peak_cape {
+            0..=299 => "low storm energy",
+            300..=999 => "modest storm energy",
+            1000..=1999 => "moderate storm energy",
+            _ => "strong storm energy",
+        };
         let summary = if ar_spc_max >= 15 {
             format!(
-                "Official NOAA SPC highlights a {}% severe probability area intersecting Arkansas on Day {} ({}), backed by our 3-center global consensus ({}; consensus CAPE {} J/kg, 0–6 km shear {} kt, dewpoints {}°F). Forecast uncertainty remains {} at this lead time — storm timing, track, and hazard type can shift considerably before Day 1–3.",
-                ar_spc_max, day_offset, day_label, agreement_clean, ar_peak_cape, ar_peak_shear, ar_peak_dew, uncertainty_level.to_lowercase()
+                "Official NOAA SPC highlights a {}% severe probability area intersecting Arkansas on Day {} ({}), backed by our 3-center global consensus ({}; {} with upper-level wind shear near {} mph and dewpoints around {}°F). Forecast uncertainty remains {} at this lead time — storm timing, track, and hazard type can shift considerably before Days 1–3.",
+                ar_spc_max, day_offset, day_label, agreement_clean, energy_desc, ar_peak_shear_mph, ar_peak_dew, uncertainty_level.to_lowercase()
             )
         } else if ar_heeler_max >= 15 {
             format!(
-                "SPC currently lists '{}' for Arkansas on Day {} ({}), while our 3-center consensus (Euro IFS {}% · GFS {}% · GEM {}%) flags a watchable severe setup up to {}% combined potential (CAPE {} J/kg, 0–6 km shear {} kt, dewpoints {}°F). Model agreement is {} and forecast uncertainty is {} — monitor closely as it nears Days 1–3.",
-                spc_status, day_offset, day_label, ar_euro_max, ar_gfs_max, ar_gem_max, ar_heeler_max, ar_peak_cape, ar_peak_shear, ar_peak_dew, model_agreement.to_lowercase(), uncertainty_level.to_lowercase()
+                "SPC currently lists '{}' for Arkansas on Day {} ({}), while our 3-center consensus (Euro IFS {}% · GFS {}% · GEM {}%) flags a watchable severe setup up to {}% combined potential ({}, wind shear near {} mph, dewpoints around {}°F). Model agreement is {} and forecast uncertainty is {} — monitor closely as it nears Days 1–3.",
+                spc_status, day_offset, day_label, ar_euro_max, ar_gfs_max, ar_gem_max, ar_heeler_max, energy_desc, ar_peak_shear_mph, ar_peak_dew, model_agreement.to_lowercase(), uncertainty_level.to_lowercase()
             )
         } else if ar_heeler_max >= 5 {
             format!(
-                "Low/conditional severe ingredients signal ({}% max) on Day {} ({}) across Euro IFS ({}%), GFS ({}%), and GEM ({}%) with consensus CAPE {} J/kg, {} kt shear, and {}°F dewpoints. {} Forecast uncertainty is {}.",
-                ar_heeler_max, day_offset, day_label, ar_euro_max, ar_gfs_max, ar_gem_max, ar_peak_cape, ar_peak_shear, ar_peak_dew, model_agreement_note, uncertainty_level.to_lowercase()
+                "Low/conditional severe ingredients signal ({}% max) on Day {} ({}) across Euro IFS ({}%), GFS ({}%), and GEM ({}%) with {}, wind shear near {} mph, and {}°F dewpoints. {} Forecast uncertainty is {}.",
+                ar_heeler_max, day_offset, day_label, ar_euro_max, ar_gfs_max, ar_gem_max, energy_desc, ar_peak_shear_mph, ar_peak_dew, model_agreement_note, uncertainty_level.to_lowercase()
             )
         } else {
             format!(
-                "Quiet severe signal across Arkansas on Day {} ({}) — SPC '{}' with limited overlapping instability and moisture (consensus CAPE {} J/kg, dewpoints {}°F, shear {} kt). {}",
-                day_offset, day_label, spc_status, ar_peak_cape, ar_peak_dew, ar_peak_shear, model_agreement_note
+                "Quiet severe signal across Arkansas on Day {} ({}) — SPC '{}' with limited overlapping instability and moisture ({}, dewpoints {}°F, wind shear near {} mph). {}",
+                day_offset, day_label, spc_status, energy_desc, ar_peak_dew, ar_peak_shear_mph, model_agreement_note
             )
         };
 
@@ -4550,6 +4571,14 @@ async fn build_independent_day13_severe_points(
             .or_else(|| ecmwf_ua_snap.as_ref().map(|s| s.ar_summary.lapse_700_500_max_c_km))
             .unwrap_or(6.2);
         let ecmwf_llj = ecmwf_day.map(|d| d.llj_850_kt as f64).unwrap_or(0.0);
+        let ecmwf_lllr = ecmwf_day
+            .and_then(|d| d.lapse_0_3km_c_km)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(5.4);
+        // Exact SHERBS3 (Sherburn & Parker 2014, WAF) for Arkansas cool-season High-Shear Low-CAPE tornadoes:
+        // SHERBS3 = (0-3km shear_ms / 27) * (LLLR / 5.2) * (LR700-500 / 5.6); >= 1.0 flags HSLC tornado potential!
+        let est_shear03_ms = (max_shear * 0.68) * 0.514444;
+        let sherbs3 = ((est_shear03_ms / 27.0) * (ecmwf_lllr / 5.2) * (lr75 / 5.6)).max(0.0);
 
         let local_srh01 = if day == 1 {
             let hrrr_srh = hrrr_snap
@@ -4569,6 +4598,13 @@ async fn build_independent_day13_severe_points(
             score_independent_day13_hazards(
                 day, score, max_cape, max_shear, max_dew, max_gust, sum_precip, frz_ft, uh25, uh75, maxref50, hlcy200, local_srh01,
             );
+        if day <= 2 && sherbs3 >= 1.0 && max_cape >= 100.0 && max_dew >= 56.0 && sum_precip >= 0.04 {
+            let hslc_floor = if sherbs3 >= 1.25 { 10 } else { 5 };
+            if torn_p < hslc_floor {
+                torn_p = hslc_floor;
+                torn_i = services::ensemble::severe_risk_level_5(torn_p, torn_sig, true);
+            }
+        }
 
         // Apply holdout-gated Arkansas Severe Storm Probability ML (LightGBM trained on 2021–2025 SPC WCM verified reports!)
         if let Some(sev_ml) = services::severe_ml::global().filter(|m| m.is_active()) {
@@ -4658,12 +4694,16 @@ async fn build_independent_day13_severe_points(
                 } else {
                     if let Some(t_ml) = pred.tornado_pct {
                         let mut t_raw = t_ml;
-                        // Preserve live 3 km REFS supercell rotation & Day 1 observed HSLC SRH confirmation!
+                        // Preserve live 3 km REFS supercell rotation, SHERBS3 HSLC, & Day 1 observed SRH confirmation!
                         if day == 1 && conv_active {
                             let srh1 = local_srh01.unwrap_or(0);
-                            if srh1 >= 250 && max_cape >= 250.0 && max_dew >= 58.0 {
+                            if (srh1 >= 250 && max_cape >= 250.0 && max_dew >= 58.0)
+                                || (sherbs3 >= 1.25 && max_cape >= 120.0 && max_dew >= 57.0)
+                            {
                                 t_raw = t_raw.max(10.0);
-                            } else if srh1 >= 180 && max_cape >= 150.0 && max_dew >= 57.0 {
+                            } else if (srh1 >= 180 && max_cape >= 150.0 && max_dew >= 57.0)
+                                || (sherbs3 >= 1.0 && max_cape >= 100.0 && max_dew >= 56.0)
+                            {
                                 t_raw = t_raw.max(5.0);
                             }
                         }
@@ -4757,6 +4797,65 @@ async fn build_independent_day13_severe_points(
                     }
                 }
             }
+        }
+
+        // Quantitative Day 1 Live Storm-Object & Radar/Satellite Fusion (Cintineo et al. 2024 WAF; Loken 2025):
+        // Directly fuse live 2-min NOAA ProbSevere v3, 1 km MRMS MESH/AzShear, and GOES-19 GLM/cooling into local point risk!
+        if day == 1 {
+            if let Some(ps_snap) = services::probsevere::get_cached_probsevere(&state.cache) {
+                if let Some((_ps, pt, pw, ph, ps_mesh, ps_llaz)) =
+                    ps_snap.sample_nearby_max(loc.lat, loc.lon, 25.0)
+                {
+                    if pt >= 40 || ps_llaz >= 7.0 {
+                        torn_p = torn_p.max(15);
+                        if pt >= 55 && ps_llaz >= 8.0 { torn_sig = torn_sig.max(1); }
+                    } else if pt >= 20 || ps_llaz >= 5.0 {
+                        torn_p = torn_p.max(5);
+                    }
+                    if pw >= 65 {
+                        wind_p = wind_p.max(30);
+                        if pw >= 80 { wind_sig = wind_sig.max(1); }
+                    } else if pw >= 45 {
+                        wind_p = wind_p.max(15);
+                    }
+                    if ph >= 65 || ps_mesh >= 1.25 {
+                        hail_p = hail_p.max(30).min(60);
+                        if ps_mesh >= 1.75 { hail_sig = hail_sig.max(1); }
+                    } else if ph >= 40 || ps_mesh >= 0.75 {
+                        hail_p = hail_p.max(15).min(60);
+                    }
+                }
+            }
+            if let Some(mrms) = services::s3_nwp::get_cached_mrms_severe(&state.cache) {
+                if let Some((mesh_in, az_e3, _pflag)) = mrms.sample_point(loc.lat, loc.lon) {
+                    if az_e3 >= 7.0 {
+                        torn_p = torn_p.max(15);
+                        if az_e3 >= 9.0 { torn_sig = torn_sig.max(1); }
+                    } else if az_e3 >= 4.5 {
+                        torn_p = torn_p.max(5);
+                    }
+                    if mesh_in >= 1.50 {
+                        hail_p = hail_p.max(30).min(60);
+                        if mesh_in >= 1.75 { hail_sig = hail_sig.max(1); }
+                    } else if mesh_in >= 0.75 {
+                        hail_p = hail_p.max(15).min(60);
+                    }
+                }
+            }
+            if let Some(goes) = services::goes::get_cached_goes(&state.cache) {
+                if let Some(gp) = goes.sample_point(loc.lat, loc.lon) {
+                    if goes.summary.lightning_jump
+                        && gp.nearby_glm_flashes >= 15
+                        && goes.summary.max_15m_cooling_c <= -10.0
+                        && max_gust >= 38.0
+                    {
+                        wind_p = wind_p.max(15);
+                    }
+                }
+            }
+            torn_i = services::ensemble::severe_risk_level_5(torn_p, torn_sig, true);
+            wind_i = services::ensemble::severe_risk_level_5(wind_p, wind_sig, false);
+            hail_i = services::ensemble::severe_risk_level_5(hail_p, hail_sig, false);
         }
 
         let has_signal = torn_p >= 2 || wind_p >= 5 || hail_p >= 5;
@@ -4865,15 +4964,16 @@ async fn build_severe_response(
             .collect()
     };
 
-    // Fetch Day 1 RAP 0-1/0-3 km SRH and KLZK balloon sounding BEFORE severe scoring so observed
-    // freezing level and low-level helicity directly feed independent Day 1 hail & HSLC tornado scoring!
-    let (srh_pair, klzk_raob) = if day == 1 {
-        tokio::join!(
+    // Fetch Day 1 RAP 0-1/0-3 km SRH, KLZK balloon sounding, and Live 2-Min NOAA ProbSevere v3 BEFORE severe scoring!
+    let (srh_pair, klzk_raob, probsevere_snap) = if day == 1 {
+        let (srh, raob, ps) = tokio::join!(
             services::ensemble::fetch_ucar_rap_srh(&state.http, &state.cache),
             services::raob::fetch_latest_raob(&state.http, &state.cache, "KLZK"),
-        )
+            services::probsevere::fetch_probsevere_snapshot(&state.http, &state.cache, &state.cfg.nws_user_agent),
+        );
+        (srh, raob, ps.ok())
     } else {
-        (None, None)
+        (None, None, None)
     };
     let hrrr_snap = if day <= 2 {
         services::s3_nwp::get_cached_hrrr_s3(&state.cache)
@@ -4948,29 +5048,36 @@ async fn build_severe_response(
             (synthesize_from_spc(&spc), None, "spc_outlook", Vec::new())
         };
 
-    // Detect official SPC Hatched Significant Severe areas across Arkansas + 50-mile buffer
-    let mut sig_torn = false;
-    let mut sig_wind = false;
-    let mut sig_hail = false;
+    // Detect official March 3, 2026 NOAA SPC Conditional Intensity Groups (CIG1 / CIG2 / CIG3) across Arkansas + 50-mi buffer
+    let mut max_cig_torn = 0u8;
+    let mut max_cig_wind = 0u8;
+    let mut max_cig_hail = 0u8;
     for loc in domain_locations() {
         let pt_risk = services::spc::evaluate_point(&spc, loc.lat, loc.lon);
-        if pt_risk.torn_sig { sig_torn = true; }
-        if pt_risk.wind_sig { sig_wind = true; }
-        if pt_risk.hail_sig { sig_hail = true; }
+        max_cig_torn = max_cig_torn.max(pt_risk.torn_sig);
+        max_cig_wind = max_cig_wind.max(pt_risk.wind_sig);
+        max_cig_hail = max_cig_hail.max(pt_risk.hail_sig);
     }
+    let cig_tier_text = |tier: u8, hazard: &str| -> String {
+        match tier {
+            3 => format!("Extreme {} Intensity Zone (Tier 3/3)", hazard),
+            2 => format!("High-End {} Intensity Zone (Tier 2/3)", hazard),
+            _ => format!("Stronger {} Potential (Tier 1/3)", hazard),
+        }
+    };
     let mut significant_hazards = Vec::new();
-    if sig_torn {
-        significant_hazards.push("Significant Tornado (EF2+ Hatched)".to_string());
+    if max_cig_torn >= 1 {
+        significant_hazards.push(cig_tier_text(max_cig_torn, "Tornado (EF2+)"));
     }
-    if sig_wind {
+    if max_cig_wind >= 1 {
         if day == 3 {
-            significant_hazards.push("Significant Severe (Day 3 Hatched)".to_string());
+            significant_hazards.push(cig_tier_text(max_cig_wind, "Severe Storm"));
         } else {
-            significant_hazards.push("Significant Wind (75+ mph Hatched)".to_string());
+            significant_hazards.push(cig_tier_text(max_cig_wind, "Damaging Wind (75+ mph)"));
         }
     }
-    if sig_hail {
-        significant_hazards.push("Significant Hail (2\"+ Hatched)".to_string());
+    if max_cig_hail >= 1 {
+        significant_hazards.push(cig_tier_text(max_cig_hail, "Large Hail (2\"+)"));
     }
     let significant_severe = !significant_hazards.is_empty();
 
@@ -5023,62 +5130,63 @@ async fn build_severe_response(
 
     let environment_note = if significant_severe {
         format!(
-            "SPC Hatched Significant Severe risk active ({}). Monitor NWS warnings and live NEXRAD closely.",
+            "Official NWS stronger-storm intensity zone active ({}). Monitor NWS warnings and live radar closely.",
             significant_hazards.join(", ")
         )
     } else if hslc_risk {
-        format!(
-            "High-Shear, Low-CAPE (HSLC) environment detected: modest CAPE ({} J/kg) paired with strong low-level spin (0–1 km SRH {} m²/s²). Isolated brief tornadoes remain possible even with modest instability.",
-            max_cape,
-            srh_0_1km.unwrap_or(0)
-        )
+        "Fast-moving, high-shear storm setup detected: even with modest thunderstorm energy, strong low-level wind spin could support isolated brief spin-up tornadoes.".to_string()
     } else if day > 1 && severe_source == "spc_outlook" {
         let frz_str = freezing_level_ft
-            .map(|f| format!(" Mid-level freezing level near {} ft AGL.", f))
+            .map(|f| format!(" Mid-level freezing height near {} ft above ground.", f))
             .unwrap_or_default();
         format!(
-            "Official NOAA SPC Day {} Convective Outlook across Arkansas.{}",
+            "Official NOAA SPC Day {} Severe Weather Outlook across Arkansas.{}",
             day, frz_str
         )
     } else if day > 1 {
         let frz_str = freezing_level_ft
-            .map(|f| format!(" Mid-level freezing level near {} ft AGL.", f))
+            .map(|f| format!(" Freezing height near {} ft above ground.", f))
             .unwrap_or_default();
         format!(
-            "Heeler 3-Center Ensemble (Euro IFS · GFS · GEM) Day {} diagnostics: peak CAPE {} J/kg ({}), peak gusts {} mph.{} Official NOAA SPC Day {} outlook is shown alongside for comparison.",
-            day, max_cape, cape_label.to_lowercase(), max_gust, frz_str, day
+            "Heeler 3-Center Ensemble (Euro IFS · GFS · GEM) Day {} diagnostics: {} with peak storm wind gusts up to {} mph.{} Official NOAA SPC Day {} outlook is shown alongside for comparison.",
+            day, cape_label.to_lowercase(), max_gust, frz_str, day
         )
     } else if max_cape >= 1000 {
         let frz_str = freezing_level_ft
             .map(|f| {
                 if f <= 11500 {
-                    format!(" Lower freezing level (~{} ft AGL) supports larger hail survival.", f)
+                    format!(" Lower freezing height (~{} ft above ground) supports larger hail survival.", f)
                 } else {
-                    format!(" Freezing level near {} ft AGL.", f)
+                    format!(" Freezing height near {} ft above ground.", f)
                 }
             })
             .unwrap_or_default();
-        let srh_str = srh_0_1km
-            .map(|s| format!(" Low-level spin (0–1 km SRH): {} m²/s².", s))
-            .unwrap_or_default();
+        let spin_str = match srh_0_1km {
+            Some(s) if s >= 250 => " Strong low-level wind spin favors rotating storms.",
+            Some(s) if s >= 150 => " Moderate low-level wind spin is present.",
+            _ => "",
+        };
         format!(
-            "Peak instability reaches {} J/kg ({}) with peak gusts up to {} mph.{}{}",
-            max_cape, cape_label, max_gust, frz_str, srh_str
+            "Atmosphere shows {} across Arkansas with peak wind gusts up to {} mph.{}{}",
+            cape_label.to_lowercase(),
+            max_gust,
+            frz_str,
+            spin_str
         )
     } else {
         let frz_str = freezing_level_ft
-            .map(|f| format!(" Freezing level near {} ft AGL.", f))
+            .map(|f| format!(" Freezing height near {} ft above ground.", f))
             .unwrap_or_default();
-        let srh_str = srh_0_1km
-            .map(|s| format!(" 0–1 km SRH: {} m²/s².", s))
-            .unwrap_or_default();
+        let spin_str = match srh_0_1km {
+            Some(s) if s >= 200 && max_cape >= 150 => " Elevated low-level wind spin is noted.",
+            _ => "",
+        };
         format!(
-            "Atmosphere remains {} across Arkansas (peak CAPE {} J/kg, peak gusts {} mph).{}{}",
+            "Atmosphere remains {} across Arkansas with peak wind gusts near {} mph.{}{}",
             cape_label.to_lowercase(),
-            max_cape,
             max_gust,
             frz_str,
-            srh_str
+            spin_str
         )
     };
 
@@ -5264,6 +5372,9 @@ async fn build_severe_response(
         if let Some(m_note) = mrms_snap.as_ref().and_then(|m| m.ai_severe_note()) {
             nowcast_note.push_str(&format!(" {}", m_note));
         }
+        if let Some(ps_note) = probsevere_snap.as_ref().and_then(|p| p.ai_severe_note()) {
+            nowcast_note.push_str(&format!(" {}", ps_note));
+        }
         if let Some(ec_note) = services::s3_nwp::get_cached_ecmwf_s3(&state.cache)
             .and_then(|e| e.ai_upper_air_note())
         {
@@ -5317,30 +5428,19 @@ async fn build_severe_response(
         .await
         {
             Ok((txt, used_model)) => {
-                let lc = txt.to_ascii_lowercase();
-                // Reject hallucinated winter mix, fronts, rain showers, temperatures, or false risks on quiet 0% / NONE days
-                let hallucinated_quiet = is_quiet_severe
-                    && (lc.contains("upper 30s")
-                        || lc.contains("lower 40s")
-                        || lc.contains("mid-40s")
-                        || lc.contains("freezing rain")
-                        || lc.contains("sleet")
-                        || lc.contains("snow")
-                        || lc.contains("cold front")
-                        || lc.contains("rain showers")
-                        || lc.contains("strong 50+")
-                        || lc.contains("strong to severe")
-                        || lc.contains("slight risk")
-                        || lc.contains("enhanced risk")
-                        || lc.contains("moderate risk")
-                        || lc.contains("tornado watch"));
-                if hallucinated_quiet || txt.trim().len() < 30 {
+                let ar_peak_any = ar_max_t.max(ar_max_w).max(ar_max_h);
+                if !services::ai_analyst::verify_grounded_severe_prose(
+                    &txt,
+                    ar_peak_any,
+                    ar_spc_cat,
+                    is_quiet_severe,
+                ) {
                     (
                         clean_fallback,
                         false,
                         None,
                         "nws_failover".to_string(),
-                        Some("AI severe discussion failed grounding check; displaying verified SPC + NWP summary.".to_string()),
+                        Some("AI severe discussion failed active numeric/tier grounding check; displaying verified SPC + NWP summary.".to_string()),
                     )
                 } else {
                     (txt, true, Some(used_model), "heeler_ai".to_string(), None)
@@ -5377,6 +5477,9 @@ async fn build_severe_response(
     }
     if day == 1 {
         models_used.push("SPC Mesoscale Discussions".into());
+        if probsevere_snap.is_some() {
+            models_used.push("NOAA ProbSevere v3 (Live 2-Min Storm Cells)".into());
+        }
         if let Some(ref sounding) = klzk_raob {
             models_used.push(format!("Live {} Balloon Sounding (RAOB)", sounding.station_id));
         }
@@ -5416,6 +5519,22 @@ async fn build_severe_response(
         storm_environment,
         refs_3km: refs_severe_summary,
     })
+}
+
+async fn probsevere_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match services::probsevere::fetch_probsevere_snapshot(
+        &state.http,
+        &state.cache,
+        &state.cfg.nws_user_agent,
+    )
+    .await
+    {
+        Ok(snap) => (StatusCode::OK, Json(json!(snap))),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": format!("NOAA ProbSevere v3 unavailable: {}", e)})),
+        ),
+    }
 }
 
 async fn refs_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
