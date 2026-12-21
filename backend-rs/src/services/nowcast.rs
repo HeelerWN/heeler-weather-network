@@ -194,16 +194,32 @@ pub async fn fetch_radar_nowcast(cache: &CacheStore, data_dir: &str) -> Result<N
     .ok_or_else(|| anyhow!("backend/nowcast_worker.py not found"))?;
 
     let metrics_path = Path::new(data_dir).join("ar_nowcast_metrics.json");
-    let v2_promoted = std::fs::read_to_string(&metrics_path)
+    let metrics_ver = std::fs::read_to_string(&metrics_path)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .map(|v| {
-            v.get("version").and_then(|x| x.as_u64()).unwrap_or(1) >= 2
-                && v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false)
+        .and_then(|v| {
+            if v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false) {
+                v.get("version").and_then(|x| x.as_u64())
+            } else {
+                None
+            }
         })
-        .unwrap_or(false);
+        .unwrap_or(1);
 
-    let model_path = if v2_promoted {
+    let model_path = if metrics_ver >= 3 {
+        resolve_first_existing(
+            "HEELER_NOWCAST_MODEL",
+            &[
+                "/mnt/heeler-data/heeler-weather/training/models/ar_radar_nowcast_v3.pt",
+                "../training/models/ar_radar_nowcast_v3.pt",
+                "training/models/ar_radar_nowcast_v3.pt",
+                "/mnt/heeler-data/heeler-weather/training/models/ar_radar_nowcast_v2.pt",
+                "../training/models/ar_radar_nowcast_v2.pt",
+                "training/models/ar_radar_nowcast_v2.pt",
+                "/mnt/heeler-data/heeler-weather/training/models/ar_radar_nowcast_v1.pt",
+            ],
+        )
+    } else if metrics_ver >= 2 {
         resolve_first_existing(
             "HEELER_NOWCAST_MODEL",
             &[
@@ -256,7 +272,7 @@ pub async fn fetch_radar_nowcast(cache: &CacheStore, data_dir: &str) -> Result<N
         }
     };
 
-    let output = match tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output()).await {
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(75), cmd.output()).await {
         Ok(Ok(out)) => out,
         Ok(Err(e)) => {
             warn!("nowcast_worker.py spawn failed: {}", e);
@@ -266,11 +282,11 @@ pub async fn fetch_radar_nowcast(cache: &CacheStore, data_dir: &str) -> Result<N
             return Err(anyhow!("nowcast_worker.py spawn failed: {}", e));
         }
         Err(_) => {
-            warn!("nowcast_worker.py timed out after 45s (process killed)");
+            warn!("nowcast_worker.py timed out after 75s (process killed)");
             if let Some(stale) = bounded_stale() {
                 return Ok(stale);
             }
-            return Err(anyhow!("nowcast_worker.py timed out after 45s"));
+            return Err(anyhow!("nowcast_worker.py timed out after 75s"));
         }
     };
 

@@ -29,12 +29,15 @@ from ar_hubs import (
     DOM_NORTH,
     DOM_SOUTH,
     DOM_WEST,
+    RASTER_N,
+    build_or_load_grid_lut,
     build_or_load_hub_lut,
     decode_grib_message,
     finite_or_none,
     http_get_range,
     make_session,
     parse_idx,
+    write_ar_raster_bundle,
 )
 
 S3_BASE = "https://noaa-rtma-pds.s3.amazonaws.com"
@@ -132,16 +135,23 @@ def main() -> None:
     dpt_bytes = http_get_range(sess, grib_url, (dpt_rec["offset"], dpt_rec["end"]), timeout=20) if dpt_rec else None
 
     hub_lut_name = "rtma_2p5km_hubs_lut_v1.npz"
-    both_cached = (cache_dir / hub_lut_name).exists() and (cache_dir / f"rtma_2p5km_grid{GRID_N}_lut_v1.npz").exists()
+    g128_lut_name = f"rtma_2p5km_grid{RASTER_N}_lut_v1.npz"
+    all_cached = (
+        (cache_dir / hub_lut_name).exists()
+        and (cache_dir / f"rtma_2p5km_grid{GRID_N}_lut_v1.npz").exists()
+        and (cache_dir / g128_lut_name).exists()
+    )
 
-    t_vals, lats, lons = decode_grib_message(tmp_bytes, need_coords=not both_cached)
+    t_vals, lats, lons = decode_grib_message(tmp_bytes, need_coords=not all_cached)
     try:
         hub_idxs = build_or_load_hub_lut(cache_dir, hub_lut_name, lats, lons, len(t_vals))
         g32_idxs = build_or_load_grid32_lut(cache_dir, lats, lons, len(t_vals))
+        g128_idxs = build_or_load_grid_lut(cache_dir, g128_lut_name, lats, lons, len(t_vals), grid_n=RASTER_N)
     except Exception:
         t_vals, lats, lons = decode_grib_message(tmp_bytes, need_coords=True)
         hub_idxs = build_or_load_hub_lut(cache_dir, hub_lut_name, lats, lons, len(t_vals))
         g32_idxs = build_or_load_grid32_lut(cache_dir, lats, lons, len(t_vals))
+        g128_idxs = build_or_load_grid_lut(cache_dir, g128_lut_name, lats, lons, len(t_vals), grid_n=RASTER_N)
 
     d_vals = decode_grib_message(dpt_bytes, need_coords=False)[0] if dpt_bytes else None
 
@@ -150,6 +160,21 @@ def main() -> None:
 
     t_grid_f = _k_to_f(t_vals[g32_idxs])
     d_grid_f = _k_to_f(d_vals[g32_idxs]) if d_vals is not None else (t_grid_f - 10.0)
+
+    t_128_f = _k_to_f(t_vals[g128_idxs]).astype(np.float32)
+    d_128_f = (_k_to_f(d_vals[g128_idxs]) if d_vals is not None else (t_128_f - 10.0)).astype(np.float32)
+    try:
+        write_ar_raster_bundle(
+            cache_dir / "rasters" / "rtma_ar128.bin",
+            {
+                "model": "noaa_rtma_2p5km",
+                "analysis_utc": anl_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+            {"temp_f": t_128_f, "dewpoint_f": d_128_f},
+            grid_n=RASTER_N,
+        )
+    except Exception:
+        pass
 
     t_hub_f = _k_to_f(t_vals[hub_idxs])
     d_hub_f = _k_to_f(d_vals[hub_idxs]) if d_vals is not None else (t_hub_f - 10.0)

@@ -1,8 +1,21 @@
 {
-  "version": 2,
-  "arch": "multi_sensor_residual_v2",
+  "version": 3,
+  "arch": "multi_sensor_ensemble_v3",
   "goes_fused": true,
-  "trained_utc": "2026-12-17T06:03:44Z",
+  "ensemble_size": 3,
+  "ensemble_members": [
+    "M2_wide_severe_ci",
+    "M3_fss_ema",
+    "M0_v2_anchor"
+  ],
+  "ensemble_weights": [
+    0.4,
+    0.2,
+    0.4
+  ],
+  "core_sharp_alpha": 0.2,
+  "cpu_inference_ms": 204,
+  "trained_utc": "2026-12-21T04:07:26Z",
   "enabled": true,
   "train_days": 30,
   "val_days": 6,
@@ -17,9 +30,8 @@
   "train_sequences": 2121,
   "val_sequences": 241,
   "test_sequences": 236,
-  "params": 3000776,
-  "goes_fusion_params": 231824,
-  "gpu": "NVIDIA GeForce RTX 4060 Ti",
+  "params": 9179440,
+  "gpu": "NVIDIA GeForce RTX 4080",
   "persist": {
     "csi_20": 0.445,
     "csi_35": 0.158,
@@ -40,42 +52,54 @@
     "ci_recall_35": 0.3256,
     "ci_csi_35": 0.2054
   },
-  "heeler_ai": {
-    "csi_20": 0.6376,
+  "heeler_ai_v2": {
+    "csi_20": 0.6377,
     "csi_35": 0.2958,
     "csi_45": 0.0974,
-    "wet_mae_dbz": 9.4608,
+    "wet_mae_dbz": 9.4609,
     "ci_recall_35": 0.3178,
-    "ci_csi_35": 0.2131
+    "ci_csi_35": 0.2131,
+    "fss_35": 0.5865,
+    "fss_45": 0.3166
+  },
+  "heeler_ai": {
+    "csi_20": 0.6385,
+    "csi_35": 0.2986,
+    "csi_45": 0.0994,
+    "wet_mae_dbz": 9.4231,
+    "ci_recall_35": 0.3291,
+    "ci_csi_35": 0.2156,
+    "fss_35": 0.5883,
+    "fss_45": 0.3165
   },
   "lead_csi_20": [
-    0.7879,
-    0.727,
-    0.6773,
-    0.6432,
-    0.6077,
-    0.5792,
-    0.5513,
-    0.5277
+    0.7887,
+    0.7277,
+    0.6777,
+    0.6436,
+    0.6083,
+    0.5804,
+    0.5522,
+    0.5292
   ],
   "lead_csi_35": [
-    0.5066,
-    0.4131,
-    0.3425,
-    0.294,
-    0.2455,
-    0.2153,
-    0.1872,
-    0.1621
+    0.5098,
+    0.4185,
+    0.3496,
+    0.2996,
+    0.248,
+    0.2156,
+    0.1848,
+    0.1625
   ],
   "lead_csi_45": [
-    0.2231,
-    0.1611,
-    0.1101,
-    0.0867,
-    0.0631,
-    0.053,
-    0.045,
-    0.0373
+    0.2254,
+    0.1628,
+    0.111,
+    0.0874,
+    0.0651,
+    0.0533,
+    0.047,
+    0.0431
   ]
 }

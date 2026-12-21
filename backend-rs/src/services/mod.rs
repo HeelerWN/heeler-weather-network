@@ -1,4 +1,5 @@
 pub mod ai_analyst;
+pub mod ar_rasters;
 pub mod drought;
 pub mod ensemble;
 pub mod extras;
@@ -15,6 +16,7 @@ pub mod raob;
 pub mod rate_limit;
 pub mod refs;
 pub mod s3_nwp;
+pub mod severe_ml;
 pub mod solar;
 pub mod space_weather;
 pub mod spc;

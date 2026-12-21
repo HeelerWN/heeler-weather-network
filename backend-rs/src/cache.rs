@@ -121,8 +121,9 @@ impl CacheStore {
             PRAGMA busy_timeout = 5000;
             PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
-            PRAGMA cache_size = -4000;
-            PRAGMA wal_autocheckpoint = 250;
+            PRAGMA mmap_size = 536870912;
+            PRAGMA cache_size = -131072;
+            PRAGMA wal_autocheckpoint = 1000;
             PRAGMA journal_size_limit = 67108864;
             CREATE TABLE IF NOT EXISTS kv_cache (
                 key TEXT PRIMARY KEY,

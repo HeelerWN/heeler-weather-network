@@ -1,0 +1,11 @@
+[Unit]
+Description=Heeler Weather Network — Nightly Walk-Forward Accuracy Diagnostics Timer
+
+[Timer]
+OnCalendar=*-*-* 04:15:00
+RandomizedDelaySec=10min
+Persistent=true
+Unit=heeler-accuracy-diagnostics.service
+
+[Install]
+WantedBy=timers.target

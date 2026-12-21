@@ -1,0 +1,371 @@
+//! Pure-Rust Zero-Dependency Arkansas Severe Storm Probability ML Engine (LightGBM).
+//!
+//! Loads bit-exact IEEE-754 decision trees trained on 5 years (2021–2025) of official NOAA SPC WCM
+//! verified Arkansas Tornado / Damaging Wind / Large Hail reports paired with 12Z–12Z convective
+//! environments (`backend-rs/data/severe_ml_arkansas.json`).
+//!
+//! Strictly holdout-gated on unseen 2025 Arkansas severe weather: any head with `enabled: false`
+//! returns `None` so production seamlessly falls back to physics scoring.
+
+use serde::Deserialize;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use tracing::{info, warn};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum TreeNode {
+    Leaf {
+        v: f64,
+    },
+    Split {
+        f: usize,
+        t: f64,
+        l: Box<TreeNode>,
+        r: Box<TreeNode>,
+    },
+}
+
+impl TreeNode {
+    #[inline]
+    fn eval(&self, x: &[f64]) -> f64 {
+        let mut cur = self;
+        loop {
+            match cur {
+                TreeNode::Leaf { v } => return *v,
+                TreeNode::Split { f, t, l, r } => {
+                    let raw = x.get(*f).copied().unwrap_or(0.0);
+                    let val = if raw.is_finite() { raw } else { 0.0 };
+                    cur = if val <= *t { l } else { r };
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct CalibratedProbHead {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default = "default_one")]
+    cal_scale: f64,
+    #[serde(default)]
+    cal_bias: f64,
+    #[serde(default)]
+    trees: Vec<TreeNode>,
+}
+
+fn default_one() -> f64 {
+    1.0
+}
+
+impl CalibratedProbHead {
+    fn eval_prob_pct(&self, x: &[f64]) -> Option<f64> {
+        if !self.enabled || self.trees.is_empty() {
+            return None;
+        }
+        let raw_margin: f64 = self.trees.iter().map(|t| t.eval(x)).sum();
+        if !raw_margin.is_finite() {
+            return None;
+        }
+        let z = (self.cal_scale * raw_margin + self.cal_bias).clamp(-20.0, 20.0);
+        let p = (1.0 / (1.0 + (-z).exp())).clamp(0.0, 0.90);
+        Some(p * 100.0)
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SevereMlBundle {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub trained_utc: String,
+    #[serde(default)]
+    tornado_model: CalibratedProbHead,
+    #[serde(default)]
+    wind_model: CalibratedProbHead,
+    #[serde(default)]
+    hail_model: CalibratedProbHead,
+    #[serde(default)]
+    combined_model: CalibratedProbHead,
+}
+
+/// Exact 25-feature input matching `training/scripts/train_severe_ml_arkansas.py::SEVERE_FEATURES`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SevereMlInput {
+    pub physics_score: f64,
+    pub coinc_cape: f64,
+    pub max_cape: f64,
+    pub coinc_cin: f64,
+    pub coinc_shear06_kt: f64,
+    pub max_shear06_kt: f64,
+    pub coinc_llj850_kt: f64,
+    pub coinc_shear01_kt: f64,
+    pub coinc_veer_srh_proxy: f64,
+    pub coinc_dew_f: f64,
+    pub max_dew_f: f64,
+    pub coinc_gust_mph: f64,
+    pub max_gust_mph: f64,
+    pub coinc_precip_in: f64,
+    pub sum_precip_in: f64,
+    pub min_frz_ft: f64,
+    pub peak_ct_hour: usize,
+    pub day_of_year: u32,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SevereMlPrediction {
+    pub tornado_pct: Option<f64>,
+    pub wind_pct: Option<f64>,
+    pub hail_pct: Option<f64>,
+    pub combined_pct: Option<f64>,
+}
+
+impl SevereMlInput {
+    pub fn to_feature_vec(&self) -> [f64; 25] {
+        let cin_f = if self.coinc_cin <= -200.0 {
+            0.0
+        } else if self.coinc_cin >= -50.0 {
+            1.0
+        } else {
+            (200.0 + self.coinc_cin) / 150.0
+        };
+        let stp_proxy = ((self.coinc_cape / 1500.0)
+            * (self.coinc_shear06_kt.min(60.0) / 38.0)
+            * (self.coinc_shear01_kt.min(45.0) / 20.0)
+            * cin_f)
+            .max(0.0);
+        let hslc_proxy = (self.coinc_shear01_kt.min(50.0) * self.coinc_llj850_kt.min(65.0) / 600.0)
+            * ((self.coinc_dew_f - 50.0).max(0.0) / 15.0)
+            * if self.coinc_cape >= 100.0 { 1.0 } else { 0.3 };
+        let hail_proxy = ((self.coinc_cape / 1000.0)
+            * (self.coinc_shear06_kt.min(60.0) / 35.0)
+            * ((15500.0 - self.min_frz_ft).max(0.0) / 5000.0))
+            .max(0.0);
+
+        let hr_ang = 2.0 * std::f64::consts::PI * ((self.peak_ct_hour % 24) as f64 / 24.0);
+        let doy_ang = 2.0 * std::f64::consts::PI * (self.day_of_year as f64 / 365.25);
+
+        [
+            self.physics_score,
+            self.coinc_cape,
+            self.max_cape,
+            self.coinc_cin,
+            self.coinc_shear06_kt,
+            self.max_shear06_kt,
+            self.coinc_llj850_kt,
+            self.coinc_shear01_kt,
+            self.coinc_veer_srh_proxy,
+            self.coinc_dew_f,
+            self.max_dew_f,
+            self.coinc_gust_mph,
+            self.max_gust_mph,
+            self.coinc_precip_in,
+            self.sum_precip_in,
+            self.min_frz_ft,
+            stp_proxy,
+            hslc_proxy,
+            hail_proxy,
+            hr_ang.sin(),
+            hr_ang.cos(),
+            doy_ang.sin(),
+            doy_ang.cos(),
+            self.lat,
+            self.lon,
+        ]
+    }
+}
+
+pub struct SevereMlEngine {
+    bundle: Option<SevereMlBundle>,
+}
+
+static GLOBAL_SEVERE_ML: OnceLock<Arc<SevereMlEngine>> = OnceLock::new();
+
+impl SevereMlEngine {
+    pub fn load(data_dir: &str) -> Self {
+        let candidates = [
+            Path::new(data_dir).join("severe_ml_arkansas.json"),
+            Path::new("data/severe_ml_arkansas.json").to_path_buf(),
+            Path::new("backend-rs/data/severe_ml_arkansas.json").to_path_buf(),
+        ];
+        for path in candidates {
+            if !path.exists() {
+                continue;
+            }
+            match std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<SevereMlBundle>(&s).ok())
+            {
+                Some(b) if b.enabled => {
+                    info!(
+                        "Loaded Arkansas Severe Storm Probability ML v{} (trained {}, heads: torn={} wind={} hail={} comb={}) from {:?}",
+                        b.version,
+                        b.trained_utc,
+                        b.tornado_model.enabled,
+                        b.wind_model.enabled,
+                        b.hail_model.enabled,
+                        b.combined_model.enabled,
+                        path
+                    );
+                    return Self { bundle: Some(b) };
+                }
+                Some(_) => {
+                    warn!("Found {:?} but Severe ML bundle is disabled; using physics fallback.", path);
+                    return Self { bundle: None };
+                }
+                None => {
+                    warn!("Failed to parse {:?}; ignoring.", path);
+                }
+            }
+        }
+        Self { bundle: None }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.bundle.as_ref().map(|b| b.enabled).unwrap_or(false)
+    }
+
+    pub fn predict(&self, inp: &SevereMlInput) -> SevereMlPrediction {
+        let Some(ref b) = self.bundle else {
+            return SevereMlPrediction::default();
+        };
+        // Physical dry/arctic stability floor matching training (zero phantom risk when dewpoint < 46°F)
+        if inp.max_dew_f < 46.0 {
+            return SevereMlPrediction {
+                tornado_pct: b.tornado_model.enabled.then_some(0.0),
+                wind_pct: b.wind_model.enabled.then_some(0.0),
+                hail_pct: b.hail_model.enabled.then_some(0.0),
+                combined_pct: b.combined_model.enabled.then_some(0.0),
+            };
+        }
+        let x = inp.to_feature_vec();
+        SevereMlPrediction {
+            tornado_pct: b.tornado_model.eval_prob_pct(&x),
+            wind_pct: b.wind_model.eval_prob_pct(&x),
+            hail_pct: b.hail_model.eval_prob_pct(&x),
+            combined_pct: b.combined_model.eval_prob_pct(&x),
+        }
+    }
+}
+
+pub fn init(data_dir: &str) {
+    let eng = Arc::new(SevereMlEngine::load(data_dir));
+    let _ = GLOBAL_SEVERE_ML.set(eng);
+}
+
+pub fn global() -> Option<Arc<SevereMlEngine>> {
+    GLOBAL_SEVERE_ML.get().cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn severe_ml_tree_eval_and_dry_gate_work() {
+        let raw = r#"{
+            "version": 1,
+            "enabled": true,
+            "trained_utc": "2026-12-21T00:00:00Z",
+            "tornado_model": {
+                "enabled": true,
+                "cal_scale": 1.0,
+                "cal_bias": 0.0,
+                "trees": [{"f": 1, "t": 800.0, "l": {"v": -3.0}, "r": {"v": -1.5}}]
+            },
+            "wind_model": {"enabled": false, "trees": []},
+            "hail_model": {"enabled": false, "trees": []},
+            "combined_model": {"enabled": false, "trees": []}
+        }"#;
+        let bundle: SevereMlBundle = serde_json::from_str(raw).expect("valid severe ml json");
+        let eng = SevereMlEngine { bundle: Some(bundle) };
+
+        // Dry Arctic day -> strict 0%
+        let dry_inp = SevereMlInput {
+            coinc_cape: 1500.0,
+            max_dew_f: 35.0,
+            ..Default::default()
+        };
+        assert_eq!(eng.predict(&dry_inp).tornado_pct, Some(0.0));
+
+        // Active warm-sector supercell setup -> sigmoid(-1.5) ≈ 18.24%
+        let active_inp = SevereMlInput {
+            coinc_cape: 1500.0,
+            max_dew_f: 66.0,
+            coinc_dew_f: 65.0,
+            coinc_shear06_kt: 45.0,
+            coinc_shear01_kt: 24.0,
+            coinc_llj850_kt: 42.0,
+            min_frz_ft: 11000.0,
+            ..Default::default()
+        };
+        let pred = eng.predict(&active_inp);
+        let tp = pred.tornado_pct.expect("enabled tornado head");
+        assert!((tp - 18.24).abs() < 0.2, "expected ~18.24%, got {}", tp);
+        assert!(pred.wind_pct.is_none());
+    }
+
+    #[test]
+    fn real_arkansas_severe_ml_artifact_loads_and_separates_quiet_vs_supercell() {
+        let eng = SevereMlEngine::load("data");
+        assert!(eng.is_active(), "data/severe_ml_arkansas.json must load and be enabled");
+
+        let quiet = SevereMlInput {
+            coinc_cape: 0.0,
+            max_cape: 0.0,
+            coinc_dew_f: 28.0,
+            max_dew_f: 32.0,
+            coinc_shear06_kt: 18.0,
+            max_shear06_kt: 22.0,
+            min_frz_ft: 4500.0,
+            peak_ct_hour: 15,
+            day_of_year: 15,
+            lat: 34.7465,
+            lon: -92.2896,
+            ..Default::default()
+        };
+        let pq = eng.predict(&quiet);
+        assert_eq!(pq.tornado_pct, Some(0.0));
+        assert_eq!(pq.wind_pct, Some(0.0));
+        assert_eq!(pq.hail_pct, Some(0.0));
+        assert_eq!(pq.combined_pct, Some(0.0));
+
+        // Classic Little Rock April warm-sector supercell outbreak setup
+        let outbreak = SevereMlInput {
+            physics_score: 86.0,
+            coinc_cape: 2600.0,
+            max_cape: 3000.0,
+            coinc_cin: -20.0,
+            coinc_shear06_kt: 54.0,
+            max_shear06_kt: 58.0,
+            coinc_llj850_kt: 48.0,
+            coinc_shear01_kt: 32.0,
+            coinc_veer_srh_proxy: 480.0,
+            coinc_dew_f: 67.0,
+            max_dew_f: 69.0,
+            coinc_gust_mph: 46.0,
+            max_gust_mph: 52.0,
+            coinc_precip_in: 0.35,
+            sum_precip_in: 1.10,
+            min_frz_ft: 11200.0,
+            peak_ct_hour: 17,
+            day_of_year: 105,
+            lat: 34.7465,
+            lon: -92.2896,
+        };
+        let po = eng.predict(&outbreak);
+        let t = po.tornado_pct.expect("tornado head enabled");
+        let w = po.wind_pct.expect("wind head enabled");
+        let h = po.hail_pct.expect("hail head enabled");
+        let c = po.combined_pct.expect("combined head enabled");
+        assert!(t >= 5.0 && t <= 90.0, "expected elevated outbreak tornado prob >=5%, got {:.2}%", t);
+        assert!(w >= 10.0 && w <= 90.0, "expected elevated outbreak wind prob >=10%, got {:.2}%", w);
+        assert!(h >= 5.0 && h <= 90.0, "expected elevated outbreak hail prob >=5%, got {:.2}%", h);
+        assert!(c >= 15.0 && c <= 90.0, "expected elevated outbreak combined prob >=15%, got {:.2}%", c);
+    }
+}

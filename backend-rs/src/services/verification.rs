@@ -431,7 +431,7 @@ async fn log_head_to_head_forecasts(
                                 .map(|p| 0.55 * det_pop + 0.45 * p)
                                 .unwrap_or(det_pop)
                                 .clamp(0.0, 100.0);
-                            if let Some(nbm_d) = nbm_s3_snap
+                            if let Some(ref nbm_d) = nbm_s3_snap
                                 .as_ref()
                                 .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, target_date))
                             {
@@ -439,7 +439,7 @@ async fn log_head_to_head_forecasts(
                                     heeler_hi,
                                     heeler_lo,
                                     heeler_pop,
-                                    nbm_d,
+                                    nbm_d.as_ref(),
                                     &adaptive,
                                     d_idx,
                                 );

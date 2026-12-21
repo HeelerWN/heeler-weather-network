@@ -38,6 +38,9 @@ import numpy as np
 import requests
 from PIL import Image, ImageFilter
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ar_hubs import SHM_TMP_DIR, parallel_decode_subgrid_blobs
+
 _ECCODES_LOCK = threading.Lock()
 _HTTP_SESSION = requests.Session()
 _HTTP_SESSION.headers.update({"User-Agent": "HeelerWeatherNetwork/1.0 (https://heelerwn.com; admin@heelerwn.com)"})
@@ -138,7 +141,7 @@ def decode_grib_values(raw_bytes: bytes, need_coords: bool = False) -> Tuple[np.
             if hasattr(eccodes, "codes_new_from_message"):
                 gid = eccodes.codes_new_from_message(raw_bytes)
             else:
-                with tempfile.NamedTemporaryFile(suffix=".grib2") as tf:
+                with tempfile.NamedTemporaryFile(suffix=".grib2", dir=SHM_TMP_DIR) as tf:
                     tf.write(raw_bytes)
                     tf.flush()
                     with open(tf.name, "rb") as gf:
@@ -486,22 +489,30 @@ def main() -> None:
         add_task("asnow1_d2", "prob", "48", "ASNOW", "surface", "1-2 day", "prob >0.025:")
         add_task("asnow3_d2", "prob", "48", "ASNOW", "surface", "1-2 day", "prob >0.076:")
 
-    # Execute all byte-range downloads + decodes concurrently
-    fetched: Dict[str, np.ndarray] = {}
+    # Download all byte ranges concurrently in threads, then decode all GRIB2 messages in parallel across 8 Ryzen cores!
+    raw_items: List[Tuple[str, bytes]] = []
     failed_count = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
         futs = {
-            ex.submit(fetch_subgrid_record, gurl, entry, sub_flat_idx, expected_grid_size): key
+            ex.submit(http_get, gurl, (entry["offset"], entry["end"]), 20): key
             for (key, gurl, entry) in tasks
         }
         for fut in concurrent.futures.as_completed(futs):
             k = futs[fut]
             try:
-                fetched[k] = fut.result()
+                raw_items.append((k, fut.result()))
             except Exception as exc:
                 failed_count += 1
                 if failed_count <= 3:
-                    print(f"[refs_worker] subgrid fetch failed for {k}: {exc}", file=sys.stderr)
+                    print(f"[refs_worker] subgrid download failed for {k}: {exc}", file=sys.stderr)
+
+    fetched: Dict[str, np.ndarray] = parallel_decode_subgrid_blobs(
+        raw_items,
+        sub_flat_idx,
+        int(expected_grid_size or 0),
+        max_workers=8,
+    )
+    failed_count += max(0, len(raw_items) - len(fetched))
 
     if not tasks or len(fetched) < max(1, int(0.5 * len(tasks))):
         raise RuntimeError(

@@ -1,0 +1,23 @@
+[Unit]
+Description=Heeler Weather Network — Nightly Walk-Forward Accuracy & Drift Diagnostics
+After=network-online.target heeler-weather.service
+RequiresMountsFor=/mnt/heeler-data
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/HeelerWN/Desktop/HeelerWN AI systm
+Environment=HEELER_DATA_DIR=/mnt/heeler-data/heeler-weather/data
+ExecStart="/home/HeelerWN/Desktop/HeelerWN AI systm/training/.venv/bin/python" "/home/HeelerWN/Desktop/HeelerWN AI systm/training/scripts/backtest_accuracy.py"
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=300
+MemoryMax=4G
+TasksMax=64
+NoNewPrivileges=yes
+UMask=0077
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX

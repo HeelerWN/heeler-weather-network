@@ -28,12 +28,16 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ar_hubs import (
     AR_HUBS,
+    RASTER_N,
+    build_or_load_grid_lut,
     build_or_load_hub_lut,
     decode_grib_message,
     finite_or_none,
     http_get_range,
     make_session,
+    parallel_decode_grib_blobs,
     parse_idx,
+    write_ar_raster_bundle,
 )
 
 S3_BASE = "https://noaa-nbm-grib2-pds.s3.amazonaws.com"
@@ -167,7 +171,8 @@ def main() -> None:
     cyc_dt, base_url = discover_latest_nbm_cycle(sess)
     hh = cyc_dt.strftime("%H")
     lut_path_name = "nbm_conus_2p5km_hubs_lut_v1.npz"
-    lut_exists = (cache_dir / lut_path_name).exists()
+    grid_lut_name = f"nbm_conus_2p5km_grid{RASTER_N}_lut_v1.npz"
+    lut_exists = (cache_dir / lut_path_name).exists() and (cache_dir / grid_lut_name).exists()
 
     # Select exact 12-hour forecast steps landing on 00Z (TMAX) and 12Z (TMIN) out to ~168h (7 days)
     # Every 00Z file gives daytime TMAX (12Z-00Z) + daytime 12h PoP/QPF/Snow/TSTM/Gust;
@@ -232,14 +237,52 @@ def main() -> None:
     if not raw_blobs:
         raise RuntimeError("Failed to download NBM v4.3 byte-range messages")
 
-    # 3. Decode GRIB2 messages sequentially (ecCodes safe) and sample all 49 AR hubs
-    hub_idxs: Optional[np.ndarray] = None
-    decoded_count = 0
+    # 3. Bootstrap 49-hub & 128x128 Arkansas statewide raster LUTs on 1st message, then decode ALL remaining messages in parallel across 8 Ryzen cores!
+    sorted_items = sorted(raw_blobs.items())
+    first_key, first_blob = sorted_items[0]
+    vals0, lats0, lons0 = decode_grib_message(first_blob, need_coords=(not lut_exists))
+    try:
+        hub_idxs = build_or_load_hub_lut(cache_dir, lut_path_name, lats0, lons0, len(vals0))
+        grid_idxs = build_or_load_grid_lut(cache_dir, grid_lut_name, lats0, lons0, len(vals0), grid_n=RASTER_N)
+    except Exception:
+        vals0, lats0, lons0 = decode_grib_message(first_blob, need_coords=True)
+        hub_idxs = build_or_load_hub_lut(cache_dir, lut_path_name, lats0, lons0, len(vals0))
+        grid_idxs = build_or_load_grid_lut(cache_dir, grid_lut_name, lats0, lons0, len(vals0), grid_n=RASTER_N)
+
+    decoded_map: Dict[Tuple[int, str], Tuple[np.ndarray, Optional[np.ndarray]]] = {
+        first_key: (vals0[hub_idxs].copy(), vals0[grid_idxs].copy())
+    }
+    if len(sorted_items) > 1:
+        decoded_map.update(parallel_decode_grib_blobs(sorted_items[1:], hub_idxs, grid_idxs, max_workers=8))
+    decoded_count = len(decoded_map)
 
     # hub_id -> date_iso (America/Chicago) -> daily dict
     per_hub_days: Dict[str, Dict[str, Dict[str, Any]]] = {h[0]: {} for h in AR_HUBS}
     # hub_id -> forecast_hour -> hourly metrics dict
     per_hub_fh: Dict[str, Dict[int, Dict[str, Any]]] = {h[0]: {} for h in AR_HUBS}
+
+    # Native 2.5 km 128x128 Arkansas statewide raster accumulators (serves all 3,605 towns & any map click!)
+    g_sz = RASTER_N * RASTER_N
+    raster_days: Dict[str, Dict[str, np.ndarray]] = {}
+    raster_fh: Dict[int, Dict[str, np.ndarray]] = {}
+
+    def _rday(date_iso: str) -> Dict[str, np.ndarray]:
+        return raster_days.setdefault(
+            date_iso,
+            {
+                "tmax_f": np.full(g_sz, np.nan, dtype=np.float32),
+                "tmax_sd_f": np.full(g_sz, np.nan, dtype=np.float32),
+                "tmin_f": np.full(g_sz, np.nan, dtype=np.float32),
+                "tmin_sd_f": np.full(g_sz, np.nan, dtype=np.float32),
+                "pop12": np.zeros(g_sz, dtype=np.float32),
+                "qpf_in": np.zeros(g_sz, dtype=np.float32),
+                "snow_p50": np.zeros(g_sz, dtype=np.float32),
+                "snow_p90": np.zeros(g_sz, dtype=np.float32),
+                "ice_in": np.zeros(g_sz, dtype=np.float32),
+                "tstm": np.zeros(g_sz, dtype=np.float32),
+                "gust_mph": np.zeros(g_sz, dtype=np.float32),
+            },
+        )
 
     def _day_bucket(hub_id: str, date_iso: str) -> Dict[str, Any]:
         return per_hub_days[hub_id].setdefault(
@@ -260,20 +303,7 @@ def main() -> None:
             },
         )
 
-    for (fh, fld), blob in sorted(raw_blobs.items()):
-        need_coords = (hub_idxs is None) and (not lut_exists)
-        try:
-            vals, lats, lons = decode_grib_message(blob, need_coords=need_coords)
-        except Exception:
-            continue
-        if hub_idxs is None:
-            try:
-                hub_idxs = build_or_load_hub_lut(cache_dir, lut_path_name, lats, lons, len(vals))
-            except Exception:
-                vals, lats, lons = decode_grib_message(blob, need_coords=True)
-                hub_idxs = build_or_load_hub_lut(cache_dir, lut_path_name, lats, lons, len(vals))
-        decoded_count += 1
-
+    for (fh, fld), (sampled, g_raw) in sorted(decoded_map.items()):
         # Determine exact Central Time calendar date for this valid window:
         # - 00Z valid (TMAX over 12Z-00Z) belongs to the daytime calendar date ending at 00Z (valid_utc - 6h -> local afternoon)
         # - 12Z valid (TMIN over 00Z-12Z) belongs to the morning calendar date at 12Z (valid_utc -> 06:00 CST / 07:00 CDT)
@@ -281,8 +311,56 @@ def main() -> None:
         anchor_ct = (valid_utc - dt.timedelta(hours=6)).astimezone(CT) if valid_utc.hour == 0 else valid_utc.astimezone(CT)
         date_iso = anchor_ct.strftime("%Y-%m-%d")
 
-        sampled = vals[hub_idxs]
         is_hourly_fld = fld.startswith("hr_")
+        if g_raw is not None:
+            fin = np.isfinite(g_raw)
+            if is_hourly_fld:
+                rh = raster_fh.setdefault(fh, {})
+                if fld == "hr_tmp":
+                    rh["temp_f"] = np.where(fin, (g_raw - 273.15) * 9.0 / 5.0 + 32.0, np.nan).astype(np.float32)
+                elif fld == "hr_dpt":
+                    rh["dew_f"] = np.where(fin, (g_raw - 273.15) * 9.0 / 5.0 + 32.0, np.nan).astype(np.float32)
+                elif fld == "hr_wind":
+                    rh["wind_mph"] = np.where(fin, np.maximum(0.0, g_raw * 2.23694), np.nan).astype(np.float32)
+                elif fld == "hr_gust":
+                    rh["gust_mph"] = np.where(fin, np.maximum(0.0, g_raw * 2.23694), np.nan).astype(np.float32)
+                elif fld == "hr_cloud":
+                    rh["cloud_pct"] = np.where(fin, np.clip(g_raw, 0.0, 100.0), np.nan).astype(np.float32)
+                elif fld == "hr_pop1h":
+                    rh["pop_pct"] = np.where(fin, np.clip(g_raw, 0.0, 100.0), np.nan).astype(np.float32)
+                elif fld == "hr_pop6h" and "pop_pct" not in rh:
+                    rh["pop_pct"] = np.where(fin, np.clip(g_raw * 0.72, 0.0, 100.0), np.nan).astype(np.float32)
+                elif fld == "hr_qpf1h":
+                    rh["qpf_in"] = np.where(fin, np.maximum(0.0, g_raw) / 25.4, np.nan).astype(np.float32)
+                elif fld == "hr_qpf6h" and "qpf_in" not in rh:
+                    rh["qpf_in"] = np.where(fin, np.maximum(0.0, g_raw) / (25.4 * 6.0), np.nan).astype(np.float32)
+            else:
+                rd = _rday(date_iso)
+                if fld == "tmax":
+                    rd["tmax_f"] = np.where(fin, (g_raw - 273.15) * 9.0 / 5.0 + 32.0, rd["tmax_f"]).astype(np.float32)
+                elif fld == "tmax_sd":
+                    rd["tmax_sd_f"] = np.where(fin, np.abs(g_raw) * 9.0 / 5.0, rd["tmax_sd_f"]).astype(np.float32)
+                elif fld == "tmin":
+                    rd["tmin_f"] = np.where(fin, (g_raw - 273.15) * 9.0 / 5.0 + 32.0, rd["tmin_f"]).astype(np.float32)
+                elif fld == "tmin_sd":
+                    rd["tmin_sd_f"] = np.where(fin, np.abs(g_raw) * 9.0 / 5.0, rd["tmin_sd_f"]).astype(np.float32)
+                elif fld == "pop12":
+                    rd["pop12"] = np.maximum(rd["pop12"], np.where(fin, np.clip(g_raw, 0.0, 100.0), 0.0)).astype(np.float32)
+                elif fld in ("qpf6", "qpf12"):
+                    rd["qpf_in"] = (rd["qpf_in"] + np.where(fin, np.maximum(0.0, g_raw) / 25.4, 0.0)).astype(np.float32)
+                elif fld == "snow_p50":
+                    rd["snow_p50"] = (rd["snow_p50"] + np.where(fin, np.maximum(0.0, g_raw) * 39.3701, 0.0)).astype(np.float32)
+                elif fld == "snow_p90":
+                    rd["snow_p90"] = (rd["snow_p90"] + np.where(fin, np.maximum(0.0, g_raw) * 39.3701, 0.0)).astype(np.float32)
+                elif fld == "snow_mean":
+                    rd["snow_p50"] = np.where(rd["snow_p50"] <= 0.0, np.where(fin, np.maximum(0.0, g_raw) * 39.3701, 0.0), rd["snow_p50"]).astype(np.float32)
+                elif fld == "ice":
+                    rd["ice_in"] = (rd["ice_in"] + np.where(fin, np.maximum(0.0, g_raw) / 25.4, 0.0)).astype(np.float32)
+                elif fld == "tstm12":
+                    rd["tstm"] = np.maximum(rd["tstm"], np.where(fin, np.clip(g_raw, 0.0, 100.0), 0.0)).astype(np.float32)
+                elif fld == "gust":
+                    rd["gust_mph"] = np.maximum(rd["gust_mph"], np.where(fin, np.maximum(0.0, g_raw * 2.23694), 0.0)).astype(np.float32)
+
         for hi, (hub_id, _name, _lat, _lon, _in_ar) in enumerate(AR_HUBS):
             v = float(sampled[hi])
             if not math.isfinite(v):
@@ -412,10 +490,43 @@ def main() -> None:
             )
         hourly_out[hub_id] = hr_rows
 
+    # Write compact 128x128 native 2.5 km Arkansas statewide raster bundle for all 3,605 towns & map clicks
+    raster_layers: Dict[str, np.ndarray] = {}
+    sorted_rdates = sorted(raster_days.keys())
+    for d_iso in sorted_rdates:
+        rd = raster_days[d_iso]
+        rd["snow_p90"] = np.maximum(rd["snow_p90"], rd["snow_p50"])
+        for k, arr in rd.items():
+            raster_layers[f"d:{d_iso}:{k}"] = arr
+    hourly_times_ct: List[str] = []
+    for fh in sorted(raster_fh.keys()):
+        if "temp_f" not in raster_fh[fh]:
+            continue
+        t_ct = (cyc_dt + dt.timedelta(hours=fh)).astimezone(CT).strftime("%Y-%m-%dT%H:00")
+        hourly_times_ct.append(t_ct)
+        for k, arr in raster_fh[fh].items():
+            raster_layers[f"h:{t_ct}:{k}"] = arr
+    raster_path = cache_dir / "rasters" / "nbm_ar128.bin"
+    try:
+        write_ar_raster_bundle(
+            raster_path,
+            {
+                "model": "noaa_nbm_v43",
+                "cycle_utc": cyc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "dates": sorted_rdates,
+                "hourly_times": hourly_times_ct,
+            },
+            raster_layers,
+            grid_n=RASTER_N,
+        )
+    except Exception:
+        pass
+
     out = {
         "cycle_utc": cyc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "cycle_label": cyc_dt.strftime("%b %-d %HZ NBM v4.3"),
         "resolution_km": 2.5,
+        "raster_grid_n": RASTER_N,
         "records_decoded": decoded_count,
         "elapsed_ms": int(round((time.time() - t0) * 1000)),
         "cities": cities_out,

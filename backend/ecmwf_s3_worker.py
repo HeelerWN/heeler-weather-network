@@ -30,7 +30,13 @@ import eccodes
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ar_hubs import AR_HUBS, finite_or_none, http_get_range, make_session
+from ar_hubs import (
+    AR_HUBS,
+    finite_or_none,
+    http_get_range,
+    make_session,
+    parallel_decode_regular_grid_blobs,
+)
 
 ECMWF_BASES = [
     "https://data.ecmwf.int/forecasts",
@@ -216,15 +222,12 @@ def main() -> None:
             except Exception:
                 continue
 
-    # step -> fld -> array[49]
+    # step -> fld -> array[49] (decoded in parallel across 8 Ryzen cores!)
     grid_vals: Dict[int, Dict[str, np.ndarray]] = {}
-    decoded_count = 0
-    for (step, fld), blob in sorted(blobs.items()):
-        try:
-            grid_vals.setdefault(step, {})[fld] = decode_ecmwf_hub_samples(blob)
-            decoded_count += 1
-        except Exception:
-            continue
+    decoded_map = parallel_decode_regular_grid_blobs(sorted(blobs.items()), max_workers=8)
+    decoded_count = len(decoded_map)
+    for (step, fld), arr in decoded_map.items():
+        grid_vals.setdefault(step, {})[fld] = arr
 
     if not grid_vals:
         raise RuntimeError("No ECMWF IFS 0.25° GRIB2 messages decoded")

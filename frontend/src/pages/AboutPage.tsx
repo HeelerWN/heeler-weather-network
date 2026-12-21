@@ -101,11 +101,15 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
               <strong>HRRR 15-Minute Sub-Hourly</strong> storm-arrival tracker,{' '}
               <strong>Operational NOAA RRFS 3 km CONUS</strong>,{' '}
               <strong>ECMWF IFS 0.25°</strong> (925/850/700/500 hPa warm-nose, 850 hPa LLJ &amp; PWAT), and{' '}
-              <strong>ECMWF AIFS 0.25° Graph-NN AI</strong> (Days 2–7) — plus 182–203 member 4-center ensembles,
-              hierarchical per-station Empirical Bayes bias across <strong>32 verified Arkansas ASOS/AWOS hubs</strong>,
-              1 km USGS DEM forecast-grid downscaling, snowpack-albedo &amp; flash-drought dry-soil bust protection,
-              front-aware 0–12 hr Kalman bias persistence, and 4-year Arkansas <strong>Quantile ML-MOS v4</strong>{' '}
-              (calibrated p10/p50/p90 uncertainty intervals + 30-day automatic holdout-gated retrainer).
+              <strong>ECMWF AIFS 0.25° Graph-NN AI</strong> (Days 2–7) — decoded in parallel into{' '}
+              <strong>native 128×128 (2.5–3 km) Arkansas statewide rasters</strong> so every one of Arkansas&apos;s{' '}
+              <strong>3,605 towns and any custom map click</strong> samples its exact native pixel — plus 182–203 member
+              4-center ensembles, hierarchical per-station Empirical Bayes bias across{' '}
+              <strong>32 verified Arkansas ASOS/AWOS hubs</strong> with automated nightly walk-forward accuracy
+              diagnostics, 1 km USGS DEM forecast-grid downscaling, snowpack-albedo &amp; flash-drought dry-soil bust
+              protection, front-aware 0–12 hr Kalman bias persistence, and 4-year Arkansas{' '}
+              <strong>Quantile ML-MOS v4</strong> (calibrated p10/p50/p90 uncertainty intervals + 30-day automatic
+              holdout-gated retrainer).
             </li>
             <li>
               <strong>5-Minute Ground Truth (143+ Live Stations), RTMA 2.5 km &amp; Remote Sensing:</strong> Fuses
@@ -118,9 +122,12 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
             </li>
             <li>
               <strong>Severe, Long-Range, Seasonal &amp; Space Weather:</strong> Pairs official SPC Day 1–8 outlooks
-              side-by-side with our independent 3-center Severe Ensemble (with CIN cap-suppression &amp; coincident hourly
-              ingredient scoring), provides Days 6–10, 8–14, 1-Month (EC46/SEAS5) and 3-Month Seasonal (SEAS5/CPC/ENSO)
-              outlooks, plus live NOAA SWPC Aurora, Interactive Arkansas Star Dome, 7-Day Moon Phases, and 13-Shower Meteor forecasts.
+              side-by-side with our independent 3-center Severe Ensemble powered by our data-trained{' '}
+              <strong>Arkansas Severe Storm Probability ML v1</strong> (LightGBM trained on 62,823 station-days of direct
+              3 km HRRR + official SPC WCM verified Tornado, Wind &amp; Hail reports, with 850 hPa LLJ / 0–1.5 km low-level
+              shear &amp; veering for Arkansas nocturnal HSLC tornadoes and 3 km REFS storm-scale confirmation), provides
+              Days 6–10, 8–14, 1-Month (EC46/SEAS5) and 3-Month Seasonal (SEAS5/CPC/ENSO) outlooks, plus live NOAA SWPC
+              Aurora, Interactive Arkansas Star Dome, 7-Day Moon Phases, and 13-Shower Meteor forecasts.
             </li>
             <li>
               <strong>Arkansas-Trained Meteorologist LLMs (v4):</strong> Plain-English briefings written by our dual
@@ -200,13 +207,24 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
             </div>
             <div className="rounded-xl border border-violet-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
               <div className="text-[11px] font-bold uppercase tracking-wide text-violet-600 dark:text-violet-400">
-                Phase 3 v2 · AI Future Radar (+2 hr)
+                Phase 3 v3 · 3-Model Ensemble AI Future Radar (+2 hr)
               </div>
               <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                Multi-Sensor NEXRAD + GOES-19 Nowcaster
+                Multi-Sensor NEXRAD + GOES-19 Ensemble Nowcaster
               </p>
               <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                3.00M-param semi-Lagrangian flow + GOES-19 IR/GLM residual fusion network trained on 42 real 2023–2026 Arkansas tornado &amp; flash-flood outbreaks (1 km MRMS + GOES-16/19 Band 13 IR + GLM Lightning + DEM). Beats both v1 and optical flow (+21.5% Rain CSI, +29.7% Storm CSI, +84% Convective Initiation CSI, +94% Severe-Core CSI, 9.46 dBZ Wet MAE) on unseen outbreaks.
+                3-member diverse semi-Lagrangian flow + GOES-19 IR/GLM residual fusion ensemble trained on 42 real 2023–2026 Arkansas tornado &amp; flash-flood outbreaks (1 km MRMS + GOES-16/19 Band 13 IR + GLM Lightning + DEM), running in ~204 ms on CPU. Beats v2, v1, and optical flow across all unseen metrics (CSI≥20 0.6385, CSI≥35 0.2986, CSI≥45 0.0994, CI Recall 32.9%, 9.42 dBZ Wet MAE).
+              </p>
+            </div>
+            <div className="rounded-xl border border-rose-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
+              <div className="text-[11px] font-bold uppercase tracking-wide text-rose-600 dark:text-rose-400">
+                Arkansas Severe Storm Probability ML v1 (LightGBM)
+              </div>
+              <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
+                Calibrated 25-Mile Tornado, Wind, Hail &amp; Day 3 Probabilities
+              </p>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                Trained on 62,823 station-days (2022–2025) of direct AWS S3 HRRR 3 km environments (850 hPa LLJ, 0–1.5 km shear &amp; veering, 0–6 km shear, CAPE, CIN, freezing level) against official NOAA SPC WCM verified reports. On unseen 2025 AR weather, all 4 heads beat physics formulas by 2–3× Brier Skill (Tornado AUC 0.964, Hail AUC 0.935, Wind AUC 0.906, Combined AUC 0.921).
               </p>
             </div>
             <div className="rounded-xl border border-amber-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">

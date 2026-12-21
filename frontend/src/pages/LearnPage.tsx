@@ -663,7 +663,7 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'AI Future Radar (0–2 Hr Storm Nowcast)',
     tag: 'Radar',
     definition:
-      'Heeler Weather Network’s proprietary Phase 3 v2 multi-sensor deep-learning storm tracker (ArkansasMultiSensorNowcastNet) trained on 42 real Arkansas severe outbreaks. It fuses live 1 km NOAA MRMS radar with GOES-19 Band 13 IR cloud tops and GLM total lightning to project storms forward in 15-minute steps (+15m to +120m) along curved trajectories.',
+      'Heeler Weather Network’s proprietary Phase 3 v3 3-model multi-sensor deep-learning storm tracker ensemble (ArkansasMultiSensorEnsembleV3) trained on 42 real Arkansas severe outbreaks. It fuses live 1 km NOAA MRMS radar with GOES-19 Band 13 IR cloud tops and GLM total lightning to project storms forward in 15-minute steps (+15m to +120m) along curved trajectories.',
   },
   {
     term: 'Extended Severe Outlook (Days 4–8)',
@@ -1629,8 +1629,8 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             How to Use AI Future Radar (+2 hr) &amp; Our Custom Arkansas AI Suite
           </h3>
           <p className="text-xs text-[#6d665b] dark:text-[#98938a] mt-1 leading-relaxed">
-            In addition to blending 8 global/regional models and 182–203 ensemble members, Heeler Weather Network trains
-            and runs <strong>custom Arkansas-specific AI weather models and dual self-hosted meteorologist LLMs</strong>{' '}
+            In addition to blending 10 global/storm-scale models and 182–203 ensemble members, Heeler Weather Network
+            trains and runs <strong>custom Arkansas-specific AI weather models and dual self-hosted meteorologist LLMs</strong>{' '}
             verified strictly on unseen Arkansas storms, weather stations, and 6-WFO forecast archives:
           </p>
         </div>
@@ -1641,11 +1641,13 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
               1. AI Future Radar (+15m to +120m) &amp; GOES-19 Satellite
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              Tap <strong>AI Future (+2 hr)</strong> at the top of the Radar panel to watch our Phase 3 v2 multi-sensor
-              neural storm tracker fuse live 1 km NOAA MRMS radar with <strong>GOES-19 Band 13 IR cloud-top cooling</strong>{' '}
-              and <strong>GLM total lightning</strong> every 15 minutes for 2 hours. On Live Radar, toggle{' '}
-              <strong>IR Tops / Fog / Vis</strong> and <strong>GLM Lightning</strong> to spot building storm tops,
-              lightning jumps, and valley fog — and always rely on official NWS warnings for life-safety actions.
+              Tap <strong>AI Future (+2 hr)</strong> at the top of the Radar panel to watch our Phase 3 v3{' '}
+              <strong>3-model multi-sensor ensemble</strong> fuse live 1 km NOAA MRMS radar with{' '}
+              <strong>GOES-19 Band 13 IR cloud-top cooling</strong> and <strong>GLM total lightning</strong> every 15
+              minutes for 2 hours (verified on unseen 2025–2026 Arkansas outbreaks, running in ~204 ms on CPU). On Live
+              Radar, all 7 surrounding NEXRAD Level II domes stay pre-rendered in parallel alongside{' '}
+              <strong>IR Tops / Fog / Vis</strong> and <strong>GLM Lightning</strong> — always rely on official NWS
+              warnings for life-safety actions.
             </p>
           </div>
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
@@ -1684,29 +1686,29 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
           </div>
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              5. 8 Direct Zero-Quota Operational GRIB2 Feeds
+              5. 8 Direct Zero-Quota Operational GRIB2 Feeds &amp; 128×128 Statewide Rasters
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              Instead of relying on snapped third-party APIs, Heeler downloads exact GRIB2 byte ranges directly from NOAA
-              AWS Open Data, NOMADS &amp; ECMWF Open Data: <strong>NOAA NBM v4.3 2.5 km</strong> (true 12h continuous
-              TMAX/TMIN + hourly 0–36h curves), <strong>NOAA HRRR 3 km</strong> (hourly surface, STP/SRH, smoke, snowpack
-              &amp; soil moisture), <strong>15-Minute HRRR Sub-Hourly</strong> storm arrival,{' '}
-              <strong>Operational NOAA RRFS 3 km CONUS</strong>, <strong>ECMWF IFS 0.25°</strong> upper-air
-              warm-nose/850 hPa LLJ/PWAT, <strong>ECMWF AIFS 0.25°</strong> Graph-NN AI (Days 2–7),{' '}
-              <strong>NOAA RTMA 2.5 km</strong> terrain analysis, and 2-minute <strong>NSSL MRMS 1 km Severe</strong>.
+              Decoded across parallel multi-core workers directly from NOAA AWS Open Data, NOMADS &amp; ECMWF Open Data
+              into <strong>native 128×128 (2.5–3 km) Arkansas statewide rasters</strong> so every one of Arkansas&apos;s{' '}
+              <strong>3,605 towns and any custom map click</strong> samples its exact native pixel: <strong>NOAA NBM v4.3 2.5 km</strong>{' '}
+              (true 12h TMAX/TMIN + hourly curves), <strong>NOAA HRRR 3 km</strong> (hourly, STP/SRH, smoke, snowpack &amp;
+              soil), <strong>15-Minute HRRR Sub-Hourly</strong>, <strong>Operational NOAA RRFS 3 km CONUS</strong>,{' '}
+              <strong>ECMWF IFS 0.25°</strong> upper-air warm-nose/LLJ/PWAT, <strong>ECMWF AIFS 0.25°</strong> AI,{' '}
+              <strong>NOAA RTMA 2.5 km</strong>, and 2-minute <strong>NSSL MRMS 1 km Severe</strong>.
             </p>
           </div>
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              6. Arkansas Bust-Protection Physics &amp; 32-Hub Verification
+              6. Arkansas Severe Storm ML v1 &amp; Nightly Walk-Forward Verification
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              Every forecast applies <strong>1 km USGS DEM elevation &amp; cold-drainage downscaling</strong>,{' '}
-              <strong>post-snowpack radiative cooling</strong>, <strong>warm-season flash-drought dry-soil heating</strong>,
-              a <strong>front-aware 0–12 hr Kalman bias filter</strong> (resetting cleanly across cold fronts), and{' '}
-              <strong>Hierarchical Empirical Bayes per-station bias correction</strong> continuously verified across{' '}
-              <strong>32 Arkansas ASOS/AWOS hubs</strong>, 143+ live ASOS/ARDOT RWIS stations, 1 km MRMS QPE/MESH/AzShear,
-              and official SPC storm reports.
+              Our Day 1–3 severe probabilities are powered by a <strong>4-year Arkansas Severe Storm LightGBM model</strong>{' '}
+              trained on 62,823 station-days of 3 km HRRR storm environments (including 850 hPa LLJ and 0–1.5 km shear/veering
+              for Arkansas nocturnal HSLC tornadoes) against official NOAA SPC WCM verified reports (unseen 2025 ROC-AUC:{' '}
+              <strong>0.964 Tornado · 0.935 Hail · 0.906 Wind · 0.921 Combined</strong>). Alongside 1 km DEM downscaling,
+              snowpack/dry-soil bust protection, and front-aware Kalman bias filtering, an automated nightly walk-forward
+              verifier tracks accuracy drift across <strong>32 verified Arkansas ASOS/AWOS hubs</strong>.
             </p>
           </div>
         </div>

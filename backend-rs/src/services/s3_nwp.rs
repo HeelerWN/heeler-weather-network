@@ -11,6 +11,7 @@ use crate::cache::CacheStore;
 use crate::config::domain_locations;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
@@ -81,6 +82,8 @@ pub struct NbmS3Snapshot {
     pub cycle_utc: String,
     pub cycle_label: String,
     pub resolution_km: f64,
+    #[serde(default)]
+    pub raster_grid_n: Option<usize>,
     pub records_decoded: usize,
     pub elapsed_ms: u64,
     pub cities: HashMap<String, Vec<NbmCityDay>>,
@@ -89,45 +92,58 @@ pub struct NbmS3Snapshot {
 }
 
 impl NbmS3Snapshot {
-    /// Looks up true 12h NBM v4.3 daily guidance for an exact hub ID or nearest AR hub within 20 miles.
-    pub fn lookup_day(&self, city_id: &str, lat: f64, lon: f64, date_iso: &str) -> Option<&NbmCityDay> {
-        let rows = self.cities.get(city_id).or_else(|| {
-            let mut best: Option<(f64, &Vec<NbmCityDay>)> = None;
-            for loc in domain_locations() {
-                if let Some(r) = self.cities.get(&loc.id) {
-                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
-                    if d <= 20.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
-                        best = Some((d, r));
-                    }
+    /// Looks up true 12h NBM v4.3 daily guidance: exact hub match first, then native 2.5 km
+    /// `128×128` Arkansas statewide raster interpolation for all 3,605 towns & custom map clicks,
+    /// falling back to nearest hub within 20 miles only if the raster file is absent.
+    pub fn lookup_day(&self, city_id: &str, lat: f64, lon: f64, date_iso: &str) -> Option<Cow<'_, NbmCityDay>> {
+        if let Some(rows) = self.cities.get(city_id) {
+            if let Some(r) = rows.iter().find(|r| r.date == date_iso) {
+                return Some(Cow::Borrowed(r));
+            }
+        }
+        if let Some(raster_day) = crate::services::ar_rasters::sample_nbm_day(&self.cycle_utc, lat, lon, date_iso) {
+            return Some(Cow::Owned(raster_day));
+        }
+        let mut best: Option<(f64, &Vec<NbmCityDay>)> = None;
+        for loc in domain_locations() {
+            if let Some(r) = self.cities.get(&loc.id) {
+                let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                if d <= 20.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    best = Some((d, r));
                 }
             }
-            best.map(|(_, r)| r)
-        })?;
-        rows.iter().find(|r| r.date == date_iso)
+        }
+        best?.1.iter().find(|r| r.date == date_iso).map(Cow::Borrowed)
     }
 
-    /// Looks up exact 2.5 km NBM hourly point (`YYYY-MM-DDTHH:00` CT) for hub or nearest hub within 20 miles.
+    /// Looks up exact 2.5 km NBM hourly point (`YYYY-MM-DDTHH:00` CT): exact hub match first,
+    /// then native `128×128` statewide raster bilinear+temporal interpolation for all 3,605 towns.
     pub fn lookup_hourly(
         &self,
         city_id: &str,
         lat: f64,
         lon: f64,
         time_ct: &str,
-    ) -> Option<&NbmHourlyPoint> {
+    ) -> Option<Cow<'_, NbmHourlyPoint>> {
         let key_hr = time_ct.get(0..16).unwrap_or(time_ct);
-        let rows = self.hourly.get(city_id).or_else(|| {
-            let mut best: Option<(f64, &Vec<NbmHourlyPoint>)> = None;
-            for loc in domain_locations() {
-                if let Some(r) = self.hourly.get(&loc.id) {
-                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
-                    if d <= 20.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
-                        best = Some((d, r));
-                    }
+        if let Some(rows) = self.hourly.get(city_id) {
+            if let Some(r) = rows.iter().find(|r| r.time_ct == key_hr) {
+                return Some(Cow::Borrowed(r));
+            }
+        }
+        if let Some(raster_hr) = crate::services::ar_rasters::sample_nbm_hourly(&self.cycle_utc, lat, lon, key_hr) {
+            return Some(Cow::Owned(raster_hr));
+        }
+        let mut best: Option<(f64, &Vec<NbmHourlyPoint>)> = None;
+        for loc in domain_locations() {
+            if let Some(r) = self.hourly.get(&loc.id) {
+                let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                if d <= 20.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    best = Some((d, r));
                 }
             }
-            best.map(|(_, r)| r)
-        })?;
-        rows.iter().find(|r| r.time_ct == key_hr)
+        }
+        best?.1.iter().find(|r| r.time_ct == key_hr).map(Cow::Borrowed)
     }
 }
 
@@ -195,6 +211,8 @@ pub struct HrrrS3Snapshot {
     pub cycle_label: String,
     pub resolution_km: f64,
     pub max_forecast_hour: u16,
+    #[serde(default)]
+    pub raster_grid_n: Option<usize>,
     pub records_decoded: usize,
     pub elapsed_ms: u64,
     pub ar_peaks: HrrrArPeaks,
@@ -204,19 +222,23 @@ pub struct HrrrS3Snapshot {
 }
 
 impl HrrrS3Snapshot {
-    pub fn lookup_city(&self, city_id: &str, lat: f64, lon: f64) -> Option<&HrrrCityMetrics> {
-        self.cities.get(city_id).or_else(|| {
-            let mut best: Option<(f64, &HrrrCityMetrics)> = None;
-            for loc in domain_locations() {
-                if let Some(m) = self.cities.get(&loc.id) {
-                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
-                    if d <= 35.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
-                        best = Some((d, m));
-                    }
+    pub fn lookup_city(&self, city_id: &str, lat: f64, lon: f64) -> Option<Cow<'_, HrrrCityMetrics>> {
+        if let Some(m) = self.cities.get(city_id) {
+            return Some(Cow::Borrowed(m));
+        }
+        if let Some(rm) = crate::services::ar_rasters::sample_hrrr_city(&self.cycle_utc, lat, lon) {
+            return Some(Cow::Owned(rm));
+        }
+        let mut best: Option<(f64, &HrrrCityMetrics)> = None;
+        for loc in domain_locations() {
+            if let Some(m) = self.cities.get(&loc.id) {
+                let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                if d <= 35.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    best = Some((d, m));
                 }
             }
-            best.map(|(_, m)| m)
-        })
+        }
+        best.map(|(_, m)| Cow::Borrowed(m))
     }
 
     pub fn lookup_hourly(
@@ -225,21 +247,26 @@ impl HrrrS3Snapshot {
         lat: f64,
         lon: f64,
         time_ct: &str,
-    ) -> Option<&HrrrHourlyPoint> {
+    ) -> Option<Cow<'_, HrrrHourlyPoint>> {
         let key_hr = time_ct.get(0..16).unwrap_or(time_ct);
-        let rows = self.hourly.get(city_id).or_else(|| {
-            let mut best: Option<(f64, &Vec<HrrrHourlyPoint>)> = None;
-            for loc in domain_locations() {
-                if let Some(r) = self.hourly.get(&loc.id) {
-                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
-                    if d <= 25.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
-                        best = Some((d, r));
-                    }
+        if let Some(rows) = self.hourly.get(city_id) {
+            if let Some(r) = rows.iter().find(|r| r.time_ct == key_hr) {
+                return Some(Cow::Borrowed(r));
+            }
+        }
+        if let Some(rh) = crate::services::ar_rasters::sample_hrrr_hourly(&self.cycle_utc, lat, lon, key_hr) {
+            return Some(Cow::Owned(rh));
+        }
+        let mut best: Option<(f64, &Vec<HrrrHourlyPoint>)> = None;
+        for loc in domain_locations() {
+            if let Some(r) = self.hourly.get(&loc.id) {
+                let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                if d <= 25.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    best = Some((d, r));
                 }
             }
-            best.map(|(_, r)| r)
-        })?;
-        rows.iter().find(|r| r.time_ct == key_hr)
+        }
+        best?.1.iter().find(|r| r.time_ct == key_hr).map(Cow::Borrowed)
     }
 
     pub fn ai_severe_facts(&self) -> Option<String> {
@@ -327,8 +354,12 @@ pub struct RtmaS3Snapshot {
 }
 
 impl RtmaS3Snapshot {
-    /// Bilinear interpolation of the 32x32 2.5 km NOAA RTMA Arkansas analysis grid at any `(lat, lon)`.
+    /// Bilinear interpolation of the native 2.5 km NOAA RTMA Arkansas analysis grid at any `(lat, lon)`.
+    /// Prefers the live `128×128` RAM raster when available and falls back to the embedded `32×32` JSON grid.
     pub fn sample_point(&self, lat: f64, lon: f64) -> Option<(f64, f64)> {
+        if let Some(pt) = crate::services::ar_rasters::sample_rtma_point(&self.analysis_utc, lat, lon) {
+            return Some(pt);
+        }
         let n = self.grid_size;
         if n < 2 || self.grid_temp_f.len() != n * n || self.grid_dewpoint_f.len() != n * n {
             return None;
@@ -399,6 +430,12 @@ pub struct MrmsSevereSnapshot {
 }
 
 impl MrmsSevereSnapshot {
+    /// Exact max-pooled 1 km MRMS Severe lookup `(mesh_in, azshear_e3, pflag)` at any Arkansas `(lat, lon)`.
+    #[allow(dead_code)]
+    pub fn sample_point(&self, lat: f64, lon: f64) -> Option<(f64, f64, i32)> {
+        crate::services::ar_rasters::sample_mrms_point(lat, lon)
+    }
+
     pub fn ai_severe_note(&self) -> Option<String> {
         let mut parts: Vec<String> = Vec::new();
         if self.max_mesh_in >= 0.50 {
@@ -671,6 +708,8 @@ pub struct RrfsS3Snapshot {
     pub cycle_label: String,
     pub resolution_km: f64,
     pub max_forecast_hour: u16,
+    #[serde(default)]
+    pub raster_grid_n: Option<usize>,
     pub records_decoded: usize,
     pub elapsed_ms: u64,
     pub ar_peaks: RrfsArPeaks,
@@ -680,19 +719,23 @@ pub struct RrfsS3Snapshot {
 }
 
 impl RrfsS3Snapshot {
-    pub fn lookup_city(&self, city_id: &str, lat: f64, lon: f64) -> Option<&RrfsCityMetrics> {
-        self.cities.get(city_id).or_else(|| {
-            let mut best: Option<(f64, &RrfsCityMetrics)> = None;
-            for loc in domain_locations() {
-                if let Some(m) = self.cities.get(&loc.id) {
-                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
-                    if d <= 30.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
-                        best = Some((d, m));
-                    }
+    pub fn lookup_city(&self, city_id: &str, lat: f64, lon: f64) -> Option<Cow<'_, RrfsCityMetrics>> {
+        if let Some(m) = self.cities.get(city_id) {
+            return Some(Cow::Borrowed(m));
+        }
+        if let Some(rm) = crate::services::ar_rasters::sample_rrfs_city(&self.cycle_utc, lat, lon) {
+            return Some(Cow::Owned(rm));
+        }
+        let mut best: Option<(f64, &RrfsCityMetrics)> = None;
+        for loc in domain_locations() {
+            if let Some(m) = self.cities.get(&loc.id) {
+                let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                if d <= 30.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    best = Some((d, m));
                 }
             }
-            best.map(|(_, m)| m)
-        })
+        }
+        best.map(|(_, m)| Cow::Borrowed(m))
     }
 
     pub fn lookup_hourly(
@@ -701,21 +744,26 @@ impl RrfsS3Snapshot {
         lat: f64,
         lon: f64,
         time_ct: &str,
-    ) -> Option<&RrfsHourlyPoint> {
+    ) -> Option<Cow<'_, RrfsHourlyPoint>> {
         let key_hr = time_ct.get(0..16).unwrap_or(time_ct);
-        let rows = self.hourly.get(city_id).or_else(|| {
-            let mut best: Option<(f64, &Vec<RrfsHourlyPoint>)> = None;
-            for loc in domain_locations() {
-                if let Some(r) = self.hourly.get(&loc.id) {
-                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
-                    if d <= 25.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
-                        best = Some((d, r));
-                    }
+        if let Some(rows) = self.hourly.get(city_id) {
+            if let Some(r) = rows.iter().find(|r| r.time_ct == key_hr) {
+                return Some(Cow::Borrowed(r));
+            }
+        }
+        if let Some(rh) = crate::services::ar_rasters::sample_rrfs_hourly(&self.cycle_utc, lat, lon, key_hr) {
+            return Some(Cow::Owned(rh));
+        }
+        let mut best: Option<(f64, &Vec<RrfsHourlyPoint>)> = None;
+        for loc in domain_locations() {
+            if let Some(r) = self.hourly.get(&loc.id) {
+                let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                if d <= 25.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    best = Some((d, r));
                 }
             }
-            best.map(|(_, r)| r)
-        })?;
-        rows.iter().find(|r| r.time_ct == key_hr)
+        }
+        best?.1.iter().find(|r| r.time_ct == key_hr).map(Cow::Borrowed)
     }
 }
 

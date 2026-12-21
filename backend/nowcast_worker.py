@@ -625,8 +625,8 @@ def main():
         print(f"[nowcast_worker] MRMS live fetch failed ({exc}), falling back to IEM N0Q", file=sys.stderr)
         frames_dbz, base_dt, source_lbl = fetch_iem_fallback_4frames()
 
-    # 2. Load checkpoint (auto-detects v2 multi-sensor residual vs v1 MRMS-only) strictly on CPU
-    torch.set_num_threads(min(8, os.cpu_count() or 4))
+    # 2. Load checkpoint (auto-detects v3 3-model ensemble vs v2 multi-sensor vs v1 MRMS-only) strictly on idle Ryzen CPU cores
+    torch.set_num_threads(min(12, os.cpu_count() or 8))
     ckpt = torch.load(args.model, map_location="cpu", weights_only=True)
     arch = str(ckpt.get("arch", "v1"))
     model_ver = int(ckpt.get("version", 1))
@@ -649,12 +649,63 @@ def main():
         axis=0,
     )[None, ...]  # [1, 9, 256, 256]
 
-    want_dev = os.environ.get("HEELER_NOWCAST_DEVICE", "auto").strip().lower()
+    # Default to CPU for v3 3-model ensemble (0 MB GPU VRAM conflict with Ollama, <400 ms on 12 Ryzen threads!)
+    default_dev = "cpu" if arch == "multi_sensor_ensemble_v3" else "auto"
+    want_dev = os.environ.get("HEELER_NOWCAST_DEVICE", default_dev).strip().lower()
     use_cuda = want_dev in ("auto", "cuda", "gpu") and torch.cuda.is_available()
     device = torch.device("cuda:0" if use_cuda else "cpu")
 
     goes_fused_live = False
-    if arch == "multi_sensor_residual_v2":
+    if arch == "multi_sensor_ensemble_v3":
+        members_cfg = ckpt.get("members") or []
+        weights = ckpt.get("weights") or [1.0 / max(len(members_cfg), 1)] * len(members_cfg)
+        core_alpha = float(ckpt.get("core_sharp_alpha", 0.0))
+        if ckpt.get("enabled", True):
+            try:
+                ir_in, glm_in, goes_ok = fetch_live_goes_4frames(base_dt, out_dir)
+                goes_fused_live = bool(goes_ok)
+                if goes_fused_live:
+                    source_lbl = f"{source_lbl} + GOES-19 IR/GLM (3-Model Ensemble)"
+            except Exception as exc:
+                print(f"[nowcast_worker] GOES-19 live fetch degraded ({exc}), running radar-only ensemble", file=sys.stderr)
+                ir_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+                glm_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+        else:
+            ir_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+            glm_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+        x_goes = np.concatenate(
+            [ir_in, ir_in[3:4] - ir_in[2:3], ir_in[3:4] - ir_in[0:1], glm_in],
+            axis=0,
+        )[None, ...]
+        t_rad = torch.from_numpy(x_radar).to(device)
+        t_goes = torch.from_numpy(x_goes).to(device)
+        g_mask = torch.tensor([[1.0 if goes_fused_live else 0.0]], dtype=torch.float32, device=device)
+
+        ens_models = []
+        for mc in members_cfg:
+            m_inst = ArkansasMultiSensorNowcastNet(out_steps=OUT_STEPS, goes_c=int(mc.get("goes_c", 24)))
+            m_inst.load_state_dict(mc["state_dict"])
+            m_inst.eval()
+            ens_models.append(m_inst.to(device))
+
+        t_inf = time.time()
+        p_sum = None
+        p_max = None
+        v_sum = None
+        with torch.no_grad():
+            for m_inst, w in zip(ens_models, weights):
+                pm, vm = m_inst(t_rad, t_goes, g_mask)
+                p_sum = (pm * float(w)) if p_sum is None else (p_sum + pm * float(w))
+                p_max = pm if p_max is None else torch.maximum(p_max, pm)
+                v_sum = (vm * float(w)) if v_sum is None else (v_sum + vm * float(w))
+        if core_alpha > 0.0 and p_sum is not None and p_max is not None:
+            hi_mask = (p_max >= (35.0 / DBZ_MAX)).to(p_sum.dtype)
+            pred = p_sum * (1.0 - core_alpha * hi_mask) + p_max * (core_alpha * hi_mask)
+        else:
+            pred = p_sum
+        vel_64 = v_sum
+        inf_ms = int(round((time.time() - t_inf) * 1000))
+    elif arch == "multi_sensor_residual_v2":
         model = ArkansasMultiSensorNowcastNet(out_steps=OUT_STEPS, goes_c=int(ckpt.get("goes_c", 24)))
         model.load_state_dict(ckpt["state_dict"])
         model.eval()
@@ -832,9 +883,13 @@ def main():
 
     result = {
         "model": (
-            f"ArkansasRadarNowcastNet v{model_ver} (Heeler AI 0–2 Hr Multi-Sensor NEXRAD + GOES-19 Nowcaster)"
-            if model_ver >= 2
-            else "ArkansasRadarNowcastNet v1 (Heeler AI 0–2 Hr NEXRAD Nowcaster)"
+            f"ArkansasRadarNowcastNet v{model_ver} (Heeler AI 0–2 Hr 3-Model Ensemble Multi-Sensor Nowcaster)"
+            if model_ver >= 3
+            else (
+                f"ArkansasRadarNowcastNet v{model_ver} (Heeler AI 0–2 Hr Multi-Sensor NEXRAD + GOES-19 Nowcaster)"
+                if model_ver >= 2
+                else "ArkansasRadarNowcastNet v1 (Heeler AI 0–2 Hr NEXRAD Nowcaster)"
+            )
         ),
         "source": source_lbl,
         "goes_fused": goes_fused_live,

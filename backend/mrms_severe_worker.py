@@ -18,6 +18,7 @@ import gzip
 import io
 import json
 import math
+import multiprocessing as mp
 import sys
 import tempfile
 import time
@@ -34,10 +35,13 @@ from ar_hubs import (
     DOM_NORTH,
     DOM_SOUTH,
     DOM_WEST,
+    RASTER_N,
+    SHM_TMP_DIR,
     _ECCODES_LOCK,
     make_session,
     nearest_hub_name,
     safe_parse_xml,
+    write_ar_raster_bundle,
 )
 
 S3_BASE = "https://noaa-mrms-pds.s3.amazonaws.com"
@@ -126,11 +130,91 @@ def download_and_decode_mrms_subgrid(sess, key: str) -> Optional[Tuple[np.ndarra
     return sub, sub_lat0, sub_lon0, dj, di
 
 
+def decode_mrms_gz_subgrid_worker(item: Tuple[str, bytes]) -> Tuple[str, Optional[Tuple[np.ndarray, float, float, float, float]]]:
+    """Isolated multi-process MRMS 1km gzip+GRIB2 decoder (zero _ECCODES_LOCK contention across 3 products)."""
+    name, gz_bytes = item
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(gz_bytes)) as gz:
+            grib_bytes = gz.read(MAX_GRIB_BYTES + 1)
+        if len(grib_bytes) > MAX_GRIB_BYTES:
+            return name, None
+        gid = None
+        try:
+            if hasattr(eccodes, "codes_new_from_message"):
+                gid = eccodes.codes_new_from_message(grib_bytes)
+            else:
+                with tempfile.NamedTemporaryFile(suffix=".grib2", dir=SHM_TMP_DIR) as tf:
+                    tf.write(grib_bytes)
+                    tf.flush()
+                    with open(tf.name, "rb") as gf:
+                        gid = eccodes.codes_grib_new_from_file(gf)
+            if gid is None:
+                return name, None
+            ni = int(eccodes.codes_get(gid, "Ni"))
+            nj = int(eccodes.codes_get(gid, "Nj"))
+            lat_first = float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees"))
+            lon_first = float(eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees"))
+            if lon_first > 180.0:
+                lon_first -= 360.0
+            di = float(eccodes.codes_get(gid, "iDirectionIncrementInDegrees"))
+            dj = float(eccodes.codes_get(gid, "jDirectionIncrementInDegrees"))
+            vals = np.asarray(eccodes.codes_get_array(gid, "values"), dtype=np.float32).reshape((nj, ni))
+            missing = float(eccodes.codes_get(gid, "missingValue"))
+        finally:
+            if gid is not None:
+                try:
+                    eccodes.codes_release(gid)
+                except Exception:
+                    pass
+
+        r0 = max(0, int(math.floor((lat_first - DOM_NORTH) / dj)))
+        r1 = min(nj, int(math.ceil((lat_first - DOM_SOUTH) / dj)) + 1)
+        c0 = max(0, int(math.floor((DOM_WEST - lon_first) / di)))
+        c1 = min(ni, int(math.ceil((DOM_EAST - lon_first) / di)) + 1)
+        sub = vals[r0:r1, c0:c1].copy()
+        sub = np.where((sub == missing) | (sub < -90.0) | ~np.isfinite(sub), np.nan, sub)
+        sub_lat0 = lat_first - r0 * dj
+        sub_lon0 = lon_first + c0 * di
+        return name, (sub, sub_lat0, sub_lon0, dj, di)
+    except Exception:
+        return name, None
+
+
+def _downsample_mrms_128(sub: np.ndarray, mode: str = "max") -> np.ndarray:
+    """Block-pools a high-res ~500x680 1km MRMS Arkansas subgrid onto exact 128x128 preserving peak hail/AzShear."""
+    h, w = sub.shape
+    out = np.zeros((RASTER_N, RASTER_N), dtype=np.float32)
+    r_edges = np.linspace(0, h, RASTER_N + 1, dtype=np.int32)
+    c_edges = np.linspace(0, w, RASTER_N + 1, dtype=np.int32)
+    clean = np.where(np.isfinite(sub) & (sub > 0.0), sub, 0.0)
+    for r in range(RASTER_N):
+        rs, re = int(r_edges[r]), max(int(r_edges[r]) + 1, int(r_edges[r + 1]))
+        row_band = clean[rs:re, :]
+        if mode == "nearest":
+            mid_r = min(h - 1, (rs + re) // 2)
+            mid_c = np.minimum(w - 1, (c_edges[:-1] + c_edges[1:]) // 2)
+            out[r, :] = clean[mid_r, mid_c]
+        else:
+            for c in range(RASTER_N):
+                cs, ce = int(c_edges[c]), max(int(c_edges[c]) + 1, int(c_edges[c + 1]))
+                out[r, c] = float(row_band[:, cs:ce].max())
+    return out.reshape(-1)
+
+
+def _download_mrms_gz(sess, key: str) -> bytes:
+    r = sess.get(f"{S3_BASE}/{key}", timeout=20)
+    r.raise_for_status()
+    if len(r.content) > MAX_GZ_BYTES:
+        raise ValueError("MRMS gz exceeds safety limit")
+    return r.content
+
+
 def main() -> None:
     t0 = time.time()
     ap = argparse.ArgumentParser(description="Direct AWS S3 NSSL MRMS 1km Severe Extractor")
     ap.add_argument("--cache-dir", default="/tmp")
-    _ = ap.parse_args()
+    args = ap.parse_args()
+    cache_dir = Path(args.cache_dir)
 
     sess = make_session()
     products = {
@@ -143,20 +227,34 @@ def main() -> None:
         key_futs = {name: ex.submit(find_latest_mrms_key, sess, prod) for name, prod in products.items()}
         keys = {name: f.result() for name, f in key_futs.items()}
 
-    decoded: Dict[str, Tuple[np.ndarray, float, float, float, float]] = {}
+    gz_blobs: List[Tuple[str, bytes]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-        dl_futs = {
-            name: ex.submit(download_and_decode_mrms_subgrid, sess, k)
-            for name, k in keys.items()
-            if k
-        }
+        dl_futs = {name: ex.submit(_download_mrms_gz, sess, k) for name, k in keys.items() if k}
         for name, fut in dl_futs.items():
             try:
-                res = fut.result()
-                if res is not None:
-                    decoded[name] = res
+                gz_blobs.append((name, fut.result()))
             except Exception:
                 continue
+
+    decoded: Dict[str, Tuple[np.ndarray, float, float, float, float]] = {}
+    if len(gz_blobs) >= 2:
+        try:
+            ctx = mp.get_context("forkserver")
+            ctx.set_forkserver_preload(["eccodes", "numpy"])
+            with ctx.Pool(processes=min(3, len(gz_blobs))) as pool:
+                for name, res in pool.map(decode_mrms_gz_subgrid_worker, gz_blobs):
+                    if res is not None:
+                        decoded[name] = res
+        except Exception:
+            for item in gz_blobs:
+                name, res = decode_mrms_gz_subgrid_worker(item)
+                if res is not None:
+                    decoded[name] = res
+    else:
+        for item in gz_blobs:
+            name, res = decode_mrms_gz_subgrid_worker(item)
+            if res is not None:
+                decoded[name] = res
 
     if not decoded:
         raise RuntimeError("No MRMS severe products could be decoded from AWS S3")
@@ -255,8 +353,36 @@ def main() -> None:
         convective_pct = round(float(np.sum((pf == 6) | (pf == 91) | (pf == 96)) / total_px * 100.0), 2)
         stratiform_pct = round(float(np.sum((pf == 1) | (pf == 2) | (pf == 10)) / total_px * 100.0), 2)
 
+    # Write native max-pooled 128x128 Arkansas MRMS Severe raster bundle (exact hail/AzShear/pflag for all 3,605 towns!)
+    mrms_layers: Dict[str, np.ndarray] = {}
+    if "mesh" in decoded:
+        mrms_layers["mesh_in"] = (_downsample_mrms_128(decoded["mesh"][0], mode="max") / 25.4).astype(np.float32)
+    else:
+        mrms_layers["mesh_in"] = np.zeros(RASTER_N * RASTER_N, dtype=np.float32)
+    if "azshear" in decoded:
+        sub_az = decoded["azshear"][0]
+        raw_az = np.where(np.isfinite(sub_az) & (sub_az > 0.0), sub_az, 0.0)
+        sc = 1000.0 if (float(raw_az.max()) if raw_az.size else 0.0) < 0.25 else 1.0
+        mrms_layers["azshear_e3"] = (_downsample_mrms_128(raw_az * sc, mode="max")).astype(np.float32)
+    else:
+        mrms_layers["azshear_e3"] = np.zeros(RASTER_N * RASTER_N, dtype=np.float32)
+    if "pflag" in decoded:
+        mrms_layers["pflag"] = _downsample_mrms_128(decoded["pflag"][0], mode="nearest")
+    else:
+        mrms_layers["pflag"] = np.zeros(RASTER_N * RASTER_N, dtype=np.float32)
+    try:
+        write_ar_raster_bundle(
+            cache_dir / "rasters" / "mrms_ar128.bin",
+            {"model": "nssl_mrms_1km", "scan_utc": scan_iso},
+            mrms_layers,
+            grid_n=RASTER_N,
+        )
+    except Exception:
+        pass
+
     out = {
         "scan_utc": scan_iso,
+        "raster_grid_n": RASTER_N,
         "max_mesh_in": max_mesh_in,
         "max_azshear_0_2km_e3": max_azshear_e3,
         "hail_hotspots": hail_hotspots,

@@ -982,9 +982,9 @@ pub async fn fetch_point_ensemble(
         let rrfs_hr = rrfs_s3_snap
             .as_ref()
             .and_then(|s| s.lookup_hourly(&loc.id, loc.lat, loc.lon, t_iso));
-        let nbm_t = nbm_hr.and_then(|n| n.temp_f).filter(|v| v.is_finite() && (-35.0..=125.0).contains(v));
-        let hrrr_t = hrrr_hr.and_then(|h| h.temp_f).filter(|v| v.is_finite() && (-35.0..=125.0).contains(v));
-        let rrfs_t = rrfs_hr.and_then(|r| r.temp_f).filter(|v| v.is_finite() && (-35.0..=125.0).contains(v));
+        let nbm_t = nbm_hr.as_deref().and_then(|n| n.temp_f).filter(|v| v.is_finite() && (-35.0..=125.0).contains(v));
+        let hrrr_t = hrrr_hr.as_deref().and_then(|h| h.temp_f).filter(|v| v.is_finite() && (-35.0..=125.0).contains(v));
+        let rrfs_t = rrfs_hr.as_deref().and_then(|r| r.temp_f).filter(|v| v.is_finite() && (-35.0..=125.0).contains(v));
         match (nbm_t, hrrr_t, rrfs_t) {
             (Some(nt), Some(ht), Some(rt)) => {
                 t_center_final = 0.45 * t_center_final + 0.23 * nt + 0.17 * ht + 0.15 * rt;
@@ -1009,13 +1009,13 @@ pub async fn fetch_point_ensemble(
             }
             (None, None, None) => {}
         }
-        let pop = match nbm_hr.and_then(|n| n.pop_pct).filter(|v| v.is_finite()) {
+        let pop = match nbm_hr.as_deref().and_then(|n| n.pop_pct).filter(|v| v.is_finite()) {
             Some(np) => (0.65 * (pop as f64) + 0.35 * np).round().clamp(0.0, 100.0) as u8,
             None => pop,
         };
         let wind = match (
-            nbm_hr.and_then(|n| n.wind_mph).filter(|v| v.is_finite()),
-            hrrr_hr.and_then(|h| h.wind_mph).filter(|v| v.is_finite()),
+            nbm_hr.as_deref().and_then(|n| n.wind_mph).filter(|v| v.is_finite()),
+            hrrr_hr.as_deref().and_then(|h| h.wind_mph).filter(|v| v.is_finite()),
         ) {
             (Some(nw), Some(hw)) => (0.55 * wind_raw_f + 0.25 * nw + 0.20 * hw).round().max(0.0) as i32,
             (Some(nw), None) => (0.65 * wind_raw_f + 0.35 * nw).round().max(0.0) as i32,
@@ -1094,7 +1094,7 @@ pub async fn fetch_point_ensemble(
         );
         // Reinforce cold-season precip-type using direct 3 km HRRR categorical p-type + ECMWF 925/850/700 hPa warm nose!
         if (pop >= 20 || precip_p90 >= 0.01) && t_min <= 34 && wcode < 95 {
-            if let Some(hp) = hrrr_hr.map(|h| h.winter_ptype.as_str()) {
+            if let Some(hp) = hrrr_hr.as_deref().map(|h| h.winter_ptype.as_str()) {
                 if matches!(hp, "Freezing Rain" | "Sleet") {
                     precip_type = hp.to_string();
                 } else if hp == "Snow" && precip_type == "Rain" && t_min <= 33 {
@@ -1479,11 +1479,11 @@ pub async fn fetch_point_ensemble(
         let nbm_s3_day = nbm_s3_snap
             .as_ref()
             .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, date_str));
-        if let Some(nbm_d) = nbm_s3_day {
+        if let Some(ref nbm_d) = nbm_s3_day {
             let cur_hi_mid = 0.5 * (high_min as f64 + high_max as f64);
             let cur_lo_mid = 0.5 * (low_min as f64 + low_max as f64);
             let (blended_hi, blended_lo, _) =
-                blend_nbm_s3_daily(cur_hi_mid, cur_lo_mid, det_pop, nbm_d, &adaptive, d_idx);
+                blend_nbm_s3_daily(cur_hi_mid, cur_lo_mid, det_pop, nbm_d.as_ref(), &adaptive, d_idx);
             let mut hw_hi = (0.5 * (high_max - high_min) as f64).max(1.0);
             let mut hw_lo = (0.5 * (low_max - low_min) as f64).max(1.0);
             if let (Some(p10), Some(p90)) = (nbm_d.tmax_p10_f, nbm_d.tmax_p90_f) {

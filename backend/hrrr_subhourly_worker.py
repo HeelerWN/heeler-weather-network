@@ -34,6 +34,7 @@ from ar_hubs import (
     decode_grib_message,
     http_get_range,
     make_session,
+    parallel_decode_grib_blobs,
     parse_idx,
 )
 
@@ -126,24 +127,26 @@ def main() -> None:
             except Exception:
                 continue
 
-    hub_idxs: Optional[np.ndarray] = None
-    decoded_count = 0
+    if not blobs:
+        raise RuntimeError("No HRRR wrfsubhf 15-min GRIB2 messages downloaded")
+
+    sorted_items = sorted(blobs.items())
+    first_key, first_blob = sorted_items[0]
+    vals0, lats0, lons0 = decode_grib_message(first_blob, need_coords=(not lut_exists))
+    try:
+        hub_idxs = build_or_load_hub_lut(cache_dir, lut_name, lats0, lons0, len(vals0))
+    except Exception:
+        vals0, lats0, lons0 = decode_grib_message(first_blob, need_coords=True)
+        hub_idxs = build_or_load_hub_lut(cache_dir, lut_name, lats0, lons0, len(vals0))
+
+    decoded_map = {first_key: (vals0[hub_idxs].copy(), None)}
+    if len(sorted_items) > 1:
+        decoded_map.update(parallel_decode_grib_blobs(sorted_items[1:], hub_idxs, None, max_workers=8))
+    decoded_count = len(decoded_map)
     # lead_min -> fld -> array[49]
     grid_vals: Dict[int, Dict[str, np.ndarray]] = {}
-    for (lm, fld), blob in sorted(blobs.items()):
-        need_coords = (hub_idxs is None) and (not lut_exists)
-        try:
-            vals, lats, lons = decode_grib_message(blob, need_coords=need_coords)
-        except Exception:
-            continue
-        if hub_idxs is None:
-            try:
-                hub_idxs = build_or_load_hub_lut(cache_dir, lut_name, lats, lons, len(vals))
-            except Exception:
-                vals, lats, lons = decode_grib_message(blob, need_coords=True)
-                hub_idxs = build_or_load_hub_lut(cache_dir, lut_name, lats, lons, len(vals))
-        decoded_count += 1
-        grid_vals.setdefault(lm, {})[fld] = vals[hub_idxs]
+    for (lm, fld), (hv, _gv) in decoded_map.items():
+        grid_vals.setdefault(lm, {})[fld] = hv
 
     if not grid_vals:
         raise RuntimeError("No HRRR wrfsubhf 15-min GRIB2 messages decoded")

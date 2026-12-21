@@ -30,12 +30,16 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ar_hubs import (
     AR_HUBS,
+    RASTER_N,
+    build_or_load_grid_lut,
     build_or_load_hub_lut,
     decode_grib_message,
     finite_or_none,
     http_get_range,
     make_session,
+    parallel_decode_grib_blobs,
     parse_idx,
+    write_ar_raster_bundle,
 )
 
 S3_BASE = "https://noaa-hrrr-bdp-pds.s3.amazonaws.com"
@@ -158,7 +162,8 @@ def main() -> None:
     cyc_dt, base_url, fhs = discover_latest_hrrr_cycle(sess)
     hh = cyc_dt.strftime("%H")
     lut_name = "hrrr_conus_3km_hubs_lut_v1.npz"
-    lut_exists = (cache_dir / lut_name).exists()
+    grid_lut_name = f"hrrr_conus_3km_grid{RASTER_N}_lut_v1.npz"
+    lut_exists = (cache_dir / lut_name).exists() and (cache_dir / grid_lut_name).exists()
 
     def _fetch_idx(fh: int):
         grib_url = f"{base_url}/hrrr.t{hh}z.wrfsfcf{fh:02d}.grib2"
@@ -188,25 +193,34 @@ def main() -> None:
             except Exception:
                 continue
 
-    hub_idxs: Optional[np.ndarray] = None
-    decoded_count = 0
-    # fh -> fld -> array[49]
-    grid_vals: Dict[int, Dict[str, np.ndarray]] = {}
+    if not blobs:
+        raise RuntimeError("No HRRR 3km GRIB2 messages downloaded")
 
-    for (fh, fld), blob in sorted(blobs.items()):
-        need_coords = (hub_idxs is None) and (not lut_exists)
-        try:
-            vals, lats, lons = decode_grib_message(blob, need_coords=need_coords)
-        except Exception:
-            continue
-        if hub_idxs is None:
-            try:
-                hub_idxs = build_or_load_hub_lut(cache_dir, lut_name, lats, lons, len(vals))
-            except Exception:
-                vals, lats, lons = decode_grib_message(blob, need_coords=True)
-                hub_idxs = build_or_load_hub_lut(cache_dir, lut_name, lats, lons, len(vals))
-        decoded_count += 1
-        grid_vals.setdefault(fh, {})[fld] = vals[hub_idxs]
+    sorted_items = sorted(blobs.items())
+    first_key, first_blob = sorted_items[0]
+    vals0, lats0, lons0 = decode_grib_message(first_blob, need_coords=(not lut_exists))
+    try:
+        hub_idxs = build_or_load_hub_lut(cache_dir, lut_name, lats0, lons0, len(vals0))
+        grid_idxs = build_or_load_grid_lut(cache_dir, grid_lut_name, lats0, lons0, len(vals0), grid_n=RASTER_N)
+    except Exception:
+        vals0, lats0, lons0 = decode_grib_message(first_blob, need_coords=True)
+        hub_idxs = build_or_load_hub_lut(cache_dir, lut_name, lats0, lons0, len(vals0))
+        grid_idxs = build_or_load_grid_lut(cache_dir, grid_lut_name, lats0, lons0, len(vals0), grid_n=RASTER_N)
+
+    decoded_map: Dict[Tuple[int, str], Tuple[np.ndarray, Optional[np.ndarray]]] = {
+        first_key: (vals0[hub_idxs].copy(), vals0[grid_idxs].copy())
+    }
+    if len(sorted_items) > 1:
+        decoded_map.update(parallel_decode_grib_blobs(sorted_items[1:], hub_idxs, grid_idxs, max_workers=8))
+    decoded_count = len(decoded_map)
+
+    # fh -> fld -> array[49] and raster_vals[fh][fld] -> array[128*128]
+    grid_vals: Dict[int, Dict[str, np.ndarray]] = {}
+    raster_vals: Dict[int, Dict[str, np.ndarray]] = {}
+    for (fh, fld), (hv, gv) in decoded_map.items():
+        grid_vals.setdefault(fh, {})[fld] = hv
+        if gv is not None:
+            raster_vals.setdefault(fh, {})[fld] = gv
 
     if not grid_vals:
         raise RuntimeError("No HRRR 3km GRIB2 messages decoded")
@@ -434,10 +448,147 @@ def main() -> None:
                 ar_min_soil_moist_pct = init_soil_pct
                 ar_driest_soil_city = hub_name
 
+    # Build & atomically write native 3 km 128x128 Arkansas statewide HRRR raster bundle
+    if raster_vals:
+        g_sz = RASTER_N * RASTER_N
+        r_fhs = sorted(raster_vals.keys())
+        r_mlcape = np.zeros(g_sz, dtype=np.float32)
+        r_mlcin = np.zeros(g_sz, dtype=np.float32)
+        r_mucape = np.zeros(g_sz, dtype=np.float32)
+        r_srh01 = np.zeros(g_sz, dtype=np.float32)
+        r_srh03 = np.zeros(g_sz, dtype=np.float32)
+        r_shear06 = np.zeros(g_sz, dtype=np.float32)
+        r_stp = np.zeros(g_sz, dtype=np.float32)
+        r_scp = np.zeros(g_sz, dtype=np.float32)
+        r_uh25 = np.zeros(g_sz, dtype=np.float32)
+        r_gust = np.zeros(g_sz, dtype=np.float32)
+        r_refc = np.zeros(g_sz, dtype=np.float32)
+        r_smoke = np.zeros(g_sz, dtype=np.float32)
+        r_ptype = np.zeros(g_sz, dtype=np.float32)
+        r_snod = np.zeros(g_sz, dtype=np.float32)
+        r_soil = np.full(g_sz, np.nan, dtype=np.float32)
+
+        first_rf = raster_vals[r_fhs[0]]
+        if "snod" in first_rf:
+            s_arr = first_rf["snod"]
+            r_snod = np.where(np.isfinite(s_arr) & (s_arr >= 0.0), s_arr * 39.3701, 0.0).astype(np.float32)
+        if "mstav" in first_rf:
+            m_arr = first_rf["mstav"]
+            r_soil = np.where(np.isfinite(m_arr) & (m_arr >= 1.5) & (m_arr <= 99.0), m_arr, np.nan).astype(np.float32)
+
+        r_layers: Dict[str, np.ndarray] = {}
+        r_hourly_times: List[str] = []
+
+        for fh in r_fhs:
+            fm = raster_vals[fh]
+            def _ra(k: str) -> np.ndarray:
+                a = fm.get(k)
+                if a is None:
+                    return np.zeros(g_sz, dtype=np.float32)
+                return np.where(np.isfinite(a), a, 0.0).astype(np.float32)
+
+            mlc = np.maximum(0.0, _ra("mlcape"))
+            mlci = _ra("mlcin")
+            muc = np.maximum(0.0, _ra("mucape"))
+            s1 = np.maximum(0.0, _ra("srh01"))
+            s3 = np.maximum(0.0, _ra("srh03"))
+            sh_ms = np.hypot(_ra("ush06"), _ra("vsh06"))
+            sh_kt = sh_ms * 1.94384
+            uh = np.maximum(0.0, _ra("uh25"))
+            gu = np.maximum(0.0, _ra("gust") * 2.23694)
+            rf = _ra("refc")
+            smk_raw = np.maximum(0.0, _ra("smoke"))
+            smk = np.where(smk_raw < 1e-2, smk_raw * 1e9, smk_raw)
+
+            cin_t = np.where(mlci <= -200.0, 0.0, np.where(mlci >= -50.0, 1.0, (200.0 + mlci) / 150.0))
+            stp_a = np.where(
+                (mlc >= 100.0) & (s1 > 0.0) & (sh_ms >= 12.5),
+                np.maximum(0.0, (mlc / 1500.0) * (s1 / 150.0) * (np.minimum(sh_ms, 30.0) / 20.0) * cin_t),
+                0.0,
+            ).astype(np.float32)
+            scp_a = np.where(
+                (muc >= 150.0) & (s3 > 0.0) & (sh_ms >= 10.0),
+                np.maximum(0.0, (muc / 1000.0) * (s3 / 50.0) * (np.minimum(sh_ms, 20.0) / 20.0)),
+                0.0,
+            ).astype(np.float32)
+
+            better_stp = stp_a > r_stp
+            r_mlcin = np.where(better_stp, mlci, np.where((r_stp == 0.0) & (mlc > r_mlcape), mlci, r_mlcin))
+            r_stp = np.maximum(r_stp, stp_a)
+            r_scp = np.maximum(r_scp, scp_a)
+            r_mlcape = np.maximum(r_mlcape, mlc)
+            r_mucape = np.maximum(r_mucape, muc)
+            r_srh01 = np.maximum(r_srh01, s1)
+            r_srh03 = np.maximum(r_srh03, s3)
+            r_shear06 = np.maximum(r_shear06, sh_kt)
+            r_uh25 = np.maximum(r_uh25, uh)
+            r_gust = np.maximum(r_gust, gu)
+            r_refc = np.maximum(r_refc, rf)
+            r_smoke = np.maximum(r_smoke, smk)
+
+            step_pt = np.where(
+                _ra("cfrzr") >= 0.5, 4.0,
+                np.where(_ra("cicep") >= 0.5, 3.0,
+                np.where(_ra("csnow") >= 0.5, 2.0,
+                np.where(_ra("crain") >= 0.5, 1.0, 0.0))),
+            ).astype(np.float32)
+            r_ptype = np.maximum(r_ptype, step_pt)
+
+            if "tmp2m" in fm:
+                t_ct = (cyc_dt + dt.timedelta(hours=fh)).astimezone(CT).strftime("%Y-%m-%dT%H:00")
+                r_hourly_times.append(t_ct)
+                tk = fm["tmp2m"]
+                r_layers[f"h:{t_ct}:temp_f"] = np.where(np.isfinite(tk), (tk - 273.15) * 9.0 / 5.0 + 32.0, np.nan).astype(np.float32)
+                if "dpt2m" in fm:
+                    dk = fm["dpt2m"]
+                    r_layers[f"h:{t_ct}:dew_f"] = np.where(np.isfinite(dk), (dk - 273.15) * 9.0 / 5.0 + 32.0, np.nan).astype(np.float32)
+                if "u10" in fm and "v10" in fm:
+                    r_layers[f"h:{t_ct}:wind_mph"] = (np.hypot(_ra("u10"), _ra("v10")) * 2.23694).astype(np.float32)
+                if "tcdc" in fm:
+                    r_layers[f"h:{t_ct}:cloud_pct"] = np.clip(_ra("tcdc"), 0.0, 100.0).astype(np.float32)
+                if "apcp" in fm:
+                    div = 3.0 if fh > 1 else 1.0
+                    r_layers[f"h:{t_ct}:qpf_in"] = (np.maximum(0.0, _ra("apcp")) / (25.4 * div)).astype(np.float32)
+                r_layers[f"h:{t_ct}:ptype_code"] = step_pt
+
+        r_layers.update(
+            {
+                "mlcape": r_mlcape,
+                "mlcin": r_mlcin,
+                "mucape": r_mucape,
+                "srh01": r_srh01,
+                "srh03": r_srh03,
+                "shear06_kt": r_shear06,
+                "stp": r_stp,
+                "scp": r_scp,
+                "uh25": r_uh25,
+                "gust_mph": r_gust,
+                "refc_dbz": r_refc,
+                "smoke_ugm3": r_smoke,
+                "snod_in": r_snod,
+                "soil_pct": r_soil,
+                "ptype_code": r_ptype,
+            }
+        )
+        try:
+            write_ar_raster_bundle(
+                cache_dir / "rasters" / "hrrr_ar128.bin",
+                {
+                    "model": "noaa_hrrr_3km",
+                    "cycle_utc": cyc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "hourly_times": r_hourly_times,
+                },
+                r_layers,
+                grid_n=RASTER_N,
+            )
+        except Exception:
+            pass
+
     out = {
         "cycle_utc": cyc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "cycle_label": cyc_dt.strftime("%b %-d %HZ HRRR 3km"),
         "resolution_km": 3.0,
+        "raster_grid_n": RASTER_N,
         "max_forecast_hour": max(grid_vals.keys()),
         "records_decoded": decoded_count,
         "elapsed_ms": int(round((time.time() - t0) * 1000)),
