@@ -702,70 +702,67 @@ function buildDay13HazardContourUrl(
   }
 
   // 4. Heeler Significant Severe Intensity contour (ML v2 + REFS/ECMWF Physics equivalent to NWS CIG/Hatched)
-  //    Draws a crisp dark-haloed electric-pink dash-dot outline (0% fill) where intensity >= 2/3 (Significant)
-  //    or >= 3/3 (Extremely Severe), never clashing with NWS white-dotted CIG or Heeler solid probability bands.
+  //    Draws ONE clean dark-haloed electric-pink dash-dot outline (0% fill) where intensity >= 2/3 (Significant),
+  //    matching the map key 1-to-1 with zero mystery single-town inner bullseye rings.
   let sigPillEntry: { tag: string; strokeHex: string; candidates: [number, number][] } | null = null;
   if (maxInt >= 2) {
-    const sigTiers: [number, string, string, number][] = [
-      [1.55, 'Heeler Sig', '#f472b6', 2.8],
-      [2.55, 'Heeler High Sig', '#fb7185', 3.2],
-    ];
-    for (const [lvl, tag, strokeHex, lw] of sigTiers) {
-      if (maxInt < Math.ceil(lvl)) continue;
-      const traceSig = () => {
-        ctx.beginPath();
-        for (let j = 0; j < gh - 1; j++) {
-          for (let i = 0; i < gw - 1; i++) {
-            const vTL = sigGrid[j * gw + i];
-            const vTR = sigGrid[j * gw + i + 1];
-            const vBR = sigGrid[(j + 1) * gw + i + 1];
-            const vBL = sigGrid[(j + 1) * gw + i];
-            const x0 = ((i + 0.5) / gw) * W;
-            const x1 = ((i + 1.5) / gw) * W;
-            const y0 = ((j + 0.5) / gh) * H;
-            const y1 = ((j + 1.5) / gh) * H;
+    const lvl = 1.55;
+    const strokeHex = '#f472b6';
+    const lw = 2.8;
+    const tag = maxInt >= 3 ? 'Heeler High Sig' : 'Heeler Sig';
+    const traceSig = () => {
+      ctx.beginPath();
+      for (let j = 0; j < gh - 1; j++) {
+        for (let i = 0; i < gw - 1; i++) {
+          const vTL = sigGrid[j * gw + i];
+          const vTR = sigGrid[j * gw + i + 1];
+          const vBR = sigGrid[(j + 1) * gw + i + 1];
+          const vBL = sigGrid[(j + 1) * gw + i];
+          const x0 = ((i + 0.5) / gw) * W;
+          const x1 = ((i + 1.5) / gw) * W;
+          const y0 = ((j + 0.5) / gh) * H;
+          const y1 = ((j + 1.5) / gh) * H;
 
-            const seg: [number, number][] = [];
-            const t = (a: number, b: number) => (lvl - a) / (b - a);
-            if ((vTL < lvl) !== (vTR < lvl)) seg.push([x0 + t(vTL, vTR) * (x1 - x0), y0]);
-            if ((vTR < lvl) !== (vBR < lvl)) seg.push([x1, y0 + t(vTR, vBR) * (y1 - y0)]);
-            if ((vBL < lvl) !== (vBR < lvl)) seg.push([x0 + t(vBL, vBR) * (x1 - x0), y1]);
-            if ((vTL < lvl) !== (vBL < lvl)) seg.push([x0, y0 + t(vTL, vBL) * (y1 - y0)]);
+          const seg: [number, number][] = [];
+          const t = (a: number, b: number) => (lvl - a) / (b - a);
+          if ((vTL < lvl) !== (vTR < lvl)) seg.push([x0 + t(vTL, vTR) * (x1 - x0), y0]);
+          if ((vTR < lvl) !== (vBR < lvl)) seg.push([x1, y0 + t(vTR, vBR) * (y1 - y0)]);
+          if ((vBL < lvl) !== (vBR < lvl)) seg.push([x0 + t(vBL, vBR) * (x1 - x0), y1]);
+          if ((vTL < lvl) !== (vBL < lvl)) seg.push([x0, y0 + t(vTL, vBL) * (y1 - y0)]);
 
-            if (seg.length >= 2) {
-              ctx.moveTo(seg[0][0], seg[0][1]);
-              ctx.lineTo(seg[1][0], seg[1][1]);
-            }
-          }
-        }
-        ctx.stroke();
-      };
-
-      ctx.setLineDash([10, 5, 2, 5]);
-      ctx.strokeStyle = 'rgba(9, 13, 22, 0.90)';
-      ctx.lineWidth = lw + 2.2;
-      traceSig();
-
-      ctx.strokeStyle = strokeHex;
-      ctx.lineWidth = lw;
-      traceSig();
-      ctx.setLineDash([]);
-
-      const sigCandidates: [number, number][] = [];
-      for (let gy = 0; gy < gh; gy += 2) {
-        const lat = mercYToLat(mercNorth - ((gy + 0.5) / gh) * mercSpan);
-        if (lat < 33.25 || lat > 36.25) continue;
-        for (let gx = 0; gx < gw; gx += 2) {
-          const lon = minLon + ((gx + 0.5) / gw) * (maxLon - minLon);
-          if (lon < -94.30 || lon > -90.20) continue;
-          if (sigGrid[gy * gw + gx] >= lvl) {
-            sigCandidates.push([lat, lon]);
+          if (seg.length >= 2) {
+            ctx.moveTo(seg[0][0], seg[0][1]);
+            ctx.lineTo(seg[1][0], seg[1][1]);
           }
         }
       }
-      if (sigCandidates.length >= 4) {
-        sigPillEntry = { tag, strokeHex, candidates: sigCandidates };
+      ctx.stroke();
+    };
+
+    ctx.setLineDash([10, 5, 2, 5]);
+    ctx.strokeStyle = 'rgba(9, 13, 22, 0.90)';
+    ctx.lineWidth = lw + 2.2;
+    traceSig();
+
+    ctx.strokeStyle = strokeHex;
+    ctx.lineWidth = lw;
+    traceSig();
+    ctx.setLineDash([]);
+
+    const sigCandidates: [number, number][] = [];
+    for (let gy = 0; gy < gh; gy += 2) {
+      const lat = mercYToLat(mercNorth - ((gy + 0.5) / gh) * mercSpan);
+      if (lat < 33.25 || lat > 36.25) continue;
+      for (let gx = 0; gx < gw; gx += 2) {
+        const lon = minLon + ((gx + 0.5) / gw) * (maxLon - minLon);
+        if (lon < -94.30 || lon > -90.20) continue;
+        if (sigGrid[gy * gw + gx] >= lvl) {
+          sigCandidates.push([lat, lon]);
+        }
       }
+    }
+    if (sigCandidates.length >= 4) {
+      sigPillEntry = { tag, strokeHex, candidates: sigCandidates };
     }
   }
   ctx.restore();

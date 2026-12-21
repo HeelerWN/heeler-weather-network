@@ -4660,8 +4660,9 @@ async fn build_independent_day13_severe_points(
                         torn_i = if torn_p < 2 {
                             0
                         } else if torn_p >= 20
+                            && max_cape >= 1000.0
                             && ((sig_t_ml >= 5.5 && stp_live >= 2.5)
-                                || (uh150 >= 15 && hlcy200 >= 40)
+                                || (uh150 >= 25 && hlcy200 >= 40)
                                 || (stp_live >= 4.0 && ml_inp.coinc_shear01_kt >= 32.0 && max_dew >= 65.0))
                         {
                             3
