@@ -1065,6 +1065,22 @@ pub fn verify_grounded_severe_prose(
             }
         }
     }
+    // Reject false attribution of a Heeler Sig / EF2+ zone when facts explicitly confirm Heeler Sig is NONE
+    if facts_lc.contains("heeler sig stronger-storm zone: none") {
+        let conflated = [
+            "both spc and heeler highlight a stronger",
+            "both spc and heeler flag a stronger",
+            "both spc and heeler highlight ef2",
+            "both spc and heeler highlight a significant",
+            "both nws and heeler highlight a stronger",
+            "heeler sig zone",
+            "heeler's stronger-tornado",
+            "heeler highlights an ef2",
+        ];
+        if conflated.iter().any(|p| lc.contains(p)) {
+            return false;
+        }
+    }
     // Scan explicit percentages ("XX%") — reject fabricated spikes (> max(ar_max_pct, spc_floor) + 25),
     // including ungrounded 100%, unless the exact percentage appears verbatim in `facts` (e.g. ProbSevere 85%).
     let mut facts_pcts = [false; 101];
@@ -1195,6 +1211,14 @@ mod tests {
             "SLGT",
             false,
             Some("SPC SLGT, 15% wind, 5% tornado"),
+        ));
+        // Must reject conflating Official SPC CIG1 into Heeler when Heeler Sig is NONE
+        assert!(!verify_grounded_severe_prose(
+            "Both SPC and Heeler highlight a stronger-tornado (EF2+) threat across central Arkansas.",
+            10,
+            "SLGT",
+            false,
+            Some("Official NOAA SPC Stronger-Storm Zone (CIG/Hatched): Stronger Tornado (EF2+). Heeler Sig Stronger-Storm Zone: NONE active in Arkansas."),
         ));
     }
 

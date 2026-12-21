@@ -6320,14 +6320,16 @@ async fn build_severe_response(
         if ar_sig_h > 0 { heeler_sig_hazards.push("2\"+ Hail"); }
     }
     let heeler_sig_str = if !heeler_sig_hazards.is_empty() {
-        format!(" Heeler Significant Intensity (ML + REFS/Physics): {}.", heeler_sig_hazards.join(", "))
+        format!(" Heeler Sig Stronger-Storm Zone (ML + REFS/Physics): {}.", heeler_sig_hazards.join(", "))
+    } else if significant_severe {
+        " Heeler Sig Stronger-Storm Zone: NONE active in Arkansas (attribute the stronger-storm / EF2+ zone strictly to Official NOAA SPC, NOT to Heeler).".to_string()
     } else {
         String::new()
     };
     let sig_str = format!(
         "{}{}",
         if significant_severe {
-            format!(" Official SPC Hatched/CIG Significant Severe: {}.", significant_hazards.join(", "))
+            format!(" Official NOAA SPC Stronger-Storm Zone (CIG/Hatched): {}.", significant_hazards.join(", "))
         } else {
             String::new()
         },
