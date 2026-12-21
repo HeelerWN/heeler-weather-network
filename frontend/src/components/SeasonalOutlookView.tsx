@@ -225,7 +225,7 @@ export function SeasonalOutlookView({
       const valStr =
         mapMetric === 'temp'
           ? fmtSigned(reg.temp_anomaly_f, '°F', 1)
-          : fmtSigned(reg.precip_anomaly_pct, '%', 0);
+          : `${fmtSigned(reg.precip_anomaly_pct, '%', 0)} rain`;
       const pillBorder =
         mapMetric === 'temp'
           ? reg.temp_anomaly_f >= 1.2
@@ -300,34 +300,39 @@ export function SeasonalOutlookView({
                 {horizon.title} · {horizon.window_label}
               </span>
               <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${ensoTone}`}>
-                ENSO: {enso.phase} ({enso.oni_c >= 0 ? '+' : ''}
-                {enso.oni_c.toFixed(2)}°C)
+                Pacific Pattern: {enso.phase.replace(/^ENSO[-\s]*/i, '')}
               </span>
             </div>
             <h1 className="font-editorial text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100">
-              {formatCpcMatchedVerdict(
-                horizon.prob_above_temp_pct,
-                horizon.prob_near_temp_pct,
-                horizon.prob_below_temp_pct
-              ).replace(/ \(\d+%\)/, '')}{' '}
-              Temperatures &amp;{' '}
-              {formatCpcMatchedVerdict(
-                horizon.prob_above_precip_pct,
-                horizon.prob_near_precip_pct,
-                horizon.prob_below_precip_pct
-              ).replace(/ \(\d+%\)/, '')}{' '}
-              Precipitation
+              {(() => {
+                const tLbl = formatCpcMatchedVerdict(
+                  horizon.prob_above_temp_pct,
+                  horizon.prob_near_temp_pct,
+                  horizon.prob_below_temp_pct
+                ).replace(/ \(\d+%\)/, '');
+                const pLbl = formatCpcMatchedVerdict(
+                  horizon.prob_above_precip_pct,
+                  horizon.prob_near_precip_pct,
+                  horizon.prob_below_precip_pct
+                ).replace(/ \(\d+%\)/, '');
+                const tPhrase = tLbl === 'Equal Chances' ? 'No Strong Temperature Tilt' : `${tLbl} Temperatures`;
+                const pPhrase = pLbl === 'Equal Chances' ? 'Balanced Rainfall Odds' : `${pLbl} Precipitation`;
+                return `${tPhrase} & ${pPhrase}`;
+              })()}
             </h1>
             <p className="text-xs text-slate-600 dark:text-slate-400">
               {hasMembers ? (
                 <>
-                  Independent <strong className="text-slate-800 dark:text-slate-200">{horizon.model_name}</strong> ({horizon.member_count} climate ensemble members) compared directly alongside Official NOAA Climate Prediction Center ({isOneMonth ? '1-Month' : '3-Month'}) outlooks.
+                  Independent Heeler climate projection ({horizon.member_count} global model runs) compared side-by-side with Official NOAA Climate Prediction Center ({isOneMonth ? '1-Month' : '3-Month'}) outlooks.
                 </>
               ) : (
                 <>
-                  Official NOAA Climate Prediction Center ({isOneMonth ? '1-Month' : '3-Month'}) outlooks shown while ECMWF climate ensemble refreshes.
+                  Official NOAA Climate Prediction Center ({isOneMonth ? '1-Month' : '3-Month'}) outlooks shown while climate models refresh.
                 </>
               )}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Note: Outlook % = odds of finishing warmer/cooler (or wetter/drier) than typical — not how much hotter or wetter. &ldquo;Equal Chances&rdquo; = no clear tilt either way.
             </p>
           </div>
           <div className="text-right text-[11px] font-mono text-slate-500 dark:text-slate-400">
@@ -356,7 +361,7 @@ export function SeasonalOutlookView({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div className="rounded-xl border border-sky-500/30 bg-sky-500/5 dark:bg-sky-500/10 p-3 space-y-1.5">
                 <div className="text-[10px] font-extrabold uppercase tracking-wider text-sky-700 dark:text-sky-300">
-                  Heeler {isOneMonth ? 'EC46 + SEAS5' : 'ECMWF SEAS5'}
+                  Heeler Climate Model
                 </div>
                 <div className="text-xs font-bold text-slate-900 dark:text-white">
                   {formatCpcMatchedVerdict(
@@ -366,7 +371,7 @@ export function SeasonalOutlookView({
                   )}
                 </div>
                 <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                  Avg {fmtSigned(horizon.temp_anomaly_f, '°F', 1)} vs. normal
+                  Projected temp: {fmtSigned(horizon.temp_anomaly_f, '°F', 1)} vs. typical
                 </div>
                 <div className="h-2 rounded-full overflow-hidden flex bg-slate-200 dark:bg-slate-800">
                   <div
@@ -425,7 +430,7 @@ export function SeasonalOutlookView({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 dark:bg-emerald-500/10 p-3 space-y-1.5">
                 <div className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
-                  Heeler {isOneMonth ? 'EC46 + SEAS5' : 'ECMWF SEAS5'}
+                  Heeler Climate Model
                 </div>
                 <div className="text-xs font-bold text-slate-900 dark:text-white">
                   {formatCpcMatchedVerdict(
@@ -435,7 +440,7 @@ export function SeasonalOutlookView({
                   )}
                 </div>
                 <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                  Avg {fmtSigned(horizon.precip_anomaly_pct, '%', 0)} vs. normal
+                  Projected rain: {fmtSigned(horizon.precip_anomaly_pct, '%', 0)} vs. typical
                 </div>
                 <div className="h-2 rounded-full overflow-hidden flex bg-slate-200 dark:bg-slate-800">
                   <div
@@ -487,8 +492,8 @@ export function SeasonalOutlookView({
                 Heeler AI Seasonal Briefing
               </h2>
               {aiModelUsed && (
-                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                  {aiModelUsed}
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                  Heeler AI Summary
                 </span>
               )}
             </div>
@@ -514,10 +519,10 @@ export function SeasonalOutlookView({
             <div>
               <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                 <Compass className="w-3.5 h-3.5 text-sky-500" />
-                {isOneMonth ? '1-Month' : '3-Month Seasonal'} Outlook Map (NOAA CPC Contours + Heeler AR Pins)
+                {isOneMonth ? '1-Month' : '3-Month Seasonal'} Outlook Map (Official NOAA + Heeler AR Pins)
               </h2>
               <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
-                Background: Official NOAA CPC {mapMetric === 'temp' ? 'Temperature' : 'Precipitation'} ({mapMetric === 'temp' ? horizon.cpc_temp.valid_label : horizon.cpc_precip.valid_label}) · Pins: Heeler {isOneMonth ? 'EC46+SEAS5' : 'SEAS5'}
+                Background: Official NOAA {mapMetric === 'temp' ? 'Temperature' : 'Precipitation'} ({mapMetric === 'temp' ? horizon.cpc_temp.valid_label : horizon.cpc_precip.valid_label}) · Pins: Heeler Climate Model
               </p>
             </div>
             <div className="flex gap-1.5">
@@ -553,8 +558,8 @@ export function SeasonalOutlookView({
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
             <span>
               {mapMetric === 'temp'
-                ? 'Shaded contours: Official NOAA CPC Temp probability (Red/Orange = Above Normal, Blue = Below Normal). Pills: Heeler ensemble °F departure.'
-                : 'Shaded contours: Official NOAA CPC Precip probability (Green = Above Normal, Brown/Tan = Below Normal). Pills: Heeler ensemble % departure.'}
+                ? 'Shaded areas: Official NOAA temp odds (Red/Orange = Warmer than typical, Blue = Cooler). Pins: Heeler projected °F vs. typical.'
+                : 'Shaded areas: Official NOAA rain odds (Green = Wetter than typical, Brown/Tan = Drier). Pins: Heeler projected rain % vs. typical.'}
             </span>
           </div>
         </div>
@@ -633,26 +638,44 @@ export function SeasonalOutlookView({
                   {(() => {
                     const belowT = m.prob_below_temp_pct;
                     const showBelowT = typeof belowT === 'number' && belowT > m.prob_above_temp_pct && belowT >= 40;
-                    const showAboveT = m.prob_above_temp_pct >= 40 && (!showBelowT);
+                    const showAboveT = m.prob_above_temp_pct >= 40 && !showBelowT;
                     return (
                       <span>
-                        {showBelowT ? 'Below Normal Temp: ' : showAboveT ? 'Above Normal Temp: ' : 'Temp Lean (Above): '}
-                        <strong className={showBelowT ? 'text-sky-600 dark:text-sky-400' : showAboveT ? 'text-amber-600 dark:text-amber-400' : 'text-slate-700 dark:text-slate-300'}>
-                          {showBelowT ? belowT : m.prob_above_temp_pct}%
-                        </strong>
+                        {showBelowT ? (
+                          <>
+                            Cooler Odds: <strong className="text-sky-600 dark:text-sky-400">{belowT}%</strong>
+                          </>
+                        ) : showAboveT ? (
+                          <>
+                            Warmer Odds: <strong className="text-amber-600 dark:text-amber-400">{m.prob_above_temp_pct}%</strong>
+                          </>
+                        ) : (
+                          <>
+                            Temp: <strong className="text-slate-700 dark:text-slate-300">Balanced odds</strong>
+                          </>
+                        )}
                       </span>
                     );
                   })()}
                   {(() => {
                     const belowP = m.prob_below_precip_pct;
                     const showBelowP = typeof belowP === 'number' && belowP > m.prob_above_precip_pct && belowP >= 40;
-                    const showAboveP = m.prob_above_precip_pct >= 40 && (!showBelowP);
+                    const showAboveP = m.prob_above_precip_pct >= 40 && !showBelowP;
                     return (
                       <span>
-                        {showBelowP ? 'Below Normal Precip: ' : showAboveP ? 'Above Normal Precip: ' : 'Precip Lean (Above): '}
-                        <strong className={showBelowP ? 'text-amber-600 dark:text-amber-400' : showAboveP ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-700 dark:text-slate-300'}>
-                          {showBelowP ? belowP : m.prob_above_precip_pct}%
-                        </strong>
+                        {showBelowP ? (
+                          <>
+                            Drier Odds: <strong className="text-amber-600 dark:text-amber-400">{belowP}%</strong>
+                          </>
+                        ) : showAboveP ? (
+                          <>
+                            Wetter Odds: <strong className="text-emerald-600 dark:text-emerald-400">{m.prob_above_precip_pct}%</strong>
+                          </>
+                        ) : (
+                          <>
+                            Rain: <strong className="text-slate-700 dark:text-slate-300">Balanced odds</strong>
+                          </>
+                        )}
                       </span>
                     );
                   })()}
@@ -710,10 +733,10 @@ export function SeasonalOutlookView({
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
               <Globe2 className="w-3.5 h-3.5 text-sky-500" />
-              Live Pacific ENSO Climate Driver
+              El Niño / La Niña Status (Pacific Ocean)
             </h2>
             <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${ensoTone}`}>
-              {enso.phase}
+              {enso.phase.replace(/^ENSO[-\s]*/i, '')}
             </span>
           </div>
           <div className="flex items-baseline gap-3">
@@ -721,8 +744,8 @@ export function SeasonalOutlookView({
               {enso.oni_c >= 0 ? '+' : ''}
               {enso.oni_c.toFixed(2)}°C
             </span>
-            <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
-              NOAA CPC ONI ({enso.season_label})
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              Pacific Ocean temp vs. normal ({enso.season_label}) · El Niño ≥ +0.5°C, La Niña ≤ -0.5°C
             </span>
           </div>
           <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">

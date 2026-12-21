@@ -164,17 +164,81 @@ function formatFrameFullTime(iso: string): string {
   try {
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return iso;
-    const datePart = d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
-    const localTime = d.toLocaleTimeString([], {
+    const datePart = d.toLocaleDateString('en-US', {
+      timeZone: 'America/Chicago',
+      weekday: 'short',
+      month: 'short',
+      day: 'numeric',
+    });
+    const localTime = d.toLocaleTimeString('en-US', {
+      timeZone: 'America/Chicago',
       hour: 'numeric',
       minute: '2-digit',
       timeZoneName: 'short',
     });
-    const utcH = String(d.getUTCHours()).padStart(2, '0');
-    const utcM = String(d.getUTCMinutes()).padStart(2, '0');
-    return `${datePart} · ${localTime} (${utcH}:${utcM}Z)`;
+    return `${datePart} · ${localTime}`;
   } catch {
     return iso;
+  }
+}
+
+function formatReportCentralTime(rawUtc: string): string {
+  const s = (rawUtc || '').trim();
+  if (!s) return '';
+  try {
+    const parsed = Date.parse(s);
+    if (!Number.isNaN(parsed)) {
+      return new Date(parsed).toLocaleTimeString('en-US', {
+        timeZone: 'America/Chicago',
+        hour: 'numeric',
+        minute: '2-digit',
+        timeZoneName: 'short',
+      });
+    }
+    // Handle SPC CSV formats like "2315Z", "2315 UTC", "23:15Z", "2315"
+    const m = s.match(/^(\d{2}):?(\d{2})\s*(Z|UTC)?$/i);
+    if (m) {
+      const hh = Number(m[1]);
+      const mm = Number(m[2]);
+      if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+        const now = new Date();
+        const candidate = new Date(
+          Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), hh, mm)
+        );
+        // If UTC clock rolled past midnight relative to the report, adjust by 1 day
+        if (candidate.getTime() - now.getTime() > 6 * 3600_000) {
+          candidate.setUTCDate(candidate.getUTCDate() - 1);
+        }
+        return candidate.toLocaleTimeString('en-US', {
+          timeZone: 'America/Chicago',
+          hour: 'numeric',
+          minute: '2-digit',
+          timeZoneName: 'short',
+        });
+      }
+    }
+  } catch {
+    // Fall back to raw string
+  }
+  return s;
+}
+
+function friendlyProductLabel(id: string, fallback: string): string {
+  switch ((id || '').toLowerCase()) {
+    case 'ref':
+      return 'Rain & Hail';
+    case 'vel':
+      return 'Wind Speed';
+    case 'srv':
+      return 'Rotation (SRV)';
+    case 'cc':
+      return 'Debris (CC)';
+    case 'zdr':
+      return 'Hail Check (ZDR)';
+    case 'sw':
+      return 'Turbulence';
+    default:
+      return fallback;
   }
 }
 
@@ -506,9 +570,9 @@ function RadarPaneView({
       <div className={`flex flex-wrap items-center ${expandedMode ? 'gap-1.5' : 'gap-2.5'}`}>
         <span className="font-semibold text-slate-700 dark:text-slate-200">
           {isMosaic
-            ? 'Mosaic (dBZ):'
-            : `${activeProductSpec?.short_label ?? 'Radar'} ${
-                activeProductSpec?.unit ? `(${activeProductSpec.unit})` : ''
+            ? 'Rain & Hail (dBZ):'
+            : `${friendlyProductLabel(activeProductSpec?.id ?? '', activeProductSpec?.short_label ?? 'Radar')}${
+                activeProductSpec?.unit ? ` (${activeProductSpec.unit === 'kt' ? 'wind speed' : activeProductSpec.unit})` : ''
               }:`}
         </span>
         {(activeProductSpec?.legend ?? []).map(([lbl, color]) => (
@@ -517,8 +581,16 @@ function RadarPaneView({
             <span className="font-mono text-[10px]">{lbl}</span>
           </span>
         ))}
+        {showReports && stormReports.length > 0 && (
+          <span className="inline-flex items-center gap-1.5 pl-1.5 ml-1 border-l border-slate-300 dark:border-slate-700 text-[10.5px] text-slate-600 dark:text-slate-300">
+            <span className="font-semibold text-slate-700 dark:text-slate-200">Reports:</span>
+            <span className="text-rose-600 dark:text-rose-400 font-bold">T</span>=Tornado
+            <span className="text-emerald-600 dark:text-emerald-400 font-bold">H</span>=Hail
+            <span className="text-sky-600 dark:text-sky-400 font-bold">W</span>=Wind
+          </span>
+        )}
       </div>
-      {!dualMode && !expandedMode && activeProductSpec && (
+      {activeProductSpec && (
         <span className="text-[11px] text-slate-500 dark:text-slate-400">
           {activeProductSpec.description}
         </span>
@@ -624,23 +696,23 @@ function RadarPaneView({
               onChange={(e) => onChangeCfg({ ...cfg, site: e.target.value, tilt: 1 })}
               className="px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-900 dark:text-white focus:outline-none focus:border-cyan-500 cursor-pointer max-w-[165px]"
             >
-              <optgroup label="Single-Site NEXRAD Level II">
+              <optgroup label="Local Arkansas Radars">
                 {(meta?.sites ?? [
                   { id: 'KLZK', name: 'Little Rock, AR', region: 'Central AR', lat: 34.8364, lon: -92.2622 },
                 ]).map((s) => (
                   <option key={s.id} value={s.id}>
-                    {s.id} · {s.name}
+                    {s.name} ({s.id})
                   </option>
                 ))}
               </optgroup>
-              <optgroup label="Regional Composite">
+              <optgroup label="Regional Overview">
                 <option value="MOSAIC">Regional Mosaic</option>
               </optgroup>
             </select>
 
             {!isMosaic && (
               <select
-                aria-label={`Select radar elevation tilt for Radar ${paneId}`}
+                aria-label={`Select radar beam height for Radar ${paneId}`}
                 value={cfg.tilt}
                 onChange={(e) => onChangeCfg({ ...cfg, tilt: Number(e.target.value) })}
                 className="px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-[11px] font-mono font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-violet-500 cursor-pointer"
@@ -660,6 +732,7 @@ function RadarPaneView({
                 <button
                   key={p.id}
                   type="button"
+                  title={p.description}
                   onClick={() => onChangeCfg({ ...cfg, product: p.id })}
                   className={`px-1.5 py-0.5 rounded text-[10.5px] font-semibold transition cursor-pointer ${
                     cfg.product === p.id
@@ -667,7 +740,7 @@ function RadarPaneView({
                       : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:border-cyan-500/60'
                   }`}
                 >
-                  {p.short_label}
+                  {friendlyProductLabel(p.id, p.short_label)}
                 </button>
               ))}
             </div>
@@ -701,17 +774,17 @@ function RadarPaneView({
                 onChange={(e) => onChangeCfg({ ...cfg, site: e.target.value, tilt: 1 })}
                 className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:border-cyan-500 cursor-pointer max-w-[260px]"
               >
-                <optgroup label="Single-Site NEXRAD Level II (Multi-Tilt & Dual-Pol)">
+                <optgroup label="Local Arkansas Radars (High-Detail Live)">
                   {(meta?.sites ?? [
                     { id: 'KLZK', name: 'Little Rock, AR', region: 'Central AR', lat: 34.8364, lon: -92.2622 },
                   ]).map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.id} — {s.name} ({s.region})
+                      {s.name} ({s.id} · {s.region})
                     </option>
                   ))}
                 </optgroup>
-                <optgroup label="Multi-Radar Regional Composite">
-                  <option value="MOSAIC">Regional Mosaic (3–16 Frame Composite)</option>
+                <optgroup label="Statewide Overview">
+                  <option value="MOSAIC">Regional Mosaic (Full-State View)</option>
                 </optgroup>
               </select>
             </div>
@@ -725,6 +798,7 @@ function RadarPaneView({
                   <button
                     key={p.id}
                     type="button"
+                    title={p.description}
                     onClick={() => onChangeCfg({ ...cfg, product: p.id })}
                     className={`px-2 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer ${
                       cfg.product === p.id
@@ -732,7 +806,7 @@ function RadarPaneView({
                         : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:border-cyan-500/60'
                     }`}
                   >
-                    {p.short_label}
+                    {friendlyProductLabel(p.id, p.short_label)}
                   </button>
                 ))}
               </div>
@@ -742,8 +816,11 @@ function RadarPaneView({
           {/* Elevation Tilts Row */}
           {!isMosaic && (
             <div className="flex flex-wrap items-center gap-1 pt-2 border-t border-slate-200/80 dark:border-slate-800/80">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mr-1">
-                Tilt:
+              <span
+                title="Radar beam height — Tilt 1 (0.5°) looks closest to the ground; higher tilts look higher into storms."
+                className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mr-1"
+              >
+                Beam Height:
               </span>
               {tiltOptions.map((t) => (
                 <button
@@ -759,6 +836,9 @@ function RadarPaneView({
                   {t.label}
                 </button>
               ))}
+              <span className="hidden sm:inline text-[10px] text-slate-400 ml-1">
+                (Lowest = closest to ground)
+              </span>
             </div>
           )}
 
@@ -894,7 +974,7 @@ function RadarPaneView({
                 fillOpacity: fresh ? 0.92 : 0.65,
               });
               marker.bindTooltip(
-                `<div class="text-[11px]"><strong class="text-yellow-300">⚡ GOES-19 GLM Flash</strong><div class="text-slate-200">${fl.age_min <= 0.4 ? 'Just now' : `${fl.age_min.toFixed(1)} min ago`} · ${Math.round(fl.energy_fj)} fJ</div></div>`,
+                `<div class="text-[11px]"><strong class="text-yellow-300">⚡ Lightning Flash</strong><div class="text-slate-200">${fl.age_min <= 0.4 ? 'Just now' : `${fl.age_min.toFixed(1)} min ago`}</div></div>`,
                 { className: 'heeler-tooltip', direction: 'top' }
               );
               marker.addTo(grp);
@@ -994,17 +1074,19 @@ function RadarPaneView({
                   iconSize: [0, 0],
                 }),
               });
+              const rptTimeCt = formatReportCentralTime(rpt.time_utc);
+              const rptKind = isTor ? 'Tornado Report' : isHail ? 'Hail Report' : 'Wind Damage Report';
               m.bindPopup(
                 `<div style="min-width:190px;max-width:260px;font-family:system-ui,sans-serif;font-size:12px;line-height:1.4;">
-                  <div style="font-weight:800;color:${fill};margin-bottom:2px;">SPC Report: ${escapeHtml(rpt.magnitude)}</div>
+                  <div style="font-weight:800;color:${fill};margin-bottom:2px;">${rptKind}: ${escapeHtml(rpt.magnitude)}</div>
                   <div style="font-size:11px;color:#e2e8f0;">${escapeHtml(rpt.location)} (${escapeHtml(rpt.county)} Co., ${escapeHtml(rpt.state)})</div>
-                  <div style="font-size:10.5px;color:#94a3b8;margin-bottom:4px;">Time: ${escapeHtml(rpt.time_utc)}</div>
+                  <div style="font-size:10.5px;color:#94a3b8;margin-bottom:4px;">Reported: ${escapeHtml(rptTimeCt)}</div>
                   ${rpt.comments ? `<div style="font-size:11px;color:#cbd5e1;border-top:1px solid #334155;padding-top:4px;">${escapeHtml(rpt.comments)}</div>` : ''}
                 </div>`,
                 { className: 'heeler-tooltip' }
               );
               m.bindTooltip(
-                `<div class="font-bold" style="color:${fill}">${escapeHtml(rpt.magnitude)}</div><div class="text-[11px] text-slate-200">${escapeHtml(rpt.location)}, ${escapeHtml(rpt.state)} · ${escapeHtml(rpt.time_utc)}</div>`,
+                `<div class="font-bold" style="color:${fill}">${rptKind}: ${escapeHtml(rpt.magnitude)}</div><div class="text-[11px] text-slate-200">${escapeHtml(rpt.location)}, ${escapeHtml(rpt.state)} · ${escapeHtml(rptTimeCt)}</div>`,
                 { direction: 'top', className: 'heeler-tooltip' }
               );
               m.addTo(grp);
@@ -1651,7 +1733,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                 }`}
               >
                 <Monitor className="w-3 h-3" />
-                {isNativeFullscreen ? 'Exit FS' : 'Full Screen'}
+                {isNativeFullscreen ? 'Exit Full Screen' : 'Full Screen'}
               </button>
             </div>
           </div>
@@ -1664,14 +1746,14 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
               <Radio className="w-5 h-5 text-cyan-500 shrink-0" />
               <div>
                 <h3 className="font-bold text-base text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
-                  Live NEXRAD Weather Radar &amp; Interactive Forecast Map
+                  Live Arkansas Weather Radar &amp; Forecast Map
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                    LIVE LEVEL II
+                    LIVE RADAR
                   </span>
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Compare 1 or 2 live NEXRAD radars side-by-side, switch to AI Future (+2 hr) storm nowcast, or click anywhere for a point forecast
+                  Watch live radar, compare 2 radars side-by-side, see AI Future Radar (+2 hrs), or tap anywhere for a local forecast
                 </p>
               </div>
             </div>
@@ -1802,7 +1884,11 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                 type="button"
                 aria-pressed={showGlmLightning}
                 onClick={() => setShowGlmLightning((v) => !v)}
-                title="Toggle live NOAA GOES-19 GLM 20-second Total Lightning flashes (last 5 min)"
+                title={
+                  goesData?.summary.lightning_jump
+                    ? 'Lightning Surging: rapid spike in strikes often signals a strengthening storm'
+                    : 'Toggle live satellite lightning strikes (last 5 minutes)'
+                }
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
                   showGlmLightning
                     ? goesData?.summary.lightning_jump
@@ -1812,21 +1898,21 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                 }`}
               >
                 <Zap className="w-3.5 h-3.5" />
-                GLM Lightning{goesData && goesData.summary.glm_flashes_5m > 0 ? ` (${goesData.summary.glm_flashes_5m})` : ''}
-                {goesData?.summary.lightning_jump ? ' · JUMP' : ''}
+                Lightning{goesData && goesData.summary.glm_flashes_5m > 0 ? ` (${goesData.summary.glm_flashes_5m})` : ''}
+                {goesData?.summary.lightning_jump ? ' · SURGING' : ''}
               </button>
 
               <div
                 role="group"
-                aria-label="GOES-19 Satellite overlay"
+                aria-label="Satellite clouds overlay"
                 className="inline-flex items-center rounded-xl bg-slate-100 dark:bg-slate-950 p-0.5 border border-slate-200 dark:border-slate-700 text-xs"
               >
                 {(
                   [
-                    { id: 'off', label: 'Sat Off' },
-                    { id: 'ir', label: 'IR Tops' },
+                    { id: 'off', label: 'Clouds Off' },
+                    { id: 'ir', label: 'Storm Tops' },
                     { id: 'fog', label: 'Fog' },
-                    { id: 'vis', label: 'Vis' },
+                    { id: 'vis', label: 'Daytime' },
                   ] as const
                 ).map((opt) => {
                   const disabledVis = opt.id === 'vis' && goesData !== null && !goesData.is_daytime;
@@ -1839,8 +1925,8 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                       onClick={() => setGoesLayer(opt.id)}
                       title={
                         disabledVis
-                          ? 'GOES-19 Daytime Visible is available after sunrise (use Fog or IR Tops at night)'
-                          : `GOES-19 ${opt.label}${goesData ? ` · ${goesData.scan_label_ct}` : ''}`
+                          ? 'Daytime satellite view is available after sunrise (use Fog or Storm Tops at night)'
+                          : `Satellite ${opt.label}${goesData ? ` · ${goesData.scan_label_ct}` : ''}`
                       }
                       className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg font-semibold transition ${
                         disabledVis

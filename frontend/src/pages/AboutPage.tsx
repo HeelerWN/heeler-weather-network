@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   Cpu,
   Heart,
@@ -11,6 +12,8 @@ import {
   Monitor,
   BellRing,
   Download,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { MobileInstallAndPushCard } from '../components/MobileInstallAndPushCard';
 import { safeExternalUrl } from '../utils/sanitize';
@@ -43,6 +46,7 @@ function fmtBrier(v?: number | null): string {
 
 export function AboutPage({ data, viewMode, activeCounty, activeState, locationLabel }: Props) {
   const isCompact = viewMode !== 'desktop';
+  const [showTechDetails, setShowTechDetails] = useState(false);
   const donationUrl =
     safeExternalUrl(
       (import.meta.env.VITE_DONATION_URL as string | undefined) || data?.donation_url
@@ -83,58 +87,34 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
         </div>
         <p className="text-sm text-slate-600 dark:text-slate-300 mt-3 leading-relaxed">
           {data?.domain_description ??
-            'Independent AI-calibrated probabilistic weather forecasting for the entire State of Arkansas plus a 50-mile border buffer in all directions.'}
+            'Independent local weather forecasting for the entire State of Arkansas and bordering communities — 100% free, ad-free, and built for everyday Arkansans.'}
         </p>
         <div className="mt-3 space-y-2.5 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
           <p>
-            Rather than re-packaging single-source forecasts from ad-heavy weather portals, Heeler Weather Network is
-            an independent, 100% FOSS Arkansas weather desk running on self-hosted Rust &amp; GPU hardware:
+            Rather than repackaging single-source forecasts from ad-heavy weather portals, Heeler Weather Network is an
+            independent, free &amp; ad-free Arkansas weather desk running on dedicated local hardware:
           </p>
           <ul className="list-disc pl-5 space-y-1.5 text-xs sm:text-sm">
             <li>
-              <strong>10-Model Physics &amp; Dual-AI Blending + 8 Direct Zero-Quota Operational GRIB2 Feeds:</strong>{' '}
-              Combines 10 global &amp; storm-scale models (NOAA NBM 2.5 km, standalone NOAA HRRR 3 km, NOAA RRFS 3 km,
-              ECMWF IFS 9 km, ECMWF AIFS AI, NOAA GFS, DWD ICON, CMC RDPS+GEM, UK Met Office PoP/Precip &amp; NOAA
-              AI-GFS Days 4–7) directly anchored by zero-quota operational GRIB2 feeds —{' '}
-              <strong>NOAA NBM v4.3 2.5 km</strong> (true 12h continuous TMAX/TMIN + hourly 2.5 km curves),{' '}
-              <strong>NOAA HRRR 3 km</strong> (hourly surface, STP/SRH, 3 km snowpack &amp; topsoil moisture),{' '}
-              <strong>HRRR 15-Minute Sub-Hourly</strong> storm-arrival tracker,{' '}
-              <strong>Operational NOAA RRFS 3 km CONUS</strong>,{' '}
-              <strong>ECMWF IFS 0.25°</strong> (925/850/700/500 hPa warm-nose, 850 hPa LLJ &amp; PWAT), and{' '}
-              <strong>ECMWF AIFS 0.25° Graph-NN AI</strong> (Days 2–7) — decoded in parallel into{' '}
-              <strong>native 128×128 (2.5–3 km) Arkansas statewide rasters</strong> so every one of Arkansas&apos;s{' '}
-              <strong>3,605 towns and any custom map click</strong> samples its exact native pixel — plus 182–203 member
-              4-center ensembles, hierarchical per-station Empirical Bayes bias across{' '}
-              <strong>32 verified Arkansas ASOS/AWOS hubs</strong> with automated nightly walk-forward accuracy
-              diagnostics, 1 km USGS DEM forecast-grid downscaling, snowpack-albedo &amp; flash-drought dry-soil bust
-              protection, front-aware 0–12 hr Kalman bias persistence, and 4-year Arkansas{' '}
-              <strong>Quantile ML-MOS v4</strong> (calibrated p10/p50/p90 uncertainty intervals + 30-day automatic
-              holdout-gated retrainer).
+              <strong>Built for All 3,605 Arkansas Towns:</strong> Blends 10 major U.S., European, Canadian &amp; U.K.
+              weather models down to a 2–3 km grid so every hometown—and any spot you tap on the map—gets local
+              temperatures, rain, snow, and ice guidance adjusted for Arkansas hills, valleys, and cold hollows.
             </li>
             <li>
-              <strong>5-Minute Ground Truth (143+ Live Stations), RTMA 2.5 km &amp; Remote Sensing:</strong> Fuses
-              143+ live FAA ASOS/AWOS airports &amp; buddy-checked <strong>ARDOT RWIS rural highway stations</strong>,
-              NOAA USCRN, 6-gate QC&apos;d CWOP stations, and direct hourly <strong>NOAA RTMA 2.5 km terrain analysis</strong>{' '}
-              via 3D Neural Terrain Kriging — paired with live NEXRAD Level II dual-pol radar, 2-minute{' '}
-              <strong>NSSL MRMS 1 km severe radar (MESH hail, 0–2 km AzShear, PrecipFlag — also verifying rural storm events alongside MRMS QPE &amp; SPC LSRs)</strong>,
-              5-minute GOES-19 ABI Satellite &amp; 20-second GLM Total Lightning, native 3 km 14-member NOAA REFS
-              storm-scale guidance, and live KLZK/KSGF/KSHV RAOB soundings.
+              <strong>5-Minute Live Stations &amp; High-Detail Radar:</strong> Checks 143+ live Arkansas airport &amp;
+              highway weather stations every 5 minutes, paired with live NEXRAD radar, 2-hour AI Future Radar, live
+              satellite lightning, wildfire heat spots, and official river flood gauges.
             </li>
             <li>
-              <strong>Severe, Long-Range, Seasonal &amp; Space Weather:</strong> Pairs official SPC Day 1–8 outlooks
-              side-by-side with our independent 3-center Severe Ensemble powered by our data-trained{' '}
-              <strong>Arkansas Severe Storm Probability ML v2</strong> (LightGBM trained on 62,823 station-days of direct
-              3 km HRRR + official SPC WCM verified Tornado, Wind &amp; Hail reports, including dedicated{' '}
-              <strong>Heeler Sig</strong> EF2+ strong tornado &amp; 75+ mph significant wind conditional-intensity heads
-              fused with 850 hPa LLJ / 0–1.5 km shear, ECMWF mid-level lapse rates, and 3 km REFS storm-scale confirmation), provides
-              Days 6–10, 8–14, 1-Month (EC46/SEAS5) and 3-Month Seasonal (SEAS5/CPC/ENSO) outlooks, plus live NOAA SWPC
-              Aurora, Interactive Arkansas Star Dome, 7-Day Moon Phases, and 13-Shower Meteor forecasts.
+              <strong>Severe, Long-Range &amp; Night Sky Guides:</strong> Shows Heeler&apos;s independent severe weather
+              odds (on the same 0–5 Risk Level scale as the National Weather Service, plus pink{' '}
+              <strong>Heeler Sig</strong> stronger-storm zones) side-by-side with Official NWS SPC, along with 6–14 Day,
+              1-Month, 3-Month, Wildfire, Drought, Aurora, Moon Phase &amp; Meteor Shower guides.
             </li>
             <li>
-              <strong>Arkansas-Trained Meteorologist LLMs (v4):</strong> Plain-English briefings written by our dual
-              self-hosted FOSS LLMs (primary <code>heeler-met:14b-v4</code> + overflow <code>heeler-met-surge:7b-v2</code>)
-              QLoRA-trained at 2048 context across all 9 live forecast tasks, 6 bordering Arkansas NWS offices, and backed by
-              a 42-playbook Arkansas meteorology RAG (eval-gated at 98.3% across 60 Arkansas scenarios).
+              <strong>Plain-English Arkansas Briefings:</strong> Clear local summaries written specifically for Arkansas
+              weather—with zero ad trackers and automatic Official National Weather Service backup if our live engine
+              ever restarts.
             </li>
           </ul>
         </div>
@@ -143,103 +123,139 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
         <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-3'} gap-3 mt-6`}>
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4">
             <div className="flex items-center gap-2 text-xs font-bold text-slate-500 dark:text-slate-400">
-              <Cpu className="w-4 h-4 text-cyan-500" /> Local FOSS AI Engine
+              <Cpu className="w-4 h-4 text-cyan-500" /> AI Forecast Writer
             </div>
             <p className="text-lg font-extrabold mt-1 text-slate-900 dark:text-white">
-              {!data ? 'Checking status...' : data.ollama_online ? 'Online (GPU Pool)' : 'Failover Standby'}
+              {!data ? 'Checking status...' : data.ollama_online ? 'Online' : 'Backup Standby'}
             </p>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono mt-0.5 truncate">
-              {!data ? 'Connecting to telemetry...' : data.active_models.join(', ') || 'NWS Redundant Failover'}
+              {!data ? 'Connecting...' : data.ollama_online ? 'Custom Arkansas AI active' : 'Official NWS Backup Active'}
             </p>
           </div>
 
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4">
             <div className="flex items-center gap-2 text-xs font-bold text-slate-500 dark:text-slate-400">
-              <ShieldCheck className="w-4 h-4 text-emerald-500" /> Multi-Tier Redundancy
+              <ShieldCheck className="w-4 h-4 text-emerald-500" /> Automatic Backup
             </div>
             <p className="text-lg font-extrabold mt-1 text-emerald-600 dark:text-emerald-400">
-              4-Tier Auto-Failover
+              4-Tier Auto-Backup
             </p>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-              Direct NWS, MET Norway, EPA/UCAR, IEM &amp; Cloudflare backup
+              Direct NWS, global models &amp; Cloudflare edge backup
             </p>
           </div>
 
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4">
             <div className="flex items-center gap-2 text-xs font-bold text-slate-500 dark:text-slate-400">
-              <Database className="w-4 h-4 text-violet-500" /> Verification Archive
+              <Database className="w-4 h-4 text-violet-500" /> Accuracy Archive
             </div>
             <p className="text-lg font-extrabold font-mono mt-1 text-slate-900 dark:text-white">
               {data ? data.archived_forecasts.toLocaleString() : '—'}
             </p>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-              Forecasts logged in SQLite for skill verification
+              Forecasts saved to check daily accuracy
             </p>
           </div>
         </div>
 
-        {/* Custom In-House Arkansas AI Weather Model Suite (Phases 1–3) */}
+        {/* Expandable Under-the-Hood Technical & AI Architecture (Collapsed by Default for Everyday Visitors) */}
         <div className="mt-6 pt-5 border-t border-slate-200 dark:border-slate-800">
-          <div className="text-xs font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400 mb-3">
-            Custom Arkansas AI Weather Model Suite · Trained In-House &amp; Verified on Unseen Data
-          </div>
-          <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-3`}>
-            <div className="rounded-xl border border-cyan-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
-              <div className="text-[11px] font-bold uppercase tracking-wide text-cyan-600 dark:text-cyan-400">
-                Phase 1 · Quantile ML-MOS v4 (LightGBM)
+          <button
+            type="button"
+            onClick={() => setShowTechDetails((v) => !v)}
+            aria-expanded={showTechDetails}
+            className="w-full rounded-xl border border-violet-500/30 bg-violet-500/5 dark:bg-violet-950/20 px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-violet-500/10 transition cursor-pointer"
+          >
+            <div>
+              <div className="text-xs font-bold uppercase tracking-wider text-violet-700 dark:text-violet-300">
+                Under the Hood: Technical &amp; AI Architecture
               </div>
-              <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                Quantile p10/p50/p90, Hourly &amp; Multi-Hazard Calibration
-              </p>
-              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                Trained on 321,141 4-year Arkansas hourly METARs + 1 km USGS DEM Cold-Drainage topography with strict zero-leakage chronological holdout. Beats NBM / raw baselines across daily High (2.47→2.30°F), daily Low (3.58→2.88°F), calibrated p10/p90 uncertainty bands, hourly Temp (2.40→2.19°F), Peak Gusts (4.04→2.80 mph), and Winter Frozen/Ice Brier (0.019 / 0.083).
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                For weather enthusiasts &amp; developers — full model pipeline, LightGBM/PyTorch specs, holdout benchmarks &amp; Rust stack
               </p>
             </div>
-            <div className="rounded-xl border border-emerald-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
-              <div className="text-[11px] font-bold uppercase tracking-wide text-emerald-600 dark:text-emerald-400">
-                Phase 2 · 3D Neural Terrain Kriging
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 shrink-0">
+              {showTechDetails ? 'Hide' : 'Expand'}
+              {showTechDetails ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </span>
+          </button>
+
+          {showTechDetails && (
+            <div className="mt-3 space-y-4">
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 text-xs text-slate-600 dark:text-slate-300 space-y-2 leading-relaxed">
+                <p>
+                  <strong>10-Model Physics &amp; Dual-AI + 8 Direct Zero-Quota GRIB2 Feeds:</strong> NOAA NBM v4.3 2.5 km,
+                  NOAA HRRR 3 km + 15-min sub-hourly, Operational NOAA RRFS 3 km CONUS, ECMWF IFS 0.25° (925/850/700/500 hPa
+                  warm-nose, 850 hPa LLJ, lapse rates &amp; PWAT), ECMWF AIFS 0.25° Graph-NN AI, NOAA RTMA 2.5 km, and
+                  2-min NSSL MRMS 1 km severe radar (MESH/AzShear/PrecipFlag) — decoded in parallel into native 128×128
+                  statewide Arkansas rasters plus 182–203 member 4-center ensembles, 1 km USGS DEM downscaling,
+                  snowpack/dry-soil bust protection, and front-aware Kalman bias persistence.
+                </p>
+                {data && data.active_models.length > 0 && (
+                  <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    Active local LLMs: {data.active_models.join(', ')}
+                  </p>
+                )}
               </div>
-              <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                Arkansas Microclimate Spatial Model
-              </p>
-              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                PyTorch atmospheric-regime hyper-network compiled to &lt;25 µs pure Rust across 487,433 3-year Arkansas station-hours. Adapts 3D wind/elevation/hollow covariance live — beating both raw IDW (2.09→1.92°F) and IDW+Topo on 8 completely unseen Arkansas stations.
-              </p>
-            </div>
-            <div className="rounded-xl border border-violet-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
-              <div className="text-[11px] font-bold uppercase tracking-wide text-violet-600 dark:text-violet-400">
-                Phase 3 v3 · 3-Model Ensemble AI Future Radar (+2 hr)
+              <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-3`}>
+                <div className="rounded-xl border border-cyan-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
+                  <div className="text-[11px] font-bold uppercase tracking-wide text-cyan-600 dark:text-cyan-400">
+                    Phase 1 · Quantile ML-MOS v4 (LightGBM)
+                  </div>
+                  <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
+                    Quantile p10/p50/p90, Hourly &amp; Multi-Hazard Calibration
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                    Trained on 321,141 4-year Arkansas hourly METARs + 1 km USGS DEM Cold-Drainage topography with strict zero-leakage chronological holdout. Beats NBM / raw baselines across daily High (2.47→2.30°F), daily Low (3.58→2.88°F), calibrated p10/p90 uncertainty bands, hourly Temp (2.40→2.19°F), Peak Gusts (4.04→2.80 mph), and Winter Frozen/Ice Brier (0.019 / 0.083).
+                  </p>
+                </div>
+                <div className="rounded-xl border border-emerald-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
+                  <div className="text-[11px] font-bold uppercase tracking-wide text-emerald-600 dark:text-emerald-400">
+                    Phase 2 · 3D Neural Terrain Kriging
+                  </div>
+                  <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
+                    Arkansas Microclimate Spatial Model
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                    PyTorch atmospheric-regime hyper-network compiled to &lt;25 µs pure Rust across 487,433 3-year Arkansas station-hours. Adapts 3D wind/elevation/hollow covariance live — beating both raw IDW (2.09→1.92°F) and IDW+Topo on 8 completely unseen Arkansas stations.
+                  </p>
+                </div>
+                <div className="rounded-xl border border-violet-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
+                  <div className="text-[11px] font-bold uppercase tracking-wide text-violet-600 dark:text-violet-400">
+                    Phase 3 v3 · 3-Model Ensemble AI Future Radar (+2 hr)
+                  </div>
+                  <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
+                    Multi-Sensor NEXRAD + GOES-19 Ensemble Nowcaster
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                    3-member diverse semi-Lagrangian flow + GOES-19 IR/GLM residual fusion ensemble trained on 42 real 2023–2026 Arkansas tornado &amp; flash-flood outbreaks (1 km MRMS + GOES-16/19 Band 13 IR + GLM Lightning + DEM), running in ~204 ms on CPU. Beats v2, v1, and optical flow across all unseen metrics (CSI≥20 0.6385, CSI≥35 0.2986, CSI≥45 0.0994, CI Recall 32.9%, 9.42 dBZ Wet MAE).
+                  </p>
+                </div>
+                <div className="rounded-xl border border-rose-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
+                  <div className="text-[11px] font-bold uppercase tracking-wide text-rose-600 dark:text-rose-400">
+                    Arkansas Severe Storm Probability ML v2 (LightGBM)
+                  </div>
+                  <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
+                    Calibrated 25-Mile Severe Probabilities + 0–5 Risk Levels + Heeler Sig
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                    Trained on 62,823 station-days (2022–2025) of direct AWS S3 HRRR 3 km environments against official NOAA SPC WCM verified reports. On unseen 2025 AR weather, 6 of 7 heads passed strict holdout gating (Tornado AUC 0.964, Hail 0.935, Wind 0.906, Combined 0.921, plus EF2+ Significant Tornado AUC 0.978 &amp; ≥75 mph Significant Wind AUC 0.949 driving our pink dash-dot Heeler Sig map outline alongside 3 km REFS &amp; ECMWF lapse rates).
+                  </p>
+                </div>
+                <div className="rounded-xl border border-amber-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
+                  <div className="text-[11px] font-bold uppercase tracking-wide text-amber-600 dark:text-amber-400">
+                    Dual Arkansas Meteorologist LLMs (14B + 7B Surge)
+                  </div>
+                  <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
+                    heeler-met:14b-v4 &amp; heeler-met-surge:7b-v2
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                    Both custom QLoRA v4 fine-tuned at full 2048-token context (0% truncation, 0% prompt leakage) across all 9 live Arkansas forecast tasks, all 6 bordering WFO AFDs (LZK, TSA, MEG, SHV, JAN, SGF), SPC MDs, 42 playbooks &amp; live RAOB soundings — verified at 98.3% on our 60-case Arkansas meteorological eval harness. Primary 14.8B Q8_0 serves 4× parallel slots while dedicated 7.6B Q5_K_M surge analyst adds 4× overflow slots (8 concurrent AI slots total).
+                  </p>
+                </div>
               </div>
-              <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                Multi-Sensor NEXRAD + GOES-19 Ensemble Nowcaster
-              </p>
-              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                3-member diverse semi-Lagrangian flow + GOES-19 IR/GLM residual fusion ensemble trained on 42 real 2023–2026 Arkansas tornado &amp; flash-flood outbreaks (1 km MRMS + GOES-16/19 Band 13 IR + GLM Lightning + DEM), running in ~204 ms on CPU. Beats v2, v1, and optical flow across all unseen metrics (CSI≥20 0.6385, CSI≥35 0.2986, CSI≥45 0.0994, CI Recall 32.9%, 9.42 dBZ Wet MAE).
-              </p>
             </div>
-            <div className="rounded-xl border border-rose-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
-              <div className="text-[11px] font-bold uppercase tracking-wide text-rose-600 dark:text-rose-400">
-                Arkansas Severe Storm Probability ML v2 (LightGBM)
-              </div>
-              <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                Calibrated 25-Mile Severe Probabilities + Heeler Sig Intensity
-              </p>
-              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                Trained on 62,823 station-days (2022–2025) of direct AWS S3 HRRR 3 km environments against official NOAA SPC WCM verified reports. On unseen 2025 AR weather, 6 of 7 heads passed strict holdout gating (Tornado AUC 0.964, Hail 0.935, Wind 0.906, Combined 0.921, plus EF2+ Significant Tornado AUC 0.978 &amp; ≥75 mph Significant Wind AUC 0.949 driving our pink dash-dot Heeler Sig map outline alongside 3 km REFS &amp; ECMWF lapse rates).
-              </p>
-            </div>
-            <div className="rounded-xl border border-amber-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
-              <div className="text-[11px] font-bold uppercase tracking-wide text-amber-600 dark:text-amber-400">
-                Dual Arkansas Meteorologist LLMs (14B + 7B Surge)
-              </div>
-              <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                heeler-met:14b-v4 &amp; heeler-met-surge:7b-v2
-              </p>
-              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                Both custom QLoRA v4 fine-tuned at full 2048-token context (0% truncation, 0% prompt leakage) across all 9 live Arkansas forecast tasks, all 6 bordering WFO AFDs (LZK, TSA, MEG, SHV, JAN, SGF), SPC MDs, 42 playbooks &amp; live RAOB soundings — verified at 98.3% on our 60-case Arkansas meteorological eval harness. Primary 14.8B Q8_0 serves 4× parallel slots while dedicated 7.6B Q5_K_M surge analyst adds 4× overflow slots (8 concurrent AI slots total).
-              </p>
-            </div>
-          </div>
+          )}
         </div>
       </section>
 
@@ -251,8 +267,8 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
           </div>
           <h2 className="text-xl font-extrabold mt-1">Support Heeler Weather Network</h2>
           <p className="text-xs sm:text-sm text-slate-300 mt-1 max-w-xl">
-            Heeler Weather Network is independently built and hosted on self-owned FOSS AI hardware with no invasive
-            ad trackers. Contributions help cover electricity, server infrastructure, and Cloudflare hosting.
+            Heeler Weather Network is independently built and hosted on self-owned hardware with zero ads or trackers.
+            Contributions help cover electricity, servers, and hosting.
           </p>
         </div>
         {paypalButtonId ? (
@@ -297,15 +313,15 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
               Arkansas Forecast Accuracy Scorecard (Rolling {ver?.window_days ?? 30}-Day)
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Automated Day 1–3 grading across <strong>{ver?.stations_tracked ?? 32} verified Arkansas ASOS/AWOS hubs</strong>{' '}
-              (IEM AR_ASOS + 1 km NOAA MRMS QPE/MESH/AzShear &amp; SPC LSRs) — Heeler Weather Network vs. National Weather
-              Service &amp; every individual NWP / AI / direct GRIB2 model.
+              Automated daily grading across <strong>{ver?.stations_tracked ?? 32} official Arkansas airport weather stations</strong>{' '}
+              — comparing Heeler Weather Network head-to-head against the National Weather Service and every major weather model.
+              Lower Avg Temp Miss is better; Rain Accuracy (Brier) runs 0.00 (perfect) to 0.25 (coin flip).
             </p>
           </div>
           {ver?.last_verification_run && (
             <span className="shrink-0 inline-flex items-center gap-1.5 text-[11px] font-mono text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-950/70 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800">
               <Clock className="w-3.5 h-3.5 text-cyan-500" />
-              Last cycle: {new Date(ver.last_verification_run).toLocaleString()}
+              Last graded: {new Date(ver.last_verification_run).toLocaleString()}
             </span>
           )}
         </div>
@@ -313,25 +329,25 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
         {/* Telemetry Summary Pills */}
         <div className={`grid ${viewMode === 'phone' ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-4'} gap-2.5 mb-4`}>
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5">
-            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">AR ASOS Hubs</div>
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">AR Airport Stations</div>
             <div className="text-base font-extrabold font-mono text-slate-900 dark:text-white mt-0.5">
               {ver?.stations_tracked ?? 32}
             </div>
           </div>
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5">
-            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Observed Station-Days</div>
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Days Graded</div>
             <div className="text-base font-extrabold font-mono text-slate-900 dark:text-white mt-0.5">
               {ver?.observed_station_days ?? 0}
             </div>
           </div>
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5">
-            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Queued Day 1–3</div>
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Waiting to Grade</div>
             <div className="text-base font-extrabold font-mono text-slate-900 dark:text-white mt-0.5">
               {ver?.pending_forecasts ?? 0}
             </div>
           </div>
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5">
-            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Adaptive Calibration</div>
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Auto-Tuning</div>
             <div className="flex items-center gap-1.5 text-sm font-extrabold mt-1">
               <CheckCircle2
                 className={`w-4 h-4 shrink-0 ${
@@ -382,10 +398,10 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
                       )}
                     </div>
                     <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px] text-slate-700 dark:text-slate-300">
-                      <div>Combined MAE: <strong>{fmtDeg(p.combined_mae_f)}</strong></div>
+                      <div>Avg Temp Miss: <strong>{fmtDeg(p.combined_mae_f)}</strong></div>
                       <div>Within ±3°F: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPct(p.within_3f_pct)}</strong></div>
-                      <div>High / Low MAE: {fmtDeg(p.high_mae_f)} / {fmtDeg(p.low_mae_f)}</div>
-                      <div>Brier: {fmtBrier(p.precip_brier)} · n={p.samples}</div>
+                      <div>High / Low Miss: {fmtDeg(p.high_mae_f)} / {fmtDeg(p.low_mae_f)}</div>
+                      <div>Rain Score: {fmtBrier(p.precip_brier)} · {p.samples} checks</div>
                     </div>
                   </div>
                 );
@@ -397,13 +413,13 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
               <thead>
                 <tr className="bg-slate-100/80 dark:bg-slate-950/70 text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
                   <th className="py-2.5 px-3 font-bold">Provider</th>
-                  <th className="py-2.5 px-3 font-bold text-right">Combined MAE</th>
-                  <th className="py-2.5 px-3 font-bold text-right">High MAE</th>
-                  <th className="py-2.5 px-3 font-bold text-right">Low MAE</th>
-                  <th className="py-2.5 px-3 font-bold text-right">Within ±3°F</th>
-                  <th className="py-2.5 px-3 font-bold text-right">Precip Brier</th>
-                  <th className="py-2.5 px-3 font-bold text-right">Hi / Lo Bias</th>
-                  <th className="py-2.5 px-3 font-bold text-right">Samples</th>
+                  <th className="py-2.5 px-3 font-bold text-right" title="Average temperature miss in °F (lower is better)">Avg Temp Miss</th>
+                  <th className="py-2.5 px-3 font-bold text-right" title="Average daytime high miss in °F">High Miss</th>
+                  <th className="py-2.5 px-3 font-bold text-right" title="Average overnight low miss in °F">Low Miss</th>
+                  <th className="py-2.5 px-3 font-bold text-right" title="Percent of highs & lows within 3°F (higher is better)">Within ±3°F</th>
+                  <th className="py-2.5 px-3 font-bold text-right" title="Rain probability Brier score: 0.00 = perfect, 0.25 = coin flip">Rain Accuracy</th>
+                  <th className="py-2.5 px-3 font-bold text-right" title="+ means ran warm, - means ran cool">Warm / Cool Lean</th>
+                  <th className="py-2.5 px-3 font-bold text-right">Checks</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
@@ -498,17 +514,16 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
             <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-cyan-600 dark:text-cyan-400">
-              <Monitor className="w-4 h-4" /> Native Desktop App · Rust / Tauri v2 (100% FOSS)
+              <Monitor className="w-4 h-4" /> Free Desktop App · Windows &amp; Linux
             </div>
             <h3 className="font-bold text-lg text-slate-900 dark:text-white mt-0.5">
-              Heeler Weather Network for Linux &amp; Windows
+              Heeler Weather Network for Windows &amp; Linux
             </h3>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 mt-1 max-w-2xl leading-relaxed">
-              Run Heeler Weather Network natively outside your browser with{' '}
-              <span className="font-semibold">24/7 system-tray monitoring</span> and{' '}
-              <span className="font-semibold">native OS severe weather warning notifications</span> — connecting to{' '}
-              <span className="font-mono">https://heelerwn.com</span> with automatic direct NWS failover if the server
-              is ever unreachable.
+              Run Heeler Weather Network right from your desktop with{' '}
+              <span className="font-semibold">24/7 background monitoring</span> and{' '}
+              <span className="font-semibold">instant desktop severe weather warning pop-ups</span> — with automatic
+              direct National Weather Service backup if the server is ever unreachable.
             </p>
           </div>
           {isTauriDesktop() ? (
@@ -531,11 +546,11 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
         <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'} gap-3 mt-4 text-xs`}>
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 flex flex-col justify-between gap-2.5">
             <div>
-              <div className="font-bold text-slate-900 dark:text-white">Linux Native Packages</div>
+              <div className="font-bold text-slate-900 dark:text-white">Linux Installers</div>
               <p className="text-slate-600 dark:text-slate-400 mt-1">
-                Supports Fedora, Ubuntu, Debian, Arch, and KDE/GNOME desktops via{' '}
-                <span className="font-mono">.rpm</span>, <span className="font-mono">.deb</span>, and{' '}
-                <span className="font-mono">.AppImage</span> with system-tray &amp; libnotify severe alerts.
+                Works on Fedora, Ubuntu, Debian, Arch, and KDE/GNOME desktops (<span className="font-mono">.rpm</span>,{' '}
+                <span className="font-mono">.deb</span>, and <span className="font-mono">.AppImage</span>) with system
+                tray and desktop severe alerts.
               </p>
             </div>
             <a
@@ -549,10 +564,10 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
           </div>
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 flex flex-col justify-between gap-2.5">
             <div>
-              <div className="font-bold text-slate-900 dark:text-white">Windows 10 / 11 Native Installers</div>
+              <div className="font-bold text-slate-900 dark:text-white">Windows 10 / 11 Installers</div>
               <p className="text-slate-600 dark:text-slate-400 mt-1">
-                Lightweight WebView2 desktop installers (<span className="font-mono">.exe</span> &amp;{' '}
-                <span className="font-mono">.msi</span>) with taskbar tray mode, launch-at-login, and Windows Action
+                Lightweight Windows installers (<span className="font-mono">.exe</span> &amp;{' '}
+                <span className="font-mono">.msi</span>) with taskbar tray mode, start-at-login, and Windows Action
                 Center tornado &amp; severe thunderstorm alerts.
               </p>
             </div>
@@ -567,7 +582,7 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
           </div>
         </div>
         <div className="mt-3 pt-3 border-t border-slate-200/70 dark:border-slate-800/70 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-          <span>100% Free &amp; Open-Source Software (MIT License) · Built in Rust &amp; React · SHA256 Checksums &amp; Built-In Update Alerts</span>
+          <span>100% Free &amp; Open-Source (MIT License) · Automatic Update Alerts</span>
           <a
             href="https://github.com/HeelerWN/heeler-weather-network"
             target="_blank"
@@ -582,7 +597,7 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
       {/* Data Sources */}
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-6 shadow-sm">
         <h3 className="font-bold text-base text-slate-900 dark:text-white mb-3">
-          Authoritative Meteorological &amp; GIS Inputs
+          Official Weather &amp; Map Data Sources
         </h3>
         <ul className="space-y-2 text-xs sm:text-sm text-slate-600 dark:text-slate-300 list-disc pl-5">
           {(data?.data_sources ?? []).map((src) => (
@@ -595,8 +610,8 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
       <section className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 flex items-start gap-3 text-xs text-amber-900 dark:text-amber-200">
         <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
         <p className="leading-relaxed">
-          {data?.disclaimer ??
-            'For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.'}
+          <strong>Life-Safety Reminder:</strong> For life-safety decisions during tornadoes, flash floods, or severe
+          weather, always follow official National Weather Service warnings and local emergency management.
         </p>
       </section>
     </div>

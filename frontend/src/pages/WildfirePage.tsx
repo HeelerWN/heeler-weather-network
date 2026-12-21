@@ -91,7 +91,7 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
           <Flame className="w-5 h-5 text-orange-500" />
           <div>
             <h1 className="font-bold text-lg text-slate-900 dark:text-white">
-              Arkansas Consolidated Wildfire Risk & County Burn Ban Map
+              Arkansas Wildfire Danger &amp; County Burn Bans
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Arkansas Department of Agriculture — Forestry Division {data?.as_of ? `· Updated ${data.as_of}` : ''}
@@ -111,7 +111,7 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
                     : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
-                SPC Fire Day {d}
+                {d === 1 ? 'Today' : 'Tomorrow'}
               </button>
             ))}
           </div>
@@ -126,13 +126,20 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
             }`}
           >
             <Flame className="w-3.5 h-3.5" />
-            SPC Fire Wx{spcFire ? ` (${spcFire.max_category})` : spcFireError ? ' (Unavailable)' : ''}
+            Fire Weather Risk
+            {spcFire
+              ? spcFire.max_category === 'NONE'
+                ? ' (None)'
+                : ` (${spcFireStyle(spcFire.max_category).label.split(' ')[0]})`
+              : spcFireError
+              ? ' (Unavailable)'
+              : ''}
           </button>
           <button
             type="button"
             aria-pressed={showGoesFires}
             onClick={() => setShowGoesFires((v) => !v)}
-            title="Toggle live NOAA GOES-19 2 km ABI-L2-FDCC Satellite Active Wildfire Hotspots"
+            title="Live satellite heat detections — includes wildfires and controlled agricultural or forestry burns"
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
               showGoesFires
                 ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40'
@@ -140,7 +147,7 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
             }`}
           >
             <Satellite className="w-3.5 h-3.5" />
-            GOES-19 Hotspots{goesData ? ` (${goesData.summary.fire_hotspot_count})` : ''}
+            Satellite Fire Hotspots{goesData ? ` (${goesData.summary.fire_hotspot_count})` : ''}
           </button>
           <a
             href={safeExternalUrl(data?.source_url) ?? 'https://mip.agri.arkansas.gov/agtools/Forestry/Fire_Info'}
@@ -209,10 +216,11 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
               <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{aqi.health_note}</p>
             </div>
           </div>
-          <div className="flex items-center gap-3 text-[11px] font-mono text-slate-600 dark:text-slate-300">
-            {aqi.pm2_5 != null && <span>PM2.5: {aqi.pm2_5} µg/m³</span>}
-            {aqi.pm10 != null && <span>PM10: {aqi.pm10} µg/m³</span>}
-            {aqi.ozone_ugm3 != null && <span>O₃: {aqi.ozone_ugm3} µg/m³</span>}
+          <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-600 dark:text-slate-300">
+            {aqi.pm2_5 != null && <span>Fine Smoke (PM2.5): {aqi.pm2_5}</span>}
+            {aqi.pm10 != null && <span>Dust (PM10): {aqi.pm10}</span>}
+            {aqi.ozone_ugm3 != null && <span>Ozone: {aqi.ozone_ugm3}</span>}
+            <span className="text-[10px] text-slate-400">(µg/m³)</span>
           </div>
         </div>
       )}
@@ -272,8 +280,8 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
           <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-12' : 'grid-cols-1'} gap-5`}>
             <div className={viewMode === 'desktop' ? 'lg:col-span-8' : ''}>
               <ArkansasBaseMap
-                title="Statewide Arkansas Wildfire Danger & Burn Ban Map (75 Counties)"
-                subtitle="Hover any Arkansas county for current danger rating and county judge burn ban status"
+                title="Arkansas Wildfire Danger & Burn Ban Map (75 Counties)"
+                subtitle="Tap or hover any Arkansas county for today's fire danger rating and county burn ban status"
                 badgeText="AR FORESTRY LIVE"
                 badgeVariant="official"
                 dark={dark}
@@ -346,12 +354,21 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
                         fillColor: highConf ? '#ef4444' : '#f97316',
                         fillOpacity: 0.9,
                       });
+                      const intensityText =
+                        hs.frp_mw == null
+                          ? ''
+                          : hs.frp_mw >= 80
+                          ? 'Strong heat spot'
+                          : hs.frp_mw >= 25
+                          ? 'Moderate heat spot'
+                          : 'Small heat spot';
+                      const confText = highConf ? 'High confidence' : 'Medium confidence';
                       marker.bindTooltip(
                         `<div class="space-y-0.5">
-                          <div class="font-bold text-rose-400">🛰️ GOES-19 Thermal Hotspot</div>
-                          <div class="text-slate-200">Near ${escapeHtml(hs.nearest_hub)} · ${escapeHtml(hs.confidence)}</div>
-                          <div class="text-[11px] text-amber-200">${hs.frp_mw != null ? `Fire Power: ${hs.frp_mw} MW` : ''}${hs.frp_mw != null && hs.temp_f != null ? ' · ' : ''}${hs.temp_f != null ? `Est. ${Math.round(hs.temp_f)}°F` : ''}</div>
-                          <div class="text-[10px] text-slate-400">Scan ${escapeHtml(goesData.scan_label_ct)} · May include prescribed burns</div>
+                          <div class="font-bold text-rose-400">🛰️ Satellite Fire / Heat Spot</div>
+                          <div class="text-slate-200">Near ${escapeHtml(hs.nearest_hub)} · ${confText}</div>
+                          <div class="text-[11px] text-amber-200">${intensityText}${intensityText && hs.temp_f != null ? ' · ' : ''}${hs.temp_f != null ? `Est. ${Math.round(hs.temp_f)}°F` : ''}</div>
+                          <div class="text-[10px] text-slate-400">Scanned ${escapeHtml(goesData.scan_label_ct)} · Includes controlled burns &amp; wildfires</div>
                         </div>`,
                         { className: 'heeler-tooltip', direction: 'top' }
                       );
@@ -373,11 +390,11 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
                     </span>
                     <span className="inline-flex items-center gap-1.5 text-orange-500 dark:text-orange-400 font-semibold">
                       <span className="w-4 h-3 rounded border-2 border-dashed border-orange-500 bg-orange-500/20" />
-                      SPC Fire Wx Outlook
+                      Fire Weather Risk
                     </span>
                     <span className="inline-flex items-center gap-1.5 text-rose-500 dark:text-orange-400 font-semibold">
                       <span className="w-3 h-3 rounded-full border-2 border-yellow-200 bg-red-500" />
-                      GOES-19 Fire Hotspot
+                      Satellite Fire Hotspot
                     </span>
                   </div>
                 }
@@ -388,8 +405,12 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
               {/* Official Risk Level Definitions */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 space-y-2.5">
                 <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                  Wildfire Risk Definitions
+                  Burn Bans vs. Wildfire Danger
                 </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200/80 dark:border-slate-800 p-2.5">
+                  <strong className="text-rose-600 dark:text-rose-400">Burn Ban:</strong> A legal order from your County Judge prohibiting outdoor burning.{' '}
+                  <strong className="text-slate-900 dark:text-white">Wildfire Danger:</strong> Daily Forestry rating of how easily fires start &amp; spread today (you can have High danger without a ban yet, or an active ban during Moderate danger).
+                </p>
                 {data.risk_definitions.map(([lvl, desc]) => (
                   <div key={lvl} className="text-xs">
                     <span

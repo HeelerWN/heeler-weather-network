@@ -371,7 +371,7 @@ function renderPatternOverlayCanvas(
     ctx.restore();
   } else if (mode === 'precip_850') {
     // Icy cyan dashed 850mb 0°C freezing line
-    drawIsoLine((p) => p.t850_c, [0], '#38bdf8', 3.2, true, '°C (850mb)');
+    drawIsoLine((p) => p.t850_c, [0], '#38bdf8', 3.2, true, '32°F Freezing Line (aloft)');
   } else if (mode === 'temp_anom') {
     drawIsoLine((p) => p.temp_anom_f, [-10, -5, 0, 5, 10], 'rgba(15, 23, 42, 0.65)', 1.5, true, '°F');
   }
@@ -481,25 +481,31 @@ function buildBrandedShareGraphicCanvas(
   ctx.fill();
   ctx.stroke();
 
-  // Spread badge + Trend badge
+  // Confidence badge + Trend badge
   const spreadColor =
     data.spread_level === 'Low Spread'
       ? '#10b981'
       : data.spread_level === 'Moderate Spread'
         ? '#f59e0b'
         : '#f43f5e';
+  const shareConfidenceLabel =
+    data.spread_level === 'Low Spread'
+      ? 'HIGH CONFIDENCE'
+      : data.spread_level === 'Moderate Spread'
+        ? 'MEDIUM CONFIDENCE'
+        : 'LOW CONFIDENCE';
   ctx.fillStyle = spreadColor;
-  drawRoundRect(ctx, lx + 24, ly + 22, 185, 34, 17);
+  drawRoundRect(ctx, lx + 24, ly + 22, 198, 34, 17);
   ctx.fill();
   ctx.fillStyle = '#090d16';
   ctx.font = '800 15px system-ui, sans-serif';
-  ctx.fillText(data.spread_level.toUpperCase(), lx + 42, ly + 44);
+  ctx.fillText(shareConfidenceLabel, lx + 38, ly + 44);
 
   ctx.fillStyle = '#94a3b8';
   ctx.font = '600 14px system-ui, sans-serif';
   ctx.fillText(
-    `Avg ±${Math.max(2, Math.round(data.avg_spread_deg_f / 2))}°F · ${data.ensemble_member_count || 203}m 4-Center Dual-AI Ensemble`,
-    lx + 220,
+    `Avg ±${Math.max(2, Math.round(data.avg_spread_deg_f / 2))}°F · ${data.ensemble_member_count || 203} Global Forecast Runs`,
+    lx + 232,
     ly + 44
   );
 
@@ -708,14 +714,14 @@ function buildBrandedShareGraphicCanvas(
   ctx.fillStyle = '#94a3b8';
   ctx.font = '600 15px system-ui, sans-serif';
   ctx.fillText(
-    `Model Guidance: ${data.model_sources} · Trend: ${data.trend_vs_prev_run.label}`,
+    `Global Forecast Blend (U.S., Euro, Canadian & U.K. Models) · 6-Hr Shift: ${data.trend_vs_prev_run.label}`,
     mx,
     my + mh + 34
   );
   ctx.fillStyle = '#64748b';
   ctx.font = '500 14px system-ui, sans-serif';
   ctx.fillText(
-    'Days 6–14 show large-scale weather patterns & probabilities, not exact rainfall or snowfall totals.',
+    `${horizonLabel} outlooks show large-scale weather patterns & probabilities, not exact rainfall or snowfall totals.`,
     mx,
     my + mh + 56
   );
@@ -1022,7 +1028,7 @@ function ArkansasSnowPotentialSection({
   compact: boolean;
 }) {
   const [probThreshold, setProbThreshold] = useState<SnowProbThreshold>('dusting');
-  const [spreadMetric, setSpreadMetric] = useState<SnowSpreadMetric>('max');
+  const [spreadMetric, setSpreadMetric] = useState<SnowSpreadMetric>('p90');
   const [selectedCity, setSelectedCity] = useState<string | null>(null);
 
   const probCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -1110,8 +1116,8 @@ function ArkansasSnowPotentialSection({
 
   const spreadTitle =
     spreadMetric === 'max'
-      ? 'Extreme Max Spread (1–2 Model Members Only)'
-      : '90th Percentile High-End Spread (Top 10% Members)';
+      ? 'Extreme Outlier (1–2% Worst Case — NOT a Forecast)'
+      : 'High-End Scenario (1-in-10 Chance)';
 
   return (
     <div className="rounded-2xl border border-sky-500/30 dark:border-sky-500/25 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4 shadow-sm">
@@ -1135,7 +1141,7 @@ function ArkansasSnowPotentialSection({
         </div>
 
         <span className="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
-          {snow.member_count}-Member Physics Ensemble · Euro IFS + GEFS + CMC
+          {snow.member_count} Global Model Runs (Euro · U.S. · Canadian)
         </span>
       </div>
 
@@ -1212,8 +1218,8 @@ function ArkansasSnowPotentialSection({
               <div className="flex flex-wrap gap-1">
                 {(
                   [
-                    ['max', 'Extreme Max (1–2 Members)'],
-                    ['p90', '90th Percentile'],
+                    ['p90', 'High-End (1-in-10)'],
+                    ['max', 'Extreme Outlier (1–2%)'],
                   ] as [SnowSpreadMetric, string][]
                 ).map(([id, lbl]) => (
                   <button
@@ -1261,10 +1267,10 @@ function ArkansasSnowPotentialSection({
         <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-slate-100/90 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700/80 text-xs">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-bold text-slate-900 dark:text-white">
-              {selectedCity ? 'Inspecting:' : `Nearest Anchor to ${userLoc.name}:`} {activePoint.name} ({activePoint.region})
+              {selectedCity ? 'Inspecting:' : `Closest city to ${userLoc.name}:`} {activePoint.name} ({activePoint.region})
             </span>
             <span className="text-[11px] text-slate-500 dark:text-slate-400">
-              (Hover or tap map to inspect all 26 cities)
+              (Tap or hover map to inspect all 26 cities)
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-3 font-mono text-[11px]">
@@ -1278,10 +1284,10 @@ function ArkansasSnowPotentialSection({
               ≥3&quot;: {activePoint.prob_3in_pct}%
             </span>
             <span className="text-amber-700 dark:text-amber-300 font-bold">
-              90th Pct: {activePoint.p90_in.toFixed(1)}&quot;
+              High-End (1-in-10): {activePoint.p90_in.toFixed(1)}&quot;
             </span>
             <span className="text-rose-700 dark:text-rose-300 font-bold">
-              Outlier Max: {activePoint.max_outlier_in.toFixed(1)}&quot;
+              Extreme Outlier: {activePoint.max_outlier_in.toFixed(1)}&quot;
             </span>
           </div>
         </div>
@@ -1828,10 +1834,10 @@ export function LongRangePage({
       <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Long-Range Forecast Horizon">
         {(
           [
-            ['6-10', '6–10 Days', 'Heeler 203m vs. CPC'],
-            ['8-14', '8–14 Days', 'Heeler 203m vs. CPC'],
-            ['1m', '1-Month Outlook', 'EC46+SEAS5 vs. CPC'],
-            ['3m', '3-Month Seasonal', 'SEAS5 vs. CPC + ENSO'],
+            ['6-10', '6–10 Days', 'Next week trend'],
+            ['8-14', '8–14 Days', 'Week 2 trend'],
+            ['1m', '1-Month Outlook', 'Next 30 days'],
+            ['3m', '3-Month Seasonal', 'Next 3 months'],
           ] as [HorizonTab, string, string][]
         ).map(([id, title, sub]) => {
           const active = horizon === id;
@@ -1861,7 +1867,7 @@ export function LongRangePage({
         })}
       </div>
       <div className="text-[11px] text-slate-500 dark:text-slate-400 px-1">
-        Matched to Official NOAA CPC Horizons · Heeler Independent Data Side-by-Side
+        Heeler projections side-by-side with NOAA&apos;s official climate outlooks
       </div>
     </div>
   );
@@ -1880,7 +1886,7 @@ export function LongRangePage({
                 ? 'Loading 1-Month Sub-Seasonal Outlook...'
                 : 'Loading 3-Month Seasonal Climate Outlook...'
             }
-            detail="Blending 51-member ECMWF EC46 (45-day) and ECMWF SEAS5 (92-day) climate ensembles with Official NOAA CPC outlooks and live Pacific ENSO ONI..."
+            detail="Loading long-range climate projections, Official NOAA outlooks, and El Niño / La Niña status..."
           />
         )}
         {seasonalError && !seasonalData && (
@@ -1930,7 +1936,7 @@ export function LongRangePage({
         <ForecastLoadingCard
           accent="indigo"
           title="Preparing Days 6–14 Long Range Pattern Outlook..."
-          detail="Blending 203 ensemble members across 4 global centers (ECMWF IFS/AIFS, NOAA GEFS/AI-GEFS, Canadian GEPS, UKMO), 500mb upper-air steering, NOAA CPC AO/NAO/PNA teleconnections, and 103-member Arkansas snow potential..."
+          detail="Blending 203 global forecast runs (U.S., Euro, Canadian &amp; U.K. models), jet stream pattern maps, official NOAA outlooks, and Arkansas snow odds..."
         />
       </div>
     );
@@ -2022,14 +2028,19 @@ export function LongRangePage({
                 {sliceBadgeText}
               </span>
               <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${spreadTone}`}>
-                {activeSpreadLevel} (±{Math.max(2, Math.round((filteredStats?.avgSpread ?? data.avg_spread_deg_f) / 2))}°F)
+                {activeSpreadLevel === 'Low Spread'
+                  ? 'High Confidence'
+                  : activeSpreadLevel === 'Moderate Spread'
+                    ? 'Medium Confidence'
+                    : 'Low Confidence'}{' '}
+                (±{Math.max(2, Math.round((filteredStats?.avgSpread ?? data.avg_spread_deg_f) / 2))}°F range)
               </span>
             </div>
             <h1 className="font-editorial text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100">
               {data.pattern_headline}
             </h1>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Centered for <strong className="text-slate-800 dark:text-slate-200">{data.location.name}, {data.location.state}</strong> · Large-scale pattern &amp; probability guidance from {data.ensemble_member_count || 203} Euro + NOAA GEFS/AI-GEFS + Canadian CMC + UKMO members
+              Centered for <strong className="text-slate-800 dark:text-slate-200">{data.location.name}, {data.location.state}</strong> · Pattern &amp; probability guidance from {data.ensemble_member_count || 203} global forecast runs (U.S., Euro, Canadian &amp; U.K. models)
             </p>
           </div>
 
@@ -2053,8 +2064,11 @@ export function LongRangePage({
           </div>
         </div>
 
-        {/* Side-by-Side Comparison: Heeler 203-Member Ensemble vs. Official NOAA CPC (Matched Horizon & Wording) */}
-        <div className="mt-3 pt-3 border-t border-slate-200/80 dark:border-slate-800 grid grid-cols-1 md:grid-cols-2 gap-3">
+        {/* Side-by-Side Comparison: Heeler vs. Official NOAA Climate Center */}
+        <p className="mt-3 pt-2.5 border-t border-slate-200/80 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+          Note: Outlook % = odds of finishing warmer/cooler (or wetter/drier) than typical — not how much hotter or wetter. &ldquo;Equal Chances&rdquo; = no clear tilt either way.
+        </p>
+        <div className="mt-2 grid grid-cols-1 md:grid-cols-2 gap-3">
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 p-3 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
@@ -2161,7 +2175,7 @@ export function LongRangePage({
             ) : (
               <Activity className="w-3.5 h-3.5 text-emerald-500" />
             )}
-            <span>6h Run Trend: {data.trend_vs_prev_run.label}</span>
+            <span>Change vs. 6 hours ago: {data.trend_vs_prev_run.label}</span>
           </div>
         </div>
       </div>
@@ -2238,8 +2252,8 @@ export function LongRangePage({
                 Key Pattern Takeaways
               </h2>
               {data.ai_model_used && (
-                <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                  {data.ai_model_used}
+                <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                  Heeler AI Summary
                 </span>
               )}
             </div>
@@ -2302,7 +2316,7 @@ export function LongRangePage({
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3">
                 <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-500 dark:text-slate-400">
                   <Snowflake className="w-3.5 h-3.5 text-cyan-500" />
-                  Wintry Members
+                  Snow / Ice Odds
                 </div>
                 <div className="mt-1 text-xs font-bold text-slate-900 dark:text-slate-100">
                   {filteredStats?.maxFrozen ?? data.hazard_signal_pct}% ({filteredStats?.hazardLabel ?? data.hazard_signal_label})
@@ -2382,10 +2396,10 @@ export function LongRangePage({
             <div className="flex flex-wrap gap-1.5">
               {(
                 [
-                  ['upper_air', '500mb Pattern + Jet'],
-                  ['temp_anom', 'Temp Anomaly'],
-                  ['precip_850', 'Precip & 850mb 0°C'],
-                  ['cpc', activeCpcRange === '6_10' ? 'NOAA CPC 6–10d' : 'NOAA CPC 8–14d'],
+                  ['upper_air', 'Jet Stream & Pattern'],
+                  ['temp_anom', 'Warmer / Cooler Map'],
+                  ['precip_850', 'Rain & Freezing Line'],
+                  ['cpc', activeCpcRange === '6_10' ? 'Official NOAA 6–10d' : 'Official NOAA 8–14d'],
                 ] as [MapLayerMode, string][]
               ).map(([id, label]) => (
                 <button
@@ -2412,7 +2426,7 @@ export function LongRangePage({
                       : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  CPC Temp
+                  NOAA Temp
                 </button>
                 <button
                   onClick={() => setCpcSubLayer('precip')}
@@ -2422,7 +2436,7 @@ export function LongRangePage({
                       : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  CPC Precip
+                  NOAA Rain/Snow
                 </button>
               </div>
             )}
@@ -2437,28 +2451,29 @@ export function LongRangePage({
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
             {layerMode === 'upper_air' && (
               <div className="flex flex-wrap items-center gap-3">
-                <span className="inline-flex items-center gap-1"><span className="w-3 h-3 rounded bg-sky-600 inline-block" /> Cool Trough (L)</span>
+                <span className="inline-flex items-center gap-1"><span className="w-3 h-3 rounded bg-sky-600 inline-block" /> Cool Dip (L)</span>
                 <span className="inline-flex items-center gap-1"><span className="w-3 h-3 rounded bg-amber-500 inline-block" /> Warm Ridge (H)</span>
-                <span className="inline-flex items-center gap-1"><span className="text-yellow-400 font-black">➔</span> Jet Steering Flow</span>
-                <span>Solid lines: 500mb heights (dam)</span>
+                <span className="inline-flex items-center gap-1"><span className="text-yellow-400 font-black">➔</span> Storm-Steering Jet Stream</span>
               </div>
             )}
             {layerMode === 'temp_anom' && (
               <div className="flex flex-wrap items-center gap-3">
-                <span className="inline-flex items-center gap-1"><span className="w-3 h-3 rounded bg-blue-600 inline-block" /> Below Normal (°F)</span>
-                <span className="inline-flex items-center gap-1"><span className="w-3 h-3 rounded bg-orange-500 inline-block" /> Above Normal (°F)</span>
+                <span className="inline-flex items-center gap-1"><span className="w-3 h-3 rounded bg-blue-600 inline-block" /> Cooler Than Normal (°F)</span>
+                <span className="inline-flex items-center gap-1"><span className="w-3 h-3 rounded bg-orange-500 inline-block" /> Warmer Than Normal (°F)</span>
               </div>
             )}
             {layerMode === 'precip_850' && (
               <div className="flex flex-wrap items-center gap-3">
-                <span className="inline-flex items-center gap-1"><span className="w-3 h-3 rounded bg-emerald-500 inline-block" /> Ensemble Wet Axis</span>
-                <span className="inline-flex items-center gap-1"><span className="w-4 h-0.5 border-t-2 border-dashed border-sky-400 inline-block" /> 850mb 0°C Freezing Line (aloft)</span>
+                <span className="inline-flex items-center gap-1"><span className="w-3 h-3 rounded bg-emerald-500 inline-block" /> Main Rain / Storm Corridor</span>
+                <span className="inline-flex items-center gap-1"><span className="w-4 h-0.5 border-t-2 border-dashed border-sky-400 inline-block" /> 32°F Freezing Line (aloft — snow/ice line)</span>
               </div>
             )}
             {layerMode === 'cpc' && (
               <span>
-                Official NOAA CPC {activeCpcRange === '6_10' ? '6–10 Day' : '8–14 Day'}{' '}
-                {cpcSubLayer === 'temp' ? 'Temperature' : 'Precipitation'} probability contours (Blue/Green = Below/Wet, Red/Brown = Above/Dry).
+                Official NOAA {activeCpcRange === '6_10' ? '6–10 Day' : '8–14 Day'}{' '}
+                {cpcSubLayer === 'temp'
+                  ? 'Temperature odds (Red/Orange = Warmer than typical, Blue = Cooler than typical).'
+                  : 'Precipitation odds (Green = Wetter than typical, Brown/Tan = Drier than typical).'}
               </span>
             )}
           </div>
@@ -2470,14 +2485,14 @@ export function LongRangePage({
             <div>
               <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 {isSixToTen ? 'Days 6–10' : 'Days 8–14'}{' '}
-                Ensemble Temperature Spread &amp; Odds ({data.location.name}, {data.location.state})
+                Expected Temperature Range &amp; Odds ({data.location.name}, {data.location.state})
               </h2>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                Each bar shows the 10th–90th percentile range across all {data.ensemble_member_count || 203} Euro + NOAA GEFS/AI-GEFS + Canadian CMC + UKMO members. Wider bars = higher uncertainty; tick mark = 30-year Arkansas normal high.
+                Each bar shows the likely temperature range across {data.ensemble_member_count || 203} global forecast runs. Wider bars = more uncertainty; vertical tick = typical Arkansas high for that date.
               </p>
             </div>
-            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              {data.model_sources}
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              U.S. · Euro · Canadian · U.K. Models
             </span>
           </div>
 
@@ -2519,11 +2534,11 @@ export function LongRangePage({
                       <span className="text-xs font-extrabold text-slate-900 dark:text-slate-100">
                         {d.day_label}
                       </span>
-                      <span className="text-[10px] font-mono text-slate-500">D{d.day_offset}</span>
+                      <span className="text-[10px] font-mono text-slate-500">Day {d.day_offset}</span>
                     </div>
                     {isCardKeyDay && (
                       <span className="inline-block mt-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950">
-                        Key System Day
+                        Day to Watch
                       </span>
                     )}
                   </div>
@@ -2594,14 +2609,14 @@ export function LongRangePage({
                     )}
                     <div className="flex items-center justify-between pt-0.5">
                       <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${agreeClass}`}>
-                        {d.agreement} Agr.
+                        {d.agreement === 'High' ? 'High Conf.' : d.agreement === 'Moderate' ? 'Med Conf.' : 'Low Conf.'}
                       </span>
                       {d.euro_mean_high_f != null && d.gefs_mean_high_f != null && (
                         <span
                           className="text-[10px] font-mono text-slate-500"
-                          title="4-Center Mean Highs: Euro IFS/AIFS (E), NOAA GEFS/AI-GEFS (G), Canadian CMC GEPS (C) + UKMO balanced"
+                          title="Model average highs: Euro, U.S. (GFS), Canadian"
                         >
-                          E:{d.euro_mean_high_f}° G:{d.gefs_mean_high_f}°{d.cmc_mean_high_f != null ? ` C:${d.cmc_mean_high_f}°` : ''}
+                          Eu {d.euro_mean_high_f}° · US {d.gefs_mean_high_f}°{d.cmc_mean_high_f != null ? ` · Ca ${d.cmc_mean_high_f}°` : ''}
                         </span>
                       )}
                     </div>
@@ -2629,14 +2644,14 @@ export function LongRangePage({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Global Pattern Drivers · Official NOAA CPC Days 8–14 Teleconnections
+                Big-Picture Weather Drivers (Days 8–14)
               </h2>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                Hemispheric indices steering Arctic cold pools, Pacific troughs, and blocking highs into Arkansas over Days 8–14.
+                Large-scale Arctic and Pacific wind patterns that steer cold snaps and storm tracks toward Arkansas. (0 = neutral; below -1 or above +1 = stronger pattern shift.)
               </p>
             </div>
             <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              31-Member NOAA GEFS Forecast Mean
+              Source: NOAA Climate Center
             </span>
           </div>
           <div className={`grid gap-3 ${compact ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-3'}`}>

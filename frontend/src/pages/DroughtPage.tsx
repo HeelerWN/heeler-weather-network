@@ -17,12 +17,32 @@ interface Props {
   selectedPoint: { lat: number; lon: number; label?: string } | null;
 }
 
-const USDM_COLORS: Record<number, { color: string; label: string }> = {
-  0: { color: '#FFFF00', label: 'D0 — Abnormally Dry' },
-  1: { color: '#FCD37F', label: 'D1 — Moderate Drought' },
-  2: { color: '#FFAA00', label: 'D2 — Severe Drought' },
-  3: { color: '#E60000', label: 'D3 — Extreme Drought' },
-  4: { color: '#730000', label: 'D4 — Exceptional Drought' },
+const USDM_COLORS: Record<number, { color: string; label: string; impact: string }> = {
+  0: {
+    color: '#FFFF00',
+    label: 'D0 — Abnormally Dry',
+    impact: 'Not drought yet — lawns and topsoil drying out, or recovering from drought.',
+  },
+  1: {
+    color: '#FCD37F',
+    label: 'D1 — Moderate Drought',
+    impact: 'Dry pastures & yards, ponds dropping, increased grass-fire risk.',
+  },
+  2: {
+    color: '#FFAA00',
+    label: 'D2 — Severe Drought',
+    impact: 'Crop & hay stress, low creeks/stock ponds, county burn bans common.',
+  },
+  3: {
+    color: '#E60000',
+    label: 'D3 — Extreme Drought',
+    impact: 'Major pasture/crop losses, widespread water stress, high wildfire danger.',
+  },
+  4: {
+    color: '#730000',
+    label: 'D4 — Exceptional Drought',
+    impact: 'Widespread severe agricultural losses and critical water shortages.',
+  },
 };
 
 export function DroughtPage({ data, loading, error, onRetry, dark, viewMode, domainGeo, onSelectPoint, selectedPoint }: Props) {
@@ -35,10 +55,10 @@ export function DroughtPage({ data, loading, error, onRetry, dark, viewMode, dom
           <SunMedium className="w-5 h-5 text-amber-500" />
           <div>
             <h1 className="font-bold text-lg text-slate-900 dark:text-white">
-              Arkansas & 50-Mile Buffer — U.S. Drought Monitor
+              Arkansas Drought Monitor
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {data?.published_label ?? 'Official weekly U.S. Drought Monitor (drought.gov / NDMC)'}
+              {data?.published_label ?? 'Official weekly U.S. Drought Monitor · Arkansas & border areas · Updated Thursdays'}
             </p>
           </div>
         </div>
@@ -56,28 +76,28 @@ export function DroughtPage({ data, loading, error, onRetry, dark, viewMode, dom
       {loading && data && (
         <ForecastUpdatingBanner
           accent="amber"
-          message="Refreshing U.S. Drought Monitor polygons..."
-          detail="Checking latest official D0–D4 drought boundaries across Arkansas + 50 miles..."
+          message="Updating Arkansas drought map..."
+          detail="Checking latest official weekly U.S. Drought Monitor map across Arkansas..."
         />
       )}
 
       {loading && !data ? (
         <ForecastLoadingCard
           accent="amber"
-          title="Loading Arkansas Drought Monitor Outlook..."
-          detail="Fetching official U.S. Drought Monitor (D0–D4) GIS polygons across Arkansas and the 50-mile border domain..."
+          title="Loading Arkansas Drought Monitor..."
+          detail="Fetching the latest weekly official U.S. Drought Monitor map for Arkansas and bordering counties..."
         />
       ) : data ? (
           <>
           {(!data.geojson?.features || data.geojson.features.length === 0) && (
             <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 dark:bg-emerald-950/30 px-4 py-3 text-xs sm:text-sm text-emerald-900 dark:text-emerald-200 font-medium">
-              No active drought or abnormally dry (D0–D4) areas are currently mapped across Arkansas and the 50-mile border domain.
+              No active drought or abnormally dry areas are currently mapped across Arkansas and bordering counties.
             </div>
           )}
           <ArkansasBaseMap
-            title="Current U.S. Drought Monitor Conditions (AR + 50-Mile Buffer)"
-            subtitle="Hover over any shaded drought zone for official USDM classification"
-            badgeText="OFFICIAL USDM GIS"
+            title="Current Arkansas Drought Conditions"
+            subtitle="Tap or hover any shaded area for the drought level and what it means"
+            badgeText="OFFICIAL WEEKLY MAP"
             badgeVariant="official"
             dark={dark}
             domainGeo={domainGeo}
@@ -103,7 +123,7 @@ export function DroughtPage({ data, loading, error, onRetry, dark, viewMode, dom
                   const dm = Number(feat?.properties?.dm ?? 0);
                   const entry = USDM_COLORS[dm] ?? USDM_COLORS[0];
                   layer.bindTooltip(
-                    `<div><strong>${entry.label}</strong><br/><span class="text-slate-300">U.S. Drought Monitor</span></div>`,
+                    `<div><strong>${entry.label}</strong><br/><span class="text-slate-300 text-[11px]">${entry.impact}</span></div>`,
                     { className: 'heeler-tooltip', sticky: true }
                   );
                 },
@@ -111,7 +131,7 @@ export function DroughtPage({ data, loading, error, onRetry, dark, viewMode, dom
             }}
             legend={
               <div className="flex flex-wrap items-center gap-4 text-xs">
-                <span className="font-semibold text-slate-600 dark:text-slate-300">USDM Legend:</span>
+                <span className="font-semibold text-slate-600 dark:text-slate-300">Drought Levels:</span>
                 {data.legend.map((item) => (
                   <span
                     key={item.code}
@@ -128,6 +148,37 @@ export function DroughtPage({ data, loading, error, onRetry, dark, viewMode, dom
               </div>
             }
           />
+
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 space-y-2.5">
+            <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+              What the Drought Levels Mean (D0–D4)
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Note: <strong>D0 (Abnormally Dry)</strong> is not officially drought yet — drought officially starts at D1.
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+              {([0, 1, 2, 3, 4] as const).map((lvl) => {
+                const entry = USDM_COLORS[lvl];
+                return (
+                  <div
+                    key={lvl}
+                    className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3 space-y-1 text-xs"
+                  >
+                    <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
+                      <span
+                        className="w-3 h-3 rounded border border-slate-500/40 shrink-0"
+                        style={{ background: entry.color }}
+                      />
+                      <span>{entry.label}</span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                      {entry.impact}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
           </>
       ) : (
         <div className="rounded-2xl border border-amber-500/30 bg-white dark:bg-slate-900/80 p-6 flex flex-wrap items-center justify-between gap-4">

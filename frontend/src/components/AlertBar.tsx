@@ -42,6 +42,13 @@ function alertPriority(a: AlertItem): number {
   return 7;
 }
 
+function formatTornadoDetection(raw: string): string {
+  const u = raw.toUpperCase();
+  if (u.includes('OBSERVED')) return 'Tornado Confirmed on Ground';
+  if (u.includes('RADAR')) return 'Radar-Detected Rotation';
+  return raw;
+}
+
 function alertVisualTier(a: AlertItem): { bar: string; badge: string; label: string; urgent: boolean } {
   if (a.is_emergency || a.damage_threat === 'CATASTROPHIC') {
     return {
@@ -55,7 +62,7 @@ function alertVisualTier(a: AlertItem): { bar: string; badge: string; label: str
     return {
       bar: 'bg-rose-950 border-rose-400 text-rose-50 shadow-md',
       badge: 'bg-rose-500 text-white',
-      label: 'DESTRUCTIVE',
+      label: 'DESTRUCTIVE WARNING',
       urgent: true,
     };
   }
@@ -63,7 +70,7 @@ function alertVisualTier(a: AlertItem): { bar: string; badge: string; label: str
     return {
       bar: 'bg-rose-950/95 border-amber-400/70 text-rose-50 shadow-sm',
       badge: 'bg-amber-500 text-slate-950',
-      label: 'CONSIDERABLE',
+      label: 'CONSIDERABLE WARNING',
       urgent: true,
     };
   }
@@ -71,7 +78,7 @@ function alertVisualTier(a: AlertItem): { bar: string; badge: string; label: str
     return {
       bar: 'bg-orange-950 border-orange-400 text-orange-50 shadow-md',
       badge: 'bg-orange-500 text-slate-950',
-      label: a.category === 'warning' ? 'PDS WARNING' : 'PDS WATCH',
+      label: a.category === 'warning' ? 'DANGEROUS WARNING (PDS)' : 'DANGEROUS WATCH (PDS)',
       urgent: true,
     };
   }
@@ -137,22 +144,22 @@ export function AlertBar({ alerts, locationLabel, countyLabel }: Props) {
                     : 'bg-white/15 text-amber-200'
                 }`}
               >
-                {top.tornado_detection}
+                {formatTornadoDetection(top.tornado_detection)}
               </span>
             )}
             {top.max_wind_gust && (
-              <span className="hidden sm:inline px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-white/15 text-amber-100 shrink-0">
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-white/15 text-amber-100 shrink-0">
                 Wind {top.max_wind_gust}
               </span>
             )}
             {top.max_hail_size && (
-              <span className="hidden sm:inline px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-white/15 text-cyan-100 shrink-0">
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-white/15 text-cyan-100 shrink-0">
                 Hail {top.max_hail_size}
               </span>
             )}
             {top.storm_motion && (
-              <span className="hidden lg:inline text-xs font-mono text-amber-200/95 shrink-0">
-                · {top.storm_motion}
+              <span className="hidden md:inline text-xs font-mono text-amber-200/95 shrink-0">
+                · Moving {top.storm_motion}
               </span>
             )}
             <span className="hidden xl:inline text-xs opacity-80 truncate">
@@ -160,8 +167,8 @@ export function AlertBar({ alerts, locationLabel, countyLabel }: Props) {
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0 text-xs font-medium">
-            <span className="px-2 py-0.5 rounded-full bg-white/10">
-              {localAlerts.length} Active
+            <span className="px-2 py-0.5 rounded-full bg-white/10 whitespace-nowrap">
+              {localAlerts.length} Active · {expanded ? 'Hide' : 'Tap for details'}
             </span>
             {expanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
           </div>
@@ -193,7 +200,7 @@ export function AlertBar({ alerts, locationLabel, countyLabel }: Props) {
                     )}
                     {a.tornado_detection && (
                       <span className="px-1.5 py-0.5 rounded bg-rose-500/30 text-rose-100 font-bold uppercase text-[10px]">
-                        Tornado: {a.tornado_detection}
+                        {formatTornadoDetection(a.tornado_detection)}
                       </span>
                     )}
                     {a.max_wind_gust && (
@@ -208,24 +215,34 @@ export function AlertBar({ alerts, locationLabel, countyLabel }: Props) {
                     )}
                     {a.storm_motion && (
                       <span className="px-1.5 py-0.5 rounded bg-white/10 text-slate-100 font-mono text-[10px]">
-                        {a.storm_motion}
+                        Moving {a.storm_motion}
                       </span>
                     )}
                     <span className="text-slate-400 ml-auto">{a.sender_name}</span>
                   </div>
+                  {a.is_pds && (
+                    <p className="text-[11px] font-semibold text-orange-200">
+                      PDS = Particularly Dangerous Situation — life-threatening severe storms are likely.
+                    </p>
+                  )}
                   {a.headline && <p className="font-medium text-slate-200">{a.headline}</p>}
+                  {a.instruction && (
+                    <div className="rounded-md border border-amber-400/40 bg-amber-500/15 px-2.5 py-2 text-amber-100 flex items-start gap-1.5">
+                      <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-300" />
+                      <div>
+                        <span className="font-bold uppercase tracking-wide text-[10px] text-amber-300 block mb-0.5">
+                          What to do now
+                        </span>
+                        <span className="leading-relaxed">{a.instruction}</span>
+                      </div>
+                    </div>
+                  )}
                   <p className="text-slate-300">
                     <span className="font-semibold text-slate-200">Areas:</span> {a.area_desc}
                   </p>
-                  <p className="text-slate-300 whitespace-pre-line leading-relaxed max-h-32 overflow-y-auto">
+                  <p className="text-slate-300 whitespace-pre-line leading-relaxed max-h-36 overflow-y-auto">
                     {a.description}
                   </p>
-                  {a.instruction && (
-                    <p className="text-amber-200/90 flex items-start gap-1.5 pt-1">
-                      <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                      <span>{a.instruction}</span>
-                    </p>
-                  )}
                 </div>
               );
             })}

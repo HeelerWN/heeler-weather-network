@@ -214,7 +214,7 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
                 {auroraStyle.pillText}
               </span>
               <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-800/80 text-slate-200 border border-slate-700 font-mono">
-                Live Kp {data.kp_current.toFixed(1)} · {data.kp_label}
+                Aurora Index: Kp {data.kp_current.toFixed(1)}/9 · {data.kp_label} (AR needs 7+)
               </span>
             </div>
 
@@ -222,7 +222,7 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
               Space Weather, Arkansas Aurora &amp; Night Sky Guide
             </h1>
             <p className="text-[11.5px] text-indigo-200/90">
-              Live NOAA SWPC Solar &amp; Aurora Outlook · Interactive Star Dome · 7-Day Moon Phases · Arkansas Meteor Shower Forecast
+              Official NOAA Space Weather &amp; Aurora Outlook · Interactive Star Dome · 7-Day Moon Phases · Arkansas Meteor Showers
             </p>
             <p className="text-sm font-semibold text-amber-200">
               {data.arkansas_aurora_verdict}
@@ -243,7 +243,7 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
             rel="noopener noreferrer"
             className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-800/80 hover:bg-slate-700 text-slate-200 border border-slate-600/60 transition"
           >
-            <span>NOAA SWPC</span>
+            <span>NOAA Space Weather</span>
             <ExternalLink className="w-3.5 h-3.5" />
           </a>
         </div>
@@ -280,7 +280,15 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
           {
             scale: data.r_scale,
             title: 'Radio Blackouts',
-            subtitle: `Solar Flares (Live GOES: ${data.xray_class})`,
+            subtitle: `Solar Flares (${data.xray_class} — ${
+              /^[X]/i.test(data.xray_class)
+                ? 'Extreme'
+                : /^[M]/i.test(data.xray_class)
+                ? 'Strong'
+                : /^[C]/i.test(data.xray_class)
+                ? 'Minor'
+                : 'Quiet'
+            })`,
             past: data.past_24h_max_r,
             icon: <Radio className="w-4 h-4 text-amber-400" />,
           },
@@ -336,7 +344,7 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
                 Live Northern Hemisphere Aurora Forecast
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Official NOAA OVATION model (30–90 min lead time) · Arkansas sits at ~35°N
+                Official NOAA 30–90 min aurora map · Arkansas sits at ~35°N
               </p>
             </div>
             <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
@@ -369,7 +377,7 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
             <div>
               <h2 className="font-bold text-sm text-slate-900 dark:text-white flex items-center gap-1.5">
                 <Sun className="w-4 h-4 text-amber-400" />
-                Live View of the Sun (NOAA GOES SUVI)
+                Live View of the Sun (NOAA Satellite)
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
                 Bright white knots = active sunspot/flare regions · Dark patches = fast solar-wind holes
@@ -385,7 +393,7 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
                     : 'text-slate-600 dark:text-slate-300'
                 }`}
               >
-                195Å Corona
+                Sunspots &amp; Wind (195Å)
               </button>
               <button
                 type="button"
@@ -396,7 +404,7 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
                     : 'text-slate-600 dark:text-slate-300'
                 }`}
               >
-                131Å Flares
+                Solar Flares (131Å)
               </button>
             </div>
           </div>
@@ -470,10 +478,20 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
                       G{day.g_scale} ({day.g_text === 'none' ? 'Quiet' : day.g_text})
                     </span>
                   </div>
-                  <div className="text-xs text-slate-600 dark:text-slate-300 space-y-0.5 font-mono">
-                    <div>Peak Kp: <strong>{day.max_kp.toFixed(1)}</strong></div>
-                    <div>R1–R2 Flare Odds: <strong>{day.r_minor_prob_pct}%</strong> · R3+: <strong>{day.r_major_prob_pct}%</strong></div>
-                    <div>S1+ Radiation Odds: <strong>{day.s_prob_pct}%</strong></div>
+                  <div className="text-xs text-slate-600 dark:text-slate-300 space-y-1">
+                    <div>
+                      Aurora Peak: <strong className="font-mono">Kp {day.max_kp.toFixed(1)}/9</strong>{' '}
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        ({day.max_kp >= 7 ? 'AR horizon possible!' : day.max_kp >= 6 ? 'Watch N horizon' : 'Too low for AR'})
+                      </span>
+                    </div>
+                    <div>
+                      Radio Blackout Odds: <strong className="font-mono">{day.r_minor_prob_pct}%</strong> minor ·{' '}
+                      <strong className="font-mono">{day.r_major_prob_pct}%</strong> strong
+                    </div>
+                    <div>
+                      Radiation Storm Odds: <strong className="font-mono">{day.s_prob_pct}%</strong>
+                    </div>
                   </div>
                 </div>
               );
@@ -500,7 +518,7 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
                 Advanced Solar Telemetry &amp; NOAA SWPC Bulletins
               </div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                DSCOVR Solar Wind (km/s &amp; Bz), GOES X-Ray Flux, 3-Hourly Kp Chart &amp; Official Alerts
+                Solar wind speed, magnetic field direction, flare readings, 3-hourly Kp chart &amp; official NOAA alerts
               </div>
             </div>
           </div>
@@ -516,14 +534,20 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
             <div className={`grid ${isPhone ? 'grid-cols-2' : 'grid-cols-4'} gap-2.5`}>
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3">
                 <div className="text-[10.5px] uppercase font-bold text-slate-500">Solar Wind Speed</div>
-                <div className="mt-1 font-mono text-lg font-bold text-slate-900 dark:text-white">
-                  {data.solar_wind_speed_kms != null ? `${Math.round(data.solar_wind_speed_kms)} km/s` : '--'}
+                <div className="mt-1 font-mono text-base sm:text-lg font-bold text-slate-900 dark:text-white">
+                  {data.solar_wind_speed_kms != null
+                    ? `~${Math.round((data.solar_wind_speed_kms * 2236.936) / 10000) * 10000 >= 1000000
+                        ? `${((data.solar_wind_speed_kms * 2236.936) / 1000000).toFixed(2)}M`
+                        : `${Math.round((data.solar_wind_speed_kms * 2236.936) / 1000).toLocaleString()}k`} mph`
+                    : '--'}
                 </div>
-                <div className="text-[10.5px] text-slate-500">Normal: 300–450 · Fast: 600+</div>
+                <div className="text-[10.5px] text-slate-500">
+                  {data.solar_wind_speed_kms != null ? `${Math.round(data.solar_wind_speed_kms)} km/s · ` : ''}Normal ~800k · Fast 1.3M+
+                </div>
               </div>
 
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3">
-                <div className="text-[10.5px] uppercase font-bold text-slate-500">IMF Bz (Direction)</div>
+                <div className="text-[10.5px] uppercase font-bold text-slate-500">Magnetic Tilt (Bz)</div>
                 <div className={`mt-1 font-mono text-lg font-bold ${
                   (data.solar_wind_bz_nt ?? 0) <= -8
                     ? 'text-fuchsia-500'
@@ -533,19 +557,19 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
                 }`}>
                   {data.solar_wind_bz_nt != null ? `${data.solar_wind_bz_nt > 0 ? '+' : ''}${data.solar_wind_bz_nt.toFixed(1)} nT` : '--'}
                 </div>
-                <div className="text-[10.5px] text-slate-500 truncate">{data.solar_wind_bz_label}</div>
+                <div className="text-[10.5px] text-slate-500 truncate">{data.solar_wind_bz_label} (negative = more aurora)</div>
               </div>
 
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3">
-                <div className="text-[10.5px] uppercase font-bold text-slate-500">Total IMF (Bt)</div>
+                <div className="text-[10.5px] uppercase font-bold text-slate-500">Magnetic Field Strength (Bt)</div>
                 <div className="mt-1 font-mono text-lg font-bold text-slate-900 dark:text-white">
                   {data.solar_wind_bt_nt != null ? `${data.solar_wind_bt_nt.toFixed(1)} nT` : '--'}
                 </div>
-                <div className="text-[10.5px] text-slate-500">Strong CMEs: 15–30+ nT</div>
+                <div className="text-[10.5px] text-slate-500">Strong solar storms: 15–30+ nT</div>
               </div>
 
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3">
-                <div className="text-[10.5px] uppercase font-bold text-slate-500">GOES X-Ray Flare</div>
+                <div className="text-[10.5px] uppercase font-bold text-slate-500">Solar Flare Level</div>
                 <div className="mt-1 font-mono text-lg font-bold text-slate-900 dark:text-white">
                   {data.xray_class}
                 </div>
@@ -558,7 +582,7 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-bold text-slate-900 dark:text-white">
-                    3-Hourly Planetary Kp Index (Observed + 3-Day Forecast)
+                    3-Hourly Aurora Index (Kp 0–9 · Observed + 3-Day Forecast)
                   </span>
                   <span className="text-[11px] text-rose-500 dark:text-rose-400 font-semibold">
                     Dashed line = Kp 7 (Arkansas Northern Horizon Threshold)
@@ -568,9 +592,13 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
                 <div className="relative h-32 flex items-end gap-0.5 sm:gap-1">
                   {/* Kp 7 reference line */}
                   <div
-                    className="absolute left-0 right-0 border-t border-dashed border-rose-500/75 pointer-events-none"
+                    className="absolute left-0 right-0 border-t border-dashed border-rose-500/75 pointer-events-none flex justify-end"
                     style={{ bottom: `${(7 / 9) * 100}%` }}
-                  />
+                  >
+                    <span className="-mt-4 px-1 rounded bg-rose-500/15 text-[9.5px] font-mono font-bold text-rose-500 dark:text-rose-300">
+                      Kp 7 (AR)
+                    </span>
+                  </div>
                   {data.kp_series.slice(-32).map((pt) => {
                     const pct = Math.max(6, Math.min(100, (pt.kp / 9) * 100));
                     const isPred = pt.observed === 'predicted';
@@ -596,17 +624,33 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
               </div>
             )}
 
-            {/* Recent Official NOAA SWPC Bulletins */}
+            {/* Recent Official NOAA Space Weather Bulletins */}
             {data.alerts.length > 0 && (
               <div className="space-y-2">
                 <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                   <ShieldAlert className="w-3.5 h-3.5 text-amber-500" />
-                  Recent Official NOAA SWPC Bulletins
+                  Recent Official NOAA Space Weather Bulletins
                 </div>
                 <div className="space-y-2">
                   {data.alerts.slice(0, 4).map((al, idx) => {
                     const cleanedMsg = cleanSwpcBulletinText(al.message);
                     const isExpanded = expandedAlertIdx === idx;
+                    const ctStamp = (() => {
+                      const iso = al.issue_datetime.includes('T')
+                        ? al.issue_datetime
+                        : al.issue_datetime.replace(' ', 'T') + 'Z';
+                      const d = new Date(iso);
+                      return Number.isNaN(d.getTime())
+                        ? `${al.issue_datetime.slice(0, 16)} UTC`
+                        : d.toLocaleString('en-US', {
+                            timeZone: 'America/Chicago',
+                            month: 'short',
+                            day: 'numeric',
+                            hour: 'numeric',
+                            minute: '2-digit',
+                            timeZoneName: 'short',
+                          });
+                    })();
                     return (
                     <div
                       key={`${al.product_id}-${idx}`}
@@ -614,7 +658,7 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-bold text-slate-900 dark:text-white">{al.headline}</span>
-                        <span className="font-mono text-[10.5px] text-slate-500">{al.issue_datetime.slice(0, 16)} UTC</span>
+                        <span className="font-mono text-[10.5px] text-slate-500">{ctStamp}</span>
                       </div>
                       <p className={`text-[11px] text-slate-600 dark:text-slate-400 whitespace-pre-line ${isExpanded ? '' : 'line-clamp-3'}`}>
                         {cleanedMsg}

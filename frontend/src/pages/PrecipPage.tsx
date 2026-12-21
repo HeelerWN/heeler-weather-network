@@ -563,15 +563,15 @@ export function PrecipPage({
         const fcStr = g.forecast_ft != null ? `${g.forecast_ft.toFixed(2)} ${unitEsc}` : null;
         const safeUrl = safeExternalUrl(g.detail_url);
         marker.bindTooltip(
-          `<div class="font-bold" style="color:${meta.color}">${escapeHtml(g.name)} (${escapeHtml(g.lid)})</div><div class="text-[11px] text-slate-200">Status: <strong>${escapeHtml(meta.label)}</strong> · Obs: ${obsStr}${fcStr ? ` · Fcst: ${fcStr}` : ''}</div>`,
+          `<div class="font-bold" style="color:${meta.color}">${escapeHtml(g.name)} (${escapeHtml(g.lid)})</div><div class="text-[11px] text-slate-200">Status: <strong>${escapeHtml(meta.label)}</strong> · Current: ${obsStr}${fcStr ? ` · Forecast Peak: ${fcStr}` : ''}</div>`,
           { direction: 'top', className: 'heeler-tooltip' }
         );
         marker.bindPopup(
           `<div style="min-width:200px;font-family:system-ui,sans-serif;font-size:12px;line-height:1.4;">
             <div style="font-weight:800;color:${meta.color};margin-bottom:2px;">${escapeHtml(g.name)}</div>
-            <div style="font-size:11px;color:#cbd5e1;">NOAA Gauge <strong>${escapeHtml(g.lid)}</strong> (${escapeHtml(g.state)}) · ${escapeHtml(meta.label)}</div>
-            <div style="font-size:11px;color:#e2e8f0;margin-top:4px;"><strong>Observed:</strong> ${obsStr}${fcStr ? `<br/><strong>Forecast Peak:</strong> ${fcStr}` : ''}</div>
-            ${safeUrl ? `<div style="margin-top:6px;"><a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;font-weight:700;text-decoration:underline;">Open NOAA Hydrograph ↗</a></div>` : ''}
+            <div style="font-size:11px;color:#cbd5e1;">NOAA River Gauge <strong>${escapeHtml(g.lid)}</strong> (${escapeHtml(g.state)}) · ${escapeHtml(meta.label)}</div>
+            <div style="font-size:11px;color:#e2e8f0;margin-top:4px;"><strong>Current Level:</strong> ${obsStr}${fcStr ? `<br/><strong>Forecast Peak:</strong> ${fcStr}` : ''}</div>
+            ${safeUrl ? `<div style="margin-top:6px;"><a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;font-weight:700;text-decoration:underline;">Open NOAA River Chart ↗</a></div>` : ''}
           </div>`,
           { className: 'heeler-tooltip' }
         );
@@ -594,7 +594,7 @@ export function PrecipPage({
       </div>
     ) : (
       <div className="rounded-lg bg-slate-950/80 border border-white/10 px-2.5 py-1 text-[10px] text-slate-300">
-        Hover anywhere on map for interpolated accumulation
+        {isCompact ? 'Tap anywhere on map for local total' : 'Hover anywhere on map for local total'}
       </div>
     );
 
@@ -625,10 +625,10 @@ export function PrecipPage({
           <CloudRain className="w-5 h-5 text-cyan-500" />
           <div>
             <h1 className="font-bold text-lg text-slate-900 dark:text-white">
-              Side-by-Side Precipitation Maps (AR + 50mi Buffer)
+              Arkansas Rain, Snow &amp; Ice Maps
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Full-map continuous accumulation bands comparing Most Likely alongside Worst-Case (90th percentile)
+              Comparing Most Likely totals alongside High-End / Worst-Case totals (1-in-10 chance of reaching this)
             </p>
           </div>
         </div>
@@ -681,21 +681,23 @@ export function PrecipPage({
             type="button"
             aria-pressed={showRefs3km}
             onClick={() => setShowRefs3km((v) => !v)}
-            title="Toggle native 3 km NOAA REFS Flash Flood (FFRI) / Heavy Snow band overlay"
+            title="Toggle high-resolution NOAA storm-scale Flash Flood / Heavy Snow hotspot overlay"
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
               showRefs3km
                 ? 'bg-fuchsia-600/15 text-fuchsia-700 dark:text-fuchsia-300 border-fuchsia-500/40'
                 : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
             }`}
           >
-            <CloudRain className="w-3.5 h-3.5" />
-            3km REFS FFRI{refs3km && refs3km.ffri_peak_pct > 0 ? ` (${refs3km.ffri_peak_pct}%)` : ''}
+            {precipType === 'snow' ? <Snowflake className="w-3.5 h-3.5" /> : <CloudRain className="w-3.5 h-3.5" />}
+            {precipType === 'snow'
+              ? `Heavy Snow Bands${refs3km && refs3km.asnow3_peak_pct > 0 ? ` (${refs3km.asnow3_peak_pct}%)` : ''}`
+              : `Flash Flood Hotspots${refs3km && refs3km.ffri_peak_pct > 0 ? ` (${refs3km.ffri_peak_pct}%)` : ''}`}
           </button>
           <button
             type="button"
             aria-pressed={showEro}
             onClick={() => setShowEro((v) => !v)}
-            title="Toggle official NOAA WPC Excessive Rainfall Outlook (Flash Flood Risk)"
+            title="Toggle official NOAA Flash Flood Risk outlook (Excessive Rainfall Outlook)"
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
               showEro
                 ? 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40'
@@ -703,13 +705,13 @@ export function PrecipPage({
             }`}
           >
             <Droplets className="w-3.5 h-3.5" />
-            Flash Flood ERO{ero ? ` (${ero.max_category})` : ''}
+            Flash Flood Risk{ero && ero.max_category !== 'NONE' ? ` (${eroCategoryStyle(ero.max_category).label.split(' ')[0]})` : ''}
           </button>
           <button
             type="button"
             aria-pressed={showWssi}
             onClick={() => setShowWssi((v) => !v)}
-            title="Toggle official NOAA WPC Winter Storm Severity Index (WSSI) impact overlay"
+            title="Toggle official NOAA Winter Storm Impact outlook"
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
               showWssi
                 ? 'bg-indigo-600/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/40'
@@ -717,13 +719,13 @@ export function PrecipPage({
             }`}
           >
             <Snowflake className="w-3.5 h-3.5" />
-            Winter WSSI{wssi ? ` (${wssi.max_impact})` : ''}
+            Winter Impact{wssi && wssi.max_impact !== 'NONE' ? ` (${wssiImpactStyle(wssi.max_impact).label.split(' ')[0]})` : ''}
           </button>
           <button
             type="button"
             aria-pressed={showRivers}
             onClick={() => setShowRivers((v) => !v)}
-            title="Toggle live NOAA NWPS Arkansas River & Flood Gauges on maps"
+            title="Toggle live NOAA Arkansas River & Flood Gauges on maps"
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
               showRivers
                 ? 'bg-sky-600/15 text-sky-700 dark:text-sky-300 border-sky-500/40'
@@ -774,10 +776,10 @@ export function PrecipPage({
           </div>
           <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono">
             {[
-              { code: 'MRGL', c: '#79c979' },
-              { code: 'SLGT', c: '#f7e652' },
-              { code: 'MDT', c: '#f06449' },
-              { code: 'HIGH', c: '#e879f9' },
+              { code: 'Marginal', c: '#79c979' },
+              { code: 'Slight', c: '#f7e652' },
+              { code: 'Moderate', c: '#f06449' },
+              { code: 'High', c: '#e879f9' },
             ].map((item) => (
               <span key={item.code} className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-200">
                 <span className="w-2.5 h-2.5 rounded-sm border border-black/25" style={{ background: item.c }} />
@@ -809,9 +811,9 @@ export function PrecipPage({
           <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono">
             {[
               { code: 'Minor', c: '#facc15' },
-              { code: 'Mod', c: '#f97316' },
+              { code: 'Moderate', c: '#f97316' },
               { code: 'Major', c: '#ef4444' },
-              { code: 'Extm', c: '#a855f7' },
+              { code: 'Extreme', c: '#a855f7' },
             ].map((item) => (
               <span key={item.code} className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-200">
                 <span className="w-2.5 h-2.5 rounded-sm border border-black/25" style={{ background: item.c }} />
@@ -822,55 +824,55 @@ export function PrecipPage({
         </div>
       )}
 
-      {/* Native 3 km NOAA REFS Flash Flood & Heavy Precip Panel (14-Member FFRI / LPMM) */}
+      {/* High-Res 24-Hr Flash Flood & Heavy Rain/Snow Outlook (NOAA REFS) */}
       {refs3km && (
         <div className="rounded-2xl border border-fuchsia-500/30 bg-fuchsia-950/10 dark:bg-fuchsia-950/25 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Droplets className="w-4 h-4 text-fuchsia-500 shrink-0" />
               <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                Native {refs3km.resolution_km} km NOAA REFS ({refs3km.members}-Member 24h Flash Flood &amp; LPMM)
+                High-Res 24-Hr Flash Flood &amp; Downpour Outlook (NOAA REFS)
               </h3>
             </div>
             <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-300 border border-fuchsia-500/30">
-              Cycle {refs3km.cycle_label} · GRIB2 Direct
+              Run {refs3km.cycle_label} · Live NOAA Data
             </span>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
-              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">24h LPMM Peak QPF</div>
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">24-Hr Localized Peak Rain</div>
               <div className="mt-0.5 font-mono text-base font-bold text-slate-900 dark:text-white">
                 {refs3km.lpmm_peak_in.toFixed(2)}&quot;
               </div>
               <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
-                {refs3km.lpmm_top_city ? `Peak near ${refs3km.lpmm_top_city}` : '3 km storm-core mean'}
+                {refs3km.lpmm_top_city ? `Heaviest near ${refs3km.lpmm_top_city}` : 'Under heaviest storm cores'}
               </div>
             </div>
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
-              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Flash Flood (FFRI)</div>
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Flash Flood Risk</div>
               <div className={`mt-0.5 font-mono text-base font-bold ${refs3km.ffri_peak_pct >= 20 ? 'text-rose-500' : 'text-slate-900 dark:text-white'}`}>
                 {refs3km.ffri_peak_pct}%
               </div>
               <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
-                Exceeds AR FFG{refs3km.ari10_peak_pct > 0 ? ` · 10yr ARI ${refs3km.ari10_peak_pct}%` : ''}
+                Overwhelms local drainage{refs3km.ari10_peak_pct > 0 ? ` · Rare 10-yr downpour: ${refs3km.ari10_peak_pct}%` : ''}
               </div>
             </div>
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
-              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Heavy Rain (24h)</div>
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Heavy Rain Odds (24h)</div>
               <div className="mt-0.5 font-mono text-base font-bold text-slate-900 dark:text-white">
-                &gt;1&quot;: {refs3km.apcp1_peak_pct}% · &gt;3&quot;: {refs3km.apcp3_peak_pct}%
+                &gt;1&quot;: {refs3km.apcp1_peak_pct}% · &gt;2&quot;: {refs3km.apcp2_peak_pct}%
               </div>
               <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
-                &gt;2&quot;: {refs3km.apcp2_peak_pct}% · &gt;5&quot;: {refs3km.apcp5_peak_pct}%
+                &gt;3&quot;: {refs3km.apcp3_peak_pct}% · &gt;5&quot;: {refs3km.apcp5_peak_pct}%
               </div>
             </div>
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
-              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Heavy Snow (24h)</div>
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Heavy Snow Odds (24h)</div>
               <div className="mt-0.5 font-mono text-base font-bold text-slate-900 dark:text-white">
                 &gt;1&quot;: {refs3km.asnow1_peak_pct}% · &gt;3&quot;: {refs3km.asnow3_peak_pct}%
               </div>
               <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
-                &gt;6&quot;: {refs3km.asnow6_peak_pct}% (3 km bands)
+                &gt;6&quot;: {refs3km.asnow6_peak_pct}% (localized bands)
               </div>
             </div>
           </div>
@@ -882,7 +884,7 @@ export function PrecipPage({
         <ForecastUpdatingBanner
           accent="cyan"
           message={`Updating ${tfLabel} precipitation outlook...`}
-          detail="Recalculating Most-Likely & Worst-Case accumulation surfaces and local AI discussion..."
+          detail="Recalculating Most Likely & High-End totals and local summary..."
         />
       )}
 
@@ -898,16 +900,16 @@ export function PrecipPage({
         <ForecastLoadingCard
           accent="cyan"
           title={`Preparing ${tfLabel} precipitation forecast across Arkansas...`}
-          detail="Computing multi-model Most-Likely & Worst-Case accumulation surfaces, direct ECMWF IFS warm-nose & PWAT profiles, WPC Excessive Rainfall & Winter Severity outlooks, 3 km NOAA REFS/RRFS storm-scale rainfall, and live river gauges..."
+          detail="Updating Arkansas rain, snow &amp; ice totals, official NOAA flash flood &amp; winter outlooks, and live river gauges..."
         />
       ) : data ? (
           <>
             {/* Side-by-Side Full-Map Color-Filled Contour Maps */}
             <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} gap-5`}>
               <ArkansasBaseMap
-                title={`Most Likely Accumulation — ${tfLabel}`}
-                subtitle={`Continuous multi-model weighted median surface (peak ${data.max_most_likely_in.toFixed(2)}")`}
-                badgeText={data.meta.ai_active ? 'HEELER MOST LIKELY' : 'ENSEMBLE FAILOVER'}
+                title={`Most Likely Total — ${tfLabel}`}
+                subtitle={`Best-estimate forecast across Arkansas (peak ${data.max_most_likely_in.toFixed(2)}")`}
+                badgeText={data.meta.ai_active ? 'MOST LIKELY' : 'BACKUP MODEL'}
                 badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
                 dark={dark}
                 domainGeo={domainGeo}
@@ -924,9 +926,9 @@ export function PrecipPage({
               />
 
               <ArkansasBaseMap
-                title={`High-End / Worst-Case Scenario (90th Percentile) — ${tfLabel}`}
-                subtitle={`90th percentile upper-tail envelope (peak ${data.max_worst_case_in.toFixed(2)}")`}
-                badgeText="HEELER WORST-CASE (90TH%)"
+                title={`High-End / Worst-Case Total — ${tfLabel}`}
+                subtitle={`Upper-end scenario: ~1-in-10 chance of reaching this (peak ${data.max_worst_case_in.toFixed(2)}")`}
+                badgeText="HIGH-END (1-IN-10)"
                 badgeVariant="failover"
                 dark={dark}
                 domainGeo={domainGeo}
@@ -934,7 +936,7 @@ export function PrecipPage({
                 initialZoom={mapZoom}
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
-                bottomLeftOverlay={renderHoverHud(worstHover, 'Worst-Case')}
+                bottomLeftOverlay={renderHoverHud(worstHover, 'High-End')}
                 deps={[data, worstSurfaceUrl, rivers, showRivers, ero, showEro, wssi, showWssi, showRefs3km]}
                 renderOverlays={(map, grp) =>
                   renderSurfaceAndHover(worstSurfaceUrl, 'worst', setWorstHover, map, grp)
@@ -943,7 +945,7 @@ export function PrecipPage({
               />
             </div>
 
-            {/* Live Arkansas River & Flood Stage Monitor (NOAA NWPS) */}
+            {/* Live Arkansas River & Flood Stage Monitor */}
             {rivers && (
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 overflow-hidden">
                 <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
@@ -951,10 +953,10 @@ export function PrecipPage({
                     <Waves className="w-4 h-4 text-sky-500" />
                     <div>
                       <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                        Live Arkansas &amp; Border River Flood Gauges (NOAA NWPS)
+                        Live Arkansas River &amp; Flood Gauges (NOAA)
                       </h3>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Monitoring {rivers.total_monitored} public-domain river gauges across Arkansas &amp; 50-mile basins
+                        Monitoring {rivers.total_monitored} official river gauges across Arkansas · &ldquo;Action&rdquo; = rising near flood stage
                       </p>
                     </div>
                   </div>
@@ -1007,8 +1009,8 @@ export function PrecipPage({
                               {meta.label}
                             </span>
                             <span className="font-mono text-slate-700 dark:text-slate-300">
-                              Obs: {g.observed_ft != null ? `${g.observed_ft.toFixed(2)} ${g.observed_unit}` : '—'} ·
-                              Crest: {g.forecast_ft != null ? `${g.forecast_ft.toFixed(2)} ${g.observed_unit}` : '—'}
+                              Current: {g.observed_ft != null ? `${g.observed_ft.toFixed(2)} ${g.observed_unit}` : '—'} ·
+                              Peak: {g.forecast_ft != null ? `${g.forecast_ft.toFixed(2)} ${g.observed_unit}` : '—'}
                             </span>
                           </div>
                         </div>
@@ -1022,9 +1024,9 @@ export function PrecipPage({
                       <tr>
                         <th className="px-4 py-2">River &amp; Gauge</th>
                         <th className="px-4 py-2">Flood Status</th>
-                        <th className="px-4 py-2 text-right">Observed Stage</th>
-                        <th className="px-4 py-2 text-right">Forecast Crest</th>
-                        <th className="px-4 py-2 text-right">Hydrograph</th>
+                        <th className="px-4 py-2 text-right">Current Level</th>
+                        <th className="px-4 py-2 text-right">Forecast Peak</th>
+                        <th className="px-4 py-2 text-right">River Chart</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -1151,7 +1153,7 @@ export function PrecipPage({
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400">
               {error
-                ? 'The home AI workstation may be reconnecting. Core NWS forecasts and live warnings remain available on the Home tab.'
+                ? 'The live forecast engine is reconnecting. Core NWS forecasts and live warnings remain available on the Home tab.'
                 : 'No precipitation dataset returned yet. Please retry in a moment.'}
             </p>
           </div>

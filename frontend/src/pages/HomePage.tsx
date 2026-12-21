@@ -190,9 +190,9 @@ function spcCategoryBadge(cat: string): { label: string; cls: string } {
     case 'MRGL':
       return { label: 'SPC 1/5 · Marginal', cls: 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/40' };
     case 'TSTM':
-      return { label: 'SPC TSTM · General', cls: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35' };
+      return { label: 'SPC General Thunder', cls: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35' };
     case 'UNAVAILABLE':
-      return { label: 'SPC Unavailable · Edge Failover', cls: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40' };
+      return { label: 'SPC Unavailable · Backup Active', cls: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40' };
     default:
       return { label: 'SPC 0/5 · None', cls: 'bg-stone-500/10 text-stone-600 dark:text-stone-400 border-stone-500/25' };
   }
@@ -346,6 +346,8 @@ export function HomePage({
   const [showAllHours, setShowAllHours] = useState(false);
   const [showPopTip, setShowPopTip] = useState(false);
   const [showObsTip, setShowObsTip] = useState(false);
+  const [showHeatTip, setShowHeatTip] = useState(false);
+  const [showAqiTip, setShowAqiTip] = useState(false);
   const [nowDate, setNowDate] = useState(() => new Date());
 
   const moonNow = useMemo(() => computeMoonBasic(nowDate), [nowDate]);
@@ -472,10 +474,10 @@ export function HomePage({
         <div className="rounded-xl border border-[#c97e35]/40 bg-[#c97e35]/10 px-4 py-3 flex items-start gap-3 text-sm text-[#7a4b19] dark:text-[#f0c78a]">
           <AlertOctagon className="w-5 h-5 text-[#c97e35] shrink-0 mt-0.5" />
           <div>
-            <p className="font-semibold">Showing Official National Weather Service Failover Forecast</p>
+            <p className="font-semibold">Showing Official National Weather Service Backup Forecast</p>
             <p className="text-xs opacity-90 mt-0.5">
               {meta.fallback_reason ||
-                'Our local weather desk engine is temporarily offline, so live National Weather Service guidance is shown automatically.'}
+                'Our live forecast engine is reconnecting, so official National Weather Service guidance is shown automatically.'}
             </p>
           </div>
         </div>
@@ -600,8 +602,8 @@ export function HomePage({
                       </button>
                       {showObsTip && (
                         <div className="mt-1.5 max-w-md p-2.5 rounded-xl border border-[#e2dcd0] dark:border-[#393d46] bg-[#faf7f2] dark:bg-[#17191d] text-[11px] leading-relaxed text-[#4f4a42] dark:text-[#c7c2b8] shadow-sm">
-                          <strong className="text-[#1f1d1a] dark:text-[#f2efe8]">Multi-Network Ground Truth & 6-Gate QC:</strong>{' '}
-                          Official FAA airport sensors (K-codes) always hold ≥ 55% vote and 100% of wind readings. Beyond 4 mi from an airport, we blend nearby NOAA USCRN research stations, 2.5km terrain guidance, and citizen CWOP stations marked <span className="font-mono">(QC)</span> only after passing strict freshness, dewpoint, daytime sun-bake, nighttime inversion, and cross-model checks.
+                          <strong className="text-[#1f1d1a] dark:text-[#f2efe8]">How we verify live temperature:</strong>{' '}
+                          Official airport weather stations always carry the most weight (and 100% of wind readings). Away from an airport, we blend nearby verified research and local Arkansas stations marked <span className="font-mono">(QC)</span> only after they pass automatic accuracy checks.
                         </div>
                       )}
                     </div>
@@ -610,51 +612,65 @@ export function HomePage({
               </div>
 
               {(today.special_events.length > 0 || aqi || showHeatStressPill) && (
-                <div className="mt-4 flex flex-wrap items-center gap-2">
-                  {showHeatStressPill && (
-                    <span
-                      title="Official NWS/CDC HeatRisk (0–4) accounts for overnight cooling & local climatology; WBGT measures heat stress in direct sunlight (unlike shaded Heat Index)."
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/15 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 border border-amber-500/40"
-                    >
+                <div className="mt-4 space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {showHeatStressPill && (
+                      <button
+                        type="button"
+                        onClick={() => setShowHeatTip((v) => !v)}
+                        title="Tap for details on HeatRisk and Direct-Sun Heat (WBGT)"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/15 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 border border-amber-500/40 cursor-pointer"
+                      >
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: heatRiskColor(current.heat_risk_level) }}
+                        />
+                        {current.heat_risk_level != null && current.heat_risk_level >= 1
+                          ? `HeatRisk ${current.heat_risk_level}/4 (${current.heat_risk_label ?? 'Elevated'})`
+                          : 'Direct-Sun Heat Stress'}
+                        {current.wbgt_f != null && (
+                          <span className="font-mono text-[10.5px] opacity-90">
+                            · Sun Heat {Math.round(current.wbgt_f)}°F
+                          </span>
+                        )}
+                      </button>
+                    )}
+                    {aqi && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAqiTip((v) => !v)}
+                        title="Tap for Air Quality & smoke details"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-[#f3ece0] dark:bg-[#25282e] text-[#2c2925] dark:text-[#e6e2da] border border-[#e5d8c3] dark:border-[#393d46] cursor-pointer"
+                      >
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: aqi.color }}
+                        />
+                        Air Quality {aqi.us_aqi} · {aqi.category}
+                      </button>
+                    )}
+                    {today.special_events.map((ev) => (
                       <span
-                        className="w-2 h-2 rounded-full shrink-0"
-                        style={{ backgroundColor: heatRiskColor(current.heat_risk_level) }}
-                      />
-                      {current.heat_risk_level != null && current.heat_risk_level >= 1
-                        ? `HeatRisk ${current.heat_risk_level}/4 (${current.heat_risk_label ?? 'Elevated'})`
-                        : 'Direct-Sun Heat Stress'}
-                      {current.wbgt_f != null && (
-                        <span className="font-mono text-[10.5px] opacity-90">
-                          · WBGT {Math.round(current.wbgt_f)}°F
-                        </span>
-                      )}
-                    </span>
+                        key={ev}
+                        className="px-2.5 py-1 rounded-full text-xs font-medium bg-[#f3ece0] dark:bg-[#272a30] text-[#8a5520] dark:text-[#e2b472] border border-[#e5d8c3] dark:border-[#393d46]"
+                      >
+                        {ev}
+                      </span>
+                    ))}
+                  </div>
+                  {showHeatTip && showHeatStressPill && (
+                    <div className="max-w-md p-2.5 rounded-xl border border-amber-500/35 bg-[#faf7f2] dark:bg-[#17191d] text-[11px] leading-relaxed text-[#4f4a42] dark:text-[#c7c2b8]">
+                      <strong className="text-[#1f1d1a] dark:text-[#f2efe8]">HeatRisk &amp; Direct-Sun Heat (WBGT):</strong>{' '}
+                      NWS HeatRisk (0–4) rates heat danger for Arkansas including overnight cooling. Sun Heat (WBGT{current.wbgt_f != null ? ` ${Math.round(current.wbgt_f)}°F` : ''}) measures heat stress working or playing in direct sunlight—unlike shaded Heat Index.
+                    </div>
                   )}
-                  {aqi && (
-                    <span
-                      title={`${aqi.health_note}${aqi.pm2_5 != null ? ` · PM2.5: ${aqi.pm2_5} µg/m³` : ''}`}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-[#f3ece0] dark:bg-[#25282e] text-[#2c2925] dark:text-[#e6e2da] border border-[#e5d8c3] dark:border-[#393d46]"
-                    >
-                      <span
-                        className="w-2 h-2 rounded-full shrink-0"
-                        style={{ backgroundColor: aqi.color }}
-                      />
-                      AQI {aqi.us_aqi} · {aqi.category}
-                      {aqi.pm2_5 != null && (
-                        <span className="font-mono text-[10.5px] text-[#787166] dark:text-[#98938a]">
-                          (PM2.5 {aqi.pm2_5})
-                        </span>
-                      )}
-                    </span>
+                  {showAqiTip && aqi && (
+                    <div className="max-w-md p-2.5 rounded-xl border border-[#e2dcd0] dark:border-[#393d46] bg-[#faf7f2] dark:bg-[#17191d] text-[11px] leading-relaxed text-[#4f4a42] dark:text-[#c7c2b8]">
+                      <strong className="text-[#1f1d1a] dark:text-[#f2efe8]">Air Quality ({aqi.us_aqi} · {aqi.category}):</strong>{' '}
+                      {aqi.health_note}
+                      {aqi.pm2_5 != null ? ` Fine smoke/particles (PM2.5): ${aqi.pm2_5} µg/m³.` : ''}
+                    </div>
                   )}
-                  {today.special_events.map((ev) => (
-                    <span
-                      key={ev}
-                      className="px-2.5 py-1 rounded-full text-xs font-medium bg-[#f3ece0] dark:bg-[#272a30] text-[#8a5520] dark:text-[#e2b472] border border-[#e5d8c3] dark:border-[#393d46]"
-                    >
-                      {ev}
-                    </span>
-                  ))}
                 </div>
               )}
             </div>
@@ -704,26 +720,26 @@ export function HomePage({
                   className="text-xs text-[#6d665b] dark:text-[#98938a] truncate"
                   title={
                     isFaaIcaoStation
-                      ? `Wind strictly from official FAA ASOS/AWOS (${obsLeadingCode})`
-                      : `Surface wind guidance (${current.observation_station || 'Model Blend'})`
+                      ? `Official airport wind reading (${obsLeadingCode})`
+                      : `Local surface wind (${current.observation_station || 'Model Blend'})`
                   }
                 >
                   {isFaaIcaoStation
-                    ? `FAA · ${obsLeadingCode}`
+                    ? `Airport (${obsLeadingCode})`
                     : current.observation_station
-                    ? `Surface · ${obsLeadingCode}`
-                    : 'Model Surface'}
+                    ? `Station (${obsLeadingCode})`
+                    : 'Estimated Wind'}
                 </p>
               </div>
 
               <div>
                 <p className="text-[11px] uppercase tracking-wider text-[#787166] dark:text-[#8f8a82] font-medium">
-                  Dew Point · RH
+                  Dew Point · Humidity
                 </p>
                 <p className="text-lg font-semibold text-[#1f1d1a] dark:text-[#f2efe8] mt-0.5">
                   {Math.round(current.dewpoint_f)}°{' '}
                   <span className="text-xs font-medium text-[#787166] dark:text-[#98938a]">
-                    · {current.humidity_pct}% RH
+                    · {current.humidity_pct}% Humidity
                   </span>
                 </p>
                 <p className={`text-xs font-medium ${dewpointComfort(current.dewpoint_f).cls}`}>
@@ -820,7 +836,12 @@ export function HomePage({
                           </div>
                           {m.bias_f != null && (
                             <p className="text-[10px] text-[#787166] dark:text-[#8f8a82] mt-0.5 font-mono">
-                              Live bias: {m.bias_f > 0 ? `+${m.bias_f}` : m.bias_f}°F
+                              Recent error:{' '}
+                              {m.bias_f > 0
+                                ? `+${m.bias_f}°F warm`
+                                : m.bias_f < 0
+                                ? `${m.bias_f}°F cool`
+                                : 'On target'}
                             </p>
                           )}
                         </div>
@@ -975,12 +996,12 @@ export function HomePage({
                 </div>
                 <div className="text-[10px] text-[#787166] dark:text-[#8f8a82] flex flex-wrap items-center justify-center gap-1">
                   <span className="inline-flex items-center gap-0.5">
-                    <Wind className="w-2.5 h-2.5" /> {h.wind_mph}
+                    <Wind className="w-2.5 h-2.5" /> {h.wind_mph} mph
                   </span>
                   {!isPhone && (
                     <>
                       <span>·</span>
-                      <span>RH {h.humidity_max_pct}%</span>
+                      <span>Hum {h.humidity_max_pct}%</span>
                     </>
                   )}
                 </div>
@@ -1105,8 +1126,8 @@ export function HomePage({
                     </div>
 
                     {!isPhone && (
-                      <span className="hidden sm:inline text-[11px] text-[#787166] dark:text-[#8f8a82] w-20 text-right shrink-0">
-                        RH {d.humidity_min_pct}–{d.humidity_max_pct}%
+                      <span className="hidden sm:inline text-[11px] text-[#787166] dark:text-[#8f8a82] w-24 text-right shrink-0">
+                        Hum {d.humidity_min_pct}–{d.humidity_max_pct}%
                       </span>
                     )}
                   </div>
@@ -1161,6 +1182,9 @@ export function HomePage({
               {severe_summary.arrival_window
                 ? ` · Window: ${severe_summary.arrival_window} – ${severe_summary.end_window ?? 'TBD'}`
                 : ' · No severe storm window expected in the next 24 hours.'}
+            </p>
+            <p className="text-[11px] text-[#787166] dark:text-[#8f8a82] mt-1.5 leading-snug">
+              Heeler Model odds (% = chance within 25 miles of a spot; 5–10% tornado risk is serious, unlike a 10% rain chance).
             </p>
 
             <div className="mt-4 space-y-2.5">
@@ -1244,7 +1268,7 @@ export function HomePage({
         <Suspense
           fallback={
             <div className="rounded-2xl border border-[#e2dcd0] dark:border-[#2b2e35] bg-white dark:bg-[#1c1e22] p-6 text-center text-xs text-[#6d665b] dark:text-[#98938a]">
-              Loading live NEXRAD Level II dual-pol radar &amp; GOES-19 satellite map…
+              Loading live Arkansas radar &amp; satellite map…
             </div>
           }
         >

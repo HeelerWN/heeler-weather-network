@@ -117,6 +117,8 @@ function extractPolygonsFromGeometry(geom: any): GeoPolygonCoords[] {
   return [];
 }
 
+const ktToMph = (kt: number) => Math.round(kt * 1.15078);
+
 function normalizeSpcFeatures(spcLayer: any, isTornado = false): NormalizedSpcFeature[] {
   const feats = Array.isArray(spcLayer?.features) ? spcLayer.features : [];
   const out: NormalizedSpcFeature[] = [];
@@ -134,8 +136,8 @@ function normalizeSpcFeatures(spcLayer: any, isTornado = false): NormalizedSpcFe
 
     if (isIntensity) {
       const tag = /^CIG\d+$/i.test(labelStr)
-        ? `NWS ${labelStr.toUpperCase()}`
-        : 'NWS Hatched';
+        ? `NWS Sig (${labelStr.toUpperCase()})`
+        : 'NWS Stronger Storms';
       out.push({
         dn: rawDn > 0 ? rawDn : 1,
         label: tag,
@@ -801,23 +803,23 @@ function buildDay13HazardContourUrl(
 function spcLevelMeta(cat: string): { rank: number; short: string; label: string; color: string; badgeCls: string } {
   switch ((cat || '').toUpperCase()) {
     case 'HIGH':
-      return { rank: 6, short: '5/5 HIGH', label: 'Level 5/5 — High', color: '#d946ef', badgeCls: 'bg-fuchsia-500/20 text-fuchsia-700 dark:text-fuchsia-300 border-fuchsia-500/40' };
+      return { rank: 6, short: '5/5 High', label: 'Level 5/5 — High', color: '#d946ef', badgeCls: 'bg-fuchsia-500/20 text-fuchsia-700 dark:text-fuchsia-300 border-fuchsia-500/40' };
     case 'MDT':
-      return { rank: 5, short: '4/5 MDT', label: 'Level 4/5 — Moderate', color: '#ef4444', badgeCls: 'bg-rose-500/20 text-rose-700 dark:text-rose-300 border-rose-500/40' };
+      return { rank: 5, short: '4/5 Moderate', label: 'Level 4/5 — Moderate', color: '#ef4444', badgeCls: 'bg-rose-500/20 text-rose-700 dark:text-rose-300 border-rose-500/40' };
     case 'ENH':
-      return { rank: 4, short: '3/5 ENH', label: 'Level 3/5 — Enhanced', color: '#f97316', badgeCls: 'bg-orange-500/20 text-orange-700 dark:text-orange-300 border-orange-500/40' };
+      return { rank: 4, short: '3/5 Enhanced', label: 'Level 3/5 — Enhanced', color: '#f97316', badgeCls: 'bg-orange-500/20 text-orange-700 dark:text-orange-300 border-orange-500/40' };
     case 'SLGT':
-      return { rank: 3, short: '2/5 SLGT', label: 'Level 2/5 — Slight', color: '#eab308', badgeCls: 'bg-amber-500/20 text-amber-800 dark:text-amber-300 border-amber-500/40' };
+      return { rank: 3, short: '2/5 Slight', label: 'Level 2/5 — Slight', color: '#eab308', badgeCls: 'bg-amber-500/20 text-amber-800 dark:text-amber-300 border-amber-500/40' };
     case 'MRGL':
-      return { rank: 2, short: '1/5 MRGL', label: 'Level 1/5 — Marginal', color: '#22c55e', badgeCls: 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/40' };
+      return { rank: 2, short: '1/5 Marginal', label: 'Level 1/5 — Marginal', color: '#22c55e', badgeCls: 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/40' };
     case 'TSTM':
-      return { rank: 1, short: 'TSTM', label: 'General Thunder (TSTM)', color: '#38bdf8', badgeCls: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35' };
+      return { rank: 1, short: 'General Thunder', label: 'General Thunderstorms', color: '#38bdf8', badgeCls: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35' };
     default:
-      return { rank: 0, short: '0/5 NONE', label: 'Level 0/5 — None', color: '#64748b', badgeCls: 'bg-slate-500/15 text-slate-600 dark:text-slate-300 border-slate-500/30' };
+      return { rank: 0, short: '0/5 None', label: 'Level 0/5 — None', color: '#64748b', badgeCls: 'bg-slate-500/15 text-slate-600 dark:text-slate-300 border-slate-500/30' };
   }
 }
 
-function intensityLabel(level: number, sig = 0, hazard?: 'tornado' | 'wind' | 'hail'): string {
+function intensityLabel(level: number, sig = 0, hazard?: 'tornado' | 'wind' | 'hail' | 'combined'): string {
   const sigTag =
     hazard === 'tornado'
       ? 'EF2+ Potential'
@@ -825,7 +827,7 @@ function intensityLabel(level: number, sig = 0, hazard?: 'tornado' | 'wind' | 'h
       ? '75+ mph Potential'
       : hazard === 'hail'
       ? '2"+ Hail Potential'
-      : 'Significant Severe';
+      : 'Stronger Storms Potential';
   const base =
     level >= 5
       ? '5/5 — High'
@@ -855,7 +857,7 @@ function heelerLevelTextCls(level: number): string {
 function renderSevereHazard(
   map: L.Map,
   points: SeverePoint[],
-  hazard: 'tornado' | 'wind' | 'hail',
+  hazard: 'tornado' | 'wind' | 'hail' | 'combined',
   spcLayer: any,
   compareMode: SevereCompareMode,
   mds: MesoscaleDiscussion[],
@@ -863,6 +865,7 @@ function renderSevereHazard(
   showRefs: boolean,
   grp: L.LayerGroup
 ) {
+  const contourHazard: 'tornado' | 'wind' | 'hail' = hazard === 'combined' ? 'wind' : hazard;
   const overlayBounds: L.LatLngBoundsExpression = [
     [SEVERE_DOMAIN_BOUNDS.minLat, SEVERE_DOMAIN_BOUNDS.minLon],
     [SEVERE_DOMAIN_BOUNDS.maxLat, SEVERE_DOMAIN_BOUNDS.maxLon],
@@ -875,7 +878,7 @@ function renderSevereHazard(
 
   // 1. Continuous Heeler cool-spectrum probability polygons on heelerPane (clipped LEFT in Split Slider)
   const hazardOverlay = showHeeler
-    ? buildDay13HazardContourUrl(points, hazard, heelerPillAnchors)
+    ? buildDay13HazardContourUrl(points, contourHazard, heelerPillAnchors)
     : null;
   if (hazardOverlay) {
     L.imageOverlay(hazardOverlay.url, overlayBounds, {
@@ -944,21 +947,21 @@ function renderSevereHazard(
   );
   for (const p of arPins) {
     const prob =
-      hazard === 'tornado'
+      contourHazard === 'tornado'
         ? p.tornado_prob_pct
-        : hazard === 'wind'
+        : contourHazard === 'wind'
         ? p.wind_prob_pct
         : p.hail_prob_pct;
     const intensity =
-      hazard === 'tornado'
+      contourHazard === 'tornado'
         ? p.tornado_intensity
-        : hazard === 'wind'
+        : contourHazard === 'wind'
         ? p.wind_intensity
         : p.hail_intensity;
     const sigTier =
-      hazard === 'tornado'
+      contourHazard === 'tornado'
         ? p.tornado_sig ?? 0
-        : hazard === 'wind'
+        : contourHazard === 'wind'
         ? p.wind_sig ?? 0
         : p.hail_sig ?? 0;
     const spcMeta = spcLevelMeta(p.spc_category);
@@ -975,7 +978,7 @@ function renderSevereHazard(
 
     const refsLine =
       p.refs_uh25_pct != null
-        ? `<div class="text-cyan-300">3km REFS: UH&gt;25 ${p.refs_uh25_pct}% · UH&gt;75 ${p.refs_uh75_pct ?? 0}% · &gt;50dBZ ${p.refs_maxref50_pct ?? 0}%</div>`
+        ? `<div class="text-cyan-300">Storm-Scale Rotation Risk: ${p.refs_uh25_pct}% · Heavy Storm Cores: ${p.refs_maxref50_pct ?? 0}%</div>`
         : '';
 
     const winStr = p.arrival_time
@@ -983,7 +986,7 @@ function renderSevereHazard(
       : 'None projected';
     const capeLine =
       p.peak_cape_jkg > 0 || p.peak_gust_mph > 0
-        ? `<div class="text-slate-400">CAPE: ${p.peak_cape_jkg} J/kg · Gusts: ${p.peak_gust_mph} mph</div>`
+        ? `<div class="text-slate-400">Storm Fuel (CAPE): ${p.peak_cape_jkg} · Gusts: ${p.peak_gust_mph} mph</div>`
         : '';
 
     marker.bindTooltip(
@@ -1349,7 +1352,7 @@ function renderExtendedSevereLayer(
         <div>Official SPC Day ${day.day_offset}: <strong class="text-amber-300">${p.spc_prob_pct >= 15 ? `${p.spc_prob_pct}% Severe` : escapeHtml(day.spc_status)}</strong></div>
         <div>3-Center Combined: <strong class="font-mono text-amber-300">${p.combined_prob_pct}%</strong> (${escapeHtml(p.ingredients_level)})</div>
         <div class="text-cyan-300 font-mono text-[11px]">Cons: ${p.model_consensus_prob_pct ?? 0}% · Euro: ${p.euro_prob_pct ?? 0}% · GFS: ${p.gfs_prob_pct ?? 0}% · GEM: ${p.gem_prob_pct ?? 0}%</div>
-        <div class="text-slate-300">CAPE: ${p.peak_cape_jkg} J/kg · 0–6km Shear: ${p.peak_shear_kt} kt · Dew: ${p.peak_dewpoint_f}°F</div>
+        <div class="text-slate-300">Storm Fuel (CAPE): ${p.peak_cape_jkg} · Wind Shear: ${ktToMph(p.peak_shear_kt)} mph · Dew Pt: ${p.peak_dewpoint_f}°F</div>
         <div class="text-slate-400">Peak Gust: ${p.peak_gust_mph} mph · Rain: ${p.precip_in.toFixed(2)}"${p.peak_window ? ` · Window: ${escapeHtml(p.peak_window)}` : ''}</div>
         <div class="text-rose-300 text-[10.5px] font-semibold">Extended Uncertainty (${escapeHtml(day.uncertainty_level)}) — subject to major shifts</div>
       </div>`,
@@ -1479,8 +1482,8 @@ export function SeverePage({
             <span>
               <strong className="text-pink-600 dark:text-pink-300">Pink Dash-Dot Outline (Heeler Sig):</strong>{' '}
               {isTornado
-                ? 'Heeler ML + REFS higher-intensity area — stronger EF2+ tornadoes possible.'
-                : 'Heeler ML + Physics higher-intensity area — significant severe (75+ mph wind or 2"+ hail) possible.'}
+                ? 'Heeler stronger-storm zone — higher chance of stronger EF2+ tornadoes.'
+                : 'Heeler stronger-storm zone — higher chance of 75+ mph wind or 2"+ hail.'}
             </span>
           </div>
         )}
@@ -1516,13 +1519,16 @@ export function SeverePage({
               <span className="w-4 h-0 border-t-2 border-dotted border-white inline-block shrink-0" />
             </span>
             <span>
-              <strong className="text-slate-800 dark:text-white">White Dotted Outline (NWS CIG / Hatched):</strong>{' '}
+              <strong className="text-slate-800 dark:text-white">White Dotted Outline (NWS Stronger-Storm Zone / CIG):</strong>{' '}
               {isTornado
                 ? 'Official NWS SPC higher-intensity area — stronger EF2+ tornadoes possible.'
                 : 'Official NWS SPC higher-intensity area — significant severe (75+ mph wind or 2"+ hail) possible.'}
             </span>
           </div>
         )}
+        <p className="text-[10.5px] text-slate-500 dark:text-slate-400">
+          Percentages = chance of severe weather within 25 miles of any point (a 5%–10% tornado risk is serious, unlike a 10% rain chance).
+        </p>
       </div>
     );
   };
@@ -1626,7 +1632,7 @@ export function SeverePage({
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {isExtended
                 ? 'Hybrid Official NOAA SPC Day 4–8 Outlooks + 3-Center Global Consensus (ECMWF IFS · NOAA GFS · Canadian GEM)'
-                : 'Independent 0%–90% probabilities (5% increments) · Risk Level 0–5 + Sig · Official NWS SPC Day 1–3 & Live Mesoscale Discussions'}
+                : 'Chance within 25 miles (0%–90%) · Risk Level 0–5 + Sig · Official NWS SPC Outlooks & Pre-Watch Updates'}
             </p>
           </div>
         </div>
@@ -1732,7 +1738,7 @@ export function SeverePage({
                               : 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
                           }`}
                         >
-                          {d.uncertainty_level} Unc.
+                          {d.uncertainty_level} Uncertainty
                         </span>
                       </div>
                       <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
@@ -1752,7 +1758,7 @@ export function SeverePage({
                         </span>
                       </div>
                       <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                        <span>E:{d.euro_max_prob_pct ?? 0}% G:{d.gfs_max_prob_pct ?? 0}% C:{d.gem_max_prob_pct ?? 0}%</span>
+                        <span>Euro {d.euro_max_prob_pct ?? 0}% · US {d.gfs_max_prob_pct ?? 0}% · Can {d.gem_max_prob_pct ?? 0}%</span>
                         {d.model_agreement && (
                           <span
                             className={`px-1 py-0.5 rounded text-[9px] font-bold uppercase ${
@@ -1763,12 +1769,12 @@ export function SeverePage({
                                   : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
                             }`}
                           >
-                            {d.model_agreement} Agr.
+                            {d.model_agreement}
                           </span>
                         )}
                       </div>
                       <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                        CAPE {d.peak_cape_jkg} · Shear {d.peak_shear_kt}kt
+                        Fuel {d.peak_cape_jkg} · Shear {ktToMph(d.peak_shear_kt)} mph
                       </div>
                     </button>
                   );
@@ -1827,35 +1833,35 @@ export function SeverePage({
               <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
                 <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
                   <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
-                    <Zap className="w-3.5 h-3.5 text-amber-500" /> Peak CAPE
+                    <Zap className="w-3.5 h-3.5 text-amber-500" /> Storm Fuel (CAPE)
                   </div>
                   <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-white">
-                    {activeExtDay.peak_cape_jkg.toLocaleString()} J/kg
+                    {activeExtDay.peak_cape_jkg.toLocaleString()}
                   </div>
                   <div className="text-[11px] text-slate-600 dark:text-slate-400">
                     {activeExtDay.peak_cape_jkg >= 1500
-                      ? 'Strong instability'
+                      ? 'Strong storm energy'
                       : activeExtDay.peak_cape_jkg >= 500
-                        ? 'Moderate instability'
+                        ? 'Moderate storm energy'
                         : activeExtDay.peak_cape_jkg >= 200
-                          ? 'Weak / conditional'
-                          : 'Stable / limited'}
+                          ? 'Weak / limited fuel'
+                          : 'Stable / low fuel'}
                   </div>
                 </div>
 
                 <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
                   <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
-                    <RotateCw className={`w-3.5 h-3.5 ${activeExtDay.peak_shear_kt >= 40 ? 'text-amber-500' : 'text-emerald-500'}`} /> 0–6 km Shear
+                    <RotateCw className={`w-3.5 h-3.5 ${activeExtDay.peak_shear_kt >= 40 ? 'text-amber-500' : 'text-emerald-500'}`} /> Storm Wind Shear
                   </div>
                   <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-white">
-                    {activeExtDay.peak_shear_kt} kt
+                    {ktToMph(activeExtDay.peak_shear_kt)} mph
                   </div>
                   <div className="text-[11px] text-slate-600 dark:text-slate-400">
                     {activeExtDay.peak_shear_kt >= 45
                       ? 'Strong storm organization'
                       : activeExtDay.peak_shear_kt >= 30
-                        ? 'Organized storm capable'
-                        : 'Weak deep-layer shear'}
+                        ? 'Organized storms possible'
+                        : 'Weak wind shear'}
                   </div>
                 </div>
 
@@ -1920,9 +1926,9 @@ export function SeverePage({
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-300">
-                    <span>Euro IFS (45%): <strong>{activeExtDay.euro_max_prob_pct ?? 0}%</strong></span>
-                    <span>NOAA GFS (35%): <strong>{activeExtDay.gfs_max_prob_pct ?? 0}%</strong></span>
-                    <span>GEM (20%): <strong>{activeExtDay.gem_max_prob_pct ?? 0}%</strong></span>
+                    <span>Euro Model: <strong>{activeExtDay.euro_max_prob_pct ?? 0}%</strong></span>
+                    <span>US GFS: <strong>{activeExtDay.gfs_max_prob_pct ?? 0}%</strong></span>
+                    <span>Canadian: <strong>{activeExtDay.gem_max_prob_pct ?? 0}%</strong></span>
                   </div>
                 </div>
               )}
@@ -2186,12 +2192,12 @@ export function SeverePage({
                       </div>
                       <div className="grid grid-cols-3 gap-1.5 font-mono text-[11px]">
                         <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2 py-1 border border-slate-200/70 dark:border-slate-800">
-                          <div className="text-[10px] text-slate-500">CAPE</div>
+                          <div className="text-[10px] text-slate-500">Storm Fuel</div>
                           <div>{p.peak_cape_jkg}</div>
                         </div>
                         <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2 py-1 border border-slate-200/70 dark:border-slate-800">
-                          <div className="text-[10px] text-slate-500">Shear</div>
-                          <div>{p.peak_shear_kt} kt</div>
+                          <div className="text-[10px] text-slate-500">Wind Shear</div>
+                          <div>{ktToMph(p.peak_shear_kt)} mph</div>
                         </div>
                         <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2 py-1 border border-slate-200/70 dark:border-slate-800">
                           <div className="text-[10px] text-slate-500">Dew Pt</div>
@@ -2199,7 +2205,7 @@ export function SeverePage({
                         </div>
                       </div>
                       <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                        <span>E:{p.euro_prob_pct ?? 0}% G:{p.gfs_prob_pct ?? 0}% C:{p.gem_prob_pct ?? 0}%</span>
+                        <span>Euro {p.euro_prob_pct ?? 0}% · US {p.gfs_prob_pct ?? 0}% · Can {p.gem_prob_pct ?? 0}%</span>
                         <span>{p.peak_window ?? 'Quiet'}</span>
                       </div>
                     </div>
@@ -2213,9 +2219,9 @@ export function SeverePage({
                         <th className="px-4 py-2.5">City</th>
                         <th className="px-4 py-2.5">SPC Day {activeExtDay.day_offset}</th>
                         <th className="px-4 py-2.5">Combined</th>
-                        <th className="px-4 py-2.5">Euro / GFS / GEM</th>
-                        <th className="px-4 py-2.5">Peak CAPE</th>
-                        <th className="px-4 py-2.5">0–6 km Shear</th>
+                        <th className="px-4 py-2.5">Euro / US / Can</th>
+                        <th className="px-4 py-2.5">Storm Fuel (CAPE)</th>
+                        <th className="px-4 py-2.5">Wind Shear</th>
                         <th className="px-4 py-2.5">Peak Dew Pt</th>
                         <th className="px-4 py-2.5">Gust / Rain</th>
                         <th className="px-4 py-2.5">Rough Window</th>
@@ -2244,8 +2250,8 @@ export function SeverePage({
                           <td className="px-4 py-2 font-mono text-slate-600 dark:text-slate-300">
                             {p.euro_prob_pct ?? 0}% / {p.gfs_prob_pct ?? 0}% / {p.gem_prob_pct ?? 0}%
                           </td>
-                          <td className="px-4 py-2 font-mono">{p.peak_cape_jkg} J/kg</td>
-                          <td className="px-4 py-2 font-mono">{p.peak_shear_kt} kt</td>
+                          <td className="px-4 py-2 font-mono">{p.peak_cape_jkg}</td>
+                          <td className="px-4 py-2 font-mono">{ktToMph(p.peak_shear_kt)} mph</td>
                           <td className="px-4 py-2 font-mono">{p.peak_dewpoint_f}°F</td>
                           <td className="px-4 py-2 font-mono text-slate-500 dark:text-slate-400">
                             {p.peak_gust_mph} mph · {p.precip_in.toFixed(2)}&quot;
@@ -2297,10 +2303,10 @@ export function SeverePage({
           <AlertTriangle className="w-5 h-5 text-rose-500 shrink-0 mt-0.5" />
           <div className="space-y-1">
             <p className="font-bold text-sm text-rose-700 dark:text-rose-200">
-              SPC Hatched Significant Severe Risk Active (Day {effectiveDay})
+              Official NWS Stronger-Storm Risk Zone Active (Day {effectiveDay})
             </p>
             <p className="text-xs text-rose-800 dark:text-rose-100/90">
-              Official Storm Prediction Center hatched significant hazards intersecting Arkansas:{' '}
+              Official Storm Prediction Center stronger-storm (hatched/CIG) hazards intersecting Arkansas:{' '}
               <strong>{stormEnv.significant_hazards.join(' · ')}</strong>. Have multiple ways to receive warnings and review your shelter plan.
             </p>
           </div>
@@ -2313,9 +2319,14 @@ export function SeverePage({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Radio className="w-4 h-4 text-purple-500 shrink-0" />
-              <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                Active NOAA SPC Mesoscale Discussions ({activeMds.length})
-              </h3>
+              <div>
+                <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                  Pre-Watch Storm Updates — NWS SPC ({activeMds.length})
+                </h3>
+                <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                  Short-term heads-up from national forecasters — a Watch may be issued soon.
+                </p>
+              </div>
             </div>
             <span className="text-[11px] font-medium text-purple-700 dark:text-purple-300">
               Dashed purple outline on maps below
@@ -2332,7 +2343,7 @@ export function SeverePage({
                     <span className="font-bold text-sm text-purple-700 dark:text-purple-300">{md.title}</span>
                     {md.watch_probability && (
                       <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/35">
-                        Watch Probability: {md.watch_probability}
+                        Chance of Watch: {md.watch_probability}
                       </span>
                     )}
                   </div>
@@ -2343,7 +2354,7 @@ export function SeverePage({
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-xs font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
                     >
-                      Official SPC MD <ExternalLink className="w-3 h-3" />
+                      Read Full NWS Update <ExternalLink className="w-3 h-3" />
                     </a>
                   )}
                 </div>
@@ -2383,47 +2394,47 @@ export function SeverePage({
           <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
               <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
-                <Zap className="w-3.5 h-3.5 text-amber-500" /> Instability (CAPE)
+                <Zap className="w-3.5 h-3.5 text-amber-500" /> Storm Fuel (CAPE)
               </div>
               <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-white">
                 {stormEnv.peak_cape_jkg > 0 || effectiveDay === 1
-                  ? `${stormEnv.peak_cape_jkg.toLocaleString()} J/kg`
-                  : 'Stable (0 J/kg)'}
+                  ? `${stormEnv.peak_cape_jkg.toLocaleString()}`
+                  : 'Low (0)'}
               </div>
               <div className="text-[11px] text-slate-600 dark:text-slate-400">{stormEnv.cape_label}</div>
             </div>
 
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
               <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
-                <RotateCw className={`w-3.5 h-3.5 ${(stormEnv.srh_0_1km ?? 0) >= 200 ? 'text-amber-500' : 'text-emerald-500'}`} /> Low-Level Spin (SRH)
+                <RotateCw className={`w-3.5 h-3.5 ${(stormEnv.srh_0_1km ?? 0) >= 200 ? 'text-amber-500' : 'text-emerald-500'}`} /> Tornado Spin (SRH)
               </div>
               <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-white">
                 {effectiveDay === 1 && stormEnv.srh_0_1km != null
-                  ? `${stormEnv.srh_0_1km} m²/s²`
+                  ? `${stormEnv.srh_0_1km}`
                   : effectiveDay === 1
                   ? 'N/A'
-                  : `Day ${effectiveDay}`}
+                  : 'Day 1 only'}
               </div>
               <div className={`text-[11px] ${stormEnv.hslc_risk ? 'text-amber-600 dark:text-amber-300 font-semibold' : 'text-slate-600 dark:text-slate-400'}`}>
                 {stormEnv.hslc_risk
-                  ? 'HSLC Spin Active!'
+                  ? 'Fast-Spinning Storms Possible!'
                   : stormEnv.srh_0_3km != null && effectiveDay === 1
-                  ? `0–1km (0–3km: ${stormEnv.srh_0_3km})`
-                  : 'NOAA RAP 13km 0–1km'}
+                  ? `Low-level spin (0–3 km: ${stormEnv.srh_0_3km})`
+                  : 'Tracked live on Day 1'}
               </div>
             </div>
 
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
               <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
-                <Wind className="w-3.5 h-3.5 text-cyan-500" /> Peak Gust Ceiling
+                <Wind className="w-3.5 h-3.5 text-cyan-500" /> Peak Wind Gusts
               </div>
               <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-white">
                 {stormEnv.peak_gust_mph > 0 || effectiveDay === 1
                   ? `${stormEnv.peak_gust_mph} mph`
-                  : 'Day ' + effectiveDay}
+                  : '—'}
               </div>
               <div className="text-[11px] text-slate-600 dark:text-slate-400">
-                {stormEnv.peak_gust_mph > 0 ? 'AR 3-center peak' : 'Regional severe outlook'}
+                {stormEnv.peak_gust_mph > 0 ? 'Arkansas model peak' : 'Regional severe outlook'}
               </div>
             </div>
 
@@ -2436,24 +2447,24 @@ export function SeverePage({
               </div>
               <div className="text-[11px] text-slate-600 dark:text-slate-400">
                 {stormEnv.freezing_level_ft != null && stormEnv.freezing_level_ft <= 11500
-                  ? 'AGL · Lower = larger hail'
-                  : 'AGL · Hail melting zone'}
+                  ? 'Above ground · Lower = larger hail'
+                  : 'Above ground · Hail melting height'}
               </div>
             </div>
 
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
               <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
-                <Radio className="w-3.5 h-3.5 text-purple-500" /> SPC Hatched &amp; MDs
+                <Radio className="w-3.5 h-3.5 text-purple-500" /> NWS Strong-Storm &amp; Pre-Watch
               </div>
               <div className="mt-1 text-base font-bold text-slate-900 dark:text-white">
-                {stormEnv.significant_severe ? 'HATCHED ACTIVE' : 'None Hatched'}
+                {stormEnv.significant_severe ? 'Stronger-Storm Zone' : 'None Active'}
               </div>
               <div className="text-[11px] text-slate-600 dark:text-slate-400">
                 {outlookDay === 1
                   ? activeMds.length > 0
-                    ? `${activeMds.length} active SPC MD${activeMds.length > 1 ? 's' : ''}`
-                    : 'No active AR MDs'
-                  : `Day ${outlookDay} SPC Outlook`}
+                    ? `${activeMds.length} pre-watch update${activeMds.length > 1 ? 's' : ''}`
+                    : 'No active pre-watch updates'
+                  : `Day ${outlookDay} NWS Outlook`}
               </div>
             </div>
           </div>
@@ -2461,66 +2472,66 @@ export function SeverePage({
         </div>
       )}
 
-      {/* Native 3 km NOAA REFS (14-Member Storm-Scale Ensemble — Operational HREF Successor) */}
+      {/* High-Res Storm-Scale Outlook (NOAA REFS) */}
       {refs && effectiveDay <= 2 && (
         <div className="rounded-2xl border border-fuchsia-500/30 bg-fuchsia-950/10 dark:bg-fuchsia-950/25 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <RotateCw className="w-4 h-4 text-fuchsia-500 shrink-0" />
               <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                Native {refs.resolution_km} km NOAA REFS ({refs.members}-Member Storm-Scale Ensemble · Day {refs.day})
+                High-Res Storm-Scale Outlook (NOAA REFS · Day {refs.day})
               </h3>
             </div>
             <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-300 border border-fuchsia-500/30">
-              Cycle {refs.cycle_label} · GRIB2 Direct
+              Run {refs.cycle_label} · Live NOAA Data
             </span>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 text-xs">
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
-              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Rotating Storms (UH&gt;25)</div>
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Rotating Storm Risk</div>
               <div className={`mt-0.5 font-mono text-base font-bold ${refs.uh25_peak_pct >= 15 ? 'text-amber-500' : 'text-slate-900 dark:text-white'}`}>
                 {refs.uh25_peak_pct}%
               </div>
-              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">AR 2–5 km updraft peak</div>
+              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Rotating updraft signal</div>
             </div>
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
-              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Supercell Tracks (UH&gt;75)</div>
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Strong Supercell Risk</div>
               <div className={`mt-0.5 font-mono text-base font-bold ${refs.uh75_peak_pct >= 10 ? 'text-rose-500' : 'text-slate-900 dark:text-white'}`}>
-                {refs.uh75_peak_pct}%{refs.uh150_peak_pct > 0 ? ` (>150: ${refs.uh150_peak_pct}%)` : ''}
+                {refs.uh75_peak_pct}%{refs.uh150_peak_pct > 0 ? ` (Extreme: ${refs.uh150_peak_pct}%)` : ''}
               </div>
               <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
-                {refs.top_city ? `Peak near ${refs.top_city}` : 'Tornado/hail rotation'}
+                {refs.top_city ? `Peak near ${refs.top_city}` : 'Tornado / hail rotation'}
               </div>
             </div>
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
-              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Intense Cores (&gt;50 dBZ)</div>
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Heavy Storm / Hail Cores</div>
               <div className="mt-0.5 font-mono text-base font-bold text-slate-900 dark:text-white">
                 {refs.maxref50_peak_pct}%
               </div>
               <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
-                {refs.day === 1 ? `Lightning prob: ${refs.ltng_peak_pct}%` : 'Simulated 3 km radar'}
+                {refs.day === 1 ? `Lightning odds: ${refs.ltng_peak_pct}%` : 'High-res simulated radar'}
               </div>
             </div>
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
-              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">3km CAPE &gt;1000</div>
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">High Storm Fuel Chance</div>
               <div className="mt-0.5 font-mono text-base font-bold text-slate-900 dark:text-white">
                 {refs.cape1000_peak_pct}%
               </div>
               <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
-                {refs.day === 1 ? `>2000 J/kg: ${refs.cape2000_peak_pct}%` : 'Storm-scale fuel'}
+                {refs.day === 1 ? `Very high fuel: ${refs.cape2000_peak_pct}%` : 'Storm-scale energy'}
               </div>
             </div>
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/75 dark:bg-slate-950/60 p-2.5">
-              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">0–3km Shear (&gt;200)</div>
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">Low-Level Spin Risk</div>
               <div className="mt-0.5 font-mono text-base font-bold text-slate-900 dark:text-white">
                 {refs.hlcy200_peak_pct}%
               </div>
-              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Low-level helicity</div>
+              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Rotating wind profile</div>
             </div>
           </div>
           <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
             {refs.status_note}
-            {refs.overlay_url && showRefs ? ' Shaded 3 km supercell rotation corridor is overlaid on the maps below.' : ''}
+            {refs.overlay_url && showRefs ? ' Shaded storm rotation corridor is overlaid on the maps below.' : ''}
           </p>
         </div>
       )}
@@ -2536,7 +2547,7 @@ export function SeverePage({
         <ForecastLoadingCard
           accent="rose"
           title={`Preparing Day ${outlookDay} Severe Weather Outlook across Arkansas...`}
-          detail="Analyzing official NOAA SPC convective outlooks, Mesoscale Discussions, direct 3 km HRRR &amp; RRFS storm-scale fields, 15-minute HRRR arrival timing, ECMWF upper-air LLJ/lapse rates, 3 km NOAA REFS rotation swaths, live 1 km MRMS MESH/AzShear, and local AI severe discussion..."
+          detail="Checking official NWS outlooks, pre-watch updates, high-resolution storm models, and local Arkansas storm timing..."
         />
       ) : data ? (
           <>
@@ -2593,7 +2604,7 @@ export function SeverePage({
                       onChange={(e) => setShowRefs(e.target.checked)}
                       className="rounded border-slate-400 accent-fuchsia-500"
                     />
-                    3km REFS Swath
+                    Show Storm Rotation Tracks
                   </label>
                 )}
               </div>
@@ -2620,7 +2631,7 @@ export function SeverePage({
                 bottomLeftOverlay={renderMapStatusPill('wind', data.spc_overlays.wind)}
                 deps={[data, compareMode, showRefs]}
                 renderOverlays={(map, grp) =>
-                  renderSevereHazard(map, data.points, 'wind', data.spc_overlays.wind, compareMode, activeMds, null, false, grp)
+                  renderSevereHazard(map, data.points, 'combined', data.spc_overlays.wind, compareMode, activeMds, null, false, grp)
                 }
                 legend={legend}
               />
@@ -2854,7 +2865,7 @@ export function SeverePage({
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400">
               {error
-                ? 'The home AI workstation may be reconnecting. Official NWS warnings and live radar remain available on the Home tab.'
+                ? 'The live forecast engine is reconnecting. Official NWS warnings and live radar remain available on the Home tab.'
                 : 'No severe outlook dataset returned yet. Please retry in a moment.'}
             </p>
           </div>

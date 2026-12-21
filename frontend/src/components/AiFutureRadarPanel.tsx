@@ -254,6 +254,17 @@ export function AiFutureRadarPanel({
     setActiveIdx((prev) => (prev + delta + totalFrames) % totalFrames);
   };
 
+  const dbzLabel = (dbz: number) =>
+    dbz >= 55
+      ? 'Severe / Possible Hail'
+      : dbz >= 45
+      ? 'Heavy Storms'
+      : dbz >= 35
+      ? 'Moderate–Heavy Rain'
+      : dbz >= 20
+      ? 'Light Rain'
+      : 'Quiet / Dry';
+
   return (
     <div className="space-y-3">
       {/* AI Storm Intelligence Summary Bar */}
@@ -262,31 +273,23 @@ export function AiFutureRadarPanel({
           <div className="flex items-center gap-2">
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-bold bg-violet-600/15 text-violet-700 dark:text-violet-300 border border-violet-500/35">
               <Sparkles className="w-3 h-3" />
-              HEELER AI NOWCAST · 0–2 HR
+              AI FUTURE RADAR · NEXT 2 HOURS
             </span>
             {data?.goes_fused && (
               <span
-                title="Phase 3 v3 3-model diverse multi-sensor ensemble fusing 1 km NOAA MRMS radar with GOES-19 Band 13 IR cloud-top cooling and GLM total lightning"
+                title="Combines live Arkansas radar with satellite cloud-top cooling and real-time lightning strikes"
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-bold bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/35"
               >
-                GOES-19 IR + GLM Fused
+                Satellite &amp; Lightning Enhanced
               </span>
             )}
             {data && (
               <span className="text-xs text-slate-500 dark:text-slate-400">
-                Base: <strong className="text-slate-800 dark:text-slate-200">{data.base_label_ct}</strong> · {data.source}
+                Updated: <strong className="text-slate-800 dark:text-slate-200">{data.base_label_ct}</strong>
               </span>
             )}
           </div>
           <div className="flex items-center gap-2">
-            {data?.verified_metrics?.unseen_csi_20 && (
-              <span
-                title="Verified on 6 completely unseen 2025–2026 Arkansas storm outbreaks vs Classical Optical-Flow Advection"
-                className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-mono bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25"
-              >
-                Unseen CSI {data.verified_metrics.unseen_csi_20.toFixed(2)} vs {data.verified_metrics.optical_flow_csi_20?.toFixed(2)} Flow
-              </span>
-            )}
             <button
               type="button"
               onClick={() => loadNowcast(true)}
@@ -304,7 +307,7 @@ export function AiFutureRadarPanel({
           <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-3'} gap-2`}>
             <div className="rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 px-3 py-2">
               <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 font-semibold">
-                <Compass className="w-3.5 h-3.5 text-cyan-500" /> AI Storm Motion
+                <Compass className="w-3.5 h-3.5 text-cyan-500" /> Storm Movement
               </div>
               <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5">
                 {data.summary.storm_motion}
@@ -312,23 +315,23 @@ export function AiFutureRadarPanel({
             </div>
             <div className="rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 px-3 py-2">
               <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 font-semibold">
-                <CloudLightning className="w-3.5 h-3.5 text-amber-500" /> Peak AR Reflectivity (0–2h)
+                <CloudLightning className="w-3.5 h-3.5 text-amber-500" /> Strongest Storms (Next 2 Hrs)
               </div>
               <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5">
-                {data.summary.current_max_dbz_ar.toFixed(0)} → {data.summary.forecast_max_dbz_ar.toFixed(0)} dBZ
+                {dbzLabel(data.summary.forecast_max_dbz_ar)}
                 <span className="ml-1.5 text-[11px] font-normal text-slate-500 dark:text-slate-400">
-                  ({data.summary.rain_coverage_2h_pct}% AR rain swath)
+                  ({data.summary.current_max_dbz_ar.toFixed(0)} → {data.summary.forecast_max_dbz_ar.toFixed(0)} dBZ · {data.summary.rain_coverage_2h_pct}% of AR)
                 </span>
               </div>
             </div>
             <div className="rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 px-3 py-2">
               <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 font-semibold">
-                <Droplets className="w-3.5 h-3.5 text-sky-500" /> Est. Localized 2-Hr Max Rain
+                <Droplets className="w-3.5 h-3.5 text-sky-500" /> Est. Localized 2-Hr Peak Rain
               </div>
               <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5">
                 {data.summary.peak_2h_rain_in.toFixed(2)}&quot;
                 <span className="ml-1.5 text-[11px] font-normal text-slate-500 dark:text-slate-400">
-                  ({data.inference_ms} ms AI inference)
+                  under heaviest cores
                 </span>
               </div>
             </div>
@@ -424,20 +427,20 @@ export function AiFutureRadarPanel({
         {activeFrame && (
           <div className="pointer-events-none absolute top-3 right-3 z-[500] rounded-xl bg-slate-950/90 backdrop-blur border border-violet-500/45 px-3 py-2 shadow-lg text-right">
             <div className="text-[10px] font-bold uppercase tracking-wider text-violet-300">
-              {activeFrame.offset_min === 0 ? 'LIVE MRMS BASE' : `AI FUTURE RADAR ${activeFrame.label}`}
+              {activeFrame.offset_min === 0 ? 'LIVE RADAR (NOW)' : `AI FUTURE RADAR ${activeFrame.label}`}
             </div>
             <div className="text-sm font-extrabold font-mono text-white">
               {activeFrame.valid_label_ct}
             </div>
             <div className="text-[10.5px] font-mono text-slate-300">
-              AR Peak: {activeFrame.max_dbz.toFixed(0)} dBZ
+              Peak: {dbzLabel(activeFrame.max_dbz)} ({activeFrame.max_dbz.toFixed(0)} dBZ)
             </div>
           </div>
         )}
 
         {loading && !data && (
           <div className="absolute inset-0 z-[500] flex items-center justify-center bg-slate-950/75 text-white text-sm font-semibold">
-            Running Heeler AI 0–2 Hr Arkansas Storm Nowcaster…
+            Building 2-Hour Arkansas Future Radar…
           </div>
         )}
         {error && (
@@ -450,16 +453,19 @@ export function AiFutureRadarPanel({
       {/* NWS dBZ Legend + Life-Safety Note */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/75 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="font-semibold text-slate-700 dark:text-slate-200">Reflectivity (dBZ):</span>
+          <span className="font-semibold text-slate-700 dark:text-slate-200">Rain &amp; Storm Intensity (dBZ):</span>
           {NWS_LEGEND.map(([lbl, color]) => (
             <span key={lbl} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
               <span className="w-2.5 h-2.5 rounded-sm border border-white/25" style={{ background: color }} />
               <span className="font-mono text-[10.5px]">{lbl}</span>
             </span>
           ))}
+          <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+            (Green = Light · Yellow = Moderate · Red = Heavy · Purple = Hail)
+          </span>
         </div>
         <span className="text-[11px] text-slate-500 dark:text-slate-400">
-          AI projection trained on 42 AR outbreaks — always follow official NWS warnings for life-safety decisions.
+          AI projection — switch back to Live Radar to view active NWS warning boxes, and always follow official NWS warnings.
         </span>
       </div>
     </div>

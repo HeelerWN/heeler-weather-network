@@ -250,7 +250,7 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1">
               <Eye className="w-3.5 h-3.5 text-cyan-500" />
-              Arkansas Sky Check
+              Arkansas Sky Check {preset !== 'now' ? '(Right Now)' : ''}
             </span>
             <span
               className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
@@ -268,7 +268,9 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
             {snapshot.constellations.length} Major Constellations Up
           </div>
           <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
-            {isClearNow
+            {preset !== 'now'
+              ? `Current sky in ${locationName}: ${liveCond || 'see Home tab'} — check Hourly forecast for tonight's clouds.`
+              : isClearNow
               ? `Clear skies reported in ${locationName} — step away from porch lights for 10 minutes so your eyes dark-adapt.`
               : isCloudyNow
               ? `${liveCond} reported right now in ${locationName} — watch for cloud breaks or check back on the next clear night.`
@@ -340,7 +342,7 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
             <line x1={cx - radius} y1={cy} x2={cx + radius} y2={cy} stroke="#1e293b" strokeWidth="0.8" />
             <line x1={cx} y1={cy - radius} x2={cx} y2={cy + radius} stroke="#1e293b" strokeWidth="0.8" />
             <text x={cx + 4} y={cy - 4} fill="#475569" fontSize="8" fontFamily="monospace">
-              Zenith
+              Overhead
             </text>
 
             {/* Constellations Layer */}
@@ -516,7 +518,7 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
                   <strong className="text-slate-900 dark:text-white">
                     {selectedConstellation.brightestStarName}
                   </strong>{' '}
-                  (mag {selectedConstellation.brightestStarMag.toFixed(1)})
+                  ({selectedConstellation.brightestStarMag <= 0.5 ? 'Very Bright' : selectedConstellation.brightestStarMag <= 1.8 ? 'Bright' : 'Moderate'} · mag {selectedConstellation.brightestStarMag.toFixed(1)})
                 </span>
                 <span>·</span>
                 <span>
@@ -590,7 +592,7 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
         <div className="space-y-2 pt-1">
           <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
             <Star className="w-3.5 h-3.5 text-amber-500" />
-            Brightest Guide Stars Up Tonight (Ranked by Brightness)
+            Brightest Guide Stars Up Tonight (Brightest First · lower mag = brighter)
           </h3>
           <div className={`grid ${isPhone ? 'grid-cols-1' : isDesktop ? 'grid-cols-3' : 'grid-cols-2'} gap-2.5`}>
             {snapshot.guideStars.slice(0, isPhone ? 6 : 9).map((s) => (
@@ -609,11 +611,11 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
                     </span>
                   </div>
                   <span className="text-[10.5px] font-mono font-semibold text-indigo-700 dark:text-indigo-300 shrink-0">
-                    {s.compass} · {s.fistsUp}f ({Math.round(s.alt)}°)
+                    {s.compass} · {s.fistsUp} {s.fistsUp === 1 ? 'fist' : 'fists'} ({Math.round(s.alt)}°)
                   </span>
                 </div>
                 <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
-                  {s.constellation} · {s.colorLabel} · Mag {s.mag.toFixed(1)}
+                  {s.constellation} · {s.colorLabel} · {s.mag <= 0.5 ? 'Very Bright' : s.mag <= 1.8 ? 'Bright' : 'Moderate'} (mag {s.mag.toFixed(1)})
                 </div>
                 <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
                   {s.tip}
@@ -671,11 +673,11 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
                 <div className="text-[10.5px] font-mono text-slate-600 dark:text-slate-300">
                   {d.illuminationPct}% lit
                 </div>
-                <div className="text-[9.5px] font-mono text-slate-500 dark:text-slate-400 leading-snug pt-0.5 border-t border-slate-200/70 dark:border-slate-800/80">
+                <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 leading-snug pt-0.5 border-t border-slate-200/70 dark:border-slate-800/80">
                   <div>Rise {d.moonriseCt}</div>
                   <div>Set {d.moonsetCt}</div>
                 </div>
-                <div className={`inline-block px-1.5 py-0.5 rounded-full text-[9.5px] font-bold border ${impactCls}`}>
+                <div className={`inline-block px-1.5 py-0.5 rounded-full text-[11px] font-bold border ${impactCls}`}>
                   {d.skyImpact}
                 </div>
               </div>
@@ -693,7 +695,7 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
               Arkansas Meteor Shower Forecast &amp; Best Viewing Times
             </h3>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-              Optimal Central Time dark-sky windows calculated from radiant altitude, moonlight interference, and your Arkansas forecast
+              Best Central Time dark-sky windows based on how high each shower rises over Arkansas, moonlight glare, and your forecast
             </p>
           </div>
           <button
@@ -743,7 +745,7 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
                       </span>
                     </div>
                     <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
-                      Active {sh.activeRangeLabel} · {sh.parentBody} · {sh.speedKms} km/s
+                      Active {sh.activeRangeLabel} · {sh.parentBody} · ~{Math.round((sh.speedKms * 2236.936) / 1000).toLocaleString()}k mph
                     </div>
                   </div>
                   <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border shrink-0 ${statusCls}`}>
@@ -758,7 +760,7 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
                     Best Time to View: <span className="font-mono">{sh.bestWindowCt}</span>
                   </span>
                   <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
-                    AR Rate: <strong className="font-mono">{sh.expectedRateAr}</strong>
+                    Expected in AR: <strong className="font-mono">{sh.expectedRateAr.includes('meteor') ? sh.expectedRateAr : sh.expectedRateAr.replace('/ hr', 'meteors/hr').replace('/hr', ' meteors/hr')}</strong>
                   </span>
                 </div>
 

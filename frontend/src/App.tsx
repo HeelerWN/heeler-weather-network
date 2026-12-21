@@ -1111,7 +1111,7 @@ export function App() {
     writeSavedLocation({ kind: 'coords', lat, lon });
     setHasSavedLocation(true);
     if (activeTab !== 'home') {
-      setMapPinNotice(`Pinned ${lat.toFixed(2)}°N, ${Math.abs(lon).toFixed(2)}°W for your local forecast.`);
+      setMapPinNotice('pinned');
     }
   };
 
@@ -1530,8 +1530,8 @@ export function App() {
                 </a>
                 <p className="text-[11px] text-[#6d665b] dark:text-[#98938a] truncate">
                   {isAiLive
-                    ? 'Arkansas Local Weather Desk · Statewide + 50-Mile Coverage'
-                    : 'Arkansas Weather Desk · Official NWS Failover Active'}
+                    ? 'Arkansas Local Weather Desk · Statewide + Border Coverage'
+                    : 'Arkansas Weather Desk · Official NWS Backup Active'}
                 </p>
               </div>
             </div>
@@ -1896,7 +1896,9 @@ export function App() {
         {mapPinNotice && activeTab !== 'home' && (
           <div className="mb-4 rounded-xl border border-cyan-500/40 bg-cyan-500/10 dark:bg-cyan-950/40 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-medium text-slate-800 dark:text-slate-100">
-              {mapPinNotice} ({locationLabel})
+              {homeLoading
+                ? 'Updating your local forecast for the tapped location…'
+                : `Local forecast pinned to ${locationLabel}.`}
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -1924,8 +1926,8 @@ export function App() {
             {homeLoading && !homeData ? (
               <ForecastLoadingCard
                 accent="sky"
-                title={`Preparing local probabilistic forecast for ${locationLabel}...`}
-                detail="Blending 8 physics & dual-AI models, 182-member ensembles, live Arkansas ASOS/ARDOT stations, and local AI briefing..."
+                title={`Preparing local forecast for ${locationLabel}...`}
+                detail="Combining 10 major weather models, live Arkansas weather stations, and your plain-English briefing..."
               />
             ) : homeError && !homeData ? (
               <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 text-sm text-rose-700 dark:text-rose-300">
@@ -2090,7 +2092,7 @@ export function App() {
       <footer className="border-t border-[#e2dcd0] dark:border-[#2b2e35] py-4 px-4 text-xs text-[#6d665b] dark:text-[#98938a]">
         <div className={`${shellMaxWidth} mx-auto flex flex-wrap items-center justify-between gap-2`}>
           <span>
-            Heeler Weather Network · 100% FOSS Local Weather Desk · Arkansas + 50-Mile Border Coverage
+            Heeler Weather Network · 100% Free &amp; Ad-Free Arkansas Weather Desk
           </span>
           <div className="flex flex-wrap items-center gap-3">
             {!isTauriDesktop() && (
@@ -2104,7 +2106,7 @@ export function App() {
               </button>
             )}
             <span>
-              Independent probabilistic guidance — always follow official NWS warnings for life-safety actions.
+              Independent forecast guidance — always follow official NWS warnings for life-safety actions.
             </span>
           </div>
         </div>
