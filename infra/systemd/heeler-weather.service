@@ -29,7 +29,8 @@ Environment=MKL_NUM_THREADS=4
 Restart=always
 RestartSec=5
 TimeoutStopSec=20
-MemoryMax=16G
+MemoryHigh=6G
+MemoryMax=8G
 TasksMax=1024
 NoNewPrivileges=true
 UMask=0077
