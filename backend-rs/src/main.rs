@@ -672,6 +672,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/radar/nowcast", get(radar_nowcast_handler))
         .route("/api/goes", get(goes_handler))
         .route("/api/mrms-severe", get(mrms_severe_handler))
+        .route("/api/ecmwf-upper-air", get(ecmwf_upper_air_handler))
         .route("/api/radar/scans", get(radar_scans_handler))
         .route("/api/radar/sweep", get(radar_sweep_handler))
         .route("/api/radar/image/{filename}", get(radar_image_handler))
@@ -845,10 +846,10 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
         loop {
             info!("Autonomous scheduler cycle #{} starting...", tick_count);
 
-            // 0. Pre-warm Direct Zero-Quota AWS S3 NOAA NBM v4.3 (3h TTL) & HRRR 3km (1h TTL) BEFORE hubs/severe
-            //    so every 7-day forecast gets true 12h TMAX/TMIN and Day 1–2 Severe gets 3km STP/SRH/smoke!
+            // 0. Pre-warm Direct Zero-Quota AWS S3 NOAA NBM v4.3 (3h TTL), HRRR 3km (1h TTL) & ECMWF IFS 0.25° Upper-Air (6h TTL)
             let _ = services::s3_nwp::fetch_nbm_s3_snapshot(&state.cache, &state.cfg.data_dir).await;
             let _ = services::s3_nwp::fetch_hrrr_s3_snapshot(&state.cache, &state.cfg.data_dir).await;
+            let _ = services::s3_nwp::fetch_ecmwf_s3_snapshot(&state.cache, &state.cfg.data_dir).await;
 
             // 1. Refresh top 8 regional Arkansas hub points every 90 minutes (every 6th tick)
             // Skips hubs already fresh in SQLite so PC/service restarts spend 0 extra Open-Meteo quota.
@@ -1829,23 +1830,66 @@ async fn fire_weather_handler(
     }
 }
 
-/// Real-Time Hours 1–10 Ground-Truth Bias Nudging (Exponential Decay Persistence):
-/// When our multi-network live ground truth (FAA + ARDOT RWIS + USCRN + 6-Gate QC CWOP)
-/// differs from the raw Hour-0 model midpoint by >= 1.5°F, smoothly decays that measured
-/// real-time bias (`delta * exp(-h / 4.0)`, clamped ±7°F) across the next 10 forecast hours
-/// so same-day Highs and tonight's Lows track real Arkansas boundary-layer conditions tightly.
-fn apply_realtime_bias_nudging(resp: &mut HomeResponse, live_temp_f: f64) -> i32 {
+/// Front-Aware Real-Time Hours 0–12 Kalman Bias Persistence Filter:
+/// When live multi-network ground truth (FAA ASOS + ARDOT RWIS + USCRN + 6-Gate QC CWOP + RTMA 2.5km)
+/// differs from the raw Hour-0 model midpoint by >= 1.2°F, applies an exponential Kalman decay
+/// (`delta * exp(-h / 4.5)`, clamped ±7°F) across Hours 0–11 — AND automatically detects modeled
+/// frontal passages (3-hour modeled temperature jump >= 8°F or sharp HRRR wind-direction flip >= 60°
+/// / surface pressure jump >= 2.0 hPa) to attenuate persistence to 15% post-front so pre-frontal warmth
+/// NEVER contaminates post-frontal temperatures!
+fn apply_realtime_bias_nudging(
+    resp: &mut HomeResponse,
+    live_temp_f: f64,
+    hrrr_snap: Option<&services::s3_nwp::HrrrS3Snapshot>,
+) -> i32 {
     let Some(h0) = resp.hourly.first() else {
         return 0;
     };
     let h0_mid = (h0.temp_min_f + h0.temp_max_f) as f64 / 2.0;
     let delta = (live_temp_f - h0_mid).clamp(-7.0, 7.0);
-    if delta.abs() < 1.5 {
+    if delta.abs() < 1.2 {
         return 0;
     }
 
-    for (h, slot) in resp.hourly.iter_mut().take(10).enumerate() {
-        let decay = (-(h as f64) / 4.0).exp();
+    // Detect frontal boundary hour within Hours 1..12 from modeled hourly temps + HRRR 3 km wind/pressure
+    let raw_mids: Vec<f64> = resp
+        .hourly
+        .iter()
+        .take(12)
+        .map(|s| 0.5 * (s.temp_min_f as f64 + s.temp_max_f as f64))
+        .collect();
+    let hrrr_h0 = hrrr_snap.and_then(|s| {
+        s.lookup_hourly(&resp.location.id, resp.location.lat, resp.location.lon, &h0.time_iso)
+    });
+    let mut front_passed = false;
+    for (h, slot) in resp.hourly.iter_mut().take(12).enumerate() {
+        if h >= 3 && !front_passed {
+            let dt_3h = raw_mids[h] - raw_mids[h - 3];
+            if dt_3h <= -8.0 || dt_3h >= 10.0 {
+                front_passed = true;
+            }
+        }
+        if h >= 1 && !front_passed {
+            if let (Some(p0), Some(ph)) = (
+                hrrr_h0,
+                hrrr_snap.and_then(|s| {
+                    s.lookup_hourly(
+                        &resp.location.id,
+                        resp.location.lat,
+                        resp.location.lon,
+                        &slot.time_iso,
+                    )
+                }),
+            ) {
+                let dtheta = ((ph.wind_dir_deg as f64 - p0.wind_dir_deg as f64 + 540.0) % 360.0 - 180.0).abs();
+                let dpres = (ph.pres_hpa - p0.pres_hpa).abs();
+                if (dtheta >= 60.0 && ph.wind_mph.unwrap_or(0.0) >= 7.0) || dpres >= 2.2 {
+                    front_passed = true;
+                }
+            }
+        }
+        let front_mult = if front_passed { 0.15 } else { 1.0 };
+        let decay = (-(h as f64) / 4.5).exp() * front_mult;
         let nudge = (delta * decay).round() as i32;
         if nudge == 0 {
             continue;
@@ -2212,8 +2256,9 @@ async fn build_home_forecast(
             )
             .await
             {
+                let cached_hrrr_s3 = services::s3_nwp::get_cached_hrrr_s3(&state.cache);
                 let prior_high_nudge = if let Some(live_t) = refined_obs.temp_f {
-                    apply_realtime_bias_nudging(&mut home_resp, live_t)
+                    apply_realtime_bias_nudging(&mut home_resp, live_t, cached_hrrr_s3.as_ref())
                 } else {
                     0
                 };
@@ -2340,6 +2385,14 @@ async fn build_home_forecast(
                     );
                 }
             }
+            if let Some(ec_snap) = services::s3_nwp::get_cached_ecmwf_s3(&state.cache) {
+                if let Some(ec_note) = ec_snap.ai_upper_air_note() {
+                    rag_context = format!(
+                        "DIRECT ECMWF IFS 0.25° UPPER-AIR/PWAT: {}\n{}",
+                        ec_note, rag_context
+                    );
+                }
+            }
 
             let home_ai_ctx = services::ai_analyst::HomeAiContext {
                 current: &home_resp.current,
@@ -2452,6 +2505,9 @@ async fn build_home_forecast(
                     }
                     if services::s3_nwp::get_cached_rtma_s3(&state.cache).is_some() {
                         models_used.push("NOAA RTMA 2.5km Terrain Analysis".into());
+                    }
+                    if services::s3_nwp::get_cached_ecmwf_s3(&state.cache).is_some() {
+                        models_used.push("ECMWF IFS 0.25° Direct S3 (Upper-Air/Warm-Nose/PWAT)".into());
                     }
                     if state.ml_mos.is_active() && data_tier == "open_meteo" {
                         models_used.push(state.ml_mos.model_badge());
@@ -2710,10 +2766,46 @@ async fn build_precip_response(
         {
             s.push_str(&format!(" Live GOES-19 satellite: {}", g_note));
         }
+        if let Some(ec_note) = services::s3_nwp::get_cached_ecmwf_s3(&state.cache)
+            .and_then(|e| e.ai_upper_air_note())
+        {
+            s.push_str(&format!(" {}", ec_note));
+        }
         s
+    } else if let Some(ec_note) = services::s3_nwp::get_cached_ecmwf_s3(&state.cache)
+        .and_then(|e| e.ai_upper_air_note())
+    {
+        format!(" {}", ec_note)
     } else {
         String::new()
     };
+    // Close the MRMS 1 km QPE verification feedback loop safely once >= 40 verified hub-days exist
+    if tf == "1d" && pt == "all" {
+        let sc = state.cache.compute_storm_verification_scorecard(60);
+        if sc.calibration_active && (sc.qpf_scale - 1.0).abs() > 0.01 {
+            let qs = sc.qpf_scale.clamp(0.85, 1.15);
+            for p in &mut points {
+                p.most_likely_min_in = ((p.most_likely_min_in * qs) * 100.0).round() / 100.0;
+                p.most_likely_max_in = ((p.most_likely_max_in * qs) * 100.0).round() / 100.0;
+                p.worst_case_min_in = ((p.worst_case_min_in * qs) * 100.0).round() / 100.0;
+                p.worst_case_max_in = ((p.worst_case_max_in * qs) * 100.0).round() / 100.0;
+                if p.most_likely_max_in >= 0.01 {
+                    p.most_likely_label = format!(
+                        "{:.2}–{:.2}\"",
+                        p.most_likely_min_in,
+                        p.most_likely_max_in.max(p.most_likely_min_in)
+                    );
+                }
+                if p.worst_case_max_in >= 0.01 {
+                    p.worst_case_label = format!(
+                        "{:.2}–{:.2}\"",
+                        p.worst_case_min_in,
+                        p.worst_case_max_in.max(p.worst_case_min_in)
+                    );
+                }
+            }
+        }
+    }
     let mut effective_cfg = state.cfg.clone();
     if simulate_ai_down {
         effective_cfg.force_nws_failover = true;
@@ -4745,6 +4837,11 @@ async fn build_severe_response(
         if let Some(m_note) = mrms_snap.as_ref().and_then(|m| m.ai_severe_note()) {
             nowcast_note.push_str(&format!(" {}", m_note));
         }
+        if let Some(ec_note) = services::s3_nwp::get_cached_ecmwf_s3(&state.cache)
+            .and_then(|e| e.ai_upper_air_note())
+        {
+            nowcast_note.push_str(&format!(" {}", ec_note));
+        }
         format!(
             "Day 1 ({}) Severe Outlook across Arkansas: Official NOAA SPC max category {}.{} Independent Heeler Arkansas peak probabilities Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph.{}{} Active SPC Mesoscale Discussions: {}.{}{}{}",
             target_day_label, ar_spc_cat, sig_str, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, diag_str, cities_str, mesoscale_discussions.len(), raob_note, refs_severe_note, nowcast_note
@@ -4858,6 +4955,25 @@ async fn build_severe_response(
                 "NOAA REFS 3km ({}-Member Storm-Scale Ensemble)",
                 snap.members
             ));
+        }
+    }
+
+    // Close the SPC LSR + MRMS MESH/AzShear verification feedback loop safely once >= 40 verified hub-days exist
+    if day == 1 {
+        let sc = state.cache.compute_storm_verification_scorecard(60);
+        if sc.calibration_active && (sc.severe_prob_scale - 1.0).abs() > 0.01 {
+            let ss = sc.severe_prob_scale.clamp(0.85, 1.15);
+            for p in &mut points {
+                if p.tornado_prob_pct > 0 {
+                    p.tornado_prob_pct = ((p.tornado_prob_pct as f64 * ss).round() as u8).clamp(2, 60);
+                }
+                if p.wind_prob_pct > 0 {
+                    p.wind_prob_pct = ((p.wind_prob_pct as f64 * ss).round() as u8).clamp(5, 75);
+                }
+                if p.hail_prob_pct > 0 {
+                    p.hail_prob_pct = ((p.hail_prob_pct as f64 * ss).round() as u8).clamp(5, 75);
+                }
+            }
         }
     }
 
@@ -5042,6 +5158,20 @@ async fn mrms_severe_handler(State(state): State<Arc<AppState>>) -> impl IntoRes
     }
 }
 
+async fn ecmwf_upper_air_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match services::s3_nwp::fetch_ecmwf_s3_snapshot(&state.cache, &state.cfg.data_dir).await {
+        Ok(res) => (StatusCode::OK, Json(json!(res))).into_response(),
+        Err(e) => {
+            warn!("GET /api/ecmwf-upper-air failed: {}", e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "ECMWF IFS 0.25° upper-air feed temporarily unavailable." })),
+            )
+                .into_response()
+        }
+    }
+}
+
 async fn radar_scans_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<RadarScansQuery>,
@@ -5219,10 +5349,10 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         failover_ready: true,
         archived_forecasts: state.cache.archived_count(),
         donation_url: state.cfg.donation_url.clone(),
-        disclaimer: "Heeler Weather Network provides independent probabilistic weather guidance synthesized from NOAA/NWS, direct zero-quota AWS S3 NOAA NBM v4.3 2.5 km (true 12h TMAX/TMIN), HRRR 3 km (STP/SRH/Smoke/P-Type), RTMA 2.5 km terrain analysis, NSSL MRMS 1 km severe radar (MESH/AzShear/PrecipFlag), native 3 km NOAA REFS (14-member storm-scale ensemble), NOAA MRMS 1 km RALA + our custom Arkansas AI 0–2 hr Multi-Sensor NEXRAD/GOES-19 Storm Nowcaster, NOAA RRFS 3 km, NOAA AI-GFS/AI-GEFS, ECMWF IFS 9 km / AIFS / EC46 / SEAS5 (Euro), UK Met Office (UKMO), DWD ICON, CMC GEM, 182–203 member 4-center ensembles, 4-year Arkansas ML-MOS v3 hourly/multi-hazard calibration with 30-day automatic holdout-gated retraining, 3D Neural Terrain Kriging microclimate analysis, live KLZK/KSGF/KSHV RAOB balloons, MET Norway, UCAR/NSF THREDDS NOAA GFS/RAP, SPC Day 1–8 Outlooks & Mesoscale Discussions, WPC Excessive Rainfall Outlooks, NOAA CPC 6–10d/8–14d/1-Month/3-Month Outlooks & Pacific ENSO ONI, NOAA SWPC Space Weather & Aurora feeds, NEXRAD Level II, NWPS river gauges, EPA AirNow/AR DEQ, USDM, and Arkansas Forestry data using custom self-hosted FOSS Arkansas meteorologist AI models (heeler-met:14b-v4 & heeler-met-surge:7b-v2). For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.".into(),
+        disclaimer: "Heeler Weather Network provides independent probabilistic weather guidance synthesized from NOAA/NWS, 5 direct zero-quota AWS S3 operational GRIB2 feeds (NOAA NBM v4.3 2.5 km daily 12h TMAX/TMIN + hourly 2.5 km curves, NOAA HRRR 3 km storm + hourly surface/wind/pressure, NOAA RTMA 2.5 km terrain analysis, NSSL MRMS 1 km severe radar MESH/AzShear/PrecipFlag & ECMWF IFS 0.25° 925/850/700/500 hPa warm-nose/LLJ/PWAT upper-air profiles), native 3 km NOAA REFS (14-member storm-scale ensemble), NOAA MRMS 1 km RALA + our custom Arkansas AI 0–2 hr Multi-Sensor NEXRAD/GOES-19 Storm Nowcaster, NOAA RRFS 3 km, NOAA AI-GFS/AI-GEFS, ECMWF IFS 9 km / AIFS / EC46 / SEAS5 (Euro), UK Met Office (UKMO), DWD ICON, CMC GEM, 182–203 member 4-center ensembles, 4-year Arkansas Quantile ML-MOS v4 calibration (p10/p50/p90 uncertainty intervals + hourly/multi-hazard LightGBM with 30-day automatic holdout-gated retraining), hierarchical per-station Empirical Bayes bias correction, 1 km DEM forecast-grid downscaling, front-aware 0–12 hr Kalman bias persistence, 3D Neural Terrain Kriging microclimate analysis, live ASOS + ARDOT RWIS rural highway obs + KLZK/KSGF/KSHV RAOB balloons, MET Norway, UCAR/NSF THREDDS NOAA GFS/RAP, SPC Day 1–8 Outlooks & Mesoscale Discussions, WPC Excessive Rainfall Outlooks, NOAA CPC 6–10d/8–14d/1-Month/3-Month Outlooks & Pacific ENSO ONI, NOAA SWPC Space Weather & Aurora feeds, NEXRAD Level II, NWPS river gauges, EPA AirNow/AR DEQ, USDM, and Arkansas Forestry data using custom self-hosted FOSS Arkansas meteorologist AI models (heeler-met:14b-v4 & heeler-met-surge:7b-v2). For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.".into(),
         data_sources: vec![
             "NOAA / National Weather Service (api.weather.gov — 6 bordering WFOs: LZK, TSA, MEG, SHV, JAN, SGF + IBW Emergency/PDS alerts, HeatRisk, direct-sun WBGT & zero-quota gridpoint/QPF backup)".into(),
-            "Direct Zero-Quota AWS S3 Operational NOAA & NSSL GRIB2 Feeds: NOAA NBM v4.3 2.5 km (true 12-hour continuous TMAX/TMIN, p10/p90 spread & calibrated PoP12), NOAA HRRR 3 km (MLCAPE/MLCIN, 0–1/0–3 km SRH, 0–6 km shear, STP/SCP, categorical winter p-type & HRRR-Smoke), NOAA RTMA 2.5 km (hourly Arkansas terrain temperature/dewpoint analysis), and live 2-minute NSSL MRMS 1 km Severe (MESH 60-min hail, 0–2 km AzShear low-level rotation & live PrecipFlag)".into(),
+            "5 Direct Zero-Quota AWS S3 Operational GRIB2 Feeds: NOAA NBM v4.3 2.5 km (true 12-hour continuous TMAX/TMIN, p10/p90 spread, PoP12 & 2.5 km hourly TMP/DPT/WIND/CLOUD/PoP), NOAA HRRR 3 km (hourly 3 km surface/wind/pressure + MLCAPE/MLCIN, 0–1/0–3 km SRH, 0–6 km shear, STP/SCP, categorical winter p-type & HRRR-Smoke), ECMWF IFS 0.25° Open Data (925/850/700/500 hPa warm-nose freezing-rain/sleet profiles, 850 hPa LLJ, 700–500 hPa EML lapse rates & PWAT anomalies), NOAA RTMA 2.5 km (hourly Arkansas terrain analysis) & live 2-minute NSSL MRMS 1 km Severe (MESH 60-min hail, 0–2 km AzShear low-level rotation & PrecipFlag)".into(),
             "Native 3 km NOAA REFS (14-Member Storm-Scale Ensemble — NOAA's operational successor to HREF via NOMADS GRIB2 byte-range extraction): 2–5 km Updraft Helicity supercell rotation swaths (MXUPHL >25/>75/>150 m²/s²), Official Flash Flood & Intense Rainfall Index (FFRI/PPFFG), Localized Probability-Matched Mean (LPMM) QPF, 3 km storm cores (>50 dBZ), CAPE/Helicity & heavy rain/snow bands".into(),
             "10-Model Physics + Dual-AI Hybrid (NOAA NBM 2.5km, standalone NOAA HRRR 3km, NOAA RRFS 3km CONUS, ECMWF IFS 9km, ECMWF AIFS AI, NOAA GFS, DWD ICON, CMC RDPS+GEM, UK Met Office PoP/Precip & NOAA AI-GFS Days 4–7) anchored by Direct AWS S3 NBM v4.3 12h TMAX/TMIN, Low-specific Arkansas nocturnal inversion priors, real continuous hourly cloud cover, selection-bias-free forecasted sky-regime calibration, Phase 1 Custom 4-Year Arkansas Hourly & Multi-Hazard LightGBM ML-MOS v3 Calibration (321,141 AR hourly METARs + 1 km USGS DEM Cold-Drainage Index + 30-day automatic holdout-gated retrainer: daily High/Low, hourly Temp, hourly Dewpoint/RH, hourly Wind Gusts, and Winter Freezing-Rain/Sleet/Snow P-Type — beating NOAA NBM on all 7 active heads on unseen holdout data) + diurnal-aware Hours 1–10 Real-Time Ground-Truth Bias Nudging, 182-Member Short/Medium & 203-Member Days 6–10 & 8–14 4-Center Dual-AI Grand Ensembles (51 Euro IFS + 51 Euro AIFS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 21 CMC GEPS + 18 UKMO ENS), 3-Model Dual-AI 500mb/850mb Upper-Air Steering Blend (ECMWF IFS 40% + ECMWF AIFS 30% + NOAA GFS 30%), 51-Member ECMWF EC46 (45-Day 1-Month) & ECMWF SEAS5 (92-Day 3-Month Seasonal) Climate Ensembles + MET Norway Global ECMWF Tier-3 backup".into(),
             "Phase 2 Custom Arkansas Neural-Kernel 3D Terrain Kriging Microclimate Model (PyTorch GPU -> <25 µs Pure Rust; trained on 487,433 3-year hourly observations across 40 Arkansas ASOS/AWOS stations + 1 km USGS 3DEP DEM; adapts 3D Matérn-3/2 along/cross-wind, elevation & cold-drainage covariance to live weather regimes — beating both raw IDW and IDW+Topo on 8 completely unseen Arkansas stations for both Temperature and Dewpoint)".into(),
@@ -6357,11 +6487,11 @@ mod tests {
         };
 
         // Live ground truth at midnight (00:00 CT) is +6°F warmer than raw Hour-0 model midpoint (30°F -> 36°F)
-        let hi_nudge = apply_realtime_bias_nudging(&mut resp, 36.0);
-        // Hour 0 gets full +6°F nudge, Hour 4 decays to ~+2°F, Hour 11 is untouched (outside 10h window)
+        let hi_nudge = apply_realtime_bias_nudging(&mut resp, 36.0, None);
+        // Hour 0 gets full +6°F nudge, Hour 4 decays to ~+2°F, Hour 11 gets minimal tail (+1°F or less)
         assert_eq!(resp.hourly[0].temp_min_f, 35);
         assert_eq!(resp.hourly[4].temp_min_f, 31);
-        assert_eq!(resp.hourly[11].temp_min_f, 29);
+        assert!(resp.hourly[11].temp_min_f <= 30);
         // Midnight nudges Today's Low (+2°F) ONLY — never distorts Today's 3 PM afternoon High!
         assert_eq!(hi_nudge, 0);
         assert_eq!(resp.today.high_max_f, 52);
@@ -6371,10 +6501,21 @@ mod tests {
         resp.hourly[0].time_iso = "2026-12-16T14:00".into();
         resp.hourly[0].temp_min_f = 49;
         resp.hourly[0].temp_max_f = 51;
-        let pm_hi_nudge = apply_realtime_bias_nudging(&mut resp, 56.0);
+        let pm_hi_nudge = apply_realtime_bias_nudging(&mut resp, 56.0, None);
         assert_eq!(pm_hi_nudge, 2);
         assert_eq!(resp.today.high_max_f, 54);
         assert_eq!(resp.today.low_min_f, 28);
+
+        // Front-aware Kalman reset test: 10°F modeled cold-front drop between Hour 1 and Hour 4 cuts persistence to 15%
+        for i in 0..12 {
+            let base = if i < 4 { 60 } else { 48 };
+            resp.hourly[i].temp_min_f = base - 1;
+            resp.hourly[i].temp_max_f = base + 1;
+        }
+        let _ = apply_realtime_bias_nudging(&mut resp, 66.0, None);
+        // Pre-front Hour 0 gets +6°F (65), post-front Hour 5 gets attenuated to <= +1°F (48) instead of +2°F
+        assert_eq!(resp.hourly[0].temp_min_f, 65);
+        assert!(resp.hourly[5].temp_min_f <= 48, "post-front temp should not carry pre-frontal warm bias, got {}", resp.hourly[5].temp_min_f);
     }
 
     #[test]

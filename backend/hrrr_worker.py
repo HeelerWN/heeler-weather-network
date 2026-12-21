@@ -23,6 +23,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -31,12 +32,14 @@ from ar_hubs import (
     AR_HUBS,
     build_or_load_hub_lut,
     decode_grib_message,
+    finite_or_none,
     http_get_range,
     make_session,
     parse_idx,
 )
 
 S3_BASE = "https://noaa-hrrr-bdp-pds.s3.amazonaws.com"
+CT = ZoneInfo("America/Chicago")
 
 
 def discover_latest_hrrr_cycle(sess) -> Tuple[dt.datetime, str, List[int]]:
@@ -100,6 +103,20 @@ def select_hrrr_records(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, An
             wanted.setdefault("crain", e)
         elif v == "MASSDEN" and lvl == "8 m above ground":
             wanted.setdefault("smoke", e)
+        elif v == "TMP" and lvl == "2 m above ground":
+            wanted.setdefault("tmp2m", e)
+        elif v == "DPT" and lvl == "2 m above ground":
+            wanted.setdefault("dpt2m", e)
+        elif v == "TCDC" and lvl == "entire atmosphere":
+            wanted.setdefault("tcdc", e)
+        elif v == "UGRD" and lvl == "10 m above ground":
+            wanted.setdefault("u10", e)
+        elif v == "VGRD" and lvl == "10 m above ground":
+            wanted.setdefault("v10", e)
+        elif v == "APCP" and lvl == "surface" and "hour acc" in e.get("time", ""):
+            wanted.setdefault("apcp", e)
+        elif v == "PRES" and lvl == "surface":
+            wanted.setdefault("pres", e)
     return wanted
 
 
@@ -191,6 +208,7 @@ def main() -> None:
         raise RuntimeError("No HRRR 3km GRIB2 messages decoded")
 
     cities_out: Dict[str, Dict[str, Any]] = {}
+    hourly_out: Dict[str, List[Dict[str, Any]]] = {}
     ar_peak_stp = 0.0
     ar_peak_scp = 0.0
     ar_peak_mlcape = 0
@@ -306,6 +324,71 @@ def main() -> None:
             "winter_ptype": winter_ptype,
         }
 
+        # Build 3 km hourly surface timeline (TMP/DPT/WIND/WDIR/CLOUD/QPF/PRES) interpolated onto 1h CT grid
+        fh_pts: Dict[int, Dict[str, Any]] = {}
+        for fh in sorted(grid_vals.keys()):
+            fm = grid_vals[fh]
+            if "tmp2m" not in fm:
+                continue
+            t_k = float(fm["tmp2m"][hi])
+            if not math.isfinite(t_k):
+                continue
+            d_k = float(fm["dpt2m"][hi]) if "dpt2m" in fm and math.isfinite(float(fm["dpt2m"][hi])) else t_k - 5.0
+            u10 = float(fm["u10"][hi]) if "u10" in fm and math.isfinite(float(fm["u10"][hi])) else 0.0
+            v10 = float(fm["v10"][hi]) if "v10" in fm and math.isfinite(float(fm["v10"][hi])) else 0.0
+            w_mph = math.hypot(u10, v10) * 2.23694
+            w_dir = (math.degrees(math.atan2(-u10, -v10)) + 360.0) % 360.0
+            cld = float(fm["tcdc"][hi]) if "tcdc" in fm and math.isfinite(float(fm["tcdc"][hi])) else 0.0
+            qpf = max(0.0, float(fm["apcp"][hi])) / 25.4 if "apcp" in fm and math.isfinite(float(fm["apcp"][hi])) else 0.0
+            pres = float(fm["pres"][hi]) / 100.0 if "pres" in fm and math.isfinite(float(fm["pres"][hi])) else 1013.2
+            step_ptype = (
+                "Freezing Rain" if ("cfrzr" in fm and float(fm["cfrzr"][hi]) >= 0.5) else
+                "Sleet" if ("cicep" in fm and float(fm["cicep"][hi]) >= 0.5) else
+                "Snow" if ("csnow" in fm and float(fm["csnow"][hi]) >= 0.5) else
+                "Rain" if ("crain" in fm and float(fm["crain"][hi]) >= 0.5) else "None"
+            )
+            fh_pts[fh] = {
+                "temp_f": (t_k - 273.15) * 9.0 / 5.0 + 32.0,
+                "dew_f": (d_k - 273.15) * 9.0 / 5.0 + 32.0,
+                "u10": u10,
+                "v10": v10,
+                "wind_mph": w_mph,
+                "wind_dir_deg": w_dir,
+                "cloud_pct": max(0.0, min(100.0, cld)),
+                "qpf_in": qpf,
+                "pres_hpa": pres,
+                "winter_ptype": step_ptype,
+            }
+        avail = sorted(fh_pts.keys())
+        if avail:
+            h_list: List[Dict[str, Any]] = []
+            for h_step in range(avail[0], avail[-1] + 1):
+                if h_step in fh_pts:
+                    p0 = p1 = fh_pts[h_step]
+                    frac = 0.0
+                else:
+                    lo_fh = max(k for k in avail if k <= h_step)
+                    hi_fh = min(k for k in avail if k >= h_step)
+                    p0, p1 = fh_pts[lo_fh], fh_pts[hi_fh]
+                    frac = (h_step - lo_fh) / max(1, hi_fh - lo_fh)
+                u_i = p0["u10"] + (p1["u10"] - p0["u10"]) * frac
+                v_i = p0["v10"] + (p1["v10"] - p0["v10"]) * frac
+                valid_ct = (cyc_dt + dt.timedelta(hours=h_step)).astimezone(CT)
+                h_list.append(
+                    {
+                        "time_ct": valid_ct.strftime("%Y-%m-%dT%H:00"),
+                        "temp_f": finite_or_none(p0["temp_f"] + (p1["temp_f"] - p0["temp_f"]) * frac, 1),
+                        "dew_f": finite_or_none(p0["dew_f"] + (p1["dew_f"] - p0["dew_f"]) * frac, 1),
+                        "wind_mph": finite_or_none(math.hypot(u_i, v_i) * 2.23694, 1),
+                        "wind_dir_deg": int(round((math.degrees(math.atan2(-u_i, -v_i)) + 360.0) % 360.0)),
+                        "cloud_pct": finite_or_none(p0["cloud_pct"] + (p1["cloud_pct"] - p0["cloud_pct"]) * frac, 0),
+                        "qpf_in": finite_or_none((p0["qpf_in"] + (p1["qpf_in"] - p0["qpf_in"]) * frac) / max(1, 3 if h_step > 1 else 1), 3),
+                        "pres_hpa": finite_or_none(p0["pres_hpa"] + (p1["pres_hpa"] - p0["pres_hpa"]) * frac, 1),
+                        "winter_ptype": p0["winter_ptype"] if frac < 0.5 else p1["winter_ptype"],
+                    }
+                )
+            hourly_out[hub_id] = h_list
+
         if in_ar:
             if best_stp > ar_peak_stp:
                 ar_peak_stp = best_stp
@@ -345,6 +428,7 @@ def main() -> None:
             "winter_cities": ar_winter_cities[:8],
         },
         "cities": cities_out,
+        "hourly": hourly_out,
     }
     print(json.dumps(out, allow_nan=False))
 

@@ -1291,6 +1291,13 @@ pub fn parse_iem_network_mesh(val: &Value, now_ts: i64, max_age_secs: i64) -> Ve
                 _ => None,
             });
 
+        let net_str = row.get("network").and_then(|v| v.as_str()).unwrap_or("");
+        let kind = if net_str.ends_with("_RWIS") || station_id.starts_with("ARD") {
+            StationKind::GovResearch
+        } else {
+            StationKind::FaaAsos
+        };
+
         out.push(DomainStationObs {
             station_id,
             lat,
@@ -1304,25 +1311,27 @@ pub fn parse_iem_network_mesh(val: &Value, now_ts: i64, max_age_secs: i64) -> Ve
                 description,
                 observed_at,
             },
-            kind: StationKind::FaaAsos,
+            kind,
         });
     }
     out
 }
 
-/// Fetches the live statewide + 50-mile border ASOS/AWOS observation mesh (~110+ active stations)
-/// across AR, MO, TN, MS, LA, TX, and OK from Iowa Environmental Mesonet (IEM).
-/// Intended to be refreshed asynchronously every 5 minutes in the background.
+/// Fetches the live statewide + 50-mile border ASOS/AWOS + ARDOT RWIS rural highway mesh
+/// (~145+ active stations across AR, MO, TN, MS, LA, TX, OK) from Iowa Environmental Mesonet (IEM).
+/// Applies spatial buddy-check QC to RWIS roadside sensors (±12°F vs nearest ASOS) so broken
+/// pavement/roadside probes can never contaminate rural Arkansas ground truth.
 pub async fn fetch_domain_station_mesh(client: &Client) -> Result<Vec<DomainStationObs>> {
     rate_limit::check_or_err("iem")?;
     let networks = [
-        "AR_ASOS", "MO_ASOS", "TN_ASOS", "MS_ASOS", "LA_ASOS", "TX_ASOS", "OK_ASOS",
+        "AR_ASOS", "AR_RWIS", "MO_ASOS", "TN_ASOS", "MS_ASOS", "LA_ASOS", "TX_ASOS", "OK_ASOS",
     ];
     let now_ts = chrono::Utc::now().timestamp();
     let max_age_secs = 5400; // 90-minute strict freshness QC
 
-    // Fetch AR first, then the 6 border states in gentle parallel batches so IEM responds reliably
-    let mut combined: Vec<DomainStationObs> = Vec::with_capacity(120);
+    // Fetch AR ASOS + ARDOT RWIS + 6 border states in gentle parallel batches
+    let mut asos_list: Vec<DomainStationObs> = Vec::with_capacity(120);
+    let mut rwis_list: Vec<DomainStationObs> = Vec::with_capacity(40);
     let mut seen = std::collections::HashSet::new();
 
     for chunk in networks.chunks(3) {
@@ -1354,10 +1363,37 @@ pub async fn fetch_domain_station_mesh(client: &Client) -> Result<Vec<DomainStat
             if let Ok(Ok(list)) = joined {
                 for st in list {
                     if seen.insert(st.station_id.clone()) {
-                        combined.push(st);
+                        if st.kind == StationKind::GovResearch {
+                            rwis_list.push(st);
+                        } else {
+                            asos_list.push(st);
+                        }
                     }
                 }
             }
+        }
+    }
+
+    // Buddy-check QC for rural ARDOT RWIS sensors: keep only sensors within ±12°F of the nearest ASOS
+    let mut combined = asos_list;
+    for rw in rwis_list {
+        let Some(rt) = rw.obs.temp_f else {
+            continue;
+        };
+        let nearest_asos = combined
+            .iter()
+            .filter(|a| a.kind == StationKind::FaaAsos && a.obs.temp_f.is_some())
+            .min_by(|a, b| {
+                haversine_miles(rw.lat, rw.lon, a.lat, a.lon)
+                    .partial_cmp(&haversine_miles(rw.lat, rw.lon, b.lat, b.lon))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        let passes_qc = match nearest_asos.and_then(|a| a.obs.temp_f) {
+            Some(at) => (rt - at).abs() <= 12.0,
+            None => true,
+        };
+        if passes_qc {
+            combined.push(rw);
         }
     }
 

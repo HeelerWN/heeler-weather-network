@@ -9,6 +9,7 @@ import math
 import os
 import tempfile
 import threading
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -126,21 +127,33 @@ def http_get_range(
     url: str,
     byte_range: Optional[Tuple[int, Optional[int]]] = None,
     timeout: int = 18,
+    retries: int = 3,
 ) -> bytes:
     headers = {"Accept-Encoding": "identity"}
     if byte_range is not None:
         start, end = byte_range
         headers["Range"] = f"bytes={start}-{end}" if end is not None else f"bytes={start}-"
-    resp = sess.get(url, headers=headers, timeout=timeout, stream=(byte_range is not None))
-    try:
-        if byte_range is not None:
-            if resp.status_code != 206:
-                raise RuntimeError(f"Expected HTTP 206 for GRIB2 byte range, got {resp.status_code}")
-        else:
-            resp.raise_for_status()
-        return resp.content
-    finally:
-        resp.close()
+    last_err: Optional[Exception] = None
+    for attempt in range(retries + 1):
+        try:
+            resp = sess.get(url, headers=headers, timeout=timeout, stream=(byte_range is not None))
+            try:
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries:
+                    time.sleep(0.35 * (2 ** attempt))
+                    continue
+                if byte_range is not None:
+                    if resp.status_code != 206:
+                        raise RuntimeError(f"Expected HTTP 206 for GRIB2 byte range, got {resp.status_code}")
+                else:
+                    resp.raise_for_status()
+                return resp.content
+            finally:
+                resp.close()
+        except Exception as e:
+            last_err = e
+            if attempt < retries:
+                time.sleep(0.35 * (2 ** attempt))
+    raise RuntimeError(f"Range fetch failed on {url}: {last_err}")
 
 
 def decode_grib_message(

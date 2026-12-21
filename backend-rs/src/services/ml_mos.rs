@@ -57,7 +57,15 @@ struct ProbModel {
     #[serde(default)]
     base_logit: f64,
     #[serde(default)]
+    use_pop_init_logit: bool,
+    #[serde(default = "default_one")]
+    init_logit_scale: f64,
+    #[serde(default)]
     trees: Vec<TreeNode>,
+}
+
+fn default_one() -> f64 {
+    1.0
 }
 
 impl RegModel {
@@ -77,10 +85,18 @@ impl RegModel {
 
 impl ProbModel {
     fn eval_prob(&self, x: &[f64]) -> Option<f64> {
-        if !self.enabled || self.trees.is_empty() {
+        if !self.enabled {
             return None;
         }
-        let z: f64 = self.base_logit + self.trees.iter().map(|t| t.eval(x)).sum::<f64>();
+        if self.trees.is_empty() && !self.use_pop_init_logit {
+            return None;
+        }
+        let mut z: f64 = self.base_logit + self.trees.iter().map(|t| t.eval(x)).sum::<f64>();
+        if self.use_pop_init_logit {
+            let p_raw = (x.first().copied().unwrap_or(15.0) / 100.0).clamp(0.015, 0.985);
+            let l_pop = (p_raw / (1.0 - p_raw)).ln();
+            z += self.init_logit_scale * l_pop;
+        }
         if !z.is_finite() {
             return None;
         }
@@ -103,6 +119,14 @@ pub struct MlMosMetrics {
     pub base_low_mae_f: f64,
     #[serde(default)]
     pub ml_low_mae_f: f64,
+    #[serde(default)]
+    pub high_80pct_coverage_pct: f64,
+    #[serde(default)]
+    pub high_80pct_mean_width_f: f64,
+    #[serde(default)]
+    pub low_80pct_coverage_pct: f64,
+    #[serde(default)]
+    pub low_80pct_mean_width_f: f64,
     #[serde(default)]
     pub base_wet_brier: f64,
     #[serde(default)]
@@ -146,6 +170,15 @@ struct MlMosArtifact {
     metrics: MlMosMetrics,
     high_bias_model: RegModel,
     low_bias_model: RegModel,
+    // ML-MOS v4 calibrated 10th/90th percentile residual quantile heads
+    #[serde(default)]
+    high_q10_model: RegModel,
+    #[serde(default)]
+    high_q90_model: RegModel,
+    #[serde(default)]
+    low_q10_model: RegModel,
+    #[serde(default)]
+    low_q90_model: RegModel,
     wet_prob_model: ProbModel,
     // Phase 1 ML-MOS v3 hourly & winter multi-hazard heads (backwards-compatible via #[serde(default)])
     #[serde(default)]
@@ -191,6 +224,10 @@ pub struct MlMosAdjustment {
     pub high_delta_f: f64,
     pub low_delta_f: f64,
     pub calibrated_pop_pct: Option<f64>,
+    /// Statistically calibrated High display half-width (°F) derived from ML-MOS v4 p10/p90 quantiles.
+    pub high_half_width_f: Option<f64>,
+    /// Statistically calibrated Low display half-width (°F) derived from ML-MOS v4 p10/p90 quantiles.
+    pub low_half_width_f: Option<f64>,
 }
 
 /// Exact 26-feature hourly input mirrored 1-to-1 with `training/scripts/train_ml_mos_v3.py`.
@@ -335,6 +372,10 @@ impl MlMosEngine {
         }
     }
 
+    pub fn data_dir(&self) -> &str {
+        &self.data_dir
+    }
+
     pub fn is_active(&self) -> bool {
         self.artifact
             .as_ref()
@@ -364,6 +405,9 @@ impl MlMosEngine {
 
     pub fn model_badge(&self) -> String {
         match self.artifact.as_ref() {
+            Some(a) if a.version >= 4 && self.has_hourly_models() => {
+                "Arkansas ML-MOS v4 (Quantile + Multi-Hazard LightGBM)".to_string()
+            }
             Some(a) if a.version >= 3 && self.has_hourly_models() => {
                 "Arkansas ML-MOS v3 (Hourly + Multi-Hazard LightGBM)".to_string()
             }
@@ -402,6 +446,11 @@ impl MlMosEngine {
             (100.0 - inp.cloud_cover_pct).max(0.0) / (inp.wind_mean_mph.max(0.0) + 2.0);
         let dewpoint_dep_f = (inp.ens_high_f - inp.dewpoint_mean_f).max(0.0);
 
+        let cdi_x_calm_clear = cdi_ft * calm_clear_idx;
+        let low_minus_dew_f = inp.ens_low_f - inp.dewpoint_mean_f;
+        let wind_x_diurnal = inp.wind_mean_mph.max(0.0) * diurnal;
+        let clear_x_cos_doy = (100.0 - inp.cloud_cover_pct).max(0.0) * cos_doy;
+
         let x_temp = [
             inp.ens_high_f,
             inp.ens_low_f,
@@ -424,6 +473,10 @@ impl MlMosEngine {
             calm_clear_idx,
             dewpoint_dep_f,
             cdi_ft,
+            cdi_x_calm_clear,
+            low_minus_dew_f,
+            wind_x_diurnal,
+            clear_x_cos_doy,
         ];
 
         // Taper Day-1 ML-MOS correction gently at longer lead days so Days 5–7 stay conservative
@@ -456,7 +509,27 @@ impl MlMosEngine {
             0.0
         };
 
+        let high_half_width_f = if art.high_q10_model.enabled && art.high_q90_model.enabled {
+            let q10 = art.high_q10_model.eval(&x_temp);
+            let q90 = art.high_q90_model.eval(&x_temp);
+            // Scale calibrated 80% interval (~p10..p90) to crisp core display half-width
+            Some((0.36 * (q90 - q10).max(2.0)).clamp(1.0, 5.5))
+        } else {
+            None
+        };
+        let low_half_width_f = if art.low_q10_model.enabled && art.low_q90_model.enabled {
+            let q10 = art.low_q10_model.eval(&x_temp);
+            let q90 = art.low_q90_model.eval(&x_temp);
+            Some((0.36 * (q90 - q10).max(2.0)).clamp(1.0, 5.5))
+        } else {
+            None
+        };
+
         let calibrated_pop_pct = if art.wet_prob_model.enabled {
+            let p_clip = (inp.det_pop_pct / 100.0).clamp(0.015, 0.985);
+            let logit_pop = (p_clip / (1.0 - p_clip)).ln();
+            let log_qpf = (inp.ens_precip_in.max(0.0) * 10.0).ln_1p();
+            let rh_x_pop = inp.rh_mean_pct * (inp.det_pop_pct.clamp(0.0, 100.0) / 100.0);
             let x_pop = [
                 inp.det_pop_pct,
                 inp.ens_precip_in,
@@ -472,6 +545,9 @@ impl MlMosEngine {
                 inp.lat,
                 inp.lon,
                 elev_ft,
+                logit_pop,
+                log_qpf,
+                rh_x_pop,
             ];
             art.wet_prob_model
                 .eval_prob(&x_pop)
@@ -484,6 +560,8 @@ impl MlMosEngine {
             high_delta_f,
             low_delta_f,
             calibrated_pop_pct,
+            high_half_width_f,
+            low_half_width_f,
         }
     }
 
@@ -656,6 +734,15 @@ mod tests {
         });
         assert!(adj.high_delta_f.abs() <= 6.0);
         assert!(adj.low_delta_f.abs() <= 6.0);
+        assert!(
+            eng.model_badge().contains("v4"),
+            "Expected ML-MOS v4 badge, got {}",
+            eng.model_badge()
+        );
+        let h_hw = adj.high_half_width_f.expect("ML-MOS v4 high quantile half-width should be active");
+        let l_hw = adj.low_half_width_f.expect("ML-MOS v4 low quantile half-width should be active");
+        assert!((1.0..=5.5).contains(&h_hw), "high quantile half-width out of range: {}", h_hw);
+        assert!((1.0..=5.5).contains(&l_hw), "low quantile half-width out of range: {}", l_hw);
 
         // Verify hourly temp, dewpoint, wind gust & winter p-type heads
         let hr_cold = eng.predict_hourly_adjustments(&MlMosHourlyInput {

@@ -2,7 +2,7 @@ use crate::cache::CacheStore;
 use crate::config::{find_location, LocationSpec};
 use crate::models::{HourlyForecast, PrecipPoint, SeverePoint};
 use crate::services::ensemble::{
-    central_utc_offset_hours, combine_daily_temp_shift, compute_dewpoint_f,
+    blend_nbm_s3_daily, central_utc_offset_hours, combine_daily_temp_shift, compute_dewpoint_f,
     open_meteo_in_cooldown, prior_low_model_weight, prior_model_weight,
     trip_open_meteo_cooldown_from_resp, ENSEMBLE_MODELS,
 };
@@ -123,6 +123,7 @@ async fn log_head_to_head_forecasts(
         .collect();
 
     let mut logged = 0usize;
+    let nbm_s3_snap = crate::services::s3_nwp::get_cached_nbm_s3(cache);
 
     // 1. Single lightweight batch Open-Meteo call for all 10 AR hubs across all 6 models (4 daily vars -> minimal quota!)
     let lats = hubs
@@ -375,22 +376,52 @@ async fn log_head_to_head_forecasts(
                             } else {
                                 (regime_hi_raw, regime_lo_raw)
                             };
-                            let heeler_hi = ens_hi_raw
+                            let mut heeler_hi = ens_hi_raw
                                 + combine_daily_temp_shift(
                                     applied_online_hi_bias + regime_hi_corr,
                                     ml_adj.high_delta_f,
                                 );
-                            let heeler_lo = (ens_lo_raw
+                            let mut heeler_lo = (ens_lo_raw
                                 + combine_daily_temp_shift(
                                     applied_online_lo_bias + regime_lo_corr,
                                     ml_adj.low_delta_f,
                                 ))
                                 .min(heeler_hi);
-                            let heeler_pop = ml_adj
+                            let mut heeler_pop = ml_adj
                                 .calibrated_pop_pct
                                 .map(|p| 0.55 * det_pop + 0.45 * p)
                                 .unwrap_or(det_pop)
                                 .clamp(0.0, 100.0);
+                            if let Some(nbm_d) = nbm_s3_snap
+                                .as_ref()
+                                .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, target_date))
+                            {
+                                let (b_hi, b_lo, b_pop) = blend_nbm_s3_daily(
+                                    heeler_hi,
+                                    heeler_lo,
+                                    heeler_pop,
+                                    nbm_d,
+                                    &adaptive,
+                                    d_idx,
+                                );
+                                heeler_hi = b_hi;
+                                heeler_lo = b_lo;
+                                heeler_pop = b_pop;
+                                if let (Some(nbm_hi), Some(nbm_lo)) = (nbm_d.tmax_f, nbm_d.tmin_f) {
+                                    cache.upsert_verification_forecast(
+                                        &loc.asos_station,
+                                        &loc.id,
+                                        target_date,
+                                        d_idx as i32,
+                                        "noaa_nbm_s3",
+                                        nbm_hi,
+                                        nbm_lo,
+                                        nbm_d.pop12_max_pct as f64,
+                                        nbm_d.qpf_in,
+                                    );
+                                    logged += 1;
+                                }
+                            }
                             cache.upsert_verification_forecast(
                                 &loc.asos_station,
                                 &loc.id,

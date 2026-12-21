@@ -41,9 +41,11 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "training" / "scripts"))
 
 from train_ml_mos_v3 import (  # noqa: E402
-    DAILY_TEMP_FEATURES,
     OfflineDem,
-    export_booster_trees,
+)
+from train_ml_mos_v4 import (  # noqa: E402
+    DAILY_TEMP_FEATURES_V4 as DAILY_TEMP_FEATURES,
+    export_booster_trees_exact as export_booster_trees,
 )
 
 DATA_DIR = Path(os.environ.get("HEELER_DATA_DIR", "/mnt/heeler-data/heeler-weather/data"))
@@ -69,25 +71,31 @@ HUB_COORDS = {
 }
 
 PRIOR_DAY_WEIGHTS = {
-    "ncep_nbm_conus": 2.20,
-    "ecmwf_ifs025": 1.20,
-    "ecmwf_aifs025_single": 1.20,
+    "ncep_nbm_conus": 2.40,
+    "gfs_hrrr": 1.55,
+    "ncep_rrfs_conus": 1.45,
+    "ecmwf_ifs": 1.35,
+    "ecmwf_ifs025": 1.25,
+    "ecmwf_aifs025_single": 1.15,
     "icon_seamless": 0.90,
-    "gem_seamless": 0.80,
-    "gfs_seamless": 0.75,
-    "ncep_aigfs025": 0.55,
-    "ukmo_seamless": 0.50,
+    "gem_seamless": 0.65,
+    "gfs_seamless": 0.65,
+    "ncep_aigfs025": 0.0,
+    "ukmo_seamless": 0.0,
 }
 
 PRIOR_LOW_WEIGHTS = {
-    "ncep_nbm_conus": 3.20,
-    "ecmwf_aifs025_single": 1.15,
+    "ncep_nbm_conus": 3.10,
+    "gfs_hrrr": 1.65,
+    "ncep_rrfs_conus": 1.45,
+    "ecmwf_aifs025_single": 1.20,
+    "ecmwf_ifs": 1.15,
     "ecmwf_ifs025": 1.10,
-    "gem_seamless": 0.85,
-    "icon_seamless": 0.75,
-    "gfs_seamless": 0.45,
-    "ncep_aigfs025": 0.25,
-    "ukmo_seamless": 0.25,
+    "gem_seamless": 0.95,
+    "icon_seamless": 0.70,
+    "gfs_seamless": 0.35,
+    "ncep_aigfs025": 0.0,
+    "ukmo_seamless": 0.0,
 }
 
 
@@ -155,25 +163,34 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
             continue
         hi_num = hi_den = lo_num = lo_den = pop_num = pop_den = pcp_num = pcp_den = 0.0
         for prov, (hf, lf, pop, pcp) in m.items():
-            w = PRIOR_DAY_WEIGHTS.get(prov, 0.8)
-            w_lo = PRIOR_LOW_WEIGHTS.get(prov, 0.8)
+            if prov == "noaa_nbm_s3":
+                continue
+            w = PRIOR_DAY_WEIGHTS.get(prov, 0.0)
+            w_lo = PRIOR_LOW_WEIGHTS.get(prov, 0.0)
             hi_num += hf * w
             hi_den += w
             lo_num += lf * w_lo
             lo_den += w_lo
+            wp = 1.45 if prov == "ukmo_seamless" else (0.70 if prov == "ncep_aigfs025" else max(w, 0.5))
             if pop >= 0.0:
-                pop_num += pop * w
-                pop_den += w
-            pcp_num += pcp * w
-            pcp_den += w
-        if hi_den <= 0:
+                pop_num += pop * wp
+                pop_den += wp
+            pcp_num += pcp * wp
+            pcp_den += wp
+        if hi_den <= 0 or lo_den <= 0:
             continue
         ens_hi = hi_num / hi_den
         ens_lo = lo_num / lo_den
         det_pop = pop_num / pop_den if pop_den > 0 else 0.0
         ens_pcp = pcp_num / pcp_den if pcp_den > 0 else 0.0
-        nbm_hi = m.get("ncep_nbm_conus", (ens_hi, ens_lo, det_pop, ens_pcp))[0]
-        nbm_lo = m.get("ncep_nbm_conus", (ens_hi, ens_lo, det_pop, ens_pcp))[1]
+        if "noaa_nbm_s3" in m:
+            s3_hi, s3_lo, s3_pop, _ = m["noaa_nbm_s3"]
+            ens_hi = 0.52 * ens_hi + 0.48 * s3_hi
+            ens_lo = 0.52 * ens_lo + 0.48 * s3_lo
+            if s3_pop >= 0.0:
+                det_pop = 0.65 * det_pop + 0.35 * s3_pop
+        nbm_hi = m.get("noaa_nbm_s3", m.get("ncep_nbm_conus", (ens_hi, ens_lo, det_pop, ens_pcp)))[0]
+        nbm_lo = m.get("noaa_nbm_s3", m.get("ncep_nbm_conus", (ens_hi, ens_lo, det_pop, ens_pcp)))[1]
         gfs_hi = m.get("gfs_seamless", (ens_hi, ens_lo, det_pop, ens_pcp))[0]
         gfs_lo = m.get("gfs_seamless", (ens_hi, ens_lo, det_pop, ens_pcp))[1]
 
@@ -191,6 +208,8 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
 
         diff_hi = max(-3.5, min(3.5, nbm_hi - gfs_hi))
         diff_lo = max(-3.0, min(3.0, nbm_lo - gfs_lo))
+        calm_clear = max(0.0, 100.0 - cloud_est) / (wind_est + 2.0)
+        cos_d = math.cos(ang)
         records.append(
             {
                 "day": rec["day"],
@@ -209,13 +228,17 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
                 "ens_precip_in": ens_pcp,
                 "det_pop_pct": det_pop,
                 "sin_doy": math.sin(ang),
-                "cos_doy": math.cos(ang),
+                "cos_doy": cos_d,
                 "lat": lat,
                 "lon": lon,
                 "elev_ft": elev_ft,
-                "calm_clear_idx": max(0.0, 100.0 - cloud_est) / (wind_est + 2.0),
+                "calm_clear_idx": calm_clear,
                 "dewpoint_dep_f": max(0.0, ens_hi - dew_est),
                 "cdi_ft": cdi_ft,
+                "cdi_x_calm_clear": cdi_ft * calm_clear,
+                "low_minus_dew_f": ens_lo - dew_est,
+                "wind_x_diurnal": wind_est * diurnal,
+                "clear_x_cos_doy": max(0.0, 100.0 - cloud_est) * cos_d,
                 "actual_high_f": float(rec["ah"]),
                 "actual_low_f": float(rec["al"]),
                 "target_high_bias_f": float(rec["ah"]) - ens_hi,
@@ -262,12 +285,16 @@ def load_baseline_4yr_df(csv_path: Path, dem: OfflineDem) -> pd.DataFrame:
     ah = raw["max_temp_f"].to_numpy(dtype=np.float64)
     al = raw["min_temp_f"].to_numpy(dtype=np.float64)
 
+    diurnal_arr = np.maximum(0.0, ens_hi - ens_lo)
+    calm_clear_arr = np.maximum(0.0, 100.0 - cloud) / (wind + 2.0)
+    cos_ang = np.cos(ang)
+
     return pd.DataFrame(
         {
             "day": raw["day"].astype(str),
             "ens_high_f": ens_hi,
             "ens_low_f": ens_lo,
-            "diurnal_range_f": np.maximum(0.0, ens_hi - ens_lo),
+            "diurnal_range_f": diurnal_arr,
             "model_hi_spread_f": np.abs(nbm_hi - gfs_hi),
             "model_lo_spread_f": np.abs(nbm_lo - gfs_lo),
             "nbm_minus_gfs_hi_f": nbm_hi - gfs_hi,
@@ -279,13 +306,17 @@ def load_baseline_4yr_df(csv_path: Path, dem: OfflineDem) -> pd.DataFrame:
             "ens_precip_in": qpf,
             "det_pop_pct": pop,
             "sin_doy": np.sin(ang),
-            "cos_doy": np.cos(ang),
+            "cos_doy": cos_ang,
             "lat": lats,
             "lon": lons,
             "elev_ft": elevs,
-            "calm_clear_idx": np.maximum(0.0, 100.0 - cloud) / (wind + 2.0),
+            "calm_clear_idx": calm_clear_arr,
             "dewpoint_dep_f": np.maximum(0.0, ens_hi - dew),
             "cdi_ft": cdis,
+            "cdi_x_calm_clear": cdis * calm_clear_arr,
+            "low_minus_dew_f": ens_lo - dew,
+            "wind_x_diurnal": wind * diurnal_arr,
+            "clear_x_cos_doy": np.maximum(0.0, 100.0 - cloud) * cos_ang,
             "actual_high_f": ah,
             "actual_low_f": al,
             "target_high_bias_f": ah - ens_hi,

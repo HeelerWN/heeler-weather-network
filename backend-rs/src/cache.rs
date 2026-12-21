@@ -197,6 +197,8 @@ impl CacheStore {
                 actual_hail_reports INTEGER,
                 actual_qpe_in REAL,
                 qpe_source TEXT,
+                mrms_max_mesh_in REAL DEFAULT 0.0,
+                mrms_max_azshear REAL DEFAULT 0.0,
                 verified_at TEXT,
                 issued_at TEXT NOT NULL,
                 PRIMARY KEY(target_date, location_id)
@@ -246,6 +248,15 @@ impl CacheStore {
             );
             ",
         )?;
+        // Idempotent migration: add MRMS 1 km severe hail (MESH) & rotation (AzShear) ground-truth columns
+        let _ = conn.execute(
+            "ALTER TABLE verification_storm_events ADD COLUMN mrms_max_mesh_in REAL DEFAULT 0.0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE verification_storm_events ADD COLUMN mrms_max_azshear REAL DEFAULT 0.0",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -806,14 +817,14 @@ impl CacheStore {
         let (precip_multipliers, _) = build_mults(&model_brier, 1.0, 0.55, 1.55);
         let mut total_samples = n_comb;
 
-        // 1b. Per-model rolling 14-day online High & Low bias (`forecast - actual`) across ALL 8 models
-        // so subtracting each model's own bias BEFORE weighted blending eliminates the +5-7°F GFS/AI-GFS/UKMO
-        // warm-low drag and -4°F UKMO/GEM cold-high drag while preserving synoptic diversity!
+        // 1b. Hierarchical Empirical Bayes Per-Station + Statewide rolling per-model High & Low bias
+        // (`forecast - actual`) across ALL 10 NWP/AI models + direct AWS S3 NBM v4.3.
+        // Pools 14-day statewide prior with 30-day station-specific residual (`st_w = st_n / (st_n + 8)`)
+        // so Ozark cold hollows (KFYV/KHRO) and urban stations (KLIT) get localized per-model debiasing!
         let regime_cutoff = (Utc::now() - ChronoDuration::days(window_days.min(14)))
             .format("%Y-%m-%d")
             .to_string();
-        let mut model_high_bias_f: HashMap<String, f64> = HashMap::new();
-        let mut model_low_bias_f: HashMap<String, f64> = HashMap::new();
+        let mut sw_model_bias: HashMap<String, (Option<f64>, Option<f64>, usize)> = HashMap::new();
         if let Ok(mut stmt) = conn.prepare(
             "SELECT vf.provider,
                     AVG(vf.high_f - vo.actual_high_f) AS hi_bias,
@@ -825,9 +836,9 @@ impl CacheStore {
              WHERE vf.target_date >= ?1
                AND vf.lead_days <= 3
                AND vf.provider IN (
-                   'ncep_nbm_conus', 'gfs_hrrr', 'ncep_rrfs_conus', 'ecmwf_ifs', 'ecmwf_ifs025',
-                   'ecmwf_aifs025_single', 'icon_seamless', 'gfs_seamless', 'ncep_aigfs025',
-                   'ukmo_seamless', 'gem_seamless'
+                   'ncep_nbm_conus', 'noaa_nbm_s3', 'gfs_hrrr', 'ncep_rrfs_conus', 'ecmwf_ifs',
+                   'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless', 'gfs_seamless',
+                   'ncep_aigfs025', 'ukmo_seamless', 'gem_seamless'
                )
                AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
              GROUP BY vf.provider",
@@ -842,14 +853,85 @@ impl CacheStore {
             }) {
                 for (prov, hb_opt, lb_opt, n) in rows.flatten() {
                     if n >= 5 {
-                        let shrink = (n as f64) / (n as f64 + 8.0);
-                        if let Some(hb) = hb_opt.filter(|v| v.is_finite()) {
-                            model_high_bias_f.insert(prov.clone(), (hb * shrink * 0.85).clamp(-6.0, 6.0));
-                        }
-                        if let Some(lb) = lb_opt.filter(|v| v.is_finite()) {
-                            model_low_bias_f.insert(prov, (lb * shrink * 0.85).clamp(-6.0, 6.0));
+                        sw_model_bias.insert(prov, (hb_opt, lb_opt, n));
+                    }
+                }
+            }
+        }
+
+        let mut st_model_bias: HashMap<String, (Option<f64>, Option<f64>, usize)> = HashMap::new();
+        if !station_id.is_empty() {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT vf.provider,
+                        AVG(vf.high_f - vo.actual_high_f) AS hi_bias,
+                        AVG(vf.low_f - vo.actual_low_f) AS lo_bias,
+                        COUNT(*) AS n
+                 FROM verification_forecasts vf
+                 INNER JOIN verification_observations vo
+                   ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
+                 WHERE vf.target_date >= ?1
+                   AND vf.station_id = ?2
+                   AND vf.lead_days <= 3
+                   AND vf.provider IN (
+                       'ncep_nbm_conus', 'noaa_nbm_s3', 'gfs_hrrr', 'ncep_rrfs_conus', 'ecmwf_ifs',
+                       'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless', 'gfs_seamless',
+                       'ncep_aigfs025', 'ukmo_seamless', 'gem_seamless'
+                   )
+                   AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
+                 GROUP BY vf.provider",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![cutoff, station_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<f64>>(1)?,
+                        r.get::<_, Option<f64>>(2)?,
+                        r.get::<_, usize>(3)?,
+                    ))
+                }) {
+                    for (prov, hb_opt, lb_opt, n) in rows.flatten() {
+                        if n >= 3 {
+                            st_model_bias.insert(prov, (hb_opt, lb_opt, n));
                         }
                     }
+                }
+            }
+        }
+
+        let mut model_high_bias_f: HashMap<String, f64> = HashMap::new();
+        let mut model_low_bias_f: HashMap<String, f64> = HashMap::new();
+        let mut all_provs: std::collections::HashSet<String> = sw_model_bias.keys().cloned().collect();
+        all_provs.extend(st_model_bias.keys().cloned());
+        for prov in all_provs {
+            let sw = sw_model_bias.get(&prov);
+            let st = st_model_bias.get(&prov);
+            let (hb_opt, lb_opt, eff_n) = match (sw, st) {
+                (Some((swh, swl, swn)), Some((sth, stl, stn))) => {
+                    let st_w = (*stn as f64) / (*stn as f64 + 8.0);
+                    let hb = match (swh, sth) {
+                        (Some(a), Some(b)) => Some(st_w * b + (1.0 - st_w) * a),
+                        (Some(a), None) => Some(*a),
+                        (None, Some(b)) => Some(*b),
+                        (None, None) => None,
+                    };
+                    let lb = match (swl, stl) {
+                        (Some(a), Some(b)) => Some(st_w * b + (1.0 - st_w) * a),
+                        (Some(a), None) => Some(*a),
+                        (None, Some(b)) => Some(*b),
+                        (None, None) => None,
+                    };
+                    (hb, lb, (*swn).max(*stn))
+                }
+                (Some((swh, swl, swn)), None) => (*swh, *swl, *swn),
+                (None, Some((sth, stl, stn))) => (*sth, *stl, *stn),
+                (None, None) => (None, None, 0),
+            };
+            if eff_n >= 5 {
+                let shrink = (eff_n as f64) / (eff_n as f64 + 8.0);
+                if let Some(hb) = hb_opt.filter(|v| v.is_finite()) {
+                    model_high_bias_f.insert(prov.clone(), (hb * shrink * 0.85).clamp(-6.0, 6.0));
+                }
+                if let Some(lb) = lb_opt.filter(|v| v.is_finite()) {
+                    model_low_bias_f.insert(prov, (lb * shrink * 0.85).clamp(-6.0, 6.0));
                 }
             }
         }
@@ -1232,6 +1314,33 @@ impl CacheStore {
         true
     }
 
+    /// Atomically updates daily peak NSSL MRMS 1 km hail (`MESH_Max_60min` in inches) and
+    /// 0–2 km mesocyclone rotation (`AzShear` in s⁻¹) for a tracked hub-day so rural Arkansas
+    /// hail/rotation events verify accurately even without human SPC Local Storm Reports.
+    pub fn record_mrms_severe_peak(
+        &self,
+        target_date: &str,
+        location_id: &str,
+        mesh_in: f64,
+        azshear: f64,
+    ) {
+        if !mesh_in.is_finite() || !azshear.is_finite() {
+            return;
+        }
+        if mesh_in < 0.25 && azshear < 0.004 {
+            return;
+        }
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE verification_storm_events
+                 SET mrms_max_mesh_in = MAX(COALESCE(mrms_max_mesh_in, 0.0), ?1),
+                     mrms_max_azshear = MAX(COALESCE(mrms_max_azshear, 0.0), ?2)
+                 WHERE target_date = ?3 AND location_id = ?4",
+                params![mesh_in.max(0.0), azshear.max(0.0), target_date, location_id],
+            );
+        }
+    }
+
     pub fn get_observed_precip_in(&self, station_id: &str, obs_date: &str) -> Option<f64> {
         let Ok(conn) = self.conn.lock() else {
             return None;
@@ -1296,7 +1405,8 @@ impl CacheStore {
         let mut n_qpe_verified = 0usize;
 
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT pred_severe_prob_pct, pred_qpf_in, actual_spc_reports, actual_qpe_in
+            "SELECT pred_severe_prob_pct, pred_qpf_in, actual_spc_reports, actual_qpe_in,
+                    COALESCE(mrms_max_mesh_in, 0.0), COALESCE(mrms_max_azshear, 0.0)
              FROM verification_storm_events
              WHERE target_date >= ?1 AND verified_at IS NOT NULL",
         ) {
@@ -1306,20 +1416,25 @@ impl CacheStore {
                     r.get::<_, f64>(1)?,
                     r.get::<_, Option<i64>>(2)?,
                     r.get::<_, Option<f64>>(3)?,
+                    r.get::<_, f64>(4)?,
+                    r.get::<_, f64>(5)?,
                 ))
             }) {
-                for (p_sev, p_qpf, rpts_opt, a_qpe_opt) in rows.flatten() {
+                for (p_sev, p_qpf, rpts_opt, a_qpe_opt, mrms_mesh, mrms_az) in rows.flatten() {
                     n_verified += 1;
                     let rpts_u = rpts_opt.unwrap_or(0).max(0) as usize;
                     out.total_spc_reports_25mi += rpts_u;
+                    // Rural Arkansas radar ground truth: MRMS MESH >= 1.0" severe hail or 0-2 km AzShear >= 0.008 s^-1
+                    let mrms_severe_verified = mrms_mesh >= 1.0 || mrms_az >= 0.008;
+                    let event_occurred = rpts_u > 0 || mrms_severe_verified;
                     let p_prob = (p_sev.clamp(0, 100) as f64) / 100.0;
-                    let obs_sev = if rpts_u > 0 { 1.0 } else { 0.0 };
+                    let obs_sev = if event_occurred { 1.0 } else { 0.0 };
                     brier_sum += (p_prob - obs_sev) * (p_prob - obs_sev);
                     pred_sev_sum += p_prob;
                     obs_sev_sum += obs_sev;
 
                     let fcst_sev = p_sev >= 15;
-                    match (fcst_sev, rpts_u > 0) {
+                    match (fcst_sev, event_occurred) {
                         (true, true) => hits += 1,
                         (false, true) => misses += 1,
                         (true, false) => false_alarms += 1,

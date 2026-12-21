@@ -858,10 +858,10 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'A cool pool of air surging outward from a thunderstorm’s downdraft. Often visible as a thin faint line on radar, it brings sudden gusty winds and can trigger new thunderstorms.',
   },
   {
-    term: 'ML-MOS v3 (Machine Learning Model Output Statistics)',
+    term: 'ML-MOS v4 (Quantile Machine Learning Model Output Statistics)',
     tag: 'Forecast',
     definition:
-      'Heeler Weather Network’s custom 4-year Arkansas LightGBM bias-correction engine trained on 321,141 hourly Arkansas METARs and 1 km USGS terrain data. It sharpens daily High/Low temperatures, hourly temps, dewpoints/RH, wind gusts, and winter freezing-rain/sleet/snow classification.',
+      'Heeler Weather Network’s custom 4-year Arkansas LightGBM bias-correction & quantile uncertainty engine trained on 321,141 hourly Arkansas METARs and 1 km USGS terrain data. It sharpens daily High/Low temperatures, calibrates p10/p90 forecast range widths, refines hourly temps, dewpoints/RH, and wind gusts, and improves Arkansas winter freezing-rain/sleet/snow classification.',
   },
   {
     term: 'PoP (Probability of Precipitation)',
@@ -1620,13 +1620,13 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
           </div>
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              2. Hourly &amp; Winter P-Type ML-MOS v3
+              2. Quantile, Hourly &amp; Winter P-Type ML-MOS v4
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
               Trained on 4 years (321,141 observations) of Arkansas METARs + 1 km terrain Cold-Drainage data with a 30-day
-              automatic holdout-gated retrainer, ML-MOS v3 corrects systematic model bias across hourly temps, dewpoints,
-              wind gusts, daily High/Low, and tricky Arkansas Fall Line winter transitions (Rain vs. Freezing Rain / Sleet vs.
-              Snow using wet-bulb physics).
+              automatic holdout-gated retrainer, ML-MOS v4 corrects systematic model bias across daily High/Low, hourly
+              temps, dewpoints, wind gusts, calibrates dynamic p10/p90 temperature range widths, and pairs wet-bulb physics
+              with direct ECMWF 925/850/700 hPa warm-nose profiles for tricky Arkansas Fall Line winter transitions.
             </p>
           </div>
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
@@ -1648,7 +1648,8 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
               <strong>heeler-met:14b-v4</strong> primary across 4× parallel GPU slots + dedicated{' '}
               <strong>heeler-met-surge:7b-v2</strong> across 4× overflow slots for severe weather traffic spikes), QLoRA-trained
               across all 9 live Arkansas forecast tasks, all 6 bordering NWS offices, SPC discussions, and live weather balloon
-              soundings — backed by direct AWS S3 NOAA NBM v4.3, HRRR 3 km, RTMA 2.5 km, NSSL MRMS 1 km severe radar, and our
+              soundings — backed by 5 direct AWS S3 feeds (NOAA NBM v4.3 daily+hourly, HRRR 3 km storm+hourly, ECMWF IFS 0.25°
+              upper-air warm-nose/LLJ/PWAT, RTMA 2.5 km &amp; NSSL MRMS 1 km severe radar), front-aware Kalman filtering, and our
               42-playbook Arkansas Meteorology, Seasonal ENSO &amp; Space Weather RAG.
             </p>
           </div>

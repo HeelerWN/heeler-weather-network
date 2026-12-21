@@ -19,20 +19,23 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
-pub const NBM_S3_CACHE_KEY: &str = "noaa_nbm_s3:v1";
-pub const HRRR_S3_CACHE_KEY: &str = "noaa_hrrr_s3:v1";
+pub const NBM_S3_CACHE_KEY: &str = "noaa_nbm_s3:v2";
+pub const HRRR_S3_CACHE_KEY: &str = "noaa_hrrr_s3:v2";
 pub const RTMA_S3_CACHE_KEY: &str = "noaa_rtma_s3:v1";
 pub const MRMS_SEVERE_CACHE_KEY: &str = "noaa_mrms_severe:v1";
+pub const ECMWF_S3_CACHE_KEY: &str = "ecmwf_s3_upper_air:v1";
 
 const NBM_TTL_SECS: i64 = 10_800; // 3 hours
 const HRRR_TTL_SECS: i64 = 3_600; // 1 hour
 const RTMA_TTL_SECS: i64 = 1_800; // 30 minutes
 const MRMS_TTL_SECS: i64 = 600; // 10 minutes
+const ECMWF_TTL_SECS: i64 = 21_600; // 6 hours
 
 static NBM_SEM: OnceLock<Semaphore> = OnceLock::new();
 static HRRR_SEM: OnceLock<Semaphore> = OnceLock::new();
 static RTMA_SEM: OnceLock<Semaphore> = OnceLock::new();
 static MRMS_SEM: OnceLock<Semaphore> = OnceLock::new();
+static ECMWF_SEM: OnceLock<Semaphore> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NbmCityDay {
@@ -53,6 +56,18 @@ pub struct NbmCityDay {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NbmHourlyPoint {
+    pub time_ct: String,
+    pub temp_f: Option<f64>,
+    pub dew_f: Option<f64>,
+    pub wind_mph: Option<f64>,
+    pub gust_mph: Option<f64>,
+    pub cloud_pct: Option<f64>,
+    pub pop_pct: Option<f64>,
+    pub qpf_in: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NbmS3Snapshot {
     pub cycle_utc: String,
     pub cycle_label: String,
@@ -60,6 +75,8 @@ pub struct NbmS3Snapshot {
     pub records_decoded: usize,
     pub elapsed_ms: u64,
     pub cities: HashMap<String, Vec<NbmCityDay>>,
+    #[serde(default)]
+    pub hourly: HashMap<String, Vec<NbmHourlyPoint>>,
 }
 
 impl NbmS3Snapshot {
@@ -78,6 +95,30 @@ impl NbmS3Snapshot {
             best.map(|(_, r)| r)
         })?;
         rows.iter().find(|r| r.date == date_iso)
+    }
+
+    /// Looks up exact 2.5 km NBM hourly point (`YYYY-MM-DDTHH:00` CT) for hub or nearest hub within 20 miles.
+    pub fn lookup_hourly(
+        &self,
+        city_id: &str,
+        lat: f64,
+        lon: f64,
+        time_ct: &str,
+    ) -> Option<&NbmHourlyPoint> {
+        let key_hr = time_ct.get(0..16).unwrap_or(time_ct);
+        let rows = self.hourly.get(city_id).or_else(|| {
+            let mut best: Option<(f64, &Vec<NbmHourlyPoint>)> = None;
+            for loc in domain_locations() {
+                if let Some(r) = self.hourly.get(&loc.id) {
+                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                    if d <= 20.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                        best = Some((d, r));
+                    }
+                }
+            }
+            best.map(|(_, r)| r)
+        })?;
+        rows.iter().find(|r| r.time_ct == key_hr)
     }
 }
 
@@ -115,6 +156,19 @@ pub struct HrrrArPeaks {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HrrrHourlyPoint {
+    pub time_ct: String,
+    pub temp_f: Option<f64>,
+    pub dew_f: Option<f64>,
+    pub wind_mph: Option<f64>,
+    pub wind_dir_deg: i32,
+    pub cloud_pct: Option<f64>,
+    pub qpf_in: Option<f64>,
+    pub pres_hpa: f64,
+    pub winter_ptype: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HrrrS3Snapshot {
     pub cycle_utc: String,
     pub cycle_label: String,
@@ -124,6 +178,8 @@ pub struct HrrrS3Snapshot {
     pub elapsed_ms: u64,
     pub ar_peaks: HrrrArPeaks,
     pub cities: HashMap<String, HrrrCityMetrics>,
+    #[serde(default)]
+    pub hourly: HashMap<String, Vec<HrrrHourlyPoint>>,
 }
 
 impl HrrrS3Snapshot {
@@ -140,6 +196,29 @@ impl HrrrS3Snapshot {
             }
             best.map(|(_, m)| m)
         })
+    }
+
+    pub fn lookup_hourly(
+        &self,
+        city_id: &str,
+        lat: f64,
+        lon: f64,
+        time_ct: &str,
+    ) -> Option<&HrrrHourlyPoint> {
+        let key_hr = time_ct.get(0..16).unwrap_or(time_ct);
+        let rows = self.hourly.get(city_id).or_else(|| {
+            let mut best: Option<(f64, &Vec<HrrrHourlyPoint>)> = None;
+            for loc in domain_locations() {
+                if let Some(r) = self.hourly.get(&loc.id) {
+                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                    if d <= 25.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                        best = Some((d, r));
+                    }
+                }
+            }
+            best.map(|(_, r)| r)
+        })?;
+        rows.iter().find(|r| r.time_ct == key_hr)
     }
 
     pub fn ai_severe_facts(&self) -> Option<String> {
@@ -312,6 +391,174 @@ impl MrmsSevereSnapshot {
             None
         } else {
             Some(format!("Live 1km NSSL MRMS radar ({}): {}.", self.scan_utc, parts.join("; ")))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcmwfDayProfile {
+    pub date: String,
+    pub winter_profile: String,
+    pub t850_c: f64,
+    pub t925_c: f64,
+    pub warm_nose_c: f64,
+    pub pwat_in: f64,
+    pub llj_850_kt: i32,
+    pub lapse_700_500_c_km: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcmwfCityMetrics {
+    pub pwat_max_in: f64,
+    pub pwat_pct_normal: i32,
+    pub llj_850_max_kt: i32,
+    pub lapse_700_500_max_c_km: f64,
+    pub min_sfc_c: Option<f64>,
+    pub warm_nose_c: Option<f64>,
+    pub winter_profile: String,
+    #[serde(default)]
+    pub days: Vec<EcmwfDayProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EcmwfArSummary {
+    pub pwat_max_in: f64,
+    pub pwat_pct_normal: i32,
+    pub top_pwat_city: Option<String>,
+    pub llj_850_max_kt: i32,
+    pub lapse_700_500_max_c_km: f64,
+    #[serde(default)]
+    pub winter_column_cities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcmwfS3Snapshot {
+    pub cycle_utc: String,
+    pub cycle_label: String,
+    pub resolution_km: f64,
+    pub records_decoded: usize,
+    pub elapsed_ms: u64,
+    pub ar_summary: EcmwfArSummary,
+    pub cities: HashMap<String, EcmwfCityMetrics>,
+}
+
+impl EcmwfS3Snapshot {
+    pub fn lookup_city(&self, city_id: &str, lat: f64, lon: f64) -> Option<&EcmwfCityMetrics> {
+        self.cities.get(city_id).or_else(|| {
+            let mut best: Option<(f64, &EcmwfCityMetrics)> = None;
+            for loc in domain_locations() {
+                if let Some(m) = self.cities.get(&loc.id) {
+                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                    if d <= 40.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                        best = Some((d, m));
+                    }
+                }
+            }
+            best.map(|(_, m)| m)
+        })
+    }
+
+    pub fn lookup_day(
+        &self,
+        city_id: &str,
+        lat: f64,
+        lon: f64,
+        date_iso: &str,
+    ) -> Option<&EcmwfDayProfile> {
+        self.lookup_city(city_id, lat, lon)?
+            .days
+            .iter()
+            .find(|d| d.date == date_iso)
+    }
+
+    pub fn ai_upper_air_note(&self) -> Option<String> {
+        let s = &self.ar_summary;
+        let mut parts: Vec<String> = Vec::new();
+        if s.pwat_pct_normal >= 145 && s.pwat_max_in >= 1.0 {
+            let loc = s
+                .top_pwat_city
+                .as_ref()
+                .map(|c| format!(" near {}", c))
+                .unwrap_or_default();
+            parts.push(format!(
+                "PWAT surge {:.2}\" ({}% of monthly normal{})",
+                s.pwat_max_in, s.pwat_pct_normal, loc
+            ));
+        }
+        if s.llj_850_max_kt >= 35 {
+            parts.push(format!("850 hPa low-level jet up to {} kt", s.llj_850_max_kt));
+        }
+        if s.lapse_700_500_max_c_km >= 6.8 {
+            parts.push(format!(
+                "steep 700–500 hPa mid-level lapse rates {:.1}°C/km",
+                s.lapse_700_500_max_c_km
+            ));
+        }
+        if !s.winter_column_cities.is_empty() {
+            parts.push(format!(
+                "sub-freezing thermal column profile: {}",
+                s.winter_column_cities.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "Direct {} upper-air diagnostics: {}.",
+                self.cycle_label,
+                parts.join("; ")
+            ))
+        }
+    }
+}
+
+pub fn get_cached_ecmwf_s3(cache: &CacheStore) -> Option<EcmwfS3Snapshot> {
+    if let Some(f) = cache.get_fresh::<EcmwfS3Snapshot>(ECMWF_S3_CACHE_KEY) {
+        return Some(f);
+    }
+    cache
+        .get_stale_with_age::<EcmwfS3Snapshot>(ECMWF_S3_CACHE_KEY)
+        .filter(|(_, age)| *age <= 86_400)
+        .map(|(v, _)| v)
+}
+
+pub async fn fetch_ecmwf_s3_snapshot(
+    cache: &CacheStore,
+    data_dir: &str,
+) -> Result<EcmwfS3Snapshot> {
+    if let Some(f) = cache.get_fresh::<EcmwfS3Snapshot>(ECMWF_S3_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = ECMWF_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("ECMWF S3 semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<EcmwfS3Snapshot>(ECMWF_S3_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker::<EcmwfS3Snapshot>("ecmwf_s3_worker.py", &lut_dir, 90).await {
+        Ok(snap) => {
+            info!(
+                "Direct AWS S3 {} refreshed in {}ms ({} records, AR max PWAT={:.2}\" {}% normal, LLJ850={} kt, lapse={:.1}°C/km).",
+                snap.cycle_label,
+                snap.elapsed_ms,
+                snap.records_decoded,
+                snap.ar_summary.pwat_max_in,
+                snap.ar_summary.pwat_pct_normal,
+                snap.ar_summary.llj_850_max_kt,
+                snap.ar_summary.lapse_700_500_max_c_km
+            );
+            cache.set(ECMWF_S3_CACHE_KEY, &snap, ECMWF_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Direct AWS S3 ECMWF IFS upper-air refresh error: {}", e);
+            if let Some(stale) = get_cached_ecmwf_s3(cache) {
+                return Ok(stale);
+            }
+            Err(e)
         }
     }
 }
@@ -538,6 +785,37 @@ pub async fn fetch_mrms_severe_snapshot(
                 snap.precip_flag_pct.snow
             );
             cache.set(MRMS_SEVERE_CACHE_KEY, &snap, MRMS_TTL_SECS);
+            // Record daily peak MRMS 1 km MESH hail & 0-2 km AzShear within 25 miles of each tracked hub
+            // so rural Arkansas hail/mesocyclone events verify accurately alongside SPC Local Storm Reports!
+            if snap.max_mesh_in >= 0.25 || snap.max_azshear_0_2km_e3 >= 4.0 {
+                let now_u = chrono::Utc::now();
+                let off = crate::services::ensemble::central_utc_offset_hours(now_u);
+                let today_ct = (now_u + chrono::Duration::hours(off))
+                    .format("%Y-%m-%d")
+                    .to_string();
+                for hub_id in crate::services::verification::VERIFICATION_HUB_IDS {
+                    let loc = crate::config::find_location(Some(hub_id));
+                    let local_mesh = snap
+                        .hail_hotspots
+                        .iter()
+                        .filter(|h| {
+                            crate::services::nws::haversine_miles(loc.lat, loc.lon, h.lat, h.lon)
+                                <= 25.0
+                        })
+                        .map(|h| h.mesh_in)
+                        .fold(0.0_f64, f64::max);
+                    let local_az = snap
+                        .rotation_hotspots
+                        .iter()
+                        .filter(|r| {
+                            crate::services::nws::haversine_miles(loc.lat, loc.lon, r.lat, r.lon)
+                                <= 25.0
+                        })
+                        .map(|r| r.azshear_e3 * 1e-3)
+                        .fold(0.0_f64, f64::max);
+                    cache.record_mrms_severe_peak(&today_ct, hub_id, local_mesh, local_az);
+                }
+            }
             Ok(snap)
         }
         Err(e) => {
@@ -601,5 +879,24 @@ mod tests {
         };
         let note = active_mrms.ai_severe_note().expect("active hail note");
         assert!(note.contains("1.75\"") && note.contains("Beebe"));
+
+        let ec_active = EcmwfS3Snapshot {
+            cycle_utc: "2026-12-20T12:00:00Z".into(),
+            cycle_label: "Dec 20 12Z ECMWF IFS 0.25°".into(),
+            resolution_km: 25.0,
+            records_decoded: 84,
+            elapsed_ms: 14000,
+            ar_summary: EcmwfArSummary {
+                pwat_max_in: 1.45,
+                pwat_pct_normal: 220,
+                top_pwat_city: Some("Texarkana".into()),
+                llj_850_max_kt: 48,
+                lapse_700_500_max_c_km: 7.4,
+                winter_column_cities: vec!["Harrison (Freezing Rain)".into()],
+            },
+            cities: HashMap::new(),
+        };
+        let ec_note = ec_active.ai_upper_air_note().expect("active upper air note");
+        assert!(ec_note.contains("220%") && ec_note.contains("48 kt") && ec_note.contains("Freezing Rain"));
     }
 }

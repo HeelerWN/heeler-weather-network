@@ -92,18 +92,20 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
           </p>
           <ul className="list-disc pl-5 space-y-1.5 text-xs sm:text-sm">
             <li>
-              <strong>10-Model Physics &amp; Dual-AI Blending + Direct AWS S3 NOAA Feeds:</strong> Combines 10 global &amp;
+              <strong>10-Model Physics &amp; Dual-AI Blending + 5 Direct AWS S3 Feeds:</strong> Combines 10 global &amp;
               storm-scale models (NOAA NBM 2.5km, standalone NOAA HRRR 3km, NOAA RRFS 3km, ECMWF IFS 9km, ECMWF AIFS AI,
               NOAA GFS, DWD ICON, CMC RDPS+GEM, UK Met Office PoP/Precip &amp; NOAA AI-GFS Days 4–7) anchored by direct
-              zero-quota AWS S3 <strong>NOAA NBM v4.3 2.5 km true 12-hour continuous TMAX/TMIN</strong>, 182–203 member
-              4-center ensembles, and custom 4-year Arkansas LightGBM ML-MOS v3 calibration (beating NBM / raw multi-model
-              baselines across all 7 active heads with a 30-day holdout-gated retrainer).
+              zero-quota AWS S3 <strong>NOAA NBM v4.3 2.5 km (12h continuous TMAX/TMIN + hourly 2.5 km curves)</strong>,{' '}
+              <strong>NOAA HRRR 3 km hourly surface/storm</strong>, and <strong>ECMWF IFS 0.25° upper-air warm-nose/LLJ/PWAT</strong>{' '}
+              profiles, plus hierarchical per-station Empirical Bayes bias correction, 1 km DEM forecast-grid downscaling,
+              front-aware 0–12 hr Kalman bias persistence, 182–203 member 4-center ensembles, and custom 4-year Arkansas{' '}
+              <strong>Quantile ML-MOS v4</strong> calibration (calibrated p10/p50/p90 uncertainty ranges + 30-day automatic holdout-gated retrainer).
             </li>
             <li>
               <strong>5-Minute Ground Truth, RTMA 2.5 km &amp; Remote Sensing:</strong> Fuses 110+ FAA ASOS/AWOS airports,
-              37 ARDOT RWIS highway stations, NOAA USCRN, 6-gate QC&apos;d CWOP stations, and direct hourly{' '}
+              37 live <strong>ARDOT RWIS rural highway weather stations</strong>, NOAA USCRN, 6-gate QC&apos;d CWOP stations, and direct hourly{' '}
               <strong>NOAA RTMA 2.5 km terrain analysis</strong> via 3D Neural Terrain Kriging — paired with live NEXRAD
-              Level II dual-pol radar, 2-minute <strong>NSSL MRMS 1 km severe radar (MESH hail, 0–2 km AzShear, PrecipFlag)</strong>,
+              Level II dual-pol radar, 2-minute <strong>NSSL MRMS 1 km severe radar (MESH hail, 0–2 km AzShear, PrecipFlag — also verifying rural storm events)</strong>,
               direct <strong>3 km HRRR</strong> (STP/SRH/Smoke/Winter P-Type), 5-minute GOES-19 ABI Satellite &amp; 20-second
               GLM Total Lightning, native 3 km 14-member NOAA REFS storm-scale guidance, and live KLZK/KSGF/KSHV RAOB soundings.
             </li>
@@ -169,13 +171,13 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
           <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-3`}>
             <div className="rounded-xl border border-cyan-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
               <div className="text-[11px] font-bold uppercase tracking-wide text-cyan-600 dark:text-cyan-400">
-                Phase 1 · ML-MOS v3 (LightGBM)
+                Phase 1 · Quantile ML-MOS v4 (LightGBM)
               </div>
               <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                Hourly &amp; Multi-Hazard Calibration
+                Quantile p10/p50/p90, Hourly &amp; Multi-Hazard Calibration
               </p>
               <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                Trained on 321,141 4-year Arkansas hourly METARs + 1 km USGS DEM Cold-Drainage topography. Beats NBM / raw multi-model baselines across all 7 active heads on unseen holdout data (Daily High 2.47→2.29°F, Daily Low 3.58→2.87°F, Hourly Temp 2.40→2.19°F, Peak Gusts 4.04→2.80 mph, Winter Frozen Brier 0.020).
+                Trained on 321,141 4-year Arkansas hourly METARs + 1 km USGS DEM Cold-Drainage topography with strict zero-leakage chronological holdout. Beats NBM / raw baselines across daily High (2.47→2.30°F), daily Low (3.58→2.88°F), calibrated p10/p90 uncertainty bands, hourly Temp (2.40→2.19°F), Peak Gusts (4.04→2.80 mph), and Winter Frozen/Ice Brier (0.019 / 0.083).
               </p>
             </div>
             <div className="rounded-xl border border-emerald-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
