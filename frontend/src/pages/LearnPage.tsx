@@ -642,16 +642,28 @@ function AnnotatedRadarFigure({ example, large = false }: { example: RadarExampl
 
 interface GlossaryTerm {
   term: string;
-  tag: 'Forecast' | 'Radar' | 'Severe' | 'Winter' | 'Hydro & Fire';
+  tag: 'Forecast' | 'Radar' | 'Severe' | 'Winter' | 'Hydro & Fire' | 'Space & Sky';
   definition: string;
 }
 
 const WEATHER_GLOSSARY: GlossaryTerm[] = [
   {
+    term: '15-Minute HRRR Sub-Hourly Storm Tracker',
+    tag: 'Severe',
+    definition:
+      'Direct AWS S3 extraction of NOAA HRRR 3 km 15-minute slices (+15m to +6h) tracking storm radar strength, surface wind gusts, 15-minute rainfall bursts, and sharp outflow temperature drops so squall lines and supercells get 15-minute arrival and clearing windows instead of coarse hourly estimates.',
+  },
+  {
+    term: '25-Mile Probability Radius (Severe %)',
+    tag: 'Severe',
+    definition:
+      'Severe weather percentages (like 5% Tornado or 15% Wind) mean the chance of that hazard occurring within 25 miles of any point during the outlook day — NOT a daily rain chance. Even a 10% Tornado probability is an elevated, dangerous setup.',
+  },
+  {
     term: '3D Neural Terrain Kriging',
     tag: 'Forecast',
     definition:
-      'Heeler Weather Network’s custom Arkansas spatial microclimate model (same mathematical family as NOAA RTMA/PRISM). It adapts a 3D wind, elevation, and valley cold-drainage covariance kernel to live weather conditions to interpolate temperatures and dewpoints between weather stations.',
+      'Heeler Weather Network’s custom Arkansas spatial microclimate model (same mathematical family as NOAA RTMA/PRISM). It adapts a 3D wind, elevation, and valley cold-drainage kernel to live weather conditions to interpolate temperatures and dewpoints between weather stations.',
   },
   {
     term: 'AFD (Area Forecast Discussion)',
@@ -663,13 +675,7 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'AI Future Radar (0–2 Hr Storm Nowcast)',
     tag: 'Radar',
     definition:
-      'Heeler Weather Network’s proprietary Phase 3 v3 3-model multi-sensor deep-learning storm tracker ensemble (ArkansasMultiSensorEnsembleV3) trained on 42 real Arkansas severe outbreaks. It fuses live 1 km NOAA MRMS radar with GOES-19 Band 13 IR cloud tops and GLM total lightning to project storms forward in 15-minute steps (+15m to +120m) along curved trajectories.',
-  },
-  {
-    term: 'Extended Severe Outlook (Days 4–8)',
-    tag: 'Severe',
-    definition:
-      'Long-lead severe weather guidance combining official NOAA SPC Day 4–8 outlooks (15% / 30%) with Heeler’s 3-Center Global Severe Consensus (ECMWF IFS, NOAA GFS, and Canadian GEM) checking overlapping instability (CAPE), 0–6 km wind shear, and Gulf moisture. Uncertainty is significantly greater past Days 1–3, so watch daily model agreement trends.',
+      'Heeler Weather Network’s proprietary Phase 3 v3 3-model multi-sensor deep-learning storm tracker ensemble trained on 42 real Arkansas severe outbreaks. It fuses live 1 km NOAA MRMS radar with GOES-19 Band 13 IR cloud tops and GLM total lightning to project storms forward in 15-minute steps (+15m to +120m) along curved trajectories.',
   },
   {
     term: 'AQI (Air Quality Index)',
@@ -678,16 +684,58 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'The EPA 0–500 scale measuring outdoor air cleanliness from smoke, dust (PM2.5/PM10), and ground-level ozone. 0–50 is Good, 51–100 is Moderate, and 101+ can affect sensitive groups.',
   },
   {
+    term: 'Arctic Blast & Hard Freeze (28°F)',
+    tag: 'Winter',
+    definition:
+      'A deep southward plunge of frigid polar air dropping Arkansas temperatures well below freezing. A Hard Freeze (28°F or colder for several hours) kills tender vegetation and can burst exposed outdoor faucets and uninsulated pipes.',
+  },
+  {
+    term: 'Arkansas Severe ML v2',
+    tag: 'Severe',
+    definition:
+      'Heeler’s custom LightGBM severe storm probability and stronger-storm intensity model trained on 62,823 Arkansas station-days (2022–2025) verified against official 25-mile NOAA SPC storm reports. It powers our 0–5 severe risk levels and pink Heeler Sig stronger-storm contours.',
+  },
+  {
     term: 'ASOS / METAR',
     tag: 'Forecast',
     definition:
       'Automated Surface Observing Systems at airports (such as KLIT Little Rock, KSRC Searcy, and KFYV Fayetteville) that report live temperature, dew point, wind, and precipitation used to calibrate our forecasts.',
   },
   {
+    term: 'AzShear (Azimuthal Shear)',
+    tag: 'Radar',
+    definition:
+      'A 1 km NSSL MRMS radar diagnostic measuring tight low-level (0–2 km) storm rotation across multiple Doppler radars simultaneously, helping track spinning supercells and mesocyclones even far from one radar site.',
+  },
+  {
+    term: 'Barometric Pressure (High vs. Low)',
+    tag: 'Forecast',
+    definition:
+      'The weight of the atmosphere above you, measured in inches of mercury (inHg) or millibars (hPa). Rising High Pressure brings sinking air and calmer, clearer skies; falling Low Pressure draws in moisture, clouds, wind, and storm systems.',
+  },
+  {
+    term: 'Base Velocity vs. SRV',
+    tag: 'Radar',
+    definition:
+      'Base Velocity shows raw wind speed moving directly toward (green) or away from (red) a Doppler radar dome. Storm-Relative Velocity (SRV) subtracts the storm’s forward motion so tight low-level tornado rotation stands out unmistakably.',
+  },
+  {
+    term: 'Black Ice & Flash Freeze',
+    tag: 'Winter',
+    definition:
+      'Black ice is a clear, nearly invisible glaze coating bridges, overpasses, and shaded pavement. A Flash Freeze occurs when wet roads from rain or melting snow plunge rapidly below 32°F behind a sharp cold front, turning highways into instant skating rinks.',
+  },
+  {
     term: 'Bow Echo',
     tag: 'Radar',
     definition:
-      'A curved, archer’s-bow-shaped line of thunderstorms on radar pushed forward by a rear-inflow wind jet, often producing widespread damaging straight-line winds (60–80+ mph).',
+      'A curved, archer’s-bow-shaped line of thunderstorms on radar pushed forward by a rear-inflow wind jet, often producing widespread damaging straight-line winds (60–80+ mph) and brief spin-up tornadoes along its leading edge.',
+  },
+  {
+    term: 'Bright Banding (Melting Layer)',
+    tag: 'Radar',
+    definition:
+      'A ring of artificially bright yellow/red radar returns formed where falling snowflakes begin melting and coat themselves in liquid water at the freezing level — making moderate rain or wet snow look heavier on radar than it actually is at ground level.',
   },
   {
     term: 'Burn Ban',
@@ -699,13 +747,31 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'CAPE (Convective Available Potential Energy)',
     tag: 'Severe',
     definition:
-      'Measured in Joules per kilogram (J/kg), the amount of buoyant atmospheric energy available to fuel rising thunderstorm updrafts (< 500 weak, 1,000–2,000 moderate, 2,500+ strong/explosive).',
+      'Storm fuel measured in Joules per kilogram (J/kg) showing how much buoyant atmospheric energy can power rising thunderstorm updrafts (< 500 weak, 1,000–2,000 moderate, 2,500+ strong/explosive).',
   },
   {
     term: 'CC (Correlation Coefficient)',
     tag: 'Radar',
     definition:
       'A Dual-Pol radar product measuring how uniform target shapes are. Pure rain or snow reads 0.97–1.00 (magenta/red); a localized drop below 0.80 (blue/cyan) inside a rotating storm signals lofted tornado debris.',
+  },
+  {
+    term: 'CIN / The Cap (Convective Inhibition)',
+    tag: 'Severe',
+    definition:
+      'A warm lid of air several thousand feet aloft that temporarily suppresses rising storm air. A strong cap can keep a humid day completely dry — or hold back storm fuel until late afternoon when intense supercells erupt rapidly ("breaking the cap").',
+  },
+  {
+    term: 'CME (Coronal Mass Ejection) & Solar Flare (R1–R5)',
+    tag: 'Space & Sky',
+    definition:
+      'Solar flares are bursts of X-ray light reaching Earth in 8 minutes (causing brief HF radio blackouts rated R1–R5), whereas Coronal Mass Ejections (CMEs) are giant magnetized plasma clouds taking 1–4 days to arrive and trigger geomagnetic storms and Northern Lights.',
+  },
+  {
+    term: 'Cold Front, Warm Front & Stationary Front',
+    tag: 'Forecast',
+    definition:
+      'Boundaries between contrasting air masses: Cold fronts wedge under warm air triggering sharp wind shifts, storms, and cooler weather; Warm fronts glide gradually over cool air bringing steady rain/fog then muggy air; Stationary fronts stall and can focus multi-day heavy rain and flooding.',
   },
   {
     term: 'dBZ (Decibels of Reflectivity)',
@@ -726,10 +792,16 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'The temperature at which air reaches 100% saturation and moisture condenses into dew or fog. It is the most reliable gauge of mugginess and thunderstorm moisture (65°F+ humid, 70°F+ oppressive).',
   },
   {
-    term: 'Ensemble Forecast',
-    tag: 'Forecast',
+    term: 'Downburst / Microburst',
+    tag: 'Severe',
     definition:
-      'Running multiple physics/AI models or hundreds of slightly varied simulations (like our 182–203 member 4-center ensemble) to show realistic temperature ranges, forecast confidence, and worst-case rainfall ceilings.',
+      'A sudden column of heavy sinking air inside a thunderstorm that slams into the ground and spreads violently outward, producing localized 60–100+ mph straight-line wind damage often mistaken for a tornado.',
+  },
+  {
+    term: 'Dryline',
+    tag: 'Severe',
+    definition:
+      'A sharp moisture boundary separating hot, desert-dry Plains air from warm, humid Gulf of Mexico air (most common across OK/TX into western Arkansas) that frequently acts as the trigger for afternoon supercell thunderstorms.',
   },
   {
     term: 'ECMWF EC46 & SEAS5 (1-Month & 3-Month Climate Ensembles)',
@@ -738,22 +810,40 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'European sub-seasonal (EC46, 51 members out to 45 days) and seasonal climate (SEAS5, 51 members out to 92 days) ensemble models that power Heeler’s 1-Month and 3-Month Arkansas temperature and precipitation outlooks alongside Official NOAA CPC.',
   },
   {
+    term: 'Enhanced Fujita (EF) Scale (EF0–EF5)',
+    tag: 'Severe',
+    definition:
+      'The official NWS 0–5 tornado intensity scale rated after post-storm damage surveys: EF0 (65–85 mph), EF1 (86–110 mph), EF2 (111–135 mph), EF3 (136–165 mph), EF4 (166–200 mph), and EF5 (>200 mph). EF2+ tornadoes are classified as "Significant / Strong" tornadoes.',
+  },
+  {
+    term: 'Ensemble Forecast',
+    tag: 'Forecast',
+    definition:
+      'Running multiple physics/AI models or hundreds of slightly varied simulations (like our 182–203 member 4-center ensemble) to show realistic temperature ranges, forecast confidence, and high-end rainfall or snow scenarios.',
+  },
+  {
     term: 'ENSO / ONI (El Niño & La Niña)',
     tag: 'Forecast',
     definition:
       'El Niño–Southern Oscillation measured by NOAA CPC’s Oceanic Niño Index (ONI). El Niño (+0.5°C or higher) strengthens the southern jet stream across Arkansas (often wetter/cloudier late winter), while La Niña (−0.5°C or lower) shifts active storm tracks north into the Mid-South/Ohio Valley.',
   },
   {
-    term: 'Key System Day (Long Range)',
-    tag: 'Forecast',
+    term: 'Extended Severe Outlook (Days 4–8)',
+    tag: 'Severe',
     definition:
-      'The highest-signal day inside our Days 6–14 window based on precipitation odds, wintry-member percentage, and temperature departure from normal — automatically highlighted in amber and paired with our 500mb upper-air synoptic map.',
+      'Long-lead severe weather guidance combining official NOAA SPC Day 4–8 outlooks (15% / 30% within 25 miles) with Heeler’s 3-Center Global Severe Consensus (Euro IFS, U.S. GFS, and Canadian GEM) checking overlapping storm fuel (CAPE), wind shear (mph), and Gulf moisture. Uncertainty is much higher past Days 1–3, so track daily model agreement.',
   },
   {
-    term: 'Meteor Shower Radiant & Dark-Sky Window',
-    tag: 'Forecast',
+    term: 'FFRI & LPMM QPF (3 km Flash Flood Guidance)',
+    tag: 'Hydro & Fire',
     definition:
-      'The compass direction and constellation where meteors appear to originate. Heeler scans 15-minute dark-sky intervals (sun below −9°) to compute each shower’s best Arkansas Central Time viewing window accounting for radiant elevation and moonlight.',
+      'NOAA REFS storm-scale flood diagnostics: FFRI (Flash Flood & Intense Rainfall Index) gives the probability that rain exceeds Arkansas local 1–6 hr Flash Flood Guidance; LPMM (Localized Probability-Matched Mean) preserves sharp 3 km downpour peaks without smearing.',
+  },
+  {
+    term: 'Flash Flood vs. River Flood',
+    tag: 'Hydro & Fire',
+    definition:
+      'Flash Flooding develops rapidly within minutes to hours from intense downpours or levee failures (the deadliest U.S. flood hazard — "Turn Around, Don’t Drown"). River Flooding rises and recedes more gradually over days along creeks and major Arkansas rivers like the White, Arkansas, Ouachita, and Red.',
   },
   {
     term: 'Flood Stage (Action / Minor / Moderate / Major)',
@@ -762,10 +852,28 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'Official NOAA river gauge thresholds showing when rising water nears bankfull (Action), floods lowlands and roads (Minor), threatens homes/structures (Moderate), or causes life-threatening flooding (Major).',
   },
   {
+    term: 'Freezing Drizzle vs. Freezing Rain',
+    tag: 'Winter',
+    definition:
+      'Freezing drizzle falls as fine mist-sized droplets from shallow low clouds that glaze bridges and overpasses with thin black ice even when radar looks nearly clear; freezing rain falls as heavier drops that rapidly coat power lines and tree limbs in heavy ice.',
+  },
+  {
     term: 'Freezing Rain vs. Sleet',
     tag: 'Winter',
     definition:
-      'Freezing rain falls as liquid drops that freeze on contact with sub-freezing roads, trees, and power lines (creating glaze ice). Sleet refreezes into small bouncing ice pellets before hitting the ground.',
+      'Freezing rain falls as liquid drops that freeze on contact with sub-freezing roads, trees, and power lines (creating heavy glaze ice). Sleet refreezes into small bouncing ice pellets before hitting the ground.',
+  },
+  {
+    term: 'Front-Aware Kalman Bias Filter (0–12 hr)',
+    tag: 'Forecast',
+    definition:
+      'A short-range assimilation filter that blends live station temperature error smoothly across the next 12 hours using exponential decay — and automatically resets to 15% whenever a modeled cold front, wind shift (≥ 60°), or pressure jump approaches so pre-frontal warmth never contaminates post-frontal temperatures.',
+  },
+  {
+    term: 'Geomagnetic Storm (G1–G5) & Kp Index',
+    tag: 'Space & Sky',
+    definition:
+      'NOAA’s 0–9 planetary magnetic disturbance scale (Kp) and G1 (Minor) to G5 (Extreme) storm ratings. Arkansas typically needs Kp 7+ (G3 Strong to G4 Severe) and clear dark northern horizons to glimpse the Northern Lights (Aurora Borealis).',
   },
   {
     term: 'GOES-19 Satellite & GLM Total Lightning',
@@ -786,28 +894,22 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'NWS/CDC HeatRisk (0 Little/None to 4 Extreme) measures cumulative heat-health danger including lack of overnight cooling. WBGT measures real heat stress in direct sunlight by combining temperature, humidity, wind, and sun angle.',
   },
   {
-    term: 'HSLC (High-Shear, Low-CAPE) & SRH (Storm-Relative Helicity)',
+    term: 'Heeler 0–5 Severe Risk Scale',
     tag: 'Severe',
     definition:
-      'Common in Arkansas cool-season and overnight storms: even when CAPE looks modest (200–800 J/kg), strong low-level wind shear (0–1 km SRH ≥ 200 m²/s²) can spin up fast-moving tornadoes.',
+      'Heeler’s town-level 0–5 severe risk ladder (0 None, 1 Marginal, 2 Slight, 3 Enhanced, 4 Moderate, 5 High) aligned 1-to-1 with Official NOAA SPC probability thresholds so you can compare Heeler and Official NWS SPC apples-to-apples on the exact same scale.',
   },
   {
-    term: 'Impact-Based Warning (IBW) Emergency & PDS Tags',
+    term: 'Heeler Sig (Stronger-Storm Zone)',
     tag: 'Severe',
     definition:
-      'Highest-tier NWS warning designations: Tornado Emergency & Flash Flood Emergency (Catastrophic life threat), Destructive Severe Thunderstorm (80+ mph wind or 2.75"+ baseball hail), and PDS (Particularly Dangerous Situation) Watches.',
+      'Shown as an electric-pink dash-dot outline on Severe maps and a "Sig" badge on town cards, Heeler Sig highlights where Arkansas Severe ML v2 detects elevated potential for high-end hazards — EF2+ tornadoes, 75+ mph wind gusts, or 2"+ hail — independently of the 0–5 probability level.',
   },
   {
-    term: 'SPC Fire Weather Outlook (Elevated / Critical / Extreme)',
-    tag: 'Hydro & Fire',
+    term: 'High-End Scenario (p90 / 1-in-10)',
+    tag: 'Forecast',
     definition:
-      'Official Storm Prediction Center Day 1–2 outlooks identifying where dry vegetation combines with sustained gusty winds and low humidity (or dry lightning) to drive rapid wildfire spread.',
-  },
-  {
-    term: 'WSSI (Winter Storm Severity Index)',
-    tag: 'Winter',
-    definition:
-      'NOAA Weather Prediction Center Day 1–3 impact scale (Minor, Moderate, Major, Extreme) translating snow load, ice weight, and blowing snow into expected road, tree, and power disruptions.',
+      'The 90th-percentile outcome across our ensemble runs — meaning roughly 1 in 10 simulations go higher. It gives a realistic upper bound for rain or snow planning without sensationalizing a lone 1-in-200 extreme outlier.',
   },
   {
     term: 'Hook Echo',
@@ -816,10 +918,52 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'A curved, hook-like appendage on the southwest flank of a supercell thunderstorm on Base Reflectivity, marking the storm’s rotating mesocyclone and prime tornado area.',
   },
   {
+    term: 'HSLC (High-Shear, Low-CAPE) & SRH (Storm-Relative Helicity)',
+    tag: 'Severe',
+    definition:
+      'Common in Arkansas cool-season and overnight storms: even when storm fuel (CAPE) looks modest (200–800 J/kg), strong low-level wind twist (0–1 km SRH ≥ 200 m²/s²) can spin up fast-moving tornadoes with short warning lead times.',
+  },
+  {
+    term: 'Impact-Based Warning (IBW) Emergency & PDS Tags',
+    tag: 'Severe',
+    definition:
+      'Highest-tier NWS warning designations: Tornado Emergency & Flash Flood Emergency (Catastrophic life threat), Destructive Severe Thunderstorm (80+ mph wind or 2.75"+ baseball hail), Considerable Severe (70+ mph wind or 1.75"+ hail), and PDS (Particularly Dangerous Situation) Watches/Warnings.',
+  },
+  {
+    term: 'Jet Stream (500 mb / 250 mb Steering Flow)',
+    tag: 'Forecast',
+    definition:
+      'Fast rivers of upper-level air (80–180 mph) steering storm systems across North America and separating Arctic cold from warm Gulf air. Southward dips (Troughs) bring unsettled, cooler, or stormy weather; northward bulges (Ridges) favor drier, warmer weather.',
+  },
+  {
+    term: 'Key System Day (Long Range)',
+    tag: 'Forecast',
+    definition:
+      'The highest-signal day inside our Days 6–14 window based on precipitation odds, wintry-member percentage, and temperature departure from normal — automatically highlighted in amber and paired with our 500mb upper-air steering map.',
+  },
+  {
+    term: 'LLJ (Low-Level Jet)',
+    tag: 'Severe',
+    definition:
+      'A fast stream of warm, humid Gulf air surging 3,000–5,000 feet above the ground at 40–70+ mph. It often strengthens after sunset across Arkansas, fueling overnight thunderstorms and boosting low-level tornado wind shear.',
+  },
+  {
+    term: 'Long-Range Confidence (High / Medium / Low)',
+    tag: 'Forecast',
+    definition:
+      'Plain-English translation of how tightly our 203 global forecast runs agree 6–14 days out: High Confidence (±2–4°F temperature spread), Medium Confidence (±5–7°F), and Low Confidence (±8°F+ — expect daily refinements).',
+  },
+  {
     term: 'MAE (Mean Absolute Error)',
     tag: 'Forecast',
     definition:
       'The average miss in degrees Fahrenheit shown on Heeler’s Accuracy Scorecard comparing forecasted highs and lows against official Arkansas ASOS observations (lower is more accurate).',
+  },
+  {
+    term: 'MESH (Maximum Estimated Size of Hail)',
+    tag: 'Radar',
+    definition:
+      'A 1 km NSSL MRMS multi-radar estimate of peak hailstone diameter (in inches) falling inside a thunderstorm core, updated every 2 minutes and used alongside official storm reports to verify Arkansas hail threats.',
   },
   {
     term: 'Mesocyclone',
@@ -828,34 +972,16 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'A deep, persistently rotating updraft (typically 2–6 miles wide) inside a supercell thunderstorm — visible on Velocity/SRV radar as a bright green-touching-red rotation couplet.',
   },
   {
-    term: 'NOAA REFS (3 km Storm-Scale Ensemble)',
+    term: 'Mesoscale Discussion (MD)',
     tag: 'Severe',
     definition:
-      'NOAA’s operational 14-member, 3 km storm-scale ensemble (the 2026 next-generation successor to HREF) running every 6 hours out to 60 hours. Resolves individual rotating supercells, flash-flood rain bands, and heavy winter snow bands across Arkansas.',
+      'Short-fuse technical updates issued by NOAA’s Storm Prediction Center 1–3 hours ahead of a Watch or severe storm surge, outlining the exact corridor of concern and the percentage likelihood that a new Tornado or Severe Thunderstorm Watch will be issued.',
   },
   {
-    term: 'Updraft Helicity (UH >25 / >75 / >150 m²/s²)',
-    tag: 'Severe',
+    term: 'Meteor Shower Radiant & Dark-Sky Window',
+    tag: 'Space & Sky',
     definition:
-      'A 3 km NOAA REFS measure of rotating thunderstorm updrafts (2–5 km altitude). UH >25 flags rotating strong storms, UH >75 marks prime supercell tornado/large-hail corridors, and UH >150 signals intense long-track supercell potential.',
-  },
-  {
-    term: 'FFRI & LPMM QPF (3 km Flash Flood Guidance)',
-    tag: 'Hydro & Fire',
-    definition:
-      'NOAA REFS storm-scale flood diagnostics: FFRI (Flash Flood & Intense Rainfall Index) gives the probability that rain exceeds Arkansas local 1–6 hr Flash Flood Guidance; LPMM (Localized Probability-Matched Mean) preserves sharp 3 km downpour peaks without smearing.',
-  },
-  {
-    term: 'NEXRAD (WSR-88D)',
-    tag: 'Radar',
-    definition:
-      'NOAA’s network of high-resolution Doppler weather radars. Arkansas and its 50-mile buffer are covered by KLZK (Little Rock), KSRX (Fort Smith), KNQA (Memphis), KSHV (Shreveport), KSGF (Springfield), KDGX (Jackson), and KPAH (Paducah).',
-  },
-  {
-    term: 'Outflow Boundary (Gust Front)',
-    tag: 'Severe',
-    definition:
-      'A cool pool of air surging outward from a thunderstorm’s downdraft. Often visible as a thin faint line on radar, it brings sudden gusty winds and can trigger new thunderstorms.',
+      'The compass direction and constellation where meteors appear to stream from. Heeler scans 15-minute dark-sky intervals (sun below −9°) to compute each shower’s best Arkansas Central Time viewing window accounting for radiant elevation and moonlight.',
   },
   {
     term: 'ML-MOS v4 (Quantile Machine Learning Model Output Statistics)',
@@ -864,34 +990,64 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'Heeler Weather Network’s custom 4-year Arkansas LightGBM bias-correction & quantile uncertainty engine trained on 321,141 hourly Arkansas METARs and 1 km USGS terrain data. It sharpens daily High/Low temperatures, calibrates p10/p90 forecast range widths, refines hourly temps, dewpoints/RH, and wind gusts, and improves Arkansas winter freezing-rain/sleet/snow classification.',
   },
   {
-    term: 'Front-Aware Kalman Bias Filter (0–12 hr)',
+    term: 'Moon Phase & Illumination (%)',
+    tag: 'Space & Sky',
+    definition:
+      'The sunlit fraction of the Moon visible from Earth across its 29.5-day cycle (New → First Quarter → Full → Last Quarter). Darker moon phases (< 25% lit) dramatically improve Arkansas stargazing, aurora visibility, and meteor shower counts.',
+  },
+  {
+    term: 'NEXRAD (WSR-88D)',
+    tag: 'Radar',
+    definition:
+      'NOAA’s network of high-resolution Doppler weather radars. Arkansas and its 50-mile buffer are covered by KLZK (Little Rock), KSRX (Fort Smith), KNQA (Memphis), KSHV (Shreveport), KSGF (Springfield), KDGX (Jackson), and KPAH (Paducah).',
+  },
+  {
+    term: 'NOAA CPC (Climate Prediction Center)',
     tag: 'Forecast',
     definition:
-      'A short-range assimilation filter that blends live station temperature error smoothly across the next 12 hours using exponential decay — and automatically resets to 15% whenever a modeled cold front, wind shift (≥ 60°), or pressure jump approaches so pre-frontal warmth never contaminates post-frontal temperatures.',
+      'The official NOAA division issuing 6–10 Day, 8–14 Day, 1-Month, and 3-Month U.S. temperature and precipitation probability outlooks (odds of warmer/cooler or wetter/drier than typical), displayed side-by-side with Heeler’s 203-run ensemble.',
   },
   {
-    term: 'Warm Nose (925/850/700 hPa Freezing Rain vs. Sleet)',
-    tag: 'Winter',
-    definition:
-      'A layer of above-freezing air aloft overriding sub-freezing air at the surface — the classic Arkansas Fall Line ice-storm setup. Heeler pulls 925/850/700 hPa temperatures directly from ECMWF IFS 0.25° Open Data and KLZK/KSGF/KSHV weather balloons to distinguish Freezing Rain (shallow cold air) from Sleet (deep refreezing layer) and Snow (sub-freezing column).',
-  },
-  {
-    term: 'Snowpack Albedo & Dry-Soil Bust Physics',
+    term: 'NOAA NBM v4.3 (National Blend of Models)',
     tag: 'Forecast',
     definition:
-      'Two of Arkansas’s biggest forecast bust traps: fresh snowpack (≥ 1") reflects sunlight and radiates heat fiercely on calm clear nights (dropping valley lows 3–7°F below raw models), while dry topsoil during April–October flash droughts diverts solar energy from evaporation into sensible heat (pushing sunny highs 1.5–3°F hotter). Heeler ingests live 3 km HRRR & RRFS snow depth (SNOD) and topsoil moisture (MSTAV/SOILW) to correct both automatically.',
+      'NOAA’s operational 2.5 km multi-model statistical forecast blend combining U.S., European, and Canadian models. Heeler ingests NBM v4.3 directly from AWS S3 for true 12-hour continuous High/Low anchors and hourly temperature/rain curves.',
   },
   {
-    term: '15-Minute HRRR Sub-Hourly Storm Tracker',
+    term: 'NOAA REFS (3 km Storm-Scale Ensemble)',
     tag: 'Severe',
     definition:
-      'Direct AWS S3 extraction of NOAA HRRR 3 km wrfsubhf 15-minute slices (+15m to +6h) tracking composite reflectivity, surface gusts, 15-minute rainfall bursts, and sharp outflow temperature drops so squall lines and supercells get 15-minute arrival and clearing windows instead of coarse hourly estimates.',
+      'NOAA’s operational 14-member, 3 km storm-scale ensemble (the 2026 next-generation successor to HREF) running every 6 hours out to 60 hours. Resolves individual rotating supercells, flash-flood rain bands, and heavy winter snow bands across Arkansas.',
   },
   {
     term: 'NOAA RRFS 3 km & ECMWF AIFS 0.25°',
     tag: 'Forecast',
     definition:
-      'Next-generation zero-quota operational guidance ingested directly via GRIB2 byte ranges: NOAA RRFS 3 km CONUS is NOAA’s next-generation storm-scale replacement for HRRR/NAM-Nest (anchoring Days 0–2 alongside NBM v4.3 and HRRR), while ECMWF AIFS 0.25° is the European Centre’s Graph-Neural-Network AI model anchoring Days 2–7 synoptic trends.',
+      'Next-generation zero-quota operational guidance ingested directly via GRIB2 byte ranges: NOAA RRFS 3 km CONUS is NOAA’s next-generation storm-scale replacement for HRRR/NAM-Nest (anchoring Days 0–2 alongside NBM v4.3 and HRRR), while ECMWF AIFS 0.25° is the European Centre’s Graph-Neural-Network AI model anchoring Days 2–7 trends.',
+  },
+  {
+    term: 'NOAA RTMA (2.5 km Real-Time Mesoscale Analysis)',
+    tag: 'Forecast',
+    definition:
+      'NOAA’s hourly 2.5 km high-resolution surface temperature and dewpoint terrain analysis. Heeler ingests live RTMA grids directly from AWS S3 to sharpen rural valley and ridge temperatures between Arkansas airports.',
+  },
+  {
+    term: 'NSSL MRMS (1 km Multi-Radar Multi-Sensor)',
+    tag: 'Radar',
+    definition:
+      'NOAA/NSSL’s 2-minute 1 km nationwide mosaic blending every Doppler radar, satellite, and rain gauge into seamless products — powering Heeler’s live hail size (MESH), low-level rotation (AzShear), AI Future Radar, and 24-hour rainfall verification.',
+  },
+  {
+    term: 'NWS CIG1 / CIG2 / CIG3 (Stronger-Storm Zone / Hatched)',
+    tag: 'Severe',
+    definition:
+      'Official NOAA SPC Conditional Intensity Groups (shown as a crisp white-dotted outline on Heeler’s Severe maps, replacing the legacy "Hatched" label in 2026). They flag where atmospheric ingredients support stronger hazards (EF2+ tornadoes, 75+ mph winds, or 2"+ hail) if storms develop.',
+  },
+  {
+    term: 'Outflow Boundary (Gust Front)',
+    tag: 'Severe',
+    definition:
+      'A cool pool of air surging outward from a thunderstorm’s downdraft. Often visible as a thin faint line on radar, it brings sudden gusty winds and can trigger new thunderstorms.',
   },
   {
     term: 'PoP (Probability of Precipitation)',
@@ -900,16 +1056,70 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'The official NWS probability (Confidence × Area Covered) that at least 0.01" of measurable rain or melted snow will fall at any specific point during the forecast window.',
   },
   {
+    term: 'PWAT (Precipitable Water)',
+    tag: 'Hydro & Fire',
+    definition:
+      'The total liquid depth (in inches) if all water vapor in a column of air above you condensed at once. In Arkansas, PWAT values above 1.8"–2.2" signal tropical-grade moisture capable of extreme flash-flood downpours.',
+  },
+  {
+    term: 'QLCS (Quasi-Linear Convective System / Squall Line)',
+    tag: 'Severe',
+    definition:
+      'A continuous line of thunderstorms producing damaging straight-line winds and brief, fast-moving spin-up tornadoes along bowing line segments — especially common in Arkansas fall, winter, and overnight storm systems.',
+  },
+  {
     term: 'QPF (Quantitative Precipitation Forecast)',
     tag: 'Forecast',
     definition:
       'Forecasted total liquid precipitation (in inches) expected over a set timeframe such as 1-Day (24h), 3-Day (72h), or 7-Day.',
   },
   {
+    term: 'Radar Beam Height & Overshooting',
+    tag: 'Radar',
+    definition:
+      'Because the Earth curves downward while radar beams tilt upward (0.5°+), a Doppler beam climbs to 7,000–12,000+ feet above ground 80–100 miles away — meaning low-level tornado rotation can hide beneath the beam. Heeler’s Live Radar cursor HUD displays exact beam height in feet AGL.',
+  },
+  {
+    term: 'Red Flag Warning',
+    tag: 'Hydro & Fire',
+    definition:
+      'An official National Weather Service warning signaling imminent or ongoing critical fire weather (low humidity + gusty winds + dry fuels) where any spark or escaped burn can rapidly erupt into a dangerous wildfire.',
+  },
+  {
     term: 'Relative Humidity (RH)',
     tag: 'Forecast',
     definition:
       'The percentage of moisture currently held in the air compared to the maximum possible at that exact temperature. Because warm air holds far more water than cold air, RH swings widely between morning and afternoon.',
+  },
+  {
+    term: 'Shelf Cloud vs. Wall Cloud',
+    tag: 'Severe',
+    definition:
+      'A Shelf Cloud is a wide, smooth horizontal wedge along the leading edge of a thunderstorm’s cool gust front (signals strong straight-line winds, rarely tornadoes). A Wall Cloud is a localized, often rotating lowering beneath a storm’s rain-free updraft base where tornadoes develop.',
+  },
+  {
+    term: 'Snow-to-Liquid Ratio (SLR)',
+    tag: 'Winter',
+    definition:
+      'How many inches of snow accumulate from 1 inch of melted liquid water. Classic wet Arkansas snow averages roughly 8:1 to 10:1 (heavier on tree limbs), while dry Arctic powder can reach 15:1 or higher.',
+  },
+  {
+    term: 'Snowpack Albedo & Dry-Soil Bust Physics',
+    tag: 'Forecast',
+    definition:
+      'Two of Arkansas’s biggest forecast bust traps: fresh snowpack (≥ 1") reflects sunlight and radiates heat fiercely on calm clear nights (dropping valley lows 3–7°F below raw models), while dry topsoil during April–October flash droughts pushes sunny highs 1.5–3°F hotter. Heeler ingests live 3 km HRRR & RRFS snow depth and topsoil moisture to correct both automatically.',
+  },
+  {
+    term: 'Solar Wind & Bz (Southward Magnetic Field)',
+    tag: 'Space & Sky',
+    definition:
+      'The continuous stream of charged particles flowing off the Sun (typically 300–450 km/s; 600+ km/s during storms). When its vertical magnetic component (Bz) turns strongly Southward (negative, e.g., −10 nT or lower), Earth’s magnetic shield opens and channels energy into brighter Northern Lights.',
+  },
+  {
+    term: 'SPC Fire Weather Outlook (Elevated / Critical / Extreme)',
+    tag: 'Hydro & Fire',
+    definition:
+      'Official Storm Prediction Center Day 1–2 outlooks identifying where dry vegetation combines with sustained gusty winds and low humidity (or dry lightning) to drive rapid wildfire spread.',
   },
   {
     term: 'SRV (Storm-Relative Velocity)',
@@ -930,6 +1140,18 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'Also called a "debris ball" — a high-confidence radar confirmation of an active tornado on the ground where a tight Velocity/SRV rotation couplet overlaps a sharp drop in Correlation Coefficient (CC < 0.80).',
   },
   {
+    term: 'Temperature Inversion (Thermal Belt & Valley Fog)',
+    tag: 'Forecast',
+    definition:
+      'When calm, clear nights allow dense cold air to drain into Ozark and Ouachita river valleys and hollows while nearby hilltops stay 5–12°F warmer — trapping dense morning valley fog and localized frost pockets.',
+  },
+  {
+    term: 'Updraft Helicity (UH >25 / >75 / >150 m²/s²)',
+    tag: 'Severe',
+    definition:
+      'A 3 km NOAA REFS measure of rotating thunderstorm updrafts (2–5 km altitude). UH >25 flags rotating strong storms, UH >75 marks prime supercell tornado/large-hail corridors, and UH >150 signals intense long-track supercell potential.',
+  },
+  {
     term: 'USDM (U.S. Drought Monitor D0–D4)',
     tag: 'Hydro & Fire',
     definition:
@@ -942,10 +1164,34 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'A 0–11+ scale indicating peak solar ultraviolet radiation strength at midday: 0–2 Low, 3–5 Moderate, 6–7 High, 8–10 Very High, and 11+ Extreme.',
   },
   {
+    term: 'Warm Nose (925/850/700 hPa Freezing Rain vs. Sleet)',
+    tag: 'Winter',
+    definition:
+      'A layer of above-freezing air aloft overriding sub-freezing air at the surface — the classic Arkansas Fall Line ice-storm setup. Heeler pulls 925/850/700 hPa temperatures directly from ECMWF IFS 0.25° Open Data and KLZK/KSGF/KSHV weather balloons to distinguish Freezing Rain (shallow cold air) from Sleet (deep refreezing layer) and Snow (sub-freezing column).',
+  },
+  {
+    term: 'Watch vs. Warning vs. Advisory',
+    tag: 'Severe',
+    definition:
+      'Watch = weather ingredients are favorable (prepare and stay alert); Advisory = nuisance or travel hazard (use extra caution); Warning = life-threatening weather is occurring or imminent right now (take immediate protective shelter).',
+  },
+  {
     term: 'Wind Shear',
     tag: 'Severe',
     definition:
       'Changes in wind speed and/or direction with height in the atmosphere. Strong vertical wind shear tilts thunderstorm updrafts so storms last longer and can develop rotation.',
+  },
+  {
+    term: 'WPC ERO (Excessive Rainfall Outlook)',
+    tag: 'Hydro & Fire',
+    definition:
+      'Official NOAA Weather Prediction Center Day 1–3 flash-flood outlook (Level 1/4 Marginal to Level 4/4 High) identifying where intense rainfall rates are likely to exceed local flash-flood thresholds.',
+  },
+  {
+    term: 'WSSI (Winter Storm Severity Index)',
+    tag: 'Winter',
+    definition:
+      'NOAA Weather Prediction Center Day 1–3 impact scale (Minor, Moderate, Major, Extreme) translating snow load, ice weight, and blowing snow into expected road, tree, and power disruptions.',
   },
   {
     term: 'ZDR (Differential Reflectivity)',
@@ -1741,7 +1987,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
               type="text"
               value={glossaryQuery}
               onChange={(e) => setGlossaryQuery(e.target.value)}
-              placeholder="Search terms (e.g. CAPE, QPF, Sleet)..."
+              placeholder="Search terms (e.g. Heeler Sig, CAPE, Black Ice)..."
               aria-label="Filter weather glossary terms"
               className="w-full bg-transparent text-xs text-[#1f1d1a] dark:text-[#f5f2eb] placeholder-[#8c8477] dark:placeholder-[#7d7971] focus:outline-none"
             />
@@ -1760,7 +2006,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
 
         {/* Category Filter Pills */}
         <div className="flex flex-wrap items-center gap-1.5">
-          {['All', 'Forecast', 'Radar', 'Severe', 'Winter', 'Hydro & Fire'].map((cat) => (
+          {['All', 'Forecast', 'Radar', 'Severe', 'Winter', 'Hydro & Fire', 'Space & Sky'].map((cat) => (
             <button
               key={cat}
               type="button"
