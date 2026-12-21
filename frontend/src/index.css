@@ -162,6 +162,10 @@ html.ui-editorial.theme-medium .heeler-osm-dark {
   filter: invert(100%) hue-rotate(180deg) brightness(116%) contrast(82%) saturate(26%);
 }
 
+html.ui-editorial.theme-medium .heeler-osm-dark-mono {
+  filter: invert(100%) hue-rotate(180deg) grayscale(100%) brightness(92%) contrast(94%);
+}
+
 /* Warm morning-linen light palette */
 html.ui-editorial:not(.dark) body {
   background-color: #f6f3ec;
@@ -234,6 +238,15 @@ html.ui-editorial:not(.dark) .leaflet-container {
 
 .heeler-osm-light {
   filter: saturate(28%) brightness(102%) contrast(96%);
+}
+
+/* Strictly neutral monochrome basemap for Severe maps so green forests/roads never muddy risk colors */
+.heeler-osm-dark-mono {
+  filter: invert(100%) hue-rotate(180deg) grayscale(100%) brightness(78%) contrast(102%);
+}
+
+.heeler-osm-light-mono {
+  filter: grayscale(100%) brightness(104%) contrast(92%);
 }
 
 .heeler-tooltip {
