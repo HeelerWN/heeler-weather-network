@@ -2844,8 +2844,11 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
     now_ct = dt.datetime.now(CT)
     now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
     today_str = now_ct.strftime("%Y-%m-%d")
+    is_outlook_tick = (now_ct.minute % 5 == 0)
 
-    # 1. Urgent High-Impact NWS Alerts (highest priority, sorted Warning > Watch before picking!)
+    # 1. Urgent High-Impact NWS Warnings (checked EVERY 1 minute, up to 3 simultaneous warnings/tick!)
+    #    Non-warning alerts (e.g. Tornado Watch) remain on the regular 5-minute tick (max 1/tick);
+    #    Severe Thunderstorm Watches remain excluded per is_high_impact_ar_alert.
     try:
         alerts_resp = http_get_json(f"{API_BASE}/api/alerts", 15)
         alerts = alerts_resp.get("alerts") if isinstance(alerts_resp, dict) else []
@@ -2861,6 +2864,8 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
                 return (3, 0 if a.get("is_pds") else 1)
             return (4, 0)
 
+        warnings_posted = 0
+        non_warning_posted = False
         for al in sorted(alerts or [], key=_alert_sort_key):
             aid = str(al.get("id") or "")
             if not aid or aid in state.get("posted_alert_ids", {}):
@@ -2868,6 +2873,14 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
             if not is_high_impact_ar_alert(al):
                 continue
             ev_lower = str(al.get("event") or "").lower()
+            is_warning = ("warning" in ev_lower) or bool(al.get("is_emergency"))
+            if is_warning:
+                if warnings_posted >= 3:
+                    continue
+            else:
+                # Apply the 1-min fast path & multi-post burst to Warnings ONLY
+                if (not is_outlook_tick) or non_warning_posted or warnings_posted > 0:
+                    continue
             area_key = f"{ev_lower[:24]}:{str(al.get('area_desc') or 'ar')[:48]}"
             last_cty = float(state.get("last_alert_county_ts", {}).get(area_key, 0))
             is_urgent_tor = "tornado warning" in ev_lower or bool(al.get("is_emergency"))
@@ -2878,11 +2891,19 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
                 state.setdefault("posted_alert_ids", {})[aid] = now_ts
                 state.setdefault("last_alert_county_ts", {})[area_key] = now_ts
                 save_state(state)  # Persist immediately so a later timeout can never double-post
-                break  # Max 1 alert post per 5-min tick so feed stays clean
+                if is_warning:
+                    warnings_posted += 1
+                else:
+                    non_warning_posted = True
     except Exception as exc:
         print(f"[fb-poster] Alert check error: {exc}", file=sys.stderr)
 
-    # Cap non-alert posts to 1 per 5-min daemon tick so one tick never exceeds systemd TimeoutStartSec
+    # Routine outlooks (Morning, Severe, Long-Range, Santa) stay on the exact 5-minute cadence
+    # so 1-minute warning checks add near-zero CPU/LLM load during quiet weather.
+    if not is_outlook_tick:
+        return
+
+    # Cap non-alert posts to 1 per 5-min outlook tick so one tick never exceeds systemd TimeoutStartSec
     non_alert_posted = False
 
     # 2. Daily Morning Briefing (6:25 AM – 8:30 AM Central, strictly once/day)
