@@ -2311,13 +2311,47 @@ def _active_convective_base_date() -> dt.date:
     return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=10)).date()
 
 
+def _severe_has_sig_zone(payload_c: dict[str, Any]) -> bool:
+    storm_env = payload_c.get("storm_environment") or {}
+    if any(bool(h) for h in (storm_env.get("significant_hazards") or [])):
+        return True
+    ar_pts = [p for p in (payload_c.get("points") or []) if p.get("in_arkansas", True)]
+    return any(
+        max(int(p.get("tornado_sig") or 0), int(p.get("wind_sig") or 0), int(p.get("hail_sig") or 0)) >= 1
+        for p in ar_pts
+    )
+
+
 def compute_severe_coarse_sig(cand: tuple[int, str, dict[str, Any], bool, str]) -> str:
     rank, _sig, payload_c, is_ext_c, mode_lbl = cand
     if is_ext_c:
         return f"ext:{payload_c.get('date')}:r{rank}"
     day_num = int(payload_c.get("outlook_day") or (3 if "3" in mode_lbl else 2 if "2" in mode_lbl else 1))
     target_d = _active_convective_base_date() + dt.timedelta(days=day_num - 1)
-    return f"d{day_num}:{target_d.isoformat()}:r{rank}"
+    sig_flag = 1 if _severe_has_sig_zone(payload_c) else 0
+    return f"d{day_num}:{target_d.isoformat()}:r{rank}:s{sig_flag}"
+
+
+def _last_non_alert_post_ts(state: dict[str, Any]) -> float:
+    """Most recent UTC timestamp of any non-alert post (morning, severe, longrange, santa)."""
+    best = max(
+        float(state.get("last_morning_ts") or 0),
+        float(state.get("last_severe_ts") or 0),
+        float(state.get("last_longrange_ts") or 0),
+    )
+    for rec in state.get("recent_posts") or []:
+        if rec.get("kind") == "alert":
+            continue
+        raw_ts = str(rec.get("ts") or "").strip()
+        if not raw_ts:
+            continue
+        try:
+            ts_val = dt.datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).timestamp()
+            if ts_val > best:
+                best = ts_val
+        except Exception:
+            pass
+    return best
 
 
 def evaluate_severe_candidate() -> tuple[int, str, dict[str, Any], bool, str] | None:
@@ -2575,35 +2609,37 @@ def build_alert_post(alert: dict[str, Any]) -> tuple[str, Path]:
     return ai_text, img_path
 
 
-def evaluate_longrange_candidate() -> tuple[dict[str, Any], int] | None:
+def evaluate_longrange_candidate() -> tuple[dict[str, Any], int, bool] | None:
     lr = http_get_json(f"{API_BASE}/api/long-range", 30)
     snow = lr.get("snow_potential") or {}
     snow_dust = int(snow.get("max_dusting_prob_pct") or 0)
     snow_1in = int(snow.get("max_1in_prob_pct") or 0)
     has_strong_snow = snow_dust >= 30 or snow_1in >= 15
+    has_holiday = bool(lr.get("special_event") or lr.get("special_events"))
+    is_active_event = has_strong_snow or has_holiday
     has_pattern = (
-        bool(lr.get("special_event"))
+        has_holiday
         or int(lr.get("hazard_signal_pct") or 0) >= 45
         or int(lr.get("temp_trend_pct") or 0) >= 65
         or int(lr.get("precip_signal_pct") or 0) >= 65
     )
     if not (has_strong_snow or has_pattern):
         return None
-    return lr, snow_dust
+    return lr, snow_dust, is_active_event
 
 
 def build_longrange_post(
     force_preview: bool = False,
-    precomputed: tuple[dict[str, Any], int] | None = None,
+    precomputed: tuple[dict[str, Any], int, bool] | tuple[dict[str, Any], int] | None = None,
 ) -> tuple[str, Path, int] | None:
     if precomputed is not None:
-        lr, snow_dust = precomputed
+        lr, snow_dust = precomputed[0], precomputed[1]
         snow = lr.get("snow_potential") or {}
         snow_1in = int(snow.get("max_1in_prob_pct") or 0)
     else:
         cand = evaluate_longrange_candidate()
         if cand is not None:
-            lr, snow_dust = cand
+            lr, snow_dust = cand[0], cand[1]
             snow = lr.get("snow_potential") or {}
             snow_1in = int(snow.get("max_1in_prob_pct") or 0)
         elif force_preview:
@@ -2861,25 +2897,62 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
             msg, img = build_morning_post()
             if deliver(cfg, state, "morning", msg, img, dry_run=False):
                 state["last_morning_date"] = today_str
+                state["last_morning_ts"] = now_ts
                 save_state(state)
                 non_alert_posted = True
         except Exception as exc:
             print(f"[fb-poster] Morning post error: {exc}", file=sys.stderr)
 
-    # 3. Severe Weather Outlook (enforce quiet hours 9 AM–9 PM CT for Days 2–8 & 24h cooldown on Days 4–8!)
+    # 3. Severe Weather Outlook:
+    #    - Day 1 Enhanced+ (3/5+): 24/7 anytime, zero spacing delay
+    #    - Day 1 Slight (2/5): 8:00 AM–9:59 PM CT + allows 1 automatic afternoon pre-storm refresh (1–6:59 PM CT, >=6.5h after morning Day 1 post)
+    #    - Routine Days 2–8: 9:00 AM–9:59 PM CT, spaced >=2.5h after Morning/other non-alert posts (unless SPC tier or Stronger-Storm Zone upgraded!)
+    #    - Stronger-Storm Zone (SPC CIG or Heeler Sig) is encoded in coarse_sig (:s0/:s1) so newly added Sig zones fire an immediate update.
     if not non_alert_posted:
         try:
             cand = evaluate_severe_candidate()
             if cand is not None:
-                rank, sig, payload_c, is_ext_c, _ = cand
-                # Never post routine Days 2–8 severe outlooks at midnight/4 AM CT! (Day 1 Enhanced+ may post anytime)
-                quiet_ok = (8 <= now_ct.hour <= 21) or (not is_ext_c and str(payload_c.get("outlook_day")) == "1" and rank >= 3)
+                rank, sig, payload_c, is_ext_c, mode_lbl = cand
+                is_day1 = (not is_ext_c) and (str(payload_c.get("outlook_day") or "") == "1" or "day 1" in mode_lbl.lower())
+                is_day1_urgent = is_day1 and rank >= 3
                 elapsed = now_ts - float(state.get("last_severe_ts", 0))
+                since_any_non_alert = now_ts - _last_non_alert_post_ts(state)
                 min_cd = 24 * 3600 if is_ext_c else 6 * 3600
-                upgraded = rank > int(state.get("last_severe_rank", 0))
-                # Use coarse signature with exact target date (not volatile 5% wobble or dateless d1:r2)
+
                 coarse_sig = compute_severe_coarse_sig(cand)
-                if quiet_ok and (elapsed >= min_cd or upgraded) and coarse_sig != state.get("last_severe_sig"):
+                prev_sig = str(state.get("last_severe_sig") or "")
+                sig_base = coarse_sig.rsplit(":s", 1)[0] if ":s" in coarse_sig else coarse_sig
+                # Treat legacy pre-":s" signatures (e.g. "d2:2026-12-22:r2") as matching so upgrade never double-posts an already-posted day
+                same_sig = (coarse_sig == prev_sig) or (prev_sig == sig_base)
+                sig_upgraded = coarse_sig.endswith(":s1") and prev_sig == f"{sig_base}:s0"
+                rank_upgraded = rank > int(state.get("last_severe_rank", 0))
+                upgraded_any = rank_upgraded or sig_upgraded
+
+                target_d_iso = (_active_convective_base_date()).isoformat()
+                day1_afternoon_refresh = (
+                    is_day1
+                    and (13 <= now_ct.hour <= 18)
+                    and (elapsed >= 6.5 * 3600)
+                    and (state.get("last_day1_afternoon_date") != target_d_iso)
+                    and prev_sig.startswith(f"d1:{target_d_iso}:")
+                )
+
+                if is_day1_urgent:
+                    window_ok = True
+                    spacing_ok = True
+                elif is_day1:
+                    window_ok = 8 <= now_ct.hour <= 21
+                    spacing_ok = True
+                else:
+                    window_ok = 9 <= now_ct.hour <= 21
+                    spacing_ok = upgraded_any or (since_any_non_alert >= 2.5 * 3600)
+
+                should_post_severe = (
+                    window_ok
+                    and spacing_ok
+                    and (day1_afternoon_refresh or ((elapsed >= min_cd or upgraded_any) and not same_sig))
+                )
+                if should_post_severe:
                     res = build_severe_post(force_preview=False, precomputed=cand)
                     if res is not None:
                         msg, img, rank, _ = res
@@ -2887,20 +2960,26 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
                             state["last_severe_ts"] = now_ts
                             state["last_severe_rank"] = rank
                             state["last_severe_sig"] = coarse_sig
+                            if day1_afternoon_refresh:
+                                state["last_day1_afternoon_date"] = target_d_iso
                             save_state(state)
                             non_alert_posted = True
         except Exception as exc:
             print(f"[fb-poster] Severe outlook check error: {exc}", file=sys.stderr)
 
-    # 4. Long-Range / Winter Snow Potential (check cooldown BEFORE running 14B LLM inference & PNG render!)
-    if not non_alert_posted and 9 <= now_ct.hour <= 20:
+    # 4. Long-Range / Winter Snow Potential:
+    #    - Afternoon/early evening engagement window (1:00 PM–7:59 PM CT) & >=3h after any non-alert post
+    #    - 48h cooldown during active snow (>=30% dusting / >=15% 1"+) or holiday windows; 72h during quiet patterns
+    #    - 12h early override if snow dusting >=30% AND jumped +20%+
+    if not non_alert_posted and 13 <= now_ct.hour <= 19 and (now_ts - _last_non_alert_post_ts(state)) >= 3 * 3600:
         try:
             cand_lr = evaluate_longrange_candidate()
             if cand_lr is not None:
-                snow_pct = cand_lr[1]
+                _, snow_pct, is_active_event = cand_lr
                 elapsed = now_ts - float(state.get("last_longrange_ts", 0))
+                lr_cd = 48 * 3600 if is_active_event else 72 * 3600
                 snow_jump = snow_pct >= 30 and snow_pct >= int(state.get("last_longrange_snow_pct", 0)) + 20 and elapsed >= 12 * 3600
-                if elapsed >= 48 * 3600 or snow_jump:
+                if elapsed >= lr_cd or snow_jump:
                     res_lr = build_longrange_post(force_preview=False, precomputed=cand_lr)
                     if res_lr is not None:
                         msg, img, snow_pct = res_lr
@@ -3006,6 +3085,7 @@ def main() -> int:
                 msg, img = build_morning_post()
                 if deliver(cfg, state, "morning", msg, img, dry_run=False):
                     state["last_morning_date"] = now_ct.strftime("%Y-%m-%d")
+                    state["last_morning_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
                     posted = True
             elif args.post_now == "severe":
                 res = build_severe_post(force_preview=True)
