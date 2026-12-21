@@ -26,6 +26,9 @@ import {
   Zap,
   Sparkles,
   Satellite,
+  SlidersHorizontal,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { api, resolveApiUrl } from '../api';
 import { AiFutureRadarPanel } from './AiFutureRadarPanel';
@@ -1136,6 +1139,8 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
   const [refreshNonce, setRefreshNonce] = useState<number>(0);
   const [expandedMode, setExpandedMode] = useState<boolean>(false);
   const [isNativeFullscreen, setIsNativeFullscreen] = useState<boolean>(false);
+  const [showPhoneLayers, setShowPhoneLayers] = useState<boolean>(false);
+  const isPhoneView = viewMode === 'phone';
   const panelRef = useRef<HTMLElement | null>(null);
   const [tabVisible, setTabVisible] = useState<boolean>(
     typeof document !== 'undefined' ? !document.hidden : true
@@ -1818,6 +1823,30 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
 
               {!aiFutureMode && (
                 <>
+              {isPhoneView && (
+                <button
+                  type="button"
+                  aria-expanded={showPhoneLayers}
+                  onClick={() => setShowPhoneLayers((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                    showPhoneLayers
+                      ? 'bg-cyan-600 text-white border-cyan-600 shadow-sm'
+                      : 'bg-slate-100 dark:bg-slate-950 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>Layers &amp; Tools</span>
+                  {polygonAlertCount > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-rose-500 text-white">
+                      {polygonAlertCount}
+                    </span>
+                  )}
+                  {showPhoneLayers ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                </button>
+              )}
+
+              {(!isPhoneView || showPhoneLayers) && (
+                <>
               {dualMode && (
                 <button
                   type="button"
@@ -2015,6 +2044,8 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                   Full Screen
                 </button>
               </div>
+                </>
+              )}
                 </>
               )}
             </div>

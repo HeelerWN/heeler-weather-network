@@ -4,18 +4,22 @@ import {
   BookOpen,
   CalendarRange,
   Check,
+  ChevronDown,
+  ChevronUp,
   CloudRain,
   Contrast,
   Flame,
   Heart,
   Home,
   Info,
+  Menu,
   MessageSquarePlus,
   Monitor,
   Moon,
   RefreshCw,
   Share2,
   ShieldAlert,
+  SlidersHorizontal,
   Smartphone,
   Sparkles,
   Sun,
@@ -529,6 +533,8 @@ export function App() {
   }, [tabVisible, activeTab]);
 
   const [domainGeo, setDomainGeo] = useState<DomainGeoJson | null>(null);
+  const [phoneMoreOpen, setPhoneMoreOpen] = useState(false);
+  const [phoneDisplayOpen, setPhoneDisplayOpen] = useState(false);
   const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateInfo | null>(null);
   const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string | null>(() => {
     try {
@@ -1582,111 +1588,114 @@ export function App() {
           </div>
 
           {/* Right Controls: Theme Mode, Web-Only Device Mode, City Search, Share, Failover Test */}
-          <div className={`flex flex-wrap items-center ${isPhone ? 'gap-1.5 w-full justify-between' : 'gap-2'}`}>
-            {/* Dark / Medium / Light Mode Switcher */}
-            <div
-              role="group"
-              aria-label="Color theme"
-              className="inline-flex items-center rounded-xl p-0.5 border bg-[#efeae0] dark:bg-[#141517] border-[#ddd6c8] dark:border-[#2f333b]"
-            >
-              {(
-                [
-                  { id: 'dark', label: 'Dark', icon: <Moon className="w-3.5 h-3.5" /> },
-                  { id: 'medium', label: 'Medium', icon: <Contrast className="w-3.5 h-3.5" /> },
-                  { id: 'light', label: 'Light', icon: <Sun className="w-3.5 h-3.5" /> },
-                ] as { id: ThemeMode; label: string; icon: React.ReactNode }[]
-              ).map((opt) => {
-                const active = theme === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    aria-pressed={active}
-                    title={`Switch to ${opt.label} mode`}
-                    onClick={() => setTheme(opt.id)}
-                    className={`inline-flex items-center gap-1 ${
-                      isPhone ? 'px-2 py-1 text-[11px]' : 'px-2.5 py-1 text-xs'
-                    } rounded-lg font-semibold transition cursor-pointer ${
-                      active
-                        ? 'bg-[#2c6e91] text-white shadow-sm'
-                        : 'text-[#5e584e] dark:text-[#98938a] hover:text-[#1f1d1a] dark:hover:text-white'
-                    }`}
-                  >
-                    {opt.icon}
-                    <span>{opt.label}</span>
-                  </button>
-                );
-              })}
-            </div>
+          <div className={`flex flex-wrap items-center ${isPhone ? 'gap-1.5 w-full' : 'gap-2'}`}>
+            {/* On Phone, tuck Theme & Layout switchers inside a compact Display drawer so Search + Forecast stay near the top */}
+            {!isPhone && (
+              <>
+                {/* Dark / Medium / Light Mode Switcher */}
+                <div
+                  role="group"
+                  aria-label="Color theme"
+                  className="inline-flex items-center rounded-xl p-0.5 border bg-[#efeae0] dark:bg-[#141517] border-[#ddd6c8] dark:border-[#2f333b]"
+                >
+                  {(
+                    [
+                      { id: 'dark', label: 'Dark', icon: <Moon className="w-3.5 h-3.5" /> },
+                      { id: 'medium', label: 'Medium', icon: <Contrast className="w-3.5 h-3.5" /> },
+                      { id: 'light', label: 'Light', icon: <Sun className="w-3.5 h-3.5" /> },
+                    ] as { id: ThemeMode; label: string; icon: React.ReactNode }[]
+                  ).map((opt) => {
+                    const active = theme === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={active}
+                        title={`Switch to ${opt.label} mode`}
+                        onClick={() => setTheme(opt.id)}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-lg font-semibold transition cursor-pointer ${
+                          active
+                            ? 'bg-[#2c6e91] text-white shadow-sm'
+                            : 'text-[#5e584e] dark:text-[#98938a] hover:text-[#1f1d1a] dark:hover:text-white'
+                        }`}
+                      >
+                        {opt.icon}
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
 
-            {/* Desktop / Tablet / Phone Mode Switcher — Web Browser Only (hidden in native desktop app) */}
-            {!isDesktopApp && (
-              <div
-                role="group"
-                aria-label="Device display mode"
-                className="inline-flex items-center rounded-xl p-0.5 border bg-[#efeae0] dark:bg-[#141517] border-[#ddd6c8] dark:border-[#2f333b]"
-              >
-                {deviceOptions.map((opt) => {
-                  const active = effectiveViewMode === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      aria-pressed={active}
-                      title={`Switch to ${opt.label} layout`}
-                      onClick={() => setViewMode(opt.id)}
-                      className={`inline-flex items-center gap-1 ${
-                        isPhone ? 'px-2 py-1 text-[11px]' : 'px-2.5 py-1 text-xs'
-                      } rounded-lg font-semibold transition cursor-pointer ${
-                        active
-                          ? 'bg-[#2c6e91] text-white shadow-sm'
-                          : 'text-[#5e584e] dark:text-[#98938a] hover:text-[#1f1d1a] dark:hover:text-white'
-                      }`}
-                    >
-                      {opt.icon}
-                      <span>{opt.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
+                {/* Desktop / Tablet / Phone Mode Switcher — Web Browser Only (hidden in native desktop app) */}
+                {!isDesktopApp && (
+                  <div
+                    role="group"
+                    aria-label="Device display mode"
+                    className="inline-flex items-center rounded-xl p-0.5 border bg-[#efeae0] dark:bg-[#141517] border-[#ddd6c8] dark:border-[#2f333b]"
+                  >
+                    {deviceOptions.map((opt) => {
+                      const active = effectiveViewMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={active}
+                          title={`Switch to ${opt.label} layout`}
+                          onClick={() => setViewMode(opt.id)}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-lg font-semibold transition cursor-pointer ${
+                            active
+                              ? 'bg-[#2c6e91] text-white shadow-sm'
+                              : 'text-[#5e584e] dark:text-[#98938a] hover:text-[#1f1d1a] dark:hover:text-white'
+                          }`}
+                        >
+                          {opt.icon}
+                          <span>{opt.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
             )}
 
-            <LocationSearch
-              activeLabel={
-                homeData?.location.county
-                  ? `${locationLabel} (${homeData.location.county} ${homeData.location.state?.toUpperCase() === 'LA' ? 'Parish' : 'Co.'})`
-                  : locationLabel
-              }
-              activeLat={homeData?.location.lat ?? currentLocObj?.lat}
-              activeLon={homeData?.location.lon ?? currentLocObj?.lon}
-              activeName={homeData?.location.name ?? currentLocObj?.name}
-              activeState={homeData?.location.state ?? currentLocObj?.state}
-              activeCounty={homeData?.location.county ?? currentLocObj?.county}
-              activeHubId={!customCoords ? selectedLoc : undefined}
-              hasSavedLocation={hasSavedLocation}
-              isPhone={isPhone}
-              onSelectHub={(hubId) => {
-                setGeoInitPending(false);
-                setCustomCoords(null);
-                setSelectedLoc(hubId);
-                writeSavedLocation({ kind: 'hub', hubId });
-                setHasSavedLocation(true);
-              }}
-              onSelectCoords={(lat, lon, label, county, state) => {
-                setGeoInitPending(false);
-                setCustomCoords({ lat, lon, label, county, state });
-                writeSavedLocation({ kind: 'coords', lat, lon, label, county, state });
-                setHasSavedLocation(true);
-                if (activeTab !== 'home' && activeTab !== 'longrange') setActiveTab('home');
-              }}
-              onClearSavedLocation={() => {
-                writeSavedLocation(null);
-                setHasSavedLocation(false);
-                setCustomCoords(null);
-                setSelectedLoc('beebe-ar');
-                setGeoInitPending(true);
-              }}
-            />
+            <div className={isPhone ? 'flex-1 min-w-0' : ''}>
+              <LocationSearch
+                activeLabel={
+                  homeData?.location.county
+                    ? `${locationLabel} (${homeData.location.county} ${homeData.location.state?.toUpperCase() === 'LA' ? 'Parish' : 'Co.'})`
+                    : locationLabel
+                }
+                activeLat={homeData?.location.lat ?? currentLocObj?.lat}
+                activeLon={homeData?.location.lon ?? currentLocObj?.lon}
+                activeName={homeData?.location.name ?? currentLocObj?.name}
+                activeState={homeData?.location.state ?? currentLocObj?.state}
+                activeCounty={homeData?.location.county ?? currentLocObj?.county}
+                activeHubId={!customCoords ? selectedLoc : undefined}
+                hasSavedLocation={hasSavedLocation}
+                isPhone={isPhone}
+                onSelectHub={(hubId) => {
+                  setGeoInitPending(false);
+                  setCustomCoords(null);
+                  setSelectedLoc(hubId);
+                  writeSavedLocation({ kind: 'hub', hubId });
+                  setHasSavedLocation(true);
+                }}
+                onSelectCoords={(lat, lon, label, county, state) => {
+                  setGeoInitPending(false);
+                  setCustomCoords({ lat, lon, label, county, state });
+                  writeSavedLocation({ kind: 'coords', lat, lon, label, county, state });
+                  setHasSavedLocation(true);
+                  if (activeTab !== 'home' && activeTab !== 'longrange') setActiveTab('home');
+                }}
+                onClearSavedLocation={() => {
+                  writeSavedLocation(null);
+                  setHasSavedLocation(false);
+                  setCustomCoords(null);
+                  setSelectedLoc('beebe-ar');
+                  setGeoInitPending(true);
+                }}
+              />
+            </div>
 
             <button
               type="button"
@@ -1708,6 +1717,26 @@ export function App() {
               )}
             </button>
 
+            {isPhone && (
+              <button
+                type="button"
+                aria-expanded={phoneDisplayOpen}
+                onClick={() => {
+                  setPhoneDisplayOpen((v) => !v);
+                  setPhoneMoreOpen(false);
+                }}
+                title="Theme & display mode"
+                aria-label="Theme and display mode"
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                  phoneDisplayOpen
+                    ? 'bg-[#2c6e91] text-white border-[#2c6e91]'
+                    : 'bg-[#efeae0] dark:bg-[#141517] text-[#5e584e] dark:text-[#b4afa5] border-[#ddd6c8] dark:border-[#2f333b]'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+              </button>
+            )}
+
             {import.meta.env.DEV && (
               <button
                 type="button"
@@ -1722,50 +1751,201 @@ export function App() {
                 {simulateFailover ? 'Exit Failover' : isPhone ? 'Failover' : 'Test NWS Failover'}
               </button>
             )}
+
+            {isPhone && phoneDisplayOpen && (
+              <div className="w-full pt-1.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-[#e2dcd0] dark:border-[#2b2e35]">
+                <div
+                  role="group"
+                  aria-label="Color theme"
+                  className="inline-flex items-center rounded-xl p-0.5 border bg-[#efeae0] dark:bg-[#141517] border-[#ddd6c8] dark:border-[#2f333b]"
+                >
+                  {(
+                    [
+                      { id: 'dark', label: 'Dark', icon: <Moon className="w-3.5 h-3.5" /> },
+                      { id: 'medium', label: 'Medium', icon: <Contrast className="w-3.5 h-3.5" /> },
+                      { id: 'light', label: 'Light', icon: <Sun className="w-3.5 h-3.5" /> },
+                    ] as { id: ThemeMode; label: string; icon: React.ReactNode }[]
+                  ).map((opt) => {
+                    const active = theme === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setTheme(opt.id)}
+                        className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded-lg font-semibold transition cursor-pointer ${
+                          active
+                            ? 'bg-[#2c6e91] text-white shadow-sm'
+                            : 'text-[#5e584e] dark:text-[#98938a]'
+                        }`}
+                      >
+                        {opt.icon}
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {!isDesktopApp && (
+                  <div
+                    role="group"
+                    aria-label="Device display mode"
+                    className="inline-flex items-center rounded-xl p-0.5 border bg-[#efeae0] dark:bg-[#141517] border-[#ddd6c8] dark:border-[#2f333b]"
+                  >
+                    {deviceOptions.map((opt) => {
+                      const active = effectiveViewMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => {
+                            setViewMode(opt.id);
+                            setPhoneDisplayOpen(false);
+                          }}
+                          className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded-lg font-semibold transition cursor-pointer ${
+                            active
+                              ? 'bg-[#2c6e91] text-white shadow-sm'
+                              : 'text-[#5e584e] dark:text-[#98938a]'
+                          }`}
+                        >
+                          {opt.icon}
+                          <span>{opt.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
-        {/* Clean Wrapping Navigation — Zero Horizontal Side-Scrolling on Phone, Tablet, or Desktop */}
+        {/* Navigation: Compact 4-Slot Bar + Expandable "More" Menu on Phone; Full Bar on Tablet & Desktop */}
         <div className={`${shellMaxWidth} mx-auto ${isPhone ? 'px-3 py-1.5' : isTablet ? 'px-3.5 py-1' : 'px-4'} transition-all`}>
-          <nav
-            className={
-              isPhone
-                ? 'grid grid-cols-2 gap-1'
-                : isTablet
-                ? 'flex flex-wrap items-center gap-1'
-                : 'flex flex-wrap items-center gap-1'
-            }
-            aria-label="Primary navigation"
-          >
-            {tabs.map((t) => {
-              const active = activeTab === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setActiveTab(t.id)}
-                  className={
-                    isPhone
-                      ? `inline-flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs rounded-lg border font-medium transition cursor-pointer ${
-                          active
+          {isPhone ? (
+            <nav aria-label="Primary navigation" className="space-y-1.5">
+              {(() => {
+                const primaryIds: TabId[] = ['home', 'severe', 'precip'];
+                const primaryTabs = primaryIds
+                  .map((id) => tabs.find((t) => t.id === id))
+                  .filter((t): t is (typeof tabs)[number] => Boolean(t));
+                const moreTabs = tabs.filter((t) => !primaryIds.includes(t.id));
+                const activeInMore = moreTabs.find((t) => t.id === activeTab);
+                const shortLabel = (t: (typeof tabs)[number]) =>
+                  t.id === 'severe' ? 'Severe' : t.id === 'precip' ? 'Precip' : t.label;
+                return (
+                  <>
+                    <div className="grid grid-cols-4 gap-1">
+                      {primaryTabs.map((t) => {
+                        const active = activeTab === t.id;
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => {
+                              setActiveTab(t.id);
+                              setPhoneMoreOpen(false);
+                              setPhoneDisplayOpen(false);
+                            }}
+                            className={`inline-flex items-center justify-center gap-1 px-2 py-1.5 text-xs rounded-lg border font-medium transition cursor-pointer ${
+                              active
+                                ? 'bg-[#2c6e91] text-white border-[#2c6e91] font-semibold shadow-sm'
+                                : 'bg-[#f3efe6] dark:bg-[#22252b] text-[#5e584e] dark:text-[#c7c2b8] border-[#e2dcd0] dark:border-[#2f333b]'
+                            }`}
+                          >
+                            {t.icon}
+                            <span className="truncate">{shortLabel(t)}</span>
+                          </button>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        aria-expanded={phoneMoreOpen}
+                        onClick={() => {
+                          setPhoneMoreOpen((v) => !v);
+                          setPhoneDisplayOpen(false);
+                        }}
+                        className={`inline-flex items-center justify-center gap-1 px-2 py-1.5 text-xs rounded-lg border font-medium transition cursor-pointer ${
+                          activeInMore || phoneMoreOpen
                             ? 'bg-[#2c6e91] text-white border-[#2c6e91] font-semibold shadow-sm'
                             : 'bg-[#f3efe6] dark:bg-[#22252b] text-[#5e584e] dark:text-[#c7c2b8] border-[#e2dcd0] dark:border-[#2f333b]'
-                        }`
-                      : `inline-flex items-center gap-1.5 ${
-                          isTablet ? 'px-2.5 py-2 text-xs' : 'px-3.5 py-2.5 text-sm'
-                        } font-medium whitespace-nowrap border-b-2 transition cursor-pointer ${
-                          active
-                            ? 'border-[#2c6e91] dark:border-[#e5a852] text-[#1f1d1a] dark:text-[#f5f2eb] font-semibold'
-                            : 'border-transparent text-[#6d665b] dark:text-[#98938a] hover:text-[#1f1d1a] dark:hover:text-[#e6e2da]'
-                        }`
-                  }
-                >
-                  {t.icon}
-                  <span className="truncate">{t.label}</span>
-                </button>
-              );
-            })}
-          </nav>
+                        }`}
+                      >
+                        <Menu className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">
+                          {activeInMore
+                            ? activeInMore.id === 'wildfire'
+                              ? 'Wildfire'
+                              : activeInMore.id === 'spaceweather'
+                              ? 'Space'
+                              : activeInMore.label
+                            : 'More'}
+                        </span>
+                        {phoneMoreOpen ? (
+                          <ChevronUp className="w-3 h-3 shrink-0" />
+                        ) : (
+                          <ChevronDown className="w-3 h-3 shrink-0" />
+                        )}
+                      </button>
+                    </div>
+
+                    {phoneMoreOpen && (
+                      <div className="grid grid-cols-2 gap-1 pt-1 border-t border-[#e2dcd0] dark:border-[#2b2e35]">
+                        {moreTabs.map((t) => {
+                          const active = activeTab === t.id;
+                          return (
+                            <button
+                              key={t.id}
+                              type="button"
+                              onClick={() => {
+                                setActiveTab(t.id);
+                                setPhoneMoreOpen(false);
+                              }}
+                              className={`inline-flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs rounded-lg border font-medium transition cursor-pointer ${
+                                active
+                                  ? 'bg-[#2c6e91] text-white border-[#2c6e91] font-semibold shadow-sm'
+                                  : 'bg-[#f3efe6] dark:bg-[#22252b] text-[#5e584e] dark:text-[#c7c2b8] border-[#e2dcd0] dark:border-[#2f333b]'
+                              }`}
+                            >
+                              {t.icon}
+                              <span className="truncate">{t.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </nav>
+          ) : (
+            <nav
+              className="flex flex-wrap items-center gap-1"
+              aria-label="Primary navigation"
+            >
+              {tabs.map((t) => {
+                const active = activeTab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setActiveTab(t.id)}
+                    className={`inline-flex items-center gap-1.5 ${
+                      isTablet ? 'px-2.5 py-2 text-xs' : 'px-3.5 py-2.5 text-sm'
+                    } font-medium whitespace-nowrap border-b-2 transition cursor-pointer ${
+                      active
+                        ? 'border-[#2c6e91] dark:border-[#e5a852] text-[#1f1d1a] dark:text-[#f5f2eb] font-semibold'
+                        : 'border-transparent text-[#6d665b] dark:text-[#98938a] hover:text-[#1f1d1a] dark:hover:text-[#e6e2da]'
+                    }`}
+                  >
+                    {t.icon}
+                    <span className="truncate">{t.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+          )}
         </div>
       </header>
   );
