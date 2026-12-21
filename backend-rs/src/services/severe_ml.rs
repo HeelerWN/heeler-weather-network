@@ -90,6 +90,12 @@ pub struct SevereMlBundle {
     hail_model: CalibratedProbHead,
     #[serde(default)]
     combined_model: CalibratedProbHead,
+    #[serde(default)]
+    sig_tornado_model: CalibratedProbHead,
+    #[serde(default)]
+    sig_wind_model: CalibratedProbHead,
+    #[serde(default)]
+    sig_hail_model: CalibratedProbHead,
 }
 
 /// Exact 25-feature input matching `training/scripts/train_severe_ml_arkansas.py::SEVERE_FEATURES`.
@@ -123,6 +129,9 @@ pub struct SevereMlPrediction {
     pub wind_pct: Option<f64>,
     pub hail_pct: Option<f64>,
     pub combined_pct: Option<f64>,
+    pub sig_tornado_pct: Option<f64>,
+    pub sig_wind_pct: Option<f64>,
+    pub sig_hail_pct: Option<f64>,
 }
 
 impl SevereMlInput {
@@ -203,13 +212,16 @@ impl SevereMlEngine {
             {
                 Some(b) if b.enabled => {
                     info!(
-                        "Loaded Arkansas Severe Storm Probability ML v{} (trained {}, heads: torn={} wind={} hail={} comb={}) from {:?}",
+                        "Loaded Arkansas Severe Storm Probability ML v{} (trained {}, heads: torn={} wind={} hail={} comb={} sig_torn={} sig_wind={} sig_hail={}) from {:?}",
                         b.version,
                         b.trained_utc,
                         b.tornado_model.enabled,
                         b.wind_model.enabled,
                         b.hail_model.enabled,
                         b.combined_model.enabled,
+                        b.sig_tornado_model.enabled,
+                        b.sig_wind_model.enabled,
+                        b.sig_hail_model.enabled,
                         path
                     );
                     return Self { bundle: Some(b) };
@@ -241,6 +253,9 @@ impl SevereMlEngine {
                 wind_pct: b.wind_model.enabled.then_some(0.0),
                 hail_pct: b.hail_model.enabled.then_some(0.0),
                 combined_pct: b.combined_model.enabled.then_some(0.0),
+                sig_tornado_pct: b.sig_tornado_model.enabled.then_some(0.0),
+                sig_wind_pct: b.sig_wind_model.enabled.then_some(0.0),
+                sig_hail_pct: b.sig_hail_model.enabled.then_some(0.0),
             };
         }
         let x = inp.to_feature_vec();
@@ -249,6 +264,9 @@ impl SevereMlEngine {
             wind_pct: b.wind_model.eval_prob_pct(&x),
             hail_pct: b.hail_model.eval_prob_pct(&x),
             combined_pct: b.combined_model.eval_prob_pct(&x),
+            sig_tornado_pct: b.sig_tornado_model.eval_prob_pct(&x),
+            sig_wind_pct: b.sig_wind_model.eval_prob_pct(&x),
+            sig_hail_pct: b.sig_hail_model.eval_prob_pct(&x),
         }
     }
 }
@@ -334,6 +352,8 @@ mod tests {
         assert_eq!(pq.wind_pct, Some(0.0));
         assert_eq!(pq.hail_pct, Some(0.0));
         assert_eq!(pq.combined_pct, Some(0.0));
+        assert_eq!(pq.sig_tornado_pct, Some(0.0));
+        assert_eq!(pq.sig_wind_pct, Some(0.0));
 
         // Classic Little Rock April warm-sector supercell outbreak setup
         let outbreak = SevereMlInput {
@@ -363,9 +383,13 @@ mod tests {
         let w = po.wind_pct.expect("wind head enabled");
         let h = po.hail_pct.expect("hail head enabled");
         let c = po.combined_pct.expect("combined head enabled");
+        let st = po.sig_tornado_pct.expect("sig_tornado head enabled");
+        let sw = po.sig_wind_pct.expect("sig_wind head enabled");
         assert!(t >= 5.0 && t <= 90.0, "expected elevated outbreak tornado prob >=5%, got {:.2}%", t);
         assert!(w >= 10.0 && w <= 90.0, "expected elevated outbreak wind prob >=10%, got {:.2}%", w);
         assert!(h >= 5.0 && h <= 90.0, "expected elevated outbreak hail prob >=5%, got {:.2}%", h);
         assert!(c >= 15.0 && c <= 90.0, "expected elevated outbreak combined prob >=15%, got {:.2}%", c);
+        assert!(st >= 1.5 && st <= 50.0, "expected elevated EF2+ sig tornado prob >=1.5%, got {:.2}%", st);
+        assert!(sw >= 4.0 && sw <= 60.0, "expected elevated >=65kt sig wind prob >=4%, got {:.2}%", sw);
     }
 }

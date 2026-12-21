@@ -245,11 +245,28 @@ def baseline_physics_probs(df: pd.DataFrame) -> Dict[str, np.ndarray]:
     c_raw = np.where((gust >= 55) & (cape >= 500) & (pcp >= 0.05), np.maximum(c_raw, 25.0),
             np.where((gust >= 45) & (cape >= 300) & (pcp >= 0.05), np.maximum(c_raw, 10.0), c_raw))
 
+    # Calibrated physics baselines for Official NOAA SPC Significant Severe thresholds:
+    # EF2+ tornado, >=65 kt (75 mph) wind, >=2.00" hail
+    sig_t = np.where((sc >= 78) & (shear >= 45) & (dew >= 63), 0.08,
+            np.where((sc >= 60) & (shear >= 38) & (dew >= 60), 0.03,
+            np.where((sc >= 40) & (shear >= 34) & (dew >= 58), 0.01, 0.0)))
+    sig_w = np.where((sc >= 80) & conv, 0.14,
+            np.where((sc >= 60) & conv, 0.06,
+            np.where((sc >= 38) & conv, 0.02, 0.0)))
+    sig_w = np.where(conv & (gust >= 58), np.maximum(sig_w, 0.16),
+            np.where(conv & (gust >= 48), np.maximum(sig_w, 0.06), sig_w))
+    sig_h = np.where(conv & (cape >= 2000) & (shear >= 35) & fav, 0.10,
+            np.where(conv & (cape >= 1400) & (shear >= 30) & fav, 0.04,
+            np.where(conv & (cape >= 900) & (shear >= 26), 0.015, 0.0)))
+
     return {
         "tornado": t_raw / 100.0,
         "wind": w_raw / 100.0,
         "hail": h_raw / 100.0,
         "combined": c_raw / 100.0,
+        "sig_tornado": sig_t,
+        "sig_wind": sig_w,
+        "sig_hail": sig_h,
     }
 
 
@@ -504,6 +521,39 @@ def build_training_dataset(sess: requests.Session) -> pd.DataFrame:
     return df
 
 
+def attach_sig_targets(df: pd.DataFrame, sess: requests.Session) -> pd.DataFrame:
+    """Attach official NOAA SPC Significant Severe labels (EF2+, >=65 kt wind, >=2.00" hail) within 25 mi."""
+    spc = download_spc_wcm_reports(sess)
+    specs = [
+        ("tornado", "y_sig_tornado", 2.0),
+        ("wind", "y_sig_wind", 65.0),
+        ("hail", "y_sig_hail", 2.0),
+    ]
+    dates = df["date"].astype(str).to_numpy()
+    lats_all = df["lat"].to_numpy(dtype=np.float64)
+    lons_all = df["lon"].to_numpy(dtype=np.float64)
+    for kind, col, min_mag in specs:
+        sdf = spc[kind]
+        sig_df = sdf[sdf["mag"] >= min_mag]
+        by_day: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        for day, grp in sig_df.groupby("conv_day"):
+            rlats = grp["slat"].to_numpy(dtype=np.float64)
+            rlons = grp["slon"].to_numpy(dtype=np.float64)
+            if kind == "tornado":
+                ve = grp["elat"].notna() & grp["elon"].notna() & (grp["elat"] > 20.0) & (grp["elon"] < -50.0)
+                if ve.any():
+                    rlats = np.concatenate([rlats, grp.loc[ve, "elat"].to_numpy(dtype=np.float64)])
+                    rlons = np.concatenate([rlons, grp.loc[ve, "elon"].to_numpy(dtype=np.float64)])
+            by_day[str(day)] = (rlats, rlons)
+        hits = np.zeros(len(df), dtype=np.int32)
+        for i in range(len(df)):
+            pts = by_day.get(dates[i])
+            if pts is not None and np.any(haversine_mi(lats_all[i], lons_all[i], pts[0], pts[1]) <= 25.0):
+                hits[i] = 1
+        df[col] = hits
+    return df
+
+
 def export_tree_exact(node: dict) -> dict:
     if "leaf_value" in node:
         return {"v": float(node["leaf_value"])}
@@ -577,18 +627,19 @@ def train_and_gate_head(
     pos_tr, pos_va, pos_te = int(y_tr.sum()), int(y_va.sum()), int(y_te.sum())
     base_rate = float(y_te.mean())
 
+    is_sig = name.startswith("sig_")
     params = {
         "objective": "binary",
         "metric": "binary_logloss",
-        "learning_rate": 0.025,
-        "num_leaves": 15 if name == "tornado" else 23,
-        "max_depth": 4 if name == "tornado" else 5,
-        "min_child_samples": 80 if name == "tornado" else 60,
+        "learning_rate": 0.02 if is_sig else 0.025,
+        "num_leaves": 8 if is_sig else (15 if name == "tornado" else 23),
+        "max_depth": 3 if is_sig else (4 if name == "tornado" else 5),
+        "min_child_samples": 140 if is_sig else (80 if name == "tornado" else 60),
         "subsample": 0.80,
         "subsample_freq": 1,
-        "colsample_bytree": 0.75,
-        "reg_alpha": 2.0,
-        "reg_lambda": 6.0,
+        "colsample_bytree": 0.65 if is_sig else 0.75,
+        "reg_alpha": 4.0 if is_sig else 2.0,
+        "reg_lambda": 16.0 if is_sig else 6.0,
         "n_jobs": min(32, os.cpu_count() or 16),
         "verbose": -1,
         "random_state": 42,
@@ -630,7 +681,11 @@ def train_and_gate_head(
     base_ap = float(average_precision_score(y_te, base_te_probs)) if pos_te > 0 else 0.0
     ml_ap = float(average_precision_score(y_te, ml_probs)) if pos_te > 0 else 0.0
 
-    thr_list = [0.02, 0.05, 0.10, 0.15, 0.20, 0.30] if name == "tornado" else [0.05, 0.10, 0.15, 0.20, 0.30, 0.45]
+    thr_list = (
+        [0.01, 0.02, 0.03, 0.05, 0.08, 0.10, 0.15]
+        if is_sig
+        else ([0.02, 0.05, 0.10, 0.15, 0.20, 0.30] if name == "tornado" else [0.05, 0.10, 0.15, 0.20, 0.30, 0.45])
+    )
     base_csi_v, _ = best_csi(y_te, base_te_probs, thr_list)
     ml_csi_v, ml_csi_t = best_csi(y_te, ml_probs, thr_list)
 
@@ -642,11 +697,12 @@ def train_and_gate_head(
     )
 
     print(
-        f"  [{name.upper():8s}] pos(tr/va/te)={pos_tr}/{pos_va}/{pos_te} ({base_rate*100:.2f}%) | "
+        f"  [{name.upper():11s}] pos(tr/va/te)={pos_tr}/{pos_va}/{pos_te} ({base_rate*100:.2f}%) | "
         f"Brier {base_brier:.5f}->{ml_brier:.5f} (BSS {base_bss:+.3f}->{ml_bss:+.3f}) | "
         f"AUC {base_auc:.3f}->{ml_auc:.3f} | PR-AUC {base_ap:.3f}->{ml_ap:.3f} | "
-        f"CSI {base_csi_v:.3f}->{ml_csi_v:.3f} (@{int(ml_csi_t*100)}%) | "
-        f"meanP={ml_probs.mean()*100:.2f}% | PROMOTED={promoted} (trees={len(trees)}, parity={parity_diff:.1e})",
+        f"CSI {base_csi_v:.3f}->{ml_csi_v:.3f} (@{ml_csi_t*100:.0f}%) | "
+        f"meanP={ml_probs.mean()*100:.2f}% p99={np.percentile(ml_probs, 99)*100:.2f}% max={ml_probs.max()*100:.1f}% | "
+        f"PROMOTED={promoted} (trees={len(trees)}, parity={parity_diff:.1e})",
         flush=True,
     )
 
@@ -687,6 +743,7 @@ def main() -> None:
     sess.mount("https://", requests.adapters.HTTPAdapter(pool_connections=48, pool_maxsize=64))
 
     df = build_training_dataset(sess)
+    df = attach_sig_targets(df, sess)
     tr_df = df[df["year"] <= 2023].reset_index(drop=True)
     va_df = df[df["year"] == 2024].reset_index(drop=True)
     te_df = df[df["year"] == 2025].reset_index(drop=True)
@@ -705,6 +762,9 @@ def main() -> None:
         ("wind", "y_wind"),
         ("hail", "y_hail"),
         ("combined", "y_combined"),
+        ("sig_tornado", "y_sig_tornado"),
+        ("sig_wind", "y_sig_wind"),
+        ("sig_hail", "y_sig_hail"),
     ]:
         h_obj, m_obj = train_and_gate_head(name, ycol, tr_df, va_df, te_df, base_te[name])
         heads[name] = h_obj
@@ -712,7 +772,7 @@ def main() -> None:
 
     any_enabled = any(h["enabled"] for h in heads.values())
     bundle = {
-        "version": 1,
+        "version": 2,
         "enabled": any_enabled,
         "trained_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "source": "Direct AWS S3 NOAA HRRR 3km + Official NOAA SPC WCM (2022–2025)",
@@ -728,12 +788,18 @@ def main() -> None:
             "wind_auc": metrics_by_head["wind"]["ml_auc"],
             "hail_auc": metrics_by_head["hail"]["ml_auc"],
             "combined_auc": metrics_by_head["combined"]["ml_auc"],
+            "sig_tornado_auc": metrics_by_head["sig_tornado"]["ml_auc"],
+            "sig_wind_auc": metrics_by_head["sig_wind"]["ml_auc"],
+            "sig_hail_auc": metrics_by_head["sig_hail"]["ml_auc"],
             "heads": metrics_by_head,
         },
         "tornado_model": heads["tornado"],
         "wind_model": heads["wind"],
         "hail_model": heads["hail"],
         "combined_model": heads["combined"],
+        "sig_tornado_model": heads["sig_tornado"],
+        "sig_wind_model": heads["sig_wind"],
+        "sig_hail_model": heads["sig_hail"],
     }
 
     OUT_JSON.parent.mkdir(parents=True, exist_ok=True)

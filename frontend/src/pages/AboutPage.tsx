@@ -123,9 +123,10 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
             <li>
               <strong>Severe, Long-Range, Seasonal &amp; Space Weather:</strong> Pairs official SPC Day 1–8 outlooks
               side-by-side with our independent 3-center Severe Ensemble powered by our data-trained{' '}
-              <strong>Arkansas Severe Storm Probability ML v1</strong> (LightGBM trained on 62,823 station-days of direct
-              3 km HRRR + official SPC WCM verified Tornado, Wind &amp; Hail reports, with 850 hPa LLJ / 0–1.5 km low-level
-              shear &amp; veering for Arkansas nocturnal HSLC tornadoes and 3 km REFS storm-scale confirmation), provides
+              <strong>Arkansas Severe Storm Probability ML v2</strong> (LightGBM trained on 62,823 station-days of direct
+              3 km HRRR + official SPC WCM verified Tornado, Wind &amp; Hail reports, including dedicated{' '}
+              <strong>Heeler Sig</strong> EF2+ strong tornado &amp; 75+ mph significant wind conditional-intensity heads
+              fused with 850 hPa LLJ / 0–1.5 km shear, ECMWF mid-level lapse rates, and 3 km REFS storm-scale confirmation), provides
               Days 6–10, 8–14, 1-Month (EC46/SEAS5) and 3-Month Seasonal (SEAS5/CPC/ENSO) outlooks, plus live NOAA SWPC
               Aurora, Interactive Arkansas Star Dome, 7-Day Moon Phases, and 13-Shower Meteor forecasts.
             </li>
@@ -218,13 +219,13 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
             </div>
             <div className="rounded-xl border border-rose-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
               <div className="text-[11px] font-bold uppercase tracking-wide text-rose-600 dark:text-rose-400">
-                Arkansas Severe Storm Probability ML v1 (LightGBM)
+                Arkansas Severe Storm Probability ML v2 (LightGBM)
               </div>
               <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                Calibrated 25-Mile Tornado, Wind, Hail &amp; Day 3 Probabilities
+                Calibrated 25-Mile Severe Probabilities + Heeler Sig Intensity
               </p>
               <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                Trained on 62,823 station-days (2022–2025) of direct AWS S3 HRRR 3 km environments (850 hPa LLJ, 0–1.5 km shear &amp; veering, 0–6 km shear, CAPE, CIN, freezing level) against official NOAA SPC WCM verified reports. On unseen 2025 AR weather, all 4 heads beat physics formulas by 2–3× Brier Skill (Tornado AUC 0.964, Hail AUC 0.935, Wind AUC 0.906, Combined AUC 0.921).
+                Trained on 62,823 station-days (2022–2025) of direct AWS S3 HRRR 3 km environments against official NOAA SPC WCM verified reports. On unseen 2025 AR weather, 6 of 7 heads passed strict holdout gating (Tornado AUC 0.964, Hail 0.935, Wind 0.906, Combined 0.921, plus EF2+ Significant Tornado AUC 0.978 &amp; ≥75 mph Significant Wind AUC 0.949 driving our pink dash-dot Heeler Sig map outline alongside 3 km REFS &amp; ECMWF lapse rates).
               </p>
             </div>
             <div className="rounded-xl border border-amber-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">

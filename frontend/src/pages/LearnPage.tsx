@@ -1700,13 +1700,15 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
           </div>
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              6. Arkansas Severe Storm ML v1 &amp; Nightly Walk-Forward Verification
+              6. Arkansas Severe Storm ML v2 (Heeler Sig) &amp; Nightly Verification
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              Our Day 1–3 severe probabilities are powered by a <strong>4-year Arkansas Severe Storm LightGBM model</strong>{' '}
-              trained on 62,823 station-days of 3 km HRRR storm environments (including 850 hPa LLJ and 0–1.5 km shear/veering
-              for Arkansas nocturnal HSLC tornadoes) against official NOAA SPC WCM verified reports (unseen 2025 ROC-AUC:{' '}
-              <strong>0.964 Tornado · 0.935 Hail · 0.906 Wind · 0.921 Combined</strong>). Alongside 1 km DEM downscaling,
+              Our Day 1–3 severe probabilities and pink dash-dot <strong>Heeler Sig</strong> higher-intensity contours
+              (our independent equivalent to NWS SPC hatched/CIG areas) are powered by a{' '}
+              <strong>4-year Arkansas Severe Storm LightGBM model</strong> trained on 62,823 station-days of 3 km HRRR
+              storm environments against official NOAA SPC WCM verified reports (unseen 2025 ROC-AUC:{' '}
+              <strong>0.964 Tornado · 0.978 EF2+ Sig Tornado · 0.906 Wind · 0.949 75+ mph Sig Wind · 0.935 Hail · 0.921 Combined</strong>),
+              fused with 3 km REFS rotation tracks and ECMWF mid-level lapse rates. Alongside 1 km DEM downscaling,
               snowpack/dry-soil bust protection, and front-aware Kalman bias filtering, an automated nightly walk-forward
               verifier tracks accuracy drift across <strong>32 verified Arkansas ASOS/AWOS hubs</strong>.
             </p>

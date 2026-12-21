@@ -4502,6 +4502,7 @@ async fn build_independent_day13_severe_points(
         .unwrap_or(fallback_date);
     let fallback_hr_start = ((day as usize).saturating_sub(1)) * 24;
     let frz_ft = frz_ft_opt.unwrap_or(12_000) as f64;
+    let ecmwf_ua_snap = services::s3_nwp::get_cached_ecmwf_s3(&state.cache);
 
     let mut out = Vec::with_capacity(locs.len());
     for (loc_idx, loc) in locs.iter().enumerate() {
@@ -4521,11 +4522,19 @@ async fn build_independent_day13_severe_points(
             blend_three_center_scores(ev_euro, ev_gfs, ev_gem);
 
         let cm = refs_snap.and_then(|s| s.cities.get(&loc.id));
-        let (uh25, uh75, maxref50, hlcy200) = match (day, cm, refs_snap.map(|s| s.has_day2).unwrap_or(false)) {
-            (1, Some(c), _) => (c.uh25_d1, c.uh75_d1, c.maxref50_d1, c.hlcy200_d1),
-            (2, Some(c), true) => (c.uh25_d2, c.uh75_d2, c.maxref50_d2, c.hlcy200_d2),
-            _ => (0, 0, 0, 0),
+        let (uh25, uh75, uh150, maxref50, hlcy200) = match (day, cm, refs_snap.map(|s| s.has_day2).unwrap_or(false)) {
+            (1, Some(c), _) => (c.uh25_d1, c.uh75_d1, c.uh150_d1, c.maxref50_d1, c.hlcy200_d1),
+            (2, Some(c), true) => (c.uh25_d2, c.uh75_d2, c.uh150_d2, c.maxref50_d2, c.hlcy200_d2),
+            _ => (0, 0, 0, 0, 0),
         };
+        let ecmwf_day = ecmwf_ua_snap
+            .as_ref()
+            .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, &date_iso));
+        let lr75 = ecmwf_day
+            .map(|d| d.lapse_700_500_c_km)
+            .or_else(|| ecmwf_ua_snap.as_ref().map(|s| s.ar_summary.lapse_700_500_max_c_km))
+            .unwrap_or(6.2);
+        let ecmwf_llj = ecmwf_day.map(|d| d.llj_850_kt as f64).unwrap_or(0.0);
 
         let local_srh01 = if day == 1 {
             let hrrr_srh = hrrr_snap
@@ -4594,16 +4603,39 @@ async fn build_independent_day13_severe_points(
                     lon: loc.lon,
                 };
                 let pred = sev_ml.predict(&ml_inp);
-                let inten = |p: u8, t1: u8, t2: u8, t3: u8| -> u8 {
-                    if p >= t3 { 3 } else if p >= t2 { 2 } else if p >= t1 { 1 } else { 0 }
+                let cin_f = if ml_inp.coinc_cin <= -200.0 {
+                    0.0
+                } else if ml_inp.coinc_cin >= -50.0 {
+                    1.0
+                } else {
+                    (200.0 + ml_inp.coinc_cin) / 150.0
                 };
+                let eff_llj = ml_inp.coinc_llj850_kt.max(ecmwf_llj);
+                let stp_live = ((max_cape / 1500.0)
+                    * (max_shear.min(60.0) / 38.0)
+                    * (ml_inp.coinc_shear01_kt.min(45.0) / 20.0)
+                    * cin_f)
+                    .max(0.0);
+                let sig_t_ml = pred.sig_tornado_pct.unwrap_or(0.0);
+                let sig_w_ml = pred.sig_wind_pct.unwrap_or(0.0);
+                let sig_h_ml = pred.sig_hail_pct.unwrap_or(0.0);
+                let conv_active = (max_cape >= 250.0 || (max_dew >= 57.0 && max_shear >= 42.0)) && sum_precip >= 0.04;
+
                 if day == 3 {
                     if let Some(c_ml) = pred.combined_pct {
                         wind_p = services::ensemble::quantize_5pct(c_ml);
-                        wind_i = inten(wind_p, 5, 15, 30);
+                        // True Day 3 Conditional Intensity (matches NOAA SPC: Sig only inside >=15% corridors!)
+                        wind_i = if wind_p < 5 {
+                            0
+                        } else if wind_p >= 30 && (sig_t_ml >= 5.5 || sig_w_ml >= 16.0 || (stp_live >= 3.0 && max_dew >= 64.0)) {
+                            3
+                        } else if wind_p >= 15 && (sig_t_ml >= 2.4 || sig_w_ml >= 7.0 || (conv_active && max_cape >= 1500.0 && max_shear >= 45.0 && max_dew >= 62.0)) {
+                            2
+                        } else {
+                            1
+                        };
                     }
                 } else {
-                    let conv_active = (max_cape >= 250.0 || (max_dew >= 57.0 && max_shear >= 42.0)) && sum_precip >= 0.04;
                     if let Some(t_ml) = pred.tornado_pct {
                         let mut t_raw = t_ml;
                         // Preserve live 3 km REFS supercell rotation & Day 1 observed HSLC SRH confirmation!
@@ -4623,7 +4655,26 @@ async fn build_independent_day13_severe_points(
                             t_raw = t_raw.max(10.0);
                         }
                         torn_p = services::ensemble::quantize_tornado_pct(t_raw);
-                        torn_i = inten(torn_p, 2, 10, 30);
+                        // True Conditional Tornado Intensity (EF2+ = 2/3 Heeler Sig, rare EF3+ outbreak = 3/3 High Sig)
+                        let srh1 = local_srh01.unwrap_or(0);
+                        torn_i = if torn_p < 2 {
+                            0
+                        } else if torn_p >= 20
+                            && ((sig_t_ml >= 5.5 && stp_live >= 2.5)
+                                || (uh150 >= 15 && hlcy200 >= 40)
+                                || (stp_live >= 4.0 && ml_inp.coinc_shear01_kt >= 32.0 && max_dew >= 65.0))
+                        {
+                            3
+                        } else if sig_t_ml >= 2.4
+                            || (uh75 >= 10 && hlcy200 >= 25)
+                            || (stp_live >= 1.2 && ml_inp.coinc_shear01_kt >= 22.0 && max_dew >= 60.0)
+                            || (day == 1 && conv_active && srh1 >= 250 && max_cape >= 300.0 && max_dew >= 60.0)
+                            || (conv_active && eff_llj >= 48.0 && ml_inp.coinc_shear01_kt >= 26.0 && max_cape >= 400.0 && max_dew >= 60.0)
+                        {
+                            2
+                        } else {
+                            1
+                        };
                     }
                     if let Some(w_ml) = pred.wind_pct {
                         let mut w_raw = w_ml;
@@ -4633,7 +4684,21 @@ async fn build_independent_day13_severe_points(
                             w_raw = w_raw.max(15.0);
                         }
                         wind_p = services::ensemble::quantize_5pct(w_raw);
-                        wind_i = inten(wind_p, 5, 25, 45);
+                        // True Conditional Wind Intensity (75+ mph = 2/3 Heeler Sig, 85+ mph / Derecho = 3/3)
+                        wind_i = if wind_p < 5 {
+                            0
+                        } else if wind_p >= 25
+                            && (sig_w_ml >= 16.0 || (conv_active && max_gust >= 72.0 && max_shear >= 55.0))
+                        {
+                            3
+                        } else if sig_w_ml >= 6.5
+                            || (conv_active && max_gust >= 58.0)
+                            || (conv_active && max_shear >= 48.0 && max_cape >= 1000.0 && maxref50 >= 30)
+                        {
+                            2
+                        } else {
+                            1
+                        };
                     }
                     if let Some(h_ml) = pred.hail_pct {
                         let mut h_raw = h_ml;
@@ -4641,7 +4706,31 @@ async fn build_independent_day13_severe_points(
                             h_raw = h_raw.max(15.0);
                         }
                         hail_p = services::ensemble::quantize_5pct(h_raw);
-                        hail_i = inten(hail_p, 5, 20, 40);
+                        // True Conditional Hail Intensity (2.00"+ = 2/3 Heeler Sig, 2.75"+ = 3/3)
+                        // Combines ECMWF 700-500 hPa mid-level lapse rates, 0°C freezing level, CAPE, shear & REFS UH
+                        hail_i = if hail_p < 5 {
+                            0
+                        } else if hail_p >= 25
+                            && (sig_h_ml >= 6.5
+                                || (conv_active
+                                    && max_cape >= 2400.0
+                                    && max_shear >= 42.0
+                                    && frz_ft <= 11800.0
+                                    && (lr75 >= 7.4 || uh150 >= 15)))
+                        {
+                            3
+                        } else if sig_h_ml >= 2.5
+                            || (conv_active
+                                && max_cape >= 1400.0
+                                && max_shear >= 35.0
+                                && frz_ft <= 12500.0
+                                && (lr75 >= 6.8 || max_cape >= 2000.0))
+                            || (uh75 >= 15 && max_cape >= 1000.0 && frz_ft <= 12000.0)
+                        {
+                            2
+                        } else {
+                            1
+                        };
                     }
                 }
             }
@@ -5038,11 +5127,31 @@ async fn build_severe_response(
         .map(|p| p.spc_category.as_str())
         .unwrap_or("NONE");
     let is_quiet_severe = ar_max_t == 0 && ar_max_w == 0 && ar_max_h == 0 && spc_rank(ar_spc_cat) <= 1;
-    let sig_str = if significant_severe {
-        format!(" Official SPC Hatched Significant Severe: {}.", significant_hazards.join(", "))
+    let ar_sig_t = ar_pts.iter().filter(|p| p.tornado_intensity >= 2).count();
+    let ar_sig_w = ar_pts.iter().filter(|p| p.wind_intensity >= 2).count();
+    let ar_sig_h = ar_pts.iter().filter(|p| p.hail_intensity >= 2).count();
+    let mut heeler_sig_hazards: Vec<&str> = Vec::new();
+    if day == 3 {
+        if ar_sig_w > 0 { heeler_sig_hazards.push("Significant Severe"); }
+    } else {
+        if ar_sig_t > 0 { heeler_sig_hazards.push("EF2+ Strong Tornado"); }
+        if ar_sig_w > 0 { heeler_sig_hazards.push("75+ mph Wind"); }
+        if ar_sig_h > 0 { heeler_sig_hazards.push("2\"+ Hail"); }
+    }
+    let heeler_sig_str = if !heeler_sig_hazards.is_empty() {
+        format!(" Heeler Significant Intensity (ML + REFS/Physics): {}.", heeler_sig_hazards.join(", "))
     } else {
         String::new()
     };
+    let sig_str = format!(
+        "{}{}",
+        if significant_severe {
+            format!(" Official SPC Hatched/CIG Significant Severe: {}.", significant_hazards.join(", "))
+        } else {
+            String::new()
+        },
+        heeler_sig_str
+    );
     let diag_str = format!(
         "{}{}{}{}",
         freezing_level_ft

@@ -288,15 +288,17 @@ interface FloatingMapPill {
   lon: number;
   tag: string;
   accentHex: string;
+  dashed?: boolean;
 }
 
 function addRetinaModelPill(pill: FloatingMapPill, grp: L.LayerGroup, pane = 'heelerPillPane') {
+  const bStyle = pill.dashed ? 'dashed' : 'solid';
   L.marker([pill.lat, pill.lon], {
     pane,
     interactive: false,
     icon: L.divIcon({
       className: 'heeler-model-pill',
-      html: `<div style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap;padding:2px 6px;border-radius:5px;background:rgba(9,13,22,0.92);border:1.5px solid ${pill.accentHex};box-shadow:0 2px 6px rgba(0,0,0,0.55);color:#ffffff;font:800 10px/1.15 system-ui,sans-serif;letter-spacing:0.01em;transform:translate(-50%,-50%);"><span style="width:6px;height:6px;border-radius:2px;background:${pill.accentHex};display:inline-block;flex-shrink:0;"></span><span>${escapeHtml(pill.tag)}</span></div>`,
+      html: `<div style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap;padding:2px 6px;border-radius:5px;background:rgba(9,13,22,0.92);border:1.5px ${bStyle} ${pill.accentHex};box-shadow:0 2px 6px rgba(0,0,0,0.55);color:#ffffff;font:800 10px/1.15 system-ui,sans-serif;letter-spacing:0.01em;transform:translate(-50%,-50%);"><span style="width:6px;height:6px;border-radius:2px;background:${pill.accentHex};display:inline-block;flex-shrink:0;"></span><span>${escapeHtml(pill.tag)}</span></div>`,
       iconSize: [0, 0],
       iconAnchor: [0, 0],
     }),
@@ -539,8 +541,16 @@ function buildDay13HazardContourUrl(
       ? p.wind_prob_pct ?? 0
       : p.hail_prob_pct ?? 0;
 
+  const getInt = (p: SeverePoint): number =>
+    hazard === 'tornado'
+      ? p.tornado_intensity ?? 0
+      : hazard === 'wind'
+      ? p.wind_intensity ?? 0
+      : p.hail_intensity ?? 0;
+
   const maxVal = points.reduce((m, p) => Math.max(m, getVal(p)), 0);
-  if (maxVal < 5) return null;
+  const maxInt = points.reduce((m, p) => Math.max(m, getInt(p)), 0);
+  if (maxVal < 5 && maxInt < 2) return null;
 
   const { minLat, maxLat, minLon, maxLon } = SEVERE_DOMAIN_BOUNDS;
   const latToMercY = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
@@ -553,18 +563,21 @@ function buildDay13HazardContourUrl(
   const pLat = points.map((p) => p.lat);
   const pLon = points.map((p) => p.lon);
   const pVal = points.map(getVal);
+  const pInt = points.map(getInt);
   const nPts = points.length;
 
-  // 1. Smooth mesoscale IDW scalar field (104×82) in exact Web Mercator Y (~18mi smoothing avoids pinholes)
+  // 1. Smooth mesoscale IDW scalar fields (104×82) in exact Web Mercator Y: probability + conditional intensity
   const gw = 104;
   const gh = 82;
   const grid = new Float32Array(gw * gh);
+  const sigGrid = new Float32Array(gw * gh);
   for (let gy = 0; gy < gh; gy++) {
     const lat = mercYToLat(mercNorth - ((gy + 0.5) / gh) * mercSpan);
     for (let gx = 0; gx < gw; gx++) {
       const lon = minLon + ((gx + 0.5) / gw) * (maxLon - minLon);
       let wSum = 0;
       let vSum = 0;
+      let iSum = 0;
       for (let i = 0; i < nPts; i++) {
         const dLat = lat - pLat[i];
         const dLon = (lon - pLon[i]) * cosLat;
@@ -572,8 +585,10 @@ function buildDay13HazardContourUrl(
         const w = 1 / Math.pow(d2 + 0.085, 1.75);
         wSum += w;
         vSum += w * pVal[i];
+        iSum += w * pInt[i];
       }
       grid[gy * gw + gx] = wSum > 0 ? vSum / wSum : 0;
+      sigGrid[gy * gw + gx] = wSum > 0 ? iSum / wSum : 0;
     }
   }
 
@@ -685,9 +700,77 @@ function buildDay13HazardContourUrl(
       bandEntries.push({ tag, strokeHex, candidates: bandCandidates });
     }
   }
+
+  // 4. Heeler Significant Severe Intensity contour (ML v2 + REFS/ECMWF Physics equivalent to NWS CIG/Hatched)
+  //    Draws a crisp dark-haloed electric-pink dash-dot outline (0% fill) where intensity >= 2/3 (Significant)
+  //    or >= 3/3 (Extremely Severe), never clashing with NWS white-dotted CIG or Heeler solid probability bands.
+  let sigPillEntry: { tag: string; strokeHex: string; candidates: [number, number][] } | null = null;
+  if (maxInt >= 2) {
+    const sigTiers: [number, string, string, number][] = [
+      [1.55, 'Heeler Sig', '#f472b6', 2.8],
+      [2.55, 'Heeler High Sig', '#fb7185', 3.2],
+    ];
+    for (const [lvl, tag, strokeHex, lw] of sigTiers) {
+      if (maxInt < Math.ceil(lvl)) continue;
+      const traceSig = () => {
+        ctx.beginPath();
+        for (let j = 0; j < gh - 1; j++) {
+          for (let i = 0; i < gw - 1; i++) {
+            const vTL = sigGrid[j * gw + i];
+            const vTR = sigGrid[j * gw + i + 1];
+            const vBR = sigGrid[(j + 1) * gw + i + 1];
+            const vBL = sigGrid[(j + 1) * gw + i];
+            const x0 = ((i + 0.5) / gw) * W;
+            const x1 = ((i + 1.5) / gw) * W;
+            const y0 = ((j + 0.5) / gh) * H;
+            const y1 = ((j + 1.5) / gh) * H;
+
+            const seg: [number, number][] = [];
+            const t = (a: number, b: number) => (lvl - a) / (b - a);
+            if ((vTL < lvl) !== (vTR < lvl)) seg.push([x0 + t(vTL, vTR) * (x1 - x0), y0]);
+            if ((vTR < lvl) !== (vBR < lvl)) seg.push([x1, y0 + t(vTR, vBR) * (y1 - y0)]);
+            if ((vBL < lvl) !== (vBR < lvl)) seg.push([x0 + t(vBL, vBR) * (x1 - x0), y1]);
+            if ((vTL < lvl) !== (vBL < lvl)) seg.push([x0, y0 + t(vTL, vBL) * (y1 - y0)]);
+
+            if (seg.length >= 2) {
+              ctx.moveTo(seg[0][0], seg[0][1]);
+              ctx.lineTo(seg[1][0], seg[1][1]);
+            }
+          }
+        }
+        ctx.stroke();
+      };
+
+      ctx.setLineDash([10, 5, 2, 5]);
+      ctx.strokeStyle = 'rgba(9, 13, 22, 0.90)';
+      ctx.lineWidth = lw + 2.2;
+      traceSig();
+
+      ctx.strokeStyle = strokeHex;
+      ctx.lineWidth = lw;
+      traceSig();
+      ctx.setLineDash([]);
+
+      const sigCandidates: [number, number][] = [];
+      for (let gy = 0; gy < gh; gy += 2) {
+        const lat = mercYToLat(mercNorth - ((gy + 0.5) / gh) * mercSpan);
+        if (lat < 33.25 || lat > 36.25) continue;
+        for (let gx = 0; gx < gw; gx += 2) {
+          const lon = minLon + ((gx + 0.5) / gw) * (maxLon - minLon);
+          if (lon < -94.30 || lon > -90.20) continue;
+          if (sigGrid[gy * gw + gx] >= lvl) {
+            sigCandidates.push([lat, lon]);
+          }
+        }
+      }
+      if (sigCandidates.length >= 4) {
+        sigPillEntry = { tag, strokeHex, candidates: sigCandidates };
+      }
+    }
+  }
   ctx.restore();
 
-  // Keep map uncluttered: show at most 2 Heeler pills (outermost band + peak risk core)
+  // Keep map uncluttered: show at most 2 Heeler probability pills (outermost band + peak risk core) + 1 Sig pill
   const selectedBands =
     bandEntries.length <= 2
       ? bandEntries
@@ -699,6 +782,19 @@ function buildDay13HazardContourUrl(
     if (anchor) {
       usedAnchors.push(anchor);
       pills.push({ lat: anchor[0], lon: anchor[1], tag: band.tag, accentHex: band.strokeHex });
+    }
+  }
+  if (sigPillEntry) {
+    const anchor = pickCleanArkansasAnchor(sigPillEntry.candidates, usedAnchors);
+    if (anchor) {
+      usedAnchors.push(anchor);
+      pills.push({
+        lat: anchor[0],
+        lon: anchor[1],
+        tag: sigPillEntry.tag,
+        accentHex: sigPillEntry.strokeHex,
+        dashed: true,
+      });
     }
   }
 
@@ -724,12 +820,20 @@ function spcLevelMeta(cat: string): { rank: number; short: string; label: string
   }
 }
 
-function intensityLabel(i: number): string {
+function intensityLabel(i: number, hazard?: 'tornado' | 'wind' | 'hail'): string {
+  const sigTag =
+    hazard === 'tornado'
+      ? 'EF2+ Potential'
+      : hazard === 'wind'
+      ? '75+ mph Potential'
+      : hazard === 'hail'
+      ? '2"+ Hail Potential'
+      : 'Significant Severe';
   switch (i) {
     case 3:
-      return '3 — Extremely Severe';
+      return `3 — Extremely Severe (Heeler High Sig)`;
     case 2:
-      return '2 — Significant';
+      return `2 — Significant (Heeler Sig · ${sigTag})`;
     case 1:
       return '1 — Marginal';
     default:
@@ -868,7 +972,7 @@ function renderSevereHazard(
     marker.bindTooltip(
       `<div class="space-y-0.5">
         <div class="font-bold text-white">${escapeHtml(p.name)}, ${escapeHtml(p.state)}</div>
-        <div>Heeler Model: <strong class="font-mono text-cyan-300">${prob}%</strong> (Intensity: ${intensityLabel(intensity)})</div>
+        <div>Heeler Model: <strong class="font-mono text-cyan-300">${prob}%</strong> (Intensity: ${intensityLabel(intensity, hazard)})</div>
         <div>Official NWS SPC: <strong style="color:${spcMeta.color}">${spcMeta.label}</strong></div>
         <div class="text-slate-300">Window: ${winStr}</div>
         ${capeLine}
@@ -1350,6 +1454,19 @@ export function SeverePage({
             ))}
           </div>
         )}
+        {compareMode !== 'spc' && (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-slate-600 dark:text-slate-300">
+            <span className="inline-flex items-center px-1.5 py-1 rounded bg-slate-900 border border-slate-700/80 shrink-0">
+              <span className="w-4 h-0 border-t-2 border-dashed inline-block shrink-0" style={{ borderColor: '#f472b6' }} />
+            </span>
+            <span>
+              <strong className="text-pink-600 dark:text-pink-300">Pink Dash-Dot Outline (Heeler Sig · 2–3/3):</strong>{' '}
+              {isTornado
+                ? 'Heeler ML + REFS higher-intensity area — stronger EF2+ tornadoes possible.'
+                : 'Heeler ML + Physics higher-intensity area — significant severe (75+ mph wind or 2"+ hail) possible.'}
+            </span>
+          </div>
+        )}
         {compareMode === 'overlay' && (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600 dark:text-slate-300">
             <span className="font-semibold text-slate-800 dark:text-white">
@@ -1425,6 +1542,15 @@ export function SeverePage({
         ),
       0
     );
+    const heelerMaxInt = arPts.reduce(
+      (m, p) =>
+        Math.max(
+          m,
+          hazard === 'tornado' ? p.tornado_intensity : hazard === 'wind' ? p.wind_intensity : p.hail_intensity
+        ),
+      0
+    );
+    const heelerSigTag = heelerMaxInt >= 3 ? ' (High Sig)' : heelerMaxInt >= 2 ? ' (Sig)' : '';
     const spcFeats = normalizeSpcFeatures(spcLayer, hazard === 'tornado').filter((f) => !f.isIntensity);
     const polyTouchesAr = (polys: NormalizedSpcFeature['polygons']): boolean => {
       if (arPts.some((p) => pointInPolygons(p.lon, p.lat, polys))) return true;
@@ -1441,14 +1567,14 @@ export function SeverePage({
     const spcMax = spcFeats.reduce((m, f) => (polyTouchesAr(f.polygons) ? Math.max(m, f.dn) : m), 0);
     const label =
       compareMode === 'heeler'
-        ? `Heeler Only · AR max ${heelerMax}%`
+        ? `Heeler Only · AR max ${heelerMax}%${heelerSigTag}`
         : compareMode === 'spc'
         ? spcMax > 0
           ? `NWS SPC Only · up to ${spcMax}%`
           : 'NWS SPC Only · No risk area'
         : compareMode === 'split'
-        ? `Split · Heeler ${heelerMax}% | NWS ${spcMax > 0 ? `${spcMax}%` : '0%'}`
-        : `Heeler ${heelerMax}% · NWS SPC ${spcMax > 0 ? `${spcMax}%` : '0%'}`;
+        ? `Split · Heeler ${heelerMax}%${heelerSigTag} | NWS ${spcMax > 0 ? `${spcMax}%` : '0%'}`
+        : `Heeler ${heelerMax}%${heelerSigTag} · NWS SPC ${spcMax > 0 ? `${spcMax}%` : '0%'}`;
     return (
       <div className="px-2.5 py-1 rounded-lg bg-slate-950/90 text-[10.5px] font-semibold text-white border border-white/20 shadow backdrop-blur">
         {label}
@@ -2596,19 +2722,19 @@ export function SeverePage({
                         <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2 py-1 border border-slate-200/70 dark:border-slate-800">
                           <div className="text-[10px] text-slate-500">Tornado</div>
                           <div>
-                            {p.tornado_prob_pct}% · <strong>{p.tornado_intensity}/3</strong>
+                            {p.tornado_prob_pct}% · <strong className={p.tornado_intensity >= 3 ? 'text-rose-500' : p.tornado_intensity >= 2 ? 'text-pink-500 dark:text-pink-300' : ''}>{p.tornado_intensity}/3{p.tornado_intensity >= 2 ? ' Sig' : ''}</strong>
                           </div>
                         </div>
                         <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2 py-1 border border-slate-200/70 dark:border-slate-800">
                           <div className="text-[10px] text-slate-500">Wind</div>
                           <div>
-                            {p.wind_prob_pct}% · <strong>{p.wind_intensity}/3</strong>
+                            {p.wind_prob_pct}% · <strong className={p.wind_intensity >= 3 ? 'text-rose-500' : p.wind_intensity >= 2 ? 'text-pink-500 dark:text-pink-300' : ''}>{p.wind_intensity}/3{p.wind_intensity >= 2 ? ' Sig' : ''}</strong>
                           </div>
                         </div>
                         <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2 py-1 border border-slate-200/70 dark:border-slate-800">
                           <div className="text-[10px] text-slate-500">Hail</div>
                           <div>
-                            {p.hail_prob_pct}% · <strong>{p.hail_intensity}/3</strong>
+                            {p.hail_prob_pct}% · <strong className={p.hail_intensity >= 3 ? 'text-rose-500' : p.hail_intensity >= 2 ? 'text-pink-500 dark:text-pink-300' : ''}>{p.hail_intensity}/3{p.hail_intensity >= 2 ? ' Sig' : ''}</strong>
                           </div>
                         </div>
                       </div>
@@ -2651,13 +2777,13 @@ export function SeverePage({
                           {p.end_time ?? '—'}
                         </td>
                         <td className="px-4 py-2 font-mono">
-                          {p.tornado_prob_pct}% · <strong>{p.tornado_intensity}/3</strong>
+                          {p.tornado_prob_pct}% · <strong className={p.tornado_intensity >= 3 ? 'text-rose-500' : p.tornado_intensity >= 2 ? 'text-pink-600 dark:text-pink-300' : ''}>{p.tornado_intensity}/3{p.tornado_intensity >= 2 ? ' Sig' : ''}</strong>
                         </td>
                         <td className="px-4 py-2 font-mono">
-                          {p.wind_prob_pct}% · <strong>{p.wind_intensity}/3</strong>
+                          {p.wind_prob_pct}% · <strong className={p.wind_intensity >= 3 ? 'text-rose-500' : p.wind_intensity >= 2 ? 'text-pink-600 dark:text-pink-300' : ''}>{p.wind_intensity}/3{p.wind_intensity >= 2 ? ' Sig' : ''}</strong>
                         </td>
                         <td className="px-4 py-2 font-mono">
-                          {p.hail_prob_pct}% · <strong>{p.hail_intensity}/3</strong>
+                          {p.hail_prob_pct}% · <strong className={p.hail_intensity >= 3 ? 'text-rose-500' : p.hail_intensity >= 2 ? 'text-pink-600 dark:text-pink-300' : ''}>{p.hail_intensity}/3{p.hail_intensity >= 2 ? ' Sig' : ''}</strong>
                         </td>
                         <td className="px-4 py-2 font-mono text-slate-500 dark:text-slate-400">
                           {p.peak_cape_jkg} J/kg · {p.peak_gust_mph} mph
