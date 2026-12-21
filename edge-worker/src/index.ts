@@ -756,8 +756,9 @@ async function serveSeoHtml(request: Request, url: URL, env: Env): Promise<Respo
   const rewritten = injectSeoIntoHtml(rawHtml, meta);
   const headers = new Headers(assetResp.headers);
   headers.set("Content-Type", "text/html; charset=utf-8");
-  // Allow bfcache while still revalidating fresh HTML on navigation
+  // Allow bfcache while always revalidating fresh HTML at both browser & Cloudflare CDN layers
   headers.set("Cache-Control", "no-cache, must-revalidate");
+  headers.set("CDN-Cache-Control", "no-store");
   headers.set("X-Heeler-SEO", meta.status === 404 ? "edge-404" : "edge-ssr-meta");
   applySecurityHeaders(headers, true);
   headers.delete("Content-Encoding");

@@ -541,13 +541,40 @@ export function App() {
   const [homeLoading, setHomeLoading] = useState<boolean>(true);
   const [homeError, setHomeError] = useState<string | null>(null);
 
-  const [precipTimeframe, setPrecipTimeframe] = useState<string>('1d');
-  const [precipType, setPrecipType] = useState<string>('all');
+  const [precipTimeframe, setPrecipTimeframe] = useState<string>(() => {
+    try {
+      const saved = sessionStorage.getItem('heeler_precip_tf');
+      if (saved && ['24h', '1d', '3d', '5d', '7d'].includes(saved)) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return '1d';
+  });
+  const [precipType, setPrecipType] = useState<string>(() => {
+    try {
+      const saved = sessionStorage.getItem('heeler_precip_type');
+      if (saved && ['all', 'rain', 'snow', 'ice'].includes(saved)) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'all';
+  });
   const [precipData, setPrecipData] = useState<PrecipMapResponse | null>(null);
   const [precipLoading, setPrecipLoading] = useState<boolean>(false);
   const [precipError, setPrecipError] = useState<string | null>(null);
 
-  const [severeDay, setSevereDay] = useState<1 | 2 | 3 | '4-8'>(1);
+  const [severeDay, setSevereDay] = useState<1 | 2 | 3 | '4-8'>(() => {
+    try {
+      const saved = sessionStorage.getItem('heeler_severe_day');
+      if (saved === '1') return 1;
+      if (saved === '2') return 2;
+      if (saved === '3') return 3;
+      if (saved === '4-8') return '4-8';
+    } catch {
+      // ignore storage errors
+    }
+    return 1;
+  });
   const [severeData, setSevereData] = useState<SevereMapResponse | null>(null);
   const [severeExtendedData, setSevereExtendedData] = useState<SevereExtendedResponse | null>(null);
   const [severeLoading, setSevereLoading] = useState<boolean>(false);
@@ -592,6 +619,16 @@ export function App() {
     if (isDesktopApp) return;
     safeStorageSet('heeler_view_mode', viewMode);
   }, [isDesktopApp, viewMode]);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('heeler_severe_day', String(severeDay));
+      sessionStorage.setItem('heeler_precip_tf', precipTimeframe);
+      sessionStorage.setItem('heeler_precip_type', precipType);
+    } catch {
+      // ignore restricted storage environments
+    }
+  }, [severeDay, precipTimeframe, precipType]);
 
   // Keep browser URL cleanly synced (clean SEO paths on web, query params inside Tauri desktop)
   useEffect(() => {
@@ -756,29 +793,52 @@ export function App() {
     if (manualRefreshing) return;
     setManualRefreshing(true);
     try {
-      // Soft in-place refresh: clears tab freshness timers & re-fetches active tab + alerts without destroying radar zoom/layers
-      tabLastFetchRef.current = {};
-      setHomeRefreshNonce((n) => n + 1);
-      setTabRetryNonce((n) => n + 1);
-      setLongRangeRetryNonce((n) => n + 1);
-      setSeasonalRetryNonce((n) => n + 1);
-      api
-        .alerts()
-        .then((res) => {
-          if (Array.isArray(res.alerts)) setLiveAlerts(res.alerts);
-        })
-        .catch(() => {});
+      const cleanupTasks: Promise<unknown>[] = [];
       if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-        await Promise.race([
+        cleanupTasks.push(
           navigator.serviceWorker
             .getRegistration()
             .then((reg) => reg?.update())
-            .catch(() => {}),
-          new Promise<void>((resolve) => window.setTimeout(resolve, 400)),
+            .catch(() => {})
+        );
+      }
+      if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
+        cleanupTasks.push(
+          caches
+            .keys()
+            .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+            .catch(() => {})
+        );
+      }
+      // Force the browser/PWA HTTP cache to revalidate HTML from Cloudflare Edge BEFORE reloading
+      // so newly deployed site updates appear immediately without closing & reopening the app/tab.
+      if (!isDesktopApp && typeof window !== 'undefined') {
+        cleanupTasks.push(
+          fetch(window.location.href, {
+            cache: 'reload',
+            credentials: 'same-origin',
+            headers: { Accept: 'text/html' },
+          }).catch(() => {})
+        );
+      }
+      if (cleanupTasks.length > 0) {
+        await Promise.race([
+          Promise.all(cleanupTasks),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 650)),
         ]);
       }
     } finally {
-      window.setTimeout(() => setManualRefreshing(false), 650);
+      // Real full page reload (preserving active tab via URL and Day/Precip selection via sessionStorage)
+      window.location.reload();
+      // Fallback only if a locked-down environment ignores reload()
+      window.setTimeout(() => {
+        tabLastFetchRef.current = {};
+        setHomeRefreshNonce((n) => n + 1);
+        setTabRetryNonce((n) => n + 1);
+        setLongRangeRetryNonce((n) => n + 1);
+        setSeasonalRetryNonce((n) => n + 1);
+        setManualRefreshing(false);
+      }, 1800);
     }
   };
 
