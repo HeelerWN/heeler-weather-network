@@ -39,8 +39,8 @@ from ar_hubs import (
 )
 
 ECMWF_BASES = [
-    "https://data.ecmwf.int/forecasts",
     "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
+    "https://data.ecmwf.int/forecasts",
 ]
 CT = ZoneInfo("America/Chicago")
 
@@ -266,7 +266,7 @@ def main() -> None:
         return step, grib_url, {}
 
     step_idxs = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
         for res in ex.map(_fetch_idx, STEPS):
             if res[2]:
                 step_idxs.append(res)
@@ -280,7 +280,7 @@ def main() -> None:
             jobs.append((step, fld, url, rng))
 
     blobs: Dict[Tuple[int, str], bytes] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
         fmap = {ex.submit(http_get_range, sess, url, rng, 18, 3): (step, fld) for step, fld, url, rng in jobs}
         for fut in concurrent.futures.as_completed(fmap):
             key = fmap[fut]
@@ -289,9 +289,9 @@ def main() -> None:
             except Exception:
                 continue
 
-    # step -> fld -> array[49] (decoded in parallel across 8 Ryzen cores!)
+    # step -> fld -> array[49] (decoded in parallel across 12 Ryzen cores!)
     grid_vals: Dict[int, Dict[str, np.ndarray]] = {}
-    decoded_map = parallel_decode_regular_grid_blobs(sorted(blobs.items()), max_workers=8)
+    decoded_map = parallel_decode_regular_grid_blobs(sorted(blobs.items()), max_workers=12)
     decoded_count = len(decoded_map)
     for (step, fld), arr in decoded_map.items():
         grid_vals.setdefault(step, {})[fld] = arr

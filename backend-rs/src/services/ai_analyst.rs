@@ -1037,7 +1037,8 @@ pub fn verify_grounded_severe_prose(
     if spc_rank < 1 && lc.contains("marginal risk") && !lc.contains("no marginal risk") {
         return false;
     }
-    // Reject fabricated watches/warnings/emergencies unless explicitly present in verified facts
+    // Reject fabricated active watches/warnings/emergencies unless present in verified facts
+    // or clearly phrased as conditional safety preparedness ("if a tornado warning is issued", "no tornado watch").
     for alert_phrase in [
         "tornado emergency",
         "tornado warning",
@@ -1045,11 +1046,23 @@ pub fn verify_grounded_severe_prose(
         "severe thunderstorm warning",
         "severe thunderstorm watch",
     ] {
-        if lc.contains(alert_phrase)
-            && !lc.contains(&format!("no {}", alert_phrase))
-            && !facts_lc.contains(alert_phrase)
-        {
-            return false;
+        if lc.contains(alert_phrase) && !facts_lc.contains(alert_phrase) {
+            let safe_context = [
+                format!("no {}", alert_phrase),
+                format!("if a {}", alert_phrase),
+                format!("if any {}", alert_phrase),
+                format!("in case a {}", alert_phrase),
+                format!("case of a {}", alert_phrase),
+                format!("for any {}", alert_phrase),
+                format!("for a {}", alert_phrase),
+                format!("possible {}", alert_phrase),
+                format!("potential {}", alert_phrase),
+            ]
+            .iter()
+            .any(|p| lc.contains(p));
+            if !safe_context {
+                return false;
+            }
         }
     }
     // Scan explicit percentages ("XX%") — reject fabricated spikes (> max(ar_max_pct, spc_floor) + 25),
@@ -1174,6 +1187,14 @@ mod tests {
             "SLGT",
             false,
             Some("Active Tornado Warning in Pulaski County; SPC SLGT, 15% wind"),
+        ));
+        // Conditional overnight safety advice ("if a tornado warning is issued") passes cleanly
+        assert!(verify_grounded_severe_prose(
+            "Have multiple ways to receive alerts overnight in case a tornado warning is issued inside the Slight Risk.",
+            15,
+            "SLGT",
+            false,
+            Some("SPC SLGT, 15% wind, 5% tornado"),
         ));
     }
 

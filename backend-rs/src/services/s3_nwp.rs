@@ -654,7 +654,7 @@ pub async fn fetch_ecmwf_s3_snapshot(
         return Ok(f);
     }
     let lut_dir = format!("{}/radar_cache", data_dir);
-    match run_json_worker::<EcmwfS3Snapshot>("ecmwf_s3_worker.py", &lut_dir, 90).await {
+    match run_json_worker::<EcmwfS3Snapshot>("ecmwf_s3_worker.py", &lut_dir, 120).await {
         Ok(snap) => {
             info!(
                 "Direct AWS S3 {} refreshed in {}ms ({} records, AR max PWAT={:.2}\" {}% normal, LLJ850={} kt, lapse={:.1}°C/km).",

@@ -47,13 +47,14 @@ function severeProbColor(prob: number): string {
   return '#e879f9';
 }
 
-function severeProbRgb(prob: number): [number, number, number, number] {
+function severeProbRgb(prob: number, isTornado = false): [number, number, number, number] {
   if (prob >= 62) return [232, 121, 249, 138]; // 65-90% bright orchid
   if (prob >= 47) return [192, 38, 211, 130]; // 50-60% electric purple
   if (prob >= 32) return [147, 51, 234, 122]; // 35-45% vivid violet
   if (prob >= 17) return [99, 102, 241, 114]; // 20-30% electric indigo
   if (prob >= 7.5) return [59, 130, 246, 106]; // 10-15% royal blue
-  return [6, 182, 212, 90]; // 5% cyan
+  if (isTornado && prob < 3.5) return [103, 232, 249, 68]; // 2% light aqua-cyan
+  return [6, 182, 212, 92]; // 5% cyan
 }
 
 const SEVERE_DOMAIN_BOUNDS = {
@@ -564,9 +565,10 @@ function buildDay13HazardContourUrl(
       ? p.wind_sig ?? 0
       : p.hail_sig ?? 0;
 
+  const isTornado = hazard === 'tornado';
   const maxVal = points.reduce((m, p) => Math.max(m, getVal(p)), 0);
   const maxSig = points.reduce((m, p) => Math.max(m, getSig(p)), 0);
-  if (maxVal < 5 && maxSig < 1) return null;
+  if (maxVal < (isTornado ? 2 : 5) && maxSig < 1) return null;
 
   const { minLat, maxLat, minLon, maxLon } = SEVERE_DOMAIN_BOUNDS;
   const latToMercY = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
@@ -632,8 +634,9 @@ function buildDay13HazardContourUrl(
       const v =
         (grid[r0 + x0] * (1 - dx) + grid[r0 + x0 + 1] * dx) * (1 - dy) +
         (grid[r1 + x0] * (1 - dx) + grid[r1 + x0 + 1] * dx) * dy;
-      if (v < 2.6) continue;
-      const [cr, cg, cb, ca] = severeProbRgb(v);
+      const minFill = isTornado ? 1.4 : 2.6;
+      if (v < minFill) continue;
+      const [cr, cg, cb, ca] = severeProbRgb(v, isTornado);
       const idx = (y * W + x) * 4;
       pxData[idx] = cr;
       pxData[idx + 1] = cg;
@@ -643,15 +646,25 @@ function buildDay13HazardContourUrl(
   }
   ctx.putImageData(img, 0, 0);
 
-  // 3. Crisp marching-squares contour outlines aligned 1-to-1 with the 6 legend color bands
-  const levels: [number, number, string, string, number][] = [
-    [2.6, 7.5, 'Heeler 5%', '#22d3ee', 2.0],
-    [7.5, 17.5, 'Heeler 10–15%', '#3b82f6', 2.3],
-    [17.5, 32.5, 'Heeler 20–30%', '#818cf8', 2.6],
-    [32.5, 47.5, 'Heeler 35–45%', '#a855f7', 2.8],
-    [47.5, 62.5, 'Heeler 50–60%', '#d946ef', 3.0],
-    [62.5, 999.0, 'Heeler 65%+', '#f0abfc', 3.2],
-  ];
+  // 3. Crisp marching-squares contour outlines aligned 1-to-1 with the legend color bands
+  //    (Tornado includes the official 2% Marginal tier so 2% cities match the table 1-to-1!)
+  const levels: [number, number, string, string, number][] = isTornado
+    ? [
+        [1.4, 3.5, 'Heeler 2%', '#67e8f9', 1.8],
+        [3.5, 7.5, 'Heeler 5%', '#06b6d4', 2.1],
+        [7.5, 17.5, 'Heeler 10–15%', '#3b82f6', 2.3],
+        [17.5, 32.5, 'Heeler 20–30%', '#818cf8', 2.6],
+        [32.5, 47.5, 'Heeler 35–45%', '#a855f7', 2.8],
+        [47.5, 999.0, 'Heeler 50–60%', '#d946ef', 3.0],
+      ]
+    : [
+        [2.6, 7.5, 'Heeler 5%', '#22d3ee', 2.0],
+        [7.5, 17.5, 'Heeler 10–15%', '#3b82f6', 2.3],
+        [17.5, 32.5, 'Heeler 20–30%', '#818cf8', 2.6],
+        [32.5, 47.5, 'Heeler 35–45%', '#a855f7', 2.8],
+        [47.5, 62.5, 'Heeler 50–60%', '#d946ef', 3.0],
+        [62.5, 999.0, 'Heeler 65%+', '#f0abfc', 3.2],
+      ];
 
   ctx.save();
   ctx.lineCap = 'round';
@@ -1495,7 +1508,16 @@ export function SeverePage({
         {compareMode !== 'spc' && (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <span className="font-semibold text-slate-700 dark:text-slate-200">Heeler Model (Cool Blue–Purple Fill):</span>
-            {(isHail
+            {(isTornado
+              ? [
+                  { l: '2%', c: '#67e8f9' },
+                  { l: '5%', c: '#06b6d4' },
+                  { l: '10–15%', c: '#3b82f6' },
+                  { l: '20–30%', c: '#6366f1' },
+                  { l: '35–45%', c: '#9333ea' },
+                  { l: '50–60%', c: '#c026d3' },
+                ]
+              : isHail
               ? [
                   { l: '5%', c: '#06b6d4' },
                   { l: '10–15%', c: '#3b82f6' },
@@ -2463,11 +2485,13 @@ export function SeverePage({
 
             <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
               <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
-                <RotateCw className={`w-3.5 h-3.5 ${(stormEnv.srh_0_1km ?? 0) >= 200 ? 'text-amber-500' : 'text-emerald-500'}`} /> Low-Level Spin
+                <RotateCw className={`w-3.5 h-3.5 ${(stormEnv.srh_0_1km ?? 0) >= 200 || stormEnv.hslc_risk ? 'text-amber-500' : 'text-emerald-500'}`} /> Low-Level Spin
               </div>
               <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-white">
                 {effectiveDay === 1 && stormEnv.srh_0_1km != null
                   ? `${stormEnv.srh_0_1km}`
+                  : stormEnv.hslc_risk
+                  ? 'Elevated (HSLC)'
                   : effectiveDay === 1
                   ? 'N/A'
                   : 'Day 1 only'}

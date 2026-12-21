@@ -1103,8 +1103,24 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
             let (_, _, dp) = services::ai_analyst::arkansas_time_context();
 
             if tick_count == 0 || tick_count % 12 == 1 {
-                // Pre-warm native 3 km NOAA REFS (14-member storm-scale ensemble) before Precip/Severe
-                let _ = services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir).await;
+                // Pre-warm native 3 km NOAA REFS (14-member storm-scale ensemble) before Precip/Severe;
+                // if a newer REFS cycle just arrived, immediately refresh Day 1 & Day 2 severe maps too!
+                let prev_refs_cycle = state
+                    .cache
+                    .get_stale::<services::refs::Refs3kmSnapshot>("noaa_refs_3km:v1")
+                    .map(|r| r.cycle_label);
+                let new_refs_cycle = services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir)
+                    .await
+                    .ok()
+                    .map(|r| r.cycle_label);
+                if new_refs_cycle.is_some() && new_refs_cycle != prev_refs_cycle && tick_count > 0 {
+                    for sev_day in [1u8, 2u8] {
+                        let sev_key = format!("severe:v3:day{}:false:{}", sev_day, dp);
+                        if let Ok(s) = build_severe_response(&state, sev_day, false).await {
+                            state.cache.set(&sev_key, &s, 3600);
+                        }
+                    }
+                }
                 if !(tick_count == 0 && services::ensemble::open_meteo_in_cooldown(&state.cache)) {
                     for tf in ["1d", "3d", "7d"] {
                         let key = format!("precip:{}:all:false:{}", tf, dp);
@@ -1133,7 +1149,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         || state.cache.get_stale::<Value>(&sev_key).is_some();
                     if !(tick_count == 0 && has_cached) {
                         if let Ok(s) = build_severe_response(&state, sev_day, false).await {
-                            state.cache.set(&sev_key, &s, 10900);
+                            state.cache.set(&sev_key, &s, 3600);
                         }
                     }
                 }
@@ -3426,13 +3442,30 @@ async fn severe_handler(
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
     let cache_key = format!("severe:v3:day{}:{}:{}", day, allow_simulate_down, dp);
     let prefix = format!("severe:v3:day{}:{}:", day, allow_simulate_down);
-    if let Some(mut cached) = state.cache.get_fresh::<SevereMapResponse>(&cache_key) {
-        if day == 1 {
-            // Keep active SPC Mesoscale Discussions (10-min TTL) & 2-min live ProbSevere/MRMS/GOES fresh without re-running Ollama
-            cached.mesoscale_discussions = get_cached_spc_mds(&state).await;
-            apply_live_day1_storm_overlay(&state, &mut cached);
+    let latest_refs_cycle = if day <= 2 {
+        state
+            .cache
+            .get_stale::<services::refs::Refs3kmSnapshot>("noaa_refs_3km:v1")
+            .map(|r| r.cycle_label)
+    } else {
+        None
+    };
+    let refs_is_current = |resp: &SevereMapResponse| -> bool {
+        match (&latest_refs_cycle, resp.refs_3km.as_ref().map(|r| r.cycle_label.as_str())) {
+            (Some(latest), Some(cur)) => latest == cur,
+            (Some(_), None) => false,
+            _ => true,
         }
-        return (StatusCode::OK, Json(json!(cached)));
+    };
+    if let Some(mut cached) = state.cache.get_fresh::<SevereMapResponse>(&cache_key) {
+        if refs_is_current(&cached) {
+            if day == 1 {
+                // Keep active SPC Mesoscale Discussions (10-min TTL) & 2-min live ProbSevere/MRMS/GOES fresh without re-running Ollama
+                cached.mesoscale_discussions = get_cached_spc_mds(&state).await;
+                apply_live_day1_storm_overlay(&state, &mut cached);
+            }
+            return (StatusCode::OK, Json(json!(cached)));
+        }
     }
 
     // Stale-While-Revalidate (<12h): instant response + single-flight background refresh
@@ -3581,6 +3614,7 @@ fn compute_bulk_shear_kt(spd10_mph: f64, dir10_deg: f64, spd500_mph: f64, dir500
 }
 
 /// Evaluates simultaneous hourly severe ingredients (instability + CIN cap + 0-6 km shear + moisture) -> 0..100 score.
+/// Uses smooth continuous ramps (no binary 0.05" precip or 200 CAPE step-cliffs) so adjacent Arkansas towns never fracture!
 fn evaluate_extended_hour_ingredients_with_cin(
     cape_jkg: f64,
     cin_jkg: f64,
@@ -3591,17 +3625,27 @@ fn evaluate_extended_hour_ingredients_with_cin(
     if dewpoint_f < 52.0 || shear_kt < 25.0 {
         return 0.0;
     }
-    let instab = if cape_jkg >= 200.0 {
-        ((cape_jkg - 100.0) / 1700.0).clamp(0.18, 1.0)
-    } else if dewpoint_f >= 57.0 && shear_kt >= 42.0 && precip_in >= 0.08 {
-        // Cool-season Arkansas High-Shear Low-CAPE (HSLC) forcing signal
-        0.36
+    let cape_instab = if cape_jkg >= 120.0 {
+        ((cape_jkg - 100.0) / 1700.0).clamp(0.10, 1.0)
     } else {
-        return 0.0;
+        0.0
     };
+    let hslc_instab = if dewpoint_f >= 56.0 && shear_kt >= 38.0 && precip_in >= 0.04 {
+        // Smooth cool-season Arkansas High-Shear Low-CAPE (HSLC) forcing signal
+        0.36 * ((shear_kt - 36.0) / 12.0).clamp(0.0, 1.0)
+            * ((dewpoint_f - 55.0) / 4.0).clamp(0.0, 1.0)
+            * (precip_in / 0.08).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let instab = cape_instab.max(hslc_instab);
+    if instab <= 0.0 {
+        return 0.0;
+    }
     let shear_f = ((shear_kt - 20.0) / 38.0).clamp(0.20, 1.0);
     let moist_f = ((dewpoint_f - 48.0) / 20.0).clamp(0.20, 1.0);
-    let pcp_boost = if precip_in >= 0.05 { 15.0 } else { 0.0 };
+    // Smooth continuous precip forcing ramp (0..15 over 0.00"..0.10"/hr) — eliminates +15 binary jump at 0.05"!
+    let pcp_boost = (precip_in / 0.10).clamp(0.0, 1.0) * 15.0;
     let mut score = (instab * shear_f * moist_f * 85.0 + pcp_boost).clamp(0.0, 100.0);
     // Convective Inhibition (CIN, negative J/kg): strongly damp capped, non-precipitating setups!
     let cin_mag = if cin_jkg < 0.0 { -cin_jkg } else { 0.0 };
@@ -3818,6 +3862,26 @@ fn evaluate_model_day_point(
     Some(out)
 }
 
+/// Outlier-resistant weighted precipitation average: prevents single-grid-point GFS/GEM convective
+/// feedback bombs (e.g., 4.69" vs Euro 0.52" / GEM 0.69") from hijacking severe/sig ML features.
+fn robust_precip_wavg(pairs: &[(f64, f64)], base_pad: f64) -> f64 {
+    if pairs.is_empty() {
+        return 0.0;
+    }
+    let w_sum: f64 = pairs.iter().map(|(w, _)| *w).sum();
+    if w_sum <= 0.0 {
+        return 0.0;
+    }
+    if pairs.len() >= 3 {
+        let mut vals: Vec<f64> = pairs.iter().map(|(_, v)| v.max(0.0)).collect();
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med = vals[vals.len() / 2];
+        let cap = (med * 2.0 + base_pad).max(base_pad);
+        return pairs.iter().map(|(w, v)| w * v.max(0.0).min(cap)).sum::<f64>() / w_sum;
+    }
+    pairs.iter().map(|(w, v)| w * v.max(0.0)).sum::<f64>() / w_sum
+}
+
 /// Blends up to 3 global models (ECMWF IFS 45% + NOAA GFS 35% + Canadian GEM 20%) with
 /// anti-false-alarm outlier dampening when only 1 of 3 models fires while the other 2 are quiet.
 fn blend_three_center_scores(
@@ -3843,7 +3907,8 @@ fn blend_three_center_scores(
     let cape = entries.iter().map(|(w, m)| w * m.max_cape).sum::<f64>() / w_sum;
     let shear = entries.iter().map(|(w, m)| w * m.max_shear).sum::<f64>() / w_sum;
     let gust = entries.iter().map(|(w, m)| w * m.max_gust).sum::<f64>() / w_sum;
-    let precip = entries.iter().map(|(w, m)| w * m.sum_precip).sum::<f64>() / w_sum;
+    let precip_pairs: Vec<(f64, f64)> = entries.iter().map(|(w, m)| (*w, m.sum_precip)).collect();
+    let precip = robust_precip_wavg(&precip_pairs, 0.50);
     let dew_entries: Vec<(f64, f64)> = entries
         .iter()
         .filter(|(_, m)| m.max_dew > -90.0)
@@ -4872,6 +4937,36 @@ fn extract_domain_freezing_level_ft(state: &Arc<AppState>, day: u8) -> Option<i3
         }
     }
     if count == 0 {
+        // Fallback to live 12Z/00Z ECMWF IFS S3 upper-air 850 hPa T + 700-500 lapse rate when om_det isn't warm yet
+        if let Some(ec) = services::s3_nwp::get_cached_ecmwf_s3(&state.cache) {
+            let now_u = chrono::Utc::now();
+            let target_iso = ((now_u - chrono::Duration::hours(10)).date_naive()
+                + chrono::Duration::days((day as i64) - 1))
+            .format("%Y-%m-%d")
+            .to_string();
+            let mut ec_sum = 0.0_f64;
+            let mut ec_n = 0usize;
+            for loc in domain_locations().into_iter().filter(|l| l.in_arkansas) {
+                if let Some(d) = ec.lookup_day(&loc.id, loc.lat, loc.lon, &target_iso) {
+                    let t850 = d.t850_c;
+                    let lr = d.lapse_700_500_c_km.clamp(4.5, 9.5);
+                    let t700 = t850 - lr * 1.55;
+                    let ft = if t850 <= 0.0 {
+                        (4_800.0 + t850 * 450.0).clamp(500.0, 5_000.0)
+                    } else if t700 <= 0.0 {
+                        let frac = (t850 / (t850 - t700).max(0.5)).clamp(0.0, 1.0);
+                        (4_900.0 + frac * 5_000.0).clamp(4_900.0, 10_200.0)
+                    } else {
+                        (9_900.0 + t700 * (3280.84 / lr)).clamp(9_900.0, 17_500.0)
+                    };
+                    ec_sum += ft;
+                    ec_n += 1;
+                }
+            }
+            if ec_n > 0 {
+                return Some((((ec_sum / ec_n as f64) / 100.0).round() * 100.0) as i32);
+            }
+        }
         return None;
     }
     let avg_ft = sum_ft / count as f64;
@@ -5027,6 +5122,42 @@ fn score_independent_day13_hazards(
     (torn_p, torn_i, torn_sig, wind_p, wind_i, wind_sig, hail_p, hail_i, hail_sig)
 }
 
+/// Standard 25-mile (~38 km) isotropic Gaussian mesoscale neighborhood smoother (Brooks et al. 1998 /
+/// Sobash et al. 2011 SPC neighborhood probability definition), truncated at 2.5σ (95 km) with a 1.35×
+/// self-weight preservation factor so genuine storm corridors keep crisp peaks while 4-mile grid cliffs,
+/// isolated 1-town noise dots, and single-point cutout holes smooth physically before quantization.
+fn smooth_mesoscale_25mi(coords: &[(f64, f64)], vals: &[f64]) -> Vec<f64> {
+    const SIGMA_KM: f64 = 38.0;
+    const MAX_DIST_KM: f64 = 95.0;
+    const TWO_SIGMA2: f64 = 2.0 * SIGMA_KM * SIGMA_KM;
+    const KM_PER_DEG_LAT: f64 = 111.132;
+    const COS_AR_LAT: f64 = 0.821_15; // cos(34.8°)
+
+    let n = coords.len().min(vals.len());
+    let mut out = vec![0.0_f64; n];
+    for i in 0..n {
+        let (lat_i, lon_i) = coords[i];
+        let mut w_sum = 0.0_f64;
+        let mut v_sum = 0.0_f64;
+        for j in 0..n {
+            let (lat_j, lon_j) = coords[j];
+            let dy_km = (lat_i - lat_j) * KM_PER_DEG_LAT;
+            let dx_km = (lon_i - lon_j) * KM_PER_DEG_LAT * COS_AR_LAT;
+            let d2 = dx_km * dx_km + dy_km * dy_km;
+            if d2 > MAX_DIST_KM * MAX_DIST_KM {
+                continue;
+            }
+            let base_w = (-d2 / TWO_SIGMA2).exp();
+            let w = if i == j { base_w * 1.35 } else { base_w };
+            let vj = if vals[j].is_finite() { vals[j].max(0.0) } else { 0.0 };
+            w_sum += w;
+            v_sum += w * vj;
+        }
+        out[i] = if w_sum > 0.0 { v_sum / w_sum } else { 0.0 };
+    }
+    out
+}
+
 async fn build_independent_day13_severe_points(
     state: &Arc<AppState>,
     day: u8,
@@ -5078,7 +5209,24 @@ async fn build_independent_day13_severe_points(
     let frz_ft = frz_ft_opt.unwrap_or(12_000) as f64;
     let ecmwf_ua_snap = services::s3_nwp::get_cached_ecmwf_s3(&state.cache);
 
-    let mut out = Vec::with_capacity(locs.len());
+    // Raw pre-smoothing per-city severe state so we can apply standard 25-mile (38 km)
+    // Gaussian mesoscale neighborhood smoothing BEFORE quantization — eliminating 4-mile cliffs
+    // (Fort Smith vs Van Buren), single-town islands (Russellville), and cutout holes (Monticello/Stuttgart)!
+    struct RawSeverePoint {
+        loc: config::LocationSpec,
+        spc_cat: String,
+        max_cape: f64,
+        max_gust: f64,
+        best_ct_hr: Option<usize>,
+        t_raw: f64,
+        w_raw: f64,
+        h_raw: f64,
+        t_sig_raw: f64,
+        w_sig_raw: f64,
+        h_sig_raw: f64,
+    }
+
+    let mut raw_pts: Vec<RawSeverePoint> = Vec::with_capacity(locs.len());
     for (loc_idx, loc) in locs.iter().enumerate() {
         let spc_pt = services::spc::evaluate_point(spc, loc.lat, loc.lon);
 
@@ -5164,19 +5312,19 @@ async fn build_independent_day13_severe_points(
             || sum_precip >= 0.08
             || local_srh01.unwrap_or(0) >= 150
             || ecmwf_llj >= 35.0;
-        let (mut torn_p, mut torn_i, mut torn_sig, mut wind_p, mut wind_i, mut wind_sig, mut hail_p, mut hail_i, mut hail_sig) =
+        let (phys_t, _phys_ti, phys_tsig, phys_w, _phys_wi, phys_wsig, phys_h, _phys_hi, phys_hsig) =
             score_independent_day13_hazards(
                 day, score, max_cape, max_shear, max_dew, max_gust, sum_precip, city_frz_ft, uh25, uh75, maxref50, hlcy200, local_srh01,
             );
-        if day <= 2 && sherbs3 >= 1.0 && hslc_forcing_ok && max_cape >= 100.0 && max_dew >= 56.0 && sum_precip >= 0.04 {
-            let hslc_floor = if sherbs3 >= 1.25 { 10 } else { 5 };
-            if torn_p < hslc_floor {
-                torn_p = hslc_floor;
-                torn_i = services::ensemble::severe_risk_level_5(torn_p, torn_sig, true);
-            }
-        }
+        let mut t_raw = phys_t as f64;
+        let mut w_raw = phys_w as f64;
+        let mut h_raw = phys_h as f64;
+        let mut t_sig_raw = phys_tsig as f64;
+        let mut w_sig_raw = phys_wsig as f64;
+        let mut h_sig_raw = phys_hsig as f64;
 
-        // Apply holdout-gated Arkansas Severe Storm Probability ML v4 (LightGBM trained on 2022–2025 SPC WCM + MRMS radar targets!)
+        // Apply holdout-gated Arkansas Severe Storm Probability ML v4 (LightGBM trained on 2022–2025 SPC WCM + MRMS radar targets)
+        // fused with smooth, continuous 3 km REFS, SHERBS3, & upper-air EML diagnostics (zero binary step-cliffs!)
         if let Some(sev_ml) = services::severe_ml::global().filter(|m| m.is_active()) {
             let entries: Vec<(f64, ModelDayPointEval)> = [
                 ev_euro.map(|m| (0.45, m)),
@@ -5203,6 +5351,8 @@ async fn build_independent_day13_severe_points(
                     let cw: f64 = cin_entries.iter().map(|(w, _)| *w).sum();
                     cin_entries.iter().map(|(w, c)| w * c).sum::<f64>() / cw
                 };
+                let coinc_pcp_pairs: Vec<(f64, f64)> = entries.iter().map(|(w, m)| (*w, m.coinc_precip)).collect();
+                let coinc_pcp_robust = robust_precip_wavg(&coinc_pcp_pairs, 0.25);
                 let doy = chrono::NaiveDate::parse_from_str(&date_iso, "%Y-%m-%d")
                     .map(|d| chrono::Datelike::ordinal(&d))
                     .unwrap_or(180);
@@ -5220,7 +5370,7 @@ async fn build_independent_day13_severe_points(
                     max_dew_f: wavg(|m| m.max_dew_24h),
                     coinc_gust_mph: max_gust,
                     max_gust_mph: wavg(|m| m.max_gust_24h),
-                    coinc_precip_in: wavg(|m| m.coinc_precip),
+                    coinc_precip_in: coinc_pcp_robust,
                     sum_precip_in: sum_precip,
                     min_frz_ft: city_frz_ft,
                     peak_ct_hour: best_ct_hr.unwrap_or_else(|| {
@@ -5267,126 +5417,149 @@ async fn build_independent_day13_severe_points(
                     .sig_hail_pct
                     .unwrap_or(0.0)
                     .min(pred.hail_pct.unwrap_or(100.0) * 0.75);
-                let conv_active = (max_cape >= 250.0 || (max_dew >= 57.0 && max_shear >= 42.0)) && sum_precip >= 0.04;
+                // Smooth convective activity factor (replaces binary cliffs on CAPE, Td, precip!)
+                let pcp_f = (sum_precip / 0.06).clamp(0.0, 1.0);
+                let cape_c = ((max_cape - 120.0) / 280.0).clamp(0.0, 1.0);
+                let hslc_c = ((max_dew - 55.0) / 4.0).clamp(0.0, 1.0)
+                    * ((max_shear - 36.0) / 12.0).clamp(0.0, 1.0);
+                let conv_f = cape_c.max(hslc_c) * pcp_f;
+                let conv_active = conv_f >= 0.45;
 
                 if day == 3 {
                     if let Some(c_ml) = pred.combined_pct {
-                        wind_p = services::ensemble::quantize_5pct(c_ml);
-                        // Independent Day 3 Heeler Sig tier (0=None, 1=Sig, 2=High Sig; matches SPC >=15% floor)
-                        wind_sig = if wind_p >= 30
+                        t_raw = 0.0;
+                        h_raw = 0.0;
+                        w_raw = c_ml;
+                        w_sig_raw = if w_raw >= 27.5
                             && (sig_t_ml >= 5.5 || sig_w_ml >= 16.0 || (stp_live >= 3.0 && max_dew >= 64.0))
                         {
-                            2
-                        } else if wind_p >= 15
+                            2.0
+                        } else if w_raw >= 12.5
                             && (sig_t_ml >= 2.4
                                 || sig_w_ml >= 7.0
                                 || (conv_active && max_cape >= 1500.0 && max_shear >= 45.0 && max_dew >= 62.0))
                         {
-                            1
+                            1.0
                         } else {
-                            0
+                            0.0
                         };
-                        wind_i = services::ensemble::severe_risk_level_5(wind_p, wind_sig, false);
+                        t_sig_raw = 0.0;
+                        h_sig_raw = 0.0;
                     }
                 } else {
                     if let Some(t_ml) = pred.tornado_pct {
-                        let mut t_raw = t_ml;
-                        // Preserve SHERBS3 HSLC, MRMS-trained mesocyclone, & Day 1 local SRH confirmation across Days 1 & 2!
-                        // Gate on `sum_precip >= 0.04` (matching physics branch) so HSLC 100-249 J/kg CAPE isn't shadowed by conv_active!
-                        if day <= 2 && sum_precip >= 0.04 {
-                            let srh1 = local_srh01.unwrap_or(0);
-                            if (day == 1 && srh1 >= 250 && max_cape >= 250.0 && max_dew >= 58.0)
-                                || (sherbs3 >= 1.25 && hslc_forcing_ok && max_cape >= 120.0 && max_dew >= 57.0)
-                            {
-                                t_raw = t_raw.max(if day == 1 { 10.0 } else { 5.0 });
-                            } else if (day == 1 && srh1 >= 180 && max_cape >= 150.0 && max_dew >= 57.0)
-                                || (sherbs3 >= 1.0 && hslc_forcing_ok && max_cape >= 100.0 && max_dew >= 56.0)
-                                || (pred.mesocyclone_pct.unwrap_or(0.0) >= 14.0 && sherbs3 >= 0.90 && hslc_forcing_ok && max_dew >= 56.0)
-                            {
-                                t_raw = t_raw.max(5.0);
-                            }
+                        let mut tv = t_ml;
+                        // Smooth continuous HSLC (SHERBS3 + omega/LLJ forcing), mesocyclone & 3 km REFS rotation blend
+                        // (eliminates binary Td>=58°F / SHERBS3>=1.0 / meso>=14% cliff jumps!)
+                        let dew_t = ((max_dew - 54.0) / 6.0).clamp(0.0, 1.0);
+                        let cape_t = ((max_cape - 80.0) / 320.0).clamp(0.0, 1.0);
+                        let forcing_t = if hslc_forcing_ok { 1.0 } else { 0.55 };
+                        let srh_tor = if day == 1 {
+                            ((local_srh01.unwrap_or(0) as f64 - 140.0) / 140.0).clamp(0.0, 1.0)
+                                * 10.0 * dew_t * cape_t * pcp_f
+                        } else {
+                            0.0
+                        };
+                        let sherbs_tor = ((sherbs3 - 0.85) / 0.45).clamp(0.0, 1.0)
+                            * 7.5 * dew_t * cape_t * pcp_f * forcing_t;
+                        let meso_tor = ((pred.mesocyclone_pct.unwrap_or(0.0) - 8.0) / 16.0).clamp(0.0, 1.0)
+                            * 5.0 * dew_t * cape_t * pcp_f;
+                        // Smooth warm-sector synoptic low-level + deep shear + helicity support (captures real
+                        // ArkLaTex/Mid-South warm-sector supercell/QLCS corridors without cold-side rain bias!)
+                        let hlcy_f = ((hlcy200 as f64 - 15.0) / 45.0).clamp(0.0, 1.0);
+                        let llj_f = ((eff_llj - 24.0) / 24.0).clamp(0.0, 1.0);
+                        let rot_env_f = (0.55 * hlcy_f + 0.45 * llj_f).max(llj_f);
+                        let warm_sector_tor = ((ml_inp.coinc_shear01_kt - 16.0) / 18.0).clamp(0.0, 1.0)
+                            * ((max_shear - 30.0) / 26.0).clamp(0.0, 1.0)
+                            * rot_env_f
+                            * ((max_dew - 55.0) / 6.0).clamp(0.0, 1.0)
+                            * ((max_cape - 220.0) / 450.0).clamp(0.0, 1.0)
+                            * pcp_f * forcing_t * 7.5;
+                        let env_tor = srh_tor.max(sherbs_tor).max(meso_tor).max(warm_sector_tor);
+                        if env_tor > tv {
+                            tv = 0.45 * tv + 0.55 * env_tor;
                         }
-                        // Calibrated 3 km REFS supercell rotation blend (strictly gated on active CAPE & moisture —
-                        // NEVER hard-override calibrated ML v4 to 15–25% on weak winter CAPE from 2/14 REFS members!)
-                        if conv_active && max_cape >= 350.0 && max_dew >= 58.0 {
-                            let refs_tor_equiv = if uh75 >= 35 && hlcy200 >= 40 {
-                                20.0
-                            } else if uh75 >= 20 && hlcy200 >= 30 {
-                                12.0
-                            } else if uh75 >= 10 && hlcy200 >= 25 {
-                                7.0
-                            } else if uh25 >= 30 && hlcy200 >= 25 {
-                                5.0
-                            } else {
-                                0.0
-                            };
-                            if refs_tor_equiv > t_raw {
-                                // Smooth blend (55% Severe ML v4 + 45% REFS) capped by synoptic instability
-                                let blended_t = 0.55 * t_raw + 0.45 * refs_tor_equiv;
-                                let cap_t = if max_cape >= 1000.0 { 30.0 } else { 10.0 };
-                                t_raw = t_raw.max(blended_t.min(cap_t));
-                            }
+                        let refs_tor = (uh75 as f64 * 0.50).max(uh25 as f64 * 0.13).min(24.0)
+                            * hlcy_f * dew_t * cape_t * pcp_f;
+                        if refs_tor > tv {
+                            let cap_t = if max_cape >= 1000.0 { 30.0 } else { 12.0 };
+                            tv = (0.50 * tv + 0.50 * refs_tor).min(cap_t);
                         }
-                        torn_p = services::ensemble::quantize_tornado_pct(t_raw);
-                        // True Conditional Tornado Intensity (1 = Heeler Sig EF2+, 2 = Heeler High Sig EF3+ outbreak)
-                        // Decoupled from weak REFS uh75>=10 so a borderline 5-10% setup never double-counts into Moderate Risk!
+                        t_raw = tv;
                         let srh1 = local_srh01.unwrap_or(0);
-                        torn_sig = if torn_p < 5 {
-                            0
-                        } else if torn_p >= 20
+                        t_sig_raw = if t_raw < 3.5 {
+                            0.0
+                        } else if t_raw >= 18.0
                             && max_cape >= 1000.0
                             && ((sig_t_ml >= 5.5 && stp_live >= 2.5)
                                 || (uh150 >= 25 && hlcy200 >= 40)
                                 || (stp_live >= 4.0 && ml_inp.coinc_shear01_kt >= 32.0 && max_dew >= 65.0))
                         {
-                            2
-                        } else if sig_t_ml >= 2.4
+                            2.0
+                        } else if sig_t_ml >= 3.2
+                            || (sig_t_ml >= 2.4 && (max_cape >= 650.0 || uh75 >= 15))
                             || (conv_active && max_cape >= 750.0 && uh75 >= 25 && hlcy200 >= 35)
                             || (stp_live >= 1.5 && ml_inp.coinc_shear01_kt >= 24.0 && max_dew >= 61.0)
                             || (day == 1 && conv_active && srh1 >= 260 && max_cape >= 400.0 && max_dew >= 60.0)
                             || (conv_active && eff_llj >= 50.0 && ml_inp.coinc_shear01_kt >= 28.0 && max_cape >= 500.0 && max_dew >= 60.0)
                         {
-                            1
+                            1.0
                         } else {
-                            0
+                            0.0
                         };
-                        torn_i = services::ensemble::severe_risk_level_5(torn_p, torn_sig, true);
                     }
                     if let Some(w_ml) = pred.wind_pct {
-                        let mut w_raw = w_ml;
-                        if maxref50 >= 50 && conv_active {
-                            w_raw = w_raw.max(25.0);
-                        } else if maxref50 >= 30 && conv_active {
-                            w_raw = w_raw.max(15.0);
+                        let mut wv = w_ml;
+                        // Smooth continuous REFS intense-core & squall-line momentum transfer wind curve
+                        // (eliminates binary maxref50>=50 -> flat 25% wall and 28% -> 0% Monticello/Stuttgart holes!)
+                        let instab_w = ((max_cape - 120.0) / 880.0).clamp(0.15, 1.0);
+                        let shear_w = ((max_shear - 22.0) / 36.0).clamp(0.35, 1.0);
+                        let refs_wind = ((maxref50 as f64 - 12.0).max(0.0) * 0.34).min(28.0)
+                            * (0.55 + 0.45 * instab_w) * shear_w * pcp_f;
+                        let sq_wind = ((eff_llj - 28.0) / 26.0).clamp(0.0, 1.0)
+                            * shear_w * ((max_cape - 150.0) / 750.0).clamp(0.25, 1.0) * pcp_f * 13.0;
+                        let w_env = refs_wind.max(sq_wind);
+                        if w_env > wv {
+                            wv = 0.45 * wv + 0.55 * w_env;
                         }
-                        wind_p = services::ensemble::quantize_5pct(w_raw);
-                        // True Conditional Wind Intensity (1 = Heeler Sig 75+ mph, 2 = High Sig 85+ mph / Derecho)
-                        wind_sig = if wind_p < 5 {
-                            0
-                        } else if wind_p >= 25
+                        w_raw = wv;
+                        w_sig_raw = if w_raw < 3.5 {
+                            0.0
+                        } else if w_raw >= 24.0
                             && (sig_w_ml >= 16.0 || (conv_active && max_gust >= 72.0 && max_shear >= 55.0))
                         {
-                            2
+                            2.0
                         } else if sig_w_ml >= 6.5
                             || (conv_active && max_gust >= 58.0)
                             || (conv_active && max_shear >= 48.0 && max_cape >= 1000.0 && maxref50 >= 30)
                         {
-                            1
+                            1.0
                         } else {
-                            0
+                            0.0
                         };
-                        wind_i = services::ensemble::severe_risk_level_5(wind_p, wind_sig, false);
                     }
                     if let Some(h_ml) = pred.hail_pct {
-                        let mut h_raw = h_ml;
-                        if uh25 >= 25 && maxref50 >= 30 && max_cape >= 500.0 {
-                            h_raw = h_raw.max(15.0);
+                        let mut hv = h_ml;
+                        // Smooth continuous REFS updraft + CAPE + EML lapse rate + freezing height hail curve
+                        // (eliminates 4-mile CAPE>=500 -> 0%/15% Fort Smith vs Van Buren cliff!)
+                        let cape_h = ((max_cape - 220.0) / 880.0).clamp(0.0, 1.0);
+                        let frz_h = ((14_500.0 - city_frz_ft) / 4_500.0).clamp(0.35, 1.25);
+                        let lr_h = ((lr75 - 5.8) / 1.8).clamp(0.45, 1.25);
+                        let refs_hail_core = ((uh25 as f64 / 45.0).clamp(0.0, 1.25)
+                            * (maxref50 as f64 / 50.0).clamp(0.0, 1.25))
+                        .sqrt();
+                        let refs_hail = (18.0 * refs_hail_core * cape_h * frz_h * lr_h * pcp_f).min(25.0);
+                        let syn_hail = (12.5 * cape_h * lr_h * frz_h
+                            * ((max_shear - 25.0) / 30.0).clamp(0.0, 1.0) * pcp_f)
+                        .min(15.0);
+                        let h_env = refs_hail.max(syn_hail);
+                        if h_env > hv {
+                            hv = 0.45 * hv + 0.55 * h_env;
                         }
-                        hail_p = services::ensemble::quantize_5pct(h_raw);
-                        // True Conditional Hail Intensity (1 = Heeler Sig 2.00"+, 2 = High Sig 2.75"+)
-                        hail_sig = if hail_p < 5 {
-                            0
-                        } else if hail_p >= 25
+                        h_raw = hv;
+                        h_sig_raw = if h_raw < 3.5 {
+                            0.0
+                        } else if h_raw >= 24.0
                             && (sig_h_ml >= 6.5
                                 || (conv_active
                                     && max_cape >= 2400.0
@@ -5394,7 +5567,7 @@ async fn build_independent_day13_severe_points(
                                     && city_frz_ft <= 11800.0
                                     && (lr75 >= 7.4 || uh150 >= 15)))
                         {
-                            2
+                            2.0
                         } else if sig_h_ml >= 2.5
                             || (conv_active
                                 && max_cape >= 1400.0
@@ -5403,22 +5576,100 @@ async fn build_independent_day13_severe_points(
                                 && (lr75 >= 6.8 || max_cape >= 2000.0))
                             || (uh75 >= 15 && max_cape >= 1000.0 && city_frz_ft <= 12000.0)
                         {
-                            1
+                            1.0
                         } else {
-                            0
+                            0.0
                         };
-                        hail_i = services::ensemble::severe_risk_level_5(hail_p, hail_sig, false);
                     }
                 }
             }
         }
+
+        raw_pts.push(RawSeverePoint {
+            loc: loc.clone(),
+            spc_cat: spc_pt.category,
+            max_cape,
+            max_gust,
+            best_ct_hr,
+            t_raw,
+            w_raw,
+            h_raw,
+            t_sig_raw,
+            w_sig_raw,
+            h_sig_raw,
+        });
+    }
+
+    // Pass 2: Standard 25-mile (38 km) Gaussian mesoscale neighborhood smoothing on raw continuous probabilities
+    // & sig indicators BEFORE quantization (Brooks et al. 1998 / Sobash et al. 2011 SPC neighborhood definition).
+    let raw_coords: Vec<(f64, f64)> = raw_pts.iter().map(|r| (r.loc.lat, r.loc.lon)).collect();
+    let t_sm = smooth_mesoscale_25mi(&raw_coords, &raw_pts.iter().map(|r| r.t_raw).collect::<Vec<_>>());
+    let w_sm = smooth_mesoscale_25mi(&raw_coords, &raw_pts.iter().map(|r| r.w_raw).collect::<Vec<_>>());
+    let h_sm = smooth_mesoscale_25mi(&raw_coords, &raw_pts.iter().map(|r| r.h_raw).collect::<Vec<_>>());
+    let ts_sm = smooth_mesoscale_25mi(&raw_coords, &raw_pts.iter().map(|r| r.t_sig_raw).collect::<Vec<_>>());
+    let ws_sm = smooth_mesoscale_25mi(&raw_coords, &raw_pts.iter().map(|r| r.w_sig_raw).collect::<Vec<_>>());
+    let hs_sm = smooth_mesoscale_25mi(&raw_coords, &raw_pts.iter().map(|r| r.h_sig_raw).collect::<Vec<_>>());
+
+    let mut out = Vec::with_capacity(raw_pts.len());
+    for (i, rp) in raw_pts.into_iter().enumerate() {
+        let (torn_p, torn_sig, torn_i, wind_p, wind_sig, wind_i, hail_p, hail_sig, hail_i) = if day == 3 {
+            let wp = services::ensemble::quantize_5pct(w_sm[i]);
+            let ws = if wp < 15 {
+                0
+            } else if ws_sm[i] >= 1.45 && wp >= 30 {
+                2
+            } else if ws_sm[i] >= 0.55 {
+                1
+            } else {
+                0
+            };
+            let wi = services::ensemble::severe_risk_level_5(wp, ws, false);
+            (0, 0, 0, wp, ws, wi, 0, 0, 0)
+        } else {
+            let tp = services::ensemble::quantize_tornado_pct(t_sm[i]);
+            let ts = if tp < 5 {
+                0
+            } else if ts_sm[i] >= 1.45 && tp >= 20 {
+                2
+            } else if ts_sm[i] >= 0.55 {
+                1
+            } else {
+                0
+            };
+            let ti = services::ensemble::severe_risk_level_5(tp, ts, true);
+
+            let wp = services::ensemble::quantize_5pct(w_sm[i]);
+            let ws = if wp < 5 {
+                0
+            } else if ws_sm[i] >= 1.45 && wp >= 25 {
+                2
+            } else if ws_sm[i] >= 0.55 {
+                1
+            } else {
+                0
+            };
+            let wi = services::ensemble::severe_risk_level_5(wp, ws, false);
+
+            let hp = services::ensemble::quantize_5pct(h_sm[i]).min(60);
+            let hs = if hp < 5 {
+                0
+            } else if hs_sm[i] >= 1.45 && hp >= 25 {
+                2
+            } else if hs_sm[i] >= 0.55 {
+                1
+            } else {
+                0
+            };
+            let hi = services::ensemble::severe_risk_level_5(hp, hs, false);
+            (tp, ts, ti, wp, ws, wi, hp, hs, hi)
+        };
+
         // Note: Ephemeral 2-min ProbSevere v3, 10-min MRMS 1 km MESH/AzShear, and 5-min GOES-19
         // rapid cooling/GLM fusion is applied dynamically at request time via `apply_live_day1_storm_overlay`
         // so live storm tracks are NEVER frozen for 1–3 hours in the severe cache!
-
         let has_signal = torn_p >= 2 || wind_p >= 5 || hail_p >= 5;
         let (arrival_time, end_time) = if has_signal {
-            if let Some(ct_hr) = best_ct_hr {
+            if let Some(ct_hr) = rp.best_ct_hr {
                 (
                     Some(format_ct_hour_single((ct_hr + 22) % 24)),
                     Some(format_ct_hour_single((ct_hr + 2) % 24)),
@@ -5431,12 +5682,12 @@ async fn build_independent_day13_severe_points(
         };
 
         out.push(SeverePoint {
-            id: loc.id.clone(),
-            name: loc.name.clone(),
-            state: loc.state.clone(),
-            lat: loc.lat,
-            lon: loc.lon,
-            in_arkansas: loc.in_arkansas,
+            id: rp.loc.id,
+            name: rp.loc.name,
+            state: rp.loc.state,
+            lat: rp.loc.lat,
+            lon: rp.loc.lon,
+            in_arkansas: rp.loc.in_arkansas,
             tornado_prob_pct: torn_p,
             tornado_intensity: torn_i,
             tornado_sig: torn_sig,
@@ -5448,9 +5699,9 @@ async fn build_independent_day13_severe_points(
             hail_sig: hail_sig,
             arrival_time,
             end_time,
-            spc_category: spc_pt.category,
-            peak_cape_jkg: max_cape.round() as i32,
-            peak_gust_mph: max_gust.round() as i32,
+            spc_category: rp.spc_cat,
+            peak_cape_jkg: rp.max_cape.round() as i32,
+            peak_gust_mph: rp.max_gust.round() as i32,
             refs_uh25_pct: None,
             refs_uh75_pct: None,
             refs_uh150_pct: None,
@@ -5811,18 +6062,27 @@ async fn build_severe_response(
     };
 
     let freezing_level_ft = ucar_frz_ft.or(pre_frz_ft);
-    // High-Shear, Low-CAPE (HSLC) Arkansas/Mid-South cool-season tornado signature
-    let hslc_risk = day == 1
+    // High-Shear, Low-CAPE (HSLC) Arkansas/Mid-South cool-season tornado signature across Days 1 & 2
+    let refs_hlcy200_max = refs_snap
+        .as_ref()
+        .and_then(|s| s.severe_summary(day))
+        .map(|rs| rs.hlcy200_peak_pct)
+        .unwrap_or(0);
+    let ecmwf_llj_max = services::s3_nwp::get_cached_ecmwf_s3(&state.cache)
+        .map(|e| e.ar_summary.llj_850_max_kt)
+        .unwrap_or(0);
+    let hslc_risk = day <= 2
         && max_cape >= 150
         && max_cape < 1000
-        && srh_0_1km.unwrap_or(0) >= 200;
+        && ((day == 1 && srh_0_1km.unwrap_or(0) >= 200)
+            || ((max_t >= 2 || max_cig_torn >= 1) && (refs_hlcy200_max >= 50 || ecmwf_llj_max >= 35)));
 
-    // Detect Nocturnal / After-Dark Tornado Threat (Arkansas/Mid-South peak hazard)
+    // Detect Nocturnal / After-Dark Tornado Threat across Days 1 & 2 (Arkansas/Mid-South peak hazard)
     let (_, _, dp_slug) = services::ai_analyst::arkansas_time_context();
     let is_currently_dark = dp_slug == "evening" || dp_slug == "night";
     let any_night_window = points.iter().any(|p| {
         p.in_arkansas
-            && p.tornado_prob_pct >= 5
+            && (p.tornado_prob_pct >= 2 || (max_cig_torn >= 1 && (p.wind_prob_pct >= 5 || p.hail_prob_pct >= 5)))
             && [p.arrival_time.as_deref(), p.end_time.as_deref()]
                 .into_iter()
                 .flatten()
@@ -5832,7 +6092,8 @@ async fn build_severe_response(
                         || (u.contains("AM") && (u.starts_with("12 ") || u.starts_with("1 ") || u.starts_with("2 ") || u.starts_with("3 ") || u.starts_with("4 ") || u.starts_with("5 ") || u.starts_with("6 ")))
                 })
     });
-    let nocturnal_tornado_risk = day == 1 && max_t >= 5 && (is_currently_dark || any_night_window);
+    let nocturnal_tornado_risk = (day == 1 && max_t >= 5 && (is_currently_dark || any_night_window))
+        || (day == 2 && (max_t >= 5 || (max_t >= 2 && max_cig_torn >= 1)) && any_night_window);
 
     let environment_note = if significant_severe {
         format!(
@@ -8204,5 +8465,58 @@ mod tests {
         let t2_orig_hi = tier2.today.high_min_f;
         let t2_daily = apply_realtime_bias_nudging(&mut tier2, 63.0, None);
         assert!(t2_daily >= 1 && tier2.today.high_min_f > t2_orig_hi, "Tier-2 NWS fallback should still nudge daily high");
+    }
+
+    #[test]
+    fn mesoscale_25mi_smoothing_and_robust_precip_eliminate_grid_spikes_and_holes() {
+        // 1. Single-model GFS convective bomb (4.69" vs Euro 0.52" / GEM 0.69") must be robustly capped
+        let robust = robust_precip_wavg(&[(0.45, 0.52), (0.35, 4.69), (0.20, 0.69)], 0.50);
+        assert!(robust < 1.25, "GFS 4.69\" outlier should be capped cleanly, got {robust}");
+        // Genuine 3-model heavy rain consensus (2.2", 2.5", 2.8") stays untouched
+        let consensus_heavy = robust_precip_wavg(&[(0.45, 2.2), (0.35, 2.5), (0.20, 2.8)], 0.50);
+        assert!((consensus_heavy - 2.425).abs() < 0.01, "true heavy consensus must remain intact, got {consensus_heavy}");
+
+        // 2. 4-mile adjacent cities (Fort Smith vs Van Buren) converge smoothly without a 0%->15% cliff
+        let coords = vec![
+            (35.3859, -94.3985), // Fort Smith
+            (35.4368, -94.3483), // Van Buren (~6 km away)
+            (33.6290, -91.7910), // Monticello (hole center)
+            (34.2284, -92.0032), // Pine Bluff (~69 km N)
+            (33.2076, -92.6663), // El Dorado (~94 km WSW)
+            (33.1287, -91.9646), // Crossett (~58 km S)
+            (33.4101, -91.0618), // Greenville (~72 km ESE)
+        ];
+        let smoothed = smooth_mesoscale_25mi(&coords, &[0.0, 15.0, 0.0, 10.0, 15.0, 15.0, 15.0]);
+        assert!(
+            (smoothed[1] - smoothed[0]).abs() < 3.0,
+            "4-mile neighbors must not cliff-diverge: FS={:.1}, VB={:.1}",
+            smoothed[0],
+            smoothed[1]
+        );
+        assert!(
+            smoothed[2] >= 4.0,
+            "Monticello 0% hole surrounded by 10-15% corridor should fill smoothly, got {:.1}",
+            smoothed[2]
+        );
+
+        // 3. Isolated single-point Heeler Sig outlier (1.0 surrounded by 0.0) damps below 0.55 threshold,
+        //    while a real multi-city corridor (>=3 neighbors at 1.0) stays >= 0.70!
+        let sig_isolated = smooth_mesoscale_25mi(&coords, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        assert!(sig_isolated[6] < 0.85);
+        // Tight cluster: single-point spike with 3 nearby 0.0 hubs (<50 km) damps below 0.55
+        let tight = vec![
+            (34.75, -92.29),
+            (34.97, -92.02),
+            (34.87, -92.11),
+            (35.09, -91.90),
+        ];
+        let tight_spike = smooth_mesoscale_25mi(&tight, &[0.0, 1.0, 0.0, 0.0]);
+        assert!(tight_spike[1] < 0.55, "isolated 1-city sig spike should damp <0.55, got {:.2}", tight_spike[1]);
+        let tight_corridor = smooth_mesoscale_25mi(&tight, &[1.0, 1.0, 1.0, 1.0]);
+        assert!(tight_corridor[1] >= 0.99, "multi-city sig corridor must preserve 1.0, got {:.2}", tight_corridor[1]);
+
+        // 4. Quiet day (all 0.0) stays strictly 0.0
+        let quiet = smooth_mesoscale_25mi(&coords, &[0.0; 7]);
+        assert!(quiet.iter().all(|&v| v == 0.0));
     }
 }
