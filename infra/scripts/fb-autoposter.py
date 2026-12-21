@@ -3,18 +3,18 @@
 Heeler Weather Network — Autonomous AI Facebook Page Poster
 
 Runs locally on the Fedora 45 workstation via systemd user timer (every 5 min).
-Uses 100% FOSS Python + Pillow + NumPy + local Ollama (`heeler-met:14b-v3` with
-`heeler-met-surge:7b` overflow) + official Meta Graph API (free, $0/month).
+Uses 100% FOSS Python + Pillow + NumPy + local Ollama (`heeler-met:14b-v4` with
+`heeler-met-surge:7b-v2` overflow) + official Meta Graph API (free, $0/month).
 
 Credentials are read strictly from ~/.config/heeler-weather/facebook.env (chmod 600,
 never committed to git).
 
 Post types (all automatic with smart anti-spam cooldowns):
   1. morning   — Daily morning Arkansas forecast briefing (~6:30–8:30 AM Central)
-  2. severe    — Severe weather outlook (SPC Day 1–3 Slight+ or Days 4–8 signal)
+  2. severe    — Severe weather outlook (SPC Day 1–3 Slight+, Heeler 2/5+ or Sig, or Days 4–8)
   3. alert     — High-impact NWS alerts (Tornado/PDS Watch, Tornado Warning,
                  Destructive/Considerable SVR, Flash Flood Emergency, Ice/Winter Storm)
-  4. longrange — Days 8–14 pattern shifts, holiday spotlights & winter snow potential
+  4. longrange — Days 6–10 & 8–14 CPC-matched pattern shifts, holidays & winter snow potential
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import numpy as np
-from PIL import Image, ImageChops, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 # ---------------------------------------------------------------------------
 # Paths & Environment
@@ -87,20 +87,122 @@ SPC_RANK = {
     "HIGH": 5,
 }
 SPC_LABELS = {
-    "MRGL": "Marginal Risk (Level 1/5)",
-    "SLGT": "Slight Risk (Level 2/5)",
-    "ENH": "Enhanced Risk (Level 3/5)",
-    "MDT": "Moderate Risk (Level 4/5)",
-    "HIGH": "High Risk (Level 5/5)",
+    "NONE": "Level 0/5 — None",
+    "TSTM": "General Thunderstorms",
+    "MRGL": "Level 1/5 — Marginal Risk",
+    "SLGT": "Level 2/5 — Slight Risk",
+    "ENH": "Level 3/5 — Enhanced Risk",
+    "MDT": "Level 4/5 — Moderate Risk",
+    "HIGH": "Level 5/5 — High Risk",
+}
+SPC_SHORT_LABELS = {
+    "NONE": "0/5 None",
+    "TSTM": "T-Storms",
+    "MRGL": "1/5 Marginal",
+    "SLGT": "2/5 Slight",
+    "ENH": "3/5 Enhanced",
+    "MDT": "4/5 Moderate",
+    "HIGH": "5/5 High",
 }
 SPC_COLORS = {
-    "TSTM": (148, 196, 148, 85),
-    "MRGL": (74, 165, 92, 130),
-    "SLGT": (244, 208, 63, 155),
-    "ENH": (235, 135, 45, 175),
-    "MDT": (220, 56, 56, 185),
-    "HIGH": (217, 70, 239, 195),
+    "TSTM": (134, 239, 172, 165),
+    "MRGL": (74, 222, 128, 225),
+    "SLGT": (250, 204, 21, 240),
+    "ENH": (249, 115, 22, 245),
+    "MDT": (239, 68, 68, 245),
+    "HIGH": (217, 70, 239, 250),
 }
+HEELER_LEVEL_NAMES = {
+    0: "None",
+    1: "Marginal",
+    2: "Slight",
+    3: "Enhanced",
+    4: "Moderate",
+    5: "High",
+}
+
+
+def heeler_level_label(level: int, sig: int = 0, short: bool = False) -> str:
+    lvl = max(0, min(5, int(level or 0)))
+    name = HEELER_LEVEL_NAMES.get(lvl, "None")
+    if short:
+        base = f"{lvl}/5 {name}"
+        return f"{base} · Sig" if int(sig or 0) >= 1 else base
+    base = f"Level {lvl}/5 — {name}"
+    return f"{base} (Heeler Sig)" if int(sig or 0) >= 1 else base
+
+
+def confidence_from_spread(spread_level: Any, avg_spread_f: Any = None) -> tuple[str, tuple[int, int, int]]:
+    sl = str(spread_level or "").strip().lower()
+    if "low" in sl:
+        lbl, col = "High Confidence", (74, 222, 128)
+    elif "moderate" in sl or "med" in sl:
+        lbl, col = "Medium Confidence", (250, 204, 21)
+    else:
+        lbl, col = "Low Confidence", (251, 146, 60)
+    if avg_spread_f is not None:
+        try:
+            half = max(2, round(float(avg_spread_f) / 2.0))
+            lbl = f"{lbl} (+/-{half}°F)"
+        except Exception:
+            pass
+    return lbl, col
+
+
+def format_alert_detection(raw: Any) -> str:
+    s = str(raw or "").strip()
+    u = s.upper()
+    if u == "OBSERVED":
+        return "Tornado Confirmed on Ground"
+    if u == "RADAR INDICATED":
+        return "Radar-Detected Rotation"
+    if u == "POSSIBLE":
+        return "Tornado Possible"
+    return s
+
+
+def format_alert_threat(raw: Any) -> str:
+    s = str(raw or "").strip()
+    u = s.upper()
+    if u == "CATASTROPHIC":
+        return "Catastrophic (Life-Threatening)"
+    if u == "DESTRUCTIVE":
+        return "Destructive (Life-Threatening)"
+    if u == "CONSIDERABLE":
+        return "Considerable (High Damage)"
+    return s
+
+
+def sanitize_public_weather_text(text: str) -> str:
+    """Translate any residual meteorology shorthand into plain Arkansas English."""
+    t = text or ""
+    t = re.sub(r"\bMRGL(?:\s+risk)?\b", "Marginal Risk", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bSLGT(?:\s+risk)?\b", "Slight Risk", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bENH(?:\s+risk)?\b", "Enhanced Risk", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bMDT(?:\s+risk)?\b", "Moderate Risk", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bCIG([1-3])\b", r"NWS Stronger-Storm Zone (Tier \1)", t)
+    t = re.sub(r"\bHSLC\b", "fast-moving low-instability storms", t)
+    t = re.sub(r"\b(?:live\s+)?NEXRAD(?:\s+radar)?\b", "live radar", t, flags=re.IGNORECASE)
+    t = re.sub(r"\blive\s+live\b", "live", t, flags=re.IGNORECASE)
+    t = re.sub(r"\s*\bHatched\b\s*", " ", t, flags=re.IGNORECASE)
+    t = re.sub(r"\s+\)", ")", t)
+    # Translate raw storm-scale UH jargon if present in backend discussion
+    t = re.sub(r"\bexceed\s+UH\s*[>≥]?\s*25\b", "show rotating storms", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bexceed\s+UH\s*[>≥]?\s*75\b", "show strong supercells", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bUH\s*[>≥]?\s*150\b", "intense supercell rotation", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bUH\s*[>≥]?\s*75\b", "strong supercell rotation", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bUH\s*[>≥]?\s*25\b", "rotating storm tracks", t, flags=re.IGNORECASE)
+    # Convert raw "XX kt" wind shear mentions to mph
+    def _kt_repl(m: re.Match[str]) -> str:
+        try:
+            mph = round(float(m.group(1)) * 1.15078)
+            return f"{mph} mph"
+        except Exception:
+            return m.group(0)
+    t = re.sub(r"\b(\d{2,3})\s*kt\b", _kt_repl, t, flags=re.IGNORECASE)
+    # Clean stray double spaces (preserving newlines)
+    t = re.sub(r"[ \t]{2,}", " ", t)
+    return t
 
 
 def load_env_file(path: Path) -> dict[str, str]:
@@ -170,7 +272,7 @@ def http_get_json(url: str, timeout: int = 25) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Local Ollama Meteorologist AI Writer (heeler-met:14b-v3 -> surge fallback)
+# Local Ollama Meteorologist AI Writer (heeler-met:14b-v4 -> surge fallback)
 # ---------------------------------------------------------------------------
 def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens: int = 440) -> str | None:
     targets = [
@@ -218,10 +320,9 @@ def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens
                 txt = re.sub(r"^```[a-zA-Z]*\n?|```$", "", txt).strip()
                 txt = re.sub(r"\*\*(.+?)\*\*", r"\1", txt)
                 txt = re.sub(r"^#+\s*", "", txt, flags=re.MULTILINE)
-                txt = re.sub(r"\bMRGL\b", "Marginal Risk", txt)
-                txt = re.sub(r"\bSLGT\b", "Slight Risk", txt)
-                txt = re.sub(r"\bENH\b", "Enhanced Risk", txt)
-                txt = re.sub(r"\bMDT\b", "Moderate Risk", txt)
+                txt = sanitize_public_weather_text(txt)
+                if re.search(r"\bPDS\b", txt) and "Particularly Dangerous Situation" not in txt:
+                    txt = re.sub(r"\bPDS\b", "Particularly Dangerous Situation (PDS)", txt, count=1)
                 # Verify final non-URL prose line ends cleanly without chopping URLs like heelerwn.com/severe or emojis
                 raw_lines = txt.splitlines()
                 url_tail: list[str] = []
@@ -528,7 +629,7 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
         badge_text="ARKANSAS MORNING BRIEFING",
         badge_color=(14, 116, 144),
         title=f"Arkansas Forecast — {today_label}",
-        subtitle="8-Model Physics + Dual-AI Ensemble · ML-MOS v3 Calibrated · Live 5-Min Station Mesh",
+        subtitle="10-Model Blend + Dual-AI · ML-MOS v4 Calibrated · 143+ Live Arkansas Stations",
         footer_right="heelerwn.com",
     )
 
@@ -577,12 +678,29 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
     lr_home = hub_data.get("little-rock-ar") or next(iter(hub_data.values()), {})
     lr_td = lr_home.get("today") or {}
 
-    # Aggregate statewide MAX SPC severe risk across ALL hubs (never read Little Rock alone!)
+    # Aggregate statewide MAX Official NWS SPC AND Heeler 0-5 severe risk across ALL hubs
     best_spc_cat = "NONE"
+    best_hlr_lvl = 0
+    best_hlr_sig = 0
     for h_val in hub_data.values():
-        cat = str(((h_val.get("severe_summary") or {}).get("spc_category")) or "NONE").upper()
+        ss = h_val.get("severe_summary") or {}
+        cat = str(ss.get("spc_category") or "NONE").upper()
         if SPC_RANK.get(cat, 0) > SPC_RANK.get(best_spc_cat, 0):
             best_spc_cat = cat
+        hlr_l = max(
+            int(ss.get("tornado_intensity") or 0),
+            int(ss.get("wind_intensity") or 0),
+            int(ss.get("hail_intensity") or 0),
+        )
+        hlr_s = max(
+            int(ss.get("tornado_sig") or 0),
+            int(ss.get("wind_sig") or 0),
+            int(ss.get("hail_sig") or 0),
+        )
+        if hlr_l > best_hlr_lvl:
+            best_hlr_lvl = hlr_l
+        if hlr_s > best_hlr_sig:
+            best_hlr_sig = hlr_s
 
     f_sec = load_font(15, bold=True)
     f_big = load_font(26, bold=True)
@@ -605,13 +723,20 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
     d.text((788, 298), fit_single_line(d, f"Peak Rain/Precip Odds: {max_pop}%", f_body, 352), fill=(148, 163, 184), font=f_body)
     d.text((788, 324), fit_single_line(d, f"Sunrise {lr_td.get('sunrise', '--')} · Sunset {lr_td.get('sunset', '--')}", f_body, 352), fill=(148, 163, 184), font=f_body)
 
-    # Severe status chip (statewide max across all Arkansas hubs)
-    sev_ok = SPC_RANK.get(best_spc_cat, 0) == 0
-    chip_bg = (20, 83, 45) if sev_ok else (153, 27, 27)
-    chip_txt = "SEVERE RISK: NONE EXPECTED" if sev_ok else f"SPC OUTLOOK: {SPC_LABELS.get(best_spc_cat, best_spc_cat).upper()}"
-    f_chip = load_font(14, bold=True)
+    # Severe status chip (statewide max across Official NWS SPC & Heeler 0-5 scale)
+    spc_r = SPC_RANK.get(best_spc_cat, 0)
+    sev_ok = spc_r == 0 and best_hlr_lvl == 0
+    if sev_ok:
+        chip_bg = (20, 83, 45)
+        chip_txt = "SEVERE TODAY: NONE EXPECTED (0/5)"
+    else:
+        chip_bg = (153, 27, 27) if (max(spc_r, best_hlr_lvl) >= 2 or best_hlr_sig >= 1) else (146, 64, 14)
+        nws_part = f"NWS {SPC_SHORT_LABELS.get(best_spc_cat, '0/5')}" if spc_r > 0 else "NWS 0/5"
+        hlr_part = f"Heeler {heeler_level_label(best_hlr_lvl, best_hlr_sig, short=True)}"
+        chip_txt = f"SEVERE: {nws_part} · {hlr_part}".upper()
+    f_chip = load_font(13, bold=True)
     d.rounded_rectangle((788, 360, 1140, 396), radius=10, fill=chip_bg)
-    d.text((802, 369), fit_single_line(d, chip_txt, f_chip, 330), fill=(248, 250, 252), font=f_chip)
+    d.text((800, 370), fit_single_line(d, chip_txt, f_chip, 332), fill=(248, 250, 252), font=f_chip)
 
     # Key bullets from AI briefing or special events
     d.text((788, 414), "KEY TAKEAWAYS", fill=(56, 189, 248), font=f_sec)
@@ -620,7 +745,7 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
         brief = f"{ab.get('headline', '')}: {ab.get('summary', '')}".strip(": ")
     else:
         brief = str(ab or "").strip()
-    snippet = brief.replace("\n", " ").strip() if brief else "Check your exact town hourly & 7-day forecast plus live NEXRAD radar on heelerwn.com."
+    snippet = sanitize_public_weather_text(brief.replace("\n", " ").strip()) if brief else "Check your exact town hourly & 7-day forecast plus live radar on heelerwn.com."
     y_txt = 438
     for line in wrap_text(d, snippet, f_small, 352, max_lines=5):
         d.text((788, y_txt), line, fill=(203, 213, 225), font=f_small)
@@ -637,8 +762,9 @@ def draw_ensemble_idw_layer(
     map_box: tuple[int, int, int, int],
     samples: list[tuple[float, float, float]],
     min_threshold: float = 5.0,
-    color_low: tuple[int, int, int] = (56, 189, 248),
-    color_high: tuple[int, int, int] = (192, 132, 252),
+    color_low: tuple[int, int, int] = (6, 182, 212),
+    color_high: tuple[int, int, int] = (147, 51, 234),
+    cool_severe_ramp: bool = False,
 ) -> bool:
     """Render shader-grade anti-aliased IDW contour polygons + crisp uniform-width SDF borders."""
     valid = [(lon, lat, val) for lon, lat, val in samples if val is not None]
@@ -689,11 +815,20 @@ def draw_ensemble_idw_layer(
     if float(np.max(fill_cov)) <= 0.01:
         return False
 
-    t = np.clip((grid - render_threshold) / max(15.0, 35.0 - render_threshold), 0.0, 1.0)
-    out_r = color_low[0] * (1.0 - t) + color_high[0] * t
-    out_g = color_low[1] * (1.0 - t) + color_high[1] * t
-    out_b = color_low[2] * (1.0 - t) + color_high[2] * t
-    out_a = (74.0 + 78.0 * t) * fill_cov
+    if cool_severe_ramp:
+        # Match SeverePage.tsx cool-spectrum ramp (Cyan -> Royal Blue -> Indigo -> Violet -> Fuchsia)
+        # so zero Heeler colors ever collide with Official NWS SPC warm green/yellow/orange/red!
+        stops_v = np.array([2.6, 10.0, 22.0, 38.0, 55.0], dtype=np.float32)
+        out_r = np.interp(grid, stops_v, [6.0, 59.0, 99.0, 147.0, 192.0])
+        out_g = np.interp(grid, stops_v, [182.0, 130.0, 102.0, 51.0, 38.0])
+        out_b = np.interp(grid, stops_v, [212.0, 246.0, 241.0, 234.0, 211.0])
+        out_a = np.interp(grid, stops_v, [78.0, 96.0, 112.0, 124.0, 134.0]) * fill_cov
+    else:
+        t = np.clip((grid - render_threshold) / max(15.0, 35.0 - render_threshold), 0.0, 1.0)
+        out_r = color_low[0] * (1.0 - t) + color_high[0] * t
+        out_g = color_low[1] * (1.0 - t) + color_high[1] * t
+        out_b = color_low[2] * (1.0 - t) + color_high[2] * t
+        out_a = (74.0 + 78.0 * t) * fill_cov
 
     # 2. Translucent polygon fill (bicubic smooth + sub-pixel anti-aliased boundary)
     rgba = np.stack(
@@ -712,50 +847,28 @@ def draw_ensemble_idw_layer(
     ss = 2
     stroke_hi = Image.new("RGBA", (W * ss, H * ss), (0, 0, 0, 0))
     sd = ImageDraw.Draw(stroke_hi)
-    # Sample every 4 px on the smooth native grid for clean, continuous vector curves
     c_step = 4
     cg = grid[::c_step, ::c_step]
     ch, cw = cg.shape
     scale_x = (W * ss) / max(1, cw - 1)
     scale_y = (H * ss) / max(1, ch - 1)
 
-    for lvl, edge_col, width_px in (
-        (render_threshold, (103, 232, 249, 245), 2.4),
-        (12.5, (232, 121, 249, 250), 2.5),
-    ):
+    contour_levels = (
+        (
+            (render_threshold, (34, 211, 238, 235), 2.1),
+            (12.5, (129, 140, 248, 245), 2.3),
+            (27.5, (192, 132, 252, 250), 2.4),
+        )
+        if cool_severe_ramp
+        else (
+            (render_threshold, (103, 232, 249, 245), 2.4),
+            (12.5, (232, 121, 249, 250), 2.5),
+        )
+    )
+    for lvl, edge_col, width_px in contour_levels:
         if float(np.max(cg)) < lvl:
             continue
-        segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
-        for j in range(ch - 1):
-            row0 = cg[j]
-            row1 = cg[j + 1]
-            y_a = j * scale_y
-            y_b = (j + 1) * scale_y
-            for i in range(cw - 1):
-                vTL = float(row0[i])
-                vTR = float(row0[i + 1])
-                vBR = float(row1[i + 1])
-                vBL = float(row1[i])
-                if (vTL < lvl and vTR < lvl and vBR < lvl and vBL < lvl) or (
-                    vTL >= lvl and vTR >= lvl and vBR >= lvl and vBL >= lvl
-                ):
-                    continue
-                x_a = i * scale_x
-                x_b = (i + 1) * scale_x
-                pts: list[tuple[float, float]] = []
-                if (vTL < lvl) != (vTR < lvl):
-                    pts.append((x_a + ((lvl - vTL) / (vTR - vTL)) * (x_b - x_a), y_a))
-                if (vTR < lvl) != (vBR < lvl):
-                    pts.append((x_b, y_a + ((lvl - vTR) / (vBR - vTR)) * (y_b - y_a)))
-                if (vBL < lvl) != (vBR < lvl):
-                    pts.append((x_a + ((lvl - vBL) / (vBR - vBL)) * (x_b - x_a), y_b))
-                if (vTL < lvl) != (vBL < lvl):
-                    pts.append((x_a, y_a + ((lvl - vTL) / (vBL - vTL)) * (y_b - y_a)))
-                if len(pts) >= 2:
-                    segs.append((pts[0], pts[1]))
-                    if len(pts) == 4:
-                        segs.append((pts[2], pts[3]))
-
+        segs = _marching_squares_segments(cg, lvl, scale_x, scale_y)
         if segs:
             halo_w = max(2, int(round((width_px + 1.8) * ss)))
             line_w = max(2, int(round(width_px * ss)))
@@ -767,6 +880,327 @@ def draw_ensemble_idw_layer(
     stroke_img = stroke_hi.resize((W, H), Image.Resampling.LANCZOS)
     overlay.alpha_composite(stroke_img, dest=(x0, y0))
     return True
+
+
+def _marching_squares_segments(
+    cg: np.ndarray,
+    lvl: float,
+    scale_x: float,
+    scale_y: float,
+) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    ch, cw = cg.shape
+    segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for j in range(ch - 1):
+        row0 = cg[j]
+        row1 = cg[j + 1]
+        y_a = j * scale_y
+        y_b = (j + 1) * scale_y
+        for i in range(cw - 1):
+            vTL = float(row0[i])
+            vTR = float(row0[i + 1])
+            vBR = float(row1[i + 1])
+            vBL = float(row1[i])
+            if (vTL < lvl and vTR < lvl and vBR < lvl and vBL < lvl) or (
+                vTL >= lvl and vTR >= lvl and vBR >= lvl and vBL >= lvl
+            ):
+                continue
+            x_a = i * scale_x
+            x_b = (i + 1) * scale_x
+            pts: list[tuple[float, float]] = []
+            if (vTL < lvl) != (vTR < lvl):
+                pts.append((x_a + ((lvl - vTL) / (vTR - vTL)) * (x_b - x_a), y_a))
+            if (vTR < lvl) != (vBR < lvl):
+                pts.append((x_b, y_a + ((lvl - vTR) / (vBR - vTR)) * (y_b - y_a)))
+            if (vBL < lvl) != (vBR < lvl):
+                pts.append((x_a + ((lvl - vBL) / (vBR - vBL)) * (x_b - x_a), y_b))
+            if (vTL < lvl) != (vBL < lvl):
+                pts.append((x_a, y_a + ((lvl - vTL) / (vBL - vTL)) * (y_b - y_a)))
+            if len(pts) >= 2:
+                segs.append((pts[0], pts[1]))
+                if len(pts) == 4:
+                    segs.append((pts[2], pts[3]))
+    return segs
+
+
+def _stitch_segments_to_polylines(
+    segs: list[tuple[tuple[float, float], tuple[float, float]]],
+) -> list[list[tuple[float, float]]]:
+    """Chain unordered marching-squares segments into smooth ordered polylines."""
+    if not segs:
+        return []
+
+    def _k(p: tuple[float, float]) -> tuple[int, int]:
+        return (int(round(p[0] * 2)), int(round(p[1] * 2)))
+
+    adj: dict[tuple[int, int], list[int]] = {}
+    for idx, (a, b) in enumerate(segs):
+        adj.setdefault(_k(a), []).append(idx)
+        adj.setdefault(_k(b), []).append(idx)
+
+    used = [False] * len(segs)
+    chains: list[list[tuple[float, float]]] = []
+    for start_idx in range(len(segs)):
+        if used[start_idx]:
+            continue
+        used[start_idx] = True
+        a, b = segs[start_idx]
+        chain = [a, b]
+        # Extend forward
+        while True:
+            cur_k = _k(chain[-1])
+            nxt_idx = next((i for i in adj.get(cur_k, ()) if not used[i]), None)
+            if nxt_idx is None:
+                break
+            used[nxt_idx] = True
+            sa, sb = segs[nxt_idx]
+            chain.append(sb if _k(sa) == cur_k else sa)
+        # Extend backward
+        while True:
+            cur_k = _k(chain[0])
+            nxt_idx = next((i for i in adj.get(cur_k, ()) if not used[i]), None)
+            if nxt_idx is None:
+                break
+            used[nxt_idx] = True
+            sa, sb = segs[nxt_idx]
+            chain.insert(0, sb if _k(sa) == cur_k else sa)
+        chains.append(chain)
+    return chains
+
+
+def draw_styled_polyline(
+    d: ImageDraw.ImageDraw,
+    pts: list[tuple[float, float]],
+    color: tuple[int, int, int, int],
+    width: int,
+    pattern: list[float],
+    halo_color: tuple[int, int, int, int] | None = (10, 16, 30, 225),
+    halo_extra: int = 4,
+) -> None:
+    """Draw a clean uniform-dash / dash-dot / dotted polyline with optional dark contrast halo.
+    `pattern` alternates [draw_len, gap_len, draw_len, gap_len, ...]."""
+    if len(pts) < 2:
+        return
+    pat_total = sum(pattern)
+    if pat_total <= 0:
+        return
+
+    # Pre-collect drawn dashes as short polylines so we can stroke dark halo first, then crisp color
+    drawn_runs: list[list[tuple[float, float]]] = []
+    phase = 0.0
+    pat_idx = 0
+    cur_run: list[tuple[float, float]] = []
+
+    def _is_draw(idx: int) -> bool:
+        return (idx % 2) == 0
+
+    for s_idx in range(len(pts) - 1):
+        x0, y0 = pts[s_idx]
+        x1, y1 = pts[s_idx + 1]
+        dx = x1 - x0
+        dy = y1 - y0
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1e-4:
+            continue
+        pos = 0.0
+        while pos < seg_len - 1e-4:
+            rem_pat = pattern[pat_idx] - phase
+            step = min(rem_pat, seg_len - pos)
+            t0 = pos / seg_len
+            t1 = (pos + step) / seg_len
+            p0 = (x0 + dx * t0, y0 + dy * t0)
+            p1 = (x0 + dx * t1, y0 + dy * t1)
+            if _is_draw(pat_idx):
+                if not cur_run:
+                    cur_run = [p0, p1]
+                else:
+                    cur_run.append(p1)
+            else:
+                if len(cur_run) >= 2:
+                    drawn_runs.append(cur_run)
+                cur_run = []
+            pos += step
+            phase += step
+            if phase >= pattern[pat_idx] - 1e-4:
+                phase = 0.0
+                pat_idx = (pat_idx + 1) % len(pattern)
+                if not _is_draw(pat_idx) and len(cur_run) >= 2:
+                    drawn_runs.append(cur_run)
+                    cur_run = []
+    if len(cur_run) >= 2:
+        drawn_runs.append(cur_run)
+
+    if halo_color is not None:
+        hw = width + halo_extra
+        for run in drawn_runs:
+            d.line(run, fill=halo_color, width=hw, joint="curve")
+    for run in drawn_runs:
+        d.line(run, fill=color, width=width, joint="curve")
+
+
+def draw_heeler_sig_contour(
+    overlay: Image.Image,
+    proj: MapProjector,
+    map_box: tuple[int, int, int, int],
+    sig_samples: list[tuple[float, float, float]],
+    threshold: float = 0.55,
+) -> bool:
+    """Render Heeler Sig stronger-storm boundary as a crisp electric-pink dash-dot outline
+    (matching SeverePage.tsx's exact IDW >= 0.55 contour)."""
+    valid = [(lon, lat, float(val or 0.0)) for lon, lat, val in sig_samples if val is not None]
+    if not valid or max(v for _, _, v in valid) < 1.0:
+        return False
+
+    x0, y0, x1, y1 = map_box
+    W = max(1, int(x1 - x0))
+    H = max(1, int(y1 - y0))
+    step = 3
+    gw = max(2, W // step)
+    gh = max(2, H // step)
+
+    px_pts = np.array([proj.pt(lon, lat) for lon, lat, _ in valid], dtype=np.float32)
+    vals = np.array([val for _, _, val in valid], dtype=np.float32)
+    xs = np.linspace(x0 + 0.5, x1 - 0.5, gw, dtype=np.float32)
+    ys = np.linspace(y0 + 0.5, y1 - 0.5, gh, dtype=np.float32)
+    gx, gy = np.meshgrid(xs, ys)
+
+    dx = gx[:, :, None] - px_pts[None, None, :, 0]
+    dy = gy[:, :, None] - px_pts[None, None, :, 1]
+    dist2 = dx * dx + dy * dy + 160.0
+    w = 1.0 / (dist2 ** 1.45)
+    grid_lo = (np.sum(w * vals[None, None, :], axis=2) / np.sum(w, axis=2)).astype(np.float32)
+    if float(np.max(grid_lo)) < threshold:
+        return False
+
+    ss = 2
+    stroke_hi = Image.new("RGBA", (W * ss, H * ss), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(stroke_hi)
+    scale_x = (W * ss) / max(1, gw - 1)
+    scale_y = (H * ss) / max(1, gh - 1)
+
+    segs = _marching_squares_segments(grid_lo, threshold, scale_x, scale_y)
+    chains = _stitch_segments_to_polylines(segs)
+    if not chains:
+        return False
+
+    for chain in chains:
+        draw_styled_polyline(
+            sd,
+            chain,
+            color=(244, 114, 182, 255),  # #f472b6 electric pink
+            width=int(round(3.0 * ss)),
+            pattern=[16.0 * ss, 7.0 * ss, 3.5 * ss, 7.0 * ss],  # crisp dash-dot
+            halo_color=(10, 16, 30, 235),
+            halo_extra=int(round(2.6 * ss)),
+        )
+
+    stroke_img = stroke_hi.resize((W, H), Image.Resampling.LANCZOS)
+    overlay.alpha_composite(stroke_img, dest=(x0, y0))
+    return True
+
+
+def draw_nws_spc_clean_overlay(
+    overlay: Image.Image,
+    proj: MapProjector,
+    map_box: tuple[int, int, int, int],
+    spc_geo: dict[str, Any] | None,
+    is_extended: bool,
+    cig_features: list[dict[str, Any]] | None = None,
+) -> tuple[bool, bool]:
+    """Render Official NWS SPC polygons with ZERO interior mud:
+    crisp inward-only colored edge ribbon + dark-haloed colored dashed border,
+    plus white dotted outlines for NWS CIG1/CIG2/CIG3/SIGN stronger-storm zones.
+    Returns (drew_spc, drew_cig)."""
+    x0, y0, x1, y1 = map_box
+    W = max(1, int(x1 - x0))
+    H = max(1, int(y1 - y0))
+    ss = 2
+    stroke_hi = Image.new("RGBA", (W * ss, H * ss), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(stroke_hi)
+    drew_spc = False
+    drew_cig = False
+
+    if isinstance(spc_geo, dict):
+        feats = spc_geo.get("features") or []
+        # Skip soft TSTM clutter if MRGL+ categorical polygons are present in the same map
+        has_severe_cat = any(
+            SPC_RANK.get(str((f.get("properties") or {}).get("LABEL") or "").upper(), 0) >= 1
+            for f in feats
+        )
+        for feat in feats:
+            props = feat.get("properties") or {}
+            label = str(props.get("LABEL") or props.get("label") or props.get("LABEL2") or "").upper()
+            dn = int(props.get("DN") or 0)
+            if not is_extended and label == "TSTM" and has_severe_cat:
+                continue
+            if is_extended:
+                base_rgb = (249, 115, 22) if dn >= 30 else (250, 204, 21)
+                ribbon_alpha = 68
+                stroke_w = 3.2
+            else:
+                sc = SPC_COLORS.get(label, (250, 204, 21, 240))
+                base_rgb = (sc[0], sc[1], sc[2])
+                ribbon_alpha = 38 if label == "TSTM" else 68
+                stroke_w = 2.2 if label == "TSTM" else 3.2
+
+            rings = iter_geojson_rings(feat.get("geometry") or {})
+            if not rings:
+                continue
+
+            # 1. Inward-only translucent colored edge ribbon (7px inside boundary, 0% interior mud!)
+            mask_full = Image.new("L", (W, H), 0)
+            md = ImageDraw.Draw(mask_full)
+            drew_ring = False
+            for ring in rings:
+                pts_local = [(px - x0, py - y0) for px, py in (proj.pt(lon, lat) for lon, lat in ring)]
+                if len(pts_local) >= 3:
+                    md.polygon(pts_local, fill=255)
+                    drew_ring = True
+            if not drew_ring:
+                continue
+            drew_spc = True
+            eroded = mask_full.filter(ImageFilter.MinFilter(15))
+            ribbon_mask = ImageChops.subtract(mask_full, eroded)
+            ribbon_alpha_band = ribbon_mask.point(lambda a: int((a / 255.0) * ribbon_alpha))
+            ribbon_img = Image.new("RGBA", (W, H), (*base_rgb, 255))
+            ribbon_img.putalpha(ribbon_alpha_band)
+            overlay.alpha_composite(ribbon_img, dest=(x0, y0))
+
+            # 2. Crisp dark-haloed colored dashed border (2x supersampled)
+            for ring in rings:
+                pts_hi = [((px - x0) * ss, (py - y0) * ss) for px, py in (proj.pt(lon, lat) for lon, lat in ring)]
+                if len(pts_hi) >= 3:
+                    pts_hi.append(pts_hi[0])
+                    draw_styled_polyline(
+                        sd,
+                        pts_hi,
+                        color=(*base_rgb, 250),
+                        width=int(round(stroke_w * ss)),
+                        pattern=[13.0 * ss, 8.0 * ss],
+                        halo_color=(10, 16, 30, 235),
+                        halo_extra=int(round(2.8 * ss)),
+                    )
+
+    # 3. Official NWS SPC Stronger-Storm Zone (CIG1/CIG2/CIG3/SIGN) — crisp white dotted outline
+    for cfeat in cig_features or []:
+        for ring in iter_geojson_rings(cfeat.get("geometry") or {}):
+            pts_hi = [((px - x0) * ss, (py - y0) * ss) for px, py in (proj.pt(lon, lat) for lon, lat in ring)]
+            if len(pts_hi) >= 3:
+                pts_hi.append(pts_hi[0])
+                draw_styled_polyline(
+                    sd,
+                    pts_hi,
+                    color=(248, 250, 252, 250),  # crisp white dotted contour
+                    width=int(round(2.8 * ss)),
+                    pattern=[3.5 * ss, 7.5 * ss],
+                    halo_color=(10, 16, 30, 235),
+                    halo_extra=int(round(2.4 * ss)),
+                )
+                drew_cig = True
+
+    if drew_spc or drew_cig:
+        stroke_img = stroke_hi.resize((W, H), Image.Resampling.LANCZOS)
+        overlay.alpha_composite(stroke_img, dest=(x0, y0))
+    return drew_spc, drew_cig
 
 
 def fetch_noaa_cpc_overlay(
@@ -808,24 +1242,92 @@ def fetch_noaa_cpc_overlay(
 def draw_map_legend(
     d: ImageDraw.ImageDraw,
     map_box: tuple[int, int, int, int],
-    items: list[tuple[tuple[int, int, int], str]],
+    items: list[tuple[Any, ...]],
 ) -> None:
-    """Compact translucent legend bar pinned cleanly at the bottom-left of the map panel."""
-    x0, _, _, y1 = map_box
+    """Compact translucent legend bar pinned cleanly at the bottom-left of the map panel.
+    Each item is (rgb, label) or (rgb, label, style) where style is 'fill'|'dashed'|'dashdot'|'dotted'."""
+    x0, _, x1, y1 = map_box
     f = load_font(12, bold=True)
-    cur_x = x0 + 14
-    total_w = 16
-    for _, label in items:
+    max_bar_w = (x1 - x0) - 16
+
+    # Measure items and split across 1 or 2 clean rows so nothing ever overflows
+    norm_items: list[tuple[tuple[int, int, int], str, str, int]] = []
+    for it in items:
+        col = it[0]
+        label = clean_glyphs(str(it[1]))
+        style = str(it[2]) if len(it) >= 3 else "fill"
+        sw = 22 if style != "fill" else 14
         bb = d.textbbox((0, 0), label, font=f)
-        total_w += 18 + (bb[2] - bb[0]) + 16
-    ly0 = y1 - 34
+        item_w = sw + 5 + (bb[2] - bb[0]) + 14
+        norm_items.append((col, label, style, item_w))
+
+    rows: list[list[tuple[tuple[int, int, int], str, str, int]]] = [[]]
+    row_w = 14
+    for ni in norm_items:
+        if rows[-1] and row_w + ni[3] > max_bar_w:
+            rows.append([ni])
+            row_w = 14 + ni[3]
+        else:
+            rows[-1].append(ni)
+            row_w += ni[3]
+
+    row_h = 22
+    bar_h = len(rows) * row_h + 6
+    bar_w = min(max_bar_w, max(sum(ni[3] for ni in r) + 12 for r in rows))
     ly1 = y1 - 8
-    d.rounded_rectangle((x0 + 8, ly0, min(x0 + 8 + total_w, map_box[2] - 8), ly1), radius=8, fill=(9, 14, 26, 225), outline=(71, 85, 105, 220), width=1)
-    for col, label in items:
-        d.rounded_rectangle((cur_x, ly0 + 7, cur_x + 12, ly0 + 19), radius=3, fill=(*col, 235), outline=(255, 255, 255, 200), width=1)
-        d.text((cur_x + 17, ly0 + 5), label, fill=(226, 232, 240, 255), font=f)
-        bb = d.textbbox((0, 0), label, font=f)
-        cur_x += 17 + (bb[2] - bb[0]) + 16
+    ly0 = ly1 - bar_h
+    d.rounded_rectangle(
+        (x0 + 8, ly0, x0 + 8 + bar_w, ly1),
+        radius=8,
+        fill=(9, 14, 26, 232),
+        outline=(71, 85, 105, 225),
+        width=1,
+    )
+
+    for r_idx, row in enumerate(rows):
+        cur_x = x0 + 16
+        cy = ly0 + 4 + r_idx * row_h
+        mid_y = cy + 9
+        for col, label, style, item_w in row:
+            if style == "dashed":
+                d.line([(cur_x, mid_y), (cur_x + 8, mid_y)], fill=(*col, 255), width=3)
+                d.line([(cur_x + 12, mid_y), (cur_x + 20, mid_y)], fill=(*col, 255), width=3)
+                tx = cur_x + 25
+            elif style == "dashdot":
+                d.line([(cur_x, mid_y), (cur_x + 10, mid_y)], fill=(*col, 255), width=3)
+                d.ellipse((cur_x + 14, mid_y - 2, cur_x + 18, mid_y + 2), fill=(*col, 255))
+                tx = cur_x + 24
+            elif style == "dotted":
+                for ox in (2, 9, 16):
+                    d.ellipse((cur_x + ox - 2, mid_y - 2, cur_x + ox + 2, mid_y + 2), fill=(*col, 255))
+                tx = cur_x + 24
+            else:
+                d.rounded_rectangle((cur_x, cy + 3, cur_x + 12, cy + 15), radius=3, fill=(*col, 235), outline=(255, 255, 255, 190), width=1)
+                tx = cur_x + 17
+            d.text((tx, cy + 1), label, fill=(226, 232, 240, 255), font=f)
+            cur_x += item_w
+
+
+def _extract_spc_cig_features(severe_payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collect Official NWS SPC CIG1/CIG2/CIG3/SIGN stronger-storm contour features across tornado/wind/hail."""
+    overlays = severe_payload.get("spc_overlays") or {}
+    out: list[dict[str, Any]] = []
+    seen_geom: set[str] = set()
+    for key in ("tornado", "wind", "hail"):
+        layer = overlays.get(key)
+        if not isinstance(layer, dict):
+            continue
+        for feat in layer.get("features") or []:
+            props = feat.get("properties") or {}
+            lbl = str(props.get("LABEL") or props.get("label") or "").strip().upper()
+            lbl2 = str(props.get("LABEL2") or props.get("label2") or "").strip().lower()
+            if re.match(r"^(CIG\d+|SIGN)$", lbl) or "conditional intensity" in lbl2 or "significant" in lbl2:
+                geom = feat.get("geometry") or {}
+                sig_key = json.dumps(geom, sort_keys=True)[:240]
+                if sig_key not in seen_geom:
+                    seen_geom.add(sig_key)
+                    out.append(feat)
+    return out
 
 
 def render_severe_graphic(
@@ -838,13 +1340,13 @@ def render_severe_graphic(
     canvas = Image.new("RGBA", (1200, 630), (14, 12, 22, 255))
     draw_header_footer(
         canvas,
-        badge_text="EXTENDED SEVERE (DAYS 4–8)" if is_extended else f"ARKANSAS SEVERE OUTLOOK · {mode_label.upper()}",
+        badge_text="EXTENDED SEVERE (DAYS 4-8)" if is_extended else f"ARKANSAS SEVERE OUTLOOK · {mode_label.upper()}",
         badge_color=(180, 83, 9) if is_extended else (185, 28, 28),
         title=headline,
         subtitle=(
-            "Official NWS / NOAA SPC + Heeler 3-Center Model Ensemble (ECMWF · GFS · GEM) · Higher Uncertainty Past Days 1–3"
+            "Official NWS SPC (Dashed) + Heeler 3-Center Ensemble (Shaded) · % = Chance Within 25 Miles"
             if is_extended
-            else "Official NWS / NOAA SPC Polygons + Heeler Multi-Model Ensemble Probabilities · Live RAP/REFS Ingredients"
+            else "Official NWS SPC (Dashed) + Heeler Severe ML v2 (Shaded, 0-5 Scale) · % = Chance Within 25 Miles"
         ),
         footer_right="heelerwn.com/severe",
     )
@@ -852,30 +1354,12 @@ def render_severe_graphic(
     map_box = (36, 132, 740, 572)
     proj = draw_arkansas_base(canvas, map_box)
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-    od = ImageDraw.Draw(overlay)
 
-    # Layer 1: Official NWS / NOAA SPC polygons
-    spc_geo = severe_payload.get("spc_geojson") if is_extended else (severe_payload.get("spc_overlays") or {}).get("categorical")
-    if isinstance(spc_geo, dict):
-        for feat in spc_geo.get("features", []):
-            props = feat.get("properties") or {}
-            label = str(props.get("LABEL") or props.get("label") or props.get("LABEL2") or "").upper()
-            dn = int(props.get("DN") or 0)
-            if is_extended:
-                fill = (235, 135, 45, 130) if dn >= 30 else (244, 208, 63, 115)
-                outline = (255, 210, 80, 235)
-            else:
-                fill = SPC_COLORS.get(label, (244, 208, 63, 105))
-                outline = (fill[0], fill[1], fill[2], 235)
-            for ring in iter_geojson_rings(feat.get("geometry") or {}):
-                pts = [proj.pt(lon, lat) for lon, lat in ring]
-                if len(pts) >= 3:
-                    od.polygon(pts, fill=fill, outline=outline)
-                    od.line(pts + [pts[0]], fill=outline, width=3)
-
-    # Layer 2: Heeler Model Ensemble translucent contour overlay
     all_pts = severe_payload.get("points") or []
     pts_list = [p for p in all_pts if p.get("in_arkansas", True)]
+    is_day3 = (not is_extended) and (int(severe_payload.get("outlook_day") or 0) == 3 or "day 3" in mode_label.lower())
+
+    # Layer 1 (Clean Overlay): Heeler Cool-Spectrum Model Fill + Contours FIRST (zero mud!)
     if is_extended:
         ens_samples = [
             (
@@ -909,22 +1393,48 @@ def render_severe_graphic(
             for p in all_pts
             if p.get("lon") is not None and p.get("lat") is not None
         ]
-    draw_ensemble_idw_layer(overlay, proj, map_box, ens_samples, min_threshold=5.0)
+    draw_ensemble_idw_layer(overlay, proj, map_box, ens_samples, min_threshold=5.0, cool_severe_ramp=True)
 
-    # Plot top Arkansas city probabilities (showing BOTH NWS SPC & Heeler Ensemble clearly)
+    # Layer 2: Heeler Sig Stronger-Storm Contour (pink dash-dot on sigGrid >= 0.55, Days 1-2)
+    drew_heeler_sig = False
+    if not is_extended and not is_day3:
+        sig_samples = [
+            (
+                float(p["lon"]),
+                float(p["lat"]),
+                float(
+                    max(
+                        int(p.get("tornado_sig") or 0),
+                        int(p.get("wind_sig") or 0),
+                        int(p.get("hail_sig") or 0),
+                    )
+                ),
+            )
+            for p in all_pts
+            if p.get("lon") is not None and p.get("lat") is not None
+        ]
+        drew_heeler_sig = draw_heeler_sig_contour(overlay, proj, map_box, sig_samples, threshold=0.55)
+
+    # Layer 3 & 4: Official NWS SPC Zero-Mud Overlay (inward colored ribbon + dashed border)
+    # + Official NWS CIG/SIGN Stronger-Storm Zone (crisp white dotted outline)
+    spc_geo = severe_payload.get("spc_geojson") if is_extended else (severe_payload.get("spc_overlays") or {}).get("categorical")
+    cig_feats = [] if (is_extended or is_day3) else _extract_spc_cig_features(severe_payload)
+    drew_spc, drew_cig = draw_nws_spc_clean_overlay(overlay, proj, map_box, spc_geo, is_extended, cig_features=cig_feats)
+
+    # Plot top Arkansas city pills (0-5 Risk Levels + Heeler Sig, zero raw SLGT/MRGL acronyms!)
     od = ImageDraw.Draw(overlay)
     city_offsets = {
-        "Fayetteville": (-14, -4),
-        "Harrison": (16, -12),
+        "Fayetteville": (-22, 10),
+        "Harrison": (30, -14),
         "Jonesboro": (4, 0),
         "Fort Smith": (-22, 4),
         "Russellville": (14, -18),
-        "Beebe": (48, -14),
+        "Beebe": (52, -16),
         "Little Rock": (12, 2),
-        "Hot Springs": (-38, 22),
-        "Pine Bluff": (38, 24),
-        "Texarkana": (-12, -16),
-        "El Dorado": (42, -16),
+        "Hot Springs": (-42, 18),
+        "Pine Bluff": (42, 18),
+        "Texarkana": (-10, -40),
+        "El Dorado": (44, -46),
     }
     for pt in pts_list:
         cname = pt.get("name")
@@ -936,78 +1446,144 @@ def render_severe_graphic(
             spc_p = int(pt.get("spc_prob_pct") or 0)
             ens_p = int(pt.get("model_consensus_prob_pct") or 0)
             peak_m = max(ens_p, int(pt.get("euro_prob_pct") or 0), int(pt.get("gfs_prob_pct") or 0), int(pt.get("gem_prob_pct") or 0))
-            if spc_p > 0 or peak_m > 0:
-                val = f"SPC {spc_p}% · Ens {peak_m}%"
-            else:
-                val = "0%"
+            val = f"NWS {spc_p}% · Hlr {peak_m}%" if (spc_p > 0 or peak_m > 0) else "0%"
             vcol = (251, 191, 36) if spc_p >= 15 else ((103, 232, 249) if peak_m >= 5 else (203, 213, 225))
             bcol = (250, 204, 21, 225) if spc_p >= 15 else (56, 189, 248, 215)
         else:
             tor = int(pt.get("tornado_prob_pct") or 0)
             wnd = int(pt.get("wind_prob_pct") or 0)
             hil = int(pt.get("hail_prob_pct") or 0)
+            hlr_lvl = max(
+                int(pt.get("tornado_intensity") or 0),
+                int(pt.get("wind_intensity") or 0),
+                int(pt.get("hail_intensity") or 0),
+            )
+            hlr_sig = max(
+                int(pt.get("tornado_sig") or 0),
+                int(pt.get("wind_sig") or 0),
+                int(pt.get("hail_sig") or 0),
+            )
             cat = str(pt.get("spc_category") or "NONE").upper()
+            spc_lvl = SPC_RANK.get(cat, 0)
             top = max(tor, wnd, hil)
-            val = f"{cat} · Ens {top}%" if cat not in ("NONE", "TSTM") else f"Ens {top}%"
-            vcol = (248, 113, 113) if top >= 25 else (251, 191, 36)
-            bcol = (248, 113, 113, 215)
+            if hlr_sig >= 1:
+                val = f"Hlr {hlr_lvl}/5 Sig · {top}%"
+                vcol = (249, 168, 212)  # bright pink
+                bcol = (244, 114, 182, 240)
+            elif spc_lvl >= 1 and hlr_lvl >= 1 and not is_day3:
+                val = f"NWS {spc_lvl}/5 · Hlr {hlr_lvl}/5"
+                vcol = (254, 240, 138) if max(spc_lvl, hlr_lvl) >= 2 else (125, 211, 252)
+                bcol = (250, 204, 21, 225) if spc_lvl >= 2 else (99, 102, 241, 220)
+            elif spc_lvl >= 1:
+                val = f"NWS {spc_lvl}/5 · Hlr {top}%"
+                vcol = (254, 240, 138) if spc_lvl >= 2 else (134, 239, 172)
+                bcol = (250, 204, 21, 225) if spc_lvl >= 2 else (74, 222, 128, 220)
+            elif hlr_lvl >= 1 or top >= 5:
+                val = f"Hlr {hlr_lvl}/5 · {top}%" if hlr_lvl >= 1 else f"Hlr {top}%"
+                vcol = (125, 211, 252)
+                bcol = (99, 102, 241, 220)
+            else:
+                val = "0/5 None"
+                vcol = (148, 163, 184)
+                bcol = (71, 85, 105, 195)
         draw_city_pill(od, px + dx, py + dy, cname, val, val_color=vcol, border_color=bcol)
 
-    draw_map_legend(
-        od,
-        map_box,
-        [
-            ((244, 208, 63), "Official NWS / NOAA SPC"),
-            ((56, 189, 248), "Heeler Model Ensemble (ECMWF · GFS · GEM)" if is_extended else "Heeler Multi-Model Ensemble"),
-        ],
-    )
+    legend_items: list[tuple[Any, ...]] = [
+        ((99, 102, 241), "Heeler Model (Shaded)", "fill"),
+        ((250, 204, 21), "Official NWS SPC", "dashed"),
+    ]
+    if drew_heeler_sig:
+        legend_items.append(((244, 114, 182), "Heeler Sig (Stronger Storms)", "dashdot"))
+    if drew_cig:
+        legend_items.append(((248, 250, 252), "NWS Stronger-Storm Zone", "dotted"))
+    draw_map_legend(od, map_box, legend_items)
     composite_clipped(canvas, overlay, map_box)
 
-    # Right panel — explicit side-by-side NWS SPC vs Heeler Model Ensemble comparison
+    # Right panel — side-by-side Official NWS SPC vs. Heeler (0-5 Scale + Sig)
     d = ImageDraw.Draw(canvas)
     d.rounded_rectangle((764, 132, 1164, 572), radius=18, fill=(24, 20, 34), outline=(100, 48, 62), width=2)
-    f_sec = load_font(14, bold=True)
-    f_body = load_font(15, bold=False)
-    f_small = load_font(14, bold=False)
+    f_sec = load_font(13, bold=True)
+    f_small = load_font(13, bold=False)
 
-    d.text((788, 148), "NWS SPC VS. HEELER ENSEMBLE", fill=(248, 113, 113), font=f_sec)
+    d.text((788, 146), "OFFICIAL NWS VS. HEELER (0-5 SCALE)", fill=(248, 113, 113), font=f_sec)
     if is_extended:
-        d.text((788, 174), f"Window: {severe_payload.get('day_label', mode_label)}", fill=(248, 250, 252), font=load_font(21, bold=True))
-        d.rounded_rectangle((788, 206, 1140, 240), radius=8, fill=(66, 48, 18), outline=(244, 208, 63), width=1)
-        d.text((800, 214), f"Official NWS SPC: {severe_payload.get('spc_status', 'Monitoring')}", fill=(254, 240, 138), font=load_font(14, bold=True))
+        d.text((788, 168), f"Window: {severe_payload.get('day_label', mode_label)}", fill=(248, 250, 252), font=load_font(20, bold=True))
+        d.rounded_rectangle((788, 198, 1140, 232), radius=8, fill=(66, 48, 18), outline=(250, 204, 21), width=1)
+        d.text((800, 206), fit_single_line(d, f"Official NWS SPC: {severe_payload.get('spc_status', 'Monitoring')}", load_font(14, bold=True), 328), fill=(254, 240, 138), font=load_font(14, bold=True))
 
         euro_p = int(severe_payload.get("euro_max_prob_pct") or 0)
         gfs_p = int(severe_payload.get("gfs_max_prob_pct") or 0)
         gem_p = int(severe_payload.get("gem_max_prob_pct") or 0)
         hlr_p = int(severe_payload.get("heeler_max_prob_pct") or 0)
         ens_peak_p = max(euro_p, gfs_p, gem_p)
-        d.rounded_rectangle((788, 248, 1140, 304), radius=8, fill=(18, 38, 56), outline=(56, 189, 248), width=1)
-        d.text((800, 256), f"Heeler 3-Center Peak: {ens_peak_p}% (Combined {hlr_p}%)", fill=(125, 211, 252), font=load_font(14, bold=True))
-        d.text((800, 278), f"ECMWF {euro_p}% · GFS {gfs_p}% · GEM {gem_p}% ({severe_payload.get('model_agreement', 'Low')})", fill=(203, 213, 225), font=load_font(13, bold=False))
-        disc = str(severe_payload.get("summary") or "Extended severe signal detected; track daily updates as higher-resolution models come into range.")
+        d.rounded_rectangle((788, 240, 1140, 304), radius=8, fill=(18, 32, 58), outline=(99, 102, 241), width=1)
+        d.text((800, 248), f"Heeler 3-Center Peak: {ens_peak_p}% (Blend {hlr_p}%)", fill=(165, 180, 252), font=load_font(14, bold=True))
+        d.text((800, 270), f"Euro {euro_p}% · U.S. GFS {gfs_p}% · Canadian {gem_p}%", fill=(203, 213, 225), font=load_font(13, bold=False))
+        d.text((800, 287), f"Model Agreement: {severe_payload.get('model_agreement', 'Low')} · % = within 25 mi", fill=(148, 163, 184), font=load_font(12, bold=False))
+        disc = sanitize_public_weather_text(str(severe_payload.get("summary") or "Extended severe signal detected; track daily updates as higher-resolution models come into range."))
+        div_y = 316
     else:
         max_tor = max((int(p.get("tornado_prob_pct") or 0) for p in pts_list), default=0)
         max_wnd = max((int(p.get("wind_prob_pct") or 0) for p in pts_list), default=0)
         max_hil = max((int(p.get("hail_prob_pct") or 0) for p in pts_list), default=0)
+        max_hlr_lvl = max(
+            (max(int(p.get("tornado_intensity") or 0), int(p.get("wind_intensity") or 0), int(p.get("hail_intensity") or 0)) for p in pts_list),
+            default=0,
+        )
+        max_hlr_sig = max(
+            (max(int(p.get("tornado_sig") or 0), int(p.get("wind_sig") or 0), int(p.get("hail_sig") or 0)) for p in pts_list),
+            default=0,
+        )
         top_cat = max(pts_list, key=lambda p: SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0), default={}).get("spc_category", "NONE")
-        d.rounded_rectangle((788, 176, 1140, 212), radius=8, fill=(66, 48, 18), outline=(244, 208, 63), width=1)
-        d.text((800, 185), f"Official NWS SPC: {SPC_LABELS.get(str(top_cat).upper(), str(top_cat))}", fill=(254, 240, 138), font=load_font(14, bold=True))
-        is_day3 = int(severe_payload.get("outlook_day") or 0) == 3 or "day 3" in mode_label.lower()
-        d.rounded_rectangle((788, 222, 1140, 294), radius=8, fill=(18, 38, 56), outline=(56, 189, 248), width=1)
-        if is_day3:
-            d.text((800, 230), "Heeler 3-Center Ensemble (ECMWF · GFS · GEM):", fill=(125, 211, 252), font=load_font(13, bold=True))
-            d.text((800, 254), f"Combined Severe Peak: {max_wnd}%", fill=(248, 250, 252), font=load_font(17, bold=True))
-        else:
-            d.text((800, 230), "Heeler Multi-Model Ensemble Peaks:", fill=(125, 211, 252), font=load_font(14, bold=True))
-            d.text((800, 252), f"Tornado {max_tor}% · Wind {max_wnd}% · Hail {max_hil}%", fill=(248, 250, 252), font=load_font(16, bold=True))
-        disc = str(severe_payload.get("ai_discussion") or "Review live radar, county alerts, and timing breakdown at heelerwn.com/severe.")
+        storm_env = severe_payload.get("storm_environment") or {}
+        sig_haz = [str(h) for h in (storm_env.get("significant_hazards") or []) if h]
+        refs = severe_payload.get("refs_3km") or {}
+        uh75_peak = int(refs.get("uh75_peak_pct") or 0)
 
-    d.line((788, 316, 1140, 316), fill=(72, 42, 56), width=1)
-    d.text((788, 326), "FORECASTER BRIEFING", fill=(251, 191, 36), font=f_sec)
-    y_txt = 350
-    for line in wrap_text(d, disc.replace("\n", " "), f_small, 352, max_lines=7):
+        # Box 1: Official NWS SPC
+        nws_h = 54 if (drew_cig or sig_haz) else 36
+        d.rounded_rectangle((788, 168, 1140, 168 + nws_h), radius=8, fill=(66, 48, 18), outline=(250, 204, 21), width=1)
+        d.text(
+            (800, 176),
+            fit_single_line(d, f"Official NWS SPC: {SPC_LABELS.get(str(top_cat).upper(), str(top_cat))}", load_font(14, bold=True), 328),
+            fill=(254, 240, 138),
+            font=load_font(14, bold=True),
+        )
+        if drew_cig or sig_haz:
+            cig_note = f"NWS Stronger-Storm Zone: {', '.join(sig_haz[:2])}" if sig_haz else "Includes NWS Stronger-Storm Zone (White Dotted)"
+            d.text((800, 198), fit_single_line(d, clean_glyphs(sanitize_public_weather_text(cig_note)), load_font(12, bold=False), 328), fill=(254, 249, 195), font=load_font(12, bold=False))
+
+        # Box 2: Heeler Severe ML v2 (0-5 Level + Sig + Peaks + 3km REFS)
+        h_y0 = 168 + nws_h + 8
+        h_h = 84 if (not is_day3 and uh75_peak >= 10) else 68
+        h_outline = (244, 114, 182) if max_hlr_sig >= 1 else (99, 102, 241)
+        d.rounded_rectangle((788, h_y0, 1140, h_y0 + h_h), radius=8, fill=(20, 26, 52), outline=h_outline, width=1)
+        hlr_title = f"Heeler Model: {heeler_level_label(max_hlr_lvl, max_hlr_sig, short=False)}"
+        hlr_title_col = (249, 168, 212) if max_hlr_sig >= 1 else (165, 180, 252)
+        d.text((800, h_y0 + 7), fit_single_line(d, hlr_title, load_font(14, bold=True), 328), fill=hlr_title_col, font=load_font(14, bold=True))
+        if is_day3:
+            d.text((800, h_y0 + 28), f"Combined Severe Peak: {max_wnd}%", fill=(248, 250, 252), font=load_font(15, bold=True))
+            d.text((800, h_y0 + 49), "% = chance of severe weather within 25 miles", fill=(148, 163, 184), font=load_font(12, bold=False))
+        else:
+            d.text((800, h_y0 + 28), f"Tornado {max_tor}% · Wind {max_wnd}% · Hail {max_hil}%", fill=(248, 250, 252), font=load_font(15, bold=True))
+            if uh75_peak >= 10:
+                top_c = refs.get("top_city")
+                refs_txt = f"3 km Storm Sim: {uh75_peak}% rotating storms" + (f" (near {top_c})" if top_c else "")
+                d.text((800, h_y0 + 49), fit_single_line(d, refs_txt, load_font(12, bold=True), 328), fill=(125, 211, 252), font=load_font(12, bold=True))
+                d.text((800, h_y0 + 65), "% = chance within 25 miles · Pink = Heeler Sig", fill=(148, 163, 184), font=load_font(11, bold=False))
+            else:
+                d.text((800, h_y0 + 49), "% = chance of severe weather within 25 miles", fill=(148, 163, 184), font=load_font(12, bold=False))
+
+        disc = sanitize_public_weather_text(str(severe_payload.get("ai_discussion") or "Review live radar, county alerts, and town timing breakdown at heelerwn.com/severe."))
+        div_y = h_y0 + h_h + 10
+
+    d.line((788, div_y, 1140, div_y), fill=(72, 42, 56), width=1)
+    d.text((788, div_y + 8), "FORECASTER BRIEFING", fill=(251, 191, 36), font=f_sec)
+    y_txt = div_y + 28
+    avail_lines = max(3, (514 - y_txt) // 19)
+    for line in wrap_text(d, disc.replace("\n", " "), f_small, 352, max_lines=min(8, avail_lines)):
         d.text((788, y_txt), line, fill=(226, 232, 240), font=f_small)
-        y_txt += 21
+        y_txt += 19
 
     d.rounded_rectangle((788, 522, 1140, 558), radius=10, fill=(127, 29, 29))
     d.text((800, 531), "Follow official NWS warnings for life safety", fill=(254, 226, 226), font=load_font(14, bold=True))
@@ -1019,13 +1595,24 @@ def render_severe_graphic(
 
 def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
     event = str(alert.get("event") or "Severe Weather Alert")
-    is_tor = "tornado" in event.lower()
-    is_ffw = "flash flood" in event.lower()
-    is_win = any(k in event.lower() for k in ("winter", "ice", "blizzard"))
+    ev_lower = event.lower()
+    is_tor = "tornado" in ev_lower
+    is_ffw = "flash flood" in ev_lower
+    is_win = any(k in ev_lower for k in ("winter", "ice", "blizzard"))
     accent = (220, 38, 38) if is_tor else ((16, 185, 129) if is_ffw else ((59, 130, 246) if is_win else (234, 88, 12)))
 
     canvas = Image.new("RGBA", (1200, 630), (18, 10, 14, 255))
-    tag = "EMERGENCY ALERT" if alert.get("is_emergency") else ("PDS WATCH" if alert.get("is_pds") else "OFFICIAL NWS ALERT")
+    dmg_u = str(alert.get("damage_threat") or "").upper()
+    if alert.get("is_emergency"):
+        tag = "EMERGENCY WARNING"
+    elif alert.get("is_pds"):
+        tag = "DANGEROUS WARNING (PDS)" if "warning" in ev_lower else "DANGEROUS WATCH (PDS)"
+    elif dmg_u in ("DESTRUCTIVE", "CATASTROPHIC"):
+        tag = f"{dmg_u} WARNING"
+    elif dmg_u == "CONSIDERABLE":
+        tag = "CONSIDERABLE WARNING"
+    else:
+        tag = "OFFICIAL NWS ALERT"
     draw_header_footer(
         canvas,
         badge_text=tag,
@@ -1059,44 +1646,49 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
     # Right panel
     d = ImageDraw.Draw(canvas)
     d.rounded_rectangle((764, 132, 1164, 572), radius=18, fill=(30, 16, 22), outline=accent, width=2)
-    f_sec = load_font(15, bold=True)
+    f_sec = load_font(14, bold=True)
     f_body = load_font(16, bold=True)
     f_small = load_font(14, bold=False)
 
-    d.text((788, 152), "AFFECTED AREAS", fill=(252, 165, 165), font=f_sec)
-    y_txt = 178
+    d.text((788, 150), "AFFECTED AREAS", fill=(252, 165, 165), font=f_sec)
+    y_txt = 174
     for line in wrap_text(d, str(alert.get("area_desc") or "Arkansas"), f_body, 352, max_lines=3):
         d.text((788, y_txt), line, fill=(248, 250, 252), font=f_body)
         y_txt += 22
 
-    y_txt = max(y_txt + 8, 250)
+    y_txt = max(y_txt + 8, 244)
     details = []
+    if alert.get("is_pds"):
+        details.append("PDS = Particularly Dangerous Situation")
     if alert.get("tornado_detection"):
-        details.append(f"Tornado: {alert['tornado_detection']}")
+        details.append(f"Tornado: {format_alert_detection(alert['tornado_detection'])}")
     if alert.get("damage_threat"):
-        details.append(f"Threat Tier: {alert['damage_threat']}")
+        details.append(f"Damage Tier: {format_alert_threat(alert['damage_threat'])}")
     if alert.get("max_wind_gust"):
         details.append(f"Max Wind: {alert['max_wind_gust']}")
     if alert.get("max_hail_size"):
         details.append(f"Max Hail: {alert['max_hail_size']}")
     if alert.get("storm_motion"):
-        details.append(f"Motion: {alert['storm_motion']}")
+        details.append(f"Moving {alert['storm_motion']}")
     if alert.get("expires"):
-        details.append(f"Expires: {format_ct_timestamp(alert['expires'])}")
+        details.append(f"Until: {format_ct_timestamp(alert['expires'])}")
 
     for item in details[:6]:
-        if y_txt > 382:
+        if y_txt > 374:
             break
         d.text((788, y_txt), fit_single_line(d, f"• {item}", f_small, 352), fill=(253, 224, 71), font=f_small)
         y_txt += 20
 
-    instr = str(alert.get("instruction") or "Move to an interior room on the lowest floor away from windows immediately. Monitor live NEXRAD radar on heelerwn.com.")
-    safety_y = max(y_txt + 10, 404)
-    d.text((788, safety_y), "SAFETY ACTION", fill=(252, 165, 165), font=f_sec)
-    yi = safety_y + 24
-    max_instr_lines = max(2, (556 - yi) // 20)
-    for line in wrap_text(d, instr.replace("\n", " "), f_small, 352, max_lines=min(5, max_instr_lines)):
-        d.text((788, yi), line, fill=(226, 232, 240), font=f_small)
+    instr = sanitize_public_weather_text(
+        str(alert.get("instruction") or "Move to an interior room on the lowest floor away from windows immediately. Monitor live radar on heelerwn.com.")
+    )
+    box_y0 = max(y_txt + 10, 392)
+    d.rounded_rectangle((782, box_y0, 1146, 558), radius=12, fill=(68, 18, 28), outline=accent, width=2)
+    d.text((796, box_y0 + 10), "WHAT TO DO NOW", fill=(254, 202, 202), font=f_sec)
+    yi = box_y0 + 32
+    max_instr_lines = max(2, (550 - yi) // 20)
+    for line in wrap_text(d, instr.replace("\n", " "), f_small, 336, max_lines=min(5, max_instr_lines)):
+        d.text((796, yi), line, fill=(248, 250, 252), font=f_small)
         yi += 20
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1104,18 +1696,36 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
     return out_path
 
 
+def _short_cpc_verdict(v: Any) -> str:
+    if not isinstance(v, dict) or not v.get("category"):
+        return "n/a"
+    raw_cat = str(v["category"]).strip()
+    short_map = {
+        "Above Normal": "Above",
+        "Below Normal": "Below",
+        "Near Normal": "Near",
+        "Equal Chances": "Equal",
+    }
+    cat = short_map.get(raw_cat, raw_cat)
+    pct = int(v.get("probability_pct") or 0)
+    return cat if (cat == "Equal" or pct == 0) else f"{cat} {pct}%"
+
+
 def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
     snow = lr.get("snow_potential") or {}
+    snow_pts = snow.get("points") or []
     has_snow = int(snow.get("max_dusting_prob_pct") or 0) >= 20
     accent = (37, 99, 235) if has_snow else (79, 70, 229)
+    conf_label, conf_col = confidence_from_spread(lr.get("spread_level"), lr.get("avg_spread_deg_f"))
+    mem_cnt = int(lr.get("ensemble_member_count") or 203)
 
     canvas = Image.new("RGBA", (1200, 630), (10, 16, 30, 255))
     draw_header_footer(
         canvas,
-        badge_text="DAYS 6–14 SNOW & PATTERN OUTLOOK" if has_snow else "DAYS 6–14 EXTENDED PATTERN",
+        badge_text="DAYS 6-14 SNOW & PATTERN OUTLOOK" if has_snow else "DAYS 6-14 EXTENDED PATTERN",
         badge_color=accent,
-        title=str(snow.get("headline") if has_snow else lr.get("pattern_headline") or "Arkansas Days 6–14 Ensemble Outlook"),
-        subtitle=f"{lr.get('window_label', 'Days 6–14')} · {lr.get('ensemble_member_count', 203)}-Member 4-Center Dual-AI Ensemble · High Long-Range Uncertainty",
+        title=str(snow.get("headline") if has_snow else lr.get("pattern_headline") or "Arkansas Days 6-14 Pattern Outlook"),
+        subtitle=f"{lr.get('window_label', 'Days 6-14')} · {mem_cnt} Global Forecast Runs (U.S., Euro, Canadian & U.K.) · {conf_label}",
         footer_right="heelerwn.com/long-range",
     )
 
@@ -1129,14 +1739,15 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
         cpc_img, cpc_xy = cpc_layer
         overlay.alpha_composite(cpc_img, dest=cpc_xy)
 
-    # Layer 2: Heeler 203-member ensemble snow contour shading (if any >=10% snow odds)
-    if snow.get("points"):
+    # Layer 2: Heeler 203-run ensemble snow contour shading (if any >=10% snow odds)
+    drew_snow_idw = False
+    if snow_pts:
         snow_samples = [
             (float(p["lon"]), float(p["lat"]), float(p.get("prob_dusting_pct") or 0))
-            for p in snow.get("points", [])
+            for p in snow_pts
             if p.get("lon") is not None and p.get("lat") is not None
         ]
-        draw_ensemble_idw_layer(
+        drew_snow_idw = draw_ensemble_idw_layer(
             overlay,
             proj,
             map_box,
@@ -1148,19 +1759,19 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
 
     od = ImageDraw.Draw(overlay)
     lr_offsets = {
-        "Fayetteville": (-14, -4),
-        "Harrison": (16, -12),
+        "Fayetteville": (-22, 10),
+        "Harrison": (30, -14),
         "Jonesboro": (4, 0),
-        "Fort Smith": (-18, 4),
+        "Fort Smith": (-18, 8),
         "Russellville": (22, -6),
         "Little Rock": (10, -4),
         "Hot Springs": (-26, 12),
-        "Pine Bluff": (26, 18),
-        "Texarkana": (12, -10),
-        "El Dorado": (16, -16),
+        "Pine Bluff": (28, 16),
+        "Texarkana": (6, -24),
+        "El Dorado": (28, -32),
     }
-    if snow.get("points"):
-        by_name = {pt.get("name"): pt for pt in snow.get("points", [])}
+    if snow_pts and (has_snow or int(snow.get("max_dusting_prob_pct") or 0) >= 10):
+        by_name = {pt.get("name"): pt for pt in snow_pts}
         for name, (dx, dy) in lr_offsets.items():
             pt = by_name.get(name)
             if not pt:
@@ -1172,68 +1783,104 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
             lbl = f"{dust}% dust · {one_in}% 1\"" if one_in >= 5 else f"{dust}% snow odds"
             draw_city_pill(od, px + dx, py + dy, name, lbl, val_color=col, border_color=(96, 165, 250, 220))
     else:
+        # Clean city location labels (avoid repeating identical statewide % on every single city!)
+        f_city = load_font(13, bold=True)
         for _, name, lat, lon in REGIONAL_HUBS:
             if name not in lr_offsets:
                 continue
-            dx, dy = lr_offsets[name]
             px, py = proj.pt(lon, lat)
-            draw_city_pill(od, px + dx, py + dy, name, f"{lr.get('temp_trend_pct', 50)}% signal")
+            od.ellipse((px - 4, py - 4, px + 4, py + 4), fill=(248, 250, 252, 235), outline=(15, 23, 42, 255), width=2)
+            od.text((px + 8, py - 8), name, fill=(241, 245, 249, 245), font=f_city)
 
-    draw_map_legend(
-        od,
-        map_box,
-        [
-            ((249, 115, 22), "Official NWS / NOAA CPC 8–14d"),
-            ((96, 165, 250), f"Heeler {lr.get('ensemble_member_count', 203)}-Member Ensemble (6–14d)"),
-        ],
-    )
+    legend_lr: list[tuple[Any, ...]] = [
+        ((249, 115, 22), "Official NOAA CPC 8-14d Temp", "fill"),
+    ]
+    if drew_snow_idw:
+        legend_lr.append(((96, 165, 250), f"Heeler Snow Odds ({mem_cnt} Runs)", "fill"))
+    else:
+        legend_lr.append(((96, 165, 250), f"Heeler {mem_cnt}-Run Guidance (6-14d)", "fill"))
+    draw_map_legend(od, map_box, legend_lr)
     composite_clipped(canvas, overlay, map_box)
 
+    # Right panel — CPC-matched 6-10d & 8-14d Heeler vs. Official NOAA comparison
     d = ImageDraw.Draw(canvas)
     d.rounded_rectangle((764, 132, 1164, 572), radius=18, fill=(16, 25, 44), outline=(59, 130, 246), width=2)
-    f_sec = load_font(15, bold=True)
-    f_sig = load_font(17, bold=True)
-    f_sub = load_font(15, bold=True)
-    f_small = load_font(14, bold=False)
+    f_sec = load_font(13, bold=True)
+    f_row_lbl = load_font(13, bold=True)
+    f_row_val = load_font(13, bold=False)
+    f_small = load_font(13, bold=False)
 
-    d.text((788, 152), "EXTENDED SIGNALS (DAYS 6–14)", fill=(96, 165, 250), font=f_sec)
-    d.text((788, 180), fit_single_line(d, f"Temp: {lr.get('temp_trend_label', 'Near Normal')} ({lr.get('temp_trend_pct', 50)}%)", f_sig, 352), fill=(248, 250, 252), font=f_sig)
-    d.text((788, 208), fit_single_line(d, f"Precip: {lr.get('precip_signal_label', 'Near Normal')} ({lr.get('precip_signal_pct', 50)}%)", f_sig, 352), fill=(125, 211, 252), font=f_sig)
+    d.text((788, 146), "HEELER VS. OFFICIAL NOAA", fill=(96, 165, 250), font=f_sec)
+    # Compact Confidence badge top-right of panel
+    f_conf = load_font(12, bold=True)
+    cb = d.textbbox((0, 0), conf_label, font=f_conf)
+    cw = (cb[2] - cb[0]) + 16
+    d.rounded_rectangle((1140 - cw, 142, 1140, 164), radius=8, fill=(30, 41, 59), outline=conf_col, width=1)
+    d.text((1140 - cw + 8, 146), conf_label, fill=conf_col, font=f_conf)
+
+    # Card 1: Days 6-10
+    h6t = _short_cpc_verdict(lr.get("heeler_6_10_temp"))
+    c6t = _short_cpc_verdict(lr.get("cpc_6_10_temp"))
+    h6p = _short_cpc_verdict(lr.get("heeler_6_10_precip"))
+    c6p = _short_cpc_verdict(lr.get("cpc_6_10_precip"))
+    v6_lbl = str((lr.get("heeler_6_10_temp") or {}).get("valid_label") or "Days 6-10")
+    d.rounded_rectangle((788, 172, 1140, 232), radius=8, fill=(22, 34, 58), outline=(71, 85, 105), width=1)
+    d.text((800, 178), clean_glyphs(f"6-10 DAY OUTLOOK ({v6_lbl})"), fill=(147, 197, 253), font=f_row_lbl)
+    d.text((800, 196), fit_single_line(d, f"Temp:   Heeler {h6t}  ·  NOAA {c6t}", f_row_val, 328), fill=(248, 250, 252), font=f_row_val)
+    d.text((800, 213), fit_single_line(d, f"Precip: Heeler {h6p}  ·  NOAA {c6p}", f_row_val, 328), fill=(186, 230, 253), font=f_row_val)
+
+    # Card 2: Days 8-14
+    h8t = _short_cpc_verdict(lr.get("heeler_8_14_temp"))
+    c8t = _short_cpc_verdict(lr.get("cpc_8_14_temp"))
+    h8p = _short_cpc_verdict(lr.get("heeler_8_14_precip"))
+    c8p = _short_cpc_verdict(lr.get("cpc_8_14_precip"))
+    v8_lbl = str((lr.get("heeler_8_14_temp") or {}).get("valid_label") or "Days 8-14")
+    d.rounded_rectangle((788, 239, 1140, 299), radius=8, fill=(22, 34, 58), outline=(71, 85, 105), width=1)
+    d.text((800, 245), clean_glyphs(f"8-14 DAY OUTLOOK ({v8_lbl})"), fill=(165, 180, 252), font=f_row_lbl)
+    d.text((800, 263), fit_single_line(d, f"Temp:   Heeler {h8t}  ·  NOAA {c8t}", f_row_val, 328), fill=(248, 250, 252), font=f_row_val)
+    d.text((800, 280), fit_single_line(d, f"Precip: Heeler {h8p}  ·  NOAA {c8p}", f_row_val, 328), fill=(186, 230, 253), font=f_row_val)
+
+    next_y = 308
     if has_snow:
         peak_day_txt = snow.get("peak_day_label") or "Window"
-        outlier_in = float(snow.get("max_outlier_in") or 0.0)
+        max_p90 = max((float(p.get("p90_in") or 0.0) for p in snow_pts), default=0.0)
+        d.rounded_rectangle((788, next_y, 1140, next_y + 46), radius=8, fill=(23, 37, 84), outline=(96, 165, 250), width=1)
         d.text(
-            (788, 238),
-            fit_single_line(d, f"Peak Snow: {snow.get('max_dusting_prob_pct', 0)}% Dusting / {snow.get('max_1in_prob_pct', 0)}% >=1\"", f_sub, 352),
+            (800, next_y + 6),
+            fit_single_line(d, f"Snow Odds: {snow.get('max_dusting_prob_pct', 0)}% Dusting · {snow.get('max_1in_prob_pct', 0)}% >=1\"", load_font(13, bold=True), 328),
             fill=(191, 219, 254),
-            font=f_sub,
+            font=load_font(13, bold=True),
         )
         d.text(
-            (788, 264),
-            fit_single_line(d, f"Outlier Max (1–2 members): {outlier_in:.1f}\" · Peak {peak_day_txt}", f_small, 352),
-            fill=(251, 191, 36),
-            font=f_small,
+            (800, next_y + 25),
+            fit_single_line(d, f"High-End (1-in-10): {max_p90:.1f}\" · Peak {peak_day_txt}", load_font(12, bold=False), 328),
+            fill=(253, 224, 71),
+            font=load_font(12, bold=False),
         )
+        next_y += 54
 
     split = lr.get("regional_split") or {}
-    d.line((788, 294, 1140, 294), fill=(40, 58, 92), width=1)
-    d.text((788, 308), "NORTH VS. SOUTH ARKANSAS", fill=(96, 165, 250), font=f_sec)
-    y_txt = 334
-    max_y = 514  # Keep strictly above the bottom uncertainty banner at y=522
+    d.line((788, next_y, 1140, next_y), fill=(40, 58, 92), width=1)
+    d.text((788, next_y + 8), "NORTH VS. SOUTH ARKANSAS", fill=(96, 165, 250), font=f_sec)
+    y_txt = next_y + 28
+    max_y = 514  # Keep strictly above the bottom banner at y=522
     for key in ("ozarks_note", "central_note", "south_delta_note"):
         note = split.get(key)
         if not note:
             continue
-        remaining_lines = max(0, (max_y - y_txt) // 20)
+        remaining_lines = max(0, (max_y - y_txt) // 18)
         if remaining_lines <= 0:
             break
         for line in wrap_text(d, f"• {note}", f_small, 352, max_lines=min(2, remaining_lines)):
             d.text((788, y_txt), line, fill=(226, 232, 240), font=f_small)
-            y_txt += 20
-        y_txt += 6
+            y_txt += 18
+        y_txt += 4
 
     d.rounded_rectangle((788, 522, 1140, 558), radius=10, fill=(120, 53, 15))
-    d.text((800, 531), "Days 6–14 = Pattern Trends (High Uncertainty)", fill=(254, 243, 199), font=load_font(14, bold=True))
+    f_lr_foot = load_font(13, bold=True)
+    lr_foot_txt = "% = Odds vs. Typical Weather (Not Rain Chance)"
+    fb = d.textbbox((0, 0), lr_foot_txt, font=f_lr_foot)
+    d.text((788 + (352 - (fb[2] - fb[0])) / 2, 532), lr_foot_txt, fill=(254, 243, 199), font=f_lr_foot)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.convert("RGB").save(out_path, "PNG", optimize=True)
@@ -1420,14 +2067,16 @@ def build_santa_post(day_num: int) -> tuple[str, Path]:
 # Post Builders (Facts + AI Copy + Graphic)
 # ---------------------------------------------------------------------------
 FB_SYSTEM_PROMPT = (
-    "You are the Lead Meteorologist for Heeler Weather Network writing an official Facebook Page post for Arkansas residents. "
-    "Write in a clear, calm, neighborly Arkansas tone. "
+    "You are the Lead Meteorologist for Heeler Weather Network writing an official Facebook Page post for Arkansas families. "
+    "Write in a clear, calm, neighborly plain-English Arkansas tone that anyone can understand at a glance. "
     "STRICT RULES: "
-    "1) ONLY state temperatures, probabilities, dates, cities, counties, and hazards present in the provided data — NEVER invent numbers, future rain days, towns, or storms. "
-    "2) Keep posts scannable with 1 short headline line + 3–4 short bullet lines (~80–140 words max). "
+    "1) ONLY state temperatures, probabilities, risk levels, dates, cities, counties, and hazards present in the provided data — NEVER invent numbers, future rain days, towns, or storms. "
+    "2) Keep posts scannable with 1 short headline line + 3–4 short bullet lines (~80–145 words max). "
     "3) Plain text only (no markdown **bold** or # headers; modest weather emojis are fine). "
-    "4) On warnings, say 'NOAA Weather Radio' and official National Weather Service alerts (never misspell). "
-    "5) Always end with the exact heelerwn.com link provided."
+    "4) Use plain English — NEVER dump raw meteorology codes like MRGL, SLGT, ENH, MDT, CIG1, HSLC, UH>75, CAPE J/kg, kt, NEXRAD, or unexplained PDS. "
+    "5) On severe outlooks, frame risk on the 0–5 scale (e.g., Level 2/5 Slight Risk), clearly separate Official NWS SPC from our Heeler model (including Heeler Sig stronger-storm zones when active), and note that severe percentages mean the chance within 25 miles. "
+    "6) On warnings, say 'NOAA Weather Radio' and official National Weather Service warnings (never misspell), and put shelter action first. "
+    "7) Always end with the exact heelerwn.com link provided."
 )
 
 
@@ -1451,6 +2100,8 @@ def build_morning_post() -> tuple[str, Path]:
     today_iso = now_ct.strftime("%Y-%m-%d")
     facts_lines = [f"Date: {now_ct.strftime('%A, %B %-d, %Y')} (Central Time)"]
     best_spc_cat = "NONE"
+    best_hlr_lvl = 0
+    best_hlr_sig = 0
     best_sev_headline = "No significant severe weather expected"
     valid_hubs = 0
     valid_hub_data: dict[str, dict[str, Any]] = {}
@@ -1472,19 +2123,36 @@ def build_morning_post() -> tuple[str, Path]:
         cur_t_str = f"{round(float(cur_t))}°F" if cur_t is not None else f"{hi}°F"
         facts_lines.append(
             f"- {name}: Current {cur_t_str} ({cur.get('condition', '')}), "
-            f"Today High {hi}°F / Low {lo}°F, {td.get('condition', '')}, Precip {td.get('precip_chance_pct', 0)}%"
+            f"Today High {hi}°F / Low {lo}°F, {td.get('condition', '')}, Rain/Precip Odds {td.get('precip_chance_pct', 0)}%"
         )
         sev_h = h.get("severe_summary") or {}
         cat_h = str(sev_h.get("spc_category") or "NONE").upper()
         if SPC_RANK.get(cat_h, 0) > SPC_RANK.get(best_spc_cat, 0):
             best_spc_cat = cat_h
             best_sev_headline = str(sev_h.get("headline") or SPC_LABELS.get(cat_h, cat_h))
+        hlr_l = max(
+            int(sev_h.get("tornado_intensity") or 0),
+            int(sev_h.get("wind_intensity") or 0),
+            int(sev_h.get("hail_intensity") or 0),
+        )
+        hlr_s = max(
+            int(sev_h.get("tornado_sig") or 0),
+            int(sev_h.get("wind_sig") or 0),
+            int(sev_h.get("hail_sig") or 0),
+        )
+        if hlr_l > best_hlr_lvl:
+            best_hlr_lvl = hlr_l
+        if hlr_s > best_hlr_sig:
+            best_hlr_sig = hlr_s
 
     if valid_hubs == 0:
         raise RuntimeError(f"All local /api/home hub payloads were stale or missing for {today_iso}")
 
     lr_home = valid_hub_data.get("little-rock-ar") or next(iter(valid_hub_data.values()))
-    facts_lines.append(f"Statewide Max Official SPC Severe Outlook: {best_spc_cat} — {best_sev_headline}")
+    facts_lines.append(
+        f"Statewide Severe Risk Today (0–5 scale): Official NWS SPC = {SPC_LABELS.get(best_spc_cat, 'Level 0/5 — None')} | "
+        f"Heeler Model = {heeler_level_label(best_hlr_lvl, best_hlr_sig)} ({best_sev_headline})"
+    )
     facts_lines.append("Required link at end: https://heelerwn.com/")
 
     ai_text = call_local_meteorologist_ai(
@@ -1498,9 +2166,9 @@ def build_morning_post() -> tuple[str, Path]:
         lr_lo = round((float(lr_td.get("low_min_f", 40)) + float(lr_td.get("low_max_f", 40))) / 2)
         ai_text = (
             f"Good morning Arkansas! Here is your {now_ct.strftime('%A, %B %-d')} statewide outlook from Heeler Weather Network:\n\n"
-            f"• Central AR (Little Rock): {lr_td.get('condition', '')}, High around {lr_hi}°F / Low {lr_lo}°F ({lr_td.get('precip_chance_pct', 0)}% precip).\n"
+            f"• Central AR (Little Rock): {lr_td.get('condition', '')}, High around {lr_hi}°F / Low {lr_lo}°F ({lr_td.get('precip_chance_pct', 0)}% rain/precip odds).\n"
             f"• Severe Outlook: {best_sev_headline}.\n\n"
-            "Check your exact town hourly forecast & live NEXRAD radar (100% free, zero trackers): https://heelerwn.com/"
+            "Check your exact town hourly forecast & live radar (100% free, zero trackers): https://heelerwn.com/"
         )
     elif "heelerwn.com" not in ai_text:
         ai_text += "\n\nLive radar & town-by-town forecast: https://heelerwn.com/"
@@ -1535,7 +2203,16 @@ def evaluate_severe_candidate() -> tuple[int, str, dict[str, Any], bool, str] | 
         max_rank = max((SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0) for p in ar_pts), default=0)
         max_tor = max((int(p.get("tornado_prob_pct") or 0) for p in ar_pts), default=0)
         max_wh = max((max(int(p.get("wind_prob_pct") or 0), int(p.get("hail_prob_pct") or 0)) for p in ar_pts), default=0)
-        if max_rank >= 2 or max_tor >= 10 or max_wh >= 25:
+        max_hlr_lvl = max(
+            (max(int(p.get("tornado_intensity") or 0), int(p.get("wind_intensity") or 0), int(p.get("hail_intensity") or 0)) for p in ar_pts),
+            default=0,
+        )
+        any_hlr_sig = any(
+            max(int(p.get("tornado_sig") or 0), int(p.get("wind_sig") or 0), int(p.get("hail_sig") or 0)) >= 1
+            for p in ar_pts
+        )
+        if max_rank >= 2 or max_tor >= 10 or max_wh >= 25 or max_hlr_lvl >= 2 or any_hlr_sig:
+            # Keep upgrade rank anchored to Official NWS SPC rank (min 2) so Heeler model wobble never double-posts
             score = max(max_rank, 2)
             sig = f"day{day}:rank{max_rank}:tor{max_tor}:wh{max_wh}"
             if best is None or score > best[0]:
@@ -1579,14 +2256,15 @@ def build_severe_post(
     now_ct = dt.datetime.now(CT)
     if is_ext:
         headline = f"Arkansas Extended Severe Watch — {mode_label}"
+        clean_summary = sanitize_public_weather_text(str(payload.get("summary") or ""))
         facts = (
             f"Today's Date: {now_ct.strftime('%A, %B %-d, %Y')} (Central Time)\n"
             f"Extended Target Date: {mode_label} ({payload.get('date', '')}) — ONLY refer to {mode_label}, NEVER call it today!\n"
-            f"Official NWS / NOAA SPC Day 4–8 Outlook: {payload.get('spc_status', '')} (max {payload.get('spc_max_prob_pct', 0)}%)\n"
-            f"Heeler 3-Center Global Model Ensemble: {payload.get('heeler_max_prob_pct', 0)}% combined peak "
-            f"(ECMWF IFS {payload.get('euro_max_prob_pct', 0)}%, NOAA GFS {payload.get('gfs_max_prob_pct', 0)}%, Canadian GEM {payload.get('gem_max_prob_pct', 0)}% — Model Agreement: {payload.get('model_agreement', '')})\n"
-            f"Summary: {payload.get('summary', '')}\n"
-            "IMPORTANT: Explicitly compare BOTH the Official NWS/SPC outlook AND our Heeler 3-center model ensemble (ECMWF, GFS, GEM), and clearly note that uncertainty is much higher past Days 1–3.\n"
+            f"Official NWS / NOAA SPC Day 4–8 Outlook: {payload.get('spc_status', '')} (max {payload.get('spc_max_prob_pct', 0)}% within 25 miles)\n"
+            f"Heeler 3-Center Global Model Ensemble: {payload.get('heeler_max_prob_pct', 0)}% combined peak within 25 miles "
+            f"(Euro {payload.get('euro_max_prob_pct', 0)}%, U.S. GFS {payload.get('gfs_max_prob_pct', 0)}%, Canadian {payload.get('gem_max_prob_pct', 0)}% — Model Agreement: {payload.get('model_agreement', '')})\n"
+            f"Summary: {clean_summary}\n"
+            "IMPORTANT: Compare BOTH the Official NWS SPC outlook AND our Heeler 3-center ensemble (Euro, U.S. GFS, Canadian), note that severe % means chance within 25 miles, and note higher uncertainty past Days 1–3.\n"
             "Required link at end: https://heelerwn.com/severe"
         )
     else:
@@ -1601,13 +2279,64 @@ def build_severe_post(
         max_tor = max((int(p.get("tornado_prob_pct") or 0) for p in ar_pts), default=0)
         max_wnd = max((int(p.get("wind_prob_pct") or 0) for p in ar_pts), default=0)
         max_hil = max((int(p.get("hail_prob_pct") or 0) for p in ar_pts), default=0)
-        headline = f"Arkansas {mode_label} ({target_d.strftime('%a, %b %-d')}) Severe Outlook — {SPC_LABELS.get(str(top_cat).upper(), 'Active Monitoring')}"
+        max_tor_lvl = max((int(p.get("tornado_intensity") or 0) for p in ar_pts), default=0)
+        max_wnd_lvl = max((int(p.get("wind_intensity") or 0) for p in ar_pts), default=0)
+        max_hil_lvl = max((int(p.get("hail_intensity") or 0) for p in ar_pts), default=0)
+        max_hlr_lvl = max(max_tor_lvl, max_wnd_lvl, max_hil_lvl)
+        tor_sig_n = sum(1 for p in ar_pts if int(p.get("tornado_sig") or 0) >= 1)
+        wnd_sig_n = sum(1 for p in ar_pts if int(p.get("wind_sig") or 0) >= 1)
+        hil_sig_n = sum(1 for p in ar_pts if int(p.get("hail_sig") or 0) >= 1)
+        max_hlr_sig = 1 if (tor_sig_n or wnd_sig_n or hil_sig_n) else 0
+
+        spc_rank_n = SPC_RANK.get(str(top_cat).upper(), 0)
+        headline_risk = (
+            f"Level {SPC_SHORT_LABELS.get(str(top_cat).upper(), 'Active')} Risk"
+            if spc_rank_n >= 1
+            else f"Heeler Level {heeler_level_label(max_hlr_lvl, max_hlr_sig, short=True)}"
+        )
+        headline = f"Arkansas {mode_label} ({target_d.strftime('%a, %b %-d')}) Severe Outlook: {headline_risk}"
         # On Day 3, wind_prob_pct holds Combined Severe probability (SPC & Heeler do not split Tor/Wind/Hail on Day 3!)
         if day_num == 3:
-            prob_line = f"Peak Heeler Day 3 Combined Severe Probability (all hazards combined — NOT wind-only): {max_wnd}%"
+            prob_line = (
+                f"Heeler Day 3 Model (0–5 scale): {heeler_level_label(max_hlr_lvl)} — "
+                f"Peak Combined Severe Probability: {max_wnd}% within 25 miles (all hazards combined, NOT wind-only)"
+            )
         else:
-            prob_line = f"Peak Heeler Probabilities: Tornado {max_tor}%, Damaging Wind {max_wnd}%, Large Hail {max_hil}%"
-        raw_disc = str(payload.get("ai_discussion") or "").strip()
+            prob_line = (
+                f"Heeler Severe ML v2 (0–5 scale): {heeler_level_label(max_hlr_lvl, max_hlr_sig)}\n"
+                f"Peak Heeler Probabilities (chance within 25 miles): "
+                f"Tornado {max_tor}% ({max_tor_lvl}/5), Damaging Wind {max_wnd}% ({max_wnd_lvl}/5), Large Hail {max_hil}% ({max_hil_lvl}/5)"
+            )
+            sig_bits = []
+            if tor_sig_n:
+                sig_bits.append(f"strong tornadoes EF2+ ({tor_sig_n} Arkansas towns)")
+            if wnd_sig_n:
+                sig_bits.append(f"75+ mph wind gusts ({wnd_sig_n} towns)")
+            if hil_sig_n:
+                sig_bits.append(f"2+ inch hail ({hil_sig_n} towns)")
+            if sig_bits:
+                prob_line += "\nHeeler Sig Stronger-Storm Zone Active (pink dash-dot outline on map): " + ", ".join(sig_bits)
+
+        extra_lines = []
+        storm_env = payload.get("storm_environment") or {}
+        sig_haz = [str(h) for h in (storm_env.get("significant_hazards") or []) if h]
+        if sig_haz:
+            extra_lines.append("Official NWS Stronger-Storm Zone (white dotted outline on map): " + ", ".join(sig_haz).replace("Hatched", "").replace("  ", " "))
+        if storm_env.get("nocturnal_tornado_risk"):
+            extra_lines.append("Overnight / After-Dark Tornado Threat: YES — remind families to have NOAA Weather Radio & Wireless Emergency Alerts loud enough to wake them up.")
+        if storm_env.get("hslc_risk"):
+            extra_lines.append("Fast-Moving Low-Instability Storm Setup: storms can spin up quickly with little warning time.")
+        refs = payload.get("refs_3km") or {}
+        uh75_p = int(refs.get("uh75_peak_pct") or 0)
+        if day_num in (1, 2) and uh75_p >= 10:
+            top_c = refs.get("top_city")
+            extra_lines.append(
+                f"3 km High-Resolution Storm Simulation: up to {uh75_p}% rotating-storm potential"
+                + (f" (highest near {top_c})" if top_c else "")
+            )
+        extra_block = ("\n".join(extra_lines) + "\n") if extra_lines else ""
+
+        raw_disc = sanitize_public_weather_text(str(payload.get("ai_discussion") or "").strip())
         if len(raw_disc) > 650:
             cut = raw_disc[:650]
             end_p = max(cut.rfind("."), cut.rfind("!"))
@@ -1615,9 +2344,11 @@ def build_severe_post(
         facts = (
             f"Today's Date: {now_ct.strftime('%A, %B %-d, %Y')} (Central Time)\n"
             f"Outlook Target: {mode_label} — Valid {target_label} (STRICT RULE: Refer ONLY to {target_d.strftime('%A, %b %-d')}!)\n"
-            f"Highest Official SPC Category in AR: {SPC_LABELS.get(str(top_cat).upper(), top_cat)}\n"
+            f"Official NWS SPC Category in AR (0–5 scale): {SPC_LABELS.get(str(top_cat).upper(), top_cat)}\n"
             f"{prob_line}\n"
+            f"{extra_block}"
             f"Forecaster Discussion: {raw_disc}\n"
+            "IMPORTANT: Clearly compare Official NWS SPC and Heeler Model on the 0–5 scale, mention that % means chance within 25 miles, and note any Stronger-Storm Zones in plain English.\n"
             "Required link at end: https://heelerwn.com/severe"
         )
 
@@ -1626,7 +2357,7 @@ def build_severe_post(
         "Write an Arkansas Severe Weather Outlook Facebook post from these exact facts:\n" + facts,
     )
     if not ai_text:
-        ai_text = f"⚠️ {headline}\n\nTrack county-level severe probabilities, official SPC polygons, and live NEXRAD radar: https://heelerwn.com/severe"
+        ai_text = f"⚠️ {headline}\n\nTrack town-by-town 0–5 risk levels, Official NWS SPC outlooks, and live radar: https://heelerwn.com/severe"
     elif "heelerwn.com" not in ai_text:
         ai_text += "\n\nFull severe maps & live radar: https://heelerwn.com/severe"
 
@@ -1681,33 +2412,35 @@ def is_high_impact_ar_alert(alert: dict[str, Any]) -> bool:
 def build_alert_post(alert: dict[str, Any]) -> tuple[str, Path]:
     ev = str(alert.get("event") or "Severe Weather Warning")
     exp_ct = format_ct_timestamp(alert.get("expires")) or "See official NWS warning"
+    pds_note = "Particularly Dangerous Situation (PDS): YES — explain that PDS means a Particularly Dangerous Situation.\n" if alert.get("is_pds") else ""
     facts = (
         f"Event: {ev}\n"
+        f"{pds_note}"
         f"Headline: {alert.get('headline', '')}\n"
         f"Affected Areas: {alert.get('area_desc', '')}\n"
-        f"Tornado Detection: {alert.get('tornado_detection', 'N/A')}\n"
-        f"Damage Threat: {alert.get('damage_threat', 'Standard')}\n"
+        f"Tornado Detection: {format_alert_detection(alert.get('tornado_detection')) or 'N/A'}\n"
+        f"Damage Threat: {format_alert_threat(alert.get('damage_threat')) or 'Standard'}\n"
         f"Max Wind / Hail: {alert.get('max_wind_gust', 'N/A')} / {alert.get('max_hail_size', 'N/A')}\n"
-        f"Storm Motion: {alert.get('storm_motion', 'N/A')}\n"
+        f"Storm Motion: Moving {alert.get('storm_motion', 'N/A')}\n"
         f"Expires (Central Time): {exp_ct}\n"
         f"Safety Instruction: {str(alert.get('instruction') or '')[:260]}\n"
-        "Include a clear life-safety reminder to follow official National Weather Service instructions.\n"
+        "Include a clear life-safety reminder to follow official National Weather Service warnings and keep NOAA Weather Radio ready.\n"
         "Required link at end: https://heelerwn.com/"
     )
     ai_text = call_local_meteorologist_ai(
         FB_SYSTEM_PROMPT,
-        "Write an urgent, concise Arkansas severe weather alert Facebook post from these exact official NWS facts:\n" + facts,
+        "Write an urgent, plain-English Arkansas weather alert Facebook post from these exact official NWS facts:\n" + facts,
         max_tokens=240,
     )
     if not ai_text:
         ai_text = (
             f"🚨 {ev.upper()} — {alert.get('area_desc', 'Arkansas')}\n"
             f"{alert.get('headline', '')}\n"
-            f"{str(alert.get('instruction') or 'Take shelter immediately and follow official NWS warnings.')[:220]}\n\n"
-            "Live NEXRAD radar & county alerts: https://heelerwn.com/"
+            f"{str(alert.get('instruction') or 'Take shelter immediately and follow official National Weather Service warnings.')[:220]}\n\n"
+            "Live radar & county alerts: https://heelerwn.com/"
         )
     elif "heelerwn.com" not in ai_text:
-        ai_text += "\n\nLive NEXRAD radar & alerts: https://heelerwn.com/"
+        ai_text += "\n\nLive radar & alerts: https://heelerwn.com/"
 
     img_path = render_alert_graphic(alert, PREVIEW_DIR / "fb_alert_latest.png")
     return ai_text, img_path
@@ -1758,11 +2491,14 @@ def build_longrange_post(
     if events_list:
         ev_bits = [f"{e.get('name', 'Holiday')} ({e.get('date_range', '')}): {e.get('summary', '')}" for e in events_list]
         events_line = "Special Holiday Spotlight(s): " + " | ".join(ev_bits) + "\n"
+    snow_pts = snow.get("points") or []
+    max_p90_in = max((float(p.get("p90_in") or 0.0) for p in snow_pts), default=0.0)
     snow_line = (
-        f"Snow Potential: max {snow_dust}% dusting, {snow_1in}% >=1\", outlier max {float(snow.get('max_outlier_in') or 0.0):.1f} in ({snow.get('peak_day_label') or 'Window'})\n"
+        f"Snow Potential: up to {snow_dust}% dusting odds, {snow_1in}% odds of 1+ inch, High-End Scenario (1-in-10 chance) {max_p90_in:.1f} in ({snow.get('peak_day_label') or 'Window'})\n"
         if lr.get("snow_potential")
         else ""
     )
+    conf_label, _ = confidence_from_spread(lr.get("spread_level"), lr.get("avg_spread_deg_f"))
     def _fmt_verdict(v: Any) -> str:
         if not isinstance(v, dict) or not v.get("category"):
             return "n/a"
@@ -1771,23 +2507,22 @@ def build_longrange_post(
         return cat if (cat == "Equal Chances" or pct == 0) else f"{cat} ({pct}%)"
 
     v_lines = (
-        f"6–10 Day Temp: Heeler {_fmt_verdict(lr.get('heeler_6_10_temp'))} vs Official NOAA CPC {_fmt_verdict(lr.get('cpc_6_10_temp'))}\n"
-        f"6–10 Day Precip: Heeler {_fmt_verdict(lr.get('heeler_6_10_precip'))} vs Official NOAA CPC {_fmt_verdict(lr.get('cpc_6_10_precip'))}\n"
-        f"8–14 Day Temp: Heeler {_fmt_verdict(lr.get('heeler_8_14_temp'))} vs Official NOAA CPC {_fmt_verdict(lr.get('cpc_8_14_temp'))}\n"
-        f"8–14 Day Precip: Heeler {_fmt_verdict(lr.get('heeler_8_14_precip'))} vs Official NOAA CPC {_fmt_verdict(lr.get('cpc_8_14_precip'))}\n"
+        f"6–10 Day Temp: Heeler {_fmt_verdict(lr.get('heeler_6_10_temp'))} vs Official NOAA {_fmt_verdict(lr.get('cpc_6_10_temp'))}\n"
+        f"6–10 Day Precip: Heeler {_fmt_verdict(lr.get('heeler_6_10_precip'))} vs Official NOAA {_fmt_verdict(lr.get('cpc_6_10_precip'))}\n"
+        f"8–14 Day Temp: Heeler {_fmt_verdict(lr.get('heeler_8_14_temp'))} vs Official NOAA {_fmt_verdict(lr.get('cpc_8_14_temp'))}\n"
+        f"8–14 Day Precip: Heeler {_fmt_verdict(lr.get('heeler_8_14_precip'))} vs Official NOAA {_fmt_verdict(lr.get('cpc_8_14_precip'))}\n"
     )
     facts = (
         f"Window: Days 6–14 ({lr.get('window_label', 'Days 6–14')})\n"
+        f"Forecast Confidence: {conf_label} (from {lr.get('ensemble_member_count', 203)} global forecast runs across U.S., Euro, Canadian & U.K. models)\n"
         f"Headline: {lr.get('pattern_headline', '')}\n"
         f"{v_lines}"
-        f"Overall Temp Signal: {lr.get('temp_trend_label', '')} ({lr.get('temp_trend_pct', 0)}%)\n"
-        f"Overall Precip Signal: {lr.get('precip_signal_label', '')} ({lr.get('precip_signal_pct', 0)}%)\n"
         f"{snow_line}"
         f"{events_line}"
         f"North AR: {split.get('ozarks_note', '')}\n"
         f"Central AR: {split.get('central_note', '')}\n"
         f"South AR: {split.get('south_delta_note', '')}\n"
-        "IMPORTANT: Emphasize high uncertainty at Days 6–14 — these are ensemble trend probabilities, not locked-in totals.\n"
+        "IMPORTANT: Compare both 6–10 Day and 8–14 Day Heeler vs. Official NOAA trends, mention the forecast confidence level, note that % means odds of warmer/cooler or wetter/drier than typical (not rain chance or locked-in snow totals), and never hype rare extreme outliers.\n"
         "Required link at end: https://heelerwn.com/long-range"
     )
     ai_text = call_local_meteorologist_ai(
@@ -1796,10 +2531,11 @@ def build_longrange_post(
     )
     if not ai_text:
         ai_text = (
-            f"📅 Arkansas Days 6–14 Outlook ({lr.get('window_label', '')})\n"
+            f"📅 Arkansas Days 6–14 Outlook ({lr.get('window_label', '')} · {conf_label})\n"
             f"• {lr.get('pattern_headline', 'Pattern update')}\n"
-            f"• Temp: {lr.get('temp_trend_label', '')} | Precip: {lr.get('precip_signal_label', '')}\n"
-            "Note: Long-range ensembles carry high uncertainty and will refine over the coming days.\n\n"
+            f"• 6–10 Day: Heeler {_fmt_verdict(lr.get('heeler_6_10_temp'))} temp / {_fmt_verdict(lr.get('heeler_6_10_precip'))} precip\n"
+            f"• 8–14 Day: Heeler {_fmt_verdict(lr.get('heeler_8_14_temp'))} temp / {_fmt_verdict(lr.get('heeler_8_14_precip'))} precip\n"
+            "Note: Days 6–14 reflect broad trend odds compared to typical weather, not locked-in daily totals.\n\n"
             "Interactive 6–10d, 8–14d & seasonal maps: https://heelerwn.com/long-range"
         )
     elif "heelerwn.com" not in ai_text:
