@@ -200,7 +200,8 @@ def sanitize_public_weather_text(text: str) -> str:
         except Exception:
             return m.group(0)
     t = re.sub(r"\b(\d{2,3})\s*kt\b", _kt_repl, t, flags=re.IGNORECASE)
-    # Clean stray double spaces (preserving newlines)
+    # Clean stray double spaces and glued em-dashes (preserving newlines)
+    t = re.sub(r"\s*—\s*", " — ", t)
     t = re.sub(r"[ \t]{2,}", " ", t)
     return t
 
@@ -2105,6 +2106,19 @@ def build_morning_post() -> tuple[str, Path]:
     best_sev_headline = "No significant severe weather expected"
     valid_hubs = 0
     valid_hub_data: dict[str, dict[str, Any]] = {}
+    hub_regions = {
+        "little-rock-ar": "Central AR",
+        "beebe-ar": "Central AR",
+        "fayetteville-ar": "Northwest AR",
+        "harrison-ar": "North Central AR / Ozarks",
+        "jonesboro-ar": "Northeast AR",
+        "fort-smith-ar": "River Valley",
+        "russellville-ar": "River Valley",
+        "hot-springs-ar": "Ouachitas / West-Central AR",
+        "pine-bluff-ar": "Southeast AR",
+        "texarkana-ar": "Southwest AR",
+        "el-dorado-ar": "South AR",
+    }
     for hid, name, _, _ in REGIONAL_HUBS:
         h = hub_data.get(hid)
         if not h:
@@ -2121,8 +2135,9 @@ def build_morning_post() -> tuple[str, Path]:
         lo = round((float(td["low_min_f"]) + float(td.get("low_max_f", td["low_min_f"]))) / 2)
         cur_t = cur.get("temp_f")
         cur_t_str = f"{round(float(cur_t))}°F" if cur_t is not None else f"{hi}°F"
+        reg = hub_regions.get(hid, "Arkansas")
         facts_lines.append(
-            f"- {name}: Current {cur_t_str} ({cur.get('condition', '')}), "
+            f"- {name} ({reg}): Current {cur_t_str} ({cur.get('condition', '')}), "
             f"Today High {hi}°F / Low {lo}°F, {td.get('condition', '')}, Rain/Precip Odds {td.get('precip_chance_pct', 0)}%"
         )
         sev_h = h.get("severe_summary") or {}
