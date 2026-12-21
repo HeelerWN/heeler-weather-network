@@ -533,10 +533,10 @@ impl CacheStore {
         if let Ok(conn) = self.conn.lock() {
             if let Ok(mut stmt) = conn.prepare_cached(
                 "UPDATE verification_forecasts SET
-                   high_min_f = COALESCE(high_min_f, ?5),
-                   high_max_f = COALESCE(high_max_f, ?6),
-                   low_min_f = COALESCE(low_min_f, ?7),
-                   low_max_f = COALESCE(low_max_f, ?8),
+                   high_min_f = COALESCE(?5, high_min_f),
+                   high_max_f = COALESCE(?6, high_max_f),
+                   low_min_f = COALESCE(?7, low_min_f),
+                   low_max_f = COALESCE(?8, low_max_f),
                    cloud_cover_pct = COALESCE(cloud_cover_pct, ?9),
                    rh_mean_pct = COALESCE(rh_mean_pct, ?10),
                    wind_mean_mph = COALESCE(wind_mean_mph, ?11),
@@ -924,7 +924,8 @@ impl CacheStore {
                ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
              WHERE vf.target_date >= ?1
                AND vf.lead_days <= 3
-               AND vf.provider NOT IN ('heeler_ai', 'nws_official', 'heeler_long_range_154m')
+               AND vf.provider NOT IN ('heeler_ai', 'nws_official')
+               AND vf.provider NOT LIKE 'heeler_long_range%'
                AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
              GROUP BY vf.provider",
         ) {
@@ -2016,6 +2017,35 @@ impl CacheStore {
         };
         rows.flatten().collect()
     }
+
+    /// Returns the most recent verification timestamp persisted in SQLite (`verification_observations`
+    /// or `verification_forecasts`) so `/api/verification` hydrates `last_verification_run` immediately
+    /// after server restart instead of returning `null` for up to 6 hours.
+    pub fn latest_verification_timestamp(&self) -> Option<String> {
+        let conn = self.conn.lock().ok()?;
+        let obs_ts: Option<String> = conn
+            .query_row(
+                "SELECT MAX(recorded_at) FROM verification_observations",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        let fcst_ts: Option<String> = conn
+            .query_row(
+                "SELECT MAX(issued_at) FROM verification_forecasts",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        match (obs_ts, fcst_ts) {
+            (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2105,5 +2135,9 @@ mod tests {
         assert_eq!(sc.total_spc_reports_25mi, 2);
         assert_eq!(sc.severe_hit_rate_pct, Some(100.0));
         assert_eq!(sc.qpf_mae_in, Some(0.15));
+        assert!(
+            store.latest_verification_timestamp().is_some(),
+            "latest_verification_timestamp must hydrate non-None timestamp after saving obs/forecasts"
+        );
     }
 }

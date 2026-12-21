@@ -343,12 +343,27 @@ def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens
                             prose = prose[: last_end + 1].strip()
                 txt = "\n".join([p for p in [prose, "\n".join(url_tail).strip()] if p]).strip()
                 # Active numeric/tier sanity guard before publishing: reject ungrounded SPC tiers
-                # that were not present anywhere in the structured prompt facts!
+                # or emergency/warning phrases not present anywhere in the structured prompt facts!
                 prompt_lc = (user_prompt or "").lower()
                 txt_lc = txt.lower()
                 hallucinated_tier = False
-                for tier_phrase in ("high risk", "moderate risk", "tornado emergency", "flash flood emergency"):
-                    if tier_phrase in txt_lc and f"no {tier_phrase}" not in txt_lc and tier_phrase not in prompt_lc:
+                for tier_phrase in (
+                    "high risk",
+                    "moderate risk",
+                    "enhanced risk",
+                    "slight risk",
+                    "tornado emergency",
+                    "tornado warning",
+                    "tornado watch",
+                    "flash flood emergency",
+                    "ice storm",
+                ):
+                    negated = (
+                        f"no {tier_phrase}" in txt_lc
+                        or f"not under a {tier_phrase}" in txt_lc
+                        or f"without a {tier_phrase}" in txt_lc
+                    )
+                    if tier_phrase in txt_lc and not negated and tier_phrase not in prompt_lc:
                         hallucinated_tier = True
                         break
                 if hallucinated_tier:
@@ -2099,10 +2114,22 @@ FB_SYSTEM_PROMPT = (
 
 
 def build_morning_post() -> tuple[str, Path]:
+    def _fetch_hub(hid: str) -> dict[str, Any]:
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                return http_get_json(f"{API_BASE}/api/home?location={hid}", 50)
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(1.0)
+        assert last_exc is not None
+        raise last_exc
+
     hub_data: dict[str, dict[str, Any]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
         futs = {
-            ex.submit(http_get_json, f"{API_BASE}/api/home?location={hid}", 25): hid
+            ex.submit(_fetch_hub, hid): hid
             for hid, _, _, _ in REGIONAL_HUBS
         }
         for fut, hid in futs.items():
@@ -2177,8 +2204,10 @@ def build_morning_post() -> tuple[str, Path]:
         if hlr_s > best_hlr_sig:
             best_hlr_sig = hlr_s
 
-    if valid_hubs == 0:
-        raise RuntimeError(f"All local /api/home hub payloads were stale or missing for {today_iso}")
+    if valid_hubs < 7:
+        raise RuntimeError(
+            f"Insufficient fresh /api/home hub payloads for {today_iso} ({valid_hubs}/{len(REGIONAL_HUBS)}); retrying next timer tick"
+        )
 
     lr_home = valid_hub_data.get("little-rock-ar") or next(iter(valid_hub_data.values()))
     facts_lines.append(

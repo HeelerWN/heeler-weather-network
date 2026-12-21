@@ -43,30 +43,27 @@ CT = ZoneInfo("America/Chicago")
 # Captures ~95% of 51-member spread efficiency while keeping AWS S3 download fast (<18s).
 PF_MEMBERS = ["1", "4", "8", "11", "15", "18", "22", "25", "29", "32", "36", "39", "43", "47"]
 
-# Days 6–14 (120h..336h): sample 12Z (6 AM CST low), 18Z (12 PM CST midday), and 00Z (6 PM CST peak)
-# across BOTH 00Z and 12Z cycles to eliminate 12h diurnal-phase clipping; 24h checkpoints for tp & sf.
-PRECIP_STEPS = list(range(120, 342, 24))  # 10 daily checkpoints for 24h delta tp & sf
-
-
-def discover_latest_aifs_ens_cycle(sess) -> Tuple[dt.datetime, str, str]:
+def discover_latest_aifs_ens_cycle(sess) -> Tuple[dt.datetime, str, str, int]:
     now_utc = dt.datetime.now(dt.timezone.utc)
     base_hr = 12 if now_utc.hour >= 12 else 0
     anchor = now_utc.replace(hour=base_hr, minute=0, second=0, microsecond=0)
-    for base in ECMWF_BASES:
-        for step in range(5):
-            cyc_dt = anchor - dt.timedelta(hours=12 * step)
-            ymd = cyc_dt.strftime("%Y%m%d")
-            hh = cyc_dt.strftime("%H")
-            prefix = f"{base}/{ymd}/{hh}z/aifs-ens/0p25/enfo"
-            stamp = f"{ymd}{hh}0000"
-            probe = f"{prefix}/{stamp}-336h-enfo-pf.index"
-            try:
-                r = sess.head(probe, timeout=8)
-                if r.status_code == 200:
-                    return cyc_dt, prefix, stamp
-            except Exception:
-                continue
-    raise RuntimeError("No complete ECMWF AIFS-ENS 0.25° cycle (through 336h) found on S3 / ECMWF")
+    # Prefer full 360h cycles (eliminates Day-14 single-sample dawn cold bias); fall back to 336h if in-progress
+    for max_step in (360, 336):
+        for base in ECMWF_BASES:
+            for step in range(5):
+                cyc_dt = anchor - dt.timedelta(hours=12 * step)
+                ymd = cyc_dt.strftime("%Y%m%d")
+                hh = cyc_dt.strftime("%H")
+                prefix = f"{base}/{ymd}/{hh}z/aifs-ens/0p25/enfo"
+                stamp = f"{ymd}{hh}0000"
+                probe = f"{prefix}/{stamp}-{max_step}h-enfo-pf.index"
+                try:
+                    r = sess.head(probe, timeout=8)
+                    if r.status_code == 200:
+                        return cyc_dt, prefix, stamp, max_step
+                except Exception:
+                    continue
+    raise RuntimeError("No complete ECMWF AIFS-ENS 0.25° cycle (through 336h/360h) found on S3 / ECMWF")
 
 
 def parse_aifs_ens_index(
@@ -109,14 +106,14 @@ def main() -> None:
     _args = ap.parse_args()
 
     sess = make_session()
-    cyc_dt, prefix, stamp = discover_latest_aifs_ens_cycle(sess)
+    cyc_dt, prefix, stamp, max_step = discover_latest_aifs_ens_cycle(sess)
     pf_set = set(PF_MEMBERS)
-    precip_set = set(PRECIP_STEPS)
-    # Build cycle-aware 12Z/18Z/00Z temp steps (+ all precip steps) so we ALWAYS hit both dawn Tmin and afternoon Tmax!
+    precip_set = set(range(120, max_step + 1, 24))
+    # Build cycle-aware 12Z/18Z/00Z temp steps (+ all precip steps) through 360h so full CT Day 14 is covered!
     temp_steps = sorted(
         {
             s
-            for s in range(120, 342, 6)
+            for s in range(120, max_step + 1, 6)
             if ((cyc_dt.hour + s) % 24) in (0, 12, 18) or s in precip_set
         }
     )
@@ -224,19 +221,17 @@ def main() -> None:
                         prev_sf_step = step
 
             for d_iso, tlist in mem_day_temps.items():
-                if not tlist:
+                # Skip partial boundary days with only 1 sample (e.g. 06:00 CST dawn low) to prevent ~15-18°F cold bias
+                if len(tlist) < 2:
                     continue
                 b = day_buckets.setdefault(d_iso, {"highs": [], "lows": [], "qpf": [], "snow": []})
                 # Modest residual diurnal adjustment for 12Z/18Z/00Z (3 samples/day) vs 2 samples/day
                 if len(tlist) >= 3:
                     b["highs"].append(max(tlist) + 1.1)
                     b["lows"].append(min(tlist) - 0.7)
-                elif len(tlist) == 2:
+                else:
                     b["highs"].append(max(tlist) + 1.6)
                     b["lows"].append(min(tlist) - 1.2)
-                else:
-                    b["highs"].append(tlist[0] + 4.0)
-                    b["lows"].append(tlist[0] - 4.0)
 
         rows = []
         for d_iso in sorted(day_buckets.keys()):

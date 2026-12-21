@@ -13,7 +13,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::{info, warn};
 
 /// Tracks active parallel inference slots on primary Ollama (`127.0.0.1:11434`, RTX 4080 + 4070 Ti).
-/// Up to `ollama_primary_slots` (default 3) requests run simultaneously on `heeler-met:14b-v3` (0% accuracy loss);
+/// Up to `ollama_primary_slots` (default 3) requests run simultaneously on `heeler-met:14b-v4` (0% accuracy loss);
 /// only when all 3 slots are saturated during a storm surge does overflow route instantly to the RTX 4060 Ti
 /// surge worker (`HEELER_OLLAMA_SURGE_URL`, port `11435`).
 static PRIMARY_OLLAMA_SEM: OnceLock<Semaphore> = OnceLock::new();
@@ -301,7 +301,7 @@ fn reconcile_home_ai_briefing(
     b
 }
 
-/// Calls local FOSS Ollama (walking primary -> fallback models, e.g. heeler-met:14b-v3 -> qwen3.5:4b)
+/// Calls local FOSS Ollama (walking primary -> fallback models, e.g. heeler-met:14b-v4 -> qwen3.5:4b)
 /// to synthesize an original, bias-corrected probabilistic weather briefing.
 /// Returns `(AiBriefing, model_name_used)`.
 pub async fn synthesize_daily_briefing(
@@ -687,10 +687,12 @@ pub async fn synthesize_short_discussion(
                 return Ok((text, model_name));
             }
             Err(err) => {
-                mark_model_failed(&model_name, 300);
+                let err_s = err.to_string();
+                let cd_secs = if err_s.starts_with("Empty or non-English") { 20 } else { 180 };
+                mark_model_failed(&model_name, cd_secs);
                 warn!(
-                    "Ollama model '{}' failed short discussion ({}); cooling down 5m and switching to backup model.",
-                    model_name, err
+                    "Ollama model '{}' failed short discussion ({}); cooling down {}s and switching to backup model.",
+                    model_name, err, cd_secs
                 );
                 last_err = err;
             }
@@ -788,10 +790,12 @@ pub async fn synthesize_chat_briefing(
                 return Ok((text, model_name));
             }
             Err(err) => {
-                mark_model_failed(&model_name, 300);
+                let err_s = err.to_string();
+                let cd_secs = if err_s.starts_with("Empty or non-English") { 20 } else { 180 };
+                mark_model_failed(&model_name, cd_secs);
                 warn!(
-                    "Ollama model '{}' failed chat briefing ({}); cooling down 5m and switching to backup model.",
-                    model_name, err
+                    "Ollama model '{}' failed chat briefing ({}); cooling down {}s and switching to backup model.",
+                    model_name, err, cd_secs
                 );
                 last_err = err;
             }
@@ -808,21 +812,116 @@ pub async fn synthesize_chat_briefing(
     Err(last_err)
 }
 
+fn extract_percentages(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'%' && i > 0 {
+            let mut start = i;
+            while start > 0 && bytes[start - 1].is_ascii_digit() {
+                start -= 1;
+            }
+            if start < i {
+                if let Ok(val) = s[start..i].parse::<u16>() {
+                    if val <= 100 {
+                        out.push(val as u8);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_range_floats(raw: &str, out: &mut Vec<f64>) {
+    let cleaned = raw
+        .trim_start_matches(|c: char| matches!(c, '(' | '[' | '~' | '≈' | '≤' | '≥' | '<' | '>'))
+        .trim_end_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | ')' | ']' | '!' | '?' | '"' | '”'));
+    if cleaned.is_empty() {
+        return;
+    }
+    for part in cleaned.split(['-', '–', '—']) {
+        let p = part.trim();
+        if !p.is_empty() && p.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '.') {
+            if let Ok(v) = p.parse::<f64>() {
+                if v.is_finite() && (0.0..=50.0).contains(&v) {
+                    out.push(v);
+                }
+            }
+        }
+    }
+}
+
+fn extract_claimed_inches(text: &str) -> Vec<f64> {
+    let mut out = Vec::new();
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    for (idx, &raw_tok) in tokens.iter().enumerate() {
+        let next_lc = tokens
+            .get(idx + 1)
+            .map(|t| t.trim_end_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | ')' | ']' | '!' | '?')).to_ascii_lowercase())
+            .unwrap_or_default();
+        let next_keep_dot = tokens
+            .get(idx + 1)
+            .map(|t| t.trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | ')' | ']' | '!' | '?')).to_ascii_lowercase())
+            .unwrap_or_default();
+        let next2_lc = tokens
+            .get(idx + 2)
+            .map(|t| t.trim_end_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | ')' | ']' | '!' | '?')).to_ascii_lowercase())
+            .unwrap_or_default();
+
+        // Case A: Explicit quote-mark inches (e.g. `0.25"`, `0.50–1.00"`, `3"`) — skip quoted strings starting with `"` or `“`
+        let tok_trim_punct = raw_tok.trim_end_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | ')' | ']' | '!' | '?'));
+        if (tok_trim_punct.ends_with('"') || tok_trim_punct.ends_with('”'))
+            && !tok_trim_punct.starts_with('"')
+            && !tok_trim_punct.starts_with('“')
+            && next_lc != "hail"
+        {
+            let inner = tok_trim_punct.trim_end_matches(['"', '”']);
+            parse_range_floats(inner, &mut out);
+            continue;
+        }
+
+        // Case B: Number(s) followed by `inch`, `inches`, or `in.` (never bare preposition `in`!)
+        if (matches!(next_lc.as_str(), "inch" | "inches") || next_keep_dot == "in.")
+            && next2_lc != "hail"
+        {
+            parse_range_floats(raw_tok, &mut out);
+            continue;
+        }
+
+        // Case C: Hyphenated `3-inch` / `1.5-inches` (excluding hail sizes)
+        let tok_lc = tok_trim_punct.to_ascii_lowercase();
+        for suffix in ["-inches", "-inch", "–inches", "–inch"] {
+            if let Some(prefix) = tok_lc.strip_suffix(suffix) {
+                if next_lc != "hail" {
+                    parse_range_floats(prefix, &mut out);
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Active numeric & tier grounding verifier for short Severe/Precip/Long-Range AI prose:
-/// 1. Rejects invented high percentages (> max_allowed_pct + 5) or fabricated SPC risk categories
-///    not justified by the verified backend numbers.
-/// 2. Rejects truncated fragments (<30 chars) or ungrounded quiet-day hallucinations.
+/// 1. Rejects invented high percentages (> max(ar_max_pct, spc_floor) + 25) including ungrounded 100%,
+///    while permitting exact percentages verbatim present in `facts` (e.g. ProbSevere 85%, REFS 55%).
+/// 2. Rejects fabricated SPC risk categories (including Marginal Risk on NONE days) and ungrounded
+///    watch/warning/emergency claims not present in `facts`.
+/// 3. Rejects truncated fragments (<30 chars) or ungrounded quiet-day hallucinations.
 pub fn verify_grounded_severe_prose(
     text: &str,
     ar_max_pct: u8,
     spc_cat: &str,
     is_quiet: bool,
+    facts: Option<&str>,
 ) -> bool {
     let trimmed = text.trim();
     if trimmed.len() < 30 {
         return false;
     }
     let lc = trimmed.to_ascii_lowercase();
+    let facts_lc = facts.map(|f| f.to_ascii_lowercase()).unwrap_or_default();
     if is_quiet {
         let bad_quiet = [
             "upper 30s",
@@ -866,7 +965,32 @@ pub fn verify_grounded_severe_prose(
     if spc_rank < 2 && lc.contains("slight risk") && !lc.contains("no slight risk") {
         return false;
     }
-    // Scan explicit percentages ("XX%") — reject wild fabricated spikes (> max(ar_max_pct, spc_floor) + 25)
+    if spc_rank < 1 && lc.contains("marginal risk") && !lc.contains("no marginal risk") {
+        return false;
+    }
+    // Reject fabricated watches/warnings/emergencies unless explicitly present in verified facts
+    for alert_phrase in [
+        "tornado emergency",
+        "tornado warning",
+        "tornado watch",
+        "severe thunderstorm warning",
+        "severe thunderstorm watch",
+    ] {
+        if lc.contains(alert_phrase)
+            && !lc.contains(&format!("no {}", alert_phrase))
+            && !facts_lc.contains(alert_phrase)
+        {
+            return false;
+        }
+    }
+    // Scan explicit percentages ("XX%") — reject fabricated spikes (> max(ar_max_pct, spc_floor) + 25),
+    // including ungrounded 100%, unless the exact percentage appears verbatim in `facts` (e.g. ProbSevere 85%).
+    let mut facts_pcts = [false; 101];
+    if let Some(f) = facts {
+        for p in extract_percentages(f) {
+            facts_pcts[p as usize] = true;
+        }
+    }
     let spc_floor: u8 = match spc_rank {
         5 => 60,
         4 => 45,
@@ -876,28 +1000,18 @@ pub fn verify_grounded_severe_prose(
         _ => 0,
     };
     let cap = ar_max_pct.max(spc_floor).saturating_add(25).min(100);
-    let bytes = trimmed.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'%' && i > 0 {
-            let mut start = i;
-            while start > 0 && bytes[start - 1].is_ascii_digit() {
-                start -= 1;
-            }
-            if start < i {
-                if let Ok(val) = trimmed[start..i].parse::<u16>() {
-                    if val <= 100 && (val as u8) > cap && val != 100 {
-                        // Allow 100% only when talking about general confidence; reject inflated storm chances
-                        return false;
-                    }
-                }
-            }
+    for val in extract_percentages(trimmed) {
+        if val > cap && !facts_pcts[val as usize] {
+            return false;
         }
     }
     true
 }
 
-/// Active numeric grounding verifier for short Precip AI prose: prevents inventing heavy rain
-/// or flood amounts when statewide max_worst is dry/light (<0.10").
+/// Active numeric grounding verifier for short Precip AI prose:
+/// 1. Prevents inventing heavy rain/flood/winter phrases when statewide max_worst is dry (<0.05").
+/// 2. Always verifies explicit inch totals (`X"`, `X–Y inches`, `X in.`) against `max_worst_in`
+///    even on light/wet days so 0.08" drizzle can never be described as "1–2 inches" or "3 inches"!
 pub fn verify_grounded_precip_prose(text: &str, max_likely_in: f64, max_worst_in: f64) -> bool {
     let trimmed = text.trim();
     if trimmed.len() < 25 {
@@ -912,12 +1026,128 @@ pub fn verify_grounded_precip_prose(text: &str, max_likely_in: f64, max_worst_in
             "soaking rain",
             "1 to 2 inches",
             "2 to 3 inches",
+            "1–2 inches",
+            "2–3 inches",
+            "1-2 inches",
+            "2-3 inches",
             "significant snow",
+            "freezing rain",
+            "sleet",
             "ice storm",
         ];
         if bad_dry.iter().any(|k| lc.contains(k)) {
             return false;
         }
     }
+    let inch_cap = if max_worst_in < 0.05 {
+        0.20
+    } else {
+        (max_worst_in * 1.60).max(0.35)
+    };
+    for claimed in extract_claimed_inches(trimmed) {
+        if claimed > inch_cap {
+            return false;
+        }
+    }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn severe_grounding_allows_verbatim_fact_pcts_and_rejects_fabrications() {
+        let facts = "Arkansas Day 1: SPC MRGL, Heeler Tornado 5%, Wind 15%, Hail 5%. ProbSevere 85% cell near Fort Smith; REFS UH>=25 55%.";
+        // Truthful mention of ProbSevere 85% verbatim from facts MUST pass
+        assert!(verify_grounded_severe_prose(
+            "An isolated storm near Fort Smith carries a ProbSevere 85% signal within a Marginal Risk, with 15% damaging wind odds.",
+            15,
+            "MRGL",
+            false,
+            Some(facts),
+        ));
+        // Ungrounded 100% NOT in facts MUST be rejected (closes the old `val != 100` loophole!)
+        assert!(!verify_grounded_severe_prose(
+            "Severe thunderstorms are 100% certain across Arkansas tonight with destructive winds.",
+            15,
+            "MRGL",
+            false,
+            Some(facts),
+        ));
+        // Fabricated Marginal Risk on a NONE day MUST be rejected (unless explicitly negated)
+        assert!(!verify_grounded_severe_prose(
+            "A Marginal Risk covers central Arkansas this afternoon with isolated strong gusts.",
+            0,
+            "NONE",
+            false,
+            Some("SPC NONE, 0% severe"),
+        ));
+        assert!(verify_grounded_severe_prose(
+            "Conditions remain quiet across Arkansas with no Marginal Risk and 0% severe potential.",
+            0,
+            "NONE",
+            true,
+            Some("SPC NONE, 0% severe"),
+        ));
+        // Fabricated Tornado Warning not present in facts MUST be rejected
+        assert!(!verify_grounded_severe_prose(
+            "A Tornado Warning is in effect for Pulaski County as rotating storms move northeast.",
+            15,
+            "SLGT",
+            false,
+            Some("SPC SLGT, 15% wind, 5% tornado"),
+        ));
+        // Grounded Tornado Warning present in facts passes
+        assert!(verify_grounded_severe_prose(
+            "An active Tornado Warning requires immediate shelter in Pulaski County while storms track northeast.",
+            15,
+            "SLGT",
+            false,
+            Some("Active Tornado Warning in Pulaski County; SPC SLGT, 15% wind"),
+        ));
+    }
+
+    #[test]
+    fn precip_grounding_rejects_inflated_inches_even_on_light_wet_days() {
+        // Light drizzle day (max_worst = 0.08"): old guard was bypassed (`>= 0.05"`), new guard MUST catch `3 inches` and `1–2 inches`!
+        assert!(!verify_grounded_precip_prose(
+            "Expect 3 inches of heavy rain across central Arkansas overnight.",
+            0.03,
+            0.08,
+        ));
+        assert!(!verify_grounded_precip_prose(
+            "Localized 1–2 inches of rainfall could bring minor ponding by morning.",
+            0.04,
+            0.12,
+        ));
+        assert!(!verify_grounded_precip_prose(
+            "Total rainfall up to 1.50\" is expected across the Delta.",
+            0.05,
+            0.10,
+        ));
+        // Honest light drizzle description MUST pass
+        assert!(verify_grounded_precip_prose(
+            "Only light drizzle of 0.05–0.08\" is expected across northern Arkansas tonight.",
+            0.03,
+            0.08,
+        ));
+        // Heavy rain day (max_worst = 1.80") allows grounded 1.5–2.0" totals while rejecting 5" hallucination
+        assert!(verify_grounded_precip_prose(
+            "Widespread rain of 1.25–1.75\" is likely across southern Arkansas through tomorrow.",
+            1.20,
+            1.80,
+        ));
+        assert!(!verify_grounded_precip_prose(
+            "Catastrophic 5.0 inches of rain will inundate central Arkansas tonight.",
+            1.20,
+            1.80,
+        ));
+        // Plain English preposition "in" ("next 3 days in Arkansas") must NEVER false-positive!
+        assert!(verify_grounded_precip_prose(
+            "Dry conditions continue over the next 3 days in Arkansas with 0.00\" expected.",
+            0.0,
+            0.0,
+        ));
+    }
 }

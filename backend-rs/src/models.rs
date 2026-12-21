@@ -171,6 +171,22 @@ pub struct OnThisDayWeather {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HourlyNowcastBase {
+    pub time_iso: String,
+    pub precip_chance_pct: u8,
+    pub precip_severity: String,
+    pub precip_type: String,
+    pub condition: String,
+    pub icon: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NowcastNwpBaseline {
+    pub today_precip_chance_pct: u8,
+    pub slots: Vec<HourlyNowcastBase>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HomeResponse {
     pub location: LocationSpec,
     pub meta: FailoverMeta,
@@ -184,6 +200,10 @@ pub struct HomeResponse {
     pub model_weights: Vec<ModelBiasEntry>,
     #[serde(default)]
     pub on_this_day: Option<OnThisDayWeather>,
+    /// Internal pre-nowcast NWP baseline persisted in SQLite cache (stripped from HTTP responses)
+    /// so repeated cached /api/home radar blends are strictly 100% idempotent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nwp_nowcast_base: Option<NowcastNwpBaseline>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

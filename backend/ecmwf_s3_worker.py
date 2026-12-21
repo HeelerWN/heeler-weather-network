@@ -406,7 +406,7 @@ def main() -> None:
                 t2m_c, tw_sfc_c, t925_c, tw925_c, t850_c, tw850_c, t700_c, tw700_c,
                 r925, r850, r700, r500, t500_c, p_sfc_hpa=p_sfc_hpa,
             )
-            warm_nose_c = max(tw925_c, tw850_c, tw700_c)
+            warm_nose_c = max(tw850_c, tw700_c) if (p_sfc_hpa is not None and p_sfc_hpa <= 930.0) else max(tw925_c, tw850_c, tw700_c)
             is_wet_step = (tp_m is None) or (step_precip_mm >= 0.25)
 
             if step <= 72:
@@ -452,12 +452,13 @@ def main() -> None:
                     "bourgouin_pa_jkg": round(pa_jkg, 1),
                     "bourgouin_na_jkg": round(na_jkg, 1),
                     "ice_nucleation": ice_nuc,
-                    "pwat_in": round(pwat_in, 2),
-                    "llj_850_kt": int(round(llj_kt)),
+                    # Always preserve daily peak warm-sector convective parameters even when a later cold step upgrades winter_profile!
+                    "pwat_in": round(max(prev["pwat_in"], pwat_in), 2) if prev else round(pwat_in, 2),
+                    "llj_850_kt": max(prev["llj_850_kt"], int(round(llj_kt))) if prev else int(round(llj_kt)),
                     "shear_0_3km_kt": best_s03,
                     "omega_700_pa_s": best_w700,
-                    "lapse_700_500_c_km": round(lapse, 2),
-                    "lapse_0_3km_c_km": round(lllr_c_km, 2),
+                    "lapse_700_500_c_km": round(max(prev["lapse_700_500_c_km"], lapse), 2) if prev else round(lapse, 2),
+                    "lapse_0_3km_c_km": round(max(prev.get("lapse_0_3km_c_km", 0.0), lllr_c_km), 2) if prev else round(lllr_c_km, 2),
                 }
             else:
                 prev["pwat_in"] = round(max(prev["pwat_in"], pwat_in), 2)

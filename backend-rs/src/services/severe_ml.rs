@@ -309,8 +309,8 @@ impl SevereMlEngine {
         if !g.enabled || !g.model.enabled || feats.len() < 21 {
             return None;
         }
-        // Physical dry/arctic stability floor matching training (dpt_f_nb_max = index 6 < 46°F -> 0%)
-        if feats[6] < 46.0 {
+        // Physical dry/arctic stability floor matching training (dpt_f_nb_max = index 6 < 46°F or non-finite -> 0%)
+        if !feats[6].is_finite() || feats[6] < 46.0 {
             return Some(0.0);
         }
         g.model.eval_prob_pct(feats)
@@ -321,7 +321,7 @@ impl SevereMlEngine {
             return SevereMlPrediction::default();
         };
         // Physical dry/arctic stability floor matching training (zero phantom risk when dewpoint < 46°F)
-        if inp.max_dew_f < 46.0 {
+        if !inp.max_dew_f.is_finite() || inp.max_dew_f < 46.0 {
             return SevereMlPrediction {
                 tornado_pct: b.tornado_model.enabled.then_some(0.0),
                 wind_pct: b.wind_model.enabled.then_some(0.0),

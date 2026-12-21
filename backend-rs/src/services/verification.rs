@@ -201,13 +201,25 @@ async fn log_head_to_head_forecasts(
                         continue;
                     };
                     let adaptive = cache.compute_adaptive_calibration(&loc.asos_station, 30);
+                    let today_ct_ver = (Utc::now()
+                        + ChronoDuration::hours(central_utc_offset_hours(Utc::now())))
+                    .date_naive();
 
-                    // Log Day 1, Day 2, Day 3 (indices 1..=3; index 0 is today)
-                    for d_idx in 1..=3usize {
-                        let Some(target_date) = dates.get(d_idx).and_then(|v| v.as_str()) else {
+                    // Log Day 1, Day 2, Day 3 strictly by calendar delta `(target_date - today_ct)`
+                    // so midnight UTC/CT cache transitions never log off-by-one lead_days!
+                    for (d_idx, date_val) in dates.iter().enumerate() {
+                        let Some(target_date) = date_val.as_str() else {
                             continue;
                         };
-                        let lead_h = d_idx * 24 + 12;
+                        let Ok(target_nd) = chrono::NaiveDate::parse_from_str(target_date, "%Y-%m-%d") else {
+                            continue;
+                        };
+                        let lead_days_i64 = (target_nd - today_ct_ver).num_days();
+                        if !(1..=3).contains(&lead_days_i64) {
+                            continue;
+                        }
+                        let lead_days_i32 = lead_days_i64 as i32;
+                        let lead_h = (lead_days_i64 as usize) * 24 + 12;
                         let nbm_s3_day = nbm_s3_snap
                             .as_ref()
                             .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, target_date));
@@ -306,7 +318,14 @@ async fn log_head_to_head_forecasts(
                         let mut nbm_hi_opt: Option<f64> = None;
                         let mut gfs_lo_opt: Option<f64> = None;
                         let mut nbm_lo_opt: Option<f64> = None;
-                        let has_non_nbm_om = model_rows.iter().any(|r| r.0 != "ncep_nbm_conus");
+                        let has_non_nbm_om = model_rows.iter().any(|r| {
+                            r.0 != "ncep_nbm_conus" && prior_model_weight(r.0, lead_h, false) > 0.0
+                        });
+                        let has_non_nbm_om_lo = model_rows.iter().any(|r| {
+                            r.0 != "ncep_nbm_conus" && prior_low_model_weight(r.0, lead_h) > 0.0
+                        });
+                        let mut det_hi_pairs: Vec<(f64, f64)> = Vec::new();
+                        let mut det_lo_pairs: Vec<(f64, f64)> = Vec::new();
 
                         for &(m, hf, lf, pop_opt, pcp, rh_opt, wind_opt, cloud_opt, wcode_opt) in &model_rows {
                             let pop = pop_opt.unwrap_or(-1.0);
@@ -321,7 +340,7 @@ async fn log_head_to_head_forecasts(
                                 &loc.asos_station,
                                 &loc.id,
                                 target_date,
-                                d_idx as i32,
+                                lead_days_i32,
                                 m,
                                 hf,
                                 lf,
@@ -338,13 +357,19 @@ async fn log_head_to_head_forecasts(
                             if is_ai && phys_min_lo <= 26.0 { wt_lo *= 0.40; }
                             if is_ai && phys_max_pcp >= 2.0 { wp *= 0.40; }
                             // Deduplicate Open-Meteo 1h-clipped NBM from heeler_ai base when direct S3 NBM is present
-                            if m == "ncep_nbm_conus" && has_non_nbm_om {
-                                if nbm_s3_hi_opt.is_some() { wt_hi = 0.0; }
-                                if nbm_s3_lo_opt.is_some() { wt_lo = 0.0; }
+                            if m == "ncep_nbm_conus" {
+                                if has_non_nbm_om && nbm_s3_hi_opt.is_some() { wt_hi = 0.0; }
+                                if has_non_nbm_om_lo && nbm_s3_lo_opt.is_some() { wt_lo = 0.0; }
                             }
 
                             let mb_hi = adaptive.model_high_bias_f.get(m).copied().unwrap_or(0.0);
                             let mb_lo = adaptive.model_low_bias_f.get(m).copied().unwrap_or(0.0);
+                            if wt_hi > 0.0 {
+                                det_hi_pairs.push((hf - mb_hi, wt_hi));
+                            }
+                            if wt_lo > 0.0 {
+                                det_lo_pairs.push((lf - mb_lo, wt_lo));
+                            }
                             hi_raw_num += hf * wt_hi;
                             lo_raw_num += lf * wt_lo;
                             hi_num += (hf - mb_hi) * wt_hi;
@@ -513,22 +538,42 @@ async fn log_head_to_head_forecasts(
                                 &loc.asos_station,
                                 &loc.id,
                                 target_date,
-                                d_idx as i32,
+                                lead_days_i32,
                                 "heeler_ai",
                                 heeler_hi,
                                 heeler_lo,
                                 heeler_pop,
                                 ens_pcp,
                             );
-                            // Persist true issued [p10, p90] bounds (blended with NBM S3 tails) + real sky/moisture predictors!
-                            let (mut h_lo_t, mut h_hi_t) = ml_adj
+                            // Persist true issued [p10, p90] bounds matching ensemble.rs's exact formula
+                            // (35% deterministic 1.2816σ spread + 65% Mondrian CQR-r -> 65/35 blend with NBM S3 tails!)
+                            let det_spread_80 = |pairs: &[(f64, f64)], mean: f64| -> f64 {
+                                let wsum: f64 = pairs.iter().map(|(_, w)| *w).sum();
+                                if wsum <= 0.0 || pairs.len() < 2 {
+                                    return (1.25_f64 * (1.2816_f64 / 1.15_f64)).clamp(1.4, 7.5);
+                                }
+                                let var: f64 = pairs.iter().map(|(v, w)| *w * (v - mean).powi(2)).sum::<f64>() / wsum;
+                                let half_115 = (var.sqrt() * 1.15).clamp(1.25, 5.5);
+                                (half_115 * (1.2816 / 1.15)).clamp(1.4, 7.5)
+                            };
+                            let hi_half_80 = det_spread_80(&det_hi_pairs, ens_hi_om_deb);
+                            let lo_half_80 = det_spread_80(&det_lo_pairs, ens_lo_om_deb);
+                            let mut h_lo_t = ml_adj
                                 .high_lo_tail_f
-                                .zip(ml_adj.high_hi_tail_f)
-                                .unwrap_or((3.2, 3.2));
-                            let (mut l_lo_t, mut l_hi_t) = ml_adj
+                                .map(|q| (hi_half_80 * 0.35 + q * 0.65).clamp(1.0, 7.5))
+                                .unwrap_or(hi_half_80);
+                            let mut h_hi_t = ml_adj
+                                .high_hi_tail_f
+                                .map(|q| (hi_half_80 * 0.35 + q * 0.65).clamp(1.0, 7.5))
+                                .unwrap_or(hi_half_80);
+                            let mut l_lo_t = ml_adj
                                 .low_lo_tail_f
-                                .zip(ml_adj.low_hi_tail_f)
-                                .unwrap_or((3.4, 3.4));
+                                .map(|q| (lo_half_80 * 0.35 + q * 0.65).clamp(1.0, 7.5))
+                                .unwrap_or(lo_half_80);
+                            let mut l_hi_t = ml_adj
+                                .low_hi_tail_f
+                                .map(|q| (lo_half_80 * 0.35 + q * 0.65).clamp(1.0, 7.5))
+                                .unwrap_or(lo_half_80);
                             if let Some(ref nbm_d) = nbm_s3_day {
                                 if let (Some(tm), Some(p10), Some(p90)) = (nbm_d.tmax_f, nbm_d.tmax_p10_f, nbm_d.tmax_p90_f) {
                                     h_lo_t = (h_lo_t * 0.65 + (tm - p10).clamp(1.0, 7.5) * 0.35).clamp(1.0, 7.5);
@@ -542,7 +587,7 @@ async fn log_head_to_head_forecasts(
                             cache.record_verification_intervals_and_meta(
                                 &loc.asos_station,
                                 target_date,
-                                d_idx as i32,
+                                lead_days_i32,
                                 "heeler_ai",
                                 Some((heeler_hi - h_lo_t).round()),
                                 Some((heeler_hi + h_hi_t).round()),

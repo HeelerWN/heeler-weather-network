@@ -40,28 +40,29 @@ CT = ZoneInfo("America/Chicago")
 # Control mem000 + 15 evenly spaced perturbed members across 1..30 (16 members total)
 MEMBERS = [f"mem{m:03d}" for m in [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30]]
 
-# Days 6–14 (f120..f336): consecutive 6-hourly steps for true 4x6h APCP daily sum (zero 2x aliasing!)
-# and 12Z/18Z/00Z 2m temperatures (zero diurnal-phase clipping across 00Z/06Z/12Z/18Z cycles!).
-STEPS = list(range(120, 342, 6))
+# Days 6–15 (f120..f360): consecutive 6-hourly steps for true 4x6h APCP daily sum (zero 2x aliasing!)
+# and 12Z/18Z/00Z 2m temperatures through full CT Day 14 (eliminating single-sample dawn cold bias!).
+STEPS_MAX = 360
 
 
-def discover_latest_aigefs_cycle(sess) -> Tuple[dt.datetime, str, str]:
+def discover_latest_aigefs_cycle(sess) -> Tuple[dt.datetime, str, str, int]:
     now_utc = dt.datetime.now(dt.timezone.utc)
     base_hr = (now_utc.hour // 6) * 6
     anchor = now_utc.replace(hour=base_hr, minute=0, second=0, microsecond=0)
-    for step in range(10):
-        cyc_dt = anchor - dt.timedelta(hours=6 * step)
-        ymd = cyc_dt.strftime("%Y%m%d")
-        hh = cyc_dt.strftime("%H")
-        prefix = f"{S3_BASE}/EAGLE_ensemble/aigefs.{ymd}/{hh}"
-        probe = f"{prefix}/mem030/model/atmos/grib2/aigefs.t{hh}z.sfc.f336.grib2.idx"
-        try:
-            r = sess.head(probe, timeout=8)
-            if r.status_code == 200:
-                return cyc_dt, prefix, hh
-        except Exception:
-            continue
-    raise RuntimeError("No complete NOAA EAGLE AIGEFS 0.25° cycle (through f336) found on AWS S3")
+    for max_step in (360, 336):
+        for step in range(10):
+            cyc_dt = anchor - dt.timedelta(hours=6 * step)
+            ymd = cyc_dt.strftime("%Y%m%d")
+            hh = cyc_dt.strftime("%H")
+            prefix = f"{S3_BASE}/EAGLE_ensemble/aigefs.{ymd}/{hh}"
+            probe = f"{prefix}/mem030/model/atmos/grib2/aigefs.t{hh}z.sfc.f{max_step:03d}.grib2.idx"
+            try:
+                r = sess.head(probe, timeout=8)
+                if r.status_code == 200:
+                    return cyc_dt, prefix, hh, max_step
+            except Exception:
+                continue
+    raise RuntimeError("No complete NOAA EAGLE AIGEFS 0.25° cycle (through f336/f360) found on AWS S3")
 
 
 def parse_aigefs_idx(text: str, want_t2m: bool = True) -> Dict[str, Tuple[int, Optional[int]]]:
@@ -83,9 +84,12 @@ def parse_aigefs_idx(text: str, want_t2m: bool = True) -> Dict[str, Tuple[int, O
         if want_t2m and var == "TMP" and "2 m above ground" in lvl and "t2m" not in out:
             out["t2m"] = (off, end_off)
         elif var == "APCP" and "surface" in lvl and "apcp" not in out:
-            # Prefer 6h APCP bucket over multi-day cumulative if both appear
-            if "0-" in fcst and "0-6" not in fcst:
-                continue
+            # Strictly select 6-hour APCP buckets (e.g. "0-6", "30-36", "120-126") and skip multi-hour/day cumulative
+            fcst_span = fcst.strip().split(" ", 1)[0]
+            if "-" in fcst_span:
+                s_a, s_b = fcst_span.split("-", 1)
+                if s_a.isdigit() and s_b.isdigit() and (int(s_b) - int(s_a)) != 6:
+                    continue
             out["apcp"] = (off, end_off)
     return out
 
@@ -97,10 +101,11 @@ def main() -> None:
     _args = ap.parse_args()
 
     sess = make_session()
-    cyc_dt, prefix, hh = discover_latest_aigefs_cycle(sess)
+    cyc_dt, prefix, hh, max_step = discover_latest_aigefs_cycle(sess)
+    steps = list(range(120, max_step + 1, 6))
 
     # Fetch .idx for each (member, step) in parallel (idx files are ~350 bytes!)
-    idx_targets = [(mem, step) for mem in MEMBERS for step in STEPS]
+    idx_targets = [(mem, step) for mem in MEMBERS for step in steps]
 
     def _fetch_idx(pair: Tuple[str, int]):
         mem, step = pair
@@ -178,18 +183,16 @@ def main() -> None:
                         mem_day_qpf_n[qpf_iso] = mem_day_qpf_n.get(qpf_iso, 0) + 1
 
             for d_iso, tlist in mem_day_temps.items():
-                if not tlist:
+                # Skip partial boundary days with only 1 sample (e.g. 06:00 CST dawn low) to prevent ~15-18°F cold bias
+                if len(tlist) < 2:
                     continue
                 b = day_buckets.setdefault(d_iso, {"highs": [], "lows": [], "qpf": []})
                 if len(tlist) >= 3:
                     b["highs"].append(max(tlist) + 1.1)
                     b["lows"].append(min(tlist) - 0.7)
-                elif len(tlist) == 2:
+                else:
                     b["highs"].append(max(tlist) + 1.6)
                     b["lows"].append(min(tlist) - 1.2)
-                else:
-                    b["highs"].append(tlist[0] + 4.0)
-                    b["lows"].append(tlist[0] - 4.0)
                 n_q = mem_day_qpf_n.get(d_iso, 0)
                 if n_q >= 3:
                     # Normalize only slightly if 1 of 4 buckets was dropped

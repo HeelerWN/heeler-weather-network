@@ -71,7 +71,13 @@ pub fn remaining_cooldown_secs(provider: &str) -> Option<i64> {
     }
 
     if let Ok(mut guard) = mem_map().lock() {
-        guard.insert(provider.to_string(), resolved_exp);
+        // Use max() so a cold reader cannot clobber a concurrent trip_cooldown with 0!
+        guard
+            .entry(provider.to_string())
+            .and_modify(|existing| *existing = (*existing).max(resolved_exp))
+            .or_insert(resolved_exp);
+        let eff_exp = guard.get(provider).copied().unwrap_or(resolved_exp);
+        return if eff_exp > now { Some(eff_exp - now) } else { None };
     }
     if resolved_exp > now {
         Some(resolved_exp - now)
@@ -96,21 +102,31 @@ pub fn check_or_err(provider: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn trip_cooldown(provider: &str, secs: i64) {
+pub fn trip_cooldown(provider: &str, secs: i64) -> i64 {
     let now = Utc::now().timestamp();
     let clamped = secs.clamp(60, 21600);
     let candidate_exp = now + clamped;
-    // Never shorten an already-active longer cooldown (e.g. a 6h Retry-After must not be overwritten by a 1h fallback!)
-    let mut final_exp = candidate_exp;
+    // Check SQLite STORE on cold mem_map so a restart + short trip NEVER shortens a persisted 5-6h cooldown!
+    let mut persisted_exp = 0_i64;
+    if let Some(cache) = STORE.get() {
+        let key = cache_key_for(provider);
+        if let Some(exp) = cache.get_fresh::<i64>(&key) {
+            if exp > now {
+                persisted_exp = exp;
+            }
+        }
+    }
+    let mut final_exp = candidate_exp.max(persisted_exp);
     if let Ok(mut guard) = mem_map().lock() {
         let existing_exp = guard.get(provider).copied().unwrap_or(0);
-        final_exp = existing_exp.max(candidate_exp);
+        final_exp = existing_exp.max(final_exp);
         guard.insert(provider.to_string(), final_exp);
     }
     let final_ttl = (final_exp - now).clamp(60, 21600);
     if let Some(cache) = STORE.get() {
         cache.set(&cache_key_for(provider), &final_exp, final_ttl);
     }
+    final_ttl
 }
 
 pub fn trip_from_response(
@@ -124,14 +140,14 @@ pub fn trip_from_response(
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok());
     let secs = parse_retry_after_value(raw, default_secs, max_secs);
-    trip_cooldown(provider, secs);
+    let effective_secs = trip_cooldown(provider, secs);
     warn!(
-        "Upstream '{}' returned HTTP 429 Too Many Requests; honoring Retry-After cooldown for {}m ({}s).",
+        "Upstream '{}' returned HTTP 429 Too Many Requests; active cooldown is {}m ({}s).",
         provider,
-        (secs + 59) / 60,
-        secs
+        (effective_secs + 59) / 60,
+        effective_secs
     );
-    secs
+    effective_secs
 }
 
 /// Checks an upstream HTTP response: if `429 Too Many Requests`, records the exact `Retry-After`
@@ -181,5 +197,18 @@ mod tests {
         let hdr = future.to_rfc2822();
         let parsed = parse_retry_after_value(Some(&hdr), 300, 7200);
         assert!((1790..=1810).contains(&parsed));
+    }
+
+    #[test]
+    fn trip_cooldown_returns_effective_max_ttl_and_never_clobbers_mem() {
+        let prov = "test_effective_ttl_provider";
+        let ttl1 = trip_cooldown(prov, 9000);
+        assert!(ttl1 >= 8995 && ttl1 <= 9005, "expected ~9000s, got {ttl1}");
+        // A subsequent shorter trip must return the longer preserved TTL, not 300s
+        let ttl2 = trip_cooldown(prov, 300);
+        assert!(ttl2 >= 8990, "expected preserved ~9000s TTL, got {ttl2}");
+        // Concurrent remaining_cooldown_secs must never overwrite with 0
+        let rem = remaining_cooldown_secs(prov).unwrap_or(0);
+        assert!(rem >= 8990, "expected active cooldown >= 8990s, got {rem}");
     }
 }

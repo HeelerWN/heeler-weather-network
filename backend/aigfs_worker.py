@@ -81,9 +81,13 @@ def parse_wgrib2_idx(text: str, matchers: Dict[str, Tuple[str, str]]) -> Dict[st
                 continue
             if var != want_var or want_lvl not in lvl:
                 continue
-            # Prefer 6-hour APCP accumulation over 0-1 day cumulative when both exist
-            if key == "apcp" and "0-" in fcst and "0-6" not in fcst:
-                continue
+            # Strictly select 6-hour APCP buckets (e.g. "0-6", "30-36", "120-126") and skip multi-hour/day cumulative
+            if key == "apcp":
+                fcst_span = fcst.strip().split(" ", 1)[0]
+                if "-" in fcst_span:
+                    s_a, s_b = fcst_span.split("-", 1)
+                    if s_a.isdigit() and s_b.isdigit() and (int(s_b) - int(s_a)) != 6:
+                        continue
             out[key] = (off, end_off)
     return out
 

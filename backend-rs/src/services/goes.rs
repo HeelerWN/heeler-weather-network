@@ -9,7 +9,7 @@
 //! - Real-time 5-minute GLM total lightning flashes + lightning-jump detection
 //! - Verified active GOES-19 wildfire thermal hotspots (`ABI-L2-FDCC`)
 //! - Compact 32x32 Arkansas cloud/IR/fog grid for Hours 1–6 daytime cloud/fog temperature
-//!   nudging and live `heeler-met:14b-v3` satellite briefing context.
+//!   nudging and live `heeler-met:14b-v4` satellite briefing context.
 
 use crate::cache::CacheStore;
 use anyhow::{anyhow, Result};
@@ -23,7 +23,7 @@ use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 const GOES_CACHE_KEY: &str = "goes19_arkansas:v2";
-const GOES_TTL_SECS: i64 = 300; // 5 minutes (matches GOES-19 CONUS 5-min cadence)
+const GOES_TTL_SECS: i64 = 280; // 4m40s (<300s scheduler interval to avoid phase-slip skips)
 const GOES_MAX_STALE_SECS: i64 = 2700; // 45-minute cap on stale fallback
 
 const DOM_SOUTH: f64 = 32.29;
@@ -247,7 +247,7 @@ impl GoesResponse {
     }
 
     /// Build a concise, plain-English GOES-19 satellite + GLM lightning briefing note for
-    /// `heeler-met:14b-v3` prompts. Returns `None` during benign clear conditions so the LLM
+    /// `heeler-met:14b-v4` prompts. Returns `None` during benign clear conditions so the LLM
     /// never invents irrelevant satellite chatter.
     pub fn ai_satellite_note(&self, lat: f64, lon: f64) -> Option<String> {
         if self.scan_age_minutes().unwrap_or(99.0) > 45.0 {
@@ -401,6 +401,9 @@ impl GoesResponse {
             || c.contains("storm")
             || c.contains("drizzle")
             || c.contains("snow")
+            || c.contains("sleet")
+            || c.contains("wintry")
+            || c.contains("freezing")
         {
             92.0
         } else {

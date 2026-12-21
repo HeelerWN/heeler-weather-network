@@ -70,10 +70,11 @@ def discover_latest_gefs_00z_or_12z(sess) -> Tuple[dt.datetime, str, str]:
         ymd = cyc_dt.strftime("%Y%m%d")
         hh = cyc_dt.strftime("%H")
         probe_fh = "f192" if hh == "00" else "f180"
-        probe = f"{S3_BASE}/gefs.{ymd}/{hh}/atmos/pgrb2ap5/geavg.t{hh}z.pgrb2a.0p50.{probe_fh}.idx"
+        probe_ap5 = f"{S3_BASE}/gefs.{ymd}/{hh}/atmos/pgrb2ap5/geavg.t{hh}z.pgrb2a.0p50.{probe_fh}.idx"
+        probe_sp25 = f"{S3_BASE}/gefs.{ymd}/{hh}/atmos/pgrb2sp25/geavg.t{hh}z.pgrb2s.0p25.{probe_fh}.idx"
         try:
-            r = sess.head(probe, timeout=8)
-            if r.status_code == 200:
+            r1 = sess.head(probe_ap5, timeout=8)
+            if r1.status_code == 200 and sess.head(probe_sp25, timeout=8).status_code == 200:
                 return cyc_dt, ymd, hh
         except Exception:
             continue
@@ -157,9 +158,11 @@ def main() -> None:
     cyc_dt, ymd, hh = discover_latest_gefs_00z_or_12z(sess)
 
     # Target exact 00Z valid times for Days 4..8 convective days (00Z D+1 peak convective hour):
-    # From 00Z cycle: f096, f120, f144, f168, f192; from 12Z cycle: f084, f108, f132, f156, f180
+    # From 00Z cycle: also include f072 (ld=3) to eliminate the nightly 04:30-10:00 UTC Day-4 gap!
+    # From 12Z cycle: f084, f108, f132, f156, f180.
     base_off = 0 if hh == "00" else -12
-    fhs = [(ld, ld * 24 + base_off) for ld in (4, 5, 6, 7, 8)]
+    lds = (3, 4, 5, 6, 7, 8) if hh == "00" else (4, 5, 6, 7, 8)
+    fhs = [(ld, ld * 24 + base_off) for ld in lds]
 
     def _fetch_lead(item: Tuple[int, int]):
         ld, fh = item
@@ -270,33 +273,45 @@ def main() -> None:
         ang = 2.0 * math.pi * (float(doy) / 365.25)
         sin_doy, cos_doy = math.sin(ang), math.cos(ang)
 
+        def _sf(val: float, default: float, digits: int) -> float:
+            f = float(val)
+            return round(f if math.isfinite(f) else default, digits)
+
+        def _nmax(arr: np.ndarray, default: float) -> float:
+            fin = arr[np.isfinite(arr)]
+            return float(np.max(fin)) if fin.size else default
+
+        def _nmean(arr: np.ndarray, default: float) -> float:
+            fin = arr[np.isfinite(arr)]
+            return float(np.mean(fin)) if fin.size else default
+
         city_vecs: Dict[str, List[float]] = {}
         for hid, _hname, lat, lon, _in_ar in AR_CITIES:
             r = max(0, min(20, int(round((40.0 - lat) / 0.5))))
             c = max(0, min(24, int(round((lon - (-98.0)) / 0.5))))
             r0, r1 = max(0, r - 3), min(21, r + 4)
             c0, c1 = max(0, c - 4), min(25, c + 5)
-            # Exact 21-feature vector matching GEFS_D48_FEATURES
+            # Exact 21-feature vector matching GEFS_D48_FEATURES (strictly finite; clamp ld >= 4.0)
             city_vecs[hid] = [
-                float(ld),
-                round(float(cape[r, c]), 1),
-                round(float(cape[r0:r1, c0:c1].max()), 1),
-                round(float(cape[r0:r1, c0:c1].mean()), 1),
-                round(float(cape_s[r0:r1, c0:c1].mean()), 1),
-                round(float(dpt_f[r, c]), 1),
-                round(float(dpt_f[r0:r1, c0:c1].max()), 1),
-                round(float(apcp_in[r0:r1, c0:c1].max()), 3),
-                round(float(sh06_kt[r, c]), 1),
-                round(float(sh06_kt[r0:r1, c0:c1].max()), 1),
-                round(float(sh03_kt[r, c]), 1),
-                round(float(sh03_kt[r0:r1, c0:c1].max()), 1),
-                round(float(llj850_kt[r0:r1, c0:c1].max()), 1),
-                round(float(lapse75[r0:r1, c0:c1].max()), 2),
-                round(float(hgt500_dam[r, c]), 1),
-                round(float(hgt500_spr_m[r0:r1, c0:c1].mean()), 1),
-                round(float(u500_spr_kt[r0:r1, c0:c1].mean()), 1),
-                round(float(u850_spr_kt[r0:r1, c0:c1].mean()), 1),
-                round(float(t2m_spr_f[r0:r1, c0:c1].mean()), 1),
+                float(max(4, ld)),
+                _sf(cape[r, c], 0.0, 1),
+                _sf(_nmax(cape[r0:r1, c0:c1], 0.0), 0.0, 1),
+                _sf(_nmean(cape[r0:r1, c0:c1], 0.0), 0.0, 1),
+                _sf(_nmean(cape_s[r0:r1, c0:c1], 0.0), 0.0, 1),
+                _sf(dpt_f[r, c], 40.0, 1),
+                _sf(_nmax(dpt_f[r0:r1, c0:c1], 40.0), 40.0, 1),
+                _sf(_nmax(apcp_in[r0:r1, c0:c1], 0.0), 0.0, 3),
+                _sf(sh06_kt[r, c], 25.0, 1),
+                _sf(_nmax(sh06_kt[r0:r1, c0:c1], 25.0), 25.0, 1),
+                _sf(sh03_kt[r, c], 15.0, 1),
+                _sf(_nmax(sh03_kt[r0:r1, c0:c1], 15.0), 15.0, 1),
+                _sf(_nmax(llj850_kt[r0:r1, c0:c1], 15.0), 15.0, 1),
+                _sf(_nmax(lapse75[r0:r1, c0:c1], 6.0), 6.0, 2),
+                _sf(hgt500_dam[r, c], 570.0, 1),
+                _sf(_nmean(hgt500_spr_m[r0:r1, c0:c1], 0.0), 0.0, 1),
+                _sf(_nmean(u500_spr_kt[r0:r1, c0:c1], 0.0), 0.0, 1),
+                _sf(_nmean(u850_spr_kt[r0:r1, c0:c1], 0.0), 0.0, 1),
+                _sf(_nmean(t2m_spr_f[r0:r1, c0:c1], 0.0), 0.0, 1),
                 round(sin_doy, 5),
                 round(cos_doy, 5),
             ]
@@ -309,7 +324,7 @@ def main() -> None:
         "elapsed_ms": int(round((time.time() - t0) * 1000)),
         "days": days_out,
     }
-    print(json.dumps(out))
+    print(json.dumps(out, allow_nan=False))
 
 
 if __name__ == "__main__":

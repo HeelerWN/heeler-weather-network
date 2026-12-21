@@ -443,6 +443,10 @@ def compute_volumetric_zdr_column(np, radar, base_sw: int, frz_km: float):
     order0 = np.argsort(az0)
     az0_sorted = az0[order0]
     n_rays0 = len(az0_sorted)
+    az0_ext = np.empty(n_rays0 + 2, dtype=np.float32)
+    az0_ext[0] = az0_sorted[-1] - np.float32(360.0)
+    az0_ext[1:-1] = az0_sorted
+    az0_ext[-1] = az0_sorted[0] + np.float32(360.0)
     max_h_sorted = np.zeros((n_rays0, len(rng_m)), dtype=np.float32)
 
     for sw in range(radar.nsweeps):
@@ -479,7 +483,22 @@ def compute_volumetric_zdr_column(np, radar, base_sw: int, frz_km: float):
         if not np.any(hit):
             continue
 
-        # Map this tilt's azimuths & true ground range (accounting for first-gate offset r0) onto sorted base sweep
+        # Reject isolated 1-2 gate far-range AP speckles (require >= 3 hits in 3x3 circular azimuth x range neighborhood)
+        h_u8 = hit.astype(np.uint8)
+        n_az_s, n_rng_s = h_u8.shape
+        nbr = np.zeros_like(h_u8)
+        for dr_off in (-1, 0, 1):
+            shifted_az = np.roll(h_u8, dr_off, axis=0)
+            nbr += shifted_az
+            if n_rng_s > 1:
+                nbr[:, 1:] += shifted_az[:, :-1]
+                nbr[:, :-1] += shifted_az[:, 1:]
+        hit &= nbr >= 3
+        if not np.any(hit):
+            continue
+
+        # Map this tilt's azimuths (true circular nearest-azimuth lookup, zero half-radial/wraparound bias)
+        # & true ground range (accounting for first-gate offset r0) onto sorted base sweep
         az_sw = np.asarray(radar.azimuth["data"][sl], dtype=np.float32)
         hit_rays, hit_gates = np.nonzero(hit)
         if len(hit_rays) == 0:
@@ -487,7 +506,12 @@ def compute_volumetric_zdr_column(np, radar, base_sw: int, frz_km: float):
         r0 = float(rng_m[0])
         dr = float(rng_m[1] - rng_m[0]) if len(rng_m) > 1 else 250.0
         target_r_idx = np.clip(np.rint((rng_m[hit_gates] * cos_e - r0) / max(dr, 1.0)).astype(np.int32), 0, len(rng_m) - 1)
-        idx_az = np.searchsorted(az0_sorted, az_sw[hit_rays]) % n_rays0
+        az_q = az_sw[hit_rays]
+        r_idx = np.searchsorted(az0_ext, az_q)
+        l_idx = np.clip(r_idx - 1, 0, n_rays0 + 1)
+        r_idx = np.clip(r_idx, 0, n_rays0 + 1)
+        use_r = (az0_ext[r_idx] - az_q) < (az_q - az0_ext[l_idx])
+        idx_az = (np.where(use_r, r_idx, l_idx) - 1) % n_rays0
         vals_h = h_km[hit_gates]
         np.maximum.at(max_h_sorted, (idx_az, target_r_idx), vals_h)
         # Fill 0.5° Super-Res adjacent radial when projecting 1.0° (360-ray) elevated tilts into 720-ray base sweep
@@ -516,52 +540,76 @@ def compute_specific_attenuation_qpe(np, pyart, radar, sw: int, frz_km: float = 
     z_raw = radar.fields["reflectivity"]["data"][sl]
     z_vals = z_raw.filled(np.nan).astype(np.float32) if np.ma.isMaskedArray(z_raw) else np.asarray(z_raw, dtype=np.float32)
 
-    # Hail-capped NWS convective Z-R fallback (53 dBZ cap prevents giant hail from producing fake 10+ in/hr)
+    cc_vals = None
+    if "cross_correlation_ratio" in radar.fields:
+        cc_sl = radar.fields["cross_correlation_ratio"]["data"][sl]
+        cc_tmp = cc_sl.filled(np.nan).astype(np.float32) if np.ma.isMaskedArray(cc_sl) else np.asarray(cc_sl, dtype=np.float32)
+        if cc_tmp.shape == z_vals.shape and int(np.sum(np.isfinite(cc_tmp))) > 0:
+            cc_vals = cc_tmp
+
+    # Hail-capped NWS convective Z-R fallback (53 dBZ cap prevents giant hail from producing fake 10+ in/hr;
+    # excludes low-CC ground/biological/tower clutter unless Z >= 45 dBZ giant hail core)
     def _fallback_zr():
         zc = np.minimum(z_vals, np.float32(53.0))
-        z_lin = np.where(np.isfinite(zc) & (zc >= 18.0), np.power(10.0, zc / np.float32(10.0)), np.nan)
+        met_ok = np.isfinite(zc) & (zc >= 18.0)
+        if cc_vals is not None:
+            met_ok &= (np.isfinite(cc_vals) & (cc_vals >= 0.85)) | (zc >= 45.0)
+        z_lin = np.where(met_ok, np.power(10.0, zc / np.float32(10.0)), np.nan)
         return (np.power(z_lin / np.float32(300.0), np.float32(1.0 / 1.4)) / np.float32(25.4)).astype(np.float32)
 
     if (
         "differential_phase" not in radar.fields
-        or "cross_correlation_ratio" not in radar.fields
-        or int(np.sum(np.isfinite(z_vals) & (z_vals >= 25.0))) < 50
+        or cc_vals is None
+        or int(np.sum(np.isfinite(z_vals) & np.isfinite(cc_vals) & (z_vals >= 30.0) & (cc_vals >= 0.90))) < 100
     ):
         return az, rng, _fallback_zr()
 
     try:
+        from scipy.ndimage import median_filter
         sub = radar.extract_sweeps([sw])
-        # Build meteorological GateFilter (CC >= 0.85, Z >= 10 dBZ) to eliminate clear-air & clutter spikes
-        gf = pyart.filters.GateFilter(sub)
-        gf.exclude_below("cross_correlation_ratio", 0.85)
-        gf.exclude_below("reflectivity", 10.0)
-        gf.exclude_invalid("reflectivity")
-        gf.exclude_invalid("differential_phase")
 
-        # Unwrap & zero-baseline raw NEXRAD Level II differential_phase (0..360° system offset) per ray
+        # Unwrap, median-smooth, & zero-baseline raw NEXRAD Level II differential_phase per ray
         phi_raw = sub.fields["differential_phase"]["data"]
         phi_arr = phi_raw.filled(np.nan).astype(np.float64) if np.ma.isMaskedArray(phi_raw) else np.asarray(phi_raw, dtype=np.float64)
         cc_raw = sub.fields["cross_correlation_ratio"]["data"]
         cc_arr = cc_raw.filled(np.nan).astype(np.float64) if np.ma.isMaskedArray(cc_raw) else np.asarray(cc_raw, dtype=np.float64)
         z_sub = sub.fields["reflectivity"]["data"]
         z_arr = z_sub.filled(np.nan).astype(np.float64) if np.ma.isMaskedArray(z_sub) else np.asarray(z_sub, dtype=np.float64)
-        valid_met = np.isfinite(phi_arr) & np.isfinite(cc_arr) & np.isfinite(z_arr) & (cc_arr >= 0.85) & (z_arr >= 12.0)
+        valid_met = np.isfinite(phi_arr) & np.isfinite(cc_arr) & np.isfinite(z_arr) & (cc_arr >= 0.90) & (z_arr >= 20.0)
 
         phi_clean = np.full_like(phi_arr, np.nan)
         for ri in range(phi_arr.shape[0]):
             m = valid_met[ri]
-            if int(np.sum(m)) < 6:
+            n_m = int(np.sum(m))
+            if n_m < 12:
                 continue
             p_ray = phi_arr[ri, m]
-            # Unwrap 360° phase wrapping along meteorological gates and subtract near-range baseline (10th pct)
+            # Unwrap 360° phase wrapping, apply 11-gate running median filter to kill clutter noise spikes
+            # before Py-ART's monotonic maximum.accumulate, then subtract near-range baseline
             p_unw = np.rad2deg(np.unwrap(np.deg2rad(p_ray)))
-            base = float(np.percentile(p_unw[: min(15, len(p_unw))], 15))
-            phi_clean[ri, m] = np.clip(p_unw - base, 0.0, 180.0)
+            p_med = median_filter(p_unw, size=min(11, n_m), mode="nearest")
+            base = float(np.percentile(p_med[: min(15, n_m)], 15))
+            delta = p_med - base
+            # Ryzhkov et al. (2014) Sec. 4: rays with smoothed total Delta-PhiDP < 3.0° lack sufficient
+            # path attenuation signal for ZPHI -> leave masked so they cleanly fall back to hail-capped Z-R
+            far_delta = float(np.percentile(delta[-min(15, n_m) :], 85))
+            if far_delta < 3.0:
+                continue
+            phi_clean[ri, m] = np.clip(delta, 0.0, 180.0)
         sub.add_field(
             "phidp_clean",
             {"data": np.ma.masked_invalid(phi_clean.astype(np.float32)), "units": "degrees"},
             replace_existing=True,
         )
+
+        # Build aligned meteorological GateFilter (CC >= 0.90, Z >= 20 dBZ, valid smoothed phidp_clean)
+        gf = pyart.filters.GateFilter(sub)
+        gf.exclude_below("cross_correlation_ratio", 0.90)
+        gf.exclude_below("reflectivity", 20.0)
+        gf.exclude_invalid("reflectivity")
+        gf.exclude_invalid("phidp_clean")
+        if int(np.sum(gf.gate_included)) < 100:
+            return az, rng, _fallback_zr()
 
         # Py-ART returns (spec_at, pia_dict, cor_z, spec_diff_at, pida_dict, cor_zdr):
         # Index 0 is specific attenuation A (dB/km); fzl is in METERS; S-band WSR-88D a_coef=0.02, beta=0.64884!
@@ -587,10 +635,16 @@ def compute_specific_attenuation_qpe(np, pyart, radar, sw: int, frz_km: float = 
         r_raw = rain_dict["data"]
         r_mm_hr = r_raw.filled(np.nan).astype(np.float32) if np.ma.isMaskedArray(r_raw) else np.asarray(r_raw, dtype=np.float32)
         r_in_hr = np.clip(r_mm_hr / np.float32(25.4), 0.0, 8.0)
-        # Use R(A) in moderate/heavy rain & hail cores (>= 0.05 in/hr); blend hail-capped Z-R only in light stratiform
+        # Use R(A) strictly in meteorological rain/hail cores (Z >= 25 dBZ, CC >= 0.85, R >= 0.05 in/hr);
+        # guard noise-sensitive moderate-Z gates (< 35 dBZ) against runaway ZPHI spikes via Z-R ceiling
         zr_fb = _fallback_zr()
-        use_ra = np.isfinite(r_in_hr) & (r_in_hr >= 0.05)
-        out = np.where(use_ra, r_in_hr, np.where(np.isfinite(z_vals) & (z_vals >= 18.0), zr_fb, np.nan))
+        r_safe = np.where(
+            (z_vals < 35.0) & np.isfinite(zr_fb),
+            np.minimum(r_in_hr, np.maximum(zr_fb * np.float32(2.5), np.float32(0.35))),
+            r_in_hr,
+        )
+        use_ra = np.isfinite(r_safe) & (r_safe >= 0.05) & np.isfinite(z_vals) & (z_vals >= 25.0) & np.isfinite(cc_vals) & (cc_vals >= 0.85)
+        out = np.where(use_ra, r_safe, zr_fb)
         return az, rng, out.astype(np.float32)
     except Exception:
         return az, rng, _fallback_zr()
@@ -623,24 +677,100 @@ def render_sweep_png(
         az = np.asarray(radar.azimuth["data"][sl], dtype=np.float32)
         rng = np.asarray(radar.range["data"], dtype=np.float32)
         # Region-based Doppler velocity dealiasing gated by CC/Z GateFilter so clear-air birds/clutter
-        # NEVER trigger false +118 kt Nyquist flips on quiet days!
+        # NEVER trigger false +118 kt Nyquist flips on quiet days, while split-cut low-level Doppler tilts
+        # (where CC is 100% masked on the Doppler sweep) cross-match CC from the paired surveillance sweep
+        # and ALWAYS protect supercell cores & Tornado Debris Signatures (Z >= 35 dBZ)!
         raw = None
         if field_name == "velocity":
             raw_v = radar.fields[field_name]["data"][sl]
             try:
                 sub_v = radar.extract_sweeps([sw])
-                gf_v = pyart.filters.GateFilter(sub_v)
-                gf_v.exclude_invalid("velocity")
+                # On WSR-88D split-cut precipitation VCPs (Tilts 1-4: 0.3°-1.3°), the Doppler sweep has 0 valid CC
+                # gates; borrow CC from the paired same-elevation surveillance sweep via circular nearest azimuth.
+                valid_cc_cnt = 0
                 if "cross_correlation_ratio" in sub_v.fields:
-                    gf_v.exclude_below("cross_correlation_ratio", 0.70)
+                    cc_d = sub_v.fields["cross_correlation_ratio"]["data"]
+                    valid_cc_cnt = int(np.sum(~np.ma.getmaskarray(cc_d))) if np.ma.isMaskedArray(cc_d) else int(np.sum(np.isfinite(cc_d)))
+                if valid_cc_cnt == 0 and "cross_correlation_ratio" in radar.fields:
+                    cur_elev = float(radar.fixed_angle["data"][sw])
+                    best_pair = None
+                    best_de = 0.25
+                    for cand_sw in range(radar.nsweeps):
+                        if cand_sw == sw:
+                            continue
+                        de = abs(float(radar.fixed_angle["data"][cand_sw]) - cur_elev)
+                        if de < best_de:
+                            c_sl = radar.get_slice(cand_sw)
+                            c_cc = radar.fields["cross_correlation_ratio"]["data"][c_sl]
+                            c_ok = int(np.sum(~np.ma.getmaskarray(c_cc))) if np.ma.isMaskedArray(c_cc) else int(np.sum(np.isfinite(c_cc)))
+                            if c_ok > 0:
+                                best_de = de
+                                best_pair = cand_sw
+                    if best_pair is not None:
+                        p_sl = radar.get_slice(best_pair)
+                        p_az = np.asarray(radar.azimuth["data"][p_sl], dtype=np.float32)
+                        p_cc_raw = radar.fields["cross_correlation_ratio"]["data"][p_sl]
+                        p_cc = p_cc_raw.filled(np.nan).astype(np.float32) if np.ma.isMaskedArray(p_cc_raw) else np.asarray(p_cc_raw, dtype=np.float32)
+                        p_ord = np.argsort(p_az)
+                        p_az_s = p_az[p_ord]
+                        p_cc_s = p_cc[p_ord]
+                        n_p = len(p_az_s)
+                        p_ext = np.empty(n_p + 2, dtype=np.float32)
+                        p_ext[0] = p_az_s[-1] - np.float32(360.0)
+                        p_ext[1:-1] = p_az_s
+                        p_ext[-1] = p_az_s[0] + np.float32(360.0)
+                        ri = np.searchsorted(p_ext, az)
+                        li = np.clip(ri - 1, 0, n_p + 1)
+                        ri = np.clip(ri, 0, n_p + 1)
+                        use_r = (p_ext[ri] - az) < (az - p_ext[li])
+                        p_ray = (np.where(use_r, ri, li) - 1) % n_p
+                        matched_cc = p_cc_s[p_ray]
+                        if matched_cc.shape == sub_v.fields["velocity"]["data"].shape:
+                            sub_v.add_field(
+                                "cross_correlation_ratio",
+                                {"data": np.ma.masked_invalid(matched_cc)},
+                                replace_existing=True,
+                            )
+                            valid_cc_cnt = int(np.sum(np.isfinite(matched_cc)))
+
+                gf_v = pyart.filters.GateFilter(sub_v)
                 if "reflectivity" in sub_v.fields:
-                    gf_v.exclude_below("reflectivity", 5.0)
-                # Only run region-based dealiasing when real meteorological echoes exist (>= 250 gated pixels)
-                if int(np.sum(gf_v.gate_included)) >= 250:
+                    # Exclude masked & weak clear-air reflectivity (< 12 dBZ) so birds/clutter cannot trigger Nyquist flips
+                    gf_v.exclude_below("reflectivity", 12.0, exclude_masked=True)
+                if valid_cc_cnt > 0:
+                    # Paired surveillance CC is populated on split-cut tilts -> require real hydrometeors (CC >= 0.78)
+                    gf_v.exclude_below("cross_correlation_ratio", 0.78, exclude_masked=True)
+                # Always protect supercell storm cores & Tornado Debris Signatures (TDS: Z >= 38 dBZ, CC 0.25-0.65)
+                if "reflectivity" in sub_v.fields:
+                    gf_v.include_above("reflectivity", 38.0)
+                # Exclude invalid/masked velocity gates LAST so include_above never re-includes missing velocities
+                gf_v.exclude_invalid("velocity")
+
+                # Gate dealiasing on genuine contiguous precipitation/storm echoes (prevents clear-air mountain/tower
+                # clutter from stacking multi-Nyquist 150-300 kt false wraps on dry days!)
+                v_arr_check = sub_v.fields["velocity"]["data"]
+                v_ok = (~np.ma.getmaskarray(v_arr_check)) if np.ma.isMaskedArray(v_arr_check) else np.isfinite(v_arr_check)
+                has_precip_echo = False
+                if "reflectivity" in sub_v.fields and valid_cc_cnt > 0:
+                    z_chk = sub_v.fields["reflectivity"]["data"]
+                    z_chk_f = z_chk.filled(np.nan) if np.ma.isMaskedArray(z_chk) else np.asarray(z_chk, dtype=np.float32)
+                    c_chk = sub_v.fields["cross_correlation_ratio"]["data"]
+                    c_chk_f = c_chk.filled(np.nan) if np.ma.isMaskedArray(c_chk) else np.asarray(c_chk, dtype=np.float32)
+                    met_20 = int(np.sum(v_ok & np.isfinite(z_chk_f) & (z_chk_f >= 20.0) & np.isfinite(c_chk_f) & (c_chk_f >= 0.85)))
+                    met_35 = int(np.sum(v_ok & np.isfinite(z_chk_f) & (z_chk_f >= 35.0) & np.isfinite(c_chk_f) & (c_chk_f >= 0.85)))
+                    has_precip_echo = (met_20 >= 600) or (met_35 >= 80)
+                elif int(np.sum(gf_v.gate_included)) >= 1200:
+                    has_precip_echo = True
+
+                if has_precip_echo and int(np.sum(gf_v.gate_included)) >= 250:
                     dealiased = pyart.correct.dealias_region_based(
                         sub_v, vel_field="velocity", gatefilter=gf_v, keep_original=True
                     )
-                    raw = dealiased["data"]
+                    d_arr = dealiased["data"]
+                    # Reject single-pixel multi-Nyquist runaway spikes (> 82 m/s ≈ 160 kt) back to raw_v
+                    d_f = d_arr.filled(np.nan) if np.ma.isMaskedArray(d_arr) else np.asarray(d_arr, dtype=np.float32)
+                    r_f = raw_v.filled(np.nan) if np.ma.isMaskedArray(raw_v) else np.asarray(raw_v, dtype=np.float32)
+                    raw = np.ma.masked_invalid(np.where(np.isfinite(d_f) & (np.abs(d_f) <= 82.0), d_f, r_f))
                 else:
                     raw = raw_v
             except Exception:

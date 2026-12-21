@@ -3306,8 +3306,11 @@ pub async fn fetch_nws_spatial_precip_backup(
             "sleet" => (tot_ice * 0.6 + tot_snow * 0.2).max(0.0),
             _ => tot_all,
         };
-        // Never emit warm-rain PoP on Snow/Ice/Sleet tabs when winter accumulations are zero!
-        let prob_pct = if matches!(precip_type, "snow" | "ice" | "sleet") && selected < 0.01 {
+        // Never emit warm-rain PoP on Snow/Ice/Sleet tabs when winter accumulations are zero,
+        // and never leak pure-snow/ice PoP onto the Rain tab when liquid rain is zero!
+        let prob_pct = if (matches!(precip_type, "snow" | "ice" | "sleet") && selected < 0.01)
+            || (precip_type == "rain" && tot_rain < 0.01 && (tot_snow >= 0.05 || tot_ice >= 0.01))
+        {
             0
         } else {
             raw_pop

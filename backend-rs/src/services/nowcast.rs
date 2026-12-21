@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 const NOWCAST_CACHE_KEY: &str = "ar_radar_nowcast:v1";
-const NOWCAST_TTL_SECS: i64 = 480; // 8 minutes (matches MRMS/NEXRAD cadence cleanly)
+const NOWCAST_TTL_SECS: i64 = 280; // 4m40s (<300s live refresher interval to avoid phase-slip skips)
 
 static NOWCAST_SEM: OnceLock<Semaphore> = OnceLock::new();
 
@@ -86,7 +86,7 @@ pub struct NowcastResponse {
 }
 
 impl NowcastResponse {
-    /// Builds a concise, plain-English 0–2 hr AI radar nowcast fact string for `heeler-met:14b-v3`
+    /// Builds a concise, plain-English 0–2 hr AI radar nowcast fact string for `heeler-met:14b-v4`
     /// prompts ONLY when meaningful rain or storm echoes (>= 30 dBZ) are present or projected over
     /// Arkansas. Returns `None` during quiet skies so the LLM never invents phantom storm chatter.
     pub fn ai_nowcast_note(&self) -> Option<String> {
@@ -233,6 +233,20 @@ pub struct NowcastHourlySample {
 /// (`slot_start_utc` .. `slot_start_utc + 60m`) using UK Met Office IMPROVER neighborhood
 /// exceedance probability (`NEP`, 16 km radius) so convective cells don't miss towns by 5 miles.
 /// Returns `None` if the raster is absent, stale (>25 min old), or outside the 0–135 min horizon.
+/// Returns exact clock-aligned 15-minute nowcast step offsets (0..=120) falling strictly inside
+/// `[start_min, end_min)` relative to `scan_ts`, guaranteeing Hour 0 ALWAYS includes `step = 0`
+/// across all 60 minutes (`:00..:59`) and Hour +1 ALWAYS receives 4 non-overlapping steps!
+pub fn select_nowcast_steps_for_hour(start_min: i64, end_min: i64) -> Vec<i64> {
+    let lead_mid_min = (start_min + end_min) as f64 * 0.5;
+    if lead_mid_min < -32.0 || lead_mid_min > 135.0 {
+        return Vec::new();
+    }
+    [0i64, 15, 30, 45, 60, 75, 90, 105, 120]
+        .into_iter()
+        .filter(|&step| step >= start_min && step < end_min)
+        .collect()
+}
+
 pub fn sample_nowcast_hourly_window(
     lat: f64,
     lon: f64,
@@ -250,7 +264,8 @@ pub fn sample_nowcast_hourly_window(
     let start_min = (slot_start_utc - scan_ts).num_minutes();
     let end_min = start_min + 60;
     let lead_mid_min = (start_min + end_min) as f64 * 0.5;
-    if lead_mid_min < -20.0 || lead_mid_min > 135.0 {
+    let steps = select_nowcast_steps_for_hour(start_min, end_min);
+    if steps.is_empty() {
         return None;
     }
 
@@ -261,12 +276,7 @@ pub fn sample_nowcast_hourly_window(
     let mut qpf_sum = 0.0_f64;
     let mut step_hits = 0usize;
 
-    // Strict half-open `[start_min - 7, end_min - 7)` window: maps exactly 4 non-overlapping 15-min steps
-    // per 60-min hour (e.g. [0,15,30,45] then [60,75,90,105]) with ZERO boundary double-counting at +60m!
-    for step in [0, 15, 30, 45, 60, 75, 90, 105, 120] {
-        if step < start_min - 7 || step >= end_min - 7 {
-            continue;
-        }
+    for step in steps {
         let dbz_layer = format!("f:{:03}:dbz", step);
         if let Some((mx, _mean, nep)) =
             b.sample_neighborhood_stats(&dbz_layer, lat, lon, 16.0, 20.0)
@@ -641,5 +651,39 @@ mod tests {
         assert!((w75 - 0.425).abs() < 0.01, "midpoint cosine weight expected ~0.425, got {}", w75);
         assert_eq!(improver_nowcast_weight(125.0), 0.0);
         assert_eq!(improver_nowcast_weight(180.0), 0.0);
+    }
+
+    #[test]
+    fn clock_aligned_nowcast_window_covers_all_60_minutes_without_blackout() {
+        // Exhaustively verify every minute `:00`..`:59` of an hour:
+        // Hour 0 (`-minute`..`60-minute`) MUST ALWAYS have >= 1 step (fixes the `:51..:59` 9-minute blackout!),
+        // and Hour +1 (`60-minute`..`120-minute`) MUST ALWAYS have exact 4 non-overlapping 15-min steps!
+        for minute in 0..60_i64 {
+            let h0_start = -minute;
+            let h0_end = 60 - minute;
+            let h1_start = 60 - minute;
+            let h1_end = 120 - minute;
+
+            let s0 = select_nowcast_steps_for_hour(h0_start, h0_end);
+            let s1 = select_nowcast_steps_for_hour(h1_start, h1_end);
+
+            assert!(
+                !s0.is_empty(),
+                "Hour 0 at :{minute:02} must never black out (got empty steps for [{h0_start}, {h0_end}))"
+            );
+            assert_eq!(
+                s1.len(),
+                4,
+                "Hour +1 at :{minute:02} must cover exact 4 quarter-hour steps (got {:?})",
+                s1
+            );
+            // Zero overlap between Hour 0 and Hour +1 steps
+            for step in &s0 {
+                assert!(
+                    !s1.contains(step),
+                    "Hour 0 and Hour +1 overlapped on step {step} at :{minute:02}"
+                );
+            }
+        }
     }
 }

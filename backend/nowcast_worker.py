@@ -337,38 +337,39 @@ def _list_mrms_s3_recent(prod_dir: str, fname_re: re.Pattern, lookback_min: int 
     start_utc = now_utc - timedelta(minutes=lookback_min)
     days = sorted({start_utc.strftime("%Y%m%d"), now_utc.strftime("%Y%m%d")})
     out: list[tuple[datetime, str, str]] = []
-    sess = requests.Session()
-    sess.headers.update({"User-Agent": "HeelerWeatherNetwork/1.0 (+https://heelerwn.com)"})
-    for ymd in days:
-        prefix = f"CONUS/{prod_dir}/{ymd}/"
-        url = f"{MRMS_S3_BASE}/?list-type=2&prefix={prefix}"
-        if ymd == start_utc.strftime("%Y%m%d"):
-            after_key = f"{prefix}MRMS_{prod_dir}_{start_utc.strftime('%Y%m%d-%H%M%S')}.grib2.gz"
-            url += f"&start-after={after_key}"
-        r = sess.get(url, timeout=8)
-        r.raise_for_status()
-        raw_xml = r.content
-        if len(raw_xml) > 4 * 1024 * 1024 or b"<!DOCTYPE" in raw_xml[:4096].upper() or b"<!ENTITY" in raw_xml[:4096].upper():
-            continue
-        root = ET.fromstring(raw_xml)
-        for c in root.findall("s3:Contents", _S3_NS):
-            k_el = c.find("s3:Key", _S3_NS)
-            if k_el is None or not k_el.text:
+    with requests.Session() as sess:
+        sess.headers.update({"User-Agent": "HeelerWeatherNetwork/1.0 (+https://heelerwn.com)"})
+        for ymd in days:
+            prefix = f"CONUS/{prod_dir}/{ymd}/"
+            url = f"{MRMS_S3_BASE}/?list-type=2&prefix={prefix}"
+            if ymd == start_utc.strftime("%Y%m%d"):
+                after_key = f"{prefix}MRMS_{prod_dir}_{start_utc.strftime('%Y%m%d-%H%M%S')}.grib2.gz"
+                url += f"&start-after={after_key}"
+            r = sess.get(url, timeout=8)
+            r.raise_for_status()
+            raw_xml = r.content
+            if len(raw_xml) > 4 * 1024 * 1024 or b"<!DOCTYPE" in raw_xml[:4096].upper() or b"<!ENTITY" in raw_xml[:4096].upper():
                 continue
-            key = k_el.text
-            m = fname_re.search(key)
-            if m:
-                fname, d_s, t_s = m.groups()
-                dt_v = datetime.strptime(f"{d_s}{t_s}", "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
-                out.append((dt_v, fname, f"{MRMS_S3_BASE}/{key}"))
+            root = ET.fromstring(raw_xml)
+            for c in root.findall("s3:Contents", _S3_NS):
+                k_el = c.find("s3:Key", _S3_NS)
+                if k_el is None or not k_el.text:
+                    continue
+                key = k_el.text
+                m = fname_re.search(key)
+                if m:
+                    fname, d_s, t_s = m.groups()
+                    dt_v = datetime.strptime(f"{d_s}{t_s}", "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+                    out.append((dt_v, fname, f"{MRMS_S3_BASE}/{key}"))
     out.sort(key=lambda x: x[0])
     return out
 
 
 def _load_or_cache_npy(cache_dir: Path | None, cache_name: str, fetch_fn) -> np.ndarray:
-    """Atomic 256×256 float32 on-disk frame cache (cuts repeated 15-min MRMS/GOES decodes by 75%!)."""
+    """Atomic, thread-safe 256×256 float32 on-disk frame cache (sanitized keys + clean temp unlink)."""
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", cache_name)
     if cache_dir is not None:
-        cpath = cache_dir / f"{cache_name}.npy"
+        cpath = cache_dir / f"{safe_name}.npy"
         if cpath.exists():
             try:
                 arr = np.load(cpath)
@@ -381,12 +382,15 @@ def _load_or_cache_npy(cache_dir: Path | None, cache_name: str, fetch_fn) -> np.
                     pass
     arr = fetch_fn()
     if cache_dir is not None:
+        tmp = cache_dir / f".{safe_name}.{os.getpid()}.{threading.get_ident()}.tmp.npy"
         try:
-            tmp = cache_dir / f".{cache_name}.{os.getpid()}.tmp.npy"
             np.save(tmp, arr.astype(np.float32, copy=False))
-            os.replace(tmp, cache_dir / f"{cache_name}.npy")
+            os.replace(tmp, cache_dir / f"{safe_name}.npy")
         except Exception:
-            pass
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
     return arr
 
 
@@ -516,8 +520,10 @@ def fetch_live_mrms_4frames(frame_cache_dir: Path | None = None) -> tuple[list[n
     if age_s > 30 * 60:
         raise RuntimeError(f"Live MRMS RALA feed is stale ({age_s / 60:.1f} min old); falling back to IEM")
 
-    # Pick scan closest to latest_dt - 45m, -30m, -15m, 0m and verify no duplicated/missing time slots
-    targets = [latest_dt - timedelta(minutes=m) for m in (45, 30, 15, 0)]
+    # Snap the 3 historical MRMS targets (-45m, -30m, -15m) to 5-minute clock boundaries so consecutive
+    # 5-min nowcast cycles achieve ~75% RALA .npy cache hits while keeping the freshest 2-min live scan at t=0!
+    anchor_5m = latest_dt.replace(minute=(latest_dt.minute // 5) * 5, second=0, microsecond=0)
+    targets = [anchor_5m - timedelta(minutes=45), anchor_5m - timedelta(minutes=30), anchor_5m - timedelta(minutes=15), latest_dt]
     chosen: list[tuple[str, str]] = []
     seen_names: set[str] = set()
     for t in targets:
@@ -528,22 +534,22 @@ def fetch_live_mrms_4frames(frame_cache_dir: Path | None = None) -> tuple[list[n
         chosen.append((best[1], best[2]))
 
     _ecc_lock = threading.Lock()
-    sess = requests.Session()
-    sess.headers.update({"User-Agent": "HeelerWeatherNetwork/1.0 (+https://heelerwn.com)"})
+    with requests.Session() as sess:
+        sess.headers.update({"User-Agent": "HeelerWeatherNetwork/1.0 (+https://heelerwn.com)"})
 
-    def dl(pair: tuple[str, str]) -> np.ndarray:
-        fname, url = pair
+        def dl(pair: tuple[str, str]) -> np.ndarray:
+            fname, url = pair
 
-        def _fetch():
-            resp = sess.get(url, timeout=20)
-            resp.raise_for_status()
-            with _ecc_lock:
-                return decode_mrms_grib2_gz(resp.content)
+            def _fetch():
+                resp = sess.get(url, timeout=20)
+                resp.raise_for_status()
+                with _ecc_lock:
+                    return decode_mrms_grib2_gz(resp.content)
 
-        return _load_or_cache_npy(frame_cache_dir, f"rala_{fname}", _fetch)
+            return _load_or_cache_npy(frame_cache_dir, f"rala_{fname}", _fetch)
 
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        frames = list(ex.map(dl, chosen))
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            frames = list(ex.map(dl, chosen))
     return frames, latest_dt, src_tag
 
 
@@ -582,33 +588,35 @@ def mercator_y(lat_deg: float) -> float:
     return math.log(math.tan(math.pi / 4.0 + rad / 2.0))
 
 
-def render_web_mercator_png(dbz_256: np.ndarray, out_path: Path):
-    """Project `256×256` equirectangular dBZ array cleanly into Web-Mercator transparent NWS RGBA PNG."""
+def _build_mercator_lut():
     y_n = mercator_y(DISP_NORTH)
     y_s = mercator_y(DISP_SOUTH)
     ys = np.linspace(y_n, y_s, DISP_H, dtype=np.float64)
     lats = np.degrees(2.0 * np.arctan(np.exp(ys)) - math.pi / 2.0)
     lons = np.linspace(DISP_WEST, DISP_EAST, DISP_W, dtype=np.float64)
-
-    # Bilinear sample from [LAT_MAX..LAT_MIN, LON_MIN..LON_MAX] 256×256 grid
     rf = np.clip((LAT_MAX - lats) / (LAT_MAX - LAT_MIN) * (GRID_SIZE - 1), 0.0, GRID_SIZE - 1.001)
     cf = np.clip((lons - LON_MIN) / (LON_MAX - LON_MIN) * (GRID_SIZE - 1), 0.0, GRID_SIZE - 1.001)
     r0 = np.floor(rf).astype(np.int32)
     c0 = np.floor(cf).astype(np.int32)
     dr = (rf - r0)[:, None].astype(np.float32)
     dc = (cf - c0)[None, :].astype(np.float32)
+    return r0[:, None], c0[None, :], dr, dc
 
-    v00 = dbz_256[r0[:, None], c0[None, :]]
-    v01 = dbz_256[r0[:, None], c0[None, :] + 1]
-    v10 = dbz_256[r0[:, None] + 1, c0[None, :]]
-    v11 = dbz_256[r0[:, None] + 1, c0[None, :] + 1]
+
+def render_web_mercator_png(dbz_256: np.ndarray, out_path: Path, merc_lut=None):
+    """Project `256×256` equirectangular dBZ array cleanly into Web-Mercator transparent NWS RGBA PNG."""
+    r0_col, c0_row, dr, dc = merc_lut if merc_lut is not None else _build_mercator_lut()
+    v00 = dbz_256[r0_col, c0_row]
+    v01 = dbz_256[r0_col, c0_row + 1]
+    v10 = dbz_256[r0_col + 1, c0_row]
+    v11 = dbz_256[r0_col + 1, c0_row + 1]
     sampled = (v00 * (1.0 - dc) + v01 * dc) * (1.0 - dr) + (v10 * (1.0 - dc) + v11 * dc) * dr
 
     idx = np.clip(np.rint(sampled * (255.0 / DBZ_MAX)), 0, 255).astype(np.uint8)
     rgba = NWS_LUT[idx]
-    tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.tmp.png"
+    tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.{threading.get_ident()}.tmp.png"
     try:
-        Image.fromarray(rgba, mode="RGBA").save(tmp_path, format="PNG", optimize=True)
+        Image.fromarray(rgba, mode="RGBA").save(tmp_path, format="PNG", compress_level=1)
         os.replace(tmp_path, out_path)
     except Exception:
         try:
@@ -658,176 +666,237 @@ def format_ct_time(dt_utc: datetime) -> str:
     return f"{hr12}:{ct.minute:02d} {ampm} {tz_lbl}"
 
 
-def fetch_live_goes_4frames(base_dt: datetime, cache_dir: Path) -> tuple[np.ndarray, np.ndarray, bool]:
+def fetch_live_goes_4frames(
+    base_dt: datetime,
+    cache_dir: Path,
+    frame_cache_dir: Path | None = None,
+) -> tuple[np.ndarray, np.ndarray, bool]:
     """
     Fetch the 4 live 15-minute GOES-19 Band 13 Clean IR + GLM Total Lightning grids aligned
     to `(base_dt - 45m, base_dt - 30m, base_dt - 15m, base_dt)` on the exact 256×256 MRMS grid.
-    Matches `build_ar_goes_dataset.py` 1-to-1 mathematically! Returns `(ir_4, glm_4, ok)`.
+    Caches each projected 256×256 IR & GLM frame on disk (cutting consecutive S3 egress ~75-100%!).
     """
     goes_base = "https://noaa-goes19.s3.amazonaws.com"
     ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
     ts_re = re.compile(r"_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})")
-    sess = requests.Session()
-    sess.headers.update({"User-Agent": "HeelerWeatherNetwork/1.0 (+https://heelerwn.com)"})
+    with requests.Session() as sess:
+        sess.headers.update({"User-Agent": "HeelerWeatherNetwork/1.0 (+https://heelerwn.com)"})
 
-    def _parse_ts(k: str) -> float | None:
-        m = ts_re.search(k)
-        if not m:
-            return None
-        yr, doy, hh, mm, ss = (int(v) for v in m.groups())
-        return (datetime(yr, 1, 1, tzinfo=timezone.utc) + timedelta(days=doy - 1, hours=hh, minutes=mm, seconds=ss)).timestamp()
+        def _parse_ts(k: str) -> float | None:
+            m = ts_re.search(k)
+            if not m:
+                return None
+            yr, doy, hh, mm, ss = (int(v) for v in m.groups())
+            return (datetime(yr, 1, 1, tzinfo=timezone.utc) + timedelta(days=doy - 1, hours=hh, minutes=mm, seconds=ss)).timestamp()
 
-    hours = sorted({(base_dt - timedelta(minutes=m)).replace(minute=0, second=0, microsecond=0) for m in (0, 60)})
-    c13_all: list[tuple[float, str]] = []
-    glm_all: list[tuple[float, str]] = []
+        # Only list hour - 1 when lookback (-45m - 10m GLM = -55m) crosses into the prior UTC hour!
+        mins_lookback = (0,) if base_dt.minute >= 55 else (0, 60)
+        hours = sorted({(base_dt - timedelta(minutes=m)).replace(minute=0, second=0, microsecond=0) for m in mins_lookback})
+        c13_all: list[tuple[float, str]] = []
+        glm_all: list[tuple[float, str]] = []
 
-    def _list_goes_prefix(args: tuple[str, datetime, tuple[str, ...]]) -> tuple[str, list[tuple[float, str]]]:
-        prod, hdt, filts = args
-        prefix = f"{prod}/{hdt.year}/{hdt.timetuple().tm_yday:03d}/{hdt.hour:02d}/"
-        found: list[tuple[float, str]] = []
-        try:
-            r = sess.get(f"{goes_base}/?list-type=2&prefix={prefix}", timeout=8)
-            r.raise_for_status()
-            raw_xml = r.content
-            if len(raw_xml) > 4 * 1024 * 1024 or b"<!DOCTYPE" in raw_xml[:4096].upper() or b"<!ENTITY" in raw_xml[:4096].upper():
-                return prod, found
-            root = ET.fromstring(raw_xml)
-            for c in root.findall("s3:Contents", ns):
-                k = c.find("s3:Key", ns)
-                if k is not None and k.text and (not filts or any(ft in k.text for ft in filts)):
-                    ts = _parse_ts(k.text)
-                    if ts is not None:
-                        found.append((ts, k.text))
-        except Exception:
-            pass
-        return prod, found
-
-    tasks = []
-    for hdt in hours:
-        tasks.append(("ABI-L2-CMIPC", hdt, ("M6C13", "M3C13", "M4C13")))
-        tasks.append(("GLM-L2-LCFA", hdt, ()))
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        for prod, found in ex.map(_list_goes_prefix, tasks):
-            if prod == "ABI-L2-CMIPC":
-                c13_all.extend(found)
-            else:
-                glm_all.extend(found)
-
-    if not c13_all:
-        return np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), False
-
-    c13_all.sort()
-    glm_all.sort()
-    c13_ts = np.array([t for t, _ in c13_all], dtype=np.float64)
-    glm_ts = np.array([t for t, _ in glm_all], dtype=np.float64)
-    targets = [(base_dt - timedelta(minutes=15 * (IN_STEPS - 1 - i))).timestamp() for i in range(IN_STEPS)]
-
-    c13_keys = []
-    glm_slot_keys = []
-    for t_want in targets:
-        idx = int(np.searchsorted(c13_ts, t_want))
-        best_i = min((c for c in (idx - 1, idx) if 0 <= c < len(c13_ts)), key=lambda c: abs(c13_ts[c] - t_want))
-        if abs(c13_ts[best_i] - t_want) > 900.0:
-            return np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), False
-        c13_keys.append(c13_all[best_i][1])
-
-        picked = []
-        if len(glm_ts) > 0:
-            for off in (-600.0, -300.0, 0.0):
-                tw = t_want + off
-                gi = int(np.searchsorted(glm_ts, tw))
-                cands = [c for c in (gi - 1, gi) if 0 <= c < len(glm_ts)]
-                if cands:
-                    bi = min(cands, key=lambda c: abs(glm_ts[c] - tw))
-                    if abs(glm_ts[bi] - tw) <= 120.0:
-                        picked.append(glm_all[bi][1])
-        glm_slot_keys.append(picked)
-
-    def _dl(key: str) -> bytes | None:
-        try:
-            r = sess.get(f"{goes_base}/{key}", timeout=12)
-            return r.content if r.status_code == 200 else None
-        except Exception:
-            return None
-
-    # Parallel download all 4 IR + up to 12 GLM files
-    with ThreadPoolExecutor(max_workers=12) as ex:
-        ir_futs = [ex.submit(_dl, k) for k in c13_keys]
-        glm_futs = [[ex.submit(_dl, k) for k in ks] for ks in glm_slot_keys]
-        ir_raws = [f.result() for f in ir_futs]
-        glm_raws = [[f.result() for f in fl] for fl in glm_futs]
-
-    if any(r is None for r in ir_raws):
-        return np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), False
-
-    # Load or build cached GOES-19 -> 256×256 MRMS grid LUT
-    lut_path = cache_dir / "goes_mrms256_lut_v1.npz"
-    rel_r = rel_c = r0 = r1 = c0 = c1 = None
-    if lut_path.exists():
-        try:
-            with np.load(lut_path) as z:
-                rel_r, rel_c = z["rel_r"].copy(), z["rel_c"].copy()
-                r0, r1, c0, c1 = int(z["r0"]), int(z["r1"]), int(z["c0"]), int(z["c1"])
-        except Exception:
+        def _list_goes_prefix(args: tuple[str, datetime, tuple[str, ...]]) -> tuple[str, list[tuple[float, str]]]:
+            prod, hdt, filts = args
+            prefix = f"{prod}/{hdt.year}/{hdt.timetuple().tm_yday:03d}/{hdt.hour:02d}/"
+            found: list[tuple[float, str]] = []
             try:
-                lut_path.unlink()
-            except OSError:
-                pass
-            rel_r = rel_c = r0 = r1 = c0 = c1 = None
-
-    ir_arr = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
-    for i, raw in enumerate(ir_raws):
-        with netCDF4.Dataset(f"ir_{i}.nc", memory=raw) as ds:
-            if rel_r is None:
-                x_arr = np.asarray(ds.variables["x"][:], dtype=np.float64)
-                y_arr = np.asarray(ds.variables["y"][:], dtype=np.float64)
-                proj = ds.variables["goes_imager_projection"]
-                h = float(proj.getncattr("perspective_point_height"))
-                a = float(proj.getncattr("semi_major_axis"))
-                b = float(proj.getncattr("semi_minor_axis"))
-                lon0 = math.radians(float(proj.getncattr("longitude_of_projection_origin")))
-                H = h + a
-                e2 = 1.0 - (b * b) / (a * a)
-                lats = np.linspace(LAT_MAX, LAT_MIN, GRID_SIZE, dtype=np.float64)
-                lons = np.linspace(LON_MIN, LON_MAX, GRID_SIZE, dtype=np.float64)
-                lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
-                phi_c = np.arctan((b * b / (a * a)) * np.tan(np.deg2rad(lat2d)))
-                r_c = b / np.sqrt(1.0 - e2 * (np.cos(phi_c) ** 2))
-                sx = H - r_c * np.cos(phi_c) * np.cos(np.deg2rad(lon2d) - lon0)
-                sy = -r_c * np.cos(phi_c) * np.sin(np.deg2rad(lon2d) - lon0)
-                sz = r_c * np.sin(phi_c)
-                denom = np.sqrt(sx * sx + sy * sy + sz * sz)
-                xr, yr = np.arcsin(-sy / denom), np.arctan(sz / sx)
-                cols = np.clip(np.rint((xr - float(x_arr[0])) / float(x_arr[1] - x_arr[0])).astype(np.int32), 0, len(x_arr) - 1)
-                rows = np.clip(np.rint((yr - float(y_arr[0])) / float(y_arr[1] - y_arr[0])).astype(np.int32), 0, len(y_arr) - 1)
-                r0, r1, c0, c1 = int(rows.min()), int(rows.max()) + 1, int(cols.min()), int(cols.max()) + 1
-                rel_r, rel_c = rows - r0, cols - c0
-                tmp = cache_dir / f".goes_mrms256_lut_{os.getpid()}.npz"
-                np.savez_compressed(tmp, rel_r=rel_r, rel_c=rel_c, r0=r0, r1=r1, c0=c0, c1=c1)
-                os.replace(tmp, lut_path)
-            sub = np.ma.filled(ds.variables["CMI"][r0:r1, c0:c1], np.nan).astype(np.float32) - 273.15
-            grid_c = sub[rel_r, rel_c]
-            ir_arr[i] = np.clip((20.0 - np.nan_to_num(grid_c, nan=20.0)) / 100.0, 0.0, 1.0)
-
-    glm_arr = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
-    for i, raws in enumerate(glm_raws):
-        counts = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
-        for raw in raws:
-            if not raw:
-                continue
-            try:
-                with netCDF4.Dataset(f"glm_{i}.nc", memory=raw) as ds:
-                    fl_lat = np.asarray(ds.variables["flash_lat"][:], dtype=np.float32)
-                    fl_lon = np.asarray(ds.variables["flash_lon"][:], dtype=np.float32)
-                m = (fl_lat >= LAT_MIN) & (fl_lat <= LAT_MAX) & (fl_lon >= LON_MIN) & (fl_lon <= LON_MAX)
-                if np.any(m):
-                    rr = np.clip(((LAT_MAX - fl_lat[m]) / (LAT_MAX - LAT_MIN) * (GRID_SIZE - 1)).astype(np.int32), 0, GRID_SIZE - 1)
-                    cc = np.clip(((fl_lon[m] - LON_MIN) / (LON_MAX - LON_MIN) * (GRID_SIZE - 1)).astype(np.int32), 0, GRID_SIZE - 1)
-                    np.add.at(counts, (rr, cc), 1.0)
+                r = sess.get(f"{goes_base}/?list-type=2&prefix={prefix}", timeout=8)
+                r.raise_for_status()
+                raw_xml = r.content
+                if len(raw_xml) > 4 * 1024 * 1024 or b"<!DOCTYPE" in raw_xml[:4096].upper() or b"<!ENTITY" in raw_xml[:4096].upper():
+                    return prod, found
+                root = ET.fromstring(raw_xml)
+                for c in root.findall("s3:Contents", ns):
+                    k = c.find("s3:Key", ns)
+                    if k is not None and k.text and (not filts or any(ft in k.text for ft in filts)):
+                        ts = _parse_ts(k.text)
+                        if ts is not None:
+                            found.append((ts, k.text))
             except Exception:
+                pass
+            return prod, found
+
+        tasks = []
+        for hdt in hours:
+            tasks.append(("ABI-L2-CMIPC", hdt, ("M6C13", "M3C13", "M4C13")))
+            tasks.append(("GLM-L2-LCFA", hdt, ()))
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for prod, found in ex.map(_list_goes_prefix, tasks):
+                if prod == "ABI-L2-CMIPC":
+                    c13_all.extend(found)
+                else:
+                    glm_all.extend(found)
+
+        if not c13_all:
+            return np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), False
+
+        c13_all.sort()
+        glm_all.sort()
+        c13_ts = np.array([t for t, _ in c13_all], dtype=np.float64)
+        glm_ts = np.array([t for t, _ in glm_all], dtype=np.float64)
+        anchor_5m = base_dt.replace(minute=(base_dt.minute // 5) * 5, second=0, microsecond=0)
+        targets = [
+            (anchor_5m - timedelta(minutes=45)).timestamp(),
+            (anchor_5m - timedelta(minutes=30)).timestamp(),
+            (anchor_5m - timedelta(minutes=15)).timestamp(),
+            base_dt.timestamp(),
+        ]
+
+        c13_keys = []
+        glm_slot_keys = []
+        for t_want in targets:
+            idx = int(np.searchsorted(c13_ts, t_want))
+            best_i = min((c for c in (idx - 1, idx) if 0 <= c < len(c13_ts)), key=lambda c: abs(c13_ts[c] - t_want))
+            if abs(c13_ts[best_i] - t_want) > 900.0:
+                return np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), False
+            c13_keys.append(c13_all[best_i][1])
+
+            picked = []
+            if len(glm_ts) > 0:
+                for off in (-600.0, -300.0, 0.0):
+                    tw = t_want + off
+                    gi = int(np.searchsorted(glm_ts, tw))
+                    cands = [c for c in (gi - 1, gi) if 0 <= c < len(glm_ts)]
+                    if cands:
+                        bi = min(cands, key=lambda c: abs(glm_ts[c] - tw))
+                        if abs(glm_ts[bi] - tw) <= 120.0:
+                            picked.append(glm_all[bi][1])
+            glm_slot_keys.append(picked)
+
+        # Check on-disk 256×256 frame cache FIRST so cached GOES-19 IR & GLM slots incur ZERO S3 download or NetCDF decode!
+        ir_cache_names = [f"goes_ir_{Path(k).name}" for k in c13_keys]
+        glm_cache_names = [
+            f"goes_glm_{hashlib.sha1('|'.join(ks).encode()).hexdigest()[:14]}" if ks else "goes_glm_empty"
+            for ks in glm_slot_keys
+        ]
+
+        def _try_cached(cname: str) -> np.ndarray | None:
+            if frame_cache_dir is None:
+                return None
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", cname)
+            cp = frame_cache_dir / f"{safe}.npy"
+            if cp.exists():
+                try:
+                    a = np.load(cp)
+                    if a.shape == (GRID_SIZE, GRID_SIZE):
+                        return a.astype(np.float32, copy=False)
+                except Exception:
+                    try:
+                        cp.unlink()
+                    except OSError:
+                        pass
+            return None
+
+        ir_cached = [_try_cached(cn) for cn in ir_cache_names]
+        glm_cached = [
+            (np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32) if not ks else _try_cached(cn))
+            for ks, cn in zip(glm_slot_keys, glm_cache_names)
+        ]
+
+        def _dl(key: str) -> bytes | None:
+            try:
+                r = sess.get(f"{goes_base}/{key}", timeout=12)
+                return r.content if r.status_code == 200 else None
+            except Exception:
+                return None
+
+        # Only download NetCDF files for cache-missed slots!
+        ir_raws: list[bytes | None] = [None] * IN_STEPS
+        glm_raws: list[list[bytes | None]] = [[] for _ in range(IN_STEPS)]
+        need_any_dl = any(x is None for x in ir_cached) or any(x is None for x in glm_cached)
+        if need_any_dl:
+            with ThreadPoolExecutor(max_workers=12) as ex:
+                ir_futs = {i: ex.submit(_dl, c13_keys[i]) for i in range(IN_STEPS) if ir_cached[i] is None}
+                glm_futs = {
+                    i: [ex.submit(_dl, k) for k in glm_slot_keys[i]]
+                    for i in range(IN_STEPS)
+                    if glm_cached[i] is None
+                }
+                for i, fut in ir_futs.items():
+                    ir_raws[i] = fut.result()
+                for i, fl in glm_futs.items():
+                    glm_raws[i] = [f.result() for f in fl]
+
+        if any(ir_cached[i] is None and ir_raws[i] is None for i in range(IN_STEPS)):
+            return np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32), False
+
+        # Load or build cached GOES-19 -> 256×256 MRMS grid LUT only if at least 1 IR frame missed cache
+        lut_path = cache_dir / "goes_mrms256_lut_v1.npz"
+        rel_r = rel_c = r0 = r1 = c0 = c1 = None
+        if any(x is None for x in ir_cached) and lut_path.exists():
+            try:
+                with np.load(lut_path) as z:
+                    rel_r, rel_c = z["rel_r"].copy(), z["rel_c"].copy()
+                    r0, r1, c0, c1 = int(z["r0"]), int(z["r1"]), int(z["c0"]), int(z["c1"])
+            except Exception:
+                try:
+                    lut_path.unlink()
+                except OSError:
+                    pass
+                rel_r = rel_c = r0 = r1 = c0 = c1 = None
+
+        ir_arr = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+        for i in range(IN_STEPS):
+            if ir_cached[i] is not None:
+                ir_arr[i] = ir_cached[i]
                 continue
-        smooth = gaussian_filter(counts, sigma=1.5)
-        glm_arr[i] = np.clip(np.log1p(smooth * 6.0) / math.log1p(30.0), 0.0, 1.0)
+            raw = ir_raws[i]
+            with netCDF4.Dataset(f"ir_{i}.nc", memory=raw) as ds:
+                if rel_r is None:
+                    x_arr = np.asarray(ds.variables["x"][:], dtype=np.float64)
+                    y_arr = np.asarray(ds.variables["y"][:], dtype=np.float64)
+                    proj = ds.variables["goes_imager_projection"]
+                    h = float(proj.getncattr("perspective_point_height"))
+                    a = float(proj.getncattr("semi_major_axis"))
+                    b = float(proj.getncattr("semi_minor_axis"))
+                    lon0 = math.radians(float(proj.getncattr("longitude_of_projection_origin")))
+                    H = h + a
+                    e2 = 1.0 - (b * b) / (a * a)
+                    lats = np.linspace(LAT_MAX, LAT_MIN, GRID_SIZE, dtype=np.float64)
+                    lons = np.linspace(LON_MIN, LON_MAX, GRID_SIZE, dtype=np.float64)
+                    lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
+                    phi_c = np.arctan((b * b / (a * a)) * np.tan(np.deg2rad(lat2d)))
+                    r_c = b / np.sqrt(1.0 - e2 * (np.cos(phi_c) ** 2))
+                    sx = H - r_c * np.cos(phi_c) * np.cos(np.deg2rad(lon2d) - lon0)
+                    sy = -r_c * np.cos(phi_c) * np.sin(np.deg2rad(lon2d) - lon0)
+                    sz = r_c * np.sin(phi_c)
+                    denom = np.sqrt(sx * sx + sy * sy + sz * sz)
+                    xr, yr = np.arcsin(-sy / denom), np.arctan(sz / sx)
+                    cols = np.clip(np.rint((xr - float(x_arr[0])) / float(x_arr[1] - x_arr[0])).astype(np.int32), 0, len(x_arr) - 1)
+                    rows = np.clip(np.rint((yr - float(y_arr[0])) / float(y_arr[1] - y_arr[0])).astype(np.int32), 0, len(y_arr) - 1)
+                    r0, r1, c0, c1 = int(rows.min()), int(rows.max()) + 1, int(cols.min()), int(cols.max()) + 1
+                    rel_r, rel_c = rows - r0, cols - c0
+                    tmp = cache_dir / f".goes_mrms256_lut_{os.getpid()}.npz"
+                    np.savez_compressed(tmp, rel_r=rel_r, rel_c=rel_c, r0=r0, r1=r1, c0=c0, c1=c1)
+                    os.replace(tmp, lut_path)
+                sub = np.ma.filled(ds.variables["CMI"][r0:r1, c0:c1], np.nan).astype(np.float32) - 273.15
+                grid_c = sub[rel_r, rel_c]
+                grid_norm = np.clip((20.0 - np.nan_to_num(grid_c, nan=20.0)) / 100.0, 0.0, 1.0).astype(np.float32)
+                ir_arr[i] = _load_or_cache_npy(frame_cache_dir, ir_cache_names[i], lambda g=grid_norm: g)
+
+        glm_arr = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+        for i in range(IN_STEPS):
+            if glm_cached[i] is not None:
+                glm_arr[i] = glm_cached[i]
+                continue
+            counts = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
+            for raw in glm_raws[i]:
+                if not raw:
+                    continue
+                try:
+                    with netCDF4.Dataset(f"glm_{i}.nc", memory=raw) as ds:
+                        fl_lat = np.asarray(ds.variables["flash_lat"][:], dtype=np.float32)
+                        fl_lon = np.asarray(ds.variables["flash_lon"][:], dtype=np.float32)
+                    m = (fl_lat >= LAT_MIN) & (fl_lat <= LAT_MAX) & (fl_lon >= LON_MIN) & (fl_lon <= LON_MAX)
+                    if np.any(m):
+                        rr = np.clip(((LAT_MAX - fl_lat[m]) / (LAT_MAX - LAT_MIN) * (GRID_SIZE - 1)).astype(np.int32), 0, GRID_SIZE - 1)
+                        cc = np.clip(((fl_lon[m] - LON_MIN) / (LON_MAX - LON_MIN) * (GRID_SIZE - 1)).astype(np.int32), 0, GRID_SIZE - 1)
+                        np.add.at(counts, (rr, cc), 1.0)
+                except Exception:
+                    continue
+            smooth = gaussian_filter(counts, sigma=1.5)
+            g_norm = np.clip(np.log1p(smooth * 6.0) / math.log1p(30.0), 0.0, 1.0).astype(np.float32)
+            glm_arr[i] = _load_or_cache_npy(frame_cache_dir, glm_cache_names[i], lambda g=g_norm: g)
 
     return ir_arr, glm_arr, True
 
@@ -861,51 +930,47 @@ def main():
         print(f"[nowcast_worker] MRMS live fetch failed ({exc}), falling back to IEM N0Q", file=sys.stderr)
         frames_dbz, base_dt, source_lbl = fetch_iem_fallback_4frames()
 
-    # 2. Overlap GOES-19 IR/GLM + MRMS Dual-Pol PrecipRate fetches CONCURRENTLY with PyTorch checkpoint loading!
-    io_ex = ThreadPoolExecutor(max_workers=2)
-    pr_fut = io_ex.submit(fetch_live_mrms_precip_rate, base_dt, frame_cache_dir)
-    goes_fut = io_ex.submit(fetch_live_goes_4frames, base_dt, out_dir)
-
+    # 2. Load lightweight PyTorch checkpoint metadata FIRST (~28 ms) so we ONLY submit GOES-19
+    #    when the checkpoint actually uses it, and manage io_ex via deterministic context manager!
     torch.set_num_threads(min(12, os.cpu_count() or 8))
     ckpt = torch.load(args.model, map_location="cpu", weights_only=True)
     arch = str(ckpt.get("arch", "v1"))
     model_ver = int(ckpt.get("version", 1))
+    need_goes = arch in ("multi_sensor_ensemble_v3", "multi_sensor_residual_v2") and bool(ckpt.get("enabled", True))
 
-    x_in = np.stack([f / DBZ_MAX for f in frames_dbz], axis=0).astype(np.float32)  # [4, 256, 256]
-    dem_256 = load_dem_256(Path(args.dem))
-    ang = 2.0 * math.pi * (base_dt.timetuple().tm_yday / 365.25)
-    sd = np.full((1, GRID_SIZE, GRID_SIZE), math.sin(ang), dtype=np.float32)
-    cd = np.full((1, GRID_SIZE, GRID_SIZE), math.cos(ang), dtype=np.float32)
+    with ThreadPoolExecutor(max_workers=2) as io_ex:
+        pr_fut = io_ex.submit(fetch_live_mrms_precip_rate, base_dt, frame_cache_dir)
+        goes_fut = io_ex.submit(fetch_live_goes_4frames, base_dt, out_dir, frame_cache_dir) if need_goes else None
 
-    x_radar = np.concatenate(
-        [
-            x_in,
-            x_in[3:4] - x_in[2:3],
-            x_in[3:4] - x_in[0:1],
-            dem_256[None, :, :],
-            sd,
-            cd,
-        ],
-        axis=0,
-    )[None, ...]  # [1, 9, 256, 256]
+        x_in = np.stack([f / DBZ_MAX for f in frames_dbz], axis=0).astype(np.float32)  # [4, 256, 256]
+        dem_256 = load_dem_256(Path(args.dem))
+        ang = 2.0 * math.pi * (base_dt.timetuple().tm_yday / 365.25)
+        sd = np.full((1, GRID_SIZE, GRID_SIZE), math.sin(ang), dtype=np.float32)
+        cd = np.full((1, GRID_SIZE, GRID_SIZE), math.cos(ang), dtype=np.float32)
 
-    # Default to CPU for v3 3-model ensemble (0 MB GPU VRAM conflict with Ollama, <400 ms on 12 Ryzen threads!)
-    default_dev = "cpu" if arch == "multi_sensor_ensemble_v3" else "auto"
-    want_dev = os.environ.get("HEELER_NOWCAST_DEVICE", default_dev).strip().lower()
-    use_cuda = want_dev in ("auto", "cuda", "gpu") and torch.cuda.is_available()
-    device = torch.device("cuda:0" if use_cuda else "cpu")
+        x_radar = np.concatenate(
+            [
+                x_in,
+                x_in[3:4] - x_in[2:3],
+                x_in[3:4] - x_in[0:1],
+                dem_256[None, :, :],
+                sd,
+                cd,
+            ],
+            axis=0,
+        )[None, ...]  # [1, 9, 256, 256]
 
-    goes_fused_live = False
-    if arch == "multi_sensor_ensemble_v3":
-        members_cfg = ckpt.get("members") or []
-        weights = ckpt.get("weights") or [1.0 / max(len(members_cfg), 1)] * len(members_cfg)
-        core_alpha = float(ckpt.get("core_sharp_alpha", 0.0))
-        if ckpt.get("enabled", True):
+        # Default to CPU for v3 3-model ensemble (0 MB GPU VRAM conflict with Ollama, <400 ms on 12 Ryzen threads!)
+        default_dev = "cpu" if arch == "multi_sensor_ensemble_v3" else "auto"
+        want_dev = os.environ.get("HEELER_NOWCAST_DEVICE", default_dev).strip().lower()
+        use_cuda = want_dev in ("auto", "cuda", "gpu") and torch.cuda.is_available()
+        device = torch.device("cuda:0" if use_cuda else "cpu")
+
+        goes_fused_live = False
+        if goes_fut is not None:
             try:
                 ir_in, glm_in, goes_ok = goes_fut.result()
                 goes_fused_live = bool(goes_ok)
-                if goes_fused_live:
-                    source_lbl = f"{source_lbl} + GOES-19 IR/GLM (3-Model Ensemble)"
             except Exception as exc:
                 print(f"[nowcast_worker] GOES-19 live fetch degraded ({exc}), running radar-only ensemble", file=sys.stderr)
                 ir_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
@@ -913,6 +978,18 @@ def main():
         else:
             ir_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
             glm_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+
+        try:
+            live_pr_256 = pr_fut.result()
+        except Exception:
+            live_pr_256 = None
+
+    if arch == "multi_sensor_ensemble_v3":
+        members_cfg = ckpt.get("members") or []
+        weights = ckpt.get("weights") or [1.0 / max(len(members_cfg), 1)] * len(members_cfg)
+        core_alpha = float(ckpt.get("core_sharp_alpha", 0.0))
+        if goes_fused_live:
+            source_lbl = f"{source_lbl} + GOES-19 IR/GLM (3-Model Ensemble)"
         x_goes = np.concatenate(
             [ir_in, ir_in[3:4] - ir_in[2:3], ir_in[3:4] - ir_in[0:1], glm_in],
             axis=0,
@@ -949,19 +1026,8 @@ def main():
         model = ArkansasMultiSensorNowcastNet(out_steps=OUT_STEPS, goes_c=int(ckpt.get("goes_c", 24)))
         model.load_state_dict(ckpt["state_dict"])
         model.eval()
-        if ckpt.get("enabled", True):
-            try:
-                ir_in, glm_in, goes_ok = goes_fut.result()
-                goes_fused_live = bool(goes_ok)
-                if goes_fused_live:
-                    source_lbl = f"{source_lbl} + GOES-19 IR/GLM"
-            except Exception as exc:
-                print(f"[nowcast_worker] GOES-19 live fetch degraded ({exc}), running exact v1 fallback", file=sys.stderr)
-                ir_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
-                glm_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
-        else:
-            ir_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
-            glm_in = np.zeros((IN_STEPS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+        if goes_fused_live:
+            source_lbl = f"{source_lbl} + GOES-19 IR/GLM"
         x_goes = np.concatenate(
             [
                 ir_in,
@@ -1057,12 +1123,7 @@ def main():
     run_tag = hashlib.sha1(base_dt.isoformat().encode()).hexdigest()[:10]
     all_frames = [(0, frames_dbz[-1])] + [((i + 1) * 15, pred_dbz[i]) for i in range(OUT_STEPS)]
 
-    # Collect concurrently fetched live 1 km MRMS Dual-Pol Specific Attenuation R(A) PrecipRate (~618 KB)!
-    try:
-        live_pr_256 = pr_fut.result()
-    except Exception:
-        live_pr_256 = None
-    io_ex.shutdown(wait=False)
+    # Dual-Pol PrecipRate already collected cleanly inside io_ex context manager above!
     all_rain_rates_mm_hr, dualpol_qpf_live = compute_dualpol_nowcast_rain_rates(
         frames_dbz[-1], pred_dbz, vel_np, live_pr_256
     )
@@ -1135,10 +1196,17 @@ def main():
     max_dbz_2h_ar = 0.0
     rain_2h_acc = np.zeros((ar_r1 - ar_r0, ar_c1 - ar_c0), dtype=np.float32)
 
+    # Hoist Web-Mercator LUT ONCE and render all 9 PNGs concurrently across 4 threads (compress_level=1)!
+    merc_lut = _build_mercator_lut()
+    png_jobs = [
+        (arr, img_dir / f"nowcast_{run_tag}_p{offset_min:03d}.png")
+        for offset_min, arr in all_frames
+    ]
+    with ThreadPoolExecutor(max_workers=4) as png_ex:
+        list(png_ex.map(lambda job: render_web_mercator_png(job[0], job[1], merc_lut), png_jobs))
+
     for idx_f, (offset_min, arr) in enumerate(all_frames):
         fname = f"nowcast_{run_tag}_p{offset_min:03d}.png"
-        fpath = img_dir / fname
-        render_web_mercator_png(arr, fpath)
 
         ar_sub = arr[ar_r0:ar_r1, ar_c0:ar_c1]
         f_max = float(ar_sub.max())

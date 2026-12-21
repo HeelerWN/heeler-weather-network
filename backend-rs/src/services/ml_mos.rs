@@ -223,11 +223,13 @@ pub fn update_online_aci_scales(high_cov_80: Option<f64>, low_cov_80: Option<f64
         };
         (scale * 1000.0).round() as u64
     };
-    if let Some(hc) = high_cov_80.filter(|v| v.is_finite()) {
-        ACI_HIGH_SCALE_MILLIS.store(compute_scale(hc), Ordering::Relaxed);
+    match high_cov_80.filter(|v| v.is_finite()) {
+        Some(hc) => ACI_HIGH_SCALE_MILLIS.store(compute_scale(hc), Ordering::Relaxed),
+        None => ACI_HIGH_SCALE_MILLIS.store(1000, Ordering::Relaxed),
     }
-    if let Some(lc) = low_cov_80.filter(|v| v.is_finite()) {
-        ACI_LOW_SCALE_MILLIS.store(compute_scale(lc), Ordering::Relaxed);
+    match low_cov_80.filter(|v| v.is_finite()) {
+        Some(lc) => ACI_LOW_SCALE_MILLIS.store(compute_scale(lc), Ordering::Relaxed),
+        None => ACI_LOW_SCALE_MILLIS.store(1000, Ordering::Relaxed),
     }
 }
 
@@ -782,15 +784,20 @@ impl MlMosEngine {
             0.0
         };
 
-        // Trust caller's bias-adjusted Arctic-surge gate (`inp.eval_winter_ptype`) and evaluate on bias-adjusted temp!
+        // Trust caller's bias-adjusted Arctic-surge gate (`inp.eval_winter_ptype`) and evaluate on
+        // thermodynamically consistent bias-adjusted (T, Td, dep, RH, Tw) so Td <= T and Tw <= T always!
         let winter_temp = inp.ens_temp_f + temp_delta_f;
         let (winter_frozen_prob, winter_ice_prob) = if inp.eval_winter_ptype && winter_temp <= 44.0 {
+            let winter_dew = (inp.ens_dew_f + dewpoint_delta_f).min(winter_temp);
+            let winter_dep = (winter_temp - winter_dew).max(0.0);
+            let winter_rh = magnus_rh_pct(winter_temp, winter_dew);
+            let winter_tw = stull_wet_bulb_f(winter_temp, winter_rh);
             let x_win = [
                 winter_temp,
-                dew,
-                dewpoint_dep_f,
-                rh,
-                tw,
+                winter_dew,
+                winter_dep,
+                winter_rh,
+                winter_tw,
                 inp.nbm_minus_gfs_temp_f,
                 wind,
                 sin_wdir,

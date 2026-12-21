@@ -492,27 +492,34 @@ def parallel_decode_grib_blobs(
 
 def decode_regular_latlon_hubs(blob: bytes) -> np.ndarray:
     """Decode a single regular lat/lon GRIB2 message (ECMWF IFS/AIFS 0.25°) and bilinearly sample all 49 AR hubs."""
-    gid = eccodes.codes_new_from_message(blob)
-    try:
-        ni = int(eccodes.codes_get(gid, "Ni"))
-        nj = int(eccodes.codes_get(gid, "Nj"))
-        lat0 = float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees"))
-        lon0 = float(eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees"))
-        dlat = float(eccodes.codes_get(gid, "jDirectionIncrementInDegrees"))
-        dlon = float(eccodes.codes_get(gid, "iDirectionIncrementInDegrees"))
-        j_pos = int(eccodes.codes_get(gid, "jScansPositively"))
+    with _ECCODES_LOCK:
+        gid = eccodes.codes_new_from_message(blob)
         try:
-            missing_val = float(eccodes.codes_get(gid, "missingValue"))
-        except Exception:
-            missing_val = 9999.0
-        vals = np.asarray(eccodes.codes_get_values(gid), dtype=np.float64)
-        bad = (~np.isfinite(vals)) | (np.abs(vals) > 1e18) | np.isclose(vals, missing_val, rtol=0.0, atol=1e-6)
-        if np.any(bad):
-            vals = vals.copy()
-            vals[bad] = np.nan
-        grid = vals.reshape((nj, ni))
-    finally:
-        eccodes.codes_release(gid)
+            ni = int(eccodes.codes_get(gid, "Ni"))
+            nj = int(eccodes.codes_get(gid, "Nj"))
+            lat0 = float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees"))
+            lon0 = float(eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees"))
+            dlat = float(eccodes.codes_get(gid, "jDirectionIncrementInDegrees"))
+            dlon = float(eccodes.codes_get(gid, "iDirectionIncrementInDegrees"))
+            j_pos = int(eccodes.codes_get(gid, "jScansPositively"))
+            try:
+                n_missing = int(eccodes.codes_get(gid, "numberOfMissing"))
+            except Exception:
+                n_missing = 0
+            try:
+                missing_val = float(eccodes.codes_get(gid, "missingValue"))
+            except Exception:
+                missing_val = 9999.0
+            vals = np.asarray(eccodes.codes_get_values(gid), dtype=np.float64)
+            bad = (~np.isfinite(vals)) | (np.abs(vals) > 1e18)
+            if n_missing > 0:
+                bad |= np.isclose(vals, missing_val, rtol=0.0, atol=1e-6)
+            if np.any(bad):
+                vals = vals.copy()
+                vals[bad] = np.nan
+            grid = vals.reshape((nj, ni))
+        finally:
+            eccodes.codes_release(gid)
 
     out = np.empty(len(AR_HUBS), dtype=np.float64)
     for idx, (_hid, _name, lat, lon, _in_ar) in enumerate(AR_HUBS):

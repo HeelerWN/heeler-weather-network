@@ -154,14 +154,15 @@ def parse_prob_nc(raw: bytes) -> Dict[str, List[Dict[str, float]]]:
             n_leads = pa.shape[0]
             for rname, rlat, rlon in AR_REGIONS:
                 leads = []
-                for li in range(min(n_leads, 6)):
+                for li in range(min(n_leads, 8)):
                     va = bilinear_sample(pa[li], lats, lons, rlat, rlon)
                     vn = bilinear_sample(pn[li], lats, lons, rlat, rlon)
                     vb = bilinear_sample(pb[li], lats, lons, rlat, rlon)
                     if va is None or vb is None:
                         continue
-                    # NMME files store 0..1 fractions (normalize if >1.5)
-                    scale = 100.0 if (va <= 1.05 and vb <= 1.05) else 1.0
+                    # NMME files store 0..1 fractions (sum ~ 1.0) vs 0..100 percents (sum ~ 100.0)
+                    raw_sum = va + vb + (vn if vn is not None else 0.0)
+                    scale = 100.0 if raw_sum <= 1.5 else 1.0
                     a_pct = max(0.0, min(100.0, va * scale))
                     b_pct = max(0.0, min(100.0, vb * scale))
                     n_pct = max(0.0, min(100.0, (vn * scale) if vn is not None else (100.0 - a_pct - b_pct)))
@@ -205,7 +206,7 @@ def parse_anom_nc(raw: bytes) -> Optional[Tuple[Dict[str, List[float]], str]]:
             n_leads = arr.shape[0]
             for rname, rlat, rlon in AR_REGIONS:
                 vals = []
-                for li in range(min(n_leads, 6)):
+                for li in range(min(n_leads, 8)):
                     v = bilinear_sample(arr[li], lats, lons, rlat, rlon)
                     vals.append(float(v) if v is not None else float("nan"))
                 out[rname] = vals
@@ -268,8 +269,8 @@ def main() -> None:
     probs_parsed = {k: parse_prob_nc(b) for k, b in raw_probs.items() if b is not None}
 
     # Aggregate hindcast-debiased multi-model mean anomalies across NMME grand mean (or available models)
-    t_anoms_by_reg: Dict[str, List[List[float]]] = {r[0]: [[] for _ in range(6)] for r in AR_REGIONS}
-    p_anoms_by_reg: Dict[str, List[List[float]]] = {r[0]: [[] for _ in range(6)] for r in AR_REGIONS}
+    t_anoms_by_reg: Dict[str, List[List[float]]] = {r[0]: [[] for _ in range(8)] for r in AR_REGIONS}
+    p_anoms_by_reg: Dict[str, List[List[float]]] = {r[0]: [[] for _ in range(8)] for r in AR_REGIONS}
     models_used: set[str] = set(constituent_models)
     for (mdl, vtag), raw in raw_anoms.items():
         if raw is None:
@@ -287,7 +288,7 @@ def main() -> None:
             else 1.0
         )
         for rname, vals in parsed.items():
-            for li, v in enumerate(vals[:6]):
+            for li, v in enumerate(vals[:8]):
                 if math.isfinite(v):
                     if vtag == "tmp2m":
                         # Kelvin/Celsius anomaly -> Fahrenheit anomaly
@@ -302,10 +303,14 @@ def main() -> None:
     months_since_init = (today.year - init_yr) * 12 + (today.month - init_mo)
     days_in_cur_mo = calendar.monthrange(today.year, today.month)[1]
     base_lead = max(0, min(4, months_since_init))
-    next_lead = min(4, base_lead + 1)
-    # Weight on current calendar month equals fraction of month still remaining (1.0 on day 1 -> ~0.03 on last day)
-    w_base = max(0.0, min(1.0, (days_in_cur_mo - today.day + 1) / float(days_in_cur_mo)))
-    w_next = 1.0 - w_base
+    next_lead = min(5, base_lead + 1)
+    # If next month's NMME was released early (months_since_init < 0), put 100% weight on lead 0!
+    if months_since_init < 0:
+        w_base = 1.0
+        w_next = 0.0
+    else:
+        w_base = max(0.0, min(1.0, (days_in_cur_mo - today.day + 1) / float(days_in_cur_mo)))
+        w_next = 1.0 - w_base
     lead_1m = base_lead if w_base >= 0.5 else next_lead
     lead_3m = lead_1m
 
@@ -313,18 +318,19 @@ def main() -> None:
         lst = probs_parsed.get(kind, {}).get(rname, [])
         if not lst:
             return (33, 34, 33)
-        idx = min(lead_i, len(lst) - 1)
-        row = lst[idx]
+        row = next((r for r in lst if r.get("lead_idx") == lead_i), lst[min(lead_i, len(lst) - 1)])
         ab = int(round(row["prob_above_pct"]))
         bl = int(round(row["prob_below_pct"]))
         nr = max(0, 100 - ab - bl)
         return (ab, nr, bl)
 
-    def _get_prob_smooth(kind: str, rname: str) -> Tuple[int, int, int]:
-        a0, n0, b0 = _get_prob(kind, rname, base_lead)
-        if next_lead == base_lead or w_next < 0.02:
+    def _get_prob_smooth(kind: str, rname: str, off: int = 0) -> Tuple[int, int, int]:
+        l0 = min(7, base_lead + off)
+        l1 = min(7, next_lead + off)
+        a0, n0, b0 = _get_prob(kind, rname, l0)
+        if l1 == l0 or w_next < 0.02:
             return (a0, n0, b0)
-        a1, n1, b1 = _get_prob(kind, rname, next_lead)
+        a1, n1, b1 = _get_prob(kind, rname, l1)
         ab = int(round(a0 * w_base + a1 * w_next))
         bl = int(round(b0 * w_base + b1 * w_next))
         nr = max(0, 100 - ab - bl)
@@ -332,14 +338,16 @@ def main() -> None:
 
     def _mean_temp_anom_f(rname: str, start_l: int, n_mo: int) -> Optional[float]:
         pts = []
-        for l in range(start_l, min(6, start_l + n_mo)):
+        for l in range(start_l, min(8, start_l + n_mo)):
             if t_anoms_by_reg[rname][l]:
                 pts.append(float(np.mean(t_anoms_by_reg[rname][l])))
         return round(float(np.mean(pts)), 2) if pts else None
 
-    def _mean_temp_anom_f_smooth(rname: str, n_mo: int) -> Optional[float]:
-        v0 = _mean_temp_anom_f(rname, base_lead, n_mo)
-        v1 = _mean_temp_anom_f(rname, next_lead, n_mo) if next_lead != base_lead else v0
+    def _mean_temp_anom_f_smooth(rname: str, n_mo: int, off: int = 0) -> Optional[float]:
+        l0 = min(7, base_lead + off)
+        l1 = min(7, next_lead + off)
+        v0 = _mean_temp_anom_f(rname, l0, n_mo)
+        v1 = _mean_temp_anom_f(rname, l1, n_mo) if l1 != l0 else v0
         if v0 is not None and v1 is not None:
             return round(v0 * w_base + v1 * w_next, 2)
         return v0 if v0 is not None else v1
@@ -349,7 +357,7 @@ def main() -> None:
         norm_in = 0.0
         got = 0
         reg_norms = AR_REGION_MONTHLY_PRECIP_IN.get(rname, AR_REGION_MONTHLY_PRECIP_IN["Central Arkansas"])
-        for l in range(start_l, min(6, start_l + n_mo)):
+        for l in range(start_l, min(8, start_l + n_mo)):
             if p_anoms_by_reg[rname][l]:
                 mo_num = ((init_mo - 1 + l) % 12) + 1
                 yr_num = init_yr + ((init_mo - 1 + l) // 12)
@@ -362,9 +370,11 @@ def main() -> None:
             return None
         return int(round(max(-65.0, min(85.0, (anom_in / norm_in) * 100.0))))
 
-    def _mean_precip_anom_pct_smooth(rname: str, n_mo: int) -> Optional[int]:
-        v0 = _mean_precip_anom_pct(rname, base_lead, n_mo)
-        v1 = _mean_precip_anom_pct(rname, next_lead, n_mo) if next_lead != base_lead else v0
+    def _mean_precip_anom_pct_smooth(rname: str, n_mo: int, off: int = 0) -> Optional[int]:
+        l0 = min(7, base_lead + off)
+        l1 = min(7, next_lead + off)
+        v0 = _mean_precip_anom_pct(rname, l0, n_mo)
+        v1 = _mean_precip_anom_pct(rname, l1, n_mo) if l1 != l0 else v0
         if v0 is not None and v1 is not None:
             return int(round(v0 * w_base + v1 * w_next))
         return v0 if v0 is not None else v1
@@ -397,21 +407,22 @@ def main() -> None:
             "prob_below_precip_pct": p3_bl,
         }
 
-    # Monthly slice breakdown for Central Arkansas (leads lead_3m, lead_3m+1, lead_3m+2)
+    # Monthly slice breakdown for Central Arkansas (smoothly blended across base_lead+off & next_lead+off
+    # so Month 1 stays coherent with horizon_1m with zero mid-month jump or duplicate lead labels!)
     monthly_slices = []
     for off in range(3):
-        li = min(5, lead_3m + off)
+        li = min(7, lead_3m + off)
         mo_num = ((init_mo - 1 + li) % 12) + 1
         yr_num = init_yr + ((init_mo - 1 + li) // 12)
-        t_ab, t_nr, t_bl = _get_prob("t_mon", "Central Arkansas", li)
-        p_ab, p_nr, p_bl = _get_prob("p_mon", "Central Arkansas", li)
+        t_ab, t_nr, t_bl = _get_prob_smooth("t_mon", "Central Arkansas", off)
+        p_ab, p_nr, p_bl = _get_prob_smooth("p_mon", "Central Arkansas", off)
         monthly_slices.append({
             "lead_idx": li,
             "month": mo_num,
             "year": yr_num,
             "month_label": dt.date(yr_num, mo_num, 1).strftime("%b %Y"),
-            "temp_anomaly_f": _mean_temp_anom_f("Central Arkansas", li, 1),
-            "precip_anomaly_pct": _mean_precip_anom_pct("Central Arkansas", li, 1),
+            "temp_anomaly_f": _mean_temp_anom_f_smooth("Central Arkansas", 1, off),
+            "precip_anomaly_pct": _mean_precip_anom_pct_smooth("Central Arkansas", 1, off),
             "prob_above_temp_pct": t_ab,
             "prob_near_temp_pct": t_nr,
             "prob_below_temp_pct": t_bl,

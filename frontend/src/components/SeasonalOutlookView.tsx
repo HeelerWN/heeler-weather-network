@@ -304,6 +304,11 @@ export function SeasonalOutlookView({
             </div>
             <h1 className="font-editorial text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100">
               {(() => {
+                if (!hasMembers) {
+                  const tFallback = horizon.temp_verdict || 'Climate Models Refreshing';
+                  const pFallback = horizon.precip_verdict || 'See Official NOAA CPC Outlook';
+                  return `${tFallback} · ${pFallback}`;
+                }
                 const tLbl = formatCpcMatchedVerdict(
                   horizon.prob_above_temp_pct,
                   horizon.prob_near_temp_pct,
@@ -353,7 +358,7 @@ export function SeasonalOutlookView({
                 Temperature Outlook (Heeler vs. NOAA CPC)
               </h2>
               <span className={`font-mono text-sm font-extrabold ${tempAnomTone}`}>
-                {fmtSigned(horizon.temp_anomaly_f, '°F', 1)}
+                {hasMembers ? fmtSigned(horizon.temp_anomaly_f, '°F', 1) : 'Refreshing'}
               </span>
             </div>
 
@@ -363,14 +368,18 @@ export function SeasonalOutlookView({
                   Heeler Climate Model
                 </div>
                 <div className="text-xs font-bold text-slate-900 dark:text-white">
-                  {formatCpcMatchedVerdict(
-                    horizon.prob_above_temp_pct,
-                    horizon.prob_near_temp_pct,
-                    horizon.prob_below_temp_pct
-                  )}
+                  {hasMembers
+                    ? formatCpcMatchedVerdict(
+                        horizon.prob_above_temp_pct,
+                        horizon.prob_near_temp_pct,
+                        horizon.prob_below_temp_pct
+                      )
+                    : (horizon.temp_verdict || 'Refreshing climate models…')}
                 </div>
                 <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                  Projected temp: {fmtSigned(horizon.temp_anomaly_f, '°F', 1)} vs. typical
+                  {hasMembers
+                    ? `Projected temp: ${fmtSigned(horizon.temp_anomaly_f, '°F', 1)} vs. typical`
+                    : 'Model data refreshing — Official NOAA CPC shown alongside'}
                 </div>
                 <div className="h-2 rounded-full overflow-hidden flex bg-slate-200 dark:bg-slate-800">
                   <div
@@ -422,7 +431,7 @@ export function SeasonalOutlookView({
                 Precipitation Outlook (Heeler vs. NOAA CPC)
               </h2>
               <span className={`font-mono text-sm font-extrabold ${precipAnomTone}`}>
-                {fmtSigned(horizon.precip_anomaly_pct, '%', 0)}
+                {hasMembers ? fmtSigned(horizon.precip_anomaly_pct, '%', 0) : 'Refreshing'}
               </span>
             </div>
 
@@ -432,14 +441,18 @@ export function SeasonalOutlookView({
                   Heeler Climate Model
                 </div>
                 <div className="text-xs font-bold text-slate-900 dark:text-white">
-                  {formatCpcMatchedVerdict(
-                    horizon.prob_above_precip_pct,
-                    horizon.prob_near_precip_pct,
-                    horizon.prob_below_precip_pct
-                  )}
+                  {hasMembers
+                    ? formatCpcMatchedVerdict(
+                        horizon.prob_above_precip_pct,
+                        horizon.prob_near_precip_pct,
+                        horizon.prob_below_precip_pct
+                      )
+                    : (horizon.precip_verdict || 'Refreshing climate models…')}
                 </div>
                 <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                  Projected rain: {fmtSigned(horizon.precip_anomaly_pct, '%', 0)} vs. typical
+                  {hasMembers
+                    ? `Projected rain: ${fmtSigned(horizon.precip_anomaly_pct, '%', 0)} vs. typical`
+                    : 'Model data refreshing — Official NOAA CPC shown alongside'}
                 </div>
                 <div className="h-2 rounded-full overflow-hidden flex bg-slate-200 dark:bg-slate-800">
                   <div
@@ -635,9 +648,11 @@ export function SeasonalOutlookView({
 
                 <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] font-mono text-slate-600 dark:text-slate-400 pt-1 border-t border-slate-200/70 dark:border-slate-800">
                   {(() => {
-                    const belowT = m.prob_below_temp_pct;
-                    const showBelowT = typeof belowT === 'number' && belowT > m.prob_above_temp_pct && belowT >= 40;
-                    const showAboveT = m.prob_above_temp_pct >= 40 && !showBelowT;
+                    const belowT = typeof m.prob_below_temp_pct === 'number' ? m.prob_below_temp_pct : Math.max(0, 100 - m.prob_above_temp_pct - 34);
+                    const aboveT = m.prob_above_temp_pct;
+                    const nearT = Math.max(0, 100 - aboveT - belowT);
+                    const showBelowT = belowT >= 36 && belowT - Math.max(aboveT, nearT) >= 3;
+                    const showAboveT = aboveT >= 36 && aboveT - Math.max(belowT, nearT) >= 3;
                     return (
                       <span>
                         {showBelowT ? (
@@ -646,7 +661,7 @@ export function SeasonalOutlookView({
                           </>
                         ) : showAboveT ? (
                           <>
-                            Warmer Odds: <strong className="text-amber-600 dark:text-amber-400">{m.prob_above_temp_pct}%</strong>
+                            Warmer Odds: <strong className="text-amber-600 dark:text-amber-400">{aboveT}%</strong>
                           </>
                         ) : (
                           <>
@@ -657,9 +672,11 @@ export function SeasonalOutlookView({
                     );
                   })()}
                   {(() => {
-                    const belowP = m.prob_below_precip_pct;
-                    const showBelowP = typeof belowP === 'number' && belowP > m.prob_above_precip_pct && belowP >= 40;
-                    const showAboveP = m.prob_above_precip_pct >= 40 && !showBelowP;
+                    const belowP = typeof m.prob_below_precip_pct === 'number' ? m.prob_below_precip_pct : Math.max(0, 100 - m.prob_above_precip_pct - 34);
+                    const aboveP = m.prob_above_precip_pct;
+                    const nearP = Math.max(0, 100 - aboveP - belowP);
+                    const showBelowP = belowP >= 36 && belowP - Math.max(aboveP, nearP) >= 3;
+                    const showAboveP = aboveP >= 36 && aboveP - Math.max(belowP, nearP) >= 3;
                     return (
                       <span>
                         {showBelowP ? (
@@ -668,7 +685,7 @@ export function SeasonalOutlookView({
                           </>
                         ) : showAboveP ? (
                           <>
-                            Wetter Odds: <strong className="text-emerald-600 dark:text-emerald-400">{m.prob_above_precip_pct}%</strong>
+                            Wetter Odds: <strong className="text-emerald-600 dark:text-emerald-400">{aboveP}%</strong>
                           </>
                         ) : (
                           <>

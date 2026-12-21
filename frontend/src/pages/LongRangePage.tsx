@@ -713,8 +713,11 @@ function buildBrandedShareGraphicCanvas(
   // Footer note below map
   ctx.fillStyle = '#94a3b8';
   ctx.font = '600 15px system-ui, sans-serif';
+  const modelFamilyLabel = (data.ensemble_member_count || 0) >= 100
+    ? 'Global Forecast Blend (U.S., Euro, Canadian & U.K. Models)'
+    : 'Direct AWS S3 Dual-AI Blend (ECMWF AIFS-ENS + NOAA AI-GEFS)';
   ctx.fillText(
-    `Global Forecast Blend (U.S., Euro, Canadian & U.K. Models) · 6-Hr Shift: ${data.trend_vs_prev_run.label}`,
+    `${modelFamilyLabel} · 6-Hr Shift: ${data.trend_vs_prev_run.label}`,
     mx,
     my + mh + 34
   );
@@ -2040,7 +2043,7 @@ export function LongRangePage({
               {data.pattern_headline}
             </h1>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Centered for <strong className="text-slate-800 dark:text-slate-200">{data.location.name}, {data.location.state}</strong> · Pattern &amp; probability guidance from {data.ensemble_member_count || 203} global forecast runs (U.S., Euro, Canadian &amp; U.K. models)
+              Centered for <strong className="text-slate-800 dark:text-slate-200">{data.location.name}, {data.location.state}</strong> · Pattern &amp; probability guidance from {data.ensemble_member_count || 203} global forecast runs ({(data.ensemble_member_count || 0) >= 100 ? 'U.S., Euro, Canadian & U.K. models' : 'Direct AWS S3 Dual-AI Euro AIFS-ENS + NOAA AI-GEFS backup'})
             </p>
           </div>
 
@@ -2288,7 +2291,9 @@ export function LongRangePage({
                 <div className="mt-1.5 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                   <div
                     className={`h-full rounded-full ${
-                      (activeHeelerTemp?.category === 'Below Normal' || (filteredStats?.avgAnom ?? 0) <= -1.2)
+                      (activeHeelerTemp
+                        ? activeHeelerTemp.category === 'Below Normal'
+                        : (filteredStats?.avgAnom ?? 0) <= -1.2)
                         ? 'bg-sky-500'
                         : 'bg-amber-500'
                     }`}
@@ -2492,7 +2497,9 @@ export function LongRangePage({
               </p>
             </div>
             <span className="text-[11px] text-slate-500 dark:text-slate-400">
-              U.S. · Euro · Canadian · U.K. Models
+              {(data.ensemble_member_count || 0) >= 100
+                ? 'U.S. · Euro · Canadian · U.K. Models'
+                : 'Direct S3 Dual-AI (Euro AIFS-ENS · NOAA AI-GEFS)'}
             </span>
           </div>
 

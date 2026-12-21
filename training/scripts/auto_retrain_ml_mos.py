@@ -159,7 +159,8 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
             FROM verification_forecasts vf
             INNER JOIN verification_observations vo
               ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
-            WHERE vf.provider NOT IN ('heeler_ai', 'nws_official', 'heeler_long_range_154m')
+            WHERE vf.provider NOT IN ('heeler_ai', 'nws_official')
+              AND vf.provider NOT LIKE 'heeler_long_range%'
               AND vf.lead_days <= 3
               AND vf.high_f IS NOT NULL AND vf.low_f IS NOT NULL
               AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
@@ -206,15 +207,15 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
         for prov, (hf, lf, pop, pcp) in m.items():
             if prov in ("noaa_nbm_s3", "ecmwf_aifs_s3"):
                 continue
-            # Deduplicate Open-Meteo 1h-clipped NBM when direct S3 NBM v4.3 is present (1-to-1 with ensemble.rs)
-            if has_nbm_s3 and prov == "ncep_nbm_conus":
-                continue
             w = PRIOR_DAY_WEIGHTS.get(prov, 0.0)
             w_lo = PRIOR_LOW_WEIGHTS.get(prov, 0.0)
-            hi_num += hf * w
-            hi_den += w
-            lo_num += lf * w_lo
-            lo_den += w_lo
+            # Deduplicate Open-Meteo 1h-clipped NBM for high/low temps ONLY when direct S3 NBM v4.3
+            # is present (keeping ncep_nbm_conus in PoP/QPF, 1-to-1 with ensemble.rs:1441-1632).
+            if not (has_nbm_s3 and prov == "ncep_nbm_conus"):
+                hi_num += hf * w
+                hi_den += w
+                lo_num += lf * w_lo
+                lo_den += w_lo
             wp = 1.45 if prov == "ukmo_seamless" else (0.70 if prov == "ncep_aigfs025" else max(w, 0.5))
             if pop >= 0.0:
                 pop_num += pop * wp
@@ -228,12 +229,11 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
         det_pop = pop_num / pop_den if pop_den > 0 else 0.0
         ens_pcp = pcp_num / pcp_den if pcp_den > 0 else 0.0
         if has_nbm_s3:
-            s3_hi, s3_lo, s3_pop, _ = m["noaa_nbm_s3"]
+            s3_hi, s3_lo, _, _ = m["noaa_nbm_s3"]
             w_nbm = 0.45 if rec["lead"] <= 3 else 0.35
             ens_hi = (1.0 - w_nbm) * ens_hi + w_nbm * s3_hi
             ens_lo = (1.0 - w_nbm) * ens_lo + w_nbm * s3_lo
-            if s3_pop >= 0.0:
-                det_pop = 0.65 * det_pop + 0.35 * s3_pop
+            # NOTE: ensemble.rs applies S3 NBM pop12 blend AFTER MlMosInput, so det_pop stays raw Open-Meteo here!
         # Only blend ecmwf_aifs_s3 if ecmwf_aifs025_single was NOT already inside Open-Meteo models (zero 2x AIFS!)
         if "ecmwf_aifs_s3" in m and "ecmwf_aifs025_single" not in m and rec["lead"] >= 2:
             ah, al, _, _ = m["ecmwf_aifs_s3"]
@@ -539,6 +539,49 @@ def main() -> int:
                 "clip_abs_f": 6.0,
                 "trees": export_booster_trees(booster),
             }
+            # Retrain paired Mondrian CQR-r quantile residual heads (`q10`/`q90`/`mondrian_cqr`)
+            # on the newly promoted median `p50` head's OOF residuals so conformal intervals NEVER drift!
+            try:
+                script_dir = str(Path(__file__).resolve().parent)
+                if script_dir not in sys.path:
+                    sys.path.insert(0, script_dir)
+                from train_ml_mos_v4 import train_quantile_residual_pair
+
+                prefix = "high" if head_key == "high_bias_model" else "low"
+                tr_q = tr_sub.copy()
+                va_q = live_va[live_va[target_col].abs() <= 21.0].reset_index(drop=True).copy()
+                if "day" in tr_q.columns and "date_str" not in tr_q.columns:
+                    tr_q["date_str"] = tr_q["day"]
+                if "day" in va_q.columns and "date_str" not in va_q.columns:
+                    va_q["date_str"] = va_q["day"]
+                if len(tr_q) >= 200 and len(va_q) >= 20:
+                    p50_va_q = np.clip(booster.predict(va_q[DAILY_TEMP_FEATURES]), -6.0, 6.0)
+                    p50_iter = max(25, int(booster.best_iteration or booster.num_trees() or 90))
+                    q10_mod, q90_mod, mondrian_cqr, q_metrics = train_quantile_residual_pair(
+                        f"auto_{prefix}",
+                        tr_q,
+                        va_q,
+                        DAILY_TEMP_FEATURES,
+                        target_col,
+                        base_col,
+                        obs_col,
+                        p50_va_q,
+                        params,
+                        p50_iter,
+                    )
+                    new_art[f"{prefix}_q10_model"] = q10_mod
+                    new_art[f"{prefix}_q90_model"] = q90_mod
+                    new_art[f"{prefix}_mondrian_cqr"] = mondrian_cqr
+                    if isinstance(new_art.get("metrics"), dict):
+                        new_art["metrics"][f"{prefix}_80pct_coverage_pct"] = q_metrics["cov80_pct"]
+                        new_art["metrics"][f"{prefix}_80pct_mean_width_f"] = q_metrics["mean_width_f"]
+                        new_art["metrics"][f"{prefix}_80pct_winkler"] = q_metrics.get("winkler_80")
+                    report[head_key]["cqr_retrained"] = q_metrics
+            except Exception as cqr_exc:
+                print(
+                    f"[{head_key}] WARNING: paired CQR quantile retrain skipped ({cqr_exc}); keeping existing CQR heads.",
+                    file=sys.stderr,
+                )
 
     did_promote = bool(promoted_heads) and not args.dry_run
     if did_promote:
@@ -548,7 +591,7 @@ def main() -> int:
         new_art["version"] = max(4, int(current_art.get("version", 3)) + 1)
         new_art["trained_utc"] = now_iso
         new_art["source"] = (
-            f"Auto-retrained 4-year IEM + {live_n} live 8-model Arkansas ASOS station-days "
+            f"Auto-retrained 4-year IEM + {live_n} live 10-model+S3 Arkansas ASOS station-days "
             f"(promoted: {', '.join(promoted_heads)})"
         )
         payload_bytes = json.dumps(new_art, separators=(",", ":")).encode("utf-8")

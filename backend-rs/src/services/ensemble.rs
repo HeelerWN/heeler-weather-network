@@ -382,10 +382,22 @@ pub fn trip_open_meteo_cooldown_from_resp(_cache: &CacheStore, resp: &reqwest::R
     rate_limit::trip_from_response("open_meteo", resp, 900, 21600)
 }
 
+pub const OM_DET_CACHE_PREFIX: &str = "om_det:v6:";
+
 fn snap_model_coord(v: f64) -> f64 {
     // 0.25° (~15 mile) model-grid bucket cuts Open-Meteo API load ~65% while native 1 km SRTM DEM PCAPS
     // + 2.5 km Direct AWS S3 NBM/RTMA + 3 km Direct S3 HRRR/RRFS supply exact hyperlocal point resolution!
     (v / 0.25).round() * 0.25
+}
+
+/// Shared canonical deterministic Open-Meteo cache key (single source of truth across ensemble.rs & main.rs).
+pub fn om_det_cache_key(lat: f64, lon: f64) -> String {
+    format!(
+        "{}{:.2}:{:.2}",
+        OM_DET_CACHE_PREFIX,
+        snap_model_coord(lat),
+        snap_model_coord(lon)
+    )
 }
 
 fn snap_ens182_coord(v: f64) -> f64 {
@@ -413,7 +425,7 @@ async fn fetch_133_member_daily_percentiles(
     }
 
     let url = format!(
-        "https://ensemble-api.open-meteo.com/v1/ensemble?latitude={:.3}&longitude={:.3}&models=ecmwf_ifs025,ecmwf_aifs025,gfs_seamless,ncep_aigefs025,ukmo_global_ensemble_20km&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&forecast_days=7&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=America%2FChicago",
+        "https://ensemble-api.open-meteo.com/v1/ensemble?latitude={:.3}&longitude={:.3}&models=ecmwf_ifs025,ecmwf_aifs025,gfs_seamless,ncep_aigefs025,ukmo_global_ensemble_20km&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&forecast_days=8&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=America%2FChicago",
         glat, glon
     );
 
@@ -468,8 +480,8 @@ async fn fetch_133_member_daily_percentiles(
         return None;
     }
 
-    let mut out = Vec::with_capacity(dates.len().min(7));
-    for (di, date) in dates.into_iter().take(7).enumerate() {
+    let mut out = Vec::with_capacity(dates.len().min(8));
+    for (di, date) in dates.into_iter().take(8).enumerate() {
         let member_highs: Vec<f64> = high_series
             .iter()
             .filter_map(|s| s.get(di).and_then(|x| *x).filter(|v| v.is_finite()))
@@ -541,14 +553,14 @@ async fn fetch_133_member_daily_percentiles(
 pub async fn prewarm_point_open_meteo(client: &Client, cache: &CacheStore, lat: f64, lon: f64) {
     let glat = snap_model_coord(lat);
     let glon = snap_model_coord(lon);
-    let det_cache_key = format!("om_det:v6:{:.2}:{:.2}", glat, glon);
+    let det_cache_key = om_det_cache_key(lat, lon);
     let det_fut = async {
         if cache.get_fresh::<Value>(&det_cache_key).is_some() || open_meteo_in_cooldown(cache) {
             return;
         }
         let models_param = ENSEMBLE_MODELS.join(",");
         let url = format!(
-            "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,cloud_cover,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,convective_inhibition,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
+            "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,cloud_cover,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,convective_inhibition,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=8",
             glat, glon, models_param
         );
         if let Ok(resp) = client
@@ -581,11 +593,11 @@ pub async fn fetch_point_ensemble(
     let glon = snap_model_coord(loc.lon);
     let models_param = ENSEMBLE_MODELS.join(",");
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,cloud_cover,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,convective_inhibition,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=7",
+        "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,cloud_cover,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,convective_inhibition,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=8",
         glat, glon, models_param
     );
 
-    let det_cache_key = format!("om_det:v6:{:.2}:{:.2}", glat, glon);
+    let det_cache_key = om_det_cache_key(loc.lat, loc.lon);
     let det_fut = async {
         if let Some(cached) = cache.get_fresh::<Value>(&det_cache_key) {
             return Ok::<Value, anyhow::Error>(cached);
@@ -1168,8 +1180,17 @@ pub async fn fetch_point_ensemble(
         let gust = gust_safe.clamp(gust_min_f, 130.0) as i32;
 
         if offset < 24 {
-            if cape > peak_cape {
-                peak_cape = cape;
+            let cin_vals = collect_indexed_models_at(hourly_obj, "convective_inhibition", idx);
+            let cin_mag = weighted_mean_indexed(&cin_vals, &w_temp).unwrap_or(0.0).abs();
+            let eff_cape = if cin_mag >= 220.0 {
+                0
+            } else if cin_mag >= 140.0 {
+                cape / 2
+            } else {
+                cape
+            };
+            if eff_cape > peak_cape {
+                peak_cape = eff_cape;
             }
             if gust > peak_gust {
                 peak_gust = gust;
@@ -1196,10 +1217,12 @@ pub async fn fetch_point_ensemble(
         );
         // Reinforce cold-season precip-type using direct 3 km HRRR categorical p-type; fall through cleanly
         // to ECMWF 925/850/700 hPa Birk wet-bulb warm-nose whenever HRRR reports "None"/"Rain"!
-        if (pop >= 20 || precip_p90 >= 0.01) && t_min <= 34 && wcode < 95 {
+        // Gate on hourly center temp (<= 34.5°F) so high-spread 38°F afternoon hours don't inherit daily ice!
+        let hr_mid_f = (t_min + t_max) as f64 * 0.5;
+        if (pop >= 20 || precip_p90 >= 0.01) && hr_mid_f <= 34.5 && wcode < 95 {
             let hrrr_winter_hit = hrrr_hr.as_deref().and_then(|h| match h.winter_ptype.as_str() {
                 "Freezing Rain" | "Sleet" => Some(h.winter_ptype.as_str()),
-                "Snow" if precip_type == "Rain" && t_min <= 33 => Some("Snow"),
+                "Snow" if precip_type == "Rain" && hr_mid_f <= 33.5 => Some("Snow"),
                 _ => None,
             });
             if let Some(hp) = hrrr_winter_hit {
@@ -1208,11 +1231,14 @@ pub async fn fetch_point_ensemble(
                 .as_ref()
                 .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, hr_date))
             {
-                if ec_day.winter_profile == "Freezing Rain" && t_min <= 33 {
+                if ec_day.winter_profile == "Freezing Rain" && hr_mid_f <= 33.5 {
                     precip_type = "Freezing Rain".to_string();
-                } else if ec_day.winter_profile == "Sleet" && t_min <= 33 && precip_type == "Rain" {
-                    precip_type = "Sleet".to_string();
-                } else if ec_day.winter_profile == "Snow" && t_min <= 32 && precip_type == "Rain" {
+                } else if matches!(ec_day.winter_profile.as_str(), "Sleet" | "Wintry Mix")
+                    && hr_mid_f <= 33.5
+                    && precip_type == "Rain"
+                {
+                    precip_type = ec_day.winter_profile.clone();
+                } else if ec_day.winter_profile == "Snow" && hr_mid_f <= 32.5 && precip_type == "Rain" {
                     precip_type = "Snow".to_string();
                 }
             }
@@ -1412,10 +1438,16 @@ pub async fn fetch_point_ensemble(
             .as_ref()
             .and_then(|d| d.tmin_f)
             .filter(|v| v.is_finite() && (-30.0..=110.0).contains(v));
-        if nbm_s3_hi_opt.is_some() && highs.iter().any(|(mi, _)| *mi != 1) && w_high.len() > 1 {
+        if nbm_s3_hi_opt.is_some()
+            && highs.iter().any(|(mi, _)| *mi != 1 && w_high.get(*mi).copied().unwrap_or(0.0) > 0.0)
+            && w_high.len() > 1
+        {
             w_high[1] = 0.0;
         }
-        if nbm_s3_lo_opt.is_some() && lows.iter().any(|(mi, _)| *mi != 1) && w_low.len() > 1 {
+        if nbm_s3_lo_opt.is_some()
+            && lows.iter().any(|(mi, _)| *mi != 1 && w_low.get(*mi).copied().unwrap_or(0.0) > 0.0)
+            && w_low.len() > 1
+        {
             w_low[1] = 0.0;
         }
 
@@ -1454,22 +1486,27 @@ pub async fn fetch_point_ensemble(
         };
         let applied_online_hi_bias = hi_center_raw - hi_center;
         let applied_online_lo_bias = lo_center_raw - lo_center;
-        let mut hi_half = weighted_half_spread_indexed(&debiased_highs, &w_high, hi_center, 1.25, 5.5);
-        let mut lo_half = weighted_half_spread_indexed(&debiased_lows, &w_low, lo_center, 1.25, 5.5);
+        // Center Open-Meteo deterministic spread on `hi_om_deb`/`lo_om_deb` (eliminating parallel-axis S3-shift bias!)
+        // and convert `weighted_half_spread_indexed` (`1.15σ` -> `1.2816σ`, factor `1.1144x`) INDEPENDENTLY
+        // from 182-member IQR (`0.6745σ` -> `1.2816σ`, factor `1.90x`) BEFORE blending so 80% intervals never inflate to 97%!
+        let hi_det_half = weighted_half_spread_indexed(&debiased_highs, &w_high, hi_om_deb, 1.25, 5.5);
+        let lo_det_half = weighted_half_spread_indexed(&debiased_lows, &w_low, lo_om_deb, 1.25, 5.5);
+        let mut hi_half_80 = (hi_det_half * (1.2816 / 1.15)).clamp(1.4, 7.5);
+        let mut lo_half_80 = (lo_det_half * (1.2816 / 1.15)).clamp(1.4, 7.5);
 
         // Preserve our sharp NBM/adaptive-calibrated center while using true 182-member global ensemble IQR
         // strictly to calibrate uncertainty spread width (prevents coarse 0.25°-0.5° global ensembles from
         // re-injecting cold-high / warm-low diurnal bias into Arkansas forecasts).
         if let Some(e133) = ens_by_date.get(date_str) {
             let spread_w = if d_idx == 0 { 0.30 } else { 0.50 };
-            let hi_half_ens = (0.5 * (e133.high_p75 - e133.high_p25)).clamp(1.0, 6.0);
-            hi_half = (hi_half * (1.0 - spread_w) + hi_half_ens * spread_w).max(1.0);
+            let hi_ens_80 = (0.5 * (e133.high_p75 - e133.high_p25) * 1.90).clamp(1.4, 7.5);
+            hi_half_80 = (hi_half_80 * (1.0 - spread_w) + hi_ens_80 * spread_w).clamp(1.4, 7.5);
 
-            let lo_half_ens = (0.5 * (e133.low_p75 - e133.low_p25)).clamp(1.0, 6.0);
-            lo_half = (lo_half * (1.0 - spread_w) + lo_half_ens * spread_w).max(1.0);
+            let lo_ens_80 = (0.5 * (e133.low_p75 - e133.low_p25) * 1.90).clamp(1.4, 7.5);
+            lo_half_80 = (lo_half_80 * (1.0 - spread_w) + lo_ens_80 * spread_w).clamp(1.4, 7.5);
         }
-        let hi_min_f = hi_center_raw - hi_half;
-        let lo_max_f = lo_center_raw + hi_half.min(lo_half);
+        let hi_min_f = hi_center_raw - hi_half_80 * 0.55;
+        let lo_max_f = lo_center_raw + hi_half_80.min(lo_half_80) * 0.55;
 
         // Group hourly steps by exact calendar date prefix (DST-safe on 23h/25h transition days)
         // AND track coincident wet-hour thermal profile so dry-freeze morning + warm-rain afternoon
@@ -1678,10 +1715,8 @@ pub async fn fetch_point_ensemble(
             day_month,
             lo_center_raw,
         ) * (1.0 - w_nbm_lo_used * 0.70);
-        // Scale 50% ensemble IQR half-width (`0.6745σ`) to 80% equivalent (`1.2816σ`, ratio `1.90`)
-        // BEFORE blending 35/65 with calibrated 80% Mondrian CQR-r [p10, p90] tails (fixes 17% under-coverage!).
-        let hi_half_80 = (hi_half * 1.90).clamp(1.5, 7.5);
-        let lo_half_80 = (lo_half * 1.90).clamp(1.5, 7.5);
+        // Blend calibrated 80% ensemble spread (`hi_half_80`/`lo_half_80`, already exact 1.2816σ)
+        // 35/65 with calibrated 80% Mondrian CQR-r [p10, p90] tails.
         let mut eff_hi_lo_tail = match ml_adj.high_lo_tail_f.or(ml_adj.high_half_width_f) {
             Some(q_t) => (hi_half_80 * 0.35 + q_t * 0.65).clamp(1.0, 7.5),
             None => hi_half_80,
@@ -1898,8 +1933,9 @@ pub async fn fetch_point_ensemble(
             }
         }
         let (mut cond, mut icon) = wmo_code_to_label_icon(wcode, rep_temp, day_snow_in);
-        // Keep daily condition/icon consistent with final calibrated PoP & precip_type (zero 10% PoP "Heavy Rain"!)
+        // Keep daily condition/icon AND precip_type consistent with final calibrated PoP (zero 10% PoP "Heavy Rain" or "Rain"!)
         if pop < 15 && p90_sum < 0.02 && wcode >= 51 && nbm_ice_in < 0.01 && day_snow_in < 0.05 {
+            precip_type = "None".into();
             cond = if cloud_est >= 75.0 { "Mostly Cloudy".into() } else if cloud_est >= 40.0 { "Partly Cloudy".into() } else { "Mostly Sunny".into() };
             icon = if cloud_est >= 75.0 { "cloudy".into() } else if cloud_est >= 40.0 { "partly-cloudy".into() } else { "clear".into() };
         } else if precip_type == "Freezing Rain" {
@@ -1955,10 +1991,10 @@ pub async fn fetch_point_ensemble(
         };
 
         let day_solar = solar::sunrise_sunset_for_str(loc.lat, loc.lon, date_str);
-        let day_sunrise = read_str_at(daily_obj, "sunrise", d_idx)
+        let day_sunrise = read_str_at(daily_obj, "sunrise", raw_d_idx)
             .map(|s| format_clock_time(&s))
             .or_else(|| day_solar.as_ref().map(|s| s.sunrise_label.clone()));
-        let day_sunset = read_str_at(daily_obj, "sunset", d_idx)
+        let day_sunset = read_str_at(daily_obj, "sunset", raw_d_idx)
             .map(|s| format_clock_time(&s))
             .or_else(|| day_solar.as_ref().map(|s| s.sunset_label.clone()));
 
@@ -2398,8 +2434,16 @@ pub async fn fetch_domain_spatial_precip(
             "Snow".into()
         } else if snow_avg > 0.2 && rain_avg > 0.1 {
             "Mixed".into()
-        } else {
+        } else if rain_avg >= 0.01 {
             "Rain".into()
+        } else if ice_avg >= sleet_avg && ice_avg >= snow_liq_eq && ice_avg > 0.0 {
+            "Freezing Rain".into()
+        } else if sleet_avg >= snow_liq_eq && sleet_avg > 0.0 {
+            "Sleet".into()
+        } else if snow_avg > 0.0 {
+            "Snow".into()
+        } else {
+            "Dry".into()
         };
 
         // Compute hazard-specific probability so Snow/Ice/Sleet tabs never display 90% warm-rain PoP on 0.00" snow!
@@ -3005,6 +3049,17 @@ pub fn calibrate_severe_scores(
     (torn_p, torn_i, torn_sig, wind_p, wind_i, wind_sig, hail_p, hail_i, hail_sig)
 }
 
+pub fn severe_summary_headline(max_i: u8) -> String {
+    match max_i {
+        5 => "High Severe Weather Risk (Level 5/5) — Take Immediate Precautions".into(),
+        4 => "Moderate Severe Weather Risk (Level 4/5) — High-Impact Storms Likely".into(),
+        3 => "Enhanced Severe Weather Risk (Level 3/5) — Stay Alert".into(),
+        2 => "Slight Severe Weather Risk (Level 2/5) — Scattered Severe Storms Possible".into(),
+        1 => "Marginal Severe Weather Risk (Level 1/5) — Isolated Severe Storm Potential".into(),
+        _ => "No Significant Severe Weather Expected".into(),
+    }
+}
+
 pub fn build_severe_summary(
     spc: &SpcBundle,
     loc: &LocationSpec,
@@ -3025,14 +3080,7 @@ pub fn build_severe_summary(
     );
 
     let max_i = ti.max(wi).max(hi);
-    let headline = match max_i {
-        5 => "High Severe Weather Risk (Level 5/5) — Take Immediate Precautions".into(),
-        4 => "Moderate Severe Weather Risk (Level 4/5) — High-Impact Storms Likely".into(),
-        3 => "Enhanced Severe Weather Risk (Level 3/5) — Stay Alert".into(),
-        2 => "Slight Severe Weather Risk (Level 2/5) — Scattered Severe Storms Possible".into(),
-        1 => "Marginal Severe Weather Risk (Level 1/5) — Isolated Severe Storm Potential".into(),
-        _ => "No Significant Severe Weather Expected".into(),
-    };
+    let headline = severe_summary_headline(max_i);
 
     SevereSummaryCard {
         tornado_prob_pct: tp,
@@ -3992,5 +4040,25 @@ time,alt[unit=\"m\"],station,latitude[unit=\"degrees_north\"],longitude[unit=\"d
         assert_eq!(severe_risk_level_5(30, 1, true), 4);
         assert_eq!(severe_risk_level_5(30, 2, true), 5);
         assert_eq!(severe_risk_level_5(45, 0, true), 5);
+    }
+
+    #[test]
+    fn om_det_cache_key_snaps_to_shared_quarter_degree_grid() {
+        // Ensures ensemble.rs and main.rs live FRZ extractor share the exact same prefix & 0.25° rounding!
+        let k_beebe = om_det_cache_key(35.072, -91.891);
+        assert!(k_beebe.starts_with(OM_DET_CACHE_PREFIX));
+        assert_eq!(k_beebe, "om_det:v6:35.00:-92.00");
+        let k_lr = om_det_cache_key(34.7465, -92.2896);
+        assert_eq!(k_lr, "om_det:v6:34.75:-92.25");
+    }
+
+    #[test]
+    fn severe_summary_headline_matches_intensity_scale() {
+        assert_eq!(severe_summary_headline(0), "No Significant Severe Weather Expected");
+        assert!(severe_summary_headline(1).contains("Marginal") && severe_summary_headline(1).contains("1/5"));
+        assert!(severe_summary_headline(2).contains("Slight") && severe_summary_headline(2).contains("2/5"));
+        assert!(severe_summary_headline(3).contains("Enhanced") && severe_summary_headline(3).contains("3/5"));
+        assert!(severe_summary_headline(4).contains("Moderate") && severe_summary_headline(4).contains("4/5"));
+        assert!(severe_summary_headline(5).contains("High") && severe_summary_headline(5).contains("5/5"));
     }
 }

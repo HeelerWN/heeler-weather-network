@@ -649,6 +649,16 @@ pub fn sample_rtma_point(expected_analysis_utc: &str, lat: f64, lon: f64) -> Opt
     if !expected_analysis_utc.is_empty() && !b.timestamp_utc.is_empty() && b.timestamp_utc != expected_analysis_utc {
         return None;
     }
+    // Always enforce 120-minute freshness on RTMA terrain grids (matching get_cached_rtma_s3) so
+    // stale overnight rasters can never poison ARDOT RWIS Gate 5 QC when expected_analysis_utc == ""!
+    if !b.timestamp_utc.is_empty() {
+        if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&b.timestamp_utc) {
+            let age_min = (chrono::Utc::now() - ts.with_timezone(&chrono::Utc)).num_minutes();
+            if age_min.abs() > 120 {
+                return None;
+            }
+        }
+    }
     let t = b.sample_bilinear("temp_f", lat, lon)?;
     let d = b.sample_bilinear("dewpoint_f", lat, lon)?;
     if (-40.0..=130.0).contains(&t) && (-50.0..=95.0).contains(&d) {

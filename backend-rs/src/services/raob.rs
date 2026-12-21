@@ -170,10 +170,16 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
         })
     };
 
-    // Warm nose detection between 960mb and 680mb (captures shallow Arkansas Fall-Line warm noses!)
+    // Warm nose detection between surface-relative ceiling (sfc - 15 hPa, capped <= 960mb) and 680mb
+    let wn_sfc_p = levels
+        .iter()
+        .find(|l| l.hght >= sfc_hght && l.pres >= 400.0)
+        .map(|l| l.pres)
+        .unwrap_or(1000.0);
+    let wn_p_hi = (wn_sfc_p - 15.0).min(960.0);
     let warm_nose_max_c = levels
         .iter()
-        .filter(|l| l.pres <= 960.0 && l.pres >= 680.0)
+        .filter(|l| l.pres <= wn_p_hi && l.pres >= 680.0)
         .filter_map(|l| l.tmpc)
         .fold(None::<f64>, |acc, t| {
             Some(acc.map(|p| p.max(t)).unwrap_or(t))
@@ -181,7 +187,7 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
         .map(|v| (v * 10.0).round() / 10.0);
     let warm_nose_max_tw_c = levels
         .iter()
-        .filter(|l| l.pres <= 960.0 && l.pres >= 680.0)
+        .filter(|l| l.pres <= wn_p_hi && l.pres >= 680.0)
         .filter_map(|l| level_tw_c(l))
         .fold(None::<f64>, |acc, tw| {
             Some(acc.map(|p| p.max(tw)).unwrap_or(tw))
