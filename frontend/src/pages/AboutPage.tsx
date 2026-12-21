@@ -184,13 +184,14 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
             <div className="mt-3 space-y-4">
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 text-xs text-slate-600 dark:text-slate-300 space-y-2 leading-relaxed">
                 <p>
-                  <strong>10-Model Physics &amp; Dual-AI + 10 Direct Zero-Quota GRIB2 Feeds:</strong> NOAA NBM v4.3 2.5 km,
-                  NOAA HRRR 3 km + 15-min sub-hourly, Operational NOAA RRFS 3 km CONUS, ECMWF IFS 0.25° (925/850/700/500 hPa
-                  pressure-aware wet-bulb Birk warm-nose/ice-nucleation, 850 hPa LLJ, 0–3 &amp; 7–5 km lapse rates &amp; PWAT),
-                  ECMWF AIFS 0.25° &amp; AIFS-ENS 0.25° (CRPS-trained probabilistic AI ensemble), Operational NOAA AIGFS 0.25°,
-                  NOAA RTMA 2.5 km, 2-min NSSL MRMS 1 km severe radar, and 2-min NOAA/CIMSS ProbSevere v3 — decoded in parallel
-                  into native 128×128 statewide Arkansas rasters plus 182–203 member 4-center ensembles, UK Met Office IMPROVER
-                  seamless 0–2 hr radar-to-NWP blending, live NOAA PSL MJO &amp; 10/100 hPa stratospheric SSW coupling, 1 km
+                  <strong>10-Model Physics &amp; Dual-AI + 13 Direct Zero-Quota Open-Data Feeds:</strong> NOAA NBM v4.3 2.5 km,
+                  NOAA HRRR 3 km + 15-min sub-hourly (incl. exact 0–3 km &amp; 0–1 km shear + SHERBS3), Operational NOAA RRFS 3 km CONUS,
+                  ECMWF IFS 0.25° (925/850/700/500 hPa pressure-aware wet-bulb Birk warm-nose/ice-nucleation, exact 0–3 km shear, 700 hPa omega ascent, 850 hPa LLJ, 7–5 km lapse rates &amp; PWAT),
+                  ECMWF AIFS &amp; AIFS-ENS 0.25° (CRPS-trained AI ensemble), Operational NOAA AIGFS &amp; EAGLE AIGEFS 31-mem AI ensemble,
+                  Operational NOAA GEFS Days 4–8 ensemble features, hindcast-debiased NOAA NMME seasonal multi-model ensemble,
+                  NOAA RTMA 2.5 km, 2-min NSSL MRMS 1 km severe + Dual-Pol Specific Attenuation PrecipRate, and 2-min NOAA/CIMSS ProbSevere v3 —
+                  decoded in parallel into native 128×128 statewide Arkansas rasters plus 182–203 member 4-center ensembles, UK Met Office IMPROVER
+                  seamless 0–2 hr radar-to-NWP blending, live official BoM Wheeler-Hendon RMM MJO (cross-checked vs. NOAA PSL ROMI) &amp; 30-year ERA5-standardized 10/100/150 hPa stratospheric SSW coupling, 1 km
                   USGS DEM/PCAPS cold-pool downscaling, MET Norway titanlib SCT station QC, and front-aware Kalman bias persistence.
                 </p>
                 {data && data.active_models.length > 0 && (
@@ -202,13 +203,13 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
               <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-3`}>
                 <div className="rounded-xl border border-cyan-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
                   <div className="text-[11px] font-bold uppercase tracking-wide text-cyan-600 dark:text-cyan-400">
-                    Phase 1 · Quantile ML-MOS v5 (Asymmetric CV+ Split-CQR)
+                    Phase 1 · Quantile ML-MOS v5.1 (Seasonal Mondrian CQR-r + Online ACI)
                   </div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
                     Quantile p10/p50/p90, Hourly &amp; Multi-Hazard Calibration
                   </p>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                    Trained on 321,141 4-year Arkansas hourly METARs + 1 km USGS DEM Cold-Drainage topography with strict zero-leakage chronological holdout &amp; 4-season Asymmetric CV+ Split-CQR conformal calibration. Beats NBM / raw baselines across daily High (2.47→2.30°F, 78.9% 80%-band coverage, ≥92°F extreme heat 3.95→2.82°F), daily Low (3.58→2.88°F, ≤28°F hard freeze 2.81→2.45°F), hourly Temp (2.40→2.19°F), Peak Gusts (4.04→2.80 mph), and Winter Frozen/Ice Brier (0.019 / 0.083).
+                    Trained on 321,141 4-year Arkansas hourly METARs + 1 km USGS DEM Cold-Drainage topography with strict zero-leakage chronological holdout, 4-season Mondrian Scaled CQR-r conformal intervals, and live 21-day rolling Adaptive Conformal Inference (ACI) preserving asymmetric freeze &amp; heat tails. Beats NBM / raw baselines across daily High (2.47→2.30°F, 81.4% 80%-band coverage, Winkler 10.54, ≥92°F heat 3.95→2.82°F), daily Low (3.58→2.88°F, 78.9% DJF winter coverage, Winkler 13.25, ≤28°F hard freeze 2.81→2.45°F), hourly Temp (2.40→2.19°F), Peak Gusts (4.04→2.80 mph), and Winter Frozen/Ice Brier (0.019 / 0.083).
                   </p>
                 </div>
                 <div className="rounded-xl border border-emerald-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
@@ -224,24 +225,24 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
                 </div>
                 <div className="rounded-xl border border-violet-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
                   <div className="text-[11px] font-bold uppercase tracking-wide text-violet-600 dark:text-violet-400">
-                    Phase 3 v3 · 3-Model Ensemble AI Future Radar (+2 hr)
+                    Phase 3 v3 · 3-Model Ensemble AI Future Radar (+2 hr) + Dual-Pol QPF
                   </div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                    Multi-Sensor NEXRAD + GOES-19 Ensemble Nowcaster
+                    Multi-Sensor NEXRAD + GOES-19 + Dual-Pol MRMS PrecipRate Nowcaster
                   </p>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                    3-member diverse semi-Lagrangian flow + GOES-19 IR/GLM residual fusion ensemble trained on 42 real 2023–2026 Arkansas tornado &amp; flash-flood outbreaks (1 km MRMS + GOES-16/19 Band 13 IR + GLM Lightning + DEM), running in ~204 ms on CPU. Beats v2, v1, and optical flow across all unseen metrics (CSI≥20 0.6385, CSI≥35 0.2986, CSI≥45 0.0994, CI Recall 32.9%, 9.42 dBZ Wet MAE).
+                    3-member diverse semi-Lagrangian flow + GOES-19 IR/GLM residual fusion ensemble trained on 42 real 2023–2026 Arkansas tornado &amp; flash-flood outbreaks (1 km MRMS + GOES-16/19 Band 13 IR + GLM Lightning + DEM), paired with live hail-immune Dual-Pol MRMS Specific Attenuation PrecipRate advection/calibration for 0–2 hr rainfall totals (~204 ms neural inference on CPU; unseen CSI≥20 0.6385, CSI≥35 0.2986, CSI≥45 0.0994, CI Recall 32.9%, 9.42 dBZ Wet MAE).
                   </p>
                 </div>
                 <div className="rounded-xl border border-rose-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
                   <div className="text-[11px] font-bold uppercase tracking-wide text-rose-600 dark:text-rose-400">
-                    Arkansas Severe Storm Probability ML v3 (Population-Debiased)
+                    Arkansas Severe ML v4 (MRMS Radar + Nocturnal HRRR) &amp; Operational GEFS Days 4–8 ML
                   </div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                    Zero-Lat/Lon 25-Mile Severe Probabilities + Days 4–8 Synoptic ML + Heeler Sig
+                    Zero-Lat/Lon 25-Mile Severe Probabilities + True Operational GEFS Days 4–8 + Heeler Sig
                   </p>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                    Trained on 62,823 station-days (2022–2025) of direct AWS S3 HRRR 3 km environments against official NOAA SPC WCM verified reports with raw coordinates removed so rural Arkansas counties are never under-warned relative to metro corridors. On unseen 2025 AR weather, 7 of 8 heads passed strict holdout gating (Tornado AUC 0.965, Hail 0.933 / rural 0.935, Wind 0.908 / rural 0.910, Combined 0.920, EF2+ Sig Tornado 0.978, ≥75 mph Sig Wind 0.926, plus new Days 4–8 Synoptic Combined BSS +0.191 / AUC 0.920) — fused with SHERBS3 cool-season HSLC, live 2-min ProbSevere v3, 3 km REFS, and March 2026 SPC CIG1–3.
+                    Trained on 62,823 station-days (2022–2025) of 5-window diurnal + nocturnal 06Z/09Z HRRR 3 km environments against official NOAA SPC WCM reports + 4-year AWS S3 MRMS 24h MESH (≥32/50.8 mm) &amp; convective-gated 0–2 km RotationTrack with raw coordinates removed. On unseen 2025 AR weather, 9 of 9 heads passed strict holdout gating (Tornado AUC 0.973, Wind 0.916 [rural 0.916], Hail 0.917 [LSR 0.931], Combined 0.922 [LSR 0.928, BSS +0.202], EF2+ Sig Tornado 0.986, ≥75 mph Sig Wind 0.940, ≥2&quot; Sig Hail 0.950 [LSR 0.970], Mesocyclone 0.922 [BSS +0.186]) — paired with our zero-domain-shift Operational GEFS v12 Days 4–8 ML (249,357 station-lead-days; unseen 2025 AUC 0.852 / LSR 0.870 / BSS +0.127: Day 4 0.869 → Day 7 0.830), exact 0–3 km SHERBS3 + MOSH forcing, 2-min ProbSevere v3, 3 km REFS, and March 2026 SPC CIG1–3.
                   </p>
                 </div>
                 <div className="rounded-xl border border-amber-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">

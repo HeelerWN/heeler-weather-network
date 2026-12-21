@@ -1304,37 +1304,37 @@ pub fn parse_cpc_gefs_teleconnection_csv(id: &str, name: &str, csv: &str) -> Opt
     })
 }
 
-/// Parses live NOAA PSL Real-time OLR MJO Index (`romi.cpcolr.1x.txt`, Kiladis et al. 2014).
-/// Applies the official NOAA PSL rotation (`RMM1_eq = PC2`, `RMM2_eq = -PC1`) so the 8 MJO
-/// phases match Wheeler-Hendon (2004) 1-to-1 and translates active tropical convection into
-/// validated Arkansas Days 8–14 lag impacts.
-fn parse_psl_romi_mjo(raw: &str, month: u32) -> Option<TeleconnectionIndex> {
-    let mut latest: Option<(String, f64, f64, f64)> = None;
-    for line in raw.lines() {
-        let p: Vec<&str> = line.split_whitespace().collect();
-        if p.len() < 7 {
-            continue;
-        }
-        let (Ok(yr), Ok(mo), Ok(dy)) = (p[0].parse::<i32>(), p[1].parse::<u32>(), p[2].parse::<u32>()) else {
-            continue;
-        };
-        let (Ok(pc1), Ok(pc2), Ok(amp)) = (p[4].parse::<f64>(), p[5].parse::<f64>(), p[6].parse::<f64>()) else {
-            continue;
-        };
-        if pc1.is_finite() && pc2.is_finite() && amp.is_finite() && amp < 50.0 {
-            latest = Some((format!("{:04}-{:02}-{:02}", yr, mo, dy), pc1, pc2, amp));
-        }
-    }
-    let (_date_s, pc1, pc2, amp) = latest?;
-    // Official NOAA PSL Kiladis (2014) ROMI -> Wheeler-Hendon RMM phase mapping
-    let rmm1_eq = pc2;
-    let rmm2_eq = -pc1;
-    let deg = rmm2_eq.atan2(rmm1_eq).to_degrees().rem_euclid(360.0);
-    // WH04 phase sectors: [180,225)->1, [225,270)->2, [270,315)->3, [315,360)->4, [0,45)->5, ...
-    let phase_num: u8 = ((((deg + 180.0).rem_euclid(360.0) / 45.0).floor() as u8) % 8) + 1;
-    let cool_season = matches!(month, 10 | 11 | 12 | 1 | 2 | 3 | 4);
+#[derive(Debug, Deserialize)]
+struct Era5PchClimo {
+    pch100_mean_m: Vec<f64>,
+    pch100_std_m: Vec<f64>,
+    pch150_mean_m: Vec<f64>,
+    pch150_std_m: Vec<f64>,
+}
 
-    let (phase_lbl, impact) = if amp < 1.0 {
+fn era5_pch_climo() -> &'static Era5PchClimo {
+    static CLIMO: std::sync::OnceLock<Era5PchClimo> = std::sync::OnceLock::new();
+    CLIMO.get_or_init(|| {
+        serde_json::from_str(include_str!("../../data/era5_pch_climo_1991_2020.json"))
+            .expect("embedded era5_pch_climo_1991_2020.json must be valid JSON")
+    })
+}
+
+fn pch_climo_for_doy(doy: u32) -> (f64, f64, f64, f64) {
+    let c = era5_pch_climo();
+    let idx = (doy.saturating_sub(1) as usize).min(c.pch100_mean_m.len().saturating_sub(1));
+    (
+        c.pch100_mean_m[idx],
+        c.pch100_std_m[idx].max(15.0),
+        c.pch150_mean_m[idx],
+        c.pch150_std_m[idx].max(15.0),
+    )
+}
+
+/// Shared Arkansas MJO phase impact wording (Wheeler & Hendon 2004; Gensini & Marinaro 2016).
+fn format_mjo_phase_impact(phase_num: u8, amp: f64, month: u32, extra_note: Option<&str>) -> (String, String) {
+    let cool_season = matches!(month, 10 | 11 | 12 | 1 | 2 | 3 | 4);
+    let (phase_lbl, mut impact) = if amp < 1.0 {
         (
             format!("Weak (Ph {})", phase_num),
             format!(
@@ -1381,6 +1381,105 @@ fn parse_psl_romi_mjo(raw: &str, month: u32) -> Option<TeleconnectionIndex> {
             ),
         )
     };
+    if let Some(note) = extra_note {
+        impact.push(' ');
+        impact.push_str(note);
+    }
+    (phase_lbl, impact)
+}
+
+/// Extracts latest (date_iso, phase_num, amp) from NOAA PSL Real-time OLR MJO Index (`romi.cpcolr.1x.txt`).
+fn extract_psl_romi_latest(raw: &str) -> Option<(String, u8, f64)> {
+    let mut latest: Option<(String, f64, f64, f64)> = None;
+    for line in raw.lines() {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() < 7 {
+            continue;
+        }
+        let (Ok(yr), Ok(mo), Ok(dy)) = (p[0].parse::<i32>(), p[1].parse::<u32>(), p[2].parse::<u32>()) else {
+            continue;
+        };
+        let (Ok(pc1), Ok(pc2), Ok(amp)) = (p[4].parse::<f64>(), p[5].parse::<f64>(), p[6].parse::<f64>()) else {
+            continue;
+        };
+        if pc1.is_finite() && pc2.is_finite() && amp.is_finite() && amp < 50.0 {
+            latest = Some((format!("{:04}-{:02}-{:02}", yr, mo, dy), pc1, pc2, amp));
+        }
+    }
+    let (date_s, pc1, pc2, amp) = latest?;
+    let rmm1_eq = pc2;
+    let rmm2_eq = -pc1;
+    let deg = rmm2_eq.atan2(rmm1_eq).to_degrees().rem_euclid(360.0);
+    let phase_num: u8 = ((((deg + 180.0).rem_euclid(360.0) / 45.0).floor() as u8) % 8) + 1;
+    Some((date_s, phase_num, amp))
+}
+
+fn build_bom_rmm_teleconnection(
+    phase_num: u8,
+    amp: f64,
+    month: u32,
+    romi_diag: Option<(u8, f64)>,
+) -> TeleconnectionIndex {
+    let extra = romi_diag.and_then(|(romi_ph, romi_amp)| {
+        if amp >= 1.0 && romi_amp < 0.80 {
+            Some(format!(
+                "(Note: tropical OLR convection via NOAA ROMI has eased to amp {:.2}, so planetary wind inertia is driving the remaining RMM signal.)",
+                romi_amp
+            ))
+        } else if amp < 1.0 && romi_amp >= 1.15 {
+            Some(format!(
+                "(Note: emerging tropical convection detected on NOAA ROMI Phase {} amp {:.2} ahead of wind-index RMM response.)",
+                romi_ph, romi_amp
+            ))
+        } else {
+            None
+        }
+    });
+    let (phase_lbl, impact) = format_mjo_phase_impact(phase_num, amp, month, extra.as_deref());
+
+    TeleconnectionIndex {
+        id: "MJO".into(),
+        name: "Madden-Julian Oscillation (MJO · RMM)".into(),
+        current_value: (amp * 100.0).round() / 100.0,
+        day_8_14_mean: phase_num as f64,
+        phase: phase_lbl,
+        arkansas_impact: impact,
+    }
+}
+
+/// Parses live official Australian Bureau of Meteorology (BoM) Wheeler-Hendon Real-time Multivariate MJO
+/// (`rmm.74toRealtime.txt`, Wheeler & Hendon 2004 MWR — matching NOAA CPC & Gensini Arkansas lag composites)
+/// and cross-checks with NOAA PSL convective `ROMI` (Kiladis et al. 2014) to flag circulation-vs-convection decoupling!
+fn parse_bom_rmm_mjo(raw: &str, month: u32, romi_diag: Option<(u8, f64)>) -> Option<TeleconnectionIndex> {
+    let mut latest: Option<(String, f64, f64, u8, f64)> = None;
+    for line in raw.lines() {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() < 7 {
+            continue;
+        }
+        let (Ok(yr), Ok(mo), Ok(dy)) = (p[0].parse::<i32>(), p[1].parse::<u32>(), p[2].parse::<u32>()) else {
+            continue;
+        };
+        let (Ok(rmm1), Ok(rmm2), Ok(ph), Ok(amp)) = (
+            p[3].parse::<f64>(),
+            p[4].parse::<f64>(),
+            p[5].parse::<u8>(),
+            p[6].parse::<f64>(),
+        ) else {
+            continue;
+        };
+        if rmm1.is_finite() && rmm2.is_finite() && amp.is_finite() && amp < 50.0 && (1..=8).contains(&ph) {
+            latest = Some((format!("{:04}-{:02}-{:02}", yr, mo, dy), rmm1, rmm2, ph, amp));
+        }
+    }
+    let (_date_s, _rmm1, _rmm2, phase_num, amp) = latest?;
+    Some(build_bom_rmm_teleconnection(phase_num, amp, month, romi_diag))
+}
+
+/// Fallback parser for live NOAA PSL Real-time OLR MJO Index (`romi.cpcolr.1x.txt`, Kiladis et al. 2014).
+fn parse_psl_romi_mjo(raw: &str, month: u32) -> Option<TeleconnectionIndex> {
+    let (_date_s, phase_num, amp) = extract_psl_romi_latest(raw)?;
+    let (phase_lbl, impact) = format_mjo_phase_impact(phase_num, amp, month, None);
 
     Some(TeleconnectionIndex {
         id: "MJO".into(),
@@ -1392,32 +1491,32 @@ fn parse_psl_romi_mjo(raw: &str, month: u32) -> Option<TeleconnectionIndex> {
     })
 }
 
-/// Two-layer Stratospheric Polar Vortex SSW Downward Coupling tracker (Baldwin & Dunkerton 2001):
+/// Three-layer Stratospheric Polar Vortex SSW Downward Coupling tracker
+/// (Baldwin & Thompson 2009 QJRMS; Karpechko et al. 2017 QJRMS; Domeisen et al. 2020/2022):
 /// Samples live NOAA GFS 10-day `10 hPa` zonal-mean wind `U10` at 60°N (8 longitudes) AND
-/// `100 hPa` Polar Cap Height (`PCH`, 75°N–85°N) so we explicitly distinguish downward-coupled
-/// SSWs from the ~1/3 of reversals that fizzle above 100 hPa without reaching Arkansas!
+/// cosine-latitude area-weighted `65°N–85°N` Polar Cap Geopotential Height (`PCH`) at BOTH `100 hPa`
+/// and `150 hPa`, standardized against our exact 30-year ECMWF ERA5 (1991–2020) daily mean & std dev!
 async fn fetch_stratospheric_vortex_coupling(
     client: &Client,
     cache: &CacheStore,
     today: NaiveDate,
 ) -> Option<TeleconnectionIndex> {
-    let cache_key = "strat_polar_vortex_gfs:v1";
+    let cache_key = "strat_polar_vortex_gfs:v2";
     if let Some(cached) = cache.get_fresh::<TeleconnectionIndex>(cache_key) {
         return Some(cached);
     }
 
-    // 8 points around 60°N for true zonal-mean U10 + 5 polar cap points (75°N ring + 85°N) for 100 hPa PCH
-    let url = "https://api.open-meteo.com/v1/gfs?latitude=60,60,60,60,60,60,60,60,75,75,75,75,85&longitude=0,45,90,135,180,-135,-90,-45,0,90,180,-90,0&hourly=wind_speed_10hPa,wind_direction_10hPa,geopotential_height_100hPa&wind_speed_unit=ms&forecast_days=10&timezone=UTC";
+    let url = "https://api.open-meteo.com/v1/gfs?latitude=60,60,60,60,60,60,60,60,65,65,65,65,65,65,65,65,75,75,75,75,85&longitude=0,45,90,135,180,-135,-90,-45,0,45,90,135,180,-135,-90,-45,0,90,180,-90,0&hourly=wind_speed_10hPa,wind_direction_10hPa,geopotential_height_100hPa,geopotential_height_150hPa&wind_speed_unit=ms&forecast_days=10&timezone=UTC";
     let resp = client
         .get(url)
         .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(12))
         .send()
         .await
         .ok()?;
     let arr = resp.error_for_status().ok()?.json::<Value>().await.ok()?;
     let pts = arr.as_array()?;
-    if pts.len() < 13 {
+    if pts.len() < 21 {
         return cache.get_stale::<TeleconnectionIndex>(cache_key);
     }
 
@@ -1428,7 +1527,6 @@ async fn fetch_stratospheric_vortex_coupling(
             let spd = pt.pointer(&format!("/hourly/wind_speed_10hPa/{}", hr)).and_then(|v| v.as_f64())?;
             let dir = pt.pointer(&format!("/hourly/wind_direction_10hPa/{}", hr)).and_then(|v| v.as_f64())?;
             if spd.is_finite() && dir.is_finite() {
-                // Meteorological wind direction: 270° (west) -> -sin(270°) = +1.0 westerly
                 sum += -spd * dir.to_radians().sin();
                 cnt += 1;
             }
@@ -1436,40 +1534,82 @@ async fn fetch_stratospheric_vortex_coupling(
         (cnt >= 6).then_some(sum / cnt as f64)
     };
 
-    let pch100_at_hr = |hr: usize| -> Option<f64> {
-        let mut sum = 0.0_f64;
-        let mut cnt = 0usize;
-        for pt in &pts[8..13] {
-            let z = pt.pointer(&format!("/hourly/geopotential_height_100hPa/{}", hr)).and_then(|v| v.as_f64())?;
-            if z.is_finite() && z > 12_000.0 && z < 19_000.0 {
-                sum += z;
-                cnt += 1;
+    let pch_level_at_hr = |hr: usize, var_name: &str, lo_m: f64, hi_m: f64| -> Option<f64> {
+        let ring_mean = |slice: &[Value]| -> Option<f64> {
+            let mut s = 0.0_f64;
+            let mut n = 0usize;
+            for pt in slice {
+                if let Some(z) = pt.pointer(&format!("/hourly/{}/{}", var_name, hr)).and_then(|v| v.as_f64()) {
+                    if z.is_finite() && z > lo_m && z < hi_m {
+                        s += z;
+                        n += 1;
+                    }
+                }
             }
-        }
-        (cnt >= 4).then_some(sum / cnt as f64)
+            (n > 0).then_some(s / n as f64)
+        };
+        let r65 = ring_mean(&pts[8..16])?;
+        let r75 = ring_mean(&pts[16..20])?;
+        let r85 = ring_mean(&pts[20..21]).unwrap_or(r75);
+        let w65 = 65.0_f64.to_radians().cos() * 0.5;
+        let w75 = 75.0_f64.to_radians().cos();
+        let w85 = 85.0_f64.to_radians().cos();
+        Some((r65 * w65 + r75 * w75 + r85 * w85) / (w65 + w75 + w85))
     };
 
     let u10_now = u10_at_hr(0)?;
     let mut u10_min_fcst = u10_now;
-    let mut max_pch100 = pch100_at_hr(0).unwrap_or(15_600.0);
-    for hr in (24..=216).step_by(24) {
+    let mut peak_sig100 = f64::NEG_INFINITY;
+    let mut peak_sig150 = f64::NEG_INFINITY;
+    let mut cur_run_100 = 0usize;
+    let mut max_run_100 = 0usize;
+    let mut cur_run_150 = 0usize;
+    let mut max_run_150 = 0usize;
+
+    for day_off in 0..=9usize {
+        let hr = day_off * 24;
         if let Some(u) = u10_at_hr(hr) {
             if u < u10_min_fcst {
                 u10_min_fcst = u;
             }
         }
-        if let Some(z) = pch100_at_hr(hr) {
-            if z > max_pch100 {
-                max_pch100 = z;
+        let d_valid = today + ChronoDuration::days(day_off as i64);
+        let (m100, s100, m150, s150) = pch_climo_for_doy(d_valid.ordinal());
+        if let Some(z100) = pch_level_at_hr(hr, "geopotential_height_100hPa", 12_000.0, 19_000.0) {
+            let sig = (z100 - m100) / s100;
+            if sig > peak_sig100 {
+                peak_sig100 = sig;
+            }
+            if sig >= 1.5 {
+                cur_run_100 += 1;
+                max_run_100 = max_run_100.max(cur_run_100);
+            } else {
+                cur_run_100 = 0;
+            }
+        }
+        if let Some(z150) = pch_level_at_hr(hr, "geopotential_height_150hPa", 10_000.0, 16_000.0) {
+            let sig = (z150 - m150) / s150;
+            if sig > peak_sig150 {
+                peak_sig150 = sig;
+            }
+            if sig >= 1.2 {
+                cur_run_150 += 1;
+                max_run_150 = max_run_150.max(cur_run_150);
+            } else {
+                cur_run_150 = 0;
             }
         }
     }
+    if !peak_sig100.is_finite() {
+        peak_sig100 = 0.0;
+    }
+    if !peak_sig150.is_finite() {
+        peak_sig150 = 0.0;
+    }
 
-    // Seasonal 75°N–85°N 100 hPa polar cap height climatology (~15,150 m winter -> ~16,350 m summer)
-    let doy = today.ordinal() as f64;
-    let pch_climo_m = 15_750.0 + 600.0 * (2.0 * std::f64::consts::PI * (doy - 195.0) / 365.25).cos();
-    let pch100_anom_m = max_pch100 - pch_climo_m;
-    let is_summer_strat = (105..=273).contains(&today.ordinal()); // mid-Apr through Sep
+    let is_summer_strat = (105..=273).contains(&today.ordinal());
+    let sustained_coupled = max_run_100 >= 5 && (max_run_150 >= 3 || peak_sig150 >= 1.5);
+    let developing_coupled = peak_sig100 >= 1.5 && (max_run_100 >= 2 || peak_sig150 >= 1.2);
 
     let (phase, impact) = if is_summer_strat {
         (
@@ -1480,20 +1620,28 @@ async fn fetch_stratospheric_vortex_coupling(
             ),
         )
     } else if u10_now <= 0.0 || u10_min_fcst <= 0.0 {
-        if pch100_anom_m >= 180.0 {
+        if sustained_coupled {
             (
                 "SSW Coupled".to_string(),
                 format!(
-                    "Major 10 hPa vortex reversal (U10 {:+.1} m/s, 10d min {:+.1} m/s) WITH active 100 hPa downward coupling ({:+.0} m PCH) — elevated odds of Arctic cold surges reaching Arkansas in 2–4 weeks.",
-                    u10_now, u10_min_fcst, pch100_anom_m
+                    "Major 10 hPa vortex reversal (U10 {:+.1} → {:+.1} m/s) WITH sustained 100/150 hPa downward coupling (peak {:+.1}σ / {:+.1}σ vs. ERA5 1991–2020, {} consecutive days >=+1.5σ) — elevated odds of Arctic cold surges reaching Arkansas in 2–4 weeks.",
+                    u10_now, u10_min_fcst, peak_sig100, peak_sig150, max_run_100
+                ),
+            )
+        } else if developing_coupled {
+            (
+                "Coupling Watch".to_string(),
+                format!(
+                    "Major 10 hPa reversal (U10 {:+.1} → {:+.1} m/s) with initial 100/150 hPa warming (peak {:+.1}σ / {:+.1}σ, {}d >=+1.5σ; 5-day sustained coupling not yet locked in) — watch closely for late-month Arkansas cold risk.",
+                    u10_now, u10_min_fcst, peak_sig100, peak_sig150, max_run_100
                 ),
             )
         } else {
             (
                 "SSW Uncoupled".to_string(),
                 format!(
-                    "Upper 10 hPa reversal detected (U10 {:+.1} m/s, 10d min {:+.1} m/s), but 100 hPa lower-stratosphere coupling is NOT yet confirmed ({:+.0} m PCH) — ~1/3 of SSWs fizzle aloft without bringing Arctic air to Arkansas.",
-                    u10_now, u10_min_fcst, pch100_anom_m
+                    "Upper 10 hPa reversal detected (U10 {:+.1} → {:+.1} m/s), but 100/150 hPa tropopause coupling is NOT confirmed (peak {:+.1}σ / {:+.1}σ vs. ERA5 1991–2020) — ~43% of SSWs fail to propagate downward to Arkansas.",
+                    u10_now, u10_min_fcst, peak_sig100, peak_sig150
                 ),
             )
         }
@@ -1501,23 +1649,23 @@ async fn fetch_stratospheric_vortex_coupling(
         (
             "Weakened".to_string(),
             format!(
-                "Disturbed/weakened stratospheric polar vortex (60°N U10 {:+.1} → {:+.1} m/s, 100 hPa PCH {:+.0} m) — monitor for possible late-month downward coupling.",
-                u10_now, u10_min_fcst, pch100_anom_m
+                "Disturbed/weakened stratospheric polar vortex (60°N U10 {:+.1} → {:+.1} m/s; 100/150 hPa PCH {:+.1}σ / {:+.1}σ vs. ERA5 normal) — monitor for potential late-month downward coupling.",
+                u10_now, u10_min_fcst, peak_sig100, peak_sig150
             ),
         )
     } else {
         (
             "Strong".to_string(),
             format!(
-                "Strong, intact stratospheric polar vortex (60°N U10 {:+.1} m/s, 10d min {:+.1} m/s; 100 hPa PCH {:+.0} m) — no SSW-driven Arctic disruption signaled for Arkansas.",
-                u10_now, u10_min_fcst, pch100_anom_m
+                "Strong, intact stratospheric polar vortex (60°N U10 {:+.1} m/s, 10d min {:+.1} m/s; 100/150 hPa PCH {:+.1}σ / {:+.1}σ vs. ERA5 1991–2020) — no SSW-driven Arctic disruption signaled for Arkansas.",
+                u10_now, u10_min_fcst, peak_sig100, peak_sig150
             ),
         )
     };
 
     let idx = TeleconnectionIndex {
         id: "SPV".into(),
-        name: "Stratospheric Polar Vortex (10/100 hPa)".into(),
+        name: "Stratospheric Polar Vortex (10/100/150 hPa)".into(),
         current_value: (u10_now * 10.0).round() / 10.0,
         day_8_14_mean: (u10_min_fcst * 10.0).round() / 10.0,
         phase,
@@ -1527,10 +1675,10 @@ async fn fetch_stratospheric_vortex_coupling(
     Some(idx)
 }
 
-/// Fetches live official NOAA CPC GEFS 14-day AO/NAO/PNA + NOAA PSL MJO (ROMI) +
-/// two-layer 10/100 hPa Stratospheric Polar Vortex SSW downward coupling (cached 6–12h).
+/// Fetches live official NOAA CPC GEFS 14-day AO/NAO/PNA + official BoM Wheeler-Hendon MJO (RMM)
+/// cross-checked against NOAA PSL ROMI + three-layer 10/100/150 hPa ERA5-standardized Stratospheric Polar Vortex.
 async fn fetch_cpc_teleconnections(client: &Client, cache: &CacheStore) -> Vec<TeleconnectionIndex> {
-    let cache_key = "cpc_teleconnections_gefs:v2";
+    let cache_key = "cpc_teleconnections_gefs:v3";
     if let Some(cached) = cache.get_fresh::<Vec<TeleconnectionIndex>>(cache_key) {
         return cached;
     }
@@ -1557,15 +1705,69 @@ async fn fetch_cpc_teleconnections(client: &Client, cache: &CacheStore) -> Vec<T
         futures_util_join3(futs).await
     };
     let mjo_fut = async {
-        let resp = client
-            .get("https://psl.noaa.gov/mjo/mjoindex/romi.cpcolr.1x.txt")
-            .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-            .ok()?;
-        let txt = resp.error_for_status().ok()?.text().await.ok()?;
-        parse_psl_romi_mjo(&txt, today.month())
+        // Primary: Columbia University IRI Data Library open live mirror of official BoM Wheeler-Hendon RMM
+        // (avoids bom.gov.au WAF 403s while serving exact daily BoM RMM phase & amplitude!).
+        let iri_req = async {
+            let amp_fut = async {
+                let r = client
+                    .get("https://iridl.ldeo.columbia.edu/SOURCES/.BoM/.MJO/.RMM/.amplitude/T/last/VALUE/data.tsv")
+                    .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    .ok()?;
+                let txt = r.error_for_status().ok()?.text().await.ok()?;
+                txt.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0 && *v < 25.0)
+            };
+            let ph_fut = async {
+                let r = client
+                    .get("https://iridl.ldeo.columbia.edu/SOURCES/.BoM/.MJO/.RMM/.phase/T/last/VALUE/data.tsv")
+                    .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    .ok()?;
+                let txt = r.error_for_status().ok()?.text().await.ok()?;
+                let v = txt.trim().parse::<f64>().ok()?.round() as u8;
+                (1..=8).contains(&v).then_some(v)
+            };
+            let (amp, ph) = tokio::join!(amp_fut, ph_fut);
+            Some((ph?, amp?))
+        };
+        let bom_req = async {
+            let resp = client
+                .get("https://www.bom.gov.au/clim_data/IDCKGEM000/rmm.74toRealtime.txt")
+                .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await
+                .ok()?;
+            resp.error_for_status().ok()?.text().await.ok()
+        };
+        let romi_req = async {
+            let resp = client
+                .get("https://psl.noaa.gov/mjo/mjoindex/romi.cpcolr.1x.txt")
+                .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .ok()?;
+            resp.error_for_status().ok()?.text().await.ok()
+        };
+        let (iri_rmm, bom_txt, romi_txt) = tokio::join!(iri_req, bom_req, romi_req);
+        let romi_diag = romi_txt
+            .as_deref()
+            .and_then(extract_psl_romi_latest)
+            .map(|(_, ph, amp)| (ph, amp));
+        if let Some((ph, amp)) = iri_rmm {
+            return Some(build_bom_rmm_teleconnection(ph, amp, today.month(), romi_diag));
+        }
+        if let Some(bt) = bom_txt.as_deref() {
+            if let Some(rmm) = parse_bom_rmm_mjo(bt, today.month(), romi_diag) {
+                return Some(rmm);
+            }
+        }
+        romi_txt.as_deref().and_then(|rt| parse_psl_romi_mjo(rt, today.month()))
     };
     let spv_fut = fetch_stratospheric_vortex_coupling(client, cache, today);
 
@@ -2917,7 +3119,7 @@ pub async fn build_long_range_outlook(
         heeler_6_10_precip: Some(heeler_verdicts.p_6_10),
         heeler_8_14_temp: Some(heeler_verdicts.t_8_14),
         heeler_8_14_precip: Some(heeler_verdicts.p_8_14),
-        model_sources: format!("{} + {} + Official NOAA CPC AO/NAO/PNA, PSL MJO (ROMI), 10/100 hPa SSW & 6–14 Day", ens_source, grid_source),
+        model_sources: format!("{} + {} + Official NOAA CPC AO/NAO/PNA, BoM RMM / PSL ROMI MJO, ERA5 10/100/150 hPa SSW & 6–14 Day", ens_source, grid_source),
         ai_model_used,
         failover,
     };
@@ -3453,7 +3655,7 @@ pub async fn build_seasonal_outlook(
 ) -> Result<SeasonalOutlookResponse> {
     let now_utc = Utc::now();
     let (_, updated_at_label, _, _) = compute_update_schedule(now_utc);
-    let cache_key = format!("seasonal_outlook:v3:sim{}", if simulate_ai_down { 1 } else { 0 });
+    let cache_key = format!("seasonal_outlook:v4:sim{}", if simulate_ai_down { 1 } else { 0 });
     if let Some(cached) = cache.get_fresh::<SeasonalOutlookResponse>(&cache_key) {
         return Ok(cached);
     }
@@ -3465,15 +3667,23 @@ pub async fn build_seasonal_outlook(
     let m1_window = format!("{} – {}", m1_start.format("%b %-d"), m1_end.format("%b %-d"));
     let m3_window = format!("{} – {}", m1_start.format("%b %-d"), m3_end.format("%b %-d, %Y"));
 
-    // Fetch EC46 & SEAS5 sequentially with a tiny polite pause so seasonal-api.open-meteo.com never trips per-second 429 burst limits
+    // Fetch hindcast-debiased NOAA NMME (eliminating raw coupled-model climate drift!) concurrently
+    // alongside ECMWF EC46/SEAS5, ENSO ONI, and official NOAA CPC outlooks.
     let seasonal_models_fut = async {
         let ec46 = fetch_open_meteo_seasonal_model(client, cache, "ecmwf_ec46", 45, 43_200).await;
         tokio::time::sleep(Duration::from_millis(750)).await;
         let seas5 = fetch_open_meteo_seasonal_model(client, cache, "ecmwf_seas5", 92, 86_400).await;
         (ec46, seas5)
     };
-    let ((ec46_opt, seas5_opt), enso, cpc_1m_t, cpc_1m_p, cpc_3m_t, cpc_3m_p) = tokio::join!(
+    let nmme_fut = async {
+        match crate::services::s3_nwp::fetch_noaa_nmme_snapshot(cache, &cfg.data_dir).await {
+            Ok(s) => Some(s),
+            Err(_) => crate::services::s3_nwp::get_cached_noaa_nmme(cache),
+        }
+    };
+    let ((ec46_opt, seas5_opt), nmme_opt, enso, cpc_1m_t, cpc_1m_p, cpc_3m_t, cpc_3m_p) = tokio::join!(
         seasonal_models_fut,
+        nmme_fut,
         fetch_cpc_enso_status(client, cache),
         query_cpc_point_verdict(client, "cpc_mthly_temp_outlk", 0, &m1_window),
         query_cpc_point_verdict(client, "cpc_mthly_precip_outlk", 0, &m1_window),
@@ -3490,7 +3700,46 @@ pub async fn build_seasonal_outlook(
         ("South AR & Delta", 33.21, 2),
     ];
 
-    // Helper to build a horizon (1-Month: days 1..31 blending EC46 70% + SEAS5 30%; 3-Month: days 1..91 SEAS5)
+    let nmme_to_stats = |nm: &crate::services::s3_nwp::NmmeRegionMetrics,
+                         rlat: f64,
+                         day_s: usize,
+                         day_e: usize,
+                         n_models: usize|
+     -> SeasonalSliceStats {
+        let mut norm_hi_s = 0.0_f64;
+        let mut norm_lo_s = 0.0_f64;
+        let mut norm_pcp_s = 0.0_f64;
+        let mut cnt = 0usize;
+        for d_off in day_s..day_e {
+            let d = ct_today + ChronoDuration::days(d_off as i64);
+            let (nh, nl) = arkansas_normal_temps(rlat, d);
+            norm_hi_s += nh as f64;
+            norm_lo_s += nl as f64;
+            norm_pcp_s += arkansas_normal_daily_precip_in(d);
+            cnt += 1;
+        }
+        let nd = cnt.max(1) as f64;
+        let nh = norm_hi_s / nd;
+        let nl = norm_lo_s / nd;
+        let t_anom = nm.temp_anomaly_f.unwrap_or(0.0);
+        let p_anom = nm.precip_anomaly_pct.unwrap_or(0) as f64;
+        let tot_pcp = (norm_pcp_s * (1.0 + p_anom / 100.0)).max(0.0);
+        SeasonalSliceStats {
+            members: n_models * 15,
+            temp_anom_f: (t_anom * 10.0).round() / 10.0,
+            avg_high_f: nh + t_anom,
+            avg_low_f: nl + t_anom,
+            norm_high_f: nh,
+            norm_low_f: nl,
+            total_precip_in: (tot_pcp * 10.0).round() / 10.0,
+            precip_anom_pct: p_anom,
+            prob_above_temp: nm.prob_above_temp_pct,
+            prob_below_temp: nm.prob_below_temp_pct,
+            prob_above_precip: nm.prob_above_precip_pct,
+            prob_below_precip: nm.prob_below_precip_pct,
+        }
+    };
+
     let build_horizon = |horizon_id: &str,
                          title: &str,
                          window_label: &str,
@@ -3505,6 +3754,7 @@ pub async fn build_seasonal_outlook(
         let mut regions = Vec::with_capacity(3);
         let mut center_stat = SeasonalSliceStats::default();
         let mut have_center = false;
+        let has_nmme = nmme_opt.is_some();
 
         for &(rname, rlat, ridx) in &region_defs {
             let s_ec46 = if use_ec46 {
@@ -3513,10 +3763,20 @@ pub async fn build_seasonal_outlook(
                 None
             };
             let s_seas = seas5_arr.and_then(|a| evaluate_seasonal_entry_window(&a[ridx], rlat, 1, day_end));
-            let blended = if use_ec46 {
+            let s_ecmwf = if use_ec46 {
                 blend_seasonal_stats(s_ec46, 0.70, s_seas, 0.30)
             } else {
                 s_seas
+            };
+            let s_nmme = nmme_opt.as_ref().and_then(|nm| {
+                let map = if use_ec46 { &nm.horizon_1m } else { &nm.horizon_3m };
+                map.get(rname)
+                    .map(|rm| nmme_to_stats(rm, rlat, 1, day_end, nm.model_count.max(4)))
+            });
+            let blended = if use_ec46 {
+                blend_seasonal_stats(s_nmme, 0.55, s_ecmwf, 0.45)
+            } else {
+                blend_seasonal_stats(s_nmme, 0.75, s_ecmwf, 0.25)
             };
             if let Some(st) = blended {
                 if ridx == 1 {
@@ -3536,17 +3796,43 @@ pub async fn build_seasonal_outlook(
         }
 
         let mut months = Vec::with_capacity(slices.len());
-        for &(mlabel, s_idx, e_idx) in slices {
+        for (sl_i, &(mlabel, s_idx, e_idx)) in slices.iter().enumerate() {
             let s_ec46 = if use_ec46 {
                 ec46_arr.and_then(|a| evaluate_seasonal_entry_window(&a[1], 34.75, s_idx, e_idx))
             } else {
                 None
             };
             let s_seas = seas5_arr.and_then(|a| evaluate_seasonal_entry_window(&a[1], 34.75, s_idx, e_idx));
-            let blended = if use_ec46 {
+            let s_ecmwf = if use_ec46 {
                 blend_seasonal_stats(s_ec46, 0.70, s_seas, 0.30)
             } else {
                 s_seas
+            };
+            let s_nmme_slice = nmme_opt.as_ref().and_then(|nm| {
+                if use_ec46 {
+                    nm.horizon_1m
+                        .get("Central Arkansas")
+                        .map(|rm| nmme_to_stats(rm, 34.75, s_idx, e_idx, nm.model_count.max(4)))
+                } else {
+                    nm.monthly_slices.get(sl_i).map(|ms| {
+                        let rm = crate::services::s3_nwp::NmmeRegionMetrics {
+                            temp_anomaly_f: ms.temp_anomaly_f,
+                            precip_anomaly_pct: ms.precip_anomaly_pct,
+                            prob_above_temp_pct: ms.prob_above_temp_pct,
+                            prob_near_temp_pct: ms.prob_near_temp_pct,
+                            prob_below_temp_pct: ms.prob_below_temp_pct,
+                            prob_above_precip_pct: ms.prob_above_precip_pct,
+                            prob_near_precip_pct: ms.prob_near_precip_pct,
+                            prob_below_precip_pct: ms.prob_below_precip_pct,
+                        };
+                        nmme_to_stats(&rm, 34.75, s_idx, e_idx, nm.model_count.max(4))
+                    })
+                }
+            });
+            let blended = if use_ec46 {
+                blend_seasonal_stats(s_nmme_slice, 0.50, s_ecmwf, 0.50)
+            } else {
+                blend_seasonal_stats(s_nmme_slice, 0.75, s_ecmwf, 0.25)
             };
             if let Some(st) = blended {
                 months.push(SeasonalMonthSlice {
@@ -3566,7 +3852,14 @@ pub async fn build_seasonal_outlook(
             }
         }
 
-        let model_name = if use_ec46 && ec46_arr.is_some() && seas5_arr.is_some() {
+        let nmme_n = nmme_opt.as_ref().map(|n| n.model_count.max(4)).unwrap_or(5);
+        let model_name = if has_nmme && use_ec46 && ec46_arr.is_some() {
+            format!("NOAA NMME ({}-Model Hindcast-Debiased) + ECMWF EC46 (51m)", nmme_n)
+        } else if has_nmme && !use_ec46 && seas5_arr.is_some() {
+            format!("NOAA NMME ({}-Model Hindcast-Debiased) + ECMWF SEAS5 (51m)", nmme_n)
+        } else if has_nmme {
+            format!("NOAA NMME ({}-Model Hindcast-Debiased Seasonal Ensemble)", nmme_n)
+        } else if use_ec46 && ec46_arr.is_some() && seas5_arr.is_some() {
             "ECMWF EC46 (51m) + ECMWF SEAS5 (51m)".to_string()
         } else if use_ec46 && ec46_arr.is_some() {
             "ECMWF EC46 (51-Member Sub-Seasonal)".to_string()
@@ -3747,14 +4040,27 @@ pub async fn build_seasonal_outlook(
     } else {
         "Heeler ECMWF SEAS5 climate ensemble is refreshing".to_string()
     };
+    let has_nmme = nmme_opt.is_some();
+    let m1_ens_label = if has_nmme {
+        "NOAA NMME (hindcast-debiased) + ECMWF EC46"
+    } else {
+        "ECMWF EC46 + SEAS5"
+    };
+    let m3_ens_label = if has_nmme {
+        "NOAA NMME (hindcast-debiased) + ECMWF SEAS5"
+    } else {
+        "ECMWF SEAS5"
+    };
     let facts = format!(
-        "Arkansas 1-Month Rolling 30-Day ({}) outlook: {}; Official NOAA CPC Calendar Monthly ({}) calls {} Temp and {} Precip. Arkansas 3-Month Rolling 90-Day Seasonal ({}) outlook: {}; Official NOAA CPC Calendar Seasonal ({}) calls {} Temp and {} Precip. Note: our ECMWF ensemble uses a rolling 30/90-day window while NOAA CPC uses fixed calendar months. Current Pacific ENSO phase: {} (ONI {:+.2}°C for {}).",
+        "Arkansas 1-Month Rolling 30-Day ({}) outlook ({}): {}; Official NOAA CPC Calendar Monthly ({}) calls {} Temp and {} Precip. Arkansas 3-Month Rolling 90-Day Seasonal ({}) outlook ({}): {}; Official NOAA CPC Calendar Seasonal ({}) calls {} Temp and {} Precip. Note: our NOAA NMME + ECMWF seasonal blend anchors to hindcast-debiased climate anomalies while NOAA CPC uses fixed calendar months. Current Pacific ENSO phase: {} (ONI {:+.2}°C for {}).",
         one_month.window_label,
+        m1_ens_label,
         m1_heeler_str,
         one_month.cpc_temp.valid_label,
         fmt_cpc_fact(&one_month.cpc_temp),
         fmt_cpc_fact(&one_month.cpc_precip),
         three_month.window_label,
+        m3_ens_label,
         m3_heeler_str,
         three_month.cpc_temp.valid_label,
         fmt_cpc_fact(&three_month.cpc_temp),
@@ -3765,8 +4071,9 @@ pub async fn build_seasonal_outlook(
     );
 
     let fallback_briefing = format!(
-        "Over the next 30 days ({}), our ECMWF EC46 + SEAS5 seasonal ensemble leans {} ({:+.1}°F vs. normal) with {} ({:+}% vs. normal), compared alongside Official NOAA CPC ({} Temp / {} Precip). Over the full 3-month season ({}), SEAS5 leans {} ({:+.1}°F) with {} ({:+}%) under {} Pacific conditions (ONI {:+.2}°C).",
+        "Over the next 30 days ({}), our {} seasonal ensemble leans {} ({:+.1}°F vs. normal) with {} ({:+}% vs. normal), compared alongside Official NOAA CPC ({} Temp / {} Precip). Over the full 3-month season ({}), our {} blend leans {} ({:+.1}°F) with {} ({:+}%) under {} Pacific conditions (ONI {:+.2}°C).",
         one_month.window_label,
+        m1_ens_label,
         one_month.temp_verdict.to_lowercase(),
         one_month.temp_anomaly_f,
         one_month.precip_verdict.to_lowercase(),
@@ -3774,6 +4081,7 @@ pub async fn build_seasonal_outlook(
         fmt_cpc_fact(&one_month.cpc_temp),
         fmt_cpc_fact(&one_month.cpc_precip),
         three_month.window_label,
+        m3_ens_label,
         three_month.temp_verdict.to_lowercase(),
         three_month.temp_anomaly_f,
         three_month.precip_verdict.to_lowercase(),
@@ -3793,22 +4101,24 @@ pub async fn build_seasonal_outlook(
             false,
             None,
             "nws_failover".to_string(),
-            Some("Seasonal AI summary in failover mode; displaying full EC46/SEAS5 + NOAA CPC climate data.".to_string()),
+            Some("Seasonal AI summary in failover mode; displaying full NOAA NMME + ECMWF EC46/SEAS5 & NOAA CPC climate data.".to_string()),
         )
     } else {
         let rag_ctx = rag.retrieve_by_keywords(
-            &format!("Arkansas seasonal climate ENSO {} EC46 SEAS5 NOAA CPC", enso.phase),
+            &format!("Arkansas seasonal climate ENSO {} NMME EC46 SEAS5 NOAA CPC", enso.phase),
             2,
         );
         let sys_prompt = format!(
             "You are the Lead Meteorologist for Heeler Weather Network covering Arkansas. \
             Write 2 to 3 crisp, conversational, plain-English sentences summarizing the 1-Month and 3-Month seasonal outlook for Arkansas residents. \
-            Cover ALL THREE points: (1) how our 1-Month ECMWF EC46+SEAS5 ensemble compares with the 3-Month SEAS5 outlook for Arkansas temperatures and rainfall, \
+            Cover ALL THREE points: (1) how our 1-Month {m1_lbl} ensemble compares with the 3-Month {m3_lbl} outlook for Arkansas temperatures and rainfall, \
             (2) how the current Pacific ENSO phase ({phase}, ONI {oni:+.2}°C) shapes the Arkansas storm track, and \
-            (3) whether our independent ECMWF ensemble agrees with or leans differently than Official NOAA CPC. \
+            (3) whether our hindcast-debiased seasonal ensemble agrees with or leans differently than Official NOAA CPC. \
             Strict rules: Use ONLY the verified numbers provided. Speak in seasonal odds and broad trends—NEVER invent specific storm dates or snow totals. \
             NEVER repeat raw key=value labels, NEVER start with 'Arkansas 1-Month', and NEVER use bullet lists.\n\
             ARKANSAS SEASONAL CONTEXT:\n{rag_ctx}",
+            m1_lbl = m1_ens_label,
+            m3_lbl = m3_ens_label,
             phase = enso.phase,
             oni = enso.oni_c,
             rag_ctx = rag_ctx
@@ -3846,12 +4156,18 @@ pub async fn build_seasonal_outlook(
                 false,
                 None,
                 "nws_failover".to_string(),
-                Some(format!("Seasonal AI summary fallback ({}); displaying full EC46/SEAS5 + NOAA CPC climate data.", e)),
+                Some(format!("Seasonal AI summary fallback ({}); displaying full NOAA NMME + ECMWF EC46/SEAS5 & NOAA CPC climate data.", e)),
             ),
         }
     };
 
     let mut models_used = Vec::new();
+    if let Some(ref nmme) = nmme_opt {
+        models_used.push(format!(
+            "NOAA NMME ({}-Model Hindcast-Debiased Multi-Model Ensemble)",
+            nmme.models_used.len().max(1)
+        ));
+    }
     if ec46_arr.is_some() {
         models_used.push("ECMWF EC46 (51-Member 45-Day Sub-Seasonal)".into());
     }
@@ -3996,6 +4312,25 @@ mod tests {
         // RMM1=0.40, RMM2=+1.10 -> ~70° -> Phase 6
         assert_eq!(mjo.phase, "Phase 6");
         assert!((mjo.current_value - 1.17).abs() < 0.01);
+
+        // Verify live official BoM Wheeler-Hendon RMM parser + Kiladis et al. (2014) ROMI decoupling cross-check
+        let bom_sample = "2026 12 19 0.6209 -0.9852 3 1.1646 Gottschalk10_method:_OLR_&_ACCESS_wind\n";
+        let rmm = parse_bom_rmm_mjo(bom_sample, 12, Some((6, 0.38))).expect("parsed BoM RMM");
+        assert_eq!(rmm.phase, "Phase 3");
+        assert!((rmm.current_value - 1.16).abs() < 0.01);
+        assert!(
+            rmm.arkansas_impact.contains("NOAA ROMI"),
+            "Expected Kiladis convective-decoupling note when RMM>=1.0 & ROMI<0.80: {}",
+            rmm.arkansas_impact
+        );
+
+        // Verify embedded 30-year ECMWF ERA5 (1991-2020) 100/150 hPa PCH climatology table
+        let (m100_jan, s100_jan, m150_jan, s150_jan) = pch_climo_for_doy(15);
+        let (m100_jul, s100_jul, _, _) = pch_climo_for_doy(196);
+        assert!(m100_jan > 15_000.0 && m100_jan < 15_600.0);
+        assert!(m150_jan > 12_400.0 && m150_jan < 13_200.0);
+        assert!(s100_jan > 120.0 && s150_jan > 80.0, "Winter PCH std dev should be large");
+        assert!(m100_jul > m100_jan + 900.0 && s100_jul < 60.0, "Summer PCH should be higher with low variance");
 
         // Verify temporal scaling of tercile half-widths: 90d < 30d < 7d < 5d
         let h5 = arkansas_temp_tercile_halfwidth_f(1, 5);

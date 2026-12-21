@@ -29,6 +29,9 @@ pub const RRFS_S3_CACHE_KEY: &str = "noaa_rrfs_s3:v1";
 pub const ECMWF_AIFS_CACHE_KEY: &str = "ecmwf_aifs_s3:v1";
 pub const ECMWF_AIFS_ENS_CACHE_KEY: &str = "ecmwf_aifs_ens_s3:v1";
 pub const NOAA_AIGFS_CACHE_KEY: &str = "noaa_aigfs_s3:v1";
+pub const NOAA_AIGEFS_ENS_CACHE_KEY: &str = "noaa_aigefs_ens_s3:v1";
+pub const NOAA_NMME_CACHE_KEY: &str = "noaa_nmme_seasonal:v1";
+pub const NOAA_GEFS_D48_CACHE_KEY: &str = "noaa_gefs_d48_severe:v1";
 pub const HRRR_SUBHF_CACHE_KEY: &str = "noaa_hrrr_subhf:v1";
 
 const NBM_TTL_SECS: i64 = 10_800; // 3 hours
@@ -40,6 +43,9 @@ const RRFS_TTL_SECS: i64 = 7_200; // 2 hours
 const ECMWF_AIFS_TTL_SECS: i64 = 21_600; // 6 hours
 const ECMWF_AIFS_ENS_TTL_SECS: i64 = 21_600; // 6 hours
 const NOAA_AIGFS_TTL_SECS: i64 = 21_600; // 6 hours
+const NOAA_AIGEFS_ENS_TTL_SECS: i64 = 21_600; // 6 hours
+const NOAA_NMME_TTL_SECS: i64 = 86_400; // 24 hours (updates monthly around the 8th)
+const NOAA_GEFS_D48_TTL_SECS: i64 = 21_600; // 6 hours
 const HRRR_SUBHF_TTL_SECS: i64 = 1_800; // 30 minutes
 
 static NBM_SEM: OnceLock<Semaphore> = OnceLock::new();
@@ -51,6 +57,9 @@ static RRFS_SEM: OnceLock<Semaphore> = OnceLock::new();
 static ECMWF_AIFS_SEM: OnceLock<Semaphore> = OnceLock::new();
 static ECMWF_AIFS_ENS_SEM: OnceLock<Semaphore> = OnceLock::new();
 static NOAA_AIGFS_SEM: OnceLock<Semaphore> = OnceLock::new();
+static NOAA_AIGEFS_ENS_SEM: OnceLock<Semaphore> = OnceLock::new();
+static NOAA_NMME_SEM: OnceLock<Semaphore> = OnceLock::new();
+static NOAA_GEFS_D48_SEM: OnceLock<Semaphore> = OnceLock::new();
 static HRRR_SUBHF_SEM: OnceLock<Semaphore> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +170,12 @@ pub struct HrrrCityMetrics {
     pub srh_0_1km: i32,
     pub srh_0_3km: i32,
     pub shear_0_6km_kt: i32,
+    #[serde(default)]
+    pub shear_0_3km_kt: i32,
+    #[serde(default)]
+    pub shear_0_1km_kt: i32,
+    #[serde(default)]
+    pub sherbs3: f64,
     pub stp: f64,
     pub scp: f64,
     pub uh25_max: f64,
@@ -184,6 +199,10 @@ pub struct HrrrArPeaks {
     pub srh_0_1km: i32,
     pub srh_0_3km: i32,
     pub shear_0_6km_kt: i32,
+    #[serde(default)]
+    pub shear_0_3km_kt: i32,
+    #[serde(default)]
+    pub sherbs3: f64,
     pub uh25_max: f64,
     pub smoke_ugm3: f64,
     pub top_smoke_city: Option<String>,
@@ -491,6 +510,10 @@ pub struct EcmwfDayProfile {
     pub ice_nucleation: Option<bool>,
     pub pwat_in: f64,
     pub llj_850_kt: i32,
+    #[serde(default)]
+    pub shear_0_3km_kt: Option<i32>,
+    #[serde(default)]
+    pub omega_700_pa_s: Option<f64>,
     pub lapse_700_500_c_km: f64,
     #[serde(default)]
     pub lapse_0_3km_c_km: Option<f64>,
@@ -501,6 +524,8 @@ pub struct EcmwfCityMetrics {
     pub pwat_max_in: f64,
     pub pwat_pct_normal: i32,
     pub llj_850_max_kt: i32,
+    #[serde(default)]
+    pub shear_0_3km_max_kt: Option<i32>,
     pub lapse_700_500_max_c_km: f64,
     #[serde(default)]
     pub lapse_0_3km_max_c_km: Option<f64>,
@@ -872,6 +897,110 @@ impl EcmwfAifsEnsSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoaaAigefsEnsSnapshot {
+    pub cycle_utc: String,
+    pub cycle_label: String,
+    pub member_count: usize,
+    #[serde(default)]
+    pub total_pool_members: usize,
+    pub records_decoded: usize,
+    pub elapsed_ms: u64,
+    pub cities: HashMap<String, Vec<AifsEnsCityDay>>,
+}
+
+impl NoaaAigefsEnsSnapshot {
+    #[allow(dead_code)]
+    pub fn lookup_day(&self, city_id: &str, lat: f64, lon: f64, date_iso: &str) -> Option<&AifsEnsCityDay> {
+        let rows = self.cities.get(city_id).or_else(|| {
+            let mut best: Option<(f64, &Vec<AifsEnsCityDay>)> = None;
+            for loc in domain_locations() {
+                if let Some(r) = self.cities.get(&loc.id) {
+                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                    if d <= 35.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                        best = Some((d, r));
+                    }
+                }
+            }
+            best.map(|(_, r)| r)
+        })?;
+        rows.iter().find(|r| r.date == date_iso)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NmmeRegionMetrics {
+    pub temp_anomaly_f: Option<f64>,
+    pub precip_anomaly_pct: Option<i32>,
+    pub prob_above_temp_pct: u8,
+    pub prob_near_temp_pct: u8,
+    pub prob_below_temp_pct: u8,
+    pub prob_above_precip_pct: u8,
+    pub prob_near_precip_pct: u8,
+    pub prob_below_precip_pct: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NmmeMonthSlice {
+    pub lead_idx: usize,
+    pub month: u32,
+    pub year: i32,
+    pub month_label: String,
+    pub temp_anomaly_f: Option<f64>,
+    pub precip_anomaly_pct: Option<i32>,
+    pub prob_above_temp_pct: u8,
+    pub prob_near_temp_pct: u8,
+    pub prob_below_temp_pct: u8,
+    pub prob_above_precip_pct: u8,
+    pub prob_near_precip_pct: u8,
+    pub prob_below_precip_pct: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoaaNmmeSnapshot {
+    pub init_ym: String,
+    pub init_label: String,
+    #[serde(default)]
+    pub models_used: Vec<String>,
+    pub model_count: usize,
+    pub lead_1m_idx: usize,
+    pub lead_3m_idx: usize,
+    pub elapsed_ms: u64,
+    pub horizon_1m: HashMap<String, NmmeRegionMetrics>,
+    pub horizon_3m: HashMap<String, NmmeRegionMetrics>,
+    #[serde(default)]
+    pub monthly_slices: Vec<NmmeMonthSlice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GefsDay48FeaturesSnapshot {
+    pub cycle_utc: String,
+    pub cycle_label: String,
+    pub records_decoded: usize,
+    pub elapsed_ms: u64,
+    /// date_iso -> city_id -> 21-feature CSU GEFS-MLP vector
+    pub days: HashMap<String, HashMap<String, Vec<f64>>>,
+}
+
+impl GefsDay48FeaturesSnapshot {
+    pub fn lookup_features(&self, city_id: &str, lat: f64, lon: f64, date_iso: &str) -> Option<&[f64]> {
+        let by_city = self.days.get(date_iso)?;
+        if let Some(v) = by_city.get(city_id) {
+            return Some(v.as_slice());
+        }
+        let mut best: Option<(f64, &Vec<f64>)> = None;
+        for loc in domain_locations() {
+            if let Some(v) = by_city.get(&loc.id) {
+                let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                if d <= 45.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    best = Some((d, v));
+                }
+            }
+        }
+        best.map(|(_, v)| v.as_slice())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AigfsCityDay {
     pub date: String,
     pub tmax_f: Option<f64>,
@@ -1040,6 +1169,36 @@ pub fn get_cached_noaa_aigfs(cache: &CacheStore) -> Option<NoaaAigfsSnapshot> {
         .map(|(v, _)| v)
 }
 
+pub fn get_cached_noaa_aigefs_ens(cache: &CacheStore) -> Option<NoaaAigefsEnsSnapshot> {
+    if let Some(f) = cache.get_fresh::<NoaaAigefsEnsSnapshot>(NOAA_AIGEFS_ENS_CACHE_KEY) {
+        return Some(f);
+    }
+    cache
+        .get_stale_with_age::<NoaaAigefsEnsSnapshot>(NOAA_AIGEFS_ENS_CACHE_KEY)
+        .filter(|(_, age)| *age <= 86_400)
+        .map(|(v, _)| v)
+}
+
+pub fn get_cached_noaa_nmme(cache: &CacheStore) -> Option<NoaaNmmeSnapshot> {
+    if let Some(f) = cache.get_fresh::<NoaaNmmeSnapshot>(NOAA_NMME_CACHE_KEY) {
+        return Some(f);
+    }
+    cache
+        .get_stale_with_age::<NoaaNmmeSnapshot>(NOAA_NMME_CACHE_KEY)
+        .filter(|(_, age)| *age <= 1_209_600) // Up to 14 days stale OK for monthly seasonal NMME
+        .map(|(v, _)| v)
+}
+
+pub fn get_cached_gefs_d48(cache: &CacheStore) -> Option<GefsDay48FeaturesSnapshot> {
+    if let Some(f) = cache.get_fresh::<GefsDay48FeaturesSnapshot>(NOAA_GEFS_D48_CACHE_KEY) {
+        return Some(f);
+    }
+    cache
+        .get_stale_with_age::<GefsDay48FeaturesSnapshot>(NOAA_GEFS_D48_CACHE_KEY)
+        .filter(|(_, age)| *age <= 86_400)
+        .map(|(v, _)| v)
+}
+
 pub fn get_cached_hrrr_subhf(cache: &CacheStore) -> Option<HrrrSubhourlySnapshot> {
     if let Some(f) = cache.get_fresh::<HrrrSubhourlySnapshot>(HRRR_SUBHF_CACHE_KEY) {
         return Some(f);
@@ -1181,6 +1340,111 @@ pub async fn fetch_noaa_aigfs_snapshot(
         Err(e) => {
             warn!("Direct NOAA AIGFS 0.25° refresh error: {}", e);
             if let Some(stale) = get_cached_noaa_aigfs(cache) {
+                return Ok(stale);
+            }
+            Err(e)
+        }
+    }
+}
+
+pub async fn fetch_noaa_aigefs_ens_snapshot(
+    cache: &CacheStore,
+    data_dir: &str,
+) -> Result<NoaaAigefsEnsSnapshot> {
+    if let Some(f) = cache.get_fresh::<NoaaAigefsEnsSnapshot>(NOAA_AIGEFS_ENS_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = NOAA_AIGEFS_ENS_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("NOAA AIGEFS-ENS semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<NoaaAigefsEnsSnapshot>(NOAA_AIGEFS_ENS_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker::<NoaaAigefsEnsSnapshot>("aigefs_ens_worker.py", &lut_dir, 150).await {
+        Ok(snap) => {
+            info!(
+                "Direct AWS S3 {} refreshed in {}ms ({}/{} members, {} records, {} AR hubs).",
+                snap.cycle_label, snap.elapsed_ms, snap.member_count, snap.total_pool_members, snap.records_decoded, snap.cities.len()
+            );
+            cache.set(NOAA_AIGEFS_ENS_CACHE_KEY, &snap, NOAA_AIGEFS_ENS_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Direct NOAA EAGLE AIGEFS 0.25° ensemble refresh error: {}", e);
+            if let Some(stale) = get_cached_noaa_aigefs_ens(cache) {
+                return Ok(stale);
+            }
+            Err(e)
+        }
+    }
+}
+
+pub async fn fetch_noaa_nmme_snapshot(
+    cache: &CacheStore,
+    data_dir: &str,
+) -> Result<NoaaNmmeSnapshot> {
+    if let Some(f) = cache.get_fresh::<NoaaNmmeSnapshot>(NOAA_NMME_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = NOAA_NMME_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("NOAA NMME semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<NoaaNmmeSnapshot>(NOAA_NMME_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker::<NoaaNmmeSnapshot>("nmme_worker.py", &lut_dir, 90).await {
+        Ok(snap) => {
+            info!(
+                "Official Hindcast-Debiased {} refreshed in {}ms ({} climate models: {}).",
+                snap.init_label, snap.elapsed_ms, snap.model_count, snap.models_used.join(", ")
+            );
+            cache.set(NOAA_NMME_CACHE_KEY, &snap, NOAA_NMME_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Official NOAA NMME seasonal refresh error: {}", e);
+            if let Some(stale) = get_cached_noaa_nmme(cache) {
+                return Ok(stale);
+            }
+            Err(e)
+        }
+    }
+}
+
+pub async fn fetch_gefs_d48_snapshot(
+    cache: &CacheStore,
+    data_dir: &str,
+) -> Result<GefsDay48FeaturesSnapshot> {
+    if let Some(f) = cache.get_fresh::<GefsDay48FeaturesSnapshot>(NOAA_GEFS_D48_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = NOAA_GEFS_D48_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("NOAA GEFS D4-8 semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<GefsDay48FeaturesSnapshot>(NOAA_GEFS_D48_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker::<GefsDay48FeaturesSnapshot>("gefs_d48_worker.py", &lut_dir, 45).await {
+        Ok(snap) => {
+            info!(
+                "Direct AWS S3 {} refreshed in {}ms ({} records, {} convective days).",
+                snap.cycle_label, snap.elapsed_ms, snap.records_decoded, snap.days.len()
+            );
+            cache.set(NOAA_GEFS_D48_CACHE_KEY, &snap, NOAA_GEFS_D48_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Direct NOAA GEFS Days 4–8 severe feature refresh error: {}", e);
+            if let Some(stale) = get_cached_gefs_d48(cache) {
                 return Ok(stale);
             }
             Err(e)

@@ -1222,6 +1222,45 @@ impl CacheStore {
         }
     }
 
+    /// Computes rolling empirical 80% interval coverage for online Adaptive Conformal Inference
+    /// (ACI — Gibbs & Candès 2021, NeurIPS) from verified Day 1–2 `heeler_ai` Arkansas ASOS errors.
+    /// Returns `(high_cov_80, low_cov_80)` in `[0.0, 1.0]` when >= 15 verified samples exist.
+    pub fn compute_rolling_aci_coverage(&self, window_days: i64) -> (Option<f64>, Option<f64>) {
+        let cutoff = (Utc::now() - ChronoDuration::days(window_days))
+            .format("%Y-%m-%d")
+            .to_string();
+        let Ok(conn) = self.conn.lock() else {
+            return (None, None);
+        };
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT
+                AVG(CASE WHEN ABS(vf.high_f - vo.actual_high_f) <= 3.8 THEN 1.0 ELSE 0.0 END),
+                AVG(CASE WHEN ABS(vf.low_f - vo.actual_low_f) <= 4.0 THEN 1.0 ELSE 0.0 END),
+                COUNT(*)
+             FROM verification_forecasts vf
+             INNER JOIN verification_observations vo
+               ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
+             WHERE vf.provider = 'heeler_ai'
+               AND vf.lead_days <= 2
+               AND vf.target_date >= ?1
+               AND vo.actual_high_f IS NOT NULL
+               AND vo.actual_low_f IS NOT NULL",
+        ) {
+            if let Ok((hi_c, lo_c, n)) = stmt.query_row(params![cutoff], |r| {
+                Ok((
+                    r.get::<_, Option<f64>>(0)?,
+                    r.get::<_, Option<f64>>(1)?,
+                    r.get::<_, usize>(2)?,
+                ))
+            }) {
+                if n >= 15 {
+                    return (hi_c, lo_c);
+                }
+            }
+        }
+        (None, None)
+    }
+
     /// Logs a pre-arrival hourly temperature & wind forecast for one of our tracked Arkansas ASOS hubs.
     /// Uses INSERT OR IGNORE so the original pre-hour forecast stays locked once written (zero leakage).
     pub fn upsert_hourly_verification_forecast(

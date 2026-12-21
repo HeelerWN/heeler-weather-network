@@ -97,7 +97,21 @@ pub struct SevereMlBundle {
     #[serde(default)]
     sig_hail_model: CalibratedProbHead,
     #[serde(default)]
+    mesocyclone_model: CalibratedProbHead,
+    #[serde(default)]
     day48_combined_model: CalibratedProbHead,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GefsDay48SevereBundle {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub trained_utc: String,
+    #[serde(default)]
+    model: CalibratedProbHead,
 }
 
 /// Exact 25-feature input matching `training/scripts/train_severe_ml_arkansas.py::SEVERE_FEATURES`.
@@ -134,6 +148,7 @@ pub struct SevereMlPrediction {
     pub sig_tornado_pct: Option<f64>,
     pub sig_wind_pct: Option<f64>,
     pub sig_hail_pct: Option<f64>,
+    pub mesocyclone_pct: Option<f64>,
     pub day48_combined_pct: Option<f64>,
 }
 
@@ -194,12 +209,14 @@ impl SevereMlInput {
 
 pub struct SevereMlEngine {
     bundle: Option<SevereMlBundle>,
+    gefs_d48: Option<GefsDay48SevereBundle>,
 }
 
 static GLOBAL_SEVERE_ML: OnceLock<Arc<SevereMlEngine>> = OnceLock::new();
 
 impl SevereMlEngine {
     pub fn load(data_dir: &str) -> Self {
+        let mut loaded_bundle: Option<SevereMlBundle> = None;
         let candidates = [
             Path::new(data_dir).join("severe_ml_arkansas.json"),
             Path::new("data/severe_ml_arkansas.json").to_path_buf(),
@@ -215,7 +232,7 @@ impl SevereMlEngine {
             {
                 Some(b) if b.enabled => {
                     info!(
-                        "Loaded Arkansas Severe Storm Probability ML v{} (trained {}, heads: torn={} wind={} hail={} comb={} sig_torn={} sig_wind={} sig_hail={}) from {:?}",
+                        "Loaded Arkansas Severe Storm Probability ML v{} (trained {}, heads: torn={} wind={} hail={} comb={} sig_torn={} sig_wind={} sig_hail={} meso={}) from {:?}",
                         b.version,
                         b.trained_utc,
                         b.tornado_model.enabled,
@@ -225,24 +242,71 @@ impl SevereMlEngine {
                         b.sig_tornado_model.enabled,
                         b.sig_wind_model.enabled,
                         b.sig_hail_model.enabled,
+                        b.mesocyclone_model.enabled,
                         path
                     );
-                    return Self { bundle: Some(b) };
+                    loaded_bundle = Some(b);
+                    break;
                 }
                 Some(_) => {
                     warn!("Found {:?} but Severe ML bundle is disabled; using physics fallback.", path);
-                    return Self { bundle: None };
+                    break;
                 }
                 None => {
                     warn!("Failed to parse {:?}; ignoring.", path);
                 }
             }
         }
-        Self { bundle: None }
+
+        let mut loaded_gefs: Option<GefsDay48SevereBundle> = None;
+        let gefs_candidates = [
+            Path::new(data_dir).join("gefs_day48_severe_ml.json"),
+            Path::new("data/gefs_day48_severe_ml.json").to_path_buf(),
+            Path::new("backend-rs/data/gefs_day48_severe_ml.json").to_path_buf(),
+        ];
+        for path in gefs_candidates {
+            if !path.exists() {
+                continue;
+            }
+            if let Some(g) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<GefsDay48SevereBundle>(&s).ok())
+                .filter(|g| g.enabled && g.model.enabled)
+            {
+                info!(
+                    "Loaded Operational GEFS Days 4–8 Severe ML v{} (trained {}, {} trees) from {:?}",
+                    g.version,
+                    g.trained_utc,
+                    g.model.trees.len(),
+                    path
+                );
+                loaded_gefs = Some(g);
+                break;
+            }
+        }
+
+        Self {
+            bundle: loaded_bundle,
+            gefs_d48: loaded_gefs,
+        }
     }
 
     pub fn is_active(&self) -> bool {
         self.bundle.as_ref().map(|b| b.enabled).unwrap_or(false)
+    }
+
+    /// Evaluates true operational GEFS Days 4–8 severe probability (Hill et al. 2023; Clark et al. 2025)
+    /// directly on the 21-feature `geavg` + `gespr` + ~180 km neighborhood vector from `gefs_d48_worker.py`.
+    pub fn predict_gefs_day48(&self, feats: &[f64]) -> Option<f64> {
+        let g = self.gefs_d48.as_ref()?;
+        if !g.enabled || !g.model.enabled || feats.len() < 21 {
+            return None;
+        }
+        // Physical dry/arctic stability floor matching training (dpt_f_nb_max = index 6 < 46°F -> 0%)
+        if feats[6] < 46.0 {
+            return Some(0.0);
+        }
+        g.model.eval_prob_pct(feats)
     }
 
     pub fn predict(&self, inp: &SevereMlInput) -> SevereMlPrediction {
@@ -259,6 +323,7 @@ impl SevereMlEngine {
                 sig_tornado_pct: b.sig_tornado_model.enabled.then_some(0.0),
                 sig_wind_pct: b.sig_wind_model.enabled.then_some(0.0),
                 sig_hail_pct: b.sig_hail_model.enabled.then_some(0.0),
+                mesocyclone_pct: b.mesocyclone_model.enabled.then_some(0.0),
                 day48_combined_pct: b.day48_combined_model.enabled.then_some(0.0),
             };
         }
@@ -271,6 +336,7 @@ impl SevereMlEngine {
             sig_tornado_pct: b.sig_tornado_model.eval_prob_pct(&x),
             sig_wind_pct: b.sig_wind_model.eval_prob_pct(&x),
             sig_hail_pct: b.sig_hail_model.eval_prob_pct(&x),
+            mesocyclone_pct: b.mesocyclone_model.eval_prob_pct(&x),
             day48_combined_pct: b.day48_combined_model.eval_prob_pct(&x),
         }
     }
@@ -306,7 +372,7 @@ mod tests {
             "combined_model": {"enabled": false, "trees": []}
         }"#;
         let bundle: SevereMlBundle = serde_json::from_str(raw).expect("valid severe ml json");
-        let eng = SevereMlEngine { bundle: Some(bundle) };
+        let eng = SevereMlEngine { bundle: Some(bundle), gefs_d48: None };
 
         // Dry Arctic day -> strict 0%
         let dry_inp = SevereMlInput {
@@ -390,11 +456,48 @@ mod tests {
         let c = po.combined_pct.expect("combined head enabled");
         let st = po.sig_tornado_pct.expect("sig_tornado head enabled");
         let sw = po.sig_wind_pct.expect("sig_wind head enabled");
+        let sh = po.sig_hail_pct.expect("sig_hail v4 MRMS hybrid head enabled");
+        let meso = po.mesocyclone_pct.expect("mesocyclone v4 MRMS rotation head enabled");
         assert!(t >= 5.0 && t <= 90.0, "expected elevated outbreak tornado prob >=5%, got {:.2}%", t);
         assert!(w >= 10.0 && w <= 90.0, "expected elevated outbreak wind prob >=10%, got {:.2}%", w);
         assert!(h >= 5.0 && h <= 90.0, "expected elevated outbreak hail prob >=5%, got {:.2}%", h);
         assert!(c >= 15.0 && c <= 90.0, "expected elevated outbreak combined prob >=15%, got {:.2}%", c);
         assert!(st >= 1.5 && st <= 50.0, "expected elevated EF2+ sig tornado prob >=1.5%, got {:.2}%", st);
         assert!(sw >= 4.0 && sw <= 60.0, "expected elevated >=65kt sig wind prob >=4%, got {:.2}%", sw);
+        assert!(sh >= 1.5 && sh <= 55.0, "expected elevated >=2in sig hail prob >=1.5%, got {:.2}%", sh);
+        assert!(meso >= 12.0 && meso <= 90.0, "expected elevated mesocyclone prob >=12%, got {:.2}%", meso);
+    }
+
+    #[test]
+    fn real_operational_gefs_day48_artifact_loads_and_separates_quiet_vs_synoptic_setup() {
+        let eng = SevereMlEngine::load("data");
+        // 21-feature vector matching gefs_d48_worker.py & train_gefs_day48_severe.py:
+        // [lead_days, cape_pt, cape_nb_max, cape_nb_mean, cape_spread, dpt_f_pt, dpt_f_nb_max,
+        //  apcp_6h_in_nb_max, shear06_kt_pt, shear06_kt_nb_max, shear03_kt_pt, shear03_kt_nb_max,
+        //  llj850_kt_nb_max, lapse_700_500_nb_max, hgt500_dam_pt, hgt500_spread_m,
+        //  u500_spread_kt, u850_spread_kt, t2m_spread_f, sin_doy, cos_doy]
+        let dry_day5 = [
+            5.0, 0.0, 20.0, 5.0, 15.0, 34.0, 38.0, 0.0, 22.0, 26.0, 14.0, 18.0,
+            20.0, 5.2, 578.0, 45.0, 8.0, 6.0, 4.0, 0.25, 0.96,
+        ];
+        assert_eq!(
+            eng.predict_gefs_day48(&dry_day5),
+            Some(0.0),
+            "dry Day 5 GEFS setup (dpt_nb_max=38F < 46F) must gate to 0%"
+        );
+
+        // Classic April Day 5 Arkansas warm-sector synoptic severe signal on GEFS geavg/gespr
+        let active_day5 = [
+            5.0, 1350.0, 2100.0, 1150.0, 420.0, 64.0, 67.0, 0.65, 44.0, 52.0, 30.0, 36.0,
+            46.0, 7.6, 566.0, 55.0, 11.0, 9.0, 4.5, 0.97, -0.24,
+        ];
+        let p = eng
+            .predict_gefs_day48(&active_day5)
+            .expect("data/gefs_day48_severe_ml.json must load and be enabled");
+        assert!(
+            p >= 10.0 && p <= 65.0,
+            "expected elevated Day 5 Arkansas synoptic severe probability >=10%, got {:.2}%",
+            p
+        );
     }
 }

@@ -682,6 +682,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/ecmwf-aifs", get(ecmwf_aifs_handler))
         .route("/api/aifs-ens", get(ecmwf_aifs_ens_handler))
         .route("/api/aigfs", get(noaa_aigfs_handler))
+        .route("/api/aigefs-ens", get(noaa_aigefs_ens_handler))
+        .route("/api/nmme", get(noaa_nmme_handler))
         .route("/api/hrrr-subhourly", get(hrrr_subhourly_handler))
         .route("/api/radar/scans", get(radar_scans_handler))
         .route("/api/radar/sweep", get(radar_sweep_handler))
@@ -886,7 +888,12 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 let _ = tokio::join!(
                     services::s3_nwp::fetch_ecmwf_aifs_ens_snapshot(&state.cache, &state.cfg.data_dir),
                     services::s3_nwp::fetch_noaa_aigfs_snapshot(&state.cache, &state.cfg.data_dir),
+                    services::s3_nwp::fetch_noaa_aigefs_ens_snapshot(&state.cache, &state.cfg.data_dir),
+                    services::s3_nwp::fetch_gefs_d48_snapshot(&state.cache, &state.cfg.data_dir),
                 );
+            }
+            if tick_count % 32 == 1 {
+                let _ = services::s3_nwp::fetch_noaa_nmme_snapshot(&state.cache, &state.cfg.data_dir).await;
             }
 
             // 1. Pre-warm ALL 43 Arkansas cities quota-safely into RAM-mapped SQLite:
@@ -3838,61 +3845,78 @@ async fn build_severe_extended_response(
                 blend_three_center_scores(ev_euro, ev_gfs, ev_gem);
 
             let phys_ing_prob = score_to_extended_prob_pct(best_score);
-            // Blend holdout-gated Days 4–8 Synoptic Severe ML (`day48_combined`, CSU GEFS-MLP-style
-            // uncertainty-regularized GBDT with lead-time sharpness decay: D4 50% -> D5 45% -> D6 35% -> D7–8 25%)!
+            // Days 4–8 Severe ML:
+            // Primary: True Operational GEFS v12 `geavg` + `gespr` + ~180 km neighborhood model
+            //          (Hill et al. 2023 WAF; Clark et al. 2025 WAF — ZERO train-serve domain shift!).
+            // Fallback: Synoptic `day48_combined` head when GEFS S3 snapshot hasn't refreshed yet.
+            let gefs_d48_snap = services::s3_nwp::get_cached_gefs_d48(&state.cache);
             let heeler_ing_prob = if let Some(sev_ml) =
                 services::severe_ml::global().filter(|m| m.is_active())
             {
-                let entries: Vec<(f64, ModelDayPointEval)> = [
-                    ev_euro.map(|m| (0.45, m)),
-                    ev_gfs.map(|m| (0.35, m)),
-                    ev_gem.map(|m| (0.20, m)),
-                ]
-                .into_iter()
-                .flatten()
-                .collect();
-                if !entries.is_empty() {
-                    let w_sum: f64 = entries.iter().map(|(w, _)| *w).sum();
-                    let wavg = |f: fn(&ModelDayPointEval) -> f64| -> f64 {
-                        entries.iter().map(|(w, m)| w * f(m)).sum::<f64>() / w_sum
+                let op_gefs_prob = gefs_d48_snap
+                    .as_ref()
+                    .and_then(|g| g.lookup_features(&loc.id, loc.lat, loc.lon, &date_iso))
+                    .and_then(|fv| sev_ml.predict_gefs_day48(fv));
+                if let Some(g_ml) = op_gefs_prob {
+                    let w_ml = match day_offset {
+                        4 => 0.65,
+                        5 => 0.60,
+                        6 => 0.55,
+                        _ => 0.50,
                     };
-                    let doy = chrono::Datelike::ordinal(&target_date);
-                    let est_frz_ft = (12_000.0 + (max_dew - 58.0) * 160.0).clamp(6_500.0, 15_500.0);
-                    let ml_inp = services::severe_ml::SevereMlInput {
-                        physics_score: best_score,
-                        coinc_cape: max_cape,
-                        max_cape: wavg(|m| m.max_cape_24h),
-                        coinc_cin: wavg(|m| m.coinc_cin),
-                        coinc_shear06_kt: max_shear,
-                        max_shear06_kt: wavg(|m| m.max_shear_24h),
-                        coinc_dew_f: max_dew,
-                        max_dew_f: wavg(|m| m.max_dew_24h),
-                        coinc_gust_mph: max_gust,
-                        max_gust_mph: wavg(|m| m.max_gust_24h),
-                        coinc_precip_in: wavg(|m| m.coinc_precip),
-                        sum_precip_in: sum_precip,
-                        min_frz_ft: est_frz_ft,
-                        day_of_year: doy,
-                        lat: loc.lat,
-                        lon: loc.lon,
-                        ..Default::default()
-                    };
-                    if let Some(d48_ml) = sev_ml.predict(&ml_inp).day48_combined_pct {
-                        // Lead-time sharpness decay: longer leads pull gently toward climatology/physics
-                        let (w_ml, decay) = match day_offset {
-                            4 => (0.50, 0.92),
-                            5 => (0.45, 0.85),
-                            6 => (0.35, 0.78),
-                            _ => (0.25, 0.70),
+                    let blended = (w_ml * g_ml + (1.0 - w_ml) * phys_ing_prob as f64).clamp(0.0, 45.0);
+                    services::ensemble::quantize_5pct(blended).min(45)
+                } else {
+                    let entries: Vec<(f64, ModelDayPointEval)> = [
+                        ev_euro.map(|m| (0.45, m)),
+                        ev_gfs.map(|m| (0.35, m)),
+                        ev_gem.map(|m| (0.20, m)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    if !entries.is_empty() {
+                        let w_sum: f64 = entries.iter().map(|(w, _)| *w).sum();
+                        let wavg = |f: fn(&ModelDayPointEval) -> f64| -> f64 {
+                            entries.iter().map(|(w, m)| w * f(m)).sum::<f64>() / w_sum
                         };
-                        let blended = (w_ml * (d48_ml * decay) + (1.0 - w_ml) * phys_ing_prob as f64)
-                            .clamp(0.0, 45.0);
-                        services::ensemble::quantize_5pct(blended).min(45)
+                        let doy = chrono::Datelike::ordinal(&target_date);
+                        let est_frz_ft = (12_000.0 + (max_dew - 58.0) * 160.0).clamp(6_500.0, 15_500.0);
+                        let ml_inp = services::severe_ml::SevereMlInput {
+                            physics_score: best_score,
+                            coinc_cape: max_cape,
+                            max_cape: wavg(|m| m.max_cape_24h),
+                            coinc_cin: wavg(|m| m.coinc_cin),
+                            coinc_shear06_kt: max_shear,
+                            max_shear06_kt: wavg(|m| m.max_shear_24h),
+                            coinc_dew_f: max_dew,
+                            max_dew_f: wavg(|m| m.max_dew_24h),
+                            coinc_gust_mph: max_gust,
+                            max_gust_mph: wavg(|m| m.max_gust_24h),
+                            coinc_precip_in: wavg(|m| m.coinc_precip),
+                            sum_precip_in: sum_precip,
+                            min_frz_ft: est_frz_ft,
+                            day_of_year: doy,
+                            lat: loc.lat,
+                            lon: loc.lon,
+                            ..Default::default()
+                        };
+                        if let Some(d48_ml) = sev_ml.predict(&ml_inp).day48_combined_pct {
+                            let (w_ml, decay) = match day_offset {
+                                4 => (0.50, 0.92),
+                                5 => (0.45, 0.85),
+                                6 => (0.35, 0.78),
+                                _ => (0.25, 0.70),
+                            };
+                            let blended = (w_ml * (d48_ml * decay) + (1.0 - w_ml) * phys_ing_prob as f64)
+                                .clamp(0.0, 45.0);
+                            services::ensemble::quantize_5pct(blended).min(45)
+                        } else {
+                            phys_ing_prob
+                        }
                     } else {
                         phys_ing_prob
                     }
-                } else {
-                    phys_ing_prob
                 }
             } else {
                 phys_ing_prob
@@ -4725,16 +4749,31 @@ async fn build_independent_day13_severe_points(
             .and_then(|d| d.lapse_0_3km_c_km)
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(5.4);
-        // Exact SHERBS3 (Sherburn & Parker 2014, WAF) for Arkansas cool-season High-Shear Low-CAPE tornadoes:
-        // SHERBS3 = (0-3km shear_ms / 27) * (LLLR / 5.2) * (LR700-500 / 5.6); >= 1.0 flags HSLC tornado potential!
-        let est_shear03_ms = (max_shear * 0.68) * 0.514444;
-        let sherbs3 = ((est_shear03_ms / 27.0) * (ecmwf_lllr / 5.2) * (lr75 / 5.6)).max(0.0);
+        let ecmwf_shear03_kt = ecmwf_day
+            .and_then(|d| d.shear_0_3km_kt)
+            .filter(|&v| v > 0)
+            .map(|v| v as f64);
+        let ecmwf_omega_700 = ecmwf_day.and_then(|d| d.omega_700_pa_s).filter(|v| v.is_finite());
+        let hrrr_city = if day == 1 {
+            hrrr_snap.and_then(|h| h.cities.get(&loc.id))
+        } else {
+            None
+        };
+        let hrrr_shear03_kt = hrrr_city.map(|c| c.shear_0_3km_kt as f64).filter(|&v| v > 1.0);
+        let hrrr_sherbs3 = hrrr_city.map(|c| c.sherbs3).filter(|v| v.is_finite() && *v > 0.0);
+        // Exact SHERBS3 (Sherburn & Parker 2014, WAF) using true 700 hPa - 10 m 0-3 km bulk vector shear:
+        // Day 1 prefers 3 km HRRR direct SHERBS3 / 0-3 km shear; Days 2-5 use ECMWF IFS exact u700/v700 - 10u/10v.
+        // Only falls back to 0.68 * S06 if BOTH S3 upper-air workers are unavailable!
+        let exact_shear03_kt = hrrr_shear03_kt.or(ecmwf_shear03_kt);
+        let shear03_ms = exact_shear03_kt.unwrap_or(max_shear * 0.68) * 0.514444;
+        let calc_sherbs3 = ((shear03_ms / 27.0) * (ecmwf_lllr / 5.2) * (lr75 / 5.6)).max(0.0);
+        let sherbs3 = match hrrr_sherbs3 {
+            Some(hs) => hs.max(calc_sherbs3),
+            None => calc_sherbs3,
+        };
 
         let local_srh01 = if day == 1 {
-            let hrrr_srh = hrrr_snap
-                .and_then(|h| h.cities.get(&loc.id))
-                .map(|c| c.srh_0_1km)
-                .filter(|&v| v > 0);
+            let hrrr_srh = hrrr_city.map(|c| c.srh_0_1km).filter(|&v| v > 0);
             match (obs_srh_0_1km, hrrr_srh) {
                 (Some(r), Some(h)) => Some(r.max(h)),
                 (Some(r), None) => Some(r),
@@ -4744,11 +4783,16 @@ async fn build_independent_day13_severe_points(
         } else {
             obs_srh_0_1km
         };
+        // Sherburn et al. (2016, WAF) MOSH-inspired ascent/forcing gate to suppress unforced HSLC false alarms:
+        let hslc_forcing_ok = ecmwf_omega_700.map(|w| w <= -0.15).unwrap_or(false)
+            || sum_precip >= 0.08
+            || local_srh01.unwrap_or(0) >= 150
+            || ecmwf_llj >= 35.0;
         let (mut torn_p, mut torn_i, mut torn_sig, mut wind_p, mut wind_i, mut wind_sig, mut hail_p, mut hail_i, mut hail_sig) =
             score_independent_day13_hazards(
                 day, score, max_cape, max_shear, max_dew, max_gust, sum_precip, frz_ft, uh25, uh75, maxref50, hlcy200, local_srh01,
             );
-        if day <= 2 && sherbs3 >= 1.0 && max_cape >= 100.0 && max_dew >= 56.0 && sum_precip >= 0.04 {
+        if day <= 2 && sherbs3 >= 1.0 && hslc_forcing_ok && max_cape >= 100.0 && max_dew >= 56.0 && sum_precip >= 0.04 {
             let hslc_floor = if sherbs3 >= 1.25 { 10 } else { 5 };
             if torn_p < hslc_floor {
                 torn_p = hslc_floor;
@@ -4848,11 +4892,12 @@ async fn build_independent_day13_severe_points(
                         if day == 1 && conv_active {
                             let srh1 = local_srh01.unwrap_or(0);
                             if (srh1 >= 250 && max_cape >= 250.0 && max_dew >= 58.0)
-                                || (sherbs3 >= 1.25 && max_cape >= 120.0 && max_dew >= 57.0)
+                                || (sherbs3 >= 1.25 && hslc_forcing_ok && max_cape >= 120.0 && max_dew >= 57.0)
                             {
                                 t_raw = t_raw.max(10.0);
                             } else if (srh1 >= 180 && max_cape >= 150.0 && max_dew >= 57.0)
-                                || (sherbs3 >= 1.0 && max_cape >= 100.0 && max_dew >= 56.0)
+                                || (sherbs3 >= 1.0 && hslc_forcing_ok && max_cape >= 100.0 && max_dew >= 56.0)
+                                || (pred.mesocyclone_pct.unwrap_or(0.0) >= 12.0 && sherbs3 >= 0.90 && hslc_forcing_ok && max_dew >= 56.0)
                             {
                                 t_raw = t_raw.max(5.0);
                             }
@@ -5920,6 +5965,34 @@ async fn noaa_aigfs_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
     }
 }
 
+async fn noaa_aigefs_ens_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match services::s3_nwp::fetch_noaa_aigefs_ens_snapshot(&state.cache, &state.cfg.data_dir).await {
+        Ok(res) => (StatusCode::OK, Json(json!(res))).into_response(),
+        Err(e) => {
+            warn!("GET /api/aigefs-ens failed: {}", e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "NOAA EAGLE AIGEFS 0.25° ensemble temporarily unavailable." })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn noaa_nmme_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match services::s3_nwp::fetch_noaa_nmme_snapshot(&state.cache, &state.cfg.data_dir).await {
+        Ok(res) => (StatusCode::OK, Json(json!(res))).into_response(),
+        Err(e) => {
+            warn!("GET /api/nmme failed: {}", e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "Official NOAA NMME seasonal guidance temporarily unavailable." })),
+            )
+                .into_response()
+        }
+    }
+}
+
 async fn hrrr_subhourly_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match services::s3_nwp::fetch_hrrr_subhf_snapshot(&state.cache, &state.cfg.data_dir).await {
         Ok(res) => (StatusCode::OK, Json(json!(res))).into_response(),
@@ -6114,13 +6187,13 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         disclaimer: "Heeler Weather Network provides independent Arkansas weather guidance combining official NOAA/NWS data, 10 global and storm-scale weather models, live Arkansas weather stations, and custom AI calibration. For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.".into(),
         data_sources: vec![
             "NOAA / National Weather Service (api.weather.gov — 6 bordering WFOs: LZK, TSA, MEG, SHV, JAN, SGF + IBW Emergency/PDS alerts, HeatRisk, direct-sun WBGT & zero-quota gridpoint/QPF backup)".into(),
-            "8 Direct Zero-Quota Operational GRIB2 Feeds (AWS S3 / NOMADS / ECMWF Open Data): NOAA NBM v4.3 2.5 km (true 12-hour continuous TMAX/TMIN, p10/p90 spread, PoP12 & hourly 2.5 km curves), NOAA HRRR 3 km (hourly surface + MLCAPE/MLCIN, SRH, 0–6 km shear, STP/SCP, winter p-type, HRRR-Smoke, 3 km snowpack SNOD & topsoil moisture MSTAV), NOAA HRRR 15-Minute Sub-Hourly wrfsubhf (exact 15-min storm arrival, gust & outflow-drop timing), Operational NOAA RRFS 3 km CONUS (hourly 3 km temps/winds/soil/snow & supercell UH), ECMWF IFS 0.25° Open Data (925/850/700/500 hPa warm-nose freezing-rain/sleet profiles, 850 hPa LLJ, 700–500 hPa EML lapse rates & PWAT anomalies), ECMWF AIFS 0.25° Open Data (Graph-NN AI Days 2–7 anchor), NOAA RTMA 2.5 km (hourly terrain analysis) & live 2-minute NSSL MRMS 1 km Severe (MESH 60-min hail, 0–2 km AzShear low-level rotation & PrecipFlag)".into(),
+            "13 Direct Zero-Quota Operational Open-Data Feeds (AWS S3 / NOMADS / CPC NMME / ECMWF Open Data): NOAA NBM v4.3 2.5 km (true 12-hour continuous TMAX/TMIN, p10/p90 spread, PoP12 & hourly 2.5 km curves), NOAA HRRR 3 km (hourly surface + MLCAPE/MLCIN, SRH, exact 0–3 km & 0–1 km shear, SHERBS3, 0–6 km shear, STP/SCP, winter p-type, HRRR-Smoke, 3 km snowpack SNOD & topsoil moisture MSTAV), NOAA HRRR 15-Minute Sub-Hourly wrfsubhf, Operational NOAA RRFS 3 km CONUS, ECMWF IFS 0.25° Open Data (925/850/700/500 hPa Birk wet-bulb warm-nose profiles, exact 0–3 km shear, 700 hPa omega ascent, 850 hPa LLJ, 700–500 hPa EML lapse rates & PWAT anomalies), ECMWF AIFS & AIFS-ENS 0.25° Open Data, Operational NOAA AIGFS & 31-Member EAGLE AIGEFS 0.25°, Operational NOAA GEFS v12 Days 4–8 Ensemble Features, Hindcast-Debiased NOAA NMME Seasonal Multi-Model Ensemble, NOAA RTMA 2.5 km, live 2-minute NSSL MRMS 1 km Severe + Dual-Pol Specific Attenuation PrecipRate, and live 2-minute NOAA/CIMSS ProbSevere v3".into(),
             "Native 3 km NOAA REFS (14-Member Storm-Scale Ensemble — NOAA's operational successor to HREF via NOMADS GRIB2 byte-range extraction): 2–5 km Updraft Helicity supercell rotation swaths (MXUPHL >25/>75/>150 m²/s²), Official Flash Flood & Intense Rainfall Index (FFRI/PPFFG), Localized Probability-Matched Mean (LPMM) QPF, 3 km storm cores (>50 dBZ), CAPE/Helicity & heavy rain/snow bands".into(),
-            "10-Model Physics + Dual-AI Hybrid (NOAA NBM 2.5km, standalone NOAA HRRR 3km, NOAA RRFS 3km CONUS, ECMWF IFS 9km, ECMWF AIFS AI, NOAA GFS, DWD ICON, CMC RDPS+GEM, UK Met Office PoP/Precip & NOAA AI-GFS Days 4–7) anchored by Direct AWS S3 NBM v4.3 12h TMAX/TMIN, Low-specific Arkansas nocturnal inversion priors, real continuous hourly cloud cover, selection-bias-free forecasted sky-regime calibration, Phase 1 Custom 4-Year Arkansas Quantile ML-MOS v4 Calibration (321,141 AR hourly METARs + 1 km USGS DEM Cold-Drainage Index + 30-day automatic holdout-gated retrainer: daily High/Low + calibrated p10/p90 intervals, hourly Temp, hourly Dewpoint/RH, hourly Wind Gusts, and Winter Freezing-Rain/Sleet/Snow P-Type — beating NOAA NBM on unseen holdout data) + diurnal-aware Hours 1–10 Real-Time Ground-Truth Bias Nudging, 182-Member Short/Medium & 203-Member Days 6–10 & 8–14 4-Center Dual-AI Grand Ensembles (51 Euro IFS + 51 Euro AIFS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 21 CMC GEPS + 18 UKMO ENS), 3-Model Dual-AI 500mb/850mb Upper-Air Steering Blend (ECMWF IFS 40% + ECMWF AIFS 30% + NOAA GFS 30%), 51-Member ECMWF EC46 (45-Day 1-Month) & ECMWF SEAS5 (92-Day 3-Month Seasonal) Climate Ensembles + MET Norway Global ECMWF Tier-3 backup".into(),
+            "10-Model Physics + Dual-AI Hybrid (NOAA NBM 2.5km, standalone NOAA HRRR 3km, NOAA RRFS 3km CONUS, ECMWF IFS 9km, ECMWF AIFS AI, NOAA GFS, DWD ICON, CMC RDPS+GEM, UK Met Office PoP/Precip & NOAA AI-GFS/EAGLE AIGEFS) anchored by Direct AWS S3 NBM v4.3 12h TMAX/TMIN, Low-specific Arkansas nocturnal inversion priors, real continuous hourly cloud cover, selection-bias-free forecasted sky-regime calibration, Phase 1 Custom 4-Year Arkansas Quantile ML-MOS v5.1 Calibration (321,141 AR hourly METARs + 1 km USGS DEM Cold-Drainage Index + 4-Season Mondrian Scaled CQR-r + live 21-day online Adaptive Conformal Inference ACI + 30-day automatic holdout-gated retrainer: daily High 2.30°F [81.4% 80%-band coverage, Winkler 10.54], daily Low 2.88°F [78.9% DJF coverage, Winkler 13.25], hourly Temp 2.19°F, Dewpoint 2.02°F, Peak Gust 2.80 mph, Winter Frozen/Ice Brier 0.0193/0.0831) + Front-Aware Hours 0–12 Kalman Bias Persistence, 182-Member Short/Medium & 203-Member Days 6–10 & 8–14 4-Center Dual-AI Grand Ensembles, 3-Model Dual-AI 500mb/850mb Upper-Air Steering Blend, Hindcast-Debiased NOAA NMME + ECMWF EC46/SEAS5 1-Month & 3-Month Seasonal Ensembles + MET Norway Global ECMWF Tier-3 backup".into(),
             "Phase 2 Custom Arkansas Neural-Kernel 3D Terrain Kriging Microclimate Model (PyTorch GPU -> <25 µs Pure Rust; trained on 487,433 3-year hourly observations across 40 Arkansas ASOS/AWOS stations + 1 km USGS 3DEP DEM; adapts 3D Matérn-3/2 along/cross-wind, elevation & cold-drainage covariance to live weather regimes — beating both raw IDW and IDW+Topo on 8 completely unseen Arkansas stations for both Temperature and Dewpoint)".into(),
-            "Phase 3 v3 Custom Heeler AI 0–2 Hour 3-Model Ensemble Multi-Sensor Storm Nowcaster (semi-Lagrangian optical-flow warp + GOES-19 IR/GLM multi-scale residual fusion ensemble trained on 42 real 2023–2026 Arkansas tornado, supercell & flash-flood outbreaks using 1 km NOAA MRMS RALA + GOES-16/19 Band 13 IR + GLM Total Lightning + 1 km USGS DEM; drives the live AI Future (+2 hr) Radar loop beating v2, v1, and optical flow across all unseen metrics: CSI≥20 0.6385, CSI≥35 0.2986, CSI≥45 0.0994, CI Recall 32.9%, Wet MAE 9.42 dBZ)".into(),
-            "NOAA Storm Prediction Center (SPC Day 1–3 Convective Outlooks, Hatched/CIG Significant Severe, Live Mesoscale Discussions, Day 4–8 Extended Severe Outlooks paired with our independent 3-Center Severe Ensemble + Arkansas Severe Storm Probability ML v2 [6/7 LightGBM heads promoted on unseen 2025 AR holdout including EF2+ Sig Tornado AUC 0.978 & ≥65 kt Sig Wind AUC 0.949 driving our 0–5 Risk Levels + pink dash-dot Heeler Sig outline], Day 1–2 Fire Weather Outlooks & Local Storm Reports)".into(),
-            "NOAA Weather Prediction Center (WPC Day 1–3 Excessive Rainfall Flash Flood Outlooks & Winter Storm Severity Index WSSI) & NOAA Climate Prediction Center (CPC Live 14-Day AO/NAO/PNA Teleconnections, 6–10 Day, 8–14 Day, 1-Month & 3-Month Seasonal Temp/Precip Outlooks & Live Pacific ENSO ONI)".into(),
+            "Phase 3 v3 Custom Heeler AI 0–2 Hour 3-Model Ensemble Multi-Sensor Storm Nowcaster + Dual-Pol MRMS PrecipRate QPF (semi-Lagrangian optical-flow warp + GOES-19 IR/GLM multi-scale residual fusion ensemble trained on 42 real 2023–2026 Arkansas tornado, supercell & flash-flood outbreaks using 1 km NOAA MRMS RALA + GOES-16/19 Band 13 IR + GLM Total Lightning + 1 km USGS DEM, paired with live hail-immune Dual-Pol MRMS Specific Attenuation PrecipRate advection/calibration and UK Met Office IMPROVER 0–2 hr seamless NWP blending; unseen metrics: CSI≥20 0.6385, CSI≥35 0.2986, CSI≥45 0.0994, CI Recall 32.9%, Wet MAE 9.42 dBZ)".into(),
+            "NOAA Storm Prediction Center (SPC Day 1–3 Convective Outlooks, March 2026 CIG1–3 & 75%/90% Wind Tiers, Live Mesoscale Discussions, Day 4–8 Extended Severe Outlooks paired with our population-debiased Arkansas Severe ML v4 [5-window diurnal + nocturnal 06Z/09Z HRRR + 4-year MRMS 24h MESH & convective-gated RotationTrack; 9/9 LightGBM heads promoted on unseen 2025 AR holdout: Tornado AUC 0.973, Wind 0.916, LSR Hail 0.931, Combined 0.922/LSR 0.928, EF2+ Sig Tornado 0.986, ≥75 mph Sig Wind 0.940, ≥2\" Sig Hail 0.950/LSR 0.970, Mesocyclone 0.922] + True Operational GEFS v12 Days 4–8 Severe ML [249,357 station-lead-days; unseen 2025 AUC 0.852 / LSR 0.870 / BSS +0.127] + exact 0–3 km SHERBS3 & MOSH forcing, Day 1–2 Fire Weather Outlooks & Local Storm Reports)".into(),
+            "NOAA Weather Prediction Center (WPC Day 1–3 Excessive Rainfall Flash Flood Outlooks & Winter Storm Severity Index WSSI), NOAA Climate Prediction Center (CPC Live 14-Day AO/NAO/PNA Teleconnections, 6–10 Day, 8–14 Day, 1-Month & 3-Month Seasonal Outlooks & Live Pacific ENSO ONI), Official Australian BoM Wheeler-Hendon RMM MJO Index (cross-checked vs. NOAA PSL convective ROMI), and 30-Year 1991–2020 ERA5-Standardized 10/100/150 hPa Stratospheric Polar Vortex SSW Coupling".into(),
             "NOAA Space Weather Prediction Center (SWPC — Live G/R/S Geomagnetic, Radio Blackout & Solar Radiation Scales, 1-min & 3-day Kp Index, DSCOVR Solar Wind & IMF Bz/Bt, GOES X-Ray Flare Flux, OVATION Aurora Oval & GOES-19 SUVI Solar Imagery powering the Arkansas Space Weather, Aurora, Interactive Star Dome, 7-Day Moon Phase Calendar & 13-Shower Meteor Forecast)".into(),
             "UCAR / NSF Unidata THREDDS — Official NOAA GFS 0.25° & RAP 13km (Zero-quota Severe CAPE, 0–1/0–3 km Storm-Relative Helicity, 0°C Freezing Level AGL, Wind Gusts & Extended Days 6–14 500mb Upper-Air Steering Backup)".into(),
             "NOAA GOES-19 (GOES-East) Geostationary Satellite (AWS Open Data — 5-minute 2 km Band 13 Clean IR cloud tops, Band 7/13 Fog & Low-Stratus BTD, 0.5 km Daytime Visible, 20-second GLM Total Lightning & Lightning-Jump detector, and ABI-L2-FDCC Active Wildfire Hotspots feeding Live Radar, Wildfire map, Hours 1–6 daytime cloud/fog temperature nudging, Phase 3 v3 AI Nowcaster & heeler-met:14b-v4)".into(),

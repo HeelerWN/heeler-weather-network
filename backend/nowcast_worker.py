@@ -63,8 +63,10 @@ DISP_W = 560
 DISP_H = 480
 
 MRMS_LIVE_URL = "https://mrms.ncep.noaa.gov/2D/ReflectivityAtLowestAltitude/"
+MRMS_PRECIP_RATE_URL = "https://mrms.ncep.noaa.gov/2D/PrecipRate/"
 IEM_LIVE_BASE = "https://mesonet.agron.iastate.edu/data/gis/images/4326/USCOMP"
 _FNAME_RE = re.compile(r'href="(MRMS_ReflectivityAtLowestAltitude_00\.50_(\d{8})-(\d{6})\.grib2\.gz)"')
+_PR_FNAME_RE = re.compile(r'href="(MRMS_PrecipRate_00\.00_(\d{8})-(\d{6})\.grib2\.gz)"')
 
 # Official NWS WSR-88D Base Reflectivity Colormap (dBZ -> RGBA)
 _NWS_STOPS = [
@@ -278,6 +280,135 @@ def decode_mrms_grib2_gz(content: bytes) -> np.ndarray:
     img = Image.fromarray(crop, mode="F").resize((GRID_SIZE, GRID_SIZE), Image.Resampling.BILINEAR)
     out = np.asarray(img, dtype=np.float32)
     return np.clip(np.where(np.isfinite(out), out, 0.0), 0.0, DBZ_MAX)
+
+
+def decode_mrms_precip_rate_gz(content: bytes) -> np.ndarray:
+    """Decode live 1 km NOAA MRMS Dual-Pol PrecipRate (mm/hr) GRIB2.gz into 256×256 AR domain."""
+    max_grib = 64 * 1024 * 1024
+    with gzip.GzipFile(fileobj=io.BytesIO(content)) as gz:
+        raw = gz.read(max_grib + 1)
+    if len(raw) > max_grib:
+        raise RuntimeError("Decompressed MRMS PrecipRate GRIB2 exceeds safety limit")
+    gid = None
+    tpath = None
+    try:
+        if hasattr(eccodes, "codes_new_from_message"):
+            gid = eccodes.codes_new_from_message(raw)
+        else:
+            with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
+                tf.write(raw)
+                tpath = tf.name
+            with open(tpath, "rb") as gf:
+                gid = eccodes.codes_grib_new_from_file(gf)
+        if gid is None:
+            raise RuntimeError("Empty or corrupt MRMS PrecipRate GRIB2 message")
+        ni = int(eccodes.codes_get(gid, "Ni"))
+        nj = int(eccodes.codes_get(gid, "Nj"))
+        missing_val = float(eccodes.codes_get(gid, "missingValue"))
+        vals = np.asarray(eccodes.codes_get_values(gid), dtype=np.float32).reshape((nj, ni))
+    finally:
+        if gid is not None:
+            try:
+                eccodes.codes_release(gid)
+            except Exception:
+                pass
+        if tpath:
+            try:
+                os.unlink(tpath)
+            except OSError:
+                pass
+    if nj < R1 or ni < C1:
+        raise RuntimeError(f"Unexpected MRMS PrecipRate grid shape ({nj}x{ni})")
+    sub = vals[R0:R1, C0:C1]
+    bad = (~np.isfinite(sub)) | (sub == missing_val) | (sub < 0.0) | (sub > 400.0)
+    crop = np.where(bad, 0.0, sub).astype(np.float32)
+    img = Image.fromarray(crop, mode="F").resize((GRID_SIZE, GRID_SIZE), Image.Resampling.BILINEAR)
+    out = np.asarray(img, dtype=np.float32)
+    return np.clip(np.where(np.isfinite(out), out, 0.0), 0.0, 300.0)
+
+
+def fetch_live_mrms_precip_rate(target_dt: datetime):
+    """Fetch latest live 1 km MRMS Dual-Pol Specific Attenuation R(A) PrecipRate scan closest to target_dt."""
+    try:
+        r = requests.get(MRMS_PRECIP_RATE_URL, timeout=10)
+        r.raise_for_status()
+        entries = []
+        for fname, ymd, hms in _PR_FNAME_RE.findall(r.text):
+            dt = datetime.strptime(f"{ymd}{hms}", "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+            entries.append((dt, fname))
+        if not entries:
+            return None
+        best_dt, best_fname = min(entries, key=lambda e: abs((e[0] - target_dt).total_seconds()))
+        if abs((best_dt - target_dt).total_seconds()) > 15 * 60:
+            return None
+        resp = requests.get(MRMS_PRECIP_RATE_URL + best_fname, timeout=15)
+        resp.raise_for_status()
+        return decode_mrms_precip_rate_gz(resp.content)
+    except Exception as exc:
+        print(f"[nowcast_worker] MRMS PrecipRate live fetch skipped ({exc}); using convective Z-R fallback", file=sys.stderr)
+        return None
+
+
+def dbz_to_zr_mm_hr(dbz: np.ndarray) -> np.ndarray:
+    """Convective Marshall-Palmer Z-R relation (Z = 300 R^1.4) with official NWS 53 dBZ hail cap."""
+    rain_dbz = np.minimum(dbz, 53.0)
+    z_lin = np.where(rain_dbz >= 18.0, np.power(10.0, rain_dbz / 10.0), 0.0)
+    return np.power(z_lin / 300.0, 1.0 / 1.4).astype(np.float32)
+
+
+def compute_dualpol_nowcast_rain_rates(
+    cur_dbz: np.ndarray,
+    pred_dbz: np.ndarray,
+    vel_np: np.ndarray,
+    live_pr_mm_hr,
+) -> tuple[list[np.ndarray], bool]:
+    """
+    PySTEPS / MRMS Q3 Dual-Pol seamless 0-2 hr QPF calibration (Zhang et al. 2016/2020; Pulkkinen et al. 2019):
+    - Frame 0 uses exact live MRMS Dual-Pol Specific Attenuation R(A) PrecipRate (mm/hr).
+    - Future frames (+15m..+120m) blend semi-Lagrangian advected Dual-Pol PrecipRate along `vel_64`
+      with a spatially smoothed, bounded t=0 Dual-Pol regime calibration factor `kappa = R_mrms / R_zr`
+      so warm-rain tropical remnants aren't under-estimated by 30-50% and hail/bright-band cores aren't blown up!
+    """
+    zr_cur = dbz_to_zr_mm_hr(cur_dbz)
+    zr_fut = [dbz_to_zr_mm_hr(pred_dbz[i]) for i in range(pred_dbz.shape[0])]
+    if live_pr_mm_hr is None:
+        return [zr_cur] + zr_fut, False
+
+    # 1. Spatially smoothed regional Dual-Pol calibration ratio kappa(x,y) in [0.45, 2.25]
+    wet_mask = (zr_cur >= 1.0) & (live_pr_mm_hr >= 0.25)
+    if wet_mask.sum() >= 12:
+        raw_ratio = np.where(wet_mask, np.clip(live_pr_mm_hr / np.maximum(zr_cur, 0.5), 0.45, 2.25), 0.0).astype(np.float32)
+        w_f = wet_mask.astype(np.float32)
+        num = gaussian_filter(raw_ratio * w_f, sigma=8.0)
+        den = gaussian_filter(w_f, sigma=8.0)
+        kappa = np.clip((num + 0.15 * 1.0) / (den + 0.15), 0.45, 2.25).astype(np.float32)
+    else:
+        kappa = np.ones_like(cur_dbz, dtype=np.float32)
+
+    # 2. Semi-Lagrangian advection of live MRMS Dual-Pol PrecipRate along the model's exact cumulative flow field
+    cum_flow_64 = torch.cumsum(torch.from_numpy(vel_np).unsqueeze(0), dim=1)  # [1, 8, 2, 64, 64]
+    pr_t = torch.from_numpy(live_pr_mm_hr).unsqueeze(0).unsqueeze(0)          # [1, 1, 256, 256]
+    ys = torch.linspace(-1.0, 1.0, GRID_SIZE)
+    xs = torch.linspace(-1.0, 1.0, GRID_SIZE)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    base_grid = torch.stack([gx, gy], dim=-1).unsqueeze(0)                    # [1, 256, 256, 2]
+
+    rates: list[np.ndarray] = [live_pr_mm_hr.astype(np.float32)]
+    with torch.no_grad():
+        for i in range(pred_dbz.shape[0]):
+            flow_256 = F.interpolate(
+                cum_flow_64[:, i], size=(GRID_SIZE, GRID_SIZE), mode="bilinear", align_corners=True
+            ).permute(0, 2, 3, 1)
+            adv_pr = F.grid_sample(
+                pr_t, base_grid + flow_256, mode="bilinear", padding_mode="zeros", align_corners=True
+            )[0, 0].numpy()
+            lead_min = float((i + 1) * 15)
+            w_adv = 0.65 * math.exp(-lead_min / 60.0)
+            cal_zr = zr_fut[i] * kappa
+            blended = w_adv * adv_pr + (1.0 - w_adv) * cal_zr
+            blended = np.where(pred_dbz[i] >= 15.0, np.clip(blended, 0.0, 300.0), 0.0).astype(np.float32)
+            rates.append(blended)
+    return rates, True
 
 
 def fetch_live_mrms_4frames() -> tuple[list[np.ndarray], datetime, str]:
@@ -817,6 +948,14 @@ def main():
     run_tag = hashlib.sha1(base_dt.isoformat().encode()).hexdigest()[:10]
     all_frames = [(0, frames_dbz[-1])] + [((i + 1) * 15, pred_dbz[i]) for i in range(OUT_STEPS)]
 
+    # Fetch live 1 km MRMS Dual-Pol Specific Attenuation R(A) PrecipRate (~618 KB) for seamless 0-2 hr QPF!
+    live_pr_256 = fetch_live_mrms_precip_rate(base_dt)
+    all_rain_rates_mm_hr, dualpol_qpf_live = compute_dualpol_nowcast_rain_rates(
+        frames_dbz[-1], pred_dbz, vel_np, live_pr_256
+    )
+    if dualpol_qpf_live:
+        source_lbl = f"{source_lbl} + Dual-Pol QPF"
+
     # Arkansas inner slice mask (32.8°N..36.6°N, -94.6°W..-89.6°W) for accurate statewide stats
     ar_r0 = int((LAT_MAX - 36.6) / (LAT_MAX - LAT_MIN) * GRID_SIZE)
     ar_r1 = int((LAT_MAX - 32.8) / (LAT_MAX - LAT_MIN) * GRID_SIZE)
@@ -833,7 +972,7 @@ def main():
         c_rgt = max(c_lft + 1, min(GRID_SIZE - 1, int(round((DISP_EAST - LON_MIN) / (LON_MAX - LON_MIN) * (GRID_SIZE - 1)))))
         raster_n = 128
         raster_layers: list[tuple[str, np.ndarray]] = []
-        for offset_min, arr in all_frames:
+        for idx_f, (offset_min, arr) in enumerate(all_frames):
             sub = arr[r_top : r_bot + 1, c_lft : c_rgt + 1].astype(np.float32)
             # Bilinear resample to 128x128 (~4.4 km) preserving both storm-core intensity and spatial continuity
             dbz_128 = np.asarray(
@@ -841,9 +980,13 @@ def main():
                 dtype=np.float32,
             )
             dbz_128 = np.clip(np.where(np.isfinite(dbz_128), dbz_128, 0.0), 0.0, DBZ_MAX)
-            rain_dbz = np.minimum(dbz_128, 53.0)
-            z_lin = np.where(rain_dbz >= 18.0, np.power(10.0, rain_dbz / 10.0), 0.0)
-            qpf_15m = ((np.power(z_lin / 300.0, 1.0 / 1.4) * 0.25) / 25.4).astype(np.float32)
+            pr_sub = all_rain_rates_mm_hr[idx_f][r_top : r_bot + 1, c_lft : c_rgt + 1].astype(np.float32)
+            pr_128 = np.asarray(
+                Image.fromarray(pr_sub, mode="F").resize((raster_n, raster_n), Image.Resampling.BILINEAR),
+                dtype=np.float32,
+            )
+            pr_128 = np.clip(np.where(np.isfinite(pr_128), pr_128, 0.0), 0.0, 300.0)
+            qpf_15m = ((pr_128 * 0.25) / 25.4).astype(np.float32)
             raster_layers.append((f"f:{offset_min:03d}:dbz", dbz_128))
             raster_layers.append((f"f:{offset_min:03d}:qpf_in", qpf_15m))
 
@@ -879,7 +1022,7 @@ def main():
     max_dbz_2h_ar = 0.0
     rain_2h_acc = np.zeros((ar_r1 - ar_r0, ar_c1 - ar_c0), dtype=np.float32)
 
-    for offset_min, arr in all_frames:
+    for idx_f, (offset_min, arr) in enumerate(all_frames):
         fname = f"nowcast_{run_tag}_p{offset_min:03d}.png"
         fpath = img_dir / fname
         render_web_mercator_png(arr, fpath)
@@ -888,11 +1031,7 @@ def main():
         f_max = float(ar_sub.max())
         if offset_min > 0:
             max_dbz_2h_ar = max(max_dbz_2h_ar, f_max)
-            # Marshall-Palmer convective Z-R relation with official NWS 53 dBZ hail cap
-            # (prevents 65 dBZ hail cores from producing bogus 10–15" 2-hour rainfall peaks!)
-            ar_rain_dbz = np.minimum(ar_sub, 53.0)
-            z_lin = np.where(ar_rain_dbz >= 18.0, np.power(10.0, ar_rain_dbz / 10.0), 0.0)
-            r_mm_hr = np.power(z_lin / 300.0, 1.0 / 1.4)
+            r_mm_hr = all_rain_rates_mm_hr[idx_f][ar_r0:ar_r1, ar_c0:ar_c1]
             rain_2h_acc += (r_mm_hr * 0.25) / 25.4
 
         vdt = base_dt + timedelta(minutes=offset_min)

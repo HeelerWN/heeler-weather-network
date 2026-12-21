@@ -549,6 +549,12 @@ async fn log_head_to_head_forecasts(
         }
     }
 
+    // 3. Refresh online Adaptive Conformal Inference (ACI — Gibbs & Candès 2021) scale multipliers
+    //    from recent 21-day verified Arkansas ASOS Day 1-2 interval coverage so ML-MOS bands auto-adapt
+    //    to multi-week regime shifts (e.g., sudden Arctic cold outbreaks)!
+    let (aci_hi_cov, aci_lo_cov) = cache.compute_rolling_aci_coverage(21);
+    crate::services::ml_mos::update_online_aci_scales(aci_hi_cov, aci_lo_cov);
+
     logged
 }
 

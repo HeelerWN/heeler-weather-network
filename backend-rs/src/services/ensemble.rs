@@ -1598,27 +1598,24 @@ pub async fn fetch_point_ensemble(
             cur_month_ct,
             lo_center_raw,
         );
-        // Preserve asymmetric Split-CQR [p10, p90] tails from ML-MOS so cold-front / heat-dome skewness stays intact
-        let eff_hi_lo_tail = match ml_adj.high_lo_tail_f.or(ml_adj.high_half_width_f) {
-            Some(q_t) => (hi_half * 0.60 + q_t * 0.40).clamp(1.0, 5.5),
+        // Preserve true calibrated asymmetric Split-CQR / Mondrian CQR-r [p10, p90] tails around the
+        // adjusted median center (never symmetrize or shrink away cold-front / radiative-freeze skewness!)
+        let mut eff_hi_lo_tail = match ml_adj.high_lo_tail_f.or(ml_adj.high_half_width_f) {
+            Some(q_t) => (hi_half * 0.35 + q_t * 0.65).clamp(1.0, 7.5),
             None => hi_half,
         };
-        let eff_hi_hi_tail = match ml_adj.high_hi_tail_f.or(ml_adj.high_half_width_f) {
-            Some(q_t) => (hi_half * 0.60 + q_t * 0.40).clamp(1.0, 5.5),
+        let mut eff_hi_hi_tail = match ml_adj.high_hi_tail_f.or(ml_adj.high_half_width_f) {
+            Some(q_t) => (hi_half * 0.35 + q_t * 0.65).clamp(1.0, 7.5),
             None => hi_half,
         };
-        let eff_lo_lo_tail = match ml_adj.low_lo_tail_f.or(ml_adj.low_half_width_f) {
-            Some(q_t) => (lo_half * 0.60 + q_t * 0.40).clamp(1.0, 5.5),
+        let mut eff_lo_lo_tail = match ml_adj.low_lo_tail_f.or(ml_adj.low_half_width_f) {
+            Some(q_t) => (lo_half * 0.35 + q_t * 0.65).clamp(1.0, 7.5),
             None => lo_half,
         };
-        let eff_lo_hi_tail = match ml_adj.low_hi_tail_f.or(ml_adj.low_half_width_f) {
-            Some(q_t) => (lo_half * 0.60 + q_t * 0.40).clamp(1.0, 5.5),
+        let mut eff_lo_hi_tail = match ml_adj.low_hi_tail_f.or(ml_adj.low_half_width_f) {
+            Some(q_t) => (lo_half * 0.35 + q_t * 0.65).clamp(1.0, 7.5),
             None => lo_half,
         };
-        let hi_min_f_adj = hi_center_raw - eff_hi_lo_tail;
-        let hi_max_f_adj = hi_center_raw + eff_hi_hi_tail;
-        let lo_min_f_adj = lo_center_raw - eff_lo_lo_tail;
-        let lo_max_f_adj = lo_center_raw + eff_lo_hi_tail;
 
         let day_land_scale = match d_idx {
             0 => 1.0,
@@ -1643,36 +1640,37 @@ pub async fn fetch_point_ensemble(
             cur_month_ct,
         ) * day_land_scale;
 
-        let mut high_min = (hi_min_f_adj + hi_shift + hi_topo_shift + hi_land_shift).round() as i32;
-        let mut high_max = ((hi_max_f_adj + hi_shift + hi_topo_shift + hi_land_shift).round() as i32).max(high_min + 2);
-        let mut low_min = (lo_min_f_adj + lo_shift + lo_topo_shift + lo_land_shift).round() as i32;
-        let mut low_max = ((lo_max_f_adj + lo_shift + lo_topo_shift + lo_land_shift).round() as i32).max(low_min + 2);
+        let hi_center_adj = hi_center_raw + hi_shift + hi_topo_shift + hi_land_shift;
+        let lo_center_adj = lo_center_raw + lo_shift + lo_topo_shift + lo_land_shift;
+        let mut high_min = (hi_center_adj - eff_hi_lo_tail).round() as i32;
+        let mut high_max = ((hi_center_adj + eff_hi_hi_tail).round() as i32).max(high_min + 2);
+        let mut low_min = (lo_center_adj - eff_lo_lo_tail).round() as i32;
+        let mut low_max = ((lo_center_adj + eff_lo_hi_tail).round() as i32).max(low_min + 2);
 
         // Anchor 7-day daily High/Low & PoP against Direct AWS S3 NOAA NBM v4.3 true 12-hour continuous
-        // TMAX/TMIN & calibrated PoP12 (eliminates Open-Meteo 1-hour snapshot high/low clipping!).
-        // Shared identically with verification.rs via `blend_nbm_s3_daily`.
+        // TMAX/TMIN & calibrated PoP12 while preserving asymmetric CQR + asymmetric NBM [p10, p90] tails!
         let nbm_s3_day = nbm_s3_snap
             .as_ref()
             .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, date_str));
         if let Some(ref nbm_d) = nbm_s3_day {
-            let cur_hi_mid = 0.5 * (high_min as f64 + high_max as f64);
-            let cur_lo_mid = 0.5 * (low_min as f64 + low_max as f64);
             let (blended_hi, blended_lo, _) =
-                blend_nbm_s3_daily(cur_hi_mid, cur_lo_mid, det_pop, nbm_d.as_ref(), &adaptive, d_idx);
-            let mut hw_hi = (0.5 * (high_max - high_min) as f64).max(1.0);
-            let mut hw_lo = (0.5 * (low_max - low_min) as f64).max(1.0);
-            if let (Some(p10), Some(p90)) = (nbm_d.tmax_p10_f, nbm_d.tmax_p90_f) {
-                let nbm_hw = (0.35 * (p90 - p10)).clamp(1.0, 5.5);
-                hw_hi = hw_hi * 0.65 + nbm_hw * 0.35;
+                blend_nbm_s3_daily(hi_center_adj, lo_center_adj, det_pop, nbm_d.as_ref(), &adaptive, d_idx);
+            if let (Some(tm), Some(p10), Some(p90)) = (nbm_d.tmax_f, nbm_d.tmax_p10_f, nbm_d.tmax_p90_f) {
+                let nbm_lo_t = (tm - p10).clamp(1.0, 7.5);
+                let nbm_hi_t = (p90 - tm).clamp(1.0, 7.5);
+                eff_hi_lo_tail = (eff_hi_lo_tail * 0.65 + nbm_lo_t * 0.35).clamp(1.0, 7.5);
+                eff_hi_hi_tail = (eff_hi_hi_tail * 0.65 + nbm_hi_t * 0.35).clamp(1.0, 7.5);
             }
-            if let (Some(p10), Some(p90)) = (nbm_d.tmin_p10_f, nbm_d.tmin_p90_f) {
-                let nbm_hw = (0.35 * (p90 - p10)).clamp(1.0, 5.5);
-                hw_lo = hw_lo * 0.65 + nbm_hw * 0.35;
+            if let (Some(tm), Some(p10), Some(p90)) = (nbm_d.tmin_f, nbm_d.tmin_p10_f, nbm_d.tmin_p90_f) {
+                let nbm_lo_t = (tm - p10).clamp(1.0, 7.5);
+                let nbm_hi_t = (p90 - tm).clamp(1.0, 7.5);
+                eff_lo_lo_tail = (eff_lo_lo_tail * 0.65 + nbm_lo_t * 0.35).clamp(1.0, 7.5);
+                eff_lo_hi_tail = (eff_lo_hi_tail * 0.65 + nbm_hi_t * 0.35).clamp(1.0, 7.5);
             }
-            high_min = (blended_hi - hw_hi).round() as i32;
-            high_max = ((blended_hi + hw_hi).round() as i32).max(high_min + 2);
-            low_min = (blended_lo - hw_lo).round() as i32;
-            low_max = ((blended_lo + hw_lo).round() as i32).max(low_min + 2);
+            high_min = (blended_hi - eff_hi_lo_tail).round() as i32;
+            high_max = ((blended_hi + eff_hi_hi_tail).round() as i32).max(high_min + 2);
+            low_min = (blended_lo - eff_lo_lo_tail).round() as i32;
+            low_max = ((blended_lo + eff_lo_hi_tail).round() as i32).max(low_min + 2);
             // Log direct AWS S3 NBM v4.3 on Days 1–3 for tracked Arkansas ASOS hubs so our verification scorecard tracks it!
             if loc.in_arkansas
                 && !loc.asos_station.is_empty()

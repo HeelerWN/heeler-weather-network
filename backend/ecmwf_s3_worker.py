@@ -55,6 +55,8 @@ STEPS = [12, 24, 36, 48, 72, 96, 120]
 WANTED_FIELDS = {
     ("sfc", "", "2t"): "t2m",
     ("sfc", "", "2d"): "d2m",
+    ("sfc", "", "10u"): "u10",
+    ("sfc", "", "10v"): "v10",
     ("sfc", "", "tcwv"): "tcwv",
     ("sfc", "", "tp"): "tp",
     ("pl", "925", "t"): "t925",
@@ -69,6 +71,9 @@ WANTED_FIELDS = {
     ("pl", "500", "gh"): "gh500",
     ("pl", "850", "u"): "u850",
     ("pl", "850", "v"): "v850",
+    ("pl", "700", "u"): "u700",
+    ("pl", "700", "v"): "v700",
+    ("pl", "700", "w"): "w700",
     ("pl", "500", "u"): "u500",
     ("pl", "500", "v"): "v500",
 }
@@ -302,6 +307,7 @@ def main() -> None:
     for hi, (hub_id, hub_name, _lat, _lon, in_ar) in enumerate(AR_HUBS):
         peak_pwat_in = 0.0
         peak_llj_kt = 0.0
+        peak_shear03_kt = 0.0
         peak_lapse_c_km = 0.0
         peak_lllr_c_km = 0.0
         min_t_sfc_c = 99.0
@@ -332,6 +338,11 @@ def main() -> None:
             gh500 = _g("gh500")
             u850 = _g("u850") or 0.0
             v850 = _g("v850") or 0.0
+            u10 = _g("u10")
+            v10 = _g("v10")
+            u700 = _g("u700")
+            v700 = _g("v700")
+            w700 = _g("w700")
             tcwv = _g("tcwv")
             tp_m = _g("tp")
 
@@ -368,6 +379,13 @@ def main() -> None:
 
             pwat_in = (max(0.0, tcwv) / 25.4) if tcwv is not None else 0.0
             llj_kt = math.hypot(u850, v850) * 1.94384
+            # Exact 0–3 km vector bulk shear (700 hPa minus 10m wind, kt) for Sherburn & Parker (2014) SHERBS3
+            shear03_kt = (
+                math.hypot(u700 - u10, v700 - v10) * 1.94384
+                if (u700 is not None and v700 is not None and u10 is not None and v10 is not None)
+                else None
+            )
+            omega700_pa_s = w700 if w700 is not None else None
 
             lapse = 5.5
             if gh500 is not None and gh700 is not None:
@@ -389,6 +407,8 @@ def main() -> None:
             if step <= 72:
                 peak_pwat_in = max(peak_pwat_in, pwat_in)
                 peak_llj_kt = max(peak_llj_kt, llj_kt)
+                if shear03_kt is not None:
+                    peak_shear03_kt = max(peak_shear03_kt, shear03_kt)
                 peak_lapse_c_km = max(peak_lapse_c_km, lapse)
                 peak_lllr_c_km = max(peak_lllr_c_km, lllr_c_km)
                 if t2m_c < min_t_sfc_c:
@@ -409,6 +429,14 @@ def main() -> None:
             eff_col = step_col if is_wet_step else "Rain"
             priority = {"Freezing Rain": 4, "Sleet": 3, "Wintry Mix": 2, "Snow": 1, "Rain": 0}
             if prev is None or priority.get(eff_col, 0) > priority.get(prev["winter_profile"], 0):
+                prev_s03 = prev.get("shear_0_3km_kt") if prev else None
+                prev_w700 = prev.get("omega_700_pa_s") if prev else None
+                best_s03 = int(round(shear03_kt)) if shear03_kt is not None else prev_s03
+                if prev_s03 is not None and best_s03 is not None:
+                    best_s03 = max(prev_s03, best_s03)
+                best_w700 = round(omega700_pa_s, 3) if omega700_pa_s is not None else prev_w700
+                if prev_w700 is not None and best_w700 is not None:
+                    best_w700 = min(prev_w700, best_w700)  # Most negative = strongest synoptic ascent
                 day_profiles[d_iso] = {
                     "date": d_iso,
                     "winter_profile": eff_col,
@@ -421,12 +449,20 @@ def main() -> None:
                     "ice_nucleation": ice_nuc,
                     "pwat_in": round(pwat_in, 2),
                     "llj_850_kt": int(round(llj_kt)),
+                    "shear_0_3km_kt": best_s03,
+                    "omega_700_pa_s": best_w700,
                     "lapse_700_500_c_km": round(lapse, 2),
                     "lapse_0_3km_c_km": round(lllr_c_km, 2),
                 }
             else:
                 prev["pwat_in"] = round(max(prev["pwat_in"], pwat_in), 2)
                 prev["llj_850_kt"] = max(prev["llj_850_kt"], int(round(llj_kt)))
+                if shear03_kt is not None:
+                    ps03 = prev.get("shear_0_3km_kt")
+                    prev["shear_0_3km_kt"] = max(ps03, int(round(shear03_kt))) if ps03 is not None else int(round(shear03_kt))
+                if omega700_pa_s is not None:
+                    pw = prev.get("omega_700_pa_s")
+                    prev["omega_700_pa_s"] = round(min(pw, omega700_pa_s), 3) if pw is not None else round(omega700_pa_s, 3)
                 prev["lapse_700_500_c_km"] = round(max(prev["lapse_700_500_c_km"], lapse), 2)
                 prev["lapse_0_3km_c_km"] = round(max(prev.get("lapse_0_3km_c_km", 0.0), lllr_c_km), 2)
 
@@ -435,6 +471,7 @@ def main() -> None:
             "pwat_max_in": round(peak_pwat_in, 2),
             "pwat_pct_normal": pwat_pct,
             "llj_850_max_kt": int(round(peak_llj_kt)),
+            "shear_0_3km_max_kt": int(round(peak_shear03_kt)) if peak_shear03_kt > 0.0 else None,
             "lapse_700_500_max_c_km": round(peak_lapse_c_km, 2),
             "lapse_0_3km_max_c_km": round(peak_lllr_c_km, 2),
             "min_sfc_c": round(min_t_sfc_c, 1) if min_t_sfc_c < 90.0 else None,

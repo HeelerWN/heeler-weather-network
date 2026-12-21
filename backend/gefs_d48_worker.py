@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""
+Heeler Weather Network — Live Operational NOAA GEFS v12 Days 4–8 Severe ML Feature Worker.
+100% FOSS / ZERO-QUOTA Open-Data (`s3://noaa-gefs-pds`, US Public Domain).
+
+Extracts exact Days 4–8 (`f096, f120, f144, f168, f192`, valid 00Z peak convective hour)
+ensemble MEAN (`geavg`) + ensemble SPREAD (`gespr`) + ~180 km spatial neighborhood features
+across all 43 Arkansas cities — matching `training/scripts/train_gefs_day48_severe.py` 1-to-1
+(Hill, Schumacher & Jirak 2023 WAF; Clark, Hoogewind, Hill et al. 2025 WAF) for ZERO train-serve shift!
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime as dt
+import json
+import math
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import eccodes
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ar_hubs import AR_HUBS, http_get_range, make_session
+
+S3_BASE = "https://noaa-gefs-pds.s3.amazonaws.com"
+MS_TO_KT = 1.94384
+AR_CITIES = [h for h in AR_HUBS if h[4]]
+
+AP5_MEAN_WANTED = {
+    "hgt500": ("HGT", "500 mb"),
+    "t500": ("TMP", "500 mb"),
+    "u500": ("UGRD", "500 mb"),
+    "v500": ("VGRD", "500 mb"),
+    "t700": ("TMP", "700 mb"),
+    "u700": ("UGRD", "700 mb"),
+    "v700": ("VGRD", "700 mb"),
+    "u850": ("UGRD", "850 mb"),
+    "v850": ("VGRD", "850 mb"),
+    "cape": ("CAPE", "180-0 mb above ground"),
+}
+AP5_SPR_WANTED = {
+    "hgt500_s": ("HGT", "500 mb"),
+    "u500_s": ("UGRD", "500 mb"),
+    "u850_s": ("UGRD", "850 mb"),
+    "t2m_s": ("TMP", "2 m above ground"),
+    "cape_s": ("CAPE", "180-0 mb above ground"),
+}
+SP25_MEAN_WANTED = {
+    "dpt2m": ("DPT", "2 m above ground"),
+    "u10": ("UGRD", "10 m above ground"),
+    "v10": ("VGRD", "10 m above ground"),
+    "apcp": ("APCP", "surface"),
+}
+
+
+def discover_latest_gefs_00z_or_12z(sess) -> Tuple[dt.datetime, str, str]:
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    base_hr = 12 if now_utc.hour >= 12 else 0
+    anchor = now_utc.replace(hour=base_hr, minute=0, second=0, microsecond=0)
+    for step in range(6):
+        cyc_dt = anchor - dt.timedelta(hours=12 * step)
+        ymd = cyc_dt.strftime("%Y%m%d")
+        hh = cyc_dt.strftime("%H")
+        probe = f"{S3_BASE}/gefs.{ymd}/{hh}/atmos/pgrb2ap5/geavg.t{hh}z.pgrb2a.0p50.f192.idx"
+        try:
+            r = sess.head(probe, timeout=8)
+            if r.status_code == 200:
+                return cyc_dt, ymd, hh
+        except Exception:
+            continue
+    raise RuntimeError("No complete operational NOAA GEFS cycle (through f192) found on AWS S3")
+
+
+def parse_idx_map(text: str, wanted: Dict[str, Tuple[str, str]]) -> Dict[str, Tuple[int, Optional[int]]]:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    parsed = []
+    for ln in lines:
+        parts = ln.split(":")
+        if len(parts) < 6:
+            continue
+        try:
+            off = int(parts[1])
+        except ValueError:
+            continue
+        parsed.append((off, parts[3], parts[4]))
+    out: Dict[str, Tuple[int, Optional[int]]] = {}
+    for i, (off, var, lvl) in enumerate(parsed):
+        end_off = parsed[i + 1][0] - 1 if i + 1 < len(parsed) else None
+        for k, (wv, wl) in wanted.items():
+            if k not in out and var == wv and lvl == wl:
+                out[k] = (off, end_off)
+    return out
+
+
+def decode_full_grid(blob: bytes) -> Optional[np.ndarray]:
+    gid = None
+    tpath = None
+    try:
+        if hasattr(eccodes, "codes_new_from_message"):
+            gid = eccodes.codes_new_from_message(blob)
+        else:
+            with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
+                tf.write(blob)
+                tpath = tf.name
+            with open(tpath, "rb") as gf:
+                gid = eccodes.codes_grib_new_from_file(gf)
+        if gid is None:
+            return None
+        ni = int(eccodes.codes_get(gid, "Ni"))
+        nj = int(eccodes.codes_get(gid, "Nj"))
+        vals = np.asarray(eccodes.codes_get_values(gid), dtype=np.float32).reshape((nj, ni))
+        if float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees")) < 0.0:
+            vals = vals[::-1, :]
+        return vals
+    except Exception:
+        return None
+    finally:
+        if gid is not None:
+            try:
+                eccodes.codes_release(gid)
+            except Exception:
+                pass
+        if tpath:
+            try:
+                os.unlink(tpath)
+            except OSError:
+                pass
+
+
+def main() -> None:
+    t0 = time.time()
+    ap = argparse.ArgumentParser(description="Live Operational NOAA GEFS Days 4-8 Severe ML Feature Worker")
+    ap.add_argument("--cache-dir", required=False, default="/tmp")
+    _args = ap.parse_args()
+
+    sess = make_session()
+    cyc_dt, ymd, hh = discover_latest_gefs_00z_or_12z(sess)
+
+    # Target exact 00Z valid times for Days 4..8 convective days (00Z D+1 peak convective hour):
+    # From 00Z cycle: f096, f120, f144, f168, f192; from 12Z cycle: f084, f108, f132, f156, f180
+    base_off = 0 if hh == "00" else -12
+    fhs = [(ld, ld * 24 + base_off) for ld in (4, 5, 6, 7, 8)]
+
+    def _fetch_lead(item: Tuple[int, int]):
+        ld, fh = item
+        u_m = f"{S3_BASE}/gefs.{ymd}/{hh}/atmos/pgrb2ap5/geavg.t{hh}z.pgrb2a.0p50.f{fh:03d}"
+        u_s = f"{S3_BASE}/gefs.{ymd}/{hh}/atmos/pgrb2ap5/gespr.t{hh}z.pgrb2a.0p50.f{fh:03d}"
+        u_p = f"{S3_BASE}/gefs.{ymd}/{hh}/atmos/pgrb2sp25/geavg.t{hh}z.pgrb2s.0p25.f{fh:03d}"
+        r_m, r_s, r_p = sess.get(u_m + ".idx", timeout=12), sess.get(u_s + ".idx", timeout=12), sess.get(u_p + ".idx", timeout=12)
+        if r_m.status_code != 200 or r_p.status_code != 200:
+            return ld, fh, {}, {}
+        mm = parse_idx_map(r_m.text, AP5_MEAN_WANTED)
+        ms = parse_idx_map(r_s.text, AP5_SPR_WANTED) if r_s.status_code == 200 else {}
+        mp = parse_idx_map(r_p.text, SP25_MEAN_WANTED)
+
+        blobs_50: Dict[str, bytes] = {}
+        blobs_25: Dict[str, bytes] = {}
+        jobs = [(u_m, k, rng, True) for k, rng in mm.items()] + [(u_s, k, rng, True) for k, rng in ms.items()] + [(u_p, k, rng, False) for k, rng in mp.items()]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex_in:
+            fmap = {ex_in.submit(http_get_range, sess, u, rng, 15, 2): (k, is50) for u, k, rng, is50 in jobs}
+            for fut in concurrent.futures.as_completed(fmap):
+                k, is50 = fmap[fut]
+                try:
+                    if is50:
+                        blobs_50[k] = fut.result()
+                    else:
+                        blobs_25[k] = fut.result()
+                except Exception:
+                    pass
+        return ld, fh, blobs_50, blobs_25
+
+    lead_blobs = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+        for res in ex.map(_fetch_lead, fhs):
+            lead_blobs.append(res)
+
+    def _crop(arr: Optional[np.ndarray], step_deg: float) -> Optional[np.ndarray]:
+        if arr is None:
+            return None
+        r0 = int(round((90.0 - 40.0) / step_deg))
+        r1 = int(round((90.0 - 30.0) / step_deg)) + 1
+        c0 = int(round(262.0 / step_deg))
+        c1 = int(round(274.0 / step_deg)) + 1
+        return arr[r0:r1, c0:c1].astype(np.float32)
+
+    days_out: Dict[str, Dict[str, List[float]]] = {}
+    decoded_n = 0
+    for ld, fh, b50, b25 in sorted(lead_blobs, key=lambda x: x[0]):
+        f50 = {k: decode_full_grid(v) for k, v in b50.items()}
+        f25 = {k: decode_full_grid(v) for k, v in b25.items()}
+        f50 = {k: v for k, v in f50.items() if v is not None}
+        f25 = {k: v for k, v in f25.items() if v is not None}
+        decoded_n += len(f50) + len(f25)
+
+        hgt500 = _crop(f50.get("hgt500"), 0.5)
+        u500 = _crop(f50.get("u500"), 0.5)
+        v500 = _crop(f50.get("v500"), 0.5)
+        dpt2m_q = _crop(f25.get("dpt2m"), 0.25)
+        u10_q = _crop(f25.get("u10"), 0.25)
+        v10_q = _crop(f25.get("v10"), 0.25)
+        if hgt500 is None or u500 is None or v500 is None or dpt2m_q is None or u10_q is None or v10_q is None:
+            continue
+
+        cape = np.maximum(0.0, _crop(f50.get("cape"), 0.5) if "cape" in f50 else np.zeros((21, 25), dtype=np.float32))
+        cape_s = np.maximum(0.0, _crop(f50.get("cape_s"), 0.5) if "cape_s" in f50 else np.zeros((21, 25), dtype=np.float32))
+        hgt500_s = _crop(f50.get("hgt500_s"), 0.5)
+        u700 = _crop(f50.get("u700"), 0.5)
+        v700 = _crop(f50.get("v700"), 0.5)
+        u850 = _crop(f50.get("u850"), 0.5)
+        v850 = _crop(f50.get("v850"), 0.5)
+        t500 = _crop(f50.get("t500"), 0.5)
+        t700 = _crop(f50.get("t700"), 0.5)
+        u500_s = _crop(f50.get("u500_s"), 0.5)
+        u850_s = _crop(f50.get("u850_s"), 0.5)
+        t2m_s = _crop(f50.get("t2m_s"), 0.5)
+        apcp_q = _crop(f25.get("apcp"), 0.25)
+
+        dpt_f = (dpt2m_q[::2, ::2] - 273.15) * 9.0 / 5.0 + 32.0
+        u10 = u10_q[::2, ::2]
+        v10 = v10_q[::2, ::2]
+        apcp_in = np.maximum(0.0, apcp_q[::2, ::2] / 25.4) if apcp_q is not None else np.zeros((21, 25), dtype=np.float32)
+
+        sh06_kt = np.hypot(u500 - u10, v500 - v10) * MS_TO_KT
+        sh03_kt = np.hypot(u700 - u10, v700 - v10) * MS_TO_KT if (u700 is not None and v700 is not None) else (sh06_kt * 0.68)
+        llj850_kt = np.hypot(u850, v850) * MS_TO_KT if (u850 is not None and v850 is not None) else np.zeros_like(sh06_kt)
+        lapse75 = np.clip((t700 - t500) / 2.65, 3.0, 10.5) if (t700 is not None and t500 is not None) else np.full_like(sh06_kt, 6.0)
+        hgt500_dam = hgt500 / 10.0
+        hgt500_spr_m = np.maximum(0.0, hgt500_s) if hgt500_s is not None else np.zeros_like(sh06_kt)
+        u500_spr_kt = np.maximum(0.0, u500_s * MS_TO_KT) if u500_s is not None else np.zeros_like(sh06_kt)
+        u850_spr_kt = np.maximum(0.0, u850_s * MS_TO_KT) if u850_s is not None else np.zeros_like(sh06_kt)
+        t2m_spr_f = np.maximum(0.0, t2m_s * 1.8) if t2m_s is not None else np.zeros_like(sh06_kt)
+
+        # Valid 00Z corresponds to convective day (valid_date - 1 day)
+        valid_dt = cyc_dt + dt.timedelta(hours=fh)
+        conv_date = (valid_dt - dt.timedelta(days=1)).date()
+        d_iso = conv_date.strftime("%Y-%m-%d")
+        doy = conv_date.timetuple().tm_yday
+        ang = 2.0 * math.pi * (float(doy) / 365.25)
+        sin_doy, cos_doy = math.sin(ang), math.cos(ang)
+
+        city_vecs: Dict[str, List[float]] = {}
+        for hid, _hname, lat, lon, _in_ar in AR_CITIES:
+            r = max(0, min(20, int(round((40.0 - lat) / 0.5))))
+            c = max(0, min(24, int(round((lon - (-98.0)) / 0.5))))
+            r0, r1 = max(0, r - 3), min(21, r + 4)
+            c0, c1 = max(0, c - 4), min(25, c + 5)
+            # Exact 21-feature vector matching GEFS_D48_FEATURES
+            city_vecs[hid] = [
+                float(ld),
+                round(float(cape[r, c]), 1),
+                round(float(cape[r0:r1, c0:c1].max()), 1),
+                round(float(cape[r0:r1, c0:c1].mean()), 1),
+                round(float(cape_s[r0:r1, c0:c1].mean()), 1),
+                round(float(dpt_f[r, c]), 1),
+                round(float(dpt_f[r0:r1, c0:c1].max()), 1),
+                round(float(apcp_in[r0:r1, c0:c1].max()), 3),
+                round(float(sh06_kt[r, c]), 1),
+                round(float(sh06_kt[r0:r1, c0:c1].max()), 1),
+                round(float(sh03_kt[r, c]), 1),
+                round(float(sh03_kt[r0:r1, c0:c1].max()), 1),
+                round(float(llj850_kt[r0:r1, c0:c1].max()), 1),
+                round(float(lapse75[r0:r1, c0:c1].max()), 2),
+                round(float(hgt500_dam[r, c]), 1),
+                round(float(hgt500_spr_m[r0:r1, c0:c1].mean()), 1),
+                round(float(u500_spr_kt[r0:r1, c0:c1].mean()), 1),
+                round(float(u850_spr_kt[r0:r1, c0:c1].mean()), 1),
+                round(float(t2m_spr_f[r0:r1, c0:c1].mean()), 1),
+                round(sin_doy, 5),
+                round(cos_doy, 5),
+            ]
+        days_out[d_iso] = city_vecs
+
+    out = {
+        "cycle_utc": cyc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "cycle_label": cyc_dt.strftime("%b %-d %HZ NOAA GEFS v12 Days 4–8"),
+        "records_decoded": decoded_n,
+        "elapsed_ms": int(round((time.time() - t0) * 1000)),
+        "days": days_out,
+    }
+    print(json.dumps(out))
+
+
+if __name__ == "__main__":
+    main()

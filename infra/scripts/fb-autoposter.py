@@ -647,7 +647,7 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
         badge_text="ARKANSAS MORNING BRIEFING",
         badge_color=(14, 116, 144),
         title=f"Arkansas Forecast — {today_label}",
-        subtitle="10-Model Blend + Dual-AI · ML-MOS v4 Calibrated · 143+ Live Arkansas Stations",
+        subtitle="10-Model Blend + Dual-AI · ML-MOS v5.1 Calibrated · 143+ Live Arkansas Stations",
         footer_right="heelerwn.com",
     )
 
@@ -1364,7 +1364,7 @@ def render_severe_graphic(
         subtitle=(
             "Official NWS SPC (Dashed) + Heeler 3-Center Ensemble (Shaded) · % = Chance Within 25 Miles"
             if is_extended
-            else "Official NWS SPC (Dashed) + Heeler Severe ML v2 (Shaded, 0-5 Scale) · % = Chance Within 25 Miles"
+            else "Official NWS SPC (Dashed) + Heeler Severe ML v4 (Shaded, 0-5 Scale) · % = Chance Within 25 Miles"
         ),
         footer_right="heelerwn.com/severe",
     )
@@ -1571,7 +1571,7 @@ def render_severe_graphic(
             cig_note = f"NWS Stronger-Storm Zone: {', '.join(sig_haz[:2])}" if sig_haz else "Includes NWS Stronger-Storm Zone (White Dotted)"
             d.text((800, 198), fit_single_line(d, clean_glyphs(sanitize_public_weather_text(cig_note)), load_font(12, bold=False), 328), fill=(254, 249, 195), font=load_font(12, bold=False))
 
-        # Box 2: Heeler Severe ML v2 (0-5 Level + Sig + Peaks + 3km REFS)
+        # Box 2: Heeler Severe ML v4 (0-5 Level + Sig + Peaks + 3km REFS)
         h_y0 = 168 + nws_h + 8
         h_h = 84 if (not is_day3 and uh75_peak >= 10) else 68
         h_outline = (244, 114, 182) if max_hlr_sig >= 1 else (99, 102, 241)
@@ -2335,7 +2335,7 @@ def build_severe_post(
             )
         else:
             prob_line = (
-                f"Heeler Severe ML v2 (0–5 scale): {heeler_level_label(max_hlr_lvl, max_hlr_sig)}\n"
+                f"Heeler Severe ML v4 (0–5 scale): {heeler_level_label(max_hlr_lvl, max_hlr_sig)}\n"
                 f"Peak Heeler Probabilities (chance within 25 miles): "
                 f"Tornado {max_tor}% ({max_tor_lvl}/5), Damaging Wind {max_wnd}% ({max_wnd_lvl}/5), Large Hail {max_hil}% ({max_hil_lvl}/5)"
             )

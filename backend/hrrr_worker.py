@@ -88,10 +88,22 @@ def select_hrrr_records(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, An
             wanted.setdefault("srh01", e)
         elif v == "HLCY" and lvl == "3000-0 m above ground":
             wanted.setdefault("srh03", e)
+        elif v == "VUCSH" and lvl == "0-1000 m above ground":
+            wanted.setdefault("ush01", e)
+        elif v == "VVCSH" and lvl == "0-1000 m above ground":
+            wanted.setdefault("vsh01", e)
         elif v == "VUCSH" and lvl == "0-6000 m above ground":
             wanted.setdefault("ush06", e)
         elif v == "VVCSH" and lvl == "0-6000 m above ground":
             wanted.setdefault("vsh06", e)
+        elif v == "UGRD" and lvl == "700 mb":
+            wanted.setdefault("u700", e)
+        elif v == "VGRD" and lvl == "700 mb":
+            wanted.setdefault("v700", e)
+        elif v == "TMP" and lvl == "700 mb":
+            wanted.setdefault("t700", e)
+        elif v == "TMP" and lvl == "500 mb":
+            wanted.setdefault("t500", e)
         elif v == "MXUPHL" and lvl == "5000-2000 m above ground":
             wanted.setdefault("uh25", e)
         elif v == "GUST" and lvl == "surface":
@@ -259,6 +271,8 @@ def main() -> None:
     ar_peak_srh01 = 0
     ar_peak_srh03 = 0
     ar_peak_shear06 = 0
+    ar_peak_shear03 = 0
+    ar_peak_sherbs3 = 0.0
     ar_peak_uh25 = 0.0
     ar_peak_smoke = 0.0
     ar_top_stp_city: Optional[str] = None
@@ -278,6 +292,9 @@ def main() -> None:
         best_srh01 = 0.0
         best_srh03 = 0.0
         best_shear06_kt = 0.0
+        best_shear03_kt = 0.0
+        best_shear01_kt = 0.0
+        best_sherbs3 = 0.0
         best_uh25 = 0.0
         best_gust_mph = 0.0
         best_refc = 0.0
@@ -317,6 +334,14 @@ def main() -> None:
             vsh06 = _g("vsh06")
             shear06_ms = math.hypot(ush06, vsh06)
             shear06_kt = shear06_ms * 1.94384
+            shear01_ms = math.hypot(_g("ush01"), _g("vsh01")) if ("ush01" in fm and "vsh01" in fm) else 0.0
+            shear01_kt = shear01_ms * 1.94384
+            # Exact 3 km HRRR 0–3 km bulk vector shear (700 mb minus 10m wind) & exact SHERBS3 (Sherburn & Parker 2014)
+            if "u700" in fm and "v700" in fm and "u10" in fm and "v10" in fm:
+                shear03_ms = math.hypot(_g("u700") - _g("u10"), _g("v700") - _g("v10"))
+            else:
+                shear03_ms = 0.0
+            shear03_kt = shear03_ms * 1.94384
             uh25 = max(0.0, _g("uh25"))
             gust_mph = max(0.0, _g("gust") * 2.23694)
             refc = _g("refc")
@@ -326,6 +351,13 @@ def main() -> None:
 
             t2_k = _g("tmp2m")
             d2_k = _g("dpt2m")
+            t700_k = _g("t700")
+            t500_k = _g("t500")
+            sherbs3 = 0.0
+            if shear03_ms > 1.0 and t2_k > 150.0 and t700_k > 150.0 and t500_k > 150.0:
+                lllr = max(0.0, (t2_k - t700_k) / 2.95)
+                lr75 = max(0.0, (t700_k - t500_k) / 2.65)
+                sherbs3 = max(0.0, (shear03_ms / 27.0) * (lllr / 5.2) * (lr75 / 5.6))
             lcl_m = max(0.0, 125.0 * (t2_k - d2_k)) if (t2_k > 150.0 and d2_k > 150.0) else None
             stp = compute_stp(mlcape, mlcin, srh01, shear06_ms, lcl_m=lcl_m)
             scp = compute_scp(mucape, srh03, shear06_ms)
@@ -347,6 +379,12 @@ def main() -> None:
                 best_srh03 = srh03
             if shear06_kt > best_shear06_kt:
                 best_shear06_kt = shear06_kt
+            if shear03_kt > best_shear03_kt:
+                best_shear03_kt = shear03_kt
+            if shear01_kt > best_shear01_kt:
+                best_shear01_kt = shear01_kt
+            if sherbs3 > best_sherbs3:
+                best_sherbs3 = sherbs3
             if uh25 > best_uh25:
                 best_uh25 = uh25
             if gust_mph > best_gust_mph:
@@ -377,6 +415,9 @@ def main() -> None:
             "srh_0_1km": int(round(best_srh01)),
             "srh_0_3km": int(round(best_srh03)),
             "shear_0_6km_kt": int(round(best_shear06_kt)),
+            "shear_0_3km_kt": int(round(best_shear03_kt)),
+            "shear_0_1km_kt": int(round(best_shear01_kt)),
+            "sherbs3": round(best_sherbs3, 2),
             "stp": round(best_stp, 2),
             "scp": round(best_scp, 2),
             "uh25_max": round(best_uh25, 1),
@@ -464,6 +505,8 @@ def main() -> None:
             ar_peak_srh01 = max(ar_peak_srh01, int(round(best_srh01)))
             ar_peak_srh03 = max(ar_peak_srh03, int(round(best_srh03)))
             ar_peak_shear06 = max(ar_peak_shear06, int(round(best_shear06_kt)))
+            ar_peak_shear03 = max(ar_peak_shear03, int(round(best_shear03_kt)))
+            ar_peak_sherbs3 = max(ar_peak_sherbs3, best_sherbs3)
             ar_peak_uh25 = max(ar_peak_uh25, best_uh25)
             if peak_smoke_ugm3 > ar_peak_smoke:
                 ar_peak_smoke = peak_smoke_ugm3
@@ -487,6 +530,9 @@ def main() -> None:
         r_srh01 = np.zeros(g_sz, dtype=np.float32)
         r_srh03 = np.zeros(g_sz, dtype=np.float32)
         r_shear06 = np.zeros(g_sz, dtype=np.float32)
+        r_shear03 = np.zeros(g_sz, dtype=np.float32)
+        r_shear01 = np.zeros(g_sz, dtype=np.float32)
+        r_sherbs3 = np.zeros(g_sz, dtype=np.float32)
         r_stp = np.zeros(g_sz, dtype=np.float32)
         r_scp = np.zeros(g_sz, dtype=np.float32)
         r_uh25 = np.zeros(g_sz, dtype=np.float32)
@@ -523,6 +569,19 @@ def main() -> None:
             s3 = np.maximum(0.0, _ra("srh03"))
             sh_ms = np.hypot(_ra("ush06"), _ra("vsh06"))
             sh_kt = sh_ms * 1.94384
+            sh01_kt = (np.hypot(_ra("ush01"), _ra("vsh01")) * 1.94384) if ("ush01" in fm and "vsh01" in fm) else np.zeros(g_sz, dtype=np.float32)
+            if "u700" in fm and "v700" in fm and "u10" in fm and "v10" in fm:
+                sh03_ms = np.hypot(_ra("u700") - _ra("u10"), _ra("v700") - _ra("v10"))
+            else:
+                sh03_ms = np.zeros(g_sz, dtype=np.float32)
+            sh03_kt = sh03_ms * 1.94384
+            if "tmp2m" in fm and "t700" in fm and "t500" in fm:
+                t2_r, t7_r, t5_r = _ra("tmp2m"), _ra("t700"), _ra("t500")
+                lllr_r = np.maximum(0.0, (t2_r - t7_r) / 2.95)
+                lr75_r = np.maximum(0.0, (t7_r - t5_r) / 2.65)
+                shb3_r = np.where((t2_r > 150.0) & (t7_r > 150.0) & (t5_r > 150.0), np.maximum(0.0, (sh03_ms / 27.0) * (lllr_r / 5.2) * (lr75_r / 5.6)), 0.0).astype(np.float32)
+            else:
+                shb3_r = np.zeros(g_sz, dtype=np.float32)
             uh = np.maximum(0.0, _ra("uh25"))
             gu = np.maximum(0.0, _ra("gust") * 2.23694)
             rf = _ra("refc")
@@ -555,6 +614,9 @@ def main() -> None:
             r_srh01 = np.maximum(r_srh01, s1)
             r_srh03 = np.maximum(r_srh03, s3)
             r_shear06 = np.maximum(r_shear06, sh_kt)
+            r_shear03 = np.maximum(r_shear03, sh03_kt)
+            r_shear01 = np.maximum(r_shear01, sh01_kt)
+            r_sherbs3 = np.maximum(r_sherbs3, shb3_r)
             r_uh25 = np.maximum(r_uh25, uh)
             r_gust = np.maximum(r_gust, gu)
             r_refc = np.maximum(r_refc, rf)
@@ -598,6 +660,9 @@ def main() -> None:
                 "srh01": r_srh01,
                 "srh03": r_srh03,
                 "shear06_kt": r_shear06,
+                "shear03_kt": r_shear03,
+                "shear01_kt": r_shear01,
+                "sherbs3": r_sherbs3,
                 "stp": r_stp,
                 "scp": r_scp,
                 "uh25": r_uh25,
@@ -640,6 +705,8 @@ def main() -> None:
             "srh_0_1km": ar_peak_srh01,
             "srh_0_3km": ar_peak_srh03,
             "shear_0_6km_kt": ar_peak_shear06,
+            "shear_0_3km_kt": ar_peak_shear03,
+            "sherbs3": round(ar_peak_sherbs3, 2),
             "uh25_max": round(ar_peak_uh25, 1),
             "smoke_ugm3": round(ar_peak_smoke, 1),
             "top_smoke_city": ar_top_smoke_city if ar_peak_smoke >= 15.0 else None,

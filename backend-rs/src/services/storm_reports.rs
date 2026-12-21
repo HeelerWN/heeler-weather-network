@@ -297,8 +297,12 @@ pub async fn fetch_arkansas_storm_reports(
         }
     }
 
-    // Optional authorized NOAA NSSL mPING API v2 merge when user supplies HEELER_MPING_TOKEN
-    if let Ok(token) = std::env::var("HEELER_MPING_TOKEN") {
+    // Optional authorized NOAA NSSL mPING API v2 merge when user supplies HEELER_MPING_TOKEN or MPING_API_KEY
+    let mping_token = std::env::var("HEELER_MPING_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("MPING_API_KEY").ok().filter(|s| !s.trim().is_empty()));
+    if let Some(token) = mping_token {
         let tok = token.trim();
         if !tok.is_empty() {
             let start_iso = (Utc::now() - ChronoDuration::hours(6))

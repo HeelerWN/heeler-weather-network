@@ -1908,7 +1908,7 @@ export function LongRangePage({
           <ForecastUpdatingBanner
             accent="indigo"
             message={`Refreshing ${horizon === '1m' ? '1-Month' : '3-Month Seasonal'} Climate Outlook...`}
-            detail="Updating ECMWF EC46/SEAS5 climate ensemble members and Official NOAA CPC outlooks..."
+            detail="Updating hindcast-debiased NOAA NMME, ECMWF EC46/SEAS5 climate ensembles, and Official NOAA CPC outlooks..."
           />
         )}
         {seasonalData && activeSeasonal && (
@@ -2651,7 +2651,7 @@ export function LongRangePage({
               </p>
             </div>
             <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              Source: NOAA CPC · PSL MJO · GFS 10/100 hPa
+              Source: NOAA CPC · BoM RMM/ROMI MJO · ERA5 10/100/150 hPa
             </span>
           </div>
           <div className={`grid gap-3 ${compact ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2 lg:grid-cols-3'}`}>

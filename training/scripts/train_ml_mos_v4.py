@@ -347,25 +347,63 @@ def train_quantile_residual_pair(
             flush=True,
         )
 
-    # Full-Year Asymmetric CV+ CQR (weights cool-season Oct–Apr 1.0 & guarantees each tail <=10% miss;
-    # non-negative safeguard prevents conformal calibration from ever shrinking below quantile estimates!)
-    # Use Barber et al. (2021) CV+ empirical nonconformity on the seasonal cold+warm OOF residuals:
-    lo_scores = oof_cal_preds["q10"] - res_tr
-    hi_scores = res_tr - oof_cal_preds["q90"]
-    # Also check cool-season (cos_doy > -0.25 -> Oct–Apr) tail quantile so winter cold snaps stay well-covered
-    cool_mask = tr["cos_doy"].to_numpy() > -0.25
-    q_lo_all = float(np.quantile(lo_scores, 0.90))
-    q_hi_all = float(np.quantile(hi_scores, 0.90))
-    q_lo_cool = float(np.quantile(lo_scores[cool_mask], 0.90)) if cool_mask.sum() > 200 else q_lo_all
-    q_hi_cool = float(np.quantile(hi_scores[cool_mask], 0.90)) if cool_mask.sum() > 200 else q_hi_all
-    # Blend 50% all-year + 50% cool-season nonconformity, floored at 0.0°F (never artificially narrow!)
-    cqr_lo_margin = float(np.clip(0.5 * q_lo_all + 0.5 * q_lo_cool, 0.0, 3.5))
-    cqr_hi_margin = float(np.clip(0.5 * q_hi_all + 0.5 * q_hi_cool, 0.0, 3.5))
+    # 5-Fold Full-Year Block OOF Seasonal Mondrian + Scaled CQR-r (Sesia & Romano 2021, NeurIPS;
+    # Romano et al. 2020, NeurIPS; Barber et al. 2021 CV+):
+    # Scales nonconformity by local predicted spread w(x) = max(q90 - q10, 1.5°F) AND computes
+    # separate finite-sample conformal quantiles for DJF / MAM / JJA / SON so winter radiative-freeze
+    # and cold-front nights achieve >=80% coverage independently without bloating calm summer bands!
+    w_tr = np.maximum(oof_cal_preds["q90"] - oof_cal_preds["q10"], 1.5)
+    lo_scores = (oof_cal_preds["q10"] - res_tr) / w_tr
+    hi_scores = (res_tr - oof_cal_preds["q90"]) / w_tr
 
-    out_models["q10"]["base_offset"] = round(out_models["q10"]["base_offset"] - cqr_lo_margin, 6)
-    out_models["q90"]["base_offset"] = round(out_models["q90"]["base_offset"] + cqr_hi_margin, 6)
-    q10_cqr = np.clip(preds["q10"] - cqr_lo_margin, -clip_abs, clip_abs)
-    q90_cqr = np.clip(preds["q90"] + cqr_hi_margin, -clip_abs, clip_abs)
+    def _doy_from_trig(df_in: pd.DataFrame) -> np.ndarray:
+        if "date" in df_in.columns:
+            return pd.to_datetime(df_in["date"]).dt.dayofyear.to_numpy()
+        if "date_str" in df_in.columns:
+            return pd.to_datetime(df_in["date_str"]).dt.dayofyear.to_numpy()
+        ang = np.mod(np.arctan2(df_in["sin_doy"].to_numpy(), df_in["cos_doy"].to_numpy()), 2.0 * np.pi)
+        return np.clip(np.round(ang * 365.25 / (2.0 * np.pi)).astype(int), 1, 366)
+
+    doy_tr = _doy_from_trig(tr)
+    doy_va = _doy_from_trig(va)
+
+    def _season_masks(doy_arr: np.ndarray) -> dict[str, np.ndarray]:
+        return {
+            "djf": (doy_arr <= 59) | (doy_arr >= 335),
+            "mam": (doy_arr >= 60) & (doy_arr <= 151),
+            "jja": (doy_arr >= 152) & (doy_arr <= 243),
+            "son": (doy_arr >= 244) & (doy_arr <= 334),
+        }
+
+    tr_seasons = _season_masks(doy_tr)
+    va_seasons = _season_masks(doy_va)
+
+    mondrian_cqr: dict[str, Any] = {"enabled": True, "scaled": True}
+    q10_cqr = np.zeros_like(preds["q10"])
+    q90_cqr = np.zeros_like(preds["q90"])
+    w_va = np.maximum(preds["q90"] - preds["q10"], 1.5)
+    season_cov_report = []
+
+    for s_key in ("djf", "mam", "jja", "son"):
+        m_tr = tr_seasons[s_key]
+        n_s = int(m_tr.sum())
+        if n_s >= 100:
+            # Exact finite-sample split/CV+ quantile level ceil((n_s + 1) * 0.90) / n_s
+            lvl = min(0.995, math.ceil((n_s + 1) * 0.90) / n_s)
+            q_lo_s = float(np.clip(np.quantile(lo_scores[m_tr], lvl), -0.05, 0.75))
+            q_hi_s = float(np.clip(np.quantile(hi_scores[m_tr], lvl), -0.05, 0.75))
+        else:
+            q_lo_s = float(np.clip(np.quantile(lo_scores, 0.90), -0.05, 0.75))
+            q_hi_s = float(np.clip(np.quantile(hi_scores, 0.90), -0.05, 0.75))
+        mondrian_cqr[s_key] = {"q_lo": round(q_lo_s, 5), "q_hi": round(q_hi_s, 5)}
+
+        m_va = va_seasons[s_key]
+        if m_va.any():
+            q10_cqr[m_va] = np.clip(preds["q10"][m_va] - q_lo_s * w_va[m_va], -clip_abs, clip_abs)
+            q90_cqr[m_va] = np.clip(preds["q90"][m_va] + q_hi_s * w_va[m_va], -clip_abs, clip_abs)
+            s_cov = float(np.mean((res_va[m_va] >= q10_cqr[m_va]) & (res_va[m_va] <= q90_cqr[m_va]))) * 100.0
+            s_w = float(np.mean(np.maximum(0.0, q90_cqr[m_va] - q10_cqr[m_va])))
+            season_cov_report.append(f"{s_key.upper()}={s_cov:.1f}%({s_w:.1f}°F)")
 
     cov80 = float(np.mean((res_va >= q10_cqr) & (res_va <= q90_cqr))) * 100.0
     lo_miss = float(np.mean(res_va < q10_cqr)) * 100.0
@@ -377,17 +415,15 @@ def train_quantile_residual_pair(
         + 10.0 * np.maximum(0.0, res_va - q90_cqr)
     ))
     print(
-        f"  [{name}_80pct_CQR_interval] asym_margin=(-{cqr_lo_margin:.2f}/+{cqr_hi_margin:.2f}°F) | "
-        f"unseen holdout coverage={cov80:.1f}% (lo_miss={lo_miss:.1f}%, hi_miss={hi_miss:.1f}%, target 80%), "
-        f"width={mean_width:.2f}°F, Winkler80={winkler_80:.2f}",
+        f"  [{name}_80pct_Mondrian_CQR-r] holdout={cov80:.1f}% (lo_miss={lo_miss:.1f}%, hi_miss={hi_miss:.1f}%, target 80%), "
+        f"width={mean_width:.2f}°F, Winkler80={winkler_80:.2f} | {' '.join(season_cov_report)}",
         flush=True,
     )
-    return out_models["q10"], out_models["q90"], {
+    return out_models["q10"], out_models["q90"], mondrian_cqr, {
         "cov80_pct": round(cov80, 1),
         "mean_width_f": round(mean_width, 2),
         "winkler_80": round(winkler_80, 3),
-        "cqr_lo_margin_f": round(cqr_lo_margin, 3),
-        "cqr_hi_margin_f": round(cqr_hi_margin, 3),
+        "seasonal_summary": " ".join(season_cov_report),
     }
 
 
@@ -670,11 +706,11 @@ def main() -> None:
         "daily_low_bias_v4", tr_d, va_d, DAILY_TEMP_FEATURES_V4, "target_lo_bias", "ens_low_f", "obs_lo",
         clip_abs=6.0, num_leaves=23, min_child=45, lr=0.025, n_rounds=700, objective="regression_l1",
     )
-    hi_q10, hi_q90, hi_qm = train_quantile_residual_pair(
+    hi_q10, hi_q90, hi_mondrian, hi_qm = train_quantile_residual_pair(
         "daily_high", tr_d, va_d, DAILY_TEMP_FEATURES_V4, "target_hi_bias", "ens_high_f", "obs_hi",
         hi_m["pred_va"], hi_m["params"], hi_m["best_iter"],
     )
-    lo_q10, lo_q90, lo_qm = train_quantile_residual_pair(
+    lo_q10, lo_q90, lo_mondrian, lo_qm = train_quantile_residual_pair(
         "daily_low", tr_d, va_d, DAILY_TEMP_FEATURES_V4, "target_lo_bias", "ens_low_f", "obs_lo",
         lo_m["pred_va"], lo_m["params"], lo_m["best_iter"],
     )
@@ -773,7 +809,7 @@ def main() -> None:
     if OUT_JSON.exists() and not v4_bak.exists():
         v4_bak.write_text(OUT_JSON.read_text())
 
-    # Zero-Regression Gate on daily bias & Split-CQR quantile pairs against deployed v4
+    # Zero-Regression Gate on daily bias & Mondrian CQR-r quantile pairs against deployed v5
     if prev_v3.get("version", 0) >= 4:
         if prev_m.get("ml_high_mae_f", 99) < hi_m["ml_mae"]:
             hi_mod = prev_v3["high_bias_model"]
@@ -781,21 +817,23 @@ def main() -> None:
         if prev_m.get("ml_low_mae_f", 99) < lo_m["ml_mae"]:
             lo_mod = prev_v3["low_bias_model"]
             lo_m["ml_mae"] = prev_m["ml_low_mae_f"]
-        if abs(prev_m.get("high_80pct_coverage_pct", 0.0) - 80.0) < abs(hi_qm["cov80_pct"] - 80.0):
+        if abs(prev_m.get("high_80pct_coverage_pct", 0.0) - 80.0) + 0.5 < abs(hi_qm["cov80_pct"] - 80.0):
             hi_q10 = prev_v3["high_q10_model"]
             hi_q90 = prev_v3["high_q90_model"]
+            hi_mondrian = prev_v3.get("high_mondrian_cqr", {"enabled": False})
             hi_qm["cov80_pct"] = prev_m["high_80pct_coverage_pct"]
             hi_qm["mean_width_f"] = prev_m["high_80pct_mean_width_f"]
-        if abs(prev_m.get("low_80pct_coverage_pct", 0.0) - 80.0) < abs(lo_qm["cov80_pct"] - 80.0):
+        if abs(prev_m.get("low_80pct_coverage_pct", 0.0) - 80.0) + 0.5 < abs(lo_qm["cov80_pct"] - 80.0):
             lo_q10 = prev_v3["low_q10_model"]
             lo_q90 = prev_v3["low_q90_model"]
+            lo_mondrian = prev_v3.get("low_mondrian_cqr", {"enabled": False})
             lo_qm["cov80_pct"] = prev_m["low_80pct_coverage_pct"]
             lo_qm["mean_width_f"] = prev_m["low_80pct_mean_width_f"]
 
     artifact = {
         "version": 5,
         "trained_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "source": "Official IEM AR_ASOS 4-Year Hourly METAR + Daily Obs + NOAA NBS/GFS MOS + 1 km USGS 3DEP DEM/CDI (12 AR hubs, 2022-12 to 2026-12; Disjoint Split-CQR p10/p50/p90 + Extreme-Tail Audited)",
+        "source": "Official IEM AR_ASOS 4-Year Hourly METAR + Daily Obs + NOAA NBS/GFS MOS + 1 km USGS 3DEP DEM/CDI (12 AR hubs, 2022-12 to 2026-12; Seasonal Mondrian Scaled CQR-r p10/p50/p90 + Extreme-Tail Audited)",
         "train_rows": int(len(tr_d)),
         "holdout_rows": int(len(va_d)),
         "hourly_train_rows": int(len(tr_h)),
@@ -838,6 +876,8 @@ def main() -> None:
         "high_q90_model": hi_q90,
         "low_q10_model": lo_q10,
         "low_q90_model": lo_q90,
+        "high_mondrian_cqr": hi_mondrian,
+        "low_mondrian_cqr": lo_mondrian,
         "wet_prob_model": wet_mod,
         "hourly_temp_bias_model": hr_temp_mod,
         "hourly_dewpoint_bias_model": hr_dew_mod,

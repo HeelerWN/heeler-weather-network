@@ -158,6 +158,81 @@ pub struct MlMosMetrics {
     pub ml_winter_ice_brier: f64,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SeasonalMondrianPair {
+    /// Scaled CQR-r lower nonconformity quantile (Sesia & Romano 2021) for this meteorological season.
+    #[serde(default)]
+    pub q_lo: f64,
+    /// Scaled CQR-r upper nonconformity quantile (Sesia & Romano 2021) for this meteorological season.
+    #[serde(default)]
+    pub q_hi: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MondrianCqrCalibration {
+    #[serde(default)]
+    pub enabled: bool,
+    /// When true, `q_lo`/`q_hi` multiply local quantile spread `(q90 - q10)` (`CQR-r`);
+    /// when false, they apply as additive seasonal °F margins.
+    #[serde(default)]
+    pub scaled: bool,
+    #[serde(default)]
+    pub djf: SeasonalMondrianPair,
+    #[serde(default)]
+    pub mam: SeasonalMondrianPair,
+    #[serde(default)]
+    pub jja: SeasonalMondrianPair,
+    #[serde(default)]
+    pub son: SeasonalMondrianPair,
+}
+
+impl MondrianCqrCalibration {
+    fn for_doy(&self, doy: u32) -> &SeasonalMondrianPair {
+        // Meteorological seasons by day-of-year:
+        // DJF: Dec (335..=366) & Jan-Feb (1..=59)
+        // MAM: Mar-May (60..=151)
+        // JJA: Jun-Aug (152..=243)
+        // SON: Sep-Nov (244..=334)
+        match doy {
+            60..=151 => &self.mam,
+            152..=243 => &self.jja,
+            244..=334 => &self.son,
+            _ => &self.djf,
+        }
+    }
+}
+
+/// Online Adaptive Conformal Inference (ACI — Gibbs & Candès 2021, NeurIPS) scale multiplier
+/// stored atomically in milli-units (1000 = 1.000x) and updated from live ASOS verification.
+static ACI_HIGH_SCALE_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
+static ACI_LOW_SCALE_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
+
+/// Updates live online ACI multipliers from recent Arkansas ASOS verification empirical coverage.
+/// When rolling empirical coverage drops below 80% (e.g., during an anomalous Arctic cold outbreak),
+/// smoothly widens CQR bands up to 1.35x; when over-covering (>88%), gently tightens down to 0.85x.
+pub fn update_online_aci_scales(high_cov_80: Option<f64>, low_cov_80: Option<f64>) {
+    use std::sync::atomic::Ordering;
+    let compute_scale = |cov: f64| -> u64 {
+        // Target = 0.80. Step proportional to miscoverage shortfall (bounded [0.85, 1.35]).
+        let err_gap = 0.80 - cov.clamp(0.0, 1.0);
+        let scale = (1.0 + 1.5 * err_gap).clamp(0.85, 1.35);
+        (scale * 1000.0).round() as u64
+    };
+    if let Some(hc) = high_cov_80.filter(|v| v.is_finite()) {
+        ACI_HIGH_SCALE_MILLIS.store(compute_scale(hc), Ordering::Relaxed);
+    }
+    if let Some(lc) = low_cov_80.filter(|v| v.is_finite()) {
+        ACI_LOW_SCALE_MILLIS.store(compute_scale(lc), Ordering::Relaxed);
+    }
+}
+
+pub fn current_aci_scales() -> (f64, f64) {
+    use std::sync::atomic::Ordering;
+    let hs = (ACI_HIGH_SCALE_MILLIS.load(Ordering::Relaxed) as f64 / 1000.0).clamp(0.85, 1.35);
+    let ls = (ACI_LOW_SCALE_MILLIS.load(Ordering::Relaxed) as f64 / 1000.0).clamp(0.85, 1.35);
+    (hs, ls)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct MlMosArtifact {
     version: u32,
@@ -170,7 +245,7 @@ struct MlMosArtifact {
     metrics: MlMosMetrics,
     high_bias_model: RegModel,
     low_bias_model: RegModel,
-    // ML-MOS v4 calibrated 10th/90th percentile residual quantile heads
+    // ML-MOS v4/v5 calibrated 10th/90th percentile post-correction residual quantile heads (centered at 0°F)
     #[serde(default)]
     high_q10_model: RegModel,
     #[serde(default)]
@@ -179,6 +254,11 @@ struct MlMosArtifact {
     low_q10_model: RegModel,
     #[serde(default)]
     low_q90_model: RegModel,
+    // ML-MOS v5.1 Seasonal Mondrian + Scaled CQR-r calibration (Sesia & Romano 2021; Romano et al. 2020)
+    #[serde(default)]
+    high_mondrian_cqr: MondrianCqrCalibration,
+    #[serde(default)]
+    low_mondrian_cqr: MondrianCqrCalibration,
     wet_prob_model: ProbModel,
     // Phase 1 ML-MOS v3 hourly & winter multi-hazard heads (backwards-compatible via #[serde(default)])
     #[serde(default)]
@@ -514,34 +594,55 @@ impl MlMosEngine {
             0.0
         };
 
-        // Preserve calibrated asymmetric Split-CQR [p10, p90] tails with strict non-crossing clamps
-        // (avoids erasing cold-front / heat-dome skew into a symmetric box!)
-        let (high_half_width_f, high_lo_tail_f, high_hi_tail_f) =
-            if art.high_q10_model.enabled && art.high_q90_model.enabled {
-                let raw_q10 = art.high_q10_model.eval(&x_temp) * lead_scale;
-                let raw_q90 = art.high_q90_model.eval(&x_temp) * lead_scale;
-                let q10 = raw_q10.min(high_delta_f - 1.0);
-                let q90 = raw_q90.max(high_delta_f + 1.0);
-                let lo_t = (0.72 * (high_delta_f - q10).max(1.0)).clamp(1.0, 5.5);
-                let hi_t = (0.72 * (q90 - high_delta_f).max(1.0)).clamp(1.0, 5.5);
-                let hw = (0.5 * (lo_t + hi_t)).clamp(1.0, 5.5);
-                (Some(hw), Some(lo_t), Some(hi_t))
+        // Exact post-correction asymmetric Split-CQR / Seasonal Mondrian CQR-r [p10, p90] tails.
+        // CRITICAL: `q10` & `q90` models are trained on post-correction residuals `obs - (ens + p50_delta)`
+        // centered at 0.0°F (raw_q10 < 0, raw_q90 > 0) — NEVER subtract `high_delta_f`/`low_delta_f`!
+        let (aci_hi_scale, aci_lo_scale) = current_aci_scales();
+        let eval_cqr_tails = |q10_m: &RegModel,
+                              q90_m: &RegModel,
+                              mondrian: &MondrianCqrCalibration,
+                              aci_scale: f64|
+         -> (Option<f64>, Option<f64>, Option<f64>) {
+            if !q10_m.enabled || !q90_m.enabled {
+                return (None, None, None);
+            }
+            let raw_q10 = q10_m.eval(&x_temp);
+            let raw_q90 = q90_m.eval(&x_temp);
+            let (cal_q10, cal_q90) = if mondrian.enabled {
+                let p = mondrian.for_doy(inp.day_of_year);
+                if mondrian.scaled {
+                    let w = (raw_q90 - raw_q10).max(1.5);
+                    (raw_q10 - p.q_lo * w, raw_q90 + p.q_hi * w)
+                } else {
+                    (raw_q10 - p.q_lo, raw_q90 + p.q_hi)
+                }
             } else {
-                (None, None, None)
+                (raw_q10, raw_q90)
             };
-        let (low_half_width_f, low_lo_tail_f, low_hi_tail_f) =
-            if art.low_q10_model.enabled && art.low_q90_model.enabled {
-                let raw_q10 = art.low_q10_model.eval(&x_temp) * lead_scale;
-                let raw_q90 = art.low_q90_model.eval(&x_temp) * lead_scale;
-                let q10 = raw_q10.min(low_delta_f - 1.0);
-                let q90 = raw_q90.max(low_delta_f + 1.0);
-                let lo_t = (0.72 * (low_delta_f - q10).max(1.0)).clamp(1.0, 5.5);
-                let hi_t = (0.72 * (q90 - low_delta_f).max(1.0)).clamp(1.0, 5.5);
-                let hw = (0.5 * (lo_t + hi_t)).clamp(1.0, 5.5);
-                (Some(hw), Some(lo_t), Some(hi_t))
-            } else {
-                (None, None, None)
+            // Lead-day variance grows slightly past Day 1, never shrinks below calibrated Day-1 residuals
+            let tail_lead_growth = match inp.lead_day {
+                0 | 1 => 1.0,
+                2 => 1.08,
+                3 => 1.15,
+                _ => 1.22,
             };
+            let lo_t = ((-cal_q10).max(1.0) * tail_lead_growth * aci_scale).clamp(1.0, 7.5);
+            let hi_t = (cal_q90.max(1.0) * tail_lead_growth * aci_scale).clamp(1.0, 7.5);
+            let hw = (0.5 * (lo_t + hi_t)).clamp(1.0, 7.5);
+            (Some(hw), Some(lo_t), Some(hi_t))
+        };
+        let (high_half_width_f, high_lo_tail_f, high_hi_tail_f) = eval_cqr_tails(
+            &art.high_q10_model,
+            &art.high_q90_model,
+            &art.high_mondrian_cqr,
+            aci_hi_scale,
+        );
+        let (low_half_width_f, low_lo_tail_f, low_hi_tail_f) = eval_cqr_tails(
+            &art.low_q10_model,
+            &art.low_q90_model,
+            &art.low_mondrian_cqr,
+            aci_lo_scale,
+        );
 
         let calibrated_pop_pct = if art.wet_prob_model.enabled {
             let p_clip = (inp.det_pop_pct / 100.0).clamp(0.015, 0.985);
@@ -761,10 +862,38 @@ mod tests {
             "Expected ML-MOS v4 badge, got {}",
             eng.model_badge()
         );
-        let h_hw = adj.high_half_width_f.expect("ML-MOS v4 high quantile half-width should be active");
-        let l_hw = adj.low_half_width_f.expect("ML-MOS v4 low quantile half-width should be active");
-        assert!((1.0..=5.5).contains(&h_hw), "high quantile half-width out of range: {}", h_hw);
-        assert!((1.0..=5.5).contains(&l_hw), "low quantile half-width out of range: {}", l_hw);
+        let h_hw = adj.high_half_width_f.expect("ML-MOS high quantile half-width should be active");
+        let l_hw = adj.low_half_width_f.expect("ML-MOS low quantile half-width should be active");
+        assert!((1.0..=7.5).contains(&h_hw), "high quantile half-width out of range: {}", h_hw);
+        assert!((1.0..=7.5).contains(&l_hw), "low quantile half-width out of range: {}", l_hw);
+
+        // Regression test for CQR residual-centering fix: on a calm clear Arkansas winter freeze night
+        // where ML-MOS predicts a negative low_delta_f, the cold lower tail MUST NOT be crushed to 1.0°F!
+        let freeze_adj = eng.predict_daily_adjustments(&MlMosInput {
+            ens_high_f: 44.0,
+            ens_low_f: 24.0,
+            model_hi_spread_f: 2.0,
+            model_lo_spread_f: 2.5,
+            nbm_minus_gfs_hi_f: 0.0,
+            nbm_minus_gfs_lo_f: -2.0,
+            dewpoint_mean_f: 18.0,
+            rh_mean_pct: 55.0,
+            wind_mean_mph: 2.0,
+            cloud_cover_pct: 5.0,
+            ens_precip_in: 0.0,
+            det_pop_pct: 0.0,
+            day_of_year: 20,
+            lat: 36.06,
+            lon: -94.16,
+            lead_day: 1,
+        });
+        let freeze_lo_tail = freeze_adj.low_lo_tail_f.expect("freeze low CQR lower tail active");
+        assert!(
+            freeze_lo_tail >= 2.0,
+            "Radiative-freeze cold tail must NOT be crushed by low_delta_f centering bug (got {:.2}°F, delta={:.2}°F)",
+            freeze_lo_tail,
+            freeze_adj.low_delta_f
+        );
 
         // Verify hourly temp, dewpoint, wind gust & winter p-type heads
         let hr_cold = eng.predict_hourly_adjustments(&MlMosHourlyInput {
