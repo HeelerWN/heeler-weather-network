@@ -501,7 +501,15 @@ def decode_regular_latlon_hubs(blob: bytes) -> np.ndarray:
         dlat = float(eccodes.codes_get(gid, "jDirectionIncrementInDegrees"))
         dlon = float(eccodes.codes_get(gid, "iDirectionIncrementInDegrees"))
         j_pos = int(eccodes.codes_get(gid, "jScansPositively"))
+        try:
+            missing_val = float(eccodes.codes_get(gid, "missingValue"))
+        except Exception:
+            missing_val = 9999.0
         vals = np.asarray(eccodes.codes_get_values(gid), dtype=np.float64)
+        bad = (~np.isfinite(vals)) | (np.abs(vals) > 1e18) | np.isclose(vals, missing_val, rtol=0.0, atol=1e-6)
+        if np.any(bad):
+            vals = vals.copy()
+            vals[bad] = np.nan
         grid = vals.reshape((nj, ni))
     finally:
         eccodes.codes_release(gid)
@@ -518,12 +526,18 @@ def decode_regular_latlon_hubs(blob: bytes) -> np.ndarray:
         c1 = (c0 + 1) % ni
         fr = max(0.0, min(1.0, r_f - r0))
         fc = max(0.0, min(1.0, c_f - math.floor(c_f)))
-        out[idx] = (
-            grid[r0, c0] * (1.0 - fr) * (1.0 - fc)
-            + grid[r0, c1] * (1.0 - fr) * fc
-            + grid[r0 + 1, c0] * fr * (1.0 - fc)
-            + grid[r0 + 1, c1] * fr * fc
-        )
+        corners = (grid[r0, c0], grid[r0, c1], grid[r0 + 1, c0], grid[r0 + 1, c1])
+        weights = ((1.0 - fr) * (1.0 - fc), (1.0 - fr) * fc, fr * (1.0 - fc), fr * fc)
+        if all(math.isfinite(v) for v in corners):
+            out[idx] = sum(v * w for v, w in zip(corners, weights))
+        else:
+            v_sum = 0.0
+            w_sum = 0.0
+            for v, w in zip(corners, weights):
+                if math.isfinite(v):
+                    v_sum += v * w
+                    w_sum += w
+            out[idx] = (v_sum / w_sum) if w_sum > 0.0 else float("nan")
     return out
 
 

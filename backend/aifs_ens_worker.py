@@ -43,8 +43,8 @@ CT = ZoneInfo("America/Chicago")
 # Captures ~95% of 51-member spread efficiency while keeping AWS S3 download fast (<18s).
 PF_MEMBERS = ["1", "4", "8", "11", "15", "18", "22", "25", "29", "32", "36", "39", "43", "47"]
 
-# Days 6–14 (120h..336h): 12h steps for 2m temperature extrema, 24h steps for cumulative tp & sf
-TEMP_STEPS = list(range(120, 342, 12))  # 19 steps (Days 5.5 -> 14)
+# Days 6–14 (120h..336h): sample 12Z (6 AM CST low), 18Z (12 PM CST midday), and 00Z (6 PM CST peak)
+# across BOTH 00Z and 12Z cycles to eliminate 12h diurnal-phase clipping; 24h checkpoints for tp & sf.
 PRECIP_STEPS = list(range(120, 342, 24))  # 10 daily checkpoints for 24h delta tp & sf
 
 
@@ -112,6 +112,14 @@ def main() -> None:
     cyc_dt, prefix, stamp = discover_latest_aifs_ens_cycle(sess)
     pf_set = set(PF_MEMBERS)
     precip_set = set(PRECIP_STEPS)
+    # Build cycle-aware 12Z/18Z/00Z temp steps (+ all precip steps) so we ALWAYS hit both dawn Tmin and afternoon Tmax!
+    temp_steps = sorted(
+        {
+            s
+            for s in range(120, 342, 6)
+            if ((cyc_dt.hour + s) % 24) in (0, 12, 18) or s in precip_set
+        }
+    )
 
     def _fetch_step_indices(step: int):
         w_params = {"2t", "tp", "sf"} if step in precip_set else {"2t"}
@@ -137,7 +145,7 @@ def main() -> None:
 
     all_jobs: List[Tuple[int, str, str, str, Tuple[int, int]]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-        for res in ex.map(_fetch_step_indices, TEMP_STEPS):
+        for res in ex.map(_fetch_step_indices, temp_steps):
             all_jobs.extend(res)
 
     if not all_jobs:
@@ -176,11 +184,15 @@ def main() -> None:
             step_map = by_mem[mem_id]
             mem_day_temps: Dict[str, List[float]] = {}
             prev_tp: Optional[float] = None
+            prev_tp_step: Optional[int] = None
             prev_sf: Optional[float] = None
+            prev_sf_step: Optional[int] = None
             for step in sorted(step_map.keys()):
                 pm_map = step_map[step]
                 valid_ct = (cyc_dt + dt.timedelta(hours=step)).astimezone(CT)
                 d_iso = valid_ct.strftime("%Y-%m-%d")
+                # Attribute 24h cumulative precip/snow deltas to the midpoint of the 24h accumulation period
+                mid_iso = (cyc_dt + dt.timedelta(hours=step - 12)).astimezone(CT).strftime("%Y-%m-%d")
 
                 t_arr = pm_map.get("2t")
                 if t_arr is not None:
@@ -193,30 +205,35 @@ def main() -> None:
                 if tp_arr is not None:
                     tp_val = float(tp_arr[hi])
                     if math.isfinite(tp_val) and tp_val >= 0.0:
-                        if prev_tp is not None:
+                        if prev_tp is not None and prev_tp_step is not None and (step - prev_tp_step) == 24:
                             # AIFS-ENS Open Data `tp` is cumulative kg/m^2 (= mm) -> inches
                             d_in = max(0.0, tp_val - prev_tp) / 25.4
-                            day_buckets.setdefault(d_iso, {"highs": [], "lows": [], "qpf": [], "snow": []})["qpf"].append(d_in)
+                            day_buckets.setdefault(mid_iso, {"highs": [], "lows": [], "qpf": [], "snow": []})["qpf"].append(d_in)
                         prev_tp = tp_val
+                        prev_tp_step = step
 
                 sf_arr = pm_map.get("sf")
                 if sf_arr is not None:
                     sf_val = float(sf_arr[hi])
                     if math.isfinite(sf_val) and sf_val >= 0.0:
-                        if prev_sf is not None:
+                        if prev_sf is not None and prev_sf_step is not None and (step - prev_sf_step) == 24:
                             # Snowfall water equiv (mm) * 10:1 standard -> approx inches snow
                             s_in = (max(0.0, sf_val - prev_sf) / 25.4) * 10.0
-                            day_buckets.setdefault(d_iso, {"highs": [], "lows": [], "qpf": [], "snow": []})["snow"].append(s_in)
+                            day_buckets.setdefault(mid_iso, {"highs": [], "lows": [], "qpf": [], "snow": []})["snow"].append(s_in)
                         prev_sf = sf_val
+                        prev_sf_step = step
 
             for d_iso, tlist in mem_day_temps.items():
                 if not tlist:
                     continue
                 b = day_buckets.setdefault(d_iso, {"highs": [], "lows": [], "qpf": [], "snow": []})
-                # 12h diurnal extrema correction (+1.6°F high / -1.4°F low)
-                if len(tlist) >= 2:
+                # Modest residual diurnal adjustment for 12Z/18Z/00Z (3 samples/day) vs 2 samples/day
+                if len(tlist) >= 3:
+                    b["highs"].append(max(tlist) + 1.1)
+                    b["lows"].append(min(tlist) - 0.7)
+                elif len(tlist) == 2:
                     b["highs"].append(max(tlist) + 1.6)
-                    b["lows"].append(min(tlist) - 1.4)
+                    b["lows"].append(min(tlist) - 1.2)
                 else:
                     b["highs"].append(tlist[0] + 4.0)
                     b["lows"].append(tlist[0] - 4.0)
@@ -256,7 +273,7 @@ def main() -> None:
         "elapsed_ms": int(round((time.time() - t0) * 1000)),
         "cities": cities_out,
     }
-    print(json.dumps(out))
+    print(json.dumps(out, allow_nan=False))
 
 
 if __name__ == "__main__":

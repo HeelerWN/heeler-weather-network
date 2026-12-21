@@ -2659,11 +2659,13 @@ export function LongRangePage({
               const phaseClass =
                 t.phase === 'Negative' || t.phase === 'SSW Coupled'
                   ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35'
-                  : t.phase === 'Positive' || t.phase === 'SSW Uncoupled' || t.phase === 'Weakened'
-                    ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
-                    : t.phase.startsWith('Phase ')
-                      ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/35'
-                      : 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30';
+                  : t.phase.includes('Watch')
+                    ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35'
+                    : t.phase === 'Positive' || t.phase === 'SSW Uncoupled' || t.phase === 'Weakened'
+                      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
+                      : t.phase.startsWith('Phase ')
+                        ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/35'
+                        : 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30';
               const fmtIdx = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}`;
               return (
                 <div

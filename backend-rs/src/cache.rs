@@ -107,6 +107,7 @@ fn prefix_range_upper_bound(prefix: &str) -> Option<String> {
 
 pub struct CacheStore {
     conn: Mutex<Connection>,
+    adaptive_cal_cache: Mutex<HashMap<(String, i64), (i64, AdaptiveCalibration)>>,
 }
 
 impl CacheStore {
@@ -258,8 +259,23 @@ impl CacheStore {
             "ALTER TABLE verification_storm_events ADD COLUMN mrms_max_azshear REAL DEFAULT 0.0",
             [],
         );
+        // Idempotent migration: persist true issued [p10, p90] interval bounds for closed-loop online ACI
+        // plus meteorological sky/moisture predictors for live ML-MOS auto-retraining!
+        for col_sql in [
+            "ALTER TABLE verification_forecasts ADD COLUMN high_min_f REAL",
+            "ALTER TABLE verification_forecasts ADD COLUMN high_max_f REAL",
+            "ALTER TABLE verification_forecasts ADD COLUMN low_min_f REAL",
+            "ALTER TABLE verification_forecasts ADD COLUMN low_max_f REAL",
+            "ALTER TABLE verification_forecasts ADD COLUMN cloud_cover_pct REAL",
+            "ALTER TABLE verification_forecasts ADD COLUMN rh_mean_pct REAL",
+            "ALTER TABLE verification_forecasts ADD COLUMN wind_mean_mph REAL",
+            "ALTER TABLE verification_forecasts ADD COLUMN dewpoint_mean_f REAL",
+        ] {
+            let _ = conn.execute(col_sql, []);
+        }
         Ok(Self {
             conn: Mutex::new(conn),
+            adaptive_cal_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -495,6 +511,56 @@ impl CacheStore {
         }
     }
 
+    /// Attaches exact issued [p10, p90] interval bounds (for true closed-loop online ACI coverage)
+    /// and/or daily meteorological sky/moisture predictors to an existing `verification_forecasts` row
+    /// WITHOUT overwriting the fair 6-hourly p50 high_f/low_f verification snapshot!
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_verification_intervals_and_meta(
+        &self,
+        station_id: &str,
+        target_date: &str,
+        lead_days: i32,
+        provider: &str,
+        high_min_f: Option<f64>,
+        high_max_f: Option<f64>,
+        low_min_f: Option<f64>,
+        low_max_f: Option<f64>,
+        cloud_cover_pct: Option<f64>,
+        rh_mean_pct: Option<f64>,
+        wind_mean_mph: Option<f64>,
+        dewpoint_mean_f: Option<f64>,
+    ) {
+        if let Ok(conn) = self.conn.lock() {
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "UPDATE verification_forecasts SET
+                   high_min_f = COALESCE(high_min_f, ?5),
+                   high_max_f = COALESCE(high_max_f, ?6),
+                   low_min_f = COALESCE(low_min_f, ?7),
+                   low_max_f = COALESCE(low_max_f, ?8),
+                   cloud_cover_pct = COALESCE(cloud_cover_pct, ?9),
+                   rh_mean_pct = COALESCE(rh_mean_pct, ?10),
+                   wind_mean_mph = COALESCE(wind_mean_mph, ?11),
+                   dewpoint_mean_f = COALESCE(dewpoint_mean_f, ?12)
+                 WHERE station_id = ?1 AND target_date = ?2 AND lead_days = ?3 AND provider = ?4",
+            ) {
+                let _ = stmt.execute(params![
+                    station_id,
+                    target_date,
+                    lead_days,
+                    provider,
+                    high_min_f,
+                    high_max_f,
+                    low_min_f,
+                    low_max_f,
+                    cloud_cover_pct,
+                    rh_mean_pct,
+                    wind_mean_mph,
+                    dewpoint_mean_f,
+                ]);
+            }
+        }
+    }
+
     pub fn upsert_verification_observation(
         &self,
         station_id: &str,
@@ -523,6 +589,9 @@ impl CacheStore {
                     Utc::now().to_rfc3339()
                 ]);
             }
+        }
+        if let Ok(mut cal_map) = self.adaptive_cal_cache.lock() {
+            cal_map.clear();
         }
     }
 
@@ -818,6 +887,15 @@ impl CacheStore {
         station_id: &str,
         window_days: i64,
     ) -> AdaptiveCalibration {
+        let now_ts = Utc::now().timestamp();
+        let cache_k = (station_id.to_string(), window_days);
+        if let Ok(guard) = self.adaptive_cal_cache.lock() {
+            if let Some((cached_at, cal)) = guard.get(&cache_k) {
+                if now_ts - *cached_at <= 900 {
+                    return cal.clone();
+                }
+            }
+        }
         let cutoff = (Utc::now() - ChronoDuration::days(window_days))
             .format("%Y-%m-%d")
             .to_string();
@@ -1077,6 +1155,7 @@ impl CacheStore {
                  INNER JOIN verification_observations vo
                    ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
                  WHERE vf.target_date >= ?1
+                   AND vf.lead_days BETWEEN 1 AND 3
                    {stn_clause}
                    AND vf.provider IN (
                        'ncep_nbm_conus', 'gfs_hrrr', 'ncep_rrfs_conus', 'ecmwf_ifs', 'ecmwf_ifs025',
@@ -1203,7 +1282,7 @@ impl CacheStore {
             }
         }
 
-        AdaptiveCalibration {
+        let out = AdaptiveCalibration {
             model_multipliers: multipliers,
             high_model_multipliers: high_multipliers,
             low_model_multipliers: low_multipliers,
@@ -1219,12 +1298,21 @@ impl CacheStore {
             hourly_temp_bias_by_block,
             hourly_wind_bias_mph,
             sample_count: total_samples,
+        };
+        if let Ok(mut guard) = self.adaptive_cal_cache.lock() {
+            if guard.len() > 128 {
+                guard.clear();
+            }
+            guard.insert(cache_k, (now_ts, out.clone()));
         }
+        out
     }
 
-    /// Computes rolling empirical 80% interval coverage for online Adaptive Conformal Inference
-    /// (ACI — Gibbs & Candès 2021, NeurIPS) from verified Day 1–2 `heeler_ai` Arkansas ASOS errors.
-    /// Returns `(high_cov_80, low_cov_80)` in `[0.0, 1.0]` when >= 15 verified samples exist.
+    /// Computes TRUE closed-loop rolling empirical 80% interval coverage for online Adaptive Conformal
+    /// Inference (ACI — Gibbs & Candès 2021, NeurIPS) strictly from verified Day 1–2 `heeler_ai` rows
+    /// that have persisted issued `[high_min_f, high_max_f]` / `[low_min_f, low_max_f]` interval bounds!
+    /// Never evaluates fixed scalar thresholds that fight Seasonal Mondrian CQR-r!
+    /// Returns `(high_cov_80, low_cov_80)` in `[0.0, 1.0]` when >= 15 interval-logged verified samples exist.
     pub fn compute_rolling_aci_coverage(&self, window_days: i64) -> (Option<f64>, Option<f64>) {
         let cutoff = (Utc::now() - ChronoDuration::days(window_days))
             .format("%Y-%m-%d")
@@ -1232,17 +1320,19 @@ impl CacheStore {
         let Ok(conn) = self.conn.lock() else {
             return (None, None);
         };
-        if let Ok(mut stmt) = conn.prepare(
+        if let Ok(mut stmt) = conn.prepare_cached(
             "SELECT
-                AVG(CASE WHEN ABS(vf.high_f - vo.actual_high_f) <= 3.8 THEN 1.0 ELSE 0.0 END),
-                AVG(CASE WHEN ABS(vf.low_f - vo.actual_low_f) <= 4.0 THEN 1.0 ELSE 0.0 END),
+                AVG(CASE WHEN vo.actual_high_f >= vf.high_min_f AND vo.actual_high_f <= vf.high_max_f THEN 1.0 ELSE 0.0 END),
+                AVG(CASE WHEN vo.actual_low_f >= vf.low_min_f AND vo.actual_low_f <= vf.low_max_f THEN 1.0 ELSE 0.0 END),
                 COUNT(*)
              FROM verification_forecasts vf
              INNER JOIN verification_observations vo
                ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
              WHERE vf.provider = 'heeler_ai'
-               AND vf.lead_days <= 2
+               AND vf.lead_days BETWEEN 1 AND 2
                AND vf.target_date >= ?1
+               AND vf.high_min_f IS NOT NULL AND vf.high_max_f IS NOT NULL
+               AND vf.low_min_f IS NOT NULL AND vf.low_max_f IS NOT NULL
                AND vo.actual_high_f IS NOT NULL
                AND vo.actual_low_f IS NOT NULL",
         ) {
@@ -1321,6 +1411,10 @@ impl CacheStore {
                 "DELETE FROM verification_hourly WHERE target_hour_ct < ?1",
                 params![cutoff],
             );
+            drop(conn);
+            if let Ok(mut cal_map) = self.adaptive_cal_cache.lock() {
+                cal_map.clear();
+            }
         }
         changed > 0
     }
@@ -1542,8 +1636,10 @@ impl CacheStore {
                     n_verified += 1;
                     let rpts_u = rpts_opt.unwrap_or(0).max(0) as usize;
                     out.total_spc_reports_25mi += rpts_u;
-                    // Rural Arkansas radar ground truth: MRMS MESH >= 1.0" severe hail or 0-2 km AzShear >= 0.008 s^-1
-                    let mrms_severe_verified = mrms_mesh >= 1.0 || mrms_az >= 0.008;
+                    // Rural Arkansas radar ground truth: MRMS MESH >= 1.0" severe hail OR convective-gated
+                    // 0-2 km AzShear >= 0.014 s^-1 with MESH >= 0.60" (eliminates clear-air radar clutter FPs!).
+                    let mrms_severe_verified =
+                        mrms_mesh >= 1.0 || (mrms_az >= 0.014 && mrms_mesh >= 0.60);
                     let event_occurred = rpts_u > 0 || mrms_severe_verified;
                     let p_prob = (p_sev.clamp(0, 100) as f64) / 100.0;
                     let obs_sev = if event_occurred { 1.0 } else { 0.0 };

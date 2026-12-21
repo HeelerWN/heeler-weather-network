@@ -615,6 +615,12 @@ def eval_trees_raw(trees: List[dict], X: np.ndarray) -> np.ndarray:
 
 
 def fit_platt_calibration(raw_logits: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
+    n_pos = float(np.sum(y == 1))
+    # Apply stronger Bayesian shrinkage toward identity (a=1, b=0) ONLY when validation positives
+    # are very sparse (e.g., EF2+ sig_tornado n_pos ~ 20-35), preventing extreme cal_bias inflation!
+    reg_w = 0.008 / max(n_pos / 30.0, 0.35) if n_pos < 45.0 else 0.0005
+    b_max = 0.55 if n_pos < 45.0 else 2.0
+
     def _loss(params):
         a, b = params
         z = np.clip(a * raw_logits + b, -20.0, 20.0)
@@ -622,9 +628,10 @@ def fit_platt_calibration(raw_logits: np.ndarray, y: np.ndarray) -> Tuple[float,
         eps = 1e-7
         ll = -np.mean(y * np.log(p + eps) + (1.0 - y) * np.log(1.0 - p + eps))
         br = np.mean((p - y) ** 2)
-        return ll + 2.0 * br
+        reg = reg_w * ((a - 1.0) ** 2 + b ** 2)
+        return ll + 2.0 * br + reg
 
-    res = minimize(_loss, x0=[1.0, 0.0], bounds=[(0.25, 2.5), (-3.0, 3.0)], method="L-BFGS-B")
+    res = minimize(_loss, x0=[1.0, 0.0], bounds=[(0.35, 1.8), (-2.0, b_max)], method="L-BFGS-B")
     return float(res.x[0]), float(res.x[1])
 
 

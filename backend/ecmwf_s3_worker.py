@@ -50,11 +50,12 @@ AR_MONTHLY_CLIMO_PWAT_IN = {
     7: 1.78, 8: 1.72, 9: 1.45, 10: 1.08, 11: 0.82, 12: 0.66,
 }
 
-STEPS = [12, 24, 36, 48, 72, 96, 120]
+STEPS = [12, 24, 36, 48, 60, 72, 84, 96, 108, 120]
 
 WANTED_FIELDS = {
     ("sfc", "", "2t"): "t2m",
     ("sfc", "", "2d"): "d2m",
+    ("sfc", "", "sp"): "sp",
     ("sfc", "", "10u"): "u10",
     ("sfc", "", "10v"): "v10",
     ("sfc", "", "tcwv"): "tcwv",
@@ -158,20 +159,22 @@ def classify_winter_column_birk(
     r700: float,
     r500: float,
     t500_c: float,
+    p_sfc_hpa: float = 1000.0,
 ) -> Tuple[str, float, float, bool]:
     """Birk et al. (2021 WAF) Revised Wet-Bulb (Tw) Bourgouin energy-area classification
-    with heterogeneous ice-nucleation (-10°C DGZ saturation) check for freezing drizzle.
+    with terrain-accurate surface pressure (prevents Ozark/Ouachita false Sleet!) and
+    heterogeneous ice-nucleation (-10°C DGZ saturation) check for freezing drizzle.
     Returns (precip_type, positive_area_jkg, negative_area_jkg, ice_nucleation_present)."""
     if tw_sfc_c > 1.8 and t_sfc_c > 2.2:
         return "Rain", 0.0, 0.0, True
 
-    # Vertical profile (p_hpa, Tw_c) from surface up to 700 hPa
-    levels = [
-        (1000.0, tw_sfc_c),
-        (925.0, tw925_c),
-        (850.0, tw850_c),
-        (700.0, tw700_c),
-    ]
+    # Terrain-accurate vertical profile (p_hpa, Tw_c) from surface up to 700 hPa:
+    # Skip any standard pressure level underground (p_sfc <= 925 hPa on high Ozark/Ouachita ridges!).
+    p_s = max(860.0, min(1050.0, float(p_sfc_hpa)))
+    levels = [(p_s, tw_sfc_c)]
+    for p_lvl, tw_lvl in ((925.0, tw925_c), (850.0, tw850_c), (700.0, tw700_c)):
+        if p_lvl < p_s - 5.0:
+            levels.append((p_lvl, tw_lvl))
     # Integrate positive melting energy PA (J/kg) and sub-warm-nose negative refreezing energy NA (J/kg)
     # Using Bourgouin (2000) / Birk (2021): dE = R_d * Tw_mean * ln(p_bot / p_top), R_d = 287.05 J/(kg K)
     R_D = 287.05
@@ -364,7 +367,9 @@ def main() -> None:
             else:
                 rh_sfc = r925
 
-            tw_sfc_c = wet_bulb_pressure_c(t2m_c, rh_sfc, 1000.0)
+            sp_pa = _g("sp")
+            p_sfc_hpa = (sp_pa / 100.0) if (sp_pa is not None and 80000.0 <= sp_pa <= 108000.0) else 1000.0
+            tw_sfc_c = wet_bulb_pressure_c(t2m_c, rh_sfc, p_sfc_hpa)
             tw925_c = wet_bulb_pressure_c(t925_c, r925, 925.0)
             tw850_c = wet_bulb_pressure_c(t850_c, r850, 850.0)
             tw700_c = wet_bulb_pressure_c(t700_c, r700, 700.0)
@@ -399,7 +404,7 @@ def main() -> None:
 
             step_col, pa_jkg, na_jkg, ice_nuc = classify_winter_column_birk(
                 t2m_c, tw_sfc_c, t925_c, tw925_c, t850_c, tw850_c, t700_c, tw700_c,
-                r925, r850, r700, r500, t500_c,
+                r925, r850, r700, r500, t500_c, p_sfc_hpa=p_sfc_hpa,
             )
             warm_nose_c = max(tw925_c, tw850_c, tw700_c)
             is_wet_step = (tp_m is None) or (step_precip_mm >= 0.25)

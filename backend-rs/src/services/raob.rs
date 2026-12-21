@@ -219,8 +219,9 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
             }
         }
     }
-    // Integrate PA across all elevated layers where Tw > 0°C above a sub-freezing surface,
-    // and NA across the sub-freezing surface layer below the warm nose (or entire cold layer if PA > 0).
+    // Integrate PA across all elevated layers (>= 15 hPa above station surface pressure so high-elevation KSGF
+    // surface layers aren't mistaken for an elevated warm nose and shallow KLZK warm noses aren't skipped!)
+    let sfc_p_hpa = tw_prof.first().map(|x| x.0).unwrap_or(1000.0);
     let sfc_tw_c = tw_prof.first().map(|x| x.2).unwrap_or(sfc_tmpc);
     for w in tw_prof.windows(2) {
         let (p0, _, tw0, _) = w[0];
@@ -230,7 +231,7 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
         }
         let dlnp = (p0 / p1).ln();
         let tw_avg = 0.5 * (tw0 + tw1);
-        if tw_avg > 0.0 && p0 <= 985.0 {
+        if tw_avg > 0.0 && p0 <= sfc_p_hpa - 15.0 {
             pa_jkg += RD * tw_avg * dlnp;
             found_warm_top = true;
         } else if tw_avg < 0.0 && !found_warm_top {

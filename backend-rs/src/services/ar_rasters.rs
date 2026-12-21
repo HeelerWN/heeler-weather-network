@@ -41,6 +41,7 @@ struct RasterHeader {
 
 #[derive(Debug)]
 pub struct ArRasterBundle {
+    #[allow(dead_code)]
     pub model: String,
     pub timestamp_utc: String,
     pub grid_n: usize,
@@ -238,6 +239,69 @@ impl ArRasterBundle {
         } else {
             Some((max_v, sum_v / cnt as f64, exceed as f64 / cnt as f64))
         }
+    }
+
+    /// Computes exact Eulerian cell-wise accumulation peak: `max_{cell ∈ B(lat, lon, radius_km)} sum_{t ∈ layers} val(t, cell)`.
+    /// Prevents `sum_t max_x` from over-estimating a moving storm's localized 2-hr rainfall by 3–5×!
+    pub fn sample_neighborhood_sum_max(
+        &self,
+        layers: &[&str],
+        lat: f64,
+        lon: f64,
+        radius_km: f64,
+    ) -> Option<f64> {
+        if !self.in_bounds(lat, lon) || layers.is_empty() {
+            return None;
+        }
+        let planes: Vec<&[f32]> = layers.iter().filter_map(|l| self.plane(l)).collect();
+        if planes.is_empty() {
+            return None;
+        }
+        let n = self.grid_n;
+        let fy = ((self.dom_north - lat) / (self.dom_north - self.dom_south)).clamp(0.0, 1.0)
+            * (n - 1) as f64;
+        let fx = ((lon - self.dom_west) / (self.dom_east - self.dom_west)).clamp(0.0, 1.0)
+            * (n - 1) as f64;
+        let km_per_row = ((self.dom_north - self.dom_south) * 111.32) / (n - 1).max(1) as f64;
+        let km_per_col = ((self.dom_east - self.dom_west) * 111.32 * lat.to_radians().cos().max(0.3))
+            / (n - 1).max(1) as f64;
+        let r_rad = (radius_km / km_per_row.max(0.5)).ceil() as isize;
+        let c_rad = (radius_km / km_per_col.max(0.5)).ceil() as isize;
+        let rc = fy.round() as isize;
+        let cc = fx.round() as isize;
+        let r2_km = radius_km * radius_km;
+        let mut best_cell_sum = f64::NEG_INFINITY;
+        for dr in -r_rad..=r_rad {
+            let rr = rc + dr;
+            if rr < 0 || rr >= n as isize {
+                continue;
+            }
+            let dy_km = (rr as f64 - fy) * km_per_row;
+            for dc in -c_rad..=c_rad {
+                let cc2 = cc + dc;
+                if cc2 < 0 || cc2 >= n as isize {
+                    continue;
+                }
+                let dx_km = (cc2 as f64 - fx) * km_per_col;
+                if dx_km * dx_km + dy_km * dy_km > r2_km {
+                    continue;
+                }
+                let flat = (rr as usize) * n + (cc2 as usize);
+                let mut cell_sum = 0.0_f64;
+                let mut any = false;
+                for p in &planes {
+                    let v = p[flat] as f64;
+                    if v.is_finite() {
+                        cell_sum += v.max(0.0);
+                        any = true;
+                    }
+                }
+                if any && cell_sum > best_cell_sum {
+                    best_cell_sum = cell_sum;
+                }
+            }
+        }
+        best_cell_sum.is_finite().then_some(best_cell_sum)
     }
 
     fn sample_hourly_circular_deg(&self, i0: usize, i1: usize, frac: f64, field: &str, lat: f64, lon: f64) -> Option<f64> {
@@ -597,6 +661,13 @@ pub fn sample_rtma_point(expected_analysis_utc: &str, lat: f64, lon: f64) -> Opt
 /// Samples native max-pooled `128×128` 1 km NSSL MRMS Severe `(mesh_in, azshear_e3, pflag)` at ANY Arkansas `(lat, lon)`.
 pub fn sample_mrms_point(lat: f64, lon: f64) -> Option<(f64, f64, i32)> {
     let b = load_raster_bundle("mrms_ar128.bin")?;
+    // Reject stale MRMS severe raster (>45 min old) so expired storm cores never linger!
+    if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&b.timestamp_utc) {
+        let age_min = (chrono::Utc::now() - ts.with_timezone(&chrono::Utc)).num_minutes();
+        if age_min.abs() > 45 {
+            return None;
+        }
+    }
     let mesh = b.sample_nearest("mesh_in", lat, lon).unwrap_or(0.0);
     let az = b.sample_nearest("azshear_e3", lat, lon).unwrap_or(0.0);
     let pf = b.sample_nearest("pflag", lat, lon).unwrap_or(0.0).round() as i32;
@@ -652,5 +723,29 @@ mod tests {
         let sm = b.sample_bilinear("soil_pct", 35.0, -92.0).expect("masked soil");
         assert!((sm - 30.0).abs() < 1e-4, "expected 30.0%, got {}", sm);
         assert!(b.sample_bilinear("soil_pct", 42.0, -92.0).is_none());
+    }
+
+    #[test]
+    fn neighborhood_sum_max_computes_eulerian_cell_sum_not_sum_of_maxes() {
+        // Storm cell drops 0.50" in NW corner at t=15 and moves to SE corner dropping 0.50" at t=30:
+        // True Eulerian cell peak = 0.50", whereas naive sum_t max_x would falsely return 1.00"!
+        let hdr = r#"{
+            "model":"ar_radar_nowcast",
+            "scan_utc":"2026-12-21T18:00:00Z",
+            "grid_n":2,
+            "dom_south":34.8,
+            "dom_north":35.0,
+            "dom_west":-92.2,
+            "dom_east":-92.0,
+            "layers":["f:015:qpf_in","f:030:qpf_in"]
+        }"#;
+        let f15 = [0.50f32, 0.0, 0.0, 0.0];
+        let f30 = [0.0f32, 0.0, 0.0, 0.50];
+        let raw = make_test_hwn1(hdr, &[&f15, &f30]);
+        let b = ArRasterBundle::from_bytes(&raw).expect("valid nowcast HWN1");
+        let peak = b
+            .sample_neighborhood_sum_max(&["f:015:qpf_in", "f:030:qpf_in"], 34.9, -92.1, 30.0)
+            .expect("eulerian sum max");
+        assert!((peak - 0.50).abs() < 1e-4, "expected Eulerian max 0.50, got {}", peak);
     }
 }

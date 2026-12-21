@@ -266,12 +266,11 @@ export function SeasonalOutlookView({
     }
   }, [horizon, mapMetric, domainGeo, userLoc]);
 
-  const ensoTone =
-    enso.phase === 'La Niña'
-      ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35'
-      : enso.phase === 'El Niño'
-        ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
-        : 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30';
+  const ensoTone = enso.phase.includes('La Niña')
+    ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35'
+    : enso.phase.includes('El Niño')
+      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
+      : 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30';
 
   const isOneMonth = horizon.horizon_id === '1m' || horizon.horizon_id === 'one_month';
   const hasMembers = horizon.member_count > 0;
@@ -574,7 +573,7 @@ export function SeasonalOutlookView({
                 {isOneMonth ? '1-Month Progression (Weeks 1–2 vs. Weeks 3–4)' : '3-Month Month-by-Month Breakdown'}
               </h2>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                Projected Central Arkansas average highs/lows and rainfall totals vs. 30-year normals from {horizon.member_count} ECMWF climate members.
+                Projected Central Arkansas average highs/lows and rainfall totals vs. 30-year normals from {horizon.model_name} ({horizon.member_count} members).
               </p>
             </div>
             <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">

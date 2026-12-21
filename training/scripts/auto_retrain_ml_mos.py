@@ -177,14 +177,37 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
         )
         rec["m"][prov] = (float(hf), float(lf), float(pop or 0.0), float(pcp or 0.0))
 
+    meta_by_key: dict[tuple[str, str, int], tuple[float | None, float | None, float | None, float | None]] = {}
+    try:
+        conn_m = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            mrows = conn_m.execute(
+                """
+                SELECT station_id, target_date, lead_days,
+                       cloud_cover_pct, rh_mean_pct, wind_mean_mph, dewpoint_mean_f
+                FROM verification_forecasts
+                WHERE provider = 'heeler_ai' AND lead_days <= 3
+                """
+            ).fetchall()
+            for stn, dt, ld, cld, rh, wnd, dew in mrows:
+                meta_by_key[(stn, dt, int(ld))] = (cld, rh, wnd, dew)
+        finally:
+            conn_m.close()
+    except sqlite3.OperationalError:
+        pass
+
     records = []
     for rec in grouped.values():
         m = rec["m"]
         if len(m) < 4:
             continue
+        has_nbm_s3 = "noaa_nbm_s3" in m
         hi_num = hi_den = lo_num = lo_den = pop_num = pop_den = pcp_num = pcp_den = 0.0
         for prov, (hf, lf, pop, pcp) in m.items():
-            if prov == "noaa_nbm_s3":
+            if prov in ("noaa_nbm_s3", "ecmwf_aifs_s3"):
+                continue
+            # Deduplicate Open-Meteo 1h-clipped NBM when direct S3 NBM v4.3 is present (1-to-1 with ensemble.rs)
+            if has_nbm_s3 and prov == "ncep_nbm_conus":
                 continue
             w = PRIOR_DAY_WEIGHTS.get(prov, 0.0)
             w_lo = PRIOR_LOW_WEIGHTS.get(prov, 0.0)
@@ -204,13 +227,15 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
         ens_lo = lo_num / lo_den
         det_pop = pop_num / pop_den if pop_den > 0 else 0.0
         ens_pcp = pcp_num / pcp_den if pcp_den > 0 else 0.0
-        if "noaa_nbm_s3" in m:
+        if has_nbm_s3:
             s3_hi, s3_lo, s3_pop, _ = m["noaa_nbm_s3"]
-            ens_hi = 0.52 * ens_hi + 0.48 * s3_hi
-            ens_lo = 0.52 * ens_lo + 0.48 * s3_lo
+            w_nbm = 0.45 if rec["lead"] <= 3 else 0.35
+            ens_hi = (1.0 - w_nbm) * ens_hi + w_nbm * s3_hi
+            ens_lo = (1.0 - w_nbm) * ens_lo + w_nbm * s3_lo
             if s3_pop >= 0.0:
                 det_pop = 0.65 * det_pop + 0.35 * s3_pop
-        if "ecmwf_aifs_s3" in m and rec["lead"] >= 2:
+        # Only blend ecmwf_aifs_s3 if ecmwf_aifs025_single was NOT already inside Open-Meteo models (zero 2x AIFS!)
+        if "ecmwf_aifs_s3" in m and "ecmwf_aifs025_single" not in m and rec["lead"] >= 2:
             ah, al, _, _ = m["ecmwf_aifs_s3"]
             ens_hi = 0.86 * ens_hi + 0.14 * ah
             ens_lo = 0.86 * ens_lo + 0.14 * al
@@ -225,11 +250,14 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
         doy = datetime.strptime(rec["day"], "%Y-%m-%d").timetuple().tm_yday
         ang = 2.0 * math.pi * (doy / 365.25)
         diurnal = max(0.0, ens_hi - ens_lo)
-        # Approximate cloud/RH/wind cleanly from precip & diurnal range when not stored per-model
-        cloud_est = 82.0 if det_pop >= 55 or ens_pcp >= 0.10 else (45.0 if det_pop >= 25 else 20.0)
-        rh_est = 78.0 if det_pop >= 55 else (64.0 if det_pop >= 25 else 54.0)
-        dew_est = 0.5 * (ens_hi + ens_lo) - ((100.0 - rh_est) / 5.0) * 1.8
-        wind_est = 8.5 if det_pop >= 45 else 6.5
+        # Prefer real logged sky/moisture/wind predictors from heeler_ai verification rows; fall back only for legacy rows
+        m_cld, m_rh, m_wnd, m_dew = meta_by_key.get(
+            (rec["station"], rec["day"], int(rec["lead"])), (None, None, None, None)
+        )
+        cloud_est = float(m_cld) if m_cld is not None else (82.0 if det_pop >= 55 or ens_pcp >= 0.10 else (45.0 if det_pop >= 25 else 20.0))
+        rh_est = float(m_rh) if m_rh is not None else (78.0 if det_pop >= 55 else (64.0 if det_pop >= 25 else 54.0))
+        dew_est = float(m_dew) if m_dew is not None else (0.5 * (ens_hi + ens_lo) - ((100.0 - rh_est) / 5.0) * 1.8)
+        wind_est = float(m_wnd) if m_wnd is not None else (8.5 if det_pop >= 45 else 6.5)
 
         diff_hi = max(-3.5, min(3.5, nbm_hi - gfs_hi))
         diff_lo = max(-3.0, min(3.0, nbm_lo - gfs_lo))
@@ -523,11 +551,12 @@ def main() -> int:
             f"Auto-retrained 4-year IEM + {live_n} live 8-model Arkansas ASOS station-days "
             f"(promoted: {', '.join(promoted_heads)})"
         )
+        payload_bytes = json.dumps(new_art, separators=(",", ":")).encode("utf-8")
         fd, tmp_name = tempfile.mkstemp(dir=str(ARTIFACT_JSON.parent), prefix=".ml_mos_arkansas.")
         try:
             os.fchmod(fd, 0o644)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(json.dumps(new_art, separators=(",", ":")))
+            with os.fdopen(fd, "wb") as f:
+                f.write(payload_bytes)
             os.replace(tmp_name, ARTIFACT_JSON)
         except Exception:
             try:
@@ -535,6 +564,25 @@ def main() -> int:
             except OSError:
                 pass
             raise
+        # Also mirror into DATA_DIR if DATA_DIR/ml_mos_arkansas.json is a standalone copy (not a symlink to ARTIFACT_JSON)
+        data_art = DATA_DIR / "ml_mos_arkansas.json"
+        try:
+            same = data_art.exists() and os.path.samefile(ARTIFACT_JSON, data_art)
+        except OSError:
+            same = False
+        if not same and not data_art.is_symlink():
+            fd2, tmp2 = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".ml_mos_arkansas.")
+            try:
+                os.fchmod(fd2, 0o644)
+                with os.fdopen(fd2, "wb") as f2:
+                    f2.write(payload_bytes)
+                os.replace(tmp2, data_art)
+            except Exception:
+                try:
+                    os.unlink(tmp2)
+                except OSError:
+                    pass
+                raise
         print(f"Promoted ML-MOS v{new_art['version']} ({', '.join(promoted_heads)}). Restarting backend...", flush=True)
         subprocess.run(["systemctl", "--user", "restart", "heeler-weather.service"], check=False)
 

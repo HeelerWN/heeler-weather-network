@@ -614,9 +614,14 @@ async fn main() -> anyhow::Result<()> {
     let vapid = Arc::new(services::webpush::VapidKeys::load_or_create(&cfg.data_dir)?);
     let rag = Arc::new(services::rag::MeteorologyRag::load(&cfg.data_dir));
     let ml_mos = Arc::new(services::ml_mos::MlMosEngine::load(&cfg.data_dir));
+    // Initialize 1 km DEM grid BEFORE background station QC tasks run (prevents OnceLock poisoning!)
+    services::topo::init_dem(&cfg.data_dir);
     services::microclimate::init(&cfg.data_dir);
     services::ar_rasters::init_raster_data_dir(&cfg.data_dir);
     services::severe_ml::init(&cfg.data_dir);
+    // Initialize closed-loop online ACI multipliers immediately on startup from verified interval bounds
+    let (init_aci_hi, init_aci_lo) = cache.compute_rolling_aci_coverage(21);
+    services::ml_mos::update_online_aci_scales(init_aci_hi, init_aci_lo);
 
     let initial_traffic = TrafficState::load_from_cache(&cache, Utc::now().timestamp());
     let state = Arc::new(AppState {
@@ -808,7 +813,8 @@ fn spawn_live_obs_refresher(state: Arc<AppState>) {
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
 
-            // Pre-warm live NOAA GOES-19 (GOES-East) ABI Satellite + GLM Lightning + Fire Hotspots (5-min cadence)
+            // Stagger the 4 five-minute Python workers cleanly (0s / 8s / 16s / 24s) so GOES, Nowcast,
+            // RTMA, and MRMS never spike CPU/RAM simultaneously on 64 GB RAM!
             let goes_state = Arc::clone(&state);
             tokio::spawn(async move {
                 if let Err(e) = services::goes::fetch_goes_snapshot(&goes_state.cache, &goes_state.cfg.data_dir).await {
@@ -816,25 +822,25 @@ fn spawn_live_obs_refresher(state: Arc<AppState>) {
                 }
             });
 
-            // Pre-warm Heeler AI 0-2 Hr NEXRAD Radar Nowcast every 5 min (matches 8-min cache TTL so it stays 100% warm!)
             let nc_state = Arc::clone(&state);
             tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(8)).await;
                 if let Err(e) = services::nowcast::fetch_radar_nowcast(&nc_state.cache, &nc_state.cfg.data_dir).await {
                     warn!("Live 5-min AI Radar Nowcast refresh failed: {}", e);
                 }
             });
 
-            // Pre-warm Direct AWS S3 NOAA RTMA 2.5km Terrain Analysis (30-min cache TTL; zero-cost no-op when fresh)
             let rtma_state = Arc::clone(&state);
             tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(16)).await;
                 if let Err(e) = services::s3_nwp::fetch_rtma_s3_snapshot(&rtma_state.cache, &rtma_state.cfg.data_dir).await {
                     warn!("Live RTMA 2.5km S3 refresh failed: {}", e);
                 }
             });
 
-            // Pre-warm Direct AWS S3 NSSL MRMS 1km Severe (MESH hail / AzShear / PrecipFlag; 10-min cache TTL)
             let mrms_state = Arc::clone(&state);
             tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(24)).await;
                 if let Err(e) = services::s3_nwp::fetch_mrms_severe_snapshot(&mrms_state.cache, &mrms_state.cfg.data_dir).await {
                     warn!("Live MRMS 1km Severe S3 refresh failed: {}", e);
                 }
@@ -884,7 +890,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
             } else {
                 let _ = services::s3_nwp::fetch_ecmwf_aifs_snapshot(&state.cache, &state.cfg.data_dir).await;
             }
-            if tick_count % 8 == 2 {
+            if tick_count == 0 || tick_count % 8 == 2 {
                 let _ = tokio::join!(
                     services::s3_nwp::fetch_ecmwf_aifs_ens_snapshot(&state.cache, &state.cfg.data_dir),
                     services::s3_nwp::fetch_noaa_aigfs_snapshot(&state.cache, &state.cfg.data_dir),
@@ -892,7 +898,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                     services::s3_nwp::fetch_gefs_d48_snapshot(&state.cache, &state.cfg.data_dir),
                 );
             }
-            if tick_count % 32 == 1 {
+            if tick_count == 0 || tick_count % 32 == 1 {
                 let _ = services::s3_nwp::fetch_noaa_nmme_snapshot(&state.cache, &state.cfg.data_dir).await;
             }
 
@@ -912,8 +918,11 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                     "hot-springs-ar",
                     "texarkana-ar",
                 ];
-                if tick_count % 6 == 0 {
+                if tick_count % 6 == 0 && !services::ensemble::open_meteo_in_cooldown(&state.cache) {
                     for hub_id in flagship_hubs {
+                        if services::ensemble::open_meteo_in_cooldown(&state.cache) {
+                            break;
+                        }
                         let key = format!("home:{}:primary:{}", hub_id, dp);
                         if tick_count == 0 && state.cache.get_fresh::<HomeResponse>(&key).is_some() {
                             continue;
@@ -925,6 +934,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                             }
                             Err(e) => warn!("Auto-refresh home({}) failed: {}", hub_id, e),
                         }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                 }
                 // Rotate secondary Arkansas cities (6 per 15-min tick -> full 43-city sweep every ~90 min)
@@ -969,11 +979,10 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                     ("KDGX", 4),
                     ("KPAH", 4),
                 ];
-                let render_lim = Arc::new(tokio::sync::Semaphore::new(6));
+                // Reuse shared `state.radar_sem` instead of a second bypass semaphore (prevents 14 concurrent Py-ART procs!)
                 let mut radar_jobs = tokio::task::JoinSet::new();
                 for (site_id, n_scans) in radar_plan {
                     let st_clone = Arc::clone(&state);
-                    let lim_clone = Arc::clone(&render_lim);
                     radar_jobs.spawn(async move {
                         let Ok(list_val) = services::radar::list_level2_scans(&st_clone.http, site_id, n_scans).await else {
                             return;
@@ -988,7 +997,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                                 if let Some(sk) = s.get("scan_key").and_then(|k| k.as_str()) {
                                     let ckey = format!("radar:{}:reflectivity:1:{}", site_id, sk);
                                     if st_clone.cache.get_fresh::<Value>(&ckey).is_none() {
-                                        let Ok(_p) = lim_clone.acquire().await else {
+                                        let Ok(_p) = st_clone.radar_sem.acquire().await else {
                                             break;
                                         };
                                         if let Ok(r) = services::radar::render_level2_sweep(
@@ -997,6 +1006,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                                             "reflectivity",
                                             1,
                                             Some(sk),
+                                            None,
                                         )
                                         .await
                                         {
@@ -1011,8 +1021,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 while radar_jobs.join_next().await.is_some() {}
             }
 
-            // 1.6 Pre-warm Heeler AI 0–2 Hr Arkansas NEXRAD Nowcast (cached 8m, ~78ms CPU inference)
-            let _ = services::nowcast::fetch_radar_nowcast(&state.cache, &state.cfg.data_dir).await;
+            // (AI 0–2 Hr NEXRAD Nowcast is already pre-warmed on a continuous 5-min cadence by spawn_live_obs_refresher)
 
             // Hourly SQLite expired-cache pruning & WAL truncation
             if tick_count % 4 == 0 {
@@ -1099,10 +1108,10 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         state.cache.set(&lr_stale_key, &resp, 86_400);
                     }
                 }
-                // Pre-warm the 12-hour 1-Month (EC46+SEAS5) & 3-Month (SEAS5) Seasonal Outlook
+                // Pre-warm the 12-hour 1-Month (NMME+EC46+SEAS5) & 3-Month (NMME+SEAS5) Seasonal Outlook
                 if state
                     .cache
-                    .get_fresh::<models::SeasonalOutlookResponse>("seasonal_outlook:v3:sim0")
+                    .get_fresh::<models::SeasonalOutlookResponse>("seasonal_outlook:v4:sim0")
                     .map(|s| s.one_month.member_count == 0 || s.three_month.member_count == 0)
                     .unwrap_or(true)
                 {
@@ -1683,9 +1692,48 @@ async fn resolve_live_obs_for_location(
 
             let target_topo =
                 services::topo::lookup_point_topo(&state.cfg.data_dir, loc.lat, loc.lon);
-            let station_topos =
-                services::topo::lookup_station_topo_map(&state.cfg.data_dir, &combined);
-            let live_regime = services::topo::compute_live_topo_regime(&combined, &station_topos);
+            // Cache the ~110-station ASOS/AWOS DEM lookup + live topographic regime for 5 minutes
+            // (eliminates 2× redundant 110-station DEM sweeps per cold /api/home!)
+            static MESH_TOPO_CACHE: std::sync::OnceLock<
+                std::sync::Mutex<(
+                    i64,
+                    usize,
+                    std::collections::HashMap<String, services::topo::TopoProfile>,
+                    Option<services::topo::LiveTopoRegime>,
+                )>,
+            > = std::sync::OnceLock::new();
+            let now_ts = Utc::now().timestamp();
+            let (mut station_topos, base_regime) = {
+                let mtx = MESH_TOPO_CACHE.get_or_init(|| {
+                    std::sync::Mutex::new((0, 0, std::collections::HashMap::new(), None))
+                });
+                let mut guard = mtx.lock().unwrap();
+                if now_ts - guard.0 <= 290 && guard.1 == stations.len() && !guard.2.is_empty() {
+                    (guard.2.clone(), guard.3.clone())
+                } else {
+                    let st_map = services::topo::lookup_station_topo_map(&state.cfg.data_dir, stations);
+                    let reg = services::topo::compute_live_topo_regime(stations, &st_map);
+                    *guard = (now_ts, stations.len(), st_map.clone(), reg.clone());
+                    (st_map, reg)
+                }
+            };
+            // Only look up any extra USCRN / vetted CWOP stations not already in the cached ASOS map
+            let mut extra_stations: Vec<services::nws::DomainStationObs> = Vec::new();
+            for st in &combined {
+                if !station_topos.contains_key(&st.station_id) {
+                    extra_stations.push(st.clone());
+                }
+            }
+            if !extra_stations.is_empty() {
+                for (k, v) in services::topo::lookup_station_topo_map(&state.cfg.data_dir, &extra_stations) {
+                    station_topos.insert(k, v);
+                }
+            }
+            let live_regime = if extra_stations.is_empty() {
+                base_regime
+            } else {
+                services::topo::compute_live_topo_regime(&combined, &station_topos).or(base_regime)
+            };
             let topo_ctx = match (&target_topo, &live_regime) {
                 (Some(tt), Some(reg)) => Some(services::nws::TopoBlendContext {
                     target_topo: tt,
@@ -1744,6 +1792,9 @@ async fn refresh_live_current_conditions(state: &Arc<AppState>, resp: &mut HomeR
     if let Some((obs, station_label)) = live_pair {
         apply_live_obs_overlay(resp, &obs, Some(&station_label));
     }
+    // Re-apply live 5-minute 0–2 hr AI radar nowcast seamless blending + reconciliation on cached /api/home hits!
+    apply_nowcast_seamless_blend(resp);
+    reconcile_home_forecast(resp);
     resp.alerts = live_alerts;
 }
 
@@ -2015,6 +2066,15 @@ fn apply_realtime_bias_nudging(
         }
         slot.temp_min_f += nudge;
         slot.temp_max_f += nudge;
+    }
+
+    // For Open-Meteo primary builds (which populate 4+ ensemble models), ensemble.rs ALREADY applied
+    // diurnal-aware live ASOS bias to Today/Tomorrow via combine_daily_temp_shift (anti-double-correction
+    // with ML-MOS). Only nudge Today/Tomorrow here for fallback tiers (NWS Grid / MET Norway / tests)
+    // or if refined citizen/RTMA obs diverged sharply (>= 3.5°F)!
+    let is_primary_om = resp.meta.fallback_reason.is_none() && resp.meta.models_used.len() >= 4;
+    if is_primary_om && delta.abs() < 3.5 {
+        return 0;
     }
 
     // Gently nudge Today's High OR Low (never cross-diurnal!) by up to 35% of Hour-0 residual error (max ±2°F):
@@ -2382,7 +2442,9 @@ async fn build_home_forecast(
         };
 
         if let Some(ens) = ens_opt {
-            let severe_summary = services::ensemble::build_severe_summary(
+            // Unify HomePage Day 1 Severe Summary with our live Day 1 Severe ML v4 + 3 km REFS + ProbSevere engine
+            // whenever a fresh Day 1 /api/severe snapshot is cached (falling back to build_severe_summary on cold miss).
+            let mut severe_summary = services::ensemble::build_severe_summary(
                 &spc,
                 &loc,
                 ens.peak_cape,
@@ -2392,6 +2454,43 @@ async fn build_home_forecast(
                 ens.storm_arrival.clone(),
                 ens.storm_end.clone(),
             );
+            let sev_d1_prefix = "severe:v3:day1:false:";
+            if let Some((mut sev_d1, sev_age)) = state
+                .cache
+                .get_latest_by_prefix_with_age::<SevereMapResponse>(sev_d1_prefix)
+            {
+                if sev_age < 14_400 {
+                    apply_live_day1_storm_overlay(&state, &mut sev_d1);
+                    if let Some(pt) = sev_d1
+                        .points
+                        .iter()
+                        .find(|p| p.id == loc.id)
+                        .or_else(|| {
+                            sev_d1.points.iter().min_by(|a, b| {
+                                let da = services::nws::haversine_miles(loc.lat, loc.lon, a.lat, a.lon);
+                                let db = services::nws::haversine_miles(loc.lat, loc.lon, b.lat, b.lon);
+                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                        })
+                    {
+                        if services::nws::haversine_miles(loc.lat, loc.lon, pt.lat, pt.lon) <= 35.0 {
+                            severe_summary.tornado_prob_pct = pt.tornado_prob_pct;
+                            severe_summary.wind_prob_pct = pt.wind_prob_pct;
+                            severe_summary.hail_prob_pct = pt.hail_prob_pct;
+                            severe_summary.tornado_intensity = pt.tornado_intensity;
+                            severe_summary.wind_intensity = pt.wind_intensity;
+                            severe_summary.hail_intensity = pt.hail_intensity;
+                            severe_summary.tornado_sig = pt.tornado_sig;
+                            severe_summary.wind_sig = pt.wind_sig;
+                            severe_summary.hail_sig = pt.hail_sig;
+                            if pt.arrival_time.is_some() {
+                                severe_summary.arrival_window = pt.arrival_time.clone();
+                                severe_summary.end_window = pt.end_time.clone();
+                            }
+                        }
+                    }
+                }
+            }
 
             let cached_refs = services::refs::get_cached_refs(&state.cache);
             let cached_goes = services::goes::get_cached_goes(&state.cache);
@@ -2654,22 +2753,26 @@ async fn build_home_forecast(
                         home_resp.today.low_max_f,
                         home_resp.today.precip_chance_pct,
                     );
-                    // Log exact post-processed /api/home forecast (including live obs, GOES, ML-MOS, and adaptive calibration)
-                    // into verification_forecasts for tracked ASOS hubs so our live scorecard verifies what users actually see!
-                    if loc.in_arkansas && !loc.asos_station.is_empty() && loc.id != "custom-point" {
+                    // Attach exact issued [p10, p90] interval bounds strictly for official VERIFICATION_HUB_IDS
+                    // (eliminates custom map click `pt-XX.XX-YY.YY` and non-hub contamination + keeps p50 verification fair!).
+                    if data_tier == "open_meteo"
+                        && services::verification::VERIFICATION_HUB_IDS.contains(&loc.id.as_str())
+                        && !loc.asos_station.is_empty()
+                    {
                         for (d_idx, day_f) in home_resp.weekly.iter().enumerate().skip(1).take(3) {
-                            let mid_hi = 0.5 * (day_f.high_min_f as f64 + day_f.high_max_f as f64);
-                            let mid_lo = 0.5 * (day_f.low_min_f as f64 + day_f.low_max_f as f64);
-                            state.cache.upsert_verification_forecast(
+                            state.cache.record_verification_intervals_and_meta(
                                 &loc.asos_station,
-                                &loc.id,
                                 &day_f.date,
                                 d_idx as i32,
                                 "heeler_ai",
-                                mid_hi,
-                                mid_lo,
-                                day_f.precip_chance_pct as f64,
-                                -1.0, // Preserve any verified QPF logged by verification.rs
+                                Some(day_f.high_min_f as f64),
+                                Some(day_f.high_max_f as f64),
+                                Some(day_f.low_min_f as f64),
+                                Some(day_f.low_max_f as f64),
+                                None,
+                                None,
+                                None,
+                                None,
                             );
                         }
                     }
@@ -2705,32 +2808,38 @@ async fn build_home_forecast(
                             snap.members
                         ));
                     }
-                    if services::s3_nwp::get_cached_nbm_s3(&state.cache).is_some() {
-                        models_used.push("NOAA NBM v4.3 2.5km Direct S3 (12h TMAX/TMIN)".into());
-                    }
-                    if services::s3_nwp::get_cached_hrrr_s3(&state.cache).is_some() {
-                        models_used.push("NOAA HRRR 3km Direct S3 (STP/Smoke/P-Type)".into());
-                    }
                     if services::s3_nwp::get_cached_rtma_s3(&state.cache).is_some() {
                         models_used.push("NOAA RTMA 2.5km Terrain Analysis".into());
                     }
-                    if services::s3_nwp::get_cached_ecmwf_s3(&state.cache).is_some() {
-                        models_used.push("ECMWF IFS 0.25° Direct S3 (Upper-Air/Warm-Nose/PWAT)".into());
-                    }
-                    if services::s3_nwp::get_cached_rrfs_s3(&state.cache).is_some() {
-                        models_used.push("NOAA RRFS 3km Direct CONUS (Hourly/Soil/Snow)".into());
-                    }
-                    if services::s3_nwp::get_cached_ecmwf_aifs(&state.cache).is_some() {
-                        models_used.push("ECMWF AIFS 0.25° Direct Open-Data (Days 2–7 AI)".into());
-                    }
-                    if services::s3_nwp::get_cached_hrrr_subhf(&state.cache)
-                        .map(|s| s.ar_summary.active_storms)
-                        .unwrap_or(false)
-                    {
-                        models_used.push("NOAA HRRR 15-Min Sub-Hourly Storm Tracker".into());
-                    }
-                    if state.ml_mos.is_active() && data_tier == "open_meteo" {
-                        models_used.push(state.ml_mos.model_badge());
+                    // Only list Direct S3 forecast models that actually fused into this data_tier!
+                    if data_tier == "open_meteo" {
+                        if services::s3_nwp::get_cached_nbm_s3(&state.cache).is_some() {
+                            models_used.push("NOAA NBM v4.3 2.5km Direct S3 (12h TMAX/TMIN)".into());
+                        }
+                        if services::s3_nwp::get_cached_hrrr_s3(&state.cache).is_some() {
+                            models_used.push("NOAA HRRR 3km Direct S3 (STP/Smoke/P-Type)".into());
+                        }
+                        if services::s3_nwp::get_cached_ecmwf_s3(&state.cache).is_some() {
+                            models_used.push("ECMWF IFS 0.25° Direct S3 (Upper-Air/Warm-Nose/PWAT)".into());
+                        }
+                        if services::s3_nwp::get_cached_rrfs_s3(&state.cache).is_some() {
+                            models_used.push("NOAA RRFS 3km Direct CONUS (Hourly/Soil/Snow)".into());
+                        }
+                        if services::s3_nwp::get_cached_ecmwf_aifs(&state.cache).is_some() {
+                            models_used.push("ECMWF AIFS 0.25° Direct Open-Data (Days 2–7 AI)".into());
+                        }
+                        if services::s3_nwp::get_cached_noaa_aigfs(&state.cache).is_some() {
+                            models_used.push("NOAA AI-GFS 0.25° Direct S3 (Days 4–7 AI)".into());
+                        }
+                        if services::s3_nwp::get_cached_hrrr_subhf(&state.cache)
+                            .map(|s| s.ar_summary.active_storms)
+                            .unwrap_or(false)
+                        {
+                            models_used.push("NOAA HRRR 15-Min Sub-Hourly Storm Tracker".into());
+                        }
+                        if state.ml_mos.is_active() {
+                            models_used.push(state.ml_mos.model_badge());
+                        }
                     }
                     if services::microclimate::is_active() {
                         models_used.push("Arkansas Neural Kriging 3D Microclimate".into());
@@ -3003,6 +3112,51 @@ async fn build_precip_response(
     // AND recompute statewide max_likely / max_worst BEFORE Precip AI synthesis so numbers match 1-to-1!
     let mut max_likely = max_likely;
     let mut max_worst = max_worst;
+    // Fuse live 0–2 hr Dual-Pol MRMS/AI Nowcast QPF seamlessly into `1d` rain/all totals so active radar
+    // downpours never get under-predicted by an older 1–3 hr NWP run!
+    if tf == "1d" && matches!(pt, "all" | "rain") {
+        let mut updated_any = false;
+        for p in &mut points {
+            if let Some((nc_pt, nc_nbr)) = services::nowcast::sample_nowcast_2h_qpf_point(p.lat, p.lon) {
+                if nc_pt >= 0.05 || nc_nbr >= 0.15 {
+                    if nc_pt > p.most_likely_min_in {
+                        p.most_likely_min_in = (nc_pt * 100.0).round() / 100.0;
+                        updated_any = true;
+                    }
+                    if nc_pt * 1.15 > p.most_likely_max_in {
+                        p.most_likely_max_in = ((nc_pt * 1.15) * 100.0).round() / 100.0;
+                        updated_any = true;
+                    }
+                    if nc_nbr > p.worst_case_max_in {
+                        p.worst_case_max_in = (nc_nbr * 100.0).round() / 100.0;
+                        p.worst_case_min_in = p.worst_case_min_in.max((nc_pt * 100.0).round() / 100.0);
+                        updated_any = true;
+                    }
+                    if p.most_likely_max_in >= 0.01 {
+                        p.most_likely_label = format!(
+                            "{:.2}–{:.2}\"",
+                            p.most_likely_min_in,
+                            p.most_likely_max_in.max(p.most_likely_min_in)
+                        );
+                    }
+                    if p.worst_case_max_in >= 0.01 {
+                        p.worst_case_label = format!(
+                            "{:.2}–{:.2}\"",
+                            p.worst_case_min_in,
+                            p.worst_case_max_in.max(p.worst_case_min_in)
+                        );
+                    }
+                    if nc_pt >= 0.05 && p.prob_pct < 75 {
+                        p.prob_pct = 75;
+                    }
+                }
+            }
+        }
+        if updated_any {
+            max_likely = points.iter().map(|p| p.most_likely_max_in).fold(0.0_f64, f64::max);
+            max_worst = points.iter().map(|p| p.worst_case_max_in).fold(0.0_f64, f64::max);
+        }
+    }
     if tf == "1d" && pt == "all" {
         let sc = state.cache.compute_storm_verification_scorecard(60);
         if sc.calibration_active && (sc.qpf_scale - 1.0).abs() > 0.01 {
@@ -3163,8 +3317,9 @@ async fn severe_handler(
     let prefix = format!("severe:v3:day{}:{}:", day, allow_simulate_down);
     if let Some(mut cached) = state.cache.get_fresh::<SevereMapResponse>(&cache_key) {
         if day == 1 {
-            // Keep active SPC Mesoscale Discussions fresh (10-min TTL) without re-running Ollama
+            // Keep active SPC Mesoscale Discussions (10-min TTL) & 2-min live ProbSevere/MRMS/GOES fresh without re-running Ollama
             cached.mesoscale_discussions = get_cached_spc_mds(&state).await;
+            apply_live_day1_storm_overlay(&state, &mut cached);
         }
         return (StatusCode::OK, Json(json!(cached)));
     }
@@ -3179,6 +3334,7 @@ async fn severe_handler(
             if age_s < 43_200 {
                 if day == 1 {
                     stale.mesoscale_discussions = get_cached_spc_mds(&state).await;
+                    apply_live_day1_storm_overlay(&state, &mut stale);
                 }
                 let should_spawn = state
                     .home_inflight
@@ -3209,8 +3365,11 @@ async fn severe_handler(
     }
 
     match build_severe_response(&state, day, allow_simulate_down).await {
-        Ok(resp) => {
+        Ok(mut resp) => {
             state.cache.set(&cache_key, &resp, 3600);
+            if day == 1 {
+                apply_live_day1_storm_overlay(&state, &mut resp);
+            }
             (StatusCode::OK, Json(json!(resp)))
         }
         Err(e) => {
@@ -3395,6 +3554,7 @@ struct ModelDayPointEval {
     best_hr: Option<usize>,
     // Full 25-feature Arkansas Severe ML diagnostics (coincident peak-hour + 24h peaks)
     coinc_cin: f64,
+    has_cin: bool,
     max_cape_24h: f64,
     max_shear_24h: f64,
     coinc_llj850: f64,
@@ -3409,11 +3569,13 @@ struct ModelDayPointEval {
 /// Evaluates one global model's 24-hour severe ingredients at a single point, carrying forward
 /// 3-hourly CAPE, CIN, 850 hPa & 500 hPa winds up to ±2 hours and tracking COINCIDENT peak-hour
 /// ingredients (never mixing 3 PM CAPE with 3 AM dry-front shear!).
+/// Returns `None` if the model publishes fewer than 4 non-null CAPE hours in the window (e.g., GEM Days 5–8),
+/// preventing null-CAPE models from diluting the 3-center consensus or tripping false outlier damping!
 fn evaluate_model_day_point(
     hourly: &serde_json::Map<String, Value>,
     hr_start: usize,
     hr_end: usize,
-) -> ModelDayPointEval {
+) -> Option<ModelDayPointEval> {
     let get_opt = |k: &str, i: usize| -> Option<f64> {
         hourly
             .get(k)
@@ -3445,13 +3607,21 @@ fn evaluate_model_day_point(
         max_dew_24h: -99.0,
         ..Default::default()
     };
-    let mut best_coincident: Option<(f64, f64, f64, f64, f64, f64, f64, f64, f64)> = None;
+    let mut best_coincident: Option<(f64, f64, bool, f64, f64, f64, f64, f64, f64, f64)> = None;
     let mut best_proxy = -1.0_f64;
-    let mut proxy_coinc: Option<(usize, f64, f64, f64, f64, f64, f64, f64, f64, f64)> = None;
+    let mut proxy_coinc: Option<(usize, f64, f64, bool, f64, f64, f64, f64, f64, f64, f64)> = None;
+    let mut valid_cape_hrs = 0usize;
 
     for h_idx in hr_start..hr_end {
-        let cape = get_carried("cape", h_idx).unwrap_or(0.0).max(0.0);
-        let cin = get_carried("convective_inhibition", h_idx).unwrap_or(0.0);
+        let cape_opt = get_carried("cape", h_idx);
+        if cape_opt.is_some() {
+            valid_cape_hrs += 1;
+        }
+        let cape = cape_opt.unwrap_or(0.0).max(0.0);
+        // Open-Meteo reports CIN as positive magnitude (0..+300 J/kg), whereas HRRR GRIB2 & ML v4 use negative J/kg!
+        let cin_opt = get_carried("convective_inhibition", h_idx);
+        let has_cin_hr = cin_opt.is_some();
+        let cin = -cin_opt.unwrap_or(0.0).abs();
         let dew = get_f("dew_point_2m", h_idx);
         let gust = get_f("wind_gusts_10m", h_idx).max(0.0);
         let s10 = get_f("wind_speed_10m", h_idx);
@@ -3472,10 +3642,6 @@ fn evaluate_model_day_point(
         let sh01 = ((u850 - u10).powi(2) + (v850 - v10).powi(2)).sqrt();
         let veer_srh = (v10 * u850 - u10 * v850).max(0.0);
 
-        if cape > out.max_cape { out.max_cape = cape; }
-        if shear > out.max_shear { out.max_shear = shear; }
-        if dew > out.max_dew { out.max_dew = dew; }
-        if gust > out.max_gust { out.max_gust = gust; }
         if cape > out.max_cape_24h { out.max_cape_24h = cape; }
         if shear > out.max_shear_24h { out.max_shear_24h = shear; }
         if dew > out.max_dew_24h { out.max_dew_24h = dew; }
@@ -3490,36 +3656,49 @@ fn evaluate_model_day_point(
         if sc > out.score {
             out.score = sc;
             out.best_hr = Some(h_idx - hr_start);
-            best_coincident = Some((cape, cin, shear, s850_kt, sh01, veer_srh, dew, gust, pcp));
+            best_coincident = Some((cape, cin, has_cin_hr, shear, s850_kt, sh01, veer_srh, dew, gust, pcp));
         }
         if proxy > best_proxy {
             best_proxy = proxy;
-            proxy_coinc = Some((h_idx - hr_start, cape, cin, shear, s850_kt, sh01, veer_srh, dew, gust, pcp));
+            proxy_coinc = Some((h_idx - hr_start, cape, cin, has_cin_hr, shear, s850_kt, sh01, veer_srh, dew, gust, pcp));
         }
     }
-    if let Some((c_cape, c_cin, c_shear, c_llj, c_sh01, c_veer, c_dew, c_gust, c_pcp)) = best_coincident {
-        if out.score >= 10.0 {
-            out.max_cape = c_cape;
-            out.max_shear = c_shear;
-            out.max_dew = c_dew;
-            out.max_gust = c_gust;
-        }
+    if valid_cape_hrs < 4 {
+        return None;
+    }
+    // Always populate coinc_* from true coincident peak hour (matches train_severe_ml_arkansas.py:440-444 1-to-1!)
+    if let Some((c_cape, c_cin, c_has_cin, c_shear, c_llj, c_sh01, c_veer, c_dew, c_gust, c_pcp)) = best_coincident {
+        out.max_cape = c_cape;
+        out.max_shear = c_shear;
+        out.max_dew = c_dew;
+        out.max_gust = c_gust;
         out.coinc_cin = c_cin;
+        out.has_cin = c_has_cin;
         out.coinc_llj850 = c_llj;
         out.coinc_shear01 = c_sh01;
         out.coinc_veer_srh = c_veer;
         out.coinc_precip = c_pcp;
         out.proxy_best_hr = out.best_hr.unwrap_or(0);
-    } else if let Some((p_hr, _c_cape, c_cin, _c_shear, c_llj, c_sh01, c_veer, _c_dew, _c_gust, c_pcp)) = proxy_coinc {
+    } else if let Some((p_hr, c_cape, c_cin, c_has_cin, c_shear, c_llj, c_sh01, c_veer, c_dew, c_gust, c_pcp)) = proxy_coinc {
+        out.max_cape = c_cape;
+        out.max_shear = c_shear;
+        out.max_dew = c_dew;
+        out.max_gust = c_gust;
         out.coinc_cin = c_cin;
+        out.has_cin = c_has_cin;
         out.coinc_llj850 = c_llj;
         out.coinc_shear01 = c_sh01;
         out.coinc_veer_srh = c_veer;
         out.coinc_precip = c_pcp;
         out.proxy_best_hr = p_hr;
+    } else {
+        out.max_cape = out.max_cape_24h;
+        out.max_shear = out.max_shear_24h;
+        out.max_dew = out.max_dew_24h;
+        out.max_gust = out.max_gust_24h;
     }
     out.prob_pct = score_to_extended_prob_pct(out.score);
-    out
+    Some(out)
 }
 
 /// Blends up to 3 global models (ECMWF IFS 45% + NOAA GFS 35% + Canadian GEM 20%) with
@@ -3793,6 +3972,10 @@ async fn build_severe_extended_response(
 
     let mut days: Vec<models::SevereExtendedDay> = Vec::with_capacity(5);
 
+    // Hoist Operational GEFS Days 4–8 snapshot ONCE outside the 5×49 loop (instead of 245 SQLite deserializations!)
+    let gefs_d48_snap = services::s3_nwp::get_cached_gefs_d48(&state.cache);
+    let mut used_operational_gefs = false;
+
     for (slot, day_offset) in (4u8..=8u8).enumerate() {
         let target_date = base_day_ct + chrono::Duration::days((day_offset as i64) - 1);
         let date_iso = target_date.format("%Y-%m-%d").to_string();
@@ -3827,6 +4010,10 @@ async fn build_severe_extended_response(
         let mut ar_peak_gust: i32 = 0;
         let mut ar_nocturnal = false;
 
+        let mut ar_euro_valid = false;
+        let mut ar_gfs_valid = false;
+        let mut ar_gem_valid = false;
+
         for (loc_idx, loc) in locs.iter().enumerate() {
             let spc_prob = services::spc::evaluate_extended_point(&spc_geojson, loc.lat, loc.lon);
 
@@ -3835,11 +4022,14 @@ async fn build_severe_extended_response(
                 let h = arr?.get(loc_idx)?.get("hourly")?.as_object()?;
                 let (hr_s, hr_e, s_ct) = find_convective_day_window(h, &date_iso, fallback_hr_start);
                 day_start_ct_hr = s_ct;
-                Some(evaluate_model_day_point(h, hr_s, hr_e))
+                evaluate_model_day_point(h, hr_s, hr_e)
             };
             let ev_euro = eval_at(euro_arr);
             let ev_gfs = eval_at(gfs_arr);
             let ev_gem = eval_at(gem_arr);
+            if ev_euro.is_some() { ar_euro_valid = true; }
+            if ev_gfs.is_some() { ar_gfs_valid = true; }
+            if ev_gem.is_some() { ar_gem_valid = true; }
 
             let (best_score, max_cape, max_shear, max_dew, max_gust, sum_precip, best_hr) =
                 blend_three_center_scores(ev_euro, ev_gfs, ev_gem);
@@ -3848,16 +4038,19 @@ async fn build_severe_extended_response(
             // Days 4–8 Severe ML:
             // Primary: True Operational GEFS v12 `geavg` + `gespr` + ~180 km neighborhood model
             //          (Hill et al. 2023 WAF; Clark et al. 2025 WAF — ZERO train-serve domain shift!).
+            // Decoupled from Day 1-3 `sev_ml.is_active()` via `has_gefs_d48()`.
             // Fallback: Synoptic `day48_combined` head when GEFS S3 snapshot hasn't refreshed yet.
-            let gefs_d48_snap = services::s3_nwp::get_cached_gefs_d48(&state.cache);
-            let heeler_ing_prob = if let Some(sev_ml) =
-                services::severe_ml::global().filter(|m| m.is_active())
-            {
-                let op_gefs_prob = gefs_d48_snap
-                    .as_ref()
-                    .and_then(|g| g.lookup_features(&loc.id, loc.lat, loc.lon, &date_iso))
-                    .and_then(|fv| sev_ml.predict_gefs_day48(fv));
+            let heeler_ing_prob = if let Some(sev_ml) = services::severe_ml::global() {
+                let op_gefs_prob = if sev_ml.has_gefs_d48() {
+                    gefs_d48_snap
+                        .as_ref()
+                        .and_then(|g| g.lookup_features(&loc.id, loc.lat, loc.lon, &date_iso))
+                        .and_then(|fv| sev_ml.predict_gefs_day48(fv))
+                } else {
+                    None
+                };
                 if let Some(g_ml) = op_gefs_prob {
+                    used_operational_gefs = true;
                     let w_ml = match day_offset {
                         4 => 0.65,
                         5 => 0.60,
@@ -3866,7 +4059,7 @@ async fn build_severe_extended_response(
                     };
                     let blended = (w_ml * g_ml + (1.0 - w_ml) * phys_ing_prob as f64).clamp(0.0, 45.0);
                     services::ensemble::quantize_5pct(blended).min(45)
-                } else {
+                } else if sev_ml.is_active() {
                     let entries: Vec<(f64, ModelDayPointEval)> = [
                         ev_euro.map(|m| (0.45, m)),
                         ev_gfs.map(|m| (0.35, m)),
@@ -3880,13 +4073,24 @@ async fn build_severe_extended_response(
                         let wavg = |f: fn(&ModelDayPointEval) -> f64| -> f64 {
                             entries.iter().map(|(w, m)| w * f(m)).sum::<f64>() / w_sum
                         };
+                        let cin_entries: Vec<(f64, f64)> = entries
+                            .iter()
+                            .filter(|(_, m)| m.has_cin)
+                            .map(|(w, m)| (*w, m.coinc_cin))
+                            .collect();
+                        let coinc_cin_avg = if cin_entries.is_empty() {
+                            0.0
+                        } else {
+                            let cw: f64 = cin_entries.iter().map(|(w, _)| *w).sum();
+                            cin_entries.iter().map(|(w, c)| w * c).sum::<f64>() / cw
+                        };
                         let doy = chrono::Datelike::ordinal(&target_date);
                         let est_frz_ft = (12_000.0 + (max_dew - 58.0) * 160.0).clamp(6_500.0, 15_500.0);
                         let ml_inp = services::severe_ml::SevereMlInput {
                             physics_score: best_score,
                             coinc_cape: max_cape,
                             max_cape: wavg(|m| m.max_cape_24h),
-                            coinc_cin: wavg(|m| m.coinc_cin),
+                            coinc_cin: coinc_cin_avg,
                             coinc_shear06_kt: max_shear,
                             max_shear06_kt: wavg(|m| m.max_shear_24h),
                             coinc_dew_f: max_dew,
@@ -3917,6 +4121,8 @@ async fn build_severe_extended_response(
                     } else {
                         phys_ing_prob
                     }
+                } else {
+                    phys_ing_prob
                 }
             } else {
                 phys_ing_prob
@@ -3929,11 +4135,12 @@ async fn build_severe_extended_response(
             combined = ((combined + 2) / 5) * 5;
             combined = combined.min(45);
 
-            let ingredients_level = if combined >= 30 || best_score >= 75.0 {
+            // Keep ingredients_level strictly coherent with calibrated combined probability!
+            let ingredients_level = if combined >= 30 {
                 "Significant"
-            } else if combined >= 15 || best_score >= 45.0 {
+            } else if combined >= 15 {
                 "Elevated"
-            } else if combined >= 5 || best_score >= 10.0 {
+            } else if combined >= 5 {
                 "Low"
             } else {
                 "None"
@@ -3994,9 +4201,9 @@ async fn build_severe_extended_response(
         }
 
         let (model_agreement, model_agreement_note) = classify_extended_model_agreement(
-            euro_arr.map(|_| ar_euro_max),
-            gfs_arr.map(|_| ar_gfs_max),
-            gem_arr.map(|_| ar_gem_max),
+            ar_euro_valid.then_some(ar_euro_max),
+            ar_gfs_valid.then_some(ar_gfs_max),
+            ar_gem_valid.then_some(ar_gem_max),
         );
 
         // Arkansas-specific SPC status (avoid alarming AR users if a Day 4-8 polygon only covers another region)
@@ -4206,6 +4413,9 @@ async fn build_severe_extended_response(
         };
 
     let mut models_used = vec!["NOAA SPC Day 4–8 Probabilistic Outlooks".to_string()];
+    if used_operational_gefs {
+        models_used.push("Operational NOAA GEFS v12 Days 4–8 Severe ML (geavg + gespr)".to_string());
+    }
     if euro_arr.is_some() {
         models_used.push("ECMWF IFS (Euro) 9-Day Severe Ingredients (45% wt)".to_string());
     }
@@ -4458,13 +4668,14 @@ fn extract_domain_freezing_level_ft(state: &Arc<AppState>, day: u8) -> Option<i3
     let (start_hr, end_hr) = match day {
         1 => (0usize, 24usize),
         2 => (24usize, 48usize),
+        3 => (48usize, 72usize),
         _ => return None,
     };
-    // Read from spatial severe cache OR live central-AR deterministic hub cache (`om_det:v4:*`)
+    // Read from spatial severe cache (`v4`!) OR live central-AR deterministic hub cache (`om_det:v5:*`)
     // and check `hourly_units` (`"ft"` vs `"m"`) so Open-Meteo feet are NEVER triple-multiplied by 3.28084!
     let mut entries: Vec<Value> = Vec::new();
     for key in [
-        "om_spatial_severe:v3",
+        "om_spatial_severe:v4",
         "om_det:v5:34.80:-92.25",
         "om_det:v5:35.10:-91.95",
         "om_det:v5:36.00:-94.20",
@@ -4594,17 +4805,21 @@ fn score_independent_day13_hazards(
             torn_raw = torn_raw.max(5.0);
         }
     }
-    if refs_uh75 >= 25 && refs_hlcy200 >= 30 {
-        torn_raw = torn_raw.max(25.0);
-    } else if refs_uh75 >= 10 && refs_hlcy200 >= 20 {
-        torn_raw = torn_raw.max(15.0);
-    } else if refs_uh25 >= 25 && refs_hlcy200 >= 20 {
-        torn_raw = torn_raw.max(10.0);
-    } else if refs_uh25 >= 15 && shear >= 32.0 && dew >= 56.0 {
-        torn_raw = torn_raw.max(5.0);
+    if conv_active && cape >= 350.0 && dew >= 58.0 {
+        if refs_uh75 >= 25 && refs_hlcy200 >= 35 {
+            torn_raw = torn_raw.max(15.0);
+        } else if refs_uh75 >= 15 && refs_hlcy200 >= 25 {
+            torn_raw = torn_raw.max(10.0);
+        } else if refs_uh25 >= 25 && refs_hlcy200 >= 25 {
+            torn_raw = torn_raw.max(5.0);
+        }
     }
     let torn_p = services::ensemble::quantize_tornado_pct(torn_raw);
-    let torn_sig = if torn_p >= 2 && refs_uh75 >= 10 && refs_hlcy200 >= 25 { 1 } else { 0 };
+    let torn_sig = if torn_p >= 5 && conv_active && cape >= 500.0 && refs_uh75 >= 25 && refs_hlcy200 >= 35 {
+        1
+    } else {
+        0
+    };
     let torn_i = services::ensemble::severe_risk_level_5(torn_p, torn_sig, true);
 
     // 2. Damaging Wind (gusts + convective score + 3 km REFS intense cores) — strictly gated on conv_active!
@@ -4723,7 +4938,7 @@ async fn build_independent_day13_severe_points(
             let h = arr?.get(loc_idx)?.get("hourly")?.as_object()?;
             let (hr_s, hr_e, s_ct) = find_convective_day_window(h, &date_iso, fallback_hr_start);
             day_start_ct_hr = s_ct;
-            Some(evaluate_model_day_point(h, hr_s, hr_e))
+            evaluate_model_day_point(h, hr_s, hr_e)
         };
         let ev_euro = eval_at(euro_arr);
         let ev_gfs = eval_at(gfs_arr);
@@ -4772,17 +4987,31 @@ async fn build_independent_day13_severe_points(
             None => calc_sherbs3,
         };
 
+        // Strictly LOCAL 0-1 km SRH (never smear a statewide peak 200 miles into quiet corners of AR!)
         let local_srh01 = if day == 1 {
-            let hrrr_srh = hrrr_city.map(|c| c.srh_0_1km).filter(|&v| v > 0);
-            match (obs_srh_0_1km, hrrr_srh) {
-                (Some(r), Some(h)) => Some(r.max(h)),
-                (Some(r), None) => Some(r),
-                (None, Some(h)) => Some(h),
-                (None, None) => None,
-            }
+            hrrr_city
+                .map(|c| c.srh_0_1km)
+                .filter(|&v| v > 0)
+                .or(obs_srh_0_1km)
         } else {
-            obs_srh_0_1km
+            None
         };
+        // Per-city 0°C freezing level estimate from ECMWF 850 hPa temp & 700-500 lapse rate when available (fixes scalar statewide mean!)
+        let city_frz_ft = ecmwf_day
+            .map(|d| {
+                let t850 = d.t850_c;
+                let lr = d.lapse_700_500_c_km.clamp(4.5, 9.5);
+                let t700 = t850 - lr * 1.55;
+                if t850 <= 0.0 {
+                    (4_800.0 + t850 * 450.0).clamp(500.0, 5_000.0)
+                } else if t700 <= 0.0 {
+                    let frac = (t850 / (t850 - t700).max(0.5)).clamp(0.0, 1.0);
+                    (4_900.0 + frac * 5_000.0).clamp(4_900.0, 10_200.0)
+                } else {
+                    (9_900.0 + t700 * 520.0).clamp(9_900.0, 17_500.0)
+                }
+            })
+            .unwrap_or(frz_ft);
         // Sherburn et al. (2016, WAF) MOSH-inspired ascent/forcing gate to suppress unforced HSLC false alarms:
         let hslc_forcing_ok = ecmwf_omega_700.map(|w| w <= -0.15).unwrap_or(false)
             || sum_precip >= 0.08
@@ -4790,7 +5019,7 @@ async fn build_independent_day13_severe_points(
             || ecmwf_llj >= 35.0;
         let (mut torn_p, mut torn_i, mut torn_sig, mut wind_p, mut wind_i, mut wind_sig, mut hail_p, mut hail_i, mut hail_sig) =
             score_independent_day13_hazards(
-                day, score, max_cape, max_shear, max_dew, max_gust, sum_precip, frz_ft, uh25, uh75, maxref50, hlcy200, local_srh01,
+                day, score, max_cape, max_shear, max_dew, max_gust, sum_precip, city_frz_ft, uh25, uh75, maxref50, hlcy200, local_srh01,
             );
         if day <= 2 && sherbs3 >= 1.0 && hslc_forcing_ok && max_cape >= 100.0 && max_dew >= 56.0 && sum_precip >= 0.04 {
             let hslc_floor = if sherbs3 >= 1.25 { 10 } else { 5 };
@@ -4800,7 +5029,7 @@ async fn build_independent_day13_severe_points(
             }
         }
 
-        // Apply holdout-gated Arkansas Severe Storm Probability ML (LightGBM trained on 2021–2025 SPC WCM verified reports!)
+        // Apply holdout-gated Arkansas Severe Storm Probability ML v4 (LightGBM trained on 2022–2025 SPC WCM + MRMS radar targets!)
         if let Some(sev_ml) = services::severe_ml::global().filter(|m| m.is_active()) {
             let entries: Vec<(f64, ModelDayPointEval)> = [
                 ev_euro.map(|m| (0.45, m)),
@@ -4814,6 +5043,18 @@ async fn build_independent_day13_severe_points(
                 let w_sum: f64 = entries.iter().map(|(w, _)| *w).sum();
                 let wavg = |f: fn(&ModelDayPointEval) -> f64| -> f64 {
                     entries.iter().map(|(w, m)| w * f(m)).sum::<f64>() / w_sum
+                };
+                // Average CIN strictly across models providing non-null CIN (never dilute with 0.0 from Euro/GEM!)
+                let cin_entries: Vec<(f64, f64)> = entries
+                    .iter()
+                    .filter(|(_, m)| m.has_cin)
+                    .map(|(w, m)| (*w, m.coinc_cin))
+                    .collect();
+                let coinc_cin_avg = if cin_entries.is_empty() {
+                    0.0
+                } else {
+                    let cw: f64 = cin_entries.iter().map(|(w, _)| *w).sum();
+                    cin_entries.iter().map(|(w, c)| w * c).sum::<f64>() / cw
                 };
                 let doy = chrono::NaiveDate::parse_from_str(&date_iso, "%Y-%m-%d")
                     .map(|d| chrono::Datelike::ordinal(&d))
@@ -4829,7 +5070,7 @@ async fn build_independent_day13_severe_points(
                     physics_score: score,
                     coinc_cape: max_cape,
                     max_cape: wavg(|m| m.max_cape_24h),
-                    coinc_cin: wavg(|m| m.coinc_cin),
+                    coinc_cin: coinc_cin_avg,
                     coinc_shear06_kt: max_shear,
                     max_shear06_kt: wavg(|m| m.max_shear_24h),
                     coinc_llj850_kt: wavg(|m| m.coinc_llj850),
@@ -4841,7 +5082,7 @@ async fn build_independent_day13_severe_points(
                     max_gust_mph: wavg(|m| m.max_gust_24h),
                     coinc_precip_in: wavg(|m| m.coinc_precip),
                     sum_precip_in: sum_precip,
-                    min_frz_ft: frz_ft,
+                    min_frz_ft: city_frz_ft,
                     peak_ct_hour: (day_start_ct_hr + rel_pk) % 24,
                     day_of_year: doy,
                     lat: loc.lat,
@@ -4856,14 +5097,30 @@ async fn build_independent_day13_severe_points(
                     (200.0 + ml_inp.coinc_cin) / 150.0
                 };
                 let eff_llj = ml_inp.coinc_llj850_kt.max(ecmwf_llj);
-                let stp_live = ((max_cape / 1500.0)
+                let stp_calc = ((max_cape / 1500.0)
                     * (max_shear.min(60.0) / 38.0)
                     * (ml_inp.coinc_shear01_kt.min(45.0) / 20.0)
                     * cin_f)
                     .max(0.0);
-                let sig_t_ml = pred.sig_tornado_pct.unwrap_or(0.0);
-                let sig_w_ml = pred.sig_wind_pct.unwrap_or(0.0);
-                let sig_h_ml = pred.sig_hail_pct.unwrap_or(0.0);
+                // Prefer direct 3 km HRRR STP on Day 1 when available
+                let stp_live = hrrr_city
+                    .map(|c| c.stp)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|hs| 0.55 * hs + 0.45 * stp_calc)
+                    .unwrap_or(stp_calc);
+                // Enforce strict probability coherence: P(sig hazard) <= 0.75 * P(any hazard)!
+                let sig_t_ml = pred
+                    .sig_tornado_pct
+                    .unwrap_or(0.0)
+                    .min(pred.tornado_pct.unwrap_or(100.0) * 0.75);
+                let sig_w_ml = pred
+                    .sig_wind_pct
+                    .unwrap_or(0.0)
+                    .min(pred.wind_pct.unwrap_or(100.0) * 0.75);
+                let sig_h_ml = pred
+                    .sig_hail_pct
+                    .unwrap_or(0.0)
+                    .min(pred.hail_pct.unwrap_or(100.0) * 0.75);
                 let conv_active = (max_cape >= 250.0 || (max_dew >= 57.0 && max_shear >= 42.0)) && sum_precip >= 0.04;
 
                 if day == 3 {
@@ -4888,31 +5145,46 @@ async fn build_independent_day13_severe_points(
                 } else {
                     if let Some(t_ml) = pred.tornado_pct {
                         let mut t_raw = t_ml;
-                        // Preserve live 3 km REFS supercell rotation, SHERBS3 HSLC, & Day 1 observed SRH confirmation!
-                        if day == 1 && conv_active {
+                        // Preserve SHERBS3 HSLC, MRMS-trained mesocyclone, & Day 1 local SRH confirmation across Days 1 & 2!
+                        if day <= 2 && conv_active {
                             let srh1 = local_srh01.unwrap_or(0);
-                            if (srh1 >= 250 && max_cape >= 250.0 && max_dew >= 58.0)
+                            if (day == 1 && srh1 >= 250 && max_cape >= 250.0 && max_dew >= 58.0)
                                 || (sherbs3 >= 1.25 && hslc_forcing_ok && max_cape >= 120.0 && max_dew >= 57.0)
                             {
-                                t_raw = t_raw.max(10.0);
-                            } else if (srh1 >= 180 && max_cape >= 150.0 && max_dew >= 57.0)
+                                t_raw = t_raw.max(if day == 1 { 10.0 } else { 5.0 });
+                            } else if (day == 1 && srh1 >= 180 && max_cape >= 150.0 && max_dew >= 57.0)
                                 || (sherbs3 >= 1.0 && hslc_forcing_ok && max_cape >= 100.0 && max_dew >= 56.0)
-                                || (pred.mesocyclone_pct.unwrap_or(0.0) >= 12.0 && sherbs3 >= 0.90 && hslc_forcing_ok && max_dew >= 56.0)
+                                || (pred.mesocyclone_pct.unwrap_or(0.0) >= 14.0 && sherbs3 >= 0.90 && hslc_forcing_ok && max_dew >= 56.0)
                             {
                                 t_raw = t_raw.max(5.0);
                             }
                         }
-                        if uh75 >= 25 && hlcy200 >= 30 {
-                            t_raw = t_raw.max(25.0);
-                        } else if uh75 >= 10 && hlcy200 >= 20 {
-                            t_raw = t_raw.max(15.0);
-                        } else if uh25 >= 25 && hlcy200 >= 20 {
-                            t_raw = t_raw.max(10.0);
+                        // Calibrated 3 km REFS supercell rotation blend (strictly gated on active CAPE & moisture —
+                        // NEVER hard-override calibrated ML v4 to 15–25% on weak winter CAPE from 2/14 REFS members!)
+                        if conv_active && max_cape >= 350.0 && max_dew >= 58.0 {
+                            let refs_tor_equiv = if uh75 >= 35 && hlcy200 >= 40 {
+                                20.0
+                            } else if uh75 >= 20 && hlcy200 >= 30 {
+                                12.0
+                            } else if uh75 >= 10 && hlcy200 >= 25 {
+                                7.0
+                            } else if uh25 >= 30 && hlcy200 >= 25 {
+                                5.0
+                            } else {
+                                0.0
+                            };
+                            if refs_tor_equiv > t_raw {
+                                // Smooth blend (55% Severe ML v4 + 45% REFS) capped by synoptic instability
+                                let blended_t = 0.55 * t_raw + 0.45 * refs_tor_equiv;
+                                let cap_t = if max_cape >= 1000.0 { 30.0 } else { 10.0 };
+                                t_raw = t_raw.max(blended_t.min(cap_t));
+                            }
                         }
                         torn_p = services::ensemble::quantize_tornado_pct(t_raw);
                         // True Conditional Tornado Intensity (1 = Heeler Sig EF2+, 2 = Heeler High Sig EF3+ outbreak)
+                        // Decoupled from weak REFS uh75>=10 so a borderline 5-10% setup never double-counts into Moderate Risk!
                         let srh1 = local_srh01.unwrap_or(0);
-                        torn_sig = if torn_p < 2 {
+                        torn_sig = if torn_p < 5 {
                             0
                         } else if torn_p >= 20
                             && max_cape >= 1000.0
@@ -4922,10 +5194,10 @@ async fn build_independent_day13_severe_points(
                         {
                             2
                         } else if sig_t_ml >= 2.4
-                            || (uh75 >= 10 && hlcy200 >= 25)
-                            || (stp_live >= 1.2 && ml_inp.coinc_shear01_kt >= 22.0 && max_dew >= 60.0)
-                            || (day == 1 && conv_active && srh1 >= 250 && max_cape >= 300.0 && max_dew >= 60.0)
-                            || (conv_active && eff_llj >= 48.0 && ml_inp.coinc_shear01_kt >= 26.0 && max_cape >= 400.0 && max_dew >= 60.0)
+                            || (conv_active && max_cape >= 750.0 && uh75 >= 25 && hlcy200 >= 35)
+                            || (stp_live >= 1.5 && ml_inp.coinc_shear01_kt >= 24.0 && max_dew >= 61.0)
+                            || (day == 1 && conv_active && srh1 >= 260 && max_cape >= 400.0 && max_dew >= 60.0)
+                            || (conv_active && eff_llj >= 50.0 && ml_inp.coinc_shear01_kt >= 28.0 && max_cape >= 500.0 && max_dew >= 60.0)
                         {
                             1
                         } else {
@@ -4972,7 +5244,7 @@ async fn build_independent_day13_severe_points(
                                 || (conv_active
                                     && max_cape >= 2400.0
                                     && max_shear >= 42.0
-                                    && frz_ft <= 11800.0
+                                    && city_frz_ft <= 11800.0
                                     && (lr75 >= 7.4 || uh150 >= 15)))
                         {
                             2
@@ -4980,9 +5252,9 @@ async fn build_independent_day13_severe_points(
                             || (conv_active
                                 && max_cape >= 1400.0
                                 && max_shear >= 35.0
-                                && frz_ft <= 12500.0
+                                && city_frz_ft <= 12500.0
                                 && (lr75 >= 6.8 || max_cape >= 2000.0))
-                            || (uh75 >= 15 && max_cape >= 1000.0 && frz_ft <= 12000.0)
+                            || (uh75 >= 15 && max_cape >= 1000.0 && city_frz_ft <= 12000.0)
                         {
                             1
                         } else {
@@ -4993,65 +5265,9 @@ async fn build_independent_day13_severe_points(
                 }
             }
         }
-
-        // Quantitative Day 1 Live Storm-Object & Radar/Satellite Fusion (Cintineo et al. 2024 WAF; Loken 2025):
-        // Directly fuse live 2-min NOAA ProbSevere v3, 1 km MRMS MESH/AzShear, and GOES-19 GLM/cooling into local point risk!
-        if day == 1 {
-            if let Some(ps_snap) = services::probsevere::get_cached_probsevere(&state.cache) {
-                if let Some((_ps, pt, pw, ph, ps_mesh, ps_llaz)) =
-                    ps_snap.sample_nearby_max(loc.lat, loc.lon, 25.0)
-                {
-                    if pt >= 40 || ps_llaz >= 7.0 {
-                        torn_p = torn_p.max(15);
-                        if pt >= 55 && ps_llaz >= 8.0 { torn_sig = torn_sig.max(1); }
-                    } else if pt >= 20 || ps_llaz >= 5.0 {
-                        torn_p = torn_p.max(5);
-                    }
-                    if pw >= 65 {
-                        wind_p = wind_p.max(30);
-                        if pw >= 80 { wind_sig = wind_sig.max(1); }
-                    } else if pw >= 45 {
-                        wind_p = wind_p.max(15);
-                    }
-                    if ph >= 65 || ps_mesh >= 1.25 {
-                        hail_p = hail_p.max(30).min(60);
-                        if ps_mesh >= 1.75 { hail_sig = hail_sig.max(1); }
-                    } else if ph >= 40 || ps_mesh >= 0.75 {
-                        hail_p = hail_p.max(15).min(60);
-                    }
-                }
-            }
-            if let Some(mrms) = services::s3_nwp::get_cached_mrms_severe(&state.cache) {
-                if let Some((mesh_in, az_e3, _pflag)) = mrms.sample_point(loc.lat, loc.lon) {
-                    if az_e3 >= 7.0 {
-                        torn_p = torn_p.max(15);
-                        if az_e3 >= 9.0 { torn_sig = torn_sig.max(1); }
-                    } else if az_e3 >= 4.5 {
-                        torn_p = torn_p.max(5);
-                    }
-                    if mesh_in >= 1.50 {
-                        hail_p = hail_p.max(30).min(60);
-                        if mesh_in >= 1.75 { hail_sig = hail_sig.max(1); }
-                    } else if mesh_in >= 0.75 {
-                        hail_p = hail_p.max(15).min(60);
-                    }
-                }
-            }
-            if let Some(goes) = services::goes::get_cached_goes(&state.cache) {
-                if let Some(gp) = goes.sample_point(loc.lat, loc.lon) {
-                    if goes.summary.lightning_jump
-                        && gp.nearby_glm_flashes >= 15
-                        && goes.summary.max_15m_cooling_c <= -10.0
-                        && max_gust >= 38.0
-                    {
-                        wind_p = wind_p.max(15);
-                    }
-                }
-            }
-            torn_i = services::ensemble::severe_risk_level_5(torn_p, torn_sig, true);
-            wind_i = services::ensemble::severe_risk_level_5(wind_p, wind_sig, false);
-            hail_i = services::ensemble::severe_risk_level_5(hail_p, hail_sig, false);
-        }
+        // Note: Ephemeral 2-min ProbSevere v3, 10-min MRMS 1 km MESH/AzShear, and 5-min GOES-19
+        // rapid cooling/GLM fusion is applied dynamically at request time via `apply_live_day1_storm_overlay`
+        // so live storm tracks are NEVER frozen for 1–3 hours in the severe cache!
 
         let has_signal = torn_p >= 2 || wind_p >= 5 || hail_p >= 5;
         let (arrival_time, end_time) = if has_signal {
@@ -5099,7 +5315,111 @@ async fn build_independent_day13_severe_points(
         });
     }
 
-    Some((out, used))
+    let points_out = out;
+    // Note: Day 1 live ProbSevere/MRMS/GOES overlay is applied dynamically on serve in severe_handler!
+    Some((points_out, used))
+}
+
+/// Lightweight request-time Day 1 live storm-object overlay (hoisted ONCE per request, never 49×!)
+/// Fuses fresh 2-min ProbSevere v3, 10-min MRMS 1 km MESH/AzShear, and 5-min GOES-19 GLM/cooling
+/// with strict convective gating so clear-air AzShear clutter spikes NEVER trigger false tornado warnings,
+/// and ephemeral storm hotspots are NEVER frozen in the 1–3 hour Day 1 severe cache!
+fn apply_live_day1_storm_overlay(state: &Arc<AppState>, resp: &mut SevereMapResponse) {
+    let ps_snap = services::probsevere::get_cached_probsevere(&state.cache);
+    let mrms_snap = services::s3_nwp::get_cached_mrms_severe(&state.cache);
+    let goes_snap = services::goes::get_cached_goes(&state.cache);
+    if ps_snap.is_none() && mrms_snap.is_none() && goes_snap.is_none() {
+        return;
+    }
+    for pt in &mut resp.points {
+        let mut changed = false;
+        let has_instab = pt.peak_cape_jkg >= 150 || pt.tornado_prob_pct >= 2 || pt.wind_prob_pct >= 5;
+        if let Some(ref ps) = ps_snap {
+            if let Some((_p_sev, p_tor, p_wnd, p_hail, ps_mesh, ps_llaz)) =
+                ps.sample_nearby_max(pt.lat, pt.lon, 25.0)
+            {
+                // Require convective confirmation (ProbTor >= 20% or MESH >= 0.60" & CAPE >= 150) before trusting MAXLLAZ!
+                let rot_confirmed = p_tor >= 20 || (ps_mesh >= 0.60 && has_instab);
+                if p_tor >= 40 || (rot_confirmed && ps_llaz >= 8.0) {
+                    pt.tornado_prob_pct = pt.tornado_prob_pct.max(15);
+                    if p_tor >= 55 && ps_llaz >= 9.0 {
+                        pt.tornado_sig = pt.tornado_sig.max(1);
+                    }
+                    changed = true;
+                } else if p_tor >= 20 || (rot_confirmed && ps_llaz >= 6.0) {
+                    pt.tornado_prob_pct = pt.tornado_prob_pct.max(5);
+                    changed = true;
+                }
+                if p_wnd >= 65 {
+                    pt.wind_prob_pct = pt.wind_prob_pct.max(30);
+                    if p_wnd >= 80 {
+                        pt.wind_sig = pt.wind_sig.max(1);
+                    }
+                    changed = true;
+                } else if p_wnd >= 45 {
+                    pt.wind_prob_pct = pt.wind_prob_pct.max(15);
+                    changed = true;
+                }
+                if p_hail >= 65 || ps_mesh >= 1.25 {
+                    pt.hail_prob_pct = pt.hail_prob_pct.max(30).min(60);
+                    if ps_mesh >= 1.75 {
+                        pt.hail_sig = pt.hail_sig.max(1);
+                    }
+                    changed = true;
+                } else if p_hail >= 40 || ps_mesh >= 0.75 {
+                    pt.hail_prob_pct = pt.hail_prob_pct.max(15).min(60);
+                    changed = true;
+                }
+            }
+        }
+        if let Some(ref mrms) = mrms_snap {
+            if let Some((mesh_in, az_e3, _pflag)) = mrms.sample_point(pt.lat, pt.lon) {
+                // Convective-echo gate: eliminates 29.6% clear-air MRMS AzShear clutter false alarms!
+                let conv_rot_ok = mesh_in >= 0.60 && has_instab;
+                if conv_rot_ok && az_e3 >= 10.0 {
+                    pt.tornado_prob_pct = pt.tornado_prob_pct.max(15);
+                    if az_e3 >= 14.0 && mesh_in >= 0.90 {
+                        pt.tornado_sig = pt.tornado_sig.max(1);
+                    }
+                    changed = true;
+                } else if conv_rot_ok && az_e3 >= 7.0 {
+                    pt.tornado_prob_pct = pt.tornado_prob_pct.max(5);
+                    changed = true;
+                }
+                if mesh_in >= 1.50 {
+                    pt.hail_prob_pct = pt.hail_prob_pct.max(30).min(60);
+                    if mesh_in >= 1.75 {
+                        pt.hail_sig = pt.hail_sig.max(1);
+                    }
+                    changed = true;
+                } else if mesh_in >= 0.75 {
+                    pt.hail_prob_pct = pt.hail_prob_pct.max(15).min(60);
+                    changed = true;
+                }
+            }
+        }
+        if let Some(ref goes) = goes_snap {
+            if let Some(gp) = goes.sample_point(pt.lat, pt.lon) {
+                // `max_15m_cooling_c` is strictly >= 0.0 (positive = cooling, matching goes_worker.py:621 & goes.rs:295!)
+                if goes.summary.lightning_jump
+                    && gp.nearby_glm_flashes >= 15
+                    && goes.summary.max_15m_cooling_c >= 10.0
+                    && pt.peak_gust_mph >= 38
+                {
+                    pt.wind_prob_pct = pt.wind_prob_pct.max(15);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            pt.tornado_intensity =
+                services::ensemble::severe_risk_level_5(pt.tornado_prob_pct, pt.tornado_sig, true);
+            pt.wind_intensity =
+                services::ensemble::severe_risk_level_5(pt.wind_prob_pct, pt.wind_sig, false);
+            pt.hail_intensity =
+                services::ensemble::severe_risk_level_5(pt.hail_prob_pct, pt.hail_sig, false);
+        }
+    }
 }
 
 async fn build_severe_response(
@@ -5200,6 +5520,9 @@ async fn build_severe_response(
         (None, Some(h)) if day == 1 => Some(h),
         _ => None,
     };
+    // Pass RAP 5-anchor regional SRH only as fallback when a city lacks direct 3 km HRRR SRH
+    // (never leak statewide HRRR peak `ar_peaks.srh_0_1km` into quiet corners 200 mi away!)
+    let rap_srh_0_1km = srh_pair.map(|(s1, _)| s1).filter(|&v| v > 0);
     let pre_frz_ft = extract_domain_freezing_level_ft(state, day)
         .or_else(|| klzk_raob.as_ref().and_then(|r| r.freezing_level_agl_ft));
 
@@ -5213,7 +5536,7 @@ async fn build_severe_response(
             refs_snap.as_ref(),
             hrrr_snap.as_ref(),
             pre_frz_ft,
-            srh_0_1km,
+            rap_srh_0_1km,
         )
         .await
         {
@@ -6065,7 +6388,7 @@ async fn radar_sweep_handler(
             return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()})));
         }
     };
-    let tilt = q.tilt.unwrap_or(1).clamp(1, 8);
+    let tilt = q.tilt.unwrap_or(1).clamp(1, 14);
     let scan_key_owned = match q.scan_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(k) => match services::radar::validate_scan_key(&site, k) {
             Ok(valid) => Some(valid),
@@ -6078,9 +6401,18 @@ async fn radar_sweep_handler(
     };
     let scan_key = scan_key_owned.as_deref();
 
+    // Pass live Arkansas 0°C freezing-level altitude (km MSL) for 3D ZDR Column & R(A) ZPHI attenuation
+    let frz_km_opt = if product == "zdr_col" || product == "qpe_ra" {
+        extract_domain_freezing_level_ft(&state, 1)
+            .map(|ft| (ft as f64 * 0.0003048 + 0.12).clamp(0.0, 6.5))
+    } else {
+        None
+    };
+    let frz_tag = frz_km_opt.map(|f| format!(":fz{:.1}", f)).unwrap_or_default();
+
     let cache_key = match scan_key {
-        Some(k) => format!("radar:{}:{}:{}:{}", site, product, tilt, k),
-        None => format!("radar:{}:{}:{}", site, product, tilt),
+        Some(k) => format!("radar:{}:{}:{}{}:{}", site, product, tilt, frz_tag, k),
+        None => format!("radar:{}:{}:{}{}", site, product, tilt, frz_tag),
     };
 
     if let Some(cached) = state.cache.get_fresh::<Value>(&cache_key) {
@@ -6099,6 +6431,7 @@ async fn radar_sweep_handler(
         &product,
         tilt,
         scan_key,
+        frz_km_opt,
     )
     .await
     {
@@ -6192,7 +6525,7 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             "10-Model Physics + Dual-AI Hybrid (NOAA NBM 2.5km, standalone NOAA HRRR 3km, NOAA RRFS 3km CONUS, ECMWF IFS 9km, ECMWF AIFS AI, NOAA GFS, DWD ICON, CMC RDPS+GEM, UK Met Office PoP/Precip & NOAA AI-GFS/EAGLE AIGEFS) anchored by Direct AWS S3 NBM v4.3 12h TMAX/TMIN, Low-specific Arkansas nocturnal inversion priors, real continuous hourly cloud cover, selection-bias-free forecasted sky-regime calibration, Phase 1 Custom 4-Year Arkansas Quantile ML-MOS v5.1 Calibration (321,141 AR hourly METARs + 1 km USGS DEM Cold-Drainage Index + 4-Season Mondrian Scaled CQR-r + live 21-day online Adaptive Conformal Inference ACI + 30-day automatic holdout-gated retrainer: daily High 2.30°F [81.4% 80%-band coverage, Winkler 10.54], daily Low 2.88°F [78.9% DJF coverage, Winkler 13.25], hourly Temp 2.19°F, Dewpoint 2.02°F, Peak Gust 2.80 mph, Winter Frozen/Ice Brier 0.0193/0.0831) + Front-Aware Hours 0–12 Kalman Bias Persistence, 182-Member Short/Medium & 203-Member Days 6–10 & 8–14 4-Center Dual-AI Grand Ensembles, 3-Model Dual-AI 500mb/850mb Upper-Air Steering Blend, Hindcast-Debiased NOAA NMME + ECMWF EC46/SEAS5 1-Month & 3-Month Seasonal Ensembles + MET Norway Global ECMWF Tier-3 backup".into(),
             "Phase 2 Custom Arkansas Neural-Kernel 3D Terrain Kriging Microclimate Model (PyTorch GPU -> <25 µs Pure Rust; trained on 487,433 3-year hourly observations across 40 Arkansas ASOS/AWOS stations + 1 km USGS 3DEP DEM; adapts 3D Matérn-3/2 along/cross-wind, elevation & cold-drainage covariance to live weather regimes — beating both raw IDW and IDW+Topo on 8 completely unseen Arkansas stations for both Temperature and Dewpoint)".into(),
             "Phase 3 v3 Custom Heeler AI 0–2 Hour 3-Model Ensemble Multi-Sensor Storm Nowcaster + Dual-Pol MRMS PrecipRate QPF (semi-Lagrangian optical-flow warp + GOES-19 IR/GLM multi-scale residual fusion ensemble trained on 42 real 2023–2026 Arkansas tornado, supercell & flash-flood outbreaks using 1 km NOAA MRMS RALA + GOES-16/19 Band 13 IR + GLM Total Lightning + 1 km USGS DEM, paired with live hail-immune Dual-Pol MRMS Specific Attenuation PrecipRate advection/calibration and UK Met Office IMPROVER 0–2 hr seamless NWP blending; unseen metrics: CSI≥20 0.6385, CSI≥35 0.2986, CSI≥45 0.0994, CI Recall 32.9%, Wet MAE 9.42 dBZ)".into(),
-            "NOAA Storm Prediction Center (SPC Day 1–3 Convective Outlooks, March 2026 CIG1–3 & 75%/90% Wind Tiers, Live Mesoscale Discussions, Day 4–8 Extended Severe Outlooks paired with our population-debiased Arkansas Severe ML v4 [5-window diurnal + nocturnal 06Z/09Z HRRR + 4-year MRMS 24h MESH & convective-gated RotationTrack; 9/9 LightGBM heads promoted on unseen 2025 AR holdout: Tornado AUC 0.973, Wind 0.916, LSR Hail 0.931, Combined 0.922/LSR 0.928, EF2+ Sig Tornado 0.986, ≥75 mph Sig Wind 0.940, ≥2\" Sig Hail 0.950/LSR 0.970, Mesocyclone 0.922] + True Operational GEFS v12 Days 4–8 Severe ML [249,357 station-lead-days; unseen 2025 AUC 0.852 / LSR 0.870 / BSS +0.127] + exact 0–3 km SHERBS3 & MOSH forcing, Day 1–2 Fire Weather Outlooks & Local Storm Reports)".into(),
+            "NOAA Storm Prediction Center (SPC Day 1–3 Convective Outlooks, March 2026 CIG1–3 & 75%/90% Wind Tiers, Live Mesoscale Discussions, Day 4–8 Extended Severe Outlooks paired with our population-debiased Arkansas Severe ML v4 [5-window diurnal + nocturnal 06Z/09Z HRRR + 4-year MRMS 24h MESH & convective-gated RotationTrack + Bayesian-shrunk rare-event Platt calibration; 9/9 LightGBM heads promoted on unseen 2025 AR holdout: Tornado AUC 0.973, Wind 0.915, LSR Hail 0.931, Combined 0.923/LSR 0.929, EF2+ Sig Tornado 0.986, ≥75 mph Sig Wind 0.945, ≥2\" Sig Hail 0.948/LSR 0.969, Mesocyclone 0.922] + True Operational GEFS v12 Days 4–8 Severe ML [249,357 station-lead-days across 49 AR hubs; unseen 2025 AUC 0.852 / LSR 0.870 / BSS +0.127] + exact 0–3 km SHERBS3 & MOSH forcing, Day 1–2 Fire Weather Outlooks & Local Storm Reports)".into(),
             "NOAA Weather Prediction Center (WPC Day 1–3 Excessive Rainfall Flash Flood Outlooks & Winter Storm Severity Index WSSI), NOAA Climate Prediction Center (CPC Live 14-Day AO/NAO/PNA Teleconnections, 6–10 Day, 8–14 Day, 1-Month & 3-Month Seasonal Outlooks & Live Pacific ENSO ONI), Official Australian BoM Wheeler-Hendon RMM MJO Index (cross-checked vs. NOAA PSL convective ROMI), and 30-Year 1991–2020 ERA5-Standardized 10/100/150 hPa Stratospheric Polar Vortex SSW Coupling".into(),
             "NOAA Space Weather Prediction Center (SWPC — Live G/R/S Geomagnetic, Radio Blackout & Solar Radiation Scales, 1-min & 3-day Kp Index, DSCOVR Solar Wind & IMF Bz/Bt, GOES X-Ray Flare Flux, OVATION Aurora Oval & GOES-19 SUVI Solar Imagery powering the Arkansas Space Weather, Aurora, Interactive Star Dome, 7-Day Moon Phase Calendar & 13-Shower Meteor Forecast)".into(),
             "UCAR / NSF Unidata THREDDS — Official NOAA GFS 0.25° & RAP 13km (Zero-quota Severe CAPE, 0–1/0–3 km Storm-Relative Helicity, 0°C Freezing Level AGL, Wind Gusts & Extended Days 6–14 500mb Upper-Air Steering Backup)".into(),

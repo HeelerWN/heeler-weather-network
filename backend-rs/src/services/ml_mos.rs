@@ -207,15 +207,20 @@ impl MondrianCqrCalibration {
 static ACI_HIGH_SCALE_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
 static ACI_LOW_SCALE_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
 
-/// Updates live online ACI multipliers from recent Arkansas ASOS verification empirical coverage.
-/// When rolling empirical coverage drops below 80% (e.g., during an anomalous Arctic cold outbreak),
-/// smoothly widens CQR bands up to 1.35x; when over-covering (>88%), gently tightens down to 0.85x.
+/// Updates live online ACI multipliers from true closed-loop Arkansas ASOS interval coverage.
+/// Deadband [0.78, 0.86] keeps Seasonal Mondrian CQR-r untouched at 1.00x;
+/// below 78% widens smoothly up to 1.30x; above 86% gently tightens down to 0.88x.
 pub fn update_online_aci_scales(high_cov_80: Option<f64>, low_cov_80: Option<f64>) {
     use std::sync::atomic::Ordering;
     let compute_scale = |cov: f64| -> u64 {
-        // Target = 0.80. Step proportional to miscoverage shortfall (bounded [0.85, 1.35]).
-        let err_gap = 0.80 - cov.clamp(0.0, 1.0);
-        let scale = (1.0 + 1.5 * err_gap).clamp(0.85, 1.35);
+        let c = cov.clamp(0.0, 1.0);
+        let scale = if c < 0.78 {
+            (1.0 + 1.4 * (0.78 - c)).clamp(1.0, 1.30)
+        } else if c > 0.86 {
+            (1.0 - 0.9 * (c - 0.86)).clamp(0.88, 1.0)
+        } else {
+            1.0
+        };
         (scale * 1000.0).round() as u64
     };
     if let Some(hc) = high_cov_80.filter(|v| v.is_finite()) {
@@ -228,8 +233,8 @@ pub fn update_online_aci_scales(high_cov_80: Option<f64>, low_cov_80: Option<f64
 
 pub fn current_aci_scales() -> (f64, f64) {
     use std::sync::atomic::Ordering;
-    let hs = (ACI_HIGH_SCALE_MILLIS.load(Ordering::Relaxed) as f64 / 1000.0).clamp(0.85, 1.35);
-    let ls = (ACI_LOW_SCALE_MILLIS.load(Ordering::Relaxed) as f64 / 1000.0).clamp(0.85, 1.35);
+    let hs = (ACI_HIGH_SCALE_MILLIS.load(Ordering::Relaxed) as f64 / 1000.0).clamp(0.88, 1.30);
+    let ls = (ACI_LOW_SCALE_MILLIS.load(Ordering::Relaxed) as f64 / 1000.0).clamp(0.88, 1.30);
     (hs, ls)
 }
 
@@ -490,6 +495,9 @@ impl MlMosEngine {
 
     pub fn model_badge(&self) -> String {
         match self.artifact.as_ref() {
+            Some(a) if a.version >= 5 && self.has_hourly_models() => {
+                "Arkansas ML-MOS v5.1 (Seasonal Mondrian CQR-r + ACI)".to_string()
+            }
             Some(a) if a.version >= 4 && self.has_hourly_models() => {
                 "Arkansas ML-MOS v4 (Quantile + Multi-Hazard LightGBM)".to_string()
             }
@@ -774,9 +782,11 @@ impl MlMosEngine {
             0.0
         };
 
-        let (winter_frozen_prob, winter_ice_prob) = if inp.eval_winter_ptype && inp.ens_temp_f <= 44.0 {
+        // Trust caller's bias-adjusted Arctic-surge gate (`inp.eval_winter_ptype`) and evaluate on bias-adjusted temp!
+        let winter_temp = inp.ens_temp_f + temp_delta_f;
+        let (winter_frozen_prob, winter_ice_prob) = if inp.eval_winter_ptype && winter_temp <= 44.0 {
             let x_win = [
-                inp.ens_temp_f,
+                winter_temp,
                 dew,
                 dewpoint_dep_f,
                 rh,
@@ -858,8 +868,8 @@ mod tests {
         assert!(adj.high_delta_f.abs() <= 6.0);
         assert!(adj.low_delta_f.abs() <= 6.0);
         assert!(
-            eng.model_badge().contains("v4"),
-            "Expected ML-MOS v4 badge, got {}",
+            eng.model_badge().contains("v5"),
+            "Expected ML-MOS v5.1 badge, got {}",
             eng.model_badge()
         );
         let h_hw = adj.high_half_width_f.expect("ML-MOS high quantile half-width should be active");

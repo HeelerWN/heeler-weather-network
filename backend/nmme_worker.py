@@ -18,6 +18,7 @@ South AR & Delta 33.21°N) via bilinear interpolation on the 1° NMME grid and p
 from __future__ import annotations
 
 import argparse
+import calendar
 import concurrent.futures
 import datetime as dt
 import json
@@ -41,13 +42,21 @@ AR_REGIONS = [
     ("South AR & Delta", 33.21, -92.67),
 ]
 
-# Monthly normal precip (inches/month) for Central AR (NOAA 1991-2020) for converting mm/day anomaly -> % normal
-AR_NORMAL_MONTHLY_PRECIP_IN = {
-    1: 3.55, 2: 3.90, 3: 4.85, 4: 5.30, 5: 5.15, 6: 3.90,
-    7: 3.45, 8: 3.15, 9: 3.40, 10: 4.45, 11: 4.85, 12: 4.65,
+# Region-specific monthly normal precip (inches/month, NOAA NCEI 1991-2020) for converting mm/day -> % normal
+AR_REGION_MONTHLY_PRECIP_IN = {
+    "North AR (Ozarks)": {
+        1: 2.80, 2: 3.05, 3: 4.30, 4: 4.95, 5: 5.50, 6: 4.50,
+        7: 3.40, 8: 3.25, 9: 4.00, 10: 4.10, 11: 4.15, 12: 3.30,
+    },
+    "Central Arkansas": {
+        1: 3.55, 2: 3.90, 3: 4.85, 4: 5.30, 5: 5.15, 6: 3.90,
+        7: 3.45, 8: 3.15, 9: 3.40, 10: 4.45, 11: 4.85, 12: 4.65,
+    },
+    "South AR & Delta": {
+        1: 4.55, 2: 4.45, 3: 5.10, 4: 5.25, 5: 5.00, 6: 4.25,
+        7: 4.05, 8: 3.35, 9: 3.40, 10: 4.55, 11: 4.95, 12: 5.20,
+    },
 }
-
-NMME_MODELS = ["CFSv2", "CanESM5", "GEM5.2_NEMO", "GFDL_SPEAR", "NASA_GEOS5v2", "NCAR_CCSM4"]
 
 
 def make_session() -> requests.Session:
@@ -128,11 +137,20 @@ def parse_prob_nc(raw: bytes) -> Dict[str, List[Dict[str, float]]]:
         tf.flush()
         ds = netCDF4.Dataset(tf.name)
         try:
-            lats = np.asarray(ds.variables["lat"][:], dtype=np.float64)
-            lons = np.asarray(ds.variables["lon"][:], dtype=np.float64)
-            pa = np.asarray(ds.variables["prob_above"][:], dtype=np.float64)
-            pn = np.asarray(ds.variables["prob_norm"][:], dtype=np.float64)
-            pb = np.asarray(ds.variables["prob_below"][:], dtype=np.float64)
+            lats = np.ma.filled(np.ma.array(ds.variables["lat"][:], dtype=np.float64), np.nan)
+            lons = np.ma.filled(np.ma.array(ds.variables["lon"][:], dtype=np.float64), np.nan)
+            pa = np.ma.filled(np.ma.array(ds.variables["prob_above"][:], dtype=np.float64), np.nan)
+            pn = np.ma.filled(np.ma.array(ds.variables["prob_norm"][:], dtype=np.float64), np.nan)
+            pb = np.ma.filled(np.ma.array(ds.variables["prob_below"][:], dtype=np.float64), np.nan)
+            # Squeeze singleton initial_time dim if present (matching parse_anom_nc)
+            while pa.ndim > 3:
+                pa = pa[0]
+                pn = pn[0]
+                pb = pb[0]
+            # Mask sentinel fill values (e.g. -999 / 9.999e20) cleanly
+            pa = np.where((pa < -1e-6) | (pa > 105.0), np.nan, pa)
+            pn = np.where((pn < -1e-6) | (pn > 105.0), np.nan, pn)
+            pb = np.where((pb < -1e-6) | (pb > 105.0), np.nan, pb)
             n_leads = pa.shape[0]
             for rname, rlat, rlon in AR_REGIONS:
                 leads = []
@@ -173,12 +191,14 @@ def parse_anom_nc(raw: bytes) -> Optional[Tuple[Dict[str, List[float]], str]]:
         tf.flush()
         ds = netCDF4.Dataset(tf.name)
         try:
-            lats = np.asarray(ds.variables["lat"][:], dtype=np.float64)
-            lons = np.asarray(ds.variables["lon"][:], dtype=np.float64)
+            lats = np.ma.filled(np.ma.array(ds.variables["lat"][:], dtype=np.float64), np.nan)
+            lons = np.ma.filled(np.ma.array(ds.variables["lon"][:], dtype=np.float64), np.nan)
             var_name = "fcst" if "fcst" in ds.variables else [k for k in ds.variables if ds.variables[k].ndim >= 3][0]
             v_obj = ds.variables[var_name]
             units = str(getattr(v_obj, "units", "")).strip().lower()
-            arr = np.asarray(v_obj[:], dtype=np.float64)
+            arr = np.ma.filled(np.ma.array(v_obj[:], dtype=np.float64), np.nan)
+            arr = np.where(np.abs(arr) > 1e5, np.nan, arr)
+            arr = np.where(np.isclose(arr, -999.0, atol=1e-2) | np.isclose(arr, -9999.0, atol=1e-1), np.nan, arr)
             # Squeeze singleton initial_time dim if present
             while arr.ndim > 3:
                 arr = arr[0]
@@ -260,8 +280,12 @@ def main() -> None:
         parsed, units = res
         if mdl != "NMME":
             models_used.add(mdl)
-        # Convert prate to mm/day (NOAA NMME ENSMEAN stores mm/s or kg m-2 s-1 -> * 86400)
-        pr_sec_scale = 86400.0 if ("/s" in units or "s-1" in units or "s^-1" in units) else 1.0
+        # Convert prate to mm/day (NOAA NMME ENSMEAN stores mm/s, kg m-2 s-1, or kg m**-2 s**-1 -> * 86400)
+        pr_sec_scale = (
+            86400.0
+            if any(tok in units for tok in ("/s", "s-1", "s^-1", "s**-1"))
+            else 1.0
+        )
         for rname, vals in parsed.items():
             for li, v in enumerate(vals[:6]):
                 if math.isfinite(v):
@@ -269,16 +293,21 @@ def main() -> None:
                         # Kelvin/Celsius anomaly -> Fahrenheit anomaly
                         t_anoms_by_reg[rname][li].append(v * 1.8)
                     else:
-                        # mm/day anomaly -> monthly inches anomaly (~30.4375 days/mo / 25.4 mm/in)
-                        p_anoms_by_reg[rname][li].append(v * pr_sec_scale * 30.4375 / 25.4)
+                        # Store mm/day anomaly and multiply by exact calendar month length below!
+                        p_anoms_by_reg[rname][li].append(v * pr_sec_scale)
 
-    # Determine which lead index corresponds to "next 1 month" and "next 3 months" relative to today!
+    # Determine fractional lead weights relative to today so Day 14 -> Day 15 transitions smoothly
+    # instead of jumping abruptly by a full month on the 15th!
     today = dt.datetime.now(dt.timezone.utc).date()
-    # Lead 0 in NMME initialized in YYYYMM is the init month itself (or 3-month season starting init month);
-    # If we are past day 15 of the init month, lead 1 (next full calendar month / next 3-mo season) aligns best with 1–30d / 1–90d forward windows.
     months_since_init = (today.year - init_yr) * 12 + (today.month - init_mo)
-    lead_1m = max(0, min(4, months_since_init + (1 if today.day >= 15 else 0)))
-    lead_3m = max(0, min(4, months_since_init + (1 if today.day >= 15 else 0)))
+    days_in_cur_mo = calendar.monthrange(today.year, today.month)[1]
+    base_lead = max(0, min(4, months_since_init))
+    next_lead = min(4, base_lead + 1)
+    # Weight on current calendar month equals fraction of month still remaining (1.0 on day 1 -> ~0.03 on last day)
+    w_base = max(0.0, min(1.0, (days_in_cur_mo - today.day + 1) / float(days_in_cur_mo)))
+    w_next = 1.0 - w_base
+    lead_1m = base_lead if w_base >= 0.5 else next_lead
+    lead_3m = lead_1m
 
     def _get_prob(kind: str, rname: str, lead_i: int) -> Tuple[int, int, int]:
         lst = probs_parsed.get(kind, {}).get(rname, [])
@@ -291,6 +320,16 @@ def main() -> None:
         nr = max(0, 100 - ab - bl)
         return (ab, nr, bl)
 
+    def _get_prob_smooth(kind: str, rname: str) -> Tuple[int, int, int]:
+        a0, n0, b0 = _get_prob(kind, rname, base_lead)
+        if next_lead == base_lead or w_next < 0.02:
+            return (a0, n0, b0)
+        a1, n1, b1 = _get_prob(kind, rname, next_lead)
+        ab = int(round(a0 * w_base + a1 * w_next))
+        bl = int(round(b0 * w_base + b1 * w_next))
+        nr = max(0, 100 - ab - bl)
+        return (ab, nr, bl)
+
     def _mean_temp_anom_f(rname: str, start_l: int, n_mo: int) -> Optional[float]:
         pts = []
         for l in range(start_l, min(6, start_l + n_mo)):
@@ -298,30 +337,48 @@ def main() -> None:
                 pts.append(float(np.mean(t_anoms_by_reg[rname][l])))
         return round(float(np.mean(pts)), 2) if pts else None
 
+    def _mean_temp_anom_f_smooth(rname: str, n_mo: int) -> Optional[float]:
+        v0 = _mean_temp_anom_f(rname, base_lead, n_mo)
+        v1 = _mean_temp_anom_f(rname, next_lead, n_mo) if next_lead != base_lead else v0
+        if v0 is not None and v1 is not None:
+            return round(v0 * w_base + v1 * w_next, 2)
+        return v0 if v0 is not None else v1
+
     def _mean_precip_anom_pct(rname: str, start_l: int, n_mo: int) -> Optional[int]:
         anom_in = 0.0
         norm_in = 0.0
         got = 0
+        reg_norms = AR_REGION_MONTHLY_PRECIP_IN.get(rname, AR_REGION_MONTHLY_PRECIP_IN["Central Arkansas"])
         for l in range(start_l, min(6, start_l + n_mo)):
             if p_anoms_by_reg[rname][l]:
                 mo_num = ((init_mo - 1 + l) % 12) + 1
-                anom_in += float(np.mean(p_anoms_by_reg[rname][l]))
-                norm_in += AR_NORMAL_MONTHLY_PRECIP_IN.get(mo_num, 4.0)
+                yr_num = init_yr + ((init_mo - 1 + l) // 12)
+                dim = calendar.monthrange(yr_num, mo_num)[1]
+                mm_day_mean = float(np.mean(p_anoms_by_reg[rname][l]))
+                anom_in += mm_day_mean * dim / 25.4
+                norm_in += reg_norms.get(mo_num, 4.0)
                 got += 1
         if got == 0 or norm_in <= 0.1:
             return None
         return int(round(max(-65.0, min(85.0, (anom_in / norm_in) * 100.0))))
 
+    def _mean_precip_anom_pct_smooth(rname: str, n_mo: int) -> Optional[int]:
+        v0 = _mean_precip_anom_pct(rname, base_lead, n_mo)
+        v1 = _mean_precip_anom_pct(rname, next_lead, n_mo) if next_lead != base_lead else v0
+        if v0 is not None and v1 is not None:
+            return int(round(v0 * w_base + v1 * w_next))
+        return v0 if v0 is not None else v1
+
     regions_1m = {}
     regions_3m = {}
     for rname, _, _ in AR_REGIONS:
-        t1_ab, t1_nr, t1_bl = _get_prob("t_mon", rname, lead_1m)
-        p1_ab, p1_nr, p1_bl = _get_prob("p_mon", rname, lead_1m)
-        t3_ab, t3_nr, t3_bl = _get_prob("t_seas", rname, lead_3m)
-        p3_ab, p3_nr, p3_bl = _get_prob("p_seas", rname, lead_3m)
+        t1_ab, t1_nr, t1_bl = _get_prob_smooth("t_mon", rname)
+        p1_ab, p1_nr, p1_bl = _get_prob_smooth("p_mon", rname)
+        t3_ab, t3_nr, t3_bl = _get_prob_smooth("t_seas", rname)
+        p3_ab, p3_nr, p3_bl = _get_prob_smooth("p_seas", rname)
         regions_1m[rname] = {
-            "temp_anomaly_f": _mean_temp_anom_f(rname, lead_1m, 1),
-            "precip_anomaly_pct": _mean_precip_anom_pct(rname, lead_1m, 1),
+            "temp_anomaly_f": _mean_temp_anom_f_smooth(rname, 1),
+            "precip_anomaly_pct": _mean_precip_anom_pct_smooth(rname, 1),
             "prob_above_temp_pct": t1_ab,
             "prob_near_temp_pct": t1_nr,
             "prob_below_temp_pct": t1_bl,
@@ -330,8 +387,8 @@ def main() -> None:
             "prob_below_precip_pct": p1_bl,
         }
         regions_3m[rname] = {
-            "temp_anomaly_f": _mean_temp_anom_f(rname, lead_3m, 3),
-            "precip_anomaly_pct": _mean_precip_anom_pct(rname, lead_3m, 3),
+            "temp_anomaly_f": _mean_temp_anom_f_smooth(rname, 3),
+            "precip_anomaly_pct": _mean_precip_anom_pct_smooth(rname, 3),
             "prob_above_temp_pct": t3_ab,
             "prob_near_temp_pct": t3_nr,
             "prob_below_temp_pct": t3_bl,

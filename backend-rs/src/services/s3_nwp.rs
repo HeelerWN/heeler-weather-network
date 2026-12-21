@@ -1713,9 +1713,8 @@ pub async fn fetch_mrms_severe_snapshot(
             // Record daily peak MRMS 1 km MESH hail & 0-2 km AzShear within 25 miles of each tracked hub
             // so rural Arkansas hail/mesocyclone events verify accurately alongside SPC Local Storm Reports!
             if snap.max_mesh_in >= 0.25 || snap.max_azshear_0_2km_e3 >= 4.0 {
-                let now_u = chrono::Utc::now();
-                let off = crate::services::ensemble::central_utc_offset_hours(now_u);
-                let today_ct = (now_u + chrono::Duration::hours(off))
+                // Align strictly to 12Z–12Z SPC convective day (00:00–11:59 UTC belongs to previous date!)
+                let conv_day = (chrono::Utc::now() - chrono::Duration::hours(12))
                     .format("%Y-%m-%d")
                     .to_string();
                 for hub_id in crate::services::verification::VERIFICATION_HUB_IDS {
@@ -1738,7 +1737,7 @@ pub async fn fetch_mrms_severe_snapshot(
                         })
                         .map(|r| r.azshear_e3 * 1e-3)
                         .fold(0.0_f64, f64::max);
-                    cache.record_mrms_severe_peak(&today_ct, hub_id, local_mesh, local_az);
+                    cache.record_mrms_severe_peak(&conv_day, hub_id, local_mesh, local_az);
                 }
             }
             Ok(snap)

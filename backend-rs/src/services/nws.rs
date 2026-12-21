@@ -1393,12 +1393,14 @@ pub async fn fetch_domain_station_mesh(client: &Client) -> Result<Vec<DomainStat
         }
     }
 
-    // Enforce full 6-gate automated meteorological QC (including solar-angle sun-bake & dewpoint checks)
-    // on ARDOT RWIS highway probes instead of loose ±12°F buddy check!
+    // Enforce full 6-gate automated meteorological QC (including solar-angle sun-bake, dewpoint & RTMA double-lock!)
+    // on ARDOT RWIS highway probes instead of skipping Gate 5 on asphalt-heated sensors!
     let mut combined = asos_list;
     let faa_anchor_snapshot = combined.clone();
     for rw in rwis_list {
-        if qc_validate_citizen_obs_reason(&rw, &faa_anchor_snapshot, None, now_ts).is_ok() {
+        let rtma_local_t = crate::services::ar_rasters::sample_rtma_point("", rw.lat, rw.lon)
+            .map(|(t, _)| t);
+        if qc_validate_citizen_obs_reason(&rw, &faa_anchor_snapshot, rtma_local_t, now_ts).is_ok() {
             combined.push(rw);
         }
     }
@@ -1829,8 +1831,11 @@ pub async fn fetch_nearby_qc_citizen_obs(
         return Vec::new();
     }
 
+    // Filter out ARDOT `ARD*` highway stations here — `fetch_domain_station_mesh` already fetches ALL 37
+    // ARDOT RWIS sensors in 1 batch IEM call every 5 min, so re-querying them via api.weather.gov wastes 1-4 slots!
     let mut nearby: Vec<(f64, &CitizenStationMeta)> = catalog
         .iter()
+        .filter(|s| !s.id.starts_with("ARD"))
         .map(|s| (haversine_miles(lat, lon, s.lat, s.lon), s))
         .filter(|(d, _)| *d <= 18.0)
         .collect();
@@ -2079,12 +2084,25 @@ pub fn synthesize_spatial_obs_with_topo(
         if d_faa <= 4.0 {
             let mut single_airport_outlier = false;
             if let (Some(t0), Some(m_temp)) = (faa0.obs.temp_f, model_local_temp_f) {
+                let faa0_elev = crate::services::topo::lookup_point_topo("data", faa0.lat, faa0.lon)
+                    .map(|p| p.elev_ft);
+                let utc_now = Utc::now();
+                let is_day_faa = solar::solar_elevation_deg_utc(faa0.lat, faa0.lon, utc_now) >= 8.0;
+                let faa_lapse = if is_day_faa { -3.2 } else { -1.2 };
                 let mut pw = 0.0;
                 let mut pt = 0.0;
                 for (pd, pst) in faa_ranked.iter().skip(1).filter(|(d, _)| *d <= 45.0).take(3) {
                     if let Some(t) = pst.obs.temp_f {
+                        // Elevation-normalize peer airport temperature before comparing against mountain/valley FAA stations
+                        let t_adj = match (
+                            faa0_elev,
+                            crate::services::topo::lookup_point_topo("data", pst.lat, pst.lon).map(|p| p.elev_ft),
+                        ) {
+                            (Some(e0), Some(ep)) => t + ((e0 - ep) / 1000.0 * faa_lapse).clamp(-5.0, 5.0),
+                            _ => t,
+                        };
                         let w = 1.0 / pd.max(5.0).powi(2);
-                        pt += t * w;
+                        pt += t_adj * w;
                         pw += w;
                     }
                 }
@@ -3279,7 +3297,7 @@ pub async fn fetch_nws_spatial_precip_backup(
         let tot_snow = (snow_acc / w_sum).max(0.0);
         let tot_ice = (ice_acc / w_sum).max(0.0);
         let tot_rain = (tot_all - tot_ice - tot_snow * 0.1).max(0.0);
-        let prob_pct = (pop_acc / w_sum).round().clamp(0.0, 100.0) as u8;
+        let raw_pop = (pop_acc / w_sum).round().clamp(0.0, 100.0) as u8;
 
         let selected = match precip_type {
             "rain" => tot_rain,
@@ -3287,6 +3305,12 @@ pub async fn fetch_nws_spatial_precip_backup(
             "ice" => tot_ice,
             "sleet" => (tot_ice * 0.6 + tot_snow * 0.2).max(0.0),
             _ => tot_all,
+        };
+        // Never emit warm-rain PoP on Snow/Ice/Sleet tabs when winter accumulations are zero!
+        let prob_pct = if matches!(precip_type, "snow" | "ice" | "sleet") && selected < 0.01 {
+            0
+        } else {
+            raw_pop
         };
 
         let (ml_min, ml_max, ml_label) = format_precip_range(selected);

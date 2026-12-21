@@ -2,7 +2,7 @@ use crate::cache::CacheStore;
 use crate::config::{find_location, LocationSpec};
 use crate::models::{HourlyForecast, PrecipPoint, SeverePoint};
 use crate::services::ensemble::{
-    blend_nbm_s3_daily, central_utc_offset_hours, combine_daily_temp_shift, compute_dewpoint_f,
+    central_utc_offset_hours, combine_daily_temp_shift, compute_dewpoint_f,
     open_meteo_in_cooldown, prior_low_model_weight, prior_model_weight,
     trip_open_meteo_cooldown_from_resp, ENSEMBLE_MODELS,
 };
@@ -208,28 +208,23 @@ async fn log_head_to_head_forecasts(
                             continue;
                         };
                         let lead_h = d_idx * 24 + 12;
-                        let mut hi_raw_num = 0.0;
-                        let mut lo_raw_num = 0.0;
-                        let mut hi_num = 0.0;
-                        let mut hi_den = 0.0;
-                        let mut lo_num = 0.0;
-                        let mut lo_den = 0.0;
-                        let mut pop_num = 0.0;
-                        let mut pop_den = 0.0;
-                        let mut pcp_num = 0.0;
-                        let mut pcp_den = 0.0;
-                        let mut rh_num = 0.0;
-                        let mut rh_den = 0.0;
-                        let mut wind_num = 0.0;
-                        let mut wind_den = 0.0;
-                        let mut cloud_num = 0.0;
-                        let mut cloud_den = 0.0;
-                        let mut wcode_votes: HashMap<u8, f64> = HashMap::new();
-                        let mut gfs_hi_opt: Option<f64> = None;
-                        let mut nbm_hi_opt: Option<f64> = None;
-                        let mut gfs_lo_opt: Option<f64> = None;
-                        let mut nbm_lo_opt: Option<f64> = None;
+                        let nbm_s3_day = nbm_s3_snap
+                            .as_ref()
+                            .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, target_date));
+                        let nbm_s3_hi_opt = nbm_s3_day
+                            .as_ref()
+                            .and_then(|d| d.tmax_f)
+                            .filter(|v| v.is_finite() && (-30.0..=125.0).contains(v));
+                        let nbm_s3_lo_opt = nbm_s3_day
+                            .as_ref()
+                            .and_then(|d| d.tmin_f)
+                            .filter(|v| v.is_finite() && (-30.0..=110.0).contains(v));
 
+                        // First pass: collect per-model values for Gray Swan extreme-tail physics guard (1-to-1 with ensemble.rs!)
+                        let mut model_rows: Vec<(&str, f64, f64, Option<f64>, f64, Option<f64>, Option<f64>, Option<f64>, Option<u8>)> = Vec::new();
+                        let mut phys_min_lo = f64::INFINITY;
+                        let mut phys_max_hi = f64::NEG_INFINITY;
+                        let mut phys_max_pcp = 0.0_f64;
                         for m in ENSEMBLE_MODELS {
                             let hi = daily
                                 .get(format!("temperature_2m_max_{}", m))
@@ -247,8 +242,6 @@ async fn log_head_to_head_forecasts(
                                 .and_then(|a| a.get(d_idx))
                                 .and_then(|v| v.as_f64())
                                 .filter(|v| v.is_finite());
-                            // Store -1.0 sentinel when a model does not publish PoP so Brier scoring skips it
-                            let pop = pop_opt.unwrap_or(-1.0);
                             let pcp = daily
                                 .get(format!("precipitation_sum_{}", m))
                                 .and_then(|a| a.as_array())
@@ -280,71 +273,131 @@ async fn log_head_to_head_forecasts(
                                 .and_then(|a| a.get(d_idx))
                                 .and_then(|v| v.as_u64())
                                 .map(|u| u as u8);
-
                             if let (Some(hf), Some(lf)) = (hi, lo) {
-                                if m == "gfs_seamless" {
-                                    gfs_hi_opt = Some(hf);
-                                    gfs_lo_opt = Some(lf);
-                                } else if m == "ncep_nbm_conus" {
-                                    nbm_hi_opt = Some(hf);
-                                    nbm_lo_opt = Some(lf);
+                                if matches!(m, "ncep_nbm_conus" | "gfs_hrrr" | "ecmwf_ifs" | "gem_seamless") {
+                                    phys_min_lo = phys_min_lo.min(lf);
+                                    phys_max_hi = phys_max_hi.max(hf);
                                 }
-                                cache.upsert_verification_forecast(
-                                    &loc.asos_station,
-                                    &loc.id,
-                                    target_date,
-                                    d_idx as i32,
-                                    m,
-                                    hf,
-                                    lf,
-                                    pop,
-                                    pcp,
-                                );
-                                logged += 1;
+                                if matches!(m, "gfs_seamless" | "ncep_nbm_conus" | "gfs_hrrr" | "ecmwf_ifs" | "icon_seamless" | "gem_seamless") {
+                                    phys_max_pcp = phys_max_pcp.max(pcp);
+                                }
+                                model_rows.push((m, hf, lf, pop_opt, pcp, rh_opt, wind_opt, cloud_opt, wcode_opt));
+                            }
+                        }
 
-                                let wt_hi = prior_model_weight(m, lead_h, false) * adaptive.high_mult(m);
-                                let wt_lo = prior_low_model_weight(m, lead_h) * adaptive.low_mult(m);
-                                let wp = prior_model_weight(m, lead_h, true) * adaptive.precip_mult(m);
-                                // Track both raw and per-model debiased sums so ML-MOS receives raw inputs
-                                // and combine_daily_temp_shift sees the full online bias (no 2x double-correction!)
-                                let mb_hi = adaptive.model_high_bias_f.get(m).copied().unwrap_or(0.0);
-                                let mb_lo = adaptive.model_low_bias_f.get(m).copied().unwrap_or(0.0);
-                                hi_raw_num += hf * wt_hi;
-                                lo_raw_num += lf * wt_lo;
-                                hi_num += (hf - mb_hi) * wt_hi;
-                                hi_den += wt_hi;
-                                lo_num += (lf - mb_lo) * wt_lo;
-                                lo_den += wt_lo;
-                                // Only average PoP across models that actually publish PoP (never dilute with 0.0!)
-                                if let Some(p_val) = pop_opt {
-                                    pop_num += p_val * wp;
-                                    pop_den += wp;
-                                }
-                                pcp_num += pcp * wp;
-                                pcp_den += wp;
-                                if let Some(rv) = rh_opt {
-                                    rh_num += rv * wt_hi;
-                                    rh_den += wt_hi;
-                                }
-                                if let Some(wv) = wind_opt {
-                                    wind_num += wv * wt_hi;
-                                    wind_den += wt_hi;
-                                }
-                                if let Some(cv) = cloud_opt {
-                                    cloud_num += cv.clamp(0.0, 100.0) * wt_hi;
-                                    cloud_den += wt_hi;
-                                }
-                                if let Some(wc) = wcode_opt {
-                                    *wcode_votes.entry(wc).or_insert(0.0) += wp;
-                                }
+                        let mut hi_raw_num = 0.0;
+                        let mut lo_raw_num = 0.0;
+                        let mut hi_num = 0.0;
+                        let mut hi_den = 0.0;
+                        let mut lo_num = 0.0;
+                        let mut lo_den = 0.0;
+                        let mut pop_num = 0.0;
+                        let mut pop_den = 0.0;
+                        let mut pcp_num = 0.0;
+                        let mut pcp_den = 0.0;
+                        let mut rh_num = 0.0;
+                        let mut rh_den = 0.0;
+                        let mut wind_num = 0.0;
+                        let mut wind_den = 0.0;
+                        let mut cloud_num = 0.0;
+                        let mut cloud_den = 0.0;
+                        let mut wcode_votes: HashMap<u8, f64> = HashMap::new();
+                        let mut gfs_hi_opt: Option<f64> = None;
+                        let mut nbm_hi_opt: Option<f64> = None;
+                        let mut gfs_lo_opt: Option<f64> = None;
+                        let mut nbm_lo_opt: Option<f64> = None;
+                        let has_non_nbm_om = model_rows.iter().any(|r| r.0 != "ncep_nbm_conus");
+
+                        for &(m, hf, lf, pop_opt, pcp, rh_opt, wind_opt, cloud_opt, wcode_opt) in &model_rows {
+                            let pop = pop_opt.unwrap_or(-1.0);
+                            if m == "gfs_seamless" {
+                                gfs_hi_opt = Some(hf);
+                                gfs_lo_opt = Some(lf);
+                            } else if m == "ncep_nbm_conus" {
+                                nbm_hi_opt = Some(hf);
+                                nbm_lo_opt = Some(lf);
+                            }
+                            cache.upsert_verification_forecast(
+                                &loc.asos_station,
+                                &loc.id,
+                                target_date,
+                                d_idx as i32,
+                                m,
+                                hf,
+                                lf,
+                                pop,
+                                pcp,
+                            );
+                            logged += 1;
+
+                            let is_ai = matches!(m, "ncep_aigfs025" | "ecmwf_aifs025_single");
+                            let mut wt_hi = prior_model_weight(m, lead_h, false) * adaptive.high_mult(m);
+                            let mut wt_lo = prior_low_model_weight(m, lead_h) * adaptive.low_mult(m);
+                            let mut wp = prior_model_weight(m, lead_h, true) * adaptive.precip_mult(m);
+                            if is_ai && phys_max_hi >= 95.0 { wt_hi *= 0.40; }
+                            if is_ai && phys_min_lo <= 26.0 { wt_lo *= 0.40; }
+                            if is_ai && phys_max_pcp >= 2.0 { wp *= 0.40; }
+                            // Deduplicate Open-Meteo 1h-clipped NBM from heeler_ai base when direct S3 NBM is present
+                            if m == "ncep_nbm_conus" && has_non_nbm_om {
+                                if nbm_s3_hi_opt.is_some() { wt_hi = 0.0; }
+                                if nbm_s3_lo_opt.is_some() { wt_lo = 0.0; }
+                            }
+
+                            let mb_hi = adaptive.model_high_bias_f.get(m).copied().unwrap_or(0.0);
+                            let mb_lo = adaptive.model_low_bias_f.get(m).copied().unwrap_or(0.0);
+                            hi_raw_num += hf * wt_hi;
+                            lo_raw_num += lf * wt_lo;
+                            hi_num += (hf - mb_hi) * wt_hi;
+                            hi_den += wt_hi;
+                            lo_num += (lf - mb_lo) * wt_lo;
+                            lo_den += wt_lo;
+                            if let Some(p_val) = pop_opt {
+                                pop_num += p_val * wp;
+                                pop_den += wp;
+                            }
+                            pcp_num += pcp * wp;
+                            pcp_den += wp;
+                            let wt_meta = if wt_hi > 0.0 { wt_hi } else { 1.0 };
+                            if let Some(rv) = rh_opt {
+                                rh_num += rv * wt_meta;
+                                rh_den += wt_meta;
+                            }
+                            if let Some(wv) = wind_opt {
+                                wind_num += wv * wt_meta;
+                                wind_den += wt_meta;
+                            }
+                            if let Some(cv) = cloud_opt {
+                                cloud_num += cv.clamp(0.0, 100.0) * wt_meta;
+                                cloud_den += wt_meta;
+                            }
+                            if let Some(wc) = wcode_opt {
+                                *wcode_votes.entry(wc).or_insert(0.0) += wp;
                             }
                         }
 
                         if hi_den > 0.0 && lo_den > 0.0 {
-                            let ens_hi_raw = hi_raw_num / hi_den;
-                            let ens_lo_raw = lo_raw_num / lo_den;
-                            let ens_hi = hi_num / hi_den;
-                            let ens_lo = lo_num / lo_den;
+                            let ens_hi_om_raw = hi_raw_num / hi_den;
+                            let ens_lo_om_raw = lo_raw_num / lo_den;
+                            let ens_hi_om_deb = hi_num / hi_den;
+                            let ens_lo_om_deb = lo_num / lo_den;
+                            // Pre-blend Direct AWS S3 NBM v4.3 BEFORE ML-MOS/adaptive shifts (1-to-1 with ensemble.rs!)
+                            let w_nbm_base = if adaptive.sample_count < 15 { 0.48 } else { 0.42 };
+                            let nbm_hb = adaptive.model_high_bias_f.get("noaa_nbm_s3").copied().unwrap_or(0.0);
+                            let nbm_lb = adaptive.model_low_bias_f.get("noaa_nbm_s3").copied().unwrap_or(0.0);
+                            let (ens_hi_raw, ens_hi) = match nbm_s3_hi_opt {
+                                Some(nh) => (
+                                    ens_hi_om_raw * (1.0 - w_nbm_base) + nh * w_nbm_base,
+                                    ens_hi_om_deb * (1.0 - w_nbm_base) + (nh - nbm_hb) * w_nbm_base,
+                                ),
+                                None => (ens_hi_om_raw, ens_hi_om_deb),
+                            };
+                            let (ens_lo_raw, ens_lo) = match nbm_s3_lo_opt {
+                                Some(nl) => (
+                                    ens_lo_om_raw * (1.0 - w_nbm_base) + nl * w_nbm_base,
+                                    ens_lo_om_deb * (1.0 - w_nbm_base) + (nl - nbm_lb) * w_nbm_base,
+                                ),
+                                None => (ens_lo_om_raw, ens_lo_om_deb),
+                            };
                             let applied_online_hi_bias = ens_hi_raw - ens_hi;
                             let applied_online_lo_bias = ens_lo_raw - ens_lo;
                             let det_pop = if pop_den > 0.0 { pop_num / pop_den } else { 0.0 };
@@ -371,9 +424,9 @@ async fn log_head_to_head_forecasts(
 
                             let ml_adj = if let Some(mos) = ml_mos.filter(|m| m.is_active()) {
                                 let gfs_hi = gfs_hi_opt.unwrap_or(ens_hi_raw);
-                                let nbm_hi = nbm_hi_opt.unwrap_or(ens_hi_raw);
+                                let nbm_hi = nbm_s3_hi_opt.or(nbm_hi_opt).unwrap_or(ens_hi_raw);
                                 let gfs_lo = gfs_lo_opt.unwrap_or(ens_lo_raw);
-                                let nbm_lo = nbm_lo_opt.unwrap_or(ens_lo_raw);
+                                let nbm_lo = nbm_s3_lo_opt.or(nbm_lo_opt).unwrap_or(ens_lo_raw);
                                 let diff_hi = (nbm_hi - gfs_hi).clamp(-3.5, 3.5);
                                 let diff_lo = (nbm_lo - gfs_lo).clamp(-3.0, 3.0);
                                 let doy = chrono::NaiveDate::parse_from_str(target_date, "%Y-%m-%d")
@@ -426,60 +479,22 @@ async fn log_head_to_head_forecasts(
                                     ml_adj.low_delta_f,
                                 ))
                                 .min(heeler_hi);
+                            // Align ML-MOS PoP weight 1-to-1 with ensemble.rs (`0.65 / 0.35`)
                             let mut heeler_pop = ml_adj
                                 .calibrated_pop_pct
-                                .map(|p| 0.55 * det_pop + 0.45 * p)
+                                .map(|p| 0.65 * det_pop + 0.35 * p)
                                 .unwrap_or(det_pop)
                                 .clamp(0.0, 100.0);
-                            if let Some(ref nbm_d) = nbm_s3_snap
-                                .as_ref()
-                                .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, target_date))
-                            {
-                                let (b_hi, b_lo, b_pop) = blend_nbm_s3_daily(
-                                    heeler_hi,
-                                    heeler_lo,
-                                    heeler_pop,
-                                    nbm_d.as_ref(),
-                                    &adaptive,
-                                    d_idx,
-                                );
-                                heeler_hi = b_hi;
-                                heeler_lo = b_lo;
-                                heeler_pop = b_pop;
-                                if let (Some(nbm_hi), Some(nbm_lo)) = (nbm_d.tmax_f, nbm_d.tmin_f) {
-                                    cache.upsert_verification_forecast(
-                                        &loc.asos_station,
-                                        &loc.id,
-                                        target_date,
-                                        d_idx as i32,
-                                        "noaa_nbm_s3",
-                                        nbm_hi,
-                                        nbm_lo,
-                                        nbm_d.pop12_max_pct as f64,
-                                        nbm_d.qpf_in,
-                                    );
-                                    logged += 1;
-                                }
+                            if let Some(ref nbm_d) = nbm_s3_day {
+                                heeler_pop = (heeler_pop * 0.65 + (nbm_d.pop12_max_pct as f64) * 0.35).clamp(0.0, 100.0);
                             }
                             if let Some(aifs_d) = aifs_s3_snap
                                 .as_ref()
                                 .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, target_date))
                             {
                                 if let (Some(ah), Some(al)) = (aifs_d.tmax_f, aifs_d.tmin_f) {
-                                    cache.upsert_verification_forecast(
-                                        &loc.asos_station,
-                                        &loc.id,
-                                        target_date,
-                                        d_idx as i32,
-                                        "ecmwf_aifs_s3",
-                                        ah,
-                                        al,
-                                        -1.0,
-                                        aifs_d.qpf_in,
-                                    );
-                                    logged += 1;
                                     // Match ensemble.rs 1-to-1: never double-count AIFS when ecmwf_aifs025_single
-                                    // is already inside ENSEMBLE_MODELS (keep logging ecmwf_aifs_s3 independently!).
+                                    // is already inside ENSEMBLE_MODELS (standalone S3 logging runs below!).
                                     let aifs_in_om = daily
                                         .get("temperature_2m_max_ecmwf_aifs025_single")
                                         .and_then(|a| a.as_array())
@@ -505,6 +520,39 @@ async fn log_head_to_head_forecasts(
                                 heeler_pop,
                                 ens_pcp,
                             );
+                            // Persist true issued [p10, p90] bounds (blended with NBM S3 tails) + real sky/moisture predictors!
+                            let (mut h_lo_t, mut h_hi_t) = ml_adj
+                                .high_lo_tail_f
+                                .zip(ml_adj.high_hi_tail_f)
+                                .unwrap_or((3.2, 3.2));
+                            let (mut l_lo_t, mut l_hi_t) = ml_adj
+                                .low_lo_tail_f
+                                .zip(ml_adj.low_hi_tail_f)
+                                .unwrap_or((3.4, 3.4));
+                            if let Some(ref nbm_d) = nbm_s3_day {
+                                if let (Some(tm), Some(p10), Some(p90)) = (nbm_d.tmax_f, nbm_d.tmax_p10_f, nbm_d.tmax_p90_f) {
+                                    h_lo_t = (h_lo_t * 0.65 + (tm - p10).clamp(1.0, 7.5) * 0.35).clamp(1.0, 7.5);
+                                    h_hi_t = (h_hi_t * 0.65 + (p90 - tm).clamp(1.0, 7.5) * 0.35).clamp(1.0, 7.5);
+                                }
+                                if let (Some(tm), Some(p10), Some(p90)) = (nbm_d.tmin_f, nbm_d.tmin_p10_f, nbm_d.tmin_p90_f) {
+                                    l_lo_t = (l_lo_t * 0.65 + (tm - p10).clamp(1.0, 7.5) * 0.35).clamp(1.0, 7.5);
+                                    l_hi_t = (l_hi_t * 0.65 + (p90 - tm).clamp(1.0, 7.5) * 0.35).clamp(1.0, 7.5);
+                                }
+                            }
+                            cache.record_verification_intervals_and_meta(
+                                &loc.asos_station,
+                                target_date,
+                                d_idx as i32,
+                                "heeler_ai",
+                                Some((heeler_hi - h_lo_t).round()),
+                                Some((heeler_hi + h_hi_t).round()),
+                                Some((heeler_lo - l_lo_t).round()),
+                                Some((heeler_lo + l_hi_t).round()),
+                                Some(cloud_est),
+                                Some(rh_mean),
+                                Some(wind_mean),
+                                Some(dew_est),
+                            );
                             logged += 1;
                         }
                     }
@@ -518,9 +566,57 @@ async fn log_head_to_head_forecasts(
         warn!("Skipping Open-Meteo verification batch while 429 cooldown is active");
     }
 
-    // 2. Log Official NWS Day 1..3 forecasts for our 10 primary regional Arkansas ASOS anchors (head-to-head baseline!)
+    // 1b. Always log zero-quota Direct AWS S3 NOAA NBM v4.3 & ECMWF AIFS 0.25° for all 14 AR hubs
+    //     regardless of Open-Meteo 429 cooldown state so our verification scorecard has zero S3 gaps!
     let today_central = (Utc::now() + ChronoDuration::hours(central_utc_offset_hours(Utc::now())))
         .date_naive();
+    for loc in &hubs {
+        for d_idx in 1..=3i64 {
+            let target_date = (today_central + ChronoDuration::days(d_idx))
+                .format("%Y-%m-%d")
+                .to_string();
+            if let Some(nbm_d) = nbm_s3_snap
+                .as_ref()
+                .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, &target_date))
+            {
+                if let (Some(nbm_hi), Some(nbm_lo)) = (nbm_d.tmax_f, nbm_d.tmin_f) {
+                    cache.upsert_verification_forecast(
+                        &loc.asos_station,
+                        &loc.id,
+                        &target_date,
+                        d_idx as i32,
+                        "noaa_nbm_s3",
+                        nbm_hi,
+                        nbm_lo,
+                        nbm_d.pop12_max_pct as f64,
+                        nbm_d.qpf_in,
+                    );
+                    logged += 1;
+                }
+            }
+            if let Some(aifs_d) = aifs_s3_snap
+                .as_ref()
+                .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, &target_date))
+            {
+                if let (Some(ah), Some(al)) = (aifs_d.tmax_f, aifs_d.tmin_f) {
+                    cache.upsert_verification_forecast(
+                        &loc.asos_station,
+                        &loc.id,
+                        &target_date,
+                        d_idx as i32,
+                        "ecmwf_aifs_s3",
+                        ah,
+                        al,
+                        -1.0,
+                        aifs_d.qpf_in,
+                    );
+                    logged += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Log Official NWS Day 1..3 forecasts for our 10 primary regional Arkansas ASOS anchors (head-to-head baseline!)
     let nws_hubs: Vec<LocationSpec> = NWS_BASELINE_HUB_IDS
         .iter()
         .map(|id| find_location(Some(id)))
@@ -735,10 +831,18 @@ fn today_central_date_str() -> String {
         .to_string()
 }
 
+/// SPC Convective Day (12Z–12Z): 00:00–11:59 UTC belongs to the PREVIOUS convective date so
+/// overnight Arkansas severe outbreaks (00:00–05:59 CT) align 1-to-1 with NOAA SPC WCM reports!
+fn convective_day_date_str() -> String {
+    (Utc::now() - ChronoDuration::hours(12))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
 /// Logs Day 1 Severe probabilities (Tornado/Wind/Hail/Combined) for all tracked Arkansas hubs
 /// into `verification_storm_events` (zero extra API calls; piggybacks on Day 1 Severe map).
 pub fn log_day1_severe_predictions(cache: &CacheStore, points: &[SeverePoint]) {
-    let target_date = today_central_date_str();
+    let target_date = convective_day_date_str();
     for pt in points {
         if !VERIFICATION_HUB_IDS.contains(&pt.id.as_str()) {
             continue;

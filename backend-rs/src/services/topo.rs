@@ -123,6 +123,12 @@ impl DemGrid {
 
 static DEM_GRID: OnceLock<Option<DemGrid>> = OnceLock::new();
 
+/// Explicitly initializes the 1 km USGS Arkansas DEM grid at server startup from `cfg.data_dir`
+/// BEFORE background station QC workers call `lookup_point_topo("data", ...)`, preventing OnceLock poisoning!
+pub fn init_dem(data_dir: &str) {
+    let _ = global_dem(data_dir);
+}
+
 fn global_dem(data_dir: &str) -> Option<&'static DemGrid> {
     DEM_GRID
         .get_or_init(|| {

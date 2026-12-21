@@ -221,8 +221,9 @@ impl GoesResponse {
         };
 
         // Case 1: Stubborn overcast / valley fog / thick stratus where model expects mostly sunny
-        // Guard against winter snowpack false positives by requiring IR <= -5°C OR daytime negative BTD stratus signature
-        let not_clear_snowpack = pt.ir_c <= -5.0 || is_fog_or_stratus;
+        // Guard against winter snowpack false positives: snowpack sits near -5°C..+2°C with weak BTD,
+        // whereas warm-season stratus (>= +4°C), cold clouds (<= -5°C), or negative-BTD liquid fog are real clouds!
+        let not_clear_snowpack = pt.ir_c <= -5.0 || pt.ir_c >= 4.0 || is_fog_or_stratus;
         if pt.cloud_pct >= 72.0 && model_cloud_pct <= 45.0 && not_clear_snowpack {
             let gap = ((pt.cloud_pct - model_cloud_pct) / 60.0).clamp(0.5, 1.0);
             let boost = if is_fog_or_stratus || pt.vis_albedo >= 0.45 {
@@ -385,6 +386,8 @@ impl GoesResponse {
             || c == "sunny"
         {
             10.0
+        } else if c == "fair" || c.contains("fair ") {
+            15.0
         } else if c.contains("mostly sunny") || c.contains("mostly clear") || c.contains("mainly clear") {
             25.0
         } else if c.contains("partly") {
@@ -581,7 +584,8 @@ mod tests {
 
     #[test]
     fn daytime_stubborn_fog_cools_and_night_is_gated_zero() {
-        let fog_day = sample_goes(true, 35.0, 90.0, 3.2, 0.55, 0);
+        // Daytime sunlit liquid fog/stratus has NEGATIVE BTD (T13 - T7 < 0 due to 3.9 µm solar reflection)
+        let fog_day = sample_goes(true, 35.0, 90.0, -3.8, 0.55, 0);
         let nudge = fog_day.daytime_cloud_temp_nudge_f(35.07, -91.88, 20.0);
         assert!(nudge <= -2.0 && nudge >= -2.5, "expected ~-2.5°F cool nudge, got {}", nudge);
 

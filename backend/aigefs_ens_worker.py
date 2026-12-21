@@ -40,8 +40,9 @@ CT = ZoneInfo("America/Chicago")
 # Control mem000 + 15 evenly spaced perturbed members across 1..30 (16 members total)
 MEMBERS = [f"mem{m:03d}" for m in [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30]]
 
-# Days 6–14 (f120..f336, 12h steps for 2m Tmax/Tmin & APCP)
-STEPS = list(range(120, 342, 12))
+# Days 6–14 (f120..f336): consecutive 6-hourly steps for true 4x6h APCP daily sum (zero 2x aliasing!)
+# and 12Z/18Z/00Z 2m temperatures (zero diurnal-phase clipping across 00Z/06Z/12Z/18Z cycles!).
+STEPS = list(range(120, 342, 6))
 
 
 def discover_latest_aigefs_cycle(sess) -> Tuple[dt.datetime, str, str]:
@@ -63,7 +64,7 @@ def discover_latest_aigefs_cycle(sess) -> Tuple[dt.datetime, str, str]:
     raise RuntimeError("No complete NOAA EAGLE AIGEFS 0.25° cycle (through f336) found on AWS S3")
 
 
-def parse_aigefs_idx(text: str) -> Dict[str, Tuple[int, Optional[int]]]:
+def parse_aigefs_idx(text: str, want_t2m: bool = True) -> Dict[str, Tuple[int, Optional[int]]]:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     parsed = []
     for ln in lines:
@@ -77,11 +78,14 @@ def parse_aigefs_idx(text: str) -> Dict[str, Tuple[int, Optional[int]]]:
         parsed.append((off, parts[3], parts[4], parts[5]))
 
     out: Dict[str, Tuple[int, Optional[int]]] = {}
-    for i, (off, var, lvl, _fcst) in enumerate(parsed):
+    for i, (off, var, lvl, fcst) in enumerate(parsed):
         end_off = parsed[i + 1][0] - 1 if i + 1 < len(parsed) else None
-        if var == "TMP" and "2 m above ground" in lvl and "t2m" not in out:
+        if want_t2m and var == "TMP" and "2 m above ground" in lvl and "t2m" not in out:
             out["t2m"] = (off, end_off)
         elif var == "APCP" and "surface" in lvl and "apcp" not in out:
+            # Prefer 6h APCP bucket over multi-day cumulative if both appear
+            if "0-" in fcst and "0-6" not in fcst:
+                continue
             out["apcp"] = (off, end_off)
     return out
 
@@ -101,10 +105,12 @@ def main() -> None:
     def _fetch_idx(pair: Tuple[str, int]):
         mem, step = pair
         grib_url = f"{prefix}/{mem}/model/atmos/grib2/aigefs.t{hh}z.sfc.f{step:03d}.grib2"
+        # Fetch t2m at 12Z/18Z/00Z (dawn low + midday/evening highs) and APCP at ALL 4 daily 6h steps
+        want_t2m = ((cyc_dt.hour + step) % 24) in (0, 12, 18)
         try:
             r = sess.get(grib_url + ".idx", timeout=10)
             if r.status_code == 200:
-                return mem, step, grib_url, parse_aigefs_idx(r.text)
+                return mem, step, grib_url, parse_aigefs_idx(r.text, want_t2m=want_t2m)
         except Exception:
             pass
         return mem, step, grib_url, {}
@@ -166,22 +172,28 @@ def main() -> None:
                 if p_arr is not None:
                     p_mm = float(p_arr[hi])
                     if math.isfinite(p_mm) and p_mm >= 0.0:
-                        # Each sampled step is a 6h APCP bucket at 12h cadence -> scale 2x to approximate full 24h sum
-                        mem_day_qpf[d_iso] = mem_day_qpf.get(d_iso, 0.0) + (p_mm / 25.4) * 2.0
-                        mem_day_qpf_n[d_iso] = mem_day_qpf_n.get(d_iso, 0) + 1
+                        # True consecutive 6h APCP buckets (zero 2x aliasing!) attributed to 6h midpoint in CT
+                        qpf_iso = (cyc_dt + dt.timedelta(hours=step - 3)).astimezone(CT).strftime("%Y-%m-%d")
+                        mem_day_qpf[qpf_iso] = mem_day_qpf.get(qpf_iso, 0.0) + (p_mm / 25.4)
+                        mem_day_qpf_n[qpf_iso] = mem_day_qpf_n.get(qpf_iso, 0) + 1
 
             for d_iso, tlist in mem_day_temps.items():
                 if not tlist:
                     continue
                 b = day_buckets.setdefault(d_iso, {"highs": [], "lows": [], "qpf": []})
-                if len(tlist) >= 2:
+                if len(tlist) >= 3:
+                    b["highs"].append(max(tlist) + 1.1)
+                    b["lows"].append(min(tlist) - 0.7)
+                elif len(tlist) == 2:
                     b["highs"].append(max(tlist) + 1.6)
-                    b["lows"].append(min(tlist) - 1.4)
+                    b["lows"].append(min(tlist) - 1.2)
                 else:
                     b["highs"].append(tlist[0] + 4.0)
                     b["lows"].append(tlist[0] - 4.0)
-                if mem_day_qpf_n.get(d_iso, 0) >= 1:
-                    b["qpf"].append(mem_day_qpf[d_iso])
+                n_q = mem_day_qpf_n.get(d_iso, 0)
+                if n_q >= 3:
+                    # Normalize only slightly if 1 of 4 buckets was dropped
+                    b["qpf"].append(mem_day_qpf[d_iso] * (4.0 / float(n_q)))
 
         rows = []
         for d_iso in sorted(day_buckets.keys()):
@@ -217,7 +229,7 @@ def main() -> None:
         "elapsed_ms": int(round((time.time() - t0) * 1000)),
         "cities": cities_out,
     }
-    print(json.dumps(out))
+    print(json.dumps(out, allow_nan=False))
 
 
 if __name__ == "__main__":

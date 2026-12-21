@@ -2018,7 +2018,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
               Our Day 1–3 &amp; Day 4–8 severe probabilities, <strong>0–5 Risk Levels</strong> (aligned apples-to-apples with
               March 2026 NOAA SPC CIG1–3 &amp; 75%/90% wind tiers), and pink dash-dot <strong>Heeler Sig</strong> contours
               are powered by our <strong>population-debiased 5-window diurnal + nocturnal 06Z/09Z HRRR + 4-year MRMS Radar Severe ML v4</strong>{' '}
-              (9/9 heads promoted on unseen 2025 AR weather: <strong>0.973 Tornado · 0.986 EF2+ Sig Tornado · 0.916 Wind · 0.940 ≥75 mph Sig Wind · 0.931 LSR Hail · 0.970 LSR ≥2&quot; Sig Hail · 0.922 Mesocyclone</strong>)
+              (9/9 heads promoted on unseen 2025 AR weather: <strong>0.973 Tornado · 0.986 EF2+ Sig Tornado · 0.915 Wind · 0.945 ≥75 mph Sig Wind · 0.931 LSR Hail · 0.969 LSR ≥2&quot; Sig Hail · 0.922 Mesocyclone · 0.923 Combined</strong>)
               plus our dedicated <strong>Operational GEFS v12 Days 4–8 ML</strong> (unseen 2025 AUC <strong>0.852 / LSR 0.870 / BSS +0.127</strong>),
               fused with exact 0–3 km <strong>SHERBS3 + MOSH</strong> forcing, live 2-min <strong>ProbSevere v3</strong>, 3 km REFS,
               Dual-Pol <strong>3D ZDR Column Depth</strong> &amp; <strong>R(A) Rain Rate</strong>, and nightly verification across <strong>32 Arkansas ASOS/AWOS hubs</strong>.

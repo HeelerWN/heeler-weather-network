@@ -97,13 +97,19 @@ pub fn check_or_err(provider: &str) -> Result<()> {
 }
 
 pub fn trip_cooldown(provider: &str, secs: i64) {
+    let now = Utc::now().timestamp();
     let clamped = secs.clamp(60, 21600);
-    let expires_at = Utc::now().timestamp() + clamped;
+    let candidate_exp = now + clamped;
+    // Never shorten an already-active longer cooldown (e.g. a 6h Retry-After must not be overwritten by a 1h fallback!)
+    let mut final_exp = candidate_exp;
     if let Ok(mut guard) = mem_map().lock() {
-        guard.insert(provider.to_string(), expires_at);
+        let existing_exp = guard.get(provider).copied().unwrap_or(0);
+        final_exp = existing_exp.max(candidate_exp);
+        guard.insert(provider.to_string(), final_exp);
     }
+    let final_ttl = (final_exp - now).clamp(60, 21600);
     if let Some(cache) = STORE.get() {
-        cache.set(&cache_key_for(provider), &expires_at, clamped);
+        cache.set(&cache_key_for(provider), &final_exp, final_ttl);
     }
 }
 
@@ -157,6 +163,16 @@ mod tests {
         assert_eq!(parse_retry_after_value(Some("999999"), 900, 21600), 21600);
         assert_eq!(parse_retry_after_value(Some("5"), 900, 21600), 60);
         assert_eq!(parse_retry_after_value(None, 600, 7200), 600);
+    }
+
+    #[test]
+    fn trip_cooldown_never_shortens_longer_existing_window() {
+        let prov = "test_max_preserve_provider";
+        trip_cooldown(prov, 7200);
+        let rem1 = remaining_cooldown_secs(prov).unwrap_or(0);
+        trip_cooldown(prov, 600);
+        let rem2 = remaining_cooldown_secs(prov).unwrap_or(0);
+        assert!(rem2 >= rem1 - 5 && rem2 >= 7000, "shorter cooldown must not overwrite longer window: {} -> {}", rem1, rem2);
     }
 
     #[test]

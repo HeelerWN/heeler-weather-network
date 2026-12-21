@@ -317,7 +317,7 @@ def fetch_nocturnal_hrrr_month(sess: requests.Session, hub_idxs: np.ndarray, yea
             max_sh06 = 0.0
             max_dew = -99.0
             max_gust = 0.0
-            min_frz = 16000.0
+            min_frz = 22000.0
             noc_pcp_sum = 0.0
 
             for fh in noc_fhs:
@@ -338,17 +338,18 @@ def fetch_nocturnal_hrrr_month(sess: requests.Session, hub_idxs: np.ndarray, yea
                 u10, v10 = _v("u10"), _v("v10")
                 llj_kt = math.hypot(u850, v850) * MS_TO_KT
                 sh01_kt = math.hypot(u850 - u10, v850 - v10) * MS_TO_KT
-                # Veering cross-product proxy matching train_severe_ml_arkansas.py 1-to-1
-                veer_srh = max(0.0, (u10 * v850 - v10 * u850)) * (MS_TO_KT ** 2) / 50.0
+                # Veering cross-product proxy matching train_severe_ml_arkansas.py:412 & main.rs:3473 1-to-1!
+                # Positive for clockwise directional veering (southerly 10m -> westerly/SW 850mb) in kt^2.
+                veer_srh = max(0.0, (v10 * u850 - u10 * v850)) * (MS_TO_KT ** 2)
                 dpt_k = _v("dpt", 273.15)
                 dew_f = (dpt_k - 273.15) * 9.0 / 5.0 + 32.0 if dpt_k > 150.0 else 32.0
                 gust_mph = max(0.0, _v("gust") * MS_TO_MPH)
                 frz_m = _v("frz", 3500.0)
-                frz_ft = max(0.0, min(20000.0, frz_m * 3.28084)) if frz_m > 0.0 else 12000.0
+                frz_ft = max(0.0, min(22000.0, frz_m * 3.28084)) if frz_m > 0.0 else 12000.0
                 pcp_in = max(0.0, _v("apcp1h") / 25.4)
                 noc_pcp_sum += pcp_in * 3.0  # 3h window proxy around each 3h nocturnal step
 
-                sc = eval_physics_hour(cape, cin, sh06_kt, dew_f, pcp_in * 3.0)
+                sc = eval_physics_hour(cape, cin, sh06_kt, dew_f, pcp_in)
                 max_cape = max(max_cape, cape)
                 max_sh06 = max(max_sh06, sh06_kt)
                 max_dew = max(max_dew, dew_f)

@@ -152,7 +152,6 @@ impl NowcastResponse {
             .unwrap_or(0.0);
         let mut fut_max = 0.0_f64;
         let mut first_arrival_min: Option<i32> = None;
-        let mut local_2h_qpf = 0.0_f64;
         for step in [15, 30, 45, 60, 75, 90, 105, 120] {
             let dbz_layer = format!("f:{:03}:dbz", step);
             if let Some((mx, _, _)) = b.sample_neighborhood_stats(&dbz_layer, lat, lon, 40.0, 20.0) {
@@ -169,12 +168,15 @@ impl NowcastResponse {
                     }
                 }
             }
-            let qpf_layer = format!("f:{:03}:qpf_in", step);
-            if let Some((qmx, _, _)) = b.sample_neighborhood_stats(&qpf_layer, lat, lon, 25.0, 0.01)
-            {
-                local_2h_qpf += qmx.max(0.0);
-            }
         }
+        // True Eulerian cell-wise accumulation peak (`max_x sum_t`, NOT `sum_t max_x` which inflates moving storms 3-5x!)
+        let qpf_layers = [
+            "f:015:qpf_in", "f:030:qpf_in", "f:045:qpf_in", "f:060:qpf_in",
+            "f:075:qpf_in", "f:090:qpf_in", "f:105:qpf_in", "f:120:qpf_in",
+        ];
+        let local_2h_qpf = b
+            .sample_neighborhood_sum_max(&qpf_layers, lat, lon, 25.0)
+            .unwrap_or(0.0);
         if cur_max < 28.0 && fut_max < 28.0 {
             return None;
         }
@@ -259,8 +261,10 @@ pub fn sample_nowcast_hourly_window(
     let mut qpf_sum = 0.0_f64;
     let mut step_hits = 0usize;
 
+    // Strict half-open `[start_min - 7, end_min - 7)` window: maps exactly 4 non-overlapping 15-min steps
+    // per 60-min hour (e.g. [0,15,30,45] then [60,75,90,105]) with ZERO boundary double-counting at +60m!
     for step in [0, 15, 30, 45, 60, 75, 90, 105, 120] {
-        if step < start_min - 7 || step > end_min + 7 {
+        if step < start_min - 7 || step >= end_min - 7 {
             continue;
         }
         let dbz_layer = format!("f:{:03}:dbz", step);
@@ -315,6 +319,38 @@ pub fn sample_nowcast_hourly_window(
         storm_nep: max_nep_storm,
         lead_mid_min,
     })
+}
+
+/// Samples live 0–2 hr Dual-Pol calibrated radar nowcast total QPF (`(point_2h_in, nbr_20km_max_2h_in)`)
+/// from `nowcast_ar128.bin` for seamless IMPROVER fusion into `/api/precip` (`1d` rain/all timeframe).
+pub fn sample_nowcast_2h_qpf_point(lat: f64, lon: f64) -> Option<(f64, f64)> {
+    let b = crate::services::ar_rasters::load_raster_bundle("nowcast_ar128.bin")?;
+    let scan_ts = chrono::DateTime::parse_from_rfc3339(&b.timestamp_utc)
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    let age_min = (chrono::Utc::now() - scan_ts).num_minutes();
+    if !(-5..=25).contains(&age_min) {
+        return None;
+    }
+    let layers = [
+        "f:015:qpf_in", "f:030:qpf_in", "f:045:qpf_in", "f:060:qpf_in",
+        "f:075:qpf_in", "f:090:qpf_in", "f:105:qpf_in", "f:120:qpf_in",
+    ];
+    let mut pt_sum = 0.0_f64;
+    let mut any = false;
+    for l in &layers {
+        if let Some(q) = b.sample_bilinear(l, lat, lon) {
+            pt_sum += q.max(0.0);
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let nbr_max = b
+        .sample_neighborhood_sum_max(&layers, lat, lon, 20.0)
+        .unwrap_or(pt_sum);
+    Some((pt_sum.clamp(0.0, 6.0), nbr_max.clamp(0.0, 6.0)))
 }
 
 /// IMPROVER / PySTEPS smooth cosine blending weight between radar nowcast (1.0) and NWP (0.0)

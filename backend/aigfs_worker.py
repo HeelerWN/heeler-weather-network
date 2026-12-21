@@ -35,11 +35,9 @@ from ar_hubs import (
 S3_BASE = "https://noaa-nws-graphcastgfs-pds.s3.amazonaws.com"
 CT = ZoneInfo("America/Chicago")
 
-# 6-hourly through Day 4, 12-hourly Days 5–14
-SFC_STEPS = (
-    list(range(6, 97, 6))       # f006..f096 (Days 1–4)
-    + list(range(108, 337, 12)) # f108..f336 (Days 5–14)
-)
+# True consecutive 6-hourly steps across ALL 14 days (f006..f336): eliminates BOTH 2x APCP
+# convective aliasing AND 12h diurnal-phase clipping for a single deterministic member (~4-5s total!).
+SFC_STEPS = list(range(6, 337, 6))
 PRES_STEPS = list(range(24, 337, 24))  # Daily 500 hPa height & 850 hPa temp
 
 
@@ -191,9 +189,8 @@ def main() -> None:
             v10 = _g("v10") or 0.0
             w_mph = math.hypot(u10, v10) * 2.23694
             apcp_mm = _g("apcp")
-            # For 12h steps past f096, scale 6-hr APCP cleanly by 2x to approximate 12h accumulation
-            span_mult = 2.0 if step > 96 else 1.0
-            step_qpf_in = (max(0.0, apcp_mm) * span_mult / 25.4) if apcp_mm is not None else 0.0
+            # True consecutive 6-hour APCP buckets (zero 2x aliasing!) attributed to 6h midpoint in CT
+            step_qpf_in = (max(0.0, apcp_mm) / 25.4) if apcp_mm is not None else 0.0
 
             gh500 = _g("gh500")
             gh500_dam = round(gh500 / 10.0, 1) if gh500 is not None else None
@@ -202,6 +199,7 @@ def main() -> None:
 
             valid_ct = (cyc_dt + dt.timedelta(hours=step)).astimezone(CT)
             d_iso = valid_ct.strftime("%Y-%m-%d")
+            qpf_iso = (cyc_dt + dt.timedelta(hours=step - 3)).astimezone(CT).strftime("%Y-%m-%d")
             b = day_map.setdefault(
                 d_iso,
                 {"date": d_iso, "temps": [], "dews": [], "qpf_in": 0.0, "wind_max_mph": 0.0, "gh500_dam": None, "t850_c": None},
@@ -209,7 +207,11 @@ def main() -> None:
             b["temps"].append(t_f)
             if d_f is not None:
                 b["dews"].append(d_f)
-            b["qpf_in"] += step_qpf_in
+            qb = day_map.setdefault(
+                qpf_iso,
+                {"date": qpf_iso, "temps": [], "dews": [], "qpf_in": 0.0, "wind_max_mph": 0.0, "gh500_dam": None, "t850_c": None},
+            )
+            qb["qpf_in"] += step_qpf_in
             b["wind_max_mph"] = max(b["wind_max_mph"], w_mph)
             if gh500_dam is not None:
                 b["gh500_dam"] = gh500_dam
@@ -219,10 +221,10 @@ def main() -> None:
         rows = []
         for d_iso in sorted(day_map.keys()):
             b = day_map[d_iso]
-            if len(b["temps"]) < 2:
+            if len(b["temps"]) < 3:
                 continue
-            tmax = max(b["temps"]) + (1.1 if len(b["temps"]) >= 3 else 1.6)
-            tmin = min(b["temps"]) - (0.9 if len(b["temps"]) >= 3 else 1.4)
+            tmax = max(b["temps"]) + 1.0
+            tmin = min(b["temps"]) - 0.7
             rows.append(
                 {
                     "date": d_iso,
@@ -244,7 +246,7 @@ def main() -> None:
         "elapsed_ms": int(round((time.time() - t0) * 1000)),
         "cities": cities_out,
     }
-    print(json.dumps(out))
+    print(json.dumps(out, allow_nan=False))
 
 
 if __name__ == "__main__":

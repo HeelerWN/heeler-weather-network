@@ -295,6 +295,13 @@ impl SevereMlEngine {
         self.bundle.as_ref().map(|b| b.enabled).unwrap_or(false)
     }
 
+    pub fn has_gefs_d48(&self) -> bool {
+        self.gefs_d48
+            .as_ref()
+            .map(|g| g.enabled && g.model.enabled)
+            .unwrap_or(false)
+    }
+
     /// Evaluates true operational GEFS Days 4–8 severe probability (Hill et al. 2023; Clark et al. 2025)
     /// directly on the 21-feature `geavg` + `gespr` + ~180 km neighborhood vector from `gefs_d48_worker.py`.
     pub fn predict_gefs_day48(&self, feats: &[f64]) -> Option<f64> {
