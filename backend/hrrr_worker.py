@@ -117,6 +117,10 @@ def select_hrrr_records(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, An
             wanted.setdefault("apcp", e)
         elif v == "PRES" and lvl == "surface":
             wanted.setdefault("pres", e)
+        elif v == "SNOD" and lvl == "surface":
+            wanted.setdefault("snod", e)
+        elif v == "MSTAV" and "underground" in lvl:
+            wanted.setdefault("mstav", e)
     return wanted
 
 
@@ -221,6 +225,10 @@ def main() -> None:
     ar_top_stp_city: Optional[str] = None
     ar_top_smoke_city: Optional[str] = None
     ar_winter_cities: List[str] = []
+    ar_max_snow_depth_in = 0.0
+    ar_top_snow_city: Optional[str] = None
+    ar_min_soil_moist_pct = 100.0
+    ar_driest_soil_city: Optional[str] = None
 
     for hi, (hub_id, hub_name, _lat, _lon, in_ar) in enumerate(AR_HUBS):
         best_stp = 0.0
@@ -239,6 +247,18 @@ def main() -> None:
         has_sleet = False
         has_frzr = False
         has_rain = False
+        init_snod_in = 0.0
+        init_soil_pct: Optional[float] = None
+        first_fh = sorted(grid_vals.keys())[0]
+        if "snod" in grid_vals[first_fh]:
+            sv = float(grid_vals[first_fh]["snod"][hi])
+            if math.isfinite(sv) and sv >= 0.0:
+                init_snod_in = sv * 39.3701
+        if "mstav" in grid_vals[first_fh]:
+            mv = float(grid_vals[first_fh]["mstav"][hi])
+            # Reject water-masked cells (0.0% or >= 99.5%) so river hubs like West Memphis never false-trigger drought!
+            if math.isfinite(mv) and 1.5 <= mv <= 99.0:
+                init_soil_pct = mv
 
         for fh in sorted(grid_vals.keys()):
             fm = grid_vals[fh]
@@ -322,6 +342,8 @@ def main() -> None:
             "refc_dbz": round(best_refc, 1),
             "smoke_ugm3": round(peak_smoke_ugm3, 1),
             "winter_ptype": winter_ptype,
+            "snow_depth_in": round(init_snod_in, 2),
+            "soil_moisture_pct": round(init_soil_pct, 1) if init_soil_pct is not None else None,
         }
 
         # Build 3 km hourly surface timeline (TMP/DPT/WIND/WDIR/CLOUD/QPF/PRES) interpolated onto 1h CT grid
@@ -405,6 +427,12 @@ def main() -> None:
                 ar_top_smoke_city = hub_name
             if winter_ptype in ("Freezing Rain", "Sleet", "Snow"):
                 ar_winter_cities.append(f"{hub_name} ({winter_ptype})")
+            if init_snod_in > ar_max_snow_depth_in:
+                ar_max_snow_depth_in = init_snod_in
+                ar_top_snow_city = hub_name
+            if init_soil_pct is not None and init_soil_pct < ar_min_soil_moist_pct:
+                ar_min_soil_moist_pct = init_soil_pct
+                ar_driest_soil_city = hub_name
 
     out = {
         "cycle_utc": cyc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -426,6 +454,10 @@ def main() -> None:
             "smoke_ugm3": round(ar_peak_smoke, 1),
             "top_smoke_city": ar_top_smoke_city if ar_peak_smoke >= 15.0 else None,
             "winter_cities": ar_winter_cities[:8],
+            "max_snow_depth_in": round(ar_max_snow_depth_in, 2),
+            "top_snow_city": ar_top_snow_city if ar_max_snow_depth_in >= 0.5 else None,
+            "min_soil_moisture_pct": round(ar_min_soil_moist_pct, 1) if ar_min_soil_moist_pct < 100.0 else None,
+            "driest_soil_city": ar_driest_soil_city if ar_min_soil_moist_pct <= 25.0 else None,
         },
         "cities": cities_out,
         "hourly": hourly_out,

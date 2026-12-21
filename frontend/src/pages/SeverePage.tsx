@@ -2222,7 +2222,7 @@ export function SeverePage({
         <ForecastLoadingCard
           accent="rose"
           title={`Preparing Day ${outlookDay} Severe Weather Outlook across Arkansas...`}
-          detail="Analyzing official NOAA SPC convective outlooks, Mesoscale Discussions, UCAR GFS/RAP CAPE & helicity, 3 km NOAA REFS supercell rotation swaths, and local AI severe discussion..."
+          detail="Analyzing official NOAA SPC convective outlooks, Mesoscale Discussions, direct 3 km HRRR &amp; RRFS storm-scale fields, 15-minute HRRR arrival timing, ECMWF upper-air LLJ/lapse rates, 3 km NOAA REFS rotation swaths, live 1 km MRMS MESH/AzShear, and local AI severe discussion..."
         />
       ) : data ? (
           <>

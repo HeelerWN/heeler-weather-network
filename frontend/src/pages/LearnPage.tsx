@@ -864,6 +864,36 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'Heeler Weather Network’s custom 4-year Arkansas LightGBM bias-correction & quantile uncertainty engine trained on 321,141 hourly Arkansas METARs and 1 km USGS terrain data. It sharpens daily High/Low temperatures, calibrates p10/p90 forecast range widths, refines hourly temps, dewpoints/RH, and wind gusts, and improves Arkansas winter freezing-rain/sleet/snow classification.',
   },
   {
+    term: 'Front-Aware Kalman Bias Filter (0–12 hr)',
+    tag: 'Forecast',
+    definition:
+      'A short-range assimilation filter that blends live station temperature error smoothly across the next 12 hours using exponential decay — and automatically resets to 15% whenever a modeled cold front, wind shift (≥ 60°), or pressure jump approaches so pre-frontal warmth never contaminates post-frontal temperatures.',
+  },
+  {
+    term: 'Warm Nose (925/850/700 hPa Freezing Rain vs. Sleet)',
+    tag: 'Winter',
+    definition:
+      'A layer of above-freezing air aloft overriding sub-freezing air at the surface — the classic Arkansas Fall Line ice-storm setup. Heeler pulls 925/850/700 hPa temperatures directly from ECMWF IFS 0.25° Open Data and KLZK/KSGF/KSHV weather balloons to distinguish Freezing Rain (shallow cold air) from Sleet (deep refreezing layer) and Snow (sub-freezing column).',
+  },
+  {
+    term: 'Snowpack Albedo & Dry-Soil Bust Physics',
+    tag: 'Forecast',
+    definition:
+      'Two of Arkansas’s biggest forecast bust traps: fresh snowpack (≥ 1") reflects sunlight and radiates heat fiercely on calm clear nights (dropping valley lows 3–7°F below raw models), while dry topsoil during April–October flash droughts diverts solar energy from evaporation into sensible heat (pushing sunny highs 1.5–3°F hotter). Heeler ingests live 3 km HRRR & RRFS snow depth (SNOD) and topsoil moisture (MSTAV/SOILW) to correct both automatically.',
+  },
+  {
+    term: '15-Minute HRRR Sub-Hourly Storm Tracker',
+    tag: 'Severe',
+    definition:
+      'Direct AWS S3 extraction of NOAA HRRR 3 km wrfsubhf 15-minute slices (+15m to +6h) tracking composite reflectivity, surface gusts, 15-minute rainfall bursts, and sharp outflow temperature drops so squall lines and supercells get 15-minute arrival and clearing windows instead of coarse hourly estimates.',
+  },
+  {
+    term: 'NOAA RRFS 3 km & ECMWF AIFS 0.25°',
+    tag: 'Forecast',
+    definition:
+      'Next-generation zero-quota operational guidance ingested directly via GRIB2 byte ranges: NOAA RRFS 3 km CONUS is NOAA’s next-generation storm-scale replacement for HRRR/NAM-Nest (anchoring Days 0–2 alongside NBM v4.3 and HRRR), while ECMWF AIFS 0.25° is the European Centre’s Graph-Neural-Network AI model anchoring Days 2–7 synoptic trends.',
+  },
+  {
     term: 'PoP (Probability of Precipitation)',
     tag: 'Forecast',
     definition:
@@ -1648,9 +1678,35 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
               <strong>heeler-met:14b-v4</strong> primary across 4× parallel GPU slots + dedicated{' '}
               <strong>heeler-met-surge:7b-v2</strong> across 4× overflow slots for severe weather traffic spikes), QLoRA-trained
               across all 9 live Arkansas forecast tasks, all 6 bordering NWS offices, SPC discussions, and live weather balloon
-              soundings — backed by 5 direct AWS S3 feeds (NOAA NBM v4.3 daily+hourly, HRRR 3 km storm+hourly, ECMWF IFS 0.25°
-              upper-air warm-nose/LLJ/PWAT, RTMA 2.5 km &amp; NSSL MRMS 1 km severe radar), front-aware Kalman filtering, and our
-              42-playbook Arkansas Meteorology, Seasonal ENSO &amp; Space Weather RAG.
+              soundings — backed by 8 direct zero-quota operational GRIB2 feeds and our 42-playbook Arkansas Meteorology,
+              Seasonal ENSO &amp; Space Weather RAG.
+            </p>
+          </div>
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
+            <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              5. 8 Direct Zero-Quota Operational GRIB2 Feeds
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              Instead of relying on snapped third-party APIs, Heeler downloads exact GRIB2 byte ranges directly from NOAA
+              AWS Open Data, NOMADS &amp; ECMWF Open Data: <strong>NOAA NBM v4.3 2.5 km</strong> (true 12h continuous
+              TMAX/TMIN + hourly 0–36h curves), <strong>NOAA HRRR 3 km</strong> (hourly surface, STP/SRH, smoke, snowpack
+              &amp; soil moisture), <strong>15-Minute HRRR Sub-Hourly</strong> storm arrival,{' '}
+              <strong>Operational NOAA RRFS 3 km CONUS</strong>, <strong>ECMWF IFS 0.25°</strong> upper-air
+              warm-nose/850 hPa LLJ/PWAT, <strong>ECMWF AIFS 0.25°</strong> Graph-NN AI (Days 2–7),{' '}
+              <strong>NOAA RTMA 2.5 km</strong> terrain analysis, and 2-minute <strong>NSSL MRMS 1 km Severe</strong>.
+            </p>
+          </div>
+          <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
+            <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
+              6. Arkansas Bust-Protection Physics &amp; 32-Hub Verification
+            </div>
+            <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
+              Every forecast applies <strong>1 km USGS DEM elevation &amp; cold-drainage downscaling</strong>,{' '}
+              <strong>post-snowpack radiative cooling</strong>, <strong>warm-season flash-drought dry-soil heating</strong>,
+              a <strong>front-aware 0–12 hr Kalman bias filter</strong> (resetting cleanly across cold fronts), and{' '}
+              <strong>Hierarchical Empirical Bayes per-station bias correction</strong> continuously verified across{' '}
+              <strong>32 Arkansas ASOS/AWOS hubs</strong>, 143+ live ASOS/ARDOT RWIS stations, 1 km MRMS QPE/MESH/AzShear,
+              and official SPC storm reports.
             </p>
           </div>
         </div>

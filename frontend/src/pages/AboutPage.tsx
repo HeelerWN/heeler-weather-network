@@ -92,22 +92,29 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
           </p>
           <ul className="list-disc pl-5 space-y-1.5 text-xs sm:text-sm">
             <li>
-              <strong>10-Model Physics &amp; Dual-AI Blending + 5 Direct AWS S3 Feeds:</strong> Combines 10 global &amp;
-              storm-scale models (NOAA NBM 2.5km, standalone NOAA HRRR 3km, NOAA RRFS 3km, ECMWF IFS 9km, ECMWF AIFS AI,
-              NOAA GFS, DWD ICON, CMC RDPS+GEM, UK Met Office PoP/Precip &amp; NOAA AI-GFS Days 4–7) anchored by direct
-              zero-quota AWS S3 <strong>NOAA NBM v4.3 2.5 km (12h continuous TMAX/TMIN + hourly 2.5 km curves)</strong>,{' '}
-              <strong>NOAA HRRR 3 km hourly surface/storm</strong>, and <strong>ECMWF IFS 0.25° upper-air warm-nose/LLJ/PWAT</strong>{' '}
-              profiles, plus hierarchical per-station Empirical Bayes bias correction, 1 km DEM forecast-grid downscaling,
-              front-aware 0–12 hr Kalman bias persistence, 182–203 member 4-center ensembles, and custom 4-year Arkansas{' '}
-              <strong>Quantile ML-MOS v4</strong> calibration (calibrated p10/p50/p90 uncertainty ranges + 30-day automatic holdout-gated retrainer).
+              <strong>10-Model Physics &amp; Dual-AI Blending + 8 Direct Zero-Quota Operational GRIB2 Feeds:</strong>{' '}
+              Combines 10 global &amp; storm-scale models (NOAA NBM 2.5 km, standalone NOAA HRRR 3 km, NOAA RRFS 3 km,
+              ECMWF IFS 9 km, ECMWF AIFS AI, NOAA GFS, DWD ICON, CMC RDPS+GEM, UK Met Office PoP/Precip &amp; NOAA
+              AI-GFS Days 4–7) directly anchored by zero-quota operational GRIB2 feeds —{' '}
+              <strong>NOAA NBM v4.3 2.5 km</strong> (true 12h continuous TMAX/TMIN + hourly 2.5 km curves),{' '}
+              <strong>NOAA HRRR 3 km</strong> (hourly surface, STP/SRH, 3 km snowpack &amp; topsoil moisture),{' '}
+              <strong>HRRR 15-Minute Sub-Hourly</strong> storm-arrival tracker,{' '}
+              <strong>Operational NOAA RRFS 3 km CONUS</strong>,{' '}
+              <strong>ECMWF IFS 0.25°</strong> (925/850/700/500 hPa warm-nose, 850 hPa LLJ &amp; PWAT), and{' '}
+              <strong>ECMWF AIFS 0.25° Graph-NN AI</strong> (Days 2–7) — plus 182–203 member 4-center ensembles,
+              hierarchical per-station Empirical Bayes bias across <strong>32 verified Arkansas ASOS/AWOS hubs</strong>,
+              1 km USGS DEM forecast-grid downscaling, snowpack-albedo &amp; flash-drought dry-soil bust protection,
+              front-aware 0–12 hr Kalman bias persistence, and 4-year Arkansas <strong>Quantile ML-MOS v4</strong>{' '}
+              (calibrated p10/p50/p90 uncertainty intervals + 30-day automatic holdout-gated retrainer).
             </li>
             <li>
-              <strong>5-Minute Ground Truth, RTMA 2.5 km &amp; Remote Sensing:</strong> Fuses 110+ FAA ASOS/AWOS airports,
-              37 live <strong>ARDOT RWIS rural highway weather stations</strong>, NOAA USCRN, 6-gate QC&apos;d CWOP stations, and direct hourly{' '}
-              <strong>NOAA RTMA 2.5 km terrain analysis</strong> via 3D Neural Terrain Kriging — paired with live NEXRAD
-              Level II dual-pol radar, 2-minute <strong>NSSL MRMS 1 km severe radar (MESH hail, 0–2 km AzShear, PrecipFlag — also verifying rural storm events)</strong>,
-              direct <strong>3 km HRRR</strong> (STP/SRH/Smoke/Winter P-Type), 5-minute GOES-19 ABI Satellite &amp; 20-second
-              GLM Total Lightning, native 3 km 14-member NOAA REFS storm-scale guidance, and live KLZK/KSGF/KSHV RAOB soundings.
+              <strong>5-Minute Ground Truth (143+ Live Stations), RTMA 2.5 km &amp; Remote Sensing:</strong> Fuses
+              143+ live FAA ASOS/AWOS airports &amp; buddy-checked <strong>ARDOT RWIS rural highway stations</strong>,
+              NOAA USCRN, 6-gate QC&apos;d CWOP stations, and direct hourly <strong>NOAA RTMA 2.5 km terrain analysis</strong>{' '}
+              via 3D Neural Terrain Kriging — paired with live NEXRAD Level II dual-pol radar, 2-minute{' '}
+              <strong>NSSL MRMS 1 km severe radar (MESH hail, 0–2 km AzShear, PrecipFlag — also verifying rural storm events alongside MRMS QPE &amp; SPC LSRs)</strong>,
+              5-minute GOES-19 ABI Satellite &amp; 20-second GLM Total Lightning, native 3 km 14-member NOAA REFS
+              storm-scale guidance, and live KLZK/KSGF/KSHV RAOB soundings.
             </li>
             <li>
               <strong>Severe, Long-Range, Seasonal &amp; Space Weather:</strong> Pairs official SPC Day 1–8 outlooks
@@ -271,8 +278,9 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
               Arkansas Forecast Accuracy Scorecard (Rolling {ver?.window_days ?? 30}-Day)
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Automated Day 1–3 grading against official Arkansas ASOS daily observations (IEM AR_ASOS) — Heeler
-              Weather Network vs. National Weather Service &amp; each individual model.
+              Automated Day 1–3 grading across <strong>{ver?.stations_tracked ?? 32} verified Arkansas ASOS/AWOS hubs</strong>{' '}
+              (IEM AR_ASOS + 1 km NOAA MRMS QPE/MESH/AzShear &amp; SPC LSRs) — Heeler Weather Network vs. National Weather
+              Service &amp; every individual NWP / AI / direct GRIB2 model.
             </p>
           </div>
           {ver?.last_verification_run && (
@@ -288,7 +296,7 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5">
             <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">AR ASOS Hubs</div>
             <div className="text-base font-extrabold font-mono text-slate-900 dark:text-white mt-0.5">
-              {ver?.stations_tracked ?? 10}
+              {ver?.stations_tracked ?? 32}
             </div>
           </div>
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5">
@@ -445,10 +453,12 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
             <p className="leading-relaxed">
               Every 6 hours, Heeler logs Day 1–3 high/low and precipitation probability forecasts for{' '}
               <span className="font-semibold">Heeler Weather Network</span>,{' '}
-              <span className="font-semibold">National Weather Service (NWS)</span>, and all 8 component models across
-              10 Arkansas ASOS hubs (KLIT, KSRC, KFYV, KFSM, KJBR, KHOT, KPBF, KTXK, KELD, KHRO). As each target date
-              finishes and official IEM <span className="font-mono">AR_ASOS</span> observations publish, head-to-head
-              MAE, ±3°F hit rate, Brier scores, and rolling 30-day adaptive skill weights populate automatically here.
+              <span className="font-semibold">National Weather Service (NWS)</span>, all 10 ensemble models, and direct
+              zero-quota AWS S3/Open-Data <span className="font-semibold">NOAA NBM v4.3</span> &amp;{' '}
+              <span className="font-semibold">ECMWF AIFS</span> across <strong>32 Arkansas ASOS/AWOS hubs</strong>{' '}
+              spanning every region of the state. As each target date finishes and official IEM{' '}
+              <span className="font-mono">AR_ASOS</span> + 1 km MRMS observations publish, head-to-head MAE, ±3°F hit
+              rate, Brier scores, and hierarchical per-station Empirical Bayes skill weights populate automatically here.
             </p>
           </div>
         )}

@@ -59,15 +59,36 @@ ARTIFACT_JSON = ROOT / "backend-rs" / "data" / "ml_mos_arkansas.json"
 HUB_COORDS = {
     "KLIT": (34.727, -92.236),
     "KSRC": (35.211, -91.737),
-    "KFYV": (36.005, -94.170),
-    "KXNA": (36.282, -94.307),
-    "KFSM": (35.337, -94.367),
-    "KJBR": (35.836, -90.644),
+    "KORK": (34.833, -92.259),
+    "KCXW": (35.019, -92.558),
+    "KLRF": (34.917, -92.147),
+    "KSUZ": (34.591, -92.479),
+    "KBDQ": (35.137, -92.710),
     "KHOT": (34.478, -93.096),
-    "KPBF": (34.175, -91.935),
+    "KADF": (34.100, -93.066),
+    "KMEZ": (34.545, -94.203),
+    "KDEQ": (34.047, -94.399),
     "KTXK": (33.454, -93.991),
+    "KCDH": (33.623, -92.763),
     "KELD": (33.221, -92.813),
+    "KPBF": (34.175, -91.935),
+    "KSGT": (34.599, -91.575),
+    "KLLQ": (33.636, -91.751),
+    "KDRP": (35.140, -90.674),
+    "KAWM": (35.135, -90.234),
+    "KJBR": (35.836, -90.644),
+    "KHKA": (35.940, -89.831),
+    "KARG": (36.125, -90.925),
+    "KBVX": (35.726, -91.647),
+    "KBPK": (36.369, -92.470),
     "KHRO": (36.262, -93.155),
+    "KRUE": (35.258, -93.095),
+    "KFSM": (35.337, -94.367),
+    "KFYV": (36.005, -94.170),
+    "KASG": (36.176, -94.119),
+    "KROG": (36.372, -94.107),
+    "KXNA": (36.282, -94.307),
+    "KSLG": (36.192, -94.491),
 }
 
 PRIOR_DAY_WEIGHTS = {
@@ -189,6 +210,10 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
             ens_lo = 0.52 * ens_lo + 0.48 * s3_lo
             if s3_pop >= 0.0:
                 det_pop = 0.65 * det_pop + 0.35 * s3_pop
+        if "ecmwf_aifs_s3" in m and rec["lead"] >= 2:
+            ah, al, _, _ = m["ecmwf_aifs_s3"]
+            ens_hi = 0.86 * ens_hi + 0.14 * ah
+            ens_lo = 0.86 * ens_lo + 0.14 * al
         nbm_hi = m.get("noaa_nbm_s3", m.get("ncep_nbm_conus", (ens_hi, ens_lo, det_pop, ens_pcp)))[0]
         nbm_lo = m.get("noaa_nbm_s3", m.get("ncep_nbm_conus", (ens_hi, ens_lo, det_pop, ens_pcp)))[1]
         gfs_hi = m.get("gfs_seamless", (ens_hi, ens_lo, det_pop, ens_pcp))[0]
@@ -344,7 +369,8 @@ def write_status(payload: dict) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="30-day automatic safe Arkansas ML-MOS retrainer")
-    ap.add_argument("--min-samples", type=int, default=250, help="Min live 8-model station-days required")
+    ap.add_argument("--min-samples", type=int, default=600, help="Min live 10-model+S3 station-days required across 32 AR hubs")
+    ap.add_argument("--min-days", type=int, default=30, help="Min unique calendar days required for seasonal diversity")
     ap.add_argument("--dry-run", action="store_true", help="Evaluate without modifying artifacts or restarting")
     args = ap.parse_args()
 
@@ -359,10 +385,10 @@ def main() -> int:
     live_n = len(live_df)
     live_days = int(live_df["day"].nunique()) if live_n > 0 else 0
 
-    if live_n < args.min_samples or live_days < 60:
+    if live_n < args.min_samples or live_days < args.min_days:
         msg = (
-            f"Waiting for {args.min_samples}+ matched live 8-model station-days across 60+ unique calendar days "
-            f"(currently {live_n} station-days across {live_days} days); keeping verified ML-MOS v{current_art.get('version', 3)}."
+            f"Waiting for {args.min_samples}+ matched live 10-model+S3 station-days across {args.min_days}+ unique calendar days "
+            f"(32 AR hubs; currently {live_n} station-days across {live_days} days); keeping verified ML-MOS v{current_art.get('version', 4)}."
         )
         print(msg, flush=True)
         write_status(
@@ -374,8 +400,10 @@ def main() -> int:
                 "live_samples": live_n,
                 "live_days": live_days,
                 "min_required_samples": args.min_samples,
+                "min_required_days": args.min_days,
+                "stations_tracked": len(HUB_COORDS),
                 "cadence_days": 30,
-                "current_version": current_art.get("version", 3),
+                "current_version": current_art.get("version", 4),
                 "current_trained_utc": current_art.get("trained_utc"),
             }
         )

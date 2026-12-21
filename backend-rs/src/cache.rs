@@ -535,13 +535,15 @@ impl CacheStore {
             .format("%Y-%m-%d")
             .to_string();
 
-        let provider_order: [(&str, &str); 13] = [
+        let provider_order: [(&str, &str); 15] = [
             ("heeler_ai", "Heeler Weather Network"),
             ("nws_official", "National Weather Service (NWS)"),
+            ("noaa_nbm_s3", "NOAA NBM v4.3 2.5km (Direct S3)"),
             ("ncep_nbm_conus", "NOAA NBM 2.5km"),
             ("gfs_hrrr", "NOAA HRRR 3km"),
             ("ncep_rrfs_conus", "NOAA RRFS 3km"),
             ("ecmwf_ifs", "ECMWF IFS 9km (Euro)"),
+            ("ecmwf_aifs_s3", "ECMWF AIFS 0.25° (Direct Open Data)"),
             ("ecmwf_aifs025_single", "ECMWF AIFS (Euro AI)"),
             ("gfs_seamless", "NOAA GFS"),
             ("icon_seamless", "DWD ICON"),
@@ -836,7 +838,7 @@ impl CacheStore {
              WHERE vf.target_date >= ?1
                AND vf.lead_days <= 3
                AND vf.provider IN (
-                   'ncep_nbm_conus', 'noaa_nbm_s3', 'gfs_hrrr', 'ncep_rrfs_conus', 'ecmwf_ifs',
+                   'ncep_nbm_conus', 'noaa_nbm_s3', 'ecmwf_aifs_s3', 'gfs_hrrr', 'ncep_rrfs_conus', 'ecmwf_ifs',
                    'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless', 'gfs_seamless',
                    'ncep_aigfs025', 'ukmo_seamless', 'gem_seamless'
                )
@@ -873,7 +875,7 @@ impl CacheStore {
                    AND vf.station_id = ?2
                    AND vf.lead_days <= 3
                    AND vf.provider IN (
-                       'ncep_nbm_conus', 'noaa_nbm_s3', 'gfs_hrrr', 'ncep_rrfs_conus', 'ecmwf_ifs',
+                       'ncep_nbm_conus', 'noaa_nbm_s3', 'ecmwf_aifs_s3', 'gfs_hrrr', 'ncep_rrfs_conus', 'ecmwf_ifs',
                        'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless', 'gfs_seamless',
                        'ncep_aigfs025', 'ukmo_seamless', 'gem_seamless'
                    )

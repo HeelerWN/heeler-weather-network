@@ -898,7 +898,7 @@ export function PrecipPage({
         <ForecastLoadingCard
           accent="cyan"
           title={`Preparing ${tfLabel} precipitation forecast across Arkansas...`}
-          detail="Computing multi-model Most-Likely & Worst-Case accumulation surfaces, WPC Excessive Rainfall & Winter Severity outlooks, 3 km NOAA REFS storm-scale rainfall, and live river gauges..."
+          detail="Computing multi-model Most-Likely & Worst-Case accumulation surfaces, direct ECMWF IFS warm-nose & PWAT profiles, WPC Excessive Rainfall & Winter Severity outlooks, 3 km NOAA REFS/RRFS storm-scale rainfall, and live river gauges..."
         />
       ) : data ? (
           <>

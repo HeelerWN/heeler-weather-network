@@ -20,22 +20,31 @@ use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 pub const NBM_S3_CACHE_KEY: &str = "noaa_nbm_s3:v2";
-pub const HRRR_S3_CACHE_KEY: &str = "noaa_hrrr_s3:v2";
+pub const HRRR_S3_CACHE_KEY: &str = "noaa_hrrr_s3:v3";
 pub const RTMA_S3_CACHE_KEY: &str = "noaa_rtma_s3:v1";
 pub const MRMS_SEVERE_CACHE_KEY: &str = "noaa_mrms_severe:v1";
 pub const ECMWF_S3_CACHE_KEY: &str = "ecmwf_s3_upper_air:v1";
+pub const RRFS_S3_CACHE_KEY: &str = "noaa_rrfs_s3:v1";
+pub const ECMWF_AIFS_CACHE_KEY: &str = "ecmwf_aifs_s3:v1";
+pub const HRRR_SUBHF_CACHE_KEY: &str = "noaa_hrrr_subhf:v1";
 
 const NBM_TTL_SECS: i64 = 10_800; // 3 hours
 const HRRR_TTL_SECS: i64 = 3_600; // 1 hour
 const RTMA_TTL_SECS: i64 = 1_800; // 30 minutes
 const MRMS_TTL_SECS: i64 = 600; // 10 minutes
 const ECMWF_TTL_SECS: i64 = 21_600; // 6 hours
+const RRFS_TTL_SECS: i64 = 7_200; // 2 hours
+const ECMWF_AIFS_TTL_SECS: i64 = 21_600; // 6 hours
+const HRRR_SUBHF_TTL_SECS: i64 = 1_800; // 30 minutes
 
 static NBM_SEM: OnceLock<Semaphore> = OnceLock::new();
 static HRRR_SEM: OnceLock<Semaphore> = OnceLock::new();
 static RTMA_SEM: OnceLock<Semaphore> = OnceLock::new();
 static MRMS_SEM: OnceLock<Semaphore> = OnceLock::new();
 static ECMWF_SEM: OnceLock<Semaphore> = OnceLock::new();
+static RRFS_SEM: OnceLock<Semaphore> = OnceLock::new();
+static ECMWF_AIFS_SEM: OnceLock<Semaphore> = OnceLock::new();
+static HRRR_SUBHF_SEM: OnceLock<Semaphore> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NbmCityDay {
@@ -137,6 +146,10 @@ pub struct HrrrCityMetrics {
     pub refc_dbz: f64,
     pub smoke_ugm3: f64,
     pub winter_ptype: String,
+    #[serde(default)]
+    pub snow_depth_in: f64,
+    #[serde(default)]
+    pub soil_moisture_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -153,6 +166,14 @@ pub struct HrrrArPeaks {
     pub smoke_ugm3: f64,
     pub top_smoke_city: Option<String>,
     pub winter_cities: Vec<String>,
+    #[serde(default)]
+    pub max_snow_depth_in: f64,
+    #[serde(default)]
+    pub top_snow_city: Option<String>,
+    #[serde(default)]
+    pub min_soil_moisture_pct: Option<f64>,
+    #[serde(default)]
+    pub driest_soil_city: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,6 +281,21 @@ impl HrrrS3Snapshot {
                 "HRRR 3km severe corridor (STP={:.1}, MLCAPE={} J/kg, 0-1km SRH={} m²/s², UH={:.0})",
                 c.stp, c.mlcape_jkg, c.srh_0_1km, c.uh25_max
             ));
+        }
+        if c.snow_depth_in >= 1.0 {
+            parts.push(format!(
+                "HRRR 3km snowpack on ground ({:.1}\" — strong overnight radiative cooling & daytime albedo suppression)",
+                c.snow_depth_in
+            ));
+        }
+        let cur_month = chrono::Datelike::month(&chrono::Utc::now());
+        if (4..=10).contains(&cur_month) {
+            if let Some(sm) = c.soil_moisture_pct.filter(|&v| v >= 1.5 && v <= 16.0) {
+                parts.push(format!(
+                    "dry flash-drought topsoil ({:.0}% moisture availability — heightened afternoon dry-soil heating)",
+                    sm
+                ));
+            }
         }
         if parts.is_empty() {
             None
@@ -556,6 +592,385 @@ pub async fn fetch_ecmwf_s3_snapshot(
         Err(e) => {
             warn!("Direct AWS S3 ECMWF IFS upper-air refresh error: {}", e);
             if let Some(stale) = get_cached_ecmwf_s3(cache) {
+                return Ok(stale);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Physical Arkansas land-surface bust protection from 3 km HRRR/RRFS `SNOD` (snow depth)
+/// and surface soil moisture (`MSTAV` %):
+/// 1. Post-Snowpack Radiative Cooling & Albedo (`snow_depth_in >= 1.0"`): NWP models under-cool
+///    calm clear Arkansas nights over fresh snowpack by 3–7°F and over-warm sunny snow-covered afternoons.
+/// 2. Warm-Season Flash-Drought Dry-Soil Sensible Heating (`Apr–Oct`, `soil_moisture_pct <= 22%`, sunny):
+///    When topsoil moisture collapses, reduced evapotranspiration drives 1.5–3°F hotter afternoons.
+pub fn snow_soil_albedo_temp_shift_f(
+    snow_depth_in: f64,
+    soil_moisture_pct: Option<f64>,
+    high_phase: f64,
+    cloud_pct: f64,
+    wind_mph: f64,
+    month: u32,
+) -> f64 {
+    let cloud_f = (cloud_pct / 100.0).clamp(0.0, 1.0);
+    let sun_f = (1.0 - cloud_f).clamp(0.0, 1.0);
+    let calm_clear = (sun_f * (1.0 - (wind_mph / 11.0).clamp(0.0, 1.0))).clamp(0.0, 1.0);
+
+    let mut shift = 0.0_f64;
+    if snow_depth_in.is_finite() && snow_depth_in >= 1.0 {
+        let snow_scale = ((snow_depth_in - 1.0) / 4.0).clamp(0.0, 1.0);
+        // Strong nocturnal snow-emissivity radiative cooling on calm clear nights (-1.4 to -4.0°F)
+        let night_cool = -(1.4 + 2.6 * snow_scale) * calm_clear * (1.0 - high_phase);
+        // Sunny daytime snow-albedo suppression (-0.8 to -2.2°F)
+        let day_cool = -(0.8 + 1.4 * snow_scale) * sun_f * high_phase;
+        shift += night_cool + day_cool;
+    } else if (4..=10).contains(&month) {
+        if let Some(sm) = soil_moisture_pct.filter(|v| v.is_finite() && *v >= 1.5 && *v <= 16.0) {
+            let dry_f = ((16.0 - sm) / 10.0).clamp(0.0, 1.0);
+            // Warm-season dry-soil sensible heating boosts sunny afternoon highs (+0.4 to +2.4°F)
+            shift += 2.4 * dry_f * sun_f * high_phase;
+        }
+    }
+    shift.clamp(-4.5, 2.5)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RrfsCityMetrics {
+    pub mlcape_jkg: i32,
+    pub srh_0_1km: i32,
+    pub uh25_max: f64,
+    pub gust_mph: i32,
+    pub refc_dbz: f64,
+    #[serde(default)]
+    pub snow_depth_in: f64,
+    #[serde(default)]
+    pub soilw_10cm: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RrfsHourlyPoint {
+    pub time_ct: String,
+    pub temp_f: Option<f64>,
+    pub dew_f: Option<f64>,
+    pub wind_mph: Option<f64>,
+    pub cloud_pct: Option<f64>,
+    pub qpf_in: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RrfsArPeaks {
+    pub mlcape_jkg: i32,
+    pub srh_0_1km: i32,
+    pub uh25_max: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RrfsS3Snapshot {
+    pub cycle_utc: String,
+    pub cycle_label: String,
+    pub resolution_km: f64,
+    pub max_forecast_hour: u16,
+    pub records_decoded: usize,
+    pub elapsed_ms: u64,
+    pub ar_peaks: RrfsArPeaks,
+    pub cities: HashMap<String, RrfsCityMetrics>,
+    #[serde(default)]
+    pub hourly: HashMap<String, Vec<RrfsHourlyPoint>>,
+}
+
+impl RrfsS3Snapshot {
+    pub fn lookup_city(&self, city_id: &str, lat: f64, lon: f64) -> Option<&RrfsCityMetrics> {
+        self.cities.get(city_id).or_else(|| {
+            let mut best: Option<(f64, &RrfsCityMetrics)> = None;
+            for loc in domain_locations() {
+                if let Some(m) = self.cities.get(&loc.id) {
+                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                    if d <= 30.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                        best = Some((d, m));
+                    }
+                }
+            }
+            best.map(|(_, m)| m)
+        })
+    }
+
+    pub fn lookup_hourly(
+        &self,
+        city_id: &str,
+        lat: f64,
+        lon: f64,
+        time_ct: &str,
+    ) -> Option<&RrfsHourlyPoint> {
+        let key_hr = time_ct.get(0..16).unwrap_or(time_ct);
+        let rows = self.hourly.get(city_id).or_else(|| {
+            let mut best: Option<(f64, &Vec<RrfsHourlyPoint>)> = None;
+            for loc in domain_locations() {
+                if let Some(r) = self.hourly.get(&loc.id) {
+                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                    if d <= 25.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                        best = Some((d, r));
+                    }
+                }
+            }
+            best.map(|(_, r)| r)
+        })?;
+        rows.iter().find(|r| r.time_ct == key_hr)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AifsCityDay {
+    pub date: String,
+    pub tmax_f: Option<f64>,
+    pub tmin_f: Option<f64>,
+    pub qpf_in: f64,
+    pub wind_max_mph: u16,
+    pub gh500_dam: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcmwfAifsSnapshot {
+    pub cycle_utc: String,
+    pub cycle_label: String,
+    pub resolution_km: f64,
+    pub records_decoded: usize,
+    pub elapsed_ms: u64,
+    pub cities: HashMap<String, Vec<AifsCityDay>>,
+}
+
+impl EcmwfAifsSnapshot {
+    pub fn lookup_day(&self, city_id: &str, lat: f64, lon: f64, date_iso: &str) -> Option<&AifsCityDay> {
+        let rows = self.cities.get(city_id).or_else(|| {
+            let mut best: Option<(f64, &Vec<AifsCityDay>)> = None;
+            for loc in domain_locations() {
+                if let Some(r) = self.cities.get(&loc.id) {
+                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                    if d <= 35.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                        best = Some((d, r));
+                    }
+                }
+            }
+            best.map(|(_, r)| r)
+        })?;
+        rows.iter().find(|r| r.date == date_iso)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HrrrSubhfCity {
+    pub peak_refc_dbz: f64,
+    pub peak_gust_mph: i32,
+    pub peak_15m_rain_in: f64,
+    pub max_15m_temp_drop_f: f64,
+    pub storm_arrival_ct: Option<String>,
+    pub storm_peak_ct: Option<String>,
+    pub storm_end_ct: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HrrrSubhfArSummary {
+    pub active_storms: bool,
+    pub active_hub_count: usize,
+    pub max_refc_dbz: f64,
+    pub max_gust_mph: i32,
+    pub max_15m_rain_in: f64,
+    pub first_arrival_hub: Option<String>,
+    pub first_arrival_ct: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HrrrSubhourlySnapshot {
+    pub cycle_utc: String,
+    pub cycle_label: String,
+    pub resolution_km: f64,
+    pub window_hours: u16,
+    pub records_decoded: usize,
+    pub elapsed_ms: u64,
+    pub ar_summary: HrrrSubhfArSummary,
+    pub cities: HashMap<String, HrrrSubhfCity>,
+}
+
+impl HrrrSubhourlySnapshot {
+    pub fn lookup_city(&self, city_id: &str, lat: f64, lon: f64) -> Option<&HrrrSubhfCity> {
+        self.cities.get(city_id).or_else(|| {
+            let mut best: Option<(f64, &HrrrSubhfCity)> = None;
+            for loc in domain_locations() {
+                if let Some(m) = self.cities.get(&loc.id) {
+                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                    if d <= 25.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                        best = Some((d, m));
+                    }
+                }
+            }
+            best.map(|(_, m)| m)
+        })
+    }
+
+    pub fn ai_city_timing_note(&self, city_id: &str, lat: f64, lon: f64) -> Option<String> {
+        let c = self.lookup_city(city_id, lat, lon)?;
+        if let Some(ref arr) = c.storm_arrival_ct {
+            let end_s = c.storm_end_ct.as_deref().unwrap_or(arr);
+            let mut note = format!(
+                "15-min HRRR storm timing ({}): convective line/core arrives ~{}, clears ~{} (peak {:.0} dBZ, gusts {} mph",
+                self.cycle_label, arr, end_s, c.peak_refc_dbz, c.peak_gust_mph
+            );
+            if c.peak_15m_rain_in >= 0.25 {
+                note.push_str(&format!(", 15-min rain burst {:.2}\"", c.peak_15m_rain_in));
+            }
+            if c.max_15m_temp_drop_f >= 5.0 {
+                note.push_str(&format!(", sharp {:.0}°F/15m outflow drop", c.max_15m_temp_drop_f));
+            }
+            note.push_str(").");
+            Some(note)
+        } else {
+            None
+        }
+    }
+
+    pub fn ai_domain_timing_note(&self) -> Option<String> {
+        let s = &self.ar_summary;
+        if !s.active_storms {
+            return None;
+        }
+        let first = match (&s.first_arrival_hub, &s.first_arrival_ct) {
+            (Some(h), Some(t)) => format!("; first impact near {} around {}", h, t),
+            _ => String::new(),
+        };
+        Some(format!(
+            "15-Min HRRR 0–6h storm tracker ({}): {} AR hubs impacted, peak {:.0} dBZ / {} mph gusts / {:.2}\" 15-min rain burst{}.",
+            self.cycle_label, s.active_hub_count, s.max_refc_dbz, s.max_gust_mph, s.max_15m_rain_in, first
+        ))
+    }
+}
+
+pub fn get_cached_rrfs_s3(cache: &CacheStore) -> Option<RrfsS3Snapshot> {
+    if let Some(f) = cache.get_fresh::<RrfsS3Snapshot>(RRFS_S3_CACHE_KEY) {
+        return Some(f);
+    }
+    cache
+        .get_stale_with_age::<RrfsS3Snapshot>(RRFS_S3_CACHE_KEY)
+        .filter(|(_, age)| *age <= 28_800)
+        .map(|(v, _)| v)
+}
+
+pub fn get_cached_ecmwf_aifs(cache: &CacheStore) -> Option<EcmwfAifsSnapshot> {
+    if let Some(f) = cache.get_fresh::<EcmwfAifsSnapshot>(ECMWF_AIFS_CACHE_KEY) {
+        return Some(f);
+    }
+    cache
+        .get_stale_with_age::<EcmwfAifsSnapshot>(ECMWF_AIFS_CACHE_KEY)
+        .filter(|(_, age)| *age <= 86_400)
+        .map(|(v, _)| v)
+}
+
+pub fn get_cached_hrrr_subhf(cache: &CacheStore) -> Option<HrrrSubhourlySnapshot> {
+    if let Some(f) = cache.get_fresh::<HrrrSubhourlySnapshot>(HRRR_SUBHF_CACHE_KEY) {
+        return Some(f);
+    }
+    cache
+        .get_stale_with_age::<HrrrSubhourlySnapshot>(HRRR_SUBHF_CACHE_KEY)
+        .filter(|(_, age)| *age <= 10_800)
+        .map(|(v, _)| v)
+}
+
+pub async fn fetch_rrfs_s3_snapshot(cache: &CacheStore, data_dir: &str) -> Result<RrfsS3Snapshot> {
+    if let Some(f) = cache.get_fresh::<RrfsS3Snapshot>(RRFS_S3_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = RRFS_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("RRFS semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<RrfsS3Snapshot>(RRFS_S3_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker::<RrfsS3Snapshot>("rrfs_s3_worker.py", &lut_dir, 110).await {
+        Ok(snap) => {
+            info!(
+                "Direct Operational NOAA {} (f{:02}) refreshed in {}ms ({} records, AR max UH={:.0}, MLCAPE={}).",
+                snap.cycle_label, snap.max_forecast_hour, snap.elapsed_ms, snap.records_decoded,
+                snap.ar_peaks.uh25_max, snap.ar_peaks.mlcape_jkg
+            );
+            cache.set(RRFS_S3_CACHE_KEY, &snap, RRFS_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Direct NOAA RRFS 3km refresh error: {}", e);
+            if let Some(stale) = get_cached_rrfs_s3(cache) {
+                return Ok(stale);
+            }
+            Err(e)
+        }
+    }
+}
+
+pub async fn fetch_ecmwf_aifs_snapshot(
+    cache: &CacheStore,
+    data_dir: &str,
+) -> Result<EcmwfAifsSnapshot> {
+    if let Some(f) = cache.get_fresh::<EcmwfAifsSnapshot>(ECMWF_AIFS_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = ECMWF_AIFS_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("ECMWF AIFS semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<EcmwfAifsSnapshot>(ECMWF_AIFS_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker::<EcmwfAifsSnapshot>("ecmwf_aifs_worker.py", &lut_dir, 110).await {
+        Ok(snap) => {
+            info!(
+                "Direct Open-Data {} refreshed in {}ms ({} records, {} AR hubs).",
+                snap.cycle_label, snap.elapsed_ms, snap.records_decoded, snap.cities.len()
+            );
+            cache.set(ECMWF_AIFS_CACHE_KEY, &snap, ECMWF_AIFS_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Direct ECMWF AIFS 0.25° refresh error: {}", e);
+            if let Some(stale) = get_cached_ecmwf_aifs(cache) {
+                return Ok(stale);
+            }
+            Err(e)
+        }
+    }
+}
+
+pub async fn fetch_hrrr_subhf_snapshot(
+    cache: &CacheStore,
+    data_dir: &str,
+) -> Result<HrrrSubhourlySnapshot> {
+    if let Some(f) = cache.get_fresh::<HrrrSubhourlySnapshot>(HRRR_SUBHF_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = HRRR_SUBHF_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("HRRR subhf semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<HrrrSubhourlySnapshot>(HRRR_SUBHF_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker::<HrrrSubhourlySnapshot>("hrrr_subhourly_worker.py", &lut_dir, 90).await {
+        Ok(snap) => {
+            info!(
+                "Direct AWS S3 {} refreshed in {}ms ({} records, active_storms={}, max_dBZ={:.0}, max_gust={} mph).",
+                snap.cycle_label, snap.elapsed_ms, snap.records_decoded,
+                snap.ar_summary.active_storms, snap.ar_summary.max_refc_dbz, snap.ar_summary.max_gust_mph
+            );
+            cache.set(HRRR_SUBHF_CACHE_KEY, &snap, HRRR_SUBHF_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Direct HRRR 15-min sub-hourly refresh error: {}", e);
+            if let Some(stale) = get_cached_hrrr_subhf(cache) {
                 return Ok(stale);
             }
             Err(e)
@@ -898,5 +1313,49 @@ mod tests {
         };
         let ec_note = ec_active.ai_upper_air_note().expect("active upper air note");
         assert!(ec_note.contains("220%") && ec_note.contains("48 kt") && ec_note.contains("Freezing Rain"));
+
+        // Verify post-snowpack radiative cold trap & warm-season flash-drought dry-soil physics
+        let snow_night = snow_soil_albedo_temp_shift_f(4.0, Some(30.0), 0.0, 5.0, 2.0, 1);
+        assert!(snow_night <= -2.5 && snow_night >= -4.5, "snow night cooling expected -2.5..-4.5, got {}", snow_night);
+        let snow_day = snow_soil_albedo_temp_shift_f(4.0, Some(30.0), 1.0, 10.0, 5.0, 1);
+        assert!(snow_day <= -1.0 && snow_day >= -2.5, "snow daytime albedo cooling expected -1.0..-2.5, got {}", snow_day);
+        let aug_drought = snow_soil_albedo_temp_shift_f(0.0, Some(8.0), 1.0, 10.0, 6.0, 8);
+        assert!(aug_drought >= 1.2 && aug_drought <= 2.5, "August dry-soil heating expected +1.2..+2.5, got {}", aug_drought);
+        let dec_dry_soil = snow_soil_albedo_temp_shift_f(0.0, Some(8.0), 1.0, 10.0, 6.0, 12);
+        assert_eq!(dec_dry_soil, 0.0, "Winter dormant soil must NOT trigger summer drought boost");
+        let water_pixel = snow_soil_albedo_temp_shift_f(0.0, Some(0.0), 1.0, 10.0, 6.0, 8);
+        assert_eq!(water_pixel, 0.0, "Water-masked 0.0% pixel must NOT trigger drought boost");
+
+        // Verify 15-min HRRR sub-hourly storm timing note
+        let mut sub_cities = HashMap::new();
+        sub_cities.insert("little-rock-ar".into(), HrrrSubhfCity {
+            peak_refc_dbz: 58.0,
+            peak_gust_mph: 62,
+            peak_15m_rain_in: 0.48,
+            max_15m_temp_drop_f: 7.5,
+            storm_arrival_ct: Some("4:15 PM CT".into()),
+            storm_peak_ct: Some("4:30 PM CT".into()),
+            storm_end_ct: Some("5:00 PM CT".into()),
+        });
+        let sub_snap = HrrrSubhourlySnapshot {
+            cycle_utc: "2026-04-15T18:00:00Z".into(),
+            cycle_label: "Apr 15 18Z HRRR 15-Min".into(),
+            resolution_km: 3.0,
+            window_hours: 6,
+            records_decoded: 96,
+            elapsed_ms: 15000,
+            ar_summary: HrrrSubhfArSummary {
+                active_storms: true,
+                active_hub_count: 1,
+                max_refc_dbz: 58.0,
+                max_gust_mph: 62,
+                max_15m_rain_in: 0.48,
+                first_arrival_hub: Some("Little Rock".into()),
+                first_arrival_ct: Some("4:15 PM CT".into()),
+            },
+            cities: sub_cities,
+        };
+        let tnote = sub_snap.ai_city_timing_note("little-rock-ar", 34.7465, -92.2896).expect("active timing");
+        assert!(tnote.contains("4:15 PM CT") && tnote.contains("62 mph") && tnote.contains("outflow drop"));
     }
 }

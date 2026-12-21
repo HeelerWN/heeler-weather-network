@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""
+Heeler Weather Network — Direct Operational 3 km NOAA RRFS CONUS Extractor.
+100% FOSS / Open-Data (NOAA/NCEP NOMADS GRIB2 byte-range extraction, zero Open-Meteo quota).
+
+Extracts high-resolution 3 km CONUS RRFS surface, hourly, daily, soil moisture, snow depth,
+and convective storm diagnostics across all 49 Arkansas hubs out to 18–48 hours:
+  - 2m Temp (`TMP`), 2m Dewpoint (`DPT`), 10m Winds (`UGRD`/`VGRD`), Surface Gust (`GUST`),
+    Total Cloud Cover (`TCDC`), Hourly/Step Precip (`APCP`)
+  - Convective: 90-0 mb MLCAPE, 0-1 km SRH (`HLCY`), 2-5 km Max Updraft Helicity (`MXUPHL`), `REFC`
+  - Land Surface: 3 km Snow Depth (`SNOD`) & 10 cm Volumetric Soil Moisture (`SOILW`)
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime as dt
+import json
+import math
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ar_hubs import (
+    AR_HUBS,
+    build_or_load_hub_lut,
+    decode_grib_message,
+    finite_or_none,
+    http_get_range,
+    make_session,
+    parse_idx,
+)
+
+NOMADS_RRFS_BASE = "https://nomads.ncep.noaa.gov/pub/data/nccf/com/rrfs/prod"
+CT = ZoneInfo("America/Chicago")
+
+
+def discover_latest_rrfs_cycle(sess) -> Tuple[dt.datetime, str, List[int]]:
+    """Find newest completed operational NOAA RRFS 3 km CONUS cycle on NOMADS."""
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    for dh in range(1, 10):
+        cyc_dt = (now_utc - dt.timedelta(hours=dh)).replace(minute=0, second=0, microsecond=0)
+        ymd = cyc_dt.strftime("%Y%m%d")
+        hh = cyc_dt.strftime("%H")
+        base_url = f"{NOMADS_RRFS_BASE}/rrfs.{ymd}/{hh}"
+        probe = f"{base_url}/rrfs.t{hh}z.2dfld.3km.f018.conus.grib2.idx"
+        try:
+            r = sess.head(probe, timeout=8)
+            if r.status_code == 200:
+                fhs = [1, 3, 6, 9, 12, 15, 18]
+                if cyc_dt.hour in (0, 6, 12, 18):
+                    for ext in (24, 30, 36, 42, 48):
+                        try:
+                            if sess.head(
+                                f"{base_url}/rrfs.t{hh}z.2dfld.3km.f{ext:03d}.conus.grib2.idx",
+                                timeout=6,
+                            ).status_code == 200:
+                                fhs.append(ext)
+                            else:
+                                break
+                        except Exception:
+                            break
+                return cyc_dt, base_url, fhs
+        except Exception:
+            continue
+    raise RuntimeError("No complete operational NOAA RRFS 3km CONUS cycle found on NOMADS")
+
+
+def select_rrfs_records(entries: List[Dict[str, Any]], include_land: bool) -> Dict[str, Dict[str, Any]]:
+    wanted: Dict[str, Dict[str, Any]] = {}
+    for e in entries:
+        v, lvl, tm = e["var"], e["level"], e.get("time", "")
+        if v == "TMP" and lvl == "2 m above ground":
+            wanted.setdefault("tmp2m", e)
+        elif v == "DPT" and lvl == "2 m above ground":
+            wanted.setdefault("dpt2m", e)
+        elif v == "UGRD" and lvl == "10 m above ground":
+            wanted.setdefault("u10", e)
+        elif v == "VGRD" and lvl == "10 m above ground":
+            wanted.setdefault("v10", e)
+        elif v == "GUST" and lvl == "surface":
+            wanted.setdefault("gust", e)
+        elif v == "TCDC" and "entire atmosphere" in lvl and "ave" not in tm:
+            wanted.setdefault("tcdc", e)
+        elif v == "APCP" and lvl == "surface" and "hour acc" in tm:
+            # Prefer 1-hour step accumulation over full-run 0-N hour accumulation
+            if not tm.startswith("0-") or "apcp" not in wanted:
+                wanted["apcp"] = e
+        elif v == "REFC" and "entire atmosphere" in lvl:
+            wanted.setdefault("refc", e)
+        elif v == "MXUPHL" and lvl == "5000-2000 m above ground":
+            wanted.setdefault("uh25", e)
+        elif v == "CAPE" and lvl == "90-0 mb above ground":
+            wanted.setdefault("mlcape", e)
+        elif v == "HLCY" and lvl == "1000-0 m above ground":
+            wanted.setdefault("srh01", e)
+        elif include_land and v == "SNOD" and lvl == "surface":
+            wanted.setdefault("snod", e)
+        elif include_land and v == "SOILW" and "0.1-0.1 m" in lvl:
+            wanted.setdefault("soilw", e)
+        elif include_land and v == "MSTAV" and "underground" in lvl:
+            wanted.setdefault("mstav", e)
+    return wanted
+
+
+def main() -> None:
+    t0 = time.time()
+    ap = argparse.ArgumentParser(description="Direct Operational 3km NOAA RRFS CONUS Arkansas Extractor")
+    ap.add_argument("--cache-dir", required=True)
+    args = ap.parse_args()
+    cache_dir = Path(args.cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    sess = make_session()
+    cyc_dt, base_url, fhs = discover_latest_rrfs_cycle(sess)
+    hh = cyc_dt.strftime("%H")
+    lut_name = "rrfs_conus_3km_hubs_lut_v1.npz"
+    lut_exists = (cache_dir / lut_name).exists()
+
+    def _fetch_idx(fh: int):
+        grib_url = f"{base_url}/rrfs.t{hh}z.2dfld.3km.f{fh:03d}.conus.grib2"
+        r = sess.get(f"{grib_url}.idx", timeout=12)
+        if r.status_code != 200:
+            return fh, grib_url, {}
+        return fh, grib_url, select_rrfs_records(parse_idx(r.text), include_land=(fh == fhs[0]))
+
+    idx_list = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        for res in ex.map(_fetch_idx, fhs):
+            if res[2]:
+                idx_list.append(res)
+
+    jobs = []
+    for fh, grib_url, sel in idx_list:
+        for fld, rec in sel.items():
+            jobs.append((fh, fld, grib_url, (rec["offset"], rec["end"])))
+
+    blobs: Dict[Tuple[int, str], bytes] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+        fmap = {ex.submit(http_get_range, sess, url, rng, 20, 3): (fh, fld) for fh, fld, url, rng in jobs}
+        for fut in concurrent.futures.as_completed(fmap):
+            key = fmap[fut]
+            try:
+                blobs[key] = fut.result()
+            except Exception:
+                continue
+
+    hub_idxs: Optional[np.ndarray] = None
+    decoded_count = 0
+    grid_vals: Dict[int, Dict[str, np.ndarray]] = {}
+
+    for (fh, fld), blob in sorted(blobs.items()):
+        need_coords = (hub_idxs is None) and (not lut_exists)
+        try:
+            vals, lats, lons = decode_grib_message(blob, need_coords=need_coords)
+        except Exception:
+            continue
+        if hub_idxs is None:
+            try:
+                hub_idxs = build_or_load_hub_lut(cache_dir, lut_name, lats, lons, len(vals))
+            except Exception:
+                vals, lats, lons = decode_grib_message(blob, need_coords=True)
+                hub_idxs = build_or_load_hub_lut(cache_dir, lut_name, lats, lons, len(vals))
+        decoded_count += 1
+        grid_vals.setdefault(fh, {})[fld] = vals[hub_idxs]
+
+    if not grid_vals:
+        raise RuntimeError("No NOAA RRFS 3km CONUS GRIB2 messages decoded")
+
+    cities_out: Dict[str, Dict[str, Any]] = {}
+    hourly_out: Dict[str, List[Dict[str, Any]]] = {}
+    ar_peak_uh25 = 0.0
+    ar_peak_mlcape = 0
+    ar_peak_srh01 = 0
+    first_fh = sorted(grid_vals.keys())[0]
+
+    for hi, (hub_id, _hub_name, _lat, _lon, in_ar) in enumerate(AR_HUBS):
+        best_mlcape = 0.0
+        best_srh01 = 0.0
+        best_uh25 = 0.0
+        best_gust = 0.0
+        best_refc = 0.0
+        fh_pts: Dict[int, Dict[str, Any]] = {}
+
+        for fh in sorted(grid_vals.keys()):
+            fm = grid_vals[fh]
+            def _g(k: str) -> Optional[float]:
+                arr = fm.get(k)
+                if arr is None:
+                    return None
+                v = float(arr[hi])
+                return v if math.isfinite(v) else None
+
+            best_mlcape = max(best_mlcape, max(0.0, _g("mlcape") or 0.0))
+            best_srh01 = max(best_srh01, max(0.0, _g("srh01") or 0.0))
+            best_uh25 = max(best_uh25, max(0.0, _g("uh25") or 0.0))
+            best_gust = max(best_gust, max(0.0, (_g("gust") or 0.0) * 2.23694))
+            best_refc = max(best_refc, _g("refc") or 0.0)
+
+            t_k = _g("tmp2m")
+            if t_k is None:
+                continue
+            d_k = _g("dpt2m") or (t_k - 5.0)
+            u10 = _g("u10") or 0.0
+            v10 = _g("v10") or 0.0
+            cld = _g("tcdc") or 0.0
+            qpf = max(0.0, _g("apcp") or 0.0) / 25.4
+            fh_pts[fh] = {
+                "temp_f": (t_k - 273.15) * 9.0 / 5.0 + 32.0,
+                "dew_f": (d_k - 273.15) * 9.0 / 5.0 + 32.0,
+                "u10": u10,
+                "v10": v10,
+                "cloud_pct": max(0.0, min(100.0, cld)),
+                "qpf_in": qpf,
+            }
+
+        snod_in = 0.0
+        if "snod" in grid_vals[first_fh]:
+            sv = float(grid_vals[first_fh]["snod"][hi])
+            if math.isfinite(sv) and sv >= 0.0:
+                snod_in = sv * 39.3701
+        soilw_10cm: Optional[float] = None
+        if "soilw" in grid_vals[first_fh]:
+            sw = float(grid_vals[first_fh]["soilw"][hi])
+            if math.isfinite(sw) and 0.0 <= sw <= 1.0:
+                soilw_10cm = sw
+
+        cities_out[hub_id] = {
+            "mlcape_jkg": int(round(best_mlcape)),
+            "srh_0_1km": int(round(best_srh01)),
+            "uh25_max": round(best_uh25, 1),
+            "gust_mph": int(round(best_gust)),
+            "refc_dbz": round(best_refc, 1),
+            "snow_depth_in": round(snod_in, 2),
+            "soilw_10cm": round(soilw_10cm, 3) if soilw_10cm is not None else None,
+        }
+        if in_ar:
+            ar_peak_uh25 = max(ar_peak_uh25, best_uh25)
+            ar_peak_mlcape = max(ar_peak_mlcape, int(round(best_mlcape)))
+            ar_peak_srh01 = max(ar_peak_srh01, int(round(best_srh01)))
+
+        avail = sorted(fh_pts.keys())
+        if avail:
+            h_list: List[Dict[str, Any]] = []
+            for h_step in range(avail[0], avail[-1] + 1):
+                if h_step in fh_pts:
+                    p0 = p1 = fh_pts[h_step]
+                    frac = 0.0
+                else:
+                    lo_fh = max(k for k in avail if k <= h_step)
+                    hi_fh = min(k for k in avail if k >= h_step)
+                    p0, p1 = fh_pts[lo_fh], fh_pts[hi_fh]
+                    frac = (h_step - lo_fh) / max(1, hi_fh - lo_fh)
+                u_i = p0["u10"] + (p1["u10"] - p0["u10"]) * frac
+                v_i = p0["v10"] + (p1["v10"] - p0["v10"]) * frac
+                valid_ct = (cyc_dt + dt.timedelta(hours=h_step)).astimezone(CT)
+                h_list.append(
+                    {
+                        "time_ct": valid_ct.strftime("%Y-%m-%dT%H:00"),
+                        "temp_f": finite_or_none(p0["temp_f"] + (p1["temp_f"] - p0["temp_f"]) * frac, 1),
+                        "dew_f": finite_or_none(p0["dew_f"] + (p1["dew_f"] - p0["dew_f"]) * frac, 1),
+                        "wind_mph": finite_or_none(math.hypot(u_i, v_i) * 2.23694, 1),
+                        "cloud_pct": finite_or_none(p0["cloud_pct"] + (p1["cloud_pct"] - p0["cloud_pct"]) * frac, 0),
+                        "qpf_in": finite_or_none(p0["qpf_in"] + (p1["qpf_in"] - p0["qpf_in"]) * frac, 3),
+                    }
+                )
+            hourly_out[hub_id] = h_list
+
+    out = {
+        "cycle_utc": cyc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "cycle_label": cyc_dt.strftime("%b %-d %HZ RRFS 3km"),
+        "resolution_km": 3.0,
+        "max_forecast_hour": max(grid_vals.keys()),
+        "records_decoded": decoded_count,
+        "elapsed_ms": int(round((time.time() - t0) * 1000)),
+        "ar_peaks": {
+            "mlcape_jkg": ar_peak_mlcape,
+            "srh_0_1km": ar_peak_srh01,
+            "uh25_max": round(ar_peak_uh25, 1),
+        },
+        "cities": cities_out,
+        "hourly": hourly_out,
+    }
+    print(json.dumps(out, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

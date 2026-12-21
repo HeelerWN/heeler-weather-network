@@ -673,6 +673,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/goes", get(goes_handler))
         .route("/api/mrms-severe", get(mrms_severe_handler))
         .route("/api/ecmwf-upper-air", get(ecmwf_upper_air_handler))
+        .route("/api/rrfs-3km", get(rrfs_3km_handler))
+        .route("/api/ecmwf-aifs", get(ecmwf_aifs_handler))
+        .route("/api/hrrr-subhourly", get(hrrr_subhourly_handler))
         .route("/api/radar/scans", get(radar_scans_handler))
         .route("/api/radar/sweep", get(radar_sweep_handler))
         .route("/api/radar/image/{filename}", get(radar_image_handler))
@@ -846,10 +849,24 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
         loop {
             info!("Autonomous scheduler cycle #{} starting...", tick_count);
 
-            // 0. Pre-warm Direct Zero-Quota AWS S3 NOAA NBM v4.3 (3h TTL), HRRR 3km (1h TTL) & ECMWF IFS 0.25° Upper-Air (6h TTL)
+            // 0. Pre-warm Direct Zero-Quota Operational GRIB2 Feeds:
+            //    NOAA NBM v4.3 (3h), HRRR 3km + Snow/Soil (1h), RRFS 3km (2h), ECMWF IFS Upper-Air (6h),
+            //    ECMWF AIFS 0.25° (6h) & 15-Min HRRR Sub-Hourly Storm Arrival (30m storm-mode / 2h quiet).
             let _ = services::s3_nwp::fetch_nbm_s3_snapshot(&state.cache, &state.cfg.data_dir).await;
-            let _ = services::s3_nwp::fetch_hrrr_s3_snapshot(&state.cache, &state.cfg.data_dir).await;
+            let hrrr_res = services::s3_nwp::fetch_hrrr_s3_snapshot(&state.cache, &state.cfg.data_dir).await;
+            let _ = services::s3_nwp::fetch_rrfs_s3_snapshot(&state.cache, &state.cfg.data_dir).await;
             let _ = services::s3_nwp::fetch_ecmwf_s3_snapshot(&state.cache, &state.cfg.data_dir).await;
+            let _ = services::s3_nwp::fetch_ecmwf_aifs_snapshot(&state.cache, &state.cfg.data_dir).await;
+            let active_convective = hrrr_res
+                .as_ref()
+                .map(|h| h.ar_peaks.mlcape_jkg >= 250 || h.ar_peaks.stp >= 0.3 || h.ar_peaks.uh25_max >= 20.0)
+                .unwrap_or(false)
+                || services::s3_nwp::get_cached_mrms_severe(&state.cache)
+                    .map(|m| m.max_mesh_in >= 0.25 || m.max_azshear_0_2km_e3 >= 3.0)
+                    .unwrap_or(false);
+            if active_convective || tick_count % 4 == 0 {
+                let _ = services::s3_nwp::fetch_hrrr_subhf_snapshot(&state.cache, &state.cfg.data_dir).await;
+            }
 
             // 1. Refresh top 8 regional Arkansas hub points every 90 minutes (every 6th tick)
             // Skips hubs already fresh in SQLite so PC/service restarts spend 0 extra Open-Meteo quota.
@@ -2393,6 +2410,14 @@ async fn build_home_forecast(
                     );
                 }
             }
+            if let Some(subhf_snap) = services::s3_nwp::get_cached_hrrr_subhf(&state.cache) {
+                if let Some(t_note) = subhf_snap.ai_city_timing_note(&loc.id, loc.lat, loc.lon) {
+                    rag_context = format!(
+                        "15-MINUTE HRRR CONVECTIVE TIMING: {}\n{}",
+                        t_note, rag_context
+                    );
+                }
+            }
 
             let home_ai_ctx = services::ai_analyst::HomeAiContext {
                 current: &home_resp.current,
@@ -2508,6 +2533,18 @@ async fn build_home_forecast(
                     }
                     if services::s3_nwp::get_cached_ecmwf_s3(&state.cache).is_some() {
                         models_used.push("ECMWF IFS 0.25° Direct S3 (Upper-Air/Warm-Nose/PWAT)".into());
+                    }
+                    if services::s3_nwp::get_cached_rrfs_s3(&state.cache).is_some() {
+                        models_used.push("NOAA RRFS 3km Direct CONUS (Hourly/Soil/Snow)".into());
+                    }
+                    if services::s3_nwp::get_cached_ecmwf_aifs(&state.cache).is_some() {
+                        models_used.push("ECMWF AIFS 0.25° Direct Open-Data (Days 2–7 AI)".into());
+                    }
+                    if services::s3_nwp::get_cached_hrrr_subhf(&state.cache)
+                        .map(|s| s.ar_summary.active_storms)
+                        .unwrap_or(false)
+                    {
+                        models_used.push("NOAA HRRR 15-Min Sub-Hourly Storm Tracker".into());
                     }
                     if state.ml_mos.is_active() && data_tier == "open_meteo" {
                         models_used.push(state.ml_mos.model_badge());
@@ -4842,6 +4879,11 @@ async fn build_severe_response(
         {
             nowcast_note.push_str(&format!(" {}", ec_note));
         }
+        if let Some(sub_note) = services::s3_nwp::get_cached_hrrr_subhf(&state.cache)
+            .and_then(|s| s.ai_domain_timing_note())
+        {
+            nowcast_note.push_str(&format!(" {}", sub_note));
+        }
         format!(
             "Day 1 ({}) Severe Outlook across Arkansas: Official NOAA SPC max category {}.{} Independent Heeler Arkansas peak probabilities Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph.{}{} Active SPC Mesoscale Discussions: {}.{}{}{}",
             target_day_label, ar_spc_cat, sig_str, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, diag_str, cities_str, mesoscale_discussions.len(), raob_note, refs_severe_note, nowcast_note
@@ -5172,6 +5214,48 @@ async fn ecmwf_upper_air_handler(State(state): State<Arc<AppState>>) -> impl Int
     }
 }
 
+async fn rrfs_3km_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match services::s3_nwp::fetch_rrfs_s3_snapshot(&state.cache, &state.cfg.data_dir).await {
+        Ok(res) => (StatusCode::OK, Json(json!(res))).into_response(),
+        Err(e) => {
+            warn!("GET /api/rrfs-3km failed: {}", e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "NOAA RRFS 3km direct feed temporarily unavailable." })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn ecmwf_aifs_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match services::s3_nwp::fetch_ecmwf_aifs_snapshot(&state.cache, &state.cfg.data_dir).await {
+        Ok(res) => (StatusCode::OK, Json(json!(res))).into_response(),
+        Err(e) => {
+            warn!("GET /api/ecmwf-aifs failed: {}", e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "ECMWF AIFS 0.25° direct feed temporarily unavailable." })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn hrrr_subhourly_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match services::s3_nwp::fetch_hrrr_subhf_snapshot(&state.cache, &state.cfg.data_dir).await {
+        Ok(res) => (StatusCode::OK, Json(json!(res))).into_response(),
+        Err(e) => {
+            warn!("GET /api/hrrr-subhourly failed: {}", e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "HRRR 15-min sub-hourly feed temporarily unavailable." })),
+            )
+                .into_response()
+        }
+    }
+}
+
 async fn radar_scans_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<RadarScansQuery>,
@@ -5349,10 +5433,10 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         failover_ready: true,
         archived_forecasts: state.cache.archived_count(),
         donation_url: state.cfg.donation_url.clone(),
-        disclaimer: "Heeler Weather Network provides independent probabilistic weather guidance synthesized from NOAA/NWS, 5 direct zero-quota AWS S3 operational GRIB2 feeds (NOAA NBM v4.3 2.5 km daily 12h TMAX/TMIN + hourly 2.5 km curves, NOAA HRRR 3 km storm + hourly surface/wind/pressure, NOAA RTMA 2.5 km terrain analysis, NSSL MRMS 1 km severe radar MESH/AzShear/PrecipFlag & ECMWF IFS 0.25° 925/850/700/500 hPa warm-nose/LLJ/PWAT upper-air profiles), native 3 km NOAA REFS (14-member storm-scale ensemble), NOAA MRMS 1 km RALA + our custom Arkansas AI 0–2 hr Multi-Sensor NEXRAD/GOES-19 Storm Nowcaster, NOAA RRFS 3 km, NOAA AI-GFS/AI-GEFS, ECMWF IFS 9 km / AIFS / EC46 / SEAS5 (Euro), UK Met Office (UKMO), DWD ICON, CMC GEM, 182–203 member 4-center ensembles, 4-year Arkansas Quantile ML-MOS v4 calibration (p10/p50/p90 uncertainty intervals + hourly/multi-hazard LightGBM with 30-day automatic holdout-gated retraining), hierarchical per-station Empirical Bayes bias correction, 1 km DEM forecast-grid downscaling, front-aware 0–12 hr Kalman bias persistence, 3D Neural Terrain Kriging microclimate analysis, live ASOS + ARDOT RWIS rural highway obs + KLZK/KSGF/KSHV RAOB balloons, MET Norway, UCAR/NSF THREDDS NOAA GFS/RAP, SPC Day 1–8 Outlooks & Mesoscale Discussions, WPC Excessive Rainfall Outlooks, NOAA CPC 6–10d/8–14d/1-Month/3-Month Outlooks & Pacific ENSO ONI, NOAA SWPC Space Weather & Aurora feeds, NEXRAD Level II, NWPS river gauges, EPA AirNow/AR DEQ, USDM, and Arkansas Forestry data using custom self-hosted FOSS Arkansas meteorologist AI models (heeler-met:14b-v4 & heeler-met-surge:7b-v2). For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.".into(),
+        disclaimer: "Heeler Weather Network provides independent probabilistic weather guidance synthesized from NOAA/NWS, 8 direct zero-quota operational GRIB2 feeds (NOAA NBM v4.3 2.5 km daily 12h TMAX/TMIN + hourly 2.5 km curves, NOAA HRRR 3 km storm + hourly surface/snowpack/soil-moisture, NOAA HRRR 15-minute sub-hourly storm-arrival tracker, NOAA RRFS 3 km CONUS hourly/convective/soil/snow, ECMWF IFS 0.25° 925/850/700/500 hPa warm-nose/LLJ/PWAT upper-air profiles, ECMWF AIFS 0.25° Graph-NN AI Days 2–7, NOAA RTMA 2.5 km terrain analysis & NSSL MRMS 1 km severe radar MESH/AzShear/PrecipFlag), native 3 km NOAA REFS (14-member storm-scale ensemble), NOAA MRMS 1 km RALA + our custom Arkansas AI 0–2 hr Multi-Sensor NEXRAD/GOES-19 Storm Nowcaster, 10-model physics + Dual-AI ensembles, 182–203 member 4-center ensembles, 4-year Arkansas Quantile ML-MOS v4 calibration (p10/p50/p90 uncertainty intervals + hourly/multi-hazard LightGBM with 30-day automatic holdout-gated retraining across 32 verified Arkansas ASOS/AWOS hubs), hierarchical per-station Empirical Bayes bias correction, 1 km DEM forecast-grid downscaling, snowpack-albedo & flash-drought dry-soil bust protection, front-aware 0–12 hr Kalman bias persistence, 3D Neural Terrain Kriging microclimate analysis, live 143+ station ASOS + ARDOT RWIS rural highway obs + KLZK/KSGF/KSHV RAOB balloons, MET Norway, UCAR/NSF THREDDS NOAA GFS/RAP, SPC Day 1–8 Outlooks & Mesoscale Discussions, WPC Excessive Rainfall Outlooks, NOAA CPC 6–10d/8–14d/1-Month/3-Month Outlooks & Pacific ENSO ONI, NOAA SWPC Space Weather & Aurora feeds, NEXRAD Level II, NWPS river gauges, EPA AirNow/AR DEQ, USDM, and Arkansas Forestry data using custom self-hosted FOSS Arkansas meteorologist AI models (heeler-met:14b-v4 & heeler-met-surge:7b-v2). For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.".into(),
         data_sources: vec![
             "NOAA / National Weather Service (api.weather.gov — 6 bordering WFOs: LZK, TSA, MEG, SHV, JAN, SGF + IBW Emergency/PDS alerts, HeatRisk, direct-sun WBGT & zero-quota gridpoint/QPF backup)".into(),
-            "5 Direct Zero-Quota AWS S3 Operational GRIB2 Feeds: NOAA NBM v4.3 2.5 km (true 12-hour continuous TMAX/TMIN, p10/p90 spread, PoP12 & 2.5 km hourly TMP/DPT/WIND/CLOUD/PoP), NOAA HRRR 3 km (hourly 3 km surface/wind/pressure + MLCAPE/MLCIN, 0–1/0–3 km SRH, 0–6 km shear, STP/SCP, categorical winter p-type & HRRR-Smoke), ECMWF IFS 0.25° Open Data (925/850/700/500 hPa warm-nose freezing-rain/sleet profiles, 850 hPa LLJ, 700–500 hPa EML lapse rates & PWAT anomalies), NOAA RTMA 2.5 km (hourly Arkansas terrain analysis) & live 2-minute NSSL MRMS 1 km Severe (MESH 60-min hail, 0–2 km AzShear low-level rotation & PrecipFlag)".into(),
+            "8 Direct Zero-Quota Operational GRIB2 Feeds (AWS S3 / NOMADS / ECMWF Open Data): NOAA NBM v4.3 2.5 km (true 12-hour continuous TMAX/TMIN, p10/p90 spread, PoP12 & hourly 2.5 km curves), NOAA HRRR 3 km (hourly surface + MLCAPE/MLCIN, SRH, 0–6 km shear, STP/SCP, winter p-type, HRRR-Smoke, 3 km snowpack SNOD & topsoil moisture MSTAV), NOAA HRRR 15-Minute Sub-Hourly wrfsubhf (exact 15-min storm arrival, gust & outflow-drop timing), Operational NOAA RRFS 3 km CONUS (hourly 3 km temps/winds/soil/snow & supercell UH), ECMWF IFS 0.25° Open Data (925/850/700/500 hPa warm-nose freezing-rain/sleet profiles, 850 hPa LLJ, 700–500 hPa EML lapse rates & PWAT anomalies), ECMWF AIFS 0.25° Open Data (Graph-NN AI Days 2–7 anchor), NOAA RTMA 2.5 km (hourly terrain analysis) & live 2-minute NSSL MRMS 1 km Severe (MESH 60-min hail, 0–2 km AzShear low-level rotation & PrecipFlag)".into(),
             "Native 3 km NOAA REFS (14-Member Storm-Scale Ensemble — NOAA's operational successor to HREF via NOMADS GRIB2 byte-range extraction): 2–5 km Updraft Helicity supercell rotation swaths (MXUPHL >25/>75/>150 m²/s²), Official Flash Flood & Intense Rainfall Index (FFRI/PPFFG), Localized Probability-Matched Mean (LPMM) QPF, 3 km storm cores (>50 dBZ), CAPE/Helicity & heavy rain/snow bands".into(),
             "10-Model Physics + Dual-AI Hybrid (NOAA NBM 2.5km, standalone NOAA HRRR 3km, NOAA RRFS 3km CONUS, ECMWF IFS 9km, ECMWF AIFS AI, NOAA GFS, DWD ICON, CMC RDPS+GEM, UK Met Office PoP/Precip & NOAA AI-GFS Days 4–7) anchored by Direct AWS S3 NBM v4.3 12h TMAX/TMIN, Low-specific Arkansas nocturnal inversion priors, real continuous hourly cloud cover, selection-bias-free forecasted sky-regime calibration, Phase 1 Custom 4-Year Arkansas Hourly & Multi-Hazard LightGBM ML-MOS v3 Calibration (321,141 AR hourly METARs + 1 km USGS DEM Cold-Drainage Index + 30-day automatic holdout-gated retrainer: daily High/Low, hourly Temp, hourly Dewpoint/RH, hourly Wind Gusts, and Winter Freezing-Rain/Sleet/Snow P-Type — beating NOAA NBM on all 7 active heads on unseen holdout data) + diurnal-aware Hours 1–10 Real-Time Ground-Truth Bias Nudging, 182-Member Short/Medium & 203-Member Days 6–10 & 8–14 4-Center Dual-AI Grand Ensembles (51 Euro IFS + 51 Euro AIFS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 21 CMC GEPS + 18 UKMO ENS), 3-Model Dual-AI 500mb/850mb Upper-Air Steering Blend (ECMWF IFS 40% + ECMWF AIFS 30% + NOAA GFS 30%), 51-Member ECMWF EC46 (45-Day 1-Month) & ECMWF SEAS5 (92-Day 3-Month Seasonal) Climate Ensembles + MET Norway Global ECMWF Tier-3 backup".into(),
             "Phase 2 Custom Arkansas Neural-Kernel 3D Terrain Kriging Microclimate Model (PyTorch GPU -> <25 µs Pure Rust; trained on 487,433 3-year hourly observations across 40 Arkansas ASOS/AWOS stations + 1 km USGS 3DEP DEM; adapts 3D Matérn-3/2 along/cross-wind, elevation & cold-drainage covariance to live weather regimes — beating both raw IDW and IDW+Topo on 8 completely unseen Arkansas stations for both Temperature and Dewpoint)".into(),

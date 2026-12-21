@@ -720,7 +720,37 @@ pub async fn fetch_point_ensemble(
 
     let nbm_s3_snap = crate::services::s3_nwp::get_cached_nbm_s3(cache);
     let hrrr_s3_snap = crate::services::s3_nwp::get_cached_hrrr_s3(cache);
+    let rrfs_s3_snap = crate::services::s3_nwp::get_cached_rrfs_s3(cache);
     let ecmwf_s3_snap = crate::services::s3_nwp::get_cached_ecmwf_s3(cache);
+    let aifs_s3_snap = crate::services::s3_nwp::get_cached_ecmwf_aifs(cache);
+    let hrrr_subhf_snap = crate::services::s3_nwp::get_cached_hrrr_subhf(cache);
+
+    // Resolve live 3 km HRRR/RRFS snowpack depth & topsoil moisture once for land-surface bust protection
+    let local_snow_depth_in = hrrr_s3_snap
+        .as_ref()
+        .and_then(|s| s.lookup_city(&loc.id, loc.lat, loc.lon))
+        .map(|c| c.snow_depth_in)
+        .unwrap_or(0.0)
+        .max(
+            rrfs_s3_snap
+                .as_ref()
+                .and_then(|s| s.lookup_city(&loc.id, loc.lat, loc.lon))
+                .map(|c| c.snow_depth_in)
+                .unwrap_or(0.0),
+        );
+    let local_soil_moist_pct = hrrr_s3_snap
+        .as_ref()
+        .and_then(|s| s.lookup_city(&loc.id, loc.lat, loc.lon))
+        .and_then(|c| c.soil_moisture_pct)
+        .or_else(|| {
+            rrfs_s3_snap
+                .as_ref()
+                .and_then(|s| s.lookup_city(&loc.id, loc.lat, loc.lon))
+                .and_then(|c| c.soilw_10cm)
+                .filter(|&w| w > 0.02)
+                .map(|w| (w * 100.0).clamp(0.0, 100.0))
+        });
+    let cur_month_ct = chrono::Datelike::month(&now_central);
 
     let mut hourly = Vec::new();
     let mut peak_cape = 0i32;
@@ -932,28 +962,52 @@ pub async fn fetch_point_ensemble(
             cloud_est,
             wind_raw_f,
         );
-        let mut t_center_final = ens_temp_raw + net_hr_shift + hr_topo_shift;
-        // Anchor Hours +0..+35 directly to 2.5 km NBM v4.3 + 3 km HRRR S3 hourly curves (eliminates 0.15° snap!)
+        let hr_land_shift = crate::services::s3_nwp::snow_soil_albedo_temp_shift_f(
+            local_snow_depth_in,
+            local_soil_moist_pct,
+            high_phase,
+            cloud_est,
+            wind_raw_f,
+            cur_month_ct,
+        );
+        let mut t_center_final = ens_temp_raw + net_hr_shift + hr_topo_shift + hr_land_shift;
+        // Anchor Hours +0..+35 directly to 3 independent native 2.5–3 km direct S3/NOMADS models
+        // (NBM v4.3 2.5 km + HRRR 3 km + RRFS 3 km) — eliminating the 0.15° Open-Meteo grid snap on Days 0–2!
         let nbm_hr = nbm_s3_snap
             .as_ref()
             .and_then(|s| s.lookup_hourly(&loc.id, loc.lat, loc.lon, t_iso));
         let hrrr_hr = hrrr_s3_snap
             .as_ref()
             .and_then(|s| s.lookup_hourly(&loc.id, loc.lat, loc.lon, t_iso));
-        match (
-            nbm_hr.and_then(|n| n.temp_f).filter(|v| v.is_finite() && (-35.0..=125.0).contains(v)),
-            hrrr_hr.and_then(|h| h.temp_f).filter(|v| v.is_finite() && (-35.0..=125.0).contains(v)),
-        ) {
-            (Some(nt), Some(ht)) => {
+        let rrfs_hr = rrfs_s3_snap
+            .as_ref()
+            .and_then(|s| s.lookup_hourly(&loc.id, loc.lat, loc.lon, t_iso));
+        let nbm_t = nbm_hr.and_then(|n| n.temp_f).filter(|v| v.is_finite() && (-35.0..=125.0).contains(v));
+        let hrrr_t = hrrr_hr.and_then(|h| h.temp_f).filter(|v| v.is_finite() && (-35.0..=125.0).contains(v));
+        let rrfs_t = rrfs_hr.and_then(|r| r.temp_f).filter(|v| v.is_finite() && (-35.0..=125.0).contains(v));
+        match (nbm_t, hrrr_t, rrfs_t) {
+            (Some(nt), Some(ht), Some(rt)) => {
+                t_center_final = 0.45 * t_center_final + 0.23 * nt + 0.17 * ht + 0.15 * rt;
+            }
+            (Some(nt), Some(ht), None) => {
                 t_center_final = 0.55 * t_center_final + 0.25 * nt + 0.20 * ht;
             }
-            (Some(nt), None) => {
+            (Some(nt), None, Some(rt)) => {
+                t_center_final = 0.55 * t_center_final + 0.25 * nt + 0.20 * rt;
+            }
+            (Some(nt), None, None) => {
                 t_center_final = 0.65 * t_center_final + 0.35 * nt;
             }
-            (None, Some(ht)) => {
+            (None, Some(ht), Some(rt)) => {
+                t_center_final = 0.60 * t_center_final + 0.22 * ht + 0.18 * rt;
+            }
+            (None, Some(ht), None) => {
                 t_center_final = 0.75 * t_center_final + 0.25 * ht;
             }
-            (None, None) => {}
+            (None, None, Some(rt)) => {
+                t_center_final = 0.75 * t_center_final + 0.25 * rt;
+            }
+            (None, None, None) => {}
         }
         let pop = match nbm_hr.and_then(|n| n.pop_pct).filter(|v| v.is_finite()) {
             Some(np) => (0.65 * (pop as f64) + 0.35 * np).round().clamp(0.0, 100.0) as u8,
@@ -1391,10 +1445,33 @@ pub async fn fetch_point_ensemble(
         let lo_min_f_adj = lo_center_raw - eff_lo_half;
         let lo_max_f_adj = lo_center_raw + eff_lo_half;
 
-        let mut high_min = (hi_min_f_adj + hi_shift + hi_topo_shift).round() as i32;
-        let mut high_max = ((hi_max_f_adj + hi_shift + hi_topo_shift).round() as i32).max(high_min + 2);
-        let mut low_min = (lo_min_f_adj + lo_shift + lo_topo_shift).round() as i32;
-        let mut low_max = ((lo_max_f_adj + lo_shift + lo_topo_shift).round() as i32).max(low_min + 2);
+        let day_land_scale = match d_idx {
+            0 => 1.0,
+            1 => 0.75,
+            2 => 0.45,
+            _ => 0.0,
+        };
+        let hi_land_shift = crate::services::s3_nwp::snow_soil_albedo_temp_shift_f(
+            local_snow_depth_in,
+            local_soil_moist_pct,
+            1.0,
+            cloud_est,
+            day_wind_mean,
+            cur_month_ct,
+        ) * day_land_scale;
+        let lo_land_shift = crate::services::s3_nwp::snow_soil_albedo_temp_shift_f(
+            local_snow_depth_in,
+            local_soil_moist_pct,
+            0.0,
+            cloud_est,
+            day_wind_mean,
+            cur_month_ct,
+        ) * day_land_scale;
+
+        let mut high_min = (hi_min_f_adj + hi_shift + hi_topo_shift + hi_land_shift).round() as i32;
+        let mut high_max = ((hi_max_f_adj + hi_shift + hi_topo_shift + hi_land_shift).round() as i32).max(high_min + 2);
+        let mut low_min = (lo_min_f_adj + lo_shift + lo_topo_shift + lo_land_shift).round() as i32;
+        let mut low_max = ((lo_max_f_adj + lo_shift + lo_topo_shift + lo_land_shift).round() as i32).max(low_min + 2);
 
         // Anchor 7-day daily High/Low & PoP against Direct AWS S3 NOAA NBM v4.3 true 12-hour continuous
         // TMAX/TMIN & calibrated PoP12 (eliminates Open-Meteo 1-hour snapshot high/low clipping!).
@@ -1439,6 +1516,32 @@ pub async fn fetch_point_ensemble(
                         nbm_d.pop12_max_pct as f64,
                         nbm_d.qpf_in,
                     );
+                }
+            }
+        }
+
+        // On Days 2–6, blend direct zero-quota ECMWF AIFS 0.25° (Graph-NN AI) for superior synoptic skill!
+        if d_idx >= 2 {
+            if let Some(aifs_d) = aifs_s3_snap
+                .as_ref()
+                .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, date_str))
+            {
+                let w_aifs = if d_idx <= 3 { 0.14 } else { 0.22 };
+                let aifs_hb = adaptive.model_high_bias_f.get("ecmwf_aifs_s3").copied().unwrap_or(0.0);
+                let aifs_lb = adaptive.model_low_bias_f.get("ecmwf_aifs_s3").copied().unwrap_or(0.0);
+                if let Some(ah) = aifs_d.tmax_f.filter(|v| v.is_finite() && (-30.0..=125.0).contains(v)) {
+                    let mid = 0.5 * (high_min as f64 + high_max as f64);
+                    let hw = (0.5 * (high_max - high_min) as f64).max(1.0);
+                    let b = mid * (1.0 - w_aifs) + (ah - aifs_hb) * w_aifs;
+                    high_min = (b - hw).round() as i32;
+                    high_max = ((b + hw).round() as i32).max(high_min + 2);
+                }
+                if let Some(al) = aifs_d.tmin_f.filter(|v| v.is_finite() && (-30.0..=110.0).contains(v)) {
+                    let mid = 0.5 * (low_min as f64 + low_max as f64);
+                    let hw = (0.5 * (low_max - low_min) as f64).max(1.0);
+                    let b = mid * (1.0 - w_aifs) + (al - aifs_lb) * w_aifs;
+                    low_min = (b - hw).round() as i32;
+                    low_max = ((b + hw).round() as i32).max(low_min + 2);
                 }
             }
         }
@@ -1624,8 +1727,15 @@ pub async fn fetch_point_ensemble(
     };
 
     let today = weekly.first().cloned().ok_or_else(|| anyhow!("No daily data"))?;
-    let storm_arrival = storm_hours.first().cloned();
-    let storm_end = storm_hours.last().cloned();
+    let subhf_city = hrrr_subhf_snap
+        .as_ref()
+        .and_then(|s| s.lookup_city(&loc.id, loc.lat, loc.lon));
+    let storm_arrival = subhf_city
+        .and_then(|c| c.storm_arrival_ct.clone())
+        .or_else(|| storm_hours.first().cloned());
+    let storm_end = subhf_city
+        .and_then(|c| c.storm_end_ct.clone())
+        .or_else(|| storm_hours.last().cloned());
 
     Ok(PointEnsembleResult {
         current,
