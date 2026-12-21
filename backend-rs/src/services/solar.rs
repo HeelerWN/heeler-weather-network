@@ -114,6 +114,34 @@ pub fn sunrise_sunset_for_date(lat: f64, lon: f64, date: NaiveDate) -> Option<So
     })
 }
 
+/// Computes exact solar elevation angle (degrees above horizon; `< 0°` = night, `> 8°` = active daytime
+/// solar radiative heating) via NOAA solar geometry equations (zero API calls).
+pub fn solar_elevation_deg_utc(lat: f64, lon: f64, dt_utc: DateTime<Utc>) -> f64 {
+    use chrono::Timelike;
+    let doy = dt_utc.ordinal() as f64;
+    let year_days = if is_leap_year(dt_utc.year()) { 366.0 } else { 365.0 };
+    let utc_hrs = dt_utc.hour() as f64 + dt_utc.minute() as f64 / 60.0 + dt_utc.second() as f64 / 3600.0;
+    let gamma = 2.0 * std::f64::consts::PI / year_days * (doy - 1.0 + (utc_hrs - 12.0) / 24.0);
+    let eqtime = 229.18
+        * (0.000075
+            + 0.001868 * gamma.cos()
+            - 0.032077 * gamma.sin()
+            - 0.014615 * (2.0 * gamma).cos()
+            - 0.040849 * (2.0 * gamma).sin());
+    let decl = 0.006918
+        - 0.399912 * gamma.cos()
+        + 0.070257 * gamma.sin()
+        - 0.006758 * (2.0 * gamma).cos()
+        + 0.000907 * (2.0 * gamma).sin()
+        - 0.002697 * (3.0 * gamma).cos()
+        + 0.00148 * (3.0 * gamma).sin();
+    let tst_min = (utc_hrs * 60.0 + eqtime + 4.0 * lon).rem_euclid(1440.0);
+    let ha_rad = ((tst_min / 4.0) - 180.0).to_radians();
+    let lat_rad = lat.to_radians();
+    let sin_elev = (lat_rad.sin() * decl.sin() + lat_rad.cos() * decl.cos() * ha_rad.cos()).clamp(-1.0, 1.0);
+    sin_elev.asin().to_degrees()
+}
+
 fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }

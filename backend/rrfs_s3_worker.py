@@ -18,6 +18,7 @@ import concurrent.futures
 import datetime as dt
 import json
 import math
+import re
 import sys
 import time
 from pathlib import Path
@@ -93,9 +94,15 @@ def select_rrfs_records(entries: List[Dict[str, Any]], include_land: bool) -> Di
         elif v == "TCDC" and "entire atmosphere" in lvl and "ave" not in tm:
             wanted.setdefault("tcdc", e)
         elif v == "APCP" and lvl == "surface" and "hour acc" in tm:
-            # Prefer 1-hour step accumulation over full-run 0-N hour accumulation
-            if not tm.startswith("0-") or "apcp" not in wanted:
-                wanted["apcp"] = e
+            m_acc = re.search(r"(\d+)-(\d+)\s+hour\s+acc", tm)
+            span = (int(m_acc.group(2)) - int(m_acc.group(1))) if m_acc else 99
+            prev_apcp = wanted.get("apcp")
+            prev_span = int(prev_apcp.get("_span", 99)) if prev_apcp else 99
+            # Strictly prefer 1-hour step accumulation (span==1) so 3-6h or 0-N never overwrites 1h!
+            if prev_apcp is None or span < prev_span:
+                ec = dict(e)
+                ec["_span"] = max(1, span)
+                wanted["apcp"] = ec
         elif v == "REFC" and "entire atmosphere" in lvl:
             wanted.setdefault("refc", e)
         elif v == "MXUPHL" and lvl == "5000-2000 m above ground":
@@ -142,7 +149,10 @@ def main() -> None:
                 idx_list.append(res)
 
     jobs = []
+    fh_apcp_span: Dict[int, int] = {}
     for fh, grib_url, sel in idx_list:
+        if "apcp" in sel:
+            fh_apcp_span[fh] = max(1, int(sel["apcp"].get("_span", 1)))
         for fld, rec in sel.items():
             jobs.append((fh, fld, grib_url, (rec["offset"], rec["end"])))
 
@@ -224,7 +234,8 @@ def main() -> None:
             u10 = _g("u10") or 0.0
             v10 = _g("v10") or 0.0
             cld = _g("tcdc") or 0.0
-            qpf = max(0.0, _g("apcp") or 0.0) / 25.4
+            apcp_span = max(1, int(fh_apcp_span.get(fh, 1)))
+            qpf = max(0.0, _g("apcp") or 0.0) / (25.4 * apcp_span)
             fh_pts[fh] = {
                 "temp_f": (t_k - 273.15) * 9.0 / 5.0 + 32.0,
                 "dew_f": (d_k - 273.15) * 9.0 / 5.0 + 32.0,
@@ -244,6 +255,14 @@ def main() -> None:
             sw = float(grid_vals[first_fh]["soilw"][hi])
             if math.isfinite(sw) and 0.0 <= sw <= 1.0:
                 soilw_10cm = sw
+        soil_moisture_pct: Optional[float] = None
+        if "mstav" in grid_vals[first_fh]:
+            mv = float(grid_vals[first_fh]["mstav"][hi])
+            if math.isfinite(mv) and 1.5 <= mv <= 99.0:
+                soil_moisture_pct = mv
+        elif soilw_10cm is not None and soilw_10cm > 0.02:
+            # Map volumetric water content (wilting ~0.08 to field capacity ~0.38 m3/m3) to 0-100% availability
+            soil_moisture_pct = max(0.0, min(100.0, (soilw_10cm - 0.08) / 0.30 * 100.0))
 
         cities_out[hub_id] = {
             "mlcape_jkg": int(round(best_mlcape)),
@@ -253,6 +272,7 @@ def main() -> None:
             "refc_dbz": round(best_refc, 1),
             "snow_depth_in": round(snod_in, 2),
             "soilw_10cm": round(soilw_10cm, 3) if soilw_10cm is not None else None,
+            "soil_moisture_pct": round(soil_moisture_pct, 1) if soil_moisture_pct is not None else None,
         }
         if in_ar:
             ar_peak_uh25 = max(ar_peak_uh25, best_uh25)
@@ -297,6 +317,7 @@ def main() -> None:
         r_refc = np.zeros(g_sz, dtype=np.float32)
         r_snod = np.zeros(g_sz, dtype=np.float32)
         r_soilw = np.full(g_sz, np.nan, dtype=np.float32)
+        r_soil_pct = np.full(g_sz, np.nan, dtype=np.float32)
 
         first_rf = raster_vals[r_fhs[0]]
         if "snod" in first_rf:
@@ -305,6 +326,11 @@ def main() -> None:
         if "soilw" in first_rf:
             sw_arr = first_rf["soilw"]
             r_soilw = np.where(np.isfinite(sw_arr) & (sw_arr > 0.02) & (sw_arr <= 1.0), sw_arr, np.nan).astype(np.float32)
+        if "mstav" in first_rf:
+            mv_arr = first_rf["mstav"]
+            r_soil_pct = np.where(np.isfinite(mv_arr) & (mv_arr >= 1.5) & (mv_arr <= 99.0), mv_arr, np.nan).astype(np.float32)
+        elif "soilw" in first_rf:
+            r_soil_pct = np.where(np.isfinite(r_soilw), np.clip((r_soilw - 0.08) / 0.30 * 100.0, 0.0, 100.0), np.nan).astype(np.float32)
 
         r_layers: Dict[str, np.ndarray] = {}
         r_hourly_times: List[str] = []
@@ -335,7 +361,8 @@ def main() -> None:
                 if "tcdc" in fm:
                     r_layers[f"h:{t_ct}:cloud_pct"] = np.clip(_ra("tcdc"), 0.0, 100.0).astype(np.float32)
                 if "apcp" in fm:
-                    r_layers[f"h:{t_ct}:qpf_in"] = (np.maximum(0.0, _ra("apcp")) / 25.4).astype(np.float32)
+                    apcp_span_r = max(1, int(fh_apcp_span.get(fh, 1)))
+                    r_layers[f"h:{t_ct}:qpf_in"] = (np.maximum(0.0, _ra("apcp")) / (25.4 * apcp_span_r)).astype(np.float32)
 
         r_layers.update(
             {
@@ -343,6 +370,7 @@ def main() -> None:
                 "srh01": r_srh01,
                 "uh25": r_uh25,
                 "gust_mph": r_gust,
+                "soil_pct": r_soil_pct,
                 "refc_dbz": r_refc,
                 "snod_in": r_snod,
                 "soilw": r_soilw,

@@ -228,6 +228,11 @@ pub struct MlMosAdjustment {
     pub high_half_width_f: Option<f64>,
     /// Statistically calibrated Low display half-width (°F) derived from ML-MOS v4 p10/p90 quantiles.
     pub low_half_width_f: Option<f64>,
+    /// Asymmetric CQR lower/upper core tail distances (°F) around the calibrated High/Low center.
+    pub high_lo_tail_f: Option<f64>,
+    pub high_hi_tail_f: Option<f64>,
+    pub low_lo_tail_f: Option<f64>,
+    pub low_hi_tail_f: Option<f64>,
 }
 
 /// Exact 26-feature hourly input mirrored 1-to-1 with `training/scripts/train_ml_mos_v3.py`.
@@ -509,21 +514,34 @@ impl MlMosEngine {
             0.0
         };
 
-        let high_half_width_f = if art.high_q10_model.enabled && art.high_q90_model.enabled {
-            let q10 = art.high_q10_model.eval(&x_temp);
-            let q90 = art.high_q90_model.eval(&x_temp);
-            // Scale calibrated 80% interval (~p10..p90) to crisp core display half-width
-            Some((0.36 * (q90 - q10).max(2.0)).clamp(1.0, 5.5))
-        } else {
-            None
-        };
-        let low_half_width_f = if art.low_q10_model.enabled && art.low_q90_model.enabled {
-            let q10 = art.low_q10_model.eval(&x_temp);
-            let q90 = art.low_q90_model.eval(&x_temp);
-            Some((0.36 * (q90 - q10).max(2.0)).clamp(1.0, 5.5))
-        } else {
-            None
-        };
+        // Preserve calibrated asymmetric Split-CQR [p10, p90] tails with strict non-crossing clamps
+        // (avoids erasing cold-front / heat-dome skew into a symmetric box!)
+        let (high_half_width_f, high_lo_tail_f, high_hi_tail_f) =
+            if art.high_q10_model.enabled && art.high_q90_model.enabled {
+                let raw_q10 = art.high_q10_model.eval(&x_temp) * lead_scale;
+                let raw_q90 = art.high_q90_model.eval(&x_temp) * lead_scale;
+                let q10 = raw_q10.min(high_delta_f - 1.0);
+                let q90 = raw_q90.max(high_delta_f + 1.0);
+                let lo_t = (0.72 * (high_delta_f - q10).max(1.0)).clamp(1.0, 5.5);
+                let hi_t = (0.72 * (q90 - high_delta_f).max(1.0)).clamp(1.0, 5.5);
+                let hw = (0.5 * (lo_t + hi_t)).clamp(1.0, 5.5);
+                (Some(hw), Some(lo_t), Some(hi_t))
+            } else {
+                (None, None, None)
+            };
+        let (low_half_width_f, low_lo_tail_f, low_hi_tail_f) =
+            if art.low_q10_model.enabled && art.low_q90_model.enabled {
+                let raw_q10 = art.low_q10_model.eval(&x_temp) * lead_scale;
+                let raw_q90 = art.low_q90_model.eval(&x_temp) * lead_scale;
+                let q10 = raw_q10.min(low_delta_f - 1.0);
+                let q90 = raw_q90.max(low_delta_f + 1.0);
+                let lo_t = (0.72 * (low_delta_f - q10).max(1.0)).clamp(1.0, 5.5);
+                let hi_t = (0.72 * (q90 - low_delta_f).max(1.0)).clamp(1.0, 5.5);
+                let hw = (0.5 * (lo_t + hi_t)).clamp(1.0, 5.5);
+                (Some(hw), Some(lo_t), Some(hi_t))
+            } else {
+                (None, None, None)
+            };
 
         let calibrated_pop_pct = if art.wet_prob_model.enabled {
             let p_clip = (inp.det_pop_pct / 100.0).clamp(0.015, 0.985);
@@ -562,6 +580,10 @@ impl MlMosEngine {
             calibrated_pop_pct,
             high_half_width_f,
             low_half_width_f,
+            high_lo_tail_f,
+            high_hi_tail_f,
+            low_lo_tail_f,
+            low_hi_tail_f,
         }
     }
 

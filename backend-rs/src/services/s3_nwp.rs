@@ -474,10 +474,20 @@ pub struct EcmwfDayProfile {
     pub winter_profile: String,
     pub t850_c: f64,
     pub t925_c: f64,
+    #[serde(default)]
+    pub tw850_c: Option<f64>,
     pub warm_nose_c: f64,
+    #[serde(default)]
+    pub bourgouin_pa_jkg: Option<f64>,
+    #[serde(default)]
+    pub bourgouin_na_jkg: Option<f64>,
+    #[serde(default)]
+    pub ice_nucleation: Option<bool>,
     pub pwat_in: f64,
     pub llj_850_kt: i32,
     pub lapse_700_500_c_km: f64,
+    #[serde(default)]
+    pub lapse_0_3km_c_km: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -486,6 +496,8 @@ pub struct EcmwfCityMetrics {
     pub pwat_pct_normal: i32,
     pub llj_850_max_kt: i32,
     pub lapse_700_500_max_c_km: f64,
+    #[serde(default)]
+    pub lapse_0_3km_max_c_km: Option<f64>,
     pub min_sfc_c: Option<f64>,
     pub warm_nose_c: Option<f64>,
     pub winter_profile: String,
@@ -683,6 +695,8 @@ pub struct RrfsCityMetrics {
     pub snow_depth_in: f64,
     #[serde(default)]
     pub soilw_10cm: Option<f64>,
+    #[serde(default)]
+    pub soil_moisture_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -19,6 +19,7 @@ import concurrent.futures
 import datetime as dt
 import json
 import math
+import re
 import sys
 import time
 from pathlib import Path
@@ -118,7 +119,16 @@ def select_hrrr_records(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, An
         elif v == "VGRD" and lvl == "10 m above ground":
             wanted.setdefault("v10", e)
         elif v == "APCP" and lvl == "surface" and "hour acc" in e.get("time", ""):
-            wanted.setdefault("apcp", e)
+            tm = e.get("time", "")
+            m_acc = re.search(r"(\d+)-(\d+)\s+hour\s+acc", tm)
+            span = (int(m_acc.group(2)) - int(m_acc.group(1))) if m_acc else 99
+            prev_apcp = wanted.get("apcp")
+            prev_span = int(prev_apcp.get("_span", 99)) if prev_apcp else 99
+            # Strictly prefer 1-hour step accumulation (span==1) over run-total 0-N hour acc!
+            if prev_apcp is None or span < prev_span:
+                ec = dict(e)
+                ec["_span"] = max(1, span)
+                wanted["apcp"] = ec
         elif v == "PRES" and lvl == "surface":
             wanted.setdefault("pres", e)
         elif v == "SNOD" and lvl == "surface":
@@ -128,8 +138,14 @@ def select_hrrr_records(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, An
     return wanted
 
 
-def compute_stp(mlcape: float, mlcin: float, srh01: float, shear06_ms: float) -> float:
-    """Fixed-layer Significant Tornado Parameter (STP) with CIN cap suppression."""
+def compute_stp(
+    mlcape: float,
+    mlcin: float,
+    srh01: float,
+    shear06_ms: float,
+    lcl_m: Optional[float] = None,
+) -> float:
+    """Fixed-layer Significant Tornado Parameter (STP) with CIN cap & LCL terms."""
     if mlcape < 100.0 or srh01 <= 0.0 or shear06_ms < 12.5:
         return 0.0
     cape_t = mlcape / 1500.0
@@ -141,7 +157,13 @@ def compute_stp(mlcape: float, mlcin: float, srh01: float, shear06_ms: float) ->
         cin_t = 1.0
     else:
         cin_t = (200.0 + mlcin) / 150.0
-    return max(0.0, cape_t * srh_t * shr_t * cin_t)
+    if lcl_m is None or lcl_m <= 1000.0:
+        lcl_t = 1.0
+    elif lcl_m >= 2000.0:
+        lcl_t = 0.0
+    else:
+        lcl_t = (2000.0 - lcl_m) / 1000.0
+    return max(0.0, cape_t * srh_t * shr_t * cin_t * lcl_t)
 
 
 def compute_scp(mucape: float, srh03: float, shear06_ms: float) -> float:
@@ -179,7 +201,10 @@ def main() -> None:
                 idx_list.append(res)
 
     jobs = []
+    fh_apcp_span: Dict[int, int] = {}
     for fh, grib_url, sel in idx_list:
+        if "apcp" in sel:
+            fh_apcp_span[fh] = max(1, int(sel["apcp"].get("_span", 1)))
         for fld, rec in sel.items():
             jobs.append((fh, fld, grib_url, (rec["offset"], rec["end"])))
 
@@ -299,7 +324,10 @@ def main() -> None:
             smoke_raw = max(0.0, _g("smoke"))
             smoke_ug = smoke_raw * 1e9 if smoke_raw < 1e-2 else smoke_raw
 
-            stp = compute_stp(mlcape, mlcin, srh01, shear06_ms)
+            t2_k = _g("tmp2m")
+            d2_k = _g("dpt2m")
+            lcl_m = max(0.0, 125.0 * (t2_k - d2_k)) if (t2_k > 150.0 and d2_k > 150.0) else None
+            stp = compute_stp(mlcape, mlcin, srh01, shear06_ms, lcl_m=lcl_m)
             scp = compute_scp(mucape, srh03, shear06_ms)
 
             if stp > best_stp:
@@ -375,7 +403,8 @@ def main() -> None:
             w_mph = math.hypot(u10, v10) * 2.23694
             w_dir = (math.degrees(math.atan2(-u10, -v10)) + 360.0) % 360.0
             cld = float(fm["tcdc"][hi]) if "tcdc" in fm and math.isfinite(float(fm["tcdc"][hi])) else 0.0
-            qpf = max(0.0, float(fm["apcp"][hi])) / 25.4 if "apcp" in fm and math.isfinite(float(fm["apcp"][hi])) else 0.0
+            apcp_span = max(1, int(fh_apcp_span.get(fh, 1)))
+            qpf = (max(0.0, float(fm["apcp"][hi])) / (25.4 * apcp_span)) if "apcp" in fm and math.isfinite(float(fm["apcp"][hi])) else 0.0
             pres = float(fm["pres"][hi]) / 100.0 if "pres" in fm and math.isfinite(float(fm["pres"][hi])) else 1013.2
             step_ptype = (
                 "Freezing Rain" if ("cfrzr" in fm and float(fm["cfrzr"][hi]) >= 0.5) else
@@ -418,7 +447,7 @@ def main() -> None:
                         "wind_mph": finite_or_none(math.hypot(u_i, v_i) * 2.23694, 1),
                         "wind_dir_deg": int(round((math.degrees(math.atan2(-u_i, -v_i)) + 360.0) % 360.0)),
                         "cloud_pct": finite_or_none(p0["cloud_pct"] + (p1["cloud_pct"] - p0["cloud_pct"]) * frac, 0),
-                        "qpf_in": finite_or_none((p0["qpf_in"] + (p1["qpf_in"] - p0["qpf_in"]) * frac) / max(1, 3 if h_step > 1 else 1), 3),
+                        "qpf_in": finite_or_none(p0["qpf_in"] + (p1["qpf_in"] - p0["qpf_in"]) * frac, 3),
                         "pres_hpa": finite_or_none(p0["pres_hpa"] + (p1["pres_hpa"] - p0["pres_hpa"]) * frac, 1),
                         "winter_ptype": p0["winter_ptype"] if frac < 0.5 else p1["winter_ptype"],
                     }
@@ -501,9 +530,14 @@ def main() -> None:
             smk = np.where(smk_raw < 1e-2, smk_raw * 1e9, smk_raw)
 
             cin_t = np.where(mlci <= -200.0, 0.0, np.where(mlci >= -50.0, 1.0, (200.0 + mlci) / 150.0))
+            if "tmp2m" in fm and "dpt2m" in fm:
+                lcl_a = np.maximum(0.0, 125.0 * (_ra("tmp2m") - _ra("dpt2m")))
+                lcl_t = np.where(lcl_a <= 1000.0, 1.0, np.where(lcl_a >= 2000.0, 0.0, (2000.0 - lcl_a) / 1000.0))
+            else:
+                lcl_t = 1.0
             stp_a = np.where(
                 (mlc >= 100.0) & (s1 > 0.0) & (sh_ms >= 12.5),
-                np.maximum(0.0, (mlc / 1500.0) * (s1 / 150.0) * (np.minimum(sh_ms, 30.0) / 20.0) * cin_t),
+                np.maximum(0.0, (mlc / 1500.0) * (s1 / 150.0) * (np.minimum(sh_ms, 30.0) / 20.0) * cin_t * lcl_t),
                 0.0,
             ).astype(np.float32)
             scp_a = np.where(
@@ -543,12 +577,17 @@ def main() -> None:
                     dk = fm["dpt2m"]
                     r_layers[f"h:{t_ct}:dew_f"] = np.where(np.isfinite(dk), (dk - 273.15) * 9.0 / 5.0 + 32.0, np.nan).astype(np.float32)
                 if "u10" in fm and "v10" in fm:
-                    r_layers[f"h:{t_ct}:wind_mph"] = (np.hypot(_ra("u10"), _ra("v10")) * 2.23694).astype(np.float32)
+                    u10_r, v10_r = _ra("u10"), _ra("v10")
+                    r_layers[f"h:{t_ct}:wind_mph"] = (np.hypot(u10_r, v10_r) * 2.23694).astype(np.float32)
+                    r_layers[f"h:{t_ct}:wind_dir_deg"] = ((np.degrees(np.arctan2(-u10_r, -v10_r)) + 360.0) % 360.0).astype(np.float32)
+                if "pres" in fm:
+                    pr = fm["pres"]
+                    r_layers[f"h:{t_ct}:pres_hpa"] = np.where(np.isfinite(pr) & (pr > 50000.0), pr / 100.0, 1013.2).astype(np.float32)
                 if "tcdc" in fm:
                     r_layers[f"h:{t_ct}:cloud_pct"] = np.clip(_ra("tcdc"), 0.0, 100.0).astype(np.float32)
                 if "apcp" in fm:
-                    div = 3.0 if fh > 1 else 1.0
-                    r_layers[f"h:{t_ct}:qpf_in"] = (np.maximum(0.0, _ra("apcp")) / (25.4 * div)).astype(np.float32)
+                    apcp_span_r = max(1, int(fh_apcp_span.get(fh, 1)))
+                    r_layers[f"h:{t_ct}:qpf_in"] = (np.maximum(0.0, _ra("apcp")) / (25.4 * apcp_span_r)).astype(np.float32)
                 r_layers[f"h:{t_ct}:ptype_code"] = step_pt
 
         r_layers.update(

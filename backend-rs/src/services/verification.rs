@@ -478,7 +478,15 @@ async fn log_head_to_head_forecasts(
                                         aifs_d.qpf_in,
                                     );
                                     logged += 1;
-                                    if d_idx >= 2 {
+                                    // Match ensemble.rs 1-to-1: never double-count AIFS when ecmwf_aifs025_single
+                                    // is already inside ENSEMBLE_MODELS (keep logging ecmwf_aifs_s3 independently!).
+                                    let aifs_in_om = daily
+                                        .get("temperature_2m_max_ecmwf_aifs025_single")
+                                        .and_then(|a| a.as_array())
+                                        .and_then(|a| a.get(d_idx))
+                                        .and_then(|v| v.as_f64())
+                                        .is_some();
+                                    if d_idx >= 2 && !aifs_in_om {
                                         let aifs_hb = adaptive.model_high_bias_f.get("ecmwf_aifs_s3").copied().unwrap_or(0.0);
                                         let aifs_lb = adaptive.model_low_bias_f.get("ecmwf_aifs_s3").copied().unwrap_or(0.0);
                                         heeler_hi = heeler_hi * 0.86 + (ah - aifs_hb) * 0.14;
@@ -617,6 +625,8 @@ async fn fetch_nws_daily_benchmark(
 
         // NWS nighttime periods ("Saturday Night", startTime 18:00 local) reach their minimum temp
         // on the FOLLOWING calendar morning (Sunday ~6 AM), matching IEM AR_ASOS daily `min_tmpf`.
+        // Guard against already-in-progress evening "Tonight" periods and prevent later nighttime
+        // slices from overwriting an earlier/colder morning minimum!
         let target_date = if !is_day {
             let start_hr = start
                 .get(11..13)
@@ -635,9 +645,11 @@ async fn fetch_nws_daily_benchmark(
 
         let entry = by_date.entry(target_date).or_insert((None, None, 0.0));
         if is_day {
-            entry.0 = Some(temp);
+            if entry.0.is_none() {
+                entry.0 = Some(temp);
+            }
         } else {
-            entry.1 = Some(temp);
+            entry.1 = Some(entry.1.map(|prev| prev.min(temp)).unwrap_or(temp));
         }
         if pop > entry.2 {
             entry.2 = pop;

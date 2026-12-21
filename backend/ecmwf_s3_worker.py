@@ -54,11 +54,17 @@ STEPS = [12, 24, 36, 48, 72, 96, 120]
 
 WANTED_FIELDS = {
     ("sfc", "", "2t"): "t2m",
+    ("sfc", "", "2d"): "d2m",
     ("sfc", "", "tcwv"): "tcwv",
+    ("sfc", "", "tp"): "tp",
     ("pl", "925", "t"): "t925",
     ("pl", "850", "t"): "t850",
     ("pl", "700", "t"): "t700",
     ("pl", "500", "t"): "t500",
+    ("pl", "925", "r"): "r925",
+    ("pl", "850", "r"): "r850",
+    ("pl", "700", "r"): "r700",
+    ("pl", "500", "r"): "r500",
     ("pl", "700", "gh"): "gh700",
     ("pl", "500", "gh"): "gh500",
     ("pl", "850", "u"): "u850",
@@ -111,66 +117,119 @@ def parse_ecmwf_index(text: str) -> Dict[str, Tuple[int, int]]:
     return wanted
 
 
-def decode_ecmwf_hub_samples(blob: bytes) -> np.ndarray:
-    """Decode a single regular 0.25° lat/lon ECMWF GRIB2 message and sample all 49 AR hubs."""
-    gid = eccodes.codes_new_from_message(blob)
-    try:
-        ni = int(eccodes.codes_get(gid, "Ni"))
-        nj = int(eccodes.codes_get(gid, "Nj"))
-        lat0 = float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees"))
-        lon0 = float(eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees"))
-        dlat = float(eccodes.codes_get(gid, "jDirectionIncrementInDegrees"))
-        dlon = float(eccodes.codes_get(gid, "iDirectionIncrementInDegrees"))
-        j_pos = int(eccodes.codes_get(gid, "jScansPositively"))
-        vals = np.asarray(eccodes.codes_get_values(gid), dtype=np.float64)
-        grid = vals.reshape((nj, ni))
-    finally:
-        eccodes.codes_release(gid)
+def _sat_vapor_pressure_hpa(t_c: float) -> float:
+    """Tetens/Magnus saturation vapor pressure over liquid water (hPa)."""
+    return 6.112 * math.exp((17.67 * t_c) / (t_c + 243.5))
 
-    out = np.empty(len(AR_HUBS), dtype=np.float64)
-    for idx, (_hid, _name, lat, lon, _in_ar) in enumerate(AR_HUBS):
-        # Convert hub lon into grid's longitude convention ([0, 360) or [-180, 180])
-        if lon0 >= 0.0:
-            qlon = lon % 360.0
-            c_f = (qlon - lon0) / dlon
+
+def wet_bulb_pressure_c(t_c: float, rh_pct: float, p_hpa: float) -> float:
+    """Pressure-aware exact psychrometric wet-bulb temperature Tw (°C) via Newton/bisection.
+    Avoids sea-level Stull warm bias aloft at 925/850/700 hPa (Birk et al. 2021 WAF)."""
+    rh = max(5.0, min(100.0, rh_pct))
+    e_actual = (rh / 100.0) * _sat_vapor_pressure_hpa(t_c)
+    gamma = 0.00066 * max(200.0, p_hpa)  # hPa / °C
+    lo, hi = t_c - 30.0, t_c
+    for _ in range(18):
+        mid = 0.5 * (lo + hi)
+        f = _sat_vapor_pressure_hpa(mid) - gamma * (t_c - mid) - e_actual
+        if f > 0.0:
+            hi = mid
         else:
-            c_f = (lon - lon0) / dlon
-        r_f = ((lat - lat0) / dlat) if j_pos else ((lat0 - lat) / dlat)
-        r0 = max(0, min(nj - 2, int(math.floor(r_f))))
-        c0 = int(math.floor(c_f)) % ni
-        c1 = (c0 + 1) % ni
-        fr = max(0.0, min(1.0, r_f - r0))
-        fc = max(0.0, min(1.0, c_f - math.floor(c_f)))
-        v = (
-            grid[r0, c0] * (1.0 - fr) * (1.0 - fc)
-            + grid[r0, c1] * (1.0 - fr) * fc
-            + grid[r0 + 1, c0] * fr * (1.0 - fc)
-            + grid[r0 + 1, c1] * fr * fc
-        )
-        out[idx] = v
-    return out
+            lo = mid
+    return 0.5 * (lo + hi)
 
 
-def classify_winter_column(t_sfc_c: float, t925_c: float, t850_c: float, t700_c: float) -> str:
-    """Physical Arkansas vertical thermal profile classification for precipitation type."""
-    if t_sfc_c > 2.0:
-        return "Rain"
-    warm_nose = max(t925_c, t850_c, t700_c)
-    if t_sfc_c <= 0.5:
-        if warm_nose >= 1.2:
-            # Deep cold sub-freezing refreezing layer at 925 hPa favors sleet pellets over freezing rain
-            if t925_c <= -2.5 and t850_c >= 0.5:
-                return "Sleet"
-            return "Freezing Rain"
-        if warm_nose > 0.0:
-            return "Wintry Mix"
-        return "Snow"
-    # Marginal surface temp (0.5°C..2.0°C)
-    if warm_nose <= -0.5 and t850_c <= -1.5:
-        return "Snow"
-    if warm_nose >= 1.5:
-        return "Rain"
-    return "Wintry Mix"
+def classify_winter_column_birk(
+    t_sfc_c: float,
+    tw_sfc_c: float,
+    t925_c: float,
+    tw925_c: float,
+    t850_c: float,
+    tw850_c: float,
+    t700_c: float,
+    tw700_c: float,
+    r925: float,
+    r850: float,
+    r700: float,
+    r500: float,
+    t500_c: float,
+) -> Tuple[str, float, float, bool]:
+    """Birk et al. (2021 WAF) Revised Wet-Bulb (Tw) Bourgouin energy-area classification
+    with heterogeneous ice-nucleation (-10°C DGZ saturation) check for freezing drizzle.
+    Returns (precip_type, positive_area_jkg, negative_area_jkg, ice_nucleation_present)."""
+    if tw_sfc_c > 1.8 and t_sfc_c > 2.2:
+        return "Rain", 0.0, 0.0, True
+
+    # Vertical profile (p_hpa, Tw_c) from surface up to 700 hPa
+    levels = [
+        (1000.0, tw_sfc_c),
+        (925.0, tw925_c),
+        (850.0, tw850_c),
+        (700.0, tw700_c),
+    ]
+    # Integrate positive melting energy PA (J/kg) and sub-warm-nose negative refreezing energy NA (J/kg)
+    # Using Bourgouin (2000) / Birk (2021): dE = R_d * Tw_mean * ln(p_bot / p_top), R_d = 287.05 J/(kg K)
+    R_D = 287.05
+    pa_aloft = 0.0
+    na_below = 0.0
+    warm_nose_found = False
+    for idx in range(len(levels) - 1, 0, -1):
+        p_top, tw_top = levels[idx]
+        p_bot, tw_bot = levels[idx - 1]
+        dlnp = math.log(p_bot / p_top)
+        if tw_top > 0.0 and tw_bot > 0.0:
+            pa_aloft += R_D * 0.5 * (tw_top + tw_bot) * dlnp
+            warm_nose_found = True
+        elif tw_top <= 0.0 and tw_bot <= 0.0:
+            if warm_nose_found:
+                na_below += R_D * 0.5 * (-(tw_top + tw_bot)) * dlnp
+        else:
+            # Sub-layer zero crossing
+            frac_pos = max(tw_top, tw_bot) / max(1e-6, abs(tw_top - tw_bot))
+            dlnp_pos = dlnp * frac_pos
+            dlnp_neg = dlnp * (1.0 - frac_pos)
+            pa_seg = R_D * 0.5 * max(tw_top, tw_bot) * dlnp_pos
+            na_seg = R_D * 0.5 * (-min(tw_top, tw_bot)) * dlnp_neg
+            if tw_top > 0.0:
+                pa_aloft += pa_seg
+                warm_nose_found = True
+                na_below += na_seg
+            else:
+                # Warming downward toward surface
+                if idx > 1:
+                    pa_aloft += pa_seg
+                    warm_nose_found = True
+                elif warm_nose_found:
+                    na_below += na_seg
+
+    # Heterogeneous ice-nucleation check (Birk 2021): is there saturated air (RH >= 75%) at T <= -10°C?
+    cold_cloud_pairs = [(t925_c, r925), (t850_c, r850), (t700_c, r700), (t500_c, r500)]
+    ice_nucleation = any((tc <= -10.0 and rh >= 75.0) for tc, rh in cold_cloud_pairs)
+    low_cloud_moist = max(r925, r850) >= 82.0
+
+    # Birk et al. (2021) wet-bulb PA/NA regime decision boundaries:
+    # - PA < 2.0 J/kg: all-snow if ice nucleation present, else Freezing Drizzle if Tw_sfc <= 0°C
+    # - PA >= 2.0 J/kg & Tw_sfc <= 0.5°C: Freezing Rain vs Sleet governed by NA vs (46 + 0.66*PA)
+    if tw_sfc_c <= 0.5:
+        if pa_aloft >= 12.0:
+            sleet_thresh = 46.0 + 0.66 * pa_aloft
+            if na_below >= sleet_thresh + 20.0:
+                return "Sleet", pa_aloft, na_below, ice_nucleation
+            if na_below >= sleet_thresh - 15.0:
+                return "Wintry Mix", pa_aloft, na_below, ice_nucleation
+            return "Freezing Rain", pa_aloft, na_below, ice_nucleation
+        if pa_aloft >= 2.0:
+            return ("Sleet" if na_below >= 55.0 else "Wintry Mix"), pa_aloft, na_below, ice_nucleation
+        if not ice_nucleation and low_cloud_moist and tw_sfc_c <= 0.0:
+            return "Freezing Rain", pa_aloft, na_below, False  # Supercooled Freezing Drizzle/Rain
+        return "Snow", pa_aloft, na_below, ice_nucleation
+
+    # Marginal surface wet-bulb (0.5°C..1.8°C)
+    if pa_aloft < 2.0 and tw850_c <= -1.5 and tw_sfc_c <= 1.2:
+        return "Snow", pa_aloft, na_below, ice_nucleation
+    if pa_aloft >= 15.0 or tw_sfc_c >= 1.5:
+        return "Rain", pa_aloft, na_below, ice_nucleation
+    return "Wintry Mix", pa_aloft, na_below, ice_nucleation
 
 
 def main() -> None:
@@ -244,9 +303,12 @@ def main() -> None:
         peak_pwat_in = 0.0
         peak_llj_kt = 0.0
         peak_lapse_c_km = 0.0
+        peak_lllr_c_km = 0.0
         min_t_sfc_c = 99.0
         warm_nose_at_coldest_c: Optional[float] = None
         winter_col = "Rain"
+        has_wet_winter = False
+        prev_tp_m: Optional[float] = None
         day_profiles: Dict[str, Dict[str, Any]] = {}
 
         for step in sorted(grid_vals.keys()):
@@ -259,6 +321,9 @@ def main() -> None:
                 return v if math.isfinite(v) else None
 
             t2m_k = _g("t2m")
+            if t2m_k is None:
+                continue  # Never fabricate 15°C if GRIB message failed!
+            d2m_k = _g("d2m")
             t925_k = _g("t925")
             t850_k = _g("t850")
             t700_k = _g("t700")
@@ -268,12 +333,38 @@ def main() -> None:
             u850 = _g("u850") or 0.0
             v850 = _g("v850") or 0.0
             tcwv = _g("tcwv")
+            tp_m = _g("tp")
 
-            t2m_c = (t2m_k - 273.15) if t2m_k is not None else 15.0
-            t925_c = (t925_k - 273.15) if t925_k is not None else t2m_c - 3.0
-            t850_c = (t850_k - 273.15) if t850_k is not None else t2m_c - 6.0
-            t700_c = (t700_k - 273.15) if t700_k is not None else t2m_c - 14.0
-            t500_c = (t500_k - 273.15) if t500_k is not None else t2m_c - 28.0
+            t2m_c = t2m_k - 273.15
+            if t925_k is None or t850_k is None or t700_k is None or t500_k is None:
+                continue
+            t925_c = t925_k - 273.15
+            t850_c = t850_k - 273.15
+            t700_c = t700_k - 273.15
+            t500_c = t500_k - 273.15
+
+            r925 = max(5.0, min(100.0, _g("r925") if _g("r925") is not None else 75.0))
+            r850 = max(5.0, min(100.0, _g("r850") if _g("r850") is not None else 75.0))
+            r700 = max(5.0, min(100.0, _g("r700") if _g("r700") is not None else 70.0))
+            r500 = max(5.0, min(100.0, _g("r500") if _g("r500") is not None else 60.0))
+            if d2m_k is not None:
+                d2m_c = min(t2m_c, d2m_k - 273.15)
+                rh_sfc = max(5.0, min(100.0, 100.0 * _sat_vapor_pressure_hpa(d2m_c) / max(0.1, _sat_vapor_pressure_hpa(t2m_c))))
+            else:
+                rh_sfc = r925
+
+            tw_sfc_c = wet_bulb_pressure_c(t2m_c, rh_sfc, 1000.0)
+            tw925_c = wet_bulb_pressure_c(t925_c, r925, 925.0)
+            tw850_c = wet_bulb_pressure_c(t850_c, r850, 850.0)
+            tw700_c = wet_bulb_pressure_c(t700_c, r700, 700.0)
+
+            step_precip_mm = 0.0
+            if tp_m is not None:
+                if prev_tp_m is not None:
+                    step_precip_mm = max(0.0, (tp_m - prev_tp_m) * 1000.0)
+                else:
+                    step_precip_mm = max(0.0, tp_m * 1000.0)
+                prev_tp_m = tp_m
 
             pwat_in = (max(0.0, tcwv) / 25.4) if tcwv is not None else 0.0
             llj_kt = math.hypot(u850, v850) * 1.94384
@@ -285,41 +376,59 @@ def main() -> None:
                     dz /= 9.80665
                 if dz > 500.0:
                     lapse = (t700_c - t500_c) / (dz / 1000.0)
+            # 0-3 km low-level lapse rate (LLLR, C/km) for Sherburn & Parker (2014) SHERBE/SHERBS3
+            lllr_c_km = max(0.0, (t2m_c - t700_c) / 2.95)
 
-            step_col = classify_winter_column(t2m_c, t925_c, t850_c, t700_c)
-            warm_nose_c = max(t925_c, t850_c, t700_c)
+            step_col, pa_jkg, na_jkg, ice_nuc = classify_winter_column_birk(
+                t2m_c, tw_sfc_c, t925_c, tw925_c, t850_c, tw850_c, t700_c, tw700_c,
+                r925, r850, r700, r500, t500_c,
+            )
+            warm_nose_c = max(tw925_c, tw850_c, tw700_c)
+            is_wet_step = (tp_m is None) or (step_precip_mm >= 0.25)
 
             if step <= 72:
                 peak_pwat_in = max(peak_pwat_in, pwat_in)
                 peak_llj_kt = max(peak_llj_kt, llj_kt)
                 peak_lapse_c_km = max(peak_lapse_c_km, lapse)
+                peak_lllr_c_km = max(peak_lllr_c_km, lllr_c_km)
                 if t2m_c < min_t_sfc_c:
                     min_t_sfc_c = t2m_c
                     warm_nose_at_coldest_c = warm_nose_c
-                    winter_col = step_col
-                elif step_col == "Freezing Rain" and winter_col != "Freezing Rain":
+                    if is_wet_step:
+                        winter_col = step_col
+                        if step_col in ("Freezing Rain", "Sleet", "Wintry Mix", "Snow"):
+                            has_wet_winter = True
+                elif is_wet_step and step_col == "Freezing Rain" and winter_col != "Freezing Rain":
                     winter_col = "Freezing Rain"
                     warm_nose_at_coldest_c = warm_nose_c
+                    has_wet_winter = True
 
             valid_ct = (cyc_dt + dt.timedelta(hours=step)).astimezone(CT)
             d_iso = valid_ct.strftime("%Y-%m-%d")
             prev = day_profiles.get(d_iso)
+            eff_col = step_col if is_wet_step else "Rain"
             priority = {"Freezing Rain": 4, "Sleet": 3, "Wintry Mix": 2, "Snow": 1, "Rain": 0}
-            if prev is None or priority.get(step_col, 0) > priority.get(prev["winter_profile"], 0):
+            if prev is None or priority.get(eff_col, 0) > priority.get(prev["winter_profile"], 0):
                 day_profiles[d_iso] = {
                     "date": d_iso,
-                    "winter_profile": step_col,
+                    "winter_profile": eff_col,
                     "t850_c": round(t850_c, 1),
                     "t925_c": round(t925_c, 1),
+                    "tw850_c": round(tw850_c, 1),
                     "warm_nose_c": round(warm_nose_c, 1),
+                    "bourgouin_pa_jkg": round(pa_jkg, 1),
+                    "bourgouin_na_jkg": round(na_jkg, 1),
+                    "ice_nucleation": ice_nuc,
                     "pwat_in": round(pwat_in, 2),
                     "llj_850_kt": int(round(llj_kt)),
                     "lapse_700_500_c_km": round(lapse, 2),
+                    "lapse_0_3km_c_km": round(lllr_c_km, 2),
                 }
             else:
                 prev["pwat_in"] = round(max(prev["pwat_in"], pwat_in), 2)
                 prev["llj_850_kt"] = max(prev["llj_850_kt"], int(round(llj_kt)))
                 prev["lapse_700_500_c_km"] = round(max(prev["lapse_700_500_c_km"], lapse), 2)
+                prev["lapse_0_3km_c_km"] = round(max(prev.get("lapse_0_3km_c_km", 0.0), lllr_c_km), 2)
 
         pwat_pct = int(round((peak_pwat_in / max(0.2, climo_pwat)) * 100.0))
         cities_out[hub_id] = {
@@ -327,9 +436,10 @@ def main() -> None:
             "pwat_pct_normal": pwat_pct,
             "llj_850_max_kt": int(round(peak_llj_kt)),
             "lapse_700_500_max_c_km": round(peak_lapse_c_km, 2),
+            "lapse_0_3km_max_c_km": round(peak_lllr_c_km, 2),
             "min_sfc_c": round(min_t_sfc_c, 1) if min_t_sfc_c < 90.0 else None,
             "warm_nose_c": finite_or_none(warm_nose_at_coldest_c, 1),
-            "winter_profile": winter_col,
+            "winter_profile": winter_col if has_wet_winter else "Rain",
             "days": [day_profiles[k] for k in sorted(day_profiles.keys())],
         }
         if in_ar:
@@ -338,7 +448,7 @@ def main() -> None:
                 ar_max_pwat_city = hub_name
             ar_max_llj_kt = max(ar_max_llj_kt, int(round(peak_llj_kt)))
             ar_max_lapse = max(ar_max_lapse, peak_lapse_c_km)
-            if winter_col in ("Freezing Rain", "Sleet", "Wintry Mix", "Snow") and min_t_sfc_c <= 1.5:
+            if has_wet_winter and winter_col in ("Freezing Rain", "Sleet", "Wintry Mix", "Snow") and min_t_sfc_c <= 1.5:
                 ar_warm_nose_cities.append(f"{hub_name} ({winter_col})")
 
     out = {

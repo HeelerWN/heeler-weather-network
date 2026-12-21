@@ -26,6 +26,14 @@ pub struct RaobSounding {
     pub shear_0_6km_kt: Option<f64>,
     pub pwat_in: Option<f64>,
     pub surface_inversion_c: Option<f64>,
+    #[serde(default)]
+    pub bourgouin_pa_jkg: Option<f64>,
+    #[serde(default)]
+    pub bourgouin_na_jkg: Option<f64>,
+    #[serde(default)]
+    pub ice_nucleation_present: Option<bool>,
+    #[serde(default)]
+    pub winter_ptype_diag: Option<String>,
     pub summary: String,
 }
 
@@ -52,6 +60,33 @@ fn vapor_pressure_hpa(td_c: f64) -> f64 {
 fn mixing_ratio(pres_hpa: f64, td_c: f64) -> f64 {
     let e = vapor_pressure_hpa(td_c);
     (0.622 * e) / (pres_hpa - e).max(1.0)
+}
+
+/// Exact pressure-aware iterative psychrometric wet-bulb temperature `Tw(T, Td, P)` (°C).
+/// Solves `cp * (T - Tw) = Lv * (ws(Tw, P) - w(Td, P))` via bisection in `[Td, T]` so 850/700 hPa
+/// aloft levels avoid the +0.5–1.5°C sea-level Stull warm bias (Birk et al. 2021, WAF).
+pub fn wet_bulb_pressure_c(t_c: f64, td_c: f64, pres_hpa: f64) -> f64 {
+    let td = td_c.min(t_c);
+    if (t_c - td) < 0.05 {
+        return td;
+    }
+    let p = pres_hpa.clamp(100.0, 1080.0);
+    let w_obs = mixing_ratio(p, td);
+    let mut lo = td;
+    let mut hi = t_c;
+    // cp / Lv ≈ 1004.67 / 2.501e6 = 0.000401707 K^-1
+    const CP_OVER_LV: f64 = 1004.67 / 2_501_000.0;
+    for _ in 0..14 {
+        let mid = 0.5 * (lo + hi);
+        let lhs = CP_OVER_LV * (t_c - mid);
+        let rhs = mixing_ratio(p, mid) - w_obs;
+        if rhs > lhs {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    0.5 * (lo + hi)
 }
 
 /// Parses an IEM `/json/raob.py?station=...&ts=...` response into observed upper-air diagnostics.
@@ -126,22 +161,13 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
         _ => None,
     };
 
-    // Wet-bulb approximation (°C) from T (°C) and Td (°C) so dry warm layers above a cold surface
-    // do NOT trigger false freezing-rain/sleet warnings when wet-bulb Tw <= 0°C!
-    let approx_tw_c = |t_c: f64, td_opt: Option<f64>| -> f64 {
-        let Some(td_c) = td_opt else {
-            return t_c;
-        };
-        let rh = (100.0
-            * ((17.625 * td_c) / (243.04 + td_c) - (17.625 * t_c) / (243.04 + t_c)).exp())
-        .clamp(5.0, 100.0);
-        // Stull (2011) empirical wet-bulb formula (accurate within ±0.3°C across Arkansas winter range)
-        let tw = t_c * (0.151977 * (rh + 8.313659).sqrt()).atan()
-            + (t_c + rh).atan()
-            - (rh - 1.676331).atan()
-            + 0.00391838 * rh.powf(1.5) * (0.023101 * rh).atan()
-            - 4.686035;
-        tw.min(t_c)
+    // Exact pressure-aware wet-bulb `Tw(T, Td, P)` (°C) across every sounding level (Birk et al. 2021, WAF)
+    let level_tw_c = |l: &RaobLevel| -> Option<f64> {
+        let t_c = l.tmpc?;
+        Some(match l.dwpc {
+            Some(td_c) => wet_bulb_pressure_c(t_c, td_c, l.pres),
+            None => t_c,
+        })
     };
 
     // Warm nose detection between 960mb and 680mb (captures shallow Arkansas Fall-Line warm noses!)
@@ -156,10 +182,85 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
     let warm_nose_max_tw_c = levels
         .iter()
         .filter(|l| l.pres <= 960.0 && l.pres >= 680.0)
-        .filter_map(|l| l.tmpc.map(|t| approx_tw_c(t, l.dwpc)))
+        .filter_map(|l| level_tw_c(l))
         .fold(None::<f64>, |acc, tw| {
             Some(acc.map(|p| p.max(tw)).unwrap_or(tw))
         });
+
+    // Revised Wet-Bulb Bourgouin Positive Area (PA, elevated melting energy Tw > 0°C)
+    // and Negative Area (NA, sub-freezing refreezing energy Tw < 0°C below warm nose) in J/kg
+    // plus Birk et al. (2021) -10°C dendritic ice-nucleation check (detects freezing drizzle!).
+    let tw_prof: Vec<(f64, f64, f64, Option<f64>)> = levels
+        .iter()
+        .filter(|l| l.hght >= sfc_hght && l.pres >= 400.0)
+        .filter_map(|l| {
+            let t = l.tmpc?;
+            let tw = level_tw_c(l)?;
+            let rh = l.dwpc.map(|td| {
+                (100.0 * ((17.625 * td) / (243.04 + td) - (17.625 * t) / (243.04 + t)).exp())
+                    .clamp(1.0, 100.0)
+            });
+            Some((l.pres, t, tw, rh))
+        })
+        .collect();
+    let mut pa_jkg = 0.0_f64;
+    let mut na_jkg = 0.0_f64;
+    let mut found_warm_top = false;
+    let mut ice_nuc = false;
+    let mut low_moist = false;
+    const RD: f64 = 287.05;
+    for &(p, t, _tw, rh_opt) in &tw_prof {
+        if let Some(rh) = rh_opt {
+            if t <= -10.0 && rh >= 70.0 {
+                ice_nuc = true;
+            }
+            if p >= 700.0 && rh >= 85.0 {
+                low_moist = true;
+            }
+        }
+    }
+    // Integrate PA across all elevated layers where Tw > 0°C above a sub-freezing surface,
+    // and NA across the sub-freezing surface layer below the warm nose (or entire cold layer if PA > 0).
+    let sfc_tw_c = tw_prof.first().map(|x| x.2).unwrap_or(sfc_tmpc);
+    for w in tw_prof.windows(2) {
+        let (p0, _, tw0, _) = w[0];
+        let (p1, _, tw1, _) = w[1];
+        if p0 <= p1 || p1 < 500.0 {
+            continue;
+        }
+        let dlnp = (p0 / p1).ln();
+        let tw_avg = 0.5 * (tw0 + tw1);
+        if tw_avg > 0.0 && p0 <= 985.0 {
+            pa_jkg += RD * tw_avg * dlnp;
+            found_warm_top = true;
+        } else if tw_avg < 0.0 && !found_warm_top {
+            na_jkg += RD * (-tw_avg) * dlnp;
+        }
+    }
+    let pa_rounded = (pa_jkg * 10.0).round() / 10.0;
+    let na_rounded = (na_jkg * 10.0).round() / 10.0;
+    let winter_ptype_diag = if sfc_tw_c <= 1.2 {
+        if pa_jkg >= 12.0 && sfc_tw_c <= 0.5 {
+            let sleet_thresh = 46.0 + 0.66 * pa_jkg;
+            if na_jkg >= sleet_thresh + 20.0 {
+                Some("Sleet".to_string())
+            } else if na_jkg >= sleet_thresh - 15.0 {
+                Some("Wintry Mix".to_string())
+            } else {
+                Some("Freezing Rain".to_string())
+            }
+        } else if pa_jkg >= 2.0 && sfc_tw_c <= 0.5 {
+            Some(if na_jkg >= 55.0 { "Sleet" } else { "Wintry Mix" }.to_string())
+        } else if !ice_nuc && low_moist && sfc_tw_c <= 0.0 {
+            Some("Freezing Drizzle".to_string())
+        } else if sfc_tw_c <= 0.8 {
+            Some("Snow".to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     // Lowest 1000m AGL inversion / cap strength
     let max_low_t = levels
@@ -173,16 +274,15 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
         Some(0.0)
     };
 
-    // Linearly interpolated 0°C Freezing level AGL (ft) — handles elevated warm noses & avoids 5,000-ft snapping!
+    // Linearly interpolated 0°C Wet-Bulb Freezing level AGL (ft) — handles evaporative cooling & elevated warm noses!
     let freezing_level_agl_ft = {
-        let valid_t: Vec<(f64, f64)> = levels
+        let valid_tw: Vec<(f64, f64)> = levels
             .iter()
             .filter(|l| l.hght >= sfc_hght)
-            .filter_map(|l| l.tmpc.map(|t| (l.hght - sfc_hght, t)))
+            .filter_map(|l| level_tw_c(l).map(|tw| (l.hght - sfc_hght, tw)))
             .collect();
         let mut crossed_ft: Option<i32> = None;
-        // Find highest downward 0°C crossing (correctly locates top of elevated warm nose when surface <= 0°C)
-        for pair in valid_t.windows(2) {
+        for pair in valid_tw.windows(2) {
             let (h0, t0) = pair[0];
             let (h1, t1) = pair[1];
             if t0 > 0.0 && t1 <= 0.0 && h1 > h0 {
@@ -193,7 +293,7 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
         }
         if crossed_ft.is_some() {
             crossed_ft
-        } else if sfc_tmpc <= 0.0 {
+        } else if sfc_tw_c <= 0.0 {
             Some(0)
         } else {
             None
@@ -283,7 +383,16 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
         // so dry clear-sky radiational inversions never trigger false freezing-rain/sleet alarms!
         let has_moisture = pwat_in.unwrap_or(0.5) >= 0.35;
         if sf <= 35.0 && wn >= 0.5 && wn_tw >= 0.1 && wn > sfc_tmpc + 0.5 && has_moisture {
-            summary_parts.push(format!("WARM NOSE +{:.1}°C (Tw +{:.1}°C — freezing rain/sleet risk)", wn, wn_tw));
+            summary_parts.push(format!(
+                "WARM NOSE +{:.1}°C (Tw +{:.1}°C, Birk PA={:.0}/NA={:.0} J/kg — {})",
+                wn,
+                wn_tw,
+                pa_rounded,
+                na_rounded,
+                winter_ptype_diag.as_deref().unwrap_or("freezing rain/sleet risk")
+            ));
+        } else if sf <= 33.0 && winter_ptype_diag.as_deref() == Some("Freezing Drizzle") {
+            summary_parts.push("SUPERCOOLED CLOUD (no -10°C ice nucleation — freezing drizzle risk)".to_string());
         }
     }
 
@@ -304,6 +413,10 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
         shear_0_6km_kt,
         pwat_in,
         surface_inversion_c,
+        bourgouin_pa_jkg: Some(pa_rounded),
+        bourgouin_na_jkg: Some(na_rounded),
+        ice_nucleation_present: Some(ice_nuc),
+        winter_ptype_diag,
         summary: summary_parts.join(" · "),
     })
 }
@@ -416,5 +529,11 @@ mod tests {
         assert!(s.shear_0_6km_kt.unwrap() > 50.0);
         assert!(s.pwat_in.unwrap() > 0.3);
         assert!(s.summary.contains("WARM NOSE"));
+        assert!(s.bourgouin_pa_jkg.unwrap_or(0.0) > 15.0);
+        assert_eq!(s.winter_ptype_diag.as_deref(), Some("Freezing Rain"));
+        // Pressure-aware wet-bulb at 850 hPa must be cooler than at 1013.25 hPa for the same T & Td
+        let tw_850 = wet_bulb_pressure_c(5.0, -5.0, 850.0);
+        let tw_sfc = wet_bulb_pressure_c(5.0, -5.0, 1013.25);
+        assert!(tw_850 < tw_sfc && tw_850 > -5.0 && tw_sfc < 5.0);
     }
 }

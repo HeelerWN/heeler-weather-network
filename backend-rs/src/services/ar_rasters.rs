@@ -173,6 +173,100 @@ impl ArRasterBundle {
         v.is_finite().then_some(v)
     }
 
+    /// Spatial Neighborhood Maximum & Exceedance Probability (`NEP`, UK Met Office IMPROVER /
+    /// NOAA HREF standard) within `radius_km` of `(lat, lon)` so convective QPF, UH, and MESH
+    /// are never distorted by single-cell displacement jitter.
+    #[allow(dead_code)]
+    pub fn sample_neighborhood_stats(
+        &self,
+        layer: &str,
+        lat: f64,
+        lon: f64,
+        radius_km: f64,
+        threshold: f64,
+    ) -> Option<(f64, f64, f64)> {
+        if !self.in_bounds(lat, lon) {
+            return None;
+        }
+        let p = self.plane(layer)?;
+        let n = self.grid_n;
+        let fy = ((self.dom_north - lat) / (self.dom_north - self.dom_south)).clamp(0.0, 1.0)
+            * (n - 1) as f64;
+        let fx = ((lon - self.dom_west) / (self.dom_east - self.dom_west)).clamp(0.0, 1.0)
+            * (n - 1) as f64;
+        let km_per_row = ((self.dom_north - self.dom_south) * 111.32) / (n - 1).max(1) as f64;
+        let km_per_col = ((self.dom_east - self.dom_west) * 111.32 * lat.to_radians().cos().max(0.3))
+            / (n - 1).max(1) as f64;
+        let r_rad = (radius_km / km_per_row.max(0.5)).ceil() as isize;
+        let c_rad = (radius_km / km_per_col.max(0.5)).ceil() as isize;
+        let rc = fy.round() as isize;
+        let cc = fx.round() as isize;
+        let mut max_v = f64::NEG_INFINITY;
+        let mut sum_v = 0.0_f64;
+        let mut cnt = 0usize;
+        let mut exceed = 0usize;
+        let r2_km = radius_km * radius_km;
+        for dr in -r_rad..=r_rad {
+            let rr = rc + dr;
+            if rr < 0 || rr >= n as isize {
+                continue;
+            }
+            let dy_km = (rr as f64 - fy) * km_per_row;
+            for dc in -c_rad..=c_rad {
+                let cc2 = cc + dc;
+                if cc2 < 0 || cc2 >= n as isize {
+                    continue;
+                }
+                let dx_km = (cc2 as f64 - fx) * km_per_col;
+                if dx_km * dx_km + dy_km * dy_km > r2_km {
+                    continue;
+                }
+                let v = p[(rr as usize) * n + (cc2 as usize)] as f64;
+                if v.is_finite() {
+                    if v > max_v {
+                        max_v = v;
+                    }
+                    sum_v += v;
+                    cnt += 1;
+                    if v >= threshold {
+                        exceed += 1;
+                    }
+                }
+            }
+        }
+        if cnt == 0 {
+            None
+        } else {
+            Some((max_v, sum_v / cnt as f64, exceed as f64 / cnt as f64))
+        }
+    }
+
+    fn sample_hourly_circular_deg(&self, i0: usize, i1: usize, frac: f64, field: &str, lat: f64, lon: f64) -> Option<f64> {
+        let k0 = format!("h:{}:{}", self.hourly_times[i0], field);
+        let d0 = self.sample_nearest(&k0, lat, lon);
+        if i0 == i1 {
+            return d0;
+        }
+        let k1 = format!("h:{}:{}", self.hourly_times[i1], field);
+        let d1 = self.sample_nearest(&k1, lat, lon);
+        match (d0, d1) {
+            (Some(a), Some(b)) => {
+                let ra = a.to_radians();
+                let rb = b.to_radians();
+                let sx = ra.sin() * (1.0 - frac) + rb.sin() * frac;
+                let cx = ra.cos() * (1.0 - frac) + rb.cos() * frac;
+                if sx.hypot(cx) > 1e-5 {
+                    Some(sx.atan2(cx).to_degrees().rem_euclid(360.0))
+                } else {
+                    Some(a)
+                }
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     /// Finds bracketing indices `(i0, i1, frac)` in sorted `self.hourly_times` (`YYYY-MM-DDTHH:00`)
     /// for exact temporal linear interpolation across 1h–3h forecast steps.
     fn bracket_hourly(&self, time_ct: &str) -> Option<(usize, usize, f64)> {
@@ -415,15 +509,24 @@ pub fn sample_hrrr_hourly(expected_cycle_utc: &str, lat: f64, lon: f64, time_ct:
     let pcode = b
         .sample_nearest(&format!("h:{}:ptype_code", b.hourly_times[pt_idx]), lat, lon)
         .unwrap_or(0.0);
+    let wdir_deg = b
+        .sample_hourly_circular_deg(i0, i1, frac, "wind_dir_deg", lat, lon)
+        .map(|d| d.round().rem_euclid(360.0) as i32)
+        .unwrap_or(0);
+    let pres_hpa = b
+        .sample_hourly_field(i0, i1, frac, "pres_hpa", lat, lon)
+        .filter(|&p| (850.0..=1080.0).contains(&p))
+        .map(round1)
+        .unwrap_or(1013.2);
     Some(HrrrHourlyPoint {
         time_ct: time_ct.get(0..16).unwrap_or(time_ct).to_string(),
         temp_f: Some(round1(temp)),
         dew_f: b.sample_hourly_field(i0, i1, frac, "dew_f", lat, lon).map(round1),
         wind_mph: b.sample_hourly_field(i0, i1, frac, "wind_mph", lat, lon).map(round1),
-        wind_dir_deg: 0,
+        wind_dir_deg: wdir_deg,
         cloud_pct: b.sample_hourly_field(i0, i1, frac, "cloud_pct", lat, lon).map(|v| v.clamp(0.0, 100.0).round()),
         qpf_in: b.sample_hourly_field(i0, i1, frac, "qpf_in", lat, lon).map(|v| round3(v.max(0.0))),
-        pres_hpa: 1013.2,
+        pres_hpa,
         winter_ptype: ptype_from_code(pcode),
     })
 }
@@ -438,6 +541,12 @@ pub fn sample_rrfs_city(expected_cycle_utc: &str, lat: f64, lon: f64) -> Option<
         return None;
     }
     let mlcape = b.sample_bilinear("mlcape", lat, lon)?;
+    let soilw = b.sample_bilinear("soilw", lat, lon).filter(|&w| w > 0.02 && w <= 1.0).map(round3);
+    let soil_pct = b
+        .sample_bilinear("soil_pct", lat, lon)
+        .filter(|&v| v >= 1.5 && v <= 99.0)
+        .map(round1)
+        .or_else(|| soilw.map(|sw| round1(((sw - 0.08) / 0.30 * 100.0).clamp(0.0, 100.0))));
     Some(RrfsCityMetrics {
         mlcape_jkg: mlcape.max(0.0).round() as i32,
         srh_0_1km: b.sample_bilinear("srh01", lat, lon).unwrap_or(0.0).max(0.0).round() as i32,
@@ -445,7 +554,8 @@ pub fn sample_rrfs_city(expected_cycle_utc: &str, lat: f64, lon: f64) -> Option<
         gust_mph: b.sample_bilinear("gust_mph", lat, lon).unwrap_or(0.0).max(0.0).round() as i32,
         refc_dbz: round1(b.sample_bilinear("refc_dbz", lat, lon).unwrap_or(0.0)),
         snow_depth_in: round2(b.sample_bilinear("snod_in", lat, lon).unwrap_or(0.0).max(0.0)),
-        soilw_10cm: b.sample_bilinear("soilw", lat, lon).filter(|&w| w > 0.02 && w <= 1.0).map(round3),
+        soilw_10cm: soilw,
+        soil_moisture_pct: soil_pct,
     })
 }
 

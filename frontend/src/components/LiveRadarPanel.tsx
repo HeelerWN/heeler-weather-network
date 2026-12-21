@@ -229,8 +229,10 @@ function formatReportCentralTime(rawUtc: string): string {
 function friendlyProductLabel(id: string, fallback: string): string {
   switch ((id || '').toLowerCase()) {
     case 'ref':
+    case 'reflectivity':
       return 'Rain & Hail';
     case 'vel':
+    case 'velocity':
       return 'Wind Speed';
     case 'srv':
       return 'Rotation (SRV)';
@@ -238,6 +240,10 @@ function friendlyProductLabel(id: string, fallback: string): string {
       return 'Debris (CC)';
     case 'zdr':
       return 'Hail Check (ZDR)';
+    case 'zdr_col':
+      return '3D Updraft (ZDR Col)';
+    case 'qpe_ra':
+      return 'Rain Rate (R(A))';
     case 'sw':
       return 'Turbulence';
     default:

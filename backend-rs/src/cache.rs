@@ -460,21 +460,23 @@ impl CacheStore {
         } else {
             -1.0
         };
+        // Negative sentinel (< 0.0) preserves any existing non-zero precip_in on conflict
+        // so /api/home daily updates never overwrite QPF logged by verification.rs!
         let safe_precip = if precip_in.is_finite() {
-            precip_in.max(0.0)
+            if precip_in < 0.0 { -1.0 } else { precip_in }
         } else {
-            0.0
+            -1.0
         };
         if let Ok(conn) = self.conn.lock() {
             if let Ok(mut stmt) = conn.prepare_cached(
                 "INSERT INTO verification_forecasts
                  (station_id, location_id, target_date, lead_days, provider, high_f, low_f, precip_prob_pct, precip_in, issued_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CASE WHEN ?9 < 0.0 THEN 0.0 ELSE ?9 END, ?10)
                  ON CONFLICT(station_id, target_date, lead_days, provider) DO UPDATE SET
                    high_f = excluded.high_f,
                    low_f = excluded.low_f,
                    precip_prob_pct = excluded.precip_prob_pct,
-                   precip_in = excluded.precip_in,
+                   precip_in = CASE WHEN ?9 < 0.0 THEN verification_forecasts.precip_in ELSE excluded.precip_in END,
                    issued_at = excluded.issued_at",
             ) {
                 let _ = stmt.execute(params![
@@ -562,6 +564,9 @@ impl CacheStore {
                 observed_station_days: 0,
                 adaptive_calibration_active: false,
                 last_verification_run: last_run,
+                matched_nws_heeler_mae_f: None,
+                matched_nws_official_mae_f: None,
+                matched_nws_samples: None,
                 providers: Vec::new(),
             };
         };
@@ -596,12 +601,22 @@ impl CacheStore {
             within3_lo: usize,
             n_pcp: usize,
             brier_sum: f64,
+            n_cold_ext: usize,
+            abs_cold_ext: f64,
+            n_heat_ext: usize,
+            abs_heat_ext: f64,
+            n_heavy_pcp: usize,
+            heavy_brier_sum: f64,
         }
         let mut stats: HashMap<String, Acc> = HashMap::new();
+        // Exact matched (station_id, target_date, lead_days) intersection for apples-to-apples Heeler vs NWS comparison
+        let mut heeler_by_key: HashMap<(String, String, i32), (f64, f64, Option<f64>, Option<f64>)> = HashMap::new();
+        let mut nws_by_key: HashMap<(String, String, i32), (f64, f64)> = HashMap::new();
 
         if let Ok(mut stmt) = conn.prepare(
             "SELECT vf.provider, vf.high_f, vf.low_f, vf.precip_prob_pct,
-                    vo.actual_high_f, vo.actual_low_f, vo.actual_precip_in
+                    vo.actual_high_f, vo.actual_low_f, vo.actual_precip_in,
+                    vf.station_id, vf.target_date, vf.lead_days
              FROM verification_forecasts vf
              INNER JOIN verification_observations vo
                ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
@@ -616,10 +631,18 @@ impl CacheStore {
                     r.get::<_, Option<f64>>(4)?,
                     r.get::<_, Option<f64>>(5)?,
                     r.get::<_, Option<f64>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i32>(9)?,
                 ))
             }) {
                 for row in rows.flatten() {
-                    let (prov, f_hi, f_lo, f_pop, a_hi, a_lo, a_pcp) = row;
+                    let (prov, f_hi, f_lo, f_pop, a_hi, a_lo, a_pcp, stn_id, t_date, lead_d) = row;
+                    if prov == "heeler_ai" {
+                        heeler_by_key.insert((stn_id, t_date, lead_d), (f_hi, f_lo, a_hi, a_lo));
+                    } else if prov == "nws_official" {
+                        nws_by_key.insert((stn_id, t_date, lead_d), (f_hi, f_lo));
+                    }
                     let entry = stats.entry(prov).or_insert(Acc {
                         n_hi: 0,
                         abs_hi: 0.0,
@@ -631,6 +654,12 @@ impl CacheStore {
                         within3_lo: 0,
                         n_pcp: 0,
                         brier_sum: 0.0,
+                        n_cold_ext: 0,
+                        abs_cold_ext: 0.0,
+                        n_heat_ext: 0,
+                        abs_heat_ext: 0.0,
+                        n_heavy_pcp: 0,
+                        heavy_brier_sum: 0.0,
                     });
                     if let Some(oh) = a_hi {
                         let err = f_hi - oh;
@@ -639,6 +668,10 @@ impl CacheStore {
                         entry.bias_hi += err;
                         if err.abs() <= 3.0 {
                             entry.within3_hi += 1;
+                        }
+                        if oh >= 92.0 {
+                            entry.n_heat_ext += 1;
+                            entry.abs_heat_ext += err.abs();
                         }
                     }
                     if let Some(ol) = a_lo {
@@ -649,6 +682,10 @@ impl CacheStore {
                         if err.abs() <= 3.0 {
                             entry.within3_lo += 1;
                         }
+                        if ol <= 28.0 {
+                            entry.n_cold_ext += 1;
+                            entry.abs_cold_ext += err.abs();
+                        }
                     }
                     if let Some(op) = a_pcp {
                         // Skip `-1.0` missing-PoP sentinel (verification.rs writes -1.0 when PoP is unavailable)
@@ -657,6 +694,10 @@ impl CacheStore {
                             let y = if op >= 0.01 { 1.0 } else { 0.0 };
                             entry.n_pcp += 1;
                             entry.brier_sum += (p - y).powi(2);
+                            if op >= 0.50 {
+                                entry.n_heavy_pcp += 1;
+                                entry.heavy_brier_sum += (p - 1.0).powi(2);
+                            }
                         }
                     }
                 }
@@ -665,6 +706,29 @@ impl CacheStore {
 
         let round2 = |v: f64| (v * 100.0).round() / 100.0;
         let round1 = |v: f64| (v * 10.0).round() / 10.0;
+
+        let mut matched_h_err = 0.0_f64;
+        let mut matched_n_err = 0.0_f64;
+        let mut matched_t_cnt = 0usize;
+        let mut matched_pair_cnt = 0usize;
+        for (k, (nhi, nlo)) in &nws_by_key {
+            if let Some(&(hhi, hlo, a_hi, a_lo)) = heeler_by_key.get(k) {
+                matched_pair_cnt += 1;
+                if let Some(oh) = a_hi {
+                    matched_h_err += (hhi - oh).abs();
+                    matched_n_err += (nhi - oh).abs();
+                    matched_t_cnt += 1;
+                }
+                if let Some(ol) = a_lo {
+                    matched_h_err += (hlo - ol).abs();
+                    matched_n_err += (nlo - ol).abs();
+                    matched_t_cnt += 1;
+                }
+            }
+        }
+        let matched_nws_heeler_mae_f = (matched_t_cnt > 0).then(|| round2(matched_h_err / matched_t_cnt as f64));
+        let matched_nws_official_mae_f = (matched_t_cnt > 0).then(|| round2(matched_n_err / matched_t_cnt as f64));
+        let matched_nws_samples = (matched_pair_cnt > 0).then_some(matched_pair_cnt);
 
         let mut providers = Vec::new();
         let mut total_verified_heeler = 0usize;
@@ -685,6 +749,9 @@ impl CacheStore {
                 let hi_bias = (a.n_hi > 0).then(|| round2(a.bias_hi / a.n_hi as f64));
                 let lo_bias = (a.n_lo > 0).then(|| round2(a.bias_lo / a.n_lo as f64));
                 let brier = (a.n_pcp > 0).then(|| round2(a.brier_sum / a.n_pcp as f64));
+                let cold_ext_mae = (a.n_cold_ext > 0).then(|| round2(a.abs_cold_ext / a.n_cold_ext as f64));
+                let heat_ext_mae = (a.n_heat_ext > 0).then(|| round2(a.abs_heat_ext / a.n_heat_ext as f64));
+                let heavy_brier = (a.n_heavy_pcp > 0).then(|| round2(a.heavy_brier_sum / a.n_heavy_pcp as f64));
 
                 providers.push(VerificationProviderStat {
                     provider_id: pid.to_string(),
@@ -697,6 +764,9 @@ impl CacheStore {
                     low_bias_f: lo_bias,
                     within_3f_pct: within3,
                     precip_brier: brier,
+                    extreme_cold_mae_f: cold_ext_mae,
+                    extreme_heat_mae_f: heat_ext_mae,
+                    heavy_precip_brier: heavy_brier,
                 });
             } else {
                 providers.push(VerificationProviderStat {
@@ -710,6 +780,9 @@ impl CacheStore {
                     low_bias_f: None,
                     within_3f_pct: None,
                     precip_brier: None,
+                    extreme_cold_mae_f: None,
+                    extreme_heat_mae_f: None,
+                    heavy_precip_brier: None,
                 });
             }
         }
@@ -731,6 +804,9 @@ impl CacheStore {
             observed_station_days,
             adaptive_calibration_active: total_verified_heeler >= 10,
             last_verification_run: last_run,
+            matched_nws_heeler_mae_f,
+            matched_nws_official_mae_f,
+            matched_nws_samples,
             providers,
         }
     }

@@ -462,6 +462,13 @@ pub struct VerificationProviderStat {
     pub low_bias_f: Option<f64>,
     pub within_3f_pct: Option<f64>,
     pub precip_brier: Option<f64>,
+    /// KIT Karlsruhe Extreme-Tail & Threshold-Weighted verification metrics (<=28°F cold, >=92°F heat, >=0.50" rain)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extreme_cold_mae_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extreme_heat_mae_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy_precip_brier: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -472,6 +479,13 @@ pub struct VerificationScorecard {
     pub observed_station_days: i64,
     pub adaptive_calibration_active: bool,
     pub last_verification_run: Option<String>,
+    /// Apples-to-apples Heeler vs Official NWS MAE on exact matched (station_id, target_date, lead_days) intersection
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_nws_heeler_mae_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_nws_official_mae_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_nws_samples: Option<usize>,
     pub providers: Vec<VerificationProviderStat>,
 }
 

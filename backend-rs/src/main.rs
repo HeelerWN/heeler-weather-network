@@ -1601,9 +1601,10 @@ async fn resolve_live_obs_for_location(
 
     if let Some(ref stations) = mesh {
         if !stations.is_empty() {
-            // Find the geographically closest active FAA station in the statewide mesh to verify via api.weather.gov
+            // Find the geographically closest active official FAA ASOS/AWOS station (strictly excluding RWIS/CWOP!)
             let (d_faa, closest_id) = stations
                 .iter()
+                .filter(|s| s.kind == services::nws::StationKind::FaaAsos)
                 .map(|s| (services::nws::haversine_miles(loc.lat, loc.lon, s.lat, s.lon), s))
                 .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
                 .map(|(d, s)| (d, s.station_id.clone()))
@@ -1644,11 +1645,23 @@ async fn resolve_live_obs_for_location(
 
             let mut combined: Vec<services::nws::DomainStationObs> =
                 Vec::with_capacity(stations.len() + cwop_vetted.len() + 1);
-            combined.extend_from_slice(stations);
-            if let Some(u) = uscrn_obs {
-                combined.push(u);
+            let mut seen_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(stations.len() + cwop_vetted.len() + 2);
+            for st in stations {
+                if seen_ids.insert(st.station_id.clone()) {
+                    combined.push(st.clone());
+                }
             }
-            combined.extend(cwop_vetted);
+            if let Some(u) = uscrn_obs {
+                if seen_ids.insert(u.station_id.clone()) {
+                    combined.push(u);
+                }
+            }
+            for c in cwop_vetted {
+                if seen_ids.insert(c.station_id.clone()) {
+                    combined.push(c);
+                }
+            }
 
             let target_topo =
                 services::topo::lookup_point_topo(&state.cfg.data_dir, loc.lat, loc.lon);
@@ -2557,7 +2570,7 @@ async fn build_home_forecast(
                                 mid_hi,
                                 mid_lo,
                                 day_f.precip_chance_pct as f64,
-                                0.0,
+                                -1.0, // Preserve any verified QPF logged by verification.rs
                             );
                         }
                     }
@@ -2888,10 +2901,15 @@ async fn build_precip_response(
         String::new()
     };
     // Close the MRMS 1 km QPE verification feedback loop safely once >= 40 verified hub-days exist
+    // AND recompute statewide max_likely / max_worst BEFORE Precip AI synthesis so numbers match 1-to-1!
+    let mut max_likely = max_likely;
+    let mut max_worst = max_worst;
     if tf == "1d" && pt == "all" {
         let sc = state.cache.compute_storm_verification_scorecard(60);
         if sc.calibration_active && (sc.qpf_scale - 1.0).abs() > 0.01 {
             let qs = sc.qpf_scale.clamp(0.85, 1.15);
+            max_likely = 0.0;
+            max_worst = 0.0;
             for p in &mut points {
                 p.most_likely_min_in = ((p.most_likely_min_in * qs) * 100.0).round() / 100.0;
                 p.most_likely_max_in = ((p.most_likely_max_in * qs) * 100.0).round() / 100.0;
@@ -2910,6 +2928,12 @@ async fn build_precip_response(
                         p.worst_case_min_in,
                         p.worst_case_max_in.max(p.worst_case_min_in)
                     );
+                }
+                if p.most_likely_max_in > max_likely {
+                    max_likely = p.most_likely_max_in;
+                }
+                if p.worst_case_max_in > max_worst {
+                    max_worst = p.worst_case_max_in;
                 }
             }
         }
@@ -5122,6 +5146,36 @@ async fn build_severe_response(
             _ => 0,
         }
     };
+    // Close the SPC LSR + MRMS MESH/AzShear verification feedback loop safely once >= 40 verified hub-days exist
+    // BEFORE Severe AI synthesis so AI text, quantized 5% probabilities, and 0-5 intensities match 1-to-1!
+    if day == 1 {
+        let sc = state.cache.compute_storm_verification_scorecard(60);
+        if sc.calibration_active && (sc.severe_prob_scale - 1.0).abs() > 0.01 {
+            let ss = sc.severe_prob_scale.clamp(0.85, 1.15);
+            for p in &mut points {
+                if p.tornado_prob_pct > 0 {
+                    p.tornado_prob_pct =
+                        services::ensemble::quantize_tornado_pct((p.tornado_prob_pct as f64 * ss).clamp(2.0, 60.0));
+                    p.tornado_intensity =
+                        services::ensemble::severe_risk_level_5(p.tornado_prob_pct, p.tornado_sig, true);
+                }
+                if p.wind_prob_pct > 0 {
+                    p.wind_prob_pct =
+                        services::ensemble::quantize_5pct((p.wind_prob_pct as f64 * ss).clamp(5.0, 90.0));
+                    p.wind_intensity =
+                        services::ensemble::severe_risk_level_5(p.wind_prob_pct, p.wind_sig, false);
+                }
+                if p.hail_prob_pct > 0 {
+                    // Official SPC hail maximum is 60% (never 75%!)
+                    p.hail_prob_pct =
+                        services::ensemble::quantize_5pct((p.hail_prob_pct as f64 * ss).clamp(5.0, 60.0));
+                    p.hail_intensity =
+                        services::ensemble::severe_risk_level_5(p.hail_prob_pct, p.hail_sig, false);
+                }
+            }
+        }
+    }
+
     let ar_pts: Vec<&SeverePoint> = points.iter().filter(|p| p.in_arkansas).collect();
     let ar_max_t = ar_pts.iter().map(|p| p.tornado_prob_pct).max().unwrap_or(0);
     let ar_max_w = ar_pts.iter().map(|p| p.wind_prob_pct).max().unwrap_or(0);
@@ -5333,25 +5387,6 @@ async fn build_severe_response(
                 "NOAA REFS 3km ({}-Member Storm-Scale Ensemble)",
                 snap.members
             ));
-        }
-    }
-
-    // Close the SPC LSR + MRMS MESH/AzShear verification feedback loop safely once >= 40 verified hub-days exist
-    if day == 1 {
-        let sc = state.cache.compute_storm_verification_scorecard(60);
-        if sc.calibration_active && (sc.severe_prob_scale - 1.0).abs() > 0.01 {
-            let ss = sc.severe_prob_scale.clamp(0.85, 1.15);
-            for p in &mut points {
-                if p.tornado_prob_pct > 0 {
-                    p.tornado_prob_pct = ((p.tornado_prob_pct as f64 * ss).round() as u8).clamp(2, 60);
-                }
-                if p.wind_prob_pct > 0 {
-                    p.wind_prob_pct = ((p.wind_prob_pct as f64 * ss).round() as u8).clamp(5, 75);
-                }
-                if p.hail_prob_pct > 0 {
-                    p.hail_prob_pct = ((p.hail_prob_pct as f64 * ss).round() as u8).clamp(5, 75);
-                }
-            }
         }
     }
 

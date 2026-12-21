@@ -295,7 +295,7 @@ function renderPatternOverlayCanvas(
               ctx.save();
               ctx.setLineDash([]);
               ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
-              const txt = `${lvl}${labelSuffix}`;
+              const txt = labelSuffix.startsWith('=') ? labelSuffix.slice(1) : `${lvl}${labelSuffix}`;
               const tw = ctx.measureText(txt).width + 8;
               ctx.fillRect(lx - tw / 2, ly - 9, tw, 16);
               ctx.fillStyle = '#f8fafc';
@@ -371,7 +371,7 @@ function renderPatternOverlayCanvas(
     ctx.restore();
   } else if (mode === 'precip_850') {
     // Icy cyan dashed 850mb 0°C freezing line
-    drawIsoLine((p) => p.t850_c, [0], '#38bdf8', 3.2, true, '32°F Freezing Line (aloft)');
+    drawIsoLine((p) => p.t850_c, [0], '#38bdf8', 3.2, true, '=32°F Freezing Line (aloft)');
   } else if (mode === 'temp_anom') {
     drawIsoLine((p) => p.temp_anom_f, [-10, -5, 0, 5, 10], 'rgba(15, 23, 42, 0.65)', 1.5, true, '°F');
   }

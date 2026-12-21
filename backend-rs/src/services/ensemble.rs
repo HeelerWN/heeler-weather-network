@@ -29,11 +29,13 @@ pub const ENSEMBLE_MODELS: [&str; 10] = [
     "gem_seamless",         // CMC RDPS 10km + GEM Global
 ];
 
-/// 7 physics-strong non-redundant models for spatial precipitation maps (excludes AI MSE rain blurring).
-pub const SPATIAL_PRECIP_MODELS: [&str; 7] = [
+/// 8 physics-strong non-redundant models for spatial precipitation maps (excludes AI MSE rain blurring;
+/// includes HRRR 3km alongside RRFS 3km so RRFS never dominates short-range QPF/PoP alone).
+pub const SPATIAL_PRECIP_MODELS: [&str; 8] = [
     "gfs_seamless",
-    "ncep_rrfs_conus",
     "ncep_nbm_conus",
+    "gfs_hrrr",
+    "ncep_rrfs_conus",
     "ecmwf_ifs",
     "ukmo_seamless",
     "icon_seamless",
@@ -66,12 +68,13 @@ pub fn prior_model_weight(model: &str, lead_hours: usize, is_precip: bool) -> f6
         return match model {
             "ncep_nbm_conus" => 1.65,
             "ukmo_seamless" => 1.45,
-            "ncep_rrfs_conus" => if lead_hours <= 84 { 1.40 } else { 0.0 },
-            "gfs_hrrr" => if lead_hours <= 48 { 1.35 } else { 0.0 },
-            "ecmwf_ifs" | "ecmwf_ifs025" => 1.35,
+            "gfs_hrrr" => if lead_hours <= 48 { 1.40 } else { 0.0 },
+            "ecmwf_ifs" | "ecmwf_ifs025" => 1.40,
             "gem_seamless" => 1.25,
             "gfs_seamless" => 1.00,
             "icon_seamless" => 1.00,
+            // NOAA HWT SFE 2024–2026 documented FV3-RRFS convective wet bias -> keep below HRRR & ECMWF
+            "ncep_rrfs_conus" => if lead_hours <= 84 { 0.95 } else { 0.0 },
             "ncep_aigfs025" => 0.70,
             "ecmwf_aifs025_single" => 0.55,
             _ => 1.0,
@@ -173,12 +176,29 @@ pub fn prior_low_model_weight(model: &str, lead_hours: usize) -> f64 {
 /// Computes the physical 1 km USGS DEM elevation lapse-rate & nocturnal cold-air drainage
 /// adjustment (°F) from the `0.15°` snapped Open-Meteo grid coordinate `(glat, glon)` to the
 /// exact user location `(lat, lon)`. Zero extra API calls — uses our embedded `ar_dem_grid.bin`.
+#[allow(dead_code)]
 pub fn snapped_grid_topo_delta_f(
     grid_topo: Option<&crate::services::topo::TopoProfile>,
     loc_topo: Option<&crate::services::topo::TopoProfile>,
     high_phase: f64,
     cloud_pct: f64,
     wind_mph: f64,
+) -> f64 {
+    snapped_grid_topo_delta_with_pcaps_f(grid_topo, loc_topo, high_phase, cloud_pct, wind_mph, 6, 70.0)
+}
+
+/// Full thermal-belt inversion + Utah PCAPS (Persistent Cold-Air Pool) topographic adjustment (°F):
+/// - Allows positive thermal-belt inversions (`night_lapse` up to `+2.0°F/kft`) on calm clear nights.
+/// - Preserves 40% of valley cold-air drainage during winter (`Nov–Mar`) cloudy/foggy calm days
+///   (`cloud >= 70%`, `wind <= 7 mph`, `T <= 42°F`) when NWP mixes out Ozark/Ouachita cold pools too early!
+pub fn snapped_grid_topo_delta_with_pcaps_f(
+    grid_topo: Option<&crate::services::topo::TopoProfile>,
+    loc_topo: Option<&crate::services::topo::TopoProfile>,
+    high_phase: f64,
+    cloud_pct: f64,
+    wind_mph: f64,
+    month: u32,
+    temp_f: f64,
 ) -> f64 {
     let (Some(gt), Some(lt)) = (grid_topo, loc_topo) else {
         return 0.0;
@@ -189,15 +209,60 @@ pub fn snapped_grid_topo_delta_f(
         return 0.0;
     }
     let cloud_f = (cloud_pct / 100.0).clamp(0.0, 1.0);
-    let calm_clear = ((1.0 - cloud_f) * (1.0 - (wind_mph / 12.0).clamp(0.0, 1.0))).clamp(0.0, 1.0);
-    // Dry/mixed daytime lapse (~ -3.5°F/kft sunny, -2.3°F/kft cloudy); gentler overnight lapse + valley pooling
-    let day_lapse = -3.5 + 1.2 * cloud_f;
-    let night_lapse = -2.0 + 0.6 * calm_clear;
+    let calm_f = (1.0 - (wind_mph / 12.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let calm_clear = ((1.0 - cloud_f) * calm_f).clamp(0.0, 1.0);
+    let is_winter_pcaps = (month <= 3 || month >= 11) && cloud_f >= 0.70 && wind_mph <= 7.0 && temp_f <= 42.0;
+    let pcaps_strength = if is_winter_pcaps {
+        ((cloud_f - 0.65) / 0.35).clamp(0.0, 1.0) * (1.0 - (wind_mph / 8.0).clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    // Dry/mixed daytime lapse (-3.5°F/kft sunny, -2.3°F/kft cloudy, weakening to +0.5°F/kft under winter PCAPS stratus)
+    let day_lapse = (-3.5 + 1.2 * cloud_f) * (1.0 - 0.85 * pcaps_strength) + 0.5 * pcaps_strength;
+    // Overnight lapse flips positive (thermal-belt inversion up to +2.0°F/kft) under calm clear skies
+    let night_lapse = -1.8 + 3.8 * calm_clear;
     let lapse = high_phase * day_lapse + (1.0 - high_phase) * night_lapse;
     let elev_shift = lapse * delev_kft;
-    // Negative cold_drainage_index = hollow/valley -> cools strongly on calm clear nights
-    let cdi_shift = (1.0 - high_phase) * calm_clear * 2.4 * dcdi;
-    (elev_shift + cdi_shift).clamp(-4.0, 4.0)
+    // Negative cold_drainage_index = hollow/valley -> cools strongly on calm clear nights & persists in winter PCAPS
+    let night_cdi = (1.0 - high_phase) * calm_clear * 2.4 * dcdi;
+    let pcaps_cdi = high_phase * pcaps_strength * 1.15 * dcdi;
+    (elev_shift + night_cdi + pcaps_cdi).clamp(-4.5, 4.5)
+}
+
+/// Cobb/Baxter/Roebber dynamic thermal Snow-to-Liquid Ratio (SLR, 6:1 to 15:1) calibrated for Arkansas
+/// winter profiles (replaces naive static 10:1 so wet 32°F Ozark snow isn't over-predicted and 15°F
+/// Arctic fluff isn't under-predicted).
+pub fn dynamic_thermal_slr(temp_f: f64) -> f64 {
+    if !temp_f.is_finite() {
+        return 10.0;
+    }
+    if temp_f >= 33.0 {
+        6.0
+    } else if temp_f >= 28.0 {
+        // 33°F -> 6:1, 28°F -> 10:1
+        6.0 + (33.0 - temp_f) * 0.8
+    } else if temp_f >= 18.0 {
+        // 28°F -> 10:1, 18°F -> 13.5:1
+        10.0 + (28.0 - temp_f) * 0.35
+    } else if temp_f >= 10.0 {
+        // 18°F -> 13.5:1, 10°F -> 15:1
+        13.5 + (18.0 - temp_f) * 0.1875
+    } else {
+        15.0
+    }
+}
+
+/// Smoothly interpolates the 4 six-hour diurnal block biases (`0-5`, `6-11`, `12-17`, `18-23`)
+/// across their block centers (`3, 9, 15, 21`) with circular wraparound so hourly curves never
+/// jump artificially at 06:00, 12:00, 18:00, or midnight.
+fn smooth_diurnal_block_bias(blocks: &[f64; 4], hour_f: f64) -> f64 {
+    let h = hour_f.rem_euclid(24.0);
+    // Block centers: idx 0 -> 3.0, idx 1 -> 9.0, idx 2 -> 15.0, idx 3 -> 21.0 (6h spacing)
+    let shifted = (h - 3.0).rem_euclid(24.0);
+    let idx0 = ((shifted / 6.0).floor() as usize) % 4;
+    let idx1 = (idx0 + 1) % 4;
+    let frac = (shifted / 6.0) - (shifted / 6.0).floor();
+    blocks[idx0] * (1.0 - frac) + blocks[idx1] * frac
 }
 
 /// Blends an ensemble-calibrated daily High, Low, and PoP with Direct AWS S3 NOAA NBM v4.3
@@ -332,7 +397,7 @@ async fn fetch_133_member_daily_percentiles(
 ) -> Option<Vec<DailyEnsemblePercentiles>> {
     let glat = snap_model_coord(lat);
     let glon = snap_model_coord(lon);
-    let cache_key = format!("ens182:v3:{:.2}:{:.2}", glat, glon);
+    let cache_key = format!("ens182:v4:{:.2}:{:.2}", glat, glon);
     if let Some(cached) = cache.get_fresh::<Vec<DailyEnsemblePercentiles>>(&cache_key) {
         return Some(cached);
     }
@@ -372,7 +437,7 @@ async fn fetch_133_member_daily_percentiles(
     }
 
     let mut temp_series: Vec<Vec<Option<f64>>> = Vec::new();
-    let mut precip_series: Vec<Vec<Option<f64>>> = Vec::new();
+    let mut precip_series: Vec<(bool, Vec<Option<f64>>)> = Vec::new();
 
     for (k, v) in h {
         if k.starts_with("temperature_2m") {
@@ -381,7 +446,8 @@ async fn fetch_133_member_daily_percentiles(
             }
         } else if k.starts_with("precipitation") {
             if let Some(arr) = v.as_array() {
-                precip_series.push(arr.iter().map(|x| x.as_f64()).collect());
+                let is_ai = k.contains("aifs") || k.contains("aigefs");
+                precip_series.push((is_ai, arr.iter().map(|x| x.as_f64()).collect()));
             }
         }
     }
@@ -431,7 +497,8 @@ async fn fetch_133_member_daily_percentiles(
         }
 
         let mut member_precips = Vec::with_capacity(precip_series.len());
-        for series in &precip_series {
+        let mut physics_precips = Vec::with_capacity(precip_series.len());
+        for (is_ai, series) in &precip_series {
             let mut sum = 0.0;
             let mut any = false;
             for &i in &indices {
@@ -442,6 +509,9 @@ async fn fetch_133_member_daily_percentiles(
             }
             if any {
                 member_precips.push(sum);
+                if !*is_ai {
+                    physics_precips.push(sum);
+                }
             }
         }
 
@@ -455,6 +525,15 @@ async fn fetch_133_member_daily_percentiles(
             let wet = member_precips.iter().filter(|&&p| p >= 0.01).count();
             Some((wet as f64 / member_precips.len() as f64) * 100.0)
         };
+        // Weight physics ensemble members 75% on upper-tail precip_p90 so MSE-smoothed AI members
+        // (82/182) never suppress Arkansas heavy-rain / flash-flood ceilings (KIT Karlsruhe / PNAS 2025).
+        let all_p90 = percentile(&member_precips, 0.90).unwrap_or(0.0);
+        let eff_p90 = if physics_precips.len() >= 15 {
+            let phys_p90 = percentile(&physics_precips, 0.90).unwrap_or(all_p90);
+            0.75 * phys_p90 + 0.25 * all_p90
+        } else {
+            all_p90
+        };
 
         out.push(DailyEnsemblePercentiles {
             date,
@@ -465,7 +544,7 @@ async fn fetch_133_member_daily_percentiles(
             low_p50: percentile(&member_lows, 0.50).unwrap_or(38.0),
             low_p75: percentile(&member_lows, 0.75).unwrap_or(41.0),
             precip_p50: percentile(&member_precips, 0.50).unwrap_or(0.0),
-            precip_p90: percentile(&member_precips, 0.90).unwrap_or(0.0),
+            precip_p90: eff_p90,
             precip_wet_pct,
             member_count: member_highs.len(),
         });
@@ -746,9 +825,13 @@ pub async fn fetch_point_ensemble(
             rrfs_s3_snap
                 .as_ref()
                 .and_then(|s| s.lookup_city(&loc.id, loc.lat, loc.lon))
-                .and_then(|c| c.soilw_10cm)
-                .filter(|&w| w > 0.02)
-                .map(|w| (w * 100.0).clamp(0.0, 100.0))
+                .and_then(|c| {
+                    c.soil_moisture_pct.or_else(|| {
+                        c.soilw_10cm
+                            .filter(|&w| w > 0.02 && w <= 1.0)
+                            .map(|w| ((w - 0.08) / 0.30 * 100.0).clamp(0.0, 100.0))
+                    })
+                })
         });
     let cur_month_ct = chrono::Datelike::month(&now_central);
 
@@ -760,7 +843,7 @@ pub async fn fetch_point_ensemble(
     let mut storm_hours: Vec<String> = Vec::new();
     let mut hr0_wdir_opt: Option<f64> = None;
     let mut raw_hr_temps: Vec<f64> = Vec::with_capacity(36);
-    let mut front_detected = false;
+    let mut front_detected_offset: Option<usize> = None;
 
     for offset in 0..36 {
         let idx = start_idx + offset;
@@ -803,23 +886,27 @@ pub async fn fetch_point_ensemble(
         let ens_temp_probe = weighted_mean_indexed(&temps, &w_temp).unwrap_or(55.0);
         if offset == 0 {
             hr0_wdir_opt = cur_wdir_opt;
-        } else if !front_detected && offset < 12 {
+        } else if front_detected_offset.is_none() && offset < 12 {
             if let (Some(w0), Some(wh)) = (hr0_wdir_opt, cur_wdir_opt) {
                 let dtheta = ((wh - w0 + 540.0) % 360.0 - 180.0).abs();
                 if dtheta >= 60.0 && cur_wind_raw >= 6.0 {
-                    front_detected = true;
+                    front_detected_offset = Some(offset);
                 }
             }
-            if offset >= 3 {
+            if front_detected_offset.is_none() && offset >= 3 {
                 let dt3 = ens_temp_probe - raw_hr_temps[offset - 3];
                 if dt3 <= -8.0 || dt3 >= 10.0 {
-                    front_detected = true;
+                    front_detected_offset = Some(offset);
                 }
             }
         }
         raw_hr_temps.push(ens_temp_probe);
-        // Front-aware Kalman exponential persistence: smoothly decays over 0–12h and resets to 15% post-front!
-        let front_mult = if front_detected { 0.15 } else { 1.0 };
+        // Smooth Front-Aware Kalman exponential persistence: ramps 1.0 -> 0.55 -> 0.15 across frontal passage (zero hard cliff!)
+        let front_mult = match front_detected_offset {
+            None => 1.0,
+            Some(fo) if offset <= fo => 0.55,
+            Some(_) => 0.15,
+        };
         let bias_corr = if offset < 12 {
             avg_bias * (-(offset as f64) / 4.5).exp() * 0.65 * front_mult
         } else {
@@ -937,42 +1024,30 @@ pub async fn fetch_point_ensemble(
             crate::services::ml_mos::MlMosHourlyAdjustment::default()
         };
 
-        // Smooth handoff from live ASOS bias_corr (Hours 0–5) to ML-MOS v3 + 14-day hourly diurnal block calibration (Hours 6–35)
+        // Smooth handoff from live ASOS bias_corr (Hours 0–5) to ML-MOS v3 + smoothly interpolated diurnal bias (Hours 6–35)
         let ml_temp_scale = if offset < 6 {
             0.45 + 0.55 * (offset as f64 / 6.0)
         } else {
             1.0
         };
         let ml_temp_shift = hr_ml.temp_delta_f * ml_temp_scale;
-        let hr_blk = ((hr_num.unwrap_or(12) / 6) as usize).min(3);
+        let smooth_blk_bias = smooth_diurnal_block_bias(
+            &adaptive.hourly_temp_bias_by_block,
+            hr_num.unwrap_or(12) as f64,
+        );
         let block_mean_bias = 0.25 * adaptive.hourly_temp_bias_by_block.iter().sum::<f64>();
         let hr_diurnal_corr = if has_hr_model_bias {
-            (adaptive.hourly_temp_bias_by_block[hr_blk] - block_mean_bias).clamp(-2.0, 2.0) * hr_adapt_scale
+            (smooth_blk_bias - block_mean_bias).clamp(-2.0, 2.0) * hr_adapt_scale
         } else {
-            adaptive.hourly_temp_bias_by_block[hr_blk] * hr_adapt_scale
+            smooth_blk_bias * hr_adapt_scale
         };
         let net_hr_shift = combine_daily_temp_shift(
             applied_hr_online_bias + bias_corr + hr_diurnal_corr,
             ml_temp_shift,
         );
-        let hr_topo_shift = snapped_grid_topo_delta_f(
-            grid_topo_opt.as_ref(),
-            loc_topo_opt.as_ref(),
-            high_phase,
-            cloud_est,
-            wind_raw_f,
-        );
-        let hr_land_shift = crate::services::s3_nwp::snow_soil_albedo_temp_shift_f(
-            local_snow_depth_in,
-            local_soil_moist_pct,
-            high_phase,
-            cloud_est,
-            wind_raw_f,
-            cur_month_ct,
-        );
-        let mut t_center_final = ens_temp_raw + net_hr_shift + hr_topo_shift + hr_land_shift;
-        // Anchor Hours +0..+35 directly to 3 independent native 2.5–3 km direct S3/NOMADS models
-        // (NBM v4.3 2.5 km + HRRR 3 km + RRFS 3 km) — eliminating the 0.15° Open-Meteo grid snap on Days 0–2!
+        // Look up native 2.5–3 km Direct AWS S3 hourly guidance (NBM v4.3 + HRRR 3 km + RRFS 3 km)
+        // and blend into the RAW BASE temperature BEFORE applying Kalman/ML-MOS/DEM/snowpack shifts
+        // so 100% of our live local calibration is preserved instead of 55% wiped out!
         let nbm_hr = nbm_s3_snap
             .as_ref()
             .and_then(|s| s.lookup_hourly(&loc.id, loc.lat, loc.lon, t_iso));
@@ -985,30 +1060,58 @@ pub async fn fetch_point_ensemble(
         let nbm_t = nbm_hr.as_deref().and_then(|n| n.temp_f).filter(|v| v.is_finite() && (-35.0..=125.0).contains(v));
         let hrrr_t = hrrr_hr.as_deref().and_then(|h| h.temp_f).filter(|v| v.is_finite() && (-35.0..=125.0).contains(v));
         let rrfs_t = rrfs_hr.as_deref().and_then(|r| r.temp_f).filter(|v| v.is_finite() && (-35.0..=125.0).contains(v));
-        match (nbm_t, hrrr_t, rrfs_t) {
-            (Some(nt), Some(ht), Some(rt)) => {
-                t_center_final = 0.45 * t_center_final + 0.23 * nt + 0.17 * ht + 0.15 * rt;
-            }
-            (Some(nt), Some(ht), None) => {
-                t_center_final = 0.55 * t_center_final + 0.25 * nt + 0.20 * ht;
-            }
-            (Some(nt), None, Some(rt)) => {
-                t_center_final = 0.55 * t_center_final + 0.25 * nt + 0.20 * rt;
-            }
-            (Some(nt), None, None) => {
-                t_center_final = 0.65 * t_center_final + 0.35 * nt;
-            }
-            (None, Some(ht), Some(rt)) => {
-                t_center_final = 0.60 * t_center_final + 0.22 * ht + 0.18 * rt;
-            }
-            (None, Some(ht), None) => {
-                t_center_final = 0.75 * t_center_final + 0.25 * ht;
-            }
-            (None, None, Some(rt)) => {
-                t_center_final = 0.75 * t_center_final + 0.25 * rt;
-            }
-            (None, None, None) => {}
-        }
+        // Smooth taper past hour 24 so HRRR/NBM horizon ends produce zero step discontinuity
+        let s3_fade = if offset <= 24 {
+            1.0
+        } else {
+            (1.0 - ((offset - 24) as f64 / 14.0) * 0.45).clamp(0.55, 1.0)
+        };
+        let (s3_raw_sum, s3_w_total) = {
+            let mut s = 0.0_f64;
+            let mut w = 0.0_f64;
+            if let Some(nt) = nbm_t { s += nt * 0.23 * s3_fade; w += 0.23 * s3_fade; }
+            if let Some(ht) = hrrr_t { s += ht * 0.17 * s3_fade; w += 0.17 * s3_fade; }
+            if let Some(rt) = rrfs_t { s += rt * 0.12 * s3_fade; w += 0.12 * s3_fade; }
+            (s, w)
+        };
+        let base_temp = if s3_w_total > 0.0 {
+            ens_temp_raw * (1.0 - s3_w_total) + s3_raw_sum
+        } else {
+            ens_temp_raw
+        };
+        // Scale snapped 0.15° DEM shift by non-S3 fraction so native 2.5–3 km S3 terrain isn't double-shifted
+        let hr_topo_shift = snapped_grid_topo_delta_with_pcaps_f(
+            grid_topo_opt.as_ref(),
+            loc_topo_opt.as_ref(),
+            high_phase,
+            cloud_est,
+            wind_raw_f,
+            cur_month_ct,
+            base_temp,
+        ) * (1.0 - s3_w_total * 0.70);
+        let hr_land_shift = crate::services::s3_nwp::snow_soil_albedo_temp_shift_f(
+            local_snow_depth_in,
+            local_soil_moist_pct,
+            high_phase,
+            cloud_est,
+            wind_raw_f,
+            cur_month_ct,
+        );
+        let t_center_final = base_temp + net_hr_shift + hr_topo_shift + hr_land_shift;
+        // Blend S3 high-res dewpoint consistently with base_temp so final T/Td/RH stay physically locked!
+        let nbm_d = nbm_hr.as_deref().and_then(|n| n.dew_f).filter(|v| v.is_finite() && (-45.0..=95.0).contains(v));
+        let hrrr_d = hrrr_hr.as_deref().and_then(|h| h.dew_f).filter(|v| v.is_finite() && (-45.0..=95.0).contains(v));
+        let rrfs_d = rrfs_hr.as_deref().and_then(|r| r.dew_f).filter(|v| v.is_finite() && (-45.0..=95.0).contains(v));
+        let base_dew = {
+            let mut s = 0.0_f64;
+            let mut w = 0.0_f64;
+            if let Some(nd) = nbm_d { s += nd * 0.23 * s3_fade; w += 0.23 * s3_fade; }
+            if let Some(hd) = hrrr_d { s += hd * 0.17 * s3_fade; w += 0.17 * s3_fade; }
+            if let Some(rd) = rrfs_d { s += rd * 0.12 * s3_fade; w += 0.12 * s3_fade; }
+            if w > 0.0 { ens_dew_mid * (1.0 - w) + s } else { ens_dew_mid }
+        };
+        let final_dew = (base_dew + hr_ml.dewpoint_delta_f).min(t_center_final);
+
         let pop = match nbm_hr.as_deref().and_then(|n| n.pop_pct).filter(|v| v.is_finite()) {
             Some(np) => (0.65 * (pop as f64) + 0.35 * np).round().clamp(0.0, 100.0) as u8,
             None => pop,
@@ -1024,19 +1127,11 @@ pub async fn fetch_point_ensemble(
         let t_min = (t_center_final - t_half_raw).round() as i32;
         let t_max = ((t_center_final + t_half_raw).round() as i32).max(t_min + 1);
 
-        // Apply full net temperature shift + ML-MOS v3 calibrated dewpoint shift to hourly RH via Magnus formula
-        let rh_shift = if hr_ml.dewpoint_delta_f.abs() > 0.05 || net_hr_shift.abs() > 0.05 {
-            let rh_base = crate::services::ml_mos::magnus_rh_pct(ens_temp_mid, ens_dew_mid);
-            let rh_cal = crate::services::ml_mos::magnus_rh_pct(
-                ens_temp_mid + net_hr_shift,
-                ens_dew_mid + hr_ml.dewpoint_delta_f,
-            );
-            (rh_cal - rh_base).clamp(-18.0, 18.0)
-        } else {
-            0.0
-        };
-        let rh_min = (rh_min_raw + rh_shift).round().clamp(5.0, 100.0) as u8;
-        let rh_max = (rh_max_raw + rh_shift).round().clamp(rh_min as f64, 100.0) as u8;
+        // Enforce exact Magnus T/Td/RH parity using final calibrated temperature & dewpoint
+        let rh_half_spread = (0.5 * (rh_max_raw - rh_min_raw)).clamp(3.0, 12.0);
+        let rh_center_cal = crate::services::ml_mos::magnus_rh_pct(t_center_final, final_dew);
+        let rh_min = (rh_center_cal - rh_half_spread).round().clamp(5.0, 100.0) as u8;
+        let rh_max = (rh_center_cal + rh_half_spread).round().clamp(rh_min as f64, 100.0) as u8;
 
         // Calibrate peak wind gusts consistently from weighted mean gust (zero cliff at 6 mph / 10 mph!)
         let mean_gust = weighted_mean_indexed(&gusts, &w_temp).unwrap_or(gust_raw_max).max(wind_raw_f);
@@ -1060,7 +1155,7 @@ pub async fn fetch_point_ensemble(
         // Open-Meteo already returns feet (`"ft"`), NOT meters — never triple-inflate by 3.28084!
         let frz_unit_is_m = val
             .pointer("/hourly_units/freezing_level_height_gfs_seamless")
-            .or_else(|| val.pointer("/hourly_units/freezing_level_height_ecmwf_ifs025"))
+            .or_else(|| val.pointer("/hourly_units/freezing_level_height_ecmwf_ifs"))
             .and_then(|v| v.as_str())
             .map(|s| s.eq_ignore_ascii_case("m"))
             .unwrap_or(false);
@@ -1190,9 +1285,9 @@ pub async fn fetch_point_ensemble(
     for (d_idx, date_str) in dates.iter().take(7).enumerate() {
         let lead_h = d_idx * 24 + 12;
         let w_temp = weights_for(lead_h, false);
-        let w_high = weights_for_high(lead_h);
-        let w_low = weights_for_low(lead_h);
-        let w_pcp = weights_for(lead_h, true);
+        let mut w_high = weights_for_high(lead_h);
+        let mut w_low = weights_for_low(lead_h);
+        let mut w_pcp = weights_for(lead_h, true);
 
         let highs = collect_indexed_models_at(daily_obj, "temperature_2m_max", d_idx);
         let lows = collect_indexed_models_at(daily_obj, "temperature_2m_min", d_idx);
@@ -1200,6 +1295,38 @@ pub async fn fetch_point_ensemble(
         let psums = collect_indexed_models_at(daily_obj, "precipitation_sum", d_idx);
         let uvs = collect_indexed_models_at(daily_obj, "uv_index_max", d_idx);
         let wcodes = collect_indexed_models_at(daily_obj, "weather_code", d_idx);
+
+        // Extreme-Tail "Gray Swan" Physics Guard (Sun et al. 2025 PNAS; KIT Karlsruhe 2025–2026):
+        // When physics NWP (NBM, HRRR, ECMWF IFS, GEM) detects an extreme Arkansas cold surge (<=26°F),
+        // heat wave (>=95°F), or heavy rain (>=2.0"/24h), damp MSE-smoothed global AI models (indices 4 & 6)
+        // by 60% so regression-to-the-mean never attenuates tail events!
+        let phys_min_lo = lows
+            .iter()
+            .filter(|(mi, _)| matches!(*mi, 1 | 2 | 5 | 9))
+            .map(|(_, v)| *v)
+            .fold(f64::INFINITY, f64::min);
+        let phys_max_hi = highs
+            .iter()
+            .filter(|(mi, _)| matches!(*mi, 1 | 2 | 5 | 9))
+            .map(|(_, v)| *v)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let phys_max_pcp = psums
+            .iter()
+            .filter(|(mi, _)| matches!(*mi, 0 | 1 | 2 | 5 | 7 | 9))
+            .map(|(_, v)| *v)
+            .fold(0.0_f64, f64::max);
+        if phys_min_lo <= 26.0 {
+            w_low[4] *= 0.40;
+            w_low[6] *= 0.40;
+        }
+        if phys_max_hi >= 95.0 {
+            w_high[4] *= 0.40;
+            w_high[6] *= 0.40;
+        }
+        if phys_max_pcp >= 2.0 {
+            w_pcp[4] *= 0.40;
+            w_pcp[6] *= 0.40;
+        }
 
         // Diurnal-aware live ASOS persistence:
         // Early morning (00:00-09:00) informs Today's Low; midday/afternoon (10:00-17:00) informs Today's High;
@@ -1274,11 +1401,18 @@ pub async fn fetch_point_ensemble(
         let lo_max_f = lo_center_raw + hi_half.min(lo_half);
 
         // Group hourly steps by exact calendar date prefix (DST-safe on 23h/25h transition days)
+        // AND track coincident wet-hour thermal profile so dry-freeze morning + warm-rain afternoon
+        // days NEVER trigger false "Freezing Rain" icons!
         let mut day_rh_vals = Vec::new();
         let mut day_dew_vals = Vec::new();
         let mut day_wind_vals = Vec::new();
         let mut day_cloud_vals = Vec::new();
         let mut day_snow_in = 0.0_f64;
+        let mut wet_min_tw_f = f64::INFINITY;
+        let mut wet_min_t_f = f64::INFINITY;
+        let mut wet_hours_cnt = 0usize;
+        let mut wet_ice_code_hours = 0usize;
+        let mut wet_snow_code_hours = 0usize;
         for (hi, ts) in times.iter().enumerate() {
             if ts.get(0..10) != Some(date_str.as_str()) {
                 continue;
@@ -1288,7 +1422,8 @@ pub async fn fetch_point_ensemble(
                 day_rh_vals.push(m);
             }
             let dews_h = collect_indexed_models_at(hourly_obj, "dew_point_2m", hi);
-            if let Some(dm) = weighted_mean_indexed(&dews_h, &w_temp) {
+            let dm_opt = weighted_mean_indexed(&dews_h, &w_temp);
+            if let Some(dm) = dm_opt {
                 day_dew_vals.push(dm);
             }
             let winds_h = collect_indexed_models_at(hourly_obj, "wind_speed_10m", hi);
@@ -1302,6 +1437,34 @@ pub async fn fetch_point_ensemble(
             let snow_h = collect_indexed_models_at(hourly_obj, "snowfall", hi);
             if let Some(sm) = weighted_mean_indexed(&snow_h, &w_pcp) {
                 day_snow_in += sm.max(0.0);
+            }
+            let pcp_h = collect_indexed_models_at(hourly_obj, "precipitation", hi);
+            let pcp_hr_val = weighted_mean_indexed(&pcp_h, &w_pcp).unwrap_or(0.0);
+            let wc_h = collect_indexed_models_at(hourly_obj, "weather_code", hi);
+            let wc_hr = dominant_wcode_weighted(&wc_h, &w_pcp);
+            if pcp_hr_val >= 0.01 || wc_hr >= 51 {
+                wet_hours_cnt += 1;
+                if matches!(wc_hr, 56 | 57 | 66 | 67) {
+                    wet_ice_code_hours += 1;
+                } else if matches!(wc_hr, 71 | 73 | 75 | 77 | 85 | 86) {
+                    wet_snow_code_hours += 1;
+                }
+                let t_h = collect_indexed_models_at(hourly_obj, "temperature_2m", hi);
+                if let Some(tm) = weighted_mean_indexed(&t_h, &w_temp) {
+                    if tm < wet_min_t_f {
+                        wet_min_t_f = tm;
+                    }
+                    let dm = dm_opt.unwrap_or(tm - 4.0);
+                    let tw_c = crate::services::raob::wet_bulb_pressure_c(
+                        (tm - 32.0) * 5.0 / 9.0,
+                        (dm - 32.0) * 5.0 / 9.0,
+                        1013.25,
+                    );
+                    let tw_f = tw_c * 9.0 / 5.0 + 32.0;
+                    if tw_f < wet_min_tw_f {
+                        wet_min_tw_f = tw_f;
+                    }
+                }
             }
         }
         let rh_min = day_rh_vals
@@ -1417,33 +1580,45 @@ pub async fn fetch_point_ensemble(
 
         let hi_shift = combine_daily_temp_shift(hi_corr, ml_adj.high_delta_f);
         let lo_shift = combine_daily_temp_shift(lo_corr, ml_adj.low_delta_f);
-        let hi_topo_shift = snapped_grid_topo_delta_f(
+        let hi_topo_shift = snapped_grid_topo_delta_with_pcaps_f(
             grid_topo_opt.as_ref(),
             loc_topo_opt.as_ref(),
             1.0,
             cloud_est,
             day_wind_mean,
+            cur_month_ct,
+            hi_center_raw,
         );
-        let lo_topo_shift = snapped_grid_topo_delta_f(
+        let lo_topo_shift = snapped_grid_topo_delta_with_pcaps_f(
             grid_topo_opt.as_ref(),
             loc_topo_opt.as_ref(),
             0.0,
             cloud_est,
             day_wind_mean,
+            cur_month_ct,
+            lo_center_raw,
         );
-        // Blend ML-MOS v4 calibrated p10/p90 quantile half-width cleanly into daily range width
-        let eff_hi_half = match ml_adj.high_half_width_f {
-            Some(q_hw) => (hi_half * 0.60 + q_hw * 0.40).clamp(1.0, 5.5),
+        // Preserve asymmetric Split-CQR [p10, p90] tails from ML-MOS so cold-front / heat-dome skewness stays intact
+        let eff_hi_lo_tail = match ml_adj.high_lo_tail_f.or(ml_adj.high_half_width_f) {
+            Some(q_t) => (hi_half * 0.60 + q_t * 0.40).clamp(1.0, 5.5),
             None => hi_half,
         };
-        let eff_lo_half = match ml_adj.low_half_width_f {
-            Some(q_hw) => (lo_half * 0.60 + q_hw * 0.40).clamp(1.0, 5.5),
+        let eff_hi_hi_tail = match ml_adj.high_hi_tail_f.or(ml_adj.high_half_width_f) {
+            Some(q_t) => (hi_half * 0.60 + q_t * 0.40).clamp(1.0, 5.5),
+            None => hi_half,
+        };
+        let eff_lo_lo_tail = match ml_adj.low_lo_tail_f.or(ml_adj.low_half_width_f) {
+            Some(q_t) => (lo_half * 0.60 + q_t * 0.40).clamp(1.0, 5.5),
             None => lo_half,
         };
-        let hi_min_f_adj = hi_center_raw - eff_hi_half;
-        let hi_max_f_adj = hi_center_raw + eff_hi_half;
-        let lo_min_f_adj = lo_center_raw - eff_lo_half;
-        let lo_max_f_adj = lo_center_raw + eff_lo_half;
+        let eff_lo_hi_tail = match ml_adj.low_hi_tail_f.or(ml_adj.low_half_width_f) {
+            Some(q_t) => (lo_half * 0.60 + q_t * 0.40).clamp(1.0, 5.5),
+            None => lo_half,
+        };
+        let hi_min_f_adj = hi_center_raw - eff_hi_lo_tail;
+        let hi_max_f_adj = hi_center_raw + eff_hi_hi_tail;
+        let lo_min_f_adj = lo_center_raw - eff_lo_lo_tail;
+        let lo_max_f_adj = lo_center_raw + eff_lo_hi_tail;
 
         let day_land_scale = match d_idx {
             0 => 1.0,
@@ -1520,13 +1695,15 @@ pub async fn fetch_point_ensemble(
             }
         }
 
-        // On Days 2–6, blend direct zero-quota ECMWF AIFS 0.25° (Graph-NN AI) for superior synoptic skill!
-        if d_idx >= 2 {
+        // On Days 2–6, use direct zero-quota ECMWF AIFS 0.25° S3 ONLY when `ecmwf_aifs025_single`
+        // was absent from the Open-Meteo deterministic feed (eliminating 2x AIFS double-counting!).
+        let aifs_already_in_det = highs.iter().any(|(mi, _)| *mi == 6) || lows.iter().any(|(mi, _)| *mi == 6);
+        if d_idx >= 2 && !aifs_already_in_det {
             if let Some(aifs_d) = aifs_s3_snap
                 .as_ref()
                 .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, date_str))
             {
-                let w_aifs = if d_idx <= 3 { 0.14 } else { 0.22 };
+                let w_aifs = if d_idx <= 3 { 0.14 } else { 0.18 };
                 let aifs_hb = adaptive.model_high_bias_f.get("ecmwf_aifs_s3").copied().unwrap_or(0.0);
                 let aifs_lb = adaptive.model_low_bias_f.get("ecmwf_aifs_s3").copied().unwrap_or(0.0);
                 if let Some(ah) = aifs_d.tmax_f.filter(|v| v.is_finite() && (-30.0..=125.0).contains(v)) {
@@ -1583,34 +1760,75 @@ pub async fn fetch_point_ensemble(
         if let Some(mos_pop) = ml_adj.calibrated_pop_pct {
             blended_pop = blended_pop * 0.65 + mos_pop * 0.35;
         }
-        if let Some(nbm_d) = nbm_s3_day {
+        // Wire operational NOAA NBM v4.3 calibrated winter accumulations (snow_p50 / snow_p90 / ice_in)
+        let (nbm_snow_p50, nbm_snow_p90, nbm_ice_in) = nbm_s3_day
+            .as_ref()
+            .map(|d| (d.snow_p50_in, d.snow_p90_in, d.ice_in))
+            .unwrap_or((0.0, 0.0, 0.0));
+        if nbm_snow_p50 >= 0.05 {
+            day_snow_in = if day_snow_in > 0.01 {
+                0.55 * nbm_snow_p50 + 0.45 * day_snow_in
+            } else {
+                nbm_snow_p50
+            };
+        }
+        if let Some(ref nbm_d) = nbm_s3_day {
             blended_pop = blended_pop * 0.65 + (nbm_d.pop12_max_pct as f64) * 0.35;
         }
         let pop = blended_pop.round().clamp(0.0, 100.0) as u8;
 
+        // Derive daily winter precip_type strictly from COINCIDENT wet-hour thermal profile (wet-bulb Tw)
+        // + calibrated hourly slots + NBM v4.3 winter grids + ECMWF Birk PA/NA — NEVER from morning dry low_min!
         let rep_temp = (high_min + low_max) / 2;
-        let mut precip_type = classify_precip_type(wcode, low_min, high_max, day_snow_in, p90_sum);
-        if (pop >= 20 || p90_sum >= 0.02) && low_min <= 33 && wcode < 95 {
+        let cal_hr_ice = hourly.iter().any(|h| h.time_iso.starts_with(date_str) && h.precip_type == "Freezing Rain");
+        let cal_hr_mix = hourly.iter().any(|h| h.time_iso.starts_with(date_str) && matches!(h.precip_type.as_str(), "Wintry Mix" | "Sleet"));
+        let cal_hr_snow = hourly.iter().any(|h| h.time_iso.starts_with(date_str) && h.precip_type == "Snow");
+        let wet_t_for_ptype = if wet_min_tw_f.is_finite() {
+            wet_min_tw_f.round() as i32
+        } else if wet_min_t_f.is_finite() {
+            wet_min_t_f.round() as i32
+        } else if high_max <= 36 {
+            low_min
+        } else {
+            rep_temp
+        };
+        let mut precip_type = if pop < 15 && p90_sum < 0.02 && wcode < 51 && nbm_ice_in < 0.01 && day_snow_in < 0.05 {
+            "None".to_string()
+        } else if cal_hr_ice || nbm_ice_in >= 0.02 || (wet_ice_code_hours > 0 && wet_t_for_ptype <= 34) {
+            "Freezing Rain".to_string()
+        } else if cal_hr_mix {
+            "Wintry Mix".to_string()
+        } else if cal_hr_snow || (day_snow_in >= 0.10 && wet_t_for_ptype <= 35) || (wet_snow_code_hours > 0 && wet_t_for_ptype <= 35) {
+            "Snow".to_string()
+        } else {
+            classify_precip_type(wcode, wet_t_for_ptype, high_max, day_snow_in, p90_sum)
+        };
+        if (pop >= 20 || p90_sum >= 0.02) && wet_t_for_ptype <= 33 && wcode < 95 && wet_hours_cnt > 0 {
             if let Some(ec_day) = ecmwf_s3_snap
                 .as_ref()
                 .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, date_str))
             {
                 if ec_day.winter_profile == "Freezing Rain" {
                     precip_type = "Freezing Rain".to_string();
-                } else if ec_day.winter_profile == "Sleet" && precip_type == "Rain" {
+                } else if matches!(ec_day.winter_profile.as_str(), "Sleet" | "Wintry Mix") && precip_type == "Rain" {
                     precip_type = "Wintry Mix".to_string();
+                } else if ec_day.winter_profile == "Snow" && precip_type == "Rain" && wet_t_for_ptype <= 32 {
+                    precip_type = "Snow".to_string();
                 }
             }
         }
         let (mut cond, mut icon) = wmo_code_to_label_icon(wcode, rep_temp, day_snow_in);
         // Keep daily condition/icon consistent with final calibrated PoP & precip_type (zero 10% PoP "Heavy Rain"!)
-        if pop < 15 && p90_sum < 0.02 && wcode >= 51 {
+        if pop < 15 && p90_sum < 0.02 && wcode >= 51 && nbm_ice_in < 0.01 && day_snow_in < 0.05 {
             cond = if cloud_est >= 75.0 { "Mostly Cloudy".into() } else if cloud_est >= 40.0 { "Partly Cloudy".into() } else { "Mostly Sunny".into() };
             icon = if cloud_est >= 75.0 { "cloudy".into() } else if cloud_est >= 40.0 { "partly-cloudy".into() } else { "clear".into() };
         } else if precip_type == "Freezing Rain" {
             cond = "Freezing Rain".into();
             icon = "ice".into();
-        } else if precip_type == "Snow" && low_min <= 36 {
+        } else if precip_type == "Wintry Mix" || precip_type == "Sleet" {
+            cond = "Wintry Mix".into();
+            icon = "ice".into();
+        } else if precip_type == "Snow" && wet_t_for_ptype <= 36 {
             cond = "Snow".into();
             icon = "snow".into();
         } else if precip_type == "Rain" && (icon == "snow" || icon == "ice") {
@@ -1621,6 +1839,16 @@ pub async fn fetch_point_ensemble(
         let mut special_events = Vec::new();
         if low_min <= 32 {
             special_events.push("Sub-freezing temperatures possible".into());
+        }
+        if nbm_ice_in >= 0.02 {
+            special_events.push(format!("Ice accretion potential (~{:.2}\" glaze)", nbm_ice_in));
+        }
+        if nbm_snow_p50 >= 0.3 || nbm_snow_p90 >= 1.0 {
+            if nbm_snow_p90 > nbm_snow_p50 + 0.3 {
+                special_events.push(format!("Snow potential: {:.1}–{:.1}\" possible", nbm_snow_p50.max(0.1), nbm_snow_p90));
+            } else {
+                special_events.push(format!("Snow accumulation possible (~{:.1}\")", nbm_snow_p50.max(nbm_snow_p90)));
+            }
         }
         if high_max >= 95 {
             special_events.push("Elevated heat stress possible".into());
@@ -1673,6 +1901,43 @@ pub async fn fetch_point_ensemble(
             special_events,
             confidence_pct: confidence,
         });
+    }
+
+    // Reconcile Tomorrow (`weekly[1]`) gently against Hours 12–35 when >=16 calibrated hourly slots
+    // exist for that exact date so the 7-day card never visibly contradicts the hourly strip above it.
+    if let Some(w1) = weekly.get_mut(1) {
+        let day1_hrs: Vec<&HourlyForecast> = hourly
+            .iter()
+            .filter(|h| h.time_iso.starts_with(&w1.date))
+            .collect();
+        if day1_hrs.len() >= 16 {
+            let hr_hi_mid = day1_hrs
+                .iter()
+                .map(|h| 0.5 * (h.temp_min_f + h.temp_max_f) as f64)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let hr_lo_mid = day1_hrs
+                .iter()
+                .map(|h| 0.5 * (h.temp_min_f + h.temp_max_f) as f64)
+                .fold(f64::INFINITY, f64::min);
+            if hr_hi_mid.is_finite() {
+                let cur_hi = 0.5 * (w1.high_min_f + w1.high_max_f) as f64;
+                if (hr_hi_mid - cur_hi).abs() > 2.5 {
+                    let delta = ((hr_hi_mid - cur_hi) * 0.45).round() as i32;
+                    w1.high_min_f += delta;
+                    w1.high_max_f = (w1.high_max_f + delta).max(w1.high_min_f + 2);
+                }
+            }
+            if hr_lo_mid.is_finite() {
+                let cur_lo = 0.5 * (w1.low_min_f + w1.low_max_f) as f64;
+                if (hr_lo_mid - cur_lo).abs() > 2.5 {
+                    let delta = ((hr_lo_mid - cur_lo) * 0.45).round() as i32;
+                    w1.low_min_f += delta;
+                    w1.low_max_f = (w1.low_max_f + delta).max(w1.low_min_f + 2);
+                }
+            }
+            if w1.low_min_f > w1.high_min_f { w1.low_min_f = w1.high_min_f; }
+            if w1.low_max_f > w1.high_max_f { w1.low_max_f = w1.high_max_f; }
+        }
     }
 
     let cur_hr = hourly.first();
@@ -1768,7 +2033,7 @@ pub async fn fetch_domain_spatial_precip(
         _ => 24,
     };
 
-    let raw_key = "om_spatial_precip:v3";
+    let raw_key = "om_spatial_precip:v4";
     let val: Value = if let Some(cached) = cache.get_fresh::<Value>(raw_key) {
         cached
     } else if open_meteo_in_cooldown(cache) {
@@ -1838,6 +2103,7 @@ pub async fn fetch_domain_spatial_precip(
         .as_array()
         .ok_or_else(|| anyhow!("Expected batch array from Open-Meteo spatial query"))?;
 
+    let nbm_s3_snap = crate::services::s3_nwp::get_cached_nbm_s3(cache);
     let mut points = Vec::new();
     let mut max_likely = 0.0_f64;
     let mut max_worst = 0.0_f64;
@@ -1861,16 +2127,17 @@ pub async fn fetch_domain_spatial_precip(
             .unwrap_or(0);
 
         let mut model_totals = Vec::new();
-        let mut max_pop = 0u8;
+        let mut model_peak_pops: Vec<f64> = Vec::new();
         let mut rain_sum_m = 0.0;
         let mut snow_sum_m = 0.0;
+        let mut snow_liq_sum_m = 0.0;
         let mut ice_sum_m = 0.0;
         let mut sleet_sum_m = 0.0;
 
         for m in SPATIAL_PRECIP_MODELS {
             let p_arr = read_f64_vec(h, &format!("precipitation_{}", m));
-            // Skip short-horizon 3km models (e.g. RRFS 91h / HRRR 48h) on 7d windows so they never bias full-week sums low!
-            if p_arr.is_empty() || (hours_window > 96 && (m == "ncep_rrfs_conus" || m == "gfs_hrrr")) {
+            // Skip short-horizon 3km models (e.g. RRFS 91h / HRRR 48h) on long windows so they never bias sums low!
+            if p_arr.is_empty() || (hours_window > 48 && m == "gfs_hrrr") || (hours_window > 84 && m == "ncep_rrfs_conus") {
                 continue;
             }
             let r_arr = read_f64_vec(h, &format!("rain_{}", m));
@@ -1884,8 +2151,10 @@ pub async fn fetch_domain_spatial_precip(
             let mut tot_all = 0.0;
             let mut tot_rain = 0.0;
             let mut tot_snow = 0.0;
+            let mut tot_snow_liq = 0.0;
             let mut tot_ice = 0.0;
             let mut tot_sleet = 0.0;
+            let mut m_max_pop = 0.0_f64;
 
             for i in start_idx..end_idx {
                 let p = p_arr.get(i).copied().unwrap_or(0.0).max(0.0);
@@ -1894,9 +2163,9 @@ pub async fn fetch_domain_spatial_precip(
                 let s = s_opt.unwrap_or(0.0);
                 let t = t_arr.get(i).copied().flatten().unwrap_or(50.0);
                 let wc = wc_arr.get(i).copied().unwrap_or(0.0) as i32;
-                let pop = pop_arr.get(i).copied().unwrap_or(0.0).round() as u8;
-                if pop > max_pop {
-                    max_pop = pop;
+                let pop = pop_arr.get(i).copied().unwrap_or(0.0);
+                if pop > m_max_pop {
+                    m_max_pop = pop;
                 }
 
                 tot_all += p;
@@ -1907,13 +2176,15 @@ pub async fn fetch_domain_spatial_precip(
                     tot_sleet += p;
                 } else if s > 0.0 {
                     tot_snow += s;
+                    tot_snow_liq += s / dynamic_thermal_slr(t);
                 } else if t <= 32.0 && p > 0.0 {
                     if s_opt.is_some() {
                         // Model explicitly reported 0.0 snow at/below 32°F with liquid precip -> freezing rain
                         tot_ice += p;
                     } else if t <= 31.0 {
-                        // Model omits snowfall field (e.g. UKMO): sub-freezing cold air defaults to snow, not fake ice!
-                        tot_snow += p * 10.0;
+                        // Model omits snowfall field (e.g. UKMO): use Cobb/Baxter dynamic thermal SLR (6:1–15:1)
+                        tot_snow += p * dynamic_thermal_slr(t);
+                        tot_snow_liq += p;
                     } else {
                         tot_sleet += p;
                     }
@@ -1922,8 +2193,12 @@ pub async fn fetch_domain_spatial_precip(
                 }
             }
 
+            if m_max_pop > 0.0 {
+                model_peak_pops.push(m_max_pop);
+            }
             rain_sum_m += tot_rain;
             snow_sum_m += tot_snow;
+            snow_liq_sum_m += tot_snow_liq;
             ice_sum_m += tot_ice;
             sleet_sum_m += tot_sleet;
 
@@ -1937,15 +2212,49 @@ pub async fn fetch_domain_spatial_precip(
             model_totals.push(selected);
         }
 
+        // Fuse direct operational 2.5 km NOAA NBM v4.3 winter calibrated snow/ice totals when available
+        if matches!(precip_type, "snow" | "ice") {
+            if let Some(ref nbm) = nbm_s3_snap {
+                let n_days = (hours_window / 24).max(1);
+                let mut nbm_s50 = 0.0_f64;
+                let mut nbm_ice = 0.0_f64;
+                let mut found_nbm = false;
+                let base_dt = Utc::now() + chrono::Duration::hours(central_utc_offset_hours(Utc::now()));
+                for dd in 0..n_days {
+                    let d_iso = (base_dt + chrono::Duration::days(dd as i64))
+                        .format("%Y-%m-%d")
+                        .to_string();
+                    if let Some(nd) = nbm.lookup_day(&loc.id, loc.lat, loc.lon, &d_iso) {
+                        nbm_s50 += nd.snow_p50_in;
+                        nbm_ice += nd.ice_in;
+                        found_nbm = true;
+                    }
+                }
+                if found_nbm {
+                    model_totals.push(if precip_type == "snow" { nbm_s50 } else { nbm_ice });
+                }
+            }
+        }
+
+        // Consensus peak PoP (75th percentile of active models) so a single wet CAM outlier never hijacks PoP
+        let max_pop = percentile(&model_peak_pops, 0.75)
+            .unwrap_or(0.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+
         let p50 = percentile(&model_totals, 0.5).unwrap_or(0.0);
         let p90 = percentile(&model_totals, 0.9)
             .unwrap_or(p50 * 1.4)
             .max(p50);
-        let pmax = model_totals.iter().cloned().fold(p90, f64::max);
+        let mut sorted_t = model_totals.clone();
+        sorted_t.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let pmax = sorted_t.last().copied().unwrap_or(p90).max(p90);
+        // Use 2nd-highest model in worst_center blend so one rogue RRFS convective blob cannot blow up worst-case QPF
+        let p_second = if sorted_t.len() >= 2 { sorted_t[sorted_t.len() - 2] } else { pmax };
 
         let (ml_min, ml_max, ml_label) = format_precip_range(p50);
-        // Worst case = upper-tail 90th-to-max ensemble envelope
-        let worst_center = (p90 * 0.7 + pmax * 0.3).max(p50 * 1.25);
+        // Worst case = upper-tail 90th-to-2nd-highest ensemble envelope
+        let worst_center = (p90 * 0.75 + p_second.max(p90) * 0.25).max(p50 * 1.25);
         let (wc_min, wc_max, wc_label) = format_precip_range(worst_center);
 
         if ml_max > max_likely {
@@ -1961,9 +2270,8 @@ pub async fn fetch_domain_spatial_precip(
         let snow_avg = snow_sum_m / n_m;
         let ice_avg = ice_sum_m / n_m;
         let sleet_avg = sleet_sum_m / n_m;
-        // Compare snow in liquid-equivalent inches (~10:1 ratio) against liquid rain so trace snow
-        // doesn't mislabel a mostly-rain event as "Snow"!
-        let snow_liq_eq = snow_avg * 0.10;
+        // Compare snow in true dynamic thermal liquid-equivalent inches against liquid rain
+        let snow_liq_eq = snow_liq_sum_m / n_m;
         let dominant_type = if pmax < 0.02 {
             "Dry".into()
         } else if ice_avg >= rain_avg * 0.3 && ice_avg > 0.05 {
@@ -2316,7 +2624,7 @@ pub async fn fetch_domain_spatial_severe(
     spc: &SpcBundle,
 ) -> Result<Vec<SeverePoint>> {
     let locs = domain_locations();
-    let raw_key = "om_spatial_severe:v3";
+    let raw_key = "om_spatial_severe:v4";
     let val: Value = if let Some(cached) = cache.get_fresh::<Value>(raw_key) {
         cached
     } else if open_meteo_in_cooldown(cache) {
@@ -2337,7 +2645,7 @@ pub async fn fetch_domain_spatial_severe(
             .collect::<Vec<_>>()
             .join(",");
         let url = format!(
-            "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&models=gfs_seamless,ncep_rrfs_conus,ecmwf_ifs,icon_seamless&hourly=cape,convective_inhibition,wind_gusts_10m,precipitation,weather_code,freezing_level_height&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=2",
+            "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&models=gfs_seamless,gfs_hrrr,ncep_rrfs_conus,ecmwf_ifs,icon_seamless&hourly=cape,convective_inhibition,wind_gusts_10m,precipitation,weather_code,freezing_level_height&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=2",
             lats, lons
         );
         match client
@@ -2417,15 +2725,17 @@ pub async fn fetch_domain_spatial_severe(
             for i in start_idx..end_idx {
                 let mut hr_cape = 0.0_f64;
                 let mut hr_gust = 0.0_f64;
-                let mut hr_prec = 0.0_f64;
-                let mut hr_tstm = false;
+                let hr_prec;
+                let hr_tstm;
 
                 let frz_is_m = entry
                     .pointer("/hourly_units/freezing_level_height_gfs_seamless")
                     .and_then(|v| v.as_str())
                     .map(|s| s.eq_ignore_ascii_case("m"))
                     .unwrap_or(false);
-                for m in ["gfs_seamless", "ncep_rrfs_conus", "ecmwf_ifs", "icon_seamless"] {
+                let mut hr_prec_vals: Vec<f64> = Vec::with_capacity(5);
+                let mut hr_tstm_votes = 0usize;
+                for m in ["gfs_seamless", "gfs_hrrr", "ncep_rrfs_conus", "ecmwf_ifs", "icon_seamless"] {
                     let c = read_series_at(h, &format!("cape_{}", m), i).unwrap_or(0.0);
                     let cin = read_series_at(h, &format!("convective_inhibition_{}", m), i).unwrap_or(0.0);
                     let g = read_series_at(h, &format!("wind_gusts_10m_{}", m), i).unwrap_or(0.0);
@@ -2436,17 +2746,27 @@ pub async fn fetch_domain_spatial_severe(
                     let fl = if frz_is_m { fl_raw * 3.28084 } else { fl_raw };
                     // Suppress capped non-precipitating CAPE when CIN < -175 J/kg
                     let eff_c = if cin < -175.0 && p < 0.04 && wc < 95 { c * 0.25 } else { c };
+                    // Prevent RRFS alone from inflating CAPE/gusts/precip without a second model corroborating
+                    let scale = if m == "ncep_rrfs_conus" { 0.85 } else { 1.0 };
 
-                    hr_cape = hr_cape.max(eff_c);
-                    hr_gust = hr_gust.max(g);
-                    hr_prec = hr_prec.max(p);
+                    hr_cape = hr_cape.max(eff_c * scale);
+                    hr_gust = hr_gust.max(g * scale);
+                    hr_prec_vals.push(p);
                     if fl >= 0.0 && fl < min_frz_ft {
                         min_frz_ft = fl;
                     }
                     if wc >= 95 {
-                        hr_tstm = true;
+                        hr_tstm_votes += 1;
                     }
                 }
+                // Require 2nd-highest model precipitation (prevents RRFS alone from flipping conv_active!)
+                hr_prec_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                hr_prec = if hr_prec_vals.len() >= 2 {
+                    hr_prec_vals[hr_prec_vals.len() - 2]
+                } else {
+                    hr_prec_vals.last().copied().unwrap_or(0.0)
+                };
+                hr_tstm = hr_tstm_votes >= 2 || (hr_tstm_votes >= 1 && hr_prec >= 0.04);
 
                 peak_cape = peak_cape.max(hr_cape);
                 peak_gust = peak_gust.max(hr_gust);
@@ -2930,14 +3250,14 @@ fn dominant_wcode(codes: &[f64]) -> i32 {
     dominant_wcode_weighted(&indexed, &[])
 }
 
-fn classify_precip_type(wcode: i32, t_min: i32, _t_max: i32, snow_in: f64, p90: f64) -> String {
-    classify_precip_type_ml(wcode, t_min, _t_max, snow_in, p90, None, None)
+fn classify_precip_type(wcode: i32, t_min: i32, t_max: i32, snow_in: f64, p90: f64) -> String {
+    classify_precip_type_ml(wcode, t_min, t_max, snow_in, p90, None, None)
 }
 
 fn classify_precip_type_ml(
     wcode: i32,
     t_min: i32,
-    _t_max: i32,
+    t_max: i32,
     snow_in: f64,
     p90: f64,
     ml_frozen_prob: Option<f64>,
@@ -2974,7 +3294,8 @@ fn classify_precip_type_ml(
     }
     match wcode {
         _ if snow_in > 0.05 && t_min <= 34 => "Snow".into(),
-        _ if t_min <= 32 && p90 > 0.02 => "Freezing Rain".into(),
+        // Guard against false daily Freezing Rain when daytime high warms well above freezing (e.g., 30°F dry AM + 55°F PM rain)
+        _ if t_min <= 32 && t_max <= 38 && p90 > 0.02 => "Freezing Rain".into(),
         _ => "Rain".into(),
     }
 }
@@ -3532,5 +3853,22 @@ time,alt[unit=\"m\"],station,latitude[unit=\"degrees_north\"],longitude[unit=\"d
         let (s1, s3) = parse_ucar_rap_srh_csv(csv).expect("parses RAP SRH");
         assert_eq!(s1, 246);
         assert_eq!(s3, 380);
+    }
+
+    #[test]
+    fn dry_freeze_morning_plus_warm_afternoon_rain_is_not_freezing_rain() {
+        // 30°F dry morning + 55°F warm afternoon rain (WMO 61, 0.25") MUST stay "Rain", NEVER "Freezing Rain"!
+        assert_eq!(classify_precip_type(61, 30, 55, 0.0, 0.25), "Rain");
+        // All-day sub-freezing rain (29°F..33°F) still flags Freezing Rain!
+        assert_eq!(classify_precip_type(61, 29, 33, 0.0, 0.25), "Freezing Rain");
+        // Dynamic thermal SLR decreases for wet 33°F snow and increases for 14°F Arctic fluff
+        assert!((dynamic_thermal_slr(33.0) - 6.0).abs() < 0.05);
+        assert!((dynamic_thermal_slr(28.0) - 10.0).abs() < 0.05);
+        assert!(dynamic_thermal_slr(12.0) >= 14.5);
+        // Smooth diurnal block interpolation wraps continuously around midnight
+        let blocks = [1.0, 3.0, -1.0, -3.0];
+        assert!((smooth_diurnal_block_bias(&blocks, 3.0) - 1.0).abs() < 0.01);
+        assert!((smooth_diurnal_block_bias(&blocks, 6.0) - 2.0).abs() < 0.01);
+        assert!((smooth_diurnal_block_bias(&blocks, 0.0) - (-1.0)).abs() < 0.01);
     }
 }

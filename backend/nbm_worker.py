@@ -103,14 +103,15 @@ def select_nbm_records(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any
             elif span == 6 and not meta:
                 wanted.setdefault("qpf6", e)
         elif var == "ASNOW" and lvl == "surface" and span in (6, 12):
+            suf = "12" if span == 12 else "6"
             if "50% level" in meta:
-                wanted.setdefault("snow_p50", e)
+                wanted.setdefault(f"snow_p50_{suf}", e)
             elif "90% level" in meta:
-                wanted.setdefault("snow_p90", e)
+                wanted.setdefault(f"snow_p90_{suf}", e)
             elif not meta:
-                wanted.setdefault("snow_mean", e)
+                wanted.setdefault(f"snow_mean_{suf}", e)
         elif var in ("FRZR", "ICEA") and lvl == "surface" and span in (6, 12) and not meta:
-            wanted.setdefault("ice", e)
+            wanted.setdefault("ice12" if span == 12 else "ice6", e)
         elif var == "TSTM" and lvl == "surface" and span == 12 and "probability" in meta:
             wanted.setdefault("tstm12", e)
         elif var == "GUST" and lvl == "10 m above ground":
@@ -118,9 +119,18 @@ def select_nbm_records(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any
                 wanted.setdefault("gust_sd", e)
             elif not meta:
                 wanted.setdefault("gust", e)
-    # Prefer 12h QPF over 6h QPF when both exist in the same forecast file
-    if "qpf12" in wanted and "qpf6" in wanted:
-        del wanted["qpf6"]
+    # Prefer 12h accumulations over 6h accumulations when both exist in the same forecast file
+    for base_k in ("qpf", "snow_p50_", "snow_p90_", "snow_mean_", "ice"):
+        k12, k6 = f"{base_k}12", f"{base_k}6"
+        if k12 in wanted and k6 in wanted:
+            del wanted[k6]
+        # Normalize snow/ice keys cleanly for downstream aggregation
+        if base_k != "qpf":
+            out_k = base_k.rstrip("_")
+            if k12 in wanted:
+                wanted[out_k] = wanted.pop(k12)
+            elif k6 in wanted:
+                wanted[out_k] = wanted.pop(k6)
     return wanted
 
 
@@ -296,14 +306,30 @@ def main() -> None:
                 "pop12_max_pct": 0.0,
                 "qpf_in": 0.0,
                 "snow_p50_in": 0.0,
-                "snow_p90_in": 0.0,
+                "snow_mean_in": 0.0,
+                "snow_p90_excess_sq": 0.0,
+                "snow_p90_max": 0.0,
                 "ice_in": 0.0,
                 "tstm_max_pct": 0.0,
                 "gust_max_mph": 0.0,
             },
         )
 
-    for (fh, fld), (sampled, g_raw) in sorted(decoded_map.items()):
+    def _pop6_to_pop1_arr(arr: np.ndarray) -> np.ndarray:
+        p = np.clip(arr / 100.0, 0.0, 0.9999)
+        return np.clip((1.0 - np.power(1.0 - p, 1.0 / 6.0)) * 100.0, 0.0, 100.0)
+
+    def _pop6_to_pop1(val: float) -> float:
+        p = max(0.0, min(0.9999, val / 100.0))
+        return max(0.0, min(100.0, (1.0 - (1.0 - p) ** (1.0 / 6.0)) * 100.0))
+
+    # Track per-(fh, date) snow_p50 and snow_p90 so 24h p90 uses sub-additive tail quadrature (never linear doubling!)
+    raster_snow_mean: Dict[str, np.ndarray] = {}
+    raster_snow_p90_sq: Dict[str, np.ndarray] = {}
+    raster_snow_p90_max: Dict[str, np.ndarray] = {}
+    # Order fields per forecast hour so snow_p50 always precedes snow_p90 and snow_mean never double-counts!
+    _fld_ord = {"snow_p50": 0, "snow_mean": 1, "snow_p90": 2}
+    for (fh, fld), (sampled, g_raw) in sorted(decoded_map.items(), key=lambda kv: (kv[0][0], _fld_ord.get(kv[0][1], 5), kv[0][1])):
         # Determine exact Central Time calendar date for this valid window:
         # - 00Z valid (TMAX over 12Z-00Z) belongs to the daytime calendar date ending at 00Z (valid_utc - 6h -> local afternoon)
         # - 12Z valid (TMIN over 00Z-12Z) belongs to the morning calendar date at 12Z (valid_utc -> 06:00 CST / 07:00 CDT)
@@ -329,7 +355,7 @@ def main() -> None:
                 elif fld == "hr_pop1h":
                     rh["pop_pct"] = np.where(fin, np.clip(g_raw, 0.0, 100.0), np.nan).astype(np.float32)
                 elif fld == "hr_pop6h" and "pop_pct" not in rh:
-                    rh["pop_pct"] = np.where(fin, np.clip(g_raw * 0.72, 0.0, 100.0), np.nan).astype(np.float32)
+                    rh["pop_pct"] = np.where(fin, _pop6_to_pop1_arr(g_raw), np.nan).astype(np.float32)
                 elif fld == "hr_qpf1h":
                     rh["qpf_in"] = np.where(fin, np.maximum(0.0, g_raw) / 25.4, np.nan).astype(np.float32)
                 elif fld == "hr_qpf6h" and "qpf_in" not in rh:
@@ -350,10 +376,18 @@ def main() -> None:
                     rd["qpf_in"] = (rd["qpf_in"] + np.where(fin, np.maximum(0.0, g_raw) / 25.4, 0.0)).astype(np.float32)
                 elif fld == "snow_p50":
                     rd["snow_p50"] = (rd["snow_p50"] + np.where(fin, np.maximum(0.0, g_raw) * 39.3701, 0.0)).astype(np.float32)
-                elif fld == "snow_p90":
-                    rd["snow_p90"] = (rd["snow_p90"] + np.where(fin, np.maximum(0.0, g_raw) * 39.3701, 0.0)).astype(np.float32)
                 elif fld == "snow_mean":
-                    rd["snow_p50"] = np.where(rd["snow_p50"] <= 0.0, np.where(fin, np.maximum(0.0, g_raw) * 39.3701, 0.0), rd["snow_p50"]).astype(np.float32)
+                    sm_cur = raster_snow_mean.get(date_iso, np.zeros_like(rd["snow_p50"]))
+                    raster_snow_mean[date_iso] = (sm_cur + np.where(fin, np.maximum(0.0, g_raw) * 39.3701, 0.0)).astype(np.float32)
+                elif fld == "snow_p90":
+                    p90_step = np.where(fin, np.maximum(0.0, g_raw) * 39.3701, 0.0).astype(np.float32)
+                    p50_step_raw = decoded_map.get((fh, "snow_p50"), (None, None))[1]
+                    if p50_step_raw is None:
+                        p50_step_raw = decoded_map.get((fh, "snow_mean"), (None, None))[1]
+                    p50_step = np.where(np.isfinite(p50_step_raw), np.maximum(0.0, p50_step_raw) * 39.3701, 0.0).astype(np.float32) if p50_step_raw is not None else np.zeros_like(p90_step)
+                    ex_step = np.maximum(0.0, p90_step - p50_step)
+                    raster_snow_p90_sq[date_iso] = raster_snow_p90_sq.get(date_iso, np.zeros_like(p90_step)) + ex_step * ex_step
+                    raster_snow_p90_max[date_iso] = np.maximum(raster_snow_p90_max.get(date_iso, np.zeros_like(p90_step)), p90_step)
                 elif fld == "ice":
                     rd["ice_in"] = (rd["ice_in"] + np.where(fin, np.maximum(0.0, g_raw) / 25.4, 0.0)).astype(np.float32)
                 elif fld == "tstm12":
@@ -380,7 +414,7 @@ def main() -> None:
                 elif fld == "hr_pop1h":
                     hb["pop_pct"] = max(0.0, min(100.0, v))
                 elif fld == "hr_pop6h" and "pop_pct" not in hb:
-                    hb["pop_pct"] = max(0.0, min(100.0, v * 0.72))
+                    hb["pop_pct"] = _pop6_to_pop1(v)
                 elif fld == "hr_qpf1h":
                     hb["qpf_in"] = max(0.0, v) / 25.4
                 elif fld == "hr_qpf6h" and "qpf_in" not in hb:
@@ -405,10 +439,17 @@ def main() -> None:
             elif fld == "snow_p50":
                 # meters -> inches
                 b["snow_p50_in"] += max(0.0, v) * 39.3701
+            elif fld == "snow_mean":
+                b["snow_mean_in"] += max(0.0, v) * 39.3701
             elif fld == "snow_p90":
-                b["snow_p90_in"] += max(0.0, v) * 39.3701
-            elif fld == "snow_mean" and b["snow_p50_in"] <= 0.0:
-                b["snow_p50_in"] += max(0.0, v) * 39.3701
+                p90_s = max(0.0, v) * 39.3701
+                p50_s_arr = decoded_map.get((fh, "snow_p50"), (None, None))[0]
+                if p50_s_arr is None:
+                    p50_s_arr = decoded_map.get((fh, "snow_mean"), (None, None))[0]
+                p50_s = (max(0.0, float(p50_s_arr[hi])) * 39.3701) if (p50_s_arr is not None and math.isfinite(float(p50_s_arr[hi]))) else 0.0
+                ex = max(0.0, p90_s - p50_s)
+                b["snow_p90_excess_sq"] += ex * ex
+                b["snow_p90_max"] = max(b["snow_p90_max"], p90_s)
             elif fld == "ice":
                 # kg/m^2 (= mm liquid eq) -> inches
                 b["ice_in"] += max(0.0, v) / 25.4
@@ -428,6 +469,8 @@ def main() -> None:
             tmax_sd = b["tmax_sd_f"] if b["tmax_sd_f"] is not None else 2.2
             tmin = b["tmin_f"]
             tmin_sd = b["tmin_sd_f"] if b["tmin_sd_f"] is not None else 2.2
+            snow_p50 = b["snow_p50_in"] if b["snow_p50_in"] > 0.0 else b["snow_mean_in"]
+            snow_p90 = max(b["snow_p90_max"], snow_p50 + math.sqrt(max(0.0, b["snow_p90_excess_sq"])))
             rows.append(
                 {
                     "date": date_iso,
@@ -439,8 +482,8 @@ def main() -> None:
                     "tmin_p90_f": finite_or_none(tmin + Z90 * tmin_sd, 1) if tmin is not None else None,
                     "pop12_max_pct": int(round(max(0.0, min(100.0, b["pop12_max_pct"])))),
                     "qpf_in": round(max(0.0, b["qpf_in"]), 2),
-                    "snow_p50_in": round(max(0.0, b["snow_p50_in"]), 2),
-                    "snow_p90_in": round(max(0.0, max(b["snow_p90_in"], b["snow_p50_in"])), 2),
+                    "snow_p50_in": round(max(0.0, snow_p50), 2),
+                    "snow_p90_in": round(max(0.0, max(snow_p90, snow_p50)), 2),
                     "ice_in": round(max(0.0, b["ice_in"]), 2),
                     "tstm_max_pct": int(round(max(0.0, min(100.0, b["tstm_max_pct"])))),
                     "gust_max_mph": int(round(max(0.0, b["gust_max_mph"]))),
@@ -495,7 +538,15 @@ def main() -> None:
     sorted_rdates = sorted(raster_days.keys())
     for d_iso in sorted_rdates:
         rd = raster_days[d_iso]
-        rd["snow_p90"] = np.maximum(rd["snow_p90"], rd["snow_p50"])
+        sm_arr = raster_snow_mean.get(d_iso)
+        if sm_arr is not None:
+            rd["snow_p50"] = np.where(rd["snow_p50"] > 0.0, rd["snow_p50"], sm_arr).astype(np.float32)
+        sq_arr = raster_snow_p90_sq.get(d_iso)
+        mx_arr = raster_snow_p90_max.get(d_iso)
+        if sq_arr is not None and mx_arr is not None:
+            rd["snow_p90"] = np.maximum(mx_arr, rd["snow_p50"] + np.sqrt(np.maximum(0.0, sq_arr))).astype(np.float32)
+        else:
+            rd["snow_p90"] = np.maximum(rd["snow_p90"], rd["snow_p50"]).astype(np.float32)
         for k, arr in rd.items():
             raster_layers[f"d:{d_iso}:{k}"] = arr
     hourly_times_ct: List[str] = []

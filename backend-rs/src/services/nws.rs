@@ -1121,19 +1121,36 @@ async fn fetch_nws_station_recent_valid_obs(
         .await?;
 
     let mut temp_only_fallback: Option<NwsObs> = None;
+    let mut best_complete: Option<NwsObs> = None;
+    let mut recent_temps: Vec<(i64, f64)> = Vec::with_capacity(5);
     if let Some(features) = val.get("features").and_then(|v| v.as_array()) {
         for feat in features {
             let props = feat.get("properties").unwrap_or(&Value::Null);
             let obs = parse_nws_obs_properties(props);
-            if obs.temp_f.is_some() && obs.dewpoint_f.is_some() {
-                return Ok(obs);
+            if let (Some(tf), Some(ts)) = (obs.temp_f, obs_timestamp_epoch(&obs)) {
+                recent_temps.push((ts, tf));
             }
-            if obs.temp_f.is_some() && temp_only_fallback.is_none() {
+            if best_complete.is_none() && obs.temp_f.is_some() && obs.dewpoint_f.is_some() {
+                best_complete = Some(obs);
+            } else if obs.temp_f.is_some() && temp_only_fallback.is_none() {
                 temp_only_fallback = Some(obs);
             }
         }
     }
-    temp_only_fallback.ok_or_else(|| anyhow::anyhow!("No valid temperature in last 5 obs for {}", station))
+    // MET Norway titanlib / CrowdQC Stuck-Sensor Persistence Gate:
+    // If >=4 consecutive observations span >=3 hours with <0.05°F total variation, reject frozen probe!
+    if recent_temps.len() >= 4 {
+        let t_min_ts = recent_temps.iter().map(|(ts, _)| *ts).min().unwrap_or(0);
+        let t_max_ts = recent_temps.iter().map(|(ts, _)| *ts).max().unwrap_or(0);
+        let min_tf = recent_temps.iter().map(|(_, t)| *t).fold(f64::INFINITY, f64::min);
+        let max_tf = recent_temps.iter().map(|(_, t)| *t).fold(f64::NEG_INFINITY, f64::max);
+        if (t_max_ts - t_min_ts) >= 10_800 && (max_tf - min_tf) < 0.05 {
+            anyhow::bail!("Stuck-sensor zero-variance rejection for {} ({:.1}°F flat over {}s)", station, min_tf, t_max_ts - t_min_ts);
+        }
+    }
+    best_complete
+        .or(temp_only_fallback)
+        .ok_or_else(|| anyhow::anyhow!("No valid temperature in last 5 obs for {}", station))
 }
 
 async fn fetch_nws_station_obs_with_timeout(
@@ -1292,8 +1309,10 @@ pub fn parse_iem_network_mesh(val: &Value, now_ts: i64, max_age_secs: i64) -> Ve
             });
 
         let net_str = row.get("network").and_then(|v| v.as_str()).unwrap_or("");
+        // ARDOT RWIS (`ARD##`) sit beside interstate asphalt -> classify strictly as CitizenCwop
+        // (subject to full 6-gate QC & capped non-official trust, never uncapped 0.90 GovResearch!).
         let kind = if net_str.ends_with("_RWIS") || station_id.starts_with("ARD") {
-            StationKind::GovResearch
+            StationKind::CitizenCwop
         } else {
             StationKind::FaaAsos
         };
@@ -1363,10 +1382,10 @@ pub async fn fetch_domain_station_mesh(client: &Client) -> Result<Vec<DomainStat
             if let Ok(Ok(list)) = joined {
                 for st in list {
                     if seen.insert(st.station_id.clone()) {
-                        if st.kind == StationKind::GovResearch {
-                            rwis_list.push(st);
-                        } else {
+                        if st.kind == StationKind::FaaAsos {
                             asos_list.push(st);
+                        } else {
+                            rwis_list.push(st);
                         }
                     }
                 }
@@ -1374,25 +1393,12 @@ pub async fn fetch_domain_station_mesh(client: &Client) -> Result<Vec<DomainStat
         }
     }
 
-    // Buddy-check QC for rural ARDOT RWIS sensors: keep only sensors within ±12°F of the nearest ASOS
+    // Enforce full 6-gate automated meteorological QC (including solar-angle sun-bake & dewpoint checks)
+    // on ARDOT RWIS highway probes instead of loose ±12°F buddy check!
     let mut combined = asos_list;
+    let faa_anchor_snapshot = combined.clone();
     for rw in rwis_list {
-        let Some(rt) = rw.obs.temp_f else {
-            continue;
-        };
-        let nearest_asos = combined
-            .iter()
-            .filter(|a| a.kind == StationKind::FaaAsos && a.obs.temp_f.is_some())
-            .min_by(|a, b| {
-                haversine_miles(rw.lat, rw.lon, a.lat, a.lon)
-                    .partial_cmp(&haversine_miles(rw.lat, rw.lon, b.lat, b.lon))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        let passes_qc = match nearest_asos.and_then(|a| a.obs.temp_f) {
-            Some(at) => (rt - at).abs() <= 12.0,
-            None => true,
-        };
-        if passes_qc {
+        if qc_validate_citizen_obs_reason(&rw, &faa_anchor_snapshot, None, now_ts).is_ok() {
             combined.push(rw);
         }
     }
@@ -1695,14 +1701,36 @@ pub fn qc_validate_citizen_obs_reason(
         return Err("Gate 3: No FAA anchor");
     }
 
+    // MET Norway titanlib / Båserud (2020) Elevation-Normalized, Variance-Scaled Spatial Consistency Test (SCT)
+    // + Exact NOAA Solar-Angle Heating Gate (replaces hardcoded 9–18h clock & flat 2D buddy checks!).
+    let utc_dt = DateTime::<Utc>::from_timestamp(now_ts, 0).unwrap_or_else(Utc::now);
+    let solar_elev = solar::solar_elevation_deg_utc(candidate.lat, candidate.lon, utc_dt);
+    let is_daytime = solar_elev >= 8.0;
+    let default_lapse_f_kft = if is_daytime { -3.2 } else { -1.2 };
+    let cand_elev_ft = crate::services::topo::lookup_point_topo("data", candidate.lat, candidate.lon)
+        .map(|p| p.elev_ft);
+
     let mut wt_t = 0.0;
     let mut sum_t = 0.0;
     let mut wt_d = 0.0;
     let mut sum_d = 0.0;
-    for (dist, st) in faa_ranked.iter().take(3) {
+    let mut norm_buddy_temps: Vec<f64> = Vec::with_capacity(5);
+    for (dist, st) in faa_ranked.iter().take(5) {
         let w = 1.0 / dist.max(3.0).powi(2);
         if let Some(t) = st.obs.temp_f {
-            sum_t += t * w;
+            // Normalize FAA buddy temperature to candidate's DEM elevation so Ozark summits/hollows aren't falsely flagged
+            let t_norm = match (
+                cand_elev_ft,
+                crate::services::topo::lookup_point_topo("data", st.lat, st.lon).map(|p| p.elev_ft),
+            ) {
+                (Some(ce), Some(se)) => {
+                    let dt_elev = ((ce - se) / 1000.0 * default_lapse_f_kft).clamp(-5.5, 5.5);
+                    t + dt_elev
+                }
+                _ => t,
+            };
+            norm_buddy_temps.push(t_norm);
+            sum_t += t_norm * w;
             wt_t += w;
         }
         if let Some(d) = st.obs.dewpoint_f {
@@ -1714,32 +1742,35 @@ pub fn qc_validate_citizen_obs_reason(
         return Err("Gate 3: No FAA temp");
     }
     let faa_temp = sum_t / wt_t;
-
-    // Gate 3: Time-of-Day FAA Spatial Buddy Check (Central Time)
-    // Daytime (9 AM – 6 PM Central): tighter +6.0°F warm cap catches unshielded sun-baked sensors.
-    // Nighttime (6 PM – 9 AM Central): +8.5°F warm allowance lets real town/hilltop warmth stand out
-    // above cold airport runway hollows while rejecting indoor/garage/heater sensors.
-    let utc_dt = DateTime::<Utc>::from_timestamp(now_ts, 0).unwrap_or_else(Utc::now);
-    let offset_h = solar::us_central_offset_hours(utc_dt.date_naive());
-    let local_hr = FixedOffset::east_opt(offset_h * 3600)
-        .map(|tz| utc_dt.with_timezone(&tz).hour())
-        .unwrap_or(12);
-    let is_daytime = (9..18).contains(&local_hr);
+    // Estimate local spatial spread (sigma) across nearby FAA buddies for titanlib Z-score scaling
+    let buddy_sigma = if norm_buddy_temps.len() >= 2 {
+        let mean_b = norm_buddy_temps.iter().sum::<f64>() / norm_buddy_temps.len() as f64;
+        let var_b = norm_buddy_temps
+            .iter()
+            .map(|&v| (v - mean_b).powi(2))
+            .sum::<f64>()
+            / norm_buddy_temps.len() as f64;
+        var_b.sqrt().clamp(1.8, 3.8)
+    } else {
+        2.2
+    };
 
     let temp_diff = temp_f - faa_temp;
+    let sct_z = temp_diff / buddy_sigma;
     if is_daytime {
-        if temp_diff > 6.0 {
-            return Err("Gate 3: Daytime sun-bake");
+        // Strict solar-heating sun-bake guard + variance-scaled SCT
+        if temp_diff > 6.0 || sct_z > 3.1 {
+            return Err("Gate 3: Daytime sun-bake/SCT");
         }
-        if temp_diff < -6.5 {
-            return Err("Gate 3: Daytime cold outlier");
+        if temp_diff < -6.5 || sct_z < -3.3 {
+            return Err("Gate 3: Daytime cold outlier/SCT");
         }
     } else {
-        if temp_diff > 8.5 {
-            return Err("Gate 3: Warm/indoor outlier");
+        if temp_diff > 8.5 || sct_z > 3.8 {
+            return Err("Gate 3: Warm/indoor outlier/SCT");
         }
-        if temp_diff < -7.5 {
-            return Err("Gate 3: Cold outlier");
+        if temp_diff < -7.5 || sct_z < -3.6 {
+            return Err("Gate 3: Cold outlier/SCT");
         }
     }
 
@@ -2336,14 +2367,24 @@ pub fn synthesize_spatial_obs_with_topo(
     let topo_shift_abs = (idw_temp - (t_raw_sum / w_temp)).abs();
 
     // Smooth graduated terrain model weight:
-    // 0% at 4 mi -> 20% at 15 mi -> 45% at 50+ mi (always clamped ±8°F around ground-truth station blend)
-    let model_w = if !d_faa.is_finite() {
+    // 0% at 4 mi -> 20% at 15 mi -> 45% at 50+ mi (always clamped ±8°F around ground-truth station blend).
+    // NOAA EMC/GSL complex-terrain guard: damp 2.5 km RTMA warm-hollow bias by 50% on calm inversion nights in hollows!
+    let mut model_w = if !d_faa.is_finite() {
         0.35
     } else if d_faa <= 15.0 {
         ((d_faa - 4.0) / 11.0).clamp(0.0, 1.0) * 0.20
     } else {
         0.20 + ((d_faa - 15.0) / 35.0).clamp(0.0, 1.0) * 0.25
     };
+    if let Some(ref tctx) = topo_ctx {
+        let est_wind = if w_wind > 0.0 { wind_sum / w_wind } else { 3.0 };
+        if tctx.regime.inversion_contrast_f >= 2.0
+            && tctx.target_topo.cold_drainage_index <= -0.30
+            && est_wind <= 4.0
+        {
+            model_w *= 0.50;
+        }
+    }
     let final_temp = if let Some(m_temp) = model_local_temp_f {
         let clamped_model = m_temp.clamp(idw_temp - 8.0, idw_temp + 8.0);
         idw_temp * (1.0 - model_w) + clamped_model * model_w
@@ -2957,14 +2998,25 @@ struct NwsAnchorQpf {
 }
 
 fn sum_nws_grid_mm_within(prop: Option<&Value>, now: DateTime<Utc>, max_hours: i64) -> f64 {
-    let Some(values) = prop
-        .and_then(|p| p.get("values"))
-        .and_then(|v| v.as_array())
-    else {
+    let Some(p_obj) = prop else {
         return 0.0;
     };
+    let Some(values) = p_obj.get("values").and_then(|v| v.as_array()) else {
+        return 0.0;
+    };
+    // Respect exact NWS griddata `uom` unitCode (mm, cm, m, or in) so snowfallAmount/iceAccumulation never mis-scale!
+    let uom = p_obj.get("uom").and_then(|v| v.as_str()).unwrap_or("wmoUnit:mm");
+    let to_inches = if uom.ends_with(":m") || uom.ends_with("/m") {
+        39.3701
+    } else if uom.ends_with(":cm") || uom.ends_with("/cm") {
+        1.0 / 2.54
+    } else if uom.ends_with(":in") || uom.contains("inch") {
+        1.0
+    } else {
+        1.0 / 25.4 // standard wmoUnit:mm
+    };
     let cutoff = now + ChronoDuration::hours(max_hours);
-    let mut sum_mm = 0.0_f64;
+    let mut sum_raw = 0.0_f64;
     for entry in values {
         let Some(vt) = entry.get("validTime").and_then(|v| v.as_str()) else {
             continue;
@@ -3000,11 +3052,11 @@ fn sum_nws_grid_mm_within(prop: Option<&Value>, now: DateTime<Utc>, max_hours: i
             if ov_end > ov_start {
                 let frac = (ov_end - ov_start).num_seconds() as f64
                     / (end_utc - start_utc).num_seconds().max(1) as f64;
-                sum_mm += val * frac;
+                sum_raw += val * frac;
             }
         }
     }
-    sum_mm / 25.4 // mm -> inches
+    sum_raw * to_inches
 }
 
 fn max_nws_pop_within(prop: Option<&Value>, now: DateTime<Utc>, max_hours: i64) -> u8 {
