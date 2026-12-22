@@ -5255,6 +5255,95 @@ fn smooth_mesoscale_25mi(coords: &[(f64, f64)], vals: &[f64]) -> Vec<f64> {
     out
 }
 
+/// Smooth continuous raw `Heeler Sig` tornado intensity score in `[0.0, 2.0]` (fed into `smooth_mesoscale_sig`):
+/// combines Severe ML v5 `sig_tornado`, geometric-mean `STP × 0–1 km SRH` (55% HRRR / 45% multi-model `stp_live`),
+/// low-level shear / LLJ moisture support, and 3 km REFS rotating updraft support without binary step cliffs
+/// (such as the old hard `srh1 >= 260` jump that caused hatched zones to shift abruptly between hourly HRRR runs).
+#[allow(clippy::too_many_arguments)]
+fn compute_continuous_tornado_sig_raw(
+    day: u8,
+    t_raw: f64,
+    sig_t_ml: f64,
+    stp_live: f64,
+    srh1: i32,
+    coinc_shear01_kt: f64,
+    eff_llj: f64,
+    max_cape: f64,
+    max_dew: f64,
+    conv_f: f64,
+    uh75: u8,
+    uh150: u8,
+    hlcy200: u8,
+) -> f64 {
+    if t_raw < 2.6 {
+        return 0.0;
+    }
+    // Tier 2 (Heeler High Sig): reserved strictly for high-end violent EF3+ tornado environments
+    if t_raw >= 18.0
+        && max_cape >= 1000.0
+        && ((sig_t_ml >= 5.5 && stp_live >= 2.5)
+            || (uh150 >= 25 && hlcy200 >= 40)
+            || (stp_live >= 4.0 && coinc_shear01_kt >= 32.0 && max_dew >= 65.0))
+    {
+        return 2.0;
+    }
+
+    let t_gate = ((t_raw - 2.6) / 1.4).clamp(0.0, 1.0);
+    let conv_gate = ((conv_f - 0.15) / 0.35).clamp(0.0, 1.0);
+    let dew_s = ((max_dew - 56.0) / 4.0).clamp(0.0, 1.0);
+    let cape_s = ((max_cape - 220.0) / 280.0).clamp(0.0, 1.0);
+    let stp_s = ((stp_live - 0.35) / 0.65).clamp(0.0, 1.35);
+    let srh_s = if day == 1 && srh1 > 0 {
+        ((srh1 as f64 - 140.0) / 120.0).clamp(0.0, 1.30)
+    } else {
+        0.0
+    };
+    let sh01_s = ((coinc_shear01_kt - 16.0) / 10.0).clamp(0.0, 1.25);
+    let llj_s = ((eff_llj - 36.0) / 14.0).clamp(0.0, 1.20);
+
+    // 1. Severe ML v5 `sig_tornado` probability ramp (boosted smoothly by CAPE or 3 km REFS UH75)
+    let ml_boost = (0.25 * ((max_cape - 400.0) / 500.0).clamp(0.0, 1.0))
+        .max(0.25 * (uh75 as f64 / 20.0).clamp(0.0, 1.0));
+    let ml_sig = ((sig_t_ml - 1.4) / (1.8 - ml_boost * 2.0).max(0.9)).clamp(0.0, 1.25);
+
+    // 2. Smooth combined Day 1 STP × 0-1 km SRH corridor (zero binary cliff at SRH=260!)
+    //    Calibrated to hit ~1.0 at proven active supercell environments (blended stp_live ~0.95-1.0, SRH ~250-260,
+    //    CAPE >= 500, Td >= 60°F) while tapering smoothly to 0 in stabilized zones (STP <= 0.35 or SRH <= 140).
+    let stp_srh_sig = if day == 1 && stp_s > 0.0 && srh_s > 0.0 {
+        (stp_s * srh_s).sqrt() * cape_s * dew_s * conv_gate * 1.05
+    } else {
+        0.0
+    };
+
+    // 3. Smooth multi-model STP × 0-1 km shear and LLJ × 0-1 km shear pathways (Days 1–2)
+    let stp_sh_sig = if stp_s > 0.0 && sh01_s > 0.0 {
+        (((stp_live - 0.70) / 0.80).clamp(0.0, 1.30) * sh01_s).sqrt() * cape_s * dew_s * conv_gate
+    } else {
+        0.0
+    };
+    let llj_sig = if llj_s > 0.0 && sh01_s > 0.0 {
+        (llj_s * sh01_s).sqrt() * cape_s * dew_s * conv_gate
+    } else {
+        0.0
+    };
+
+    // 4. Smooth 3 km REFS rotating supercell corridor (modulated by warm-sector STP support)
+    let refs_stp_mod = 0.55 + 0.45 * ((stp_live - 0.30) / 1.00).clamp(0.0, 1.0);
+    let refs_sig = (uh75 as f64 / 25.0).clamp(0.0, 1.35)
+        * ((hlcy200 as f64 - 15.0) / 25.0).clamp(0.0, 1.0)
+        * cape_s
+        * conv_gate
+        * refs_stp_mod;
+
+    let sig1 = ml_sig
+        .max(stp_srh_sig)
+        .max(stp_sh_sig)
+        .max(llj_sig)
+        .max(refs_sig)
+        .clamp(0.0, 1.30);
+    sig1 * t_gate
+}
+
 /// Mesoscale neighborhood smoother for `Heeler Sig` (0..2) with strict spatial-coherence gating:
 /// requires at least one nearby hub within 125 km to also signal (`sig >= 0.5`) before emitting a
 /// regional `Heeler Sig` zone (unless the local signal is an extreme `>= 1.5` High-Sig outlier),
@@ -5650,26 +5739,21 @@ async fn build_independent_day13_severe_points(
                         }
                         t_raw = tv;
                         let srh1 = local_srh01.unwrap_or(0);
-                        t_sig_raw = if t_raw < 3.5 {
-                            0.0
-                        } else if t_raw >= 18.0
-                            && max_cape >= 1000.0
-                            && ((sig_t_ml >= 5.5 && stp_live >= 2.5)
-                                || (uh150 >= 25 && hlcy200 >= 40)
-                                || (stp_live >= 4.0 && ml_inp.coinc_shear01_kt >= 32.0 && max_dew >= 65.0))
-                        {
-                            2.0
-                        } else if sig_t_ml >= 3.2
-                            || (sig_t_ml >= 2.4 && (max_cape >= 650.0 || uh75 >= 15))
-                            || (conv_active && max_cape >= 750.0 && uh75 >= 25 && hlcy200 >= 35)
-                            || (stp_live >= 1.5 && ml_inp.coinc_shear01_kt >= 24.0 && max_dew >= 61.0)
-                            || (day == 1 && conv_active && srh1 >= 260 && stp_live >= 0.75 && max_cape >= 450.0 && max_dew >= 60.0)
-                            || (conv_active && eff_llj >= 50.0 && ml_inp.coinc_shear01_kt >= 28.0 && max_cape >= 500.0 && max_dew >= 60.0)
-                        {
-                            1.0
-                        } else {
-                            0.0
-                        };
+                        t_sig_raw = compute_continuous_tornado_sig_raw(
+                            day,
+                            t_raw,
+                            sig_t_ml,
+                            stp_live,
+                            srh1,
+                            ml_inp.coinc_shear01_kt,
+                            eff_llj,
+                            max_cape,
+                            max_dew,
+                            conv_f,
+                            uh75,
+                            uh150,
+                            hlcy200,
+                        );
                     }
                     if let Some(w_ml) = pred.wind_pct {
                         let mut wv = w_ml;
@@ -8772,5 +8856,31 @@ mod tests {
         // 4. Quiet day (all 0.0) stays strictly 0.0
         let quiet = smooth_mesoscale_25mi(&coords, &[0.0; 7]);
         assert!(quiet.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn continuous_tornado_sig_eliminates_srh_cliff_and_preserves_tiers() {
+        // 1. Smooth continuity across the old hard SRH=260 binary cliff (zero sudden jump!)
+        let s259 = compute_continuous_tornado_sig_raw(1, 5.5, 1.2, 1.45, 259, 22.0, 40.0, 840.0, 62.0, 1.0, 15, 0, 25);
+        let s261 = compute_continuous_tornado_sig_raw(1, 5.5, 1.2, 1.45, 261, 22.0, 40.0, 840.0, 62.0, 1.0, 15, 0, 25);
+        assert!(
+            (s261 - s259).abs() < 0.03,
+            "SRH 259->261 must transition smoothly with no cliff: s259={:.3}, s261={:.3}",
+            s259,
+            s261
+        );
+
+        // 2. Blended live STP (1.00) + SRH 251 + CAPE 665 + Td 60 (Dec 22 De Queen live case) retains strong Sig (>=0.90),
+        //    whereas stabilized STP 0.41 + SRH 155 (Dec 22 Little Rock 21Z) drops cleanly below 0.20!
+        let de_queen = compute_continuous_tornado_sig_raw(1, 5.5, 1.0, 1.00, 251, 20.0, 38.0, 665.0, 60.0, 1.0, 10, 0, 20);
+        let stabilized = compute_continuous_tornado_sig_raw(1, 5.0, 0.8, 0.41, 155, 16.0, 32.0, 410.0, 60.0, 1.0, 5, 0, 15);
+        assert!(de_queen >= 0.90, "blended STP=1.00 + SRH=251 should stay >=0.90, got {:.3}", de_queen);
+        assert!(stabilized < 0.20, "stabilized STP=0.41 + SRH=155 should drop <0.20, got {:.3}", stabilized);
+
+        // 3. Quiet/marginal setup stays strictly 0.0; violent outbreak returns 2.0 (High Sig)
+        let marginal = compute_continuous_tornado_sig_raw(1, 2.0, 0.3, 0.30, 120, 14.0, 25.0, 250.0, 55.0, 0.4, 0, 0, 10);
+        assert_eq!(marginal, 0.0);
+        let violent = compute_continuous_tornado_sig_raw(1, 22.0, 6.2, 4.20, 380, 35.0, 58.0, 2100.0, 67.0, 1.0, 45, 30, 65);
+        assert_eq!(violent, 2.0);
     }
 }
