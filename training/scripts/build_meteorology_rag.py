@@ -564,20 +564,21 @@ CURATED_PLAYBOOKS = [
     },
     {
         "id": "ar-seasonal-enso-climate",
-        "topic": "Arkansas 1-Month & 3-Month Seasonal Outlooks (ECMWF EC46, SEAS5, NOAA CPC & Pacific ENSO)",
+        "topic": "Arkansas 1-Month & 3-Month Seasonal Outlooks (NOAA NMME, ECMWF EC46/SEAS5, NOAA CPC & Pacific ENSO)",
         "regimes": ["seasonal", "long-range", "climate", "enso", "temperature", "precip", "drought", "general"],
-        "source": "NOAA CPC ENSO Climatology / ECMWF EC46 & SEAS5 Arkansas Seasonal Guidance",
+        "source": "NOAA CPC ENSO Climatology / NOAA NMME & ECMWF EC46/SEAS5 Arkansas Seasonal Guidance",
         "content": (
             "Monthly and 3-month seasonal outlooks describe broad temperature and precipitation odds rather than "
-            "day-specific storms. Heeler's 1-Month outlook blends 51-member ECMWF EC46 (70%, 45-day sub-seasonal) with "
-            "51-member ECMWF SEAS5 (30%, 92-day seasonal), while the 3-Month outlook uses 51-member SEAS5 compared directly "
-            "alongside Official NOAA CPC contours. Pacific ENSO (ONI) strongly shapes Arkansas seasons: El Niño (+0.5°C or "
-            "higher) strengthens the southern subtropical jet, often favoring wetter and cloudier late-winter/early-spring "
-            "periods across Arkansas while helping suppress extreme winter drought; La Niña (-0.5°C or lower) shifts the "
-            "storm track north toward the Mid-South/Ohio Valley, frequently bringing milder southern Arkansas spells "
-            "alongside active winter/spring severe-weather corridors; ENSO-Neutral leaves Arkansas governed more by "
-            "shorter-range Arctic (AO/NAO) and Pacific (PNA/MJO) swings. Always state seasonal trends honestly in terms of "
-            "odds and departures from 30-year Arkansas normals—never predict specific storm dates or snow totals a month ahead."
+            "day-specific storms. Heeler's 1-Month outlook blends hindcast-debiased 5-model NOAA NMME (55%: CFSv2, "
+            "CanESM5, GEM5.2-NEMO, NCAR CCSM4, NCAR CESM1) with 51-member ECMWF EC46 (45%), while the 3-Month outlook "
+            "blends NOAA NMME (75%) with ECMWF SEAS5 (25%) to remove raw climate drift, compared side-by-side against "
+            "Official NOAA CPC contours. Pacific ENSO (official CPC 5-consecutive-season ONI rule) strongly shapes "
+            "Arkansas seasons: El Niño (+0.5°C or higher) strengthens the southern subtropical jet, often favoring wetter "
+            "and cloudier late-winter/early-spring periods across Arkansas; La Niña (-0.5°C or lower) shifts the storm "
+            "track north toward the Mid-South/Ohio Valley, frequently bringing milder southern Arkansas spells alongside "
+            "active winter/spring severe-weather corridors; ENSO-Neutral leaves Arkansas governed more by shorter-range "
+            "Arctic (AO/NAO/SSW) and tropical (MJO) swings. Always state seasonal trends honestly in terms of odds and "
+            "departures from 30-year Arkansas normals—never predict specific storm dates or snow totals a month ahead."
         ),
     },
     {
@@ -595,6 +596,129 @@ CURATED_PLAYBOOKS = [
             "For daily life in Arkansas: G0–G2 has zero noticeable impact on phones, power, or GPS; G3–G5 can briefly "
             "affect precision agricultural RTK-GPS, HF/amateur radio, and prompt routine utility voltage monitoring, "
             "while normal consumer cell phones and household electronics remain unaffected."
+        ),
+    },
+    {
+        "id": "severe-march2026-cig-heeler-sig",
+        "topic": "March 2026 NOAA SPC Conditional Intensity Groups (CIG1–3), 0–5 Risk Scale & Heeler Sig Independence",
+        "regimes": ["severe", "tornado", "wind", "hail", "spc"],
+        "source": "NOAA SPC March 3, 2026 Probabilistic-to-Categorical & CIG Operational Framework",
+        "content": (
+            "Severe storm probability percentages (including the 2% Marginal Tornado tier and up to 75–90% extreme wind tiers) "
+            "represent the chance of severe weather within 25 miles of any point, mapped onto the 0–5 Risk Level scale "
+            "(0 = None, 1 = Marginal, 2 = Slight, 3 = Enhanced, 4 = Moderate, 5 = High). Separate from probability, "
+            "Official NOAA SPC issues Conditional Intensity Groups (CIG1 = Tier 1 stronger EF2+ tornadoes / 75+ mph wind / 2\"+ hail, "
+            "CIG2 = Tier 2 high-end intensity, CIG3 = Tier 3 extreme/violent potential) shown as white/yellow/pink outlines. "
+            "Heeler's independent Stronger-Storm Zone (Heeler Sig, pink dash-dot outline) is driven strictly by Heeler's own "
+            "Arkansas Severe ML v4 + 3 km REFS + synoptic physics and never copies SPC's CIG polygon. Always attribute Official "
+            "SPC CIG zones vs. Heeler Sig zones accurately—never claim Heeler highlights an EF2+ or significant zone when only "
+            "Official SPC CIG is active."
+        ),
+    },
+    {
+        "id": "severe-sherbs3-mosh-hslc",
+        "topic": "SHERBS3, MOSH Ascent Gating, Arkansas Severe ML v4 & Operational GEFS Days 4–8 ML",
+        "regimes": ["severe", "tornado", "wind", "hail", "night"],
+        "source": "Sherburn & Parker (2014 WAF) / Sherburn et al. (2016 WAF) / Hill et al. (2023 WAF)",
+        "content": (
+            "Cool-season Arkansas High-Shear, Low-CAPE (HSLC) tornado events rely on exact 0–3 km bulk vector wind shear "
+            "(700 hPa minus 10 m) paired with low-level and mid-level lapse rates (SHERBS3) plus active synoptic or convective "
+            "ascent (MOSH-inspired 700 hPa upward motion, low-level jet strength, or active precipitation) to separate real "
+            "spin-up setups from harmless dry windy days. Heeler pairs 9-head Arkansas Severe ML v4 (trained on 4 years of "
+            "official SPC storm reports plus 1 km MRMS radar hail MESH and rotation tracks with zero urban-population bias) "
+            "with smooth 25-mile (38 km) mesoscale neighborhood blending on Days 1–3, and operational GEFS v12 Days 4–8 ML "
+            "(ensemble mean, spread, and 180 km neighborhood maxima) for extended severe outlooks."
+        ),
+    },
+    {
+        "id": "winter-birk-wetbulb-ice-nucleation",
+        "topic": "Birk Wet-Bulb Bourgouin PA/NA, Ice Nucleation & Dynamic Snow-to-Liquid Ratios in Arkansas",
+        "regimes": ["winter", "snow", "ice", "sleet", "precip"],
+        "source": "Birk et al. (2021 WAF) / Cobb & Waldstreicher / Roebber Thermal SLR",
+        "content": (
+            "Arkansas winter precipitation type depends on pressure-aware wet-bulb temperature (Tw) integrated across warm "
+            "melting layers aloft (Positive Area, PA) and sub-freezing refreezing layers below (Negative Area, NA), using "
+            "terrain-accurate surface pressure so elevated Ozark and Ouachita ridges never sample underground 925 hPa levels. "
+            "When cloud layers lack saturation at or below -10°C (missing ice nucleation), shallow sub-freezing stratus produces "
+            "supercooled freezing drizzle or freezing rain rather than snow even without a warm nose aloft. Snow accumulation "
+            "uses thermal Snow-to-Liquid Ratios (roughly 6:1 in wet 32–34°F southern events up to 12–15:1 in frigid Arctic air). "
+            "A dry freezing morning followed by warm 45°F afternoon rain is plain rain, never freezing rain."
+        ),
+    },
+    {
+        "id": "radar-dualpol-zdr-col-ra-qpe",
+        "topic": "Dual-Pol NEXRAD 3D ZDR Column Depth, Specific Attenuation R(A) QPE & Dealiased Velocity",
+        "regimes": ["radar", "severe", "tornado", "hail", "flood"],
+        "source": "NOAA NSSL / Kumjian et al. / Ryzhkov et al. Dual-Pol WSR-88D Guidance",
+        "content": (
+            "Dual-polarization NEXRAD radar across Arkansas's 7 domes provides three life-safety diagnostics beyond standard "
+            "reflectivity: (1) 3D ZDR Column Depth measures how far supercooled liquid raindrops are lofted above the 0°C "
+            "freezing level by intense storm updrafts—tall columns (>1.5–2.5 km) often precede large hail or tornado "
+            "intensification by 10 to 25 minutes; (2) Specific Attenuation R(A) QPE estimates hourly rainfall rates using "
+            "phase shift so giant hail cores do not falsely inflate flash-flood rainfall totals; (3) Region-based Doppler "
+            "velocity dealiasing with meteorological GateFilters preserves real Tornado Debris Signatures (low correlation "
+            "coefficient inside strong rotation) while eliminating folded Nyquist velocity spikes."
+        ),
+    },
+    {
+        "id": "radar-probsevere-v3-ground-reports",
+        "topic": "Live ProbSevere v3 Storm Cells, Dual-Pol Nowcast QPF, IMPROVER Blending & 7-WFO Ground Reports",
+        "regimes": ["radar", "nowcast", "severe", "precip", "general"],
+        "source": "NOAA/CIMSS ProbSevere v3.0 / UK Met Office IMPROVER / NWS 7-WFO LSR Network",
+        "content": (
+            "Short-fuse 0–2 hour forecasting across Arkansas combines live 2-minute NOAA/CIMSS ProbSevere v3.0 storm-cell "
+            "tracking (hail, wind, and tornado probabilities per cell), our 3-model AI Radar Nowcaster anchored to live "
+            "Dual-Pol MRMS PrecipRate QPF, and IMPROVER-style seamless blending that smoothly transitions 16 km neighborhood "
+            "radar odds into hourly NWP guidance over Hours 0–2 while scoping home briefings to storms within 25 miles of "
+            "the resident's town. Verified ground reports (Local Storm Reports, CoCoRaHS, spotters, mPING) are ingested "
+            "live across all 7 Arkansas-serving NWS offices: LZK, TSA, MEG, SHV, JAN, SGF, and PAH."
+        ),
+    },
+    {
+        "id": "longrange-s2s-mjo-spv-ai-nwp",
+        "topic": "Sub-Seasonal MJO (BoM RMM vs ROMI), Stratospheric Polar Vortex SSW & Dual-AI 203-Member Ensembles",
+        "regimes": ["long-range", "seasonal", "winter", "severe", "temperature", "precip"],
+        "source": "Wheeler & Hendon / Kiladis ROMI / Karpechko et al. (2017) / ECMWF AIFS-ENS & NOAA EAGLE AI-GEFS",
+        "content": (
+            "Days 6–14 and Weeks 2–4 pattern shifts across Arkansas are tracked with three validated sub-seasonal tools: "
+            "(1) Madden-Julian Oscillation (MJO) using BoM RMM cross-checked against NOAA PSL ROMI to detect convective vs. "
+            "circulation decoupling (Phases 8/1/2 often favor colder winter patterns in the Mid-South while Phases 4/5/6 "
+            "favor milder or stormier Gulf return); (2) Two-layer Stratospheric Polar Vortex monitoring using 10 hPa zonal wind "
+            "and 100/150 hPa Polar Cap Height anomalies against 1991–2020 ERA5 climatology—requiring sustained >= +1.5 sigma "
+            "warming over 5+ days (Karpechko downward coupling) before signaling elevated Arctic-air risk 10–21 days later; "
+            "(3) 203-member 4-center ensembles backed by zero-quota AWS S3 ECMWF AIFS-ENS and NOAA EAGLE AI-GEFS. "
+            "Present long-range snow upper bounds honestly as High-End (1-in-10) rather than extreme single-member outliers."
+        ),
+    },
+    {
+        "id": "calibration-ml-mos-v51-aci-pcaps",
+        "topic": "Arkansas ML-MOS v5.1 Seasonal Mondrian CQR-r, Online 21-Day ACI & PCAPS Cold-Pool Persistence",
+        "regimes": ["temperature", "winter", "heat", "frost", "general"],
+        "source": "Sesia & Romano (2021) / Gibbs & Candes (2021 ACI) / Univ. of Utah PCAPS",
+        "content": (
+            "Heeler calibrates daily Arkansas temperatures with ML-MOS v5.1, which preserves asymmetric 80% uncertainty "
+            "bounds across seasons (DJF/MAM/JJA/SON via Seasonal Mondrian CQR-r) and adapts automatically via rolling "
+            "21-day Adaptive Conformal Inference (ACI) verified across 32 Arkansas stations. Under shallow winter Arctic "
+            "inversions and persistent valley fog/stratus (PCAPS cold-pool persistence), sheltered Ozark, Ouachita, and "
+            "River Valley hollows often stay colder during the afternoon than raw global models predict. Always communicate "
+            "forecast spread plainly as High, Medium, or Low Confidence."
+        ),
+    },
+    {
+        "id": "arkansas-plain-english-geography",
+        "topic": "Plain-English Arkansas Weather Communication & Authentic Arkansas Highway Corridors",
+        "regimes": ["general", "severe", "winter", "precip", "long-range", "facebook"],
+        "source": "Heeler Weather Network Public Communication Standard",
+        "content": (
+            "Always speak to Arkansans in clear, calm, plain English: express winds and wind shear in mph (never raw knots "
+            "in public summaries), describe instability as storm energy or fuel rather than dumping raw J/kg jargon, "
+            "translate model spread into High/Medium/Low Confidence, state severe odds as the chance within 25 miles on "
+            "the 0–5 Risk Level scale, and frame active warnings with immediate WHAT TO DO NOW shelter guidance. Reference "
+            "only real Arkansas highway corridors and landmarks—I-30 (Texarkana–Arkadelphia–Benton–Little Rock), I-40 "
+            "(Fort Smith–Russellville–Conway–Little Rock–Forrest City–West Memphis), I-49 (Fayetteville–Bentonville–Fort "
+            "Smith–Texarkana), I-55 (West Memphis–Blytheville), I-530 (Little Rock–Pine Bluff), US-67/167 (Beebe–Searcy–"
+            "Batesville/Walnut Ridge), US-65 (Harrison–Conway–Pine Bluff–Dumas), US-71 (Mena–De Queen), and US-412—and "
+            "never mention out-of-state highways like I-35, I-20, or I-70 as Arkansas routes."
         ),
     },
 ]

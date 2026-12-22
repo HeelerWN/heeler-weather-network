@@ -1988,11 +1988,11 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
               Our plain-English briefings are written by two custom Arkansas-trained FOSS meteorologist LLMs (
-              <strong>heeler-met:14b-v4</strong> primary across 4× parallel GPU slots + dedicated{' '}
-              <strong>heeler-met-surge:7b-v2</strong> across 4× overflow slots for severe weather traffic spikes), QLoRA-trained
-              across all 9 live Arkansas forecast tasks, all 6 bordering NWS offices, SPC discussions, and live weather balloon
-              soundings — backed by 8 direct zero-quota operational GRIB2 feeds and our 42-playbook Arkansas Meteorology,
-              Seasonal ENSO &amp; Space Weather RAG.
+              <strong>heeler-met:14b-v5</strong> primary across 6× parallel GPU slots + dedicated{' '}
+              <strong>heeler-met-surge:7b-v3</strong> across 4× overflow slots for severe weather traffic spikes — 10 concurrent GPU slots total), QLoRA-trained
+              across all live Arkansas forecast tasks, all 7 bordering NWS offices, SPC discussions, and live weather balloon
+              soundings — backed by 13 direct zero-quota operational open-data feeds and our 50-playbook Arkansas Meteorology,
+              Seasonal NMME/ENSO &amp; Space Weather RAG.
             </p>
           </div>
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">

@@ -3,8 +3,8 @@
 Heeler Weather Network — Autonomous AI Facebook Page Poster
 
 Runs locally on the Fedora 45 workstation via systemd user timer (every 5 min).
-Uses 100% FOSS Python + Pillow + NumPy + local Ollama (`heeler-met:14b-v4` with
-`heeler-met-surge:7b-v2` overflow) + official Meta Graph API (free, $0/month).
+Uses 100% FOSS Python + Pillow + NumPy + local Ollama (`heeler-met:14b-v5` with
+`heeler-met-surge:7b-v3` overflow) + official Meta Graph API (free, $0/month).
 
 Credentials are read strictly from ~/.config/heeler-weather/facebook.env (chmod 600,
 never committed to git).
@@ -60,8 +60,8 @@ CT = ZoneInfo("America/Chicago")
 API_BASE = os.environ.get("HEELER_LOCAL_API", "http://127.0.0.1:8000").rstrip("/")
 OLLAMA_PRIMARY = os.environ.get("HEELER_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_SURGE = os.environ.get("HEELER_OLLAMA_SURGE_URL", "http://127.0.0.1:11435").rstrip("/")
-PRIMARY_MODEL = os.environ.get("HEELER_PRIMARY_MODEL", "heeler-met:14b-v4")
-SURGE_MODEL = os.environ.get("HEELER_SURGE_MODEL", "heeler-met-surge:7b-v2")
+PRIMARY_MODEL = os.environ.get("HEELER_PRIMARY_MODEL", "heeler-met:14b-v5")
+SURGE_MODEL = os.environ.get("HEELER_SURGE_MODEL", "heeler-met-surge:7b-v3")
 
 REGIONAL_HUBS = [
     ("little-rock-ar", "Little Rock", 34.7465, -92.2896),
@@ -309,7 +309,7 @@ def http_get_json(url: str, timeout: int = 25) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Local Ollama Meteorologist AI Writer (heeler-met:14b-v4 -> surge fallback)
+# Local Ollama Meteorologist AI Writer (heeler-met:14b-v5 -> surge fallback)
 # ---------------------------------------------------------------------------
 def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens: int = 440) -> str | None:
     targets = [
@@ -322,7 +322,7 @@ def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens
                 "model": model,
                 "stream": False,
                 "think": False,
-                "options": {"temperature": 0.18, "top_p": 0.85, "top_k": 30, "min_p": 0.05, "num_predict": max_tokens},
+                "options": {"temperature": 0.18, "top_p": 0.85, "top_k": 30, "min_p": 0.05, "repeat_penalty": 1.05, "num_predict": max_tokens},
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},

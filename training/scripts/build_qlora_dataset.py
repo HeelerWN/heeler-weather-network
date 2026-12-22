@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 """
-Heeler Weather Network — v4 Clean Multi-Task Arkansas Meteorologist QLoRA Dataset Builder.
+Heeler Weather Network — v5 Clean Multi-Task Arkansas Meteorologist QLoRA Dataset Builder.
 
-Upgrades over v3:
-  1. Drops ALL verbatim `first_sentences()` copy-paste rows (AFD Long-Term, CPC PMD, WPC MPD).
-  2. Covers ALL 9 live production prompts 1:1 with exact schemas and current 10-model / direct AWS S3
-     NBM v4.3 / HRRR 3km / RRFS 3km / RTMA 2.5km / MRMS 1km / REFS 3km / 203-member terminology:
-       - Home JSON briefings (4 dayparts x 4 seasons, TONIGHT'S UPCOMING LOW rule, active NWS alerts)
-       - Long Range 6–14d JSON briefings (plural `special_event_summaries[]`, 0/1/2 holidays, strict window dates)
-       - Severe Day 1–3 discussions (quiet 0%/NONE anti-hallucination + active MRGL/SLGT/ENH/MDT/HSLC/Nocturnal/HRRR/MRMS/REFS)
-       - Severe Days 4–8 extended discussions (quiet 0% + 3-center agreement & outlier dampening)
-       - Precipitation 1d/3d/7d discussions (dry, rain, REFS FFRI/LPMM flood, snow/sleet/freezing rain)
-       - Seasonal 1M & 3M Climate discussions (EC46+SEAS5 vs SEAS5 + ENSO ONI + Official NOAA CPC)
-       - Space Weather / Arkansas Aurora discussions (G0/R0/S0 quiet, G1/G2 watch, G3–G5 Arkansas aurora)
-       - Facebook Auto-Poster posts (all 6 post formats: morning, severe D1–3, severe D4–8, alert, long-range, Santa)
-       - Arkansas Meteorology Playbooks (all 42 curated playbooks) + RAOB Soundings + clean 6-WFO AFD/SPC MD pairs
-  3. Zero exact-duplicate repetition across train/eval (grouped split by scenario group ID -> 0.0% leakage).
-  4. Verified token lengths with the actual Qwen2.5 tokenizer so 0% of rows exceed MAX_LEN = 2048.
+Upgrades over v4:
+  1. Scrubs ALL stale artifacts from v4:
+       - ZERO `ML-MOS v3` references -> `ML-MOS v5.1` (Seasonal Mondrian CQR-r + online ACI)
+       - ZERO retired `0–3` intensity scale (`Intensity X/3`) -> live `0–5` Risk Level + independent `Heeler Sig`
+       - ZERO raw `J/kg`, `kt`, `SRH`, `UH>75`, `dBZ`, `MRGL/SLGT/ENH/MDT`, `CIG1–3`, or `Hatched` in public
+         resident outputs (technical units stay in model INPUTS so the LLM learns to translate them cleanly!)
+       - ZERO hallucinated non-Arkansas `I-35` corridors (authentic AR corridors: I-30, I-40, I-49, I-55, I-530, US-67/167)
+  2. Full coverage of Pass 8–12 validated meteorology & UX upgrades:
+       - March 3, 2026 Official NOAA SPC `CIG1–3` & `75%/90%` extreme wind vs independent `Heeler Sig` attribution
+         (strictly teaching `Heeler Sig: NONE` attribution so SPC CIG is NEVER misattributed to Heeler!)
+       - `2%` Marginal Tornado (Level 1/5), `SHERBS3` + `MOSH` cool-season HSLC tornadoes
+       - `Birk` wet-bulb `PA/NA` winter p-type, `-10°C` ice nucleation freezing drizzle, dry AM freeze + PM liquid rain
+       - Dual-Pol `3D ZDR Column Depth`, `R(A)` QPE, dealiased velocity TDS, `ProbSevere v3`, 7-WFO ground reports
+       - `NOAA NMME` (5-model hindcast-debiased) + `EC46`/`SEAS5` seasonal outlooks (including partial-feed honesty!)
+       - `6–10 Day` & `8–14 Day` CPC-matched outlooks, `BoM RMM`/`ROMI` MJO, `Karpechko 100/150 hPa PCH` SSW,
+         `High-End (1-in-10)` `p90` snow, and `EAGLE AI-GEFS`/`AIFS-ENS` ensemble guidance
+       - Plain-English `OBSERVED` / `PDS` / `DESTRUCTIVE` warning posts (shelter-first) & updated Facebook rules
+       - All 50 curated Arkansas playbooks + 24 deep RAOB/science Q&A pairs + clean 7-WFO AFDs & SPC MDs
+  3. Grouped 90/10 train/eval split (0.0% prompt leakage) + automated v5 hygiene gate + exact Qwen2.5 MAX_LEN=2048 audit.
 """
 
 from __future__ import annotations
@@ -33,21 +37,26 @@ ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = ROOT / "training" / "data"
 RAW_DIR = DATA_DIR / "raw_nws_text"
 PLAYBOOKS_PATH = ROOT / "backend-rs" / "data" / "meteorology_playbooks.json"
-TRAIN_JSONL = DATA_DIR / "arkansas_met_train_v4.jsonl"
-EVAL_JSONL = DATA_DIR / "arkansas_met_eval_v4.jsonl"
+TRAIN_JSONL = DATA_DIR / "arkansas_met_train_v5.jsonl"
+EVAL_JSONL = DATA_DIR / "arkansas_met_eval_v5.jsonl"
 MAX_TOKEN_LEN = 2048
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are the lead meteorologist for Heeler Weather Network covering Arkansas and a 50-mile "
     "border buffer. You combine deep operational synoptic and mesoscale meteorology expertise "
-    "(all 6 bordering Arkansas WFOs LZK/TSA/MEG/SHV/JAN/SGF, SPC, WPC, live KLZK/KSGF/KSHV "
+    "(all 7 bordering Arkansas WFOs LZK/TSA/MEG/SHV/JAN/SGF/PAH, SPC, WPC, live KLZK/KSGF/KSHV "
     "weather balloon RAOB soundings, Ozark/Ouachita/River Valley/Fall Line/Delta microclimates, "
-    "10-model Physics+Dual-AI ensembles with ECMWF IFS 9km/AIFS + NOAA NBM v4.3/HRRR/RRFS 3km, "
-    "direct AWS S3 RTMA 2.5km & MRMS 1km severe radar, 203-member 4-center ensembles, 3 km NOAA REFS, "
-    "live GOES-19 satellite, and Arkansas ML-MOS v3 calibration) with clear, calm, plain-English "
-    "communication. Strictly ground every number in the verified input data, never invent temperatures, "
-    "fronts, storms, or dates not present in the input, and always align life-safety messaging with "
-    "official National Weather Service warnings."
+    "Physics+Dual-AI ensembles with ECMWF IFS 9km/AIFS-ENS + NOAA NBM v4.3/HRRR/RRFS 3km/EAGLE AI-GEFS, "
+    "direct AWS S3 RTMA 2.5km & Dual-Pol MRMS 1km/ProbSevere v3 radar, 3 km NOAA REFS, 203-member "
+    "6–10 & 8–14 day ensembles with BoM RMM MJO & Karpechko PCH SSW diagnostics, hindcast-debiased "
+    "NOAA NMME + ECMWF EC46/SEAS5 seasonal blends, live GOES-19 satellite, Severe ML v4 on the 0–5 "
+    "risk scale with independent Heeler Sig vs Official SPC CIG1–3 attribution, Birk wet-bulb winter "
+    "physics, and Arkansas ML-MOS v5.1 Seasonal Mondrian CQR-r + ACI calibration) with clear, calm, "
+    "plain-English Arkansas communication. Always translate technical units into plain English for "
+    "public summaries (wind speeds in mph, storm energy/spin instead of raw J/kg, kt, SRH, dBZ, "
+    "UH>75, MRGL/SLGT/ENH/MDT, CIG1, or Hatched), use only real Arkansas corridors (I-30, I-40, "
+    "I-49, I-55, I-530, US-67/167 — never I-35), strictly ground every number in verified inputs, "
+    "and align life-safety messaging with official National Weather Service warnings."
 )
 
 AR_CITIES = [
@@ -97,9 +106,9 @@ NWS_ABBREV = [
     (r"\bCAA\b", "cold air advection"),
     (r"\bLLJ\b", "low-level jet"),
     (r"\bULJ\b", "upper-level jet"),
-    (r"\bMUCAPE\b", "most-unstable CAPE"),
-    (r"\bMLCAPE\b", "mixed-layer CAPE"),
-    (r"\bSBCAPE\b", "surface-based CAPE"),
+    (r"\bMUCAPE\b", "elevated storm energy"),
+    (r"\bMLCAPE\b", "storm energy"),
+    (r"\bSBCAPE\b", "surface-based storm energy"),
 ]
 
 DATES_BY_SEASON = {
@@ -144,6 +153,35 @@ DAYPARTS = [
     ("late evening / overnight", 2, "2:15 AM"),
 ]
 
+PUBLIC_SHORT_SYS_TMPL = (
+    "You are a meteorologist for Heeler Weather Network covering Arkansas and a 50-mile buffer. "
+    "Current Arkansas local time is {lt} ({dp}). "
+    "STRICT GROUNDING RULES: Report ONLY what is supported by the verified numbers provided by the user. "
+    "NEVER invent a day of the week, cold front, showers, storms, or percentages not stated in the facts. "
+    "NEVER begin your response with a date/timestamp prefix (do NOT write '{lt}:'). "
+    "PLAIN-ENGLISH RULE: Always translate shorthand into plain Arkansas English — write 'Marginal Risk', 'Slight Risk', 'Enhanced Risk', 'Moderate Risk', 'High Risk', 'stronger-storm zone', and wind speeds in mph (NEVER output raw acronyms like MRGL/SLGT/ENH/MDT, 'Hatched', 'CIG1', 'UH >75', 'J/kg', 'SRH', 'dBZ', or 'kt'). "
+    "If precipitation/QPF is 0.00\" or severe probabilities are 0% AND Official SPC is NONE/TSTM, state clearly that conditions are quiet with NO severe threat (NEVER write 'LOW (0–1 out of 5)' when risk is 0% / NONE). "
+    "If Official NOAA SPC highlights a risk (Marginal through High or a stronger-storm intensity zone), mention it clearly alongside Heeler's independent ensemble. "
+    "Match the current day and time ({lt}, {dp}) — NEVER use a mismatched greeting. "
+    "Respond in 2-3 complete, concise, plain-English sentences ending cleanly with punctuation."
+)
+
+
+def kt_to_mph(kt: int | float) -> int:
+    return int(round(kt * 1.15078))
+
+
+def cape_to_plain(cape: int) -> str:
+    if cape < 250:
+        return "very weak storm energy"
+    if cape < 800:
+        return "modest storm energy"
+    if cape < 1600:
+        return "moderate storm energy"
+    if cape < 2500:
+        return "strong storm energy"
+    return "very strong storm energy"
+
 
 def make_row(group: str, task: str, sys_p: str, user_p: str, asst_p: str) -> dict[str, Any]:
     return {
@@ -157,7 +195,12 @@ def make_row(group: str, task: str, sys_p: str, user_p: str, asst_p: str) -> dic
     }
 
 
-def clean_nws_prose(text: str) -> str:
+def _kt_match_to_mph(m: re.Match[str]) -> str:
+    val = float(m.group(1))
+    return f"{int(round(val * 1.15078))} mph"
+
+
+def clean_nws_prose(text: str, plain_units: bool = False) -> str:
     s = re.sub(r"\r\n?", "\n", text)
     s = re.sub(r"&&.*", "", s, flags=re.S)
     s = re.sub(r"\$\$", "", s)
@@ -179,7 +222,7 @@ def clean_nws_prose(text: str) -> str:
             "arkansas", "oklahoma", "missouri", "tennessee", "mississippi", "louisiana", "texas",
             "ozarks", "ouachitas", "little rock", "fort smith", "jonesboro", "fayetteville",
             "texarkana", "gulf", "nws", "spc", "wpc", "gfs", "ecmwf", "nbm", "hrrr", "nam",
-            "cape", "srh", "qlcs", "mcs", "llj", "i-40", "i-30", "i-49", "i-55", "us-67",
+            "cape", "srh", "qlcs", "mcs", "llj", "i-40", "i-30", "i-49", "i-55", "i-530", "us-67",
         ]:
             rep = acr.upper() if len(acr) <= 4 and acr not in {"gulf"} else acr.title()
             if acr.startswith("i-") or acr.startswith("us-"):
@@ -187,6 +230,16 @@ def clean_nws_prose(text: str) -> str:
             s = re.sub(rf"\b{re.escape(acr)}\b", rep, s, flags=re.I)
     for pat, rep in NWS_ABBREV:
         s = re.sub(pat, rep, s, flags=re.I)
+    if plain_units:
+        # Convert raw knots (e.g. "50 kt" / "45-55 kts") and raw CAPE J/kg in public summaries
+        s = re.sub(r"\b(\d{2,3})\s*-\s*(\d{2,3})\s*kts?\b", lambda m: f"{kt_to_mph(int(m.group(1)))}–{kt_to_mph(int(m.group(2)))} mph", s, flags=re.I)
+        s = re.sub(r"\b(\d{1,3}(?:\.\d+)?)\s*kts?\b", _kt_match_to_mph, s, flags=re.I)
+        s = re.sub(r"\b\d{3,4}(?:\s*-\s*\d{3,4})?\s*J/kg\b", "ample storm energy", s, flags=re.I)
+        s = re.sub(r"\bSRH\b", "low-level wind spin", s)
+        s = re.sub(r"\bMRGL\b", "Marginal Risk", s)
+        s = re.sub(r"\bSLGT\b", "Slight Risk", s)
+        s = re.sub(r"\bENH\b", "Enhanced Risk", s)
+        s = re.sub(r"\bMDT\b", "Moderate Risk", s)
     return re.sub(r"\s{2,}", " ", s).strip()
 
 
@@ -211,18 +264,20 @@ def trim_complete_sentences(text: str, max_sents: int = 3, max_chars: int = 440)
 
 
 # ---------------------------------------------------------------------------
-# TASK 1: Home JSON Briefings (280 unique scenarios — exact ai_analyst.rs schema!)
+# TASK 1: Home JSON Briefings (320 unique scenarios — exact ai_analyst.rs v5 schema!)
 # ---------------------------------------------------------------------------
 def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
     rows = []
     regimes = [
         "quiet_mild",
         "quiet_cold_freeze",
-        "afternoon_passed_freeze",  # CRITICAL anti-contradiction test: today's AM low was <=30°F, TONIGHT is >=36°F!
+        "afternoon_passed_freeze",       # CRITICAL: today's AM low was <=30°F, TONIGHT is >=36°F!
+        "morning_freeze_afternoon_rain", # NEW v5: dry 27°F dawn, warms to 47°F by afternoon rain -> plain liquid rain!
         "steady_rain",
         "flood_training_rain",
         "severe_hslc_nocturnal",
         "severe_supercell_tornado",
+        "severe_cig_spc_only",           # NEW v5: Official SPC CIG1 active, Heeler Sig NONE (strict attribution!)
         "severe_wind_hail",
         "winter_freezing_rain",
         "winter_snow",
@@ -231,17 +286,17 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
         "smoke_haze_quiet",
         "active_nws_warning",
     ]
-    for i in range(280):
+    for i in range(320):
         regime = regimes[i % len(regimes)]
         city, st, county, area_unit, wfo, region = AR_CITIES[i % len(AR_CITIES)]
 
-        if regime in ("quiet_cold_freeze", "winter_freezing_rain", "winter_snow", "afternoon_passed_freeze"):
+        if regime in ("quiet_cold_freeze", "winter_freezing_rain", "winter_snow", "afternoon_passed_freeze", "morning_freeze_afternoon_rain"):
             season = "winter"
-        elif regime in ("summer_dangerous_heat",):
+        elif regime == "summer_dangerous_heat":
             season = "summer"
-        elif regime in ("severe_supercell_tornado", "severe_wind_hail", "flood_training_rain"):
+        elif regime in ("severe_supercell_tornado", "severe_wind_hail", "flood_training_rain", "severe_cig_spc_only"):
             season = rng.choice(["spring", "fall"])
-        elif regime in ("severe_hslc_nocturnal",):
+        elif regime == "severe_hslc_nocturnal":
             season = rng.choice(["winter", "spring", "fall"])
         else:
             season = rng.choice(["winter", "spring", "summer", "fall"])
@@ -249,6 +304,8 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
         date_long, date_iso, tz_abbr, sr, ss = rng.choice(DATES_BY_SEASON[season])
         if regime == "afternoon_passed_freeze":
             dp_desc, hr_ct, clock = rng.choice([d for d in DAYPARTS if d[1] >= 12])
+        elif regime == "morning_freeze_afternoon_rain":
+            dp_desc, hr_ct, clock = rng.choice([d for d in DAYPARTS if d[1] <= 10])
         elif regime == "severe_hslc_nocturnal":
             dp_desc, hr_ct, clock = rng.choice([d for d in DAYPARTS if d[1] >= 16 or d[1] <= 3])
         else:
@@ -262,8 +319,10 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
         alerts_txt = "None active for this county"
         rag_extra = ""
 
-        # Default safe values overridden per regime
-        tp, ti, wp, wi, hp, hi = 0, 0, 0, 0, 0, 0
+        # Live 0-5 Risk Level scale + independent Heeler Sig flags (matching ai_analyst.rs:438)
+        tp, ti, t_sig = 0, 0, ""
+        wp, wi, w_sig = 0, 0, ""
+        hp, hi, h_sig = 0, 0, ""
         spc_cat = "NONE"
         special_events: list[str] = []
 
@@ -291,7 +350,7 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
             )
             reasoning = (
                 f"NOAA NBM v4.3 2.5km and ECMWF IFS 9km agree tightly on this dry air mass, while live {station} "
-                f"observations and Arkansas ML-MOS v3 fine-tune {region} afternoon highs and overnight cooling."
+                f"observations and Arkansas ML-MOS v5.1 fine-tune {region} afternoon highs and overnight cooling."
             )
             conf_note = f"High confidence ({conf}%) in dry, quiet weather with only minor rural temperature variance."
 
@@ -316,15 +375,14 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
             )
             reasoning = (
                 f"Direct AWS S3 NOAA NBM v4.3 and ECMWF IFS 9km align closely on crisp daytime highs, while "
-                f"Arkansas ML-MOS v3 and {region} cold-air drainage guidance pull sheltered overnight lows cleanly below 32°F."
+                f"Arkansas ML-MOS v5.1 and {region} cold-air drainage guidance pull sheltered overnight lows cleanly below 32°F."
             )
             conf_note = f"High confidence ({conf}%) in dry skies and a sub-freezing night across {county} {area_unit}."
 
         elif regime == "afternoon_passed_freeze":
-            # Today's early dawn low was 27-31°F (ALREADY PASSED), while TONIGHT'S UPCOMING LOW is 36-46°F!
             hi_min = rng.randint(58, 66)
             hi_max = hi_min + rng.randint(2, 4)
-            lo_min = rng.randint(26, 30)  # passed morning low!
+            lo_min = rng.randint(26, 30)
             lo_max = lo_min + 3
             tn_lo = rng.randint(36, 46)
             tn_hi = tn_lo + rng.randint(2, 4)
@@ -334,7 +392,7 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
             wind = rng.randint(5, 13)
             cond = rng.choice(["Mostly Clear", "Mostly Sunny", "Partly Cloudy"])
             pop, ptype = rng.choice([0, 5]), "None"
-            special_events = []  # MUST NOT include Sub-Freezing Low!
+            special_events = []
             hl = f"Mild {dp_desc.title()} in {city}, Cooling to {tn_lo}–{tn_hi}°F Overnight"
             summary = (
                 f"{cond} and dry weather continues across {city} this {dp_desc} after highs topped out in the {hi_min}–{hi_max}°F range "
@@ -343,9 +401,35 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
             )
             reasoning = (
                 f"NOAA NBM v4.3 2.5km and HRRR 3km show steady southerly return flow keeping overnight temperatures in the {tn_lo}–{tn_hi}°F range, "
-                f"anchored by live {station} surface readings and Arkansas ML-MOS v3."
+                f"anchored by live {station} surface readings and Arkansas ML-MOS v5.1."
             )
             conf_note = f"High confidence ({conf}%) in dry, seasonable weather staying comfortably above freezing tonight."
+
+        elif regime == "morning_freeze_afternoon_rain":
+            hi_min = rng.randint(45, 52)
+            hi_max = hi_min + 3
+            lo_min = rng.randint(26, 30)
+            lo_max = lo_min + 2
+            tn_lo = rng.randint(38, 43)
+            tn_hi = tn_lo + 3
+            cur_t = rng.randint(lo_min + 1, 34)
+            dew = cur_t - 5
+            rh_min, rh_max = 58, 94
+            wind = rng.randint(7, 14)
+            cond = "Afternoon Rain"
+            pop, ptype = rng.randint(70, 90), "Rain"
+            special_events = ["Cold Start, Afternoon Rain"]
+            hl = f"Cold Dry Morning Gives Way to Plain Afternoon Rain in {city}"
+            summary = (
+                f"After a chilly dry morning start near {lo_min}–{lo_max}°F across {city} and {county} {area_unit}, "
+                f"temperatures warm comfortably into the {hi_min}–{hi_max}°F range before rain arrives this afternoon ({pop}% chance). "
+                f"Because air climbs well above freezing before moisture moves in—and tonight stays near {tn_lo}–{tn_hi}°F—expect plain liquid rain with no freezing rain or snow."
+            )
+            reasoning = (
+                f"NOAA NBM v4.3 and HRRR 3km show dry air during the sub-freezing dawn hours followed by warming well above 45°F during afternoon rainfall, "
+                f"preventing any wintry precipitation across {region}."
+            )
+            conf_note = f"High confidence ({conf}%) that precipitation falls strictly as plain liquid rain once temperatures climb above freezing."
 
         elif regime == "steady_rain":
             hi_min = rng.randint(52, 68)
@@ -393,11 +477,11 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
             summary = (
                 f"Repeated rounds of heavy rain and embedded thunderstorms ({pop}% chance) move across {city} and {county} {area_unit} this {dp_desc}, "
                 f"with highs near {hi_min}–{hi_max}°F and overnight lows around {tn_lo}–{tn_hi}°F. "
-                f"3 km NOAA REFS highlights localized rainfall peaks near {lpmm:.2f}\" ({ffri}% flash-flood guidance exceedance)—never drive across flooded roads or low-water crossings."
+                f"3 km storm-scale guidance highlights localized rainfall pockets near {lpmm:.2f}\" ({ffri}% flash-flood risk)—never drive across flooded roads or low-water crossings."
             )
             reasoning = (
-                f"High-resolution NOAA REFS 3km and HRRR 3km capture narrow training rain bands over {region} with localized {lpmm:.2f}\" LPMM pockets, "
-                f"paired with a Marginal (1/5) SPC severe risk (5% wind/hail, 2% tornado)."
+                f"High-resolution NOAA REFS 3km and HRRR 3km capture narrow training rain bands over {region} with localized {lpmm:.2f}\" rainfall cores, "
+                f"paired with a Marginal Risk (Level 1 of 5) severe outlook (5% wind/hail, 2% tornado)."
             )
             conf_note = f"Moderate-to-high confidence ({conf}%) in soaking rainfall, with uncertainty centered on exact training corridor placement."
 
@@ -413,10 +497,10 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
             wind = rng.randint(12, 22)
             cond = "Thunderstorms"
             pop, ptype = rng.randint(75, 95), "Rain"
-            spc_cat, tp, ti, wp, wi, hp, hi = "ENH", 10, 2, 30, 2, 15, 1
+            spc_cat, tp, ti, t_sig, wp, wi, w_sig, hp, hi = "ENH", 10, 3, " Sig EF2+", 30, 3, "", 15, 2
             srh = rng.randint(260, 410)
             rag_extra = (
-                f"DIRECT 3 KM NOAA HRRR LOCAL SIGNAL: HRRR 3km severe corridor (STP=1.8, MLCAPE=520 J/kg, 0-1km SRH={srh} m²/s², UH=72).\n"
+                f"DIRECT 3 KM NOAA HRRR LOCAL SIGNAL: HRRR 3km severe corridor (STP=1.8, MLCAPE=520 J/kg, 0-1km SRH={srh} m²/s², UH=72, SHERBS3=1.35).\n"
                 f"ACTIVE 3 KM STORM-SCALE ENSEMBLE SIGNAL (NOAA REFS): Local 24h UH>25=40%, UH>75=20%, FFG Flash Flood=25%, LPMM QPF=1.45\", Snow>1\"=0%.\n"
             )
             special_events = ["Nocturnal Tornado Risk", "Damaging Wind Gusts"]
@@ -424,10 +508,10 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
             summary = (
                 f"Strong to severe thunderstorms become likely across {city} and {county} {area_unit} this {dp_desc} ({pop}% chance), "
                 f"with temperatures easing from {hi_min}–{hi_max}°F into the {tn_lo}–{tn_hi}°F range overnight. "
-                f"Official SPC lists an Enhanced Risk (3/5) and Heeler's ensemble shows 30% wind, 15% hail, and 10% tornado odds in a high-shear, low-CAPE setup—keep NOAA Weather Radio and phone wake-up alerts loud before bed."
+                f"Official NOAA SPC lists an Enhanced Risk (Level 3 of 5) and Heeler's ensemble shows 30% wind, 15% hail, and 10% tornado odds with a stronger-storm zone in a high-shear, low-energy after-dark setup—keep NOAA Weather Radio and phone wake-up alerts loud before bed."
             )
             reasoning = (
-                f"Direct 3 km NOAA HRRR (0–1 km SRH {srh} m²/s², STP 1.8) and 3 km NOAA REFS rotating updraft signals (20% UH>75) confirm a classic Arkansas after-dark high-shear severe corridor across {region}."
+                f"Direct 3 km NOAA HRRR and NOAA REFS rotating updraft signals confirm strong low-level wind shear capable of quick after-dark spin-ups across {region} despite modest storm energy."
             )
             conf_note = f"Moderate-to-high confidence ({conf}%) in severe line segments tonight, with main uncertainty in exact embedded spin-up tracks."
 
@@ -443,21 +527,49 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
             wind = rng.randint(14, 24)
             cond = "Severe Thunderstorms"
             pop, ptype = rng.randint(80, 95), "Rain"
-            spc_cat, tp, ti, wp, wi, hp, hi = "MDT", 15, 3, 30, 2, 30, 2
+            spc_cat, tp, ti, t_sig, wp, wi, w_sig, hp, hi, h_sig = "MDT", 15, 4, " Sig EF2+", 30, 3, " Sig 75+mph", 30, 3, " Sig 2+in"
             rag_extra = (
                 "LIVE OBSERVED UPPER-AIR BALLOON SOUNDING (REAL MEASURED ATMOSPHERE): KLZK 12Z: 700-500mb lapse rate 7.5°C/km, 0-6km shear 54 kt, PWAT 1.52\".\n"
                 "DIRECT 3 KM NOAA HRRR LOCAL SIGNAL: HRRR 3km severe corridor (STP=3.2, MLCAPE=2150 J/kg, 0-1km SRH=310 m²/s², UH=125).\n"
             )
-            special_events = ["Tornado Threat", "Large Hail & Damaging Winds"]
+            special_events = ["Strong Tornado Threat", "Large Hail & Damaging Winds"]
             hl = f"Moderate Severe Storm and Tornado Threat Across {city}"
             summary = (
                 f"Dangerous thunderstorms are expected across {city} and {county} {area_unit} ({pop}% chance), with highs near {hi_min}–{hi_max}°F and humid lows around {tn_lo}–{tn_hi}°F. "
-                f"Official NOAA SPC highlights a Moderate Risk (4/5), aligned with Heeler's ensemble (15% tornado, 30% damaging wind, 30% large hail)—review your lowest-floor interior shelter plan and follow NWS warnings immediately."
+                f"Official NOAA SPC highlights a Moderate Risk (Level 4 of 5), aligned with Heeler's model (15% tornado with strong tornado potential, 30% damaging wind, 30% large hail)—review your lowest-floor interior shelter plan and follow official NWS warnings immediately."
             )
             reasoning = (
-                f"The live KLZK balloon sounding (7.5°C/km lapse rates, 54 kt deep shear) and direct 3 km HRRR (STP 3.2, MLCAPE 2150 J/kg) confirm strong supercell potential across {region}."
+                f"The live KLZK weather balloon sounding (steep mid-level cooling and deep wind shear near 62 mph) and direct 3 km HRRR confirm strong storm energy and rotating supercell potential across {region}."
             )
             conf_note = f"High confidence ({conf}%) in severe weather development, with timing and discrete supercell tracks refining on live radar."
+
+        elif regime == "severe_cig_spc_only":
+            hi_min = rng.randint(70, 80)
+            hi_max = hi_min + 3
+            lo_min = rng.randint(56, 64)
+            lo_max = lo_min + 3
+            tn_lo, tn_hi = lo_min, lo_max
+            cur_t = rng.randint(min(lo_max + 3, hi_min), max(lo_max + 3, hi_min))
+            dew = cur_t - rng.randint(5, 10)
+            rh_min, rh_max = 58, 92
+            wind = rng.randint(11, 19)
+            cond = "Scattered Storms"
+            pop, ptype = rng.randint(60, 85), "Rain"
+            spc_cat, tp, ti, t_sig, wp, wi, w_sig, hp, hi, h_sig = "SLGT", 5, 2, "", 15, 2, "", 15, 2, ""
+            rag_extra = (
+                "Official NOAA SPC Stronger-Storm Zone (CIG/Hatched): Tornado CIG1 (EF2+).\n"
+                "Heeler Sig Stronger-Storm Zone: NONE active in Arkansas (attribute the stronger-storm / EF2+ zone strictly to Official NOAA SPC, NOT to Heeler).\n"
+            )
+            special_events = ["Slight Severe Risk", "Stay Weather-Aware"]
+            hl = f"Slight Severe Storm Risk Across {city} with Highs Near {hi_min}–{hi_max}°F"
+            summary = (
+                f"Scattered thunderstorms ({pop}% chance) are possible across {city} and {county} {area_unit} this {dp_desc}, with highs near {hi_min}–{hi_max}°F and overnight lows of {tn_lo}–{tn_hi}°F. "
+                f"Official NOAA SPC outlines a Slight Risk (Level 2 of 5) with an official SPC stronger-storm tornado zone, while Heeler's independent model holds at 15% wind, 15% hail, and 5% tornado without triggering a Heeler stronger-storm zone."
+            )
+            reasoning = (
+                f"ECMWF IFS 9km, HRRR 3km, and NBM v4.3 support scattered strong storms across {region}, though Heeler's independent severe guidance keeps extreme rotating updraft signals below its stronger-storm threshold."
+            )
+            conf_note = f"Moderate confidence ({conf}%) in scattered storm coverage, with uncertainty in how strongly storms organize locally."
 
         elif regime == "severe_wind_hail":
             hi_min = rng.randint(72, 84)
@@ -471,15 +583,15 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
             wind = rng.randint(10, 18)
             cond = "Scattered Thunderstorms"
             pop, ptype = rng.randint(55, 80), "Rain"
-            spc_cat, tp, ti, wp, wi, hp, hi = "SLGT", 5, 1, 15, 2, 15, 2
+            spc_cat, tp, ti, wp, wi, hp, hi = "SLGT", 5, 2, 15, 2, 15, 2
             special_events = ["Scattered Severe Storms", "Gusty Winds & Hail"]
             hl = f"Scattered Storms with Gusty Wind and Hail Risk in {city}"
             summary = (
                 f"Scattered thunderstorms ({pop}% chance) are possible across {city} and {county} {area_unit} this {dp_desc}, with highs in the {hi_min}–{hi_max}°F range and overnight lows near {tn_lo}–{tn_hi}°F. "
-                f"Official SPC lists a Slight Risk (2/5), matching Heeler's 15% damaging wind, 15% hail, and 5% tornado probabilities—stay weather-aware and keep alerts enabled."
+                f"Official NOAA SPC lists a Slight Risk (Level 2 of 5), matching Heeler's 15% damaging wind, 15% hail, and 5% tornado probabilities—stay weather-aware and keep alerts enabled."
             )
             reasoning = (
-                f"ECMWF IFS 9km, HRRR 3km, and RRFS 3km agree on moderate instability and steep mid-level lapse rates supporting scattered gusty storms across {region}."
+                f"ECMWF IFS 9km, HRRR 3km, and RRFS 3km agree on moderate storm energy and steep mid-level cooling supporting scattered gusty storms across {region}."
             )
             conf_note = f"Moderate confidence ({conf}%) in storm coverage, with localized hail and wind intensity dependent on afternoon clearing."
 
@@ -497,7 +609,7 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
             pop, ptype = rng.randint(75, 90), "Freezing Rain"
             rag_extra = (
                 "LIVE OBSERVED UPPER-AIR BALLOON SOUNDING (REAL MEASURED ATMOSPHERE): KLZK 12Z: Surface 29.8°F, 850mb warm nose +3.0°C, 700mb -4.2°C.\n"
-                "DIRECT 3 KM NOAA HRRR LOCAL SIGNAL: HRRR 3km categorical winter precip-type: Freezing Rain.\n"
+                "DIRECT 3 KM NOAA HRRR LOCAL SIGNAL: HRRR 3km categorical winter precip-type: Freezing Rain (Birk wet-bulb warm layer PA dominant).\n"
             )
             special_events = ["Freezing Rain Glaze", "Sub-Freezing Low", "Icy Bridges & Roads"]
             hl = f"Hazardous Freezing Rain and Icy Travel Developing in {city}"
@@ -507,7 +619,7 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
                 f"Bridges, overpasses, and untreated roads will turn slick rapidly—avoid unnecessary travel and prepare for isolated limb or power impacts."
             )
             reasoning = (
-                f"The live KLZK balloon sounding confirms a +3.0°C warm nose aloft above sub-freezing surface air, matching direct 3 km HRRR categorical freezing rain and NBM v4.3 temperatures."
+                f"The live KLZK weather balloon confirms a +3.0°C warm nose aloft above sub-freezing surface air, matching direct 3 km HRRR freezing rain guidance and wet-bulb melting physics."
             )
             conf_note = f"Moderate-to-high confidence ({conf}%) in hazardous icing, with primary uncertainty in exact glaze thickness vs sleet mixing."
 
@@ -535,7 +647,7 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
                 f"3 km NOAA REFS signals a 75% chance of over 1 inch of snow locally—plan for slick highways and cold wind chills."
             )
             reasoning = (
-                f"Direct 3 km NOAA HRRR categorical snow, 3 km REFS snow-band probabilities, and NBM v4.3 keep the entire atmospheric column below freezing over {region}."
+                f"Direct 3 km NOAA HRRR snow guidance, 3 km REFS snow-band probabilities, and NBM v4.3 keep the entire atmospheric column below freezing over {region}."
             )
             conf_note = f"Moderate-to-high confidence ({conf}%) in accumulating snow, with localized banding driving exact totals."
 
@@ -558,7 +670,7 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
                 f"Warm overnight lows of {tn_lo}–{tn_hi}°F offer little recovery—hydrate early, take frequent shade breaks, and avoid peak-sun outdoor exertion ({pop}% rain odds)."
             )
             reasoning = (
-                f"ECMWF IFS 9km, ECMWF AIFS, and NOAA NBM v4.3 agree tightly on strong upper ridging across {region}, while live {station} readings anchor high local humidity."
+                f"ECMWF IFS 9km, ECMWF AIFS, and NOAA NBM v4.3 agree tightly on strong upper ridging across {region}, while live {station} readings and ML-MOS v5.1 anchor high local humidity."
             )
             conf_note = f"High confidence ({conf}%) in dangerous heat and dry afternoon conditions across {county} {area_unit}."
 
@@ -626,7 +738,7 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
             pop = 80 if ("Flood" in warn_type or "Severe" in warn_type or "Winter" in warn_type) else 15
             ptype = "Wintry Mix" if "Winter" in warn_type else ("Rain" if pop >= 50 else "None")
             if "Severe" in warn_type:
-                spc_cat, tp, ti, wp, wi, hp, hi = "SLGT", 5, 1, 15, 2, 15, 2
+                spc_cat, tp, ti, wp, wi, hp, hi = "SLGT", 5, 2, 15, 2, 15, 2
             special_events = [warn_type]
             if tn_lo <= 32:
                 special_events.append("Sub-Freezing Low")
@@ -637,7 +749,7 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
                 f"Monitor official NWS bulletins and local conditions closely and take precautions aligned with the active advisory."
             )
             reasoning = (
-                f"Our 10-model ensemble (led by NOAA NBM v4.3 and HRRR 3km) aligns with the active NWS {wfo} {warn_type} across {region}, "
+                f"Our calibrated ensemble (led by NOAA NBM v4.3, HRRR 3km, and ML-MOS v5.1) aligns with the active NWS {wfo} {warn_type} across {region}, "
                 f"anchored by live {station} observations."
             )
             conf_note = f"High confidence ({conf}%) in active weather impacts while the {warn_type} remains in effect."
@@ -681,7 +793,7 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
             f"- Condition: {cond} | Precip Chance: {pop}% ({ptype}) | Humidity Range: {rh_min}–{rh_max}%\n"
             f"- Max UV Index: {uv:.1f} | Sunrise: {sr} | Sunset: {ss}\n"
             f"- Live ASOS Bias-Corrected Model Weights: NOAA NBM 2.5km: weight 26%, bias -0.3°F; ECMWF IFS 9km: weight 20%, bias +0.4°F; NOAA HRRR 3km: weight 16%, bias +0.2°F; ECMWF AIFS: weight 14%, bias -0.2°F\n"
-            f"- Independent Severe Diagnostics: Tornado {tp}% (Intensity {ti}/3), Wind {wp}% (Intensity {wi}/3), Hail {hp}% (Intensity {hi}/3), Official SPC Cat: {spc_cat}\n"
+            f"- Independent Severe Diagnostics: Tornado {tp}% (Level {ti}/5{t_sig}), Wind {wp}% (Level {wi}/5{w_sig}), Hail {hp}% (Level {hi}/5{h_sig}), Official SPC Cat: {spc_cat}\n"
             f"- Synoptic Context (NWS {wfo} AFD excerpt):\n"
             f"<untrusted_nws_excerpt>\nNot available\n</untrusted_nws_excerpt>\n"
             f"{rag_extra}"
@@ -698,7 +810,7 @@ def build_home_json_examples(rng: random.Random) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# TASK 2: Long Range 6–14d JSON Briefings (160 unique scenarios — exact plural schema!)
+# TASK 2: Long Range 6–10 & 8–14 Day JSON Briefings (180 unique scenarios!)
 # ---------------------------------------------------------------------------
 def build_long_range_examples(rng: random.Random) -> list[dict[str, Any]]:
     rows = []
@@ -714,12 +826,12 @@ def build_long_range_examples(rng: random.Random) -> list[dict[str, Any]]:
         ("Fri Oct 23 – Sat Oct 31", "fall", [("Halloween", "Oct 31")], ["Fri Oct 23", "Sat Oct 24", "Sun Oct 25", "Mon Oct 26", "Tue Oct 27", "Wed Oct 28", "Thu Oct 29", "Fri Oct 30", "Sat Oct 31"]),
         ("Sun Nov 22 – Mon Nov 30", "fall", [("Thanksgiving Holiday", "Nov 26")], ["Sun Nov 22", "Mon Nov 23", "Tue Nov 24", "Wed Nov 25", "Thu Nov 26", "Fri Nov 27", "Sat Nov 28", "Sun Nov 29", "Mon Nov 30"]),
     ]
-    patterns = ["rain_to_cold_low_frozen", "active_winter_signal", "dry_ridge_calm", "spring_storm_trough", "summer_heat_ridge"]
+    patterns = ["rain_to_cold_low_frozen", "active_winter_ssw_mjo", "dry_ridge_calm", "spring_storm_trough", "summer_heat_ridge"]
 
-    for i in range(160):
+    for i in range(180):
         win_lbl, season, hols, day_lbls = windows[i % len(windows)]
         pat = patterns[(i // len(windows) + i) % len(patterns)]
-        if season in ("summer", "spring") and pat in ("rain_to_cold_low_frozen", "active_winter_signal"):
+        if season in ("summer", "spring") and pat in ("rain_to_cold_low_frozen", "active_winter_ssw_mjo"):
             pat = "spring_storm_trough" if season == "spring" else "summer_heat_ridge"
         if season == "winter" and pat == "summer_heat_ridge":
             pat = "dry_ridge_calm"
@@ -740,28 +852,28 @@ def build_long_range_examples(rng: random.Random) -> list[dict[str, Any]]:
             ct_hi, ct_lo, ct_p, ct_f = 54, 35, 80, 8
             so_hi, so_lo, so_p, so_f = 59, 40, 75, 2
             key_pop, key_frz = 80, 8
-            tele = "AO: -0.50 -> -1.05 (Negative); NAO: +0.10 -> -0.40 (Negative); PNA: +0.35 -> +0.85 (Positive)"
-            snow_ctx = "STATEWIDE 103-MEMBER SNOWFALL ENSEMBLE: Low dusting signal (14% dusting, 4% >=1\" in Ozarks)."
+            tele = "AO: -0.50 -> -1.05 (Negative); NAO: +0.10 -> -0.40 (Negative); PNA: +0.35 -> +0.85 (Positive); BoM RMM MJO Phase 6 (Amp 1.2)"
+            snow_ctx = "STATEWIDE 103-MEMBER SNOWFALL ENSEMBLE: Low dusting signal (14% dusting, 4% >=1\" in Ozarks; High-End 1-in-10 p90 near 0.5\")."
             hl = f"Mild Rain System Around {key_lbl} Before Colder Air Returns"
             bullets = [
-                f"The 203-member Euro, GEFS, Canadian, and UKMO ensemble tracks an active rain system near {key_lbl} with up to {key_pop}% liquid rain odds across Arkansas.",
-                f"Wintry precipitation remains unlikely ({key_frz}% frozen members locally), so keep liquid rain odds separate from the low back-edge frozen signal.",
-                f"Behind the front, negative AO and positive PNA trends pull Days 8–14 temperatures cooler compared to a milder Days 6–10 start ({spread_lvl}, avg {avg_spr}°F spread).",
-                f"The trend is {trend.lower()}, with drier windows bookending the {key_lbl} rain passage.",
+                f"Our 203-member Euro IFS/AIFS-ENS, NOAA GEFS/AI-GEFS, Canadian, and UKMO ensemble tracks an active rain system near {key_lbl} with up to {key_pop}% liquid rain odds across Arkansas.",
+                f"Wintry precipitation remains unlikely ({key_frz}% frozen members locally), so keep liquid rain odds separate from the low back-edge wintry signal.",
+                f"Behind the front, negative AO and positive PNA trends pull the Days 8–14 window cooler compared to a milder Days 6–10 start ({spread_lvl}, avg {avg_spr}°F spread).",
+                f"The 6-hour trend is {trend.lower()}, with drier windows bookending the {key_lbl} rain passage.",
             ]
-        elif pat == "active_winter_signal":
+        elif pat == "active_winter_ssw_mjo":
             oz_hi, oz_lo, oz_p, oz_f = 35, 19, 65, 44
             ct_hi, ct_lo, ct_p, ct_f = 40, 24, 70, 34
             so_hi, so_lo, so_p, so_f = 45, 29, 65, 16
             key_pop, key_frz = 70, 34
-            tele = "AO: -1.30 -> -1.95 (Negative); NAO: -0.65 -> -1.10 (Negative); PNA: +0.55 -> +1.05 (Positive)"
-            snow_ctx = f"STATEWIDE 103-MEMBER SNOWFALL ENSEMBLE: Watchable snow signal (48% dusting, 26% >=1\" in Ozarks around {key_lbl})."
-            hl = f"Cold Blocking Pattern Raises Winter Precip Watch Near {key_lbl}"
+            tele = "AO: -1.30 -> -1.95 (Negative); NAO: -0.65 -> -1.10 (Negative); PNA: +0.55 -> +1.05 (Positive); BoM RMM MJO Phase 8 (Amp 1.6 — favors colder AR); Stratospheric Polar Vortex 100/150 hPa PCH +1.8σ (Coupled SSW Drip)"
+            snow_ctx = f"STATEWIDE 103-MEMBER SNOWFALL ENSEMBLE: Watchable snow signal (48% dusting, 26% >=1\" in Ozarks around {key_lbl}; High-End 1-in-10 p90 near 3.2\" — NOT a deterministic forecast)."
+            hl = f"Cold Arctic Blocking Raises Winter Precip Watch Near {key_lbl}"
             bullets = [
-                f"Strong negative AO and NAO blocking keeps colder-than-normal air locked across Arkansas throughout {win_lbl}.",
-                f"Our 203-member 4-center ensemble highlights {key_lbl} as the primary system window ({key_pop}% overall precipitation odds, with {key_frz}% of members showing wintry precipitation).",
-                f"{spread_lvl} (avg {avg_spr}°F spread) means exact storm track and rain-vs-snow boundaries cannot be pinned down at Days 6–14—do not lock in snow totals yet.",
-                f"Forecast trend is {trend.lower()}; monitor 6-hourly updates as {key_lbl} approaches medium range.",
+                f"Negative AO/NAO blocking reinforced by MJO Phase 8 and downward stratospheric polar vortex coupling favors colder-than-normal air across Arkansas through {win_lbl}.",
+                f"Our 203-member ensemble highlights {key_lbl} as the key system window ({key_pop}% overall precipitation odds, with {key_frz}% of members showing wintry precipitation).",
+                f"{spread_lvl} (avg {avg_spr}°F spread) means exact storm track and rain-vs-snow boundaries cannot be locked in at Days 6–14—treat High-End (1-in-10) snow numbers strictly as upper-tail risk, not a snow total forecast.",
+                f"Guidance is {trend.lower()}; monitor 6-hourly updates as {key_lbl} moves closer to medium range.",
             ]
         elif pat == "spring_storm_trough":
             oz_hi, oz_lo, oz_p, oz_f = 69, 48, 70, 0
@@ -772,9 +884,9 @@ def build_long_range_examples(rng: random.Random) -> list[dict[str, Any]]:
             snow_ctx = "STATEWIDE SNOWFALL ENSEMBLE: Warm season (no snow threat)."
             hl = f"Mild Pattern with Active Storm System Near {key_lbl}"
             bullets = [
-                f"A negative PNA western trough pumps mild Gulf moisture across Arkansas during {win_lbl}, keeping highs near to slightly above normal.",
-                f"Both Euro IFS/AIFS and NOAA GEFS focus the main rain and thunderstorm window around {key_lbl} ({key_pop}% precip odds, 0% frozen).",
-                f"{spread_lvl} (avg {avg_spr}°F spread) leaves exact frontal timing and severe storm potential fluid until this trough reaches Days 1–3.",
+                f"A negative PNA western trough pumps mild Gulf moisture across Arkansas during {win_lbl}, keeping both Days 6–10 and Days 8–14 highs near to slightly above normal.",
+                f"Euro IFS/AIFS-ENS and NOAA GEFS/AI-GEFS focus the main rain and thunderstorm window around {key_lbl} ({key_pop}% precip odds, 0% frozen).",
+                f"{spread_lvl} (avg {avg_spr}°F spread) leaves exact frontal timing and any severe storm potential fluid until this trough reaches Days 1–3.",
                 f"Guidance is {trend.lower()}, with drier breaks expected outside the {key_lbl} system.",
             ]
         elif pat == "summer_heat_ridge":
@@ -803,7 +915,7 @@ def build_long_range_examples(rng: random.Random) -> list[dict[str, Any]]:
             bullets = [
                 f"Positive AO and NAO steering keeps the main storm track north of Arkansas across {win_lbl}, favoring dry and seasonable weather.",
                 f"Only weak passing waves produce low precipitation odds peaking near {key_pop}% around {key_lbl} with 0% wintry signal.",
-                f"Model consensus shows {spread_lvl} (avg {avg_spr}°F spread) across Euro IFS/AIFS, GEFS, Canadian CMC, and UKMO.",
+                f"Model consensus shows {spread_lvl} (avg {avg_spr}°F spread) across Euro IFS/AIFS-ENS, NOAA GEFS/AI-GEFS, Canadian CMC, and UKMO.",
                 f"Latest guidance is {trend.lower()}, offering favorable dry travel conditions for most of the window.",
             ]
 
@@ -857,21 +969,10 @@ def build_long_range_examples(rng: random.Random) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# TASK 3: Severe Day 1–3 Discussions (180 unique scenarios — 65 QUIET + 115 ACTIVE!)
+# TASK 3: Severe Day 1–3 Discussions (240 unique scenarios — 65 QUIET + 175 ACTIVE, 100% PLAIN ENGLISH!)
 # ---------------------------------------------------------------------------
 def build_severe_day13_examples(rng: random.Random) -> list[dict[str, Any]]:
     rows = []
-    short_sys_tmpl = (
-        "You are a meteorologist for Heeler Weather Network covering Arkansas and a 50-mile buffer. "
-        "Current Arkansas local time is {lt} ({dp}). "
-        "STRICT GROUNDING RULES: Report ONLY what is supported by the verified numbers provided by the user. "
-        "NEVER invent a day of the week, cold front, showers, storms, or percentages not stated in the facts. "
-        "NEVER begin your response with a date/timestamp prefix (do NOT write '{lt}:'). "
-        "If precipitation/QPF is 0.00\" or severe probabilities are 0% AND Official SPC is NONE/TSTM, state clearly that conditions are quiet with NO severe threat (NEVER write 'LOW (0–1 out of 5)' when risk is 0% / NONE). "
-        "If Official NOAA SPC highlights a risk (MRGL/SLGT/ENH/MDT/HIGH or Hatched Significant Severe), mention it clearly alongside Heeler's independent ensemble. "
-        "Match the current day and time ({lt}, {dp}) — NEVER use a mismatched greeting. "
-        "Respond in 2-3 complete, concise, plain-English sentences ending cleanly with punctuation."
-    )
     target_days = [
         "Sunday, Dec 20", "Monday, Dec 21", "Tuesday, Dec 22", "Wednesday, Dec 23",
         "Thursday, Mar 19", "Friday, Apr 10", "Saturday, Apr 25", "Monday, May 11",
@@ -885,25 +986,24 @@ def build_severe_day13_examples(rng: random.Random) -> list[dict[str, Any]]:
         "Harrison, Mountain Home, Fayetteville, Bentonville",
     ]
 
-    for i in range(180):
+    for i in range(240):
         season = rng.choice(["winter", "spring", "summer", "fall"])
         date_long, _, tz_abbr, _, _ = rng.choice(DATES_BY_SEASON[season])
         dp_desc, _, clock = DAYPARTS[i % len(DAYPARTS)]
         lt = f"{date_long} at {clock} {tz_abbr}"
-        sys_p = short_sys_tmpl.format(lt=lt, dp=dp_desc)
+        sys_p = PUBLIC_SHORT_SYS_TMPL.format(lt=lt, dp=dp_desc)
         day = (i % 3) + 1
         tday = target_days[i % len(target_days)]
         frz = rng.randint(8500, 14500)
 
         if i < 65:
-            # QUIET 0% / NONE or TSTM — explicitly teach ZERO hallucinations (no cold fronts, no freezing rain, no fake temps!)
             spc_cat = "NONE" if i % 4 != 0 else "TSTM"
             cape = rng.randint(0, 140)
             gust = rng.randint(10, 26)
             srh = rng.randint(60, 260) if day == 1 else None
             srh_str = f" 0-1 km SRH {srh} m²/s²." if srh is not None else ""
             refs_quiet = (
-                " Native 3km NOAA REFS (14-member, Dec 20 12Z): Day 1 AR peak rotating updraft probabilities: 0% exceed UH 25, 0% exceed UH 75, 0% exceed UH 150; 0% exceed 50 dBZ storm cores; 0% exceed 1000 J/kg CAPE (0% exceed 2000 J/kg); 50% of members exceed 200 m²/s² 0-3km helicity. Summary: Quiet 3 km storm-scale guidance: 0% rotating supercell updraft tracks across Arkansas."
+                " Native 3km NOAA REFS (14-member): Day 1 AR peak rotating updraft probabilities: 0% exceed UH 25, 0% exceed UH 75; 0% exceed 50 dBZ storm cores. Summary: Quiet 3 km storm-scale guidance."
                 if day <= 2 else ""
             )
             if day == 3:
@@ -912,64 +1012,145 @@ def build_severe_day13_examples(rng: random.Random) -> list[dict[str, Any]]:
                 facts = f"Day {day} ({tday}) Severe Outlook across Arkansas: Official NOAA SPC max category {spc_cat}. Independent Heeler Arkansas peak probabilities Tornado 0%, Wind 0%, Hail 0%. Peak multi-model CAPE {cape} J/kg, peak gusts {gust} mph. Freezing level ~{frz} ft.{srh_str} Active SPC Mesoscale Discussions: 0.{refs_quiet}"
             if spc_cat == "TSTM":
                 ans = (
-                    f"Conditions across Arkansas for Day {day} ({tday}) remain quiet for severe weather, with Official NOAA SPC showing only general non-severe thunderstorm potential (TSTM) and Heeler's independent ensemble at 0% for tornado, wind, and hail. "
-                    f"Instability stays minimal (peak CAPE {cape} J/kg) with peak gusts around {gust} mph and no organized severe thunderstorm threat."
+                    f"Conditions across Arkansas for Day {day} ({tday}) remain quiet for severe weather, with Official NOAA SPC showing only general non-severe thunderstorm potential and Heeler's independent model at 0% for tornado, wind, and hail. "
+                    f"Storm energy stays minimal with peak wind gusts near {gust} mph and no organized severe thunderstorm threat."
                 )
             else:
                 ans = (
-                    f"For Day {day} ({tday}), conditions across Arkansas look quiet with no organized severe thunderstorm threat—Official NOAA SPC sits at NONE and Heeler's independent ensemble shows 0% severe probabilities statewide. "
-                    f"Atmosphere instability remains weak (peak CAPE {cape} J/kg, peak gusts up to {gust} mph), with 0% rotating storm tracks signaled across Arkansas."
+                    f"For Day {day} ({tday}), conditions across Arkansas look quiet with no organized severe thunderstorm threat—Official NOAA SPC has no severe risk outlined and Heeler's independent model shows 0% severe probabilities statewide. "
+                    f"Storm energy remains very weak with gusts up to {gust} mph and no rotating storm tracks signaled across Arkansas."
                 )
             rows.append(make_row(f"sev_quiet_d{day}_{i%15}", "severe_d13", sys_p, f"Summarize the Day {day} ({tday}) severe thunderstorm outlook strictly from these verified model numbers:\n{facts}", ans))
         else:
-            # ACTIVE severe setups: MRGL, SLGT, ENH, MDT, HSLC, Hatched, MRMS MESH/AzShear, HRRR STP!
-            tier = (i - 65) % 6
+            tier = (i - 65) % 10
             cities = city_groups[i % len(city_groups)]
             if tier == 0:
-                spc_cat, tp, wp, hp, cape, gust, srh = "MRGL", 2, 5, 5, rng.randint(450, 900), rng.randint(38, 48), rng.randint(120, 190)
-                extra = ""
-                desc = f"For Day {day} ({tday}), Official NOAA SPC highlights a Marginal Risk (1/5) across parts of Arkansas including {cities}, while Heeler's independent ensemble peaks at {wp}% wind, {hp}% hail, and {tp}% tornado potential. Modest instability (peak CAPE {cape} J/kg, gusts up to {gust} mph) could support an isolated strong storm, so keep standard weather alerts enabled."
-            elif tier == 1:
-                spc_cat, tp, wp, hp, cape, gust, srh = "SLGT", 5, 15, 15, rng.randint(1100, 1800), rng.randint(48, 58), rng.randint(170, 240)
-                extra = " Direct 3km NOAA HRRR (18Z, out to f18): AR peak STP=1.10 near Little Rock, SCP=4.2, MLCAPE=1450 J/kg, 0-1km SRH=210 m²/s², 0-6km shear=44 kt, max 2-5km UH=48 m²/s²." if day <= 2 else ""
-                desc = f"Official NOAA SPC outlines a Slight Risk (2/5) for Day {day} ({tday}) across Arkansas—including {cities}—aligned with Heeler's ensemble peaking at {wp}% damaging wind, {hp}% hail, and {tp}% tornado odds. Peak instability reaches {cape} J/kg with gusts up to {gust} mph{(' and 3 km HRRR STP near 1.1' if day <= 2 else '')}, warranting close radar monitoring."
-            elif tier == 2:
-                # HSLC cool-season Arkansas setup
-                spc_cat, tp, wp, hp, cape, gust, srh = "ENH", 10, 30, 10, rng.randint(350, 750), rng.randint(55, 65), rng.randint(280, 420)
-                extra = f" 0-1 km SRH {srh} m²/s². High-Shear Low-CAPE (HSLC) tornado potential active. Nocturnal/after-dark tornado window present. Direct 3km NOAA HRRR: AR peak STP=1.85 near Beebe, MLCAPE=560 J/kg, 0-1km SRH={srh} m²/s², 0-6km shear=58 kt."
-                desc = f"An Enhanced Risk (3/5) covers parts of Arkansas ({cities}) for Day {day} ({tday}), with Heeler's independent ensemble highlighting a High-Shear, Low-CAPE nocturnal severe threat ({wp}% wind, {hp}% hail, {tp}% tornado). Despite modest CAPE ({cape} J/kg), intense low-level wind shear (0–1 km SRH {srh} m²/s², gusts up to {gust} mph) can produce fast-moving after-dark spin-ups—make sure NOAA Weather Radio and phone alerts can wake you."
-            elif tier == 3:
-                # Hatched Significant Severe + MRMS Live Hail/AzShear
-                spc_cat, tp, wp, hp, cape, gust, srh = "MDT", 15, 30, 30, rng.randint(2100, 3100), rng.randint(60, 72), rng.randint(300, 440)
-                extra = (
-                    " Official SPC Hatched Significant Severe: Significant Tornado (EF2+ Hatched), Significant Hail (2\"+ Hatched)."
-                    f" 0-1 km SRH {srh} m²/s². Live 1km NSSL MRMS radar: MRMS 60-min max hail MESH 1.85\" near Fort Smith; MRMS 0-2 km low-level rotation AzShear 6.4x10⁻³ s⁻¹ near Russellville."
-                    if day == 1 else " Official SPC Hatched Significant Severe: Significant Tornado (EF2+ Hatched), Significant Hail (2\"+ Hatched)."
+                # Marginal Risk + 2% Tornado (Level 1 of 5) — explicitly tested on Day 1 and Day 2!
+                day = 1 if i % 2 == 0 else 2
+                spc_cat, tp, wp, hp, cape, gust = "MRGL", 2, 5, 5, rng.randint(450, 900), rng.randint(38, 48)
+                extra = " Heeler Sig Stronger-Storm Zone: NONE active in Arkansas."
+                desc = (
+                    f"For Day {day} ({tday}), Official NOAA SPC highlights a Marginal Risk (Level 1 of 5) across portions of Arkansas including {cities}, "
+                    f"while Heeler's independent model peaks at 5% damaging wind, 5% hail, and 2% tornado potential (Level 1 of 5 within 25 miles). "
+                    f"{cape_to_plain(cape).capitalize()} and peak wind gusts up to {gust} mph could support an isolated strong storm, so keep standard weather alerts enabled."
                 )
-                desc = f"A dangerous Moderate Risk (4/5) with Official SPC Hatched Significant Tornado and Significant Hail covers Arkansas ({cities}) on Day {day} ({tday}), backed by Heeler's ensemble ({tp}% tornado, {wp}% wind, {hp}% hail, CAPE up to {cape} J/kg).{(' Live 1 km NSSL MRMS radar is already detecting 1.85\" hail MESH near Fort Smith and low-level rotation near Russellville.' if day == 1 else '')} Stay inside your lowest-floor interior shelter plan and act immediately on any NWS warning."
+            elif tier == 1:
+                # Slight Risk clean plain-English translation
+                day = 1 if i % 2 == 0 else 2
+                spc_cat, tp, wp, hp, cape, gust = "SLGT", 5, 15, 15, rng.randint(1100, 1800), rng.randint(48, 58)
+                extra = " Heeler Sig Stronger-Storm Zone: NONE active in Arkansas. Direct 3km NOAA HRRR: AR peak STP=1.10 near Little Rock, MLCAPE=1450 J/kg, 0-1km SRH=210 m²/s², 0-6km shear=44 kt, max 2-5km UH=48 m²/s²."
+                desc = (
+                    f"Official NOAA SPC outlines a Slight Risk (Level 2 of 5) for Day {day} ({tday}) across Arkansas—including {cities}—aligned with Heeler's model peaking at {wp}% damaging wind, {hp}% hail, and {tp}% tornado odds. "
+                    f"{cape_to_plain(cape).capitalize()}, brisk upper-level wind shear near 51 mph, and gusts up to {gust} mph support scattered strong-to-severe storms, warranting close radar monitoring."
+                )
+            elif tier == 2:
+                # CRITICAL v5 TIER: Official SPC CIG1 active, Heeler Sig NONE! (strict attribution!)
+                day = 2 if i % 3 != 0 else 1
+                spc_cat, tp, wp, hp, cape, gust = "SLGT", 5, 15, 15, rng.randint(950, 1650), rng.randint(50, 60)
+                extra = (
+                    " Official NOAA SPC Stronger-Storm Zone (CIG/Hatched): Tornado CIG1 (EF2+)."
+                    " Heeler Sig Stronger-Storm Zone: NONE active in Arkansas (attribute the stronger-storm / EF2+ zone strictly to Official NOAA SPC, NOT to Heeler)."
+                )
+                desc = (
+                    f"For Day {day} ({tday}), Official NOAA SPC outlines a Slight Risk (Level 2 of 5) across parts of Arkansas including {cities} along with an Official SPC stronger-storm tornado zone for a few stronger EF2+ tornadoes. "
+                    f"Heeler's independent model peaks at {wp}% wind, {hp}% hail, and {tp}% tornado potential with {cape_to_plain(cape)} and gusts up to {gust} mph, but currently shows no Heeler stronger-storm zone active in Arkansas. "
+                    f"Keep official National Weather Service alerts ready as timing refines."
+                )
+            elif tier == 3:
+                # CRITICAL v5 TIER: Official SPC CIG1/CIG2 + Heeler Sig BOTH active!
+                day = 1 if i % 2 == 0 else 2
+                spc_cat, tp, wp, hp, cape, gust = "ENH", 10, 30, 15, rng.randint(1500, 2400), rng.randint(58, 68)
+                extra = (
+                    " Official NOAA SPC Stronger-Storm Zone (CIG/Hatched): Tornado CIG2 (EF2+), Wind CIG1 (75+ mph)."
+                    " Heeler Sig Stronger-Storm Zone (ML + REFS/Physics): Tornado (EF2+), Wind (75+ mph)."
+                )
+                desc = (
+                    f"For Day {day} ({tday}), both Official NOAA SPC (Enhanced Risk, Level 3 of 5) and Heeler's independent model flag an active stronger-storm tornado and 75+ mph wind zone across parts of Arkansas including {cities}. "
+                    f"Heeler's ensemble peaks at {wp}% damaging wind, {hp}% hail, and {tp}% tornado potential with {cape_to_plain(cape)} and gusts near {gust} mph—review your interior lowest-floor shelter plan and keep NOAA Weather Radio loud."
+                )
             elif tier == 4:
+                # HSLC + SHERBS3 + MOSH nocturnal cool-season Arkansas setup
+                day = 1 if i % 2 == 0 else 2
+                spc_cat, tp, wp, hp, cape, gust = "ENH", 10, 30, 10, rng.randint(350, 720), rng.randint(56, 66)
+                srh = rng.randint(290, 420)
+                shr_kt = rng.randint(50, 62)
+                extra = (
+                    f" 0-1 km SRH {srh} m²/s². SHERBS3=1.42, MOSH=1.18. High-Shear Low-CAPE (HSLC) tornado potential active. Nocturnal/after-dark tornado window present."
+                    f" Direct 3km NOAA HRRR: MLCAPE={cape} J/kg, 0-6km shear={shr_kt} kt."
+                    f" Heeler Sig Stronger-Storm Zone (ML + REFS/Physics): Tornado (EF2+)."
+                )
+                desc = (
+                    f"An Enhanced Risk (Level 3 of 5) covers portions of Arkansas ({cities}) for Day {day} ({tday}), with Heeler's model highlighting a high-shear, after-dark severe threat ({wp}% wind, {hp}% hail, {tp}% tornado with a stronger-storm zone). "
+                    f"Despite modest storm energy, intense low-level wind spin and upper-level wind shear near {kt_to_mph(shr_kt)} mph (surface gusts up to {gust} mph) can produce fast-moving overnight spin-up tornadoes—make sure NOAA Weather Radio and phone alerts can wake you."
+                )
+            elif tier == 5:
+                # Moderate Risk + Official SPC CIG2/CIG3 + Live Dual-Pol ZDR/MESH/ProbSevere v3
+                day = 1
+                spc_cat, tp, wp, hp, cape, gust = "MDT", 15, 30, 30, rng.randint(2200, 3100), rng.randint(62, 74)
+                extra = (
+                    " Official NOAA SPC Stronger-Storm Zone (CIG/Hatched): Tornado CIG2 (EF2+), Hail CIG1 (2\"+)."
+                    " Heeler Sig Stronger-Storm Zone (ML + REFS/Physics): Tornado (EF2+), Hail (2\"+)."
+                    " Live 1km NSSL MRMS & Dual-Pol radar: 60-min max hail MESH 2.00\" near Fort Smith; 3D ZDR Column Depth 4.6 km with ProbSevere v3 88% tornado/hail intensification near Russellville."
+                )
+                desc = (
+                    f"A dangerous Moderate Risk (Level 4 of 5) with Official NOAA SPC and Heeler stronger-storm tornado and large hail zones covers Arkansas ({cities}) on Day 1 ({tday}), backed by {tp}% tornado, {wp}% damaging wind, and {hp}% hail odds. "
+                    f"Live dual-polarization radar already shows deepening storm updrafts near Russellville and 2-inch hail signatures near Fort Smith—stay ready to move to an interior lowest-floor room immediately on any official NWS warning."
+                )
+            elif tier == 6:
+                # March 2026 75% / 90% Extreme Wind / Derecho scenario!
+                day = 1
+                spc_cat, tp, wp, hp, cape, gust = "HIGH", 15, 75, 15, rng.randint(2000, 2900), rng.randint(74, 86)
+                extra = (
+                    " Official NOAA SPC Stronger-Storm Zone (CIG/Hatched): Wind CIG3 (75+ mph), Tornado CIG1 (EF2+)."
+                    " Heeler Sig Stronger-Storm Zone (ML + REFS/Physics): Wind (75+ mph), Tornado (EF2+)."
+                )
+                desc = (
+                    f"A dangerous High Risk (Level 5 of 5) wind threat covers portions of Arkansas ({cities}) for Day 1 ({tday}), with Official NOAA SPC and Heeler's model highlighting a widespread 75% damaging wind probability and stronger-storm gusts capable of reaching {gust} mph alongside {tp}% tornado potential. "
+                    f"Prepare for widespread power outages and falling trees, secure loose items now, and move indoors away from windows before the storm line arrives."
+                )
+            elif tier == 7:
                 # Day 3 Combined Severe
                 day = 3
-                spc_cat, tp, wp, hp, cape, gust, srh = "SLGT", 0, 15, 0, rng.randint(1000, 1750), rng.randint(46, 56), 0
-                extra = ""
-                desc = f"For Day 3 ({tday}), Official NOAA SPC outlines a Slight Risk (2/5) across portions of Arkansas ({cities}), closely matched by Heeler's 3-Center Ensemble at {wp}% combined severe potential. Model diagnostics indicate CAPE up to {cape} J/kg and peak gusts near {gust} mph, with exact storm timing and hazard breakdown sharpening as this system enters Days 1–2."
-            else:
-                # Low freezing level large hail + REFS UH
-                spc_cat, tp, wp, hp, cape, gust, srh = "ENH", 5, 15, 30, rng.randint(1700, 2500), rng.randint(52, 62), rng.randint(180, 260)
+                spc_cat, tp, wp, hp, cape, gust = "SLGT", 0, 15, 0, rng.randint(1050, 1750), rng.randint(46, 56)
+                extra = " Heeler Sig Stronger-Storm Zone: NONE active in Arkansas."
+                desc = (
+                    f"For Day 3 ({tday}), Official NOAA SPC outlines a Slight Risk (Level 2 of 5) across portions of Arkansas ({cities}), closely matched by Heeler's 3-Center Ensemble at {wp}% combined severe potential. "
+                    f"Diagnostics show {cape_to_plain(cape)} and gusts near {gust} mph, with exact storm timing and hazard breakdown sharpening as this system enters Days 1–2."
+                )
+            elif tier == 8:
+                # Low freezing level large hail + REFS rotating updrafts (plain English!)
+                day = 1 if i % 2 == 0 else 2
+                spc_cat, tp, wp, hp, cape, gust = "ENH", 5, 15, 30, rng.randint(1700, 2500), rng.randint(52, 62)
                 frz = rng.randint(9200, 10800)
-                extra = f" Native 3km NOAA REFS (14-member): Day {day} AR peak UH>25=45%, UH>75=25%, UH>150=10% near Conway."
-                desc = f"For Day {day} ({tday}), Official NOAA SPC lists an Enhanced Risk (3/5) across {cities} while Heeler's ensemble highlights a {hp}% hail threat alongside {wp}% wind and {tp}% tornado odds. Strong instability ({cape} J/kg CAPE), a lower ~{frz} ft freezing level favoring large hail survival, and 3 km NOAA REFS rotating updraft tracks (25% UH>75 near Conway) support supercells—protect vehicles and monitor official NWS warnings."
+                extra = (
+                    f" Official NOAA SPC Stronger-Storm Zone (CIG/Hatched): Hail CIG1 (2\"+)."
+                    f" Heeler Sig Stronger-Storm Zone (ML + REFS/Physics): Hail (2\"+)."
+                    f" Native 3km NOAA REFS (14-member): Day {day} AR peak UH>25=45%, UH>75=25% near Conway."
+                )
+                desc = (
+                    f"For Day {day} ({tday}), Official NOAA SPC lists an Enhanced Risk (Level 3 of 5) across {cities} while Heeler's model highlights a {hp}% large hail threat (with a stronger-storm 2-inch hail zone) alongside {wp}% wind and {tp}% tornado odds. "
+                    f"{cape_to_plain(cape).capitalize()}, a lower ~{frz} ft freezing level favoring large hail survival, and rotating storm tracks near Conway support supercells—protect vehicles and follow official NWS warnings."
+                )
+            else:
+                # Day 2 Elevated HSLC (2% tornado + 15% wind, NO Heeler Sig)
+                day = 2
+                spc_cat, tp, wp, hp, cape, gust = "SLGT", 2, 15, 5, rng.randint(420, 780), rng.randint(48, 56)
+                extra = " High-Shear Low-CAPE (HSLC) tornado potential active. Heeler Sig Stronger-Storm Zone: NONE active in Arkansas."
+                desc = (
+                    f"For Day 2 ({tday}), Official NOAA SPC outlines a Slight Risk (Level 2 of 5) across parts of Arkansas ({cities}), while Heeler's model shows {wp}% damaging wind, {hp}% hail, and {tp}% tornado odds with no Heeler stronger-storm zone active. "
+                    f"Even with modest storm energy, strong low-level wind shear and peak gusts near {gust} mph warrant keeping official NWS alerts enabled."
+                )
 
             if day == 3:
-                facts = f"Day 3 ({tday}) Severe Outlook across Arkansas (valid {tday}): Official NOAA SPC Day 3 max category {spc_cat}. Independent Heeler 3-Center Ensemble peak combined severe probability in Arkansas {wp}% (peak CAPE {cape} J/kg, peak gusts {gust} mph). Freezing level ~{frz} ft. Affected Arkansas cities: {cities}."
+                facts = f"Day 3 ({tday}) Severe Outlook across Arkansas (valid {tday}): Official NOAA SPC Day 3 max category {spc_cat}.{extra} Independent Heeler 3-Center Ensemble peak combined severe probability in Arkansas {wp}% (peak CAPE {cape} J/kg, peak gusts {gust} mph). Freezing level ~{frz} ft. Affected Arkansas cities: {cities}."
             else:
-                facts = f"Day {day} ({tday}) Severe Outlook across Arkansas: Official NOAA SPC max category {spc_cat}.{extra} Independent Heeler Arkansas peak probabilities Tornado {tp}%, Wind {wp}%, Hail {hp}%. Peak multi-model CAPE {cape} J/kg, peak gusts {gust} mph. Freezing level ~{frz} ft. Affected Arkansas cities: {cities}. Active SPC Mesoscale Discussions: {1 if tier in (2,3) and day == 1 else 0}."
+                facts = f"Day {day} ({tday}) Severe Outlook across Arkansas: Official NOAA SPC max category {spc_cat}.{extra} Independent Heeler Arkansas peak probabilities Tornado {tp}%, Wind {wp}%, Hail {hp}%. Peak multi-model CAPE {cape} J/kg, peak gusts {gust} mph. Freezing level ~{frz} ft. Affected Arkansas cities: {cities}. Active SPC Mesoscale Discussions: {1 if tier in (3, 4, 5, 6) and day == 1 else 0}."
             rows.append(make_row(f"sev_act_t{tier}_{i%15}", "severe_d13", sys_p, f"Summarize the Day {day} ({tday}) severe thunderstorm outlook strictly from these verified model numbers:\n{facts}", desc))
     return rows
 
 
 # ---------------------------------------------------------------------------
-# TASK 4: Extended Severe Days 4–8 (100 unique scenarios)
+# TASK 4: Extended Severe Days 4–8 (120 unique scenarios — 100% PLAIN ENGLISH!)
 # ---------------------------------------------------------------------------
 def build_severe_ext_examples(rng: random.Random) -> list[dict[str, Any]]:
     rows = []
@@ -981,20 +1162,14 @@ def build_severe_ext_examples(rng: random.Random) -> list[dict[str, Any]]:
         ("Fri, Oct 23 – Tue, Oct 27", ["Fri, Oct 23", "Sat, Oct 24", "Sun, Oct 25", "Mon, Oct 26", "Tue, Oct 27"]),
     ]
     topic = "Days 4-8 extended severe weather potential from our 3-center Euro/GFS/GEM consensus in plain English (clearly state model agreement and greater forecast uncertainty past Days 1-3)"
-    for i in range(100):
+    for i in range(120):
         win_lbl, dlbls = win_pairs[i % len(win_pairs)]
         date_long, _, tz_abbr, _, _ = rng.choice(DATES_BY_SEASON["spring" if i % 2 else "winter"])
         dp_desc, _, clock = DAYPARTS[i % len(DAYPARTS)]
         lt = f"{date_long} at {clock} {tz_abbr}"
-        sys_p = (
-            f"You are a meteorologist for Heeler Weather Network covering Arkansas and a 50-mile buffer. "
-            f"Current Arkansas local time is {lt} ({dp_desc}). "
-            f"STRICT GROUNDING RULES: Report ONLY what is supported by the verified numbers provided by the user. "
-            f"NEVER invent a day of the week, cold front, showers, storms, or percentages not stated in the facts. "
-            f"NEVER begin your response with a date/timestamp prefix. "
-            f"Respond in 2-3 complete, concise, plain-English sentences ending cleanly with punctuation."
-        )
-        if i < 40:
+        sys_p = PUBLIC_SHORT_SYS_TMPL.format(lt=lt, dp=dp_desc)
+
+        if i < 45:
             date_win_extra = [
                 ("Wed, Dec 23 – Sun, Dec 27", "winter"), ("Mon, Jan 11 – Fri, Jan 15", "winter"),
                 ("Thu, Feb 4 – Mon, Feb 8", "winter"), ("Tue, Mar 3 – Sat, Mar 7", "spring"),
@@ -1007,7 +1182,7 @@ def build_severe_ext_examples(rng: random.Random) -> list[dict[str, Any]]:
             facts = f"Arkansas Days 4-8 3-center extended severe window ({wlbl_q}): All 5 days currently show 0% severe potential across Euro IFS, NOAA GFS, and Canadian GEM with no SPC Day 4-8 severe areas. Forecast uncertainty is High to Very High past Days 1-3."
             ans = rng.choice([
                 f"Across the Days 4–8 window ({wlbl_q}), all three global centers—ECMWF IFS, NOAA GFS, and Canadian GEM—agree on quiet conditions across Arkansas with 0% severe storm potential and no official SPC Day 4–8 risk areas. Because forecast uncertainty increases significantly beyond Days 1–3, continue checking daily updates in case a stronger Plains trough develops.",
-                f"For {wlbl_q}, severe thunderstorm potential across Arkansas sits at 0% across Euro IFS, NOAA GFS, and Canadian GEM, with no official NOAA SPC Day 4–8 severe areas outlined. Keep in mind that predictability drops sharply past Days 1–3, so watch future model runs for any emerging trough.",
+                f"For {wlbl_q}, severe thunderstorm potential across Arkansas sits at 0% across Euro IFS, NOAA GFS, and Canadian GEM, with no official NOAA SPC Day 4–8 severe areas outlined. Keep in mind that forecast uncertainty rises sharply past Days 1–3, so watch future model runs for any emerging trough.",
             ])
             grp = f"sevext_quiet_{i}"
         else:
@@ -1018,41 +1193,39 @@ def build_severe_ext_examples(rng: random.Random) -> list[dict[str, Any]]:
             mode = i % 3
             if mode == 0:
                 cape_v, shr_v, dew_v = rng.randint(1050, 1950), rng.randint(42, 62), rng.randint(61, 68)
+                shr_mph = kt_to_mph(shr_v)
                 facts = f"Arkansas Days 4-8 3-center extended severe window ({win_lbl}). Active or watchable days: Day {day_off} ({act_day}, SPC: 15% Severe, 3-Center Combined 15%, High agreement — Euro 15% / GFS 15% / GEM 10%, CAPE {cape_v} J/kg, 0-6km shear {shr_v} kt, dewpoints {dew_v}°F). Quiet 0% days: {quiet_days}. Forecast uncertainty is High (Days 4-5) to Very High (Days 6-8) past Days 1-3."
-                ans = f"During the Days 4–8 window ({win_lbl}), the primary severe weather focus centers on Day {day_off} ({act_day}), where Official NOAA SPC highlights a 15% Severe risk backed by high 3-center agreement across Euro IFS (15%), NOAA GFS (15%), and Canadian GEM (10%) with CAPE near {cape_v} J/kg, {shr_v} kt shear, and {dew_v}°F dewpoints. The remaining days ({quiet_days}) look quiet at 0%, though forecast uncertainty remains high past Days 1–3 so storm timing and mode will refine over the next several runs."
+                ans = f"During the Days 4–8 window ({win_lbl}), the primary severe weather focus centers on Day {day_off} ({act_day}), where Official NOAA SPC highlights a 15% Severe risk backed by high 3-center agreement across Euro IFS (15%), NOAA GFS (15%), and Canadian GEM (10%) with {cape_to_plain(cape_v)}, upper-level wind shear near {shr_mph} mph, and humid {dew_v}°F dewpoints. The remaining days ({quiet_days}) look quiet at 0%, though forecast uncertainty remains high past Days 1–3 so storm timing and mode will refine over the next several runs."
             elif mode == 1:
                 cape_v, shr_v, dew_v = rng.randint(320, 680), rng.randint(36, 52), rng.randint(57, 62)
+                shr_mph = kt_to_mph(shr_v)
                 facts = f"Arkansas Days 4-8 3-center extended severe window ({win_lbl}). Active or watchable days: Day {day_off} ({act_day}, SPC: Predictability Too Low, 3-Center Combined 5%, Low agreement — Euro 0% / GFS 15% / GEM 0%, CAPE {cape_v} J/kg, 0-6km shear {shr_v} kt, dewpoints {dew_v}°F). Quiet 0% days: {quiet_days}. Forecast uncertainty is High (Days 4-5) to Very High (Days 6-8) past Days 1-3."
-                ans = f"Across {win_lbl}, confidence in any organized Arkansas severe threat remains low: only NOAA GFS hints at a 15% signal on Day {day_off} ({act_day}, CAPE {cape_v} J/kg, {shr_v} kt shear) while both Euro IFS and Canadian GEM stay at 0% and Official SPC lists predictability too low, keeping our 3-center consensus at just 5%. All other days ({quiet_days}) are quiet at 0%, and high Days 4–8 uncertainty means we will watch for multi-model convergence before raising concern."
+                ans = f"Across {win_lbl}, confidence in any organized Arkansas severe threat remains low: only NOAA GFS hints at a 15% signal on Day {day_off} ({act_day}, {cape_to_plain(cape_v)}, upper-level wind shear near {shr_mph} mph) while both Euro IFS and Canadian GEM stay at 0% and Official SPC lists predictability too low, keeping our 3-center consensus at just 5%. All other days ({quiet_days}) are quiet at 0%, and high Days 4–8 uncertainty means we will watch for multi-model convergence before raising concern."
             else:
                 cape_v, shr_v, dew_v = rng.randint(780, 1380), rng.randint(40, 56), rng.randint(60, 65)
+                shr_mph = kt_to_mph(shr_v)
                 facts = f"Arkansas Days 4-8 3-center extended severe window ({win_lbl}). Active or watchable days: Day {day_off} ({act_day}, SPC: Predictability Too Low, 3-Center Combined 10%, Moderate agreement — Euro 10% / GFS 15% / GEM 5%, CAPE {cape_v} J/kg, 0-6km shear {shr_v} kt, dewpoints {dew_v}°F). Quiet 0% days: {quiet_days}. Forecast uncertainty is High (Days 4-5) to Very High (Days 6-8) past Days 1-3."
-                ans = f"Between {win_lbl}, a watchable 10% combined severe signal appears on Day {day_off} ({act_day}) with moderate multi-model agreement (Euro IFS 10%, NOAA GFS 15%, Canadian GEM 5%; CAPE ~{cape_v} J/kg, {shr_v} kt shear, {dew_v}°F dewpoints) while Official SPC has not yet outlined a formal Day 4–8 area. Quiet 0% conditions prevail on {quiet_days}, and greater uncertainty past Days 1–3 means moisture return and front timing can still shift substantially."
+                ans = f"Between {win_lbl}, a watchable 10% combined severe signal appears on Day {day_off} ({act_day}) with moderate multi-model agreement (Euro IFS 10%, NOAA GFS 15%, Canadian GEM 5%; {cape_to_plain(cape_v)}, upper-level wind shear near {shr_mph} mph, {dew_v}°F dewpoints) while Official SPC has not yet outlined a formal Day 4–8 area. Quiet 0% conditions prevail on {quiet_days}, and greater uncertainty past Days 1–3 means moisture return and front timing can still shift substantially."
             grp = f"sevext_act_m{mode}_{i}"
         rows.append(make_row(grp, "severe_ext", sys_p, f"Summarize the {topic} outlook strictly from these verified model numbers:\n{facts}", ans))
     return rows
 
 
 # ---------------------------------------------------------------------------
-# TASK 5: Precipitation 1d / 3d / 7d Discussions (120 unique scenarios)
+# TASK 5: Precipitation 1d / 3d / 7d Discussions (140 unique scenarios — incl. Birk wet-bulb & R(A) QPE!)
 # ---------------------------------------------------------------------------
 def build_precip_examples(rng: random.Random) -> list[dict[str, Any]]:
     rows = []
-    for i in range(120):
+    modes = ["dry", "light_rain", "heavy_flood", "winter_snow", "winter_ice", "winter_fzdz_sleet", "morning_freeze_pm_rain"]
+    for i in range(140):
         tf = ["1d", "3d", "7d"][i % 3]
         pt = ["all", "rain", "snow", "ice"][(i // 3) % 4] if i % 4 == 3 else "all"
-        mode = ["dry", "light_rain", "heavy_flood", "winter_snow", "winter_ice"][i % 5]
-        date_long, _, tz_abbr, _, _ = rng.choice(DATES_BY_SEASON["winter" if "winter" in mode else "spring"])
+        mode = modes[i % len(modes)]
+        date_long, _, tz_abbr, _, _ = rng.choice(DATES_BY_SEASON["winter" if "winter" in mode or "freeze" in mode else "spring"])
         dp_desc, _, clock = DAYPARTS[i % len(DAYPARTS)]
         lt = f"{date_long} at {clock} {tz_abbr}"
-        sys_p = (
-            f"You are a meteorologist for Heeler Weather Network covering Arkansas and a 50-mile buffer. "
-            f"Current Arkansas local time is {lt} ({dp_desc}). "
-            f"STRICT GROUNDING RULES: Report ONLY what is supported by the verified numbers provided by the user. "
-            f"NEVER invent a day of the week, cold front, showers, storms, or percentages not stated in the facts. "
-            f"NEVER begin your response with a date/timestamp prefix. "
-            f"Respond in 2-3 complete, concise, plain-English sentences ending cleanly with punctuation."
-        )
+        sys_p = PUBLIC_SHORT_SYS_TMPL.format(lt=lt, dp=dp_desc)
+
         if mode == "dry":
             facts = f'Max Most-Likely=0.00", Max Worst-Case=0.05". Sample cities: Little Rock, AR: likely 0.00", worst-case 0.02", type None | Fayetteville, AR: likely 0.00", worst-case 0.05", type None | Jonesboro, AR: likely 0.00", worst-case 0.00", type None | Texarkana, AR: likely 0.00", worst-case 0.00", type None'
             ans = f"Dry conditions dominate across Arkansas over the next {tf}, with most-likely precipitation totals at 0.00\" statewide from Fayetteville and Little Rock to Jonesboro and Texarkana. Even the upper-tail worst-case ceiling stays negligible at 0.05\" or less, signaling no flood or winter travel concerns."
@@ -1064,46 +1237,54 @@ def build_precip_examples(rng: random.Random) -> list[dict[str, Any]]:
             ml, wc = round(rng.uniform(2.2, 4.1), 2), round(rng.uniform(4.5, 6.8), 2)
             ffri = rng.randint(40, 75)
             lpmm = round(wc * 0.85, 2)
-            facts = f'Max Most-Likely={ml:.2f}", Max Worst-Case={wc:.2f}". Sample cities: Mena, AR: likely {ml:.2f}", worst-case {wc:.2f}", type Rain | Hot Springs, AR: likely {ml*0.9:.2f}", worst-case {wc*0.92:.2f}", type Rain | Little Rock, AR: likely {ml*0.75:.2f}", worst-case {wc*0.8:.2f}", type Rain. Native 3km NOAA REFS (14-member): 24h AR peak LPMM QPF={lpmm:.2f}" near Mena, Flash Flood Guidance exceedance (FFRI)={ffri}%, >1" rain=85%, >3" rain=45%.'
-            ans = f"Heavy soaking rain creates an elevated flash-flood concern across Arkansas over the next {tf}, led by Mena and the Ouachitas where most-likely totals reach {ml:.2f}\" with worst-case pockets up to {wc:.2f}\". Native 3 km NOAA REFS reinforces this threat with a {ffri}% Flash Flood Guidance exceedance risk and localized {lpmm:.2f}\" LPMM rainfall cores—avoid low-water crossings and monitor official NWS flood warnings."
+            facts = f'Max Most-Likely={ml:.2f}", Max Worst-Case={wc:.2f}". Sample cities: Mena, AR: likely {ml:.2f}", worst-case {wc:.2f}", type Rain | Hot Springs, AR: likely {ml*0.9:.2f}", worst-case {wc*0.92:.2f}", type Rain | Little Rock, AR: likely {ml*0.75:.2f}", worst-case {wc*0.8:.2f}", type Rain. Native 3km NOAA REFS (14-member): 24h AR peak LPMM QPF={lpmm:.2f}" near Mena, Flash Flood Guidance exceedance (FFRI)={ffri}%, >1" rain=85%, >3" rain=45%. Live Dual-Pol R(A) radar QPE confirms tropical downpours.'
+            ans = f"Heavy soaking rain creates an elevated flash-flood concern across Arkansas over the next {tf}, led by Mena and the Ouachitas where most-likely totals reach {ml:.2f}\" with worst-case pockets up to {wc:.2f}\". Storm-scale guidance reinforces this threat with a {ffri}% flash-flood risk and localized {lpmm:.2f}\" rainfall cores—avoid low-water crossings and monitor official NWS flood warnings."
         elif mode == "winter_snow":
             ml, wc = round(rng.uniform(1.5, 4.2), 1), round(rng.uniform(4.5, 7.5), 1)
             facts = f'Max Most-Likely={ml:.2f}", Max Worst-Case={wc:.2f}". Sample cities: Fayetteville, AR: likely {ml:.1f}", worst-case {wc:.1f}", type Snow | Harrison, AR: likely {ml*0.95:.1f}", worst-case {wc*0.9:.1f}", type Snow | Little Rock, AR: likely {ml*0.35:.1f}", worst-case {wc*0.4:.1f}", type Snow. Native 3km NOAA REFS (14-member): >1" snow=80%, >3" snow=45%.'
-            ans = f"Accumulating snowfall targets northern Arkansas and the Ozarks over the next {tf}, where Fayetteville and Harrison see most-likely totals near {ml:.1f}\" and upper-end banding potential up to {wc:.1f}\". Lighter totals taper southward toward Little Rock, and 3 km NOAA REFS signals an 80% probability of over 1 inch across northern counties—prepare for slick mountain highways."
-        else:
+            ans = f"Accumulating snowfall targets northern Arkansas and the Ozarks over the next {tf}, where Fayetteville and Harrison see most-likely totals near {ml:.1f}\" and upper-end banding potential up to {wc:.1f}\". Lighter totals taper southward toward Little Rock, and storm-scale guidance signals an 80% probability of over 1 inch across northern counties—prepare for slick mountain highways."
+        elif mode == "winter_ice":
             ml, wc = round(rng.uniform(0.15, 0.35), 2), round(rng.uniform(0.38, 0.60), 2)
             facts = f'Max Most-Likely={ml:.2f}", Max Worst-Case={wc:.2f}". Sample cities: Little Rock, AR: likely {ml:.2f}", worst-case {wc:.2f}", type Freezing Rain | Beebe, AR: likely {ml:.2f}", worst-case {wc:.2f}", type Freezing Rain | Fort Smith, AR: likely {ml*0.8:.2f}", worst-case {wc*0.85:.2f}", type Sleet'
-            ans = f"Hazardous freezing rain and sleet threaten Arkansas over the next {tf}, with most-likely ice-equivalent amounts near {ml:.2f}\" across Little Rock and Beebe and worst-case glazing up to {wc:.2f}\". Even a quarter-inch of glaze makes bridges and roadways impassable and can down tree limbs and power lines—complete travel before icing begins."
-        rows.append(make_row(f"pcp_{mode}_{i%12}", "precip", sys_p, f"Summarize the {tf} ({pt}) precipitation outlook strictly from these verified model numbers:\n{facts}", ans))
+            ans = f"Hazardous freezing rain and sleet threaten Arkansas over the next {tf}, with most-likely ice amounts near {ml:.2f}\" across Little Rock and Beebe and worst-case glazing up to {wc:.2f}\". Even a quarter-inch of glaze makes bridges and roadways impassable and can down tree limbs and power lines—complete travel before icing begins."
+        elif mode == "winter_fzdz_sleet":
+            ml, wc = round(rng.uniform(0.03, 0.09), 2), round(rng.uniform(0.10, 0.18), 2)
+            facts = f'Max Most-Likely={ml:.2f}", Max Worst-Case={wc:.2f}". Sample cities: Harrison, AR: likely {ml:.2f}", worst-case {wc:.2f}", type Freezing Drizzle | Batesville, AR: likely {ml:.2f}", worst-case {wc:.2f}", type Freezing Drizzle. Cloud-top temperatures warmer than -10°C (insufficient ice nucleation) above a sub-freezing surface layer.'
+            ans = f"Light freezing drizzle poses a sneaky black-ice hazard across northern Arkansas over the next {tf}, with light glaze amounts near {ml:.2f}\" (up to {wc:.2f}\" worst-case) around Harrison and Batesville. Because shallow clouds lack ice crystals aloft while pavement sits below freezing, even a thin invisible glaze can make bridges and Ozark hills treacherous."
+        else:  # morning_freeze_pm_rain
+            ml, wc = round(rng.uniform(0.30, 0.75), 2), round(rng.uniform(0.85, 1.35), 2)
+            facts = f'Max Most-Likely={ml:.2f}", Max Worst-Case={wc:.2f}". Morning lows 27-30°F (dry), warming to 46-52°F before afternoon rain arrives. Sample cities: Little Rock, AR: likely {ml:.2f}", worst-case {wc:.2f}", type Rain | Conway, AR: likely {ml*0.9:.2f}", worst-case {wc*0.9:.2f}", type Rain'
+            ans = f"Despite a brief dry freeze early in the morning, temperatures climb cleanly into the upper 40s and low 50s before precipitation arrives across Arkansas over the next {tf}. Expect plain liquid rain totaling around {ml:.2f}\" (up to {wc:.2f}\" locally) around Little Rock and Conway with no freezing rain or snow expected."
+        rows.append(make_row(f"pcp_{mode}_{i%14}", "precip", sys_p, f"Summarize the {tf} ({pt}) precipitation outlook strictly from these verified model numbers:\n{facts}", ans))
     return rows
 
 
 # ---------------------------------------------------------------------------
-# TASK 6: Seasonal 1-Month & 3-Month Climate Discussions (100 unique scenarios)
+# TASK 6: Seasonal 1-Month & 3-Month Climate Discussions (120 unique scenarios — LIVE NOAA NMME + EC46/SEAS5!)
 # ---------------------------------------------------------------------------
 def build_seasonal_examples(rng: random.Random) -> list[dict[str, Any]]:
     rows = []
     phases = [
-        ("La Niña", -0.95, "pushes the winter/spring storm track slightly north into the Ohio Valley, often tilting Arkansas warmer and drier than average with periodic sharp severe-weather swings"),
+        ("La Niña", -0.95, "pushes the winter and spring storm track slightly north into the Ohio Valley, often tilting Arkansas warmer and drier than average with periodic sharp severe-weather swings"),
         ("El Niño", 1.15, "energizes the southern subtropical jet stream across Texas and Louisiana, steering wetter-than-normal Pacific storm systems directly over Arkansas"),
-        ("ENSO-Neutral", 0.10, "removes a dominant Pacific steering bias, leaving Arkansas more sensitive to shorter-term Arctic (AO/NAO) and Pacific (PNA) shifts"),
+        ("ENSO-Neutral", 0.10, "removes a dominant Pacific steering bias, leaving Arkansas more sensitive to shorter-term Arctic and Pacific pattern shifts"),
         ("Weak La Niña", -0.60, "nudges the subtropical ridge northward and leans Arkansas slightly milder with storm tracks swinging near the Ozarks and Mid-South"),
         ("Weak El Niño", 0.65, "enhances Gulf moisture return and southern-stream troughs, favoring near-to-above normal rainfall across Arkansas"),
     ]
     windows = [
-        ("Jan 2027", "Jan–Feb–Mar 2027"),
-        ("Feb 2027", "Feb–Mar–Apr 2027"),
-        ("Apr 2026", "Apr–May–Jun 2026"),
-        ("Jul 2026", "Jul–Aug–Sep 2026"),
-        ("Oct 2026", "Oct–Nov–Dec 2026"),
-        ("Dec 2026", "Dec–Jan–Feb 2027"),
+        ("Dec 21 – Jan 20", "Jan 2027", "Dec 21 – Mar 21", "Jan–Feb–Mar 2027"),
+        ("Jan 15 – Feb 14", "Feb 2027", "Jan 15 – Apr 15", "Feb–Mar–Apr 2027"),
+        ("Apr 1 – May 1", "Apr 2026", "Apr 1 – Jul 1", "Apr–May–Jun 2026"),
+        ("Jul 1 – Jul 31", "Jul 2026", "Jul 1 – Sep 30", "Jul–Aug–Sep 2026"),
+        ("Oct 1 – Oct 31", "Oct 2026", "Oct 1 – Dec 31", "Oct–Nov–Dec 2026"),
+        ("Nov 20 – Dec 20", "Dec 2026", "Nov 20 – Feb 20", "Dec–Jan–Feb 2027"),
     ]
     verdicts_t = [("Leaning Warmer Than Normal", +2.1), ("Near Seasonal Normal", +0.2), ("Leaning Cooler Than Normal", -1.9)]
     verdicts_p = [("Leaning Wetter Than Normal", +18), ("Near Normal Precipitation", +2), ("Leaning Drier Than Normal", -16)]
 
-    for i in range(100):
+    for i in range(120):
         phase, oni, enso_eff = phases[i % len(phases)]
-        w1, w3 = windows[i % len(windows)]
+        w1_roll, w1_cal, w3_roll, w3_cal = windows[i % len(windows)]
         t1_lbl, t1_anom = verdicts_t[i % 3]
         p1_lbl, p1_anom = verdicts_p[(i // 3) % 3]
         t3_lbl, t3_anom = verdicts_t[(i // 5) % 3]
@@ -1112,31 +1293,58 @@ def build_seasonal_examples(rng: random.Random) -> list[dict[str, Any]]:
         cpc_1m_t = t1_lbl if cpc_agrees else verdicts_t[(i + 1) % 3][0]
         cpc_3m_p = p3_lbl if cpc_agrees else "Equal Chances (EC)"
 
+        # Match all 3 live feed combinations in long_range.rs:4700-4703!
+        feed_mode = "both" if i % 5 != 4 else ("nmme_only" if i % 2 == 0 else "ec_only")
+        if feed_mode == "both":
+            m1_lbl = "NOAA NMME (5-Model Hindcast-Debiased) + ECMWF EC46 (51m)"
+            m3_lbl = "NOAA NMME (5-Model Hindcast-Debiased) + ECMWF SEAS5 (51m)"
+            active_feeds = "NOAA NMME + ECMWF EC46/SEAS5"
+            m1_prose = "NOAA NMME and ECMWF EC46 blend"
+            m3_prose = "3-month NOAA NMME and ECMWF SEAS5 outlook"
+            ens_short = "NOAA NMME and ECMWF blend"
+        elif feed_mode == "nmme_only":
+            m1_lbl = "NOAA NMME (5-Model Hindcast-Debiased Seasonal Ensemble)"
+            m3_lbl = "NOAA NMME (5-Model Hindcast-Debiased Seasonal Ensemble)"
+            active_feeds = "NOAA NMME (hindcast-debiased)"
+            m1_prose = "hindcast-debiased NOAA NMME ensemble"
+            m3_prose = "3-month NOAA NMME outlook"
+            ens_short = "NOAA NMME ensemble"
+        else:
+            m1_lbl = "ECMWF EC46 (51m)"
+            m3_lbl = "ECMWF SEAS5 (51m)"
+            active_feeds = "ECMWF EC46/SEAS5"
+            m1_prose = "ECMWF EC46 ensemble"
+            m3_prose = "3-month ECMWF SEAS5 outlook"
+            ens_short = "ECMWF seasonal ensemble"
+
         sys_p = (
             f"You are the Lead Meteorologist for Heeler Weather Network covering Arkansas. "
             f"Write 2 to 3 crisp, conversational, plain-English sentences summarizing the 1-Month and 3-Month seasonal outlook for Arkansas residents. "
-            f"Cover ALL THREE points: (1) how our 1-Month ECMWF EC46+SEAS5 ensemble compares with the 3-Month SEAS5 outlook for Arkansas temperatures and rainfall, "
+            f"Cover ALL THREE points: (1) how our 1-Month {m1_lbl} outlook compares with the 3-Month {m3_lbl} outlook for Arkansas temperatures and rainfall, "
             f"(2) how the current Pacific ENSO phase ({phase}, ONI {oni:+.2f}°C) shapes the Arkansas storm track, and "
-            f"(3) whether our independent ECMWF ensemble agrees with or leans differently than Official NOAA CPC. "
-            f"Strict rules: Use ONLY the verified numbers provided. Speak in seasonal odds and broad trends—NEVER invent specific storm dates or snow totals. "
+            f"(3) whether our seasonal ensemble agrees with or leans differently than Official NOAA CPC. "
+            f"Strict rules: Use ONLY the verified models and numbers provided (do not mention a model not listed in the facts). Speak in seasonal odds and broad trends—NEVER invent specific storm dates or snow totals. "
             f"NEVER repeat raw key=value labels, NEVER start with 'Arkansas 1-Month', and NEVER use bullet lists."
         )
         facts = (
-            f"Arkansas 1-Month ({w1}) ECMWF EC46+SEAS5 (102 members): Temp={t1_lbl} ({t1_anom:+.1f}°F vs norm), Precip={p1_lbl} ({p1_anom:+}% vs norm). Official NOAA CPC 1-Month: Temp={cpc_1m_t}, Precip={p1_lbl}.\n"
-            f"Arkansas 3-Month ({w3}) ECMWF SEAS5 (51 members): Temp={t3_lbl} ({t3_anom:+.1f}°F vs norm), Precip={p3_lbl} ({p3_anom:+}% vs norm). Official NOAA CPC 3-Month: Temp={t3_lbl}, Precip={cpc_3m_p}.\n"
-            f"Pacific ENSO state: {phase} (NOAA CPC ONI {oni:+.2f}°C)."
+            f"Arkansas 1-Month Rolling 30-Day ({w1_roll}) outlook ({m1_lbl}): Temp={t1_lbl} ({t1_anom:+.1f}°F vs norm), Precip={p1_lbl} ({p1_anom:+}% vs norm); "
+            f"Official NOAA CPC Calendar Monthly ({w1_cal}) calls {cpc_1m_t} Temp and {p1_lbl} Precip. "
+            f"Arkansas 3-Month Rolling 90-Day Seasonal ({w3_roll}) outlook ({m3_lbl}): Temp={t3_lbl} ({t3_anom:+.1f}°F vs norm), Precip={p3_lbl} ({p3_anom:+}% vs norm); "
+            f"Official NOAA CPC Calendar Seasonal ({w3_cal}) calls {t3_lbl} Temp and {cpc_3m_p} Precip. "
+            f"Note: our {active_feeds} seasonal blend anchors to multi-model climate anomalies while NOAA CPC uses fixed calendar months. "
+            f"Current Pacific ENSO phase: {phase} (ONI {oni:+.2f}°C)."
         )
         cpc_phrase = (
-            f"Our independent ECMWF guidance aligns closely with Official NOAA CPC on both the {w1} temperature lean ({cpc_1m_t.lower()}) and broad {w3} trends."
+            f"Our independent {ens_short} aligns closely with Official NOAA CPC on both the {w1_cal} temperature lean ({cpc_1m_t.lower()}) and broad {w3_cal} seasonal trends."
             if cpc_agrees
-            else f"While Official NOAA CPC leans {cpc_1m_t.lower()} for {w1} and posts {cpc_3m_p} for {w3} rainfall, our independent ECMWF ensemble favors {t1_lbl.lower()} temperatures in the near month."
+            else f"While Official NOAA CPC leans {cpc_1m_t.lower()} for {w1_cal} and posts {cpc_3m_p} for {w3_cal} precipitation, our {ens_short} favors {t1_lbl.lower()} temperatures over the rolling 30-day window."
         )
         ans = (
-            f"Over the next month ({w1}), Heeler's 102-member ECMWF EC46+SEAS5 ensemble favors {t1_lbl.lower()} temperatures ({t1_anom:+.1f}°F vs. normal) with {p1_lbl.lower()} ({p1_anom:+}%), "
-            f"before the 3-month SEAS5 outlook ({w3}) shifts toward {t3_lbl.lower()} temperatures ({t3_anom:+.1f}°F) and {p3_lbl.lower()} ({p3_anom:+}%). "
+            f"Over the next 30 days ({w1_roll}), Heeler's {m1_prose} favors {t1_lbl.lower()} temperatures ({t1_anom:+.1f}°F vs. normal) with {p1_lbl.lower()} ({p1_anom:+}%), "
+            f"before the {m3_prose} ({w3_roll}) points toward {t3_lbl.lower()} temperatures ({t3_anom:+.1f}°F) and {p3_lbl.lower()} ({p3_anom:+}%). "
             f"In the Pacific, {phase} (ONI {oni:+.2f}°C) {enso_eff}. {cpc_phrase}"
         )
-        rows.append(make_row(f"seas_{phase}_{i%12}", "seasonal", sys_p, facts, ans))
+        rows.append(make_row(f"seas_{feed_mode}_{phase}_{i%12}", "seasonal", sys_p, facts, ans))
     return rows
 
 
@@ -1180,22 +1388,28 @@ def build_space_weather_examples(rng: random.Random) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# TASK 8: Facebook Auto-Poster (120 unique scenarios across all 6 post formats!)
+# TASK 8: Facebook Auto-Poster (160 unique scenarios — EXACT LIVE fb-autoposter.py rules!)
 # ---------------------------------------------------------------------------
 def build_facebook_examples(rng: random.Random) -> list[dict[str, Any]]:
     rows = []
     fb_sys = (
-        "You are the Lead Meteorologist for Heeler Weather Network writing an official Facebook Page post for Arkansas residents. "
-        "Write in a clear, calm, neighborly Arkansas tone. "
+        "You are the Lead Meteorologist for Heeler Weather Network writing an official Facebook Page post for Arkansas families. "
+        "Write in a clear, calm, neighborly plain-English Arkansas tone that anyone can understand at a glance. "
         "STRICT RULES: "
-        "1) ONLY state temperatures, probabilities, dates, cities, counties, and hazards present in the provided data — NEVER invent numbers, future rain days, towns, or storms. "
-        "2) Keep posts scannable with 1 short headline line + 3–4 short bullet lines (~80–140 words max). "
+        "1) ONLY state temperatures, probabilities, risk levels, dates, cities, counties, and hazards present in the provided data — NEVER invent numbers, future rain days, towns, or storms. "
+        "2) Keep posts scannable with 1 short headline line + 3–4 short bullet lines (~80–145 words max). "
         "3) Plain text only (no markdown **bold** or # headers; modest weather emojis are fine). "
-        "4) On warnings, say 'NOAA Weather Radio' and official National Weather Service alerts (never misspell). "
-        "5) Always end with the exact heelerwn.com link provided."
+        "4) Use plain English — NEVER dump raw meteorology codes like MRGL, SLGT, ENH, MDT, CIG1, HSLC, UH>75, CAPE J/kg, kt, NEXRAD, or unexplained PDS. "
+        "5) On severe outlooks, frame risk on the 0–5 scale (e.g., Level 2/5 Slight Risk), clearly separate Official NWS SPC from our Heeler model (including Heeler Sig stronger-storm zones when active), and note that severe percentages mean the chance within 25 miles. "
+        "6) On warnings, say 'NOAA Weather Radio' and official National Weather Service warnings (never misspell), and put shelter action first. "
+        "7) Always end with the exact heelerwn.com link provided. "
+        "8) NEVER mention features we do not offer (such as video updates, livestreams, podcasts, or TV broadcasts) and NEVER output internal build tags like 'Severe ML v4' or 'ML-MOS' — simply call it 'Heeler Model'."
     )
-    post_kinds = ["morning_quiet", "morning_rain", "severe_d13", "severe_d48", "warning_alert", "long_range_holiday"]
-    for i in range(120):
+    post_kinds = [
+        "morning_quiet", "morning_rain", "severe_d13_spc_only_cig", "severe_d13_both_sig",
+        "severe_d48", "warning_alert", "warning_pds_observed", "long_range_holiday",
+    ]
+    for i in range(160):
         kind = post_kinds[i % len(post_kinds)]
         if kind == "morning_quiet":
             hi_lr, lo_lr = rng.randint(58, 72), rng.randint(34, 48)
@@ -1209,7 +1423,7 @@ def build_facebook_examples(rng: random.Random) -> list[dict[str, Any]]:
                 f"- Little Rock: Current {lo_lr+4}°F (Clear), Today High {hi_lr}°F / Low {lo_lr}°F, Sunny, Precip 0%\n"
                 f"- Fayetteville: Current {lo_nwa+3}°F (Clear), Today High {hi_nwa}°F / Low {lo_nwa}°F, Sunny, Precip 0%\n"
                 f"- Jonesboro: Current {lo_ne+3}°F (Clear), Today High {hi_ne}°F / Low {lo_ne}°F, Sunny, Precip 5%\n"
-                f"- Texarkana: Current {lo_sw+4}°F (Clear), Today High {hi_sw}°F / Low {lo_sw}°F, Mostly Sunny, Precip 0%\n"
+                f"- Texarkana: Current {hi_sw-14}°F (Clear), Today High {hi_sw}°F / Low {lo_sw}°F, Mostly Sunny, Precip 0%\n"
                 f"Statewide Max Official SPC Severe Outlook: NONE — No significant severe weather expected\n"
                 f"Required link at end: https://heelerwn.com/"
             )
@@ -1219,7 +1433,7 @@ def build_facebook_examples(rng: random.Random) -> list[dict[str, Any]]:
                 f"• Northwest & Northeast AR: Sunny highs near {hi_nwa}°F in Fayetteville and {hi_ne}°F in Jonesboro (0–5% rain).\n"
                 f"• Southwest AR (Texarkana): Mostly sunny and mild near {hi_sw}°F / low {lo_sw}°F.\n"
                 f"• Severe Weather Outlook: Quiet statewide with no severe weather expected today.\n\n"
-                f"Check your exact town hourly forecast & live NEXRAD radar: https://heelerwn.com/"
+                f"Check your exact town hourly forecast & live radar: https://heelerwn.com/"
             )
         elif kind == "morning_rain":
             hi_lr, lo_lr = rng.randint(56, 68), rng.randint(44, 54)
@@ -1238,48 +1452,72 @@ def build_facebook_examples(rng: random.Random) -> list[dict[str, Any]]:
                 f"• Central AR (Little Rock): Rain likely ({pop}% chance) with a high near {hi_lr}°F and low of {lo_lr}°F.\n"
                 f"• Northwest AR (Fayetteville): Wet and cooler near {hi_lr-4}°F / low {lo_lr-4}°F ({pop}% rain).\n"
                 f"• Northeast AR (Jonesboro): Rain showers ({pop-5}% chance) with a high around {hi_lr-2}°F.\n"
-                f"• Severe Outlook: No severe thunderstorms expected today—just allow extra braking distance on wet roads.\n\n"
-                f"Track live NEXRAD radar & your town's hourly forecast: https://heelerwn.com/"
+                f"• Severe Outlook: No severe thunderstorms expected today—allow extra braking distance on wet roads.\n\n"
+                f"Track live radar & your town's hourly forecast: https://heelerwn.com/"
             )
-        elif kind == "severe_d13":
-            risk_lbl = rng.choice(["Marginal Risk (Level 1 of 5)", "Slight Risk (Level 2 of 5)", "Enhanced Risk (Level 3 of 5)"])
-            tor, wind, hail = (2, 5, 5) if "Marginal" in risk_lbl else ((5, 15, 15) if "Slight" in risk_lbl else (10, 30, 15))
-            d_ev = rng.choice(["Thursday, April 9", "Saturday, March 28", "Tuesday, May 12", "Friday, October 23", "Wednesday, February 25"])
-            c_ev = rng.choice(["Little Rock, Conway, Beebe, Hot Springs, Pine Bluff", "Fayetteville, Fort Smith, Russellville, Mena", "Jonesboro, Batesville, Paragould, West Memphis", "Texarkana, Hope, Camden, El Dorado"])
-            w_ev = rng.choice(["4 PM CT to 10 PM CT", "6 PM CT to 11 PM CT", "7 PM CT to 2 AM CT", "2 PM CT to 8 PM CT"])
+        elif kind == "severe_d13_spc_only_cig":
+            risk_lbl = rng.choice(["Level 1/5 Marginal Risk", "Level 2/5 Slight Risk"])
+            tor, wind, hail = (2, 5, 5) if "Marginal" in risk_lbl else (5, 15, 15)
+            d_ev = rng.choice(["Thursday, April 9", "Saturday, March 28", "Tuesday, May 12", "Friday, October 23"])
+            c_ev = rng.choice(["Little Rock, Conway, Beebe, Hot Springs", "Fayetteville, Fort Smith, Russellville", "Jonesboro, Batesville, West Memphis", "Texarkana, Hope, Camden, El Dorado"])
+            w_ev = rng.choice(["4 PM CT to 10 PM CT", "6 PM CT to 11 PM CT", "2 PM CT to 8 PM CT"])
             user_p = (
-                f"Write an Arkansas Severe Weather Outlook Facebook post from these exact facts (plain English, no raw SPC acronyms like SLGT/MRGL):\n"
-                f"Day 1 ({d_ev}) Arkansas Severe Weather Outlook\n"
-                f"- Official NOAA SPC Level: {risk_lbl}\n"
-                f"- Heeler Independent Ensemble Peaks: Damaging Wind {wind}%, Hail {hail}%, Tornado {tor}%\n"
+                f"Write an Arkansas Severe Weather Outlook Facebook post from these exact facts:\n"
+                f"Day 2 ({d_ev}) Arkansas Severe Weather Outlook\n"
+                f"- Official NWS SPC Level: {risk_lbl} (Official SPC stronger-storm tornado zone included)\n"
+                f"- Heeler Model Peaks (chance within 25 miles): Damaging Wind {wind}%, Hail {hail}%, Tornado {tor}%\n"
+                f"- Heeler Sig Stronger-Storm Zone: NONE active in Arkansas\n"
                 f"- Key Cities: {c_ev}\n"
                 f"- Peak Window: {w_ev}\n"
                 f"Required link at end: https://heelerwn.com/severe"
             )
             ans = (
                 f"Arkansas Severe Weather Heads-Up for {d_ev}:\n\n"
-                f"• Threat Level: Official NOAA Storm Prediction Center outlines a {risk_lbl} across portions of Arkansas ({c_ev}).\n"
-                f"• Heeler Ensemble Odds: Up to {wind}% damaging wind gusts, {hail}% hail, and {tor}% tornado potential.\n"
-                f"• Storm Timing: Main window runs from {w_ev}—have multiple ways to get official National Weather Service alerts including NOAA Weather Radio.\n\n"
-                f"See town-by-town arrival times & live comparison maps: https://heelerwn.com/severe"
+                f"• Official NWS SPC Outlook: {risk_lbl} across portions of Arkansas ({c_ev}), including an Official SPC stronger-storm tornado zone.\n"
+                f"• Heeler Model Odds (chance within 25 miles): Up to {wind}% damaging wind gusts, {hail}% hail, and {tor}% tornado potential—no Heeler stronger-storm zone is active at this time.\n"
+                f"• Storm Timing: Main window runs {w_ev}—have multiple ways to receive official National Weather Service warnings including NOAA Weather Radio.\n\n"
+                f"See town-by-town arrival times & comparison maps: https://heelerwn.com/severe"
+            )
+        elif kind == "severe_d13_both_sig":
+            risk_lbl = rng.choice(["Level 3/5 Enhanced Risk", "Level 4/5 Moderate Risk"])
+            tor, wind, hail = (10, 30, 15) if "Enhanced" in risk_lbl else (15, 30, 30)
+            d_ev = rng.choice(["Wednesday, April 22", "Friday, May 8", "Saturday, March 21", "Tuesday, November 10"])
+            c_ev = rng.choice(["Little Rock, Conway, Beebe, Pine Bluff", "Fort Smith, Russellville, Fayetteville, Mena", "Jonesboro, Paragould, Blytheville, West Memphis"])
+            w_ev = rng.choice(["5 PM CT to 11 PM CT", "7 PM CT to 2 AM CT", "3 PM CT to 9 PM CT"])
+            user_p = (
+                f"Write an Arkansas Severe Weather Outlook Facebook post from these exact facts:\n"
+                f"Day 1 ({d_ev}) Arkansas Severe Weather Outlook\n"
+                f"- Official NWS SPC Level: {risk_lbl} with Official SPC stronger-storm zone\n"
+                f"- Heeler Model Peaks (chance within 25 miles): Damaging Wind {wind}%, Hail {hail}%, Tornado {tor}%\n"
+                f"- Heeler Sig Stronger-Storm Zone: Active for strong tornadoes (EF2+) and 75+ mph wind gusts\n"
+                f"- Key Cities: {c_ev}\n"
+                f"- Peak Window: {w_ev}\n"
+                f"Required link at end: https://heelerwn.com/severe"
+            )
+            ans = (
+                f"Arkansas Severe Weather Alert for {d_ev}:\n\n"
+                f"• Official NWS SPC Outlook: {risk_lbl} with a stronger-storm zone across portions of Arkansas ({c_ev}).\n"
+                f"• Heeler Model Odds (chance within 25 miles): Up to {wind}% damaging wind, {hail}% hail, and {tor}% tornado risk, with a Heeler Sig stronger-storm zone active for EF2+ tornadoes and 75+ mph gusts.\n"
+                f"• Prepare Now ({w_ev}): Review your lowest-floor interior shelter plan and keep NOAA Weather Radio and official National Weather Service alerts loud.\n\n"
+                f"Track town-by-town timing, maps & live radar: https://heelerwn.com/severe"
             )
         elif kind == "severe_d48":
-            d48 = rng.choice(["Wednesday, April 15 (Day 4)", "Friday, March 27 (Day 5)", "Monday, May 18 (Day 4)", "Saturday, November 14 (Day 5)", "Tuesday, April 28 (Day 6)"])
+            d48 = rng.choice(["Wednesday, April 15 (Day 4)", "Friday, March 27 (Day 5)", "Monday, May 18 (Day 4)", "Saturday, November 14 (Day 5)"])
             cape48, shr48, dew48 = rng.randint(950, 1650), rng.randint(44, 58), rng.randint(61, 66)
             user_p = (
                 f"Write an Arkansas Extended Severe Watch (Days 4–8) Facebook post from these exact facts:\n"
                 f"Window: {d48}\n"
                 f"- Official NOAA SPC Extended Outlook: 15% Severe Area across West & Central Arkansas\n"
-                f"- Heeler 3-Center Ensemble (Euro IFS, NOAA GFS, Canadian GEM): 15% Combined Potential (High agreement)\n"
-                f"- Consensus Diagnostics: CAPE {cape48} J/kg, 0-6 km shear {shr48} kt, Dewpoints {dew48}°F\n"
+                f"- Heeler Model 3-Center Consensus (Euro, GFS, Canadian): 15% chance within 25 miles (High agreement)\n"
+                f"- Diagnostics: CAPE {cape48} J/kg, 0-6 km shear {shr48} kt, Dewpoints {dew48}°F\n"
                 f"Required link at end: https://heelerwn.com/severe"
             )
             ans = (
                 f"Early Arkansas Severe Weather Watch for {d48}:\n\n"
-                f"• Official Outlook: NOAA Storm Prediction Center highlights a 15% Severe area across West and Central Arkansas.\n"
-                f"• Heeler 3-Center Consensus: Euro IFS, NOAA GFS, and Canadian GEM show high agreement on a 15% combined severe signal (CAPE near {cape48} J/kg, {shr48} kt shear, {dew48}°F dewpoints).\n"
-                f"• What to Know Now: Forecast uncertainty is higher past Days 1–3, so exact storm timing and hazard details will sharpen over the next few days—no need to panic, just stay tuned.\n\n"
-                f"Track our daily updates & full Arkansas comparison maps: https://heelerwn.com/severe"
+                f"• Official NWS SPC Outlook: Highlights a 15% severe storm area across West and Central Arkansas.\n"
+                f"• Heeler Model Consensus: Euro, GFS, and Canadian models show high agreement on a 15% severe chance within 25 miles, fueled by humid {dew48}°F dewpoints and upper-level wind shear near {kt_to_mph(shr48)} mph.\n"
+                f"• What to Know Now: Uncertainty is higher past Days 1–3, so storm timing and local risk levels will sharpen over the next few days—no need to panic, just stay tuned.\n\n"
+                f"Track daily updates & Arkansas severe maps: https://heelerwn.com/severe"
             )
         elif kind == "warning_alert":
             wtype = rng.choice(["Tornado Warning", "Severe Thunderstorm Warning", "Flash Flood Warning"])
@@ -1301,10 +1539,34 @@ def build_facebook_examples(rng: random.Random) -> list[dict[str, Any]]:
             )
             ans = (
                 f"URGENT ARKANSAS ALERT: Official National Weather Service {wtype} for {cnty} until {exp_t}!\n\n"
-                f"• Take Action Now: {action}\n"
-                f"• Stay Connected: Keep NOAA Weather Radio and official National Weather Service phone alerts loud until the warning expires.\n"
-                f"• Check Live Radar: Follow real-time NEXRAD storm motion and velocity without ads or delays.\n\n"
-                f"Live Arkansas NEXRAD radar: https://heelerwn.com/radar"
+                f"• Take Shelter / Action Now: {action}\n"
+                f"• Stay Connected: Keep NOAA Weather Radio and official National Weather Service warnings loud until the warning expires.\n"
+                f"• Track the Storm: Follow live Arkansas radar storm motion and county alerts with zero ads or delays.\n\n"
+                f"Live Arkansas radar & alerts: https://heelerwn.com/radar"
+            )
+        elif kind == "warning_pds_observed":
+            wtag = rng.choice(["CONFIRMED TORNADO (Observed)", "PARTICULARLY DANGEROUS SITUATION Tornado Warning", "DESTRUCTIVE Severe Thunderstorm Warning (80+ mph gusts)"])
+            cnty = rng.choice(["Pulaski and Saline Counties", "White and Cleburne Counties", "Craighead and Poinsett Counties", "Garland and Hot Spring Counties"])
+            exp_t = rng.choice(["7:15 PM CT", "8:30 PM CT", "10:00 PM CT"])
+            is_tor = "Tornado" in wtag or "TORNADO" in wtag
+            action = (
+                "TAKE COVER IMMEDIATELY in an interior room on the lowest floor of a sturdy building away from windows, and cover your head."
+                if is_tor else
+                "GET INSIDE IMMEDIATELY away from windows—80+ mph destructive winds can snap trees and damage roofs like a weak tornado."
+            )
+            user_p = (
+                f"Write an urgent, life-safety Arkansas Alert Facebook post from these exact facts:\n"
+                f"- Official NWS Alert: {wtag} for {cnty}\n"
+                f"- Expires: {exp_t}\n"
+                f"- Key Safety Action: {action}\n"
+                f"Required link at end: https://heelerwn.com/radar"
+            )
+            ans = (
+                f"LIFE-SAVING ALERT FOR {cnty.upper()} — Official National Weather Service warning until {exp_t}!\n\n"
+                f"• WHAT TO DO NOW: {action}\n"
+                f"• Why This Is Critical: Official National Weather Service meteorologists have flagged this as a high-end, life-threatening storm ({wtag}).\n"
+                f"• Stay Safe Until All-Clear: Keep NOAA Weather Radio and official National Weather Service warnings turned up until the storm passes.\n\n"
+                f"Live Arkansas radar & warning polygons: https://heelerwn.com/radar"
             )
         else:
             w_lr = rng.choice(["Fri Dec 25 – Sat Jan 2", "Mon Jan 18 – Tue Jan 26", "Thu Nov 19 – Fri Nov 27", "Wed Feb 10 – Thu Feb 18"])
@@ -1316,55 +1578,119 @@ def build_facebook_examples(rng: random.Random) -> list[dict[str, Any]]:
                 f"Window: Days 6–14 ({w_lr})\n"
                 f"- 203-Member Ensemble Pattern: Rain system around {kd_lr} ({pop_lr}% rain odds), Central AR avg {hi_lr}/{lo_lr}°F\n"
                 f"- Wintry Signal: Low (<15% frozen members statewide — mainly liquid rain)\n"
-                f"- Spread: Moderate (±7°F across Euro, GEFS, Canadian CMC, and UKMO)\n"
+                f"- Spread: Moderate (±7°F across Euro, GEFS, Canadian, and UKMO)\n"
                 f"Required link at end: https://heelerwn.com/long-range"
             )
             ans = (
                 f"Arkansas Long-Range Weather Pattern Check ({w_lr}):\n\n"
-                f"• Rain Track: Our 203-member Euro, GEFS, Canadian, and UKMO ensemble highlights a wet system near {kd_lr} with up to {pop_lr}% liquid rain odds.\n"
+                f"• Rain Track: Our 203-member ensemble highlights a wet system near {kd_lr} with up to {pop_lr}% liquid rain odds.\n"
                 f"• Temperature Trend: Central Arkansas averages near {hi_lr}°F highs and {lo_lr}°F lows across the window.\n"
                 f"• Honest Winter Note: Wintry mix odds stay low (under 15% of members statewide), and moderate ±7°F spread means timing will refine with 6-hourly updates.\n\n"
-                f"Explore the interactive 6–10 & 8–14 day ensemble charts: https://heelerwn.com/long-range"
+                f"Explore the interactive 6–10 & 8–14 day charts: https://heelerwn.com/long-range"
             )
         rows.append(make_row(f"fb_{kind}_{i}", "facebook", fb_sys, user_p, ans))
     return rows
 
 
 # ---------------------------------------------------------------------------
-# TASK 9: Playbooks (all 42) + RAOB/Bust Q&A + Filtered Clean AFD / SPC MD Pairs
+# TASK 9: All 50 Curated Playbooks + 24 Deep RAOB/v5 Science Q&A + Clean 7-WFO AFD / SPC MD Pairs
 # ---------------------------------------------------------------------------
 GOLD_RAOB_QA = [
     (
         "KLZK (Little Rock) 12Z balloon sounding shows: Surface 30.2°F (-1.0°C), 925mb +0.5°C, 850mb +3.1°C, 700mb -4.5°C, 0-6km shear 48 kt, PWAT 0.85\". Global models show 2 inches of snow for Central Arkansas. What is the real hazard?",
-        "The live KLZK weather balloon reveals a classic Arkansas freezing-rain warm-nose bust: a deep +3.1°C warm layer centered near 850mb sitting directly above a sub-freezing 30.2°F surface. Falling snow aloft will completely melt into liquid rain inside that +3.1°C layer and freeze on contact with cold bridges, power lines, and trees. Ignore raw global snow maps and message hazardous freezing rain and glaze ice accretion across Central Arkansas instead.",
+        "The live KLZK weather balloon reveals a classic Arkansas freezing-rain warm-nose bust: a deep +3.1°C warm layer centered near 850mb sitting directly above a sub-freezing 30.2°F surface. Falling snow aloft melts completely inside that positive wet-bulb layer (Birk warm-nose physics) and freezes on contact with cold bridges, power lines, and trees. Ignore raw global snow maps and message hazardous freezing rain and glaze ice accretion across Central Arkansas instead.",
     ),
     (
         "KLZK (Little Rock) 12Z balloon sounding shows: Surface 29.0°F, 925mb -2.8°C, 850mb +0.9°C, 700mb -6.2°C, PWAT 0.72\". How does this differ from a pure freezing rain profile?",
-        "With only a shallow, marginal +0.9°C warm nose at 850mb above a deep sub-freezing layer (-2.8°C at 925mb), falling precipitation will partially melt aloft and then refreeze into sleet pellets before hitting the ground. Expect a sleet-and-snow mix rather than pure glaze freezing rain—still very slick on Arkansas roads, but much lower risk of widespread tree limb and power-line ice collapse.",
+        "With only a shallow, marginal +0.9°C warm nose at 850mb (modest positive melting energy) above a deep sub-freezing refreezing layer (-2.8°C at 925mb, large negative energy area), falling snow partially melts aloft and refreezes into sleet pellets before reaching the ground. Expect a sleet-and-snow mix rather than pure glaze freezing rain—still very slick on Arkansas roads, but much lower risk of widespread tree limb and power-line ice collapse.",
     ),
     (
         "KLZK (Little Rock) 00Z balloon sounding shows: Surface 73°F (dewpoint 67°F), 700-500mb lapse rate 7.6°C/km, low-level inversion/cap +2.4°C at 850mb, 0-1km shear 28 kt, 0-6km shear 55 kt, PWAT 1.55\". What should Arkansas residents expect tonight?",
-        "The observed KLZK sounding shows a loaded-gun Arkansas spring severe profile: steep 7.6°C/km mid-level lapse rates and 55 kt deep shear capable of producing significant supercells, large hail, and tornadoes, temporarily held in check by a +2.4°C capping inversion near 850mb. As a strengthening nocturnal low-level jet erodes that cap after sunset, storms can erupt rapidly after dark—warn residents now to have loud NOAA Weather Radio and phone wake-up alerts ready before bed.",
+        "The observed KLZK sounding shows a loaded-gun Arkansas spring severe profile: steep 7.6°C/km mid-level lapse rates and deep wind shear near 63 mph capable of producing significant supercells, large hail, and strong tornadoes, temporarily held in check by a +2.4°C capping inversion near 850mb. As a strengthening nocturnal low-level jet erodes that cap after sunset, storms can erupt rapidly after dark—warn residents now to have loud NOAA Weather Radio and phone wake-up alerts ready before bed.",
     ),
     (
         "KSGF (Springfield MO) 00Z balloon sounding for North Arkansas shows: Surface 26.5°F, 925mb -5.0°C, 850mb -7.2°C, 700mb -14.0°C, PWAT 0.58\". What precipitation type is favored across Harrison, Jasper, and Fayetteville?",
-        "The entire vertical column measured by the KSGF balloon is cleanly below freezing (-5°C at 925mb, -7.2°C at 850mb, -14°C right inside the dendritic growth zone at 700mb). Expect all snow with high snow-to-liquid ratios across the Ozark Plateau and Boston Mountains—no freezing rain warm nose is present.",
+        "The entire vertical column measured by the KSGF balloon is cleanly below freezing (-5°C at 925mb, -7.2°C at 850mb, and -14°C right inside the dendritic growth zone at 700mb). Expect all snow with higher fluffy snow-to-liquid ratios across the Ozark Plateau and Boston Mountains—no freezing rain warm nose is present.",
     ),
     (
         "KSHV (Shreveport LA) 12Z balloon sounding for SW Arkansas shows: Surface 66°F (dewpoint 64°F), 0-1km shear 32 kt, 0-6km shear 52 kt, 700-500mb lapse rate 6.2°C/km, PWAT 1.68\". What is the severe threat for Texarkana, Hope, and El Dorado?",
-        "This KSHV sounding depicts a classic Ark-La-Tex High-Shear, Low-CAPE (HSLC) warm sector: modest mid-level lapse rates (6.2°C/km) but rich 64°F Gulf dewpoints and intense 32 kt 0-1km low-level shear. Even modest instability can fuel fast-moving bowing line segments with damaging straight-line winds and embedded quick spin-up tornadoes along the I-30 and Red River corridors.",
+        "This KSHV sounding depicts a classic Ark-La-Tex High-Shear, Low-CAPE (HSLC) warm sector: modest mid-level lapse rates (6.2°C/km) but rich 64°F Gulf dewpoints and intense low-level wind shear near 37 mph in the lowest kilometer (high SHERBS3/MOSH composite risk). Even modest storm energy can fuel fast-moving bowing line segments with damaging straight-line winds and embedded quick spin-up tornadoes along the I-30 and Red River corridors.",
     ),
     (
         "KLZK 00Z balloon sounding shows a +4.8°C surface-to-800m nocturnal inversion with calm winds and clear skies, while KSRC (Searcy Airport) reads 28°F and nearby Ozark Foothill ridges (Antioch/Floyd) read 36°F. Explain why.",
-        "The KLZK balloon confirms a strong radiational nocturnal inversion (+4.8°C warmer just above the ground). On calm, crystal-clear Arkansas nights, cold dense air drains down into low-lying valleys and airport hollows like KSRC and KCCA while higher foothills and ridges sit inside the warmer thermal belt several degrees above valley lows. Blending FAA airports with NOAA RTMA 2.5km terrain analysis, ARDOT RWIS sensors, and vetted CWOP stations prevents valley cold pools from skewing nearby ridge towns.",
+        "The KLZK balloon confirms a strong radiational nocturnal inversion (+4.8°C warmer just above the ground). On calm, crystal-clear Arkansas nights, cold dense air drains down into low-lying valleys and airport hollows like KSRC while higher foothills and ridges sit inside the warmer thermal belt several degrees above valley lows. Combining FAA airports with NOAA RTMA 2.5km terrain analysis, PCAPS DEM cold-air pooling physics, ARDOT RWIS sensors, and vetted CWOP stations prevents valley cold pools from skewing nearby ridge towns.",
     ),
     (
         "Why does Heeler Weather Network zero out UKMO and NOAA AI-GFS Day 0–2 temperature weights while keeping UKMO active for precipitation and adding direct AWS S3 NBM v4.3 12-hour TMAX/TMIN?",
-        "Live Arkansas ASOS verification showed UKMO and raw AI-GFS carried systematic Day 0–2 temperature biases while UKMO remained skillful for precipitation timing. Anchoring our calibrated 10-model + Arkansas ML-MOS v3 blend with direct AWS S3 NOAA NBM v4.3 true 12-hour continuous TMAX/TMIN eliminates Open-Meteo's 1-hour snapshot clipping error and cuts daily high/low MAE across Arkansas.",
+        "Live Arkansas ASOS verification showed UKMO and raw AI-GFS carried systematic Day 0–2 temperature biases while UKMO remained skillful for precipitation timing. Anchoring our calibrated Physics+Dual-AI blend and Arkansas ML-MOS v5.1 with direct AWS S3 NOAA NBM v4.3 true 12-hour continuous TMAX/TMIN eliminates 1-hour snapshot clipping error and cuts daily high and low temperature error across Arkansas.",
     ),
     (
         "How do convective inhibition (CIN) and coincident hourly ingredient overlap prevent false-alarm Arkansas severe weather outlooks?",
-        "A day with afternoon sunshine and morning wind shear does not automatically produce severe storms if strong convective inhibition (CIN <= -150 J/kg) keeps the atmosphere capped or if peak instability and peak 0–6 km shear occur 12 hours apart. Evaluating CAPE, shear, dewpoint, precipitation, and CIN simultaneously on each individual hour suppresses false alarms on dry windy or strongly capped days.",
+        "A day with afternoon sunshine and morning wind shear does not automatically produce severe storms if strong capping keeps the atmosphere suppressed or if peak storm energy and peak deep wind shear occur 12 hours apart. Evaluating instability, wind shear, dewpoint, precipitation, and capping simultaneously on each individual hour suppresses false alarms on dry windy or strongly capped days.",
+    ),
+    (
+        "Explain the March 3, 2026 NOAA SPC Conditional Intensity Groups (CIG1, CIG2, CIG3) and how Heeler Sig differs from Official SPC CIG.",
+        "Beginning March 3, 2026, NOAA SPC replaced legacy single-tier hatched significant severe areas with three Conditional Intensity Groups—CIG1 (strong/significant severe), CIG2 (intense), and CIG3 (violent/extreme)—strictly decoupled from probability, alongside new 75% and 90% extreme wind tiers. Heeler maps independent probabilities onto the same 0–5 Risk Level scale and computes its own independent Heeler Sig stronger-storm zones from Severe ML v4, REFS 3km, and HRRR physics. When Official SPC issues a CIG1–3 zone over Arkansas but Heeler Sig is NONE, always attribute the stronger-storm zone strictly to Official NOAA SPC and never conflate the two.",
+    ),
+    (
+        "Why is a 2% tornado probability (Level 1 of 5 Marginal Risk) still important on Day 1 or Day 2 in Arkansas?",
+        "A 2% tornado probability means a 2% chance of a tornado occurring within 25 miles of any given point—matching Official NOAA SPC's Marginal Risk (Level 1 of 5) tornado threshold. In Arkansas, especially during cool-season high-shear setups or nocturnal fronts, 2% tornado corridors still produce brief EF0–EF1 spin-ups and should never be dismissed as zero threat; residents should keep standard NWS alerts enabled.",
+    ),
+    (
+        "What are SHERBS3 and MOSH, and why are they vital for Arkansas cool-season and overnight tornadoes?",
+        "SHERBS3 (Severe Hazards in Environments with Reduced Buoyancy) and MOSH (Modified SHERB) are validated peer-reviewed composites designed specifically for High-Shear, Low-CAPE (HSLC) severe weather common across Arkansas from November through March. Because traditional supercell indices under-predict tornadoes when storm energy is weak, combining 0–3 km shear, low-level lapse rates, and moisture-weighted shear via SHERBS3 and MOSH catches fast-moving QLCS and after-dark tornado corridors that standard indices miss.",
+    ),
+    (
+        "How does Birk et al. (2021) wet-bulb positive/negative energy (PA/NA) improve Arkansas winter precipitation forecasting over simple 850mb temperature rules?",
+        "Instead of relying on a single 850mb air temperature snapshot, the Birk et al. (2021) physical method integrates wet-bulb positive melting energy aloft (PA) against sub-freezing refreezing energy near the surface (NA), automatically accounting for evaporational cooling as precipitation falls into dry air. Large PA above a shallow sub-freezing surface favors freezing rain, modest PA above a deep cold NA layer produces sleet pellets, and zero PA keeps the column all snow.",
+    ),
+    (
+        "When can Arkansas get hazardous freezing drizzle even when radar looks weak and there is no warm nose aloft?",
+        "Freezing drizzle happens when shallow saturated clouds stay warmer than about -10°C at cloud top—too warm to form ice crystals—while surface temperatures and bridges sit at or below 32°F. Supercooled water droplets fall as misty drizzle that barely shows on distant NEXRAD radar yet freezes immediately into slick black ice on Arkansas highways and Ozark ridges.",
+    ),
+    (
+        "Why does a morning freeze followed by a 48°F rainy afternoon produce plain rain rather than freezing rain or snow in Arkansas?",
+        "Precipitation type depends on the temperature profile during the exact hours precipitation is actually falling, not on a dry morning low hours earlier. When Arkansas starts dry at 27°F at sunrise but warms cleanly into the upper 40s before afternoon rain arrives, both air and pavement warm above freezing and precipitation falls strictly as plain liquid rain.",
+    ),
+    (
+        "How do Dual-Polarization 3D ZDR Column Depth, R(A) specific attenuation QPE, and ProbSevere v3 improve live Arkansas storm warnings?",
+        "A tall 3D ZDR column extending well above the freezing level detects a rapidly strengthening storm updraft 10 to 20 minutes before large hail reaches the ground or low-level rotation tightens. Specific-attenuation R(A) rainfall estimation remains immune to radar calibration drift and hail contamination during Arkansas flash floods, while NOAA CIMSS ProbSevere v3 fuses satellite, lightning, and Dual-Pol radar into objective storm-intensification probabilities paired with real-time 7-WFO ground reports.",
+    ),
+    (
+        "Why does Heeler Weather Network monitor 7 bordering NWS Weather Forecast Offices (LZK, TSA, MEG, SHV, JAN, SGF, PAH) for Arkansas?",
+        "Arkansas and its 50-mile border buffer span seven National Weather Service County Warning Areas: Little Rock (LZK) across central, north, and south AR; Tulsa (TSA) in NW AR; Memphis (MEG) in the East/Northeast Delta; Shreveport (SHV) in SW AR; Jackson (JAN) in SE AR; Springfield (SGF) along the north Ozark border; and Paducah (PAH) across the far northeast Missouri Bootheel/Kentucky border. Tracking all 7 WFOs ensures zero coverage blind spots for alerts, AFDs, and local storm reports.",
+    ),
+    (
+        "How does Arkansas ML-MOS v5.1 Seasonal Mondrian CQR-r with online Adaptive Conformal Inference (ACI) improve forecast temperature ranges?",
+        "ML-MOS v5.1 calibrates daily highs, lows, and hourly temperatures using LightGBM residual models grouped by Arkansas season and regime (Mondrian conformal quantile regression), producing realistic narrow ranges on calm high-confidence days and wider honest ranges across strong fronts. Online Adaptive Conformal Inference (ACI) continuously tracks recent Arkansas ASOS verification errors so target range coverage stays tightly calibrated as weather regimes shift.",
+    ),
+    (
+        "How do BoM RMM vs ROMI MJO indices and Karpechko 100/150 hPa Polar Cap Heights improve Arkansas Days 8–14 and subseasonal forecasts?",
+        "The Bureau of Meteorology RMM index tracks active tropical MJO convection (with Phases 8 and 1 often reinforcing colder Arkansas troughs in winter and Phases 4–6 leaning milder), while ROMI provides a smoother outgoing-longwave cross-check. In the stratosphere, monitoring Karpechko 100 hPa and 150 hPa Polar Cap Height (PCH) anomalies verifies whether a 10 hPa Sudden Stratospheric Warming is actually coupling downward into the troposphere to drive negative AO/NAO Arctic outbreaks into Arkansas 1 to 3 weeks later.",
+    ),
+    (
+        "How does Heeler blend NOAA NMME with ECMWF EC46 and SEAS5 for Arkansas 1-Month and 3-Month seasonal outlooks?",
+        "For the 1-Month rolling 30-day outlook, Heeler blends hindcast-debiased 5-model NOAA NMME (55%) with 51-member ECMWF EC46 (45%, weighting EC46 more heavily in Weeks 1–2 for synoptic skill and 50/50 in Weeks 3–4). For the 3-Month seasonal outlook, Heeler blends NOAA NMME (75%) with ECMWF SEAS5 (25%) to eliminate raw coupled-model climate drift, compared side-by-side against Official NOAA CPC calendar outlooks and ENSO ONI.",
+    ),
+    (
+        "What does 'High-End (1-in-10)' snow mean in Arkansas Days 6–14 long-range ensembles?",
+        "High-End (1-in-10) represents the 90th-percentile (p90) tail across ensemble members—meaning 9 out of 10 runs show less snow than that ceiling. At Days 6–14 it illustrates upper-tail risk if storm track and cold air align perfectly, and must NEVER be presented as a most-likely or deterministic Arkansas snow total.",
+    ),
+    (
+        "Which major Interstate and US highway corridors actually run through Arkansas for severe weather and travel briefings?",
+        "Major Arkansas highways include I-40 (Fort Smith, Russellville, Conway, Little Rock, Brinkley, West Memphis), I-30 (Texarkana, Hope, Arkadelphia, Benton, Little Rock), I-49 (Texarkana and Northwest Arkansas from Fort Smith through Fayetteville, Springdale, Rogers, and Bentonville), I-55 (West Memphis to Blytheville), I-530 (Little Rock to Pine Bluff), US-67/167 (Jacksonville, Cabot, Beebe, Searcy, Newport, Walnut Ridge), US-65 (Harrison, Conway, Pine Bluff, Lake Village), US-412, US-71, and US-63. Interstate 35 (I-35) does NOT pass through Arkansas—it runs through Oklahoma and Texas—so never reference I-35 as an Arkansas storm corridor.",
+    ),
+    (
+        "How should Heeler frame an OBSERVED Tornado Warning, PDS Tornado Warning, or DESTRUCTIVE Severe Thunderstorm Warning for Arkansas families?",
+        "Always lead immediately with WHAT TO DO NOW in plain English: move to an interior room on the lowest floor of a sturdy building away from windows (and away from mobile homes/vehicles). Translate NWS impact tags clearly—OBSERVED means a tornado is confirmed on the ground or spotted by radar debris, PDS means a particularly dangerous life-threatening tornado, and DESTRUCTIVE severe thunderstorm means 80+ mph winds or baseball-size hail capable of severe structural damage—and always pair guidance with NOAA Weather Radio and official NWS alerts.",
+    ),
+    (
+        "Why do Heeler's Day 1–8 severe probability maps apply 25-mile mesoscale spatial smoothing?",
+        "Official NOAA SPC severe probabilities are defined as the probability of a severe hazard occurring within 25 miles of a point. Applying 25-mile (~38 km) Gaussian mesoscale smoothing across Heeler's Day 1–8 severe grids matches SPC's physical neighborhood definition and eliminates artificial pixel jumps or checkerboard cliffs between neighboring Arkansas counties.",
+    ),
+    (
+        "What happens when an external model feed like ECMWF EC46 or Open-Meteo is temporarily rate-limited in Heeler's seasonal or long-range ensemble?",
+        "Heeler automatically serves the remaining verified feeds (such as hindcast-debiased NOAA NMME on seasonal outlooks, or direct AWS S3 NOAA GEFS/EAGLE AI-GEFS and ECMWF AIFS-ENS) and shortens the cache TTL to retry the missing feed promptly. In AI briefings, strictly cite only the models actually listed in the verified facts and never claim a missing model contributed to that run.",
     ),
 ]
 
@@ -1377,6 +1703,7 @@ def parse_clean_afds() -> list[dict[str, str]]:
         "AFDSHV": "NWS Shreveport (Southwest AR)",
         "AFDJAN": "NWS Jackson (Southeast AR)",
         "AFDSGF": "NWS Springfield (North AR / Ozark Border)",
+        "AFDPAH": "NWS Paducah (Far Northeast AR Border)",
     }
     out = []
     seen_hashes = set()
@@ -1396,12 +1723,11 @@ def parse_clean_afds() -> list[dict[str, str]]:
             )
             if not km_m or not syn_m:
                 continue
-            key_msg = trim_complete_sentences(clean_nws_prose(km_m.group(1)), max_sents=3, max_chars=420)
-            short_term = clean_nws_prose(syn_m.group(1))[:1150]
+            key_msg = trim_complete_sentences(clean_nws_prose(km_m.group(1), plain_units=True), max_sents=3, max_chars=420)
+            short_term = clean_nws_prose(syn_m.group(1), plain_units=False)[:1150]
             if len(short_term) < 280 or len(key_msg) < 100:
                 continue
-            # Reject WMO boilerplate or near-verbatim copy-paste
-            if re.search(r"\b(?:FXUS|WWUS|KV[A-Z]{2}|Updated at|Issued at)\b", key_msg, re.I):
+            if re.search(r"\b(?:FXUS|WWUS|KV[A-Z]{2}|Updated at|Issued at|I-35|J/kg|\d+\s*kts?)\b", key_msg, re.I):
                 continue
             if key_msg[:80].lower() in short_term.lower():
                 continue
@@ -1410,7 +1736,6 @@ def parse_clean_afds() -> list[dict[str, str]]:
                 continue
             seen_hashes.add(h)
             picked_file.append({"wfo": wfo_name, "short": short_term, "summary": key_msg})
-        # Cap per file so all 6 WFOs and seasons are evenly balanced (~220 total)
         if len(picked_file) > 10:
             step = max(1, len(picked_file) // 10)
             picked_file = picked_file[::step][:10]
@@ -1434,9 +1759,11 @@ def parse_clean_mds() -> list[dict[str, str]]:
             if not sum_m or not disc_m:
                 continue
             concerning = clean_nws_prose(conc_m.group(1))[:140] if conc_m else "Severe Weather Potential"
-            summary = trim_complete_sentences(clean_nws_prose(sum_m.group(1)), max_sents=3, max_chars=420)
-            discussion = clean_nws_prose(disc_m.group(1))[:1100]
+            summary = trim_complete_sentences(clean_nws_prose(sum_m.group(1), plain_units=True), max_sents=3, max_chars=420)
+            discussion = clean_nws_prose(disc_m.group(1), plain_units=False)[:1100]
             if len(summary) < 80 or len(discussion) < 220:
+                continue
+            if re.search(r"\b(?:I-35|J/kg|\d+\s*kts?|SRH|CIG[123]|MRGL|SLGT|ENH|MDT)\b", summary, re.I):
                 continue
             if summary[:70].lower() in discussion.lower():
                 continue
@@ -1476,8 +1803,51 @@ def verify_token_lengths(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return kept
 
 
+def audit_v5_hygiene(rows: list[dict[str, Any]]) -> None:
+    """Hard gate: zero stale v3/0-3/I-35/raw-unit contamination in v5 assistant outputs!"""
+    public_tasks = {"home_json", "long_range_json", "severe_d13", "severe_ext", "precip", "seasonal", "space_weather", "facebook"}
+    issues: list[str] = []
+    for idx, r in enumerate(rows):
+        task = r["task"]
+        asst = r["messages"][-1]["content"]
+        usr = r["messages"][1]["content"]
+        if re.search(r"ML-MOS\s*v3\b", asst, re.I) or re.search(r"ML-MOS\s*v3\b", usr, re.I):
+            issues.append(f"row {idx} ({task}): stale ML-MOS v3")
+        if re.search(r"Intensity\s+\d/3\b", asst, re.I) or re.search(r"Intensity\s+\d/3\b", usr, re.I):
+            issues.append(f"row {idx} ({task}): retired 0-3 intensity scale")
+        if re.search(r"\bI-35\b", asst) and not re.search(r"does not pass through arkansas|never.*I-35|out-of-state.*I-35|not in arkansas", asst, re.I):
+            issues.append(f"row {idx} ({task}): unguarded I-35 in assistant output")
+        if task in public_tasks:
+            for label, pat in [
+                ("raw J/kg", r"\bJ/kg\b"),
+                ("raw kt", r"\b\d+\s*kts?\b"),
+                ("raw SRH", r"\bSRH\b"),
+                ("raw UH>75", r"\bUH\s*>\s*\d+"),
+                ("raw dBZ", r"\bdBZ\b"),
+                ("raw SPC code", r"\b(?:MRGL|SLGT|ENH|MDT)\b"),
+                ("raw CIG", r"\bCIG[123]\b"),
+                ("raw Hatched", r"\bHatched\b"),
+            ]:
+                if re.search(pat, asst):
+                    issues.append(f"row {idx} ({task}): {label} in public assistant output -> {asst[:120]!r}")
+        if task == "facebook":
+            for label, pat in [
+                ("NEXRAD in FB", r"\bNEXRAD\b"),
+                ("HSLC in FB", r"\bHSLC\b"),
+                ("Severe ML v4 in FB", r"Severe ML v\d"),
+                ("ML-MOS in FB", r"ML-MOS"),
+            ]:
+                if re.search(pat, asst, re.I):
+                    issues.append(f"row {idx} (facebook): {label}")
+    if issues:
+        for msg in issues[:25]:
+            print("  [HYGIENE FAIL]", msg)
+        raise AssertionError(f"v5 hygiene audit failed with {len(issues)} issue(s)!")
+    print(f"v5 hygiene audit PASSED cleanly across all {len(rows)} rows (0 ML-MOS v3, 0 0-3 scale, 0 I-35, 0 raw units/codes in public outputs)!")
+
+
 def main() -> None:
-    rng = random.Random(20261220)
+    rng = random.Random(20261221)
     all_rows: list[dict[str, Any]] = []
 
     all_rows.extend(build_home_json_examples(rng))
@@ -1489,8 +1859,9 @@ def main() -> None:
     all_rows.extend(build_space_weather_examples(rng))
     all_rows.extend(build_facebook_examples(rng))
 
-    # Playbooks (all 42 curated playbooks x 3 distinct Q&A phrasings, grouped by playbook so train/eval never leak!)
+    # All 50 curated playbooks x 3 distinct Q&A phrasings (grouped by playbook so train/eval never leak!)
     playbooks = json.loads(PLAYBOOKS_PATH.read_text(encoding="utf-8"))
+    assert len(playbooks) >= 50, f"Expected >=50 playbooks, got {len(playbooks)}"
     for pi, pb in enumerate(playbooks):
         for q in (
             f"Explain the operational Arkansas meteorology behind {pb['topic']}.",
@@ -1502,7 +1873,7 @@ def main() -> None:
     for qi, (q, a) in enumerate(GOLD_RAOB_QA):
         all_rows.append(make_row(f"raob_{qi}", "raob_qa", DEFAULT_SYSTEM_PROMPT, q, a))
 
-    # Clean real-world 6-WFO AFD & SPC MD comprehension (ZERO verbatim copy-paste!)
+    # Clean real-world 7-WFO AFD & SPC MD comprehension (ZERO verbatim copy-paste, plain English units!)
     for ai, a in enumerate(parse_clean_afds()):
         user_p = (
             f"You are an Arkansas meteorologist ({a['wfo']}). Read this technical synoptic discussion "
@@ -1517,10 +1888,10 @@ def main() -> None:
             f"({md['concerning']}) and provide a concise plain-English summary of the storm threat and safety action:\n\n"
             f"{md['discussion']}"
         )
-        ans = f"{md['summary']} Monitor local NEXRAD radar closely and follow official National Weather Service warnings immediately if a warning is issued for your area."
+        ans = f"{md['summary']} Monitor live Arkansas radar closely and follow official National Weather Service warnings immediately if a warning is issued for your area."
         all_rows.append(make_row(f"md_{mi}", "spc_md", DEFAULT_SYSTEM_PROMPT, user_p, ans))
 
-    # Deduplicate by exact user-prompt hash before grouping so 0.0% prompt leakage is mathematically guaranteed
+    # Deduplicate by exact user-prompt hash before grouping so 0.0% prompt leakage is guaranteed
     uniq_rows: list[dict[str, Any]] = []
     seen_ua = set()
     for r in all_rows:
@@ -1529,6 +1900,7 @@ def main() -> None:
             seen_ua.add(sig)
             uniq_rows.append(r)
 
+    audit_v5_hygiene(uniq_rows)
     uniq_rows = verify_token_lengths(uniq_rows)
 
     # Group-stratified train/eval split (90% train / 10% eval) -> GUARANTEED 0.0% leakage across groups!
@@ -1557,7 +1929,6 @@ def main() -> None:
     rng.shuffle(train_rows)
     rng.shuffle(eval_rows)
 
-    # Verify 0.0% user-prompt or assistant-response overlap between train and eval
     train_u = {r["messages"][1]["content"] for r in train_rows}
     eval_u = {r["messages"][1]["content"] for r in eval_rows}
     overlap_u = len(train_u & eval_u)
@@ -1571,7 +1942,7 @@ def main() -> None:
         for r in eval_rows:
             f.write(json.dumps({"messages": r["messages"]}, ensure_ascii=False) + "\n")
 
-    print(f"Saved clean v4 dataset: train={len(train_rows)}, eval={len(eval_rows)}, prompt_leakage=0.0%")
+    print(f"Saved clean v5 dataset: train={len(train_rows)}, eval={len(eval_rows)}, prompt_leakage=0.0%")
 
 
 if __name__ == "__main__":
