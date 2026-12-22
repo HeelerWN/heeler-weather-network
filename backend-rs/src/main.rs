@@ -5412,12 +5412,16 @@ async fn build_independent_day13_severe_points(
             None => calc_sherbs3,
         };
 
-        // Strictly LOCAL 0-1 km SRH (never smear a statewide peak 200 miles into quiet corners of AR!)
+        // Strictly LOCAL + COINCIDENT 0-1 km SRH:
+        // When 3 km HRRR covers a city, require coincident warm-sector instability (`mlcape_jkg >= 100` or `stp >= 0.15`)
+        // so daytime elevated warm-front SRH on the stable cold side (`MLCAPE = 0–10`) NEVER mixes with overnight
+        // global CAPE 12 hours later to inflate north-central/northeast AR into false 5% tornado zones!
         let local_srh01 = if day == 1 {
-            hrrr_city
-                .map(|c| c.srh_0_1km)
-                .filter(|&v| v > 0)
-                .or(obs_srh_0_1km)
+            match hrrr_city {
+                Some(c) if c.srh_0_1km > 0 && (c.mlcape_jkg >= 100 || c.stp >= 0.15) => Some(c.srh_0_1km),
+                Some(_) => None,
+                None => obs_srh_0_1km,
+            }
         } else {
             None
         };
