@@ -850,26 +850,59 @@ function drawArkansasSnowCanvas(
   const pVal = points.map(getVal);
   const nPts = points.length;
 
-  // 1. Compute smooth IDW scalar field on a 110×88 grid, then bilinearly upscale to 440×352 for crisp NWS contour bands
+  // 1. Compute C1 compact-support local Modified Shepard KNN (K=7) scalar field on 110×88 grid, then upscale to 440×352
   const gw = 110;
   const gh = 88;
   const coarse = new Float32Array(gw * gh);
+  const kNN = 7;
+  const useLocal = nPts > kNN;
+  const topD2 = new Float64Array(kNN + 1);
+  const topIdx = new Int32Array(kNN + 1);
   for (let gy = 0; gy < gh; gy++) {
     const lat = mercYToLat(mercNorth - ((gy + 0.5) / gh) * mercSpan);
     for (let gx = 0; gx < gw; gx++) {
       const lon = minLon + ((gx + 0.5) / gw) * (maxLon - minLon);
       let wSum = 0;
       let vSum = 0;
-      for (let i = 0; i < nPts; i++) {
-        const dLat = lat - pLat[i];
-        const dLon = (lon - pLon[i]) * cosLat;
-        const d2 = dLat * dLat + dLon * dLon;
-        // Soft regularization kernel (0.045 deg^2 ≈ 14 mi) prevents sharp bullseyes around individual cities
-        const w = 1 / Math.pow(d2 + 0.045, 1.45);
-        wSum += w;
-        vSum += w * pVal[i];
+      if (useLocal) {
+        topD2.fill(Infinity);
+        for (let i = 0; i < nPts; i++) {
+          const dLat = lat - pLat[i];
+          const dLon = (lon - pLon[i]) * cosLat;
+          const d2 = dLat * dLat + dLon * dLon;
+          if (d2 < topD2[kNN]) {
+            let pos = kNN;
+            while (pos > 0 && d2 < topD2[pos - 1]) {
+              topD2[pos] = topD2[pos - 1];
+              topIdx[pos] = topIdx[pos - 1];
+              pos--;
+            }
+            topD2[pos] = d2;
+            topIdx[pos] = i;
+          }
+        }
+        const rCut = Math.max(Math.sqrt(topD2[kNN]), 1e-6);
+        for (let j = 0; j < kNN; j++) {
+          const d2 = topD2[j];
+          const idx = topIdx[j];
+          const tTap = Math.max(0, 1 - Math.sqrt(d2) / rCut);
+          const w = (tTap * tTap) / Math.pow(d2 + 0.045, 1.45);
+          wSum += w;
+          vSum += w * pVal[idx];
+        }
+        coarse[gy * gw + gx] = wSum > 1e-12 ? vSum / wSum : pVal[topIdx[0]];
+      } else {
+        for (let i = 0; i < nPts; i++) {
+          const dLat = lat - pLat[i];
+          const dLon = (lon - pLon[i]) * cosLat;
+          const d2 = dLat * dLat + dLon * dLon;
+          // Soft regularization kernel (0.045 deg^2 ≈ 14 mi) prevents sharp bullseyes around individual cities
+          const w = 1 / Math.pow(d2 + 0.045, 1.45);
+          wSum += w;
+          vSum += w * pVal[i];
+        }
+        coarse[gy * gw + gx] = wSum > 0 ? vSum / wSum : 0;
       }
-      coarse[gy * gw + gx] = wSum > 0 ? vSum / wSum : 0;
     }
   }
 

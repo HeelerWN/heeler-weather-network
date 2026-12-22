@@ -659,11 +659,16 @@ function buildDay13HazardContourUrl(
   const pSig = points.map(getSig);
   const nPts = points.length;
 
-  // 1. Tight-kernel smooth IDW scalar fields (136×108 across wide full-bleed envelope) in exact Web Mercator Y
+  // 1. C1 compact-support local Modified Shepard KNN (K=7 nearest stations, smooth zero-slope taper at d=R_8)
+  //    Prevents 40+ distant Arkansas cities from outvoting border 0% stations and wrapping fake contours behind them!
   const gw = 136;
   const gh = 108;
   const grid = new Float32Array(gw * gh);
   const sigGrid = new Float32Array(gw * gh);
+  const kNN = 7;
+  const useLocal = nPts > kNN;
+  const topD2 = new Float64Array(kNN + 1);
+  const topIdx = new Int32Array(kNN + 1);
   for (let gy = 0; gy < gh; gy++) {
     const lat = mercYToLat(mercNorth - ((gy + 0.5) / gh) * mercSpan);
     for (let gx = 0; gx < gw; gx++) {
@@ -671,17 +676,48 @@ function buildDay13HazardContourUrl(
       let wSum = 0;
       let vSum = 0;
       let iSum = 0;
-      for (let i = 0; i < nPts; i++) {
-        const dLat = lat - pLat[i];
-        const dLon = (lon - pLon[i]) * cosLat;
-        const d2 = dLat * dLat + dLon * dLon;
-        const w = 1 / Math.pow(d2 + 0.030, 1.75);
-        wSum += w;
-        vSum += w * pVal[i];
-        iSum += w * pSig[i];
+      if (useLocal) {
+        topD2.fill(Infinity);
+        for (let i = 0; i < nPts; i++) {
+          const dLat = lat - pLat[i];
+          const dLon = (lon - pLon[i]) * cosLat;
+          const d2 = dLat * dLat + dLon * dLon;
+          if (d2 < topD2[kNN]) {
+            let pos = kNN;
+            while (pos > 0 && d2 < topD2[pos - 1]) {
+              topD2[pos] = topD2[pos - 1];
+              topIdx[pos] = topIdx[pos - 1];
+              pos--;
+            }
+            topD2[pos] = d2;
+            topIdx[pos] = i;
+          }
+        }
+        const rCut = Math.max(Math.sqrt(topD2[kNN]), 1e-6);
+        for (let j = 0; j < kNN; j++) {
+          const d2 = topD2[j];
+          const idx = topIdx[j];
+          const tTap = Math.max(0, 1 - Math.sqrt(d2) / rCut);
+          const w = (tTap * tTap) / Math.pow(d2 + 0.030, 1.75);
+          wSum += w;
+          vSum += w * pVal[idx];
+          iSum += w * pSig[idx];
+        }
+        grid[gy * gw + gx] = wSum > 1e-12 ? vSum / wSum : pVal[topIdx[0]];
+        sigGrid[gy * gw + gx] = wSum > 1e-12 ? iSum / wSum : pSig[topIdx[0]];
+      } else {
+        for (let i = 0; i < nPts; i++) {
+          const dLat = lat - pLat[i];
+          const dLon = (lon - pLon[i]) * cosLat;
+          const d2 = dLat * dLat + dLon * dLon;
+          const w = 1 / Math.pow(d2 + 0.030, 1.75);
+          wSum += w;
+          vSum += w * pVal[i];
+          iSum += w * pSig[i];
+        }
+        grid[gy * gw + gx] = wSum > 0 ? vSum / wSum : 0;
+        sigGrid[gy * gw + gx] = wSum > 0 ? iSum / wSum : 0;
       }
-      grid[gy * gw + gx] = wSum > 0 ? vSum / wSum : 0;
-      sigGrid[gy * gw + gx] = wSum > 0 ? iSum / wSum : 0;
     }
   }
 
@@ -1314,25 +1350,59 @@ function buildExtendedModelContourUrl(
   const pVal = points.map(getVal);
   const nPts = points.length;
 
-  // 1. Tight-kernel smooth IDW scalar field (124×98 across wide full-bleed envelope) in exact Web Mercator Y
+  // 1. C1 compact-support local Modified Shepard KNN (K=7 nearest stations, smooth zero-slope taper at d=R_8)
+  //    Eliminates distant-point wrap-around holes outside the border buffer while staying crease-free!
   const gw = 124;
   const gh = 98;
   const grid = new Float32Array(gw * gh);
+  const kNN = 7;
+  const useLocal = nPts > kNN;
+  const topD2 = new Float64Array(kNN + 1);
+  const topIdx = new Int32Array(kNN + 1);
   for (let gy = 0; gy < gh; gy++) {
     const lat = mercYToLat(mercNorth - ((gy + 0.5) / gh) * mercSpan);
     for (let gx = 0; gx < gw; gx++) {
       const lon = minLon + ((gx + 0.5) / gw) * (maxLon - minLon);
       let wSum = 0;
       let vSum = 0;
-      for (let i = 0; i < nPts; i++) {
-        const dLat = lat - pLat[i];
-        const dLon = (lon - pLon[i]) * cosLat;
-        const d2 = dLat * dLat + dLon * dLon;
-        const w = 1 / Math.pow(d2 + 0.024, 1.75);
-        wSum += w;
-        vSum += w * pVal[i];
+      if (useLocal) {
+        topD2.fill(Infinity);
+        for (let i = 0; i < nPts; i++) {
+          const dLat = lat - pLat[i];
+          const dLon = (lon - pLon[i]) * cosLat;
+          const d2 = dLat * dLat + dLon * dLon;
+          if (d2 < topD2[kNN]) {
+            let pos = kNN;
+            while (pos > 0 && d2 < topD2[pos - 1]) {
+              topD2[pos] = topD2[pos - 1];
+              topIdx[pos] = topIdx[pos - 1];
+              pos--;
+            }
+            topD2[pos] = d2;
+            topIdx[pos] = i;
+          }
+        }
+        const rCut = Math.max(Math.sqrt(topD2[kNN]), 1e-6);
+        for (let j = 0; j < kNN; j++) {
+          const d2 = topD2[j];
+          const idx = topIdx[j];
+          const tTap = Math.max(0, 1 - Math.sqrt(d2) / rCut);
+          const w = (tTap * tTap) / Math.pow(d2 + 0.024, 1.75);
+          wSum += w;
+          vSum += w * pVal[idx];
+        }
+        grid[gy * gw + gx] = wSum > 1e-12 ? vSum / wSum : pVal[topIdx[0]];
+      } else {
+        for (let i = 0; i < nPts; i++) {
+          const dLat = lat - pLat[i];
+          const dLon = (lon - pLon[i]) * cosLat;
+          const d2 = dLat * dLat + dLon * dLon;
+          const w = 1 / Math.pow(d2 + 0.024, 1.75);
+          wSum += w;
+          vSum += w * pVal[i];
+        }
+        grid[gy * gw + gx] = wSum > 0 ? vSum / wSum : 0;
       }
-      grid[gy * gw + gx] = wSum > 0 ? vSum / wSum : 0;
     }
   }
 

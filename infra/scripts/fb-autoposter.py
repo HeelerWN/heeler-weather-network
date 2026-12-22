@@ -893,9 +893,31 @@ def draw_ensemble_idw_layer(
 
     dx = gx[:, :, None] - px_pts[None, None, :, 0]
     dy = gy[:, :, None] - px_pts[None, None, :, 1]
-    dist2 = dx * dx + dy * dy + 160.0
-    w = 1.0 / (dist2 ** 1.45)
-    grid_lo = (np.sum(w * vals[None, None, :], axis=2) / np.sum(w, axis=2)).astype(np.float32)
+    d2_raw = dx * dx + dy * dy
+    n_pts = px_pts.shape[0]
+    k_nn = 7
+    if n_pts > k_nn:
+        # C1 compact-support Modified Shepard on K=7 nearest stations (R = 8th-nearest distance)
+        # Prevents distant Arkansas cities from wrapping fake contours behind border 0% zones!
+        part_idx = np.argpartition(d2_raw, k_nn, axis=2)[:, :, : k_nn + 1]
+        part_d2 = np.take_along_axis(d2_raw, part_idx, axis=2)
+        order = np.argsort(part_d2, axis=2)
+        top_idx = np.take_along_axis(part_idx, order, axis=2)
+        top_d2 = np.take_along_axis(part_d2, order, axis=2)
+        r_cut = np.sqrt(np.maximum(top_d2[:, :, k_nn : k_nn + 1], 1e-6))
+        knn_d2 = top_d2[:, :, :k_nn]
+        knn_vals = vals[top_idx[:, :, :k_nn]]
+        t_tap = np.maximum(0.0, 1.0 - np.sqrt(knn_d2) / r_cut)
+        w = (t_tap * t_tap) / ((knn_d2 + 160.0) ** 1.45)
+        w_sum = np.sum(w, axis=2)
+        grid_lo = np.where(
+            w_sum > 1e-12,
+            np.sum(w * knn_vals, axis=2) / np.maximum(w_sum, 1e-12),
+            knn_vals[:, :, 0],
+        ).astype(np.float32)
+    else:
+        w = 1.0 / ((d2_raw + 160.0) ** 1.45)
+        grid_lo = (np.sum(w * vals[None, None, :], axis=2) / np.sum(w, axis=2)).astype(np.float32)
 
     # Convex IDW of quantized 5% points beside 0% border points always peaks slightly below 5.0 (e.g. 4.85),
     # so use the exact midpoint cutoff (2.6% for 5% steps, matching SeverePage.tsx) for rendering.
@@ -1169,9 +1191,31 @@ def draw_heeler_sig_contour(
 
     dx = gx[:, :, None] - px_pts[None, None, :, 0]
     dy = gy[:, :, None] - px_pts[None, None, :, 1]
-    dist2 = dx * dx + dy * dy + 160.0
-    w = 1.0 / (dist2 ** 1.45)
-    grid_lo = (np.sum(w * vals[None, None, :], axis=2) / np.sum(w, axis=2)).astype(np.float32)
+    d2_raw = dx * dx + dy * dy
+    n_pts = px_pts.shape[0]
+    k_nn = 7
+    if n_pts > k_nn:
+        # C1 compact-support Modified Shepard on K=7 nearest stations (R = 8th-nearest distance)
+        # Prevents distant Arkansas cities from wrapping fake contours behind border 0% zones!
+        part_idx = np.argpartition(d2_raw, k_nn, axis=2)[:, :, : k_nn + 1]
+        part_d2 = np.take_along_axis(d2_raw, part_idx, axis=2)
+        order = np.argsort(part_d2, axis=2)
+        top_idx = np.take_along_axis(part_idx, order, axis=2)
+        top_d2 = np.take_along_axis(part_d2, order, axis=2)
+        r_cut = np.sqrt(np.maximum(top_d2[:, :, k_nn : k_nn + 1], 1e-6))
+        knn_d2 = top_d2[:, :, :k_nn]
+        knn_vals = vals[top_idx[:, :, :k_nn]]
+        t_tap = np.maximum(0.0, 1.0 - np.sqrt(knn_d2) / r_cut)
+        w = (t_tap * t_tap) / ((knn_d2 + 160.0) ** 1.45)
+        w_sum = np.sum(w, axis=2)
+        grid_lo = np.where(
+            w_sum > 1e-12,
+            np.sum(w * knn_vals, axis=2) / np.maximum(w_sum, 1e-12),
+            knn_vals[:, :, 0],
+        ).astype(np.float32)
+    else:
+        w = 1.0 / ((d2_raw + 160.0) ** 1.45)
+        grid_lo = (np.sum(w * vals[None, None, :], axis=2) / np.sum(w, axis=2)).astype(np.float32)
     if float(np.max(grid_lo)) < threshold:
         return False
 
