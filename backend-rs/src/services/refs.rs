@@ -114,6 +114,35 @@ pub struct RefsCityMetrics {
     pub asnow3_d2: u8,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RefsConvectiveCity {
+    pub uh25: u8,
+    pub uh75: u8,
+    pub uh150: u8,
+    pub maxref50: u8,
+    pub cape1000: u8,
+    pub hlcy200: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RefsConvectiveDay {
+    pub date: String,
+    #[serde(default)]
+    pub hours_count: u8,
+    pub uh25_peak_pct: u8,
+    pub uh75_peak_pct: u8,
+    pub uh150_peak_pct: u8,
+    pub top_city: Option<String>,
+    pub maxref50_peak_pct: u8,
+    pub ltng_peak_pct: u8,
+    pub cape1000_peak_pct: u8,
+    pub cape2000_peak_pct: u8,
+    pub hlcy200_peak_pct: u8,
+    pub overlay_url: Option<String>,
+    #[serde(default)]
+    pub cities: HashMap<String, RefsConvectiveCity>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Refs3kmSnapshot {
     pub cycle_id: String,
@@ -121,6 +150,12 @@ pub struct Refs3kmSnapshot {
     pub members: u8,
     pub resolution_km: u8,
     pub has_day2: bool,
+    #[serde(default)]
+    pub d1_date: Option<String>,
+    #[serde(default)]
+    pub d2_date: Option<String>,
+    #[serde(default)]
+    pub severe_by_date: HashMap<String, RefsConvectiveDay>,
     pub generated_at: String,
     pub elapsed_ms: u64,
     pub records_decoded: usize,
@@ -177,6 +212,153 @@ pub struct RefsPrecipSummary {
 }
 
 impl Refs3kmSnapshot {
+    /// Looks up exact SPC 12Z–12Z convective-date REFS city severe metrics when `severe_by_date` is present
+    /// (preventing 00Z/06Z/12Z/18Z cycle-hour shifts from dumping Day 1 evening supercells onto Day 2!).
+    pub fn city_severe_for_date(&self, city_id: &str, date_iso: &str, day: u8) -> Option<RefsConvectiveCity> {
+        if !self.severe_by_date.is_empty() {
+            return self
+                .severe_by_date
+                .get(date_iso)
+                .and_then(|d| d.cities.get(city_id))
+                .cloned();
+        }
+        let cm = self.cities.get(city_id)?;
+        match day {
+            1 => Some(RefsConvectiveCity {
+                uh25: cm.uh25_d1,
+                uh75: cm.uh75_d1,
+                uh150: cm.uh150_d1,
+                maxref50: cm.maxref50_d1,
+                cape1000: cm.cape1000_d1,
+                hlcy200: cm.hlcy200_d1,
+            }),
+            2 if self.has_day2 => Some(RefsConvectiveCity {
+                uh25: cm.uh25_d2,
+                uh75: cm.uh75_d2,
+                uh150: cm.uh150_d2,
+                maxref50: cm.maxref50_d2,
+                cape1000: cm.cape1000_d2,
+                hlcy200: cm.hlcy200_d2,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn has_severe_for_date(&self, date_iso: &str, day: u8) -> bool {
+        if !self.severe_by_date.is_empty() {
+            return self
+                .severe_by_date
+                .get(date_iso)
+                .map(|d| d.hours_count >= 2 || !d.cities.is_empty())
+                .unwrap_or(false);
+        }
+        day == 1 || (day == 2 && self.has_day2)
+    }
+
+    pub fn severe_summary_for_date(&self, date_iso: &str, day: u8) -> Option<RefsSevereSummary> {
+        if day == 0 || day > 2 {
+            return None;
+        }
+        if !self.severe_by_date.is_empty() {
+            let cd = self.severe_by_date.get(date_iso)?;
+            let loc_tag = cd
+                .top_city
+                .as_ref()
+                .map(|c| format!(" (highest near {})", c))
+                .unwrap_or_default();
+            let status_note = Self::build_status_note(
+                cd.uh25_peak_pct,
+                cd.uh75_peak_pct,
+                cd.uh150_peak_pct,
+                cd.maxref50_peak_pct,
+                cd.hlcy200_peak_pct,
+                cd.cape1000_peak_pct,
+                &loc_tag,
+            );
+            return Some(RefsSevereSummary {
+                cycle_label: self.cycle_label.clone(),
+                members: self.members,
+                resolution_km: self.resolution_km,
+                day,
+                uh25_peak_pct: cd.uh25_peak_pct,
+                uh75_peak_pct: cd.uh75_peak_pct,
+                uh150_peak_pct: cd.uh150_peak_pct,
+                top_city: cd.top_city.clone(),
+                maxref50_peak_pct: cd.maxref50_peak_pct,
+                ltng_peak_pct: cd.ltng_peak_pct,
+                cape1000_peak_pct: cd.cape1000_peak_pct,
+                cape2000_peak_pct: cd.cape2000_peak_pct,
+                hlcy200_peak_pct: cd.hlcy200_peak_pct,
+                overlay_url: cd.overlay_url.clone(),
+                bounds: self.bounds,
+                status_note,
+            });
+        }
+        self.severe_summary(day)
+    }
+
+    pub fn ai_severe_facts_for_date(&self, date_iso: &str, day: u8) -> Option<String> {
+        let s = self.severe_summary_for_date(date_iso, day)?;
+        Some(format!(
+            "Native 3km NOAA REFS ({}-member, {}): Day {} ({}) AR peak rotating updraft probabilities: {}% exceed UH 25, {}% exceed UH 75, {}% exceed UH 150{}; {}% exceed 50 dBZ storm cores; {}% exceed 1000 J/kg CAPE ({}% exceed 2000 J/kg); {}% of members exceed 200 m²/s² 0-3km helicity. Summary: {}",
+            s.members,
+            s.cycle_label,
+            day,
+            date_iso,
+            s.uh25_peak_pct,
+            s.uh75_peak_pct,
+            s.uh150_peak_pct,
+            s.top_city
+                .as_ref()
+                .map(|c| format!(" near {}", c))
+                .unwrap_or_default(),
+            s.maxref50_peak_pct,
+            s.cape1000_peak_pct,
+            s.cape2000_peak_pct,
+            s.hlcy200_peak_pct,
+            s.status_note
+        ))
+    }
+
+    fn build_status_note(
+        uh25: u8,
+        uh75: u8,
+        uh150: u8,
+        maxref50: u8,
+        hlcy200: u8,
+        cape1000: u8,
+        loc_tag: &str,
+    ) -> String {
+        if uh150 >= 10 || uh75 >= 20 {
+            format!(
+                "Active high-resolution supercell rotation corridor across Arkansas: {}% chance of strong rotating storms ({}% intense supercell signal){}.",
+                uh75, uh150, loc_tag
+            )
+        } else if uh25 >= 10 {
+            format!(
+                "Isolated to scattered rotating storm cores signaled: {}% chance of rotating updrafts and {}% chance of heavy storm/hail cores{}.",
+                uh25, maxref50, loc_tag
+            )
+        } else if uh25 > 0 || uh75 > 0 || uh150 > 0 {
+            format!(
+                "Low-probability rotating storm signal across Arkansas: {}% chance of isolated rotating storms ({}% strong supercells){}.",
+                uh25, uh75, loc_tag
+            )
+        } else if maxref50 >= 25 {
+            format!(
+                "Strong thunderstorm cores signaled ({}% heavy core chance), with 0% organized rotating supercell tracks across Arkansas.",
+                maxref50
+            )
+        } else if hlcy200 >= 50 && cape1000 < 10 {
+            format!(
+                "Strong low-level wind shear ({}% chance of strong spin), but insufficient storm fuel ({}% chance of strong instability) — 0% rotating storm tracks across Arkansas.",
+                hlcy200, cape1000
+            )
+        } else {
+            "Quiet high-resolution storm-scale guidance: 0% rotating supercell tracks across Arkansas.".into()
+        }
+    }
+
     pub fn severe_summary(&self, day: u8) -> Option<RefsSevereSummary> {
         if day == 0 || day > 2 || (day == 2 && !self.has_day2) {
             return None;
@@ -568,6 +750,9 @@ mod tests {
             members: 14,
             resolution_km: 3,
             has_day2: true,
+            d1_date: None,
+            d2_date: None,
+            severe_by_date: HashMap::new(),
             generated_at: "2026-12-16T05:30:00Z".into(),
             elapsed_ms: 4200,
             records_decoded: 121,

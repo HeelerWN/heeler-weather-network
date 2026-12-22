@@ -6,7 +6,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SpcBundle {
     pub cat: Value,
     pub torn: Value,
@@ -819,15 +819,30 @@ pub fn parse_spc_extended_geojson(
     if let Some(feats) = raw.get("features").and_then(|v| v.as_array()) {
         for f in feats {
             let props = f.get("properties").and_then(|v| v.as_object());
-            // Reject expired polygons if EXPIRE_ISO is explicitly in the past (>1h grace)
-            if let Some(exp_str) = props
-                .and_then(|p| p.get("EXPIRE_ISO").or_else(|| p.get("expire_iso")))
+            // Reject expired polygons if EXPIRE_ISO or compact EXPIRE (YYYYMMDDHHMM) is in the past (>1h grace)
+            let parsed_exp: Option<chrono::DateTime<chrono::Utc>> = props
+                .and_then(|p| {
+                    p.get("EXPIRE_ISO")
+                        .or_else(|| p.get("expire_iso"))
+                        .or_else(|| p.get("EXPIRE"))
+                        .or_else(|| p.get("expire"))
+                })
                 .and_then(|v| v.as_str())
-            {
-                if let Ok(exp_dt) = chrono::DateTime::parse_from_rfc3339(exp_str) {
-                    if exp_dt.with_timezone(&chrono::Utc) < now_utc - chrono::Duration::hours(1) {
-                        continue;
+                .and_then(|s| {
+                    let s = s.trim();
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+                        Some(dt.with_timezone(&chrono::Utc))
+                    } else if s.len() >= 12 && s.as_bytes()[..12].iter().all(|b| b.is_ascii_digit()) {
+                        chrono::NaiveDateTime::parse_from_str(&s[..12], "%Y%m%d%H%M")
+                            .ok()
+                            .map(|ndt| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc))
+                    } else {
+                        None
                     }
+                });
+            if let Some(exp_utc) = parsed_exp {
+                if exp_utc < now_utc - chrono::Duration::hours(1) {
+                    continue;
                 }
             }
 

@@ -48,10 +48,10 @@ function severeProbColor(prob: number): string {
 }
 
 function severeProbRgb(prob: number, isTornado = false): [number, number, number, number] {
-  if (prob >= 62) return [232, 121, 249, 138]; // 65-90% bright orchid
-  if (prob >= 47) return [192, 38, 211, 130]; // 50-60% electric purple
-  if (prob >= 32) return [147, 51, 234, 122]; // 35-45% vivid violet
-  if (prob >= 17) return [99, 102, 241, 114]; // 20-30% electric indigo
+  if (prob >= 62.5) return [232, 121, 249, 138]; // 65-90% bright orchid
+  if (prob >= 47.5) return [192, 38, 211, 130]; // 50-60% electric purple
+  if (prob >= 32.5) return [147, 51, 234, 122]; // 35-45% vivid violet
+  if (prob >= 17.5) return [99, 102, 241, 114]; // 20-30% electric indigo
   if (prob >= 7.5) return [59, 130, 246, 106]; // 10-15% royal blue
   if (isTornado && prob < 3.5) return [103, 232, 249, 68]; // 2% light aqua-cyan
   return [6, 182, 212, 92]; // 5% cyan
@@ -148,10 +148,10 @@ function normalizeSpcFeatures(spcLayer: any, isTornado = false): NormalizedSpcFe
         : 1;
       const cigStyle =
         cigTier === 3
-          ? { tag: 'NWS Extreme Intensity (Tier 3)', hex: '#f472b6', rgb: [244, 114, 182] as [number, number, number] }
+          ? { tag: 'NWS Tier 3', hex: '#f472b6', rgb: [244, 114, 182] as [number, number, number] }
           : cigTier === 2
-          ? { tag: 'NWS High-End Intensity (Tier 2)', hex: '#fde047', rgb: [253, 224, 71] as [number, number, number] }
-          : { tag: 'NWS Stronger Storms (Tier 1)', hex: '#f8fafc', rgb: [248, 250, 252] as [number, number, number] };
+          ? { tag: 'NWS Tier 2', hex: '#fde047', rgb: [253, 224, 71] as [number, number, number] }
+          : { tag: 'NWS Tier 1', hex: '#f8fafc', rgb: [248, 250, 252] as [number, number, number] };
       out.push({
         dn: cigTier,
         label: cigStyle.tag,
@@ -165,11 +165,12 @@ function normalizeSpcFeatures(spcLayer: any, isTornado = false): NormalizedSpcFe
       continue;
     }
 
+    const cleanedNum = labelStr.replace(/%$/, '').trim();
     const inferredDn =
       rawDn > 0
         ? rawDn
-        : labelStr && !Number.isNaN(Number(labelStr))
-        ? Math.round(Number(labelStr) <= 1 ? Number(labelStr) * 100 : Number(labelStr))
+        : cleanedNum && !Number.isNaN(Number(cleanedNum))
+        ? Math.round(Number(cleanedNum) <= 1 ? Number(cleanedNum) * 100 : Number(cleanedNum))
         : 0;
     if (inferredDn <= 0) continue;
     const tier = spcTierStyle(inferredDn, isTornado);
@@ -216,77 +217,137 @@ function pointInPolygons(lon: number, lat: number, polygons: GeoPolygonCoords[])
   return false;
 }
 
-// Horizontal text boxes [lat, lonLeft, lonRight] for major Arkansas city labels (text extends right of dot)
-// so floating NWS & Heeler pills never sit on top of city names.
-const AR_MAJOR_LABEL_BOXES: [number, number, number][] = [
-  [34.75, -92.32, -91.42], // Little Rock
-  [35.09, -91.93, -91.38], // Beebe
-  [34.23, -92.03, -91.22], // Pine Bluff
-  [34.50, -93.08, -92.18], // Hot Springs
-  [35.28, -93.16, -92.22], // Russellville
-  [35.39, -94.42, -93.58], // Fort Smith
-  [36.06, -94.18, -93.26], // Fayetteville
-  [36.23, -93.13, -92.42], // Harrison
-  [35.84, -90.73, -89.95], // Jonesboro
-  [33.63, -91.82, -91.02], // Monticello
-  [33.21, -92.69, -91.95], // El Dorado
-  [33.44, -94.06, -93.28], // Texarkana
+// Exact 12 major Arkansas city label coordinates & names matching `ArkansasBaseMap.tsx::AR_REFERENCE_TOWNS`
+// so pixel-exact AABB collision detection keeps floating NWS & Heeler pills strictly clear of every city name on mobile & desktop!
+const AR_MAJOR_CITY_LABELS: [number, number, string][] = [
+  [34.7465, -92.2896, 'Little Rock'],
+  [35.0864, -91.9043, 'Beebe'],
+  [34.2284, -92.0032, 'Pine Bluff'],
+  [34.5037, -93.0552, 'Hot Springs'],
+  [35.2784, -93.1338, 'Russellville'],
+  [35.3859, -94.3985, 'Fort Smith'],
+  [36.0626, -94.1574, 'Fayetteville'],
+  [36.2298, -93.1077, 'Harrison'],
+  [35.8423, -90.7043, 'Jonesboro'],
+  [33.6290, -91.7910, 'Monticello'],
+  [33.2076, -92.6663, 'El Dorado'],
+  [33.4418, -94.0377, 'Texarkana'],
 ];
 
+interface PixelBox {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+function boxesOverlapArea(a: PixelBox, b: PixelBox, pad = 3): number {
+  const ox = Math.min(a.x1 + pad, b.x1) - Math.max(a.x0 - pad, b.x0);
+  const oy = Math.min(a.y1 + pad, b.y1) - Math.max(a.y0 - pad, b.y0);
+  return ox > 0 && oy > 0 ? ox * oy : 0;
+}
+
+function estimatePillSizePx(tag: string, isNarrow: boolean): { halfW: number; halfH: number } {
+  const charPx = isNarrow ? 5.8 : 6.4;
+  const w = Math.max(54, Math.ceil(tag.length * charPx) + 24);
+  const h = isNarrow ? 19 : 21;
+  return { halfW: w / 2, halfH: h / 2 };
+}
+
+function buildCityLabelPixelBoxes(map: L.Map): PixelBox[] {
+  return AR_MAJOR_CITY_LABELS.map(([lat, lon, name]) => {
+    const pt = map.latLngToContainerPoint([lat, lon]);
+    const labelW = Math.ceil(name.length * 6.8) + 12;
+    return {
+      x0: pt.x - 6,
+      y0: pt.y - 9,
+      x1: pt.x + 6 + labelW,
+      y1: pt.y + 9,
+    };
+  });
+}
+
 function pickCleanArkansasAnchor(
+  map: L.Map,
   candidates: [number, number][],
-  usedAnchors: [number, number][]
-): [number, number] | null {
+  usedBoxes: PixelBox[],
+  pillTag: string,
+  avoidBox?: PixelBox | null
+): { anchor: [number, number]; box: PixelBox } | null {
   if (candidates.length === 0) return null;
+  const size = map.getSize();
+  if (size.x < 80 || size.y < 80) return null;
+  const isNarrow = size.x < 460;
+  const { halfW, halfH } = estimatePillSizePx(pillTag, isNarrow);
+  const cityBoxes = buildCityLabelPixelBoxes(map);
 
-  let avgLat = 0;
-  let avgLon = 0;
-  for (const [lat, lon] of candidates) {
-    avgLat += lat;
-    avgLon += lon;
-  }
-  avgLat /= candidates.length;
-  avgLon /= candidates.length;
+  // Protect UI chrome: zoom/AR controls (top-left), "Tap map" hint (top-right), status pill (bottom-left)
+  const chromeBoxes: PixelBox[] = [
+    { x0: 0, y0: 0, x1: 52, y1: 124 },
+    { x0: size.x - 145, y0: 0, x1: size.x, y1: 36 },
+    { x0: 0, y0: size.y - 54, x1: Math.min(size.x * 0.72, 260), y1: size.y },
+  ];
 
-  let best = candidates[0];
+  let avgX = 0;
+  let avgY = 0;
+  const projPts = candidates.map(([lat, lon]) => {
+    const pt = map.latLngToContainerPoint([lat, lon]);
+    avgX += pt.x;
+    avgY += pt.y;
+    return { lat, lon, x: pt.x, y: pt.y };
+  });
+  avgX /= projPts.length;
+  avgY /= projPts.length;
+
+  let best: { anchor: [number, number]; box: PixelBox } | null = null;
   let bestScore = -Infinity;
-  for (const [lat, lon] of candidates) {
-    // Prefer points near the interior centroid while staying strictly clear of city label boxes & other pills
-    const distCentroid = Math.hypot(lat - avgLat, (lon - avgLon) * 0.82);
-    let minCityDist = Infinity;
-    for (const [cLat, lonL, lonR] of AR_MAJOR_LABEL_BOXES) {
-      const clampedLon = Math.min(lonR, Math.max(lonL, lon));
-      const d = Math.hypot((lat - cLat) * 1.45, (lon - clampedLon) * 0.85);
-      if (d < minCityDist) minCityDist = d;
-    }
-    let minPillDist = Infinity;
-    for (const [pLat, pLon] of usedAnchors) {
-      const d = Math.hypot((lat - pLat) * 1.35, (lon - pLon) * 0.58);
-      if (d < minPillDist) minPillDist = d;
-    }
-    const cityPenalty = minCityDist < 0.44 ? (0.44 - minCityDist) * 18.0 : 0;
-    const pillPenalty = minPillDist < 0.65 ? (0.65 - minPillDist) * 22.0 : 0;
-    const score = -distCentroid * 0.55 - cityPenalty - pillPenalty;
+
+  for (const p of projPts) {
+    const box: PixelBox = {
+      x0: p.x - halfW,
+      y0: p.y - halfH,
+      x1: p.x + halfW,
+      y1: p.y + halfH,
+    };
+    // Stay strictly inside visible map container
+    if (box.x0 < 8 || box.x1 > size.x - 8 || box.y0 < 10 || box.y1 > size.y - 26) continue;
+
+    let collisionArea = 0;
+    for (const cb of chromeBoxes) collisionArea += boxesOverlapArea(box, cb, 4);
+    if (collisionArea > 0) continue;
+
+    let pillOverlap = 0;
+    for (const ub of usedBoxes) pillOverlap += boxesOverlapArea(box, ub, 5);
+    if (pillOverlap > 0) continue;
+
+    let cityOverlap = 0;
+    for (const lb of cityBoxes) cityOverlap += boxesOverlapArea(box, lb, 4);
+    if (cityOverlap > 0) continue;
+
+    const avoidOverlap = avoidBox ? boxesOverlapArea(box, avoidBox, 4) : 0;
+    const distCentroidPx = Math.hypot(p.x - avgX, p.y - avgY);
+    const score = -distCentroidPx * 0.45 - avoidOverlap * 0.25;
     if (score > bestScore) {
       bestScore = score;
-      best = [lat, lon];
+      best = { anchor: [p.lat, p.lon], box };
     }
   }
   return best;
 }
 
 function findSpcArkansasBadgeAnchor(
+  map: L.Map,
   feat: NormalizedSpcFeature,
   higherFeatures: NormalizedSpcFeature[],
-  usedAnchors: [number, number][]
-): [number, number] | null {
+  usedBoxes: PixelBox[]
+): { anchor: [number, number]; box: PixelBox } | null {
   const hits: [number, number][] = [];
-  const latMin = 33.25;
-  const latMax = 36.25;
-  const lonMin = -94.25;
-  const lonMax = -90.20;
-  const rows = 18;
-  const cols = 22;
+  const latMin = 33.05;
+  const latMax = 36.45;
+  const lonMin = -94.55;
+  const lonMax = -89.75;
+  const rows = 20;
+  const cols = 24;
 
   for (let r = 0; r < rows; r++) {
     const lat = latMin + ((r + 0.5) / rows) * (latMax - latMin);
@@ -297,7 +358,7 @@ function findSpcArkansasBadgeAnchor(
       hits.push([lat, lon]);
     }
   }
-  return pickCleanArkansasAnchor(hits, usedAnchors);
+  return pickCleanArkansasAnchor(map, hits, usedBoxes, feat.label);
 }
 
 interface FloatingMapPill {
@@ -308,14 +369,16 @@ interface FloatingMapPill {
   dashed?: boolean;
 }
 
-function addRetinaModelPill(pill: FloatingMapPill, grp: L.LayerGroup, pane = 'heelerPillPane') {
+function addRetinaModelPill(pill: FloatingMapPill, grp: L.LayerGroup, pane = 'heelerPillPane', isNarrow = false) {
   const bStyle = pill.dashed ? 'dashed' : 'solid';
+  const fontSz = isNarrow ? '9px' : '10px';
+  const pad = isNarrow ? '1.5px 5px' : '2px 6px';
   L.marker([pill.lat, pill.lon], {
     pane,
     interactive: false,
     icon: L.divIcon({
       className: 'heeler-model-pill',
-      html: `<div style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap;padding:2px 6px;border-radius:5px;background:rgba(9,13,22,0.92);border:1.5px ${bStyle} ${pill.accentHex};box-shadow:0 2px 6px rgba(0,0,0,0.55);color:#ffffff;font:800 10px/1.15 system-ui,sans-serif;letter-spacing:0.01em;transform:translate(-50%,-50%);"><span style="width:6px;height:6px;border-radius:2px;background:${pill.accentHex};display:inline-block;flex-shrink:0;"></span><span>${escapeHtml(pill.tag)}</span></div>`,
+      html: `<div style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap;padding:${pad};border-radius:5px;background:rgba(9,13,22,0.92);border:1.5px ${bStyle} ${pill.accentHex};box-shadow:0 2px 6px rgba(0,0,0,0.55);color:#ffffff;font:800 ${fontSz}/1.15 system-ui,sans-serif;letter-spacing:0.01em;transform:translate(-50%,-50%);"><span style="width:6px;height:6px;border-radius:2px;background:${pill.accentHex};display:inline-block;flex-shrink:0;"></span><span>${escapeHtml(pill.tag)}</span></div>`,
       iconSize: [0, 0],
       iconAnchor: [0, 0],
     }),
@@ -382,19 +445,26 @@ function renderOfficialSpcPolygons(
   map: L.Map,
   spcLayer: any,
   fullFillMode: boolean,
-  usedAnchors: [number, number][],
+  usedBoxes: PixelBox[],
   grp: L.LayerGroup,
   isTornado = false
 ) {
   const features = normalizeSpcFeatures(spcLayer, isTornado);
   if (features.length === 0) return;
+  const isNarrow = map.getSize().x < 460;
+  const fontSz = isNarrow ? '9px' : '10px';
+  const pad = isNarrow ? '1.5px 5px' : '2px 6px';
 
   const probFeatures = features.filter((f) => !f.isIntensity);
   const intensityFeatures = features.filter((f) => f.isIntensity);
 
+  // Inject normalized `dn` directly onto feature properties so inferred-DN features ALWAYS match their tier color!
   const probGeoJson = {
     type: 'FeatureCollection',
-    features: probFeatures.map((f) => f.rawFeature),
+    features: probFeatures.map((f) => ({
+      ...f.rawFeature,
+      properties: { ...(f.rawFeature?.properties ?? {}), __normDn: f.dn },
+    })),
   } as any;
 
   const spcFillRenderer = getSpcSvgRenderer(map);
@@ -407,7 +477,7 @@ function renderOfficialSpcPolygons(
         pane: 'spcPane',
         interactive: false,
         style: (feat: any) => {
-          const dn = Number(feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
+          const dn = Number(feat?.properties?.__normDn ?? feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
           const tier = spcTierStyle(dn, isTornado);
           const highTier = isTornado ? dn >= 10 : dn >= 30;
           const midTier = isTornado ? dn >= 5 : dn >= 15;
@@ -444,7 +514,7 @@ function renderOfficialSpcPolygons(
       pane: 'spcBorderPane',
       interactive: false,
       style: (feat: any) => {
-        const dn = Number(feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
+        const dn = Number(feat?.properties?.__normDn ?? feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
         const prominent = isTornado ? dn >= 10 : dn >= 15;
         return {
           renderer: spcBorderRenderer,
@@ -460,7 +530,7 @@ function renderOfficialSpcPolygons(
       pane: 'spcBorderPane',
       interactive: false,
       style: (feat: any) => {
-        const dn = Number(feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
+        const dn = Number(feat?.properties?.__normDn ?? feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
         const tier = spcTierStyle(dn, isTornado);
         const prominent = isTornado ? dn >= 10 : dn >= 15;
         return {
@@ -506,35 +576,36 @@ function renderOfficialSpcPolygons(
     }
   }
 
-  // Explicit floating Retina "NWS XX%" pill badge inside spcPillPane (probability bands first, then CIG/Hatched)
+  // Explicit floating Retina "NWS XX%" pill badges inside spcPillPane (pixel-collision-free on mobile & desktop!)
   probFeatures.forEach((feat, idx) => {
     const higher = probFeatures.slice(idx + 1);
-    const anchor = findSpcArkansasBadgeAnchor(feat, higher, usedAnchors);
-    if (!anchor) return;
-    usedAnchors.push(anchor);
+    const placed = findSpcArkansasBadgeAnchor(map, feat, higher, usedBoxes);
+    if (!placed) return;
+    usedBoxes.push(placed.box);
     const pillBorder = fullFillMode ? `1.5px solid ${feat.tierHex}` : `1.5px dashed ${feat.tierHex}`;
-    L.marker(anchor, {
+    L.marker(placed.anchor, {
       pane: 'spcPillPane',
       interactive: false,
       icon: L.divIcon({
         className: 'heeler-spc-pill',
-        html: `<div style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap;padding:2px 6px;border-radius:5px;background:rgba(9,13,22,0.92);border:${pillBorder};box-shadow:0 2px 6px rgba(0,0,0,0.55);color:#ffffff;font:800 10px/1.15 system-ui,sans-serif;letter-spacing:0.01em;transform:translate(-50%,-50%);"><span style="width:6px;height:6px;border-radius:9999px;background:${feat.tierHex};display:inline-block;flex-shrink:0;"></span><span>${escapeHtml(feat.label)}</span></div>`,
+        html: `<div style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap;padding:${pad};border-radius:5px;background:rgba(9,13,22,0.92);border:${pillBorder};box-shadow:0 2px 6px rgba(0,0,0,0.55);color:#ffffff;font:800 ${fontSz}/1.15 system-ui,sans-serif;letter-spacing:0.01em;transform:translate(-50%,-50%);"><span style="width:6px;height:6px;border-radius:9999px;background:${feat.tierHex};display:inline-block;flex-shrink:0;"></span><span>${escapeHtml(feat.label)}</span></div>`,
         iconSize: [0, 0],
         iconAnchor: [0, 0],
       }),
     }).addTo(grp);
   });
 
-  intensityFeatures.forEach((feat) => {
-    const anchor = findSpcArkansasBadgeAnchor(feat, [], usedAnchors);
-    if (!anchor) return;
-    usedAnchors.push(anchor);
-    L.marker(anchor, {
+  intensityFeatures.forEach((feat, idx) => {
+    const higherCig = intensityFeatures.slice(idx + 1);
+    const placed = findSpcArkansasBadgeAnchor(map, feat, higherCig, usedBoxes);
+    if (!placed) return;
+    usedBoxes.push(placed.box);
+    L.marker(placed.anchor, {
       pane: 'spcPillPane',
       interactive: false,
       icon: L.divIcon({
         className: 'heeler-spc-pill',
-        html: `<div style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap;padding:2px 6px;border-radius:5px;background:rgba(9,13,22,0.92);border:1.5px dotted #e2e8f0;box-shadow:0 2px 6px rgba(0,0,0,0.55);color:#f8fafc;font:800 9.5px/1.15 system-ui,sans-serif;letter-spacing:0.02em;transform:translate(-50%,-50%);"><span>${escapeHtml(feat.label)}</span></div>`,
+        html: `<div style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap;padding:${pad};border-radius:5px;background:rgba(9,13,22,0.92);border:1.5px dotted ${feat.tierHex};box-shadow:0 2px 6px rgba(0,0,0,0.55);color:${feat.tierHex};font:800 ${fontSz}/1.15 system-ui,sans-serif;letter-spacing:0.02em;transform:translate(-50%,-50%);"><span style="width:5px;height:5px;border-radius:9999px;background:${feat.tierHex};display:inline-block;flex-shrink:0;"></span><span>${escapeHtml(feat.label)}</span></div>`,
         iconSize: [0, 0],
         iconAnchor: [0, 0],
       }),
@@ -542,13 +613,14 @@ function renderOfficialSpcPolygons(
   });
 }
 
-// Renders continuous Web-Mercator area probability polygons + crisp marching-squares contour
-// outlines across Arkansas (returning separate Retina DOM pill anchors so labels are never blurry!).
+// Renders continuous Web-Mercator area probability polygons + crisp marching-squares contour outlines
+// PLUS a separate high-zIndex Heeler Sig contour layer (`sigUrl`) so pink dash-dot never gets buried under county lines!
 function buildDay13HazardContourUrl(
+  map: L.Map,
   points: SeverePoint[],
   hazard: 'tornado' | 'wind' | 'hail',
-  usedAnchors: [number, number][]
-): { url: string; pills: FloatingMapPill[] } | null {
+  usedBoxes: PixelBox[]
+): { url: string; sigUrl: string | null; pills: FloatingMapPill[] } | null {
   if (typeof document === 'undefined' || points.length === 0) return null;
 
   const getVal = (p: SeverePoint): number =>
@@ -568,6 +640,7 @@ function buildDay13HazardContourUrl(
   const isTornado = hazard === 'tornado';
   const maxVal = points.reduce((m, p) => Math.max(m, getVal(p)), 0);
   const maxSig = points.reduce((m, p) => Math.max(m, getSig(p)), 0);
+  const arMaxSig = points.reduce((m, p) => (p.in_arkansas ? Math.max(m, getSig(p)) : m), 0);
   if (maxVal < (isTornado ? 2 : 5) && maxSig < 1) return null;
 
   const { minLat, maxLat, minLon, maxLon } = SEVERE_DOMAIN_BOUNDS;
@@ -584,7 +657,7 @@ function buildDay13HazardContourUrl(
   const pSig = points.map(getSig);
   const nPts = points.length;
 
-  // 1. Smooth mesoscale IDW scalar fields (104×82) in exact Web Mercator Y: probability + independent Heeler Sig (0..2)
+  // 1. Tight-kernel smooth IDW scalar fields (104×82) in exact Web Mercator Y (d2 + 0.030 prevents 5%/Sig washout!)
   const gw = 104;
   const gh = 82;
   const grid = new Float32Array(gw * gh);
@@ -600,7 +673,7 @@ function buildDay13HazardContourUrl(
         const dLat = lat - pLat[i];
         const dLon = (lon - pLon[i]) * cosLat;
         const d2 = dLat * dLat + dLon * dLon;
-        const w = 1 / Math.pow(d2 + 0.085, 1.75);
+        const w = 1 / Math.pow(d2 + 0.030, 1.75);
         wSum += w;
         vSum += w * pVal[i];
         iSum += w * pSig[i];
@@ -611,6 +684,7 @@ function buildDay13HazardContourUrl(
   }
 
   // 2. Translucent filled probability area polygons covering all rural & urban counties continuously
+  //    Uses exact cell-center bilinear indexing so fill aligns pixel-for-pixel with marching-squares contours!
   const W = 780;
   const H = 615;
   const canvas = document.createElement('canvas');
@@ -621,20 +695,20 @@ function buildDay13HazardContourUrl(
 
   const img = ctx.createImageData(W, H);
   const pxData = img.data;
+  const minFill = isTornado ? 1.4 : 2.5;
   for (let y = 0; y < H; y++) {
-    const fy = (y / H) * (gh - 1);
-    const y0 = Math.min(gh - 2, Math.floor(fy));
+    const fy = Math.max(0, Math.min(gh - 1.001, ((y + 0.5) / H) * gh - 0.5));
+    const y0 = Math.floor(fy);
     const dy = fy - y0;
     const r0 = y0 * gw;
     const r1 = (y0 + 1) * gw;
     for (let x = 0; x < W; x++) {
-      const fx = (x / W) * (gw - 1);
-      const x0 = Math.min(gw - 2, Math.floor(fx));
+      const fx = Math.max(0, Math.min(gw - 1.001, ((x + 0.5) / W) * gw - 0.5));
+      const x0 = Math.floor(fx);
       const dx = fx - x0;
       const v =
         (grid[r0 + x0] * (1 - dx) + grid[r0 + x0 + 1] * dx) * (1 - dy) +
         (grid[r1 + x0] * (1 - dx) + grid[r1 + x0 + 1] * dx) * dy;
-      const minFill = isTornado ? 1.4 : 2.6;
       if (v < minFill) continue;
       const [cr, cg, cb, ca] = severeProbRgb(v, isTornado);
       const idx = (y * W + x) * 4;
@@ -646,8 +720,7 @@ function buildDay13HazardContourUrl(
   }
   ctx.putImageData(img, 0, 0);
 
-  // 3. Crisp marching-squares contour outlines aligned 1-to-1 with the legend color bands
-  //    (Tornado includes the official 2% Marginal tier so 2% cities match the table 1-to-1!)
+  // 3. Crisp marching-squares contour outlines aligned 1-to-1 with legend bands (including saddle cells!)
   const levels: [number, number, string, string, number][] = isTornado
     ? [
         [1.4, 3.5, 'Heeler 2%', '#67e8f9', 1.8],
@@ -658,7 +731,7 @@ function buildDay13HazardContourUrl(
         [47.5, 999.0, 'Heeler 50–60%', '#d946ef', 3.0],
       ]
     : [
-        [2.6, 7.5, 'Heeler 5%', '#22d3ee', 2.0],
+        [2.5, 7.5, 'Heeler 5%', '#22d3ee', 2.0],
         [7.5, 17.5, 'Heeler 10–15%', '#3b82f6', 2.3],
         [17.5, 32.5, 'Heeler 20–30%', '#818cf8', 2.6],
         [32.5, 47.5, 'Heeler 35–45%', '#a855f7', 2.8],
@@ -698,6 +771,10 @@ function buildDay13HazardContourUrl(
             ctx.moveTo(seg[0][0], seg[0][1]);
             ctx.lineTo(seg[1][0], seg[1][1]);
           }
+          if (seg.length >= 4) {
+            ctx.moveTo(seg[2][0], seg[2][1]);
+            ctx.lineTo(seg[3][0], seg[3][1]);
+          }
         }
       }
       ctx.stroke();
@@ -711,90 +788,145 @@ function buildDay13HazardContourUrl(
     ctx.lineWidth = lw;
     traceContours();
 
-    // Collect clean interior Arkansas cells in this probability band
+    // Collect clean Arkansas cells in this probability band (expanded to border counties)
     const bandCandidates: [number, number][] = [];
     for (let gy = 0; gy < gh; gy += 2) {
       const lat = mercYToLat(mercNorth - ((gy + 0.5) / gh) * mercSpan);
-      if (lat < 33.25 || lat > 36.25) continue;
+      if (lat < 33.05 || lat > 36.45) continue;
       for (let gx = 0; gx < gw; gx += 2) {
         const lon = minLon + ((gx + 0.5) / gw) * (maxLon - minLon);
-        if (lon < -94.30 || lon > -90.20) continue;
+        if (lon < -94.55 || lon > -89.75) continue;
         const v = grid[gy * gw + gx];
         if (v >= lvl && v < nextLvl) {
           bandCandidates.push([lat, lon]);
         }
       }
     }
-    if (bandCandidates.length >= 6) {
+    if (bandCandidates.length >= 4) {
       bandEntries.push({ tag, strokeHex, candidates: bandCandidates });
     }
   }
+  ctx.restore();
 
-  // 4. Heeler Significant Severe Intensity contour (ML v2 + REFS/ECMWF Physics equivalent to NWS CIG/Hatched)
-  //    Draws ONE clean dark-haloed electric-pink dash-dot outline (0% fill) where independent Heeler Sig >= 1,
-  //    decoupled from the 0–5 risk level ladder so map contours and risk tiers never tangle.
-  let sigPillEntry: { tag: string; strokeHex: string; candidates: [number, number][] } | null = null;
+  // 4. Heeler Significant Severe Intensity contour drawn onto its OWN separate high-zIndex canvas (`heelerBorderPane`)
+  //    so the electric-pink dash-dot outline sits crisply ABOVE county lines and SPC ribbons!
+  let sigUrl: string | null = null;
+  let sigPillEntry: {
+    tag: string;
+    strokeHex: string;
+    candidates: [number, number][];
+    perimeterCandidates: [number, number][];
+    contourBox: PixelBox | null;
+  } | null = null;
   if (maxSig >= 1) {
+    const sigCanvas = document.createElement('canvas');
+    sigCanvas.width = W;
+    sigCanvas.height = H;
+    const sctx = sigCanvas.getContext('2d');
     const lvl = 0.55;
     const strokeHex = '#f472b6';
-    const lw = 2.8;
-    const tag = maxSig >= 2 ? 'Heeler High Sig' : 'Heeler Sig';
-    const traceSig = () => {
-      ctx.beginPath();
-      for (let j = 0; j < gh - 1; j++) {
-        for (let i = 0; i < gw - 1; i++) {
-          const vTL = sigGrid[j * gw + i];
-          const vTR = sigGrid[j * gw + i + 1];
-          const vBR = sigGrid[(j + 1) * gw + i + 1];
-          const vBL = sigGrid[(j + 1) * gw + i];
-          const x0 = ((i + 0.5) / gw) * W;
-          const x1 = ((i + 1.5) / gw) * W;
-          const y0 = ((j + 0.5) / gh) * H;
-          const y1 = ((j + 1.5) / gh) * H;
+    const lw = 3.0;
+    const tag = arMaxSig >= 2 ? 'Heeler High Sig' : 'Heeler Sig';
+    let drewAnySig = false;
 
-          const seg: [number, number][] = [];
-          const t = (a: number, b: number) => (lvl - a) / (b - a);
-          if ((vTL < lvl) !== (vTR < lvl)) seg.push([x0 + t(vTL, vTR) * (x1 - x0), y0]);
-          if ((vTR < lvl) !== (vBR < lvl)) seg.push([x1, y0 + t(vTR, vBR) * (y1 - y0)]);
-          if ((vBL < lvl) !== (vBR < lvl)) seg.push([x0 + t(vBL, vBR) * (x1 - x0), y1]);
-          if ((vTL < lvl) !== (vBL < lvl)) seg.push([x0, y0 + t(vTL, vBL) * (y1 - y0)]);
+    if (sctx) {
+      sctx.save();
+      sctx.lineCap = 'round';
+      sctx.lineJoin = 'round';
+      const traceSigAt = (threshold: number) => {
+        sctx.beginPath();
+        let segCount = 0;
+        for (let j = 0; j < gh - 1; j++) {
+          for (let i = 0; i < gw - 1; i++) {
+            const vTL = sigGrid[j * gw + i];
+            const vTR = sigGrid[j * gw + i + 1];
+            const vBR = sigGrid[(j + 1) * gw + i + 1];
+            const vBL = sigGrid[(j + 1) * gw + i];
+            const x0 = ((i + 0.5) / gw) * W;
+            const x1 = ((i + 1.5) / gw) * W;
+            const y0 = ((j + 0.5) / gh) * H;
+            const y1 = ((j + 1.5) / gh) * H;
 
-          if (seg.length >= 2) {
-            ctx.moveTo(seg[0][0], seg[0][1]);
-            ctx.lineTo(seg[1][0], seg[1][1]);
+            const seg: [number, number][] = [];
+            const t = (a: number, b: number) => (threshold - a) / (b - a);
+            if ((vTL < threshold) !== (vTR < threshold)) seg.push([x0 + t(vTL, vTR) * (x1 - x0), y0]);
+            if ((vTR < threshold) !== (vBR < threshold)) seg.push([x1, y0 + t(vTR, vBR) * (y1 - y0)]);
+            if ((vBL < threshold) !== (vBR < threshold)) seg.push([x0 + t(vBL, vBR) * (x1 - x0), y1]);
+            if ((vTL < threshold) !== (vBL < threshold)) seg.push([x0, y0 + t(vTL, vBL) * (y1 - y0)]);
+
+            if (seg.length >= 2) {
+              sctx.moveTo(seg[0][0], seg[0][1]);
+              sctx.lineTo(seg[1][0], seg[1][1]);
+              segCount++;
+            }
+            if (seg.length >= 4) {
+              sctx.moveTo(seg[2][0], seg[2][1]);
+              sctx.lineTo(seg[3][0], seg[3][1]);
+              segCount++;
+            }
           }
         }
+        sctx.stroke();
+        return segCount;
+      };
+
+      sctx.setLineDash([10, 5, 2, 5]);
+      sctx.strokeStyle = 'rgba(9, 13, 22, 0.92)';
+      sctx.lineWidth = lw + 2.4;
+      if (traceSigAt(lvl) > 0) drewAnySig = true;
+
+      sctx.strokeStyle = strokeHex;
+      sctx.lineWidth = lw;
+      traceSigAt(lvl);
+      sctx.setLineDash([]);
+      sctx.restore();
+
+      if (drewAnySig) {
+        sigUrl = sigCanvas.toDataURL('image/png');
       }
-      ctx.stroke();
-    };
-
-    ctx.setLineDash([10, 5, 2, 5]);
-    ctx.strokeStyle = 'rgba(9, 13, 22, 0.90)';
-    ctx.lineWidth = lw + 2.2;
-    traceSig();
-
-    ctx.strokeStyle = strokeHex;
-    ctx.lineWidth = lw;
-    traceSig();
-    ctx.setLineDash([]);
+    }
 
     const sigCandidates: [number, number][] = [];
+    let minPx = Infinity;
+    let maxPx = -Infinity;
+    let minPy = Infinity;
+    let maxPy = -Infinity;
     for (let gy = 0; gy < gh; gy += 2) {
       const lat = mercYToLat(mercNorth - ((gy + 0.5) / gh) * mercSpan);
-      if (lat < 33.25 || lat > 36.25) continue;
+      if (lat < 33.05 || lat > 36.45) continue;
       for (let gx = 0; gx < gw; gx += 2) {
         const lon = minLon + ((gx + 0.5) / gw) * (maxLon - minLon);
-        if (lon < -94.30 || lon > -90.20) continue;
+        if (lon < -94.55 || lon > -89.75) continue;
         if (sigGrid[gy * gw + gx] >= lvl) {
           sigCandidates.push([lat, lon]);
+          const pt = map.latLngToContainerPoint([lat, lon]);
+          if (pt.x < minPx) minPx = pt.x;
+          if (pt.x > maxPx) maxPx = pt.x;
+          if (pt.y < minPy) minPy = pt.y;
+          if (pt.y > maxPy) maxPy = pt.y;
         }
       }
     }
-    if (sigCandidates.length >= 4) {
-      sigPillEntry = { tag, strokeHex, candidates: sigCandidates };
+    if (sigCandidates.length >= 4 && Number.isFinite(minPx)) {
+      const contourBox: PixelBox = { x0: minPx, y0: minPy, x1: maxPx, y1: maxPy };
+      // Also generate outer-rim offsets just outside small contours so the pill never buries its own pink ring!
+      const cx = 0.5 * (minPx + maxPx);
+      const cy = 0.5 * (minPy + maxPy);
+      const perimeterOffsets: [number, number][] = [
+        [cx, minPy - 18],
+        [cx, maxPy + 18],
+        [maxPx + 42, cy],
+        [minPx - 42, cy],
+        [cx + 30, minPy - 18],
+        [cx - 30, maxPy + 18],
+      ];
+      const perimeterCandidates: [number, number][] = perimeterOffsets.map(([px, py]) => {
+        const ll = map.containerPointToLatLng([px, py]);
+        return [ll.lat, ll.lng];
+      });
+      sigPillEntry = { tag, strokeHex, candidates: sigCandidates, perimeterCandidates, contourBox };
     }
   }
-  ctx.restore();
 
   // Keep map uncluttered: show at most 2 Heeler probability pills (outermost band + peak risk core) + 1 Sig pill
   const selectedBands =
@@ -804,19 +936,26 @@ function buildDay13HazardContourUrl(
 
   const pills: FloatingMapPill[] = [];
   for (const band of selectedBands) {
-    const anchor = pickCleanArkansasAnchor(band.candidates, usedAnchors);
-    if (anchor) {
-      usedAnchors.push(anchor);
-      pills.push({ lat: anchor[0], lon: anchor[1], tag: band.tag, accentHex: band.strokeHex });
+    const placed = pickCleanArkansasAnchor(map, band.candidates, usedBoxes, band.tag);
+    if (placed) {
+      usedBoxes.push(placed.box);
+      pills.push({ lat: placed.anchor[0], lon: placed.anchor[1], tag: band.tag, accentHex: band.strokeHex });
     }
   }
-  if (sigPillEntry) {
-    const anchor = pickCleanArkansasAnchor(sigPillEntry.candidates, usedAnchors);
-    if (anchor) {
-      usedAnchors.push(anchor);
+  if (sigPillEntry && sigPillEntry.contourBox) {
+    const isNarrow = map.getSize().x < 460;
+    const pSz = estimatePillSizePx(sigPillEntry.tag, isNarrow);
+    const cw = sigPillEntry.contourBox.x1 - sigPillEntry.contourBox.x0;
+    const ch = sigPillEntry.contourBox.y1 - sigPillEntry.contourBox.y0;
+    const contourIsSmall = cw < pSz.halfW * 2.6 || ch < pSz.halfH * 3.0;
+    const placed = contourIsSmall
+      ? pickCleanArkansasAnchor(map, sigPillEntry.perimeterCandidates, usedBoxes, sigPillEntry.tag, sigPillEntry.contourBox)
+      : pickCleanArkansasAnchor(map, sigPillEntry.candidates, usedBoxes, sigPillEntry.tag);
+    if (placed) {
+      usedBoxes.push(placed.box);
       pills.push({
-        lat: anchor[0],
-        lon: anchor[1],
+        lat: placed.anchor[0],
+        lon: placed.anchor[1],
         tag: sigPillEntry.tag,
         accentHex: sigPillEntry.strokeHex,
         dashed: true,
@@ -824,7 +963,7 @@ function buildDay13HazardContourUrl(
     }
   }
 
-  return { url: canvas.toDataURL('image/png'), pills };
+  return { url: canvas.toDataURL('image/png'), sigUrl, pills };
 }
 
 function spcLevelMeta(cat: string): { rank: number; short: string; label: string; color: string; badgeCls: string } {
@@ -900,12 +1039,12 @@ function renderSevereHazard(
   const showHeeler = compareMode !== 'spc';
   const showSpc = compareMode !== 'heeler';
   const isSplit = compareMode === 'split';
-  const heelerPillAnchors: [number, number][] = [];
-  const spcPillAnchors: [number, number][] = isSplit ? [] : heelerPillAnchors;
+  const isNarrow = map.getSize().x < 460;
+  const sharedBoxes: PixelBox[] = [];
 
-  // 1. Continuous Heeler cool-spectrum probability polygons on heelerPane (clipped LEFT in Split Slider)
+  // 1. Continuous Heeler cool-spectrum probability polygons on heelerPane + crisp pink Heeler Sig on heelerBorderPane!
   const hazardOverlay = showHeeler
-    ? buildDay13HazardContourUrl(points, contourHazard, heelerPillAnchors)
+    ? buildDay13HazardContourUrl(map, points, contourHazard, sharedBoxes)
     : null;
   if (hazardOverlay) {
     L.imageOverlay(hazardOverlay.url, overlayBounds, {
@@ -913,6 +1052,13 @@ function renderSevereHazard(
       opacity: 0.94,
       interactive: false,
     }).addTo(grp);
+    if (hazardOverlay.sigUrl) {
+      L.imageOverlay(hazardOverlay.sigUrl, overlayBounds, {
+        pane: 'heelerBorderPane',
+        opacity: 0.98,
+        interactive: false,
+      }).addTo(grp);
+    }
   }
 
   // 2. Optional native 3 km NOAA REFS storm-scale supercell rotation swath overlay (off by default to prevent clutter)
@@ -932,7 +1078,7 @@ function renderSevereHazard(
       map,
       spcLayer,
       compareMode === 'spc' || isSplit,
-      spcPillAnchors,
+      sharedBoxes,
       grp,
       hazard === 'tornado'
     );
@@ -941,7 +1087,7 @@ function renderSevereHazard(
   // 4. Crisp Retina DOM "Heeler X%" pills on heelerPillPane (clipped LEFT in Split Slider)
   if (hazardOverlay) {
     for (const pill of hazardOverlay.pills) {
-      addRetinaModelPill(pill, grp, 'heelerPillPane');
+      addRetinaModelPill(pill, grp, 'heelerPillPane', isNarrow);
     }
   }
 
@@ -1107,22 +1253,20 @@ const EXTENDED_MODEL_STYLES: Record<
   },
 };
 
-// Curated 14-city statewide Arkansas sample (every major hub & geographic region)
+// Synced 1-to-1 with the 12 `major: true` cities in ArkansasBaseMap.tsx (zero unlabeled orphan dots!)
 const EXTENDED_CITY_SAMPLE_IDS = new Set([
   'little-rock-ar',
   'fayetteville-ar',
   'fort-smith-ar',
   'jonesboro-ar',
-  'conway-ar',
-  'searcy-ar',
+  'beebe-ar',
   'hot-springs-ar',
   'pine-bluff-ar',
-  'west-memphis-ar',
-  'texarkana-ar',
-  'el-dorado-ar',
+  'russellville-ar',
   'harrison-ar',
-  'batesville-ar',
   'monticello-ar',
+  'el-dorado-ar',
+  'texarkana-ar',
 ]);
 
 const EXT_CONTOUR_BOUNDS = {
@@ -1135,9 +1279,11 @@ const EXT_CONTOUR_BOUNDS = {
 // Renders a single model's translucent, see-through Web-Mercator contour polygon + crisp outline
 // in its own signature hue so multiple toggled models remain legible right through each other.
 function buildExtendedModelContourUrl(
+  map: L.Map,
   points: SevereExtendedPoint[],
   model: ExtendedModelLayerKey,
-  usedAnchors: [number, number][]
+  usedBoxes: PixelBox[],
+  maxPillsForModel: number
 ): { url: string; pills: FloatingMapPill[] } | null {
   if (typeof document === 'undefined' || points.length === 0) return null;
 
@@ -1188,7 +1334,7 @@ function buildExtendedModelContourUrl(
     }
   }
 
-  // 2. Translucent see-through fill bands (alpha 42–92/255 = 16%–36% so stacked models stay transparent!)
+  // 2. Translucent see-through fill bands with cell-center bilinear alignment
   const W = 480;
   const H = 380;
   const canvas = document.createElement('canvas');
@@ -1200,19 +1346,19 @@ function buildExtendedModelContourUrl(
   const img = ctx.createImageData(W, H);
   const pxData = img.data;
   for (let y = 0; y < H; y++) {
-    const fy = (y / H) * (gh - 1);
-    const y0 = Math.min(gh - 2, Math.floor(fy));
+    const fy = Math.max(0, Math.min(gh - 1.001, ((y + 0.5) / H) * gh - 0.5));
+    const y0 = Math.floor(fy);
     const dy = fy - y0;
     const r0 = y0 * gw;
     const r1 = (y0 + 1) * gw;
     for (let x = 0; x < W; x++) {
-      const fx = (x / W) * (gw - 1);
-      const x0 = Math.min(gw - 2, Math.floor(fx));
+      const fx = Math.max(0, Math.min(gw - 1.001, ((x + 0.5) / W) * gw - 0.5));
+      const x0 = Math.floor(fx);
       const dx = fx - x0;
       const v =
         (grid[r0 + x0] * (1 - dx) + grid[r0 + x0 + 1] * dx) * (1 - dy) +
         (grid[r1 + x0] * (1 - dx) + grid[r1 + x0 + 1] * dx) * dy;
-      if (v < 2.6) continue;
+      if (v < 2.5) continue;
       const alpha =
         v >= 22 ? 92 : v >= 13 ? 76 : v >= 7.5 ? 60 : 44;
       const idx = (y * W + x) * 4;
@@ -1224,9 +1370,9 @@ function buildExtendedModelContourUrl(
   }
   ctx.putImageData(img, 0, 0);
 
-  // 3. Crisp marching-squares polygon contour outlines + Retina DOM pill anchors (no blurry canvas text!)
+  // 3. Crisp marching-squares polygon contour outlines + capped pixel-collision-free Retina pills
   const levels: [number, number, string, number][] = [
-    [2.6, 7.5, `${style.shortTag} 5%`, 2.2],
+    [2.5, 7.5, `${style.shortTag} 5%`, 2.2],
     [7.5, 13.0, `${style.shortTag} 10%`, 2.6],
     [13.0, 22.0, `${style.shortTag} 15%`, 3.0],
     [22.0, 999.0, `${style.shortTag} 25%`, 3.2],
@@ -1236,11 +1382,10 @@ function buildExtendedModelContourUrl(
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  const pills: FloatingMapPill[] = [];
+  const bandEntries: { tag: string; candidates: [number, number][] }[] = [];
   for (const [lvl, nextLvl, tag, lw] of levels) {
     if (maxVal < lvl) continue;
 
-    // Dark subtle backing stroke first so bright lines read on light & dark maps alike
     const traceContours = () => {
       ctx.beginPath();
       for (let j = 0; j < gh - 1; j++) {
@@ -1265,6 +1410,10 @@ function buildExtendedModelContourUrl(
             ctx.moveTo(seg[0][0], seg[0][1]);
             ctx.lineTo(seg[1][0], seg[1][1]);
           }
+          if (seg.length >= 4) {
+            ctx.moveTo(seg[2][0], seg[2][1]);
+            ctx.lineTo(seg[3][0], seg[3][1]);
+          }
         }
       }
       ctx.stroke();
@@ -1282,23 +1431,37 @@ function buildExtendedModelContourUrl(
     const bandCandidates: [number, number][] = [];
     for (let gy = 0; gy < gh; gy += 2) {
       const lat = mercYToLat(mercNorth - ((gy + 0.5) / gh) * mercSpan);
-      if (lat < 33.25 || lat > 36.25) continue;
+      if (lat < 33.05 || lat > 36.45) continue;
       for (let gx = 0; gx < gw; gx += 2) {
         const lon = minLon + ((gx + 0.5) / gw) * (maxLon - minLon);
-        if (lon < -94.30 || lon > -90.20) continue;
+        if (lon < -94.55 || lon > -89.75) continue;
         const v = grid[gy * gw + gx];
         if (v >= lvl && v < nextLvl) {
           bandCandidates.push([lat, lon]);
         }
       }
     }
-    const anchor = pickCleanArkansasAnchor(bandCandidates, usedAnchors);
-    if (anchor) {
-      usedAnchors.push(anchor);
-      pills.push({ lat: anchor[0], lon: anchor[1], tag, accentHex: style.strokeHex });
+    if (bandCandidates.length >= 4) {
+      bandEntries.push({ tag, candidates: bandCandidates });
     }
   }
   ctx.restore();
+
+  const chosen =
+    bandEntries.length <= maxPillsForModel
+      ? bandEntries
+      : maxPillsForModel === 1
+      ? [bandEntries[bandEntries.length - 1]]
+      : [bandEntries[0], bandEntries[bandEntries.length - 1]];
+
+  const pills: FloatingMapPill[] = [];
+  for (const b of chosen) {
+    const placed = pickCleanArkansasAnchor(map, b.candidates, usedBoxes, b.tag);
+    if (placed) {
+      usedBoxes.push(placed.box);
+      pills.push({ lat: placed.anchor[0], lon: placed.anchor[1], tag: b.tag, accentHex: style.strokeHex });
+    }
+  }
 
   return { url: canvas.toDataURL('image/png'), pills };
 }
@@ -1315,16 +1478,17 @@ function renderExtendedSevereLayer(
     [EXT_CONTOUR_BOUNDS.minLat, EXT_CONTOUR_BOUNDS.minLon],
     [EXT_CONTOUR_BOUNDS.maxLat, EXT_CONTOUR_BOUNDS.maxLon],
   ];
-
-  const heelerPillAnchors: [number, number][] = [];
-  const spcPillAnchors: [number, number][] = extSplitMode ? [] : heelerPillAnchors;
+  const isNarrow = map.getSize().x < 460;
+  const sharedBoxes: PixelBox[] = [];
 
   // 1. Render enabled global model polygons on heelerPane (clipped LEFT in Split Slider)
   const modelOrder: ExtendedModelLayerKey[] = ['consensus', 'euro', 'gfs', 'gem'];
+  const activeModelCount = modelOrder.filter((k) => layers[k]).length;
+  const maxPillsPerModel = activeModelCount >= 2 ? 1 : 2;
   const extPills: FloatingMapPill[] = [];
   modelOrder.forEach((key) => {
     if (!layers[key]) return;
-    const overlay = buildExtendedModelContourUrl(day.points, key, heelerPillAnchors);
+    const overlay = buildExtendedModelContourUrl(map, day.points, key, sharedBoxes, maxPillsPerModel);
     if (overlay) {
       L.imageOverlay(overlay.url, overlayBounds, {
         pane: 'heelerPane',
@@ -1342,13 +1506,13 @@ function renderExtendedSevereLayer(
       map,
       day.spc_geojson,
       !anyHeelerModelOn || extSplitMode,
-      spcPillAnchors,
+      sharedBoxes,
       grp
     );
   }
 
   for (const pill of extPills) {
-    addRetinaModelPill(pill, grp, 'heelerPillPane');
+    addRetinaModelPill(pill, grp, 'heelerPillPane', isNarrow);
   }
 
   // 3. Clean uniform neutral city markers (hover/tap for exact model vs SPC numbers)
@@ -1424,9 +1588,9 @@ export function SeverePage({
   const isCompact = viewMode !== 'desktop';
   const mapHeight = viewMode === 'phone' ? 'h-[370px]' : viewMode === 'tablet' ? 'h-[450px]' : 'h-[500px]';
   const mapZoom = viewMode === 'phone' ? 6.1 : viewMode === 'tablet' ? 6.6 : 6.8;
-  const activeMds = data?.mesoscale_discussions ?? [];
-  const stormEnv = data?.storm_environment ?? null;
   const effectiveDay = isExtended ? 4 : (data?.outlook_day ?? outlookDay);
+  const activeMds = effectiveDay === 1 ? (data?.mesoscale_discussions ?? []) : [];
+  const stormEnv = data?.storm_environment ?? null;
 
   // Pick selected day inside Days 4-8 (default to highest-signal day, or Day 4 if all quiet)
   const extDays = extendedData?.days ?? [];
@@ -1484,8 +1648,8 @@ export function SeverePage({
           { l: '2% Marginal', c: '#22c55e' },
           { l: '5% Slight', c: '#d97706' },
           { l: '10% Enhanced', c: '#facc15' },
-          { l: '15% Moderate', c: '#ef4444' },
-          { l: '30%+ High', c: '#d946ef' },
+          { l: '15% Enhanced', c: '#ef4444' },
+          { l: '30%+ Mod/High', c: '#d946ef' },
         ]
       : isWind
       ? [
@@ -1496,12 +1660,20 @@ export function SeverePage({
           { l: '60% High', c: '#f43f5e' },
           { l: '75%–90% Extreme Wind', c: '#d946ef' },
         ]
-      : [
+      : isHail
+      ? [
           { l: '5% Marginal', c: '#4ade80' },
           { l: '15% Slight', c: '#facc15' },
           { l: '30% Enhanced', c: '#f97316' },
           { l: '45% Moderate', c: '#ef4444' },
           { l: '60% Max Hail', c: '#f43f5e' },
+        ]
+      : [
+          { l: '5% Marginal', c: '#4ade80' },
+          { l: '15% Slight', c: '#facc15' },
+          { l: '30% Enhanced', c: '#f97316' },
+          { l: '45% Moderate', c: '#ef4444' },
+          { l: '60% High', c: '#f43f5e' },
         ];
     return (
       <div className="space-y-1.5 text-[11px]">
@@ -1554,7 +1726,7 @@ export function SeverePage({
                 ? 'Heeler stronger-storm zone — higher chance of 75+ mph damaging winds.'
                 : isHail
                 ? 'Heeler stronger-storm zone — higher chance of 2"+ hail.'
-                : 'Heeler stronger-storm zone — higher chance of 75+ mph wind or 2"+ hail.'}
+                : 'Heeler stronger-storm zone — higher chance of EF2+ tornadoes, 75+ mph wind, or 2"+ hail.'}
             </span>
           </div>
         )}
@@ -1653,30 +1825,26 @@ export function SeverePage({
       0
     );
     const heelerSigTag = heelerMaxSig >= 2 ? ' (High Sig)' : heelerMaxSig >= 1 ? ' (Sig)' : '';
-    const spcFeats = normalizeSpcFeatures(spcLayer, hazard === 'tornado').filter((f) => !f.isIntensity);
-    const polyTouchesAr = (polys: NormalizedSpcFeature['polygons']): boolean => {
-      if (arPts.some((p) => pointInPolygons(p.lon, p.lat, polys))) return true;
-      for (const poly of polys) {
-        for (const ring of poly) {
-          for (const pt of ring) {
-            const [lon, lat] = pt;
-            if (lat >= 32.95 && lat <= 36.55 && lon >= -94.68 && lon <= -89.60) return true;
-          }
-        }
-      }
-      return false;
-    };
+    const allSpcFeats = normalizeSpcFeatures(spcLayer, hazard === 'tornado');
+    const spcFeats = allSpcFeats.filter((f) => !f.isIntensity);
+    const spcCigFeats = allSpcFeats.filter((f) => f.isIntensity);
+    // Test strictly against real Arkansas hubs (no coarse border-state bbox false positives!)
+    const polyTouchesAr = (polys: NormalizedSpcFeature['polygons']): boolean =>
+      arPts.some((p) => pointInPolygons(p.lon, p.lat, polys));
     const spcMax = spcFeats.reduce((m, f) => (polyTouchesAr(f.polygons) ? Math.max(m, f.dn) : m), 0);
+    const spcMaxCig = spcCigFeats.reduce((m, f) => (polyTouchesAr(f.polygons) ? Math.max(m, f.cigTier ?? 1) : m), 0);
+    const spcCigTag = spcMaxCig >= 1 ? ` (T${spcMaxCig})` : '';
+    const spcValTxt = spcMax > 0 ? `${spcMax}%${spcCigTag}` : '0%';
     const label =
       compareMode === 'heeler'
-        ? `Heeler Only · AR max ${heelerMax}%${heelerSigTag}`
+        ? `AR Max · Heeler ${heelerMax}%${heelerSigTag}`
         : compareMode === 'spc'
         ? spcMax > 0
-          ? `NWS SPC Only · up to ${spcMax}%`
+          ? `AR Max · NWS SPC ${spcValTxt}`
           : 'NWS SPC Only · No risk area'
         : compareMode === 'split'
-        ? `Split · Heeler ${heelerMax}%${heelerSigTag} | NWS ${spcMax > 0 ? `${spcMax}%` : '0%'}`
-        : `Heeler ${heelerMax}%${heelerSigTag} · NWS SPC ${spcMax > 0 ? `${spcMax}%` : '0%'}`;
+        ? `AR Max · Heeler ${heelerMax}%${heelerSigTag} | NWS ${spcValTxt}`
+        : `AR Max · Heeler ${heelerMax}%${heelerSigTag} · NWS ${spcValTxt}`;
     return (
       <div className="px-2.5 py-1 rounded-lg bg-slate-950/90 text-[10.5px] font-semibold text-white border border-white/20 shadow backdrop-blur">
         {label}
@@ -2827,6 +2995,20 @@ export function SeverePage({
                           {p.arrival_time ?? '—'} → {p.end_time ?? '—'}
                         </span>
                       </div>
+                      {effectiveDay === 3 ? (
+                        <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2.5 py-1.5 border border-slate-200/70 dark:border-slate-800 font-mono text-[11px] flex items-center justify-between">
+                          <span className="text-[10.5px] text-slate-500">Combined Severe (All Hazards)</span>
+                          <div className="flex items-center gap-1">
+                            <span>{p.wind_prob_pct}% ·</span>
+                            <strong className={heelerLevelTextCls(p.wind_intensity)}>{p.wind_intensity}/5</strong>
+                            {(p.wind_sig ?? 0) >= 1 && (
+                              <span className="px-1 rounded text-[9px] font-bold bg-pink-500/20 text-pink-600 dark:text-pink-300 border border-pink-500/40">
+                                {(p.wind_sig ?? 0) >= 2 ? 'High Sig' : 'Sig'}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      ) : (
                       <div className="grid grid-cols-3 gap-1.5 font-mono text-[11px]">
                         <div className="rounded-lg bg-white/70 dark:bg-slate-900/70 px-2 py-1 border border-slate-200/70 dark:border-slate-800">
                           <div className="text-[10px] text-slate-500">Tornado</div>
@@ -2865,6 +3047,7 @@ export function SeverePage({
                           </div>
                         </div>
                       </div>
+                      )}
                       <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
                         Storm Fuel: {p.peak_cape_jkg.toLocaleString()} · Peak Gust: {p.peak_gust_mph} mph
                       </div>
@@ -2880,9 +3063,15 @@ export function SeverePage({
                       <th className="px-4 py-2.5">SPC Level (0–5)</th>
                       <th className="px-4 py-2.5">Projected Arrival</th>
                       <th className="px-4 py-2.5">Projected End</th>
-                      <th className="px-4 py-2.5">Tornado (Prob / Level)</th>
-                      <th className="px-4 py-2.5">Wind (Prob / Level)</th>
-                      <th className="px-4 py-2.5">Hail (Prob / Level)</th>
+                      {effectiveDay === 3 ? (
+                        <th className="px-4 py-2.5">Combined Severe (Prob / Level)</th>
+                      ) : (
+                        <>
+                          <th className="px-4 py-2.5">Tornado (Prob / Level)</th>
+                          <th className="px-4 py-2.5">Wind (Prob / Level)</th>
+                          <th className="px-4 py-2.5">Hail (Prob / Level)</th>
+                        </>
+                      )}
                       <th className="px-4 py-2.5">Storm Fuel / Gust</th>
                     </tr>
                   </thead>
@@ -2903,6 +3092,17 @@ export function SeverePage({
                         <td className="px-4 py-2 font-mono text-slate-600 dark:text-slate-300">
                           {p.end_time ?? '—'}
                         </td>
+                        {effectiveDay === 3 ? (
+                          <td className="px-4 py-2 font-mono">
+                            {p.wind_prob_pct}% · <strong className={heelerLevelTextCls(p.wind_intensity)}>{p.wind_intensity}/5</strong>
+                            {(p.wind_sig ?? 0) >= 1 && (
+                              <span className="ml-1.5 px-1.5 py-0.5 rounded text-[9.5px] font-bold bg-pink-500/20 text-pink-600 dark:text-pink-300 border border-pink-500/40">
+                                {(p.wind_sig ?? 0) >= 2 ? 'High Sig' : 'Sig'}
+                              </span>
+                            )}
+                          </td>
+                        ) : (
+                        <>
                         <td className="px-4 py-2 font-mono">
                           {p.tornado_prob_pct}% · <strong className={heelerLevelTextCls(p.tornado_intensity)}>{p.tornado_intensity}/5</strong>
                           {(p.tornado_sig ?? 0) >= 1 && (
@@ -2927,6 +3127,8 @@ export function SeverePage({
                             </span>
                           )}
                         </td>
+                        </>
+                        )}
                         <td className="px-4 py-2 font-mono text-slate-500 dark:text-slate-400">
                           {p.peak_cape_jkg.toLocaleString()} · {p.peak_gust_mph} mph
                         </td>

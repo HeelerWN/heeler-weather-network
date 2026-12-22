@@ -237,6 +237,7 @@ export function ArkansasBaseMap({
 
   const applySplitClip = (map: L.Map) => {
     const heelerPane = map.getPane('heelerPane');
+    const heelerBorderPane = map.getPane('heelerBorderPane');
     const spcPane = map.getPane('spcPane');
     const spcBorderPane = map.getPane('spcBorderPane');
     const heelerPillPane = map.getPane('heelerPillPane');
@@ -245,6 +246,7 @@ export function ArkansasBaseMap({
 
     if (!splitEnabledRef.current) {
       heelerPane.style.clip = '';
+      if (heelerBorderPane) heelerBorderPane.style.clip = '';
       heelerPillPane.style.clip = '';
       spcPane.style.clip = '';
       spcBorderPane.style.clip = '';
@@ -261,6 +263,7 @@ export function ArkansasBaseMap({
     const leftClip = `rect(${nw.y}px, ${clipX}px, ${se.y}px, ${nw.x}px)`;
     const rightClip = `rect(${nw.y}px, ${se.x}px, ${se.y}px, ${clipX}px)`;
     heelerPane.style.clip = leftClip;
+    if (heelerBorderPane) heelerBorderPane.style.clip = leftClip;
     heelerPillPane.style.clip = leftClip;
     spcPane.style.clip = rightClip;
     spcBorderPane.style.clip = rightClip;
@@ -314,6 +317,11 @@ export function ArkansasBaseMap({
     const spcPane = map.createPane('spcPane');
     spcPane.style.zIndex = '325';
     spcPane.style.pointerEvents = 'none';
+
+    // Dedicated crisp Heeler Sig border pane sits ABOVE county lines (400) & SPC fill (325) so pink dash-dot is never buried!
+    const heelerBorderPane = map.createPane('heelerBorderPane');
+    heelerBorderPane.style.zIndex = '452';
+    heelerBorderPane.style.pointerEvents = 'none';
 
     const spcBorderPane = map.createPane('spcBorderPane');
     spcBorderPane.style.zIndex = '455';
@@ -661,16 +669,16 @@ export function ArkansasBaseMap({
       } border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 overflow-hidden shadow-sm`}
     >
       {!compact && (
-        <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <h3 className="font-bold text-sm sm:text-base text-slate-900 dark:text-white truncate">{title}</h3>
-            {subtitle && (
-              <p className="text-xs text-slate-500 dark:text-slate-400 truncate" title={subtitle}>{subtitle}</p>
-            )}
+        <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 space-y-1">
+          <div className="flex items-start justify-between gap-2">
+            <h3 className="font-bold text-sm sm:text-base text-slate-900 dark:text-white leading-snug">{title}</h3>
+            <span className={`shrink-0 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${badgeCls}`}>
+              {badgeText}
+            </span>
           </div>
-          <span className={`shrink-0 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${badgeCls}`}>
-            {badgeText}
-          </span>
+          {subtitle && (
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-snug">{subtitle}</p>
+          )}
         </div>
       )}
       <div className={compact ? 'relative isolate flex-1 min-h-0' : 'relative isolate'}>

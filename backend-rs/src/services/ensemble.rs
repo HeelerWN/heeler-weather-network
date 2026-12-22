@@ -1434,10 +1434,27 @@ pub async fn fetch_point_ensemble(
             .as_ref()
             .and_then(|d| d.tmax_f)
             .filter(|v| v.is_finite() && (-30.0..=125.0).contains(v));
+        // Cold-front morning-TMIN vs 24h calendar-day-low guard: NBM S3 TMIN covers 00Z–12Z (morning low only).
+        // When a strong afternoon/evening cold front drops temperatures sharply before midnight CT (e.g., 53°F morning
+        // vs 31°F late-evening calendar min), skip 12h morning-only S3 TMIN and keep calendar-day `ncep_nbm_conus`!
+        let cal_lo_ref: Option<f64> = lows
+            .iter()
+            .find(|(mi, _)| *mi == 1)
+            .map(|(_, v)| *v)
+            .or_else(|| {
+                let mut vs: Vec<f64> = lows.iter().map(|(_, v)| *v).collect();
+                if vs.is_empty() {
+                    None
+                } else {
+                    vs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    Some(vs[vs.len() / 2])
+                }
+            });
         let nbm_s3_lo_opt = nbm_s3_day
             .as_ref()
             .and_then(|d| d.tmin_f)
-            .filter(|v| v.is_finite() && (-30.0..=110.0).contains(v));
+            .filter(|v| v.is_finite() && (-30.0..=110.0).contains(v))
+            .filter(|&nl| cal_lo_ref.map(|cl| nl - cl <= 5.0).unwrap_or(true));
         if nbm_s3_hi_opt.is_some()
             && highs.iter().any(|(mi, _)| *mi != 1 && w_high.get(*mi).copied().unwrap_or(0.0) > 0.0)
             && w_high.len() > 1
@@ -3099,9 +3116,9 @@ pub fn build_severe_summary(
     }
 }
 
-/// Quantizes a probability strictly onto 0%..=90% in 5% increments.
+/// Quantizes a probability strictly onto 0%..=90% in 5% increments (standard 2.5% half-step cutoff).
 pub fn quantize_5pct(raw: f64) -> u8 {
-    if raw < 2.0 {
+    if !raw.is_finite() || raw < 2.5 {
         return 0;
     }
     let clamped = raw.clamp(0.0, 90.0);
@@ -3975,8 +3992,8 @@ mod tests {
     #[test]
     fn quantize_strictly_steps_by_5_up_to_90() {
         assert_eq!(quantize_5pct(0.0), 0);
-        assert_eq!(quantize_5pct(1.9), 0);
-        assert_eq!(quantize_5pct(2.0), 5);
+        assert_eq!(quantize_5pct(2.4), 0);
+        assert_eq!(quantize_5pct(2.5), 5);
         assert_eq!(quantize_5pct(13.0), 15);
         assert_eq!(quantize_5pct(47.6), 50);
         assert_eq!(quantize_5pct(98.0), 90);

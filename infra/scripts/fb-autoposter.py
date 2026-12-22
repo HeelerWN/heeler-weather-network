@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import hashlib
 import io
 import json
 import math
@@ -29,6 +30,7 @@ import mimetypes
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -124,12 +126,15 @@ HEELER_LEVEL_NAMES = {
 
 def heeler_level_label(level: int, sig: int = 0, short: bool = False) -> str:
     lvl = max(0, min(5, int(level or 0)))
+    sig_n = int(sig or 0)
     name = HEELER_LEVEL_NAMES.get(lvl, "None")
+    sig_short = "High Sig" if sig_n >= 2 else "Sig"
+    sig_long = "Heeler High Sig" if sig_n >= 2 else "Heeler Sig"
     if short:
         base = f"{lvl}/5 {name}"
-        return f"{base} · Sig" if int(sig or 0) >= 1 else base
-    base = f"Level {lvl}/5 — {name}"
-    return f"{base} (Heeler Sig)" if int(sig or 0) >= 1 else base
+        return f"{base} · {sig_short}" if sig_n >= 1 else base
+    base = f"Level {lvl}/5 — {name} Risk" if lvl >= 1 else f"Level {lvl}/5 — {name}"
+    return f"{base} ({sig_long})" if sig_n >= 1 else base
 
 
 def confidence_from_spread(spread_level: Any, avg_spread_f: Any = None) -> tuple[str, tuple[int, int, int]]:
@@ -190,7 +195,9 @@ def sanitize_public_weather_text(text: str) -> str:
     t = re.sub(r"\b(?:live\s+)?NEXRAD(?:\s+radar)?\b", "live radar", t, flags=re.IGNORECASE)
     t = re.sub(r"\blive\s+live\b", "live", t, flags=re.IGNORECASE)
     t = re.sub(r"\s*\bHatched\b\s*", " ", t, flags=re.IGNORECASE)
-    t = re.sub(r"\s+\)", ")", t)
+    t = re.sub(r"\(\s*\)", "", t)
+    t = re.sub(r"\s+([.,;:!?)])", r"\1", t)
+    t = re.sub(r"\(\s+", "(", t)
     # Scrub raw internal model names & storm-scale physics jargon from public Facebook captions
     t = re.sub(r"\bHeeler\s+Severe\s+ML\s+v\d+(?:\.\d+)?\b", "Heeler Model", t, flags=re.IGNORECASE)
     t = re.sub(r"\bML-MOS\s+v\d+(?:\.\d+)?\b", "Arkansas AI calibration", t, flags=re.IGNORECASE)
@@ -1277,8 +1284,16 @@ def draw_nws_spc_clean_overlay(
                         halo_extra=int(round(2.8 * ss)),
                     )
 
-    # 3. Official NWS SPC Stronger-Storm Zone (CIG1/CIG2/CIG3/SIGN) — crisp white dotted outline
+    # 3. Official NWS SPC Stronger-Storm Zone (CIG1/CIG2/CIG3/SIGN) — tier-colored outline (White / Yellow / Pink)
     for cfeat in cig_features or []:
+        cprops = cfeat.get("properties") or {}
+        clbl = f"{cprops.get('LABEL') or ''} {cprops.get('LABEL2') or ''}".upper()
+        if "CIG3" in clbl or "GROUP 3" in clbl:
+            ccol, cw, cpat = (244, 114, 182, 250), 3.4, [8.0 * ss, 3.5 * ss, 2.5 * ss, 3.5 * ss]
+        elif "CIG2" in clbl or "GROUP 2" in clbl:
+            ccol, cw, cpat = (253, 224, 71, 250), 3.0, [6.5 * ss, 4.5 * ss, 2.5 * ss, 4.5 * ss]
+        else:
+            ccol, cw, cpat = (248, 250, 252, 250), 2.8, [3.5 * ss, 7.5 * ss]
         for ring in iter_geojson_rings(cfeat.get("geometry") or {}):
             pts_hi = [((px - x0) * ss, (py - y0) * ss) for px, py in (proj.pt(lon, lat) for lon, lat in ring)]
             if len(pts_hi) >= 3:
@@ -1286,9 +1301,9 @@ def draw_nws_spc_clean_overlay(
                 draw_styled_polyline(
                     sd,
                     pts_hi,
-                    color=(248, 250, 252, 250),  # crisp white dotted contour
-                    width=int(round(2.8 * ss)),
-                    pattern=[3.5 * ss, 7.5 * ss],
+                    color=ccol,
+                    width=int(round(cw * ss)),
+                    pattern=cpat,
                     halo_color=(10, 16, 30, 235),
                     halo_extra=int(round(2.4 * ss)),
                 )
@@ -1420,7 +1435,7 @@ def _extract_spc_cig_features(severe_payload: dict[str, Any]) -> list[dict[str, 
             lbl2 = str(props.get("LABEL2") or props.get("label2") or "").strip().lower()
             if re.match(r"^(CIG\d+|SIGN)$", lbl) or "conditional intensity" in lbl2 or "significant" in lbl2:
                 geom = feat.get("geometry") or {}
-                sig_key = json.dumps(geom, sort_keys=True)[:240]
+                sig_key = hashlib.sha256(f"{lbl}:{json.dumps(geom, sort_keys=True)}".encode()).hexdigest()
                 if sig_key not in seen_geom:
                     seen_geom.add(sig_key)
                     out.append(feat)
@@ -1490,11 +1505,21 @@ def render_severe_graphic(
             for p in all_pts
             if p.get("lon") is not None and p.get("lat") is not None
         ]
-    draw_ensemble_idw_layer(overlay, proj, map_box, ens_samples, min_threshold=5.0, cool_severe_ramp=True)
+    has_only_2pct_tor = (not is_extended) and (not is_day3) and any(s[2] >= 2.0 for s in ens_samples) and not any(s[2] >= 5.0 for s in ens_samples)
+    drew_idw = bool(
+        draw_ensemble_idw_layer(
+            overlay,
+            proj,
+            map_box,
+            ens_samples,
+            min_threshold=2.0 if has_only_2pct_tor else 5.0,
+            cool_severe_ramp=True,
+        )
+    )
 
-    # Layer 2: Heeler Sig Stronger-Storm Contour (pink dash-dot on sigGrid >= 0.55, Days 1-2)
+    # Layer 2: Heeler Sig Stronger-Storm Contour (pink dash-dot on sigGrid >= 0.55, Days 1-3)
     drew_heeler_sig = False
-    if not is_extended and not is_day3:
+    if not is_extended:
         sig_samples = [
             (
                 float(p["lon"]),
@@ -1513,23 +1538,23 @@ def render_severe_graphic(
         drew_heeler_sig = draw_heeler_sig_contour(overlay, proj, map_box, sig_samples, threshold=0.55)
 
     # Layer 3 & 4: Official NWS SPC Zero-Mud Overlay (inward colored ribbon + dashed border)
-    # + Official NWS CIG/SIGN Stronger-Storm Zone (crisp white dotted outline)
+    # + Official NWS CIG/SIGN Stronger-Storm Zone (tier-colored outline on Days 1-3!)
     spc_geo = severe_payload.get("spc_geojson") if is_extended else (severe_payload.get("spc_overlays") or {}).get("categorical")
-    cig_feats = [] if (is_extended or is_day3) else _extract_spc_cig_features(severe_payload)
+    cig_feats = [] if is_extended else _extract_spc_cig_features(severe_payload)
     drew_spc, drew_cig = draw_nws_spc_clean_overlay(overlay, proj, map_box, spc_geo, is_extended, cig_features=cig_feats)
 
-    # Plot top Arkansas city pills (0-5 Risk Levels + Heeler Sig, zero raw SLGT/MRGL acronyms!)
+    # Plot top Arkansas city pills (0-5 Risk Levels + Heeler Sig, zero raw SLGT/MRGL acronyms, spaced cleanly!)
     od = ImageDraw.Draw(overlay)
     city_offsets = {
-        "Fayetteville": (-22, 10),
+        "Fayetteville": (-24, 10),
         "Harrison": (30, -14),
         "Jonesboro": (4, 0),
-        "Fort Smith": (-22, 4),
-        "Russellville": (14, -18),
-        "Beebe": (52, -16),
-        "Little Rock": (12, 2),
-        "Hot Springs": (-42, 18),
-        "Pine Bluff": (42, 18),
+        "Fort Smith": (-34, 8),
+        "Russellville": (12, -26),
+        "Beebe": (62, -14),
+        "Little Rock": (12, 4),
+        "Hot Springs": (-42, 20),
+        "Pine Bluff": (44, 18),
         "Texarkana": (-10, -40),
         "El Dorado": (44, -46),
     }
@@ -1564,7 +1589,12 @@ def render_severe_graphic(
             spc_lvl = SPC_RANK.get(cat, 0)
             top = max(tor, wnd, hil)
             if hlr_sig >= 1:
-                val = f"Hlr {hlr_lvl}/5 Sig · {top}%"
+                sig_lbl = "High Sig" if hlr_sig >= 2 else "Sig"
+                val = (
+                    f"NWS {spc_lvl}/5 · Hlr {hlr_lvl}/5 {sig_lbl}"
+                    if spc_lvl >= 1
+                    else f"Hlr {hlr_lvl}/5 {sig_lbl} · {top}%"
+                )
                 vcol = (249, 168, 212)  # bright pink
                 bcol = (244, 114, 182, 240)
             elif spc_lvl >= 1 and not is_day3:
@@ -1585,15 +1615,17 @@ def render_severe_graphic(
                 bcol = (71, 85, 105, 195)
         draw_city_pill(od, px + dx, py + dy, cname, val, val_color=vcol, border_color=bcol)
 
-    legend_items: list[tuple[Any, ...]] = [
-        ((99, 102, 241), "Heeler Model (Shaded)", "fill"),
-        ((250, 204, 21), "Official NWS SPC", "dashed"),
-    ]
+    legend_items: list[tuple[Any, ...]] = []
+    if drew_idw:
+        legend_items.append(((99, 102, 241), "Heeler Model (Shaded)", "fill"))
+    if drew_spc:
+        legend_items.append(((250, 204, 21), "Official NWS SPC", "dashed"))
     if drew_heeler_sig:
         legend_items.append(((244, 114, 182), "Heeler Sig (Stronger Storms)", "dashdot"))
     if drew_cig:
         legend_items.append(((248, 250, 252), "NWS Stronger-Storm Zone", "dotted"))
-    draw_map_legend(od, map_box, legend_items)
+    if legend_items:
+        draw_map_legend(od, map_box, legend_items)
     composite_clipped(canvas, overlay, map_box)
 
     # Right panel — side-by-side Official NWS SPC vs. Heeler (0-5 Scale + Sig)
@@ -2325,11 +2357,14 @@ def _severe_has_sig_zone(payload_c: dict[str, Any]) -> bool:
 def compute_severe_coarse_sig(cand: tuple[int, str, dict[str, Any], bool, str]) -> str:
     rank, _sig, payload_c, is_ext_c, mode_lbl = cand
     if is_ext_c:
-        return f"ext:{payload_c.get('date')}:r{rank}"
+        spc_p = int(payload_c.get("spc_max_prob_pct") or 0)
+        return f"ext:{payload_c.get('date')}:spc{spc_p}"
     day_num = int(payload_c.get("outlook_day") or (3 if "3" in mode_lbl else 2 if "2" in mode_lbl else 1))
     target_d = _active_convective_base_date() + dt.timedelta(days=day_num - 1)
+    ar_pts = [p for p in (payload_c.get("points") or []) if p.get("in_arkansas", True)]
+    spc_r = max((SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0) for p in ar_pts), default=0)
     sig_flag = 1 if _severe_has_sig_zone(payload_c) else 0
-    return f"d{day_num}:{target_d.isoformat()}:r{rank}:s{sig_flag}"
+    return f"d{day_num}:{target_d.isoformat()}:spc{spc_r}:r{rank}:s{sig_flag}"
 
 
 def _last_non_alert_post_ts(state: dict[str, Any]) -> float:
@@ -2375,10 +2410,10 @@ def evaluate_severe_candidate() -> tuple[int, str, dict[str, Any], bool, str] | 
             for p in ar_pts
         )
         if max_rank >= 2 or max_tor >= 10 or max_wh >= 25 or max_hlr_lvl >= 2 or any_hlr_sig:
-            # Keep upgrade rank anchored to Official NWS SPC rank (min 2) so Heeler model wobble never double-posts
-            score = max(max_rank, 2)
-            sig = f"day{day}:rank{max_rank}:tor{max_tor}:wh{max_wh}"
-            if best is None or score > best[0]:
+            # Keep raw SPC rank distinguishable from Heeler-only triggers so Official SPC Slight (0/1 -> 2) upgrades ALWAYS fire!
+            score = max(max_rank, 1)
+            sig = f"day{day}:spc{max_rank}:tor{max_tor}:wh{max_wh}"
+            if best is None or (score, max_hlr_lvl) > (best[0], 0):
                 best = (score, sig, s, False, f"Day {day}")
 
     if best is not None:
@@ -2393,8 +2428,9 @@ def evaluate_severe_candidate() -> tuple[int, str, dict[str, Any], bool, str] | 
             hlr_p = int(d_item.get("heeler_max_prob_pct") or 0)
             if spc_p >= 15 or hlr_p >= 25:
                 key = (spc_p, hlr_p)
+                ext_rank = 3 if spc_p >= 30 else (2 if spc_p >= 15 else 1)
                 sig = f"ext:{d_item.get('date')}:spc{spc_p}:hlr{hlr_p}"
-                cand_ext = (2, sig, d_item, True, str(d_item.get("day_label") or "Days 4–8"))
+                cand_ext = (ext_rank, sig, d_item, True, str(d_item.get("day_label") or "Days 4–8"))
                 if best_ext is None or key > best_ext[0]:
                     best_ext = (key, cand_ext)
         if best_ext is not None:
@@ -2449,7 +2485,10 @@ def build_severe_post(
         tor_sig_n = sum(1 for p in ar_pts if int(p.get("tornado_sig") or 0) >= 1)
         wnd_sig_n = sum(1 for p in ar_pts if int(p.get("wind_sig") or 0) >= 1)
         hil_sig_n = sum(1 for p in ar_pts if int(p.get("hail_sig") or 0) >= 1)
-        max_hlr_sig = 1 if (tor_sig_n or wnd_sig_n or hil_sig_n) else 0
+        max_hlr_sig = max(
+            (max(int(p.get("tornado_sig") or 0), int(p.get("wind_sig") or 0), int(p.get("hail_sig") or 0)) for p in ar_pts),
+            default=0,
+        )
 
         spc_rank_n = SPC_RANK.get(str(top_cat).upper(), 0)
         headline_risk = (
@@ -2461,7 +2500,7 @@ def build_severe_post(
         # On Day 3, wind_prob_pct holds Combined Severe probability (SPC & Heeler do not split Tor/Wind/Hail on Day 3!)
         if day_num == 3:
             prob_line = (
-                f"Heeler Day 3 Model (0–5 scale): {heeler_level_label(max_hlr_lvl)} — "
+                f"Heeler Day 3 Model (0–5 scale): {heeler_level_label(max_hlr_lvl, max_hlr_sig)} — "
                 f"Peak Combined Severe Probability: {max_wnd}% within 25 miles (all hazards combined, NOT wind-only)"
             )
         else:
@@ -2943,10 +2982,16 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
                 coarse_sig = compute_severe_coarse_sig(cand)
                 prev_sig = str(state.get("last_severe_sig") or "")
                 sig_base = coarse_sig.rsplit(":s", 1)[0] if ":s" in coarse_sig else coarse_sig
-                # Treat legacy pre-":s" signatures (e.g. "d2:2026-12-22:r2") as matching so upgrade never double-posts an already-posted day
+                day_prefix = ":".join(coarse_sig.split(":")[:2])
+                same_day_prev = prev_sig.startswith(f"{day_prefix}:")
                 same_sig = (coarse_sig == prev_sig) or (prev_sig == sig_base)
                 sig_upgraded = coarse_sig.endswith(":s1") and prev_sig == f"{sig_base}:s0"
-                rank_upgraded = rank > int(state.get("last_severe_rank", 0))
+                # Scope rank upgrade cleanly to the same target day (or any brand-new higher-tier day!)
+                rank_upgraded = (
+                    (rank > int(state.get("last_severe_rank", 0)))
+                    if same_day_prev
+                    else (rank >= 2 and not same_sig)
+                )
                 upgraded_any = rank_upgraded or sig_upgraded
 
                 target_d_iso = (_active_convective_base_date()).isoformat()

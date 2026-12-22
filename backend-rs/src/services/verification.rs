@@ -290,7 +290,7 @@ async fn log_head_to_head_forecasts(
                                     phys_min_lo = phys_min_lo.min(lf);
                                     phys_max_hi = phys_max_hi.max(hf);
                                 }
-                                if matches!(m, "gfs_seamless" | "ncep_nbm_conus" | "gfs_hrrr" | "ecmwf_ifs" | "icon_seamless" | "gem_seamless") {
+                                if matches!(m, "gfs_seamless" | "ncep_nbm_conus" | "gfs_hrrr" | "ncep_rrfs_conus" | "ecmwf_ifs" | "icon_seamless" | "gem_seamless" | "ukmo_seamless") {
                                     phys_max_pcp = phys_max_pcp.max(pcp);
                                 }
                                 model_rows.push((m, hf, lf, pop_opt, pcp, rh_opt, wind_opt, cloud_opt, wcode_opt));
@@ -324,6 +324,24 @@ async fn log_head_to_head_forecasts(
                         let has_non_nbm_om_lo = model_rows.iter().any(|r| {
                             r.0 != "ncep_nbm_conus" && prior_low_model_weight(r.0, lead_h) > 0.0
                         });
+                        // Cold-front morning-TMIN vs 24h calendar-day-low guard (1-to-1 with ensemble.rs!):
+                        // Skip 12h morning-only `noaa_nbm_s3` TMIN when an evening cold front drops 24h calendar min >5°F lower.
+                        let cal_lo_ref = model_rows
+                            .iter()
+                            .find(|r| r.0 == "ncep_nbm_conus")
+                            .map(|r| r.2)
+                            .or_else(|| {
+                                let mut vs: Vec<f64> = model_rows.iter().map(|r| r.2).collect();
+                                if vs.is_empty() {
+                                    None
+                                } else {
+                                    vs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                                    Some(vs[vs.len() / 2])
+                                }
+                            });
+                        let nbm_s3_lo_opt = nbm_s3_lo_opt
+                            .filter(|&nl| cal_lo_ref.map(|cl| nl - cl <= 5.0).unwrap_or(true));
+
                         let mut det_hi_pairs: Vec<(f64, f64)> = Vec::new();
                         let mut det_lo_pairs: Vec<(f64, f64)> = Vec::new();
 
@@ -473,7 +491,7 @@ async fn log_head_to_head_forecasts(
                                     day_of_year: doy,
                                     lat: loc.lat,
                                     lon: loc.lon,
-                                    lead_day: d_idx,
+                                    lead_day: lead_days_i64 as usize,
                                 })
                             } else {
                                 MlMosAdjustment::default()
@@ -526,7 +544,7 @@ async fn log_head_to_head_forecasts(
                                         .and_then(|a| a.get(d_idx))
                                         .and_then(|v| v.as_f64())
                                         .is_some();
-                                    if d_idx >= 2 && !aifs_in_om {
+                                    if lead_days_i64 >= 2 && !aifs_in_om {
                                         let aifs_hb = adaptive.model_high_bias_f.get("ecmwf_aifs_s3").copied().unwrap_or(0.0);
                                         let aifs_lb = adaptive.model_low_bias_f.get("ecmwf_aifs_s3").copied().unwrap_or(0.0);
                                         heeler_hi = heeler_hi * 0.86 + (ah - aifs_hb) * 0.14;
@@ -885,9 +903,11 @@ fn convective_day_date_str() -> String {
 }
 
 /// Logs Day 1 Severe probabilities (Tornado/Wind/Hail/Combined) for all tracked Arkansas hubs
-/// into `verification_storm_events` (zero extra API calls; piggybacks on Day 1 Severe map).
-pub fn log_day1_severe_predictions(cache: &CacheStore, points: &[SeverePoint]) {
-    let target_date = convective_day_date_str();
+/// into `verification_storm_events` using the exact SPC convective target date (preventing
+/// 06Z–12Z rollover from overwriting yesterday's storm verification row!).
+pub fn log_day1_severe_predictions(cache: &CacheStore, target_date_opt: Option<&str>, points: &[SeverePoint]) {
+    let fallback = convective_day_date_str();
+    let target_date = target_date_opt.unwrap_or(&fallback);
     for pt in points {
         if !VERIFICATION_HUB_IDS.contains(&pt.id.as_str()) {
             continue;

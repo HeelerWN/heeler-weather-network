@@ -1024,7 +1024,7 @@ impl CacheStore {
         let mut model_brier: HashMap<String, (f64, usize)> = HashMap::new();
 
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT vf.provider,
+            "SELECT CASE WHEN vf.provider = 'ecmwf_ifs025' THEN 'ecmwf_ifs' ELSE vf.provider END AS prov,
                     AVG(ABS(vf.high_f - vo.actual_high_f)) AS hi_mae,
                     AVG(ABS(vf.low_f - vo.actual_low_f)) AS lo_mae,
                     AVG(ABS(vf.high_f - vo.actual_high_f) + ABS(vf.low_f - vo.actual_low_f)) * 0.5 AS comb_mae,
@@ -1041,7 +1041,7 @@ impl CacheStore {
                AND vf.provider NOT IN ('heeler_ai', 'nws_official')
                AND vf.provider NOT LIKE 'heeler_long_range%'
                AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
-             GROUP BY vf.provider",
+             GROUP BY prov",
         ) {
             if let Ok(rows) = stmt.query_map(params![cutoff], |r| {
                 Ok((
@@ -1067,11 +1067,20 @@ impl CacheStore {
             }
         }
 
-        let build_mults = |scores: &HashMap<String, (f64, usize)>, exp: f64, lo_c: f64, hi_c: f64| -> (HashMap<String, f64>, usize) {
+        let build_mults = |scores: &HashMap<String, (f64, usize)>, exp: f64, lo_c: f64, hi_c: f64, exclude_from_avg: &[&str]| -> (HashMap<String, f64>, usize) {
             let mut out = HashMap::new();
             let mut max_n = 0usize;
             if !scores.is_empty() {
-                let avg: f64 = scores.values().map(|(m, _)| *m).sum::<f64>() / scores.len() as f64;
+                let active_vals: Vec<f64> = scores
+                    .iter()
+                    .filter(|(k, _)| !exclude_from_avg.contains(&k.as_str()))
+                    .map(|(_, (m, _))| *m)
+                    .collect();
+                let avg: f64 = if active_vals.len() >= 2 {
+                    active_vals.iter().sum::<f64>() / active_vals.len() as f64
+                } else {
+                    scores.values().map(|(m, _)| *m).sum::<f64>() / scores.len() as f64
+                };
                 for (prov, (m, n)) in scores {
                     max_n = max_n.max(*n);
                     let shrink = (*n as f64) / (*n as f64 + 10.0);
@@ -1083,10 +1092,13 @@ impl CacheStore {
             (out, max_n)
         };
 
-        let (multipliers, n_comb) = build_mults(&model_comb, 1.4, 0.40, 1.75);
-        let (high_multipliers, _) = build_mults(&model_hi, 1.4, 0.40, 1.75);
-        let (low_multipliers, _) = build_mults(&model_lo, 1.4, 0.40, 1.75);
-        let (precip_multipliers, _) = build_mults(&model_brier, 1.0, 0.55, 1.55);
+        // Exclude zero-temp-prior Day 0-2 models (`ukmo_seamless`, `ncep_aigfs025`) from the temp `avg` baseline
+        // so high-MAE non-temp models cannot inflate `avg` and falsely reward mediocre models over NBM!
+        const TEMP_AVG_EXCL: &[&str] = &["ukmo_seamless", "ncep_aigfs025"];
+        let (multipliers, n_comb) = build_mults(&model_comb, 1.4, 0.40, 1.75, TEMP_AVG_EXCL);
+        let (high_multipliers, _) = build_mults(&model_hi, 1.4, 0.40, 1.75, TEMP_AVG_EXCL);
+        let (low_multipliers, _) = build_mults(&model_lo, 1.4, 0.40, 1.75, TEMP_AVG_EXCL);
+        let (precip_multipliers, _) = build_mults(&model_brier, 1.0, 0.55, 1.55, &[]);
         let mut total_samples = n_comb;
 
         // 1b. Hierarchical Empirical Bayes Per-Station + Statewide rolling per-model High & Low bias
@@ -1098,7 +1110,7 @@ impl CacheStore {
             .to_string();
         let mut sw_model_bias: HashMap<String, (Option<f64>, Option<f64>, usize)> = HashMap::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT vf.provider,
+            "SELECT CASE WHEN vf.provider = 'ecmwf_ifs025' THEN 'ecmwf_ifs' ELSE vf.provider END AS prov,
                     AVG(vf.high_f - vo.actual_high_f) AS hi_bias,
                     AVG(vf.low_f - vo.actual_low_f) AS lo_bias,
                     COUNT(*) AS n
@@ -1113,7 +1125,7 @@ impl CacheStore {
                    'ncep_aigfs025', 'ukmo_seamless', 'gem_seamless'
                )
                AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
-             GROUP BY vf.provider",
+             GROUP BY prov",
         ) {
             if let Ok(rows) = stmt.query_map(params![regime_cutoff], |r| {
                 Ok((
@@ -1134,7 +1146,7 @@ impl CacheStore {
         let mut st_model_bias: HashMap<String, (Option<f64>, Option<f64>, usize)> = HashMap::new();
         if !station_id.is_empty() {
             if let Ok(mut stmt) = conn.prepare(
-                "SELECT vf.provider,
+                "SELECT CASE WHEN vf.provider = 'ecmwf_ifs025' THEN 'ecmwf_ifs' ELSE vf.provider END AS prov,
                         AVG(vf.high_f - vo.actual_high_f) AS hi_bias,
                         AVG(vf.low_f - vo.actual_low_f) AS lo_bias,
                         COUNT(*) AS n
@@ -1150,7 +1162,7 @@ impl CacheStore {
                        'ncep_aigfs025', 'ukmo_seamless', 'gem_seamless'
                    )
                    AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
-                 GROUP BY vf.provider",
+                 GROUP BY prov",
             ) {
                 if let Ok(rows) = stmt.query_map(params![cutoff, station_id], |r| {
                     Ok((

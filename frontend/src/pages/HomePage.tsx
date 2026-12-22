@@ -451,7 +451,7 @@ export function HomePage({
     }
     const isDarkNow = hrCentral >= 18 || hrCentral <= 6;
     const winTxt = `${severe_summary.arrival_window ?? ''} ${severe_summary.end_window ?? ''}`.toUpperCase();
-    const nightWin = /\b(7|8|9|10|11)\s*PM\b|\b(12|1|2|3|4|5|6)\s*AM\b/.test(winTxt);
+    const nightWin = /\b(7|8|9|10|11)(?::\d{2})?\s*PM\b|\b(12|1|2|3|4|5|6)(?::\d{2})?\s*AM\b/.test(winTxt);
     return isDarkNow || nightWin;
   }, [liveAlerts, data.alerts, severe_summary, nowDate]);
 
@@ -1181,10 +1181,15 @@ export function HomePage({
               {severe_summary.headline}
               {severe_summary.arrival_window
                 ? ` · Window: ${severe_summary.arrival_window} – ${severe_summary.end_window ?? 'TBD'}`
+                : severe_summary.spc_category && !['NONE', 'TSTM'].includes(severe_summary.spc_category.toUpperCase())
+                ? ' · Official NWS SPC outlook active nearby — check the Severe tab for full statewide timing.'
                 : ' · No severe storm window expected in the next 24 hours.'}
             </p>
             <p className="text-[11px] text-[#787166] dark:text-[#8f8a82] mt-1.5 leading-snug">
-              Heeler Model odds (% = chance within 25 miles of a spot; 5–10% tornado risk is serious, unlike a 10% rain chance).
+              Heeler Model odds (% = chance within 25 miles; 5–10% tornado risk is serious, unlike a 10% rain chance).
+              {((severe_summary.tornado_sig ?? 0) >= 1 || (severe_summary.wind_sig ?? 0) >= 1 || (severe_summary.hail_sig ?? 0) >= 1) && (
+                <> <strong className="text-pink-600 dark:text-pink-300">Sig</strong> = stronger-storm potential (EF2+ tornado, 75+ mph wind, or 2&quot;+ hail).</>
+              )}
             </p>
 
             <div className="mt-4 space-y-2.5">
@@ -1224,7 +1229,16 @@ export function HomePage({
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
                       {item.sig >= 1 && (
-                        <span className="px-2 py-1 rounded-lg text-[10.5px] font-bold border bg-pink-500/15 text-pink-600 dark:text-pink-300 border-pink-500/40">
+                        <span
+                          title={
+                            item.name.includes('Tornado')
+                              ? 'Heeler Sig: elevated chance of stronger EF2+ tornadoes'
+                              : item.name.includes('Wind')
+                              ? 'Heeler Sig: elevated chance of 75+ mph damaging gusts'
+                              : 'Heeler Sig: elevated chance of 2"+ hail'
+                          }
+                          className="px-2 py-1 rounded-lg text-[10.5px] font-bold border bg-pink-500/15 text-pink-600 dark:text-pink-300 border-pink-500/40"
+                        >
                           {item.sig >= 2 ? 'High Sig' : 'Sig'}
                         </span>
                       )}

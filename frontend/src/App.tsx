@@ -581,7 +581,7 @@ export function App() {
     }
     return 1;
   });
-  const [severeData, setSevereData] = useState<SevereMapResponse | null>(null);
+  const [severeDataByDay, setSevereDataByDay] = useState<Partial<Record<1 | 2 | 3, SevereMapResponse>>>({});
   const [severeExtendedData, setSevereExtendedData] = useState<SevereExtendedResponse | null>(null);
   const [severeLoading, setSevereLoading] = useState<boolean>(false);
   const [severeError, setSevereError] = useState<string | null>(null);
@@ -1192,11 +1192,12 @@ export function App() {
             if (!cancelled && !silent) setSevereLoading(false);
           });
       } else {
+        const reqDay = severeDay;
         api
-          .severe(simulateFailover, severeDay)
+          .severe(simulateFailover, reqDay)
           .then((d) => {
             if (!cancelled) {
-              setSevereData(d);
+              setSevereDataByDay((prev) => ({ ...prev, [reqDay]: d }));
               setSevereError(null);
               tabLastFetchRef.current[cacheKey] = Date.now();
             }
@@ -1213,7 +1214,7 @@ export function App() {
     const sameDayCached =
       severeDay === '4-8'
         ? Boolean(severeExtendedData && severeExtendedData.days.length > 0)
-        : Boolean(severeData && (severeData.outlook_day ?? 1) === severeDay);
+        : Boolean(severeDataByDay[severeDay]);
     const lastTs = tabLastFetchRef.current[cacheKey] ?? 0;
     if (!sameDayCached || Date.now() - lastTs >= 300_000) {
       load(sameDayCached);
@@ -2170,7 +2171,7 @@ export function App() {
 
             {activeTab === 'severe' && (
               <SeverePage
-                data={severeData}
+                data={severeDay === '4-8' ? null : (severeDataByDay[severeDay] ?? null)}
                 extendedData={severeExtendedData}
                 loading={severeLoading}
                 error={severeError}

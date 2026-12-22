@@ -381,15 +381,30 @@ def main() -> None:
     cycle_id = f"{day_str}{cyc}"
     cycle_label = f"{day_str[:4]}-{day_str[4:6]}-{day_str[6:8]} {cyc}Z"
 
-    # Fetch .idx manifests in parallel
+    # Fetch .idx manifests in parallel across full 3h cadence (f03..f48 when Day 2 available)
+    # so every forecast hour is bucketed strictly into its true SPC 12Z–12Z convective date!
     d1_prob_hours = ["03", "06", "09", "12", "15", "18", "21", "24"]
     d1_6h_hours = ["06", "12", "18", "24"]
-    d2_prob_hours = ["30", "36", "42", "48"] if has_d2 else []
+    d2_prob_hours = ["27", "30", "33", "36", "39", "42", "45", "48"] if has_d2 else []
+    d2_ffri_hours = ["30", "36", "42", "48"] if has_d2 else []
+    all_prob_hours = d1_prob_hours + d2_prob_hours
+
+    cycle_dt = dt.datetime.strptime(cycle_id, "%Y%m%d%H").replace(tzinfo=dt.timezone.utc)
+    # Active SPC Day 1 convective date (rolls cleanly at 06Z)
+    active_d1_date = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=6)).strftime("%Y-%m-%d")
+    active_d2_date = (dt.datetime.strptime(active_d1_date, "%Y-%m-%d") + dt.timedelta(days=1)).strftime("%Y-%m-%d")
+
+    def conv_date_for_fh(fh_str: str) -> str:
+        valid_utc = cycle_dt + dt.timedelta(hours=int(fh_str))
+        # SPC convective day D runs D 12:00Z -> (D+1) 12:00Z; subtracting 12h01m maps 15Z..12Z(+1) cleanly to D!
+        return (valid_utc - dt.timedelta(hours=12, minutes=1)).strftime("%Y-%m-%d")
+
+    hour_to_conv_date: Dict[str, str] = {h: conv_date_for_fh(h) for h in all_prob_hours}
 
     idx_urls: Dict[str, str] = {}
-    for h in d1_prob_hours + d2_prob_hours:
+    for h in all_prob_hours:
         idx_urls[f"prob_{h}"] = f"{base_url}/refs.t{cyc}z.prob.f{h}.conus.grib2.idx"
-    for h in d1_6h_hours + d2_prob_hours:
+    for h in d1_6h_hours + d2_ffri_hours:
         idx_urls[f"ffri_{h}"] = f"{base_url}/refs.t{cyc}z.ffri.f{h}.conus.grib2.idx"
     for h in d1_6h_hours:
         idx_urls[f"lpmm_{h}"] = f"{base_url}/refs.t{cyc}z.lpmm.f{h}.conus.grib2.idx"
@@ -443,16 +458,17 @@ def main() -> None:
             gurl = f"{base_url}/refs.t{cyc}z.{prod}.f{hr}.conus.grib2"
             tasks.append((key, gurl, e))
 
-    # Day 1 hourly/3-hourly severe sweep (0-24h)
-    for h in d1_prob_hours:
-        add_task(f"uh25_d1_{h}", "prob", h, "MXUPHL", "5000-2000", meta_sub="prob >25:")
-        add_task(f"uh75_d1_{h}", "prob", h, "MXUPHL", "5000-2000", meta_sub="prob >75:")
-        add_task(f"uh150_d1_{h}", "prob", h, "MXUPHL", "5000-2000", meta_sub="prob >150:")
-        add_task(f"maxref50_d1_{h}", "prob", h, "MAXREF", "1000 m", meta_sub="prob >50:")
-        add_task(f"ltng_d1_{h}", "prob", h, "LTNG", meta_sub="prob >0.08")
-        add_task(f"cape1000_d1_{h}", "prob", h, "CAPE", "90-0 mb", meta_sub="prob >1000:")
-        add_task(f"cape2000_d1_{h}", "prob", h, "CAPE", "90-0 mb", meta_sub="prob >2000:")
-        add_task(f"hlcy200_d1_{h}", "prob", h, "HLCY", "3000-0 m", meta_sub="prob >200:")
+    # Unified 3-hourly severe sweep across all available forecast hours (bucketed by exact SPC 12Z–12Z convective date!)
+    for h in all_prob_hours:
+        add_task(f"uh25_h_{h}", "prob", h, "MXUPHL", "5000-2000", meta_sub="prob >25:")
+        add_task(f"uh75_h_{h}", "prob", h, "MXUPHL", "5000-2000", meta_sub="prob >75:")
+        add_task(f"uh150_h_{h}", "prob", h, "MXUPHL", "5000-2000", meta_sub="prob >150:")
+        add_task(f"maxref50_h_{h}", "prob", h, "MAXREF", "1000 m", meta_sub="prob >50:")
+        add_task(f"cape1000_h_{h}", "prob", h, "CAPE", "90-0 mb", meta_sub="prob >1000:")
+        add_task(f"hlcy200_h_{h}", "prob", h, "HLCY", "3000-0 m", meta_sub="prob >200:")
+        if h in d1_prob_hours:
+            add_task(f"ltng_h_{h}", "prob", h, "LTNG", meta_sub="prob >0.08")
+            add_task(f"cape2000_h_{h}", "prob", h, "CAPE", "90-0 mb", meta_sub="prob >2000:")
 
     # Day 1 24h precip & snow probabilities (single f24 file)
     add_task("apcp1_d1", "prob", "24", "APCP", "surface", "0-1 day", "prob >25.4:")
@@ -474,15 +490,9 @@ def main() -> None:
     add_task("ari10_d1", "ffri", "24", "APCP", "surface", "0-1 day", "prob >10:")
     add_task("ari100_d1", "ffri", "24", "APCP", "surface", "0-1 day", "prob >100:")
 
-    # Day 2 (24-48h) sweep if f48 available
+    # Day 2 (24-48h) precip/FFRI sweep if f48 available
     if has_d2:
-        for h in d2_prob_hours:
-            add_task(f"uh25_d2_{h}", "prob", h, "MXUPHL", "5000-2000", meta_sub="prob >25:")
-            add_task(f"uh75_d2_{h}", "prob", h, "MXUPHL", "5000-2000", meta_sub="prob >75:")
-            add_task(f"uh150_d2_{h}", "prob", h, "MXUPHL", "5000-2000", meta_sub="prob >150:")
-            add_task(f"maxref50_d2_{h}", "prob", h, "MAXREF", "1000 m", meta_sub="prob >50:")
-            add_task(f"cape1000_d2_{h}", "prob", h, "CAPE", "90-0 mb", meta_sub="prob >1000:")
-            add_task(f"hlcy200_d2_{h}", "prob", h, "HLCY", "3000-0 m", meta_sub="prob >200:")
+        for h in d2_ffri_hours:
             add_task(f"ppffg6_d2_{h}", "ffri", h, "PPFFG", "surface", meta_sub="prob >6:")
         add_task("apcp1_d2", "prob", "48", "APCP", "surface", "1-2 day", "prob >25.4:")
         add_task("apcp3_d2", "prob", "48", "APCP", "surface", "1-2 day", "prob >76.2:")
@@ -519,6 +529,15 @@ def main() -> None:
             f"NOMADS REFS fetch degraded: only {len(fetched)}/{len(tasks)} records decoded ({failed_count} failed); preserving stale cache"
         )
 
+    def max_group_hours(var_prefix: str, hours: List[str]) -> np.ndarray:
+        arrs = [fetched[f"{var_prefix}_h_{h}"] for h in hours if f"{var_prefix}_h_{h}" in fetched]
+        if not arrs:
+            return np.zeros(n_sub, dtype=np.float32)
+        out = arrs[0].copy()
+        for a in arrs[1:]:
+            np.maximum(out, a, out=out)
+        return np.clip(out, 0.0, 100.0)
+
     def max_group(prefix: str) -> np.ndarray:
         arrs = [v for k, v in fetched.items() if k.startswith(prefix)]
         if not arrs:
@@ -532,15 +551,38 @@ def main() -> None:
         a = fetched.get(key)
         return np.clip(a, 0.0, 100.0) if a is not None else np.zeros(n_sub, dtype=np.float32)
 
-    # Composite Day 1 & Day 2 fields
-    uh25_d1 = max_group("uh25_d1_")
-    uh75_d1 = max_group("uh75_d1_")
-    uh150_d1 = max_group("uh150_d1_")
-    maxref50_d1 = max_group("maxref50_d1_")
-    ltng_d1 = max_group("ltng_d1_")
-    cape1000_d1 = max_group("cape1000_d1_")
-    cape2000_d1 = max_group("cape2000_d1_")
-    hlcy200_d1 = max_group("hlcy200_d1_")
+    # Group forecast hours strictly by SPC 12Z–12Z convective date (eliminates Day 1/Day 2 cycle-hour shift!)
+    date_to_hours: Dict[str, List[str]] = {}
+    for h in all_prob_hours:
+        cd = hour_to_conv_date[h]
+        date_to_hours.setdefault(cd, []).append(h)
+
+    date_fields: Dict[str, Dict[str, np.ndarray]] = {}
+    for cd, hrs in sorted(date_to_hours.items()):
+        date_fields[cd] = {
+            "uh25": max_group_hours("uh25", hrs),
+            "uh75": max_group_hours("uh75", hrs),
+            "uh150": max_group_hours("uh150", hrs),
+            "maxref50": max_group_hours("maxref50", hrs),
+            "ltng": max_group_hours("ltng", hrs),
+            "cape1000": max_group_hours("cape1000", hrs),
+            "cape2000": max_group_hours("cape2000", hrs),
+            "hlcy200": max_group_hours("hlcy200", hrs),
+        }
+
+    # Align legacy d1/d2 composites strictly to active SPC Day 1 and Day 2 convective dates (fallback to f03..f24/f27..f48 if absent)
+    d1_hrs_aligned = date_to_hours.get(active_d1_date) or d1_prob_hours
+    d2_hrs_aligned = date_to_hours.get(active_d2_date) or ([] if not has_d2 else d2_prob_hours)
+    has_d2_aligned = bool(d2_hrs_aligned)
+
+    uh25_d1 = max_group_hours("uh25", d1_hrs_aligned)
+    uh75_d1 = max_group_hours("uh75", d1_hrs_aligned)
+    uh150_d1 = max_group_hours("uh150", d1_hrs_aligned)
+    maxref50_d1 = max_group_hours("maxref50", d1_hrs_aligned)
+    ltng_d1 = max_group_hours("ltng", d1_hrs_aligned)
+    cape1000_d1 = max_group_hours("cape1000", d1_hrs_aligned)
+    cape2000_d1 = max_group_hours("cape2000", d1_hrs_aligned)
+    hlcy200_d1 = max_group_hours("hlcy200", d1_hrs_aligned)
 
     apcp1_d1 = get_prob("apcp1_d1")
     apcp2_d1 = get_prob("apcp2_d1")
@@ -562,12 +604,12 @@ def main() -> None:
             lpmm_mm += np.clip(a, 0.0, 500.0)
     lpmm_qpf_d1 = lpmm_mm / 25.4
 
-    uh25_d2 = max_group("uh25_d2_") if has_d2 else np.zeros(n_sub, dtype=np.float32)
-    uh75_d2 = max_group("uh75_d2_") if has_d2 else np.zeros(n_sub, dtype=np.float32)
-    uh150_d2 = max_group("uh150_d2_") if has_d2 else np.zeros(n_sub, dtype=np.float32)
-    maxref50_d2 = max_group("maxref50_d2_") if has_d2 else np.zeros(n_sub, dtype=np.float32)
-    cape1000_d2 = max_group("cape1000_d2_") if has_d2 else np.zeros(n_sub, dtype=np.float32)
-    hlcy200_d2 = max_group("hlcy200_d2_") if has_d2 else np.zeros(n_sub, dtype=np.float32)
+    uh25_d2 = max_group_hours("uh25", d2_hrs_aligned) if has_d2_aligned else np.zeros(n_sub, dtype=np.float32)
+    uh75_d2 = max_group_hours("uh75", d2_hrs_aligned) if has_d2_aligned else np.zeros(n_sub, dtype=np.float32)
+    uh150_d2 = max_group_hours("uh150", d2_hrs_aligned) if has_d2_aligned else np.zeros(n_sub, dtype=np.float32)
+    maxref50_d2 = max_group_hours("maxref50", d2_hrs_aligned) if has_d2_aligned else np.zeros(n_sub, dtype=np.float32)
+    cape1000_d2 = max_group_hours("cape1000", d2_hrs_aligned) if has_d2_aligned else np.zeros(n_sub, dtype=np.float32)
+    hlcy200_d2 = max_group_hours("hlcy200", d2_hrs_aligned) if has_d2_aligned else np.zeros(n_sub, dtype=np.float32)
     ffri_d2 = max_group("ppffg6_d2_") if has_d2 else np.zeros(n_sub, dtype=np.float32)
     apcp1_d2 = get_prob("apcp1_d2") if has_d2 else np.zeros(n_sub, dtype=np.float32)
     apcp3_d2 = get_prob("apcp3_d2") if has_d2 else np.zeros(n_sub, dtype=np.float32)
@@ -623,10 +665,23 @@ def main() -> None:
             overlays[key] = f"/api/radar/image/{fname}"
             keep_names.add(fname)
 
+    # Render per-convective-date UH overlays so exact date_iso lookups always match the true SPC convective day!
+    date_overlays: Dict[str, Optional[str]] = {}
+    for cd, df in sorted(date_fields.items()):
+        uh_vis_cd = np.maximum(df["uh25"] * 0.65, np.maximum(df["uh75"] * 1.15, df["uh150"] * 1.5))
+        fname_cd = f"refs_uh_{cd.replace('-', '')}_{cycle_id}.png"
+        out_p = img_dir / fname_cd
+        if render_overlay_png(uh_vis_cd, img_sub_idx, uh_ramp, out_p):
+            date_overlays[cd] = f"/api/radar/image/{fname_cd}"
+            keep_names.add(fname_cd)
+        else:
+            date_overlays[cd] = None
+
     cleanup_old_overlays(img_dir, keep_names)
 
-    # Sample exact per-city 3 km metrics (with ~8 km neighborhood max for storm cores)
+    # Precompute city neighborhood indices once so both legacy d1/d2 and severe_by_date sample identically
     cos_mid = math.cos(math.radians(34.7))
+    city_nbrs: Dict[str, np.ndarray] = {}
     city_metrics: Dict[str, Dict[str, Any]] = {}
     ar_city_ids: List[str] = []
 
@@ -639,6 +694,7 @@ def main() -> None:
         nbr = np.nonzero(d2 <= 0.0064)[0]
         if nbr.size == 0:
             nbr = np.array([int(np.argmin(d2))])
+        city_nbrs[cid] = nbr
 
         def pmax(arr: np.ndarray) -> int:
             return int(round(float(np.max(arr[nbr]))))
@@ -708,12 +764,58 @@ def main() -> None:
                 best_name = c["name"]
         return best_name if best_val > 0 else None
 
+    severe_by_date: Dict[str, Dict[str, Any]] = {}
+    for cd, df in sorted(date_fields.items()):
+        cd_cities: Dict[str, Dict[str, int]] = {}
+        best_uh75_name, best_uh75_val = None, 0
+        best_uh25_name, best_uh25_val = None, 0
+        for c in cities:
+            cid = c["id"]
+            nbr = city_nbrs[cid]
+            u25 = int(round(float(np.max(df["uh25"][nbr]))))
+            u75 = int(round(float(np.max(df["uh75"][nbr]))))
+            u150 = int(round(float(np.max(df["uh150"][nbr]))))
+            mr50 = int(round(float(np.max(df["maxref50"][nbr]))))
+            c1000 = int(round(float(np.max(df["cape1000"][nbr]))))
+            h200 = int(round(float(np.max(df["hlcy200"][nbr]))))
+            cd_cities[cid] = {
+                "uh25": u25,
+                "uh75": u75,
+                "uh150": u150,
+                "maxref50": mr50,
+                "cape1000": c1000,
+                "hlcy200": h200,
+            }
+            if c.get("in_arkansas", True):
+                if u75 > best_uh75_val:
+                    best_uh75_val, best_uh75_name = u75, c["name"]
+                if u25 > best_uh25_val:
+                    best_uh25_val, best_uh25_name = u25, c["name"]
+        severe_by_date[cd] = {
+            "date": cd,
+            "hours_count": len(date_to_hours.get(cd, [])),
+            "uh25_peak_pct": ar_peak_int(df["uh25"]),
+            "uh75_peak_pct": ar_peak_int(df["uh75"]),
+            "uh150_peak_pct": ar_peak_int(df["uh150"]),
+            "top_city": best_uh75_name or best_uh25_name,
+            "maxref50_peak_pct": ar_peak_int(df["maxref50"]),
+            "ltng_peak_pct": ar_peak_int(df["ltng"]),
+            "cape1000_peak_pct": ar_peak_int(df["cape1000"]),
+            "cape2000_peak_pct": ar_peak_int(df["cape2000"]),
+            "hlcy200_peak_pct": ar_peak_int(df["hlcy200"]),
+            "overlay_url": date_overlays.get(cd),
+            "cities": cd_cities,
+        }
+
     result = {
         "cycle_id": cycle_id,
         "cycle_label": cycle_label,
         "members": members,
         "resolution_km": 3,
-        "has_day2": has_d2,
+        "has_day2": has_d2_aligned,
+        "d1_date": active_d1_date,
+        "d2_date": active_d2_date if has_d2_aligned else None,
+        "severe_by_date": severe_by_date,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "elapsed_ms": int((time.time() - t0) * 1000),
         "records_decoded": len(fetched),

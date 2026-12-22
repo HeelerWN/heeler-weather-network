@@ -154,24 +154,32 @@ pub struct SevereMlPrediction {
 
 impl SevereMlInput {
     pub fn to_feature_vec(&self) -> [f64; 25] {
-        let cin_f = if self.coinc_cin <= -200.0 {
+        let safe = |v: f64| if v.is_finite() { v } else { 0.0 };
+        let c_cin = safe(self.coinc_cin);
+        let c_cape = safe(self.coinc_cape).max(0.0);
+        let c_sh06 = safe(self.coinc_shear06_kt).max(0.0);
+        let c_sh01 = safe(self.coinc_shear01_kt).max(0.0);
+        let c_llj = safe(self.coinc_llj850_kt).max(0.0);
+        let c_dew = safe(self.coinc_dew_f);
+        let m_frz = safe(self.min_frz_ft);
+        let cin_f = if c_cin <= -200.0 {
             0.0
-        } else if self.coinc_cin >= -50.0 {
+        } else if c_cin >= -50.0 {
             1.0
         } else {
-            (200.0 + self.coinc_cin) / 150.0
+            (200.0 + c_cin) / 150.0
         };
-        let stp_proxy = ((self.coinc_cape / 1500.0)
-            * (self.coinc_shear06_kt.min(60.0) / 38.0)
-            * (self.coinc_shear01_kt.min(45.0) / 20.0)
+        let stp_proxy = ((c_cape / 1500.0)
+            * (c_sh06.min(60.0) / 38.0)
+            * (c_sh01.min(45.0) / 20.0)
             * cin_f)
             .max(0.0);
-        let hslc_proxy = (self.coinc_shear01_kt.min(50.0) * self.coinc_llj850_kt.min(65.0) / 600.0)
-            * ((self.coinc_dew_f - 50.0).max(0.0) / 15.0)
-            * if self.coinc_cape >= 100.0 { 1.0 } else { 0.3 };
-        let hail_proxy = ((self.coinc_cape / 1000.0)
-            * (self.coinc_shear06_kt.min(60.0) / 35.0)
-            * ((15500.0 - self.min_frz_ft).max(0.0) / 5000.0))
+        let hslc_proxy = (c_sh01.min(50.0) * c_llj.min(65.0) / 600.0)
+            * ((c_dew - 50.0).max(0.0) / 15.0)
+            * if c_cape >= 100.0 { 1.0 } else { 0.3 };
+        let hail_proxy = ((c_cape / 1000.0)
+            * (c_sh06.min(60.0) / 35.0)
+            * ((15500.0 - m_frz).max(0.0) / 5000.0))
             .max(0.0);
 
         let hr_ang = 2.0 * std::f64::consts::PI * ((self.peak_ct_hour % 24) as f64 / 24.0);
