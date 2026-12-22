@@ -5407,20 +5407,25 @@ async fn build_independent_day13_severe_points(
         let exact_shear03_kt = hrrr_shear03_kt.or(ecmwf_shear03_kt);
         let shear03_ms = exact_shear03_kt.unwrap_or(max_shear * 0.68) * 0.514444;
         let calc_sherbs3 = ((shear03_ms / 27.0) * (ecmwf_lllr / 5.2) * (lr75 / 5.6)).max(0.0);
-        let sherbs3 = match hrrr_sherbs3 {
-            Some(hs) => hs.max(calc_sherbs3),
-            None => calc_sherbs3,
+        let hrrr_full_day = hrrr_snap.map(|h| h.max_forecast_hour >= 24).unwrap_or(false);
+        let sherbs3 = match hrrr_city {
+            Some(c) if hrrr_full_day && c.sherbs3.is_finite() => c.sherbs3,
+            _ => match hrrr_sherbs3 {
+                Some(hs) => hs.max(calc_sherbs3),
+                None => calc_sherbs3,
+            },
         };
 
         // Strictly LOCAL + COINCIDENT 0-1 km SRH:
-        // When 3 km HRRR covers a city, require coincident warm-sector instability (`mlcape_jkg >= 100` or `stp >= 0.15`)
-        // so daytime elevated warm-front SRH on the stable cold side (`MLCAPE = 0–10`) NEVER mixes with overnight
-        // global CAPE 12 hours later to inflate north-central/northeast AR into false 5% tornado zones!
+        // When 3 km HRRR covers a city, require genuine coincident warm-sector instability (`stp >= 0.25`
+        // or `mlcape >= 200`) so marginal/cold-side SRH NEVER blankets stable areas in false 5% tornado zones!
+        // Only fall back to regional obs_srh_0_1km if HRRR snapshot itself is unavailable.
         let local_srh01 = if day == 1 {
             match hrrr_city {
-                Some(c) if c.srh_0_1km > 0 && (c.mlcape_jkg >= 100 || c.stp >= 0.15) => Some(c.srh_0_1km),
+                Some(c) if c.srh_0_1km > 0 && (c.stp >= 0.25 || c.mlcape_jkg >= 200) => Some(c.srh_0_1km),
                 Some(_) => None,
-                None => obs_srh_0_1km,
+                None if hrrr_snap.is_none() => obs_srh_0_1km,
+                None => None,
             }
         } else {
             None
@@ -5595,14 +5600,27 @@ async fn build_independent_day13_severe_points(
                         let dew_t = ((max_dew - dew_floor) / 7.0).clamp(0.0, 1.0);
                         let cape_t = ((max_cape - 80.0) / 320.0).clamp(0.0, 1.0);
                         let forcing_t = if hslc_forcing_ok { 1.0 } else { 0.55 };
+                        // Coincident 3 km HRRR STP support (when full-day 24–36h HRRR covers SPC Day 1 12Z–12Z):
+                        // Uses smooth regional STP (not single-3km-pixel reflectivity, since a discrete supercell
+                        // 10 miles away from an airport pixel still puts that city inside a 25-mile tornado corridor!).
+                        // Prevents marginal/capped zones (STP < 0.5) from firing false 5% contours while preserving
+                        // full 5% + Sig in STP 0.9–1.5 corridors and full 10–30% in major STP 2.0–4.0+ outbreaks!
+                        let hrrr_stp_f = if day == 1 && hrrr_city.is_some() && hrrr_full_day {
+                            ((stp_live - 0.25) / 1.35).clamp(0.0, 1.0)
+                        } else if day == 1 && hrrr_city.is_some() {
+                            ((stp_live - 0.15) / 1.15).clamp(0.35, 1.0)
+                        } else {
+                            1.0
+                        };
                         let srh_tor = if day == 1 {
-                            ((local_srh01.unwrap_or(0) as f64 - 140.0) / 140.0).clamp(0.0, 1.0)
-                                * 10.0 * dew_t * cape_t * pcp_f
+                            ((local_srh01.unwrap_or(0) as f64 - 140.0) / 160.0).clamp(0.0, 1.0)
+                                * 9.5 * dew_t * cape_t * pcp_f * hrrr_stp_f
                         } else {
                             0.0
                         };
                         let sherbs_tor = ((sherbs3 - 0.85) / 0.45).clamp(0.0, 1.0)
-                            * 7.5 * dew_t * cape_t * pcp_f * forcing_t;
+                            * 7.5 * dew_t * cape_t * pcp_f * forcing_t
+                            * (0.35 + 0.65 * hrrr_stp_f);
                         let meso_tor = ((pred.mesocyclone_pct.unwrap_or(0.0) - 8.0) / 16.0).clamp(0.0, 1.0)
                             * 5.0 * dew_t * cape_t * pcp_f;
                         // Smooth warm-sector synoptic low-level + deep shear + helicity support (captures real
@@ -5620,8 +5638,12 @@ async fn build_independent_day13_severe_points(
                         if env_tor > tv {
                             tv = 0.45 * tv + 0.55 * env_tor;
                         }
+                        // Gallo et al. (2018, WAF) STP-calibrated 3 km ensemble UH75 -> Tornado probability:
+                        // Moderate UH75 (~20-30%) in marginal STP (~0.5) calibrates to 5% Slight Risk rather than
+                        // false 10% Enhanced, while strong STP (1.5-3.0+) scales cleanly up to 15-30% outbreaks!
+                        let stp_refs_f = 0.45 + 0.55 * ((stp_live - 0.35) / 1.40).clamp(0.0, 1.0);
                         let refs_tor = (uh75 as f64 * 0.50).max(uh25 as f64 * 0.13).min(24.0)
-                            * hlcy_f * dew_t * cape_t * pcp_f;
+                            * hlcy_f * dew_t * cape_t * pcp_f * stp_refs_f;
                         if refs_tor > tv {
                             let cap_t = if max_cape >= 1000.0 { 30.0 } else { 12.0 };
                             tv = (0.50 * tv + 0.50 * refs_tor).min(cap_t);
@@ -5641,7 +5663,7 @@ async fn build_independent_day13_severe_points(
                             || (sig_t_ml >= 2.4 && (max_cape >= 650.0 || uh75 >= 15))
                             || (conv_active && max_cape >= 750.0 && uh75 >= 25 && hlcy200 >= 35)
                             || (stp_live >= 1.5 && ml_inp.coinc_shear01_kt >= 24.0 && max_dew >= 61.0)
-                            || (day == 1 && conv_active && srh1 >= 260 && max_cape >= 400.0 && max_dew >= 60.0)
+                            || (day == 1 && conv_active && srh1 >= 260 && stp_live >= 0.75 && max_cape >= 450.0 && max_dew >= 60.0)
                             || (conv_active && eff_llj >= 50.0 && ml_inp.coinc_shear01_kt >= 28.0 && max_cape >= 500.0 && max_dew >= 60.0)
                         {
                             1.0

@@ -48,27 +48,54 @@ CT = ZoneInfo("America/Chicago")
 
 
 def discover_latest_hrrr_cycle(sess) -> Tuple[dt.datetime, str, List[int]]:
-    """Find newest completed HRRR cycle with f01..f18 (plus f24/f30/f36 on 00/06/12/18Z)."""
+    """Find newest completed HRRR cycle that covers the active SPC Day 1 window through 12Z next morning.
+    - From 18Z–05Z (afternoon/evening/overnight): 18h cycles reach 12Z next morning, so use the freshest hourly run.
+    - From 06Z–17Z (early morning/midday): 18h odd-hour cycles stop BEFORE tonight's severe window (e.g. 07Z ends at 7 PM CT!),
+      so prefer the latest completed 36h synoptic cycle (00/06/12/18Z) with 3-hour sampling through f30 + f36."""
     now_utc = dt.datetime.now(dt.timezone.utc)
-    for dh in range(1, 7):
+    d1_date_utc = (now_utc - dt.timedelta(hours=6)).date()
+    d1_end_utc = dt.datetime.combine(
+        d1_date_utc + dt.timedelta(days=1),
+        dt.time(12, 0),
+        tzinfo=dt.timezone.utc,
+    )
+    need_extended = (d1_end_utc - now_utc) > dt.timedelta(hours=17)
+
+    fallback_18h: Optional[Tuple[dt.datetime, str, List[int]]] = None
+    for dh in range(1, 9):
         cyc_dt = (now_utc - dt.timedelta(hours=dh)).replace(minute=0, second=0, microsecond=0)
         ymd = cyc_dt.strftime("%Y%m%d")
         hh = cyc_dt.strftime("%H")
         base_url = f"{S3_BASE}/hrrr.{ymd}/conus"
+        is_synoptic = cyc_dt.hour in (0, 6, 12, 18)
+        if need_extended and not is_synoptic:
+            # Record newest 18h cycle strictly as fallback if no extended synoptic cycle is ready yet
+            if fallback_18h is None and dh <= 4:
+                try:
+                    if sess.head(f"{base_url}/hrrr.t{hh}z.wrfsfcf18.grib2.idx", timeout=6).status_code == 200:
+                        fallback_18h = (cyc_dt, base_url, [1, 3, 6, 9, 12, 15, 18])
+                except Exception:
+                    pass
+            continue
         probe = f"{base_url}/hrrr.t{hh}z.wrfsfcf18.grib2.idx"
         try:
             r = sess.head(probe, timeout=8)
             if r.status_code == 200:
                 fhs = [1, 3, 6, 9, 12, 15, 18]
-                if cyc_dt.hour in (0, 6, 12, 18):
+                if is_synoptic:
                     try:
                         if sess.head(f"{base_url}/hrrr.t{hh}z.wrfsfcf36.grib2.idx", timeout=6).status_code == 200:
-                            fhs.extend([24, 30, 36])
+                            fhs.extend([21, 24, 27, 30, 36])
+                        elif need_extended:
+                            continue
                     except Exception:
-                        pass
+                        if need_extended:
+                            continue
                 return cyc_dt, base_url, fhs
         except Exception:
             continue
+    if fallback_18h is not None:
+        return fallback_18h
     raise RuntimeError("No completed NOAA HRRR 3km cycle found on AWS S3")
 
 
@@ -283,14 +310,27 @@ def main() -> None:
     ar_min_soil_moist_pct = 100.0
     ar_driest_soil_city: Optional[str] = None
 
+    # SPC Day 1 convective day rolls at 06Z and ends at next-day 12Z (6 AM CST / 7 AM CDT).
+    # Keep all f01..f36 for surface hourly timelines, but slice Day 1 convective severe peaks
+    # strictly to `valid_utc <= d1_end_utc` so extended 00/06/12/18Z cycles NEVER spill Day 2
+    # instability/SRH into Day 1!
+    d1_date_utc = (cyc_dt - dt.timedelta(hours=6)).date()
+    d1_end_utc = dt.datetime.combine(
+        d1_date_utc + dt.timedelta(days=1),
+        dt.time(12, 0),
+        tzinfo=dt.timezone.utc,
+    )
+
     for hi, (hub_id, hub_name, _lat, _lon, in_ar) in enumerate(AR_HUBS):
         best_stp = 0.0
         best_scp = 0.0
         best_mlcape = 0.0
         best_mlcin_at_peak = 0.0
         best_mucape = 0.0
-        best_srh01 = 0.0
-        best_srh03 = 0.0
+        best_srh01_at_stp = 0.0
+        best_srh03_at_stp = 0.0
+        best_srh01_coinc = 0.0
+        best_srh03_coinc = 0.0
         best_shear06_kt = 0.0
         best_shear03_kt = 0.0
         best_shear01_kt = 0.0
@@ -298,6 +338,7 @@ def main() -> None:
         best_uh25 = 0.0
         best_gust_mph = 0.0
         best_refc = 0.0
+        best_refc_coinc = 0.0
         peak_smoke_ugm3 = 0.0
         has_snow = False
         has_sleet = False
@@ -318,12 +359,32 @@ def main() -> None:
 
         for fh in sorted(grid_vals.keys()):
             fm = grid_vals[fh]
+            valid_utc = cyc_dt + dt.timedelta(hours=fh)
+            in_spc_day1 = valid_utc <= d1_end_utc
+
             def _g(k: str) -> float:
                 arr = fm.get(k)
                 if arr is None:
                     return 0.0
                 v = float(arr[hi])
                 return v if math.isfinite(v) else 0.0
+
+            # Smoke & winter precip flags scan all available forecast hours
+            smoke_raw = max(0.0, _g("smoke"))
+            smoke_ug = smoke_raw * 1e9 if smoke_raw < 1e-2 else smoke_raw
+            if smoke_ug > peak_smoke_ugm3:
+                peak_smoke_ugm3 = smoke_ug
+            if _g("csnow") >= 0.5:
+                has_snow = True
+            if _g("cicep") >= 0.5:
+                has_sleet = True
+            if _g("cfrzr") >= 0.5:
+                has_frzr = True
+            if _g("crain") >= 0.5:
+                has_rain = True
+
+            if not in_spc_day1:
+                continue
 
             mlcape = max(0.0, _g("mlcape"))
             mlcin = _g("mlcin")
@@ -345,9 +406,6 @@ def main() -> None:
             uh25 = max(0.0, _g("uh25"))
             gust_mph = max(0.0, _g("gust") * 2.23694)
             refc = _g("refc")
-            # HRRR MASSDEN is in kg/m^3 -> convert to ug/m^3 (* 1e9)
-            smoke_raw = max(0.0, _g("smoke"))
-            smoke_ug = smoke_raw * 1e9 if smoke_raw < 1e-2 else smoke_raw
 
             t2_k = _g("tmp2m")
             d2_k = _g("dpt2m")
@@ -361,10 +419,13 @@ def main() -> None:
             lcl_m = max(0.0, 125.0 * (t2_k - d2_k)) if (t2_k > 150.0 and d2_k > 150.0) else None
             stp = compute_stp(mlcape, mlcin, srh01, shear06_ms, lcl_m=lcl_m)
             scp = compute_scp(mucape, srh03, shear06_ms)
+            is_buoyant = (stp > 0.0) or (mlcape >= 100.0) or (mucape >= 250.0)
 
             if stp > best_stp:
                 best_stp = stp
                 best_mlcin_at_peak = mlcin
+                best_srh01_at_stp = srh01
+                best_srh03_at_stp = srh03
             if scp > best_scp:
                 best_scp = scp
             if mlcape > best_mlcape:
@@ -373,34 +434,33 @@ def main() -> None:
                     best_mlcin_at_peak = mlcin
             if mucape > best_mucape:
                 best_mucape = mucape
-            if srh01 > best_srh01:
-                best_srh01 = srh01
-            if srh03 > best_srh03:
-                best_srh03 = srh03
+            # Strictly COINCIDENT SRH, SHERBS3 & convective reflectivity:
+            # Never pair cold-side stable morning SRH (CAPE=0) with a different hour's instability!
+            if is_buoyant:
+                if srh01 > best_srh01_coinc:
+                    best_srh01_coinc = srh01
+                if srh03 > best_srh03_coinc:
+                    best_srh03_coinc = srh03
+                if sherbs3 > best_sherbs3:
+                    best_sherbs3 = sherbs3
+                if refc > best_refc_coinc:
+                    best_refc_coinc = refc
             if shear06_kt > best_shear06_kt:
                 best_shear06_kt = shear06_kt
             if shear03_kt > best_shear03_kt:
                 best_shear03_kt = shear03_kt
             if shear01_kt > best_shear01_kt:
                 best_shear01_kt = shear01_kt
-            if sherbs3 > best_sherbs3:
-                best_sherbs3 = sherbs3
             if uh25 > best_uh25:
                 best_uh25 = uh25
             if gust_mph > best_gust_mph:
                 best_gust_mph = gust_mph
             if refc > best_refc:
                 best_refc = refc
-            if smoke_ug > peak_smoke_ugm3:
-                peak_smoke_ugm3 = smoke_ug
-            if _g("csnow") >= 0.5:
-                has_snow = True
-            if _g("cicep") >= 0.5:
-                has_sleet = True
-            if _g("cfrzr") >= 0.5:
-                has_frzr = True
-            if _g("crain") >= 0.5:
-                has_rain = True
+
+        best_srh01 = best_srh01_at_stp if best_stp > 0.0 else best_srh01_coinc
+        best_srh03 = best_srh03_at_stp if best_stp > 0.0 else best_srh03_coinc
+        eff_refc = best_refc_coinc if (best_stp > 0.0 or best_mlcape >= 100.0) else best_refc
 
         winter_ptype = (
             "Freezing Rain" if has_frzr else
@@ -422,7 +482,7 @@ def main() -> None:
             "scp": round(best_scp, 2),
             "uh25_max": round(best_uh25, 1),
             "gust_mph": int(round(best_gust_mph)),
-            "refc_dbz": round(best_refc, 1),
+            "refc_dbz": round(eff_refc, 1),
             "smoke_ugm3": round(peak_smoke_ugm3, 1),
             "winter_ptype": winter_ptype,
             "snow_depth_in": round(init_snod_in, 2),
