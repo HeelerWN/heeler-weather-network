@@ -1095,32 +1095,21 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
             //    so multi-model bursts never collide on tick % 12 == 0 and trigger Open-Meteo 429 cooldowns.
             //    Slot map (15-min ticks):
             //      tick % 6 == 0 (0, 6): Top 8 regional Arkansas hubs
-            //      tick % 12 == 1 (or startup cold miss): Spatial Precip (1d/3d/7d) + native 3 km REFS
-            //      tick % 12 == 3 (or startup cold miss): Severe Day 1–3 + Extended Severe Days 4–8
+            //      tick % 12 == 1 (or startup cold miss): Native 3 km REFS + Spatial Precip (1d/3d/7d)
+            //      tick % 2 == 1 (every 30 min: 1, 3, 5, 7, 9, 11, or startup cold miss): Severe Day 1–3
+            //        (zero extra Open-Meteo/NOMADS/IEM/UCAR calls — all sit behind 2–3h SQLite caches)
+            //      tick % 12 == 3 (or startup cold miss): Extended Severe Days 4–8 (every 3h)
             //      tick % 12 == 5 (or startup cold miss): Long Range Days 6–14 + 12h Seasonal Outlook
             //      tick % 12 == 7 (or startup cold miss): Drought + Wildfire/Burn Bans
             //      tick % 6 == 4 (4, 10): Verification cycle (every 6h via verification_last_run:v1)
             let (_, _, dp) = services::ai_analyst::arkansas_time_context();
 
             if tick_count == 0 || tick_count % 12 == 1 {
-                // Pre-warm native 3 km NOAA REFS (14-member storm-scale ensemble) before Precip/Severe;
-                // if a newer REFS cycle just arrived, immediately refresh Day 1 & Day 2 severe maps too!
-                let prev_refs_cycle = state
-                    .cache
-                    .get_stale::<services::refs::Refs3kmSnapshot>("noaa_refs_3km:v1")
-                    .map(|r| r.cycle_label);
-                let new_refs_cycle = services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir)
-                    .await
-                    .ok()
-                    .map(|r| r.cycle_label);
-                if new_refs_cycle.is_some() && new_refs_cycle != prev_refs_cycle && tick_count > 0 {
-                    for sev_day in [1u8, 2u8] {
-                        let sev_key = format!("severe:v3:day{}:false:{}", sev_day, dp);
-                        if let Ok(s) = build_severe_response(&state, sev_day, false).await {
-                            state.cache.set(&sev_key, &s, 3600);
-                        }
-                    }
-                }
+                // Pre-warm native 3 km NOAA REFS (14-member storm-scale ensemble) before Precip & Severe;
+                // because Severe Day 1–3 runs immediately below on every odd tick (`tick % 2 == 1`),
+                // any newly arrived REFS cycle is automatically picked up on this exact tick.
+                let _ = services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir)
+                    .await;
                 if !(tick_count == 0 && services::ensemble::open_meteo_in_cooldown(&state.cache)) {
                     for tf in ["1d", "3d", "7d"] {
                         let key = format!("precip:{}:all:false:{}", tf, dp);
@@ -1140,8 +1129,10 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 }
             }
 
+            // Refresh Severe Weather Day 1–3 every 30 minutes (`tick % 2 == 1`) so SPC upgrades,
+            // hourly HRRR 3 km runs, 30-min sub-hourly arrival shifts, and REFS cycles propagate promptly.
             if (tick_count == 0 && !services::ensemble::open_meteo_in_cooldown(&state.cache))
-                || tick_count % 12 == 3
+                || tick_count % 2 == 1
             {
                 for sev_day in [1u8, 2u8, 3u8] {
                     let sev_key = format!("severe:v3:day{}:false:{}", sev_day, dp);
@@ -1149,10 +1140,19 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         || state.cache.get_stale::<Value>(&sev_key).is_some();
                     if !(tick_count == 0 && has_cached) {
                         if let Ok(s) = build_severe_response(&state, sev_day, false).await {
-                            state.cache.set(&sev_key, &s, 3600);
+                            state.cache.set(&sev_key, &s, 1800);
                         }
                     }
                 }
+                if tick_count == 0 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+
+            // Extended Severe Days 4–8 refreshes every 3 hours (`tick % 12 == 3`)
+            if (tick_count == 0 && !services::ensemble::open_meteo_in_cooldown(&state.cache))
+                || tick_count % 12 == 3
+            {
                 let ext_key = format!("severe_extended:v4:false:{}", dp);
                 let has_ext_cached = state.cache.get_fresh::<Value>(&ext_key).is_some()
                     || state.cache.get_stale::<Value>(&ext_key).is_some();
@@ -3496,7 +3496,7 @@ async fn severe_handler(
                                 key: bg_key.clone(),
                             };
                             if let Ok(resp) = build_severe_response(&bg_state, day, false).await {
-                                bg_state.cache.set(&bg_key, &resp, 3600);
+                                bg_state.cache.set(&bg_key, &resp, 1800);
                             }
                         });
                     } else if let Ok(mut s) = state.home_inflight.lock() {
@@ -3510,7 +3510,7 @@ async fn severe_handler(
 
     match build_severe_response(&state, day, allow_simulate_down).await {
         Ok(mut resp) => {
-            state.cache.set(&cache_key, &resp, 3600);
+            state.cache.set(&cache_key, &resp, 1800);
             if day == 1 {
                 apply_live_day1_storm_overlay(&state, &mut resp);
             }
