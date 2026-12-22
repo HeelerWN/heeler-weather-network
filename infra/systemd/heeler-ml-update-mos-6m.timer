@@ -1,0 +1,11 @@
+[Unit]
+Description=Heeler Weather Network — Semi-Annual Hybrid ML-MOS Refresh (May 15 & Nov 15)
+
+[Timer]
+OnCalendar=*-05,11-15 03:00:00
+RandomizedDelaySec=20min
+Persistent=true
+Unit=heeler-ml-update@ml_mos_6m.service
+
+[Install]
+WantedBy=timers.target

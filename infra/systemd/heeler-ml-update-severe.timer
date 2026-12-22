@@ -1,0 +1,11 @@
+[Unit]
+Description=Heeler Weather Network — Annual Post-Spring Severe ML (HRRR v4 + MRMS) Refresh (July 15)
+
+[Timer]
+OnCalendar=*-07-15 02:30:00
+RandomizedDelaySec=20min
+Persistent=true
+Unit=heeler-ml-update@severe_ml.service
+
+[Install]
+WantedBy=timers.target

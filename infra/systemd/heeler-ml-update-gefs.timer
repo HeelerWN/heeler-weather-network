@@ -1,0 +1,11 @@
+[Unit]
+Description=Heeler Weather Network — Biennial 26-Yr+ GEFS v12 Days 4–8 Severe ML Refresh (Jan 20 every 2 yrs)
+
+[Timer]
+OnCalendar=2028/2-01-20 02:00:00
+RandomizedDelaySec=20min
+Persistent=true
+Unit=heeler-ml-update@gefs_d48.service
+
+[Install]
+WantedBy=timers.target

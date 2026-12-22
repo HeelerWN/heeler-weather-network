@@ -609,25 +609,26 @@ CURATED_PLAYBOOKS = [
             "(0 = None, 1 = Marginal, 2 = Slight, 3 = Enhanced, 4 = Moderate, 5 = High). Separate from probability, "
             "Official NOAA SPC issues Conditional Intensity Groups (CIG1 = Tier 1 stronger EF2+ tornadoes / 75+ mph wind / 2\"+ hail, "
             "CIG2 = Tier 2 high-end intensity, CIG3 = Tier 3 extreme/violent potential) shown as white/yellow/pink outlines. "
-            "Heeler's independent Stronger-Storm Zone (Heeler Sig, pink dash-dot outline) is driven strictly by Heeler's own "
-            "Arkansas Severe ML v4 + 3 km REFS + synoptic physics and never copies SPC's CIG polygon. Always attribute Official "
+            "Heeler's independent Stronger-Storm Zone (Heeler Sig, cool ice-cyan diagonal hatching) is driven strictly by Heeler's own "
+            "Arkansas Severe ML v5 + 3 km REFS + synoptic physics and never copies SPC's CIG polygon. Always attribute Official "
             "SPC CIG zones vs. Heeler Sig zones accurately—never claim Heeler highlights an EF2+ or significant zone when only "
             "Official SPC CIG is active."
         ),
     },
     {
         "id": "severe-sherbs3-mosh-hslc",
-        "topic": "SHERBS3, MOSH Ascent Gating, Arkansas Severe ML v4 & Operational GEFS Days 4–8 ML",
+        "topic": "SHERBS3, MOSH Ascent Gating, Arkansas Severe ML v5 & 26-Year GEFS v12 Days 4–8 ML",
         "regimes": ["severe", "tornado", "wind", "hail", "night"],
         "source": "Sherburn & Parker (2014 WAF) / Sherburn et al. (2016 WAF) / Hill et al. (2023 WAF)",
         "content": (
             "Cool-season Arkansas High-Shear, Low-CAPE (HSLC) tornado events rely on exact 0–3 km bulk vector wind shear "
             "(700 hPa minus 10 m) paired with low-level and mid-level lapse rates (SHERBS3) plus active synoptic or convective "
             "ascent (MOSH-inspired 700 hPa upward motion, low-level jet strength, or active precipitation) to separate real "
-            "spin-up setups from harmless dry windy days. Heeler pairs 9-head Arkansas Severe ML v4 (trained on 4 years of "
-            "official SPC storm reports plus 1 km MRMS radar hail MESH and rotation tracks with zero urban-population bias) "
-            "with smooth 25-mile (38 km) mesoscale neighborhood blending on Days 1–3, and operational GEFS v12 Days 4–8 ML "
-            "(ensemble mean, spread, and 180 km neighborhood maxima) for extended severe outlooks."
+            "spin-up setups from harmless dry windy days. Heeler pairs 9-head Arkansas Severe ML v5 (trained across the full "
+            "5-year HRRR v4 era 2021–2025 against official SPC storm reports plus 1 km MRMS radar hail MESH and rotation tracks "
+            "with zero urban-population bias) with smooth 25-mile (38 km) mesoscale neighborhood blending on Days 1–3, and "
+            "26-Year Frozen-Physics GEFS v12 Days 4–8 ML (2000–2025 Reforecast + Operational ensemble mean, spread, and 180 km "
+            "neighborhood maxima) for extended severe outlooks."
         ),
     },
     {
@@ -692,16 +693,17 @@ CURATED_PLAYBOOKS = [
     },
     {
         "id": "calibration-ml-mos-v51-aci-pcaps",
-        "topic": "Arkansas ML-MOS v5.1 Seasonal Mondrian CQR-r, Online 21-Day ACI & PCAPS Cold-Pool Persistence",
+        "topic": "Arkansas ML-MOS v6 (20-Yr Winter Ice + Modern 28-St), Seasonal Mondrian CQR-r, Online 21-Day ACI & PCAPS Cold-Pool Persistence",
         "regimes": ["temperature", "winter", "heat", "frost", "general"],
         "source": "Sesia & Romano (2021) / Gibbs & Candes (2021 ACI) / Univ. of Utah PCAPS",
         "content": (
-            "Heeler calibrates daily Arkansas temperatures with ML-MOS v5.1, which preserves asymmetric 80% uncertainty "
-            "bounds across seasons (DJF/MAM/JJA/SON via Seasonal Mondrian CQR-r) and adapts automatically via rolling "
-            "21-day Adaptive Conformal Inference (ACI) verified across 32 Arkansas stations. Under shallow winter Arctic "
-            "inversions and persistent valley fog/stratus (PCAPS cold-pool persistence), sheltered Ozark, Ouachita, and "
-            "River Valley hollows often stay colder during the afternoon than raw global models predict. Always communicate "
-            "forecast spread plainly as High, Medium, or Low Confidence."
+            "Heeler calibrates daily Arkansas temperatures with ML-MOS v6 (modern 2022–2026 precision ASOS + 28-station terrain "
+            "expansion paired with 20 full Arkansas winters 2006–2026 for freezing-rain vs. snow classification), preserving "
+            "asymmetric 80% uncertainty bounds across seasons (DJF/MAM/JJA/SON via Seasonal Mondrian CQR-r) and adapting "
+            "automatically via rolling 21-day Adaptive Conformal Inference (ACI) verified across 32 Arkansas stations. Under "
+            "shallow winter Arctic inversions and persistent valley fog/stratus (PCAPS cold-pool persistence), sheltered Ozark, "
+            "Ouachita, and River Valley hollows often stay colder during the afternoon than raw global models predict. Always "
+            "communicate forecast spread plainly as High, Medium, or Low Confidence."
         ),
     },
     {

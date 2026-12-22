@@ -63,7 +63,8 @@ DATASET_20YR_NPZ = DATA_DIR / "ar_spatial_microclimate_20yr.npz"
 BACKUP_JSON = DATA_DIR / "ar_microclimate_v5_backup.json"
 
 START_YEAR = 2005
-END_DATE = (2026, 12, 21)
+_TODAY = datetime.now(timezone.utc)
+END_DATE = (_TODAY.year, _TODAY.month, _TODAY.day)
 USER_AGENT = "HeelerWeatherNetwork/2.0 (https://heelerwn.com; admin@heelerwn.com)"
 
 # Exact 8-point ~2.2 km compass ring mirroring backend-rs/src/services/topo.rs

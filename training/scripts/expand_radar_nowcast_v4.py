@@ -100,7 +100,18 @@ EXTRA_TRAIN_DAYS = [
     "20230906", "20230908", "20241104", "20250905", "20250915", "20250918", "20250919", "20250923",
 ]
 
-ALL_TRAIN_DAYS_V4 = sorted(set(TRAIN_DAYS) | set(EXTRA_TRAIN_DAYS))
+AUTO_EXTRA_DAYS_JSON = ROOT / "training" / "data" / "auto_extra_radar_days.json"
+_auto_days: list[str] = []
+if AUTO_EXTRA_DAYS_JSON.exists():
+    try:
+        _loaded = json.loads(AUTO_EXTRA_DAYS_JSON.read_text())
+        if isinstance(_loaded, list):
+            _auto_days = [str(d) for d in _loaded if isinstance(d, str) and len(d) == 8 and d.isdigit() and d not in VAL_DAYS and d not in TEST_DAYS]
+    except Exception:
+        _auto_days = []
+
+ALL_EXTRA_DAYS_V4 = sorted(set(EXTRA_TRAIN_DAYS) | set(_auto_days))
+ALL_TRAIN_DAYS_V4 = sorted(set(TRAIN_DAYS) | set(ALL_EXTRA_DAYS_V4))
 assert set(ALL_TRAIN_DAYS_V4).isdisjoint(set(VAL_DAYS)), "Leakage into VAL_DAYS!"
 assert set(ALL_TRAIN_DAYS_V4).isdisjoint(set(TEST_DAYS)), "Leakage into TEST_DAYS!"
 
@@ -109,15 +120,15 @@ MODEL_V3_BACKUP = ROOT / "training" / "models" / "ar_radar_nowcast_v3_backup.pt"
 
 
 def ensure_expanded_dataset() -> list[str]:
-    print(f"\n[Step 1] Ensuring MRMS 1km RALA + GOES-16/19 IR/GLM cache for {len(EXTRA_TRAIN_DAYS)} new storm days...", flush=True)
-    for i, day in enumerate(EXTRA_TRAIN_DAYS, 1):
-        process_mrms_day(day, i, len(EXTRA_TRAIN_DAYS))
+    print(f"\n[Step 1] Ensuring MRMS 1km RALA + GOES-16/19 IR/GLM cache for {len(ALL_EXTRA_DAYS_V4)} expanded storm days...", flush=True)
+    for i, day in enumerate(ALL_EXTRA_DAYS_V4, 1):
+        process_mrms_day(day, i, len(ALL_EXTRA_DAYS_V4))
 
     sess = make_goes_session()
-    for i, day in enumerate(EXTRA_TRAIN_DAYS, 1):
+    for i, day in enumerate(ALL_EXTRA_DAYS_V4, 1):
         res = process_goes_day(day, sess)
         if i % 8 == 0 or "cached" not in res:
-            print(f"  [GOES {i:2d}/{len(EXTRA_TRAIN_DAYS)}] {res}", flush=True)
+            print(f"  [GOES {i:2d}/{len(ALL_EXTRA_DAYS_V4)}] {res}", flush=True)
 
     # Keep only days that cleanly exist in MRMS_DIR (GOES may have partial gaps handled cleanly by goes_mask!)
     usable = [d for d in ALL_TRAIN_DAYS_V4 if (MRMS_DIR / f"{d}.npz").exists()]

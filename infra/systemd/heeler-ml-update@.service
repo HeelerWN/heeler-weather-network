@@ -1,0 +1,24 @@
+[Unit]
+Description=Heeler Weather Network — Automated Multi-Horizon ML Model Updater (%i)
+After=network-online.target heeler-weather.service
+RequiresMountsFor=/mnt/heeler-data
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/HeelerWN/Desktop/HeelerWN AI systm
+Environment=HEELER_DATA_DIR=/mnt/heeler-data/heeler-weather/data
+Environment=PYTHONUNBUFFERED=1
+ExecStart="/home/HeelerWN/Desktop/HeelerWN AI systm/training/.venv/bin/python" "/home/HeelerWN/Desktop/HeelerWN AI systm/training/scripts/auto_update_ml_suite.py" --target %i
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=1600%
+TimeoutStartSec=14400
+MemoryMax=28G
+TasksMax=256
+NoNewPrivileges=yes
+UMask=0022
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

@@ -1,0 +1,11 @@
+[Unit]
+Description=Heeler Weather Network — Annual Multi-Season AI Radar Nowcaster Refresh (Aug 15)
+
+[Timer]
+OnCalendar=*-08-15 02:30:00
+RandomizedDelaySec=20min
+Persistent=true
+Unit=heeler-ml-update@radar_nowcast.service
+
+[Install]
+WantedBy=timers.target

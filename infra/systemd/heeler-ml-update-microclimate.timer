@@ -1,0 +1,11 @@
+[Unit]
+Description=Heeler Weather Network — Biennial 21-Yr+ 3D Microclimate Kriging Refresh (Oct 15 every 2 yrs)
+
+[Timer]
+OnCalendar=2028/2-10-15 02:30:00
+RandomizedDelaySec=20min
+Persistent=true
+Unit=heeler-ml-update@microclimate.service
+
+[Install]
+WantedBy=timers.target
