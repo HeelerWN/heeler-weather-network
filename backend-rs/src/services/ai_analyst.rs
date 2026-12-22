@@ -475,16 +475,28 @@ VERIFIED MULTI-MODEL ENSEMBLE DATA (Today {date}):
         rag = rag_block,
     );
 
+    let home_schema = json!({
+        "type": "object",
+        "properties": {
+            "headline": {"type": "string"},
+            "summary": {"type": "string"},
+            "model_reasoning": {"type": "string"},
+            "special_events": {"type": "array", "items": {"type": "string"}},
+            "confidence_note": {"type": "string"}
+        },
+        "required": ["headline", "summary", "model_reasoning", "special_events", "confidence_note"]
+    });
+
     let call_briefing = |target_url: &str, model_name: &str, timeout_s: u64| {
         let endpoint = format!("{}/api/chat", target_url.trim_end_matches('/'));
         let body = json!({
             "model": model_name,
-            "format": "json",
+            "format": home_schema,
             "think": false,
             "stream": false,
             "options": {
                 "num_predict": 640,
-                "temperature": 0.15,
+                "temperature": 0.08,
                 "top_p": 0.85,
                 "top_k": 30,
                 "min_p": 0.05,
@@ -629,18 +641,34 @@ pub async fn synthesize_short_discussion(
     }
 
     let (local_time_str, daypart_desc, _) = arkansas_time_context();
-    let system_prompt = format!(
-        "You are a meteorologist for Heeler Weather Network covering Arkansas and a 50-mile buffer. \
-         Current Arkansas local time is {local_time_str} ({daypart_desc}). \
-         STRICT GROUNDING RULES: Report ONLY what is supported by the verified numbers provided by the user. \
-         NEVER invent a day of the week, cold front, showers, storms, or percentages not stated in the facts. \
-         NEVER begin your response with a date/timestamp prefix (do NOT write '{local_time_str}:'). \
-         PLAIN-ENGLISH RULE: Always translate shorthand into plain Arkansas English — write 'Marginal Risk', 'Slight Risk', 'Enhanced Risk', 'Moderate Risk', 'High Risk', 'stronger-storm zone', and wind speeds in mph (NEVER output raw acronyms like MRGL/SLGT/ENH/MDT, 'Hatched', 'CIG1', 'UH >75', 'J/kg', 'SRH', 'dBZ', or 'kt'). \
-         If precipitation/QPF is 0.00\" or severe probabilities are 0% AND Official SPC is NONE/TSTM, state clearly that conditions are quiet with NO severe threat (NEVER write 'LOW (0–1 out of 5)' when risk is 0% / NONE). \
-         If Official NOAA SPC highlights a risk (Marginal through High or a stronger-storm intensity zone), mention it clearly alongside Heeler's independent ensemble. \
-         Match the current day and time ({local_time_str}, {daypart_desc}) — NEVER use a mismatched greeting. \
-         Respond in 2-3 complete, concise, plain-English sentences ending cleanly with punctuation."
-    );
+    let is_precip_topic = topic.to_ascii_lowercase().contains("precipitation");
+    let system_prompt = if is_precip_topic {
+        format!(
+            "You are a meteorologist for Heeler Weather Network covering Arkansas and a 50-mile buffer. \
+             Current Arkansas local time is {local_time_str} ({daypart_desc}). \
+             STRICT GROUNDING RULES: Summarize ONLY the verified precipitation, rain, snow, freezing rain, sleet, and flash-flood numbers provided by the user. \
+             NEVER invent storms, cold fronts, severe thunderstorm outlooks, or SPC risk categories not present in the facts. \
+             NEVER begin your response with a date/timestamp prefix (do NOT write '{local_time_str}:'). \
+             Write strictly in English (never output non-English characters) and translate technical shorthand into plain Arkansas English (NEVER output raw acronyms like MRGL/SLGT/ENH/MDT, CIG1, UH >75, J/kg, SRH, dBZ, or kt). \
+             If most-likely precipitation is 0.00\" statewide, state clearly that dry conditions dominate with negligible rain, snow, or flood concerns, quoting the exact 0.00\" most-likely and worst-case figures. \
+             If liquid rain, snow, sleet, freezing rain, or heavy flash-flood totals are listed, highlight the exact most-likely and worst-case inches and affected Arkansas cities clearly. \
+             Respond in 2-3 complete, concise, plain-English sentences ending cleanly with punctuation."
+        )
+    } else {
+        format!(
+            "You are a meteorologist for Heeler Weather Network covering Arkansas and a 50-mile buffer. \
+             Current Arkansas local time is {local_time_str} ({daypart_desc}). \
+             STRICT GROUNDING RULES: Report ONLY what is supported by the verified numbers provided by the user. \
+             NEVER invent a day of the week, cold front, showers, storms, or percentages not stated in the facts. \
+             NEVER begin your response with a date/timestamp prefix (do NOT write '{local_time_str}:'). \
+             Write strictly in English (never output non-English characters). \
+             PLAIN-ENGLISH RULE: Always translate shorthand into plain Arkansas English — write 'Marginal Risk', 'Slight Risk', 'Enhanced Risk', 'Moderate Risk', 'High Risk', 'stronger-storm zone', and wind speeds in mph (NEVER output raw acronyms like MRGL/SLGT/ENH/MDT, 'Hatched', 'CIG1', 'UH >75', 'J/kg', 'SRH', 'dBZ', or 'kt'). \
+             If precipitation/QPF is 0.00\" or severe probabilities are 0% AND Official SPC is NONE/TSTM, state clearly that conditions are quiet with NO severe threat (NEVER write 'LOW (0–1 out of 5)' when risk is 0% / NONE). \
+             If Official NOAA SPC highlights a risk (Marginal through High or a stronger-storm intensity zone), mention it clearly alongside Heeler's independent ensemble. \
+             Match the current day and time ({local_time_str}, {daypart_desc}) — NEVER use a mismatched greeting. \
+             Respond in 2-3 complete, concise, plain-English sentences ending cleanly with punctuation."
+        )
+    };
     let user_prompt = format!(
         "Summarize the {topic} outlook strictly from these verified model numbers:\n{facts}"
     );
@@ -653,7 +681,7 @@ pub async fn synthesize_short_discussion(
             "stream": false,
             "options": {
                 "num_predict": 260,
-                "temperature": 0.15,
+                "temperature": 0.08,
                 "top_p": 0.85,
                 "top_k": 30,
                 "min_p": 0.05,
@@ -779,7 +807,7 @@ pub async fn synthesize_chat_briefing(
             "think": false,
             "options": {
                 "num_predict": 260,
-                "temperature": 0.2,
+                "temperature": 0.10,
                 "top_p": 0.85,
                 "top_k": 30,
                 "min_p": 0.05,

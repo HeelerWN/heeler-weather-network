@@ -250,10 +250,10 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
                     Dual Arkansas Meteorologist LLMs (14B + 7B Surge)
                   </div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                    heeler-met:14b-v5 &amp; heeler-met-surge:7b-v3
+                    heeler-met:14b-v6 &amp; heeler-met-surge:7b-v4
                   </p>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                    Both custom QLoRA v5 fine-tuned at full 2048-token context (0% truncation, 0% prompt leakage) across all live Arkansas forecast tasks, all 7 bordering WFO AFDs (LZK, TSA, MEG, SHV, JAN, SGF, PAH), SPC MDs, 50 curated playbooks &amp; live RAOB soundings — trained for plain-English Arkansas communication, March 2026 SPC CIG1–3 vs Heeler Sig attribution, Birk wet-bulb winter physics, Dual-Pol radar/ProbSevere v3, and NOAA NMME seasonal guidance, verified at 100% on Severe Day 1–3, Extended Severe, Facebook, Long-Range, Precip, and Seasonal (97.2% overall semantic across our 72-case Arkansas eval suite with 0 CJK leaks). Primary 14.8B Q8_0 serves 6× parallel slots while dedicated 7.6B Q5_K_M surge analyst adds 4× overflow slots (10 concurrent GPU AI slots total).
+                    Both custom QLoRA fine-tuned at full 2048-token context (0% truncation, 0% prompt leakage) across all live Arkansas forecast tasks, all 7 bordering WFO AFDs (LZK, TSA, MEG, SHV, JAN, SGF, PAH), SPC MDs, 50 curated playbooks &amp; live RAOB soundings — paired with strict JSON Schema enforcement and dedicated precipitation/severe prompt routing. Verified on our 72-case Arkansas meteorological eval suite at 97.2% closed-book / 98.6% RAG on 14B (100% on Severe D1–3, Extended Severe, Precip, Seasonal, Space Weather, Long-Range &amp; Facebook) and 95.8% on 7B Surge (0 CJK leaks, 0 JSON errors). Primary 14.8B Q8_0 serves 6× parallel slots while dedicated 7.6B Q6_K surge analyst adds 4× overflow slots (10 concurrent GPU AI slots total).
                   </p>
                 </div>
               </div>

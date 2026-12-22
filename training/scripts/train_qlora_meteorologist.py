@@ -40,6 +40,7 @@ TRAIN_JSONL = Path(os.environ.get("HEELER_TRAIN_JSONL", str(DATA_DIR / "arkansas
 EVAL_JSONL = Path(os.environ.get("HEELER_EVAL_JSONL", str(DATA_DIR / "arkansas_met_eval_v4.jsonl")))
 LORA_OUT = Path(os.environ.get("HEELER_LORA_OUT", str(ROOT / "training" / "output" / "heeler-met-14b-v4-lora")))
 MERGED_OUT = Path(os.environ.get("HEELER_MERGED_OUT", str(ROOT / "training" / "models" / "heeler-met-14b-v4-merged")))
+RESUME_LORA = os.environ.get("HEELER_RESUME_LORA", "").strip()
 
 BASE_MODEL = os.environ.get("HEELER_BASE_MODEL", "Qwen/Qwen2.5-14B-Instruct")
 MAX_LEN = int(os.environ.get("HEELER_MAX_LEN", "2048"))
@@ -137,28 +138,33 @@ def main() -> None:
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.enable_input_require_grads()
 
-    lora_config = LoraConfig(
-        r=16,
-        lora_alpha=32,
-        lora_dropout=0.05,
-        bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=[
-            "q_proj",
-            "k_proj",
-            "v_proj",
-            "o_proj",
-            "gate_proj",
-            "up_proj",
-            "down_proj",
-        ],
-    )
-    model = get_peft_model(model, lora_config)
+    if RESUME_LORA:
+        print(f"Resuming existing LoRA adapter for targeted polish from: {RESUME_LORA}")
+        model = PeftModel.from_pretrained(model, RESUME_LORA, is_trainable=True)
+    else:
+        lora_config = LoraConfig(
+            r=int(os.environ.get("HEELER_LORA_R", "16")),
+            lora_alpha=int(os.environ.get("HEELER_LORA_ALPHA", "32")),
+            lora_dropout=0.05,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=[
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "o_proj",
+                "gate_proj",
+                "up_proj",
+                "down_proj",
+            ],
+        )
+        model = get_peft_model(model, lora_config)
     model.print_trainable_parameters()
 
     LORA_OUT.mkdir(parents=True, exist_ok=True)
     steps_per_epoch = max(1, len(train_ds) // 8)
     warmup_steps = max(10, int(steps_per_epoch * EPOCHS * 0.05))
+    best_ckpt = os.environ.get("HEELER_LOAD_BEST", "0") == "1"
     train_args = TrainingArguments(
         output_dir=str(LORA_OUT),
         num_train_epochs=EPOCHS,
@@ -173,8 +179,12 @@ def main() -> None:
         logging_steps=15,
         eval_strategy="steps",
         eval_steps=60,
-        save_strategy="epoch",
-        save_total_limit=1,
+        save_strategy="steps" if best_ckpt else "epoch",
+        save_steps=60 if best_ckpt else 500,
+        load_best_model_at_end=best_ckpt,
+        metric_for_best_model="eval_loss" if best_ckpt else None,
+        greater_is_better=False if best_ckpt else None,
+        save_total_limit=2 if best_ckpt else 1,
         optim="adamw_torch",
         gradient_checkpointing=True,
         gradient_checkpointing_kwargs={"use_reentrant": False},

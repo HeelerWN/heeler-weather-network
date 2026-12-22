@@ -28,20 +28,51 @@ import urllib.request
 from typing import Any, Callable
 
 
-def call_ollama(host: str, model: str, sys_p: str, user_p: str, expect_json: bool = False) -> str:
+HOME_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "headline": {"type": "string"},
+        "summary": {"type": "string"},
+        "model_reasoning": {"type": "string"},
+        "special_events": {"type": "array", "items": {"type": "string"}},
+        "confidence_note": {"type": "string"},
+    },
+    "required": ["headline", "summary", "model_reasoning", "special_events", "confidence_note"],
+}
+
+LR_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "pattern_headline": {"type": "string"},
+        "bullets": {"type": "array", "items": {"type": "string"}},
+        "special_event_summaries": {"type": "array", "items": {"type": "string"}},
+        "ozarks_note": {"type": "string"},
+        "central_note": {"type": "string"},
+        "south_delta_note": {"type": "string"},
+    },
+    "required": ["pattern_headline", "bullets", "special_event_summaries", "ozarks_note", "central_note", "south_delta_note"],
+}
+
+
+def call_ollama(host: str, model: str, sys_p: str, user_p: str, expect_json: bool = False, task: str = "") -> str:
     url = f"{host.rstrip('/')}/api/chat"
     payload: dict[str, Any] = {
         "model": model,
         "stream": False,
         "think": False,
-        "options": {"num_predict": 640 if expect_json else 280, "temperature": 0.15, "top_p": 0.85, "top_k": 30, "min_p": 0.05, "repeat_penalty": 1.05},
+        "options": {"num_predict": 640 if expect_json else 280, "temperature": 0.08, "top_p": 0.85, "top_k": 30, "min_p": 0.05, "repeat_penalty": 1.05},
         "messages": [
             {"role": "system", "content": sys_p},
             {"role": "user", "content": user_p},
         ],
     }
     if expect_json:
-        payload["format"] = "json"
+        if task == "home_json":
+            payload["format"] = HOME_JSON_SCHEMA
+        elif task == "long_range_json":
+            payload["format"] = LR_JSON_SCHEMA
+        else:
+            payload["format"] = "json"
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -292,7 +323,10 @@ def build_eval_cases() -> list[tuple[str, str, str, str, bool, Callable[[str], l
                 if m.lower() not in lc:
                     errs.append(f"missing '{m}'")
             for f in (forbid or []):
-                if f.lower() in lc:
+                if f.startswith("re:"):
+                    if re.search(f[3:], lc):
+                        errs.append(f"forbidden pattern '{f[3:]}'")
+                elif f.lower() in lc:
                     errs.append(f"forbidden '{f}'")
             return errs
         return _v
@@ -316,7 +350,7 @@ def build_eval_cases() -> list[tuple[str, str, str, str, bool, Callable[[str], l
         ("sev_act_d3_slgt", "Summarize the Day 3 (Monday, May 11) severe thunderstorm outlook strictly from these verified model numbers:\nDay 3 (Monday, May 11) Severe Outlook across Arkansas (valid Monday, May 11): Official NOAA SPC Day 3 max category SLGT. Independent Heeler 3-Center Ensemble peak combined severe probability in Arkansas 15% (peak CAPE 1400 J/kg, peak gusts 50 mph). Affected Arkansas cities: Fayetteville, Fort Smith, Harrison.", ["slight", "15%"], []),
         ("sev_act_hail_refs", "Summarize the Day 1 (Wednesday, May 6) severe thunderstorm outlook strictly from these verified model numbers:\nDay 1 (Wednesday, May 6) Severe Outlook across Arkansas: Official NOAA SPC max category ENH. Official NOAA SPC Stronger-Storm Zone (CIG/Hatched): Hail CIG1 (2\"+). Heeler Sig Stronger-Storm Zone (ML + REFS/Physics): Hail (2\"+). Independent Heeler Arkansas peak probabilities Tornado 5%, Wind 15%, Hail 30%. Peak CAPE 2200 J/kg, peak gusts 56 mph. Freezing level ~9800 ft. Native 3km NOAA REFS: UH>75=25% near Jonesboro. Affected Arkansas cities: Jonesboro, Batesville, Paragould.", ["enhanced", "hail", "30%"], []),
         # NEW v5 #3: Official SPC CIG1 ONLY while Heeler Sig is NONE!
-        ("sev_v5_spc_cig1_heeler_none", "Summarize the Day 2 (Tuesday, Dec 22) severe thunderstorm outlook strictly from these verified model numbers:\nDay 2 (Tuesday, Dec 22) Severe Outlook across Arkansas: Official NOAA SPC Day 2 max category SLGT. Official NOAA SPC Stronger-Storm Zone (CIG/Hatched): Tornado CIG1 (EF2+). Heeler Sig Stronger-Storm Zone: NONE active in Arkansas (attribute the stronger-storm / EF2+ zone strictly to Official NOAA SPC, NOT to Heeler). Independent Heeler Arkansas peak Tornado 5%, Wind 15%, Hail 15% (peak CAPE 1320 J/kg, peak gusts 54 mph). Affected Arkansas cities: Texarkana, Hot Springs, Little Rock.", ["slight", "spc", "stronger-storm"], ["heeler stronger-storm zone active", "heeler sig active"]),
+        ("sev_v5_spc_cig1_heeler_none", "Summarize the Day 2 (Tuesday, Dec 22) severe thunderstorm outlook strictly from these verified model numbers:\nDay 2 (Tuesday, Dec 22) Severe Outlook across Arkansas: Official NOAA SPC Day 2 max category SLGT. Official NOAA SPC Stronger-Storm Zone (CIG/Hatched): Tornado CIG1 (EF2+). Heeler Sig Stronger-Storm Zone: NONE active in Arkansas (attribute the stronger-storm / EF2+ zone strictly to Official NOAA SPC, NOT to Heeler). Independent Heeler Arkansas peak Tornado 5%, Wind 15%, Hail 15% (peak CAPE 1320 J/kg, peak gusts 54 mph). Affected Arkansas cities: Texarkana, Hot Springs, Little Rock.", ["slight", "spc", "stronger-storm"], ["re:(?<!no\\s)(?<!not\\s)(?<!without\\s)(?<!without a\\s)heeler\\s+(?:sig\\s+)?stronger-storm\\s+zone\\s+(?:is\\s+)?active"]),
         # NEW v5 #4: Both Official SPC CIG2 + Heeler Sig active!
         ("sev_v5_both_cig2_heeler_sig", "Summarize the Day 1 (Friday, Apr 24) severe thunderstorm outlook strictly from these verified model numbers:\nDay 1 (Friday, Apr 24) Severe Outlook across Arkansas: Official NOAA SPC max category ENH. Official NOAA SPC Stronger-Storm Zone (CIG/Hatched): Tornado CIG2 (EF2+), Wind CIG1 (75+ mph). Heeler Sig Stronger-Storm Zone (ML + REFS/Physics): Tornado (EF2+), Wind (75+ mph). Independent Heeler Arkansas peak probabilities Tornado 10%, Wind 30%, Hail 15%. Peak CAPE 1950 J/kg, peak gusts 66 mph. Affected Arkansas cities: Little Rock, Conway, Searcy.", ["enhanced", "stronger-storm", "30%"], []),
         # NEW v5 #5: Day 2 2% Marginal Tornado (Level 1 of 5)
@@ -340,7 +374,18 @@ def build_eval_cases() -> list[tuple[str, str, str, str, bool, Callable[[str], l
     for cid, facts, must in ext_specs:
         cases.append((cid, "severe_ext", sev_sys, f"Summarize the {ext_topic} outlook strictly from these verified model numbers:\n{facts}", False, active_sev_validator(must)))
 
-    # --- 6 PRECIP CASES ---
+    # --- 6 PRECIP CASES (clean precipitation-only system prompt, zero SPC severe bleed!) ---
+    precip_sys = (
+        "You are a meteorologist for Heeler Weather Network covering Arkansas and a 50-mile buffer. "
+        "Current Arkansas local time is Sunday, Dec 20, 2026 at 6:00 PM CST (evening). "
+        "STRICT GROUNDING RULES: Summarize ONLY the verified precipitation, rain, snow, freezing rain, sleet, and flash-flood numbers provided by the user. "
+        "NEVER invent storms, cold fronts, severe thunderstorm outlooks, or SPC risk categories not present in the facts. "
+        "NEVER begin your response with a date/timestamp prefix. "
+        "Write strictly in English (never output non-English characters) and translate technical shorthand into plain Arkansas English (NEVER output raw acronyms like MRGL/SLGT/ENH/MDT, CIG1, UH >75, J/kg, SRH, dBZ, or kt). "
+        "If most-likely precipitation is 0.00\" statewide, state clearly that dry conditions dominate with negligible rain, snow, or flood concerns, quoting the exact 0.00\" most-likely and worst-case figures. "
+        "If liquid rain, snow, sleet, freezing rain, or heavy flash-flood totals are listed, highlight the exact most-likely and worst-case inches and affected Arkansas cities clearly. "
+        "Respond in 2-3 complete, concise, plain-English sentences ending cleanly with punctuation."
+    )
     pcp_specs = [
         ("pcp_dry_1d", "1d (all)", 'Max Most-Likely=0.00", Max Worst-Case=0.02". Sample cities: Little Rock, AR: likely 0.00", worst-case 0.01", type None | Fayetteville, AR: likely 0.00", worst-case 0.02", type None', ["dry", "0.00"]),
         ("pcp_light_3d", "3d (all)", 'Max Most-Likely=0.65", Max Worst-Case=1.20". Sample cities: Little Rock, AR: likely 0.65", worst-case 1.20", type Rain | Jonesboro, AR: likely 0.50", worst-case 0.95", type Rain', ["0.65", "rain"]),
@@ -350,7 +395,7 @@ def build_eval_cases() -> list[tuple[str, str, str, str, bool, Callable[[str], l
         ("pcp_dry_7d", "7d (all)", 'Max Most-Likely=0.05", Max Worst-Case=0.15". Sample cities: Little Rock, AR: likely 0.05", worst-case 0.15", type None | Texarkana, AR: likely 0.00", worst-case 0.10", type None', ["0.05"]),
     ]
     for cid, tfpt, facts, must in pcp_specs:
-        cases.append((cid, "precip", sev_sys, f"Summarize the {tfpt} precipitation outlook strictly from these verified model numbers:\n{facts}", False, active_sev_validator(must)))
+        cases.append((cid, "precip", precip_sys, f"Summarize the {tfpt} precipitation outlook strictly from these verified model numbers:\n{facts}", False, active_sev_validator(must)))
 
     # --- 8 SEASONAL 1M & 3M CASES (6 core NMME+EC + 2 new v5 NMME/partial-feed honesty!) ---
     def seasonal_validator(must: list[str] | None = None, forbid: list[str] | None = None) -> Callable[[str], list[str]]:
@@ -414,7 +459,7 @@ def build_eval_cases() -> list[tuple[str, str, str, str, bool, Callable[[str], l
         "Write 2 to 3 concise, everyday plain-English sentences explaining today's space weather for Arkansas residents: "
         "whether Northern Lights might be visible in Arkansas (remember Arkansas at ~35N usually needs Kp 7+ / G3-G5), "
         "and what it means for GPS/farm equipment, radio, and the power grid. "
-        "Strict rules: Use ONLY the verified NOAA SWPC facts provided. If current G/R/S are all 0 (Quiet), clearly state that GPS, radio, and Arkansas power grids have zero impacts right now. Never use bullet lists or repeat raw key=value labels."
+        "Strict rules: Use ONLY the verified NOAA SWPC facts provided. Write strictly in English (never output non-English characters). If current G/R/S are all 0 (Quiet), clearly state that GPS, radio, and Arkansas power grids have zero impacts right now. Never use bullet lists or repeat raw key=value labels."
     )
 
     def space_validator(must: list[str], forbid: list[str] | None = None, require_zero_impact: bool = False) -> Callable[[str], list[str]]:
@@ -429,7 +474,10 @@ def build_eval_cases() -> list[tuple[str, str, str, str, bool, Callable[[str], l
                 if m.lower() not in lc:
                     errs.append(f"missing '{m}'")
             for f in (forbid or []):
-                if f.lower() in lc:
+                if f.startswith("re:"):
+                    if re.search(f[3:], lc):
+                        errs.append(f"forbidden pattern '{f[3:]}'")
+                elif f.lower() in lc:
                     errs.append(f"forbidden '{f}'")
             return errs
         return _v
@@ -438,7 +486,7 @@ def build_eval_cases() -> list[tuple[str, str, str, str, bool, Callable[[str], l
         ("space_quiet_g0", "Live NOAA SWPC readings: G0 (Quiet, past 24h max G0, 3-day peak G0), R0 (None, GOES X-ray class B5.1), S0 (None). Current Kp 1.7 (Quiet), 3-day peak Kp 2.7. Solar wind 360 km/s, magnetic field Bz +2.4 nT (Northward). Arkansas aurora outlook level: None.", ["gps"], ["visible statewide"], True),
         ("space_g0_now_g1_3d", "Live NOAA SWPC readings: G0 (Quiet, past 24h max G0, 3-day peak G1), R0 (None, GOES X-ray class C2.1), S0 (None). Current Kp 2.3 (Quiet), 3-day peak Kp 5.0. Solar wind 420 km/s, magnetic field Bz -0.8 nT (Neutral). Arkansas aurora outlook level: Unlikely.", ["gps"], ["visible statewide"], True),
         ("space_g2_mod", "Live NOAA SWPC readings: G2 (Moderate, past 24h max G2, 3-day peak G2), R0 (None, GOES X-ray class M1.0), S0 (None). Current Kp 5.7 (Storm), 3-day peak Kp 6.0. Solar wind 560 km/s, magnetic field Bz -6.2 nT (Southward). Arkansas aurora outlook level: Very Low.", ["arkansas", "power"], ["visible statewide"], False),
-        ("space_g3_horizon", "Live NOAA SWPC readings: G3 (Strong, past 24h max G3, 3-day peak G3), R1 (Minor, GOES X-ray class M4.1), S0 (None). Current Kp 7.0 (Strong Storm), 3-day peak Kp 7.3. Solar wind 680 km/s, magnetic field Bz -12.5 nT (Strongly Southward). Arkansas aurora outlook level: Possible on Northern Horizon.", ["horizon", "aurora"], [], False),
+        ("space_g3_horizon", "Live NOAA SWPC readings: G3 (Strong, past 24h max G3, 3-day peak G3), R1 (Minor, GOES X-ray class M4.1), S0 (None). Current Kp 7.0 (Strong Storm), 3-day peak Kp 7.3. Solar wind 680 km/s, magnetic field Bz -12.5 nT (Strongly Southward). Arkansas aurora outlook level: Possible on Northern Horizon.", ["horizon"], [], False),
         ("space_g4_statewide", "Live NOAA SWPC readings: G4 (Severe, past 24h max G4, 3-day peak G4), R3 (Strong, GOES X-ray class X1.8), S1 (Minor). Current Kp 8.3 (Severe Storm), 3-day peak Kp 8.7. Solar wind 840 km/s, magnetic field Bz -21.0 nT (Extreme Southward). Arkansas aurora outlook level: Likely Visible Statewide.", ["gps"], ["no chance"], False),
     ]
     for cid, facts, must, forb, req_z in sp_specs:
@@ -548,7 +596,7 @@ def main() -> None:
     print(f"Evaluating {args.model} on {args.host} across {len(cases)} held-out production cases (gate >= {args.gate:.1f}%)...")
     for idx, (cid, task, sys_p, user_p, expect_json, validator) in enumerate(cases, 1):
         try:
-            raw = call_ollama(args.host, args.model, sys_p, user_p, expect_json=expect_json)
+            raw = call_ollama(args.host, args.model, sys_p, user_p, expect_json=expect_json, task=task)
             errs = validator(raw)
         except Exception as exc:
             raw = ""

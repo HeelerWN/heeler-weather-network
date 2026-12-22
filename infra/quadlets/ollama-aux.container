@@ -23,7 +23,7 @@ AddDevice=nvidia.com/gpu=GPU-abcedb11-2925-09ae-15cf-6c387018a5ed
 NoNewPrivileges=true
 DropCapability=ALL
 
-# Reserve 768 MiB (805306368 bytes) on headless RTX 4060 Ti for CUDA Phase 3 v2 Radar Nowcast
+# Phase 3 Radar Nowcast runs on 16-thread CPU, freeing full 8 GB VRAM on RTX 4060 Ti for Q6_K 7B surge
 Environment=OLLAMA_HOST=0.0.0.0:11434
 Environment=OLLAMA_LLM_LIBRARY=cuda_v12
 Environment=OLLAMA_NO_CLOUD=1
@@ -33,7 +33,6 @@ Environment=OLLAMA_CONTEXT_LENGTH=6144
 Environment=OLLAMA_MAX_LOADED_MODELS=1
 Environment=OLLAMA_NUM_PARALLEL=4
 Environment=OLLAMA_KEEP_ALIVE=24h
-Environment=OLLAMA_GPU_OVERHEAD=805306368
 
 HealthCmd=ollama list
 HealthInterval=30s

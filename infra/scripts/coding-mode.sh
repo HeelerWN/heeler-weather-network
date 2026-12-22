@@ -23,8 +23,8 @@ FB_DROPIN="$FB_DROPIN_DIR/coding-mode.conf"
 OLLAMA_PRIMARY="http://127.0.0.1:11434"
 OLLAMA_AUX="http://127.0.0.1:11435"
 CODING_MODEL="${HEELER_CODING_MODEL:-qwen3.8:27b}"
-PRIMARY_WEATHER_MODEL="heeler-met:14b-v5"
-SURGE_WEATHER_MODEL="heeler-met-surge:7b-v3"
+PRIMARY_WEATHER_MODEL="heeler-met:14b-v6"
+SURGE_WEATHER_MODEL="heeler-met-surge:7b-v4"
 
 notify() {
   local title="$1"

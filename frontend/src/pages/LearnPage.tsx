@@ -1988,8 +1988,8 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
               Our plain-English briefings are written by two custom Arkansas-trained FOSS meteorologist LLMs (
-              <strong>heeler-met:14b-v5</strong> primary across 6× parallel GPU slots + dedicated{' '}
-              <strong>heeler-met-surge:7b-v3</strong> across 4× overflow slots for severe weather traffic spikes — 10 concurrent GPU slots total), QLoRA-trained
+              <strong>heeler-met:14b-v6</strong> Q8_0 primary across 6× parallel GPU slots + dedicated{' '}
+              <strong>heeler-met-surge:7b-v4</strong> Q6_K across 4× overflow slots for severe weather traffic spikes — 10 concurrent GPU slots total with strict JSON Schema enforcement), QLoRA-trained
               across all live Arkansas forecast tasks, all 7 bordering NWS offices, SPC discussions, and live weather balloon
               soundings — backed by 13 direct zero-quota operational open-data feeds and our 50-playbook Arkansas Meteorology,
               Seasonal NMME/ENSO &amp; Space Weather RAG.

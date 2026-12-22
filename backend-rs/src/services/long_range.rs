@@ -3125,18 +3125,32 @@ async fn synthesize_long_range_ai(
         }
     };
 
+    let lr_schema = json!({
+        "type": "object",
+        "properties": {
+            "pattern_headline": {"type": "string"},
+            "bullets": {"type": "array", "items": {"type": "string"}},
+            "special_event_summaries": {"type": "array", "items": {"type": "string"}},
+            "ozarks_note": {"type": "string"},
+            "central_note": {"type": "string"},
+            "south_delta_note": {"type": "string"}
+        },
+        "required": ["pattern_headline", "bullets", "special_event_summaries", "ozarks_note", "central_note", "south_delta_note"]
+    });
+
     let call_lr = |target_url: &str, model_name: &str, timeout_s: u64| {
         let endpoint = format!("{}/api/chat", target_url.trim_end_matches('/'));
         let body = json!({
             "model": model_name,
-            "format": "json",
+            "format": lr_schema,
             "stream": false,
             "think": false,
             "options": {
-                "temperature": 0.15,
+                "temperature": 0.08,
                 "top_p": 0.85,
                 "top_k": 30,
                 "min_p": 0.05,
+                "repeat_penalty": 1.05,
                 "num_predict": 720
             },
             "messages": [
