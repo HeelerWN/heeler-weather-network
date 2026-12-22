@@ -426,8 +426,8 @@ function buildSpcInnerRibbonUrl(features: NormalizedSpcFeature[]): string | null
     }
 
     const [r, g, b] = feat.tierRgb;
-    const outerAlpha = feat.isIntensity ? (feat.cigTier === 1 ? 0.18 : 0.22) : 0.24;
-    const innerAlpha = feat.isIntensity ? (feat.cigTier === 1 ? 0.46 : 0.52) : 0.56;
+    const outerAlpha = 0.24;
+    const innerAlpha = feat.isIntensity ? 0.54 : 0.56;
     ctx.save();
     ctx.clip(path, 'evenodd');
     ctx.lineJoin = 'round';

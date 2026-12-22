@@ -608,46 +608,178 @@ def composite_clipped(
     canvas.alpha_composite(clipped)
 
 
+_OSM_Z = 7
+_OSM_TX0, _OSM_TX1 = 29, 32  # 4 cols covering lon -98.44..-87.19
+_OSM_TY0, _OSM_TY1 = 49, 51  # 3 rows covering lat 38.82..31.95 (12 tiles total, cached once!)
+
+
+def _load_or_cache_osm_mosaic() -> Image.Image | None:
+    """Fetch & stitch 12 static OpenStreetMap z=7 tiles covering Arkansas ONCE and cache permanently on disk."""
+    cache_path = RUNTIME_DATA_DIR / f"fb_osm_raw_z{_OSM_Z}.png"
+    if cache_path.exists():
+        try:
+            return Image.open(cache_path).convert("RGB")
+        except Exception:
+            pass
+    cols = _OSM_TX1 - _OSM_TX0 + 1
+    rows = _OSM_TY1 - _OSM_TY0 + 1
+    mosaic = Image.new("RGB", (cols * 256, rows * 256), (22, 28, 38))
+    ok = 0
+    for ty in range(_OSM_TY0, _OSM_TY1 + 1):
+        for tx in range(_OSM_TX0, _OSM_TX1 + 1):
+            url = f"https://tile.openstreetmap.org/{_OSM_Z}/{tx}/{ty}.png"
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "HeelerWeatherNetwork-MapCache/1.0 (https://heelerwn.com)"},
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    tile = Image.open(io.BytesIO(resp.read())).convert("RGB")
+                mosaic.paste(tile, ((tx - _OSM_TX0) * 256, (ty - _OSM_TY0) * 256))
+                ok += 1
+            except Exception:
+                return None
+    if ok == cols * rows:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            mosaic.save(cache_path, "PNG", optimize=True)
+        except Exception:
+            pass
+        return mosaic
+    return None
+
+
+def _style_osm_tile_image(rgb_img: Image.Image, monochrome: bool = True) -> Image.Image:
+    """Replicate website CSS filters `.heeler-osm-dark-mono` / `.heeler-osm-dark` from index.css."""
+    arr = np.asarray(rgb_img, dtype=np.float32) / 255.0
+    # CSS invert(100%)
+    inv = 1.0 - arr
+    if monochrome:
+        # CSS grayscale(100%) brightness(78%) contrast(102%) + subtle cool dark slate cast matching heelerwn.com
+        lum = 0.2126 * inv[:, :, 0] + 0.7152 * inv[:, :, 1] + 0.0722 * inv[:, :, 2]
+        lum = np.clip((lum * 0.78 - 0.5) * 1.08 + 0.5, 0.0, 1.0)
+        # Subtle website cool slate tint (keeps basemap strictly neutral dark grey-slate)
+        r = np.clip(lum * 0.90 + 0.012, 0.0, 1.0)
+        g = np.clip(lum * 0.97 + 0.018, 0.0, 1.0)
+        b = np.clip(lum * 1.04 + 0.028, 0.0, 1.0)
+        out = np.stack([r, g, b], axis=-1)
+    else:
+        # CSS invert(100%) hue-rotate(180deg) brightness(86%) contrast(94%) saturate(22%)
+        # Exact 180-deg hue rotation matrix (W3C Filter Effects spec)
+        r0, g0, b0 = inv[:, :, 0], inv[:, :, 1], inv[:, :, 2]
+        rh = -0.574 * r0 + 1.430 * g0 + 0.144 * b0
+        gh = 0.426 * r0 + 0.430 * g0 + 0.144 * b0
+        bh = 0.426 * r0 + 1.430 * g0 - 0.856 * b0
+        lum = 0.2126 * rh + 0.7152 * gh + 0.0722 * bh
+        sat = 0.24
+        r = lum + sat * (rh - lum)
+        g = lum + sat * (gh - lum)
+        b = lum + sat * (bh - lum)
+        out = np.stack([r, g, b], axis=-1)
+        out = np.clip((out * 0.84 - 0.5) * 0.98 + 0.5, 0.0, 1.0)
+    return Image.fromarray(np.clip(out * 255.0, 0, 255).astype(np.uint8), mode="RGB").convert("RGBA")
+
+
+def _render_osm_basemap_crop(
+    proj: MapProjector,
+    map_box: tuple[int, int, int, int],
+    monochrome: bool = True,
+) -> Image.Image | None:
+    """Crop & project the cached z=7 OSM mosaic to align sub-pixel with MapProjector(map_box)."""
+    mosaic = _load_or_cache_osm_mosaic()
+    if mosaic is None:
+        return None
+    x0, y0, x1, y1 = map_box
+    W = max(1, int(x1 - x0))
+    H = max(1, int(y1 - y0))
+
+    # Inverse-project map_box corners to Web Mercator radians (exact match to MapProjector.pt)
+    mx_left = proj.mx0 + (x0 - proj.pad_x) / proj.scale
+    mx_right = proj.mx0 + (x1 - proj.pad_x) / proj.scale
+    my_top = proj.my0 + (y0 - proj.pad_y) / proj.scale
+    my_bot = proj.my0 + (y1 - proj.pad_y) / proj.scale
+
+    world_px = 256.0 * (2**_OSM_Z)
+    # OSM Web Mercator world pixels: wx = ((mx + pi) / (2*pi)) * world_px, wy = ((my + pi) / (2*pi)) * world_px
+    wx0 = ((mx_left + math.pi) / (2.0 * math.pi)) * world_px - _OSM_TX0 * 256.0
+    wx1 = ((mx_right + math.pi) / (2.0 * math.pi)) * world_px - _OSM_TX0 * 256.0
+    wy0 = ((my_top + math.pi) / (2.0 * math.pi)) * world_px - _OSM_TY0 * 256.0
+    wy1 = ((my_bot + math.pi) / (2.0 * math.pi)) * world_px - _OSM_TY0 * 256.0
+
+    if wx0 < 0 or wy0 < 0 or wx1 > mosaic.width or wy1 > mosaic.height:
+        return None
+
+    # Sub-pixel affine transform crop so highways/rivers/towns align 100% with GeoJSON counties & state border!
+    sx = (wx1 - wx0) / float(W)
+    sy = (wy1 - wy0) / float(H)
+    cropped = mosaic.transform(
+        (W, H),
+        Image.Transform.AFFINE,
+        (sx, 0.0, wx0, 0.0, sy, wy0),
+        resample=Image.Resampling.BICUBIC,
+    )
+    return _style_osm_tile_image(cropped, monochrome=monochrome)
+
+
 def draw_arkansas_base(
     canvas: Image.Image,
     map_box: tuple[int, int, int, int],
     round_bottom: bool = True,
     radius: int = 16,
+    monochrome: bool = True,
 ) -> MapProjector:
-    """Website-matched dark monochrome charcoal-slate Arkansas basemap (zero blue clash with Heeler fill)."""
+    """Website-matched real OpenStreetMap dark basemap + Arkansas/border counties + crisp white AR border."""
     proj = MapProjector(map_box)
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     d = ImageDraw.Draw(overlay)
+    x0, y0, x1, y1 = map_box
 
-    # Neutral dark slate canvas matching heeler-osm-dark-mono on heelerwn.com
-    d.rectangle(map_box, fill=(17, 23, 31, 255))
-
-    # Surrounding US states (neutral charcoal-slate)
+    osm_crop = _render_osm_basemap_crop(proj, map_box, monochrome=monochrome)
     states = load_geojson("us_states.geojson")
-    for feat in states.get("features", []):
-        name = (feat.get("properties", {}).get("name") or feat.get("properties", {}).get("NAME") or "").lower()
-        fill = (27, 35, 46, 255) if name == "arkansas" else (20, 27, 36, 255)
-        outline = (74, 88, 108, 190) if name == "arkansas" else (52, 65, 82, 175)
-        for ring in iter_geojson_rings(feat.get("geometry") or {}):
-            pts = [proj.pt(lon, lat) for lon, lat in ring]
-            if len(pts) >= 3:
-                d.polygon(pts, fill=fill, outline=outline)
-
-    # Bordering counties outside Arkansas (matches website cartographic context)
-    buf_counties = load_geojson("ar_buffer_counties.geojson")
-    for feat in buf_counties.get("features", []):
-        for ring in iter_geojson_rings(feat.get("geometry") or {}):
-            pts = [proj.pt(lon, lat) for lon, lat in ring]
-            if len(pts) >= 3:
-                d.line(pts + [pts[0]], fill=(48, 60, 76, 130), width=1)
-
-    # All 75 Arkansas counties
     counties = load_geojson("ar_counties.geojson")
-    for feat in counties.get("features", []):
-        for ring in iter_geojson_rings(feat.get("geometry") or {}):
-            pts = [proj.pt(lon, lat) for lon, lat in ring]
-            if len(pts) >= 3:
-                d.polygon(pts, fill=(28, 37, 49, 255), outline=(66, 80, 99, 165))
+    buf_counties = load_geojson("ar_buffer_counties.geojson")
+
+    if osm_crop is not None:
+        overlay.paste(osm_crop, (x0, y0))
+        # Subtle surrounding state & border-county lines matching website ArkansasBaseMap.tsx
+        for feat in buf_counties.get("features", []):
+            for ring in iter_geojson_rings(feat.get("geometry") or {}):
+                pts = [proj.pt(lon, lat) for lon, lat in ring]
+                if len(pts) >= 3:
+                    d.line(pts + [pts[0]], fill=(100, 116, 139, 95), width=1)
+        for feat in counties.get("features", []):
+            for ring in iter_geojson_rings(feat.get("geometry") or {}):
+                pts = [proj.pt(lon, lat) for lon, lat in ring]
+                if len(pts) >= 3:
+                    d.line(pts + [pts[0]], fill=(118, 136, 158, 125), width=1)
+        for feat in states.get("features", []):
+            name = (feat.get("properties", {}).get("name") or feat.get("properties", {}).get("NAME") or "").lower()
+            if name != "arkansas":
+                for ring in iter_geojson_rings(feat.get("geometry") or {}):
+                    pts = [proj.pt(lon, lat) for lon, lat in ring]
+                    if len(pts) >= 3:
+                        d.line(pts + [pts[0]], fill=(148, 163, 184, 125), width=1)
+    else:
+        # Clean offline vector fallback
+        d.rectangle(map_box, fill=(17, 23, 31, 255))
+        for feat in states.get("features", []):
+            name = (feat.get("properties", {}).get("name") or feat.get("properties", {}).get("NAME") or "").lower()
+            fill = (27, 35, 46, 255) if name == "arkansas" else (20, 27, 36, 255)
+            outline = (74, 88, 108, 190) if name == "arkansas" else (52, 65, 82, 175)
+            for ring in iter_geojson_rings(feat.get("geometry") or {}):
+                pts = [proj.pt(lon, lat) for lon, lat in ring]
+                if len(pts) >= 3:
+                    d.polygon(pts, fill=fill, outline=outline)
+        for feat in buf_counties.get("features", []):
+            for ring in iter_geojson_rings(feat.get("geometry") or {}):
+                pts = [proj.pt(lon, lat) for lon, lat in ring]
+                if len(pts) >= 3:
+                    d.line(pts + [pts[0]], fill=(48, 60, 76, 130), width=1)
+        for feat in counties.get("features", []):
+            for ring in iter_geojson_rings(feat.get("geometry") or {}):
+                pts = [proj.pt(lon, lat) for lon, lat in ring]
+                if len(pts) >= 3:
+                    d.polygon(pts, fill=(28, 37, 49, 255), outline=(66, 80, 99, 165))
 
     # Crisp white Arkansas state border (also reinforced above fills via draw_arkansas_borders_top)
     for feat in states.get("features", []):
@@ -656,11 +788,45 @@ def draw_arkansas_base(
             for ring in iter_geojson_rings(feat.get("geometry") or {}):
                 pts = [proj.pt(lon, lat) for lon, lat in ring]
                 if len(pts) >= 3:
-                    d.line(pts + [pts[0]], fill=(9, 13, 22, 175), width=5)
-                    d.line(pts + [pts[0]], fill=(241, 245, 249, 235), width=3)
+                    d.line(pts + [pts[0]], fill=(9, 13, 22, 185), width=5)
+                    d.line(pts + [pts[0]], fill=(248, 250, 252, 240), width=3)
 
     composite_clipped(canvas, overlay, map_box, radius=radius, round_bottom=round_bottom)
     return proj
+
+
+def draw_map_attribution(d: ImageDraw.ImageDraw, map_box: tuple[int, int, int, int]) -> tuple[float, float, float, float]:
+    """Subtle bottom-right OpenStreetMap ODbL attribution pill matching Leaflet on heelerwn.com."""
+    x0, y0, x1, y1 = map_box
+    f = load_font(10, bold=False)
+    txt = "© OpenStreetMap (ODbL) · Heeler Weather Network"
+    bb = d.textbbox((0, 0), txt, font=f)
+    tw = (bb[2] - bb[0]) + 10
+    th = 16
+    ax0 = x1 - tw - 4
+    ay0 = y1 - th - 4
+    d.rounded_rectangle((ax0, ay0, x1 - 4, y1 - 4), radius=4, fill=(9, 13, 22, 185))
+    d.text((ax0 + 5, ay0 + 2), txt, fill=(186, 198, 214, 230), font=f)
+    return (float(ax0), float(ay0), float(x1 - 4), float(y1 - 4))
+
+
+def draw_map_status_pill(
+    d: ImageDraw.ImageDraw,
+    map_box: tuple[int, int, int, int],
+    text: str,
+) -> tuple[float, float, float, float]:
+    """Website-matched bottom-left dark status pill inside map viewport (`AR Max · Heeler 10% (Sig) · NWS 2/5 (T1)`)."""
+    x0, y0, x1, y1 = map_box
+    f = load_font(11, bold=True)
+    clean_t = clean_glyphs(text)
+    bb = d.textbbox((0, 0), clean_t, font=f)
+    pw = (bb[2] - bb[0]) + 16
+    ph = 22
+    px0 = x0 + 8
+    py0 = y1 - ph - 8
+    d.rounded_rectangle((px0, py0, px0 + pw, py0 + ph), radius=6, fill=(9, 13, 22, 232), outline=(71, 85, 105, 190), width=1)
+    d.text((px0 + 8, py0 + 4), clean_t, fill=(241, 245, 249, 255), font=f)
+    return (float(px0), float(py0), float(px0 + pw), float(py0 + ph))
 
 
 def draw_arkansas_borders_top(overlay: Image.Image, proj: MapProjector) -> None:
@@ -941,7 +1107,7 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
     map_box = (32, 128, 756, 694)
     d_bg = ImageDraw.Draw(canvas)
     d_bg.rounded_rectangle((30, 126, 758, 696), radius=18, fill=(14, 20, 29, 255), outline=(48, 64, 88, 255), width=2)
-    proj = draw_arkansas_base(canvas, map_box, round_bottom=True, radius=16)
+    proj = draw_arkansas_base(canvas, map_box, round_bottom=True, radius=16, monochrome=False)
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
 
@@ -978,6 +1144,7 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
         od.line([(px, py), (px + dx, py + dy)], fill=(148, 163, 184, 165), width=2)
         od.ellipse((px - 4.5, py - 4.5, px + 4.5, py + 4.5), fill=(15, 23, 42, 245), outline=(255, 255, 255, 250), width=2)
         draw_city_pill(od, px + dx, py + dy, name, f"{hi}° / {lo}°", pill_bg=(11, 17, 29, 236), val_color=color, border_color=(56, 189, 248, 215))
+    draw_map_attribution(od, map_box)
     composite_clipped(canvas, overlay, map_box, radius=16, round_bottom=True)
 
     # Right summary card
@@ -1167,13 +1334,33 @@ def draw_ensemble_idw_layer(
         return False
 
     if cool_severe_ramp:
-        # Match SeverePage.tsx cool-spectrum ramp (Cyan -> Royal Blue -> Indigo -> Violet -> Fuchsia)
-        # so zero Heeler colors ever collide with Official NWS SPC warm green/yellow/orange/red!
-        stops_v = np.array([2.6, 10.0, 22.0, 38.0, 55.0], dtype=np.float32)
-        out_r = np.interp(grid, stops_v, [6.0, 59.0, 99.0, 147.0, 192.0])
-        out_g = np.interp(grid, stops_v, [182.0, 130.0, 102.0, 51.0, 38.0])
-        out_b = np.interp(grid, stops_v, [212.0, 246.0, 241.0, 234.0, 211.0])
-        out_a = np.interp(grid, stops_v, [78.0, 96.0, 112.0, 124.0, 134.0]) * fill_cov
+        # Exact stepped SeverePage.tsx::severeProbRgb cool-spectrum bands
+        # (luminous electric cyan -> royal blue -> indigo -> violet -> purple -> orchid)
+        is_tor_2 = min_threshold <= 2.5
+        out_r = np.full(grid.shape, 6.0, dtype=np.float32)
+        out_g = np.full(grid.shape, 182.0, dtype=np.float32)
+        out_b = np.full(grid.shape, 212.0, dtype=np.float32)
+        out_a_base = np.full(grid.shape, 96.0, dtype=np.float32)
+        if is_tor_2:
+            m2 = grid < 3.5
+            out_r = np.where(m2, 103.0, out_r)
+            out_g = np.where(m2, 232.0, out_g)
+            out_b = np.where(m2, 249.0, out_b)
+            out_a_base = np.where(m2, 72.0, out_a_base)
+        for thr, br, bg, bb, ba in (
+            (7.5, 59.0, 130.0, 246.0, 110.0),
+            (17.5, 99.0, 102.0, 241.0, 118.0),
+            (32.5, 147.0, 51.0, 234.0, 126.0),
+            (47.5, 192.0, 38.0, 211.0, 134.0),
+            (62.5, 232.0, 121.0, 249.0, 142.0),
+        ):
+            # Smooth 1.2px sub-pixel anti-aliased transition between discrete website bands
+            blend = np.clip(0.5 + (grid - thr) / (safe_grad * 1.2), 0.0, 1.0)
+            out_r = out_r * (1.0 - blend) + br * blend
+            out_g = out_g * (1.0 - blend) + bg * blend
+            out_b = out_b * (1.0 - blend) + bb * blend
+            out_a_base = out_a_base * (1.0 - blend) + ba * blend
+        out_a = out_a_base * fill_cov
     else:
         t = np.clip((grid - render_threshold) / max(15.0, 35.0 - render_threshold), 0.0, 1.0)
         out_r = color_low[0] * (1.0 - t) + color_high[0] * t
@@ -1648,9 +1835,9 @@ def draw_nws_spc_clean_overlay(
                 H,
                 mask_full,
                 base_rgb,
-                outer_px=13.0,
+                outer_px=15.0,
                 outer_alpha=outer_a,
-                inner_px=5.2,
+                inner_px=5.8,
                 inner_alpha=inner_a,
             )
             spc_entries.append(
@@ -1673,13 +1860,13 @@ def draw_nws_spc_clean_overlay(
         clbl = f"{cprops.get('LABEL') or ''} {cprops.get('LABEL2') or ''}".upper()
         if "CIG3" in clbl or "GROUP 3" in clbl:
             tier_n, base_rgb, cw, cpat = 3, (244, 114, 182), 3.0, [8.5 * ss, 3.5 * ss, 2.5 * ss, 3.5 * ss]
-            outer_a, inner_a = 0.22, 0.52
+            outer_a, inner_a = 0.24, 0.54
         elif "CIG2" in clbl or "GROUP 2" in clbl:
             tier_n, base_rgb, cw, cpat = 2, (253, 224, 71), 2.7, [6.5 * ss, 4.5 * ss, 2.5 * ss, 4.5 * ss]
-            outer_a, inner_a = 0.22, 0.52
+            outer_a, inner_a = 0.24, 0.54
         else:
-            tier_n, base_rgb, cw, cpat = 1, (248, 250, 252), 2.3, [4.5 * ss, 5.5 * ss]
-            outer_a, inner_a = 0.18, 0.46
+            tier_n, base_rgb, cw, cpat = 1, (248, 250, 252), 2.5, [5.5 * ss, 6.0 * ss]
+            outer_a, inner_a = 0.24, 0.54
         rings = iter_geojson_rings(cfeat.get("geometry") or {})
         if not rings:
             continue
@@ -1702,9 +1889,9 @@ def draw_nws_spc_clean_overlay(
             H,
             mask_full,
             base_rgb,
-            outer_px=13.0,
+            outer_px=15.0,
             outer_alpha=outer_a,
-            inner_px=5.2,
+            inner_px=5.8,
             inner_alpha=inner_a,
         )
         cig_entries.append(
@@ -1991,7 +2178,7 @@ def draw_severe_docked_legend(
         ]
     )
     for rgb, lbl in heeler_stops:
-        d.rounded_rectangle((cx, r1_y + 2, cx + 11, r1_y + 13), radius=3, fill=(*rgb, 235), outline=(255, 255, 255, 160), width=1)
+        d.ellipse((cx, r1_y + 2, cx + 11, r1_y + 13), fill=(*rgb, 240), outline=(255, 255, 255, 160), width=1)
         cx += 15
         d.text((cx, r1_y), lbl, fill=(203, 213, 225, 255), font=f_val)
         cx += int(d.textbbox((0, 0), lbl, font=f_val)[2]) + 10
@@ -2100,7 +2287,7 @@ def render_severe_graphic(
     is_extended: bool,
     out_path: Path,
 ) -> Path:
-    canvas = Image.new("RGBA", (1200, 750), (12, 14, 22, 255))
+    canvas = Image.new("RGBA", (1200, 750), (15, 22, 33, 255))
     draw_header_footer(
         canvas,
         badge_text="EXTENDED SEVERE (DAYS 4-8)" if is_extended else f"ARKANSAS SEVERE OUTLOOK · {mode_label.upper()}",
@@ -2119,9 +2306,9 @@ def render_severe_graphic(
     map_box = (34, 130, 754, 594)
     legend_box = (34, 594, 754, 692)
     d_bg = ImageDraw.Draw(canvas)
-    d_bg.rounded_rectangle(card_box, radius=18, fill=(11, 17, 29, 255), outline=(52, 68, 92, 255), width=2)
+    d_bg.rounded_rectangle(card_box, radius=18, fill=(17, 24, 36, 255), outline=(51, 65, 85, 255), width=2)
 
-    proj = draw_arkansas_base(canvas, map_box, round_bottom=False, radius=16)
+    proj = draw_arkansas_base(canvas, map_box, round_bottom=False, radius=16, monochrome=True)
     ar_mask = _arkansas_pixel_mask(proj, map_box)
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
 
@@ -2234,6 +2421,38 @@ def render_severe_graphic(
     od = ImageDraw.Draw(overlay)
     used_boxes = draw_website_city_pins(od, proj, map_box)
 
+    # Website-matched bottom-left AR Max status pill & bottom-right OSM attribution (protected from floating pills!)
+    if is_extended:
+        hlr_max_e = max(
+            int(severe_payload.get("heeler_max_prob_pct") or 0),
+            int(severe_payload.get("euro_max_prob_pct") or 0),
+            int(severe_payload.get("gfs_max_prob_pct") or 0),
+            int(severe_payload.get("gem_max_prob_pct") or 0),
+        )
+        spc_st = str(severe_payload.get("spc_status") or "Monitoring")
+        status_txt = f"AR Max · Heeler {hlr_max_e}% · NWS {spc_st}"
+    else:
+        ar_peak_p = max(
+            (max(int(p.get("tornado_prob_pct") or 0), int(p.get("wind_prob_pct") or 0), int(p.get("hail_prob_pct") or 0)) for p in pts_list),
+            default=0,
+        )
+        ar_top_cat = max(pts_list, key=lambda p: SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0), default={}).get("spc_category", "NONE")
+        ar_top_spc_lvl = SPC_RANK.get(str(ar_top_cat).upper(), 0)
+        sig_suf = " (High Sig)" if ar_max_sig >= 2 else (" (Sig)" if ar_max_sig >= 1 else "")
+        cig_suf = ""
+        if drew_cig and cig_feats:
+            max_t = 1
+            for cf in cig_feats:
+                cl = str((cf.get("properties") or {}).get("LABEL") or "").upper()
+                if "CIG3" in cl:
+                    max_t = max(max_t, 3)
+                elif "CIG2" in cl:
+                    max_t = max(max_t, 2)
+            cig_suf = f" (T{max_t})"
+        status_txt = f"AR Max · Heeler {ar_peak_p}%{sig_suf} · NWS {ar_top_spc_lvl}/5{cig_suf}"
+    used_boxes.append(draw_map_status_pill(od, map_box, status_txt))
+    used_boxes.append(draw_map_attribution(od, map_box))
+
     # Layer 7: Website-Style Collision-Free Floating Zone Pills (`• NWS 2/5`, `• NWS Tier 1`, `■ Heeler 10-15%`, `/// Heeler Sig`)
     # Place NWS pills first, then Heeler Sig, then Heeler bands (highest band first, up to 2 Heeler bands to stay ultra-clean!)
     for zp in spc_zone_pills:
@@ -2276,8 +2495,8 @@ def render_severe_graphic(
     d = ImageDraw.Draw(canvas)
     d.rounded_rectangle(card_box, radius=18, outline=(56, 74, 100, 255), width=2)
 
-    # Right panel — side-by-side Official NWS SPC vs. Heeler (0-5 Scale + Sig) + Key Cities Quick Glance + Briefing
-    d.rounded_rectangle((774, 128, 1168, 694), radius=18, fill=(20, 18, 30), outline=(100, 48, 62), width=2)
+    # Right panel — website-matched sleek dark slate card (Official NWS SPC vs. Heeler + Key Cities + Briefing)
+    d.rounded_rectangle((774, 128, 1168, 694), radius=18, fill=(22, 30, 44), outline=(51, 65, 85), width=2)
     f_sec = load_font(13, bold=True)
     f_small = load_font(14, bold=False)
 
@@ -2390,7 +2609,7 @@ def render_severe_graphic(
         disc = sanitize_public_weather_text(str(severe_payload.get("ai_discussion") or "Review live radar, county alerts, and town timing breakdown at heelerwn.com/severe."))
         div_y = c_grid_y + 3 * 29 + 8
 
-    d.line((796, div_y, 1146, div_y), fill=(72, 42, 56), width=1)
+    d.line((796, div_y, 1146, div_y), fill=(51, 65, 85), width=1)
     d.text((796, div_y + 10), "FORECASTER BRIEFING", fill=(251, 191, 36), font=f_sec)
     y_txt = div_y + 30
     avail_lines = max(3, (634 - y_txt) // 20)
@@ -2445,7 +2664,7 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
     map_box = (32, 128, 756, 694)
     d_bg = ImageDraw.Draw(canvas)
     d_bg.rounded_rectangle((30, 126, 758, 696), radius=18, fill=(14, 20, 29, 255), outline=accent, width=2)
-    proj = draw_arkansas_base(canvas, map_box, round_bottom=True, radius=16)
+    proj = draw_arkansas_base(canvas, map_box, round_bottom=True, radius=16, monochrome=False)
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
 
@@ -2459,6 +2678,7 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
 
     draw_arkansas_borders_top(overlay, proj)
     draw_website_city_pins(od, proj, map_box)
+    draw_map_attribution(od, map_box)
     composite_clipped(canvas, overlay, map_box, radius=16, round_bottom=True)
 
     # Right panel
@@ -2554,7 +2774,7 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
     d_bg = ImageDraw.Draw(canvas)
     d_bg.rounded_rectangle(card_box, radius=18, fill=(11, 17, 29, 255), outline=(52, 68, 92, 255), width=2)
 
-    proj = draw_arkansas_base(canvas, map_box, round_bottom=False, radius=16)
+    proj = draw_arkansas_base(canvas, map_box, round_bottom=False, radius=16, monochrome=False)
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
 
     # Layer 1: Official NWS / NOAA CPC 8-14 Day Outlook transparent overlay
@@ -2612,6 +2832,7 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
                 od.rounded_rectangle((sx0, sy0, sx0 + sw, sy0 + 17), radius=4, fill=(15, 23, 42, 232), outline=(96, 165, 250, 225), width=1)
                 od.text((sx0 + 5, sy0 + 2), stag, fill=(191, 219, 254, 255), font=f_snow_tag)
 
+    draw_map_attribution(od, map_box)
     composite_clipped(canvas, overlay, map_box, radius=16, round_bottom=False)
     draw_longrange_docked_legend(canvas, legend_box, mem_cnt, drew_snow_idw)
 
