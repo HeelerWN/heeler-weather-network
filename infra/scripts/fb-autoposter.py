@@ -42,6 +42,11 @@ from zoneinfo import ZoneInfo
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
+try:
+    from scipy.ndimage import distance_transform_edt as _distance_transform_edt
+except ImportError:  # pragma: no cover
+    _distance_transform_edt = None
+
 # ---------------------------------------------------------------------------
 # Paths & Environment
 # ---------------------------------------------------------------------------
@@ -77,6 +82,22 @@ REGIONAL_HUBS = [
     ("texarkana-ar", "Texarkana", 33.4418, -94.0377),
     ("el-dorado-ar", "El Dorado", 33.2076, -92.6663),
     ("beebe-ar", "Beebe", 35.0726, -91.8915),
+]
+
+# Exact 12 Arkansas map reference cities matching website ArkansasBaseMap.tsx
+AR_MAP_CITIES = [
+    ("Little Rock", 34.7465, -92.2896),
+    ("Beebe", 35.0864, -91.9043),
+    ("Pine Bluff", 34.2284, -92.0032),
+    ("Hot Springs", 34.5037, -93.0552),
+    ("Russellville", 35.2784, -93.1338),
+    ("Fort Smith", 35.3859, -94.3985),
+    ("Fayetteville", 36.0626, -94.1574),
+    ("Harrison", 36.2298, -93.1077),
+    ("Jonesboro", 35.8423, -90.7043),
+    ("Monticello", 33.6290, -91.7910),
+    ("El Dorado", 33.2076, -92.6663),
+    ("Texarkana", 33.4418, -94.0377),
 ]
 
 SPC_RANK = {
@@ -569,10 +590,18 @@ def composite_clipped(
     canvas: Image.Image,
     overlay: Image.Image,
     map_box: tuple[int, int, int, int],
+    radius: int = 18,
+    round_bottom: bool = True,
 ) -> None:
-    """Alpha-composite overlay onto canvas clipped cleanly to map_box rounded rect."""
+    """Alpha-composite overlay onto canvas clipped cleanly to map_box (optionally flat-bottom for docked legend)."""
     mask = Image.new("L", canvas.size, 0)
-    ImageDraw.Draw(mask).rounded_rectangle(map_box, radius=18, fill=255)
+    md = ImageDraw.Draw(mask)
+    if round_bottom or radius <= 0:
+        md.rounded_rectangle(map_box, radius=radius, fill=255)
+    else:
+        x0, y0, x1, y1 = map_box
+        md.rounded_rectangle(map_box, radius=radius, fill=255)
+        md.rectangle((x0, max(y0, y1 - radius), x1, y1), fill=255)
     clipped_alpha = ImageChops.multiply(overlay.getchannel("A"), mask)
     clipped = overlay.copy()
     clipped.putalpha(clipped_alpha)
@@ -582,24 +611,35 @@ def composite_clipped(
 def draw_arkansas_base(
     canvas: Image.Image,
     map_box: tuple[int, int, int, int],
+    round_bottom: bool = True,
+    radius: int = 16,
 ) -> MapProjector:
+    """Website-matched dark monochrome charcoal-slate Arkansas basemap (zero blue clash with Heeler fill)."""
     proj = MapProjector(map_box)
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     d = ImageDraw.Draw(overlay)
 
-    # Subtle map panel card
-    d.rounded_rectangle(map_box, radius=18, fill=(13, 21, 36, 255), outline=(45, 62, 92, 255), width=2)
+    # Neutral dark slate canvas matching heeler-osm-dark-mono on heelerwn.com
+    d.rectangle(map_box, fill=(17, 23, 31, 255))
 
-    # Surrounding US states (soft background)
+    # Surrounding US states (neutral charcoal-slate)
     states = load_geojson("us_states.geojson")
     for feat in states.get("features", []):
         name = (feat.get("properties", {}).get("name") or feat.get("properties", {}).get("NAME") or "").lower()
-        fill = (24, 38, 62, 255) if name == "arkansas" else (16, 25, 42, 255)
-        outline = (72, 102, 146, 210) if name == "arkansas" else (34, 48, 72, 180)
+        fill = (27, 35, 46, 255) if name == "arkansas" else (20, 27, 36, 255)
+        outline = (74, 88, 108, 190) if name == "arkansas" else (52, 65, 82, 175)
         for ring in iter_geojson_rings(feat.get("geometry") or {}):
             pts = [proj.pt(lon, lat) for lon, lat in ring]
             if len(pts) >= 3:
                 d.polygon(pts, fill=fill, outline=outline)
+
+    # Bordering counties outside Arkansas (matches website cartographic context)
+    buf_counties = load_geojson("ar_buffer_counties.geojson")
+    for feat in buf_counties.get("features", []):
+        for ring in iter_geojson_rings(feat.get("geometry") or {}):
+            pts = [proj.pt(lon, lat) for lon, lat in ring]
+            if len(pts) >= 3:
+                d.line(pts + [pts[0]], fill=(48, 60, 76, 130), width=1)
 
     # All 75 Arkansas counties
     counties = load_geojson("ar_counties.geojson")
@@ -607,19 +647,197 @@ def draw_arkansas_base(
         for ring in iter_geojson_rings(feat.get("geometry") or {}):
             pts = [proj.pt(lon, lat) for lon, lat in ring]
             if len(pts) >= 3:
-                d.polygon(pts, fill=(26, 42, 68, 255), outline=(58, 82, 118, 175))
+                d.polygon(pts, fill=(28, 37, 49, 255), outline=(66, 80, 99, 165))
 
-    # Crisp Arkansas state outline on top
+    # Crisp white Arkansas state border (also reinforced above fills via draw_arkansas_borders_top)
     for feat in states.get("features", []):
         name = (feat.get("properties", {}).get("name") or feat.get("properties", {}).get("NAME") or "").lower()
         if name == "arkansas":
             for ring in iter_geojson_rings(feat.get("geometry") or {}):
                 pts = [proj.pt(lon, lat) for lon, lat in ring]
                 if len(pts) >= 3:
-                    d.line(pts + [pts[0]], fill=(148, 188, 238, 240), width=3)
+                    d.line(pts + [pts[0]], fill=(9, 13, 22, 175), width=5)
+                    d.line(pts + [pts[0]], fill=(241, 245, 249, 235), width=3)
 
-    composite_clipped(canvas, overlay, map_box)
+    composite_clipped(canvas, overlay, map_box, radius=radius, round_bottom=round_bottom)
     return proj
+
+
+def draw_arkansas_borders_top(overlay: Image.Image, proj: MapProjector) -> None:
+    """Re-stroke subtle AR county lines + crisp bright white Arkansas border ABOVE translucent fills
+    (exact Leaflet overlayPane z-order used on heelerwn.com)."""
+    od = ImageDraw.Draw(overlay)
+    counties = load_geojson("ar_counties.geojson")
+    for feat in counties.get("features", []):
+        for ring in iter_geojson_rings(feat.get("geometry") or {}):
+            pts = [proj.pt(lon, lat) for lon, lat in ring]
+            if len(pts) >= 3:
+                od.line(pts + [pts[0]], fill=(186, 200, 220, 44), width=1)
+
+    states = load_geojson("us_states.geojson")
+    for feat in states.get("features", []):
+        name = (feat.get("properties", {}).get("name") or feat.get("properties", {}).get("NAME") or "").lower()
+        if name == "arkansas":
+            for ring in iter_geojson_rings(feat.get("geometry") or {}):
+                pts = [proj.pt(lon, lat) for lon, lat in ring]
+                if len(pts) >= 3:
+                    od.line(pts + [pts[0]], fill=(9, 13, 22, 180), width=5)
+                    od.line(pts + [pts[0]], fill=(248, 250, 252, 242), width=3)
+
+
+def _arkansas_pixel_mask(proj: MapProjector, map_box: tuple[int, int, int, int]) -> np.ndarray:
+    """Boolean mask (H, W) of pixels strictly inside Arkansas (used for clean pill placement)."""
+    x0, y0, x1, y1 = map_box
+    W = max(1, int(x1 - x0))
+    H = max(1, int(y1 - y0))
+    mask_img = Image.new("L", (W, H), 0)
+    md = ImageDraw.Draw(mask_img)
+    states = load_geojson("us_states.geojson")
+    for feat in states.get("features", []):
+        name = (feat.get("properties", {}).get("name") or feat.get("properties", {}).get("NAME") or "").lower()
+        if name == "arkansas":
+            for ring in iter_geojson_rings(feat.get("geometry") or {}):
+                pts_local = [(px - x0, py - y0) for px, py in (proj.pt(lon, lat) for lon, lat in ring)]
+                if len(pts_local) >= 3:
+                    md.polygon(pts_local, fill=255)
+    return np.array(mask_img, dtype=np.uint8) > 0
+
+
+def draw_website_city_pins(
+    d: ImageDraw.ImageDraw,
+    proj: MapProjector,
+    map_box: tuple[int, int, int, int],
+    cities: list[tuple[str, float, float]] | None = None,
+) -> list[tuple[float, float, float, float]]:
+    """Website-style crisp white-ringed city pins + dark-haloed white city names (zero giant covering boxes).
+    Returns exact AABB pixel boxes of every pin + label for collision-free floating zone pill placement."""
+    x0, y0, x1, y1 = map_box
+    f_city = load_font(13, bold=True)
+    boxes: list[tuple[float, float, float, float]] = []
+    for name, lat, lon in (cities or AR_MAP_CITIES):
+        px, py = proj.pt(lon, lat)
+        if not (x0 + 6 <= px <= x1 - 6 and y0 + 6 <= py <= y1 - 6):
+            continue
+        r = 4.2
+        d.ellipse(
+            (px - r, py - r, px + r, py + r),
+            fill=(15, 23, 42, 240),
+            outline=(255, 255, 255, 248),
+            width=2,
+        )
+        bb = d.textbbox((0, 0), name, font=f_city)
+        tw = bb[2] - bb[0]
+        th = bb[3] - bb[1]
+        tx = px + 8
+        ty = py - th / 2 - 2
+        if tx + tw > x1 - 10:
+            tx = px - 8 - tw
+        d.text(
+            (tx, ty),
+            name,
+            fill=(248, 250, 252, 252),
+            font=f_city,
+            stroke_width=3,
+            stroke_fill=(9, 13, 22, 238),
+        )
+        boxes.append((min(px - r, tx) - 2, min(py - r, ty) - 2, max(px + r, tx + tw) + 3, max(py + r, ty + th + 2) + 2))
+    return boxes
+
+
+def _boxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float], pad: float = 4.0) -> float:
+    ox = min(a[2] + pad, b[2]) - max(a[0] - pad, b[0])
+    oy = min(a[3] + pad, b[3]) - max(a[1] - pad, b[1])
+    return (ox * oy) if (ox > 0 and oy > 0) else 0.0
+
+
+def _pick_clean_pill_anchor(
+    candidates_px: list[tuple[float, float]],
+    pill_w: float,
+    pill_h: float,
+    map_box: tuple[int, int, int, int],
+    used_boxes: list[tuple[float, float, float, float]],
+) -> tuple[tuple[float, float], tuple[float, float, float, float]] | None:
+    """Pick the cleanest interior pixel anchor for a floating zone pill without touching city names or other pills."""
+    if not candidates_px:
+        return None
+    x0, y0, x1, y1 = map_box
+    hw, hh = pill_w / 2.0, pill_h / 2.0
+    avg_x = sum(p[0] for p in candidates_px) / len(candidates_px)
+    avg_y = sum(p[1] for p in candidates_px) / len(candidates_px)
+
+    best: tuple[tuple[float, float], tuple[float, float, float, float]] | None = None
+    best_score = -1e18
+    for px, py in candidates_px:
+        box = (px - hw, py - hh, px + hw, py + hh)
+        if box[0] < x0 + 10 or box[2] > x1 - 10 or box[1] < y0 + 10 or box[3] > y1 - 10:
+            continue
+        hit = False
+        for ub in used_boxes:
+            if _boxes_overlap(box, ub, pad=5.0) > 0:
+                hit = True
+                break
+        if hit:
+            continue
+        dist = math.hypot(px - avg_x, py - avg_y)
+        score = -dist
+        if score > best_score:
+            best_score = score
+            best = ((px, py), box)
+    return best
+
+
+def measure_zone_pill(d: ImageDraw.ImageDraw, tag: str) -> tuple[float, float]:
+    f = load_font(12, bold=True)
+    bb = d.textbbox((0, 0), clean_glyphs(tag), font=f)
+    return (float((bb[2] - bb[0]) + 26), 22.0)
+
+
+def draw_zone_pill(
+    d: ImageDraw.ImageDraw,
+    cx: float,
+    cy: float,
+    tag: str,
+    accent_rgb: tuple[int, int, int],
+    border_style: str = "solid",
+    hatched: bool = False,
+    text_rgb: tuple[int, int, int] = (255, 255, 255),
+) -> None:
+    """Draw a website-matched floating zone pill (`• NWS 2/5`, `• NWS Tier 1`, `■ Heeler 10-15%`, `/// Heeler Sig`)."""
+    f = load_font(12, bold=True)
+    clean_tag = clean_glyphs(tag)
+    pw, ph = measure_zone_pill(d, clean_tag)
+    x0 = int(round(cx - pw / 2))
+    y0 = int(round(cy - ph / 2))
+    x1 = int(round(x0 + pw))
+    y1 = int(round(y0 + ph))
+
+    # Crisp subtle drop shadow
+    d.rounded_rectangle((x0 + 1, y0 + 2, x1 + 1, y1 + 2), radius=6, fill=(0, 0, 0, 140))
+    # Dark badge fill
+    d.rounded_rectangle((x0, y0, x1, y1), radius=6, fill=(9, 13, 22, 238))
+    if border_style == "solid":
+        d.rounded_rectangle((x0, y0, x1, y1), radius=6, outline=(*accent_rgb, 240), width=2)
+    else:
+        # Subtle inner tint border + dashed/dotted perimeter accent matching website pills
+        d.rounded_rectangle((x0, y0, x1, y1), radius=6, outline=(*accent_rgb, 110), width=1)
+        perim = [(x0 + 4, y0), (x1 - 4, y0), (x1, y0 + 4), (x1, y1 - 4), (x1 - 4, y1), (x0 + 4, y1), (x0, y1 - 4), (x0, y0 + 4), (x0 + 4, y0)]
+        pat = [3.0, 3.0] if border_style == "dotted" else [6.0, 4.0]
+        draw_styled_polyline(d, perim, color=(*accent_rgb, 245), width=2, pattern=pat, halo_color=None)
+
+    mid_y = (y0 + y1) / 2.0
+    if hatched:
+        sx0, sy0, sx1, sy1 = x0 + 6, int(mid_y - 5), x0 + 17, int(mid_y + 5)
+        d.rounded_rectangle((sx0, sy0, sx1, sy1), radius=2, fill=(14, 116, 144, 165), outline=(186, 230, 253, 240), width=1)
+        d.line([(sx0 + 1, sy1 - 1), (sx0 + 6, sy0 + 1)], fill=(205, 238, 255, 255), width=1)
+        d.line([(sx0 + 5, sy1 - 1), (sx1 - 1, sy0 + 1)], fill=(205, 238, 255, 255), width=1)
+        tx = x0 + 21
+    elif border_style == "solid":
+        d.rounded_rectangle((x0 + 7, int(mid_y - 4), x0 + 15, int(mid_y + 4)), radius=2, fill=(*accent_rgb, 255))
+        tx = x0 + 19
+    else:
+        d.ellipse((x0 + 7, int(mid_y - 3.5), x0 + 14, int(mid_y + 3.5)), fill=(*accent_rgb, 255))
+        tx = x0 + 19
+    d.text((tx, y0 + 3), clean_tag, fill=(*text_rgb, 255), font=f)
 
 
 def draw_header_footer(
@@ -664,8 +882,10 @@ def draw_header_footer(
     d.text((36, title_y), safe_title, fill=(248, 250, 252), font=f_title)
     d.text((36, 98), safe_sub, fill=(148, 163, 184), font=f_sub)
 
-    # Footer bar
-    d.line((36, 584, 1164, 584), fill=(40, 56, 82), width=1)
+    # Footer bar (dynamic to canvas height so 1200x630 & 1200x750 both align cleanly)
+    ch = canvas.height
+    line_y = ch - 46
+    d.line((36, line_y, 1164, line_y), fill=(40, 56, 82), width=1)
     f_brand = load_font(17, bold=True)
     f_url = load_font(16, bold=False)
     logo_path = REPO_ROOT / "frontend" / "public" / "logo-heelerwn.png"
@@ -673,14 +893,14 @@ def draw_header_footer(
     if logo_path.exists():
         try:
             badge = Image.open(logo_path).convert("RGBA").resize((34, 34), Image.Resampling.LANCZOS)
-            canvas.alpha_composite(badge, dest=(36, 590))
+            canvas.alpha_composite(badge, dest=(36, line_y + 6))
             text_x = 78
         except Exception:
             pass
-    d.text((text_x, 597), "HEELER WEATHER NETWORK", fill=(56, 189, 248), font=f_brand)
-    d.text((text_x + 248, 598), "100% Free · Zero Trackers · Independent Arkansas AI Weather", fill=(148, 163, 184), font=f_url)
+    d.text((text_x, line_y + 13), "HEELER WEATHER NETWORK", fill=(56, 189, 248), font=f_brand)
+    d.text((text_x + 248, line_y + 14), "100% Free · Zero Trackers · Independent Arkansas AI Weather", fill=(148, 163, 184), font=f_url)
     rb = d.textbbox((0, 0), footer_right, font=f_brand)
-    d.text((1164 - (rb[2] - rb[0]), 597), footer_right, fill=(226, 232, 240), font=f_brand)
+    d.text((1164 - (rb[2] - rb[0]), line_y + 13), footer_right, fill=(226, 232, 240), font=f_brand)
 
 
 def draw_city_pill(
@@ -707,7 +927,7 @@ def draw_city_pill(
 
 
 def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) -> Path:
-    canvas = Image.new("RGBA", (1200, 630), (10, 15, 28, 255))
+    canvas = Image.new("RGBA", (1200, 750), (10, 15, 28, 255))
     today_label = dt.datetime.now(CT).strftime("%A, %B %-d")
     draw_header_footer(
         canvas,
@@ -718,24 +938,26 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
         footer_right="heelerwn.com",
     )
 
-    map_box = (36, 132, 740, 572)
-    proj = draw_arkansas_base(canvas, map_box)
+    map_box = (32, 128, 756, 694)
+    d_bg = ImageDraw.Draw(canvas)
+    d_bg.rounded_rectangle((30, 126, 758, 696), radius=18, fill=(14, 20, 29, 255), outline=(48, 64, 88, 255), width=2)
+    proj = draw_arkansas_base(canvas, map_box, round_bottom=True, radius=16)
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
 
-    # Plot 8 key Arkansas hubs without label collisions
+    # Plot 11 key Arkansas hubs with exact city dots + clean attached temp cards
     plot_hubs = [
-        ("fayetteville-ar", "Fayetteville", 36.0626, -94.1574, 0, -4),
-        ("harrison-ar", "Harrison", 36.2298, -93.1077, 8, -10),
-        ("jonesboro-ar", "Jonesboro", 35.8423, -90.7043, 0, 0),
-        ("fort-smith-ar", "Fort Smith", 35.3859, -94.3985, 8, 6),
-        ("russellville-ar", "Russellville", 35.2784, -93.1338, 0, -2),
-        ("beebe-ar", "Beebe", 35.0726, -91.8915, 22, -16),
-        ("little-rock-ar", "Little Rock", 34.7465, -92.2896, 14, 2),
-        ("hot-springs-ar", "Hot Springs", 34.5037, -93.0552, -28, 16),
-        ("pine-bluff-ar", "Pine Bluff", 34.2284, -92.0032, 24, 14),
-        ("texarkana-ar", "Texarkana", 33.4418, -94.0377, 8, 0),
-        ("el-dorado-ar", "El Dorado", 33.2076, -92.6663, 12, 0),
+        ("fayetteville-ar", "Fayetteville", 36.0626, -94.1574, -4, -26),
+        ("harrison-ar", "Harrison", 36.2298, -93.1077, 14, 28),
+        ("jonesboro-ar", "Jonesboro", 35.8423, -90.7043, -4, -26),
+        ("fort-smith-ar", "Fort Smith", 35.3859, -94.3985, -8, 28),
+        ("russellville-ar", "Russellville", 35.2784, -93.1338, 2, -28),
+        ("beebe-ar", "Beebe", 35.0726, -91.8915, 38, -24),
+        ("little-rock-ar", "Little Rock", 34.7465, -92.2896, 12, 26),
+        ("hot-springs-ar", "Hot Springs", 34.5037, -93.0552, -32, 28),
+        ("pine-bluff-ar", "Pine Bluff", 34.2284, -92.0032, 34, 26),
+        ("texarkana-ar", "Texarkana", 33.4418, -94.0377, 18, -26),
+        ("el-dorado-ar", "El Dorado", 33.2076, -92.6663, 24, -26),
     ]
     highs, lows, pops = [], [], []
     for hid, name, lat, lon, dx, dy in plot_hubs:
@@ -753,12 +975,14 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
         pops.append(pop)
         px, py = proj.pt(lon, lat)
         color = (251, 191, 36) if hi >= 70 else ((56, 189, 248) if hi <= 45 else (248, 250, 252))
-        draw_city_pill(od, px + dx, py + dy, name, f"{hi}° / {lo}°", val_color=color)
-    canvas.alpha_composite(overlay)
+        od.line([(px, py), (px + dx, py + dy)], fill=(148, 163, 184, 165), width=2)
+        od.ellipse((px - 4.5, py - 4.5, px + 4.5, py + 4.5), fill=(15, 23, 42, 245), outline=(255, 255, 255, 250), width=2)
+        draw_city_pill(od, px + dx, py + dy, name, f"{hi}° / {lo}°", pill_bg=(11, 17, 29, 236), val_color=color, border_color=(56, 189, 248, 215))
+    composite_clipped(canvas, overlay, map_box, radius=16, round_bottom=True)
 
     # Right summary card
     d = ImageDraw.Draw(canvas)
-    d.rounded_rectangle((764, 132, 1164, 572), radius=18, fill=(17, 26, 44), outline=(45, 62, 92), width=2)
+    d.rounded_rectangle((774, 128, 1168, 694), radius=18, fill=(16, 24, 39), outline=(48, 64, 88), width=2)
 
     lr_home = hub_data.get("little-rock-ar") or next(iter(hub_data.values()), {})
     lr_td = lr_home.get("today") or {}
@@ -788,25 +1012,24 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
             best_hlr_sig = hlr_s
 
     f_sec = load_font(15, bold=True)
-    f_big = load_font(26, bold=True)
+    f_big = load_font(28, bold=True)
     f_body = load_font(16, bold=False)
-    f_small = load_font(14, bold=False)
+    f_small = load_font(15, bold=False)
 
-    d.text((788, 152), "STATEWIDE SNAPSHOT", fill=(56, 189, 248), font=f_sec)
+    d.text((798, 150), "STATEWIDE SNAPSHOT", fill=(56, 189, 248), font=f_sec)
     if highs and lows:
         hi_txt = f"Highs {min(highs)}°F" if min(highs) == max(highs) else f"Highs {min(highs)}°–{max(highs)}°F"
         lo_txt = f"Lows {min(lows)}°F" if min(lows) == max(lows) else f"Lows {min(lows)}°–{max(lows)}°F"
-        d.text((788, 180), hi_txt, fill=(251, 191, 36), font=f_big)
-        d.text((788, 214), lo_txt, fill=(125, 211, 252), font=f_big)
+        d.text((798, 180), hi_txt, fill=(251, 191, 36), font=f_big)
+        d.text((798, 218), lo_txt, fill=(125, 211, 252), font=f_big)
 
     max_pop = max(pops) if pops else int(lr_td.get("precip_chance_pct") or 0)
-    # Pick representative statewide sky condition (use wettest hub if statewide rain >= 50%)
     wettest_home = max(hub_data.values(), key=lambda hv: int(((hv.get("today") or {}).get("precip_chance_pct")) or 0), default=lr_home)
     cond = (wettest_home.get("today") or {}).get("condition") if max_pop >= 50 else (lr_td.get("condition") or "Variable Sky")
-    d.line((788, 258, 1140, 258), fill=(40, 56, 82), width=1)
-    d.text((788, 272), fit_single_line(d, f"Sky / Precip: {cond}", f_body, 352), fill=(226, 232, 240), font=f_body)
-    d.text((788, 298), fit_single_line(d, f"Peak Rain/Precip Odds: {max_pop}%", f_body, 352), fill=(148, 163, 184), font=f_body)
-    d.text((788, 324), fit_single_line(d, f"Sunrise {lr_td.get('sunrise', '--')} · Sunset {lr_td.get('sunset', '--')}", f_body, 352), fill=(148, 163, 184), font=f_body)
+    d.line((798, 266, 1144, 266), fill=(40, 56, 82), width=1)
+    d.text((798, 282), fit_single_line(d, f"Sky / Precip: {cond}", f_body, 346), fill=(226, 232, 240), font=f_body)
+    d.text((798, 310), fit_single_line(d, f"Peak Rain/Precip Odds: {max_pop}%", f_body, 346), fill=(148, 163, 184), font=f_body)
+    d.text((798, 338), fit_single_line(d, f"Sunrise {lr_td.get('sunrise', '--')} · Sunset {lr_td.get('sunset', '--')}", f_body, 346), fill=(148, 163, 184), font=f_body)
 
     # Severe status chip (statewide max across Official NWS SPC & Heeler 0-5 scale)
     spc_r = SPC_RANK.get(best_spc_cat, 0)
@@ -820,40 +1043,40 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
         hlr_part = f"Heeler {heeler_level_label(best_hlr_lvl, best_hlr_sig, short=True)}"
         chip_txt = f"SEVERE: {nws_part} · {hlr_part}".upper()
     f_chip = load_font(13, bold=True)
-    d.rounded_rectangle((788, 360, 1140, 396), radius=10, fill=chip_bg)
-    d.text((800, 370), fit_single_line(d, chip_txt, f_chip, 332), fill=(248, 250, 252), font=f_chip)
+    d.rounded_rectangle((798, 378, 1144, 416), radius=10, fill=chip_bg)
+    d.text((810, 389), fit_single_line(d, chip_txt, f_chip, 324), fill=(248, 250, 252), font=f_chip)
 
-    # Key bullets from AI briefing or special events (clean sentence-boundary trim, never awkward mid-clause "...")
-    d.text((788, 414), "KEY TAKEAWAYS", fill=(56, 189, 248), font=f_sec)
+    # Key bullets from AI briefing or special events
+    d.text((798, 438), "KEY TAKEAWAYS", fill=(56, 189, 248), font=f_sec)
     ab = lr_home.get("ai_briefing")
-    y_txt = 438
+    y_txt = 464
     if isinstance(ab, dict) and str(ab.get("headline") or "").strip():
         hd_clean = sanitize_public_weather_text(str(ab.get("headline") or "").strip())
-        f_hd = load_font(14, bold=True)
-        for hsz in (14, 13, 12):
+        f_hd = load_font(15, bold=True)
+        for hsz in (15, 14, 13):
             cand_hd = load_font(hsz, bold=True)
             hb = d.textbbox((0, 0), clean_glyphs(hd_clean), font=cand_hd)
             f_hd = cand_hd
-            if (hb[2] - hb[0]) <= 352:
+            if (hb[2] - hb[0]) <= 346:
                 break
-        d.text((788, y_txt), fit_single_line(d, hd_clean, f_hd, 352), fill=(241, 245, 249), font=f_hd)
-        y_txt += 22
+        d.text((798, y_txt), fit_single_line(d, hd_clean, f_hd, 346), fill=(241, 245, 249), font=f_hd)
+        y_txt += 24
         body_raw = sanitize_public_weather_text(str(ab.get("summary") or "").replace("\n", " ").strip())
-        max_body_lines = 4
+        max_body_lines = 7
     else:
         body_raw = sanitize_public_weather_text(str(ab or "").replace("\n", " ").strip()) if ab else ""
-        max_body_lines = 5
+        max_body_lines = 8
     if not body_raw:
         body_raw = "Check your exact town hourly & 7-day forecast plus live radar on heelerwn.com."
-    wrapped_lines = wrap_text(d, body_raw, f_small, 352, max_lines=max_body_lines)
+    wrapped_lines = wrap_text(d, body_raw, f_small, 346, max_lines=max_body_lines)
     if wrapped_lines and wrapped_lines[-1].endswith("..."):
         joined = " ".join(wrapped_lines)
         last_sent = max(joined.rfind(". "), joined.rfind("! "), joined.rfind("? "))
         if last_sent >= 60:
-            wrapped_lines = wrap_text(d, joined[: last_sent + 1], f_small, 352, max_lines=max_body_lines)
+            wrapped_lines = wrap_text(d, joined[: last_sent + 1], f_small, 346, max_lines=max_body_lines)
     for line in wrapped_lines:
-        d.text((788, y_txt), line, fill=(203, 213, 225), font=f_small)
-        y_txt += 20
+        d.text((798, y_txt), line, fill=(203, 213, 225), font=f_small)
+        y_txt += 22
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.convert("RGB").save(out_path, "PNG", optimize=True)
@@ -869,6 +1092,8 @@ def draw_ensemble_idw_layer(
     color_low: tuple[int, int, int] = (6, 182, 212),
     color_high: tuple[int, int, int] = (147, 51, 234),
     cool_severe_ramp: bool = False,
+    ar_mask: np.ndarray | None = None,
+    out_bands: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Render shader-grade anti-aliased IDW contour polygons + crisp uniform-width SDF borders."""
     valid = [(lon, lat, val) for lon, lat, val in samples if val is not None]
@@ -981,9 +1206,11 @@ def draw_ensemble_idw_layer(
 
     contour_levels = (
         (
-            (render_threshold, (34, 211, 238, 235), 2.1),
-            (12.5, (129, 140, 248, 245), 2.3),
-            (27.5, (192, 132, 252, 250), 2.4),
+            (render_threshold, (103, 232, 249, 235) if min_threshold <= 2.5 else (34, 211, 238, 235), 2.0),
+            (7.5, (59, 130, 246, 245), 2.3),
+            (17.5, (129, 140, 248, 245), 2.5),
+            (32.5, (168, 85, 247, 250), 2.7),
+            (47.5, (217, 70, 239, 250), 2.9),
         )
         if cool_severe_ramp
         else (
@@ -1005,6 +1232,34 @@ def draw_ensemble_idw_layer(
 
     stroke_img = stroke_hi.resize((W, H), Image.Resampling.LANCZOS)
     overlay.alpha_composite(stroke_img, dest=(x0, y0))
+
+    if out_bands is not None and cool_severe_ramp:
+        band_specs = (
+            [
+                (1.4, 3.5, "Heeler 2%", (103, 232, 249)),
+                (3.5, 7.5, "Heeler 5%", (6, 182, 212)),
+                (7.5, 17.5, "Heeler 10-15%", (59, 130, 246)),
+                (17.5, 32.5, "Heeler 20-30%", (129, 140, 248)),
+                (32.5, 47.5, "Heeler 35-45%", (168, 85, 247)),
+                (47.5, 999.0, "Heeler 50%+", (217, 70, 239)),
+            ]
+            if min_threshold <= 2.5
+            else [
+                (2.6, 7.5, "Heeler 5%", (34, 211, 238)),
+                (7.5, 17.5, "Heeler 10-15%", (59, 130, 246)),
+                (17.5, 32.5, "Heeler 20-30%", (129, 140, 248)),
+                (32.5, 47.5, "Heeler 35-45%", (168, 85, 247)),
+                (47.5, 999.0, "Heeler 50%+", (217, 70, 239)),
+            ]
+        )
+        sample_step = 10
+        sub_g = grid[::sample_step, ::sample_step]
+        sub_ar = ar_mask[::sample_step, ::sample_step] if ar_mask is not None else np.ones(sub_g.shape, dtype=bool)
+        for lo_v, hi_v, btag, brgb in band_specs:
+            ys_i, xs_i = np.where((sub_g >= lo_v) & (sub_g < hi_v) & sub_ar)
+            if len(xs_i) >= 4:
+                cands = [(float(x0 + xi * sample_step), float(y0 + yi * sample_step)) for xi, yi in zip(xs_i, ys_i)]
+                out_bands.append({"tag": btag, "rgb": brgb, "lo": lo_v, "candidates": cands})
     return True
 
 
@@ -1101,9 +1356,10 @@ def draw_styled_polyline(
     pattern: list[float],
     halo_color: tuple[int, int, int, int] | None = (10, 16, 30, 225),
     halo_extra: int = 4,
+    continuous_casing: bool = False,
 ) -> None:
     """Draw a clean uniform-dash / dash-dot / dotted polyline with optional dark contrast halo.
-    `pattern` alternates [draw_len, gap_len, draw_len, gap_len, ...]."""
+    When `continuous_casing=True`, draws a crisp continuous dark backing line under the dashes (matching heelerwn.com)."""
     if len(pts) < 2:
         return
     pat_total = sum(pattern)
@@ -1157,8 +1413,11 @@ def draw_styled_polyline(
 
     if halo_color is not None:
         hw = width + halo_extra
-        for run in drawn_runs:
-            d.line(run, fill=halo_color, width=hw, joint="curve")
+        if continuous_casing:
+            d.line(pts, fill=halo_color, width=hw, joint="curve")
+        else:
+            for run in drawn_runs:
+                d.line(run, fill=halo_color, width=hw, joint="curve")
     for run in drawn_runs:
         d.line(run, fill=color, width=width, joint="curve")
 
@@ -1169,6 +1428,8 @@ def draw_heeler_sig_contour(
     map_box: tuple[int, int, int, int],
     sig_samples: list[tuple[float, float, float]],
     threshold: float = 0.55,
+    ar_mask: np.ndarray | None = None,
+    out_sig_pts: list[tuple[float, float]] | None = None,
 ) -> bool:
     """Render Heeler Sig stronger-storm zone as cool ice-cyan diagonal hatching (///)
     clipped strictly inside the Heeler fill (plus XXX cross-hatch for High Sig >= 2),
@@ -1261,7 +1522,56 @@ def draw_heeler_sig_contour(
     )
     hatch_img = Image.fromarray(rgba, mode="RGBA")
     overlay.alpha_composite(hatch_img, dest=(x0, y0))
+    if out_sig_pts is not None:
+        sample_step = 10
+        sub_g = grid[::sample_step, ::sample_step]
+        sub_ar = ar_mask[::sample_step, ::sample_step] if ar_mask is not None else np.ones(sub_g.shape, dtype=bool)
+        ys_i, xs_i = np.where((sub_g >= threshold) & sub_ar)
+        for xi, yi in zip(xs_i, ys_i):
+            out_sig_pts.append((float(x0 + xi * sample_step), float(y0 + yi * sample_step)))
     return True
+
+
+def _draw_inward_ribbon(
+    overlay: Image.Image,
+    x0: int,
+    y0: int,
+    W: int,
+    H: int,
+    mask_full: Image.Image,
+    base_rgb: tuple[int, int, int],
+    outer_px: float = 13.0,
+    outer_alpha: float = 0.24,
+    inner_px: float = 5.2,
+    inner_alpha: float = 0.56,
+) -> None:
+    """Website-matched two-layer smooth inward-only semi-transparent edge ribbon strictly inside a polygon."""
+    inside = np.array(mask_full, dtype=np.uint8) > 0
+    if not np.any(inside):
+        return
+    if _distance_transform_edt is not None:
+        dist = _distance_transform_edt(inside).astype(np.float32)
+        outer_cov = np.where(inside, np.clip((outer_px - dist) / 2.2, 0.0, 1.0), 0.0)
+        inner_cov = np.where(inside, np.clip((inner_px - dist) / 1.5, 0.0, 1.0), 0.0)
+        # Alpha-over combination of outer soft glow + inner crisp edge ribbon (matching Canvas 2D double stroke!)
+        a_out = outer_alpha * outer_cov
+        a_in = inner_alpha * inner_cov
+        alpha_f = a_in + a_out * (1.0 - a_in)
+        alpha_u8 = np.clip(alpha_f * 255.0, 0, 255).astype(np.uint8)
+        ribbon_alpha_band = Image.fromarray(alpha_u8, mode="L")
+    else:
+        eroded_out = mask_full.filter(ImageFilter.MinFilter(25))
+        eroded_in = mask_full.filter(ImageFilter.MinFilter(11))
+        m_out = np.array(ImageChops.subtract(mask_full, eroded_out), dtype=np.float32) / 255.0
+        m_in = np.array(ImageChops.subtract(mask_full, eroded_in), dtype=np.float32) / 255.0
+        a_out = outer_alpha * m_out
+        a_in = inner_alpha * m_in
+        alpha_u8 = np.clip((a_in + a_out * (1.0 - a_in)) * 255.0, 0, 255).astype(np.uint8)
+        ribbon_alpha_band = Image.fromarray(alpha_u8, mode="L")
+
+    ribbon_img = Image.new("RGBA", (W, H), (*base_rgb, 255))
+    ribbon_img.putalpha(ribbon_alpha_band)
+    overlay.alpha_composite(ribbon_img, dest=(x0, y0))
 
 
 def draw_nws_spc_clean_overlay(
@@ -1271,10 +1581,14 @@ def draw_nws_spc_clean_overlay(
     spc_geo: dict[str, Any] | None,
     is_extended: bool,
     cig_features: list[dict[str, Any]] | None = None,
+    draw_borders_between: bool = False,
+    ar_mask: np.ndarray | None = None,
+    out_zone_pills: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, bool]:
-    """Render Official NWS SPC polygons with ZERO interior mud:
-    crisp inward-only colored edge ribbon + dark-haloed colored dashed border,
-    plus white dotted outlines for NWS CIG1/CIG2/CIG3/SIGN stronger-storm zones.
+    """Render Official NWS SPC polygons matching heelerwn.com pixel-for-pixel:
+    1) Two-layer smooth inward-only colored edge ribbons for BOTH SPC risk zones AND CIG1-3 stronger-storm tiers!
+    2) Optional AR county/white-border reinforcement right between ribbons and dashed outlines (exact Leaflet z-order)
+    3) Continuous-dark-backed crisp colored dashed outlines on top + clean Arkansas zone pill candidates!
     Returns (drew_spc, drew_cig)."""
     x0, y0, x1, y1 = map_box
     W = max(1, int(x1 - x0))
@@ -1285,9 +1599,9 @@ def draw_nws_spc_clean_overlay(
     drew_spc = False
     drew_cig = False
 
+    spc_entries: list[dict[str, Any]] = []
     if isinstance(spc_geo, dict):
         feats = spc_geo.get("features") or []
-        # Skip soft TSTM clutter if MRGL+ categorical polygons are present in the same map
         has_severe_cat = any(
             SPC_RANK.get(str((f.get("properties") or {}).get("LABEL") or "").upper(), 0) >= 1
             for f in feats
@@ -1300,19 +1614,21 @@ def draw_nws_spc_clean_overlay(
                 continue
             if is_extended:
                 base_rgb = (249, 115, 22) if dn >= 30 else (250, 204, 21)
-                ribbon_alpha = 68
-                stroke_w = 3.2
+                outer_a, inner_a = 0.24, 0.56
+                stroke_w = 2.8
+                rank_v = dn
+                pill_tag = f"NWS {dn}%" if dn > 0 else "NWS 15%"
             else:
                 sc = SPC_COLORS.get(label, (250, 204, 21, 240))
                 base_rgb = (sc[0], sc[1], sc[2])
-                ribbon_alpha = 38 if label == "TSTM" else 68
-                stroke_w = 2.2 if label == "TSTM" else 3.2
+                outer_a, inner_a = (0.14, 0.34) if label == "TSTM" else (0.24, 0.56)
+                stroke_w = 2.2 if label == "TSTM" else 2.8
+                rank_v = SPC_RANK.get(label, 0)
+                pill_tag = f"NWS {rank_v}/5" if rank_v >= 1 else "NWS T-Storm"
 
             rings = iter_geojson_rings(feat.get("geometry") or {})
             if not rings:
                 continue
-
-            # 1. Inward-only translucent colored edge ribbon (7px inside boundary, 0% interior mud!)
             mask_full = Image.new("L", (W, H), 0)
             md = ImageDraw.Draw(mask_full)
             drew_ring = False
@@ -1324,56 +1640,155 @@ def draw_nws_spc_clean_overlay(
             if not drew_ring:
                 continue
             drew_spc = True
-            eroded = mask_full.filter(ImageFilter.MinFilter(15))
-            ribbon_mask = ImageChops.subtract(mask_full, eroded)
-            ribbon_alpha_band = ribbon_mask.point(lambda a: int((a / 255.0) * ribbon_alpha))
-            ribbon_img = Image.new("RGBA", (W, H), (*base_rgb, 255))
-            ribbon_img.putalpha(ribbon_alpha_band)
-            overlay.alpha_composite(ribbon_img, dest=(x0, y0))
+            _draw_inward_ribbon(
+                overlay,
+                x0,
+                y0,
+                W,
+                H,
+                mask_full,
+                base_rgb,
+                outer_px=13.0,
+                outer_alpha=outer_a,
+                inner_px=5.2,
+                inner_alpha=inner_a,
+            )
+            spc_entries.append(
+                {
+                    "tag": pill_tag,
+                    "rgb": base_rgb,
+                    "rank": rank_v,
+                    "stroke_w": stroke_w,
+                    "rings": rings,
+                    "mask": np.array(mask_full, dtype=np.uint8) > 0,
+                    "border_style": "dashed",
+                }
+            )
 
-            # 2. Crisp dark-haloed colored dashed border (2x supersampled)
-            for ring in rings:
-                pts_hi = [((px - x0) * ss, (py - y0) * ss) for px, py in (proj.pt(lon, lat) for lon, lat in ring)]
-                if len(pts_hi) >= 3:
-                    pts_hi.append(pts_hi[0])
-                    draw_styled_polyline(
-                        sd,
-                        pts_hi,
-                        color=(*base_rgb, 250),
-                        width=int(round(stroke_w * ss)),
-                        pattern=[13.0 * ss, 8.0 * ss],
-                        halo_color=(10, 16, 30, 235),
-                        halo_extra=int(round(2.8 * ss)),
-                    )
-
-    # 3. Official NWS SPC Stronger-Storm Zone (CIG1/CIG2/CIG3/SIGN) — tier-colored outline (White / Yellow / Pink)
+    # Official NWS SPC Stronger-Storm Intensity Tiers (CIG1 White / CIG2 Yellow / CIG3 Pink)
+    # NOW WITH MATCHING INWARD-ONLY SEMI-TRANSPARENT RIBBON (just like SeverePage.tsx)!
+    cig_entries: list[dict[str, Any]] = []
     for cfeat in cig_features or []:
         cprops = cfeat.get("properties") or {}
         clbl = f"{cprops.get('LABEL') or ''} {cprops.get('LABEL2') or ''}".upper()
         if "CIG3" in clbl or "GROUP 3" in clbl:
-            ccol, cw, cpat = (244, 114, 182, 250), 3.4, [8.0 * ss, 3.5 * ss, 2.5 * ss, 3.5 * ss]
+            tier_n, base_rgb, cw, cpat = 3, (244, 114, 182), 3.0, [8.5 * ss, 3.5 * ss, 2.5 * ss, 3.5 * ss]
+            outer_a, inner_a = 0.22, 0.52
         elif "CIG2" in clbl or "GROUP 2" in clbl:
-            ccol, cw, cpat = (253, 224, 71, 250), 3.0, [6.5 * ss, 4.5 * ss, 2.5 * ss, 4.5 * ss]
+            tier_n, base_rgb, cw, cpat = 2, (253, 224, 71), 2.7, [6.5 * ss, 4.5 * ss, 2.5 * ss, 4.5 * ss]
+            outer_a, inner_a = 0.22, 0.52
         else:
-            ccol, cw, cpat = (248, 250, 252, 250), 2.8, [3.5 * ss, 7.5 * ss]
-        for ring in iter_geojson_rings(cfeat.get("geometry") or {}):
+            tier_n, base_rgb, cw, cpat = 1, (248, 250, 252), 2.3, [4.5 * ss, 5.5 * ss]
+            outer_a, inner_a = 0.18, 0.46
+        rings = iter_geojson_rings(cfeat.get("geometry") or {})
+        if not rings:
+            continue
+        mask_full = Image.new("L", (W, H), 0)
+        md = ImageDraw.Draw(mask_full)
+        drew_ring = False
+        for ring in rings:
+            pts_local = [(px - x0, py - y0) for px, py in (proj.pt(lon, lat) for lon, lat in ring)]
+            if len(pts_local) >= 3:
+                md.polygon(pts_local, fill=255)
+                drew_ring = True
+        if not drew_ring:
+            continue
+        drew_cig = True
+        _draw_inward_ribbon(
+            overlay,
+            x0,
+            y0,
+            W,
+            H,
+            mask_full,
+            base_rgb,
+            outer_px=13.0,
+            outer_alpha=outer_a,
+            inner_px=5.2,
+            inner_alpha=inner_a,
+        )
+        cig_entries.append(
+            {
+                "tag": f"NWS Tier {tier_n}",
+                "rgb": base_rgb,
+                "rank": tier_n,
+                "stroke_w": cw,
+                "pattern": cpat,
+                "rings": rings,
+                "mask": np.array(mask_full, dtype=np.uint8) > 0,
+                "border_style": "dotted",
+            }
+        )
+
+    # Re-stroke Arkansas county lines + bright white state outline ABOVE ribbons & fills, BELOW dashed NWS borders!
+    if draw_borders_between:
+        draw_arkansas_borders_top(overlay, proj)
+
+    # Crisp continuous-dark-backed colored dashed borders (exact website spcBorderPane styling)
+    spc_entries.sort(key=lambda e: e["rank"])
+    for ent in spc_entries:
+        for ring in ent["rings"]:
             pts_hi = [((px - x0) * ss, (py - y0) * ss) for px, py in (proj.pt(lon, lat) for lon, lat in ring)]
             if len(pts_hi) >= 3:
                 pts_hi.append(pts_hi[0])
                 draw_styled_polyline(
                     sd,
                     pts_hi,
-                    color=ccol,
-                    width=int(round(cw * ss)),
-                    pattern=cpat,
-                    halo_color=(10, 16, 30, 235),
+                    color=(*ent["rgb"], 255),
+                    width=int(round(ent["stroke_w"] * ss)),
+                    pattern=[10.5 * ss, 6.0 * ss],
+                    halo_color=(9, 13, 22, 240),
                     halo_extra=int(round(2.4 * ss)),
+                    continuous_casing=True,
                 )
-                drew_cig = True
+
+    cig_entries.sort(key=lambda e: e["rank"])
+    for ent in cig_entries:
+        for ring in ent["rings"]:
+            pts_hi = [((px - x0) * ss, (py - y0) * ss) for px, py in (proj.pt(lon, lat) for lon, lat in ring)]
+            if len(pts_hi) >= 3:
+                pts_hi.append(pts_hi[0])
+                draw_styled_polyline(
+                    sd,
+                    pts_hi,
+                    color=(*ent["rgb"], 255),
+                    width=int(round(ent["stroke_w"] * ss)),
+                    pattern=ent["pattern"],
+                    halo_color=(9, 13, 22, 238),
+                    halo_extra=int(round(2.2 * ss)),
+                    continuous_casing=True,
+                )
 
     if drew_spc or drew_cig:
         stroke_img = stroke_hi.resize((W, H), Image.Resampling.LANCZOS)
         overlay.alpha_composite(stroke_img, dest=(x0, y0))
+
+    # Build clean Arkansas interior anchor candidates for floating website-style pills
+    if out_zone_pills is not None:
+        sample_step = 10
+        sub_ar = ar_mask[::sample_step, ::sample_step] if ar_mask is not None else np.ones((max(1, H // sample_step), max(1, W // sample_step)), dtype=bool)
+        for group_entries, is_cig_grp in ((spc_entries, False), (cig_entries, True)):
+            for idx, ent in enumerate(group_entries):
+                m_sub = ent["mask"][::sample_step, ::sample_step]
+                sh = min(m_sub.shape[0], sub_ar.shape[0])
+                sw = min(m_sub.shape[1], sub_ar.shape[1])
+                valid_m = m_sub[:sh, :sw] & sub_ar[:sh, :sw]
+                # Exclude higher nested tiers in same group so NWS 1/5 badge sits strictly in the 1/5-only ring
+                for higher in group_entries[idx + 1 :]:
+                    hm = higher["mask"][::sample_step, ::sample_step][:sh, :sw]
+                    valid_m = valid_m & (~hm)
+                ys_i, xs_i = np.where(valid_m)
+                if len(xs_i) >= 3:
+                    cands = [(float(x0 + xi * sample_step), float(y0 + yi * sample_step)) for xi, yi in zip(xs_i, ys_i)]
+                    out_zone_pills.append(
+                        {
+                            "tag": ent["tag"],
+                            "rgb": ent["rgb"],
+                            "border_style": ent["border_style"],
+                            "text_rgb": ent["rgb"] if is_cig_grp else (255, 255, 255),
+                            "candidates": cands,
+                        }
+                    )
     return drew_spc, drew_cig
 
 
@@ -1509,6 +1924,175 @@ def _extract_spc_cig_features(severe_payload: dict[str, Any]) -> list[dict[str, 
     return out
 
 
+def _draw_legend_ribbon_dash(
+    d: ImageDraw.ImageDraw,
+    x: int,
+    mid_y: int,
+    col: tuple[int, int, int],
+    pattern: str = "dashed",
+) -> None:
+    """Draw a mini website-style dashed line + translucent inward ribbon swatch for the docked legend."""
+    # Mini soft translucent inner edge ribbon underneath the dash
+    d.rectangle((x, mid_y + 1, x + 22, mid_y + 6), fill=(*col, 95))
+    d.line([(x, mid_y), (x + 22, mid_y)], fill=(9, 13, 22, 235), width=4)
+    if pattern == "dotted":
+        for ox in (2, 9, 16):
+            d.line([(x + ox, mid_y), (x + ox + 3, mid_y)], fill=(*col, 255), width=2)
+    else:
+        d.line([(x + 1, mid_y), (x + 9, mid_y)], fill=(*col, 255), width=2)
+        d.line([(x + 13, mid_y), (x + 21, mid_y)], fill=(*col, 255), width=2)
+
+
+def draw_severe_docked_legend(
+    canvas: Image.Image,
+    legend_box: tuple[int, int, int, int],
+    is_extended: bool,
+    has_2pct_tor: bool,
+    drew_heeler_sig: bool,
+    drew_cig: bool,
+) -> None:
+    """Website-matched docked 3-row color legend cleanly below the map (zero overlap with Arkansas)."""
+    x0, y0, x1, y1 = legend_box
+    ov = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(ov)
+
+    # Bottom-rounded dark footer panel matching SeverePage.tsx legend card
+    r = 16
+    d.rounded_rectangle((x0, y0 - r, x1, y1), radius=r, fill=(11, 17, 29, 255))
+    d.rectangle((x0, y0 - r, x1, y0), fill=(0, 0, 0, 0))
+    d.line([(x0, y0), (x1, y0)], fill=(45, 62, 86, 255), width=1)
+
+    f_lbl = load_font(12, bold=True)
+    f_val = load_font(12, bold=False)
+    f_note = load_font(11, bold=False)
+
+    # Row 1: Heeler Model Cool-Spectrum Fill + Heeler Sig Hatching
+    r1_y = y0 + 10
+    cx = x0 + 14
+    hdr1 = "Heeler Model (Cool Fill):"
+    d.text((cx, r1_y), hdr1, fill=(226, 232, 240, 255), font=f_lbl)
+    cx += int(d.textbbox((0, 0), hdr1, font=f_lbl)[2]) + 10
+    heeler_stops = (
+        [
+            ((103, 232, 249), "2%"),
+            ((6, 182, 212), "5%"),
+            ((59, 130, 246), "10-15%"),
+            ((129, 140, 248), "20-30%"),
+            ((168, 85, 247), "35-45%"),
+            ((217, 70, 239), "50%+"),
+        ]
+        if has_2pct_tor
+        else [
+            ((34, 211, 238), "5%"),
+            ((59, 130, 246), "10-15%"),
+            ((129, 140, 248), "20-30%"),
+            ((168, 85, 247), "35-45%"),
+            ((217, 70, 239), "50%+"),
+        ]
+    )
+    for rgb, lbl in heeler_stops:
+        d.rounded_rectangle((cx, r1_y + 2, cx + 11, r1_y + 13), radius=3, fill=(*rgb, 235), outline=(255, 255, 255, 160), width=1)
+        cx += 15
+        d.text((cx, r1_y), lbl, fill=(203, 213, 225, 255), font=f_val)
+        cx += int(d.textbbox((0, 0), lbl, font=f_val)[2]) + 10
+    if drew_heeler_sig or not is_extended:
+        # Cool ice-cyan hatched swatch matching SeverePage.tsx
+        d.rounded_rectangle((cx, r1_y + 1, cx + 16, r1_y + 13), radius=3, fill=(14, 116, 144, 160), outline=(186, 230, 253, 240), width=1)
+        d.line([(cx + 2, r1_y + 11), (cx + 8, r1_y + 3)], fill=(205, 238, 255, 255), width=2)
+        d.line([(cx + 7, r1_y + 11), (cx + 13, r1_y + 3)], fill=(205, 238, 255, 255), width=2)
+        cx += 21
+        d.text((cx, r1_y), "Heeler Sig (Stronger)", fill=(186, 230, 253, 255), font=f_lbl)
+
+    # Row 2: Official NWS SPC (Dashed Outline + Inner Edge Ribbon)
+    r2_y = y0 + 38
+    cx = x0 + 14
+    hdr2 = "Official NWS SPC (Dashed + Inner Edge):"
+    d.text((cx, r2_y), hdr2, fill=(248, 250, 252, 255), font=f_lbl)
+    cx += int(d.textbbox((0, 0), hdr2, font=f_lbl)[2]) + 10
+    nws_stops = (
+        [((250, 204, 21), "15%"), ((249, 115, 22), "30%+")]
+        if is_extended
+        else [
+            ((74, 222, 128), "1/5"),
+            ((250, 204, 21), "2/5"),
+            ((249, 115, 22), "3/5"),
+            ((239, 68, 68), "4/5"),
+            ((217, 70, 239), "5/5"),
+        ]
+    )
+    for rgb, lbl in nws_stops:
+        _draw_legend_ribbon_dash(d, cx, r2_y + 6, rgb, pattern="dashed")
+        cx += 26
+        d.text((cx, r2_y), lbl, fill=(226, 232, 240, 255), font=f_val)
+        cx += int(d.textbbox((0, 0), lbl, font=f_val)[2]) + 11
+
+    # Row 3: Official NWS Stronger-Storm Tiers (White/Yellow/Pink Dashed + Inner Edge) + % explanation
+    r3_y = y0 + 66
+    cx = x0 + 14
+    if not is_extended:
+        hdr3 = "NWS Stronger-Storm Tiers (Inner Edge):"
+        d.text((cx, r3_y), hdr3, fill=(226, 232, 240, 255), font=f_lbl)
+        cx += int(d.textbbox((0, 0), hdr3, font=f_lbl)[2]) + 10
+        for rgb, lbl in [
+            ((248, 250, 252), "Tier 1"),
+            ((253, 224, 71), "Tier 2"),
+            ((244, 114, 182), "Tier 3"),
+        ]:
+            _draw_legend_ribbon_dash(d, cx, r3_y + 6, rgb, pattern="dotted")
+            cx += 26
+            d.text((cx, r3_y), lbl, fill=(*rgb, 245), font=f_val)
+            cx += int(d.textbbox((0, 0), lbl, font=f_val)[2]) + 10
+        d.text((cx + 4, r3_y + 1), "· % = within 25 mi", fill=(148, 163, 184, 255), font=f_note)
+    else:
+        d.text(
+            (cx, r3_y + 1),
+            "Percentages = chance of severe weather within 25 miles of any point · Solid cool fill = Heeler 3-Center Ensemble.",
+            fill=(148, 163, 184, 255),
+            font=f_note,
+        )
+
+    composite_clipped(canvas, ov, (x0, y0, x1, y1), radius=16, round_bottom=True)
+
+
+def draw_longrange_docked_legend(
+    canvas: Image.Image,
+    legend_box: tuple[int, int, int, int],
+    mem_cnt: int,
+    drew_snow_idw: bool,
+) -> None:
+    """Clean website-matched docked legend footer for Long-Range & Snow maps."""
+    x0, y0, x1, y1 = legend_box
+    ov = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(ov)
+    d.rectangle((x0, y0, x1, y1), fill=(11, 17, 29, 255))
+    d.line([(x0, y0), (x1, y0)], fill=(45, 62, 86, 255), width=1)
+    f_lbl = load_font(12, bold=True)
+    f_note = load_font(11, bold=False)
+
+    r1_y = y0 + 12
+    cx = x0 + 16
+    items: list[tuple[tuple[int, int, int], str]] = [
+        ((249, 115, 22), "Official NOAA CPC 8-14 Day Temp Outlook (Warm/Cool Fill)"),
+    ]
+    if drew_snow_idw:
+        items.append(((96, 165, 250), f"Heeler Snow Odds ({mem_cnt} Runs)"))
+    else:
+        items.append(((96, 165, 250), f"Heeler {mem_cnt}-Run Guidance"))
+    for rgb, lbl in items:
+        d.rounded_rectangle((cx, r1_y + 2, cx + 12, r1_y + 14), radius=3, fill=(*rgb, 230), outline=(255, 255, 255, 180), width=1)
+        cx += 18
+        d.text((cx, r1_y), lbl, fill=(226, 232, 240, 255), font=f_lbl)
+        cx += int(d.textbbox((0, 0), lbl, font=f_lbl)[2]) + 18
+
+    d.text(
+        (x0 + 16, y0 + 38),
+        "Shading compares 6-14 day pattern odds against normal seasonal weather · City circles mark exact Arkansas reference hubs.",
+        fill=(148, 163, 184, 255),
+        font=f_note,
+    )
+    composite_clipped(canvas, ov, (x0, y0, x1, y1), radius=16, round_bottom=True)
+
+
 def render_severe_graphic(
     severe_payload: dict[str, Any],
     mode_label: str,
@@ -1516,22 +2100,29 @@ def render_severe_graphic(
     is_extended: bool,
     out_path: Path,
 ) -> Path:
-    canvas = Image.new("RGBA", (1200, 630), (14, 12, 22, 255))
+    canvas = Image.new("RGBA", (1200, 750), (12, 14, 22, 255))
     draw_header_footer(
         canvas,
         badge_text="EXTENDED SEVERE (DAYS 4-8)" if is_extended else f"ARKANSAS SEVERE OUTLOOK · {mode_label.upper()}",
         badge_color=(180, 83, 9) if is_extended else (185, 28, 28),
         title=headline,
         subtitle=(
-            "Official NWS SPC (Dashed) + Heeler 3-Center Ensemble (Shaded) · % = Chance Within 25 Miles"
+            "Shaded Area = Heeler 3-Center Model · Dashed Outline + Inner Edge = Official NWS SPC"
             if is_extended
-            else "Official NWS SPC (Dashed) + Heeler Model (Shaded, 0-5 Scale) · % = Chance Within 25 Miles"
+            else "Shaded Area = Heeler Model · Dashed Outline + Inner Edge = Official NWS SPC"
         ),
         footer_right="heelerwn.com/severe",
     )
 
-    map_box = (36, 132, 740, 572)
-    proj = draw_arkansas_base(canvas, map_box)
+    # Left Map Card (website-matched: clean unobstructed map viewport + docked 3-row legend below!)
+    card_box = (32, 128, 756, 694)
+    map_box = (34, 130, 754, 594)
+    legend_box = (34, 594, 754, 692)
+    d_bg = ImageDraw.Draw(canvas)
+    d_bg.rounded_rectangle(card_box, radius=18, fill=(11, 17, 29, 255), outline=(52, 68, 92, 255), width=2)
+
+    proj = draw_arkansas_base(canvas, map_box, round_bottom=False, radius=16)
+    ar_mask = _arkansas_pixel_mask(proj, map_box)
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
 
     all_pts = severe_payload.get("points") or []
@@ -1573,6 +2164,7 @@ def render_severe_graphic(
             if p.get("lon") is not None and p.get("lat") is not None
         ]
     has_only_2pct_tor = (not is_extended) and (not is_day3) and any(s[2] >= 2.0 for s in ens_samples) and not any(s[2] >= 5.0 for s in ens_samples)
+    heeler_bands: list[dict[str, Any]] = []
     drew_idw = bool(
         draw_ensemble_idw_layer(
             overlay,
@@ -1581,12 +2173,20 @@ def render_severe_graphic(
             ens_samples,
             min_threshold=2.0 if has_only_2pct_tor else 5.0,
             cool_severe_ramp=True,
+            ar_mask=ar_mask,
+            out_bands=heeler_bands,
         )
     )
 
-    # Layer 2: Heeler Sig Stronger-Storm Contour (pink dash-dot on sigGrid >= 0.55, Days 1-3)
+    # Layer 2: Heeler Sig Stronger-Storm Diagonal Hatching (cool ice-cyan ///, Days 1-3)
     drew_heeler_sig = False
+    heeler_sig_pts: list[tuple[float, float]] = []
+    ar_max_sig = 0
     if not is_extended:
+        ar_max_sig = max(
+            (max(int(p.get("tornado_sig") or 0), int(p.get("wind_sig") or 0), int(p.get("hail_sig") or 0)) for p in pts_list),
+            default=0,
+        )
         sig_samples = [
             (
                 float(p["lon"]),
@@ -1602,122 +2202,103 @@ def render_severe_graphic(
             for p in all_pts
             if p.get("lon") is not None and p.get("lat") is not None
         ]
-        drew_heeler_sig = draw_heeler_sig_contour(overlay, proj, map_box, sig_samples, threshold=0.55)
+        drew_heeler_sig = draw_heeler_sig_contour(
+            overlay,
+            proj,
+            map_box,
+            sig_samples,
+            threshold=0.55,
+            ar_mask=ar_mask,
+            out_sig_pts=heeler_sig_pts,
+        )
 
-    # Layer 3 & 4: Official NWS SPC Zero-Mud Overlay (inward colored ribbon + dashed border)
-    # + Official NWS CIG/SIGN Stronger-Storm Zone (tier-colored outline on Days 1-3!)
+    # Layers 3, 4 & 5: Official NWS SPC Two-Layer Inward Ribbons (SPC + CIG1-3)
+    # -> Crisp AR County Lines + Bright White AR State Border ON TOP of fills/ribbons
+    # -> Razor-Sharp Continuous-Dark-Backed Colored Dashed Outlines ON TOP!
     spc_geo = severe_payload.get("spc_geojson") if is_extended else (severe_payload.get("spc_overlays") or {}).get("categorical")
     cig_feats = [] if is_extended else _extract_spc_cig_features(severe_payload)
-    drew_spc, drew_cig = draw_nws_spc_clean_overlay(overlay, proj, map_box, spc_geo, is_extended, cig_features=cig_feats)
+    spc_zone_pills: list[dict[str, Any]] = []
+    drew_spc, drew_cig = draw_nws_spc_clean_overlay(
+        overlay,
+        proj,
+        map_box,
+        spc_geo,
+        is_extended,
+        cig_features=cig_feats,
+        draw_borders_between=True,
+        ar_mask=ar_mask,
+        out_zone_pills=spc_zone_pills,
+    )
 
-    # Plot top Arkansas city pills (0-5 Risk Levels + Heeler Sig, zero raw SLGT/MRGL acronyms, spaced cleanly!)
+    # Layer 6: Website-Style Clean City Circle Pins + Crisp White Haloed Names (12 AR Hubs)
     od = ImageDraw.Draw(overlay)
-    city_offsets = {
-        "Fayetteville": (-24, 10),
-        "Harrison": (30, -14),
-        "Jonesboro": (4, 0),
-        "Fort Smith": (-34, 8),
-        "Russellville": (12, -26),
-        "Beebe": (62, -14),
-        "Little Rock": (12, 4),
-        "Hot Springs": (-42, 20),
-        "Pine Bluff": (44, 18),
-        "Texarkana": (-10, -40),
-        "El Dorado": (44, -46),
-    }
-    for pt in pts_list:
-        cname = pt.get("name")
-        if cname not in city_offsets:
-            continue
-        dx, dy = city_offsets[cname]
-        px, py = proj.pt(float(pt["lon"]), float(pt["lat"]))
-        if is_extended:
-            spc_p = int(pt.get("spc_prob_pct") or 0)
-            ens_p = int(pt.get("model_consensus_prob_pct") or 0)
-            peak_m = max(ens_p, int(pt.get("euro_prob_pct") or 0), int(pt.get("gfs_prob_pct") or 0), int(pt.get("gem_prob_pct") or 0))
-            val = f"NWS {spc_p}% · Hlr {peak_m}%" if (spc_p > 0 or peak_m > 0) else "0%"
-            vcol = (251, 191, 36) if spc_p >= 15 else ((103, 232, 249) if peak_m >= 5 else (203, 213, 225))
-            bcol = (250, 204, 21, 225) if spc_p >= 15 else (56, 189, 248, 215)
-        else:
-            tor = int(pt.get("tornado_prob_pct") or 0)
-            wnd = int(pt.get("wind_prob_pct") or 0)
-            hil = int(pt.get("hail_prob_pct") or 0)
-            hlr_lvl = max(
-                int(pt.get("tornado_intensity") or 0),
-                int(pt.get("wind_intensity") or 0),
-                int(pt.get("hail_intensity") or 0),
-            )
-            hlr_sig = max(
-                int(pt.get("tornado_sig") or 0),
-                int(pt.get("wind_sig") or 0),
-                int(pt.get("hail_sig") or 0),
-            )
-            cat = str(pt.get("spc_category") or "NONE").upper()
-            spc_lvl = SPC_RANK.get(cat, 0)
-            top = max(tor, wnd, hil)
-            if hlr_sig >= 1:
-                sig_lbl = "High Sig" if hlr_sig >= 2 else "Sig"
-                val = (
-                    f"NWS {spc_lvl}/5 · Hlr {hlr_lvl}/5 {sig_lbl}"
-                    if spc_lvl >= 1
-                    else f"Hlr {hlr_lvl}/5 {sig_lbl} · {top}%"
-                )
-                vcol = (186, 230, 253)  # bright ice-cyan
-                bcol = (56, 189, 248, 240)
-            elif spc_lvl >= 1 and not is_day3:
-                val = f"NWS {spc_lvl}/5 · Hlr {hlr_lvl}/5"
-                vcol = (254, 240, 138) if max(spc_lvl, hlr_lvl) >= 2 else ((125, 211, 252) if hlr_lvl >= 1 else (134, 239, 172))
-                bcol = (250, 204, 21, 225) if spc_lvl >= 2 else ((99, 102, 241, 220) if hlr_lvl >= 1 else (74, 222, 128, 220))
-            elif spc_lvl >= 1:
-                val = f"NWS {spc_lvl}/5 · Hlr {top}%"
-                vcol = (254, 240, 138) if spc_lvl >= 2 else (134, 239, 172)
-                bcol = (250, 204, 21, 225) if spc_lvl >= 2 else (74, 222, 128, 220)
-            elif hlr_lvl >= 1 or top >= 5:
-                val = f"Hlr {hlr_lvl}/5 · {top}%" if hlr_lvl >= 1 else f"Hlr {top}%"
-                vcol = (125, 211, 252)
-                bcol = (99, 102, 241, 220)
-            else:
-                val = "0/5 None"
-                vcol = (148, 163, 184)
-                bcol = (71, 85, 105, 195)
-        draw_city_pill(od, px + dx, py + dy, cname, val, val_color=vcol, border_color=bcol)
+    used_boxes = draw_website_city_pins(od, proj, map_box)
 
-    legend_items: list[tuple[Any, ...]] = []
-    if drew_idw:
-        legend_items.append(((99, 102, 241), "Heeler Model (Shaded)", "fill"))
-    if drew_spc:
-        legend_items.append(((250, 204, 21), "Official NWS SPC", "dashed"))
-    if drew_heeler_sig:
-        legend_items.append(((186, 230, 253), "Heeler Sig (Hatched)", "hatch"))
-    if drew_cig:
-        legend_items.append(((248, 250, 252), "NWS Stronger-Storm Zone", "dotted"))
-    if legend_items:
-        draw_map_legend(od, map_box, legend_items)
-    composite_clipped(canvas, overlay, map_box)
+    # Layer 7: Website-Style Collision-Free Floating Zone Pills (`• NWS 2/5`, `• NWS Tier 1`, `■ Heeler 10-15%`, `/// Heeler Sig`)
+    # Place NWS pills first, then Heeler Sig, then Heeler bands (highest band first, up to 2 Heeler bands to stay ultra-clean!)
+    for zp in spc_zone_pills:
+        pw, ph = measure_zone_pill(od, zp["tag"])
+        placed = _pick_clean_pill_anchor(zp["candidates"], pw, ph, map_box, used_boxes)
+        if placed:
+            (cx, cy), box = placed
+            used_boxes.append(box)
+            draw_zone_pill(
+                od,
+                cx,
+                cy,
+                zp["tag"],
+                accent_rgb=zp["rgb"],
+                border_style=zp["border_style"],
+                text_rgb=zp["text_rgb"],
+            )
 
-    # Right panel — side-by-side Official NWS SPC vs. Heeler (0-5 Scale + Sig)
+    if drew_heeler_sig and heeler_sig_pts:
+        sig_tag = "Heeler High Sig" if ar_max_sig >= 2 else "Heeler Sig"
+        pw, ph = measure_zone_pill(od, sig_tag)
+        placed = _pick_clean_pill_anchor(heeler_sig_pts, pw, ph, map_box, used_boxes)
+        if placed:
+            (cx, cy), box = placed
+            used_boxes.append(box)
+            draw_zone_pill(od, cx, cy, sig_tag, accent_rgb=(186, 230, 253), border_style="solid", hatched=True)
+
+    for hb in sorted(heeler_bands, key=lambda b: b["lo"], reverse=True)[:3]:
+        pw, ph = measure_zone_pill(od, hb["tag"])
+        placed = _pick_clean_pill_anchor(hb["candidates"], pw, ph, map_box, used_boxes)
+        if placed:
+            (cx, cy), box = placed
+            used_boxes.append(box)
+            draw_zone_pill(od, cx, cy, hb["tag"], accent_rgb=hb["rgb"], border_style="solid")
+
+    composite_clipped(canvas, overlay, map_box, radius=16, round_bottom=False)
+    draw_severe_docked_legend(canvas, legend_box, is_extended, has_only_2pct_tor, drew_heeler_sig, drew_cig)
+
+    # Re-stroke clean card border on top so seam between map & legend is crisp
     d = ImageDraw.Draw(canvas)
-    d.rounded_rectangle((764, 132, 1164, 572), radius=18, fill=(24, 20, 34), outline=(100, 48, 62), width=2)
-    f_sec = load_font(13, bold=True)
-    f_small = load_font(13, bold=False)
+    d.rounded_rectangle(card_box, radius=18, outline=(56, 74, 100, 255), width=2)
 
-    d.text((788, 146), "OFFICIAL NWS VS. HEELER (0-5 SCALE)", fill=(248, 113, 113), font=f_sec)
+    # Right panel — side-by-side Official NWS SPC vs. Heeler (0-5 Scale + Sig) + Key Cities Quick Glance + Briefing
+    d.rounded_rectangle((774, 128, 1168, 694), radius=18, fill=(20, 18, 30), outline=(100, 48, 62), width=2)
+    f_sec = load_font(13, bold=True)
+    f_small = load_font(14, bold=False)
+
+    d.text((796, 144), "OFFICIAL NWS VS. HEELER (0-5 SCALE)", fill=(248, 113, 113), font=f_sec)
+    by_name = {str(p.get("name") or ""): p for p in pts_list}
     if is_extended:
-        d.text((788, 168), f"Window: {severe_payload.get('day_label', mode_label)}", fill=(248, 250, 252), font=load_font(20, bold=True))
-        d.rounded_rectangle((788, 198, 1140, 232), radius=8, fill=(66, 48, 18), outline=(250, 204, 21), width=1)
-        d.text((800, 206), fit_single_line(d, f"Official NWS SPC: {severe_payload.get('spc_status', 'Monitoring')}", load_font(14, bold=True), 328), fill=(254, 240, 138), font=load_font(14, bold=True))
+        d.text((796, 168), f"Window: {severe_payload.get('day_label', mode_label)}", fill=(248, 250, 252), font=load_font(20, bold=True))
+        d.rounded_rectangle((796, 200, 1146, 238), radius=8, fill=(66, 48, 18), outline=(250, 204, 21), width=1)
+        d.text((808, 210), fit_single_line(d, f"Official NWS SPC: {severe_payload.get('spc_status', 'Monitoring')}", load_font(14, bold=True), 326), fill=(254, 240, 138), font=load_font(14, bold=True))
 
         euro_p = int(severe_payload.get("euro_max_prob_pct") or 0)
         gfs_p = int(severe_payload.get("gfs_max_prob_pct") or 0)
         gem_p = int(severe_payload.get("gem_max_prob_pct") or 0)
         hlr_p = int(severe_payload.get("heeler_max_prob_pct") or 0)
         ens_peak_p = max(euro_p, gfs_p, gem_p)
-        d.rounded_rectangle((788, 240, 1140, 304), radius=8, fill=(18, 32, 58), outline=(99, 102, 241), width=1)
-        d.text((800, 248), f"Heeler 3-Center Peak: {ens_peak_p}% (Blend {hlr_p}%)", fill=(165, 180, 252), font=load_font(14, bold=True))
-        d.text((800, 270), f"Euro {euro_p}% · U.S. GFS {gfs_p}% · Canadian {gem_p}%", fill=(203, 213, 225), font=load_font(13, bold=False))
-        d.text((800, 287), f"Model Agreement: {severe_payload.get('model_agreement', 'Low')} · % = within 25 mi", fill=(148, 163, 184), font=load_font(12, bold=False))
+        d.rounded_rectangle((796, 248, 1146, 320), radius=8, fill=(18, 32, 58), outline=(99, 102, 241), width=1)
+        d.text((808, 256), f"Heeler 3-Center Peak: {ens_peak_p}% (Blend {hlr_p}%)", fill=(165, 180, 252), font=load_font(14, bold=True))
+        d.text((808, 279), f"Euro {euro_p}% · U.S. GFS {gfs_p}% · Canadian {gem_p}%", fill=(203, 213, 225), font=load_font(13, bold=False))
+        d.text((808, 299), f"Model Agreement: {severe_payload.get('model_agreement', 'Low')} · % = within 25 mi", fill=(148, 163, 184), font=load_font(12, bold=False))
         disc = sanitize_public_weather_text(str(severe_payload.get("summary") or "Extended severe signal detected; track daily updates as higher-resolution models come into range."))
-        div_y = 316
+        div_y = 334
     else:
         max_tor = max((int(p.get("tornado_prob_pct") or 0) for p in pts_list), default=0)
         max_wnd = max((int(p.get("wind_prob_pct") or 0) for p in pts_list), default=0)
@@ -1726,10 +2307,7 @@ def render_severe_graphic(
             (max(int(p.get("tornado_intensity") or 0), int(p.get("wind_intensity") or 0), int(p.get("hail_intensity") or 0)) for p in pts_list),
             default=0,
         )
-        max_hlr_sig = max(
-            (max(int(p.get("tornado_sig") or 0), int(p.get("wind_sig") or 0), int(p.get("hail_sig") or 0)) for p in pts_list),
-            default=0,
-        )
+        max_hlr_sig = ar_max_sig
         top_cat = max(pts_list, key=lambda p: SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0), default={}).get("spc_category", "NONE")
         storm_env = severe_payload.get("storm_environment") or {}
         sig_haz = [str(h) for h in (storm_env.get("significant_hazards") or []) if h]
@@ -1737,53 +2315,98 @@ def render_severe_graphic(
         uh75_peak = int(refs.get("uh75_peak_pct") or 0)
 
         # Box 1: Official NWS SPC
-        nws_h = 54 if (drew_cig or sig_haz) else 36
-        d.rounded_rectangle((788, 168, 1140, 168 + nws_h), radius=8, fill=(66, 48, 18), outline=(250, 204, 21), width=1)
+        nws_h = 58 if (drew_cig or sig_haz) else 38
+        d.rounded_rectangle((796, 168, 1146, 168 + nws_h), radius=8, fill=(66, 48, 18), outline=(250, 204, 21), width=1)
         d.text(
-            (800, 176),
-            fit_single_line(d, f"Official NWS SPC: {SPC_LABELS.get(str(top_cat).upper(), str(top_cat))}", load_font(14, bold=True), 328),
+            (808, 177),
+            fit_single_line(d, f"Official NWS SPC: {SPC_LABELS.get(str(top_cat).upper(), str(top_cat))}", load_font(14, bold=True), 326),
             fill=(254, 240, 138),
             font=load_font(14, bold=True),
         )
         if drew_cig or sig_haz:
             compact_haz = [re.sub(r"^Stronger\s+", "", h, flags=re.IGNORECASE).replace(" Potential", "") for h in sig_haz[:2]]
-            cig_note = f"Stronger-Storm Zone: {', '.join(compact_haz)}" if compact_haz else "Includes NWS Stronger-Storm Zone (White Dotted)"
-            d.text((800, 198), fit_single_line(d, clean_glyphs(sanitize_public_weather_text(cig_note)), load_font(12, bold=False), 328), fill=(254, 249, 195), font=load_font(12, bold=False))
+            cig_note = f"Stronger-Storm Zone: {', '.join(compact_haz)}" if compact_haz else "Includes NWS Stronger-Storm Zone (White Dashed)"
+            d.text((808, 200), fit_single_line(d, clean_glyphs(sanitize_public_weather_text(cig_note)), load_font(12, bold=False), 326), fill=(254, 249, 195), font=load_font(12, bold=False))
 
-        # Box 2: Heeler Severe ML v4 (0-5 Level + Sig + Peaks + 3km REFS)
-        h_y0 = 168 + nws_h + 8
-        h_h = 84 if (not is_day3 and uh75_peak >= 10) else 68
+        # Box 2: Heeler Severe ML v5 (0-5 Level + Sig + Peaks + 3km REFS)
+        h_y0 = 168 + nws_h + 10
+        h_h = 88 if (not is_day3 and uh75_peak >= 10) else 70
         h_outline = (56, 189, 248) if max_hlr_sig >= 1 else (99, 102, 241)
-        d.rounded_rectangle((788, h_y0, 1140, h_y0 + h_h), radius=8, fill=(20, 26, 52), outline=h_outline, width=1)
-        hlr_title = f"Heeler Model: {heeler_level_label(max_hlr_lvl, max_hlr_sig, short=False)}"
+        d.rounded_rectangle((796, h_y0, 1146, h_y0 + h_h), radius=8, fill=(20, 26, 52), outline=h_outline, width=1)
+        hlr_title = f"Heeler: {heeler_level_label(max_hlr_lvl, max_hlr_sig, short=False)}"
         hlr_title_col = (186, 230, 253) if max_hlr_sig >= 1 else (165, 180, 252)
-        d.text((800, h_y0 + 7), fit_single_line(d, hlr_title, load_font(14, bold=True), 328), fill=hlr_title_col, font=load_font(14, bold=True))
+        f_ht = load_font(14, bold=True)
+        for hsz in (14, 13, 12):
+            cand_f = load_font(hsz, bold=True)
+            f_ht = cand_f
+            if d.textbbox((0, 0), clean_glyphs(hlr_title), font=cand_f)[2] <= 326:
+                break
+        d.text((808, h_y0 + 8), fit_single_line(d, hlr_title, f_ht, 326), fill=hlr_title_col, font=f_ht)
         if is_day3:
-            d.text((800, h_y0 + 28), f"Combined Severe Peak: {max_wnd}%", fill=(248, 250, 252), font=load_font(15, bold=True))
-            d.text((800, h_y0 + 49), "% = chance of severe weather within 25 miles", fill=(148, 163, 184), font=load_font(12, bold=False))
+            d.text((808, h_y0 + 30), f"Combined Severe Peak: {max_wnd}%", fill=(248, 250, 252), font=load_font(15, bold=True))
+            d.text((808, h_y0 + 51), "% = chance of severe weather within 25 miles", fill=(148, 163, 184), font=load_font(12, bold=False))
         else:
-            d.text((800, h_y0 + 28), f"Tornado {max_tor}% · Wind {max_wnd}% · Hail {max_hil}%", fill=(248, 250, 252), font=load_font(15, bold=True))
+            d.text((808, h_y0 + 30), f"Tornado {max_tor}% · Wind {max_wnd}% · Hail {max_hil}%", fill=(248, 250, 252), font=load_font(15, bold=True))
             if uh75_peak >= 10:
                 top_c = refs.get("top_city")
-                refs_txt = f"3 km Storm Sim: {uh75_peak}% rotating storms" + (f" (near {top_c})" if top_c else "")
-                d.text((800, h_y0 + 49), fit_single_line(d, refs_txt, load_font(12, bold=True), 328), fill=(125, 211, 252), font=load_font(12, bold=True))
-                d.text((800, h_y0 + 65), "% = chance within 25 miles · Hatched = Heeler Sig", fill=(148, 163, 184), font=load_font(11, bold=False))
+                refs_txt = f"3 km Storm Sim: {uh75_peak}% rotating" + (f" ({top_c})" if top_c else " storms")
+                f_rf = load_font(12, bold=True)
+                if d.textbbox((0, 0), clean_glyphs(refs_txt), font=f_rf)[2] > 326:
+                    f_rf = load_font(11, bold=True)
+                d.text((808, h_y0 + 52), fit_single_line(d, refs_txt, f_rf, 326), fill=(125, 211, 252), font=f_rf)
+                d.text((808, h_y0 + 69), "% = chance within 25 miles · Hatched = Heeler Sig", fill=(148, 163, 184), font=load_font(11, bold=False))
             else:
-                d.text((800, h_y0 + 49), "% = chance of severe weather within 25 miles", fill=(148, 163, 184), font=load_font(12, bold=False))
+                d.text((808, h_y0 + 51), "% = chance of severe weather within 25 miles", fill=(148, 163, 184), font=load_font(12, bold=False))
+
+        # Box 3: Compact 6-City Quick Glance (replaces cluttered map city boxes!)
+        c_y0 = h_y0 + h_h + 12
+        d.text((796, c_y0), "KEY CITIES (NWS / HEELER)", fill=(148, 163, 184), font=load_font(12, bold=True))
+        c_grid_y = c_y0 + 18
+        quick_cities = ["Little Rock", "Fayetteville", "Fort Smith", "Jonesboro", "Hot Springs", "El Dorado"]
+        f_cn = load_font(12, bold=True)
+        f_cv = load_font(12, bold=False)
+        for idx, cname in enumerate(quick_cities):
+            pt = by_name.get(cname)
+            col_i = idx % 2
+            row_i = idx // 2
+            bx0 = 796 + col_i * 178
+            by0 = c_grid_y + row_i * 29
+            bx1 = bx0 + 170
+            by1 = by0 + 25
+            d.rounded_rectangle((bx0, by0, bx1, by1), radius=6, fill=(28, 28, 44), outline=(58, 66, 88), width=1)
+            if pt:
+                spc_l = SPC_RANK.get(str(pt.get("spc_category") or "NONE").upper(), 0)
+                hlr_l = max(int(pt.get("tornado_intensity") or 0), int(pt.get("wind_intensity") or 0), int(pt.get("hail_intensity") or 0))
+                hlr_s = max(int(pt.get("tornado_sig") or 0), int(pt.get("wind_sig") or 0), int(pt.get("hail_sig") or 0))
+                val_s = f"{spc_l}/5 · {hlr_l}/5" + (" Sig" if hlr_s >= 1 else "")
+                vcol = (186, 230, 253) if hlr_s >= 1 else ((254, 240, 138) if max(spc_l, hlr_l) >= 2 else ((134, 239, 172) if max(spc_l, hlr_l) >= 1 else (148, 163, 184)))
+            else:
+                val_s = "0/5 · 0/5"
+                vcol = (148, 163, 184)
+            d.text((bx0 + 7, by0 + 5), cname, fill=(226, 232, 240), font=f_cn)
+            vb = d.textbbox((0, 0), val_s, font=f_cv)
+            d.text((bx1 - 7 - (vb[2] - vb[0]), by0 + 5), val_s, fill=vcol, font=f_cv)
 
         disc = sanitize_public_weather_text(str(severe_payload.get("ai_discussion") or "Review live radar, county alerts, and town timing breakdown at heelerwn.com/severe."))
-        div_y = h_y0 + h_h + 10
+        div_y = c_grid_y + 3 * 29 + 8
 
-    d.line((788, div_y, 1140, div_y), fill=(72, 42, 56), width=1)
-    d.text((788, div_y + 8), "FORECASTER BRIEFING", fill=(251, 191, 36), font=f_sec)
-    y_txt = div_y + 28
-    avail_lines = max(3, (514 - y_txt) // 19)
-    for line in wrap_text(d, disc.replace("\n", " "), f_small, 352, max_lines=min(8, avail_lines)):
-        d.text((788, y_txt), line, fill=(226, 232, 240), font=f_small)
-        y_txt += 19
+    d.line((796, div_y, 1146, div_y), fill=(72, 42, 56), width=1)
+    d.text((796, div_y + 10), "FORECASTER BRIEFING", fill=(251, 191, 36), font=f_sec)
+    y_txt = div_y + 30
+    avail_lines = max(3, (634 - y_txt) // 20)
+    max_brief_lines = min(9, avail_lines)
+    brief_lines = wrap_text(d, disc.replace("\n", " "), f_small, 350, max_lines=max_brief_lines)
+    if brief_lines and brief_lines[-1].endswith("..."):
+        joined_b = " ".join(brief_lines)
+        last_sent = max(joined_b.rfind(". "), joined_b.rfind("! "), joined_b.rfind("? "))
+        if last_sent >= 80:
+            brief_lines = wrap_text(d, joined_b[: last_sent + 1], f_small, 350, max_lines=max_brief_lines)
+    for line in brief_lines:
+        d.text((796, y_txt), line, fill=(226, 232, 240), font=f_small)
+        y_txt += 20
 
-    d.rounded_rectangle((788, 522, 1140, 558), radius=10, fill=(127, 29, 29))
-    d.text((800, 531), "Follow official NWS warnings for life safety", fill=(254, 226, 226), font=load_font(14, bold=True))
+    d.rounded_rectangle((796, 642, 1146, 678), radius=10, fill=(127, 29, 29))
+    d.text((810, 651), "Follow official NWS warnings for life safety", fill=(254, 226, 226), font=load_font(14, bold=True))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.convert("RGB").save(out_path, "PNG", optimize=True)
@@ -1798,7 +2421,7 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
     is_win = any(k in ev_lower for k in ("winter", "ice", "blizzard"))
     accent = (220, 38, 38) if is_tor else ((16, 185, 129) if is_ffw else ((59, 130, 246) if is_win else (234, 88, 12)))
 
-    canvas = Image.new("RGBA", (1200, 630), (18, 10, 14, 255))
+    canvas = Image.new("RGBA", (1200, 750), (18, 10, 14, 255))
     dmg_u = str(alert.get("damage_threat") or "").upper()
     if alert.get("is_emergency"):
         tag = "EMERGENCY WARNING"
@@ -1819,8 +2442,10 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
         footer_right="heelerwn.com",
     )
 
-    map_box = (36, 132, 740, 572)
-    proj = draw_arkansas_base(canvas, map_box)
+    map_box = (32, 128, 756, 694)
+    d_bg = ImageDraw.Draw(canvas)
+    d_bg.rounded_rectangle((30, 126, 758, 696), radius=18, fill=(14, 20, 29, 255), outline=accent, width=2)
+    proj = draw_arkansas_base(canvas, map_box, round_bottom=True, radius=16)
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
 
@@ -1829,32 +2454,27 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
         for ring in iter_geojson_rings(geom):
             pts = [proj.pt(lon, lat) for lon, lat in ring]
             if len(pts) >= 3:
-                od.polygon(pts, fill=(accent[0], accent[1], accent[2], 175), outline=(255, 255, 255, 255))
+                od.polygon(pts, fill=(accent[0], accent[1], accent[2], 165), outline=(255, 255, 255, 255))
                 od.line(pts + [pts[0]], fill=(255, 255, 255, 255), width=4)
 
-    # Reference city dots (include all 11 regional hubs with crisp dark halo so names stay readable over red warning polygons)
-    f_ref_city = load_font(12, bold=True)
-    for _, name, lat, lon in REGIONAL_HUBS:
-        px, py = proj.pt(lon, lat)
-        od.ellipse((px - 4, py - 4, px + 4, py + 4), fill=(248, 250, 252, 235), outline=(10, 15, 28, 245), width=2)
-        od.text((px + 7, py - 8), name, fill=(241, 245, 249, 240), font=f_ref_city, stroke_width=2, stroke_fill=(10, 15, 28, 235))
-
-    composite_clipped(canvas, overlay, map_box)
+    draw_arkansas_borders_top(overlay, proj)
+    draw_website_city_pins(od, proj, map_box)
+    composite_clipped(canvas, overlay, map_box, radius=16, round_bottom=True)
 
     # Right panel
     d = ImageDraw.Draw(canvas)
-    d.rounded_rectangle((764, 132, 1164, 572), radius=18, fill=(30, 16, 22), outline=accent, width=2)
+    d.rounded_rectangle((774, 128, 1168, 694), radius=18, fill=(30, 16, 22), outline=accent, width=2)
     f_sec = load_font(14, bold=True)
     f_body = load_font(16, bold=True)
-    f_small = load_font(14, bold=False)
+    f_small = load_font(15, bold=False)
 
-    d.text((788, 150), "AFFECTED AREAS", fill=(252, 165, 165), font=f_sec)
+    d.text((796, 148), "AFFECTED AREAS", fill=(252, 165, 165), font=f_sec)
     y_txt = 174
-    for line in wrap_text(d, str(alert.get("area_desc") or "Arkansas"), f_body, 352, max_lines=3):
-        d.text((788, y_txt), line, fill=(248, 250, 252), font=f_body)
-        y_txt += 22
+    for line in wrap_text(d, str(alert.get("area_desc") or "Arkansas"), f_body, 350, max_lines=4):
+        d.text((796, y_txt), line, fill=(248, 250, 252), font=f_body)
+        y_txt += 24
 
-    y_txt = max(y_txt + 8, 244)
+    y_txt = max(y_txt + 12, 268)
     details = []
     if alert.get("is_pds"):
         details.append("PDS = Particularly Dangerous Situation")
@@ -1871,23 +2491,23 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
     if alert.get("expires"):
         details.append(f"Until: {format_ct_timestamp(alert['expires'])}")
 
-    for item in details[:6]:
-        if y_txt > 374:
+    for item in details[:7]:
+        if y_txt > 456:
             break
-        d.text((788, y_txt), fit_single_line(d, f"• {item}", f_small, 352), fill=(253, 224, 71), font=f_small)
-        y_txt += 20
+        d.text((796, y_txt), fit_single_line(d, f"• {item}", f_small, 350), fill=(253, 224, 71), font=f_small)
+        y_txt += 24
 
     instr = sanitize_public_weather_text(
         str(alert.get("instruction") or "Move to an interior room on the lowest floor away from windows immediately. Monitor live radar on heelerwn.com.")
     )
-    box_y0 = max(y_txt + 10, 392)
-    d.rounded_rectangle((782, box_y0, 1146, 558), radius=12, fill=(68, 18, 28), outline=accent, width=2)
-    d.text((796, box_y0 + 10), "WHAT TO DO NOW", fill=(254, 202, 202), font=f_sec)
-    yi = box_y0 + 32
-    max_instr_lines = max(2, (550 - yi) // 20)
-    for line in wrap_text(d, instr.replace("\n", " "), f_small, 336, max_lines=min(5, max_instr_lines)):
-        d.text((796, yi), line, fill=(248, 250, 252), font=f_small)
-        yi += 20
+    box_y0 = max(y_txt + 14, 476)
+    d.rounded_rectangle((790, box_y0, 1150, 676), radius=12, fill=(68, 18, 28), outline=accent, width=2)
+    d.text((804, box_y0 + 12), "WHAT TO DO NOW", fill=(254, 202, 202), font=f_sec)
+    yi = box_y0 + 36
+    max_instr_lines = max(3, (666 - yi) // 22)
+    for line in wrap_text(d, instr.replace("\n", " "), f_small, 334, max_lines=min(7, max_instr_lines)):
+        d.text((804, yi), line, fill=(248, 250, 252), font=f_small)
+        yi += 22
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.convert("RGB").save(out_path, "PNG", optimize=True)
@@ -1918,7 +2538,7 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
     mem_cnt = int(lr.get("ensemble_member_count") or 203)
     lr_family = "U.S., Euro, Canadian & U.K." if mem_cnt >= 100 else "Euro AIFS-ENS & NOAA AI-GEFS"
 
-    canvas = Image.new("RGBA", (1200, 630), (10, 16, 30, 255))
+    canvas = Image.new("RGBA", (1200, 750), (10, 16, 30, 255))
     draw_header_footer(
         canvas,
         badge_text="DAYS 6-14 SNOW & PATTERN OUTLOOK" if has_snow else "DAYS 6-14 EXTENDED PATTERN",
@@ -1928,8 +2548,13 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
         footer_right="heelerwn.com/long-range",
     )
 
-    map_box = (36, 132, 740, 572)
-    proj = draw_arkansas_base(canvas, map_box)
+    card_box = (32, 128, 756, 694)
+    map_box = (34, 130, 754, 622)
+    legend_box = (34, 622, 754, 692)
+    d_bg = ImageDraw.Draw(canvas)
+    d_bg.rounded_rectangle(card_box, radius=18, fill=(11, 17, 29, 255), outline=(52, 68, 92, 255), width=2)
+
+    proj = draw_arkansas_base(canvas, map_box, round_bottom=False, radius=16)
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
 
     # Layer 1: Official NWS / NOAA CPC 8-14 Day Outlook transparent overlay
@@ -1956,66 +2581,56 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
             color_high=(191, 219, 254),
         )
 
+    # Layer 3: Crisp Arkansas county lines + bright white state outline ABOVE CPC/snow shading!
+    draw_arkansas_borders_top(overlay, proj)
+
+    # Layer 4: Clean website-style city pins + compact snow badges only when active (zero giant boxes!)
     od = ImageDraw.Draw(overlay)
-    lr_offsets = {
-        "Fayetteville": (-22, 10),
-        "Harrison": (30, -14),
-        "Jonesboro": (4, 0),
-        "Fort Smith": (-18, 8),
-        "Russellville": (22, -6),
-        "Little Rock": (10, -4),
-        "Hot Springs": (-26, 12),
-        "Pine Bluff": (28, 16),
-        "Texarkana": (6, -24),
-        "El Dorado": (28, -32),
-    }
-    if snow_pts and (has_snow or int(snow.get("max_dusting_prob_pct") or 0) >= 10):
-        by_name = {pt.get("name"): pt for pt in snow_pts}
-        for name, (dx, dy) in lr_offsets.items():
-            pt = by_name.get(name)
-            if not pt:
-                continue
-            px, py = proj.pt(float(pt["lon"]), float(pt["lat"]))
+    show_snow_tags = bool(snow_pts and (has_snow or int(snow.get("max_dusting_prob_pct") or 0) >= 10))
+    by_name = {pt.get("name"): pt for pt in snow_pts}
+    f_city = load_font(13, bold=True)
+    f_snow_tag = load_font(11, bold=True)
+    for name, lat, lon in AR_MAP_CITIES:
+        px, py = proj.pt(lon, lat)
+        od.ellipse((px - 4.2, py - 4.2, px + 4.2, py + 4.2), fill=(15, 23, 42, 240), outline=(255, 255, 255, 248), width=2)
+        bb = od.textbbox((0, 0), name, font=f_city)
+        tw = bb[2] - bb[0]
+        th = bb[3] - bb[1]
+        tx = px + 8
+        ty = py - th / 2 - 2
+        od.text((tx, ty), name, fill=(248, 250, 252, 252), font=f_city, stroke_width=3, stroke_fill=(9, 13, 22, 238))
+        if show_snow_tags and name in by_name:
+            pt = by_name[name]
             dust = int(pt.get("prob_dusting_pct") or 0)
             one_in = int(pt.get("prob_1in_pct") or 0)
-            col = (147, 197, 253) if dust >= 20 else (203, 213, 225)
-            lbl = f"{dust}% dust · {one_in}% 1\"" if one_in >= 5 else f"{dust}% snow odds"
-            draw_city_pill(od, px + dx, py + dy, name, lbl, val_color=col, border_color=(96, 165, 250, 220))
-    else:
-        # Clean city location labels (avoid repeating identical statewide % on every single city!)
-        f_city = load_font(13, bold=True)
-        for _, name, lat, lon in REGIONAL_HUBS:
-            if name not in lr_offsets:
-                continue
-            px, py = proj.pt(lon, lat)
-            od.ellipse((px - 4, py - 4, px + 4, py + 4), fill=(248, 250, 252, 235), outline=(15, 23, 42, 255), width=2)
-            od.text((px + 8, py - 8), name, fill=(241, 245, 249, 245), font=f_city)
+            if dust >= 10:
+                stag = f"{dust}% ({one_in}% 1\")" if one_in >= 5 else f"{dust}%"
+                sb = od.textbbox((0, 0), stag, font=f_snow_tag)
+                sw = (sb[2] - sb[0]) + 10
+                sx0 = int(tx)
+                sy0 = int(ty + th + 3)
+                od.rounded_rectangle((sx0, sy0, sx0 + sw, sy0 + 17), radius=4, fill=(15, 23, 42, 232), outline=(96, 165, 250, 225), width=1)
+                od.text((sx0 + 5, sy0 + 2), stag, fill=(191, 219, 254, 255), font=f_snow_tag)
 
-    legend_lr: list[tuple[Any, ...]] = [
-        ((249, 115, 22), "Official NOAA CPC 8-14d Temp", "fill"),
-    ]
-    if drew_snow_idw:
-        legend_lr.append(((96, 165, 250), f"Heeler Snow Odds ({mem_cnt} Runs)", "fill"))
-    else:
-        legend_lr.append(((96, 165, 250), f"Heeler {mem_cnt}-Run Guidance (6-14d)", "fill"))
-    draw_map_legend(od, map_box, legend_lr)
-    composite_clipped(canvas, overlay, map_box)
+    composite_clipped(canvas, overlay, map_box, radius=16, round_bottom=False)
+    draw_longrange_docked_legend(canvas, legend_box, mem_cnt, drew_snow_idw)
+
+    d = ImageDraw.Draw(canvas)
+    d.rounded_rectangle(card_box, radius=18, outline=(56, 74, 100, 255), width=2)
 
     # Right panel — CPC-matched 6-10d & 8-14d Heeler vs. Official NOAA comparison
-    d = ImageDraw.Draw(canvas)
-    d.rounded_rectangle((764, 132, 1164, 572), radius=18, fill=(16, 25, 44), outline=(59, 130, 246), width=2)
+    d.rounded_rectangle((774, 128, 1168, 694), radius=18, fill=(16, 25, 44), outline=(59, 130, 246), width=2)
     f_sec = load_font(13, bold=True)
     f_row_lbl = load_font(13, bold=True)
-    f_row_val = load_font(13, bold=False)
-    f_small = load_font(13, bold=False)
+    f_row_val = load_font(14, bold=False)
+    f_small = load_font(14, bold=False)
 
-    d.text((788, 146), "HEELER VS. NOAA", fill=(96, 165, 250), font=f_sec)
-    # Compact Confidence badge top-right of panel (plenty of horizontal breathing room)
+    d.text((796, 146), "HEELER VS. NOAA", fill=(96, 165, 250), font=f_sec)
     f_conf = load_font(11, bold=True)
     cb = d.textbbox((0, 0), conf_label, font=f_conf)
     cw = (cb[2] - cb[0]) + 14
-    d.rounded_rectangle((1140 - cw, 142, 1140, 164), radius=8, fill=(30, 41, 59), outline=conf_col, width=1)
-    d.text((1140 - cw + 7, 147), conf_label, fill=conf_col, font=f_conf)
+    d.rounded_rectangle((1146 - cw, 142, 1146, 164), radius=8, fill=(30, 41, 59), outline=conf_col, width=1)
+    d.text((1146 - cw + 7, 147), conf_label, fill=conf_col, font=f_conf)
 
     # Card 1: Days 6-10
     h6t = _short_cpc_verdict(lr.get("heeler_6_10_temp"))
@@ -2023,10 +2638,10 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
     h6p = _short_cpc_verdict(lr.get("heeler_6_10_precip"))
     c6p = _short_cpc_verdict(lr.get("cpc_6_10_precip"))
     v6_lbl = str((lr.get("heeler_6_10_temp") or {}).get("valid_label") or "Days 6-10")
-    d.rounded_rectangle((788, 172, 1140, 232), radius=8, fill=(22, 34, 58), outline=(71, 85, 105), width=1)
-    d.text((800, 178), clean_glyphs(f"6-10 DAY OUTLOOK ({v6_lbl})"), fill=(147, 197, 253), font=f_row_lbl)
-    d.text((800, 196), fit_single_line(d, f"Temp:   Heeler {h6t}  ·  NOAA {c6t}", f_row_val, 328), fill=(248, 250, 252), font=f_row_val)
-    d.text((800, 213), fit_single_line(d, f"Precip: Heeler {h6p}  ·  NOAA {c6p}", f_row_val, 328), fill=(186, 230, 253), font=f_row_val)
+    d.rounded_rectangle((796, 174, 1146, 242), radius=8, fill=(22, 34, 58), outline=(71, 85, 105), width=1)
+    d.text((808, 181), clean_glyphs(f"6-10 DAY OUTLOOK ({v6_lbl})"), fill=(147, 197, 253), font=f_row_lbl)
+    d.text((808, 200), fit_single_line(d, f"Temp:   Heeler {h6t}  ·  NOAA {c6t}", f_row_val, 326), fill=(248, 250, 252), font=f_row_val)
+    d.text((808, 219), fit_single_line(d, f"Precip: Heeler {h6p}  ·  NOAA {c6p}", f_row_val, 326), fill=(186, 230, 253), font=f_row_val)
 
     # Card 2: Days 8-14
     h8t = _short_cpc_verdict(lr.get("heeler_8_14_temp"))
@@ -2034,52 +2649,52 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
     h8p = _short_cpc_verdict(lr.get("heeler_8_14_precip"))
     c8p = _short_cpc_verdict(lr.get("cpc_8_14_precip"))
     v8_lbl = str((lr.get("heeler_8_14_temp") or {}).get("valid_label") or "Days 8-14")
-    d.rounded_rectangle((788, 239, 1140, 299), radius=8, fill=(22, 34, 58), outline=(71, 85, 105), width=1)
-    d.text((800, 245), clean_glyphs(f"8-14 DAY OUTLOOK ({v8_lbl})"), fill=(165, 180, 252), font=f_row_lbl)
-    d.text((800, 263), fit_single_line(d, f"Temp:   Heeler {h8t}  ·  NOAA {c8t}", f_row_val, 328), fill=(248, 250, 252), font=f_row_val)
-    d.text((800, 280), fit_single_line(d, f"Precip: Heeler {h8p}  ·  NOAA {c8p}", f_row_val, 328), fill=(186, 230, 253), font=f_row_val)
+    d.rounded_rectangle((796, 250, 1146, 318), radius=8, fill=(22, 34, 58), outline=(71, 85, 105), width=1)
+    d.text((808, 257), clean_glyphs(f"8-14 DAY OUTLOOK ({v8_lbl})"), fill=(165, 180, 252), font=f_row_lbl)
+    d.text((808, 276), fit_single_line(d, f"Temp:   Heeler {h8t}  ·  NOAA {c8t}", f_row_val, 326), fill=(248, 250, 252), font=f_row_val)
+    d.text((808, 295), fit_single_line(d, f"Precip: Heeler {h8p}  ·  NOAA {c8p}", f_row_val, 326), fill=(186, 230, 253), font=f_row_val)
 
-    next_y = 308
+    next_y = 328
     if has_snow:
         peak_day_txt = snow.get("peak_day_label") or "Window"
         max_p90 = max((float(p.get("p90_in") or 0.0) for p in snow_pts), default=0.0)
-        d.rounded_rectangle((788, next_y, 1140, next_y + 46), radius=8, fill=(23, 37, 84), outline=(96, 165, 250), width=1)
+        d.rounded_rectangle((796, next_y, 1146, next_y + 52), radius=8, fill=(23, 37, 84), outline=(96, 165, 250), width=1)
         d.text(
-            (800, next_y + 6),
-            fit_single_line(d, f"Snow Odds: {snow.get('max_dusting_prob_pct', 0)}% Dusting · {snow.get('max_1in_prob_pct', 0)}% >=1\"", load_font(13, bold=True), 328),
+            (808, next_y + 8),
+            fit_single_line(d, f"Snow Odds: {snow.get('max_dusting_prob_pct', 0)}% Dusting · {snow.get('max_1in_prob_pct', 0)}% >=1\"", load_font(14, bold=True), 326),
             fill=(191, 219, 254),
-            font=load_font(13, bold=True),
+            font=load_font(14, bold=True),
         )
         d.text(
-            (800, next_y + 25),
-            fit_single_line(d, f"High-End (1-in-10): {max_p90:.1f}\" · Peak {peak_day_txt}", load_font(12, bold=False), 328),
+            (808, next_y + 29),
+            fit_single_line(d, f"High-End (1-in-10): {max_p90:.1f}\" · Peak {peak_day_txt}", load_font(13, bold=False), 326),
             fill=(253, 224, 71),
-            font=load_font(12, bold=False),
+            font=load_font(13, bold=False),
         )
-        next_y += 54
+        next_y += 62
 
     split = lr.get("regional_split") or {}
-    d.line((788, next_y, 1140, next_y), fill=(40, 58, 92), width=1)
-    d.text((788, next_y + 8), "NORTH VS. SOUTH ARKANSAS", fill=(96, 165, 250), font=f_sec)
-    y_txt = next_y + 28
-    max_y = 514  # Keep strictly above the bottom banner at y=522
+    d.line((796, next_y, 1146, next_y), fill=(40, 58, 92), width=1)
+    d.text((796, next_y + 10), "NORTH VS. SOUTH ARKANSAS", fill=(96, 165, 250), font=f_sec)
+    y_txt = next_y + 32
+    max_y = 632
     for key in ("ozarks_note", "central_note", "south_delta_note"):
         note = split.get(key)
         if not note:
             continue
-        remaining_lines = max(0, (max_y - y_txt) // 18)
+        remaining_lines = max(0, (max_y - y_txt) // 20)
         if remaining_lines <= 0:
             break
-        for line in wrap_text(d, f"• {note}", f_small, 352, max_lines=min(2, remaining_lines)):
-            d.text((788, y_txt), line, fill=(226, 232, 240), font=f_small)
-            y_txt += 18
-        y_txt += 4
+        for line in wrap_text(d, f"• {note}", f_small, 350, max_lines=min(3, remaining_lines)):
+            d.text((796, y_txt), line, fill=(226, 232, 240), font=f_small)
+            y_txt += 20
+        y_txt += 6
 
-    d.rounded_rectangle((788, 522, 1140, 558), radius=10, fill=(120, 53, 15))
+    d.rounded_rectangle((796, 642, 1146, 678), radius=10, fill=(120, 53, 15))
     f_lr_foot = load_font(13, bold=True)
     lr_foot_txt = "% = Odds vs. Typical Weather (Not Rain Chance)"
     fb = d.textbbox((0, 0), lr_foot_txt, font=f_lr_foot)
-    d.text((788 + (352 - (fb[2] - fb[0])) / 2, 532), lr_foot_txt, fill=(254, 243, 199), font=f_lr_foot)
+    d.text((796 + (350 - (fb[2] - fb[0])) / 2, 652), lr_foot_txt, fill=(254, 243, 199), font=f_lr_foot)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.convert("RGB").save(out_path, "PNG", optimize=True)
@@ -2590,7 +3205,7 @@ def build_severe_post(
         storm_env = payload.get("storm_environment") or {}
         sig_haz = [str(h) for h in (storm_env.get("significant_hazards") or []) if h]
         if sig_haz:
-            extra_lines.append("Official NWS Stronger-Storm Zone (white dotted outline on map): " + ", ".join(sig_haz).replace("Hatched", "").replace("  ", " "))
+            extra_lines.append("Official NWS Stronger-Storm Zone (white dashed outline + inner edge on map): " + ", ".join(sig_haz).replace("Hatched", "").replace("  ", " "))
         if storm_env.get("nocturnal_tornado_risk"):
             extra_lines.append("Overnight / After-Dark Tornado Threat: YES — remind families to have NOAA Weather Radio & Wireless Emergency Alerts loud enough to wake them up.")
         if storm_env.get("hslc_risk"):

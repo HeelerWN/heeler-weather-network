@@ -426,15 +426,17 @@ function buildSpcInnerRibbonUrl(features: NormalizedSpcFeature[]): string | null
     }
 
     const [r, g, b] = feat.tierRgb;
+    const outerAlpha = feat.isIntensity ? (feat.cigTier === 1 ? 0.18 : 0.22) : 0.24;
+    const innerAlpha = feat.isIntensity ? (feat.cigTier === 1 ? 0.46 : 0.52) : 0.56;
     ctx.save();
     ctx.clip(path, 'evenodd');
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
     // Soft outer-to-inner inset glow (~13px inside edge) + crisp inner ribbon (~5px inside edge)
-    ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, 0.24)`;
+    ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${outerAlpha})`;
     ctx.lineWidth = 26;
     ctx.stroke(path);
-    ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, 0.56)`;
+    ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${innerAlpha})`;
     ctx.lineWidth = 10;
     ctx.stroke(path);
     ctx.restore();
@@ -496,23 +498,6 @@ function renderOfficialSpcPolygons(
           };
         },
       }).addTo(grp);
-    } else {
-      // Overlay mode: ZERO interior fill — render strictly inward-facing colored edge ribbon so Heeler stays pure!
-      const ribbonUrl = buildSpcInnerRibbonUrl(probFeatures);
-      if (ribbonUrl) {
-        L.imageOverlay(
-          ribbonUrl,
-          [
-            [SEVERE_DOMAIN_BOUNDS.minLat, SEVERE_DOMAIN_BOUNDS.minLon],
-            [SEVERE_DOMAIN_BOUNDS.maxLat, SEVERE_DOMAIN_BOUNDS.maxLon],
-          ],
-          {
-            pane: 'spcPane',
-            opacity: 0.96,
-            interactive: false,
-          }
-        ).addTo(grp);
-      }
     }
 
     // Razor-sharp vector double-stroke outline on spcBorderPane (above counties, clipped right in Split Wipe)
@@ -549,6 +534,28 @@ function renderOfficialSpcPolygons(
         };
       },
     }).addTo(grp);
+  }
+
+  // Inward-only semi-transparent edge ribbons on spcPane:
+  // - Clean Overlay mode: both probability polygons and NWS Stronger-Storm Intensity Tiers (CIG1–3)
+  // - Full Fill / Split modes: NWS Stronger-Storm Intensity Tiers (CIG1–3) so inside/outside is always unmistakable!
+  const ribbonFeatures = fullFillMode ? intensityFeatures : [...probFeatures, ...intensityFeatures];
+  if (ribbonFeatures.length > 0) {
+    const ribbonUrl = buildSpcInnerRibbonUrl(ribbonFeatures);
+    if (ribbonUrl) {
+      L.imageOverlay(
+        ribbonUrl,
+        [
+          [SEVERE_DOMAIN_BOUNDS.minLat, SEVERE_DOMAIN_BOUNDS.minLon],
+          [SEVERE_DOMAIN_BOUNDS.maxLat, SEVERE_DOMAIN_BOUNDS.maxLon],
+        ],
+        {
+          pane: 'spcPane',
+          opacity: 0.96,
+          interactive: false,
+        }
+      ).addTo(grp);
+    }
   }
 
   // March 3, 2026 NOAA SPC Conditional Intensity Groups (CIG1 / CIG2 / CIG3) — distinct visual stroke per tier!
@@ -1852,7 +1859,7 @@ export function SeverePage({
               <span className="w-3 h-0 border-t-2 border-dashed border-pink-400 inline-block" />
             </span>
             <span>
-              <strong className="text-slate-800 dark:text-white">NWS Stronger-Storm Intensity Tiers (1–3):</strong>{' '}
+              <strong className="text-slate-800 dark:text-white">NWS Stronger-Storm Intensity Tiers (1–3, Dashed + Inner Edge):</strong>{' '}
               {isTornado
                 ? 'White = Tier 1 (stronger EF2+ possible) · Yellow = Tier 2 (high-end EF2–EF3+) · Pink = Tier 3 (violent tornado potential).'
                 : isWind
