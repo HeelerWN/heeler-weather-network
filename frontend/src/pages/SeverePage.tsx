@@ -57,11 +57,13 @@ function severeProbRgb(prob: number, isTornado = false): [number, number, number
   return [6, 182, 212, 92]; // 5% cyan
 }
 
+// Wide geographic envelope matching PrecipPage's SURFACE_BOUNDS (extending cleanly past Arkansas + 50-mi buffer)
+// so Heeler shading, contours, and NWS SPC inner edge ribbons fill 100% edge-to-edge on phone, tablet, and widescreen!
 const SEVERE_DOMAIN_BOUNDS = {
-  minLat: 32.29,
-  maxLat: 37.21,
-  minLon: -95.52,
-  maxLon: -88.79,
+  minLat: 30.8,
+  maxLat: 38.8,
+  minLon: -97.6,
+  maxLon: -86.8,
 };
 
 type SevereCompareMode = 'overlay' | 'split' | 'heeler' | 'spc';
@@ -657,9 +659,9 @@ function buildDay13HazardContourUrl(
   const pSig = points.map(getSig);
   const nPts = points.length;
 
-  // 1. Tight-kernel smooth IDW scalar fields (104×82) in exact Web Mercator Y (d2 + 0.030 prevents 5%/Sig washout!)
-  const gw = 104;
-  const gh = 82;
+  // 1. Tight-kernel smooth IDW scalar fields (136×108 across wide full-bleed envelope) in exact Web Mercator Y
+  const gw = 136;
+  const gh = 108;
   const grid = new Float32Array(gw * gh);
   const sigGrid = new Float32Array(gw * gh);
   for (let gy = 0; gy < gh; gy++) {
@@ -683,10 +685,10 @@ function buildDay13HazardContourUrl(
     }
   }
 
-  // 2. Translucent filled probability area polygons covering all rural & urban counties continuously
+  // 2. Translucent filled probability area polygons covering all rural & urban counties continuously edge-to-edge
   //    Uses exact cell-center bilinear indexing so fill aligns pixel-for-pixel with marching-squares contours!
-  const W = 780;
-  const H = 615;
+  const W = 960;
+  const H = 760;
   const canvas = document.createElement('canvas');
   canvas.width = W;
   canvas.height = H;
@@ -1270,10 +1272,10 @@ const EXTENDED_CITY_SAMPLE_IDS = new Set([
 ]);
 
 const EXT_CONTOUR_BOUNDS = {
-  minLat: 32.29,
-  maxLat: 37.21,
-  minLon: -95.52,
-  maxLon: -88.79,
+  minLat: 30.8,
+  maxLat: 38.8,
+  minLon: -97.6,
+  maxLon: -86.8,
 };
 
 // Renders a single model's translucent, see-through Web-Mercator contour polygon + crisp outline
@@ -1312,9 +1314,9 @@ function buildExtendedModelContourUrl(
   const pVal = points.map(getVal);
   const nPts = points.length;
 
-  // 1. Tight-kernel smooth IDW scalar field (96×76) in exact Web Mercator Y so 5% zones don't wash out
-  const gw = 96;
-  const gh = 76;
+  // 1. Tight-kernel smooth IDW scalar field (124×98 across wide full-bleed envelope) in exact Web Mercator Y
+  const gw = 124;
+  const gh = 98;
   const grid = new Float32Array(gw * gh);
   for (let gy = 0; gy < gh; gy++) {
     const lat = mercYToLat(mercNorth - ((gy + 0.5) / gh) * mercSpan);
@@ -1335,8 +1337,8 @@ function buildExtendedModelContourUrl(
   }
 
   // 2. Translucent see-through fill bands with cell-center bilinear alignment
-  const W = 480;
-  const H = 380;
+  const W = 640;
+  const H = 510;
   const canvas = document.createElement('canvas');
   canvas.width = W;
   canvas.height = H;
