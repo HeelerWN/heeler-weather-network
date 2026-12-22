@@ -129,7 +129,7 @@ const AR_FIT_BOUNDS: L.LatLngBoundsExpression = [
   [32.65, -95.05],
   [36.85, -89.18],
 ];
-const DOMAIN_BOUNDS = { minLat: 32.29, maxLat: 37.21, minLon: -95.52, maxLon: -88.79 };
+const DOMAIN_BOUNDS = { minLat: 31.80, maxLat: 37.80, minLon: -96.40, maxLon: -88.20 };
 
 // Well-spaced Arkansas reference towns displayed directly on maps for instant geographic orientation
 const AR_REFERENCE_TOWNS: { name: string; lat: number; lon: number; major?: boolean }[] = [

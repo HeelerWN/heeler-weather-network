@@ -233,7 +233,7 @@ function resolveSlugPlaceIn(places: ArPlaceEntry[], slug: string): ArPlaceEntry 
   return best;
 }
 
-// Synced 1:1 with all 49 backend domain_locations() in backend-rs/src/config.rs
+// Synced 1:1 with all 61 backend domain_locations() in backend-rs/src/config.rs
 const KNOWN_PRIMARY_HUB_SLUGS = new Set([
   'beebe-ar', 'little-rock-ar', 'north-little-rock-ar', 'conway-ar', 'searcy-ar',
   'cabot-ar', 'jacksonville-ar', 'benton-ar', 'heber-springs-ar', 'morrilton-ar',
@@ -245,6 +245,9 @@ const KNOWN_PRIMARY_HUB_SLUGS = new Set([
   'clarksville-ar', 'fort-smith-ar', 'van-buren-ar', 'fayetteville-ar', 'springdale-ar',
   'rogers-ar', 'bentonville-ar', 'siloam-springs-ar',
   'memphis-tn', 'shreveport-la', 'branson-mo', 'springfield-mo', 'greenville-ms', 'muskogee-ok',
+  'joplin-mo', 'west-plains-mo', 'poplar-bluff-mo', 'cape-girardeau-mo',
+  'jackson-tn', 'tupelo-ms', 'jackson-ms', 'monroe-la',
+  'longview-tx', 'paris-tx', 'mcalester-ok', 'tulsa-ok',
 ]);
 
 function normalizePrimaryHubSlug(slug: string | null): string | null {

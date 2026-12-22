@@ -49,11 +49,11 @@ _HTTP_SESSION.mount("https://", requests.adapters.HTTPAdapter(pool_connections=1
 NOMADS_REFS_BASE = "https://nomads.ncep.noaa.gov/pub/data/nccf/com/refs/prod"
 USER_AGENT = "HeelerWeatherNetwork/1.0 (https://heelerwn.com; admin@heelerwn.com)"
 
-# Geographic overlay bounds covering all of Arkansas + 50-mile border buffer cleanly
+# Geographic overlay bounds covering all of Arkansas + 100–125 mile border anchor ring cleanly
 SOUTH_LAT = 31.80
-NORTH_LAT = 37.60
-WEST_LON = -95.90
-EAST_LON = -88.40
+NORTH_LAT = 37.80
+WEST_LON = -96.40
+EAST_LON = -88.20
 
 # Output PNG dimensions (Web-Mercator aligned, ~2.1 km/px for crisp 3 km rendering)
 IMG_W = 360

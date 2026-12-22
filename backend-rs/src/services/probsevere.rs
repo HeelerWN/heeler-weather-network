@@ -7,7 +7,12 @@
 //! satellite/lightning/radar/NWP storm-object probabilities (`ProbTor`, `ProbWind`, `ProbHail`).
 
 use crate::cache::CacheStore;
-use crate::config::{DOMAIN_MAX_LAT, DOMAIN_MAX_LON, DOMAIN_MIN_LAT, DOMAIN_MIN_LON};
+use crate::config::{
+    BORDER_RING_MAX_LAT as DOMAIN_MAX_LAT,
+    BORDER_RING_MAX_LON as DOMAIN_MAX_LON,
+    BORDER_RING_MIN_LAT as DOMAIN_MIN_LAT,
+    BORDER_RING_MIN_LON as DOMAIN_MIN_LON,
+};
 use crate::services::{nws, rate_limit};
 use anyhow::{anyhow, Result};
 use chrono::Utc;

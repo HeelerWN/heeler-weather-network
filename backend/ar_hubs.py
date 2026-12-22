@@ -33,7 +33,7 @@ _MP_GRID_IDXS: Optional[np.ndarray] = None
 _MP_SUB_IDXS: Optional[np.ndarray] = None
 _MP_EXPECTED_LEN: int = 0
 
-# Exact 1:1 mirror of backend-rs/src/config.rs::domain_locations() (49 hubs)
+# Exact 1:1 mirror of backend-rs/src/config.rs::domain_locations() (61 hubs: 43 AR + 18 50–125mi border ring)
 AR_HUBS: List[Tuple[str, str, float, float, bool]] = [
     ("beebe-ar", "Beebe", 35.0864096, -91.9042742, True),
     ("little-rock-ar", "Little Rock", 34.7465, -92.2896, True),
@@ -84,12 +84,24 @@ AR_HUBS: List[Tuple[str, str, float, float, bool]] = [
     ("springfield-mo", "Springfield", 37.2090, -93.2923, False),
     ("greenville-ms", "Greenville", 33.4101, -91.0618, False),
     ("muskogee-ok", "Muskogee", 35.7479, -95.3697, False),
+    ("joplin-mo", "Joplin", 37.0842, -94.5133, False),
+    ("west-plains-mo", "West Plains", 36.7281, -91.8524, False),
+    ("poplar-bluff-mo", "Poplar Bluff", 36.7570, -90.3929, False),
+    ("cape-girardeau-mo", "Cape Girardeau", 37.3059, -89.5181, False),
+    ("jackson-tn", "Jackson", 35.6145, -88.8139, False),
+    ("tupelo-ms", "Tupelo", 34.2576, -88.7034, False),
+    ("jackson-ms", "Jackson", 32.2988, -90.1848, False),
+    ("monroe-la", "Monroe", 32.5093, -92.1193, False),
+    ("longview-tx", "Longview", 32.5007, -94.7405, False),
+    ("paris-tx", "Paris", 33.6609, -95.5555, False),
+    ("mcalester-ok", "McAlester", 34.9334, -95.7697, False),
+    ("tulsa-ok", "Tulsa", 36.1540, -95.9928, False),
 ]
 
-DOM_SOUTH = 32.25
-DOM_NORTH = 37.25
-DOM_WEST = -95.55
-DOM_EAST = -88.75
+DOM_SOUTH = 31.80
+DOM_NORTH = 37.80
+DOM_WEST = -96.40
+DOM_EAST = -88.20
 
 
 def make_session() -> requests.Session:
@@ -314,7 +326,14 @@ def build_or_load_grid_lut(
                 idxs = z["idxs"].copy()
                 glen = int(z["grid_len"])
                 gn = int(z["grid_n"]) if "grid_n" in z else int(round(math.sqrt(len(idxs))))
-            if glen == expected_len and gn == grid_n and len(idxs) == grid_n * grid_n:
+                b_ok = (
+                    "dom_south" in z
+                    and abs(float(z["dom_south"]) - DOM_SOUTH) < 1e-4
+                    and abs(float(z["dom_north"]) - DOM_NORTH) < 1e-4
+                    and abs(float(z["dom_west"]) - DOM_WEST) < 1e-4
+                    and abs(float(z["dom_east"]) - DOM_EAST) < 1e-4
+                )
+            if b_ok and glen == expected_len and gn == grid_n and len(idxs) == grid_n * grid_n:
                 return idxs
         except Exception:
             try:
@@ -357,7 +376,16 @@ def build_or_load_grid_lut(
     cache_dir.mkdir(parents=True, exist_ok=True)
     tmp = cache_dir / f".{lut_name}.{os.getpid()}.npz"
     try:
-        np.savez_compressed(tmp, idxs=flat_out, grid_len=np.int64(expected_len), grid_n=np.int32(grid_n))
+        np.savez_compressed(
+            tmp,
+            idxs=flat_out,
+            grid_len=np.int64(expected_len),
+            grid_n=np.int32(grid_n),
+            dom_south=np.float32(DOM_SOUTH),
+            dom_north=np.float32(DOM_NORTH),
+            dom_west=np.float32(DOM_WEST),
+            dom_east=np.float32(DOM_EAST),
+        )
         os.replace(tmp, lut_path)
     except Exception:
         try:

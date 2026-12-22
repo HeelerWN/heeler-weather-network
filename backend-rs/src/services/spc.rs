@@ -1,4 +1,9 @@
-use crate::config::{DOMAIN_MAX_LAT, DOMAIN_MAX_LON, DOMAIN_MIN_LAT, DOMAIN_MIN_LON};
+use crate::config::{
+    BORDER_RING_MAX_LAT as DOMAIN_MAX_LAT,
+    BORDER_RING_MAX_LON as DOMAIN_MAX_LON,
+    BORDER_RING_MIN_LAT as DOMAIN_MIN_LAT,
+    BORDER_RING_MIN_LON as DOMAIN_MIN_LON,
+};
 use crate::models::{MesoscaleDiscussion, SpcFireWeatherResponse, WpcEroResponse, WpcWssiResponse};
 use crate::services::rate_limit;
 use anyhow::Result;

@@ -1,11 +1,19 @@
 use serde::{Deserialize, Serialize};
 use std::env;
 
-/// Geographic bounding box for Arkansas + exact 50-mile buffer in all directions.
+/// Geographic bounding box for Arkansas + exact 50-mile alert/warning buffer in all directions.
 pub const DOMAIN_MIN_LAT: f64 = 32.29;
 pub const DOMAIN_MAX_LAT: f64 = 37.21;
 pub const DOMAIN_MIN_LON: f64 = -95.52;
 pub const DOMAIN_MAX_LON: f64 = -88.79;
+
+/// Extended 100–125 mile 360° forecast/contour anchor ring around Arkansas
+/// (gives border counties true 360° mesoscale smoothing and genuine outer-viewport severe/snow contours
+/// while keeping active NWS warnings strictly focused on Arkansas + 50 miles).
+pub const BORDER_RING_MIN_LAT: f64 = 31.80;
+pub const BORDER_RING_MAX_LAT: f64 = 37.80;
+pub const BORDER_RING_MIN_LON: f64 = -96.40;
+pub const BORDER_RING_MAX_LON: f64 = -88.20;
 
 pub const DEFAULT_LOCATION_ID: &str = "beebe-ar";
 
@@ -101,7 +109,7 @@ impl AppConfig {
     }
 }
 
-/// Core network of 36 Arkansas cities/towns plus 6 border-buffer stations for ASOS/domain coverage.
+/// Core network of 43 Arkansas cities/towns plus 18 border-ring anchor stations (~50–125 mi 360° coverage).
 pub fn domain_locations() -> Vec<LocationSpec> {
     vec![
         // Central Arkansas
@@ -151,13 +159,27 @@ pub fn domain_locations() -> Vec<LocationSpec> {
         loc("rogers-ar", "Rogers", "AR", "Benton", 36.3320, -94.1185, "TSA", "KROG", true, "Ozarks / NW AR"),
         loc("bentonville-ar", "Bentonville", "AR", "Benton", 36.3729, -94.2088, "TSA", "KXNA", true, "Ozarks / NW AR"),
         loc("siloam-springs-ar", "Siloam Springs", "AR", "Benton", 36.1881, -94.5405, "TSA", "KSLG", true, "Ozarks / NW AR"),
-        // 50-mile Border Buffer ASOS reference stations (used internally for point bias-correction, not plotted as dots)
-        loc("memphis-tn", "Memphis", "TN", "Shelby", 35.1495, -90.0490, "MEG", "KMEM", false, "50mi Buffer (TN)"),
-        loc("shreveport-la", "Shreveport", "LA", "Caddo", 32.5252, -93.7502, "SHV", "KSHV", false, "50mi Buffer (LA)"),
-        loc("branson-mo", "Branson", "MO", "Taney", 36.6437, -93.2185, "SGF", "KBBG", false, "50mi Buffer (MO)"),
-        loc("springfield-mo", "Springfield", "MO", "Greene", 37.2090, -93.2923, "SGF", "KSGF", false, "50mi Buffer (MO)"),
-        loc("greenville-ms", "Greenville", "MS", "Washington", 33.4101, -91.0618, "JAN", "KGLH", false, "50mi Buffer (MS)"),
-        loc("muskogee-ok", "Muskogee", "OK", "Muskogee", 35.7479, -95.3697, "TSA", "KMKO", false, "50mi Buffer (OK)"),
+        // 50–125 mile 360° Border Anchor Ring (in_arkansas: false — used for 360° mesoscale smoothing & outer-viewport contours;
+        // never included in Arkansas Max badges, Arkansas tables, or Arkansas severe headlines)
+        loc("memphis-tn", "Memphis", "TN", "Shelby", 35.1495, -90.0490, "MEG", "KMEM", false, "Border Ring (TN)"),
+        loc("shreveport-la", "Shreveport", "LA", "Caddo", 32.5252, -93.7502, "SHV", "KSHV", false, "Border Ring (LA)"),
+        loc("branson-mo", "Branson", "MO", "Taney", 36.6437, -93.2185, "SGF", "KBBG", false, "Border Ring (MO)"),
+        loc("springfield-mo", "Springfield", "MO", "Greene", 37.2090, -93.2923, "SGF", "KSGF", false, "Border Ring (MO)"),
+        loc("greenville-ms", "Greenville", "MS", "Washington", 33.4101, -91.0618, "JAN", "KGLH", false, "Border Ring (MS)"),
+        loc("muskogee-ok", "Muskogee", "OK", "Muskogee", 35.7479, -95.3697, "TSA", "KMKO", false, "Border Ring (OK)"),
+        // Outer ~100–125 mile 360° anchor ring eliminating 200+ mile border gaps on all 4 sides of Arkansas
+        loc("joplin-mo", "Joplin", "MO", "Jasper", 37.0842, -94.5133, "SGF", "KJLN", false, "Border Ring (MO)"),
+        loc("west-plains-mo", "West Plains", "MO", "Howell", 36.7281, -91.8524, "SGF", "KUNO", false, "Border Ring (MO)"),
+        loc("poplar-bluff-mo", "Poplar Bluff", "MO", "Butler", 36.7570, -90.3929, "PAH", "KPOF", false, "Border Ring (MO)"),
+        loc("cape-girardeau-mo", "Cape Girardeau", "MO", "Cape Girardeau", 37.3059, -89.5181, "PAH", "KCGI", false, "Border Ring (MO)"),
+        loc("jackson-tn", "Jackson", "TN", "Madison", 35.6145, -88.8139, "MEG", "KMKL", false, "Border Ring (TN)"),
+        loc("tupelo-ms", "Tupelo", "MS", "Lee", 34.2576, -88.7034, "MEG", "KTUP", false, "Border Ring (MS)"),
+        loc("jackson-ms", "Jackson", "MS", "Hinds", 32.2988, -90.1848, "JAN", "KJAN", false, "Border Ring (MS)"),
+        loc("monroe-la", "Monroe", "LA", "Ouachita", 32.5093, -92.1193, "SHV", "KMLU", false, "Border Ring (LA)"),
+        loc("longview-tx", "Longview", "TX", "Gregg", 32.5007, -94.7405, "SHV", "KGGG", false, "Border Ring (TX)"),
+        loc("paris-tx", "Paris", "TX", "Lamar", 33.6609, -95.5555, "FWD", "KPRX", false, "Border Ring (TX)"),
+        loc("mcalester-ok", "McAlester", "OK", "Pittsburg", 34.9334, -95.7697, "TSA", "KMLC", false, "Border Ring (OK)"),
+        loc("tulsa-ok", "Tulsa", "OK", "Tulsa", 36.1540, -95.9928, "TSA", "KTUL", false, "Border Ring (OK)"),
     ]
 }
 
@@ -206,6 +228,11 @@ pub fn find_location(id_or_query: Option<&str>) -> LocationSpec {
 pub fn point_in_domain_bbox(lat: f64, lon: f64) -> bool {
     (DOMAIN_MIN_LAT..=DOMAIN_MAX_LAT).contains(&lat)
         && (DOMAIN_MIN_LON..=DOMAIN_MAX_LON).contains(&lon)
+}
+
+pub fn point_in_extended_domain(lat: f64, lon: f64) -> bool {
+    (BORDER_RING_MIN_LAT..=BORDER_RING_MAX_LAT).contains(&lat)
+        && (BORDER_RING_MIN_LON..=BORDER_RING_MAX_LON).contains(&lon)
 }
 
 /// Finds the nearest known reference city/ASOS station in our domain for any clicked (lat, lon).

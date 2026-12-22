@@ -14,7 +14,7 @@ use axum::{
 };
 use cache::CacheStore;
 use chrono::Utc;
-use config::{domain_locations, find_location, point_in_domain_bbox, AppConfig, LocationSpec};
+use config::{domain_locations, find_location, point_in_extended_domain, AppConfig, LocationSpec};
 use models::{
     AboutResponse, AiBriefing, FailoverMeta, HomeResponse, PrecipMapResponse, SevereMapResponse,
     SeverePoint,
@@ -1139,7 +1139,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
             {
                 let d1_iso = resolve_spc_day1_base_date(&state).await.format("%Y-%m-%d").to_string();
                 for sev_day in [1u8, 2u8, 3u8] {
-                    let sev_key = format!("severe:v4:day{}:false:{}:{}", sev_day, d1_iso, dp);
+                    let sev_key = format!("severe:v5:day{}:false:{}:{}", sev_day, d1_iso, dp);
                     let has_cached = state.cache.get_fresh::<Value>(&sev_key).is_some()
                         || state.cache.get_stale::<Value>(&sev_key).is_some();
                     if !(tick_count == 0 && has_cached) {
@@ -1158,7 +1158,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 || tick_count % 12 == 3
             {
                 let d1_iso = resolve_spc_day1_base_date(&state).await.format("%Y-%m-%d").to_string();
-                let ext_key = format!("severe_extended:v5:false:{}:{}", d1_iso, dp);
+                let ext_key = format!("severe_extended:v6:false:{}:{}", d1_iso, dp);
                 let has_ext_cached = state.cache.get_fresh::<Value>(&ext_key).is_some()
                     || state.cache.get_stale::<Value>(&ext_key).is_some();
                 if !(tick_count == 0 && has_ext_cached) {
@@ -1412,10 +1412,10 @@ async fn locations_handler() -> impl IntoResponse {
         Json(json!({
             "default_id": config::DEFAULT_LOCATION_ID,
             "domain_bbox": {
-                "min_lat": config::DOMAIN_MIN_LAT,
-                "max_lat": config::DOMAIN_MAX_LAT,
-                "min_lon": config::DOMAIN_MIN_LON,
-                "max_lon": config::DOMAIN_MAX_LON,
+                "min_lat": config::BORDER_RING_MIN_LAT,
+                "max_lat": config::BORDER_RING_MAX_LAT,
+                "min_lon": config::BORDER_RING_MIN_LON,
+                "max_lon": config::BORDER_RING_MAX_LON,
             },
             "locations": domain_locations()
         })),
@@ -1456,11 +1456,11 @@ async fn home_handler(
     // Keep trusted NWS name/county during AI briefing & shared cache write (prevents prompt/cache poisoning),
     // and overlay caller-requested town label ONLY on the returned response.
     let (loc, req_name, req_county, req_lat, req_lon) = if let (Some(lat), Some(lon)) = (q.lat, q.lon) {
-        if !lat.is_finite() || !lon.is_finite() || !point_in_domain_bbox(lat, lon) {
+        if !lat.is_finite() || !lon.is_finite() || !point_in_extended_domain(lat, lon) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
-                    "error": "Selected coordinates are outside the Arkansas + 50-mile forecast domain."
+                    "error": "Selected coordinates are outside the Arkansas + 125-mile forecast domain."
                 })),
             );
         }
@@ -2593,7 +2593,7 @@ async fn build_home_forecast(
                 ens.storm_arrival.clone(),
                 ens.storm_end.clone(),
             );
-            let sev_d1_prefix = "severe:v4:day1:false:";
+            let sev_d1_prefix = "severe:v5:day1:false:";
             if let Some((mut sev_d1, sev_age)) = state
                 .cache
                 .get_latest_by_prefix_with_age::<SevereMapResponse>(sev_d1_prefix)
@@ -3450,8 +3450,8 @@ async fn severe_handler(
     let target_iso = (d1_base + chrono::Duration::days((day as i64) - 1))
         .format("%Y-%m-%d")
         .to_string();
-    let cache_key = format!("severe:v4:day{}:{}:{}:{}", day, allow_simulate_down, d1_iso, dp);
-    let prefix = format!("severe:v4:day{}:{}:{}:", day, allow_simulate_down, d1_iso);
+    let cache_key = format!("severe:v5:day{}:{}:{}:{}", day, allow_simulate_down, d1_iso, dp);
+    let prefix = format!("severe:v5:day{}:{}:{}:", day, allow_simulate_down, d1_iso);
     let latest_refs_cycle = if day <= 2 {
         state
             .cache
@@ -3554,8 +3554,8 @@ async fn severe_extended_handler(
         .await
         .format("%Y-%m-%d")
         .to_string();
-    let cache_key = format!("severe_extended:v5:{}:{}:{}", allow_simulate_down, d1_iso, dp);
-    let prefix = format!("severe_extended:v5:{}:{}:", allow_simulate_down, d1_iso);
+    let cache_key = format!("severe_extended:v6:{}:{}:{}", allow_simulate_down, d1_iso, dp);
+    let prefix = format!("severe_extended:v6:{}:{}:", allow_simulate_down, d1_iso);
     if let Some(cached) = state.cache.get_fresh::<models::SevereExtendedResponse>(&cache_key) {
         return (StatusCode::OK, Json(json!(cached)));
     }
@@ -4182,9 +4182,9 @@ async fn build_severe_extended_response(
 
     let (spc_days, euro_opt, gfs_opt, gem_opt) = tokio::join!(
         services::spc::fetch_spc_day4_8_outlooks(&state.http, &state.cfg.nws_user_agent),
-        fetch_open_meteo_9d_severe(state, "ecmwf", "severe_ext_ecmwf:v3", &lats, &lons),
-        fetch_open_meteo_9d_severe(state, "gfs", "severe_ext_gfs:v3", &lats, &lons),
-        fetch_open_meteo_9d_severe(state, "gem", "severe_ext_gem:v3", &lats, &lons),
+        fetch_open_meteo_9d_severe(state, "ecmwf", "severe_ext_ecmwf:v4", &lats, &lons),
+        fetch_open_meteo_9d_severe(state, "gfs", "severe_ext_gfs:v4", &lats, &lons),
+        fetch_open_meteo_9d_severe(state, "gem", "severe_ext_gem:v4", &lats, &lons),
     );
 
     let euro_arr = euro_opt.as_ref().and_then(|v| v.as_array()).filter(|a| a.len() >= locs.len());
@@ -4754,7 +4754,7 @@ async fn long_range_handler(
     // Keep trusted NWS-resolved name/county during AI briefing & shared cache write (prevents prompt/cache poisoning),
     // and overlay caller-requested sanitized town label ONLY on the returned response.
     let (loc, req_name, req_county, req_lat, req_lon) = if let (Some(lat), Some(lon)) = (q.lat, q.lon) {
-        if lat.is_finite() && lon.is_finite() && point_in_domain_bbox(lat, lon) {
+        if lat.is_finite() && lon.is_finite() && point_in_extended_domain(lat, lon) {
             let mut resolved = services::nws::resolve_point_location(
                 &state.http,
                 &state.cache,
@@ -4981,7 +4981,7 @@ fn extract_domain_freezing_level_ft(state: &Arc<AppState>, day: u8, date_iso: &s
         services::ensemble::om_det_cache_key(34.7465, -92.2896), // Little Rock
         services::ensemble::om_det_cache_key(35.0715, -91.8857), // Beebe / Central
         services::ensemble::om_det_cache_key(36.0626, -94.1574), // Fayetteville / NW
-        "om_spatial_severe:v4".to_string(),
+        "om_spatial_severe:v5".to_string(),
     ];
     for key in &candidate_keys {
         if let Some(raw) = state
@@ -5320,9 +5320,9 @@ async fn build_independent_day13_severe_points(
         .join(",");
 
     let (euro_opt, gfs_opt, gem_opt) = tokio::join!(
-        fetch_open_meteo_9d_severe(state, "ecmwf", "severe_ext_ecmwf:v3", &lats, &lons),
-        fetch_open_meteo_9d_severe(state, "gfs", "severe_ext_gfs:v3", &lats, &lons),
-        fetch_open_meteo_9d_severe(state, "gem", "severe_ext_gem:v3", &lats, &lons),
+        fetch_open_meteo_9d_severe(state, "ecmwf", "severe_ext_ecmwf:v4", &lats, &lons),
+        fetch_open_meteo_9d_severe(state, "gfs", "severe_ext_gfs:v4", &lats, &lons),
+        fetch_open_meteo_9d_severe(state, "gem", "severe_ext_gem:v4", &lats, &lons),
     );
 
     let euro_arr = euro_opt.as_ref().and_then(|v| v.as_array()).filter(|a| a.len() >= locs.len());

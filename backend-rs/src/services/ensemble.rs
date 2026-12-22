@@ -2182,7 +2182,7 @@ pub async fn fetch_domain_spatial_precip(
         }
     }
 
-    let raw_key = "om_spatial_precip:v5";
+    let raw_key = "om_spatial_precip:v6";
     let val: Value = if let Some(cached) = cache.get_fresh::<Value>(raw_key) {
         cached
     } else if open_meteo_in_cooldown(cache) {
@@ -2801,7 +2801,7 @@ pub async fn fetch_domain_spatial_severe(
     spc: &SpcBundle,
 ) -> Result<Vec<SeverePoint>> {
     let locs = domain_locations();
-    let raw_key = "om_spatial_severe:v4";
+    let raw_key = "om_spatial_severe:v5";
     let val: Value = if let Some(cached) = cache.get_fresh::<Value>(raw_key) {
         cached
     } else if open_meteo_in_cooldown(cache) {
