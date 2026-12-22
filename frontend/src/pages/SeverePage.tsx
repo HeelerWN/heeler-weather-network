@@ -369,18 +369,22 @@ interface FloatingMapPill {
   tag: string;
   accentHex: string;
   dashed?: boolean;
+  hatched?: boolean;
 }
 
 function addRetinaModelPill(pill: FloatingMapPill, grp: L.LayerGroup, pane = 'heelerPillPane', isNarrow = false) {
   const bStyle = pill.dashed ? 'dashed' : 'solid';
   const fontSz = isNarrow ? '9px' : '10px';
   const pad = isNarrow ? '1.5px 5px' : '2px 6px';
+  const swatchHtml = pill.hatched
+    ? `<span style="width:10px;height:8px;border-radius:2px;border:1px solid rgba(186,230,253,0.9);background:repeating-linear-gradient(-45deg,rgba(186,230,253,0.95) 0 1.5px,rgba(14,116,144,0.45) 1.5px 4px);display:inline-block;flex-shrink:0;"></span>`
+    : `<span style="width:6px;height:6px;border-radius:2px;background:${pill.accentHex};display:inline-block;flex-shrink:0;"></span>`;
   L.marker([pill.lat, pill.lon], {
     pane,
     interactive: false,
     icon: L.divIcon({
       className: 'heeler-model-pill',
-      html: `<div style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap;padding:${pad};border-radius:5px;background:rgba(9,13,22,0.92);border:1.5px ${bStyle} ${pill.accentHex};box-shadow:0 2px 6px rgba(0,0,0,0.55);color:#ffffff;font:800 ${fontSz}/1.15 system-ui,sans-serif;letter-spacing:0.01em;transform:translate(-50%,-50%);"><span style="width:6px;height:6px;border-radius:2px;background:${pill.accentHex};display:inline-block;flex-shrink:0;"></span><span>${escapeHtml(pill.tag)}</span></div>`,
+      html: `<div style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap;padding:${pad};border-radius:5px;background:rgba(9,13,22,0.92);border:1.5px ${bStyle} ${pill.accentHex};box-shadow:0 2px 6px rgba(0,0,0,0.55);color:#ffffff;font:800 ${fontSz}/1.15 system-ui,sans-serif;letter-spacing:0.01em;transform:translate(-50%,-50%);">${swatchHtml}<span>${escapeHtml(pill.tag)}</span></div>`,
       iconSize: [0, 0],
       iconAnchor: [0, 0],
     }),
@@ -616,7 +620,7 @@ function renderOfficialSpcPolygons(
 }
 
 // Renders continuous Web-Mercator area probability polygons + crisp marching-squares contour outlines
-// PLUS a separate high-zIndex Heeler Sig contour layer (`sigUrl`) so pink dash-dot never gets buried under county lines!
+// PLUS a dedicated cool ice-cyan diagonal hatching layer (`sigUrl`) for Heeler Sig (zero competing border lines!)
 function buildDay13HazardContourUrl(
   map: L.Map,
   points: SeverePoint[],
@@ -846,8 +850,9 @@ function buildDay13HazardContourUrl(
   }
   ctx.restore();
 
-  // 4. Heeler Significant Severe Intensity contour drawn onto its OWN separate high-zIndex canvas (`heelerBorderPane`)
-  //    so the electric-pink dash-dot outline sits crisply ABOVE county lines and SPC ribbons!
+  // 4. Heeler Significant Severe Intensity rendered as crisp cool ice-cyan diagonal hatching (///)
+  //    clipped strictly inside the Heeler Sig zone (and cross-hatched XXX for High Sig >= 2).
+  //    Uses interior texture ONLY (zero competing border line, zero pink clash with NWS Tier 3!).
   let sigUrl: string | null = null;
   let sigPillEntry: {
     tag: string;
@@ -862,64 +867,71 @@ function buildDay13HazardContourUrl(
     sigCanvas.height = H;
     const sctx = sigCanvas.getContext('2d');
     const lvl = 0.55;
-    const strokeHex = '#f472b6';
-    const lw = 3.0;
+    const strokeHex = '#bae6fd';
     const tag = arMaxSig >= 2 ? 'Heeler High Sig' : 'Heeler Sig';
     let drewAnySig = false;
 
     if (sctx) {
-      sctx.save();
-      sctx.lineCap = 'round';
-      sctx.lineJoin = 'round';
-      const traceSigAt = (threshold: number) => {
-        sctx.beginPath();
-        let segCount = 0;
-        for (let j = 0; j < gh - 1; j++) {
-          for (let i = 0; i < gw - 1; i++) {
-            const vTL = sigGrid[j * gw + i];
-            const vTR = sigGrid[j * gw + i + 1];
-            const vBR = sigGrid[(j + 1) * gw + i + 1];
-            const vBL = sigGrid[(j + 1) * gw + i];
-            const x0 = ((i + 0.5) / gw) * W;
-            const x1 = ((i + 1.5) / gw) * W;
-            const y0 = ((j + 0.5) / gh) * H;
-            const y1 = ((j + 1.5) / gh) * H;
+      const sImg = sctx.createImageData(W, H);
+      const sData = sImg.data;
+      const period = 16;
+      const halfP = period * 0.5;
+      for (let y = 0; y < H; y++) {
+        const fy = Math.max(0, Math.min(gh - 1.001, ((y + 0.5) / H) * gh - 0.5));
+        const y0 = Math.floor(fy);
+        const dy = fy - y0;
+        const r0 = y0 * gw;
+        const r1 = (y0 + 1) * gw;
+        for (let x = 0; x < W; x++) {
+          const fx = Math.max(0, Math.min(gw - 1.001, ((x + 0.5) / W) * gw - 0.5));
+          const x0 = Math.floor(fx);
+          const dx = fx - x0;
+          const v =
+            (sigGrid[r0 + x0] * (1 - dx) + sigGrid[r0 + x0 + 1] * dx) * (1 - dy) +
+            (sigGrid[r1 + x0] * (1 - dx) + sigGrid[r1 + x0 + 1] * dx) * dy;
+          if (v < 0.48) continue;
+          const mask = Math.max(0, Math.min(1, (v - 0.48) / 0.14));
+          if (mask <= 0.01) continue;
+          drewAnySig = true;
 
-            const seg: [number, number][] = [];
-            const t = (a: number, b: number) => (threshold - a) / (b - a);
-            if ((vTL < threshold) !== (vTR < threshold)) seg.push([x0 + t(vTL, vTR) * (x1 - x0), y0]);
-            if ((vTR < threshold) !== (vBR < threshold)) seg.push([x1, y0 + t(vTR, vBR) * (y1 - y0)]);
-            if ((vBL < threshold) !== (vBR < threshold)) seg.push([x0 + t(vBL, vBR) * (x1 - x0), y1]);
-            if ((vTL < threshold) !== (vBL < threshold)) seg.push([x0, y0 + t(vTL, vBL) * (y1 - y0)]);
+          // Primary 45° diagonal hatch (///) — crisp anti-aliased cool ice-cyan stripe with subtle dark halo
+          const d1 = Math.abs(((x + y) % period) - halfP);
+          let stripe = Math.max(0, Math.min(1, (1.85 - d1) / 0.85));
+          let halo = Math.max(0, Math.min(1, (2.95 - d1) / 1.0)) * (1 - stripe);
 
-            if (seg.length >= 2) {
-              sctx.moveTo(seg[0][0], seg[0][1]);
-              sctx.lineTo(seg[1][0], seg[1][1]);
-              segCount++;
-            }
-            if (seg.length >= 4) {
-              sctx.moveTo(seg[2][0], seg[2][1]);
-              sctx.lineTo(seg[3][0], seg[3][1]);
-              segCount++;
-            }
+          // High Sig (>= 1.45) adds perpendicular cross-hatch (\\\) for instant tier distinction
+          if (v > 1.38) {
+            const m2 = Math.max(0, Math.min(1, (v - 1.38) / 0.14));
+            const mod2 = ((x - y) % period + period) % period;
+            const d2 = Math.abs(mod2 - halfP);
+            const s2 = Math.max(0, Math.min(1, (1.75 - d2) / 0.85)) * m2;
+            const h2 = Math.max(0, Math.min(1, (2.85 - d2) / 1.0)) * m2 * (1 - s2);
+            stripe = Math.max(stripe, s2);
+            halo = Math.max(halo, h2) * (1 - stripe);
+          }
+
+          // Subtle interior ice-white tint between stripes so the hatched boundary reads cleanly without a line
+          const idx = (y * W + x) * 4;
+          if (stripe > 0.02) {
+            sData[idx] = 205;
+            sData[idx + 1] = 238;
+            sData[idx + 2] = 255;
+            sData[idx + 3] = Math.round(mask * (22 + 178 * stripe));
+          } else if (halo > 0.02) {
+            sData[idx] = 12;
+            sData[idx + 1] = 20;
+            sData[idx + 2] = 36;
+            sData[idx + 3] = Math.round(mask * (18 + 68 * halo));
+          } else {
+            sData[idx] = 186;
+            sData[idx + 1] = 230;
+            sData[idx + 2] = 253;
+            sData[idx + 3] = Math.round(mask * 22);
           }
         }
-        sctx.stroke();
-        return segCount;
-      };
-
-      sctx.setLineDash([10, 5, 2, 5]);
-      sctx.strokeStyle = 'rgba(9, 13, 22, 0.92)';
-      sctx.lineWidth = lw + 2.4;
-      if (traceSigAt(lvl) > 0) drewAnySig = true;
-
-      sctx.strokeStyle = strokeHex;
-      sctx.lineWidth = lw;
-      traceSigAt(lvl);
-      sctx.setLineDash([]);
-      sctx.restore();
-
+      }
       if (drewAnySig) {
+        sctx.putImageData(sImg, 0, 0);
         sigUrl = sigCanvas.toDataURL('image/png');
       }
     }
@@ -996,7 +1008,7 @@ function buildDay13HazardContourUrl(
         lon: placed.anchor[1],
         tag: sigPillEntry.tag,
         accentHex: sigPillEntry.strokeHex,
-        dashed: true,
+        hatched: true,
       });
     }
   }
@@ -1080,7 +1092,7 @@ function renderSevereHazard(
   const isNarrow = map.getSize().x < 460;
   const sharedBoxes: PixelBox[] = [];
 
-  // 1. Continuous Heeler cool-spectrum probability polygons on heelerPane + crisp pink Heeler Sig on heelerBorderPane!
+  // 1. Continuous Heeler cool-spectrum probability polygons + cool diagonal hatching (Heeler Sig) on heelerPane!
   const hazardOverlay = showHeeler
     ? buildDay13HazardContourUrl(map, points, contourHazard, sharedBoxes)
     : null;
@@ -1092,8 +1104,8 @@ function renderSevereHazard(
     }).addTo(grp);
     if (hazardOverlay.sigUrl) {
       L.imageOverlay(hazardOverlay.sigUrl, overlayBounds, {
-        pane: 'heelerBorderPane',
-        opacity: 0.98,
+        pane: 'heelerPane',
+        opacity: 0.96,
         interactive: false,
       }).addTo(grp);
     }
@@ -1787,11 +1799,15 @@ export function SeverePage({
         )}
         {compareMode !== 'spc' && (
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-slate-600 dark:text-slate-300">
-            <span className="inline-flex items-center px-1.5 py-1 rounded bg-slate-900 border border-slate-700/80 shrink-0">
-              <span className="w-4 h-0 border-t-2 border-dashed inline-block shrink-0" style={{ borderColor: '#f472b6' }} />
-            </span>
+            <span
+              className="w-5 h-3.5 rounded-sm border border-sky-200/80 inline-block shrink-0"
+              style={{
+                background:
+                  'repeating-linear-gradient(-45deg, rgba(186,230,253,0.92) 0 2px, rgba(14,116,144,0.42) 2px 5.5px)',
+              }}
+            />
             <span>
-              <strong className="text-pink-600 dark:text-pink-300">Pink Dash-Dot Outline (Heeler Sig):</strong>{' '}
+              <strong className="text-sky-700 dark:text-sky-200">Hatched Area (Heeler Sig):</strong>{' '}
               {isTornado
                 ? 'Heeler stronger-storm zone — higher chance of stronger EF2+ tornadoes.'
                 : isWind

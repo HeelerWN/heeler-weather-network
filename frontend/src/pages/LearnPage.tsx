@@ -947,7 +947,7 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'Heeler Sig (Stronger-Storm Zone)',
     tag: 'Severe',
     definition:
-      'Shown as an electric-pink dash-dot outline on Severe maps and a "Sig" badge on town cards, Heeler Sig highlights where Arkansas Severe ML v4 detects elevated potential for high-end hazards — EF2+ tornadoes, 75+ mph wind gusts, or 2"+ hail (plus nocturnal MRMS-trained mesocyclone/SHERBS3 forcing) — independently of the 0–5 probability level.',
+      'Shown as cool ice-cyan diagonal hatching (///) inside the Heeler shaded fill on Severe maps and a "Sig" badge on town cards, Heeler Sig highlights where Arkansas Severe ML v4 detects elevated potential for high-end hazards — EF2+ tornadoes, 75+ mph wind gusts, or 2"+ hail (plus nocturnal MRMS-trained mesocyclone/SHERBS3 forcing) — independently of the 0–5 probability level.',
   },
   {
     term: 'High-End Scenario (p90 / 1-in-10)',
@@ -2016,7 +2016,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
               Our Day 1–3 &amp; Day 4–8 severe probabilities, <strong>0–5 Risk Levels</strong> (aligned apples-to-apples with
-              March 2026 NOAA SPC CIG1–3 &amp; 75%/90% wind tiers), and pink dash-dot <strong>Heeler Sig</strong> contours
+              March 2026 NOAA SPC CIG1–3 &amp; 75%/90% wind tiers), and cool hatched <strong>Heeler Sig</strong> zones
               are powered by our <strong>population-debiased 5-window diurnal + nocturnal 06Z/09Z HRRR + 4-year MRMS Radar Severe ML v4</strong>{' '}
               (9/9 heads promoted on unseen 2025 AR weather: <strong>0.973 Tornado · 0.986 EF2+ Sig Tornado · 0.915 Wind · 0.945 ≥75 mph Sig Wind · 0.931 LSR Hail · 0.969 LSR ≥2&quot; Sig Hail · 0.922 Mesocyclone · 0.923 Combined</strong>)
               plus our dedicated <strong>Operational GEFS v12 Days 4–8 ML</strong> (unseen 2025 AUC <strong>0.852 / LSR 0.870 / BSS +0.127</strong>),

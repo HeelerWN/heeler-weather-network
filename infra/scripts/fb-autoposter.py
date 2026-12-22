@@ -1170,8 +1170,9 @@ def draw_heeler_sig_contour(
     sig_samples: list[tuple[float, float, float]],
     threshold: float = 0.55,
 ) -> bool:
-    """Render Heeler Sig stronger-storm boundary as a crisp electric-pink dash-dot outline
-    (matching SeverePage.tsx's exact IDW >= 0.55 contour)."""
+    """Render Heeler Sig stronger-storm zone as cool ice-cyan diagonal hatching (///)
+    clipped strictly inside the Heeler fill (plus XXX cross-hatch for High Sig >= 2),
+    keeping zero competing outlines against Official NWS SPC dashed/dotted borders."""
     valid = [(lon, lat, float(val or 0.0)) for lon, lat, val in sig_samples if val is not None]
     if not valid or max(v for _, _, v in valid) < 1.0:
         return False
@@ -1216,33 +1217,50 @@ def draw_heeler_sig_contour(
     else:
         w = 1.0 / ((d2_raw + 160.0) ** 1.45)
         grid_lo = (np.sum(w * vals[None, None, :], axis=2) / np.sum(w, axis=2)).astype(np.float32)
-    if float(np.max(grid_lo)) < threshold:
+    if float(np.max(grid_lo)) < 0.48:
         return False
 
-    ss = 2
-    stroke_hi = Image.new("RGBA", (W * ss, H * ss), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(stroke_hi)
-    scale_x = (W * ss) / max(1, gw - 1)
-    scale_y = (H * ss) / max(1, gh - 1)
-
-    segs = _marching_squares_segments(grid_lo, threshold, scale_x, scale_y)
-    chains = _stitch_segments_to_polylines(segs)
-    if not chains:
+    # Upsample sig field to exact pixel resolution for smooth anti-aliased hatched zone edges
+    grid = np.array(
+        Image.fromarray(grid_lo, mode="F").resize((W, H), Image.Resampling.BICUBIC),
+        dtype=np.float32,
+    )
+    mask = np.clip((grid - 0.48) / 0.14, 0.0, 1.0)
+    if float(np.max(mask)) <= 0.01:
         return False
 
-    for chain in chains:
-        draw_styled_polyline(
-            sd,
-            chain,
-            color=(244, 114, 182, 255),  # #f472b6 electric pink
-            width=int(round(3.0 * ss)),
-            pattern=[16.0 * ss, 7.0 * ss, 3.5 * ss, 7.0 * ss],  # crisp dash-dot
-            halo_color=(10, 16, 30, 235),
-            halo_extra=int(round(2.6 * ss)),
-        )
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    period = 14.0
+    half_p = period * 0.5
+    d1 = np.abs(np.mod(xx + yy, period) - half_p)
+    stripe = np.clip((1.65 - d1) / 0.75, 0.0, 1.0)
+    halo = np.clip((2.70 - d1) / 0.90, 0.0, 1.0) * (1.0 - stripe)
 
-    stroke_img = stroke_hi.resize((W, H), Image.Resampling.LANCZOS)
-    overlay.alpha_composite(stroke_img, dest=(x0, y0))
+    # High Sig (>= 1.45) adds perpendicular cross-hatch (\\\)
+    m2 = np.clip((grid - 1.38) / 0.14, 0.0, 1.0)
+    if float(np.max(m2)) > 0.01:
+        d2 = np.abs(np.mod(xx - yy, period) - half_p)
+        s2 = np.clip((1.55 - d2) / 0.75, 0.0, 1.0) * m2
+        h2 = np.clip((2.60 - d2) / 0.90, 0.0, 1.0) * m2 * (1.0 - s2)
+        stripe = np.maximum(stripe, s2)
+        halo = np.maximum(halo, h2) * (1.0 - stripe)
+
+    out_r = np.where(stripe > 0.02, 205.0, np.where(halo > 0.02, 12.0, 186.0))
+    out_g = np.where(stripe > 0.02, 238.0, np.where(halo > 0.02, 20.0, 230.0))
+    out_b = np.where(stripe > 0.02, 255.0, np.where(halo > 0.02, 36.0, 253.0))
+    out_a = mask * np.where(stripe > 0.02, 22.0 + 178.0 * stripe, np.where(halo > 0.02, 18.0 + 68.0 * halo, 22.0))
+
+    rgba = np.stack(
+        [
+            np.clip(out_r, 0, 255).astype(np.uint8),
+            np.clip(out_g, 0, 255).astype(np.uint8),
+            np.clip(out_b, 0, 255).astype(np.uint8),
+            np.clip(out_a, 0, 255).astype(np.uint8),
+        ],
+        axis=-1,
+    )
+    hatch_img = Image.fromarray(rgba, mode="RGBA")
+    overlay.alpha_composite(hatch_img, dest=(x0, y0))
     return True
 
 
@@ -1412,7 +1430,7 @@ def draw_map_legend(
         col = it[0]
         label = clean_glyphs(str(it[1]))
         style = str(it[2]) if len(it) >= 3 else "fill"
-        sw = 22 if style != "fill" else 14
+        sw = 16 if style == "hatch" else (22 if style != "fill" else 14)
         bb = d.textbbox((0, 0), label, font=f)
         item_w = sw + 5 + (bb[2] - bb[0]) + 14
         norm_items.append((col, label, style, item_w))
@@ -1453,6 +1471,11 @@ def draw_map_legend(
                 d.line([(cur_x, mid_y), (cur_x + 10, mid_y)], fill=(*col, 255), width=3)
                 d.ellipse((cur_x + 14, mid_y - 2, cur_x + 18, mid_y + 2), fill=(*col, 255))
                 tx = cur_x + 24
+            elif style == "hatch":
+                d.rounded_rectangle((cur_x, cy + 3, cur_x + 14, cy + 15), radius=3, fill=(14, 116, 144, 150), outline=(*col, 235), width=1)
+                d.line([(cur_x + 2, cy + 13), (cur_x + 8, cy + 5)], fill=(*col, 255), width=2)
+                d.line([(cur_x + 7, cy + 13), (cur_x + 13, cy + 5)], fill=(*col, 255), width=2)
+                tx = cur_x + 19
             elif style == "dotted":
                 for ox in (2, 9, 16):
                     d.ellipse((cur_x + ox - 2, mid_y - 2, cur_x + ox + 2, mid_y + 2), fill=(*col, 255))
@@ -1639,8 +1662,8 @@ def render_severe_graphic(
                     if spc_lvl >= 1
                     else f"Hlr {hlr_lvl}/5 {sig_lbl} · {top}%"
                 )
-                vcol = (249, 168, 212)  # bright pink
-                bcol = (244, 114, 182, 240)
+                vcol = (186, 230, 253)  # bright ice-cyan
+                bcol = (56, 189, 248, 240)
             elif spc_lvl >= 1 and not is_day3:
                 val = f"NWS {spc_lvl}/5 · Hlr {hlr_lvl}/5"
                 vcol = (254, 240, 138) if max(spc_lvl, hlr_lvl) >= 2 else ((125, 211, 252) if hlr_lvl >= 1 else (134, 239, 172))
@@ -1665,7 +1688,7 @@ def render_severe_graphic(
     if drew_spc:
         legend_items.append(((250, 204, 21), "Official NWS SPC", "dashed"))
     if drew_heeler_sig:
-        legend_items.append(((244, 114, 182), "Heeler Sig (Stronger Storms)", "dashdot"))
+        legend_items.append(((186, 230, 253), "Heeler Sig (Hatched)", "hatch"))
     if drew_cig:
         legend_items.append(((248, 250, 252), "NWS Stronger-Storm Zone", "dotted"))
     if legend_items:
@@ -1730,10 +1753,10 @@ def render_severe_graphic(
         # Box 2: Heeler Severe ML v4 (0-5 Level + Sig + Peaks + 3km REFS)
         h_y0 = 168 + nws_h + 8
         h_h = 84 if (not is_day3 and uh75_peak >= 10) else 68
-        h_outline = (244, 114, 182) if max_hlr_sig >= 1 else (99, 102, 241)
+        h_outline = (56, 189, 248) if max_hlr_sig >= 1 else (99, 102, 241)
         d.rounded_rectangle((788, h_y0, 1140, h_y0 + h_h), radius=8, fill=(20, 26, 52), outline=h_outline, width=1)
         hlr_title = f"Heeler Model: {heeler_level_label(max_hlr_lvl, max_hlr_sig, short=False)}"
-        hlr_title_col = (249, 168, 212) if max_hlr_sig >= 1 else (165, 180, 252)
+        hlr_title_col = (186, 230, 253) if max_hlr_sig >= 1 else (165, 180, 252)
         d.text((800, h_y0 + 7), fit_single_line(d, hlr_title, load_font(14, bold=True), 328), fill=hlr_title_col, font=load_font(14, bold=True))
         if is_day3:
             d.text((800, h_y0 + 28), f"Combined Severe Peak: {max_wnd}%", fill=(248, 250, 252), font=load_font(15, bold=True))
@@ -1744,7 +1767,7 @@ def render_severe_graphic(
                 top_c = refs.get("top_city")
                 refs_txt = f"3 km Storm Sim: {uh75_peak}% rotating storms" + (f" (near {top_c})" if top_c else "")
                 d.text((800, h_y0 + 49), fit_single_line(d, refs_txt, load_font(12, bold=True), 328), fill=(125, 211, 252), font=load_font(12, bold=True))
-                d.text((800, h_y0 + 65), "% = chance within 25 miles · Pink = Heeler Sig", fill=(148, 163, 184), font=load_font(11, bold=False))
+                d.text((800, h_y0 + 65), "% = chance within 25 miles · Hatched = Heeler Sig", fill=(148, 163, 184), font=load_font(11, bold=False))
             else:
                 d.text((800, h_y0 + 49), "% = chance of severe weather within 25 miles", fill=(148, 163, 184), font=load_font(12, bold=False))
 
@@ -2561,7 +2584,7 @@ def build_severe_post(
             if hil_sig_n:
                 sig_bits.append(f"2+ inch hail ({hil_sig_n} towns)")
             if sig_bits:
-                prob_line += "\nHeeler Sig Stronger-Storm Zone Active (pink dash-dot outline on map): " + ", ".join(sig_bits)
+                prob_line += "\nHeeler Sig Stronger-Storm Zone Active (cool hatched area on map): " + ", ".join(sig_bits)
 
         extra_lines = []
         storm_env = payload.get("storm_environment") or {}
