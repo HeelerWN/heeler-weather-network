@@ -2339,8 +2339,8 @@ def build_morning_post() -> tuple[str, Path]:
 
 
 def _active_convective_base_date() -> dt.date:
-    """Exact SPC convective day anchor (rolls cleanly at 10:00 UTC = 4 AM CST / 5 AM CDT)."""
-    return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=10)).date()
+    """Exact SPC convective day anchor (rolls cleanly at 06:00 UTC = midnight CST, matching NOAA SPC & Rust backend)."""
+    return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=6)).date()
 
 
 def _severe_has_sig_zone(payload_c: dict[str, Any]) -> bool:
