@@ -719,7 +719,7 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'AI Future Radar (0–2 Hr Storm Nowcast)',
     tag: 'Radar',
     definition:
-      'Heeler Weather Network’s proprietary Phase 3 v3 3-model multi-sensor deep-learning storm tracker ensemble trained on 42 real Arkansas severe outbreaks. It fuses live 1 km NOAA MRMS radar with GOES-19 Band 13 IR cloud tops and GLM total lightning to project storms forward in 15-minute steps (+15m to +120m) along curved trajectories.',
+      'Heeler Weather Network’s proprietary Phase 3 v4 3-model multi-sensor deep-learning storm tracker ensemble trained on 90 multi-season Arkansas severe, flood & winter storm days (5,025 training sequences). It fuses live 1 km NOAA MRMS radar with GOES-19 Band 13 IR cloud tops and GLM total lightning to project storms forward in 15-minute steps (+15m to +120m) along curved trajectories.',
   },
   {
     term: 'AQI (Air Quality Index)',
@@ -734,10 +734,10 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'A deep southward plunge of frigid polar air dropping Arkansas temperatures well below freezing. A Hard Freeze (28°F or colder for several hours) kills tender vegetation and can burst exposed outdoor faucets and uninsulated pipes.',
   },
   {
-    term: 'Arkansas Severe ML v4 & Operational GEFS Days 4–8 ML',
+    term: 'Arkansas Severe ML v5 & 26-Year GEFS v12 Days 4–8 ML',
     tag: 'Severe',
     definition:
-      'Heeler’s custom population-debiased LightGBM severe storm suite trained on 62,823 5-window diurnal + nocturnal (06Z/09Z) Arkansas station-days verified against both official NOAA SPC storm reports and 4-year AWS S3 MRMS 24h MESH (≥32/50.8 mm) & convective-gated 0–2 km RotationTrack (9/9 heads promoted including ≥2" Sig Hail & Mesocyclone), paired with a dedicated 249,357-row Operational GEFS v12 Days 4–8 severe ML model.',
+      'Heeler’s custom population-debiased LightGBM severe storm suite trained across the full 5-year HRRR v4 era (78,518 5-window diurnal + nocturnal 06Z/09Z Arkansas station-days, 2021–2025) verified against both official NOAA SPC storm reports and AWS S3 MRMS 24h MESH (≥32/50.8 mm) & convective-gated 0–2 km RotationTrack (9/9 heads promoted including EF2+ Sig Tornado 0.988 AUC & ≥2" Sig Hail 0.953 AUC), paired with a dedicated 26-Year (2000–2025) Frozen-Physics GEFS v12 Days 4–8 severe ML model (442,255 train rows; unseen 2025 AUC 0.862 / LSR 0.880 / BSS +0.149).',
   },
   {
     term: 'ASOS / METAR',
@@ -947,7 +947,7 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'Heeler Sig (Stronger-Storm Zone)',
     tag: 'Severe',
     definition:
-      'Shown as cool ice-cyan diagonal hatching (///) inside the Heeler shaded fill on Severe maps and a "Sig" badge on town cards, Heeler Sig highlights where Arkansas Severe ML v4 detects elevated potential for high-end hazards — EF2+ tornadoes, 75+ mph wind gusts, or 2"+ hail (plus nocturnal MRMS-trained mesocyclone/SHERBS3 forcing) — independently of the 0–5 probability level.',
+      'Shown as cool ice-cyan diagonal hatching (///) inside the Heeler shaded fill on Severe maps and a "Sig" badge on town cards, Heeler Sig highlights where Arkansas Severe ML v5 detects elevated potential for high-end hazards — EF2+ tornadoes, 75+ mph wind gusts, or 2"+ hail (plus nocturnal MRMS-trained mesocyclone/SHERBS3 forcing) — independently of the 0–5 probability level.',
   },
   {
     term: 'High-End Scenario (p90 / 1-in-10)',
@@ -1028,10 +1028,10 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'The compass direction and constellation where meteors appear to stream from. Heeler scans 15-minute dark-sky intervals (sun below −9°) to compute each shower’s best Arkansas Central Time viewing window accounting for radiant elevation and moonlight.',
   },
   {
-    term: 'ML-MOS v5.1 (Seasonal Mondrian CQR-r + Online ACI)',
+    term: 'ML-MOS v6 (20-Yr Winter Ice + Modern 28-St + Mondrian CQR-r + ACI)',
     tag: 'Forecast',
     definition:
-      'Heeler Weather Network’s custom 4-year Arkansas LightGBM bias-correction & 4-season Mondrian Scaled CQR-r quantile uncertainty engine trained on 321,141 hourly Arkansas METARs and 1 km USGS terrain data with live 21-day Adaptive Conformal Inference (ACI). It sharpens daily High/Low temperatures (including ≥92°F heat & ≤28°F hard-freeze tails), preserves true asymmetric p10/p90 freeze/heat intervals, refines hourly temps/dewpoints/gusts, and improves Arkansas winter freezing-rain/sleet/snow classification.',
+      'Heeler Weather Network’s hybrid multi-horizon Arkansas LightGBM calibration & 4-season Mondrian Scaled CQR-r uncertainty engine: trained on modern 2022–2026 precision ASOS & 28-station Arkansas METARs + 1 km USGS terrain data (zero NWP drift) plus 20 full Arkansas winters (2006–2026, 8,542 verified ASOS ice/snow obs) with live 21-day Adaptive Conformal Inference (ACI). Sharpens daily High/Low temperatures (2.29°F High / 2.88°F Low), preserves calibrated p10/p90 bands (80.0% DJF Low coverage), refines hourly temps/dewpoints/gusts, and cuts Arkansas winter freezing-rain vs. snow Brier error by 17% (0.069).',
   },
   {
     term: 'Moon Phase & Illumination (%)',
@@ -1961,15 +1961,15 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
           </div>
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              2. Quantile, Hourly &amp; Winter P-Type ML-MOS v5.1 (Seasonal Mondrian CQR-r + ACI)
+              2. Hybrid Multi-Horizon ML-MOS v6 (20-Yr Winter Ice + Modern 28-St + ACI)
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
-              Trained on 4 years (321,141 observations) of Arkansas METARs + 1 km terrain Cold-Drainage data with a 30-day
-              automatic holdout-gated retrainer, 4-season Mondrian Scaled CQR-r calibration, and live 21-day online Adaptive
-              Conformal Inference (ACI), ML-MOS v5.1 corrects systematic model bias across daily High/Low (including ≥92°F heat
-              &amp; ≤28°F hard-freeze tails), preserves asymmetric p10/p90 ranges (81.4% High / 78.9% DJF Low coverage), refines
-              hourly temps/dewpoints/gusts, and pairs pressure-aware Birk wet-bulb physics with direct ECMWF 925/850/700 hPa
-              warm-nose &amp; −10°C ice-nucleation profiles for Arkansas winter transitions.
+              Scientifically matched horizons: modern 4-year (2022–2026) precision ASOS &amp; 28-station Arkansas METARs + 1 km
+              terrain Cold-Drainage data (zero NWP drift) paired with 20 full Arkansas winters (2006–2026, 8,542 verified ASOS
+              ice/snow obs), 4-season Mondrian Scaled CQR-r calibration, and live 21-day online Adaptive Conformal Inference
+              (ACI). ML-MOS v6 corrects daily High/Low bias (2.29°F High / 2.88°F Low, ≥92°F heat &amp; ≤28°F hard-freeze tails),
+              preserves calibrated p10/p90 ranges (81.9% High / 80.0% DJF Low coverage), refines hourly temps/dewpoints/gusts,
+              and slashes winter freezing-rain vs. snow Brier error by 17% (0.069) alongside direct ECMWF warm-nose profiles.
             </p>
           </div>
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
@@ -2012,14 +2012,14 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
           </div>
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-1.5">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              6. MRMS-Hybrid Severe ML v4, Operational GEFS Days 4–8 ML &amp; Dual-Pol 3D Updrafts
+              6. 5-Yr HRRR-v4 Severe ML v5, 26-Yr GEFS v12 Days 4–8 ML &amp; Dual-Pol 3D Updrafts
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
               Our Day 1–3 &amp; Day 4–8 severe probabilities, <strong>0–5 Risk Levels</strong> (aligned apples-to-apples with
-              March 2026 NOAA SPC CIG1–3 &amp; 75%/90% wind tiers), and cool hatched <strong>Heeler Sig</strong> zones
-              are powered by our <strong>population-debiased 5-window diurnal + nocturnal 06Z/09Z HRRR + 4-year MRMS Radar Severe ML v4</strong>{' '}
-              (9/9 heads promoted on unseen 2025 AR weather: <strong>0.973 Tornado · 0.986 EF2+ Sig Tornado · 0.915 Wind · 0.945 ≥75 mph Sig Wind · 0.931 LSR Hail · 0.969 LSR ≥2&quot; Sig Hail · 0.922 Mesocyclone · 0.923 Combined</strong>)
-              plus our dedicated <strong>Operational GEFS v12 Days 4–8 ML</strong> (unseen 2025 AUC <strong>0.852 / LSR 0.870 / BSS +0.127</strong>),
+              March 2026 NOAA SPC CIG1–3 &amp; 75%/90% wind tiers), and cool ice-cyan hatched <strong>Heeler Sig</strong> zones
+              are powered by our <strong>population-debiased 5-year HRRR v4 (2021–2025) diurnal + nocturnal 06Z/09Z + MRMS Radar Severe ML v5</strong>{' '}
+              (9/9 heads promoted on unseen 2025 AR weather: <strong>0.973 Tornado · 0.988 EF2+ Sig Tornado · 0.915 Wind · 0.945 ≥75 mph Sig Wind · 0.923 Hail [BSS +0.125] · 0.953 ≥2&quot; Sig Hail [BSS +0.064] · 0.922 Mesocyclone · 0.923 Combined [BSS +0.217]</strong>)
+              plus our dedicated <strong>26-Year Frozen-Physics GEFS v12 Days 4–8 ML</strong> (2000–2025; unseen 2025 AUC <strong>0.862 / LSR 0.880 / Rural 0.866 / BSS +0.149</strong>),
               fused with exact 0–3 km <strong>SHERBS3 + MOSH</strong> forcing, live 2-min <strong>ProbSevere v3</strong>, 3 km REFS,
               Dual-Pol <strong>3D ZDR Column Depth</strong> &amp; <strong>R(A) Rain Rate</strong>, and nightly verification across <strong>32 Arkansas ASOS/AWOS hubs</strong>.
             </p>
