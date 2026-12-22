@@ -127,7 +127,7 @@ export function AiFutureRadarPanel({
       const cb = onSelectPointRef.current;
       if (!cb) return;
       const { lat, lng } = e.latlng;
-      if (lat >= 32.29 && lat <= 37.21 && lng >= -95.52 && lng <= -88.79) {
+      if (lat >= 31.80 && lat <= 37.80 && lng >= -96.40 && lng <= -88.20) {
         cb(lat, lng);
       }
     });
@@ -187,7 +187,7 @@ export function AiFutureRadarPanel({
     if (domainGeo.domain?.features?.length) {
       L.geoJSON(domainGeo.domain as GeoJSON.GeoJsonObject, {
         style: (feat) => {
-          const isBuffer = feat?.properties?.id === 'ar_50mi_buffer';
+          const isBuffer = feat?.properties?.id === 'ar_20mi_buffer' || feat?.properties?.id === 'ar_50mi_buffer';
           if (isBuffer) {
             return {
               color: darkMode ? '#38bdf8' : '#0284c7',

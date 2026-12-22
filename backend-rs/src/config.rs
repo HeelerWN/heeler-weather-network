@@ -1,15 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::env;
 
-/// Geographic bounding box for Arkansas + exact 50-mile alert/warning buffer in all directions.
-pub const DOMAIN_MIN_LAT: f64 = 32.29;
-pub const DOMAIN_MAX_LAT: f64 = 37.21;
-pub const DOMAIN_MIN_LON: f64 = -95.52;
-pub const DOMAIN_MAX_LON: f64 = -88.79;
+/// Geographic bounding box for Arkansas + exact 20-mile active warning/border buffer in all directions.
+pub const DOMAIN_MIN_LAT: f64 = 32.7145;
+pub const DOMAIN_MAX_LAT: f64 = 36.7890;
+pub const DOMAIN_MIN_LON: f64 = -94.9693;
+pub const DOMAIN_MAX_LON: f64 = -89.3351;
 
 /// Extended 100–125 mile 360° forecast/contour anchor ring around Arkansas
 /// (gives border counties true 360° mesoscale smoothing and genuine outer-viewport severe/snow contours
-/// while keeping active NWS warnings strictly focused on Arkansas + 50 miles).
+/// while keeping active NWS warnings strictly focused on Arkansas + 20 miles).
 pub const BORDER_RING_MIN_LAT: f64 = 31.80;
 pub const BORDER_RING_MAX_LAT: f64 = 37.80;
 pub const BORDER_RING_MIN_LON: f64 = -96.40;

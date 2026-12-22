@@ -21,7 +21,7 @@ const QUICK_AR_HUBS: ArPlaceEntry[] = [
 ];
 
 const FAV_STORAGE_KEY = 'heeler_favorite_places_v1';
-const DOMAIN_BOUNDS = { minLat: 32.29, maxLat: 37.21, minLon: -95.52, maxLon: -88.79 };
+const DOMAIN_BOUNDS = { minLat: 31.80, maxLat: 37.80, minLon: -96.40, maxLon: -88.20 };
 
 interface FavoritePlace {
   key: string;
@@ -242,7 +242,7 @@ export function LocationSearch({
           setOpen(false);
           onSelectCoords(latitude, longitude);
         } else {
-          setGeoMsg('Your GPS location is outside the Arkansas + 50-mile coverage area.');
+          setGeoMsg('Your GPS location is outside the Arkansas forecast coverage area.');
           setOpen(true);
         }
       },
@@ -302,7 +302,7 @@ export function LocationSearch({
         type="button"
         onClick={handleUseMyLocation}
         disabled={geoBusy}
-        title="Use my current GPS location (Arkansas + 50-mile coverage)"
+        title="Use my current GPS location (Arkansas & border coverage)"
         aria-label="Use my location"
         className={`inline-flex items-center gap-1 rounded-xl border border-[#ddd6c8] dark:border-[#343841] bg-[#f3efe6] dark:bg-[#22252b] hover:border-[#2c6e91] dark:hover:border-[#82b8d9] text-[#2c2925] dark:text-[#e6e2da] font-semibold transition cursor-pointer disabled:opacity-50 ${
           isPhone ? 'p-1.5' : 'px-2.5 py-1.5 text-xs'

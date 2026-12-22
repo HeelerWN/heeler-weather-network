@@ -16,6 +16,106 @@ use serde_json::Value;
 use std::sync::OnceLock;
 
 const AR_COUNTIES_GEOJSON: &str = include_str!("../../data/ar_counties.geojson");
+const AR_DOMAIN_GEOJSON: &str = include_str!("../../data/ar_domain.geojson");
+
+static AR_20MI_BUFFER_RING: OnceLock<Vec<(f64, f64)>> = OnceLock::new();
+static AR_STATE_RING: OnceLock<Vec<(f64, f64)>> = OnceLock::new();
+
+fn parse_domain_ring(feature_id: &str) -> Vec<(f64, f64)> {
+    let Ok(val) = serde_json::from_str::<Value>(AR_DOMAIN_GEOJSON) else {
+        return Vec::new();
+    };
+    let Some(feats) = val.get("features").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    for f in feats {
+        if f.pointer("/properties/id").and_then(|v| v.as_str()) == Some(feature_id) {
+            if let Some(ext) = f
+                .pointer("/geometry/coordinates/0")
+                .and_then(|v| v.as_array())
+            {
+                return ext
+                    .iter()
+                    .filter_map(|pt| {
+                        let a = pt.as_array()?;
+                        Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+                    })
+                    .collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn ar_20mi_buffer_ring() -> &'static [(f64, f64)] {
+    AR_20MI_BUFFER_RING.get_or_init(|| parse_domain_ring("ar_20mi_buffer"))
+}
+
+fn ar_state_ring() -> &'static [(f64, f64)] {
+    AR_STATE_RING.get_or_init(|| parse_domain_ring("ar_state"))
+}
+
+/// Exact geometric test: returns true iff `(lat, lon)` lies inside Arkansas or within
+/// 20.0 miles of the actual Arkansas state border polygon (`ar_20mi_buffer`).
+pub fn point_in_ar_20mi_warning_buffer(lat: f64, lon: f64) -> bool {
+    if !point_in_domain_bbox(lat, lon) {
+        return false;
+    }
+    let ring = ar_20mi_buffer_ring();
+    if ring.len() >= 3 {
+        point_in_ring(lon, lat, ring)
+    } else {
+        true
+    }
+}
+
+/// Immediately adjacent out-of-state counties physically touching the Arkansas state border (0 mi),
+/// used strictly for non-polygon (`geometry: null`) county/zone Watches & Advisories so border
+/// warnings that may carry into Arkansas appear without pulling distant counties 40–150 mi away.
+const BORDER_TOUCHING_UGCS: &[&str] = &[
+    // Louisiana parishes touching AR
+    "LAC015", "LAC017", "LAC027", "LAC035", "LAC067", "LAC111", "LAC119", "LAC123",
+    // Missouri counties touching AR
+    "MOC009", "MOC023", "MOC069", "MOC091", "MOC119", "MOC149", "MOC153", "MOC155", "MOC181", "MOC209", "MOC213",
+    // Mississippi counties touching AR
+    "MSC011", "MSC027", "MSC033", "MSC055", "MSC143", "MSC151",
+    // Oklahoma counties touching AR
+    "OKC001", "OKC041", "OKC079", "OKC089", "OKC135",
+    // Tennessee counties touching AR
+    "TNC045", "TNC097", "TNC157", "TNC167",
+    // Texas counties touching AR
+    "TXC037", "TXC067",
+];
+
+const BORDER_TOUCHING_NAMES: &[(&str, &str)] = &[
+    ("Bossier", "LA"), ("Caddo", "LA"), ("Claiborne", "LA"), ("East Carroll", "LA"),
+    ("Morehouse", "LA"), ("Union", "LA"), ("Webster", "LA"), ("West Carroll", "LA"),
+    ("Barry", "MO"), ("Butler", "MO"), ("Dunklin", "MO"), ("Howell", "MO"),
+    ("McDonald", "MO"), ("Oregon", "MO"), ("Ozark", "MO"), ("Pemiscot", "MO"),
+    ("Ripley", "MO"), ("Stone", "MO"), ("Taney", "MO"),
+    ("Bolivar", "MS"), ("Coahoma", "MS"), ("DeSoto", "MS"), ("Issaquena", "MS"),
+    ("Tunica", "MS"), ("Washington", "MS"),
+    ("Adair", "OK"), ("Delaware", "OK"), ("Le Flore", "OK"), ("McCurtain", "OK"), ("Sequoyah", "OK"),
+    ("Dyer", "TN"), ("Lauderdale", "TN"), ("Shelby", "TN"), ("Tipton", "TN"),
+    ("Bowie", "TX"), ("Cass", "TX"),
+];
+
+fn matches_border_touching_county(area_desc: &str, ugc_codes: &[String]) -> bool {
+    if ugc_codes
+        .iter()
+        .any(|u| BORDER_TOUCHING_UGCS.iter().any(|b| u.eq_ignore_ascii_case(b)))
+    {
+        return true;
+    }
+    let area_lc = area_desc.to_lowercase();
+    BORDER_TOUCHING_NAMES.iter().any(|(name, st)| {
+        let n_lc = name.to_lowercase();
+        let st_lc = st.to_lowercase();
+        area_lc.contains(&format!("{}, {}", n_lc, st_lc))
+            || area_lc.contains(&format!("{} county, {}", n_lc, st_lc))
+            || area_lc.contains(&format!("{} parish, {}", n_lc, st_lc))
+    })
+}
 
 struct CountyPolygon {
     name: String,
@@ -513,7 +613,7 @@ pub async fn resolve_point_location(
                         region: if in_ar {
                             format!("Point Forecast ({:.2}°N, {:.2}°W)", snapped_lat, snapped_lon.abs())
                         } else {
-                            format!("50mi Buffer ({})", state)
+                            format!("Border ({})", state)
                         },
                     };
                     cache.set(&cache_key, &resolved, 604_800); // 7-day static GIS cache
@@ -660,18 +760,26 @@ pub async fn fetch_domain_alerts(
             })
             .unwrap_or_default();
 
-        // Include if geometry intersects AR + 50-mile bbox, OR issued by one of the 7 domain WFOs
-        let geom_in_domain = feat
+        // Include if alert explicitly covers Arkansas, OR:
+        // - For polygon alerts (Tornado/Severe T-Storm/Flash Flood Warnings & SPS): polygon intersects
+        //   the exact Arkansas + 20-mile state-line border (`ar_20mi_buffer`) so border warnings that may
+        //   carry over into Arkansas appear without flooding the state with distant 40–150 mi warnings!
+        // - For non-polygon county/zone alerts (`geometry: null`): matches an immediately touching border county.
+        let geom_opt = feat
             .get("geometry")
+            .filter(|g| !g.is_null() && g.get("coordinates").is_some());
+        let geom_in_domain = geom_opt
             .map(geometry_intersects_domain)
             .unwrap_or(false);
-        let wfo_in_domain = domain_wfos.iter().any(|w| sender.contains(w));
         let ar_mentioned = area_desc.contains(", AR")
             || area_desc.ends_with(" AR")
             || sender.contains("Little Rock")
             || ugc_codes.iter().any(|u| u.starts_with("AR"));
+        let border_county_match = geom_opt.is_none()
+            && domain_wfos.iter().any(|w| sender.contains(w))
+            && matches_border_touching_county(area_desc, &ugc_codes);
 
-        if !(geom_in_domain || wfo_in_domain || ar_mentioned) {
+        if !(ar_mentioned || geom_in_domain || border_county_match) {
             continue;
         }
 
@@ -868,7 +976,7 @@ async fn fetch_iem_sbw_backup_alerts(
             .map(geometry_intersects_domain)
             .unwrap_or(false);
 
-        if !(geom_in_domain || domain_wfo_codes.iter().any(|c| *c == wfo)) {
+        if !(geom_in_domain || wfo == "LZK") {
             continue;
         }
 
@@ -959,12 +1067,58 @@ fn geometry_intersects_domain(geom: &Value) -> bool {
     let Some(coords) = geom.get("coordinates") else {
         return false;
     };
+    fn ring_hits_ar_20mi(ring: &[Value]) -> bool {
+        let pts: Vec<(f64, f64)> = ring
+            .iter()
+            .filter_map(|p| {
+                let a = p.as_array()?;
+                Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+            })
+            .collect();
+        if pts.is_empty() {
+            return false;
+        }
+        // 1. Check every polygon vertex and segment midpoint against the exact 20-mile Arkansas polygon
+        for &(lon, lat) in &pts {
+            if point_in_ar_20mi_warning_buffer(lat, lon) {
+                return true;
+            }
+        }
+        for w in pts.windows(2) {
+            let mid_lon = 0.5 * (w[0].0 + w[1].0);
+            let mid_lat = 0.5 * (w[0].1 + w[1].1);
+            if point_in_ar_20mi_warning_buffer(mid_lat, mid_lon) {
+                return true;
+            }
+        }
+        // 2. Also handle large watch/warning polygons whose corners sit outside 20mi while enclosing Arkansas
+        if pts.len() >= 3 {
+            if point_in_ring(-92.2896, 34.7465, &pts) {
+                return true;
+            }
+            for &(lon, lat) in ar_state_ring().iter().step_by(4) {
+                if point_in_ring(lon, lat, &pts) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
     fn walk(v: &Value) -> bool {
         if let Some(arr) = v.as_array() {
             if arr.len() >= 2 && arr[0].is_f64() && arr[1].is_f64() {
                 let lon = arr[0].as_f64().unwrap_or(0.0);
                 let lat = arr[1].as_f64().unwrap_or(0.0);
-                return point_in_domain_bbox(lat, lon);
+                return point_in_ar_20mi_warning_buffer(lat, lon);
+            }
+            // Check if this array is a coordinate ring [[lon, lat], ...]
+            if arr
+                .first()
+                .and_then(|p| p.as_array())
+                .map(|p| p.len() >= 2 && p[0].is_f64() && p[1].is_f64())
+                .unwrap_or(false)
+            {
+                return ring_hits_ar_20mi(arr);
             }
             return arr.iter().any(walk);
         }
@@ -1247,7 +1401,7 @@ pub fn parse_iem_network_mesh(val: &Value, now_ts: i64, max_age_secs: i64) -> Ve
         let Some(lon) = row.get("lon").and_then(|v| v.as_f64()) else {
             continue;
         };
-        if !(32.0..=37.5).contains(&lat) || !(-95.8..=-88.5).contains(&lon) {
+        if !(31.8..=37.8).contains(&lat) || !(-96.4..=-88.2).contains(&lon) {
             continue;
         }
         let Some(raw_st) = row.get("station").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
@@ -3697,5 +3851,28 @@ mod alert_matching_tests {
         assert_eq!(resolve_ar_county_pip(35.07, -91.89).as_deref(), Some("White"));
         assert_eq!(resolve_ar_county_pip(34.7465, -92.2896).as_deref(), Some("Pulaski"));
         assert_eq!(resolve_ar_county_pip(36.0626, -94.1574).as_deref(), Some("Washington"));
+    }
+
+    #[test]
+    fn warning_buffer_matches_exact_20_mile_arkansas_border() {
+        // Inside Arkansas
+        assert!(point_in_ar_20mi_warning_buffer(34.7465, -92.2896)); // Little Rock
+        assert!(point_in_ar_20mi_warning_buffer(35.3859, -94.3985)); // Fort Smith
+        // Within 20 miles of the Arkansas border (carry-over warning zone)
+        assert!(point_in_ar_20mi_warning_buffer(35.1495, -90.0490)); // Memphis, TN (~1 mi)
+        assert!(point_in_ar_20mi_warning_buffer(33.4251, -94.0477)); // Texarkana, TX (0 mi)
+        assert!(point_in_ar_20mi_warning_buffer(35.4604, -94.7875)); // Sallisaw, OK (~18 mi W of AR line)
+        assert!(point_in_ar_20mi_warning_buffer(36.6437, -93.2185)); // Branson, MO (~10 mi N of AR line)
+        assert!(point_in_ar_20mi_warning_buffer(34.9889, -90.0126)); // Southaven, MS (~15 mi E of AR line)
+        assert!(point_in_ar_20mi_warning_buffer(32.9057, -93.6974)); // Plain Dealing, LA (~8 mi S of AR line)
+        // Beyond 20 miles from Arkansas (must NOT trigger Arkansas border warnings!)
+        assert!(!point_in_ar_20mi_warning_buffer(36.1540, -95.9928)); // Tulsa, OK (~85 mi)
+        assert!(!point_in_ar_20mi_warning_buffer(35.7479, -95.3697)); // Muskogee, OK (~48 mi)
+        assert!(!point_in_ar_20mi_warning_buffer(32.5252, -93.7502)); // Shreveport, LA (~34 mi)
+        assert!(!point_in_ar_20mi_warning_buffer(32.5093, -92.1193)); // Monroe, LA (~35 mi)
+        assert!(!point_in_ar_20mi_warning_buffer(37.2090, -93.2923)); // Springfield, MO (~49 mi)
+        assert!(!point_in_ar_20mi_warning_buffer(34.2576, -88.7034)); // Tupelo, MS (~105 mi)
+        assert!(!point_in_ar_20mi_warning_buffer(35.6145, -88.8139)); // Jackson, TN (~65 mi)
+        assert!(!point_in_ar_20mi_warning_buffer(37.0834, -88.6000)); // Paducah, KY (~100 mi)
     }
 }

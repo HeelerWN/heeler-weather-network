@@ -1043,7 +1043,7 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'NEXRAD (WSR-88D)',
     tag: 'Radar',
     definition:
-      'NOAA’s network of high-resolution Doppler weather radars. Arkansas and its 50-mile buffer are covered by KLZK (Little Rock), KSRX (Fort Smith), KNQA (Memphis), KSHV (Shreveport), KSGF (Springfield), KDGX (Jackson), and KPAH (Paducah).',
+      'NOAA’s network of high-resolution Doppler weather radars. Arkansas and its surrounding border region are covered by KLZK (Little Rock), KSRX (Fort Smith), KNQA (Memphis), KSHV (Shreveport), KSGF (Springfield), KDGX (Jackson), and KPAH (Paducah).',
   },
   {
     term: 'NOAA CPC (Climate Prediction Center)',

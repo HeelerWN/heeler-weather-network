@@ -521,7 +521,7 @@ export function ArkansasBaseMap({
     tileRef.current.bringToBack();
   }, [dark, monochromeBasemap]);
 
-  // Draw crisp, well-defined Arkansas 75 counties + State border + 50-mile buffer ring + AR reference towns
+  // Draw crisp, well-defined Arkansas 75 counties + State border + 20-mile warning border ring + AR reference towns
   useEffect(() => {
     const grp = baseGeoRef.current;
     if (!grp || !domainGeo) return;
@@ -540,19 +540,20 @@ export function ArkansasBaseMap({
     }
 
     if (domainGeo.domain?.features?.length) {
+      const isBufId = (id?: string) => id === 'ar_20mi_buffer' || id === 'ar_50mi_buffer';
       const domainFeatures = showBufferBorder
         ? domainGeo.domain
         : {
             ...domainGeo.domain,
             features: domainGeo.domain.features.filter(
-              (f: { properties?: { id?: string } }) => f?.properties?.id !== 'ar_50mi_buffer'
+              (f: { properties?: { id?: string } }) => !isBufId(f?.properties?.id)
             ),
           };
       if (domainFeatures.features.length) {
         L.geoJSON(domainFeatures, {
           interactive: false,
           style: (feat) => {
-            const isBuffer = feat?.properties?.id === 'ar_50mi_buffer';
+            const isBuffer = isBufId(feat?.properties?.id);
             if (isBuffer) {
               return {
                 color: dark ? '#38bdf8' : '#0284c7',
@@ -785,7 +786,7 @@ export function ArkansasBaseMap({
           <div className="pointer-events-none absolute top-2.5 right-2.5 z-[400] flex flex-col items-end gap-1">
             {showBufferBorder && (
               <div className="px-2 py-1 rounded bg-slate-950/80 text-[10px] font-mono text-slate-300 border border-white/10">
-                Solid = AR · Dashed = +50mi Buffer
+                Solid = AR · Dashed = +20mi Border
               </div>
             )}
             {onSelectPoint && (

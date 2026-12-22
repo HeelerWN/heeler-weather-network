@@ -396,7 +396,7 @@ pub async fn synthesize_daily_briefing(
     };
 
     let system_prompt = format!(
-        r#"You are the lead meteorologist for Heeler Weather Network covering Arkansas and a 50-mile border buffer.
+        r#"You are the lead meteorologist for Heeler Weather Network covering Arkansas and its immediate 20-mile border corridor.
 Current Arkansas local time: {local_time} ({daypart}).
 Produce an original, independent probabilistic weather briefing — do NOT copy or regurgitate NWS text verbatim.
 STRICT GROUNDING RULES:
@@ -644,7 +644,7 @@ pub async fn synthesize_short_discussion(
     let is_precip_topic = topic.to_ascii_lowercase().contains("precipitation");
     let system_prompt = if is_precip_topic {
         format!(
-            "You are a meteorologist for Heeler Weather Network covering Arkansas and a 50-mile buffer. \
+            "You are a meteorologist for Heeler Weather Network covering Arkansas and its immediate border corridor. \
              Current Arkansas local time is {local_time_str} ({daypart_desc}). \
              STRICT GROUNDING RULES: Summarize ONLY the verified precipitation, rain, snow, freezing rain, sleet, and flash-flood numbers provided by the user. \
              NEVER invent storms, cold fronts, severe thunderstorm outlooks, or SPC risk categories not present in the facts. \
@@ -656,7 +656,7 @@ pub async fn synthesize_short_discussion(
         )
     } else {
         format!(
-            "You are a meteorologist for Heeler Weather Network covering Arkansas and a 50-mile buffer. \
+            "You are a meteorologist for Heeler Weather Network covering Arkansas and its immediate border corridor. \
              Current Arkansas local time is {local_time_str} ({daypart_desc}). \
              STRICT GROUNDING RULES: Report ONLY what is supported by the verified numbers provided by the user. \
              NEVER invent a day of the week, cold front, showers, storms, or percentages not stated in the facts. \

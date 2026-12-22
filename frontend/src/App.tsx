@@ -123,10 +123,10 @@ function readSavedLocation(): SavedLocation | null {
       p?.kind === 'coords' &&
       Number.isFinite(Number(p.lat)) &&
       Number.isFinite(Number(p.lon)) &&
-      Number(p.lat) >= 32.29 &&
-      Number(p.lat) <= 37.21 &&
-      Number(p.lon) >= -95.52 &&
-      Number(p.lon) <= -88.79
+      Number(p.lat) >= 31.80 &&
+      Number(p.lat) <= 37.80 &&
+      Number(p.lon) >= -96.40 &&
+      Number(p.lon) <= -88.20
     ) {
       return {
         kind: 'coords',
@@ -268,10 +268,10 @@ function hasExplicitUrlLocation(): boolean {
     sp.has('lon') &&
     Number.isFinite(lat) &&
     Number.isFinite(lon) &&
-    lat >= 32.29 &&
-    lat <= 37.21 &&
-    lon >= -95.52 &&
-    lon <= -88.79
+    lat >= 31.80 &&
+    lat <= 37.80 &&
+    lon >= -96.40 &&
+    lon <= -88.20
   );
 }
 

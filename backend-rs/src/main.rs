@@ -7222,7 +7222,7 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     );
     Json(AboutResponse {
         project_name: "Heeler Weather Network".into(),
-        domain_description: "Independent AI-calibrated probabilistic forecasting for the entire State of Arkansas plus a 50-mile border buffer in all directions (MO, TN, MS, LA, TX, OK).".into(),
+        domain_description: "Independent AI-calibrated probabilistic forecasting for Arkansas plus a 20-mile active border warning buffer, backed by a 100–125 mile 360° forecast model anchor ring (MO, TN, MS, LA, TX, OK).".into(),
         ollama_online,
         active_models,
         failover_ready: true,
