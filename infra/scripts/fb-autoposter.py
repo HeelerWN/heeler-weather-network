@@ -299,6 +299,9 @@ def load_state() -> dict[str, Any]:
         "last_severe_sig": "",
         "last_overnight_severe_date": "",
         "last_overnight_severe_ts": 0,
+        "last_winter_ts": 0,
+        "last_winter_rank": 0,
+        "last_winter_sig": "",
         "last_longrange_ts": 0,
         "last_longrange_snow_pct": 0,
         "posted_alert_ids": {},
@@ -3405,6 +3408,485 @@ def render_longrange_graphic(lr: dict[str, Any], out_path: Path) -> Path:
     return out_path
 
 
+_WINTER_SNOW_BANDS: list[tuple[float, str, tuple[int, int, int, int]]] = [
+    (0.10, '0.1-0.5"', (186, 230, 253, 155)),
+    (0.50, '0.5-1"', (125, 211, 252, 172)),
+    (1.00, '1-2"', (56, 189, 248, 188)),
+    (2.00, '2-4"', (59, 130, 246, 198)),
+    (4.00, '4-6"', (99, 102, 241, 208)),
+    (6.00, '6-8"', (139, 92, 246, 216)),
+    (8.00, '8-12"', (192, 38, 211, 224)),
+    (12.0, '12"+', (236, 72, 153, 232)),
+]
+
+_WINTER_ICE_BANDS: list[tuple[float, str, tuple[int, int, int, int]]] = [
+    (0.01, '0.01-0.05"', (125, 211, 252, 160)),
+    (0.05, '0.05-0.10"', (250, 204, 21, 188)),
+    (0.10, '0.10-0.25"', (251, 146, 60, 206)),
+    (0.25, '0.25-0.50"', (239, 68, 68, 220)),
+    (0.50, '0.50"+', (217, 70, 239, 234)),
+]
+
+_WSSI_RANK_MAP = {
+    "none": 0,
+    "winter weather area": 1,
+    "limited": 1,
+    "minor": 2,
+    "moderate": 3,
+    "major": 4,
+    "extreme": 5,
+}
+
+_WSSI_STYLE: dict[str, tuple[str, tuple[int, int, int]]] = {
+    "extreme": ("Level 4/4 — Extreme", (168, 85, 247)),
+    "major": ("Level 3/4 — Major", (239, 68, 68)),
+    "moderate": ("Level 2/4 — Moderate", (249, 115, 22)),
+    "minor": ("Level 1/4 — Minor", (250, 204, 21)),
+    "winter weather area": ("Level 0/4 — Winter Area", (56, 189, 248)),
+}
+
+
+def _fmt_in_range(lo: float, hi: float, is_ice: bool = False) -> str:
+    if hi < (0.01 if is_ice else 0.1):
+        return "None"
+    if is_ice:
+        if lo < 0.01 or abs(hi - lo) < 0.02:
+            return f'{hi:.2f}"'
+        return f'{lo:.2f}-{hi:.2f}"'
+    if hi < 0.5:
+        return f'{hi:.1f}"'
+    if lo < 0.1 or abs(hi - lo) < 0.25:
+        return f'{hi:.1f}"'
+    return f'{lo:.1f}-{hi:.1f}"'
+
+
+def draw_winter_accum_surface(
+    overlay: Image.Image,
+    proj: MapProjector,
+    map_box: tuple[int, int, int, int],
+    samples: list[tuple[float, float, float]],
+    bands: list[tuple[float, str, tuple[int, int, int, int]]],
+) -> bool:
+    """Render smooth Modified Shepard KNN (K=7) stepped accumulation contours matching heelerwn.com/precip."""
+    valid = [(lon, lat, float(v or 0.0)) for lon, lat, v in samples if lon is not None and lat is not None]
+    if not valid or max(v for _, _, v in valid) < bands[0][0]:
+        return False
+
+    x0, y0, x1, y1 = map_box
+    W = max(1, int(x1 - x0))
+    H = max(1, int(y1 - y0))
+    step = 3
+    gw = max(2, W // step)
+    gh = max(2, H // step)
+
+    px_pts = np.array([proj.pt(lon, lat) for lon, lat, _ in valid], dtype=np.float32)
+    vals = np.array([v for _, _, v in valid], dtype=np.float32)
+    xs = np.linspace(x0 + 0.5, x1 - 0.5, gw, dtype=np.float32)
+    ys = np.linspace(y0 + 0.5, y1 - 0.5, gh, dtype=np.float32)
+    gx, gy = np.meshgrid(xs, ys)
+
+    dx = gx[:, :, None] - px_pts[None, None, :, 0]
+    dy = gy[:, :, None] - px_pts[None, None, :, 1]
+    d2_raw = dx * dx + dy * dy
+    n_pts = px_pts.shape[0]
+    k_nn = 7
+    if n_pts > k_nn:
+        part_idx = np.argpartition(d2_raw, k_nn, axis=2)[:, :, : k_nn + 1]
+        part_d2 = np.take_along_axis(d2_raw, part_idx, axis=2)
+        order = np.argsort(part_d2, axis=2)
+        top_idx = np.take_along_axis(part_idx, order, axis=2)
+        top_d2 = np.take_along_axis(part_d2, order, axis=2)
+        r_cut = np.sqrt(np.maximum(top_d2[:, :, k_nn : k_nn + 1], 1e-6))
+        knn_d2 = top_d2[:, :, :k_nn]
+        knn_vals = vals[top_idx[:, :, :k_nn]]
+        t_tap = np.maximum(0.0, 1.0 - np.sqrt(knn_d2) / r_cut)
+        w = (t_tap * t_tap) / ((knn_d2 + 160.0) ** 1.45)
+        w_sum = np.sum(w, axis=2)
+        grid_lo = np.where(
+            w_sum > 1e-12,
+            np.sum(w * knn_vals, axis=2) / np.maximum(w_sum, 1e-12),
+            knn_vals[:, :, 0],
+        ).astype(np.float32)
+    else:
+        w = 1.0 / ((d2_raw + 160.0) ** 1.45)
+        grid_lo = (np.sum(w * vals[None, None, :], axis=2) / np.sum(w, axis=2)).astype(np.float32)
+
+    if float(np.max(grid_lo)) < bands[0][0]:
+        return False
+
+    grid = np.array(
+        Image.fromarray(grid_lo, mode="F").resize((W, H), Image.Resampling.BICUBIC),
+        dtype=np.float32,
+    )
+    rgba = np.zeros((H, W, 4), dtype=np.uint8)
+    for b_min, _lbl, b_rgba in bands:
+        m = grid >= b_min
+        if np.any(m):
+            rgba[m] = b_rgba
+
+    surf = Image.fromarray(rgba, mode="RGBA")
+    overlay.alpha_composite(surf, dest=(x0, y0))
+    return True
+
+
+def draw_wssi_overlay(
+    overlay: Image.Image,
+    proj: MapProjector,
+    map_box: tuple[int, int, int, int],
+    wssi_geo: dict[str, Any] | None,
+) -> bool:
+    """Draw Official NOAA WPC WSSI polygons with inward-only semi-transparent ribbon + dashed border."""
+    if not isinstance(wssi_geo, dict):
+        return False
+    feats = wssi_geo.get("features") or []
+    if not feats:
+        return False
+
+    x0, y0, x1, y1 = map_box
+    W = max(1, int(x1 - x0))
+    H = max(1, int(y1 - y0))
+    ss = 2
+    stroke_hi = Image.new("RGBA", (W * ss, H * ss), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(stroke_hi)
+    drew = False
+
+    def _feat_rank(f: dict[str, Any]) -> int:
+        imp = str((f.get("properties") or {}).get("impact") or "").strip().lower()
+        return _WSSI_RANK_MAP.get(imp, 0)
+
+    for feat in sorted(feats, key=_feat_rank):
+        imp = str((feat.get("properties") or {}).get("impact") or "").strip().lower()
+        if _WSSI_RANK_MAP.get(imp, 0) < 2:
+            continue
+        _lbl, rgb = _WSSI_STYLE.get(imp, ("Minor", (250, 204, 21)))
+        rings = iter_geojson_rings(feat.get("geometry") or {})
+        if not rings:
+            continue
+        mask_full = Image.new("L", (W, H), 0)
+        md = ImageDraw.Draw(mask_full)
+        drew_ring = False
+        for ring in rings:
+            pts_local = [(px - x0, py - y0) for px, py in (proj.pt(lon, lat) for lon, lat in ring)]
+            if len(pts_local) >= 3:
+                md.polygon(pts_local, fill=255)
+                drew_ring = True
+        if not drew_ring:
+            continue
+        drew = True
+        _draw_inward_ribbon(overlay, x0, y0, W, H, mask_full, rgb, outer_px=13.0, outer_alpha=0.22, inner_px=4.8, inner_alpha=0.52)
+        for ring in rings:
+            pts_hi = [((px - x0) * ss, (py - y0) * ss) for px, py in (proj.pt(lon, lat) for lon, lat in ring)]
+            if len(pts_hi) >= 3:
+                draw_styled_polyline(
+                    sd,
+                    pts_hi + [pts_hi[0]],
+                    (*rgb, 248),
+                    width=int(round(2.4 * ss)),
+                    pattern=[10.0 * ss, 6.0 * ss],
+                    halo_color=(10, 14, 24, 230),
+                    halo_extra=int(round(2.2 * ss)),
+                    continuous_casing=True,
+                )
+
+    if drew:
+        stroke_sm = stroke_hi.resize((W, H), Image.Resampling.LANCZOS)
+        overlay.alpha_composite(stroke_sm, dest=(x0, y0))
+    return drew
+
+
+def draw_winter_docked_legend(
+    canvas: Image.Image,
+    legend_box: tuple[int, int, int, int],
+    is_ice_map: bool,
+    drew_wssi: bool,
+) -> None:
+    d = ImageDraw.Draw(canvas)
+    lx0, ly0, lx1, ly1 = legend_box
+    d.rounded_rectangle((lx0, ly0, lx1, ly1), radius=16, fill=(15, 22, 36, 255))
+    d.rectangle((lx0, ly0, lx1, ly0 + 18), fill=(15, 22, 36, 255))
+    d.line((lx0 + 1, ly0, lx1 - 1, ly0), fill=(52, 68, 92, 255), width=1)
+
+    f_lbl = load_font(12, bold=True)
+    f_item = load_font(11, bold=True)
+    f_note = load_font(11, bold=False)
+
+    bands = _WINTER_ICE_BANDS if is_ice_map else _WINTER_SNOW_BANDS
+    title_txt = "Freezing Rain / Ice (Most Likely):" if is_ice_map else "Snowfall (Most Likely):"
+    d.text((lx0 + 14, ly0 + 10), title_txt, fill=(244, 114, 182) if is_ice_map else (125, 211, 252), font=f_lbl)
+    cx = lx0 + 14 + (d.textbbox((0, 0), title_txt, font=f_lbl)[2]) + 10
+    for _min_v, lbl, rgba in bands:
+        sw_col = (rgba[0], rgba[1], rgba[2])
+        d.rounded_rectangle((cx, ly0 + 11, cx + 11, ly0 + 22), radius=3, fill=sw_col, outline=(226, 232, 240), width=1)
+        cx += 15
+        d.text((cx, ly0 + 10), lbl, fill=(226, 232, 240), font=f_item)
+        cx += (d.textbbox((0, 0), lbl, font=f_item)[2]) + 9
+        if cx > lx1 - 50:
+            break
+
+    row2_y = ly0 + 38
+    wssi_txt = "  ·  Dashed = Official NOAA WSSI Impact" if drew_wssi else ""
+    foot_txt = f"Shading = Heeler 10-Model + ML-MOS v6 20-Yr Winter Ice{wssi_txt}  ·  Ice >=0.25\" = Power Outage Risk"
+    d.text((lx0 + 14, row2_y), fit_single_line(d, foot_txt, f_note, (lx1 - lx0) - 28), fill=(148, 163, 184), font=f_note)
+
+
+def render_winter_graphic(winter: dict[str, Any], out_path: Path) -> Path:
+    """Render website-matched 1200×750 Arkansas Winter Weather (Snow & Ice) Broadcast Map."""
+    tf = str(winter.get("timeframe") or "3d")
+    tf_short = "24-HR" if tf == "1d" else ("72-HR" if tf == "3d" else "7-DAY")
+    tf_title = "24-Hour" if tf == "1d" else ("72-Hour" if tf == "3d" else "7-Day")
+    ar_snow_lo = float(winter.get("ar_snow_likely_min") or 0.0)
+    ar_snow_hi = float(winter.get("ar_snow_likely_max") or 0.0)
+    ar_snow_wc = float(winter.get("ar_snow_worst_max") or 0.0)
+    ar_ice_lo = float(winter.get("ar_ice_likely_min") or 0.0)
+    ar_ice_hi = float(winter.get("ar_ice_likely_max") or 0.0)
+    ar_ice_wc = float(winter.get("ar_ice_worst_max") or 0.0)
+    wssi_impact = str(winter.get("wssi_max_impact") or "NONE")
+    wssi_rank = int(winter.get("wssi_rank") or 0)
+    is_ice_map = bool(winter.get("is_ice_map"))
+    ice_danger = ar_ice_hi >= 0.25 or ar_ice_wc >= 0.35
+
+    if ice_danger:
+        accent = (239, 68, 68)
+        badge_txt = "ICE & FREEZING RAIN OUTLOOK"
+        canvas_bg = (20, 12, 22, 255)
+        rp_fill = (28, 18, 32)
+        sec_col = (249, 168, 212)
+        title_txt = f"Arkansas {tf_title} Ice & Winter Storm Forecast"
+    elif is_ice_map:
+        accent = (217, 70, 239)
+        badge_txt = "FREEZING RAIN & ICE OUTLOOK"
+        canvas_bg = (18, 12, 26, 255)
+        rp_fill = (26, 18, 38)
+        sec_col = (240, 171, 252)
+        title_txt = f"Arkansas {tf_title} Freezing Rain & Winter Outlook"
+    elif ar_ice_hi >= 0.05 and ar_snow_hi >= 1.0:
+        accent = (99, 102, 241)
+        badge_txt = "WINTER STORM OUTLOOK · SNOW & ICE"
+        canvas_bg = (12, 16, 30, 255)
+        rp_fill = (18, 24, 44)
+        sec_col = (165, 180, 252)
+        title_txt = f"Arkansas {tf_title} Snow & Ice Forecast"
+    else:
+        accent = (2, 132, 199)
+        badge_txt = "ARKANSAS WINTER WEATHER OUTLOOK"
+        canvas_bg = (10, 17, 30, 255)
+        rp_fill = (15, 25, 44)
+        sec_col = (125, 211, 252)
+        title_txt = f"Arkansas {tf_title} Winter Weather Forecast"
+
+    canvas = Image.new("RGBA", (1200, 750), canvas_bg)
+    wssi_lbl_sub = _WSSI_STYLE.get(wssi_impact.lower(), ("None", (148, 163, 184)))[0] if wssi_rank >= 2 else "None Active"
+    draw_header_footer(
+        canvas,
+        badge_text=badge_txt,
+        badge_color=accent,
+        title=title_txt,
+        subtitle=f"{tf_title} Window · 10-Model + ML-MOS v6 20-Yr Winter Ice · Official NOAA WSSI: {wssi_lbl_sub}",
+        footer_right="heelerwn.com/precip",
+    )
+
+    card_box = (32, 128, 756, 694)
+    map_box = (34, 130, 754, 622)
+    legend_box = (34, 622, 754, 692)
+    d_bg = ImageDraw.Draw(canvas)
+    d_bg.rounded_rectangle(card_box, radius=18, fill=(11, 17, 29, 255), outline=(52, 68, 92, 255), width=2)
+
+    proj = draw_arkansas_base(canvas, map_box, round_bottom=False, radius=16, monochrome=True)
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+
+    # Layer 1: Smooth website-matched Snow or Ice accumulation contours (Most Likely Max)
+    primary_pts = (winter.get("ice_data") if is_ice_map else winter.get("snow_data")) or {}
+    samples = [
+        (float(p["lon"]), float(p["lat"]), float(p.get("most_likely_max_in") or 0.0))
+        for p in (primary_pts.get("points") or [])
+        if p.get("lon") is not None and p.get("lat") is not None
+    ]
+    bands = _WINTER_ICE_BANDS if is_ice_map else _WINTER_SNOW_BANDS
+    draw_winter_accum_surface(overlay, proj, map_box, samples, bands)
+
+    # Layer 2: Official NOAA WPC WSSI overlay when Minor+ impacts exist
+    drew_wssi = draw_wssi_overlay(overlay, proj, map_box, (winter.get("wssi_data") or {}).get("geojson"))
+
+    # Layer 3: Crisp Arkansas county lines + bright white state outline ABOVE shading
+    draw_arkansas_borders_top(overlay, proj)
+
+    # Layer 4: Clean website-style city pins + compact accumulation tags where non-zero
+    od = ImageDraw.Draw(overlay)
+    snow_by_name = {str(p.get("name") or ""): p for p in ((winter.get("snow_data") or {}).get("points") or [])}
+    ice_by_name = {str(p.get("name") or ""): p for p in ((winter.get("ice_data") or {}).get("points") or [])}
+    f_city = load_font(13, bold=True)
+    f_tag = load_font(11, bold=True)
+    for name, lat, lon in AR_MAP_CITIES:
+        px, py = proj.pt(lon, lat)
+        od.ellipse((px - 4.2, py - 4.2, px + 4.2, py + 4.2), fill=(15, 23, 42, 240), outline=(255, 255, 255, 248), width=2)
+        bb = od.textbbox((0, 0), name, font=f_city)
+        th = bb[3] - bb[1]
+        tx = px + 8
+        ty = py - th / 2 - 2
+        od.text((tx, ty), name, fill=(248, 250, 252, 252), font=f_city, stroke_width=3, stroke_fill=(9, 13, 22, 238))
+
+        sp = snow_by_name.get(name) or {}
+        ip = ice_by_name.get(name) or {}
+        s_lo, s_hi = float(sp.get("most_likely_min_in") or 0.0), float(sp.get("most_likely_max_in") or 0.0)
+        i_lo, i_hi = float(ip.get("most_likely_min_in") or 0.0), float(ip.get("most_likely_max_in") or 0.0)
+        tag = ""
+        tag_col = (186, 230, 253)
+        tag_out = (56, 189, 248, 225)
+        if is_ice_map and i_hi >= 0.02:
+            tag = f"{_fmt_in_range(i_lo, i_hi, True)} ice"
+            tag_col = (254, 202, 202) if i_hi >= 0.25 else (253, 224, 71)
+            tag_out = (239, 68, 68, 235) if i_hi >= 0.25 else (250, 204, 21, 225)
+        elif s_hi >= 0.2:
+            tag = f"{_fmt_in_range(s_lo, s_hi, False)} snow"
+        elif i_hi >= 0.02:
+            tag = f"{_fmt_in_range(i_lo, i_hi, True)} ice"
+            tag_col = (253, 224, 71)
+            tag_out = (250, 204, 21, 225)
+        if tag:
+            sb = od.textbbox((0, 0), tag, font=f_tag)
+            sw = (sb[2] - sb[0]) + 10
+            sx0 = int(tx)
+            sy0 = int(ty + th + 3)
+            od.rounded_rectangle((sx0, sy0, sx0 + sw, sy0 + 17), radius=4, fill=(15, 23, 42, 234), outline=tag_out, width=1)
+            od.text((sx0 + 5, sy0 + 2), tag, fill=(*tag_col, 255), font=f_tag)
+
+    # Bottom-left AR peak status pill
+    if ar_snow_hi >= 0.1 or ar_ice_hi >= 0.01:
+        parts_pill = []
+        if ar_snow_hi >= 0.1:
+            parts_pill.append(f"Snow {_fmt_in_range(ar_snow_lo, ar_snow_hi, False)}")
+        if ar_ice_hi >= 0.01:
+            parts_pill.append(f"Ice {_fmt_in_range(ar_ice_lo, ar_ice_hi, True)}")
+        pill_txt = f"AR Peak ({tf_short}) · " + " · ".join(parts_pill)
+    else:
+        pill_txt = f"AR Peak ({tf_short}) · No Significant Winter Precip Forecast"
+    draw_map_status_pill(od, map_box, pill_txt)
+    draw_map_attribution(od, map_box)
+    composite_clipped(canvas, overlay, map_box, radius=16, round_bottom=False)
+    draw_winter_docked_legend(canvas, legend_box, is_ice_map, drew_wssi)
+
+    d = ImageDraw.Draw(canvas)
+    d.rounded_rectangle(card_box, radius=18, outline=(56, 74, 100, 255), width=2)
+
+    # Right panel
+    d.rounded_rectangle((774, 128, 1168, 694), radius=18, fill=rp_fill, outline=accent, width=2)
+    f_sec = load_font(13, bold=True)
+    f_val = load_font(14, bold=True)
+    f_sub = load_font(13, bold=False)
+    f_city_c = load_font(13, bold=True)
+    f_city_v = load_font(12, bold=False)
+
+    # Box 1: Snow & Ice Summary Card
+    d.text((796, 146), f"ARKANSAS SNOW & ICE SUMMARY ({tf_short})", fill=sec_col, font=f_sec)
+    d.rounded_rectangle((796, 170, 1146, 266), radius=10, fill=(20, 30, 52), outline=(71, 85, 105), width=1)
+
+    snow_line = (
+        f"Snowfall: {_fmt_in_range(ar_snow_lo, ar_snow_hi, False)}  (High-End {ar_snow_wc:.1f}\")"
+        if ar_snow_hi >= 0.1 or ar_snow_wc >= 0.2
+        else "Snowfall: None / Trace (<0.1\")"
+    )
+    ice_line = (
+        f"Freezing Rain: {_fmt_in_range(ar_ice_lo, ar_ice_hi, True)}  (High-End {ar_ice_wc:.2f}\")"
+        if ar_ice_hi >= 0.01 or ar_ice_wc >= 0.02
+        else "Freezing Rain / Ice: None"
+    )
+    wssi_line = f"Official NOAA WSSI: {wssi_lbl_sub}"
+    d.text((808, 181), fit_single_line(d, snow_line, f_val, 326), fill=(186, 230, 253), font=f_val)
+    d.text(
+        (808, 209),
+        fit_single_line(d, ice_line, f_val, 326),
+        fill=(252, 165, 165) if ice_danger else ((253, 224, 71) if ar_ice_hi >= 0.05 else (226, 232, 240)),
+        font=f_val,
+    )
+    d.text((808, 237), fit_single_line(d, wssi_line, f_sub, 326), fill=(203, 213, 225), font=f_sub)
+
+    # Box 2: 6-City Arkansas Quick Glance Grid (North -> South)
+    d.text((796, 282), f"6-CITY QUICK GLANCE ({tf_short})", fill=sec_col, font=f_sec)
+    glance_cities = ["Fayetteville", "Harrison", "Jonesboro", "Fort Smith", "Little Rock", "El Dorado"]
+    gx0, gy0 = 796, 304
+    card_w, card_h = 169, 54
+    gap_x, gap_y = 12, 9
+    for idx_c, cname in enumerate(glance_cities):
+        col = idx_c % 2
+        row = idx_c // 2
+        cx0 = gx0 + col * (card_w + gap_x)
+        cy0 = gy0 + row * (card_h + gap_y)
+        sp = snow_by_name.get(cname) or {}
+        ip = ice_by_name.get(cname) or {}
+        s_lo, s_hi = float(sp.get("most_likely_min_in") or 0.0), float(sp.get("most_likely_max_in") or 0.0)
+        i_lo, i_hi = float(ip.get("most_likely_min_in") or 0.0), float(ip.get("most_likely_max_in") or 0.0)
+        c_out = (239, 68, 68) if i_hi >= 0.25 else ((250, 204, 21) if i_hi >= 0.05 else ((56, 189, 248) if s_hi >= 0.5 else (60, 74, 98)))
+        d.rounded_rectangle((cx0, cy0, cx0 + card_w, cy0 + card_h), radius=8, fill=(20, 30, 52), outline=c_out, width=1)
+        d.text((cx0 + 10, cy0 + 8), cname, fill=(248, 250, 252), font=f_city_c)
+        if i_hi >= 0.02 and s_hi >= 0.2:
+            val_txt = f"Snow {_fmt_in_range(s_lo, s_hi)} · Ice {_fmt_in_range(i_lo, i_hi, True)}"
+            val_font = f_city_v
+            if d.textbbox((0, 0), val_txt, font=val_font)[2] > card_w - 18:
+                val_txt = f"{_fmt_in_range(s_lo, s_hi)} Sn · {_fmt_in_range(i_lo, i_hi, True)} Ice"
+                val_font = load_font(11, bold=False)
+            val_col = (254, 202, 202) if i_hi >= 0.25 else (253, 224, 71)
+        elif i_hi >= 0.02:
+            val_txt = f"Ice: {_fmt_in_range(i_lo, i_hi, True)}"
+            val_font = f_city_v
+            val_col = (254, 202, 202) if i_hi >= 0.25 else (253, 224, 71)
+        elif s_hi >= 0.1:
+            val_txt = f"Snow: {_fmt_in_range(s_lo, s_hi)}"
+            val_font = f_city_v
+            val_col = (186, 230, 253)
+        else:
+            val_txt = "No Winter Accum"
+            val_font = f_city_v
+            val_col = (148, 163, 184)
+        d.text((cx0 + 10, cy0 + 29), fit_single_line(d, val_txt, val_font, card_w - 18), fill=val_col, font=val_font)
+
+    # Box 3: Road & Power Impact Box
+    imp_y0 = 500
+    imp_bg = (68, 18, 28) if ice_danger else ((48, 36, 14) if (ar_ice_hi >= 0.05 or ar_snow_hi >= 2.0) else (20, 34, 56))
+    imp_out = (239, 68, 68) if ice_danger else ((250, 204, 21) if (ar_ice_hi >= 0.05 or ar_snow_hi >= 2.0) else (56, 189, 248))
+    d.rounded_rectangle((796, imp_y0, 1146, 632), radius=10, fill=imp_bg, outline=imp_out, width=2)
+    d.text((808, imp_y0 + 10), "TRAVEL & POWER IMPACTS", fill=(254, 202, 202) if ice_danger else sec_col, font=f_sec)
+    if ice_danger:
+        imp_body = (
+            "Glaze ice near or above 0.25\" brings dangerous travel, downed tree limbs, and possible power outages. "
+            "Charge phones & power banks early, avoid unnecessary driving, and monitor official NWS warnings."
+        )
+    elif ar_ice_hi >= 0.05:
+        imp_body = (
+            "Even a light glaze of freezing rain turns bridges, overpasses, and untreated Ozark/Ouachita hills slick quickly. "
+            "Plan extra travel time and watch for localized tree/limb weighting."
+        )
+    elif ar_snow_hi >= 2.0:
+        imp_body = (
+            "Accumulating snow will create slick roadways — especially across bridges, secondary roads, and higher Ozark elevations. "
+            "Check live conditions and watch for overnight refreeze."
+        )
+    elif ar_snow_hi >= 0.1:
+        imp_body = (
+            "Light snow or a brief dusting may stick mainly to grassy surfaces, elevated bridges, and northern Arkansas ridge tops. "
+            "Watch for isolated slick spots overnight if temperatures drop below freezing."
+        )
+    else:
+        imp_body = (
+            "No significant snow or freezing rain accumulation is currently forecast across Arkansas in this window. "
+            "Check heelerwn.com/precip anytime for live 10-model rain, snow & ice updates."
+        )
+    yi = imp_y0 + 32
+    for line in wrap_text(d, imp_body, f_sub, 326, max_lines=5):
+        d.text((808, yi), line, fill=(248, 250, 252), font=f_sub)
+        yi += 19
+
+    # Bottom CTA bar
+    d.rounded_rectangle((796, 642, 1146, 678), radius=10, fill=(23, 37, 84))
+    f_cta = load_font(13, bold=True)
+    cta_txt = "Interactive Snow & Ice Maps: heelerwn.com/precip"
+    cb = d.textbbox((0, 0), cta_txt, font=f_cta)
+    d.text((796 + (350 - (cb[2] - cb[0])) / 2, 652), cta_txt, fill=(191, 219, 254), font=f_cta)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(out_path, "PNG", optimize=True)
+    return out_path
+
+
 def render_santa_graphic(day_num: int, out_path: Path) -> Path:
     """Festive 1200x630 Worldwide Santa Tracker announcement graphic (Dec 23 & Dec 24)."""
     is_eve = day_num >= 24
@@ -3754,11 +4236,12 @@ def compute_severe_coarse_sig(cand: tuple[int, str, dict[str, Any], bool, str]) 
 
 
 def _last_non_alert_post_ts(state: dict[str, Any]) -> float:
-    """Most recent UTC timestamp of any non-alert post (morning, severe, overnight_severe, longrange, santa)."""
+    """Most recent UTC timestamp of any non-alert post (morning, severe, overnight_severe, winter, longrange, santa)."""
     best = max(
         float(state.get("last_morning_ts") or 0),
         float(state.get("last_severe_ts") or 0),
         float(state.get("last_overnight_severe_ts") or 0),
+        float(state.get("last_winter_ts") or 0),
         float(state.get("last_longrange_ts") or 0),
     )
     for rec in state.get("recent_posts") or []:
@@ -4349,6 +4832,170 @@ def build_alert_post(alert: dict[str, Any]) -> tuple[str, Path]:
     return ai_text, img_path
 
 
+def evaluate_winter_candidate(force_preview: bool = False) -> dict[str, Any] | None:
+    """Evaluate Arkansas-only snow, freezing rain (glaze ice), and Official NOAA WSSI impacts across 3d (and 7d fallback).
+    Returns rich dict with rank (0..3) and signature, or None when rank == 0 and force_preview is False."""
+    def _fetch_window(tf: str) -> tuple[dict[str, Any], dict[str, Any], float, float, float, float, float, float]:
+        snow_d = http_get_json(f"{API_BASE}/api/precip?timeframe={tf}&precip_type=snow", 30)
+        ice_d = http_get_json(f"{API_BASE}/api/precip?timeframe={tf}&precip_type=ice", 30)
+        ar_snow = [p for p in (snow_d.get("points") or []) if p.get("in_arkansas", True)]
+        ar_ice = [p for p in (ice_d.get("points") or []) if p.get("in_arkansas", True)]
+        s_peak_pt = max(ar_snow, key=lambda p: float(p.get("most_likely_max_in") or 0.0), default={})
+        i_peak_pt = max(ar_ice, key=lambda p: float(p.get("most_likely_max_in") or 0.0), default={})
+        s_lo = float(s_peak_pt.get("most_likely_min_in") or 0.0)
+        s_hi = float(s_peak_pt.get("most_likely_max_in") or 0.0)
+        s_wc = max((float(p.get("worst_case_max_in") or 0.0) for p in ar_snow), default=0.0)
+        i_lo = float(i_peak_pt.get("most_likely_min_in") or 0.0)
+        i_hi = float(i_peak_pt.get("most_likely_max_in") or 0.0)
+        i_wc = max((float(p.get("worst_case_max_in") or 0.0) for p in ar_ice), default=0.0)
+        return snow_d, ice_d, s_lo, s_hi, s_wc, i_lo, i_hi, i_wc
+
+    def _score_window(s_hi: float, s_wc: float, i_hi: float, i_wc: float, w_rank: int) -> int:
+        if i_hi >= 0.20 or i_wc >= 0.35 or s_hi >= 4.0 or w_rank >= 4:
+            return 3
+        if i_hi >= 0.08 or i_wc >= 0.15 or s_hi >= 1.5 or s_wc >= 3.0 or w_rank >= 3:
+            return 2
+        if s_hi >= 0.5 or i_hi >= 0.02 or w_rank >= 2:
+            return 1
+        return 0
+
+    best_wssi: dict[str, Any] = {}
+    best_wssi_rank = 0
+    best_wssi_impact = "NONE"
+    for wday in (1, 2, 3):
+        try:
+            wd = http_get_json(f"{API_BASE}/api/wssi?day={wday}", 15)
+            imp = str(wd.get("max_impact") or "NONE").strip()
+            r_w = _WSSI_RANK_MAP.get(imp.lower(), 0)
+            if r_w > best_wssi_rank:
+                best_wssi_rank = r_w
+                best_wssi_impact = imp
+                best_wssi = wd
+        except Exception:
+            continue
+
+    tf = "3d"
+    snow_d, ice_d, s_lo, s_hi, s_wc, i_lo, i_hi, i_wc = _fetch_window("3d")
+    rank = _score_window(s_hi, s_wc, i_hi, i_wc, best_wssi_rank)
+
+    # If 72h is quiet, check 7-day window so an approaching Day 4–6 Arkansas winter storm still triggers early heads-up
+    if rank == 0:
+        try:
+            s7, i7, s7_lo, s7_hi, s7_wc, i7_lo, i7_hi, i7_wc = _fetch_window("7d")
+            r7 = _score_window(s7_hi, s7_wc, i7_hi, i7_wc, 0)
+            if r7 > 0 or (force_preview and (s7_hi > s_hi or i7_hi > i_hi)):
+                tf = "7d"
+                snow_d, ice_d = s7, i7
+                s_lo, s_hi, s_wc = s7_lo, s7_hi, s7_wc
+                i_lo, i_hi, i_wc = i7_lo, i7_hi, i7_wc
+                rank = r7
+        except Exception:
+            pass
+
+    if rank == 0 and not force_preview:
+        return None
+
+    is_ice_map = (i_hi >= 0.10) or (i_hi >= 0.03 and s_hi < 1.0)
+    snow_bucket = 4 if s_hi >= 6.0 else (3 if s_hi >= 3.0 else (2 if s_hi >= 1.5 else (1 if s_hi >= 0.5 else 0)))
+    ice_bucket = 3 if i_hi >= 0.25 else (2 if i_hi >= 0.10 else (1 if i_hi >= 0.02 else 0))
+    hazard_mode = "ice" if is_ice_map else ("mix" if (i_hi >= 0.02 and s_hi >= 0.5) else "snow")
+    sig = f"{tf}:{hazard_mode}:r{rank}:s{snow_bucket}:i{ice_bucket}:w{best_wssi_rank}"
+
+    return {
+        "timeframe": tf,
+        "rank": rank,
+        "sig": sig,
+        "is_ice_map": is_ice_map,
+        "snow_data": snow_d,
+        "ice_data": ice_d,
+        "wssi_data": best_wssi,
+        "wssi_rank": best_wssi_rank,
+        "wssi_max_impact": best_wssi_impact,
+        "ar_snow_likely_min": s_lo,
+        "ar_snow_likely_max": s_hi,
+        "ar_snow_worst_max": s_wc,
+        "ar_ice_likely_min": i_lo,
+        "ar_ice_likely_max": i_hi,
+        "ar_ice_worst_max": i_wc,
+    }
+
+
+def build_winter_post(
+    force_preview: bool = False,
+    precomputed: dict[str, Any] | None = None,
+) -> tuple[str, Path, int, str] | None:
+    winter = precomputed if precomputed is not None else evaluate_winter_candidate(force_preview=force_preview)
+    if winter is None:
+        return None
+
+    tf = str(winter["timeframe"])
+    tf_label = "next 24 hours" if tf == "1d" else ("next 72 hours (3 days)" if tf == "3d" else "next 7 days")
+    s_lo, s_hi, s_wc = winter["ar_snow_likely_min"], winter["ar_snow_likely_max"], winter["ar_snow_worst_max"]
+    i_lo, i_hi, i_wc = winter["ar_ice_likely_min"], winter["ar_ice_likely_max"], winter["ar_ice_worst_max"]
+    wssi_imp = str(winter.get("wssi_max_impact") or "NONE")
+    wssi_rank = int(winter.get("wssi_rank") or 0)
+
+    snow_pts = [p for p in ((winter.get("snow_data") or {}).get("points") or []) if p.get("in_arkansas", True)]
+    ice_pts = [p for p in ((winter.get("ice_data") or {}).get("points") or []) if p.get("in_arkansas", True)]
+    snow_top = sorted(snow_pts, key=lambda p: float(p.get("most_likely_max_in") or 0.0), reverse=True)[:5]
+    ice_top = sorted(ice_pts, key=lambda p: float(p.get("most_likely_max_in") or 0.0), reverse=True)[:5]
+
+    snow_cities_txt = ", ".join(
+        f"{p.get('name')} ({_fmt_in_range(float(p.get('most_likely_min_in') or 0), float(p.get('most_likely_max_in') or 0))})"
+        for p in snow_top
+        if float(p.get("most_likely_max_in") or 0.0) >= 0.1
+    ) or "None (all <0.1\")"
+    ice_cities_txt = ", ".join(
+        f"{p.get('name')} ({_fmt_in_range(float(p.get('most_likely_min_in') or 0), float(p.get('most_likely_max_in') or 0), True)})"
+        for p in ice_top
+        if float(p.get("most_likely_max_in") or 0.0) >= 0.01
+    ) or "None"
+
+    ice_power_note = (
+        "CRITICAL: Freezing rain reaches or exceeds the 0.25-inch Arkansas power-outage & tree-damage threshold — emphasize charging devices, preparing for possible power outages, and avoiding travel.\n"
+        if (i_hi >= 0.25 or i_wc >= 0.35)
+        else ""
+    )
+    facts = (
+        f"Forecast Window: {tf_label}\n"
+        f"Arkansas Peak Snowfall (Most Likely): {_fmt_in_range(s_lo, s_hi)} | High-End (Worst-Case): {s_wc:.1f}\"\n"
+        f"Top Arkansas Snow Towns: {snow_cities_txt}\n"
+        f"Arkansas Peak Freezing Rain / Glaze Ice (Most Likely): {_fmt_in_range(i_lo, i_hi, True)} | High-End (Worst-Case): {i_wc:.2f}\"\n"
+        f"Top Arkansas Ice Towns: {ice_cities_txt}\n"
+        f"Official NOAA WPC Winter Storm Severity Index (WSSI): {wssi_imp if wssi_rank >= 2 else 'None Active'}\n"
+        f"{ice_power_note}"
+        "Source Guidance: Heeler 10-Model Ensemble + 20-Year Arkansas Winter Ice AI (ML-MOS v6) + Official NOAA WSSI.\n"
+        "Rules: Plain-English Arkansas winter briefing for everyday residents (no model acronyms or raw meteorological jargon). Distinguish Most Likely totals from High-End worst-case amounts honestly, call out Ozark/Ouachita elevation or bridge/overpass impacts where relevant, remind readers to follow official National Weather Service warnings for travel/life safety, and end with https://heelerwn.com/precip"
+    )
+    ai_text = call_local_meteorologist_ai(
+        FB_SYSTEM_PROMPT,
+        "Write a clear, helpful Arkansas Winter Weather Forecast Facebook post from these verified facts:\n" + facts,
+        max_tokens=300,
+    )
+    if not ai_text:
+        hdr_icon = "🧊" if (i_hi >= 0.05 or i_wc >= 0.15) else "❄️"
+        lines = [f"{hdr_icon} Arkansas Winter Weather Forecast ({tf_label})"]
+        if s_hi >= 0.1:
+            lines.append(f"• Snowfall: {_fmt_in_range(s_lo, s_hi)} most likely in peak areas (high-end up to {s_wc:.1f}\") — highest near {snow_cities_txt}.")
+        else:
+            lines.append("• Snowfall: No significant snow accumulation currently expected across Arkansas.")
+        if i_hi >= 0.01:
+            extra = " (near/above the 0.25\" power-outage threshold!)" if (i_hi >= 0.25 or i_wc >= 0.35) else ""
+            lines.append(f"• Freezing Rain / Ice: {_fmt_in_range(i_lo, i_hi, True)} most likely (high-end {i_wc:.2f}\"){extra} — focus near {ice_cities_txt}.")
+        else:
+            lines.append("• Freezing Rain / Ice: None expected.")
+        if wssi_rank >= 2:
+            lines.append(f"• Official NOAA Winter Impact (WSSI): {wssi_imp}.")
+        lines.append("Always follow official National Weather Service advisories and warnings for road and life safety.")
+        lines.append("\nInteractive snow, ice & road maps: https://heelerwn.com/precip")
+        ai_text = "\n".join(lines)
+    elif "heelerwn.com" not in ai_text:
+        ai_text += "\n\nInteractive snow & ice maps: https://heelerwn.com/precip"
+
+    img_path = render_winter_graphic(winter, PREVIEW_DIR / "fb_winter_latest.png")
+    return ai_text, img_path, int(winter["rank"]), str(winter["sig"])
+
+
 def evaluate_longrange_candidate() -> tuple[dict[str, Any], int, bool] | None:
     lr = http_get_json(f"{API_BASE}/api/long-range", 30)
     snow = lr.get("snow_potential") or {}
@@ -4802,6 +5449,47 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
         except Exception as exc:
             print(f"[fb-poster] Overnight severe check error: {exc}", file=sys.stderr)
 
+    # 3c. Arkansas Winter Weather Forecast (Snow, Freezing Rain / Glaze Ice & Official NOAA WSSI):
+    #     - Tier 3 (High-Impact Ice >=0.20" / Snow >=4" / WSSI Major+): 6:00 AM–10:59 PM CT, 6h cooldown (immediate on upgrade!)
+    #     - Tier 2 (Moderate Ice >=0.08" / Snow >=1.5" / WSSI Moderate): 7:30 AM–9:59 PM CT, 10h cooldown
+    #     - Tier 1 (Light Snow >=0.5" / Light Glaze >=0.02" / WSSI Minor): 8:00 AM–8:59 PM CT, 18h cooldown, >=2.5h post spacing
+    if not non_alert_posted:
+        try:
+            cand_w = evaluate_winter_candidate(force_preview=False)
+            if cand_w is not None:
+                w_rank = int(cand_w["rank"])
+                w_sig = str(cand_w["sig"])
+                elapsed_w = now_ts - float(state.get("last_winter_ts", 0))
+                prev_w_rank = int(state.get("last_winter_rank", 0))
+                prev_w_sig = str(state.get("last_winter_sig", ""))
+                upgraded_w = w_rank > prev_w_rank and elapsed_w >= 2 * 3600
+                since_any_w = now_ts - _last_non_alert_post_ts(state)
+                if w_rank >= 3:
+                    w_win_ok = 6 <= now_ct.hour <= 22
+                    w_cd = 6 * 3600
+                    w_space_ok = True
+                elif w_rank == 2:
+                    w_win_ok = (now_ct.hour > 7 or (now_ct.hour == 7 and now_ct.minute >= 30)) and now_ct.hour <= 21
+                    w_cd = 10 * 3600
+                    w_space_ok = upgraded_w or since_any_w >= 90 * 60
+                else:
+                    w_win_ok = 8 <= now_ct.hour <= 20
+                    w_cd = 18 * 3600
+                    w_space_ok = upgraded_w or since_any_w >= 2.5 * 3600
+                same_w_sig = (w_sig == prev_w_sig) and (elapsed_w < 18 * 3600)
+                if w_win_ok and w_space_ok and (upgraded_w or (elapsed_w >= w_cd and not same_w_sig)):
+                    res_w = build_winter_post(force_preview=False, precomputed=cand_w)
+                    if res_w is not None:
+                        msg_w, img_w, r_w, sig_w = res_w
+                        if deliver(cfg, state, "winter", msg_w, img_w, dry_run=False):
+                            state["last_winter_ts"] = now_ts
+                            state["last_winter_rank"] = r_w
+                            state["last_winter_sig"] = sig_w
+                            save_state(state)
+                            non_alert_posted = True
+        except Exception as exc:
+            print(f"[fb-poster] Winter weather check error: {exc}", file=sys.stderr)
+
     # 4. Long-Range / Winter Snow Potential:
     #    - Afternoon/early evening engagement window (1:00 PM–7:59 PM CT) & >=3h after any non-alert post
     #    - 48h cooldown during active snow (>=30% dusting / >=15% 1"+) or holiday windows; 72h during quiet patterns
@@ -4850,8 +5538,8 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Heeler Weather Network AI Facebook Page Poster")
     ap.add_argument("--daemon-tick", action="store_true", help="Run one scheduled 5-min check")
-    ap.add_argument("--dry-run", choices=["morning", "severe", "overnight_severe", "alert", "longrange", "santa", "all"], help="Generate preview text + PNG graphics without posting")
-    ap.add_argument("--post-now", choices=["morning", "severe", "overnight_severe", "longrange", "santa"], help="Immediately publish one post type")
+    ap.add_argument("--dry-run", choices=["morning", "severe", "overnight_severe", "winter", "alert", "longrange", "santa", "all"], help="Generate preview text + PNG graphics without posting")
+    ap.add_argument("--post-now", choices=["morning", "severe", "overnight_severe", "winter", "longrange", "santa"], help="Immediately publish one post type")
     ap.add_argument("--verify-token", action="store_true", help="Verify saved Meta Page token & print connected Page")
     args = ap.parse_args()
 
@@ -4869,7 +5557,7 @@ def main() -> int:
         return 0
 
     if args.dry_run:
-        targets = ["morning", "severe", "overnight_severe", "alert", "longrange"] if args.dry_run == "all" else [args.dry_run]
+        targets = ["morning", "severe", "overnight_severe", "winter", "alert", "longrange"] if args.dry_run == "all" else [args.dry_run]
         for t in targets:
             if t == "morning":
                 msg, img = build_morning_post()
@@ -4882,6 +5570,10 @@ def main() -> int:
                 res_ov = build_overnight_severe_post(force_preview=True)
                 if res_ov:
                     deliver(cfg, state, "overnight_severe", res_ov[0], res_ov[1], dry_run=True)
+            elif t == "winter":
+                res_w = build_winter_post(force_preview=True)
+                if res_w:
+                    deliver(cfg, state, "winter", res_w[0], res_w[1], dry_run=True)
             elif t == "alert":
                 sample_alert = {
                     "event": "Tornado Warning",
@@ -4938,6 +5630,13 @@ def main() -> int:
                 if res_ov and deliver(cfg, state, "overnight_severe", res_ov[0], res_ov[1], dry_run=False):
                     state["last_overnight_severe_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
                     state["last_overnight_severe_date"] = res_ov[3]
+                    posted = True
+            elif args.post_now == "winter":
+                res_w = build_winter_post(force_preview=True)
+                if res_w and deliver(cfg, state, "winter", res_w[0], res_w[1], dry_run=False):
+                    state["last_winter_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
+                    state["last_winter_rank"] = res_w[2]
+                    state["last_winter_sig"] = res_w[3]
                     posted = True
             elif args.post_now == "longrange":
                 res_lr = build_longrange_post(force_preview=True)
