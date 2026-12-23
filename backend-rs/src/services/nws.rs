@@ -1527,11 +1527,94 @@ pub fn parse_iem_network_mesh(val: &Value, now_ts: i64, max_age_secs: i64) -> Ve
     out
 }
 
+/// Summary returned by `fetch_domain_station_mesh_with_prev`, preserving full 6-gate QC visibility.
+#[derive(Debug, Clone)]
+pub struct DomainMeshRefreshResult {
+    pub stations: Vec<DomainStationObs>,
+    pub faa_count: usize,
+    pub rwis_passed: usize,
+    pub rwis_rejected: usize,
+    pub carried_forward: usize,
+    pub failed_networks: usize,
+}
+
+/// Pure merge + 6-gate QC step for the statewide ASOS/AWOS + ARDOT RWIS mesh:
+/// - Carries forward any missing FAA ASOS/AWOS or ARDOT RWIS station from `prev_mesh` whose own
+///   `observed_at` timestamp is still fresh (`<= 60 min` old, not `> 15 min` in the future) so a
+///   transient IEM state-network drop (`AR_ASOS` timeout returning 34/165 stations) NEVER wipes
+///   Arkansas FAA anchors or causes false `Gate 3: No FAA anchor` CWOP rejections.
+/// - Re-runs full 6-gate meteorological QC on every ARDOT RWIS roadside probe against the complete
+///   FAA anchor snapshot + 2.5 km RTMA double-lock.
+pub fn merge_domain_station_mesh_with_carryover(
+    fresh_asos: Vec<DomainStationObs>,
+    fresh_rwis: Vec<DomainStationObs>,
+    prev_mesh: Option<&[DomainStationObs]>,
+    now_ts: i64,
+) -> (Vec<DomainStationObs>, usize, usize, usize, usize) {
+    let mut asos_by_id: std::collections::HashMap<String, DomainStationObs> =
+        std::collections::HashMap::with_capacity(fresh_asos.len() + 32);
+    for st in fresh_asos {
+        asos_by_id.insert(st.station_id.clone(), st);
+    }
+
+    let mut rwis_by_id: std::collections::HashMap<String, DomainStationObs> =
+        std::collections::HashMap::with_capacity(fresh_rwis.len() + 16);
+    for rw in fresh_rwis {
+        rwis_by_id.insert(rw.station_id.clone(), rw);
+    }
+
+    let mut carried_forward = 0usize;
+    if let Some(prev) = prev_mesh {
+        for st in prev {
+            let Some(obs_ts) = obs_timestamp_epoch(&st.obs) else {
+                continue;
+            };
+            // Strict <= 60-min freshness guard (never carry forward stale or dead stations)
+            if now_ts - obs_ts > 3600 || obs_ts - now_ts > 900 {
+                continue;
+            }
+            if st.kind == StationKind::FaaAsos {
+                if !asos_by_id.contains_key(&st.station_id) {
+                    asos_by_id.insert(st.station_id.clone(), st.clone());
+                    carried_forward += 1;
+                }
+            } else if st.station_id.starts_with("ARD") && !rwis_by_id.contains_key(&st.station_id) {
+                rwis_by_id.insert(st.station_id.clone(), st.clone());
+                carried_forward += 1;
+            }
+        }
+    }
+
+    let mut combined: Vec<DomainStationObs> = asos_by_id.into_values().collect();
+    let faa_count = combined.len();
+    let faa_anchor_snapshot = combined.clone();
+
+    // Enforce full 6-gate automated meteorological QC (including solar-angle sun-bake, dewpoint & RTMA double-lock!)
+    // on EVERY ARDOT RWIS highway probe against the intact FAA anchor mesh.
+    let mut rwis_passed = 0usize;
+    let mut rwis_rejected = 0usize;
+    for rw in rwis_by_id.into_values() {
+        let rtma_local_t =
+            crate::services::ar_rasters::sample_rtma_point("", rw.lat, rw.lon).map(|(t, _)| t);
+        if qc_validate_citizen_obs_reason(&rw, &faa_anchor_snapshot, rtma_local_t, now_ts).is_ok() {
+            combined.push(rw);
+            rwis_passed += 1;
+        } else {
+            rwis_rejected += 1;
+        }
+    }
+
+    (combined, faa_count, rwis_passed, rwis_rejected, carried_forward)
+}
+
 /// Fetches the live statewide + 50-mile border ASOS/AWOS + ARDOT RWIS rural highway mesh
-/// (~145+ active stations across AR, MO, TN, MS, LA, TX, OK) from Iowa Environmental Mesonet (IEM).
-/// Applies spatial buddy-check QC to RWIS roadside sensors (±12°F vs nearest ASOS) so broken
-/// pavement/roadside probes can never contaminate rural Arkansas ground truth.
-pub async fn fetch_domain_station_mesh(client: &Client) -> Result<Vec<DomainStationObs>> {
+/// (~165 active stations across AR, MO, TN, MS, LA, TX, OK) from Iowa Environmental Mesonet (IEM),
+/// retrying any transient failed state batch once and carrying forward still-fresh (`<= 60 min`)
+/// prior stations so an IEM blip can never drop Arkansas FAA anchors or break Gate 3 QC.
+pub async fn fetch_domain_station_mesh_with_prev(
+    client: &Client,
+    prev_mesh: Option<&[DomainStationObs]>,
+) -> Result<DomainMeshRefreshResult> {
     rate_limit::check_or_err("iem")?;
     let networks = [
         "AR_ASOS", "AR_RWIS", "MO_ASOS", "TN_ASOS", "MS_ASOS", "LA_ASOS", "TX_ASOS", "OK_ASOS",
@@ -1539,67 +1622,120 @@ pub async fn fetch_domain_station_mesh(client: &Client) -> Result<Vec<DomainStat
     let now_ts = chrono::Utc::now().timestamp();
     let max_age_secs = 5400; // 90-minute strict freshness QC
 
-    // Fetch AR ASOS + ARDOT RWIS + 6 border states in gentle parallel batches
-    let mut asos_list: Vec<DomainStationObs> = Vec::with_capacity(120);
+    let mut asos_list: Vec<DomainStationObs> = Vec::with_capacity(140);
     let mut rwis_list: Vec<DomainStationObs> = Vec::with_capacity(40);
     let mut seen = std::collections::HashSet::new();
+    let mut failed_nets: Vec<&'static str> = Vec::new();
+
+    async fn fetch_one_iem_net(
+        http: Client,
+        net: &'static str,
+        now_ts: i64,
+        max_age_secs: i64,
+    ) -> (&'static str, Result<Vec<DomainStationObs>>) {
+        let url = format!(
+            "https://mesonet.agron.iastate.edu/api/1/currents.json?network={}",
+            net
+        );
+        let res = async {
+            let raw = http
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(18))
+                .send()
+                .await?;
+            let val: Value = rate_limit::check_response("iem", raw, 180, 1800)?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok::<Vec<DomainStationObs>, anyhow::Error>(parse_iem_network_mesh(
+                &val,
+                now_ts,
+                max_age_secs,
+            ))
+        }
+        .await;
+        (net, res)
+    }
 
     for chunk in networks.chunks(3) {
         let mut set = tokio::task::JoinSet::new();
         for &net in chunk {
-            let http = client.clone();
-            let url = format!(
-                "https://mesonet.agron.iastate.edu/api/1/currents.json?network={}",
-                net
-            );
-            set.spawn(async move {
-                let raw = http
-                    .get(&url)
-                    .timeout(std::time::Duration::from_secs(18))
-                    .send()
-                    .await?;
-                let val: Value = rate_limit::check_response("iem", raw, 180, 1800)?
-                    .error_for_status()?
-                    .json()
-                    .await?;
-                Ok::<Vec<DomainStationObs>, anyhow::Error>(parse_iem_network_mesh(
-                    &val,
-                    now_ts,
-                    max_age_secs,
-                ))
-            });
+            set.spawn(fetch_one_iem_net(client.clone(), net, now_ts, max_age_secs));
         }
         while let Some(joined) = set.join_next().await {
-            if let Ok(Ok(list)) = joined {
-                for st in list {
-                    if seen.insert(st.station_id.clone()) {
-                        if st.kind == StationKind::FaaAsos {
-                            asos_list.push(st);
-                        } else {
-                            rwis_list.push(st);
+            if let Ok((net, Ok(list))) = joined {
+                if list.is_empty() {
+                    failed_nets.push(net);
+                } else {
+                    for st in list {
+                        if seen.insert(st.station_id.clone()) {
+                            if st.kind == StationKind::FaaAsos {
+                                asos_list.push(st);
+                            } else {
+                                rwis_list.push(st);
+                            }
                         }
                     }
                 }
+            } else if let Ok((net, Err(_))) = joined {
+                failed_nets.push(net);
             }
         }
     }
 
-    // Enforce full 6-gate automated meteorological QC (including solar-angle sun-bake, dewpoint & RTMA double-lock!)
-    // on ARDOT RWIS highway probes instead of skipping Gate 5 on asphalt-heated sensors!
-    let mut combined = asos_list;
-    let faa_anchor_snapshot = combined.clone();
-    for rw in rwis_list {
-        let rtma_local_t = crate::services::ar_rasters::sample_rtma_point("", rw.lat, rw.lon)
-            .map(|(t, _)| t);
-        if qc_validate_citizen_obs_reason(&rw, &faa_anchor_snapshot, rtma_local_t, now_ts).is_ok() {
-            combined.push(rw);
+    // One gentle retry for any state network that transiently timed out or returned empty
+    let mut still_failed = 0usize;
+    if !failed_nets.is_empty() && !rate_limit::is_cooling_down("iem") {
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        let mut retry_set = tokio::task::JoinSet::new();
+        for net in failed_nets {
+            retry_set.spawn(fetch_one_iem_net(client.clone(), net, now_ts, max_age_secs));
         }
+        while let Some(joined) = retry_set.join_next().await {
+            if let Ok((_, Ok(list))) = joined {
+                if list.is_empty() {
+                    still_failed += 1;
+                } else {
+                    for st in list {
+                        if seen.insert(st.station_id.clone()) {
+                            if st.kind == StationKind::FaaAsos {
+                                asos_list.push(st);
+                            } else {
+                                rwis_list.push(st);
+                            }
+                        }
+                    }
+                }
+            } else {
+                still_failed += 1;
+            }
+        }
+    } else {
+        still_failed = failed_nets.len();
     }
+
+    let (combined, faa_count, rwis_passed, rwis_rejected, carried_forward) =
+        merge_domain_station_mesh_with_carryover(asos_list, rwis_list, prev_mesh, now_ts);
 
     if combined.is_empty() {
         anyhow::bail!("No fresh ASOS/AWOS stations returned from IEM domain mesh");
     }
-    Ok(combined)
+    Ok(DomainMeshRefreshResult {
+        stations: combined,
+        faa_count,
+        rwis_passed,
+        rwis_rejected,
+        carried_forward,
+        failed_networks: still_failed,
+    })
+}
+
+/// Convenience wrapper without prior-mesh carry-forward.
+#[allow(dead_code)]
+pub async fn fetch_domain_station_mesh(client: &Client) -> Result<Vec<DomainStationObs>> {
+    fetch_domain_station_mesh_with_prev(client, None)
+        .await
+        .map(|r| r.stations)
 }
 
 /// Returns true if a non-airport Arkansas NWS station ID belongs to an empirically verified

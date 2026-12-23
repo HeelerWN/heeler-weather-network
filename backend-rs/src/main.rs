@@ -857,15 +857,31 @@ fn spawn_live_obs_refresher(state: Arc<AppState>) {
             "KELD", "KHRO",
         ];
         loop {
-            match services::nws::fetch_domain_station_mesh(&state.http).await {
-                Ok(mesh) => {
-                    let count = mesh.len();
-                    state.cache.set("domain_obs_mesh:v1", &mesh, 600);
-                    let hr_matched =
-                        services::verification::verify_hourly_against_live_mesh(&state.cache, &mesh);
+            let prev_mesh = state
+                .cache
+                .get_stale::<Vec<services::nws::DomainStationObs>>("domain_obs_mesh:v1");
+            match services::nws::fetch_domain_station_mesh_with_prev(
+                &state.http,
+                prev_mesh.as_deref(),
+            )
+            .await
+            {
+                Ok(res) => {
+                    let count = res.stations.len();
+                    state.cache.set("domain_obs_mesh:v1", &res.stations, 600);
+                    let hr_matched = services::verification::verify_hourly_against_live_mesh(
+                        &state.cache,
+                        &res.stations,
+                    );
                     info!(
-                        "Live 5-min ASOS/AWOS observation mesh refreshed: {} fresh AR + border stations ({} hourly verifications matched).",
-                        count, hr_matched
+                        "Live 5-min ASOS/AWOS observation mesh refreshed: {} fresh AR + border stations ({} FAA, {}/{} ARDOT RWIS passed 6-gate QC, {} carried-forward, {} failed nets, {} hourly verifications matched).",
+                        count,
+                        res.faa_count,
+                        res.rwis_passed,
+                        res.rwis_passed + res.rwis_rejected,
+                        res.carried_forward,
+                        res.failed_networks,
+                        hr_matched
                     );
                 }
                 Err(e) => {
@@ -8405,6 +8421,100 @@ mod tests {
         assert!(hs_lbl.contains("KCCA") && hs_lbl.contains("KSRC") && hs_lbl.contains("KBVX"));
         let t = hs_obs.temp_f.unwrap();
         assert!(t > 30.0 && t < 33.0, "expected blended rural temp ~31.3F, got {}", t);
+    }
+
+    #[test]
+    fn partial_iem_mesh_drop_carries_forward_fresh_faa_anchors_for_gate3() {
+        use services::nws::{
+            merge_domain_station_mesh_with_carryover, qc_validate_citizen_obs_reason,
+            DomainStationObs, NwsObs, StationKind,
+        };
+
+        // 2026-12-23 22:15:00Z (4:15 PM CST)
+        let now_ts = chrono::DateTime::parse_from_rfc3339("2026-12-23T22:15:00Z")
+            .unwrap()
+            .timestamp();
+        let mk_obs = |t: f64, d: f64, iso: &str| NwsObs {
+            temp_f: Some(t),
+            dewpoint_f: Some(d),
+            humidity_pct: Some(62),
+            wind_mph: Some(8.0),
+            wind_dir: Some("NW".into()),
+            description: Some("Clear".into()),
+            observed_at: Some(iso.into()),
+            pressure_inhg: Some(30.05),
+        };
+
+        // Previous healthy mesh had fresh AR airports (10 min old) + 1 stale 90-min-old station
+        let prev_mesh = vec![
+            DomainStationObs {
+                station_id: "KSRC".into(),
+                lat: 35.210,
+                lon: -91.740,
+                obs: mk_obs(45.0, 33.0, "2026-12-23T22:05:00Z"),
+                kind: StationKind::FaaAsos,
+            },
+            DomainStationObs {
+                station_id: "KLIT".into(),
+                lat: 34.727,
+                lon: -92.224,
+                obs: mk_obs(46.0, 34.0, "2026-12-23T22:05:00Z"),
+                kind: StationKind::FaaAsos,
+            },
+            DomainStationObs {
+                station_id: "KOLD".into(),
+                lat: 35.000,
+                lon: -92.000,
+                obs: mk_obs(44.0, 32.0, "2026-12-23T20:40:00Z"), // 95 min stale -> MUST NOT carry forward!
+                kind: StationKind::FaaAsos,
+            },
+        ];
+
+        // Simulate AR_ASOS dropping on IEM: fresh_asos only has 1 distant TX airport (> 200 mi away)
+        let fresh_asos = vec![DomainStationObs {
+            station_id: "KTYR".into(),
+            lat: 32.354,
+            lon: -95.402,
+            obs: mk_obs(50.0, 36.0, "2026-12-23T22:10:00Z"),
+            kind: StationKind::FaaAsos,
+        }];
+        let fresh_rwis = vec![
+            DomainStationObs {
+                station_id: "ARD05".into(),
+                lat: 35.090,
+                lon: -91.900,
+                obs: mk_obs(45.5, 33.5, "2026-12-23T22:10:00Z"),
+                kind: StationKind::CitizenCwop,
+            },
+            DomainStationObs {
+                station_id: "ARD99".into(),
+                lat: 35.095,
+                lon: -91.905,
+                obs: mk_obs(61.0, 33.5, "2026-12-23T22:10:00Z"), // +15.5F broken hot sensor -> MUST fail Gate 3!
+                kind: StationKind::CitizenCwop,
+            },
+        ];
+
+        let (merged, faa_cnt, rwis_pass, rwis_rej, carried) =
+            merge_domain_station_mesh_with_carryover(fresh_asos, fresh_rwis, Some(&prev_mesh), now_ts);
+        assert_eq!(carried, 2, "Only fresh KSRC & KLIT should carry forward (not stale KOLD)");
+        assert_eq!(faa_cnt, 3, "Expected KTYR + carried KSRC & KLIT");
+        assert!(!merged.iter().any(|s| s.station_id == "KOLD"), "Stale station must never carry forward");
+        assert_eq!(rwis_pass, 1, "Healthy ARD05 should pass all 6 gates using carried FAA anchors");
+        assert_eq!(rwis_rej, 1, "Hot broken ARD99 must still be rejected by Gate 3");
+
+        // Healthy Beebe CWOP station must now pass Gate 3 instead of failing "No FAA anchor"!
+        let cwop_beebe = DomainStationObs {
+            station_id: "G2926".into(),
+            lat: 35.070,
+            lon: -91.890,
+            obs: mk_obs(45.2, 33.8, "2026-12-23T22:12:00Z"),
+            kind: StationKind::CitizenCwop,
+        };
+        assert_eq!(
+            qc_validate_citizen_obs_reason(&cwop_beebe, &merged, Some(45.0), now_ts),
+            Ok(())
+        );
     }
 
     #[test]
