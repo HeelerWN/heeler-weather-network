@@ -77,6 +77,9 @@ export interface CurrentConditions {
   heat_risk_level?: number | null;
   heat_risk_label?: string | null;
   wbgt_f?: number | null;
+  pressure_inhg?: number | null;
+  pressure_hpa?: number | null;
+  pressure_trend?: 'Rising' | 'Falling' | 'Steady' | string | null;
 }
 
 export interface DailyForecast {
@@ -97,6 +100,10 @@ export interface DailyForecast {
   sunset: string | null;
   special_events: string[];
   confidence_pct: number;
+  pressure_inhg?: number | null;
+  pressure_min_inhg?: number | null;
+  pressure_max_inhg?: number | null;
+  pressure_trend?: 'Rising' | 'Falling' | 'Steady' | string | null;
 }
 
 export interface HourlyForecast {

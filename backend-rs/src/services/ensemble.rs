@@ -560,7 +560,7 @@ pub async fn prewarm_point_open_meteo(client: &Client, cache: &CacheStore, lat: 
         }
         let models_param = ENSEMBLE_MODELS.join(",");
         let url = format!(
-            "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,cloud_cover,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,convective_inhibition,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=8",
+            "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,cloud_cover,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,convective_inhibition,freezing_level_height,pressure_msl&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=8",
             glat, glon, models_param
         );
         if let Ok(resp) = client
@@ -593,7 +593,7 @@ pub async fn fetch_point_ensemble(
     let glon = snap_model_coord(loc.lon);
     let models_param = ENSEMBLE_MODELS.join(",");
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,cloud_cover,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,convective_inhibition,freezing_level_height&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=8",
+        "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&models={}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,cloud_cover,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,uv_index,cape,convective_inhibition,freezing_level_height,pressure_msl&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=8",
         glat, glon, models_param
     );
 
@@ -1532,6 +1532,7 @@ pub async fn fetch_point_ensemble(
         let mut day_dew_vals = Vec::new();
         let mut day_wind_vals = Vec::new();
         let mut day_cloud_vals = Vec::new();
+        let mut day_press_hpa = Vec::new();
         let mut day_snow_in = 0.0_f64;
         let mut wet_min_tw_f = f64::INFINITY;
         let mut wet_min_t_f = f64::INFINITY;
@@ -1558,6 +1559,12 @@ pub async fn fetch_point_ensemble(
             let clouds_h = collect_indexed_models_at(hourly_obj, "cloud_cover", hi);
             if let Some(cm) = weighted_mean_indexed(&clouds_h, &w_temp) {
                 day_cloud_vals.push(cm.clamp(0.0, 100.0));
+            }
+            let press_h = collect_indexed_models_at(hourly_obj, "pressure_msl", hi);
+            if let Some(pm) = weighted_mean_indexed(&press_h, &w_temp) {
+                if (930.0..=1067.0).contains(&pm) {
+                    day_press_hpa.push(pm);
+                }
             }
             let snow_h = collect_indexed_models_at(hourly_obj, "snowfall", hi);
             if let Some(sm) = weighted_mean_indexed(&snow_h, &w_pcp) {
@@ -2015,6 +2022,28 @@ pub async fn fetch_point_ensemble(
             .map(|s| format_clock_time(&s))
             .or_else(|| day_solar.as_ref().map(|s| s.sunset_label.clone()));
 
+        let (day_pres_inhg, day_pres_min_inhg, day_pres_max_inhg, day_pres_trend) = if !day_press_hpa.is_empty() {
+            let mean_hpa = day_press_hpa.iter().sum::<f64>() / day_press_hpa.len() as f64;
+            let min_hpa = day_press_hpa.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_hpa = day_press_hpa.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let to_inhg = |hpa: f64| ((hpa * 0.029529983) * 100.0).round() / 100.0;
+            let trend = if day_press_hpa.len() >= 4 {
+                let dp = day_press_hpa[day_press_hpa.len() - 1] - day_press_hpa[0];
+                if dp >= 2.0 {
+                    Some("Rising".to_string())
+                } else if dp <= -2.0 {
+                    Some("Falling".to_string())
+                } else {
+                    Some("Steady".to_string())
+                }
+            } else {
+                Some("Steady".to_string())
+            };
+            (Some(to_inhg(mean_hpa)), Some(to_inhg(min_hpa)), Some(to_inhg(max_hpa)), trend)
+        } else {
+            (None, None, None, None)
+        };
+
         weekly.push(DailyForecast {
             date: date_str.clone(),
             day_label: format_day_label(date_str, d_idx),
@@ -2033,6 +2062,10 @@ pub async fn fetch_point_ensemble(
             sunset: day_sunset,
             special_events,
             confidence_pct: confidence,
+            pressure_inhg: day_pres_inhg,
+            pressure_min_inhg: day_pres_min_inhg,
+            pressure_max_inhg: day_pres_max_inhg,
+            pressure_trend: day_pres_trend,
         });
     }
 
@@ -2078,6 +2111,43 @@ pub async fn fetch_point_ensemble(
     let ens_dew = collect_indexed_models_at(hourly_obj, "dew_point_2m", start_idx);
     let ens_wind = collect_indexed_models_at(hourly_obj, "wind_speed_10m", start_idx);
     let ens_wdir = collect_indexed_models_at(hourly_obj, "wind_direction_10m", start_idx);
+    let ens_press_now_hpa = weighted_mean_indexed(
+        &collect_indexed_models_at(hourly_obj, "pressure_msl", start_idx),
+        &w_now,
+    )
+    .filter(|v| (930.0..=1067.0).contains(v));
+    let cur_press_trend = ens_press_now_hpa.and_then(|p_now| {
+        let dp_opt = if start_idx >= 3 {
+            weighted_mean_indexed(
+                &collect_indexed_models_at(hourly_obj, "pressure_msl", start_idx - 3),
+                &w_now,
+            )
+            .filter(|v| (930.0..=1067.0).contains(v))
+            .map(|p_prev| p_now - p_prev)
+        } else {
+            weighted_mean_indexed(
+                &collect_indexed_models_at(hourly_obj, "pressure_msl", start_idx + 3),
+                &w_now,
+            )
+            .filter(|v| (930.0..=1067.0).contains(v))
+            .map(|p_next| p_next - p_now)
+        };
+        dp_opt.map(|dp| {
+            if dp >= 0.8 {
+                "Rising".to_string()
+            } else if dp <= -0.8 {
+                "Falling".to_string()
+            } else {
+                "Steady".to_string()
+            }
+        })
+    });
+    let cur_press_inhg = obs
+        .and_then(|o| o.pressure_inhg)
+        .filter(|v| (27.5..=31.5).contains(v))
+        .or_else(|| ens_press_now_hpa.map(|hpa| hpa * 0.029529983))
+        .map(|v| (v * 100.0).round() / 100.0);
+    let cur_press_hpa = cur_press_inhg.map(|v| (v * 33.8638866667 * 10.0).round() / 10.0);
 
     let temp_f = obs_temp.unwrap_or_else(|| {
         cur_hr
@@ -2122,6 +2192,9 @@ pub async fn fetch_point_ensemble(
         heat_risk_level: None,
         heat_risk_label: None,
         wbgt_f: None,
+        pressure_inhg: cur_press_inhg,
+        pressure_hpa: cur_press_hpa,
+        pressure_trend: cur_press_trend,
     };
 
     let today = weekly.first().cloned().ok_or_else(|| anyhow!("No daily data"))?;
@@ -3711,6 +3784,9 @@ pub async fn fetch_met_no_backup_ensemble(
     let mut first_rh: Option<f64> = None;
     let mut first_wind_mph: Option<f64> = None;
     let mut first_wind_deg: Option<f64> = None;
+    let mut first_press_hpa: Option<f64> = None;
+    let mut press_series_hpa: Vec<f64> = Vec::new();
+    let mut daily_press_buckets: std::collections::BTreeMap<String, Vec<f64>> = std::collections::BTreeMap::new();
     let mut first_cond: String = "Partly Cloudy".into();
     let mut peak_gust_mph: i32 = 0;
 
@@ -3745,6 +3821,19 @@ pub async fn fetch_met_no_backup_ensemble(
             .and_then(|d| d.get("wind_from_direction"))
             .and_then(|v| v.as_f64())
             .unwrap_or(180.0);
+        let press_hpa = inst
+            .and_then(|d| d.get("air_pressure_at_sea_level"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| (930.0..=1067.0).contains(v));
+        if let Some(ph) = press_hpa {
+            if first_press_hpa.is_none() {
+                first_press_hpa = Some(ph);
+            }
+            if press_series_hpa.len() < 8 {
+                press_series_hpa.push(ph);
+            }
+            daily_press_buckets.entry(date_str.clone()).or_default().push(ph);
+        }
 
         let precip_mm = step
             .pointer("/data/next_1_hours/details/precipitation_amount")
@@ -3860,6 +3949,23 @@ pub async fn fetch_met_no_backup_ensemble(
             special_events.push("Excessive Heat".into());
         }
 
+        let (dp_inhg, dp_min, dp_max, dp_trend) = match daily_press_buckets.get(&date_str) {
+            Some(pv) if !pv.is_empty() => {
+                let mean_hpa = pv.iter().sum::<f64>() / pv.len() as f64;
+                let min_hpa = pv.iter().copied().fold(f64::INFINITY, f64::min);
+                let max_hpa = pv.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let to_inhg = |hpa: f64| ((hpa * 0.029529983) * 100.0).round() / 100.0;
+                let tr = if pv.len() >= 3 {
+                    let dp = pv[pv.len() - 1] - pv[0];
+                    if dp >= 2.0 { "Rising" } else if dp <= -2.0 { "Falling" } else { "Steady" }
+                } else {
+                    "Steady"
+                };
+                (Some(to_inhg(mean_hpa)), Some(to_inhg(min_hpa)), Some(to_inhg(max_hpa)), Some(tr.to_string()))
+            }
+            _ => (None, None, None, None),
+        };
+
         weekly.push(DailyForecast {
             date: date_str.clone(),
             day_label: format_day_label(&date_str, idx),
@@ -3882,6 +3988,10 @@ pub async fn fetch_met_no_backup_ensemble(
             sunset: sun.as_ref().map(|s| s.sunset_label.clone()),
             special_events,
             confidence_pct: 74,
+            pressure_inhg: dp_inhg,
+            pressure_min_inhg: dp_min,
+            pressure_max_inhg: dp_max,
+            pressure_trend: dp_trend,
         });
     }
 
@@ -3921,6 +4031,19 @@ pub async fn fetch_met_no_backup_ensemble(
     let cur_feels = compute_feels_like_f(cur_temp, cur_rh as f64, cur_wind);
     let bias_f = obs.and_then(|o| o.temp_f).map(|ot| model_t - ot);
 
+    let met_cur_pres_inhg = obs
+        .and_then(|o| o.pressure_inhg)
+        .filter(|v| (27.5..=31.5).contains(v))
+        .or_else(|| first_press_hpa.map(|hpa| hpa * 0.029529983))
+        .map(|v| (v * 100.0).round() / 100.0);
+    let met_cur_pres_hpa = met_cur_pres_inhg.map(|v| (v * 33.8638866667 * 10.0).round() / 10.0);
+    let met_cur_trend = if press_series_hpa.len() >= 4 {
+        let dp = press_series_hpa[3] - press_series_hpa[0];
+        Some(if dp >= 0.8 { "Rising" } else if dp <= -0.8 { "Falling" } else { "Steady" }.to_string())
+    } else {
+        None
+    };
+
     let current = CurrentConditions {
         temp_f: (cur_temp * 10.0).round() / 10.0,
         feels_like_f: (cur_feels * 10.0).round() / 10.0,
@@ -3937,6 +4060,9 @@ pub async fn fetch_met_no_backup_ensemble(
         heat_risk_level: None,
         heat_risk_label: None,
         wbgt_f: None,
+        pressure_inhg: met_cur_pres_inhg,
+        pressure_hpa: met_cur_pres_hpa,
+        pressure_trend: met_cur_trend,
     };
 
     Ok(PointEnsembleResult {

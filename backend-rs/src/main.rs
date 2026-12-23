@@ -1751,6 +1751,11 @@ fn apply_live_obs_overlay(
     if obs.observed_at.is_some() {
         resp.current.observed_at = obs.observed_at.clone();
     }
+    if let Some(p_inhg) = obs.pressure_inhg.filter(|v| (27.5..=31.5).contains(v)) {
+        let r_inhg = (p_inhg * 100.0).round() / 100.0;
+        resp.current.pressure_inhg = Some(r_inhg);
+        resp.current.pressure_hpa = Some((r_inhg * 33.8638866667 * 10.0).round() / 10.0);
+    }
 
     // Keep Today's High/Low anchored to live observed temperature so bounds never contradict outside reality.
     let ot_i = live_temp_f.round() as i32;
@@ -8235,6 +8240,9 @@ mod tests {
                 heat_risk_level: None,
                 heat_risk_label: None,
                 wbgt_f: None,
+                pressure_inhg: Some(30.12),
+                pressure_hpa: Some(1020.0),
+                pressure_trend: Some("Steady".into()),
             },
             today: models::DailyForecast {
                 date: "2026-12-14".into(),
@@ -8254,6 +8262,10 @@ mod tests {
                 sunset: None,
                 special_events: vec![],
                 confidence_pct: 85,
+                pressure_inhg: Some(30.10),
+                pressure_min_inhg: Some(30.04),
+                pressure_max_inhg: Some(30.16),
+                pressure_trend: Some("Steady".into()),
             },
             severe_summary: models::SevereSummaryCard {
                 tornado_prob_pct: 0,
@@ -8294,12 +8306,15 @@ mod tests {
             wind_dir: Some("NW".into()),
             description: Some("Clear".into()),
             observed_at: Some("2026-12-15T04:15:00Z".into()),
+            pressure_inhg: Some(29.62),
         };
         apply_live_obs_overlay(&mut home, &newer, None);
         assert_eq!(home.current.temp_f, 32.0);
         assert!(home.current.feels_like_f < 26.0);
         assert_eq!(home.current.wind_dir, "NW");
         assert_eq!(home.today.low_min_f, 32);
+        assert_eq!(home.current.pressure_inhg, Some(29.62));
+        assert_eq!(home.current.pressure_hpa, Some(1003.0));
 
         // Older obs must NOT overwrite newer reading
         let older = services::nws::NwsObs {
@@ -8310,9 +8325,11 @@ mod tests {
             wind_dir: Some("S".into()),
             description: Some("Clear".into()),
             observed_at: Some("2026-12-15T03:00:00Z".into()),
+            pressure_inhg: Some(30.05),
         };
         apply_live_obs_overlay(&mut home, &older, None);
         assert_eq!(home.current.temp_f, 32.0);
+        assert_eq!(home.current.pressure_inhg, Some(29.62));
     }
 
     #[test]
@@ -8414,6 +8431,7 @@ mod tests {
                     wind_dir: Some("SW".into()),
                     description: Some("Partly Cloudy".into()),
                     observed_at: Some("2026-07-15T19:53:00Z".into()),
+                    pressure_inhg: Some(29.92),
                 },
                 kind: StationKind::FaaAsos,
             },
@@ -8429,6 +8447,7 @@ mod tests {
                     wind_dir: Some("SW".into()),
                     description: Some("Partly Cloudy".into()),
                     observed_at: Some("2026-07-15T19:55:00Z".into()),
+                    pressure_inhg: Some(29.94),
                 },
                 kind: StationKind::FaaAsos,
             },
@@ -8446,6 +8465,7 @@ mod tests {
                 wind_dir: None,
                 description: None,
                 observed_at: Some(ts.into()),
+                pressure_inhg: None,
             },
             kind: StationKind::CitizenCwop,
         };
@@ -8488,6 +8508,7 @@ mod tests {
                     wind_dir: None,
                     description: Some("Clear".into()),
                     observed_at: Some("2026-12-16T01:53:00Z".into()),
+                    pressure_inhg: Some(30.15),
                 },
                 kind: StationKind::FaaAsos,
             },
@@ -8503,6 +8524,7 @@ mod tests {
                     wind_dir: Some("N".into()),
                     description: Some("Clear".into()),
                     observed_at: Some("2026-12-16T01:55:00Z".into()),
+                    pressure_inhg: Some(30.17),
                 },
                 kind: StationKind::FaaAsos,
             },
@@ -8561,6 +8583,7 @@ mod tests {
                     wind_dir: Some("N".into()),
                     description: Some("Clear".into()),
                     observed_at: Some("2026-12-16T01:53:00Z".into()),
+                    pressure_inhg: Some(30.10),
                 },
                 kind: StationKind::FaaAsos,
             },
@@ -8576,6 +8599,7 @@ mod tests {
                     wind_dir: Some("N".into()),
                     description: Some("Clear".into()),
                     observed_at: Some("2026-12-16T01:55:00Z".into()),
+                    pressure_inhg: Some(30.14),
                 },
                 kind: StationKind::FaaAsos,
             },
@@ -8591,6 +8615,7 @@ mod tests {
                     wind_dir: None,
                     description: None,
                     observed_at: Some("2026-12-16T01:48:00Z".into()),
+                    pressure_inhg: Some(28.10), // Uncalibrated backyard barometer must NOT contaminate FAA pressure!
                 },
                 kind: StationKind::CitizenCwop,
             },
@@ -8606,6 +8631,7 @@ mod tests {
                     wind_dir: None,
                     description: None,
                     observed_at: Some("2026-12-16T01:45:00Z".into()),
+                    pressure_inhg: None,
                 },
                 kind: StationKind::CitizenCwop,
             },
@@ -8630,6 +8656,8 @@ mod tests {
         );
         // Gate 6: FAA wind (8.0 mph) is completely unaffected by 0.0 mph CWOP sensors!
         assert_eq!(obs.wind_mph, Some(8.0));
+        // FAA barometers (30.10 / 30.14) are completely unaffected by uncalibrated 28.10 CWOP sensor!
+        assert!(obs.pressure_inhg.map(|p| (30.08..=30.16).contains(&p)).unwrap_or(false));
         assert!(lbl.contains("KSRC") && lbl.contains("G2926") && lbl.contains("(QC)"));
     }
 
@@ -8660,6 +8688,9 @@ mod tests {
                 heat_risk_level: None,
                 heat_risk_label: None,
                 wbgt_f: None,
+                pressure_inhg: None,
+                pressure_hpa: None,
+                pressure_trend: None,
             },
             today: models::DailyForecast {
                 date: "2026-12-16".into(),
@@ -8679,6 +8710,10 @@ mod tests {
                 sunrise: None,
                 sunset: None,
                 confidence_pct: 85,
+                pressure_inhg: None,
+                pressure_min_inhg: None,
+                pressure_max_inhg: None,
+                pressure_trend: None,
             },
             hourly: (0..12)
                 .map(|h| models::HourlyForecast {
@@ -8933,6 +8968,10 @@ mod tests {
             sunset: Some("5:02 PM".into()),
             special_events: vec![],
             confidence_pct: 85,
+            pressure_inhg: None,
+            pressure_min_inhg: None,
+            pressure_max_inhg: None,
+            pressure_trend: None,
         };
         let hourly = (0..6)
             .map(|h| models::HourlyForecast {
@@ -8980,6 +9019,9 @@ mod tests {
                 heat_risk_level: None,
                 heat_risk_label: None,
                 wbgt_f: None,
+                pressure_inhg: None,
+                pressure_hpa: None,
+                pressure_trend: None,
             },
             today: today.clone(),
             hourly,

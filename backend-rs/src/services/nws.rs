@@ -648,6 +648,8 @@ pub struct NwsObs {
     pub wind_dir: Option<String>,
     pub description: Option<String>,
     pub observed_at: Option<String>,
+    #[serde(default)]
+    pub pressure_inhg: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1167,6 +1169,18 @@ pub fn parse_iem_current_obs(val: &Value) -> Option<NwsObs> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
+    let pressure_inhg = row
+        .get("alti")
+        .and_then(|v| v.as_f64())
+        .filter(|v| (27.5..=31.5).contains(v))
+        .or_else(|| {
+            row.get("mslp")
+                .and_then(|v| v.as_f64())
+                .filter(|v| (930.0..=1067.0).contains(v))
+                .map(|hpa| hpa * 0.029529983)
+        })
+        .map(|v| (v * 100.0).round() / 100.0);
+
     if temp_f.is_none() && observed_at.is_none() {
         return None;
     }
@@ -1179,6 +1193,7 @@ pub fn parse_iem_current_obs(val: &Value) -> Option<NwsObs> {
         wind_dir,
         description: sky,
         observed_at,
+        pressure_inhg,
     })
 }
 
@@ -1230,6 +1245,14 @@ fn parse_nws_obs_properties(props: &Value) -> NwsObs {
         .pointer("/windDirection/value")
         .and_then(|v| v.as_f64());
 
+    let pressure_inhg = props
+        .pointer("/barometricPressure/value")
+        .and_then(|v| v.as_f64())
+        .or_else(|| props.pointer("/seaLevelPressure/value").and_then(|v| v.as_f64()))
+        .map(|pa| pa / 3386.3886666667)
+        .filter(|v| (27.5..=31.5).contains(v))
+        .map(|v| (v * 100.0).round() / 100.0);
+
     NwsObs {
         temp_f: temp_c.map(|c| c * 9.0 / 5.0 + 32.0),
         dewpoint_f: dew_c.map(|c| c * 9.0 / 5.0 + 32.0),
@@ -1245,6 +1268,7 @@ fn parse_nws_obs_properties(props: &Value) -> NwsObs {
             .get("timestamp")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
+        pressure_inhg,
     }
 }
 
@@ -1471,6 +1495,18 @@ pub fn parse_iem_network_mesh(val: &Value, now_ts: i64, max_age_secs: i64) -> Ve
             StationKind::FaaAsos
         };
 
+        let pressure_inhg = row
+            .get("alti")
+            .and_then(|v| v.as_f64())
+            .filter(|v| (27.5..=31.5).contains(v))
+            .or_else(|| {
+                row.get("mslp")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| (930.0..=1067.0).contains(v))
+                    .map(|hpa| hpa * 0.029529983)
+            })
+            .map(|v| (v * 100.0).round() / 100.0);
+
         out.push(DomainStationObs {
             station_id,
             lat,
@@ -1483,6 +1519,7 @@ pub fn parse_iem_network_mesh(val: &Value, now_ts: i64, max_age_secs: i64) -> Ve
                 wind_dir,
                 description,
                 observed_at,
+                pressure_inhg,
             },
             kind,
         });
@@ -1762,6 +1799,7 @@ pub fn parse_uscrn_subhourly_tail(
                 wind_dir: None,
                 description: None,
                 observed_at: Some(iso),
+                pressure_inhg: None,
             },
             kind: StationKind::GovResearch,
         });
@@ -2635,6 +2673,22 @@ pub fn synthesize_spatial_obs_with_topo(
         parts.join(" + ")
     };
 
+    // Interpolate official FAA ASOS barometric altimeter readings (never let uncalibrated CWOP barometers corrupt pressure)
+    let mut p_sum = 0.0_f64;
+    let mut w_pres = 0.0_f64;
+    for (dist, st) in faa_ranked.iter().take(4) {
+        if let Some(p) = st.obs.pressure_inhg.filter(|v| (27.5..=31.5).contains(v)) {
+            let wt = 1.0 / (dist * dist + 9.0);
+            p_sum += p * wt;
+            w_pres += wt;
+        }
+    }
+    let final_pressure = if w_pres > 0.0 {
+        Some(((p_sum / w_pres) * 100.0).round() / 100.0)
+    } else {
+        nearest_faa.and_then(|(_, s)| s.obs.pressure_inhg)
+    };
+
     let mut out_obs = NwsObs {
         temp_f: Some(final_temp),
         dewpoint_f: final_dew,
@@ -2645,6 +2699,7 @@ pub fn synthesize_spatial_obs_with_topo(
         observed_at: newest_iso
             .or_else(|| nearest_faa.and_then(|(_, s)| s.obs.observed_at.clone()))
             .or_else(|| fallback_nearest.obs.observed_at.clone()),
+        pressure_inhg: final_pressure,
     };
     let exclude_wind_st = if d_faa <= 15.0 {
         nearest_faa.map(|(_, s)| s.station_id.as_str())
@@ -2873,6 +2928,10 @@ pub async fn fetch_nws_failover_forecast(
             sunset: day_solar.as_ref().map(|s| s.sunset_label.clone()),
             special_events: vec![],
             confidence_pct: 75,
+            pressure_inhg: None,
+            pressure_min_inhg: None,
+            pressure_max_inhg: None,
+            pressure_trend: None,
         });
     }
 
@@ -2971,6 +3030,11 @@ pub async fn fetch_nws_failover_forecast(
         .unwrap_or_else(|| compute_dewpoint_f(cur_temp, cur_rh as f64))
         .min(cur_temp);
     let cur_feels = compute_feels_like_f(cur_temp, cur_rh as f64, cur_wind);
+    let cur_pres_inhg = obs
+        .as_ref()
+        .and_then(|o| o.pressure_inhg)
+        .map(|v| (v * 100.0).round() / 100.0);
+    let cur_pres_hpa = cur_pres_inhg.map(|v| (v * 33.8638866667 * 10.0).round() / 10.0);
     let current = CurrentConditions {
         temp_f: (cur_temp * 10.0).round() / 10.0,
         feels_like_f: (cur_feels * 10.0).round() / 10.0,
@@ -2997,6 +3061,9 @@ pub async fn fetch_nws_failover_forecast(
         heat_risk_level: None,
         heat_risk_label: None,
         wbgt_f: None,
+        pressure_inhg: cur_pres_inhg,
+        pressure_hpa: cur_pres_hpa,
+        pressure_trend: None,
     };
 
     let now_utc = Utc::now();
@@ -3022,6 +3089,10 @@ pub async fn fetch_nws_failover_forecast(
         sunset: fallback_solar.as_ref().map(|s| s.sunset_label.clone()),
         special_events: vec![],
         confidence_pct: 75,
+        pressure_inhg: None,
+        pressure_min_inhg: None,
+        pressure_max_inhg: None,
+        pressure_trend: None,
     });
 
     Ok((current, today, hourly, weekly, detailed_summary))

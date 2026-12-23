@@ -12,6 +12,7 @@ import {
   CloudRain,
   CloudSnow,
   Droplets,
+  Gauge,
   HelpCircle,
   History,
   Moon,
@@ -430,6 +431,17 @@ export function HomePage({
     return '#22c55e';
   };
 
+  const pressureTrendMeta = (trend?: string | null) => {
+    const t = (trend ?? '').toLowerCase();
+    if (t === 'rising') {
+      return { arrow: '↗', label: 'Rising', cls: 'text-[#3c7a57] dark:text-[#78c096]' };
+    }
+    if (t === 'falling') {
+      return { arrow: '↘', label: 'Falling', cls: 'text-[#b36b24] dark:text-[#e5a852]' };
+    }
+    return { arrow: '→', label: 'Steady', cls: 'text-[#6d665b] dark:text-[#98938a]' };
+  };
+
   const showNocturnalTornadoCallout = useMemo(() => {
     const activeAlertsList = liveAlerts ?? data.alerts ?? [];
     const hasTornAlert = activeAlertsList.some(
@@ -677,7 +689,7 @@ export function HomePage({
 
             <div
               className={`mt-6 pt-5 border-t border-[#e8e2d6] dark:border-[#2b2e35] grid ${
-                isPhone ? 'grid-cols-2 gap-4' : 'grid-cols-2 sm:grid-cols-4 gap-4'
+                isPhone ? 'grid-cols-2 gap-4' : 'grid-cols-2 sm:grid-cols-5 gap-4'
               }`}
             >
               <div className="relative">
@@ -765,6 +777,59 @@ export function HomePage({
                 </p>
                 <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
                   Now {current.uv_index.toFixed(1)} · {uvIndexCategory(current.uv_index).label}
+                </p>
+              </div>
+
+              <div
+                className={
+                  isPhone
+                    ? 'col-span-2 pt-3 border-t border-[#e8e2d6]/80 dark:border-[#2b2e35]/80 flex items-center justify-between gap-3'
+                    : ''
+                }
+                title={
+                  current.pressure_inhg != null
+                    ? `Sea-level barometric pressure: ${current.pressure_inhg.toFixed(2)} inHg${
+                        current.pressure_hpa != null ? ` (${current.pressure_hpa.toFixed(1)} mb / hPa)` : ''
+                      }${current.pressure_trend ? ` · 3-hr trend: ${current.pressure_trend}` : ''}`
+                    : 'Sea-level barometric pressure'
+                }
+              >
+                <div>
+                  <p className="text-[11px] uppercase tracking-wider text-[#787166] dark:text-[#8f8a82] font-medium flex items-center gap-1">
+                    <Gauge className="w-3.5 h-3.5 text-[#2c6e91] dark:text-[#82b8d9]" />
+                    Barometer
+                  </p>
+                  <p className="text-lg font-semibold text-[#1f1d1a] dark:text-[#f2efe8] mt-0.5 tabular-nums">
+                    {current.pressure_inhg != null ? (
+                      <>
+                        {current.pressure_inhg.toFixed(2)}{' '}
+                        <span className="text-xs font-medium text-[#787166] dark:text-[#98938a]">inHg</span>
+                        {current.pressure_trend && (
+                          <span className={`ml-1 text-sm font-bold ${pressureTrendMeta(current.pressure_trend).cls}`}>
+                            {pressureTrendMeta(current.pressure_trend).arrow}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      '—'
+                    )}
+                  </p>
+                </div>
+                <p
+                  className={`text-xs font-medium ${
+                    current.pressure_trend
+                      ? pressureTrendMeta(current.pressure_trend).cls
+                      : 'text-[#6d665b] dark:text-[#98938a]'
+                  }`}
+                >
+                  {current.pressure_inhg != null ? (
+                    <>
+                      {current.pressure_trend ? pressureTrendMeta(current.pressure_trend).label : 'Sea-level'}
+                      {current.pressure_hpa != null ? ` · ${Math.round(current.pressure_hpa)} mb` : ''}
+                    </>
+                  ) : (
+                    'Updating...'
+                  )}
                 </p>
               </div>
             </div>
@@ -1046,7 +1111,7 @@ export function HomePage({
               7-Day Forecast
             </h3>
             <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
-              Expected daily high/low ranges, precipitation chances, and humidity across the coming week
+              Expected daily high/low ranges, precipitation chances, barometric pressure, and humidity across the coming week
             </p>
           </div>
 
@@ -1132,7 +1197,7 @@ export function HomePage({
                     )}
                   </div>
 
-                  {(d.sunrise || d.sunset) && (
+                  {(d.sunrise || d.sunset || d.pressure_inhg != null) && (
                     <div className="flex flex-wrap items-center gap-x-3.5 gap-y-0.5 text-[11px] text-[#6d665b] dark:text-[#98938a]">
                       {d.sunrise && (
                         <span className="inline-flex items-center gap-1">
@@ -1146,6 +1211,31 @@ export function HomePage({
                           Sunset {d.sunset}
                         </span>
                       )}
+                      {d.pressure_inhg != null && (() => {
+                        const pMeta = pressureTrendMeta(d.pressure_trend);
+                        const hasRange =
+                          d.pressure_min_inhg != null &&
+                          d.pressure_max_inhg != null &&
+                          d.pressure_max_inhg - d.pressure_min_inhg >= 0.12;
+                        const pText = hasRange
+                          ? `${d.pressure_min_inhg!.toFixed(2)}–${d.pressure_max_inhg!.toFixed(2)} inHg`
+                          : `${d.pressure_inhg.toFixed(2)} inHg`;
+                        const avgMb = Math.round(d.pressure_inhg * 33.8638866667);
+                        const pTitle = `Barometric pressure: ${
+                          d.pressure_min_inhg != null && d.pressure_max_inhg != null
+                            ? `${d.pressure_min_inhg.toFixed(2)}–${d.pressure_max_inhg.toFixed(2)} inHg (avg ${d.pressure_inhg.toFixed(2)} inHg · ${avgMb} mb)`
+                            : `${d.pressure_inhg.toFixed(2)} inHg (${avgMb} mb)`
+                        }${d.pressure_trend ? ` · ${d.pressure_trend}` : ''}`;
+                        return (
+                          <span className="inline-flex items-center gap-1 tabular-nums" title={pTitle}>
+                            <Gauge className="w-3 h-3 text-[#2c6e91] dark:text-[#82b8d9]" />
+                            Barometer {pText}
+                            {d.pressure_trend && (
+                              <span className={`font-bold ${pMeta.cls}`}>{pMeta.arrow}</span>
+                            )}
+                          </span>
+                        );
+                      })()}
                       <span className="inline-flex items-center gap-1">
                         <span aria-hidden="true" className="text-[11px] leading-none">{dayMoon.emoji}</span>
                         {dayMoon.phaseName} ({dayMoon.illuminationPct}%)

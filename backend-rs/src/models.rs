@@ -78,6 +78,12 @@ pub struct CurrentConditions {
     pub heat_risk_label: Option<String>,
     #[serde(default)]
     pub wbgt_f: Option<f64>,
+    #[serde(default)]
+    pub pressure_inhg: Option<f64>,
+    #[serde(default)]
+    pub pressure_hpa: Option<f64>,
+    #[serde(default)]
+    pub pressure_trend: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +105,14 @@ pub struct DailyForecast {
     pub sunset: Option<String>,
     pub special_events: Vec<String>,
     pub confidence_pct: u8,
+    #[serde(default)]
+    pub pressure_inhg: Option<f64>,
+    #[serde(default)]
+    pub pressure_min_inhg: Option<f64>,
+    #[serde(default)]
+    pub pressure_max_inhg: Option<f64>,
+    #[serde(default)]
+    pub pressure_trend: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -331,6 +331,10 @@ mod tests {
             sunset: None,
             special_events: vec![],
             confidence_pct: 85,
+            pressure_inhg: None,
+            pressure_min_inhg: None,
+            pressure_max_inhg: None,
+            pressure_trend: None,
         }
     }
 
