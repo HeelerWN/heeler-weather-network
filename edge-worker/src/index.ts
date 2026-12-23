@@ -921,7 +921,8 @@ function edgeCacheTtl(pathname: string, searchParams: URLSearchParams): number {
   if (pathname === "/api/rivers") return 900;
   if (pathname === "/api/aqi") return 1800;
   if (pathname === "/api/home") return 180;
-  if (pathname === "/api/precip" || pathname === "/api/severe" || pathname === "/api/severe/extended" || pathname === "/api/refs") return 900;
+  if (pathname === "/api/severe") return 300;
+  if (pathname === "/api/precip" || pathname === "/api/severe/extended" || pathname === "/api/refs") return 900;
   if (pathname === "/api/long-range") return 1800;
   if (pathname === "/api/long-range/seasonal") return 3600;
   if (pathname === "/api/ero" || pathname === "/api/wssi" || pathname === "/api/fire-weather") return 1800;
