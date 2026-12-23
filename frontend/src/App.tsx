@@ -34,6 +34,7 @@ import { DesktopUpdateBanner, DesktopUpdateInfo } from './components/DesktopUpda
 import { ForecastLoadingCard, ForecastUpdatingBanner } from './components/ForecastLoadingState';
 import { LocationSearch } from './components/LocationSearch';
 import { alertMatchesLocation, safeStorageGet, safeStorageSet } from './utils/sanitize';
+import { usePageWake } from './utils/pageWake';
 import {
   buildPublicShareUrl,
   desktopInvoke,
@@ -433,10 +434,10 @@ export function App() {
   const [manualRefreshing, setManualRefreshing] = useState<boolean>(false);
   const [aqiData, setAqiData] = useState<AirQualityResponse | null>(null);
   const [liveAlerts, setLiveAlerts] = useState<AlertItem[] | null>(null);
-  const [tabVisible, setTabVisible] = useState<boolean>(
-    typeof document !== 'undefined' ? !document.hidden : true
-  );
+  const { tabVisible, resumeTick } = usePageWake();
   const lastHomeFetchRef = useRef<number>(0);
+  const lastAlertsFetchRef = useRef<number>(0);
+  const lastAqiFetchRef = useRef<{ key: string; ts: number }>({ key: '', ts: 0 });
   // Date-scoped anonymous daily ID (auto-rotates at Central midnight; zero cookies, zero cross-day tracking).
   // Survives iOS Home-Screen PWA reopen/reload & browser refresh so one person checking 10× today counts as 1 view.
   const getDailyVisitorId = useCallback((): string => {
@@ -622,13 +623,6 @@ export function App() {
     },
     [sendTrafficPing]
   );
-
-  // Track browser tab visibility so hidden/minimized tabs pause heavy weather auto-refresh
-  useEffect(() => {
-    const onVis = () => setTabVisible(!document.hidden);
-    document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
-  }, []);
 
   // Zero-tracker anonymous presence heartbeat (45s steady interval; zero pings when Owner Device Mode is ON)
   useEffect(() => {
@@ -853,16 +847,30 @@ export function App() {
     const lon = homeData?.location.lon ?? customCoords?.lon;
     if (lat == null || lon == null) return;
     let cancelled = false;
-    api
-      .aqi(lat, lon)
-      .then((res) => {
-        if (!cancelled) setAqiData(res);
-      })
-      .catch(() => {});
+    const aqiKey = `${lat.toFixed(2)},${lon.toFixed(2)}`;
+    const loadAqi = () => {
+      api
+        .aqi(lat, lon)
+        .then((res) => {
+          if (!cancelled) {
+            setAqiData(res);
+            lastAqiFetchRef.current = { key: aqiKey, ts: Date.now() };
+          }
+        })
+        .catch(() => {});
+    };
+    const isNewLoc = lastAqiFetchRef.current.key !== aqiKey;
+    const isStale = Date.now() - lastAqiFetchRef.current.ts >= 1_800_000;
+    if (isNewLoc || isStale) {
+      loadAqi();
+    }
+    if (!tabVisible) return () => { cancelled = true; };
+    const id = window.setInterval(loadAqi, 1_800_000); // Silent 30-min AQI refresh
     return () => {
       cancelled = true;
+      window.clearInterval(id);
     };
-  }, [homeData?.location.lat, homeData?.location.lon, customCoords?.lat, customCoords?.lon]);
+  }, [homeData?.location.lat, homeData?.location.lon, customCoords?.lat, customCoords?.lon, tabVisible, resumeTick]);
 
   const handleOpenAlertsSignup = () => {
     setActiveTab('about');
@@ -1156,7 +1164,9 @@ export function App() {
         if (!cancelled) {
           setHomeData(d);
           setLiveAlerts(d.alerts);
-          lastHomeFetchRef.current = Date.now();
+          const nowMs = Date.now();
+          lastHomeFetchRef.current = nowMs;
+          lastAlertsFetchRef.current = nowMs;
           // If user saved a clicked map point (no initial label), enrich its saved label/county once resolved
           if (customCoords && !customCoords.label && hasSavedLocation) {
             writeSavedLocation({
@@ -1181,7 +1191,7 @@ export function App() {
     };
   }, [desktopServerReady, geoInitPending, slugInitPending, selectedLoc, customCoords, simulateFailover, homeRefreshNonce]);
 
-  // Silent 5-minute Home auto-refresh (+ immediate catch-up if tab was hidden >= 5m)
+  // Silent 5-minute Home auto-refresh (+ immediate wake catch-up if >= 3m old, matching 180s Edge TTL)
   // NOTE: Uses bypassCache=false so Cloudflare Edge absorbs viral storm-day traffic (180s Edge TTL + browser cache:'no-store').
   useEffect(() => {
     if (!desktopServerReady || !tabVisible) return;
@@ -1195,13 +1205,15 @@ export function App() {
           if (!cancelled) {
             setHomeData(d);
             setLiveAlerts(d.alerts);
-            lastHomeFetchRef.current = Date.now();
+            const nowMs = Date.now();
+            lastHomeFetchRef.current = nowMs;
+            lastAlertsFetchRef.current = nowMs;
           }
         })
         .catch(() => {});
     };
-    // Silent 5-minute live observation refresh (zero Open-Meteo/AI quota; matches 5-min sensor mesh)
-    if (lastHomeFetchRef.current > 0 && Date.now() - lastHomeFetchRef.current >= 300_000) {
+    // Catch up promptly on wake/resume if live observations are >= 3 minutes old
+    if (lastHomeFetchRef.current > 0 && Date.now() - lastHomeFetchRef.current >= 180_000) {
       refreshSilent();
     }
     const id = window.setInterval(refreshSilent, 300_000);
@@ -1209,9 +1221,9 @@ export function App() {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [desktopServerReady, tabVisible, selectedLoc, customCoords, simulateFailover]);
+  }, [desktopServerReady, tabVisible, resumeTick, selectedLoc, customCoords, simulateFailover]);
 
-  // Global sticky NWS Warning Bar auto-refresh every 2 minutes across ALL tabs (paused when hidden)
+  // Global sticky NWS Warning Bar auto-refresh every 2 minutes (+ immediate wake catch-up if >= 60s old)
   useEffect(() => {
     if (!tabVisible) return;
     let cancelled = false;
@@ -1221,16 +1233,20 @@ export function App() {
         .then((res) => {
           if (!cancelled && Array.isArray(res.alerts)) {
             setLiveAlerts(res.alerts);
+            lastAlertsFetchRef.current = Date.now();
           }
         })
         .catch(() => {});
     };
+    if (lastAlertsFetchRef.current > 0 && Date.now() - lastAlertsFetchRef.current >= 60_000) {
+      pollAlerts();
+    }
     const id = window.setInterval(pollAlerts, 120_000);
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [tabVisible]);
+  }, [tabVisible, resumeTick]);
 
   const handleSelectMapPoint = (lat: number, lon: number) => {
     const next = { lat, lon };
@@ -1285,7 +1301,7 @@ export function App() {
       setPrecipLoading(false);
       window.clearInterval(id);
     };
-  }, [desktopServerReady, activeTab, precipTimeframe, precipType, simulateFailover, tabVisible, tabRetryNonce]);
+  }, [desktopServerReady, activeTab, precipTimeframe, precipType, simulateFailover, tabVisible, resumeTick, tabRetryNonce]);
 
   useEffect(() => {
     if (!desktopServerReady || activeTab !== 'severe') return;
@@ -1342,13 +1358,14 @@ export function App() {
       load(sameDayCached);
     }
     if (!tabVisible) return () => { cancelled = true; setSevereLoading(false); };
-    const id = window.setInterval(() => load(true), 900_000); // Silent 15-min refresh
+    const severeIntervalMs = severeDay === '4-8' ? 900_000 : 300_000; // 5-min on Days 1-3 (matches 300s Edge TTL), 15-min on Days 4-8
+    const id = window.setInterval(() => load(true), severeIntervalMs);
     return () => {
       cancelled = true;
       setSevereLoading(false);
       window.clearInterval(id);
     };
-  }, [desktopServerReady, activeTab, simulateFailover, severeDay, tabVisible, tabRetryNonce]);
+  }, [desktopServerReady, activeTab, simulateFailover, severeDay, tabVisible, resumeTick, tabRetryNonce]);
 
   useEffect(() => {
     if (!desktopServerReady || activeTab !== 'longrange') return;
@@ -1395,7 +1412,7 @@ export function App() {
       setLongRangeLoading(false);
       window.clearInterval(id);
     };
-  }, [desktopServerReady, activeTab, selectedLoc, customCoords, simulateFailover, tabVisible, longRangeRetryNonce]);
+  }, [desktopServerReady, activeTab, selectedLoc, customCoords, simulateFailover, tabVisible, resumeTick, longRangeRetryNonce]);
 
   useEffect(() => {
     if (!desktopServerReady || activeTab !== 'longrange') return;
@@ -1430,7 +1447,7 @@ export function App() {
       setSeasonalLoading(false);
       window.clearInterval(id);
     };
-  }, [desktopServerReady, activeTab, simulateFailover, tabVisible, seasonalRetryNonce]);
+  }, [desktopServerReady, activeTab, simulateFailover, tabVisible, resumeTick, seasonalRetryNonce]);
 
   useEffect(() => {
     if (!desktopServerReady || activeTab !== 'drought') return;
@@ -1469,7 +1486,7 @@ export function App() {
       setDroughtLoading(false);
       window.clearInterval(id);
     };
-  }, [desktopServerReady, activeTab, tabVisible, tabRetryNonce]);
+  }, [desktopServerReady, activeTab, tabVisible, resumeTick, tabRetryNonce]);
 
   useEffect(() => {
     if (!desktopServerReady || activeTab !== 'wildfire') return;
@@ -1508,7 +1525,7 @@ export function App() {
       setWildfireLoading(false);
       window.clearInterval(id);
     };
-  }, [desktopServerReady, activeTab, tabVisible, tabRetryNonce]);
+  }, [desktopServerReady, activeTab, tabVisible, resumeTick, tabRetryNonce]);
 
   useEffect(() => {
     if (!desktopServerReady || activeTab !== 'spaceweather') return;
@@ -1540,7 +1557,7 @@ export function App() {
       setSpaceWeatherLoading(false);
       window.clearInterval(id);
     };
-  }, [desktopServerReady, activeTab, simulateFailover, tabVisible, tabRetryNonce]);
+  }, [desktopServerReady, activeTab, simulateFailover, tabVisible, resumeTick, tabRetryNonce]);
 
   useEffect(() => {
     if (!desktopServerReady || activeTab !== 'about') return;
@@ -1567,7 +1584,7 @@ export function App() {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [desktopServerReady, activeTab, tabVisible, tabRetryNonce]);
+  }, [desktopServerReady, activeTab, tabVisible, resumeTick, tabRetryNonce]);
 
   const currentLocObj = locations.find((l) => l.id === selectedLoc);
   const locationLabel = homeData

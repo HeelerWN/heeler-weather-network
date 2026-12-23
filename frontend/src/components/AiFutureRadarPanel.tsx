@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { api, resolveApiUrl } from '../api';
 import { escapeHtml } from '../utils/sanitize';
+import { usePageWake } from '../utils/pageWake';
 import type { DomainGeoJson, LocationSpec, RadarNowcastResponse, ViewMode } from '../types';
 
 interface AiFutureRadarPanelProps {
@@ -52,15 +53,8 @@ export function AiFutureRadarPanel({
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [speedMs, setSpeedMs] = useState<number>(750);
   const [opacity, setOpacity] = useState<number>(0.82);
-  const [tabVisible, setTabVisible] = useState<boolean>(
-    typeof document !== 'undefined' ? !document.hidden : true
-  );
-
-  useEffect(() => {
-    const onVis = () => setTabVisible(!document.hidden);
-    document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
-  }, []);
+  const { tabVisible, resumeTick } = usePageWake();
+  const lastFetchRef = useRef<number>(0);
 
   const mapDivRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -71,30 +65,37 @@ export function AiFutureRadarPanel({
   const onSelectPointRef = useRef(onSelectPoint);
   onSelectPointRef.current = onSelectPoint;
 
-  const loadNowcast = async (bypassCache = false) => {
-    setLoading(true);
+  const loadNowcast = async (bypassCache = false, silent = false) => {
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const res = await api.radarNowcast(bypassCache);
       setData(res);
+      lastFetchRef.current = Date.now();
       // Preload all 9 nowcast PNGs in browser memory so loop transitions are instant
       res.frames.forEach((f) => {
         const img = new Image();
         img.src = resolveApiUrl(f.image_url);
       });
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Unable to load AI Future Radar.');
+      if (!silent) {
+        setError(e instanceof Error ? e.message : 'Unable to load AI Future Radar.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
     if (!tabVisible) return;
-    loadNowcast(false);
-    const iv = window.setInterval(() => loadNowcast(false), 5 * 60 * 1000);
+    if (lastFetchRef.current === 0) {
+      loadNowcast(false, false);
+    } else if (Date.now() - lastFetchRef.current >= 180_000) {
+      loadNowcast(false, true);
+    }
+    const iv = window.setInterval(() => loadNowcast(false, true), 5 * 60 * 1000);
     return () => window.clearInterval(iv);
-  }, [tabVisible]);
+  }, [tabVisible, resumeTick]);
 
   // Playback timer (paused when tab is hidden)
   const totalFrames = data?.frames.length ?? 0;

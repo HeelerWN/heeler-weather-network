@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import { AlertTriangle, CloudRain, Droplets, ExternalLink, Snowflake, Sparkles, Waves } from 'lucide-react';
 import { api, resolveApiUrl } from '../api';
 import { escapeHtml, safeExternalUrl } from '../utils/sanitize';
+import { usePageWake } from '../utils/pageWake';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
 import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
 import type {
@@ -312,27 +313,40 @@ export function PrecipPage({
   const [showWssi, setShowWssi] = useState<boolean>(true);
   const [showRefs3km, setShowRefs3km] = useState<boolean>(true);
   const refs3km = data?.refs_3km ?? null;
+  const { tabVisible, resumeTick } = usePageWake();
+  const lastEroFetchRef = useRef<{ day: number; ts: number }>({ day: 0, ts: 0 });
+  const lastRiversFetchRef = useRef<number>(0);
 
   const eroDay = timeframe === '1d' ? 1 : timeframe === '3d' ? 2 : 3;
 
   useEffect(() => {
     let cancelled = false;
-    api
-      .ero(eroDay)
-      .then((res) => {
-        if (!cancelled) setEro(res);
-      })
-      .catch(() => {});
-    api
-      .wssi(eroDay)
-      .then((res) => {
-        if (!cancelled) setWssi(res);
-      })
-      .catch(() => {});
+    const loadEroWssi = () => {
+      lastEroFetchRef.current = { day: eroDay, ts: Date.now() };
+      api
+        .ero(eroDay)
+        .then((res) => {
+          if (!cancelled) setEro(res);
+        })
+        .catch(() => {});
+      api
+        .wssi(eroDay)
+        .then((res) => {
+          if (!cancelled) setWssi(res);
+        })
+        .catch(() => {});
+    };
+    const isNewDay = lastEroFetchRef.current.day !== eroDay;
+    if (isNewDay || Date.now() - lastEroFetchRef.current.ts >= 1_800_000) {
+      loadEroWssi();
+    }
+    if (!tabVisible) return () => { cancelled = true; };
+    const id = window.setInterval(loadEroWssi, 1_800_000); // Silent 30-min ERO/WSSI refresh
     return () => {
       cancelled = true;
+      window.clearInterval(id);
     };
-  }, [eroDay]);
+  }, [eroDay, tabVisible, resumeTick]);
 
   const iceStormImpact = useMemo(() => {
     if (!data) return null;
@@ -364,9 +378,10 @@ export function PrecipPage({
   }, [data, precipType]);
 
   useEffect(() => {
+    if (!tabVisible) return;
     let cancelled = false;
     const loadRivers = () => {
-      if (typeof document !== 'undefined' && document.hidden) return;
+      lastRiversFetchRef.current = Date.now();
       api
         .rivers()
         .then((res) => {
@@ -374,13 +389,15 @@ export function PrecipPage({
         })
         .catch(() => {});
     };
-    loadRivers();
+    if (lastRiversFetchRef.current === 0 || Date.now() - lastRiversFetchRef.current >= 600_000) {
+      loadRivers();
+    }
     const id = window.setInterval(loadRivers, 900_000); // Silent 15-min river gauge refresh
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, []);
+  }, [tabVisible, resumeTick]);
 
   const isCompact = viewMode !== 'desktop';
   const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[460px]' : 'h-[580px]';

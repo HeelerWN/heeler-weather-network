@@ -31,6 +31,7 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { api, resolveApiUrl } from '../api';
+import { usePageWake } from '../utils/pageWake';
 import { AiFutureRadarPanel } from './AiFutureRadarPanel';
 import { ArkansasBaseMap, type MapSyncState } from './ArkansasBaseMap';
 import type {
@@ -1243,15 +1244,18 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
   const [showPhoneLayers, setShowPhoneLayers] = useState<boolean>(false);
   const isPhoneView = viewMode === 'phone';
   const panelRef = useRef<HTMLElement | null>(null);
-  const [tabVisible, setTabVisible] = useState<boolean>(
-    typeof document !== 'undefined' ? !document.hidden : true
-  );
+  const { tabVisible, resumeTick } = usePageWake();
+  const lastScanRefreshRef = useRef<number>(Date.now());
+  const lastReportsFetchRef = useRef<number>(0);
+  const lastProbSevereFetchRef = useRef<number>(0);
+  const lastGoesFetchRef = useRef<number>(0);
 
-  // Load live NOAA SPC confirmed storm reports (auto-refreshed every 3 min while tab is visible)
+  // Load live NOAA SPC confirmed storm reports (auto-refreshed every 3 min + wake catch-up)
   useEffect(() => {
     if (!tabVisible) return;
     let cancelled = false;
     const loadReports = () => {
+      lastReportsFetchRef.current = Date.now();
       api
         .stormReports()
         .then((r) => {
@@ -1265,19 +1269,22 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
         })
         .catch(() => {});
     };
-    loadReports();
+    if (lastReportsFetchRef.current === 0 || Date.now() - lastReportsFetchRef.current >= 180_000) {
+      loadReports();
+    }
     const id = window.setInterval(loadReports, 180_000);
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [tabVisible]);
+  }, [tabVisible, resumeTick]);
 
-  // Load live 2-minute NOAA/CIMSS ProbSevere v3 storm-cell tracks while tab is visible
+  // Load live 2-minute NOAA/CIMSS ProbSevere v3 storm-cell tracks (+ wake catch-up)
   useEffect(() => {
     if (!tabVisible) return;
     let cancelled = false;
     const loadProbSevere = () => {
+      lastProbSevereFetchRef.current = Date.now();
       api
         .probSevere()
         .then((r) => {
@@ -1285,19 +1292,22 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
         })
         .catch(() => {});
     };
-    loadProbSevere();
+    if (lastProbSevereFetchRef.current === 0 || Date.now() - lastProbSevereFetchRef.current >= 120_000) {
+      loadProbSevere();
+    }
     const id = window.setInterval(loadProbSevere, 120_000);
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [tabVisible]);
+  }, [tabVisible, resumeTick]);
 
-  // Load live NOAA GOES-19 Satellite + GLM Total Lightning (auto-refreshed every 5 min while tab is visible)
+  // Load live NOAA GOES-19 Satellite + GLM Total Lightning (auto-refreshed every 5 min + wake catch-up)
   useEffect(() => {
     if (!tabVisible) return;
     let cancelled = false;
     const loadGoes = () => {
+      lastGoesFetchRef.current = Date.now();
       api
         .goes()
         .then((g) => {
@@ -1305,13 +1315,15 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
         })
         .catch(() => {});
     };
-    loadGoes();
+    if (lastGoesFetchRef.current === 0 || Date.now() - lastGoesFetchRef.current >= 180_000) {
+      loadGoes();
+    }
     const id = window.setInterval(loadGoes, 300_000);
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [tabVisible]);
+  }, [tabVisible, resumeTick]);
 
   // Preload active GOES-19 timeline frame PNGs into browser cache for flicker-free synced radar playback
   useEffect(() => {
@@ -1411,14 +1423,19 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
     };
   }, [expandedMode]);
 
-  // Automatic live radar scan refresh every 5 minutes (inline & Full Screen) while tab is visible
+  // Automatic live radar scan refresh every 5 minutes (+ immediate wake catch-up if >= 3m old)
   useEffect(() => {
     if (!tabVisible) return;
+    if (Date.now() - lastScanRefreshRef.current >= 180_000) {
+      lastScanRefreshRef.current = Date.now();
+      setRefreshNonce((n) => n + 1);
+    }
     const interval = window.setInterval(() => {
+      lastScanRefreshRef.current = Date.now();
       setRefreshNonce((n) => n + 1);
     }, 300_000);
     return () => window.clearInterval(interval);
-  }, [tabVisible]);
+  }, [tabVisible, resumeTick]);
 
   const toggleFullWindow = () => {
     if (expandedMode) {
@@ -1446,13 +1463,6 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
       }
     }
   };
-
-  // Pause radar animation automatically when browser tab is hidden (0% background CPU!)
-  useEffect(() => {
-    const onVis = () => setTabVisible(!document.hidden);
-    document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
-  }, []);
 
   // Shared sweep cache across Radar A and Radar B
   const sweepCacheRef = useRef<Map<string, RadarSweepResponse>>(new Map());

@@ -354,8 +354,21 @@ export function HomePage({
   const moonNow = useMemo(() => computeMoonBasic(nowDate), [nowDate]);
 
   useEffect(() => {
-    const id = window.setInterval(() => setNowDate(new Date()), 15_000);
-    return () => window.clearInterval(id);
+    const tickNow = () => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        setNowDate(new Date());
+      }
+    };
+    const id = window.setInterval(tickNow, 15_000);
+    document.addEventListener('visibilitychange', tickNow);
+    window.addEventListener('pageshow', tickNow);
+    window.addEventListener('focus', tickNow);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', tickNow);
+      window.removeEventListener('pageshow', tickNow);
+      window.removeEventListener('focus', tickNow);
+    };
   }, []);
 
   const currentTimeStr = useMemo(() => {

@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { escapeHtml, safeExternalUrl } from '../utils/sanitize';
 import L from 'leaflet';
 import { Flame, ExternalLink, Search, Ban, Wind, Satellite } from 'lucide-react';
 import { api } from '../api';
 import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
 import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
+import { usePageWake } from '../utils/pageWake';
 import type { AirQualityResponse, DomainGeoJson, GoesResponse, SpcFireWeatherResponse, ViewMode, WildfireResponse } from '../types';
 
 function spcFireStyle(labelOrDn: string | number): { label: string; stroke: string; fill: string } {
@@ -47,38 +48,60 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
   const [goesData, setGoesData] = useState<GoesResponse | null>(null);
   const mapHeight = viewMode === 'phone' ? 'h-[380px]' : viewMode === 'tablet' ? 'h-[480px]' : 'h-[660px]';
   const mapZoom = viewMode === 'phone' ? 6.2 : 7.0;
+  const { tabVisible, resumeTick } = usePageWake();
+  const lastGoesFetchRef = useRef<number>(0);
+  const lastFireFetchRef = useRef<{ day: number; ts: number }>({ day: 0, ts: 0 });
+
+  useEffect(() => {
+    if (!tabVisible) return;
+    let cancelled = false;
+    const loadGoes = () => {
+      lastGoesFetchRef.current = Date.now();
+      api
+        .goes()
+        .then((res) => {
+          if (!cancelled) setGoesData(res);
+        })
+        .catch(() => {});
+    };
+    if (lastGoesFetchRef.current === 0 || Date.now() - lastGoesFetchRef.current >= 300_000) {
+      loadGoes();
+    }
+    const id = window.setInterval(loadGoes, 600_000); // Silent 10-min GOES-19 fire hotspot refresh
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [tabVisible, resumeTick]);
 
   useEffect(() => {
     let cancelled = false;
-    api
-      .goes()
-      .then((res) => {
-        if (!cancelled) setGoesData(res);
-      })
-      .catch(() => {});
+    const loadSpcFire = () => {
+      lastFireFetchRef.current = { day: fireDay, ts: Date.now() };
+      setSpcFireError(false);
+      api
+        .fireWeather(fireDay)
+        .then((res) => {
+          if (!cancelled) {
+            setSpcFire(res);
+            setSpcFireError(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setSpcFireError(true);
+        });
+    };
+    const isNewDay = lastFireFetchRef.current.day !== fireDay;
+    if (isNewDay || Date.now() - lastFireFetchRef.current.ts >= 1_800_000) {
+      loadSpcFire();
+    }
+    if (!tabVisible) return () => { cancelled = true; };
+    const id = window.setInterval(loadSpcFire, 1_800_000); // Silent 30-min SPC Fire Weather refresh
     return () => {
       cancelled = true;
+      window.clearInterval(id);
     };
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    setSpcFireError(false);
-    api
-      .fireWeather(fireDay)
-      .then((res) => {
-        if (!cancelled) {
-          setSpcFire(res);
-          setSpcFireError(false);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setSpcFireError(true);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [fireDay]);
+  }, [fireDay, tabVisible, resumeTick]);
 
   const filteredCounties = (data?.counties ?? []).filter((c) =>
     c.county.toLowerCase().includes(filter.trim().toLowerCase())
