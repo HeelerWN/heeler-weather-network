@@ -3738,6 +3738,7 @@ struct ModelDayPointEval {
     max_gust_24h: f64,
     coinc_precip: f64,
     proxy_best_hr: usize,
+    hourly_scores: [f64; 24],
 }
 
 /// Evaluates one global model's 24-hour severe ingredients at a single point, carrying forward
@@ -3833,6 +3834,10 @@ fn evaluate_model_day_point(
         out.sum_precip += pcp;
 
         let sc = evaluate_extended_hour_ingredients_with_cin(cape, cin, shear, dew, pcp_win);
+        let rel_hr = h_idx - hr_start;
+        if rel_hr < 24 {
+            out.hourly_scores[rel_hr] = sc;
+        }
         let proxy = (cape / 1000.0) * (shear / 25.0)
             + 0.02 * sh01
             + 0.015 * (dew - 45.0).max(0.0)
@@ -3905,6 +3910,142 @@ fn robust_precip_wavg(pairs: &[(f64, f64)], base_pad: f64) -> f64 {
     pairs.iter().map(|(w, v)| w * v.max(0.0)).sum::<f64>() / w_sum
 }
 
+/// Blends up to 3 global models' 24-hour convective-day ingredient curves (Euro 45% + GFS 35% + GEM 20%)
+/// into one continuous 24-hour consensus score curve `[0..24]` + convective-day `start_ct_hr` (6 CST / 7 CDT).
+fn blend_three_center_hourly_curve(
+    euro: Option<ModelDayPointEval>,
+    gfs: Option<ModelDayPointEval>,
+    gem: Option<ModelDayPointEval>,
+) -> ([f64; 24], usize) {
+    let entries: Vec<(f64, ModelDayPointEval)> = [
+        euro.map(|m| (0.45, m)),
+        gfs.map(|m| (0.35, m)),
+        gem.map(|m| (0.20, m)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut curve = [0.0_f64; 24];
+    if entries.is_empty() {
+        return (curve, 6);
+    }
+    let start_ct = entries[0].1.start_ct_hr;
+    let w_sum: f64 = entries.iter().map(|(w, _)| *w).sum();
+    if w_sum <= 0.0 {
+        return (curve, start_ct);
+    }
+    for h in 0..24 {
+        let mut s = 0.0_f64;
+        for (w, m) in &entries {
+            s += w * m.hourly_scores[h];
+        }
+        curve[h] = s / w_sum;
+    }
+    (curve, start_ct)
+}
+
+/// Computes a smooth, bimodal-resistant peak convective-day relative hour (`0..23`) from a 24-hour score curve:
+/// 1) Applies a `[0.25, 0.50, 0.25]` 3-hour temporal filter to suppress single-hour convective noise.
+/// 2) On Day 1 (`min_rel_hr = Some(now_rel - 1)`), prefers active/upcoming hours whenever genuine upcoming
+///    signal exists (`>= 30%` of full-day peak and `>= 3.0`), preventing already-ended afternoon showers from
+///    hiding an approaching evening/overnight severe line.
+/// 3) Uses a `max(0, v - 0.35 * peak)^2`-weighted centroid in linear convective-day hours (`0..23`) so near-tied
+///    bimodal Euro/GFS peaks shift smoothly (`<= 1h`) across neighboring towns instead of jumping 5 hours!
+fn pick_smooth_peak_rel_hour(raw_curve: &[f64; 24], min_rel_hr: Option<usize>) -> Option<usize> {
+    let mut sm = [0.0_f64; 24];
+    for h in 0..24 {
+        let prev = if h > 0 { raw_curve[h - 1] } else { raw_curve[h] };
+        let next = if h + 1 < 24 { raw_curve[h + 1] } else { raw_curve[h] };
+        sm[h] = 0.25 * prev + 0.50 * raw_curve[h] + 0.25 * next;
+    }
+    let full_max = sm.iter().copied().fold(0.0_f64, f64::max);
+    if full_max <= 0.5 {
+        return None;
+    }
+    let start_h = match min_rel_hr {
+        Some(mr) if mr < 24 => {
+            let up_max = sm[mr..24].iter().copied().fold(0.0_f64, f64::max);
+            if up_max >= (full_max * 0.30).max(3.0) {
+                mr
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    };
+    let active_max = sm[start_h..24].iter().copied().fold(0.0_f64, f64::max);
+    if active_max <= 0.5 {
+        return None;
+    }
+    let floor = active_max * 0.35;
+    let mut w_sum = 0.0_f64;
+    let mut h_sum = 0.0_f64;
+    for h in start_h..24 {
+        let excess = (sm[h] - floor).max(0.0);
+        if excess > 0.0 {
+            let w = excess * excess;
+            w_sum += w;
+            h_sum += w * (h as f64);
+        }
+    }
+    if w_sum > 0.0 {
+        Some((h_sum / w_sum).round().clamp(0.0, 23.0) as usize)
+    } else {
+        sm[start_h..24]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(off, _)| start_h + off)
+    }
+}
+
+/// Spatio-temporal mesoscale arrival-hour smoother across all 61 domain stations:
+/// blends each hub's 24-hour 3-center consensus curve across a `60 km` Gaussian neighborhood (`150 km` cutoff)
+/// BEFORE picking each town's smooth peak hour — eliminating 5–11 hr jumps between adjacent towns (like Beebe
+/// and Searcy or Heber Springs) while preserving true West-to-East frontal progression across Arkansas!
+fn smooth_mesoscale_arrival_hours(
+    coords: &[(f64, f64)],
+    curves: &[[f64; 24]],
+    start_ct_hrs: &[usize],
+    min_rel_hr: Option<usize>,
+) -> Vec<Option<usize>> {
+    const SIGMA_KM: f64 = 60.0;
+    const MAX_DIST_KM: f64 = 150.0;
+    const TWO_SIGMA2: f64 = 2.0 * SIGMA_KM * SIGMA_KM;
+    const KM_PER_DEG_LAT: f64 = 111.132;
+    const COS_AR_LAT: f64 = 0.821_15;
+
+    let n = coords.len().min(curves.len()).min(start_ct_hrs.len());
+    let mut out = vec![None; n];
+    for i in 0..n {
+        let (lat_i, lon_i) = coords[i];
+        let mut sp_curve = [0.0_f64; 24];
+        let mut w_sum = 0.0_f64;
+        for j in 0..n {
+            let (lat_j, lon_j) = coords[j];
+            let dy_km = (lat_i - lat_j) * KM_PER_DEG_LAT;
+            let dx_km = (lon_i - lon_j) * KM_PER_DEG_LAT * COS_AR_LAT;
+            let d2 = dx_km * dx_km + dy_km * dy_km;
+            if d2 > MAX_DIST_KM * MAX_DIST_KM {
+                continue;
+            }
+            let w = (-d2 / TWO_SIGMA2).exp();
+            w_sum += w;
+            for h in 0..24 {
+                sp_curve[h] += w * curves[j][h];
+            }
+        }
+        if w_sum > 0.0 {
+            for v in &mut sp_curve {
+                *v /= w_sum;
+            }
+        }
+        out[i] = pick_smooth_peak_rel_hour(&sp_curve, min_rel_hr)
+            .map(|rel| (start_ct_hrs[i] + rel) % 24);
+    }
+    out
+}
+
 /// Blends up to 3 global models (ECMWF IFS 45% + NOAA GFS 35% + Canadian GEM 20%) with
 /// anti-false-alarm outlier dampening when only 1 of 3 models fires while the other 2 are quiet.
 fn blend_three_center_scores(
@@ -3954,15 +4095,20 @@ fn blend_three_center_scores(
         }
     }
 
-    // Peak Central Time hour taken strictly from the highest-scoring (preferring Euro on ties via strict `>`!)
-    let best_ct_hr = entries
-        .iter()
-        .fold(None::<&ModelDayPointEval>, |best, (_, m)| match best {
-            None => Some(m),
-            Some(b) if m.score > b.score => Some(m),
-            _ => best,
-        })
-        .and_then(|m| m.best_hr.map(|rel| (m.start_ct_hr + rel) % 24));
+    // Peak Central Time hour from the true 3-center consensus hourly curve (eliminates winner-take-all model flips!)
+    let (ens_curve, start_ct) = blend_three_center_hourly_curve(euro, gfs, gem);
+    let best_ct_hr = pick_smooth_peak_rel_hour(&ens_curve, None)
+        .map(|rel| (start_ct + rel) % 24)
+        .or_else(|| {
+            entries
+                .iter()
+                .fold(None::<&ModelDayPointEval>, |best, (_, m)| match best {
+                    None => Some(m),
+                    Some(b) if m.score > b.score => Some(m),
+                    _ => best,
+                })
+                .and_then(|m| m.best_hr.map(|rel| (m.start_ct_hr + rel) % 24))
+        });
 
     (score, cape, shear, dew, gust, precip, best_ct_hr)
 }
@@ -5439,6 +5585,8 @@ async fn build_independent_day13_severe_points(
         max_cape: f64,
         max_gust: f64,
         best_ct_hr: Option<usize>,
+        ens_hourly_scores: [f64; 24],
+        start_ct_hr: usize,
         t_raw: f64,
         w_raw: f64,
         h_raw: f64,
@@ -5461,6 +5609,7 @@ async fn build_independent_day13_severe_points(
         let ev_gem = eval_at(gem_arr);
         let (score, max_cape, max_shear, max_dew, max_gust, sum_precip, best_ct_hr) =
             blend_three_center_scores(ev_euro, ev_gfs, ev_gem);
+        let (ens_hourly_scores, start_ct_hr) = blend_three_center_hourly_curve(ev_euro, ev_gfs, ev_gem);
 
         let (uh25, uh75, uh150, maxref50, hlcy200) = refs_snap
             .and_then(|s| s.city_severe_for_date(&loc.id, date_iso, day))
@@ -5838,6 +5987,8 @@ async fn build_independent_day13_severe_points(
             max_cape,
             max_gust,
             best_ct_hr,
+            ens_hourly_scores,
+            start_ct_hr,
             t_raw,
             w_raw,
             h_raw,
@@ -5856,6 +6007,31 @@ async fn build_independent_day13_severe_points(
     let ts_sm = smooth_mesoscale_sig(&raw_coords, &raw_pts.iter().map(|r| r.t_sig_raw).collect::<Vec<_>>());
     let ws_sm = smooth_mesoscale_sig(&raw_coords, &raw_pts.iter().map(|r| r.w_sig_raw).collect::<Vec<_>>());
     let hs_sm = smooth_mesoscale_sig(&raw_coords, &raw_pts.iter().map(|r| r.h_sig_raw).collect::<Vec<_>>());
+
+    // Spatio-temporal 3-center arrival timing: eliminates winner-take-all Euro/GFS model flips (e.g., Beebe 10 PM vs
+    // Searcy 3 AM) and already-passed afternoon shower windows on Day 1 while preserving West->East storm motion!
+    let day1_min_rel_hr: Option<usize> = if day == 1 {
+        let now_utc = Utc::now();
+        let ct_off = services::solar::us_central_offset_hours_utc(now_utc);
+        let now_ct = (now_utc + chrono::Duration::hours(ct_off as i64)).naive_utc();
+        let ref_start_ct = raw_pts.first().map(|r| r.start_ct_hr).unwrap_or(6) as u32;
+        chrono::NaiveDate::parse_from_str(date_iso, "%Y-%m-%d")
+            .ok()
+            .and_then(|d| d.and_hms_opt(ref_start_ct, 0, 0))
+            .and_then(|win_start| {
+                let elapsed_hrs = (now_ct - win_start).num_hours();
+                if (1..=23).contains(&elapsed_hrs) {
+                    Some((elapsed_hrs as usize).saturating_sub(1))
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
+    let raw_curves: Vec<[f64; 24]> = raw_pts.iter().map(|r| r.ens_hourly_scores).collect();
+    let raw_starts: Vec<usize> = raw_pts.iter().map(|r| r.start_ct_hr).collect();
+    let smooth_ct_hrs = smooth_mesoscale_arrival_hours(&raw_coords, &raw_curves, &raw_starts, day1_min_rel_hr);
 
     let mut out = Vec::with_capacity(raw_pts.len());
     for (i, rp) in raw_pts.into_iter().enumerate() {
@@ -5916,7 +6092,7 @@ async fn build_independent_day13_severe_points(
         // so live storm tracks are NEVER frozen for 1–3 hours in the severe cache!
         let has_signal = torn_p >= 2 || wind_p >= 5 || hail_p >= 5;
         let (arrival_time, end_time) = if has_signal {
-            if let Some(ct_hr) = rp.best_ct_hr {
+            if let Some(ct_hr) = smooth_ct_hrs[i].or(rp.best_ct_hr) {
                 (
                     Some(format_ct_hour_single((ct_hr + 22) % 24)),
                     Some(format_ct_hour_single((ct_hr + 2) % 24)),
@@ -8882,5 +9058,55 @@ mod tests {
         assert_eq!(marginal, 0.0);
         let violent = compute_continuous_tornado_sig_raw(1, 22.0, 6.2, 4.20, 380, 35.0, 58.0, 2100.0, 67.0, 1.0, 45, 30, 65);
         assert_eq!(violent, 2.0);
+    }
+
+    #[test]
+    fn smooth_arrival_timing_prevents_nearby_jumps_and_past_windows() {
+        // 1. Bimodal Euro (12 AM = rel 18) vs GFS (5 AM = rel 23) near-tie across Beebe & Searcy (15 mi apart):
+        //    must NEVER jump 5 hours between adjacent towns!
+        let mut beebe_c = [0.0_f64; 24];
+        let mut searcy_c = [0.0_f64; 24];
+        beebe_c[17] = 20.0; beebe_c[18] = 28.0; beebe_c[19] = 22.0; beebe_c[23] = 24.0;
+        searcy_c[17] = 19.0; searcy_c[18] = 26.0; searcy_c[19] = 21.0; searcy_c[23] = 26.5;
+        let mut heber_c = [0.0_f64; 24];
+        // Stale past afternoon shower at 4 PM (rel 10) + real midnight squall line (rel 18)
+        heber_c[10] = 29.0; heber_c[18] = 24.0; heber_c[19] = 20.0;
+
+        let coords = vec![
+            (35.09, -91.90), // Beebe
+            (35.25, -91.74), // Searcy
+            (35.49, -92.03), // Heber Springs
+        ];
+        // At 6:30 PM CT (rel ~12 -> min_rel_hr = 11), Heber's 4 PM (rel 10) shower has ended!
+        let hrs = smooth_mesoscale_arrival_hours(&coords, &[beebe_c, searcy_c, heber_c], &[6, 6, 6], Some(11));
+        let h_beebe = hrs[0].expect("beebe");
+        let h_searcy = hrs[1].expect("searcy");
+        let h_heber = hrs[2].expect("heber");
+        let circ_diff = |a: usize, b: usize| {
+            let d = a.abs_diff(b);
+            d.min(24 - d)
+        };
+        assert!(
+            circ_diff(h_beebe, h_searcy) <= 1,
+            "Beebe ({}h) and Searcy ({}h) must agree within 1h!",
+            h_beebe,
+            h_searcy
+        );
+        assert!(
+            circ_diff(h_beebe, h_heber) <= 1,
+            "Heber Springs ({}h) must track active overnight squall line with Beebe ({}h), not past 4 PM!",
+            h_heber,
+            h_beebe
+        );
+
+        // 2. True West -> East frontal progression across Arkansas (Fort Smith -> Little Rock -> Forrest City) stays intact!
+        let mut fs_c = [0.0_f64; 24]; fs_c[14] = 35.0; fs_c[15] = 40.0; // 8-9 PM
+        let mut lr_c = [0.0_f64; 24]; lr_c[18] = 38.0; lr_c[19] = 35.0; // 12-1 AM
+        let mut fc_c = [0.0_f64; 24]; fc_c[21] = 35.0; fc_c[22] = 38.0; // 3-4 AM
+        let w2e_coords = vec![(35.39, -94.40), (34.75, -92.29), (35.01, -90.79)];
+        let w2e = smooth_mesoscale_arrival_hours(&w2e_coords, &[fs_c, lr_c, fc_c], &[6, 6, 6], None);
+        assert!(matches!(w2e[0], Some(20) | Some(21))); // Fort Smith ~8-9 PM
+        assert!(matches!(w2e[1], Some(0) | Some(1))); // Little Rock ~12-1 AM
+        assert!(matches!(w2e[2], Some(3) | Some(4))); // Forrest City ~3-4 AM
     }
 }
