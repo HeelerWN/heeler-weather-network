@@ -2800,6 +2800,41 @@ _STATE_ABBR_TO_FIPS = {
     "TX": "48",
 }
 
+# Exact 36 out-of-state counties physically touching the Arkansas state border (mirrors backend-rs/src/services/nws.rs)
+_BORDER_TOUCHING_UGCS: set[str] = {
+    # Louisiana parishes touching AR
+    "LAC015", "LAC017", "LAC027", "LAC035", "LAC067", "LAC111", "LAC119", "LAC123",
+    # Missouri counties touching AR
+    "MOC009", "MOC023", "MOC069", "MOC091", "MOC119", "MOC149", "MOC153", "MOC155", "MOC181", "MOC209", "MOC213",
+    # Mississippi counties touching AR
+    "MSC011", "MSC027", "MSC033", "MSC055", "MSC143", "MSC151",
+    # Oklahoma counties touching AR
+    "OKC001", "OKC041", "OKC079", "OKC089", "OKC135",
+    # Tennessee counties touching AR
+    "TNC045", "TNC097", "TNC157", "TNC167",
+    # Texas counties touching AR
+    "TXC037", "TXC067",
+}
+
+_BORDER_TOUCHING_FIPS: set[tuple[str, str]] = {
+    (_STATE_ABBR_TO_FIPS[u[:2]], u[3:])
+    for u in _BORDER_TOUCHING_UGCS
+    if u[:2] in _STATE_ABBR_TO_FIPS and len(u) == 6
+}
+
+_BORDER_TOUCHING_NAMES: set[tuple[str, str]] = {
+    ("Bossier", "LA"), ("Caddo", "LA"), ("Claiborne", "LA"), ("East Carroll", "LA"),
+    ("Morehouse", "LA"), ("Union", "LA"), ("Webster", "LA"), ("West Carroll", "LA"),
+    ("Barry", "MO"), ("Butler", "MO"), ("Dunklin", "MO"), ("Howell", "MO"),
+    ("McDonald", "MO"), ("Oregon", "MO"), ("Ozark", "MO"), ("Pemiscot", "MO"),
+    ("Ripley", "MO"), ("Stone", "MO"), ("Taney", "MO"),
+    ("Bolivar", "MS"), ("Coahoma", "MS"), ("DeSoto", "MS"), ("Issaquena", "MS"),
+    ("Tunica", "MS"), ("Washington", "MS"),
+    ("Adair", "OK"), ("Delaware", "OK"), ("Le Flore", "OK"), ("McCurtain", "OK"), ("Sequoyah", "OK"),
+    ("Dyer", "TN"), ("Lauderdale", "TN"), ("Shelby", "TN"), ("Tipton", "TN"),
+    ("Bowie", "TX"), ("Cass", "TX"),
+}
+
 
 def _norm_county_name(raw: str) -> str:
     s = raw.strip().lower()
@@ -2808,7 +2843,108 @@ def _norm_county_name(raw: str) -> str:
     return s
 
 
-def _extract_alert_county_features(alert: dict[str, Any]) -> tuple[list[dict[str, Any]], int, int]:
+def _compact_county_key(raw: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", _norm_county_name(raw))
+
+
+_BORDER_TOUCHING_NAME_KEYS: set[tuple[str, str]] = {
+    (_compact_county_key(nm), st) for nm, st in _BORDER_TOUCHING_NAMES
+}
+
+
+def _filter_watch_to_ar_and_border(alert: dict[str, Any]) -> dict[str, Any]:
+    """Filters a cross-border Tornado Watch strictly to Arkansas + the 36 directly border-touching
+    out-of-state counties, returning a filtered copy plus dynamic graphic & Facebook caption disclaimers."""
+    raw_ugcs = list(alert.get("ugc_codes") or [])
+    kept_ugcs: list[str] = []
+    ugc_trimmed_states: set[str] = set()
+    ugc_trimmed_cnt = 0
+    for code in raw_ugcs:
+        c = str(code or "").strip().upper()
+        if not c:
+            continue
+        if c.startswith("AR") or c in _BORDER_TOUCHING_UGCS:
+            kept_ugcs.append(c)
+        else:
+            m = re.match(r"^([A-Z]{2})[CZ]\d{3}$", c)
+            if m and m.group(1) != "AR":
+                ugc_trimmed_states.add(m.group(1))
+                ugc_trimmed_cnt += 1
+
+    raw_area = str(alert.get("area_desc") or "").strip()
+    ar_segs: list[str] = []
+    border_segs: list[str] = []
+    area_trimmed_states: set[str] = set()
+    area_trimmed_cnt = 0
+    for seg in raw_area.split(";"):
+        seg = seg.strip()
+        if not seg:
+            continue
+        seg_clean = re.sub(r"\([^)]*\)", "", seg).strip()
+        parts = [p.strip() for p in seg_clean.split(",") if p.strip()]
+        if len(parts) >= 2:
+            st_code = parts[-1].upper()[:2]
+            if st_code == "AR":
+                ar_segs.append(seg)
+            elif st_code in _STATE_ABBR_TO_FIPS:
+                if (_compact_county_key(parts[0]), st_code) in _BORDER_TOUCHING_NAME_KEYS:
+                    border_segs.append(seg)
+                else:
+                    area_trimmed_states.add(st_code)
+                    area_trimmed_cnt += 1
+            else:
+                area_trimmed_states.add(st_code)
+                area_trimmed_cnt += 1
+        else:
+            ar_segs.append(seg)
+
+    kept_segs = ar_segs + border_segs
+    filtered_area_desc = "; ".join(kept_segs) if kept_segs else (raw_area or "Arkansas")
+    trimmed_states = sorted((ugc_trimmed_states | area_trimmed_states) - {"AR"})
+    trimmed_cnt = max(ugc_trimmed_cnt, area_trimmed_cnt)
+
+    if trimmed_states:
+        if len(trimmed_states) == 1:
+            st_list = trimmed_states[0]
+        elif len(trimmed_states) == 2:
+            st_list = f"{trimmed_states[0]} & {trimmed_states[1]}"
+        else:
+            st_list = ", ".join(trimmed_states[:-1]) + f" & {trimmed_states[-1]}"
+        disclaimer_graphic = (
+            f"Coverage Note: Map & county list show Arkansas and directly bordering counties only. "
+            f"This official NWS watch extends further into {st_list} - see weather.gov for full out-of-state boundaries."
+        )
+        disclaimer_caption = (
+            f"Coverage Note: Our map and county list show Arkansas and directly bordering counties only. "
+            f"This official NWS watch extends further into {st_list} — check weather.gov for full out-of-state boundaries."
+        )
+    else:
+        disclaimer_graphic = (
+            "Coverage Note: Map & county list focus on Arkansas and directly bordering counties only - "
+            "see weather.gov for full official NWS watch boundaries."
+        )
+        disclaimer_caption = (
+            "Coverage Note: Our map and county list focus on Arkansas and directly bordering counties only — "
+            "check weather.gov for full official NWS watch boundaries."
+        )
+
+    filtered_alert = dict(alert)
+    filtered_alert["ugc_codes"] = kept_ugcs
+    filtered_alert["area_desc"] = filtered_area_desc
+    return {
+        "filtered_alert": filtered_alert,
+        "filtered_area_desc": filtered_area_desc,
+        "trimmed_states": trimmed_states,
+        "trimmed_count": trimmed_cnt,
+        "disclaimer_graphic": disclaimer_graphic,
+        "disclaimer_caption": disclaimer_caption,
+    }
+
+
+def _extract_alert_county_features(
+    alert: dict[str, Any],
+    ar_and_border_only: bool = False,
+) -> tuple[list[dict[str, Any]], int, int]:
     """Matches exact county polygons from ar_buffer_counties.geojson via NWS UGC FIPS codes (+ area_desc fallback)."""
     fips_targets: set[tuple[str, str]] = set()
     for code in alert.get("ugc_codes") or []:
@@ -2850,6 +2986,8 @@ def _extract_alert_county_features(alert: dict[str, Any]) -> tuple[list[dict[str
         props = feat.get("properties") or {}
         st = str(props.get("STATE") or "").zfill(2)
         cty = str(props.get("COUNTY") or "").zfill(3)
+        if ar_and_border_only and st != "05" and (st, cty) not in _BORDER_TOUCHING_FIPS:
+            continue
         nm = _norm_county_name(str(props.get("NAME") or ""))
         geoid = f"{st}{cty}"
         hit = (st, cty) in fips_targets or (not fips_targets and (st, nm) in name_targets)
@@ -2947,9 +3085,14 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
 
-    geom = alert.get("geometry")
+    watch_scope = _filter_watch_to_ar_and_border(alert) if is_tor_watch else None
+    render_alert = watch_scope["filtered_alert"] if watch_scope is not None else alert
+
+    geom = render_alert.get("geometry")
     has_geom = isinstance(geom, dict)
-    county_feats, ar_cty_cnt, border_cty_cnt = _extract_alert_county_features(alert)
+    county_feats, ar_cty_cnt, border_cty_cnt = _extract_alert_county_features(
+        render_alert, ar_and_border_only=is_tor_watch
+    )
 
     # Always highlight exact counties in NWS Yellow for Tornado Watches (and fallback for any county/zone alert without polygon geometry)
     if county_feats and (is_tor_watch or not has_geom):
@@ -2975,12 +3118,13 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
     draw_arkansas_borders_top(overlay, proj)
     draw_website_city_pins(od, proj, map_box)
     if is_tor_watch and (ar_cty_cnt > 0 or border_cty_cnt > 0):
+        b_word = "County" if border_cty_cnt == 1 else "Counties"
         if ar_cty_cnt > 0 and border_cty_cnt > 0:
-            pill_lbl = f"NWS Tornado Watch · {ar_cty_cnt} AR + {border_cty_cnt} Border Counties (Yellow)"
+            pill_lbl = f"NWS Tornado Watch · {ar_cty_cnt} AR + {border_cty_cnt} Border {b_word} (Yellow)"
         elif ar_cty_cnt > 0:
             pill_lbl = f"NWS Tornado Watch · {ar_cty_cnt} Arkansas {'County' if ar_cty_cnt == 1 else 'Counties'} (Yellow)"
         else:
-            pill_lbl = f"NWS Tornado Watch · {border_cty_cnt} Border Counties (Yellow)"
+            pill_lbl = f"NWS Tornado Watch · {border_cty_cnt} Border {b_word} (Yellow)"
         draw_map_status_pill(od, map_box, pill_lbl)
     draw_map_attribution(od, map_box)
     composite_clipped(canvas, overlay, map_box, radius=16, round_bottom=True)
@@ -2992,15 +3136,16 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
     f_body = load_font(15 if is_tor_watch else 16, bold=True)
     f_small = load_font(15, bold=False)
 
-    d.text((796, 148), "WATCH COUNTIES" if is_tor_watch else "AFFECTED AREAS", fill=sec_hdr_col, font=f_sec)
-    area_lines_max = 7 if is_tor_watch else 4
-    area_line_h = 22 if is_tor_watch else 24
+    d.text((796, 148), "WATCH COUNTIES (AR & BORDER)" if is_tor_watch else "AFFECTED AREAS", fill=sec_hdr_col, font=f_sec)
+    area_lines_max = 6 if is_tor_watch else 4
+    area_line_h = 20 if is_tor_watch else 24
     y_txt = 174
-    for line in wrap_text(d, str(alert.get("area_desc") or "Arkansas"), f_body, 350, max_lines=area_lines_max):
+    area_display = watch_scope["filtered_area_desc"] if watch_scope is not None else str(alert.get("area_desc") or "Arkansas")
+    for line in wrap_text(d, area_display, f_body, 350, max_lines=area_lines_max):
         d.text((796, y_txt), line, fill=(248, 250, 252), font=f_body)
         y_txt += area_line_h
 
-    y_txt = max(y_txt + 12, 268)
+    y_txt = (y_txt + 10) if is_tor_watch else max(y_txt + 12, 268)
     details = []
     if is_tor_watch:
         details.append("Yellow shaded counties = NWS Watch area")
@@ -3019,11 +3164,32 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
     if alert.get("expires"):
         details.append(f"Until: {format_ct_timestamp(alert['expires'])}")
 
+    detail_y_limit = 368 if is_tor_watch else 456
+    detail_step = 22 if is_tor_watch else 24
     for item in details[:7]:
-        if y_txt > 456:
+        if y_txt > detail_y_limit:
             break
         d.text((796, y_txt), fit_single_line(d, f"• {item}", f_small, 350), fill=(253, 224, 71), font=f_small)
-        y_txt += 24
+        y_txt += detail_step
+
+    disc_y1 = y_txt
+    if is_tor_watch and watch_scope is not None:
+        f_disc = load_font(13, bold=False)
+        disc_lines = wrap_text(d, watch_scope["disclaimer_graphic"], f_disc, 334, max_lines=4)
+        disc_h = 16 + len(disc_lines) * 17
+        disc_y0 = max(y_txt + 10, 344)
+        disc_y1 = disc_y0 + disc_h
+        d.rounded_rectangle(
+            (790, disc_y0, 1150, disc_y1),
+            radius=10,
+            fill=(42, 34, 16),
+            outline=(180, 148, 42),
+            width=1,
+        )
+        yd = disc_y0 + 8
+        for dline in disc_lines:
+            d.text((802, yd), dline, fill=(235, 224, 182), font=f_disc)
+            yd += 17
 
     default_instr = (
         "A Tornado WATCH means conditions are favorable for tornadoes. Stay weather-aware, keep NOAA Weather Radio & phone alerts loud, and know your lowest-floor interior shelter."
@@ -3031,7 +3197,7 @@ def render_alert_graphic(alert: dict[str, Any], out_path: Path) -> Path:
         else "Move to an interior room on the lowest floor away from windows immediately. Monitor live radar on heelerwn.com."
     )
     instr = sanitize_public_weather_text(str(alert.get("instruction") or default_instr))
-    box_y0 = max(y_txt + 14, 476)
+    box_y0 = max(disc_y1 + 14, 470) if is_tor_watch else max(y_txt + 14, 476)
     d.rounded_rectangle((790, box_y0, 1150, 676), radius=12, fill=action_bg, outline=accent, width=2)
     d.text((804, box_y0 + 12), "WHAT TO DO NOW", fill=action_hdr_col, font=f_sec)
     yi = box_y0 + 36
@@ -4005,20 +4171,30 @@ def is_high_impact_ar_alert(alert: dict[str, Any]) -> bool:
 
 def build_alert_post(alert: dict[str, Any]) -> tuple[str, Path]:
     ev = str(alert.get("event") or "Severe Weather Warning")
-    is_watch = "watch" in ev.lower()
+    ev_lower = ev.lower()
+    is_watch = "watch" in ev_lower
+    is_tor_watch = "tornado watch" in ev_lower
+    watch_scope = _filter_watch_to_ar_and_border(alert) if is_tor_watch else None
+    post_area_desc = watch_scope["filtered_area_desc"] if watch_scope is not None else str(alert.get("area_desc") or "Arkansas")
+
     exp_ct = format_ct_timestamp(alert.get("expires")) or "See official NWS alert"
     pds_note = "Particularly Dangerous Situation (PDS): YES — explain that PDS means a Particularly Dangerous Situation.\n" if alert.get("is_pds") else ""
     action_rule = (
-        "Alert Type: WATCH — explain that a WATCH means conditions are favorable (be prepared, keep NOAA Weather Radio & phone alerts ready, know your shelter spot; do NOT say 'take cover immediately' unless a Warning is issued).\n"
-        if is_watch
-        else "Alert Type: WARNING — imminent threat; put immediate shelter action FIRST and remind readers to follow official National Weather Service warnings and NOAA Weather Radio.\n"
+        "Alert Type: WATCH — explain that a WATCH means conditions are favorable (be prepared, keep NOAA Weather Radio & phone alerts ready, know your shelter spot; do NOT say 'take cover immediately' unless a Warning is issued). ONLY list counties from the filtered Arkansas & directly bordering counties list below — do not mention distant interior out-of-state counties.\n"
+        if is_tor_watch
+        else (
+            "Alert Type: WATCH — explain that a WATCH means conditions are favorable (be prepared, keep NOAA Weather Radio & phone alerts ready, know your shelter spot; do NOT say 'take cover immediately' unless a Warning is issued).\n"
+            if is_watch
+            else "Alert Type: WARNING — imminent threat; put immediate shelter action FIRST and remind readers to follow official National Weather Service warnings and NOAA Weather Radio.\n"
+        )
     )
+    area_label = "Affected Areas (Arkansas & Directly Bordering Counties Only)" if is_tor_watch else "Affected Areas"
     facts = (
         f"Event: {ev}\n"
         f"{pds_note}"
         f"{action_rule}"
         f"Headline: {alert.get('headline', '')}\n"
-        f"Affected Areas: {alert.get('area_desc', '')}\n"
+        f"{area_label}: {post_area_desc}\n"
         f"Tornado Detection: {format_alert_detection(alert.get('tornado_detection')) or 'N/A'}\n"
         f"Damage Threat: {format_alert_threat(alert.get('damage_threat')) or 'Standard'}\n"
         f"Max Wind / Hail: {alert.get('max_wind_gust', 'N/A')} / {alert.get('max_hail_size', 'N/A')}\n"
@@ -4040,13 +4216,23 @@ def build_alert_post(alert: dict[str, Any]) -> tuple[str, Path]:
             else "Take shelter immediately and follow official National Weather Service warnings."
         )
         ai_text = (
-            f"{icon} {ev.upper()} — {alert.get('area_desc', 'Arkansas')}\n"
+            f"{icon} {ev.upper()} — {post_area_desc}\n"
             f"{alert.get('headline', '')}\n"
             f"{str(alert.get('instruction') or fb_action)[:220]}\n\n"
             "Live radar & county alerts: https://heelerwn.com/"
         )
     elif "heelerwn.com" not in ai_text:
         ai_text += "\n\nLive radar & alerts: https://heelerwn.com/"
+
+    # Deterministically include the AR + directly bordering county coverage disclaimer on every Tornado Watch post
+    if watch_scope is not None:
+        disc_cap = watch_scope["disclaimer_caption"]
+        if "coverage note:" not in ai_text.lower() and "weather.gov" not in ai_text.lower():
+            m_url = re.search(r"(\n+[^\n]*https?://heelerwn\.com[^\n]*)$", ai_text.strip())
+            if m_url:
+                ai_text = ai_text.strip()[: m_url.start()].rstrip() + f"\n\n{disc_cap}" + m_url.group(1)
+            else:
+                ai_text = ai_text.rstrip() + f"\n\n{disc_cap}"
 
     img_path = render_alert_graphic(alert, PREVIEW_DIR / "fb_alert_latest.png")
     return ai_text, img_path
