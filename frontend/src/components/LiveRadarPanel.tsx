@@ -1212,7 +1212,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
   const [showRangeRings, setShowRangeRings] = useState<boolean>(false);
   const [goesData, setGoesData] = useState<GoesResponse | null>(null);
   const [goesLayer, setGoesLayer] = useState<'off' | 'ir' | 'vis' | 'fog'>('off');
-  const [showGlmLightning, setShowGlmLightning] = useState<boolean>(true);
+  const [showGlmLightning, setShowGlmLightning] = useState<boolean>(false);
   const [chimeEnabled, setChimeEnabled] = useState<boolean>(false);
   const [newAlertBanner, setNewAlertBanner] = useState<string | null>(null);
   const seenAlertIdsRef = useRef<Set<string>>(new Set(alerts.map((a) => a.id)));
