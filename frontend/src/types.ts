@@ -439,6 +439,10 @@ export interface VerificationProviderStat {
   low_bias_f?: number | null;
   within_3f_pct?: number | null;
   precip_brier?: number | null;
+  matched_heeler_mae_f?: number | null;
+  matched_provider_mae_f?: number | null;
+  matched_delta_f?: number | null;
+  matched_samples?: number | null;
 }
 
 export interface VerificationScorecard {
@@ -448,6 +452,9 @@ export interface VerificationScorecard {
   observed_station_days: number;
   adaptive_calibration_active: boolean;
   last_verification_run?: string | null;
+  matched_nws_heeler_mae_f?: number | null;
+  matched_nws_official_mae_f?: number | null;
+  matched_nws_samples?: number | null;
   providers: VerificationProviderStat[];
 }
 

@@ -489,6 +489,16 @@ pub struct VerificationProviderStat {
     pub extreme_heat_mae_f: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_precip_brier: Option<f64>,
+    /// WMO/NCEP apples-to-apples head-to-head stats on exact matched (station_id, target_date, lead_days) vs Heeler
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_heeler_mae_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_provider_mae_f: Option<f64>,
+    /// `matched_provider_mae_f - matched_heeler_mae_f`: positive = Heeler beat this provider; negative = provider beat Heeler
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_delta_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_samples: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

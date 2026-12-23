@@ -792,9 +792,9 @@ impl CacheStore {
             heavy_brier_sum: f64,
         }
         let mut stats: HashMap<String, Acc> = HashMap::new();
-        // Exact matched (station_id, target_date, lead_days) intersection for apples-to-apples Heeler vs NWS comparison
+        // Exact matched (station_id, target_date, lead_days) intersection for apples-to-apples comparison vs Heeler
         let mut heeler_by_key: HashMap<(String, String, i32), (f64, f64, Option<f64>, Option<f64>)> = HashMap::new();
-        let mut nws_by_key: HashMap<(String, String, i32), (f64, f64)> = HashMap::new();
+        let mut provider_by_key: HashMap<String, HashMap<(String, String, i32), (f64, f64)>> = HashMap::new();
 
         if let Ok(mut stmt) = conn.prepare(
             "SELECT vf.provider, vf.high_f, vf.low_f, vf.precip_prob_pct,
@@ -823,8 +823,11 @@ impl CacheStore {
                     let (prov, f_hi, f_lo, f_pop, a_hi, a_lo, a_pcp, stn_id, t_date, lead_d) = row;
                     if prov == "heeler_ai" {
                         heeler_by_key.insert((stn_id, t_date, lead_d), (f_hi, f_lo, a_hi, a_lo));
-                    } else if prov == "nws_official" {
-                        nws_by_key.insert((stn_id, t_date, lead_d), (f_hi, f_lo));
+                    } else {
+                        provider_by_key
+                            .entry(prov.clone())
+                            .or_default()
+                            .insert((stn_id, t_date, lead_d), (f_hi, f_lo));
                     }
                     let entry = stats.entry(prov).or_insert(Acc {
                         n_hi: 0,
@@ -890,28 +893,40 @@ impl CacheStore {
         let round2 = |v: f64| (v * 100.0).round() / 100.0;
         let round1 = |v: f64| (v * 10.0).round() / 10.0;
 
-        let mut matched_h_err = 0.0_f64;
-        let mut matched_n_err = 0.0_f64;
-        let mut matched_t_cnt = 0usize;
-        let mut matched_pair_cnt = 0usize;
-        for (k, (nhi, nlo)) in &nws_by_key {
-            if let Some(&(hhi, hlo, a_hi, a_lo)) = heeler_by_key.get(k) {
-                matched_pair_cnt += 1;
-                if let Some(oh) = a_hi {
-                    matched_h_err += (hhi - oh).abs();
-                    matched_n_err += (nhi - oh).abs();
-                    matched_t_cnt += 1;
-                }
-                if let Some(ol) = a_lo {
-                    matched_h_err += (hlo - ol).abs();
-                    matched_n_err += (nlo - ol).abs();
-                    matched_t_cnt += 1;
+        // Compute exact matched (station_id, target_date, lead_days) head-to-head MAE vs Heeler for every provider
+        let compute_matched = |pid: &str| -> (Option<f64>, Option<f64>, Option<f64>, Option<usize>) {
+            let Some(pmap) = provider_by_key.get(pid) else {
+                return (None, None, None, None);
+            };
+            let mut h_err = 0.0_f64;
+            let mut p_err = 0.0_f64;
+            let mut t_cnt = 0usize;
+            let mut pair_cnt = 0usize;
+            for (k, &(phi, plo)) in pmap {
+                if let Some(&(hhi, hlo, a_hi, a_lo)) = heeler_by_key.get(k) {
+                    pair_cnt += 1;
+                    if let Some(oh) = a_hi {
+                        h_err += (hhi - oh).abs();
+                        p_err += (phi - oh).abs();
+                        t_cnt += 1;
+                    }
+                    if let Some(ol) = a_lo {
+                        h_err += (hlo - ol).abs();
+                        p_err += (plo - ol).abs();
+                        t_cnt += 1;
+                    }
                 }
             }
-        }
-        let matched_nws_heeler_mae_f = (matched_t_cnt > 0).then(|| round2(matched_h_err / matched_t_cnt as f64));
-        let matched_nws_official_mae_f = (matched_t_cnt > 0).then(|| round2(matched_n_err / matched_t_cnt as f64));
-        let matched_nws_samples = (matched_pair_cnt > 0).then_some(matched_pair_cnt);
+            if t_cnt == 0 || pair_cnt == 0 {
+                return (None, None, None, None);
+            }
+            let hm = h_err / t_cnt as f64;
+            let pm = p_err / t_cnt as f64;
+            (Some(round2(hm)), Some(round2(pm)), Some(round2(pm - hm)), Some(pair_cnt))
+        };
+
+        let (matched_nws_heeler_mae_f, matched_nws_official_mae_f, _, matched_nws_samples) =
+            compute_matched("nws_official");
 
         let mut providers = Vec::new();
         let mut total_verified_heeler = 0usize;
@@ -935,6 +950,11 @@ impl CacheStore {
                 let cold_ext_mae = (a.n_cold_ext > 0).then(|| round2(a.abs_cold_ext / a.n_cold_ext as f64));
                 let heat_ext_mae = (a.n_heat_ext > 0).then(|| round2(a.abs_heat_ext / a.n_heat_ext as f64));
                 let heavy_brier = (a.n_heavy_pcp > 0).then(|| round2(a.heavy_brier_sum / a.n_heavy_pcp as f64));
+                let (m_heeler, m_prov, m_delta, m_samples) = if pid == "heeler_ai" {
+                    (comb_mae, comb_mae, comb_mae.map(|_| 0.0), (samples > 0).then_some(samples))
+                } else {
+                    compute_matched(pid)
+                };
 
                 providers.push(VerificationProviderStat {
                     provider_id: pid.to_string(),
@@ -950,6 +970,10 @@ impl CacheStore {
                     extreme_cold_mae_f: cold_ext_mae,
                     extreme_heat_mae_f: heat_ext_mae,
                     heavy_precip_brier: heavy_brier,
+                    matched_heeler_mae_f: m_heeler,
+                    matched_provider_mae_f: m_prov,
+                    matched_delta_f: m_delta,
+                    matched_samples: m_samples,
                 });
             } else {
                 providers.push(VerificationProviderStat {
@@ -966,17 +990,37 @@ impl CacheStore {
                     extreme_cold_mae_f: None,
                     extreme_heat_mae_f: None,
                     heavy_precip_brier: None,
+                    matched_heeler_mae_f: None,
+                    matched_provider_mae_f: None,
+                    matched_delta_f: None,
+                    matched_samples: None,
                 });
             }
         }
 
-        // Sort verified providers by combined MAE ascending when data exists; keep Heeler/NWS top when pending
+        // WMO/NCEP matched-pair ranking: rank providers by apples-to-apples `matched_delta_f` vs Heeler
+        // (same stations, same dates, same lead times) so newly added 1-day models can never skip harder days!
+        // Falls back cleanly to raw `combined_mae_f` when Heeler has no verified samples yet.
+        let has_heeler_baseline = total_verified_heeler > 0;
         if providers.iter().any(|p| p.combined_mae_f.is_some()) {
             providers.sort_by(|a, b| {
-                a.combined_mae_f
-                    .unwrap_or(99.0)
-                    .partial_cmp(&b.combined_mae_f.unwrap_or(99.0))
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                let rank_key = |p: &VerificationProviderStat| -> (u8, f64, f64) {
+                    if p.samples == 0 || p.combined_mae_f.is_none() {
+                        return (2, 999.0, 999.0);
+                    }
+                    if has_heeler_baseline {
+                        if let Some(d) = p.matched_delta_f {
+                            return (0, d, p.combined_mae_f.unwrap_or(99.0));
+                        }
+                        return (1, p.combined_mae_f.unwrap_or(99.0), 999.0);
+                    }
+                    (0, p.combined_mae_f.unwrap_or(99.0), 0.0)
+                };
+                let ka = rank_key(a);
+                let kb = rank_key(b);
+                ka.0.cmp(&kb.0)
+                    .then_with(|| ka.1.partial_cmp(&kb.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .then_with(|| ka.2.partial_cmp(&kb.2).unwrap_or(std::cmp::Ordering::Equal))
             });
         }
 
@@ -2205,20 +2249,33 @@ mod tests {
     fn verification_scorecard_and_adaptive_calibration_work() {
         let store = CacheStore::open(":memory:").unwrap();
         let today = Utc::now().format("%Y-%m-%d").to_string();
+        let hard_day = (Utc::now() - ChronoDuration::days(1)).format("%Y-%m-%d").to_string();
+        // Easy day (today): Heeler 1.0°F error beats both HRRR (2.0°F) and NWS (4.0°F)
         store.upsert_verification_observation("KLIT", &today, Some(60.0), Some(40.0), Some(0.25));
         store.upsert_verification_forecast("KLIT", "little-rock-ar", &today, 1, "heeler_ai", 61.0, 41.0, 80.0, 0.2);
+        store.upsert_verification_forecast("KLIT", "little-rock-ar", &today, 1, "gfs_hrrr", 62.0, 42.0, 70.0, 0.2);
         store.upsert_verification_forecast("KLIT", "little-rock-ar", &today, 1, "nws_official", 64.0, 44.0, 50.0, 0.1);
+        // Hard freeze day (yesterday, BEFORE HRRR existed): Heeler has 4.0°F error (raw avg 2.5°F > HRRR raw 2.0°F)
+        store.upsert_verification_observation("KLIT", &hard_day, Some(40.0), Some(20.0), Some(0.0));
+        store.upsert_verification_forecast("KLIT", "little-rock-ar", &hard_day, 1, "heeler_ai", 44.0, 24.0, 0.0, 0.0);
 
         let card = store.compute_verification_scorecard(30, 10, None);
-        assert_eq!(card.observed_station_days, 1);
+        assert_eq!(card.observed_station_days, 2);
         let heeler = card.providers.iter().find(|p| p.provider_id == "heeler_ai").unwrap();
+        let hrrr = card.providers.iter().find(|p| p.provider_id == "gfs_hrrr").unwrap();
         let nws = card.providers.iter().find(|p| p.provider_id == "nws_official").unwrap();
-        assert_eq!(heeler.high_mae_f, Some(1.0));
+        assert_eq!(heeler.high_mae_f, Some(2.5));
+        assert_eq!(hrrr.high_mae_f, Some(2.0));
         assert_eq!(nws.high_mae_f, Some(4.0));
-        assert_eq!(heeler.within_3f_pct, Some(100.0));
+        assert_eq!(hrrr.matched_heeler_mae_f, Some(1.0));
+        assert_eq!(hrrr.matched_provider_mae_f, Some(2.0));
+        assert_eq!(hrrr.matched_delta_f, Some(1.0)); // Heeler beat HRRR by 1.0°F on their matched day!
+        assert_eq!(nws.matched_delta_f, Some(3.0));
         assert_eq!(nws.within_3f_pct, Some(0.0));
-        // Heeler should rank above NWS when lower MAE
+        // Even though HRRR skipped the hard freeze day (raw 2.0 < Heeler raw 2.5), Heeler MUST rank #1 via matched head-to-head!
         assert_eq!(card.providers[0].provider_id, "heeler_ai");
+        assert_eq!(card.providers[1].provider_id, "gfs_hrrr");
+        assert_eq!(card.providers[2].provider_id, "nws_official");
 
         // Verify exogenous statewide-pooled adaptive bias & sharper skill multipliers
         for day_off in 1..=6i64 {

@@ -369,8 +369,8 @@ export function AboutPage({
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               Automated daily grading across <strong>{ver?.stations_tracked ?? 32} official Arkansas airport weather stations</strong>{' '}
-              — comparing Heeler Weather Network head-to-head against the National Weather Service and every major weather model.
-              Lower Avg Temp Miss is better; Rain Accuracy (Brier) runs 0.00 (perfect) to 0.25 (coin flip).
+              — ranked by <strong>exact same-day, same-station, same-lead Head-to-Head comparison vs. Heeler</strong> so newly added
+              models can&apos;t skip tougher weather days. Lower Avg Temp Miss is better; Rain Accuracy (Brier) runs 0.00 (perfect) to 0.25 (coin flip).
             </p>
           </div>
           {ver?.last_verification_run && (
@@ -425,9 +425,26 @@ export function AboutPage({
         {ver && ver.providers.some((p) => p.samples > 0) ? (
           isCompact ? (
             <div className={`grid ${viewMode === 'tablet' ? 'grid-cols-2' : 'grid-cols-1'} gap-2.5 text-xs`}>
-              {ver.providers.map((p) => {
+              {ver.providers.map((p, idx) => {
                 const isHeeler = p.provider_id === 'heeler_ai';
                 const isNws = p.provider_id === 'nws_official';
+                const delta = p.matched_delta_f;
+                const matchedLabel = isHeeler
+                  ? 'Baseline'
+                  : delta === null || delta === undefined
+                  ? '—'
+                  : Math.abs(delta) < 0.005
+                  ? 'Tied (0.00°F)'
+                  : delta > 0
+                  ? `Heeler ${delta.toFixed(2)}°F better`
+                  : `${Math.abs(delta).toFixed(2)}°F ahead`;
+                const matchedTone = isHeeler
+                  ? 'text-cyan-700 dark:text-cyan-300'
+                  : delta !== null && delta !== undefined && delta > 0.005
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : delta !== null && delta !== undefined && delta < -0.005
+                  ? 'text-amber-600 dark:text-amber-400'
+                  : 'text-slate-500 dark:text-slate-400';
                 return (
                   <div
                     key={p.provider_id}
@@ -440,7 +457,10 @@ export function AboutPage({
                     }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <span className="font-bold text-slate-900 dark:text-white">{p.label}</span>
+                      <span className="font-bold text-slate-900 dark:text-white">
+                        {p.samples > 0 && <span className="font-mono text-slate-400 mr-1.5">#{idx + 1}</span>}
+                        {p.label}
+                      </span>
                       {isHeeler && (
                         <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-700 dark:text-cyan-300">
                           Hybrid AI
@@ -453,10 +473,20 @@ export function AboutPage({
                       )}
                     </div>
                     <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px] text-slate-700 dark:text-slate-300">
-                      <div>Avg Temp Miss: <strong>{fmtDeg(p.combined_mae_f)}</strong></div>
-                      <div>Within ±3°F: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPct(p.within_3f_pct)}</strong></div>
+                      <div>
+                        Same Days:{' '}
+                        <strong className={matchedTone}>{matchedLabel}</strong>
+                      </div>
+                      <div>
+                        Avg Miss: <strong>{fmtDeg(p.combined_mae_f)}</strong>
+                        {!isHeeler && p.matched_heeler_mae_f != null && (
+                          <span className="text-[10px] text-slate-500"> (Hlr {p.matched_heeler_mae_f.toFixed(2)}°)</span>
+                        )}
+                      </div>
                       <div>High / Low Miss: {fmtDeg(p.high_mae_f)} / {fmtDeg(p.low_mae_f)}</div>
-                      <div>Rain Score: {fmtBrier(p.precip_brier)} · {p.samples} checks</div>
+                      <div>Within ±3°F: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPct(p.within_3f_pct)}</strong></div>
+                      <div>Rain Score: {fmtBrier(p.precip_brier)}</div>
+                      <div>{p.samples} checks</div>
                     </div>
                   </div>
                 );
@@ -467,8 +497,9 @@ export function AboutPage({
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="bg-slate-100/80 dark:bg-slate-950/70 text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
-                  <th className="py-2.5 px-3 font-bold">Provider</th>
-                  <th className="py-2.5 px-3 font-bold text-right" title="Average temperature miss in °F (lower is better)">Avg Temp Miss</th>
+                  <th className="py-2.5 px-3 font-bold">Rank · Provider</th>
+                  <th className="py-2.5 px-3 font-bold text-right" title="Apples-to-apples error difference on the exact same stations, dates, and lead times as Heeler">vs. Heeler (Same Days)</th>
+                  <th className="py-2.5 px-3 font-bold text-right" title="Overall average temperature miss in °F across all available checks (lower is better)">Avg Temp Miss</th>
                   <th className="py-2.5 px-3 font-bold text-right" title="Average daytime high miss in °F">High Miss</th>
                   <th className="py-2.5 px-3 font-bold text-right" title="Average overnight low miss in °F">Low Miss</th>
                   <th className="py-2.5 px-3 font-bold text-right" title="Percent of highs & lows within 3°F (higher is better)">Within ±3°F</th>
@@ -478,9 +509,30 @@ export function AboutPage({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
-                {ver.providers.map((p) => {
+                {ver.providers.map((p, idx) => {
                   const isHeeler = p.provider_id === 'heeler_ai';
                   const isNws = p.provider_id === 'nws_official';
+                  const delta = p.matched_delta_f;
+                  const matchedText = isHeeler
+                    ? 'Baseline'
+                    : delta === null || delta === undefined
+                    ? '—'
+                    : Math.abs(delta) < 0.005
+                    ? 'Tied'
+                    : delta > 0
+                    ? `Heeler ${delta.toFixed(2)}°F better`
+                    : `${Math.abs(delta).toFixed(2)}°F ahead`;
+                  const matchedCls = isHeeler
+                    ? 'text-cyan-700 dark:text-cyan-300 font-bold'
+                    : delta !== null && delta !== undefined && delta > 0.005
+                    ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                    : delta !== null && delta !== undefined && delta < -0.005
+                    ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                    : 'text-slate-500 dark:text-slate-400';
+                  const matchedTitle =
+                    !isHeeler && p.matched_heeler_mae_f != null && p.matched_provider_mae_f != null
+                      ? `Exact match on ${p.matched_samples ?? p.samples} same-station/day/lead checks: Heeler ${p.matched_heeler_mae_f.toFixed(2)}°F vs ${p.label} ${p.matched_provider_mae_f.toFixed(2)}°F`
+                      : undefined;
                   return (
                     <tr
                       key={p.provider_id}
@@ -494,6 +546,9 @@ export function AboutPage({
                     >
                       <td className="py-2.5 px-3 text-slate-900 dark:text-slate-100 whitespace-nowrap">
                         <div className="flex items-center gap-2">
+                          <span className="font-mono text-[11px] text-slate-400 w-5 text-right shrink-0">
+                            {p.samples > 0 ? `#${idx + 1}` : '—'}
+                          </span>
                           <span>{p.label}</span>
                           {isHeeler && (
                             <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-700 dark:text-cyan-300">
@@ -506,6 +561,9 @@ export function AboutPage({
                             </span>
                           )}
                         </div>
+                      </td>
+                      <td className={`py-2.5 px-3 text-right font-mono whitespace-nowrap ${matchedCls}`} title={matchedTitle}>
+                        {matchedText}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900 dark:text-white">
                         {fmtDeg(p.combined_mae_f)}
