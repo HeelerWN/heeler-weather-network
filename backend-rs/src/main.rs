@@ -33,6 +33,7 @@ use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
 struct TrafficSession {
+    sid: String,
     last_seen: i64,
     tab: String,
     client: String,
@@ -88,8 +89,17 @@ impl TrafficState {
 
     fn load_from_cache(cache: &CacheStore, now_ts: i64) -> Self {
         let mut st = Self::new(now_ts);
+        let seen_key = format!("traffic:seen_sids:{}", st.today_date);
+        if let Some(sids) = cache.get_fresh::<Vec<String>>(&seen_key) {
+            for s in sids {
+                if st.today_unique.len() < 100_000 {
+                    st.today_unique.insert(s);
+                }
+            }
+        }
         if let Some(rec) = cache.get_traffic_daily(&st.today_date) {
-            st.today_unique_base = rec.unique_sessions;
+            // Preserve legacy pre-restart counts without double-counting reloaded today_unique sids
+            st.today_unique_base = rec.unique_sessions.saturating_sub(st.today_unique.len());
             st.today_peak_active = rec.peak_active;
             st.today_peak_at = rec.peak_at;
             st.today_pings = rec.pings;
@@ -138,31 +148,43 @@ impl TrafficState {
     fn record_ping(
         &mut self,
         sid: &str,
+        tid: Option<&str>,
         tab: &str,
         client: &str,
         visible: bool,
         leaving: bool,
         now_ts: i64,
-    ) -> Option<cache::TrafficDailyRecord> {
+    ) -> Option<(cache::TrafficDailyRecord, Vec<String>)> {
         let (today, clock) = central_date_and_clock(now_ts);
         self.rollover_if_needed(&today);
         self.sessions
             .retain(|_, s| now_ts.saturating_sub(s.last_seen) <= 3600);
 
+        let session_key = tid
+            .map(str::trim)
+            .filter(|t| {
+                t.len() >= 6
+                    && t.len() <= 48
+                    && t.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            })
+            .unwrap_or(sid);
+
         if leaving {
-            if let Some(s) = self.sessions.get_mut(sid) {
+            if let Some(s) = self.sessions.get_mut(session_key) {
                 s.closed = true;
                 s.visible = false;
             }
             return None;
         }
 
-        if self.sessions.len() >= 25_000 && !self.sessions.contains_key(sid) {
+        if self.sessions.len() >= 25_000 && !self.sessions.contains_key(session_key) {
             return None;
         }
         self.sessions.insert(
-            sid.to_string(),
+            session_key.to_string(),
             TrafficSession {
+                sid: sid.to_string(),
                 last_seen: now_ts,
                 tab: tab.to_string(),
                 client: client.to_string(),
@@ -181,11 +203,14 @@ impl TrafficState {
             }
         }
 
+        // Count unique active visitors (distinct sids) so multiple tabs on one device count as 1 person
         let active_now = self
             .sessions
             .values()
             .filter(|s| !s.closed && now_ts.saturating_sub(s.last_seen) <= Self::ACTIVE_WINDOW_SECS)
-            .count();
+            .map(|s| s.sid.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len();
         if active_now > self.today_peak_active {
             self.today_peak_active = active_now;
             self.today_peak_at = Some(clock);
@@ -194,7 +219,8 @@ impl TrafficState {
         // Always enforce 15s SQLite write throttle to prevent write-amplification DoS on random sids
         if now_ts.saturating_sub(self.last_persisted_ts) >= 15 {
             self.last_persisted_ts = now_ts;
-            Some(self.daily_record())
+            let seen_sids: Vec<String> = self.today_unique.iter().cloned().collect();
+            Some((self.daily_record(), seen_sids))
         } else {
             None
         }
@@ -205,6 +231,50 @@ impl TrafficState {
         self.rollover_if_needed(&today);
         self.sessions
             .retain(|_, s| now_ts.saturating_sub(s.last_seen) <= 3600);
+
+        // Collapse multiple tabs belonging to the same daily sid into one visitor entry
+        struct Agg<'a> {
+            newest_age: i64,
+            active: bool,
+            visible: bool,
+            best_active_visible: bool,
+            best_active_age: i64,
+            client: &'a str,
+            tab: &'a str,
+        }
+        let mut by_sid: std::collections::HashMap<&str, Agg<'_>> = std::collections::HashMap::new();
+        for s in self.sessions.values() {
+            let age = now_ts.saturating_sub(s.last_seen);
+            let is_active = !s.closed && age <= Self::ACTIVE_WINDOW_SECS;
+            let is_visible = is_active && s.visible;
+            let entry = by_sid.entry(s.sid.as_str()).or_insert(Agg {
+                newest_age: age,
+                active: false,
+                visible: false,
+                best_active_visible: false,
+                best_active_age: i64::MAX,
+                client: s.client.as_str(),
+                tab: s.tab.as_str(),
+            });
+            if age < entry.newest_age {
+                entry.newest_age = age;
+            }
+            if is_active {
+                entry.active = true;
+                if is_visible {
+                    entry.visible = true;
+                }
+                // Prefer visible active tab, then freshest active tab
+                let better = (is_visible && !entry.best_active_visible)
+                    || (is_visible == entry.best_active_visible && age < entry.best_active_age);
+                if better {
+                    entry.best_active_visible = is_visible;
+                    entry.best_active_age = age;
+                    entry.client = s.client.as_str();
+                    entry.tab = s.tab.as_str();
+                }
+            }
+        }
 
         let mut active_now = 0usize;
         let mut looking_now = 0usize;
@@ -217,26 +287,25 @@ impl TrafficState {
         let mut tab_counts: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::new();
 
-        for s in self.sessions.values() {
-            let age = now_ts.saturating_sub(s.last_seen);
-            if age <= 3600 {
+        for a in by_sid.values() {
+            if a.newest_age <= 3600 {
                 active_1h += 1;
             }
-            if age <= 900 {
+            if a.newest_age <= 900 {
                 active_15m += 1;
             }
-            if !s.closed && age <= Self::ACTIVE_WINDOW_SECS {
+            if a.active {
                 active_now += 1;
-                if s.visible {
+                if a.visible {
                     looking_now += 1;
                 }
-                match s.client.as_str() {
+                match a.client {
                     "desktop_app" => desktop_app += 1,
                     "pwa" => pwa += 1,
                     "mobile_web" => mobile_web += 1,
                     _ => desktop_web += 1,
                 }
-                *tab_counts.entry(s.tab.as_str()).or_insert(0) += 1;
+                *tab_counts.entry(a.tab).or_insert(0) += 1;
             }
         }
 
@@ -519,6 +588,8 @@ struct PushEndpointPayload {
 #[derive(Debug, Deserialize)]
 struct TrafficPingPayload {
     sid: String,
+    #[serde(default)]
+    tid: Option<String>,
     tab: Option<String>,
     client: Option<String>,
     #[serde(default = "default_true")]
@@ -7712,6 +7783,7 @@ async fn ping_handler(
     let to_persist = if let Ok(mut tr) = state.traffic.write() {
         tr.record_ping(
             sid,
+            payload.tid.as_deref(),
             tab,
             client,
             payload.visible,
@@ -7721,8 +7793,10 @@ async fn ping_handler(
     } else {
         None
     };
-    if let Some(rec) = to_persist {
+    if let Some((rec, seen_sids)) = to_persist {
         state.cache.upsert_traffic_daily(&rec);
+        let seen_key = format!("traffic:seen_sids:{}", rec.date);
+        state.cache.set(&seen_key, &seen_sids, 93_600);
     }
     StatusCode::NO_CONTENT
 }
@@ -8717,15 +8791,18 @@ mod tests {
             .timestamp();
         let store = CacheStore::open(":memory:").unwrap();
         let mut tr = TrafficState::load_from_cache(&store, t0);
-        if let Some(rec) = tr.record_ping("sess-alpha-01", "home", "desktop_web", true, false, t0) {
-            store.upsert_traffic_daily(&rec);
-        }
-        if let Some(rec) = tr.record_ping("sess-bravo-02", "severe", "mobile_web", false, false, t0 + 10) {
-            store.upsert_traffic_daily(&rec);
-        }
-        if let Some(rec) = tr.record_ping("sess-charlie-03", "home", "desktop_app", true, false, t0 + 20) {
-            store.upsert_traffic_daily(&rec);
-        }
+        let persist = |res: Option<(cache::TrafficDailyRecord, Vec<String>)>| {
+            if let Some((rec, sids)) = res {
+                let seen_key = format!("traffic:seen_sids:{}", rec.date);
+                store.upsert_traffic_daily(&rec);
+                store.set(&seen_key, &sids, 93_600);
+            }
+        };
+        persist(tr.record_ping("sess-alpha-01", Some("tab-alpha-1"), "home", "desktop_web", true, false, t0));
+        // Second tab on same daily visitor MUST NOT inflate unique_sessions or active_now!
+        persist(tr.record_ping("sess-alpha-01", Some("tab-alpha-2"), "severe", "desktop_web", false, false, t0 + 5));
+        persist(tr.record_ping("sess-bravo-02", None, "severe", "mobile_web", false, false, t0 + 10));
+        persist(tr.record_ping("sess-charlie-03", None, "home", "desktop_app", true, false, t0 + 20));
 
         let snap = tr.snapshot(t0 + 30, store.list_recent_traffic_days(7));
         assert_eq!(snap["active_now"], 3);
@@ -8743,16 +8820,23 @@ mod tests {
         assert_eq!(snap["tabs_now"][0][0], "home");
         assert_eq!(snap["tabs_now"][0][1], 2);
 
-        // Simulated backend restart: daily aggregate totals survive from SQLite!
+        // Simulated backend restart: daily aggregate totals + seen sids survive from SQLite with ZERO double-counting!
         let mut restarted = TrafficState::load_from_cache(&store, t0 + 40);
-        let r_snap = restarted.snapshot(t0 + 40, store.list_recent_traffic_days(7));
+        // Existing visitor refreshes/reopens after backend restart -> today_unique MUST stay 3!
+        persist(restarted.record_ping("sess-alpha-01", Some("tab-alpha-3"), "home", "desktop_web", true, false, t0 + 42));
+        let r_snap = restarted.snapshot(t0 + 43, store.list_recent_traffic_days(7));
         assert_eq!(r_snap["today_unique"], 3);
+        assert_eq!(r_snap["today_clients"]["desktop_web"], 1);
         assert_eq!(r_snap["today_peak_active"], 3);
         assert_eq!(r_snap["today_clients"]["desktop_app"], 1);
         assert_eq!(r_snap["recent_days"].as_array().unwrap().len(), 1);
 
-        // Tab close beacon immediately removes from active_now/looking_now while preserving 15m/today
-        tr.record_ping("sess-alpha-01", "home", "desktop_web", false, true, t0 + 45);
+        // Closing one tab on multi-tab visitor keeps them active on their remaining open tab!
+        tr.record_ping("sess-alpha-01", Some("tab-alpha-1"), "home", "desktop_web", false, true, t0 + 44);
+        let after_one_tab_close = tr.snapshot(t0 + 45, vec![]);
+        assert_eq!(after_one_tab_close["active_now"], 3);
+        // Closing their second (last) tab removes them from active_now while preserving 15m/today
+        tr.record_ping("sess-alpha-01", Some("tab-alpha-2"), "severe", "desktop_web", false, true, t0 + 46);
         let after_leave = tr.snapshot(t0 + 50, vec![]);
         assert_eq!(after_leave["active_now"], 2);
         assert_eq!(after_leave["looking_now"], 1);

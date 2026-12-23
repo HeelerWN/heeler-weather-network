@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   Cpu,
   Heart,
@@ -26,6 +26,8 @@ interface Props {
   activeCounty: string;
   activeState?: string;
   locationLabel: string;
+  ignoreTraffic?: boolean;
+  onToggleIgnoreTraffic?: (next?: boolean) => void;
 }
 
 function fmtDeg(v?: number | null, signed = false): string {
@@ -44,9 +46,38 @@ function fmtBrier(v?: number | null): string {
   return v.toFixed(3);
 }
 
-export function AboutPage({ data, viewMode, activeCounty, activeState, locationLabel }: Props) {
+export function AboutPage({
+  data,
+  viewMode,
+  activeCounty,
+  activeState,
+  locationLabel,
+  ignoreTraffic = false,
+  onToggleIgnoreTraffic,
+}: Props) {
   const isCompact = viewMode !== 'desktop';
   const [showTechDetails, setShowTechDetails] = useState(false);
+  const logoTapsRef = useRef<number[]>([]);
+  const [ownerNotice, setOwnerNotice] = useState<string | null>(null);
+
+  const handleLogoTap = () => {
+    if (!onToggleIgnoreTraffic) return;
+    const now = Date.now();
+    const recent = logoTapsRef.current.filter((t) => now - t <= 3000);
+    recent.push(now);
+    logoTapsRef.current = recent;
+    if (recent.length >= 5) {
+      logoTapsRef.current = [];
+      const next = !ignoreTraffic;
+      onToggleIgnoreTraffic(next);
+      setOwnerNotice(
+        next
+          ? 'Owner Device Mode ON — this device will not ping as a view (Wi-Fi or cellular).'
+          : 'Owner Device Mode OFF — this device will count normally again.'
+      );
+      window.setTimeout(() => setOwnerNotice(null), 6000);
+    }
+  };
   const donationUrl =
     safeExternalUrl(
       (import.meta.env.VITE_DONATION_URL as string | undefined) || data?.donation_url
@@ -74,7 +105,8 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
           <img
             src="/logo-heelerwn.png"
             alt="Heeler Weather Network official emblem"
-            className="w-14 h-14 sm:w-16 sm:h-16 rounded-full object-cover ring-1 ring-slate-200 dark:ring-slate-700 shadow-sm shrink-0"
+            onClick={handleLogoTap}
+            className="w-14 h-14 sm:w-16 sm:h-16 rounded-full object-cover ring-1 ring-slate-200 dark:ring-slate-700 shadow-sm shrink-0 select-none"
           />
           <div className="min-w-0">
             <p className="text-xs font-bold uppercase tracking-wider text-cyan-600 dark:text-cyan-400">
@@ -85,6 +117,26 @@ export function AboutPage({ data, viewMode, activeCounty, activeState, locationL
             </h1>
           </div>
         </div>
+        {(ignoreTraffic || ownerNotice) && (
+          <div className="mt-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-800 dark:text-emerald-200">
+            <span className="font-semibold">
+              {ownerNotice ?? 'Owner Device Mode Active — This device is excluded from view & traffic counts.'}
+            </span>
+            {ignoreTraffic && onToggleIgnoreTraffic && (
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleIgnoreTraffic(false);
+                  setOwnerNotice('Owner Device Mode OFF — this device will count normally again.');
+                  window.setTimeout(() => setOwnerNotice(null), 5000);
+                }}
+                className="text-[11px] font-bold underline hover:opacity-80"
+              >
+                Re-enable counting
+              </button>
+            )}
+          </div>
+        )}
         <p className="text-sm text-slate-600 dark:text-slate-300 mt-3 leading-relaxed">
           {data?.domain_description ??
             'Independent local weather forecasting for the entire State of Arkansas and bordering communities — 100% free, ad-free, and built for everyday Arkansans.'}

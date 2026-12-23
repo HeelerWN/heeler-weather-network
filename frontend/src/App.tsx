@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BellRing,
   BookOpen,
@@ -437,8 +437,63 @@ export function App() {
     typeof document !== 'undefined' ? !document.hidden : true
   );
   const lastHomeFetchRef = useRef<number>(0);
-  // Ephemeral per-tab ID for anonymous presence count (tab-scoped sessionStorage only — vanishes when tab closes; zero cookies, zero localStorage)
-  const tabSessionRef = useRef<string>(
+  // Date-scoped anonymous daily ID (auto-rotates at Central midnight; zero cookies, zero cross-day tracking).
+  // Survives iOS Home-Screen PWA reopen/reload & browser refresh so one person checking 10× today counts as 1 view.
+  const getDailyVisitorId = useCallback((): string => {
+    const makeId = () =>
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `d_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`;
+    let today = '';
+    try {
+      today = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'America/Chicago',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(new Date());
+    } catch {
+      const approx = new Date(Date.now() - 6 * 3600_000);
+      today = approx.toISOString().slice(0, 10);
+    }
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem('heeler_day_sid');
+        if (raw) {
+          const parsed = JSON.parse(raw) as { d?: string; id?: string };
+          if (
+            parsed &&
+            parsed.d === today &&
+            typeof parsed.id === 'string' &&
+            parsed.id.length >= 6 &&
+            parsed.id.length <= 48
+          ) {
+            return parsed.id;
+          }
+        }
+        const fresh = makeId();
+        localStorage.setItem('heeler_day_sid', JSON.stringify({ d: today, id: fresh }));
+        return fresh;
+      }
+    } catch {
+      // Fallback to sessionStorage if localStorage is restricted
+    }
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        const existing = sessionStorage.getItem('heeler_tab_sid');
+        if (existing && existing.length >= 6 && existing.length <= 48) return existing;
+        const fresh = makeId();
+        sessionStorage.setItem('heeler_tab_sid', fresh);
+        return fresh;
+      }
+    } catch {
+      // ignore
+    }
+    return makeId();
+  }, []);
+
+  // Ephemeral per-tab instance ID so closing 1 tab doesn't knock a user's other open tab off "On Site Now"
+  const tabInstanceRef = useRef<string>(
     (() => {
       const makeId = () =>
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -446,30 +501,22 @@ export function App() {
           : `t_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`;
       try {
         if (typeof sessionStorage !== 'undefined') {
-          const existing = sessionStorage.getItem('heeler_tab_sid');
+          const existing = sessionStorage.getItem('heeler_tab_tid');
           if (existing && existing.length >= 6 && existing.length <= 48) return existing;
           const fresh = makeId();
-          sessionStorage.setItem('heeler_tab_sid', fresh);
+          sessionStorage.setItem('heeler_tab_tid', fresh);
           return fresh;
         }
       } catch {
-        // Fallback to in-memory only if sessionStorage is restricted
+        // Fallback to in-memory only
       }
       return makeId();
     })()
   );
 
-  // Track browser tab visibility so hidden/minimized tabs pause heavy weather auto-refresh
-  useEffect(() => {
-    const onVis = () => setTabVisible(!document.hidden);
-    document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
-  }, []);
-
-  // Zero-tracker anonymous presence heartbeat (45s while open, reporting foreground/background + pagehide beacon on tab close)
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    // Allow owner devices to opt out cleanly via ?ignore_traffic=1 (saved on-device in localStorage)
+  // Owner-device traffic exclusion (persists in this app/PWA's localStorage — works on both Wi-Fi & cellular)
+  const [ignoreTraffic, setIgnoreTraffic] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
     try {
       const sp = new URLSearchParams(window.location.search);
       const optParam = sp.get('ignore_traffic');
@@ -477,35 +524,59 @@ export function App() {
         localStorage.setItem('heeler_ignore_traffic', '1');
         sp.delete('ignore_traffic');
         const nextSearch = sp.toString();
-        window.history.replaceState(null, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`);
-      } else if (optParam === '0' || optParam === 'false') {
+        window.history.replaceState(
+          null,
+          '',
+          `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`
+        );
+        return true;
+      }
+      if (optParam === '0' || optParam === 'false') {
         localStorage.removeItem('heeler_ignore_traffic');
         sp.delete('ignore_traffic');
         const nextSearch = sp.toString();
-        window.history.replaceState(null, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`);
+        window.history.replaceState(
+          null,
+          '',
+          `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`
+        );
+        return false;
       }
-      if (localStorage.getItem('heeler_ignore_traffic') === '1') return;
+      return localStorage.getItem('heeler_ignore_traffic') === '1';
     } catch {
-      // ignore storage errors
+      return false;
     }
-    // Automatically skip traffic counting for local development / host loopback sessions
-    const host = window.location.hostname.toLowerCase();
-    if (!isTauriDesktop() && (host === 'localhost' || host === '127.0.0.1' || host === '::1')) {
-      return;
-    }
-    const detectClient = (): string => {
-      if (isTauriDesktop()) return 'desktop_app';
-      const isStandalone =
-        window.matchMedia?.('(display-mode: standalone)').matches ||
-        Boolean((navigator as Navigator & { standalone?: boolean }).standalone);
-      if (isStandalone) return 'pwa';
-      return window.innerWidth < 768 ? 'mobile_web' : 'desktop_web';
-    };
-    const sendPing = (leaving = false) => {
+  });
+
+  const activeTabRef = useRef<TabId>(activeTab);
+  activeTabRef.current = activeTab;
+  const tabVisibleRef = useRef<boolean>(tabVisible);
+  tabVisibleRef.current = tabVisible;
+  const ignoreTrafficRef = useRef<boolean>(ignoreTraffic);
+  ignoreTrafficRef.current = ignoreTraffic;
+  const lastPingSentAtRef = useRef<number>(0);
+
+  const detectPingClient = useCallback((): string => {
+    if (isTauriDesktop()) return 'desktop_app';
+    const isStandalone =
+      window.matchMedia?.('(display-mode: standalone)').matches ||
+      Boolean((navigator as Navigator & { standalone?: boolean }).standalone);
+    if (isStandalone) return 'pwa';
+    return window.innerWidth < 768 ? 'mobile_web' : 'desktop_web';
+  }, []);
+
+  const sendTrafficPing = useCallback(
+    (leaving = false) => {
+      if (typeof window === 'undefined') return;
+      const host = window.location.hostname.toLowerCase();
+      if (!isTauriDesktop() && (host === 'localhost' || host === '127.0.0.1' || host === '::1')) {
+        return;
+      }
       const payload = JSON.stringify({
-        sid: tabSessionRef.current,
-        tab: activeTab,
-        client: detectClient(),
+        sid: getDailyVisitorId(),
+        tid: tabInstanceRef.current,
+        tab: activeTabRef.current,
+        client: detectPingClient(),
         visible: !leaving && !document.hidden,
         leaving,
       });
@@ -518,22 +589,70 @@ export function App() {
           // fall through to keepalive fetch
         }
       }
+      lastPingSentAtRef.current = Date.now();
       fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: payload,
         keepalive: true,
       }).catch(() => {});
-    };
-    sendPing(false);
-    const id = window.setInterval(() => sendPing(false), 45_000);
-    const onPageHide = () => sendPing(true);
+    },
+    [detectPingClient, getDailyVisitorId]
+  );
+
+  const toggleIgnoreTraffic = useCallback(
+    (next?: boolean) => {
+      const prev = ignoreTrafficRef.current;
+      const target = typeof next === 'boolean' ? next : !prev;
+      ignoreTrafficRef.current = target;
+      try {
+        if (target) {
+          localStorage.setItem('heeler_ignore_traffic', '1');
+        } else {
+          localStorage.removeItem('heeler_ignore_traffic');
+        }
+      } catch {
+        // ignore storage errors
+      }
+      setIgnoreTraffic(target);
+      // If turning exclusion ON, immediately clear active presence on the live monitor
+      if (target && !prev) {
+        sendTrafficPing(true);
+      }
+    },
+    [sendTrafficPing]
+  );
+
+  // Track browser tab visibility so hidden/minimized tabs pause heavy weather auto-refresh
+  useEffect(() => {
+    const onVis = () => setTabVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
+
+  // Zero-tracker anonymous presence heartbeat (45s steady interval; zero pings when Owner Device Mode is ON)
+  useEffect(() => {
+    if (typeof window === 'undefined' || ignoreTraffic) return;
+    const host = window.location.hostname.toLowerCase();
+    if (!isTauriDesktop() && (host === 'localhost' || host === '127.0.0.1' || host === '::1')) {
+      return;
+    }
+    sendTrafficPing(false);
+    const id = window.setInterval(() => sendTrafficPing(false), 45_000);
+    const onPageHide = () => sendTrafficPing(true);
     window.addEventListener('pagehide', onPageHide);
     return () => {
       window.clearInterval(id);
       window.removeEventListener('pagehide', onPageHide);
     };
-  }, [tabVisible, activeTab]);
+  }, [ignoreTraffic, sendTrafficPing]);
+
+  // Gently update active tab / visibility on the live monitor (throttled >=5s so rapid taps never spam pings)
+  useEffect(() => {
+    if (typeof window === 'undefined' || ignoreTraffic) return;
+    if (Date.now() - lastPingSentAtRef.current < 5_000) return;
+    sendTrafficPing(false);
+  }, [activeTab, tabVisible, ignoreTraffic, sendTrafficPing]);
 
   const [domainGeo, setDomainGeo] = useState<DomainGeoJson | null>(null);
   const [phoneMoreOpen, setPhoneMoreOpen] = useState(false);
@@ -2258,6 +2377,8 @@ export function App() {
                 activeCounty={homeData?.location.county ?? currentLocObj?.county ?? 'White'}
                 activeState={activeStateCode}
                 locationLabel={locationLabel}
+                ignoreTraffic={ignoreTraffic}
+                onToggleIgnoreTraffic={toggleIgnoreTraffic}
               />
             )}
 
