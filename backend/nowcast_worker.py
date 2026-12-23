@@ -59,8 +59,8 @@ DISP_SOUTH = 32.20
 DISP_NORTH = 37.30
 DISP_WEST = -95.60
 DISP_EAST = -88.70
-DISP_W = 560
-DISP_H = 480
+DISP_W = 1120
+DISP_H = 960
 
 MRMS_S3_BASE = "https://noaa-mrms-pds.s3.amazonaws.com"
 MRMS_LIVE_URL = "https://mrms.ncep.noaa.gov/2D/ReflectivityAtLowestAltitude/"
@@ -111,6 +111,8 @@ def build_nws_lut() -> np.ndarray:
 
 
 NWS_LUT = build_nws_lut()
+NWS_PALETTE_RGB = NWS_LUT[:, :3].reshape(-1).tolist()
+NWS_PALETTE_ALPHA = bytes(NWS_LUT[:, 3].tolist())
 
 
 class ResBlock(nn.Module):
@@ -241,7 +243,7 @@ def load_dem_256(dem_path: Path) -> np.ndarray:
     return np.clip(elev[r0[:, None], c0[None, :]] / 2500.0, 0.0, 1.2).astype(np.float32)
 
 
-def decode_mrms_grib2_gz(content: bytes) -> np.ndarray:
+def decode_mrms_grib2_gz(content: bytes, return_native: bool = False):
     max_grib = 128 * 1024 * 1024
     with gzip.GzipFile(fileobj=io.BytesIO(content)) as gz:
         raw = gz.read(max_grib + 1)
@@ -283,7 +285,10 @@ def decode_mrms_grib2_gz(content: bytes) -> np.ndarray:
     crop = np.clip(sub, 0.0, DBZ_MAX).astype(np.float32)
     img = Image.fromarray(crop, mode="F").resize((GRID_SIZE, GRID_SIZE), Image.Resampling.BILINEAR)
     out = np.asarray(img, dtype=np.float32)
-    return np.clip(np.where(np.isfinite(out), out, 0.0), 0.0, DBZ_MAX)
+    arr_256 = np.clip(np.where(np.isfinite(out), out, 0.0), 0.0, DBZ_MAX)
+    if return_native:
+        return arr_256, crop
+    return arr_256
 
 
 def decode_mrms_precip_rate_gz(content: bytes) -> np.ndarray:
@@ -365,15 +370,20 @@ def _list_mrms_s3_recent(prod_dir: str, fname_re: re.Pattern, lookback_min: int 
     return out
 
 
-def _load_or_cache_npy(cache_dir: Path | None, cache_name: str, fetch_fn) -> np.ndarray:
-    """Atomic, thread-safe 256×256 float32 on-disk frame cache (sanitized keys + clean temp unlink)."""
+def _load_or_cache_npy(
+    cache_dir: Path | None,
+    cache_name: str,
+    fetch_fn,
+    expected_shape: tuple[int, int] | None = (GRID_SIZE, GRID_SIZE),
+) -> np.ndarray:
+    """Atomic, thread-safe float32 on-disk frame cache (sanitized keys + clean temp unlink)."""
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", cache_name)
     if cache_dir is not None:
         cpath = cache_dir / f"{safe_name}.npy"
         if cpath.exists():
             try:
                 arr = np.load(cpath)
-                if arr.shape == (GRID_SIZE, GRID_SIZE):
+                if expected_shape is None or arr.shape == expected_shape:
                     return arr.astype(np.float32, copy=False)
             except Exception:
                 try:
@@ -493,8 +503,11 @@ def compute_dualpol_nowcast_rain_rates(
     return rates, True
 
 
-def fetch_live_mrms_4frames(frame_cache_dir: Path | None = None) -> tuple[list[np.ndarray], datetime, str]:
-    """Fetch 4 live 15-min NOAA MRMS RALA frames (t-45m, t-30m, t-15m, t=0m): AWS S3 primary + disk frame cache + NCEP fallback."""
+def fetch_live_mrms_4frames(
+    frame_cache_dir: Path | None = None,
+) -> tuple[list[np.ndarray], datetime, str, np.ndarray | None]:
+    """Fetch 4 live 15-min NOAA MRMS RALA frames (t-45m, t-30m, t-15m, t=0m): AWS S3 primary + disk frame cache + NCEP fallback.
+    Also returns the native 1 km (640×880) latest scan for crisp Now (+0m) display rendering without altering the 256×256 AI inputs."""
     entries: list[tuple[datetime, str, str]] = []
     src_tag = "NOAA MRMS 1km RALA (Live S3)"
     try:
@@ -534,11 +547,46 @@ def fetch_live_mrms_4frames(frame_cache_dir: Path | None = None) -> tuple[list[n
         chosen.append((best[1], best[2]))
 
     _ecc_lock = threading.Lock()
+    native_latest_box: list[np.ndarray | None] = [None]
     with requests.Session() as sess:
         sess.headers.update({"User-Agent": "HeelerWeatherNetwork/1.0 (+https://heelerwn.com)"})
 
-        def dl(pair: tuple[str, str]) -> np.ndarray:
-            fname, url = pair
+        def dl(item: tuple[int, tuple[str, str]]) -> np.ndarray:
+            idx, (fname, url) = item
+            is_latest = idx == len(chosen) - 1
+            if is_latest:
+                hr_cache_key = f"rala_hr_{fname}"
+                if frame_cache_dir is not None:
+                    safe_hr = re.sub(r"[^A-Za-z0-9._-]", "_", hr_cache_key)
+                    hr_path = frame_cache_dir / f"{safe_hr}.npy"
+                    if hr_path.exists():
+                        try:
+                            arr_hr = np.load(hr_path)
+                            if arr_hr.shape == (R1 - R0, C1 - C0):
+                                native_latest_box[0] = arr_hr.astype(np.float32, copy=False)
+                        except Exception:
+                            try:
+                                hr_path.unlink()
+                            except OSError:
+                                pass
+
+                def _fetch_latest():
+                    resp = sess.get(url, timeout=20)
+                    resp.raise_for_status()
+                    with _ecc_lock:
+                        arr_256, arr_hr = decode_mrms_grib2_gz(resp.content, return_native=True)
+                    native_latest_box[0] = arr_hr
+                    if frame_cache_dir is not None:
+                        _load_or_cache_npy(frame_cache_dir, hr_cache_key, lambda: arr_hr, expected_shape=(R1 - R0, C1 - C0))
+                    return arr_256
+
+                if native_latest_box[0] is None:
+                    # Force decode once to populate both exact 256×256 AI input and native 1 km Now display frame
+                    arr_256 = _fetch_latest()
+                    if frame_cache_dir is not None:
+                        _load_or_cache_npy(frame_cache_dir, f"rala_{fname}", lambda: arr_256)
+                    return arr_256
+                return _load_or_cache_npy(frame_cache_dir, f"rala_{fname}", _fetch_latest)
 
             def _fetch():
                 resp = sess.get(url, timeout=20)
@@ -549,11 +597,11 @@ def fetch_live_mrms_4frames(frame_cache_dir: Path | None = None) -> tuple[list[n
             return _load_or_cache_npy(frame_cache_dir, f"rala_{fname}", _fetch)
 
         with ThreadPoolExecutor(max_workers=4) as ex:
-            frames = list(ex.map(dl, chosen))
-    return frames, latest_dt, src_tag
+            frames = list(ex.map(dl, list(enumerate(chosen))))
+    return frames, latest_dt, src_tag, native_latest_box[0]
 
 
-def fetch_iem_fallback_4frames() -> tuple[list[np.ndarray], datetime, str]:
+def fetch_iem_fallback_4frames() -> tuple[list[np.ndarray], datetime, str, np.ndarray | None]:
     """Tier-2 backup: Live IEM N0Q 5-min NEXRAD mosaic (n0q_9=-45m, n0q_6=-30m, n0q_3=-15m, n0q_0=now)."""
     import io
 
@@ -562,6 +610,7 @@ def fetch_iem_fallback_4frames() -> tuple[list[np.ndarray], datetime, str]:
     r1 = int(round((50.0 - LAT_MIN) / 0.005))
     c0 = int(round((LON_MIN - (-126.0)) / 0.005))
     c1 = int(round((LON_MAX - (-126.0)) / 0.005))
+    native_latest_box: list[np.ndarray | None] = [None]
 
     def dl_idx(idx: int) -> np.ndarray:
         resp = requests.get(f"{IEM_LIVE_BASE}/n0q_{idx}.png", timeout=20)
@@ -574,13 +623,15 @@ def fetch_iem_fallback_4frames() -> tuple[list[np.ndarray], datetime, str]:
         # valid indices 65..254 map to dBZ = (idx - 65) * 0.5.
         valid = (arr >= 65.0) & (arr < 255.0)
         dbz = np.where(valid, np.clip((arr - 65.0) * 0.5, 0.0, DBZ_MAX), 0.0).astype(np.float32)
+        if idx == 0:
+            native_latest_box[0] = dbz
         out = Image.fromarray(dbz, mode="F").resize((GRID_SIZE, GRID_SIZE), Image.Resampling.BILINEAR)
         return np.clip(np.asarray(out, dtype=np.float32), 0.0, DBZ_MAX)
 
     with ThreadPoolExecutor(max_workers=4) as ex:
         frames = list(ex.map(dl_idx, [9, 6, 3, 0]))
     now_utc = datetime.now(timezone.utc).replace(second=0, microsecond=0)
-    return frames, now_utc, "IEM NEXRAD N0Q Mosaic (Backup)"
+    return frames, now_utc, "IEM NEXRAD N0Q Mosaic (Backup)", native_latest_box[0]
 
 
 def mercator_y(lat_deg: float) -> float:
@@ -588,35 +639,44 @@ def mercator_y(lat_deg: float) -> float:
     return math.log(math.tan(math.pi / 4.0 + rad / 2.0))
 
 
-def _build_mercator_lut():
+def _build_mercator_grid() -> torch.Tensor:
+    """Build reusable [1, DISP_H, DISP_W, 2] Web-Mercator sampling grid in [-1, 1] (align_corners=True)."""
     y_n = mercator_y(DISP_NORTH)
     y_s = mercator_y(DISP_SOUTH)
     ys = np.linspace(y_n, y_s, DISP_H, dtype=np.float64)
     lats = np.degrees(2.0 * np.arctan(np.exp(ys)) - math.pi / 2.0)
     lons = np.linspace(DISP_WEST, DISP_EAST, DISP_W, dtype=np.float64)
-    rf = np.clip((LAT_MAX - lats) / (LAT_MAX - LAT_MIN) * (GRID_SIZE - 1), 0.0, GRID_SIZE - 1.001)
-    cf = np.clip((lons - LON_MIN) / (LON_MAX - LON_MIN) * (GRID_SIZE - 1), 0.0, GRID_SIZE - 1.001)
-    r0 = np.floor(rf).astype(np.int32)
-    c0 = np.floor(cf).astype(np.int32)
-    dr = (rf - r0)[:, None].astype(np.float32)
-    dc = (cf - c0)[None, :].astype(np.float32)
-    return r0[:, None], c0[None, :], dr, dc
+    ny = np.clip(2.0 * (LAT_MAX - lats) / (LAT_MAX - LAT_MIN) - 1.0, -1.0, 1.0).astype(np.float32)
+    nx = np.clip(2.0 * (lons - LON_MIN) / (LON_MAX - LON_MIN) - 1.0, -1.0, 1.0).astype(np.float32)
+    gy, gx = np.meshgrid(ny, nx, indexing="ij")
+    return torch.from_numpy(np.stack([gx, gy], axis=-1)[None, ...])
 
 
-def render_web_mercator_png(dbz_256: np.ndarray, out_path: Path, merc_lut=None):
-    """Project `256×256` equirectangular dBZ array cleanly into Web-Mercator transparent NWS RGBA PNG."""
-    r0_col, c0_row, dr, dc = merc_lut if merc_lut is not None else _build_mercator_lut()
-    v00 = dbz_256[r0_col, c0_row]
-    v01 = dbz_256[r0_col, c0_row + 1]
-    v10 = dbz_256[r0_col + 1, c0_row]
-    v11 = dbz_256[r0_col + 1, c0_row + 1]
-    sampled = (v00 * (1.0 - dc) + v01 * dc) * (1.0 - dr) + (v10 * (1.0 - dc) + v11 * dc) * dr
-
+def render_web_mercator_png(
+    dbz_grid: np.ndarray,
+    out_path: Path,
+    merc_grid: torch.Tensor | None = None,
+    bicubic: bool = True,
+):
+    """Project equirectangular dBZ array (native 1 km or 256×256) into a crisp 1120×960 Web-Mercator
+    lossless 8-bit indexed NWS palette PNG (`mode="P"` + `tRNS`) with zero alteration of forecast values."""
+    grid = merc_grid if merc_grid is not None else _build_mercator_grid()
+    src = torch.from_numpy(np.ascontiguousarray(dbz_grid, dtype=np.float32))[None, None, :, :]
+    with torch.no_grad():
+        mode = "bicubic" if bicubic else "bilinear"
+        sampled_t = F.grid_sample(src, grid, mode=mode, padding_mode="border", align_corners=True)[0, 0]
+        if bicubic:
+            # Clamp bicubic overshoot strictly to the bilinear non-wet footprint so clear sky stays 100% clean
+            bilin_t = F.grid_sample(src, grid, mode="bilinear", padding_mode="border", align_corners=True)[0, 0]
+            sampled_t = torch.where(bilin_t >= 10.0, sampled_t, bilin_t)
+    sampled = np.clip(sampled_t.numpy(), 0.0, DBZ_MAX)
     idx = np.clip(np.rint(sampled * (255.0 / DBZ_MAX)), 0, 255).astype(np.uint8)
-    rgba = NWS_LUT[idx]
+
+    im = Image.fromarray(idx, mode="P")
+    im.putpalette(NWS_PALETTE_RGB)
     tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.{threading.get_ident()}.tmp.png"
     try:
-        Image.fromarray(rgba, mode="RGBA").save(tmp_path, format="PNG", compress_level=1)
+        im.save(tmp_path, format="PNG", transparency=NWS_PALETTE_ALPHA, compress_level=1)
         os.replace(tmp_path, out_path)
     except Exception:
         try:
@@ -935,10 +995,10 @@ def main():
 
     # 1. Fetch 4 live 15-minute radar scans (AWS S3 primary + disk cache -> ~1-2s!)
     try:
-        frames_dbz, base_dt, source_lbl = fetch_live_mrms_4frames(frame_cache_dir)
+        frames_dbz, base_dt, source_lbl, native_now_dbz = fetch_live_mrms_4frames(frame_cache_dir)
     except Exception as exc:
         print(f"[nowcast_worker] MRMS live fetch failed ({exc}), falling back to IEM N0Q", file=sys.stderr)
-        frames_dbz, base_dt, source_lbl = fetch_iem_fallback_4frames()
+        frames_dbz, base_dt, source_lbl, native_now_dbz = fetch_iem_fallback_4frames()
 
     # 2. Load lightweight PyTorch checkpoint metadata FIRST (~28 ms) so we ONLY submit GOES-19
     #    when the checkpoint actually uses it, and manage io_ex via deterministic context manager!
@@ -1206,14 +1266,19 @@ def main():
     max_dbz_2h_ar = 0.0
     rain_2h_acc = np.zeros((ar_r1 - ar_r0, ar_c1 - ar_c0), dtype=np.float32)
 
-    # Hoist Web-Mercator LUT ONCE and render all 9 PNGs concurrently across 4 threads (compress_level=1)!
-    merc_lut = _build_mercator_lut()
+    # Hoist Web-Mercator sampling grid ONCE and render all 9 HD 1120×960 indexed PNGs concurrently!
+    # Frame 0 ("Now") renders from native 1 km MRMS (640×880) when available; future frames render exact AI outputs with smooth bicubic upsampling.
+    merc_grid = _build_mercator_grid()
     png_jobs = [
-        (arr, img_dir / f"nowcast_{run_tag}_p{offset_min:03d}.png")
+        (
+            native_now_dbz if (offset_min == 0 and native_now_dbz is not None) else arr,
+            img_dir / f"nowcast_{run_tag}_p{offset_min:03d}.png",
+            offset_min > 0,
+        )
         for offset_min, arr in all_frames
     ]
     with ThreadPoolExecutor(max_workers=4) as png_ex:
-        list(png_ex.map(lambda job: render_web_mercator_png(job[0], job[1], merc_lut), png_jobs))
+        list(png_ex.map(lambda job: render_web_mercator_png(job[0], job[1], merc_grid, bicubic=job[2]), png_jobs))
 
     for idx_f, (offset_min, arr) in enumerate(all_frames):
         fname = f"nowcast_{run_tag}_p{offset_min:03d}.png"

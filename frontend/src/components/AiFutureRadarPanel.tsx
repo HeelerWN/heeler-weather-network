@@ -239,7 +239,6 @@ export function AiFutureRadarPanel({
         pane: 'surfacePane',
         opacity,
         interactive: false,
-        className: 'heeler-radar-crisp',
       }).addTo(map);
     } else {
       overlayRef.current.setUrl(url);
