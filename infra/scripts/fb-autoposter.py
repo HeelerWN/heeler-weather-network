@@ -4003,136 +4003,443 @@ def render_winter_graphic(winter: dict[str, Any], out_path: Path) -> Path:
     return out_path
 
 
-def render_santa_graphic(day_num: int, out_path: Path) -> Path:
-    """Festive 1200x630 Worldwide Santa Tracker announcement graphic (Dec 23 & Dec 24)."""
+def _load_world_osm_basemap(box_w: int, box_h: int) -> tuple[Image.Image | None, float, float]:
+    """One-time cached OpenStreetMap z=2 world mosaic (100% FOSS ODbL) styled in deep Christmas
+    midnight-blue/slate night tones. Returns (cropped_rgba_image, merc_y_north, merc_y_south)."""
+    cache_path = RUNTIME_DATA_DIR / "fb_osm_world_z2.png"
+    lat_n, lat_s = 76.0, -54.0
+
+    def _merc_y(lat_deg: float) -> float:
+        r = math.radians(max(-85.0511, min(85.0511, lat_deg)))
+        return math.log(math.tan(math.pi / 4.0 + r / 2.0))
+
+    def _lat_to_tile_y(lat_deg: float, z: int) -> float:
+        n = 2 ** z
+        r = math.radians(max(-85.0511, min(85.0511, lat_deg)))
+        return (1.0 - math.log(math.tan(r) + 1.0 / math.cos(r)) / math.pi) / 2.0 * n
+
+    z = 2
+    n_tiles = 2 ** z  # 4x4 = 16 tiles (1024x1024)
+    raw_world: Image.Image | None = None
+    if cache_path.exists():
+        try:
+            raw_world = Image.open(cache_path).convert("RGB")
+        except Exception:
+            raw_world = None
+
+    if raw_world is None:
+        try:
+            mosaic = Image.new("RGB", (n_tiles * 256, n_tiles * 256), (170, 211, 223))
+            ok = 0
+            for tx in range(n_tiles):
+                for ty in range(n_tiles):
+                    url = f"https://tile.openstreetmap.org/{z}/{tx}/{ty}.png"
+                    req = urllib.request.Request(url, headers={"User-Agent": "HeelerWeatherNetwork/1.0 (+https://heelerwn.com)"})
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        tile = Image.open(io.BytesIO(resp.read())).convert("RGB")
+                    mosaic.paste(tile, (tx * 256, ty * 256))
+                    ok += 1
+            if ok == n_tiles * n_tiles:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = cache_path.with_suffix(".tmp.png")
+                mosaic.save(tmp, format="PNG")
+                os.replace(tmp, cache_path)
+                raw_world = mosaic
+        except Exception as exc:
+            print(f"[fb-poster] World OSM z=2 cache skipped ({exc})", file=sys.stderr)
+            raw_world = None
+
+    yn = _merc_y(lat_n)
+    ys = _merc_y(lat_s)
+    if raw_world is None:
+        return None, yn, ys
+
+    # Crop exact lat_n..lat_s band from 1024x1024 Web Mercator world mosaic
+    py_n = int(round(_lat_to_tile_y(lat_n, z) * 256.0))
+    py_s = int(round(_lat_to_tile_y(lat_s, z) * 256.0))
+    py_n = max(0, min(raw_world.height - 2, py_n))
+    py_s = max(py_n + 2, min(raw_world.height, py_s))
+    cropped = raw_world.crop((0, py_n, raw_world.width, py_s)).resize((box_w, box_h), Image.Resampling.LANCZOS)
+
+    # Style OSM world map into rich Christmas midnight-navy oceans & illuminated slate-emerald land!
+    arr = np.asarray(cropped, dtype=np.float32) / 255.0
+    r_c, g_c, b_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    # Standard OSM water has noticeably higher blue than red (b - r > 0.08 and b > 0.68)
+    is_water = (b_c - r_c > 0.07) & (b_c > 0.64)
+    lum = 0.299 * r_c + 0.587 * g_c + 0.114 * b_c
+    # Soft dark-night ocean (deep midnight blue) vs richer pine-slate landmasses so continents pop on mobile
+    out_r = np.where(is_water, 8.0 + lum * 7.0, 26.0 + (1.0 - lum) * 32.0)
+    out_g = np.where(is_water, 15.0 + lum * 12.0, 48.0 + (1.0 - lum) * 42.0)
+    out_b = np.where(is_water, 32.0 + lum * 18.0, 72.0 + (1.0 - lum) * 46.0)
+
+    # Subtle coastal edge highlight using simple neighbor water/land transition
+    w_f = is_water.astype(np.float32)
+    coast = np.zeros_like(w_f)
+    coast[1:, :] = np.maximum(coast[1:, :], np.abs(w_f[1:, :] - w_f[:-1, :]))
+    coast[:, 1:] = np.maximum(coast[:, 1:], np.abs(w_f[:, 1:] - w_f[:, :-1]))
+    out_r = np.where(coast > 0.5, 92.0, out_r)
+    out_g = np.where(coast > 0.5, 148.0, out_g)
+    out_b = np.where(coast > 0.5, 188.0, out_b)
+
+    styled = np.stack(
+        [
+            np.clip(out_r, 0, 255).astype(np.uint8),
+            np.clip(out_g, 0, 255).astype(np.uint8),
+            np.clip(out_b, 0, 255).astype(np.uint8),
+            np.full((box_h, box_w), 255, dtype=np.uint8),
+        ],
+        axis=-1,
+    )
+    return Image.fromarray(styled, mode="RGBA"), yn, ys
+
+
+def _fetch_ar_christmas_eve_weather() -> dict[str, Any]:
+    """Fetch live Arkansas Dec 24 (Christmas Eve) forecast from local backend for Little Rock & Fayetteville."""
+    year = dt.datetime.now(CT).year
+    eve_iso = f"{year}-12-24"
+    out: dict[str, Any] = {
+        "date_iso": eve_iso,
+        "found": False,
+        "lr_hi": None,
+        "lr_lo": None,
+        "lr_cond": "Clear & Cool",
+        "lr_pop": 0,
+        "nw_lo": None,
+        "sleigh_rating": "Smooth Sleigh Flying!",
+    }
+    try:
+        lr = http_get_json(f"{API_BASE}/api/home?location=little-rock", 15)
+        for day in lr.get("weekly") or []:
+            if str(day.get("date") or "") == eve_iso:
+                hi_lo = int(day.get("high_min_f") or 0)
+                hi_hi = int(day.get("high_max_f") or hi_lo)
+                lo_lo = int(day.get("low_min_f") or 0)
+                lo_hi = int(day.get("low_max_f") or lo_lo)
+                pop = int(day.get("precip_chance_pct") or 0)
+                cond = str(day.get("condition") or "Clear").strip()
+                out["found"] = True
+                out["lr_hi"] = f"{hi_lo}-{hi_hi}°F" if hi_hi > hi_lo else f"{hi_hi}°F"
+                out["lr_lo"] = f"{lo_lo}-{lo_hi}°F" if lo_hi > lo_lo else f"{lo_lo}°F"
+                out["lr_cond"] = cond
+                out["lr_pop"] = pop
+                c_l = cond.lower()
+                if "snow" in c_l or "ice" in c_l or "wint" in c_l:
+                    out["sleigh_rating"] = "Winter Wonderland — Rudolph Ready!"
+                elif "storm" in c_l or "thunder" in c_l or pop >= 50:
+                    out["sleigh_rating"] = "Rudolph's Nose On (Wet Sky)"
+                elif pop >= 25 or "cloud" in c_l or "overcast" in c_l:
+                    out["sleigh_rating"] = "Good Flying — Light Clouds"
+                elif lo_hi <= 32:
+                    out["sleigh_rating"] = "Clear & Crisp — Ideal Sleigh Night!"
+                else:
+                    out["sleigh_rating"] = "Clear Skies for Midnight Flyover!"
+                break
+    except Exception:
+        pass
+    try:
+        nw = http_get_json(f"{API_BASE}/api/home?location=fayetteville", 15)
+        for day in nw.get("weekly") or []:
+            if str(day.get("date") or "") == eve_iso:
+                lo_lo = int(day.get("low_min_f") or 0)
+                lo_hi = int(day.get("low_max_f") or lo_lo)
+                out["nw_lo"] = f"{lo_lo}-{lo_hi}°F" if lo_hi > lo_lo else f"{lo_lo}°F"
+                break
+    except Exception:
+        pass
+    return out
+
+
+def _catmull_rom_chain(pts: list[tuple[float, float]], steps_per_seg: int = 18) -> list[tuple[float, float]]:
+    if len(pts) < 2:
+        return pts
+    ext = [pts[0]] + list(pts) + [pts[-1]]
+    out: list[tuple[float, float]] = []
+    for i in range(1, len(ext) - 2):
+        p0, p1, p2, p3 = ext[i - 1], ext[i], ext[i + 1], ext[i + 2]
+        for s in range(steps_per_seg):
+            t = s / float(steps_per_seg)
+            t2 = t * t
+            t3 = t2 * t
+            x = 0.5 * (
+                (2.0 * p1[0])
+                + (-p0[0] + p2[0]) * t
+                + (2.0 * p0[0] - 5.0 * p1[0] + 4.0 * p2[0] - p3[0]) * t2
+                + (-p0[0] + 3.0 * p1[0] - 3.0 * p2[0] + p3[0]) * t3
+            )
+            y = 0.5 * (
+                (2.0 * p1[1])
+                + (-p0[1] + p2[1]) * t
+                + (2.0 * p0[1] - 5.0 * p1[1] + 4.0 * p2[1] - p3[1]) * t2
+                + (-p0[1] + 3.0 * p1[1] - 3.0 * p2[1] + p3[1]) * t3
+            )
+            out.append((x, y))
+    out.append(pts[-1])
+    return out
+
+
+def _draw_star(d: ImageDraw.ImageDraw, cx: float, cy: float, r_out: float, r_in: float, fill: tuple[int, int, int, int], outline: tuple[int, int, int, int] | None = None) -> None:
+    pts = []
+    for k in range(10):
+        ang = -math.pi / 2.0 + k * (math.pi / 5.0)
+        r = r_out if k % 2 == 0 else r_in
+        pts.append((cx + r * math.cos(ang), cy + r * math.sin(ang)))
+    d.polygon(pts, fill=fill, outline=outline)
+
+
+def _draw_snowflake(d: ImageDraw.ImageDraw, cx: float, cy: float, r: float, color: tuple[int, int, int, int]) -> None:
+    for k in range(3):
+        ang = k * (math.pi / 3.0)
+        dx, dy = r * math.cos(ang), r * math.sin(ang)
+        d.line([(cx - dx, cy - dy), (cx + dx, cy + dy)], fill=color, width=1)
+    d.ellipse((cx - 1.5, cy - 1.5, cx + 1.5, cy + 1.5), fill=color)
+
+
+def render_santa_graphic(day_num: int, out_path: Path, eve_wx: dict[str, Any] | None = None) -> Path:
+    """Festive 1200x750 Broadcast Worldwide Santa Tracker graphic (Dec 23 & Dec 24)
+    featuring a real dark-midnight OpenStreetMap world map, smooth glowing golden sleigh arc,
+    Arkansas midnight star pin, and live Arkansas Christmas Eve sleigh-flying forecast."""
     is_eve = day_num >= 24
-    canvas = Image.new("RGBA", (1200, 630), (14, 15, 29, 255))
+    wx = eve_wx if eve_wx is not None else _fetch_ar_christmas_eve_weather()
+
+    canvas = Image.new("RGBA", (1200, 750), (11, 14, 28, 255))
+    # Subtle warm Christmas twilight top glow across header
+    hdr_glow = Image.new("RGBA", (1200, 140), (0, 0, 0, 0))
+    hd = ImageDraw.Draw(hdr_glow)
+    for gy in range(140):
+        a = int(max(0, 42 * (1.0 - gy / 140.0)))
+        hd.line([(0, gy), (1200, gy)], fill=(185, 28, 28, a) if is_eve else (16, 110, 62, a))
+    canvas.alpha_composite(hdr_glow, dest=(0, 0))
+
     draw_header_footer(
         canvas,
-        badge_text="CHRISTMAS EVE LIVE TRACKING" if is_eve else "ANNUAL HOLIDAY SPECIAL · DEC 23–26",
+        badge_text="CHRISTMAS EVE · LIVE TRACKING NOW" if is_eve else "ANNUAL HOLIDAY SPECIAL · DEC 23–26",
         badge_color=(185, 28, 28) if is_eve else (21, 128, 61),
         title=(
             "Santa Is Flying! Track Him Live Worldwide"
             if is_eve
-            else "Track Santa Around the World at HeelerWN!"
+            else "Track Santa Around the World on HeelerWN!"
         ),
-        subtitle="NORAD-Style Global Christmas Eve Route · Live Presents Counter · Arkansas Arrival Countdown (CST)",
+        subtitle="Real-Time Global Christmas Eve Route · 150+ World Cities · Live Arkansas Midnight Countdown",
         footer_right="heelerwn.com/santa",
     )
 
-    # Left world-radar panel (global equirectangular grid + glowing flight arc across all continents)
-    map_box = (36, 132, 740, 572)
+    # Subtle golden accent strip directly beneath the top bar
+    d_top = ImageDraw.Draw(canvas)
+    d_top.line([(0, 4), (1200, 4)], fill=(250, 204, 21, 220), width=2)
+
+    card_box = (32, 128, 756, 694)
+    map_box = (34, 130, 754, 624)
+    legend_box = (34, 624, 754, 692)
     x0, y0, x1, y1 = map_box
     mw, mh = x1 - x0, y1 - y0
+
+    d_bg = ImageDraw.Draw(canvas)
+    d_bg.rounded_rectangle(card_box, radius=18, fill=(10, 16, 30, 255), outline=(217, 155, 38, 235), width=2)
+
+    # Layer 0: Real cached OpenStreetMap z=2 dark-midnight world map (100% FOSS ODbL)
+    world_img, yn, ys = _load_world_osm_basemap(mw, mh)
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    if world_img is not None:
+        overlay.alpha_composite(world_img, dest=(x0, y0))
+    else:
+        od_fb = ImageDraw.Draw(overlay)
+        od_fb.rectangle(map_box, fill=(10, 19, 36, 255))
+
     od = ImageDraw.Draw(overlay)
-    od.rounded_rectangle(map_box, radius=18, fill=(11, 20, 38, 255), outline=(180, 83, 9, 220), width=2)
 
     def wpt(lon: float, lat: float) -> tuple[float, float]:
+        r = math.radians(max(-54.0, min(76.0, lat)))
+        my = math.log(math.tan(math.pi / 4.0 + r / 2.0))
         px = x0 + ((lon + 180.0) / 360.0) * mw
-        py = y0 + ((86.0 - lat) / 146.0) * mh
+        py = y0 + ((yn - my) / max(yn - ys, 1e-6)) * mh
         return (px, py)
 
-    # Subtle lat/lon graticule lines
-    for lon in range(-150, 180, 30):
-        p_top = wpt(lon, 85)
-        p_bot = wpt(lon, -55)
-        od.line([p_top, p_bot], fill=(30, 48, 78, 130), width=1)
+    # Delicate midnight graticule + soft northern aurora glow near the Arctic
+    aurora = Image.new("RGBA", (mw, 96), (0, 0, 0, 0))
+    ad = ImageDraw.Draw(aurora)
+    for ay in range(96):
+        a = int(max(0, 34 * (1.0 - ay / 96.0)))
+        ad.line([(0, ay), (mw, ay)], fill=(52, 211, 153, a))
+    overlay.alpha_composite(aurora, dest=(x0, y0))
+
+    for lon in range(-120, 180, 60):
+        od.line([wpt(lon, 75), wpt(lon, -53)], fill=(148, 163, 184, 28), width=1)
     for lat in (-30, 0, 30, 60):
-        p_l = wpt(-180, lat)
-        p_r = wpt(180, lat)
-        od.line([p_l, p_r], fill=(30, 48, 78, 130), width=1)
+        od.line([wpt(-179.9, lat), wpt(179.9, lat)], fill=(148, 163, 184, 28), width=1)
 
-    # Stylized festive radar rings centered on the globe
-    cx, cy = x0 + mw * 0.5, y0 + mh * 0.48
-    for rad in (85, 165, 245, 325):
-        od.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), outline=(56, 189, 248, 45), width=1)
-
-    # Stylized continental landmasses (clean dark-emerald/slate silhouettes)
-    continents = [
-        # North America
-        [(-165, 65), (-140, 70), (-95, 70), (-60, 52), (-75, 35), (-82, 25), (-98, 22), (-105, 18), (-118, 32), (-125, 48), (-150, 60)],
-        # South America
-        [(-80, 10), (-60, 10), (-35, -6), (-42, -23), (-55, -36), (-68, -52), (-75, -45), (-72, -18), (-81, -4)],
-        # Europe
-        [(-10, 36), (25, 36), (45, 48), (55, 65), (20, 70), (5, 60), (-8, 48)],
-        # Africa
-        [(-17, 15), (10, 36), (35, 31), (50, 11), (40, -15), (20, -35), (12, -20), (8, 4), (-12, 6)],
-        # Asia
-        [(45, 45), (75, 72), (140, 70), (170, 62), (142, 42), (122, 24), (104, 2), (78, 8), (60, 24), (42, 30)],
-        # Australia
-        [(114, -22), (132, -12), (153, -24), (148, -38), (115, -34)],
+    # Smooth sweeping golden Christmas Eve flight arc (east-to-west around the globe, zero overlap loops)
+    route_waypoints = [
+        (174.0, 68.0),   # North Pacific / Arctic takeoff
+        (174.0, 6.0),    # South Pacific islands
+        (151.2, -33.9),  # Sydney
+        (124.0, -4.0),   # Indonesia swing up to East Asia
+        (139.7, 35.7),   # Tokyo
+        (106.0, 36.0),   # East Asia
+        (72.0, 22.0),    # India
+        (37.6, 52.0),    # Eastern Europe
+        (2.35, 48.9),    # Paris
+        (-22.0, 12.0),   # Atlantic crossing
+        (-43.2, -22.9),  # Rio
+        (-68.0, 8.0),    # Caribbean
+        (-74.0, 40.7),   # New York
+        (-92.3, 34.8),   # Arkansas!
+        (-118.2, 34.0),  # West Coast
+        (-157.8, 21.3),  # Hawaii
     ]
-    for poly in continents:
-        pts = [wpt(lo, la) for lo, la in poly]
-        od.polygon(pts, fill=(24, 44, 68, 235), outline=(66, 100, 138, 210))
+    raw_px = [wpt(lo, la) for lo, la in route_waypoints]
+    smooth_arc = _catmull_rom_chain(raw_px, steps_per_seg=22)
 
-    # Global Christmas Eve flight path (east-to-west around Earth)
-    flight_legs = [
-        [(168, 82), (175, 62), (174, -36), (151, -34), (139, 35), (116, 40), (103, 1), (77, 28), (55, 25), (37, 55), (2, 48), (0, 51), (-22, 64), (-43, -22), (-58, -34), (-74, 4), (-74, 40), (-84, 33), (-92.3, 34.8), (-105, 39), (-118, 34), (-150, 61), (-157, 21)],
-    ]
-    for leg in flight_legs:
-        pts = [wpt(lo, la) for lo, la in leg]
-        od.line(pts, fill=(251, 191, 36, 235), width=4)
+    # 3-layer soft golden sleigh trail glow (outer warm halo -> mid gold -> bright core + stardust sparkles)
+    glow_layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow_layer)
+    gd.line(smooth_arc, fill=(245, 158, 11, 68), width=11, joint="curve")
+    gd.line(smooth_arc, fill=(251, 191, 36, 140), width=6, joint="curve")
+    gd.line(smooth_arc, fill=(254, 240, 138, 245), width=2, joint="curve")
+    for idx_s in range(0, len(smooth_arc), 11):
+        sx, sy = smooth_arc[idx_s]
+        gd.ellipse((sx - 2.3, sy - 2.3, sx + 2.3, sy + 2.3), fill=(255, 251, 235, 210))
+    overlay.alpha_composite(glow_layer)
 
-    # Highlight iconic world stops + bright Arkansas star pin
-    world_stops = [
-        ("North Pole", 0, 81, (248, 113, 113)),
-        ("Sydney", 151, -34, (251, 191, 36)),
-        ("Tokyo", 139, 35, (251, 191, 36)),
-        ("Paris", 2, 48, (251, 191, 36)),
-        ("Rio", -43, -22, (251, 191, 36)),
-        ("New York", -74, 40, (251, 191, 36)),
-        ("Hawaii", -157, 21, (251, 191, 36)),
+    # Twinkling snowflakes & stars in midnight sky
+    rng_snow = [
+        (78, 158, 6), (195, 174, 5), (342, 156, 7), (470, 168, 5), (618, 154, 6),
+        (706, 184, 5), (112, 242, 4), (540, 218, 4), (275, 206, 4), (668, 265, 4),
     ]
+    for sx, sy, sr in rng_snow:
+        _draw_snowflake(od, sx, sy, sr, (226, 240, 255, 165))
+
+    # North Pole glowing star
+    npx, npy = wpt(12.0, 74.2)
+    od.ellipse((npx - 14, npy - 14, npx + 14, npy + 14), fill=(250, 204, 21, 55))
+    _draw_star(od, npx, npy, 9.5, 4.2, fill=(254, 240, 138, 255), outline=(185, 28, 28, 240))
     f_lbl = load_font(12, bold=True)
-    for cname, lo, la, col in world_stops:
-        px, py = wpt(lo, la)
-        od.ellipse((px - 5, py - 5, px + 5, py + 5), fill=(*col, 255), outline=(255, 255, 255, 255), width=2)
-        od.text((px + 8, py - 8), cname, fill=(226, 232, 240, 240), font=f_lbl)
+    od.text((npx + 13, npy - 7), "North Pole", fill=(254, 240, 138, 255), font=f_lbl, stroke_width=3, stroke_fill=(9, 13, 22, 240))
 
-    # Bright Arkansas target pin
-    ax, ay = wpt(-92.3, 34.8)
-    od.ellipse((ax - 14, ay - 14, ax + 14, ay + 14), fill=(239, 68, 68, 90), outline=(56, 189, 248, 245), width=2)
-    od.ellipse((ax - 6, ay - 6, ax + 6, ay + 6), fill=(239, 68, 68, 255), outline=(255, 255, 255, 255), width=2)
-    draw_city_pill(od, ax + 18, ay + 36, "ARKANSAS", "Midnight CST!", pill_bg=(127, 29, 29, 240), val_color=(254, 240, 138), border_color=(56, 189, 248, 245))
-
-    # Festive subtle snow dots across top of map
-    for sx, sy, sr in ((80, 165, 2), (160, 152, 3), (290, 160, 2), (450, 150, 3), (610, 168, 2), (695, 158, 3), (120, 215, 2), (540, 195, 2)):
-        od.ellipse((sx - sr, sy - sr, sx + sr, sy + sr), fill=(248, 250, 252, 160))
-
-    composite_clipped(canvas, overlay, map_box)
-
-    # Right festive feature card
-    d = ImageDraw.Draw(canvas)
-    d.rounded_rectangle((764, 132, 1164, 572), radius=18, fill=(28, 18, 32), outline=(220, 38, 38), width=2)
-    f_sec = load_font(15, bold=True)
-    f_big = load_font(22, bold=True)
-    f_body = load_font(15, bold=False)
-
-    d.text((788, 152), "LIVE SANTA TRACKER TAB", fill=(252, 165, 165), font=f_sec)
-    d.text((788, 180), "Open Dec 23 – Dec 26", fill=(254, 240, 138), font=f_big)
-    d.line((788, 218, 1140, 218), fill=(88, 42, 56), width=1)
-
-    features = [
-        "• Tracks Santa around the ENTIRE globe",
-        "• NORAD-style worldwide time-zone route",
-        "• Live Presents Delivered counter",
-        "• Countdown to Arkansas midnight flyover",
-        "• Live Arkansas Christmas Eve weather",
-        "• 100% Free & Zero Trackers for families",
+    # Iconic global stops (clean placement offsets so zero text ever collides)
+    world_stops = [
+        ("Sydney", 151.2, -33.9, -56, -7),
+        ("Tokyo", 139.7, 35.7, 8, -7),
+        ("Paris", 2.35, 48.9, 9, -9),
+        ("Rio", -43.2, -22.9, 9, -7),
+        ("New York", -74.0, 40.7, 9, -12),
+        ("Hawaii", -157.8, 21.3, 9, -7),
     ]
-    yt = 236
-    for feat in features:
-        d.text((788, yt), feat, fill=(241, 245, 249), font=f_body)
-        yt += 34
+    for cname, lo, la, dx_l, dy_l in world_stops:
+        px, py = wpt(lo, la)
+        od.ellipse((px - 7, py - 7, px + 7, py + 7), fill=(250, 204, 21, 65))
+        od.ellipse((px - 4.2, py - 4.2, px + 4.2, py + 4.2), fill=(250, 204, 21, 255), outline=(255, 255, 255, 250), width=2)
+        od.text((px + dx_l, py + dy_l), cname, fill=(241, 245, 249, 248), font=f_lbl, stroke_width=3, stroke_fill=(9, 13, 22, 238))
 
-    d.rounded_rectangle((788, 464, 1140, 512), radius=12, fill=(185, 28, 28), outline=(251, 191, 36), width=2)
+    # Bright crimson-and-gold ARKANSAS midnight star pin + sleek floating badge
+    ax, ay = wpt(-92.3, 34.8)
+    od.ellipse((ax - 22, ay - 22, ax + 22, ay + 22), fill=(220, 38, 38, 60), outline=(250, 204, 21, 140), width=1)
+    od.ellipse((ax - 13, ay - 13, ax + 13, ay + 13), fill=(220, 38, 38, 120), outline=(254, 240, 138, 220), width=2)
+    _draw_star(od, ax, ay, 8.5, 3.8, fill=(254, 240, 138, 255), outline=(185, 28, 28, 255))
+
+    ar_pill_x0, ar_pill_y0 = int(ax - 76), int(ay + 22)
+    ar_pill_x1, ar_pill_y1 = ar_pill_x0 + 158, ar_pill_y0 + 38
+    od.rounded_rectangle(
+        (ar_pill_x0, ar_pill_y0, ar_pill_x1, ar_pill_y1),
+        radius=10,
+        fill=(127, 29, 29, 244),
+        outline=(250, 204, 21, 250),
+        width=2,
+    )
+    f_ar_t = load_font(12, bold=True)
+    f_ar_s = load_font(12, bold=True)
+    t1 = "ARKANSAS FLYOVER"
+    t2 = "Midnight CST!"
+    w1 = od.textbbox((0, 0), t1, font=f_ar_t)[2]
+    w2 = od.textbbox((0, 0), t2, font=f_ar_s)[2]
+    od.text((ar_pill_x0 + (158 - w1) / 2, ar_pill_y0 + 4), t1, fill=(255, 255, 255, 255), font=f_ar_t)
+    od.text((ar_pill_x0 + (158 - w2) / 2, ar_pill_y0 + 19), t2, fill=(254, 240, 138, 255), font=f_ar_s)
+
+    draw_map_attribution(od, map_box)
+    composite_clipped(canvas, overlay, map_box, radius=16, round_bottom=False)
+
+    # Docked bottom holiday legend bar
+    d = ImageDraw.Draw(canvas)
+    lx0, ly0, lx1, ly1 = legend_box
+    d.rounded_rectangle((lx0, ly0, lx1, ly1), radius=16, fill=(16, 22, 38, 255))
+    d.rectangle((lx0, ly0, lx1, ly0 + 16), fill=(16, 22, 38, 255))
+    d.line((lx0 + 1, ly0, lx1 - 1, ly0), fill=(180, 128, 36, 180), width=1)
+    f_leg_b = load_font(12, bold=True)
+    f_leg = load_font(11, bold=False)
+    d.line([(lx0 + 16, ly0 + 19), (lx0 + 42, ly0 + 19)], fill=(250, 204, 21), width=4)
+    d.text((lx0 + 50, ly0 + 12), "Santa's Worldwide Sleigh Route (Starts Dec 24 · 4:00 AM CST)", fill=(254, 240, 138), font=f_leg_b)
+    d.text(
+        (lx0 + 16, ly0 + 38),
+        "150+ Worldwide Stops · Live Presents Delivered Counter · Arkansas Arrival Countdown · 100% Free & Kid-Safe",
+        fill=(186, 204, 226),
+        font=f_leg,
+    )
+    d.rounded_rectangle(card_box, radius=18, outline=(217, 155, 38, 235), width=2)
+
+    # Right Festive Broadcast Panel (774, 128, 1168, 694)
+    d.rounded_rectangle((774, 128, 1168, 694), radius=18, fill=(28, 15, 24), outline=(220, 38, 38), width=2)
+    # Subtle inner gold border highlight at top of right card
+    d.line([(796, 130), (1146, 130)], fill=(250, 204, 21), width=2)
+
+    f_sec = load_font(13, bold=True)
+    f_big = load_font(20, bold=True)
+    f_wx_b = load_font(14, bold=True)
+    f_wx = load_font(13, bold=False)
+    f_feat_b = load_font(14, bold=True)
+    f_feat = load_font(13, bold=False)
+
+    d.text((796, 146), "LIVE SANTA TRACKER TAB", fill=(252, 165, 165), font=f_sec)
+    d.text((796, 167), "Open Now · Dec 23 – Dec 26", fill=(254, 240, 138), font=f_big)
+
+    # Card 1: LIVE Arkansas Christmas Eve Sleigh-Flying Weather!
+    d.rounded_rectangle((796, 204, 1146, 336), radius=12, fill=(18, 34, 48), outline=(56, 189, 248), width=1)
+    d.text((810, 214), "ARKANSAS CHRISTMAS EVE SLEIGH WEATHER", fill=(125, 211, 252), font=load_font(12, bold=True))
+    if wx.get("found"):
+        sky_line = f"Dec 24 Sky: {wx['lr_cond']} ({wx['lr_pop']}% precip)"
+        temp_line = f"Central AR: High {wx['lr_hi']} · Night {wx['lr_lo']}"
+        nw_line = f"NW AR / Ozarks Night: {wx['nw_lo']}" if wx.get("nw_lo") else "Watch for crisp midnight sleigh air!"
+    else:
+        sky_line = "Dec 24 Sky: Check live AR radar & hourly outlook"
+        temp_line = "Live temperatures across all 75 Arkansas counties"
+        nw_line = "Updated every 5 minutes on heelerwn.com"
+    d.text((810, 236), fit_single_line(d, sky_line, f_wx_b, 322), fill=(248, 250, 252), font=f_wx_b)
+    d.text((810, 259), fit_single_line(d, temp_line, f_wx, 322), fill=(203, 213, 225), font=f_wx)
+    d.text((810, 280), fit_single_line(d, nw_line, f_wx, 322), fill=(186, 230, 253), font=f_wx)
+    # Sleigh Visibility badge inside weather card
+    d.rounded_rectangle((810, 303, 1132, 327), radius=6, fill=(15, 62, 46), outline=(52, 211, 153), width=1)
+    d.text(
+        (820, 308),
+        fit_single_line(d, f"Sleigh Check: {wx.get('sleigh_rating', 'Ready for Takeoff!')}", load_font(12, bold=True), 304),
+        fill=(167, 243, 208),
+        font=load_font(12, bold=True),
+    )
+
+    # Card 2: Warm Family Highlights
+    d.text((796, 352), "WHAT FAMILIES CAN WATCH LIVE", fill=(252, 165, 165), font=f_sec)
+    highlights = [
+        ("150+ Worldwide Stops", "Watch Santa fly across every continent & ocean"),
+        ("Arkansas Midnight ETA", "Live Central Time countdown to his AR flyover"),
+        ("Live Presents Counter", "Billions of gifts delivered in real time"),
+        ("100% Free & Kid-Safe", "Zero ads, zero pop-ups, zero trackers — ever"),
+    ]
+    yh = 376
+    for h_title, h_desc in highlights:
+        d.rounded_rectangle((796, yh, 1146, yh + 46), radius=9, fill=(42, 22, 34), outline=(120, 48, 66), width=1)
+        _draw_star(d, 813, yh + 23, 6.0, 2.7, fill=(250, 204, 21, 255))
+        d.text((828, yh + 6), h_title, fill=(254, 240, 138), font=f_feat_b)
+        d.text((828, yh + 25), fit_single_line(d, h_desc, f_feat, 308), fill=(226, 232, 240), font=f_feat)
+        yh += 53
+
+    # Festive CTA Button + NORAD note
+    d.rounded_rectangle((796, 598, 1146, 648), radius=12, fill=(185, 28, 28), outline=(250, 204, 21), width=2)
     f_cta = load_font(17, bold=True)
-    cta_txt = "Track Live: heelerwn.com/santa"
+    cta_txt = "Track Santa Live: heelerwn.com/santa"
     cb = d.textbbox((0, 0), cta_txt, font=f_cta)
-    d.text((788 + (352 - (cb[2] - cb[0])) / 2, 478), cta_txt, fill=(255, 255, 255), font=f_cta)
-    d.text((788, 526), "Official military radar: noradsanta.org", fill=(148, 163, 184), font=load_font(13, bold=False))
+    d.text((796 + (350 - (cb[2] - cb[0])) / 2, 613), cta_txt, fill=(255, 255, 255), font=f_cta)
+
+    f_norad = load_font(12, bold=False)
+    n_txt = "Official NORAD military tracker: noradsanta.org"
+    nb = d.textbbox((0, 0), n_txt, font=f_norad)
+    d.text((796 + (350 - (nb[2] - nb[0])) / 2, 660), n_txt, fill=(186, 170, 182), font=f_norad)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.convert("RGB").save(out_path, "PNG", optimize=True)
@@ -4142,40 +4449,56 @@ def render_santa_graphic(day_num: int, out_path: Path) -> Path:
 def build_santa_post(day_num: int) -> tuple[str, Path]:
     is_eve = day_num >= 24
     year = dt.datetime.now(CT).year
+    eve_wx = _fetch_ar_christmas_eve_weather()
+    wx_line = (
+        f"Live Arkansas Christmas Eve (Dec 24) Forecast: {eve_wx['lr_cond']}, Central AR High {eve_wx['lr_hi']} / Night {eve_wx['lr_lo']}"
+        + (f", NW AR Night {eve_wx['nw_lo']}" if eve_wx.get("nw_lo") else "")
+        + f" ({eve_wx['lr_pop']}% precip) — {eve_wx['sleigh_rating']}.\n"
+        if eve_wx.get("found")
+        else ""
+    )
     facts = (
         f"Event: Annual Heeler Weather Network Worldwide Santa Tracker ({year})\n"
-        f"Day: {'December 24 (Christmas Eve — LIVE TRACKING TODAY!)' if is_eve else 'December 23 (Tomorrow is Christmas Eve — Santa Tracker tab is NOW OPEN!)'}\n"
-        "Features: Tracks Santa everywhere around the world (not just Arkansas!), NORAD-style global time-zone flight map, live presents delivered counter, Arkansas arrival countdown (Central Time), and live Arkansas Christmas Eve weather.\n"
-        "100% free, kid-friendly, zero ads, zero trackers.\n"
+        f"Day: {'December 24 (Christmas Eve — SANTA IS FLYING LIVE TODAY!)' if is_eve else 'December 23 (Santa Tracker tab is ALREADY OPEN today for countdown fun; Santa takes off tomorrow morning, Dec 24 at 4:00 AM CST!)'}\n"
+        f"{wx_line}"
+        "Features: Interactive worldwide map tracking Santa across 150+ cities & every continent starting Dec 24 at 4:00 AM CST, live presents delivered counter, Central Time countdown to Santa's midnight Arkansas flyover, and live Arkansas Christmas Eve weather.\n"
+        "Brand vibe: Independent Arkansas weather built by a neighbor and inspired by two Heelers — 100% free, kid-safe, zero ads, zero trackers.\n"
         "Required link at end: https://heelerwn.com/santa"
     )
     ai_text = call_local_meteorologist_ai(
         FB_SYSTEM_PROMPT,
-        "Write a warm, festive, family-friendly Arkansas Facebook Page reminder post inviting families to track Santa around the world on our website:\n"
+        "Write a warm, joyful, neighborly Facebook post for ALL Arkansas families (statewide — say 'Arkansas families', not just one region) inviting parents and kids to track Santa around the world on Heeler Weather Network. Be crystal clear that the Santa Tracker tab is open right now and Santa's sleigh takes off Dec 24 at 4:00 AM CST (or is flying live today if Dec 24). Include the real Arkansas Christmas Eve forecast naturally (3 short scannable bullets, natural everyday English, no snow emoji when precip is 0%):\n"
         + facts,
         max_tokens=260,
     )
     if not ai_text:
+        wx_fallback = (
+            f"• Arkansas Christmas Eve Sleigh Forecast: {eve_wx['lr_cond']} with night lows {eve_wx['lr_lo']} ({eve_wx['lr_pop']}% precip) — {eve_wx['sleigh_rating']}\n"
+            if eve_wx.get("found")
+            else ""
+        )
         if is_eve:
             ai_text = (
-                "🎅 Christmas Eve is HERE — track Santa live around the world on Heeler Weather Network!\n\n"
-                "• Follow Santa's sleigh across every continent on our interactive global radar map\n"
+                "🎅 Merry Christmas Eve, Arkansas! Grab the hot cocoa — Santa is flying and you can track him live around the world!\n\n"
+                "• Follow Santa's sleigh across 150+ world cities on our interactive global map\n"
                 "• Watch the live presents counter and countdown to his Arkansas midnight flyover\n"
-                "• Check live Arkansas Christmas Eve temperatures & radar — 100% free & zero trackers\n\n"
-                "Track Santa live now: https://heelerwn.com/santa"
+                f"{wx_fallback}"
+                "• 100% free, kid-safe, zero ads & zero trackers — from our two Heelers to your family 🐾\n\n"
+                "Track Santa live right now: https://heelerwn.com/santa"
             )
         else:
             ai_text = (
-                "🎅 Our Worldwide Santa Tracker tab is NOW LIVE on Heeler Weather Network (Dec 23–26)!\n\n"
-                "• Follow Santa's global journey across every continent & time zone starting Christmas Eve\n"
-                "• Live North Pole takeoff countdown, presents delivered counter, and Arkansas arrival ETA\n"
-                "• 100% free, kid-friendly, and zero trackers for Arkansas families\n\n"
-                "Bookmark & check the countdown now: https://heelerwn.com/santa"
+                "🎅 Christmas Eve is TOMORROW, Arkansas — and our Worldwide Santa Tracker is now open!\n\n"
+                "• Follow Santa's sleigh across 150+ global cities starting Christmas Eve at 4:00 AM CST\n"
+                "• Watch the live presents counter and Central Time countdown to his midnight Arkansas visit\n"
+                f"{wx_fallback}"
+                "• 100% free, kid-safe, zero ads & zero trackers — from our two Heelers to your family 🐾\n\n"
+                "Bookmark & check the countdown tonight: https://heelerwn.com/santa"
             )
     elif "heelerwn.com/santa" not in ai_text:
-        ai_text += "\n\nTrack Santa worldwide: https://heelerwn.com/santa"
+        ai_text += "\n\nTrack Santa live worldwide: https://heelerwn.com/santa"
 
-    img_path = render_santa_graphic(day_num, PREVIEW_DIR / "fb_santa_latest.png")
+    img_path = render_santa_graphic(day_num, PREVIEW_DIR / "fb_santa_latest.png", eve_wx=eve_wx)
     return ai_text, img_path
 
 
