@@ -3534,8 +3534,10 @@ def draw_wssi_overlay(
     proj: MapProjector,
     map_box: tuple[int, int, int, int],
     wssi_geo: dict[str, Any] | None,
+    out_wssi_pills: list[dict[str, Any]] | None = None,
 ) -> bool:
-    """Draw Official NOAA WPC WSSI polygons with inward-only semi-transparent ribbon + dashed border."""
+    """Draw Official NOAA WPC WSSI polygons with inward-only semi-transparent ribbon + dashed border
+    and optionally collect candidate boundary points for color-matched floating `NOAA WSSI: <Level>` pills."""
     if not isinstance(wssi_geo, dict):
         return False
     feats = wssi_geo.get("features") or []
@@ -3554,22 +3556,37 @@ def draw_wssi_overlay(
         imp = str((f.get("properties") or {}).get("impact") or "").strip().lower()
         return _WSSI_RANK_MAP.get(imp, 0)
 
+    seen_levels: dict[str, dict[str, Any]] = {}
     for feat in sorted(feats, key=_feat_rank):
         imp = str((feat.get("properties") or {}).get("impact") or "").strip().lower()
-        if _WSSI_RANK_MAP.get(imp, 0) < 2:
+        rank_v = _WSSI_RANK_MAP.get(imp, 0)
+        if rank_v < 2:
             continue
         _lbl, rgb = _WSSI_STYLE.get(imp, ("Minor", (250, 204, 21)))
+        short_lvl = imp.title()
         rings = iter_geojson_rings(feat.get("geometry") or {})
         if not rings:
             continue
         mask_full = Image.new("L", (W, H), 0)
         md = ImageDraw.Draw(mask_full)
         drew_ring = False
+        cand_pts: list[tuple[float, float]] = []
         for ring in rings:
-            pts_local = [(px - x0, py - y0) for px, py in (proj.pt(lon, lat) for lon, lat in ring)]
+            pts_abs = [proj.pt(lon, lat) for lon, lat in ring]
+            pts_local = [(px - x0, py - y0) for px, py in pts_abs]
             if len(pts_local) >= 3:
                 md.polygon(pts_local, fill=255)
                 drew_ring = True
+                # Sample points evenly along perimeter edges so the pill sits cleanly on the dashed boundary
+                closed = pts_abs + [pts_abs[0]]
+                for (ax, ay), (bx, by) in zip(closed[:-1], closed[1:]):
+                    seg_len = math.hypot(bx - ax, by - ay)
+                    n_sub = max(1, int(seg_len // 28))
+                    for k in range(n_sub):
+                        t = k / n_sub
+                        cx, cy = ax + (bx - ax) * t, ay + (by - ay) * t
+                        if (x0 + 78) <= cx <= (x1 - 78) and (y0 + 28) <= cy <= (y1 - 54):
+                            cand_pts.append((cx, cy))
         if not drew_ring:
             continue
         drew = True
@@ -3587,11 +3604,81 @@ def draw_wssi_overlay(
                     halo_extra=int(round(2.2 * ss)),
                     continuous_casing=True,
                 )
+        if cand_pts:
+            entry = seen_levels.setdefault(
+                imp,
+                {"tag": f"NOAA WSSI: {short_lvl}", "rgb": rgb, "rank": rank_v, "pts": []},
+            )
+            entry["pts"].extend(cand_pts)
 
     if drew:
         stroke_sm = stroke_hi.resize((W, H), Image.Resampling.LANCZOS)
         overlay.alpha_composite(stroke_sm, dest=(x0, y0))
+        if out_wssi_pills is not None:
+            for item in sorted(seen_levels.values(), key=lambda x: int(x["rank"]), reverse=True):
+                out_wssi_pills.append(item)
     return drew
+
+
+def draw_wssi_map_pills(
+    od: ImageDraw.ImageDraw,
+    map_box: tuple[int, int, int, int],
+    wssi_pills: list[dict[str, Any]],
+    occupied: list[tuple[float, float, float, float]],
+) -> None:
+    """Place collision-free color-matched `• NOAA WSSI: <Level>` pills right along active WSSI dashed lines."""
+    if not wssi_pills:
+        return
+    x0, y0, x1, y1 = map_box
+    f_pill = load_font(11, bold=True)
+    placed_boxes = list(occupied)
+
+    def _box_clearance(bx0: float, by0: float, bx1: float, by1: float) -> float:
+        best_min = 1e9
+        for ox0, oy0, ox1, oy1 in placed_boxes:
+            dx = max(0.0, ox0 - bx1, bx0 - ox1)
+            dy = max(0.0, oy0 - by1, by0 - oy1)
+            d = math.hypot(dx, dy)
+            if d == 0.0:
+                return -1000.0
+            if d < best_min:
+                best_min = d
+        return best_min
+
+    for item in wssi_pills[:3]:
+        tag = str(item["tag"])
+        rgb = item["rgb"]
+        pts = item["pts"]
+        if not pts:
+            continue
+        tb = od.textbbox((0, 0), tag, font=f_pill)
+        tw = tb[2] - tb[0]
+        th = tb[3] - tb[1]
+        pw = tw + 24
+        ph = max(20, th + 9)
+
+        best_pt = None
+        best_score = -1e9
+        for cx, cy in pts:
+            bx0 = max(x0 + 10, min(x1 - pw - 10, cx - pw / 2))
+            by0 = max(y0 + 10, min(y1 - ph - 38, cy - ph / 2))
+            bx1, by1 = bx0 + pw, by0 + ph
+            clr = _box_clearance(bx0 - 4, by0 - 4, bx1 + 4, by1 + 4)
+            # Slightly prefer clean interior placement away from top/left/right map border edges
+            edge_bonus = min(bx0 - x0, x1 - bx1, by0 - y0, (y1 - 38) - by1) * 0.15
+            score = clr + edge_bonus
+            if score > best_score:
+                best_score = score
+                best_pt = (bx0, by0, bx1, by1)
+
+        if best_pt is None:
+            continue
+        bx0, by0, bx1, by1 = best_pt
+        od.rounded_rectangle((bx0, by0, bx1, by1), radius=6, fill=(10, 15, 28, 240), outline=(*rgb, 250), width=2)
+        dot_y = (by0 + by1) / 2
+        od.ellipse((bx0 + 7, dot_y - 3.5, bx0 + 14, dot_y + 3.5), fill=(*rgb, 255))
+        od.text((bx0 + 18, by0 + (ph - th) / 2 - 1), tag, fill=(248, 250, 252, 255), font=f_pill)
+        placed_boxes.append((bx0, by0, bx1, by1))
 
 
 def draw_winter_docked_legend(
@@ -3624,9 +3711,29 @@ def draw_winter_docked_legend(
             break
 
     row2_y = ly0 + 38
-    wssi_txt = "  ·  Dashed = Official NOAA WSSI Impact" if drew_wssi else ""
-    foot_txt = f"Shading = Heeler 10-Model + ML-MOS v6 20-Yr Winter Ice{wssi_txt}  ·  Ice >=0.25\" = Power Outage Risk"
-    d.text((lx0 + 14, row2_y), fit_single_line(d, foot_txt, f_note, (lx1 - lx0) - 28), fill=(148, 163, 184), font=f_note)
+    if drew_wssi:
+        w_hdr = "NOAA WSSI (Dashed):"
+        d.text((lx0 + 14, row2_y), w_hdr, fill=(203, 213, 225), font=f_lbl)
+        wx = lx0 + 14 + d.textbbox((0, 0), w_hdr, font=f_lbl)[2] + 9
+        wssi_legend_items = [
+            ("Minor", (250, 204, 21)),
+            ("Mod", (249, 115, 22)),
+            ("Major", (239, 68, 68)),
+            ("Extreme", (168, 85, 247)),
+        ]
+        for w_lbl, w_rgb in wssi_legend_items:
+            ly_mid = row2_y + 7
+            d.line((wx, ly_mid, wx + 6, ly_mid), fill=w_rgb, width=3)
+            d.line((wx + 9, ly_mid, wx + 15, ly_mid), fill=w_rgb, width=3)
+            wx += 19
+            d.text((wx, row2_y), w_lbl, fill=(226, 232, 240), font=f_item)
+            wx += d.textbbox((0, 0), w_lbl, font=f_item)[2] + 10
+        rem = (lx1 - 14) - wx
+        if rem > 110:
+            d.text((wx, row2_y + 1), fit_single_line(d, "·  Heeler 10-Model + 20-Yr Ice AI", f_note, rem), fill=(148, 163, 184), font=f_note)
+    else:
+        foot_txt = "Shading = Heeler 10-Model + ML-MOS v6 20-Yr Winter Ice  ·  Ice >=0.25\" = Power Outage Risk"
+        d.text((lx0 + 14, row2_y), fit_single_line(d, foot_txt, f_note, (lx1 - lx0) - 28), fill=(148, 163, 184), font=f_note)
 
 
 def render_winter_graphic(winter: dict[str, Any], out_path: Path) -> Path:
@@ -3705,7 +3812,8 @@ def render_winter_graphic(winter: dict[str, Any], out_path: Path) -> Path:
     draw_winter_accum_surface(overlay, proj, map_box, samples, bands)
 
     # Layer 2: Official NOAA WPC WSSI overlay when Minor+ impacts exist
-    drew_wssi = draw_wssi_overlay(overlay, proj, map_box, (winter.get("wssi_data") or {}).get("geojson"))
+    wssi_pills: list[dict[str, Any]] = []
+    drew_wssi = draw_wssi_overlay(overlay, proj, map_box, (winter.get("wssi_data") or {}).get("geojson"), out_wssi_pills=wssi_pills)
 
     # Layer 3: Crisp Arkansas county lines + bright white state outline ABOVE shading
     draw_arkansas_borders_top(overlay, proj)
@@ -3716,14 +3824,17 @@ def render_winter_graphic(winter: dict[str, Any], out_path: Path) -> Path:
     ice_by_name = {str(p.get("name") or ""): p for p in ((winter.get("ice_data") or {}).get("points") or [])}
     f_city = load_font(13, bold=True)
     f_tag = load_font(11, bold=True)
+    occupied_boxes: list[tuple[float, float, float, float]] = []
     for name, lat, lon in AR_MAP_CITIES:
         px, py = proj.pt(lon, lat)
         od.ellipse((px - 4.2, py - 4.2, px + 4.2, py + 4.2), fill=(15, 23, 42, 240), outline=(255, 255, 255, 248), width=2)
         bb = od.textbbox((0, 0), name, font=f_city)
+        tw = bb[2] - bb[0]
         th = bb[3] - bb[1]
         tx = px + 8
         ty = py - th / 2 - 2
         od.text((tx, ty), name, fill=(248, 250, 252, 252), font=f_city, stroke_width=3, stroke_fill=(9, 13, 22, 238))
+        occupied_boxes.append((px - 6, ty - 2, tx + tw + 4, ty + th + 4))
 
         sp = snow_by_name.get(name) or {}
         ip = ice_by_name.get(name) or {}
@@ -3749,6 +3860,11 @@ def render_winter_graphic(winter: dict[str, Any], out_path: Path) -> Path:
             sy0 = int(ty + th + 3)
             od.rounded_rectangle((sx0, sy0, sx0 + sw, sy0 + 17), radius=4, fill=(15, 23, 42, 234), outline=tag_out, width=1)
             od.text((sx0 + 5, sy0 + 2), tag, fill=(*tag_col, 255), font=f_tag)
+            occupied_boxes.append((sx0 - 2, sy0 - 2, sx0 + sw + 2, sy0 + 19))
+
+    # Layer 5: Collision-free floating color-matched `• NOAA WSSI: <Level>` pills on active WSSI borders
+    if drew_wssi and wssi_pills:
+        draw_wssi_map_pills(od, map_box, wssi_pills, occupied_boxes)
 
     # Bottom-left AR peak status pill
     if ar_snow_hi >= 0.1 or ar_ice_hi >= 0.01:
