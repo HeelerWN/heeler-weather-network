@@ -124,6 +124,7 @@ export interface HourlyForecast {
   is_sunset_hour: boolean;
   sunrise_time?: string | null;
   sunset_time?: string | null;
+  pressure_inhg?: number | null;
 }
 
 export interface SevereSummaryCard {

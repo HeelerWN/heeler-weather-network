@@ -8734,6 +8734,7 @@ mod tests {
                     is_sunset_hour: false,
                     sunrise_time: None,
                     sunset_time: None,
+                    pressure_inhg: None,
                 })
                 .collect(),
             weekly: vec![],
@@ -8992,6 +8993,7 @@ mod tests {
                 is_sunset_hour: false,
                 sunrise_time: None,
                 sunset_time: None,
+                pressure_inhg: None,
             })
             .collect();
         HomeResponse {

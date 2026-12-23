@@ -1281,6 +1281,13 @@ pub async fn fetch_point_ensemble(
             _ => (false, None),
         };
 
+        let hr_press_inhg = weighted_mean_indexed(
+            &collect_indexed_models_at(hourly_obj, "pressure_msl", idx),
+            &w_temp,
+        )
+        .filter(|v| (930.0..=1067.0).contains(v))
+        .map(|hpa| ((hpa * 0.029529983) * 100.0).round() / 100.0);
+
         hourly.push(HourlyForecast {
             time_iso: t_iso.clone(),
             hour_label: format_hour_label(t_iso),
@@ -1299,6 +1306,7 @@ pub async fn fetch_point_ensemble(
             is_sunset_hour: is_sunset,
             sunrise_time,
             sunset_time,
+            pressure_inhg: hr_press_inhg,
         });
     }
 
@@ -3917,6 +3925,7 @@ pub async fn fetch_met_no_backup_ensemble(
                 is_sunset_hour: is_ss,
                 sunrise_time: if is_sr { sun.as_ref().map(|s| s.sunrise_label.clone()) } else { None },
                 sunset_time: if is_ss { sun.as_ref().map(|s| s.sunset_label.clone()) } else { None },
+                pressure_inhg: press_hpa.map(|hpa| ((hpa * 0.029529983) * 100.0).round() / 100.0),
             });
         }
 

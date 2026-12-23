@@ -981,7 +981,7 @@ export function HomePage({
               {showAllHours
                 ? `Next ${upcomingHourly.length} hours`
                 : `Next ${Math.min(6, upcomingHourly.length)} hours`}{' '}
-              · Expected temperature ranges, rain chance, wind &amp; humidity
+              · Expected temperature ranges, rain chance, wind, humidity &amp; barometer
             </p>
           </div>
           {upcomingHourly.length > 6 && (
@@ -1070,6 +1070,18 @@ export function HomePage({
                     </>
                   )}
                 </div>
+                {h.pressure_inhg != null && (
+                  <div
+                    className="text-[10px] text-[#6d665b] dark:text-[#98938a] inline-flex items-center justify-center gap-0.5 tabular-nums"
+                    title={`Barometric pressure: ${h.pressure_inhg.toFixed(2)} inHg (${Math.round(
+                      h.pressure_inhg * 33.8638866667
+                    )} mb)`}
+                  >
+                    <Gauge className="w-2.5 h-2.5 text-[#2c6e91] dark:text-[#82b8d9] shrink-0" />
+                    <span>{h.pressure_inhg.toFixed(2)}</span>
+                    {!isPhone && <span className="opacity-75">inHg</span>}
+                  </div>
+                )}
               </div>
             </div>
           ))}

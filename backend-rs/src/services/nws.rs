@@ -3008,6 +3008,7 @@ pub async fn fetch_nws_failover_forecast(
             is_sunset_hour,
             sunrise_time,
             sunset_time,
+            pressure_inhg: None,
         });
     }
 

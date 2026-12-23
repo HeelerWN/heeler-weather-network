@@ -136,6 +136,8 @@ pub struct HourlyForecast {
     pub sunrise_time: Option<String>,
     #[serde(default)]
     pub sunset_time: Option<String>,
+    #[serde(default)]
+    pub pressure_inhg: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
