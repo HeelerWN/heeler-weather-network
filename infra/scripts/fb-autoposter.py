@@ -302,6 +302,7 @@ def load_state() -> dict[str, Any]:
         "last_longrange_ts": 0,
         "last_longrange_snow_pct": 0,
         "posted_alert_ids": {},
+        "posted_tornado_watches": [],
         "last_alert_county_ts": {},
         "recent_posts": [],
     }
@@ -315,6 +316,11 @@ def save_state(state: dict[str, Any]) -> None:
     state["posted_alert_ids"] = {
         k: v for k, v in state.get("posted_alert_ids", {}).items() if now_ts - float(v) < 72 * 3600
     }
+    state["posted_tornado_watches"] = [
+        w
+        for w in state.get("posted_tornado_watches", [])
+        if isinstance(w, dict) and now_ts - float(w.get("posted_ts", 0)) < 18 * 3600
+    ]
     state["last_alert_county_ts"] = {
         k: v for k, v in state.get("last_alert_county_ts", {}).items() if now_ts - float(v) < 12 * 3600
     }
@@ -4125,6 +4131,111 @@ def build_overnight_severe_post(
     return ai_text, img_path, rank, target_d_iso
 
 
+def _parse_alert_iso_ts(raw: Any) -> float:
+    s = str(raw or "").strip()
+    if not s:
+        return 0.0
+    try:
+        parsed = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=CT)
+        return parsed.timestamp()
+    except Exception:
+        return 0.0
+
+
+def _extract_watch_dedupe_info(alert: dict[str, Any]) -> dict[str, Any]:
+    """Extracts canonical Arkansas county GEOIDs, watch expiration timestamp, and PDS flag
+    so routine NWS Watch updates / out-of-state trims never trigger duplicate Facebook posts."""
+    scope = _filter_watch_to_ar_and_border(alert)
+    f_alert = scope["filtered_alert"]
+    feats, _, _ = _extract_alert_county_features(f_alert, ar_and_border_only=True)
+    ar_keys: set[str] = set()
+    for feat in feats:
+        props = feat.get("properties") or {}
+        st = str(props.get("STATE") or "").zfill(2)
+        cty = str(props.get("COUNTY") or "").zfill(3)
+        if st == "05":
+            ar_keys.add(f"{st}{cty}")
+    if not ar_keys:
+        for code in f_alert.get("ugc_codes") or []:
+            c = str(code or "").strip().upper()
+            if c.startswith("AR"):
+                ar_keys.add(c)
+    if not ar_keys:
+        for seg in str(scope["filtered_area_desc"] or "").split(";"):
+            seg_c = re.sub(r"\([^)]*\)", "", seg).strip()
+            parts = [p.strip() for p in seg_c.split(",") if p.strip()]
+            if len(parts) >= 2 and parts[-1].upper().startswith("AR"):
+                k = _compact_county_key(parts[0])
+                if k:
+                    ar_keys.add(f"AR:{k}")
+    return {
+        "ar_geoids": sorted(ar_keys),
+        "expires_ts": _parse_alert_iso_ts(alert.get("expires")),
+        "is_pds": bool(alert.get("is_pds")),
+        "sender": str(alert.get("sender_name") or ""),
+    }
+
+
+def _is_duplicate_tornado_watch(
+    alert: dict[str, Any],
+    state: dict[str, Any],
+    now_ts: float,
+) -> tuple[bool, str]:
+    """Returns (True, reason) if every Arkansas county in this Tornado Watch is already covered
+    by an active posted Tornado Watch with no >=30 min expiration extension and no PDS upgrade."""
+    cur = _extract_watch_dedupe_info(alert)
+    cur_ar = set(cur["ar_geoids"])
+    if not cur_ar:
+        return False, "no_ar_keys"
+    cur_exp = float(cur["expires_ts"])
+    cur_pds = bool(cur["is_pds"])
+
+    covered_ar: set[str] = set()
+    for prev in state.get("posted_tornado_watches") or []:
+        if not isinstance(prev, dict):
+            continue
+        prev_posted = float(prev.get("posted_ts", 0))
+        if now_ts - prev_posted > 12 * 3600:
+            continue
+        prev_exp = float(prev.get("expires_ts", 0))
+        if prev_exp > 0 and now_ts >= prev_exp:
+            continue
+        # If the watch was extended by >=30 minutes, treat as a real update worth posting
+        if cur_exp > 0 and prev_exp > 0 and cur_exp >= prev_exp + 30 * 60:
+            continue
+        # If the watch upgraded from standard to PDS, always post the upgrade
+        if cur_pds and not bool(prev.get("is_pds")):
+            continue
+        covered_ar.update(str(k) for k in (prev.get("ar_geoids") or []))
+
+    if cur_ar.issubset(covered_ar):
+        return True, f"all {len(cur_ar)} AR counties already covered by active posted watch"
+    return False, f"{len(cur_ar - covered_ar)} new AR counties"
+
+
+def _record_posted_tornado_watch(
+    state: dict[str, Any],
+    alert: dict[str, Any],
+    now_ts: float,
+    aid: str = "",
+) -> None:
+    info = _extract_watch_dedupe_info(alert)
+    if not info["ar_geoids"]:
+        return
+    watches = state.setdefault("posted_tornado_watches", [])
+    entry = {
+        "aid": aid,
+        "posted_ts": now_ts,
+        "expires_ts": info["expires_ts"],
+        "is_pds": info["is_pds"],
+        "sender": info["sender"],
+        "ar_geoids": info["ar_geoids"],
+    }
+    watches.append(entry)
+
+
 def is_high_impact_ar_alert(alert: dict[str, Any]) -> bool:
     area = str(alert.get("area_desc") or "")
     sender = str(alert.get("sender_name") or "")
@@ -4493,6 +4604,31 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
                 return (3, 0 if a.get("is_pds") else 1)
             return (4, 0)
 
+        # Self-heal backfill: record any currently active Tornado Watches that were already
+        # posted before posted_tornado_watches tracking existed so routine NWS updates tonight skip cleanly.
+        existing_watch_aids = {
+            str(w.get("aid") or "")
+            for w in state.get("posted_tornado_watches", [])
+            if isinstance(w, dict) and w.get("aid")
+        }
+        backfilled_watch = False
+        for al in alerts or []:
+            aid0 = str(al.get("id") or "")
+            ev0 = str(al.get("event") or "").lower()
+            if (
+                aid0
+                and "tornado watch" in ev0
+                and aid0 in state.get("posted_alert_ids", {})
+                and aid0 not in existing_watch_aids
+                and is_high_impact_ar_alert(al)
+            ):
+                posted_ts0 = float(state["posted_alert_ids"].get(aid0, now_ts))
+                _record_posted_tornado_watch(state, al, posted_ts0, aid=aid0)
+                existing_watch_aids.add(aid0)
+                backfilled_watch = True
+        if backfilled_watch:
+            save_state(state)
+
         warnings_posted = 0
         non_warning_posted = False
         for al in sorted(alerts or [], key=_alert_sort_key):
@@ -4503,12 +4639,20 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
                 continue
             ev_lower = str(al.get("event") or "").lower()
             is_warning = ("warning" in ev_lower) or bool(al.get("is_emergency"))
+            is_tor_watch = "tornado watch" in ev_lower
             if is_warning:
                 if warnings_posted >= 3:
                     continue
             else:
                 # Apply the 1-min fast path & multi-post burst to Warnings ONLY
                 if (not is_outlook_tick) or non_warning_posted or warnings_posted > 0:
+                    continue
+            if is_tor_watch:
+                dup_watch, dup_reason = _is_duplicate_tornado_watch(al, state, now_ts)
+                if dup_watch:
+                    print(f"[fb-poster] Skipping duplicate Tornado Watch update ({dup_reason}): {aid}", file=sys.stderr)
+                    state.setdefault("posted_alert_ids", {})[aid] = now_ts
+                    save_state(state)
                     continue
             area_key = f"{ev_lower[:24]}:{str(al.get('area_desc') or 'ar')[:48]}"
             last_cty = float(state.get("last_alert_county_ts", {}).get(area_key, 0))
@@ -4519,6 +4663,8 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
             if deliver(cfg, state, "alert", msg, img, dry_run=False):
                 state.setdefault("posted_alert_ids", {})[aid] = now_ts
                 state.setdefault("last_alert_county_ts", {})[area_key] = now_ts
+                if is_tor_watch:
+                    _record_posted_tornado_watch(state, al, now_ts, aid=aid)
                 save_state(state)  # Persist immediately so a later timeout can never double-post
                 if is_warning:
                     warnings_posted += 1
