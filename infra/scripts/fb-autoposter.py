@@ -10,11 +10,12 @@ Credentials are read strictly from ~/.config/heeler-weather/facebook.env (chmod 
 never committed to git).
 
 Post types (all automatic with smart anti-spam cooldowns):
-  1. morning   — Daily morning Arkansas forecast briefing (~6:30–8:30 AM Central)
-  2. severe    — Severe weather outlook (SPC Day 1–3 Slight+, Heeler 2/5+ or Sig, or Days 4–8)
-  3. alert     — High-impact NWS alerts (Tornado/PDS Watch, Tornado Warning,
-                 Destructive/Considerable SVR, Flash Flood Emergency, Ice/Winter Storm)
-  4. longrange — Days 6–10 & 8–14 CPC-matched pattern shifts, holidays & winter snow potential
+  1. morning          — Daily morning Arkansas forecast briefing (~6:30–8:30 AM Central)
+  2. severe           — Severe weather outlook (SPC Day 1–3 Slight+, Heeler 2/5+ or Sig, or Days 4–8)
+  3. overnight_severe — Dedicated evening bedtime severe briefing (~7:00–9:30 PM CT on active nights)
+  4. alert            — High-impact NWS alerts (Tornado/PDS Watch, Tornado Warning,
+                        Destructive/Considerable SVR, Flash Flood Emergency, Ice/Winter Storm)
+  5. longrange        — Days 6–10 & 8–14 CPC-matched pattern shifts, holidays & winter snow potential
 """
 
 from __future__ import annotations
@@ -296,6 +297,8 @@ def load_state() -> dict[str, Any]:
         "last_severe_ts": 0,
         "last_severe_rank": 0,
         "last_severe_sig": "",
+        "last_overnight_severe_date": "",
+        "last_overnight_severe_ts": 0,
         "last_longrange_ts": 0,
         "last_longrange_snow_pct": 0,
         "posted_alert_ids": {},
@@ -2280,24 +2283,137 @@ def draw_longrange_docked_legend(
     composite_clipped(canvas, ov, (x0, y0, x1, y1), radius=16, round_bottom=True)
 
 
+def _parse_ct_hour_24(label: Any) -> int | None:
+    """Parses '8 PM CT', '12 AM CT', '11 PM' into 0..23 hour."""
+    s = str(label or "").strip().upper()
+    m = re.search(r"\b(\d{1,2})\s*(AM|PM)\b", s)
+    if not m:
+        return None
+    hr = int(m.group(1)) % 12
+    if m.group(2) == "PM":
+        hr += 12
+    return hr
+
+
+def _is_overnight_window(arrival: Any, end: Any) -> bool:
+    """True when a town's Day 1 storm window overlaps after-dark / overnight hours (7 PM – 6 AM CT)."""
+    sh = _parse_ct_hour_24(arrival)
+    eh = _parse_ct_hour_24(end)
+    if sh is None and eh is None:
+        return False
+    # Overnight hours in 24h clock: 19, 20, 21, 22, 23, 0, 1, 2, 3, 4, 5, 6
+    overnight_set = {19, 20, 21, 22, 23, 0, 1, 2, 3, 4, 5, 6}
+    if sh in overnight_set or eh in overnight_set:
+        return True
+    if sh is not None and eh is not None:
+        # Check intermediate hours (e.g., 5 PM -> 9 PM spans 7–9 PM!)
+        cur = sh
+        for _ in range(8):
+            if cur in overnight_set:
+                return True
+            if cur == eh:
+                break
+            cur = (cur + 1) % 24
+    return False
+
+
+def _short_time_window(arrival: Any, end: Any) -> str:
+    a = str(arrival or "").replace(" CT", "").replace(" CST", "").replace(" CDT", "").strip()
+    e = str(end or "").replace(" CT", "").replace(" CST", "").replace(" CDT", "").strip()
+    if a and e:
+        return f"{a}-{e}"
+    return a or "Tonight"
+
+
+def _summarize_overnight_regional_timing(ar_pts: list[dict[str, Any]]) -> list[str]:
+    """Builds clean West -> Central -> East Arkansas overnight arrival timing bullets from live Day 1 points."""
+    active = [
+        p
+        for p in ar_pts
+        if (
+            max(
+                int(p.get("tornado_intensity") or 0),
+                int(p.get("wind_intensity") or 0),
+                int(p.get("hail_intensity") or 0),
+                SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0),
+            )
+            >= 1
+        )
+        and p.get("arrival_time")
+        and p.get("end_time")
+        and _is_overnight_window(p.get("arrival_time"), p.get("end_time"))
+    ]
+    if not active:
+        return []
+
+    def _conv_ord(hr24: int) -> int:
+        # Linear convective-day hour starting at 6 AM = 0 .. 5 AM = 23
+        return (hr24 - 6) % 24
+
+    def _fmt_hr(conv_h: int) -> str:
+        h24 = (conv_h + 6) % 24
+        if h24 == 0:
+            return "12 AM CT"
+        if h24 == 12:
+            return "12 PM CT"
+        return f"{h24 - 12} PM CT" if h24 > 12 else f"{h24} AM CT"
+
+    bands = [
+        ("West AR", lambda lo: lo <= -93.18, ["Fayetteville", "Fort Smith", "Texarkana", "Mena", "Magnolia"]),
+        ("Central / South-Central AR", lambda lo: -93.18 < lo <= -92.15, ["Little Rock", "Conway", "Hot Springs", "Russellville", "El Dorado"]),
+        ("Central-East / North-Central AR", lambda lo: -92.15 < lo <= -91.25, ["Beebe", "Searcy", "Pine Bluff", "Monticello", "Batesville", "Heber Springs"]),
+        ("East AR / Delta", lambda lo: lo > -91.25, ["Jonesboro", "Forrest City", "Helena-West Helena", "West Memphis", "Blytheville"]),
+    ]
+    out: list[str] = []
+    for label, pred, pref_cities in bands:
+        sub = [p for p in active if p.get("lon") is not None and pred(float(p["lon"]))]
+        if not sub:
+            continue
+        starts = [_conv_ord(h) for h in (_parse_ct_hour_24(p.get("arrival_time")) for p in sub) if h is not None]
+        ends = [_conv_ord(h) for h in (_parse_ct_hour_24(p.get("end_time")) for p in sub) if h is not None]
+        if not starts or not ends:
+            continue
+        # Ensure end >= start in convective coordinates (e.g., 6 AM wraps to 24)
+        adj_ends = [e if e >= s else e + 24 for s, e in zip(starts, ends)]
+        win_s = _fmt_hr(min(starts))
+        win_e = _fmt_hr(max(adj_ends) % 24)
+        names_avail = {str(p.get("name") or "") for p in sub}
+        picked = [c for c in pref_cities if c in names_avail][:4]
+        if not picked:
+            picked = [str(p.get("name") or "") for p in sub[:3] if p.get("name")]
+        city_str = ", ".join(picked)
+        out.append(f"{label} ({city_str}): {win_s} to {win_e}")
+    return out
+
+
 def render_severe_graphic(
     severe_payload: dict[str, Any],
     mode_label: str,
     headline: str,
     is_extended: bool,
     out_path: Path,
+    is_overnight: bool = False,
 ) -> Path:
-    canvas = Image.new("RGBA", (1200, 750), (15, 22, 33, 255))
+    bg_rgba = (12, 16, 30, 255) if is_overnight else (15, 22, 33, 255)
+    canvas = Image.new("RGBA", (1200, 750), bg_rgba)
+    if is_overnight:
+        badge_txt = "OVERNIGHT SEVERE OUTLOOK · TONIGHT"
+        badge_col = (159, 18, 57)
+        sub_txt = "Shaded Area = Heeler Model · Dashed Outline + Inner Edge = Official NWS SPC · Overnight Timing (CT)"
+    elif is_extended:
+        badge_txt = "EXTENDED SEVERE (DAYS 4-8)"
+        badge_col = (180, 83, 9)
+        sub_txt = "Shaded Area = Heeler 3-Center Model · Dashed Outline + Inner Edge = Official NWS SPC"
+    else:
+        badge_txt = f"ARKANSAS SEVERE OUTLOOK · {mode_label.upper()}"
+        badge_col = (185, 28, 28)
+        sub_txt = "Shaded Area = Heeler Model · Dashed Outline + Inner Edge = Official NWS SPC"
     draw_header_footer(
         canvas,
-        badge_text="EXTENDED SEVERE (DAYS 4-8)" if is_extended else f"ARKANSAS SEVERE OUTLOOK · {mode_label.upper()}",
-        badge_color=(180, 83, 9) if is_extended else (185, 28, 28),
+        badge_text=badge_txt,
+        badge_color=badge_col,
         title=headline,
-        subtitle=(
-            "Shaded Area = Heeler 3-Center Model · Dashed Outline + Inner Edge = Official NWS SPC"
-            if is_extended
-            else "Shaded Area = Heeler Model · Dashed Outline + Inner Edge = Official NWS SPC"
-        ),
+        subtitle=sub_txt,
         footer_right="heelerwn.com/severe",
     )
 
@@ -2495,12 +2611,19 @@ def render_severe_graphic(
     d = ImageDraw.Draw(canvas)
     d.rounded_rectangle(card_box, radius=18, outline=(56, 74, 100, 255), width=2)
 
-    # Right panel — website-matched sleek dark slate card (Official NWS SPC vs. Heeler + Key Cities + Briefing)
-    d.rounded_rectangle((774, 128, 1168, 694), radius=18, fill=(22, 30, 44), outline=(51, 65, 85), width=2)
+    # Right panel — website-matched sleek dark slate card (Official NWS SPC vs. Heeler + Key Cities/Timing + Briefing)
+    rp_fill = (20, 22, 42) if is_overnight else (22, 30, 44)
+    rp_outline = (136, 19, 55) if is_overnight else (51, 65, 85)
+    d.rounded_rectangle((774, 128, 1168, 694), radius=18, fill=rp_fill, outline=rp_outline, width=2)
     f_sec = load_font(13, bold=True)
     f_small = load_font(14, bold=False)
 
-    d.text((796, 144), "OFFICIAL NWS VS. HEELER (0-5 SCALE)", fill=(248, 113, 113), font=f_sec)
+    d.text(
+        (796, 144),
+        "OVERNIGHT RISK & TIMING (TONIGHT)" if is_overnight else "OFFICIAL NWS VS. HEELER (0-5 SCALE)",
+        fill=(251, 113, 133) if is_overnight else (248, 113, 113),
+        font=f_sec,
+    )
     by_name = {str(p.get("name") or ""): p for p in pts_list}
     if is_extended:
         d.text((796, 168), f"Window: {severe_payload.get('day_label', mode_label)}", fill=(248, 250, 252), font=load_font(20, bold=True))
@@ -2577,13 +2700,39 @@ def render_severe_graphic(
             else:
                 d.text((808, h_y0 + 51), "% = chance of severe weather within 25 miles", fill=(148, 163, 184), font=load_font(12, bold=False))
 
-        # Box 3: Compact 6-City Quick Glance (replaces cluttered map city boxes!)
+        # Box 3: Compact 6-City Quick Glance (Overnight Arrival Timing for overnight_severe, 0-5 Risk Levels otherwise!)
         c_y0 = h_y0 + h_h + 12
-        d.text((796, c_y0), "KEY CITIES (NWS / HEELER)", fill=(148, 163, 184), font=load_font(12, bold=True))
+        d.text(
+            (796, c_y0),
+            "OVERNIGHT ARRIVAL TIMING (CT)" if is_overnight else "KEY CITIES (NWS / HEELER)",
+            fill=(251, 182, 206) if is_overnight else (148, 163, 184),
+            font=load_font(12, bold=True),
+        )
         c_grid_y = c_y0 + 18
-        quick_cities = ["Little Rock", "Fayetteville", "Fort Smith", "Jonesboro", "Hot Springs", "El Dorado"]
+        if is_overnight:
+            # Prefer a West -> Central -> East mix of active Arkansas cities so Arkansans see tonight's progression!
+            base_night_cities = ["Fort Smith", "Fayetteville", "Little Rock", "Beebe", "El Dorado", "Forrest City"]
+            quick_cities = []
+            for cn in base_night_cities:
+                pt_c = by_name.get(cn)
+                if pt_c and pt_c.get("arrival_time"):
+                    quick_cities.append(cn)
+            for fallback_cn in ("Hot Springs", "Conway", "Searcy", "Pine Bluff", "Monticello", "Jonesboro", "Texarkana"):
+                if len(quick_cities) >= 6:
+                    break
+                pt_f = by_name.get(fallback_cn)
+                if fallback_cn not in quick_cities and pt_f and pt_f.get("arrival_time"):
+                    quick_cities.append(fallback_cn)
+            for pad_cn in base_night_cities:
+                if len(quick_cities) >= 6:
+                    break
+                if pad_cn not in quick_cities:
+                    quick_cities.append(pad_cn)
+            quick_cities = quick_cities[:6]
+        else:
+            quick_cities = ["Little Rock", "Fayetteville", "Fort Smith", "Jonesboro", "Hot Springs", "El Dorado"]
         f_cn = load_font(12, bold=True)
-        f_cv = load_font(12, bold=False)
+        f_cv = load_font(11 if is_overnight else 12, bold=is_overnight)
         for idx, cname in enumerate(quick_cities):
             pt = by_name.get(cname)
             col_i = idx % 2
@@ -2597,20 +2746,24 @@ def render_severe_graphic(
                 spc_l = SPC_RANK.get(str(pt.get("spc_category") or "NONE").upper(), 0)
                 hlr_l = max(int(pt.get("tornado_intensity") or 0), int(pt.get("wind_intensity") or 0), int(pt.get("hail_intensity") or 0))
                 hlr_s = max(int(pt.get("tornado_sig") or 0), int(pt.get("wind_sig") or 0), int(pt.get("hail_sig") or 0))
-                val_s = f"{spc_l}/5 · {hlr_l}/5" + (" Sig" if hlr_s >= 1 else "")
+                if is_overnight:
+                    val_s = _short_time_window(pt.get("arrival_time"), pt.get("end_time")) if pt.get("arrival_time") else "Low Risk"
+                else:
+                    val_s = f"{spc_l}/5 · {hlr_l}/5" + (" Sig" if hlr_s >= 1 else "")
                 vcol = (186, 230, 253) if hlr_s >= 1 else ((254, 240, 138) if max(spc_l, hlr_l) >= 2 else ((134, 239, 172) if max(spc_l, hlr_l) >= 1 else (148, 163, 184)))
             else:
-                val_s = "0/5 · 0/5"
+                val_s = "Low Risk" if is_overnight else "0/5 · 0/5"
                 vcol = (148, 163, 184)
-            d.text((bx0 + 7, by0 + 5), cname, fill=(226, 232, 240), font=f_cn)
+            f_city_row = load_font(11 if (is_overnight and len(cname) >= 11) else 12, bold=True)
+            d.text((bx0 + 7, by0 + 6 if (is_overnight and len(cname) >= 11) else by0 + 5), cname, fill=(226, 232, 240), font=f_city_row)
             vb = d.textbbox((0, 0), val_s, font=f_cv)
-            d.text((bx1 - 7 - (vb[2] - vb[0]), by0 + 5), val_s, fill=vcol, font=f_cv)
+            d.text((bx1 - 7 - (vb[2] - vb[0]), by0 + 6 if is_overnight else by0 + 5), val_s, fill=vcol, font=f_cv)
 
         disc = sanitize_public_weather_text(str(severe_payload.get("ai_discussion") or "Review live radar, county alerts, and town timing breakdown at heelerwn.com/severe."))
         div_y = c_grid_y + 3 * 29 + 8
 
     d.line((796, div_y, 1146, div_y), fill=(51, 65, 85), width=1)
-    d.text((796, div_y + 10), "FORECASTER BRIEFING", fill=(251, 191, 36), font=f_sec)
+    d.text((796, div_y + 10), "OVERNIGHT BRIEFING" if is_overnight else "FORECASTER BRIEFING", fill=(251, 191, 36), font=f_sec)
     y_txt = div_y + 30
     avail_lines = max(3, (634 - y_txt) // 20)
     max_brief_lines = min(9, avail_lines)
@@ -2624,8 +2777,12 @@ def render_severe_graphic(
         d.text((796, y_txt), line, fill=(226, 232, 240), font=f_small)
         y_txt += 20
 
-    d.rounded_rectangle((796, 642, 1146, 678), radius=10, fill=(127, 29, 29))
-    d.text((810, 651), "Follow official NWS warnings for life safety", fill=(254, 226, 226), font=load_font(14, bold=True))
+    foot_bg = (159, 18, 57) if is_overnight else (127, 29, 29)
+    foot_txt = "Keep NOAA Weather Radio & phone alerts LOUD tonight" if is_overnight else "Follow official NWS warnings for life safety"
+    f_foot_b = load_font(13 if is_overnight else 14, bold=True)
+    fb_w = d.textbbox((0, 0), foot_txt, font=f_foot_b)
+    d.rounded_rectangle((796, 642, 1146, 678), radius=10, fill=foot_bg)
+    d.text((796 + (350 - (fb_w[2] - fb_w[0])) / 2, 652), foot_txt, fill=(254, 226, 226), font=f_foot_b)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.convert("RGB").save(out_path, "PNG", optimize=True)
@@ -3271,10 +3428,11 @@ def compute_severe_coarse_sig(cand: tuple[int, str, dict[str, Any], bool, str]) 
 
 
 def _last_non_alert_post_ts(state: dict[str, Any]) -> float:
-    """Most recent UTC timestamp of any non-alert post (morning, severe, longrange, santa)."""
+    """Most recent UTC timestamp of any non-alert post (morning, severe, overnight_severe, longrange, santa)."""
     best = max(
         float(state.get("last_morning_ts") or 0),
         float(state.get("last_severe_ts") or 0),
+        float(state.get("last_overnight_severe_ts") or 0),
         float(state.get("last_longrange_ts") or 0),
     )
     for rec in state.get("recent_posts") or []:
@@ -3468,6 +3626,183 @@ def build_severe_post(
 
     img_path = render_severe_graphic(payload, mode_label, headline, is_ext, PREVIEW_DIR / "fb_severe_latest.png")
     return ai_text, img_path, rank, sig
+
+
+def evaluate_overnight_severe_candidate() -> tuple[int, str, dict[str, Any], list[str]] | None:
+    """Returns (rank, target_date_iso, day1_payload, regional_timing_lines) when an active overnight severe threat exists tonight."""
+    try:
+        s = http_get_json(f"{API_BASE}/api/severe?day=1", 25)
+    except Exception:
+        return None
+    ar_pts = [p for p in (s.get("points") or []) if p.get("in_arkansas", True)]
+    if not ar_pts:
+        return None
+
+    overnight_pts = [
+        p
+        for p in ar_pts
+        if max(
+            int(p.get("tornado_intensity") or 0),
+            int(p.get("wind_intensity") or 0),
+            int(p.get("hail_intensity") or 0),
+            SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0),
+        )
+        >= 1
+        and _is_overnight_window(p.get("arrival_time"), p.get("end_time"))
+    ]
+    if len(overnight_pts) < 2:
+        return None
+
+    max_spc_rank = max((SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0) for p in overnight_pts), default=0)
+    max_tor = max((int(p.get("tornado_prob_pct") or 0) for p in overnight_pts), default=0)
+    max_wnd = max((int(p.get("wind_prob_pct") or 0) for p in overnight_pts), default=0)
+    max_hlr_lvl = max(
+        (max(int(p.get("tornado_intensity") or 0), int(p.get("wind_intensity") or 0), int(p.get("hail_intensity") or 0)) for p in overnight_pts),
+        default=0,
+    )
+    any_sig = _severe_has_sig_zone(s)
+    storm_env = s.get("storm_environment") or {}
+    nocturnal_tor = bool(storm_env.get("nocturnal_tornado_risk"))
+
+    # Trigger for any genuine overnight severe/tornado threat (SPC Slight+, Heeler 2/5+, Sig zone, nocturnal tornado flag, or >=2% overnight tornado / >=10% wind)
+    if not (max_spc_rank >= 2 or max_hlr_lvl >= 2 or any_sig or nocturnal_tor or max_tor >= 2 or max_wnd >= 10):
+        return None
+
+    target_d_iso = _active_convective_base_date().isoformat()
+    timing_lines = _summarize_overnight_regional_timing(ar_pts)
+    rank = max(max_spc_rank, max_hlr_lvl, 1)
+    return rank, target_d_iso, s, timing_lines
+
+
+def build_overnight_severe_post(
+    force_preview: bool = False,
+    precomputed: tuple[int, str, dict[str, Any], list[str]] | None = None,
+) -> tuple[str, Path, int, str] | None:
+    cand = precomputed if precomputed is not None else evaluate_overnight_severe_candidate()
+    if cand is None:
+        if not force_preview:
+            return None
+        s = http_get_json(f"{API_BASE}/api/severe?day=1", 25)
+        ar_pts_fb = [p for p in (s.get("points") or []) if p.get("in_arkansas", True)]
+        target_d_iso = _active_convective_base_date().isoformat()
+        cand = (0, target_d_iso, s, _summarize_overnight_regional_timing(ar_pts_fb))
+
+    rank, target_d_iso, payload, timing_lines = cand
+    now_ct = dt.datetime.now(CT)
+    target_d = dt.date.fromisoformat(target_d_iso)
+    ar_pts = [p for p in (payload.get("points") or []) if p.get("in_arkansas", True)]
+    top_cat = max(ar_pts, key=lambda p: SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0), default={}).get("spc_category", "NONE")
+    max_tor = max((int(p.get("tornado_prob_pct") or 0) for p in ar_pts), default=0)
+    max_wnd = max((int(p.get("wind_prob_pct") or 0) for p in ar_pts), default=0)
+    max_hil = max((int(p.get("hail_prob_pct") or 0) for p in ar_pts), default=0)
+    max_tor_lvl = max((int(p.get("tornado_intensity") or 0) for p in ar_pts), default=0)
+    max_wnd_lvl = max((int(p.get("wind_intensity") or 0) for p in ar_pts), default=0)
+    max_hil_lvl = max((int(p.get("hail_intensity") or 0) for p in ar_pts), default=0)
+    max_hlr_lvl = max(max_tor_lvl, max_wnd_lvl, max_hil_lvl)
+    tor_sig_n = sum(1 for p in ar_pts if int(p.get("tornado_sig") or 0) >= 1)
+    wnd_sig_n = sum(1 for p in ar_pts if int(p.get("wind_sig") or 0) >= 1)
+    hil_sig_n = sum(1 for p in ar_pts if int(p.get("hail_sig") or 0) >= 1)
+    max_hlr_sig = max(
+        (max(int(p.get("tornado_sig") or 0), int(p.get("wind_sig") or 0), int(p.get("hail_sig") or 0)) for p in ar_pts),
+        default=0,
+    )
+
+    spc_rank_n = SPC_RANK.get(str(top_cat).upper(), 0)
+    headline_risk = (
+        f"Level {SPC_SHORT_LABELS.get(str(top_cat).upper(), 'Active')} Risk"
+        if spc_rank_n >= 1
+        else f"Heeler Level {heeler_level_label(max_hlr_lvl, max_hlr_sig, short=True)}"
+    )
+    headline = f"Arkansas Overnight Severe Outlook ({target_d.strftime('%a Night, %b %-d')}): {headline_risk}"
+
+    prob_line = (
+        f"Heeler Model (0–5 scale): {heeler_level_label(max_hlr_lvl, max_hlr_sig)}\n"
+        f"Peak Heeler Probabilities Tonight (chance within 25 miles): "
+        f"Tornado {max_tor}% ({max_tor_lvl}/5), Damaging Wind {max_wnd}% ({max_wnd_lvl}/5), Large Hail {max_hil}% ({max_hil_lvl}/5)"
+    )
+    sig_bits = []
+    if tor_sig_n:
+        sig_bits.append(f"strong tornadoes EF2+ ({tor_sig_n} Arkansas towns)")
+    if wnd_sig_n:
+        sig_bits.append(f"75+ mph wind gusts ({wnd_sig_n} towns)")
+    if hil_sig_n:
+        sig_bits.append(f"2+ inch hail ({hil_sig_n} towns)")
+    if sig_bits:
+        prob_line += "\nHeeler Sig Stronger-Storm Zone Active (hatched area on map): " + ", ".join(sig_bits)
+
+    extra_lines = []
+    storm_env = payload.get("storm_environment") or {}
+    sig_haz = [str(h) for h in (storm_env.get("significant_hazards") or []) if h]
+    if sig_haz:
+        extra_lines.append(
+            "Official NWS Stronger-Storm Zone (white dashed outline + inner edge on map): "
+            + ", ".join(sig_haz).replace("Hatched", "").replace("  ", " ")
+        )
+    if storm_env.get("hslc_risk"):
+        extra_lines.append("Fast-Moving After-Dark Storm Setup: spin-ups and damaging gusts can develop rapidly with little warning time.")
+    refs = payload.get("refs_3km") or {}
+    uh75_p = int(refs.get("uh75_peak_pct") or 0)
+    if uh75_p >= 10:
+        top_c = refs.get("top_city")
+        extra_lines.append(
+            f"3 km High-Resolution Storm Simulation: up to {uh75_p}% rotating-storm potential"
+            + (f" (highest near {top_c})" if top_c else "")
+        )
+    timing_block = (
+        "Projected Overnight Storm Timing Across Arkansas (West to East, Central Time):\n"
+        + "\n".join(f"- {tl}" for tl in timing_lines)
+        + "\n"
+        if timing_lines
+        else ""
+    )
+    extra_block = ("\n".join(extra_lines) + "\n") if extra_lines else ""
+
+    raw_disc = sanitize_public_weather_text(str(payload.get("ai_discussion") or "").strip())
+    if len(raw_disc) > 550:
+        cut = raw_disc[:550]
+        end_p = max(cut.rfind("."), cut.rfind("!"))
+        raw_disc = cut[: end_p + 1] if end_p > 120 else cut.rsplit(" ", 1)[0] + "."
+
+    facts = (
+        f"Category: OVERNIGHT SEVERE OUTLOOK (Before-Bed Arkansas Safety Briefing)\n"
+        f"Tonight: {target_d.strftime('%A Night, %B %-d, %Y')} (Issued {now_ct.strftime('%-I:%M %p %Z')})\n"
+        f"Official NWS SPC Category in AR (0–5 scale): {SPC_LABELS.get(str(top_cat).upper(), top_cat)}\n"
+        f"{prob_line}\n"
+        f"{timing_block}"
+        f"{extra_block}"
+        f"Forecaster Discussion: {raw_disc}\n"
+        "IMPORTANT: Focus specifically on TONIGHT'S OVERNIGHT severe weather threat while Arkansans sleep. "
+        "Include: (1) Official NWS SPC vs. Heeler Model on the 0–5 scale + Stronger-Storm Zones & 25-mile chance note, "
+        "(2) Clear West-to-East overnight arrival timing from the provided hours ONLY, and "
+        "(3) A calm, clear before-bed safety reminder (keep NOAA Weather Radio on, make sure phone Wireless Emergency Alerts bypass Do Not Disturb / Silent mode, charge your phone, and know your sturdy interior shelter).\n"
+        "Required link at end: https://heelerwn.com/severe"
+    )
+
+    ai_text = call_local_meteorologist_ai(
+        FB_SYSTEM_PROMPT,
+        "Write an Arkansas Overnight Severe Outlook Facebook post from these exact facts:\n" + facts,
+    )
+    if not ai_text:
+        t_fallback = ("\n• Timing: " + " | ".join(timing_lines[:3])) if timing_lines else ""
+        ai_text = (
+            f"🌙 {headline}\n\n"
+            f"• Official NWS SPC: {SPC_LABELS.get(str(top_cat).upper(), str(top_cat))} | Heeler Model: {heeler_level_label(max_hlr_lvl, max_hlr_sig)} "
+            f"(Tornado {max_tor}%, Wind {max_wnd}%, Hail {max_hil}% chance within 25 miles).{t_fallback}\n"
+            "• Before Bed: Keep a NOAA Weather Radio nearby, verify Wireless Emergency Alerts can wake you up past Do Not Disturb, charge your phone, and review your interior shelter plan.\n\n"
+            "Live radar, county warnings & exact town arrival times: https://heelerwn.com/severe"
+        )
+    elif "heelerwn.com" not in ai_text:
+        ai_text += "\n\nLive radar & town overnight timing: https://heelerwn.com/severe"
+
+    img_path = render_severe_graphic(
+        payload,
+        "Tonight",
+        headline,
+        False,
+        PREVIEW_DIR / "fb_overnight_severe_latest.png",
+        is_overnight=True,
+    )
+    return ai_text, img_path, rank, target_d_iso
 
 
 def is_high_impact_ar_alert(alert: dict[str, Any]) -> bool:
@@ -3936,6 +4271,39 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
         except Exception as exc:
             print(f"[fb-poster] Severe outlook check error: {exc}", file=sys.stderr)
 
+    # 3b. Overnight Severe Outlook (Dedicated bedtime Arkansas safety briefing: 7:00–9:30 PM Central on active nights!)
+    #     Runs strictly once per convective night independently of daytime severe posts when storms arrive after dark.
+    ov_start_h = int(cfg.get("FB_OVERNIGHT_START_HOUR", "19"))
+    ov_end_h = int(cfg.get("FB_OVERNIGHT_END_HOUR", "21"))
+    in_overnight_window = (
+        (ov_start_h <= now_ct.hour < ov_end_h)
+        or (now_ct.hour == ov_end_h and now_ct.minute <= 30)
+    )
+    if not non_alert_posted and in_overnight_window:
+        try:
+            target_d_iso = _active_convective_base_date().isoformat()
+            if state.get("last_overnight_severe_date") != target_d_iso:
+                cand_ov = evaluate_overnight_severe_candidate()
+                if cand_ov is not None:
+                    ov_rank, ov_date_iso, ov_payload, _ = cand_ov
+                    since_any = now_ts - _last_non_alert_post_ts(state)
+                    ov_urgent = (
+                        ov_rank >= 3
+                        or _severe_has_sig_zone(ov_payload)
+                        or bool((ov_payload.get("storm_environment") or {}).get("nocturnal_tornado_risk"))
+                    )
+                    if ov_urgent or since_any >= 90 * 60:
+                        res_ov = build_overnight_severe_post(force_preview=False, precomputed=cand_ov)
+                        if res_ov is not None:
+                            msg_ov, img_ov, _, _ = res_ov
+                            if deliver(cfg, state, "overnight_severe", msg_ov, img_ov, dry_run=False):
+                                state["last_overnight_severe_date"] = ov_date_iso
+                                state["last_overnight_severe_ts"] = now_ts
+                                save_state(state)
+                                non_alert_posted = True
+        except Exception as exc:
+            print(f"[fb-poster] Overnight severe check error: {exc}", file=sys.stderr)
+
     # 4. Long-Range / Winter Snow Potential:
     #    - Afternoon/early evening engagement window (1:00 PM–7:59 PM CT) & >=3h after any non-alert post
     #    - 48h cooldown during active snow (>=30% dusting / >=15% 1"+) or holiday windows; 72h during quiet patterns
@@ -3984,8 +4352,8 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Heeler Weather Network AI Facebook Page Poster")
     ap.add_argument("--daemon-tick", action="store_true", help="Run one scheduled 5-min check")
-    ap.add_argument("--dry-run", choices=["morning", "severe", "alert", "longrange", "santa", "all"], help="Generate preview text + PNG graphics without posting")
-    ap.add_argument("--post-now", choices=["morning", "severe", "longrange", "santa"], help="Immediately publish one post type")
+    ap.add_argument("--dry-run", choices=["morning", "severe", "overnight_severe", "alert", "longrange", "santa", "all"], help="Generate preview text + PNG graphics without posting")
+    ap.add_argument("--post-now", choices=["morning", "severe", "overnight_severe", "longrange", "santa"], help="Immediately publish one post type")
     ap.add_argument("--verify-token", action="store_true", help="Verify saved Meta Page token & print connected Page")
     args = ap.parse_args()
 
@@ -4003,7 +4371,7 @@ def main() -> int:
         return 0
 
     if args.dry_run:
-        targets = ["morning", "severe", "alert", "longrange"] if args.dry_run == "all" else [args.dry_run]
+        targets = ["morning", "severe", "overnight_severe", "alert", "longrange"] if args.dry_run == "all" else [args.dry_run]
         for t in targets:
             if t == "morning":
                 msg, img = build_morning_post()
@@ -4012,6 +4380,10 @@ def main() -> int:
                 res = build_severe_post(force_preview=True)
                 if res:
                     deliver(cfg, state, "severe", res[0], res[1], dry_run=True)
+            elif t == "overnight_severe":
+                res_ov = build_overnight_severe_post(force_preview=True)
+                if res_ov:
+                    deliver(cfg, state, "overnight_severe", res_ov[0], res_ov[1], dry_run=True)
             elif t == "alert":
                 sample_alert = {
                     "event": "Tornado Warning",
@@ -4062,6 +4434,12 @@ def main() -> int:
                     state["last_severe_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
                     state["last_severe_rank"] = res[2]
                     state["last_severe_sig"] = res[3]
+                    posted = True
+            elif args.post_now == "overnight_severe":
+                res_ov = build_overnight_severe_post(force_preview=True)
+                if res_ov and deliver(cfg, state, "overnight_severe", res_ov[0], res_ov[1], dry_run=False):
+                    state["last_overnight_severe_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
+                    state["last_overnight_severe_date"] = res_ov[3]
                     posted = True
             elif args.post_now == "longrange":
                 res_lr = build_longrange_post(force_preview=True)
