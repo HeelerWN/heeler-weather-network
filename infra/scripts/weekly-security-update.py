@@ -735,6 +735,21 @@ def check_host_os() -> dict[str, Any]:
     dnf = which_tool("dnf")
     pending_pkgs: list[str] = []
     source = "none"
+    def _parse_dnf_upgrades(p: subprocess.CompletedProcess[str] | None) -> list[str]:
+        # dnf check-upgrade exits 100 ONLY when upgrades exist; exit 0 means 0 updates
+        # (even if dnf5 prints "No security updates needed...").
+        if not p or p.returncode != 100:
+            return []
+        pkgs: list[str] = []
+        for ln in p.stdout.splitlines():
+            ln_s = ln.strip()
+            if not ln_s or ln_s.startswith(("Last metadata", "Obsoleting", "Security:", "No ")):
+                continue
+            parts = ln_s.split()
+            if len(parts) >= 3 and re.match(r"^[A-Za-z0-9._+-]+\.(?:x86_64|noarch|i686|aarch64)$", parts[0]):
+                pkgs.append(parts[0])
+        return pkgs
+
     if dnf:
         proc = None
         try:
@@ -744,25 +759,12 @@ def check_host_os() -> dict[str, Any]:
             proc = run_cmd([dnf, "check-upgrade", "--security", "-q", "--cacheonly"], timeout=30)
             source = "cacheonly"
         if proc and proc.returncode in (0, 100):
-            for ln in proc.stdout.splitlines():
-                ln_s = ln.strip()
-                if not ln_s or ln_s.startswith("Last metadata") or ln_s.startswith("Obsoleting"):
-                    continue
-                parts = ln_s.split()
-                if len(parts) >= 2:
-                    pending_pkgs.append(parts[0])
+            pending_pkgs = _parse_dnf_upgrades(proc)
         elif proc:
             # Fallback to cacheonly if network/mirror errored
             c_proc = run_cmd([dnf, "check-upgrade", "--security", "-q", "--cacheonly"], timeout=30)
             source = "cacheonly_fallback"
-            if c_proc.returncode in (0, 100):
-                for ln in c_proc.stdout.splitlines():
-                    ln_s = ln.strip()
-                    if not ln_s or ln_s.startswith("Last metadata"):
-                        continue
-                    parts = ln_s.split()
-                    if len(parts) >= 2:
-                        pending_pkgs.append(parts[0])
+            pending_pkgs = _parse_dnf_upgrades(c_proc)
 
     kernel_pending = any(p.startswith("kernel") for p in pending_pkgs)
     running_kernel = os.uname().release
