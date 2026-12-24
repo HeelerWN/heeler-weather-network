@@ -1,0 +1,79 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "ollama/qwen3.8:27b",
+  "providers": {
+    "ollama": {
+      "name": "Local Ollama (RTX 4080 + 4070 Ti)",
+      "settings": {
+        "baseURL": "http://127.0.0.1:11434/v1"
+      },
+      "models": {
+        "qwen3.8:27b": {
+          "name": "Qwen 3.8 27B (160K q8_0 Local)",
+          "limit": {
+            "context": 163840,
+            "output": 16384
+          },
+          "capabilities": {
+            "tools": true,
+            "temperature": true
+          }
+        },
+        "qwen3.6:35b": {
+          "name": "Qwen 3.6 35B MoE (32K Local)",
+          "limit": {
+            "context": 32768,
+            "output": 8192
+          },
+          "capabilities": {
+            "tools": true,
+            "temperature": true
+          }
+        },
+        "gemma4:26b": {
+          "name": "Gemma 4 26B (32K Local)",
+          "limit": {
+            "context": 32768,
+            "output": 8192
+          },
+          "capabilities": {
+            "tools": true,
+            "temperature": true
+          }
+        }
+      }
+    }
+  },
+  "permissions": [
+    { "action": "read", "resource": "*", "effect": "allow" },
+    { "action": "grep", "resource": "*", "effect": "allow" },
+    { "action": "glob", "resource": "*", "effect": "allow" },
+    { "action": "webfetch", "resource": "*", "effect": "allow" },
+    { "action": "websearch", "resource": "*", "effect": "allow" },
+    { "action": "edit", "resource": "*", "effect": "ask" },
+    { "action": "shell", "resource": "*", "effect": "ask" },
+    { "action": "shell", "resource": "git status*", "effect": "allow" },
+    { "action": "shell", "resource": "git diff*", "effect": "allow" },
+    { "action": "shell", "resource": "git log*", "effect": "allow" },
+    { "action": "shell", "resource": "ls *", "effect": "allow" },
+    { "action": "shell", "resource": "rg *", "effect": "allow" },
+    { "action": "shell", "resource": "grep *", "effect": "allow" },
+    { "action": "shell", "resource": "cargo test*", "effect": "allow" },
+    { "action": "shell", "resource": "systemctl --user status*", "effect": "allow" },
+    { "action": "shell", "resource": "systemctl --user is-active*", "effect": "allow" },
+    { "action": "shell", "resource": "journalctl *", "effect": "allow" },
+    { "action": "shell", "resource": "nvidia-smi*", "effect": "allow" },
+    { "action": "read", "resource": "*.env", "effect": "deny" },
+    { "action": "read", "resource": "*.env.*", "effect": "deny" },
+    { "action": "read", "resource": "*admin.token*", "effect": "deny" },
+    { "action": "read", "resource": "*vapid_keys.json*", "effect": "deny" },
+    { "action": "read", "resource": "*key.txt*", "effect": "deny" },
+    { "action": "edit", "resource": "*.env", "effect": "deny" },
+    { "action": "edit", "resource": "*.env.*", "effect": "deny" },
+    { "action": "edit", "resource": "*admin.token*", "effect": "deny" },
+    { "action": "edit", "resource": "*vapid_keys.json*", "effect": "deny" },
+    { "action": "shell", "resource": "sudo *", "effect": "ask" },
+    { "action": "shell", "resource": "rm *", "effect": "ask" },
+    { "action": "shell", "resource": "git push*", "effect": "ask" }
+  ]
+}
