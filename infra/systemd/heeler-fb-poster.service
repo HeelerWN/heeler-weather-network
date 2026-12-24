@@ -7,6 +7,10 @@ RequiresMountsFor=/mnt/heeler-data
 [Service]
 Type=oneshot
 Environment=HEELER_DATA_DIR=/mnt/heeler-data/heeler-weather/data
+Environment=OPENBLAS_NUM_THREADS=2
+Environment=OMP_NUM_THREADS=2
+Environment=MKL_NUM_THREADS=2
+Environment=NUMEXPR_NUM_THREADS=2
 ExecStart="/home/HeelerWN/Desktop/HeelerWN AI systm/backend/.venv/bin/python" "/home/HeelerWN/Desktop/HeelerWN AI systm/infra/scripts/fb-autoposter.py" --daemon-tick
 Nice=10
 TimeoutStartSec=240
@@ -18,5 +22,5 @@ RestrictRealtime=yes
 RestrictNamespaces=yes
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-TasksMax=64
+TasksMax=256
 MemoryMax=1G

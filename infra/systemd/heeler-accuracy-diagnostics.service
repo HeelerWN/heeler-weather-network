@@ -7,12 +7,16 @@ RequiresMountsFor=/mnt/heeler-data
 Type=oneshot
 WorkingDirectory=/home/HeelerWN/Desktop/HeelerWN AI systm
 Environment=HEELER_DATA_DIR=/mnt/heeler-data/heeler-weather/data
+Environment=OPENBLAS_NUM_THREADS=4
+Environment=OMP_NUM_THREADS=4
+Environment=MKL_NUM_THREADS=4
+Environment=NUMEXPR_NUM_THREADS=4
 ExecStart="/home/HeelerWN/Desktop/HeelerWN AI systm/training/.venv/bin/python" "/home/HeelerWN/Desktop/HeelerWN AI systm/training/scripts/backtest_accuracy.py"
 Nice=15
 IOSchedulingClass=idle
 TimeoutStartSec=300
 MemoryMax=4G
-TasksMax=64
+TasksMax=256
 NoNewPrivileges=yes
 UMask=0077
 RestrictSUIDSGID=yes

@@ -40,6 +40,11 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+# Prevent OpenBLAS / OpenMP from spawning 32-64 threads on 16C/32T Ryzen CPUs
+# (which previously exhausted systemd TasksMax=64 and broke ThreadPoolExecutor in Morning posts).
+for _blas_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_blas_var, "2")
+
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
