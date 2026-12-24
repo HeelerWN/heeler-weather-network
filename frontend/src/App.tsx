@@ -1135,6 +1135,22 @@ export function App() {
     };
   }, [geoInitPending]);
 
+  const applyCustomLabel = <T extends { location: LocationSpec }>(
+    payload: T,
+    coords: typeof customCoords
+  ): T => {
+    if (!coords || (!coords.label && !coords.county && !coords.state)) return payload;
+    return {
+      ...payload,
+      location: {
+        ...payload.location,
+        ...(coords.label ? { name: coords.label } : {}),
+        ...(coords.county ? { county: coords.county } : {}),
+        ...(coords.state ? { state: coords.state } : {}),
+      },
+    };
+  };
+
   useEffect(() => {
     if (!desktopServerReady || geoInitPending || slugInitPending) return;
     let cancelled = false;
@@ -1144,8 +1160,9 @@ export function App() {
       ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover, false, customCoords.label, customCoords.county, customCoords.state)
       : api.home(selectedLoc, simulateFailover);
     req
-      .then((d) => {
+      .then((raw) => {
         if (!cancelled) {
+          const d = applyCustomLabel(raw, customCoords);
           setHomeData(d);
           setLiveAlerts(d.alerts);
           const nowMs = Date.now();
@@ -1185,8 +1202,9 @@ export function App() {
         ? api.homeByCoords(customCoords.lat, customCoords.lon, simulateFailover, false, customCoords.label, customCoords.county, customCoords.state)
         : api.home(selectedLoc, simulateFailover, false);
       req
-        .then((d) => {
+        .then((raw) => {
           if (!cancelled) {
+            const d = applyCustomLabel(raw, customCoords);
             setHomeData(d);
             setLiveAlerts(d.alerts);
             const nowMs = Date.now();
@@ -1355,7 +1373,7 @@ export function App() {
     if (!desktopServerReady || activeTab !== 'longrange') return;
     let cancelled = false;
     const locKey = customCoords
-      ? `${customCoords.lat.toFixed(2)},${customCoords.lon.toFixed(2)}`
+      ? `${customCoords.lat.toFixed(2)},${customCoords.lon.toFixed(2)}:${customCoords.label || ''}`
       : selectedLoc;
     const cacheKey = `longrange:${locKey}:${simulateFailover}`;
     const load = (silent: boolean) => {
@@ -1364,9 +1382,9 @@ export function App() {
         ? api.longRangeByCoords(customCoords.lat, customCoords.lon, simulateFailover, false, customCoords.label, customCoords.county, customCoords.state)
         : api.longRange(selectedLoc, simulateFailover);
       req
-        .then((d) => {
+        .then((raw) => {
           if (!cancelled) {
-            setLongRangeData(d);
+            setLongRangeData(applyCustomLabel(raw, customCoords));
             setLongRangeError(null);
             tabLastFetchRef.current[cacheKey] = Date.now();
           }
