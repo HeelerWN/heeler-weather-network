@@ -360,7 +360,7 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
                         const key = feat?.properties?.LABEL || feat?.properties?.DN || 'ELEV';
                         const s = spcFireStyle(key);
                         layer.bindTooltip(
-                          `<div class="space-y-0.5"><div class="font-bold" style="color:${s.stroke}">SPC Day ${spcFire.day} Fire Weather</div><div class="text-[11px] text-slate-200">${s.label}</div></div>`,
+                          `<div class="space-y-0.5"><div class="font-bold" style="color:${s.stroke}">SPC Day ${Math.round(Number(spcFire.day) || 1)} Fire Weather</div><div class="text-[11px] text-slate-200">${escapeHtml(s.label)}</div></div>`,
                           { className: 'heeler-tooltip', sticky: true }
                         );
                       },

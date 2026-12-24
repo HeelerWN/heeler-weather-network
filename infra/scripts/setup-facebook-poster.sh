@@ -40,7 +40,7 @@ fi
 
 echo "[1/3] Exchanging short-lived token for never-expiring Page Access Token..."
 # Single Python process receives credentials via stdin FD 3 so nothing touches /proc/<pid>/cmdline
-"$PYTHON_BIN" - "$GRAPH_VER" "$ENV_FILE" 3<<EOF
+"$PYTHON_BIN" - "$GRAPH_VER" "$ENV_FILE" <<'PYEOF' 3< <(printf '%s\n%s\n%s\n' "$APP_ID" "$APP_SECRET" "$SHORT_TOKEN")
 import json, os, pathlib, sys, tempfile, urllib.error, urllib.parse, urllib.request
 
 ver = sys.argv[1]
@@ -178,11 +178,7 @@ except Exception:
         pass
     raise
 print(f"Saved credentials for '{page_name}' cleanly with mode 0600.")
-EOF
-$APP_ID
-$APP_SECRET
-$SHORT_TOKEN
-EOF
+PYEOF
 
 echo ""
 echo "[2/3] Verifying live connection to Facebook Page..."

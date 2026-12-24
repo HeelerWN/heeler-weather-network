@@ -12,6 +12,7 @@
 export interface Env {
   ORIGIN_API_URL: string;
   ORIGIN_TIMEOUT_MS: string;
+  ORIGIN_SHARED_SECRET?: string;
   NWS_USER_AGENT: string;
   ASSETS?: { fetch(input: Request | string): Promise<Response> };
 }
@@ -729,42 +730,64 @@ async function enrichCitySeoFromEdgeCache(url: URL, meta: SeoRouteMeta): Promise
   }
 }
 
-async function serveSeoHtml(request: Request, url: URL, env: Env): Promise<Response> {
+function cloneWithSecurityHeaders(resp: Response, isHtml: boolean, crossOriginResource = false): Response {
+  const hdrs = new Headers(resp.headers);
+  applySecurityHeaders(hdrs, isHtml, crossOriginResource);
+  return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: hdrs });
+}
+
+async function serveSeoHtml(request: Request, url: URL, normPath: string, env: Env): Promise<Response> {
   if (!env.ASSETS) {
-    return new Response("Not Found", { status: 404 });
+    return jsonResp({ error: "Not Found" }, 404);
   }
-  const cleanPath = url.pathname.replace(/\/+$/, "").toLowerCase() || "/";
+  const cleanPath = normPath.replace(/\/+$/, "").toLowerCase() || "/";
   const tabParam = (url.searchParams.get("tab") || "").trim().toLowerCase();
-  if ((cleanPath === "/santa" || cleanPath === "/santa-tracker" || tabParam === "santa") && !isSantaSeasonNow()) {
-    return Response.redirect(`${SITE_ORIGIN}/`, 302);
+  if (
+    (cleanPath === "/santa" ||
+      cleanPath === "/santa-tracker" ||
+      tabParam === "santa" ||
+      tabParam === "santa-tracker") &&
+    !isSantaSeasonNow()
+  ) {
+    const redirHdrs = new Headers({
+      Location: `${SITE_ORIGIN}/`,
+      "Cache-Control": "no-cache, no-store, must-revalidate",
+    });
+    applySecurityHeaders(redirHdrs, false);
+    return new Response(null, { status: 302, headers: redirHdrs });
   }
   // Never rewrite real static asset files (JS, CSS, images, fonts, XML, TXT, manifests, JSON)
-  const lastSeg = url.pathname.split("/").pop() || "";
+  const lastSeg = normPath.split("/").pop() || "";
   const isKnownStaticAsset = /\.(?:js|mjs|css|png|jpg|jpeg|webp|gif|svg|ico|woff2?|ttf|json|xml|txt|webmanifest|map)$/i.test(lastSeg);
-  if (isKnownStaticAsset || (request.method !== "GET" && request.method !== "HEAD")) {
-    return env.ASSETS.fetch(request);
+  if (isKnownStaticAsset) {
+    const assetFetch = await env.ASSETS.fetch(new Request(`${SITE_ORIGIN}${normPath}`, { method: request.method }));
+    const ctype = (assetFetch.headers.get("content-type") || "").toLowerCase();
+    return cloneWithSecurityHeaders(assetFetch, ctype.includes("text/html"));
   }
 
-  let assetResp = await env.ASSETS.fetch(new Request(`${url.origin}/`, { method: "GET" }));
+  let assetResp = await env.ASSETS.fetch(new Request(`${SITE_ORIGIN}/`, { method: "GET" }));
   if (assetResp.status >= 300 && assetResp.status < 400) {
     const loc = assetResp.headers.get("location");
     if (loc) {
       assetResp = await env.ASSETS.fetch(
-        new Request(new URL(loc, url.origin).toString(), { method: "GET" })
+        new Request(new URL(loc, SITE_ORIGIN).toString(), { method: "GET" })
       );
     }
   }
   if (!assetResp.ok) {
-    return env.ASSETS.fetch(request);
+    const fallbackResp = await env.ASSETS.fetch(new Request(`${SITE_ORIGIN}${normPath}`, { method: request.method }));
+    const ct = (fallbackResp.headers.get("content-type") || "").toLowerCase();
+    return cloneWithSecurityHeaders(fallbackResp, ct.includes("text/html"));
   }
   const ctype = assetResp.headers.get("content-type") || "";
   if (!ctype.toLowerCase().includes("text/html")) {
-    return assetResp;
+    return cloneWithSecurityHeaders(assetResp, false);
   }
 
+  const normUrl = new URL(`${SITE_ORIGIN}${normPath}${url.search}`);
   const rawHtml = await assetResp.text();
-  const baseMeta = resolveSeoMetadata(url);
-  const meta = await enrichCitySeoFromEdgeCache(url, baseMeta);
+  const baseMeta = resolveSeoMetadata(normUrl);
+  const meta = await enrichCitySeoFromEdgeCache(normUrl, baseMeta);
   const rewritten = injectSeoIntoHtml(rawHtml, meta);
   const headers = new Headers(assetResp.headers);
   headers.set("Content-Type", "text/html; charset=utf-8");
@@ -825,6 +848,7 @@ const EDGE_CSP =
   "worker-src 'self'; " +
   "manifest-src 'self'; " +
   "form-action 'self' https://www.paypal.com; " +
+  "frame-src 'none'; " +
   "object-src 'none'; " +
   "base-uri 'self'; " +
   "frame-ancestors 'none'; " +
@@ -838,43 +862,84 @@ function applySecurityHeaders(headers: Headers, isHtml: boolean, crossOriginReso
   headers.set("Cross-Origin-Opener-Policy", "same-origin");
   headers.set("Cross-Origin-Resource-Policy", crossOriginResource ? "cross-origin" : "same-origin");
   headers.set("Permissions-Policy", "geolocation=(self), camera=(), microphone=(), payment=(), usb=()");
-  if (isHtml) {
-    headers.set("Content-Security-Policy", EDGE_CSP);
-  }
+  headers.set(
+    "Content-Security-Policy",
+    isHtml ? EDGE_CSP : "default-src 'none'; frame-ancestors 'none'"
+  );
 }
 
+function stripAndApplyCors(headers: Headers, activeCors: Record<string, string>): void {
+  headers.delete("Access-Control-Allow-Origin");
+  headers.delete("Access-Control-Allow-Methods");
+  headers.delete("Access-Control-Allow-Headers");
+  headers.delete("Access-Control-Allow-Credentials");
+  headers.delete("Access-Control-Expose-Headers");
+  headers.delete("Vary");
+  Object.entries(activeCors).forEach(([k, v]) => headers.set(k, v));
+}
+
+const POST_API_ROUTES = new Set([
+  "/api/feedback",
+  "/api/ping",
+  "/api/push/subscribe",
+  "/api/push/unsubscribe",
+  "/api/push/test",
+]);
+
+const VALID_RADAR_SITES = new Set(["KLZK", "KSRX", "KNQA", "KSHV", "KSGF", "KPAH", "KDGX"]);
+const VALID_TIMEFRAMES = new Set(["1d", "3d", "7d"]);
+const VALID_PRECIP_TYPES = new Set(["all", "rain", "snow", "ice", "sleet"]);
+
 /**
- * Safely percent-decode and resolve RFC 3986 dot-segments so `/api/%61dmin/`,
- * `/api/home/%2e%2e/admin/`, or `/api//admin` can NEVER bypass security guards.
+ * Strictly reject double/triple percent-encoding, backslashes, null bytes, and dot-segments,
+ * collapse leading `//` before URL resolution, strip trailing slashes, and allowlist API path chars.
  */
 function normalizePathname(rawPathname: string): { path: string; suspiciousTraversal: boolean } {
   const rawLc = rawPathname.toLowerCase();
-  const hasEncodedDotOrSlash = rawLc.includes("%2e") || rawLc.includes("%2f") || rawLc.includes("%5c") || rawLc.includes("..");
-  let decoded = rawPathname;
-  for (let pass = 0; pass < 2; pass++) {
-    try {
-      const next = decodeURIComponent(decoded);
-      if (next === decoded) break;
-      decoded = next;
-    } catch {
-      return { path: "/", suspiciousTraversal: true };
-    }
+  if (
+    rawLc.includes("%25") ||
+    rawLc.includes("%2e") ||
+    rawLc.includes("%2f") ||
+    rawLc.includes("%5c") ||
+    rawLc.includes("..") ||
+    rawPathname.includes("\\") ||
+    rawPathname.includes("\0")
+  ) {
+    return { path: "/", suspiciousTraversal: true };
   }
-  const suspicious = hasEncodedDotOrSlash || decoded.includes("..") || decoded.includes("\\") || decoded.includes("\0");
+  let decoded = rawPathname;
   try {
-    const resolved = new URL(decoded.replace(/\\+/g, "/"), "https://example.invalid").pathname;
-    return { path: resolved.replace(/\/{2,}/g, "/"), suspiciousTraversal: suspicious };
+    decoded = decodeURIComponent(rawPathname);
+  } catch {
+    return { path: "/", suspiciousTraversal: true };
+  }
+  if (decoded.includes("..") || decoded.includes("\\") || decoded.includes("\0") || decoded.includes("%")) {
+    return { path: "/", suspiciousTraversal: true };
+  }
+  const safeInput = "/" + decoded.replace(/^\/+/, "");
+  try {
+    let resolved = new URL(safeInput, "https://example.invalid").pathname.replace(/\/{2,}/g, "/");
+    if (resolved.length > 1) {
+      resolved = resolved.replace(/\/+$/, "") || "/";
+    }
+    const lc = resolved.toLowerCase();
+    if (lc === "/api" || lc.startsWith("/api/")) {
+      if (!/^\/api(?:\/[a-zA-Z0-9._-]+)*$/.test(resolved)) {
+        return { path: "/", suspiciousTraversal: true };
+      }
+    }
+    return { path: resolved, suspiciousTraversal: false };
   } catch {
     return { path: "/", suspiciousTraversal: true };
   }
 }
 
-/** Per-route query parameter allowlist to prevent cache-bypass query floods (`?fbclid=...`, `?rand=...`). */
+/** Per-route query parameter allowlist + normalization to prevent cache-bypass query floods. */
 const ALLOWED_QUERY_PARAMS: Record<string, string[]> = {
-  "/api/home": ["location", "lat", "lon", "label", "county"],
-  "/api/long-range": ["location", "lat", "lon", "label", "county"],
+  "/api/home": ["location", "lat", "lon"],
+  "/api/long-range": ["location", "lat", "lon"],
   "/api/long-range/seasonal": [],
-  "/api/domain-geojson": ["v"],
+  "/api/domain-geojson": [],
   "/api/aqi": ["lat", "lon"],
   "/api/precip": ["timeframe", "precip_type"],
   "/api/severe": ["day"],
@@ -888,16 +953,53 @@ const ALLOWED_QUERY_PARAMS: Record<string, string[]> = {
   "/api/desktop/latest": [],
 };
 
-function buildCanonicalSearch(pathname: string, params: URLSearchParams): string {
-  const allowed = Object.hasOwn(ALLOWED_QUERY_PARAMS, pathname)
-    ? ALLOWED_QUERY_PARAMS[pathname]
+function buildCanonicalSearch(pathnameLc: string, params: URLSearchParams): string {
+  const allowed = Object.hasOwn(ALLOWED_QUERY_PARAMS, pathnameLc)
+    ? ALLOWED_QUERY_PARAMS[pathnameLc]
     : null;
   const out = new URLSearchParams();
   if (allowed) {
     for (const k of allowed) {
       const v = params.get(k);
-      if (v !== null && v.length <= 160) {
-        out.set(k, v);
+      if (v === null || v.length > 160) continue;
+      if (k === "lat" || k === "lon") {
+        const n = Number(v);
+        if (!Number.isFinite(n)) continue;
+        if (k === "lat" && (n < 31.8 || n > 37.8)) continue;
+        if (k === "lon" && (n < -96.4 || n > -88.2)) continue;
+        out.set(k, n.toFixed(2));
+      } else if (k === "location") {
+        const slug = v.trim().toLowerCase();
+        if (/^[a-z0-9-]{2,64}$/.test(slug)) out.set(k, slug);
+      } else if (k === "day") {
+        const d = Number(v);
+        if (Number.isInteger(d) && d >= 1 && d <= 8) out.set(k, String(d));
+      } else if (k === "timeframe") {
+        const tf = v.trim().toLowerCase();
+        if (VALID_TIMEFRAMES.has(tf)) out.set(k, tf);
+      } else if (k === "precip_type") {
+        const pt = v.trim().toLowerCase();
+        if (VALID_PRECIP_TYPES.has(pt)) out.set(k, pt);
+      } else if (k === "site") {
+        const st = v.trim().toUpperCase();
+        if (VALID_RADAR_SITES.has(st)) out.set(k, st);
+      } else if (k === "product") {
+        const prod = v.trim().toLowerCase();
+        if (/^[a-z0-9_]{2,24}$/.test(prod)) out.set(k, prod);
+      } else if (k === "tilt") {
+        const t = Number(v);
+        if (Number.isInteger(t) && t >= 1 && t <= 14) out.set(k, String(t));
+      } else if (k === "frames") {
+        const fr = Number(v);
+        if (Number.isInteger(fr) && fr >= 3 && fr <= 16) out.set(k, String(fr));
+      } else if (k === "scan_key") {
+        const sk = v.trim();
+        if (
+          /^unidata-nexrad-level2\/\d{4}\/\d{2}\/\d{2}\/[A-Z0-9]{4}\/[A-Za-z0-9_.-]{4,80}$/.test(sk) &&
+          !sk.includes("..")
+        ) {
+          out.set(k, sk);
+        }
       }
     }
   }
@@ -908,7 +1010,7 @@ function buildCanonicalSearch(pathname: string, params: URLSearchParams): string
 
 // Scoped isolate-level circuit breaker (never uses cross-request Promises in workerd!)
 let originCircuitOpenUntil = 0;
-let consecutiveCore5xx = 0;
+let consecutiveCoreFailures = 0;
 const CORE_BREAKER_ROUTES = new Set(["/api/home", "/api/alerts", "/api/health", "/api/locations"]);
 // Life-safety & realtime routes MUST fail over directly to live NWS / Regional Mosaic rather than serving stale cache
 const NO_STALE_IF_ERROR_ROUTES = new Set([
@@ -920,29 +1022,69 @@ const NO_STALE_IF_ERROR_ROUTES = new Set([
   "/api/goes",
 ]);
 
-function edgeCacheTtl(pathname: string, searchParams: URLSearchParams): number {
-  if (pathname === "/api/locations" || pathname === "/api/domain-geojson") return 86400;
-  if (pathname.startsWith("/api/radar/image/")) return 3600;
-  if (pathname === "/api/radar/sweep") return searchParams.has("scan_key") ? 1800 : 180;
-  if (pathname === "/api/radar/meta") return 60;
-  if (pathname === "/api/radar/scans") return 90;
-  if (pathname === "/api/radar/nowcast") return 300;
-  if (pathname === "/api/goes") return 120;
-  if (pathname === "/api/alerts") return 90;
-  if (pathname === "/api/storm-reports") return 180;
-  if (pathname === "/api/rivers") return 900;
-  if (pathname === "/api/aqi") return 1800;
-  if (pathname === "/api/home") return 180;
-  if (pathname === "/api/severe") return 300;
-  if (pathname === "/api/precip" || pathname === "/api/severe/extended" || pathname === "/api/refs") return 900;
-  if (pathname === "/api/long-range") return 1800;
-  if (pathname === "/api/long-range/seasonal") return 3600;
-  if (pathname === "/api/ero" || pathname === "/api/wssi" || pathname === "/api/fire-weather") return 1800;
-  if (pathname === "/api/drought" || pathname === "/api/wildfire") return 1800;
-  if (pathname === "/api/space-weather") return 600;
-  if (pathname === "/api/about" || pathname === "/api/verification" || pathname === "/api/verification/storms" || pathname === "/api/push/vapid-key") return 300;
-  if (pathname === "/api/snapshot") return 60;
+function edgeCacheTtl(pathnameLc: string, searchParams: URLSearchParams): number {
+  if (pathnameLc === "/api/locations" || pathnameLc === "/api/domain-geojson") return 86400;
+  if (pathnameLc.startsWith("/api/radar/image/")) return 3600;
+  if (pathnameLc === "/api/radar/sweep") return searchParams.has("scan_key") ? 1800 : 180;
+  if (pathnameLc === "/api/radar/meta") return 60;
+  if (pathnameLc === "/api/radar/scans") return 90;
+  if (pathnameLc === "/api/radar/nowcast") return 300;
+  if (pathnameLc === "/api/goes") return 120;
+  if (pathnameLc === "/api/mrms-severe" || pathnameLc === "/api/probsevere") return 120;
+  if (pathnameLc === "/api/ground-reports" || pathnameLc === "/api/mping") return 180;
+  if (pathnameLc === "/api/hrrr-subhourly") return 300;
+  if (pathnameLc === "/api/rrfs-3km") return 600;
+  if (pathnameLc === "/api/ecmwf-upper-air" || pathnameLc === "/api/ecmwf-aifs" || pathnameLc === "/api/aigfs") return 900;
+  if (pathnameLc === "/api/aifs-ens" || pathnameLc === "/api/aigefs-ens") return 1800;
+  if (pathnameLc === "/api/nmme") return 3600;
+  if (pathnameLc === "/api/health") return 30;
+  if (pathnameLc === "/api/alerts") return 90;
+  if (pathnameLc === "/api/storm-reports") return 180;
+  if (pathnameLc === "/api/rivers") return 900;
+  if (pathnameLc === "/api/aqi") return 1800;
+  if (pathnameLc === "/api/home") return 180;
+  if (pathnameLc === "/api/severe") return 300;
+  if (pathnameLc === "/api/precip" || pathnameLc === "/api/severe/extended" || pathnameLc === "/api/refs") return 900;
+  if (pathnameLc === "/api/long-range") return 1800;
+  if (pathnameLc === "/api/long-range/seasonal") return 3600;
+  if (pathnameLc === "/api/ero" || pathnameLc === "/api/wssi" || pathnameLc === "/api/fire-weather") return 1800;
+  if (pathnameLc === "/api/drought" || pathnameLc === "/api/wildfire") return 1800;
+  if (pathnameLc === "/api/space-weather") return 600;
+  if (pathnameLc === "/api/about" || pathnameLc === "/api/verification" || pathnameLc === "/api/verification/storms" || pathnameLc === "/api/push/vapid-key") return 300;
+  if (pathnameLc === "/api/snapshot") return 60;
   return 0;
+}
+
+const STALE_CACHE_ORIGIN = "https://stale-cache.heelerwn.internal";
+
+async function readPostBodyBounded(request: Request, maxBytes = 32_768): Promise<string | null> {
+  const clHeader = Number(request.headers.get("Content-Length") || "0");
+  if (Number.isFinite(clHeader) && clHeader > maxBytes) {
+    return null;
+  }
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch { /* ignore */ }
+        return null;
+      }
+      chunks.push(value);
+    }
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: false }).decode(merged);
 }
 
 function routeOriginTimeoutMs(pathname: string, envDefault: number): number {
@@ -980,16 +1122,25 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
-    // Canonicalize www.heelerwn.com -> heelerwn.com (301 permanent redirect for SEO authority)
+    // Canonicalize www.heelerwn.com -> heelerwn.com (301 permanent redirect with HSTS + security headers)
     if (url.hostname.toLowerCase() === "www.heelerwn.com") {
       const target = `${SITE_ORIGIN}${url.pathname}${url.search}`;
-      return Response.redirect(target, 301);
+      const rHdrs = new Headers({
+        Location: target,
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+      });
+      applySecurityHeaders(rHdrs, false);
+      return new Response(null, { status: 301, headers: rHdrs });
     }
 
     const { path: normPath, suspiciousTraversal } = normalizePathname(url.pathname);
     const normPathLc = normPath.toLowerCase();
     if (suspiciousTraversal) {
       return jsonResp({ error: "Bad Request" }, 400, corsHeadersFor(request, true));
+    }
+    // Block any external access to legacy internal stale cache namespace
+    if (normPathLc === "/__stale" || normPathLc.startsWith("/__stale/")) {
+      return jsonResp({ error: "Not Found" }, 404, corsHeadersFor(request, true));
     }
 
     const isRestrictedRoute =
@@ -1001,17 +1152,39 @@ export default {
       normPathLc.startsWith("/api/push/test");
 
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: corsHeadersFor(request, isRestrictedRoute) });
+      const optHdrs = new Headers({
+        ...corsHeadersFor(request, isRestrictedRoute),
+        "Access-Control-Max-Age": "600",
+      });
+      applySecurityHeaders(optHdrs, false);
+      return new Response(null, { status: 204, headers: optHdrs });
     }
 
     // Dynamic Edge SEO metadata + semantic pre-JS H1 + JSON-LD for clean HTML routes
     if (!normPathLc.startsWith("/api/") && normPathLc !== "/api") {
-      return serveSeoHtml(request, url, env);
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return jsonResp({ error: "Method Not Allowed" }, 405, corsHeadersFor(request, true));
+      }
+      return serveSeoHtml(request, url, normPath, env);
     }
 
-    // Reject unsupported HTTP methods on API routes
-    if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "POST") {
+    // Strict per-route HTTP method allowlist on API routes
+    if (request.method === "POST") {
+      if (!POST_API_ROUTES.has(normPathLc)) {
+        return jsonResp({ error: "Method Not Allowed" }, 405, corsHeadersFor(request, true));
+      }
+    } else if (request.method !== "GET" && request.method !== "HEAD") {
       return jsonResp({ error: "Method Not Allowed" }, 405, corsHeadersFor(request, true));
+    }
+
+    // Reject disallowed Origin headers on restricted or mutating API requests immediately at the Edge
+    const incomingOrigin = request.headers.get("Origin");
+    if (
+      (isRestrictedRoute || request.method === "POST") &&
+      incomingOrigin &&
+      !RESTRICTED_ALLOWED_ORIGINS.has(incomingOrigin)
+    ) {
+      return jsonResp({ error: "Forbidden Origin" }, 403, corsHeadersFor(request, true));
     }
 
     // Never expose localhost-only admin endpoints through the public Cloudflare edge
@@ -1020,12 +1193,16 @@ export default {
     }
 
     // Edge-cached Desktop App Release Proxy (15-min TTL protects CGNAT users from GitHub's 60 req/hr IP cap!)
-    if (normPathLc === "/api/desktop/latest" && request.method === "GET") {
-      return handleDesktopLatestProxy(url, env, ctx);
+    if (normPathLc === "/api/desktop/latest" && (request.method === "GET" || request.method === "HEAD")) {
+      const dr = await handleDesktopLatestProxy(url, env, ctx);
+      return request.method === "HEAD" ? new Response(null, { status: dr.status, headers: dr.headers }) : dr;
     }
 
     // Privacy-safe rough location hint directly from Cloudflare Edge `request.cf`
     if (normPathLc === "/api/geo-hint") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return jsonResp({ error: "Method Not Allowed" }, 405, corsHeadersFor(request, true));
+      }
       const cf = (request as unknown as { cf?: Record<string, unknown> }).cf || {};
       const lat = Number(cf.latitude);
       const lon = Number(cf.longitude);
@@ -1043,98 +1220,113 @@ export default {
       });
       applySecurityHeaders(geoHdrs, false);
       return new Response(
-        JSON.stringify(
-          inDomain
-            ? {
-                in_domain: true,
-                lat: Math.round(lat * 10000) / 10000,
-                lon: Math.round(lon * 10000) / 10000,
-                city: typeof cf.city === "string" ? cf.city : null,
-                state: typeof cf.regionCode === "string" ? cf.regionCode : null,
-                postal_code: typeof cf.postalCode === "string" ? cf.postalCode : null,
-              }
-            : { in_domain: false }
-        ),
+        request.method === "HEAD"
+          ? null
+          : JSON.stringify(
+              inDomain
+                ? {
+                    in_domain: true,
+                    lat: Math.round(lat * 10000) / 10000,
+                    lon: Math.round(lon * 10000) / 10000,
+                    city: typeof cf.city === "string" ? cf.city : null,
+                    state: typeof cf.regionCode === "string" ? cf.regionCode : null,
+                    postal_code: typeof cf.postalCode === "string" ? cf.postalCode : null,
+                  }
+                : { in_domain: false }
+            ),
         { status: 200, headers: geoHdrs }
       );
     }
 
-    // Enforce 32 KB max POST body size before forwarding to origin
+    // Enforce strict 32 KB max UTF-8 byte POST body size via streaming read (prevents chunked OOM)
     let postBody: string | undefined;
     if (request.method === "POST") {
-      const clHeader = Number(request.headers.get("Content-Length") || "0");
-      if (Number.isFinite(clHeader) && clHeader > 32_768) {
+      const readRes = await readPostBodyBounded(request, 32_768);
+      if (readRes === null) {
         return jsonResp({ error: "Payload Too Large" }, 413, corsHeadersFor(request, true));
       }
-      postBody = await request.text();
-      if (postBody.length > 32_768) {
-        return jsonResp({ error: "Payload Too Large" }, 413, corsHeadersFor(request, true));
-      }
+      postBody = readRes;
     }
 
     const activeCors = corsHeadersFor(request, isRestrictedRoute || request.method === "POST");
+    const isReadMethod = request.method === "GET" || request.method === "HEAD";
     const cache = (caches as unknown as { default: Cache }).default;
-    const ttl = request.method === "GET" ? edgeCacheTtl(normPath, url.searchParams) : 0;
-    const isStatic = isStaticEdgePath(normPath);
-    const canonSearch = buildCanonicalSearch(normPath, url.searchParams);
-    const cacheUrlStr = `${url.origin}${normPath}${canonSearch}`;
+    const ttl = isReadMethod ? edgeCacheTtl(normPathLc, url.searchParams) : 0;
+    const isStatic = isStaticEdgePath(normPathLc);
+    const canonSearch = buildCanonicalSearch(normPathLc, url.searchParams);
+    const originSearch = canonSearch;
+    const cacheUrlStr = `${SITE_ORIGIN}${normPathLc}${canonSearch}`;
     const cacheKey = new Request(cacheUrlStr, { method: "GET" });
-    const staleKey = new Request(`${url.origin}/__stale${normPath}${canonSearch}`, { method: "GET" });
+    const staleKey = new Request(`${STALE_CACHE_ORIGIN}${normPathLc}${canonSearch}`, { method: "GET" });
 
-    const allowStaleIfError = ttl > 0 && !NO_STALE_IF_ERROR_ROUTES.has(normPath);
-    const allowCorpCrossOrigin = !isRestrictedRoute && request.method === "GET";
+    const allowStaleIfError = ttl > 0 && !NO_STALE_IF_ERROR_ROUTES.has(normPathLc);
+    const allowCorpCrossOrigin = !isRestrictedRoute && isReadMethod;
 
-    // 0. Check Cloudflare Edge Cache first (absorbs viral storm-day traffic; no public cache-bypass query param!)
+    // 0. Check Cloudflare Edge Cache first (GET and HEAD both served from canonical GET cache entry!)
     if (ttl > 0) {
       const hit = await cache.match(cacheKey);
       if (hit) {
         const hdrs = new Headers(hit.headers);
-        Object.entries(activeCors).forEach(([k, v]) => hdrs.set(k, v));
+        stripAndApplyCors(hdrs, activeCors);
         applySecurityHeaders(hdrs, false, allowCorpCrossOrigin);
         hdrs.set("X-Heeler-Edge-Cache", "HIT");
         if (!isStatic) {
           hdrs.set("Cache-Control", "no-cache, no-store, must-revalidate");
         }
-        return new Response(hit.body, { status: hit.status, headers: hdrs });
+        return new Response(request.method === "HEAD" ? null : hit.body, { status: hit.status, headers: hdrs });
       }
     }
 
     // 1. Try Primary Home Rust + Local FOSS AI Origin via Cloudflare Tunnel (per-request fetch + scoped breaker)
     const defaultTimeoutMs = Number(env.ORIGIN_TIMEOUT_MS || "22000");
-    const timeoutMs = routeOriginTimeoutMs(normPath, defaultTimeoutMs);
+    const timeoutMs = routeOriginTimeoutMs(normPathLc, defaultTimeoutMs);
     if (Date.now() >= originCircuitOpenUntil) {
-      const originUrl = `${env.ORIGIN_API_URL.replace(/\/$/, "")}${normPath}${canonSearch}`;
+      const originUrl = `${env.ORIGIN_API_URL.replace(/\/$/, "")}${normPath}${originSearch}`;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       const reqHeaders: Record<string, string> = {
-        Accept: request.headers.get("Accept") || "*/*",
+        Accept: isReadMethod ? "application/json, image/png;q=0.9, */*;q=0.1" : "application/json",
       };
       const ct = request.headers.get("Content-Type");
       if (ct) reqHeaders["Content-Type"] = ct;
       const cfIp = request.headers.get("CF-Connecting-IP");
-      if (cfIp) reqHeaders["CF-Connecting-IP"] = cfIp;
+      if (cfIp) {
+        reqHeaders["CF-Connecting-IP"] = cfIp;
+        reqHeaders["X-Heeler-Client-IP"] = cfIp;
+      }
+      if (env.ORIGIN_SHARED_SECRET) {
+        reqHeaders["X-Heeler-Origin-Secret"] = env.ORIGIN_SHARED_SECRET;
+      }
 
       let originResult: { status: number; headers: [string, string][]; body: ArrayBuffer } | null = null;
       try {
         const originResp = await fetch(originUrl, {
-          method: request.method,
+          method: request.method === "HEAD" ? "GET" : request.method,
           headers: reqHeaders,
           body: postBody,
+          redirect: "manual",
           signal: controller.signal,
         });
         if (originResp.status < 500) {
-          consecutiveCore5xx = 0;
+          consecutiveCoreFailures = 0;
+          const origCt = (originResp.headers.get("content-type") || "").toLowerCase();
+          // Reject unexpected HTML responses from origin on /api/* (never leak headerless SPA fallback)
+          if (origCt.includes("text/html")) {
+            return jsonResp({ error: "Not Found" }, 404, activeCors);
+          }
           const isNullBody = [101, 204, 205, 304].includes(originResp.status);
           const bodyBytes = isNullBody ? new ArrayBuffer(0) : await originResp.arrayBuffer();
           const hdrPairs: [string, string][] = [];
           originResp.headers.forEach((v, k) => {
             const lk = k.toLowerCase();
-            // arrayBuffer() transparently decompresses gzip/br — NEVER forward Content-Encoding or compressed Content-Length!
+            // Strip compression/length/cookie AND origin CORS headers so restricted CORS is never bypassed!
             if (
               lk === "content-encoding" ||
               lk === "content-length" ||
               lk === "transfer-encoding" ||
-              lk === "set-cookie"
+              lk === "set-cookie" ||
+              lk === "vary" ||
+              lk.startsWith("access-control-")
             ) {
               return;
             }
@@ -1142,20 +1334,24 @@ export default {
           });
           originResult = { status: originResp.status, headers: hdrPairs, body: bodyBytes };
         } else {
-          // Only trip global breaker on Cloudflare Tunnel connectivity 52x/530 errors OR >= 3 consecutive core-route 5xxs
+          // Only trip global breaker on Cloudflare Tunnel connectivity 52x/530 OR >= 3 consecutive core failures
           const isTunnelDown = originResp.status >= 520;
           if (isTunnelDown) {
             originCircuitOpenUntil = Date.now() + 20_000;
-          } else if (CORE_BREAKER_ROUTES.has(normPath)) {
-            consecutiveCore5xx += 1;
-            if (consecutiveCore5xx >= 3) {
+          } else if (CORE_BREAKER_ROUTES.has(normPathLc)) {
+            consecutiveCoreFailures += 1;
+            if (consecutiveCoreFailures >= 3) {
               originCircuitOpenUntil = Date.now() + 20_000;
             }
           }
         }
       } catch {
-        if (CORE_BREAKER_ROUTES.has(normPath)) {
-          originCircuitOpenUntil = Date.now() + 20_000;
+        // Require >= 3 consecutive timeouts/network errors before tripping global isolate breaker
+        if (CORE_BREAKER_ROUTES.has(normPathLc)) {
+          consecutiveCoreFailures += 1;
+          if (consecutiveCoreFailures >= 3) {
+            originCircuitOpenUntil = Date.now() + 20_000;
+          }
         }
       } finally {
         clearTimeout(timer);
@@ -1163,7 +1359,7 @@ export default {
 
       if (originResult) {
         const clientHeaders = new Headers(originResult.headers);
-        Object.entries(activeCors).forEach(([k, v]) => clientHeaders.set(k, v));
+        stripAndApplyCors(clientHeaders, activeCors);
         applySecurityHeaders(clientHeaders, false, allowCorpCrossOrigin);
         clientHeaders.set("X-Heeler-Origin", "home-rust-ai");
         clientHeaders.set("X-Heeler-Edge-Cache", "MISS");
@@ -1194,63 +1390,73 @@ export default {
               cache.put(staleKey, new Response(originResult.body.slice(0), { status: originResult.status, headers: staleHeaders }))
             );
           }
-          ctx.waitUntil(Promise.all(puts));
+          ctx.waitUntil(Promise.all(puts).catch(() => {}));
         }
-        return new Response(originResult.body, { status: originResult.status, headers: clientHeaders });
+        return new Response(request.method === "HEAD" ? null : originResult.body, {
+          status: originResult.status,
+          headers: clientHeaders,
+        });
       }
     }
 
     // 1.5. Stale-If-Error Edge Backup (secondary tabs only — never blocks live NWS failover on alerts/home/radar!)
-    if (allowStaleIfError && request.method === "GET") {
+    if (allowStaleIfError && isReadMethod) {
       const staleHit = await cache.match(staleKey);
       if (staleHit && staleHit.ok) {
         const hdrs = new Headers(staleHit.headers);
-        Object.entries(activeCors).forEach(([k, v]) => hdrs.set(k, v));
+        stripAndApplyCors(hdrs, activeCors);
         applySecurityHeaders(hdrs, false, allowCorpCrossOrigin);
         hdrs.set("X-Heeler-Edge-Cache", "STALE-IF-ERROR");
         hdrs.set("Cache-Control", "no-cache, no-store, must-revalidate");
-        return new Response(staleHit.body, { status: staleHit.status, headers: hdrs });
+        return new Response(request.method === "HEAD" ? null : staleHit.body, { status: staleHit.status, headers: hdrs });
       }
     }
 
     // 2. Automatic Cloudflare Edge NWS Failover
-    if (normPath === "/api/ping") {
+    if (normPathLc === "/api/ping" && request.method === "POST") {
       const h = new Headers(activeCors);
       applySecurityHeaders(h, false);
       return new Response(null, { status: 204, headers: h });
     }
     const cacheFailover = async (failResp: Response, failTtl: number): Promise<Response> => {
-      if (failResp.ok && failTtl > 0 && request.method === "GET") {
+      const effTtl = Math.min(failTtl, 30); // Short TTL so primary AI origin recovers quickly
+      if (failResp.ok && effTtl > 0 && isReadMethod) {
         const bodyBytes = await failResp.arrayBuffer();
         const edgeHdrs = new Headers(failResp.headers);
-        edgeHdrs.set("Cache-Control", `public, s-maxage=${failTtl}, max-age=${failTtl}`);
+        edgeHdrs.set("Cache-Control", `public, s-maxage=${effTtl}, max-age=${effTtl}`);
         ctx.waitUntil(
-          cache.put(cacheKey, new Response(bodyBytes.slice(0), { status: failResp.status, headers: edgeHdrs }))
+          cache.put(cacheKey, new Response(bodyBytes.slice(0), { status: failResp.status, headers: edgeHdrs })).catch(() => {})
         );
-        return new Response(bodyBytes, { status: failResp.status, headers: failResp.headers });
+        return new Response(request.method === "HEAD" ? null : bodyBytes, {
+          status: failResp.status,
+          headers: failResp.headers,
+        });
       }
-      return failResp;
+      return request.method === "HEAD"
+        ? new Response(null, { status: failResp.status, headers: failResp.headers })
+        : failResp;
     };
 
-    if (normPath === "/api/home") {
-      return cacheFailover(await buildEdgeNwsHomeFailover(url, env), 120);
+    if (normPathLc === "/api/home" && isReadMethod) {
+      const { response: fResp, alertsOk } = await buildEdgeNwsHomeFailoverWithStatus(url, env);
+      return cacheFailover(fResp, alertsOk ? 30 : 0);
     }
-    if (normPath === "/api/alerts") {
-      return cacheFailover(await buildEdgeAlertsFailover(env), 60);
+    if (normPathLc === "/api/alerts" && isReadMethod) {
+      return cacheFailover(await buildEdgeAlertsFailover(env), 30);
     }
-    if (normPath === "/api/locations") {
-      return cacheFailover(buildEdgeLocationsFailover(), 300);
+    if (normPathLc === "/api/locations" && isReadMethod) {
+      return cacheFailover(buildEdgeLocationsFailover(), 30);
     }
-    if (normPath === "/api/radar/meta") {
-      return cacheFailover(buildEdgeRadarMetaFailover(), 60);
+    if (normPathLc === "/api/radar/meta" && isReadMethod) {
+      return cacheFailover(buildEdgeRadarMetaFailover(), 30);
     }
-    if (normPath === "/api/domain-geojson") {
-      return cacheFailover(await buildEdgeDomainGeoFailover(url, env), 300);
+    if (normPathLc === "/api/domain-geojson" && isReadMethod) {
+      return cacheFailover(await buildEdgeDomainGeoFailover(url, env), 30);
     }
-    if (normPath === "/api/about") {
-      return cacheFailover(buildEdgeAboutFailover(), 300);
+    if (normPathLc === "/api/about" && isReadMethod) {
+      return cacheFailover(buildEdgeAboutFailover(), 30);
     }
-    if (normPath === "/api/health") {
+    if (normPathLc === "/api/health" && isReadMethod) {
       return jsonResp({
         status: "degraded_failover",
         service: "heeler-cloudflare-edge-worker",
@@ -1514,7 +1720,10 @@ async function buildEdgeAlertsFailover(env: Env): Promise<Response> {
   }
 }
 
-async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
+async function buildEdgeNwsHomeFailoverWithStatus(
+  url: URL,
+  env: Env
+): Promise<{ response: Response; alertsOk: boolean }> {
   const rawLocParam = (url.searchParams.get("location") || "").trim().toLowerCase();
   const hasLat = url.searchParams.has("lat") && url.searchParams.has("lon");
   let locId = rawLocParam || "beebe-ar";
@@ -1522,7 +1731,7 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
     locId = `${locId}-ar`;
   }
   if (rawLocParam && !hasLat && !Object.hasOwn(HUB_COORDS, locId)) {
-    return jsonResp({ error: `Unknown location '${rawLocParam}'.` }, 404);
+    return { response: jsonResp({ error: "Unknown location." }, 404), alertsOk: false };
   }
   const hub = Object.hasOwn(HUB_COORDS, locId) ? HUB_COORDS[locId] : HUB_COORDS["beebe-ar"];
   const latParam = Number(url.searchParams.get("lat"));
@@ -1536,7 +1745,10 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
       lonParam < -96.40 ||
       lonParam > -88.20
     ) {
-      return jsonResp({ error: "Coordinates outside Arkansas + border forecast domain." }, 400);
+      return {
+        response: jsonResp({ error: "Coordinates outside Arkansas + border forecast domain." }, 400),
+        alertsOk: false,
+      };
     }
   }
   const hasCoords = hasLat && Number.isFinite(latParam) && Number.isFinite(lonParam);
@@ -1552,39 +1764,56 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
   const ua = env.NWS_USER_AGENT || "HeelerWeatherNetwork-Edge/1.0";
 
   let alertsData: any = { features: [] };
+  let alertsOk = false;
   let ptData: any = {};
   try {
     const [alertsRes, ptRes] = await Promise.all([
       fetchWithTimeout(
         "https://api.weather.gov/alerts/active?area=AR,MO,TN,MS,LA,TX,OK",
-        { headers: { "User-Agent": ua, Accept: "application/geo+json" } },
+        { headers: { "User-Agent": ua, Accept: "application/geo+json" }, redirect: "error" },
         8000
       ),
       fetchWithTimeout(
         `https://api.weather.gov/points/${lat.toFixed(4)},${lon.toFixed(4)}`,
-        { headers: { "User-Agent": ua, Accept: "application/geo+json" } },
+        { headers: { "User-Agent": ua, Accept: "application/geo+json" }, redirect: "error" },
         8000
       ),
     ]);
-    if (alertsRes.ok) alertsData = await alertsRes.json();
+    if (alertsRes.ok) {
+      alertsData = await alertsRes.json();
+      alertsOk = true;
+    }
     if (ptRes.ok) ptData = await ptRes.json();
   } catch {
-    return jsonResp({ error: "NWS failover temporarily unreachable." }, 503);
+    return { response: jsonResp({ error: "NWS failover temporarily unreachable." }, 503), alertsOk: false };
   }
 
+  const isValidNwsGridUrl = (u: string): boolean => {
+    try {
+      const p = new URL(u);
+      return (
+        p.protocol === "https:" &&
+        p.hostname === "api.weather.gov" &&
+        p.port === "" &&
+        /^\/gridpoints\/[A-Z0-9]{3}\/\d+,\d+\/forecast(?:\/hourly)?$/.test(p.pathname)
+      );
+    } catch {
+      return false;
+    }
+  };
   const rawFcUrl = typeof ptData?.properties?.forecast === "string" ? ptData.properties.forecast : "";
   const rawHrUrl = typeof ptData?.properties?.forecastHourly === "string" ? ptData.properties.forecastHourly : "";
-  const fcUrl = rawFcUrl.startsWith("https://api.weather.gov/") ? rawFcUrl : "";
-  const hrUrl = rawHrUrl.startsWith("https://api.weather.gov/") ? rawHrUrl : "";
+  const fcUrl = isValidNwsGridUrl(rawFcUrl) ? rawFcUrl : "";
+  const hrUrl = isValidNwsGridUrl(rawHrUrl) ? rawHrUrl : "";
 
   const [fcData, hrData]: [any, any] = await Promise.all([
     fcUrl
-      ? fetchWithTimeout(fcUrl, { headers: { "User-Agent": ua } }, 8000)
+      ? fetchWithTimeout(fcUrl, { headers: { "User-Agent": ua }, redirect: "error" }, 8000)
           .then((r) => (r.ok ? r.json() : {}))
           .catch(() => ({}))
       : Promise.resolve({}),
     hrUrl
-      ? fetchWithTimeout(hrUrl, { headers: { "User-Agent": ua } }, 8000)
+      ? fetchWithTimeout(hrUrl, { headers: { "User-Agent": ua }, redirect: "error" }, 8000)
           .then((r) => (r.ok ? r.json() : {}))
           .catch(() => ({}))
       : Promise.resolve({}),
@@ -1594,7 +1823,7 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
   const hrPeriods: any[] = hrData?.properties?.periods || [];
   // Never fabricate fake 60-62°F "Fair" or missing-today responses when NWS fails upstream -> return uncached 503!
   if (periods.length === 0) {
-    return jsonResp({ error: "Upstream NWS forecast feed temporarily empty." }, 503);
+    return { response: jsonResp({ error: "Upstream NWS forecast feed temporarily empty." }, 503), alertsOk: false };
   }
 
   const first = periods[0] || hrPeriods[0];
@@ -1733,7 +1962,7 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
   };
   try {
     const edgeCache = (caches as unknown as { default: Cache }).default;
-    const staleSevReq = new Request(`${url.origin}/__stale/api/severe?day=1`, { method: "GET" });
+    const staleSevReq = new Request(`${STALE_CACHE_ORIGIN}/api/severe?day=1`, { method: "GET" });
     const staleSevHit = await edgeCache.match(staleSevReq);
     if (staleSevHit && staleSevHit.ok) {
       const sevJson: any = await staleSevHit.json();
@@ -1772,7 +2001,7 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
     // Ignore stale severe cache miss
   }
 
-  return jsonResp({
+  const homeResp = jsonResp({
     location: {
       id: hasCoords ? `pt-${lat.toFixed(3)}-${lon.toFixed(3)}` : locId,
       name: cityName,
@@ -1820,6 +2049,7 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
     model_weights: [],
     on_this_day: null,
   });
+  return { response: homeResp, alertsOk };
 }
 
 function buildEdgeLocationsFailover(): Response {

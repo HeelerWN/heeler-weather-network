@@ -9,7 +9,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{any, get, post},
     Json, Router,
 };
 use cache::CacheStore;
@@ -27,8 +27,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
+use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
@@ -342,20 +343,54 @@ impl TrafficState {
 }
 
 /// Ephemeral in-memory salted rate limiter (Zero-Tracker compliant: raw IPs are hashed with
-/// a process-lifetime random salt and NEVER persisted to SQLite or disk).
+/// Per-scope salted ephemeral rate limiter (zero raw IPs persisted to disk; IPv6 normalized to /64).
+/// Isolating maps per scope ensures a `/api/ping` flood can NEVER lock out Web Push subscriptions.
 struct EphemeralRateLimiter {
     salt: [u8; 32],
-    state: std::sync::Mutex<(std::collections::HashMap<([u8; 32], &'static str), Vec<i64>>, i64)>,
+    state: std::sync::Mutex<
+        std::collections::HashMap<&'static str, (std::collections::HashMap<[u8; 32], Vec<i64>>, i64)>,
+    >,
 }
 
 impl EphemeralRateLimiter {
+    const MAX_BUCKETS_PER_SCOPE: usize = 4_096;
+
     fn new() -> Self {
         let mut salt = [0u8; 32];
         use rand_core::{OsRng, RngCore};
         OsRng.fill_bytes(&mut salt);
         Self {
             salt,
-            state: std::sync::Mutex::new((std::collections::HashMap::new(), 0)),
+            state: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn normalize_client_ip(
+        headers: &HeaderMap,
+        peer_ip: IpAddr,
+        origin_secret_valid: bool,
+    ) -> IpAddr {
+        let candidate = if origin_secret_valid {
+            headers
+                .get("x-heeler-client-ip")
+                .or_else(|| headers.get("cf-connecting-ip"))
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        } else if peer_ip.is_loopback() && headers.contains_key("cf-ray") {
+            headers
+                .get("cf-connecting-ip")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        } else {
+            None
+        };
+        match candidate.unwrap_or(peer_ip) {
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+            // Normalize IPv6 clients to their /64 prefix to prevent single-subnet rotation bypass
+            IpAddr::V6(v6) => {
+                let bits = u128::from(v6) & (!0u128 << 64);
+                IpAddr::V6(std::net::Ipv6Addr::from(bits))
+            }
         }
     }
 
@@ -367,41 +402,53 @@ impl EphemeralRateLimiter {
         max_hits: usize,
         window_secs: i64,
     ) -> bool {
-        use sha2::{Digest, Sha256};
-        // Only trust cf-connecting-ip when Cloudflare Tunnel added cf-ray; never trust arbitrary X-Forwarded-For
-        let raw_ip = if headers.contains_key("cf-ray") {
-            headers
-                .get("cf-connecting-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| peer_ip.to_string())
-        } else {
-            peer_ip.to_string()
-        };
+        self.check_and_record_with_trust(headers, peer_ip, false, scope, max_hits, window_secs)
+    }
 
+    fn check_and_record_with_trust(
+        &self,
+        headers: &HeaderMap,
+        peer_ip: IpAddr,
+        origin_secret_valid: bool,
+        scope: &'static str,
+        max_hits: usize,
+        window_secs: i64,
+    ) -> bool {
+        use sha2::{Digest, Sha256};
+        let norm_ip = Self::normalize_client_ip(headers, peer_ip, origin_secret_valid);
         let mut h = Sha256::new();
         h.update(&self.salt);
-        h.update(raw_ip.as_bytes());
+        h.update(scope.as_bytes());
+        h.update(norm_ip.to_string().as_bytes());
         let key: [u8; 32] = h.finalize().into();
 
         let now = Utc::now().timestamp();
-        let Ok(mut guard) = self.state.lock() else {
+        let Ok(mut scopes) = self.state.lock() else {
             return false;
         };
-        let (ref mut map, ref mut last_sweep) = *guard;
-        // Throttle full sweep to at most once every 30s and cap total buckets to prevent O(N)/OOM DoS
-        if map.len() > 8192 && now - *last_sweep >= 30 {
+        let (ref mut map, ref mut last_sweep) = scopes
+            .entry(scope)
+            .or_insert_with(|| (std::collections::HashMap::new(), 0));
+        // Sweep expired buckets using this scope's actual window
+        if map.len() > Self::MAX_BUCKETS_PER_SCOPE / 2 && now - *last_sweep >= 15 {
             map.retain(|_, v| {
-                v.retain(|&t| now - t <= 900);
+                v.retain(|&t| now - t <= window_secs);
                 !v.is_empty()
             });
             *last_sweep = now;
         }
-        if map.len() >= 16_384 && !map.contains_key(&(key, scope)) {
-            return false;
+        // Under capacity pressure, evict the oldest buckets rather than globally locking out new users
+        if map.len() >= Self::MAX_BUCKETS_PER_SCOPE && !map.contains_key(&key) {
+            let mut oldest: Vec<([u8; 32], i64)> = map
+                .iter()
+                .map(|(k, v)| (*k, v.last().copied().unwrap_or(0)))
+                .collect();
+            oldest.sort_by_key(|&(_, t)| t);
+            for (evict_k, _) in oldest.into_iter().take(Self::MAX_BUCKETS_PER_SCOPE / 8) {
+                map.remove(&evict_k);
+            }
         }
-        let hits = map.entry((key, scope)).or_default();
+        let hits = map.entry(key).or_default();
         hits.retain(|&t| now - t <= window_secs);
         if hits.len() >= max_hits {
             return false;
@@ -411,11 +458,178 @@ impl EphemeralRateLimiter {
     }
 }
 
+fn ct_eq_secret(a: &str, b: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
+    let da = Sha256::digest(a.as_bytes());
+    let db = Sha256::digest(b.as_bytes());
+    bool::from(da.ct_eq(&db))
+}
+
 fn is_proxied_request(headers: &HeaderMap) -> bool {
-    headers.contains_key("cf-connecting-ip")
-        || headers.contains_key("x-forwarded-for")
-        || headers.contains_key("x-real-ip")
-        || headers.contains_key("cf-ray")
+    const PROXY_HEADERS: [&str; 10] = [
+        "cf-connecting-ip",
+        "x-forwarded-for",
+        "x-real-ip",
+        "cf-ray",
+        "forwarded",
+        "via",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "true-client-ip",
+        "cf-visitor",
+    ];
+    PROXY_HEADERS.iter().any(|h| headers.contains_key(*h))
+}
+
+fn is_valid_loopback_host(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let host_lc = raw.trim().to_ascii_lowercase();
+    let host_only = if let Some(rest) = host_lc.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_lc.split(':').next().unwrap_or("")
+    };
+    matches!(host_only, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn is_safe_fetch_site(headers: &HeaderMap) -> bool {
+    match headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        None => true,
+        Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "" | "same-origin" | "none"),
+    }
+}
+
+fn extract_admin_token_header(headers: &HeaderMap) -> Option<String> {
+    if let Some(tok) = headers
+        .get("x-heeler-admin-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(tok.to_string());
+    }
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(bearer) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) {
+            let t = bearer.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn has_valid_origin_secret(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(ref expected) = state.origin_shared_secret else {
+        return false;
+    };
+    headers
+        .get("x-heeler-origin-secret")
+        .and_then(|v| v.to_str().ok())
+        .map(|got| ct_eq_secret(got.trim(), expected))
+        .unwrap_or(false)
+}
+
+fn is_authorized_local_admin(state: &AppState, peer_ip: IpAddr, headers: &HeaderMap) -> bool {
+    if !peer_ip.is_loopback()
+        || is_proxied_request(headers)
+        || headers.contains_key(header::ORIGIN)
+        || !is_valid_loopback_host(headers)
+        || !is_safe_fetch_site(headers)
+    {
+        return false;
+    }
+    match extract_admin_token_header(headers) {
+        Some(got) => ct_eq_secret(&got, &state.admin_token),
+        None => false,
+    }
+}
+
+fn load_or_create_admin_token(data_dir: &str) -> String {
+    if let Ok(env_tok) = std::env::var("HEELER_ADMIN_TOKEN") {
+        let trimmed = env_tok.trim();
+        if trimmed.len() >= 24 {
+            return trimmed.to_string();
+        }
+    }
+    let token_path = std::env::var("HOME")
+        .map(|h| PathBuf::from(h).join(".config").join("heeler-weather").join("admin.token"))
+        .unwrap_or_else(|_| PathBuf::from(data_dir).join(".admin_token"));
+    if let Ok(existing) = std::fs::read_to_string(&token_path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 32 {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
+            }
+            return trimmed.to_string();
+        }
+    }
+    let mut raw = [0u8; 32];
+    use rand_core::{OsRng, RngCore};
+    OsRng.fill_bytes(&mut raw);
+    let hex_tok: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
+    if let Some(parent) = token_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&token_path)
+        {
+            let _ = writeln!(f, "{}", hex_tok);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::write(&token_path, format!("{}\n", hex_tok));
+    }
+    hex_tok
+}
+
+/// Optional origin authentication guard: once `HEELER_ORIGIN_SHARED_SECRET` is configured,
+/// every proxied request MUST present a matching `X-Heeler-Origin-Secret` header.
+async fn origin_auth_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if let Some(ref expected) = state.origin_shared_secret {
+        let headers = req.headers();
+        if is_proxied_request(headers) {
+            let valid = headers
+                .get("x-heeler-origin-secret")
+                .and_then(|v| v.to_str().ok())
+                .map(|got| ct_eq_secret(got.trim(), expected))
+                .unwrap_or(false);
+            if !valid {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "Forbidden" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    next.run(req).await
 }
 
 /// RAII guard that guarantees background SWR inflight keys are always released even on panic.
@@ -432,9 +646,29 @@ impl Drop for InflightGuard {
     }
 }
 
-/// Zero-allocation static security headers middleware applied to all backend responses.
+const ORIGIN_HTML_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.tile.openstreetmap.org https://tile.openstreetmap.org https://mesonet.agron.iastate.edu https://mapservices.weather.noaa.gov https://services.swpc.noaa.gov; connect-src 'self' https://heelerwn.com https://www.heelerwn.com http://127.0.0.1:8000 http://localhost:8000; font-src 'self' data:; worker-src 'self'; manifest-src 'self'; form-action 'self' https://www.paypal.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+/// Zero-allocation static security headers middleware applied to ALL responses (API + HTML + /sw.js + assets).
 async fn security_headers_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
+    let is_https = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+        || req
+            .headers()
+            .get("cf-visitor")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.contains("\"https\""))
+            .unwrap_or(false);
     let mut resp = next.run(req).await;
+    let is_html = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_ascii_lowercase().starts_with("text/html"))
+        .unwrap_or(false);
     let headers = resp.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -449,6 +683,20 @@ async fn security_headers_middleware(req: Request<axum::body::Body>, next: Next)
         header::HeaderName::from_static("permissions-policy"),
         HeaderValue::from_static("geolocation=(self), camera=(), microphone=(), payment=(), usb=()"),
     );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(if is_html {
+            ORIGIN_HTML_CSP
+        } else {
+            "default-src 'none'; frame-ancestors 'none'"
+        }),
+    );
+    if is_https {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains; preload"),
+        );
+    }
     resp
 }
 
@@ -465,8 +713,12 @@ struct AppState {
     rate_limiter: EphemeralRateLimiter,
     radar_sem: Arc<tokio::sync::Semaphore>,
     swr_sem: Arc<tokio::sync::Semaphore>,
+    home_cold_sem: Arc<tokio::sync::Semaphore>,
     home_inflight: std::sync::Mutex<std::collections::HashSet<String>>,
     domain_geojson_bytes: Bytes,
+    admin_token: String,
+    origin_shared_secret: Option<String>,
+    ollama_health_cache: RwLock<(i64, bool, Vec<String>)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -696,6 +948,11 @@ async fn main() -> anyhow::Result<()> {
 
     let initial_traffic = TrafficState::load_from_cache(&cache, Utc::now().timestamp());
     let initial_verif_run = cache.latest_verification_timestamp();
+    let admin_token = load_or_create_admin_token(&cfg.data_dir);
+    let origin_shared_secret = std::env::var("HEELER_ORIGIN_SHARED_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 24);
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         http,
@@ -709,8 +966,12 @@ async fn main() -> anyhow::Result<()> {
         rate_limiter: EphemeralRateLimiter::new(),
         radar_sem: Arc::new(tokio::sync::Semaphore::new(12)),
         swr_sem: Arc::new(tokio::sync::Semaphore::new(12)),
+        home_cold_sem: Arc::new(tokio::sync::Semaphore::new(6)),
         home_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
         domain_geojson_bytes,
+        admin_token,
+        origin_shared_secret,
+        ollama_health_cache: RwLock::new((0, false, Vec::new())),
     });
 
     // Spawn 100% autonomous background scheduler (zero manual tasks required)
@@ -720,10 +981,32 @@ async fn main() -> anyhow::Result<()> {
     // Spawn 90-second Web Push severe weather alert dispatcher (0 overhead when 0 subscribers)
     spawn_push_alert_dispatcher(Arc::clone(&state));
 
-    let cors = CorsLayer::new()
+    let public_get_cors = CorsLayer::new()
         .allow_origin(Any)
-        .allow_methods(Any)
+        .allow_methods([axum::http::Method::GET, axum::http::Method::HEAD, axum::http::Method::OPTIONS])
         .allow_headers(Any);
+    let allowed_post_origins = AllowOrigin::list([
+        HeaderValue::from_static("https://heelerwn.com"),
+        HeaderValue::from_static("https://www.heelerwn.com"),
+        HeaderValue::from_static("tauri://localhost"),
+        HeaderValue::from_static("http://tauri.localhost"),
+        HeaderValue::from_static("https://tauri.localhost"),
+        HeaderValue::from_static("http://127.0.0.1:8000"),
+        HeaderValue::from_static("http://localhost:8000"),
+        HeaderValue::from_static("http://localhost:5173"),
+    ]);
+    let restricted_post_cors = CorsLayer::new()
+        .allow_origin(allowed_post_origins)
+        .allow_methods([axum::http::Method::GET, axum::http::Method::POST, axum::http::Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE]);
+
+    let post_routes = Router::new()
+        .route("/api/feedback", post(feedback_submit_handler))
+        .route("/api/ping", post(ping_handler))
+        .route("/api/push/subscribe", post(push_subscribe_handler))
+        .route("/api/push/unsubscribe", post(push_unsubscribe_handler))
+        .route("/api/push/test", post(push_test_handler))
+        .layer(restricted_post_cors);
 
     let mut app = Router::new()
         .route("/api/health", get(health_handler))
@@ -769,29 +1052,17 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/verification/storms", get(storm_verification_handler))
         .route("/api/about", get(about_handler))
         .route("/api/snapshot", get(snapshot_handler))
-        .route("/api/feedback", post(feedback_submit_handler))
-        .route("/api/ping", post(ping_handler))
         .route("/api/push/vapid-key", get(push_vapid_key_handler))
-        .route("/api/push/subscribe", post(push_subscribe_handler))
-        .route("/api/push/unsubscribe", post(push_unsubscribe_handler))
-        .route("/api/push/test", post(push_test_handler))
-        .layer(cors)
-        // Local-only admin routes sit OUTSIDE wildcard CORS so browser pages cannot read PII cross-origin
+        .layer(public_get_cors)
+        .merge(post_routes)
+        // Local-only admin routes sit OUTSIDE CORS so browser pages cannot read PII cross-origin
         .route("/api/admin/feedback", get(admin_feedback_list_handler))
         .route("/api/admin/traffic", get(admin_traffic_handler))
-        .layer(DefaultBodyLimit::max(16 * 1024))
-        .layer(middleware::from_fn(security_headers_middleware))
-        .layer(
-            TraceLayer::new_for_http().make_span_with(|req: &Request<axum::body::Body>| {
-                // Zero-Tracker log hygiene: omit query strings (coordinates/towns) from HTTP trace spans
-                tracing::info_span!(
-                    "http_request",
-                    method = %req.method(),
-                    path = %req.uri().path()
-                )
-            }),
-        )
-        .with_state(state);
+        // Ensure unmapped /api/* routes return JSON 404 instead of SPA index.html
+        .route(
+            "/api/{*rest}",
+            any(|| async { (StatusCode::NOT_FOUND, Json(json!({ "error": "Not Found" }))) }),
+        );
 
     // Serve built React frontend directly from Rust when frontend/dist exists (single autonomous server!)
     let frontend_dir = std::env::var("HEELER_FRONTEND_DIR")
@@ -828,8 +1099,30 @@ async fn main() -> anyhow::Result<()> {
         info!("Frontend dist not found at {:?}; running API-only mode", frontend_dir);
     }
 
-    // Apply gzip compression across BOTH /api/* and static frontend assets (JS/CSS/HTML)
-    let app = app.layer(CompressionLayer::new());
+    // Apply body limit, timeout, origin auth, security headers, tracing, and gzip across BOTH /api/* and ALL static HTML/JS/CSS//sw.js routes!
+    let app = app
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(60),
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            origin_auth_middleware,
+        ))
+        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &Request<axum::body::Body>| {
+                // Zero-Tracker log hygiene: omit query strings (coordinates/towns) from HTTP trace spans
+                tracing::info_span!(
+                    "http_request",
+                    method = %req.method(),
+                    path = %req.uri().path()
+                )
+            }),
+        )
+        .layer(CompressionLayer::new())
+        .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&cfg.bind_addr).await?;
     info!(
@@ -1379,9 +1672,22 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
     });
 }
 
+async fn get_cached_ollama_health(state: &AppState) -> (bool, Vec<String>) {
+    let now = Utc::now().timestamp();
+    if let Ok(g) = state.ollama_health_cache.read() {
+        if g.0 > 0 && now - g.0 <= 15 {
+            return (g.1, g.2.clone());
+        }
+    }
+    let (online, models) = services::ai_analyst::check_ollama_health(&state.http, &state.cfg).await;
+    if let Ok(mut g) = state.ollama_health_cache.write() {
+        *g = (now, online, models.clone());
+    }
+    (online, models)
+}
+
 async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let (ollama_online, models) =
-        services::ai_analyst::check_ollama_health(&state.http, &state.cfg).await;
+    let (ollama_online, models) = get_cached_ollama_health(&state).await;
     let last_refresh = state.last_auto_refresh.read().ok().and_then(|g| g.clone());
     Json(json!({
         "status": "ok",
@@ -1424,7 +1730,7 @@ async fn alerts_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
             warn!("GET /api/alerts returning 502 Bad Gateway (no stale cache available): {}", e);
             (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("NWS alerts fetch failed: {}", e)})),
+                Json(json!({"error": "NWS alerts are temporarily unavailable."})),
             )
         }
     }
@@ -1448,7 +1754,7 @@ async fn storm_reports_handler(State(state): State<Arc<AppState>>) -> impl IntoR
             warn!("GET /api/storm-reports returning 502 Bad Gateway (no stale cache available): {}", e);
             (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("SPC storm reports fetch failed: {}", e)})),
+                Json(json!({"error": "SPC storm reports are temporarily unavailable."})),
             )
         }
     }
@@ -1472,7 +1778,7 @@ async fn rivers_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
             warn!("GET /api/rivers returning 502 Bad Gateway (no stale cache available): {}", e);
             (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("NOAA NWPS river gauges fetch failed: {}", e)})),
+                Json(json!({"error": "NOAA NWPS river gauges are temporarily unavailable."})),
             )
         }
     }
@@ -1493,7 +1799,7 @@ async fn aqi_handler(
             );
             (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("Air quality fetch failed: {}", e)})),
+                Json(json!({"error": "Air quality feed is temporarily unavailable."})),
             )
         }
     }
@@ -1537,13 +1843,14 @@ async fn domain_geojson_handler(State(state): State<Arc<AppState>>) -> impl Into
 
 async fn home_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<HomeQuery>,
 ) -> impl IntoResponse {
-    // Only allow cache-bypass / failover simulation from local non-proxied debugging calls
-    let is_local = !is_proxied_request(&headers);
-    let allow_force_refresh = is_local && q.force_refresh;
-    let allow_simulate_down = is_local && q.simulate_ai_down;
+    // Only allow cache-bypass / failover simulation from authenticated local loopback admin calls
+    let is_local_admin = is_authorized_local_admin(&state, peer.ip(), &headers);
+    let allow_force_refresh = is_local_admin && q.force_refresh;
+    let allow_simulate_down = is_local_admin && q.simulate_ai_down;
 
     // Resolve either arbitrary clicked/searched (lat, lon) or named hub ID.
     // Keep trusted NWS name/county during AI briefing & shared cache write (prevents prompt/cache poisoning),
@@ -1664,6 +1971,41 @@ async fn home_handler(
         }
     }
 
+    // Throttle & bound uncached arbitrary-coordinate cold builds (prevents grid-key DoS against NWS/Ollama/SQLite)
+    if loc.id.starts_with("pt-")
+        && !state.rate_limiter.check_and_record_with_trust(
+            &headers,
+            peer.ip(),
+            has_valid_origin_secret(&state, &headers),
+            "home_cold",
+            30,
+            60,
+        )
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": "Too many custom-point forecast requests. Please wait a moment."})),
+        );
+    }
+    let cold_permit = match Arc::clone(&state.home_cold_sem).try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            if let Some(mut stale) = state.cache.get_stale::<HomeResponse>(&cache_key) {
+                stale.location.name = req_name;
+                stale.location.county = req_county;
+                stale.location.lat = req_lat;
+                stale.location.lon = req_lon;
+                refresh_live_current_conditions(&state, &mut stale).await;
+                stale.nwp_nowcast_base = None;
+                return (StatusCode::OK, Json(json!(stale)));
+            }
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "Forecast engine is temporarily busy. Please retry in a few seconds."})),
+            );
+        }
+    };
+
     // Run cold builds inside a detached task so even if a mobile user taps Refresh mid-load,
     // the forecast finishes writing to SQLite and the immediate retry returns in ~0.25s!
     let base_ttl = if allow_simulate_down { 300 } else { 3600 };
@@ -1671,6 +2013,7 @@ async fn home_handler(
     let build_key = cache_key.clone();
     let build_loc = loc.clone();
     let build_handle = tokio::spawn(async move {
+        let _permit = cold_permit;
         let res = build_home_forecast(&build_state, build_loc, allow_simulate_down).await;
         if let Ok(ref resp) = res {
             let eff_ttl = if allow_simulate_down {
@@ -1913,7 +2256,7 @@ async fn resolve_live_obs_for_location(
                 let mtx = MESH_TOPO_CACHE.get_or_init(|| {
                     std::sync::Mutex::new((0, 0, std::collections::HashMap::new(), None))
                 });
-                let mut guard = mtx.lock().unwrap();
+                let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
                 if now_ts - guard.0 <= 290 && guard.1 == stations.len() && !guard.2.is_empty() {
                     (guard.2.clone(), guard.3.clone())
                 } else {
@@ -3116,16 +3459,18 @@ async fn build_home_forecast(
                         ai_briefing.special_events = home_resp.today.special_events.clone();
                     }
 
-                    state.cache.archive_forecast(
-                        &loc.id,
-                        &home_resp.today.date,
-                        "heeler_ai",
-                        home_resp.today.high_min_f,
-                        home_resp.today.high_max_f,
-                        home_resp.today.low_min_f,
-                        home_resp.today.low_max_f,
-                        home_resp.today.precip_chance_pct,
-                    );
+                    if !loc.id.starts_with("pt-") {
+                        state.cache.archive_forecast(
+                            &loc.id,
+                            &home_resp.today.date,
+                            "heeler_ai",
+                            home_resp.today.high_min_f,
+                            home_resp.today.high_max_f,
+                            home_resp.today.low_min_f,
+                            home_resp.today.low_max_f,
+                            home_resp.today.precip_chance_pct,
+                        );
+                    }
                     // Interval bounds & sky predictors for closed-loop ACI are logged strictly in verification.rs
                     // alongside the fair 6-hourly p50 forecast so point + [p10, p90] bounds never desync!
 
@@ -3298,10 +3643,12 @@ async fn build_home_forecast(
 
 async fn precip_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<PrecipQuery>,
 ) -> impl IntoResponse {
-    let allow_simulate_down = !is_proxied_request(&headers) && q.simulate_ai_down;
+    let allow_simulate_down =
+        is_authorized_local_admin(&state, peer.ip(), &headers) && q.simulate_ai_down;
     let tf = match q.timeframe.as_deref() {
         Some("3d") => "3d",
         Some("7d") => "7d",
@@ -3658,10 +4005,12 @@ async fn build_precip_response(
 
 async fn severe_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<SevereQuery>,
 ) -> impl IntoResponse {
-    let allow_simulate_down = !is_proxied_request(&headers) && q.simulate_ai_down;
+    let allow_simulate_down =
+        is_authorized_local_admin(&state, peer.ip(), &headers) && q.simulate_ai_down;
     let day = q.day.unwrap_or(1).clamp(1, 3);
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
     let d1_base = resolve_spc_day1_base_date(&state).await;
@@ -3764,10 +4113,12 @@ async fn severe_handler(
 
 async fn severe_extended_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<SevereQuery>,
 ) -> impl IntoResponse {
-    let allow_simulate_down = !is_proxied_request(&headers) && q.simulate_ai_down;
+    let allow_simulate_down =
+        is_authorized_local_admin(&state, peer.ip(), &headers) && q.simulate_ai_down;
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
     let d1_iso = resolve_spc_day1_base_date(&state)
         .await
@@ -5207,10 +5558,12 @@ async fn build_severe_extended_response(
 
 async fn long_range_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<HomeQuery>,
 ) -> impl IntoResponse {
-    let allow_simulate_down = !is_proxied_request(&headers) && q.simulate_ai_down;
+    let allow_simulate_down =
+        is_authorized_local_admin(&state, peer.ip(), &headers) && q.simulate_ai_down;
     // Keep trusted NWS-resolved name/county during AI briefing & shared cache write (prevents prompt/cache poisoning),
     // and overlay caller-requested sanitized town label ONLY on the returned response.
     let (loc, req_name, req_county, req_lat, req_lon) = if let (Some(lat), Some(lon)) = (q.lat, q.lon) {
@@ -5298,6 +5651,22 @@ async fn long_range_handler(
         }
     }
 
+    if loc.id.starts_with("pt-")
+        && !state.rate_limiter.check_and_record_with_trust(
+            &headers,
+            peer.ip(),
+            has_valid_origin_secret(&state, &headers),
+            "lr_cold",
+            15,
+            60,
+        )
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": "Too many custom-point long-range requests. Please wait a moment."})),
+        );
+    }
+
     match services::long_range::build_long_range_outlook(
         &state.http,
         &state.cfg,
@@ -5338,10 +5707,12 @@ async fn long_range_handler(
 
 async fn long_range_seasonal_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<HomeQuery>,
 ) -> impl IntoResponse {
-    let allow_simulate_down = !is_proxied_request(&headers) && q.simulate_ai_down;
+    let allow_simulate_down =
+        is_authorized_local_admin(&state, peer.ip(), &headers) && q.simulate_ai_down;
     let stale_key = "seasonal_latest:v2";
 
     // Stale-While-Revalidate (<36h): return instant cached 1-Month & 3-Month outlook (only if real ensemble members are present),
@@ -7421,7 +7792,7 @@ async fn probsevere_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
         Ok(snap) => (StatusCode::OK, Json(json!(snap))),
         Err(e) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": format!("NOAA ProbSevere v3 unavailable: {}", e)})),
+            Json(json!({"error": "NOAA ProbSevere v3 is temporarily unavailable."})),
         ),
     }
 }
@@ -7441,7 +7812,7 @@ async fn refs_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         Ok(snap) => (StatusCode::OK, Json(json!(snap))),
         Err(e) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": format!("NOAA REFS 3km unavailable: {}", e)})),
+            Json(json!({"error": "NOAA REFS 3km is temporarily unavailable."})),
         ),
     }
 }
@@ -7461,7 +7832,7 @@ async fn drought_handler(State(state): State<Arc<AppState>>) -> impl IntoRespons
             }
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": format!("USDM drought feed error: {}", e)})),
+                Json(json!({"error": "USDM drought feed is temporarily unavailable."})),
             )
         }
     }
@@ -7488,7 +7859,7 @@ async fn wildfire_handler(State(state): State<Arc<AppState>>) -> impl IntoRespon
             }
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": format!("Arkansas Forestry feed error: {}", e)})),
+                Json(json!({"error": "Arkansas Forestry feed is temporarily unavailable."})),
             )
         }
     }
@@ -7504,12 +7875,13 @@ struct SpaceWeatherQuery {
 
 async fn space_weather_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<SpaceWeatherQuery>,
 ) -> impl IntoResponse {
-    let is_local = !is_proxied_request(&headers);
-    let allow_simulate_down = is_local && q.simulate_ai_down;
-    let allow_force_refresh = is_local && q.force_refresh;
+    let is_local_admin = is_authorized_local_admin(&state, peer.ip(), &headers);
+    let allow_simulate_down = is_local_admin && q.simulate_ai_down;
+    let allow_force_refresh = is_local_admin && q.force_refresh;
     let cache_key = if allow_simulate_down {
         "space_weather:v1:noai"
     } else {
@@ -7568,7 +7940,7 @@ async fn goes_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             warn!("GET /api/goes failed: {}", e);
             (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": format!("GOES-19 satellite feed unavailable: {}", e) })),
+                Json(json!({ "error": "GOES-19 satellite feed is temporarily unavailable." })),
             )
                 .into_response()
         }
@@ -7733,7 +8105,7 @@ async fn radar_scans_handler(
             warn!("GET /api/radar/scans?site={} returning 502 Bad Gateway: {}", site, e);
             (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("Live NEXRAD scan list failed: {}", e)})),
+                Json(json!({"error": "Live NEXRAD scan list is temporarily unavailable."})),
             )
         }
     }
@@ -7741,6 +8113,8 @@ async fn radar_scans_handler(
 
 async fn radar_sweep_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<RadarSweepQuery>,
 ) -> impl IntoResponse {
     let raw_site = q.site.unwrap_or_else(|| "KLZK".into());
@@ -7793,6 +8167,20 @@ async fn radar_sweep_handler(
         return (StatusCode::OK, Json(cached));
     }
 
+    if !state.rate_limiter.check_and_record_with_trust(
+        &headers,
+        peer.ip(),
+        has_valid_origin_secret(&state, &headers),
+        "radar_sweep",
+        20,
+        60,
+    ) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": "Too many radar render requests. Please wait a moment."})),
+        );
+    }
+
     let _permit = state.radar_sem.acquire().await;
     // Re-check cache after acquiring semaphore in case an identical concurrent request just completed
     if let Some(cached) = state.cache.get_fresh::<Value>(&cache_key) {
@@ -7821,10 +8209,36 @@ async fn radar_sweep_handler(
             );
             (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("Live NEXRAD render failed: {}", e)})),
+                Json(json!({"error": "Live NEXRAD sweep render failed. Please retry shortly."})),
             )
         }
     }
+}
+
+async fn read_safe_png_in_dir(root: &std::path::Path, filename: &str) -> std::io::Result<Vec<u8>> {
+    let dir_meta = tokio::fs::symlink_metadata(root).await?;
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe cache dir"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Require non-group/world-writable dir to block /dev/shm symlink/drop-in attacks
+        if dir_meta.mode() & 0o022 != 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "insecure dir mode"));
+        }
+    }
+    let candidate = root.join(filename);
+    let f_meta = tokio::fs::symlink_metadata(&candidate).await?;
+    if f_meta.file_type().is_symlink() || !f_meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "refusing symlink"));
+    }
+    let canon_root = tokio::fs::canonicalize(root).await?;
+    let canon_file = tokio::fs::canonicalize(&candidate).await?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "path escaped root"));
+    }
+    tokio::fs::read(&canon_file).await
 }
 
 async fn radar_image_handler(
@@ -7834,17 +8248,25 @@ async fn radar_image_handler(
     if !services::radar::is_safe_png_filename(&filename) {
         return (StatusCode::BAD_REQUEST, "Invalid radar image name").into_response();
     }
-    // Check volatile /dev/shm RAM disk FIRST (zero NVMe read latency for radar/GOES/nowcast PNGs),
-    // falling back seamlessly to persistent <data_dir>/radar_cache/images (e.g. REFS PNGs or cold boot).
-    let shm_path = PathBuf::from("/dev/shm/heeler-radar-cache/images").join(&filename);
-    let disk_path = PathBuf::from(&state.cfg.data_dir)
-        .join("radar_cache")
-        .join("images")
-        .join(&filename);
-    let read_res = match tokio::fs::read(&shm_path).await {
-        Ok(b) => Ok(b),
-        Err(_) => tokio::fs::read(&disk_path).await,
-    };
+    // Check user-private $XDG_RUNTIME_DIR tmpfs FIRST, then mode-verified /dev/shm fallback,
+    // then persistent <data_dir>/radar_cache/images (refusing symlinks & path escapes everywhere).
+    let mut read_res: std::io::Result<Vec<u8>> = Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        let xdg_dir = PathBuf::from(xdg).join("heeler-radar-cache").join("images");
+        if let Ok(b) = read_safe_png_in_dir(&xdg_dir, &filename).await {
+            read_res = Ok(b);
+        }
+    }
+    if read_res.is_err() {
+        let shm_dir = PathBuf::from("/dev/shm/heeler-radar-cache/images");
+        if let Ok(b) = read_safe_png_in_dir(&shm_dir, &filename).await {
+            read_res = Ok(b);
+        }
+    }
+    if read_res.is_err() {
+        let disk_dir = PathBuf::from(&state.cfg.data_dir).join("radar_cache").join("images");
+        read_res = read_safe_png_in_dir(&disk_dir, &filename).await;
+    }
     match read_res {
         Ok(bytes) => (
             StatusCode::OK,
@@ -7859,7 +8281,11 @@ async fn radar_image_handler(
     }
 }
 
-async fn verification_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn get_cached_scorecard(state: &AppState) -> models::VerificationScorecard {
+    const KEY: &str = "verification_scorecard_api:v1";
+    if let Some(cached) = state.cache.get_fresh::<models::VerificationScorecard>(KEY) {
+        return cached;
+    }
     let last_ver_run = state
         .last_verification_run
         .read()
@@ -7870,26 +8296,27 @@ async fn verification_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
         services::verification::VERIFICATION_HUB_IDS.len(),
         last_ver_run,
     );
-    Json(scorecard)
+    state.cache.set(KEY, &scorecard, 300);
+    scorecard
+}
+
+async fn verification_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(get_cached_scorecard(&state).await)
 }
 
 async fn storm_verification_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.cache.compute_storm_verification_scorecard(60))
+    const KEY: &str = "storm_verification_api:v1";
+    if let Some(cached) = state.cache.get_fresh::<Value>(KEY) {
+        return Json(cached);
+    }
+    let val = json!(state.cache.compute_storm_verification_scorecard(60));
+    state.cache.set(KEY, &val, 300);
+    Json(val)
 }
 
 async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let (ollama_online, active_models) =
-        services::ai_analyst::check_ollama_health(&state.http, &state.cfg).await;
-    let last_ver_run = state
-        .last_verification_run
-        .read()
-        .ok()
-        .and_then(|g| g.clone());
-    let scorecard = state.cache.compute_verification_scorecard(
-        30,
-        services::verification::VERIFICATION_HUB_IDS.len(),
-        last_ver_run,
-    );
+    let (ollama_online, active_models) = get_cached_ollama_health(&state).await;
+    let scorecard = get_cached_scorecard(&state).await;
     Json(AboutResponse {
         project_name: "Heeler Weather Network".into(),
         domain_description: "Independent AI-calibrated probabilistic forecasting for Arkansas plus a 20-mile active border warning buffer, backed by a 100–125 mile 360° forecast model anchor ring (MO, TN, MS, LA, TX, OK).".into(),
@@ -7924,8 +8351,7 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
 }
 
 async fn snapshot_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let (ollama_online, _) =
-        services::ai_analyst::check_ollama_health(&state.http, &state.cfg).await;
+    let (ollama_online, _) = get_cached_ollama_health(&state).await;
     let last_refresh = state.last_auto_refresh.read().ok().and_then(|g| g.clone());
     Json(json!({
         "generated_at": Utc::now().to_rfc3339(),
@@ -7986,7 +8412,14 @@ async fn feedback_submit_handler(
     };
 
     // Zero-Tracker compliant rate limit: max 5 feedback submissions per 15 min via salted in-memory hash
-    if !state.rate_limiter.check_and_record(&headers, peer.ip(), "feedback", 5, 900) {
+    if !state.rate_limiter.check_and_record_with_trust(
+        &headers,
+        peer.ip(),
+        has_valid_origin_secret(&state, &headers),
+        "feedback",
+        5,
+        900,
+    ) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({
@@ -8047,11 +8480,11 @@ async fn admin_feedback_list_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // Strict local-only guard: require true loopback socket peer AND reject any proxied/cross-origin request
-    if !peer.ip().is_loopback() || is_proxied_request(&headers) || headers.contains_key(header::ORIGIN) {
+    // Strict authenticated local-only guard: loopback peer, non-proxied, loopback Host, safe Sec-Fetch-Site, AND constant-time admin token
+    if !is_authorized_local_admin(&state, peer.ip(), &headers) {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "Localhost access only" })),
+            Json(json!({ "error": "Localhost admin token required" })),
         );
     }
     let items = state.cache.list_recent_feedback(100);
@@ -8071,7 +8504,14 @@ async fn ping_handler(
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
     // Rate-limit anonymous pings (120/min per salted IP) to prevent synthetic traffic floods
-    if !state.rate_limiter.check_and_record(&headers, peer.ip(), "ping", 120, 60) {
+    if !state.rate_limiter.check_and_record_with_trust(
+        &headers,
+        peer.ip(),
+        has_valid_origin_secret(&state, &headers),
+        "ping",
+        120,
+        60,
+    ) {
         return StatusCode::NO_CONTENT;
     }
     // Accept both application/json (fetch) and text/plain (navigator.sendBeacon on tab close)
@@ -8123,11 +8563,11 @@ async fn admin_traffic_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // Strict local-only guard: require true loopback socket peer AND reject any proxied/cross-origin request
-    if !peer.ip().is_loopback() || is_proxied_request(&headers) || headers.contains_key(header::ORIGIN) {
+    // Strict authenticated local-only guard: loopback peer, non-proxied, loopback Host, safe Sec-Fetch-Site, AND constant-time admin token
+    if !is_authorized_local_admin(&state, peer.ip(), &headers) {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "Localhost access only" })),
+            Json(json!({ "error": "Localhost admin token required" })),
         );
     }
     let recent_days = state.cache.list_recent_traffic_days(7);
@@ -8155,7 +8595,14 @@ async fn push_subscribe_handler(
     headers: HeaderMap,
     Json(payload): Json<PushSubscribePayload>,
 ) -> impl IntoResponse {
-    if !state.rate_limiter.check_and_record(&headers, peer.ip(), "push_sub", 15, 900) {
+    if !state.rate_limiter.check_and_record_with_trust(
+        &headers,
+        peer.ip(),
+        has_valid_origin_secret(&state, &headers),
+        "push_sub",
+        15,
+        900,
+    ) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({ "ok": false, "error": "Too many subscription updates. Please wait a few minutes." })),
@@ -8259,7 +8706,14 @@ async fn push_unsubscribe_handler(
     headers: HeaderMap,
     Json(payload): Json<PushEndpointPayload>,
 ) -> impl IntoResponse {
-    if !state.rate_limiter.check_and_record(&headers, peer.ip(), "push_unsub", 20, 900) {
+    if !state.rate_limiter.check_and_record_with_trust(
+        &headers,
+        peer.ip(),
+        has_valid_origin_secret(&state, &headers),
+        "push_unsub",
+        20,
+        900,
+    ) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({ "ok": false, "error": "Too many unsubscribe requests. Please wait a moment." })),
@@ -8275,7 +8729,14 @@ async fn push_test_handler(
     headers: HeaderMap,
     Json(payload): Json<PushEndpointPayload>,
 ) -> impl IntoResponse {
-    if !state.rate_limiter.check_and_record(&headers, peer.ip(), "push_test", 5, 900) {
+    if !state.rate_limiter.check_and_record_with_trust(
+        &headers,
+        peer.ip(),
+        has_valid_origin_secret(&state, &headers),
+        "push_test",
+        5,
+        900,
+    ) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({ "ok": false, "error": "Please wait a few minutes before sending another test alert." })),
@@ -9642,5 +10103,73 @@ mod tests {
         assert!(matches!(w2e[0], Some(20) | Some(21))); // Fort Smith ~8-9 PM
         assert!(matches!(w2e[1], Some(0) | Some(1))); // Little Rock ~12-1 AM
         assert!(matches!(w2e[2], Some(3) | Some(4))); // Forrest City ~3-4 AM
+    }
+
+    #[test]
+    fn security_helpers_block_proxy_headers_rebinding_and_cross_scope_dos() {
+        // 1. Constant-time secret equality
+        assert!(ct_eq_secret("super-secret-token-123456", "super-secret-token-123456"));
+        assert!(!ct_eq_secret("super-secret-token-123456", "super-secret-token-123457"));
+        assert!(!ct_eq_secret("short", "longer-secret"));
+
+        // 2. Expanded proxy detection catches RFC 7239 Forwarded, Via, X-Forwarded-Host, CF-Visitor
+        for hdr in [
+            "cf-connecting-ip",
+            "x-forwarded-for",
+            "x-real-ip",
+            "cf-ray",
+            "forwarded",
+            "via",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "true-client-ip",
+            "cf-visitor",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::HeaderName::from_static(hdr),
+                HeaderValue::from_static("1.2.3.4"),
+            );
+            assert!(is_proxied_request(&h), "Expected {} to trigger is_proxied_request", hdr);
+        }
+
+        // 3. Loopback Host validation rejects DNS-rebinding hostnames
+        let mut ok_host = HeaderMap::new();
+        ok_host.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8000"));
+        assert!(is_valid_loopback_host(&ok_host));
+        let mut bad_host = HeaderMap::new();
+        bad_host.insert(header::HOST, HeaderValue::from_static("evil.example:8000"));
+        assert!(!is_valid_loopback_host(&bad_host));
+
+        // 4. Per-scope rate limiter isolation: exhausting "ping" does NOT block "push_sub"
+        let rl = EphemeralRateLimiter::new();
+        let peer: IpAddr = "203.0.113.10".parse().unwrap();
+        let empty = HeaderMap::new();
+        assert!(rl.check_and_record(&empty, peer, "ping", 2, 60));
+        assert!(rl.check_and_record(&empty, peer, "ping", 2, 60));
+        assert!(!rl.check_and_record(&empty, peer, "ping", 2, 60));
+        assert!(rl.check_and_record(&empty, peer, "push_sub", 2, 900));
+
+        // 5. Spoofed cf-connecting-ip from non-loopback peer without valid origin secret is ignored
+        let mut spoof = HeaderMap::new();
+        spoof.insert("cf-ray", HeaderValue::from_static("fake-ray"));
+        spoof.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.77"));
+        let resolved = EphemeralRateLimiter::normalize_client_ip(&spoof, peer, false);
+        assert_eq!(resolved, peer);
+
+        // 6. Strict radar scan_key rejects old dates and malformed basenames
+        let today_str = Utc::now().format("%Y/%m/%d").to_string();
+        let valid_key = format!("unidata-nexrad-level2/{}/KLZK/KLZK20261224_000000_V06", today_str);
+        assert!(services::radar::validate_scan_key("KLZK", &valid_key).is_ok());
+        assert!(services::radar::validate_scan_key(
+            "KLZK",
+            "unidata-nexrad-level2/2020/01/01/KLZK/KLZK20200101_000000_V06"
+        )
+        .is_err());
+        assert!(services::radar::validate_scan_key(
+            "KLZK",
+            &format!("unidata-nexrad-level2/{}/KLZK/NOTSITE_123", today_str)
+        )
+        .is_err());
     }
 }

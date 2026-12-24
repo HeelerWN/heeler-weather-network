@@ -3,11 +3,12 @@ mod monitor;
 mod updater;
 
 use config::{is_allowed_server_url, AlertScope, DesktopConfig, DEFAULT_SERVER_URL, LOCAL_DEV_SERVER_URL};
-use monitor::{spawn_background_monitor, MonitorRuntime};
+use monitor::{sanitize_notification_text, spawn_background_monitor, MonitorRuntime};
 use updater::{check_latest_release, open_release_url, DesktopUpdateInfo, RELEASES_PAGE_URL};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use tauri::{
     image::Image,
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
@@ -18,6 +19,30 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::Notify;
 
+fn allow_cooldown(slot: &Mutex<Option<Instant>>, secs: u64) -> bool {
+    let Ok(mut guard) = slot.lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    if let Some(prev) = *guard {
+        if now.duration_since(prev) < Duration::from_secs(secs) {
+            return false;
+        }
+    }
+    *guard = Some(now);
+    true
+}
+
+fn clean_place_str(raw: &str) -> String {
+    sanitize_notification_text(raw.trim())
+        .replace('\n', " ")
+        .chars()
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 struct SharedDesktopState {
     config: Arc<RwLock<DesktopConfig>>,
     config_dir: PathBuf,
@@ -27,6 +52,10 @@ struct SharedDesktopState {
     update_check_lock: Arc<tokio::sync::Mutex<()>>,
     srv_prod_item: CheckMenuItem<tauri::Wry>,
     srv_local_item: CheckMenuItem<tauri::Wry>,
+    cd_notify: Mutex<Option<Instant>>,
+    cd_check: Mutex<Option<Instant>>,
+    cd_update: Mutex<Option<Instant>>,
+    cd_open: Mutex<Option<Instant>>,
 }
 
 fn show_and_focus_main(app: &AppHandle) {
@@ -57,20 +86,21 @@ fn sync_monitor_location(
 ) {
     let mut county_changed = false;
     if let Ok(mut cfg) = state.config.write() {
-        let clean_name = name.trim();
+        let clean_name = clean_place_str(&name);
         if !clean_name.is_empty() {
-            cfg.monitored_name = clean_name.to_string();
+            cfg.monitored_name = clean_name;
         }
-        let clean_county = county
-            .trim()
-            .trim_end_matches(" County")
-            .trim_end_matches(" Parish")
-            .trim();
+        let clean_county = clean_place_str(
+            county
+                .trim()
+                .trim_end_matches(" County")
+                .trim_end_matches(" Parish"),
+        );
         if !clean_county.is_empty() {
-            if !cfg.monitored_county.eq_ignore_ascii_case(clean_county) {
+            if !cfg.monitored_county.eq_ignore_ascii_case(&clean_county) {
                 county_changed = true;
             }
-            cfg.monitored_county = clean_county.to_string();
+            cfg.monitored_county = clean_county;
         }
         if let Some(st) = state_code {
             let clean_st = st.trim().to_ascii_uppercase();
@@ -110,25 +140,33 @@ fn set_server_url(app: AppHandle, state: State<'_, SharedDesktopState>, url: Str
 
 #[tauri::command]
 fn trigger_alert_check(state: State<'_, SharedDesktopState>) {
+    if !allow_cooldown(&state.cd_check, 5) {
+        return;
+    }
     state.manual_check_requested.store(true, Ordering::SeqCst);
     state.wake_now.notify_one();
 }
 
 #[tauri::command]
 fn send_test_notification(app: AppHandle, state: State<'_, SharedDesktopState>) {
+    if !allow_cooldown(&state.cd_notify, 3) {
+        return;
+    }
     let cfg = state
         .config
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
     let unit_short = if cfg.monitored_state.eq_ignore_ascii_case("LA") { "Parish" } else { "Co." };
+    let safe_name = clean_place_str(&cfg.monitored_name);
+    let safe_county = clean_place_str(&cfg.monitored_county);
     let _ = app
         .notification()
         .builder()
         .title("Heeler Weather — Native Alert Test")
         .body(&format!(
             "Native OS severe weather alerts are active for {}, {} ({} {}) via {}.",
-            cfg.monitored_name, cfg.monitored_state, cfg.monitored_county, unit_short, cfg.server_url
+            safe_name, cfg.monitored_state, safe_county, unit_short, cfg.server_url
         ))
         .show();
 }
@@ -157,6 +195,9 @@ async fn check_desktop_updates(
     app: AppHandle,
     state: State<'_, SharedDesktopState>,
 ) -> Result<Option<DesktopUpdateInfo>, String> {
+    if !allow_cooldown(&state.cd_update, 5) {
+        return Ok(state.latest_update.read().ok().and_then(|g| g.clone()));
+    }
     let fresh = check_latest_release().await;
     if let Some(ref info) = fresh {
         if let Ok(mut guard) = state.latest_update.write() {
@@ -171,6 +212,9 @@ async fn check_desktop_updates(
 
 #[tauri::command]
 fn open_update_download(state: State<'_, SharedDesktopState>) {
+    if !allow_cooldown(&state.cd_open, 3) {
+        return;
+    }
     let url = state
         .latest_update
         .read()
@@ -268,7 +312,7 @@ pub fn run() {
                 app,
                 "server_local",
                 "Server: Local Dev (127.0.0.1:8000)",
-                true,
+                cfg!(debug_assertions),
                 initial_cfg.server_url == LOCAL_DEV_SERVER_URL,
                 None::<&str>,
             )?;
@@ -282,6 +326,10 @@ pub fn run() {
                 update_check_lock: Arc::clone(&update_check_lock),
                 srv_prod_item: srv_prod.clone(),
                 srv_local_item: srv_local.clone(),
+                cd_notify: Mutex::new(None),
+                cd_check: Mutex::new(None),
+                cd_update: Mutex::new(None),
+                cd_open: Mutex::new(None),
             });
 
             let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
@@ -381,13 +429,15 @@ pub fn run() {
                     "test_notification" => {
                         let cur = cfg_for_menu.read().map(|g| g.clone()).unwrap_or_default();
                         let unit_short = if cur.monitored_state.eq_ignore_ascii_case("LA") { "Parish" } else { "Co." };
+                        let safe_name = clean_place_str(&cur.monitored_name);
+                        let safe_county = clean_place_str(&cur.monitored_county);
                         let _ = app
                             .notification()
                             .builder()
                             .title("Heeler Weather — Native Alert Test")
                             .body(&format!(
                                 "24/7 Severe Weather Alerts are active for {}, {} ({} {}).",
-                                cur.monitored_name, cur.monitored_state, cur.monitored_county, unit_short
+                                safe_name, cur.monitored_state, safe_county, unit_short
                             ))
                             .show();
                     }
@@ -418,6 +468,9 @@ pub fn run() {
                         wake_for_menu.notify_one();
                     }
                     "server_local" => {
+                        if !cfg!(debug_assertions) {
+                            return;
+                        }
                         if let Ok(mut cur) = cfg_for_menu.write() {
                             cur.server_url = LOCAL_DEV_SERVER_URL.to_string();
                             cur.save(&cfg_dir_for_menu);

@@ -179,8 +179,23 @@ impl CacheStore {
     pub fn open(db_path: &str) -> Result<Self> {
         if let Some(parent) = Path::new(db_path).parent() {
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let conn = Connection::open(db_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for suffix in ["", "-wal", "-shm"] {
+                let p = format!("{}{}", db_path, suffix);
+                if Path::new(&p).exists() {
+                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -1094,7 +1109,7 @@ impl CacheStore {
                     r.get::<_, f64>(2)?,
                     r.get::<_, f64>(3)?,
                     r.get::<_, Option<f64>>(4)?,
-                    r.get::<_, usize>(5)?,
+                    r.get::<_, i64>(5).map(|v| v.max(0) as usize)?,
                 ))
             }) {
                 for (prov, hi_m, lo_m, comb_m, brier_opt, n) in rows.flatten() {
@@ -1176,7 +1191,7 @@ impl CacheStore {
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<f64>>(1)?,
                     r.get::<_, Option<f64>>(2)?,
-                    r.get::<_, usize>(3)?,
+                    r.get::<_, i64>(3).map(|v| v.max(0) as usize)?,
                 ))
             }) {
                 for (prov, hb_opt, lb_opt, n) in rows.flatten() {
@@ -1213,7 +1228,7 @@ impl CacheStore {
                         r.get::<_, String>(0)?,
                         r.get::<_, Option<f64>>(1)?,
                         r.get::<_, Option<f64>>(2)?,
-                        r.get::<_, usize>(3)?,
+                        r.get::<_, i64>(3).map(|v| v.max(0) as usize)?,
                     ))
                 }) {
                     for (prov, hb_opt, lb_opt, n) in rows.flatten() {
@@ -1341,7 +1356,7 @@ impl CacheStore {
                     Ok((
                         r.get::<_, Option<f64>>(0)?,
                         r.get::<_, Option<f64>>(1)?,
-                        r.get::<_, usize>(2)?,
+                        r.get::<_, i64>(2).map(|v| v.max(0) as usize)?,
                     ))
                 })
             } else {
@@ -1349,7 +1364,7 @@ impl CacheStore {
                     Ok((
                         r.get::<_, Option<f64>>(0)?,
                         r.get::<_, Option<f64>>(1)?,
-                        r.get::<_, usize>(2)?,
+                        r.get::<_, i64>(2).map(|v| v.max(0) as usize)?,
                     ))
                 })
             };
@@ -1424,7 +1439,7 @@ impl CacheStore {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, Option<f64>>(1)?,
-                    r.get::<_, usize>(2)?,
+                    r.get::<_, i64>(2).map(|v| v.max(0) as usize)?,
                 ))
             }) {
                 for (blk, bias_opt, n) in rows.flatten() {
@@ -1444,7 +1459,7 @@ impl CacheStore {
                AND pred_wind_mph IS NOT NULL AND actual_wind_mph IS NOT NULL",
         ) {
             if let Ok((Some(wb), n)) = stmt.query_row(params![hr_cutoff], |r| {
-                Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, usize>(1)?))
+                Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, i64>(1).map(|v| v.max(0) as usize)?))
             }) {
                 if n >= 12 {
                     let shrink = (n as f64) / (n as f64 + 20.0);
@@ -1511,7 +1526,7 @@ impl CacheStore {
                 Ok((
                     r.get::<_, Option<f64>>(0)?,
                     r.get::<_, Option<f64>>(1)?,
-                    r.get::<_, usize>(2)?,
+                    r.get::<_, i64>(2).map(|v| v.max(0) as usize)?,
                 ))
             }) {
                 if n >= 15 {
@@ -1770,7 +1785,7 @@ impl CacheStore {
             .query_row(
                 "SELECT COUNT(*) FROM verification_storm_events WHERE target_date >= ?1",
                 params![cutoff],
-                |r| r.get::<_, usize>(0),
+                |r| r.get::<_, i64>(0).map(|v| v.max(0) as usize),
             )
             .unwrap_or(0);
 
@@ -1891,9 +1906,9 @@ impl CacheStore {
             if let Ok(rows) = stmt.query_map(params![cutoff], |r| {
                 Ok(StormVerificationDayRow {
                     date: r.get(0)?,
-                    hubs_verified: r.get::<_, usize>(1)?,
+                    hubs_verified: r.get::<_, i64>(1).map(|v| v.max(0) as usize)?,
                     max_pred_severe_pct: r.get::<_, i64>(2)?.clamp(0, 100) as u8,
-                    spc_reports_25mi: r.get::<_, usize>(3)?,
+                    spc_reports_25mi: r.get::<_, i64>(3).map(|v| v.max(0) as usize)?,
                     mean_pred_qpf_in: ((r.get::<_, f64>(4)? * 100.0).round()) / 100.0,
                     mean_actual_qpe_in: ((r.get::<_, f64>(5)? * 100.0).round()) / 100.0,
                     qpe_source: r.get(6)?,
@@ -1914,7 +1929,7 @@ impl CacheStore {
         conn.query_row(
             "SELECT COUNT(*) FROM feedback_submissions WHERE client_key = ?1 AND created_ts >= ?2",
             params![client_key, cutoff],
-            |r| r.get::<_, usize>(0),
+            |r| r.get::<_, i64>(0).map(|v| v.max(0) as usize),
         )
         .unwrap_or(0)
     }
@@ -2069,7 +2084,7 @@ impl CacheStore {
         let Ok(conn) = self.conn.lock() else {
             return 0;
         };
-        conn.query_row("SELECT COUNT(*) FROM push_subscriptions", [], |r| r.get::<_, usize>(0))
+        conn.query_row("SELECT COUNT(*) FROM push_subscriptions", [], |r| r.get::<_, i64>(0).map(|v| v.max(0) as usize))
             .unwrap_or(0)
     }
 

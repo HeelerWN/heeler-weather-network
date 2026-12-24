@@ -226,19 +226,35 @@ pub fn validate_product(raw: &str) -> Result<String> {
 
 pub fn validate_scan_key(site: &str, raw: &str) -> Result<String> {
     let s = raw.trim();
-    let expected_seg = format!("/{}/", site);
-    if s.starts_with("unidata-nexrad-level2/")
-        && s.contains(&expected_seg)
-        && !s.contains("..")
-        && !s.contains('\\')
-        && s.len() < 160
-        && s.chars()
+    if s.len() >= 160
+        || s.contains("..")
+        || s.contains('\\')
+        || !s
+            .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.'))
     {
-        Ok(s.to_string())
-    } else {
-        Err(anyhow!("Invalid scan_key for {}: {}", site, raw))
+        return Err(anyhow!("Invalid scan_key for {}", site));
     }
+    let parts: Vec<&str> = s.split('/').collect();
+    if parts.len() != 6 || parts[0] != "unidata-nexrad-level2" || parts[4] != site {
+        return Err(anyhow!("Invalid scan_key path for {}", site));
+    }
+    let (yr, mo, dy) = (parts[1], parts[2], parts[3]);
+    if yr.len() != 4 || mo.len() != 2 || dy.len() != 2 {
+        return Err(anyhow!("Invalid scan_key date segment for {}", site));
+    }
+    let date = chrono::NaiveDate::parse_from_str(&format!("{}-{}-{}", yr, mo, dy), "%Y-%m-%d")
+        .map_err(|_| anyhow!("Invalid scan_key date for {}", site))?;
+    let today = chrono::Utc::now().date_naive();
+    let delta_days = (date - today).num_days();
+    if !(-2..=1).contains(&delta_days) {
+        return Err(anyhow!("scan_key outside allowed recent window for {}", site));
+    }
+    let base = parts[5];
+    if base.is_empty() || base.len() > 80 || !base.starts_with(site) {
+        return Err(anyhow!("Invalid scan_key basename for {}", site));
+    }
+    Ok(s.to_string())
 }
 
 pub fn is_safe_png_filename(name: &str) -> bool {

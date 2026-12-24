@@ -275,6 +275,12 @@ def load_env_file(path: Path) -> dict[str, str]:
     cfg: dict[str, str] = {}
     if not path.exists():
         return cfg
+    try:
+        st_mode = path.lstat().st_mode
+        if st_mode & 0o077 != 0:
+            print(f"[SECURITY WARNING] {path} has permissive mode {oct(st_mode & 0o777)}; run chmod 600!", flush=True)
+    except OSError:
+        pass
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         s = line.strip()
         if not s or s.startswith("#") or "=" not in s:
@@ -284,6 +290,31 @@ def load_env_file(path: Path) -> dict[str, str]:
         v = v.strip().strip('"').strip("'")
         cfg[k] = v
     return cfg
+
+
+_ALLOWED_POST_URL_HOSTS = ("heelerwn.com", ".heelerwn.com", ".weather.gov", ".noaa.gov")
+
+
+def _scrub_untrusted_urls(text: str) -> str:
+    """Allow only official Heeler/NOAA/NWS links in auto-published public Facebook captions."""
+    def _repl(match: re.Match[str]) -> str:
+        raw_u = match.group(0)
+        try:
+            host = (urllib.parse.urlparse(raw_u).hostname or "").lower()
+            if any(host == h or (h.startswith(".") and host.endswith(h)) for h in _ALLOWED_POST_URL_HOSTS):
+                return raw_u
+        except Exception:
+            pass
+        return "[link removed]"
+    cleaned = re.sub(r"https?://[^\s<>\"')]+", _repl, text or "")
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", cleaned)
+
+
+def _validate_fb_target(page_id: str, version: str) -> None:
+    if not str(page_id).isdigit():
+        raise ValueError("FB_PAGE_ID must be numeric digits only")
+    if not re.fullmatch(r"v\d+\.\d+", str(version)):
+        raise ValueError("FB_GRAPH_VERSION must match v<major>.<minor>")
 
 
 def load_state() -> dict[str, Any]:
@@ -5579,6 +5610,7 @@ def build_longrange_post(
 # Official Meta Graph API Publisher (Zero Third-Party SaaS)
 # ---------------------------------------------------------------------------
 def fb_verify_token(page_id: str, token: str, version: str = "v22.0") -> dict[str, Any]:
+    _validate_fb_target(page_id, version)
     # Pass Page Access Token in Authorization: Bearer header (never in URL query string)
     req = urllib.request.Request(
         f"https://graph.facebook.com/{version}/{page_id}?fields=id,name,link",
@@ -5598,6 +5630,8 @@ def fb_publish_photo_post(
     image_path: Path,
     version: str = "v22.0",
 ) -> dict[str, Any]:
+    _validate_fb_target(page_id, version)
+    safe_message = _scrub_untrusted_urls(message)
     boundary = f"----HeelerFB{uuid.uuid4().hex}"
     parts: list[bytes] = []
 
@@ -5607,9 +5641,8 @@ def fb_publish_photo_post(
         parts.append(value.encode("utf-8"))
         parts.append(b"\r\n")
 
-    add_field("message", message)
+    add_field("message", safe_message)
     add_field("published", "true")
-    add_field("access_token", token)
 
     ctype = mimetypes.guess_type(str(image_path))[0] or "image/png"
     parts.append(f"--{boundary}\r\n".encode())
@@ -5625,6 +5658,7 @@ def fb_publish_photo_post(
         f"https://graph.facebook.com/{version}/{page_id}/photos",
         data=body,
         headers={
+            "Authorization": f"Bearer {token}",
             "Content-Type": f"multipart/form-data; boundary={boundary}",
             "User-Agent": "HeelerFBPoster/1.0",
         },
@@ -5634,8 +5668,13 @@ def fb_publish_photo_post(
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
-        detail = err.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Meta Graph API HTTP {err.code}: {detail}") from err
+        raw_err = err.read(4096).decode("utf-8", errors="replace")
+        try:
+            err_obj = (json.loads(raw_err) or {}).get("error") or {}
+            summary = f"type={err_obj.get('type')} code={err_obj.get('code')} subcode={err_obj.get('error_subcode')}"
+        except Exception:
+            summary = raw_err[:180]
+        raise RuntimeError(f"Meta Graph API HTTP {err.code}: {summary}") from err
 
 
 def deliver(

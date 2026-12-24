@@ -9,9 +9,19 @@ use hkdf::Hkdf;
 use p256::{
     ecdh::diffie_hellman,
     ecdsa::{signature::Signer, Signature, SigningKey},
-    elliptic_curve::sec1::ToEncodedPoint,
+    elliptic_curve::sec1::ToSec1Point,
     PublicKey, SecretKey,
 };
+
+fn generate_p256_secret() -> SecretKey {
+    loop {
+        let mut bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut bytes);
+        if let Ok(sk) = SecretKey::from_slice(&bytes) {
+            return sk;
+        }
+    }
+}
 use rand_core::{OsRng, RngCore};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -81,7 +91,7 @@ impl VapidKeys {
             });
         }
 
-        let secret = SecretKey::random(&mut OsRng);
+        let secret = generate_p256_secret();
         let private_key_b64 = URL_SAFE_NO_PAD.encode(secret.to_bytes());
         let public_key_b64 = encode_uncompressed_pubkey(&secret.public_key());
         let disk = VapidDiskFile {
@@ -141,7 +151,7 @@ impl VapidKeys {
 }
 
 fn encode_uncompressed_pubkey(pk: &PublicKey) -> String {
-    let pt = pk.to_encoded_point(false);
+    let pt = pk.to_sec1_point(false);
     URL_SAFE_NO_PAD.encode(pt.as_bytes())
 }
 
@@ -156,7 +166,7 @@ pub fn encrypt_webpush_payload(
 
     let mut salt = [0u8; 16];
     OsRng.fill_bytes(&mut salt);
-    let as_secret = SecretKey::random(&mut OsRng);
+    let as_secret = generate_p256_secret();
 
     encrypt_webpush_deterministic(&ua_pub_bytes, &auth_bytes, plaintext, &salt, &as_secret)
 }
@@ -186,7 +196,7 @@ fn encrypt_webpush_deterministic(
 
     let ua_public = PublicKey::from_sec1_bytes(ua_pub_bytes)
         .map_err(|e| anyhow!("Invalid subscriber P-256 public key: {}", e))?;
-    let as_pub_point = as_secret.public_key().to_encoded_point(false);
+    let as_pub_point = as_secret.public_key().to_sec1_point(false);
     let as_pub_bytes = as_pub_point.as_bytes();
 
     // 1. ECDH shared secret
@@ -290,7 +300,7 @@ fn webpush_http_client() -> &'static Client {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(12))
             .build()
-            .unwrap_or_else(|_| Client::new())
+            .expect("Failed to construct HTTPS-only Web Push client")
     })
 }
 
@@ -401,7 +411,7 @@ mod tests {
 
     #[test]
     fn vapid_es256_jwt_verifies_cleanly() {
-        let secret = SecretKey::random(&mut OsRng);
+        let secret = generate_p256_secret();
         let pub_b64 = encode_uncompressed_pubkey(&secret.public_key());
         let keys = VapidKeys {
             secret,

@@ -798,7 +798,11 @@ async fn fetch_nws_daily_benchmark(
                 .json()
                 .await
                 .ok()?;
-            let u = pv.pointer("/properties/forecast")?.as_str()?.to_string();
+            let u = pv
+                .pointer("/properties/forecast")?
+                .as_str()
+                .filter(|s| crate::services::nws::is_safe_nws_api_url(s))?
+                .to_string();
             cache.set(&pt_key, &u, 86400 * 7);
             u
         }

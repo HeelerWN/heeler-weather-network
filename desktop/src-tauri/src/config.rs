@@ -6,13 +6,21 @@ pub const DEFAULT_SERVER_URL: &str = "https://heelerwn.com";
 pub const LOCAL_DEV_SERVER_URL: &str = "http://127.0.0.1:8000";
 
 pub fn is_allowed_server_url(url: &str) -> bool {
-    matches!(
-        url.trim().trim_end_matches('/'),
-        "https://heelerwn.com"
-            | "https://www.heelerwn.com"
-            | "http://127.0.0.1:8000"
-            | "http://localhost:8000"
-    )
+    let cleaned = url.trim().trim_end_matches('/');
+    #[cfg(debug_assertions)]
+    {
+        return matches!(
+            cleaned,
+            "https://heelerwn.com"
+                | "https://www.heelerwn.com"
+                | "http://127.0.0.1:8000"
+                | "http://localhost:8000"
+        );
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        matches!(cleaned, "https://heelerwn.com" | "https://www.heelerwn.com")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -94,15 +102,23 @@ impl DesktopConfig {
         let path = Self::config_path(config_dir);
         let tmp_path = config_dir.join(format!(".desktop-config.{}.tmp", std::process::id()));
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            if fs::write(&tmp_path, json).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-                }
-                if fs::rename(&tmp_path, &path).is_err() {
-                    let _ = fs::remove_file(&tmp_path);
-                }
+            #[cfg(unix)]
+            let write_ok = {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&tmp_path)
+                    .and_then(|mut f| f.write_all(json.as_bytes()))
+                    .is_ok()
+            };
+            #[cfg(not(unix))]
+            let write_ok = fs::write(&tmp_path, json).is_ok();
+            if write_ok && fs::rename(&tmp_path, &path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
             }
         }
     }

@@ -66,13 +66,13 @@ async function getJson<T>(path: string, _bypassCache = false): Promise<T> {
     const res = await fetchWithTimeout(`${base}${path}`, init);
     if (!res.ok) {
       const txt = await res.text().catch(() => res.statusText);
-      throw new Error(`API ${res.status}: ${txt}`);
+      const safeMsg = txt.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160) || res.statusText;
+      throw new Error(`API ${res.status}: ${safeMsg}`);
     }
     return res.json() as Promise<T>;
   } catch (err) {
-    // In desktop mode, if the remote domain isn't live yet and a local Heeler backend is running,
-    // transparently fall back to http://127.0.0.1:8000 so local development/testing works out of the box.
-    if (isTauriDesktop() && base !== LOCAL_DEV_SERVER) {
+    // Localhost plaintext fallback is strictly DEV-only so release desktop builds can never be hijacked by port 8000!
+    if (import.meta.env.DEV && isTauriDesktop() && base !== LOCAL_DEV_SERVER) {
       try {
         const localRes = await fetchWithTimeout(`${LOCAL_DEV_SERVER}${path}`, init, 15000);
         if (localRes.ok) {
@@ -103,7 +103,7 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
     }
     return data as T;
   } catch (err) {
-    if (isTauriDesktop() && base !== LOCAL_DEV_SERVER) {
+    if (import.meta.env.DEV && isTauriDesktop() && base !== LOCAL_DEV_SERVER) {
       try {
         const localRes = await fetchWithTimeout(`${LOCAL_DEV_SERVER}${path}`, init, 15000);
         if (localRes.ok) {

@@ -987,15 +987,37 @@ def main():
     t0 = time.time()
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    shm = Path("/dev/shm")
-    if shm.is_dir() and os.access(shm, os.W_OK):
-        try:
-            st = os.statvfs(shm)
-            shm_root = (shm / "heeler-radar-cache") if (st.f_bavail * st.f_frsize) >= 1_500_000_000 else out_dir
-        except OSError:
-            shm_root = out_dir
-    else:
-        shm_root = out_dir
+    shm_root = out_dir
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        xdg_p = Path(xdg)
+        if xdg_p.is_dir() and os.access(xdg_p, os.W_OK):
+            try:
+                st = os.statvfs(xdg_p)
+                if (st.f_bavail * st.f_frsize) >= 1_500_000_000:
+                    cand = xdg_p / "heeler-radar-cache"
+                    cand.mkdir(parents=True, exist_ok=True)
+                    os.chmod(cand, 0o700)
+                    shm_root = cand
+            except OSError:
+                pass
+    if shm_root == out_dir:
+        shm = Path("/dev/shm")
+        if shm.is_dir() and os.access(shm, os.W_OK):
+            try:
+                st = os.statvfs(shm)
+                if (st.f_bavail * st.f_frsize) >= 1_500_000_000:
+                    cand = shm / "heeler-radar-cache"
+                    if cand.exists():
+                        ls = os.lstat(cand)
+                        if os.path.isdir(cand) and ls.st_uid == os.getuid() and (ls.st_mode & 0o022) == 0 and not os.path.islink(cand):
+                            shm_root = cand
+                    else:
+                        cand.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        os.chmod(cand, 0o700)
+                        shm_root = cand
+            except OSError:
+                pass
     img_dir = shm_root / "images"
     img_dir.mkdir(parents=True, exist_ok=True)
     frame_cache_dir = shm_root / "nowcast_frames"

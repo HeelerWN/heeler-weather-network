@@ -529,7 +529,7 @@ export function PrecipPage({
           const s = eroCategoryStyle(dn);
           const vt = feature?.properties?.valid_time ? ` · Valid ${escapeHtml(feature.properties.valid_time)}` : '';
           layer.bindTooltip(
-            `<div class="space-y-0.5"><div class="font-bold" style="color:${s.stroke}">NOAA WPC Day ${ero.day} Flash Flood Risk</div><div class="text-[11px] text-slate-200">${escapeHtml(s.label)}${vt}</div></div>`,
+            `<div class="space-y-0.5"><div class="font-bold" style="color:${s.stroke}">NOAA WPC Day ${Math.round(Number(ero.day) || 1)} Flash Flood Risk</div><div class="text-[11px] text-slate-200">${escapeHtml(s.label)}${vt}</div></div>`,
             { className: 'heeler-tooltip', sticky: true }
           );
         },
@@ -555,7 +555,7 @@ export function PrecipPage({
           const s = wssiImpactStyle(imp);
           const vt = feature?.properties?.valid_time ? ` · Valid ${escapeHtml(feature.properties.valid_time)}` : '';
           layer.bindTooltip(
-            `<div class="space-y-0.5"><div class="font-bold" style="color:${s.stroke}">NOAA WPC Day ${wssi.day} Winter Impact (WSSI)</div><div class="text-[11px] text-slate-200">${escapeHtml(s.label)}${vt}</div></div>`,
+            `<div class="space-y-0.5"><div class="font-bold" style="color:${s.stroke}">NOAA WPC Day ${Math.round(Number(wssi.day) || 1)} Winter Impact (WSSI)</div><div class="text-[11px] text-slate-200">${escapeHtml(s.label)}${vt}</div></div>`,
             { className: 'heeler-tooltip', sticky: true }
           );
         },

@@ -78,22 +78,30 @@ export function AboutPage({
       window.setTimeout(() => setOwnerNotice(null), 6000);
     }
   };
-  const donationUrl =
+  const DEFAULT_PAYPAL_URL = 'https://www.paypal.com/donate/?hosted_button_id=W68MUXQBX9PRC';
+  const rawDonationUrl =
     safeExternalUrl(
       (import.meta.env.VITE_DONATION_URL as string | undefined) || data?.donation_url
-    ) || 'https://www.paypal.com/donate/?hosted_button_id=W68MUXQBX9PRC';
+    ) || DEFAULT_PAYPAL_URL;
+
+  const isTrustedPaypal = (() => {
+    try {
+      const u = new URL(rawDonationUrl);
+      const host = u.hostname.toLowerCase();
+      return u.protocol === 'https:' && (host === 'paypal.com' || host.endsWith('.paypal.com'));
+    } catch {
+      return false;
+    }
+  })();
+  const donationUrl = isTrustedPaypal ? rawDonationUrl : DEFAULT_PAYPAL_URL;
 
   const paypalButtonId = (() => {
     try {
       const u = new URL(donationUrl);
-      const host = u.hostname.toLowerCase();
-      if (u.protocol === 'https:' && (host === 'paypal.com' || host.endsWith('.paypal.com'))) {
-        return u.searchParams.get('hosted_button_id') || 'W68MUXQBX9PRC';
-      }
+      return u.searchParams.get('hosted_button_id') || 'W68MUXQBX9PRC';
     } catch {
-      // fall through
+      return 'W68MUXQBX9PRC';
     }
-    return null;
   })();
 
   const ver = data?.verification ?? null;

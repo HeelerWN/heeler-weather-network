@@ -254,7 +254,7 @@ pub async fn check_latest_release() -> Option<DesktopUpdateInfo> {
     let summary_bullets = summarize_release_notes(rel.body.as_deref().unwrap_or(""), &release_title);
     let download_url = rel
         .html_url
-        .filter(|u| is_safe_release_url(u))
+        .and_then(|u| canonical_safe_release_url(&u))
         .unwrap_or_else(|| RELEASES_PAGE_URL.to_string());
 
     Some(DesktopUpdateInfo {
@@ -267,30 +267,44 @@ pub async fn check_latest_release() -> Option<DesktopUpdateInfo> {
     })
 }
 
-fn is_safe_release_url(url: &str) -> bool {
-    if url.len() > 256 || url.contains('\\') {
-        return false;
+fn canonical_safe_release_url(url: &str) -> Option<String> {
+    if url.is_empty()
+        || url.len() > 256
+        || !url
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\'' && b != b'\\')
+    {
+        return None;
     }
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return false;
-    };
+    let parsed = reqwest::Url::parse(url).ok()?;
     if parsed.scheme() != "https" || parsed.host_str() != Some("github.com") {
-        return false;
+        return None;
     }
-    if parsed.username() != "" || parsed.password().is_some() || parsed.port().is_some() {
-        return false;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
     }
     let path = parsed.path();
+    let tag_ok = if let Some(tag) = path.strip_prefix("/HeelerWN/heeler-weather-network/releases/tag/") {
+        !tag.is_empty()
+            && tag.len() <= 40
+            && tag
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    } else {
+        false
+    };
     let path_ok = path == "/HeelerWN/heeler-weather-network/releases"
-        || path.starts_with("/HeelerWN/heeler-weather-network/releases/");
+        || path == "/HeelerWN/heeler-weather-network/releases/latest"
+        || tag_ok;
     if !path_ok {
-        return false;
+        return None;
     }
-    // Reject path traversal segments
-    !parsed
-        .path_segments()
-        .map(|mut segs| segs.any(|s| s == "." || s == ".." || s.contains("%2e") || s.contains("%2E")))
-        .unwrap_or(true)
+    Some(parsed.as_str().to_string())
 }
 
 fn spawn_and_reap(mut cmd: std::process::Command) {
@@ -303,31 +317,27 @@ fn spawn_and_reap(mut cmd: std::process::Command) {
 
 /// Safely opens the official Heeler Weather Network GitHub Releases URL in the user's OS browser.
 pub fn open_release_url(url: &str) {
-    let target = if is_safe_release_url(url) {
-        url
-    } else {
-        RELEASES_PAGE_URL
-    };
+    let target = canonical_safe_release_url(url).unwrap_or_else(|| RELEASES_PAGE_URL.to_string());
 
     #[cfg(target_os = "windows")]
     {
         // Avoid `cmd /C start` shell interpretation; invoke ShellExecute via rundll32 directly
         let mut cmd = std::process::Command::new("rundll32");
-        cmd.args(["url.dll,FileProtocolHandler", target]);
+        cmd.args(["url.dll,FileProtocolHandler", &target]);
         spawn_and_reap(cmd);
     }
 
     #[cfg(target_os = "macos")]
     {
         let mut cmd = std::process::Command::new("open");
-        cmd.arg(target);
+        cmd.arg(&target);
         spawn_and_reap(cmd);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let mut cmd = std::process::Command::new("xdg-open");
-        cmd.arg(target);
+        cmd.arg(&target);
         spawn_and_reap(cmd);
     }
 }

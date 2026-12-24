@@ -334,10 +334,10 @@ pub fn parse_spc_md_rss(xml: &str) -> Vec<MesoscaleDiscussion> {
                 summary
             },
             valid_window,
-            link: if link.is_empty() {
-                "https://www.spc.noaa.gov/products/md/".into()
-            } else {
+            link: if link.starts_with("https://www.spc.noaa.gov/") {
                 link
+            } else {
+                "https://www.spc.noaa.gov/products/md/".into()
             },
             geometry,
         });

@@ -31,6 +31,7 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { api, resolveApiUrl } from '../api';
+import { escapeHtml } from '../utils/sanitize';
 import { usePageWake } from '../utils/pageWake';
 import { AiFutureRadarPanel } from './AiFutureRadarPanel';
 import { ArkansasBaseMap, type MapSyncState } from './ArkansasBaseMap';
@@ -56,14 +57,6 @@ interface Props {
   viewMode: ViewMode;
   domainGeo: DomainGeoJson | null;
   onSelectPoint: (lat: number, lon: number) => void;
-}
-
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }
 
 function alertPolygonStyle(alert: AlertItem): { color: string; fillColor: string; fillOpacity: number; weight: number; dashArray?: string } {
@@ -955,7 +948,8 @@ function RadarPaneView({
           }
 
           if (isMosaic) {
-            const layerName = activeMosaicFrame?.layer ?? 'nexrad-n0q-900913';
+            const rawLayer = activeMosaicFrame?.layer ?? 'nexrad-n0q-900913';
+            const layerName = /^[a-zA-Z0-9_-]{1,64}$/.test(rawLayer) ? rawLayer : 'nexrad-n0q-900913';
             L.tileLayer(
               `https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/${layerName}/{z}/{x}/{y}.png`,
               {
@@ -1176,19 +1170,24 @@ function RadarPaneView({
                   dashArray: cell.prob_severe >= 50 ? undefined : '4 3',
                 },
               });
-              const hailTxt = cell.mesh_in >= 0.5 ? ` · Est. Hail: ${cell.mesh_in.toFixed(2)}"` : '';
+              const pSev = Math.round(Number(cell.prob_severe) || 0);
+              const pTor = Math.round(Number(cell.prob_tor) || 0);
+              const pWind = Math.round(Number(cell.prob_wind) || 0);
+              const pHail = Math.round(Number(cell.prob_hail) || 0);
+              const cRef = Math.round(Number(cell.comp_ref_dbz) || 0);
+              const hailTxt = Number(cell.mesh_in) >= 0.5 ? ` · Est. Hail: ${Number(cell.mesh_in).toFixed(2)}"` : '';
               const ljTxt = cell.lightning_jump ? ' · Lightning Surging' : '';
               poly.bindPopup(
                 `<div style="min-width:195px;max-width:255px;font-family:system-ui,sans-serif;font-size:12px;line-height:1.4;">
-                  <div style="font-weight:800;color:${col};margin-bottom:3px;">Live Storm Cell — ${cell.prob_severe}% Severe</div>
-                  <div style="font-size:11px;color:#e2e8f0;">Tornado: <strong>${cell.prob_tor}%</strong> · Wind: <strong>${cell.prob_wind}%</strong> · Hail: <strong>${cell.prob_hail}%</strong></div>
-                  <div style="font-size:10.5px;color:#cbd5e1;margin-top:2px;">Peak Reflectivity: ${cell.comp_ref_dbz.toFixed(0)} dBZ${escapeHtml(hailTxt)}${escapeHtml(ljTxt)}</div>
+                  <div style="font-weight:800;color:${col};margin-bottom:3px;">Live Storm Cell — ${pSev}% Severe</div>
+                  <div style="font-size:11px;color:#e2e8f0;">Tornado: <strong>${pTor}%</strong> · Wind: <strong>${pWind}%</strong> · Hail: <strong>${pHail}%</strong></div>
+                  <div style="font-size:10.5px;color:#cbd5e1;margin-top:2px;">Peak Reflectivity: ${cRef} dBZ${escapeHtml(hailTxt)}${escapeHtml(ljTxt)}</div>
                   <div style="font-size:10px;color:#94a3b8;margin-top:3px;">NOAA / CIMSS ProbSevere v3 (2-min storm track)</div>
                 </div>`,
                 { className: 'heeler-tooltip' }
               );
               poly.bindTooltip(
-                `<div class="font-bold" style="color:${col}">Storm Cell: ${cell.prob_severe}% Severe</div><div class="text-[11px] text-slate-200">Tor ${cell.prob_tor}% · Wind ${cell.prob_wind}% · Hail ${cell.prob_hail}%${escapeHtml(hailTxt)}</div>`,
+                `<div class="font-bold" style="color:${col}">Storm Cell: ${pSev}% Severe</div><div class="text-[11px] text-slate-200">Tor ${pTor}% · Wind ${pWind}% · Hail ${pHail}%${escapeHtml(hailTxt)}</div>`,
                 { sticky: true, className: 'heeler-tooltip' }
               );
               poly.addTo(grp);

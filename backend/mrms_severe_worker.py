@@ -212,7 +212,7 @@ def _download_mrms_gz(sess, key: str) -> bytes:
 def main() -> None:
     t0 = time.time()
     ap = argparse.ArgumentParser(description="Direct AWS S3 NSSL MRMS 1km Severe Extractor")
-    ap.add_argument("--cache-dir", default="/tmp")
+    ap.add_argument("--cache-dir", default=os.path.join(os.environ.get("HEELER_DATA_DIR", "/mnt/heeler-data/heeler-weather/data"), "radar_cache"))
     args = ap.parse_args()
     cache_dir = Path(args.cache_dir)
 

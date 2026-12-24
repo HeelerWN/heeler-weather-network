@@ -530,6 +530,17 @@ pub fn alert_matches_location(
 /// city/town, state, county, WFO, and nearest ASOS station using official NWS /points metadata.
 /// Snaps arbitrary map clicks to a 0.05° (~3.5 mile) grid and caches results for 7 days
 /// so repeated clicks across the same town never hammer api.weather.gov.
+pub fn is_safe_nws_api_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.host_str() == Some("api.weather.gov")
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+}
+
 pub async fn resolve_point_location(
     client: &Client,
     cache: &CacheStore,
@@ -591,7 +602,7 @@ pub async fn resolve_point_location(
                     if let Some(stations_url) = props
                         .get("observationStations")
                         .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| is_safe_nws_api_url(s))
                     {
                         if let Ok(st_resp) = client
                             .get(stations_url)
@@ -2911,7 +2922,14 @@ pub async fn fetch_latest_afd(client: &Client, user_agent: &str, wfo: &str) -> R
     let latest_id = list
         .pointer("/@graph/0/id")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("No AFD found for {}", wfo))?;
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 64
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        .ok_or_else(|| anyhow::anyhow!("No valid AFD found for {}", wfo))?;
 
     let prod_url = format!("https://api.weather.gov/products/{}", latest_id);
     let raw_prod = client
@@ -3610,7 +3628,8 @@ pub async fn fetch_nws_spatial_precip_backup(
                         .ok()?;
                     pt_val
                         .pointer("/properties/forecastGridData")
-                        .and_then(|v| v.as_str())?
+                        .and_then(|v| v.as_str())
+                        .filter(|s| is_safe_nws_api_url(s))?
                         .to_string()
                 };
 
@@ -3844,7 +3863,8 @@ pub async fn fetch_nws_heat_wbgt(
         let v: Value = non429.error_for_status().ok()?.json().await.ok()?;
         let gu = v
             .pointer("/properties/forecastGridData")
-            .and_then(|x| x.as_str())?
+            .and_then(|x| x.as_str())
+            .filter(|s| is_safe_nws_api_url(s))?
             .to_string();
         cache.set(&grid_url_key, &gu, 86400 * 7);
         gu

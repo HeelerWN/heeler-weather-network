@@ -213,15 +213,16 @@ async fn run_alert_check(
     if new_notifications_sent > 0 {
         let _ = app.emit("heeler://refresh-alerts", ());
     } else if manual_trigger {
+        let safe_mon_name = sanitize_notification_text(&cfg.monitored_name);
         let status_body = if !fetch_ok {
             format!(
                 "Unable to reach Heeler Weather or NWS alert feeds ({}). Check your internet connection.",
-                cfg.monitored_name
+                safe_mon_name
             )
         } else if alerts.is_empty() {
             format!(
                 "No active Arkansas-domain NWS warnings ({} · {}).",
-                cfg.monitored_name, source_label
+                safe_mon_name, source_label
             )
         } else {
             format!(
@@ -625,7 +626,7 @@ pub fn matches_monitored_area(alert: &WarningAlert, county: &str, town_name: &st
     false
 }
 
-fn sanitize_notification_text(raw: &str) -> String {
+pub fn sanitize_notification_text(raw: &str) -> String {
     // Strip control chars and neutralize Pango markup chars (`&`, `<`, `>`) used by Linux notification daemons
     raw.chars()
         .filter(|c| !c.is_control() || *c == '\n')

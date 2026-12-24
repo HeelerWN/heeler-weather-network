@@ -1,0 +1,26 @@
+[Unit]
+Description=Heeler Weather Network — Private AI & System Monitor (127.0.0.1:8787)
+After=network-online.target ollama.service heeler-weather.service
+RequiresMountsFor=/mnt/heeler-data
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 "/home/HeelerWN/Desktop/HeelerWN AI systm/infra/scripts/ai-monitor.py"
+EnvironmentFile=-%h/.config/heeler-weather/monitor-cf.env
+Environment=HEELER_MONITOR_PORT=8787
+Environment=HEELER_MONITOR_CF_HOSTS=monitor.heelerwn.com
+Environment="HEELER_DATA_DIR=/mnt/heeler-data/heeler-weather/data"
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+UMask=0077
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+TasksMax=64
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

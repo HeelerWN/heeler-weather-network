@@ -36,13 +36,19 @@ export function isTauriDesktop(): boolean {
   return Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
 }
 
+const ALLOWED_DESKTOP_ORIGINS = new Set([
+  'https://heelerwn.com',
+  'https://www.heelerwn.com',
+  ...(import.meta.env.DEV ? ['http://127.0.0.1:8000', 'http://localhost:8000'] : []),
+]);
+
 export function getApiBase(): string {
   const envBase = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, '');
   if (envBase) return envBase;
   if (!isTauriDesktop()) return '';
   try {
     const saved = localStorage.getItem(STORAGE_KEY)?.trim().replace(/\/$/, '');
-    if (saved && (saved.startsWith('https://') || saved.startsWith('http://'))) {
+    if (saved && ALLOWED_DESKTOP_ORIGINS.has(saved)) {
       return saved;
     }
   } catch {
@@ -53,7 +59,7 @@ export function getApiBase(): string {
 
 export function setDesktopApiBase(url: string): void {
   const cleaned = url.trim().replace(/\/$/, '');
-  if (!cleaned) return;
+  if (!cleaned || !ALLOWED_DESKTOP_ORIGINS.has(cleaned)) return;
   try {
     localStorage.setItem(STORAGE_KEY, cleaned);
   } catch {

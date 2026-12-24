@@ -379,7 +379,10 @@ export function App() {
         return hub;
       }
       const l = new URLSearchParams(window.location.search).get('loc');
-      if (l) return normalizePrimaryHubSlug(l.toLowerCase()) || l;
+      if (l) {
+        const low = l.trim().toLowerCase();
+        return normalizePrimaryHubSlug(low) || (/^[a-z0-9-]{2,64}$/.test(low) ? low : 'beebe-ar');
+      }
     }
     if (!INIT_HAS_URL_LOC && DEFAULT_SAVED?.kind === 'hub') {
       return normalizePrimaryHubSlug(DEFAULT_SAVED.hubId) || DEFAULT_SAVED.hubId;
@@ -409,9 +412,14 @@ export function App() {
         lon >= -95.52 &&
         lon <= -88.79
       ) {
-        const label = sp.get('label') || undefined;
-        const county = sp.get('county') || undefined;
-        const state = sp.get('state') || undefined;
+        const cleanPlace = (raw: string | null): string | undefined => {
+          const s = (raw || '').trim();
+          return /^[A-Za-z0-9 .,'-]{1,64}$/.test(s) ? s : undefined;
+        };
+        const rawSt = (sp.get('state') || '').trim().toUpperCase();
+        const label = cleanPlace(sp.get('label'));
+        const county = cleanPlace(sp.get('county'));
+        const state = /^[A-Z]{2}$/.test(rawSt) ? rawSt : undefined;
         return { lat, lon, label, county, state };
       }
       if (sp.get('loc')) return null;
@@ -515,34 +523,10 @@ export function App() {
     })()
   );
 
-  // Owner-device traffic exclusion (persists in this app/PWA's localStorage — works on both Wi-Fi & cellular)
+  // Owner-device traffic exclusion (persists in this app/PWA's localStorage — toggled solely via 5-tap logo gesture)
   const [ignoreTraffic, setIgnoreTraffic] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     try {
-      const sp = new URLSearchParams(window.location.search);
-      const optParam = sp.get('ignore_traffic');
-      if (optParam === '1' || optParam === 'true') {
-        localStorage.setItem('heeler_ignore_traffic', '1');
-        sp.delete('ignore_traffic');
-        const nextSearch = sp.toString();
-        window.history.replaceState(
-          null,
-          '',
-          `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`
-        );
-        return true;
-      }
-      if (optParam === '0' || optParam === 'false') {
-        localStorage.removeItem('heeler_ignore_traffic');
-        sp.delete('ignore_traffic');
-        const nextSearch = sp.toString();
-        window.history.replaceState(
-          null,
-          '',
-          `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`
-        );
-        return false;
-      }
       return localStorage.getItem('heeler_ignore_traffic') === '1';
     } catch {
       return false;

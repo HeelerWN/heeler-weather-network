@@ -39,7 +39,12 @@ self.addEventListener('push', (event) => {
         if (typeof parsed.tag === 'string' && /^[a-zA-Z0-9._:-]{1,80}$/.test(parsed.tag)) {
           data.tag = parsed.tag;
         }
-        if (typeof parsed.url === 'string' && parsed.url.startsWith('/') && !parsed.url.startsWith('//')) {
+        if (
+          typeof parsed.url === 'string' &&
+          parsed.url.startsWith('/') &&
+          !parsed.url.startsWith('//') &&
+          !parsed.url.includes('\\')
+        ) {
           data.url = parsed.url.slice(0, 200);
         }
         if (typeof parsed.urgent === 'boolean') {

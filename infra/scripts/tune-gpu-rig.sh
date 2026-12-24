@@ -162,6 +162,15 @@ Wants=nvidia-persistenced.service
 Type=oneshot
 ExecStart=/usr/local/sbin/heeler-gpu-tune
 RemainAfterExit=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/sys/devices/system/cpu /dev
+RestrictAddressFamilies=none
+RestrictNamespaces=yes
+LockPersonality=yes
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

@@ -306,13 +306,32 @@ def _build_or_load_latlon_grid_lut(cache_dir: Path, ds, tag: str = "2km") -> tup
 
 
 def _shm_radar_root(fallback_dir: Path) -> Path:
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        xdg_p = Path(xdg)
+        if xdg_p.is_dir() and os.access(xdg_p, os.W_OK):
+            try:
+                st = os.statvfs(xdg_p)
+                if (st.f_bavail * st.f_frsize) >= 1_500_000_000:
+                    root = xdg_p / "heeler-radar-cache"
+                    root.mkdir(parents=True, exist_ok=True)
+                    os.chmod(root, 0o700)
+                    return root
+            except OSError:
+                pass
     shm = Path("/dev/shm")
     if shm.is_dir() and os.access(shm, os.W_OK):
         try:
             st = os.statvfs(shm)
             if (st.f_bavail * st.f_frsize) >= 1_500_000_000:
                 root = shm / "heeler-radar-cache"
-                root.mkdir(parents=True, exist_ok=True)
+                if root.exists():
+                    ls = os.lstat(root)
+                    if not (os.path.isdir(root) and ls.st_uid == os.getuid() and (ls.st_mode & 0o022) == 0 and not os.path.islink(root)):
+                        return fallback_dir
+                else:
+                    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    os.chmod(root, 0o700)
                 return root
         except OSError:
             pass

@@ -1534,15 +1534,17 @@ export function LongRangePage({
   const overlayLayerRef = useRef<L.LayerGroup | null>(null);
 
   const markerIcons = useMemo(() => {
-    const makeIcon = (kind: string) =>
-      L.divIcon({
+    const makeIcon = (kind: string) => {
+      const safeKind = kind === 'L' ? 'L' : 'H';
+      return L.divIcon({
         className: 'heeler-synoptic-icon',
         html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);pointer-events:none;">
-          <div style="font-size:28px;font-weight:900;line-height:1;color:${kind === 'L' ? '#ef4444' : '#3b82f6'};text-shadow:0 0 5px #fff, 0 0 10px rgba(0,0,0,0.85);">${kind}</div>
-          <div style="margin-top:2px;padding:1px 6px;border-radius:999px;background:rgba(15,23,42,0.88);color:#f8fafc;font-size:10px;font-weight:700;white-space:nowrap;border:1px solid rgba(255,255,255,0.28);">${kind === 'L' ? 'Upper Low' : 'Upper Ridge'}</div>
+          <div style="font-size:28px;font-weight:900;line-height:1;color:${safeKind === 'L' ? '#ef4444' : '#3b82f6'};text-shadow:0 0 5px #fff, 0 0 10px rgba(0,0,0,0.85);">${safeKind}</div>
+          <div style="margin-top:2px;padding:1px 6px;border-radius:999px;background:rgba(15,23,42,0.88);color:#f8fafc;font-size:10px;font-weight:700;white-space:nowrap;border:1px solid rgba(255,255,255,0.28);">${safeKind === 'L' ? 'Upper Low' : 'Upper Ridge'}</div>
         </div>`,
         iconSize: [0, 0],
       });
+    };
     return { makeIcon };
   }, []);
 

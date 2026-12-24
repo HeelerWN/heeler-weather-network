@@ -8,6 +8,7 @@ RequiresMountsFor=/mnt/heeler-data
 Type=simple
 WorkingDirectory=/home/HeelerWN/Desktop/HeelerWN AI systm/backend-rs
 ExecStart="/home/HeelerWN/Desktop/HeelerWN AI systm/backend-rs/target/release/heeler-weather-backend"
+EnvironmentFile=-%h/.config/heeler-weather/origin-secret.env
 Environment=HEELER_BIND_ADDR=127.0.0.1:8000
 Environment=HEELER_OLLAMA_URL=http://127.0.0.1:11434
 Environment=HEELER_OLLAMA_SURGE_URL=http://127.0.0.1:11435

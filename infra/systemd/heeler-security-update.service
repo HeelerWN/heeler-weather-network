@@ -1,0 +1,25 @@
+[Unit]
+Description=Heeler Weather Network — Weekly Automated Security Scanner & Updater
+After=network-online.target heeler-weather.service
+Wants=network-online.target
+RequiresMountsFor=/mnt/heeler-data
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/HeelerWN/Desktop/HeelerWN AI systm
+Environment=HEELER_DATA_DIR=/mnt/heeler-data/heeler-weather/data
+Environment=PYTHONUNBUFFERED=1
+Environment="PATH=/home/HeelerWN/.local/bin:/home/HeelerWN/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=/usr/bin/python3 "/home/HeelerWN/Desktop/HeelerWN AI systm/infra/scripts/weekly-security-update.py" --apply
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=1800
+MemoryMax=8G
+TasksMax=256
+NoNewPrivileges=yes
+UMask=0077
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK

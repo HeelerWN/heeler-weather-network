@@ -42,18 +42,22 @@ is_coding_mode() {
 ollama_unload() {
   local base="$1"
   local model="$2"
+  local payload
+  payload=$(/usr/bin/python3 -c 'import json,sys; print(json.dumps({"model": sys.argv[1], "keep_alive": 0}))' "$model")
   curl -fsS --max-time 10 -X POST "$base/api/generate" \
     -H "Content-Type: application/json" \
-    -d "{\"model\":\"$model\",\"keep_alive\":0}" >/dev/null 2>&1 || true
+    -d "$payload" >/dev/null 2>&1 || true
 }
 
 ollama_preload() {
   local base="$1"
   local model="$2"
   local keep="${3:-2h}"
+  local payload
+  payload=$(/usr/bin/python3 -c 'import json,sys; print(json.dumps({"model": sys.argv[1], "keep_alive": sys.argv[2]}))' "$model" "$keep")
   if ! curl -fsS --max-time 90 -X POST "$base/api/generate" \
     -H "Content-Type: application/json" \
-    -d "{\"model\":\"$model\",\"keep_alive\":\"$keep\"}" >/dev/null 2>&1; then
+    -d "$payload" >/dev/null 2>&1; then
     echo "ERROR: Failed to preload model '$model' on $base" >&2
     return 1
   fi

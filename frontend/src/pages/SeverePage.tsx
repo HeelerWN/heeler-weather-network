@@ -1208,7 +1208,7 @@ function renderSevereHazard(
 
     const refsLine =
       p.refs_uh25_pct != null
-        ? `<div class="text-cyan-300">Storm-Scale Rotation Risk: ${p.refs_uh25_pct}% · Heavy Storm Cores: ${p.refs_maxref50_pct ?? 0}%</div>`
+        ? `<div class="text-cyan-300">Storm-Scale Rotation Risk: ${Math.round(Number(p.refs_uh25_pct) || 0)}% · Heavy Storm Cores: ${Math.round(Number(p.refs_maxref50_pct) || 0)}%</div>`
         : '';
 
     const winStr = p.arrival_time
@@ -1216,13 +1216,13 @@ function renderSevereHazard(
       : 'None projected';
     const capeLine =
       p.peak_cape_jkg > 0 || p.peak_gust_mph > 0
-        ? `<div class="text-slate-400">Storm Fuel (CAPE): ${p.peak_cape_jkg} · Gusts: ${p.peak_gust_mph} mph</div>`
+        ? `<div class="text-slate-400">Storm Fuel (CAPE): ${Math.round(Number(p.peak_cape_jkg) || 0)} · Gusts: ${Math.round(Number(p.peak_gust_mph) || 0)} mph</div>`
         : '';
 
     marker.bindTooltip(
       `<div class="space-y-0.5">
         <div class="font-bold text-white">${escapeHtml(p.name)}, ${escapeHtml(p.state)}</div>
-        <div>Heeler Model: <strong class="font-mono text-cyan-300">${prob}%</strong> (Level ${intensityLabel(intensity, sigTier, hazard)})</div>
+        <div>Heeler Model: <strong class="font-mono text-cyan-300">${Math.round(Number(prob) || 0)}%</strong> (Level ${escapeHtml(intensityLabel(intensity, sigTier, hazard))})</div>
         <div>Official NWS SPC: <strong style="color:${spcMeta.color}">${spcMeta.label}</strong></div>
         <div class="text-slate-300">Window: ${winStr}</div>
         ${capeLine}
@@ -1628,14 +1628,24 @@ function renderExtendedSevereLayer(
       fillColor: '#0f172a',
       fillOpacity: hasSignal ? 0.94 : 0.72,
     });
+    const dayOff = Math.round(Number(day.day_offset) || 0);
+    const spcP = Math.round(Number(p.spc_prob_pct) || 0);
+    const combP = Math.round(Number(p.combined_prob_pct) || 0);
+    const consP = Math.round(Number(p.model_consensus_prob_pct) || 0);
+    const euroP = Math.round(Number(p.euro_prob_pct) || 0);
+    const gfsP = Math.round(Number(p.gfs_prob_pct) || 0);
+    const gemP = Math.round(Number(p.gem_prob_pct) || 0);
+    const capeN = Math.round(Number(p.peak_cape_jkg) || 0);
+    const dewN = Math.round(Number(p.peak_dewpoint_f) || 0);
+    const gustN = Math.round(Number(p.peak_gust_mph) || 0);
     marker.bindTooltip(
       `<div class="space-y-0.5">
-        <div class="font-bold text-white">${escapeHtml(p.name)}, ${escapeHtml(p.state)} · Day ${day.day_offset} (${escapeHtml(day.day_label)})</div>
-        <div>Official SPC Day ${day.day_offset}: <strong class="text-amber-300">${p.spc_prob_pct >= 15 ? `${p.spc_prob_pct}% Severe` : escapeHtml(day.spc_status)}</strong></div>
-        <div>3-Center Combined: <strong class="font-mono text-amber-300">${p.combined_prob_pct}%</strong> (${escapeHtml(p.ingredients_level)})</div>
-        <div class="text-cyan-300 font-mono text-[11px]">Cons: ${p.model_consensus_prob_pct ?? 0}% · Euro: ${p.euro_prob_pct ?? 0}% · GFS: ${p.gfs_prob_pct ?? 0}% · GEM: ${p.gem_prob_pct ?? 0}%</div>
-        <div class="text-slate-300">Storm Fuel (CAPE): ${p.peak_cape_jkg} · Wind Shear: ${ktToMph(p.peak_shear_kt)} mph · Dew Pt: ${p.peak_dewpoint_f}°F</div>
-        <div class="text-slate-400">Peak Gust: ${p.peak_gust_mph} mph · Rain: ${p.precip_in.toFixed(2)}"${p.peak_window ? ` · Window: ${escapeHtml(p.peak_window)}` : ''}</div>
+        <div class="font-bold text-white">${escapeHtml(p.name)}, ${escapeHtml(p.state)} · Day ${dayOff} (${escapeHtml(day.day_label)})</div>
+        <div>Official SPC Day ${dayOff}: <strong class="text-amber-300">${spcP >= 15 ? `${spcP}% Severe` : escapeHtml(day.spc_status)}</strong></div>
+        <div>3-Center Combined: <strong class="font-mono text-amber-300">${combP}%</strong> (${escapeHtml(p.ingredients_level)})</div>
+        <div class="text-cyan-300 font-mono text-[11px]">Cons: ${consP}% · Euro: ${euroP}% · GFS: ${gfsP}% · GEM: ${gemP}%</div>
+        <div class="text-slate-300">Storm Fuel (CAPE): ${capeN} · Wind Shear: ${Math.round(Number(ktToMph(p.peak_shear_kt)) || 0)} mph · Dew Pt: ${dewN}°F</div>
+        <div class="text-slate-400">Peak Gust: ${gustN} mph · Rain: ${(Number(p.precip_in) || 0).toFixed(2)}"${p.peak_window ? ` · Window: ${escapeHtml(p.peak_window)}` : ''}</div>
         <div class="text-rose-300 text-[10.5px] font-semibold">Extended Uncertainty (${escapeHtml(day.uncertainty_level)}) — subject to major shifts</div>
       </div>`,
       { className: 'heeler-tooltip', direction: 'top' }

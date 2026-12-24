@@ -1,0 +1,11 @@
+[Unit]
+Description=Heeler Weather Network — Weekly Security Update Timer (Sundays 03:30 CT)
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+RandomizedDelaySec=15min
+Persistent=true
+Unit=heeler-security-update.service
+
+[Install]
+WantedBy=timers.target

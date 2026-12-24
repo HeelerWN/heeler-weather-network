@@ -215,7 +215,7 @@ def build_21yr_kriging_dataset(v1_st_ids: List[str], catalog_map: Dict[str, dict
     """
     if DATASET_20YR_NPZ.exists():
         print(f"Loading cached 21-year microclimate dataset: {DATASET_20YR_NPZ}", flush=True)
-        with np.load(DATASET_20YR_NPZ, allow_pickle=True) as z:
+        with np.load(DATASET_20YR_NPZ, allow_pickle=False) as z:
             return {k: z[k] for k in z.files}
 
     n_st = len(v1_st_ids)
@@ -639,7 +639,7 @@ def main() -> None:
     t_start = time.time()
     print("=== 21-YEAR (2005–2026) ARKANSAS 3D NEURAL-KERNEL MICROCLIMATE KRIGING ===", flush=True)
 
-    with np.load(V1_DATASET_NPZ, allow_pickle=True) as z:
+    with np.load(V1_DATASET_NPZ, allow_pickle=False) as z:
         v1_data = {k: z[k] for k in z.files}
     v1_st_ids = [str(s) for s in v1_data["station_ids"]]
 

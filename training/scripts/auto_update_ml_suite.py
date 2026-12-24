@@ -57,7 +57,7 @@ TRAINING_DATA_DIR = ROOT / "training" / "data"
 TRAINING_MODELS_DIR = ROOT / "training" / "models"
 BACKUP_DIR = RUNTIME_DATA_DIR / "ml_auto_backups"
 STATUS_JSON = RUNTIME_DATA_DIR / "ml_suite_auto_status.json"
-LOCK_FILE = Path("/tmp/heeler-ml-auto-update.lock")
+LOCK_FILE = RUNTIME_DATA_DIR / ".ml_auto_update.lock"
 
 TARGET_CONFIG: Dict[str, dict] = {
     "ml_mos_6m": {
