@@ -8,8 +8,10 @@
 //! returns `None` so production seamlessly falls back to physics scoring.
 
 use serde::Deserialize;
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::SystemTime;
 use tracing::{info, warn};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -220,7 +222,43 @@ pub struct SevereMlEngine {
     gefs_d48: Option<GefsDay48SevereBundle>,
 }
 
-static GLOBAL_SEVERE_ML: OnceLock<Arc<SevereMlEngine>> = OnceLock::new();
+struct SevereMlHotState {
+    data_dir: String,
+    bundle_path: PathBuf,
+    gefs_path: PathBuf,
+    last_check_epoch: AtomicI64,
+    inner: RwLock<(Option<SystemTime>, Option<SystemTime>, Arc<SevereMlEngine>)>,
+}
+
+static GLOBAL_SEVERE_ML: OnceLock<SevereMlHotState> = OnceLock::new();
+
+fn resolve_severe_paths(data_dir: &str) -> (PathBuf, PathBuf) {
+    let b_candidates = [
+        Path::new(data_dir).join("severe_ml_arkansas.json"),
+        Path::new("data/severe_ml_arkansas.json").to_path_buf(),
+        Path::new("backend-rs/data/severe_ml_arkansas.json").to_path_buf(),
+    ];
+    let g_candidates = [
+        Path::new(data_dir).join("gefs_day48_severe_ml.json"),
+        Path::new("data/gefs_day48_severe_ml.json").to_path_buf(),
+        Path::new("backend-rs/data/gefs_day48_severe_ml.json").to_path_buf(),
+    ];
+    let bp = b_candidates
+        .iter()
+        .find(|p| p.exists())
+        .cloned()
+        .unwrap_or_else(|| b_candidates[0].clone());
+    let gp = g_candidates
+        .iter()
+        .find(|p| p.exists())
+        .cloned()
+        .unwrap_or_else(|| g_candidates[0].clone());
+    (bp, gp)
+}
+
+fn file_mtime(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).ok().and_then(|m| m.modified().ok())
+}
 
 impl SevereMlEngine {
     pub fn load(data_dir: &str) -> Self {
@@ -358,12 +396,53 @@ impl SevereMlEngine {
 }
 
 pub fn init(data_dir: &str) {
+    let (bp, gp) = resolve_severe_paths(data_dir);
+    let bm = file_mtime(&bp);
+    let gm = file_mtime(&gp);
     let eng = Arc::new(SevereMlEngine::load(data_dir));
-    let _ = GLOBAL_SEVERE_ML.set(eng);
+    let now_ep = chrono::Utc::now().timestamp();
+    let _ = GLOBAL_SEVERE_ML.set(SevereMlHotState {
+        data_dir: data_dir.to_string(),
+        bundle_path: bp,
+        gefs_path: gp,
+        last_check_epoch: AtomicI64::new(now_ep),
+        inner: RwLock::new((bm, gm, eng)),
+    });
 }
 
 pub fn global() -> Option<Arc<SevereMlEngine>> {
-    GLOBAL_SEVERE_ML.get().cloned()
+    let st = GLOBAL_SEVERE_ML.get()?;
+    let now_ep = chrono::Utc::now().timestamp();
+    let prev_ep = st.last_check_epoch.load(Ordering::Relaxed);
+    if now_ep - prev_ep >= 60
+        && st
+            .last_check_epoch
+            .compare_exchange(prev_ep, now_ep, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let (bp, gp) = resolve_severe_paths(&st.data_dir);
+        let bm = file_mtime(&bp);
+        let gm = file_mtime(&gp);
+        let needs_reload = st
+            .inner
+            .read()
+            .ok()
+            .map(|g| (bm.is_some() && g.0 != bm) || (gm.is_some() && g.1 != gm))
+            .unwrap_or(false);
+        if needs_reload {
+            let fresh = SevereMlEngine::load(&st.data_dir);
+            if fresh.is_active() || fresh.has_gefs_d48() {
+                if let Ok(mut w) = st.inner.write() {
+                    info!(
+                        "Hot-reloaded Severe ML weights from {:?} / {:?}",
+                        st.bundle_path, st.gefs_path
+                    );
+                    *w = (bm, gm, Arc::new(fresh));
+                }
+            }
+        }
+    }
+    st.inner.read().ok().map(|g| Arc::clone(&g.2))
 }
 
 #[cfg(test)]

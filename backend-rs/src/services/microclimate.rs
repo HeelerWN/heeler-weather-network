@@ -60,9 +60,15 @@ fn default_blend_alpha() -> f64 {
     0.60
 }
 
-static MODEL: OnceLock<Option<MicroclimateArtifact>> = OnceLock::new();
+struct MicroclimateHotState {
+    path: std::path::PathBuf,
+    last_check_epoch: std::sync::atomic::AtomicI64,
+    inner: std::sync::RwLock<(Option<std::time::SystemTime>, Option<std::sync::Arc<MicroclimateArtifact>>)>,
+}
 
-/// Loads `ar_microclimate_net.json` once into static RAM at server startup.
+static MODEL: OnceLock<MicroclimateHotState> = OnceLock::new();
+
+/// Loads `ar_microclimate_net.json` into RAM at server startup and hot-reloads on `mtime` change.
 pub fn init(data_dir: &str) {
     let _ = get_model(Some(data_dir));
 }
@@ -73,45 +79,90 @@ pub fn is_active() -> bool {
         .unwrap_or(false)
 }
 
-fn get_model(data_dir: Option<&str>) -> Option<&'static MicroclimateArtifact> {
-    MODEL
-        .get_or_init(|| {
-            let mut candidates = Vec::new();
-            if let Some(dir) = data_dir {
-                candidates.push(Path::new(dir).join("ar_microclimate_net.json"));
-            }
-            candidates.push(Path::new("data/ar_microclimate_net.json").to_path_buf());
-            candidates.push(Path::new("backend-rs/data/ar_microclimate_net.json").to_path_buf());
+fn get_model(data_dir: Option<&str>) -> Option<std::sync::Arc<MicroclimateArtifact>> {
+    let st = MODEL.get_or_init(|| {
+        let mut candidates = Vec::new();
+        if let Some(dir) = data_dir {
+            candidates.push(Path::new(dir).join("ar_microclimate_net.json"));
+        }
+        candidates.push(Path::new("data/ar_microclimate_net.json").to_path_buf());
+        candidates.push(Path::new("backend-rs/data/ar_microclimate_net.json").to_path_buf());
 
-            for p in &candidates {
-                if let Ok(raw) = std::fs::read_to_string(p) {
-                    match serde_json::from_str::<MicroclimateArtifact>(&raw) {
-                        Ok(art) => {
-                            info!(
-                                "Loaded Arkansas Neural Kriging 3D Microclimate v{} from {:?} (temp={}, dew={}, alpha={:.2}; 3-yr unseen MAE {:.2}->{:.2}°F, dew {:.2}->{:.2}°F)",
-                                art.version,
-                                p,
-                                art.enabled,
-                                art.dew_enabled,
-                                art.blend_alpha,
-                                art.metrics.unseen_3yr_topo_mae_f,
-                                art.metrics.unseen_3yr_neural_mae_f,
-                                art.metrics.unseen_3yr_idw_dew_mae_f,
-                                art.metrics.unseen_3yr_neural_dew_mae_f,
-                            );
-                            return Some(art);
-                        }
-                        Err(e) => {
-                            warn!("Failed to parse {:?}: {}; Neural Kriging disabled.", p, e);
-                            return None;
+        let now_ep = chrono::Utc::now().timestamp();
+        for p in &candidates {
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                let mt = std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
+                match serde_json::from_str::<MicroclimateArtifact>(&raw) {
+                    Ok(art) => {
+                        info!(
+                            "Loaded Arkansas Neural Kriging 3D Microclimate v{} from {:?} (temp={}, dew={}, alpha={:.2}; 3-yr unseen MAE {:.2}->{:.2}°F, dew {:.2}->{:.2}°F)",
+                            art.version,
+                            p,
+                            art.enabled,
+                            art.dew_enabled,
+                            art.blend_alpha,
+                            art.metrics.unseen_3yr_topo_mae_f,
+                            art.metrics.unseen_3yr_neural_mae_f,
+                            art.metrics.unseen_3yr_idw_dew_mae_f,
+                            art.metrics.unseen_3yr_neural_dew_mae_f,
+                        );
+                        return MicroclimateHotState {
+                            path: p.clone(),
+                            last_check_epoch: std::sync::atomic::AtomicI64::new(now_ep),
+                            inner: std::sync::RwLock::new((mt, Some(std::sync::Arc::new(art)))),
+                        };
+                    }
+                    Err(e) => {
+                        warn!("Failed to parse {:?}: {}; Neural Kriging disabled.", p, e);
+                        return MicroclimateHotState {
+                            path: p.clone(),
+                            last_check_epoch: std::sync::atomic::AtomicI64::new(now_ep),
+                            inner: std::sync::RwLock::new((mt, None)),
+                        };
+                    }
+                }
+            }
+        }
+        warn!("Arkansas Neural Kriging artifact (ar_microclimate_net.json) not found; using IDW+Topo fallback.");
+        MicroclimateHotState {
+            path: candidates.into_iter().next().unwrap_or_default(),
+            last_check_epoch: std::sync::atomic::AtomicI64::new(now_ep),
+            inner: std::sync::RwLock::new((None, None)),
+        }
+    });
+
+    let now_ep = chrono::Utc::now().timestamp();
+    let prev_ep = st.last_check_epoch.load(std::sync::atomic::Ordering::Relaxed);
+    if now_ep - prev_ep >= 60
+        && !st.path.as_os_str().is_empty()
+        && st
+            .last_check_epoch
+            .compare_exchange(
+                prev_ep,
+                now_ep,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        if let Some(mt) = std::fs::metadata(&st.path).ok().and_then(|m| m.modified().ok()) {
+            let changed = st.inner.read().ok().map(|g| g.0 != Some(mt)).unwrap_or(false);
+            if changed {
+                if let Ok(raw) = std::fs::read_to_string(&st.path) {
+                    if let Ok(fresh) = serde_json::from_str::<MicroclimateArtifact>(&raw) {
+                        info!(
+                            "Hot-reloaded Arkansas Neural Kriging v{} from {:?}",
+                            fresh.version, st.path
+                        );
+                        if let Ok(mut w) = st.inner.write() {
+                            *w = (Some(mt), Some(std::sync::Arc::new(fresh)));
                         }
                     }
                 }
             }
-            warn!("Arkansas Neural Kriging artifact (ar_microclimate_net.json) not found; using IDW+Topo fallback.");
-            None
-        })
-        .as_ref()
+        }
+    }
+    st.inner.read().ok().and_then(|g| g.1.as_ref().cloned())
 }
 
 /// Exact Gaussian Error Function `erf(x)` (Abramowitz & Stegun 7.1.26, max error < 1.5e-7)
@@ -439,10 +490,10 @@ pub fn predict_microclimate(
         if wm <= 4.5 {
             calm_cnt += 1.0;
         }
-        // Only accumulate real wind vectors when wind >= 2.5 mph (avoids injecting fake 180° southerly
-        // anisotropy on dead-calm radiative inversion nights!)
-        if wm >= 2.5 {
-            if let Some(wd) = nb.wind_dir_deg {
+        // Match `train_spatial_microclimate_20yr.py:416` 1-to-1: accumulate real wind vectors when
+        // wind >= 1.5 mph and direction > 0° so calm-night terrain covariance matches trained weights!
+        if wm >= 1.5 {
+            if let Some(wd) = nb.wind_dir_deg.filter(|&d| d.is_finite() && d > 0.0) {
                 let wdir_rad = wd.to_radians();
                 sw_sum += wdir_rad.sin();
                 cw_sum += wdir_rad.cos();
@@ -480,13 +531,9 @@ pub fn predict_microclimate(
 
     let mean_sw = sw_sum / kf;
     let mean_cw = cw_sum / kf;
-    let w_mag = mean_sw.hypot(mean_cw);
-    let calm_isotropic = w_mag < 1e-3;
-    let (ux, uy) = if calm_isotropic {
-        (1.0, 0.0)
-    } else {
-        (-mean_sw / w_mag, -mean_cw / w_mag)
-    };
+    let wn = mean_sw.hypot(mean_cw) + 1e-6;
+    let ux = -mean_sw / wn;
+    let uy = -mean_cw / wn;
 
     let mut d2_along_ij = [[0.0_f64; K_MAX]; K_MAX];
     let mut d2_cross_ij = [[0.0_f64; K_MAX]; K_MAX];
@@ -518,16 +565,12 @@ pub fn predict_microclimate(
         };
         calm_couple[i] = sc.max(tgt_calm);
 
-        if calm_isotropic {
-            let r2_q = (x_i[i].powi(2) + y_i[i].powi(2)) / 900.0;
-            d2_along_q[i] = 0.5 * r2_q;
-            d2_cross_q[i] = 0.5 * r2_q;
-        } else {
-            let along_q = x_i[i] * ux + y_i[i] * uy;
-            let cross_q = -x_i[i] * uy + y_i[i] * ux;
-            d2_along_q[i] = (along_q / 30.0).powi(2);
-            d2_cross_q[i] = (cross_q / 30.0).powi(2);
-        }
+        // Exact parity with `train_spatial_microclimate_20yr.py:449-462` (under dead-calm `sw_sum=cw_sum=0`,
+        // `ux = uy = 0`, collapsing horizontal advection distance to 0 so Matérn-3/2 weights purely by 3D terrain!)
+        let along_q = x_i[i] * ux + y_i[i] * uy;
+        let cross_q = -x_i[i] * uy + y_i[i] * ux;
+        d2_along_q[i] = (along_q / 30.0).powi(2);
+        d2_cross_q[i] = (cross_q / 30.0).powi(2);
         d2_elev_q[i] = z_i[i].powi(2);
         d2_cdi_q[i] = cdi_i[i].powi(2);
         d2_tpi_q[i] = tpi_i[i].powi(2);
@@ -535,16 +578,10 @@ pub fn predict_microclimate(
         for j in 0..k {
             let dx = x_i[i] - x_i[j];
             let dy = y_i[i] - y_i[j];
-            if calm_isotropic {
-                let r2_ij = (dx * dx + dy * dy) / 900.0;
-                d2_along_ij[i][j] = 0.5 * r2_ij;
-                d2_cross_ij[i][j] = 0.5 * r2_ij;
-            } else {
-                let along = dx * ux + dy * uy;
-                let cross = -dx * uy + dy * ux;
-                d2_along_ij[i][j] = (along / 30.0).powi(2);
-                d2_cross_ij[i][j] = (cross / 30.0).powi(2);
-            }
+            let along = dx * ux + dy * uy;
+            let cross = -dx * uy + dy * ux;
+            d2_along_ij[i][j] = (along / 30.0).powi(2);
+            d2_cross_ij[i][j] = (cross / 30.0).powi(2);
             d2_elev_ij[i][j] = (z_i[i] - z_i[j]).powi(2);
             d2_cdi_ij[i][j] = (cdi_i[i] - cdi_i[j]).powi(2);
             d2_tpi_ij[i][j] = (tpi_i[i] - tpi_i[j]).powi(2);

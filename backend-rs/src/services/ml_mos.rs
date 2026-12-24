@@ -1,6 +1,9 @@
 use crate::services::topo;
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
 use tracing::{info, warn};
 
 /// Compact recursive LightGBM decision tree node exported by `training/scripts/train_ml_mos_v3.py`.
@@ -280,10 +283,30 @@ struct MlMosArtifact {
     winter_ice_prob_model: ProbModel,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug)]
+struct MlMosLiveState {
+    path: PathBuf,
+    last_check_epoch: AtomicI64,
+    inner: RwLock<(Option<SystemTime>, Option<Arc<MlMosArtifact>>)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct MlMosEngine {
     data_dir: String,
-    artifact: Option<MlMosArtifact>,
+    state: Arc<MlMosLiveState>,
+}
+
+impl Default for MlMosEngine {
+    fn default() -> Self {
+        Self {
+            data_dir: String::new(),
+            state: Arc::new(MlMosLiveState {
+                path: PathBuf::new(),
+                last_check_epoch: AtomicI64::new(0),
+                inner: RwLock::new((None, None)),
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -412,6 +435,8 @@ pub fn estimate_arkansas_elevation_ft(lat: f64, lon: f64) -> f64 {
 impl MlMosEngine {
     pub fn load(data_dir: &str) -> Self {
         let path = Path::new(data_dir).join("ml_mos_arkansas.json");
+        let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        let now_ep = chrono::Utc::now().timestamp();
         match std::fs::read_to_string(&path) {
             Ok(raw) => match serde_json::from_str::<MlMosArtifact>(&raw) {
                 Ok(art) => {
@@ -443,14 +468,22 @@ impl MlMosEngine {
                     );
                     Self {
                         data_dir: data_dir.to_string(),
-                        artifact: Some(art),
+                        state: Arc::new(MlMosLiveState {
+                            path,
+                            last_check_epoch: AtomicI64::new(now_ep),
+                            inner: RwLock::new((mtime, Some(Arc::new(art)))),
+                        }),
                     }
                 }
                 Err(e) => {
                     warn!("Failed to parse {:?}: {}; ML-MOS disabled.", path, e);
                     Self {
                         data_dir: data_dir.to_string(),
-                        artifact: None,
+                        state: Arc::new(MlMosLiveState {
+                            path,
+                            last_check_epoch: AtomicI64::new(now_ep),
+                            inner: RwLock::new((mtime, None)),
+                        }),
                     }
                 }
             },
@@ -458,10 +491,59 @@ impl MlMosEngine {
                 warn!("Arkansas ML-MOS artifact {:?} not found; ML-MOS disabled.", path);
                 Self {
                     data_dir: data_dir.to_string(),
-                    artifact: None,
+                    state: Arc::new(MlMosLiveState {
+                        path,
+                        last_check_epoch: AtomicI64::new(now_ep),
+                        inner: RwLock::new((None, None)),
+                    }),
                 }
             }
         }
+    }
+
+    /// Lightweight 60s `mtime` hot-reload check so weekly/biweekly retrains activate with zero restart!
+    fn current_artifact(&self) -> Option<Arc<MlMosArtifact>> {
+        let now_ep = chrono::Utc::now().timestamp();
+        let prev_ep = self.state.last_check_epoch.load(Ordering::Relaxed);
+        if now_ep - prev_ep >= 60
+            && !self.state.path.as_os_str().is_empty()
+            && self
+                .state
+                .last_check_epoch
+                .compare_exchange(prev_ep, now_ep, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            if let Some(mt) = std::fs::metadata(&self.state.path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+            {
+                let changed = self
+                    .state
+                    .inner
+                    .read()
+                    .ok()
+                    .map(|g| g.0 != Some(mt))
+                    .unwrap_or(false);
+                if changed {
+                    if let Ok(raw) = std::fs::read_to_string(&self.state.path) {
+                        if let Ok(fresh) = serde_json::from_str::<MlMosArtifact>(&raw) {
+                            info!(
+                                "Hot-reloaded Arkansas ML-MOS v{} from {:?}",
+                                fresh.version, self.state.path
+                            );
+                            if let Ok(mut w) = self.state.inner.write() {
+                                *w = (Some(mt), Some(Arc::new(fresh)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.state
+            .inner
+            .read()
+            .ok()
+            .and_then(|g| g.1.as_ref().cloned())
     }
 
     pub fn data_dir(&self) -> &str {
@@ -469,8 +551,8 @@ impl MlMosEngine {
     }
 
     pub fn is_active(&self) -> bool {
-        self.artifact
-            .as_ref()
+        self.current_artifact()
+            .as_deref()
             .map(|a| {
                 a.high_bias_model.enabled
                     || a.low_bias_model.enabled
@@ -484,8 +566,8 @@ impl MlMosEngine {
     }
 
     pub fn has_hourly_models(&self) -> bool {
-        self.artifact
-            .as_ref()
+        self.current_artifact()
+            .as_deref()
             .map(|a| {
                 a.hourly_temp_bias_model.enabled
                     || a.hourly_dewpoint_bias_model.enabled
@@ -496,7 +578,7 @@ impl MlMosEngine {
     }
 
     pub fn model_badge(&self) -> String {
-        match self.artifact.as_ref() {
+        match self.current_artifact().as_deref() {
             Some(a) if a.version >= 5 && self.has_hourly_models() => {
                 "Arkansas ML-MOS v5.1 (Seasonal Mondrian CQR-r + ACI)".to_string()
             }
@@ -512,8 +594,8 @@ impl MlMosEngine {
     }
 
     #[allow(dead_code)]
-    pub fn metrics(&self) -> Option<&MlMosMetrics> {
-        self.artifact.as_ref().map(|a| &a.metrics)
+    pub fn metrics(&self) -> Option<MlMosMetrics> {
+        self.current_artifact().map(|a| a.metrics.clone())
     }
 
     /// Instant (<1 µs) lookup of exact 1 km USGS DEM elevation & Cold-Drainage Index (`ring_mean - center`).
@@ -527,7 +609,7 @@ impl MlMosEngine {
     }
 
     pub fn predict_daily_adjustments(&self, inp: &MlMosInput) -> MlMosAdjustment {
-        let Some(ref art) = self.artifact else {
+        let Some(art) = self.current_artifact() else {
             return MlMosAdjustment::default();
         };
 
@@ -700,7 +782,7 @@ impl MlMosEngine {
 
     /// Evaluates all Phase 1 ML-MOS v3 hourly & winter multi-hazard heads in ~15 microseconds.
     pub fn predict_hourly_adjustments(&self, inp: &MlMosHourlyInput) -> MlMosHourlyAdjustment {
-        let Some(ref art) = self.artifact else {
+        let Some(art) = self.current_artifact() else {
             return MlMosHourlyAdjustment::default();
         };
         if !self.has_hourly_models() {
@@ -784,20 +866,17 @@ impl MlMosEngine {
             0.0
         };
 
-        // Trust caller's bias-adjusted Arctic-surge gate (`inp.eval_winter_ptype`) and evaluate on
-        // thermodynamically consistent bias-adjusted (T, Td, dep, RH, Tw) so Td <= T and Tw <= T always!
-        let winter_temp = inp.ens_temp_f + temp_delta_f;
-        let (winter_frozen_prob, winter_ice_prob) = if inp.eval_winter_ptype && winter_temp <= 44.0 {
-            let winter_dew = (inp.ens_dew_f + dewpoint_delta_f).min(winter_temp);
-            let winter_dep = (winter_temp - winter_dew).max(0.0);
-            let winter_rh = magnus_rh_pct(winter_temp, winter_dew);
-            let winter_tw = stull_wet_bulb_f(winter_temp, winter_rh);
+        // Gate winter p-type evaluation on either raw or bias-adjusted temperature <= 44°F so Arctic surges
+        // aren't missed, while evaluating `winter_frozen_prob_model` and `winter_ice_prob_model` on RAW
+        // `(ens_temp_f, dew, dep, rh, tw)` to match `train_ml_mos_v6.py:815–841` 1-to-1!
+        let winter_gate_temp = inp.ens_temp_f.min(inp.ens_temp_f + temp_delta_f);
+        let (winter_frozen_prob, winter_ice_prob) = if inp.eval_winter_ptype && winter_gate_temp <= 44.0 {
             let x_win = [
-                winter_temp,
-                winter_dew,
-                winter_dep,
-                winter_rh,
-                winter_tw,
+                inp.ens_temp_f,
+                dew,
+                dewpoint_dep_f,
+                rh,
+                tw,
                 inp.nbm_minus_gfs_temp_f,
                 wind,
                 sin_wdir,

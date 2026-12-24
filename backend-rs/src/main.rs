@@ -1037,7 +1037,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         let loc = find_location(Some(hub_id));
                         match build_home_forecast(&state, loc, false).await {
                             Ok(resp) => {
-                                state.cache.set(&key, &resp, 5500);
+                                state.cache.set(&key, &resp, home_cache_ttl_secs(&resp, 5500));
                             }
                             Err(e) => warn!("Auto-refresh home({}) failed: {}", hub_id, e),
                         }
@@ -1070,7 +1070,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                             }
                             match build_home_forecast(&state, loc.clone(), false).await {
                                 Ok(resp) => {
-                                    state.cache.set(&key, &resp, 10_800);
+                                    state.cache.set(&key, &resp, home_cache_ttl_secs(&resp, 10_800));
                                 }
                                 Err(e) => warn!("Secondary pre-warm home({}) failed: {}", loc.id, e),
                             }
@@ -1201,15 +1201,21 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 let _ = services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir)
                     .await;
                 if !(tick_count == 0 && services::ensemble::open_meteo_in_cooldown(&state.cache)) {
-                    for tf in ["1d", "3d", "7d"] {
-                        let key = format!("precip:{}:all:false:{}", tf, dp);
+                    for (tf, ptype) in [
+                        ("1d", "all"),
+                        ("3d", "all"),
+                        ("7d", "all"),
+                        ("3d", "snow"),
+                        ("3d", "ice"),
+                    ] {
+                        let key = format!("precip:{}:{}:false:{}", tf, ptype, dp);
                         if tick_count == 0
                             && (state.cache.get_fresh::<Value>(&key).is_some()
                                 || state.cache.get_stale::<Value>(&key).is_some())
                         {
                             continue;
                         }
-                        if let Ok(p) = build_precip_response(&state, tf, "all", false).await {
+                        if let Ok(p) = build_precip_response(&state, tf, ptype, false).await {
                             state.cache.set(&key, &p, 10900);
                         }
                     }
@@ -1636,7 +1642,7 @@ async fn home_handler(
                             };
                             match build_home_forecast(&bg_state, bg_loc, false).await {
                                 Ok(resp) => {
-                                    bg_state.cache.set(&bg_key, &resp, 3600);
+                                    bg_state.cache.set(&bg_key, &resp, home_cache_ttl_secs(&resp, 3600));
                                 }
                                 Err(e) => {
                                     warn!("Background SWR refresh for {} failed: {}", bg_key, e);
@@ -1660,14 +1666,19 @@ async fn home_handler(
 
     // Run cold builds inside a detached task so even if a mobile user taps Refresh mid-load,
     // the forecast finishes writing to SQLite and the immediate retry returns in ~0.25s!
-    let ttl = if allow_simulate_down { 300 } else { 3600 };
+    let base_ttl = if allow_simulate_down { 300 } else { 3600 };
     let build_state = Arc::clone(&state);
     let build_key = cache_key.clone();
     let build_loc = loc.clone();
     let build_handle = tokio::spawn(async move {
         let res = build_home_forecast(&build_state, build_loc, allow_simulate_down).await;
         if let Ok(ref resp) = res {
-            build_state.cache.set(&build_key, resp, ttl);
+            let eff_ttl = if allow_simulate_down {
+                300
+            } else {
+                home_cache_ttl_secs(resp, base_ttl)
+            };
+            build_state.cache.set(&build_key, resp, eff_ttl);
         }
         res
     });
@@ -1958,6 +1969,16 @@ async fn resolve_live_obs_for_location(
         .map(|o| (o, loc.asos_station.clone()))
 }
 
+/// Caps `/api/home` SQLite cache TTL to 300s (5 min) whenever a response was built from a degraded
+/// Tier-2/Tier-3 failover or stale Open-Meteo fallback so transient outages self-heal quickly!
+fn home_cache_ttl_secs(resp: &HomeResponse, default_ttl: i64) -> i64 {
+    if resp.meta.source_mode != "heeler_ai" || resp.meta.fallback_reason.is_some() {
+        300
+    } else {
+        default_ttl
+    }
+}
+
 async fn refresh_live_current_conditions(state: &Arc<AppState>, resp: &mut HomeResponse) {
     // Prune already-elapsed past hourly slots so cached/SWR responses always start at the current CT hour
     let now_ct = {
@@ -1991,6 +2012,71 @@ async fn refresh_live_current_conditions(state: &Arc<AppState>, resp: &mut HomeR
     apply_nowcast_seamless_blend(resp);
     reconcile_home_forecast(resp);
     resp.alerts = live_alerts;
+
+    // Keep cached AI briefing prose synchronized with newly issued live NWS Warnings/Watches & radar nowcast surges
+    if let Some(top_alert) = resp.alerts.iter().find(|a| {
+        a.local_match
+            && (a.event.contains("Warning")
+                || a.event.contains("Watch")
+                || a.event.contains("Emergency"))
+    }) {
+        let ev_lc = top_alert.event.to_ascii_lowercase();
+        let sum_lc = resp.ai_briefing.summary.to_ascii_lowercase();
+        let head_lc = resp.ai_briefing.headline.to_ascii_lowercase();
+        if !sum_lc.contains(&ev_lc) && !head_lc.contains(&ev_lc) {
+            if top_alert.event.contains("Warning") || top_alert.event.contains("Emergency") {
+                resp.ai_briefing.headline = format!(
+                    "ACTIVE {}: {}",
+                    top_alert.event.to_uppercase(),
+                    resp.location.name
+                );
+            }
+            if !resp.ai_briefing.summary.starts_with("LIVE NWS ALERT:") {
+                resp.ai_briefing.summary = format!(
+                    "LIVE NWS ALERT: Active {} in effect for {}. {}",
+                    top_alert.event, resp.location.name, resp.ai_briefing.summary
+                );
+            }
+            if !resp
+                .ai_briefing
+                .special_events
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(&top_alert.event))
+            {
+                resp.ai_briefing.special_events.insert(0, top_alert.event.clone());
+            }
+        }
+    }
+    let near_max_pop = resp
+        .hourly
+        .iter()
+        .take(2)
+        .map(|h| h.precip_chance_pct)
+        .max()
+        .unwrap_or(0);
+    if near_max_pop >= 60 {
+        let sum_lc = resp.ai_briefing.summary.to_ascii_lowercase();
+        if sum_lc.contains("dry conditions")
+            || sum_lc.contains("negligible rain")
+            || sum_lc.contains("no rain")
+        {
+            let near_cond = resp
+                .hourly
+                .iter()
+                .take(2)
+                .max_by_key(|h| h.precip_chance_pct)
+                .map(|h| h.condition.as_str())
+                .unwrap_or("Rain Showers");
+            resp.ai_briefing.summary = format!(
+                "LIVE RADAR UPDATE: {} ({}% chance over the next 1–2 hours) detected on local radar near {}. Highs near {}–{}°F.",
+                near_cond,
+                near_max_pop,
+                resp.location.name,
+                resp.today.high_min_f,
+                resp.today.high_max_f
+            );
+        }
+    }
 }
 
 async fn get_cached_domain_alerts(state: &Arc<AppState>, loc: &LocationSpec) -> Vec<models::AlertItem> {
@@ -2528,6 +2614,7 @@ fn reconcile_home_forecast(resp: &mut HomeResponse) {
     let mut today_hr_max = resp.current.temp_f.round() as i32;
     let mut today_hr_min = resp.current.temp_f.round() as i32;
     let mut today_hr_max_pop: u8 = 0;
+    let mut best_wet_hr: Option<(u8, String, String, String)> = None;
     let mut saw_today_hr = false;
     for h in &resp.hourly {
         if h.time_iso.starts_with(&today_date) {
@@ -2535,6 +2622,17 @@ fn reconcile_home_forecast(resp: &mut HomeResponse) {
             today_hr_max = today_hr_max.max(h.temp_max_f);
             today_hr_min = today_hr_min.min(h.temp_min_f);
             today_hr_max_pop = today_hr_max_pop.max(h.precip_chance_pct);
+            if h.precip_chance_pct >= 40
+                && h.precip_type != "None"
+                && best_wet_hr.as_ref().map(|b| h.precip_chance_pct > b.0).unwrap_or(true)
+            {
+                best_wet_hr = Some((
+                    h.precip_chance_pct,
+                    h.precip_type.clone(),
+                    h.condition.clone(),
+                    h.icon.clone(),
+                ));
+            }
         }
     }
     if saw_today_hr {
@@ -2548,6 +2646,16 @@ fn reconcile_home_forecast(resp: &mut HomeResponse) {
         }
         if resp.today.precip_chance_pct < today_hr_max_pop {
             resp.today.precip_chance_pct = today_hr_max_pop;
+        }
+        if today_hr_max_pop >= 40
+            && (resp.today.precip_type == "None"
+                || matches!(resp.today.icon.as_str(), "clear" | "partly-cloudy" | "cloudy"))
+        {
+            if let Some((_, ptype, cond, ic)) = best_wet_hr {
+                resp.today.precip_type = ptype;
+                resp.today.condition = cond;
+                resp.today.icon = ic;
+            }
         }
     }
     if resp.today.high_min_f > resp.today.high_max_f {
@@ -2568,6 +2676,9 @@ fn reconcile_home_forecast(resp: &mut HomeResponse) {
             first_day.low_min_f = resp.today.low_min_f;
             first_day.low_max_f = resp.today.low_max_f;
             first_day.precip_chance_pct = resp.today.precip_chance_pct;
+            first_day.precip_type = resp.today.precip_type.clone();
+            first_day.condition = resp.today.condition.clone();
+            first_day.icon = resp.today.icon.clone();
         }
     }
 }
@@ -2719,8 +2830,10 @@ async fn build_home_forecast(
                                 .max(severe_summary.wind_intensity)
                                 .max(severe_summary.hail_intensity);
                             severe_summary.headline = services::ensemble::severe_summary_headline(unified_max_i);
-                            severe_summary.arrival_window = pt.arrival_time.clone();
-                            severe_summary.end_window = pt.end_time.clone();
+                            if ens.storm_arrival.is_none() || pt.arrival_time.as_deref() == Some("Now") {
+                                severe_summary.arrival_window = pt.arrival_time.clone();
+                                severe_summary.end_window = pt.end_time.clone();
+                            }
                         }
                     }
                 }
@@ -2750,6 +2863,7 @@ async fn build_home_forecast(
                 }
             }
 
+            let used_stale_om = ens.used_stale_open_meteo;
             let tier_fallback_reason = match data_tier {
                 "nws_grid" => Some(
                     "Primary multi-model API rate-limited or temporarily unavailable — serving NOAA NDFD/NBM Direct Grid (Tier-2 Backup) with live observations & AI briefing."
@@ -2757,6 +2871,10 @@ async fn build_home_forecast(
                 ),
                 "met_no" => Some(
                     "Primary multi-model & NWS Grid APIs temporarily unavailable — serving MET Norway ECMWF Global (Tier-3 Backup) with live observations & AI briefing."
+                        .to_string(),
+                ),
+                "open_meteo" if used_stale_om => Some(
+                    "Serving cached multi-model ensemble run with live 5-min Arkansas station & radar updates while upstream Open-Meteo refreshes."
                         .to_string(),
                 ),
                 _ => None,
@@ -2803,7 +2921,16 @@ async fn build_home_forecast(
             .await
             {
                 let cached_hrrr_s3 = services::s3_nwp::get_cached_hrrr_s3(&state.cache);
-                let prior_high_nudge = if let Some(live_t) = refined_obs.temp_f {
+                let already_nudged_same_obs = data_tier == "open_meteo"
+                    && obs
+                        .as_ref()
+                        .and_then(|o| o.temp_f)
+                        .zip(refined_obs.temp_f)
+                        .map(|(t0, t1)| (t1 - t0).abs() < 0.8)
+                        .unwrap_or(false);
+                let prior_high_nudge = if already_nudged_same_obs {
+                    0
+                } else if let Some(live_t) = refined_obs.temp_f {
                     apply_realtime_bias_nudging(&mut home_resp, live_t, cached_hrrr_s3.as_ref())
                 } else {
                     0
@@ -3766,6 +3893,40 @@ fn evaluate_extended_hour_ingredients_with_cin(
     score.clamp(0.0, 100.0)
 }
 
+/// Exact 1-to-1 replica of `training/scripts/train_severe_ml_arkansas.py::eval_physics_hour` (lines 215-236)
+/// so `SevereMlInput.physics_score` matches the exact feature distribution seen by LightGBM during training!
+fn eval_ml_training_physics_hour(
+    cape_jkg: f64,
+    cin_jkg: f64,
+    shear_kt: f64,
+    dewpoint_f: f64,
+    precip_in: f64,
+) -> f64 {
+    if dewpoint_f < 52.0 || shear_kt < 25.0 {
+        return 0.0;
+    }
+    let instab = if cape_jkg >= 200.0 {
+        ((cape_jkg - 100.0) / 1700.0).clamp(0.18, 1.0)
+    } else if dewpoint_f >= 57.0 && shear_kt >= 42.0 && precip_in >= 0.08 {
+        0.36
+    } else {
+        return 0.0;
+    };
+    let shear_f = ((shear_kt - 20.0) / 38.0).clamp(0.20, 1.0);
+    let moist_f = ((dewpoint_f - 48.0) / 20.0).clamp(0.20, 1.0);
+    let pcp_boost = if precip_in >= 0.05 { 15.0 } else { 0.0 };
+    let mut score = (instab * shear_f * moist_f * 85.0 + pcp_boost).clamp(0.0, 100.0);
+    let cin_mag = if cin_jkg < 0.0 { -cin_jkg } else { 0.0 };
+    if cin_mag >= 250.0 && precip_in < 0.05 {
+        score *= 0.20;
+    } else if cin_mag >= 150.0 && precip_in < 0.05 {
+        score *= 0.45;
+    } else if cin_mag >= 100.0 && precip_in < 0.02 {
+        score *= 0.72;
+    }
+    score.clamp(0.0, 100.0)
+}
+
 #[allow(dead_code)]
 fn evaluate_extended_hour_ingredients(
     cape_jkg: f64,
@@ -3830,6 +3991,7 @@ struct ModelDayPointEval {
     max_gust_24h: f64,
     coinc_precip: f64,
     proxy_best_hr: usize,
+    ml_raw_score: f64,
     hourly_scores: [f64; 24],
 }
 
@@ -3926,6 +4088,10 @@ fn evaluate_model_day_point(
         out.sum_precip += pcp;
 
         let sc = evaluate_extended_hour_ingredients_with_cin(cape, cin, shear, dew, pcp_win);
+        let ml_sc = eval_ml_training_physics_hour(cape, cin, shear, dew, pcp);
+        if ml_sc > out.ml_raw_score {
+            out.ml_raw_score = ml_sc;
+        }
         let rel_hr = h_idx - hr_start;
         if rel_hr < 24 {
             out.hourly_scores[rel_hr] = sc;
@@ -4036,14 +4202,18 @@ fn blend_three_center_hourly_curve(
     (curve, start_ct)
 }
 
-/// Computes a smooth, bimodal-resistant peak convective-day relative hour (`0..23`) from a 24-hour score curve:
-/// 1) Applies a `[0.25, 0.50, 0.25]` 3-hour temporal filter to suppress single-hour convective noise.
-/// 2) On Day 1 (`min_rel_hr = Some(now_rel - 1)`), prefers active/upcoming hours whenever genuine upcoming
-///    signal exists (`>= 30%` of full-day peak and `>= 3.0`), preventing already-ended afternoon showers from
-///    hiding an approaching evening/overnight severe line.
-/// 3) Uses a `max(0, v - 0.35 * peak)^2`-weighted centroid in linear convective-day hours (`0..23`) so near-tied
-///    bimodal Euro/GFS peaks shift smoothly (`<= 1h`) across neighboring towns instead of jumping 5 hours!
-fn pick_smooth_peak_rel_hour(raw_curve: &[f64; 24], min_rel_hr: Option<usize>) -> Option<usize> {
+/// Identifies the dominant contiguous convective wave `(peak_rel_hr, onset_rel_hr, end_rel_hr)` from a
+/// 24-hour score curve:
+/// 1) Applies `[0.25, 0.50, 0.25]` temporal smoothing.
+/// 2) On Day 1 (`min_rel_hr`), focuses on active/upcoming hours whenever upcoming signal exists.
+/// 3) Segments contiguous active waves (`sm[h] >= max(0.30 * active_max, 1.2)`, bridging 1-hour lulls) and
+///    selects the wave with maximum integrated convective energy `sum(sm[h]^2)` — NEVER averaging bimodal
+///    morning + evening storm waves into the dry afternoon lull!
+/// 4) Returns `(centroid_peak_rel_hr, wave_onset_rel_hr, wave_end_rel_hr)`.
+fn pick_convective_wave_window(
+    raw_curve: &[f64; 24],
+    min_rel_hr: Option<usize>,
+) -> Option<(usize, usize, usize)> {
     let mut sm = [0.0_f64; 24];
     for h in 0..24 {
         let prev = if h > 0 { raw_curve[h - 1] } else { raw_curve[h] };
@@ -4069,38 +4239,75 @@ fn pick_smooth_peak_rel_hour(raw_curve: &[f64; 24], min_rel_hr: Option<usize>) -
     if active_max <= 0.5 {
         return None;
     }
-    let floor = active_max * 0.35;
+    let wave_thresh = (active_max * 0.30).max(1.2);
+    let mut active_mask = [false; 24];
+    for h in start_h..24 {
+        active_mask[h] = sm[h] >= wave_thresh;
+    }
+    for h in (start_h + 1)..23 {
+        if !active_mask[h] && active_mask[h - 1] && active_mask[h + 1] && sm[h] >= wave_thresh * 0.55 {
+            active_mask[h] = true;
+        }
+    }
+    let mut best_wave: Option<(usize, usize, f64)> = None;
+    let mut h = start_h;
+    while h < 24 {
+        if !active_mask[h] {
+            h += 1;
+            continue;
+        }
+        let w_s = h;
+        let mut energy = 0.0_f64;
+        while h < 24 && active_mask[h] {
+            energy += sm[h] * sm[h];
+            h += 1;
+        }
+        let w_e = h - 1;
+        if best_wave.map(|b| energy > b.2).unwrap_or(true) {
+            best_wave = Some((w_s, w_e, energy));
+        }
+    }
+    let (w_s, w_e, _) = best_wave?;
+    let wave_max = sm[w_s..=w_e].iter().copied().fold(0.0_f64, f64::max);
+    let floor = wave_max * 0.35;
     let mut w_sum = 0.0_f64;
     let mut h_sum = 0.0_f64;
-    for h in start_h..24 {
-        let excess = (sm[h] - floor).max(0.0);
+    for hr in w_s..=w_e {
+        let excess = (sm[hr] - floor).max(0.0);
         if excess > 0.0 {
             let w = excess * excess;
             w_sum += w;
-            h_sum += w * (h as f64);
+            h_sum += w * (hr as f64);
         }
     }
-    if w_sum > 0.0 {
-        Some((h_sum / w_sum).round().clamp(0.0, 23.0) as usize)
+    let peak_rel = if w_sum > 0.0 {
+        (h_sum / w_sum).round().clamp(w_s as f64, w_e as f64) as usize
     } else {
-        sm[start_h..24]
+        w_s + sm[w_s..=w_e]
             .iter()
             .enumerate()
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(off, _)| start_h + off)
-    }
+            .map(|(off, _)| off)
+            .unwrap_or(0)
+    };
+    let onset_rel = w_s.min(peak_rel.saturating_sub(2)).max(start_h);
+    let end_rel = (w_e + 1).max(peak_rel + 2).min(onset_rel + 8);
+    Some((peak_rel, onset_rel, end_rel))
 }
 
-/// Spatio-temporal mesoscale arrival-hour smoother across all 61 domain stations:
+fn pick_smooth_peak_rel_hour(raw_curve: &[f64; 24], min_rel_hr: Option<usize>) -> Option<usize> {
+    pick_convective_wave_window(raw_curve, min_rel_hr).map(|(pk, _, _)| pk)
+}
+
+/// Spatio-temporal mesoscale arrival-window smoother across all 61 domain stations:
 /// blends each hub's 24-hour 3-center consensus curve across a `60 km` Gaussian neighborhood (`150 km` cutoff)
-/// BEFORE picking each town's smooth peak hour — eliminating 5–11 hr jumps between adjacent towns (like Beebe
-/// and Searcy or Heber Springs) while preserving true West-to-East frontal progression across Arkansas!
-fn smooth_mesoscale_arrival_hours(
+/// BEFORE picking each town's dominant convective wave `(peak_ct_hr, onset_ct_hr, end_ct_hr)`!
+fn smooth_mesoscale_arrival_windows(
     coords: &[(f64, f64)],
     curves: &[[f64; 24]],
     start_ct_hrs: &[usize],
     min_rel_hr: Option<usize>,
-) -> Vec<Option<usize>> {
+) -> Vec<Option<(usize, usize, usize)>> {
     const SIGMA_KM: f64 = 60.0;
     const MAX_DIST_KM: f64 = 150.0;
     const TWO_SIGMA2: f64 = 2.0 * SIGMA_KM * SIGMA_KM;
@@ -4132,10 +4339,25 @@ fn smooth_mesoscale_arrival_hours(
                 *v /= w_sum;
             }
         }
-        out[i] = pick_smooth_peak_rel_hour(&sp_curve, min_rel_hr)
-            .map(|rel| (start_ct_hrs[i] + rel) % 24);
+        out[i] = pick_convective_wave_window(&sp_curve, min_rel_hr).map(|(pk, ons, end)| {
+            let s = start_ct_hrs[i];
+            ((s + pk) % 24, (s + ons) % 24, (s + end) % 24)
+        });
     }
     out
+}
+
+#[allow(dead_code)]
+fn smooth_mesoscale_arrival_hours(
+    coords: &[(f64, f64)],
+    curves: &[[f64; 24]],
+    start_ct_hrs: &[usize],
+    min_rel_hr: Option<usize>,
+) -> Vec<Option<usize>> {
+    smooth_mesoscale_arrival_windows(coords, curves, start_ct_hrs, min_rel_hr)
+        .into_iter()
+        .map(|opt| opt.map(|(pk, _, _)| pk))
+        .collect()
 }
 
 /// Blends up to 3 global models (ECMWF IFS 45% + NOAA GFS 35% + Canadian GEM 20%) with
@@ -5246,14 +5468,16 @@ fn extract_domain_freezing_level_ft(state: &Arc<AppState>, day: u8, date_iso: &s
             }
         }
     }
-    let mut sum_ft = 0.0_f64;
-    let mut count = 0usize;
+    // Compute per-station convective-window MINIMUM 0°C freezing level (matching `min_frz_ft` in
+    // `train_severe_ml_arkansas.py`), then take the 25th-percentile across hubs!
+    let mut station_mins: Vec<f64> = Vec::with_capacity(entries.len());
     for entry in &entries {
         let Some(h) = entry.get("hourly").and_then(|v| v.as_object()) else {
             continue;
         };
         let (start_hr, end_hr, _) = find_convective_day_window(h, date_iso, fallback_start);
         let units = entry.get("hourly_units").and_then(|v| v.as_object());
+        let mut st_min = f64::INFINITY;
         for (k, v) in h {
             if !k.starts_with("freezing_level_height") {
                 continue;
@@ -5268,16 +5492,18 @@ fn extract_domain_freezing_level_ft(state: &Arc<AppState>, day: u8, date_iso: &s
                 for item in arr.iter().take(hi).skip(start_hr.min(hi)) {
                     if let Some(raw_v) = item.as_f64().filter(|x| x.is_finite()) {
                         let ft = if unit_is_m { raw_v * 3.28084 } else { raw_v };
-                        if (0.0..=24_000.0).contains(&ft) {
-                            sum_ft += ft;
-                            count += 1;
+                        if (0.0..=24_000.0).contains(&ft) && ft < st_min {
+                            st_min = ft;
                         }
                     }
                 }
             }
         }
+        if st_min.is_finite() {
+            station_mins.push(st_min);
+        }
     }
-    if count == 0 {
+    if station_mins.is_empty() {
         // Fallback to live 12Z/00Z ECMWF IFS S3 upper-air 850 hPa T + 700-500 lapse rate matched strictly by date_iso
         if let Some(ec) = services::s3_nwp::get_cached_ecmwf_s3(&state.cache) {
             let mut ec_sum = 0.0_f64;
@@ -5305,8 +5531,9 @@ fn extract_domain_freezing_level_ft(state: &Arc<AppState>, day: u8, date_iso: &s
         }
         return None;
     }
-    let avg_ft = sum_ft / count as f64;
-    Some(((avg_ft / 100.0).round() * 100.0) as i32)
+    station_mins.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let q25_ft = station_mins[station_mins.len() / 4];
+    Some(((q25_ft / 100.0).round() * 100.0) as i32)
 }
 
 fn format_ct_hour_single(hr: usize) -> String {
@@ -5693,8 +5920,36 @@ async fn build_independent_day13_severe_points(
 
         let eval_at = |arr: Option<&Vec<Value>>| -> Option<ModelDayPointEval> {
             let h = arr?.get(loc_idx)?.get("hourly")?.as_object()?;
-            let (hr_s, hr_e, s_ct) = find_convective_day_window(h, &date_iso, fallback_hr_start);
-            evaluate_model_day_point(h, hr_s, hr_e, s_ct)
+            let (hr_s, hr_e, s_ct) = find_convective_day_window(h, date_iso, fallback_hr_start);
+            let ev_main = evaluate_model_day_point(h, hr_s, hr_e, s_ct);
+            // P0-1 Nocturnal 06Z–12Z (Midnight–6 AM CT) Day-1 protection:
+            // When SPC rolls Day 1 at 06Z to `date_iso 12Z–12Z`, `hr_s` starts at 06:00/07:00 CT,
+            // which would otherwise skip active Midnight–6 AM CT squall lines happening RIGHT NOW!
+            if day == 1 {
+                let now_u = Utc::now();
+                let ct_off = services::solar::us_central_offset_hours_utc(now_u);
+                let now_ct = now_u + chrono::Duration::hours(ct_off as i64);
+                let now_marker = now_ct.format("%Y-%m-%dT%H:00").to_string();
+                let now_ct_hr = chrono::Timelike::hour(&now_ct) as usize;
+                if let Some(times) = h.get("time").and_then(|v| v.as_array()) {
+                    if let Some(pos_now) = times.iter().position(|v| v.as_str() == Some(now_marker.as_str())) {
+                        if pos_now < hr_s && hr_s - pos_now <= 8 {
+                            let ev_noc = evaluate_model_day_point(
+                                h,
+                                pos_now,
+                                (pos_now + 24).min(hr_e).min(times.len()),
+                                now_ct_hr,
+                            );
+                            return match (ev_main, ev_noc) {
+                                (Some(m), Some(n)) if n.score > m.score + 0.5 => Some(n),
+                                (Some(m), _) => Some(m),
+                                (None, n) => n,
+                            };
+                        }
+                    }
+                }
+            }
+            ev_main
         };
         let ev_euro = eval_at(euro_arr);
         let ev_gfs = eval_at(gfs_arr);
@@ -5815,7 +6070,7 @@ async fn build_independent_day13_severe_points(
                     .map(|(w, m)| (*w, m.coinc_cin))
                     .collect();
                 let coinc_cin_avg = if cin_entries.is_empty() {
-                    0.0
+                    hrrr_city.map(|c| (c.mlcin_jkg as f64).min(0.0)).unwrap_or(-55.0)
                 } else {
                     let cw: f64 = cin_entries.iter().map(|(w, _)| *w).sum();
                     cin_entries.iter().map(|(w, c)| w * c).sum::<f64>() / cw
@@ -5825,20 +6080,52 @@ async fn build_independent_day13_severe_points(
                 let doy = chrono::NaiveDate::parse_from_str(date_iso, "%Y-%m-%d")
                     .map(|d| chrono::Datelike::ordinal(&d))
                     .unwrap_or(180);
+                // Blend Day-1 3 km HRRR CAM storm-core peaks (50% weight when stronger) so 3 km HRRR-trained
+                // LightGBM trees receive CAM-scale CAPE, shear, and gusts instead of smoothed 25 km averages!
+                let (ml_coinc_cape, ml_max_cape, ml_coinc_sh06, ml_max_sh06, ml_sh01, ml_coinc_gust, ml_max_gust) =
+                    if let Some(hc) = hrrr_city {
+                        let hc_cape = hc.mlcape_jkg.max(0) as f64;
+                        let hc_sh06 = hc.shear_0_6km_kt.max(0) as f64;
+                        let hc_sh01 = hc.shear_0_1km_kt.max(0) as f64;
+                        let hc_gust = hc.gust_mph.max(0) as f64;
+                        let g_max_cape = wavg(|m| m.max_cape_24h);
+                        let g_max_sh06 = wavg(|m| m.max_shear_24h);
+                        let g_sh01 = wavg(|m| m.coinc_shear01);
+                        let g_max_gust = wavg(|m| m.max_gust_24h);
+                        (
+                            max_cape.max(0.5 * max_cape + 0.5 * hc_cape),
+                            g_max_cape.max(0.5 * g_max_cape + 0.5 * hc_cape),
+                            max_shear.max(0.5 * max_shear + 0.5 * hc_sh06),
+                            g_max_sh06.max(0.5 * g_max_sh06 + 0.5 * hc_sh06),
+                            g_sh01.max(0.5 * g_sh01 + 0.5 * hc_sh01),
+                            max_gust.max(0.5 * max_gust + 0.5 * hc_gust),
+                            g_max_gust.max(0.5 * g_max_gust + 0.5 * hc_gust),
+                        )
+                    } else {
+                        (
+                            max_cape,
+                            wavg(|m| m.max_cape_24h),
+                            max_shear,
+                            wavg(|m| m.max_shear_24h),
+                            wavg(|m| m.coinc_shear01),
+                            max_gust,
+                            wavg(|m| m.max_gust_24h),
+                        )
+                    };
                 let ml_inp = services::severe_ml::SevereMlInput {
-                    physics_score: score,
-                    coinc_cape: max_cape,
-                    max_cape: wavg(|m| m.max_cape_24h),
+                    physics_score: wavg(|m| m.ml_raw_score).max(score),
+                    coinc_cape: ml_coinc_cape,
+                    max_cape: ml_max_cape,
                     coinc_cin: coinc_cin_avg,
-                    coinc_shear06_kt: max_shear,
-                    max_shear06_kt: wavg(|m| m.max_shear_24h),
-                    coinc_llj850_kt: wavg(|m| m.coinc_llj850),
-                    coinc_shear01_kt: wavg(|m| m.coinc_shear01),
+                    coinc_shear06_kt: ml_coinc_sh06,
+                    max_shear06_kt: ml_max_sh06,
+                    coinc_llj850_kt: wavg(|m| m.coinc_llj850).max(0.5 * wavg(|m| m.coinc_llj850) + 0.5 * ecmwf_llj),
+                    coinc_shear01_kt: ml_sh01,
                     coinc_veer_srh_proxy: wavg(|m| m.coinc_veer_srh),
                     coinc_dew_f: max_dew,
                     max_dew_f: wavg(|m| m.max_dew_24h),
-                    coinc_gust_mph: max_gust,
-                    max_gust_mph: wavg(|m| m.max_gust_24h),
+                    coinc_gust_mph: ml_coinc_gust,
+                    max_gust_mph: ml_max_gust,
                     coinc_precip_in: coinc_pcp_robust,
                     sum_precip_in: sum_precip,
                     min_frz_ft: city_frz_ft,
@@ -6123,7 +6410,7 @@ async fn build_independent_day13_severe_points(
     };
     let raw_curves: Vec<[f64; 24]> = raw_pts.iter().map(|r| r.ens_hourly_scores).collect();
     let raw_starts: Vec<usize> = raw_pts.iter().map(|r| r.start_ct_hr).collect();
-    let smooth_ct_hrs = smooth_mesoscale_arrival_hours(&raw_coords, &raw_curves, &raw_starts, day1_min_rel_hr);
+    let smooth_ct_wins = smooth_mesoscale_arrival_windows(&raw_coords, &raw_curves, &raw_starts, day1_min_rel_hr);
 
     let mut out = Vec::with_capacity(raw_pts.len());
     for (i, rp) in raw_pts.into_iter().enumerate() {
@@ -6184,7 +6471,12 @@ async fn build_independent_day13_severe_points(
         // so live storm tracks are NEVER frozen for 1–3 hours in the severe cache!
         let has_signal = torn_p >= 2 || wind_p >= 5 || hail_p >= 5;
         let (arrival_time, end_time) = if has_signal {
-            if let Some(ct_hr) = smooth_ct_hrs[i].or(rp.best_ct_hr) {
+            if let Some((_, ons_ct, end_ct)) = smooth_ct_wins[i] {
+                (
+                    Some(format_ct_hour_single(ons_ct)),
+                    Some(format_ct_hour_single(end_ct)),
+                )
+            } else if let Some(ct_hr) = rp.best_ct_hr {
                 (
                     Some(format_ct_hour_single((ct_hr + 22) % 24)),
                     Some(format_ct_hour_single((ct_hr + 2) % 24)),
@@ -6340,6 +6632,10 @@ fn apply_live_day1_storm_overlay(state: &Arc<AppState>, resp: &mut SevereMapResp
             }
         }
         if changed {
+            if pt.arrival_time.is_none() {
+                pt.arrival_time = Some("Now".into());
+                pt.end_time = Some("+2 hrs".into());
+            }
             pt.tornado_intensity =
                 services::ensemble::severe_risk_level_5(pt.tornado_prob_pct, pt.tornado_sig, true);
             pt.wind_intensity =

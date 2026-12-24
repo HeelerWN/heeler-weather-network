@@ -390,9 +390,12 @@ def main() -> None:
     all_prob_hours = d1_prob_hours + d2_prob_hours
 
     cycle_dt = dt.datetime.strptime(cycle_id, "%Y%m%d%H").replace(tzinfo=dt.timezone.utc)
-    # Active SPC Day 1 convective date (rolls cleanly at 06Z)
-    active_d1_date = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=6)).strftime("%Y-%m-%d")
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    min_active_utc = now_utc - dt.timedelta(minutes=30)
+    # Active SPC Day 1 convective date (rolls cleanly at 06Z, while keeping active 06Z–12Z nocturnal hours in Day 1!)
+    active_d1_date = (now_utc - dt.timedelta(hours=6)).strftime("%Y-%m-%d")
     active_d2_date = (dt.datetime.strptime(active_d1_date, "%Y-%m-%d") + dt.timedelta(days=1)).strftime("%Y-%m-%d")
+    d1_end_utc = dt.datetime.strptime(active_d2_date + "T12:00:00Z", "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
 
     def conv_date_for_fh(fh_str: str) -> str:
         valid_utc = cycle_dt + dt.timedelta(hours=int(fh_str))
@@ -570,9 +573,17 @@ def main() -> None:
             "hlcy200": max_group_hours("hlcy200", hrs),
         }
 
-    # Align legacy d1/d2 composites strictly to active SPC Day 1 and Day 2 convective dates (fallback to f03..f24/f27..f48 if absent)
-    d1_hrs_aligned = date_to_hours.get(active_d1_date) or d1_prob_hours
-    d2_hrs_aligned = date_to_hours.get(active_d2_date) or ([] if not has_d2 else d2_prob_hours)
+    # Align Day 1 / Day 2 composites strictly to active non-expired forecast hours (`valid_utc >= min_active_utc`),
+    # including active 06Z–12Z pre-dawn nocturnal hours in Day 1 across the 06Z rollover!
+    d1_active_live = [
+        h for h in all_prob_hours
+        if min_active_utc <= (cycle_dt + dt.timedelta(hours=int(h))) <= d1_end_utc
+    ]
+    d1_hrs_aligned = d1_active_live or (date_to_hours.get(active_d1_date) or d1_prob_hours)[-1:]
+    d2_hrs_aligned = [
+        h for h in (date_to_hours.get(active_d2_date) or ([] if not has_d2 else d2_prob_hours))
+        if (cycle_dt + dt.timedelta(hours=int(h))) > d1_end_utc
+    ]
     has_d2_aligned = bool(d2_hrs_aligned)
 
     uh25_d1 = max_group_hours("uh25", d1_hrs_aligned)

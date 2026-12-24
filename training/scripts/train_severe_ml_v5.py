@@ -17,6 +17,7 @@ Why 5 years (2021–2025) — and NOT 20 years — makes 100% meteorological sen
 
 from __future__ import annotations
 
+import argparse
 import concurrent.futures
 import json
 import os
@@ -231,26 +232,39 @@ def build_or_load_v5_dataset(sess: requests.Session) -> pd.DataFrame:
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description="Heeler Severe ML Trainer (Full HRRR v4 Era)")
+    ap.add_argument("--out", type=str, default="", help="Optional separate candidate JSON output path (never touches deployed OUT_JSON).")
+    ap.add_argument("--taper-noc-pcp", action="store_true", help="Taper extreme >0.55\" nocturnal 3x precip spikes cleanly.")
+    args = ap.parse_args()
+    target_out = Path(args.out).resolve() if args.out else OUT_JSON
+    candidate_only = bool(args.out)
+
     t0 = time.time()
     print("=" * 92, flush=True)
-    print("  Heeler Weather — Severe ML v5 Trainer (5-Year Full HRRR v4 Era: 2021–2025)", flush=True)
+    print("  Heeler Weather — Severe ML Trainer (Dynamic Rolling HRRR v4 Era + Untouched Test Gate)", flush=True)
     print("=" * 92, flush=True)
 
     sess = make_session()
     sess.mount("https://", requests.adapters.HTTPAdapter(pool_connections=64, pool_maxsize=96))
-    df = build_or_load_v5_dataset(sess)
+    df = build_or_load_v5_dataset(sess).copy()
+    if args.taper_noc_pcp and "noc_sum_precip_in" in df.columns:
+        raw_noc = df["noc_sum_precip_in"].fillna(0.0).to_numpy(dtype=np.float64)
+        # Recover un-inflated 1x 2-step sum `raw_noc / 3.0` and apply physical convective downburst cap `+ 0.65"`
+        tapered_noc = np.minimum(raw_noc, (raw_noc / 3.0) + 0.65)
+        df["sum_precip_in"] = np.maximum(0.0, df["sum_precip_in"].to_numpy(dtype=np.float64) - (raw_noc - tapered_noc))
 
-    tr_df = df[df["year"] <= 2023].reset_index(drop=True)
-    va_df = df[df["year"] == 2024].reset_index(drop=True)
-    te_df = df[df["year"] == 2025].reset_index(drop=True)
+    max_yr = int(df["year"].max())
+    te_yr = max_yr
+    va_yr = max_yr - 1
+    tr_df = df[df["year"] <= max_yr - 2].reset_index(drop=True)
+    va_df = df[df["year"] == va_yr].reset_index(drop=True)
+    te_df = df[df["year"] == te_yr].reset_index(drop=True)
     print(
-        f"Chronological split: Train(2021-2023)={len(tr_df):,} | Val(2024)={len(va_df):,} | UNSEEN_TEST(2025)={len(te_df):,}",
+        f"Chronological split: Train(2021-{max_yr - 2})={len(tr_df):,} | Val({va_yr})={len(va_df):,} | UNSEEN_TEST({te_yr})={len(te_df):,}",
         flush=True,
     )
 
     prev_v4 = json.loads(OUT_JSON.read_text()) if OUT_JSON.exists() else {}
-    if OUT_JSON.exists() and not V4_BACKUP_JSON.exists():
-        shutil.copy2(OUT_JSON, V4_BACKUP_JSON)
 
     base_te = baseline_physics_probs(te_df)
     print("\n--- STRICT UNSEEN 2025 HOLDOUT BENCHMARK (Severe ML v5 vs Deployed v4) ---", flush=True)
@@ -289,14 +303,24 @@ def main() -> None:
         prev_met = (prev_v4.get("metrics") or {}).get("heads", {}).get(name) if isinstance(prev_v4, dict) else None
 
         beat_v4 = True
-        if isinstance(prev_head, dict) and prev_head.get("enabled") and isinstance(prev_met, dict):
-            v4_bss = float(prev_met.get("ml_bss", -9.0))
-            v4_auc = float(prev_met.get("ml_auc", 0.0))
-            v4_ap = float(prev_met.get("ml_pr_auc", 0.0))
+        if isinstance(prev_head, dict) and prev_head.get("enabled"):
+            # Evaluate BOTH current deployed trees and candidate trees directly on identical `te_df` rows!
+            f_use = fcols if fcols is not None else SEVERE_FEATURES
+            X_te_cur = te_df[SEVERE_FEATURES].to_numpy(dtype=np.float64)
+            cur_raw = eval_trees_raw(prev_head["trees"], X_te_cur)
+            cur_p = 1.0 / (1.0 + np.exp(-np.clip(float(prev_head.get("cal_scale", 1.0)) * cur_raw + float(prev_head.get("cal_bias", 0.0)), -20.0, 20.0)))
+            cur_p = np.where(te_df["max_dew_f"].to_numpy() < 46.0, 0.0, np.clip(cur_p, 0.0, 0.90))
+            y_te_arr = te_df[ycol].to_numpy(dtype=np.int32)
+            climo_br = float(np.mean((y_te_arr.mean() - y_te_arr) ** 2))
+            cur_br = float(np.mean((cur_p - y_te_arr) ** 2))
+            v4_bss = 1.0 - cur_br / max(climo_br, 1e-9)
+            v4_auc = float(roc_auc_score(y_te_arr, cur_p)) if y_te_arr.sum() > 0 else 0.0
+            from sklearn.metrics import average_precision_score as _ap_score
+            v4_ap = float(_ap_score(y_te_arr, cur_p)) if y_te_arr.sum() > 0 else 0.0
             v5_bss = float(m_obj["ml_bss"])
             v5_auc = float(m_obj["ml_auc"])
             v5_ap = float(m_obj["ml_pr_auc"])
-            # Strict improvement gate: beat v4 on BSS without hurting AUC, OR beat v4 on BOTH AUC & PR-AUC without hurting BSS > 0.002!
+            # Strict improvement gate on identical unseen test year:
             beat_v4 = bool(
                 h_obj.get("enabled")
                 and (
@@ -306,20 +330,20 @@ def main() -> None:
             )
             if beat_v4:
                 print(
-                    f"    -> [{name.upper()} PROMOTED v5] BSS {v4_bss:+.4f}->{v5_bss:+.4f} | "
+                    f"    -> [{name.upper()} PROMOTED] BSS {v4_bss:+.4f}->{v5_bss:+.4f} | "
                     f"AUC {v4_auc:.4f}->{v5_auc:.4f} | PR-AUC {v4_ap:.4f}->{v5_ap:.4f}",
                     flush=True,
                 )
                 promoted_heads.append(name)
             else:
                 print(
-                    f"    -> [{name.upper()} KEPT v4]     v4 BSS={v4_bss:+.4f} AUC={v4_auc:.4f} PR={v4_ap:.4f} vs "
-                    f"v5 BSS={v5_bss:+.4f} AUC={v5_auc:.4f} PR={v5_ap:.4f}",
+                    f"    -> [{name.upper()} KEPT CUR] cur BSS={v4_bss:+.4f} AUC={v4_auc:.4f} PR={v4_ap:.4f} vs "
+                    f"cand BSS={v5_bss:+.4f} AUC={v5_auc:.4f} PR={v5_ap:.4f}",
                     flush=True,
                 )
                 h_obj = prev_head
-                m_obj = dict(prev_met)
-                m_obj["preserved_from_v4"] = True
+                m_obj = dict(prev_met) if isinstance(prev_met, dict) else dict(m_obj)
+                m_obj["preserved_from_current"] = True
                 kept_v4_heads.append(name)
         else:
             if h_obj.get("enabled"):
@@ -328,21 +352,21 @@ def main() -> None:
         heads[name] = h_obj
         metrics_by_head[name] = m_obj
 
-    print(f"\nSUMMARY: Promoted v5 heads ({len(promoted_heads)}/9): {promoted_heads} | Kept v4 ({len(kept_v4_heads)}/9): {kept_v4_heads}", flush=True)
-    if not promoted_heads:
-        print("[GATE] Zero heads strictly beat deployed v4 on unseen 2025; keeping deployed v4 untouched!", flush=True)
+    print(f"\nSUMMARY: Promoted heads ({len(promoted_heads)}/9): {promoted_heads} | Kept current ({len(kept_v4_heads)}/9): {kept_v4_heads}", flush=True)
+    if not promoted_heads and not candidate_only:
+        print("[GATE] Zero heads strictly beat deployed model on unseen holdout; keeping deployed model untouched!", flush=True)
         return
 
     any_enabled = any(h["enabled"] for h in heads.values())
     bundle = {
-        "version": 5,
+        "version": 6 if promoted_heads else int(prev_v4.get("version", 5)),
         "enabled": any_enabled,
         "trained_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "source": "Direct AWS S3 NOAA HRRR v4 3km (5-Year 2021–2025 Full HRRR-v4 Era, 5-Window Diurnal + Nocturnal 06Z/09Z) + MRMS 24h MESH & RotationTrack + Official NOAA SPC WCM (Head-by-Head Unseen-2025 Gated)",
+        "source": f"Direct AWS S3 NOAA HRRR v4 3km (2021–{te_yr} Full HRRR-v4 Era, Diurnal + Nocturnal 06Z/09Z) + MRMS 24h MESH & RotationTrack + Official NOAA SPC WCM (Head-by-Head Unseen-{te_yr} Gated)",
         "features": SEVERE_FEATURES,
-        "train_years": "2021-2023",
-        "val_year": "2024",
-        "test_year": "2025",
+        "train_years": f"2021-{max_yr - 2}",
+        "val_year": str(va_yr),
+        "test_year": str(te_yr),
         "train_rows": len(tr_df),
         "val_rows": len(va_df),
         "test_rows": len(te_df),
@@ -370,19 +394,19 @@ def main() -> None:
         "day48_combined_model": heads["day48_combined"],
     }
 
-    OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
-    tmp = OUT_JSON.with_suffix(".tmp")
+    target_out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target_out.with_suffix(".tmp")
     tmp.write_text(json.dumps(bundle, separators=(",", ":")))
-    os.replace(tmp, OUT_JSON)
-    if MIRROR_DATA_DIR.exists():
+    os.replace(tmp, target_out)
+    if not candidate_only and MIRROR_DATA_DIR.exists():
         mpath = MIRROR_DATA_DIR / "severe_ml_arkansas.json"
         mtmp = mpath.with_suffix(".tmp")
-        mtmp.write_text(OUT_JSON.read_text())
+        mtmp.write_text(target_out.read_text())
         os.replace(mtmp, mpath)
 
     print(
-        f"\nExported Arkansas Severe ML v5 -> {OUT_JSON} ({OUT_JSON.stat().st_size/1024:.1f} KB, "
-        f"elapsed={time.time()-t0:.1f}s)",
+        f"\nExported Arkansas Severe ML -> {target_out} ({target_out.stat().st_size/1024:.1f} KB, "
+        f"promoted={len(promoted_heads)}, elapsed={time.time()-t0:.1f}s)",
         flush=True,
     )
 

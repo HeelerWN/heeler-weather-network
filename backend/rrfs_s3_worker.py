@@ -202,7 +202,17 @@ def main() -> None:
     ar_peak_uh25 = 0.0
     ar_peak_mlcape = 0
     ar_peak_srh01 = 0
-    first_fh = sorted(grid_vals.keys())[0]
+    all_fhs_sorted = sorted(grid_vals.keys())
+    first_fh = all_fhs_sorted[0]
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    d1_date_utc = (now_utc - dt.timedelta(hours=6)).date()
+    d1_end_utc = dt.datetime.combine(
+        d1_date_utc + dt.timedelta(days=1),
+        dt.time(12, 0),
+        tzinfo=dt.timezone.utc,
+    )
+    max_valid_utc = cyc_dt + dt.timedelta(hours=all_fhs_sorted[-1])
+    min_active_utc = min(now_utc - dt.timedelta(minutes=45), max_valid_utc - dt.timedelta(minutes=1))
 
     for hi, (hub_id, _hub_name, _lat, _lon, in_ar) in enumerate(AR_HUBS):
         best_mlcape = 0.0
@@ -214,6 +224,8 @@ def main() -> None:
 
         for fh in sorted(grid_vals.keys()):
             fm = grid_vals[fh]
+            valid_utc = cyc_dt + dt.timedelta(hours=fh)
+            in_spc_day1 = (valid_utc >= min_active_utc) and (valid_utc <= d1_end_utc)
             def _g(k: str) -> Optional[float]:
                 arr = fm.get(k)
                 if arr is None:
@@ -221,11 +233,14 @@ def main() -> None:
                 v = float(arr[hi])
                 return v if math.isfinite(v) else None
 
-            best_mlcape = max(best_mlcape, max(0.0, _g("mlcape") or 0.0))
-            best_srh01 = max(best_srh01, max(0.0, _g("srh01") or 0.0))
-            best_uh25 = max(best_uh25, max(0.0, _g("uh25") or 0.0))
-            best_gust = max(best_gust, max(0.0, (_g("gust") or 0.0) * 2.23694))
-            best_refc = max(best_refc, _g("refc") or 0.0)
+            if in_spc_day1:
+                mlc_v = max(0.0, _g("mlcape") or 0.0)
+                best_mlcape = max(best_mlcape, mlc_v)
+                if mlc_v >= 100.0:
+                    best_srh01 = max(best_srh01, max(0.0, _g("srh01") or 0.0))
+                best_uh25 = max(best_uh25, max(0.0, _g("uh25") or 0.0))
+                best_gust = max(best_gust, max(0.0, (_g("gust") or 0.0) * 2.23694))
+                best_refc = max(best_refc, _g("refc") or 0.0)
 
             t_k = _g("tmp2m")
             if t_k is None:
@@ -336,17 +351,21 @@ def main() -> None:
         r_hourly_times: List[str] = []
         for fh in r_fhs:
             fm = raster_vals[fh]
+            valid_utc = cyc_dt + dt.timedelta(hours=fh)
+            in_spc_day1_r = (valid_utc >= min_active_utc) and (valid_utc <= d1_end_utc)
             def _ra(k: str) -> np.ndarray:
                 a = fm.get(k)
                 if a is None:
                     return np.zeros(g_sz, dtype=np.float32)
                 return np.where(np.isfinite(a), a, 0.0).astype(np.float32)
 
-            r_mlcape = np.maximum(r_mlcape, np.maximum(0.0, _ra("mlcape")))
-            r_srh01 = np.maximum(r_srh01, np.maximum(0.0, _ra("srh01")))
-            r_uh25 = np.maximum(r_uh25, np.maximum(0.0, _ra("uh25")))
-            r_gust = np.maximum(r_gust, np.maximum(0.0, _ra("gust") * 2.23694))
-            r_refc = np.maximum(r_refc, _ra("refc"))
+            if in_spc_day1_r:
+                mlc_r = np.maximum(0.0, _ra("mlcape"))
+                r_mlcape = np.maximum(r_mlcape, mlc_r)
+                r_srh01 = np.where(mlc_r >= 100.0, np.maximum(r_srh01, np.maximum(0.0, _ra("srh01"))), r_srh01)
+                r_uh25 = np.maximum(r_uh25, np.maximum(0.0, _ra("uh25")))
+                r_gust = np.maximum(r_gust, np.maximum(0.0, _ra("gust") * 2.23694))
+                r_refc = np.maximum(r_refc, _ra("refc"))
 
             if "tmp2m" in fm:
                 t_ct = (cyc_dt + dt.timedelta(hours=fh)).astimezone(CT).strftime("%Y-%m-%dT%H:00")

@@ -252,6 +252,38 @@ pub fn dynamic_thermal_slr(temp_f: f64) -> f64 {
     }
 }
 
+/// Sanders & Barjenbruch (2016) FRAM (Freezing Rain Accumulation Model) physical Ice-to-Liquid Ratio (ILR):
+/// light cold drizzle (`<= 0.04"/hr` at `<= 28°F`) accretes efficiently (`~0.72–0.78`), moderate `0.10"/hr` at `30°F`
+/// accretes near `~0.50`, and heavy `>= 0.25"/hr` or marginal `31.5–32.2°F` convective freezing rain drops to
+/// `~0.28–0.40` because latent heat of fusion cannot dissipate fast enough before liquid runoff!
+pub fn fram_ice_to_liquid_ratio(temp_f: f64, wind_mph: f64, p_1h_in: f64) -> f64 {
+    if !temp_f.is_finite() || p_1h_in <= 0.0 {
+        return 0.48;
+    }
+    let rate = p_1h_in.clamp(0.005, 1.50);
+    // Base rate-dependent accretion efficiency (empirical FRAM radial-to-planar glaze curve)
+    let rate_ilr = if rate <= 0.03 {
+        0.74
+    } else if rate <= 0.10 {
+        0.74 - ((rate - 0.03) / 0.07) * 0.22 // 0.74 -> 0.52
+    } else if rate <= 0.30 {
+        0.52 - ((rate - 0.10) / 0.20) * 0.18 // 0.52 -> 0.34
+    } else {
+        (0.34 - ((rate - 0.30) / 0.50) * 0.08).max(0.24)
+    };
+    // Thermal sub-cooling factor (colder air below 32°F removes latent heat faster; marginal 31.5-32.5°F sheds water)
+    let subcool = (32.3 - temp_f).clamp(0.15, 10.0);
+    let temp_mult = if subcool < 1.0 {
+        0.62 + 0.30 * subcool // ~0.71 at 32.0°F, ~0.92 at 31.3°F
+    } else {
+        (0.92 + 0.035 * (subcool - 1.0)).min(1.14)
+    };
+    // Convective wind cooling boost (stronger winds accelerate heat transfer across glazing surfaces)
+    let w = if wind_mph.is_finite() { wind_mph.clamp(0.0, 45.0) } else { 9.0 };
+    let wind_mult = (0.94 + 0.006 * w).clamp(0.94, 1.15);
+    (rate_ilr * temp_mult * wind_mult).clamp(0.22, 0.85)
+}
+
 /// Smoothly interpolates the 4 six-hour diurnal block biases (`0-5`, `6-11`, `12-17`, `18-23`)
 /// across their block centers (`3, 9, 15, 21`) with circular wraparound so hourly curves never
 /// jump artificially at 06:00, 12:00, 18:00, or midnight.
@@ -363,6 +395,7 @@ pub struct PointEnsembleResult {
     pub storm_arrival: Option<String>,
     pub storm_end: Option<String>,
     pub ensemble_member_count: usize,
+    pub used_stale_open_meteo: bool,
 }
 
 /// Returns true if Open-Meteo recently returned HTTP 429 and is in automatic cooldown
@@ -384,7 +417,7 @@ pub fn trip_open_meteo_cooldown_from_resp(_cache: &CacheStore, resp: &reqwest::R
 
 pub const OM_DET_CACHE_PREFIX: &str = "om_det:v6:";
 
-fn snap_model_coord(v: f64) -> f64 {
+pub(crate) fn snap_model_coord(v: f64) -> f64 {
     // 0.25° (~15 mile) model-grid bucket cuts Open-Meteo API load ~65% while native 1 km SRTM DEM PCAPS
     // + 2.5 km Direct AWS S3 NBM/RTMA + 3 km Direct S3 HRRR/RRFS supply exact hyperlocal point resolution!
     (v / 0.25).round() * 0.25
@@ -400,7 +433,7 @@ pub fn om_det_cache_key(lat: f64, lon: f64) -> String {
     )
 }
 
-fn snap_ens182_coord(v: f64) -> f64 {
+pub(crate) fn snap_ens182_coord(v: f64) -> f64 {
     // 0.75° (~50 mile) regional bucket (~6 AR anchors total) for synoptic 182-member global IQR spread & PoP!
     (v / 0.75).round() * 0.75
 }
@@ -600,11 +633,11 @@ pub async fn fetch_point_ensemble(
     let det_cache_key = om_det_cache_key(loc.lat, loc.lon);
     let det_fut = async {
         if let Some(cached) = cache.get_fresh::<Value>(&det_cache_key) {
-            return Ok::<Value, anyhow::Error>(cached);
+            return Ok::<(Value, bool), anyhow::Error>((cached, false));
         }
         if open_meteo_in_cooldown(cache) {
             if let Some(stale) = cache.get_stale::<Value>(&det_cache_key) {
-                return Ok(stale);
+                return Ok((stale, true));
             }
             return Err(anyhow!("Open-Meteo circuit breaker cooldown active"));
         }
@@ -618,7 +651,7 @@ pub async fn fetch_point_ensemble(
                 if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     let cd = trip_open_meteo_cooldown_from_resp(cache, &resp);
                     if let Some(stale) = cache.get_stale::<Value>(&det_cache_key) {
-                        return Ok(stale);
+                        return Ok((stale, true));
                     }
                     return Err(anyhow!("Open-Meteo HTTP 429 (cooldown set for {}m)", cd / 60));
                 }
@@ -626,11 +659,11 @@ pub async fn fetch_point_ensemble(
                     Ok(ok_resp) => {
                         let v: Value = ok_resp.json().await?;
                         cache.set(&det_cache_key, &v, 7200); // 2-hour model-run cache (2.5-3km S3 overlays stay live!)
-                        Ok(v)
+                        Ok((v, false))
                     }
                     Err(e) => {
                         if let Some(stale) = cache.get_stale::<Value>(&det_cache_key) {
-                            return Ok(stale);
+                            return Ok((stale, true));
                         }
                         Err(e.into())
                     }
@@ -638,7 +671,7 @@ pub async fn fetch_point_ensemble(
             }
             Err(e) => {
                 if let Some(stale) = cache.get_stale::<Value>(&det_cache_key) {
-                    return Ok(stale);
+                    return Ok((stale, true));
                 }
                 Err(e.into())
             }
@@ -646,7 +679,7 @@ pub async fn fetch_point_ensemble(
     };
     let ens_fut = fetch_133_member_daily_percentiles(client, cache, loc.lat, loc.lon);
     let (det_res, ens133_opt) = tokio::join!(det_fut, ens_fut);
-    let val = det_res?;
+    let (val, used_stale_open_meteo) = det_res?;
 
     let adaptive: AdaptiveCalibration = cache.compute_adaptive_calibration(&loc.asos_station, 30);
 
@@ -1018,8 +1051,8 @@ pub async fn fetch_point_ensemble(
             mos.predict_hourly_adjustments(&crate::services::ml_mos::MlMosHourlyInput {
                 ens_temp_f: ens_temp_mid,
                 ens_dew_f: ens_dew_mid,
-                nbm_minus_gfs_temp_f: (nbm_t - gfs_t).clamp(-4.0, 4.0),
-                nbm_minus_gfs_dew_f: (nbm_d - gfs_d).clamp(-4.0, 4.0),
+                nbm_minus_gfs_temp_f: (nbm_t - gfs_t).clamp(-22.0, 22.0),
+                nbm_minus_gfs_dew_f: (nbm_d - gfs_d).clamp(-22.0, 22.0),
                 wind_mph: wind_raw_f,
                 gust_mph: gust_for_ml,
                 wind_dir_deg: wdir_deg,
@@ -1112,8 +1145,16 @@ pub async fn fetch_point_ensemble(
             hr_month,
             base_temp,
         ) * (1.0 - s3_w_total * 0.70);
+        // Decay morning/f01 snowpack across lead hours when daytime air temperatures rise above freezing
+        // so a 0.2" dawn dusting doesn't cool Hour +30 at 50°F by -2°F!
+        let eff_hr_snow_in = if local_snow_depth_in > 0.0 && base_temp > 34.0 {
+            let melt_rate_in_per_hr = ((base_temp - 34.0) * 0.015).clamp(0.0, 0.35);
+            (local_snow_depth_in - melt_rate_in_per_hr * (offset as f64 * 0.5)).max(0.0)
+        } else {
+            local_snow_depth_in
+        };
         let hr_land_shift = crate::services::s3_nwp::snow_soil_albedo_temp_shift_f(
-            local_snow_depth_in,
+            eff_hr_snow_in,
             local_soil_moist_pct,
             high_phase,
             cloud_est,
@@ -1622,7 +1663,7 @@ pub async fn fetch_point_ensemble(
         } else {
             (rh_min.round() as u8, rh_max.round() as u8)
         };
-        let day_rh_mean = if day_rh_vals.is_empty() {
+        let _day_rh_mean = if day_rh_vals.is_empty() {
             65.0
         } else {
             day_rh_vals.iter().sum::<f64>() / day_rh_vals.len() as f64
@@ -1682,10 +1723,14 @@ pub async fn fetch_point_ensemble(
             let doy = day_date_opt
                 .map(|d| chrono::Datelike::ordinal(&d))
                 .unwrap_or(180);
-            // Clamp raw Open-Meteo NBM-vs-GFS diff to the IEM MOS training distribution (~[-3, +3]°F)
-            // so raw GFS nocturnal warm bias (+5°F) doesn't push LightGBM into extreme out-of-distribution leaves.
-            let diff_hi = (nbm_hi - gfs_hi).clamp(-3.5, 3.5);
-            let diff_lo = (nbm_lo - gfs_lo).clamp(-3.0, 3.0);
+            // Match `train_ml_mos_v4.py:638` & `train_ml_mos_v6.py`: allow full Arctic-front NBM-GFS spread
+            // (±22°F) and compute exact Magnus RH at `(0.5 * (ens_hi + ens_lo), day_dew_mean)`!
+            let diff_hi = (nbm_hi - gfs_hi).clamp(-22.0, 22.0);
+            let diff_lo = (nbm_lo - gfs_lo).clamp(-22.0, 22.0);
+            let mos_rh_pct = crate::services::ml_mos::magnus_rh_pct(
+                0.5 * (ens_hi_mid + ens_lo_mid),
+                day_dew_mean,
+            );
             mos.predict_daily_adjustments(&crate::services::ml_mos::MlMosInput {
                 ens_high_f: ens_hi_mid,
                 ens_low_f: ens_lo_mid,
@@ -1694,7 +1739,7 @@ pub async fn fetch_point_ensemble(
                 nbm_minus_gfs_hi_f: diff_hi,
                 nbm_minus_gfs_lo_f: diff_lo,
                 dewpoint_mean_f: day_dew_mean,
-                rh_mean_pct: day_rh_mean,
+                rh_mean_pct: mos_rh_pct,
                 wind_mean_mph: day_wind_mean,
                 cloud_cover_pct: cloud_est,
                 ens_precip_in: ens_precip_mean,
@@ -1988,10 +2033,14 @@ pub async fn fetch_point_ensemble(
         if low_min <= 32 {
             special_events.push("Sub-freezing temperatures possible".into());
         }
-        if nbm_ice_in >= 0.02 {
+        if nbm_ice_in >= 0.02
+            && matches!(precip_type.as_str(), "Freezing Rain" | "Wintry Mix" | "Sleet")
+        {
             special_events.push(format!("Ice accretion potential (~{:.2}\" glaze)", nbm_ice_in));
         }
-        if nbm_snow_p50 >= 0.3 || nbm_snow_p90 >= 1.0 {
+        if (nbm_snow_p50 >= 0.3 || nbm_snow_p90 >= 1.0)
+            && matches!(precip_type.as_str(), "Snow" | "Wintry Mix" | "Freezing Rain" | "Sleet")
+        {
             if nbm_snow_p90 > nbm_snow_p50 + 0.3 {
                 special_events.push(format!("Snow potential: {:.1}–{:.1}\" possible", nbm_snow_p50.max(0.1), nbm_snow_p90));
             } else {
@@ -2004,10 +2053,10 @@ pub async fn fetch_point_ensemble(
         if wcode == 45 || wcode == 48 {
             special_events.push("Patchy dense fog possible".into());
         }
-        if wcode >= 95 {
+        if wcode >= 95 && pop >= 20 {
             special_events.push("Thunderstorms possible".into());
         }
-        if p90_sum >= 1.0 {
+        if p90_sum >= 1.0 && pop >= 25 {
             special_events.push(format!("Localized heavy rain up to {:.1}\"", p90_sum));
         }
 
@@ -2165,10 +2214,15 @@ pub async fn fetch_point_ensemble(
     let dew_f = obs
         .and_then(|o| o.dewpoint_f)
         .or_else(|| weighted_mean_indexed(&ens_dew, &w_now))
-        .unwrap_or(temp_f - 10.0);
+        .unwrap_or(temp_f - 10.0)
+        .min(temp_f);
     let rh = obs
         .and_then(|o| o.humidity_pct)
-        .unwrap_or_else(|| cur_hr.map(|h| h.humidity_max_pct).unwrap_or(60));
+        .unwrap_or_else(|| {
+            crate::services::ml_mos::magnus_rh_pct(temp_f, dew_f)
+                .round()
+                .clamp(5.0, 100.0) as u8
+        });
     let wind_mph = obs
         .and_then(|o| o.wind_mph)
         .or_else(|| weighted_mean_indexed(&ens_wind, &w_now))
@@ -2229,6 +2283,7 @@ pub async fn fetch_point_ensemble(
         storm_arrival,
         storm_end,
         ensemble_member_count,
+        used_stale_open_meteo,
     })
 }
 
@@ -2263,7 +2318,7 @@ pub async fn fetch_domain_spatial_precip(
         }
     }
 
-    let raw_key = "om_spatial_precip:v6";
+    let raw_key = "om_spatial_precip:v7";
     let val: Value = if let Some(cached) = cache.get_fresh::<Value>(raw_key) {
         cached
     } else if open_meteo_in_cooldown(cache) {
@@ -2285,7 +2340,7 @@ pub async fn fetch_domain_spatial_precip(
             .join(",");
         let models_param = SPATIAL_PRECIP_MODELS.join(",");
         let url = format!(
-            "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&models={}&hourly=temperature_2m,precipitation,rain,snowfall,precipitation_probability,weather_code&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=8",
+            "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&models={}&hourly=temperature_2m,precipitation,rain,snowfall,precipitation_probability,weather_code,wind_speed_10m&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=8",
             lats, lons, models_param
         );
         match client
@@ -2379,6 +2434,7 @@ pub async fn fetch_domain_spatial_precip(
             let t_arr = read_opt_f64_vec(h, &format!("temperature_2m_{}", m));
             let wc_arr = read_f64_vec(h, &format!("weather_code_{}", m));
             let pop_arr = read_f64_vec(h, &format!("precipitation_probability_{}", m));
+            let w_arr = read_opt_f64_vec(h, &format!("wind_speed_10m_{}", m));
 
             let end_idx = (start_idx + hours_window).min(p_arr.len());
             let mut tot_all = 0.0;
@@ -2395,6 +2451,7 @@ pub async fn fetch_domain_spatial_precip(
                 let s_opt = s_opt_arr.get(i).copied().flatten().map(|v| v.max(0.0));
                 let s = s_opt.unwrap_or(0.0);
                 let t = t_arr.get(i).copied().flatten().unwrap_or(50.0);
+                let w_mph = w_arr.get(i).copied().flatten().unwrap_or(9.0);
                 let wc = wc_arr.get(i).copied().unwrap_or(0.0) as i32;
                 let pop = pop_arr.get(i).copied().unwrap_or(0.0);
                 if pop > m_max_pop {
@@ -2403,7 +2460,7 @@ pub async fn fetch_domain_spatial_precip(
 
                 tot_all += p;
                 if wc == 56 || wc == 57 || wc == 66 || wc == 67 {
-                    tot_ice += p;
+                    tot_ice += p * fram_ice_to_liquid_ratio(t, w_mph, p);
                 } else if t >= 20.0 && t <= 34.0 && s > 0.0 && r > 0.0 {
                     // Split mixed rain+snow proportionally instead of turning 0.01" snow + 1.00" rain into 1.01" sleet!
                     let snow_liq = (s / dynamic_thermal_slr(t)).min(p);
@@ -2416,13 +2473,13 @@ pub async fn fetch_domain_spatial_precip(
                         tot_snow_liq += snow_liq;
                         tot_rain += r;
                     }
-                } else if s > 0.0 {
+                } else if s > 0.0 && t <= 37.0 {
                     tot_snow += s;
                     tot_snow_liq += s / dynamic_thermal_slr(t);
                 } else if t <= 32.0 && p > 0.0 {
                     if s_opt.is_some() {
-                        // Model explicitly reported 0.0 snow at/below 32°F with liquid precip -> freezing rain
-                        tot_ice += p;
+                        // Model explicitly reported 0.0 snow at/below 32°F with liquid precip -> physical FRAM freezing rain!
+                        tot_ice += p * fram_ice_to_liquid_ratio(t, w_mph, p);
                     } else if t <= 31.0 {
                         // Model omits snowfall field (e.g. UKMO): use Cobb/Baxter dynamic thermal SLR (6:1–15:1)
                         tot_snow += p * dynamic_thermal_slr(t);
@@ -4093,6 +4150,7 @@ pub async fn fetch_met_no_backup_ensemble(
         storm_arrival: None,
         storm_end: None,
         ensemble_member_count: 1,
+        used_stale_open_meteo: false,
     })
 }
 

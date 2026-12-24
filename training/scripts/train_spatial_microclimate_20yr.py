@@ -780,7 +780,9 @@ def main() -> None:
         print("  -> KEPT deployed v5 DEWPOINT head.", flush=True)
 
     new_art["metrics"] = new_metrics
-    OUT_JSON.write_text(json.dumps(new_art, separators=(",", ":")))
+    tmp_out = OUT_JSON.with_suffix(".tmp")
+    tmp_out.write_text(json.dumps(new_art, separators=(",", ":")))
+    os.replace(tmp_out, OUT_JSON)
     print(f"\nSUCCESS! Exported {OUT_JSON} ({OUT_JSON.stat().st_size / 1024:.1f} KB) in {time.time()-t_start:.1f}s", flush=True)
 
 

@@ -152,6 +152,8 @@ def main() -> None:
         raise RuntimeError("No HRRR wrfsubhf 15-min GRIB2 messages decoded")
 
     ordered_mins = sorted(grid_vals.keys())
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    min_active_utc = now_utc - dt.timedelta(minutes=15)
     cities_out: Dict[str, Dict[str, Any]] = {}
     ar_max_refc = 0.0
     ar_max_gust = 0.0
@@ -173,6 +175,7 @@ def main() -> None:
         end_dt: Optional[dt.datetime] = None
 
         for lm in ordered_mins:
+            v_utc = cyc_dt + dt.timedelta(minutes=lm)
             fm = grid_vals[lm]
             def _g(k: str) -> float:
                 arr = fm.get(k)
@@ -186,6 +189,10 @@ def main() -> None:
             rain15_in = max(0.0, _g("apcp15")) / 25.4
             t_k = _g("tmp2m")
             t_f = (t_k - 273.15) * 9.0 / 5.0 + 32.0 if t_k > 150.0 else None
+            if v_utc < min_active_utc:
+                if t_f is not None:
+                    prev_tf = t_f
+                continue
             if t_f is not None and prev_tf is not None:
                 drop = prev_tf - t_f
                 if drop > max_drop15:
@@ -193,22 +200,23 @@ def main() -> None:
             if t_f is not None:
                 prev_tf = t_f
 
-            vdt = (cyc_dt + dt.timedelta(minutes=lm)).astimezone(CT)
+            vdt = v_utc.astimezone(CT)
             if refc > peak_refc:
                 peak_refc = refc
                 if refc >= 35.0:
                     peak_dt = vdt
             if gust_mph > peak_gust:
                 peak_gust = gust_mph
-                if peak_dt is None and gust_mph >= 38.0:
+                if peak_dt is None and refc >= 28.0 and gust_mph >= 38.0:
                     peak_dt = vdt
             if rain15_in > peak_rain15:
                 peak_rain15 = rain15_in
 
-            if refc >= 38.0 or gust_mph >= 40.0:
+            # Require convective echo (>=38 dBZ, or >=28 dBZ with >=40 mph gust) so 0 dBZ dry gradient wind never false-triggers storm arrival!
+            if refc >= 38.0 or (refc >= 28.0 and gust_mph >= 40.0):
                 if arrival_dt is None:
                     arrival_dt = vdt
-                    arrival_lm = lm
+                    arrival_lm = max(0, int(round((v_utc - now_utc).total_seconds() / 60.0)))
                 end_dt = vdt
 
         cities_out[hub_id] = {

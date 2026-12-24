@@ -320,6 +320,8 @@ def main() -> None:
         prev_tp_m: Optional[float] = None
         day_profiles: Dict[str, Dict[str, Any]] = {}
 
+        now_utc_step = dt.datetime.now(dt.timezone.utc)
+        min_active_step_utc = now_utc_step - dt.timedelta(hours=3)
         for step in sorted(grid_vals.keys()):
             fm = grid_vals[step]
             def _g(k: str) -> Optional[float]:
@@ -409,7 +411,8 @@ def main() -> None:
             warm_nose_c = max(tw850_c, tw700_c) if (p_sfc_hpa is not None and p_sfc_hpa <= 930.0) else max(tw925_c, tw850_c, tw700_c)
             is_wet_step = (tp_m is None) or (step_precip_mm >= 0.25)
 
-            if step <= 72:
+            valid_step_utc = cyc_dt + dt.timedelta(hours=step)
+            if step <= 72 and valid_step_utc >= min_active_step_utc:
                 peak_pwat_in = max(peak_pwat_in, pwat_in)
                 peak_llj_kt = max(peak_llj_kt, llj_kt)
                 if shear03_kt is not None:
@@ -428,7 +431,9 @@ def main() -> None:
                     warm_nose_at_coldest_c = warm_nose_c
                     has_wet_winter = True
 
-            valid_ct = (cyc_dt + dt.timedelta(hours=step)).astimezone(CT)
+            if valid_step_utc < min_active_step_utc:
+                continue
+            valid_ct = valid_step_utc.astimezone(CT)
             d_iso = valid_ct.strftime("%Y-%m-%d")
             prev = day_profiles.get(d_iso)
             eff_col = step_col if is_wet_step else "Rain"

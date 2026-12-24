@@ -76,8 +76,11 @@ def _acc_span_hours(tm: str) -> Optional[int]:
     return int(m.group(2)) - int(m.group(1))
 
 
-def select_nbm_records(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    """Select exact calibrated NBM v4.3 GRIB2 records from one forecast-hour .idx file."""
+def select_nbm_records(entries: List[Dict[str, Any]], is_synoptic_12h: bool = True) -> Dict[str, Dict[str, Any]]:
+    """Select exact calibrated NBM v4.3 GRIB2 records from one forecast-hour .idx file.
+    - 12h temperature extrema & 12h PoP/TSTM are taken strictly on 00Z/12Z valid steps (`is_synoptic_12h=True`).
+    - 6h QPF, Snow (`ASNOW` in m), and Ice (`FICEAC`/`FRZR`/`ICEA` in mm) are summed across all four 6h windows (00/06/12/18Z)!
+    """
     wanted: Dict[str, Dict[str, Any]] = {}
     for e in entries:
         var = e["var"]
@@ -85,24 +88,26 @@ def select_nbm_records(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any
         tm = e["time"]
         meta = e["meta"]
         span = _acc_span_hours(tm)
-        if var == "TMAX" and lvl == "2 m above ground":
+        if is_synoptic_12h and var == "TMAX" and lvl == "2 m above ground":
             if "ens std dev" in meta:
                 wanted.setdefault("tmax_sd", e)
             elif not meta:
                 wanted.setdefault("tmax", e)
-        elif var == "TMIN" and lvl == "2 m above ground":
+        elif is_synoptic_12h and var == "TMIN" and lvl == "2 m above ground":
             if "ens std dev" in meta:
                 wanted.setdefault("tmin_sd", e)
             elif not meta:
                 wanted.setdefault("tmin", e)
         elif var == "APCP" and lvl == "surface":
-            if span == 12 and "prob >0.254" in meta:
+            if is_synoptic_12h and span == 12 and "prob >0.254" in meta:
                 wanted.setdefault("pop12", e)
-            elif span == 12 and not meta:
-                wanted.setdefault("qpf12", e)
             elif span == 6 and not meta:
                 wanted.setdefault("qpf6", e)
+            elif is_synoptic_12h and span == 12 and not meta:
+                wanted.setdefault("qpf12", e)
         elif var == "ASNOW" and lvl == "surface" and span in (6, 12):
+            if span == 12 and not is_synoptic_12h:
+                continue
             suf = "12" if span == 12 else "6"
             if "50% level" in meta:
                 wanted.setdefault(f"snow_p50_{suf}", e)
@@ -110,27 +115,30 @@ def select_nbm_records(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any
                 wanted.setdefault(f"snow_p90_{suf}", e)
             elif not meta:
                 wanted.setdefault(f"snow_mean_{suf}", e)
-        elif var in ("FRZR", "ICEA") and lvl == "surface" and span in (6, 12) and not meta:
-            wanted.setdefault("ice12" if span == 12 else "ice6", e)
-        elif var == "TSTM" and lvl == "surface" and span == 12 and "probability" in meta:
+        elif var in ("FICEAC", "FRZR", "ICEA") and lvl == "surface" and span in (6, 12):
+            if span == 12 and not is_synoptic_12h:
+                continue
+            if not meta:
+                wanted.setdefault("ice12" if span == 12 else "ice6", e)
+        elif is_synoptic_12h and var == "TSTM" and lvl == "surface" and span == 12 and "probability" in meta:
             wanted.setdefault("tstm12", e)
         elif var == "GUST" and lvl == "10 m above ground":
-            if "ens std dev" in meta:
+            if is_synoptic_12h and "ens std dev" in meta:
                 wanted.setdefault("gust_sd", e)
             elif not meta:
                 wanted.setdefault("gust", e)
-    # Prefer 12h accumulations over 6h accumulations when both exist in the same forecast file
+    # Prefer 6h accumulations when summing all 4 daily 6h steps (00/06/12/18Z) to avoid 12h+6h double-counting;
+    # fall back to 12h only if a step lacks 6h records.
     for base_k in ("qpf", "snow_p50_", "snow_p90_", "snow_mean_", "ice"):
         k12, k6 = f"{base_k}12", f"{base_k}6"
-        if k12 in wanted and k6 in wanted:
-            del wanted[k6]
-        # Normalize snow/ice keys cleanly for downstream aggregation
+        if k6 in wanted and k12 in wanted:
+            del wanted[k12]
         if base_k != "qpf":
             out_k = base_k.rstrip("_")
-            if k12 in wanted:
-                wanted[out_k] = wanted.pop(k12)
-            elif k6 in wanted:
+            if k6 in wanted:
                 wanted[out_k] = wanted.pop(k6)
+            elif k12 in wanted:
+                wanted[out_k] = wanted.pop(k12)
     return wanted
 
 
@@ -184,16 +192,10 @@ def main() -> None:
     grid_lut_name = f"nbm_conus_2p5km_grid{RASTER_N}_lut_v1.npz"
     lut_exists = (cache_dir / lut_path_name).exists() and (cache_dir / grid_lut_name).exists()
 
-    # Select exact 12-hour forecast steps landing on 00Z (TMAX) and 12Z (TMIN) out to ~168h (7 days)
-    # Every 00Z file gives daytime TMAX (12Z-00Z) + daytime 12h PoP/QPF/Snow/TSTM/Gust;
-    # Every 12Z file gives overnight TMIN (00Z-12Z) + overnight 12h PoP/QPF/Snow/TSTM/Gust!
-    fhours: List[int] = []
-    for fh in range(6, 175, 6):
-        valid_utc = cyc_dt + dt.timedelta(hours=fh)
-        if valid_utc.hour in (0, 12):
-            fhours.append(fh)
-    # Keep up to 14 twelve-hour windows (~7 full days)
-    fhours = fhours[:14]
+    # Fetch ALL four daily 6-hour valid steps (00Z, 06Z, 12Z, 18Z) out to 168h (28 steps = 7 full days)
+    # so 6h QPF, Snow (ASNOW), and Ice (FICEAC) sum all 24 hours per day while 12h TMAX/TMIN/POP12 stay locked to 00Z/12Z!
+    fhours: List[int] = list(range(6, 175, 6))[:28]
+    synoptic_12h_set = {fh for fh in fhours if (cyc_dt + dt.timedelta(hours=fh)).hour in (0, 12)}
     hourly_fhours: List[int] = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 18, 21, 24, 27, 30, 33, 36]
     all_fhours = sorted(set(fhours) | set(hourly_fhours))
     daily_set = set(fhours)
@@ -215,7 +217,7 @@ def main() -> None:
             if entries:
                 sel: Dict[str, Dict[str, Any]] = {}
                 if fh in daily_set:
-                    sel.update(select_nbm_records(entries))
+                    sel.update(select_nbm_records(entries, is_synoptic_12h=(fh in synoptic_12h_set)))
                 if fh in hourly_set:
                     for k, v in select_nbm_hourly_records(entries).items():
                         sel.setdefault(k, v)
@@ -331,10 +333,14 @@ def main() -> None:
     _fld_ord = {"snow_p50": 0, "snow_mean": 1, "snow_p90": 2}
     for (fh, fld), (sampled, g_raw) in sorted(decoded_map.items(), key=lambda kv: (kv[0][0], _fld_ord.get(kv[0][1], 5), kv[0][1])):
         # Determine exact Central Time calendar date for this valid window:
-        # - 00Z valid (TMAX over 12Z-00Z) belongs to the daytime calendar date ending at 00Z (valid_utc - 6h -> local afternoon)
-        # - 12Z valid (TMIN over 00Z-12Z) belongs to the morning calendar date at 12Z (valid_utc -> 06:00 CST / 07:00 CDT)
+        # - 12h synoptic extrema: 00Z valid TMAX (12Z-00Z) -> valid_utc - 6h; 12Z valid TMIN (00Z-12Z) -> valid_utc (morning low)
+        # - 6h accumulation buckets `[valid_utc - 6h, valid_utc]` (00Z, 06Z, 12Z, 18Z): midpoint `valid_utc - 3h` maps
+        #   06Z-12Z (3 AM CT), 12Z-18Z (9 AM CT), 18Z-00Z (3 PM CT), and 00Z-06Z (9 PM CT) 1-to-1 into the exact CT calendar day!
         valid_utc = cyc_dt + dt.timedelta(hours=fh)
-        anchor_ct = (valid_utc - dt.timedelta(hours=6)).astimezone(CT) if valid_utc.hour == 0 else valid_utc.astimezone(CT)
+        if fld in ("tmax", "tmax_sd", "tmin", "tmin_sd", "pop12", "tstm12", "qpf12"):
+            anchor_ct = (valid_utc - dt.timedelta(hours=6)).astimezone(CT) if valid_utc.hour == 0 else valid_utc.astimezone(CT)
+        else:
+            anchor_ct = (valid_utc - dt.timedelta(hours=3)).astimezone(CT)
         date_iso = anchor_ct.strftime("%Y-%m-%d")
 
         is_hourly_fld = fld.startswith("hr_")

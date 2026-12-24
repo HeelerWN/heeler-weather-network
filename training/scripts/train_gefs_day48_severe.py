@@ -94,7 +94,7 @@ GEFS_D48_FEATURES: List[str] = [
     "cos_doy",
 ]
 
-LEAD_DAYS = (4, 5, 6, 7)
+LEAD_DAYS = (4, 5, 6, 7, 8)
 
 # Regular lat-lon 0.50° grid (361 x 720, lat 90..-90, lon 0..359.5) and 0.25° grid (721 x 1440)
 def _decode_regular_grid_full(blob: bytes) -> Optional[np.ndarray]:

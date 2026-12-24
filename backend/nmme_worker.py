@@ -152,9 +152,21 @@ def parse_prob_nc(raw: bytes) -> Dict[str, List[Dict[str, float]]]:
             pn = np.where((pn < -1e-6) | (pn > 105.0), np.nan, pn)
             pb = np.where((pb < -1e-6) | (pb > 105.0), np.nan, pb)
             n_leads = pa.shape[0]
+            lead_offsets = list(range(n_leads))
+            if "target" in ds.variables and "initial_time" in ds.variables:
+                try:
+                    t_vals = np.asarray(ds.variables["target"][:], dtype=np.float64).reshape(-1)
+                    init_val = float(np.asarray(ds.variables["initial_time"][:], dtype=np.float64).reshape(-1)[0])
+                    if len(t_vals) == n_leads and math.isfinite(init_val):
+                        lead_offsets = [max(0, int(round(float(tv - init_val)))) for tv in t_vals]
+                except Exception:
+                    pass
             for rname, rlat, rlon in AR_REGIONS:
                 leads = []
                 for li in range(min(n_leads, 8)):
+                    eff_lead = lead_offsets[li] if li < len(lead_offsets) else li
+                    if eff_lead >= 8:
+                        continue
                     va = bilinear_sample(pa[li], lats, lons, rlat, rlon)
                     vn = bilinear_sample(pn[li], lats, lons, rlat, rlon)
                     vb = bilinear_sample(pb[li], lats, lons, rlat, rlon)
@@ -172,7 +184,7 @@ def parse_prob_nc(raw: bytes) -> Dict[str, List[Dict[str, float]]]:
                         b_pct = b_pct * 100.0 / s_tot
                         n_pct = max(0.0, 100.0 - a_pct - b_pct)
                     leads.append({
-                        "lead_idx": li,
+                        "lead_idx": eff_lead,
                         "prob_above_pct": round(a_pct, 1),
                         "prob_near_pct": round(n_pct, 1),
                         "prob_below_pct": round(b_pct, 1),
@@ -204,11 +216,22 @@ def parse_anom_nc(raw: bytes) -> Optional[Tuple[Dict[str, List[float]], str]]:
             while arr.ndim > 3:
                 arr = arr[0]
             n_leads = arr.shape[0]
+            lead_offsets = list(range(n_leads))
+            if "target" in ds.variables and "initial_time" in ds.variables:
+                try:
+                    t_vals = np.asarray(ds.variables["target"][:], dtype=np.float64).reshape(-1)
+                    init_val = float(np.asarray(ds.variables["initial_time"][:], dtype=np.float64).reshape(-1)[0])
+                    if len(t_vals) == n_leads and math.isfinite(init_val):
+                        lead_offsets = [max(0, int(round(float(tv - init_val)))) for tv in t_vals]
+                except Exception:
+                    pass
             for rname, rlat, rlon in AR_REGIONS:
-                vals = []
+                vals = [float("nan")] * 8
                 for li in range(min(n_leads, 8)):
-                    v = bilinear_sample(arr[li], lats, lons, rlat, rlon)
-                    vals.append(float(v) if v is not None else float("nan"))
+                    eff_lead = lead_offsets[li] if li < len(lead_offsets) else li
+                    if 0 <= eff_lead < 8:
+                        v = bilinear_sample(arr[li], lats, lons, rlat, rlon)
+                        vals[eff_lead] = float(v) if v is not None else float("nan")
                 out[rname] = vals
         finally:
             ds.close()
@@ -407,22 +430,23 @@ def main() -> None:
             "prob_below_precip_pct": p3_bl,
         }
 
-    # Monthly slice breakdown for Central Arkansas (smoothly blended across base_lead+off & next_lead+off
-    # so Month 1 stays coherent with horizon_1m with zero mid-month jump or duplicate lead labels!)
+    # Monthly slice breakdown for Central Arkansas: each named calendar month (`Jan 2027`, `Feb 2027`, `Mar 2027`)
+    # queries its EXACT unblended target lead `li` (never mixing Dec+Jan under a `Jan 2027` label!), while rolling
+    # 30-day (`horizon_1m`) and 90-day (`horizon_3m`) above use smooth fractional day-of-month blending.
     monthly_slices = []
     for off in range(3):
         li = min(7, lead_3m + off)
         mo_num = ((init_mo - 1 + li) % 12) + 1
         yr_num = init_yr + ((init_mo - 1 + li) // 12)
-        t_ab, t_nr, t_bl = _get_prob_smooth("t_mon", "Central Arkansas", off)
-        p_ab, p_nr, p_bl = _get_prob_smooth("p_mon", "Central Arkansas", off)
+        t_ab, t_nr, t_bl = _get_prob("t_mon", "Central Arkansas", li)
+        p_ab, p_nr, p_bl = _get_prob("p_mon", "Central Arkansas", li)
         monthly_slices.append({
             "lead_idx": li,
             "month": mo_num,
             "year": yr_num,
             "month_label": dt.date(yr_num, mo_num, 1).strftime("%b %Y"),
-            "temp_anomaly_f": _mean_temp_anom_f_smooth("Central Arkansas", 1, off),
-            "precip_anomaly_pct": _mean_precip_anom_pct_smooth("Central Arkansas", 1, off),
+            "temp_anomaly_f": _mean_temp_anom_f("Central Arkansas", li, 1),
+            "precip_anomaly_pct": _mean_precip_anom_pct("Central Arkansas", li, 1),
             "prob_above_temp_pct": t_ab,
             "prob_near_temp_pct": t_nr,
             "prob_below_temp_pct": t_bl,

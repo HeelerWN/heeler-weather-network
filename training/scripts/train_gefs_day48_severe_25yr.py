@@ -32,6 +32,7 @@ Architecture & Scientific Safeguards:
 
 from __future__ import annotations
 
+import argparse
 import calendar
 import concurrent.futures
 import io
@@ -85,7 +86,7 @@ SPC_26YR_DIR = CACHE_DIR / "spc_26yr"
 V1_BACKUP_JSON = ROOT / "training" / "data" / "gefs_day48_severe_v1_backup.json"
 
 REFORECAST_MEMBERS = ("c00", "p01", "p02")
-REFORECAST_LEADS = (4, 6)  # f096 (Day 4) and f144 (Day 6) spanning the exact Day 4–7 synoptic regime
+REFORECAST_LEADS = (4, 6, 8)  # f096 (Day 4), f144 (Day 6), and f192 (Day 8) spanning the full Day 4–8 synoptic regime
 QUIET_STRIDE = 4           # Keep 100% of severe days + 1-in-4 quiet days (sample_weight = 4.0 on quiet days!)
 
 # Exact reforecast variable -> (file_prefix, idx_var, idx_level, is_050_grid)
@@ -141,7 +142,8 @@ def download_spc_26yr(sess: requests.Session) -> Dict[str, Tuple[np.ndarray, np.
                         raw_df = pd.read_csv(cf, usecols=["yr", "date", "time", "slat", "slon", "elat", "elon", "mag"], low_memory=False)
             else:
                 raw_df = pd.read_csv(io.BytesIO(r.content), usecols=["yr", "date", "time", "slat", "slon", "elat", "elon", "mag"], low_memory=False)
-            df = raw_df[(raw_df["yr"] >= 2000) & (raw_df["yr"] <= 2025)].copy()
+            max_spc_yr = max(2025, datetime.now(timezone.utc).year - 1)
+            df = raw_df[(raw_df["yr"] >= 2000) & (raw_df["yr"] <= max_spc_yr)].copy()
             for c in ("slat", "slon", "elat", "elon", "mag"):
                 df[c] = pd.to_numeric(df[c], errors="coerce")
             df["mag"] = df["mag"].fillna(0.0)
@@ -494,9 +496,15 @@ def fetch_reforecast_year(
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description="Heeler 26-Yr+ GEFS v12 Days 4–8 Severe ML Trainer")
+    ap.add_argument("--out", type=str, default="", help="Optional separate candidate JSON output path (never touches deployed OUT_GEFS_JSON).")
+    args = ap.parse_args()
+    target_out = Path(args.out).resolve() if args.out else OUT_GEFS_JSON
+    candidate_only = bool(args.out)
+
     t0 = time.time()
     print("=" * 94, flush=True)
-    print("  Heeler Weather — 26-Year (2000–2025) Frozen-Physics GEFS v12 Days 4–8 Severe ML Trainer", flush=True)
+    print("  Heeler Weather — Frozen-Physics GEFS v12 Days 4–8 Severe ML Trainer (Dynamic Holdout)", flush=True)
     print("=" * 94, flush=True)
 
     sess = make_session()
@@ -537,10 +545,13 @@ def main() -> None:
     ref_all = pd.concat(ref_parts, ignore_index=True) if ref_parts else pd.DataFrame()
     print(f"Total 20-yr GEFS v12 Reforecast rows: {len(ref_all):,} (severe positives: {int(ref_all['y_target'].sum()):,})", flush=True)
 
-    # Align subtle CAPE surface-vs-180mb median scale strictly using training data ONLY (zero val/test peek!)
-    op_tr = op_all[op_all["year"] <= 2023].reset_index(drop=True)
-    va_df = op_all[op_all["year"] == 2024].reset_index(drop=True)
-    te_df = op_all[op_all["year"] == 2025].reset_index(drop=True)
+    # Dynamic rolling operational year splits (auto-advances when 2026+ operational GEFS parquets are added!)
+    max_op_yr = int(op_all["year"].max())
+    te_yr = max_op_yr
+    va_yr = max_op_yr - 1
+    op_tr = op_all[op_all["year"] <= max_op_yr - 2].reset_index(drop=True)
+    va_df = op_all[op_all["year"] == va_yr].reset_index(drop=True)
+    te_df = op_all[op_all["year"] == te_yr].reset_index(drop=True)
 
     if not ref_all.empty:
         # Match median active-CAPE scale between reforecast surface CAPE and operational 180-0mb CAPE on train!
@@ -659,15 +670,25 @@ def main() -> None:
             print(f"  [UNSEEN 2025 Day {ld}] Brier={br_l:.5f} | BSS={bss_l:+.4f} | AUC={auc_l:.4f}", flush=True)
 
     prev = json.loads(OUT_GEFS_JSON.read_text()) if OUT_GEFS_JSON.exists() else {}
-    prev_m = prev.get("metrics", {})
-    prev_bss = float(prev_m.get("ml_bss", -9.0))
-    prev_auc = float(prev_m.get("ml_auc", 0.0))
-    prev_ap = float(prev_m.get("ml_pr_auc", 0.0))
+    prev_mod = prev.get("model", {})
+    if isinstance(prev_mod, dict) and prev_mod.get("enabled") and prev_mod.get("trees"):
+        cur_raw = eval_trees_raw(prev_mod["trees"], X_te)
+        cur_p = 1.0 / (1.0 + np.exp(-np.clip(float(prev_mod.get("cal_scale", 1.0)) * cur_raw + float(prev_mod.get("cal_bias", 0.0)), -20.0, 20.0)))
+        cur_p = np.where(te_df["dpt_f_nb_max"].to_numpy() < 46.0, 0.0, np.clip(cur_p, 0.0, 0.90))
+        cur_br = float(brier_score_loss(y_te, cur_p))
+        prev_bss = 1.0 - cur_br / max(climo_brier, 1e-9)
+        prev_auc = float(roc_auc_score(y_te, cur_p))
+        prev_ap = float(average_precision_score(y_te, cur_p))
+    else:
+        prev_m = prev.get("metrics", {})
+        prev_bss = float(prev_m.get("ml_bss", -9.0))
+        prev_auc = float(prev_m.get("ml_auc", 0.0))
+        prev_ap = float(prev_m.get("ml_pr_auc", 0.0))
 
     print(
-        f"  [26-YR GEFS D4-7] Brier={ml_brier:.5f} | BSS={ml_bss:+.4f} (v1={prev_bss:+.4f}) | "
-        f"AUC={ml_auc:.4f} (v1={prev_auc:.4f}) | LSR-AUC={lsr_auc:.4f} | Rural={rural_auc:.4f} | "
-        f"PR-AUC={ml_ap:.4f} (v1={prev_ap:.4f}) | CSI={ml_csi_v:.4f} (@{ml_csi_t*100:.0f}%)",
+        f"  [26-YR GEFS D4-8] Brier={ml_brier:.5f} | BSS={ml_bss:+.4f} (cur={prev_bss:+.4f}) | "
+        f"AUC={ml_auc:.4f} (cur={prev_auc:.4f}) | LSR-AUC={lsr_auc:.4f} | Rural={rural_auc:.4f} | "
+        f"PR-AUC={ml_ap:.4f} (cur={prev_ap:.4f}) | CSI={ml_csi_v:.4f} (@{ml_csi_t*100:.0f}%)",
         flush=True,
     )
 
@@ -676,18 +697,15 @@ def main() -> None:
         or (ml_auc > prev_auc + 0.003 and ml_ap > prev_ap + 0.002 and ml_bss >= prev_bss - 0.002)
     )
     print(f"\n[ZERO-REGRESSION GATE] PROMOTED={promoted} (elapsed={time.time()-t0:.1f}s)", flush=True)
-    if not promoted:
-        print("Deployed v1 already equals/beats 26-yr candidate on unseen 2025; keeping v1 untouched!", flush=True)
+    if not promoted and not candidate_only:
+        print("Deployed model already equals/beats candidate on unseen holdout; keeping current model untouched!", flush=True)
         return
 
-    if OUT_GEFS_JSON.exists() and not V1_BACKUP_JSON.exists():
-        shutil.copy2(OUT_GEFS_JSON, V1_BACKUP_JSON)
-
     bundle = {
-        "version": 2,
+        "version": 3 if promoted else int(prev.get("version", 2)),
         "enabled": True,
         "trained_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "source": f"26-Year Frozen-Physics NOAA GEFS v12 (2000–2019 Reforecast w_ref={w_ref_best:.2f} + 2020–2025 Operational geavg+gespr, Days 4–7 ~180 km neighborhood, SPC >=1.00\" Hail + MRMS MESH)",
+        "source": f"26-Year+ Frozen-Physics NOAA GEFS v12 (2000–2019 Reforecast w_ref={w_ref_best:.2f} + 2020–{te_yr} Operational geavg+gespr, Days 4–8 ~180 km neighborhood, SPC >=1.00\" Hail + MRMS MESH)",
         "features": GEFS_D48_FEATURES,
         "train_rows": int(len(tr_full)),
         "reforecast_rows": int((is_ref == 1).sum()),
@@ -695,6 +713,7 @@ def main() -> None:
         "val_rows": int(len(va_df)),
         "test_rows": int(len(te_df)),
         "reforecast_weight": float(w_ref_best),
+        "promoted_over_current": promoted,
         "metrics": {
             "ml_brier": round(ml_brier, 5),
             "ml_bss": round(ml_bss, 4),
@@ -713,16 +732,16 @@ def main() -> None:
             "trees": trees,
         },
     }
-    OUT_GEFS_JSON.parent.mkdir(parents=True, exist_ok=True)
-    tmp = OUT_GEFS_JSON.with_suffix(".tmp")
+    target_out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target_out.with_suffix(".tmp")
     tmp.write_text(json.dumps(bundle, separators=(",", ":")))
-    os.replace(tmp, OUT_GEFS_JSON)
-    if MIRROR_DATA_DIR.exists():
+    os.replace(tmp, target_out)
+    if not candidate_only and MIRROR_DATA_DIR.exists():
         mpath = MIRROR_DATA_DIR / "gefs_day48_severe_ml.json"
         mtmp = mpath.with_suffix(".tmp")
-        mtmp.write_text(OUT_GEFS_JSON.read_text())
+        mtmp.write_text(target_out.read_text())
         os.replace(mtmp, mpath)
-    print(f"Exported 26-Year GEFS v12 Days 4–8 Severe ML v2 -> {OUT_GEFS_JSON} ({OUT_GEFS_JSON.stat().st_size/1024:.1f} KB)", flush=True)
+    print(f"Exported GEFS v12 Days 4–8 Severe ML -> {target_out} ({target_out.stat().st_size/1024:.1f} KB, promoted={promoted})", flush=True)
 
 
 if __name__ == "__main__":

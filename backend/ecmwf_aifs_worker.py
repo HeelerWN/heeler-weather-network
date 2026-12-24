@@ -40,8 +40,8 @@ ECMWF_BASES = [
 ]
 CT = ZoneInfo("America/Chicago")
 
-# 6-hourly through Day 4, 12-hourly Days 5–7 (18 steps = 7 full days!)
-STEPS = [6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66, 72, 84, 96, 108, 120, 132, 144, 156, 168]
+# Full 6-hourly steps across all 7 days (6..168h = 28 steps) so Days 4–7 capture 18Z afternoon peak heating!
+STEPS = list(range(6, 174, 6))
 
 WANTED_FIELDS = {
     ("sfc", "", "2t"): "t2m",

@@ -193,8 +193,7 @@ def finetune_base_v1(ckpt_v1_sd: dict, tr_ld: DataLoader, va_ld: DataLoader, va_
         )
 
     if best_sc > base_sc:
-        torch.save({"state_dict": best_sd, "val_comp": best_sc, "train_days": len(ALL_TRAIN_DAYS_V4)}, MODEL_V1_V4)
-        print(f"  -> Promoted expanded v1 backbone ({base_sc:.4f} -> {best_sc:.4f})!", flush=True)
+        print(f"  -> Promoted expanded v1 backbone in-memory ({base_sc:.4f} -> {best_sc:.4f})!", flush=True)
         return best_sd
     print("  -> Keeping original v1 backbone.", flush=True)
     return ckpt_v1_sd
@@ -232,8 +231,15 @@ def main() -> None:
     te_pers = torch.cat(te_pers_list, dim=0)
     te_flow = torch.cat(te_flow_list, dim=0)
 
-    ckpt_v1 = torch.load(MODEL_V1, map_location="cpu", weights_only=True)
     ckpt_v3 = torch.load(MODEL_V3, map_location="cpu", weights_only=True)
+    if MODEL_V1.exists():
+        v1_init_sd = torch.load(MODEL_V1, map_location="cpu", weights_only=True)["state_dict"]
+    else:
+        v1_init_sd = {
+            k[3:]: v
+            for k, v in ckpt_v3["members"][0]["state_dict"].items()
+            if k.startswith("v1.")
+        }
 
     # Evaluate deployed v3 ensemble directly on VAL & UNSEEN TEST for exact apples-to-apples baseline!
     v3_members = ckpt_v3.get("members", [])
@@ -276,7 +282,7 @@ def main() -> None:
     )
 
     # Step 2: Fine-tune v1 radar backbone on all 78 days
-    best_v1_sd = finetune_base_v1(ckpt_v1["state_dict"], tr_ld, va_ld, va_y, device)
+    best_v1_sd = finetune_base_v1(v1_init_sd, tr_ld, va_ld, va_y, device)
 
     # Step 3: Train 3 diverse multi-sensor members on all 78 storm days
     specs = [
@@ -475,9 +481,14 @@ def main() -> None:
         "lead_csi_35": [round(float(x), 4) for x in m_v4["csi_35"]],
         "lead_csi_45": [round(float(x), 4) for x in m_v4["csi_45"]],
     }
-    METRICS_OUT.write_text(json.dumps(metrics_doc, indent=2))
+    tmp_met = METRICS_OUT.with_suffix(".tmp")
+    tmp_met.write_text(json.dumps(metrics_doc, indent=2))
+    os.replace(tmp_met, METRICS_OUT)
     if MIRROR_DATA_DIR.exists():
-        (MIRROR_DATA_DIR / "ar_nowcast_metrics.json").write_text(json.dumps(metrics_doc, indent=2))
+        m_dst = MIRROR_DATA_DIR / "ar_nowcast_metrics.json"
+        m_tmp = m_dst.with_suffix(".tmp")
+        m_tmp.write_text(json.dumps(metrics_doc, indent=2))
+        os.replace(m_tmp, m_dst)
     print(f"Promoted v4 (78-day multi-season) -> {MODEL_V3} & {METRICS_OUT}!", flush=True)
 
 

@@ -20,6 +20,26 @@ const AR_DOMAIN_GEOJSON: &str = include_str!("../../data/ar_domain.geojson");
 
 static AR_20MI_BUFFER_RING: OnceLock<Vec<(f64, f64)>> = OnceLock::new();
 static AR_STATE_RING: OnceLock<Vec<(f64, f64)>> = OnceLock::new();
+static STATION_WIND_DEG: OnceLock<std::sync::RwLock<std::collections::HashMap<String, f64>>> =
+    OnceLock::new();
+
+fn record_station_wind_deg(station_id: &str, deg_opt: Option<f64>) {
+    let lock = STATION_WIND_DEG.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    if let Ok(mut map) = lock.write() {
+        if let Some(d) = deg_opt.filter(|v| v.is_finite() && *v > 0.0) {
+            map.insert(station_id.to_string(), d.rem_euclid(360.0));
+        } else {
+            map.remove(station_id);
+        }
+    }
+}
+
+fn lookup_station_wind_deg(station_id: &str) -> Option<f64> {
+    STATION_WIND_DEG
+        .get()
+        .and_then(|l| l.read().ok())
+        .and_then(|m| m.get(station_id).copied())
+}
 
 fn parse_domain_ring(feature_id: &str) -> Vec<(f64, f64)> {
     let Ok(val) = serde_json::from_str::<Value>(AR_DOMAIN_GEOJSON) else {
@@ -518,11 +538,12 @@ pub async fn resolve_point_location(
     lon: f64,
 ) -> LocationSpec {
     let nearest = nearest_location(lat, lon);
-    // Snap to 0.05° (~3.5 mile) grid so nearby clicks share both /points metadata and model forecasts
-    let snapped_lat = (lat * 20.0).round() / 20.0;
-    let snapped_lon = (lon * 20.0).round() / 20.0;
-    let id = format!("pt-{:.2}-{:.2}", snapped_lat, snapped_lon);
-    let cache_key = format!("nws_pt_loc:v2:{}", id);
+    // Snap to 0.02° (~1.4 mile) grid so Ozark/Ouachita ridges & adjacent valleys never collide
+    // on the same cache key while nearby clicks inside the same neighborhood share forecasts.
+    let snapped_lat = (lat * 50.0).round() / 50.0;
+    let snapped_lon = (lon * 50.0).round() / 50.0;
+    let id = format!("pt-{:.3}-{:.3}", snapped_lat, snapped_lon);
+    let cache_key = format!("nws_pt_loc:v3:{}", id);
     if let Some(cached) = cache.get_fresh::<LocationSpec>(&cache_key) {
         return cached;
     }
@@ -1139,7 +1160,10 @@ fn obs_timestamp_epoch(obs: &NwsObs) -> Option<i64> {
 pub fn parse_iem_current_obs(val: &Value) -> Option<NwsObs> {
     let row = val.get("data")?.as_array()?.first()?;
     let temp_f = row.get("tmpf").and_then(|v| v.as_f64());
-    let dewpoint_f = row.get("dwpf").and_then(|v| v.as_f64());
+    let dewpoint_f = match (temp_f, row.get("dwpf").and_then(|v| v.as_f64())) {
+        (Some(t), Some(d)) => Some(d.min(t)),
+        (_, d) => d,
+    };
     let humidity_pct = row
         .get("relh")
         .and_then(|v| v.as_f64())
@@ -1253,9 +1277,14 @@ fn parse_nws_obs_properties(props: &Value) -> NwsObs {
         .filter(|v| (27.5..=31.5).contains(v))
         .map(|v| (v * 100.0).round() / 100.0);
 
+    let tf = temp_c.map(|c| c * 9.0 / 5.0 + 32.0);
+    let df = match (tf, dew_c.map(|c| c * 9.0 / 5.0 + 32.0)) {
+        (Some(t), Some(d)) => Some(d.min(t)),
+        (_, d) => d,
+    };
     NwsObs {
-        temp_f: temp_c.map(|c| c * 9.0 / 5.0 + 32.0),
-        dewpoint_f: dew_c.map(|c| c * 9.0 / 5.0 + 32.0),
+        temp_f: tf,
+        dewpoint_f: df,
         humidity_pct: rh,
         wind_mph,
         wind_dir: wind_deg.map(degrees_to_cardinal),
@@ -1371,6 +1400,19 @@ pub async fn fetch_latest_obs(
     user_agent: &str,
     station: &str,
 ) -> Result<NwsObs> {
+    // Known state-maintained Arkansas AWOS stations (KDRP Forrest City, KBDQ Morrilton) publish live
+    // METARs to Iowa Mesonet (IEM) `AR_ASOS` but return permanent HTTP 404 on `api.weather.gov/stations/*`.
+    // Route them directly to IEM first to eliminate avoidable 404 timeouts every verification/refresh cycle.
+    if matches!(
+        station.trim().to_ascii_uppercase().as_str(),
+        "KDRP" | "KBDQ"
+    ) {
+        if let Ok(iem_obs) = fetch_iem_latest_obs(client, station).await {
+            if iem_obs.temp_f.is_some() {
+                return Ok(iem_obs);
+            }
+        }
+    }
     let nws_res = fetch_nws_station_obs_raw(client, user_agent, station).await;
     let now_ts = chrono::Utc::now().timestamp();
 
@@ -1460,7 +1502,7 @@ pub fn parse_iem_network_mesh(val: &Value, now_ts: i64, max_age_secs: i64) -> Ve
             st_upper
         };
 
-        let dewpoint_f = row.get("dwpf").and_then(|v| v.as_f64());
+        let dewpoint_f = row.get("dwpf").and_then(|v| v.as_f64()).map(|d| d.min(temp_f));
         let humidity_pct = row
             .get("relh")
             .and_then(|v| v.as_f64())
@@ -1469,11 +1511,12 @@ pub fn parse_iem_network_mesh(val: &Value, now_ts: i64, max_age_secs: i64) -> Ve
             .get("sknt")
             .and_then(|v| v.as_f64())
             .map(|kt| kt.max(0.0) * 1.15078);
-        let wind_dir = row
+        let raw_drct = row
             .get("drct")
             .and_then(|v| v.as_f64())
-            .filter(|_| wind_mph.unwrap_or(0.0) >= 0.5)
-            .map(degrees_to_cardinal);
+            .filter(|&d| d.is_finite() && d > 0.0 && wind_mph.unwrap_or(0.0) >= 0.5);
+        record_station_wind_deg(&station_id, raw_drct);
+        let wind_dir = raw_drct.map(degrees_to_cardinal);
         let description = row
             .get("skyc1")
             .and_then(|v| v.as_str())
@@ -2673,7 +2716,9 @@ pub fn synthesize_spatial_obs_with_topo(
                         temp_f: raw_t,
                         dew_f: st.obs.dewpoint_f,
                         wind_mph: st.obs.wind_mph,
-                        wind_dir_deg: crate::services::microclimate::parse_wind_dir_deg(st.obs.wind_dir.as_deref()),
+                        wind_dir_deg: lookup_station_wind_deg(&st.station_id).or_else(|| {
+                            crate::services::microclimate::parse_wind_dir_deg(st.obs.wind_dir.as_deref())
+                        }),
                         topo: st_topo,
                     });
                 }
@@ -3309,10 +3354,25 @@ pub async fn fetch_nws_grid_as_ensemble(
     let hi_corr_later = adaptive.high_bias_corr_f.round() as i32;
     let lo_corr_later = adaptive.low_bias_corr_f.round() as i32;
 
+    let clamp_daily_bounds = |df: &mut crate::models::DailyForecast| {
+        if df.high_max_f < df.high_min_f {
+            df.high_max_f = df.high_min_f;
+        }
+        if df.low_min_f > df.high_min_f {
+            df.low_min_f = df.high_min_f;
+        }
+        if df.low_max_f > df.high_max_f {
+            df.low_max_f = df.high_max_f;
+        }
+        if df.low_max_f < df.low_min_f {
+            df.low_max_f = df.low_min_f;
+        }
+    };
     today.high_min_f -= hi_corr_d0;
     today.high_max_f -= hi_corr_d0;
     today.low_min_f -= lo_corr_d0;
     today.low_max_f -= lo_corr_d0;
+    clamp_daily_bounds(&mut today);
     for (d_idx, d) in weekly.iter_mut().enumerate() {
         let hc = if d_idx == 0 { hi_corr_d0 } else { hi_corr_later };
         let lc = if d_idx == 0 { lo_corr_d0 } else { lo_corr_later };
@@ -3320,12 +3380,16 @@ pub async fn fetch_nws_grid_as_ensemble(
         d.high_max_f -= hc;
         d.low_min_f -= lc;
         d.low_max_f -= lc;
+        clamp_daily_bounds(d);
     }
     let hr_corr = live_corr.round() as i32;
     for (idx, h) in hourly.iter_mut().enumerate() {
         let decay = if idx < 6 { hr_corr } else { (hr_corr as f64 * 0.5).round() as i32 };
         h.temp_min_f -= decay;
         h.temp_max_f -= decay;
+        if h.temp_max_f < h.temp_min_f {
+            h.temp_max_f = h.temp_min_f;
+        }
     }
 
     let peak_gust_mph = hourly.iter().map(|h| h.wind_mph + 8).max().unwrap_or(15);
@@ -3356,6 +3420,7 @@ pub async fn fetch_nws_grid_as_ensemble(
         storm_arrival: storm_hours.first().cloned(),
         storm_end: storm_hours.last().cloned(),
         ensemble_member_count: 0,
+        used_stale_open_meteo: false,
     })
 }
 

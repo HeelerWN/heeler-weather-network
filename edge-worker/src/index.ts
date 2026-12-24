@@ -80,7 +80,7 @@ const WFO_NEXRAD_LABEL: Record<string, string> = {
   PAH: "NWS Paducah (KPAH)",
 };
 
-// All 49 backend domain_locations() synced 1:1 with backend-rs/src/config.rs
+// All 61 backend domain_locations() synced 1:1 with backend-rs/src/config.rs (+ helena-west-helena-ar SEO alias)
 const HUB_COORDS: Record<string, HubMeta> = {
   "beebe-ar": { name: "Beebe", state: "AR", county: "White", lat: 35.0864, lon: -91.9043, wfo: "LZK", asos: "KSRC", in_arkansas: true, region: "Central AR" },
   "little-rock-ar": { name: "Little Rock", state: "AR", county: "Pulaski", lat: 34.7465, lon: -92.2896, wfo: "LZK", asos: "KLIT", in_arkansas: true, region: "Central AR" },
@@ -126,12 +126,24 @@ const HUB_COORDS: Record<string, HubMeta> = {
   "rogers-ar": { name: "Rogers", state: "AR", county: "Benton", lat: 36.3320, lon: -94.1185, wfo: "TSA", asos: "KROG", in_arkansas: true, region: "Ozarks / NW AR" },
   "bentonville-ar": { name: "Bentonville", state: "AR", county: "Benton", lat: 36.3729, lon: -94.2088, wfo: "TSA", asos: "KXNA", in_arkansas: true, region: "Ozarks / NW AR" },
   "siloam-springs-ar": { name: "Siloam Springs", state: "AR", county: "Benton", lat: 36.1881, lon: -94.5405, wfo: "TSA", asos: "KSLG", in_arkansas: true, region: "Ozarks / NW AR" },
-  "memphis-tn": { name: "Memphis", state: "TN", county: "Shelby", lat: 35.1495, lon: -90.0490, wfo: "MEG", asos: "KMEM", in_arkansas: false, region: "50mi Buffer (TN)" },
-  "shreveport-la": { name: "Shreveport", state: "LA", county: "Caddo", lat: 32.5252, lon: -93.7502, wfo: "SHV", asos: "KSHV", in_arkansas: false, region: "50mi Buffer (LA)" },
-  "branson-mo": { name: "Branson", state: "MO", county: "Taney", lat: 36.6437, lon: -93.2185, wfo: "SGF", asos: "KBBG", in_arkansas: false, region: "50mi Buffer (MO)" },
-  "springfield-mo": { name: "Springfield", state: "MO", county: "Greene", lat: 37.2090, lon: -93.2923, wfo: "SGF", asos: "KSGF", in_arkansas: false, region: "50mi Buffer (MO)" },
-  "greenville-ms": { name: "Greenville", state: "MS", county: "Washington", lat: 33.4101, lon: -91.0618, wfo: "JAN", asos: "KGLH", in_arkansas: false, region: "50mi Buffer (MS)" },
-  "muskogee-ok": { name: "Muskogee", state: "OK", county: "Muskogee", lat: 35.7479, lon: -95.3697, wfo: "TSA", asos: "KMKO", in_arkansas: false, region: "50mi Buffer (OK)" },
+  "memphis-tn": { name: "Memphis", state: "TN", county: "Shelby", lat: 35.1495, lon: -90.0490, wfo: "MEG", asos: "KMEM", in_arkansas: false, region: "Border Ring (TN)" },
+  "shreveport-la": { name: "Shreveport", state: "LA", county: "Caddo", lat: 32.5252, lon: -93.7502, wfo: "SHV", asos: "KSHV", in_arkansas: false, region: "Border Ring (LA)" },
+  "branson-mo": { name: "Branson", state: "MO", county: "Taney", lat: 36.6437, lon: -93.2185, wfo: "SGF", asos: "KBBG", in_arkansas: false, region: "Border Ring (MO)" },
+  "springfield-mo": { name: "Springfield", state: "MO", county: "Greene", lat: 37.2090, lon: -93.2923, wfo: "SGF", asos: "KSGF", in_arkansas: false, region: "Border Ring (MO)" },
+  "greenville-ms": { name: "Greenville", state: "MS", county: "Washington", lat: 33.4101, lon: -91.0618, wfo: "JAN", asos: "KGLH", in_arkansas: false, region: "Border Ring (MS)" },
+  "muskogee-ok": { name: "Muskogee", state: "OK", county: "Muskogee", lat: 35.7479, lon: -95.3697, wfo: "TSA", asos: "KMKO", in_arkansas: false, region: "Border Ring (OK)" },
+  "joplin-mo": { name: "Joplin", state: "MO", county: "Jasper", lat: 37.0842, lon: -94.5133, wfo: "SGF", asos: "KJLN", in_arkansas: false, region: "Border Ring (MO)" },
+  "west-plains-mo": { name: "West Plains", state: "MO", county: "Howell", lat: 36.7281, lon: -91.8524, wfo: "SGF", asos: "KUNO", in_arkansas: false, region: "Border Ring (MO)" },
+  "poplar-bluff-mo": { name: "Poplar Bluff", state: "MO", county: "Butler", lat: 36.7570, lon: -90.3929, wfo: "PAH", asos: "KPOF", in_arkansas: false, region: "Border Ring (MO)" },
+  "cape-girardeau-mo": { name: "Cape Girardeau", state: "MO", county: "Cape Girardeau", lat: 37.3059, lon: -89.5181, wfo: "PAH", asos: "KCGI", in_arkansas: false, region: "Border Ring (MO)" },
+  "jackson-tn": { name: "Jackson", state: "TN", county: "Madison", lat: 35.6145, lon: -88.8139, wfo: "MEG", asos: "KMKL", in_arkansas: false, region: "Border Ring (TN)" },
+  "tupelo-ms": { name: "Tupelo", state: "MS", county: "Lee", lat: 34.2576, lon: -88.7034, wfo: "MEG", asos: "KTUP", in_arkansas: false, region: "Border Ring (MS)" },
+  "jackson-ms": { name: "Jackson", state: "MS", county: "Hinds", lat: 32.2988, lon: -90.1848, wfo: "JAN", asos: "KJAN", in_arkansas: false, region: "Border Ring (MS)" },
+  "monroe-la": { name: "Monroe", state: "LA", county: "Ouachita", lat: 32.5093, lon: -92.1193, wfo: "SHV", asos: "KMLU", in_arkansas: false, region: "Border Ring (LA)" },
+  "longview-tx": { name: "Longview", state: "TX", county: "Gregg", lat: 32.5007, lon: -94.7405, wfo: "SHV", asos: "KGGG", in_arkansas: false, region: "Border Ring (TX)" },
+  "paris-tx": { name: "Paris", state: "TX", county: "Lamar", lat: 33.6609, lon: -95.5555, wfo: "FWD", asos: "KPRX", in_arkansas: false, region: "Border Ring (TX)" },
+  "mcalester-ok": { name: "McAlester", state: "OK", county: "Pittsburg", lat: 34.9334, lon: -95.7697, wfo: "TSA", asos: "KMLC", in_arkansas: false, region: "Border Ring (OK)" },
+  "tulsa-ok": { name: "Tulsa", state: "OK", county: "Tulsa", lat: 36.1540, lon: -95.9928, wfo: "TSA", asos: "KTUL", in_arkansas: false, region: "Border Ring (OK)" },
 };
 
 // Verified Arkansas + 50-mile border city slug allowlist (blocks SEO spam / soft-404 slug injection!)
@@ -1020,10 +1032,10 @@ export default {
       const inDomain =
         Number.isFinite(lat) &&
         Number.isFinite(lon) &&
-        lat >= 32.29 &&
-        lat <= 37.21 &&
-        lon >= -95.52 &&
-        lon <= -88.79;
+        lat >= 31.80 &&
+        lat <= 37.80 &&
+        lon >= -96.40 &&
+        lon <= -88.20;
       const geoHdrs = new Headers({
         "Content-Type": "application/json",
         "Cache-Control": "no-cache, no-store, must-revalidate",
@@ -1503,21 +1515,28 @@ async function buildEdgeAlertsFailover(env: Env): Promise<Response> {
 }
 
 async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
-  const locId = (url.searchParams.get("location") || "beebe-ar").toLowerCase();
-  const hub = Object.hasOwn(HUB_COORDS, locId) ? HUB_COORDS[locId] : HUB_COORDS["beebe-ar"];
+  const rawLocParam = (url.searchParams.get("location") || "").trim().toLowerCase();
   const hasLat = url.searchParams.has("lat") && url.searchParams.has("lon");
+  let locId = rawLocParam || "beebe-ar";
+  if (!Object.hasOwn(HUB_COORDS, locId) && Object.hasOwn(HUB_COORDS, `${locId}-ar`)) {
+    locId = `${locId}-ar`;
+  }
+  if (rawLocParam && !hasLat && !Object.hasOwn(HUB_COORDS, locId)) {
+    return jsonResp({ error: `Unknown location '${rawLocParam}'.` }, 404);
+  }
+  const hub = Object.hasOwn(HUB_COORDS, locId) ? HUB_COORDS[locId] : HUB_COORDS["beebe-ar"];
   const latParam = Number(url.searchParams.get("lat"));
   const lonParam = Number(url.searchParams.get("lon"));
   if (hasLat) {
     if (
       !Number.isFinite(latParam) ||
       !Number.isFinite(lonParam) ||
-      latParam < 32.29 ||
-      latParam > 37.21 ||
-      lonParam < -95.52 ||
-      lonParam > -88.79
+      latParam < 31.80 ||
+      latParam > 37.80 ||
+      lonParam < -96.40 ||
+      lonParam > -88.20
     ) {
-      return jsonResp({ error: "Coordinates outside Arkansas + 50-mile domain." }, 400);
+      return jsonResp({ error: "Coordinates outside Arkansas + border forecast domain." }, 400);
     }
   }
   const hasCoords = hasLat && Number.isFinite(latParam) && Number.isFinite(lonParam);
@@ -1588,7 +1607,7 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
   const stateCode = ptData?.properties?.relativeLocation?.properties?.state || nearestHub.state || "AR";
   const wfo = ptData?.properties?.gridId || nearestHub.wfo;
 
-  const hourly = hrPeriods.slice(0, 24).map((hp: any) => {
+  const hourly = hrPeriods.slice(0, 36).map((hp: any) => {
     const t = Number(hp.temperature ?? first.temperature ?? 55);
     const pop = Number(hp.probabilityOfPrecipitation?.value ?? 0);
     const rh = Number(hp.relativeHumidity?.value ?? 60);
@@ -1699,9 +1718,63 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
     return Math.min(nowTemp, Math.round(((dc * 9) / 5 + 32) * 10) / 10);
   })();
 
+  // Attempt to recover last-known Day-1 severe summary from Cloudflare Edge stale cache during origin outage
+  let edgeSevereSummary: Record<string, unknown> = {
+    tornado_prob_pct: 0,
+    tornado_intensity: 0,
+    wind_prob_pct: 0,
+    wind_intensity: 0,
+    hail_prob_pct: 0,
+    hail_intensity: 0,
+    arrival_window: null,
+    end_window: null,
+    spc_category: "UNAVAILABLE",
+    headline: "Severe outlook unavailable in Edge Failover — monitor official NWS warnings above.",
+  };
+  try {
+    const edgeCache = (caches as unknown as { default: Cache }).default;
+    const staleSevReq = new Request(`${url.origin}/__stale/api/severe?day=1`, { method: "GET" });
+    const staleSevHit = await edgeCache.match(staleSevReq);
+    if (staleSevHit && staleSevHit.ok) {
+      const sevJson: any = await staleSevHit.json();
+      const pts: any[] = Array.isArray(sevJson?.points) ? sevJson.points : [];
+      let bestPt: any = pts.find((p) => p?.id === locId) || null;
+      let bestD2 = Infinity;
+      if (!bestPt) {
+        for (const p of pts) {
+          if (Number.isFinite(p?.lat) && Number.isFinite(p?.lon)) {
+            const d2 = (p.lat - lat) ** 2 + (p.lon - lon) ** 2;
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              bestPt = p;
+            }
+          }
+        }
+      } else {
+        bestD2 = 0;
+      }
+      if (bestPt && bestD2 <= 0.35) {
+        edgeSevereSummary = {
+          tornado_prob_pct: Number(bestPt.tornado_prob_pct ?? 0),
+          tornado_intensity: Number(bestPt.tornado_intensity ?? 0),
+          wind_prob_pct: Number(bestPt.wind_prob_pct ?? 0),
+          wind_intensity: Number(bestPt.wind_intensity ?? 0),
+          hail_prob_pct: Number(bestPt.hail_prob_pct ?? 0),
+          hail_intensity: Number(bestPt.hail_intensity ?? 0),
+          arrival_window: bestPt.arrival_time ?? null,
+          end_window: bestPt.end_time ?? null,
+          spc_category: String(bestPt.spc_category || "CACHED"),
+          headline: "Cached Day-1 Severe Snapshot (Edge Failover — monitor live NWS warnings above).",
+        };
+      }
+    }
+  } catch {
+    // Ignore stale severe cache miss
+  }
+
   return jsonResp({
     location: {
-      id: hasCoords ? `pt-${lat.toFixed(2)}-${lon.toFixed(2)}` : locId,
+      id: hasCoords ? `pt-${lat.toFixed(3)}-${lon.toFixed(3)}` : locId,
       name: cityName,
       state: stateCode,
       county: countyName,
@@ -1736,18 +1809,7 @@ async function buildEdgeNwsHomeFailover(url: URL, env: Env): Promise<Response> {
     today,
     hourly,
     weekly,
-    severe_summary: {
-      tornado_prob_pct: 0,
-      tornado_intensity: 0,
-      wind_prob_pct: 0,
-      wind_intensity: 0,
-      hail_prob_pct: 0,
-      hail_intensity: 0,
-      arrival_window: null,
-      end_window: null,
-      spc_category: "UNAVAILABLE",
-      headline: "Severe outlook unavailable in Edge Failover — monitor official NWS warnings above.",
-    },
+    severe_summary: edgeSevereSummary,
     ai_briefing: {
       headline: `${cityName}, ${stateCode} — Official NWS Edge Failover`,
       summary: String(first.detailedForecast || "Live NWS guidance active while Heeler weather desk reconnects."),

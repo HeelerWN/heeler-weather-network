@@ -533,10 +533,9 @@ def fetch_live_mrms_4frames(
     if age_s > 30 * 60:
         raise RuntimeError(f"Live MRMS RALA feed is stale ({age_s / 60:.1f} min old); falling back to IEM")
 
-    # Snap the 3 historical MRMS targets (-45m, -30m, -15m) to 5-minute clock boundaries so consecutive
-    # 5-min nowcast cycles achieve ~75% RALA .npy cache hits while keeping the freshest 2-min live scan at t=0!
-    anchor_5m = latest_dt.replace(minute=(latest_dt.minute // 5) * 5, second=0, microsecond=0)
-    targets = [anchor_5m - timedelta(minutes=45), anchor_5m - timedelta(minutes=30), anchor_5m - timedelta(minutes=15), latest_dt]
+    # Space all 4 input MRMS targets at exact 15.0-minute steps anchored to `latest_dt` (matching training Δt=15m
+    # so `x_in[3] - x_in[2]` never suffers 15–21 min non-uniform step storm-speed inflation!).
+    targets = [latest_dt - timedelta(minutes=45), latest_dt - timedelta(minutes=30), latest_dt - timedelta(minutes=15), latest_dt]
     chosen: list[tuple[str, str]] = []
     seen_names: set[str] = set()
     for t in targets:
@@ -611,10 +610,22 @@ def fetch_iem_fallback_4frames() -> tuple[list[np.ndarray], datetime, str, np.nd
     c0 = int(round((LON_MIN - (-126.0)) / 0.005))
     c1 = int(round((LON_MAX - (-126.0)) / 0.005))
     native_latest_box: list[np.ndarray | None] = [None]
+    latest_iem_dt_box: list[datetime | None] = [None]
 
     def dl_idx(idx: int) -> np.ndarray:
         resp = requests.get(f"{IEM_LIVE_BASE}/n0q_{idx}.png", timeout=20)
         resp.raise_for_status()
+        if idx == 0:
+            lm_hdr = resp.headers.get("Last-Modified")
+            if lm_hdr:
+                try:
+                    import email.utils
+                    parsed_lm = email.utils.parsedate_to_datetime(lm_hdr)
+                    if parsed_lm.tzinfo is None:
+                        parsed_lm = parsed_lm.replace(tzinfo=timezone.utc)
+                    latest_iem_dt_box[0] = parsed_lm.astimezone(timezone.utc)
+                except Exception:
+                    pass
         im = Image.open(io.BytesIO(resp.content))
         if im.mode != "P":
             im = im.convert("L")
@@ -631,7 +642,11 @@ def fetch_iem_fallback_4frames() -> tuple[list[np.ndarray], datetime, str, np.nd
     with ThreadPoolExecutor(max_workers=4) as ex:
         frames = list(ex.map(dl_idx, [9, 6, 3, 0]))
     now_utc = datetime.now(timezone.utc).replace(second=0, microsecond=0)
-    return frames, now_utc, "IEM NEXRAD N0Q Mosaic (Backup)", native_latest_box[0]
+    base_iem_dt = latest_iem_dt_box[0] or now_utc
+    iem_age_min = (datetime.now(timezone.utc) - base_iem_dt).total_seconds() / 60.0
+    if iem_age_min > 35.0:
+        raise RuntimeError(f"IEM N0Q backup mosaic is stale ({iem_age_min:.1f} min old)")
+    return frames, base_iem_dt, "IEM NEXRAD N0Q Mosaic (Backup)", native_latest_box[0]
 
 
 def mercator_y(lat_deg: float) -> float:
@@ -1169,14 +1184,8 @@ def main():
     pred_dbz = (pred[0].detach().cpu().numpy() * DBZ_MAX).astype(np.float32)  # [8, 256, 256]
     vel_np = vel_64[0].detach().cpu().numpy()                                  # [8, 2, 64, 64]
 
-    # 3. Clean old nowcast PNGs (> 25 min old) & orphaned temp dotfiles (> 10 min old)
+    # 3. Clean orphaned temp dotfiles (> 10 min old); old nowcast_*.png cleanup runs AFTER new PNGs render (>=70m retention)
     now_ts = time.time()
-    for old in img_dir.glob("nowcast_*.png"):
-        try:
-            if now_ts - old.stat().st_mtime > 1500:
-                old.unlink()
-        except OSError:
-            pass
     for tmpf in img_dir.glob(".nowcast_*.tmp*"):
         try:
             if now_ts - tmpf.stat().st_mtime > 600:
@@ -1210,10 +1219,13 @@ def main():
     #     <50ns IMPROVER/PySTEPS seamless 0–2 hr radar-to-NWP hourly blending & 25-mile
     #     point-scoped local nowcast AI notes across all 3,605 Arkansas towns.
     try:
-        r_top = max(0, min(GRID_SIZE - 2, int(round((LAT_MAX - DISP_NORTH) / (LAT_MAX - LAT_MIN) * (GRID_SIZE - 1)))))
-        r_bot = max(r_top + 1, min(GRID_SIZE - 1, int(round((LAT_MAX - DISP_SOUTH) / (LAT_MAX - LAT_MIN) * (GRID_SIZE - 1)))))
-        c_lft = max(0, min(GRID_SIZE - 2, int(round((DISP_WEST - LON_MIN) / (LON_MAX - LON_MIN) * (GRID_SIZE - 1)))))
-        c_rgt = max(c_lft + 1, min(GRID_SIZE - 1, int(round((DISP_EAST - LON_MIN) / (LON_MAX - LON_MIN) * (GRID_SIZE - 1)))))
+        # Full 100–125 mi extended forecast domain (`31.80..37.80°N, -96.40..-87.605°W` clipped to DOM_EAST=-88.20)
+        # so outer border-ring hubs (Tulsa, Muskogee, McAlester, Monroe, etc.) get seamless 0–2h radar nowcast!
+        r_dom_south, r_dom_north, r_dom_west, r_dom_east = 31.80, 37.80, -96.40, -88.20
+        r_top = max(0, min(GRID_SIZE - 2, int(round((LAT_MAX - r_dom_north) / (LAT_MAX - LAT_MIN) * (GRID_SIZE - 1)))))
+        r_bot = max(r_top + 1, min(GRID_SIZE - 1, int(round((LAT_MAX - r_dom_south) / (LAT_MAX - LAT_MIN) * (GRID_SIZE - 1)))))
+        c_lft = max(0, min(GRID_SIZE - 2, int(round((r_dom_west - LON_MIN) / (LON_MAX - LON_MIN) * (GRID_SIZE - 1)))))
+        c_rgt = max(c_lft + 1, min(GRID_SIZE - 1, int(round((r_dom_east - LON_MIN) / (LON_MAX - LON_MIN) * (GRID_SIZE - 1)))))
         raster_n = 128
         raster_layers: list[tuple[str, np.ndarray]] = []
         for idx_f, (offset_min, arr) in enumerate(all_frames):
@@ -1242,10 +1254,10 @@ def main():
                 "model": "ar_radar_nowcast",
                 "scan_utc": base_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "grid_n": raster_n,
-                "dom_south": float(DISP_SOUTH),
-                "dom_north": float(DISP_NORTH),
-                "dom_west": float(DISP_WEST),
-                "dom_east": float(DISP_EAST),
+                "dom_south": float(r_dom_south),
+                "dom_north": float(r_dom_north),
+                "dom_west": float(r_dom_west),
+                "dom_east": float(r_dom_east),
                 "layers": [k for k, _ in raster_layers],
             },
             separators=(",", ":"),
@@ -1279,6 +1291,15 @@ def main():
     ]
     with ThreadPoolExecutor(max_workers=4) as png_ex:
         list(png_ex.map(lambda job: render_web_mercator_png(job[0], job[1], merc_grid, bicubic=job[2]), png_jobs))
+
+    # Prune old nowcast PNGs (> 70 min old, safely exceeding Rust's 60m bounded-stale fallback!) AFTER rendering new tiles
+    post_ts = time.time()
+    for old in img_dir.glob("nowcast_*.png"):
+        try:
+            if post_ts - old.stat().st_mtime > 4200:
+                old.unlink()
+        except OSError:
+            pass
 
     for idx_f, (offset_min, arr) in enumerate(all_frames):
         fname = f"nowcast_{run_tag}_p{offset_min:03d}.png"

@@ -463,9 +463,36 @@ fn ptype_from_code(code: f64) -> String {
     }
 }
 
+/// Guards against sampling orphaned/stale `.bin` raster files when `expected_cycle_utc` is empty.
+fn bundle_within_max_age_hours(b: &ArRasterBundle, max_hours: i64) -> bool {
+    let ts = b.timestamp_utc.trim();
+    if ts.is_empty() {
+        return true;
+    }
+    let parsed = chrono::DateTime::parse_from_rfc3339(ts)
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .ok()
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H:%MZ")
+                .or_else(|_| chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M:%SZ"))
+                .ok()
+                .map(|ndt| ndt.and_utc())
+        });
+    match parsed {
+        Some(dt) => {
+            let age_h = (chrono::Utc::now() - dt).num_hours();
+            age_h <= max_hours && age_h >= -3
+        }
+        None => true,
+    }
+}
+
 /// Samples native 2.5 km NOAA NBM v4.3 daily guidance at ANY Arkansas `(lat, lon)`.
 pub fn sample_nbm_day(expected_cycle_utc: &str, lat: f64, lon: f64, date_iso: &str) -> Option<NbmCityDay> {
     let b = load_raster_bundle("nbm_ar128.bin")?;
+    if !bundle_within_max_age_hours(&b, 12) {
+        return None;
+    }
     if !expected_cycle_utc.is_empty() && !b.timestamp_utc.is_empty() && b.timestamp_utc != expected_cycle_utc {
         // Still usable if within same run, but if cycles differ fall back cleanly to hub lookup
         return None;
@@ -509,6 +536,9 @@ pub fn sample_nbm_day(expected_cycle_utc: &str, lat: f64, lon: f64, date_iso: &s
 /// Samples native 2.5 km NOAA NBM v4.3 hourly guidance at ANY Arkansas `(lat, lon)`.
 pub fn sample_nbm_hourly(expected_cycle_utc: &str, lat: f64, lon: f64, time_ct: &str) -> Option<NbmHourlyPoint> {
     let b = load_raster_bundle("nbm_ar128.bin")?;
+    if !bundle_within_max_age_hours(&b, 12) {
+        return None;
+    }
     if !expected_cycle_utc.is_empty() && !b.timestamp_utc.is_empty() && b.timestamp_utc != expected_cycle_utc {
         return None;
     }
@@ -529,6 +559,9 @@ pub fn sample_nbm_hourly(expected_cycle_utc: &str, lat: f64, lon: f64, time_ct: 
 /// Samples native 3 km NOAA HRRR storm/winter/snow/soil metrics at ANY Arkansas `(lat, lon)`.
 pub fn sample_hrrr_city(expected_cycle_utc: &str, lat: f64, lon: f64) -> Option<HrrrCityMetrics> {
     let b = load_raster_bundle("hrrr_ar128.bin")?;
+    if !bundle_within_max_age_hours(&b, 6) {
+        return None;
+    }
     if !expected_cycle_utc.is_empty() && !b.timestamp_utc.is_empty() && b.timestamp_utc != expected_cycle_utc {
         return None;
     }
@@ -566,6 +599,9 @@ pub fn sample_hrrr_city(expected_cycle_utc: &str, lat: f64, lon: f64) -> Option<
 /// Samples native 3 km NOAA HRRR hourly point at ANY Arkansas `(lat, lon)`.
 pub fn sample_hrrr_hourly(expected_cycle_utc: &str, lat: f64, lon: f64, time_ct: &str) -> Option<HrrrHourlyPoint> {
     let b = load_raster_bundle("hrrr_ar128.bin")?;
+    if !bundle_within_max_age_hours(&b, 6) {
+        return None;
+    }
     if !expected_cycle_utc.is_empty() && !b.timestamp_utc.is_empty() && b.timestamp_utc != expected_cycle_utc {
         return None;
     }
@@ -600,6 +636,9 @@ pub fn sample_hrrr_hourly(expected_cycle_utc: &str, lat: f64, lon: f64, time_ct:
 /// Samples native 3 km NOAA RRFS storm/snow/soil metrics at ANY Arkansas `(lat, lon)`.
 pub fn sample_rrfs_city(expected_cycle_utc: &str, lat: f64, lon: f64) -> Option<RrfsCityMetrics> {
     let b = load_raster_bundle("rrfs_ar128.bin")?;
+    if !bundle_within_max_age_hours(&b, 8) {
+        return None;
+    }
     if !expected_cycle_utc.is_empty() && !b.timestamp_utc.is_empty() && b.timestamp_utc != expected_cycle_utc {
         return None;
     }
@@ -628,6 +667,9 @@ pub fn sample_rrfs_city(expected_cycle_utc: &str, lat: f64, lon: f64) -> Option<
 /// Samples native 3 km NOAA RRFS hourly point at ANY Arkansas `(lat, lon)`.
 pub fn sample_rrfs_hourly(expected_cycle_utc: &str, lat: f64, lon: f64, time_ct: &str) -> Option<RrfsHourlyPoint> {
     let b = load_raster_bundle("rrfs_ar128.bin")?;
+    if !bundle_within_max_age_hours(&b, 8) {
+        return None;
+    }
     if !expected_cycle_utc.is_empty() && !b.timestamp_utc.is_empty() && b.timestamp_utc != expected_cycle_utc {
         return None;
     }
@@ -646,6 +688,9 @@ pub fn sample_rrfs_hourly(expected_cycle_utc: &str, lat: f64, lon: f64, time_ct:
 /// Samples native `128×128` 2.5 km NOAA RTMA terrain temperature & dewpoint at ANY Arkansas `(lat, lon)`.
 pub fn sample_rtma_point(expected_analysis_utc: &str, lat: f64, lon: f64) -> Option<(f64, f64)> {
     let b = load_raster_bundle("rtma_ar128.bin")?;
+    if !bundle_within_max_age_hours(&b, 4) {
+        return None;
+    }
     if !expected_analysis_utc.is_empty() && !b.timestamp_utc.is_empty() && b.timestamp_utc != expected_analysis_utc {
         return None;
     }

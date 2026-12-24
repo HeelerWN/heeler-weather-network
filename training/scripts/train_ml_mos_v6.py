@@ -25,6 +25,7 @@ Scientifically Matched Training Horizons (ZERO Model-Drift Poisoning!):
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import math
@@ -694,10 +695,93 @@ def train_winter_20yr_head(
     )
 
 
+def _eval_reg_mod_mae(mod: dict, df_eval: pd.DataFrame, features: List[str], base_col: str, obs_col: str) -> float:
+    sub = df_eval.dropna(subset=[base_col, obs_col]).copy()
+    if sub.empty:
+        return 99.0
+    base = sub[base_col].to_numpy(dtype=np.float64)
+    obs = sub[obs_col].to_numpy(dtype=np.float64)
+    if not mod.get("enabled") or not mod.get("trees"):
+        return float(np.mean(np.abs(obs - base)))
+    X = sub[features].to_numpy(dtype=np.float64)
+    clip = abs(float(mod.get("clip_abs_f", 6.0)))
+    raw = eval_trees_batch(mod["trees"], X, float(mod.get("base_offset", 0.0)))
+    pred = np.clip(raw, -clip, clip)
+    return float(np.mean(np.abs(obs - (base + pred))))
+
+
+def _eval_prob_mod_brier(mod: dict, df_eval: pd.DataFrame, features: List[str], y_col: str, default_prob: np.ndarray) -> float:
+    sub = df_eval.dropna(subset=[y_col]).copy()
+    if sub.empty:
+        return 1.0
+    y = sub[y_col].to_numpy(dtype=np.float64)
+    if not mod.get("enabled") or (not mod.get("trees") and not mod.get("use_pop_init_logit")):
+        return float(np.mean((default_prob - y) ** 2))
+    X = sub[features].to_numpy(dtype=np.float64)
+    z = eval_trees_batch(mod.get("trees", []), X, float(mod.get("base_logit", 0.0)))
+    if mod.get("use_pop_init_logit"):
+        p_raw = np.clip(X[:, 0] / 100.0, 0.015, 0.985)
+        z = z + float(mod.get("init_logit_scale", 1.0)) * np.log(p_raw / (1.0 - p_raw))
+    p = 1.0 / (1.0 + np.exp(-np.clip(z, -20.0, 20.0)))
+    return float(np.mean((p - y) ** 2))
+
+
+def _eval_cqr_quantiles(
+    reg_mod: dict,
+    q10_mod: dict,
+    q90_mod: dict,
+    mond: dict,
+    df_eval: pd.DataFrame,
+    features: List[str],
+    base_col: str,
+    obs_col: str,
+) -> dict:
+    sub = df_eval.dropna(subset=[base_col, obs_col]).copy()
+    if sub.empty or not q10_mod.get("enabled") or not q90_mod.get("enabled"):
+        return {"cov80_pct": 0.0, "mean_width_f": 99.0, "winkler_80": 99.0}
+    X = sub[features].to_numpy(dtype=np.float64)
+    base = sub[base_col].to_numpy(dtype=np.float64)
+    obs = sub[obs_col].to_numpy(dtype=np.float64)
+    if reg_mod.get("enabled") and reg_mod.get("trees"):
+        r_clip = abs(float(reg_mod.get("clip_abs_f", 6.0)))
+        p50_d = np.clip(eval_trees_batch(reg_mod["trees"], X, float(reg_mod.get("base_offset", 0.0))), -r_clip, r_clip)
+    else:
+        p50_d = np.zeros(len(sub), dtype=np.float64)
+    res = obs - (base + p50_d)
+    c10 = abs(float(q10_mod.get("clip_abs_f", 10.0)))
+    c90 = abs(float(q90_mod.get("clip_abs_f", 10.0)))
+    q10 = np.clip(eval_trees_batch(q10_mod.get("trees", []), X, float(q10_mod.get("base_offset", 0.0))), -c10, c10)
+    q90 = np.clip(eval_trees_batch(q90_mod.get("trees", []), X, float(q90_mod.get("base_offset", 0.0))), -c90, c90)
+    if mond.get("enabled"):
+        doy = pd.to_datetime(sub["day"]).dt.dayofyear.to_numpy()
+        seasons = {
+            "djf": (doy <= 59) | (doy >= 335),
+            "mam": (doy >= 60) & (doy <= 151),
+            "jja": (doy >= 152) & (doy <= 243),
+            "son": (doy >= 244) & (doy <= 334),
+        }
+        w_loc = np.maximum(q90 - q10, 1.5) if mond.get("scaled", True) else np.ones_like(q10)
+        for sk, smask in seasons.items():
+            if np.any(smask):
+                sp = mond.get(sk, {})
+                q10[smask] = np.clip(q10[smask] - float(sp.get("q_lo", 0.0)) * w_loc[smask], -c10, c10)
+                q90[smask] = np.clip(q90[smask] + float(sp.get("q_hi", 0.0)) * w_loc[smask], -c90, c90)
+    cov = float(np.mean((res >= q10) & (res <= q90))) * 100.0
+    width = float(np.mean(np.maximum(0.0, q90 - q10)))
+    wink = float(np.mean((q90 - q10) + 10.0 * np.maximum(0.0, q10 - res) + 10.0 * np.maximum(0.0, res - q90)))
+    return {"cov80_pct": round(cov, 1), "mean_width_f": round(width, 2), "winkler_80": round(wink, 3)}
+
+
 def main() -> None:
+    ap = argparse.ArgumentParser(description="Heeler Hybrid Multi-Horizon ML-MOS Trainer")
+    ap.add_argument("--out", type=str, default="", help="Optional separate candidate JSON output path (never touches deployed OUT_JSON).")
+    args = ap.parse_args()
+    target_out = Path(args.out).resolve() if args.out else OUT_JSON
+    candidate_only = bool(args.out)
+
     t0 = time.time()
     print("=" * 84, flush=True)
-    print("  Heeler Weather — Hybrid Multi-Horizon ML-MOS v6 (20-Yr Winter + 28-St Modern)", flush=True)
+    print("  Heeler Weather — Hybrid Multi-Horizon ML-MOS (Strict Val/Test Holdout Split)", flush=True)
     print("=" * 84, flush=True)
 
     prev = json.loads(OUT_JSON.read_text()) if OUT_JSON.exists() else {}
@@ -724,11 +808,26 @@ def main() -> None:
     all_daily = pd.concat([core_daily, ex_daily], ignore_index=True).sort_values(["day", "station"]).reset_index(drop=True)
     prec_daily = pd.concat([core_daily, ex_daily[ex_daily["station"].isin(PRECISION_ASOS_EXTRA)]], ignore_index=True).sort_values(["day", "station"]).reset_index(drop=True)
 
-    tr_d = all_daily[all_daily["day"] <= HOLDOUT_CUTOFF].copy()
-    tr_d_prec = prec_daily[prec_daily["day"] <= HOLDOUT_CUTOFF].copy()
-    va_d_core = core_daily[core_daily["day"] > HOLDOUT_CUTOFF].copy()
-    va_d_all28 = all_daily[all_daily["day"] > HOLDOUT_CUTOFF].copy()
-    print(f"Daily Split: prec14_train={len(tr_d_prec):,} | all28_train={len(tr_d):,} | Core12 holdout={len(va_d_core):,} | All28 holdout={len(va_d_all28):,}", flush=True)
+    # Dynamic 1-year holdout cutoff (keeps train/val/test rolling forward automatically in 2027+!)
+    max_day_str = str(core_daily["day"].max())
+    max_dt = datetime.strptime(max_day_str[:10], "%Y-%m-%d")
+    dyn_holdout_cutoff = max(HOLDOUT_CUTOFF, (max_dt - pd.Timedelta(days=365)).strftime("%Y-%m-%d"))
+
+    tr_d = all_daily[all_daily["day"] <= dyn_holdout_cutoff].copy()
+    tr_d_prec = prec_daily[prec_daily["day"] <= dyn_holdout_cutoff].copy()
+    hold_d_core = core_daily[core_daily["day"] > dyn_holdout_cutoff].copy()
+    hold_dates = sorted(hold_d_core["day"].unique())
+    mid_hold_date = hold_dates[len(hold_dates) // 2]
+    # Strict 50/50 chronological split of unseen year:
+    # - `va_d_core` (first half): selects `prec14` vs `28st` candidate architecture
+    # - `te_d_core` (second half): 100% UNTOUCHED final test holdout for promotion gate!
+    va_d_core = hold_d_core[hold_d_core["day"] <= mid_hold_date].copy()
+    te_d_core = hold_d_core[hold_d_core["day"] > mid_hold_date].copy()
+    print(
+        f"Daily Split (cutoff={dyn_holdout_cutoff}, mid={mid_hold_date}): prec14_train={len(tr_d_prec):,} | "
+        f"all28_train={len(tr_d):,} | Val_Core12={len(va_d_core):,} | UNTOUCHED_Test_Core12={len(te_d_core):,}",
+        flush=True,
+    )
 
     hi_mod_p, hi_m_p = train_l1_reg_head(
         "daily_high_v6_prec14", tr_d_prec, va_d_core, DAILY_TEMP_FEATURES_V4, "target_hi_bias", "ens_high_f", "obs_hi",
@@ -767,10 +866,16 @@ def main() -> None:
     all_h = pd.concat([core_h, ex_h], ignore_index=True).sort_values(["date_str", "station"]).reset_index(drop=True)
     prec_h = pd.concat([core_h, ex_h[ex_h["station"].isin(PRECISION_ASOS_EXTRA)]], ignore_index=True).sort_values(["date_str", "station"]).reset_index(drop=True)
 
-    tr_h = all_h[all_h["date_str"] <= HOLDOUT_CUTOFF].copy()
-    tr_h_prec = prec_h[prec_h["date_str"] <= HOLDOUT_CUTOFF].copy()
-    va_h_core = core_h[core_h["date_str"] > HOLDOUT_CUTOFF].copy()
-    print(f"Hourly Split: prec14_train={len(tr_h_prec):,} | all28_train={len(tr_h):,} | Core12 holdout={len(va_h_core):,}", flush=True)
+    tr_h = all_h[all_h["date_str"] <= dyn_holdout_cutoff].copy()
+    tr_h_prec = prec_h[prec_h["date_str"] <= dyn_holdout_cutoff].copy()
+    hold_h_core = core_h[core_h["date_str"] > dyn_holdout_cutoff].copy()
+    va_h_core = hold_h_core[hold_h_core["date_str"] <= mid_hold_date].copy()
+    te_h_core = hold_h_core[hold_h_core["date_str"] > mid_hold_date].copy()
+    print(
+        f"Hourly Split: prec14_train={len(tr_h_prec):,} | all28_train={len(tr_h):,} | "
+        f"Val_Core12={len(va_h_core):,} | UNTOUCHED_Test_Core12={len(te_h_core):,}",
+        flush=True,
+    )
 
     ht_p, htm_p = train_l1_reg_head(
         "hourly_temp_v6_prec14", tr_h_prec, va_h_core, HOURLY_FEATURES, "target_temp_bias_f", "ens_temp_f", "obs_temp_f",
@@ -814,10 +919,12 @@ def main() -> None:
     all_h["ptype_class"] = all_h["wxcodes"].map(classify_winter_metar)
     mod_cw = all_h[(all_h["station"].isin(VERIFIED_ASOS_WINTER)) & (all_h["ptype_class"].notna()) & (all_h["ens_temp_f"] <= 44.0)].copy()
     mod_cw["is_frozen"] = (mod_cw["ptype_class"] != "RAIN").astype(np.float64)
-    tr_cw_mod = mod_cw[mod_cw["date_str"] <= HOLDOUT_CUTOFF].copy()
+    tr_cw_mod = mod_cw[mod_cw["date_str"] <= dyn_holdout_cutoff].copy()
 
     core_h["ptype_class"] = core_h["wxcodes"].map(classify_winter_metar)
-    va_cw_core = core_h[(core_h["ptype_class"].notna()) & (core_h["ens_temp_f"] <= 44.0) & (core_h["date_str"] > HOLDOUT_CUTOFF)].copy()
+    # Winter events cluster in Nov–Mar, so evaluate winter Brier across full unseen post-cutoff winter rows
+    # (note: `train_winter_20yr_head` tunes `w_hist` & `best_iter` purely inside `tr_cw_mod` 3-fold CV with ZERO peek at `va_cw_core`!)
+    va_cw_core = core_h[(core_h["ptype_class"].notna()) & (core_h["ens_temp_f"] <= 44.0) & (core_h["date_str"] > dyn_holdout_cutoff)].copy()
     va_cw_core["is_frozen"] = (va_cw_core["ptype_class"] != "RAIN").astype(np.float64)
 
     hist_cw = winter_20yr.copy()
@@ -840,85 +947,150 @@ def main() -> None:
         baseline_prob_va=base_ice_va, num_leaves=11, min_child=15,
     )
 
-    # Step 6: Strict Head-by-Head Apples-to-Apples Gate vs Deployed v5 on EXACT Core12 Unseen Holdout!
-    print("\n--- STRICT HEAD-BY-HEAD APPLES-TO-APPLES GATE vs DEPLOYED v5 (Core12 > 2025-12-15) ---", flush=True)
+    # Step 6: Strict Head-by-Head Apples-to-Apples Gate vs Deployed Current Model on 100% UNTOUCHED `te_d_core` / `te_h_core`!
+    print(f"\n--- STRICT APPLES-TO-APPLES BENCHMARK vs CURRENT MODEL ON UNTOUCHED TEST ({mid_hold_date} .. {max_day_str[:10]}) ---", flush=True)
     promoted_heads: List[str] = []
     new_metrics = dict(prev_m)
+    te_g = te_h_core[te_h_core["obs_gust_mph"].notna() & ((te_h_core["gust_mph"] >= 10.0) | (te_h_core["wind_mph"] >= 6.0))].copy()
 
-    def _gate_mae(label: str, key_mod: str, key_met: str, cand_mod: dict, cand_mae: float):
-        old_mae = float(prev_m.get(key_met, 99.0))
+    def _gate_mae_test(
+        label: str,
+        key_mod: str,
+        key_met: str,
+        cand_mod: dict,
+        df_te: pd.DataFrame,
+        feats: List[str],
+        base_c: str,
+        obs_c: str,
+    ):
         old_mod = prev.get(key_mod, {})
-        if cand_mod.get("enabled") and cand_mae < old_mae - 0.002:
-            print(f"  [PROMOTE] {label:24s}: v5={old_mae:.3f} -> v6={cand_mae:.3f} ({cand_mae - old_mae:+.3f})", flush=True)
+        old_te_mae = _eval_reg_mod_mae(old_mod, df_te, feats, base_c, obs_c)
+        cand_te_mae = _eval_reg_mod_mae(cand_mod, df_te, feats, base_c, obs_c)
+        base_te_mae = _eval_reg_mod_mae({"enabled": False}, df_te, feats, base_c, obs_c)
+        if cand_mod.get("enabled") and cand_te_mae < old_te_mae - 0.002 and cand_te_mae < base_te_mae:
+            print(
+                f"  [PROMOTE]  {label:20s}: raw={base_te_mae:.3f} | current={old_te_mae:.3f} -> candidate={cand_te_mae:.3f} ({cand_te_mae - old_te_mae:+.3f})",
+                flush=True,
+            )
             promoted_heads.append(label)
-            new_metrics[key_met] = round(cand_mae, 3)
+            new_metrics[key_met] = round(cand_te_mae, 3)
             return cand_mod
-        print(f"  [KEEP v5] {label:24s}: v5={old_mae:.3f} vs v6={cand_mae:.3f}", flush=True)
+        print(
+            f"  [KEEP CUR] {label:20s}: raw={base_te_mae:.3f} | current={old_te_mae:.3f} vs candidate={cand_te_mae:.3f} ({cand_te_mae - old_te_mae:+.3f})",
+            flush=True,
+        )
         return old_mod
 
-    def _gate_brier(label: str, key_mod: str, key_met: str, cand_mod: dict, cand_br: float):
-        old_br = float(prev_m.get(key_met, 1.0))
+    def _gate_brier_test(
+        label: str,
+        key_mod: str,
+        key_met: str,
+        cand_mod: dict,
+        df_te: pd.DataFrame,
+        feats: List[str],
+        y_c: str,
+        base_p: np.ndarray,
+    ):
         old_mod = prev.get(key_mod, {})
         old_en = bool(old_mod.get("enabled", False))
-        # Promote if newly enabled OR strictly lower Brier!
-        if cand_mod.get("enabled") and ((not old_en) or (cand_br < old_br - 0.0005)):
-            print(f"  [PROMOTE] {label:24s}: v5={old_br:.4f}(en={old_en}) -> v6={cand_br:.4f}(en=True)", flush=True)
+        old_te_br = _eval_prob_mod_brier(old_mod, df_te, feats, y_c, base_p)
+        cand_te_br = _eval_prob_mod_brier(cand_mod, df_te, feats, y_c, base_p)
+        base_te_br = float(np.mean((base_p - df_te.dropna(subset=[y_c])[y_c].to_numpy(dtype=np.float64)) ** 2))
+        if cand_mod.get("enabled") and cand_te_br < base_te_br - 0.0005 and ((not old_en) or (cand_te_br < old_te_br - 0.0005)):
+            print(
+                f"  [PROMOTE]  {label:20s}: raw={base_te_br:.4f} | current={old_te_br:.4f}(en={old_en}) -> candidate={cand_te_br:.4f}",
+                flush=True,
+            )
             promoted_heads.append(label)
-            new_metrics[key_met] = round(cand_br, 4)
+            new_metrics[key_met] = round(cand_te_br, 4)
             return cand_mod
-        print(f"  [KEEP v5] {label:24s}: v5={old_br:.4f}(en={old_en}) vs v6={cand_br:.4f}(en={cand_mod.get('enabled')})", flush=True)
+        print(
+            f"  [KEEP CUR] {label:20s}: raw={base_te_br:.4f} | current={old_te_br:.4f}(en={old_en}) vs candidate={cand_te_br:.4f}",
+            flush=True,
+        )
         return old_mod
 
-    final_hi = _gate_mae("daily_high", "high_bias_model", "ml_high_mae_f", hi_mod, hi_m["ml_mae"])
-    final_lo = _gate_mae("daily_low", "low_bias_model", "ml_low_mae_f", lo_mod, lo_m["ml_mae"])
-    final_wet = _gate_brier("daily_wet_prob", "wet_prob_model", "ml_wet_brier", wet_mod, wet_m["ml_brier"])
-    final_ht = _gate_mae("hourly_temp", "hourly_temp_bias_model", "ml_hourly_temp_mae_f", hr_temp_mod, hr_temp_m["ml_mae"])
-    final_hd = _gate_mae("hourly_dewpoint", "hourly_dewpoint_bias_model", "ml_hourly_dew_mae_f", hr_dew_mod, hr_dew_m["ml_mae"])
-    final_hg = _gate_mae("hourly_gust", "hourly_gust_bias_model", "ml_hourly_gust_mae_mph", hr_gust_mod, hr_gust_m["ml_mae"])
-    final_wf = _gate_brier("winter_frozen_20yr", "winter_frozen_prob_model", "ml_winter_frozen_brier", wf_mod, wf_m["ml_brier"])
-    final_wi = _gate_brier("winter_ice_20yr", "winter_ice_prob_model", "ml_winter_ice_brier", wi_mod, wi_m["ml_brier"])
+    final_hi = _gate_mae_test("daily_high", "high_bias_model", "ml_high_mae_f", hi_mod, te_d_core, DAILY_TEMP_FEATURES_V4, "ens_high_f", "obs_hi")
+    final_lo = _gate_mae_test("daily_low", "low_bias_model", "ml_low_mae_f", lo_mod, te_d_core, DAILY_TEMP_FEATURES_V4, "ens_low_f", "obs_lo")
+    te_pop_sub = te_d_core.dropna(subset=["obs_wet"])
+    base_pop_te = np.clip(te_pop_sub["det_pop_pct"].to_numpy(dtype=np.float64) / 100.0, 0.0, 1.0)
+    final_wet = _gate_brier_test("daily_wet_prob", "wet_prob_model", "ml_wet_brier", wet_mod, te_pop_sub, DAILY_POP_FEATURES_V4, "obs_wet", base_pop_te)
+    final_ht = _gate_mae_test("hourly_temp", "hourly_temp_bias_model", "ml_hourly_temp_mae_f", hr_temp_mod, te_h_core, HOURLY_FEATURES, "ens_temp_f", "obs_temp_f")
+    final_hd = _gate_mae_test("hourly_dewpoint", "hourly_dewpoint_bias_model", "ml_hourly_dew_mae_f", hr_dew_mod, te_h_core, HOURLY_FEATURES, "ens_dew_f", "obs_dew_f")
+    final_hg = _gate_mae_test("hourly_gust", "hourly_gust_bias_model", "ml_hourly_gust_mae_mph", hr_gust_mod, te_g, HOURLY_FEATURES, "gust_mph", "obs_gust_mph")
+    final_wf = _gate_brier_test("winter_frozen_20yr", "winter_frozen_prob_model", "ml_winter_frozen_brier", wf_mod, va_cw_core, WINTER_PTYPE_FEATURES, "is_frozen", base_frozen_va)
+    final_wi = _gate_brier_test("winter_ice_20yr", "winter_ice_prob_model", "ml_winter_ice_brier", wi_mod, va_wi_core, WINTER_PTYPE_FEATURES, "is_ice", base_ice_va)
 
-    # Gate Quantiles by Winkler Score + proximity to 80% coverage (and keep aligned with promoted bias head!)
-    old_hi_w = float(prev_m.get("high_80pct_winkler", 99.0))
-    old_hi_cov = float(prev_m.get("high_80pct_coverage_pct", 0.0))
-    old_lo_w = float(prev_m.get("low_80pct_winkler", 99.0))
-    old_lo_cov = float(prev_m.get("low_80pct_coverage_pct", 0.0))
-    if ("daily_high" in promoted_heads) or (hi_qm["winkler_80"] <= old_hi_w - 0.01 and abs(hi_qm["cov80_pct"] - 80.0) < abs(old_hi_cov - 80.0)):
-        print(f"  [PROMOTE] {'high_quantiles':24s}: cov {old_hi_cov}%->{hi_qm['cov80_pct']}% | width {prev_m.get('high_80pct_mean_width_f')}->{hi_qm['mean_width_f']}°F | Winkler {old_hi_w:.2f}->{hi_qm['winkler_80']:.2f}", flush=True)
+    # Gate Quantiles STRICTLY on untouched `te_d_core` Winkler Score + proximity to 80% coverage (independent of bias promotion!)
+    old_hi_q = _eval_cqr_quantiles(
+        prev.get("high_bias_model", {}),
+        prev.get("high_q10_model", {}),
+        prev.get("high_q90_model", {}),
+        prev.get("high_mondrian_cqr", {"enabled": False}),
+        te_d_core,
+        DAILY_TEMP_FEATURES_V4,
+        "ens_high_f",
+        "obs_hi",
+    )
+    cand_hi_q = _eval_cqr_quantiles(final_hi, hi_q10, hi_q90, hi_mondrian, te_d_core, DAILY_TEMP_FEATURES_V4, "ens_high_f", "obs_hi")
+    if cand_hi_q["winkler_80"] <= old_hi_q["winkler_80"] - 0.01 and abs(cand_hi_q["cov80_pct"] - 80.0) <= abs(old_hi_q["cov80_pct"] - 80.0) + 1.0:
+        print(
+            f"  [PROMOTE]  {'high_quantiles':20s}: cov {old_hi_q['cov80_pct']}%->{cand_hi_q['cov80_pct']}% | width {old_hi_q['mean_width_f']}->{cand_hi_q['mean_width_f']}°F | Winkler {old_hi_q['winkler_80']:.2f}->{cand_hi_q['winkler_80']:.2f}",
+            flush=True,
+        )
         final_hq10, final_hq90, final_hmond = hi_q10, hi_q90, hi_mondrian
-        new_metrics["high_80pct_coverage_pct"] = hi_qm["cov80_pct"]
-        new_metrics["high_80pct_mean_width_f"] = hi_qm["mean_width_f"]
-        new_metrics["high_80pct_winkler"] = hi_qm["winkler_80"]
+        new_metrics["high_80pct_coverage_pct"] = cand_hi_q["cov80_pct"]
+        new_metrics["high_80pct_mean_width_f"] = cand_hi_q["mean_width_f"]
+        new_metrics["high_80pct_winkler"] = cand_hi_q["winkler_80"]
         promoted_heads.append("high_quantiles")
     else:
+        print(
+            f"  [KEEP CUR] {'high_quantiles':20s}: current cov={old_hi_q['cov80_pct']}% Winkler={old_hi_q['winkler_80']:.2f} vs candidate cov={cand_hi_q['cov80_pct']}% Winkler={cand_hi_q['winkler_80']:.2f}",
+            flush=True,
+        )
         final_hq10, final_hq90, final_hmond = prev["high_q10_model"], prev["high_q90_model"], prev.get("high_mondrian_cqr", {"enabled": False})
 
-    if ("daily_low" in promoted_heads) or (lo_qm["winkler_80"] <= old_lo_w + 0.01 and abs(lo_qm["cov80_pct"] - 80.0) < abs(old_lo_cov - 80.0)):
-        print(f"  [PROMOTE] {'low_quantiles':24s}: cov {old_lo_cov}%->{lo_qm['cov80_pct']}% | width {prev_m.get('low_80pct_mean_width_f')}->{lo_qm['mean_width_f']}°F | Winkler {old_lo_w:.2f}->{lo_qm['winkler_80']:.2f}", flush=True)
+    old_lo_q = _eval_cqr_quantiles(
+        prev.get("low_bias_model", {}),
+        prev.get("low_q10_model", {}),
+        prev.get("low_q90_model", {}),
+        prev.get("low_mondrian_cqr", {"enabled": False}),
+        te_d_core,
+        DAILY_TEMP_FEATURES_V4,
+        "ens_low_f",
+        "obs_lo",
+    )
+    cand_lo_q = _eval_cqr_quantiles(final_lo, lo_q10, lo_q90, lo_mondrian, te_d_core, DAILY_TEMP_FEATURES_V4, "ens_low_f", "obs_lo")
+    if cand_lo_q["winkler_80"] <= old_lo_q["winkler_80"] - 0.01 and abs(cand_lo_q["cov80_pct"] - 80.0) <= abs(old_lo_q["cov80_pct"] - 80.0) + 1.0:
+        print(
+            f"  [PROMOTE]  {'low_quantiles':20s}: cov {old_lo_q['cov80_pct']}%->{cand_lo_q['cov80_pct']}% | width {old_lo_q['mean_width_f']}->{cand_lo_q['mean_width_f']}°F | Winkler {old_lo_q['winkler_80']:.2f}->{cand_lo_q['winkler_80']:.2f}",
+            flush=True,
+        )
         final_lq10, final_lq90, final_lmond = lo_q10, lo_q90, lo_mondrian
-        new_metrics["low_80pct_coverage_pct"] = lo_qm["cov80_pct"]
-        new_metrics["low_80pct_mean_width_f"] = lo_qm["mean_width_f"]
-        new_metrics["low_80pct_winkler"] = lo_qm["winkler_80"]
+        new_metrics["low_80pct_coverage_pct"] = cand_lo_q["cov80_pct"]
+        new_metrics["low_80pct_mean_width_f"] = cand_lo_q["mean_width_f"]
+        new_metrics["low_80pct_winkler"] = cand_lo_q["winkler_80"]
         promoted_heads.append("low_quantiles")
     else:
+        print(
+            f"  [KEEP CUR] {'low_quantiles':20s}: current cov={old_lo_q['cov80_pct']}% Winkler={old_lo_q['winkler_80']:.2f} vs candidate cov={cand_lo_q['cov80_pct']}% Winkler={cand_lo_q['winkler_80']:.2f}",
+            flush=True,
+        )
         final_lq10, final_lq90, final_lmond = prev["low_q10_model"], prev["low_q90_model"], prev.get("low_mondrian_cqr", {"enabled": False})
 
-    print(f"\nSUMMARY: Promoted v6 heads ({len(promoted_heads)}): {promoted_heads} (elapsed={time.time()-t0:.1f}s)", flush=True)
-    if not promoted_heads:
-        print("[GATE] Deployed v5 already equals/beats v6 on all heads; keeping v5 untouched!", flush=True)
+    print(f"\nSUMMARY: Promoted heads ({len(promoted_heads)}): {promoted_heads} (elapsed={time.time()-t0:.1f}s)", flush=True)
+    if not promoted_heads and not candidate_only:
+        print("[GATE] Deployed current model already equals/beats candidate on all heads; keeping current model untouched!", flush=True)
         return
 
-    if OUT_JSON.exists() and not V5_BACKUP_JSON.exists():
-        shutil.copy2(OUT_JSON, V5_BACKUP_JSON)
-
     artifact = {
-        "version": 6,
+        "version": 7 if promoted_heads else int(prev.get("version", 6)),
         "trained_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "source": "Hybrid Multi-Horizon Arkansas ML-MOS v6: 20-Year (2006–2026) Winter Ice/Snow GFS+ASOS + Modern 4-Year (2022–2026) 28-Station Expanded Spatial NBS/GFS + 1 km USGS 3DEP DEM/CDI",
+        "source": "Hybrid Multi-Horizon Arkansas ML-MOS: 20-Year (2006–2026) Winter Ice/Snow GFS+ASOS + Modern 4-Year (2022–2026) 28-Station Expanded Spatial NBS/GFS + 1 km USGS 3DEP DEM/CDI (Strict Val/Test Holdout Split)",
         "train_rows": int(len(tr_d)),
-        "holdout_rows": int(len(va_d_core)),
+        "holdout_rows": int(len(te_d_core)),
         "hourly_train_rows": int(len(tr_h)),
-        "hourly_holdout_rows": int(len(va_h_core)),
+        "hourly_holdout_rows": int(len(te_h_core)),
         "winter_20yr_train_rows": int(wf_m.get("train_rows", 0)),
         "promoted_v6_heads": promoted_heads,
         "metrics": new_metrics,
@@ -937,15 +1109,16 @@ def main() -> None:
         "winter_frozen_prob_model": final_wf,
         "winter_ice_prob_model": final_wi,
     }
-    tmp = OUT_JSON.with_suffix(".tmp")
+    target_out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target_out.with_suffix(".tmp")
     tmp.write_text(json.dumps(artifact, separators=(",", ":")))
-    os.replace(tmp, OUT_JSON)
-    if MIRROR_DATA_DIR.exists() and not (MIRROR_DATA_DIR / "ml_mos_arkansas.json").is_symlink():
+    os.replace(tmp, target_out)
+    if not candidate_only and MIRROR_DATA_DIR.exists() and not (MIRROR_DATA_DIR / "ml_mos_arkansas.json").is_symlink():
         mpath = MIRROR_DATA_DIR / "ml_mos_arkansas.json"
         mtmp = mpath.with_suffix(".tmp")
-        mtmp.write_text(OUT_JSON.read_text())
+        mtmp.write_text(target_out.read_text())
         os.replace(mtmp, mpath)
-    print(f"EXPORTED ML-MOS v6 -> {OUT_JSON} ({OUT_JSON.stat().st_size / 1024:.1f} KB)", flush=True)
+    print(f"EXPORTED ML-MOS -> {target_out} ({target_out.stat().st_size / 1024:.1f} KB, promoted={len(promoted_heads)})", flush=True)
 
 
 if __name__ == "__main__":

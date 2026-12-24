@@ -310,16 +310,20 @@ def main() -> None:
     ar_min_soil_moist_pct = 100.0
     ar_driest_soil_city: Optional[str] = None
 
-    # SPC Day 1 convective day rolls at 06Z and ends at next-day 12Z (6 AM CST / 7 AM CDT).
-    # Keep all f01..f36 for surface hourly timelines, but slice Day 1 convective severe peaks
-    # strictly to `valid_utc <= d1_end_utc` so extended 00/06/12/18Z cycles NEVER spill Day 2
-    # instability/SRH into Day 1!
-    d1_date_utc = (cyc_dt - dt.timedelta(hours=6)).date()
+    # SPC Day 1 convective window anchored to wall-clock `now_utc` (never old `cyc_dt` across 06Z rollover):
+    # - Excludes already-elapsed past forecast hours (`valid_utc < now_utc - 45m`).
+    # - Between 06Z and 12Z (Midnight–6 AM CST), keeps active pre-12Z overnight storms AND extends
+    #   through `(d1_date_utc + 1d) 12:00Z`, while strictly excluding Day 2 (`> d1_end_utc`)!
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    d1_date_utc = (now_utc - dt.timedelta(hours=6)).date()
     d1_end_utc = dt.datetime.combine(
         d1_date_utc + dt.timedelta(days=1),
         dt.time(12, 0),
         tzinfo=dt.timezone.utc,
     )
+    all_fhs_sorted = sorted(grid_vals.keys())
+    max_valid_utc = cyc_dt + dt.timedelta(hours=all_fhs_sorted[-1])
+    min_active_utc = min(now_utc - dt.timedelta(minutes=45), max_valid_utc - dt.timedelta(minutes=1))
 
     for hi, (hub_id, hub_name, _lat, _lon, in_ar) in enumerate(AR_HUBS):
         best_stp = 0.0
@@ -360,7 +364,7 @@ def main() -> None:
         for fh in sorted(grid_vals.keys()):
             fm = grid_vals[fh]
             valid_utc = cyc_dt + dt.timedelta(hours=fh)
-            in_spc_day1 = valid_utc <= d1_end_utc
+            in_spc_day1 = (valid_utc >= min_active_utc) and (valid_utc <= d1_end_utc)
 
             def _g(k: str) -> float:
                 arr = fm.get(k)
@@ -614,73 +618,27 @@ def main() -> None:
         r_layers: Dict[str, np.ndarray] = {}
         r_hourly_times: List[str] = []
 
+        r_srh01_at_stp = np.zeros(g_sz, dtype=np.float32)
+        r_srh03_at_stp = np.zeros(g_sz, dtype=np.float32)
+        r_srh01_coinc = np.zeros(g_sz, dtype=np.float32)
+        r_srh03_coinc = np.zeros(g_sz, dtype=np.float32)
+        r_refc_coinc = np.zeros(g_sz, dtype=np.float32)
+
         for fh in r_fhs:
             fm = raster_vals[fh]
+            valid_utc = cyc_dt + dt.timedelta(hours=fh)
+            in_spc_day1_r = (valid_utc >= min_active_utc) and (valid_utc <= d1_end_utc)
+
             def _ra(k: str) -> np.ndarray:
                 a = fm.get(k)
                 if a is None:
                     return np.zeros(g_sz, dtype=np.float32)
                 return np.where(np.isfinite(a), a, 0.0).astype(np.float32)
 
-            mlc = np.maximum(0.0, _ra("mlcape"))
-            mlci = _ra("mlcin")
-            muc = np.maximum(0.0, _ra("mucape"))
-            s1 = np.maximum(0.0, _ra("srh01"))
-            s3 = np.maximum(0.0, _ra("srh03"))
-            sh_ms = np.hypot(_ra("ush06"), _ra("vsh06"))
-            sh_kt = sh_ms * 1.94384
-            sh01_kt = (np.hypot(_ra("ush01"), _ra("vsh01")) * 1.94384) if ("ush01" in fm and "vsh01" in fm) else np.zeros(g_sz, dtype=np.float32)
-            if "u700" in fm and "v700" in fm and "u10" in fm and "v10" in fm:
-                sh03_ms = np.hypot(_ra("u700") - _ra("u10"), _ra("v700") - _ra("v10"))
-            else:
-                sh03_ms = np.zeros(g_sz, dtype=np.float32)
-            sh03_kt = sh03_ms * 1.94384
-            if "tmp2m" in fm and "t700" in fm and "t500" in fm:
-                t2_r, t7_r, t5_r = _ra("tmp2m"), _ra("t700"), _ra("t500")
-                lllr_r = np.maximum(0.0, (t2_r - t7_r) / 2.95)
-                lr75_r = np.maximum(0.0, (t7_r - t5_r) / 2.65)
-                shb3_r = np.where((t2_r > 150.0) & (t7_r > 150.0) & (t5_r > 150.0), np.maximum(0.0, (sh03_ms / 27.0) * (lllr_r / 5.2) * (lr75_r / 5.6)), 0.0).astype(np.float32)
-            else:
-                shb3_r = np.zeros(g_sz, dtype=np.float32)
-            uh = np.maximum(0.0, _ra("uh25"))
-            gu = np.maximum(0.0, _ra("gust") * 2.23694)
-            rf = _ra("refc")
             smk_raw = np.maximum(0.0, _ra("smoke"))
             smk = np.where(smk_raw < 1e-2, smk_raw * 1e9, smk_raw)
-
-            cin_t = np.where(mlci <= -200.0, 0.0, np.where(mlci >= -50.0, 1.0, (200.0 + mlci) / 150.0))
-            if "tmp2m" in fm and "dpt2m" in fm:
-                lcl_a = np.maximum(0.0, 125.0 * (_ra("tmp2m") - _ra("dpt2m")))
-                lcl_t = np.where(lcl_a <= 1000.0, 1.0, np.where(lcl_a >= 2000.0, 0.0, (2000.0 - lcl_a) / 1000.0))
-            else:
-                lcl_t = 1.0
-            stp_a = np.where(
-                (mlc >= 100.0) & (s1 > 0.0) & (sh_ms >= 12.5),
-                np.maximum(0.0, (mlc / 1500.0) * (s1 / 150.0) * (np.minimum(sh_ms, 30.0) / 20.0) * cin_t * lcl_t),
-                0.0,
-            ).astype(np.float32)
-            scp_a = np.where(
-                (muc >= 150.0) & (s3 > 0.0) & (sh_ms >= 10.0),
-                np.maximum(0.0, (muc / 1000.0) * (s3 / 50.0) * (np.minimum(sh_ms, 20.0) / 20.0)),
-                0.0,
-            ).astype(np.float32)
-
-            better_stp = stp_a > r_stp
-            r_mlcin = np.where(better_stp, mlci, np.where((r_stp == 0.0) & (mlc > r_mlcape), mlci, r_mlcin))
-            r_stp = np.maximum(r_stp, stp_a)
-            r_scp = np.maximum(r_scp, scp_a)
-            r_mlcape = np.maximum(r_mlcape, mlc)
-            r_mucape = np.maximum(r_mucape, muc)
-            r_srh01 = np.maximum(r_srh01, s1)
-            r_srh03 = np.maximum(r_srh03, s3)
-            r_shear06 = np.maximum(r_shear06, sh_kt)
-            r_shear03 = np.maximum(r_shear03, sh03_kt)
-            r_shear01 = np.maximum(r_shear01, sh01_kt)
-            r_sherbs3 = np.maximum(r_sherbs3, shb3_r)
-            r_uh25 = np.maximum(r_uh25, uh)
-            r_gust = np.maximum(r_gust, gu)
-            r_refc = np.maximum(r_refc, rf)
-            r_smoke = np.maximum(r_smoke, smk)
+            if valid_utc >= min_active_utc:
+                r_smoke = np.maximum(r_smoke, smk)
 
             step_pt = np.where(
                 _ra("cfrzr") >= 0.5, 4.0,
@@ -688,7 +646,70 @@ def main() -> None:
                 np.where(_ra("csnow") >= 0.5, 2.0,
                 np.where(_ra("crain") >= 0.5, 1.0, 0.0))),
             ).astype(np.float32)
-            r_ptype = np.maximum(r_ptype, step_pt)
+            if valid_utc >= min_active_utc:
+                r_ptype = np.maximum(r_ptype, step_pt)
+
+            if in_spc_day1_r:
+                mlc = np.maximum(0.0, _ra("mlcape"))
+                mlci = _ra("mlcin")
+                muc = np.maximum(0.0, _ra("mucape"))
+                s1 = np.maximum(0.0, _ra("srh01"))
+                s3 = np.maximum(0.0, _ra("srh03"))
+                sh_ms = np.hypot(_ra("ush06"), _ra("vsh06"))
+                sh_kt = sh_ms * 1.94384
+                sh01_kt = (np.hypot(_ra("ush01"), _ra("vsh01")) * 1.94384) if ("ush01" in fm and "vsh01" in fm) else np.zeros(g_sz, dtype=np.float32)
+                if "u700" in fm and "v700" in fm and "u10" in fm and "v10" in fm:
+                    sh03_ms = np.hypot(_ra("u700") - _ra("u10"), _ra("v700") - _ra("v10"))
+                else:
+                    sh03_ms = np.zeros(g_sz, dtype=np.float32)
+                sh03_kt = sh03_ms * 1.94384
+                if "tmp2m" in fm and "t700" in fm and "t500" in fm:
+                    t2_r, t7_r, t5_r = _ra("tmp2m"), _ra("t700"), _ra("t500")
+                    lllr_r = np.maximum(0.0, (t2_r - t7_r) / 2.95)
+                    lr75_r = np.maximum(0.0, (t7_r - t5_r) / 2.65)
+                    shb3_r = np.where((sh03_ms > 1.0) & (t2_r > 150.0) & (t7_r > 150.0) & (t5_r > 150.0), np.maximum(0.0, (sh03_ms / 27.0) * (lllr_r / 5.2) * (lr75_r / 5.6)), 0.0).astype(np.float32)
+                else:
+                    shb3_r = np.zeros(g_sz, dtype=np.float32)
+                uh = np.maximum(0.0, _ra("uh25"))
+                gu = np.maximum(0.0, _ra("gust") * 2.23694)
+                rf = _ra("refc")
+
+                cin_t = np.where(mlci <= -200.0, 0.0, np.where(mlci >= -50.0, 1.0, (200.0 + mlci) / 150.0))
+                if "tmp2m" in fm and "dpt2m" in fm:
+                    lcl_a = np.maximum(0.0, 125.0 * (_ra("tmp2m") - _ra("dpt2m")))
+                    lcl_t = np.where(lcl_a <= 1000.0, 1.0, np.where(lcl_a >= 2000.0, 0.0, (2000.0 - lcl_a) / 1000.0))
+                else:
+                    lcl_t = 1.0
+                stp_a = np.where(
+                    (mlc >= 100.0) & (s1 > 0.0) & (sh_ms >= 12.5),
+                    np.maximum(0.0, (mlc / 1500.0) * (s1 / 150.0) * (np.minimum(sh_ms, 30.0) / 20.0) * cin_t * lcl_t),
+                    0.0,
+                ).astype(np.float32)
+                scp_a = np.where(
+                    (muc >= 150.0) & (s3 > 0.0) & (sh_ms >= 10.0),
+                    np.maximum(0.0, (muc / 1000.0) * (s3 / 50.0) * (np.minimum(sh_ms, 20.0) / 20.0)),
+                    0.0,
+                ).astype(np.float32)
+                buoyant_r = (stp_a > 0.0) | (mlc >= 100.0) | (muc >= 250.0)
+
+                better_stp = stp_a > r_stp
+                r_mlcin = np.where(better_stp, mlci, np.where((r_stp == 0.0) & (mlc > r_mlcape), mlci, r_mlcin))
+                r_srh01_at_stp = np.where(better_stp, s1, r_srh01_at_stp)
+                r_srh03_at_stp = np.where(better_stp, s3, r_srh03_at_stp)
+                r_stp = np.maximum(r_stp, stp_a)
+                r_scp = np.maximum(r_scp, scp_a)
+                r_mlcape = np.maximum(r_mlcape, mlc)
+                r_mucape = np.maximum(r_mucape, muc)
+                r_srh01_coinc = np.where(buoyant_r, np.maximum(r_srh01_coinc, s1), r_srh01_coinc)
+                r_srh03_coinc = np.where(buoyant_r, np.maximum(r_srh03_coinc, s3), r_srh03_coinc)
+                r_sherbs3 = np.where(buoyant_r, np.maximum(r_sherbs3, shb3_r), r_sherbs3)
+                r_refc_coinc = np.where(buoyant_r, np.maximum(r_refc_coinc, rf), r_refc_coinc)
+                r_shear06 = np.maximum(r_shear06, sh_kt)
+                r_shear03 = np.maximum(r_shear03, sh03_kt)
+                r_shear01 = np.maximum(r_shear01, sh01_kt)
+                r_uh25 = np.maximum(r_uh25, uh)
+                r_gust = np.maximum(r_gust, gu)
+                r_refc = np.maximum(r_refc, rf)
 
             if "tmp2m" in fm:
                 t_ct = (cyc_dt + dt.timedelta(hours=fh)).astimezone(CT).strftime("%Y-%m-%dT%H:00")
@@ -712,6 +733,9 @@ def main() -> None:
                     r_layers[f"h:{t_ct}:qpf_in"] = (np.maximum(0.0, _ra("apcp")) / (25.4 * apcp_span_r)).astype(np.float32)
                 r_layers[f"h:{t_ct}:ptype_code"] = step_pt
 
+        r_srh01 = np.where(r_stp > 0.0, r_srh01_at_stp, r_srh01_coinc).astype(np.float32)
+        r_srh03 = np.where(r_stp > 0.0, r_srh03_at_stp, r_srh03_coinc).astype(np.float32)
+        r_refc = np.where((r_stp > 0.0) | (r_mlcape >= 100.0), r_refc_coinc, r_refc).astype(np.float32)
         r_layers.update(
             {
                 "mlcape": r_mlcape,

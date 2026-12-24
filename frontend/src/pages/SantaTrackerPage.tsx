@@ -11,6 +11,7 @@ import {
   Pause,
   Play,
   Radio,
+  Rewind,
   RotateCcw,
   Snowflake,
   Sparkles,
@@ -110,6 +111,19 @@ function formatCentralTime(utcMs: number): string {
       weekday: 'short',
       month: 'short',
       day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      timeZoneName: 'short',
+    }).format(new Date(utcMs));
+  } catch {
+    return new Date(utcMs).toUTCString();
+  }
+}
+
+function formatCentralShortTime(utcMs: number): string {
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Chicago',
       hour: 'numeric',
       minute: '2-digit',
       timeZoneName: 'short',
@@ -229,8 +243,8 @@ function computeSantaState(elapsedSec: number): SantaLiveState {
 
 export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const [simElapsedSec, setSimElapsedSec] = useState<number | null>(null);
-  const [simPlaying, setSimPlaying] = useState<boolean>(false);
+  const [replayElapsedSec, setReplayElapsedSec] = useState<number | null>(null);
+  const [replayPlaying, setReplayPlaying] = useState<boolean>(false);
   const [followSanta, setFollowSanta] = useState<boolean>(false);
   const fullWorldZoom = viewMode === 'phone' ? 1.25 : viewMode === 'tablet' ? 1.5 : 1.75;
 
@@ -244,8 +258,19 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
   const inSeason = useMemo(() => isSantaTrackerSeason(new Date(nowMs)), [nowMs]);
   const takeoffUtcMs = useMemo(() => getSantaTakeoffUtcMs(new Date(nowMs)), [nowMs]);
   const liveElapsedSec = (nowMs - takeoffUtcMs) / 1000;
-  const activeElapsedSec = simElapsedSec !== null ? simElapsedSec : liveElapsedSec;
-  const isSimulating = simElapsedSec !== null;
+  const hasLaunched = liveElapsedSec > 0;
+  const maxReplaySec = hasLaunched ? Math.min(FLIGHT_DURATION_SEC, liveElapsedSec) : 0;
+  const maxReplaySecRef = useRef<number>(maxReplaySec);
+  maxReplaySecRef.current = maxReplaySec;
+  const isLiveInFlightRef = useRef<boolean>(liveElapsedSec > 0 && liveElapsedSec < FLIGHT_DURATION_SEC);
+  isLiveInFlightRef.current = liveElapsedSec > 0 && liveElapsedSec < FLIGHT_DURATION_SEC;
+
+  const boundedReplaySec =
+    hasLaunched && replayElapsedSec !== null
+      ? Math.max(0, Math.min(maxReplaySec, replayElapsedSec))
+      : null;
+  const activeElapsedSec = boundedReplaySec !== null ? boundedReplaySec : liveElapsedSec;
+  const isReplaying = boundedReplaySec !== null;
 
   const santa = useMemo(() => computeSantaState(activeElapsedSec), [activeElapsedSec]);
 
@@ -255,22 +280,33 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
     return () => window.clearInterval(id);
   }, []);
 
-  // Optional flight preview/replay playback (advances 25-hour journey smoothly when Play is pressed)
+  // Ensure replay cannot remain active before takeoff
   useEffect(() => {
-    if (!simPlaying) return;
+    if (!hasLaunched && (replayPlaying || replayElapsedSec !== null)) {
+      setReplayPlaying(false);
+      setReplayElapsedSec(null);
+    }
+  }, [hasLaunched, replayPlaying, replayElapsedSec]);
+
+  // Post-takeoff replay playback strictly bounded to Santa's already-flown live track (0 .. maxReplaySec)
+  useEffect(() => {
+    if (!replayPlaying || !hasLaunched) return;
     const id = window.setInterval(() => {
-      setSimElapsedSec((prev) => {
+      const cap = maxReplaySecRef.current;
+      const tickStep = Math.max(5, Math.min(240, Math.round(cap / 200)));
+      setReplayElapsedSec((prev) => {
         const cur = prev ?? 0;
-        const next = cur + 240; // 4 minutes of flight time per 120ms tick
-        if (next >= FLIGHT_DURATION_SEC) {
-          setSimPlaying(false);
-          return FLIGHT_DURATION_SEC;
+        const next = cur + tickStep;
+        if (next >= cap) {
+          setReplayPlaying(false);
+          // Snap seamlessly back to Live if Santa is still airborne; hold at completion once finished
+          return isLiveInFlightRef.current ? null : cap;
         }
         return next;
       });
     }, 120);
     return () => window.clearInterval(id);
-  }, [simPlaying]);
+  }, [replayPlaying, hasLaunched]);
 
   // Initialize global Leaflet world map (100% FOSS OpenStreetMap) — starts zoomed out showing full world route
   useEffect(() => {
@@ -450,8 +486,8 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-rose-500/20 text-rose-200 border border-rose-400/40">
                 <Radio className="w-3.5 h-3.5 animate-pulse" />
-                {isSimulating
-                  ? 'Flight Preview / Replay Mode'
+                {isReplaying
+                  ? 'Flight Replay Mode'
                   : santa.phase === 'inflight'
                   ? 'Live Worldwide Tracking Active'
                   : santa.phase === 'completed'
@@ -464,7 +500,7 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
               </span>
               {!inSeason && (
                 <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/20 text-amber-200 border border-amber-400/40">
-                  Off-Season Direct Preview
+                  Off-Season View
                 </span>
               )}
             </div>
@@ -624,63 +660,124 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
           <div ref={mapContainerRef} className="w-full h-full" />
         </div>
 
-        {/* Flight Preview / Replay Scrubber Bar */}
-        <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                if (simPlaying) {
-                  setSimPlaying(false);
-                } else {
-                  if (simElapsedSec === null || simElapsedSec >= FLIGHT_DURATION_SEC) {
-                    setSimElapsedSec(0);
-                  }
-                  setSimPlaying(true);
-                }
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition cursor-pointer"
-            >
-              {simPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-              <span>{simPlaying ? 'Pause Replay' : isSimulating ? 'Resume Replay' : 'Preview Flight'}</span>
-            </button>
-            {isSimulating && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSimPlaying(false);
-                  setSimElapsedSec(null);
-                }}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Back to Live</span>
-              </button>
-            )}
+        {/* Live Status (Pre-Launch) or Rewind & Replay Bar (After Takeoff Only) */}
+        {!hasLaunched ? (
+          <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-slate-700 dark:text-slate-200">
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/35">
+                <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
+                Live View
+              </span>
+              <span>
+                Waiting for North Pole takeoff — rewind &amp; replay unlock automatically once Santa launches.
+              </span>
+            </div>
+            <span className="font-mono text-[11px] font-semibold text-cyan-700 dark:text-cyan-300 shrink-0">
+              Liftoff in {formatCountdown(santa.etaTakeoffSec)} ({formatCentralTime(takeoffUtcMs)})
+            </span>
           </div>
+        ) : (() => {
+          const rewindStepSec =
+            maxReplaySec >= 7200 ? 3600 : maxReplaySec >= 1200 ? 900 : maxReplaySec >= 300 ? 300 : 60;
+          const rewindLabel =
+            rewindStepSec >= 3600 ? '-1h' : `-${Math.round(rewindStepSec / 60)}m`;
+          const sliderMax = Math.max(1, Math.floor(maxReplaySec));
+          const sliderStep = maxReplaySec < 300 ? 5 : 60;
+          const sliderVal = Math.max(0, Math.min(sliderMax, Math.round(activeElapsedSec)));
+          const isCompletedLive = liveElapsedSec >= FLIGHT_DURATION_SEC;
 
-          <div className="flex-1 min-w-[200px] flex items-center gap-2.5">
-            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
-              Dec 24 4 AM CST
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={FLIGHT_DURATION_SEC}
-              step={60}
-              value={Math.max(0, Math.min(FLIGHT_DURATION_SEC, Math.round(activeElapsedSec)))}
-              onChange={(e) => {
-                setSimPlaying(false);
-                setSimElapsedSec(Number(e.target.value));
-              }}
-              aria-label="Scrub Santa flight timeline"
-              className="w-full accent-rose-500 cursor-pointer"
-            />
-            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
-              Dec 25 5 AM CST
-            </span>
-          </div>
-        </div>
+          return (
+            <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex flex-wrap items-center gap-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (replayPlaying) {
+                      setReplayPlaying(false);
+                    } else {
+                      if (boundedReplaySec === null || boundedReplaySec >= maxReplaySec - 5) {
+                        setReplayElapsedSec(0);
+                      }
+                      setReplayPlaying(true);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition cursor-pointer"
+                >
+                  {replayPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                  <span>
+                    {replayPlaying
+                      ? 'Pause Replay'
+                      : isReplaying
+                      ? 'Resume Replay'
+                      : 'Replay Flight'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReplayPlaying(false);
+                    const base = boundedReplaySec !== null ? boundedReplaySec : maxReplaySec;
+                    setReplayElapsedSec(Math.max(0, base - rewindStepSec));
+                  }}
+                  disabled={isReplaying && boundedReplaySec <= 0}
+                  title={`Rewind ${rewindLabel.slice(1)}`}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+                >
+                  <Rewind className="w-3.5 h-3.5" />
+                  <span>{rewindLabel}</span>
+                </button>
+                {isReplaying && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReplayPlaying(false);
+                      setReplayElapsedSec(null);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold border border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200 hover:bg-emerald-500/25 transition cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{isCompletedLive ? 'Jump to End' : 'Back to Live'}</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="flex-1 min-w-[200px] flex items-center gap-2.5">
+                <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
+                  Dec 24 4 AM CST
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={sliderMax}
+                  step={sliderStep}
+                  value={sliderVal}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setReplayPlaying(false);
+                    if (!isCompletedLive && v >= sliderMax - Math.min(30, sliderStep)) {
+                      setReplayElapsedSec(null);
+                    } else {
+                      setReplayElapsedSec(v);
+                    }
+                  }}
+                  aria-label="Rewind and replay Santa flight timeline"
+                  className="w-full accent-rose-500 cursor-pointer"
+                />
+                <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
+                  {isCompletedLive
+                    ? 'Dec 25 5 AM CST'
+                    : `LIVE · ${formatCentralShortTime(nowMs)}`}
+                </span>
+              </div>
+
+              {isReplaying && (
+                <span className="text-[11px] font-mono font-semibold text-amber-600 dark:text-amber-300 shrink-0">
+                  Replaying {formatCentralTime(takeoffUtcMs + activeElapsedSec * 1000)}
+                </span>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Bottom Split: Worldwide Flight Log + Arkansas Sleigh Weather */}

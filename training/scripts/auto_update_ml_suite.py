@@ -66,7 +66,7 @@ TARGET_CONFIG: Dict[str, dict] = {
         "script": ROOT / "training" / "scripts" / "train_ml_mos_v6.py",
         "artifacts": [REPO_DATA_DIR / "ml_mos_arkansas.json"],
         "mirror_names": ["ml_mos_arkansas.json"],
-        "restart_backend": True,
+        "restart_backend": False,
     },
     "severe_ml": {
         "label": "5-Yr+ HRRR-v4 Severe ML (Day 1–3)",
@@ -74,7 +74,7 @@ TARGET_CONFIG: Dict[str, dict] = {
         "script": ROOT / "training" / "scripts" / "train_severe_ml_v5.py",
         "artifacts": [REPO_DATA_DIR / "severe_ml_arkansas.json"],
         "mirror_names": ["severe_ml_arkansas.json"],
-        "restart_backend": True,
+        "restart_backend": False,
     },
     "radar_nowcast": {
         "label": "Multi-Season AI Radar Nowcaster (0–2 Hr)",
@@ -85,7 +85,7 @@ TARGET_CONFIG: Dict[str, dict] = {
             REPO_DATA_DIR / "ar_nowcast_metrics.json",
         ],
         "mirror_names": ["ar_nowcast_metrics.json"],
-        "restart_backend": True,
+        "restart_backend": False,
     },
     "gefs_d48": {
         "label": "26-Yr+ Frozen-Physics GEFS v12 Days 4–8 Severe ML",
@@ -93,7 +93,7 @@ TARGET_CONFIG: Dict[str, dict] = {
         "script": ROOT / "training" / "scripts" / "train_gefs_day48_severe_25yr.py",
         "artifacts": [REPO_DATA_DIR / "gefs_day48_severe_ml.json"],
         "mirror_names": ["gefs_day48_severe_ml.json"],
-        "restart_backend": True,
+        "restart_backend": False,
     },
     "microclimate": {
         "label": "21-Yr+ 3D Neural Terrain Kriging Microclimate",
@@ -101,7 +101,7 @@ TARGET_CONFIG: Dict[str, dict] = {
         "script": ROOT / "training" / "scripts" / "train_spatial_microclimate_20yr.py",
         "artifacts": [REPO_DATA_DIR / "ar_microclimate_net.json"],
         "mirror_names": ["ar_microclimate_net.json"],
-        "restart_backend": True,
+        "restart_backend": False,
     },
 }
 
@@ -278,19 +278,26 @@ def _pre_refresh_ml_mos_6m(dry_run: bool) -> str:
 
 
 def _pre_refresh_annual_spc_cache(dry_run: bool) -> str:
-    """Invalidates cached SPC WCM parquets once per year (>300 days old) so finalized annual reports pull cleanly."""
+    """Invalidates cached SPC WCM & merged severe feature parquets once per year (>300 days old)
+    so finalized annual reports and newly completed years rebuild cleanly."""
     sev_cache = TRAINING_DATA_DIR / "severe_ml_cache"
     now_ts = time.time()
     stale = []
-    for pat in ("spc_*_ar_*.parquet", "spc_26yr/spc_*_ar_*.parquet"):
+    for pat in (
+        "spc_*_ar_*.parquet",
+        "spc_26yr/spc_*_ar_*.parquet",
+        "ar_severe_hrrr_v5_*.parquet",
+        "ar_severe_hrrr_v4_*.parquet",
+        "ar_gefs_d48_dataset_*.parquet",
+    ):
         for p in sev_cache.glob(pat):
             if (now_ts - p.stat().st_mtime) > 300 * 86400:
                 stale.append(p)
     if dry_run:
-        return f"[dry-run] {len(stale)} SPC WCM archive files older than 300 days."
+        return f"[dry-run] {len(stale)} SPC/merged severe archive files older than 300 days."
     for p in stale:
         p.unlink(missing_ok=True)
-    return f"Refreshed {len(stale)} annual SPC WCM archive caches."
+    return f"Refreshed {len(stale)} annual SPC/merged severe archive caches."
 
 
 def run_target(target: str, dry_run: bool = False) -> int:

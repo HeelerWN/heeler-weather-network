@@ -347,7 +347,9 @@ def fetch_nocturnal_hrrr_month(sess: requests.Session, hub_idxs: np.ndarray, yea
                 frz_m = _v("frz", 3500.0)
                 frz_ft = max(0.0, min(22000.0, frz_m * 3.28084)) if frz_m > 0.0 else 12000.0
                 pcp_in = max(0.0, _v("apcp1h") / 25.4)
-                noc_pcp_sum += pcp_in * 3.0  # 3h window proxy around each 3h nocturnal step
+                # Taper convective downburst 1h rates (`min(pcp * 3.0, pcp + 0.55)`) so a 45-min 1.5"/hr cell
+                # isn't inflated into a fictional 4.5" 3-hour flood while keeping stratiform 3h window totals exact!
+                noc_pcp_sum += min(pcp_in * 3.0, pcp_in + 0.55)
 
                 sc = eval_physics_hour(cape, cin, sh06_kt, dew_f, pcp_in)
                 max_cape = max(max_cape, cape)

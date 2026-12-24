@@ -157,12 +157,18 @@ def main() -> None:
     sess = make_session()
     cyc_dt, ymd, hh = discover_latest_gefs_00z_or_12z(sess)
 
-    # Target exact 00Z valid times for Days 4..8 convective days (00Z D+1 peak convective hour):
-    # From 00Z cycle: also include f072 (ld=3) to eliminate the nightly 04:30-10:00 UTC Day-4 gap!
-    # From 12Z cycle: f084, f108, f132, f156, f180.
+    # Sample 3 synoptic windows across each 12Z–12Z convective day: `18Z` (midday/early-afternoon cold fronts),
+    # `00Z D+1` (peak evening convective hour), and `06Z D+1` (nocturnal LLJ/MCS) so morning squall lines are
+    # never zeroed out when post-frontal dry air (`Td < 46°F`) arrives by 00Z!
     base_off = 0 if hh == "00" else -12
     lds = (3, 4, 5, 6, 7, 8) if hh == "00" else (4, 5, 6, 7, 8)
-    fhs = [(ld, ld * 24 + base_off) for ld in lds]
+    fhs: List[Tuple[int, int]] = []
+    for ld in lds:
+        center_fh = ld * 24 + base_off
+        for sub_off in (-6, 0, 6):
+            cand_fh = center_fh + sub_off
+            if 48 <= cand_fh <= 198:
+                fhs.append((ld, cand_fh))
 
     def _fetch_lead(item: Tuple[int, int]):
         ld, fh = item
@@ -193,81 +199,40 @@ def main() -> None:
         return ld, fh, blobs_50, blobs_25
 
     lead_blobs = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
         for res in ex.map(_fetch_lead, fhs):
             lead_blobs.append(res)
 
-    # Parallel multi-core decode + crop of all ~95 GRIB2 blobs (~6x faster than serial!)
+    # Parallel multi-core decode + crop of GRIB2 blobs keyed by exact forecast hour `fh`
     decode_tasks: List[Tuple[int, str, bytes, float]] = []
-    fh_by_ld: Dict[int, int] = {}
-    for ld, fh, b50, b25 in sorted(lead_blobs, key=lambda x: x[0]):
-        fh_by_ld[ld] = fh
+    fhs_by_ld: Dict[int, List[int]] = {}
+    for ld, fh, b50, b25 in sorted(lead_blobs, key=lambda x: (x[0], x[1])):
+        if not b50 or not b25:
+            continue
+        fhs_by_ld.setdefault(ld, []).append(fh)
         for k, v in b50.items():
-            decode_tasks.append((ld, f"50:{k}", v, 0.5))
+            decode_tasks.append((fh, f"50:{k}", v, 0.5))
         for k, v in b25.items():
-            decode_tasks.append((ld, f"25:{k}", v, 0.25))
+            decode_tasks.append((fh, f"25:{k}", v, 0.25))
 
     cropped_50: Dict[int, Dict[str, np.ndarray]] = {}
     cropped_25: Dict[int, Dict[str, np.ndarray]] = {}
     decoded_n = 0
     if decode_tasks:
         with concurrent.futures.ProcessPoolExecutor(max_workers=min(12, os.cpu_count() or 4)) as pex:
-            for ld, tag, arr in pex.map(_decode_and_crop_item, decode_tasks, chunksize=4):
+            for fh_k, tag, arr in pex.map(_decode_and_crop_item, decode_tasks, chunksize=6):
                 if arr is None:
                     continue
                 decoded_n += 1
                 if tag.startswith("50:"):
-                    cropped_50.setdefault(ld, {})[tag[3:]] = arr
+                    cropped_50.setdefault(fh_k, {})[tag[3:]] = arr
                 else:
-                    cropped_25.setdefault(ld, {})[tag[3:]] = arr
+                    cropped_25.setdefault(fh_k, {})[tag[3:]] = arr
 
     days_out: Dict[str, Dict[str, List[float]]] = {}
-    for ld in sorted(fh_by_ld.keys()):
-        fh = fh_by_ld[ld]
-        f50 = cropped_50.get(ld, {})
-        f25 = cropped_25.get(ld, {})
-
-        hgt500 = f50.get("hgt500")
-        u500 = f50.get("u500")
-        v500 = f50.get("v500")
-        dpt2m_q = f25.get("dpt2m")
-        u10_q = f25.get("u10")
-        v10_q = f25.get("v10")
-        if hgt500 is None or u500 is None or v500 is None or dpt2m_q is None or u10_q is None or v10_q is None:
-            continue
-
-        cape = np.maximum(0.0, np.nan_to_num(f50["cape"], nan=0.0) if "cape" in f50 else np.zeros((21, 25), dtype=np.float32))
-        cape_s = np.maximum(0.0, np.nan_to_num(f50["cape_s"], nan=0.0) if "cape_s" in f50 else np.zeros((21, 25), dtype=np.float32))
-        hgt500_s = f50.get("hgt500_s")
-        u700 = f50.get("u700")
-        v700 = f50.get("v700")
-        u850 = f50.get("u850")
-        v850 = f50.get("v850")
-        t500 = f50.get("t500")
-        t700 = f50.get("t700")
-        u500_s = f50.get("u500_s")
-        u850_s = f50.get("u850_s")
-        t2m_s = f50.get("t2m_s")
-        apcp_q = f25.get("apcp")
-
-        dpt_f = (dpt2m_q[::2, ::2] - 273.15) * 9.0 / 5.0 + 32.0
-        u10 = u10_q[::2, ::2]
-        v10 = v10_q[::2, ::2]
-        apcp_in = np.maximum(0.0, apcp_q[::2, ::2] / 25.4) if apcp_q is not None else np.zeros((21, 25), dtype=np.float32)
-
-        sh06_kt = np.hypot(u500 - u10, v500 - v10) * MS_TO_KT
-        sh03_kt = np.hypot(u700 - u10, v700 - v10) * MS_TO_KT if (u700 is not None and v700 is not None) else (sh06_kt * 0.68)
-        llj850_kt = np.hypot(u850, v850) * MS_TO_KT if (u850 is not None and v850 is not None) else np.zeros_like(sh06_kt)
-        lapse75 = np.clip((t700 - t500) / 2.65, 3.0, 10.5) if (t700 is not None and t500 is not None) else np.full_like(sh06_kt, 6.0)
-        hgt500_dam = hgt500 / 10.0
-        hgt500_spr_m = np.maximum(0.0, hgt500_s) if hgt500_s is not None else np.zeros_like(sh06_kt)
-        u500_spr_kt = np.maximum(0.0, u500_s * MS_TO_KT) if u500_s is not None else np.zeros_like(sh06_kt)
-        u850_spr_kt = np.maximum(0.0, u850_s * MS_TO_KT) if u850_s is not None else np.zeros_like(sh06_kt)
-        t2m_spr_f = np.maximum(0.0, t2m_s * 1.8) if t2m_s is not None else np.zeros_like(sh06_kt)
-
-        # Valid 00Z corresponds to convective day (valid_date - 1 day)
-        valid_dt = cyc_dt + dt.timedelta(hours=fh)
-        conv_date = (valid_dt - dt.timedelta(days=1)).date()
+    for ld in sorted(fhs_by_ld.keys()):
+        center_fh = ld * 24 + base_off
+        conv_date = (cyc_dt + dt.timedelta(hours=center_fh) - dt.timedelta(days=1)).date()
         d_iso = conv_date.strftime("%Y-%m-%d")
         doy = conv_date.timetuple().tm_yday
         ang = 2.0 * math.pi * (float(doy) / 365.25)
@@ -285,37 +250,89 @@ def main() -> None:
             fin = arr[np.isfinite(arr)]
             return float(np.mean(fin)) if fin.size else default
 
+        best_city_score: Dict[str, float] = {}
         city_vecs: Dict[str, List[float]] = {}
-        for hid, _hname, lat, lon, _in_ar in AR_CITIES:
-            r = max(0, min(20, int(round((40.0 - lat) / 0.5))))
-            c = max(0, min(24, int(round((lon - (-98.0)) / 0.5))))
-            r0, r1 = max(0, r - 3), min(21, r + 4)
-            c0, c1 = max(0, c - 4), min(25, c + 5)
-            # Exact 21-feature vector matching GEFS_D48_FEATURES (strictly finite; clamp ld >= 4.0)
-            city_vecs[hid] = [
-                float(max(4, ld)),
-                _sf(cape[r, c], 0.0, 1),
-                _sf(_nmax(cape[r0:r1, c0:c1], 0.0), 0.0, 1),
-                _sf(_nmean(cape[r0:r1, c0:c1], 0.0), 0.0, 1),
-                _sf(_nmean(cape_s[r0:r1, c0:c1], 0.0), 0.0, 1),
-                _sf(dpt_f[r, c], 40.0, 1),
-                _sf(_nmax(dpt_f[r0:r1, c0:c1], 40.0), 40.0, 1),
-                _sf(_nmax(apcp_in[r0:r1, c0:c1], 0.0), 0.0, 3),
-                _sf(sh06_kt[r, c], 25.0, 1),
-                _sf(_nmax(sh06_kt[r0:r1, c0:c1], 25.0), 25.0, 1),
-                _sf(sh03_kt[r, c], 15.0, 1),
-                _sf(_nmax(sh03_kt[r0:r1, c0:c1], 15.0), 15.0, 1),
-                _sf(_nmax(llj850_kt[r0:r1, c0:c1], 15.0), 15.0, 1),
-                _sf(_nmax(lapse75[r0:r1, c0:c1], 6.0), 6.0, 2),
-                _sf(hgt500_dam[r, c], 570.0, 1),
-                _sf(_nmean(hgt500_spr_m[r0:r1, c0:c1], 0.0), 0.0, 1),
-                _sf(_nmean(u500_spr_kt[r0:r1, c0:c1], 0.0), 0.0, 1),
-                _sf(_nmean(u850_spr_kt[r0:r1, c0:c1], 0.0), 0.0, 1),
-                _sf(_nmean(t2m_spr_f[r0:r1, c0:c1], 0.0), 0.0, 1),
-                round(sin_doy, 5),
-                round(cos_doy, 5),
-            ]
-        days_out[d_iso] = city_vecs
+        for fh in fhs_by_ld[ld]:
+            f50 = cropped_50.get(fh, {})
+            f25 = cropped_25.get(fh, {})
+            hgt500 = f50.get("hgt500")
+            u500 = f50.get("u500")
+            v500 = f50.get("v500")
+            dpt2m_q = f25.get("dpt2m")
+            u10_q = f25.get("u10")
+            v10_q = f25.get("v10")
+            if hgt500 is None or u500 is None or v500 is None or dpt2m_q is None or u10_q is None or v10_q is None:
+                continue
+
+            cape = np.maximum(0.0, np.nan_to_num(f50["cape"], nan=0.0) if "cape" in f50 else np.zeros((21, 25), dtype=np.float32))
+            cape_s = np.maximum(0.0, np.nan_to_num(f50["cape_s"], nan=0.0) if "cape_s" in f50 else np.zeros((21, 25), dtype=np.float32))
+            hgt500_s = f50.get("hgt500_s")
+            u700 = f50.get("u700")
+            v700 = f50.get("v700")
+            u850 = f50.get("u850")
+            v850 = f50.get("v850")
+            t500 = f50.get("t500")
+            t700 = f50.get("t700")
+            u500_s = f50.get("u500_s")
+            u850_s = f50.get("u850_s")
+            t2m_s = f50.get("t2m_s")
+            apcp_q = f25.get("apcp")
+
+            dpt_f = (dpt2m_q[::2, ::2] - 273.15) * 9.0 / 5.0 + 32.0
+            u10 = u10_q[::2, ::2]
+            v10 = v10_q[::2, ::2]
+            apcp_in = np.maximum(0.0, apcp_q[::2, ::2] / 25.4) if apcp_q is not None else np.zeros((21, 25), dtype=np.float32)
+
+            sh06_kt = np.hypot(u500 - u10, v500 - v10) * MS_TO_KT
+            sh03_kt = np.hypot(u700 - u10, v700 - v10) * MS_TO_KT if (u700 is not None and v700 is not None) else (sh06_kt * 0.68)
+            llj850_kt = np.hypot(u850, v850) * MS_TO_KT if (u850 is not None and v850 is not None) else np.zeros_like(sh06_kt)
+            lapse75 = np.clip((t700 - t500) / 2.65, 3.0, 10.5) if (t700 is not None and t500 is not None) else np.full_like(sh06_kt, 6.0)
+            hgt500_dam = hgt500 / 10.0
+            hgt500_spr_m = np.maximum(0.0, hgt500_s) if hgt500_s is not None else np.zeros_like(sh06_kt)
+            u500_spr_kt = np.maximum(0.0, u500_s * MS_TO_KT) if u500_s is not None else np.zeros_like(sh06_kt)
+            u850_spr_kt = np.maximum(0.0, u850_s * MS_TO_KT) if u850_s is not None else np.zeros_like(sh06_kt)
+            t2m_spr_f = np.maximum(0.0, t2m_s * 1.8) if t2m_s is not None else np.zeros_like(sh06_kt)
+
+            eff_lead_days = round(max(4.0, min(8.0, float(fh) / 24.0)), 2)
+            for hid, _hname, lat, lon, _in_ar in AR_CITIES:
+                r = max(0, min(20, int(round((40.0 - lat) / 0.5))))
+                c = max(0, min(24, int(round((lon - (-98.0)) / 0.5))))
+                r0, r1 = max(0, r - 3), min(21, r + 4)
+                c0, c1 = max(0, c - 4), min(25, c + 5)
+                c_max = _nmax(cape[r0:r1, c0:c1], 0.0)
+                d_max = _nmax(dpt_f[r0:r1, c0:c1], 40.0)
+                sh_max = _nmax(sh06_kt[r0:r1, c0:c1], 25.0)
+                p_max = _nmax(apcp_in[r0:r1, c0:c1], 0.0)
+                # Select the most convectively unstable synoptic time slice (18Z / 00Z / 06Z) for this city & convective day
+                moist_gate = 1.0 if d_max >= 46.0 else 0.05
+                slice_score = moist_gate * (c_max + 12.0 * sh_max + 250.0 * min(1.0, p_max)) + (5.0 if fh == center_fh else 0.0)
+                if hid not in best_city_score or slice_score > best_city_score[hid]:
+                    best_city_score[hid] = slice_score
+                    city_vecs[hid] = [
+                        eff_lead_days,
+                        _sf(cape[r, c], 0.0, 1),
+                        _sf(c_max, 0.0, 1),
+                        _sf(_nmean(cape[r0:r1, c0:c1], 0.0), 0.0, 1),
+                        _sf(_nmean(cape_s[r0:r1, c0:c1], 0.0), 0.0, 1),
+                        _sf(dpt_f[r, c], 40.0, 1),
+                        _sf(d_max, 40.0, 1),
+                        _sf(p_max, 0.0, 3),
+                        _sf(sh06_kt[r, c], 25.0, 1),
+                        _sf(sh_max, 25.0, 1),
+                        _sf(sh03_kt[r, c], 15.0, 1),
+                        _sf(_nmax(sh03_kt[r0:r1, c0:c1], 15.0), 15.0, 1),
+                        _sf(_nmax(llj850_kt[r0:r1, c0:c1], 15.0), 15.0, 1),
+                        _sf(_nmax(lapse75[r0:r1, c0:c1], 6.0), 6.0, 2),
+                        _sf(hgt500_dam[r, c], 570.0, 1),
+                        _sf(_nmean(hgt500_spr_m[r0:r1, c0:c1], 0.0), 0.0, 1),
+                        _sf(_nmean(u500_spr_kt[r0:r1, c0:c1], 0.0), 0.0, 1),
+                        _sf(_nmean(u850_spr_kt[r0:r1, c0:c1], 0.0), 0.0, 1),
+                        _sf(_nmean(t2m_spr_f[r0:r1, c0:c1], 0.0), 0.0, 1),
+                        round(sin_doy, 5),
+                        round(cos_doy, 5),
+                    ]
+        if city_vecs:
+            days_out[d_iso] = city_vecs
 
     out = {
         "cycle_utc": cyc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),

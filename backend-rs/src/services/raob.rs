@@ -225,23 +225,59 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
             }
         }
     }
-    // Integrate PA across all elevated layers (>= 15 hPa above station surface pressure so high-elevation KSGF
-    // surface layers aren't mistaken for an elevated warm nose and shallow KLZK warm noses aren't skipped!)
+    // Integrate Birk et al. (2021) Positive Area (PA) and Negative Area (NA) top-down (500 hPa -> surface)
+    // with exact linear ln(p) zero-crossing interpolation at Tw = 0°C so:
+    //  1. Shallow 850 hPa (+2°C) warm noses bracketed by sub-freezing 925/700 hPa levels are never averaged out to 0!
+    //  2. NA integrates ONLY the sub-freezing refreezing layer physically BENEATH an elevated warm nose
+    //     (preventing pure -15°C snow soundings without a warm nose from reporting bogus ~2,000 J/kg NA!).
     let sfc_p_hpa = tw_prof.first().map(|x| x.0).unwrap_or(1000.0);
     let sfc_tw_c = tw_prof.first().map(|x| x.2).unwrap_or(sfc_tmpc);
-    for w in tw_prof.windows(2) {
-        let (p0, _, tw0, _) = w[0];
-        let (p1, _, tw1, _) = w[1];
-        if p0 <= p1 || p1 < 500.0 {
+    for w in tw_prof.windows(2).rev() {
+        let (p_low, _, tw_low, _) = w[0];
+        let (p_high, _, tw_high, _) = w[1];
+        if p_low <= p_high || p_high < 500.0 {
             continue;
         }
-        let dlnp = (p0 / p1).ln();
-        let tw_avg = 0.5 * (tw0 + tw1);
-        if tw_avg > 0.0 && p0 <= sfc_p_hpa - 15.0 {
-            pa_jkg += RD * tw_avg * dlnp;
-            found_warm_top = true;
-        } else if tw_avg < 0.0 && !found_warm_top {
-            na_jkg += RD * (-tw_avg) * dlnp;
+        let dlnp = (p_low / p_high).ln();
+        // Process top-down: high-altitude end `p_high` first, then lower-altitude end `p_low`.
+        if (tw_high > 0.0 && tw_low < 0.0) || (tw_high < 0.0 && tw_low > 0.0) {
+            let frac_high = tw_high.abs() / (tw_high.abs() + tw_low.abs()).max(1e-6);
+            let p_cross = (p_high.ln() + frac_high * dlnp).exp();
+            let dlnp_upper = dlnp * frac_high;
+            let dlnp_lower = dlnp * (1.0 - frac_high);
+            let tw_upper_mean = 0.5 * tw_high;
+            let tw_lower_mean = 0.5 * tw_low;
+            let p_upper_mid = 0.5 * (p_high + p_cross);
+            let p_lower_mid = 0.5 * (p_cross + p_low);
+
+            if tw_upper_mean > 0.0 && p_upper_mid <= sfc_p_hpa - 12.0 {
+                pa_jkg += RD * tw_upper_mean * dlnp_upper;
+                if pa_jkg >= 1.0 {
+                    found_warm_top = true;
+                }
+            } else if tw_upper_mean < 0.0 && found_warm_top {
+                na_jkg += RD * (-tw_upper_mean) * dlnp_upper;
+            }
+
+            if tw_lower_mean > 0.0 && p_lower_mid <= sfc_p_hpa - 12.0 {
+                pa_jkg += RD * tw_lower_mean * dlnp_lower;
+                if pa_jkg >= 1.0 {
+                    found_warm_top = true;
+                }
+            } else if tw_lower_mean < 0.0 && found_warm_top {
+                na_jkg += RD * (-tw_lower_mean) * dlnp_lower;
+            }
+        } else {
+            let tw_avg = 0.5 * (tw_low + tw_high);
+            let p_mid = 0.5 * (p_low + p_high);
+            if tw_avg > 0.0 && p_mid <= sfc_p_hpa - 12.0 {
+                pa_jkg += RD * tw_avg * dlnp;
+                if pa_jkg >= 1.0 {
+                    found_warm_top = true;
+                }
+            } else if tw_avg < 0.0 && found_warm_top {
+                na_jkg += RD * (-tw_avg) * dlnp;
+            }
         }
     }
     let pa_rounded = (pa_jkg * 10.0).round() / 10.0;

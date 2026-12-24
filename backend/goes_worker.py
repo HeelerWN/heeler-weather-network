@@ -894,7 +894,7 @@ def main() -> None:
                 k07_dl = _match_nearest_key(h_dt, c07_indexed)
                 if k07_dl:
                     keys_to_fetch.add(k07_dl)
-            if h_day and not vis_exists:
+            if h_day and (not vis_exists or not fog_exists):
                 k02_dl = _match_nearest_key(h_dt, c02_indexed)
                 if k02_dl:
                     keys_to_fetch.add(k02_dl)
@@ -959,19 +959,9 @@ def main() -> None:
         if not ir_exists:
             continue
 
-        raw_h07 = fetched_blobs.get(sp["k07_dl"]) if sp["k07_dl"] else None
-        if not fog_exists and raw_h07 and h_ir_disp is not None:
-            try:
-                with netCDF4.Dataset("h07.nc", memory=raw_h07) as ds07h:
-                    sub07h = np.ma.filled(ds07h.variables["CMI"][r_min:r_max, c_min:c_max], np.nan).astype(np.float32) - 273.15
-                    h_t07 = sub07h[rows_2k - r_min, cols_2k - c_min]
-                    _render_fog_png(h_ir_disp - h_t07, h_ir_disp, img_dir / sp["fog_name"], is_daytime=h_day)
-                    fog_exists = True
-            except Exception:
-                pass
-
+        h_vis_disp = None
         raw_h02 = fetched_blobs.get(sp["k02_dl"]) if sp["k02_dl"] else None
-        if h_day and not vis_exists and raw_h02:
+        if h_day and (not vis_exists or not fog_exists) and raw_h02:
             try:
                 with netCDF4.Dataset("h02.nc", memory=raw_h02) as ds02h:
                     if rows_05_cached is None or cols_05_cached is None:
@@ -980,8 +970,20 @@ def main() -> None:
                     c0_v, c1_v = int(cols_05_cached.min()), int(cols_05_cached.max()) + 1
                     sub02h = np.ma.filled(ds02h.variables["CMI"][r0_v:r1_v, c0_v:c1_v], np.nan).astype(np.float32)
                     h_vis_disp = sub02h[rows_05_cached - r0_v, cols_05_cached - c0_v]
-                    _render_vis_png(h_vis_disp, sp["elev"], img_dir / sp["vis_name"])
-                    vis_exists = True
+                    if not vis_exists:
+                        _render_vis_png(h_vis_disp, sp["elev"], img_dir / sp["vis_name"])
+                        vis_exists = True
+            except Exception:
+                pass
+
+        raw_h07 = fetched_blobs.get(sp["k07_dl"]) if sp["k07_dl"] else None
+        if not fog_exists and raw_h07 and h_ir_disp is not None:
+            try:
+                with netCDF4.Dataset("h07.nc", memory=raw_h07) as ds07h:
+                    sub07h = np.ma.filled(ds07h.variables["CMI"][r_min:r_max, c_min:c_max], np.nan).astype(np.float32) - 273.15
+                    h_t07 = sub07h[rows_2k - r_min, cols_2k - c_min]
+                    _render_fog_png(h_ir_disp - h_t07, h_ir_disp, img_dir / sp["fog_name"], is_daytime=h_day, vis_albedo=h_vis_disp)
+                    fog_exists = True
             except Exception:
                 pass
 

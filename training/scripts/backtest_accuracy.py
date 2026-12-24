@@ -47,7 +47,7 @@ HUB_COORDS = {
     "KLIT": (34.727, -92.236),
     "KSRC": (35.211, -91.737),
     "KORK": (34.834, -92.260),
-    "KCXW": (35.018, -92.423),
+    "KCXW": (35.019, -92.558),
     "KLRF": (34.917, -92.150),
     "KSUZ": (34.591, -92.479),
     "KBDQ": (35.138, -92.710),
@@ -61,7 +61,7 @@ HUB_COORDS = {
     "KPBF": (34.175, -91.935),
     "KSGT": (34.600, -91.575),
     "KLLQ": (33.636, -91.751),
-    "KDRP": (35.171, -90.764),
+    "KDRP": (35.140, -90.674),
     "KAWM": (35.135, -90.234),
     "KJBR": (35.836, -90.644),
     "KHKA": (35.940, -89.831),
@@ -274,37 +274,60 @@ def benchmark_live_sqlite_replay(dem: OfflineDem, v4: dict) -> dict:
             result["drift_alerts"].append(
                 f"7d Low-temp {direction} bias drift ({h7['low_bias_f']:+.2f}°F across n={h7['n']})"
             )
+        # Strictly paired head-to-head drift check on identical (station_id, target_date, lead_days) rows
+        df7 = df[df["target_date"] >= cut_7d]
+        h7_rows = df7[df7["provider"] == "heeler_ai"][
+            ["station_id", "target_date", "lead_days", "high_f", "low_f", "actual_high_f", "actual_low_f"]
+        ]
         for bench_key, bench_lbl in [("nws_official", "NWS"), ("noaa_nbm_s3", "NBM S3"), ("ncep_nbm_conus", "NBM")]:
-            b7 = sc7.get(bench_key)
-            if b7 and b7["n"] >= 12 and (h7["combined_mae_f"] - b7["combined_mae_f"]) >= 0.45:
-                result["drift_alerts"].append(
-                    f"7d Heeler MAE ({h7['combined_mae_f']:.2f}°F) trails {bench_lbl} ({b7['combined_mae_f']:.2f}°F) by +{h7['combined_mae_f'] - b7['combined_mae_f']:.2f}°F"
+            b7_rows = df7[df7["provider"] == bench_key][
+                ["station_id", "target_date", "lead_days", "high_f", "low_f"]
+            ]
+            paired = h7_rows.merge(b7_rows, on=["station_id", "target_date", "lead_days"], suffixes=("_hlr", "_b"))
+            if len(paired) >= 12:
+                h_mae_p = 0.5 * float(
+                    (paired["high_f_hlr"] - paired["actual_high_f"]).abs().mean()
+                    + (paired["low_f_hlr"] - paired["actual_low_f"]).abs().mean()
                 )
+                b_mae_p = 0.5 * float(
+                    (paired["high_f_b"] - paired["actual_high_f"]).abs().mean()
+                    + (paired["low_f_b"] - paired["actual_low_f"]).abs().mean()
+                )
+                if (h_mae_p - b_mae_p) >= 0.45:
+                    result["drift_alerts"].append(
+                        f"7d Paired Heeler MAE ({h_mae_p:.2f}°F) trails {bench_lbl} ({b_mae_p:.2f}°F) by +{h_mae_p - b_mae_p:.2f}°F (n={len(paired)})"
+                    )
     obs_age_days = (datetime.now(timezone.utc).date() - latest_dt.date()).days
     if obs_age_days >= 3:
         result["drift_alerts"].append(f"Latest verified ASOS date ({dates[-1]}) is {obs_age_days} days old")
 
-    # Causal walk-forward replay (each target_date ONLY uses obs strictly BEFORE target_date!)
+    # Causal walk-forward replay: for forecast lead `ld`, issue_date = target_date - ld days, so only
+    # observations with `target_date <= target_date - ld` were finalized at issue time (ZERO Lead 2-3 lookahead!).
     replay_rows = []
     for dt_str in dates:
-        hist = df[df["target_date"] < dt_str]
         day_df = df[df["target_date"] == dt_str]
-
-        # Compute causal hierarchical Empirical Bayes per-station + statewide per-model bias
-        sw_hb = {}
-        sw_lb = {}
-        sw_n = {}
-        for prov, g in hist.groupby("provider"):
-            if len(g) >= 5:
-                sw_hb[prov] = float((g["high_f"] - g["actual_high_f"]).mean())
-                sw_lb[prov] = float((g["low_f"] - g["actual_low_f"]).mean())
-                sw_n[prov] = len(g)
+        dt_obj = datetime.strptime(dt_str, "%Y-%m-%d")
+        hist_by_ld = {}
+        sw_by_ld = {}
+        for ld_val in sorted(day_df["lead_days"].unique()):
+            issue_cutoff = (dt_obj - timedelta(days=max(1, int(ld_val)))).strftime("%Y-%m-%d")
+            h_ld = df[df["target_date"] <= issue_cutoff]
+            hist_by_ld[ld_val] = h_ld
+            sw_hb_l, sw_lb_l, sw_n_l = {}, {}, {}
+            for prov, g in h_ld.groupby("provider"):
+                if len(g) >= 5:
+                    sw_hb_l[prov] = float((g["high_f"] - g["actual_high_f"]).mean())
+                    sw_lb_l[prov] = float((g["low_f"] - g["actual_low_f"]).mean())
+                    sw_n_l[prov] = len(g)
+            sw_by_ld[ld_val] = (sw_hb_l, sw_lb_l, sw_n_l)
 
         for (stn, ld), grp in day_df.groupby(["station_id", "lead_days"]):
             m_map = {r["provider"]: r for _, r in grp.iterrows()}
             ah = float(grp["actual_high_f"].iloc[0])
             al = float(grp["actual_low_f"].iloc[0])
 
+            hist = hist_by_ld[ld]
+            sw_hb, sw_lb, sw_n = sw_by_ld[ld]
             # Station-specific causal bias pooled with statewide prior
             st_hist = hist[hist["station_id"] == stn]
             mod_hb = {}

@@ -3811,6 +3811,43 @@ def render_winter_graphic(winter: dict[str, Any], out_path: Path) -> Path:
     bands = _WINTER_ICE_BANDS if is_ice_map else _WINTER_SNOW_BANDS
     draw_winter_accum_surface(overlay, proj, map_box, samples, bands)
 
+    # Layer 1b: Mixed-Storm Ice Glaze Hatching Overlay when primary map is Snow (`not is_ice_map`)
+    # so Central/South Arkansas freezing rain (>= 0.05") is NEVER hidden on Ozark snow-dominant maps!
+    if not is_ice_map and ar_ice_hi >= 0.04:
+        ice_pts_raw = (winter.get("ice_data") or {}).get("points") or []
+        ice_samples = [
+            (float(p["lon"]), float(p["lat"]), float(p.get("most_likely_max_in") or 0.0))
+            for p in ice_pts_raw
+            if p.get("lon") is not None and p.get("lat") is not None
+        ]
+        valid_ice = [(lon, lat, v) for lon, lat, v in ice_samples if v >= 0.0]
+        if len(valid_ice) >= 4:
+            ix0, iy0, ix1, iy1 = map_box
+            iW, iH = max(1, int(ix1 - ix0)), max(1, int(iy1 - iy0))
+            igw, igh = max(2, iW // 3), max(2, iH // 3)
+            ipx = np.array([proj.pt(lon, lat) for lon, lat, _ in valid_ice], dtype=np.float32)
+            ivals = np.array([v for _, _, v in valid_ice], dtype=np.float32)
+            ixs = np.linspace(ix0 + 0.5, ix1 - 0.5, igw, dtype=np.float32)
+            iys = np.linspace(iy0 + 0.5, iy1 - 0.5, igh, dtype=np.float32)
+            igx, igy = np.meshgrid(ixs, iys)
+            idx2 = (igx[:, :, None] - ipx[None, None, :, 0]) ** 2 + (igy[:, :, None] - ipx[None, None, :, 1]) ** 2
+            iw = 1.0 / ((idx2 + 160.0) ** 1.45)
+            igrid_lo = (np.sum(iw * ivals[None, None, :], axis=2) / np.sum(iw, axis=2)).astype(np.float32)
+            if float(np.max(igrid_lo)) >= 0.04:
+                igrid = np.array(
+                    Image.fromarray(igrid_lo, mode="F").resize((iW, iH), Image.Resampling.BICUBIC),
+                    dtype=np.float32,
+                )
+                yy, xx = np.indices((iH, iW))
+                diag_stripe = ((xx + yy) % 14) < 3
+                irgba = np.zeros((iH, iW, 4), dtype=np.uint8)
+                glaze_m = igrid >= 0.05
+                heavy_m = igrid >= 0.20
+                irgba[glaze_m] = (232, 121, 249, 44)
+                irgba[glaze_m & diag_stripe] = (240, 171, 252, 175)
+                irgba[heavy_m & diag_stripe] = (244, 63, 94, 215)
+                overlay.alpha_composite(Image.fromarray(irgba, mode="RGBA"), dest=(ix0, iy0))
+
     # Layer 2: Official NOAA WPC WSSI overlay when Minor+ impacts exist
     wssi_pills: list[dict[str, Any]] = []
     drew_wssi = draw_wssi_overlay(overlay, proj, map_box, (winter.get("wssi_data") or {}).get("geojson"), out_wssi_pills=wssi_pills)
@@ -4108,7 +4145,7 @@ def _fetch_ar_christmas_eve_weather() -> dict[str, Any]:
         "sleigh_rating": "Smooth Sleigh Flying!",
     }
     try:
-        lr = http_get_json(f"{API_BASE}/api/home?location=little-rock", 15)
+        lr = http_get_json(f"{API_BASE}/api/home?location=little-rock-ar", 15)
         for day in lr.get("weekly") or []:
             if str(day.get("date") or "") == eve_iso:
                 hi_lo = int(day.get("high_min_f") or 0)
@@ -4137,7 +4174,7 @@ def _fetch_ar_christmas_eve_weather() -> dict[str, Any]:
     except Exception:
         pass
     try:
-        nw = http_get_json(f"{API_BASE}/api/home?location=fayetteville", 15)
+        nw = http_get_json(f"{API_BASE}/api/home?location=fayetteville-ar", 15)
         for day in nw.get("weekly") or []:
             if str(day.get("date") or "") == eve_iso:
                 lo_lo = int(day.get("low_min_f") or 0)

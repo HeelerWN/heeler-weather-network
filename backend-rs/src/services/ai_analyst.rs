@@ -275,13 +275,13 @@ fn reconcile_home_ai_briefing(
         let lc = s.to_ascii_lowercase();
         lc.contains("sub-freezing") || lc.contains("below freezing") || lc.contains("hard freeze")
     };
-    if check_low >= 34 && has_freeze_claim(&b.headline) {
+    if check_low >= 33 && has_freeze_claim(&b.headline) {
         b.headline = format!(
             "{} Today, Lows Near {}–{}°F Tonight",
             today.condition, tn_lo, tn_hi,
         );
     }
-    if check_low >= 34 && has_freeze_claim(&b.summary) {
+    if check_low >= 33 && has_freeze_claim(&b.summary) {
         let rain_note = if today.precip_chance_pct >= 20 {
             format!(" Rain/precipitation odds sit near {}%.", today.precip_chance_pct)
         } else {
@@ -292,11 +292,53 @@ fn reconcile_home_ai_briefing(
             today.condition, today.high_min_f, today.high_max_f, tn_lo, tn_hi, rain_note
         );
     }
-    if check_low >= 34 {
+    if check_low >= 33 {
         b.special_events.retain(|ev| {
             let e = ev.to_ascii_lowercase();
             !e.contains("sub-freezing") && !e.contains("hard freeze") && !e.contains("freeze")
         });
+    }
+    let non_winter_day = matches!(today.precip_type.as_str(), "None" | "Rain") && check_low >= 33;
+    let has_winter_claim = |s: &str| {
+        let lc = s.to_ascii_lowercase();
+        lc.contains("snow accumulation")
+            || lc.contains("freezing rain")
+            || lc.contains("ice storm")
+            || lc.contains("wintry mix")
+            || lc.contains("sleet")
+            || lc.contains("blizzard")
+    };
+    if non_winter_day {
+        if has_winter_claim(&b.headline) {
+            b.headline = format!(
+                "{} Today, Highs Near {}–{}°F",
+                today.condition, today.high_min_f, today.high_max_f,
+            );
+        }
+        if has_winter_claim(&b.summary) {
+            let rain_note = if today.precip_chance_pct >= 20 {
+                format!(" Liquid rain odds sit near {}%.", today.precip_chance_pct)
+            } else {
+                " Dry conditions hold across the area.".to_string()
+            };
+            b.summary = format!(
+                "{} conditions prevail with highs near {}–{}°F and overnight lows near {}–{}°F.{}",
+                today.condition, today.high_min_f, today.high_max_f, tn_lo, tn_hi, rain_note
+            );
+        }
+        b.special_events.retain(|ev| {
+            let e = ev.to_ascii_lowercase();
+            !e.contains("snow") && !e.contains("ice") && !e.contains("sleet") && !e.contains("wintry")
+        });
+    }
+    if today.precip_chance_pct >= 45 {
+        let sum_lc = b.summary.to_ascii_lowercase();
+        if sum_lc.contains("dry conditions") || sum_lc.contains("negligible rain") || sum_lc.contains("no rain") {
+            b.summary = format!(
+                "{} expected with {}% precipitation odds, highs near {}–{}°F, and overnight lows near {}–{}°F.",
+                today.condition, today.precip_chance_pct, today.high_min_f, today.high_max_f, tn_lo, tn_hi
+            );
+        }
     }
     b
 }
@@ -1130,7 +1172,12 @@ pub fn verify_grounded_severe_prose(
         1 => 5,
         _ => 0,
     };
-    let cap = ar_max_pct.max(spc_floor).saturating_add(25).min(100);
+    let slack: u8 = if ar_max_pct == 0 && spc_rank == 0 {
+        5
+    } else {
+        12
+    };
+    let cap = ar_max_pct.max(spc_floor).saturating_add(slack).min(100);
     for val in extract_percentages(trimmed) {
         if val > cap && !facts_pcts[val as usize] {
             return false;

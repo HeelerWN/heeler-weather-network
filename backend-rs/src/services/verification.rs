@@ -4,7 +4,8 @@ use crate::models::{HourlyForecast, PrecipPoint, SeverePoint};
 use crate::services::ensemble::{
     central_utc_offset_hours, combine_daily_temp_shift, compute_dewpoint_f,
     open_meteo_in_cooldown, prior_low_model_weight, prior_model_weight,
-    trip_open_meteo_cooldown_from_resp, ENSEMBLE_MODELS,
+    snap_ens182_coord, snap_model_coord, snapped_grid_topo_delta_with_pcaps_f,
+    trip_open_meteo_cooldown_from_resp, DailyEnsemblePercentiles, ENSEMBLE_MODELS,
 };
 use crate::services::ml_mos::{MlMosAdjustment, MlMosEngine, MlMosInput};
 use crate::services::nws::{haversine_miles, DomainStationObs};
@@ -163,16 +164,17 @@ async fn log_head_to_head_forecasts(
     let mut logged = 0usize;
     let nbm_s3_snap = crate::services::s3_nwp::get_cached_nbm_s3(cache);
     let aifs_s3_snap = crate::services::s3_nwp::get_cached_ecmwf_aifs(cache);
+    let dem_dir = ml_mos.map(|m| m.data_dir()).unwrap_or("data");
 
-    // 1. Single lightweight batch Open-Meteo call for all 10 AR hubs across all 6 models (4 daily vars -> minimal quota!)
+    // 1. Single lightweight batch Open-Meteo call for all 32 AR hubs at exact 0.25° snapped coords (1-to-1 with ensemble.rs!)
     let lats = hubs
         .iter()
-        .map(|l| format!("{:.4}", l.lat))
+        .map(|l| format!("{:.3}", snap_model_coord(l.lat)))
         .collect::<Vec<_>>()
         .join(",");
     let lons = hubs
         .iter()
-        .map(|l| format!("{:.4}", l.lon))
+        .map(|l| format!("{:.3}", snap_model_coord(l.lon)))
         .collect::<Vec<_>>()
         .join(",");
     let models_param = ENSEMBLE_MODELS.join(",");
@@ -464,14 +466,18 @@ async fn log_head_to_head_forecasts(
                                 }
                             };
                             let dew_est = compute_dewpoint_f(0.5 * (ens_hi_raw + ens_lo_raw), rh_mean);
+                            let mos_rh_pct = crate::services::ml_mos::magnus_rh_pct(
+                                0.5 * (ens_hi_raw + ens_lo_raw),
+                                dew_est,
+                            );
 
                             let ml_adj = if let Some(mos) = ml_mos.filter(|m| m.is_active()) {
                                 let gfs_hi = gfs_hi_opt.unwrap_or(ens_hi_raw);
                                 let nbm_hi = nbm_s3_hi_opt.or(nbm_hi_opt).unwrap_or(ens_hi_raw);
                                 let gfs_lo = gfs_lo_opt.unwrap_or(ens_lo_raw);
                                 let nbm_lo = nbm_s3_lo_opt.or(nbm_lo_opt).unwrap_or(ens_lo_raw);
-                                let diff_hi = (nbm_hi - gfs_hi).clamp(-3.5, 3.5);
-                                let diff_lo = (nbm_lo - gfs_lo).clamp(-3.0, 3.0);
+                                let diff_hi = (nbm_hi - gfs_hi).clamp(-22.0, 22.0);
+                                let diff_lo = (nbm_lo - gfs_lo).clamp(-22.0, 22.0);
                                 let doy = chrono::NaiveDate::parse_from_str(target_date, "%Y-%m-%d")
                                     .map(|d| chrono::Datelike::ordinal(&d))
                                     .unwrap_or(180);
@@ -483,7 +489,7 @@ async fn log_head_to_head_forecasts(
                                     nbm_minus_gfs_hi_f: diff_hi,
                                     nbm_minus_gfs_lo_f: diff_lo,
                                     dewpoint_mean_f: dew_est,
-                                    rh_mean_pct: rh_mean,
+                                    rh_mean_pct: mos_rh_pct,
                                     wind_mean_mph: wind_mean,
                                     cloud_cover_pct: cloud_est,
                                     ens_precip_in: ens_pcp,
@@ -511,16 +517,43 @@ async fn log_head_to_head_forecasts(
                             } else {
                                 (regime_hi_raw, regime_lo_raw)
                             };
+                            let glat = snap_model_coord(loc.lat);
+                            let glon = snap_model_coord(loc.lon);
+                            let grid_topo_opt = crate::services::topo::lookup_point_topo(dem_dir, glat, glon);
+                            let loc_topo_opt = crate::services::topo::lookup_point_topo(dem_dir, loc.lat, loc.lon);
+                            let day_month = chrono::Datelike::month(&target_nd);
+                            let w_nbm_hi_used = if nbm_s3_hi_opt.is_some() { w_nbm_base } else { 0.0 };
+                            let w_nbm_lo_used = if nbm_s3_lo_opt.is_some() { w_nbm_base } else { 0.0 };
+                            let hi_topo_shift = snapped_grid_topo_delta_with_pcaps_f(
+                                grid_topo_opt.as_ref(),
+                                loc_topo_opt.as_ref(),
+                                1.0,
+                                cloud_est,
+                                wind_mean,
+                                day_month,
+                                ens_hi_raw,
+                            ) * (1.0 - w_nbm_hi_used * 0.70);
+                            let lo_topo_shift = snapped_grid_topo_delta_with_pcaps_f(
+                                grid_topo_opt.as_ref(),
+                                loc_topo_opt.as_ref(),
+                                0.0,
+                                cloud_est,
+                                wind_mean,
+                                day_month,
+                                ens_lo_raw,
+                            ) * (1.0 - w_nbm_lo_used * 0.70);
                             let mut heeler_hi = ens_hi_raw
                                 + combine_daily_temp_shift(
                                     applied_online_hi_bias + regime_hi_corr,
                                     ml_adj.high_delta_f,
-                                );
+                                )
+                                + hi_topo_shift;
                             let mut heeler_lo = (ens_lo_raw
                                 + combine_daily_temp_shift(
                                     applied_online_lo_bias + regime_lo_corr,
                                     ml_adj.low_delta_f,
-                                ))
+                                )
+                                + lo_topo_shift)
                                 .min(heeler_hi);
                             // Align ML-MOS PoP weight 1-to-1 with ensemble.rs (`0.65 / 0.35`)
                             let mut heeler_pop = ml_adj
@@ -574,8 +607,26 @@ async fn log_head_to_head_forecasts(
                                 let half_115 = (var.sqrt() * 1.15).clamp(1.25, 5.5);
                                 (half_115 * (1.2816 / 1.15)).clamp(1.4, 7.5)
                             };
-                            let hi_half_80 = det_spread_80(&det_hi_pairs, ens_hi_om_deb);
-                            let lo_half_80 = det_spread_80(&det_lo_pairs, ens_lo_om_deb);
+                            let mut hi_half_80 = det_spread_80(&det_hi_pairs, ens_hi_om_deb);
+                            let mut lo_half_80 = det_spread_80(&det_lo_pairs, ens_lo_om_deb);
+                            let ens182_key = format!(
+                                "ens182:v5:{:.2}:{:.2}",
+                                snap_ens182_coord(loc.lat),
+                                snap_ens182_coord(loc.lon)
+                            );
+                            if let Some(ens182_vec) = cache
+                                .get_fresh::<Vec<DailyEnsemblePercentiles>>(&ens182_key)
+                                .or_else(|| cache.get_stale::<Vec<DailyEnsemblePercentiles>>(&ens182_key))
+                            {
+                                if let Some(e182) = ens182_vec.iter().find(|e| e.date == target_date) {
+                                    if e182.member_count >= 10 {
+                                        let hi_ens_80 = (0.5 * (e182.high_p75 - e182.high_p25) * 1.90).clamp(1.4, 7.5);
+                                        let lo_ens_80 = (0.5 * (e182.low_p75 - e182.low_p25) * 1.90).clamp(1.4, 7.5);
+                                        hi_half_80 = (hi_half_80 * 0.50 + hi_ens_80 * 0.50).clamp(1.4, 7.5);
+                                        lo_half_80 = (lo_half_80 * 0.50 + lo_ens_80 * 0.50).clamp(1.4, 7.5);
+                                    }
+                                }
+                            }
                             let mut h_lo_t = ml_adj
                                 .high_lo_tail_f
                                 .map(|q| (hi_half_80 * 0.35 + q * 0.65).clamp(1.0, 7.5))

@@ -143,17 +143,39 @@ impl NowcastResponse {
         let scan_ts = chrono::DateTime::parse_from_rfc3339(&b.timestamp_utc)
             .ok()?
             .with_timezone(&chrono::Utc);
-        if (chrono::Utc::now() - scan_ts).num_minutes().abs() > 25 {
+        let age_min_i64 = (chrono::Utc::now() - scan_ts).num_minutes();
+        if age_min_i64.abs() > 25 {
             return None;
         }
-        let cur_max = b
+        let age_min = age_min_i64.max(0) as i32;
+        let mut cur_max = b
             .sample_neighborhood_stats("f:000:dbz", lat, lon, 40.0, 20.0)
             .map(|(mx, _, _)| mx)
             .unwrap_or(0.0);
         let mut fut_max = 0.0_f64;
         let mut first_arrival_min: Option<i32> = None;
-        for step in [15, 30, 45, 60, 75, 90, 105, 120] {
+        let mut fut_qpf_layers: Vec<&'static str> = Vec::with_capacity(8);
+        for (step, qpf_layer) in [
+            (15, "f:015:qpf_in"),
+            (30, "f:030:qpf_in"),
+            (45, "f:045:qpf_in"),
+            (60, "f:060:qpf_in"),
+            (75, "f:075:qpf_in"),
+            (90, "f:090:qpf_in"),
+            (105, "f:105:qpf_in"),
+            (120, "f:120:qpf_in"),
+        ] {
             let dbz_layer = format!("f:{:03}:dbz", step);
+            if step <= age_min {
+                // Elapsed lead since radar scan time is valid NOW — fold into cur_max, not future arrival!
+                if let Some((mx, _, _)) = b.sample_neighborhood_stats(&dbz_layer, lat, lon, 40.0, 20.0) {
+                    if mx > cur_max {
+                        cur_max = mx;
+                    }
+                }
+                continue;
+            }
+            fut_qpf_layers.push(qpf_layer);
             if let Some((mx, _, _)) = b.sample_neighborhood_stats(&dbz_layer, lat, lon, 40.0, 20.0) {
                 if mx > fut_max {
                     fut_max = mx;
@@ -164,19 +186,18 @@ impl NowcastResponse {
                     b.sample_neighborhood_stats(&dbz_layer, lat, lon, 20.0, 22.0)
                 {
                     if near_mx >= 22.0 {
-                        first_arrival_min = Some(step);
+                        first_arrival_min = Some((step - age_min).max(5));
                     }
                 }
             }
         }
         // True Eulerian cell-wise accumulation peak (`max_x sum_t`, NOT `sum_t max_x` which inflates moving storms 3-5x!)
-        let qpf_layers = [
-            "f:015:qpf_in", "f:030:qpf_in", "f:045:qpf_in", "f:060:qpf_in",
-            "f:075:qpf_in", "f:090:qpf_in", "f:105:qpf_in", "f:120:qpf_in",
-        ];
-        let local_2h_qpf = b
-            .sample_neighborhood_sum_max(&qpf_layers, lat, lon, 25.0)
-            .unwrap_or(0.0);
+        let local_2h_qpf = if fut_qpf_layers.is_empty() {
+            0.0
+        } else {
+            b.sample_neighborhood_sum_max(&fut_qpf_layers, lat, lon, 25.0)
+                .unwrap_or(0.0)
+        };
         if cur_max < 28.0 && fut_max < 28.0 {
             return None;
         }
@@ -434,21 +455,30 @@ pub async fn fetch_radar_nowcast(cache: &CacheStore, data_dir: &str) -> Result<N
     .ok_or_else(|| anyhow!("backend/nowcast_worker.py not found"))?;
 
     let metrics_path = Path::new(data_dir).join("ar_nowcast_metrics.json");
-    let metrics_ver = std::fs::read_to_string(&metrics_path)
+    let (metrics_ver, explicit_rollback) = std::fs::read_to_string(&metrics_path)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| {
-            if v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false) {
-                v.get("version").and_then(|x| x.as_u64())
+        .map(|v| {
+            let en = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+            let ver = v.get("version").and_then(|x| x.as_u64()).unwrap_or(3);
+            if !en {
+                (1_u64, true)
             } else {
-                None
+                (ver, ver < 3)
             }
         })
-        .unwrap_or(1);
+        .unwrap_or((3, false));
 
+    // Respect `ar_nowcast_metrics.json` automated rollback (`enabled: false` or `version < 3`) by
+    // skipping `HEELER_NOWCAST_MODEL` env override when a rollback has been triggered!
+    let env_key = if explicit_rollback {
+        "HEELER_NOWCAST_ROLLBACK_OVERRIDE"
+    } else {
+        "HEELER_NOWCAST_MODEL"
+    };
     let model_path = if metrics_ver >= 3 {
         resolve_first_existing(
-            "HEELER_NOWCAST_MODEL",
+            env_key,
             &[
                 "/mnt/heeler-data/heeler-weather/training/models/ar_radar_nowcast_v3.pt",
                 "../training/models/ar_radar_nowcast_v3.pt",
@@ -461,7 +491,7 @@ pub async fn fetch_radar_nowcast(cache: &CacheStore, data_dir: &str) -> Result<N
         )
     } else if metrics_ver >= 2 {
         resolve_first_existing(
-            "HEELER_NOWCAST_MODEL",
+            env_key,
             &[
                 "/mnt/heeler-data/heeler-weather/training/models/ar_radar_nowcast_v2.pt",
                 "../training/models/ar_radar_nowcast_v2.pt",
@@ -473,11 +503,13 @@ pub async fn fetch_radar_nowcast(cache: &CacheStore, data_dir: &str) -> Result<N
         )
     } else {
         resolve_first_existing(
-            "HEELER_NOWCAST_MODEL",
+            env_key,
             &[
                 "/mnt/heeler-data/heeler-weather/training/models/ar_radar_nowcast_v1.pt",
                 "../training/models/ar_radar_nowcast_v1.pt",
                 "training/models/ar_radar_nowcast_v1.pt",
+                "/mnt/heeler-data/heeler-weather/training/models/ar_radar_nowcast_v2.pt",
+                "/mnt/heeler-data/heeler-weather/training/models/ar_radar_nowcast_v3.pt",
             ],
         )
     }
