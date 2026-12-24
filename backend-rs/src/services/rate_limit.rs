@@ -104,9 +104,9 @@ pub fn check_or_err(provider: &str) -> Result<()> {
 
 pub fn trip_cooldown(provider: &str, secs: i64) -> i64 {
     let now = Utc::now().timestamp();
-    let clamped = secs.clamp(60, 21600);
+    let clamped = secs.clamp(60, 43200);
     let candidate_exp = now + clamped;
-    // Check SQLite STORE on cold mem_map so a restart + short trip NEVER shortens a persisted 5-6h cooldown!
+    // Check SQLite STORE on cold mem_map so a restart + short trip NEVER shortens a persisted cooldown!
     let mut persisted_exp = 0_i64;
     if let Some(cache) = STORE.get() {
         let key = cache_key_for(provider);
@@ -122,7 +122,7 @@ pub fn trip_cooldown(provider: &str, secs: i64) -> i64 {
         final_exp = existing_exp.max(final_exp);
         guard.insert(provider.to_string(), final_exp);
     }
-    let final_ttl = (final_exp - now).clamp(60, 21600);
+    let final_ttl = (final_exp - now).clamp(60, 43200);
     if let Some(cache) = STORE.get() {
         cache.set(&cache_key_for(provider), &final_exp, final_ttl);
     }
@@ -176,7 +176,8 @@ mod tests {
     #[test]
     fn parses_delta_seconds_and_clamps() {
         assert_eq!(parse_retry_after_value(Some("11612"), 900, 21600), 11612);
-        assert_eq!(parse_retry_after_value(Some("999999"), 900, 21600), 21600);
+        assert_eq!(parse_retry_after_value(Some("25814"), 900, 43200), 25814);
+        assert_eq!(parse_retry_after_value(Some("999999"), 900, 43200), 43200);
         assert_eq!(parse_retry_after_value(Some("5"), 900, 21600), 60);
         assert_eq!(parse_retry_after_value(None, 600, 7200), 600);
     }

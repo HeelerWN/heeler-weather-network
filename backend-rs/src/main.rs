@@ -1289,12 +1289,11 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
             //      (keeps every Arkansas town instant `<15ms` while never bursting Open-Meteo!)
             {
                 let (_, _, dp) = services::ai_analyst::arkansas_time_context();
-                let today_ct_iso = {
+                let (today_ct_iso, hour_ct) = {
                     let now_u = Utc::now();
                     let off = services::solar::us_central_offset_hours_utc(now_u);
-                    (now_u + chrono::Duration::hours(off as i64))
-                        .format("%Y-%m-%d")
-                        .to_string()
+                    let ct = now_u + chrono::Duration::hours(off as i64);
+                    (ct.format("%Y-%m-%d").to_string(), chrono::Timelike::hour(&ct))
                 };
                 // Cover all 11 Facebook Morning Briefing regional hubs + Conway so fb-autoposter.py
                 // hits warm cache cleanly every morning without cold-build timeouts.
@@ -1336,15 +1335,18 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         }
                         tokio::time::sleep(Duration::from_millis(350)).await;
                     }
-                } else if !services::ensemble::open_meteo_in_cooldown(&state.cache) {
-                    // Rotate remaining secondary Arkansas cities on non-flagship ticks (`tick % 6 != 0`,
-                    // 7 per tick -> full 43-city sweep every ~90 min without ever colliding with flagship hubs!)
+                } else if (6..=21).contains(&hour_ct)
+                    && !services::ensemble::open_meteo_in_cooldown(&state.cache)
+                {
+                    // Rotate remaining secondary Arkansas cities during daytime hours (6 AM–9 PM CT)
+                    // in gentle batches of 4 with 6h home TTL so overnight hours burn zero Open-Meteo quota
+                    // while all 12 flagship hubs stay warm 24/7 and secondary towns still build on-demand anytime.
                     let secondary_ar: Vec<LocationSpec> = domain_locations()
                         .into_iter()
                         .filter(|l| l.in_arkansas && !flagship_hubs.contains(&l.id.as_str()))
                         .collect();
                     if !secondary_ar.is_empty() {
-                        const BATCH_SZ: usize = 7;
+                        const BATCH_SZ: usize = 4;
                         let non_flag_idx = (tick_count - (tick_count / 6) - 1) as usize;
                         let start = (non_flag_idx * BATCH_SZ) % secondary_ar.len();
                         for offset in 0..BATCH_SZ.min(secondary_ar.len()) {
@@ -1363,7 +1365,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                             }
                             match build_home_forecast(&state, loc.clone(), false).await {
                                 Ok(resp) => {
-                                    state.cache.set(&key, &resp, home_cache_ttl_secs(&resp, 10_800));
+                                    state.cache.set(&key, &resp, home_cache_ttl_secs(&resp, 21_600));
                                 }
                                 Err(e) => warn!("Secondary pre-warm home({}) failed: {}", loc.id, e),
                             }
@@ -1647,7 +1649,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 )
                 .await;
                 if fcsts_saved >= 100 {
-                    state.cache.set("verification_last_run:v1", &true, 21000);
+                    state.cache.set("verification_last_run:v1", &true, 42000);
                 } else {
                     // Partial run (e.g. Open-Meteo cooldown); retry automatically after cooldown clears
                     state.cache.set("verification_last_run:v1", &true, 1800);
@@ -4867,11 +4869,11 @@ async fn fetch_open_meteo_9d_severe(
         endpoint, lats, lons
     );
     match state.http.get(&url).timeout(Duration::from_secs(10)).send().await {
-        Ok(resp) => match services::rate_limit::check_response("open_meteo", resp, 600, 3600) {
+        Ok(resp) => match services::rate_limit::check_response("open_meteo", resp, 600, 43_200) {
             Ok(ok_r) => match ok_r.error_for_status() {
                 Ok(v) => match v.json::<Value>().await {
                     Ok(j) => {
-                        state.cache.set(cache_key, &j, 10_800);
+                        state.cache.set(cache_key, &j, 28_800);
                         Some(j)
                     }
                     Err(_) => state.cache.get_stale::<Value>(cache_key),

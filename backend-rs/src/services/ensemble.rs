@@ -411,8 +411,9 @@ pub fn trip_open_meteo_cooldown(_cache: &CacheStore, secs: i64) {
 }
 
 /// Reads Open-Meteo's `Retry-After` header (delta-seconds or HTTP-date) via the shared rate limiter.
+/// Honors full daily quota resets up to 12 hours (43,200s) so we never retry before 00:00 UTC reset.
 pub fn trip_open_meteo_cooldown_from_resp(_cache: &CacheStore, resp: &reqwest::Response) -> i64 {
-    rate_limit::trip_from_response("open_meteo", resp, 900, 21600)
+    rate_limit::trip_from_response("open_meteo", resp, 900, 43200)
 }
 
 pub const OM_DET_CACHE_PREFIX: &str = "om_det:v6:";
@@ -606,7 +607,7 @@ pub async fn prewarm_point_open_meteo(client: &Client, cache: &CacheStore, lat: 
                 trip_open_meteo_cooldown_from_resp(cache, &resp);
             } else if let Ok(ok_resp) = resp.error_for_status() {
                 if let Ok(v) = ok_resp.json::<Value>().await {
-                    cache.set(&det_cache_key, &v, 7200); // 2-hour shared cache (2.5-3km S3 overlays keep hourly live!)
+                    cache.set(&det_cache_key, &v, 21600); // 6-hour global-cycle shared cache (zero-quota S3 HRRR/RRFS/NBM/RTMA + 5m ASOS keep hourly live!)
                 }
             }
         }
@@ -658,7 +659,7 @@ pub async fn fetch_point_ensemble(
                 match resp.error_for_status() {
                     Ok(ok_resp) => {
                         let v: Value = ok_resp.json().await?;
-                        cache.set(&det_cache_key, &v, 7200); // 2-hour model-run cache (2.5-3km S3 overlays stay live!)
+                        cache.set(&det_cache_key, &v, 21600); // 6-hour global-cycle cache (zero-quota S3 HRRR/RRFS/NBM/RTMA + 5m ASOS stay live!)
                         Ok((v, false))
                     }
                     Err(e) => {
@@ -2361,7 +2362,7 @@ pub async fn fetch_domain_spatial_precip(
                     match resp.error_for_status() {
                         Ok(ok_resp) => {
                             let v: Value = ok_resp.json().await?;
-                            cache.set(raw_key, &v, 10800); // 3-hour shared cache across 1d/3d/7d & all precip types
+                            cache.set(raw_key, &v, 21600); // 6-hour synoptic cache (zero-quota S3 HRRR/RRFS/NBM/REFS overlay live high-res QPF!)
                             v
                         }
                         Err(e) => {
@@ -2981,7 +2982,7 @@ pub async fn fetch_domain_spatial_severe(
                     match resp.error_for_status() {
                         Ok(ok_resp) => {
                             let v: Value = ok_resp.json().await?;
-                            cache.set(raw_key, &v, 10800); // 3-hour shared spatial severe cache
+                            cache.set(raw_key, &v, 21600); // 6-hour synoptic cache (30-min Severe loop refreshes zero-quota S3 HRRR/MRMS/REFS/SPC!)
                             v
                         }
                         Err(e) => {

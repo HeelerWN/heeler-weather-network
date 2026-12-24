@@ -1039,7 +1039,7 @@ async fn fetch_arkansas_ensemble_days_8_14(
             return cache.get_stale::<Value>(&key).ok_or(e);
         }
         match client.get(&url).timeout(Duration::from_secs(10)).send().await {
-            Ok(resp) => match rate_limit::check_response("open_meteo", resp, 600, 21_600) {
+            Ok(resp) => match rate_limit::check_response("open_meteo", resp, 600, 43_200) {
                 Ok(ok_resp) => {
                     let val = ok_resp.error_for_status()?.json::<Value>().await?;
                     cache.set(&key, &val, 21_600);
@@ -1271,7 +1271,7 @@ async fn fetch_statewide_snow_potential(
     };
 
     let raw_json: Value = match client.get(&url).timeout(Duration::from_secs(10)).send().await {
-        Ok(resp) => match rate_limit::check_response("open_meteo", resp, 600, 21_600) {
+        Ok(resp) => match rate_limit::check_response("open_meteo", resp, 600, 43_200) {
             Ok(ok_resp) => match ok_resp.error_for_status() {
                 Ok(r) => match r.json::<Value>().await {
                     Ok(v) => v,
@@ -1802,7 +1802,7 @@ async fn fetch_stratospheric_vortex_coupling(
         .send()
         .await
     {
-        Ok(r) => match rate_limit::check_response("open_meteo", r, 600, 21_600) {
+        Ok(r) => match rate_limit::check_response("open_meteo", r, 600, 43_200) {
             Ok(ok_r) => ok_r,
             Err(_) => return cache.get_stale::<TeleconnectionIndex>(cache_key),
         },
@@ -2235,7 +2235,7 @@ async fn fetch_synoptic_model_grid(
         return cache.get_stale::<Value>(cache_key).map(|v| (v, false));
     }
     match client.get(url).timeout(Duration::from_secs(12)).send().await {
-        Ok(resp) => match rate_limit::check_response("open_meteo", resp, 600, 21_600) {
+        Ok(resp) => match rate_limit::check_response("open_meteo", resp, 600, 43_200) {
             Ok(ok_resp) => match ok_resp.error_for_status() {
                 Ok(valid) => match valid.json::<Value>().await {
                     Ok(val) => {
@@ -3995,7 +3995,7 @@ async fn fetch_open_meteo_seasonal_model(
         model, forecast_days
     );
     match client.get(&url).timeout(Duration::from_secs(15)).send().await {
-        Ok(resp) => match rate_limit::check_response("open_meteo", resp, 600, 21600) {
+        Ok(resp) => match rate_limit::check_response("open_meteo", resp, 600, 43_200) {
             Ok(ok_r) => match ok_r.error_for_status() {
                 Ok(v) => match v.json::<Value>().await {
                     Ok(j) => {
