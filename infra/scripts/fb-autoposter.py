@@ -5757,24 +5757,37 @@ def build_weekend_post(force_preview: bool = False) -> tuple[str, Path, str] | N
     else:
         takeaways.append("Check your exact town hourly rain timing & live 2048px radar anytime at heelerwn.com.")
 
+    sat_low_hub = min(sat_days.items(), key=lambda kv: int(kv[1].get("precip_chance_pct") or 0))
+    sat_hi_hub = max(sat_days.items(), key=lambda kv: int(kv[1].get("precip_chance_pct") or 0))
+    sun_low_hub = min(sun_days.items(), key=lambda kv: int(kv[1].get("precip_chance_pct") or 0))
+    sun_hi_hub = max(sun_days.items(), key=lambda kv: int(kv[1].get("precip_chance_pct") or 0))
+    hub_names = {hid: name for hid, name, _, _ in REGIONAL_HUBS}
+    hub_regions = {
+        "little-rock-ar": "Central AR",
+        "beebe-ar": "Central AR",
+        "fayetteville-ar": "Northwest AR",
+        "harrison-ar": "North Central AR / Ozarks",
+        "jonesboro-ar": "Northeast AR",
+        "fort-smith-ar": "River Valley",
+        "russellville-ar": "River Valley",
+        "hot-springs-ar": "Ouachitas",
+        "pine-bluff-ar": "Southeast AR",
+        "texarkana-ar": "Southwest AR",
+        "el-dorado-ar": "South AR",
+    }
+
     facts_lines = [
         f"Weekend: Saturday, {sat_date.strftime('%B %-d')} & Sunday, {sun_date.strftime('%B %-d, %Y')} (Arkansas Statewide)",
-        f"Saturday Statewide: Highs {sat_stats['hi_min']}°–{sat_stats['hi_max']}°F / Lows {sat_stats['lo_min']}°–{sat_stats['lo_max']}°F, {sat_stats['cond']}, Peak Precip Odds {sat_stats['max_pop']}%",
-        f"Sunday Statewide: Highs {sun_stats['hi_min']}°–{sun_stats['hi_max']}°F / Lows {sun_stats['lo_min']}°–{sun_stats['lo_max']}°F, {sun_stats['cond']}, Peak Precip Odds {sun_stats['max_pop']}%",
+        f"Saturday Statewide: Highs {sat_stats['hi_min']}°–{sat_stats['hi_max']}°F / Lows {sat_stats['lo_min']}°–{sat_stats['lo_max']}°F, {sat_stats['cond']}, Rain Odds {int(sat_low_hub[1].get('precip_chance_pct') or 0)}% ({hub_names.get(sat_low_hub[0], '')}) to {int(sat_hi_hub[1].get('precip_chance_pct') or 0)}% ({hub_names.get(sat_hi_hub[0], '')})",
+        f"Sunday Statewide: Highs {sun_stats['hi_min']}°–{sun_stats['hi_max']}°F / Lows {sun_stats['lo_min']}°–{sun_stats['lo_max']}°F, {sun_stats['cond']}, Rain Odds {int(sun_low_hub[1].get('precip_chance_pct') or 0)}% ({hub_names.get(sun_low_hub[0], '')}) to {int(sun_hi_hub[1].get('precip_chance_pct') or 0)}% ({hub_names.get(sun_hi_hub[0], '')})",
         f"Weekend Severe Risk (0–5 scale): Official NWS SPC = {SPC_LABELS.get(best_spc, 'Level 0/5 — None')} | Heeler Model = {heeler_level_label(wknd_sev['hlr_lvl'], wknd_sev['hlr_sig'])}",
     ]
-    for hid, name in [
-        ("little-rock-ar", "Little Rock (Central AR)"),
-        ("fayetteville-ar", "Fayetteville (NW AR)"),
-        ("jonesboro-ar", "Jonesboro (NE AR)"),
-        ("fort-smith-ar", "Fort Smith (River Valley)"),
-        ("el-dorado-ar", "El Dorado (South AR)"),
-    ]:
+    for hid, name, _, _ in REGIONAL_HUBS:
         if hid in sat_days and hid in sun_days:
             s_hi = round((float(sat_days[hid]["high_min_f"]) + float(sat_days[hid].get("high_max_f", sat_days[hid]["high_min_f"]))) / 2.0)
             u_hi = round((float(sun_days[hid]["high_min_f"]) + float(sun_days[hid].get("high_max_f", sun_days[hid]["high_min_f"]))) / 2.0)
             facts_lines.append(
-                f"- {name}: Sat High {s_hi}°F ({sat_days[hid].get('precip_chance_pct', 0)}% precip) · Sun High {u_hi}°F ({sun_days[hid].get('precip_chance_pct', 0)}% precip)"
+                f"- {name} ({hub_regions.get(hid, 'AR')}): Sat High {s_hi}°F ({sat_days[hid].get('precip_chance_pct', 0)}% precip) · Sun High {u_hi}°F ({sun_days[hid].get('precip_chance_pct', 0)}% precip)"
             )
     facts_lines.append("Required link at end: https://heelerwn.com/")
 
