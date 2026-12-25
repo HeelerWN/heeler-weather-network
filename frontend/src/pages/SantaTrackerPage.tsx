@@ -260,8 +260,9 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [replayElapsedSec, setReplayElapsedSec] = useState<number | null>(null);
   const [replayPlaying, setReplayPlaying] = useState<boolean>(false);
-  const [followSanta, setFollowSanta] = useState<boolean>(false);
+  const [followSanta, setFollowSanta] = useState<boolean>(() => Date.now() >= getSantaTakeoffUtcMs());
   const fullWorldZoom = viewMode === 'phone' ? 1.25 : viewMode === 'tablet' ? 1.5 : 1.75;
+  const followZoom = viewMode === 'phone' ? 5 : 6;
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -269,6 +270,7 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
   const routeGroupRef = useRef<L.LayerGroup | null>(null);
   const trailGroupRef = useRef<L.LayerGroup | null>(null);
   const santaMarkerRef = useRef<L.Marker | null>(null);
+  const needsFollowZoomRef = useRef<boolean>(false);
 
   const inSeason = useMemo(() => isSantaTrackerSeason(new Date(nowMs)), [nowMs]);
   const takeoffUtcMs = useMemo(() => getSantaTakeoffUtcMs(new Date(nowMs)), [nowMs]);
@@ -288,12 +290,26 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
   const isReplaying = boundedReplaySec !== null;
 
   const santa = useMemo(() => computeSantaState(activeElapsedSec), [activeElapsedSec]);
+  const prevHasLaunchedRef = useRef<boolean>(hasLaunched);
+  const initialMapViewRef = useRef<{ center: [number, number]; zoom: number }>({
+    center: hasLaunched ? [santa.lat, santa.lon] : [25, 0],
+    zoom: hasLaunched ? followZoom : fullWorldZoom,
+  });
 
   // 1-second real-time clock tick
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
+
+  // Auto-zoom onto Santa the moment liftoff occurs while watching pre-launch countdown
+  useEffect(() => {
+    if (!prevHasLaunchedRef.current && hasLaunched) {
+      needsFollowZoomRef.current = true;
+      setFollowSanta(true);
+    }
+    prevHasLaunchedRef.current = hasLaunched;
+  }, [hasLaunched]);
 
   // Ensure replay cannot remain active before takeoff
   useEffect(() => {
@@ -323,12 +339,12 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
     return () => window.clearInterval(id);
   }, [replayPlaying, hasLaunched]);
 
-  // Initialize global Leaflet world map (100% FOSS OpenStreetMap) — starts zoomed out showing full world route
+  // Initialize global Leaflet map (100% FOSS OpenStreetMap) — opens zoomed in on Santa once launched
   useEffect(() => {
     if (!mapContainerRef.current || mapRef.current) return;
     const map = L.map(mapContainerRef.current, {
-      center: [25, 0],
-      zoom: fullWorldZoom,
+      center: initialMapViewRef.current.center,
+      zoom: initialMapViewRef.current.zoom,
       minZoom: 1,
       maxZoom: 11,
       zoomSnap: 0.25,
@@ -343,6 +359,9 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
     }).addTo(map);
     const routeGrp = L.layerGroup().addTo(map);
     const trailGrp = L.layerGroup().addTo(map);
+
+    // Release follow lock gracefully if the user manually drags the map
+    map.on('dragstart', () => setFollowSanta(false));
 
     mapRef.current = map;
     tileRef.current = tiles;
@@ -473,13 +492,19 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
     }
 
     if (followSanta) {
-      const targetZoom = Math.max(map.getZoom(), viewMode === 'phone' ? 3 : 4);
-      map.panTo([santa.lat, santa.lon], { animate: true, duration: 0.7 });
-      if (santa.phase === 'inflight' && map.getZoom() < 3) {
-        map.setZoom(targetZoom);
+      if (needsFollowZoomRef.current) {
+        needsFollowZoomRef.current = false;
+        const targetZoom = Math.max(map.getZoom(), followZoom);
+        map.setView([santa.lat, santa.lon], targetZoom, { animate: true, duration: 0.8 });
+      } else {
+        const crossingDateLine = Math.abs(map.getCenter().lng - santa.lon) > 180;
+        map.panTo([santa.lat, santa.lon], {
+          animate: !replayPlaying && !crossingDateLine,
+          duration: 0.7,
+        });
       }
     }
-  }, [santa, followSanta, viewMode]);
+  }, [santa, followSanta, followZoom, replayPlaying]);
 
   const mapHeight =
     viewMode === 'phone' ? 'h-[360px]' : viewMode === 'tablet' ? 'h-[450px]' : 'h-[540px]';
@@ -639,14 +664,21 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setFollowSanta((v) => !v)}
+              onClick={() => {
+                if (followSanta) {
+                  setFollowSanta(false);
+                } else {
+                  needsFollowZoomRef.current = true;
+                  setFollowSanta(true);
+                }
+              }}
               className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition cursor-pointer ${
                 followSanta
                   ? 'bg-rose-500/20 border-rose-500/50 text-rose-700 dark:text-rose-200'
-                  : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                  : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
               }`}
             >
-              {followSanta ? 'Following Sleigh' : 'Free Pan'}
+              {followSanta ? 'Following Santa' : 'Follow Santa'}
             </button>
             <button
               type="button"
