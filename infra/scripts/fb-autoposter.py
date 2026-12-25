@@ -6396,6 +6396,45 @@ def fb_publish_photo_post(
         raise RuntimeError(f"Meta Graph API HTTP {err.code}: {summary}") from err
 
 
+def _ping_indexnow_on_post(kind: str, message: str) -> None:
+    """Best-effort 4s IndexNow search-engine refresh for active severe alerts & forecast updates."""
+    try:
+        urls = ["https://heelerwn.com/", "https://heelerwn.com/rss.xml"]
+        if kind in ("alert", "severe", "overnight_severe"):
+            urls.append("https://heelerwn.com/severe")
+        elif kind == "winter":
+            urls.append("https://heelerwn.com/precip")
+        elif kind == "longrange":
+            urls.append("https://heelerwn.com/long-range")
+        seen = set(urls)
+        for m in re.finditer(r"\b([A-Za-z. ]{3,22})\s+County\b", message or ""):
+            cslug = re.sub(r"[^a-z0-9]+", "-", m.group(1).strip().lower()).strip("-")
+            if cslug:
+                u = f"https://heelerwn.com/county/{cslug}-county-ar"
+                if u not in seen:
+                    seen.add(u)
+                    urls.append(u)
+        payload = json.dumps(
+            {
+                "host": "heelerwn.com",
+                "key": "b7e4c9a2f1084d639e51a7c8203f6b4d",
+                "keyLocation": "https://heelerwn.com/b7e4c9a2f1084d639e51a7c8203f6b4d.txt",
+                "urlList": urls[:50],
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.indexnow.org/indexnow",
+            data=payload,
+            headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": "HeelerWeatherNetwork-IndexNow/1.0"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            if resp.status in (200, 202):
+                print(f"[fb-poster] IndexNow instant refresh OK ({len(urls)} URLs for {kind})")
+    except Exception:
+        pass
+
+
 def deliver(
     cfg: dict[str, str],
     state: dict[str, Any],
@@ -6417,6 +6456,7 @@ def deliver(
     res = fb_publish_photo_post(page_id, token, message, img_path, ver)
     post_id = res.get("post_id") or res.get("id") or "unknown"
     print(f"[fb-poster] Published {kind} post -> Meta post_id={post_id}")
+    _ping_indexnow_on_post(kind, message)
     state.setdefault("recent_posts", []).append(
         {
             "kind": kind,

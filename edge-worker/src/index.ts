@@ -682,6 +682,67 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
     },
   };
 
+  if (routeKey === "/severe") {
+    const meta = staticRoutes["/severe"];
+    const canonical = `${SITE_ORIGIN}/severe`;
+    return {
+      ...meta,
+      canonical,
+      jsonLd: {
+        "@context": "https://schema.org",
+        "@graph": [
+          ...websiteGraph,
+          {
+            "@type": "BreadcrumbList",
+            itemListElement: [
+              { "@type": "ListItem", position: 1, name: "Home", item: `${SITE_ORIGIN}/` },
+              { "@type": "ListItem", position: 2, name: meta.crumb, item: canonical },
+            ],
+          },
+          {
+            "@type": "WebPage",
+            "@id": `${canonical}#webpage`,
+            url: canonical,
+            name: meta.title,
+            description: meta.description,
+            isPartOf: { "@id": `${SITE_ORIGIN}/#website` },
+            inLanguage: "en-US",
+          },
+          {
+            "@type": "FAQPage",
+            "@id": `${canonical}#faq`,
+            mainEntity: [
+              {
+                "@type": "Question",
+                name: "How do I get free tornado and severe thunderstorm alerts for my Arkansas county?",
+                acceptedAnswer: {
+                  "@type": "Answer",
+                  text: "Open Heeler Weather Network (heelerwn.com) on your phone or desktop, tap Free Lock-Screen Severe Alerts, and select any of Arkansas's 75 counties. Alerts are 100% free with zero ads, zero tracking, and automatic Cloudflare Edge NWS failover.",
+                },
+              },
+              {
+                "@type": "Question",
+                name: "What do Arkansas severe weather risk levels 1 through 5 mean?",
+                acceptedAnswer: {
+                  "@type": "Answer",
+                  text: "Level 1/5 (Marginal) means isolated brief severe storms; Level 2/5 (Slight) means scattered severe storms possible; Level 3/5 (Enhanced) means numerous severe storms with damaging winds, large hail, or tornadoes; Level 4/5 (Moderate) and Level 5/5 (High) indicate widespread, dangerous severe weather and strong tornado potential.",
+                },
+              },
+              {
+                "@type": "Question",
+                name: "How far ahead can I track severe weather in Arkansas on Heeler Weather Network?",
+                acceptedAnswer: {
+                  "@type": "Answer",
+                  text: "Heeler Weather Network tracks severe thunderstorm, tornado, hail, and damaging wind risk across all 75 Arkansas counties from Day 1 through Day 8, pairing Official NOAA SPC outlooks side-by-side with Heeler's independent Arkansas Severe ML model and 3 km NOAA REFS supercell rotation swaths.",
+                },
+              },
+            ],
+          },
+        ],
+      },
+    };
+  }
+
   if (routeKey === "/learn") {
     const meta = staticRoutes["/learn"];
     const canonical = `${SITE_ORIGIN}/learn`;
@@ -1022,9 +1083,17 @@ async function enrichCitySeoFromEdgeCache(
       weeklyHtml = `<section aria-label="7-Day Forecast Summary" style="margin:10px 0 12px;font-size:0.84rem;color:#cbd5e1;"><strong style="color:#f8fafc;">Live Conditions &amp; 7-Day Outlook:</strong> ${escapeHtml(liveSnippet)}<ul style="margin:6px 0 0 18px;padding:0;line-height:1.5;">${items.join("")}</ul></section>`;
     }
 
+    const shortCond = cond.split("/")[0].trim().slice(0, 18);
+    const liveTitle = meta.geoPlace
+      ? `${meta.geoPlace.replace(/, Arkansas$/i, ", AR")} Weather: ${curT}°F ${shortCond} · Radar | HeelerWN`
+      : meta.title;
+    const rawDesc = `${liveSnippet} Free 7-day forecast, 2048px NEXRAD dual radar & county alerts — zero ads.`;
+    const crispDesc = rawDesc.length <= 165 ? rawDesc : `${rawDesc.slice(0, 162).replace(/\s+\S*$/, "")}...`;
+
     return {
       ...meta,
-      description: `${liveSnippet} ${meta.description}`.slice(0, 300),
+      title: liveTitle,
+      description: crispDesc,
       intro: `${liveSnippet} ${meta.intro}`,
       extraBodyHtml: `${weeklyHtml}${meta.extraBodyHtml || ""}`,
     };

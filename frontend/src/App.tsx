@@ -84,6 +84,7 @@ const AboutPage = lazyWithRetry(() => import('./pages/AboutPage').then((m) => ({
 const LearnPage = lazyWithRetry(() => import('./pages/LearnPage').then((m) => ({ default: m.LearnPage })));
 const FeedbackPage = lazyWithRetry(() => import('./pages/FeedbackPage').then((m) => ({ default: m.FeedbackPage })));
 const SantaTrackerPage = lazyWithRetry(() => import('./pages/SantaTrackerPage').then((m) => ({ default: m.SantaTrackerPage })));
+const CountiesPage = lazyWithRetry(() => import('./pages/CountiesPage').then((m) => ({ default: m.CountiesPage })));
 import type {
   AboutResponse,
   AirQualityResponse,
@@ -103,7 +104,7 @@ import type {
   WildfireResponse,
 } from './types';
 
-type TabId = 'home' | 'precip' | 'severe' | 'longrange' | 'drought' | 'wildfire' | 'spaceweather' | 'about' | 'learn' | 'feedback' | 'santa';
+type TabId = 'home' | 'precip' | 'severe' | 'longrange' | 'drought' | 'wildfire' | 'spaceweather' | 'counties' | 'about' | 'learn' | 'feedback' | 'santa';
 
 type SavedLocation =
   | { kind: 'hub'; hubId: string }
@@ -181,6 +182,7 @@ const PATH_TO_TAB: Record<string, TabId> = {
   '/space-weather': 'spaceweather',
   '/spaceweather': 'spaceweather',
   '/aurora': 'spaceweather',
+  '/counties': 'counties',
   '/about': 'about',
   '/learn': 'learn',
   '/feedback': 'feedback',
@@ -196,6 +198,7 @@ const TAB_TO_PATH: Record<TabId, string> = {
   drought: '/drought',
   wildfire: '/wildfire',
   spaceweather: '/space-weather',
+  counties: '/counties',
   about: '/about',
   learn: '/learn',
   feedback: '/feedback',
@@ -371,6 +374,7 @@ export function App() {
         spTab === 'drought' ||
         spTab === 'wildfire' ||
         spTab === 'spaceweather' ||
+        spTab === 'counties' ||
         spTab === 'about' ||
         spTab === 'learn' ||
         spTab === 'feedback' ||
@@ -846,12 +850,36 @@ export function App() {
       drought: 'Arkansas Drought Monitor Map (USDM D0–D4) | Heeler Weather Network',
       wildfire: 'Arkansas Wildfire Danger & 75-County Burn Ban Map | Heeler Weather Network',
       spaceweather: 'Arkansas Space Weather, Aurora, Moon Phases & Meteor Showers | Heeler Weather Network',
+      counties: 'All 75 Arkansas Counties Weather Forecasts, Radar & Alerts | Heeler Weather Network',
       about: 'About Heeler Weather Network — Custom Arkansas AI Weather Models & Free Alerts',
       learn: 'Arkansas Weather & Dual-Pol NEXRAD Radar Learning Guide | Heeler Weather Network',
       feedback: 'Feedback & Suggestions | Heeler Weather Network',
       santa: 'Worldwide Santa Tracker (Dec 23–26) | Heeler Weather Network',
     };
+    const descByTab: Record<TabId, string> = {
+      home:
+        nextPath.startsWith('/county/') && countyTitleName
+          ? `Live ${countyTitleName} County, AR weather forecast, 2048px NEXRAD dual radar, 7-day outlook, barometric pressure & free county severe alerts.`
+          : nextPath.startsWith('/weather/')
+          ? `Live ${locName} weather forecast, 2048px NEXRAD dual radar, hourly & 7-day outlook, barometric pressure & free county severe alerts.`
+          : 'Independent 100% free & zero-tracker Arkansas weather across all 75 counties: 10-model blends, 7 custom AI models, 2048px NEXRAD dual radar & free county alerts.',
+      precip: 'Arkansas multi-model rainfall, snowfall, freezing rain & ice forecasts with WPC ERO/WSSI and live Arkansas river flood gauges.',
+      severe: 'Arkansas Days 1–8 severe thunderstorm, tornado, hail & wind probabilities alongside official NOAA SPC outlooks and 3 km REFS.',
+      longrange: 'Arkansas 6–10 day, 8–14 day, 1-month and 3-month seasonal temperature & precipitation forecasts compared with Official NOAA CPC.',
+      drought: 'Official U.S. Drought Monitor (USDM D0–D4) interactive map across all 75 Arkansas counties and border buffer.',
+      wildfire: 'Live Arkansas 75-county burn ban & wildfire danger map, SPC Fire Weather outlooks, GOES-19 thermal hotspots & AirNow smoke AQI.',
+      spaceweather: 'Plain-English Arkansas aurora & geomagnetic storm alerts, interactive star dome, Moon phase calendar & meteor shower forecast.',
+      counties: 'Browse live 10-model AI weather forecasts, 2048px NEXRAD dual radar, and free severe weather alerts for all 75 Arkansas counties.',
+      about: 'Independent 100% free, zero-tracker Arkansas weather powered by 10 models, 7 custom Arkansas AI models & 143+ live weather sensors.',
+      learn: 'Plain-English guide to reading NEXRAD dual-pol radar, GOES-19 satellite, severe storm ingredients & multi-model forecasting in Arkansas.',
+      feedback: 'Send forecast reports, accuracy observations, or feature ideas directly to Heeler Weather Network.',
+      santa: 'Track Santa live worldwide on Christmas Eve with Arkansas arrival countdown and live sleigh flight weather.',
+    };
     document.title = titleByTab[activeTab] || titleByTab.home;
+    const descEl = document.querySelector('meta[name="description"]');
+    if (descEl) {
+      descEl.setAttribute('content', descByTab[activeTab] || descByTab.home);
+    }
     const canonEl = document.querySelector('link[rel="canonical"]');
     if (canonEl) {
       canonEl.setAttribute('href', `https://heelerwn.com${nextPath}`);
@@ -2427,6 +2455,36 @@ export function App() {
               />
             )}
 
+            {activeTab === 'counties' && (
+              <CountiesPage
+                viewMode={effectiveViewMode}
+                onSelectCounty={(countySlug) => {
+                  const baseCounty = countySlug.replace(/-county-ar$/i, '');
+                  if (typeof window !== 'undefined' && !isDesktopApp) {
+                    window.history.replaceState(null, '', `/county/${countySlug}`);
+                  }
+                  loadArkansasPlaces().then((places) => {
+                    const place = resolveCountyPlaceIn(places, baseCounty);
+                    const normalizedHub = place?.hubId ? normalizePrimaryHubSlug(place.hubId) : null;
+                    if (normalizedHub) {
+                      setCustomCoords(null);
+                      setSelectedLoc(normalizedHub);
+                    } else if (place) {
+                      setCustomCoords({
+                        lat: place.lat,
+                        lon: place.lon,
+                        label: place.name,
+                        county: place.county,
+                        state: place.state,
+                      });
+                    }
+                    setActiveTab('home');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  });
+                }}
+              />
+            )}
+
             {activeTab === 'about' && (
               <AboutPage
                 data={aboutData}
@@ -2450,26 +2508,110 @@ export function App() {
         )}
       </main>
 
-      {/* Footer */}
-      <footer className="border-t border-[#e2dcd0] dark:border-[#2b2e35] py-4 px-4 text-xs text-[#6d665b] dark:text-[#98938a]">
-        <div className={`${shellMaxWidth} mx-auto flex flex-wrap items-center justify-between gap-2`}>
-          <span>
-            Heeler Weather Network · 100% Free &amp; Ad-Free Arkansas Weather Desk
-          </span>
-          <div className="flex flex-wrap items-center gap-3">
-            {!isTauriDesktop() && (
-              <button
-                type="button"
-                onClick={handleOpenAlertsSignup}
-                className="inline-flex items-center gap-1 font-semibold text-[#2c6e91] dark:text-[#82b8d9] hover:underline cursor-pointer"
-              >
-                <BellRing className="w-3.5 h-3.5" />
-                Free Lock-Screen Severe Alerts
-              </button>
-            )}
+      {/* Footer with semantic crawlable links for users, search engines & all 75 Arkansas counties */}
+      <footer className="border-t border-[#e2dcd0] dark:border-[#2b2e35] py-5 px-4 text-xs text-[#6d665b] dark:text-[#98938a]">
+        <div className={`${shellMaxWidth} mx-auto space-y-3`}>
+          {!isTauriDesktop() && (
+            <div className="space-y-2 pb-3 border-b border-[#e2dcd0]/70 dark:border-[#2b2e35]/80">
+              <nav aria-label="Forecast Sections" className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5">
+                <span className="font-semibold text-[#474239] dark:text-[#c7c2b8]">Explore:</span>
+                {(
+                  [
+                    ['/counties', 'counties', 'All 75 Arkansas Counties'],
+                    ['/severe', 'severe', 'Severe Weather (Days 1–8)'],
+                    ['/precip', 'precip', 'Rain, Snow & River Flood'],
+                    ['/long-range', 'longrange', 'Long-Range & Seasonal'],
+                    ['/wildfire', 'wildfire', 'Wildfire & Burn Bans'],
+                    ['/drought', 'drought', 'Drought Monitor'],
+                    ['/space-weather', 'spaceweather', 'Space Weather & Aurora'],
+                    ['/learn', 'learn', 'Meteorology FAQ'],
+                    ['/about', 'about', 'About & Verification'],
+                  ] as const
+                ).map(([href, tabKey, label]) => (
+                  <a
+                    key={href}
+                    href={href}
+                    onClick={(e) => {
+                      if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                        e.preventDefault();
+                        setActiveTab(tabKey);
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }
+                    }}
+                    className="text-[#2c6e91] dark:text-[#82b8d9] hover:underline"
+                  >
+                    {label}
+                  </a>
+                ))}
+                <a href="/rss.xml" className="text-[#2c6e91] dark:text-[#82b8d9] hover:underline">
+                  RSS Alerts Feed
+                </a>
+              </nav>
+              <nav aria-label="Arkansas City Weather" className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+                <span className="font-semibold text-[#474239] dark:text-[#c7c2b8]">Arkansas Cities:</span>
+                {(
+                  [
+                    ['little-rock-ar', 'Little Rock'],
+                    ['fayetteville-ar', 'Fayetteville'],
+                    ['fort-smith-ar', 'Fort Smith'],
+                    ['jonesboro-ar', 'Jonesboro'],
+                    ['conway-ar', 'Conway'],
+                    ['bentonville-ar', 'Bentonville'],
+                    ['rogers-ar', 'Rogers'],
+                    ['springdale-ar', 'Springdale'],
+                    ['hot-springs-ar', 'Hot Springs'],
+                    ['pine-bluff-ar', 'Pine Bluff'],
+                    ['texarkana-ar', 'Texarkana'],
+                    ['el-dorado-ar', 'El Dorado'],
+                    ['searcy-ar', 'Searcy'],
+                    ['beebe-ar', 'Beebe'],
+                    ['cabot-ar', 'Cabot'],
+                    ['benton-ar', 'Benton'],
+                    ['russellville-ar', 'Russellville'],
+                    ['harrison-ar', 'Harrison'],
+                    ['mountain-home-ar', 'Mountain Home'],
+                    ['batesville-ar', 'Batesville'],
+                  ] as const
+                ).map(([slug, label]) => (
+                  <a
+                    key={slug}
+                    href={`/weather/${slug}`}
+                    onClick={(e) => {
+                      if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                        e.preventDefault();
+                        setCustomCoords(null);
+                        setSelectedLoc(slug);
+                        setActiveTab('home');
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }
+                    }}
+                    className="hover:text-[#2c6e91] dark:hover:text-[#82b8d9] hover:underline"
+                  >
+                    {label}
+                  </a>
+                ))}
+              </nav>
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span>
-              Independent forecast guidance — always follow official NWS warnings for life-safety actions.
+              Heeler Weather Network · 100% Free &amp; Ad-Free Arkansas Weather Desk
             </span>
+            <div className="flex flex-wrap items-center gap-3">
+              {!isTauriDesktop() && (
+                <button
+                  type="button"
+                  onClick={handleOpenAlertsSignup}
+                  className="inline-flex items-center gap-1 font-semibold text-[#2c6e91] dark:text-[#82b8d9] hover:underline cursor-pointer"
+                >
+                  <BellRing className="w-3.5 h-3.5" />
+                  Free Lock-Screen Severe Alerts
+                </button>
+              )}
+              <span>
+                Independent forecast guidance — always follow official NWS warnings for life-safety actions.
+              </span>
+            </div>
           </div>
         </div>
       </footer>
