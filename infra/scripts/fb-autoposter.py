@@ -14,10 +14,11 @@ Post types (all automatic with smart anti-spam cooldowns):
   2. severe           — Severe weather outlook (SPC Day 1–3 Slight+, Heeler 2/5+ or Sig, or Days 4–8)
   3. overnight_severe — Dedicated evening bedtime severe briefing (~7:00–9:30 PM CT on active nights)
   4. winter           — Arkansas snow, freezing rain / glaze ice & NOAA WSSI winter weather outlook
-  5. holiday          — Night-before Arkansas Holiday Outlook (~5:30–8:30 PM CT before major holidays)
-  6. alert            — High-impact NWS alerts (Tornado/PDS Watch, Tornado Warning,
+  5. holiday          — Night-before Arkansas Holiday Outlook (~5:30–8:30 PM CT before major US holidays)
+  6. weekend          — Friday afternoon Arkansas Weekend Outlook (~3:30–5:30 PM CT Fridays for Sat & Sun)
+  7. alert            — High-impact NWS alerts (Tornado/PDS Watch, Tornado Warning,
                         Destructive/Considerable SVR, Flash Flood Emergency, Ice/Winter Storm)
-  7. longrange        — Days 6–10 & 8–14 CPC-matched pattern shifts, holidays & winter snow potential
+  8. longrange        — Days 6–10 & 8–14 CPC-matched pattern shifts, holidays & winter snow potential
 """
 
 from __future__ import annotations
@@ -342,6 +343,8 @@ def load_state() -> dict[str, Any]:
         "last_winter_sig": "",
         "last_holiday_date": "",
         "last_holiday_ts": 0,
+        "last_weekend_sat_date": "",
+        "last_weekend_ts": 0,
         "last_longrange_ts": 0,
         "last_longrange_snow_pct": 0,
         "posted_alert_ids": {},
@@ -4592,7 +4595,7 @@ FB_SYSTEM_PROMPT = (
     "4) Use plain English — NEVER dump raw meteorology codes like MRGL, SLGT, ENH, MDT, CIG1, HSLC, UH>75, CAPE J/kg, kt, NEXRAD, or unexplained PDS. "
     "5) On severe outlooks, frame risk on the 0–5 scale (e.g., Level 2/5 Slight Risk), clearly separate Official NWS SPC from our Heeler model (including Heeler Sig stronger-storm zones when active), and note that severe percentages mean the chance within 25 miles. "
     "6) On warnings, say 'NOAA Weather Radio' and official National Weather Service warnings (never misspell), and put shelter action first. "
-    "7) Always end with the exact heelerwn.com link provided. "
+    "7) Always end with the exact heelerwn.com link provided (do not add hashtags — the publisher appends standardized Arkansas tags automatically). "
     "8) NEVER mention features we do not offer (such as video updates, livestreams, podcasts, or TV broadcasts) and NEVER output internal build tags like 'Severe ML v4' or 'ML-MOS' — simply call it 'Heeler Model'."
 )
 
@@ -5431,6 +5434,383 @@ def build_holiday_post(
     return ai_text, img_path, target_iso, holiday["name"]
 
 
+# ---------------------------------------------------------------------------
+# Friday Afternoon Arkansas Weekend Outlook (Saturday & Sunday Briefing)
+# ---------------------------------------------------------------------------
+def _fetch_day_severe_summary(day_num: int) -> dict[str, Any]:
+    """Fetch statewide max Official NWS SPC & Heeler Model severe risk for outlook day 2 or 3."""
+    out = {"spc_cat": "NONE", "hlr_lvl": 0, "hlr_sig": 0, "peak_gust_mph": 0}
+    try:
+        d_resp = http_get_json(f"{API_BASE}/api/severe?day={day_num}", 25)
+        ar_pts = [p for p in (d_resp.get("points") or []) if p.get("in_arkansas", True)]
+        for p in ar_pts:
+            cat = str(p.get("spc_category") or "NONE").upper()
+            if SPC_RANK.get(cat, 0) > SPC_RANK.get(out["spc_cat"], 0):
+                out["spc_cat"] = cat
+            hlr_l = max(
+                int(p.get("tornado_intensity") or 0),
+                int(p.get("wind_intensity") or 0),
+                int(p.get("hail_intensity") or 0),
+            )
+            hlr_s = max(
+                int(p.get("tornado_sig") or 0),
+                int(p.get("wind_sig") or 0),
+                int(p.get("hail_sig") or 0),
+            )
+            if hlr_l > out["hlr_lvl"]:
+                out["hlr_lvl"] = hlr_l
+            if hlr_s > out["hlr_sig"]:
+                out["hlr_sig"] = hlr_s
+        se = d_resp.get("storm_environment") or {}
+        out["peak_gust_mph"] = int(round(float(se.get("peak_gust_mph") or 0)))
+    except Exception as exc:
+        print(f"[fb-poster] weekend Day {day_num} severe check failed: {exc}", file=sys.stderr)
+    return out
+
+
+def render_weekend_graphic(
+    sat_days: dict[str, dict[str, Any]],
+    sun_days: dict[str, dict[str, Any]],
+    sat_date: dt.date,
+    sun_date: dt.date,
+    sat_stats: dict[str, Any],
+    sun_stats: dict[str, Any],
+    wknd_sev: dict[str, Any],
+    takeaways: list[str],
+    out_path: Path,
+) -> Path:
+    canvas = Image.new("RGBA", (1200, 750), (10, 15, 28, 255))
+    sat_lbl = sat_date.strftime("%b %-d")
+    sun_lbl = sun_date.strftime("%b %-d")
+    draw_header_footer(
+        canvas,
+        badge_text="ARKANSAS WEEKEND OUTLOOK",
+        badge_color=(29, 78, 216),
+        title=f"Weekend Forecast — Sat {sat_lbl} & Sun {sun_lbl}",
+        subtitle="Statewide Saturday & Sunday Briefing · 10 Weather Models · 7 Custom Arkansas AI Models",
+        footer_right="heelerwn.com",
+    )
+
+    map_box = (32, 128, 756, 694)
+    d_bg = ImageDraw.Draw(canvas)
+    d_bg.rounded_rectangle((30, 126, 758, 696), radius=18, fill=(14, 20, 29, 255), outline=(59, 130, 246, 215), width=2)
+    proj = draw_arkansas_base(canvas, map_box, round_bottom=True, radius=16, monochrome=False)
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+
+    plot_hubs = [
+        ("fayetteville-ar", "Fayetteville", 36.0626, -94.1574, -4, -26),
+        ("harrison-ar", "Harrison", 36.2298, -93.1077, 14, 28),
+        ("jonesboro-ar", "Jonesboro", 35.8423, -90.7043, -4, -26),
+        ("fort-smith-ar", "Fort Smith", 35.3859, -94.3985, -8, 28),
+        ("russellville-ar", "Russellville", 35.2784, -93.1338, 2, -28),
+        ("beebe-ar", "Beebe", 35.0726, -91.8915, 38, -24),
+        ("little-rock-ar", "Little Rock", 34.7465, -92.2896, 12, 26),
+        ("hot-springs-ar", "Hot Springs", 34.5037, -93.0552, -32, 28),
+        ("pine-bluff-ar", "Pine Bluff", 34.2284, -92.0032, 34, 26),
+        ("texarkana-ar", "Texarkana", 33.4418, -94.0377, 18, -26),
+        ("el-dorado-ar", "El Dorado", 33.2076, -92.6663, 24, -26),
+    ]
+    for hid, name, lat, lon, dx, dy in plot_hubs:
+        s_d = sat_days.get(hid)
+        u_d = sun_days.get(hid)
+        if not s_d or not u_d:
+            continue
+        sat_hi = round((float(s_d["high_min_f"]) + float(s_d.get("high_max_f", s_d["high_min_f"]))) / 2.0)
+        sun_hi = round((float(u_d["high_min_f"]) + float(u_d.get("high_max_f", u_d["high_min_f"]))) / 2.0)
+        px, py = proj.pt(lon, lat)
+        avg_hi = (sat_hi + sun_hi) / 2.0
+        color = (251, 191, 36) if avg_hi >= 72 else ((56, 189, 248) if avg_hi <= 48 else (248, 250, 252))
+        od.line([(px, py), (px + dx, py + dy)], fill=(148, 163, 184, 165), width=2)
+        od.ellipse((px - 4.5, py - 4.5, px + 4.5, py + 4.5), fill=(15, 23, 42, 245), outline=(255, 255, 255, 250), width=2)
+        draw_city_pill(
+            od,
+            px + dx,
+            py + dy,
+            name,
+            f"{sat_hi}° / {sun_hi}°",
+            pill_bg=(11, 17, 29, 238),
+            val_color=color,
+            border_color=(56, 189, 248, 225),
+        )
+
+    # Bottom-left clear legend tag in open corner
+    f_tag = load_font(12, bold=True)
+    tag_txt = "Weekend Highs: Sat / Sun (°F)"
+    tb = od.textbbox((0, 0), tag_txt, font=f_tag)
+    od.rounded_rectangle((46, 656, 46 + (tb[2] - tb[0]) + 22, 682), radius=8, fill=(10, 16, 28, 228), outline=(56, 189, 248, 225), width=1)
+    od.text((57, 662), tag_txt, fill=(125, 211, 252, 255), font=f_tag)
+
+    draw_map_attribution(od, map_box)
+    composite_clipped(canvas, overlay, map_box, radius=16, round_bottom=True)
+
+    # Right Weekend Broadcast Panel
+    d = ImageDraw.Draw(canvas)
+    d.rounded_rectangle((774, 128, 1168, 694), radius=18, fill=(16, 23, 37), outline=(59, 130, 246), width=2)
+    d.line([(798, 130), (1144, 130)], fill=(56, 189, 248), width=3)
+
+    f_hdr = load_font(13, bold=True)
+    f_hi = load_font(22, bold=True)
+    f_lo = load_font(15, bold=True)
+    f_meta = load_font(13, bold=False)
+    f_badge = load_font(12, bold=True)
+    f_small = load_font(14, bold=False)
+
+    def _draw_day_card(y0: int, day_title: str, stats: dict[str, Any]) -> None:
+        d.rounded_rectangle((794, y0, 1148, y0 + 106), radius=12, fill=(22, 32, 50), outline=(58, 78, 110), width=1)
+        d.text((808, y0 + 10), day_title, fill=(125, 211, 252), font=f_hdr)
+        pop = int(stats["max_pop"])
+        pt_word = stats.get("precip_word", "RAIN")
+        if pop >= 50:
+            p_bg, p_txt = (30, 64, 175), f"{pop}% {pt_word}"
+        elif pop >= 20:
+            p_bg, p_txt = (14, 116, 144), f"{pop}% {pt_word}"
+        else:
+            p_bg, p_txt = (20, 83, 45), f"{pop}% DRY"
+        pb = d.textbbox((0, 0), p_txt, font=f_badge)
+        pw = (pb[2] - pb[0]) + 18
+        d.rounded_rectangle((1136 - pw, y0 + 8, 1136, y0 + 30), radius=7, fill=p_bg)
+        d.text((1136 - pw + 9, y0 + 12), p_txt, fill=(248, 250, 252), font=f_badge)
+
+        hi_str = f"Highs {stats['hi_min']}°–{stats['hi_max']}°F" if stats["hi_min"] != stats["hi_max"] else f"Highs {stats['hi_min']}°F"
+        lo_str = f"Lows {stats['lo_min']}°–{stats['lo_max']}°F" if stats["lo_min"] != stats["lo_max"] else f"Lows {stats['lo_min']}°F"
+        d.text((808, y0 + 34), hi_str, fill=(251, 191, 36), font=f_hi)
+        d.text((808, y0 + 62), lo_str, fill=(186, 230, 253), font=f_lo)
+        sky_line = fit_single_line(d, f"Sky: {stats['cond']} · Sunrise {stats['sunrise']} / Sunset {stats['sunset']}", f_meta, 326)
+        d.text((808, y0 + 83), sky_line, fill=(180, 196, 218), font=f_meta)
+
+    _draw_day_card(146, f"SATURDAY · {sat_date.strftime('%B %-d').upper()}", sat_stats)
+    _draw_day_card(264, f"SUNDAY · {sun_date.strftime('%B %-d').upper()}", sun_stats)
+
+    # Weekend Safety / Severe Status Chip
+    spc_cat = str(wknd_sev.get("spc_cat") or "NONE").upper()
+    spc_r = SPC_RANK.get(spc_cat, 0)
+    hlr_l = int(wknd_sev.get("hlr_lvl") or 0)
+    hlr_s = int(wknd_sev.get("hlr_sig") or 0)
+    max_wknd_pop = max(int(sat_stats["max_pop"]), int(sun_stats["max_pop"]))
+    min_wknd_lo = min(int(sat_stats["lo_min"]), int(sun_stats["lo_min"]))
+    max_wknd_hi = max(int(sat_stats["hi_max"]), int(sun_stats["hi_max"]))
+    has_winter = sat_stats.get("has_winter") or sun_stats.get("has_winter")
+    if spc_r > 0 or hlr_l > 0:
+        chip_bg = (153, 27, 27) if (max(spc_r, hlr_l) >= 2 or hlr_s >= 1) else (146, 64, 14)
+        nws_part = f"NWS {SPC_SHORT_LABELS.get(spc_cat, '0/5')}" if spc_r > 0 else "NWS 0/5"
+        hlr_part = f"Heeler {heeler_level_label(hlr_l, hlr_s, short=True)}"
+        chip_txt = f"WEEKEND SEVERE: {nws_part} · {hlr_part}".upper()
+    elif has_winter and max_wknd_pop >= 20:
+        chip_bg = (30, 64, 175)
+        chip_txt = "WINTER PRECIP POSSIBLE THIS WEEKEND"
+    elif max_wknd_pop >= 45:
+        chip_bg = (14, 116, 144)
+        chip_txt = "NO SEVERE (0/5) · KEEP AN UMBRELLA HANDY"
+    elif min_wknd_lo <= 32:
+        chip_bg = (22, 78, 99)
+        chip_txt = "NO SEVERE (0/5) · CHILLY FREEZING NIGHTS"
+    elif max_wknd_hi >= 92:
+        chip_bg = (146, 64, 14)
+        chip_txt = "NO SEVERE (0/5) · SUMMER HEAT CAUTION"
+    else:
+        chip_bg = (20, 83, 45)
+        chip_txt = "WEEKEND SEVERE RISK: NONE EXPECTED (0/5)"
+
+    f_chip = load_font(12, bold=True)
+    d.rounded_rectangle((794, 384, 1148, 418), radius=10, fill=chip_bg)
+    d.text((806, 394), fit_single_line(d, chip_txt, f_chip, 328), fill=(248, 250, 252), font=f_chip)
+
+    # Weekend Planning Takeaways
+    d.text((794, 436), "WEEKEND PLANNING TAKEAWAYS", fill=(125, 211, 252), font=load_font(13, bold=True))
+    y_txt = 462
+    for bullet in takeaways[:3]:
+        lines = wrap_text(d, f"• {clean_glyphs(bullet)}", f_small, 352, max_lines=3)
+        for ln in lines:
+            if y_txt > 664:
+                break
+            d.text((794, y_txt), ln, fill=(214, 224, 238), font=f_small)
+            y_txt += 20
+        y_txt += 8
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(out_path, "PNG", optimize=True)
+    return out_path
+
+
+def build_weekend_post(force_preview: bool = False) -> tuple[str, Path, str] | None:
+    """Build Friday afternoon Arkansas Weekend Outlook (Saturday & Sunday) post + graphic."""
+    now_ct = dt.datetime.now(CT)
+    days_until_sat = (5 - now_ct.weekday()) % 7
+    if days_until_sat == 0 and not force_preview:
+        return None
+    if days_until_sat == 0:
+        days_until_sat = 7
+    sat_date = (now_ct + dt.timedelta(days=days_until_sat)).date()
+    sun_date = sat_date + dt.timedelta(days=1)
+    sat_iso = sat_date.isoformat()
+    sun_iso = sun_date.isoformat()
+
+    def _fetch_hub(hid: str) -> dict[str, Any]:
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                return http_get_json(f"{API_BASE}/api/home?location={hid}", 50)
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(1.0)
+        assert last_exc is not None
+        raise last_exc
+
+    hub_data: dict[str, dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        futs = {ex.submit(_fetch_hub, hid): hid for hid, _, _, _ in REGIONAL_HUBS}
+        for fut, hid in futs.items():
+            try:
+                hub_data[hid] = fut.result()
+            except Exception as exc:
+                print(f"[fb-poster] weekend hub {hid} fetch failed: {exc}", file=sys.stderr)
+
+    if not hub_data:
+        raise RuntimeError("No local /api/home hub data available for weekend outlook")
+
+    sat_days: dict[str, dict[str, Any]] = {}
+    sun_days: dict[str, dict[str, Any]] = {}
+    for hid, _, _, _ in REGIONAL_HUBS:
+        h = hub_data.get(hid)
+        if not h:
+            continue
+        weekly = h.get("weekly") or []
+        sd = next((d for d in weekly if str(d.get("date") or "") == sat_iso), None)
+        ud = next((d for d in weekly if str(d.get("date") or "") == sun_iso), None)
+        if sd and sd.get("high_min_f") is not None and sd.get("low_min_f") is not None:
+            sat_days[hid] = sd
+        if ud and ud.get("high_min_f") is not None and ud.get("low_min_f") is not None:
+            sun_days[hid] = ud
+
+    if len(sat_days) < 7 or len(sun_days) < 7:
+        raise RuntimeError(
+            f"Insufficient fresh weekend hub forecasts for {sat_iso}/{sun_iso} ({len(sat_days)}/{len(sun_days)})"
+        )
+
+    def _agg_day(days_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        his, los, pops = [], [], []
+        ptypes: set[str] = set()
+        for dv in days_map.values():
+            his.append(round((float(dv["high_min_f"]) + float(dv.get("high_max_f", dv["high_min_f"]))) / 2.0))
+            los.append(round((float(dv["low_min_f"]) + float(dv.get("low_max_f", dv["low_min_f"]))) / 2.0))
+            pops.append(int(dv.get("precip_chance_pct") or 0))
+            pt = str(dv.get("precip_type") or "None").strip()
+            if pt and pt.lower() != "none":
+                ptypes.add(pt)
+        lr_d = days_map.get("little-rock-ar") or next(iter(days_map.values()))
+        max_p = max(pops) if pops else 0
+        wettest = max(days_map.values(), key=lambda x: int(x.get("precip_chance_pct") or 0), default=lr_d)
+        cond = (wettest.get("condition") if max_p >= 45 else lr_d.get("condition")) or "Partly Cloudy"
+        has_w = any(any(w in pt.lower() for w in ("snow", "ice", "freez", "sleet")) for pt in ptypes)
+        p_word = "WINTER" if has_w else "RAIN"
+        return {
+            "hi_min": min(his),
+            "hi_max": max(his),
+            "lo_min": min(los),
+            "lo_max": max(los),
+            "max_pop": max_p,
+            "cond": str(cond),
+            "sunrise": str(lr_d.get("sunrise") or "--"),
+            "sunset": str(lr_d.get("sunset") or "--"),
+            "has_winter": has_w,
+            "precip_word": p_word,
+        }
+
+    sat_stats = _agg_day(sat_days)
+    sun_stats = _agg_day(sun_days)
+
+    d2 = _fetch_day_severe_summary(2)
+    d3 = _fetch_day_severe_summary(3)
+    best_spc = d2["spc_cat"] if SPC_RANK.get(d2["spc_cat"], 0) >= SPC_RANK.get(d3["spc_cat"], 0) else d3["spc_cat"]
+    wknd_sev = {
+        "spc_cat": best_spc,
+        "hlr_lvl": max(d2["hlr_lvl"], d3["hlr_lvl"]),
+        "hlr_sig": max(d2["hlr_sig"], d3["hlr_sig"]),
+    }
+
+    # Build crisp grounded graphic takeaways
+    takeaways: list[str] = []
+    min_pop = min(sat_stats["max_pop"], sun_stats["max_pop"])
+    max_pop = max(sat_stats["max_pop"], sun_stats["max_pop"])
+    if abs(sat_stats["max_pop"] - sun_stats["max_pop"]) >= 15 and min_pop <= 35:
+        drier = "Sunday" if sun_stats["max_pop"] < sat_stats["max_pop"] else "Saturday"
+        wetter = "Saturday" if drier == "Sunday" else "Sunday"
+        takeaways.append(f"{drier} trends drier ({min_pop}% precip) while {wetter} carries higher rain odds (up to {max_pop}%).")
+    elif max_pop >= 40:
+        peak_day = "Sunday" if sun_stats["max_pop"] > sat_stats["max_pop"] else "Saturday"
+        takeaways.append(f"Rain possible both days (Sat up to {sat_stats['max_pop']}%, Sun up to {sun_stats['max_pop']}%, highest {peak_day}) — pack a rain jacket.")
+    else:
+        takeaways.append(f"Great outdoor weekend ahead with low rain odds both days (Sat {sat_stats['max_pop']}%, Sun {sun_stats['max_pop']}%).")
+
+    takeaways.append(
+        f"Saturday highs reach {sat_stats['hi_min']}°–{sat_stats['hi_max']}°F; Sunday highs settle near {sun_stats['hi_min']}°–{sun_stats['hi_max']}°F statewide."
+    )
+
+    if min(sat_stats["lo_min"], sun_stats["lo_min"]) <= 34:
+        takeaways.append(
+            f"Chilly mornings ({min(sat_stats['lo_min'], sun_stats['lo_min'])}°–{max(sat_stats['lo_max'], sun_stats['lo_max'])}°F lows) — dress in layers for early plans."
+        )
+    elif max(sat_stats["hi_max"], sun_stats["hi_max"]) >= 90:
+        takeaways.append("Warm afternoon heat builds across Arkansas — stay hydrated for lake & outdoor plans.")
+    else:
+        takeaways.append("Check your exact town hourly rain timing & live 2048px radar anytime at heelerwn.com.")
+
+    facts_lines = [
+        f"Weekend: Saturday, {sat_date.strftime('%B %-d')} & Sunday, {sun_date.strftime('%B %-d, %Y')} (Arkansas Statewide)",
+        f"Saturday Statewide: Highs {sat_stats['hi_min']}°–{sat_stats['hi_max']}°F / Lows {sat_stats['lo_min']}°–{sat_stats['lo_max']}°F, {sat_stats['cond']}, Peak Precip Odds {sat_stats['max_pop']}%",
+        f"Sunday Statewide: Highs {sun_stats['hi_min']}°–{sun_stats['hi_max']}°F / Lows {sun_stats['lo_min']}°–{sun_stats['lo_max']}°F, {sun_stats['cond']}, Peak Precip Odds {sun_stats['max_pop']}%",
+        f"Weekend Severe Risk (0–5 scale): Official NWS SPC = {SPC_LABELS.get(best_spc, 'Level 0/5 — None')} | Heeler Model = {heeler_level_label(wknd_sev['hlr_lvl'], wknd_sev['hlr_sig'])}",
+    ]
+    for hid, name in [
+        ("little-rock-ar", "Little Rock (Central AR)"),
+        ("fayetteville-ar", "Fayetteville (NW AR)"),
+        ("jonesboro-ar", "Jonesboro (NE AR)"),
+        ("fort-smith-ar", "Fort Smith (River Valley)"),
+        ("el-dorado-ar", "El Dorado (South AR)"),
+    ]:
+        if hid in sat_days and hid in sun_days:
+            s_hi = round((float(sat_days[hid]["high_min_f"]) + float(sat_days[hid].get("high_max_f", sat_days[hid]["high_min_f"]))) / 2.0)
+            u_hi = round((float(sun_days[hid]["high_min_f"]) + float(sun_days[hid].get("high_max_f", sun_days[hid]["high_min_f"]))) / 2.0)
+            facts_lines.append(
+                f"- {name}: Sat High {s_hi}°F ({sat_days[hid].get('precip_chance_pct', 0)}% precip) · Sun High {u_hi}°F ({sun_days[hid].get('precip_chance_pct', 0)}% precip)"
+            )
+    facts_lines.append("Required link at end: https://heelerwn.com/")
+
+    ai_text = call_local_meteorologist_ai(
+        FB_SYSTEM_PROMPT,
+        "Write an engaging, neighborly Friday afternoon Arkansas Weekend Weather Outlook Facebook post for families planning Saturday and Sunday activities or travel. "
+        "Include 1 short headline + 3–4 scannable bullets comparing Saturday vs Sunday temps, rain/travel timing, and severe risk, and end with https://heelerwn.com/. "
+        "ONLY use verified numbers below and never use snow emojis if precip is rain:\n"
+        + "\n".join(facts_lines),
+        max_tokens=280,
+    )
+    if not ai_text:
+        ai_text = (
+            f"Arkansas Weekend Outlook — Sat {sat_date.strftime('%b %-d')} & Sun {sun_date.strftime('%b %-d')}:\n\n"
+            f"• Saturday: Highs {sat_stats['hi_min']}°–{sat_stats['hi_max']}°F, Lows {sat_stats['lo_min']}°–{sat_stats['lo_max']}°F ({sat_stats['cond']}, up to {sat_stats['max_pop']}% rain odds).\n"
+            f"• Sunday: Highs {sun_stats['hi_min']}°–{sun_stats['hi_max']}°F, Lows {sun_stats['lo_min']}°–{sun_stats['lo_max']}°F ({sun_stats['cond']}, up to {sun_stats['max_pop']}% rain odds).\n"
+            f"• Severe Outlook: Official NWS SPC {SPC_SHORT_LABELS.get(best_spc, '0/5 None')} · Heeler Model {heeler_level_label(wknd_sev['hlr_lvl'], wknd_sev['hlr_sig'], short=True)}.\n\n"
+            "Check your exact town hourly timing & live 2048px radar (100% free, zero trackers): https://heelerwn.com/"
+        )
+    elif "heelerwn.com" not in ai_text:
+        ai_text += "\n\nHourly town forecast & live radar: https://heelerwn.com/"
+
+    img_path = render_weekend_graphic(
+        sat_days,
+        sun_days,
+        sat_date,
+        sun_date,
+        sat_stats,
+        sun_stats,
+        wknd_sev,
+        takeaways,
+        PREVIEW_DIR / "fb_weekend_latest.png",
+    )
+    return ai_text, img_path, sat_iso
+
+
 def _active_convective_base_date() -> dt.date:
     """Exact SPC convective day anchor (rolls cleanly at 06:00 UTC = midnight CST, matching NOAA SPC & Rust backend)."""
     return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=6)).date()
@@ -5461,13 +5841,14 @@ def compute_severe_coarse_sig(cand: tuple[int, str, dict[str, Any], bool, str]) 
 
 
 def _last_non_alert_post_ts(state: dict[str, Any]) -> float:
-    """Most recent UTC timestamp of any non-alert post (morning, severe, overnight_severe, winter, holiday, longrange, santa)."""
+    """Most recent UTC timestamp of any non-alert post (morning, severe, overnight_severe, winter, holiday, weekend, longrange, santa)."""
     best = max(
         float(state.get("last_morning_ts") or 0),
         float(state.get("last_severe_ts") or 0),
         float(state.get("last_overnight_severe_ts") or 0),
         float(state.get("last_winter_ts") or 0),
         float(state.get("last_holiday_ts") or 0),
+        float(state.get("last_weekend_ts") or 0),
         float(state.get("last_longrange_ts") or 0),
     )
     for rec in state.get("recent_posts") or []:
@@ -6435,6 +6816,27 @@ def _ping_indexnow_on_post(kind: str, message: str) -> None:
         pass
 
 
+def _append_fb_hashtags(kind: str, message: str) -> str:
+    """Append 3 clean, standardized Arkansas local discovery hashtags without duplication."""
+    tag_map = {
+        "morning": ["#ArkansasWeather", "#ARwx", "#Arkansas"],
+        "weekend": ["#ArkansasWeather", "#ARwx", "#ArkansasWeekend"],
+        "holiday": ["#ArkansasWeather", "#ARwx", "#Arkansas"],
+        "severe": ["#ARwx", "#ArkansasWeather", "#ArkansasSevereWeather"],
+        "overnight_severe": ["#ARwx", "#ArkansasWeather", "#ArkansasSevereWeather"],
+        "alert": ["#ARwx", "#ArkansasWeather", "#ArkansasSevereWeather"],
+        "winter": ["#ARwx", "#ArkansasWeather", "#ArkansasWinter"],
+        "longrange": ["#ARwx", "#ArkansasWeather", "#ArkansasForecast"],
+        "santa": ["#ArkansasWeather", "#ARwx", "#SantaTracker"],
+    }
+    tags = tag_map.get(kind, ["#ArkansasWeather", "#ARwx"])
+    low = (message or "").lower()
+    missing = [t for t in tags if t.lower() not in low]
+    if not missing:
+        return message
+    return (message or "").rstrip() + "\n\n" + " ".join(missing)
+
+
 def deliver(
     cfg: dict[str, str],
     state: dict[str, Any],
@@ -6446,23 +6848,24 @@ def deliver(
     page_id = cfg.get("FB_PAGE_ID", "").strip()
     token = cfg.get("FB_PAGE_ACCESS_TOKEN", "").strip()
     ver = cfg.get("FB_GRAPH_VERSION", "v22.0").strip() or "v22.0"
+    final_msg = _append_fb_hashtags(kind, message)
 
     if dry_run or cfg.get("FB_DRY_RUN") == "1" or not (page_id and token):
         print(f"\n=== [DRY-RUN:{kind.upper()}] Graphic: {img_path} ===")
-        print(message)
+        print(final_msg)
         print("=" * 60)
         return False
 
-    res = fb_publish_photo_post(page_id, token, message, img_path, ver)
+    res = fb_publish_photo_post(page_id, token, final_msg, img_path, ver)
     post_id = res.get("post_id") or res.get("id") or "unknown"
     print(f"[fb-poster] Published {kind} post -> Meta post_id={post_id}")
-    _ping_indexnow_on_post(kind, message)
+    _ping_indexnow_on_post(kind, final_msg)
     state.setdefault("recent_posts", []).append(
         {
             "kind": kind,
             "post_id": post_id,
             "ts": dt.datetime.now(CT).isoformat(),
-            "preview": message[:120],
+            "preview": final_msg[:120],
         }
     )
     return True
@@ -6790,6 +7193,33 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
                 except Exception as exc:
                     print(f"[fb-poster] Holiday outlook error: {exc}", file=sys.stderr)
 
+    # 3e. Friday Afternoon Arkansas Weekend Outlook (3:30 PM – 5:30 PM Central every Friday for Sat & Sun)
+    #     Runs strictly once per weekend (skips if Saturday is a major US holiday covered by Step 3d).
+    wk_start_h = int(cfg.get("FB_WEEKEND_START_HOUR", "15"))
+    wk_start_m = int(cfg.get("FB_WEEKEND_START_MIN", "30"))
+    wk_end_h = int(cfg.get("FB_WEEKEND_END_HOUR", "17"))
+    wk_end_m = int(cfg.get("FB_WEEKEND_END_MIN", "30"))
+    in_weekend_window = (
+        now_ct.weekday() == 4
+        and (wk_start_h * 60 + wk_start_m) <= now_mins <= (wk_end_h * 60 + wk_end_m)
+    )
+    if not non_alert_posted and in_weekend_window:
+        sat_d = (now_ct + dt.timedelta(days=1)).date()
+        if get_holiday_for_date(sat_d) is None and state.get("last_weekend_sat_date") != sat_d.isoformat():
+            since_any_wk = now_ts - _last_non_alert_post_ts(state)
+            if since_any_wk >= 90 * 60 or now_mins >= (wk_end_h * 60 + wk_end_m - 45):
+                try:
+                    res_wk = build_weekend_post(force_preview=False)
+                    if res_wk is not None:
+                        msg_wk, img_wk, sat_iso_wk = res_wk
+                        if deliver(cfg, state, "weekend", msg_wk, img_wk, dry_run=False):
+                            state["last_weekend_sat_date"] = sat_iso_wk
+                            state["last_weekend_ts"] = now_ts
+                            save_state(state)
+                            non_alert_posted = True
+                except Exception as exc:
+                    print(f"[fb-poster] Weekend outlook error: {exc}", file=sys.stderr)
+
     # 4. Long-Range / Winter Snow Potential:
     #    - Afternoon/early evening engagement window (1:00 PM–7:59 PM CT) & >=3h after any non-alert post
     #    - 48h cooldown during active snow (>=30% dusting / >=15% 1"+) or holiday windows; 72h during quiet patterns
@@ -6838,8 +7268,8 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Heeler Weather Network AI Facebook Page Poster")
     ap.add_argument("--daemon-tick", action="store_true", help="Run one scheduled 5-min check")
-    ap.add_argument("--dry-run", choices=["morning", "severe", "overnight_severe", "winter", "holiday", "alert", "longrange", "santa", "all"], help="Generate preview text + PNG graphics without posting")
-    ap.add_argument("--post-now", choices=["morning", "severe", "overnight_severe", "winter", "holiday", "longrange", "santa"], help="Immediately publish one post type")
+    ap.add_argument("--dry-run", choices=["morning", "severe", "overnight_severe", "winter", "holiday", "weekend", "alert", "longrange", "santa", "all"], help="Generate preview text + PNG graphics without posting")
+    ap.add_argument("--post-now", choices=["morning", "severe", "overnight_severe", "winter", "holiday", "weekend", "longrange", "santa"], help="Immediately publish one post type")
     ap.add_argument("--verify-token", action="store_true", help="Verify saved Meta Page token & print connected Page")
     args = ap.parse_args()
 
@@ -6878,6 +7308,10 @@ def main() -> int:
                 res_h = build_holiday_post(force_preview=True)
                 if res_h:
                     deliver(cfg, state, "holiday", res_h[0], res_h[1], dry_run=True)
+            elif t == "weekend":
+                res_wk = build_weekend_post(force_preview=True)
+                if res_wk:
+                    deliver(cfg, state, "weekend", res_wk[0], res_wk[1], dry_run=True)
             elif t == "alert":
                 sample_alert = {
                     "event": "Tornado Warning",
@@ -6947,6 +7381,12 @@ def main() -> int:
                 if res_h and deliver(cfg, state, "holiday", res_h[0], res_h[1], dry_run=False):
                     state["last_holiday_date"] = res_h[2]
                     state["last_holiday_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
+                    posted = True
+            elif args.post_now == "weekend":
+                res_wk = build_weekend_post(force_preview=True)
+                if res_wk and deliver(cfg, state, "weekend", res_wk[0], res_wk[1], dry_run=False):
+                    state["last_weekend_sat_date"] = res_wk[2]
+                    state["last_weekend_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
                     posted = True
             elif args.post_now == "longrange":
                 res_lr = build_longrange_post(force_preview=True)
