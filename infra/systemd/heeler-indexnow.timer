@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Heeler Weather Network IndexNow Search Indexing Twice Daily
+
+[Timer]
+OnCalendar=*-*-* 06,18:45:00
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target

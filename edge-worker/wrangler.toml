@@ -19,9 +19,7 @@ run_worker_first = [
   "!/logo-heelerwn.png",
   "!/og-banner.*",
   "!/radar-examples/*",
-  "!/data/*",
-  "!/robots.txt",
-  "!/sitemap.xml"
+  "!/data/*"
 ]
 
 [vars]

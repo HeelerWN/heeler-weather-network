@@ -9,6 +9,8 @@
  *    all 49 domain hubs + static county GeoJSON so Heeler Weather Network NEVER goes dark.
  */
 
+import { AR_COUNTIES, EXTRA_VERIFIED_CITIES, INDEXNOW_KEY, type CountySeoMeta } from "./seoCatalog";
+
 export interface Env {
   ORIGIN_API_URL: string;
   ORIGIN_TIMEOUT_MS: string;
@@ -32,6 +34,12 @@ interface SeoRouteMeta {
   status?: number;
   noindex?: boolean;
   weatherSlug?: string;
+  countySlug?: string;
+  liveLookupHub?: string;
+  geoLat?: number;
+  geoLon?: number;
+  geoPlace?: string;
+  extraBodyHtml?: string;
 }
 
 interface HubMeta {
@@ -150,17 +158,7 @@ const HUB_COORDS: Record<string, HubMeta> = {
 // Verified Arkansas + 50-mile border city slug allowlist (blocks SEO spam / soft-404 slug injection!)
 const KNOWN_WEATHER_SLUGS = new Set<string>([
   ...Object.keys(HUB_COORDS),
-  "alma-ar", "arkansas-city-ar", "ash-flat-ar", "ashdown-ar", "augusta-ar", "bella-vista-ar",
-  "berryville-ar", "bryant-ar", "centerton-ar", "clarendon-ar", "clinton-ar", "danville-ar",
-  "des-arc-ar", "dewitt-ar", "dumas-ar", "eureka-springs-ar", "farmington-ar", "fordyce-ar",
-  "greenbrier-ar", "greenwood-ar", "hamburg-ar", "hampton-ar", "harrisburg-ar", "hot-springs-village-ar",
-  "huntsville-ar", "jasper-ar", "lake-village-ar", "lewisville-ar", "lonoke-ar", "lowell-ar",
-  "marianna-ar", "marion-ar", "marshall-ar", "maumelle-ar", "mcgehee-ar", "melbourne-ar",
-  "mount-ida-ar", "mountain-view-ar", "murfreesboro-ar", "nashville-ar", "newport-ar", "osceola-ar",
-  "ozark-ar", "paris-ar", "perryville-ar", "piggott-ar", "prescott-ar", "rison-ar", "salem-ar",
-  "sheridan-ar", "sherwood-ar", "star-city-ar", "trumann-ar", "waldron-ar", "walnut-ridge-ar",
-  "warren-ar", "wynne-ar", "yellville-ar", "texarkana-tx", "monroe-la", "joplin-mo",
-  "poplar-bluff-mo", "tupelo-ms",
+  ...Object.keys(EXTRA_VERIFIED_CITIES),
 ]);
 
 function escapeHtml(input: string): string {
@@ -170,6 +168,10 @@ function escapeHtml(input: string): string {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function escapeXml(input: string): string {
+  return escapeHtml(input);
 }
 
 function safeJsonLd(obj: Record<string, unknown>): string {
@@ -183,6 +185,8 @@ function parseWeatherSlug(rawSlug: string): {
   stateName: string;
   county?: string;
   wfo?: string;
+  hub?: string;
+  region?: string;
   lat?: number;
   lon?: number;
 } | null {
@@ -198,8 +202,25 @@ function parseWeatherSlug(rawSlug: string): {
       stateName: STATE_NAMES[hub.state.toLowerCase()] || hub.state,
       county: hub.county,
       wfo: hub.wfo,
+      hub: slug === "helena-west-helena-ar" ? "helena-ar" : slug,
+      region: hub.region,
       lat: hub.lat,
       lon: hub.lon,
+    };
+  }
+  if (Object.hasOwn(EXTRA_VERIFIED_CITIES, slug)) {
+    const ec = EXTRA_VERIFIED_CITIES[slug];
+    return {
+      slug,
+      city: ec.name,
+      stateCode: ec.state,
+      stateName: STATE_NAMES[ec.state.toLowerCase()] || ec.state,
+      county: ec.county,
+      wfo: ec.wfo,
+      hub: ec.hub,
+      region: ec.region,
+      lat: ec.lat,
+      lon: ec.lon,
     };
   }
   const parts = slug.split("-").filter(Boolean);
@@ -221,6 +242,55 @@ function parseWeatherSlug(rawSlug: string): {
   };
 }
 
+function countyToSlug(countyName: string): string {
+  return `${countyName} county ar`.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+}
+
+function buildNearbyCitiesHtml(lat?: number, lon?: number, excludeSlug?: string, countyName?: string): string {
+  const items: string[] = [];
+  if (countyName) {
+    const cSlug = countyToSlug(countyName);
+    if (Object.hasOwn(AR_COUNTIES, cSlug)) {
+      items.push(`<a href="/county/${escapeHtml(cSlug)}" style="color:#fbbf24;font-weight:600;">${escapeHtml(countyName)} County, AR Weather</a>`);
+    }
+  }
+  if (lat !== undefined && lon !== undefined) {
+    const nearby = Object.entries(HUB_COORDS)
+      .filter(([s, h]) => s !== excludeSlug && s !== "helena-west-helena-ar" && h.in_arkansas)
+      .map(([s, h]) => ({ s, name: h.name, state: h.state, d: Math.hypot(lat - h.lat, lon - h.lon) }))
+      .sort((a, b) => a.d - b.d)
+      .slice(0, 8);
+    for (const n of nearby) {
+      items.push(`<a href="/weather/${escapeHtml(n.s)}" style="color:#7dd3fc;">${escapeHtml(n.name)}, ${escapeHtml(n.state)} Weather</a>`);
+    }
+  }
+  if (items.length === 0) return "";
+  return `<nav aria-label="Nearby Arkansas Forecasts" style="margin:12px 0 14px;display:flex;flex-wrap:wrap;gap:8px;font-size:0.82rem;">${items.join("")}</nav>`;
+}
+
+function buildCountiesDirectoryHtml(): string {
+  const byRegion = new Map<string, [string, CountySeoMeta][]>();
+  for (const [slug, meta] of Object.entries(AR_COUNTIES)) {
+    const list = byRegion.get(meta.region) || [];
+    list.push([slug, meta]);
+    byRegion.set(meta.region, list);
+  }
+  const sections: string[] = [];
+  for (const [region, entries] of byRegion.entries()) {
+    const links = entries
+      .sort((a, b) => a[1].name.localeCompare(b[1].name))
+      .map(
+        ([slug, c]) =>
+          `<a href="/county/${escapeHtml(slug)}" style="color:#7dd3fc;margin-right:10px;">${escapeHtml(c.name)} County (${escapeHtml(c.seat)})</a>`
+      )
+      .join(" ");
+    sections.push(
+      `<section style="margin-bottom:14px;"><h2 style="font-size:1rem;font-weight:700;margin:0 0 6px;color:#e2e8f0;">${escapeHtml(region)}</h2><div style="display:flex;flex-wrap:wrap;gap:6px;font-size:0.84rem;line-height:1.6;">${links}</div></section>`
+    );
+  }
+  return `<div style="margin:14px 0;">${sections.join("")}</div>`;
+}
+
 function resolveSeoMetadata(url: URL): SeoRouteMeta {
   const path = url.pathname.toLowerCase().replace(/\/+$/, "") || "/";
   const tabParam = (url.searchParams.get("tab") || "").trim().toLowerCase();
@@ -232,9 +302,18 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
       "@id": `${SITE_ORIGIN}/#website`,
       url: `${SITE_ORIGIN}/`,
       name: "Heeler Weather Network",
+      alternateName: "HeelerWN",
       description:
-        "Independent 100% free & zero-tracker AI-calibrated probabilistic weather forecasting for Arkansas and the 50-mile border buffer.",
+        "Independent 100% free & zero-tracker AI-calibrated probabilistic weather forecasting for all 75 Arkansas counties and the 50-mile border buffer.",
       inLanguage: "en-US",
+      potentialAction: {
+        "@type": "SearchAction",
+        target: {
+          "@type": "EntryPoint",
+          urlTemplate: `${SITE_ORIGIN}/weather/{search_term_string}`,
+        },
+        "query-input": "required name=search_term_string",
+      },
     },
     {
       "@type": "Organization",
@@ -246,10 +325,129 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
         "https://github.com/HeelerWN/heeler-weather-network",
         "https://www.facebook.com/1573147412540180",
       ],
+      areaServed: {
+        "@type": "State",
+        name: "Arkansas",
+      },
       description:
-        "Independent open-data Arkansas weather intelligence powered by local FOSS meteorological AI, multi-center ensembles, NEXRAD Level II dual radar, and GOES-19 satellite.",
+        "Independent open-data Arkansas weather intelligence powered by 10-model ensembles (203 members), 7 custom Arkansas AI models (ML-MOS v7), 143+ live Arkansas weather sensors, 2048px NEXRAD Level II dual radar, and GOES-19 satellite.",
     },
   ];
+
+  // Dedicated 75-County Arkansas landing pages: /county/<county>-county-ar
+  if (path.startsWith("/county/")) {
+    let rawSeg = "";
+    try {
+      rawSeg = decodeURIComponent(path.slice("/county/".length)).replace(/\/+$/, "").toLowerCase();
+    } catch {
+      rawSeg = "";
+    }
+    const countyMeta = rawSeg && !rawSeg.includes("/") && Object.hasOwn(AR_COUNTIES, rawSeg) ? AR_COUNTIES[rawSeg] : null;
+    if (!countyMeta) {
+      return {
+        title: "County Not Found — Heeler Weather Network",
+        description: "The requested county is outside our 75-county Arkansas coverage domain.",
+        canonical: `${SITE_ORIGIN}/counties`,
+        h1: "County Not Found",
+        intro: "Browse all 75 Arkansas counties on Heeler Weather Network for live radar, forecasts, and free county alerts.",
+        status: 404,
+        noindex: true,
+        jsonLd: { "@context": "https://schema.org", "@graph": websiteGraph },
+      };
+    }
+    const wfoNote = WFO_NEXRAD_LABEL[countyMeta.wfo] ? ` · ${WFO_NEXRAD_LABEL[countyMeta.wfo]}` : "";
+    const canonical = `${SITE_ORIGIN}/county/${rawSeg}`;
+    const cityListStr = countyMeta.cities.join(", ");
+    const title = `${countyMeta.name} County, AR Weather Forecast, Live Radar & Alerts — Heeler Weather Network`;
+    const description = `Live AI-calibrated weather forecast & free tornado/storm alerts for ${countyMeta.name} County, Arkansas (${cityListStr})${wfoNote}: 10-model blends, 7 custom AI models, 2048px NEXRAD dual radar, and 7-day outlook.`;
+    const h1 = `${countyMeta.name} County, Arkansas Weather Forecast & Live Radar`;
+    const intro = `100% free, zero-tracker weather intelligence for ${countyMeta.name} County, AR (${countyMeta.region}${wfoNote}) covering ${cityListStr}: 10-model ensemble forecasts, 7 custom Arkansas AI models, 143+ live sensors, 2048px NEXRAD Level II dual radar + 2-hour AI future radar, GOES-19 satellite, and free county lock-screen severe alerts.`;
+    const cityLinks = countyMeta.cities
+      .map((cn, idx) => `<a href="/weather/${escapeHtml(countyMeta.citySlugs[idx])}" style="color:#38bdf8;font-weight:600;">${escapeHtml(cn)}, AR Forecast</a>`)
+      .join("");
+    const extraBodyHtml = `<nav aria-label="${escapeHtml(countyMeta.name)} County Cities" style="margin:10px 0;display:flex;flex-wrap:wrap;gap:10px;font-size:0.85rem;">${cityLinks}</nav>${buildNearbyCitiesHtml(countyMeta.lat, countyMeta.lon, countyMeta.seatSlug)}`;
+    return {
+      title,
+      description,
+      canonical,
+      h1,
+      intro,
+      countySlug: rawSeg,
+      liveLookupHub: countyMeta.hub,
+      geoLat: countyMeta.lat,
+      geoLon: countyMeta.lon,
+      geoPlace: `${countyMeta.name} County, Arkansas`,
+      extraBodyHtml,
+      jsonLd: {
+        "@context": "https://schema.org",
+        "@graph": [
+          ...websiteGraph,
+          {
+            "@type": "BreadcrumbList",
+            itemListElement: [
+              { "@type": "ListItem", position: 1, name: "Arkansas Weather", item: `${SITE_ORIGIN}/` },
+              { "@type": "ListItem", position: 2, name: "75 Arkansas Counties", item: `${SITE_ORIGIN}/counties` },
+              { "@type": "ListItem", position: 3, name: `${countyMeta.name} County, AR`, item: canonical },
+            ],
+          },
+          {
+            "@type": "WebPage",
+            "@id": `${canonical}#webpage`,
+            url: canonical,
+            name: title,
+            description,
+            isPartOf: { "@id": `${SITE_ORIGIN}/#website` },
+            about: {
+              "@type": "AdministrativeArea",
+              name: `${countyMeta.name} County, Arkansas`,
+              geo: { "@type": "GeoCoordinates", latitude: countyMeta.lat, longitude: countyMeta.lon },
+            },
+            inLanguage: "en-US",
+          },
+        ],
+      },
+    };
+  }
+
+  // All 75 Arkansas Counties directory page
+  if (path === "/counties") {
+    const canonical = `${SITE_ORIGIN}/counties`;
+    const title = "All 75 Arkansas Counties Weather Forecasts, Radar & Alerts — Heeler Weather Network";
+    const description =
+      "Browse live 10-model AI weather forecasts, 2048px NEXRAD dual radar, and free county severe weather alerts for all 75 Arkansas counties — 100% free and zero trackers.";
+    return {
+      title,
+      description,
+      canonical,
+      h1: "All 75 Arkansas Counties — Live Weather Forecasts & Radar",
+      intro:
+        "Select any of Arkansas's 75 counties below for live hourly & 7-day forecasts, barometric pressure, 2048px NEXRAD Level II dual radar, GOES-19 satellite, Days 1–8 severe outlooks, and free lock-screen county alerts.",
+      geoPlace: "Arkansas",
+      extraBodyHtml: buildCountiesDirectoryHtml(),
+      jsonLd: {
+        "@context": "https://schema.org",
+        "@graph": [
+          ...websiteGraph,
+          {
+            "@type": "BreadcrumbList",
+            itemListElement: [
+              { "@type": "ListItem", position: 1, name: "Arkansas Weather", item: `${SITE_ORIGIN}/` },
+              { "@type": "ListItem", position: 2, name: "All 75 Arkansas Counties", item: canonical },
+            ],
+          },
+          {
+            "@type": "CollectionPage",
+            "@id": `${canonical}#webpage`,
+            url: canonical,
+            name: title,
+            description,
+            isPartOf: { "@id": `${SITE_ORIGIN}/#website` },
+            inLanguage: "en-US",
+          },
+        ],
+      },
+    };
+  }
 
   // Clean city weather pages: /weather/<slug> or legacy /?loc=<slug>
   let weatherSlug: string | null = null;
@@ -287,9 +485,9 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
       const wfoNote = place.wfo && WFO_NEXRAD_LABEL[place.wfo] ? ` · ${WFO_NEXRAD_LABEL[place.wfo]}` : "";
       const canonical = `${SITE_ORIGIN}/weather/${place.slug}`;
       const title = `${placeLabel} Weather Forecast, Radar & Alerts — Heeler Weather Network`;
-      const description = `Live AI-calibrated probabilistic weather forecast for ${placeLabel}${countyNote}${wfoNote}: hour-by-hour & 7-day forecast, NEXRAD Level II dual radar, GOES-19 satellite & lightning, severe weather risk, and free county alerts.`;
+      const description = `Live AI-calibrated weather forecast for ${placeLabel}${countyNote}${wfoNote}: hourly & 7-day forecast, barometric pressure, 10-model blends, 2048px NEXRAD dual radar, GOES-19 satellite & free county alerts.`;
       const h1 = `${placeLabel} Weather Forecast & Live Radar`;
-      const intro = `Live probabilistic weather forecast for ${placeLabel}${countyNote}${wfoNote} powered by Heeler Weather Network: 8-model multi-center ensembles, ML-MOS v3 calibration, live NEXRAD Level II dual radar, time-synced GOES-19 satellite and GLM lightning, and zero-tracker severe weather alerts.`;
+      const intro = `Live probabilistic weather forecast for ${placeLabel}${countyNote}${wfoNote} powered by Heeler Weather Network: 10-model multi-center ensembles (203 members), 7 custom Arkansas AI models (ML-MOS v7), 143+ live Arkansas weather sensors, 2048px NEXRAD Level II dual radar + 2-hour AI future radar, GOES-19 satellite, and free zero-tracker county alerts.`;
       const placeEntity: Record<string, unknown> = {
         "@type": "Place",
         name: placeLabel,
@@ -307,6 +505,20 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
           longitude: place.lon,
         };
       }
+      const crumbs: Record<string, unknown>[] = [
+        { "@type": "ListItem", position: 1, name: "Arkansas Weather", item: `${SITE_ORIGIN}/` },
+      ];
+      if (place.stateCode === "AR" && place.county && Object.hasOwn(AR_COUNTIES, countyToSlug(place.county))) {
+        crumbs.push({
+          "@type": "ListItem",
+          position: 2,
+          name: `${place.county} County, AR`,
+          item: `${SITE_ORIGIN}/county/${countyToSlug(place.county)}`,
+        });
+        crumbs.push({ "@type": "ListItem", position: 3, name: placeLabel, item: canonical });
+      } else {
+        crumbs.push({ "@type": "ListItem", position: 2, name: placeLabel, item: canonical });
+      }
       return {
         title,
         description,
@@ -314,16 +526,18 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
         h1,
         intro,
         weatherSlug: place.slug,
+        liveLookupHub: place.hub || place.slug,
+        geoLat: place.lat,
+        geoLon: place.lon,
+        geoPlace: placeLabel,
+        extraBodyHtml: buildNearbyCitiesHtml(place.lat, place.lon, place.slug, place.stateCode === "AR" ? place.county : undefined),
         jsonLd: {
           "@context": "https://schema.org",
           "@graph": [
             ...websiteGraph,
             {
               "@type": "BreadcrumbList",
-              itemListElement: [
-                { "@type": "ListItem", position: 1, name: "Arkansas Weather", item: `${SITE_ORIGIN}/` },
-                { "@type": "ListItem", position: 2, name: placeLabel, item: canonical },
-              ],
+              itemListElement: crumbs,
             },
             {
               "@type": "WebPage",
@@ -433,10 +647,10 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
     "/about": {
       title: "About Heeler Weather Network — Open-Data Arkansas AI Weather",
       description:
-        "Learn how Heeler Weather Network delivers 100% free, zero-tracker, open-data Arkansas weather forecasts using local FOSS AI models, ML-MOS v3, NEXRAD Level II radar, GOES-19 satellite, and Cloudflare edge failover.",
+        "Learn how Heeler Weather Network delivers 100% free, zero-tracker Arkansas weather forecasts using 10-model blends, 7 custom Arkansas AI models (ML-MOS v7), 143+ live sensors, 2048px NEXRAD Level II radar, GOES-19 satellite, and Cloudflare edge failover.",
       h1: "About Heeler Weather Network",
       intro:
-        "Heeler Weather Network is an independent, 100% free and zero-tracker weather platform for Arkansas built on open NOAA/NWS/ECMWF/NEXRAD/GOES-19 data, custom Arkansas LightGBM & PyTorch models, and self-hosted open-weights meteorological LLMs.",
+        "Heeler Weather Network is an independent, 100% free and zero-tracker weather platform for all 75 Arkansas counties built on open NOAA/NWS/ECMWF/NEXRAD/GOES-19 data, 7 custom Arkansas LightGBM & PyTorch models, and self-hosted open-weights meteorological LLMs.",
       crumb: "About",
     },
     "/learn": {
@@ -503,7 +717,7 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
                 name: "How does Heeler Weather Network forecast Arkansas weather?",
                 acceptedAnswer: {
                   "@type": "Answer",
-                  text: "Heeler Weather Network blends 8 open physics and AI weather models (NOAA GFS+HRRR, NOAA NBM 2.5km, NOAA AI-GFS, ECMWF IFS, ECMWF AIFS, UK Met Office 10km, DWD ICON, and CMC RDPS+GEM) with 182–203 ensemble members, live Arkansas ASOS/ARDOT observations, GOES-19 satellite data, and custom 4-year Arkansas LightGBM ML-MOS v3 calibration for all 75 Arkansas counties plus a 50-mile border buffer.",
+                  text: "Heeler Weather Network blends 10 open physics and AI weather models (NOAA GFS, HRRR, NBM 2.5km, AI-GFS/GraphCast, ECMWF IFS, ECMWF AIFS, UK Met Office 10km, DWD ICON, CMC RDPS/GEM, and 203 ensemble members) with 143+ live Arkansas ASOS/AWOS/ARDOT observations (6-gate QC), GOES-19 satellite data, and 7 custom Arkansas ML/AI models including ML-MOS v7 across all 75 Arkansas counties plus a 50-mile border buffer.",
                 },
               },
               {
@@ -591,16 +805,17 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
   }
 
   // Homepage default
-  const title = "Heeler Weather Network — Arkansas AI Probabilistic Weather";
+  const title = "Heeler Weather Network — Arkansas AI Probabilistic Weather & Live Radar";
   const description =
-    "Independent 100% free & zero-tracker AI-calibrated probabilistic weather forecasting for Arkansas + 50-mile border buffer: live NEXRAD Level II dual radar, time-synced GOES-19 satellite & GLM lightning, 8-model ensembles, Days 1–8 severe, 6–10d/8–14d/1-Month/3-Month seasonal outlooks, Space Weather & meteor showers, and free county severe alerts.";
+    "Independent 100% free & zero-tracker Arkansas weather across all 75 counties: 10-model ensembles (203 members), 7 custom Arkansas AI models, 143+ live sensors, 2048px NEXRAD dual radar + 2-hr AI future radar, GOES-19 satellite, Days 1–8 severe, and free county tornado alerts.";
   return {
     title,
     description,
     canonical: `${SITE_ORIGIN}/`,
     h1: "Heeler Weather Network — Arkansas AI Probabilistic Weather",
     intro:
-      "Independent 100% free and zero-tracker AI-calibrated probabilistic weather forecasting for all 75 Arkansas counties plus a 50-mile border buffer: live NEXRAD Level II dual radar, time-synced GOES-19 satellite and GLM lightning, 8-model ensembles, Days 1–8 severe outlooks, 6–10d/8–14d/1-Month/3-Month seasonal outlooks, Space Weather, Moon Phases & Meteor Showers, and free county severe alerts.",
+      "Independent 100% free and zero-tracker AI-calibrated probabilistic weather forecasting for all 75 Arkansas counties plus a 50-mile border buffer: 10-model ensembles (203 members), 7 custom Arkansas AI models (ML-MOS v7), 143+ live Arkansas sensors, 2048px NEXRAD Level II dual radar + 2-hour AI future radar, time-synced GOES-19 satellite & GLM lightning, Days 1–8 severe outlooks, seasonal outlooks, Space Weather, and free county severe alerts.",
+    geoPlace: "Arkansas",
     jsonLd: {
       "@context": "https://schema.org",
       "@graph": [
@@ -643,7 +858,23 @@ function injectSeoIntoHtml(html: string, meta: SeoRouteMeta): string {
     () => `<meta name="description" content="${escDesc}" />`
   );
   if (meta.noindex) {
-    out = out.replace(/<\/head>/i, () => `    <meta name="robots" content="noindex, nofollow" />\n  </head>`);
+    out = out.replace(
+      /<meta\s+name="robots"[\s\S]*?\/>/i,
+      () => `<meta name="robots" content="noindex, nofollow" />`
+    );
+  }
+  if (meta.geoPlace) {
+    out = out.replace(
+      /<meta\s+name="geo\.placename"[\s\S]*?\/>/i,
+      () => `<meta name="geo.placename" content="${escapeHtml(meta.geoPlace!)}" />`
+    );
+  }
+  if (meta.geoLat !== undefined && meta.geoLon !== undefined) {
+    const icbm = `${meta.geoLat.toFixed(4)}, ${meta.geoLon.toFixed(4)}`;
+    out = out.replace(
+      /<\/head>/i,
+      () => `    <meta name="geo.position" content="${meta.geoLat!.toFixed(4)};${meta.geoLon!.toFixed(4)}" />\n    <meta name="ICBM" content="${icbm}" />\n  </head>`
+    );
   }
   out = out.replace(
     /<link\s+rel="canonical"[\s\S]*?\/>/i,
@@ -681,6 +912,12 @@ function injectSeoIntoHtml(html: string, meta: SeoRouteMeta): string {
     /(<p\s+id="seo-intro"[^>]*>)[\s\S]*?(<\/p>)/i,
     (_m, open: string, close: string) => `${open}${escIntro}${close}`
   );
+  if (meta.extraBodyHtml) {
+    out = out.replace(
+      /<div\s+id="seo-extra"><\/div>/i,
+      () => `<div id="seo-extra">${meta.extraBodyHtml}</div>`
+    );
+  }
   return out;
 }
 
@@ -699,19 +936,68 @@ function isSantaSeasonNow(now: Date = new Date()): boolean {
   }
 }
 
-async function enrichCitySeoFromEdgeCache(url: URL, meta: SeoRouteMeta): Promise<SeoRouteMeta> {
-  if (!meta.weatherSlug) return meta;
+async function fetchOriginJsonCached(
+  apiPathAndQuery: string,
+  env: Env,
+  ctx: ExecutionContext,
+  ttlSec = 600,
+  timeoutMs = 1800
+): Promise<any | null> {
+  const cache = (caches as unknown as { default: Cache }).default;
+  const cacheReq = new Request(`${SITE_ORIGIN}${apiPathAndQuery}`, { method: "GET" });
   try {
-    const cache = (caches as unknown as { default: Cache }).default;
-    const hit = await cache.match(new Request(`${url.origin}/api/home?location=${encodeURIComponent(meta.weatherSlug)}`, { method: "GET" }));
-    if (!hit || !hit.ok) return meta;
-    const data: any = await hit.json();
+    const hit = await cache.match(cacheReq);
+    if (hit && hit.ok) {
+      return await hit.json();
+    }
+  } catch {
+    // ignore cache match error
+  }
+  if (!env.ORIGIN_API_URL) return null;
+  try {
+    const reqHeaders: Record<string, string> = { Accept: "application/json" };
+    if (env.ORIGIN_SHARED_SECRET) {
+      reqHeaders["X-Heeler-Origin-Secret"] = env.ORIGIN_SHARED_SECRET;
+    }
+    const resp = await fetchWithTimeout(`${env.ORIGIN_API_URL.replace(/\/+$/, "")}${apiPathAndQuery}`, {
+      method: "GET",
+      headers: reqHeaders,
+    }, timeoutMs);
+    if (!resp.ok) return null;
+    const text = await resp.text();
+    const parsed = JSON.parse(text);
+    const toCache = new Response(text, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": `public, max-age=${ttlSec}`,
+      },
+    });
+    ctx.waitUntil(cache.put(cacheReq, toCache));
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function enrichCitySeoFromEdgeCache(
+  _url: URL,
+  meta: SeoRouteMeta,
+  env: Env,
+  ctx: ExecutionContext
+): Promise<SeoRouteMeta> {
+  const lookupHub = meta.liveLookupHub || meta.weatherSlug;
+  if (!lookupHub) return meta;
+  try {
+    const data = await fetchOriginJsonCached(`/api/home?location=${encodeURIComponent(lookupHub)}`, env, ctx, 600, 1800);
+    if (!data) return meta;
     const curT = typeof data?.current?.temp_f === "number" ? Math.round(data.current.temp_f) : null;
     const cond = typeof data?.current?.condition === "string" ? data.current.condition : null;
     const hiMin = data?.today?.high_min_f;
     const hiMax = data?.today?.high_max_f;
     const loMin = data?.today?.low_min_f;
     const loMax = data?.today?.low_max_f;
+    const pres = typeof data?.current?.pressure_inhg === "number" ? data.current.pressure_inhg.toFixed(2) : null;
     if (curT === null || !cond) return meta;
     const localAlerts = Array.isArray(data?.alerts) ? data.alerts.filter((a: any) => a?.local_match).length : 0;
     const alertNote = localAlerts > 0 ? ` ${localAlerts} active NWS alert${localAlerts === 1 ? "" : "s"}.` : "";
@@ -719,15 +1005,250 @@ async function enrichCitySeoFromEdgeCache(url: URL, meta: SeoRouteMeta): Promise
       typeof hiMin === "number" && typeof hiMax === "number" && typeof loMin === "number" && typeof loMax === "number"
         ? ` Today's High ${hiMin}–${hiMax}°F, Low ${loMin}–${loMax}°F.`
         : "";
-    const liveSnippet = `Currently ${curT}°F (${cond}).${rangeNote}${alertNote}`;
+    const presNote = pres ? ` Pressure ${pres} inHg.` : "";
+    const liveSnippet = `Currently ${curT}°F (${cond}).${rangeNote}${presNote}${alertNote}`;
+
+    // Build concise 7-day SSR summary list for search engines & AI crawlers
+    let weeklyHtml = "";
+    if (Array.isArray(data?.weekly) && data.weekly.length > 0) {
+      const items = data.weekly.slice(0, 7).map((d: any) => {
+        const lbl = escapeHtml(String(d?.day_label || d?.date || ""));
+        const c = escapeHtml(String(d?.condition || ""));
+        const hi = typeof d?.high_min_f === "number" && typeof d?.high_max_f === "number" ? `${Math.round((d.high_min_f + d.high_max_f) / 2)}°F` : "";
+        const lo = typeof d?.low_min_f === "number" && typeof d?.low_max_f === "number" ? `${Math.round((d.low_min_f + d.low_max_f) / 2)}°F` : "";
+        const pop = typeof d?.precip_chance_pct === "number" ? ` (${d.precip_chance_pct}% precip)` : "";
+        return `<li>${lbl}: ${c}, High ${hi} / Low ${lo}${pop}</li>`;
+      });
+      weeklyHtml = `<section aria-label="7-Day Forecast Summary" style="margin:10px 0 12px;font-size:0.84rem;color:#cbd5e1;"><strong style="color:#f8fafc;">Live Conditions &amp; 7-Day Outlook:</strong> ${escapeHtml(liveSnippet)}<ul style="margin:6px 0 0 18px;padding:0;line-height:1.5;">${items.join("")}</ul></section>`;
+    }
+
     return {
       ...meta,
       description: `${liveSnippet} ${meta.description}`.slice(0, 300),
       intro: `${liveSnippet} ${meta.intro}`,
+      extraBodyHtml: `${weeklyHtml}${meta.extraBodyHtml || ""}`,
     };
   } catch {
     return meta;
   }
+}
+
+function buildDynamicRobotsTxt(): Response {
+  const body = [
+    "User-agent: *",
+    "Allow: /",
+    "Disallow: /api/",
+    "",
+    "User-agent: Googlebot",
+    "Allow: /",
+    "Disallow: /api/",
+    "",
+    "User-agent: Bingbot",
+    "Allow: /",
+    "Disallow: /api/",
+    "",
+    "User-agent: OAI-SearchBot",
+    "Allow: /",
+    "Disallow: /api/",
+    "",
+    "User-agent: ChatGPT-User",
+    "Allow: /",
+    "Disallow: /api/",
+    "",
+    "User-agent: PerplexityBot",
+    "Allow: /",
+    "Disallow: /api/",
+    "",
+    "User-agent: Claude-SearchBot",
+    "Allow: /",
+    "Disallow: /api/",
+    "",
+    `Sitemap: ${SITE_ORIGIN}/sitemap.xml`,
+    "",
+  ].join("\n");
+  const hdrs = new Headers({
+    "Content-Type": "text/plain; charset=utf-8",
+    "Cache-Control": "public, max-age=3600",
+  });
+  applySecurityHeaders(hdrs, false, true);
+  return new Response(body, { status: 200, headers: hdrs });
+}
+
+function buildDynamicSitemapXml(): Response {
+  const today = new Date().toISOString().slice(0, 10);
+  const urls: Array<{ loc: string; changefreq: string; priority: string }> = [
+    { loc: `${SITE_ORIGIN}/`, changefreq: "hourly", priority: "1.0" },
+    { loc: `${SITE_ORIGIN}/severe`, changefreq: "hourly", priority: "0.95" },
+    { loc: `${SITE_ORIGIN}/precip`, changefreq: "hourly", priority: "0.90" },
+    { loc: `${SITE_ORIGIN}/counties`, changefreq: "daily", priority: "0.90" },
+    { loc: `${SITE_ORIGIN}/long-range`, changefreq: "daily", priority: "0.85" },
+    { loc: `${SITE_ORIGIN}/wildfire`, changefreq: "daily", priority: "0.80" },
+    { loc: `${SITE_ORIGIN}/drought`, changefreq: "weekly", priority: "0.75" },
+    { loc: `${SITE_ORIGIN}/space-weather`, changefreq: "daily", priority: "0.75" },
+    { loc: `${SITE_ORIGIN}/learn`, changefreq: "monthly", priority: "0.75" },
+    { loc: `${SITE_ORIGIN}/about`, changefreq: "monthly", priority: "0.70" },
+    { loc: `${SITE_ORIGIN}/rss.xml`, changefreq: "hourly", priority: "0.65" },
+  ];
+  // All 75 Arkansas Counties
+  for (const cSlug of Object.keys(AR_COUNTIES).sort()) {
+    urls.push({ loc: `${SITE_ORIGIN}/county/${cSlug}`, changefreq: "hourly", priority: "0.85" });
+  }
+  // Primary hubs (higher priority) + 170+ verified Arkansas & border cities
+  const seenCity = new Set<string>();
+  for (const hSlug of Object.keys(HUB_COORDS).sort()) {
+    if (hSlug === "helena-ar") continue; // canonicalize on helena-west-helena-ar
+    seenCity.add(hSlug);
+    const inAr = HUB_COORDS[hSlug].in_arkansas;
+    urls.push({ loc: `${SITE_ORIGIN}/weather/${hSlug}`, changefreq: "hourly", priority: inAr ? "0.85" : "0.70" });
+  }
+  for (const eSlug of Object.keys(EXTRA_VERIFIED_CITIES).sort()) {
+    if (seenCity.has(eSlug)) continue;
+    seenCity.add(eSlug);
+    urls.push({ loc: `${SITE_ORIGIN}/weather/${eSlug}`, changefreq: "hourly", priority: "0.75" });
+  }
+
+  const xmlItems = urls
+    .map(
+      (u) =>
+        `  <url>\n    <loc>${escapeXml(u.loc)}</loc>\n    <lastmod>${today}</lastmod>\n    <changefreq>${u.changefreq}</changefreq>\n    <priority>${u.priority}</priority>\n  </url>`
+    )
+    .join("\n");
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${xmlItems}\n</urlset>\n`;
+  const hdrs = new Headers({
+    "Content-Type": "application/xml; charset=utf-8",
+    "Cache-Control": "public, max-age=3600",
+  });
+  applySecurityHeaders(hdrs, false, true);
+  return new Response(xml, { status: 200, headers: hdrs });
+}
+
+function buildLlmsTxt(): Response {
+  const countyLinks = Object.entries(AR_COUNTIES)
+    .sort((a, b) => a[1].name.localeCompare(b[1].name))
+    .map(([slug, c]) => `- [${c.name} County, AR (${c.seat})](${SITE_ORIGIN}/county/${slug})`)
+    .join("\n");
+  const body = `# Heeler Weather Network
+
+> Independent, 100% free, ad-free, and zero-tracker AI-calibrated probabilistic weather forecasting platform for all 75 Arkansas counties plus a 50-mile border buffer.
+
+## Overview
+Heeler Weather Network (${SITE_ORIGIN}) blends 10 open physics and AI weather models (203 ensemble members), 7 custom Arkansas machine learning models (including ML-MOS v7, Severe ML, and 3D Microclimate Kriging), and 143+ live 5-minute Arkansas ASOS/AWOS/ARDOT surface weather stations with 6-gate automated quality control.
+
+## Core Capabilities
+- **Hyper-Local Arkansas Forecasts:** Hourly, 7-day, barometric pressure, and probabilistic temperature/precipitation ranges for every Arkansas city, town, ZIP code, and all 75 counties.
+- **2048px Live NEXRAD Dual-Pol Radar + 2-Hour AI Future Radar:** Raw WSR-88D Level II sweeps across 7 Arkansas-covering radar sites (KLZK, KSRX, KNQA, KSHV, KSGF, KDGX, KPAH) with time-synced GOES-19 satellite and GLM lightning.
+- **Days 1–8 Severe Weather Outlooks:** Independent 0–5 severe thunderstorm, tornado, hail, and wind probabilities compared side-by-side with Official NOAA SPC outlooks and 3 km NOAA REFS supercell rotation swaths.
+- **Precipitation, Snow, Ice & River Flood Gauges:** Most-likely and 90th-percentile accumulation maps, WPC ERO/WSSI outlooks, and live NWPS Arkansas river gauges.
+- **Long-Range & Seasonal Outlooks:** 6–10 Day, 8–14 Day, 1-Month (ECMWF EC46), and 3-Month Seasonal (SEAS5 + ENSO) outlooks compared directly with Official NOAA CPC.
+- **100% Free & Private:** Zero ads, zero paywalls, zero tracking cookies, zero third-party analytics, free VAPID county lock-screen tornado/storm alerts, and automatic Cloudflare Edge NWS failover.
+
+## Key Pages
+- [Home — Live Arkansas Forecast & Dual Radar](${SITE_ORIGIN}/)
+- [All 75 Arkansas Counties Directory](${SITE_ORIGIN}/counties)
+- [Arkansas Severe Weather Outlook (Days 1–8)](${SITE_ORIGIN}/severe)
+- [Arkansas Precipitation, Snow, Ice & River Gauges](${SITE_ORIGIN}/precip)
+- [Long-Range & Seasonal Outlooks (6–10d, 8–14d, 1-Mo, 3-Mo)](${SITE_ORIGIN}/long-range)
+- [Arkansas Wildfire Danger & 75-County Burn Bans](${SITE_ORIGIN}/wildfire)
+- [Arkansas Drought Monitor (USDM D0–D4)](${SITE_ORIGIN}/drought)
+- [Arkansas Space Weather, Aurora, Moon Phases & Meteor Showers](${SITE_ORIGIN}/space-weather)
+- [Learn Arkansas Meteorology & FAQ](${SITE_ORIGIN}/learn)
+- [About & Open-Data Verification](${SITE_ORIGIN}/about)
+- [Live Arkansas Weather & Severe Alerts RSS Feed](${SITE_ORIGIN}/rss.xml)
+
+## Major Arkansas City Forecasts
+- [Little Rock, AR](${SITE_ORIGIN}/weather/little-rock-ar)
+- [Fayetteville, AR](${SITE_ORIGIN}/weather/fayetteville-ar)
+- [Fort Smith, AR](${SITE_ORIGIN}/weather/fort-smith-ar)
+- [Jonesboro, AR](${SITE_ORIGIN}/weather/jonesboro-ar)
+- [Conway, AR](${SITE_ORIGIN}/weather/conway-ar)
+- [Bentonville, AR](${SITE_ORIGIN}/weather/bentonville-ar)
+- [Rogers, AR](${SITE_ORIGIN}/weather/rogers-ar)
+- [Springdale, AR](${SITE_ORIGIN}/weather/springdale-ar)
+- [Hot Springs, AR](${SITE_ORIGIN}/weather/hot-springs-ar)
+- [Pine Bluff, AR](${SITE_ORIGIN}/weather/pine-bluff-ar)
+- [Texarkana, AR](${SITE_ORIGIN}/weather/texarkana-ar)
+- [El Dorado, AR](${SITE_ORIGIN}/weather/el-dorado-ar)
+- [Searcy, AR](${SITE_ORIGIN}/weather/searcy-ar)
+- [Beebe, AR](${SITE_ORIGIN}/weather/beebe-ar)
+- [Cabot, AR](${SITE_ORIGIN}/weather/cabot-ar)
+- [Benton, AR](${SITE_ORIGIN}/weather/benton-ar)
+- [Russellville, AR](${SITE_ORIGIN}/weather/russellville-ar)
+- [Harrison, AR](${SITE_ORIGIN}/weather/harrison-ar)
+- [Mountain Home, AR](${SITE_ORIGIN}/weather/mountain-home-ar)
+- [Batesville, AR](${SITE_ORIGIN}/weather/batesville-ar)
+
+## All 75 Arkansas Counties
+${countyLinks}
+`;
+  const hdrs = new Headers({
+    "Content-Type": "text/plain; charset=utf-8",
+    "Cache-Control": "public, max-age=3600",
+  });
+  applySecurityHeaders(hdrs, false, true);
+  return new Response(body, { status: 200, headers: hdrs });
+}
+
+async function buildLiveRssFeed(env: Env, ctx: ExecutionContext): Promise<Response> {
+  const nowRfc = new Date().toUTCString();
+  const items: string[] = [];
+
+  const [alertsData, lrData, fayData, jbrData, fsmData, hotData, eldData] = await Promise.all([
+    fetchOriginJsonCached("/api/alerts", env, ctx, 180, 1800),
+    fetchOriginJsonCached("/api/home?location=little-rock-ar", env, ctx, 600, 1800),
+    fetchOriginJsonCached("/api/home?location=fayetteville-ar", env, ctx, 600, 1800),
+    fetchOriginJsonCached("/api/home?location=jonesboro-ar", env, ctx, 600, 1800),
+    fetchOriginJsonCached("/api/home?location=fort-smith-ar", env, ctx, 600, 1800),
+    fetchOriginJsonCached("/api/home?location=hot-springs-ar", env, ctx, 600, 1800),
+    fetchOriginJsonCached("/api/home?location=el-dorado-ar", env, ctx, 600, 1800),
+  ]);
+
+  const alertList: any[] = Array.isArray(alertsData?.alerts) ? alertsData.alerts : Array.isArray(alertsData) ? alertsData : [];
+  for (const al of alertList.slice(0, 12)) {
+    const ev = String(al?.event || "Weather Alert");
+    const area = String(al?.area_desc || "Arkansas");
+    const headline = String(al?.headline || `${ev} — ${area}`);
+    const desc = String(al?.description || headline).slice(0, 400);
+    const id = String(al?.id || `${ev}-${area}`);
+    items.push(
+      `    <item>\n      <title>${escapeXml(`[ALERT] ${ev} — ${area}`)}</title>\n      <link>${SITE_ORIGIN}/severe</link>\n      <guid isPermaLink="false">${escapeXml(`alert-${id}`)}</guid>\n      <pubDate>${nowRfc}</pubDate>\n      <description>${escapeXml(desc)}</description>\n    </item>`
+    );
+  }
+
+  const regionalHubs: Array<[string, string, any]> = [
+    ["little-rock-ar", "Little Rock / Central AR", lrData],
+    ["fayetteville-ar", "Fayetteville / Northwest AR", fayData],
+    ["jonesboro-ar", "Jonesboro / Northeast AR", jbrData],
+    ["fort-smith-ar", "Fort Smith / River Valley", fsmData],
+    ["hot-springs-ar", "Hot Springs / Ouachitas", hotData],
+    ["el-dorado-ar", "El Dorado / South AR", eldData],
+  ];
+  const dayTag = new Date().toISOString().slice(0, 10);
+  for (const [slug, label, data] of regionalHubs) {
+    if (!data?.current || !data?.today) continue;
+    const curT = Math.round(Number(data.current.temp_f ?? 0));
+    const cond = String(data.current.condition || "Live Weather");
+    const hi = data.today.high_min_f != null && data.today.high_max_f != null ? `${data.today.high_min_f}–${data.today.high_max_f}°F` : "";
+    const lo = data.today.low_min_f != null && data.today.low_max_f != null ? `${data.today.low_min_f}–${data.today.low_max_f}°F` : "";
+    const pop = Number(data.today.precip_chance_pct ?? 0);
+    const summary = `${label}: Currently ${curT}°F (${cond}). Today High ${hi}, Low ${lo}, Precip Odds ${pop}%. Full hourly & 7-day forecast plus live 2048px NEXRAD dual radar at ${SITE_ORIGIN}/weather/${slug}`;
+    items.push(
+      `    <item>\n      <title>${escapeXml(`${label} Forecast: ${curT}°F (${cond}), High ${hi}`)}</title>\n      <link>${SITE_ORIGIN}/weather/${slug}</link>\n      <guid isPermaLink="false">${escapeXml(`wx-${slug}-${dayTag}`)}</guid>\n      <pubDate>${nowRfc}</pubDate>\n      <description>${escapeXml(summary)}</description>\n    </item>`
+    );
+  }
+
+  if (items.length === 0) {
+    items.push(
+      `    <item>\n      <title>Heeler Weather Network — Live Arkansas AI Forecast &amp; NEXRAD Radar</title>\n      <link>${SITE_ORIGIN}/</link>\n      <guid isPermaLink="false">heeler-home-${dayTag}</guid>\n      <pubDate>${nowRfc}</pubDate>\n      <description>100% free, zero-tracker Arkansas weather across all 75 counties: 10-model blends, 7 custom AI models, 2048px NEXRAD dual radar, and free county alerts.</description>\n    </item>`
+    );
+  }
+
+  const rss = `<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">\n  <channel>\n    <title>Heeler Weather Network — Arkansas Weather &amp; Severe Alerts</title>\n    <link>${SITE_ORIGIN}/</link>\n    <atom:link href="${SITE_ORIGIN}/rss.xml" rel="self" type="application/rss+xml" />\n    <description>Independent 100% free, zero-tracker Arkansas weather forecasts, 2048px NEXRAD radar, and live NWS severe alerts across all 75 Arkansas counties.</description>\n    <language>en-us</language>\n    <lastBuildDate>${nowRfc}</lastBuildDate>\n    <ttl>15</ttl>\n${items.join("\n")}\n  </channel>\n</rss>\n`;
+  const hdrs = new Headers({
+    "Content-Type": "application/rss+xml; charset=utf-8",
+    "Cache-Control": "public, max-age=300",
+  });
+  applySecurityHeaders(hdrs, false, true);
+  return new Response(rss, { status: 200, headers: hdrs });
 }
 
 function cloneWithSecurityHeaders(resp: Response, isHtml: boolean, crossOriginResource = false): Response {
@@ -736,11 +1257,38 @@ function cloneWithSecurityHeaders(resp: Response, isHtml: boolean, crossOriginRe
   return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: hdrs });
 }
 
-async function serveSeoHtml(request: Request, url: URL, normPath: string, env: Env): Promise<Response> {
+async function serveSeoHtml(request: Request, url: URL, normPath: string, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const cleanPath = normPath.replace(/\/+$/, "").toLowerCase() || "/";
+
+  // Dynamic crawl, search-engine, AI-search & RSS discovery endpoints (always fresh at Cloudflare Edge!)
+  if (cleanPath === "/robots.txt") {
+    const r = buildDynamicRobotsTxt();
+    return request.method === "HEAD" ? new Response(null, { status: r.status, headers: r.headers }) : r;
+  }
+  if (cleanPath === "/sitemap.xml") {
+    const r = buildDynamicSitemapXml();
+    return request.method === "HEAD" ? new Response(null, { status: r.status, headers: r.headers }) : r;
+  }
+  if (cleanPath === "/llms.txt" || cleanPath === "/llms-full.txt") {
+    const r = buildLlmsTxt();
+    return request.method === "HEAD" ? new Response(null, { status: r.status, headers: r.headers }) : r;
+  }
+  if (cleanPath === "/rss.xml" || cleanPath === "/feed.xml") {
+    const r = await buildLiveRssFeed(env, ctx);
+    return request.method === "HEAD" ? new Response(null, { status: r.status, headers: r.headers }) : r;
+  }
+  if (cleanPath === `/${INDEXNOW_KEY}.txt`) {
+    const hdrs = new Headers({
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "public, max-age=86400",
+    });
+    applySecurityHeaders(hdrs, false, true);
+    return new Response(request.method === "HEAD" ? null : INDEXNOW_KEY, { status: 200, headers: hdrs });
+  }
+
   if (!env.ASSETS) {
     return jsonResp({ error: "Not Found" }, 404);
   }
-  const cleanPath = normPath.replace(/\/+$/, "").toLowerCase() || "/";
   const tabParam = (url.searchParams.get("tab") || "").trim().toLowerCase();
   if (
     (cleanPath === "/santa" ||
@@ -756,13 +1304,18 @@ async function serveSeoHtml(request: Request, url: URL, normPath: string, env: E
     applySecurityHeaders(redirHdrs, false);
     return new Response(null, { status: 302, headers: redirHdrs });
   }
-  // Never rewrite real static asset files (JS, CSS, images, fonts, XML, TXT, manifests, JSON)
+  // Never rewrite real static asset files — and return a TRUE 404 (not SPA soft-404 HTML!) for missing static files
   const lastSeg = normPath.split("/").pop() || "";
   const isKnownStaticAsset = /\.(?:js|mjs|css|png|jpg|jpeg|webp|gif|svg|ico|woff2?|ttf|json|xml|txt|webmanifest|map)$/i.test(lastSeg);
   if (isKnownStaticAsset) {
     const assetFetch = await env.ASSETS.fetch(new Request(`${SITE_ORIGIN}${normPath}`, { method: request.method }));
     const ctype = (assetFetch.headers.get("content-type") || "").toLowerCase();
-    return cloneWithSecurityHeaders(assetFetch, ctype.includes("text/html"));
+    if (ctype.includes("text/html")) {
+      const nfHdrs = new Headers({ "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-cache" });
+      applySecurityHeaders(nfHdrs, false);
+      return new Response(request.method === "HEAD" ? null : "Not Found", { status: 404, headers: nfHdrs });
+    }
+    return cloneWithSecurityHeaders(assetFetch, false);
   }
 
   let assetResp = await env.ASSETS.fetch(new Request(`${SITE_ORIGIN}/`, { method: "GET" }));
@@ -787,7 +1340,7 @@ async function serveSeoHtml(request: Request, url: URL, normPath: string, env: E
   const normUrl = new URL(`${SITE_ORIGIN}${normPath}${url.search}`);
   const rawHtml = await assetResp.text();
   const baseMeta = resolveSeoMetadata(normUrl);
-  const meta = await enrichCitySeoFromEdgeCache(normUrl, baseMeta);
+  const meta = await enrichCitySeoFromEdgeCache(normUrl, baseMeta, env, ctx);
   const rewritten = injectSeoIntoHtml(rawHtml, meta);
   const headers = new Headers(assetResp.headers);
   headers.set("Content-Type", "text/html; charset=utf-8");
@@ -1165,7 +1718,7 @@ export default {
       if (request.method !== "GET" && request.method !== "HEAD") {
         return jsonResp({ error: "Method Not Allowed" }, 405, corsHeadersFor(request, true));
       }
-      return serveSeoHtml(request, url, normPath, env);
+      return serveSeoHtml(request, url, normPath, env, ctx);
     }
 
     // Strict per-route HTTP method allowlist on API routes

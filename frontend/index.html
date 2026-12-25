@@ -12,30 +12,34 @@
     <link rel="shortcut icon" href="/favicon.ico" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <title>Heeler Weather Network — Arkansas AI Probabilistic Weather</title>
+    <title>Heeler Weather Network — Arkansas AI Probabilistic Weather &amp; Live Radar</title>
     <meta
       name="description"
-      content="Independent 100% free & zero-tracker AI-calibrated probabilistic weather forecasting for Arkansas + 50-mile border buffer: live NEXRAD Level II dual radar, time-synced GOES-19 satellite & GLM lightning, 8-model ensembles, Days 1–8 severe, 6–10d/8–14d/1-Month/3-Month seasonal outlooks, Space Weather & meteor showers, and free county severe alerts."
+      content="Independent 100% free & zero-tracker Arkansas weather across all 75 counties: 10-model ensembles (203 members), 7 custom Arkansas AI models, 143+ live sensors, 2048px NEXRAD dual radar + 2-hr AI future radar, GOES-19 satellite, Days 1–8 severe, and free county tornado alerts."
     />
+    <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
+    <meta name="geo.region" content="US-AR" />
+    <meta name="geo.placename" content="Arkansas" />
     <link rel="canonical" href="https://heelerwn.com/" />
+    <link rel="alternate" type="application/rss+xml" title="Heeler Weather Network — Arkansas Weather & Severe Alerts" href="https://heelerwn.com/rss.xml" />
     <meta name="msvalidate.01" content="6A33EE753979B9C019F65293D222F352" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Heeler Weather Network" />
     <meta property="og:url" content="https://heelerwn.com/" />
-    <meta property="og:title" content="Heeler Weather Network — Arkansas AI Probabilistic Weather" />
+    <meta property="og:title" content="Heeler Weather Network — Arkansas AI Probabilistic Weather &amp; Live Radar" />
     <meta
       property="og:description"
-      content="Independent AI-calibrated Arkansas weather: live NEXRAD dual radar, synced GOES-19 satellite & GLM lightning, 8-model ensembles, and free county severe alerts."
+      content="100% free & zero-tracker Arkansas weather across all 75 counties: 10-model blends, 7 custom AI models, 2048px NEXRAD dual radar, GOES-19 satellite, Days 1–8 severe & free county alerts."
     />
     <meta property="og:image" content="https://heelerwn.com/og-banner.jpg" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="Heeler Weather Network — Arkansas AI Probabilistic Weather" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Heeler Weather Network — Arkansas AI Probabilistic Weather" />
+    <meta name="twitter:title" content="Heeler Weather Network — Arkansas AI Probabilistic Weather &amp; Live Radar" />
     <meta
       name="twitter:description"
-      content="Independent AI-calibrated Arkansas weather: live NEXRAD dual radar, synced GOES-19 satellite & GLM lightning, 8-model ensembles, and free county severe alerts."
+      content="100% free & zero-tracker Arkansas weather across all 75 counties: 10-model blends, 7 custom AI models, 2048px NEXRAD dual radar, GOES-19 satellite & free county alerts."
     />
     <meta name="twitter:image" content="https://heelerwn.com/og-banner.jpg" />
     <script id="heeler-jsonld" type="application/ld+json">
@@ -47,8 +51,17 @@
             "@id": "https://heelerwn.com/#website",
             "url": "https://heelerwn.com/",
             "name": "Heeler Weather Network",
-            "description": "Independent 100% free & zero-tracker AI-calibrated probabilistic weather forecasting for Arkansas and the 50-mile border buffer.",
-            "inLanguage": "en-US"
+            "alternateName": "HeelerWN",
+            "description": "Independent 100% free & zero-tracker AI-calibrated probabilistic weather forecasting for all 75 Arkansas counties and the 50-mile border buffer.",
+            "inLanguage": "en-US",
+            "potentialAction": {
+              "@type": "SearchAction",
+              "target": {
+                "@type": "EntryPoint",
+                "urlTemplate": "https://heelerwn.com/weather/{search_term_string}"
+              },
+              "query-input": "required name=search_term_string"
+            }
           },
           {
             "@type": "Organization",
@@ -60,7 +73,11 @@
               "https://github.com/HeelerWN/heeler-weather-network",
               "https://www.facebook.com/1573147412540180"
             ],
-            "description": "Independent open-data Arkansas weather intelligence powered by local FOSS meteorological AI, multi-center ensembles, NEXRAD Level II dual radar, and GOES-19 satellite."
+            "areaServed": {
+              "@type": "State",
+              "name": "Arkansas"
+            },
+            "description": "Independent open-data Arkansas weather intelligence powered by 10-model blends, 7 custom Arkansas AI models, 143+ live sensors, 2048px NEXRAD Level II dual radar, and GOES-19 satellite."
           },
           {
             "@type": "WebApplication",
@@ -88,9 +105,11 @@
     <div id="root">
       <main style="max-width:960px;margin:0 auto;padding:24px 16px;font-family:system-ui,-apple-system,sans-serif;color:#f3f0e8;background:#2f343c;min-height:100vh;">
         <h1 id="seo-h1" style="font-size:1.5rem;font-weight:700;margin:0 0 8px;color:#f8fafc;">Heeler Weather Network — Arkansas AI Probabilistic Weather</h1>
-        <p id="seo-intro" style="font-size:0.95rem;line-height:1.5;margin:0 0 16px;color:#94a3b8;">Independent 100% free and zero-tracker AI-calibrated probabilistic weather forecasting for all 75 Arkansas counties plus a 50-mile border buffer: live NEXRAD Level II dual radar, time-synced GOES-19 satellite and GLM lightning, 8-model ensembles, Days 1–8 severe outlooks, 6–10d/8–14d/1-Month/3-Month long-range &amp; seasonal outlooks, Space Weather, Moon Phases &amp; Meteor Showers, and free county severe alerts.</p>
+        <p id="seo-intro" style="font-size:0.95rem;line-height:1.5;margin:0 0 16px;color:#94a3b8;">Independent 100% free and zero-tracker AI-calibrated probabilistic weather forecasting for all 75 Arkansas counties plus a 50-mile border buffer: 10-model ensembles (203 members), 7 custom Arkansas AI models (ML-MOS v7), 143+ live Arkansas sensors, 2048px NEXRAD Level II dual radar + 2-hour AI future radar, time-synced GOES-19 satellite and GLM lightning, Days 1–8 severe outlooks, 6–10d/8–14d/1-Month/3-Month seasonal outlooks, Space Weather, and free county severe alerts.</p>
+        <div id="seo-extra"></div>
         <nav aria-label="Heeler Weather Network Sections" style="display:flex;flex-wrap:wrap;gap:10px;font-size:0.875rem;margin-bottom:14px;">
           <a href="/" style="color:#38bdf8;">Arkansas Forecast</a>
+          <a href="/counties" style="color:#38bdf8;">All 75 Arkansas Counties</a>
           <a href="/precip" style="color:#38bdf8;">Precipitation &amp; QPF</a>
           <a href="/severe" style="color:#38bdf8;">Severe Weather (Days 1–8)</a>
           <a href="/long-range" style="color:#38bdf8;">Long-Range &amp; Seasonal (6–10d · 8–14d · 1-Mo · 3-Mo)</a>
@@ -99,6 +118,7 @@
           <a href="/space-weather" style="color:#38bdf8;">Space Weather, Moon &amp; Meteors</a>
           <a href="/learn" style="color:#38bdf8;">Learn Meteorology &amp; FAQ</a>
           <a href="/about" style="color:#38bdf8;">About &amp; Open Data</a>
+          <a href="/rss.xml" style="color:#38bdf8;">RSS Alerts Feed</a>
         </nav>
         <nav aria-label="Arkansas Cities" style="display:flex;flex-wrap:wrap;gap:10px;font-size:0.8rem;color:#94a3b8;">
           <a href="/weather/little-rock-ar" style="color:#7dd3fc;">Little Rock</a>

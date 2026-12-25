@@ -1,0 +1,18 @@
+[Unit]
+Description=Heeler Weather Network — Autonomous IndexNow Search Indexing Submitter
+After=network-online.target heeler-weather.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/HeelerWN/Desktop/HeelerWN AI systm
+ExecStart=/usr/bin/python3 "/home/HeelerWN/Desktop/HeelerWN AI systm/infra/scripts/indexnow-submit.py"
+TimeoutStartSec=45
+MemoryMax=128M
+TasksMax=32
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/mnt/heeler-data/heeler-weather/data
+StandardOutput=journal
+StandardError=journal

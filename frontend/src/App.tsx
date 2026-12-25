@@ -208,6 +208,30 @@ function parseWeatherPathSlug(): string | null {
   return m ? m[1] : null;
 }
 
+function parseCountyPathSlug(): string | null {
+  if (typeof window === 'undefined') return null;
+  const m = window.location.pathname.toLowerCase().match(/^\/county\/([a-z0-9-]+)-county-ar\/?$/);
+  return m ? m[1] : null;
+}
+
+function normalizeCountySlug(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+}
+
+function resolveCountyPlaceIn(places: ArPlaceEntry[], countySlug: string): ArPlaceEntry | null {
+  const target = countySlug.toLowerCase().trim();
+  let best: ArPlaceEntry | null = null;
+  for (const p of places) {
+    if (p.state !== 'AR') continue;
+    if (normalizeCountySlug(p.county) === target) {
+      if (!best || p.tier < best.tier || (p.tier === best.tier && Boolean(p.hubId) && !best.hubId)) {
+        best = p;
+      }
+    }
+  }
+  return best;
+}
+
 let cachedPlacesPromise: Promise<ArPlaceEntry[]> | null = null;
 function loadArkansasPlaces(): Promise<ArPlaceEntry[]> {
   if (!cachedPlacesPromise) {
@@ -259,7 +283,7 @@ function normalizePrimaryHubSlug(slug: string | null): string | null {
 
 function hasExplicitUrlLocation(): boolean {
   if (typeof window === 'undefined') return false;
-  if (parseWeatherPathSlug()) return true;
+  if (parseWeatherPathSlug() || parseCountyPathSlug()) return true;
   const sp = new URLSearchParams(window.location.search);
   if (sp.get('loc')) return true;
   const lat = Number(sp.get('lat'));
@@ -355,7 +379,7 @@ export function App() {
         return spTab;
       }
       const cleanPath = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
-      if (cleanPath.startsWith('/weather/')) return 'home';
+      if (cleanPath.startsWith('/weather/') || cleanPath.startsWith('/county/')) return 'home';
       const mapped = PATH_TO_TAB[cleanPath];
       if (mapped === 'santa' && !isSantaTrackerSeason()) return 'home';
       if (mapped) return mapped;
@@ -368,9 +392,10 @@ export function App() {
     () => !INIT_HAS_URL_LOC && !DEFAULT_SAVED
   );
   const initialWeatherSlugRef = useRef<string | null>(parseWeatherPathSlug());
+  const initialCountySlugRef = useRef<string | null>(parseCountyPathSlug());
   const [slugInitPending, setSlugInitPending] = useState<boolean>(() => {
     const slug = initialWeatherSlugRef.current;
-    return Boolean(slug && !normalizePrimaryHubSlug(slug));
+    return Boolean((slug && !normalizePrimaryHubSlug(slug)) || initialCountySlugRef.current);
   });
   const [selectedLoc, setSelectedLoc] = useState<string>(() => {
     if (typeof window !== 'undefined') {
@@ -398,7 +423,7 @@ export function App() {
   } | null>(() => {
     if (typeof window !== 'undefined') {
       const slug = parseWeatherPathSlug();
-      if (slug) return null;
+      if (slug || parseCountyPathSlug()) return null;
       const sp = new URLSearchParams(window.location.search);
       const lat = Number(sp.get('lat'));
       const lon = Number(sp.get('lon'));
@@ -763,7 +788,12 @@ export function App() {
     const sp = new URLSearchParams();
 
     if (activeTab === 'home') {
-      if (customCoords) {
+      const curCountySlug = parseCountyPathSlug();
+      const activeCountyName = customCoords?.county || homeData?.location.county || locations.find((l) => l.id === selectedLoc)?.county || '';
+      const activeState = customCoords?.state || homeData?.location.state || locations.find((l) => l.id === selectedLoc)?.state || 'AR';
+      if (curCountySlug && activeState === 'AR' && activeCountyName && normalizeCountySlug(activeCountyName) === curCountySlug) {
+        nextPath = `/county/${curCountySlug}-county-ar`;
+      } else if (customCoords) {
         if (customCoords.label) {
           const slug = slugifyPlace(customCoords.label, customCoords.state || 'AR');
           const curPathSlug = parseWeatherPathSlug();
@@ -801,10 +831,13 @@ export function App() {
       : locations.find((l) => l.id === selectedLoc)
       ? `${locations.find((l) => l.id === selectedLoc)!.name}, ${locations.find((l) => l.id === selectedLoc)!.state}`
       : 'Arkansas';
+    const countyTitleName = homeData?.location.county || customCoords?.county || locations.find((l) => l.id === selectedLoc)?.county || '';
 
     const titleByTab: Record<TabId, string> = {
       home:
-        nextPath.startsWith('/weather/')
+        nextPath.startsWith('/county/') && countyTitleName
+          ? `${countyTitleName} County, AR Weather Forecast & Live NEXRAD Radar | Heeler Weather Network`
+          : nextPath.startsWith('/weather/')
           ? `${locName} Weather Forecast & Live NEXRAD Radar | Heeler Weather Network`
           : 'Heeler Weather Network — Arkansas AI Probabilistic Weather & Live Radar',
       precip: 'Arkansas Precipitation, Rainfall & Snowfall Forecast | Heeler Weather Network',
@@ -1055,11 +1088,12 @@ export function App() {
     });
   }, [homeData?.location.name, homeData?.location.county, homeData?.location.state, homeData?.location.lat, homeData?.location.lon]);
 
-  // Lazily resolve non-hub /weather/<slug> URLs via dynamic arkansasPlaces chunk (saves 196 KB off initial Home bundle)
+  // Lazily resolve non-hub /weather/<slug> and /county/<county>-county-ar URLs via dynamic arkansasPlaces chunk
   useEffect(() => {
     if (!slugInitPending) return;
-    const slug = initialWeatherSlugRef.current || parseWeatherPathSlug();
-    if (!slug) {
+    const weatherSlug = initialWeatherSlugRef.current || parseWeatherPathSlug();
+    const countySlug = initialCountySlugRef.current || parseCountyPathSlug();
+    if (!weatherSlug && !countySlug) {
       setSlugInitPending(false);
       return;
     }
@@ -1067,7 +1101,11 @@ export function App() {
     loadArkansasPlaces()
       .then((places) => {
         if (cancelled) return;
-        const place = resolveSlugPlaceIn(places, slug);
+        const place = weatherSlug
+          ? resolveSlugPlaceIn(places, weatherSlug)
+          : countySlug
+          ? resolveCountyPlaceIn(places, countySlug)
+          : null;
         const normalizedHub = place?.hubId ? normalizePrimaryHubSlug(place.hubId) : null;
         if (normalizedHub) {
           setSelectedLoc(normalizedHub);
