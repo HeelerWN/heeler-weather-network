@@ -13,9 +13,11 @@ Post types (all automatic with smart anti-spam cooldowns):
   1. morning          — Daily morning Arkansas forecast briefing (~6:30–8:30 AM Central)
   2. severe           — Severe weather outlook (SPC Day 1–3 Slight+, Heeler 2/5+ or Sig, or Days 4–8)
   3. overnight_severe — Dedicated evening bedtime severe briefing (~7:00–9:30 PM CT on active nights)
-  4. alert            — High-impact NWS alerts (Tornado/PDS Watch, Tornado Warning,
+  4. winter           — Arkansas snow, freezing rain / glaze ice & NOAA WSSI winter weather outlook
+  5. holiday          — Night-before Arkansas Holiday Outlook (~5:30–8:30 PM CT before major holidays)
+  6. alert            — High-impact NWS alerts (Tornado/PDS Watch, Tornado Warning,
                         Destructive/Considerable SVR, Flash Flood Emergency, Ice/Winter Storm)
-  5. longrange        — Days 6–10 & 8–14 CPC-matched pattern shifts, holidays & winter snow potential
+  7. longrange        — Days 6–10 & 8–14 CPC-matched pattern shifts, holidays & winter snow potential
 """
 
 from __future__ import annotations
@@ -338,6 +340,8 @@ def load_state() -> dict[str, Any]:
         "last_winter_ts": 0,
         "last_winter_rank": 0,
         "last_winter_sig": "",
+        "last_holiday_date": "",
+        "last_holiday_ts": 0,
         "last_longrange_ts": 0,
         "last_longrange_snow_pct": 0,
         "posted_alert_ids": {},
@@ -4718,6 +4722,715 @@ def build_morning_post() -> tuple[str, Path]:
     return ai_text, img_path
 
 
+# ---------------------------------------------------------------------------
+# Night-Before Arkansas Holiday Outlook (Automatic Year-Round Holiday Calendar)
+# ---------------------------------------------------------------------------
+def _easter_sunday(year: int) -> dt.date:
+    """Meeus/Jones/Butcher Gregorian Easter Sunday date algorithm."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return dt.date(year, month, day)
+
+
+def _nth_weekday_of_month(year: int, month: int, weekday: int, nth: int) -> dt.date:
+    """Return the nth weekday (0=Mon .. 6=Sun) of (year, month)."""
+    first = dt.date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + dt.timedelta(days=offset + (nth - 1) * 7)
+
+
+def _last_weekday_of_month(year: int, month: int, weekday: int) -> dt.date:
+    """Return the last weekday (0=Mon .. 6=Sun) of (year, month)."""
+    next_first = dt.date(year + 1, 1, 1) if month == 12 else dt.date(year, month + 1, 1)
+    last_day = next_first - dt.timedelta(days=1)
+    back = (last_day.weekday() - weekday) % 7
+    return last_day - dt.timedelta(days=back)
+
+
+def _annual_holidays_for_year(year: int) -> list[dict[str, Any]]:
+    """Return the 8 major US holidays for `year` with themed palettes & activity hints."""
+    return [
+        {
+            "key": "new_years_day",
+            "name": "New Year's Day",
+            "date": dt.date(year, 1, 1),
+            "badge_text": "HOLIDAY OUTLOOK · NEW YEAR'S DAY",
+            "badge_color": (67, 56, 202),
+            "accent_color": (250, 204, 21),
+            "card_border": (99, 102, 241),
+            "pill_border": (250, 204, 21, 225),
+            "morning_label": "MORNING",
+            "afternoon_label": "AFTERNOON",
+            "evening_label": "EVENING",
+            "morning_hours": (7, 8, 9),
+            "afternoon_hours": (13, 14, 15),
+            "evening_hours": (18, 19, 20),
+            "activity_hint": "New Year's Eve midnight cold, New Year's Day morning temps, and statewide travel conditions",
+            "greeting": "Happy New Year's Eve, Arkansas!",
+        },
+        {
+            "key": "easter_sunday",
+            "name": "Easter Sunday",
+            "date": _easter_sunday(year),
+            "badge_text": "HOLIDAY OUTLOOK · EASTER SUNDAY",
+            "badge_color": (4, 120, 87),
+            "accent_color": (253, 224, 71),
+            "card_border": (16, 185, 129),
+            "pill_border": (253, 224, 71, 225),
+            "morning_label": "SUNRISE",
+            "afternoon_label": "AFTERNOON",
+            "evening_label": "EVENING",
+            "morning_hours": (6, 7, 8),
+            "afternoon_hours": (13, 14, 15),
+            "evening_hours": (18, 19, 20),
+            "activity_hint": "Easter sunrise services, outdoor egg hunts, church travel, and afternoon family plans",
+            "greeting": "Good evening, Arkansas — Easter Sunday is tomorrow!",
+        },
+        {
+            "key": "memorial_day",
+            "name": "Memorial Day",
+            "date": _last_weekday_of_month(year, 5, 0),
+            "badge_text": "HOLIDAY OUTLOOK · MEMORIAL DAY",
+            "badge_color": (29, 78, 216),
+            "accent_color": (248, 113, 113),
+            "card_border": (59, 130, 246),
+            "pill_border": (147, 197, 253, 225),
+            "morning_label": "MORNING",
+            "afternoon_label": "AFTERNOON",
+            "evening_label": "EVENING",
+            "morning_hours": (8, 9, 10),
+            "afternoon_hours": (13, 14, 15),
+            "evening_hours": (18, 19, 20),
+            "activity_hint": "Memorial Day ceremonies, lake trips, outdoor cookouts, heat/storms, and return travel",
+            "greeting": "Good evening, Arkansas — here is your Memorial Day forecast!",
+        },
+        {
+            "key": "independence_day",
+            "name": "4th of July",
+            "date": dt.date(year, 7, 4),
+            "badge_text": "HOLIDAY OUTLOOK · 4TH OF JULY",
+            "badge_color": (185, 28, 28),
+            "accent_color": (96, 165, 250),
+            "card_border": (239, 68, 68),
+            "pill_border": (147, 197, 253, 225),
+            "morning_label": "MORNING",
+            "afternoon_label": "PEAK HEAT",
+            "evening_label": "FIREWORKS",
+            "morning_hours": (8, 9, 10),
+            "afternoon_hours": (14, 15, 16),
+            "evening_hours": (20, 21, 22),
+            "activity_hint": "4th of July daytime heat, lake & cookout conditions, pop-up storm odds, and evening fireworks visibility",
+            "greeting": "Happy 4th of July Eve, Arkansas!",
+        },
+        {
+            "key": "labor_day",
+            "name": "Labor Day",
+            "date": _nth_weekday_of_month(year, 9, 0, 1),
+            "badge_text": "HOLIDAY OUTLOOK · LABOR DAY",
+            "badge_color": (15, 118, 110),
+            "accent_color": (251, 191, 36),
+            "card_border": (20, 184, 166),
+            "pill_border": (251, 191, 36, 225),
+            "morning_label": "MORNING",
+            "afternoon_label": "AFTERNOON",
+            "evening_label": "EVENING",
+            "morning_hours": (8, 9, 10),
+            "afternoon_hours": (13, 14, 15),
+            "evening_hours": (18, 19, 20),
+            "activity_hint": "Labor Day cookouts, lakes, outdoor activities, heat/rain odds, and evening return travel",
+            "greeting": "Good evening, Arkansas — here is your Labor Day forecast!",
+        },
+        {
+            "key": "halloween",
+            "name": "Halloween",
+            "date": dt.date(year, 10, 31),
+            "badge_text": "HOLIDAY OUTLOOK · HALLOWEEN",
+            "badge_color": (194, 65, 12),
+            "accent_color": (251, 146, 60),
+            "card_border": (234, 88, 12),
+            "pill_border": (251, 146, 60, 225),
+            "morning_label": "MORNING",
+            "afternoon_label": "AFTERNOON",
+            "evening_label": "TRICK-OR-TREAT",
+            "morning_hours": (7, 8, 9),
+            "afternoon_hours": (13, 14, 15),
+            "evening_hours": (18, 19, 20),
+            "activity_hint": "Halloween evening trick-or-treating temperatures (6–8 PM), jacket/costume comfort, wind, and rain odds",
+            "greeting": "Good evening, Arkansas — Halloween is tomorrow!",
+        },
+        {
+            "key": "thanksgiving",
+            "name": "Thanksgiving Day",
+            "date": _nth_weekday_of_month(year, 11, 3, 4),
+            "badge_text": "HOLIDAY OUTLOOK · THANKSGIVING DAY",
+            "badge_color": (154, 52, 18),
+            "accent_color": (251, 191, 36),
+            "card_border": (217, 119, 6),
+            "pill_border": (251, 191, 36, 225),
+            "morning_label": "MORNING",
+            "afternoon_label": "AFTERNOON",
+            "evening_label": "EVENING",
+            "morning_hours": (7, 8, 9),
+            "afternoon_hours": (13, 14, 15),
+            "evening_hours": (18, 19, 20),
+            "activity_hint": "Thanksgiving travel across Arkansas highways, morning chill/frost, outdoor fryers/wind, and family gatherings",
+            "greeting": "Happy Thanksgiving Eve, Arkansas!",
+        },
+        {
+            "key": "christmas_day",
+            "name": "Christmas Day",
+            "date": dt.date(year, 12, 25),
+            "badge_text": "HOLIDAY OUTLOOK · CHRISTMAS DAY",
+            "badge_color": (185, 28, 28),
+            "accent_color": (250, 204, 21),
+            "card_border": (220, 38, 38),
+            "pill_border": (250, 204, 21, 225),
+            "morning_label": "MORNING",
+            "afternoon_label": "AFTERNOON",
+            "evening_label": "EVENING",
+            "morning_hours": (7, 8, 9),
+            "afternoon_hours": (13, 14, 15),
+            "evening_hours": (18, 19, 20),
+            "activity_hint": "Christmas morning cold/frost, family travel across Arkansas roads, and afternoon holiday sky conditions",
+            "greeting": "Merry Christmas Eve, Arkansas!",
+        },
+    ]
+
+
+def get_holiday_for_date(target_date: dt.date) -> dict[str, Any] | None:
+    """Return holiday metadata if `target_date` is one of our tracked annual holidays."""
+    for h in _annual_holidays_for_year(target_date.year):
+        if h["date"] == target_date:
+            return h
+    return None
+
+
+def get_next_upcoming_holiday(from_date: dt.date) -> dict[str, Any]:
+    """Return the nearest upcoming holiday on or after `from_date` (for --dry-run previewing year-round)."""
+    cands = _annual_holidays_for_year(from_date.year) + _annual_holidays_for_year(from_date.year + 1)
+    for h in cands:
+        if h["date"] >= from_date:
+            return h
+    return cands[0]
+
+
+def _short_sky_word(cond: str) -> str:
+    c = (cond or "").lower()
+    if "thunder" in c or "storm" in c:
+        return "Storms"
+    if "freezing" in c or "ice" in c or "sleet" in c:
+        return "Icy Mix"
+    if "snow" in c or "flurr" in c:
+        return "Snow"
+    if "shower" in c or "rain" in c or "drizzle" in c:
+        return "Rain"
+    if "fog" in c or "mist" in c:
+        return "Foggy"
+    if "overcast" in c or c.strip() == "cloudy":
+        return "Cloudy"
+    if "mostly cloudy" in c:
+        return "M. Cloudy"
+    if "partly" in c:
+        return "Pt. Cloudy"
+    if "mostly sunny" in c or "mostly clear" in c:
+        return "M. Clear"
+    if "clear" in c or "sunny" in c:
+        return "Clear"
+    return (cond or "Fair")[:10]
+
+
+def _extract_holiday_daypart_periods(
+    hub_data: dict[str, dict[str, Any]],
+    target_iso: str,
+    holiday: dict[str, Any],
+    fallback_lo: int,
+    fallback_hi: int,
+    fallback_cond: str,
+    fallback_pop: int,
+) -> list[dict[str, Any]]:
+    """Compute Morning / Afternoon / Evening period cards from Central AR (or statewide) hourly forecast."""
+    lr = hub_data.get("little-rock-ar") or next(iter(hub_data.values()), {})
+    hourly = [h for h in (lr.get("hourly") or []) if str(h.get("time_iso") or "").startswith(target_iso)]
+    if not hourly:
+        for hv in hub_data.values():
+            cand = [h for h in (hv.get("hourly") or []) if str(h.get("time_iso") or "").startswith(target_iso)]
+            if cand:
+                hourly = cand
+                break
+
+    def _summarize(label: str, hours: tuple[int, ...], fb_temp: int) -> dict[str, Any]:
+        h_set = {f"{target_iso}T{hr:02d}:" for hr in hours}
+        matched = [h for h in hourly if any(str(h.get("time_iso") or "").startswith(pref) for pref in h_set)]
+        if not matched:
+            return {
+                "label": label,
+                "temp_f": fb_temp,
+                "sky": _short_sky_word(fallback_cond),
+                "pop": fallback_pop,
+                "wind_mph": 0,
+            }
+        temps = []
+        pops = []
+        winds = []
+        conds = []
+        for h in matched:
+            tmin = h.get("temp_min_f")
+            tmax = h.get("temp_max_f")
+            if tmin is not None and tmax is not None:
+                temps.append((float(tmin) + float(tmax)) / 2.0)
+            elif tmin is not None:
+                temps.append(float(tmin))
+            elif tmax is not None:
+                temps.append(float(tmax))
+            pops.append(int(h.get("precip_chance_pct") or 0))
+            winds.append(int(round(float(h.get("wind_mph") or 0))))
+            if h.get("condition"):
+                conds.append(str(h.get("condition")))
+        mid_cond = conds[len(conds) // 2] if conds else fallback_cond
+        return {
+            "label": label,
+            "temp_f": round(sum(temps) / len(temps)) if temps else fb_temp,
+            "sky": _short_sky_word(mid_cond),
+            "pop": max(pops) if pops else fallback_pop,
+            "wind_mph": max(winds) if winds else 0,
+        }
+
+    fb_eve = round((fallback_hi + fallback_lo) / 2.0)
+    return [
+        _summarize(holiday.get("morning_label", "MORNING"), holiday.get("morning_hours", (7, 8, 9)), fallback_lo + 4),
+        _summarize(holiday.get("afternoon_label", "AFTERNOON"), holiday.get("afternoon_hours", (13, 14, 15)), fallback_hi),
+        _summarize(holiday.get("evening_label", "EVENING"), holiday.get("evening_hours", (18, 19, 20)), fb_eve),
+    ]
+
+
+def _fetch_day2_severe_summary() -> dict[str, Any]:
+    """Fetch statewide max Official NWS SPC & Heeler Model Day 2 severe risk across Arkansas."""
+    out = {"spc_cat": "NONE", "hlr_lvl": 0, "hlr_sig": 0, "peak_gust_mph": 0}
+    try:
+        d2 = http_get_json(f"{API_BASE}/api/severe?day=2", 25)
+        ar_pts = [p for p in (d2.get("points") or []) if p.get("in_arkansas", True)]
+        for p in ar_pts:
+            cat = str(p.get("spc_category") or "NONE").upper()
+            if SPC_RANK.get(cat, 0) > SPC_RANK.get(out["spc_cat"], 0):
+                out["spc_cat"] = cat
+            hlr_l = max(
+                int(p.get("tornado_intensity") or 0),
+                int(p.get("wind_intensity") or 0),
+                int(p.get("hail_intensity") or 0),
+            )
+            hlr_s = max(
+                int(p.get("tornado_sig") or 0),
+                int(p.get("wind_sig") or 0),
+                int(p.get("hail_sig") or 0),
+            )
+            if hlr_l > out["hlr_lvl"]:
+                out["hlr_lvl"] = hlr_l
+            if hlr_s > out["hlr_sig"]:
+                out["hlr_sig"] = hlr_s
+        se = d2.get("storm_environment") or {}
+        out["peak_gust_mph"] = int(round(float(se.get("peak_gust_mph") or 0)))
+    except Exception as exc:
+        print(f"[fb-poster] holiday Day 2 severe check failed: {exc}", file=sys.stderr)
+    return out
+
+
+def render_holiday_graphic(
+    hub_data: dict[str, dict[str, Any]],
+    hub_days: dict[str, dict[str, Any]],
+    holiday: dict[str, Any],
+    target_date: dt.date,
+    periods: list[dict[str, Any]],
+    d2_sev: dict[str, Any],
+    takeaways: list[str],
+    out_path: Path,
+) -> Path:
+    canvas = Image.new("RGBA", (1200, 750), (10, 15, 28, 255))
+    date_label = target_date.strftime("%a, %b %-d")
+    badge_color = tuple(holiday["badge_color"])
+    accent = tuple(holiday["accent_color"])
+    card_border = tuple(holiday["card_border"])
+    pill_border = tuple(holiday["pill_border"])
+
+    draw_header_footer(
+        canvas,
+        badge_text=holiday["badge_text"],
+        badge_color=badge_color,
+        title=f"{holiday['name']} Forecast — {date_label}",
+        subtitle="Night-Before Statewide Outlook · 10 Weather Models · 7 Custom Arkansas AI Models",
+        footer_right="heelerwn.com",
+    )
+
+    map_box = (32, 128, 756, 694)
+    d_bg = ImageDraw.Draw(canvas)
+    d_bg.rounded_rectangle((30, 126, 758, 696), radius=18, fill=(14, 20, 29, 255), outline=(*card_border, 220), width=2)
+    proj = draw_arkansas_base(canvas, map_box, round_bottom=True, radius=16, monochrome=False)
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+
+    plot_hubs = [
+        ("fayetteville-ar", "Fayetteville", 36.0626, -94.1574, -4, -26),
+        ("harrison-ar", "Harrison", 36.2298, -93.1077, 14, 28),
+        ("jonesboro-ar", "Jonesboro", 35.8423, -90.7043, -4, -26),
+        ("fort-smith-ar", "Fort Smith", 35.3859, -94.3985, -8, 28),
+        ("russellville-ar", "Russellville", 35.2784, -93.1338, 2, -28),
+        ("beebe-ar", "Beebe", 35.0726, -91.8915, 38, -24),
+        ("little-rock-ar", "Little Rock", 34.7465, -92.2896, 12, 26),
+        ("hot-springs-ar", "Hot Springs", 34.5037, -93.0552, -32, 28),
+        ("pine-bluff-ar", "Pine Bluff", 34.2284, -92.0032, 34, 26),
+        ("texarkana-ar", "Texarkana", 33.4418, -94.0377, 18, -26),
+        ("el-dorado-ar", "El Dorado", 33.2076, -92.6663, 24, -26),
+    ]
+    highs, lows, pops = [], [], []
+    precip_types: set[str] = set()
+    for hid, name, lat, lon, dx, dy in plot_hubs:
+        day_d = hub_days.get(hid)
+        if not day_d:
+            continue
+        if day_d.get("high_min_f") is None or day_d.get("low_min_f") is None:
+            continue
+        hi = round((float(day_d["high_min_f"]) + float(day_d.get("high_max_f", day_d["high_min_f"]))) / 2.0)
+        lo = round((float(day_d["low_min_f"]) + float(day_d.get("low_max_f", day_d["low_min_f"]))) / 2.0)
+        pop = int(day_d.get("precip_chance_pct") or 0)
+        pt = str(day_d.get("precip_type") or "None").strip()
+        if pt and pt.lower() != "none":
+            precip_types.add(pt)
+        highs.append(hi)
+        lows.append(lo)
+        pops.append(pop)
+        px, py = proj.pt(lon, lat)
+        color = (251, 191, 36) if hi >= 72 else ((56, 189, 248) if hi <= 48 else (248, 250, 252))
+        od.line([(px, py), (px + dx, py + dy)], fill=(148, 163, 184, 165), width=2)
+        od.ellipse((px - 4.5, py - 4.5, px + 4.5, py + 4.5), fill=(15, 23, 42, 245), outline=(255, 255, 255, 250), width=2)
+        draw_city_pill(od, px + dx, py + dy, name, f"{hi}° / {lo}°", pill_bg=(11, 17, 29, 238), val_color=color, border_color=pill_border)
+
+    # Compact legend tag in open bottom-left corner of map frame (zero overlap with NW AR / Fayetteville)
+    f_tag = load_font(12, bold=True)
+    tag_txt = f"{holiday['name']} High / Low (°F)"
+    tb = od.textbbox((0, 0), tag_txt, font=f_tag)
+    od.rounded_rectangle((46, 656, 46 + (tb[2] - tb[0]) + 22, 682), radius=8, fill=(10, 16, 28, 228), outline=pill_border, width=1)
+    od.text((57, 662), tag_txt, fill=(*accent, 255), font=f_tag)
+
+    draw_map_attribution(od, map_box)
+    composite_clipped(canvas, overlay, map_box, radius=16, round_bottom=True)
+
+    # Right Holiday Broadcast Panel
+    d = ImageDraw.Draw(canvas)
+    d.rounded_rectangle((774, 128, 1168, 694), radius=18, fill=(16, 23, 37), outline=card_border, width=2)
+    d.line([(798, 130), (1144, 130)], fill=accent, width=3)
+
+    lr_day = hub_days.get("little-rock-ar") or next(iter(hub_days.values()), {})
+    max_pop = max(pops) if pops else int(lr_day.get("precip_chance_pct") or 0)
+    wettest_day = max(hub_days.values(), key=lambda dv: int(dv.get("precip_chance_pct") or 0), default=lr_day)
+    cond = (wettest_day.get("condition") if max_pop >= 45 else lr_day.get("condition")) or "Variable Sky"
+
+    f_sec = load_font(14, bold=True)
+    f_big = load_font(26, bold=True)
+    f_body = load_font(15, bold=False)
+    f_small = load_font(14, bold=False)
+
+    d.text((796, 146), "STATEWIDE HOLIDAY OUTLOOK", fill=accent, font=f_sec)
+    if highs and lows:
+        hi_txt = f"Highs {min(highs)}°F" if min(highs) == max(highs) else f"Highs {min(highs)}°–{max(highs)}°F"
+        lo_txt = f"Lows {min(lows)}°F" if min(lows) == max(lows) else f"Lows {min(lows)}°–{max(lows)}°F"
+        d.text((796, 173), hi_txt, fill=(251, 191, 36), font=f_big)
+        d.text((796, 208), lo_txt, fill=(125, 211, 252), font=f_big)
+
+    d.line((796, 248, 1146, 248), fill=(44, 58, 84), width=1)
+    d.text((796, 260), fit_single_line(d, f"Sky: {cond} · Peak Precip: {max_pop}%", f_body, 350), fill=(241, 245, 249), font=f_body)
+    d.text((796, 286), fit_single_line(d, f"Sunrise {lr_day.get('sunrise', '--')} · Sunset {lr_day.get('sunset', '--')}", f_body, 350), fill=(148, 163, 184), font=f_body)
+
+    # 3-Column Holiday Daypart Strip (Morning / Afternoon / Evening or custom holiday windows)
+    d.text((796, 318), "DAYPART TIMING (CENTRAL AR)", fill=accent, font=load_font(12, bold=True))
+    card_w = 110
+    gap = 10
+    f_dp_lbl = load_font(11, bold=True)
+    f_dp_tmp = load_font(22, bold=True)
+    f_dp_sub = load_font(11, bold=False)
+    for idx_p, p in enumerate(periods[:3]):
+        cx0 = 796 + idx_p * (card_w + gap)
+        cy0, cx1, cy1 = 339, cx0 + card_w, 424
+        d.rounded_rectangle((cx0, cy0, cx1, cy1), radius=10, fill=(22, 32, 50), outline=(58, 76, 108), width=1)
+        lbl = fit_single_line(d, p["label"], f_dp_lbl, card_w - 10)
+        lb = d.textbbox((0, 0), lbl, font=f_dp_lbl)
+        d.text((cx0 + (card_w - (lb[2] - lb[0])) / 2, cy0 + 8), lbl, fill=accent, font=f_dp_lbl)
+        t_str = f"{p['temp_f']}°F"
+        tb = d.textbbox((0, 0), t_str, font=f_dp_tmp)
+        t_col = (251, 191, 36) if p["temp_f"] >= 72 else ((125, 211, 252) if p["temp_f"] <= 38 else (248, 250, 252))
+        d.text((cx0 + (card_w - (tb[2] - tb[0])) / 2, cy0 + 27), t_str, fill=t_col, font=f_dp_tmp)
+        sub_txt = f"{p['sky']} · {p['pop']}%"
+        sub_txt = fit_single_line(d, sub_txt, f_dp_sub, card_w - 8)
+        sb = d.textbbox((0, 0), sub_txt, font=f_dp_sub)
+        d.text((cx0 + (card_w - (sb[2] - sb[0])) / 2, cy0 + 60), sub_txt, fill=(186, 204, 226), font=f_dp_sub)
+
+    # Holiday Safety / Severe Status Chip
+    spc_cat = str(d2_sev.get("spc_cat") or "NONE").upper()
+    spc_r = SPC_RANK.get(spc_cat, 0)
+    hlr_l = int(d2_sev.get("hlr_lvl") or 0)
+    hlr_s = int(d2_sev.get("hlr_sig") or 0)
+    has_winter_pt = any(any(w in pt.lower() for w in ("snow", "ice", "freez", "sleet")) for pt in precip_types)
+    if spc_r > 0 or hlr_l > 0:
+        chip_bg = (153, 27, 27) if (max(spc_r, hlr_l) >= 2 or hlr_s >= 1) else (146, 64, 14)
+        nws_part = f"NWS {SPC_SHORT_LABELS.get(spc_cat, '0/5')}" if spc_r > 0 else "NWS 0/5"
+        hlr_part = f"Heeler {heeler_level_label(hlr_l, hlr_s, short=True)}"
+        chip_txt = f"SEVERE: {nws_part} · {hlr_part}".upper()
+    elif has_winter_pt and max_pop >= 20:
+        chip_bg = (30, 64, 175)
+        chip_txt = "WINTER PRECIP POSSIBLE · CHECK ROADS"
+    elif lows and min(lows) <= 32:
+        chip_bg = (22, 78, 99)
+        chip_txt = "NO SEVERE (0/5) · MORNING FREEZE LIKELY"
+    elif highs and max(highs) >= 92:
+        chip_bg = (146, 64, 14)
+        chip_txt = "NO SEVERE (0/5) · SUMMER HEAT CAUTION"
+    else:
+        chip_bg = (20, 83, 45)
+        chip_txt = "SEVERE RISK: NONE EXPECTED (0/5)"
+
+    f_chip = load_font(12, bold=True)
+    d.rounded_rectangle((796, 440, 1146, 474), radius=10, fill=chip_bg)
+    d.text((808, 450), fit_single_line(d, chip_txt, f_chip, 326), fill=(248, 250, 252), font=f_chip)
+
+    # Holiday Planning & Travel Takeaways
+    d.text((796, 492), "HOLIDAY PLANNING NOTES", fill=accent, font=load_font(13, bold=True))
+    y_txt = 516
+    for bullet in takeaways[:3]:
+        lines = wrap_text(d, f"• {clean_glyphs(bullet)}", f_small, 350, max_lines=3)
+        for ln in lines:
+            if y_txt > 664:
+                break
+            d.text((796, y_txt), ln, fill=(214, 224, 238), font=f_small)
+            y_txt += 19
+        y_txt += 5
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(out_path, "PNG", optimize=True)
+    return out_path
+
+
+def build_holiday_post(
+    target_date: dt.date | None = None,
+    force_preview: bool = False,
+) -> tuple[str, Path, str, str] | None:
+    """Build night-before Arkansas Holiday Outlook Facebook post + graphic for `target_date` (default: tomorrow)."""
+    now_ct = dt.datetime.now(CT)
+    if target_date is None:
+        target_date = (now_ct + dt.timedelta(days=1)).date()
+
+    holiday = get_holiday_for_date(target_date)
+    preview_label_only = False
+    if holiday is None:
+        if not force_preview:
+            return None
+        holiday = get_next_upcoming_holiday(target_date)
+        preview_label_only = True
+
+    target_iso = target_date.isoformat()
+
+    def _fetch_hub(hid: str) -> dict[str, Any]:
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                return http_get_json(f"{API_BASE}/api/home?location={hid}", 50)
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(1.0)
+        assert last_exc is not None
+        raise last_exc
+
+    hub_data: dict[str, dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        futs = {ex.submit(_fetch_hub, hid): hid for hid, _, _, _ in REGIONAL_HUBS}
+        for fut, hid in futs.items():
+            try:
+                hub_data[hid] = fut.result()
+            except Exception as exc:
+                print(f"[fb-poster] holiday hub {hid} fetch failed: {exc}", file=sys.stderr)
+
+    if not hub_data:
+        raise RuntimeError("No local /api/home hub data available for holiday outlook")
+
+    hub_regions = {
+        "little-rock-ar": "Central AR",
+        "beebe-ar": "Central AR",
+        "fayetteville-ar": "Northwest AR",
+        "harrison-ar": "North Central AR / Ozarks",
+        "jonesboro-ar": "Northeast AR",
+        "fort-smith-ar": "River Valley",
+        "russellville-ar": "River Valley",
+        "hot-springs-ar": "Ouachitas / West-Central AR",
+        "pine-bluff-ar": "Southeast AR",
+        "texarkana-ar": "Southwest AR",
+        "el-dorado-ar": "South AR",
+    }
+
+    hub_days: dict[str, dict[str, Any]] = {}
+    highs: list[int] = []
+    lows: list[int] = []
+    pops: list[int] = []
+    facts_lines = [
+        f"Holiday: {holiday['name']} ({target_date.strftime('%A, %B %-d, %Y')})",
+        f"Posted: Night Before ({now_ct.strftime('%A, %B %-d')} evening, Central Time)",
+        f"Holiday Context: {holiday['activity_hint']}",
+    ]
+
+    for hid, name, _, _ in REGIONAL_HUBS:
+        h = hub_data.get(hid)
+        if not h:
+            continue
+        weekly = h.get("weekly") or []
+        day_d = next((d for d in weekly if str(d.get("date") or "") == target_iso), None)
+        if not day_d or day_d.get("high_min_f") is None or day_d.get("low_min_f") is None:
+            continue
+        hub_days[hid] = day_d
+        hi = round((float(day_d["high_min_f"]) + float(day_d.get("high_max_f", day_d["high_min_f"]))) / 2.0)
+        lo = round((float(day_d["low_min_f"]) + float(day_d.get("low_max_f", day_d["low_min_f"]))) / 2.0)
+        pop = int(day_d.get("precip_chance_pct") or 0)
+        highs.append(hi)
+        lows.append(lo)
+        pops.append(pop)
+        reg = hub_regions.get(hid, "Arkansas")
+        pt = str(day_d.get("precip_type") or "None")
+        pt_note = f", Precip Type {pt}" if pt.lower() != "none" and pop > 0 else ""
+        facts_lines.append(
+            f"- {name} ({reg}): High {hi}°F / Low {lo}°F, {day_d.get('condition', '')}, Precip Odds {pop}%{pt_note}"
+        )
+
+    if len(hub_days) < 7:
+        raise RuntimeError(
+            f"Insufficient fresh /api/home forecast hubs for {target_iso} ({len(hub_days)}/{len(REGIONAL_HUBS)})"
+        )
+
+    lr_day = hub_days.get("little-rock-ar") or next(iter(hub_days.values()))
+    lr_hi = round((float(lr_day["high_min_f"]) + float(lr_day.get("high_max_f", lr_day["high_min_f"]))) / 2.0)
+    lr_lo = round((float(lr_day["low_min_f"]) + float(lr_day.get("low_max_f", lr_day["low_min_f"]))) / 2.0)
+    lr_pop = int(lr_day.get("precip_chance_pct") or 0)
+    lr_cond = str(lr_day.get("condition") or "Partly Cloudy")
+    max_pop = max(pops) if pops else lr_pop
+
+    periods = _extract_holiday_daypart_periods(
+        hub_data, target_iso, holiday, lr_lo, lr_hi, lr_cond, lr_pop
+    )
+    d2_sev = _fetch_day2_severe_summary()
+
+    # Build grounded, clean graphic takeaways
+    takeaways: list[str] = []
+    if lows and min(lows) <= 32:
+        takeaways.append(
+            f"Crisp freezing start ({min(lows)}°–{max(lows)}°F lows) warming to {min(highs)}°–{max(highs)}°F highs — bundle up early."
+        )
+    elif highs and max(highs) >= 92:
+        takeaways.append(
+            f"Hot holiday afternoon ({min(highs)}°–{max(highs)}°F highs) — hydrate and take shade breaks outdoors."
+        )
+    else:
+        takeaways.append(
+            f"Statewide temps start in the {min(lows)}°–{max(lows)}°F range and climb to {min(highs)}°–{max(highs)}°F."
+        )
+
+    if max_pop >= 45:
+        takeaways.append(
+            f"Rain/precip chances peak near {max_pop}% — keep an umbrella handy and watch live radar before travel."
+        )
+    elif max_pop >= 20:
+        takeaways.append(
+            f"Mostly manageable travel with isolated precip odds up to {max_pop}% in parts of Arkansas."
+        )
+    else:
+        takeaways.append(
+            f"Dry roads statewide ({max_pop}% precip) — smooth holiday travel conditions across all 75 counties."
+        )
+
+    eve_p = periods[2]
+    morn_p = periods[0]
+    if holiday["key"] in ("halloween", "independence_day", "valentines_day"):
+        takeaways.append(
+            f"{eve_p['label'].title()} window near {eve_p['temp_f']}°F ({eve_p['sky']}, {eve_p['pop']}% precip) across Central AR."
+        )
+    elif holiday["key"] == "easter_sunday":
+        takeaways.append(
+            f"Sunrise services near {morn_p['temp_f']}°F ({morn_p['sky']}), warming nicely into the afternoon."
+        )
+    else:
+        pres = lr_day.get("pressure_inhg")
+        ptrend = lr_day.get("pressure_trend") or ""
+        if pres:
+            takeaways.append(
+                f"Barometer near {float(pres):.2f} inHg ({ptrend}) · Check hourly town forecasts at heelerwn.com."
+            )
+        else:
+            takeaways.append(
+                "Check your exact town hourly outlook and live NEXRAD radar anytime at heelerwn.com."
+            )
+
+    # Append daypart + severe facts for AI copywriter
+    facts_lines.append(
+        "Daypart Timing (Central AR): "
+        + " | ".join(
+            f"{p['label']} ~{p['temp_f']}°F ({p['sky']}, {p['pop']}% precip, wind {p['wind_mph']} mph)"
+            for p in periods
+        )
+    )
+    facts_lines.append(
+        f"Sunrise {lr_day.get('sunrise', '--')} · Sunset {lr_day.get('sunset', '--')} · "
+        f"Pressure {lr_day.get('pressure_inhg', '--')} inHg ({lr_day.get('pressure_trend', 'Steady')})"
+    )
+    spc_cat = str(d2_sev.get("spc_cat") or "NONE").upper()
+    facts_lines.append(
+        f"Holiday Severe Risk (0–5 scale): Official NWS SPC = {SPC_LABELS.get(spc_cat, 'Level 0/5 — None')} | "
+        f"Heeler Model = {heeler_level_label(int(d2_sev.get('hlr_lvl') or 0), int(d2_sev.get('hlr_sig') or 0))}"
+    )
+    facts_lines.append("Required link at end: https://heelerwn.com/")
+
+    ai_text = call_local_meteorologist_ai(
+        FB_SYSTEM_PROMPT,
+        f"Write a warm, helpful night-before Arkansas {holiday['name']} Forecast Facebook post for all Arkansas families from these exact verified facts. "
+        f"Open with a friendly holiday greeting (e.g., '{holiday['greeting']}'), give 3–4 short scannable bullets covering statewide highs/lows, morning-to-evening timing, travel/rain/severe safety, and end with https://heelerwn.com/. "
+        f"IMPORTANT: You are posting the NIGHT BEFORE — always refer to the forecast as 'tomorrow' or '{holiday['name']}' (NEVER say 'today' for tomorrow's temperatures or severe risk). "
+        "Do NOT use snow emojis when precip is 0%, and ONLY use verified numbers below:\n"
+        + "\n".join(facts_lines),
+        max_tokens=280,
+    )
+    if not ai_text:
+        ai_text = (
+            f"{holiday['greeting']} Here is your {holiday['name']} ({target_date.strftime('%A, %B %-d')}) statewide Arkansas forecast:\n\n"
+            f"• Statewide Temps: Lows {min(lows)}°–{max(lows)}°F climbing to highs {min(highs)}°–{max(highs)}°F ({lr_cond}).\n"
+            f"• Timing (Central AR): {periods[0]['label'].title()} ~{periods[0]['temp_f']}°F, "
+            f"{periods[1]['label'].title()} ~{periods[1]['temp_f']}°F, {periods[2]['label'].title()} ~{periods[2]['temp_f']}°F.\n"
+            f"• Travel & Rain: Peak precip odds {max_pop}% statewide; Severe risk {SPC_SHORT_LABELS.get(spc_cat, '0/5 None')}.\n\n"
+            "Check your exact town hourly & 7-day forecast (100% free, zero trackers): https://heelerwn.com/"
+        )
+    elif "heelerwn.com" not in ai_text:
+        ai_text += "\n\nTown-by-town hourly forecast & live radar: https://heelerwn.com/"
+
+    if preview_label_only:
+        print(f"[fb-poster] Holiday preview note: tomorrow ({target_iso}) is not a holiday; previewing next holiday ({holiday['name']}) with tomorrow's live numbers.", file=sys.stderr)
+
+    img_path = render_holiday_graphic(
+        hub_data,
+        hub_days,
+        holiday,
+        target_date,
+        periods,
+        d2_sev,
+        takeaways,
+        PREVIEW_DIR / "fb_holiday_latest.png",
+    )
+    return ai_text, img_path, target_iso, holiday["name"]
+
+
 def _active_convective_base_date() -> dt.date:
     """Exact SPC convective day anchor (rolls cleanly at 06:00 UTC = midnight CST, matching NOAA SPC & Rust backend)."""
     return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=6)).date()
@@ -4748,12 +5461,13 @@ def compute_severe_coarse_sig(cand: tuple[int, str, dict[str, Any], bool, str]) 
 
 
 def _last_non_alert_post_ts(state: dict[str, Any]) -> float:
-    """Most recent UTC timestamp of any non-alert post (morning, severe, overnight_severe, winter, longrange, santa)."""
+    """Most recent UTC timestamp of any non-alert post (morning, severe, overnight_severe, winter, holiday, longrange, santa)."""
     best = max(
         float(state.get("last_morning_ts") or 0),
         float(state.get("last_severe_ts") or 0),
         float(state.get("last_overnight_severe_ts") or 0),
         float(state.get("last_winter_ts") or 0),
+        float(state.get("last_holiday_ts") or 0),
         float(state.get("last_longrange_ts") or 0),
     )
     for rec in state.get("recent_posts") or []:
@@ -6010,6 +6724,32 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
         except Exception as exc:
             print(f"[fb-poster] Winter weather check error: {exc}", file=sys.stderr)
 
+    # 3d. Night-Before Arkansas Holiday Outlook (5:30 PM – 8:30 PM Central the evening before major holidays)
+    #     Runs strictly once per holiday date, after Warnings/Severe/Overnight Severe/Winter priority checks.
+    hol_start_h = int(cfg.get("FB_HOLIDAY_START_HOUR", "17"))
+    hol_start_m = int(cfg.get("FB_HOLIDAY_START_MIN", "30"))
+    hol_end_h = int(cfg.get("FB_HOLIDAY_END_HOUR", "20"))
+    hol_end_m = int(cfg.get("FB_HOLIDAY_END_MIN", "30"))
+    now_mins = now_ct.hour * 60 + now_ct.minute
+    in_holiday_window = (hol_start_h * 60 + hol_start_m) <= now_mins <= (hol_end_h * 60 + hol_end_m)
+    if not non_alert_posted and in_holiday_window:
+        tomorrow_d = (now_ct + dt.timedelta(days=1)).date()
+        if get_holiday_for_date(tomorrow_d) is not None and state.get("last_holiday_date") != tomorrow_d.isoformat():
+            since_any_h = now_ts - _last_non_alert_post_ts(state)
+            # Space >=90m after routine daytime posts, but always publish in the final 45 min of window so holidays aren't missed
+            if since_any_h >= 90 * 60 or now_mins >= (hol_end_h * 60 + hol_end_m - 45):
+                try:
+                    res_h = build_holiday_post(target_date=tomorrow_d, force_preview=False)
+                    if res_h is not None:
+                        msg_h, img_h, hol_iso, _hol_name = res_h
+                        if deliver(cfg, state, "holiday", msg_h, img_h, dry_run=False):
+                            state["last_holiday_date"] = hol_iso
+                            state["last_holiday_ts"] = now_ts
+                            save_state(state)
+                            non_alert_posted = True
+                except Exception as exc:
+                    print(f"[fb-poster] Holiday outlook error: {exc}", file=sys.stderr)
+
     # 4. Long-Range / Winter Snow Potential:
     #    - Afternoon/early evening engagement window (1:00 PM–7:59 PM CT) & >=3h after any non-alert post
     #    - 48h cooldown during active snow (>=30% dusting / >=15% 1"+) or holiday windows; 72h during quiet patterns
@@ -6058,8 +6798,8 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Heeler Weather Network AI Facebook Page Poster")
     ap.add_argument("--daemon-tick", action="store_true", help="Run one scheduled 5-min check")
-    ap.add_argument("--dry-run", choices=["morning", "severe", "overnight_severe", "winter", "alert", "longrange", "santa", "all"], help="Generate preview text + PNG graphics without posting")
-    ap.add_argument("--post-now", choices=["morning", "severe", "overnight_severe", "winter", "longrange", "santa"], help="Immediately publish one post type")
+    ap.add_argument("--dry-run", choices=["morning", "severe", "overnight_severe", "winter", "holiday", "alert", "longrange", "santa", "all"], help="Generate preview text + PNG graphics without posting")
+    ap.add_argument("--post-now", choices=["morning", "severe", "overnight_severe", "winter", "holiday", "longrange", "santa"], help="Immediately publish one post type")
     ap.add_argument("--verify-token", action="store_true", help="Verify saved Meta Page token & print connected Page")
     args = ap.parse_args()
 
@@ -6094,6 +6834,10 @@ def main() -> int:
                 res_w = build_winter_post(force_preview=True)
                 if res_w:
                     deliver(cfg, state, "winter", res_w[0], res_w[1], dry_run=True)
+            elif t == "holiday":
+                res_h = build_holiday_post(force_preview=True)
+                if res_h:
+                    deliver(cfg, state, "holiday", res_h[0], res_h[1], dry_run=True)
             elif t == "alert":
                 sample_alert = {
                     "event": "Tornado Warning",
@@ -6157,6 +6901,12 @@ def main() -> int:
                     state["last_winter_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
                     state["last_winter_rank"] = res_w[2]
                     state["last_winter_sig"] = res_w[3]
+                    posted = True
+            elif args.post_now == "holiday":
+                res_h = build_holiday_post(force_preview=True)
+                if res_h and deliver(cfg, state, "holiday", res_h[0], res_h[1], dry_run=False):
+                    state["last_holiday_date"] = res_h[2]
+                    state["last_holiday_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
                     posted = True
             elif args.post_now == "longrange":
                 res_lr = build_longrange_post(force_preview=True)
