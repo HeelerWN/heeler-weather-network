@@ -1,11 +1,11 @@
-// Global Christmas Eve Santa Flight Route (100% open-data, year-agnostic UTC offsets from Dec 24 10:00 UTC).
+// Global Christmas Eve Santa Flight Route (100% open-data, year-agnostic UTC offsets from Dec 24 08:20 UTC).
 // Automatically runs every single year from Dec 23–26 with zero API keys or external tracking.
 export interface SantaStop {
   city: string;
   region: string;
   lat: number;
   lon: number;
-  /** Seconds after Dec 24 10:00:00 UTC (4:00 AM CST) */
+  /** Seconds after Dec 24 08:20:00 UTC (2:20 AM CST) */
   arr: number;
   dep: number;
   presents: number;
@@ -98,6 +98,7 @@ const RAW_SANTA_STOPS: RawSantaTuple[] = [
   ["Swansea", "Wales, United Kingdom", 51.6201, -3.9434, 55800, 55860, 5740716128],
   ["Dublin", "Ireland", 53.3439, -6.255, 56400, 56460, 5779848646],
   ["Lajes Do Pico", "Azores", 38.4721, -28.2884, 57540, 57600, 5784023806],
+  ["Stanley", "Falkland Islands", -51.6977, -57.8517, 58800, 58860, 5785100000],
   ["Punta Arenas", "Chile", -53.1602, -70.9056, 59280, 59340, 5785693497],
   ["Buenos Aires", "Argentina", -34.6084, -58.3732, 59640, 59700, 5962579372],
   ["S\u00e3o Paulo", "Brazil", -23.5489, -46.6388, 60180, 60240, 6272420149],
@@ -177,8 +178,8 @@ export function isSantaTrackerSeason(now: Date = new Date()): boolean {
   }
 }
 
-/** Returns Dec 24 10:00:00 UTC (4:00 AM CST) takeoff timestamp (ms) for the active Christmas year. */
+/** Returns Dec 24 08:20:00 UTC (2:20 AM CST) takeoff timestamp (ms) for the active Christmas year. */
 export function getSantaTakeoffUtcMs(now: Date = new Date()): number {
   const year = now.getUTCFullYear();
-  return Date.UTC(year, 11, 24, 10, 0, 0);
+  return Date.UTC(year, 11, 24, 8, 20, 0);
 }

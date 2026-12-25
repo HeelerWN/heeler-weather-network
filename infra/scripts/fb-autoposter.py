@@ -4439,7 +4439,7 @@ def render_santa_graphic(day_num: int, out_path: Path, eve_wx: dict[str, Any] | 
     f_leg_b = load_font(12, bold=True)
     f_leg = load_font(11, bold=False)
     d.line([(lx0 + 16, ly0 + 19), (lx0 + 42, ly0 + 19)], fill=(250, 204, 21), width=4)
-    d.text((lx0 + 50, ly0 + 12), "Santa's Worldwide Sleigh Route (Starts Dec 24 · 4:00 AM CST)", fill=(254, 240, 138), font=f_leg_b)
+    d.text((lx0 + 50, ly0 + 12), "Santa's Worldwide Sleigh Route (Starts Dec 24 · 2:20 AM CST)", fill=(254, 240, 138), font=f_leg_b)
     d.text(
         (lx0 + 16, ly0 + 38),
         "150+ Worldwide Stops · Live Presents Delivered Counter · Arkansas Arrival Countdown · 100% Free & Kid-Safe",
@@ -4532,15 +4532,15 @@ def build_santa_post(day_num: int) -> tuple[str, Path]:
     )
     facts = (
         f"Event: Annual Heeler Weather Network Worldwide Santa Tracker ({year})\n"
-        f"Day: {'December 24 (Christmas Eve — SANTA IS FLYING LIVE TODAY!)' if is_eve else 'December 23 (Santa Tracker tab is ALREADY OPEN today for countdown fun; Santa takes off tomorrow morning, Dec 24 at 4:00 AM CST!)'}\n"
+        f"Day: {'December 24 (Christmas Eve — SANTA IS FLYING LIVE TODAY!)' if is_eve else 'December 23 (Santa Tracker tab is ALREADY OPEN today for countdown fun; Santa takes off tomorrow morning, Dec 24 at 2:20 AM CST!)'}\n"
         f"{wx_line}"
-        "Features: Interactive worldwide map tracking Santa across 150+ cities & every continent starting Dec 24 at 4:00 AM CST, live presents delivered counter, Central Time countdown to Santa's midnight Arkansas flyover, and live Arkansas Christmas Eve weather.\n"
+        "Features: Interactive worldwide map tracking Santa across 130+ cities & every continent starting Dec 24 at 2:20 AM CST, live presents delivered counter, Central Time countdown to Santa's late-night Arkansas flyover, and live Arkansas Christmas Eve weather.\n"
         "Brand vibe: Independent Arkansas weather built by a neighbor and inspired by two Heelers — 100% free, kid-safe, zero ads, zero trackers.\n"
         "Required link at end: https://heelerwn.com/santa"
     )
     ai_text = call_local_meteorologist_ai(
         FB_SYSTEM_PROMPT,
-        "Write a warm, joyful, neighborly Facebook post for ALL Arkansas families (statewide — say 'Arkansas families', not just one region) inviting parents and kids to track Santa around the world on Heeler Weather Network. Be crystal clear that the Santa Tracker tab is open right now and Santa's sleigh takes off Dec 24 at 4:00 AM CST (or is flying live today if Dec 24). Include the real Arkansas Christmas Eve forecast naturally (3 short scannable bullets, natural everyday English, no snow emoji when precip is 0%):\n"
+        "Write a warm, joyful, neighborly Facebook post for ALL Arkansas families (statewide — say 'Arkansas families', not just one region) inviting parents and kids to track Santa around the world on Heeler Weather Network. Be crystal clear that the Santa Tracker tab is open right now and Santa's sleigh takes off Dec 24 at 2:20 AM CST (or is flying live today if Dec 24). Include the real Arkansas Christmas Eve forecast naturally (3 short scannable bullets, natural everyday English, no snow emoji when precip is 0%):\n"
         + facts,
         max_tokens=260,
     )
@@ -4553,8 +4553,8 @@ def build_santa_post(day_num: int) -> tuple[str, Path]:
         if is_eve:
             ai_text = (
                 "🎅 Merry Christmas Eve, Arkansas! Grab the hot cocoa — Santa is flying and you can track him live around the world!\n\n"
-                "• Follow Santa's sleigh across 150+ world cities on our interactive global map\n"
-                "• Watch the live presents counter and countdown to his Arkansas midnight flyover\n"
+                "• Follow Santa's sleigh across 130+ world cities on our interactive global map\n"
+                "• Watch the live presents counter and countdown to his Arkansas Christmas Eve flyover\n"
                 f"{wx_fallback}"
                 "• 100% free, kid-safe, zero ads & zero trackers — from our two Heelers to your family 🐾\n\n"
                 "Track Santa live right now: https://heelerwn.com/santa"
@@ -4562,8 +4562,8 @@ def build_santa_post(day_num: int) -> tuple[str, Path]:
         else:
             ai_text = (
                 "🎅 Christmas Eve is TOMORROW, Arkansas — and our Worldwide Santa Tracker is now open!\n\n"
-                "• Follow Santa's sleigh across 150+ global cities starting Christmas Eve at 4:00 AM CST\n"
-                "• Watch the live presents counter and Central Time countdown to his midnight Arkansas visit\n"
+                "• Follow Santa's sleigh across 130+ global cities starting Christmas Eve at 2:20 AM CST\n"
+                "• Watch the live presents counter and Central Time countdown to his Christmas Eve Arkansas visit\n"
                 f"{wx_fallback}"
                 "• 100% free, kid-safe, zero ads & zero trackers — from our two Heelers to your family 🐾\n\n"
                 "Bookmark & check the countdown tonight: https://heelerwn.com/santa"

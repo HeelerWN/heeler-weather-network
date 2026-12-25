@@ -133,6 +133,21 @@ function formatCentralShortTime(utcMs: number): string {
   }
 }
 
+function formatCentralDateShortTime(utcMs: number): string {
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Chicago',
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      timeZoneName: 'short',
+    }).format(new Date(utcMs));
+  } catch {
+    return new Date(utcMs).toUTCString();
+  }
+}
+
 const FLIGHT_DURATION_SEC = SANTA_ROUTE[SANTA_ROUTE.length - 1].arr;
 const ARKANSAS_STOP =
   SANTA_ROUTE.find((s) => s.city === 'Little Rock' && s.region.includes('Arkansas')) ??
@@ -378,7 +393,7 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
     SANTA_ROUTE.forEach((stop, i) => {
       const isAr = stop.region.includes('Arkansas');
       const visited = i <= santa.lastVisitedIdx && santa.phase !== 'prelaunch';
-      if (!isAr && i % 2 !== 0 && i !== 0 && i !== SANTA_ROUTE.length - 1) return;
+      if (!isAr && stop.city !== 'Stanley' && i % 2 !== 0 && i !== 0 && i !== SANTA_ROUTE.length - 1) return;
 
       const dot = L.circleMarker([stop.lat, stop.lon], {
         radius: isAr ? 6.5 : visited ? 4 : 3.2,
@@ -743,7 +758,7 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
 
               <div className="flex-1 min-w-[200px] flex items-center gap-2.5">
                 <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
-                  Dec 24 4 AM CST
+                  {formatCentralDateShortTime(takeoffUtcMs)}
                 </span>
                 <input
                   type="range"
@@ -765,7 +780,7 @@ export function SantaTrackerPage({ dark, viewMode, homeData }: Props) {
                 />
                 <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
                   {isCompletedLive
-                    ? 'Dec 25 5 AM CST'
+                    ? formatCentralDateShortTime(takeoffUtcMs + FLIGHT_DURATION_SEC * 1000)
                     : `LIVE · ${formatCentralShortTime(nowMs)}`}
                 </span>
               </div>
