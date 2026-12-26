@@ -3874,8 +3874,29 @@ def render_winter_graphic(winter: dict[str, Any], out_path: Path) -> Path:
             iys = np.linspace(iy0 + 0.5, iy1 - 0.5, igh, dtype=np.float32)
             igx, igy = np.meshgrid(ixs, iys)
             idx2 = (igx[:, :, None] - ipx[None, None, :, 0]) ** 2 + (igy[:, :, None] - ipx[None, None, :, 1]) ** 2
-            iw = 1.0 / ((idx2 + 160.0) ** 1.45)
-            igrid_lo = (np.sum(iw * ivals[None, None, :], axis=2) / np.sum(iw, axis=2)).astype(np.float32)
+            in_pts = ipx.shape[0]
+            ik_nn = 7
+            if in_pts > ik_nn:
+                # C1 compact-support Modified Shepard on K=7 nearest hubs so dry border cities never get circular cutout holes
+                ipart_idx = np.argpartition(idx2, ik_nn, axis=2)[:, :, : ik_nn + 1]
+                ipart_d2 = np.take_along_axis(idx2, ipart_idx, axis=2)
+                iorder = np.argsort(ipart_d2, axis=2)
+                itop_idx = np.take_along_axis(ipart_idx, iorder, axis=2)
+                itop_d2 = np.take_along_axis(ipart_d2, iorder, axis=2)
+                ir_cut = np.sqrt(np.maximum(itop_d2[:, :, ik_nn : ik_nn + 1], 1e-6))
+                iknn_d2 = itop_d2[:, :, :ik_nn]
+                iknn_vals = ivals[itop_idx[:, :, :ik_nn]]
+                it_tap = np.maximum(0.0, 1.0 - np.sqrt(iknn_d2) / ir_cut)
+                iw = (it_tap * it_tap) / ((iknn_d2 + 160.0) ** 1.45)
+                iw_sum = np.sum(iw, axis=2)
+                igrid_lo = np.where(
+                    iw_sum > 1e-12,
+                    np.sum(iw * iknn_vals, axis=2) / np.maximum(iw_sum, 1e-12),
+                    iknn_vals[:, :, 0],
+                ).astype(np.float32)
+            else:
+                iw = 1.0 / ((idx2 + 160.0) ** 1.45)
+                igrid_lo = (np.sum(iw * ivals[None, None, :], axis=2) / np.sum(iw, axis=2)).astype(np.float32)
             if float(np.max(igrid_lo)) >= 0.04:
                 igrid = np.array(
                     Image.fromarray(igrid_lo, mode="F").resize((iW, iH), Image.Resampling.BICUBIC),
