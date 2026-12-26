@@ -294,6 +294,93 @@ pub fn sanitize_ai_prose(raw: &str) -> String {
     clean
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrivalDaypart {
+    Morning,
+    Afternoon,
+    Evening,
+    Overnight,
+    Tomorrow,
+}
+
+fn parse_arrival_daypart(arrival_label: &str, local_hour_ct: u32) -> Option<ArrivalDaypart> {
+    let lc = arrival_label.to_ascii_lowercase();
+    if lc.contains("ongoing") {
+        return None;
+    }
+    if lc.contains("tomorrow") {
+        return Some(ArrivalDaypart::Tomorrow);
+    }
+    let rest = lc.strip_prefix("around ").unwrap_or(&lc).trim();
+    let mut parts = rest.split_whitespace();
+    let hr_raw: u32 = parts.next()?.parse().ok()?;
+    let meridiem = parts.next()?;
+    let hr24 = match (hr_raw, meridiem) {
+        (12, "am") => 0,
+        (1..=11, "am") => hr_raw,
+        (12, "pm") => 12,
+        (1..=11, "pm") => hr_raw + 12,
+        _ => return None,
+    };
+    if hr24 <= 5 {
+        if local_hour_ct >= 6 {
+            Some(ArrivalDaypart::Overnight)
+        } else {
+            Some(ArrivalDaypart::Morning)
+        }
+    } else if hr24 <= 11 {
+        Some(ArrivalDaypart::Morning)
+    } else if hr24 <= 16 {
+        Some(ArrivalDaypart::Afternoon)
+    } else {
+        Some(ArrivalDaypart::Evening)
+    }
+}
+
+fn has_earlier_daypart_precip_contradiction(
+    text: &str,
+    arrival_dp: ArrivalDaypart,
+    has_precip_word: &dyn Fn(&str) -> bool,
+) -> bool {
+    let forbidden: &[&str] = match arrival_dp {
+        ArrivalDaypart::Evening | ArrivalDaypart::Overnight | ArrivalDaypart::Tomorrow => {
+            &["this afternoon", "this morning", "afternoon rain", "afternoon showers", "afternoon storms", "afternoon snow", "morning rain", "morning snow"]
+        }
+        ArrivalDaypart::Afternoon => {
+            &["this morning", "morning rain", "morning showers", "morning storms", "morning snow"]
+        }
+        ArrivalDaypart::Morning => return false,
+    };
+    let contrast_ok = |s: &str| {
+        s.contains("ahead of")
+            || s.contains("before ")
+            || s.contains("until ")
+            || s.contains("prior to")
+            || s.contains("after dry")
+            || s.contains("dry this afternoon")
+            || s.contains("dry this morning")
+            || s.contains("dry afternoon")
+            || s.contains("dry morning")
+            || s.contains("stays dry")
+            || s.contains("stay dry")
+            || s.contains("remain dry")
+            || s.contains("remains dry")
+            || s.contains("holds dry")
+    };
+    for sent in text.split(['.', '!', '?']) {
+        let s = sent.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let lc = s.to_ascii_lowercase();
+        let hits_forbidden = forbidden.iter().any(|f| lc.contains(f));
+        if hits_forbidden && has_precip_word(&lc) && !contrast_ok(&lc) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Guardrail ensuring Home AI headline & copy never contradict the reconciled forecast numbers
 /// (e.g., claiming "Sub-Freezing Low" when both today's and tonight's lows are >= 36°F).
 fn reconcile_home_ai_briefing(
@@ -440,20 +527,68 @@ fn reconcile_home_ai_briefing(
                     None => format!("arrives {}", arr_inline),
                 }
             };
-            if has_dry_contradiction(&b.summary) || !has_precip_word(&b.summary) {
-                b.summary = format!(
-                    "{} ({}% peak chance) {} across {}. Highs hold near {}–{}°F before cooling to {}–{}°F overnight.",
-                    kind,
-                    po.peak_chance_pct,
-                    timing_phrase,
-                    city_label,
-                    today.high_min_f,
-                    today.high_max_f,
-                    tn_lo,
-                    tn_hi
-                );
+            let local_hr = home_ctx.map(|c| c.local_hour_ct).unwrap_or(12);
+            let arrival_dp = if po.is_ongoing {
+                None
+            } else {
+                parse_arrival_daypart(&po.arrival_label, local_hr)
+            };
+            let summary_daypart_mismatch = arrival_dp
+                .map(|dp| has_earlier_daypart_precip_contradiction(&b.summary, dp, &has_precip_word))
+                .unwrap_or(false);
+            let headline_daypart_mismatch = arrival_dp
+                .map(|dp| has_earlier_daypart_precip_contradiction(&b.headline, dp, &has_precip_word))
+                .unwrap_or(false);
+
+            if has_dry_contradiction(&b.summary)
+                || !has_precip_word(&b.summary)
+                || summary_daypart_mismatch
+            {
+                let temp_adj = if today.high_max_f <= 36 {
+                    "cold"
+                } else if today.high_max_f <= 50 {
+                    "cool"
+                } else if today.high_max_f >= 85 {
+                    "warm"
+                } else {
+                    "mild"
+                };
+                if summary_daypart_mismatch && !po.is_ongoing {
+                    let cur_dp_phrase = if local_hr < 12 {
+                        "this morning"
+                    } else if local_hr <= 16 {
+                        "this afternoon"
+                    } else {
+                        "early this evening"
+                    };
+                    b.summary = format!(
+                        "Mostly dry, {} conditions hold {} across {} with highs near {}–{}°F before {} ({}% peak chance) {}. Overnight lows settle near {}–{}°F.",
+                        temp_adj,
+                        cur_dp_phrase,
+                        city_label,
+                        today.high_min_f,
+                        today.high_max_f,
+                        kind.to_ascii_lowercase(),
+                        po.peak_chance_pct,
+                        timing_phrase,
+                        tn_lo,
+                        tn_hi
+                    );
+                } else {
+                    b.summary = format!(
+                        "{} ({}% peak chance) {} across {}. Highs hold near {}–{}°F before cooling to {}–{}°F overnight.",
+                        kind,
+                        po.peak_chance_pct,
+                        timing_phrase,
+                        city_label,
+                        today.high_min_f,
+                        today.high_max_f,
+                        tn_lo,
+                        tn_hi
+                    );
+                }
             }
-            if eff_pop >= 55 && !has_precip_word(&b.headline) {
+            if (eff_pop >= 55 && !has_precip_word(&b.headline)) || headline_daypart_mismatch {
                 b.headline = if po.is_ongoing {
                     format!("{} Ongoing Across {}", kind, city_label)
                 } else {
@@ -576,12 +711,20 @@ pub async fn synthesize_daily_briefing(
                 .as_deref()
                 .map(|e| format!(" | Expected End/Taper: around {}", e))
                 .unwrap_or_default();
+            let dp_guard = match parse_arrival_daypart(&po.arrival_label, ctx.local_hour_ct) {
+                Some(ArrivalDaypart::Evening) => " [EVENING arrival — do NOT say rain/snow/storms happen this afternoon!]",
+                Some(ArrivalDaypart::Overnight) => " [OVERNIGHT arrival — do NOT say rain/snow/storms happen this afternoon or morning!]",
+                Some(ArrivalDaypart::Tomorrow) => " [TOMORROW arrival — do NOT say precipitation happens today!]",
+                Some(ArrivalDaypart::Afternoon) => " [AFTERNOON arrival — do NOT say precipitation happens this morning!]",
+                _ => "",
+            };
             format!(
-                "\n- VERIFIED PRECIPITATION TIMING & INTENSITY: {} (Peak Chance {}%) | Arrival: {}{} (USE THIS EXACT ARRIVAL TIME & INTENSITY! Do NOT claim precipitation arrives in an earlier daypart than this window, and NEVER describe overnight/today as dry when precipitation is expected!)",
+                "\n- VERIFIED PRECIPITATION TIMING & INTENSITY: {} (Peak Chance {}%) | Arrival: {}{}{} (USE THIS EXACT ARRIVAL TIME & INTENSITY! NEVER describe overnight/today as dry when precipitation is expected!)",
                 po.intensity_type_label(),
                 po.peak_chance_pct,
                 po.arrival_label,
-                end_txt
+                end_txt,
+                dp_guard
             )
         } else {
             "\n- VERIFIED PRECIPITATION TIMING & INTENSITY: Dry / negligible precipitation expected over the next 24 hours.".to_string()
@@ -1600,5 +1743,29 @@ mod tests {
         assert!(fixed.summary.contains("Moderate Rain") && fixed.summary.contains("around 7 PM") && fixed.summary.contains("2 AM"), "summary={}", fixed.summary);
         assert!(!fixed.confidence_note.to_ascii_lowercase().contains("dry afternoon temperatures"), "note={}", fixed.confidence_note);
         assert!(fixed.confidence_note.to_ascii_lowercase().contains("moderate rain"), "note={}", fixed.confidence_note);
+
+        // Daypart contradiction: claiming rain "this afternoon" when verified arrival is 7 PM (Evening)
+        let bad_daypart = AiBriefing {
+            headline: "Rain Showers Expected This Afternoon in Floyd".into(),
+            summary: "Mild rain showers are expected across Floyd this afternoon, with highs near 52–59°F and precipitation arriving around 7 PM.".into(),
+            model_reasoning: "Models agree.".into(),
+            special_events: vec![],
+            confidence_note: "High confidence (77%) in moderate rain arriving around 7 PM.".into(),
+        };
+        let fixed_dp = reconcile_home_ai_briefing(bad_daypart, &today, Some(&ctx));
+        assert!(fixed_dp.headline.contains("7 PM") && !fixed_dp.headline.to_ascii_lowercase().contains("this afternoon"), "headline={}", fixed_dp.headline);
+        assert!(fixed_dp.summary.contains("before moderate rain") && fixed_dp.summary.contains("around 7 PM"), "summary={}", fixed_dp.summary);
+
+        // Valid dry-afternoon-before-evening-rain contrast MUST pass untouched!
+        let good_contrast = AiBriefing {
+            headline: "Moderate Rain Arrives Around 7 PM in Floyd".into(),
+            summary: "Dry, mild conditions hold across Floyd this afternoon ahead of evening rain arriving around 7 PM and tapering near 2 AM.".into(),
+            model_reasoning: "Models agree.".into(),
+            special_events: vec![],
+            confidence_note: "High confidence (77%) in dry afternoon conditions ahead of rain around 7 PM.".into(),
+        };
+        let kept = reconcile_home_ai_briefing(good_contrast.clone(), &today, Some(&ctx));
+        assert_eq!(kept.summary, good_contrast.summary);
+        assert_eq!(kept.headline, good_contrast.headline);
     }
 }

@@ -1316,7 +1316,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         if services::ensemble::open_meteo_in_cooldown(&state.cache) {
                             break;
                         }
-                        let key = format!("home:v2:{}:primary:{}", hub_id, dp);
+                        let key = format!("home:v3:{}:primary:{}", hub_id, dp);
                         if tick_count == 0
                             && state
                                 .cache
@@ -1354,7 +1354,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                                 break;
                             }
                             let loc = secondary_ar[(start + offset) % secondary_ar.len()].clone();
-                            let key = format!("home:v2:{}:primary:{}", loc.id, dp);
+                            let key = format!("home:v3:{}:primary:{}", loc.id, dp);
                             if state
                                 .cache
                                 .get_fresh::<HomeResponse>(&key)
@@ -1901,8 +1901,8 @@ async fn home_handler(
             .format("%Y-%m-%d")
             .to_string()
     };
-    let cache_key = format!("home:v2:{}:{}:{}", loc.id, mode_tag, dp);
-    let prefix_key = format!("home:v2:{}:{}:", loc.id, mode_tag);
+    let cache_key = format!("home:v3:{}:{}:{}", loc.id, mode_tag, dp);
+    let prefix_key = format!("home:v3:{}:{}:", loc.id, mode_tag);
 
     if !allow_force_refresh {
         // Gate FRESH cache hits on `today.date == today_ct_iso` so `dp = "night"` (21:00–04:59 CT)
