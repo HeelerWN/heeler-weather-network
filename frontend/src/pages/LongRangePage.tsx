@@ -185,14 +185,9 @@ function renderPatternOverlayCanvas(
   snap: LongRangeMapSnapshot,
   mode: MapLayerMode,
   width = 1120,
-  height = 800
+  height?: number
 ): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null;
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
 
   const { min_lat, max_lat, min_lon, max_lon } = snap;
   // Exact EPSG:3857 Web Mercator projection so 500mb contours, jet arrows, and the 850mb 0°C freezing line
@@ -205,11 +200,23 @@ function renderPatternOverlayCanvas(
   const mercNorth = latToMercY(max_lat);
   const mercSouth = latToMercY(min_lat);
   const mercSpan = mercNorth - mercSouth || 1e-6;
-  const latToY = (lat: number) => ((mercNorth - latToMercY(lat)) / mercSpan) * height;
+  const lonSpanRad = Math.max(1e-6, ((max_lon - min_lon) * Math.PI) / 180);
+  // Match canvas aspect ratio to exact EPSG:3857 domain bounds when height is omitted so jet arrows aren't skewed
+  const canvasHeight = height ?? Math.max(200, Math.round(width * (mercSpan / lonSpanRad)));
+  const pxPerRadX = width / lonSpanRad;
+  const pxPerRadY = canvasHeight / mercSpan;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = canvasHeight;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const latToY = (lat: number) => ((mercNorth - latToMercY(lat)) / mercSpan) * canvasHeight;
   const lonToX = (lon: number) => ((lon - min_lon) / (max_lon - min_lon)) * width;
 
   // 1. Full 1px-per-pixel bicubic smooth raster in Web Mercator Y
-  const img = ctx.createImageData(width, height);
+  const img = ctx.createImageData(width, canvasHeight);
   const getter =
     mode === 'upper_air'
       ? (p: LongRangeGridPoint) => p.z500_anom_dam
@@ -217,8 +224,8 @@ function renderPatternOverlayCanvas(
         ? (p: LongRangeGridPoint) => p.temp_anom_f
         : (p: LongRangeGridPoint) => p.precip_in;
 
-  for (let py = 0; py < height; py++) {
-    const lat = mercYToLat(mercNorth - ((py + 0.5) / height) * mercSpan);
+  for (let py = 0; py < canvasHeight; py++) {
+    const lat = mercYToLat(mercNorth - ((py + 0.5) / canvasHeight) * mercSpan);
     const rowOff = py * width * 4;
     for (let px = 0; px < width; px++) {
       const lon = min_lon + ((px + 0.5) / width) * (max_lon - min_lon);
@@ -244,7 +251,7 @@ function renderPatternOverlayCanvas(
     labelSuffix?: string
   ) => {
     const nx = 112;
-    const ny = 80;
+    const ny = Math.max(64, Math.round(nx * (canvasHeight / width)));
     const gridVals: number[][] = [];
     for (let j = 0; j <= ny; j++) {
       const row: number[] = [];
@@ -264,6 +271,8 @@ function renderPatternOverlayCanvas(
     ctx.setLineDash(dashed ? [10, 7] : []);
     ctx.font = '700 13px system-ui, sans-serif';
 
+    const queuedLabels: { x: number; y: number; txt: string }[] = [];
+
     for (const lvl of levels) {
       let labeled = false;
       ctx.beginPath();
@@ -275,8 +284,8 @@ function renderPatternOverlayCanvas(
           const vBL = gridVals[j + 1][i];
           const x0 = (i / nx) * width;
           const x1 = ((i + 1) / nx) * width;
-          const y0 = (j / ny) * height;
-          const y1 = ((j + 1) / ny) * height;
+          const y0 = (j / ny) * canvasHeight;
+          const y1 = ((j + 1) / ny) * canvasHeight;
 
           const pts: [number, number][] = [];
           const interp = (a: number, b: number) => (lvl - a) / (b - a);
@@ -285,29 +294,44 @@ function renderPatternOverlayCanvas(
           if ((vBL < lvl) !== (vBR < lvl)) pts.push([x0 + interp(vBL, vBR) * (x1 - x0), y1]);
           if ((vTL < lvl) !== (vBL < lvl)) pts.push([x0, y0 + interp(vTL, vBL) * (y1 - y0)]);
 
-          if (pts.length >= 2) {
+          if (pts.length === 4) {
+            const center = 0.25 * (vTL + vTR + vBR + vBL);
+            if ((vTL < lvl) === (center < lvl)) {
+              ctx.moveTo(pts[0][0], pts[0][1]);
+              ctx.lineTo(pts[1][0], pts[1][1]);
+              ctx.moveTo(pts[2][0], pts[2][1]);
+              ctx.lineTo(pts[3][0], pts[3][1]);
+            } else {
+              ctx.moveTo(pts[0][0], pts[0][1]);
+              ctx.lineTo(pts[3][0], pts[3][1]);
+              ctx.moveTo(pts[1][0], pts[1][1]);
+              ctx.lineTo(pts[2][0], pts[2][1]);
+            }
+          } else if (pts.length >= 2) {
             ctx.moveTo(pts[0][0], pts[0][1]);
             ctx.lineTo(pts[1][0], pts[1][1]);
-            if (!labeled && labelSuffix !== undefined && i >= 6 && i <= nx - 8 && j >= 4 && j <= ny - 5) {
-              labeled = true;
-              const lx = pts[0][0];
-              const ly = pts[0][1];
-              ctx.save();
-              ctx.setLineDash([]);
-              ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
-              const txt = labelSuffix.startsWith('=') ? labelSuffix.slice(1) : `${lvl}${labelSuffix}`;
-              const tw = ctx.measureText(txt).width + 8;
-              ctx.fillRect(lx - tw / 2, ly - 9, tw, 16);
-              ctx.fillStyle = '#f8fafc';
-              ctx.textAlign = 'center';
-              ctx.textBaseline = 'middle';
-              ctx.fillText(txt, lx, ly - 1);
-              ctx.restore();
-            }
+          }
+
+          if (pts.length >= 2 && !labeled && labelSuffix !== undefined && i >= 6 && i <= nx - 8 && j >= 4 && j <= ny - 5) {
+            labeled = true;
+            const txt = labelSuffix.startsWith('=') ? labelSuffix.slice(1) : `${lvl}${labelSuffix}`;
+            queuedLabels.push({ x: pts[0][0], y: pts[0][1], txt });
           }
         }
       }
       ctx.stroke();
+    }
+
+    // Draw contour labels AFTER all strokes so lines never paint across text boxes
+    ctx.setLineDash([]);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const lbl of queuedLabels) {
+      const tw = ctx.measureText(lbl.txt).width + 8;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.86)';
+      ctx.fillRect(lbl.x - tw / 2, lbl.y - 9, tw, 16);
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(lbl.txt, lbl.x, lbl.y - 1);
     }
     ctx.restore();
   };
@@ -330,9 +354,11 @@ function renderPatternOverlayCanvas(
       if (pt.lon <= min_lon + 0.5 || pt.lon >= max_lon - 0.5) continue;
       const cx = lonToX(pt.lon);
       const cy = latToY(pt.lat);
-      const mag = Math.hypot(pt.u500_kt, pt.v500_kt) || 1;
-      const ux = pt.u500_kt / mag;
-      const uy = -pt.v500_kt / mag; // canvas y grows downward
+      const vx = pt.u500_kt * pxPerRadX;
+      const vy = -pt.v500_kt * pxPerRadY; // canvas y grows downward
+      const mag = Math.hypot(vx, vy) || 1;
+      const ux = vx / mag;
+      const uy = vy / mag;
       const len = Math.min(44, Math.max(24, pt.wind500_kt * 0.45));
       const x1 = cx - (ux * len) / 2;
       const y1 = cy - (uy * len) / 2;
@@ -383,7 +409,7 @@ function renderPatternOverlayDataUrl(
   snap: LongRangeMapSnapshot,
   mode: MapLayerMode,
   width = 1120,
-  height = 800
+  height?: number
 ): string {
   const canvas = renderPatternOverlayCanvas(snap, mode, width, height);
   return canvas ? canvas.toDataURL('image/png') : '';
@@ -916,13 +942,13 @@ function drawArkansasSnowCanvas(
     const img = octx.createImageData(rw, rh);
     const data = img.data;
     for (let y = 0; y < rh; y++) {
-      const fy = (y / rh) * (gh - 1);
+      const fy = Math.max(0, Math.min(gh - 1.001, ((y + 0.5) / rh) * gh - 0.5));
       const y0 = Math.min(gh - 2, Math.floor(fy));
       const dy = fy - y0;
       const row0 = y0 * gw;
       const row1 = (y0 + 1) * gw;
       for (let x = 0; x < rw; x++) {
-        const fx = (x / rw) * (gw - 1);
+        const fx = Math.max(0, Math.min(gw - 1.001, ((x + 0.5) / rw) * gw - 0.5));
         const x0 = Math.min(gw - 2, Math.floor(fx));
         const dx = fx - x0;
         const v00 = coarse[row0 + x0];
@@ -1769,14 +1795,16 @@ export function LongRangePage({
           : cpcSubLayer === 'temp'
             ? data.cpc_temp_overlay_url
             : data.cpc_precip_overlay_url;
-      L.imageOverlay(
-        cpcUrl,
-        [
-          [25, -108],
-          [47, -80],
-        ],
-        { opacity: 0.66, pane: 'patternOverlayPane' }
-      ).addTo(group);
+      if (cpcUrl) {
+        L.imageOverlay(
+          cpcUrl,
+          [
+            [25, -108],
+            [47, -80],
+          ],
+          { opacity: 0.66, pane: 'patternOverlayPane' }
+        ).addTo(group);
+      }
     }
 
     // All surrounding US States outlined in crisp BLACK for instant geographic reference

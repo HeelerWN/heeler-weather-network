@@ -5608,6 +5608,7 @@ async fn long_range_handler(
             .get_stale_with_age::<models::LongRangeResponse>(&stale_fallback_key)
         {
             if age_s < 43_200 {
+                services::long_range::refresh_long_range_cpc_urls(&mut cached);
                 cached.location.name = req_name;
                 cached.location.county = req_county;
                 cached.location.lat = req_lat;
@@ -5692,6 +5693,7 @@ async fn long_range_handler(
         Err(e) => {
             if let Some(mut stale) = state.cache.get_stale::<models::LongRangeResponse>(&stale_fallback_key) {
                 warn!("GET /api/long-range upstream hiccup ({}); serving stale 6h outlook.", e);
+                services::long_range::refresh_long_range_cpc_urls(&mut stale);
                 stale.location.name = req_name;
                 stale.location.county = req_county;
                 stale.location.lat = req_lat;
@@ -5720,11 +5722,12 @@ async fn long_range_seasonal_handler(
     // Stale-While-Revalidate (<36h): return instant cached 1-Month & 3-Month outlook (only if real ensemble members are present),
     // and deduplicate 1 background refresh once it ages past 12 hours!
     if !allow_simulate_down {
-        if let Some((cached, age_s)) = state
+        if let Some((mut cached, age_s)) = state
             .cache
             .get_stale_with_age::<models::SeasonalOutlookResponse>(stale_key)
         {
             if age_s < 129_600 && (cached.one_month.member_count > 0 || cached.three_month.member_count > 0) {
+                services::long_range::refresh_seasonal_cpc_urls(&mut cached);
                 if age_s >= 43_200 {
                     let inflight_key = "seasonal_bg:v1".to_string();
                     let should_spawn = state
@@ -5781,7 +5784,7 @@ async fn long_range_seasonal_handler(
             (StatusCode::OK, Json(json!(resp)))
         }
         Err(e) => {
-            if let Some(stale) = state
+            if let Some(mut stale) = state
                 .cache
                 .get_stale::<models::SeasonalOutlookResponse>(stale_key)
             {
@@ -5789,6 +5792,7 @@ async fn long_range_seasonal_handler(
                     "GET /api/long-range/seasonal upstream hiccup ({}); serving stale seasonal outlook.",
                     e
                 );
+                services::long_range::refresh_seasonal_cpc_urls(&mut stale);
                 return (StatusCode::OK, Json(json!(stale)));
             }
             warn!("GET /api/long-range/seasonal returning 502 Bad Gateway: {}", e);

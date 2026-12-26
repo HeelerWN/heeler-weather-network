@@ -34,7 +34,12 @@ import { api, resolveApiUrl } from '../api';
 import { escapeHtml } from '../utils/sanitize';
 import { usePageWake } from '../utils/pageWake';
 import { AiFutureRadarPanel } from './AiFutureRadarPanel';
-import { ArkansasBaseMap, type MapSyncState } from './ArkansasBaseMap';
+import {
+  ArkansasBaseMap,
+  getAlertSvgRenderer,
+  getPinSvgRenderer,
+  type MapSyncState,
+} from './ArkansasBaseMap';
 import type {
   AlertItem,
   DomainGeoJson,
@@ -592,13 +597,28 @@ function RadarPaneView({
             <span className="font-mono text-[10px]">{lbl}</span>
           </span>
         ))}
-        {showReports && (stormReports.length > 0 || groundReports.length > 0) && (
+        {showReports &&
+          (stormReports.length > 0 ||
+            groundReports.some((r) => r.category === 'winter' || r.category === 'flood')) && (
           <span className="inline-flex items-center gap-1.5 pl-1.5 ml-1 border-l border-slate-300 dark:border-slate-700 text-[10.5px] text-slate-600 dark:text-slate-300">
             <span className="font-semibold text-slate-700 dark:text-slate-200">Reports:</span>
             <span className="text-rose-600 dark:text-rose-400 font-bold">T</span>=Tornado
             <span className="text-emerald-600 dark:text-emerald-400 font-bold">H</span>=Hail
             <span className="text-sky-600 dark:text-sky-400 font-bold">W</span>=Wind
-            {groundReports.some((r) => r.category === 'winter') && (
+            {groundReports.some(
+              (r) =>
+                r.category === 'winter' &&
+                /(freezing|ice|sleet)/i.test(r.event)
+            ) && (
+              <>
+                <span className="text-fuchsia-500 dark:text-fuchsia-400 font-bold">I</span>=Ice/Sleet
+              </>
+            )}
+            {groundReports.some(
+              (r) =>
+                r.category === 'winter' &&
+                !/(freezing|ice|sleet)/i.test(r.event)
+            ) && (
               <>
                 <span className="text-violet-600 dark:text-violet-400 font-bold">S</span>=Winter
               </>
@@ -937,7 +957,7 @@ function RadarPaneView({
           syncedGlmPoints,
           showGlmLightning,
         ]}
-        renderOverlays={(_map, grp) => {
+        renderOverlays={(map, grp) => {
           // Time-synced NOAA GOES-19 Satellite underlay (moves in lockstep with each radar frame)
           if (goesData && goesLayer !== 'off' && syncedGoesUrl) {
             L.imageOverlay(resolveApiUrl(syncedGoesUrl), goesData.bounds, {
@@ -949,7 +969,9 @@ function RadarPaneView({
 
           if (isMosaic) {
             const rawLayer = activeMosaicFrame?.layer ?? 'nexrad-n0q-900913';
-            const layerName = /^[a-zA-Z0-9_-]{1,64}$/.test(rawLayer) ? rawLayer : 'nexrad-n0q-900913';
+            const layerName = /^(?:nexrad-n0q-900913(?:-m\d{2}m)?|ridge::USCOMP-N0Q-\d{12})$/.test(rawLayer)
+              ? rawLayer
+              : 'nexrad-n0q-900913';
             L.tileLayer(
               `https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/${layerName}/{z}/{x}/{y}.png`,
               {
@@ -970,6 +992,8 @@ function RadarPaneView({
             }).addTo(grp);
 
             const tower = L.circleMarker([activeSweep.site_lat, activeSweep.site_lon], {
+              pane: 'pinPane',
+              renderer: getPinSvgRenderer(map),
               radius: 5,
               color: '#facc15',
               weight: 2,
@@ -985,10 +1009,12 @@ function RadarPaneView({
 
           // Time-synced NOAA GOES-19 GLM Total Lightning flashes (5-min bucket matched to active radar frame)
           if (showGlmLightning && syncedGlmPoints.length > 0) {
+            const alertRenderer = getAlertSvgRenderer(map);
             for (const fl of syncedGlmPoints) {
               const fresh = fl.age_min <= 1.5;
               const marker = L.circleMarker([fl.lat, fl.lon], {
                 pane: 'alertPane',
+                renderer: alertRenderer,
                 radius: fresh ? 4.2 : 3.0,
                 color: fresh ? '#fef08a' : '#38bdf8',
                 weight: fresh ? 1.5 : 1.0,
@@ -1003,8 +1029,20 @@ function RadarPaneView({
             }
           }
         }}
-        staticDeps={[showWarnings, alerts, showReports, stormReports, groundReports, showProbSevere, probSevereCells, showRangeRings, location.lat, location.lon]}
-        renderStaticOverlays={(_map, grp) => {
+        staticDeps={[
+          showWarnings,
+          alerts,
+          showReports,
+          stormReports,
+          groundReports,
+          showProbSevere,
+          probSevereCells,
+          showRangeRings,
+          showRangeRings ? location.lat : 0,
+          showRangeRings ? location.lon : 0,
+        ]}
+        renderStaticOverlays={(map, grp) => {
+          const alertRenderer = getAlertSvgRenderer(map);
           // Live NWS Storm-Based Warning Polygons (persistent across radar frame animation so popups never auto-close!)
           if (showWarnings && alerts.length > 0) {
             for (const al of alerts) {
@@ -1026,8 +1064,10 @@ function RadarPaneView({
 
               const poly = L.geoJSON(al.geometry, {
                 pane: 'alertPane',
+                renderer: alertRenderer,
+                bubblingMouseEvents: false,
                 style,
-              });
+              } as L.GeoJSONOptions);
               poly.bindPopup(
                 `<div style="min-width:210px;max-width:280px;font-family:system-ui,sans-serif;font-size:12px;line-height:1.4;">
                   <div style="font-weight:800;color:${style.color};font-size:13px;margin-bottom:3px;">${escapeHtml(al.event)}</div>
@@ -1089,7 +1129,7 @@ function RadarPaneView({
               const fill = isTor ? '#ef4444' : isHail ? '#22c55e' : '#38bdf8';
               const badge = isTor ? 'T' : isHail ? 'H' : 'W';
               const m = L.marker([rpt.lat, rpt.lon], {
-                pane: 'alertPane',
+                pane: 'markerPane',
                 icon: L.divIcon({
                   className: '',
                   html: `<div style="width:18px;height:18px;border-radius:${isTor ? '3px' : '9999px'};background:${fill};color:#020617;font:800 10px system-ui,sans-serif;display:flex;align-items:center;justify-content:center;border:1.5px solid #ffffff;box-shadow:0 1px 4px rgba(0,0,0,0.65);transform:translate(-50%,-50%);">${badge}</div>`,
@@ -1124,7 +1164,7 @@ function RadarPaneView({
               const fill = isIce ? '#e879f9' : isWinter ? '#a78bfa' : '#f59e0b';
               const badge = isIce ? 'I' : isWinter ? 'S' : 'F';
               const m = L.marker([gr.lat, gr.lon], {
-                pane: 'alertPane',
+                pane: 'markerPane',
                 icon: L.divIcon({
                   className: '',
                   html: `<div style="width:18px;height:18px;border-radius:9999px;background:${fill};color:#020617;font:800 10px system-ui,sans-serif;display:flex;align-items:center;justify-content:center;border:1.5px solid #ffffff;box-shadow:0 1px 4px rgba(0,0,0,0.65);transform:translate(-50%,-50%);">${badge}</div>`,
@@ -1162,6 +1202,8 @@ function RadarPaneView({
                   : '#facc15';
               const poly = L.geoJSON(cell.geometry, {
                 pane: 'alertPane',
+                renderer: alertRenderer,
+                bubblingMouseEvents: false,
                 style: {
                   color: col,
                   weight: cell.prob_severe >= 70 ? 2.4 : 1.8,
@@ -1169,7 +1211,7 @@ function RadarPaneView({
                   fillOpacity: 0.16,
                   dashArray: cell.prob_severe >= 50 ? undefined : '4 3',
                 },
-              });
+              } as L.GeoJSONOptions);
               const pSev = Math.round(Number(cell.prob_severe) || 0);
               const pTor = Math.round(Number(cell.prob_tor) || 0);
               const pWind = Math.round(Number(cell.prob_wind) || 0);
@@ -1387,6 +1429,13 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
   const polygonAlertCount = useMemo(
     () => liveAlerts.filter((a) => Boolean(a.geometry && a.geometry.coordinates)).length,
     [liveAlerts]
+  );
+
+  const totalReportCount = useMemo(
+    () =>
+      stormReports.length +
+      groundReports.filter((r) => r.category === 'winter' || r.category === 'flood').length,
+    [stormReports, groundReports]
   );
 
   // Sync native browser Fullscreen state & Escape key cleanly
@@ -1751,7 +1800,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
               }`}
             >
               <Zap className="w-3 h-3" />
-              Reports{stormReports.length > 0 ? ` (${stormReports.length})` : ''}
+              Reports{totalReportCount > 0 ? ` (${totalReportCount})` : ''}
             </button>
 
             <button
@@ -2027,7 +2076,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                 }`}
               >
                 <Zap className="w-3.5 h-3.5" />
-                Reports{stormReports.length > 0 ? ` (${stormReports.length})` : ''}
+                Reports{totalReportCount > 0 ? ` (${totalReportCount})` : ''}
               </button>
 
               <button

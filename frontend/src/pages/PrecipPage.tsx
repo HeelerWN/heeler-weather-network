@@ -4,7 +4,11 @@ import { AlertTriangle, CloudRain, Droplets, ExternalLink, Snowflake, Sparkles, 
 import { api, resolveApiUrl } from '../api';
 import { escapeHtml, safeExternalUrl } from '../utils/sanitize';
 import { usePageWake } from '../utils/pageWake';
-import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
+import {
+  ArkansasBaseMap,
+  getAlertSvgRenderer,
+  getPinSvgRenderer,
+} from '../components/ArkansasBaseMap';
 import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
 import type {
   DomainGeoJson,
@@ -573,10 +577,14 @@ export function PrecipPage({
     map.on('mousemove', onMove);
     map.on('mouseout', onOut);
 
+    const alertRenderer = getAlertSvgRenderer(map);
+    const pinRenderer = getPinSvgRenderer(map);
+
     // Optional NOAA WPC Excessive Rainfall Outlook (Flash Flood Risk) polygon overlay
     if (showEro && ero?.geojson?.features?.length) {
       L.geoJSON(ero.geojson, {
         pane: 'alertPane',
+        renderer: alertRenderer,
         style: (feature: any) => {
           const dn = Number(feature?.properties?.dn ?? 1);
           const s = eroCategoryStyle(dn);
@@ -597,13 +605,14 @@ export function PrecipPage({
             { className: 'heeler-tooltip', sticky: true }
           );
         },
-      }).addTo(grp);
+      } as L.GeoJSONOptions).addTo(grp);
     }
 
     // Optional NOAA WPC Winter Storm Severity Index (WSSI) societal impact overlay
     if (showWssi && wssi?.geojson?.features?.length) {
       L.geoJSON(wssi.geojson, {
         pane: 'alertPane',
+        renderer: alertRenderer,
         style: (feature: any) => {
           const imp = String(feature?.properties?.impact ?? 'Minor');
           const s = wssiImpactStyle(imp);
@@ -623,7 +632,7 @@ export function PrecipPage({
             { className: 'heeler-tooltip', sticky: true }
           );
         },
-      }).addTo(grp);
+      } as L.GeoJSONOptions).addTo(grp);
     }
 
     // Optional live NOAA NWPS River & Flood Gauges overlay
@@ -632,7 +641,9 @@ export function PrecipPage({
         const effCat = effectiveRiverCat(g);
         const meta = riverCategoryMeta(effCat);
         const marker = L.circleMarker([g.lat, g.lon], {
-          pane: 'alertPane',
+          pane: 'pinPane',
+          renderer: pinRenderer,
+          bubblingMouseEvents: false,
           radius: meta.elevated ? 6.5 : 3.5,
           color: '#0f172a',
           weight: meta.elevated ? 1.8 : 1.1,

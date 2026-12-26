@@ -21,14 +21,31 @@ const GRID_LATS: [f64; 7] = [24.0, 28.0, 32.0, 36.0, 40.0, 44.0, 48.0];
 const GRID_LONS: [f64; 9] = [-110.0, -106.0, -102.0, -98.0, -94.0, -90.0, -86.0, -82.0, -78.0];
 
 // Official NOAA CPC transparent PNG export URLs matching our regional bounds [-108,25,-80,47]
-pub const CPC_6_10_TEMP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_6_10_day_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:0&transparent=true&format=png32&f=image";
-pub const CPC_6_10_PRECIP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_6_10_day_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:1&transparent=true&format=png32&f=image";
-pub const CPC_TEMP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_8_14_day_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:0&transparent=true&format=png32&f=image";
-pub const CPC_PRECIP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_8_14_day_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:1&transparent=true&format=png32&f=image";
-pub const CPC_1M_TEMP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_mthly_temp_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:0&transparent=true&format=png32&f=image";
-pub const CPC_1M_PRECIP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_mthly_precip_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:0&transparent=true&format=png32&f=image";
-pub const CPC_3M_TEMP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_sea_temp_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:0&transparent=true&format=png32&f=image";
-pub const CPC_3M_PRECIP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_sea_precip_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,720&layers=show:0&transparent=true&format=png32&f=image";
+// Exact EPSG:3857 Web Mercator aspect ratio for [-108,25,-80,47] is 1.0165:1 -> 960x944 (<0.5 px error vs ArcGIS bbox auto-expand)
+pub const CPC_6_10_TEMP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_6_10_day_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,944&layers=show:0&transparent=true&format=png32&f=image";
+pub const CPC_6_10_PRECIP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_6_10_day_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,944&layers=show:1&transparent=true&format=png32&f=image";
+pub const CPC_TEMP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_8_14_day_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,944&layers=show:0&transparent=true&format=png32&f=image";
+pub const CPC_PRECIP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_8_14_day_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,944&layers=show:1&transparent=true&format=png32&f=image";
+pub const CPC_1M_TEMP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_mthly_temp_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,944&layers=show:0&transparent=true&format=png32&f=image";
+pub const CPC_1M_PRECIP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_mthly_precip_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,944&layers=show:0&transparent=true&format=png32&f=image";
+pub const CPC_3M_TEMP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_sea_temp_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,944&layers=show:0&transparent=true&format=png32&f=image";
+pub const CPC_3M_PRECIP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_sea_precip_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,944&layers=show:0&transparent=true&format=png32&f=image";
+
+/// Ensures cached or stale-while-revalidate responses always carry current EPSG:3857-matched CPC URLs.
+pub fn refresh_long_range_cpc_urls(resp: &mut LongRangeResponse) {
+    resp.cpc_temp_overlay_url = CPC_TEMP_OVERLAY_URL.into();
+    resp.cpc_precip_overlay_url = CPC_PRECIP_OVERLAY_URL.into();
+    resp.cpc_6_10_temp_overlay_url = CPC_6_10_TEMP_OVERLAY_URL.into();
+    resp.cpc_6_10_precip_overlay_url = CPC_6_10_PRECIP_OVERLAY_URL.into();
+}
+
+/// Ensures cached or stale-while-revalidate seasonal responses always carry current EPSG:3857-matched CPC URLs.
+pub fn refresh_seasonal_cpc_urls(resp: &mut SeasonalOutlookResponse) {
+    resp.one_month.cpc_temp_overlay_url = CPC_1M_TEMP_OVERLAY_URL.into();
+    resp.one_month.cpc_precip_overlay_url = CPC_1M_PRECIP_OVERLAY_URL.into();
+    resp.three_month.cpc_temp_overlay_url = CPC_3M_TEMP_OVERLAY_URL.into();
+    resp.three_month.cpc_precip_overlay_url = CPC_3M_PRECIP_OVERLAY_URL.into();
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PrevRunSummary {
@@ -3254,7 +3271,8 @@ pub async fn build_long_range_outlook(
         if simulate_ai_down { 1 } else { 0 }
     );
 
-    if let Some(cached) = cache.get_fresh::<LongRangeResponse>(&cache_key) {
+    if let Some(mut cached) = cache.get_fresh::<LongRangeResponse>(&cache_key) {
+        refresh_long_range_cpc_urls(&mut cached);
         return Ok(cached);
     }
 
@@ -4314,7 +4332,8 @@ pub async fn build_seasonal_outlook(
     let now_utc = Utc::now();
     let (_, updated_at_label, _, _) = compute_update_schedule(now_utc);
     let cache_key = format!("seasonal_outlook:v4:sim{}", if simulate_ai_down { 1 } else { 0 });
-    if let Some(cached) = cache.get_fresh::<SeasonalOutlookResponse>(&cache_key) {
+    if let Some(mut cached) = cache.get_fresh::<SeasonalOutlookResponse>(&cache_key) {
+        refresh_seasonal_cpc_urls(&mut cached);
         return Ok(cached);
     }
 

@@ -74,6 +74,8 @@ export interface SplitCompareConfig {
 
 const spcSvgRendererCache = new WeakMap<L.Map, L.SVG>();
 const spcBorderSvgRendererCache = new WeakMap<L.Map, L.SVG>();
+const alertSvgRendererCache = new WeakMap<L.Map, L.SVG>();
+const pinSvgRendererCache = new WeakMap<L.Map, L.SVG>();
 
 export function getSpcSvgRenderer(map: L.Map): L.SVG {
   let renderer = spcSvgRendererCache.get(map);
@@ -89,6 +91,24 @@ export function getSpcBorderSvgRenderer(map: L.Map): L.SVG {
   if (!renderer) {
     renderer = L.svg({ pane: 'spcBorderPane' });
     spcBorderSvgRendererCache.set(map, renderer);
+  }
+  return renderer;
+}
+
+export function getAlertSvgRenderer(map: L.Map): L.SVG {
+  let renderer = alertSvgRendererCache.get(map);
+  if (!renderer) {
+    renderer = L.svg({ pane: 'alertPane' });
+    alertSvgRendererCache.set(map, renderer);
+  }
+  return renderer;
+}
+
+export function getPinSvgRenderer(map: L.Map): L.SVG {
+  let renderer = pinSvgRendererCache.get(map);
+  if (!renderer) {
+    renderer = L.svg({ pane: 'pinPane' });
+    pinSvgRendererCache.set(map, renderer);
   }
   return renderer;
 }
@@ -208,6 +228,7 @@ export function ArkansasBaseMap({
   const applyingSyncRef = useRef(false);
   const userMovedRef = useRef(false);
   const programmaticMoveRef = useRef(false);
+  const programmaticMoveTimerRef = useRef<number | null>(null);
   const fitArkansasRef = useRef(fitArkansasBounds);
   const minorZoomThreshold = monochromeBasemap ? 7.8 : 6.6;
   const minorZoomThresholdRef = useRef(minorZoomThreshold);
@@ -273,7 +294,21 @@ export function ArkansasBaseMap({
   const fitMapToArkansas = (map: L.Map, animate = false) => {
     const size = map.getSize();
     const isNarrow = size.x < 460;
+    if (programmaticMoveTimerRef.current !== null) {
+      window.clearTimeout(programmaticMoveTimerRef.current);
+      programmaticMoveTimerRef.current = null;
+    }
     programmaticMoveRef.current = true;
+    const clearProgrammatic = () => {
+      if (programmaticMoveTimerRef.current !== null) {
+        window.clearTimeout(programmaticMoveTimerRef.current);
+        programmaticMoveTimerRef.current = null;
+      }
+      queueMicrotask(() => {
+        programmaticMoveRef.current = false;
+      });
+    };
+    map.once('moveend', clearProgrammatic);
     map.fitBounds(AR_FIT_BOUNDS, {
       paddingTopLeft: isNarrow ? [14, 26] : [22, 28],
       paddingBottomRight: isNarrow ? [14, 34] : [22, 38],
@@ -282,9 +317,12 @@ export function ArkansasBaseMap({
     });
     setShowMinorTowns(map.getZoom() >= minorZoomThresholdRef.current);
     applySplitClip(map);
-    window.setTimeout(() => {
+    // Fallback clears flag & listener if fitBounds was a no-op (already at exact Arkansas bounds)
+    programmaticMoveTimerRef.current = window.setTimeout(() => {
+      map.off('moveend', clearProgrammatic);
+      programmaticMoveTimerRef.current = null;
       programmaticMoveRef.current = false;
-    }, 60);
+    }, animate ? 450 : 80);
   };
 
   // Initialize Leaflet map once + attach ResizeObserver for Single/Dual and Desktop/Tablet/Phone resizes
@@ -338,6 +376,11 @@ export function ArkansasBaseMap({
     const spcPillPane = map.createPane('spcPillPane');
     spcPillPane.style.zIndex = '470';
     spcPillPane.style.pointerEvents = 'none';
+
+    // Interactive pin / city-dot / gauge / radar-tower SVG pane sits above alert polygons (460) and pills (470)
+    // while transparent SVG areas pass pointer events straight through to underlying alerts and basemap
+    const pinPane = map.createPane('pinPane');
+    pinPane.style.zIndex = '560';
 
     baseGeoRef.current = L.layerGroup().addTo(map);
     overlayRef.current = L.layerGroup().addTo(map);
@@ -435,6 +478,10 @@ export function ArkansasBaseMap({
 
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
+      if (programmaticMoveTimerRef.current !== null) {
+        window.clearTimeout(programmaticMoveTimerRef.current);
+        programmaticMoveTimerRef.current = null;
+      }
       ro.disconnect();
       mapRef.current = null;
       try {
@@ -626,12 +673,16 @@ export function ArkansasBaseMap({
 
   // Draw active forecast point pin whenever selectedPoint changes
   useEffect(() => {
+    const map = mapRef.current;
     const grp = pinRef.current;
-    if (!grp) return;
+    if (!map || !grp) return;
     grp.clearLayers();
     if (!selectedPoint) return;
 
+    const pinRenderer = getPinSvgRenderer(map);
     L.circleMarker([selectedPoint.lat, selectedPoint.lon], {
+      pane: 'pinPane',
+      renderer: pinRenderer,
       radius: 13,
       color: '#22d3ee',
       weight: 2,
@@ -641,6 +692,8 @@ export function ArkansasBaseMap({
     }).addTo(grp);
 
     const core = L.circleMarker([selectedPoint.lat, selectedPoint.lon], {
+      pane: 'pinPane',
+      renderer: pinRenderer,
       radius: 5.5,
       color: '#ffffff',
       weight: 2,

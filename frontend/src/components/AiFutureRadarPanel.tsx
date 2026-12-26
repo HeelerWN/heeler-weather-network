@@ -36,7 +36,8 @@ const NWS_LEGEND: [string, string][] = [
   ['50', '#e7c000'],
   ['55', '#ff9000'],
   ['60', '#ff0000'],
-  ['65+', '#ff00ff'],
+  ['65', '#d60000'],
+  ['70+', '#ff00ff'],
 ];
 
 export function AiFutureRadarPanel({

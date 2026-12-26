@@ -3,7 +3,11 @@ import { escapeHtml, safeExternalUrl } from '../utils/sanitize';
 import L from 'leaflet';
 import { Flame, ExternalLink, Search, Ban, Wind, Satellite } from 'lucide-react';
 import { api } from '../api';
-import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
+import {
+  ArkansasBaseMap,
+  getAlertSvgRenderer,
+  getPinSvgRenderer,
+} from '../components/ArkansasBaseMap';
 import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
 import { usePageWake } from '../utils/pageWake';
 import type { AirQualityResponse, DomainGeoJson, GoesResponse, SpcFireWeatherResponse, ViewMode, WildfireResponse } from '../types';
@@ -314,7 +318,7 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
                 deps={[data, spcFire, showSpcFire, goesData, showGoesFires]}
-                renderOverlays={(_map, grp) => {
+                renderOverlays={(map, grp) => {
                   if (data.geojson?.features?.length) {
                     L.geoJSON(data.geojson, {
                       style: (feat) => {
@@ -345,6 +349,7 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
                   if (showSpcFire && spcFire?.geojson?.features?.length) {
                     L.geoJSON(spcFire.geojson, {
                       pane: 'alertPane',
+                      renderer: getAlertSvgRenderer(map),
                       style: (feat: any) => {
                         const key = feat?.properties?.LABEL || feat?.properties?.DN || 'ELEV';
                         const s = spcFireStyle(key);
@@ -364,13 +369,15 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
                           { className: 'heeler-tooltip', sticky: true }
                         );
                       },
-                    }).addTo(grp);
+                    } as L.GeoJSONOptions).addTo(grp);
                   }
                   if (showGoesFires && goesData?.fire_hotspots?.length) {
+                    const pinRenderer = getPinSvgRenderer(map);
                     for (const hs of goesData.fire_hotspots) {
                       const highConf = hs.confidence.includes('High') || hs.confidence.includes('Processed') || hs.confidence.includes('Saturated');
                       const marker = L.circleMarker([hs.lat, hs.lon], {
-                        pane: 'alertPane',
+                        pane: 'pinPane',
+                        renderer: pinRenderer,
                         radius: highConf ? 6.5 : 5.0,
                         color: '#fef08a',
                         weight: 2,

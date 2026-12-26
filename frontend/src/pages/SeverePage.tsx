@@ -3,7 +3,13 @@ import L from 'leaflet';
 import { resolveApiUrl } from '../api';
 import { escapeHtml, safeExternalUrl } from '../utils/sanitize';
 import { AlertTriangle, CalendarRange, Clock, Droplets, ExternalLink, Moon, Radio, RotateCw, ShieldAlert, Sparkles, Thermometer, Wind, Zap } from 'lucide-react';
-import { ArkansasBaseMap, getSpcBorderSvgRenderer, getSpcSvgRenderer } from '../components/ArkansasBaseMap';
+import {
+  ArkansasBaseMap,
+  getAlertSvgRenderer,
+  getPinSvgRenderer,
+  getSpcBorderSvgRenderer,
+  getSpcSvgRenderer,
+} from '../components/ArkansasBaseMap';
 import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
 import type {
   DomainGeoJson,
@@ -777,7 +783,8 @@ function buildDay13HazardContourUrl(
         [7.5, 17.5, 'Heeler 10–15%', '#3b82f6', 2.3],
         [17.5, 32.5, 'Heeler 20–30%', '#818cf8', 2.6],
         [32.5, 47.5, 'Heeler 35–45%', '#a855f7', 2.8],
-        [47.5, 999.0, 'Heeler 50–60%', '#d946ef', 3.0],
+        [47.5, 62.5, 'Heeler 50–60%', '#d946ef', 3.0],
+        [62.5, 999.0, 'Heeler 65%+', '#f0abfc', 3.2],
       ]
     : [
         [2.5, 7.5, 'Heeler 5%', '#22d3ee', 2.0],
@@ -1149,12 +1156,15 @@ function renderSevereHazard(
   }
 
   // 5. Render active SPC Mesoscale Discussion (MD) polygons when present for Arkansas
+  const alertRenderer = getAlertSvgRenderer(map);
+  const pinRenderer = getPinSvgRenderer(map);
   for (const md of mds) {
     if (!md.geometry) continue;
     const mdLayer = L.geoJSON(
       { type: 'Feature', properties: { title: md.title }, geometry: md.geometry } as any,
       {
         pane: 'alertPane',
+        renderer: alertRenderer,
         style: {
           color: '#c084fc',
           weight: 2.2,
@@ -1162,7 +1172,7 @@ function renderSevereHazard(
           fillColor: '#a855f7',
           fillOpacity: 0.12,
         },
-      }
+      } as L.GeoJSONOptions
     );
     mdLayer.bindTooltip(
       `<div class="space-y-0.5"><div class="font-bold text-purple-300">${escapeHtml(md.title)}</div><div class="text-[11px] text-slate-200">${escapeHtml(md.concerning)}</div>${md.watch_probability ? `<div class="text-[11px] text-amber-300 font-semibold">Watch Prob: ${escapeHtml(md.watch_probability)}</div>` : ''}</div>`,
@@ -1172,6 +1182,17 @@ function renderSevereHazard(
   }
 
   // 6. Clean uniform neutral hover/tap city markers (14 well-spaced statewide hubs — zero competing dot colors!)
+  const spcFeats = spcLayer?.features?.length
+    ? normalizeSpcFeatures(spcLayer, hazard === 'tornado')
+    : [];
+  const hazardName =
+    hazard === 'tornado'
+      ? 'Tornado'
+      : hazard === 'wind'
+      ? 'Wind'
+      : hazard === 'hail'
+      ? 'Hail'
+      : 'Severe';
   const arPins = points.filter(
     (pt) => pt.in_arkansas && EXTENDED_CITY_SAMPLE_IDS.has(pt.id)
   );
@@ -1195,10 +1216,23 @@ function renderSevereHazard(
         ? p.wind_sig ?? 0
         : p.hail_sig ?? 0;
     const spcMeta = spcLevelMeta(p.spc_category);
-    const hasActiveSignal =
-      (showHeeler && prob > 0) || (showSpc && spcMeta.rank >= 2);
+    let citySpcProb = 0;
+    let citySpcCig = 0;
+    for (const f of spcFeats) {
+      if (!pointInPolygons(p.lon, p.lat, f.polygons)) continue;
+      if (f.isIntensity) {
+        citySpcCig = Math.max(citySpcCig, f.cigTier ?? 1);
+      } else {
+        citySpcProb = Math.max(citySpcProb, f.dn);
+      }
+    }
+    const hasSpcSignal =
+      hazard === 'combined' ? citySpcProb > 0 || spcMeta.rank >= 2 : citySpcProb > 0;
+    const hasActiveSignal = (showHeeler && prob > 0) || (showSpc && hasSpcSignal);
 
     const marker = L.circleMarker([p.lat, p.lon], {
+      pane: 'pinPane',
+      renderer: pinRenderer,
       radius: hasActiveSignal ? 3.5 : 2.8,
       color: '#ffffff',
       weight: hasActiveSignal ? 1.6 : 1.1,
@@ -1218,12 +1252,26 @@ function renderSevereHazard(
       p.peak_cape_jkg > 0 || p.peak_gust_mph > 0
         ? `<div class="text-slate-400">Storm Fuel (CAPE): ${Math.round(Number(p.peak_cape_jkg) || 0)} · Gusts: ${Math.round(Number(p.peak_gust_mph) || 0)} mph</div>`
         : '';
+    const spcLine =
+      hazard === 'combined'
+        ? `<div>Official NWS SPC: <strong style="color:${spcMeta.color}">${spcMeta.label}</strong>${
+            citySpcProb > 0
+              ? ` <span class="font-mono text-slate-300">(${citySpcProb}%${citySpcCig > 0 ? ` · CIG${citySpcCig}` : ''})</span>`
+              : ''
+          }</div>`
+        : citySpcProb > 0
+        ? `<div>Official NWS SPC ${hazardName}: <strong style="color:${spcTierStyle(citySpcProb, hazard === 'tornado').hex}">${citySpcProb}%${citySpcCig > 0 ? ` (CIG${citySpcCig})` : ''}</strong></div>`
+        : `<div>Official NWS SPC ${hazardName}: <strong class="text-slate-400">0%</strong>${
+            spcMeta.rank >= 2
+              ? ` <span class="text-slate-400 text-[10.5px]">(Overall: ${escapeHtml(spcMeta.label)})</span>`
+              : ''
+          }</div>`;
 
     marker.bindTooltip(
       `<div class="space-y-0.5">
         <div class="font-bold text-white">${escapeHtml(p.name)}, ${escapeHtml(p.state)}</div>
         <div>Heeler Model: <strong class="font-mono text-cyan-300">${Math.round(Number(prob) || 0)}%</strong> (Level ${escapeHtml(intensityLabel(intensity, sigTier, hazard))})</div>
-        <div>Official NWS SPC: <strong style="color:${spcMeta.color}">${spcMeta.label}</strong></div>
+        ${spcLine}
         <div class="text-slate-300">Window: ${winStr}</div>
         ${capeLine}
         ${refsLine}
@@ -1607,6 +1655,7 @@ function renderExtendedSevereLayer(
   }
 
   // 3. Clean uniform neutral city markers (hover/tap for exact model vs SPC numbers)
+  const extPinRenderer = getPinSvgRenderer(map);
   const arPoints = day.points.filter(
     (pt: SevereExtendedPoint) =>
       pt.in_arkansas && (showAllCities || EXTENDED_CITY_SAMPLE_IDS.has(pt.id))
@@ -1622,6 +1671,8 @@ function renderExtendedSevereLayer(
     const hasSignal = (anyHeelerModelOn && modelMax > 0) || inSpc;
 
     const marker = L.circleMarker([p.lat, p.lon], {
+      pane: 'pinPane',
+      renderer: extPinRenderer,
       radius: hasSignal ? 3.5 : 2.8,
       color: '#ffffff',
       weight: hasSignal ? 1.6 : 1.1,
@@ -1630,6 +1681,13 @@ function renderExtendedSevereLayer(
     });
     const dayOff = Math.round(Number(day.day_offset) || 0);
     const spcP = Math.round(Number(p.spc_prob_pct) || 0);
+    const spcCityLabel =
+      spcP >= 15
+        ? `${spcP}% Severe`
+        : day.spc_max_prob_pct >= 15
+        ? 'Outside SPC risk area'
+        : day.spc_status;
+    const spcCityCls = spcP >= 15 ? 'text-amber-300' : 'text-slate-400';
     const combP = Math.round(Number(p.combined_prob_pct) || 0);
     const consP = Math.round(Number(p.model_consensus_prob_pct) || 0);
     const euroP = Math.round(Number(p.euro_prob_pct) || 0);
@@ -1641,7 +1699,7 @@ function renderExtendedSevereLayer(
     marker.bindTooltip(
       `<div class="space-y-0.5">
         <div class="font-bold text-white">${escapeHtml(p.name)}, ${escapeHtml(p.state)} · Day ${dayOff} (${escapeHtml(day.day_label)})</div>
-        <div>Official SPC Day ${dayOff}: <strong class="text-amber-300">${spcP >= 15 ? `${spcP}% Severe` : escapeHtml(day.spc_status)}</strong></div>
+        <div>Official SPC Day ${dayOff}: <strong class="${spcCityCls}">${escapeHtml(spcCityLabel)}</strong></div>
         <div>3-Center Combined: <strong class="font-mono text-amber-300">${combP}%</strong> (${escapeHtml(p.ingredients_level)})</div>
         <div class="text-cyan-300 font-mono text-[11px]">Cons: ${consP}% · Euro: ${euroP}% · GFS: ${gfsP}% · GEM: ${gemP}%</div>
         <div class="text-slate-300">Storm Fuel (CAPE): ${capeN} · Wind Shear: ${Math.round(Number(ktToMph(p.peak_shear_kt)) || 0)} mph · Dew Pt: ${dewN}°F</div>
@@ -1725,7 +1783,8 @@ export function SeverePage({
           { l: '5%', c: '#d97706' },
           { l: '10%', c: '#facc15' },
           { l: '15%', c: '#ef4444' },
-          { l: '30%+', c: '#d946ef' },
+          { l: '30%', c: '#d946ef' },
+          { l: '45%+', c: '#9333ea' },
         ]
       : isWind
       ? [
@@ -1749,8 +1808,9 @@ export function SeverePage({
           { l: '2% Marginal', c: '#22c55e' },
           { l: '5% Slight', c: '#d97706' },
           { l: '10% Enhanced', c: '#facc15' },
-          { l: '15% Enhanced', c: '#ef4444' },
-          { l: '30%+ Mod/High', c: '#d946ef' },
+          { l: '15% Enh/Mod', c: '#ef4444' },
+          { l: '30% Mod/High', c: '#d946ef' },
+          { l: '45%+ High', c: '#9333ea' },
         ]
       : isWind
       ? [
@@ -1759,7 +1819,8 @@ export function SeverePage({
           { l: '30% Enhanced', c: '#f97316' },
           { l: '45% Moderate', c: '#ef4444' },
           { l: '60% High', c: '#f43f5e' },
-          { l: '75%–90% Extreme Wind', c: '#d946ef' },
+          { l: '75% Extreme', c: '#d946ef' },
+          { l: '90% Extreme', c: '#9333ea' },
         ]
       : isHail
       ? [
@@ -1789,6 +1850,7 @@ export function SeverePage({
                   { l: '20–30%', c: '#6366f1' },
                   { l: '35–45%', c: '#9333ea' },
                   { l: '50–60%', c: '#c026d3' },
+                  { l: '65–90%', c: '#e879f9' },
                 ]
               : isHail
               ? [
@@ -2448,7 +2510,7 @@ export function SeverePage({
                 initialZoom={mapZoom}
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
-                deps={[activeExtDay, extLayers, extSplitMode, showAllExtCities]}
+                deps={[activeExtDay, extLayers, extSplitMode, showAllExtCities, viewMode]}
                 bottomLeftOverlay={
                   <div className="px-2.5 py-1 rounded-lg bg-slate-950/90 text-[10.5px] font-semibold text-white border border-white/20 shadow backdrop-blur">
                     {(() => {
@@ -2983,7 +3045,7 @@ export function SeverePage({
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
                 bottomLeftOverlay={renderMapStatusPill('wind', data.spc_overlays.wind)}
-                deps={[data, compareMode, showRefs]}
+                deps={[data, compareMode, showRefs, viewMode]}
                 renderOverlays={(map, grp) =>
                   renderSevereHazard(map, data.points, 'combined', data.spc_overlays.wind, compareMode, activeMds, null, false, grp)
                 }
@@ -3008,7 +3070,7 @@ export function SeverePage({
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
                 bottomLeftOverlay={renderMapStatusPill('tornado', data.spc_overlays.tornado)}
-                deps={[data, compareMode, showRefs]}
+                deps={[data, compareMode, showRefs, viewMode]}
                 renderOverlays={(map, grp) =>
                   renderSevereHazard(map, data.points, 'tornado', data.spc_overlays.tornado, compareMode, activeMds, refs, showRefs, grp)
                 }
@@ -3032,7 +3094,7 @@ export function SeverePage({
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
                 bottomLeftOverlay={renderMapStatusPill('wind', data.spc_overlays.wind)}
-                deps={[data, compareMode, showRefs]}
+                deps={[data, compareMode, showRefs, viewMode]}
                 renderOverlays={(map, grp) =>
                   renderSevereHazard(map, data.points, 'wind', data.spc_overlays.wind, compareMode, activeMds, refs, showRefs, grp)
                 }
@@ -3057,7 +3119,7 @@ export function SeverePage({
                   onSelectPoint={onSelectPoint}
                   selectedPoint={selectedPoint}
                   bottomLeftOverlay={renderMapStatusPill('hail', data.spc_overlays.hail)}
-                  deps={[data, compareMode, showRefs]}
+                  deps={[data, compareMode, showRefs, viewMode]}
                   renderOverlays={(map, grp) =>
                     renderSevereHazard(map, data.points, 'hail', data.spc_overlays.hail, compareMode, activeMds, refs, showRefs, grp)
                   }
