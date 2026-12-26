@@ -104,6 +104,18 @@ export interface DailyForecast {
   pressure_min_inhg?: number | null;
   pressure_max_inhg?: number | null;
   pressure_trend?: 'Rising' | 'Falling' | 'Steady' | string | null;
+  precip_intensity?: 'Light' | 'Moderate' | 'Heavy' | 'Severe' | string | null;
+  precip_arrival?: string | null;
+}
+
+export interface PrecipOutlook {
+  precip_type: string;
+  intensity: 'Light' | 'Moderate' | 'Heavy' | 'Severe' | string;
+  arrival_label: string;
+  end_label?: string | null;
+  is_ongoing: boolean;
+  peak_chance_pct: number;
+  summary_line: string;
 }
 
 export interface HourlyForecast {
@@ -177,6 +189,7 @@ export interface HomeResponse {
   ai_briefing: AiBriefing;
   model_weights: ModelBiasEntry[];
   on_this_day?: OnThisDayWeather | null;
+  precip_outlook?: PrecipOutlook | null;
 }
 
 export interface RefsSevereSummary {

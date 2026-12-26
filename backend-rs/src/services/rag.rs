@@ -335,6 +335,8 @@ mod tests {
             pressure_min_inhg: None,
             pressure_max_inhg: None,
             pressure_trend: None,
+            precip_intensity: None,
+            precip_arrival: None,
         }
     }
 

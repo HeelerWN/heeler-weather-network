@@ -1316,7 +1316,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         if services::ensemble::open_meteo_in_cooldown(&state.cache) {
                             break;
                         }
-                        let key = format!("home:{}:primary:{}", hub_id, dp);
+                        let key = format!("home:v2:{}:primary:{}", hub_id, dp);
                         if tick_count == 0
                             && state
                                 .cache
@@ -1354,7 +1354,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                                 break;
                             }
                             let loc = secondary_ar[(start + offset) % secondary_ar.len()].clone();
-                            let key = format!("home:{}:primary:{}", loc.id, dp);
+                            let key = format!("home:v2:{}:primary:{}", loc.id, dp);
                             if state
                                 .cache
                                 .get_fresh::<HomeResponse>(&key)
@@ -1901,8 +1901,8 @@ async fn home_handler(
             .format("%Y-%m-%d")
             .to_string()
     };
-    let cache_key = format!("home:{}:{}:{}", loc.id, mode_tag, dp);
-    let prefix_key = format!("home:{}:{}:", loc.id, mode_tag);
+    let cache_key = format!("home:v2:{}:{}:{}", loc.id, mode_tag, dp);
+    let prefix_key = format!("home:v2:{}:{}:", loc.id, mode_tag);
 
     if !allow_force_refresh {
         // Gate FRESH cache hits on `today.date == today_ct_iso` so `dp = "night"` (21:00–04:59 CT)
@@ -2356,6 +2356,10 @@ async fn refresh_live_current_conditions(state: &Arc<AppState>, resp: &mut HomeR
     // Re-apply live 5-minute 0–2 hr AI radar nowcast seamless blending + reconciliation on cached /api/home hits!
     apply_nowcast_seamless_blend(resp);
     reconcile_home_forecast(resp);
+    resp.ai_briefing.headline = services::ai_analyst::sanitize_ai_prose(&resp.ai_briefing.headline);
+    resp.ai_briefing.summary = services::ai_analyst::sanitize_ai_prose(&resp.ai_briefing.summary);
+    resp.ai_briefing.confidence_note =
+        services::ai_analyst::sanitize_ai_prose(&resp.ai_briefing.confidence_note);
     resp.alerts = live_alerts;
 
     // Keep cached AI briefing prose synchronized with newly issued live NWS Warnings/Watches & radar nowcast surges
@@ -2954,6 +2958,255 @@ fn apply_nowcast_seamless_blend(resp: &mut HomeResponse) {
 
 /// Single-pass mathematical reconciliation ensuring `current`, `today`, `hourly`, and `weekly[0]`
 /// never contradict each other on screen or in the AI briefing prompt.
+fn is_active_precip_text(s: &str) -> bool {
+    let lc = s.to_ascii_lowercase();
+    lc.contains("rain")
+        || lc.contains("drizzle")
+        || lc.contains("shower")
+        || lc.contains("thunder")
+        || lc.contains("storm")
+        || lc.contains("snow")
+        || lc.contains("sleet")
+        || lc.contains("freezing")
+        || lc.contains("wintry")
+        || lc.contains("flurr")
+        || lc.contains("hail")
+}
+
+fn severity_rank(s: &str) -> u8 {
+    match s.trim() {
+        "Severe" => 4,
+        "Heavy" => 3,
+        "Moderate" => 2,
+        "Light" => 1,
+        _ => 0,
+    }
+}
+
+fn rank_to_severity(r: u8) -> &'static str {
+    match r {
+        4 => "Severe",
+        3 => "Heavy",
+        2 => "Moderate",
+        _ => "Light",
+    }
+}
+
+/// Computes deterministic precipitation arrival time, taper/end time, expected peak intensity,
+/// and exact precipitation type (handling Rain, Thunderstorms, Drizzle, Snow, Freezing Rain,
+/// Sleet, Wintry Mix, and Rain-to-Snow / Rain-to-Freezing-Rain changeovers) for ANY location.
+fn compute_precip_outlook(
+    hourly: &[models::HourlyForecast],
+    today: &models::DailyForecast,
+    current: &models::CurrentConditions,
+) -> Option<models::PrecipOutlook> {
+    if hourly.is_empty() {
+        return None;
+    }
+    let current_has_precip = is_active_precip_text(&current.condition);
+    // Eligible arrival window: all remaining hours of today + at least the next 18 hours (covers overnight & early morning)
+    let eligible_len = hourly
+        .iter()
+        .enumerate()
+        .take_while(|(idx, h)| *idx < 18 || h.time_iso.starts_with(&today.date))
+        .count()
+        .max(hourly.len().min(18));
+
+    let near_max_pop = hourly[..eligible_len]
+        .iter()
+        .map(|h| h.precip_chance_pct)
+        .max()
+        .unwrap_or(0);
+
+    if near_max_pop < 20 && today.precip_chance_pct < 20 && !current_has_precip {
+        return None;
+    }
+
+    let onset_thresh: u8 = if near_max_pop >= 50 { 30 } else { 20 };
+    let end_thresh: u8 = if near_max_pop >= 50 { 25 } else { 15 };
+    let is_wet = |h: &models::HourlyForecast, thresh: u8| {
+        h.precip_chance_pct >= thresh
+            && (!h.precip_type.eq_ignore_ascii_case("None") || is_active_precip_text(&h.condition))
+    };
+
+    let start_idx = if current_has_precip || is_wet(&hourly[0], onset_thresh) {
+        Some(0usize)
+    } else {
+        (0..eligible_len)
+            .find(|&i| is_wet(&hourly[i], onset_thresh))
+            .or_else(|| {
+                if today.precip_chance_pct >= 20 {
+                    (0..eligible_len).find(|&i| is_wet(&hourly[i], 15))
+                } else {
+                    None
+                }
+            })
+    }?;
+
+    // Walk contiguous wet window (tolerating a single 1-hour dip if the very next hour bounces back >= onset_thresh)
+    let mut end_idx = start_idx;
+    let mut i = start_idx + 1;
+    while i < hourly.len() {
+        if is_wet(&hourly[i], end_thresh) {
+            end_idx = i;
+            i += 1;
+        } else if i + 1 < hourly.len() && is_wet(&hourly[i + 1], onset_thresh) {
+            end_idx = i + 1;
+            i += 2;
+        } else {
+            break;
+        }
+    }
+
+    let window = &hourly[start_idx..=end_idx];
+    let mut peak_pop = window
+        .iter()
+        .map(|h| h.precip_chance_pct)
+        .max()
+        .unwrap_or(today.precip_chance_pct);
+    if peak_pop == 0 {
+        peak_pop = today.precip_chance_pct;
+    }
+
+    // Classify dominant type & cold-front changeover across the active window
+    let mut first_rain: Option<usize> = None;
+    let mut first_frz: Option<usize> = None;
+    let mut first_sleet: Option<usize> = None;
+    let mut first_mix: Option<usize> = None;
+    let mut first_snow: Option<usize> = None;
+    let mut has_thunder = false;
+    let mut any_non_drizzle_rain = false;
+    let mut max_sev_rank: u8 = 0;
+
+    for (offset, h) in window.iter().enumerate() {
+        let pt_lc = h.precip_type.to_ascii_lowercase();
+        let cond_lc = h.condition.to_ascii_lowercase();
+        if pt_lc.contains("freezing") || cond_lc.contains("freezing") {
+            first_frz.get_or_insert(offset);
+        } else if pt_lc.contains("sleet") || cond_lc.contains("sleet") {
+            first_sleet.get_or_insert(offset);
+        } else if pt_lc.contains("mix") || cond_lc.contains("wintry") {
+            first_mix.get_or_insert(offset);
+        } else if pt_lc.contains("snow") || cond_lc.contains("snow") || cond_lc.contains("flurr") {
+            first_snow.get_or_insert(offset);
+        } else if pt_lc.contains("rain")
+            || pt_lc.contains("storm")
+            || cond_lc.contains("rain")
+            || cond_lc.contains("shower")
+            || cond_lc.contains("drizzle")
+            || cond_lc.contains("thunder")
+        {
+            first_rain.get_or_insert(offset);
+            if !cond_lc.contains("drizzle") {
+                any_non_drizzle_rain = true;
+            }
+        }
+        if cond_lc.contains("thunder") || h.icon == "storm" {
+            has_thunder = true;
+        }
+        let mut r = severity_rank(&h.precip_severity);
+        if cond_lc.contains("severe") {
+            r = r.max(4);
+        } else if cond_lc.contains("heavy") {
+            r = r.max(3);
+        } else if cond_lc.contains("moderate") || cond_lc.contains("rain showers") {
+            r = r.max(2);
+        }
+        max_sev_rank = max_sev_rank.max(r);
+    }
+
+    // Never display "Severe" unless thunderstorms / severe convection are actually present
+    if max_sev_rank >= 4 && !has_thunder {
+        max_sev_rank = 3;
+    }
+    if max_sev_rank == 0 {
+        max_sev_rank = if peak_pop >= 70 && any_non_drizzle_rain {
+            2
+        } else {
+            1
+        };
+    }
+
+    let precip_type = match (first_rain, first_frz, first_sleet, first_mix, first_snow) {
+        (Some(r), Some(f), _, _, _) => {
+            if r <= f {
+                "Rain to Freezing Rain".to_string()
+            } else {
+                "Freezing Rain to Rain".to_string()
+            }
+        }
+        (None, Some(_), _, _, _) => "Freezing Rain".to_string(),
+        (Some(r), None, _, _, Some(s)) => {
+            if r <= s {
+                "Rain to Snow".to_string()
+            } else {
+                "Snow to Rain".to_string()
+            }
+        }
+        (_, None, Some(_), None, None) if first_rain.is_none() => "Sleet".to_string(),
+        (_, None, Some(_), _, _) | (_, None, _, Some(_), _) => "Wintry Mix".to_string(),
+        (None, None, None, None, Some(_)) => "Snow".to_string(),
+        _ if has_thunder => "Thunderstorms".to_string(),
+        (Some(_), None, None, None, None) if !any_non_drizzle_rain && max_sev_rank <= 1 => {
+            "Drizzle".to_string()
+        }
+        _ => {
+            if !today.precip_type.eq_ignore_ascii_case("None") && !today.precip_type.is_empty() {
+                today.precip_type.clone()
+            } else {
+                "Rain".to_string()
+            }
+        }
+    };
+
+    let intensity = rank_to_severity(max_sev_rank).to_string();
+    let is_ongoing = start_idx == 0;
+    let arrival_label = if is_ongoing {
+        "Ongoing now".to_string()
+    } else {
+        let h = &hourly[start_idx];
+        let hr_num = h
+            .time_iso
+            .get(11..13)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(12);
+        if h.time_iso.starts_with(&today.date) || hr_num < 6 {
+            format!("Around {}", h.hour_label)
+        } else {
+            format!("Around {} tomorrow", h.hour_label)
+        }
+    };
+    let end_label = if end_idx + 1 < hourly.len() {
+        Some(hourly[end_idx + 1].hour_label.clone())
+    } else {
+        None
+    };
+
+    let kind = models::PrecipOutlook::format_intensity_type(&intensity, &precip_type);
+    let summary_line = if is_ongoing {
+        match end_label.as_deref() {
+            Some(end) => format!("{} · Ongoing now (ends ~{})", kind, end),
+            None => format!("{} · Ongoing now", kind),
+        }
+    } else {
+        let short_arr = arrival_label.replace("Around ", "~");
+        match end_label.as_deref() {
+            Some(end) => format!("{} · Arrives {} (ends ~{})", kind, short_arr, end),
+            None => format!("{} · Arrives {}", kind, short_arr),
+        }
+    };
+
+    Some(models::PrecipOutlook {
+        precip_type,
+        intensity,
+        arrival_label,
+        end_label,
+        is_ongoing,
+        peak_chance_pct: peak_pop,
+        summary_line,
+    })
+}
+
 fn reconcile_home_forecast(resp: &mut HomeResponse) {
     let today_date = resp.today.date.clone();
     let mut today_hr_max = resp.current.temp_f.round() as i32;
@@ -3013,6 +3266,17 @@ fn reconcile_home_forecast(resp: &mut HomeResponse) {
         resp.today.low_max_f = resp.today.high_max_f;
         resp.today.low_min_f = resp.today.low_min_f.min(resp.today.low_max_f);
     }
+
+    // Compute live precipitation arrival time, end time, and expected intensity for ALL precipitation types
+    resp.precip_outlook = compute_precip_outlook(&resp.hourly, &resp.today, &resp.current);
+    if let Some(ref po) = resp.precip_outlook {
+        resp.today.precip_intensity = Some(po.intensity.clone());
+        resp.today.precip_arrival = Some(po.arrival_label.clone());
+    } else if resp.today.precip_chance_pct < 20 {
+        resp.today.precip_intensity = None;
+        resp.today.precip_arrival = None;
+    }
+
     // Keep weekly[0] synchronized with today
     if let Some(first_day) = resp.weekly.first_mut() {
         if first_day.date == resp.today.date {
@@ -3024,6 +3288,43 @@ fn reconcile_home_forecast(resp: &mut HomeResponse) {
             first_day.precip_type = resp.today.precip_type.clone();
             first_day.condition = resp.today.condition.clone();
             first_day.icon = resp.today.icon.clone();
+            first_day.precip_intensity = resp.today.precip_intensity.clone();
+            first_day.precip_arrival = resp.today.precip_arrival.clone();
+        }
+    }
+    // Populate tomorrow's (weekly[1]) arrival time & intensity from hourly if covered
+    if let Some(day1) = resp.weekly.get_mut(1) {
+        let d1_hrs: Vec<&models::HourlyForecast> = resp
+            .hourly
+            .iter()
+            .filter(|h| h.time_iso.starts_with(&day1.date))
+            .collect();
+        if !d1_hrs.is_empty() {
+            let max_p = d1_hrs.iter().map(|h| h.precip_chance_pct).max().unwrap_or(0);
+            let thresh = if max_p >= 50 { 30 } else { 20 };
+            if let Some(first_wet) = d1_hrs.iter().find(|h| {
+                h.precip_chance_pct >= thresh
+                    && (!h.precip_type.eq_ignore_ascii_case("None")
+                        || is_active_precip_text(&h.condition))
+            }) {
+                let d1_has_thunder = d1_hrs
+                    .iter()
+                    .any(|h| h.condition.to_ascii_lowercase().contains("thunder") || h.icon == "storm");
+                let mut r = d1_hrs
+                    .iter()
+                    .filter(|h| h.precip_chance_pct >= 20)
+                    .map(|h| severity_rank(&h.precip_severity))
+                    .max()
+                    .unwrap_or(1);
+                if r >= 4 && !d1_has_thunder {
+                    r = 3;
+                }
+                if r == 0 {
+                    r = 1;
+                }
+                day1.precip_intensity = Some(rank_to_severity(r).to_string());
+                day1.precip_arrival = Some(format!("~{}", first_wet.hour_label));
+            }
         }
     }
 }
@@ -3249,6 +3550,7 @@ async fn build_home_forecast(
                 },
                 model_weights: ens.model_weights.clone(),
                 on_this_day: prewarmed_history,
+                precip_outlook: None,
                 nwp_nowcast_base: None,
             };
 
@@ -3425,6 +3727,8 @@ async fn build_home_forecast(
                 tomorrow_high,
                 local_alerts: &local_alert_labels,
                 local_hour_ct: now_ct_hr,
+                precip_outlook: home_resp.precip_outlook.as_ref(),
+                city_name: &loc.name,
             };
 
             match services::ai_analyst::synthesize_daily_briefing(
@@ -3612,7 +3916,7 @@ async fn build_home_forecast(
     )
     .await;
 
-    Ok(HomeResponse {
+    let mut failover_resp = HomeResponse {
         location: loc,
         meta: FailoverMeta {
             source_mode: "nws_failover".into(),
@@ -3639,8 +3943,11 @@ async fn build_home_forecast(
         },
         model_weights: vec![],
         on_this_day,
+        precip_outlook: None,
         nwp_nowcast_base: None,
-    })
+    };
+    reconcile_home_forecast(&mut failover_resp);
+    Ok(failover_resp)
 }
 
 async fn precip_handler(
@@ -9045,6 +9352,8 @@ mod tests {
                 pressure_min_inhg: Some(30.04),
                 pressure_max_inhg: Some(30.16),
                 pressure_trend: Some("Steady".into()),
+                precip_intensity: None,
+                precip_arrival: None,
             },
             severe_summary: models::SevereSummaryCard {
                 tornado_prob_pct: 0,
@@ -9073,6 +9382,7 @@ mod tests {
             weekly: vec![],
             model_weights: vec![],
             on_this_day: None,
+            precip_outlook: None,
             nwp_nowcast_base: None,
         };
 
@@ -9587,6 +9897,8 @@ mod tests {
                 pressure_min_inhg: None,
                 pressure_max_inhg: None,
                 pressure_trend: None,
+                precip_intensity: None,
+                precip_arrival: None,
             },
             hourly: (0..12)
                 .map(|h| models::HourlyForecast {
@@ -9635,6 +9947,7 @@ mod tests {
             },
             model_weights: vec![],
             on_this_day: None,
+            precip_outlook: None,
             nwp_nowcast_base: None,
         };
 
@@ -9846,6 +10159,8 @@ mod tests {
             pressure_min_inhg: None,
             pressure_max_inhg: None,
             pressure_trend: None,
+            precip_intensity: None,
+            precip_arrival: None,
         };
         let hourly = (0..6)
             .map(|h| models::HourlyForecast {
@@ -9925,8 +10240,78 @@ mod tests {
             },
             model_weights,
             on_this_day: None,
+            precip_outlook: None,
             nwp_nowcast_base: None,
         }
+    }
+
+    #[test]
+    fn precip_outlook_handles_arrival_intensity_ongoing_and_winter_changeover() {
+        let mut resp = build_synthetic_home(4);
+        resp.today.date = "2026-12-26".into();
+        resp.today.precip_chance_pct = 87;
+        resp.today.precip_type = "Rain".into();
+        resp.current.condition = "Overcast / Cloudy".into();
+        let make_hr = |iso: &str, lbl: &str, pop: u8, sev: &str, pt: &str, cond: &str| models::HourlyForecast {
+            time_iso: iso.into(),
+            hour_label: lbl.into(),
+            temp_min_f: 45,
+            temp_max_f: 48,
+            precip_chance_pct: pop,
+            precip_severity: sev.into(),
+            precip_type: pt.into(),
+            humidity_min_pct: 70,
+            humidity_max_pct: 85,
+            condition: cond.into(),
+            icon: "rain".into(),
+            uv_index: 0.0,
+            wind_mph: 10,
+            is_sunrise_hour: false,
+            is_sunset_hour: false,
+            sunrise_time: None,
+            sunset_time: None,
+            pressure_inhg: None,
+        };
+        // 1. Evening rain arrival with taper overnight (and non-thunder "Severe" clamped to "Heavy")
+        resp.hourly = vec![
+            make_hr("2026-12-26T16:00", "4 PM", 1, "None", "None", "Overcast / Cloudy"),
+            make_hr("2026-12-26T17:00", "5 PM", 10, "Light", "Rain", "Light Drizzle"),
+            make_hr("2026-12-26T18:00", "6 PM", 22, "Light", "Rain", "Light Drizzle"),
+            make_hr("2026-12-26T19:00", "7 PM", 55, "Light", "Rain", "Light Rain"),
+            make_hr("2026-12-26T20:00", "8 PM", 83, "Moderate", "Rain", "Rain Showers"),
+            make_hr("2026-12-26T21:00", "9 PM", 87, "Heavy", "Rain", "Heavy Rain"),
+            make_hr("2026-12-27T00:00", "12 AM", 45, "Light", "Rain", "Light Rain"),
+            make_hr("2026-12-27T01:00", "1 AM", 15, "None", "None", "Overcast / Cloudy"),
+        ];
+        let po = compute_precip_outlook(&resp.hourly, &resp.today, &resp.current).expect("should detect rain");
+        assert!(!po.is_ongoing);
+        assert_eq!(po.precip_type, "Rain");
+        assert_eq!(po.intensity, "Heavy");
+        assert_eq!(po.arrival_label, "Around 7 PM");
+        assert_eq!(po.end_label.as_deref(), Some("1 AM"));
+        assert_eq!(po.peak_chance_pct, 87);
+
+        // 2. Winter changeover (Rain -> Freezing Rain)
+        resp.hourly = vec![
+            make_hr("2026-12-26T18:00", "6 PM", 10, "None", "None", "Cloudy"),
+            make_hr("2026-12-26T19:00", "7 PM", 60, "Light", "Rain", "Light Rain"),
+            make_hr("2026-12-26T20:00", "8 PM", 80, "Moderate", "Freezing Rain", "Freezing Rain"),
+            make_hr("2026-12-26T21:00", "9 PM", 15, "None", "None", "Cloudy"),
+        ];
+        let ice = compute_precip_outlook(&resp.hourly, &resp.today, &resp.current).expect("should detect changeover");
+        assert_eq!(ice.precip_type, "Rain to Freezing Rain");
+        assert_eq!(ice.intensity, "Moderate");
+        assert_eq!(ice.arrival_label, "Around 7 PM");
+        assert_eq!(ice.end_label.as_deref(), Some("9 PM"));
+
+        // 3. Dry day returns None
+        resp.today.precip_chance_pct = 5;
+        resp.today.precip_type = "None".into();
+        resp.hourly = vec![
+            make_hr("2026-12-26T16:00", "4 PM", 5, "None", "None", "Partly Cloudy"),
+            make_hr("2026-12-26T17:00", "5 PM", 10, "None", "None", "Partly Cloudy"),
+        ];
+        assert!(compute_precip_outlook(&resp.hourly, &resp.today, &resp.current).is_none());
     }
 
     #[test]

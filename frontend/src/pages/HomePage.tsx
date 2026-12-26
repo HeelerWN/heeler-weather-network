@@ -25,7 +25,16 @@ import {
   Wind,
 } from 'lucide-react';
 import { computeMoonBasic, computeMoonForIsoDateBasic } from '../utils/moon';
-import type { AirQualityResponse, AlertItem, DomainGeoJson, HomeResponse, ViewMode } from '../types';
+import type {
+  AirQualityResponse,
+  AlertItem,
+  DailyForecast,
+  DomainGeoJson,
+  HomeResponse,
+  HourlyForecast,
+  PrecipOutlook,
+  ViewMode,
+} from '../types';
 
 const LiveRadarPanel = lazy(() =>
   import('../components/LiveRadarPanel').then((m) => ({ default: m.LiveRadarPanel }))
@@ -41,6 +50,112 @@ interface Props {
   onSelectPoint: (lat: number, lon: number) => void;
   onOpenSevereTab: () => void;
   onOpenAlertsSignup?: () => void;
+}
+
+function formatIntensityType(intensity?: string | null, precipType?: string | null): string {
+  const pt = (precipType || '').trim();
+  const int = (intensity || '').trim();
+  if (!pt || pt.toLowerCase() === 'none') return 'Mostly Dry';
+  if (!int || int.toLowerCase() === 'none') return pt;
+  if (pt.toLowerCase().startsWith(int.toLowerCase())) return pt;
+  return `${int} ${pt}`;
+}
+
+function confidenceTierLabel(pct: number): string {
+  if (pct >= 75) return 'High Confidence';
+  if (pct >= 60) return 'Moderate Confidence';
+  return 'Lower Confidence';
+}
+
+function precipOutlookBadgeStyle(po: PrecipOutlook): {
+  box: string;
+  dot: string;
+  accent: string;
+} {
+  const pt = po.precip_type.toLowerCase();
+  const int = po.intensity.toLowerCase();
+  if (pt.includes('freezing') || pt.includes('ice')) {
+    return {
+      box: 'bg-fuchsia-500/12 dark:bg-fuchsia-950/35 border-fuchsia-500/35 text-fuchsia-950 dark:text-fuchsia-200',
+      dot: 'bg-fuchsia-500',
+      accent: 'text-fuchsia-700 dark:text-fuchsia-300',
+    };
+  }
+  if (pt.includes('snow') || pt.includes('sleet') || pt.includes('wintry')) {
+    return {
+      box: 'bg-sky-500/12 dark:bg-sky-950/40 border-sky-400/35 text-sky-950 dark:text-sky-200',
+      dot: 'bg-sky-400',
+      accent: 'text-sky-700 dark:text-sky-300',
+    };
+  }
+  if (int === 'severe' || pt.includes('thunder')) {
+    return {
+      box: 'bg-amber-500/12 dark:bg-amber-950/35 border-amber-500/35 text-amber-950 dark:text-amber-200',
+      dot: 'bg-amber-500',
+      accent: 'text-amber-700 dark:text-amber-300',
+    };
+  }
+  return {
+    box: 'bg-[#2c6e91]/10 dark:bg-[#82b8d9]/12 border-[#2c6e91]/30 dark:border-[#82b8d9]/30 text-[#1d4c66] dark:text-[#cbe3f2]',
+    dot: 'bg-[#2c6e91] dark:bg-[#82b8d9]',
+    accent: 'text-[#2c6e91] dark:text-[#82b8d9]',
+  };
+}
+
+function derivePrecipOutlookFallback(
+  hourly: HourlyForecast[],
+  today: DailyForecast
+): PrecipOutlook | null {
+  if (!hourly.length) return null;
+  const near = hourly.slice(0, 18);
+  const maxPop = near.reduce((m, h) => Math.max(m, h.precip_chance_pct || 0), 0);
+  if (maxPop < 20 && today.precip_chance_pct < 20) return null;
+  const onset = maxPop >= 50 ? 30 : 20;
+  const endT = maxPop >= 50 ? 25 : 15;
+  const startIdx = near.findIndex(
+    (h) => h.precip_chance_pct >= onset && h.precip_type && h.precip_type !== 'None'
+  );
+  if (startIdx < 0) return null;
+  let endIdx = startIdx;
+  for (let i = startIdx + 1; i < hourly.length; i++) {
+    if (hourly[i].precip_chance_pct >= endT && hourly[i].precip_type !== 'None') {
+      endIdx = i;
+    } else {
+      break;
+    }
+  }
+  const win = hourly.slice(startIdx, endIdx + 1);
+  const rank = (s: string) =>
+    s === 'Severe' ? 4 : s === 'Heavy' ? 3 : s === 'Moderate' ? 2 : s === 'Light' ? 1 : 0;
+  const hasStorm = win.some((h) => h.icon === 'storm' || /thunder/i.test(h.condition));
+  let maxR = win.reduce((m, h) => Math.max(m, rank(h.precip_severity)), 1);
+  if (maxR >= 4 && !hasStorm) maxR = 3;
+  const intensity = maxR === 4 ? 'Severe' : maxR === 3 ? 'Heavy' : maxR === 2 ? 'Moderate' : 'Light';
+  const ptype =
+    win.find((h) => /freezing/i.test(h.precip_type))?.precip_type ||
+    win.find((h) => /sleet|mix/i.test(h.precip_type))?.precip_type ||
+    win.find((h) => /snow/i.test(h.precip_type))?.precip_type ||
+    (hasStorm ? 'Thunderstorms' : win[0].precip_type || today.precip_type || 'Rain');
+  const isOngoing = startIdx === 0;
+  const arrivalLabel = isOngoing ? 'Ongoing now' : `Around ${hourly[startIdx].hour_label}`;
+  const endLabel = endIdx + 1 < hourly.length ? hourly[endIdx + 1].hour_label : null;
+  const kind = formatIntensityType(intensity, ptype);
+  const summaryLine = isOngoing
+    ? endLabel
+      ? `${kind} · Ongoing now (ends ~${endLabel})`
+      : `${kind} · Ongoing now`
+    : endLabel
+    ? `${kind} · Arrives ~${hourly[startIdx].hour_label} (ends ~${endLabel})`
+    : `${kind} · Arrives ~${hourly[startIdx].hour_label}`;
+  return {
+    precip_type: ptype,
+    intensity,
+    arrival_label: arrivalLabel,
+    end_label: endLabel,
+    is_ongoing: isOngoing,
+    peak_chance_pct: Math.max(maxPop, today.precip_chance_pct),
+    summary_line: summaryLine,
+  };
 }
 
 export function WeatherGlyph({ icon, className = 'w-5 h-5' }: { icon: string; className?: string }) {
@@ -723,9 +838,36 @@ export function HomePage({
                 <p className="text-lg font-semibold text-[#2c6e91] dark:text-[#82b8d9] mt-0.5">
                   {today.precip_chance_pct}%
                 </p>
-                <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
-                  {today.precip_type !== 'None' ? today.precip_type : 'Mostly Dry'}
-                </p>
+                {(() => {
+                  const po = data.precip_outlook ?? derivePrecipOutlookFallback(upcomingHourly, today);
+                  if (po) {
+                    const kind = formatIntensityType(po.intensity, po.precip_type);
+                    const arrShort = po.is_ongoing
+                      ? 'Ongoing now'
+                      : `Arrives ${po.arrival_label.replace(/^Around /i, '~')}`;
+                    return (
+                      <div
+                        className="space-y-0.5"
+                        title={po.summary_line}
+                      >
+                        <p className="text-xs font-semibold text-[#1f1d1a] dark:text-[#f2efe8] leading-snug">
+                          {kind}
+                        </p>
+                        <p className="text-[11px] font-medium text-[#2c6e91] dark:text-[#82b8d9] leading-snug">
+                          {arrShort}
+                          {po.end_label ? ` · Ends ~${po.end_label}` : ''}
+                        </p>
+                      </div>
+                    );
+                  }
+                  return (
+                    <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
+                      {today.precip_type !== 'None'
+                        ? formatIntensityType(today.precip_intensity, today.precip_type)
+                        : 'Mostly Dry'}
+                    </p>
+                  );
+                })()}
                 {showPopTip && (
                   <div className="mt-2 p-2.5 rounded-xl border border-[#e2dcd0] dark:border-[#393d46] bg-[#faf7f2] dark:bg-[#17191d] text-[11px] leading-relaxed text-[#4f4a42] dark:text-[#c7c2b8] shadow-sm">
                     <strong className="text-[#1f1d1a] dark:text-[#f2efe8]">PoP = Confidence × Coverage:</strong>{' '}
@@ -861,8 +1003,8 @@ export function HomePage({
                 <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#2c6e91] dark:text-[#82b8d9]">
                   {meta.ai_active ? 'Forecast Desk Briefing' : 'NWS Failover Briefing'}
                 </span>
-                <span className="text-[11px] text-[#787166] dark:text-[#8f8a82]">
-                  {ai_briefing.confidence_note.split(',')[0]}
+                <span className="text-[11px] font-medium text-[#787166] dark:text-[#9a948b] tabular-nums shrink-0">
+                  {confidenceTierLabel(today.confidence_pct)} · {today.confidence_pct}%
                 </span>
               </div>
 
@@ -870,9 +1012,47 @@ export function HomePage({
                 {ai_briefing.headline}
               </h3>
 
+              {(() => {
+                const po = data.precip_outlook ?? derivePrecipOutlookFallback(upcomingHourly, today);
+                if (!po) return null;
+                const st = precipOutlookBadgeStyle(po);
+                return (
+                  <div
+                    className={`mt-2.5 px-3 py-2 rounded-xl border text-xs flex flex-wrap items-center gap-x-2 gap-y-1 ${st.box}`}
+                  >
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${st.dot}`} />
+                    <span className="font-bold">
+                      {formatIntensityType(po.intensity, po.precip_type)}
+                    </span>
+                    <span className="opacity-60">·</span>
+                    <span className="inline-flex items-center gap-1 font-semibold">
+                      <Clock className="w-3 h-3 shrink-0" />
+                      {po.is_ongoing
+                        ? 'Ongoing now'
+                        : `Arrives ${po.arrival_label.replace(/^Around /i, 'around ')}`}
+                    </span>
+                    {po.end_label && (
+                      <>
+                        <span className="opacity-60">·</span>
+                        <span className="opacity-90">Ends ~{po.end_label}</span>
+                      </>
+                    )}
+                    <span className={`ml-auto font-mono text-[11px] font-bold ${st.accent}`}>
+                      Peak {po.peak_chance_pct}%
+                    </span>
+                  </div>
+                );
+              })()}
+
               <p className="text-[14.5px] leading-relaxed text-[#3d3933] dark:text-[#d5d0c7] mt-3">
                 {ai_briefing.summary}
               </p>
+
+              {ai_briefing.confidence_note && ai_briefing.confidence_note.trim().length > 12 && (
+                <p className="text-[11.5px] leading-snug text-[#787166] dark:text-[#8f8a82] mt-2">
+                  {ai_briefing.confidence_note}
+                </p>
+              )}
             </div>
 
             {model_weights.length > 0 && (
@@ -1072,6 +1252,24 @@ export function HomePage({
                   <Droplets className="w-3 h-3" />
                   <span>{h.precip_chance_pct}%</span>
                 </div>
+                {h.precip_chance_pct >= 20 &&
+                  h.precip_severity &&
+                  h.precip_severity !== 'None' && (
+                    <div
+                      className={`text-[10px] font-semibold leading-tight truncate ${
+                        h.precip_type.toLowerCase().includes('freezing') ||
+                        h.precip_type.toLowerCase().includes('ice')
+                          ? 'text-fuchsia-600 dark:text-fuchsia-300'
+                          : h.precip_severity === 'Severe' || h.precip_severity === 'Heavy'
+                          ? 'text-amber-700 dark:text-amber-300'
+                          : 'text-[#5e584e] dark:text-[#b4afa5]'
+                      }`}
+                      title={`${h.precip_severity} ${h.precip_type !== 'None' ? h.precip_type : ''}`.trim()}
+                    >
+                      {h.precip_severity}
+                      {h.precip_type && h.precip_type !== 'None' ? ` · ${h.precip_type}` : ''}
+                    </div>
+                  )}
                 <div className="text-[10px] text-[#787166] dark:text-[#8f8a82] flex flex-wrap items-center justify-center gap-1">
                   <span className="inline-flex items-center gap-0.5">
                     <Wind className="w-2.5 h-2.5" /> {h.wind_mph} mph
@@ -1166,8 +1364,17 @@ export function HomePage({
                       >
                         {idx === 0 ? 'Today' : d.day_label}
                       </p>
-                      <p className="text-[11px] text-[#787166] dark:text-[#8f8a82] truncate">
-                        {d.condition}
+                      <p
+                        className="text-[11px] text-[#787166] dark:text-[#8f8a82] truncate"
+                        title={
+                          d.precip_chance_pct >= 20 && d.precip_type !== 'None' && d.precip_intensity
+                            ? formatIntensityType(d.precip_intensity, d.precip_type)
+                            : d.condition
+                        }
+                      >
+                        {d.precip_chance_pct >= 20 && d.precip_type !== 'None' && d.precip_intensity
+                          ? formatIntensityType(d.precip_intensity, d.precip_type)
+                          : d.condition}
                       </p>
                     </div>
 
@@ -1222,8 +1429,26 @@ export function HomePage({
                     )}
                   </div>
 
-                  {(d.sunrise || d.sunset || d.pressure_inhg != null) && (
+                  {(d.sunrise ||
+                    d.sunset ||
+                    d.pressure_inhg != null ||
+                    (d.precip_chance_pct >= 20 && d.precip_type !== 'None' && (d.precip_intensity || d.precip_arrival))) && (
                     <div className="flex flex-wrap items-center gap-x-3.5 gap-y-0.5 text-[11px] text-[#6d665b] dark:text-[#98938a]">
+                      {d.precip_chance_pct >= 20 &&
+                        d.precip_type !== 'None' &&
+                        (d.precip_intensity || d.precip_arrival) && (
+                          <span className="inline-flex items-center gap-1 font-medium text-[#2c6e91] dark:text-[#82b8d9]">
+                            <Droplets className="w-3 h-3 shrink-0" />
+                            {formatIntensityType(d.precip_intensity, d.precip_type)}
+                            {d.precip_arrival
+                              ? ` · ${
+                                  d.precip_arrival.toLowerCase().includes('ongoing')
+                                    ? 'Ongoing'
+                                    : `Arrives ${d.precip_arrival.replace(/^Around /i, '~')}`
+                                }`
+                              : ''}
+                          </span>
+                        )}
                       {d.sunrise && (
                         <span className="inline-flex items-center gap-1">
                           <Sunrise className="w-3 h-3 text-[#d4923f]" />

@@ -113,6 +113,46 @@ pub struct DailyForecast {
     pub pressure_max_inhg: Option<f64>,
     #[serde(default)]
     pub pressure_trend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precip_intensity: Option<String>, // "Light" | "Moderate" | "Heavy" | "Severe"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precip_arrival: Option<String>,   // e.g. "Ongoing now", "Around 7 PM"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecipOutlook {
+    pub precip_type: String,
+    pub intensity: String,
+    pub arrival_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_label: Option<String>,
+    pub is_ongoing: bool,
+    pub peak_chance_pct: u8,
+    pub summary_line: String,
+}
+
+impl PrecipOutlook {
+    pub fn format_intensity_type(intensity: &str, precip_type: &str) -> String {
+        let int_trim = intensity.trim();
+        let pt_trim = precip_type.trim();
+        if pt_trim.is_empty() || pt_trim.eq_ignore_ascii_case("None") {
+            return "Precipitation".to_string();
+        }
+        if int_trim.is_empty() || int_trim.eq_ignore_ascii_case("None") {
+            return pt_trim.to_string();
+        }
+        if pt_trim
+            .to_ascii_lowercase()
+            .starts_with(&int_trim.to_ascii_lowercase())
+        {
+            return pt_trim.to_string();
+        }
+        format!("{} {}", int_trim, pt_trim)
+    }
+
+    pub fn intensity_type_label(&self) -> String {
+        Self::format_intensity_type(&self.intensity, &self.precip_type)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +256,8 @@ pub struct HomeResponse {
     pub model_weights: Vec<ModelBiasEntry>,
     #[serde(default)]
     pub on_this_day: Option<OnThisDayWeather>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precip_outlook: Option<PrecipOutlook>,
     /// Internal pre-nowcast NWP baseline persisted in SQLite cache (stripped from HTTP responses)
     /// so repeated cached /api/home radar blends are strictly 100% idempotent.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -2102,6 +2102,26 @@ pub async fn fetch_point_ensemble(
             (None, None, None, None)
         };
 
+        let day_precip_intensity = if pop < 15 && precip_type == "None" {
+            None
+        } else if wcode >= 96 {
+            Some("Severe".to_string())
+        } else if p90_sum >= 1.0
+            || day_snow_in >= 4.0
+            || nbm_ice_in >= 0.25
+            || matches!(wcode, 65 | 82 | 75 | 86 | 95)
+        {
+            Some("Heavy".to_string())
+        } else if p90_sum >= 0.35
+            || day_snow_in >= 1.0
+            || nbm_ice_in >= 0.10
+            || matches!(wcode, 63 | 81 | 73 | 85 | 67)
+        {
+            Some("Moderate".to_string())
+        } else {
+            Some("Light".to_string())
+        };
+
         weekly.push(DailyForecast {
             date: date_str.clone(),
             day_label: format_day_label(date_str, d_idx),
@@ -2124,6 +2144,8 @@ pub async fn fetch_point_ensemble(
             pressure_min_inhg: day_pres_min_inhg,
             pressure_max_inhg: day_pres_max_inhg,
             pressure_trend: day_pres_trend,
+            precip_intensity: day_precip_intensity,
+            precip_arrival: None,
         });
     }
 
@@ -3626,7 +3648,7 @@ fn classify_precip_severity(
 ) -> String {
     if pop < 15 && p90_in < 0.01 {
         "None".into()
-    } else if wcode >= 96 || (cape >= 1500 && gust >= 50) || p90_in >= 0.65 {
+    } else if wcode >= 96 || (cape >= 1500 && gust >= 50) {
         "Severe".into()
     } else if p90_in >= 0.30 || med_in >= 0.20 || wcode >= 95 {
         "Heavy".into()
@@ -4033,6 +4055,25 @@ pub async fn fetch_met_no_backup_ensemble(
             _ => (None, None, None, None),
         };
 
+        let met_pop = quantize_5pct(pop_max);
+        let met_ptype = if pop_max >= 15.0 {
+            if lo <= 32.0 && hi <= 40.0 { "Snow / Mix".into() } else { ptype_raw.to_string() }
+        } else {
+            "None".into()
+        };
+        let cond_lc = cond.to_ascii_lowercase();
+        let met_intensity = if met_pop < 15 && met_ptype == "None" {
+            None
+        } else if cond_lc.contains("severe") {
+            Some("Severe".to_string())
+        } else if cond_lc.contains("heavy") || cond_lc.contains("thunder") {
+            Some("Heavy".to_string())
+        } else if cond_lc.contains("showers") || met_pop >= 65 {
+            Some("Moderate".to_string())
+        } else {
+            Some("Light".to_string())
+        };
+
         weekly.push(DailyForecast {
             date: date_str.clone(),
             day_label: format_day_label(&date_str, idx),
@@ -4042,12 +4083,8 @@ pub async fn fetch_met_no_backup_ensemble(
             low_max_f: (lo + 2.0).round() as i32,
             condition: cond.to_string(),
             icon: icon.to_string(),
-            precip_chance_pct: quantize_5pct(pop_max),
-            precip_type: if pop_max >= 15.0 {
-                if lo <= 32.0 && hi <= 40.0 { "Snow / Mix".into() } else { ptype_raw.to_string() }
-            } else {
-                "None".into()
-            },
+            precip_chance_pct: met_pop,
+            precip_type: met_ptype,
             humidity_min_pct: rh_min.round() as u8,
             humidity_max_pct: rh_max.round() as u8,
             uv_index_max: None,
@@ -4059,6 +4096,8 @@ pub async fn fetch_met_no_backup_ensemble(
             pressure_min_inhg: dp_min,
             pressure_max_inhg: dp_max,
             pressure_trend: dp_trend,
+            precip_intensity: met_intensity,
+            precip_arrival: None,
         });
     }
 

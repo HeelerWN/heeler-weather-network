@@ -3109,6 +3109,19 @@ pub async fn fetch_nws_failover_forecast(
         };
 
         let day_solar = solar::sunrise_sunset_for_str(loc.lat, loc.lon, &date);
+        let ptype = infer_precip_type(&short_fc);
+        let sf_lc = short_fc.to_ascii_lowercase();
+        let pint = if pop < 15 && ptype == "None" {
+            None
+        } else if sf_lc.contains("severe") {
+            Some("Severe".to_string())
+        } else if sf_lc.contains("heavy") || sf_lc.contains("thunder") {
+            Some("Heavy".to_string())
+        } else if sf_lc.contains("moderate") || sf_lc.contains("showers") || pop >= 65 {
+            Some("Moderate".to_string())
+        } else {
+            Some("Light".to_string())
+        };
         weekly.push(DailyForecast {
             date,
             day_label: name,
@@ -3119,7 +3132,7 @@ pub async fn fetch_nws_failover_forecast(
             condition: short_fc.clone(),
             icon: condition_to_icon(&short_fc),
             precip_chance_pct: pop,
-            precip_type: infer_precip_type(&short_fc),
+            precip_type: ptype,
             humidity_min_pct: 45,
             humidity_max_pct: 80,
             uv_index_max: None,
@@ -3131,6 +3144,8 @@ pub async fn fetch_nws_failover_forecast(
             pressure_min_inhg: None,
             pressure_max_inhg: None,
             pressure_trend: None,
+            precip_intensity: pint,
+            precip_arrival: None,
         });
     }
 
@@ -3293,6 +3308,8 @@ pub async fn fetch_nws_failover_forecast(
         pressure_min_inhg: None,
         pressure_max_inhg: None,
         pressure_trend: None,
+        precip_intensity: None,
+        precip_arrival: None,
     });
 
     Ok((current, today, hourly, weekly, detailed_summary))
