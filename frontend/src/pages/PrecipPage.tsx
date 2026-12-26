@@ -169,22 +169,60 @@ function mercYToLat(y: number): number {
   return ((2 * Math.atan(Math.exp(y / 6378137)) - Math.PI / 2) * 180) / Math.PI;
 }
 
+const PRECIP_KNN = 7;
+const PRECIP_REG = 0.030;
+
 function interpolatePrecipAt(
   lat: number,
   lon: number,
   samples: { lat: number; lon: number; val: number }[]
 ): number {
+  const n = samples.length;
+  if (!n) return 0;
   const cosLat = Math.cos((lat * Math.PI) / 180);
-  // Smooth Shepard IDW with slight regularization so contours flow naturally between towns
-  const reg = 0.035; // ~20 km smoothing kernel
+
+  // C1 compact-support local Modified Shepard KNN (K=7 nearest stations, smooth zero-slope taper at d=R_8).
+  // Prevents interior wet hubs from outvoting outer 0.00" border stations and punching circular holes in the map.
+  if (n > PRECIP_KNN) {
+    const topD2 = new Float64Array(PRECIP_KNN + 1).fill(Infinity);
+    const topVal = new Float64Array(PRECIP_KNN + 1);
+    for (let i = 0; i < n; i++) {
+      const s = samples[i];
+      const dx = (lon - s.lon) * cosLat;
+      const dy = lat - s.lat;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < topD2[PRECIP_KNN]) {
+        let pos = PRECIP_KNN;
+        while (pos > 0 && d2 < topD2[pos - 1]) {
+          topD2[pos] = topD2[pos - 1];
+          topVal[pos] = topVal[pos - 1];
+          pos--;
+        }
+        topD2[pos] = d2;
+        topVal[pos] = s.val;
+      }
+    }
+    const rCut = Math.max(Math.sqrt(topD2[PRECIP_KNN]), 1e-6);
+    let wSum = 0;
+    let vSum = 0;
+    for (let j = 0; j < PRECIP_KNN; j++) {
+      const d2 = topD2[j];
+      const tTap = Math.max(0, 1 - Math.sqrt(d2) / rCut);
+      const w = (tTap * tTap) / Math.pow(d2 + PRECIP_REG, 1.75);
+      wSum += w;
+      vSum += w * topVal[j];
+    }
+    return wSum > 1e-12 ? vSum / wSum : topVal[0];
+  }
+
   let wSum = 0;
   let vSum = 0;
-  for (let i = 0; i < samples.length; i++) {
+  for (let i = 0; i < n; i++) {
     const s = samples[i];
     const dx = (lon - s.lon) * cosLat;
     const dy = lat - s.lat;
-    const d2 = dx * dx + dy * dy + reg;
-    const w = 1 / (d2 * Math.sqrt(d2)); // power 3.0 smooth kernel
+    const d2 = dx * dx + dy * dy + PRECIP_REG;
+    const w = 1 / Math.pow(d2, 1.75);
     wSum += w;
     vSum += w * s.val;
   }
@@ -211,34 +249,60 @@ function buildPrecipSurfaceDataUrl(
         : (p.worst_case_min_in + p.worst_case_max_in) * 0.5,
   }));
 
-  const width = 340;
-  const height = 280;
+  // Evaluate C1 local Modified Shepard KNN on a smooth 170x140 Web Mercator grid (~4ms),
+  // then bilinearly upsample to 510x420 for razor-sharp, smooth isohyet contours on Retina displays.
+  const gw = 170;
+  const gh = 140;
+  const ySouth = latToMercY(SURFACE_BOUNDS.south);
+  const yNorth = latToMercY(SURFACE_BOUNDS.north);
+  const coarse = new Float32Array(gw * gh);
+  const gLats = new Float64Array(gh);
+  for (let gy = 0; gy < gh; gy++) {
+    const frac = (gy + 0.5) / gh;
+    gLats[gy] = mercYToLat(yNorth + (ySouth - yNorth) * frac);
+  }
+  const gLons = new Float64Array(gw);
+  for (let gx = 0; gx < gw; gx++) {
+    const frac = (gx + 0.5) / gw;
+    gLons[gx] = SURFACE_BOUNDS.west + (SURFACE_BOUNDS.east - SURFACE_BOUNDS.west) * frac;
+  }
+
+  for (let gy = 0; gy < gh; gy++) {
+    const lat = gLats[gy];
+    const rowOff = gy * gw;
+    for (let gx = 0; gx < gw; gx++) {
+      coarse[rowOff + gx] = interpolatePrecipAt(lat, gLons[gx], samples);
+    }
+  }
+
+  const width = 510;
+  const height = 420;
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
 
-  const ySouth = latToMercY(SURFACE_BOUNDS.south);
-  const yNorth = latToMercY(SURFACE_BOUNDS.north);
-  const lats = new Float64Array(height);
-  for (let py = 0; py < height; py++) {
-    const frac = py / (height - 1);
-    lats[py] = mercYToLat(yNorth + (ySouth - yNorth) * frac);
-  }
-  const lons = new Float64Array(width);
-  for (let px = 0; px < width; px++) {
-    const frac = px / (width - 1);
-    lons[px] = SURFACE_BOUNDS.west + (SURFACE_BOUNDS.east - SURFACE_BOUNDS.west) * frac;
-  }
-
-  // Pass 1: Compute discrete precipitation band index per Web Mercator pixel
+  // Pass 1: Bilinearly upsample smooth field into discrete precipitation band indices
   const bandGrid = new Int8Array(width * height);
   for (let py = 0; py < height; py++) {
-    const lat = lats[py];
+    const fy = ((py + 0.5) / height) * gh - 0.5;
+    const y0 = Math.max(0, Math.min(gh - 1, Math.floor(fy)));
+    const y1 = Math.min(gh - 1, y0 + 1);
+    const ty = Math.max(0, Math.min(1, fy - y0));
+    const r0 = y0 * gw;
+    const r1 = y1 * gw;
     const rowOff = py * width;
     for (let px = 0; px < width; px++) {
-      const val = interpolatePrecipAt(lat, lons[px], samples);
+      const fx = ((px + 0.5) / width) * gw - 0.5;
+      const x0 = Math.max(0, Math.min(gw - 1, Math.floor(fx)));
+      const x1 = Math.min(gw - 1, x0 + 1);
+      const tx = Math.max(0, Math.min(1, fx - x0));
+      const v00 = coarse[r0 + x0];
+      const v10 = coarse[r0 + x1];
+      const v01 = coarse[r1 + x0];
+      const v11 = coarse[r1 + x1];
+      const val = (v00 * (1 - tx) + v10 * tx) * (1 - ty) + (v01 * (1 - tx) + v11 * tx) * ty;
       bandGrid[rowOff + px] = bandIndexForInches(val, bands);
     }
   }
