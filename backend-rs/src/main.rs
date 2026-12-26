@@ -1316,7 +1316,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         if services::ensemble::open_meteo_in_cooldown(&state.cache) {
                             break;
                         }
-                        let key = format!("home:v3:{}:primary:{}", hub_id, dp);
+                        let key = format!("home:v4:{}:primary:{}", hub_id, dp);
                         if tick_count == 0
                             && state
                                 .cache
@@ -1354,7 +1354,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                                 break;
                             }
                             let loc = secondary_ar[(start + offset) % secondary_ar.len()].clone();
-                            let key = format!("home:v3:{}:primary:{}", loc.id, dp);
+                            let key = format!("home:v4:{}:primary:{}", loc.id, dp);
                             if state
                                 .cache
                                 .get_fresh::<HomeResponse>(&key)
@@ -1503,7 +1503,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         ("3d", "snow"),
                         ("3d", "ice"),
                     ] {
-                        let key = format!("precip:{}:{}:false:{}", tf, ptype, dp);
+                        let key = format!("precip:v2:{}:{}:false:{}", tf, ptype, dp);
                         if tick_count == 0
                             && (state.cache.get_fresh::<Value>(&key).is_some()
                                 || state.cache.get_stale::<Value>(&key).is_some())
@@ -1901,8 +1901,8 @@ async fn home_handler(
             .format("%Y-%m-%d")
             .to_string()
     };
-    let cache_key = format!("home:v3:{}:{}:{}", loc.id, mode_tag, dp);
-    let prefix_key = format!("home:v3:{}:{}:", loc.id, mode_tag);
+    let cache_key = format!("home:v4:{}:{}:{}", loc.id, mode_tag, dp);
+    let prefix_key = format!("home:v4:{}:{}:", loc.id, mode_tag);
 
     if !allow_force_refresh {
         // Gate FRESH cache hits on `today.date == today_ct_iso` so `dp = "night"` (21:00–04:59 CT)
@@ -2360,6 +2360,32 @@ async fn refresh_live_current_conditions(state: &Arc<AppState>, resp: &mut HomeR
     resp.ai_briefing.summary = services::ai_analyst::sanitize_ai_prose(&resp.ai_briefing.summary);
     resp.ai_briefing.confidence_note =
         services::ai_analyst::sanitize_ai_prose(&resp.ai_briefing.confidence_note);
+    // Keep cached briefing synchronized when live radar/clock flips precipitation from future arrival to Ongoing now!
+    if let Some(ref po) = resp.precip_outlook {
+        if po.is_ongoing && po.peak_chance_pct >= 45 {
+            let sum_lc = resp.ai_briefing.summary.to_ascii_lowercase();
+            if sum_lc.contains("arrives around ") || sum_lc.contains("arriving around ") {
+                let kind = po.intensity_type_label();
+                let end_clause = po
+                    .end_label
+                    .as_deref()
+                    .map(|e| format!(" and tapers off around {}", e))
+                    .unwrap_or_default();
+                resp.ai_briefing.headline = format!("{} Ongoing Across {}", kind, resp.location.name);
+                resp.ai_briefing.summary = format!(
+                    "{} ({}% peak chance) is ongoing now{} across {}. Highs hold near {}–{}°F before cooling to {}–{}°F overnight.",
+                    kind,
+                    po.peak_chance_pct,
+                    end_clause,
+                    resp.location.name,
+                    resp.today.high_min_f,
+                    resp.today.high_max_f,
+                    resp.today.low_min_f,
+                    resp.today.low_max_f
+                );
+            }
+        }
+    }
     resp.alerts = live_alerts;
 
     // Keep cached AI briefing prose synchronized with newly issued live NWS Warnings/Watches & radar nowcast surges
@@ -3972,8 +3998,8 @@ async fn precip_handler(
     };
 
     let (_, _, dp) = services::ai_analyst::arkansas_time_context();
-    let cache_key = format!("precip:{}:{}:{}:{}", tf, pt, allow_simulate_down, dp);
-    let prefix = format!("precip:{}:{}:{}:", tf, pt, allow_simulate_down);
+    let cache_key = format!("precip:v2:{}:{}:{}:{}", tf, pt, allow_simulate_down, dp);
+    let prefix = format!("precip:v2:{}:{}:{}:", tf, pt, allow_simulate_down);
     if let Some(cached) = state.cache.get_fresh::<PrecipMapResponse>(&cache_key) {
         return (StatusCode::OK, Json(json!(cached)));
     }
@@ -4232,18 +4258,32 @@ async fn build_precip_response(
         .collect::<Vec<_>>()
         .join(" | ");
 
+    let tf_plain = match tf {
+        "1d" => "24 hours",
+        "3d" => "3 days",
+        "7d" => "7 days",
+        _ => tf,
+    };
+    let pt_plain = match pt {
+        "all" => "all precipitation",
+        "rain" => "rainfall",
+        "snow" => "snowfall",
+        "ice" => "freezing rain / ice",
+        "sleet" => "sleet",
+        _ => pt,
+    };
     let precip_clean_fallback = format!(
-        "Across Arkansas over the next {}, ensemble most-likely totals peak near {:.2}\" with an upper-tail ceiling near {:.2}\".",
-        tf, max_likely, max_worst
+        "Across Arkansas over the next {}, ensemble most-likely totals peak near {:.2}\" with a high-end ceiling near {:.2}\".",
+        tf_plain, max_likely, max_worst
     );
     let (ai_summary, ai_active, ai_model_used, source_mode, reason) =
         match services::ai_analyst::synthesize_short_discussion(
             &state.http,
             &effective_cfg,
-            &format!("{} ({}) precipitation", tf, pt),
+            &format!("next {} ({}) precipitation", tf_plain, pt_plain),
             &format!(
-                "Max Most-Likely={:.2}\", Max Worst-Case={:.2}\". Sample cities: {}{}{}",
-                max_likely, max_worst, top_pts, refs_precip_note, nowcast_precip_note
+                "Window=next {}, Max Most-Likely={:.2}\", Max Worst-Case={:.2}\". Sample cities: {}{}{}",
+                tf_plain, max_likely, max_worst, top_pts, refs_precip_note, nowcast_precip_note
             ),
         )
         .await

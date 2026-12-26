@@ -1933,7 +1933,7 @@ export function LongRangePage({
         })}
       </div>
       <div className="text-[11px] text-slate-500 dark:text-slate-400 px-1">
-        Heeler projections side-by-side with NOAA&apos;s official climate outlooks
+        Heeler projections directly alongside NOAA&apos;s official climate outlooks
       </div>
     </div>
   );

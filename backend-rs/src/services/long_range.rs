@@ -31,12 +31,19 @@ pub const CPC_1M_PRECIP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.go
 pub const CPC_3M_TEMP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_sea_temp_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,944&layers=show:0&transparent=true&format=png32&f=image";
 pub const CPC_3M_PRECIP_OVERLAY_URL: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/cpc_sea_precip_outlk/MapServer/export?bbox=-108,25,-80,47&bboxSR=4326&imageSR=3857&size=960,944&layers=show:0&transparent=true&format=png32&f=image";
 
-/// Ensures cached or stale-while-revalidate responses always carry current EPSG:3857-matched CPC URLs.
+/// Ensures cached or stale-while-revalidate responses always carry current EPSG:3857-matched CPC URLs
+/// and universal responsive copy (stripping legacy desktop-only directional wording & teleconnection double signs).
 pub fn refresh_long_range_cpc_urls(resp: &mut LongRangeResponse) {
     resp.cpc_temp_overlay_url = CPC_TEMP_OVERLAY_URL.into();
     resp.cpc_precip_overlay_url = CPC_PRECIP_OVERLAY_URL.into();
     resp.cpc_6_10_temp_overlay_url = CPC_6_10_TEMP_OVERLAY_URL.into();
     resp.cpc_6_10_precip_overlay_url = CPC_6_10_PRECIP_OVERLAY_URL.into();
+    resp.pattern_headline = crate::services::ai_analyst::sanitize_ai_prose(&resp.pattern_headline);
+    if let Some(ref mut sp) = resp.snow_potential {
+        for b in &mut sp.bullets {
+            *b = crate::services::ai_analyst::sanitize_ai_prose(b);
+        }
+    }
 }
 
 /// Ensures cached or stale-while-revalidate seasonal responses always carry current EPSG:3857-matched CPC URLs.
@@ -1250,7 +1257,10 @@ async fn fetch_statewide_snow_potential(
         days.last().map(|d| d.day_label.as_str()).unwrap_or("Day 14")
     );
     let cache_key = format!("lr_snow_103m:v1:{}", first_date.format("%Y-%m-%d"));
-    if let Some(cached) = cache.get_fresh::<LongRangeSnowOutlook>(&cache_key) {
+    if let Some(mut cached) = cache.get_fresh::<LongRangeSnowOutlook>(&cache_key) {
+        for b in &mut cached.bullets {
+            *b = crate::services::ai_analyst::sanitize_ai_prose(b);
+        }
         return should_show_snow_potential(
             in_season,
             cached.max_dusting_prob_pct,
@@ -1473,7 +1483,7 @@ async fn fetch_statewide_snow_potential(
     ));
     if max_outlier >= 0.5 {
         bullets.push(format!(
-            "High Uncertainty: The Extreme Max Spread map (right) highlights 1–2 outlier members reaching up to {:.1}\" — these look dramatic on social media snowfall maps, but should be treated strictly as low-probability outliers rather than a forecast.",
+            "High Uncertainty: The Extreme Max Spread map highlights 1–2 outlier members reaching up to {:.1}\" — these look dramatic on social media snowfall maps, but should be treated strictly as low-probability outliers rather than a forecast.",
             max_outlier
         ));
     } else {
@@ -3046,6 +3056,7 @@ async fn synthesize_long_range_ai(
         - NEVER write 'X% chance of rain/snow' by combining liquid rain % with a low wintry %. Always separate liquid rain odds from wintry-member % (for example: 'up to 85% rain odds on Wed Dec 23, while wintry mix remains unlikely with <20% of members showing frozen precip').\n\
         - Stay strictly faithful to the exact day-by-day temperatures and precip % in the table below (note warm-to-cold swings accurately, contrasting Days 6-10 vs Days 8-14 when relevant!).\n\
         - Highlight model spread ({spread_level}, avg {avg_spread}°F spread) and Euro vs GEFS agreement clearly.\n\
+        - Write plain Arkansas English in pattern_headline — NEVER use raw teleconnection codes or double signs like 'Negative -AO' or 'Positive +PNA' (describe the actual weather pattern, e.g. 'Colder, Stormier Pattern Returns Mid-Window').\n\
         - Make ozarks_note, central_note, and south_delta_note DISTINCT using the exact regional anchor averages provided below.\n\
         - Return STRICT JSON ONLY matching this exact schema:\n\
         {{\"pattern_headline\":\"short 5-9 word title\",\"bullets\":[\"bullet 1\",\"bullet 2\",\"bullet 3\",\"bullet 4\"],\"special_event_summaries\":[\"1-2 sentence summary for each listed holiday in order, or []\"],\"ozarks_note\":\"1 short sentence\",\"central_note\":\"1 short sentence\",\"south_delta_note\":\"1 short sentence\"}}",

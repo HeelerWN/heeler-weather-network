@@ -1049,7 +1049,7 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'NOAA CPC (Climate Prediction Center)',
     tag: 'Forecast',
     definition:
-      'The official NOAA division issuing 6–10 Day, 8–14 Day, 1-Month, and 3-Month U.S. temperature and precipitation probability outlooks (odds of warmer/cooler or wetter/drier than typical), displayed side-by-side with Heeler’s 203-run ensemble.',
+      'The official NOAA division issuing 6–10 Day, 8–14 Day, 1-Month, and 3-Month U.S. temperature and precipitation probability outlooks (odds of warmer/cooler or wetter/drier than typical), displayed alongside Heeler’s 203-run ensemble.',
   },
   {
     term: 'NOAA NBM v4.3 (National Blend of Models)',
@@ -1674,7 +1674,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
               </h4>
               <p className="text-xs text-[#6d665b] dark:text-[#98938a]">
                 Rendered directly from NOAA public-domain KLZK (Little Rock) NEXRAD Level II archives. Examples 1–3 show
-                the exact same tornado sweep across three radar views — click any image to enlarge.
+                the exact same tornado sweep across three radar views — tap or click any image to enlarge.
               </p>
             </div>
           </div>
@@ -1820,7 +1820,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
                 <strong>Golden Steering Arrows &amp; 850mb 0°C Line:</strong> Jet stream highway + the 5,000 ft freezing line separating cold rain from wintry mix.
               </li>
               <li>
-                <strong>Official NOAA CPC 6–10d &amp; 8–14d Layers:</strong> Automatically matches your active horizon tab (6–10 Days = CPC 6–10d; 8–14 Days = CPC 8–14d) with live Heeler vs. NOAA CPC verdicts side-by-side.
+                <strong>Official NOAA CPC 6–10d &amp; 8–14d Layers:</strong> Automatically matches your active horizon tab (6–10 Days = CPC 6–10d; 8–14 Days = CPC 8–14d) with live Heeler vs. NOAA CPC verdicts compared directly.
               </li>
             </ul>
           </div>
@@ -1842,7 +1842,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
                 <strong>Key System Day (Amber Card):</strong> Automatically flags the single day with the strongest combined rain, wintry-member, and temperature-swing signal in the 6–14 day window.
               </li>
               <li>
-                <strong>E: / G: / C: Readout:</strong> Compares Euro (E), NOAA GEFS (G), and Canadian GEPS (C) mean highs side by side.
+                <strong>E: / G: / C: Readout:</strong> Compares Euro (E), NOAA GEFS (G), and Canadian GEPS (C) mean highs together.
               </li>
             </ul>
           </div>

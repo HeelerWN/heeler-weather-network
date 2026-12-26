@@ -1943,7 +1943,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                   </span>
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Watch live radar, compare 2 radars side-by-side, see AI Future Radar (+2 hrs), or tap anywhere for a local forecast
+                  Watch live radar, compare 2 radars at once, see AI Future Radar (+2 hrs), or tap anywhere for a local forecast
                 </p>
               </div>
             </div>

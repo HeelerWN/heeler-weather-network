@@ -168,7 +168,7 @@ export function AboutPage({
             <li>
               <strong>Severe, Long-Range &amp; Night Sky Guides:</strong> Shows Heeler&apos;s independent severe weather
               odds (on the same 0–5 Risk Level scale as the National Weather Service, plus pink{' '}
-              <strong>Heeler Sig</strong> stronger-storm zones) side-by-side with Official NWS SPC, along with 6–14 Day,
+              <strong>Heeler Sig</strong> stronger-storm zones) alongside Official NWS SPC, along with 6–14 Day,
               1-Month, 3-Month, Wildfire, Drought, Aurora, Moon Phase &amp; Meteor Shower guides.
             </li>
             <li>

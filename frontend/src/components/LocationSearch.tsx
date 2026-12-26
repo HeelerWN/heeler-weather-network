@@ -422,7 +422,7 @@ export function LocationSearch({
               </p>
               {results.length === 0 ? (
                 <p className="px-2 py-3 text-xs text-[#787166] dark:text-[#8f8a82]">
-                  No town or ZIP matched &ldquo;{query}&rdquo;. You can also click anywhere on the radar map for an exact point forecast.
+                  No town or ZIP matched &ldquo;{query}&rdquo;. You can also tap or click anywhere on the radar map for an exact point forecast.
                 </p>
               ) : (
                 <div className="space-y-0.5">

@@ -275,7 +275,7 @@ pub fn sanitize_ai_prose(raw: &str) -> String {
         s
     };
     let mut clean = stripped.trim().to_string();
-    // Fix unnatural LLM phrase-blends where "dry"/"wet" modifies "temperatures" instead of "conditions"
+    // Fix unnatural LLM phrase-blends, raw timeframe shorthand, double-sign jargon, and desktop-only directional wording
     for (bad, good) in [
         ("dry afternoon temperatures", "dry afternoon conditions"),
         ("dry morning temperatures", "dry morning conditions"),
@@ -288,6 +288,20 @@ pub fn sanitize_ai_prose(raw: &str) -> String {
         ("wet overnight temperatures", "damp overnight conditions"),
         ("wet temperatures", "damp conditions"),
         ("dry temperatures", "dry conditions"),
+        ("over the next 1d", "over the next 24 hours"),
+        ("over the next 3d", "over the next 3 days"),
+        ("over the next 7d", "over the next 7 days"),
+        (" and delta ", " and the Delta "),
+        (" and delta,", " and the Delta,"),
+        (" and delta.", " and the Delta."),
+        ("negative -ao", "negative AO"),
+        ("positive +ao", "positive AO"),
+        ("negative -nao", "negative NAO"),
+        ("positive +nao", "positive NAO"),
+        ("positive +pna", "positive PNA"),
+        ("negative -pna", "negative PNA"),
+        ("extreme max spread map (right)", "Extreme Max Spread map"),
+        ("extreme max spread map (left)", "Extreme Max Spread map"),
     ] {
         clean = replace_phrase_ci(&clean, bad, good);
     }
@@ -471,7 +485,14 @@ fn reconcile_home_ai_briefing(
         .filter(|s| !s.is_empty())
         .unwrap_or("the area");
     let has_precip_word = |s: &str| {
-        let lc = s.to_ascii_lowercase();
+        // Strip negative "-free" phrases first so "Rain-Free Afternoon" NEVER counts as mentioning rain!
+        let lc = s
+            .to_ascii_lowercase()
+            .replace("rain-free", "")
+            .replace("snow-free", "")
+            .replace("ice-free", "")
+            .replace("storm-free", "")
+            .replace("precip-free", "");
         lc.contains("rain")
             || lc.contains("shower")
             || lc.contains("storm")
@@ -492,6 +513,9 @@ fn reconcile_home_ai_briefing(
         lc.contains("dry conditions")
             || lc.contains("dry, calm")
             || lc.contains("calm, dry")
+            || lc.contains("rain-free")
+            || lc.contains("snow-free")
+            || lc.contains("precip-free")
             || lc.contains("dry overnight")
             || lc.contains("stays dry overnight")
             || lc.contains("stay dry overnight")
@@ -508,7 +532,7 @@ fn reconcile_home_ai_briefing(
         .unwrap_or(today.precip_chance_pct)
         .max(today.precip_chance_pct);
 
-    if eff_pop >= 45 {
+    if eff_pop >= 20 {
         if let Some(po) = precip_outlook {
             let kind = po.intensity_type_label();
             let arr_inline = po
@@ -540,10 +564,9 @@ fn reconcile_home_ai_briefing(
                 .map(|dp| has_earlier_daypart_precip_contradiction(&b.headline, dp, &has_precip_word))
                 .unwrap_or(false);
 
-            if has_dry_contradiction(&b.summary)
-                || !has_precip_word(&b.summary)
-                || summary_daypart_mismatch
-            {
+            let dry_summary_violation =
+                eff_pop >= 45 && (has_dry_contradiction(&b.summary) || !has_precip_word(&b.summary));
+            if dry_summary_violation || summary_daypart_mismatch {
                 let temp_adj = if today.high_max_f <= 36 {
                     "cold"
                 } else if today.high_max_f <= 50 {
@@ -595,32 +618,34 @@ fn reconcile_home_ai_briefing(
                     format!("{} Arrives {} in {}", kind, po.arrival_label, city_label)
                 };
             }
-            let cn_lc = b.confidence_note.to_ascii_lowercase();
-            if b.confidence_note.trim().is_empty()
-                || has_dry_contradiction(&b.confidence_note)
-                || (cn_lc.contains("dry") && !has_precip_word(&b.confidence_note))
-            {
-                let conf_tier = if today.confidence_pct >= 75 {
-                    "High"
-                } else if today.confidence_pct >= 60 {
-                    "Moderate"
-                } else {
-                    "Low"
-                };
-                let arr_txt = if po.is_ongoing {
-                    "ongoing now".to_string()
-                } else {
-                    format!("arriving {}", arr_inline)
-                };
-                b.confidence_note = format!(
-                    "{} confidence ({}%) in {} {}, with slight spread in exact timing and totals.",
-                    conf_tier,
-                    today.confidence_pct,
-                    kind.to_ascii_lowercase(),
-                    arr_txt
-                );
+            if eff_pop >= 45 {
+                let cn_lc = b.confidence_note.to_ascii_lowercase();
+                if b.confidence_note.trim().is_empty()
+                    || has_dry_contradiction(&b.confidence_note)
+                    || (cn_lc.contains("dry") && !has_precip_word(&b.confidence_note))
+                {
+                    let conf_tier = if today.confidence_pct >= 75 {
+                        "High"
+                    } else if today.confidence_pct >= 60 {
+                        "Moderate"
+                    } else {
+                        "Low"
+                    };
+                    let arr_txt = if po.is_ongoing {
+                        "ongoing now".to_string()
+                    } else {
+                        format!("arriving {}", arr_inline)
+                    };
+                    b.confidence_note = format!(
+                        "{} confidence ({}%) in {} {}, with slight spread in exact timing and totals.",
+                        conf_tier,
+                        today.confidence_pct,
+                        kind.to_ascii_lowercase(),
+                        arr_txt
+                    );
+                }
             }
-        } else if has_dry_contradiction(&b.summary) || !has_precip_word(&b.summary) {
+        } else if eff_pop >= 45 && (has_dry_contradiction(&b.summary) || !has_precip_word(&b.summary)) {
             b.summary = format!(
                 "{} expected with {}% precipitation odds, highs near {}–{}°F, and overnight lows near {}–{}°F.",
                 today.condition, today.precip_chance_pct, today.high_min_f, today.high_max_f, tn_lo, tn_hi
@@ -1531,6 +1556,14 @@ pub fn verify_grounded_precip_prose(text: &str, max_likely_in: f64, max_worst_in
             return false;
         }
     }
+    if max_likely_in >= 0.25 || max_worst_in >= 0.50 {
+        if lc.contains("dry conditions dominate")
+            || lc.contains("dry weather dominates")
+            || lc.contains("negligible rain")
+        {
+            return false;
+        }
+    }
     let inch_cap = if max_worst_in < 0.05 {
         0.20
     } else {
@@ -1767,5 +1800,35 @@ mod tests {
         let kept = reconcile_home_ai_briefing(good_contrast.clone(), &today, Some(&ctx));
         assert_eq!(kept.summary, good_contrast.summary);
         assert_eq!(kept.headline, good_contrast.headline);
+
+        // "Rain-Free" headline on an 87% rain day MUST NOT fool has_precip_word!
+        let rain_free = AiBriefing {
+            headline: "Mild Rain-Free Afternoon Across Floyd".into(),
+            summary: "Moderate rain arrives around 7 PM and ends near 2 AM.".into(),
+            model_reasoning: "Models agree.".into(),
+            special_events: vec![],
+            confidence_note: "High confidence (77%) in moderate rain arriving around 7 PM.".into(),
+        };
+        let fixed_rf = reconcile_home_ai_briefing(rain_free, &today, Some(&ctx));
+        assert!(!fixed_rf.headline.to_ascii_lowercase().contains("rain-free"), "headline={}", fixed_rf.headline);
+
+        // Sanitizer strips desktop-only "(right)", raw "1d", and double-sign "-AO"/"+PNA"
+        assert_eq!(
+            sanitize_ai_prose("The Extreme Max Spread map (right) highlights 1-2 outliers."),
+            "The Extreme Max Spread map highlights 1-2 outliers."
+        );
+        assert_eq!(
+            sanitize_ai_prose("Negative -AO Opens a Wet, Positive +PNA Pattern"),
+            "Negative AO Opens a Wet, Positive PNA Pattern"
+        );
+        assert_eq!(
+            sanitize_ai_prose("Rain totals across Blytheville, Jonesboro, and Delta over the next 1d."),
+            "Rain totals across Blytheville, Jonesboro, and the Delta over the next 24 hours."
+        );
+        assert!(!verify_grounded_precip_prose(
+            "Dry conditions dominate across Arkansas over the next 24 hours with rain peaking near 0.86\".",
+            0.86,
+            1.13
+        ));
     }
 }

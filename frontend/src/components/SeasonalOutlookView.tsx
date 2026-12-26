@@ -327,7 +327,7 @@ export function SeasonalOutlookView({
             <p className="text-xs text-slate-600 dark:text-slate-400">
               {hasMembers ? (
                 <>
-                  Independent Heeler climate projection ({horizon.member_count} global model runs) compared side-by-side with Official NOAA Climate Prediction Center ({isOneMonth ? '1-Month' : '3-Month'}) outlooks.
+                  Independent Heeler climate projection ({horizon.member_count} global model runs) compared directly with Official NOAA Climate Prediction Center ({isOneMonth ? '1-Month' : '3-Month'}) outlooks.
                 </>
               ) : (
                 <>
