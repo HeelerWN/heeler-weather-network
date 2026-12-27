@@ -1,0 +1,11 @@
+[Unit]
+Description=Heeler Weather Network (K1 Standby) — 30-Minute LAN Sync Timer
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=30min
+RandomizedDelaySec=60s
+Unit=heeler-k1-sync.service
+
+[Install]
+WantedBy=timers.target

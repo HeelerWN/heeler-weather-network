@@ -1,0 +1,18 @@
+[Unit]
+Description=Heeler Weather Network (K1 Failover) — Autonomous Facebook Page Poster
+After=network-online.target heeler-weather-k1.service
+Requires=heeler-weather-k1.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=__REPO_DIR__
+Environment="HEELER_DATA_DIR=%h/heeler-data/data"
+Environment=HEELER_OLLAMA_URL=http://127.0.0.1:11434
+Environment=HEELER_OLLAMA_SURGE_URL=http://127.0.0.1:11434
+Environment=HEELER_PRIMARY_MODEL=heeler-met-surge:7b-v4
+Environment=HEELER_SURGE_MODEL=heeler-met-surge:7b-v4
+ExecStart="__REPO_DIR__/backend/.venv/bin/python" "__REPO_DIR__/infra/scripts/fb-autoposter.py" --daemon-tick
+Nice=5
+NoNewPrivileges=true
+UMask=0077
+MemoryMax=2G

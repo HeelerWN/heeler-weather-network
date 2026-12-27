@@ -13,6 +13,7 @@ import { AR_COUNTIES, EXTRA_VERIFIED_CITIES, INDEXNOW_KEY, type CountySeoMeta } 
 
 export interface Env {
   ORIGIN_API_URL: string;
+  BACKUP_ORIGIN_API_URL?: string;
   ORIGIN_TIMEOUT_MS: string;
   ORIGIN_SHARED_SECRET?: string;
   NWS_USER_AGENT: string;
@@ -1014,31 +1015,41 @@ async function fetchOriginJsonCached(
   } catch {
     // ignore cache match error
   }
-  if (!env.ORIGIN_API_URL) return null;
-  try {
-    const reqHeaders: Record<string, string> = { Accept: "application/json" };
-    if (env.ORIGIN_SHARED_SECRET) {
-      reqHeaders["X-Heeler-Origin-Secret"] = env.ORIGIN_SHARED_SECRET;
-    }
-    const resp = await fetchWithTimeout(`${env.ORIGIN_API_URL.replace(/\/+$/, "")}${apiPathAndQuery}`, {
-      method: "GET",
-      headers: reqHeaders,
-    }, timeoutMs);
-    if (!resp.ok) return null;
-    const text = await resp.text();
-    const parsed = JSON.parse(text);
-    const toCache = new Response(text, {
-      status: 200,
-      headers: {
-        "Content-Type": "application/json",
-        "Cache-Control": `public, max-age=${ttlSec}`,
-      },
-    });
-    ctx.waitUntil(cache.put(cacheReq, toCache));
-    return parsed;
-  } catch {
-    return null;
+  const origins = [
+    env.ORIGIN_API_URL ? { url: env.ORIGIN_API_URL, openUntil: originCircuitOpenUntil } : null,
+    env.BACKUP_ORIGIN_API_URL ? { url: env.BACKUP_ORIGIN_API_URL, openUntil: backupOriginCircuitOpenUntil } : null,
+  ].filter((o): o is { url: string; openUntil: number } => Boolean(o && o.url.trim()));
+  if (origins.length === 0) return null;
+
+  const reqHeaders: Record<string, string> = { Accept: "application/json" };
+  if (env.ORIGIN_SHARED_SECRET) {
+    reqHeaders["X-Heeler-Origin-Secret"] = env.ORIGIN_SHARED_SECRET;
   }
+  const nowMs = Date.now();
+  for (const cand of origins) {
+    if (nowMs < cand.openUntil) continue;
+    try {
+      const resp = await fetchWithTimeout(`${cand.url.replace(/\/+$/, "")}${apiPathAndQuery}`, {
+        method: "GET",
+        headers: reqHeaders,
+      }, timeoutMs);
+      if (!resp.ok) continue;
+      const text = await resp.text();
+      const parsed = JSON.parse(text);
+      const toCache = new Response(text, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": `public, max-age=${ttlSec}`,
+        },
+      });
+      ctx.waitUntil(cache.put(cacheReq, toCache));
+      return parsed;
+    } catch {
+      // try next origin candidate
+    }
+  }
+  return null;
 }
 
 async function enrichCitySeoFromEdgeCache(
@@ -1630,9 +1641,11 @@ function buildCanonicalSearch(pathnameLc: string, params: URLSearchParams): stri
   return s ? `?${s}` : "";
 }
 
-// Scoped isolate-level circuit breaker (never uses cross-request Promises in workerd!)
+// Scoped isolate-level circuit breakers (never uses cross-request Promises in workerd!)
 let originCircuitOpenUntil = 0;
 let consecutiveCoreFailures = 0;
+let backupOriginCircuitOpenUntil = 0;
+let backupConsecutiveCoreFailures = 0;
 const CORE_BREAKER_ROUTES = new Set(["/api/home", "/api/alerts", "/api/health", "/api/locations"]);
 // Life-safety & realtime routes MUST fail over directly to live NWS / Regional Mosaic rather than serving stale cache
 const NO_STALE_IF_ERROR_ROUTES = new Set([
@@ -1899,28 +1912,44 @@ export default {
       }
     }
 
-    // 1. Try Primary Home Rust + Local FOSS AI Origin via Cloudflare Tunnel (per-request fetch + scoped breaker)
+    // 1. Try Primary Home Rust + AI Origin (Tier 1), then Backup K1 Blackout Node (Tier 2) via Cloudflare Tunnels
     const defaultTimeoutMs = Number(env.ORIGIN_TIMEOUT_MS || "22000");
     const timeoutMs = routeOriginTimeoutMs(normPathLc, defaultTimeoutMs);
-    if (Date.now() >= originCircuitOpenUntil) {
-      const originUrl = `${env.ORIGIN_API_URL.replace(/\/$/, "")}${normPath}${originSearch}`;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      const reqHeaders: Record<string, string> = {
-        Accept: isReadMethod ? "application/json, image/png;q=0.9, */*;q=0.1" : "application/json",
-      };
-      const ct = request.headers.get("Content-Type");
-      if (ct) reqHeaders["Content-Type"] = ct;
-      const cfIp = request.headers.get("CF-Connecting-IP");
-      if (cfIp) {
-        reqHeaders["CF-Connecting-IP"] = cfIp;
-        reqHeaders["X-Heeler-Client-IP"] = cfIp;
-      }
-      if (env.ORIGIN_SHARED_SECRET) {
-        reqHeaders["X-Heeler-Origin-Secret"] = env.ORIGIN_SHARED_SECRET;
-      }
+    const reqHeaders: Record<string, string> = {
+      Accept: isReadMethod ? "application/json, image/png;q=0.9, */*;q=0.1" : "application/json",
+    };
+    const ct = request.headers.get("Content-Type");
+    if (ct) reqHeaders["Content-Type"] = ct;
+    const cfIp = request.headers.get("CF-Connecting-IP");
+    if (cfIp) {
+      reqHeaders["CF-Connecting-IP"] = cfIp;
+      reqHeaders["X-Heeler-Client-IP"] = cfIp;
+    }
+    if (env.ORIGIN_SHARED_SECRET) {
+      reqHeaders["X-Heeler-Origin-Secret"] = env.ORIGIN_SHARED_SECRET;
+    }
 
-      let originResult: { status: number; headers: [string, string][]; body: ArrayBuffer } | null = null;
+    const originTargets: Array<{ baseUrl: string; tag: "home-rust-ai" | "backup-k1-ai"; isBackup: boolean; maxTimeoutMs: number }> = [];
+    if (env.ORIGIN_API_URL && env.ORIGIN_API_URL.trim()) {
+      originTargets.push({ baseUrl: env.ORIGIN_API_URL.trim(), tag: "home-rust-ai", isBackup: false, maxTimeoutMs: timeoutMs });
+    }
+    if (env.BACKUP_ORIGIN_API_URL && env.BACKUP_ORIGIN_API_URL.trim()) {
+      originTargets.push({
+        baseUrl: env.BACKUP_ORIGIN_API_URL.trim(),
+        tag: "backup-k1-ai",
+        isBackup: true,
+        maxTimeoutMs: Math.min(timeoutMs, 14_000),
+      });
+    }
+
+    let originResult: { status: number; headers: [string, string][]; body: ArrayBuffer; tag: string } | null = null;
+    for (const target of originTargets) {
+      const openUntil = target.isBackup ? backupOriginCircuitOpenUntil : originCircuitOpenUntil;
+      if (Date.now() < openUntil) continue;
+
+      const originUrl = `${target.baseUrl.replace(/\/$/, "")}${normPath}${originSearch}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), target.maxTimeoutMs);
       try {
         const originResp = await fetch(originUrl, {
           method: request.method === "HEAD" ? "GET" : request.method,
@@ -1930,7 +1959,11 @@ export default {
           signal: controller.signal,
         });
         if (originResp.status < 500) {
-          consecutiveCoreFailures = 0;
+          if (target.isBackup) {
+            backupConsecutiveCoreFailures = 0;
+          } else {
+            consecutiveCoreFailures = 0;
+          }
           const origCt = (originResp.headers.get("content-type") || "").toLowerCase();
           // Reject unexpected HTML responses from origin on /api/* (never leak headerless SPA fallback)
           if (origCt.includes("text/html")) {
@@ -1954,22 +1987,38 @@ export default {
             }
             hdrPairs.push([k, v]);
           });
-          originResult = { status: originResp.status, headers: hdrPairs, body: bodyBytes };
+          originResult = { status: originResp.status, headers: hdrPairs, body: bodyBytes, tag: target.tag };
+          break;
         } else {
-          // Only trip global breaker on Cloudflare Tunnel connectivity 52x/530 OR >= 3 consecutive core failures
+          // Trip per-origin breaker on Cloudflare Tunnel connectivity 52x/530 OR >= 3 consecutive core failures
           const isTunnelDown = originResp.status >= 520;
-          if (isTunnelDown) {
-            originCircuitOpenUntil = Date.now() + 20_000;
-          } else if (CORE_BREAKER_ROUTES.has(normPathLc)) {
-            consecutiveCoreFailures += 1;
-            if (consecutiveCoreFailures >= 3) {
+          if (target.isBackup) {
+            if (isTunnelDown) {
+              backupOriginCircuitOpenUntil = Date.now() + 20_000;
+            } else if (CORE_BREAKER_ROUTES.has(normPathLc)) {
+              backupConsecutiveCoreFailures += 1;
+              if (backupConsecutiveCoreFailures >= 3) {
+                backupOriginCircuitOpenUntil = Date.now() + 20_000;
+              }
+            }
+          } else {
+            if (isTunnelDown) {
               originCircuitOpenUntil = Date.now() + 20_000;
+            } else if (CORE_BREAKER_ROUTES.has(normPathLc)) {
+              consecutiveCoreFailures += 1;
+              if (consecutiveCoreFailures >= 3) {
+                originCircuitOpenUntil = Date.now() + 20_000;
+              }
             }
           }
         }
       } catch {
-        // Require >= 3 consecutive timeouts/network errors before tripping global isolate breaker
-        if (CORE_BREAKER_ROUTES.has(normPathLc)) {
+        // Backup tunnel in standby/offline throws DNS/connect error: trip its 20s breaker immediately so Tier 3 NWS stays instant.
+        // Primary keeps >= 3 consecutive core-route errors before tripping its isolate breaker.
+        if (target.isBackup) {
+          backupConsecutiveCoreFailures += 1;
+          backupOriginCircuitOpenUntil = Date.now() + 20_000;
+        } else if (CORE_BREAKER_ROUTES.has(normPathLc)) {
           consecutiveCoreFailures += 1;
           if (consecutiveCoreFailures >= 3) {
             originCircuitOpenUntil = Date.now() + 20_000;
@@ -1978,47 +2027,47 @@ export default {
       } finally {
         clearTimeout(timer);
       }
+    }
 
-      if (originResult) {
-        const clientHeaders = new Headers(originResult.headers);
-        stripAndApplyCors(clientHeaders, activeCors);
-        applySecurityHeaders(clientHeaders, false, allowCorpCrossOrigin);
-        clientHeaders.set("X-Heeler-Origin", "home-rust-ai");
-        clientHeaders.set("X-Heeler-Edge-Cache", "MISS");
+    if (originResult) {
+      const clientHeaders = new Headers(originResult.headers);
+      stripAndApplyCors(clientHeaders, activeCors);
+      applySecurityHeaders(clientHeaders, false, allowCorpCrossOrigin);
+      clientHeaders.set("X-Heeler-Origin", originResult.tag);
+      clientHeaders.set("X-Heeler-Edge-Cache", "MISS");
 
-        const isNullBody = [101, 204, 205, 304].includes(originResult.status);
-        if (isNullBody) {
-          clientHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate");
-          return new Response(null, { status: originResult.status, headers: clientHeaders });
-        }
-
-        if (originResult.status >= 200 && originResult.status < 300 && isStatic) {
-          clientHeaders.set("Cache-Control", `public, max-age=${ttl}`);
-        } else {
-          clientHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate");
-        }
-
-        if (originResult.status >= 200 && originResult.status < 300 && ttl > 0) {
-          const edgeHeaders = new Headers(clientHeaders);
-          edgeHeaders.set("Cache-Control", `public, s-maxage=${ttl}, max-age=${ttl}`);
-          const puts: Promise<void>[] = [
-            cache.put(cacheKey, new Response(originResult.body.slice(0), { status: originResult.status, headers: edgeHeaders })),
-          ];
-          if (allowStaleIfError) {
-            const staleHeaders = new Headers(clientHeaders);
-            const staleTtl = Math.max(ttl * 3, 1800);
-            staleHeaders.set("Cache-Control", `public, s-maxage=${staleTtl}, max-age=${staleTtl}`);
-            puts.push(
-              cache.put(staleKey, new Response(originResult.body.slice(0), { status: originResult.status, headers: staleHeaders }))
-            );
-          }
-          ctx.waitUntil(Promise.all(puts).catch(() => {}));
-        }
-        return new Response(request.method === "HEAD" ? null : originResult.body, {
-          status: originResult.status,
-          headers: clientHeaders,
-        });
+      const isNullBody = [101, 204, 205, 304].includes(originResult.status);
+      if (isNullBody) {
+        clientHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate");
+        return new Response(null, { status: originResult.status, headers: clientHeaders });
       }
+
+      if (originResult.status >= 200 && originResult.status < 300 && isStatic) {
+        clientHeaders.set("Cache-Control", `public, max-age=${ttl}`);
+      } else {
+        clientHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate");
+      }
+
+      if (originResult.status >= 200 && originResult.status < 300 && ttl > 0) {
+        const edgeHeaders = new Headers(clientHeaders);
+        edgeHeaders.set("Cache-Control", `public, s-maxage=${ttl}, max-age=${ttl}`);
+        const puts: Promise<void>[] = [
+          cache.put(cacheKey, new Response(originResult.body.slice(0), { status: originResult.status, headers: edgeHeaders })),
+        ];
+        if (allowStaleIfError) {
+          const staleHeaders = new Headers(clientHeaders);
+          const staleTtl = Math.max(ttl * 3, 1800);
+          staleHeaders.set("Cache-Control", `public, s-maxage=${staleTtl}, max-age=${staleTtl}`);
+          puts.push(
+            cache.put(staleKey, new Response(originResult.body.slice(0), { status: originResult.status, headers: staleHeaders }))
+          );
+        }
+        ctx.waitUntil(Promise.all(puts).catch(() => {}));
+      }
+      return new Response(request.method === "HEAD" ? null : originResult.body, {
+        status: originResult.status,
+        headers: clientHeaders,
+      });
     }
 
     // 1.5. Stale-If-Error Edge Backup (secondary tabs only — never blocks live NWS failover on alerts/home/radar!)

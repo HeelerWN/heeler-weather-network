@@ -1,0 +1,28 @@
+[Unit]
+Description=Heeler Weather Network (K1 Failover) — Cloudflare Zero-Trust Backup Tunnel
+After=network-online.target heeler-weather-k1.service
+Wants=network-online.target heeler-weather-k1.service
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/heeler-weather/cloudflared-failover.env
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run
+Restart=on-failure
+RestartSec=5
+RestartSteps=5
+RestartMaxDelaySec=60
+TimeoutStopSec=15
+NoNewPrivileges=true
+UMask=0077
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+MemoryDenyWriteExecute=yes
+TasksMax=128
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

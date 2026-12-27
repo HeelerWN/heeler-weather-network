@@ -1,0 +1,11 @@
+[Unit]
+Description=Heeler Weather Network (K1 Failover) — Facebook Poster 60s Ticker (Active During Failover Only)
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=heeler-fb-poster-k1.service
+
+[Install]
+WantedBy=timers.target

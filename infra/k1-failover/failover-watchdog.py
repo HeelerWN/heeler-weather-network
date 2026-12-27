@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""
+Heeler Weather Network — GMKtec K1 Automatic Failover & Failback Watchdog
+
+Runs lightweight (~15 MB RAM, 0% GPU) 24/7 on the K1 alongside Home Assistant.
+- While Primary (origin.heelerwn.com) is healthy: keeps all Heeler services STOPPED
+  (0% GPU, 0 Open-Meteo API calls, 0 duplicate Facebook posts).
+- If Primary fails `FAILOVER_AFTER_FAILS` consecutive checks (~90s) while internet is up:
+  automatically starts ollama-k1 -> heeler-weather-k1 -> cloudflared-failover ->
+  optional heeler-fb-poster-k1.timer so heelerwn.com seamlessly shifts to K1 (Tier 2).
+- When Primary recovers for `FAILBACK_AFTER_OK` consecutive checks (~3 min):
+  cleanly stops fb-poster -> cloudflared-failover -> heeler-weather-k1 -> ollama-k1
+  and returns K1 to STANDBY.
+- Writes atomic status JSON + serves a read-only local endpoint on 127.0.0.1:8790/status
+  for Home Assistant REST sensor monitoring & mobile alerts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import http.server
+import json
+import os
+import signal
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+CONF_DIR = Path.home() / ".config" / "heeler-weather"
+K1_ENV_FILE = CONF_DIR / "k1-failover.env"
+ORIGIN_SECRET_FILE = CONF_DIR / "origin-secret.env"
+FB_ENV_FILE = CONF_DIR / "facebook.env"
+DEFAULT_DATA_DIR = Path.home() / "heeler-data"
+
+UNIT_OLLAMA = "ollama-k1.service"
+UNIT_BACKEND = "heeler-weather-k1.service"
+UNIT_TUNNEL = "cloudflared-failover.service"
+UNIT_FB_TIMER = "heeler-fb-poster-k1.timer"
+UNIT_FB_SERVICE = "heeler-fb-poster-k1.service"
+
+
+def load_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.exists():
+        return out
+    try:
+        mode = path.lstat().st_mode
+        if mode & 0o077 != 0:
+            print(f"[watchdog] WARNING: {path} has permissive permissions; run chmod 600!", flush=True)
+    except OSError:
+        pass
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def run_systemctl(action: str, unit: str, timeout: int = 30) -> bool:
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", action, unit],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception as e:
+        print(f"[watchdog] systemctl --user {action} {unit} error: {e}", flush=True)
+        return False
+
+
+def unit_is_active(unit: str) -> bool:
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", unit],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def unit_exists(unit: str) -> bool:
+    unit_dir = Path.home() / ".config" / "systemd" / "user"
+    return (unit_dir / unit).exists()
+
+
+def http_check(url: str, headers: dict[str, str] | None = None, timeout: int = 8) -> tuple[bool, int, str]:
+    req = urllib.request.Request(url, headers=headers or {}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            code = getattr(resp, "status", 200)
+            body = resp.read(512).decode("utf-8", errors="replace")
+            return (200 <= code < 300), code, body[:160]
+    except urllib.error.HTTPError as he:
+        return False, he.code, f"HTTP {he.code}"
+    except Exception as e:
+        return False, 0, str(e)[:120]
+
+
+def check_internet_online() -> bool:
+    for probe in ("https://1.1.1.1/cdn-cgi/trace", "https://api.weather.gov/"):
+        ok, code, _ = http_check(
+            probe,
+            headers={"User-Agent": "HeelerK1Watchdog/1.0 (admin@heelerwn.com)"},
+            timeout=6,
+        )
+        if ok or (code and code < 500):
+            return True
+    return False
+
+
+class FailoverController:
+    def __init__(self, cfg: dict[str, str], origin_secret: str) -> None:
+        self.primary_url = cfg.get("PRIMARY_HEALTH_URL", "https://origin.heelerwn.com/api/health").strip()
+        self.origin_secret = origin_secret
+        self.check_interval = max(10, int(cfg.get("CHECK_INTERVAL_SEC", "30")))
+        self.failover_after = max(2, int(cfg.get("FAILOVER_AFTER_FAILS", "3")))
+        self.failback_after = max(2, int(cfg.get("FAILBACK_AFTER_OK", "6")))
+        self.enable_fb = cfg.get("ENABLE_FB_POSTER_ON_FAILOVER", "1").strip() in ("1", "true", "yes", "on")
+        self.status_bind = cfg.get("STATUS_HTTP_BIND", "127.0.0.1").strip()
+        self.status_port = int(cfg.get("STATUS_HTTP_PORT", "8790"))
+        self.status_file = Path(cfg.get("HA_STATUS_FILE", str(DEFAULT_DATA_DIR / "failover_status.json")))
+
+        self.lock = threading.Lock()
+        self.mode = "FAILOVER_ACTIVE" if unit_is_active(UNIT_BACKEND) else "STANDBY"
+        self.manual_override: str | None = None
+        self.consecutive_fails = 0
+        self.consecutive_ok = 0
+        self.primary_healthy = True
+        self.internet_online = True
+        self.last_check_utc: str | None = None
+        self.last_primary_http = 0
+        self.last_primary_error = ""
+        self.failover_since_utc: str | None = utc_now_iso() if self.mode == "FAILOVER_ACTIVE" else None
+        self.last_transition_utc: str | None = None
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "node": "heeler-k1-failover",
+                "mode": self.mode,
+                "failover_active": self.mode == "FAILOVER_ACTIVE",
+                "manual_override": self.manual_override,
+                "primary_healthy": self.primary_healthy,
+                "internet_online": self.internet_online,
+                "consecutive_fails": self.consecutive_fails,
+                "consecutive_ok": self.consecutive_ok,
+                "failover_threshold": self.failover_after,
+                "failback_threshold": self.failback_after,
+                "last_primary_http": self.last_primary_http,
+                "last_primary_error": self.last_primary_error,
+                "last_check_utc": self.last_check_utc,
+                "failover_since_utc": self.failover_since_utc,
+                "last_transition_utc": self.last_transition_utc,
+                "services": {
+                    "ollama": unit_is_active(UNIT_OLLAMA),
+                    "backend": unit_is_active(UNIT_BACKEND),
+                    "tunnel": unit_is_active(UNIT_TUNNEL),
+                    "fb_poster_timer": unit_is_active(UNIT_FB_TIMER),
+                },
+            }
+
+    def write_status_file(self) -> None:
+        snap = self.snapshot()
+        self.status_file.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(self.status_file.parent), prefix=".failover_status.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                json.dump(snap, fp, indent=2)
+                fp.write("\n")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, self.status_file)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def activate_failover(self, reason: str) -> None:
+        print(f"[watchdog] ACTIVATING K1 FAILOVER ({reason})", flush=True)
+        if unit_exists(UNIT_OLLAMA):
+            run_systemctl("start", UNIT_OLLAMA)
+        if unit_exists(UNIT_BACKEND):
+            run_systemctl("start", UNIT_BACKEND)
+        # Wait briefly (up to 15s) for local Rust API to answer before opening public tunnel
+        for _ in range(15):
+            ok_local, _, _ = http_check("http://127.0.0.1:8000/api/health", timeout=2)
+            if ok_local:
+                break
+            time.sleep(1)
+        if unit_exists(UNIT_TUNNEL) and (CONF_DIR / "cloudflared-failover.env").exists():
+            run_systemctl("start", UNIT_TUNNEL)
+        if self.enable_fb and unit_exists(UNIT_FB_TIMER) and FB_ENV_FILE.exists():
+            run_systemctl("start", UNIT_FB_TIMER)
+        now = utc_now_iso()
+        with self.lock:
+            self.mode = "FAILOVER_ACTIVE"
+            self.failover_since_utc = self.failover_since_utc or now
+            self.last_transition_utc = now
+        self.write_status_file()
+        print("[watchdog] K1 FAILOVER ACTIVE — serving backup-k1-ai via failover.heelerwn.com", flush=True)
+
+    def return_to_standby(self, reason: str) -> None:
+        print(f"[watchdog] RETURNING K1 TO STANDBY ({reason})", flush=True)
+        # Stop Facebook poster FIRST so there is zero overlap with Primary
+        if unit_exists(UNIT_FB_TIMER):
+            run_systemctl("stop", UNIT_FB_TIMER)
+        if unit_exists(UNIT_FB_SERVICE):
+            run_systemctl("stop", UNIT_FB_SERVICE)
+        if unit_exists(UNIT_TUNNEL):
+            run_systemctl("stop", UNIT_TUNNEL)
+        if unit_exists(UNIT_BACKEND):
+            run_systemctl("stop", UNIT_BACKEND)
+        if unit_exists(UNIT_OLLAMA):
+            run_systemctl("stop", UNIT_OLLAMA)
+        now = utc_now_iso()
+        with self.lock:
+            self.mode = "STANDBY"
+            self.failover_since_utc = None
+            self.last_transition_utc = now
+        self.write_status_file()
+        print("[watchdog] K1 STANDBY RESTORED — Heeler services stopped (0% GPU/API usage)", flush=True)
+
+    def check_once(self) -> None:
+        hdrs: dict[str, str] = {"User-Agent": "HeelerK1Watchdog/1.0"}
+        if self.origin_secret:
+            hdrs["X-Heeler-Origin-Secret"] = self.origin_secret
+
+        ok, code, detail = http_check(self.primary_url, headers=hdrs, timeout=10)
+        if ok and '"status"' in detail and '"ok"' in detail:
+            primary_ok = True
+            err_msg = ""
+        elif ok:
+            primary_ok = True
+            err_msg = ""
+        else:
+            primary_ok = False
+            err_msg = detail
+
+        wan_ok = True if primary_ok else check_internet_online()
+        now = utc_now_iso()
+
+        trigger_failover = False
+        trigger_failback = False
+        with self.lock:
+            self.last_check_utc = now
+            self.last_primary_http = code
+            self.last_primary_error = err_msg
+            self.primary_healthy = primary_ok
+            self.internet_online = wan_ok
+
+            if primary_ok:
+                self.consecutive_fails = 0
+                self.consecutive_ok += 1
+                if self.mode == "FAILOVER_ACTIVE" and self.manual_override != "failover":
+                    if self.consecutive_ok >= self.failback_after:
+                        trigger_failback = True
+            else:
+                self.consecutive_ok = 0
+                if wan_ok:
+                    self.consecutive_fails += 1
+                    if self.mode == "STANDBY" and self.manual_override != "standby":
+                        if self.consecutive_fails >= self.failover_after:
+                            trigger_failover = True
+                else:
+                    # Local WAN/ISP is down; do not falsely spin up weather workers until WAN recovers
+                    self.last_primary_error = f"Local WAN offline ({err_msg})"
+
+        if trigger_failover:
+            self.activate_failover(f"primary failed {self.failover_after} consecutive checks: {err_msg}")
+        elif trigger_failback:
+            self.return_to_standby(f"primary healthy for {self.failback_after} consecutive checks")
+        else:
+            self.write_status_file()
+
+
+def start_status_http_server(ctrl: FailoverController) -> socketserver.TCPServer | None:
+    if ctrl.status_port <= 0:
+        return None
+
+    class ReusableTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return  # Quiet status server
+
+        def do_GET(self) -> None:
+            if self.path not in ("/", "/status", "/health"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            payload = json.dumps(ctrl.snapshot()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    try:
+        srv = ReusableTCPServer((ctrl.status_bind, ctrl.status_port), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        print(f"[watchdog] Home Assistant status endpoint listening on http://{ctrl.status_bind}:{ctrl.status_port}/status", flush=True)
+        return srv
+    except Exception as e:
+        print(f"[watchdog] WARNING: Could not bind status server on {ctrl.status_bind}:{ctrl.status_port}: {e}", flush=True)
+        return None
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Heeler Weather Network K1 Failover Watchdog")
+    ap.add_argument("--once", action="store_true", help="Run one health check and exit")
+    ap.add_argument("--status", action="store_true", help="Print current JSON status and exit")
+    ap.add_argument("--force-failover", action="store_true", help="Manually start K1 failover stack now")
+    ap.add_argument("--force-standby", action="store_true", help="Manually stop K1 failover stack and return to standby")
+    args = ap.parse_args()
+
+    cfg = load_env_file(K1_ENV_FILE)
+    origin_env = load_env_file(ORIGIN_SECRET_FILE)
+    origin_secret = origin_env.get("HEELER_ORIGIN_SHARED_SECRET", "").strip()
+
+    ctrl = FailoverController(cfg, origin_secret)
+
+    if args.status:
+        print(json.dumps(ctrl.snapshot(), indent=2))
+        return 0
+    if args.force_failover:
+        ctrl.activate_failover("manual --force-failover")
+        return 0
+    if args.force_standby:
+        ctrl.return_to_standby("manual --force-standby")
+        return 0
+    if args.once:
+        ctrl.check_once()
+        print(json.dumps(ctrl.snapshot(), indent=2))
+        return 0
+
+    stop_event = threading.Event()
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    srv = start_status_http_server(ctrl)
+    ctrl.write_status_file()
+    print(
+        f"[watchdog] Started in {ctrl.mode} mode (polling {ctrl.primary_url} every {ctrl.check_interval}s; "
+        f"failover={ctrl.failover_after} fails, failback={ctrl.failback_after} OKs)",
+        flush=True,
+    )
+
+    try:
+        while not stop_event.is_set():
+            try:
+                ctrl.check_once()
+            except Exception as e:
+                print(f"[watchdog] Check loop error: {e}", flush=True)
+            stop_event.wait(ctrl.check_interval)
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
