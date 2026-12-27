@@ -2920,6 +2920,8 @@ pub async fn fetch_ucar_gfs_domain_severe(
         };
         let (torn_p, torn_i, torn_sig, wind_p, wind_i, wind_sig, hail_p, hail_i, hail_sig) =
             calibrate_severe_scores(&spc_pt, peak_cape, peak_gust, est_precip, min_frz_ft);
+        let max_sev_i = torn_i.max(wind_i).max(hail_i);
+        let thunder_p = compute_fallback_thunder_prob_pct(peak_cape, est_precip, max_sev_i, &spc_pt.category);
 
         out.push(SeverePoint {
             id: loc.id,
@@ -2937,6 +2939,8 @@ pub async fn fetch_ucar_gfs_domain_severe(
             hail_prob_pct: hail_p,
             hail_intensity: hail_i,
             hail_sig: hail_sig,
+            thunder_prob_pct: thunder_p,
+            thunder_tier: thunder_tier_label(thunder_p).to_string(),
             spc_category: spc_pt.category,
             arrival_time: None,
             end_time: None,
@@ -3126,6 +3130,8 @@ pub async fn fetch_domain_spatial_severe(
             peak_precip,
             min_frz_ft,
         );
+        let max_sev_i = torn_i.max(wind_i).max(hail_i);
+        let thunder_p = compute_fallback_thunder_prob_pct(peak_cape, peak_precip, max_sev_i, &spc_pt.category);
 
         out.push(SeverePoint {
             id: loc.id.clone(),
@@ -3143,6 +3149,8 @@ pub async fn fetch_domain_spatial_severe(
             hail_prob_pct: hail_p,
             hail_intensity: hail_i,
             hail_sig: hail_sig,
+            thunder_prob_pct: thunder_p,
+            thunder_tier: thunder_tier_label(thunder_p).to_string(),
             spc_category: spc_pt.category,
             arrival_time: storm_times.first().cloned(),
             end_time: storm_times.last().cloned(),
@@ -3303,6 +3311,49 @@ pub fn quantize_tornado_pct(raw: f64) -> u8 {
 ///   0 = None · 1 = Marginal · 2 = Slight · 3 = Enhanced · 4 = Moderate · 5 = High
 /// Tornado: 2% = 1/5, 5% = 2/5, 10–15% (incl. 15%+CIG1) = 3/5, 30% (or 15%+CIG2) = 4/5, 45%+ (or 30%+CIG2) = 5/5.
 /// Wind / Hail / Day 3: 5–10% = 1/5, 15–25% = 2/5, 30–45% (incl. 45%+CIG1) = 3/5, 60% (or 45%+CIG2) = 4/5, 70%+ (or 60%+CIG2) = 5/5.
+pub fn quantize_thunder_pct(val: f64) -> u8 {
+    if !val.is_finite() || val < 12.5 {
+        return 0;
+    }
+    (((val / 5.0).round() as i32) * 5).clamp(15, 95) as u8
+}
+
+pub fn thunder_tier_label(prob_pct: u8) -> &'static str {
+    if prob_pct >= 60 {
+        "Widespread"
+    } else if prob_pct >= 35 {
+        "Scattered"
+    } else if prob_pct >= 15 {
+        "Isolated"
+    } else {
+        "None"
+    }
+}
+
+pub fn compute_fallback_thunder_prob_pct(
+    peak_cape_jkg: f64,
+    precip_in: f64,
+    max_severe_intensity: u8,
+    spc_cat: &str,
+) -> u8 {
+    let pcp_f = (precip_in / 0.05).clamp(0.0, 1.0);
+    let mut raw = if peak_cape_jkg >= 60.0 && pcp_f >= 0.10 {
+        let cape_f = ((peak_cape_jkg - 50.0) / 550.0).clamp(0.0, 1.0);
+        (16.0 + 58.0 * cape_f.powf(0.70)) * pcp_f.powf(0.65)
+    } else {
+        0.0
+    };
+    if max_severe_intensity >= 2 {
+        raw = raw.max(60.0);
+    } else if max_severe_intensity >= 1 {
+        raw = raw.max(35.0);
+    } else if raw < 12.5 && spc_cat.eq_ignore_ascii_case("TSTM") && peak_cape_jkg == 0.0 && precip_in == 0.0 {
+        // Pure SPC-only fallback when all NWP feeds are offline
+        raw = 35.0;
+    }
+    quantize_thunder_pct(raw)
+}
+
 pub fn severe_risk_level_5(prob: u8, sig_tier: u8, is_tornado: bool) -> u8 {
     if prob == 0 {
         return 0;

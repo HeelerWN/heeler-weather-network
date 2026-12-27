@@ -63,6 +63,29 @@ function severeProbRgb(prob: number, isTornado = false): [number, number, number
   return [6, 182, 212, 92]; // 5% cyan
 }
 
+// Independent Heeler General Thunderstorm & Lightning non-severe ramp (soft sky -> vivid sky -> electric cobalt)
+// Distinct from both SPC's green/yellow/orange/red severe palette and Heeler's purple/orchid severe tiers.
+function thunderProbRgb(prob: number): [number, number, number, number] {
+  if (prob >= 57.5) return [2, 132, 199, 126]; // 60%+ Widespread Thunderstorms
+  if (prob >= 32.5) return [14, 165, 233, 98]; // 35-55% Scattered Thunderstorms
+  return [56, 189, 248, 66]; // 15-30% Isolated Thunder
+}
+
+function thunderTierLabel(prob: number, serverTier?: string): string {
+  if (serverTier && serverTier !== 'None' && prob >= 15) return serverTier;
+  if (prob >= 60) return 'Widespread';
+  if (prob >= 35) return 'Scattered';
+  if (prob >= 15) return 'Isolated';
+  return 'None';
+}
+
+function thunderBadgeCls(prob: number): string {
+  if (prob >= 60) return 'bg-sky-500/25 text-sky-800 dark:text-sky-200 border-sky-400/55';
+  if (prob >= 35) return 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/40';
+  if (prob >= 15) return 'bg-cyan-500/12 text-cyan-700 dark:text-cyan-300 border-cyan-500/35';
+  return 'bg-slate-500/10 text-slate-500 dark:text-slate-400 border-slate-500/25';
+}
+
 // Wide geographic envelope matching PrecipPage's SURFACE_BOUNDS (extending cleanly past Arkansas + 50-mi buffer)
 // so Heeler shading, contours, and NWS SPC inner edge ribbons fill 100% edge-to-edge on phone, tablet, and widescreen!
 const SEVERE_DOMAIN_BOUNDS = {
@@ -132,7 +155,11 @@ function extractPolygonsFromGeometry(geom: any): GeoPolygonCoords[] {
 
 const ktToMph = (kt: number) => Math.round(kt * 1.15078);
 
-function normalizeSpcFeatures(spcLayer: any, isTornado = false): NormalizedSpcFeature[] {
+function normalizeSpcFeatures(
+  spcLayer: any,
+  isTornado = false,
+  isCategorical = false
+): NormalizedSpcFeature[] {
   const feats = Array.isArray(spcLayer?.features) ? spcLayer.features : [];
   const out: NormalizedSpcFeature[] = [];
   for (const f of feats) {
@@ -146,6 +173,30 @@ function normalizeSpcFeatures(spcLayer: any, isTornado = false): NormalizedSpcFe
 
     const polygons = extractPolygonsFromGeometry(f?.geometry);
     if (polygons.length === 0) continue;
+
+    if (isCategorical) {
+      const cat = labelStr.toUpperCase();
+      const catMeta: Record<string, { dn: number; label: string; hex: string; rgb: [number, number, number] }> = {
+        TSTM: { dn: 1, label: 'NWS T-Storm', hex: '#4ade80', rgb: [74, 222, 128] },
+        MRGL: { dn: 2, label: 'NWS 1/5', hex: '#22c55e', rgb: [34, 197, 94] },
+        SLGT: { dn: 3, label: 'NWS 2/5', hex: '#facc15', rgb: [250, 204, 21] },
+        ENH: { dn: 4, label: 'NWS 3/5', hex: '#f97316', rgb: [249, 115, 22] },
+        MDT: { dn: 5, label: 'NWS 4/5', hex: '#ef4444', rgb: [239, 68, 68] },
+        HIGH: { dn: 6, label: 'NWS 5/5', hex: '#d946ef', rgb: [217, 70, 239] },
+      };
+      const cm = catMeta[cat];
+      if (!cm) continue;
+      out.push({
+        dn: cm.dn,
+        label: cm.label,
+        tierHex: cm.hex,
+        tierRgb: cm.rgb,
+        isIntensity: false,
+        polygons,
+        rawFeature: f,
+      });
+      continue;
+    }
 
     if (isIntensity) {
       const upper = `${labelStr} ${label2Str}`.toUpperCase();
@@ -461,9 +512,10 @@ function renderOfficialSpcPolygons(
   fullFillMode: boolean,
   usedBoxes: PixelBox[],
   grp: L.LayerGroup,
-  isTornado = false
+  isTornado = false,
+  isCategorical = false
 ) {
-  const features = normalizeSpcFeatures(spcLayer, isTornado);
+  const features = normalizeSpcFeatures(spcLayer, isTornado, isCategorical);
   if (features.length === 0) return;
   const isNarrow = map.getSize().x < 460;
   const fontSz = isNarrow ? '9px' : '10px';
@@ -637,30 +689,35 @@ function renderOfficialSpcPolygons(
 function buildDay13HazardContourUrl(
   map: L.Map,
   points: SeverePoint[],
-  hazard: 'tornado' | 'wind' | 'hail',
+  hazard: 'tornado' | 'wind' | 'hail' | 'thunder',
   usedBoxes: PixelBox[]
 ): { url: string; sigUrl: string | null; pills: FloatingMapPill[] } | null {
   if (typeof document === 'undefined' || points.length === 0) return null;
 
   const getVal = (p: SeverePoint): number =>
-    hazard === 'tornado'
+    hazard === 'thunder'
+      ? p.thunder_prob_pct ?? 0
+      : hazard === 'tornado'
       ? p.tornado_prob_pct ?? 0
       : hazard === 'wind'
       ? p.wind_prob_pct ?? 0
       : p.hail_prob_pct ?? 0;
 
   const getSig = (p: SeverePoint): number =>
-    hazard === 'tornado'
+    hazard === 'thunder'
+      ? 0
+      : hazard === 'tornado'
       ? p.tornado_sig ?? 0
       : hazard === 'wind'
       ? p.wind_sig ?? 0
       : p.hail_sig ?? 0;
 
   const isTornado = hazard === 'tornado';
+  const isThunder = hazard === 'thunder';
   const maxVal = points.reduce((m, p) => Math.max(m, getVal(p)), 0);
   const maxSig = points.reduce((m, p) => Math.max(m, getSig(p)), 0);
   const arMaxSig = points.reduce((m, p) => (p.in_arkansas ? Math.max(m, getSig(p)) : m), 0);
-  if (maxVal < (isTornado ? 2 : 5) && maxSig < 1) return null;
+  if (maxVal < (isThunder ? 15 : isTornado ? 2 : 5) && maxSig < 1) return null;
 
   const { minLat, maxLat, minLon, maxLon } = SEVERE_DOMAIN_BOUNDS;
   const latToMercY = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
@@ -750,7 +807,7 @@ function buildDay13HazardContourUrl(
 
   const img = ctx.createImageData(W, H);
   const pxData = img.data;
-  const minFill = isTornado ? 1.4 : 2.5;
+  const minFill = isThunder ? 12.5 : isTornado ? 1.4 : 2.5;
   for (let y = 0; y < H; y++) {
     const fy = Math.max(0, Math.min(gh - 1.001, ((y + 0.5) / H) * gh - 0.5));
     const y0 = Math.floor(fy);
@@ -765,7 +822,7 @@ function buildDay13HazardContourUrl(
         (grid[r0 + x0] * (1 - dx) + grid[r0 + x0 + 1] * dx) * (1 - dy) +
         (grid[r1 + x0] * (1 - dx) + grid[r1 + x0 + 1] * dx) * dy;
       if (v < minFill) continue;
-      const [cr, cg, cb, ca] = severeProbRgb(v, isTornado);
+      const [cr, cg, cb, ca] = isThunder ? thunderProbRgb(v) : severeProbRgb(v, isTornado);
       const idx = (y * W + x) * 4;
       pxData[idx] = cr;
       pxData[idx + 1] = cg;
@@ -776,7 +833,13 @@ function buildDay13HazardContourUrl(
   ctx.putImageData(img, 0, 0);
 
   // 3. Crisp marching-squares contour outlines aligned 1-to-1 with legend bands (including saddle cells!)
-  const levels: [number, number, string, string, number][] = isTornado
+  const levels: [number, number, string, string, number][] = isThunder
+    ? [
+        [12.5, 32.5, 'Heeler 15–30%', '#7dd3fc', 1.9],
+        [32.5, 57.5, 'Heeler 35–55%', '#0ea5e9', 2.2],
+        [57.5, 999.0, 'Heeler 60%+', '#38bdf8', 2.6],
+      ]
+    : isTornado
     ? [
         [1.4, 3.5, 'Heeler 2%', '#67e8f9', 1.8],
         [3.5, 7.5, 'Heeler 5%', '#06b6d4', 2.1],
@@ -1087,7 +1150,7 @@ function heelerLevelTextCls(level: number): string {
 function renderSevereHazard(
   map: L.Map,
   points: SeverePoint[],
-  hazard: 'tornado' | 'wind' | 'hail' | 'combined',
+  hazard: 'tornado' | 'wind' | 'hail' | 'combined' | 'thunder',
   spcLayer: any,
   compareMode: SevereCompareMode,
   mds: MesoscaleDiscussion[],
@@ -1095,7 +1158,8 @@ function renderSevereHazard(
   showRefs: boolean,
   grp: L.LayerGroup
 ) {
-  const contourHazard: 'tornado' | 'wind' | 'hail' = hazard === 'combined' ? 'wind' : hazard;
+  const isThunder = hazard === 'thunder';
+  const contourHazard: 'tornado' | 'wind' | 'hail' | 'thunder' = hazard === 'combined' ? 'wind' : hazard;
   const overlayBounds: L.LatLngBoundsExpression = [
     [SEVERE_DOMAIN_BOUNDS.minLat, SEVERE_DOMAIN_BOUNDS.minLon],
     [SEVERE_DOMAIN_BOUNDS.maxLat, SEVERE_DOMAIN_BOUNDS.maxLon],
@@ -1126,7 +1190,7 @@ function renderSevereHazard(
   }
 
   // 2. Optional native 3 km NOAA REFS storm-scale supercell rotation swath overlay (off by default to prevent clutter)
-  if (showRefs && showHeeler && refs?.overlay_url) {
+  if (!isThunder && showRefs && showHeeler && refs?.overlay_url) {
     L.imageOverlay(resolveApiUrl(refs.overlay_url), refs.bounds as L.LatLngBoundsExpression, {
       pane: 'heelerPane',
       opacity: 0.60,
@@ -1144,7 +1208,8 @@ function renderSevereHazard(
       compareMode === 'spc' || isSplit,
       sharedBoxes,
       grp,
-      hazard === 'tornado'
+      hazard === 'tornado',
+      isThunder
     );
   }
 
@@ -1183,10 +1248,12 @@ function renderSevereHazard(
 
   // 6. Clean uniform neutral hover/tap city markers (14 well-spaced statewide hubs — zero competing dot colors!)
   const spcFeats = spcLayer?.features?.length
-    ? normalizeSpcFeatures(spcLayer, hazard === 'tornado')
+    ? normalizeSpcFeatures(spcLayer, hazard === 'tornado', isThunder)
     : [];
   const hazardName =
-    hazard === 'tornado'
+    hazard === 'thunder'
+      ? 'Thunder'
+      : hazard === 'tornado'
       ? 'Tornado'
       : hazard === 'wind'
       ? 'Wind'
@@ -1197,20 +1264,28 @@ function renderSevereHazard(
     (pt) => pt.in_arkansas && EXTENDED_CITY_SAMPLE_IDS.has(pt.id)
   );
   for (const p of arPins) {
+    const thunderPct = p.thunder_prob_pct ?? 0;
+    const thunderTier = thunderTierLabel(thunderPct, p.thunder_tier);
     const prob =
-      contourHazard === 'tornado'
+      contourHazard === 'thunder'
+        ? thunderPct
+        : contourHazard === 'tornado'
         ? p.tornado_prob_pct
         : contourHazard === 'wind'
         ? p.wind_prob_pct
         : p.hail_prob_pct;
     const intensity =
-      contourHazard === 'tornado'
+      contourHazard === 'thunder'
+        ? 0
+        : contourHazard === 'tornado'
         ? p.tornado_intensity
         : contourHazard === 'wind'
         ? p.wind_intensity
         : p.hail_intensity;
     const sigTier =
-      contourHazard === 'tornado'
+      contourHazard === 'thunder'
+        ? 0
+        : contourHazard === 'tornado'
         ? p.tornado_sig ?? 0
         : contourHazard === 'wind'
         ? p.wind_sig ?? 0
@@ -1226,8 +1301,11 @@ function renderSevereHazard(
         citySpcProb = Math.max(citySpcProb, f.dn);
       }
     }
-    const hasSpcSignal =
-      hazard === 'combined' ? citySpcProb > 0 || spcMeta.rank >= 2 : citySpcProb > 0;
+    const hasSpcSignal = isThunder
+      ? spcMeta.rank >= 1
+      : hazard === 'combined'
+      ? citySpcProb > 0 || spcMeta.rank >= 2
+      : citySpcProb > 0;
     const hasActiveSignal = (showHeeler && prob > 0) || (showSpc && hasSpcSignal);
 
     const marker = L.circleMarker([p.lat, p.lon], {
@@ -1241,7 +1319,7 @@ function renderSevereHazard(
     });
 
     const refsLine =
-      p.refs_uh25_pct != null
+      !isThunder && p.refs_uh25_pct != null
         ? `<div class="text-cyan-300">Storm-Scale Rotation Risk: ${Math.round(Number(p.refs_uh25_pct) || 0)}% · Heavy Storm Cores: ${Math.round(Number(p.refs_maxref50_pct) || 0)}%</div>`
         : '';
 
@@ -1253,7 +1331,9 @@ function renderSevereHazard(
         ? `<div class="text-slate-400">Storm Fuel (CAPE): ${Math.round(Number(p.peak_cape_jkg) || 0)} · Gusts: ${Math.round(Number(p.peak_gust_mph) || 0)} mph</div>`
         : '';
     const spcLine =
-      hazard === 'combined'
+      isThunder
+        ? `<div>Official NWS SPC: <strong style="color:${spcMeta.color}">${spcMeta.label}</strong></div>`
+        : hazard === 'combined'
         ? `<div>Official NWS SPC: <strong style="color:${spcMeta.color}">${spcMeta.label}</strong>${
             citySpcProb > 0
               ? ` <span class="font-mono text-slate-300">(${citySpcProb}%${citySpcCig > 0 ? ` · CIG${citySpcCig}` : ''})</span>`
@@ -1262,15 +1342,23 @@ function renderSevereHazard(
         : citySpcProb > 0
         ? `<div>Official NWS SPC ${hazardName}: <strong style="color:${spcTierStyle(citySpcProb, hazard === 'tornado').hex}">${citySpcProb}%${citySpcCig > 0 ? ` (CIG${citySpcCig})` : ''}</strong></div>`
         : `<div>Official NWS SPC ${hazardName}: <strong class="text-slate-400">0%</strong>${
-            spcMeta.rank >= 2
+            spcMeta.rank >= 1
               ? ` <span class="text-slate-400 text-[10.5px]">(Overall: ${escapeHtml(spcMeta.label)})</span>`
               : ''
           }</div>`;
+    const heelerLine = isThunder
+      ? `<div>Heeler Thunder: <strong class="font-mono text-sky-300">${Math.round(Number(thunderPct) || 0)}%</strong> (${escapeHtml(thunderTier === 'None' ? 'No Thunderstorms' : `${thunderTier} Thunderstorms`)})</div>`
+      : `<div>Heeler Model: <strong class="font-mono text-cyan-300">${Math.round(Number(prob) || 0)}%</strong> (Level ${escapeHtml(intensityLabel(intensity, sigTier, hazard))})</div>`;
+    const extraThunderLine =
+      !isThunder && thunderPct >= 15
+        ? `<div class="text-sky-300">Heeler Thunder: <strong class="font-mono">${Math.round(Number(thunderPct) || 0)}%</strong> (${escapeHtml(thunderTier)})</div>`
+        : '';
 
     marker.bindTooltip(
       `<div class="space-y-0.5">
         <div class="font-bold text-white">${escapeHtml(p.name)}, ${escapeHtml(p.state)}</div>
-        <div>Heeler Model: <strong class="font-mono text-cyan-300">${Math.round(Number(prob) || 0)}%</strong> (Level ${escapeHtml(intensityLabel(intensity, sigTier, hazard))})</div>
+        ${heelerLine}
+        ${extraThunderLine}
         ${spcLine}
         <div class="text-slate-300">Window: ${winStr}</div>
         ${capeLine}
@@ -1952,6 +2040,50 @@ export function SeverePage({
   const windLegend = renderHazardLegend('wind');
   const hailLegend = renderHazardLegend('hail');
   const tornadoLegend = renderHazardLegend('tornado');
+  const thunderLegend = (
+    <div className="space-y-1.5 text-[11px]">
+      {compareMode !== 'spc' && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span className="font-semibold text-slate-700 dark:text-slate-200">Heeler Thunder (Sky Fill):</span>
+          {[
+            { l: '15–30% Isolated', c: '#38bdf8' },
+            { l: '35–55% Scattered', c: '#0ea5e9' },
+            { l: '60%+ Widespread', c: '#0284c7' },
+          ].map((x) => (
+            <span key={x.l} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
+              <span className="w-3 h-2.5 rounded-sm border border-white/40" style={{ background: x.c }} />
+              <span className="font-mono">{x.l}</span>
+            </span>
+          ))}
+        </div>
+      )}
+      {compareMode !== 'heeler' && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600 dark:text-slate-300">
+          <span className="font-semibold text-slate-800 dark:text-white">
+            Official NWS SPC ({compareMode === 'overlay' ? 'Dashed Outline + Inner Edge' : compareMode === 'split' ? 'Right Side' : 'Outlook'}):
+          </span>
+          {[
+            { l: 'General Thunder (TSTM)', c: '#4ade80' },
+            { l: '1/5 Marginal', c: '#22c55e' },
+            { l: '2/5+ Severe', c: '#facc15' },
+          ].map((x) => (
+            <span key={x.l} className="inline-flex items-center gap-1">
+              <span className="w-4 h-0 border-t-2 border-dashed inline-block shrink-0" style={{ borderColor: x.c }} />
+              <span className="font-mono">{x.l}</span>
+            </span>
+          ))}
+        </div>
+      )}
+      <p className="text-[10.5px] text-slate-500 dark:text-slate-400">
+        Non-severe thunderstorm &amp; lightning chance within 25 miles (separate from Severe Levels 1/5–5/5).
+      </p>
+    </div>
+  );
+  const maxArThunderPct = (data?.points ?? []).reduce(
+    (m, p) => (p.in_arkansas ? Math.max(m, p.thunder_prob_pct ?? 0) : m),
+    0
+  );
+  const maxArThunderTier = thunderTierLabel(maxArThunderPct);
   const mapCompareSubtitle = (isDay3: boolean) =>
     compareMode === 'heeler'
       ? isDay3
@@ -1973,8 +2105,27 @@ export function SeverePage({
     rightAccent: '#facc15',
   };
 
-  const renderMapStatusPill = (hazard: 'tornado' | 'wind' | 'hail', spcLayer: any) => {
+  const renderMapStatusPill = (hazard: 'tornado' | 'wind' | 'hail' | 'thunder', spcLayer: any) => {
     const arPts = (data?.points ?? []).filter((p) => p.in_arkansas);
+    if (hazard === 'thunder') {
+      const thMax = arPts.reduce((m, p) => Math.max(m, p.thunder_prob_pct ?? 0), 0);
+      const thTier = thunderTierLabel(thMax);
+      const hlrTxt = thMax >= 15 ? `Heeler Thunder ${thMax}% (${thTier})` : 'Heeler Thunder 0%';
+      const spcTxt = maxSpcMeta.rank >= 1 ? maxSpcMeta.short : 'None';
+      const lbl =
+        compareMode === 'heeler'
+          ? `AR Max · ${hlrTxt}`
+          : compareMode === 'spc'
+          ? `AR Max · NWS ${spcTxt}`
+          : compareMode === 'split'
+          ? `AR Max · ${hlrTxt} | NWS ${spcTxt}`
+          : `AR Max · ${hlrTxt} · NWS ${spcTxt}`;
+      return (
+        <div className="px-2.5 py-1 rounded-lg bg-slate-950/90 text-[10.5px] font-semibold text-white border border-white/20 shadow backdrop-blur">
+          {lbl}
+        </div>
+      );
+    }
     const heelerMax = arPts.reduce(
       (m, p) =>
         Math.max(
@@ -2037,9 +2188,16 @@ export function SeverePage({
                 </span>
               ) : (
                 data && (
-                  <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${maxSpcMeta.badgeCls}`}>
-                    Official NWS SPC: {maxSpcMeta.label}
-                  </span>
+                  <>
+                    <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${maxSpcMeta.badgeCls}`}>
+                      Official NWS SPC: {maxSpcMeta.label}
+                    </span>
+                    {maxArThunderPct >= 15 && (
+                      <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${thunderBadgeCls(maxArThunderPct)}`}>
+                        Heeler Thunder: {maxArThunderTier} ({maxArThunderPct}%)
+                      </span>
+                    )}
+                  </>
                 )
               )}
             </h1>
@@ -3026,31 +3184,57 @@ export function SeverePage({
               </div>
             </div>
 
-            {/* Day 1 & Day 2: Three Dedicated Maps (Tornado, Damaging Wind, Hail) · Day 3: Combined Severe Probability Map */}
+            {/* Day 1 & Day 2: Four Dedicated Maps (Tornado, Wind, Hail, General Thunder) · Day 3: Combined Severe + General Thunder */}
             {effectiveDay === 3 ? (
-              <ArkansasBaseMap
-                title="Day 3 Combined Severe Probability Map"
-                subtitle={mapCompareSubtitle(true)}
-                badgeText="DAY 3 SEVERE"
-                badgeVariant={data.meta.ai_active ? 'ai' : 'official'}
-                dark={dark}
-                domainGeo={domainGeo}
-                showBufferBorder={false}
-                monochromeBasemap={true}
-                hideTownDots={true}
-                fitArkansasBounds={true}
-                splitCompare={splitConfigDay13}
-                heightClass={mapHeight}
-                initialZoom={mapZoom}
-                onSelectPoint={onSelectPoint}
-                selectedPoint={selectedPoint}
-                bottomLeftOverlay={renderMapStatusPill('wind', data.spc_overlays.wind)}
-                deps={[data, compareMode, showRefs, viewMode]}
-                renderOverlays={(map, grp) =>
-                  renderSevereHazard(map, data.points, 'combined', data.spc_overlays.wind, compareMode, activeMds, null, false, grp)
-                }
-                legend={legend}
-              />
+              <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} gap-5`}>
+                <ArkansasBaseMap
+                  title="Day 3 Combined Severe Probability Map"
+                  subtitle={mapCompareSubtitle(true)}
+                  badgeText="DAY 3 SEVERE"
+                  badgeVariant={data.meta.ai_active ? 'ai' : 'official'}
+                  dark={dark}
+                  domainGeo={domainGeo}
+                  showBufferBorder={false}
+                  monochromeBasemap={true}
+                  hideTownDots={true}
+                  fitArkansasBounds={true}
+                  splitCompare={splitConfigDay13}
+                  heightClass={mapHeight}
+                  initialZoom={mapZoom}
+                  onSelectPoint={onSelectPoint}
+                  selectedPoint={selectedPoint}
+                  bottomLeftOverlay={renderMapStatusPill('wind', data.spc_overlays.wind)}
+                  deps={[data, compareMode, showRefs, viewMode]}
+                  renderOverlays={(map, grp) =>
+                    renderSevereHazard(map, data.points, 'combined', data.spc_overlays.wind, compareMode, activeMds, null, false, grp)
+                  }
+                  legend={legend}
+                />
+
+                <ArkansasBaseMap
+                  title="Day 3 General Thunder & Lightning Map"
+                  subtitle={mapCompareSubtitle(true)}
+                  badgeText="DAY 3 THUNDER"
+                  badgeVariant={data.meta.ai_active ? 'ai' : 'official'}
+                  dark={dark}
+                  domainGeo={domainGeo}
+                  showBufferBorder={false}
+                  monochromeBasemap={true}
+                  hideTownDots={true}
+                  fitArkansasBounds={true}
+                  splitCompare={splitConfigDay13}
+                  heightClass={mapHeight}
+                  initialZoom={mapZoom}
+                  onSelectPoint={onSelectPoint}
+                  selectedPoint={selectedPoint}
+                  bottomLeftOverlay={renderMapStatusPill('thunder', data.spc_overlays.categorical)}
+                  deps={[data, compareMode, showRefs, viewMode]}
+                  renderOverlays={(map, grp) =>
+                    renderSevereHazard(map, data.points, 'thunder', data.spc_overlays.categorical, compareMode, activeMds, null, false, grp)
+                  }
+                  legend={thunderLegend}
+                />
+              </div>
             ) : (
             <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} gap-5`}>
               <ArkansasBaseMap
@@ -3101,31 +3285,53 @@ export function SeverePage({
                 legend={windLegend}
               />
 
-              <div className={viewMode === 'desktop' ? 'lg:col-span-2' : ''}>
-                <ArkansasBaseMap
-                  title={`Day ${effectiveDay} Hail Risk Map`}
-                  subtitle={mapCompareSubtitle(false)}
-                  badgeText={`DAY ${effectiveDay} HAIL`}
-                  badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
-                  dark={dark}
-                  domainGeo={domainGeo}
-                  showBufferBorder={false}
-                  monochromeBasemap={true}
-                  hideTownDots={true}
-                  fitArkansasBounds={true}
-                  splitCompare={splitConfigDay13}
-                  heightClass={mapHeight}
-                  initialZoom={mapZoom}
-                  onSelectPoint={onSelectPoint}
-                  selectedPoint={selectedPoint}
-                  bottomLeftOverlay={renderMapStatusPill('hail', data.spc_overlays.hail)}
-                  deps={[data, compareMode, showRefs, viewMode]}
-                  renderOverlays={(map, grp) =>
-                    renderSevereHazard(map, data.points, 'hail', data.spc_overlays.hail, compareMode, activeMds, refs, showRefs, grp)
-                  }
-                  legend={hailLegend}
-                />
-              </div>
+              <ArkansasBaseMap
+                title={`Day ${effectiveDay} Hail Risk Map`}
+                subtitle={mapCompareSubtitle(false)}
+                badgeText={`DAY ${effectiveDay} HAIL`}
+                badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
+                dark={dark}
+                domainGeo={domainGeo}
+                showBufferBorder={false}
+                monochromeBasemap={true}
+                hideTownDots={true}
+                fitArkansasBounds={true}
+                splitCompare={splitConfigDay13}
+                heightClass={mapHeight}
+                initialZoom={mapZoom}
+                onSelectPoint={onSelectPoint}
+                selectedPoint={selectedPoint}
+                bottomLeftOverlay={renderMapStatusPill('hail', data.spc_overlays.hail)}
+                deps={[data, compareMode, showRefs, viewMode]}
+                renderOverlays={(map, grp) =>
+                  renderSevereHazard(map, data.points, 'hail', data.spc_overlays.hail, compareMode, activeMds, refs, showRefs, grp)
+                }
+                legend={hailLegend}
+              />
+
+              <ArkansasBaseMap
+                title={`Day ${effectiveDay} General Thunder & Lightning Map`}
+                subtitle={mapCompareSubtitle(false)}
+                badgeText={`DAY ${effectiveDay} THUNDER`}
+                badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
+                dark={dark}
+                domainGeo={domainGeo}
+                showBufferBorder={false}
+                monochromeBasemap={true}
+                hideTownDots={true}
+                fitArkansasBounds={true}
+                splitCompare={splitConfigDay13}
+                heightClass={mapHeight}
+                initialZoom={mapZoom}
+                onSelectPoint={onSelectPoint}
+                selectedPoint={selectedPoint}
+                bottomLeftOverlay={renderMapStatusPill('thunder', data.spc_overlays.categorical)}
+                deps={[data, compareMode, showRefs, viewMode]}
+                renderOverlays={(map, grp) =>
+                  renderSevereHazard(map, data.points, 'thunder', data.spc_overlays.categorical, compareMode, activeMds, null, false, grp)
+                }
+                legend={thunderLegend}
+              />
             </div>
             )}
 
@@ -3215,8 +3421,13 @@ export function SeverePage({
                         </div>
                       </div>
                       )}
-                      <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                        Storm Fuel: {p.peak_cape_jkg.toLocaleString()} · Peak Gust: {p.peak_gust_mph} mph
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                        <span>Storm Fuel: {p.peak_cape_jkg.toLocaleString()} · Gust: {p.peak_gust_mph} mph</span>
+                        {(p.thunder_prob_pct ?? 0) >= 15 && (
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${thunderBadgeCls(p.thunder_prob_pct ?? 0)}`}>
+                            Thunder: {p.thunder_prob_pct}% ({thunderTierLabel(p.thunder_prob_pct ?? 0, p.thunder_tier)})
+                          </span>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -3239,6 +3450,7 @@ export function SeverePage({
                           <th className="px-4 py-2.5">Hail (Prob / Level)</th>
                         </>
                       )}
+                      <th className="px-4 py-2.5">Thunder / Lightning</th>
                       <th className="px-4 py-2.5">Storm Fuel / Gust</th>
                     </tr>
                   </thead>
@@ -3296,6 +3508,15 @@ export function SeverePage({
                         </td>
                         </>
                         )}
+                        <td className="px-4 py-2">
+                          {(p.thunder_prob_pct ?? 0) >= 15 ? (
+                            <span className={`px-2 py-0.5 rounded text-[10.5px] font-bold border font-mono ${thunderBadgeCls(p.thunder_prob_pct ?? 0)}`}>
+                              {p.thunder_prob_pct}% · {thunderTierLabel(p.thunder_prob_pct ?? 0, p.thunder_tier)}
+                            </span>
+                          ) : (
+                            <span className="font-mono text-slate-400">0%</span>
+                          )}
+                        </td>
                         <td className="px-4 py-2 font-mono text-slate-500 dark:text-slate-400">
                           {p.peak_cape_jkg.toLocaleString()} · {p.peak_gust_mph} mph
                         </td>

@@ -283,6 +283,8 @@ export interface SeverePoint {
   hail_prob_pct: number;
   hail_intensity: number;
   hail_sig?: number;
+  thunder_prob_pct?: number;
+  thunder_tier?: string;
   spc_category: string;
   arrival_time: string | null;
   end_time: string | null;

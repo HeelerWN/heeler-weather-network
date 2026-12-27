@@ -6636,6 +6636,7 @@ async fn build_independent_day13_severe_points(
         t_sig_raw: f64,
         w_sig_raw: f64,
         h_sig_raw: f64,
+        thunder_raw: f64,
     }
 
     let mut raw_pts: Vec<RawSeverePoint> = Vec::with_capacity(locs.len());
@@ -6686,6 +6687,14 @@ async fn build_independent_day13_severe_points(
             .and_then(|s| s.city_severe_for_date(&loc.id, date_iso, day))
             .map(|c| (c.uh25, c.uh75, c.uh150, c.maxref50, c.hlcy200))
             .unwrap_or((0, 0, 0, 0, 0));
+        let refs_ltng = if day == 1 {
+            refs_snap
+                .and_then(|s| s.cities.get(&loc.id))
+                .map(|c| c.ltng_d1)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let ecmwf_day = ecmwf_ua_snap
             .as_ref()
             .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, date_iso));
@@ -7092,6 +7101,18 @@ async fn build_independent_day13_severe_points(
             }
         }
 
+        let hrrr_mlcape = hrrr_city
+            .map(|c| c.mlcape_jkg as f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        let thunder_raw = compute_independent_thunder_raw(
+            max_cape.max(hrrr_mlcape),
+            sum_precip,
+            refs_ltng,
+            maxref50,
+            day,
+        );
+
         raw_pts.push(RawSeverePoint {
             loc: loc.clone(),
             spc_cat: spc_pt.category,
@@ -7106,6 +7127,7 @@ async fn build_independent_day13_severe_points(
             t_sig_raw,
             w_sig_raw,
             h_sig_raw,
+            thunder_raw,
         });
     }
 
@@ -7115,6 +7137,7 @@ async fn build_independent_day13_severe_points(
     let t_sm = smooth_mesoscale_25mi(&raw_coords, &raw_pts.iter().map(|r| r.t_raw).collect::<Vec<_>>());
     let w_sm = smooth_mesoscale_25mi(&raw_coords, &raw_pts.iter().map(|r| r.w_raw).collect::<Vec<_>>());
     let h_sm = smooth_mesoscale_25mi(&raw_coords, &raw_pts.iter().map(|r| r.h_raw).collect::<Vec<_>>());
+    let th_sm = smooth_mesoscale_25mi(&raw_coords, &raw_pts.iter().map(|r| r.thunder_raw).collect::<Vec<_>>());
     let ts_sm = smooth_mesoscale_sig(&raw_coords, &raw_pts.iter().map(|r| r.t_sig_raw).collect::<Vec<_>>());
     let ws_sm = smooth_mesoscale_sig(&raw_coords, &raw_pts.iter().map(|r| r.w_sig_raw).collect::<Vec<_>>());
     let hs_sm = smooth_mesoscale_sig(&raw_coords, &raw_pts.iter().map(|r| r.h_sig_raw).collect::<Vec<_>>());
@@ -7198,10 +7221,19 @@ async fn build_independent_day13_severe_points(
             (tp, ts, ti, wp, ws, wi, hp, hs, hi)
         };
 
+        let max_sev_i = torn_i.max(wind_i).max(hail_i);
+        let mut thunder_p = services::ensemble::quantize_thunder_pct(th_sm[i]);
+        if max_sev_i >= 2 {
+            thunder_p = thunder_p.max(60);
+        } else if max_sev_i >= 1 {
+            thunder_p = thunder_p.max(35);
+        }
+        let thunder_tier = services::ensemble::thunder_tier_label(thunder_p).to_string();
+
         // Note: Ephemeral 2-min ProbSevere v3, 10-min MRMS 1 km MESH/AzShear, and 5-min GOES-19
         // rapid cooling/GLM fusion is applied dynamically at request time via `apply_live_day1_storm_overlay`
         // so live storm tracks are NEVER frozen for 1–3 hours in the severe cache!
-        let has_signal = torn_p >= 2 || wind_p >= 5 || hail_p >= 5;
+        let has_signal = torn_p >= 2 || wind_p >= 5 || hail_p >= 5 || thunder_p >= 15;
         let (arrival_time, end_time) = if has_signal {
             if let Some((_, ons_ct, end_ct)) = smooth_ct_wins[i] {
                 (
@@ -7236,6 +7268,8 @@ async fn build_independent_day13_severe_points(
             hail_prob_pct: hail_p,
             hail_intensity: hail_i,
             hail_sig: hail_sig,
+            thunder_prob_pct: thunder_p,
+            thunder_tier,
             arrival_time,
             end_time,
             spc_category: rp.spc_cat,
@@ -7253,6 +7287,44 @@ async fn build_independent_day13_severe_points(
     let points_out = out;
     // Note: Day 1 live ProbSevere/MRMS/GOES overlay is applied dynamically on serve in severe_handler!
     Some((points_out, used))
+}
+
+/// Independent Heeler General Thunderstorm & Lightning probability (0..=95% within 25 miles)
+/// combining 3-Center CAPE & convective precipitation with 3 km NOAA REFS lightning & 50 dBZ cores.
+/// Strictly independent of Official NWS SPC polygons so users can compare NWS General Thunder vs. Heeler Thunder!
+fn compute_independent_thunder_raw(
+    eff_cape_jkg: f64,
+    sum_precip_in: f64,
+    refs_ltng_pct: u8,
+    refs_maxref50_pct: u8,
+    day: u8,
+) -> f64 {
+    let pcp_f = (sum_precip_in / 0.05).clamp(0.0, 1.0);
+    let syn_tstm = if eff_cape_jkg >= 60.0 && pcp_f >= 0.10 {
+        let cape_f = ((eff_cape_jkg - 50.0) / 550.0).clamp(0.0, 1.0);
+        (16.0 + 58.0 * cape_f.powf(0.70)) * pcp_f.powf(0.65)
+    } else {
+        0.0
+    };
+    let mut raw = syn_tstm;
+    if day == 1 && (refs_ltng_pct > 0 || refs_maxref50_pct >= 15) {
+        let ref_core = (refs_ltng_pct as f64).max(if eff_cape_jkg >= 50.0 {
+            refs_maxref50_pct as f64 * 0.72
+        } else {
+            refs_maxref50_pct as f64 * 0.40
+        });
+        if refs_ltng_pct >= 10 {
+            raw = (0.45 * syn_tstm + 0.55 * ref_core).max(syn_tstm * 0.85);
+        } else if ref_core > syn_tstm {
+            raw = 0.55 * syn_tstm + 0.45 * ref_core;
+        }
+    } else if day == 2 && refs_maxref50_pct >= 20 && eff_cape_jkg >= 60.0 && pcp_f >= 0.15 {
+        let ref_d2 = (refs_maxref50_pct as f64 * 0.65).min(75.0) * pcp_f.sqrt();
+        if ref_d2 > raw {
+            raw = 0.55 * raw + 0.45 * ref_d2;
+        }
+    }
+    raw.clamp(0.0, 95.0)
 }
 
 /// Calibrated live single-cell radar-to-Day-1 probability floors.
@@ -7565,19 +7637,31 @@ fn apply_live_day1_storm_overlay(state: &Arc<AppState>, resp: &mut SevereMapResp
         let pre_tsig = pt.tornado_sig;
         let pre_wsig = pt.wind_sig;
         let pre_hsig = pt.hail_sig;
-        let ps_cell = ps_snap
+        let ps_raw = ps_snap
             .as_ref()
-            .and_then(|ps| ps.sample_nearby_max(pt.lat, pt.lon, 25.0))
-            .map(|(_p_sev, p_tor, p_wnd, p_hail, ps_mesh, ps_llaz)| {
-                (p_tor, p_wnd, p_hail, ps_mesh, ps_llaz)
-            });
-        let mrms_cell = mrms_snap
+            .and_then(|ps| ps.sample_nearby_max(pt.lat, pt.lon, 25.0));
+        let ps_cell = ps_raw.map(|(_p_sev, p_tor, p_wnd, p_hail, ps_mesh, ps_llaz)| {
+            (p_tor, p_wnd, p_hail, ps_mesh, ps_llaz)
+        });
+        let mrms_raw = mrms_snap
             .as_ref()
-            .and_then(|mrms| mrms.sample_point(pt.lat, pt.lon))
-            .map(|(mesh_in, az_e3, _pflag)| (mesh_in, az_e3));
+            .and_then(|mrms| mrms.sample_point(pt.lat, pt.lon));
+        let mrms_cell = mrms_raw.map(|(mesh_in, az_e3, _pflag)| (mesh_in, az_e3));
 
         let (mut tor_f, mut tor_sf, mut wnd_f, mut wnd_sf, mut hail_f, mut hail_sf) =
             compute_live_radar_overlay_floors(pt.peak_cape_jkg, ps_cell, mrms_cell);
+        let mut thunder_f: u8 = 0;
+
+        if let Some((p_sev, p_tor, p_wnd, p_hail, ps_mesh, _)) = ps_raw {
+            if p_sev >= 20 || p_tor >= 10 || p_wnd >= 20 || p_hail >= 20 || ps_mesh >= 0.40 {
+                thunder_f = thunder_f.max(p_sev.clamp(45, 85));
+            }
+        }
+        if let Some((mesh_in, _az_e3, pflag)) = mrms_raw {
+            if mesh_in >= 0.40 || (pflag == 6 && pt.peak_cape_jkg >= 80) {
+                thunder_f = thunder_f.max(if mesh_in >= 0.75 { 65 } else { 45 });
+            }
+        }
 
         for warn in &active_warnings {
             if let Some(ref geom) = warn.geometry {
@@ -7589,6 +7673,11 @@ fn apply_live_day1_storm_overlay(state: &Arc<AppState>, resp: &mut SevereMapResp
                     wnd_sf = wnd_sf.max(wws);
                     hail_f = hail_f.max(wh);
                     hail_sf = hail_sf.max(whs);
+                    thunder_f = thunder_f.max(if warn.event.eq_ignore_ascii_case("tornado warning") {
+                        90
+                    } else {
+                        75
+                    });
                 }
             }
         }
@@ -7618,6 +7707,14 @@ fn apply_live_day1_storm_overlay(state: &Arc<AppState>, resp: &mut SevereMapResp
         }
         if let Some(ref goes) = goes_snap {
             if let Some(gp) = goes.sample_point(pt.lat, pt.lon) {
+                // Live GOES-19 GLM lightning boosts Day 1 General Thunder / Lightning probability cleanly!
+                if gp.nearby_glm_flashes >= 15 {
+                    thunder_f = thunder_f.max(75);
+                } else if gp.nearby_glm_flashes >= 5 {
+                    thunder_f = thunder_f.max(55);
+                } else if gp.nearby_glm_flashes >= 1 {
+                    thunder_f = thunder_f.max(35);
+                }
                 // `max_15m_cooling_c` is strictly >= 0.0 (positive = cooling, matching goes_worker.py:621 & goes.rs:295!)
                 if goes.summary.lightning_jump
                     && gp.nearby_glm_flashes >= 15
@@ -7627,6 +7724,15 @@ fn apply_live_day1_storm_overlay(state: &Arc<AppState>, resp: &mut SevereMapResp
                     pt.wind_prob_pct = pt.wind_prob_pct.max(15);
                     changed = true;
                 }
+            }
+        }
+        let thunder_f_q = services::ensemble::quantize_thunder_pct(thunder_f as f64);
+        if thunder_f_q > pt.thunder_prob_pct {
+            pt.thunder_prob_pct = thunder_f_q;
+            pt.thunder_tier = services::ensemble::thunder_tier_label(pt.thunder_prob_pct).to_string();
+            if pt.arrival_time.is_none() {
+                pt.arrival_time = Some("Now".into());
+                pt.end_time = Some("+2 hrs".into());
             }
         }
         if changed {
@@ -7641,6 +7747,13 @@ fn apply_live_day1_storm_overlay(state: &Arc<AppState>, resp: &mut SevereMapResp
             pt.hail_intensity =
                 services::ensemble::severe_risk_level_5(pt.hail_prob_pct, pt.hail_sig, false);
             let post_i = pt.tornado_intensity.max(pt.wind_intensity).max(pt.hail_intensity);
+            if post_i >= 2 && pt.thunder_prob_pct < 60 {
+                pt.thunder_prob_pct = 60;
+                pt.thunder_tier = services::ensemble::thunder_tier_label(pt.thunder_prob_pct).to_string();
+            } else if post_i >= 1 && pt.thunder_prob_pct < 35 {
+                pt.thunder_prob_pct = 35;
+                pt.thunder_tier = services::ensemble::thunder_tier_label(pt.thunder_prob_pct).to_string();
+            }
             if pt.in_arkansas {
                 if pt.tornado_sig > pre_tsig && !live_sig_hazards.contains(&"Live Rotating Storm Core") {
                     live_sig_hazards.push("Live Rotating Storm Core");
@@ -7746,6 +7859,8 @@ async fn build_severe_response(
             .into_iter()
             .map(|loc| {
                 let s = services::ensemble::build_severe_summary(spc_bundle, &loc, 0, 15, 0.0, 18_000.0, None, None);
+                let max_sev_i = s.tornado_intensity.max(s.wind_intensity).max(s.hail_intensity);
+                let thunder_p = services::ensemble::compute_fallback_thunder_prob_pct(0.0, 0.0, max_sev_i, &s.spc_category);
                 SeverePoint {
                     id: loc.id,
                     name: loc.name,
@@ -7762,6 +7877,8 @@ async fn build_severe_response(
                     hail_prob_pct: s.hail_prob_pct,
                     hail_intensity: s.hail_intensity,
                     hail_sig: s.hail_sig,
+                    thunder_prob_pct: thunder_p,
+                    thunder_tier: services::ensemble::thunder_tier_label(thunder_p).to_string(),
                     arrival_time: s.arrival_window,
                     end_time: s.end_window,
                     spc_category: s.spc_category,
@@ -10973,5 +11090,15 @@ mod tests {
         assert_eq!(compute_live_nws_warning_floors(&tor_warn), (5, 0, 0, 0, 0, 0));
         tor_warn.is_pds = true;
         assert_eq!(compute_live_nws_warning_floors(&tor_warn), (10, 1, 0, 0, 0, 0));
+
+        // 7. Independent Heeler General Thunderstorm scale:
+        //    Clear/cold stratiform rain -> 0% (None); elevated cool-season shower -> Scattered; warm-season storm -> Widespread
+        assert_eq!(services::ensemble::quantize_thunder_pct(compute_independent_thunder_raw(0.0, 0.50, 0, 0, 1)), 0);
+        let cool_th = services::ensemble::quantize_thunder_pct(compute_independent_thunder_raw(190.0, 0.25, 40, 50, 1));
+        assert!(cool_th >= 35 && cool_th < 60, "Expected Scattered (35-55%), got {}%", cool_th);
+        assert_eq!(services::ensemble::thunder_tier_label(cool_th), "Scattered");
+        let warm_th = services::ensemble::quantize_thunder_pct(compute_independent_thunder_raw(900.0, 0.30, 75, 70, 1));
+        assert!(warm_th >= 60, "Expected Widespread (60%+), got {}%", warm_th);
+        assert_eq!(services::ensemble::thunder_tier_label(warm_th), "Widespread");
     }
 }

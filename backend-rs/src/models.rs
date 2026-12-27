@@ -325,6 +325,10 @@ pub struct SeverePoint {
     pub hail_intensity: u8,     // 0..=5
     #[serde(default)]
     pub hail_sig: u8,           // 0=None, 1=Heeler Sig, 2=Heeler High Sig
+    #[serde(default)]
+    pub thunder_prob_pct: u8,   // 0 | 15..=95 (step 5) independent Heeler General Thunder / Lightning % within 25 mi
+    #[serde(default)]
+    pub thunder_tier: String,   // "None" | "Isolated" (15-34%) | "Scattered" (35-59%) | "Widespread" (60%+)
     pub spc_category: String,
     pub arrival_time: Option<String>,
     pub end_time: Option<String>,

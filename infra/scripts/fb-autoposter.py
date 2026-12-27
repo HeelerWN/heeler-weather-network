@@ -1320,6 +1320,7 @@ def draw_ensemble_idw_layer(
     color_low: tuple[int, int, int] = (6, 182, 212),
     color_high: tuple[int, int, int] = (147, 51, 234),
     cool_severe_ramp: bool = False,
+    thunder_ramp: bool = False,
     ar_mask: np.ndarray | None = None,
     out_bands: list[dict[str, Any]] | None = None,
 ) -> bool:
@@ -1373,8 +1374,11 @@ def draw_ensemble_idw_layer(
         grid_lo = (np.sum(w * vals[None, None, :], axis=2) / np.sum(w, axis=2)).astype(np.float32)
 
     # Convex IDW of quantized 5% points beside 0% border points always peaks slightly below 5.0 (e.g. 4.85),
-    # so use the exact midpoint cutoff (2.6% for 5% steps, matching SeverePage.tsx) for rendering.
-    render_threshold = (min_threshold - 2.4) if min_threshold <= 5.0 else (min_threshold * 0.85)
+    # so use the exact midpoint cutoff (2.6% for 5% steps, 12.5% for 15% Thunder steps, matching SeverePage.tsx).
+    if thunder_ramp:
+        render_threshold = 12.5
+    else:
+        render_threshold = (min_threshold - 2.4) if min_threshold <= 5.0 else (min_threshold * 0.85)
     if float(np.max(grid_lo)) < render_threshold:
         return False
 
@@ -1422,6 +1426,23 @@ def draw_ensemble_idw_layer(
             out_b = out_b * (1.0 - blend) + bb * blend
             out_a_base = out_a_base * (1.0 - blend) + ba * blend
         out_a = out_a_base * fill_cov
+    elif thunder_ramp:
+        # Exact stepped SeverePage.tsx::thunderProbRgb sky-blue 3-tier non-severe thunder bands:
+        # 15-30% Isolated -> 35-55% Scattered -> 60%+ Widespread
+        out_r = np.full(grid.shape, 56.0, dtype=np.float32)
+        out_g = np.full(grid.shape, 189.0, dtype=np.float32)
+        out_b = np.full(grid.shape, 248.0, dtype=np.float32)
+        out_a_base = np.full(grid.shape, 68.0, dtype=np.float32)
+        for thr, br, bg, bb, ba in (
+            (32.5, 14.0, 165.0, 233.0, 96.0),
+            (57.5, 2.0, 132.0, 199.0, 122.0),
+        ):
+            blend = np.clip(0.5 + (grid - thr) / (safe_grad * 1.2), 0.0, 1.0)
+            out_r = out_r * (1.0 - blend) + br * blend
+            out_g = out_g * (1.0 - blend) + bg * blend
+            out_b = out_b * (1.0 - blend) + bb * blend
+            out_a_base = out_a_base * (1.0 - blend) + ba * blend
+        out_a = out_a_base * fill_cov
     else:
         t = np.clip((grid - render_threshold) / max(15.0, 35.0 - render_threshold), 0.0, 1.0)
         out_r = color_low[0] * (1.0 - t) + color_high[0] * t
@@ -1462,6 +1483,12 @@ def draw_ensemble_idw_layer(
         )
         if cool_severe_ramp
         else (
+            (12.5, (125, 211, 252, 220), 1.8),
+            (32.5, (56, 189, 248, 235), 2.1),
+            (57.5, (14, 165, 233, 245), 2.4),
+        )
+        if thunder_ramp
+        else (
             (render_threshold, (96, 165, 250, 240), 2.2),
             (20.0, (191, 219, 254, 250), 2.4),
         )
@@ -1481,25 +1508,32 @@ def draw_ensemble_idw_layer(
     stroke_img = stroke_hi.resize((W, H), Image.Resampling.LANCZOS)
     overlay.alpha_composite(stroke_img, dest=(x0, y0))
 
-    if out_bands is not None and cool_severe_ramp:
-        band_specs = (
-            [
-                (1.4, 3.5, "Heeler 2%", (103, 232, 249)),
-                (3.5, 7.5, "Heeler 5%", (6, 182, 212)),
-                (7.5, 17.5, "Heeler 10-15%", (59, 130, 246)),
-                (17.5, 32.5, "Heeler 20-30%", (129, 140, 248)),
-                (32.5, 47.5, "Heeler 35-45%", (168, 85, 247)),
-                (47.5, 999.0, "Heeler 50%+", (217, 70, 239)),
+    if out_bands is not None and (cool_severe_ramp or thunder_ramp):
+        if thunder_ramp:
+            band_specs = [
+                (12.5, 32.5, "Heeler T-Storm 15-30%", (125, 211, 252)),
+                (32.5, 57.5, "Heeler T-Storm 35-55%", (56, 189, 248)),
+                (57.5, 999.0, "Heeler T-Storm 60%+", (14, 165, 233)),
             ]
-            if min_threshold <= 2.5
-            else [
-                (2.6, 7.5, "Heeler 5%", (34, 211, 238)),
-                (7.5, 17.5, "Heeler 10-15%", (59, 130, 246)),
-                (17.5, 32.5, "Heeler 20-30%", (129, 140, 248)),
-                (32.5, 47.5, "Heeler 35-45%", (168, 85, 247)),
-                (47.5, 999.0, "Heeler 50%+", (217, 70, 239)),
-            ]
-        )
+        else:
+            band_specs = (
+                [
+                    (1.4, 3.5, "Heeler 2%", (103, 232, 249)),
+                    (3.5, 7.5, "Heeler 5%", (6, 182, 212)),
+                    (7.5, 17.5, "Heeler 10-15%", (59, 130, 246)),
+                    (17.5, 32.5, "Heeler 20-30%", (129, 140, 248)),
+                    (32.5, 47.5, "Heeler 35-45%", (168, 85, 247)),
+                    (47.5, 999.0, "Heeler 50%+", (217, 70, 239)),
+                ]
+                if min_threshold <= 2.5
+                else [
+                    (2.6, 7.5, "Heeler 5%", (34, 211, 238)),
+                    (7.5, 17.5, "Heeler 10-15%", (59, 130, 246)),
+                    (17.5, 32.5, "Heeler 20-30%", (129, 140, 248)),
+                    (32.5, 47.5, "Heeler 35-45%", (168, 85, 247)),
+                    (47.5, 999.0, "Heeler 50%+", (217, 70, 239)),
+                ]
+            )
         sample_step = 10
         sub_g = grid[::sample_step, ::sample_step]
         sub_ar = ar_mask[::sample_step, ::sample_step] if ar_mask is not None else np.ones(sub_g.shape, dtype=bool)
@@ -2191,6 +2225,16 @@ def _draw_legend_ribbon_dash(
         d.line([(x + 13, mid_y), (x + 21, mid_y)], fill=(*col, 255), width=2)
 
 
+def _thunder_tier_label(prob: int) -> str:
+    if prob >= 60:
+        return "Widespread"
+    if prob >= 35:
+        return "Scattered"
+    if prob >= 15:
+        return "Isolated"
+    return "None"
+
+
 def draw_severe_docked_legend(
     canvas: Image.Image,
     legend_box: tuple[int, int, int, int],
@@ -2198,6 +2242,7 @@ def draw_severe_docked_legend(
     has_2pct_tor: bool,
     drew_heeler_sig: bool,
     drew_cig: bool,
+    drew_thunder: bool = False,
 ) -> None:
     """Website-matched docked 3-row color legend cleanly below the map (zero overlap with Arkansas)."""
     x0, y0, x1, y1 = legend_box
@@ -2290,7 +2335,16 @@ def draw_severe_docked_legend(
             cx += 26
             d.text((cx, r3_y), lbl, fill=(*rgb, 245), font=f_val)
             cx += int(d.textbbox((0, 0), lbl, font=f_val)[2]) + 10
-        d.text((cx + 4, r3_y + 1), "· % = within 25 mi", fill=(148, 163, 184, 255), font=f_note)
+        if drew_thunder:
+            cx += 6
+            d.rounded_rectangle((cx, r3_y + 1, cx + 11, r3_y + 12), radius=3, fill=(56, 189, 248, 170), outline=(125, 211, 252, 240), width=1)
+            cx += 15
+            th_leg = "Heeler T-Storm"
+            d.text((cx, r3_y), th_leg, fill=(125, 211, 252, 255), font=f_lbl)
+            cx += int(d.textbbox((0, 0), th_leg, font=f_lbl)[2]) + 6
+            d.text((cx, r3_y + 1), "· % = within 25 mi", fill=(148, 163, 184, 255), font=f_note)
+        else:
+            d.text((cx + 4, r3_y + 1), "· % = within 25 mi", fill=(148, 163, 184, 255), font=f_note)
     else:
         d.text(
             (cx, r3_y + 1),
@@ -2378,6 +2432,8 @@ def _is_overnight_window(arrival: Any, end: Any) -> bool:
 def _short_time_window(arrival: Any, end: Any) -> str:
     a = str(arrival or "").replace(" CT", "").replace(" CST", "").replace(" CDT", "").strip()
     e = str(end or "").replace(" CT", "").replace(" CST", "").replace(" CDT", "").strip()
+    if a.lower() == "now":
+        return "Active Now"
     if a and e:
         return f"{a}-{e}"
     return a or "Tonight"
@@ -2490,6 +2546,37 @@ def render_severe_graphic(
     pts_list = [p for p in all_pts if p.get("in_arkansas", True)]
     is_day3 = (not is_extended) and (int(severe_payload.get("outlook_day") or 0) == 3 or "day 3" in mode_label.lower())
 
+    # Layer 0.5 (Subtle Non-Severe Thunder Wash): Independent Heeler General Thunder (15%+) underneath severe layers
+    drew_thunder_wash = False
+    ar_max_thunder = 0
+    thunder_bands: list[dict[str, Any]] = []
+    if not is_extended:
+        ar_max_thunder = max((int(p.get("thunder_prob_pct") or 0) for p in pts_list), default=0)
+        if ar_max_thunder >= 15:
+            th_samples = [
+                (float(p["lon"]), float(p["lat"]), float(int(p.get("thunder_prob_pct") or 0)))
+                for p in all_pts
+                if p.get("lon") is not None and p.get("lat") is not None
+            ]
+            th_ov = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+            drew_thunder_wash = bool(
+                draw_ensemble_idw_layer(
+                    th_ov,
+                    proj,
+                    map_box,
+                    th_samples,
+                    min_threshold=15.0,
+                    thunder_ramp=True,
+                    ar_mask=ar_mask,
+                    out_bands=thunder_bands,
+                )
+            )
+            if drew_thunder_wash:
+                # Keep non-severe thunder wash soft (~55% alpha) so severe polygons stay crisp on top
+                th_arr = np.array(th_ov)
+                th_arr[:, :, 3] = (th_arr[:, :, 3].astype(np.float32) * 0.55).astype(np.uint8)
+                overlay.alpha_composite(Image.fromarray(th_arr, mode="RGBA"))
+
     # Layer 1 (Clean Overlay): Heeler Cool-Spectrum Model Fill + Contours FIRST (zero mud!)
     if is_extended:
         ens_samples = [
@@ -2524,7 +2611,15 @@ def render_severe_graphic(
             for p in all_pts
             if p.get("lon") is not None and p.get("lat") is not None
         ]
-    has_only_2pct_tor = (not is_extended) and (not is_day3) and any(s[2] >= 2.0 for s in ens_samples) and not any(s[2] >= 5.0 for s in ens_samples)
+    has_2pct_tor_zone = (
+        (not is_extended)
+        and (not is_day3)
+        and any(
+            int(p.get("tornado_prob_pct") or 0) == 2
+            and max(int(p.get("wind_prob_pct") or 0), int(p.get("hail_prob_pct") or 0)) < 5
+            for p in all_pts
+        )
+    )
     heeler_bands: list[dict[str, Any]] = []
     drew_idw = bool(
         draw_ensemble_idw_layer(
@@ -2532,7 +2627,7 @@ def render_severe_graphic(
             proj,
             map_box,
             ens_samples,
-            min_threshold=2.0 if has_only_2pct_tor else 5.0,
+            min_threshold=2.0 if has_2pct_tor_zone else 5.0,
             cool_severe_ramp=True,
             ar_mask=ar_mask,
             out_bands=heeler_bands,
@@ -2623,7 +2718,14 @@ def render_severe_graphic(
                 elif "CIG2" in cl:
                     max_t = max(max_t, 2)
             cig_suf = f" (T{max_t})"
-        status_txt = f"AR Max · Heeler {ar_peak_p}%{sig_suf} · NWS {ar_top_spc_lvl}/5{cig_suf}"
+        nws_pill_lbl = f"{ar_top_spc_lvl}/5{cig_suf}" if ar_top_spc_lvl >= 1 else ("TSTM" if str(ar_top_cat).upper() == "TSTM" else "0/5")
+        if ar_peak_p > 0:
+            th_suf = f" · T {ar_max_thunder}%" if ar_max_thunder >= 15 else ""
+            status_txt = f"AR Max · Heeler {ar_peak_p}%{sig_suf}{th_suf} · NWS {nws_pill_lbl}"
+        elif ar_max_thunder >= 15:
+            status_txt = f"AR Max · Heeler Thunder {ar_max_thunder}% · NWS {nws_pill_lbl}"
+        else:
+            status_txt = f"AR Max · Heeler 0% · NWS {nws_pill_lbl}"
     used_boxes.append(draw_map_status_pill(od, map_box, status_txt))
     used_boxes.append(draw_map_attribution(od, map_box))
 
@@ -2662,8 +2764,21 @@ def render_severe_graphic(
             used_boxes.append(box)
             draw_zone_pill(od, cx, cy, hb["tag"], accent_rgb=hb["rgb"], border_style="solid")
 
+    # Also place up to 2 crisp sky-blue floating pills for Heeler Thunder bands so NO shaded Heeler zone goes unlabeled!
+    if drew_thunder_wash and thunder_bands:
+        # Prefer the highest Thunder tier AND the broadest outer Thunder tier if distinct
+        tb_sorted = sorted(thunder_bands, key=lambda b: b["lo"], reverse=True)
+        tb_to_place = tb_sorted[:2] if len(tb_sorted) <= 2 else [tb_sorted[0], tb_sorted[-1]]
+        for tb in tb_to_place:
+            pw, ph = measure_zone_pill(od, tb["tag"])
+            placed = _pick_clean_pill_anchor(tb["candidates"], pw, ph, map_box, used_boxes)
+            if placed:
+                (cx, cy), box = placed
+                used_boxes.append(box)
+                draw_zone_pill(od, cx, cy, tb["tag"], accent_rgb=tb["rgb"], border_style="solid")
+
     composite_clipped(canvas, overlay, map_box, radius=16, round_bottom=False)
-    draw_severe_docked_legend(canvas, legend_box, is_extended, has_only_2pct_tor, drew_heeler_sig, drew_cig)
+    draw_severe_docked_legend(canvas, legend_box, is_extended, has_2pct_tor_zone, drew_heeler_sig, drew_cig, drew_thunder=drew_thunder_wash)
 
     # Re-stroke clean card border on top so seam between map & legend is crisp
     d = ImageDraw.Draw(canvas)
@@ -2728,15 +2843,21 @@ def render_severe_graphic(
             cig_note = f"Stronger-Storm Zone: {', '.join(compact_haz)}" if compact_haz else "Includes NWS Stronger-Storm Zone (White Dashed)"
             d.text((808, 200), fit_single_line(d, clean_glyphs(sanitize_public_weather_text(cig_note)), load_font(12, bold=False), 326), fill=(254, 249, 195), font=load_font(12, bold=False))
 
-        # Box 2: Heeler Model (0-5 Level + Sig + Peaks + 3km Storm Sim when active severe risk exists)
+        # Box 2: Heeler Model (0-5 Level + Sig + Peaks + General Thunder / 3km Storm Sim)
         top_spc_rank = SPC_RANK.get(str(top_cat).upper(), 0)
         show_refs_sim = (not is_day3) and uh75_peak >= 15 and (max_hlr_lvl >= 2 or top_spc_rank >= 1)
+        show_thunder_row = (not show_refs_sim) and ar_max_thunder >= 15
+        th_tier_lbl = _thunder_tier_label(ar_max_thunder)
         h_y0 = 168 + nws_h + 10
-        h_h = 88 if show_refs_sim else 70
-        h_outline = (56, 189, 248) if max_hlr_sig >= 1 else (99, 102, 241)
+        h_h = 88 if (show_refs_sim or show_thunder_row) else 70
+        h_outline = (56, 189, 248) if (max_hlr_sig >= 1 or (max_hlr_lvl == 0 and ar_max_thunder >= 15)) else (99, 102, 241)
         d.rounded_rectangle((796, h_y0, 1146, h_y0 + h_h), radius=8, fill=(20, 26, 52), outline=h_outline, width=1)
-        hlr_title = f"Heeler: {heeler_level_label(max_hlr_lvl, max_hlr_sig, short=False)}"
-        hlr_title_col = (186, 230, 253) if max_hlr_sig >= 1 else (165, 180, 252)
+        if max_hlr_lvl == 0 and ar_max_thunder >= 15:
+            hlr_title = f"Heeler: General Thunder ({th_tier_lbl})"
+            hlr_title_col = (125, 211, 252)
+        else:
+            hlr_title = f"Heeler: {heeler_level_label(max_hlr_lvl, max_hlr_sig, short=False)}"
+            hlr_title_col = (186, 230, 253) if max_hlr_sig >= 1 else (165, 180, 252)
         f_ht = load_font(14, bold=True)
         for hsz in (14, 13, 12):
             cand_f = load_font(hsz, bold=True)
@@ -2746,7 +2867,11 @@ def render_severe_graphic(
         d.text((808, h_y0 + 8), fit_single_line(d, hlr_title, f_ht, 326), fill=hlr_title_col, font=f_ht)
         if is_day3:
             d.text((808, h_y0 + 30), f"Combined Severe Peak: {max_wnd}%", fill=(248, 250, 252), font=load_font(15, bold=True))
-            d.text((808, h_y0 + 51), "% = chance of severe weather within 25 miles", fill=(148, 163, 184), font=load_font(12, bold=False))
+            if show_thunder_row:
+                d.text((808, h_y0 + 52), fit_single_line(d, f"Heeler Thunder: {ar_max_thunder}% ({th_tier_lbl})", load_font(12, bold=True), 326), fill=(125, 211, 252), font=load_font(12, bold=True))
+                d.text((808, h_y0 + 69), "% = chance within 25 miles", fill=(148, 163, 184), font=load_font(11, bold=False))
+            else:
+                d.text((808, h_y0 + 51), "% = chance of severe weather within 25 miles", fill=(148, 163, 184), font=load_font(12, bold=False))
         else:
             d.text((808, h_y0 + 30), f"Tornado {max_tor}% · Wind {max_wnd}% · Hail {max_hil}%", fill=(248, 250, 252), font=load_font(15, bold=True))
             if show_refs_sim:
@@ -2757,6 +2882,9 @@ def render_severe_graphic(
                     f_rf = load_font(11, bold=True)
                 d.text((808, h_y0 + 52), fit_single_line(d, refs_txt, f_rf, 326), fill=(125, 211, 252), font=f_rf)
                 d.text((808, h_y0 + 69), "% = chance within 25 miles · Hatched = Heeler Sig", fill=(148, 163, 184), font=load_font(11, bold=False))
+            elif show_thunder_row:
+                d.text((808, h_y0 + 52), fit_single_line(d, f"Heeler Thunder: up to {ar_max_thunder}% ({th_tier_lbl})", load_font(12, bold=True), 326), fill=(125, 211, 252), font=load_font(12, bold=True))
+                d.text((808, h_y0 + 69), "% = chance within 25 miles · Non-severe thunder separate", fill=(148, 163, 184), font=load_font(11, bold=False))
             else:
                 d.text((808, h_y0 + 51), "% = chance of severe weather within 25 miles", fill=(148, 163, 184), font=load_font(12, bold=False))
 
@@ -2832,14 +2960,30 @@ def render_severe_graphic(
             by1 = by0 + 25
             d.rounded_rectangle((bx0, by0, bx1, by1), radius=6, fill=(28, 28, 44), outline=(58, 66, 88), width=1)
             if pt:
-                spc_l = SPC_RANK.get(str(pt.get("spc_category") or "NONE").upper(), 0)
+                spc_cat_u = str(pt.get("spc_category") or "NONE").upper()
+                spc_l = SPC_RANK.get(spc_cat_u, 0)
                 hlr_l = max(int(pt.get("tornado_intensity") or 0), int(pt.get("wind_intensity") or 0), int(pt.get("hail_intensity") or 0))
                 hlr_s = max(int(pt.get("tornado_sig") or 0), int(pt.get("wind_sig") or 0), int(pt.get("hail_sig") or 0))
+                th_p = int(pt.get("thunder_prob_pct") or 0)
                 if is_overnight:
                     val_s = _short_time_window(pt.get("arrival_time"), pt.get("end_time")) if pt.get("arrival_time") else "Low Risk"
                 else:
-                    val_s = f"{spc_l}/5 · {hlr_l}/5" + (" Sig" if hlr_s >= 1 else "")
-                vcol = (186, 230, 253) if hlr_s >= 1 else ((254, 240, 138) if max(spc_l, hlr_l) >= 2 else ((134, 239, 172) if max(spc_l, hlr_l) >= 1 else (148, 163, 184)))
+                    nws_c = f"{spc_l}/5" if spc_l >= 1 else ("TSTM" if spc_cat_u == "TSTM" else "0/5")
+                    hlr_c = (f"{hlr_l}/5" + (" Sig" if hlr_s >= 1 else "")) if hlr_l >= 1 else (f"T {th_p}%" if th_p >= 15 else "0/5")
+                    val_s = f"{nws_c} · {hlr_c}"
+                vcol = (
+                    (186, 230, 253)
+                    if hlr_s >= 1
+                    else (
+                        (254, 240, 138)
+                        if max(spc_l, hlr_l) >= 2
+                        else (
+                            (134, 239, 172)
+                            if max(spc_l, hlr_l) >= 1
+                            else ((125, 211, 252) if (th_p >= 15 or spc_cat_u == "TSTM") else (148, 163, 184))
+                        )
+                    )
+                )
             else:
                 val_s = "Low Risk" if is_overnight else "0/5 · 0/5"
                 vcol = (148, 163, 184)
@@ -2849,6 +2993,14 @@ def render_severe_graphic(
             d.text((bx1 - 7 - (vb[2] - vb[0]), by0 + 6 if is_overnight else by0 + 5), val_s, fill=vcol, font=f_cv)
 
         disc = sanitize_public_weather_text(str(severe_payload.get("ai_discussion") or "Review live radar, county alerts, and town timing breakdown at heelerwn.com/severe."))
+        # Reconcile any stale cached 0% text when live radar / NWS warnings escalated Day 1 probabilities above 0%
+        if not is_day3:
+            if max_tor > 0:
+                disc = re.sub(r"\b0%\s*tornado\b", f"{max_tor}% tornado", disc, flags=re.IGNORECASE)
+            if max_wnd > 0:
+                disc = re.sub(r"\b0%\s*wind\b", f"{max_wnd}% wind", disc, flags=re.IGNORECASE)
+            if max_hil > 0:
+                disc = re.sub(r"\b0%\s*hail\b", f"{max_hil}% hail", disc, flags=re.IGNORECASE)
         # If an active NWS severe/tornado warning is in effect on Day 1, never show stale "remain quiet" text on the graphic!
         active_alert_banner = str(severe_payload.get("_active_ar_warning_summary") or "").strip()
         if active_alert_banner:
@@ -4758,6 +4910,25 @@ def build_morning_post() -> tuple[str, Path]:
         )
 
     lr_home = valid_hub_data.get("little-rock-ar") or next(iter(valid_hub_data.values()))
+    # Include independent Heeler General Thunderstorm & Lightning outlook on Day 1 so morning posts highlight non-severe thunder!
+    try:
+        d1_sev = http_get_json(f"{API_BASE}/api/severe?day=1", 10)
+        d1_ar = [p for p in (d1_sev.get("points") or []) if p.get("in_arkansas", True)]
+        th_pts = sorted(
+            [p for p in d1_ar if int(p.get("thunder_prob_pct") or 0) >= 20],
+            key=lambda p: int(p.get("thunder_prob_pct") or 0),
+            reverse=True,
+        )
+        if th_pts:
+            peak_th = int(th_pts[0].get("thunder_prob_pct") or 0)
+            th_tier = _thunder_tier_label(peak_th)
+            th_cities = ", ".join(str(p.get("name") or "") for p in th_pts[:4] if p.get("name"))
+            facts_lines.append(
+                f"Heeler Thunderstorm & Lightning Outlook Today (Non-Severe Scale): {th_tier} Thunderstorms "
+                f"(up to {peak_th}% chance within 25 miles; highest near {th_cities})."
+            )
+    except Exception:
+        pass
     facts_lines.append(
         f"Statewide Severe Risk Today (0–5 scale): Official NWS SPC = {SPC_LABELS.get(best_spc_cat, 'Level 0/5 — None')} | "
         f"Heeler Model = {heeler_level_label(best_hlr_lvl, best_hlr_sig)} ({best_sev_headline})"
@@ -6037,6 +6208,8 @@ def build_severe_post(
         max_tor = max((int(p.get("tornado_prob_pct") or 0) for p in ar_pts), default=0)
         max_wnd = max((int(p.get("wind_prob_pct") or 0) for p in ar_pts), default=0)
         max_hil = max((int(p.get("hail_prob_pct") or 0) for p in ar_pts), default=0)
+        max_th = max((int(p.get("thunder_prob_pct") or 0) for p in ar_pts), default=0)
+        max_th_tier = _thunder_tier_label(max_th)
         max_tor_lvl = max((int(p.get("tornado_intensity") or 0) for p in ar_pts), default=0)
         max_wnd_lvl = max((int(p.get("wind_intensity") or 0) for p in ar_pts), default=0)
         max_hil_lvl = max((int(p.get("hail_intensity") or 0) for p in ar_pts), default=0)
@@ -6053,7 +6226,15 @@ def build_severe_post(
         headline_risk = (
             f"Level {SPC_SHORT_LABELS.get(str(top_cat).upper(), 'Active')} Risk"
             if spc_rank_n >= 1
-            else f"Heeler Level {heeler_level_label(max_hlr_lvl, max_hlr_sig, short=True)}"
+            else (
+                f"Heeler Level {heeler_level_label(max_hlr_lvl, max_hlr_sig, short=True)}"
+                if max_hlr_lvl >= 1
+                else (
+                    f"Heeler {max_th_tier} Thunderstorms ({max_th}%)"
+                    if max_th >= 15
+                    else f"Heeler Level {heeler_level_label(max_hlr_lvl, max_hlr_sig, short=True)}"
+                )
+            )
         )
         headline = f"Arkansas {mode_label} ({target_d.strftime('%a, %b %-d')}) Severe Outlook: {headline_risk}"
         # On Day 3, wind_prob_pct holds Combined Severe probability (SPC & Heeler do not split Tor/Wind/Hail on Day 3!)
@@ -6077,6 +6258,11 @@ def build_severe_post(
                 sig_bits.append(f"2+ inch hail ({hil_sig_n} towns)")
             if sig_bits:
                 prob_line += "\nHeeler Sig Stronger-Storm Zone Active (cool hatched area on map): " + ", ".join(sig_bits)
+        if max_th >= 15:
+            prob_line += (
+                f"\nHeeler General Thunder / Lightning Scale (separate from 1/5–5/5 severe): "
+                f"{max_th_tier} Thunderstorms — up to {max_th}% chance of thunder & lightning within 25 miles"
+            )
 
         extra_lines = []
         storm_env = payload.get("storm_environment") or {}
