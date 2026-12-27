@@ -463,32 +463,38 @@ impl MrmsSevereSnapshot {
 
     pub fn ai_severe_note(&self) -> Option<String> {
         let mut parts: Vec<String> = Vec::new();
-        if self.max_mesh_in >= 0.50 {
+        if self.max_mesh_in >= 0.75 {
             let loc = self
                 .hail_hotspots
                 .first()
                 .map(|h| format!(" near {}", h.nearest_hub))
                 .unwrap_or_default();
-            parts.push(format!("MRMS 60-min max hail MESH {:.2}\"{}", self.max_mesh_in, loc));
+            parts.push(format!("live radar hail core near {:.2}\"{}", self.max_mesh_in, loc));
         }
-        if self.max_azshear_0_2km_e3 >= 4.0 {
-            let loc = self
-                .rotation_hotspots
-                .first()
-                .map(|r| format!(" near {}", r.nearest_hub))
-                .unwrap_or_default();
-            parts.push(format!(
-                "MRMS 0-2 km low-level rotation AzShear {:.1}x10⁻³ s⁻¹{}",
-                self.max_azshear_0_2km_e3, loc
-            ));
+        // Only cite MRMS low-level rotation if colocated within ~30 mi of an active >=0.75" hail-bearing storm core
+        // (prevents Ozark/Ouachita terrain clear-air AzShear clutter near Van Buren/Mena from polluting AI briefings!)
+        if self.max_mesh_in >= 0.75 && self.max_azshear_0_2km_e3 >= 8.0 {
+            if let Some(rot) = self.rotation_hotspots.iter().find(|r| {
+                r.azshear_e3 >= 8.0
+                    && self.hail_hotspots.iter().any(|h| {
+                        h.mesh_in >= 0.75
+                            && (r.lat - h.lat).abs() <= 0.45
+                            && (r.lon - h.lon).abs() <= 0.50
+                    })
+            }) {
+                parts.push(format!(
+                    "localized storm rotation near {}",
+                    rot.nearest_hub
+                ));
+            }
         }
         if self.precip_flag_pct.snow >= 1.0 {
-            parts.push(format!("MRMS live radar snow coverage {:.1}% of AR domain", self.precip_flag_pct.snow));
+            parts.push(format!("live radar snow coverage {:.1}% of AR domain", self.precip_flag_pct.snow));
         }
         if parts.is_empty() {
             None
         } else {
-            Some(format!("Live 1km NSSL MRMS radar ({}): {}.", self.scan_utc, parts.join("; ")))
+            Some(format!("Live 1km radar scan ({}): {}.", self.scan_utc, parts.join("; ")))
         }
     }
 }

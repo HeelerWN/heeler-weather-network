@@ -231,6 +231,11 @@ def sanitize_public_weather_text(text: str) -> str:
     # Scrub raw internal model names & storm-scale physics jargon from public Facebook captions
     t = re.sub(r"\bHeeler\s+Severe\s+ML\s+v\d+(?:\.\d+)?\b", "Heeler Model", t, flags=re.IGNORECASE)
     t = re.sub(r"\bML-MOS\s+v\d+(?:\.\d+)?\b", "Arkansas AI calibration", t, flags=re.IGNORECASE)
+    t = re.sub(r"\b(?:Active\s+)?NOAA\s+ProbSevere(?:\s+v\d+)?(?:\s*/\s*MRMS)?(?:\s+radar)?\s+storm\s+cells\b", "Active strong thunderstorms on live radar", t, flags=re.IGNORECASE)
+    t = re.sub(r"\b(?:NOAA\s+)?ProbSevere(?:\s+v\d+)?(?:\s*/\s*MRMS)?\b", "live radar storm tracking", t, flags=re.IGNORECASE)
+    t = re.sub(r"\b(?:NSSL\s+)?MRMS(?:\s+1\s*km)?(?:\s+MESH(?:/AzShear)?)?\b", "live radar", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bAzShear\b", "low-level storm rotation", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bprobabilities\s+have\s+been\s+fused\s+onto\s+the\s+map\b", "risks are active locally", t, flags=re.IGNORECASE)
 
     def _cape_plain(m: re.Match[str]) -> str:
         try:
@@ -2723,9 +2728,11 @@ def render_severe_graphic(
             cig_note = f"Stronger-Storm Zone: {', '.join(compact_haz)}" if compact_haz else "Includes NWS Stronger-Storm Zone (White Dashed)"
             d.text((808, 200), fit_single_line(d, clean_glyphs(sanitize_public_weather_text(cig_note)), load_font(12, bold=False), 326), fill=(254, 249, 195), font=load_font(12, bold=False))
 
-        # Box 2: Heeler Severe ML v5 (0-5 Level + Sig + Peaks + 3km REFS)
+        # Box 2: Heeler Model (0-5 Level + Sig + Peaks + 3km Storm Sim when active severe risk exists)
+        top_spc_rank = SPC_RANK.get(str(top_cat).upper(), 0)
+        show_refs_sim = (not is_day3) and uh75_peak >= 15 and (max_hlr_lvl >= 2 or top_spc_rank >= 1)
         h_y0 = 168 + nws_h + 10
-        h_h = 88 if (not is_day3 and uh75_peak >= 10) else 70
+        h_h = 88 if show_refs_sim else 70
         h_outline = (56, 189, 248) if max_hlr_sig >= 1 else (99, 102, 241)
         d.rounded_rectangle((796, h_y0, 1146, h_y0 + h_h), radius=8, fill=(20, 26, 52), outline=h_outline, width=1)
         hlr_title = f"Heeler: {heeler_level_label(max_hlr_lvl, max_hlr_sig, short=False)}"
@@ -2742,7 +2749,7 @@ def render_severe_graphic(
             d.text((808, h_y0 + 51), "% = chance of severe weather within 25 miles", fill=(148, 163, 184), font=load_font(12, bold=False))
         else:
             d.text((808, h_y0 + 30), f"Tornado {max_tor}% · Wind {max_wnd}% · Hail {max_hil}%", fill=(248, 250, 252), font=load_font(15, bold=True))
-            if uh75_peak >= 10:
+            if show_refs_sim:
                 top_c = refs.get("top_city")
                 refs_txt = f"3 km Storm Sim: {uh75_peak}% rotating" + (f" ({top_c})" if top_c else " storms")
                 f_rf = load_font(12, bold=True)
@@ -2783,7 +2790,36 @@ def render_severe_graphic(
                     quick_cities.append(pad_cn)
             quick_cities = quick_cities[:6]
         else:
-            quick_cities = ["Little Rock", "Fayetteville", "Fort Smith", "Jonesboro", "Hot Springs", "El Dorado"]
+            # Dynamically prioritize highest-risk Arkansas cities first so localized threats (e.g., Texarkana / SW AR)
+            # ALWAYS appear in KEY CITIES instead of showing six 0/5 · 0/5 hubs under an active severe headline!
+            default_hubs = ["Little Rock", "Fayetteville", "Fort Smith", "Jonesboro", "Hot Springs", "El Dorado", "Texarkana", "Pine Bluff"]
+            hub_bonus = {n: len(default_hubs) - i for i, n in enumerate(default_hubs)}
+            ar_ranked = []
+            for p_c in pts_list:
+                if not p_c.get("in_arkansas", True):
+                    continue
+                cname = str(p_c.get("name") or "")
+                if not cname:
+                    continue
+                spc_l = SPC_RANK.get(str(p_c.get("spc_category") or "NONE").upper(), 0)
+                hlr_l = max(int(p_c.get("tornado_intensity") or 0), int(p_c.get("wind_intensity") or 0), int(p_c.get("hail_intensity") or 0))
+                hlr_s = max(int(p_c.get("tornado_sig") or 0), int(p_c.get("wind_sig") or 0), int(p_c.get("hail_sig") or 0))
+                peak_p = max(int(p_c.get("tornado_prob_pct") or 0), int(p_c.get("wind_prob_pct") or 0), int(p_c.get("hail_prob_pct") or 0))
+                if max(spc_l, hlr_l) >= 1 or hlr_s >= 1 or peak_p >= 2:
+                    ar_ranked.append(((max(spc_l, hlr_l), hlr_s, int(p_c.get("tornado_prob_pct") or 0), peak_p, hub_bonus.get(cname, 0)), cname))
+            ar_ranked.sort(key=lambda x: x[0], reverse=True)
+            quick_cities = []
+            # Keep up to 4 highest-risk active cities so statewide anchor hubs (Little Rock / Fayetteville) still give context
+            max_active_slots = 6 if len(ar_ranked) >= 6 else min(4, len(ar_ranked))
+            for _, cn in ar_ranked[:max_active_slots]:
+                if cn not in quick_cities:
+                    quick_cities.append(cn)
+            for fallback_cn in default_hubs:
+                if len(quick_cities) >= 6:
+                    break
+                if fallback_cn not in quick_cities and fallback_cn in by_name:
+                    quick_cities.append(fallback_cn)
+            quick_cities = quick_cities[:6]
         f_cn = load_font(12, bold=True)
         f_cv = load_font(11 if is_overnight else 12, bold=is_overnight)
         for idx, cname in enumerate(quick_cities):
@@ -2813,6 +2849,10 @@ def render_severe_graphic(
             d.text((bx1 - 7 - (vb[2] - vb[0]), by0 + 6 if is_overnight else by0 + 5), val_s, fill=vcol, font=f_cv)
 
         disc = sanitize_public_weather_text(str(severe_payload.get("ai_discussion") or "Review live radar, county alerts, and town timing breakdown at heelerwn.com/severe."))
+        # If an active NWS severe/tornado warning is in effect on Day 1, never show stale "remain quiet" text on the graphic!
+        active_alert_banner = str(severe_payload.get("_active_ar_warning_summary") or "").strip()
+        if active_alert_banner:
+            disc = active_alert_banner
         div_y = c_grid_y + 3 * 29 + 8
 
     d.line((796, div_y, 1146, div_y), fill=(51, 65, 85), width=1)
@@ -5920,7 +5960,15 @@ def evaluate_severe_candidate() -> tuple[int, str, dict[str, Any], bool, str] | 
             max(int(p.get("tornado_sig") or 0), int(p.get("wind_sig") or 0), int(p.get("hail_sig") or 0)) >= 1
             for p in ar_pts
         )
-        if max_rank >= 2 or max_tor >= 10 or max_wh >= 25 or max_hlr_lvl >= 2 or any_hlr_sig:
+        hlr_slight_cities = sum(
+            1
+            for p in ar_pts
+            if max(int(p.get("tornado_intensity") or 0), int(p.get("wind_intensity") or 0), int(p.get("hail_intensity") or 0)) >= 2
+        )
+        # When Official SPC is 0/5 (NONE/TSTM), require either >=2 Arkansas cities at Heeler 2/5+
+        # OR a 3/5+ / Sig core so a single isolated border blip never fires a statewide severe outlook post.
+        heeler_only_ok = (hlr_slight_cities >= 2) or (max_hlr_lvl >= 3) or any_hlr_sig or (max_tor >= 10) or (max_wh >= 25)
+        if max_rank >= 2 or (max_rank >= 1 and (max_hlr_lvl >= 2 or any_hlr_sig or max_tor >= 10 or max_wh >= 25)) or (max_rank == 0 and heeler_only_ok):
             # Keep raw SPC rank distinguishable from Heeler-only triggers so Official SPC Slight (0/1 -> 2) upgrades ALWAYS fire!
             score = max(max_rank, 1)
             sig = f"day{day}:spc{max_rank}:tor{max_tor}:wh{max_wh}"
@@ -6041,27 +6089,103 @@ def build_severe_post(
             extra_lines.append("Fast-Moving Low-Instability Storm Setup: storms can spin up quickly with little warning time.")
         refs = payload.get("refs_3km") or {}
         uh75_p = int(refs.get("uh75_peak_pct") or 0)
-        if day_num in (1, 2) and uh75_p >= 10:
+        if day_num in (1, 2) and uh75_p >= 15 and (max_hlr_lvl >= 2 or spc_rank_n >= 1):
             top_c = refs.get("top_city")
             extra_lines.append(
                 f"3 km High-Resolution Storm Simulation: up to {uh75_p}% rotating-storm potential"
                 + (f" (highest near {top_c})" if top_c else "")
             )
+        # Include any currently active NWS Tornado / Severe Thunderstorm Warnings or Watches in Arkansas on Day 1
+        active_sev_alerts = []
+        active_warning_summary = ""
+        if day_num == 1:
+            try:
+                live_alerts_raw = http_get_json(f"{API_BASE}/api/alerts", 10)
+                live_alerts_list = live_alerts_raw if isinstance(live_alerts_raw, list) else (live_alerts_raw.get("alerts") or [])
+                for al in live_alerts_list:
+                    ev = str(al.get("event") or "").strip()
+                    area = str(al.get("area_desc") or al.get("areaDesc") or "").strip()
+                    ugcs = [str(u) for u in (al.get("ugc_codes") or [])]
+                    is_ar_alert = any(u.startswith("AR") for u in ugcs) or (", AR" in area)
+                    if ev in ("Tornado Warning", "Tornado Watch", "Severe Thunderstorm Warning", "Severe Thunderstorm Watch") and is_ar_alert:
+                        bits = []
+                        if str(al.get("tornado_detection") or "").upper() in ("POSSIBLE", "RADAR INDICATED", "OBSERVED"):
+                            td = str(al.get("tornado_detection")).title()
+                            bits.append(f"Tornado {td}")
+                        if al.get("max_wind_gust"):
+                            bits.append(f"{al['max_wind_gust']} gusts")
+                        if al.get("max_hail_size"):
+                            bits.append(f"{al['max_hail_size']} hail")
+                        exp_str = ""
+                        raw_exp = str(al.get("expires") or "")
+                        if raw_exp:
+                            try:
+                                exp_dt = dt.datetime.fromisoformat(raw_exp.replace("Z", "+00:00")).astimezone(CT)
+                                exp_str = f" until {exp_dt.strftime('%-I:%M %p %Z')}"
+                            except Exception:
+                                pass
+                        detail = f" ({', '.join(bits)})" if bits else ""
+                        active_sev_alerts.append(f"{ev}{detail} for {area}{exp_str}")
+                if active_sev_alerts:
+                    extra_lines.append("Currently Active Official NWS Warnings/Watches in AR: " + "; ".join(active_sev_alerts[:3]))
+                    active_warning_summary = (
+                        f"Active NWS {active_sev_alerts[0]}. "
+                        f"Official NWS SPC keeps Arkansas in {SPC_LABELS.get(str(top_cat).upper(), top_cat)}, "
+                        f"while Heeler flags a localized {heeler_level_label(max_hlr_lvl, max_hlr_sig, short=False)} "
+                        f"({max_tor}% tornado, {max_wnd}% wind, {max_hil}% hail within 25 mi) in the highlighted zone."
+                    )
+            except Exception:
+                pass
+        # Include highest-risk Arkansas cities so the caption explicitly highlights the affected region!
+        top_ar_cities = sorted(
+            [
+                p
+                for p in ar_pts
+                if max(
+                    int(p.get("tornado_intensity") or 0),
+                    int(p.get("wind_intensity") or 0),
+                    int(p.get("hail_intensity") or 0),
+                    SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0),
+                )
+                >= 1
+            ],
+            key=lambda p: (
+                max(
+                    int(p.get("tornado_intensity") or 0),
+                    int(p.get("wind_intensity") or 0),
+                    int(p.get("hail_intensity") or 0),
+                    SPC_RANK.get(str(p.get("spc_category") or "NONE").upper(), 0),
+                ),
+                max(int(p.get("tornado_prob_pct") or 0), int(p.get("wind_prob_pct") or 0), int(p.get("hail_prob_pct") or 0)),
+            ),
+            reverse=True,
+        )
+        if top_ar_cities:
+            extra_lines.append("Most-Affected Arkansas Areas: " + ", ".join(str(p.get("name") or "") for p in top_ar_cities[:5]))
         extra_block = ("\n".join(extra_lines) + "\n") if extra_lines else ""
 
-        raw_disc = sanitize_public_weather_text(str(payload.get("ai_discussion") or "").strip())
+        raw_disc = active_warning_summary or sanitize_public_weather_text(str(payload.get("ai_discussion") or "").strip())
         if len(raw_disc) > 650:
             cut = raw_disc[:650]
             end_p = max(cut.rfind("."), cut.rfind("!"))
             raw_disc = cut[: end_p + 1] if end_p > 120 else cut.rsplit(" ", 1)[0] + "."
+        if active_warning_summary:
+            payload = dict(payload)
+            payload["_active_ar_warning_summary"] = active_warning_summary
+        warning_rule = (
+            "ACTIVE WARNING RULE: Official NWS has an active warning right now in Arkansas — explicitly highlight those counties, hazards, and expiration time, and DO NOT claim conditions are completely quiet or that severe weather is impossible!\n"
+            if active_sev_alerts
+            else ""
+        )
         facts = (
             f"Today's Date: {now_ct.strftime('%A, %B %-d, %Y')} (Central Time)\n"
             f"Outlook Target: {mode_label} — Valid {target_label} (STRICT RULE: Refer ONLY to {target_d.strftime('%A, %b %-d')}!)\n"
             f"Official NWS SPC Category in AR (0–5 scale): {SPC_LABELS.get(str(top_cat).upper(), top_cat)}\n"
             f"{prob_line}\n"
             f"{extra_block}"
+            f"{warning_rule}"
             f"Forecaster Discussion: {raw_disc}\n"
-            "IMPORTANT: Clearly compare Official NWS SPC and Heeler Model on the 0–5 scale, mention that % means chance within 25 miles, and note any Stronger-Storm Zones in plain English.\n"
+            "IMPORTANT: Clearly compare Official NWS SPC and Heeler Model on the 0–5 scale, explicitly state that % means chance within 25 miles, and use plain Arkansas English.\n"
             "Required link at end: https://heelerwn.com/severe"
         )
 

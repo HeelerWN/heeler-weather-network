@@ -7013,8 +7013,16 @@ async fn build_independent_day13_severe_points(
                         // (eliminates binary maxref50>=50 -> flat 25% wall and 28% -> 0% Monticello/Stuttgart holes!)
                         let instab_w = ((max_cape - 120.0) / 880.0).clamp(0.15, 1.0);
                         let shear_w = ((max_shear - 22.0) / 36.0).clamp(0.35, 1.0);
+                        // Prevent zero-CAPE, light-wind stratiform showers (e.g. CAPE=0, gust=10 mph) from printing bogus 5% severe wind dots
+                        let wind_env_gate = if max_cape >= 100.0 || max_gust >= 40.0 {
+                            1.0
+                        } else {
+                            (max_cape / 100.0)
+                                .max((max_gust - 25.0) / 15.0)
+                                .clamp(0.0, 1.0)
+                        };
                         let refs_wind = ((maxref50 as f64 - 12.0).max(0.0) * 0.34).min(28.0)
-                            * (0.55 + 0.45 * instab_w) * shear_w * pcp_f;
+                            * (0.55 + 0.45 * instab_w) * shear_w * pcp_f * wind_env_gate;
                         let sq_wind = ((eff_llj - 28.0) / 26.0).clamp(0.0, 1.0)
                             * shear_w * ((max_cape - 150.0) / 750.0).clamp(0.25, 1.0) * pcp_f * 13.0;
                         let w_env = refs_wind.max(sq_wind);
@@ -7247,6 +7255,92 @@ async fn build_independent_day13_severe_points(
     Some((points_out, used))
 }
 
+/// Calibrated live single-cell radar-to-Day-1 probability floors.
+/// Converts instantaneous single-cell ProbSevere v3 / MRMS 1 km measurements onto the
+/// 24-hour SPC 25-mile outlook scale WITHOUT allowing low-CAPE / low-ProbTor showers
+/// to jump straight to Level 3/5 Enhanced (15% Tornado) or sub-severe 0.75" hail to 15% Hail.
+/// Returns `(tor_pct, tor_sig, wnd_pct, wnd_sig, hail_pct, hail_sig)`.
+fn compute_live_radar_overlay_floors(
+    peak_cape_jkg: i32,
+    ps_cell: Option<(u8, u8, u8, f64, f64)>, // (p_tor, p_wnd, p_hail, ps_mesh, ps_llaz)
+    mrms_cell: Option<(f64, f64)>,           // (mesh_in, az_e3)
+) -> (u8, u8, u8, u8, u8, u8) {
+    let has_instab = peak_cape_jkg >= 150;
+    let strong_instab = peak_cape_jkg >= 400;
+    let mut tor_p = 0u8;
+    let mut tor_s = 0u8;
+    let mut wnd_p = 0u8;
+    let mut wnd_s = 0u8;
+    let mut hail_p = 0u8;
+    let mut hail_s = 0u8;
+
+    if let Some((p_tor, p_wnd, p_hail, ps_mesh, ps_llaz)) = ps_cell {
+        // Tornado: require real ProbTor confirmation before escalating above Level 1/5 Marginal (2%)!
+        if p_tor >= 75 && ps_llaz >= 11.0 && strong_instab {
+            tor_p = tor_p.max(15);
+            tor_s = tor_s.max(1);
+        } else if p_tor >= 65 && ps_llaz >= 9.0 && has_instab {
+            tor_p = tor_p.max(10);
+        } else if has_instab && (p_tor >= 45 || (p_tor >= 35 && ps_llaz >= 7.5)) {
+            tor_p = tor_p.max(5);
+        } else if has_instab
+            && (p_tor >= 20 || (p_tor >= 12 && ps_mesh >= 0.75 && ps_llaz >= 8.0))
+        {
+            tor_p = tor_p.max(2);
+        }
+
+        // Wind: map single-cell ProbWind cleanly to 5% (MRGL) / 15% (SLGT) / 30% (ENH)
+        if p_wnd >= 75 {
+            wnd_p = wnd_p.max(30);
+            if p_wnd >= 85 {
+                wnd_s = wnd_s.max(1);
+            }
+        } else if p_wnd >= 50 {
+            wnd_p = wnd_p.max(15);
+        } else if p_wnd >= 30 {
+            wnd_p = wnd_p.max(5);
+        }
+
+        // Hail: true NWS severe hail starts at 1.00" (quarter-size); 0.75" is Marginal (5%), not Slight (15%)
+        if p_hail >= 70 || ps_mesh >= 1.50 {
+            hail_p = hail_p.max(30);
+            if ps_mesh >= 1.75 {
+                hail_s = hail_s.max(1);
+            }
+        } else if p_hail >= 50 || ps_mesh >= 1.00 {
+            hail_p = hail_p.max(15);
+        } else if p_hail >= 30 || ps_mesh >= 0.75 {
+            hail_p = hail_p.max(5);
+        }
+    }
+
+    if let Some((mesh_in, az_e3)) = mrms_cell {
+        // MRMS-only rotation (without high ProbTor): require true severe hail core (>=1.00") for 5%,
+        // and NEVER jump MRMS-only AzShear straight to 15% Level 3/5 Enhanced!
+        if has_instab && mesh_in >= 1.00 && az_e3 >= 12.0 {
+            tor_p = tor_p.max(5);
+            if tor_p >= 10 && az_e3 >= 16.0 && mesh_in >= 1.25 && strong_instab {
+                tor_s = tor_s.max(1);
+            }
+        } else if has_instab && mesh_in >= 0.75 && az_e3 >= 8.0 {
+            tor_p = tor_p.max(2);
+        }
+
+        if mesh_in >= 1.50 {
+            hail_p = hail_p.max(30);
+            if mesh_in >= 1.75 {
+                hail_s = hail_s.max(1);
+            }
+        } else if mesh_in >= 1.00 {
+            hail_p = hail_p.max(15);
+        } else if mesh_in >= 0.75 {
+            hail_p = hail_p.max(5);
+        }
+    }
+
+    (tor_p, tor_s, wnd_p, wnd_s, hail_p.min(60), hail_s)
+}
+
 /// Lightweight request-time Day 1 live storm-object overlay (hoisted ONCE per request, never 49×!)
 /// Fuses fresh 2-min ProbSevere v3, 10-min MRMS 1 km MESH/AzShear, and 5-min GOES-19 GLM/cooling
 /// with strict convective gating so clear-air AzShear clutter spikes NEVER trigger false tornado warnings,
@@ -7276,71 +7370,42 @@ fn apply_live_day1_storm_overlay(state: &Arc<AppState>, resp: &mut SevereMapResp
         let pre_tsig = pt.tornado_sig;
         let pre_wsig = pt.wind_sig;
         let pre_hsig = pt.hail_sig;
-        // Strictly base instability confirmation on immutable `peak_cape_jkg` so repeated overlay calls are 100% idempotent!
-        let has_instab = pt.peak_cape_jkg >= 150;
-        if let Some(ref ps) = ps_snap {
-            if let Some((_p_sev, p_tor, p_wnd, p_hail, ps_mesh, ps_llaz)) =
-                ps.sample_nearby_max(pt.lat, pt.lon, 25.0)
-            {
-                // Require convective confirmation (ProbTor >= 20% or MESH >= 0.60" & CAPE >= 150) before trusting MAXLLAZ!
-                let rot_confirmed = p_tor >= 20 || (ps_mesh >= 0.60 && has_instab);
-                if p_tor >= 40 || (rot_confirmed && ps_llaz >= 8.0) {
-                    pt.tornado_prob_pct = pt.tornado_prob_pct.max(15);
-                    if p_tor >= 55 && ps_llaz >= 9.0 {
-                        pt.tornado_sig = pt.tornado_sig.max(1);
-                    }
-                    changed = true;
-                } else if p_tor >= 20 || (rot_confirmed && ps_llaz >= 6.0) {
-                    pt.tornado_prob_pct = pt.tornado_prob_pct.max(5);
-                    changed = true;
-                }
-                if p_wnd >= 65 {
-                    pt.wind_prob_pct = pt.wind_prob_pct.max(30);
-                    if p_wnd >= 80 {
-                        pt.wind_sig = pt.wind_sig.max(1);
-                    }
-                    changed = true;
-                } else if p_wnd >= 45 {
-                    pt.wind_prob_pct = pt.wind_prob_pct.max(15);
-                    changed = true;
-                }
-                if p_hail >= 65 || ps_mesh >= 1.25 {
-                    pt.hail_prob_pct = pt.hail_prob_pct.max(30).min(60);
-                    if ps_mesh >= 1.75 {
-                        pt.hail_sig = pt.hail_sig.max(1);
-                    }
-                    changed = true;
-                } else if p_hail >= 40 || ps_mesh >= 0.75 {
-                    pt.hail_prob_pct = pt.hail_prob_pct.max(15).min(60);
-                    changed = true;
-                }
-            }
+        let ps_cell = ps_snap
+            .as_ref()
+            .and_then(|ps| ps.sample_nearby_max(pt.lat, pt.lon, 25.0))
+            .map(|(_p_sev, p_tor, p_wnd, p_hail, ps_mesh, ps_llaz)| {
+                (p_tor, p_wnd, p_hail, ps_mesh, ps_llaz)
+            });
+        let mrms_cell = mrms_snap
+            .as_ref()
+            .and_then(|mrms| mrms.sample_point(pt.lat, pt.lon))
+            .map(|(mesh_in, az_e3, _pflag)| (mesh_in, az_e3));
+
+        let (tor_f, tor_sf, wnd_f, wnd_sf, hail_f, hail_sf) =
+            compute_live_radar_overlay_floors(pt.peak_cape_jkg, ps_cell, mrms_cell);
+        if tor_f > pt.tornado_prob_pct {
+            pt.tornado_prob_pct = tor_f;
+            changed = true;
         }
-        if let Some(ref mrms) = mrms_snap {
-            if let Some((mesh_in, az_e3, _pflag)) = mrms.sample_point(pt.lat, pt.lon) {
-                // Convective-echo gate: eliminates 29.6% clear-air MRMS AzShear clutter false alarms!
-                let conv_rot_ok = mesh_in >= 0.60 && has_instab;
-                if conv_rot_ok && az_e3 >= 10.0 {
-                    pt.tornado_prob_pct = pt.tornado_prob_pct.max(15);
-                    if az_e3 >= 14.0 && mesh_in >= 0.90 {
-                        pt.tornado_sig = pt.tornado_sig.max(1);
-                    }
-                    changed = true;
-                } else if conv_rot_ok && az_e3 >= 7.0 {
-                    pt.tornado_prob_pct = pt.tornado_prob_pct.max(5);
-                    changed = true;
-                }
-                if mesh_in >= 1.50 {
-                    pt.hail_prob_pct = pt.hail_prob_pct.max(30).min(60);
-                    if mesh_in >= 1.75 {
-                        pt.hail_sig = pt.hail_sig.max(1);
-                    }
-                    changed = true;
-                } else if mesh_in >= 0.75 {
-                    pt.hail_prob_pct = pt.hail_prob_pct.max(15).min(60);
-                    changed = true;
-                }
-            }
+        if tor_sf > pt.tornado_sig && pt.tornado_prob_pct >= 10 {
+            pt.tornado_sig = tor_sf;
+            changed = true;
+        }
+        if wnd_f > pt.wind_prob_pct {
+            pt.wind_prob_pct = wnd_f;
+            changed = true;
+        }
+        if wnd_sf > pt.wind_sig && pt.wind_prob_pct >= 15 {
+            pt.wind_sig = wnd_sf;
+            changed = true;
+        }
+        if hail_f > pt.hail_prob_pct {
+            pt.hail_prob_pct = hail_f;
+            changed = true;
+        }
+        if hail_sf > pt.hail_sig && pt.hail_prob_pct >= 15 {
+            pt.hail_sig = hail_sf;
+            changed = true;
         }
         if let Some(ref goes) = goes_snap {
             if let Some(gp) = goes.sample_point(pt.lat, pt.lon) {
@@ -7368,14 +7433,14 @@ fn apply_live_day1_storm_overlay(state: &Arc<AppState>, resp: &mut SevereMapResp
                 services::ensemble::severe_risk_level_5(pt.hail_prob_pct, pt.hail_sig, false);
             let post_i = pt.tornado_intensity.max(pt.wind_intensity).max(pt.hail_intensity);
             if pt.in_arkansas {
-                if pt.tornado_sig > pre_tsig && !live_sig_hazards.contains(&"Live Tornado Rotation (ProbSevere/MRMS)") {
-                    live_sig_hazards.push("Live Tornado Rotation (ProbSevere/MRMS)");
+                if pt.tornado_sig > pre_tsig && !live_sig_hazards.contains(&"Live Rotating Storm Core") {
+                    live_sig_hazards.push("Live Rotating Storm Core");
                 }
-                if pt.wind_sig > pre_wsig && !live_sig_hazards.contains(&"Live Severe Wind Core (ProbSevere)") {
-                    live_sig_hazards.push("Live Severe Wind Core (ProbSevere)");
+                if pt.wind_sig > pre_wsig && !live_sig_hazards.contains(&"Live Severe Wind Core") {
+                    live_sig_hazards.push("Live Severe Wind Core");
                 }
-                if pt.hail_sig > pre_hsig && !live_sig_hazards.contains(&"Live Large Hail Core (MRMS MESH)") {
-                    live_sig_hazards.push("Live Large Hail Core (MRMS MESH)");
+                if pt.hail_sig > pre_hsig && !live_sig_hazards.contains(&"Live Large Hail Core") {
+                    live_sig_hazards.push("Live Large Hail Core");
                 }
                 if post_i > pre_i || pt.tornado_sig > pre_tsig || pt.wind_sig > pre_wsig || pt.hail_sig > pre_hsig {
                     if escalated_ar_towns.len() < 4 && !escalated_ar_towns.contains(&pt.name) {
@@ -7397,7 +7462,7 @@ fn apply_live_day1_storm_overlay(state: &Arc<AppState>, resp: &mut SevereMapResp
         .max()
         .unwrap_or(0);
 
-    // Keep storm_environment & ai_discussion aligned when live ProbSevere/MRMS escalates Day 1 (even from MRGL)!
+    // Keep storm_environment & ai_discussion aligned when live radar escalates Day 1 (in plain Arkansas English!)
     if !escalated_ar_towns.is_empty() {
         let now_u = Utc::now();
         let ct_hr = chrono::Timelike::hour(
@@ -7417,12 +7482,13 @@ fn apply_live_day1_storm_overlay(state: &Arc<AppState>, resp: &mut SevereMapResp
             }
         }
         if (post_ar_max_i > pre_ar_max_i || !live_sig_hazards.is_empty())
+            && !resp.ai_discussion.starts_with("Live radar update:")
             && !resp.ai_discussion.starts_with("LIVE STORM UPDATE:")
         {
             let note = format!(
-                "LIVE STORM UPDATE: Active NOAA ProbSevere v3 / MRMS radar storm cells are currently detected near {} — elevated localized hail/wind{} probabilities have been fused onto the map. ",
+                "Live radar update: Active strong thunderstorms are currently tracked near {} — stay alert for localized gusty winds, hail{}, and follow official NWS warnings. ",
                 escalated_ar_towns.join(", "),
-                if live_tor_escalated { "/rotation" } else { "" }
+                if live_tor_escalated { ", and isolated brief spin-up potential" } else { "" }
             );
             resp.ai_discussion = format!("{}{}", note, resp.ai_discussion);
         }
@@ -7931,6 +7997,12 @@ async fn build_severe_response(
         format!(" Highest-risk Arkansas cities: {}.", affected_ar_cities.join(", "))
     };
 
+    let include_refs_prose = ar_max_t >= 2 || ar_max_w >= 15 || ar_max_h >= 15 || spc_rank(ar_spc_cat) >= 2;
+    let refs_prose_note = if include_refs_prose {
+        refs_severe_note.as_str()
+    } else {
+        ""
+    };
     let facts = if day == 1 {
         let raob_note = klzk_raob
             .as_ref()
@@ -7965,8 +8037,8 @@ async fn build_severe_response(
             nowcast_note.push_str(&format!(" {}", sub_note));
         }
         format!(
-            "Day 1 ({}) Severe Outlook across Arkansas: Official NOAA SPC max category {}.{} Independent Heeler Arkansas peak probabilities Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph.{}{} Active SPC Mesoscale Discussions: {}.{}{}{}",
-            target_day_label, ar_spc_cat, sig_str, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, diag_str, cities_str, mesoscale_discussions.len(), raob_note, refs_severe_note, nowcast_note
+            "Day 1 ({}) Severe Outlook across Arkansas: Official NOAA SPC max category {}.{} Independent Heeler Arkansas peak probabilities Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph.{}{} Active SPC Mesoscale Discussions: {}. STRICT GROUNDING RULE: Cite ONLY the official NOAA SPC category and Heeler Tornado/Wind/Hail probabilities above in plain English — NEVER quote raw reflectivity (50 dBZ) or updraft simulation percentages as tornado, hail, or wind risk.{}{}{}",
+            target_day_label, ar_spc_cat, sig_str, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, diag_str, cities_str, mesoscale_discussions.len(), raob_note, refs_prose_note, nowcast_note
         )
     } else if day == 3 {
         format!(
@@ -7976,7 +8048,7 @@ async fn build_severe_response(
     } else {
         format!(
             "Day 2 ({}) Severe Outlook across Arkansas (valid {}): Official NOAA SPC Day 2 max category {}.{} Independent Heeler 3-Center Ensemble Arkansas peak Tornado {}%, Wind {}%, Hail {}% (peak CAPE {} J/kg, peak gusts {} mph).{}{}{}",
-            target_day_label, target_day_label, ar_spc_cat, sig_str, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, diag_str, cities_str, refs_severe_note
+            target_day_label, target_day_label, ar_spc_cat, sig_str, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, diag_str, cities_str, refs_prose_note
         )
     };
 
@@ -10602,5 +10674,49 @@ mod tests {
             &format!("unidata-nexrad-level2/{}/KLZK/NOTSITE_123", today_str)
         )
         .is_err());
+    }
+
+    #[test]
+    fn live_radar_overlay_prevents_single_cell_overescalation_to_enhanced() {
+        // 1. Exact Dec 26, 2026 Texarkana low-CAPE cell (ProbTor=17%, ProbWind=37%, MESH=0.88", MAXLLAZ=17.0, CAPE=169):
+        //    Must stay Level 1/5 Marginal (tor=2%, wnd=5%, hail=5%), NEVER jump to Level 3/5 Enhanced (15% Tornado)!
+        let (tor, ts, wnd, ws, hail, hs) = compute_live_radar_overlay_floors(
+            169,
+            Some((17, 37, 25, 0.88, 17.0)),
+            Some((0.88, 12.0)),
+        );
+        assert_eq!(tor, 2, "Low-ProbTor/low-CAPE cell must cap at 2% Marginal tornado, not 15% Enhanced");
+        assert_eq!(ts, 0);
+        assert_eq!(wnd, 5);
+        assert_eq!(ws, 0);
+        assert_eq!(hail, 5, "Sub-severe 0.88\" MESH must cap at 5% Marginal hail, not 15% Slight");
+        assert_eq!(hs, 0);
+
+        // 2. Clear-air terrain clutter (CAPE=0, AzShear=21.0 near Van Buren): zero escalation!
+        let (tor0, _, wnd0, _, hail0, _) = compute_live_radar_overlay_floors(
+            0,
+            None,
+            Some((0.0, 21.0)),
+        );
+        assert_eq!((tor0, wnd0, hail0), (0, 0, 0));
+
+        // 3. Genuine strong tornadic supercell (ProbTor=70%, MAXLLAZ=10.5, MESH=1.25", CAPE=1200) DOES escalate cleanly:
+        let (tor_hi, ts_hi, _, _, hail_hi, _) = compute_live_radar_overlay_floors(
+            1200,
+            Some((70, 55, 60, 1.25, 10.5)),
+            Some((1.25, 13.0)),
+        );
+        assert_eq!(tor_hi, 10);
+        assert_eq!(ts_hi, 0);
+        assert_eq!(hail_hi, 15);
+
+        // 4. Violent tornado emergency cell (ProbTor=80%, MAXLLAZ=13.0, CAPE=1800) escalates to 15% Sig:
+        let (tor_sig, ts_sig, _, _, _, _) = compute_live_radar_overlay_floors(
+            1800,
+            Some((80, 75, 70, 1.80, 13.0)),
+            None,
+        );
+        assert_eq!(tor_sig, 15);
+        assert_eq!(ts_sig, 1);
     }
 }
