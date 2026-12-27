@@ -7341,15 +7341,210 @@ fn compute_live_radar_overlay_floors(
     (tor_p, tor_s, wnd_p, wnd_s, hail_p.min(60), hail_s)
 }
 
+fn parse_leading_number(raw: Option<&str>) -> f64 {
+    let s = match raw {
+        Some(v) => v,
+        None => return 0.0,
+    };
+    let mut buf = String::new();
+    let mut started = false;
+    let mut seen_dot = false;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            buf.push(ch);
+            started = true;
+        } else if ch == '.' && started && !seen_dot {
+            buf.push(ch);
+            seen_dot = true;
+        } else if started {
+            break;
+        }
+    }
+    buf.parse::<f64>().unwrap_or(0.0)
+}
+
+/// Maps an active NWS Tornado Warning or Severe Thunderstorm Warning (and its live hazard tags)
+/// to calibrated Day 1 25-mile probability floors so Day 1 numbers NEVER show `Tornado 0%` or `Hail 0%`
+/// right above an active NWS warning citing `Tornado Possible` or `1.00"` hail!
+/// Returns `(tor_pct, tor_sig, wnd_pct, wnd_sig, hail_pct, hail_sig)`.
+fn compute_live_nws_warning_floors(alert: &models::AlertItem) -> (u8, u8, u8, u8, u8, u8) {
+    let ev_lc = alert.event.to_ascii_lowercase();
+    let tor_tag = alert
+        .tornado_detection
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let dmg_tag = alert
+        .damage_threat
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let wind_mph = parse_leading_number(alert.max_wind_gust.as_deref());
+    let hail_in = parse_leading_number(alert.max_hail_size.as_deref());
+
+    let mut tor_p = 0u8;
+    let mut tor_s = 0u8;
+    let mut wnd_p = 0u8;
+    let mut wnd_s = 0u8;
+    let mut hail_p = 0u8;
+    let mut hail_s = 0u8;
+
+    if ev_lc == "tornado warning" {
+        if alert.is_emergency || alert.is_pds || dmg_tag.contains("CATASTROPHIC") {
+            tor_p = 10;
+            tor_s = 1;
+        } else if dmg_tag.contains("CONSIDERABLE") || tor_tag.contains("OBSERVED") {
+            tor_p = 10;
+        } else {
+            tor_p = 5;
+        }
+    } else if ev_lc == "severe thunderstorm warning" {
+        if dmg_tag.contains("DESTRUCTIVE") || wind_mph >= 80.0 {
+            wnd_p = 30;
+            wnd_s = 1;
+        } else if dmg_tag.contains("CONSIDERABLE") || wind_mph >= 70.0 {
+            wnd_p = 15;
+        } else {
+            wnd_p = 5;
+        }
+
+        if hail_in >= 2.0 {
+            hail_p = 30;
+            hail_s = 1;
+        } else if hail_in >= 1.5 {
+            hail_p = 15;
+        } else if hail_in >= 0.88 {
+            hail_p = 5;
+        }
+
+        if tor_tag.contains("POSSIBLE") || tor_tag.contains("RADAR") || tor_tag.contains("OBSERVED") {
+            tor_p = 2;
+        }
+    }
+
+    (tor_p, tor_s, wnd_p, wnd_s, hail_p, hail_s)
+}
+
+fn point_in_geojson_ring(lat: f64, lon: f64, ring: &[(f64, f64)]) -> bool {
+    if ring.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = ring.len() - 1;
+    for i in 0..ring.len() {
+        let (xi, yi) = ring[i]; // (lon, lat)
+        let (xj, yj) = ring[j];
+        let intersect = ((yi > lat) != (yj > lat))
+            && (lon < (xj - xi) * (lat - yi) / ((yj - yi) + 1e-12) + xi);
+        if intersect {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn point_near_alert_polygon(lat: f64, lon: f64, geom: &Value, radius_miles: f64) -> bool {
+    let gtype = geom.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let coords = match geom.get("coordinates") {
+        Some(c) => c,
+        None => return false,
+    };
+    let check_ring = |ring_val: &Value| -> bool {
+        let Some(arr) = ring_val.as_array() else {
+            return false;
+        };
+        let mut pts: Vec<(f64, f64)> = Vec::with_capacity(arr.len());
+        let mut sum_lat = 0.0;
+        let mut sum_lon = 0.0;
+        for pt in arr {
+            if let Some(pair) = pt.as_array() {
+                if pair.len() >= 2 {
+                    if let (Some(plon), Some(plat)) = (pair[0].as_f64(), pair[1].as_f64()) {
+                        if services::nws::haversine_miles(lat, lon, plat, plon) <= radius_miles {
+                            return true;
+                        }
+                        pts.push((plon, plat));
+                        sum_lat += plat;
+                        sum_lon += plon;
+                    }
+                }
+            }
+        }
+        if pts.is_empty() {
+            return false;
+        }
+        let n = pts.len() as f64;
+        if services::nws::haversine_miles(lat, lon, sum_lat / n, sum_lon / n) <= radius_miles {
+            return true;
+        }
+        point_in_geojson_ring(lat, lon, &pts)
+    };
+    match gtype {
+        "Polygon" => coords
+            .as_array()
+            .and_then(|rings| rings.first())
+            .map(check_ring)
+            .unwrap_or(false),
+        "MultiPolygon" => coords
+            .as_array()
+            .map(|polys| {
+                polys.iter().any(|poly| {
+                    poly.as_array()
+                        .and_then(|rings| rings.first())
+                        .map(check_ring)
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 /// Lightweight request-time Day 1 live storm-object overlay (hoisted ONCE per request, never 49×!)
-/// Fuses fresh 2-min ProbSevere v3, 10-min MRMS 1 km MESH/AzShear, and 5-min GOES-19 GLM/cooling
-/// with strict convective gating so clear-air AzShear clutter spikes NEVER trigger false tornado warnings,
-/// and ephemeral storm hotspots are NEVER frozen in the 1–3 hour Day 1 severe cache!
+/// Fuses fresh 2-min ProbSevere v3, 10-min MRMS 1 km MESH/AzShear, 5-min GOES-19 GLM/cooling,
+/// and active non-expired NWS Tornado / Severe Thunderstorm Warning polygons so Day 1 numbers stay
+/// 100% consistent with active NWS warnings (e.g., never `Tornado 0%` alongside `Tornado Possible`)
+/// while clear-air clutter NEVER triggers false alarms and ephemeral storm hotspots are NEVER frozen in cache!
 fn apply_live_day1_storm_overlay(state: &Arc<AppState>, resp: &mut SevereMapResponse) {
     let ps_snap = services::probsevere::get_cached_probsevere(&state.cache);
     let mrms_snap = services::s3_nwp::get_cached_mrms_severe(&state.cache);
     let goes_snap = services::goes::get_cached_goes(&state.cache);
-    if ps_snap.is_none() && mrms_snap.is_none() && goes_snap.is_none() {
+    let now_utc = Utc::now();
+    let alerts_payload = state.cache.get_fresh::<Value>("alerts:domain:v2").or_else(|| {
+        state.cache.get_stale::<Value>("alerts:domain:v2").filter(|v| {
+            v.get("fetched_at")
+                .and_then(|f| f.as_str())
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| (now_utc - dt.with_timezone(&Utc)).num_seconds() <= 600)
+                .unwrap_or(false)
+        })
+    });
+    let active_warnings: Vec<models::AlertItem> = alerts_payload
+        .and_then(|v| v.get("alerts").cloned())
+        .and_then(|a| serde_json::from_value::<Vec<models::AlertItem>>(a).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| {
+            let ev = a.event.to_ascii_lowercase();
+            if ev != "tornado warning" && ev != "severe thunderstorm warning" {
+                return false;
+            }
+            if a.geometry.is_none() {
+                return false;
+            }
+            // Reject any warning already past its exact NWS expiration timestamp
+            if let Some(ref exp) = a.expires {
+                if let Ok(exp_dt) = chrono::DateTime::parse_from_rfc3339(exp) {
+                    if exp_dt.with_timezone(&Utc) <= now_utc {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .collect();
+    if ps_snap.is_none() && mrms_snap.is_none() && goes_snap.is_none() && active_warnings.is_empty() {
         return;
     }
     let pre_ar_max_i = resp
@@ -7381,8 +7576,22 @@ fn apply_live_day1_storm_overlay(state: &Arc<AppState>, resp: &mut SevereMapResp
             .and_then(|mrms| mrms.sample_point(pt.lat, pt.lon))
             .map(|(mesh_in, az_e3, _pflag)| (mesh_in, az_e3));
 
-        let (tor_f, tor_sf, wnd_f, wnd_sf, hail_f, hail_sf) =
+        let (mut tor_f, mut tor_sf, mut wnd_f, mut wnd_sf, mut hail_f, mut hail_sf) =
             compute_live_radar_overlay_floors(pt.peak_cape_jkg, ps_cell, mrms_cell);
+
+        for warn in &active_warnings {
+            if let Some(ref geom) = warn.geometry {
+                if point_near_alert_polygon(pt.lat, pt.lon, geom, 25.0) {
+                    let (wt, wts, ww, wws, wh, whs) = compute_live_nws_warning_floors(warn);
+                    tor_f = tor_f.max(wt);
+                    tor_sf = tor_sf.max(wts);
+                    wnd_f = wnd_f.max(ww);
+                    wnd_sf = wnd_sf.max(wws);
+                    hail_f = hail_f.max(wh);
+                    hail_sf = hail_sf.max(whs);
+                }
+            }
+        }
         if tor_f > pt.tornado_prob_pct {
             pt.tornado_prob_pct = tor_f;
             changed = true;
@@ -10718,5 +10927,51 @@ mod tests {
         );
         assert_eq!(tor_sig, 15);
         assert_eq!(ts_sig, 1);
+
+        // 5. Active NWS Severe Thunderstorm Warning (Tornado Possible, 60 MPH, 1.00" hail) floors Day 1 cleanly:
+        let lafayette_poly = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[[-93.98, 33.05], [-94.03, 33.13], [-93.78, 33.29], [-93.67, 33.07], [-93.98, 33.05]]]
+        });
+        let svr_tor_pos = models::AlertItem {
+            id: "test-svr".into(),
+            event: "Severe Thunderstorm Warning".into(),
+            severity: "Severe".into(),
+            urgency: "Immediate".into(),
+            certainty: "Observed".into(),
+            category: "warning".into(),
+            headline: "Severe Thunderstorm Warning".into(),
+            area_desc: "Lafayette, AR; Miller, AR".into(),
+            description: String::new(),
+            instruction: None,
+            effective: None,
+            expires: None,
+            sender_name: "NWS Shreveport LA".into(),
+            local_match: false,
+            geometry: Some(lafayette_poly.clone()),
+            tornado_detection: Some("POSSIBLE".into()),
+            max_wind_gust: Some("60 MPH".into()),
+            max_hail_size: Some("1.00\"".into()),
+            storm_motion: None,
+            damage_threat: None,
+            is_pds: false,
+            is_emergency: false,
+            ugc_codes: vec!["ARC073".into(), "ARC091".into()],
+        };
+        assert_eq!(
+            compute_live_nws_warning_floors(&svr_tor_pos),
+            (2, 0, 5, 0, 5, 0),
+            "SVR with Tornado Possible + 60 MPH + 1.00\" hail must set 2% Tor / 5% Wind / 5% Hail (Level 1/5)"
+        );
+        assert!(point_near_alert_polygon(33.4418, -94.0477, &lafayette_poly, 25.0), "Texarkana is within 25 mi");
+        assert!(!point_near_alert_polygon(34.7465, -92.2896, &lafayette_poly, 25.0), "Little Rock is >120 mi away");
+
+        // 6. Active Tornado Warning floors: Radar Indicated -> 5%, PDS/Emergency -> 10% Sig
+        let mut tor_warn = svr_tor_pos.clone();
+        tor_warn.event = "Tornado Warning".into();
+        tor_warn.tornado_detection = Some("RADAR INDICATED".into());
+        assert_eq!(compute_live_nws_warning_floors(&tor_warn), (5, 0, 0, 0, 0, 0));
+        tor_warn.is_pds = true;
+        assert_eq!(compute_live_nws_warning_floors(&tor_warn), (10, 1, 0, 0, 0, 0));
     }
 }
