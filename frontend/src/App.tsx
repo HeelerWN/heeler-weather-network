@@ -364,7 +364,7 @@ export function App() {
   });
   const effectiveViewMode: ViewMode = isDesktopApp ? 'desktop' : viewMode;
 
-  // Tablet-only text size preference (Std 100%, A+ +12% default, A++ +20% desk/wall readable)
+  // Tablet-only text size preference (Std 100%, A+ +12% default, A++ +16% desk/wall readable)
   const [tabletTextSize, setTabletTextSize] = useState<'std' | 'md' | 'lg'>(() => {
     const saved = safeStorageGet('heeler_tablet_text_size');
     if (saved === 'std' || saved === 'md' || saved === 'lg') return saved;
@@ -1710,7 +1710,7 @@ export function App() {
     ? 'max-w-[440px]'
     : isTablet
     ? tabletTextSize === 'lg'
-      ? 'max-w-[980px]'
+      ? 'max-w-[950px]'
       : tabletTextSize === 'md'
       ? 'max-w-[920px]'
       : 'max-w-[880px]'
@@ -1904,7 +1904,7 @@ export function App() {
                       [
                         { id: 'std', label: 'Std', title: 'Standard text size (100%)' },
                         { id: 'md', label: 'A+', title: 'Larger tablet text (+12%)' },
-                        { id: 'lg', label: 'A++', title: 'Extra-large tablet text (+20%, desk/wall readable)' },
+                        { id: 'lg', label: 'A++', title: 'Extra-large tablet text (+16%, desk/wall readable)' },
                       ] as { id: 'std' | 'md' | 'lg'; label: string; title: string }[]
                     ).map((opt) => {
                       const active = tabletTextSize === opt.id;
