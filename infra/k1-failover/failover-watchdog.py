@@ -104,12 +104,15 @@ def unit_exists(unit: str) -> bool:
 
 
 def http_check(url: str, headers: dict[str, str] | None = None, timeout: int = 8) -> tuple[bool, int, str]:
-    req = urllib.request.Request(url, headers=headers or {}, method="GET")
+    req_hdrs = {"Accept-Encoding": "identity"}
+    if headers:
+        req_hdrs.update(headers)
+    req = urllib.request.Request(url, headers=req_hdrs, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             code = getattr(resp, "status", 200)
-            body = resp.read(512).decode("utf-8", errors="replace")
-            return (200 <= code < 300), code, body[:160]
+            body = resp.read(4096).decode("utf-8", errors="replace")
+            return (200 <= code < 300), code, body
     except urllib.error.HTTPError as he:
         return False, he.code, f"HTTP {he.code}"
     except Exception as e:
