@@ -76,7 +76,7 @@ rsync -az --timeout=30 -e "ssh $SSH_OPTS" \
 # 4. Sync pre-built frontend/dist so K1 always serves the latest web app without needing Node/pnpm
 if [[ -d "$LOCAL_REPO_DIR" ]]; then
   mkdir -p "$LOCAL_REPO_DIR/frontend/dist"
-  rsync -az --delete --timeout=30 -e "ssh $SSH_OPTS" \
+  rsync -azs --delete --timeout=30 -e "ssh $SSH_OPTS" \
     "$PRIMARY_SSH_TARGET:$PRIMARY_REPO_DIR/frontend/dist/" \
     "$LOCAL_REPO_DIR/frontend/dist/" || true
 fi
