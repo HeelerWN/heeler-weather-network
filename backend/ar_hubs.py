@@ -224,6 +224,21 @@ def http_get_range(
     raise RuntimeError(f"Range fetch failed on {url}: {last_err}")
 
 
+def http_get_text_bounded(
+    sess: requests.Session,
+    url: str,
+    timeout: int = 12,
+    retries: int = 2,
+    max_bytes: int = 4 * 1024 * 1024,
+) -> Optional[str]:
+    """Bounded streaming text fetch (e.g. GRIB2 .idx manifests) with transient-error retries."""
+    try:
+        raw = http_get_range(sess, url, byte_range=None, timeout=timeout, retries=retries, max_bytes=max_bytes)
+        return raw.decode("utf-8", errors="replace")
+    except Exception:
+        return None
+
+
 def decode_grib_message(
     raw_bytes: bytes,
     need_coords: bool = False,
@@ -565,8 +580,11 @@ def parallel_decode_grib_blobs(
 def decode_regular_latlon_hubs(blob: bytes) -> np.ndarray:
     """Decode a single regular lat/lon GRIB2 message (ECMWF IFS/AIFS 0.25°) and bilinearly sample all 49 AR hubs."""
     with _ECCODES_LOCK:
-        gid = eccodes.codes_new_from_message(blob)
+        gid = None
         try:
+            gid = eccodes.codes_new_from_message(blob)
+            if gid is None:
+                raise RuntimeError("ecCodes returned null GRIB handle")
             ni = int(eccodes.codes_get(gid, "Ni"))
             nj = int(eccodes.codes_get(gid, "Nj"))
             lat0 = float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees"))
@@ -591,7 +609,8 @@ def decode_regular_latlon_hubs(blob: bytes) -> np.ndarray:
                 vals[bad] = np.nan
             grid = vals.reshape((nj, ni))
         finally:
-            eccodes.codes_release(gid)
+            if gid is not None:
+                eccodes.codes_release(gid)
 
     out = np.empty(len(AR_HUBS), dtype=np.float64)
     for idx, (_hid, _name, lat, lon, _in_ar) in enumerate(AR_HUBS):

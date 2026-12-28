@@ -31,12 +31,14 @@ pub struct SpcPointRisk {
     pub hail_sig: u8,
 }
 
-/// Fetches official NOAA SPC Day 1, Day 2, or Day 3 Convective Outlook GeoJSON layers.
-pub async fn fetch_spc_outlook_day(
+/// Fetches official NOAA SPC Day 1, Day 2, or Day 3 Convective Outlook GeoJSON layers,
+/// merging any transiently failed layer from `stale` and reporting `all_ok = true` only when every expected layer succeeded.
+pub async fn fetch_spc_outlook_day_with_stale(
     client: &Client,
     user_agent: &str,
     day: u8,
-) -> Result<SpcBundle> {
+    stale: Option<&SpcBundle>,
+) -> Result<(SpcBundle, bool)> {
     rate_limit::check_or_err("spc")?;
     let empty = || json!({"type": "FeatureCollection", "features": []});
 
@@ -51,12 +53,16 @@ pub async fn fetch_spc_outlook_day(
             if r_cat.is_err() && r_torn.is_err() && r_wind.is_err() && r_hail.is_err() {
                 return Err(anyhow::anyhow!("All SPC Day 2 outlook feeds unavailable"));
             }
-            Ok(SpcBundle {
-                cat: r_cat.unwrap_or_else(|_| empty()),
-                torn: r_torn.unwrap_or_else(|_| empty()),
-                wind: r_wind.unwrap_or_else(|_| empty()),
-                hail: r_hail.unwrap_or_else(|_| empty()),
-            })
+            let all_ok = r_cat.is_ok() && r_torn.is_ok() && r_wind.is_ok() && r_hail.is_ok();
+            Ok((
+                SpcBundle {
+                    cat: r_cat.unwrap_or_else(|_| stale.map(|s| s.cat.clone()).unwrap_or_else(empty)),
+                    torn: r_torn.unwrap_or_else(|_| stale.map(|s| s.torn.clone()).unwrap_or_else(empty)),
+                    wind: r_wind.unwrap_or_else(|_| stale.map(|s| s.wind.clone()).unwrap_or_else(empty)),
+                    hail: r_hail.unwrap_or_else(|_| stale.map(|s| s.hail.clone()).unwrap_or_else(empty)),
+                },
+                all_ok,
+            ))
         }
         3 => {
             // Day 3 provides categorical + combined severe probabilistic outlook
@@ -67,13 +73,17 @@ pub async fn fetch_spc_outlook_day(
             if r_cat.is_err() && r_prob.is_err() {
                 return Err(anyhow::anyhow!("All SPC Day 3 outlook feeds unavailable"));
             }
-            let prob = r_prob.unwrap_or_else(|_| empty());
-            Ok(SpcBundle {
-                cat: r_cat.unwrap_or_else(|_| empty()),
-                torn: empty(),
-                wind: prob,
-                hail: empty(),
-            })
+            let all_ok = r_cat.is_ok() && r_prob.is_ok();
+            let prob = r_prob.unwrap_or_else(|_| stale.map(|s| s.wind.clone()).unwrap_or_else(empty));
+            Ok((
+                SpcBundle {
+                    cat: r_cat.unwrap_or_else(|_| stale.map(|s| s.cat.clone()).unwrap_or_else(empty)),
+                    torn: empty(),
+                    wind: prob,
+                    hail: empty(),
+                },
+                all_ok,
+            ))
         }
         _ => {
             let (r_cat, r_torn, r_wind, r_hail) = tokio::join!(
@@ -85,14 +95,27 @@ pub async fn fetch_spc_outlook_day(
             if r_cat.is_err() && r_torn.is_err() && r_wind.is_err() && r_hail.is_err() {
                 return Err(anyhow::anyhow!("All SPC Day 1 outlook feeds unavailable"));
             }
-            Ok(SpcBundle {
-                cat: r_cat.unwrap_or_else(|_| empty()),
-                torn: r_torn.unwrap_or_else(|_| empty()),
-                wind: r_wind.unwrap_or_else(|_| empty()),
-                hail: r_hail.unwrap_or_else(|_| empty()),
-            })
+            let all_ok = r_cat.is_ok() && r_torn.is_ok() && r_wind.is_ok() && r_hail.is_ok();
+            Ok((
+                SpcBundle {
+                    cat: r_cat.unwrap_or_else(|_| stale.map(|s| s.cat.clone()).unwrap_or_else(empty)),
+                    torn: r_torn.unwrap_or_else(|_| stale.map(|s| s.torn.clone()).unwrap_or_else(empty)),
+                    wind: r_wind.unwrap_or_else(|_| stale.map(|s| s.wind.clone()).unwrap_or_else(empty)),
+                    hail: r_hail.unwrap_or_else(|_| stale.map(|s| s.hail.clone()).unwrap_or_else(empty)),
+                },
+                all_ok,
+            ))
         }
     }
+}
+
+#[allow(dead_code)]
+pub async fn fetch_spc_outlook_day(
+    client: &Client,
+    user_agent: &str,
+    day: u8,
+) -> Result<SpcBundle> {
+    Ok(fetch_spc_outlook_day_with_stale(client, user_agent, day, None).await?.0)
 }
 
 fn parse_spc_latlon_polygon(text: &str) -> Option<(Value, bool)> {
@@ -613,18 +636,27 @@ pub async fn fetch_spc_fire_weather(
     })
 }
 
-async fn fetch_json_or_empty(client: &Client, user_agent: &str, url: &str) -> Result<Value> {
-    rate_limit::check_or_err("spc")?;
+async fn fetch_json_for_bucket(
+    client: &Client,
+    user_agent: &str,
+    url: &str,
+    bucket: &str,
+) -> Result<Value> {
+    rate_limit::check_or_err(bucket)?;
     let resp = client
         .get(url)
         .header("User-Agent", user_agent)
         .send()
         .await?;
-    let val: Value = rate_limit::check_response("spc", resp, 300, 3600)?
+    let val: Value = rate_limit::check_response(bucket, resp, 300, 3600)?
         .error_for_status()?
         .json()
         .await?;
     Ok(val)
+}
+
+async fn fetch_json_or_empty(client: &Client, user_agent: &str, url: &str) -> Result<Value> {
+    fetch_json_for_bucket(client, user_agent, url, "spc").await
 }
 
 pub fn evaluate_point(bundle: &SpcBundle, lat: f64, lon: f64) -> SpcPointRisk {
@@ -952,7 +984,7 @@ async fn fetch_single_spc_extended_day(
         "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/SPC_wx_outlks/MapServer/{}/query?where=1%3D1&outFields=*&f=geojson",
         mapserver_layer
     );
-    if let Ok(raw) = fetch_json_or_empty(client, user_agent, &ms_url).await {
+    if let Ok(raw) = fetch_json_for_bucket(client, user_agent, &ms_url, "noaa_mapservices").await {
         if raw.get("features").is_some() {
             let (status, max_prob_pct, geojson) = parse_spc_extended_geojson(&raw, now_utc);
             return SpcExtendedDayRaw {

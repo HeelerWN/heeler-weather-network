@@ -1,6 +1,6 @@
 [Unit]
 Description=Heeler Weather Network — Automated Multi-Horizon ML Model Updater (%i)
-After=network-online.target heeler-weather.service
+After=default.target heeler-weather.service
 RequiresMountsFor=/mnt/heeler-data
 
 [Service]

@@ -27,7 +27,7 @@ if [[ -z "$TOKEN" || ${#TOKEN} -lt 40 ]]; then
   echo "ERROR: Token does not look like a valid Cloudflare Tunnel token (expected eyJ...)." >&2
   exit 1
 fi
-if ! python3 -c 'import base64,json,sys; t=sys.stdin.read().strip(); pad="="*((4-len(t)%4)%4); d=json.loads(base64.b64decode(t+pad)); assert all(k in d for k in ("a","t","s"))' <<<"$TOKEN" 2>/dev/null; then
+if ! python3 -c 'import base64,json,sys; t=sys.stdin.read().strip().replace("+","-").replace("/","_"); pad="="*((4-len(t)%4)%4); d=json.loads(base64.urlsafe_b64decode(t+pad)); assert isinstance(d,dict) and all(k in d for k in ("a","t","s"))' <<<"$TOKEN" 2>/dev/null; then
   echo "ERROR: Cloudflare Tunnel token failed Base64/JSON structure validation (expected {\"a\",\"t\",\"s\"})." >&2
   exit 1
 fi

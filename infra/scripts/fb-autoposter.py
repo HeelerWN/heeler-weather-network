@@ -399,10 +399,13 @@ def save_state(state: dict[str, Any]) -> None:
         raise
 
 
-def http_get_json(url: str, timeout: int = 25) -> Any:
+def http_get_json(url: str, timeout: int = 25, max_bytes: int = 16 * 1024 * 1024) -> Any:
     req = urllib.request.Request(url, headers={"User-Agent": "HeelerFBPoster/1.0"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
+        raw = r.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"Response exceeded {max_bytes} bytes")
+    return json.loads(raw.decode("utf-8"))
 
 
 # ---------------------------------------------------------------------------
@@ -628,7 +631,10 @@ def call_local_meteorologist_ai(
             )
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                    raw_chat = resp.read(4 * 1024 * 1024 + 1)
+                    if len(raw_chat) > 4 * 1024 * 1024:
+                        raise ValueError("Ollama chat response exceeded 4 MiB")
+                    data = json.loads(raw_chat.decode("utf-8"))
                     txt = (data.get("message", {}).get("content") or "").strip()
                     # Strip any leaked <think>...</think> reasoning blocks (including unclosed <think>)
                     txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL)
@@ -912,7 +918,10 @@ def _load_or_cache_osm_mosaic() -> Image.Image | None:
                     headers={"User-Agent": "HeelerWeatherNetwork-MapCache/1.0 (https://heelerwn.com)"},
                 )
                 with urllib.request.urlopen(req, timeout=10) as resp:
-                    tile = Image.open(io.BytesIO(resp.read())).convert("RGB")
+                    raw_tile = resp.read(2 * 1024 * 1024 + 1)
+                    if len(raw_tile) > 2 * 1024 * 1024:
+                        return None
+                    tile = Image.open(io.BytesIO(raw_tile)).convert("RGB")
                 mosaic.paste(tile, ((tx - _OSM_TX0) * 256, (ty - _OSM_TY0) * 256))
                 ok += 1
             except Exception:
@@ -2317,7 +2326,9 @@ def fetch_noaa_cpc_overlay(
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "HeelerFBPoster/1.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
+            raw = resp.read(8 * 1024 * 1024 + 1)
+        if len(raw) > 8 * 1024 * 1024:
+            raise ValueError("NOAA CPC overlay exceeded 8 MiB")
         img = Image.open(io.BytesIO(raw)).convert("RGBA")
         # Soften opacity so 75 Arkansas counties & city pills stay ultra-readable
         alpha = img.getchannel("A").point(lambda a: int(a * 0.42))
@@ -4547,7 +4558,10 @@ def _load_world_osm_basemap(box_w: int, box_h: int) -> tuple[Image.Image | None,
                     url = f"https://tile.openstreetmap.org/{z}/{tx}/{ty}.png"
                     req = urllib.request.Request(url, headers={"User-Agent": "HeelerWeatherNetwork/1.0 (+https://heelerwn.com)"})
                     with urllib.request.urlopen(req, timeout=10) as resp:
-                        tile = Image.open(io.BytesIO(resp.read())).convert("RGB")
+                        raw_tile = resp.read(2 * 1024 * 1024 + 1)
+                        if len(raw_tile) > 2 * 1024 * 1024:
+                            raise ValueError("OSM tile exceeded 2 MiB")
+                        tile = Image.open(io.BytesIO(raw_tile)).convert("RGB")
                     mosaic.paste(tile, (tx * 256, ty * 256))
                     ok += 1
             if ok == n_tiles * n_tiles:
@@ -8214,7 +8228,7 @@ def fb_verify_token(page_id: str, token: str, version: str = "v22.0") -> dict[st
         },
     )
     with urllib.request.urlopen(req, timeout=20) as r:
-        return json.loads(r.read().decode("utf-8"))
+        return json.loads(r.read(256 * 1024).decode("utf-8"))
 
 
 def _reconcile_recent_page_posts(cfg: dict[str, str], state: dict[str, Any], now_ct: dt.datetime, now_ts: float) -> None:
@@ -8227,7 +8241,6 @@ def _reconcile_recent_page_posts(cfg: dict[str, str], state: dict[str, Any], now
     ver = cfg.get("FB_GRAPH_VERSION", "v22.0").strip() or "v22.0"
     if not (page_id and token):
         return
-    state["last_graph_reconcile_ts"] = now_ts
     try:
         _validate_fb_target(page_id, ver)
         req = urllib.request.Request(
@@ -8239,16 +8252,34 @@ def _reconcile_recent_page_posts(cfg: dict[str, str], state: dict[str, Any], now
         items = body.get("data") if isinstance(body, dict) else []
         if not isinstance(items, list):
             return
-        known_ids = {str(rec.get("post_id") or "") for rec in (state.get("recent_posts") or []) if isinstance(rec, dict)}
+        state["last_graph_reconcile_ts"] = now_ts
+        recent = state.get("recent_posts") or []
+        known_ids = {str(rec.get("post_id") or "") for rec in recent if isinstance(rec, dict)}
+        known_fps: list[tuple[float, str]] = []
+        for rec in recent:
+            if not isinstance(rec, dict):
+                continue
+            hl = str(rec.get("headline") or "").strip().lower()
+            raw_ts = str(rec.get("ts") or "")
+            if hl and raw_ts:
+                try:
+                    known_fps.append((dt.datetime.fromisoformat(raw_ts).timestamp(), hl))
+                except Exception:
+                    pass
         today_str = now_ct.strftime("%Y-%m-%d")
         changed = False
-        for item in items:
+        # Iterate oldest-first so appended entries preserve chronological recent_posts ordering
+        for item in reversed(items):
             if not isinstance(item, dict):
                 continue
             pid = str(item.get("id") or "")
             raw_ct = str(item.get("created_time") or "")
             msg = str(item.get("message") or "")
             if not pid or pid in known_ids or not raw_ct:
+                continue
+            # Also match bare photo post IDs against "<page_id>_<post_id>"
+            bare_pid = pid.split("_", 1)[1] if "_" in pid else pid
+            if bare_pid in known_ids:
                 continue
             try:
                 # Graph API ISO timestamp (e.g. 2026-12-28T13:30:05+0000)
@@ -8261,17 +8292,50 @@ def _reconcile_recent_page_posts(cfg: dict[str, str], state: dict[str, Any], now
             post_ts = parsed_dt.timestamp()
             if (now_ts - post_ts) > 24 * 3600:
                 continue
+            headline = _extract_first_line(msg)
+            hl_low = headline.strip().lower()
+            if hl_low and any(abs(post_ts - k_ts) <= 90.0 and k_hl == hl_low for k_ts, k_hl in known_fps):
+                known_ids.add(pid)
+                continue
             post_ct = parsed_dt.astimezone(CT)
             low_m = msg.lower()
             kind = "external"
             if "heelerwn.com/severe" in low_m:
-                kind = "severe"
-                if post_ts > float(state.get("last_severe_ts") or 0):
-                    state["last_severe_ts"] = post_ts
+                is_overnight_sev = (
+                    "overnight severe" in low_m
+                    or "storms after dark" in low_m
+                    or (("overnight" in low_m or "after dark" in low_m or "before bed" in low_m) and 18 <= post_ct.hour <= 23)
+                )
+                if is_overnight_sev:
+                    kind = "overnight_severe"
+                    if post_ts > float(state.get("last_overnight_severe_ts") or 0):
+                        state["last_overnight_severe_ts"] = post_ts
+                        state["last_overnight_severe_date"] = post_ct.strftime("%Y-%m-%d")
+                else:
+                    kind = "severe"
+                    if post_ts > float(state.get("last_severe_ts") or 0):
+                        state["last_severe_ts"] = post_ts
+                    if post_ts > float(state.get("last_severe_external_ts") or 0):
+                        state["last_severe_external_ts"] = post_ts
+                        ext_rank = 2
+                        if "high risk" in low_m or "level 5" in low_m:
+                            ext_rank = 5
+                        elif "moderate risk" in low_m or "level 4" in low_m:
+                            ext_rank = 4
+                        elif "enhanced risk" in low_m or "level 3" in low_m:
+                            ext_rank = 3
+                        elif "slight risk" in low_m or "level 2" in low_m:
+                            ext_rank = 2
+                        elif "marginal risk" in low_m or "level 1" in low_m:
+                            ext_rank = 1
+                        state["last_severe_external_rank"] = ext_rank
             elif "heelerwn.com/space-weather" in low_m:
                 kind = "space"
                 if post_ts > float(state.get("last_space_ts") or 0):
                     state["last_space_ts"] = post_ts
+                if any(tok in low_m for tok in ("aurora", "northern lights", "geomagnetic", "kp ")):
+                    if post_ts > float(state.get("last_aurora_ts") or 0):
+                        state["last_aurora_ts"] = post_ts
             elif "heelerwn.com/long-range" in low_m:
                 kind = "longrange"
                 if post_ts > float(state.get("last_longrange_ts") or 0):
@@ -8284,7 +8348,23 @@ def _reconcile_recent_page_posts(cfg: dict[str, str], state: dict[str, Any], now
                 post_ct.strftime("%Y-%m-%d") == today_str
                 and 6 <= post_ct.hour <= 9
                 and "#arkansasweather" in low_m
-                and "warning" not in low_m
+                and not any(
+                    excl in low_m
+                    for excl in (
+                        "#arkansassevereweather",
+                        "#arkansaswinter",
+                        "#arkansasweekend",
+                        "#santatracker",
+                        "tornado watch",
+                        "tornado warning",
+                        "severe thunderstorm watch",
+                        "severe thunderstorm warning",
+                        "flash flood warning",
+                        "blizzard warning",
+                        "ice storm warning",
+                        "winter storm warning",
+                    )
+                )
             ):
                 kind = "morning"
                 state["last_morning_date"] = today_str
@@ -8295,14 +8375,18 @@ def _reconcile_recent_page_posts(cfg: dict[str, str], state: dict[str, Any], now
                     "kind": kind,
                     "post_id": pid,
                     "ts": post_ct.isoformat(),
-                    "headline": _extract_first_line(msg),
+                    "headline": headline,
                     "preview": msg[:180],
                 }
             )
             known_ids.add(pid)
+            if hl_low:
+                known_fps.append((post_ts, hl_low))
             changed = True
         if changed:
-            save_state(state)
+            state["recent_posts"] = (state.get("recent_posts") or [])[-30:]
+        # Always persist last_graph_reconcile_ts after a successful Graph poll so 5-min timers honor the 30-min cadence
+        save_state(state)
     except Exception:
         pass
 
@@ -8350,7 +8434,7 @@ def fb_publish_photo_post(
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            return json.loads(resp.read(256 * 1024).decode("utf-8"))
     except urllib.error.HTTPError as err:
         raw_err = err.read(4096).decode("utf-8", errors="replace")
         try:
@@ -8637,12 +8721,19 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
                 same_day_prev = prev_sig.startswith(f"{day_prefix}:")
                 same_sig = (coarse_sig == prev_sig) or (prev_sig == sig_base)
                 sig_upgraded = coarse_sig.endswith(":s1") and prev_sig == f"{sig_base}:s0"
-                # Scope rank upgrade cleanly to the same target day (or any brand-new higher-tier day!)
-                rank_upgraded = (
-                    (rank > int(state.get("last_severe_rank", 0)))
-                    if same_day_prev
-                    else (rank >= 2 and not same_sig)
-                )
+                # Scope rank upgrade cleanly to the same target day (or any brand-new higher-tier day!),
+                # while respecting peer-reconciled cooldown after K1 failback unless tier strictly increased.
+                ext_severe_ts = float(state.get("last_severe_external_ts") or 0)
+                last_severe_ts = float(state.get("last_severe_ts") or 0)
+                if ext_severe_ts > 0 and ext_severe_ts >= last_severe_ts - 1.0 and elapsed < min_cd:
+                    rank_upgraded = rank > int(state.get("last_severe_external_rank") or 2)
+                    sig_upgraded = False
+                else:
+                    rank_upgraded = (
+                        (rank > int(state.get("last_severe_rank", 0)))
+                        if same_day_prev
+                        else (rank >= 2 and not same_sig)
+                    )
                 upgraded_any = rank_upgraded or sig_upgraded
 
                 target_d_iso = (_active_convective_base_date()).isoformat()
@@ -8844,7 +8935,8 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
             cand_sp = evaluate_space_event_candidate(state, now_ct, force_preview=False)
             if cand_sp is not None:
                 since_any_sp = now_ts - _last_non_alert_post_ts(state)
-                space_spacing_ok = bool(cand_sp.get("urgent")) or since_any_sp >= 2 * 3600
+                since_space = now_ts - float(state.get("last_space_ts") or 0)
+                space_spacing_ok = bool(cand_sp.get("urgent")) or (since_any_sp >= 2 * 3600 and since_space >= 6 * 3600)
                 if space_spacing_ok:
                     res_sp = build_space_event_post(state=state, force_preview=False, precomputed=cand_sp)
                     if res_sp is not None:

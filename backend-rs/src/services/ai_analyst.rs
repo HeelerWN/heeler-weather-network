@@ -1509,23 +1509,31 @@ pub fn verify_grounded_severe_prose(
     // (filtering out raw REFS reflectivity/updraft & GOES cloud-cover diagnostic percentages).
     let mut facts_pcts = [false; 101];
     if let Some(f) = facts {
-        for seg in f.split(['\n', ';']) {
-            let slc = seg.to_ascii_lowercase();
-            let is_diag_only = (slc.contains("refs")
-                || slc.contains("goes-19")
-                || slc.contains("goes ")
-                || slc.contains("cloud cover")
-                || slc.contains("50 dbz")
-                || slc.contains("updraft")
-                || slc.contains("uh>=")
-                || slc.contains("cape"))
-                && !slc.contains("probsevere")
-                && !slc.contains("tornado")
-                && !slc.contains("wind")
-                && !slc.contains("hail");
-            if !is_diag_only {
-                for p in extract_percentages(seg) {
-                    facts_pcts[p as usize] = true;
+        for line in f.lines() {
+            let line_trim = line.trim_start();
+            // Unconditionally exclude `[DIAG]` lines (REFS/GOES/Nowcast/HRRR/ECMWF diagnostics)
+            // even when their prose mentions "wind" or "hail" cores!
+            if line_trim.len() >= 6 && line_trim[..6].eq_ignore_ascii_case("[diag]") {
+                continue;
+            }
+            for seg in line_trim.split(';') {
+                let slc = seg.to_ascii_lowercase();
+                let is_diag_only = (slc.contains("refs")
+                    || slc.contains("goes-19")
+                    || slc.contains("goes ")
+                    || slc.contains("cloud cover")
+                    || slc.contains("50 dbz")
+                    || slc.contains("updraft")
+                    || slc.contains("uh>=")
+                    || slc.contains("cape"))
+                    && !slc.contains("probsevere")
+                    && !slc.contains("tornado")
+                    && !slc.contains("wind")
+                    && !slc.contains("hail");
+                if !is_diag_only {
+                    for p in extract_percentages(seg) {
+                        facts_pcts[p as usize] = true;
+                    }
                 }
             }
         }
@@ -1588,40 +1596,55 @@ pub fn verify_grounded_severe_prose_hazards(
                 }
                 false
             };
-            // Reject affirmative tornado threat phrases when tornado probability is 0%
-            for phrase in [
-                "tornado risk",
-                "tornado potential",
-                "tornado threat",
-                "isolated tornado",
-                "isolated tornadoes",
-                "brief tornado",
-                "spin-up tornado",
-                "tornadoes possible",
-                "tornado possible",
-            ] {
-                if lc.contains(phrase) {
-                    let negated = lc.contains(&format!("no {}", phrase))
-                        || lc.contains(&format!("zero {}", phrase))
-                        || lc.contains(&format!("minimal {}", phrase))
-                        || has_exact_zero_before(&lc, &format!("0% {}", phrase));
-                    if !negated {
-                        return false;
+            // Evaluate tornado grounding strictly PER SENTENCE so a negation in sentence 2
+            // can never excuse an affirmative tornado claim in sentence 1, and natural negated
+            // sentences like "30% wind risk with no tornado threat" pass cleanly.
+            let tor_negated_in_sent = |sent: &str| -> bool {
+                sent.contains("no tornado")
+                    || sent.contains("zero tornado")
+                    || sent.contains("without a tornado")
+                    || sent.contains("without tornado")
+                    || sent.contains("not expecting tornado")
+                    || sent.contains("not expecting a tornado")
+                    || sent.contains("tornado 0%")
+                    || sent.contains("tornado: 0%")
+                    || has_exact_zero_before(sent, "0% tornado")
+            };
+            for sent in lc.split(['.', '!', '?', ';']) {
+                if !sent.contains("tornado") && !sent.contains("tornadic") {
+                    continue;
+                }
+                for phrase in [
+                    "tornado risk",
+                    "tornado potential",
+                    "tornado threat",
+                    "isolated tornado",
+                    "isolated tornadoes",
+                    "brief tornado",
+                    "spin-up tornado",
+                    "weak tornado",
+                    "tornadoes possible",
+                    "tornado possible",
+                    "tornado could",
+                    "tornadoes could",
+                    "cannot rule out a tornado",
+                    "can't rule out a tornado",
+                    "tornadic",
+                ] {
+                    if sent.contains(phrase) {
+                        let locally_negated = sent.contains(&format!("no {}", phrase))
+                            || sent.contains(&format!("zero {}", phrase))
+                            || sent.contains(&format!("without {}", phrase))
+                            || sent.contains(&format!("not {}", phrase))
+                            || has_exact_zero_before(sent, &format!("0% {}", phrase));
+                        if !locally_negated {
+                            return false;
+                        }
                     }
                 }
-            }
-            // Reject any nonzero percentage placed in a tornado sentence unless explicitly paired with exact 0% tornado
-            for sent in lc.split(['.', '!', '?', ';']) {
-                if sent.contains("tornado") {
-                    for pct in extract_percentages(sent) {
-                        if pct > 0 {
-                            let has_zero_tor = has_exact_zero_before(sent, "0% tornado")
-                                || sent.contains("tornado 0%")
-                                || sent.contains("tornado: 0%");
-                            if !has_zero_tor {
-                                return false;
-                            }
-                        }
+                for pct in extract_percentages(sent) {
+                    if pct > 0 && !tor_negated_in_sent(sent) {
+                        return false;
                     }
                 }
             }
@@ -1939,7 +1962,7 @@ mod tests {
 
     #[test]
     fn severe_per_hazard_grounding_blocks_zero_pct_tornado_and_raw_refs_pcts() {
-        let facts = "Arkansas Day 1: SPC SLGT, Heeler Tornado 0%, Wind 30%, Hail 15%.\nLIVE 3KM REFS: UH>=25 65%, lightning 85%.\nGOES-19: cloud cover 90%.";
+        let facts = "Arkansas Day 1: SPC SLGT, Heeler Tornado 0%, Wind 30%, Hail 15%.\n[DIAG] Native 3km NOAA REFS: 65% of members exceed 25 m²/s² UH, heavy storm/hail cores 85%, low-level wind shear 70%.\n[DIAG] GOES-19: clouds covering ~90% of domain.";
         // Wind/Hail 30% day with 0% tornado MUST reject affirmative tornado percentage or tornado threat prose
         assert!(!verify_grounded_severe_prose_hazards(
             "Damaging winds (30%) and a 20% tornado risk are possible across central Arkansas tonight.",
@@ -1959,9 +1982,9 @@ mod tests {
             false,
             Some(facts),
         ));
-        // Explicitly noting 0% / no tornado threat on a 30% wind day MUST pass
-        assert!(verify_grounded_severe_prose_hazards(
-            "A Slight Risk brings a 30% damaging wind risk and 15% hail chance across Arkansas with no tornado threat (0% tornado).",
+        // Minimal/alternate affirmative phrasings & split-sentence negation bypass MUST be rejected
+        assert!(!verify_grounded_severe_prose_hazards(
+            "A minimal tornado risk lingers alongside 30% damaging winds across Arkansas.",
             0,
             30,
             15,
@@ -1969,7 +1992,26 @@ mod tests {
             false,
             Some(facts),
         ));
-        // Raw REFS/GOES diagnostic percentages (85%, 90%) MUST NOT whitelist arbitrary severe % claims
+        assert!(!verify_grounded_severe_prose_hazards(
+            "A tornado threat develops near Little Rock. Overall, there is no tornado threat later tonight.",
+            0,
+            30,
+            15,
+            "SLGT",
+            false,
+            Some(facts),
+        ));
+        // Explicitly negated tornado alongside 30% wind & 15% hail MUST pass cleanly (even without repeating "0%")
+        assert!(verify_grounded_severe_prose_hazards(
+            "A Slight Risk brings a 30% damaging wind risk and 15% hail chance across Arkansas with no tornado threat.",
+            0,
+            30,
+            15,
+            "SLGT",
+            false,
+            Some(facts),
+        ));
+        // [DIAG] lines (even mentioning "hail"/"wind") MUST NOT whitelist 85% / 70% / 90%
         assert!(!verify_grounded_severe_prose_hazards(
             "Arkansas faces an 85% severe hail probability across the state this evening.",
             0,

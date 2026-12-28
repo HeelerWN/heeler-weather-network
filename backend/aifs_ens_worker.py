@@ -29,6 +29,7 @@ from ar_hubs import (
     AR_HUBS,
     finite_or_none,
     http_get_range,
+    http_get_text_bounded,
     make_session,
     parallel_decode_regular_grid_blobs,
 )
@@ -124,20 +125,11 @@ def main() -> None:
         for kind, num_filter in (("cf", None), ("pf", pf_set)):
             idx_url = f"{prefix}/{stamp}-{step}h-enfo-{kind}.index"
             grib_url = f"{prefix}/{stamp}-{step}h-enfo-{kind}.grib2"
-            for attempt in range(3):
-                try:
-                    r = sess.get(idx_url, timeout=12)
-                    if r.status_code == 200:
-                        for pm, num, rng in parse_aifs_ens_index(r.text, w_params, num_filter):
-                            mem_id = "0" if kind == "cf" else num
-                            jobs_local.append((step, pm, mem_id, grib_url, rng))
-                        break
-                    if r.status_code in (429, 500, 502, 503, 504):
-                        time.sleep(0.4 * (2 ** attempt))
-                        continue
-                    break
-                except Exception:
-                    time.sleep(0.3 * (2 ** attempt))
+            txt = http_get_text_bounded(sess, idx_url, timeout=12, retries=2)
+            if txt is not None:
+                for pm, num, rng in parse_aifs_ens_index(txt, w_params, num_filter):
+                    mem_id = "0" if kind == "cf" else num
+                    jobs_local.append((step, pm, mem_id, grib_url, rng))
         return jobs_local
 
     all_jobs: List[Tuple[int, str, str, str, Tuple[int, int]]] = []

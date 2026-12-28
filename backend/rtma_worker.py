@@ -35,6 +35,7 @@ from ar_hubs import (
     decode_grib_message,
     finite_or_none,
     http_get_range,
+    http_get_text_bounded,
     make_session,
     parse_idx,
     write_ar_raster_bundle,
@@ -51,12 +52,9 @@ def discover_latest_rtma(sess) -> Tuple[dt.datetime, str, list]:
         ymd = t.strftime("%Y%m%d")
         hh = t.strftime("%H")
         grib_url = f"{S3_BASE}/rtma2p5.{ymd}/rtma2p5.t{hh}z.2dvaranl_ndfd.grb2_wexp"
-        try:
-            r = sess.get(f"{grib_url}.idx", timeout=10)
-            if r.status_code == 200 and "TMP:2 m above ground" in r.text:
-                return t, grib_url, parse_idx(r.text)
-        except Exception:
-            continue
+        txt = http_get_text_bounded(sess, f"{grib_url}.idx", timeout=10, retries=2)
+        if txt is not None and "TMP:2 m above ground" in txt:
+            return t, grib_url, parse_idx(txt)
     raise RuntimeError("No recent NOAA RTMA 2.5km analysis found on AWS S3")
 
 

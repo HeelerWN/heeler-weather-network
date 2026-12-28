@@ -24,7 +24,14 @@ while [[ $# -gt 0 ]]; do
     --include-training-full) MODE="full"; shift ;;
     --skip-configs) CONFIG_MODE="skip"; shift ;;
     --plaintext-configs) CONFIG_MODE="plaintext"; shift ;;
-    --ssh-key) SSH_KEY_FILE="${2:-}"; shift 2 ;;
+    --ssh-key)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "ERROR: --ssh-key requires a key file path." >&2
+        exit 1
+      fi
+      SSH_KEY_FILE="$2"
+      shift 2
+      ;;
     -h|--help)
       sed -n '3,17p' "$0"
       exit 0
@@ -125,9 +132,9 @@ ssh "${SSH_OPTS[@]}" "$PRIMARY_SSH_TARGET" "rm -f '$REMOTE_TMP_DB'" 2>/dev/null 
 REMOTE_TMP_DB=""
 
 # -L dereferences symlinks (ml_mos_arkansas.json, DEM, GeoJSONs, playbooks) so the DR backup holds real files.
-# Exclude vapid_keys.json from plaintext data dir when CONFIG_MODE=encrypted (archived inside AES-256 vault below).
+# Exclude vapid_keys.json from plaintext data dir when CONFIG_MODE is encrypted or skip
 DATA_EXTRA_EXCLUDES=()
-if [[ "$CONFIG_MODE" == "encrypted" ]]; then
+if [[ "$CONFIG_MODE" == "encrypted" || "$CONFIG_MODE" == "skip" ]]; then
   DATA_EXTRA_EXCLUDES+=(--exclude='vapid_keys.json')
 fi
 rsync -aLz --timeout=60 -e "$RSYNC_SSH" \
@@ -176,8 +183,10 @@ elif [[ "$CONFIG_MODE" == "encrypted" ]]; then
     mkdir -p "$TMP_CFG_STAGE/heeler-weather" "$TMP_CFG_STAGE/systemd-user"
     rsync -az --timeout=30 -e "$RSYNC_SSH" \
       "$PRIMARY_SSH_TARGET:~/.config/heeler-weather/" "$TMP_CFG_STAGE/heeler-weather/"
-    rsync -az --timeout=30 -e "$RSYNC_SSH" \
-      "$PRIMARY_SSH_TARGET:$PRIMARY_DATA_DIR/vapid_keys.json" "$TMP_CFG_STAGE/vapid_keys.json" 2>/dev/null || true
+    if ssh "${SSH_OPTS[@]}" "$PRIMARY_SSH_TARGET" "test -f '$PRIMARY_DATA_DIR/vapid_keys.json'" 2>/dev/null; then
+      rsync -az --timeout=30 -e "$RSYNC_SSH" \
+        "$PRIMARY_SSH_TARGET:$PRIMARY_DATA_DIR/vapid_keys.json" "$TMP_CFG_STAGE/vapid_keys.json"
+    fi
     rsync -az --timeout=30 -e "$RSYNC_SSH" \
       "$PRIMARY_SSH_TARGET:~/.config/systemd/user/" "$TMP_CFG_STAGE/systemd-user/"
     TMP_ENC_OUT="$BACKUP_ROOT/config.tar.gz.gpg.tmp"
@@ -199,8 +208,10 @@ elif [[ "$CONFIG_MODE" == "encrypted" ]]; then
     mkdir -p "$TMP_CFG_STAGE/heeler-weather" "$TMP_CFG_STAGE/systemd-user"
     rsync -az --timeout=30 -e "$RSYNC_SSH" \
       "$PRIMARY_SSH_TARGET:~/.config/heeler-weather/" "$TMP_CFG_STAGE/heeler-weather/"
-    rsync -az --timeout=30 -e "$RSYNC_SSH" \
-      "$PRIMARY_SSH_TARGET:$PRIMARY_DATA_DIR/vapid_keys.json" "$TMP_CFG_STAGE/vapid_keys.json" 2>/dev/null || true
+    if ssh "${SSH_OPTS[@]}" "$PRIMARY_SSH_TARGET" "test -f '$PRIMARY_DATA_DIR/vapid_keys.json'" 2>/dev/null; then
+      rsync -az --timeout=30 -e "$RSYNC_SSH" \
+        "$PRIMARY_SSH_TARGET:$PRIMARY_DATA_DIR/vapid_keys.json" "$TMP_CFG_STAGE/vapid_keys.json"
+    fi
     rsync -az --timeout=30 -e "$RSYNC_SSH" \
       "$PRIMARY_SSH_TARGET:~/.config/systemd/user/" "$TMP_CFG_STAGE/systemd-user/"
     TMP_ENC_OUT="$BACKUP_ROOT/config.tar.gz.enc.tmp"

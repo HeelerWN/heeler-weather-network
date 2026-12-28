@@ -28,6 +28,7 @@ from ar_hubs import (
     AR_HUBS,
     finite_or_none,
     http_get_range,
+    http_get_text_bounded,
     make_session,
     parallel_decode_regular_grid_blobs,
 )
@@ -115,24 +116,16 @@ def main() -> None:
 
     def _fetch_sfc_idx(step: int):
         grib_url = f"{prefix}/aigfs.t{hh}z.sfc.f{step:03d}.grib2"
-        idx_url = grib_url + ".idx"
-        try:
-            r = sess.get(idx_url, timeout=10)
-            if r.status_code == 200:
-                return step, grib_url, parse_wgrib2_idx(r.text, sfc_matchers)
-        except Exception:
-            pass
+        txt = http_get_text_bounded(sess, grib_url + ".idx", timeout=10, retries=2)
+        if txt is not None:
+            return step, grib_url, parse_wgrib2_idx(txt, sfc_matchers)
         return step, grib_url, {}
 
     def _fetch_pres_idx(step: int):
         grib_url = f"{prefix}/aigfs.t{hh}z.pres.f{step:03d}.grib2"
-        idx_url = grib_url + ".idx"
-        try:
-            r = sess.get(idx_url, timeout=10)
-            if r.status_code == 200:
-                return step, grib_url, parse_wgrib2_idx(r.text, pres_matchers)
-        except Exception:
-            pass
+        txt = http_get_text_bounded(sess, grib_url + ".idx", timeout=10, retries=2)
+        if txt is not None:
+            return step, grib_url, parse_wgrib2_idx(txt, pres_matchers)
         return step, grib_url, {}
 
     jobs: List[Tuple[int, str, str, Tuple[int, Optional[int]]]] = []

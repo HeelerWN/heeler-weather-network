@@ -1114,7 +1114,7 @@ function spcLevelMeta(cat: string): { rank: number; short: string; label: string
     case 'MRGL':
       return { rank: 2, short: '1/5 Marginal', label: 'Level 1/5 — Marginal', color: '#22c55e', badgeCls: 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/40' };
     case 'TSTM':
-      return { rank: 1, short: 'General Thunder', label: 'General Thunderstorms', color: '#38bdf8', badgeCls: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35' };
+      return { rank: 1, short: 'General Thunder', label: 'General Thunderstorms', color: '#4ade80', badgeCls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35' };
     default:
       return { rank: 0, short: '0/5 None', label: 'Level 0/5 — None', color: '#64748b', badgeCls: 'bg-slate-500/15 text-slate-600 dark:text-slate-300 border-slate-500/30' };
   }
@@ -2761,7 +2761,7 @@ export function SeverePage({
                     onClick={() => setShowAllExtCities((v) => !v)}
                     className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 hover:border-sky-500 transition cursor-pointer"
                   >
-                    {showAllExtCities ? 'Show 14-City Sample' : `Show All ${allAr.length} Cities`}
+                    {showAllExtCities ? `Show ${EXTENDED_CITY_SAMPLE_IDS.size}-City Sample` : `Show All ${allAr.length} Cities`}
                   </button>
                 </div>
               </div>

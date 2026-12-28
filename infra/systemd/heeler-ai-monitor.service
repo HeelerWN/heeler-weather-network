@@ -1,6 +1,6 @@
 [Unit]
 Description=Heeler Weather Network — Private AI & System Monitor (127.0.0.1:8787)
-After=network-online.target ollama.service heeler-weather.service
+After=default.target ollama.service heeler-weather.service
 RequiresMountsFor=/mnt/heeler-data
 
 [Service]
@@ -12,6 +12,9 @@ Environment=HEELER_MONITOR_CF_HOSTS=monitor.heelerwn.com,monitor-origin.heelerwn
 Environment="HEELER_DATA_DIR=/mnt/heeler-data/heeler-weather/data"
 Restart=always
 RestartSec=3
+RestartSteps=5
+RestartMaxDelaySec=60
+TimeoutStopSec=15
 NoNewPrivileges=true
 UMask=0077
 RestrictSUIDSGID=yes

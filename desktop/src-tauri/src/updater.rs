@@ -34,23 +34,25 @@ pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32, bool)> {
     if cleaned.is_empty() || cleaned.len() > 48 {
         return None;
     }
-    let (core_plus, has_pre) = match cleaned.split_once('-') {
-        Some((c, pre)) => {
-            if pre.is_empty() || !pre.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '+')) {
-                return None;
-            }
-            (c, true)
-        }
-        None => (cleaned, false),
-    };
-    let core = match core_plus.split_once('+') {
+    // SemVer 2.0.0: strip and validate +build metadata BEFORE splitting -prerelease
+    // so valid stable tags like "1.4.3+build-1" are never misclassified as prereleases.
+    let core_pre = match cleaned.split_once('+') {
         Some((c, bld)) => {
             if bld.is_empty() || !bld.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-')) {
                 return None;
             }
             c
         }
-        None => core_plus,
+        None => cleaned,
+    };
+    let (core, has_pre) = match core_pre.split_once('-') {
+        Some((c, pre)) => {
+            if pre.is_empty() || !pre.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-')) {
+                return None;
+            }
+            (c, true)
+        }
+        None => (core_pre, false),
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
@@ -421,9 +423,11 @@ mod tests {
         assert!(!is_newer_version("v2.0.0-beta.1", "1.0.5"));
         assert!(!is_newer_version("1.0.6-rc1", "1.0.5"));
         assert!(!is_newer_version("1.0.6;evil", "1.0.5"));
-        // Valid SemVer build metadata parses cleanly to canonical (major, minor, patch, false)
+        // Valid SemVer build metadata (including hyphenated build IDs) parses cleanly as stable
         assert_eq!(parse_semver("1.0.6+build.5"), Some((1, 0, 6, false)));
+        assert_eq!(parse_semver("1.4.3+build-1"), Some((1, 4, 3, false)));
         assert!(is_newer_version("1.0.6+build.5", "1.0.5"));
+        assert!(is_newer_version("1.4.3+build-1", "1.4.2"));
     }
 
     #[test]

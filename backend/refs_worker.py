@@ -60,19 +60,33 @@ IMG_W = 360
 IMG_H = 300
 
 
-def http_get(url: str, byte_range: Optional[Tuple[int, Optional[int]]] = None, timeout: int = 18) -> bytes:
+def http_get(
+    url: str,
+    byte_range: Optional[Tuple[int, Optional[int]]] = None,
+    timeout: int = 18,
+    max_bytes: int = 16 * 1024 * 1024,
+) -> bytes:
     headers = {"Accept-Encoding": "identity"}
     if byte_range is not None:
         start, end = byte_range
         headers["Range"] = f"bytes={start}-{end}" if end is not None else f"bytes={start}-"
-    resp = _HTTP_SESSION.get(url, headers=headers, timeout=timeout, stream=(byte_range is not None))
+    resp = _HTTP_SESSION.get(url, headers=headers, timeout=timeout, stream=True)
     try:
         if byte_range is not None:
             if resp.status_code != 206:
                 raise RuntimeError(f"Expected HTTP 206 Partial Content for GRIB2 byte range, got {resp.status_code}")
         else:
             resp.raise_for_status()
-        return resp.content
+        chunks: List[bytes] = []
+        total = 0
+        for chunk in resp.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise RuntimeError(f"REFS response exceeded {max_bytes} byte safety cap")
+            chunks.append(chunk)
+        return b"".join(chunks)
     finally:
         resp.close()
 

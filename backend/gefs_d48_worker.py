@@ -28,7 +28,7 @@ import eccodes
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ar_hubs import AR_HUBS, SHM_TMP_DIR, http_get_range, make_session
+from ar_hubs import AR_HUBS, SHM_TMP_DIR, http_get_range, http_get_text_bounded, make_session
 
 S3_BASE = "https://noaa-gefs-pds.s3.amazonaws.com"
 MS_TO_KT = 1.94384
@@ -176,12 +176,14 @@ def main() -> None:
         u_m = f"{S3_BASE}/gefs.{ymd}/{hh}/atmos/pgrb2ap5/geavg.t{hh}z.pgrb2a.0p50.f{fh:03d}"
         u_s = f"{S3_BASE}/gefs.{ymd}/{hh}/atmos/pgrb2ap5/gespr.t{hh}z.pgrb2a.0p50.f{fh:03d}"
         u_p = f"{S3_BASE}/gefs.{ymd}/{hh}/atmos/pgrb2sp25/geavg.t{hh}z.pgrb2s.0p25.f{fh:03d}"
-        r_m, r_s, r_p = sess.get(u_m + ".idx", timeout=12), sess.get(u_s + ".idx", timeout=12), sess.get(u_p + ".idx", timeout=12)
-        if r_m.status_code != 200 or r_p.status_code != 200:
+        txt_m = http_get_text_bounded(sess, u_m + ".idx", timeout=12, retries=2)
+        txt_s = http_get_text_bounded(sess, u_s + ".idx", timeout=12, retries=2)
+        txt_p = http_get_text_bounded(sess, u_p + ".idx", timeout=12, retries=2)
+        if txt_m is None or txt_p is None:
             return []
-        mm = parse_idx_map(r_m.text, AP5_MEAN_WANTED)
-        ms = parse_idx_map(r_s.text, AP5_SPR_WANTED) if r_s.status_code == 200 else {}
-        mp_idx = parse_idx_map(r_p.text, SP25_MEAN_WANTED)
+        mm = parse_idx_map(txt_m, AP5_MEAN_WANTED)
+        ms = parse_idx_map(txt_s, AP5_SPR_WANTED) if txt_s is not None else {}
+        mp_idx = parse_idx_map(txt_p, SP25_MEAN_WANTED)
         return (
             [(ld, fh, u_m, k, rng, True) for k, rng in mm.items()]
             + [(ld, fh, u_s, k, rng, True) for k, rng in ms.items()]

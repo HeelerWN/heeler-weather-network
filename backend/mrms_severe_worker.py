@@ -51,6 +51,19 @@ MAX_GRIB_BYTES = 128 * 1024 * 1024
 NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
 
 
+def _read_bounded(resp, max_bytes: int, label: str = "MRMS response") -> bytes:
+    chunks = []
+    total = 0
+    for chunk in resp.iter_content(chunk_size=65536):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"{label} exceeds safety limit ({max_bytes} bytes)")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def find_latest_mrms_key(sess, product: str) -> Optional[str]:
     now_utc = dt.datetime.now(dt.timezone.utc)
     for d_off in (0, 1):
@@ -64,9 +77,10 @@ def find_latest_mrms_key(sess, product: str) -> Optional[str]:
             start_after = f"{prefix}MRMS_{product}_{ymd}-210000.grib2.gz"
         url = f"{S3_BASE}/?list-type=2&prefix={prefix}&start-after={start_after}&max-keys=400"
         try:
-            r = sess.get(url, timeout=10)
-            r.raise_for_status()
-            root = safe_parse_xml(r.content)
+            with sess.get(url, timeout=10, stream=True) as r:
+                r.raise_for_status()
+                raw_xml = _read_bounded(r, 4 * 1024 * 1024, "MRMS S3 XML")
+            root = safe_parse_xml(raw_xml)
             keys = sorted(
                 el.text for el in root.findall(".//s3:Contents/s3:Key", NS)
                 if el.text and el.text.endswith(".grib2.gz")
@@ -80,11 +94,10 @@ def find_latest_mrms_key(sess, product: str) -> Optional[str]:
 
 def download_and_decode_mrms_subgrid(sess, key: str) -> Optional[Tuple[np.ndarray, float, float, float, float]]:
     """Downloads a gzipped MRMS CONUS GRIB2 and slices strictly to Arkansas + 50-mile bbox."""
-    r = sess.get(f"{S3_BASE}/{key}", timeout=20)
-    r.raise_for_status()
-    if len(r.content) > MAX_GZ_BYTES:
-        raise ValueError("MRMS gz exceeds safety limit")
-    with gzip.GzipFile(fileobj=io.BytesIO(r.content)) as gz:
+    with sess.get(f"{S3_BASE}/{key}", timeout=20, stream=True) as r:
+        r.raise_for_status()
+        gz_raw = _read_bounded(r, MAX_GZ_BYTES, "MRMS gz")
+    with gzip.GzipFile(fileobj=io.BytesIO(gz_raw)) as gz:
         grib_bytes = gz.read(MAX_GRIB_BYTES + 1)
     if len(grib_bytes) > MAX_GRIB_BYTES:
         raise ValueError("Decompressed MRMS GRIB2 exceeds safety limit")
@@ -203,11 +216,9 @@ def _downsample_mrms_128(sub: np.ndarray, mode: str = "max") -> np.ndarray:
 
 
 def _download_mrms_gz(sess, key: str) -> bytes:
-    r = sess.get(f"{S3_BASE}/{key}", timeout=20)
-    r.raise_for_status()
-    if len(r.content) > MAX_GZ_BYTES:
-        raise ValueError("MRMS gz exceeds safety limit")
-    return r.content
+    with sess.get(f"{S3_BASE}/{key}", timeout=20, stream=True) as r:
+        r.raise_for_status()
+        return _read_bounded(r, MAX_GZ_BYTES, "MRMS gz")
 
 
 def main() -> None:

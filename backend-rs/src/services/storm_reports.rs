@@ -264,6 +264,7 @@ pub async fn fetch_arkansas_storm_reports(
 
         // Fetch up to 3 most recent LSR bulletins per WFO issued within the past 48 hours
         let mut fetched_for_wfo = 0usize;
+        let mut attempted_for_wfo = 0usize;
         for item in graph.iter().take(6) {
             if fetched_for_wfo >= 3 {
                 break;
@@ -287,6 +288,7 @@ pub async fn fetch_arkansas_storm_reports(
             if crate::services::rate_limit::check_or_err("nws").is_err() {
                 break;
             }
+            attempted_for_wfo += 1;
             if let Ok(pr) = client
                 .get(prod_url)
                 .header("User-Agent", user_agent)
@@ -319,6 +321,9 @@ pub async fn fetch_arkansas_storm_reports(
                     }
                 }
             }
+        }
+        if attempted_for_wfo > 0 && fetched_for_wfo == 0 {
+            wfo_ok_count = wfo_ok_count.saturating_sub(1);
         }
     }
 
@@ -371,14 +376,26 @@ pub async fn fetch_arkansas_storm_reports(
                                 let category = classify_event_category(&desc).to_string();
                                 let id = format!("mping_{}_{:.2}_{:.2}", obtime, lat, lon);
                                 if seen.insert(id.clone()) {
+                                    let (mp_loc, mp_county, mp_state) = if let Some(cty) =
+                                        crate::services::nws::resolve_ar_county_pip(lat, lon)
+                                    {
+                                        ("Arkansas".to_string(), cty, "AR".to_string())
+                                    } else {
+                                        let near = crate::config::nearest_location(lat, lon);
+                                        (
+                                            format!("Near {}, {}", near.name, near.state),
+                                            near.county.clone(),
+                                            near.state.clone(),
+                                        )
+                                    };
                                     reports.push(GroundStormReport {
                                         id,
                                         event: desc,
                                         category,
                                         magnitude: String::new(),
-                                        location: "Arkansas".into(),
-                                        county: String::new(),
-                                        state: "AR".into(),
+                                        location: mp_loc,
+                                        county: mp_county,
+                                        state: mp_state,
                                         lat: (lat * 100.0).round() / 100.0,
                                         lon: (lon * 100.0).round() / 100.0,
                                         time_label: obtime.get(11..16).unwrap_or("").to_string(),

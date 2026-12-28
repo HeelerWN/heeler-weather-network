@@ -1,6 +1,6 @@
 [Unit]
 Description=Heeler Weather Network (K1 Failover) — Rust API, Scheduler & Web App
-After=network-online.target ollama-k1.service
+After=default.target ollama-k1.service
 Wants=ollama-k1.service
 
 [Service]

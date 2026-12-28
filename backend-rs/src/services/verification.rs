@@ -139,7 +139,7 @@ async fn ingest_recent_ar_observations(
                 let pcp = r
                     .get("precip")
                     .and_then(|v| v.as_f64())
-                    .map(|p| if p < 0.0 { 0.0 } else { p });
+                    .filter(|p| p.is_finite() && *p >= 0.0);
                 if hi.is_some() || lo.is_some() {
                     cache.upsert_verification_observation(&icao, &obs_date, hi, lo, pcp);
                     count += 1;
@@ -1068,6 +1068,9 @@ async fn fetch_spc_dated_coords(
         format!("https://www.spc.noaa.gov/climo/reports/{}_rpts_{}.csv", yymmdd, kind),
     ];
     for url in urls {
+        if crate::services::rate_limit::check_or_err("spc").is_err() {
+            return None;
+        }
         if let Ok(resp) = client
             .get(&url)
             .header("User-Agent", user_agent)
@@ -1075,6 +1078,9 @@ async fn fetch_spc_dated_coords(
             .send()
             .await
         {
+            let Ok(resp) = crate::services::rate_limit::check_response("spc", resp, 300, 3600) else {
+                return None;
+            };
             if resp.status().is_success() {
                 if let Ok(text) = resp.text().await {
                     return Some(parse_spc_report_coords(&text));
@@ -1157,13 +1163,11 @@ pub async fn verify_yesterday_storms_and_qpe(
         fetch_spc_dated_coords(client, user_agent, &yymmdd, "hail"),
         fetch_mrms_24h_qpe_for_date(&yesterday_ct),
     );
-    // Do not finalize storm verification with synthetic 0 reports if all SPC CSV downloads failed
-    if torn_opt.is_none() && wind_opt.is_none() && hail_opt.is_none() {
+    // Require ALL THREE SPC CSV feeds (tornado, wind, hail) before permanently recording storm verification
+    // so a transient failure on one CSV never locks an active tornado outbreak as 0 reports!
+    let (Some(torn_pts), Some(wind_pts), Some(hail_pts)) = (torn_opt, wind_opt, hail_opt) else {
         return 0;
-    }
-    let torn_pts = torn_opt.unwrap_or_default();
-    let wind_pts = wind_opt.unwrap_or_default();
-    let hail_pts = hail_opt.unwrap_or_default();
+    };
 
     let mut verified = 0usize;
     for hub_id in VERIFICATION_HUB_IDS {

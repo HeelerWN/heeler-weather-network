@@ -334,7 +334,7 @@ export function AboutPage({
             Contributions help cover electricity, servers, and hosting.
           </p>
         </div>
-        {paypalButtonId ? (
+        {paypalButtonId && !isTauriDesktop() ? (
           <form
             action="https://www.paypal.com/donate"
             method="post"

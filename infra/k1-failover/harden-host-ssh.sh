@@ -24,9 +24,21 @@ DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --listen-ip) LISTEN_IP="${2:-}"; shift 2 ;;
-    --peer-ip) PEER_IP="${2:-}"; shift 2 ;;
-    --allow-user) ALLOW_USER="${2:-}"; shift 2 ;;
+    --listen-ip)
+      [[ $# -ge 2 ]] || { echo "ERROR: --listen-ip requires a value." >&2; exit 1; }
+      LISTEN_IP="$2"
+      shift 2
+      ;;
+    --peer-ip)
+      [[ $# -ge 2 ]] || { echo "ERROR: --peer-ip requires a value." >&2; exit 1; }
+      PEER_IP="$2"
+      shift 2
+      ;;
+    --allow-user)
+      [[ $# -ge 2 ]] || { echo "ERROR: --allow-user requires a value." >&2; exit 1; }
+      ALLOW_USER="$2"
+      shift 2
+      ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
       sed -n '3,19p' "$0"
@@ -39,14 +51,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-IPV4_RE='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 USER_RE='^[A-Za-z0-9._-]+$'
+is_valid_ipv4() {
+  python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$1" 2>/dev/null
+}
 
-if [[ -n "$LISTEN_IP" && ! "$LISTEN_IP" =~ $IPV4_RE ]]; then
-  echo "ERROR: Invalid --listen-ip (must be IPv4 if specified)." >&2
-  exit 1
+if [[ -n "$LISTEN_IP" ]]; then
+  if ! is_valid_ipv4 "$LISTEN_IP"; then
+    echo "ERROR: Invalid --listen-ip (must be a valid IPv4 address if specified)." >&2
+    exit 1
+  fi
+  echo "WARNING: --listen-ip is deprecated and ignored (sshd intentionally omits ListenAddress for Wi-Fi boot resilience; firewalld + AllowUsers restrict access to --peer-ip)." >&2
 fi
-if [[ ! "$PEER_IP" =~ $IPV4_RE || ! "$ALLOW_USER" =~ $USER_RE ]]; then
+if [[ -z "$PEER_IP" ]] || ! is_valid_ipv4 "$PEER_IP" || [[ ! "$ALLOW_USER" =~ $USER_RE ]]; then
   echo "ERROR: Valid --peer-ip (IPv4) and --allow-user are required." >&2
   exit 1
 fi
@@ -66,6 +83,7 @@ AuthenticationMethods publickey
 AllowUsers ${ALLOW_USER}@${PEER_IP}
 X11Forwarding no
 AllowTcpForwarding no
+AllowStreamLocalForwarding no
 AllowAgentForwarding no
 PermitTunnel no
 MaxAuthTries 3

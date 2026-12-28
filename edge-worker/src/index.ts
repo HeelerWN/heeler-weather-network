@@ -476,7 +476,7 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
       };
     }
   } else if (path === "/" && locParam && (!tabParam || tabParam === "home")) {
-    weatherSlug = locParam;
+    weatherSlug = locParam.toLowerCase() === "helena-ar" ? "helena-west-helena-ar" : locParam;
   }
 
   if (weatherSlug) {
@@ -1008,7 +1008,9 @@ async function fetchOriginJsonCached(
   timeoutMs = 1800
 ): Promise<any | null> {
   const cache = (caches as unknown as { default: Cache }).default;
-  const cacheReq = new Request(`${SITE_ORIGIN}${apiPathAndQuery}`, { method: "GET" });
+  // Isolate SEO/RSS prefetch cache namespace from live /api/* client keys so longer SEO/RSS TTLs
+  // never inflate live client /api/alerts or /api/home staleness!
+  const cacheReq = new Request(`https://seo-cache.heelerwn.internal${apiPathAndQuery}`, { method: "GET" });
   try {
     const hit = await cache.match(cacheReq);
     if (hit && hit.ok) {
@@ -1407,6 +1409,7 @@ async function serveSeoHtml(request: Request, url: URL, normPath: string, env: E
     const assetFetch = await env.ASSETS.fetch(new Request(`${SITE_ORIGIN}${normPath}`, { method: request.method }));
     const ctype = (assetFetch.headers.get("content-type") || "").toLowerCase();
     if (ctype.includes("text/html")) {
+      try { await assetFetch.body?.cancel(); } catch { /* ignore */ }
       const nfHdrs = new Headers({ "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-cache" });
       applySecurityHeaders(nfHdrs, false);
       return new Response(request.method === "HEAD" ? null : "Not Found", { status: 404, headers: nfHdrs });
@@ -1708,12 +1711,12 @@ function edgeCacheTtl(pathnameLc: string, searchParams: URLSearchParams): number
 
 const STALE_CACHE_ORIGIN = "https://stale-cache.heelerwn.internal";
 
-async function readPostBodyBounded(request: Request, maxBytes = 32_768): Promise<string | null> {
+async function readPostBytesBounded(request: Request, maxBytes = 32_768): Promise<Uint8Array | null> {
   const clHeader = Number(request.headers.get("Content-Length") || "0");
   if (Number.isFinite(clHeader) && clHeader > maxBytes) {
     return null;
   }
-  if (!request.body) return "";
+  if (!request.body) return new Uint8Array(0);
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -1735,6 +1738,12 @@ async function readPostBodyBounded(request: Request, maxBytes = 32_768): Promise
     merged.set(c, offset);
     offset += c.byteLength;
   }
+  return merged;
+}
+
+async function readPostBodyBounded(request: Request, maxBytes = 32_768): Promise<string | null> {
+  const merged = await readPostBytesBounded(request, maxBytes);
+  if (merged === null) return null;
   return new TextDecoder("utf-8", { fatal: false }).decode(merged);
 }
 
@@ -1750,13 +1759,6 @@ function isStaticEdgePath(pathname: string): boolean {
     pathname === "/api/domain-geojson" ||
     pathname.startsWith("/api/radar/image/")
   );
-}
-
-function sanitizeLabel(raw: string | null): string {
-  return (raw || "")
-    .replace(/[<>"'`\x00-\x1f\x7f]/g, "")
-    .trim()
-    .slice(0, 60);
 }
 
 async function fetchWithTimeout(input: string, init: RequestInit, ms = 9000): Promise<Response> {
@@ -1824,11 +1826,11 @@ async function handleMonitorFailover(
 
   let bodyBytes: Uint8Array | null = null;
   if (method === "POST") {
-    const bounded = await readPostBodyBounded(request, 32_768);
-    if (bounded.tooLarge) {
+    const bounded = await readPostBytesBounded(request, 32_768);
+    if (bounded === null) {
       return new Response("Payload Too Large", { status: 413, headers: mkErrHeaders() });
     }
-    bodyBytes = bounded.body ? new TextEncoder().encode(bounded.body) : new Uint8Array(0);
+    bodyBytes = bounded;
   }
 
   const primaryBase = (env.MONITOR_PRIMARY_URL || "https://monitor-origin.heelerwn.com").replace(/\/+$/, "");
@@ -1903,10 +1905,12 @@ async function handleMonitorFailover(
       outHeaders.set("Cache-Control", "private, no-store, max-age=0");
       outHeaders.set("X-Heeler-Monitor-Node", target.label);
       outHeaders.set("X-Robots-Tag", "noindex, nofollow");
-      // Preserve origin monitor CSP if present, while guaranteeing HSTS/COOP/Permissions-Policy
-      const hasOriginCsp = outHeaders.has("Content-Security-Policy");
+      // Save origin monitor CSP BEFORE applySecurityHeaders(outHeaders, false) so we never clobber it with default-src 'none'!
+      const originCsp = outHeaders.get("Content-Security-Policy");
       applySecurityHeaders(outHeaders, false);
-      if (!hasOriginCsp && (outHeaders.get("Content-Type") || "").toLowerCase().includes("text/html")) {
+      if (originCsp) {
+        outHeaders.set("Content-Security-Policy", originCsp);
+      } else if ((outHeaders.get("Content-Type") || "").toLowerCase().includes("text/html")) {
         outHeaders.set(
           "Content-Security-Policy",
           "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
@@ -1953,11 +1957,12 @@ async function handleMonitorFailover(
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    const hostLc = url.hostname.toLowerCase().replace(/\.$/, "");
     const { path: normPath, suspiciousTraversal } = normalizePathname(url.pathname);
     const normPathLc = normPath.toLowerCase();
 
     // Private Zero-Trust Monitor Auto-Failover (Main PC -> GMKtec K1 on monitor.heelerwn.com)
-    if (url.hostname.toLowerCase() === "monitor.heelerwn.com") {
+    if (hostLc === "monitor.heelerwn.com") {
       if (suspiciousTraversal) {
         const h = new Headers({ "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "private, no-store" });
         applySecurityHeaders(h, false);
@@ -1967,7 +1972,7 @@ export default {
     }
 
     // Canonicalize www.heelerwn.com -> heelerwn.com (301 permanent redirect with HSTS + security headers)
-    if (url.hostname.toLowerCase() === "www.heelerwn.com") {
+    if (hostLc === "www.heelerwn.com") {
       const target = `${SITE_ORIGIN}${url.pathname}${url.search}`;
       const rHdrs = new Headers({
         Location: target,
@@ -1987,9 +1992,23 @@ export default {
       return new Response(null, { status: 301, headers: rHdrs });
     }
 
-    // Serve public heelerwn.com static assets directly from Workers Assets after hostname dispatch
+    // Serve public heelerwn.com static assets from Workers Assets AFTER hostname dispatch,
+    // rejecting SPA soft-404 index.html fallbacks with a true uncached 404!
     if ((request.method === "GET" || request.method === "HEAD") && env.ASSETS && isPublicStaticAssetPath(normPathLc)) {
-      return env.ASSETS.fetch(request);
+      if (suspiciousTraversal) {
+        const h = new Headers({ "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-cache" });
+        applySecurityHeaders(h, false);
+        return new Response("Bad Request", { status: 400, headers: h });
+      }
+      const assetResp = await env.ASSETS.fetch(new Request(`${SITE_ORIGIN}${normPath}`, { method: request.method }));
+      const ctype = (assetResp.headers.get("content-type") || "").toLowerCase();
+      if (ctype.includes("text/html")) {
+        try { await assetResp.body?.cancel(); } catch { /* ignore */ }
+        const nfHdrs = new Headers({ "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-cache" });
+        applySecurityHeaders(nfHdrs, false);
+        return new Response(request.method === "HEAD" ? null : "Not Found", { status: 404, headers: nfHdrs });
+      }
+      return assetResp;
     }
 
     if (suspiciousTraversal) {

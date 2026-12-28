@@ -1,7 +1,7 @@
 [Unit]
 Description=Heeler Weather Network — Autonomous Rust API, Scheduler & Web App
-After=network-online.target ollama.service ollama-aux.service
-Wants=network-online.target ollama.service ollama-aux.service
+After=default.target ollama.service ollama-aux.service
+Wants=ollama.service
 RequiresMountsFor=/mnt/heeler-data
 
 [Service]

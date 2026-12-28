@@ -1,6 +1,6 @@
 [Unit]
 Description=Heeler Weather Network (K1 Failover) — On-Demand Ollama (Radeon 680M Vulkan)
-After=network-online.target
+After=default.target
 
 [Service]
 Type=simple

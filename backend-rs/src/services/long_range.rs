@@ -2857,39 +2857,42 @@ fn is_long_range_bad_claim(
     min_low_p10_win: i32,
 ) -> bool {
     let lc = txt.to_ascii_lowercase();
-    let neg = lc.contains("unlikely")
-        || lc.contains("low risk")
-        || lc.contains("low chance")
-        || lc.contains("low odds")
-        || lc.contains("low signal")
-        || lc.contains("low probability")
-        || lc.contains("low threat")
-        || lc.contains("low wintry")
-        || lc.contains("<20%")
-        || lc.contains("little to no")
-        || lc.contains("no major")
-        || lc.contains("minimal")
-        || lc.contains("remains liquid");
-    if max_frozen_win < 20
-        && !neg
-        && (lc.contains("rain/snow") || lc.contains("snow mix") || lc.contains("wintry mix"))
-    {
-        return true;
-    }
-    if max_frozen_win < 5
-        && !neg
-        && (lc.contains("accumulating snow")
-            || lc.contains("heavy snow")
-            || lc.contains("blizzard")
-            || lc.contains("ice storm"))
-    {
-        return true;
-    }
-    if min_low_p50_win >= 36
-        && !neg
-        && (lc.contains("sub-freezing air returns") || lc.contains("arctic blast"))
-    {
-        return true;
+    // Evaluate winter/arctic negation PER SENTENCE so "Low risk of rain early. Heavy snow arrives next week." is caught!
+    for sent in lc.split(['.', '!', '?', ';']) {
+        let neg = sent.contains("unlikely")
+            || sent.contains("low risk")
+            || sent.contains("low chance")
+            || sent.contains("low odds")
+            || sent.contains("low signal")
+            || sent.contains("low probability")
+            || sent.contains("low threat")
+            || sent.contains("low wintry")
+            || sent.contains("<20%")
+            || sent.contains("little to no")
+            || sent.contains("no major")
+            || sent.contains("minimal")
+            || sent.contains("remains liquid");
+        if max_frozen_win < 20
+            && !neg
+            && (sent.contains("rain/snow") || sent.contains("snow mix") || sent.contains("wintry mix"))
+        {
+            return true;
+        }
+        if max_frozen_win < 5
+            && !neg
+            && (sent.contains("accumulating snow")
+                || sent.contains("heavy snow")
+                || sent.contains("blizzard")
+                || sent.contains("ice storm"))
+        {
+            return true;
+        }
+        if min_low_p50_win >= 36
+            && !neg
+            && (sent.contains("sub-freezing air returns") || sent.contains("arctic blast"))
+        {
+            return true;
+        }
     }
     let words: Vec<&str> = txt.split_whitespace().collect();
     for (wi, &tok) in words.iter().enumerate() {
@@ -2939,10 +2942,16 @@ fn is_long_range_bad_claim(
         } else {
             vec![trimmed]
         };
+        let abs_temp_ctx = matches!(
+            prev_lc.trim_matches(|c: char| !c.is_alphabetic()),
+            "near" | "around" | "to" | "of" | "at" | "lows" | "highs" | "temps" | "temperatures" | "below" | "dip" | "plunge" | "cooling" | "down"
+        );
         for part in sub_nums {
             let clean = part.trim_matches(|c: char| !c.is_ascii_digit() && c != '-');
             if let Ok(t) = clean.parse::<i32>() {
-                if (t >= 18 || t <= 0) && (t > max_high_p90_win + 12 || t < min_low_p10_win - 12) {
+                if (t >= 18 || t <= 0 || abs_temp_ctx)
+                    && (t > max_high_p90_win + 12 || t < min_low_p10_win - 12)
+                {
                     return true;
                 }
             }
@@ -5132,5 +5141,8 @@ mod tests {
         assert!(is_long_range_bad_claim("An arctic blast pushes temperatures below normal with lows near 45°F.", 0, 45, 72, 34));
         // Explicit negation phrases ("low risk", "low chance") MUST still pass
         assert!(!is_long_range_bad_claim("There is a low risk of snow with lows in the upper 30s.", 0, 38, 72, 28));
+        // Compound-sentence bypass & 1..=17°F extreme-cold hallucinations MUST be caught
+        assert!(is_long_range_bad_claim("Low risk of rain early. Heavy snow and an arctic blast arrive next week.", 0, 42, 72, 28));
+        assert!(is_long_range_bad_claim("Overnight lows plunge to 12°F across northern Arkansas.", 0, 45, 75, 36));
     }
 }

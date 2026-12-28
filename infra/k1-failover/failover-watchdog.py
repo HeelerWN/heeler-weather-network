@@ -123,7 +123,12 @@ def http_check(
     if headers:
         req_hdrs.update(headers)
     req = urllib.request.Request(url, headers=req_hdrs, method="GET")
-    opener = urllib.request.urlopen if follow_redirects else _NO_REDIRECT_OPENER.open
+    is_local = url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+    if is_local:
+        local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if follow_redirects else urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+        opener = local_opener.open
+    else:
+        opener = urllib.request.urlopen if follow_redirects else _NO_REDIRECT_OPENER.open
     try:
         with opener(req, timeout=timeout) as resp:
             code = getattr(resp, "status", 200)
@@ -147,15 +152,20 @@ def check_internet_online() -> bool:
     return False
 
 
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_json(url: str, payload: dict[str, Any] | None = None, timeout: int = 15) -> tuple[bool, Any]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Accept": "application/json"}
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    is_local = url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+    open_fn = _LOCAL_OPENER.open if is_local else urllib.request.urlopen
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+        with open_fn(req, timeout=timeout) as resp:
+            raw = resp.read(1024 * 1024).decode("utf-8", errors="replace")
             return True, (json.loads(raw) if raw.strip() else {})
     except Exception as e:
         return False, str(e)[:160]
@@ -352,8 +362,24 @@ class FailoverController:
                     break
                 time.sleep(1)
 
+    def _is_transition_locked(self) -> bool:
+        """Non-blocking cross-process check to detect an active CLI/daemon failover transition."""
+        try:
+            self.lock_file.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(self.lock_file), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except OSError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+
     def _reload_cohost_gpu_models(self, wait: bool = False, expected_gen: int | None = None) -> None:
-        """Reload any co-host Ollama model(s) we unloaded when returning to STANDBY."""
+        """Reload any co-host Ollama model(s) we unloaded when returning to STANDBY without ever blocking failover."""
         if not self.cohost_ollama_url or not self.cohost_reload_on_standby:
             return
         models = self._load_cohost_state()
@@ -363,55 +389,72 @@ class FailoverController:
         if not models:
             return
 
+        def _reload_should_abort() -> bool:
+            if expected_gen is not None:
+                with self.lock:
+                    if self._gpu_gen != expected_gen:
+                        return True
+            if self._is_transition_locked():
+                return True
+            if unit_is_active(UNIT_BACKEND) or unit_is_active(UNIT_OLLAMA):
+                return True
+            return False
+
         def _do_reload() -> None:
             # Brief pause so ollama-k1 fully releases Vulkan memory before co-host reloads
             time.sleep(2)
-            with self._gpu_lock:
-                if expected_gen is not None and self._gpu_gen != expected_gen:
-                    print("[watchdog] GPU handoff: cancelled stale co-host reload (newer transition occurred).", flush=True)
+            if _reload_should_abort():
+                print("[watchdog] GPU handoff: cancelled stale co-host reload (failover or newer transition active).", flush=True)
+                return
+            # If co-host Ollama (:11435) is intentionally offline/stopped, clear stale handoff state gracefully
+            cohost_up, _ = http_json(f"{self.cohost_ollama_url}/api/tags", timeout=3)
+            if not cohost_up:
+                print(
+                    f"[watchdog] GPU handoff: co-host {self.cohost_ollama_url} is offline — clearing stale handoff state.",
+                    flush=True,
+                )
+                with self.lock:
+                    self.cohost_unloaded_models = []
+                self._save_cohost_state([])
+                self.write_status_file()
+                return
+            reloaded_all = True
+            for m in models:
+                if _reload_should_abort():
+                    print("[watchdog] GPU handoff: aborted co-host reload before next model (failover active).", flush=True)
                     return
-                if unit_is_active(UNIT_BACKEND) or unit_is_active(UNIT_OLLAMA):
-                    print("[watchdog] GPU handoff: skipping co-host reload because Heeler failover is active.", flush=True)
-                    return
-                # If co-host Ollama (:11435) is intentionally offline/stopped, clear stale handoff state gracefully
-                cohost_up, _ = http_json(f"{self.cohost_ollama_url}/api/tags", timeout=3)
-                if not cohost_up:
-                    print(
-                        f"[watchdog] GPU handoff: co-host {self.cohost_ollama_url} is offline — clearing stale handoff state.",
-                        flush=True,
+                name = str(m.get("name") or "").strip()
+                if not name:
+                    continue
+                payload: dict[str, Any] = {
+                    "model": name,
+                    "prompt": "",
+                    "keep_alive": m.get("keep_alive", -1),
+                }
+                ctx_len = int(m.get("context_length") or 0)
+                if ctx_len > 0:
+                    payload["options"] = {"num_ctx": ctx_len}
+                print(f"[watchdog] GPU handoff: reloading co-host model '{name}' into {self.cohost_ollama_url}...", flush=True)
+                ok, err = http_json(f"{self.cohost_ollama_url}/api/generate", payload, timeout=120)
+                # If a failover started while the long reload HTTP call was in flight, immediately release GPU again!
+                if _reload_should_abort():
+                    print(f"[watchdog] GPU handoff: failover started during reload of '{name}' — immediately re-unloading co-host.", flush=True)
+                    http_json(
+                        f"{self.cohost_ollama_url}/api/generate",
+                        {"model": name, "prompt": "", "keep_alive": 0},
+                        timeout=10,
                     )
-                    with self.lock:
-                        self.cohost_unloaded_models = []
-                    self._save_cohost_state([])
-                    self.write_status_file()
                     return
-                reloaded_all = True
-                for m in models:
-                    if expected_gen is not None and self._gpu_gen != expected_gen:
-                        return
-                    name = str(m.get("name") or "").strip()
-                    if not name:
-                        continue
-                    payload: dict[str, Any] = {
-                        "model": name,
-                        "prompt": "",
-                        "keep_alive": m.get("keep_alive", -1),
-                    }
-                    ctx_len = int(m.get("context_length") or 0)
-                    if ctx_len > 0:
-                        payload["options"] = {"num_ctx": ctx_len}
-                    print(f"[watchdog] GPU handoff: reloading co-host model '{name}' into {self.cohost_ollama_url}...", flush=True)
-                    ok, err = http_json(f"{self.cohost_ollama_url}/api/generate", payload, timeout=120)
-                    if ok:
-                        print(f"[watchdog] GPU handoff: restored '{name}' on {self.cohost_ollama_url}", flush=True)
-                    else:
-                        reloaded_all = False
-                        print(f"[watchdog] WARNING: failed to reload co-host model '{name}': {err}", flush=True)
-                if reloaded_all:
-                    with self.lock:
-                        self.cohost_unloaded_models = []
-                    self._save_cohost_state([])
-                    self.write_status_file()
+                if ok:
+                    print(f"[watchdog] GPU handoff: restored '{name}' on {self.cohost_ollama_url}", flush=True)
+                else:
+                    reloaded_all = False
+                    print(f"[watchdog] WARNING: failed to reload co-host model '{name}': {err}", flush=True)
+            if reloaded_all and not _reload_should_abort():
+                with self.lock:
+                    self.cohost_unloaded_models = []
+                self._save_cohost_state([])
+                self.write_status_file()
 
         if wait:
             _do_reload()
@@ -493,12 +536,22 @@ class FailoverController:
         reason: str,
         immediate_fb: bool = False,
         set_manual_override: bool = False,
+        require_auto_eligible: bool = False,
     ) -> bool:
+        cleanup_reload_gen: int | None = None
+        is_live = False
         with self._transition_flock():
+            if require_auto_eligible:
+                persisted_ov = self._load_manual_override()
+                if persisted_ov == "standby" or unit_is_active(UNIT_BACKEND):
+                    with self.lock:
+                        self.manual_override = persisted_ov
+                    return unit_is_active(UNIT_BACKEND)
             print(f"[watchdog] ACTIVATING K1 FAILOVER ({reason})", flush=True)
-            # Serialize GPU handoff & cancel any in-flight co-host standby reload
-            with self._gpu_lock:
+            # Bump GPU generation immediately under self.lock so any background co-host reload aborts without waiting
+            with self.lock:
                 self._gpu_gen += 1
+            with self._gpu_lock:
                 self._unload_cohost_gpu_models()
                 if unit_exists(UNIT_OLLAMA):
                     if not run_systemctl("start", UNIT_OLLAMA):
@@ -540,6 +593,14 @@ class FailoverController:
                 )
             svcs = self.refresh_services_cache()
             is_live = bool(svcs["backend"] or health_ok)
+            if not is_live:
+                # Reclaim Radeon 680M VRAM cleanly if backend failed to start
+                if unit_exists(UNIT_OLLAMA):
+                    run_systemctl("stop", UNIT_OLLAMA)
+                svcs = self.refresh_services_cache()
+                with self.lock:
+                    self._gpu_gen += 1
+                    cleanup_reload_gen = self._gpu_gen
             now = utc_now_iso()
             if set_manual_override and is_live:
                 self._save_manual_override("failover")
@@ -555,8 +616,10 @@ class FailoverController:
             if is_live:
                 print("[watchdog] K1 FAILOVER ACTIVE — serving backup-k1-ai via failover.heelerwn.com", flush=True)
             else:
-                print("[watchdog] ERROR: K1 failover activation failed — backend did not become active!", flush=True)
-            return is_live
+                print("[watchdog] ERROR: K1 failover activation failed — stopped ollama-k1 and restoring co-host GPU!", flush=True)
+        if not is_live and cleanup_reload_gen is not None:
+            self._reload_cohost_gpu_models(wait=False, expected_gen=cleanup_reload_gen)
+        return is_live
 
     def _maybe_enable_deferred_fb_poster(self) -> None:
         if not self.enable_fb or not unit_exists(UNIT_FB_TIMER) or not FB_ENV_FILE.exists():
@@ -583,9 +646,17 @@ class FailoverController:
         reason: str,
         wait_cohost_reload: bool = False,
         clear_manual_override: bool = False,
+        require_auto_eligible: bool = False,
     ) -> bool:
         reload_gen: int | None = None
+        stopped_ok = True
         with self._transition_flock():
+            if require_auto_eligible:
+                persisted_ov = self._load_manual_override()
+                if persisted_ov == "failover" or not unit_is_active(UNIT_BACKEND):
+                    with self.lock:
+                        self.manual_override = persisted_ov
+                    return not unit_is_active(UNIT_BACKEND)
             print(f"[watchdog] RETURNING K1 TO STANDBY ({reason})", flush=True)
             # Stop Facebook poster FIRST so there is zero overlap with Primary
             if unit_exists(UNIT_FB_TIMER):
@@ -600,15 +671,14 @@ class FailoverController:
             if unit_exists(UNIT_OLLAMA):
                 if not run_systemctl("stop", UNIT_OLLAMA):
                     print(f"[watchdog] WARNING: failed to stop {UNIT_OLLAMA}", flush=True)
-            with self._gpu_lock:
-                self._gpu_gen += 1
-                reload_gen = self._gpu_gen
             svcs = self.refresh_services_cache()
             stopped_ok = not svcs["backend"]
             now = utc_now_iso()
             if clear_manual_override:
                 self._save_manual_override(None)
             with self.lock:
+                self._gpu_gen += 1
+                reload_gen = self._gpu_gen
                 self.mode = "STANDBY" if stopped_ok else "FAILOVER_ACTIVE"
                 if clear_manual_override:
                     self.manual_override = None
@@ -745,9 +815,16 @@ class FailoverController:
             self.refresh_services_cache()
 
         if trigger_failover:
-            self.activate_failover(f"primary failed {self.failover_after} consecutive checks: {err_msg}")
+            self.activate_failover(
+                f"primary failed {self.failover_after} consecutive checks: {err_msg}",
+                require_auto_eligible=True,
+            )
         elif trigger_failback:
-            self.return_to_standby(f"primary healthy for {self.failback_after} consecutive checks", clear_manual_override=True)
+            self.return_to_standby(
+                f"primary healthy for {self.failback_after} consecutive checks",
+                clear_manual_override=True,
+                require_auto_eligible=True,
+            )
         else:
             self._maybe_enable_deferred_fb_poster()
             self.refresh_services_cache()
@@ -773,7 +850,7 @@ def start_status_http_server(ctrl: FailoverController) -> socketserver.TCPServer
         def log_message(self, format: str, *args: Any) -> None:
             return  # Quiet status server
 
-        def do_GET(self) -> None:
+        def _serve_status(self, send_body: bool) -> None:
             if not conn_sem.acquire(blocking=False):
                 self.send_response(503)
                 self.end_headers()
@@ -792,9 +869,16 @@ def start_status_http_server(ctrl: FailoverController) -> socketserver.TCPServer
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(payload)
+                if send_body:
+                    self.wfile.write(payload)
             finally:
                 conn_sem.release()
+
+        def do_HEAD(self) -> None:
+            self._serve_status(send_body=False)
+
+        def do_GET(self) -> None:
+            self._serve_status(send_body=True)
 
     try:
         srv = ReusableTCPServer((ctrl.status_bind, ctrl.status_port), Handler)
@@ -824,7 +908,8 @@ def main() -> int:
     if args.status:
         # Query live running daemon over loopback first so --status reports real probe counters
         if ctrl.status_port > 0:
-            ok_live, live_data = http_json(f"http://{ctrl.status_bind}:{ctrl.status_port}/status", timeout=2)
+            bind_host = f"[{ctrl.status_bind}]" if ":" in ctrl.status_bind else ctrl.status_bind
+            ok_live, live_data = http_json(f"http://{bind_host}:{ctrl.status_port}/status", timeout=2)
             if ok_live and isinstance(live_data, dict):
                 print(json.dumps(live_data, indent=2))
                 return 0

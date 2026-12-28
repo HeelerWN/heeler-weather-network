@@ -436,10 +436,10 @@ export function App() {
         sp.has('lon') &&
         Number.isFinite(lat) &&
         Number.isFinite(lon) &&
-        lat >= 32.29 &&
-        lat <= 37.21 &&
-        lon >= -95.52 &&
-        lon <= -88.79
+        lat >= 31.80 &&
+        lat <= 37.80 &&
+        lon >= -96.40 &&
+        lon <= -88.20
       ) {
         const cleanPlace = (raw: string | null): string | undefined => {
           const s = (raw || '').trim();
@@ -679,7 +679,7 @@ export function App() {
   const [precipTimeframe, setPrecipTimeframe] = useState<string>(() => {
     try {
       const saved = sessionStorage.getItem('heeler_precip_tf');
-      if (saved && ['24h', '1d', '3d', '5d', '7d'].includes(saved)) return saved;
+      if (saved && ['1d', '3d', '7d'].includes(saved)) return saved;
     } catch {
       // ignore storage errors
     }
@@ -688,7 +688,7 @@ export function App() {
   const [precipType, setPrecipType] = useState<string>(() => {
     try {
       const saved = sessionStorage.getItem('heeler_precip_type');
-      if (saved && ['all', 'rain', 'snow', 'ice'].includes(saved)) return saved;
+      if (saved && ['all', 'rain', 'snow', 'ice', 'sleet'].includes(saved)) return saved;
     } catch {
       // ignore storage errors
     }

@@ -59,8 +59,7 @@ struct TrafficState {
 
 fn central_date_and_clock(now_ts: i64) -> (String, String) {
     let utc = chrono::DateTime::<Utc>::from_timestamp(now_ts, 0).unwrap_or_else(Utc::now);
-    let approx_local = utc - chrono::Duration::hours(6);
-    let offset_h = services::solar::us_central_offset_hours(approx_local.date_naive());
+    let offset_h = services::solar::us_central_offset_hours_utc(utc);
     let local = utc + chrono::Duration::hours(offset_h as i64);
     let tz = if offset_h == -5 { "CDT" } else { "CST" };
     (
@@ -2370,6 +2369,11 @@ async fn refresh_live_current_conditions(state: &Arc<AppState>, resp: &mut HomeR
                     .as_deref()
                     .map(|e| format!(" and tapers off around {}", e))
                     .unwrap_or_default();
+                let (tonight_lo_min, tonight_lo_max) = resp
+                    .weekly
+                    .get(1)
+                    .map(|d| (d.low_min_f, d.low_max_f))
+                    .unwrap_or((resp.today.low_min_f, resp.today.low_max_f));
                 resp.ai_briefing.headline = format!("{} Ongoing Across {}", kind, resp.location.name);
                 resp.ai_briefing.summary = format!(
                     "{} ({}% peak chance) is ongoing now{} across {}. Highs hold near {}–{}°F before cooling to {}–{}°F overnight.",
@@ -2379,8 +2383,8 @@ async fn refresh_live_current_conditions(state: &Arc<AppState>, resp: &mut HomeR
                     resp.location.name,
                     resp.today.high_min_f,
                     resp.today.high_max_f,
-                    resp.today.low_min_f,
-                    resp.today.low_max_f
+                    tonight_lo_min,
+                    tonight_lo_max
                 );
             }
         }
@@ -2531,20 +2535,27 @@ async fn get_cached_spc_outlook(state: &Arc<AppState>, day: u8) -> services::spc
     if let Some(cached) = state.cache.get_fresh::<services::spc::SpcBundle>(&key) {
         return cached;
     }
-    match services::spc::fetch_spc_outlook_day(&state.http, &state.cfg.nws_user_agent, clamped).await {
-        Ok(bundle) => {
-            state.cache.set(&key, &bundle, 1200); // 20-min shared SPC Day 1-3 GeoJSON cache
+    let stale_prev = state.cache.get_stale::<services::spc::SpcBundle>(&key);
+    match services::spc::fetch_spc_outlook_day_with_stale(
+        &state.http,
+        &state.cfg.nws_user_agent,
+        clamped,
+        stale_prev.as_ref(),
+    )
+    .await
+    {
+        Ok((bundle, all_ok)) => {
+            // Only cache full 20 min when all SPC layers succeeded; partial blends retry in 120s
+            let ttl = if all_ok { 1200 } else { 120 };
+            state.cache.set(&key, &bundle, ttl);
             bundle
         }
-        Err(_) => state
-            .cache
-            .get_stale::<services::spc::SpcBundle>(&key)
-            .unwrap_or_else(|| services::spc::SpcBundle {
-                cat: json!({"type":"FeatureCollection","features":[]}),
-                torn: json!({"type":"FeatureCollection","features":[]}),
-                wind: json!({"type":"FeatureCollection","features":[]}),
-                hail: json!({"type":"FeatureCollection","features":[]}),
-            }),
+        Err(_) => stale_prev.unwrap_or_else(|| services::spc::SpcBundle {
+            cat: json!({"type":"FeatureCollection","features":[]}),
+            torn: json!({"type":"FeatureCollection","features":[]}),
+            wind: json!({"type":"FeatureCollection","features":[]}),
+            hail: json!({"type":"FeatureCollection","features":[]}),
+        }),
     }
 }
 
@@ -6055,6 +6066,7 @@ async fn long_range_handler(
         {
             if age_s < 259_200 {
                 services::long_range::refresh_long_range_cpc_urls(&mut cached);
+                cached.location = loc.clone();
                 cached.location.name = req_name;
                 cached.location.county = req_county;
                 cached.location.lat = req_lat;
@@ -6121,6 +6133,7 @@ async fn long_range_handler(
             if !allow_simulate_down {
                 state.cache.set(&stale_fallback_key, &resp, 172_800);
             }
+            resp.location = loc.clone();
             resp.location.name = req_name;
             resp.location.county = req_county;
             resp.location.lat = req_lat;
@@ -8452,21 +8465,38 @@ async fn build_severe_response(
             nowcast_note.push_str(&format!(" {}", m_note));
         }
         if let Some(ps_note) = probsevere_snap.as_ref().and_then(|p| p.ai_severe_note()) {
-            nowcast_note.push_str(&format!(" {}", ps_note));
+            nowcast_note.push_str(&format!("\n[PROBSEVERE] {}", ps_note));
         }
         if let Some(ec_note) = services::s3_nwp::get_cached_ecmwf_s3(&state.cache)
             .and_then(|e| e.ai_upper_air_note())
         {
-            nowcast_note.push_str(&format!(" {}", ec_note));
+            nowcast_note.push_str(&format!("\n[DIAG] {}", ec_note));
         }
         if let Some(sub_note) = services::s3_nwp::get_cached_hrrr_subhf(&state.cache)
             .and_then(|s| s.ai_domain_timing_note())
         {
-            nowcast_note.push_str(&format!(" {}", sub_note));
+            nowcast_note.push_str(&format!("\n[DIAG] {}", sub_note));
         }
+        let raob_line = if raob_note.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\n[DIAG] {}", raob_note.trim())
+        };
+        let refs_line = if refs_prose_note.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\n[DIAG] {}", refs_prose_note.trim())
+        };
+        let nowcast_line = if nowcast_note.trim().is_empty() {
+            String::new()
+        } else if nowcast_note.trim_start().starts_with("[PROBSEVERE]") || nowcast_note.trim_start().starts_with("[DIAG]") {
+            format!("\n{}", nowcast_note.trim())
+        } else {
+            format!("\n[DIAG] {}", nowcast_note.trim())
+        };
         format!(
             "Day 1 ({}) Severe Outlook across Arkansas: Official NOAA SPC max category {}.{} Independent Heeler Arkansas peak probabilities Tornado {}%, Wind {}%, Hail {}%. Peak multi-model CAPE {} J/kg, peak gusts {} mph.{}{} Active SPC Mesoscale Discussions: {}. STRICT GROUNDING RULE: Cite ONLY the official NOAA SPC category and Heeler Tornado/Wind/Hail probabilities above in plain English — NEVER quote raw reflectivity (50 dBZ) or updraft simulation percentages as tornado, hail, or wind risk.{}{}{}",
-            target_day_label, ar_spc_cat, sig_str, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, diag_str, cities_str, mesoscale_discussions.len(), raob_note, refs_prose_note, nowcast_note
+            target_day_label, ar_spc_cat, sig_str, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, diag_str, cities_str, mesoscale_discussions.len(), raob_line, refs_line, nowcast_line
         )
     } else if day == 3 {
         format!(
@@ -8474,9 +8504,14 @@ async fn build_severe_response(
             target_day_label, target_day_label, ar_spc_cat, sig_str, ar_max_w, max_cape, max_gust, diag_str, cities_str
         )
     } else {
+        let refs_line = if refs_prose_note.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\n[DIAG] {}", refs_prose_note.trim())
+        };
         format!(
             "Day 2 ({}) Severe Outlook across Arkansas (valid {}): Official NOAA SPC Day 2 max category {}.{} Independent Heeler 3-Center Ensemble Arkansas peak Tornado {}%, Wind {}%, Hail {}% (peak CAPE {} J/kg, peak gusts {} mph).{}{}{}",
-            target_day_label, target_day_label, ar_spc_cat, sig_str, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, diag_str, cities_str, refs_prose_note
+            target_day_label, target_day_label, ar_spc_cat, sig_str, ar_max_t, ar_max_w, ar_max_h, max_cape, max_gust, diag_str, cities_str, refs_line
         )
     };
 
@@ -8540,15 +8575,28 @@ async fn build_severe_response(
         .await
         {
             Ok((txt, used_model)) => {
-                if !services::ai_analyst::verify_grounded_severe_prose_hazards(
-                    &txt,
-                    ar_max_t,
-                    ar_max_w,
-                    ar_max_h,
-                    ar_spc_cat,
-                    is_quiet_severe,
-                    Some(&facts),
-                ) {
+                // Day 3 is a combined severe outlook with no per-hazard tornado breakdown (`ar_max_t` is always 0);
+                // only enforce the per-hazard 0%-tornado blocker on Days 1–2.
+                let grounded = if day <= 2 {
+                    services::ai_analyst::verify_grounded_severe_prose_hazards(
+                        &txt,
+                        ar_max_t,
+                        ar_max_w,
+                        ar_max_h,
+                        ar_spc_cat,
+                        is_quiet_severe,
+                        Some(&facts),
+                    )
+                } else {
+                    services::ai_analyst::verify_grounded_severe_prose(
+                        &txt,
+                        ar_max_w,
+                        ar_spc_cat,
+                        is_quiet_severe,
+                        Some(&facts),
+                    )
+                };
+                if !grounded {
                     (
                         clean_fallback,
                         false,
@@ -9764,10 +9812,16 @@ fn spawn_push_alert_dispatcher(state: Arc<AppState>) {
                         }
 
                         let unit_short = if sub_state == "LA" { "Parish" } else { "Co." };
+                        let is_ar_alert = alert.ugc_codes.iter().any(|u| u.starts_with("AR"))
+                            || alert.area_desc.contains(", AR")
+                            || alert.area_desc.ends_with(" AR")
+                            || alert.sender_name.contains("Little Rock");
                         let title = if matches_county {
                             format!("⚠ {} — {} {}, {}", alert.event, sub.county, unit_short, sub_state)
-                        } else {
+                        } else if is_ar_alert {
                             format!("⚠ {} (Arkansas)", alert.event)
+                        } else {
+                            format!("⚠ {} (AR Border Region)", alert.event)
                         };
                         let area_short: String = if alert.area_desc.chars().count() > 140 {
                             format!("{}…", alert.area_desc.chars().take(140).collect::<String>())

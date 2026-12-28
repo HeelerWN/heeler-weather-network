@@ -30,6 +30,7 @@ from ar_hubs import (
     AR_HUBS,
     finite_or_none,
     http_get_range,
+    http_get_text_bounded,
     make_session,
     parallel_decode_regular_grid_blobs,
 )
@@ -144,17 +145,9 @@ def main() -> None:
     def _fetch_idx(step: int):
         grib_url = f"{prefix}/{stamp}-{step}h-oper-fc.grib2"
         idx_url = f"{prefix}/{stamp}-{step}h-oper-fc.index"
-        for attempt in range(4):
-            try:
-                r = sess.get(idx_url, timeout=12)
-                if r.status_code == 200:
-                    return step, grib_url, parse_aifs_index(r.text, include_gh500=(step % 24 == 0))
-                if r.status_code in (429, 500, 502, 503, 504):
-                    time.sleep(0.4 * (2 ** attempt))
-                    continue
-                return step, grib_url, {}
-            except Exception:
-                time.sleep(0.4 * (2 ** attempt))
+        txt = http_get_text_bounded(sess, idx_url, timeout=12, retries=3)
+        if txt is not None:
+            return step, grib_url, parse_aifs_index(txt, include_gh500=(step % 24 == 0))
         return step, grib_url, {}
 
     step_idxs = []

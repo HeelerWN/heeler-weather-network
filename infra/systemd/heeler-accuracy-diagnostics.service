@@ -1,6 +1,6 @@
 [Unit]
 Description=Heeler Weather Network — Nightly Walk-Forward Accuracy & Drift Diagnostics
-After=network-online.target heeler-weather.service
+After=default.target heeler-weather.service
 RequiresMountsFor=/mnt/heeler-data
 
 [Service]

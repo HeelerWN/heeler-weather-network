@@ -115,10 +115,10 @@ EOF
   echo "    Created $CONF_DIR/k1-failover.env (0600)."
 fi
 
-# Render systemd templates with the exact local REPO_DIR path
+# Render systemd templates with the exact local REPO_DIR path (safe for any path characters)
 for unit_file in "$SCRIPT_DIR"/systemd/*; do
   base="$(basename "$unit_file")"
-  sed "s|__REPO_DIR__|$REPO_DIR|g" "$unit_file" > "$UNIT_DIR/$base"
+  python3 -c 'import pathlib,sys; pathlib.Path(sys.argv[2]).write_text(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").replace("__REPO_DIR__", sys.argv[3]), encoding="utf-8")' "$unit_file" "$UNIT_DIR/$base" "$REPO_DIR"
 done
 
 echo "==> [7/7] Enabling user lingering and STANDBY watchdog/sync services..."
@@ -144,8 +144,17 @@ if [[ -f "$REPO_DIR/infra/scripts/ai-monitor.py" ]]; then
   systemctl --user try-restart heeler-ai-monitor-k1.service 2>/dev/null || true
 fi
 if [[ -f "$CONF_DIR/cloudflared-failover.env" ]]; then
-  systemctl --user enable --now cloudflared-failover.service
-  systemctl --user try-restart cloudflared-failover.service 2>/dev/null || true
+  KEEP_TUNNEL_ALWAYS_ON=1
+  if [[ -f "$CONF_DIR/k1-failover.env" ]]; then
+    # shellcheck disable=SC1090
+    source "$CONF_DIR/k1-failover.env"
+  fi
+  if [[ "${KEEP_TUNNEL_ALWAYS_ON:-1}" == "1" ]]; then
+    systemctl --user enable --now cloudflared-failover.service
+    systemctl --user try-restart cloudflared-failover.service 2>/dev/null || true
+  elif ! systemctl --user is-active --quiet heeler-weather-k1.service; then
+    systemctl --user disable --now cloudflared-failover.service 2>/dev/null || true
+  fi
 fi
 
 echo ""

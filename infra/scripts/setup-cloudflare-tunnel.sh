@@ -10,20 +10,31 @@ set -euo pipefail
 #   3. Under Public Hostname, point your domain (heelerwn.com and/or origin.heelerwn.com)
 #      to HTTP service: http://127.0.0.1:8000
 
-RAW_INPUT="${*:-}"
-if [[ -z "$RAW_INPUT" ]]; then
+if [[ $# -gt 0 ]]; then
+    echo "ERROR: Do not pass the Cloudflare Tunnel token on the command line (it leaks into shell history and /proc/cmdline)." >&2
+    echo "Run without arguments for a hidden prompt, or pipe via stdin: bash infra/scripts/setup-cloudflare-tunnel.sh" >&2
+    exit 1
+fi
+
+if [[ -t 0 ]]; then
     read -r -s -p "Paste Cloudflare Tunnel Token (or full install line, hidden): " RAW_INPUT
     echo ""
+else
+    IFS= read -r RAW_INPUT || true
 fi
 if [[ -z "$RAW_INPUT" ]]; then
     echo "ERROR: A Cloudflare Tunnel token is required." >&2
     exit 1
 fi
 
-# Auto-extract the base64 eyJ... token even if the user pasted the full Cloudflare install command
-TOKEN="$(printf '%s' "$RAW_INPUT" | grep -oE 'eyJ[A-Za-z0-9_=-]+' | head -n 1 || true)"
+# Auto-extract the base64/base64url eyJ... token even if the user pasted the full Cloudflare install command
+TOKEN="$(printf '%s' "$RAW_INPUT" | grep -oE 'eyJ[A-Za-z0-9+/=_-]+' | head -n 1 || true)"
 if [[ -z "$TOKEN" || ${#TOKEN} -lt 40 ]]; then
     echo "ERROR: That does not look like a valid Cloudflare Tunnel token (it should start with 'eyJ...')." >&2
+    exit 1
+fi
+if ! python3 -c 'import base64,json,sys; t=sys.stdin.read().strip().replace("+","-").replace("/","_"); pad="="*((4-len(t)%4)%4); d=json.loads(base64.urlsafe_b64decode(t+pad)); assert isinstance(d,dict) and all(k in d for k in ("a","t","s"))' <<<"$TOKEN" 2>/dev/null; then
+    echo "ERROR: Cloudflare Tunnel token failed Base64/JSON structure validation (expected {\"a\",\"t\",\"s\"})." >&2
     exit 1
 fi
 

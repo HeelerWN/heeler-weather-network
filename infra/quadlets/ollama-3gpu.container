@@ -1,8 +1,7 @@
 [Unit]
 Description=Primary Hardened Ollama LLM Server — 3-GPU Max-VRAM Pool (RTX 4080 + RTX 4070 Ti + RTX 4060 Ti)
 Documentation=https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html
-After=network-online.target
-Wants=network-online.target
+After=default.target
 RequiresMountsFor=/mnt/heeler-data
 
 [Container]

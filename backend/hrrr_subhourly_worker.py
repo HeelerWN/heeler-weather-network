@@ -33,6 +33,7 @@ from ar_hubs import (
     build_or_load_hub_lut,
     decode_grib_message,
     http_get_range,
+    http_get_text_bounded,
     make_session,
     parallel_decode_grib_blobs,
     parse_idx,
@@ -106,10 +107,10 @@ def main() -> None:
 
     def _fetch_idx(fh: int):
         grib_url = f"{base_url}/hrrr.t{hh}z.wrfsubhf{fh:02d}.grib2"
-        r = sess.get(f"{grib_url}.idx", timeout=12)
-        if r.status_code != 200:
+        txt = http_get_text_bounded(sess, f"{grib_url}.idx", timeout=12, retries=2)
+        if txt is None:
             return grib_url, []
-        return grib_url, select_subhf_records(parse_idx(r.text))
+        return grib_url, select_subhf_records(parse_idx(txt))
 
     jobs: List[Tuple[int, str, str, Tuple[int, Optional[int]]]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:

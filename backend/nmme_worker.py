@@ -98,11 +98,25 @@ def bilinear_sample(field_2d: np.ndarray, lats: np.ndarray, lons: np.ndarray, la
     return top * (1.0 - fy) + bot * fy
 
 
+def _fetch_text_bounded(sess: requests.Session, url: str, timeout: int = 15, max_bytes: int = 2 * 1024 * 1024) -> str:
+    with sess.get(url, timeout=timeout, stream=True) as r:
+        r.raise_for_status()
+        chunks: List[bytes] = []
+        total = 0
+        for chunk in r.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise RuntimeError(f"NMME listing exceeded {max_bytes} byte limit")
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+
+
 def discover_latest_ym(sess: requests.Session) -> str:
     """Find newest published NMME init YYYYMM in `prob/netcdf/`."""
-    r = sess.get(NMME_PROB_BASE + "/", timeout=15)
-    r.raise_for_status()
-    matches = sorted(set(re.findall(r"tmp2m\.(\d{6})\.prob\.adj\.seas\.nc", r.text)))
+    html = _fetch_text_bounded(sess, NMME_PROB_BASE + "/", timeout=15)
+    matches = sorted(set(re.findall(r"tmp2m\.(\d{6})\.prob\.adj\.seas\.nc", html)))
     if not matches:
         raise RuntimeError("No NMME probability NetCDF files found on ftp.cpc.ncep.noaa.gov")
     return matches[-1]
@@ -110,9 +124,8 @@ def discover_latest_ym(sess: requests.Session) -> str:
 
 def discover_latest_anom_dir(sess: requests.Session, ym: str) -> Optional[str]:
     try:
-        r = sess.get(NMME_ANOM_BASE + "/", timeout=15)
-        r.raise_for_status()
-        dirs = sorted(set(re.findall(r'href="(\d{10})/"', r.text)))
+        html = _fetch_text_bounded(sess, NMME_ANOM_BASE + "/", timeout=15)
+        dirs = sorted(set(re.findall(r'href="(\d{10})/"', html)))
         matching = [d for d in dirs if d.startswith(ym)]
         return matching[-1] if matching else (dirs[-1] if dirs else None)
     except Exception:
@@ -212,7 +225,13 @@ def parse_anom_nc(raw: bytes) -> Optional[Tuple[Dict[str, List[float]], str]]:
     try:
         lats = np.ma.filled(np.ma.array(ds.variables["lat"][:], dtype=np.float64), np.nan)
         lons = np.ma.filled(np.ma.array(ds.variables["lon"][:], dtype=np.float64), np.nan)
-        var_name = "fcst" if "fcst" in ds.variables else [k for k in ds.variables if ds.variables[k].ndim >= 3][0]
+        if "fcst" in ds.variables:
+            var_name = "fcst"
+        else:
+            cand_vars = [k for k in ds.variables if ds.variables[k].ndim >= 3]
+            if not cand_vars:
+                return None
+            var_name = cand_vars[0]
         v_obj = ds.variables[var_name]
         units = str(getattr(v_obj, "units", "")).strip().lower()
         arr = np.ma.filled(np.ma.array(v_obj[:], dtype=np.float64), np.nan)
@@ -266,8 +285,10 @@ def main() -> None:
     anom_urls: Dict[Tuple[str, str], str] = {}
     constituent_models: List[str] = []
     if anom_dir:
-        r_dir = sess.get(f"{NMME_ANOM_BASE}/{anom_dir}/", timeout=15)
-        listing = r_dir.text if r_dir.status_code == 200 else ""
+        try:
+            listing = _fetch_text_bounded(sess, f"{NMME_ANOM_BASE}/{anom_dir}/", timeout=15)
+        except Exception:
+            listing = ""
         for mdl in ("CFSv2", "CanESM5", "GEM5.2_NEMO", "GFDL_SPEAR", "NASA_GEOS5v2", "NCAR_CCSM4", "NCAR_CESM1"):
             if f"{mdl}.tmp2m.{ym}.ENSMEAN.anom.nc" in listing:
                 constituent_models.append(mdl)
@@ -304,7 +325,10 @@ def main() -> None:
     for (mdl, vtag), raw in raw_anoms.items():
         if raw is None:
             continue
-        res = parse_anom_nc(raw)
+        try:
+            res = parse_anom_nc(raw)
+        except Exception:
+            continue
         if not res:
             continue
         parsed, units = res

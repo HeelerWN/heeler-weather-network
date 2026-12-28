@@ -30,6 +30,7 @@ from ar_hubs import (
     AR_HUBS,
     finite_or_none,
     http_get_range,
+    http_get_text_bounded,
     make_session,
     parallel_decode_regular_grid_blobs,
 )
@@ -112,12 +113,9 @@ def main() -> None:
         grib_url = f"{prefix}/{mem}/model/atmos/grib2/aigefs.t{hh}z.sfc.f{step:03d}.grib2"
         # Fetch t2m at 12Z/18Z/00Z (dawn low + midday/evening highs) and APCP at ALL 4 daily 6h steps
         want_t2m = ((cyc_dt.hour + step) % 24) in (0, 12, 18)
-        try:
-            r = sess.get(grib_url + ".idx", timeout=10)
-            if r.status_code == 200:
-                return mem, step, grib_url, parse_aigefs_idx(r.text, want_t2m=want_t2m)
-        except Exception:
-            pass
+        txt = http_get_text_bounded(sess, grib_url + ".idx", timeout=10, retries=2)
+        if txt is not None:
+            return mem, step, grib_url, parse_aigefs_idx(txt, want_t2m=want_t2m)
         return mem, step, grib_url, {}
 
     jobs: List[Tuple[str, int, str, str, Tuple[int, Optional[int]]]] = []

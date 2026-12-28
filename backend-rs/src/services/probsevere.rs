@@ -93,16 +93,21 @@ impl ProbSevereResponse {
     }
 
     pub fn ai_severe_note(&self) -> Option<String> {
-        if self.domain_cells.is_empty()
-            || (self.max_prob_severe < 30
-                && self.max_prob_tor < 10
-                && self.max_prob_hail < 25
-                && self.max_prob_wind < 25)
-        {
+        // Restrict AI severe facts to storm cells inside Arkansas + 20-mile warning buffer
+        // so cells 100+ miles away (Tulsa OK, Jackson MS) don't distort Arkansas severe prose.
+        let ar_cells: Vec<&ProbSevereCell> = self
+            .domain_cells
+            .iter()
+            .filter(|c| nws::point_in_ar_20mi_warning_buffer(c.lat, c.lon))
+            .collect();
+        let max_ps = ar_cells.iter().map(|c| c.prob_severe).max().unwrap_or(0);
+        let max_tor = ar_cells.iter().map(|c| c.prob_tor).max().unwrap_or(0);
+        let max_hail = ar_cells.iter().map(|c| c.prob_hail).max().unwrap_or(0);
+        let max_wind = ar_cells.iter().map(|c| c.prob_wind).max().unwrap_or(0);
+        if ar_cells.is_empty() || (max_ps < 30 && max_tor < 10 && max_hail < 25 && max_wind < 25) {
             return None;
         }
-        let active_cnt = self
-            .domain_cells
+        let active_cnt = ar_cells
             .iter()
             .filter(|c| c.prob_severe >= 30 || c.prob_tor >= 10 || c.prob_hail >= 25 || c.prob_wind >= 25)
             .count();
@@ -110,10 +115,10 @@ impl ProbSevereResponse {
             "Live 2-minute NOAA ProbSevere v3 tracks {} active severe storm cell{} in the Arkansas region (peak cell severity {}%, tornado {}%, damaging wind {}%, large hail {}%).",
             active_cnt,
             if active_cnt == 1 { "" } else { "s" },
-            self.max_prob_severe,
-            self.max_prob_tor,
-            self.max_prob_wind,
-            self.max_prob_hail
+            max_ps,
+            max_tor,
+            max_wind,
+            max_hail
         ))
     }
 }

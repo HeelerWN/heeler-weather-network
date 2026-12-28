@@ -1,7 +1,7 @@
 [Unit]
 Description=Heeler Weather Network — Cloudflare Zero-Trust Origin Tunnel
-After=network-online.target heeler-weather.service
-Wants=network-online.target heeler-weather.service
+After=default.target heeler-weather.service
+Wants=heeler-weather.service
 
 [Service]
 Type=simple

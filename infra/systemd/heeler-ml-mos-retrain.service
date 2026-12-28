@@ -1,6 +1,6 @@
 [Unit]
 Description=Heeler Weather Network — 30-Day Automatic Safe Arkansas ML-MOS Retrainer
-After=network-online.target heeler-weather.service
+After=default.target heeler-weather.service
 RequiresMountsFor=/mnt/heeler-data
 
 [Service]

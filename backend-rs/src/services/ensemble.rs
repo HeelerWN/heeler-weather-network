@@ -3185,11 +3185,15 @@ pub fn calibrate_severe_scores(
 
     // Tornado probability (0..=60, 5% step; preserves 2% Marginal)
     // March 3, 2026 NOAA SPC rule: Conditional Intensity (CIG1-3) is strictly DECOUPLED from probability!
+    // Never synthesize tornado probabilities from unsheared CAPE+gust alone (avoids summer pulse-storm false alarms);
+    // only allow modest thermodynamic reinforcement when official SPC already indicates tornado potential (>= 2%).
     let mut torn_raw = spc.torn_prob as f64;
-    if conv_active && peak_cape >= 1500.0 && peak_gust >= 40.0 {
-        torn_raw = torn_raw.max(10.0);
-    } else if conv_active && peak_cape >= 900.0 && peak_gust >= 35.0 {
-        torn_raw = torn_raw.max(5.0);
+    if spc.torn_prob >= 2 {
+        if conv_active && peak_cape >= 1500.0 && peak_gust >= 40.0 {
+            torn_raw = torn_raw.max(10.0);
+        } else if conv_active && peak_cape >= 900.0 && peak_gust >= 35.0 {
+            torn_raw = torn_raw.max(5.0);
+        }
     }
     let torn_p = quantize_tornado_pct(torn_raw.min(60.0));
     let torn_sig = if torn_p >= 2 { spc.torn_sig.min(3) } else { 0 };

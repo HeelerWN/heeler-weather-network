@@ -1,8 +1,7 @@
 [Unit]
 Description=Primary Hardened Ollama LLM Server — 2-GPU Fast Pool (RTX 4080 16GB + RTX 4070 Ti 12GB)
 Documentation=https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html
-After=network-online.target
-Wants=network-online.target
+After=default.target
 RequiresMountsFor=/mnt/heeler-data
 
 [Container]
@@ -32,11 +31,11 @@ Environment=OLLAMA_LLM_LIBRARY=cuda_v12
 # Keep inference strictly local FOSS (disable Ollama cloud features)
 Environment=OLLAMA_NO_CLOUD=1
 Environment=OLLAMA_FLASH_ATTENTION=1
-# Keep f16 KV cache by default to avoid Ollama #17347 EOS stalls on Qwen 3.6 MoE
+# q8_0 KV cache keeps 6× 8192-ctx parallel slots comfortably inside 28 GB VRAM
 Environment=OLLAMA_KV_CACHE_TYPE=q8_0
 Environment=OLLAMA_CONTEXT_LENGTH=8192
 Environment=OLLAMA_MAX_LOADED_MODELS=1
-Environment=OLLAMA_NUM_PARALLEL=4
+Environment=OLLAMA_NUM_PARALLEL=6
 Environment=OLLAMA_KEEP_ALIVE=24h
 Environment=OLLAMA_SCHED_SPREAD=0
 

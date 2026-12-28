@@ -46,13 +46,31 @@ CORE_URLS = [
 ]
 
 
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+AR_COUNTY_SLUGS: frozenset[str] = frozenset({
+    "arkansas", "ashley", "baxter", "benton", "boone", "bradley", "calhoun",
+    "carroll", "chicot", "clark", "clay", "cleburne", "cleveland", "columbia",
+    "conway", "craighead", "crawford", "crittenden", "cross", "dallas", "desha",
+    "drew", "faulkner", "franklin", "fulton", "garland", "grant", "greene",
+    "hempstead", "hot-spring", "howard", "independence", "izard", "jackson",
+    "jefferson", "johnson", "lafayette", "lawrence", "lee", "lincoln",
+    "little-river", "logan", "lonoke", "madison", "marion", "miller",
+    "mississippi", "monroe", "montgomery", "nevada", "newton", "ouachita",
+    "perry", "phillips", "pike", "poinsett", "polk", "pope", "prairie",
+    "pulaski", "randolph", "saline", "scott", "searcy", "sebastian", "sevier",
+    "sharp", "st-francis", "stone", "union", "van-buren", "washington", "white",
+    "woodruff", "yell",
+})
+
+
 def fetch_sitemap_urls() -> list[str]:
     req = urllib.request.Request(
         f"{SITE_ORIGIN}/sitemap.xml",
         headers={"User-Agent": "HeelerWeatherNetwork-IndexNow/1.0"},
     )
     with urllib.request.urlopen(req, timeout=20) as resp:
-        xml = resp.read().decode("utf-8", errors="replace")
+        xml = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
     return re.findall(r"<loc>(https://heelerwn\.com[^<]+)</loc>", xml)
 
 
@@ -63,8 +81,9 @@ def fetch_active_alert_county_urls() -> list[str]:
             f"{LOCAL_API}/api/alerts",
             headers={"Accept": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        open_fn = _LOCAL_OPENER.open if LOCAL_API.startswith(("http://127.0.0.1", "http://localhost")) else urllib.request.urlopen
+        with open_fn(req, timeout=8) as resp:
+            data = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
         alerts = data.get("alerts") if isinstance(data, dict) else data
         if not isinstance(alerts, list):
             return []
@@ -76,7 +95,9 @@ def fetch_active_alert_county_urls() -> list[str]:
                 if not m:
                     continue
                 cname = re.sub(r"[^a-z0-9]+", "-", m.group(1).strip().lower()).strip("-")
-                if cname and cname not in seen:
+                if cname == "saint-francis":
+                    cname = "st-francis"
+                if cname in AR_COUNTY_SLUGS and cname not in seen:
                     seen.add(cname)
                     urls.append(f"{SITE_ORIGIN}/county/{cname}-county-ar")
     except Exception:
@@ -91,7 +112,7 @@ def verify_key_live() -> bool:
             headers={"User-Agent": "HeelerWeatherNetwork-IndexNow/1.0"},
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
-            body = resp.read().decode("utf-8", errors="replace").strip()
+            body = resp.read(4096).decode("utf-8", errors="replace").strip()
             return resp.status == 200 and body == INDEXNOW_KEY
     except Exception:
         return False
@@ -122,9 +143,9 @@ def submit_indexnow(url_list: list[str], dry_run: bool = False) -> tuple[int, st
     )
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.status, resp.read().decode("utf-8", errors="replace").strip() or "OK"
+            return resp.status, resp.read(65536).decode("utf-8", errors="replace").strip() or "OK"
     except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", errors="replace").strip()
+        return e.code, e.read(65536).decode("utf-8", errors="replace").strip()
 
 
 def write_status(status_code: int, message: str, count: int, mode: str) -> None:

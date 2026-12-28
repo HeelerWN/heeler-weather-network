@@ -1145,7 +1145,7 @@ fn geometry_intersects_domain(geom: &Value) -> bool {
     }
     fn walk(v: &Value) -> bool {
         if let Some(arr) = v.as_array() {
-            if arr.len() >= 2 && arr[0].is_f64() && arr[1].is_f64() {
+            if arr.len() >= 2 && arr[0].is_number() && arr[1].is_number() {
                 let lon = arr[0].as_f64().unwrap_or(0.0);
                 let lat = arr[1].as_f64().unwrap_or(0.0);
                 return point_in_ar_20mi_warning_buffer(lat, lon);
@@ -1154,7 +1154,7 @@ fn geometry_intersects_domain(geom: &Value) -> bool {
             if arr
                 .first()
                 .and_then(|p| p.as_array())
-                .map(|p| p.len() >= 2 && p[0].is_f64() && p[1].is_f64())
+                .map(|p| p.len() >= 2 && p[0].is_number() && p[1].is_number())
                 .unwrap_or(false)
             {
                 return ring_hits_ar_20mi(arr);

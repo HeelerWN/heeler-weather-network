@@ -24,6 +24,7 @@ import fcntl
 import os
 import re
 import shlex
+import signal
 import sqlite3
 import sys
 import tempfile
@@ -66,6 +67,15 @@ def _match_allowed_root(raw_path: str) -> tuple[Path, Path] | None:
     return None
 
 
+def _sweep_stale_snapshot_tmps() -> None:
+    """Remove any orphaned SQLite snapshot temp files left by interrupted sync runs (caller holds LOCK_EX)."""
+    for stale in PRIMARY_DATA_DIR.glob(".heeler_cache_k1_sync.*.tmp"):
+        try:
+            stale.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _run_sqlite_snapshot() -> int:
     if not SOURCE_DB.is_file():
         sys.stderr.write("heeler-k1-sync-gate: source DB missing.\n")
@@ -76,6 +86,7 @@ def _run_sqlite_snapshot() -> int:
     try:
         os.fchmod(lock_fd, 0o600)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _sweep_stale_snapshot_tmps()
         fd, tmp_path = tempfile.mkstemp(prefix=".heeler_cache_k1_sync.", suffix=".tmp", dir=str(PRIMARY_DATA_DIR))
         os.fchmod(fd, 0o600)
         os.close(fd)
@@ -112,6 +123,7 @@ def _run_sqlite_cleanup() -> int:
     try:
         os.fchmod(lock_fd, 0o600)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _sweep_stale_snapshot_tmps()
         try:
             SNAPSHOT_DB.unlink(missing_ok=True)
         except OSError:
@@ -126,6 +138,12 @@ def _run_sqlite_cleanup() -> int:
 
 
 def main() -> int:
+    def _abort_on_signal(_signum: int, _frame: object) -> None:
+        raise SystemExit(1)
+
+    signal.signal(signal.SIGTERM, _abort_on_signal)
+    signal.signal(signal.SIGHUP, _abort_on_signal)
+
     orig = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
     if not orig:
         sys.stderr.write("heeler-k1-sync-gate: interactive shell denied.\n")
@@ -168,7 +186,7 @@ def main() -> int:
     for fl in flags:
         if fl.startswith("--timeout="):
             val = fl.split("=", 1)[1]
-            if not val.isdigit() or not (1 <= int(val) <= 120):
+            if not (val.isascii() and val.isdigit()) or not (1 <= int(val) <= 120):
                 sys.stderr.write("heeler-k1-sync-gate: invalid timeout (must be 1..120).\n")
                 return 1
             validated_flags.append(fl)

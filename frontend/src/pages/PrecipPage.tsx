@@ -700,7 +700,7 @@ export function PrecipPage({
       </div>
     ) : (
       <div className="rounded-lg bg-slate-950/80 border border-white/10 px-2.5 py-1 text-[10px] text-slate-300">
-        {isCompact ? 'Tap anywhere on map for local total' : 'Tap or hover anywhere on map for local total'}
+        {isCompact ? 'Tap map to view local total & pin forecast' : 'Hover for local total · tap to pin forecast'}
       </div>
     );
 

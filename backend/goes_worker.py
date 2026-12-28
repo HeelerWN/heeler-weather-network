@@ -990,7 +990,7 @@ def main() -> None:
         if not ir_exists:
             continue
 
-        h_vis_disp = None
+        h_vis_albedo = None
         raw_h02 = fetched_blobs.get(sp["k02_dl"]) if sp["k02_dl"] else None
         if h_day and (not vis_exists or not fog_exists) and raw_h02:
             try:
@@ -1004,6 +1004,8 @@ def main() -> None:
                     if not vis_exists:
                         _render_vis_png(h_vis_disp, sp["elev"], img_dir / sp["vis_name"])
                         vis_exists = True
+                    h_cos_z = max(math.sin(math.radians(sp["elev"])), 0.18)
+                    h_vis_albedo = np.clip(h_vis_disp / h_cos_z, 0.0, 1.15).astype(np.float32)
             except Exception:
                 pass
 
@@ -1013,7 +1015,7 @@ def main() -> None:
                 with netCDF4.Dataset("h07.nc", memory=raw_h07) as ds07h:
                     sub07h = np.ma.filled(ds07h.variables["CMI"][r_min:r_max, c_min:c_max], np.nan).astype(np.float32) - 273.15
                     h_t07 = sub07h[rows_2k - r_min, cols_2k - c_min]
-                    _render_fog_png(h_ir_disp - h_t07, h_ir_disp, img_dir / sp["fog_name"], is_daytime=h_day, vis_albedo=h_vis_disp)
+                    _render_fog_png(h_ir_disp - h_t07, h_ir_disp, img_dir / sp["fog_name"], is_daytime=h_day, vis_albedo=h_vis_albedo)
                     fog_exists = True
             except Exception:
                 pass

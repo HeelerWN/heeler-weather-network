@@ -34,6 +34,7 @@ from ar_hubs import (
     decode_grib_message,
     finite_or_none,
     http_get_range,
+    http_get_text_bounded,
     make_session,
     parallel_decode_grib_blobs,
     parse_idx,
@@ -204,10 +205,10 @@ def main() -> None:
     # 1. Fetch all .idx files in parallel
     def _fetch_idx(fh: int) -> Tuple[int, str, List[Dict[str, Any]]]:
         grib_url = f"{base_url}/blend.t{hh}z.core.f{fh:03d}.co.grib2"
-        r = sess.get(f"{grib_url}.idx", timeout=12)
-        if r.status_code != 200:
+        txt = http_get_text_bounded(sess, f"{grib_url}.idx", timeout=12, retries=2)
+        if txt is None:
             return fh, grib_url, []
-        return fh, grib_url, parse_idx(r.text)
+        return fh, grib_url, parse_idx(txt)
 
     idx_results: List[Tuple[int, str, Dict[str, Dict[str, Any]]]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:

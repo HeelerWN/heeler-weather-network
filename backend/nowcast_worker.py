@@ -464,9 +464,10 @@ def fetch_live_mrms_precip_rate(target_dt: datetime, frame_cache_dir: Path | Non
         except Exception:
             entries = []
         if not entries:
-            r = requests.get(MRMS_PRECIP_RATE_URL, timeout=10)
-            r.raise_for_status()
-            for fname, ymd, hms in _PR_FNAME_RE.findall(r.text):
+            with requests.get(MRMS_PRECIP_RATE_URL, timeout=10, stream=True) as r:
+                r.raise_for_status()
+                listing_html = _read_resp_bounded(r, 2 * 1024 * 1024).decode("utf-8", errors="replace")
+            for fname, ymd, hms in _PR_FNAME_RE.findall(listing_html):
                 dt = datetime.strptime(f"{ymd}{hms}", "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
                 entries.append((dt, fname, MRMS_PRECIP_RATE_URL + fname))
         if not entries:
@@ -569,10 +570,11 @@ def fetch_live_mrms_4frames(
 
     if len(entries) < 4:
         src_tag = "NOAA MRMS 1km RALA (Live)"
-        r = requests.get(MRMS_LIVE_URL, timeout=15)
-        r.raise_for_status()
+        with requests.get(MRMS_LIVE_URL, timeout=15, stream=True) as r:
+            r.raise_for_status()
+            listing_html = _read_resp_bounded(r, 2 * 1024 * 1024).decode("utf-8", errors="replace")
         entries = []
-        for fname, ymd, hms in _FNAME_RE.findall(r.text):
+        for fname, ymd, hms in _FNAME_RE.findall(listing_html):
             dt = datetime.strptime(f"{ymd}{hms}", "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
             entries.append((dt, fname, MRMS_LIVE_URL + fname))
 
@@ -1166,6 +1168,11 @@ def main():
         except RuntimeError as exc:
             if device.type == "cuda":
                 print(f"[nowcast_worker] CUDA inference failed on v3 ({exc}); falling back to CPU", file=sys.stderr)
+                if torch.cuda.is_available():
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
                 device = torch.device("cpu")
                 pred, vel_64, inf_ms = _run_v3_on_device(device)
             else:
@@ -1199,6 +1206,8 @@ def main():
                 torch.cuda.synchronize()
             inf_ms = int(round((time.time() - t_inf) * 1000))
         except Exception as cuda_exc:
+            if device.type != "cuda":
+                raise
             print(f"[nowcast_worker] CUDA inference fallback to CPU ({cuda_exc})", file=sys.stderr)
             # Rebuild a fresh CPU model from CPU state_dict rather than moving tensors off a poisoned CUDA context
             if torch.cuda.is_available():
@@ -1231,6 +1240,8 @@ def main():
                 torch.cuda.synchronize()
             inf_ms = int(round((time.time() - t_inf) * 1000))
         except Exception as cuda_exc:
+            if device.type != "cuda":
+                raise
             print(f"[nowcast_worker] CUDA inference fallback to CPU ({cuda_exc})", file=sys.stderr)
             if torch.cuda.is_available():
                 try:
@@ -1325,15 +1336,24 @@ def main():
             },
             separators=(",", ":"),
         ).encode("utf-8")
-        tmp_raster = rasters_dir / f".nowcast_ar128.bin.{os.getpid()}.tmp"
-        with open(tmp_raster, "wb") as rfh:
-            rfh.write(b"HWN1")
-            rfh.write(struct.pack("<I", len(hdr_bytes)))
-            rfh.write(hdr_bytes)
-            for _k, plane in raster_layers:
-                rfh.write(np.asarray(plane, dtype="<f4").reshape(-1).tobytes())
-            rfh.flush()
-        os.replace(tmp_raster, raster_out)
+        tmp_raster: Path | None = None
+        try:
+            tmp_raster = rasters_dir / f".nowcast_ar128.bin.{os.getpid()}.tmp"
+            with open(tmp_raster, "wb") as rfh:
+                rfh.write(b"HWN1")
+                rfh.write(struct.pack("<I", len(hdr_bytes)))
+                rfh.write(hdr_bytes)
+                for _k, plane in raster_layers:
+                    rfh.write(np.asarray(plane, dtype="<f4").reshape(-1).tobytes())
+                rfh.flush()
+            os.replace(tmp_raster, raster_out)
+            tmp_raster = None
+        finally:
+            if tmp_raster is not None:
+                try:
+                    tmp_raster.unlink(missing_ok=True)
+                except OSError:
+                    pass
     except Exception as rexc:
         print(f"[nowcast_worker] warning: failed writing nowcast_ar128.bin: {rexc}", file=sys.stderr)
 

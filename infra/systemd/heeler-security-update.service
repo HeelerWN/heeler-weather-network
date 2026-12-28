@@ -1,7 +1,6 @@
 [Unit]
 Description=Heeler Weather Network — Weekly Automated Security Scanner & Updater
-After=network-online.target heeler-weather.service
-Wants=network-online.target
+After=default.target heeler-weather.service
 RequiresMountsFor=/mnt/heeler-data
 
 [Service]
@@ -13,7 +12,7 @@ Environment="PATH=/home/HeelerWN/.local/bin:/home/HeelerWN/.cargo/bin:/usr/local
 ExecStart=/usr/bin/python3 "/home/HeelerWN/Desktop/HeelerWN AI systm/infra/scripts/weekly-security-update.py" --apply
 Nice=15
 IOSchedulingClass=idle
-TimeoutStartSec=1800
+TimeoutStartSec=3600
 MemoryMax=8G
 TasksMax=256
 NoNewPrivileges=yes

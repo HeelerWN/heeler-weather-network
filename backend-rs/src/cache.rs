@@ -163,6 +163,15 @@ impl L1KvCache {
         );
     }
 
+    fn insert_if_newer(&mut self, key: String, payload: String, updated_at: i64, ttl_secs: i64) {
+        if let Some(existing) = self.map.get(&key) {
+            if existing.updated_at >= updated_at {
+                return;
+            }
+        }
+        self.insert(key, payload, updated_at, ttl_secs);
+    }
+
     fn prune_expired(&mut self, now: i64, grace_secs: i64) {
         self.map.retain(|_, v| (v.updated_at + v.ttl_secs + grace_secs) >= now);
         self.total_bytes = self.map.values().map(|v| v.payload.len()).sum();
@@ -388,7 +397,7 @@ impl CacheStore {
                 None
             };
             if let Ok(mut guard) = self.l1_kv.write() {
-                guard.insert(key.to_string(), payload, updated_at, ttl_secs);
+                guard.insert_if_newer(key.to_string(), payload, updated_at, ttl_secs);
             }
             return parsed;
         }
@@ -412,7 +421,7 @@ impl CacheStore {
         let (payload, updated_at, ttl_secs) = row?;
         let parsed = serde_json::from_str(&payload).ok();
         if let Ok(mut guard) = self.l1_kv.write() {
-            guard.insert(key.to_string(), payload, updated_at, ttl_secs);
+            guard.insert_if_newer(key.to_string(), payload, updated_at, ttl_secs);
         }
         parsed
     }
@@ -439,7 +448,7 @@ impl CacheStore {
         let parsed = serde_json::from_str(&payload).ok()?;
         let age = (Utc::now().timestamp() - updated_at).max(0);
         if let Ok(mut guard) = self.l1_kv.write() {
-            guard.insert(key.to_string(), payload, updated_at, ttl_secs);
+            guard.insert_if_newer(key.to_string(), payload, updated_at, ttl_secs);
         }
         Some((parsed, age))
     }
@@ -1591,7 +1600,7 @@ impl CacheStore {
         if changed > 0 {
             let cutoff = format!(
                 "{}T00:00",
-                (Utc::now() - ChronoDuration::days(30)).format("%Y-%m-%d")
+                (Utc::now() - ChronoDuration::days(90)).format("%Y-%m-%d")
             );
             let _ = conn.execute(
                 "DELETE FROM verification_hourly WHERE target_hour_ct < ?1",

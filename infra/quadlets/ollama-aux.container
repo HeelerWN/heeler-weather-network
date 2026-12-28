@@ -1,8 +1,7 @@
 [Unit]
 Description=Auxiliary Isolated Ollama Server (RTX 4060 Ti 8GB - Optional)
 Documentation=https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html
-After=network-online.target
-Wants=network-online.target
+After=default.target
 RequiresMountsFor=/mnt/heeler-data
 
 [Container]
