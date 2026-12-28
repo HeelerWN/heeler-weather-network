@@ -25,6 +25,7 @@ import {
   Sun,
   SunMedium,
   Tablet,
+  Type,
 } from 'lucide-react';
 import { api, resolveApiUrl } from './api';
 import type { ArPlaceEntry } from './data/arkansasPlaces';
@@ -362,6 +363,13 @@ export function App() {
     return 'desktop';
   });
   const effectiveViewMode: ViewMode = isDesktopApp ? 'desktop' : viewMode;
+
+  // Tablet-only text size preference (Std 100%, A+ +12% default, A++ +20% desk/wall readable)
+  const [tabletTextSize, setTabletTextSize] = useState<'std' | 'md' | 'lg'>(() => {
+    const saved = safeStorageGet('heeler_tablet_text_size');
+    if (saved === 'std' || saved === 'md' || saved === 'lg') return saved;
+    return 'md';
+  });
 
   const [activeTab, setActiveTab] = useState<TabId>(() => {
     if (typeof window !== 'undefined') {
@@ -754,6 +762,15 @@ export function App() {
     if (isDesktopApp) return;
     safeStorageSet('heeler_view_mode', viewMode);
   }, [isDesktopApp, viewMode]);
+
+  useEffect(() => {
+    const activeSize = effectiveViewMode === 'tablet' ? tabletTextSize : 'std';
+    document.documentElement.classList.toggle('tablet-text-md', activeSize === 'md');
+    document.documentElement.classList.toggle('tablet-text-lg', activeSize === 'lg');
+    if (!isDesktopApp) {
+      safeStorageSet('heeler_tablet_text_size', tabletTextSize);
+    }
+  }, [effectiveViewMode, tabletTextSize, isDesktopApp]);
 
   useEffect(() => {
     try {
@@ -1692,7 +1709,11 @@ export function App() {
   const shellMaxWidth = isPhone
     ? 'max-w-[440px]'
     : isTablet
-    ? 'max-w-[880px]'
+    ? tabletTextSize === 'lg'
+      ? 'max-w-[980px]'
+      : tabletTextSize === 'md'
+      ? 'max-w-[920px]'
+      : 'max-w-[880px]'
     : 'max-w-[1520px]';
 
   const deviceOptions: { id: ViewMode; label: string; icon: React.ReactNode }[] = [
@@ -1859,6 +1880,48 @@ export function App() {
                         >
                           {opt.icon}
                           <span>{opt.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Tablet-Only Text Size Switcher — visible strictly in Tablet layout mode */}
+                {!isDesktopApp && isTablet && (
+                  <div
+                    role="group"
+                    aria-label="Tablet text size"
+                    className="inline-flex items-center rounded-xl p-0.5 border bg-[#efeae0] dark:bg-[#141517] border-[#ddd6c8] dark:border-[#2f333b]"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="inline-flex items-center pl-2 pr-1 text-[#6d665b] dark:text-[#98938a]"
+                      title="Tablet text size"
+                    >
+                      <Type className="w-3.5 h-3.5" />
+                    </span>
+                    {(
+                      [
+                        { id: 'std', label: 'Std', title: 'Standard text size (100%)' },
+                        { id: 'md', label: 'A+', title: 'Larger tablet text (+12%)' },
+                        { id: 'lg', label: 'A++', title: 'Extra-large tablet text (+20%, desk/wall readable)' },
+                      ] as { id: 'std' | 'md' | 'lg'; label: string; title: string }[]
+                    ).map((opt) => {
+                      const active = tabletTextSize === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={active}
+                          title={opt.title}
+                          onClick={() => setTabletTextSize(opt.id)}
+                          className={`inline-flex items-center px-2 py-1 text-xs rounded-lg font-semibold transition cursor-pointer ${
+                            active
+                              ? 'bg-[#2c6e91] text-white shadow-sm'
+                              : 'text-[#5e584e] dark:text-[#98938a] hover:text-[#1f1d1a] dark:hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
                         </button>
                       );
                     })}
