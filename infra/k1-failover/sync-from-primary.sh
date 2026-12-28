@@ -53,18 +53,14 @@ if ssh $SSH_OPTS "$PRIMARY_SSH_TARGET" \
   echo "[k1-sync] Synced consistent SQLite heeler_cache.db snapshot."
 fi
 
-# 2. Sync FB autoposter state (critical: prevents duplicate Facebook posts if failover activates!)
-#    and static ML artifacts / DEM / optional push state (excluding live SQLite WAL files)
+# 2. Sync ALL production ML artifacts, RAG DB, DEM, GeoJSONs, OSM basemaps, FB state & push keys
+#    (exclude only live heeler_cache.db* handled via safe .backup above + bulky ephemeral caches)
 rsync -az --timeout=30 -e "ssh $SSH_OPTS" \
-  --include='fb_autoposter_state.json' \
-  --include='ar_dem_v1.npz' \
-  --include='ml_mos/***' \
-  --include='severe_ml/***' \
-  --include='gefs_d48/***' \
-  --include='microclimate/***' \
-  --include='vapid_keys.json' \
-  --include='push_subscriptions.sqlite' \
-  --exclude='*' \
+  --exclude='heeler_cache.db*' \
+  --exclude='.heeler_cache_k1_sync_*' \
+  --exclude='radar_cache/' \
+  --exclude='nbm_cache/' \
+  --exclude='fb_previews/' \
   "$PRIMARY_SSH_TARGET:$PRIMARY_DATA_DIR/" "$LOCAL_DATA_DIR/" || true
 
 # 3. Sync lightweight PyTorch radar nowcast model (skip massive multi-GB LLM dirs unless manually copied)
