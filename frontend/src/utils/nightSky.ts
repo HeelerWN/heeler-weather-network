@@ -1054,6 +1054,10 @@ export interface MeteorShowerForecast {
   bestWindowCt: string;
   radiantDirection: string;
   expectedRateAr: string;
+  /** Approximate meteors/hr tonight when the shower is active (null when upcoming/not yet active) */
+  currentRateAr: string | null;
+  /** Approximate meteors/hr expected in Arkansas on the shower's peak night */
+  peakRateAr: string;
   moonPctOnPeak: number;
   moonEmojiOnPeak: string;
   evalNightLabel: string;
@@ -1077,6 +1081,8 @@ interface MeteorShowerCatalogEntry {
   dec: number; // degrees
   speedKms: number;
   zhr: number;
+  /** Characteristic half-width (days from peak where rate drops to ~50%, IMO activity profile) */
+  peakHalfWidthDays: number;
   startMonth: number;
   startDay: number;
   peakMonth: number;
@@ -1097,6 +1103,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     dec: 49.5,
     speedKms: 41,
     zhr: 110,
+    peakHalfWidthDays: 0.55,
     startMonth: 12,
     startDay: 28,
     peakMonth: 1,
@@ -1114,6 +1121,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     dec: 34.0,
     speedKms: 49,
     zhr: 18,
+    peakHalfWidthDays: 1.0,
     startMonth: 4,
     startDay: 14,
     peakMonth: 4,
@@ -1131,6 +1139,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     dec: -1.0,
     speedKms: 66,
     zhr: 50,
+    peakHalfWidthDays: 3.0,
     startMonth: 4,
     startDay: 19,
     peakMonth: 5,
@@ -1148,6 +1157,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     dec: -16.0,
     speedKms: 41,
     zhr: 20,
+    peakHalfWidthDays: 4.5,
     startMonth: 7,
     startDay: 12,
     peakMonth: 7,
@@ -1165,6 +1175,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     dec: -10.0,
     speedKms: 23,
     zhr: 5,
+    peakHalfWidthDays: 5.0,
     startMonth: 7,
     startDay: 3,
     peakMonth: 7,
@@ -1182,6 +1193,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     dec: 58.0,
     speedKms: 59,
     zhr: 100,
+    peakHalfWidthDays: 2.0,
     startMonth: 7,
     startDay: 17,
     peakMonth: 8,
@@ -1199,6 +1211,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     dec: 54.0,
     speedKms: 20,
     zhr: 10,
+    peakHalfWidthDays: 0.6,
     startMonth: 10,
     startDay: 6,
     peakMonth: 10,
@@ -1217,6 +1230,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     dec: 16.0,
     speedKms: 66,
     zhr: 20,
+    peakHalfWidthDays: 3.0,
     startMonth: 10,
     startDay: 2,
     peakMonth: 10,
@@ -1234,6 +1248,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     dec: 14.0,
     speedKms: 27,
     zhr: 7,
+    peakHalfWidthDays: 8.0,
     startMonth: 9,
     startDay: 10,
     peakMonth: 11,
@@ -1251,6 +1266,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     dec: 22.0,
     speedKms: 29,
     zhr: 5,
+    peakHalfWidthDays: 8.0,
     startMonth: 10,
     startDay: 20,
     peakMonth: 11,
@@ -1268,6 +1284,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     dec: 22.0,
     speedKms: 71,
     zhr: 15,
+    peakHalfWidthDays: 1.2,
     startMonth: 11,
     startDay: 6,
     peakMonth: 11,
@@ -1285,6 +1302,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     dec: 33.0,
     speedKms: 35,
     zhr: 120,
+    peakHalfWidthDays: 1.4,
     startMonth: 12,
     startDay: 4,
     peakMonth: 12,
@@ -1302,6 +1320,7 @@ const ARKANSAS_METEOR_SHOWERS: MeteorShowerCatalogEntry[] = [
     dec: 76.0,
     speedKms: 33,
     zhr: 10,
+    peakHalfWidthDays: 0.7,
     startMonth: 12,
     startDay: 17,
     peakMonth: 12,
@@ -1589,111 +1608,152 @@ export function computeMeteorShowerForecast(
       statusLabel = 'Peaks Tomorrow Night';
     }
 
-    // Evaluate night-sky geometry on the target viewing night:
-    // If active right now, evaluate TONIGHT; if upcoming, evaluate the peak viewing night!
+    // Evaluate viewing geometry (best CT window, radiant elevation, moonlight glare) on a given night
+    const evaluateViewingNight = (nightMidnightUtc: number) => {
+      const nDateObj = new Date(nightMidnightUtc);
+      const ny = nDateObj.getUTCFullYear();
+      const nm = nDateObj.getUTCMonth() + 1;
+      const nd = nDateObj.getUTCDate();
+      const nIso = `${ny}-${pad2(nm)}-${pad2(nd)}`;
+      const startScan = chicagoWallTimeToDate(ny, nm, nd, 18, 30);
+      const stepMs = 15 * 60_000;
+      const slots: Array<{
+        date: Date;
+        score: number;
+        radAlt: number;
+        radAz: number;
+        moonUp: boolean;
+        moonIllum: number;
+      }> = [];
+
+      for (let i = 0; i <= 49; i++) {
+        const t = new Date(startScan.getTime() + i * stepMs);
+        const sun = computeSunPosition(t, lat, lon);
+        if (sun.alt > -9) continue; // Only true dark sky (past civil/early nautical twilight)
+        const lst = localSiderealTimeDeg(t, lon);
+        const rad = equatorialToHorizontal(s.ra, s.dec, lat, lst);
+        const moon = computeMoonInfo(t, lat, lon);
+        if (rad.alt < 10) continue;
+
+        const radFactor = Math.sin(Math.max(10, rad.alt) * DEG2RAD);
+        const moonPenalty = moon.isUp ? 1 - 0.68 * (moon.illuminationPct / 100) : 1.0;
+        const clk = readChicagoClock(t);
+        const afterMidnight = clk.hour >= 0 && clk.hour <= 6;
+        const apexBoost = s.eveningFavor
+          ? clk.hour >= 19 && clk.hour <= 22
+            ? 1.35
+            : 0.85
+          : afterMidnight
+          ? 1.30
+          : 0.92;
+        const score = radFactor * moonPenalty * apexBoost;
+        slots.push({
+          date: t,
+          score,
+          radAlt: rad.alt,
+          radAz: rad.az,
+          moonUp: moon.isUp,
+          moonIllum: moon.illuminationPct,
+        });
+      }
+
+      let bestWindowCt = s.eveningFavor ? '7:30 PM – 10:30 PM CT' : '1:00 AM – 5:00 AM CT';
+      let peakRadAlt = 45;
+      let peakRadAz = 45;
+      let avgMoonUpPct = 0;
+      let firstGoodDate: Date | null = null;
+      let lastGoodDate: Date | null = null;
+
+      if (slots.length > 0) {
+        const peakSlot = slots.reduce((best, cur) => (cur.score > best.score ? cur : best), slots[0]);
+        peakRadAlt = peakSlot.radAlt;
+        peakRadAz = peakSlot.radAz;
+        const cutoff = peakSlot.score * 0.72;
+        const goodSlots = slots.filter((sl) => sl.score >= cutoff);
+        const firstGood = goodSlots[0] ?? peakSlot;
+        const lastGood = goodSlots[goodSlots.length - 1] ?? peakSlot;
+        const candidateEnd = new Date(lastGood.date.getTime() + stepMs);
+        const endDate =
+          computeSunPosition(candidateEnd, lat, lon).alt <= -9 ? candidateEnd : lastGood.date;
+        firstGoodDate = firstGood.date;
+        lastGoodDate = endDate;
+        const tz = formatCtTzAbbr(firstGood.date);
+        bestWindowCt = `${formatCtShortClock(firstGood.date)} – ${formatCtShortClock(endDate)} ${tz}`;
+        avgMoonUpPct = Math.round(
+          goodSlots.reduce((acc, sl) => acc + (sl.moonUp ? sl.moonIllum : 0), 0) / goodSlots.length
+        );
+      }
+
+      const midNight = chicagoWallTimeToDate(ny, nm, nd, 23, 30);
+      const midMoon = computeMoonInfo(midNight, lat, lon);
+      const effectiveMoonGlare = slots.length > 0 ? avgMoonUpPct : midMoon.illuminationPct;
+
+      let moonInterference: MeteorShowerForecast['moonInterference'] = 'Ideal (Dark Moon)';
+      if (effectiveMoonGlare >= 70) {
+        moonInterference = 'Bright Moon';
+      } else if (effectiveMoonGlare >= 40) {
+        moonInterference = 'Moderate Moon';
+      } else if (effectiveMoonGlare >= 15) {
+        moonInterference = 'Good (Low Moon)';
+      } else if (midMoon.illuminationPct >= 40) {
+        const moonUpBefore =
+          firstGoodDate != null &&
+          computeMoonInfo(new Date(firstGoodDate.getTime() - 2 * 3_600_000), lat, lon).isUp;
+        const moonUpAfter =
+          lastGoodDate != null &&
+          computeMoonInfo(new Date(lastGoodDate.getTime() + 2 * 3_600_000), lat, lon).isUp;
+        moonInterference =
+          moonUpAfter && !moonUpBefore ? 'Moon Rises After Window' : 'Moon Sets Before Window';
+      }
+
+      return { nIso, bestWindowCt, peakRadAlt, peakRadAz, effectiveMoonGlare, midMoon, moonInterference };
+    };
+
+    // Evaluate night-sky geometry on the target viewing night (tonight if active, peak night if upcoming)
+    // AND always evaluate the actual peak night so active showers show BOTH current tonight rate and peak rate!
     const evalBaseMs = isActive ? todayMidnightUtc : peakNightMs;
     const evalNightLabel = isActive ? 'Tonight' : 'Peak Night';
-    const evalDateObj = new Date(evalBaseMs);
-    const ey = evalDateObj.getUTCFullYear();
-    const em = evalDateObj.getUTCMonth() + 1;
-    const ed = evalDateObj.getUTCDate();
-    const evalIso = `${ey}-${pad2(em)}-${pad2(ed)}`;
+    const evalNight = evaluateViewingNight(evalBaseMs);
+    const peakNightEval =
+      isActive && daysUntilPeak !== 0 ? evaluateViewingNight(peakNightMs) : evalNight;
 
-    // Scan 6:30 PM CT through 6:45 AM CT (next morning) at 15-min steps to find exact dark + high-radiant window
-    const startScan = chicagoWallTimeToDate(ey, em, ed, 18, 30);
-    const stepMs = 15 * 60_000;
-    const slots: Array<{
-      date: Date;
-      score: number;
-      radAlt: number;
-      radAz: number;
-      moonUp: boolean;
-      moonIllum: number;
-    }> = [];
+    const evalIso = evalNight.nIso;
+    const bestWindowCt = evalNight.bestWindowCt;
+    const peakRadAlt = evalNight.peakRadAlt;
+    const peakRadAz = evalNight.peakRadAz;
+    const peakMoon = evalNight.midMoon;
+    const moonInterference = evalNight.moonInterference;
 
-    for (let i = 0; i <= 49; i++) {
-      const t = new Date(startScan.getTime() + i * stepMs);
-      const sun = computeSunPosition(t, lat, lon);
-      if (sun.alt > -9) continue; // Only true dark sky (past civil/early nautical twilight)
-      const lst = localSiderealTimeDeg(t, lon);
-      const rad = equatorialToHorizontal(s.ra, s.dec, lat, lst);
-      const moon = computeMoonInfo(t, lat, lon);
-      if (rad.alt < 10) continue;
+    // Realistic Arkansas peak hourly rate adjusted for peak-night radiant elevation & peak-night moonlight
+    const peakAltScale = Math.max(0.25, Math.sin(Math.max(15, peakNightEval.peakRadAlt) * DEG2RAD));
+    const peakMoonScale = 1 - 0.58 * (peakNightEval.effectiveMoonGlare / 100);
+    const peakHi = Math.max(2, Math.round(s.zhr * 0.65 * peakAltScale * peakMoonScale));
+    const peakLo = Math.max(1, Math.min(peakHi - 1, Math.round(peakHi * 0.65)));
+    const peakRateAr = `~${peakLo}–${peakHi} meteors/hr`;
 
-      const radFactor = Math.sin(Math.max(10, rad.alt) * DEG2RAD);
-      const moonPenalty = moon.isUp ? 1 - 0.68 * (moon.illuminationPct / 100) : 1.0;
-      // Earth's morning leading hemisphere boosts meteor rates after midnight (unless evening-favored Draconids)
-      const clk = readChicagoClock(t);
-      const afterMidnight = clk.hour >= 0 && clk.hour <= 6;
-      const apexBoost = s.eveningFavor ? (clk.hour >= 19 && clk.hour <= 22 ? 1.35 : 0.85) : afterMidnight ? 1.30 : 0.92;
-      const score = radFactor * moonPenalty * apexBoost;
-      slots.push({
-        date: t,
-        score,
-        radAlt: rad.alt,
-        radAz: rad.az,
-        moonUp: moon.isUp,
-        moonIllum: moon.illuminationPct,
-      });
+    // When active, compute tonight's approximate rate using IMO-style Lorentzian activity profile vs. days from peak
+    let currentRateAr: string | null = null;
+    if (isActive) {
+      if (daysUntilPeak === 0) {
+        currentRateAr = peakRateAr;
+      } else {
+        const curAltScale = Math.max(0.25, Math.sin(Math.max(15, evalNight.peakRadAlt) * DEG2RAD));
+        const curMoonScale = 1 - 0.58 * (evalNight.effectiveMoonGlare / 100);
+        const activityFactor = Math.max(
+          0.025,
+          1 / (1 + Math.pow(Math.abs(daysUntilPeak) / s.peakHalfWidthDays, 2))
+        );
+        const rawCurHi = s.zhr * 0.65 * curAltScale * curMoonScale * activityFactor;
+        const curHi = Math.max(1, Math.min(peakHi, Math.round(rawCurHi)));
+        if (curHi <= 1) {
+          currentRateAr = '~1–2 meteors/hr';
+        } else {
+          const curLo = Math.max(1, Math.min(curHi - 1, Math.round(curHi * 0.65)));
+          currentRateAr = `~${curLo}–${curHi} meteors/hr`;
+        }
+      }
     }
-
-    let bestWindowCt = s.eveningFavor ? '7:30 PM – 10:30 PM CT' : '1:00 AM – 5:00 AM CT';
-    let peakRadAlt = 45;
-    let peakRadAz = 45;
-    let avgMoonUpPct = 0;
-    let firstGoodDate: Date | null = null;
-    let lastGoodDate: Date | null = null;
-
-    if (slots.length > 0) {
-      const peakSlot = slots.reduce((best, cur) => (cur.score > best.score ? cur : best), slots[0]);
-      peakRadAlt = peakSlot.radAlt;
-      peakRadAz = peakSlot.radAz;
-      const cutoff = peakSlot.score * 0.72;
-      const goodSlots = slots.filter((sl) => sl.score >= cutoff);
-      const firstGood = goodSlots[0] ?? peakSlot;
-      const lastGood = goodSlots[goodSlots.length - 1] ?? peakSlot;
-      const candidateEnd = new Date(lastGood.date.getTime() + stepMs);
-      const endDate =
-        computeSunPosition(candidateEnd, lat, lon).alt <= -9 ? candidateEnd : lastGood.date;
-      firstGoodDate = firstGood.date;
-      lastGoodDate = endDate;
-      const tz = formatCtTzAbbr(firstGood.date);
-      bestWindowCt = `${formatCtShortClock(firstGood.date)} – ${formatCtShortClock(endDate)} ${tz}`;
-      avgMoonUpPct = Math.round(
-        goodSlots.reduce((acc, sl) => acc + (sl.moonUp ? sl.moonIllum : 0), 0) / goodSlots.length
-      );
-    }
-
-    const peakMidNight = chicagoWallTimeToDate(ey, em, ed, 23, 30);
-    const peakMoon = computeMoonInfo(peakMidNight, lat, lon);
-    const effectiveMoonGlare = slots.length > 0 ? avgMoonUpPct : peakMoon.illuminationPct;
-
-    let moonInterference: MeteorShowerForecast['moonInterference'] = 'Ideal (Dark Moon)';
-    if (effectiveMoonGlare >= 70) {
-      moonInterference = 'Bright Moon';
-    } else if (effectiveMoonGlare >= 40) {
-      moonInterference = 'Moderate Moon';
-    } else if (effectiveMoonGlare >= 15) {
-      moonInterference = 'Good (Low Moon)';
-    } else if (peakMoon.illuminationPct >= 40) {
-      // Distinguish evening Moon setting before a pre-dawn window vs late Moon rising after an evening window
-      const moonUpBefore =
-        firstGoodDate != null &&
-        computeMoonInfo(new Date(firstGoodDate.getTime() - 2 * 3_600_000), lat, lon).isUp;
-      const moonUpAfter =
-        lastGoodDate != null &&
-        computeMoonInfo(new Date(lastGoodDate.getTime() + 2 * 3_600_000), lat, lon).isUp;
-      moonInterference =
-        moonUpAfter && !moonUpBefore ? 'Moon Rises After Window' : 'Moon Sets Before Window';
-    }
-
-    // Realistic Arkansas hourly rate adjusted for peak radiant elevation & moonlight
-    const altScale = Math.max(0.25, Math.sin(Math.max(15, peakRadAlt) * DEG2RAD));
-    const moonScale = 1 - 0.58 * (effectiveMoonGlare / 100);
-    const dayDecay = isActive && !isPeaking ? Math.max(0.28, 1 - Math.abs(daysUntilPeak) * 0.14) : 1.0;
-    const estPeak = Math.max(2, Math.round(s.zhr * 0.65 * altScale * moonScale * dayDecay));
-    const estLo = Math.max(1, Math.round(estPeak * 0.65));
-    const expectedRateAr = estPeak <= 4 ? `~${estLo}–${estPeak} / hr` : `~${estLo}–${estPeak} / hr`;
+    const expectedRateAr = currentRateAr ?? peakRateAr;
 
     // Cross-check live Arkansas 7-day forecast if peak/active night is within our forecast horizon
     let weatherNote: string | null = null;
@@ -1736,6 +1796,8 @@ export function computeMeteorShowerForecast(
       bestWindowCt,
       radiantDirection: `${azToCompassFull(peakRadAz)} (${azToCompass(peakRadAz)}) · ${Math.round(peakRadAlt)}° high`,
       expectedRateAr,
+      currentRateAr,
+      peakRateAr,
       moonPctOnPeak: peakMoon.illuminationPct,
       moonEmojiOnPeak: peakMoon.emoji,
       evalNightLabel,

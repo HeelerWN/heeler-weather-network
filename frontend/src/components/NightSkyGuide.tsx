@@ -754,14 +754,35 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
                 </div>
 
                 {/* Highlighted Best Time to View in Arkansas */}
-                <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/10 dark:bg-indigo-950/40 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="inline-flex items-center gap-1.5 font-bold text-indigo-800 dark:text-indigo-200">
-                    <Clock className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-                    Best Time to View: <span className="font-mono">{sh.bestWindowCt}</span>
-                  </span>
-                  <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
-                    Expected in AR: <strong className="font-mono">{sh.expectedRateAr.includes('meteor') ? sh.expectedRateAr : sh.expectedRateAr.replace('/ hr', 'meteors/hr').replace('/hr', ' meteors/hr')}</strong>
-                  </span>
+                <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/10 dark:bg-indigo-950/40 px-2.5 py-2 space-y-1 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-bold text-indigo-800 dark:text-indigo-200">
+                      <Clock className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                      Best Time to View: <span className="font-mono">{sh.bestWindowCt}</span>
+                    </span>
+                    {sh.currentRateAr ? (
+                      <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                        {sh.daysUntilPeak === 0 ? 'Current (Peak Tonight): ' : 'Current (Tonight): '}
+                        <strong className="font-mono text-cyan-700 dark:text-cyan-300">{sh.currentRateAr}</strong>
+                      </span>
+                    ) : (
+                      <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                        Expected Peak: <strong className="font-mono">{sh.peakRateAr}</strong>
+                      </span>
+                    )}
+                  </div>
+                  {sh.currentRateAr && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300 border-t border-indigo-500/20 pt-1">
+                      <span>
+                        {sh.daysUntilPeak === 0
+                          ? 'Peak night rate in Arkansas'
+                          : sh.daysUntilPeak > 0
+                          ? `Expected Peak (${sh.peakDateLabel})`
+                          : `Peak Rate (${sh.peakDateLabel})`}
+                      </span>
+                      <strong className="font-mono text-indigo-800 dark:text-indigo-200">{sh.peakRateAr}</strong>
+                    </div>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">

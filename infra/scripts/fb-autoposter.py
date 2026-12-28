@@ -19,6 +19,8 @@ Post types (all automatic with smart anti-spam cooldowns):
   7. alert            — High-impact NWS alerts (Tornado/PDS Watch, Tornado Warning,
                         Destructive/Considerable SVR, Flash Flood Emergency, Ice/Winter Storm)
   8. longrange        — Days 6–10 & 8–14 CPC-matched pattern shifts, holidays & winter snow potential
+  9. space            — Major Arkansas night-sky & space events (major meteor showers 2 days before &
+                        day of peak, G3+/G4+ aurora watches/storms, AR-visible eclipses, supermoons, R3+/S3+ flares)
 """
 
 from __future__ import annotations
@@ -352,6 +354,9 @@ def load_state() -> dict[str, Any]:
         "last_weekend_ts": 0,
         "last_longrange_ts": 0,
         "last_longrange_snow_pct": 0,
+        "last_space_ts": 0,
+        "last_space_aurora_g": 0,
+        "posted_space_events": {},
         "posted_alert_ids": {},
         "posted_tornado_watches": [],
         "last_alert_county_ts": {},
@@ -374,6 +379,9 @@ def save_state(state: dict[str, Any]) -> None:
     ]
     state["last_alert_county_ts"] = {
         k: v for k, v in state.get("last_alert_county_ts", {}).items() if now_ts - float(v) < 12 * 3600
+    }
+    state["posted_space_events"] = {
+        k: v for k, v in (state.get("posted_space_events") or {}).items() if now_ts - float(v) < 400 * 86400
     }
     state["recent_posts"] = state.get("recent_posts", [])[-30:]
     fd, tmp_name = tempfile.mkstemp(dir=str(STATE_FILE.parent), prefix=".fb_state.")
@@ -6301,6 +6309,7 @@ def _last_non_alert_post_ts(state: dict[str, Any]) -> float:
         float(state.get("last_holiday_ts") or 0),
         float(state.get("last_weekend_ts") or 0),
         float(state.get("last_longrange_ts") or 0),
+        float(state.get("last_space_ts") or 0),
     )
     for rec in state.get("recent_posts") or []:
         if rec.get("kind") == "alert":
@@ -7262,6 +7271,890 @@ def build_longrange_post(
 
 
 # ---------------------------------------------------------------------------
+# Major Space Weather & Arkansas Night-Sky Events (Meteors, Aurora, Eclipses, Supermoons)
+# ---------------------------------------------------------------------------
+MAJOR_FB_METEOR_SHOWERS: list[dict[str, Any]] = [
+    {
+        "id": "quadrantids",
+        "name": "Quadrantids",
+        "parent": "Asteroid 2003 EH1",
+        "constellation": "Boötes",
+        "direction": "High Northeast (NE)",
+        "best_window_ct": "1:00 AM – 5:30 AM CST",
+        "peak_alt_deg": 56.0,
+        "speed_kms": 41,
+        "zhr": 110,
+        "half_width_days": 0.55,
+        "start_m": 12, "start_d": 28,
+        "peak_m": 1, "peak_d": 4,
+        "end_m": 1, "end_d": 12,
+        "evening_favor": False,
+        "tip": "Sharp ~6-hour peak known for bright blue-white fireballs — dress warmly and look northeast before dawn.",
+    },
+    {
+        "id": "lyrids",
+        "name": "Lyrids",
+        "parent": "Comet C/1861 G1 Thatcher",
+        "constellation": "Lyra (near Vega)",
+        "direction": "High East-Northeast (ENE)",
+        "best_window_ct": "1:00 AM – 5:00 AM CDT",
+        "peak_alt_deg": 68.0,
+        "speed_kms": 49,
+        "zhr": 18,
+        "half_width_days": 1.0,
+        "start_m": 4, "start_d": 14,
+        "peak_m": 4, "peak_d": 22,
+        "end_m": 4, "end_d": 30,
+        "evening_favor": False,
+        "tip": "Fast spring meteors that can leave glowing dust trails for several seconds near bright blue-white Vega.",
+    },
+    {
+        "id": "eta-aquariids",
+        "name": "Eta Aquariids",
+        "parent": "Halley's Comet (1P/Halley)",
+        "constellation": "Aquarius",
+        "direction": "Low Southeast (SE)",
+        "best_window_ct": "3:00 AM – 5:15 AM CDT",
+        "peak_alt_deg": 24.0,
+        "speed_kms": 66,
+        "zhr": 50,
+        "half_width_days": 3.0,
+        "start_m": 4, "start_d": 19,
+        "peak_m": 5, "peak_d": 6,
+        "end_m": 5, "end_d": 28,
+        "evening_favor": False,
+        "tip": "Ultra-fast Halley's Comet debris producing long 'earthgrazer' streaks skimming up from the southeastern horizon before dawn.",
+    },
+    {
+        "id": "perseids",
+        "name": "Perseids",
+        "parent": "Comet 109P/Swift-Tuttle",
+        "constellation": "Perseus",
+        "direction": "High Northeast (NE)",
+        "best_window_ct": "12:30 AM – 5:00 AM CDT",
+        "peak_alt_deg": 62.0,
+        "speed_kms": 59,
+        "zhr": 100,
+        "half_width_days": 2.0,
+        "start_m": 7, "start_d": 17,
+        "peak_m": 8, "peak_d": 13,
+        "end_m": 8, "end_d": 24,
+        "evening_favor": False,
+        "tip": "Summer's premier meteor shower — bright, fast streaks and frequent fireballs ramping up strongly after midnight.",
+    },
+    {
+        "id": "orionids",
+        "name": "Orionids",
+        "parent": "Halley's Comet (1P/Halley)",
+        "constellation": "Orion",
+        "direction": "High South-Southeast (SSE)",
+        "best_window_ct": "1:30 AM – 5:30 AM CDT",
+        "peak_alt_deg": 64.0,
+        "speed_kms": 66,
+        "zhr": 20,
+        "half_width_days": 3.0,
+        "start_m": 10, "start_d": 2,
+        "peak_m": 10, "peak_d": 21,
+        "end_m": 11, "end_d": 7,
+        "evening_favor": False,
+        "tip": "Crisp autumn meteors from Halley's Comet — look slightly away from Orion for the longest glowing streaks.",
+    },
+    {
+        "id": "leonids",
+        "name": "Leonids",
+        "parent": "Comet 55P/Tempel-Tuttle",
+        "constellation": "Leo",
+        "direction": "High East-Southeast (ESE)",
+        "best_window_ct": "2:00 AM – 5:30 AM CST",
+        "peak_alt_deg": 62.0,
+        "speed_kms": 71,
+        "zhr": 15,
+        "half_width_days": 1.2,
+        "start_m": 11, "start_d": 6,
+        "peak_m": 11, "peak_d": 17,
+        "end_m": 11, "end_d": 30,
+        "evening_favor": False,
+        "tip": "Fastest major meteor shower of the year (~159k mph), famous for sharp green-blue streaks and smoky trails.",
+    },
+    {
+        "id": "geminids",
+        "name": "Geminids",
+        "parent": "Asteroid 3200 Phaethon",
+        "constellation": "Gemini",
+        "direction": "Nearly Overhead (East → West)",
+        "best_window_ct": "9:30 PM – 4:30 AM CST",
+        "peak_alt_deg": 82.0,
+        "speed_kms": 35,
+        "zhr": 120,
+        "half_width_days": 1.4,
+        "start_m": 12, "start_d": 4,
+        "peak_m": 12, "peak_d": 14,
+        "end_m": 12, "end_d": 20,
+        "evening_favor": False,
+        "tip": "The strongest, most reliable shower of the year — bright multicolored meteors start as early as 9–10 PM CT and peak around 2 AM.",
+    },
+]
+
+# NASA-verified major Lunar & Solar Eclipses clearly visible from Arkansas (2028–2033; skips subtle penumbral eclipses)
+ARKANSAS_MAJOR_ECLIPSES: list[dict[str, Any]] = [
+    {
+        "id": "lunar-partial-2028-01-11",
+        "kind": "lunar",
+        "name": "Partial Lunar Eclipse",
+        "event_date": dt.date(2028, 1, 11),
+        "window_ct": "9:13 PM – 11:15 PM CST (Max 10:13 PM)",
+        "direction": "High East-Southeast (ESE)",
+        "detail": "Earth's dark shadow clips the Moon's edge in prime Arkansas evening hours — easy naked-eye viewing.",
+        "tip": "No special glasses needed for lunar eclipses; binoculars make the shadow edge pop even sharper.",
+    },
+    {
+        "id": "solar-partial-2028-01-26",
+        "kind": "solar",
+        "name": "Partial Solar Eclipse",
+        "event_date": dt.date(2028, 1, 26),
+        "window_ct": "Morning (~7:30 AM – 9:30 AM CST)",
+        "direction": "Low Southeast (SE)",
+        "detail": "The Moon takes a noticeable bite out of the morning Sun across Arkansas.",
+        "tip": "ALWAYS wear certified ISO 12312-2 solar eclipse glasses — never look directly at a partial solar eclipse unprotected.",
+    },
+    {
+        "id": "solar-partial-2029-01-14",
+        "kind": "solar",
+        "name": "Partial Solar Eclipse",
+        "event_date": dt.date(2029, 1, 14),
+        "window_ct": "Midday (~10:00 AM – 12:30 PM CST)",
+        "direction": "South-Southeast (SSE)",
+        "detail": "A prominent midday partial solar eclipse crosses North America with strong partial coverage across Arkansas.",
+        "tip": "ALWAYS wear certified ISO 12312-2 solar eclipse glasses — sunglasses are NOT safe for viewing the Sun.",
+    },
+    {
+        "id": "lunar-total-2029-06-25",
+        "kind": "lunar",
+        "name": "Total Lunar Eclipse ('Blood Moon')",
+        "event_date": dt.date(2029, 6, 25),
+        "window_ct": "8:30 PM – 12:15 AM CDT (Totality ~9:45–11:20 PM)",
+        "direction": "Southeast → South",
+        "detail": "A premier prime-time Total Lunar Eclipse turning the Full Moon deep copper-red over all of Arkansas!",
+        "tip": "Safe to view with bare eyes or binoculars; step away from porch lights to see the deep coppery red glow.",
+    },
+    {
+        "id": "lunar-total-2029-12-20",
+        "kind": "lunar",
+        "name": "Total Lunar Eclipse ('Blood Moon')",
+        "event_date": dt.date(2029, 12, 20),
+        "window_ct": "Afternoon / Moonrise Evening (Dec 20 CST)",
+        "direction": "East-Northeast (ENE)",
+        "detail": "A winter Total Lunar Eclipse turning the rising Full Moon copper-red across Arkansas skies.",
+        "tip": "Find a clear view toward the eastern horizon around sunset and moonrise for dramatic twilight photos.",
+    },
+    {
+        "id": "lunar-total-2033-04-14",
+        "kind": "lunar",
+        "name": "Total Lunar Eclipse ('Blood Moon')",
+        "event_date": dt.date(2033, 4, 14),
+        "window_ct": "Evening into Overnight (Apr 14 CDT)",
+        "direction": "Southeast → South",
+        "detail": "Spring Total Lunar Eclipse plunging the Full Moon into Earth's deep umbra across Arkansas.",
+        "tip": "Safe for naked-eye viewing; check Arkansas cloud cover on heelerwn.com/space-weather before heading out.",
+    },
+]
+
+
+def _moon_illum_and_dist_km(utc_dt: dt.datetime) -> tuple[int, float, float]:
+    """Return (illumination_pct, earth_moon_distance_km, elongation_deg) via Meeus lunar elements."""
+    jd = utc_dt.timestamp() / 86400.0 + 2440587.5
+    t = (jd - 2451545.0) / 36525.0
+    d_deg = (297.8501921 + 445267.1114034 * t) % 360.0
+    m_deg = (357.5291092 + 35999.0502909 * t) % 360.0
+    mp_deg = (134.9633964 + 477198.8675055 * t) % 360.0
+    d_r, m_r, mp_r = math.radians(d_deg), math.radians(m_deg), math.radians(mp_deg)
+    # Phase angle i (deg) -> illumination %
+    i_deg = (
+        180.0
+        - d_deg
+        - 6.289 * math.sin(mp_r)
+        + 2.100 * math.sin(m_r)
+        - 1.274 * math.sin(2.0 * d_r - mp_r)
+        - 0.658 * math.sin(2.0 * d_r)
+        - 0.214 * math.sin(2.0 * mp_r)
+        - 0.110 * math.sin(d_r)
+    )
+    illum = int(round(max(0.0, min(100.0, 50.0 * (1.0 + math.cos(math.radians(i_deg)))))))
+    # Earth-Moon center distance (km)
+    dist_km = (
+        385000.56
+        - 20905.355 * math.cos(mp_r)
+        - 3699.111 * math.cos(2.0 * d_r - mp_r)
+        - 2955.968 * math.cos(2.0 * d_r)
+        - 569.925 * math.cos(2.0 * mp_r)
+    )
+    return illum, dist_km, d_deg
+
+
+def _moon_glare_label(illum_pct: int) -> str:
+    if illum_pct >= 70:
+        return f"Bright Moon ({illum_pct}% lit)"
+    if illum_pct >= 40:
+        return f"Moderate Moon ({illum_pct}% lit)"
+    if illum_pct >= 15:
+        return f"Low Moon ({illum_pct}% lit)"
+    return f"Ideal Dark Moon ({illum_pct}% lit)"
+
+
+def _compute_meteor_event_details(shower: dict[str, Any], today_ct: dt.date) -> dict[str, Any]:
+    """Compute exact Arkansas active/peak status and realistic hourly rates matching frontend/src/utils/nightSky.ts."""
+    chosen_start = chosen_peak = chosen_end = today_ct
+    for cand_yr in (today_ct.year - 1, today_ct.year, today_ct.year + 1):
+        s_yr = cand_yr - 1 if shower["start_m"] > shower["peak_m"] else cand_yr
+        e_yr = cand_yr + 1 if shower["end_m"] < shower["peak_m"] else cand_yr
+        s_d = dt.date(s_yr, shower["start_m"], shower["start_d"])
+        p_d = dt.date(cand_yr, shower["peak_m"], shower["peak_d"])
+        e_d = dt.date(e_yr, shower["end_m"], shower["end_d"])
+        if e_d >= today_ct:
+            chosen_start, chosen_peak, chosen_end = s_d, p_d, e_d
+            break
+
+    peak_night = chosen_peak if shower.get("evening_favor") else (chosen_peak - dt.timedelta(days=1))
+    days_until_peak = (peak_night - today_ct).days
+    is_active = chosen_start <= today_ct <= chosen_end
+
+    # Evaluate moonlight around 2:00 AM CT (08:00 UTC) on peak night and tonight
+    peak_eval_utc = dt.datetime(chosen_peak.year, chosen_peak.month, chosen_peak.day, 8, 0, tzinfo=dt.timezone.utc)
+    tonight_eval_utc = dt.datetime(today_ct.year, today_ct.month, today_ct.day, 8, 0, tzinfo=dt.timezone.utc) + dt.timedelta(days=1)
+    peak_moon_pct, _, _ = _moon_illum_and_dist_km(peak_eval_utc)
+    cur_moon_pct, _, _ = _moon_illum_and_dist_km(tonight_eval_utc)
+
+    alt_scale = max(0.25, math.sin(math.radians(max(15.0, float(shower["peak_alt_deg"])))))
+    # Approximate moonlight penalty during viewing window (softened slightly for partial-night Moon presence)
+    peak_moon_scale = 1.0 - 0.50 * (peak_moon_pct / 100.0)
+    peak_hi = max(2, round(shower["zhr"] * 0.65 * alt_scale * peak_moon_scale))
+    peak_lo = max(1, min(peak_hi - 1, round(peak_hi * 0.65)))
+    peak_rate_ar = f"~{peak_lo}–{peak_hi} meteors/hr"
+
+    current_rate_ar: str | None = None
+    if is_active:
+        if days_until_peak == 0:
+            current_rate_ar = peak_rate_ar
+        else:
+            cur_moon_scale = 1.0 - 0.50 * (cur_moon_pct / 100.0)
+            hw = float(shower["half_width_days"])
+            act_factor = max(0.025, 1.0 / (1.0 + (abs(days_until_peak) / hw) ** 2))
+            raw_cur = shower["zhr"] * 0.65 * alt_scale * cur_moon_scale * act_factor
+            cur_hi = max(1, min(peak_hi, round(raw_cur)))
+            if cur_hi <= 1:
+                current_rate_ar = "~1–2 meteors/hr"
+            else:
+                cur_lo = max(1, min(cur_hi - 1, round(cur_hi * 0.65)))
+                current_rate_ar = f"~{cur_lo}–{cur_hi} meteors/hr"
+
+    if shower.get("evening_favor"):
+        peak_date_label = f"{chosen_peak.strftime('%b %-d')} evening"
+    elif peak_night.month == chosen_peak.month:
+        peak_date_label = f"{peak_night.strftime('%b %-d')}–{chosen_peak.day}"
+    else:
+        peak_date_label = f"{peak_night.strftime('%b %-d')}–{chosen_peak.strftime('%b %-d')}"
+
+    return {
+        "shower": shower,
+        "start_date": chosen_start,
+        "peak_date": chosen_peak,
+        "peak_night": peak_night,
+        "end_date": chosen_end,
+        "days_until_peak": days_until_peak,
+        "is_active": is_active,
+        "peak_date_label": peak_date_label,
+        "active_range_label": f"{chosen_start.strftime('%b %-d')} – {chosen_end.strftime('%b %-d')}",
+        "peak_rate_ar": peak_rate_ar,
+        "current_rate_ar": current_rate_ar,
+        "peak_moon_pct": peak_moon_pct,
+        "cur_moon_pct": cur_moon_pct,
+        "moon_label": _moon_glare_label(peak_moon_pct if days_until_peak >= 0 else cur_moon_pct),
+    }
+
+
+def _fetch_ar_night_viewing_skies(target_date: dt.date) -> tuple[dict[str, dict[str, Any]], str]:
+    """Fetch 11-hub Arkansas sky conditions & overnight lows for `target_date` (for space event viewing map)."""
+    target_iso = target_date.isoformat()
+    hub_skies: dict[str, dict[str, Any]] = {}
+    clear_cnt = 0
+    partly_cnt = 0
+    cloudy_cnt = 0
+
+    def _get(hid: str) -> dict[str, Any] | None:
+        try:
+            return http_get_json(f"{API_BASE}/api/home?location={hid}", 20)
+        except Exception:
+            return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        futs = {ex.submit(_get, hid): hid for hid, _, _, _ in REGIONAL_HUBS}
+        for fut, hid in futs.items():
+            h = fut.result()
+            if not isinstance(h, dict):
+                continue
+            chosen = None
+            td = h.get("today") or {}
+            if str(td.get("date") or "") == target_iso:
+                chosen = td
+            else:
+                for d in h.get("daily") or []:
+                    if str(d.get("date") or "") == target_iso:
+                        chosen = d
+                        break
+            if not chosen:
+                chosen = td if td else ((h.get("daily") or [{}])[0])
+            cond = str(chosen.get("condition") or "Fair")
+            pop = int(chosen.get("precip_chance_pct") or 0)
+            lo_min = chosen.get("low_min_f")
+            lo_max = chosen.get("low_max_f", lo_min)
+            lo_f = round((float(lo_min) + float(lo_max)) / 2.0) if lo_min is not None else None
+            c_low = cond.lower()
+            if pop >= 45 or "rain" in c_low or "storm" in c_low or "snow" in c_low or "overcast" in c_low or c_low.strip() == "cloudy":
+                quality = "poor"
+                cloudy_cnt += 1
+            elif "mostly cloudy" in c_low:
+                quality = "fair"
+                cloudy_cnt += 1
+            elif "partly" in c_low:
+                quality = "good"
+                partly_cnt += 1
+            else:
+                quality = "great"
+                clear_cnt += 1
+            hub_skies[hid] = {
+                "condition": cond,
+                "short_sky": _short_sky_word(cond),
+                "pop": pop,
+                "low_f": lo_f,
+                "quality": quality,
+            }
+
+    total = max(1, len(hub_skies))
+    if clear_cnt >= total * 0.6:
+        summary = "Mostly clear skies across Arkansas — favorable stargazing!"
+    elif (clear_cnt + partly_cnt) >= total * 0.55:
+        summary = "Partly clear to clear across much of Arkansas — good viewing breaks."
+    elif cloudy_cnt >= total * 0.7:
+        summary = "Clouds or rain may limit viewing across much of Arkansas — watch for clearing breaks."
+    else:
+        summary = "Mixed clouds across Arkansas — check local sky breaks on heelerwn.com."
+    return hub_skies, summary
+
+
+def evaluate_space_event_candidate(
+    state: dict[str, Any],
+    now_ct: dt.datetime,
+    force_preview: bool = False,
+) -> dict[str, Any] | None:
+    """Select the highest-priority major space/night-sky event eligible for an Arkansas Facebook post."""
+    today_ct = now_ct.date()
+    now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
+    posted = state.get("posted_space_events") or {}
+    hour = now_ct.hour
+    mins = hour * 60 + now_ct.minute
+
+    # 1. Live NOAA Space Weather (/api/space-weather): G4/G5 Urgent Aurora, G3 Aurora Watch, R3+/S3+ Solar Flare
+    sw: dict[str, Any] | None = None
+    try:
+        sw = http_get_json(f"{API_BASE}/api/space-weather", 15)
+    except Exception:
+        sw = None
+
+    if isinstance(sw, dict):
+        g_lvl = int((sw.get("g_scale") or {}).get("level") or 0)
+        r_lvl = int((sw.get("r_scale") or {}).get("level") or 0)
+        s_lvl = int((sw.get("s_scale") or {}).get("level") or 0)
+        kp_cur = float(sw.get("kp_current") or 0.0)
+        kp_3d = float(sw.get("kp_3day_max") or 0.0)
+        f3_max_g = max((int(d.get("g_scale") or 0) for d in (sw.get("forecast_3day") or [])), default=0)
+        aur_lvl = str(sw.get("arkansas_aurora_level") or "unlikely").lower()
+        effective_g = max(g_lvl, f3_max_g)
+
+        # Tier 1: Urgent G4/G5 Severe-Extreme Geomagnetic Storm (Arkansas aurora actually possible!)
+        if g_lvl >= 4 or kp_cur >= 7.5 or aur_lvl in ("likely", "overhead"):
+            dedup_key = f"aurora:g{max(4, g_lvl)}:{today_ct.isoformat()}"
+            prev_g = int(state.get("last_space_aurora_g") or 0)
+            elapsed_sp = now_ts - float(state.get("last_space_ts") or 0)
+            upgraded_g = g_lvl > prev_g and g_lvl >= 4
+            if force_preview or (7 <= hour <= 23 and (upgraded_g or (dedup_key not in posted and elapsed_sp >= 12 * 3600))):
+                return {
+                    "category": "aurora_urgent",
+                    "urgent": True,
+                    "dedup_key": dedup_key,
+                    "aurora_g": max(4, g_lvl),
+                    "target_date": today_ct,
+                    "badge_text": f"SPACE WEATHER ALERT · G{max(4, g_lvl)} GEOMAGNETIC STORM",
+                    "badge_color": (124, 58, 237),
+                    "accent_color": (52, 211, 153),
+                    "card_border": (16, 185, 129),
+                    "title": f"Arkansas Aurora Alert — G{max(4, g_lvl)} Geomagnetic Storm (Kp {kp_cur:.1f})",
+                    "subtitle": "Live NOAA SWPC Alert · Look North After Dark · Arkansas Cloud Forecast",
+                    "space_weather": sw,
+                }
+
+        # Tier 2: G3 Strong Geomagnetic Storm Watch / Forecast (48h cooldown, daytime/evening)
+        if effective_g >= 3 or kp_3d >= 7.0:
+            dedup_key = f"aurora:g3:{today_ct.strftime('%Y-W%W')}"
+            elapsed_sp = now_ts - float(state.get("last_space_ts") or 0)
+            if force_preview or (10 <= hour <= 20 and dedup_key not in posted and elapsed_sp >= 48 * 3600):
+                return {
+                    "category": "aurora_watch",
+                    "urgent": False,
+                    "dedup_key": dedup_key,
+                    "aurora_g": effective_g,
+                    "target_date": today_ct,
+                    "badge_text": f"ARKANSAS AURORA WATCH · G{effective_g} STORM FORECAST",
+                    "badge_color": (16, 128, 108),
+                    "accent_color": (52, 211, 153),
+                    "card_border": (20, 184, 166),
+                    "title": f"Arkansas Aurora Watch — G{effective_g} Strong Storm (Peak Kp {max(kp_cur, kp_3d):.1f})",
+                    "subtitle": "Official NOAA SWPC 3-Day Forecast · Northern Horizon Camera Potential",
+                    "space_weather": sw,
+                }
+
+        # Tier 3: Major Solar Flare / Radiation Storm (R3+ or S3+)
+        if r_lvl >= 3 or s_lvl >= 3:
+            tag = f"R{r_lvl}" if r_lvl >= s_lvl else f"S{s_lvl}"
+            dedup_key = f"solar:{tag}:{today_ct.isoformat()}"
+            if force_preview or (8 <= hour <= 20 and dedup_key not in posted):
+                return {
+                    "category": "solar_flare",
+                    "urgent": False,
+                    "dedup_key": dedup_key,
+                    "aurora_g": g_lvl,
+                    "target_date": today_ct,
+                    "badge_text": f"MAJOR SOLAR EVENT · NOAA {tag} ACTIVE",
+                    "badge_color": (180, 83, 9),
+                    "accent_color": (251, 191, 36),
+                    "card_border": (217, 119, 6),
+                    "title": f"Strong Solar Activity ({sw.get('xray_class', tag)}) — NOAA {tag} Active",
+                    "subtitle": "Official NOAA SWPC Space Weather · HF Radio / GPS & CME Aurora Watch",
+                    "space_weather": sw,
+                }
+
+    # 2. Major Arkansas-Visible Eclipses (3 days before + Day of!)
+    for ecl in ARKANSAS_MAJOR_ECLIPSES:
+        d_until = (ecl["event_date"] - today_ct).days
+        if d_until not in (0, 3):
+            continue
+        stage = "day0" if d_until == 0 else "t-3"
+        dedup_key = f"eclipse:{ecl['id']}:{stage}"
+        if dedup_key in posted and not force_preview:
+            continue
+        win_ok = (9 * 60 <= mins <= 15 * 60 + 30) if (d_until == 0 and ecl["kind"] == "solar") else (
+            (12 * 60 <= mins <= 17 * 60 + 30) if d_until == 0 else (13 * 60 <= mins <= 19 * 60 + 30)
+        )
+        if force_preview or win_ok:
+            is_lunar = ecl["kind"] == "lunar"
+            lead_tag = "TONIGHT!" if (d_until == 0 and is_lunar) else ("TODAY!" if d_until == 0 else "IN 3 DAYS")
+            return {
+                "category": "eclipse",
+                "urgent": False,
+                "dedup_key": dedup_key,
+                "target_date": ecl["event_date"],
+                "days_until": d_until,
+                "eclipse": ecl,
+                "badge_text": f"{'LUNAR' if is_lunar else 'SOLAR'} ECLIPSE · {lead_tag}",
+                "badge_color": (153, 27, 27) if is_lunar else (180, 83, 9),
+                "accent_color": (248, 113, 113) if is_lunar else (251, 191, 36),
+                "card_border": (220, 38, 38) if is_lunar else (234, 179, 8),
+                "title": f"Arkansas {ecl['name']} — {ecl['event_date'].strftime('%a, %b %-d, %Y')}",
+                "subtitle": f"Arkansas Sky Forecast & Central Time Viewing Guide · {lead_tag}",
+            }
+
+    # 3. Major Meteor Showers (EXACTLY 2 days before peak night AND Day of peak night!)
+    meteor_details = [_compute_meteor_event_details(sh, today_ct) for sh in MAJOR_FB_METEOR_SHOWERS]
+    for md in meteor_details:
+        d_pk = md["days_until_peak"]
+        if d_pk not in (0, 2):
+            continue
+        stage = "day0" if d_pk == 0 else "t-2"
+        dedup_key = f"meteor:{md['shower']['id']}:{md['peak_night'].isoformat()}:{stage}"
+        if dedup_key in posted and not force_preview:
+            continue
+        win_ok = (12 * 60 <= mins <= 17 * 60 + 30) if d_pk == 0 else (13 * 60 <= mins <= 19 * 60 + 30)
+        if force_preview or win_ok:
+            sh = md["shower"]
+            lead_tag = "PEAK NIGHT TONIGHT" if d_pk == 0 else "PEAKS IN 2 NIGHTS"
+            return {
+                "category": "meteor",
+                "urgent": False,
+                "dedup_key": dedup_key,
+                "target_date": md["peak_night"],
+                "days_until": d_pk,
+                "meteor": md,
+                "badge_text": f"METEOR SHOWER · {lead_tag}",
+                "badge_color": (30, 64, 175),
+                "accent_color": (56, 189, 248),
+                "card_border": (14, 165, 233),
+                "title": f"{sh['name']} Meteor Shower — {lead_tag} ({md['peak_date_label']})",
+                "subtitle": f"Arkansas Viewing Window, Expected Meteors/Hr & Sky Forecast",
+            }
+
+    # 4. Supermoon (Perigee Full Moon < 360,000 km — only 2–3 times per year; Day Of afternoon!)
+    eve_utc = dt.datetime(today_ct.year, today_ct.month, today_ct.day, 23, 0, tzinfo=dt.timezone.utc)
+    m_illum, m_dist_km, m_elong = _moon_illum_and_dist_km(eve_utc)
+    near_full = abs(((m_elong - 180.0 + 180.0) % 360.0) - 180.0) <= 9.0 and m_illum >= 98
+    if near_full and m_dist_km <= 360_000.0:
+        dedup_key = f"supermoon:{today_ct.strftime('%Y-%m')}"
+        if dedup_key not in posted and 12 * 60 <= mins <= 17 * 60 + 30:
+            dist_mi = round(m_dist_km * 0.621371)
+            return {
+                "category": "supermoon",
+                "urgent": False,
+                "dedup_key": dedup_key,
+                "target_date": today_ct,
+                "supermoon": {"illum_pct": m_illum, "dist_km": round(m_dist_km), "dist_mi": dist_mi},
+                "badge_text": "NIGHT SKY EVENT · SUPERMOON TONIGHT",
+                "badge_color": (67, 56, 202),
+                "accent_color": (226, 232, 240),
+                "card_border": (129, 140, 248),
+                "title": f"Arkansas Supermoon Tonight — {today_ct.strftime('%a, %b %-d')}",
+                "subtitle": f"Perigee Full Moon (~{dist_mi:,} mi away) · Arkansas Evening Viewing Skies",
+            }
+
+    # Preview fallback for --dry-run space / --post-now space: show nearest upcoming/active major meteor shower!
+    if force_preview:
+        meteor_details.sort(key=lambda x: x["days_until_peak"] if x["days_until_peak"] >= 0 else 400 + abs(x["days_until_peak"]))
+        md = meteor_details[0]
+        sh = md["shower"]
+        d_pk = md["days_until_peak"]
+        lead_tag = "PEAK NIGHT TONIGHT" if d_pk == 0 else (f"PEAKS IN {d_pk} NIGHTS" if d_pk > 0 else "ACTIVE NOW")
+        return {
+            "category": "meteor",
+            "urgent": False,
+            "dedup_key": f"meteor:{sh['id']}:{md['peak_night'].isoformat()}:preview",
+            "target_date": md["peak_night"],
+            "days_until": d_pk,
+            "meteor": md,
+            "badge_text": f"METEOR SHOWER · {lead_tag}",
+            "badge_color": (30, 64, 175),
+            "accent_color": (56, 189, 248),
+            "card_border": (14, 165, 233),
+            "title": f"{sh['name']} Meteor Shower — {lead_tag} ({md['peak_date_label']})",
+            "subtitle": "Arkansas Viewing Window, Expected Meteors/Hr & Sky Forecast",
+        }
+    return None
+
+
+def render_space_event_graphic(
+    cand: dict[str, Any],
+    hub_skies: dict[str, dict[str, Any]],
+    sky_summary: str,
+    out_path: Path,
+) -> Path:
+    canvas = Image.new("RGBA", (1200, 750), (8, 12, 24, 255))
+    badge_color = tuple(cand["badge_color"])
+    accent = tuple(cand["accent_color"])
+    card_border = tuple(cand["card_border"])
+
+    draw_header_footer(
+        canvas,
+        badge_text=cand["badge_text"],
+        badge_color=badge_color,
+        title=cand["title"],
+        subtitle=cand["subtitle"],
+        footer_right="heelerwn.com/space-weather",
+    )
+
+    # Left Map: Live Arkansas Viewing Skies across 11 hubs
+    map_box = (32, 128, 756, 694)
+    d_bg = ImageDraw.Draw(canvas)
+    d_bg.rounded_rectangle((30, 126, 758, 696), radius=18, fill=(11, 16, 30, 255), outline=(*card_border, 225), width=2)
+    proj = draw_arkansas_base(canvas, map_box, round_bottom=True, radius=16, monochrome=False)
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+
+    plot_hubs = [
+        ("fayetteville-ar", "Fayetteville", 36.0626, -94.1574, -4, -26),
+        ("harrison-ar", "Harrison", 36.2298, -93.1077, 14, 28),
+        ("jonesboro-ar", "Jonesboro", 35.8423, -90.7043, -4, -26),
+        ("fort-smith-ar", "Fort Smith", 35.3859, -94.3985, -8, 28),
+        ("russellville-ar", "Russellville", 35.2784, -93.1338, 2, -28),
+        ("beebe-ar", "Beebe", 35.0726, -91.8915, 38, -24),
+        ("little-rock-ar", "Little Rock", 34.7465, -92.2896, 12, 26),
+        ("hot-springs-ar", "Hot Springs", 34.5037, -93.0552, -32, 28),
+        ("pine-bluff-ar", "Pine Bluff", 34.2284, -92.0032, 34, 26),
+        ("texarkana-ar", "Texarkana", 33.4418, -94.0377, 18, -26),
+        ("el-dorado-ar", "El Dorado", 33.2076, -92.6663, 24, -26),
+    ]
+    q_colors = {
+        "great": (52, 211, 153),
+        "good": (56, 189, 248),
+        "fair": (251, 191, 36),
+        "poor": (248, 113, 113),
+    }
+    for hid, name, lat, lon, dx, dy in plot_hubs:
+        sk = hub_skies.get(hid)
+        if not sk:
+            continue
+        px, py = proj.pt(lon, lat)
+        v_col = q_colors.get(sk["quality"], (248, 250, 252))
+        val_txt = f"{sk['short_sky']} · {sk['low_f']}°" if sk["low_f"] is not None else sk["short_sky"]
+        od.line([(px, py), (px + dx, py + dy)], fill=(148, 163, 184, 165), width=2)
+        od.ellipse((px - 4.5, py - 4.5, px + 4.5, py + 4.5), fill=(15, 23, 42, 245), outline=(*v_col, 255), width=2)
+        draw_city_pill(
+            od, px + dx, py + dy, name, val_txt,
+            pill_bg=(10, 15, 28, 240), val_color=v_col, border_color=(*v_col, 200),
+        )
+
+    # Bottom-left map legend tag
+    f_tag = load_font(12, bold=True)
+    t_date = cand["target_date"].strftime("%b %-d")
+    tag_txt = f"Arkansas Viewing Skies & Overnight Lows ({t_date})"
+    tb = od.textbbox((0, 0), tag_txt, font=f_tag)
+    od.rounded_rectangle((46, 656, 46 + (tb[2] - tb[0]) + 22, 682), radius=8, fill=(10, 16, 28, 232), outline=(*accent, 210), width=1)
+    od.text((57, 662), tag_txt, fill=(*accent, 255), font=f_tag)
+
+    draw_map_attribution(od, map_box)
+    composite_clipped(canvas, overlay, map_box, radius=16, round_bottom=True)
+
+    # Right Cosmic Broadcast Panel
+    d = ImageDraw.Draw(canvas)
+    d.rounded_rectangle((774, 128, 1168, 694), radius=18, fill=(14, 20, 36), outline=card_border, width=2)
+    d.line([(798, 130), (1144, 130)], fill=accent, width=3)
+
+    f_sec = load_font(13, bold=True)
+    f_big = load_font(22, bold=True)
+    f_med = load_font(16, bold=True)
+    f_body = load_font(14, bold=False)
+    f_small = load_font(13, bold=False)
+
+    cat = cand["category"]
+    y = 148
+    if cat == "meteor":
+        md = cand["meteor"]
+        sh = md["shower"]
+        d.text((796, y), "ARKANSAS METEOR FORECAST", fill=accent, font=f_sec)
+        y += 24
+        d.text((796, y), fit_single_line(d, f"{sh['name']} ({sh['constellation']})", f_big, 350), fill=(255, 255, 255), font=f_big)
+        y += 32
+        d.text((796, y), fit_single_line(d, f"Peak: {md['peak_date_label']} · Active {md['active_range_label']}", f_small, 350), fill=(148, 163, 184), font=f_small)
+        y += 28
+
+        # Rate box (Active shows BOTH Current Tonight + Expected Peak; Non-active shows Expected Peak)
+        d.rounded_rectangle((794, y, 1148, y + 106), radius=12, fill=(20, 31, 56), outline=(56, 189, 248), width=1)
+        if md["is_active"] and md["current_rate_ar"]:
+            lbl_cur = "CURRENT (PEAK TONIGHT)" if md["days_until_peak"] == 0 else "CURRENT APPROX. RATE (TONIGHT)"
+            d.text((810, y + 10), lbl_cur, fill=(125, 211, 252), font=load_font(11, bold=True))
+            d.text((810, y + 26), md["current_rate_ar"], fill=(255, 255, 255), font=load_font(20, bold=True))
+            d.line((810, y + 56, 1132, y + 56), fill=(44, 62, 96), width=1)
+            d.text((810, y + 63), f"EXPECTED PEAK RATE ({md['peak_date_label'].upper()})", fill=(165, 180, 252), font=load_font(11, bold=True))
+            d.text((810, y + 79), md["peak_rate_ar"], fill=(250, 204, 21), font=load_font(17, bold=True))
+        else:
+            d.text((810, y + 14), f"EXPECTED PEAK IN ARKANSAS ({md['peak_date_label'].upper()})", fill=(165, 180, 252), font=load_font(11, bold=True))
+            d.text((810, y + 36), md["peak_rate_ar"], fill=(250, 204, 21), font=load_font(24, bold=True))
+            d.text((810, y + 74), f"Speed: ~{round(sh['speed_kms'] * 2236.936 / 1000):,}k mph · {sh['parent']}", fill=(148, 163, 184), font=load_font(12, bold=False))
+        y += 120
+
+        rows = [
+            ("BEST TIME TO VIEW", sh["best_window_ct"], (56, 189, 248)),
+            ("WHERE TO LOOK", f"{sh['direction']} ({sh['constellation']})", (241, 245, 249)),
+            ("MOONLIGHT", md["moon_label"], (251, 191, 36) if md["peak_moon_pct"] >= 45 else (52, 211, 153)),
+        ]
+        for rl, rv, rc in rows:
+            d.text((796, y), rl, fill=(148, 163, 184), font=load_font(11, bold=True))
+            d.text((796, y + 16), fit_single_line(d, rv, f_med, 350), fill=rc, font=f_med)
+            y += 44
+        tip_txt = sh["tip"]
+
+    elif cat in ("aurora_urgent", "aurora_watch", "solar_flare"):
+        sw = cand["space_weather"]
+        g_sc = sw.get("g_scale") or {}
+        r_sc = sw.get("r_scale") or {}
+        s_sc = sw.get("s_scale") or {}
+        d.text((796, y), "OFFICIAL NOAA SWPC TELEMETRY", fill=accent, font=f_sec)
+        y += 26
+        d.rounded_rectangle((794, y, 1148, y + 100), radius=12, fill=(18, 34, 44), outline=card_border, width=1)
+        d.text((810, y + 10), f"G{g_sc.get('level', 0)} {g_sc.get('label', 'Quiet')} · R{r_sc.get('level', 0)} · S{s_sc.get('level', 0)}", fill=accent, font=load_font(20, bold=True))
+        d.text((810, y + 40), f"Live Kp: {float(sw.get('kp_current') or 0):.1f}  |  3-Day Peak Kp: {float(sw.get('kp_3day_max') or 0):.1f}", fill=(255, 255, 255), font=f_med)
+        bz = sw.get("solar_wind_bz_nt")
+        spd = sw.get("solar_wind_speed_kms")
+        sw_line = f"Solar Wind: {round(spd)} km/s" if spd else "Solar Wind: Monitoring"
+        if bz is not None:
+            sw_line += f" · Bz {bz:+.1f} nT"
+        d.text((810, y + 68), fit_single_line(d, sw_line, f_small, 326), fill=(186, 204, 226), font=f_small)
+        y += 116
+        d.text((796, y), "ARKANSAS AURORA OUTLOOK", fill=(148, 163, 184), font=load_font(11, bold=True))
+        y += 18
+        for ln in wrap_text(d, str(sw.get("arkansas_aurora_verdict") or "Monitoring northern horizon"), f_med, 350, max_lines=2):
+            d.text((796, y), ln, fill=(52, 211, 153), font=f_med)
+            y += 22
+        y += 8
+        tip_txt = str(sw.get("arkansas_aurora_detail") or "Look low on the northern horizon away from city lights; phone night mode picks up red/green glow first.")
+
+    elif cat == "eclipse":
+        ecl = cand["eclipse"]
+        d.text((796, y), "ARKANSAS ECLIPSE VIEWING GUIDE", fill=accent, font=f_sec)
+        y += 26
+        d.text((796, y), fit_single_line(d, ecl["name"], f_big, 350), fill=(255, 255, 255), font=f_big)
+        y += 38
+        rows = [
+            ("ARKANSAS TIME WINDOW", ecl["window_ct"], accent),
+            ("WHERE TO LOOK", ecl["direction"], (241, 245, 249)),
+        ]
+        for rl, rv, rc in rows:
+            d.text((796, y), rl, fill=(148, 163, 184), font=load_font(11, bold=True))
+            for ln in wrap_text(d, rv, f_med, 350, max_lines=2):
+                d.text((796, y + 16), ln, fill=rc, font=f_med)
+                y += 22
+            y += 26
+        tip_txt = ecl["tip"]
+
+    else:  # supermoon
+        sm = cand["supermoon"]
+        d.text((796, y), "PERIGEE FULL MOON TELEMETRY", fill=accent, font=f_sec)
+        y += 28
+        d.text((796, y), f"{sm['illum_pct']}% Illuminated", fill=(255, 255, 255), font=f_big)
+        y += 34
+        d.text((796, y), f"Distance: ~{sm['dist_mi']:,} miles ({sm['dist_km']:,} km)", fill=(125, 211, 252), font=f_med)
+        y += 32
+        d.text((796, y), "Best Time: At Sunset / Moonrise (Look East)", fill=(250, 204, 21), font=f_body)
+        y += 32
+        tip_txt = "Supermoons appear up to 14% larger and 30% brighter than distant Full Moons — best photographed low on the eastern horizon at moonrise."
+
+    # Sky Forecast + Viewing Tip Box at bottom of right panel
+    d.line((796, 512, 1146, 512), fill=(44, 58, 84), width=1)
+    d.text((796, 524), "ARKANSAS SKY FORECAST & TIPS", fill=accent, font=load_font(12, bold=True))
+    ty = 544
+    for ln in wrap_text(d, sky_summary, f_body, 350, max_lines=2):
+        d.text((796, ty), ln, fill=(241, 245, 249), font=f_body)
+        ty += 20
+    ty += 6
+    for ln in wrap_text(d, tip_txt, f_small, 350, max_lines=3):
+        d.text((796, ty), ln, fill=(186, 204, 226), font=f_small)
+        ty += 18
+
+    d.rounded_rectangle((796, 646, 1146, 680), radius=10, fill=(23, 37, 84))
+    cta = "Arkansas Star Dome & Sky Guide: heelerwn.com/space-weather"
+    cb = d.textbbox((0, 0), cta, font=load_font(11, bold=True))
+    d.text((796 + (350 - (cb[2] - cb[0])) / 2, 657), cta, fill=(191, 219, 254), font=load_font(11, bold=True))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(out_path, format="PNG", optimize=True)
+    return out_path
+
+
+def build_space_event_post(
+    state: dict[str, Any] | None = None,
+    force_preview: bool = False,
+    precomputed: dict[str, Any] | None = None,
+) -> tuple[str, Path, dict[str, Any]] | None:
+    now_ct = dt.datetime.now(CT)
+    cand = precomputed or evaluate_space_event_candidate(state or {}, now_ct, force_preview=force_preview)
+    if cand is None:
+        return None
+
+    hub_skies, sky_summary = _fetch_ar_night_viewing_skies(cand["target_date"])
+    cat = cand["category"]
+    sky_examples = []
+    for hid, lbl in [("fayetteville-ar", "Northwest AR"), ("little-rock-ar", "Central AR"), ("jonesboro-ar", "Northeast AR"), ("el-dorado-ar", "South AR")]:
+        sk = hub_skies.get(hid)
+        if sk:
+            lo_part = f", low near {sk['low_f']}°F" if sk["low_f"] is not None else ""
+            sky_examples.append(f"{lbl}: {sk['condition']} ({sk['pop']}% precip{lo_part})")
+
+    if cat == "meteor":
+        md = cand["meteor"]
+        sh = md["shower"]
+        d_pk = md["days_until_peak"]
+        timing_note = (
+            f"PEAK NIGHT IS TONIGHT ({md['peak_date_label']})!"
+            if d_pk == 0
+            else f"2-DAY HEADS-UP: Peak night is in {d_pk} nights ({md['peak_date_label']})."
+        )
+        rate_line = (
+            f"Current Approximate Rate Tonight: {md['current_rate_ar']} | Expected Peak Rate in Arkansas ({md['peak_date_label']}): {md['peak_rate_ar']}"
+            if md["is_active"] and md["current_rate_ar"]
+            else f"Expected Peak Rate in Arkansas ({md['peak_date_label']}): {md['peak_rate_ar']} (peak rate)"
+        )
+        facts = (
+            f"Event: {sh['name']} Meteor Shower ({sh['parent']}, radiant in {sh['constellation']})\n"
+            f"Timing Alert: {timing_note}\n"
+            f"Rates: {rate_line}\n"
+            f"Best Arkansas Viewing Window: {sh['best_window_ct']}\n"
+            f"Where to Look: {sh['direction']}\n"
+            f"Moonlight: {md['moon_label']}\n"
+            f"Arkansas Sky Forecast ({cand['target_date'].strftime('%b %-d')}): {sky_summary} | {' ; '.join(sky_examples)}\n"
+            f"Viewing Tip: {sh['tip']}\n"
+            "Required link at end: https://heelerwn.com/space-weather"
+        )
+        fallback = (
+            f"🌠 {cand['title']}\n\n"
+            f"• Rates in Arkansas: {rate_line}.\n"
+            f"• Best Time & Direction: {sh['best_window_ct']} — look {sh['direction']} ({md['moon_label']}).\n"
+            f"• Arkansas Sky Forecast: {sky_summary}\n"
+            f"• Tip: {sh['tip']}\n\n"
+            "Live Arkansas Star Dome, Moon phases & meteor guide: https://heelerwn.com/space-weather"
+        )
+    elif cat in ("aurora_urgent", "aurora_watch", "solar_flare"):
+        sw = cand["space_weather"]
+        facts = (
+            f"Event: {cand['title']}\n"
+            f"Official NOAA SWPC Scales: G{(sw.get('g_scale') or {}).get('level', 0)} / R{(sw.get('r_scale') or {}).get('level', 0)} / S{(sw.get('s_scale') or {}).get('level', 0)}\n"
+            f"Kp Index: Live Kp {float(sw.get('kp_current') or 0):.1f} | 3-Day Peak Kp {float(sw.get('kp_3day_max') or 0):.1f}\n"
+            f"Arkansas Aurora Verdict: {sw.get('arkansas_aurora_verdict', '')} — {sw.get('arkansas_aurora_detail', '')}\n"
+            f"Arkansas Sky Forecast Tonight: {sky_summary} | {' ; '.join(sky_examples)}\n"
+            "IMPORTANT: Be honest about Arkansas aurora visibility (look low on the northern horizon away from city lights; camera/phone night mode often reveals red/green glow before bare eyes).\n"
+            "Required link at end: https://heelerwn.com/space-weather"
+        )
+        fallback = (
+            f"🌌 {cand['title']}\n\n"
+            f"• Official NOAA SWPC: Live Kp {float(sw.get('kp_current') or 0):.1f} (3-day peak Kp {float(sw.get('kp_3day_max') or 0):.1f}).\n"
+            f"• Arkansas Outlook: {sw.get('arkansas_aurora_verdict', '')}.\n"
+            f"• Arkansas Sky Forecast: {sky_summary}\n\n"
+            "Track live NOAA aurora oval, Kp index & Arkansas skies: https://heelerwn.com/space-weather"
+        )
+    elif cat == "eclipse":
+        ecl = cand["eclipse"]
+        facts = (
+            f"Event: {ecl['name']} on {ecl['event_date'].strftime('%A, %B %-d, %Y')} ({'TONIGHT/TODAY' if cand['days_until'] == 0 else 'in 3 days'})\n"
+            f"Arkansas Viewing Window: {ecl['window_ct']} | Direction: {ecl['direction']}\n"
+            f"Details: {ecl['detail']}\n"
+            f"Safety / Viewing Tip: {ecl['tip']}\n"
+            f"Arkansas Sky Forecast: {sky_summary} | {' ; '.join(sky_examples)}\n"
+            "Required link at end: https://heelerwn.com/space-weather"
+        )
+        fallback = (
+            f"🌑 {cand['title']}\n\n"
+            f"• Viewing Window: {ecl['window_ct']} (look {ecl['direction']}).\n"
+            f"• Arkansas Sky Forecast: {sky_summary}\n"
+            f"• Viewing Tip: {ecl['tip']}\n\n"
+            "Full Arkansas Night Sky & Space Weather guide: https://heelerwn.com/space-weather"
+        )
+    else:
+        sm = cand["supermoon"]
+        facts = (
+            f"Event: Arkansas Supermoon Tonight ({cand['target_date'].strftime('%A, %B %-d, %Y')})\n"
+            f"Moon Telemetry: {sm['illum_pct']}% illuminated, ~{sm['dist_mi']:,} miles from Earth (perigee Full Moon)\n"
+            f"Arkansas Sky Forecast Tonight: {sky_summary} | {' ; '.join(sky_examples)}\n"
+            "Required link at end: https://heelerwn.com/space-weather"
+        )
+        fallback = (
+            f"🌕 {cand['title']}\n\n"
+            f"• Perigee Full Moon: {sm['illum_pct']}% lit at ~{sm['dist_mi']:,} miles away — look east around sunset/moonrise.\n"
+            f"• Arkansas Sky Forecast: {sky_summary}\n\n"
+            "Live Moon phases & interactive Arkansas Star Dome: https://heelerwn.com/space-weather"
+        )
+
+    ai_text = call_local_meteorologist_ai(
+        FB_SYSTEM_PROMPT,
+        "Write an engaging, plain-English Arkansas Night Sky / Space Weather Facebook post for Arkansas families from these exact verified facts "
+        "(1 fresh headline — NEVER open with 'Good morning Arkansas!', instead lead directly with the sky event — followed by 3–4 short '•' bullets and the exact heelerwn.com/space-weather link):\n"
+        + facts,
+        max_tokens=300,
+        post_kind="space",
+    )
+    if not ai_text:
+        ai_text = fallback
+    elif "heelerwn.com" not in ai_text:
+        ai_text += "\n\nInteractive Arkansas Star Dome & Space Weather: https://heelerwn.com/space-weather"
+
+    img_path = render_space_event_graphic(cand, hub_skies, sky_summary, PREVIEW_DIR / "fb_space_latest.png")
+    return ai_text, img_path, cand
+
+
+# ---------------------------------------------------------------------------
 # Official Meta Graph API Publisher (Zero Third-Party SaaS)
 # ---------------------------------------------------------------------------
 def fb_verify_token(page_id: str, token: str, version: str = "v22.0") -> dict[str, Any]:
@@ -7342,6 +8235,8 @@ def _ping_indexnow_on_post(kind: str, message: str) -> None:
             urls.append("https://heelerwn.com/precip")
         elif kind == "longrange":
             urls.append("https://heelerwn.com/long-range")
+        elif kind == "space":
+            urls.append("https://heelerwn.com/space-weather")
         seen = set(urls)
         for m in re.finditer(r"\b([A-Za-z. ]{3,22})\s+County\b", message or ""):
             cslug = re.sub(r"[^a-z0-9]+", "-", m.group(1).strip().lower()).strip("-")
@@ -7382,6 +8277,7 @@ def _append_fb_hashtags(kind: str, message: str) -> str:
         "alert": ["#ARwx", "#ArkansasWeather", "#ArkansasSevereWeather"],
         "winter": ["#ARwx", "#ArkansasWeather", "#ArkansasWinter"],
         "longrange": ["#ARwx", "#ArkansasWeather", "#ArkansasForecast"],
+        "space": ["#ArkansasWeather", "#ARwx", "#ArkansasNightSky"],
         "santa": ["#ArkansasWeather", "#ARwx", "#SantaTracker"],
     }
     tags = tag_map.get(kind, ["#ArkansasWeather", "#ARwx"])
@@ -7800,6 +8696,30 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
         except Exception as exc:
             print(f"[fb-poster] Long-range check error: {exc}", file=sys.stderr)
 
+    # 4b. Major Space Weather & Arkansas Night-Sky Events:
+    #     - Major Meteor Showers: 2 days before peak night + day of peak night
+    #     - G4/G5 Severe Geomagnetic Storms (Arkansas aurora likely): urgent 07:00-23:30 CT (bypasses routine spacing!)
+    #     - G3 Aurora Watch, R3+/S3+ Solar Flares, Major AR-Visible Eclipses (3d before & day of), Supermoons (day of)
+    if not non_alert_posted:
+        try:
+            cand_sp = evaluate_space_event_candidate(state, now_ct, force_preview=False)
+            if cand_sp is not None:
+                since_any_sp = now_ts - _last_non_alert_post_ts(state)
+                space_spacing_ok = bool(cand_sp.get("urgent")) or since_any_sp >= 2 * 3600
+                if space_spacing_ok:
+                    res_sp = build_space_event_post(state=state, force_preview=False, precomputed=cand_sp)
+                    if res_sp is not None:
+                        msg_sp, img_sp, meta_sp = res_sp
+                        if deliver(cfg, state, "space", msg_sp, img_sp, dry_run=False):
+                            state["last_space_ts"] = now_ts
+                            if meta_sp.get("aurora_g"):
+                                state["last_space_aurora_g"] = int(meta_sp["aurora_g"])
+                            state.setdefault("posted_space_events", {})[str(meta_sp["dedup_key"])] = now_ts
+                            save_state(state)
+                            non_alert_posted = True
+        except Exception as exc:
+            print(f"[fb-poster] Space event check error: {exc}", file=sys.stderr)
+
     # 5. Annual Santa Tracker Reminder Posts (every year on Dec 23 and Dec 24)
     if not non_alert_posted and now_ct.month == 12 and now_ct.day == 23 and 10 <= now_ct.hour <= 20:
         if int(state.get("last_santa_dec23_year") or 0) != now_ct.year:
@@ -7824,8 +8744,8 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Heeler Weather Network AI Facebook Page Poster")
     ap.add_argument("--daemon-tick", action="store_true", help="Run one scheduled 5-min check")
-    ap.add_argument("--dry-run", choices=["morning", "severe", "overnight_severe", "winter", "holiday", "weekend", "alert", "longrange", "santa", "all"], help="Generate preview text + PNG graphics without posting")
-    ap.add_argument("--post-now", choices=["morning", "severe", "overnight_severe", "winter", "holiday", "weekend", "longrange", "santa"], help="Immediately publish one post type")
+    ap.add_argument("--dry-run", choices=["morning", "severe", "overnight_severe", "winter", "holiday", "weekend", "alert", "longrange", "space", "santa", "all"], help="Generate preview text + PNG graphics without posting")
+    ap.add_argument("--post-now", choices=["morning", "severe", "overnight_severe", "winter", "holiday", "weekend", "longrange", "space", "santa"], help="Immediately publish one post type")
     ap.add_argument("--verify-token", action="store_true", help="Verify saved Meta Page token & print connected Page")
     args = ap.parse_args()
 
@@ -7891,6 +8811,10 @@ def main() -> int:
                 res_lr = build_longrange_post(force_preview=True)
                 if res_lr:
                     deliver(cfg, state, "longrange", res_lr[0], res_lr[1], dry_run=True)
+            elif t == "space":
+                res_sp = build_space_event_post(state=state, force_preview=True)
+                if res_sp:
+                    deliver(cfg, state, "space", res_sp[0], res_sp[1], dry_run=True)
             elif t == "santa":
                 msg, img = build_santa_post(24 if dt.datetime.now(CT).day >= 24 else 23)
                 deliver(cfg, state, "santa", msg, img, dry_run=True)
@@ -7949,6 +8873,15 @@ def main() -> int:
                 if res_lr and deliver(cfg, state, "longrange", res_lr[0], res_lr[1], dry_run=False):
                     state["last_longrange_ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
                     state["last_longrange_snow_pct"] = res_lr[2]
+                    posted = True
+            elif args.post_now == "space":
+                res_sp = build_space_event_post(state=state, force_preview=True)
+                if res_sp and deliver(cfg, state, "space", res_sp[0], res_sp[1], dry_run=False):
+                    now_u = dt.datetime.now(dt.timezone.utc).timestamp()
+                    state["last_space_ts"] = now_u
+                    if res_sp[2].get("aurora_g"):
+                        state["last_space_aurora_g"] = int(res_sp[2]["aurora_g"])
+                    state.setdefault("posted_space_events", {})[str(res_sp[2]["dedup_key"])] = now_u
                     posted = True
             elif args.post_now == "santa":
                 day_n = 24 if (now_ct.month == 12 and now_ct.day >= 24) else 23
