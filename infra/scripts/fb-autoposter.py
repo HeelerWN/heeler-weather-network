@@ -397,105 +397,306 @@ def http_get_json(url: str, timeout: int = 25) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# Anti-Repetition Memory & Natural Phrasing Variety Helpers
+# ---------------------------------------------------------------------------
+_REPETITIVE_CLICHES = (
+    "on tap",
+    "in store",
+    "quiet sunshine",
+    "grab the umbrella",
+    "bundle up",
+    "stay weather aware",
+)
+
+_OPENING_STOP_WORDS = {
+    "good", "morning", "evening", "hello", "happy", "arkansas", "natural", "state",
+    "for", "the", "and", "with", "from", "across", "into", "this", "that", "your",
+    "today", "tonight", "tomorrow", "day", "week", "weekend", "weather", "forecast",
+    "outlook", "briefing", "heads", "up", "is", "are", "be", "will", "of", "in",
+    "on", "to", "a", "an", "as", "at", "by",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "mon", "tue", "wed", "thu", "fri", "sat", "sun",
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+}
+
+
+def _extract_first_line(text: str) -> str:
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if s:
+            return s[:200]
+    return ""
+
+
+def _load_recent_post_openings(post_kind: str, limit: int = 4) -> list[tuple[str, str]]:
+    """Read recently published opening lines from fb_autoposter_state.json to prevent daily repetition."""
+    if not STATE_FILE.exists():
+        return []
+    try:
+        st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    posts = list(reversed(st.get("recent_posts") or []))
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    # Prioritize the most recent posts of the SAME kind first, then fill with latest overall posts
+    ordered = [p for p in posts if post_kind and p.get("kind") == post_kind][:3]
+    ordered += [p for p in posts if p not in ordered][:2]
+    for p in ordered:
+        line = _extract_first_line(str(p.get("headline") or p.get("preview") or ""))
+        if not line:
+            continue
+        norm = line.lower()
+        if norm in seen:
+            continue
+        seen.add(norm)
+        ts_label = str(p.get("ts") or "")[:10] or "recent"
+        out.append((ts_label, line))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _opening_content_words(line: str) -> set[str]:
+    words = re.findall(r"[a-z]+", (line or "").lower())
+    return {w for w in words if len(w) >= 3 and w not in _OPENING_STOP_WORDS}
+
+
+def _check_repetitive_opening(candidate_text: str, recent_openings: list[tuple[str, str]]) -> str | None:
+    """Return a human-readable reason if candidate_text repeats a recent opening line or cliché."""
+    if not recent_openings:
+        return None
+    cand_line = _extract_first_line(candidate_text)
+    if not cand_line:
+        return None
+    cand_lc = cand_line.lower()
+    cand_words = _opening_content_words(cand_line)
+    cand_prefix = re.findall(r"[a-z]+", cand_lc)[:6]
+
+    # If the last 2 consecutive posts opened with the exact same 3-word greeting (e.g. "Good morning Arkansas"),
+    # nudge the model to vary its opener too so it doesn't feel robotic day after day.
+    if len(recent_openings) >= 2 and len(cand_prefix) >= 3:
+        p0 = re.findall(r"[a-z]+", recent_openings[0][1].lower())[:3]
+        p1 = re.findall(r"[a-z]+", recent_openings[1][1].lower())[:3]
+        if p0 == p1 == cand_prefix[:3]:
+            return f"repeated 3-word opener '{' '.join(cand_prefix[:3])}' used two posts in a row"
+
+    for ts_lbl, prev_line in recent_openings[:3]:
+        prev_lc = prev_line.lower()
+        prev_words = _opening_content_words(prev_line)
+        prev_prefix = re.findall(r"[a-z]+", prev_lc)[:6]
+
+        # 1. Identical or near-identical opening start (first 5+ words)
+        if len(cand_prefix) >= 5 and cand_prefix[:5] == prev_prefix[:5]:
+            return f"same 5-word opening as {ts_lbl} ('{prev_line[:70]}')"
+
+        # 2. Repeated weather cliché from a recent post
+        for cliche in _REPETITIVE_CLICHES:
+            if cliche in cand_lc and cliche in prev_lc:
+                return f"repeated cliché '{cliche}' already used on {ts_lbl}"
+
+        # 3. High content-word overlap on the headline sentence (Jaccard >= 0.50)
+        if cand_words and prev_words:
+            overlap = len(cand_words & prev_words)
+            union = len(cand_words | prev_words)
+            if union > 0 and (overlap / union) >= 0.50:
+                return f"headline too similar ({overlap}/{union} shared keywords) to {ts_lbl} ('{prev_line[:70]}')"
+    return None
+
+
+def _daily_variety_hint(post_kind: str) -> str:
+    """Deterministic daily angle rotation so multi-day stretches of similar weather still read fresh."""
+    day_idx = dt.datetime.now(CT).toordinal()
+    if post_kind == "morning":
+        angles = (
+            "Lead with how the morning feels stepping outside (cold/crisp/mild) and how the afternoon rebounds.",
+            "Lead with the sky & travel picture across Arkansas (bright/dry roads, clouds, or rain timing) using active verbs—skip 'Good morning Arkansas!' as the opener.",
+            "Lead with the statewide temperature spread from the Ozarks to South Arkansas right up front.",
+            "Open with a warm, neighborly Arkansas greeting tailored to the day of the week (e.g., Monday kickoff, midweek check-in, Friday feel) without using 'on tap' or 'in store'.",
+            "Lead with practical day-planning advice (jacket layers, sunglasses, umbrella timing, or breeze) straight from today's highs and lows.",
+            "Lead with the standout weather headline for today in one crisp sentence, then jump cleanly into the regional breakdown.",
+        )
+        return angles[day_idx % len(angles)]
+    if post_kind == "weekend":
+        angles = (
+            "Lead by comparing Saturday vs. Sunday at a glance for outdoor plans.",
+            "Lead with the best outdoor window of the weekend and any rain or temperature swings to plan around.",
+            "Lead with the weekend temperature range from North to South Arkansas and travel comfort.",
+        )
+        return angles[(day_idx // 7) % len(angles)]
+    if post_kind == "longrange":
+        angles = (
+            "Lead with the main pattern shift heading into next week and week two.",
+            "Lead with how temperatures and storm chances trend across the 6–14 day window.",
+            "Lead with forecast confidence and the biggest weather signal to watch next week.",
+        )
+        return angles[day_idx % len(angles)]
+    return ""
+
+
+# ---------------------------------------------------------------------------
 # Local Ollama Meteorologist AI Writer (heeler-met:14b-v6 -> surge fallback)
 # ---------------------------------------------------------------------------
-def call_local_meteorologist_ai(system_prompt: str, user_prompt: str, max_tokens: int = 440) -> str | None:
+def call_local_meteorologist_ai(
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: int = 440,
+    post_kind: str = "",
+) -> str | None:
     targets = [
         (OLLAMA_PRIMARY, PRIMARY_MODEL, 45),
         (OLLAMA_SURGE, SURGE_MODEL, 35),
     ]
-    for base, model, timeout in targets:
-        payload = json.dumps(
-            {
-                "model": model,
-                "stream": False,
-                "think": False,
-                "options": {"temperature": 0.08, "top_p": 0.85, "top_k": 30, "min_p": 0.05, "repeat_penalty": 1.05, "num_predict": max_tokens},
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            f"{base}/api/chat",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
+    # Keep life-safety alerts tight & deterministic; allow natural phrasing variety on routine forecasts
+    if post_kind == "alert":
+        base_temp = 0.12
+        recent_openings: list[tuple[str, str]] = []
+    elif post_kind in ("severe", "overnight_severe", "winter"):
+        base_temp = 0.24
+        recent_openings = _load_recent_post_openings(post_kind, limit=3)
+    else:
+        base_temp = 0.38
+        recent_openings = _load_recent_post_openings(post_kind, limit=4)
+
+    freshness_lines: list[str] = []
+    if recent_openings:
+        freshness_lines.append("RECENTLY PUBLISHED POST OPENINGS (DO NOT REUSE these openings, wording, or clichés):")
+        for ts_lbl, prev_line in recent_openings:
+            freshness_lines.append(f"- [{ts_lbl}] {prev_line}")
+        freshness_lines.append(
+            "FRESHNESS & FORMAT RULE: Write a genuinely fresh opening sentence (different wording & opener than above — NEVER use 'on tap' or 'in store'). "
+            "Still keep the exact 1-line headline + 3–4 short regional '•' bullet lines (natural English, never raw 'High X / Low Y range' shorthand) + the required heelerwn.com link. "
+            "Every number, city, and risk level must stay 100% exact from the facts."
         )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                txt = (data.get("message", {}).get("content") or "").strip()
-                # Strip any leaked <think>...</think> reasoning blocks (including unclosed <think>)
-                txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL)
-                txt = re.sub(r"<think>.*$", "", txt, flags=re.DOTALL).strip()
-                if not txt or len(txt) < 40 or re.search(r"[\u3000-\u30ff\u4e00-\u9fff\uff00-\uffef]", txt):
-                    continue
-                # Reject truncated mid-sentence outputs when num_predict was exhausted
-                if data.get("done_reason") == "length":
-                    # Trim back to last clean sentence boundary if mostly complete, else reject
-                    last_end = max(txt.rfind("."), txt.rfind("!"), txt.rfind("?"))
-                    if last_end >= int(len(txt) * 0.65):
-                        txt = txt[: last_end + 1].strip()
-                    else:
-                        print(f"[fb-poster] Ollama {model} truncated mid-sentence (done_reason=length); retrying fallback.", file=sys.stderr)
-                        continue
-                # Clean accidental markdown headings/code fences and raw SPC acronyms for Facebook readability
-                txt = re.sub(r"^```[a-zA-Z]*\n?|```$", "", txt).strip()
-                txt = re.sub(r"\*\*(.+?)\*\*", r"\1", txt)
-                txt = re.sub(r"^#+\s*", "", txt, flags=re.MULTILINE)
-                txt = sanitize_public_weather_text(txt)
-                if re.search(r"\bPDS\b", txt) and "Particularly Dangerous Situation" not in txt:
-                    txt = re.sub(r"\bPDS\b", "Particularly Dangerous Situation (PDS)", txt, count=1)
-                # Verify final non-URL prose line ends cleanly without chopping URLs like heelerwn.com/severe or emojis
-                raw_lines = txt.splitlines()
-                url_tail: list[str] = []
-                while raw_lines and (not raw_lines[-1].strip() or "http" in raw_lines[-1] or "heelerwn.com" in raw_lines[-1]):
-                    url_tail.insert(0, raw_lines.pop())
-                prose = "\n".join(raw_lines).strip()
-                if prose:
-                    last_ch = prose[-1]
-                    if last_ch not in ".!?)°\"'%" and ord(last_ch) < 128:
-                        last_end = max(prose.rfind("."), prose.rfind("!"), prose.rfind("?"))
-                        if last_end >= 40:
-                            prose = prose[: last_end + 1].strip()
-                txt = "\n".join([p for p in [prose, "\n".join(url_tail).strip()] if p]).strip()
-                # Active numeric/tier sanity guard before publishing: reject ungrounded SPC tiers
-                # or emergency/warning phrases not present anywhere in the structured prompt facts!
-                prompt_lc = (user_prompt or "").lower()
-                txt_lc = txt.lower()
-                hallucinated_tier = False
-                for tier_phrase in (
-                    "high risk",
-                    "moderate risk",
-                    "enhanced risk",
-                    "slight risk",
-                    "tornado emergency",
-                    "tornado warning",
-                    "tornado watch",
-                    "flash flood emergency",
-                    "ice storm",
-                ):
-                    negated = (
-                        f"no {tier_phrase}" in txt_lc
-                        or f"not under a {tier_phrase}" in txt_lc
-                        or f"without a {tier_phrase}" in txt_lc
-                    )
-                    if tier_phrase in txt_lc and not negated and tier_phrase not in prompt_lc:
-                        hallucinated_tier = True
+    angle_hint = _daily_variety_hint(post_kind)
+    if angle_hint:
+        freshness_lines.append(f"Today's preferred framing angle: {angle_hint}")
+
+    enriched_prompt = (
+        user_prompt.rstrip() + "\n\n" + "\n".join(freshness_lines)
+        if freshness_lines
+        else user_prompt
+    )
+
+    for base, model, timeout in targets:
+        attempt_prompt = enriched_prompt
+        for attempt in range(2 if recent_openings else 1):
+            temp = min(0.60, base_temp + (0.20 * attempt))
+            payload = json.dumps(
+                {
+                    "model": model,
+                    "stream": False,
+                    "think": False,
+                    "options": {
+                        "temperature": temp,
+                        "top_p": 0.90 if temp >= 0.30 else 0.85,
+                        "top_k": 40 if temp >= 0.30 else 30,
+                        "min_p": 0.05,
+                        "repeat_penalty": 1.08,
+                        "num_predict": max_tokens,
+                    },
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": attempt_prompt},
+                    ],
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base}/api/chat",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    txt = (data.get("message", {}).get("content") or "").strip()
+                    # Strip any leaked <think>...</think> reasoning blocks (including unclosed <think>)
+                    txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL)
+                    txt = re.sub(r"<think>.*$", "", txt, flags=re.DOTALL).strip()
+                    if not txt or len(txt) < 40 or re.search(r"[\u3000-\u30ff\u4e00-\u9fff\uff00-\uffef]", txt):
                         break
-                if hallucinated_tier:
-                    print(f"[fb-poster] Rejected ungrounded tier in Ollama {model} caption; falling back.", file=sys.stderr)
-                    continue
-                # Reject hallucinated features Heeler Weather Network does not offer (e.g., "daily video updates")
-                phantom_features = ("video update", "daily video", "livestream", "live stream", "podcast", "tv broadcast")
-                if any(pf in txt_lc and pf not in prompt_lc for pf in phantom_features):
-                    print(f"[fb-poster] Rejected hallucinated feature in Ollama {model} caption; falling back.", file=sys.stderr)
-                    continue
-                return txt
-        except Exception as exc:
-            print(f"[fb-poster] Ollama {model} at {base} skipped: {exc}", file=sys.stderr)
+                    # Reject truncated mid-sentence outputs when num_predict was exhausted
+                    if data.get("done_reason") == "length":
+                        # Trim back to last clean sentence boundary if mostly complete, else reject
+                        last_end = max(txt.rfind("."), txt.rfind("!"), txt.rfind("?"))
+                        if last_end >= int(len(txt) * 0.65):
+                            txt = txt[: last_end + 1].strip()
+                        else:
+                            print(f"[fb-poster] Ollama {model} truncated mid-sentence (done_reason=length); retrying fallback.", file=sys.stderr)
+                            break
+                    # Clean accidental markdown headings/code fences and raw SPC acronyms for Facebook readability
+                    txt = re.sub(r"^```[a-zA-Z]*\n?|```$", "", txt).strip()
+                    txt = re.sub(r"\*\*(.+?)\*\*", r"\1", txt)
+                    txt = re.sub(r"^#+\s*", "", txt, flags=re.MULTILINE)
+                    txt = sanitize_public_weather_text(txt)
+                    # Put trailing heelerwn.com link on its own clean paragraph line if attached to a bullet
+                    txt = re.sub(r"([.!?])\s+(https://heelerwn\.com\S*)\s*$", r"\1\n\n\2", txt)
+                    if re.search(r"\bPDS\b", txt) and "Particularly Dangerous Situation" not in txt:
+                        txt = re.sub(r"\bPDS\b", "Particularly Dangerous Situation (PDS)", txt, count=1)
+                    # Verify final non-URL prose line ends cleanly without chopping URLs like heelerwn.com/severe or emojis
+                    raw_lines = txt.splitlines()
+                    url_tail: list[str] = []
+                    while raw_lines and (not raw_lines[-1].strip() or "http" in raw_lines[-1] or "heelerwn.com" in raw_lines[-1]):
+                        url_tail.insert(0, raw_lines.pop())
+                    prose = "\n".join(raw_lines).strip()
+                    if prose:
+                        last_ch = prose[-1]
+                        if last_ch not in ".!?)°\"'%" and ord(last_ch) < 128:
+                            last_end = max(prose.rfind("."), prose.rfind("!"), prose.rfind("?"))
+                            if last_end >= 40:
+                                prose = prose[: last_end + 1].strip()
+                    txt = "\n".join([p for p in [prose, "\n".join(url_tail).strip()] if p]).strip()
+                    # Active numeric/tier sanity guard before publishing: reject ungrounded SPC tiers
+                    # or emergency/warning phrases not present anywhere in the structured prompt facts!
+                    prompt_lc = (user_prompt or "").lower()
+                    txt_lc = txt.lower()
+                    hallucinated_tier = False
+                    for tier_phrase in (
+                        "high risk",
+                        "moderate risk",
+                        "enhanced risk",
+                        "slight risk",
+                        "tornado emergency",
+                        "tornado warning",
+                        "tornado watch",
+                        "flash flood emergency",
+                        "ice storm",
+                    ):
+                        negated = (
+                            f"no {tier_phrase}" in txt_lc
+                            or f"not under a {tier_phrase}" in txt_lc
+                            or f"without a {tier_phrase}" in txt_lc
+                        )
+                        if tier_phrase in txt_lc and not negated and tier_phrase not in prompt_lc:
+                            hallucinated_tier = True
+                            break
+                    if hallucinated_tier:
+                        print(f"[fb-poster] Rejected ungrounded tier in Ollama {model} caption; falling back.", file=sys.stderr)
+                        break
+                    # Reject hallucinated features Heeler Weather Network does not offer (e.g., "daily video updates")
+                    phantom_features = ("video update", "daily video", "livestream", "live stream", "podcast", "tv broadcast")
+                    if any(pf in txt_lc and pf not in prompt_lc for pf in phantom_features):
+                        print(f"[fb-poster] Rejected hallucinated feature in Ollama {model} caption; falling back.", file=sys.stderr)
+                        break
+                    # Anti-repetition & format gate: if the opening repeats yesterday's headline/cliché (or drops bullets on morning posts), rewrite once!
+                    rep_reason = _check_repetitive_opening(txt, recent_openings)
+                    if not rep_reason and post_kind == "morning" and txt.count("•") < 2:
+                        rep_reason = "missing regional '•' bullet points"
+                    if rep_reason and attempt == 0:
+                        print(f"[fb-poster] Repetitive/unformatted draft ({rep_reason}); rewriting cleanly...", file=sys.stderr)
+                        attempt_prompt = (
+                            enriched_prompt
+                            + f"\n\nREWRITE REQUIRED: Your draft opened with '{_extract_first_line(txt)}' and failed check ({rep_reason}). "
+                            "Write a completely fresh, original opening sentence (do NOT start with the same greeting or clichés) followed by 3–4 crisp '•' regional bullet points and the link."
+                        )
+                        continue
+                    return txt
+            except Exception as exc:
+                print(f"[fb-poster] Ollama {model} at {base} skipped: {exc}", file=sys.stderr)
+                break
     return None
 
 
@@ -4763,6 +4964,7 @@ def build_santa_post(day_num: int) -> tuple[str, Path]:
         "Write a warm, joyful, neighborly Facebook post for ALL Arkansas families (statewide — say 'Arkansas families', not just one region) inviting parents and kids to track Santa around the world on Heeler Weather Network. Be crystal clear that the Santa Tracker tab is open right now and Santa's sleigh takes off Dec 24 at 2:20 AM CST (or is flying live today if Dec 24). Include the real Arkansas Christmas Eve forecast naturally (3 short scannable bullets, natural everyday English, no snow emoji when precip is 0%):\n"
         + facts,
         max_tokens=260,
+        post_kind="santa",
     )
     if not ai_text:
         wx_fallback = (
@@ -4809,7 +5011,8 @@ FB_SYSTEM_PROMPT = (
     "5) On severe outlooks, frame risk on the 0–5 scale (e.g., Level 2/5 Slight Risk), clearly separate Official NWS SPC from our Heeler model (including Heeler Sig stronger-storm zones when active), and note that severe percentages mean the chance within 25 miles. "
     "6) On warnings, say 'NOAA Weather Radio' and official National Weather Service warnings (never misspell), and put shelter action first. "
     "7) Always end with the exact heelerwn.com link provided (do not add hashtags — the publisher appends standardized Arkansas tags automatically). "
-    "8) NEVER mention features we do not offer (such as video updates, livestreams, podcasts, or TV broadcasts) and NEVER output internal build tags like 'Severe ML v4' or 'ML-MOS' — simply call it 'Heeler Model'."
+    "8) NEVER mention features we do not offer (such as video updates, livestreams, podcasts, or TV broadcasts) and NEVER output internal build tags like 'Severe ML v4' or 'ML-MOS' — simply call it 'Heeler Model'. "
+    "9) Keep wording fresh from day to day — NEVER recycle yesterday's opening sentence or lean on repetitive clichés like 'is on tap' or 'in store'. Vary how you open and frame the day while keeping every number strictly accurate."
 )
 
 
@@ -4939,6 +5142,7 @@ def build_morning_post() -> tuple[str, Path]:
         FB_SYSTEM_PROMPT,
         "Write today's Arkansas Morning Weather Briefing Facebook post from these exact facts:\n"
         + "\n".join(facts_lines),
+        post_kind="morning",
     )
     if not ai_text:
         lr_td = lr_home.get("today") or {}
@@ -5637,6 +5841,7 @@ def build_holiday_post(
         "Do NOT use snow emojis when precip is 0%, and ONLY use verified numbers below:\n"
         + "\n".join(facts_lines),
         max_tokens=280,
+        post_kind="holiday",
     )
     if not ai_text:
         ai_text = (
@@ -6030,6 +6235,7 @@ def build_weekend_post(force_preview: bool = False) -> tuple[str, Path, str] | N
         "ONLY use verified numbers below and never use snow emojis if precip is rain:\n"
         + "\n".join(facts_lines),
         max_tokens=280,
+        post_kind="weekend",
     )
     if not ai_text:
         ai_text = (
@@ -6378,6 +6584,7 @@ def build_severe_post(
     ai_text = call_local_meteorologist_ai(
         FB_SYSTEM_PROMPT,
         "Write an Arkansas Severe Weather Outlook Facebook post from these exact facts:\n" + facts,
+        post_kind="severe",
     )
     if not ai_text:
         ai_text = f"⚠️ {headline}\n\nTrack town-by-town 0–5 risk levels, Official NWS SPC outlooks, and live radar: https://heelerwn.com/severe"
@@ -6541,6 +6748,7 @@ def build_overnight_severe_post(
     ai_text = call_local_meteorologist_ai(
         FB_SYSTEM_PROMPT,
         "Write an Arkansas Overnight Severe Outlook Facebook post from these exact facts:\n" + facts,
+        post_kind="overnight_severe",
     )
     if not ai_text:
         t_fallback = ("\n• Timing: " + " | ".join(timing_lines[:3])) if timing_lines else ""
@@ -6752,6 +6960,7 @@ def build_alert_post(alert: dict[str, Any]) -> tuple[str, Path]:
         FB_SYSTEM_PROMPT,
         "Write an urgent, plain-English Arkansas weather alert Facebook post from these exact official NWS facts:\n" + facts,
         max_tokens=240,
+        post_kind="alert",
     )
     if not ai_text:
         icon = "⚠️" if is_watch else "🚨"
@@ -6922,6 +7131,7 @@ def build_winter_post(
         FB_SYSTEM_PROMPT,
         "Write a clear, helpful Arkansas Winter Weather Forecast Facebook post from these verified facts:\n" + facts,
         max_tokens=300,
+        post_kind="winter",
     )
     if not ai_text:
         hdr_icon = "🧊" if (i_hi >= 0.05 or i_wc >= 0.15) else "❄️"
@@ -7033,6 +7243,7 @@ def build_longrange_post(
     ai_text = call_local_meteorologist_ai(
         FB_SYSTEM_PROMPT,
         "Write an Arkansas Days 6–14 Long-Range Outlook Facebook post from these exact facts:\n" + facts,
+        post_kind="longrange",
     )
     if not ai_text:
         ai_text = (
@@ -7209,7 +7420,8 @@ def deliver(
             "kind": kind,
             "post_id": post_id,
             "ts": dt.datetime.now(CT).isoformat(),
-            "preview": final_msg[:120],
+            "headline": _extract_first_line(final_msg),
+            "preview": final_msg[:180],
         }
     )
     return True
