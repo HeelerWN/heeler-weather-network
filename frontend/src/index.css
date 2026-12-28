@@ -304,32 +304,17 @@ html.ui-editorial .heeler-tooltip {
    Tablet-Only Text Size Scaling (activated strictly in Tablet layout mode)
    Scales both rem-based Tailwind typography AND fixed-px micro-labels cleanly.
    ========================================================================== */
-html.tablet-text-md {
-  font-size: 112%;
+html.tablet-text-plus {
+  font-size: 115%;
 }
-html.tablet-text-md .text-\[9px\] { font-size: 10.5px; }
-html.tablet-text-md .text-\[9\.5px\] { font-size: 11px; }
-html.tablet-text-md .text-\[10px\] { font-size: 11.5px; }
-html.tablet-text-md .text-\[10\.5px\] { font-size: 12px; }
-html.tablet-text-md .text-\[11px\] { font-size: 12.5px; }
-html.tablet-text-md .text-\[11\.5px\] { font-size: 13px; }
-html.tablet-text-md .text-\[13px\] { font-size: 14.5px; }
-html.tablet-text-md .text-\[14\.5px\] { font-size: 16px; }
-html.tablet-text-md .heeler-tooltip { font-size: 13.5px !important; }
-html.tablet-text-md .heeler-city-label-dark,
-html.tablet-text-md .heeler-city-label-light { font-size: 12.5px; }
-
-html.tablet-text-lg {
-  font-size: 116%;
-}
-html.tablet-text-lg .text-\[9px\] { font-size: 10.75px; }
-html.tablet-text-lg .text-\[9\.5px\] { font-size: 11.25px; }
-html.tablet-text-lg .text-\[10px\] { font-size: 12px; }
-html.tablet-text-lg .text-\[10\.5px\] { font-size: 12.5px; }
-html.tablet-text-lg .text-\[11px\] { font-size: 13px; }
-html.tablet-text-lg .text-\[11\.5px\] { font-size: 13.5px; }
-html.tablet-text-lg .text-\[13px\] { font-size: 15px; }
-html.tablet-text-lg .text-\[14\.5px\] { font-size: 16.75px; }
-html.tablet-text-lg .heeler-tooltip { font-size: 14px !important; }
-html.tablet-text-lg .heeler-city-label-dark,
-html.tablet-text-lg .heeler-city-label-light { font-size: 13px; }
+html.tablet-text-plus .text-\[9px\] { font-size: 10.5px; }
+html.tablet-text-plus .text-\[9\.5px\] { font-size: 11px; }
+html.tablet-text-plus .text-\[10px\] { font-size: 11.5px; }
+html.tablet-text-plus .text-\[10\.5px\] { font-size: 12px; }
+html.tablet-text-plus .text-\[11px\] { font-size: 12.75px; }
+html.tablet-text-plus .text-\[11\.5px\] { font-size: 13.25px; }
+html.tablet-text-plus .text-\[13px\] { font-size: 15px; }
+html.tablet-text-plus .text-\[14\.5px\] { font-size: 16.75px; }
+html.tablet-text-plus .heeler-tooltip { font-size: 13.8px !important; }
+html.tablet-text-plus .heeler-city-label-dark,
+html.tablet-text-plus .heeler-city-label-light { font-size: 12.75px; }
