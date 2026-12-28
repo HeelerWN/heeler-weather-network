@@ -171,6 +171,7 @@ EOF
   cat > "$FB_DROPIN" <<EOF
 [Service]
 Environment=HEELER_OLLAMA_URL=http://127.0.0.1:11435
+Environment=HEELER_OLLAMA_SURGE_URL=
 Environment=HEELER_PRIMARY_MODEL=$SURGE_WEATHER_MODEL
 EOF
 
@@ -208,7 +209,8 @@ disable_coding_mode() {
     fi
   done <<< "$loaded_models"
   set_ollama_quadlet_tuning "$WEATHER_CTX" "$WEATHER_PARALLEL" "$WEATHER_SPREAD" "$WEATHER_FIT_TARGET"
-  ollama_preload "$OLLAMA_PRIMARY" "$PRIMARY_WEATHER_MODEL" "24h" "$WEATHER_CTX"
+  ollama_preload "$OLLAMA_PRIMARY" "$PRIMARY_WEATHER_MODEL" "24h" "$WEATHER_CTX" || \
+    echo "[coding-mode] WARNING: primary preload returned non-zero; still removing coding drop-ins." >&2
 
   rm -f "$WEATHER_DROPIN" "$FB_DROPIN"
   systemctl --user daemon-reload

@@ -97,7 +97,7 @@ def parse_aigefs_idx(text: str, want_t2m: bool = True) -> Dict[str, Tuple[int, O
 def main() -> None:
     t0 = time.time()
     ap = argparse.ArgumentParser(description="Direct Zero-Quota NOAA EAGLE AIGEFS 0.25° Ensemble Worker")
-    ap.add_argument("--cache-dir", required=False, default="/tmp")
+    ap.add_argument("--cache-dir", required=False, default="")
     _args = ap.parse_args()
 
     sess = make_session()

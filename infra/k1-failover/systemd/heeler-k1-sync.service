@@ -1,9 +1,10 @@
 [Unit]
 Description=Heeler Weather Network (K1 Standby) — Pull Cache, ML Artifacts & FB State from Primary
-After=network-online.target
+After=default.target
 
 [Service]
 Type=oneshot
+TimeoutStartSec=180
 ExecStart=/usr/bin/bash "__REPO_DIR__/infra/k1-failover/sync-from-primary.sh"
 Nice=15
 IOSchedulingClass=idle

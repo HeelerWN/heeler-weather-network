@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import stat
 import time
 import urllib.parse
 import urllib.request
@@ -285,35 +286,33 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 def _shm_radar_root(fallback_dir: Path) -> Path:
+    uid = os.getuid()
+    candidates: list[Path] = []
     xdg = os.environ.get("XDG_RUNTIME_DIR")
     if xdg:
-        xdg_p = Path(xdg)
-        if xdg_p.is_dir() and os.access(xdg_p, os.W_OK):
-            try:
-                st = os.statvfs(xdg_p)
-                if (st.f_bavail * st.f_frsize) >= 1_500_000_000:
-                    root = xdg_p / "heeler-radar-cache"
-                    root.mkdir(parents=True, exist_ok=True)
-                    os.chmod(root, 0o700)
-                    return root
-            except OSError:
-                pass
-    shm = Path("/dev/shm")
-    if shm.is_dir() and os.access(shm, os.W_OK):
+        candidates.append(Path(xdg))
+    candidates.append(Path("/dev/shm"))
+    for base in candidates:
+        if not (base.is_dir() and os.access(base, os.W_OK)):
+            continue
         try:
-            st = os.statvfs(shm)
-            if (st.f_bavail * st.f_frsize) >= 1_500_000_000:
-                root = shm / "heeler-radar-cache"
-                if root.exists():
-                    ls = os.lstat(root)
-                    if not (os.path.isdir(root) and ls.st_uid == os.getuid() and (ls.st_mode & 0o022) == 0 and not os.path.islink(root)):
-                        return fallback_dir
-                else:
-                    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    os.chmod(root, 0o700)
-                return root
+            st = os.statvfs(base)
+            if (st.f_bavail * st.f_frsize) < 512_000_000:
+                continue
+            root = base / "heeler-radar-cache"
+            if root.exists() or root.is_symlink():
+                ls = os.lstat(root)
+                if not (stat.S_ISDIR(ls.st_mode) and ls.st_uid == uid and (ls.st_mode & 0o077) == 0):
+                    continue
+            else:
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                ls = os.lstat(root)
+                if not (stat.S_ISDIR(ls.st_mode) and ls.st_uid == uid):
+                    continue
+                os.chmod(root, 0o700)
+            return root
         except OSError:
-            pass
+            continue
     return fallback_dir
 
 
@@ -382,8 +381,17 @@ def fetch_volume_for_key(site: str, s3_key: str, cache_dir: Path) -> tuple[Path,
         tmp_path = vol_dir / f".{site}_{fname}.{os.getpid()}.tmp"
         req = urllib.request.Request(url, headers={"User-Agent": "HeelerWeatherNetwork/1.0"})
         try:
+            max_vol_bytes = 64 * 1024 * 1024
+            written = 0
             with urllib.request.urlopen(req, timeout=20) as src, open(tmp_path, "wb") as dst:
-                dst.write(src.read())
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_vol_bytes:
+                        raise RuntimeError(f"NEXRAD volume exceeded {max_vol_bytes} byte safety limit")
+                    dst.write(chunk)
             os.replace(tmp_path, vol_path)
         except Exception:
             tmp_path.unlink(missing_ok=True)

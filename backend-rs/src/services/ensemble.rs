@@ -2587,11 +2587,13 @@ pub async fn fetch_domain_spatial_precip(
         let worst_center = (p90 * 0.75 + p_second.max(p90) * 0.25).max(p50 * 1.25);
         let (wc_min, wc_max, wc_label) = format_precip_range(worst_center);
 
-        if ml_max > max_likely {
-            max_likely = ml_max;
-        }
-        if wc_max > max_worst {
-            max_worst = wc_max;
+        if loc.in_arkansas {
+            if ml_max > max_likely {
+                max_likely = ml_max;
+            }
+            if wc_max > max_worst {
+                max_worst = wc_max;
+            }
         }
 
         // Normalize multi-model totals to per-model averages before comparing against physical thresholds

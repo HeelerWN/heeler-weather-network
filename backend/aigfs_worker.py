@@ -95,7 +95,7 @@ def parse_wgrib2_idx(text: str, matchers: Dict[str, Tuple[str, str]]) -> Dict[st
 def main() -> None:
     t0 = time.time()
     ap = argparse.ArgumentParser(description="Direct Zero-Quota NOAA Operational AIGFS 0.25° Arkansas Worker")
-    ap.add_argument("--cache-dir", required=False, default="/tmp")
+    ap.add_argument("--cache-dir", required=False, default="")
     _args = ap.parse_args()
 
     sess = make_session()

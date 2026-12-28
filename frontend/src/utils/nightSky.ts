@@ -1551,7 +1551,9 @@ export function computeMeteorShowerForecast(
   now: Date = new Date(),
   dailyWeather?: Array<{ date: string; condition: string; precip_chance_pct: number }>
 ): MeteorShowerForecast[] {
-  const todayCt = readChicagoDateParts(now);
+  // Astronomical observing-night rollover at 6:00 AM CT so pre-dawn meteor peaks (12 AM–5:59 AM CT)
+  // stay on the active observing night instead of flipping to "Just Past Peak" right as peak viewing begins!
+  const todayCt = readChicagoDateParts(new Date(now.getTime() - 6 * 3_600_000));
   const todayMidnightUtc = Date.UTC(todayCt.year, todayCt.month - 1, todayCt.day);
   const weatherByIso = new Map<string, { condition: string; precip_chance_pct: number }>();
   if (dailyWeather) {
@@ -1698,10 +1700,10 @@ export function computeMeteorShowerForecast(
       } else if (midMoon.illuminationPct >= 40) {
         const moonUpBefore =
           firstGoodDate != null &&
-          computeMoonInfo(new Date(firstGoodDate.getTime() - 2 * 3_600_000), lat, lon).isUp;
+          [2, 4, 6].some((h) => computeMoonInfo(new Date(firstGoodDate.getTime() - h * 3_600_000), lat, lon).isUp);
         const moonUpAfter =
           lastGoodDate != null &&
-          computeMoonInfo(new Date(lastGoodDate.getTime() + 2 * 3_600_000), lat, lon).isUp;
+          [2, 4, 6].some((h) => computeMoonInfo(new Date(lastGoodDate.getTime() + h * 3_600_000), lat, lon).isUp);
         moonInterference =
           moonUpAfter && !moonUpBefore ? 'Moon Rises After Window' : 'Moon Sets Before Window';
       }
@@ -1745,7 +1747,11 @@ export function computeMeteorShowerForecast(
         );
         const rawCurHi = s.zhr * 0.65 * curAltScale * curMoonScale * activityFactor;
         const curHi = Math.max(1, Math.min(peakHi, Math.round(rawCurHi)));
-        if (curHi <= 1) {
+        if (rawCurHi < 0.75) {
+          currentRateAr = '<1–1 meteor/hr';
+        } else if (curHi <= 1) {
+          currentRateAr = '~1 meteor/hr';
+        } else if (curHi === 2) {
           currentRateAr = '~1–2 meteors/hr';
         } else {
           const curLo = Math.max(1, Math.min(curHi - 1, Math.round(curHi * 0.65)));
@@ -1760,10 +1766,10 @@ export function computeMeteorShowerForecast(
     const wx = weatherByIso.get(evalIso);
     if (wx) {
       const c = wx.condition.toLowerCase();
-      if (c.includes('clear') || c.includes('fair') || c.includes('sunny')) {
-        weatherNote = `Forecast skies: ${wx.condition} (${wx.precip_chance_pct}% precip) — favorable Arkansas viewing!`;
-      } else if (c.includes('partly')) {
+      if (c.includes('partly')) {
         weatherNote = `Forecast skies: ${wx.condition} (${wx.precip_chance_pct}% precip) — watch for clear breaks.`;
+      } else if (c.includes('clear') || c.includes('fair') || c.includes('sunny')) {
+        weatherNote = `Forecast skies: ${wx.condition} (${wx.precip_chance_pct}% precip) — favorable Arkansas viewing!`;
       } else {
         weatherNote = `Forecast skies: ${wx.condition} (${wx.precip_chance_pct}% precip) — clouds may limit viewing.`;
       }

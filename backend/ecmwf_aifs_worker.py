@@ -135,7 +135,7 @@ def decode_regular_grid_hubs(blob: bytes) -> np.ndarray:
 def main() -> None:
     t0 = time.time()
     ap = argparse.ArgumentParser(description="Direct Zero-Quota ECMWF AIFS 0.25° Arkansas Extractor")
-    ap.add_argument("--cache-dir", required=False, default="/tmp")
+    ap.add_argument("--cache-dir", required=False, default="")
     _args = ap.parse_args()
 
     sess = make_session()

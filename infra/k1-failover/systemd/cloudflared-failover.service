@@ -1,13 +1,12 @@
 [Unit]
 Description=Heeler Weather Network (K1 Failover) — Cloudflare Zero-Trust Backup Tunnel
-After=network-online.target
-Wants=network-online.target
+After=default.target
 
 [Service]
 Type=simple
 EnvironmentFile=%h/.config/heeler-weather/cloudflared-failover.env
 ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run
-Restart=on-failure
+Restart=always
 RestartSec=5
 RestartSteps=5
 RestartMaxDelaySec=60

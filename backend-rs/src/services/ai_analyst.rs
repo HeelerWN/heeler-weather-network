@@ -446,7 +446,10 @@ fn reconcile_home_ai_briefing(
             !e.contains("sub-freezing") && !e.contains("hard freeze") && !e.contains("freeze")
         });
     }
-    let non_winter_day = matches!(today.precip_type.as_str(), "None" | "Rain") && check_low >= 33;
+    let non_winter_day = !matches!(
+        today.precip_type.as_str(),
+        "Snow" | "Freezing Rain" | "Sleet" | "Wintry Mix" | "Snow / Mix"
+    ) && check_low >= 33;
     let has_winter_claim = |s: &str| {
         let lc = s.to_ascii_lowercase();
         lc.contains("snow accumulation")
@@ -510,7 +513,9 @@ fn reconcile_home_ai_briefing(
     };
     let has_dry_contradiction = |s: &str| {
         let lc = s.to_ascii_lowercase();
-        lc.contains("dry conditions")
+        let has_transition = lc.contains("ahead of") || lc.contains("before ") || lc.contains("until ");
+        let dry_cond_bad = lc.contains("dry conditions") && !(has_transition && has_precip_word(s));
+        dry_cond_bad
             || lc.contains("dry, calm")
             || lc.contains("calm, dry")
             || lc.contains("rain-free")
@@ -1422,6 +1427,10 @@ pub fn verify_grounded_severe_prose(
             "moderate risk",
             "high risk",
             "tornado watch",
+            "isolated tornadoes",
+            "isolated brief tornado",
+            "spin-up tornado",
+            "tornado threat",
         ];
         if bad_quiet.iter().any(|k| lc.contains(k)) {
             return false;
@@ -1495,12 +1504,30 @@ pub fn verify_grounded_severe_prose(
             return false;
         }
     }
-    // Scan explicit percentages ("XX%") — reject fabricated spikes (> max(ar_max_pct, spc_floor) + 25),
-    // including ungrounded 100%, unless the exact percentage appears verbatim in `facts` (e.g. ProbSevere 85%).
+    // Scan explicit percentages ("XX%") — reject fabricated spikes (> max(ar_max_pct, spc_floor) + slack),
+    // including ungrounded 100%, unless the exact percentage appears verbatim in hazard/ProbSevere facts
+    // (filtering out raw REFS reflectivity/updraft & GOES cloud-cover diagnostic percentages).
     let mut facts_pcts = [false; 101];
     if let Some(f) = facts {
-        for p in extract_percentages(f) {
-            facts_pcts[p as usize] = true;
+        for seg in f.split(['\n', ';']) {
+            let slc = seg.to_ascii_lowercase();
+            let is_diag_only = (slc.contains("refs")
+                || slc.contains("goes-19")
+                || slc.contains("goes ")
+                || slc.contains("cloud cover")
+                || slc.contains("50 dbz")
+                || slc.contains("updraft")
+                || slc.contains("uh>=")
+                || slc.contains("cape"))
+                && !slc.contains("probsevere")
+                && !slc.contains("tornado")
+                && !slc.contains("wind")
+                && !slc.contains("hail");
+            if !is_diag_only {
+                for p in extract_percentages(seg) {
+                    facts_pcts[p as usize] = true;
+                }
+            }
         }
     }
     let spc_floor: u8 = match spc_rank {
@@ -1520,6 +1547,84 @@ pub fn verify_grounded_severe_prose(
     for val in extract_percentages(trimmed) {
         if val > cap && !facts_pcts[val as usize] {
             return false;
+        }
+    }
+    true
+}
+
+/// Per-hazard severe prose grounding verifier: runs `verify_grounded_severe_prose` AND blocks
+/// affirmative tornado risk/percentage hallucinations whenever Arkansas tornado risk is `0%`.
+pub fn verify_grounded_severe_prose_hazards(
+    text: &str,
+    ar_max_t: u8,
+    ar_max_w: u8,
+    ar_max_h: u8,
+    spc_cat: &str,
+    is_quiet: bool,
+    facts: Option<&str>,
+) -> bool {
+    let ar_peak_any = ar_max_t.max(ar_max_w).max(ar_max_h);
+    if !verify_grounded_severe_prose(text, ar_peak_any, spc_cat, is_quiet, facts) {
+        return false;
+    }
+    if ar_max_t == 0 {
+        let lc = text.to_ascii_lowercase();
+        let facts_lc = facts.map(|f| f.to_ascii_lowercase()).unwrap_or_default();
+        let facts_has_live_tor = facts_lc.contains("tornado warning")
+            || facts_lc.contains("tornado watch")
+            || facts_lc.contains("stronger tornado");
+        if !facts_has_live_tor {
+            // Check exact boundary before "0% ..." so "20% tornado risk" NEVER matches "0% tornado risk"!
+            let has_exact_zero_before = |haystack: &str, needle: &str| -> bool {
+                let mut offset = 0usize;
+                while let Some(pos) = haystack[offset..].find(needle) {
+                    let abs_pos = offset + pos;
+                    let prev_is_digit = abs_pos > 0
+                        && haystack.as_bytes()[abs_pos - 1].is_ascii_digit();
+                    if !prev_is_digit {
+                        return true;
+                    }
+                    offset = abs_pos + 1;
+                }
+                false
+            };
+            // Reject affirmative tornado threat phrases when tornado probability is 0%
+            for phrase in [
+                "tornado risk",
+                "tornado potential",
+                "tornado threat",
+                "isolated tornado",
+                "isolated tornadoes",
+                "brief tornado",
+                "spin-up tornado",
+                "tornadoes possible",
+                "tornado possible",
+            ] {
+                if lc.contains(phrase) {
+                    let negated = lc.contains(&format!("no {}", phrase))
+                        || lc.contains(&format!("zero {}", phrase))
+                        || lc.contains(&format!("minimal {}", phrase))
+                        || has_exact_zero_before(&lc, &format!("0% {}", phrase));
+                    if !negated {
+                        return false;
+                    }
+                }
+            }
+            // Reject any nonzero percentage placed in a tornado sentence unless explicitly paired with exact 0% tornado
+            for sent in lc.split(['.', '!', '?', ';']) {
+                if sent.contains("tornado") {
+                    for pct in extract_percentages(sent) {
+                        if pct > 0 {
+                            let has_zero_tor = has_exact_zero_before(sent, "0% tornado")
+                                || sent.contains("tornado 0%")
+                                || sent.contains("tornado: 0%");
+                            if !has_zero_tor {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     true
@@ -1829,6 +1934,50 @@ mod tests {
             "Dry conditions dominate across Arkansas over the next 24 hours with rain peaking near 0.86\".",
             0.86,
             1.13
+        ));
+    }
+
+    #[test]
+    fn severe_per_hazard_grounding_blocks_zero_pct_tornado_and_raw_refs_pcts() {
+        let facts = "Arkansas Day 1: SPC SLGT, Heeler Tornado 0%, Wind 30%, Hail 15%.\nLIVE 3KM REFS: UH>=25 65%, lightning 85%.\nGOES-19: cloud cover 90%.";
+        // Wind/Hail 30% day with 0% tornado MUST reject affirmative tornado percentage or tornado threat prose
+        assert!(!verify_grounded_severe_prose_hazards(
+            "Damaging winds (30%) and a 20% tornado risk are possible across central Arkansas tonight.",
+            0,
+            30,
+            15,
+            "SLGT",
+            false,
+            Some(facts),
+        ));
+        assert!(!verify_grounded_severe_prose_hazards(
+            "Strong storms bring damaging winds up to 30% along with a tornado threat across the Delta.",
+            0,
+            30,
+            15,
+            "SLGT",
+            false,
+            Some(facts),
+        ));
+        // Explicitly noting 0% / no tornado threat on a 30% wind day MUST pass
+        assert!(verify_grounded_severe_prose_hazards(
+            "A Slight Risk brings a 30% damaging wind risk and 15% hail chance across Arkansas with no tornado threat (0% tornado).",
+            0,
+            30,
+            15,
+            "SLGT",
+            false,
+            Some(facts),
+        ));
+        // Raw REFS/GOES diagnostic percentages (85%, 90%) MUST NOT whitelist arbitrary severe % claims
+        assert!(!verify_grounded_severe_prose_hazards(
+            "Arkansas faces an 85% severe hail probability across the state this evening.",
+            0,
+            30,
+            15,
+            "SLGT",
+            false,
+            Some(facts),
         ));
     }
 }

@@ -259,7 +259,7 @@ function buildNearbyCitiesHtml(lat?: number, lon?: number, excludeSlug?: string,
   }
   if (lat !== undefined && lon !== undefined) {
     const nearby = Object.entries(HUB_COORDS)
-      .filter(([s, h]) => s !== excludeSlug && s !== "helena-west-helena-ar" && h.in_arkansas)
+      .filter(([s, h]) => s !== excludeSlug && s !== "helena-ar" && h.in_arkansas)
       .map(([s, h]) => ({ s, name: h.name, state: h.state, d: Math.hypot(lat - h.lat, lon - h.lon) }))
       .sort((a, b) => a.d - b.d)
       .slice(0, 8);
@@ -1034,8 +1034,12 @@ async function fetchOriginJsonCached(
       const resp = await fetchWithTimeout(`${cand.url.replace(/\/+$/, "")}${apiPathAndQuery}`, {
         method: "GET",
         headers: reqHeaders,
+        redirect: "manual",
       }, timeoutMs);
-      if (!resp.ok) continue;
+      if (!resp.ok) {
+        try { await resp.body?.cancel(); } catch { /* ignore */ }
+        continue;
+      }
       const text = await resp.text();
       const parsed = JSON.parse(text);
       const toCache = new Response(text, {
@@ -1103,11 +1107,21 @@ async function enrichCitySeoFromEdgeCache(
     const rawDesc = `${liveSnippet} Free 7-day forecast, 2048px NEXRAD dual radar & county alerts — zero ads.`;
     const crispDesc = rawDesc.length <= 165 ? rawDesc : `${rawDesc.slice(0, 162).replace(/\s+\S*$/, "")}...`;
 
+    const syncedJsonLd = { ...meta.jsonLd };
+    if (Array.isArray(syncedJsonLd["@graph"])) {
+      syncedJsonLd["@graph"] = (syncedJsonLd["@graph"] as Record<string, unknown>[]).map((node) =>
+        node && node["@type"] === "WebPage"
+          ? { ...node, name: liveTitle, description: crispDesc }
+          : node
+      );
+    }
+
     return {
       ...meta,
       title: liveTitle,
       description: crispDesc,
       intro: `${liveSnippet} ${meta.intro}`,
+      jsonLd: syncedJsonLd,
       extraBodyHtml: `${weeklyHtml}${meta.extraBodyHtml || ""}`,
     };
   } catch {
@@ -1755,29 +1769,48 @@ async function fetchWithTimeout(input: string, init: RequestInit, ms = 9000): Pr
   }
 }
 
+function isPublicStaticAssetPath(normPathLc: string): boolean {
+  return (
+    normPathLc.startsWith("/assets/") ||
+    normPathLc === "/sw.js" ||
+    normPathLc === "/manifest.webmanifest" ||
+    normPathLc.startsWith("/favicon") ||
+    (normPathLc.startsWith("/icon-") && normPathLc.endsWith(".png")) ||
+    normPathLc === "/icon.svg" ||
+    normPathLc === "/logo-heelerwn.png" ||
+    normPathLc.startsWith("/og-banner.") ||
+    normPathLc.startsWith("/radar-examples/") ||
+    normPathLc.startsWith("/data/")
+  );
+}
+
 async function handleMonitorFailover(
   request: Request,
   url: URL,
+  normPath: string,
   env: Env
 ): Promise<Response> {
+  const mkErrHeaders = (ct = "text/plain; charset=utf-8"): Headers => {
+    const h = new Headers({
+      "Content-Type": ct,
+      "Cache-Control": "private, no-store, max-age=0",
+      "X-Robots-Tag": "noindex, nofollow",
+    });
+    applySecurityHeaders(h, false);
+    return h;
+  };
+
   const method = request.method.toUpperCase();
   if (method !== "GET" && method !== "HEAD" && method !== "POST") {
-    return new Response("Method Not Allowed", {
-      status: 405,
-      headers: { "Cache-Control": "private, no-store, max-age=0" },
-    });
+    return new Response("Method Not Allowed", { status: 405, headers: mkErrHeaders() });
   }
 
   // Fail closed unless Cloudflare Zero Trust Access authenticated the request on monitor.heelerwn.com
   const cfJwt = (request.headers.get("Cf-Access-Jwt-Assertion") || "").trim();
-  if (!cfJwt) {
+  if (!cfJwt || cfJwt.split(".").length !== 3) {
     return new Response("Cloudflare Zero Trust Access authentication required", {
       status: 403,
-      headers: {
-        "Content-Type": "text/plain; charset=utf-8",
-        "Cache-Control": "private, no-store, max-age=0",
-        "X-Robots-Tag": "noindex, nofollow",
-      },
+      headers: mkErrHeaders(),
     });
   }
 
@@ -1785,26 +1818,17 @@ async function handleMonitorFailover(
   if (!originSecret) {
     return new Response("Monitor origin secret not configured on Edge Worker", {
       status: 503,
-      headers: { "Cache-Control": "private, no-store, max-age=0" },
+      headers: mkErrHeaders(),
     });
   }
 
-  let bodyBuf: ArrayBuffer | null = null;
+  let bodyBytes: Uint8Array | null = null;
   if (method === "POST") {
-    const cl = Number(request.headers.get("Content-Length") || "0");
-    if (Number.isFinite(cl) && cl > 32_768) {
-      return new Response("Payload Too Large", {
-        status: 413,
-        headers: { "Cache-Control": "private, no-store, max-age=0" },
-      });
+    const bounded = await readPostBodyBounded(request, 32_768);
+    if (bounded.tooLarge) {
+      return new Response("Payload Too Large", { status: 413, headers: mkErrHeaders() });
     }
-    bodyBuf = await request.arrayBuffer();
-    if (bodyBuf.byteLength > 32_768) {
-      return new Response("Payload Too Large", {
-        status: 413,
-        headers: { "Cache-Control": "private, no-store, max-age=0" },
-      });
-    }
+    bodyBytes = bounded.body ? new TextEncoder().encode(bounded.body) : new Uint8Array(0);
   }
 
   const primaryBase = (env.MONITOR_PRIMARY_URL || "https://monitor-origin.heelerwn.com").replace(/\/+$/, "");
@@ -1814,8 +1838,16 @@ async function handleMonitorFailover(
     { label: "k1-failover", base: backupBase, timeoutMs: 8500 },
   ];
 
-  const isUpstreamDownStatus = (status: number): boolean =>
-    status === 502 || status === 503 || status === 504 || (status >= 520 && status <= 530);
+  // Fail over on tunnel/gateway outages, unexpected 3xx redirects, or 403 secret drift on one node
+  const isUpstreamFailoverStatus = (status: number): boolean =>
+    (status >= 300 && status < 400) ||
+    status === 403 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    (status >= 520 && status <= 530);
+
+  let last403Resp: { status: number; headers: Headers; body: ReadableStream<Uint8Array> | null } | null = null;
 
   for (const target of targets) {
     const fwdHeaders = new Headers();
@@ -1832,20 +1864,34 @@ async function handleMonitorFailover(
       const v = request.headers.get(h);
       if (v) fwdHeaders.set(h, v);
     }
+    const clientIp = request.headers.get("CF-Connecting-IP");
+    if (clientIp) {
+      fwdHeaders.set("CF-Connecting-IP", clientIp);
+      fwdHeaders.set("X-Heeler-Client-IP", clientIp);
+    }
     fwdHeaders.set("X-Heeler-Origin-Secret", originSecret);
     fwdHeaders.set("X-Heeler-Monitor-Via", "edge-failover");
 
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), target.timeoutMs);
     try {
-      const upstreamResp = await fetch(`${target.base}${url.pathname}${url.search}`, {
+      const attemptBody = method === "POST" && bodyBytes ? bodyBytes.slice(0) : undefined;
+      const upstreamResp = await fetch(`${target.base}${normPath}${url.search}`, {
         method,
         headers: fwdHeaders,
-        body: method === "POST" ? bodyBuf : undefined,
+        body: attemptBody,
         redirect: "manual",
         signal: ac.signal,
       });
-      if (isUpstreamDownStatus(upstreamResp.status)) {
+      if (isUpstreamFailoverStatus(upstreamResp.status)) {
+        if (upstreamResp.status === 403 && target.label === "k1-failover") {
+          const out403 = new Headers(upstreamResp.headers);
+          out403.set("Cache-Control", "private, no-store, max-age=0");
+          out403.set("X-Robots-Tag", "noindex, nofollow");
+          applySecurityHeaders(out403, false);
+          last403Resp = { status: 403, headers: out403, body: upstreamResp.body };
+          break;
+        }
         try {
           await upstreamResp.body?.cancel();
         } catch {
@@ -1857,6 +1903,15 @@ async function handleMonitorFailover(
       outHeaders.set("Cache-Control", "private, no-store, max-age=0");
       outHeaders.set("X-Heeler-Monitor-Node", target.label);
       outHeaders.set("X-Robots-Tag", "noindex, nofollow");
+      // Preserve origin monitor CSP if present, while guaranteeing HSTS/COOP/Permissions-Policy
+      const hasOriginCsp = outHeaders.has("Content-Security-Policy");
+      applySecurityHeaders(outHeaders, false);
+      if (!hasOriginCsp && (outHeaders.get("Content-Type") || "").toLowerCase().includes("text/html")) {
+        outHeaders.set(
+          "Content-Security-Policy",
+          "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        );
+      }
       return new Response(method === "HEAD" ? null : upstreamResp.body, {
         status: upstreamResp.status,
         headers: outHeaders,
@@ -1868,35 +1923,47 @@ async function handleMonitorFailover(
     }
   }
 
-  const isApi = url.pathname.startsWith("/api/");
-  const errHeaders = new Headers({
-    "Content-Type": isApi ? "application/json; charset=utf-8" : "text/html; charset=utf-8",
-    "Cache-Control": "private, no-store, max-age=0",
-    "X-Robots-Tag": "noindex, nofollow",
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "DENY",
-  });
+  if (last403Resp) {
+    return new Response(method === "HEAD" ? null : last403Resp.body, {
+      status: last403Resp.status,
+      headers: last403Resp.headers,
+    });
+  }
+
+  const isApi = normPath.toLowerCase().startsWith("/api/");
+  const errHeaders = mkErrHeaders(isApi ? "application/json; charset=utf-8" : "text/html; charset=utf-8");
+  if (!isApi) {
+    errHeaders.set(
+      "Content-Security-Policy",
+      "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+    );
+  }
   if (isApi) {
     return new Response(
       JSON.stringify({
-        error: "Both Main PC and GMKtec K1 monitor tunnels are currently unreachable.",
-        primary: primaryBase,
-        backup: backupBase,
+        error: "Both primary and backup monitor nodes are currently unreachable.",
       }),
       { status: 503, headers: errHeaders }
     );
   }
-  const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Heeler Monitor Offline</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#070b14;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;padding:20px}.box{max-width:460px;background:#0f172a;border:1px solid #334155;border-radius:14px;padding:22px}h1{margin:0 0 8px;font-size:19px;color:#fbbf24}p{margin:0 0 14px;color:#94a3b8;line-height:1.5;font-size:14px}button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:9px 16px;font-weight:600;cursor:pointer}</style></head><body><div class="box"><h1>Heeler Monitor Temporarily Unreachable</h1><p>Both the Primary Workstation (<code>monitor-origin</code>) and GMKtec K1 Backup Node (<code>monitor-k1</code>) tunnels are offline or starting up. If power or internet just cycled, retry in a few seconds.</p><button onclick="location.reload()">Retry Now</button></div></body></html>`;
+  const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Heeler Monitor Offline</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#070b14;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;padding:20px}.box{max-width:460px;background:#0f172a;border:1px solid #334155;border-radius:14px;padding:22px}h1{margin:0 0 8px;font-size:19px;color:#fbbf24}p{margin:0 0 14px;color:#94a3b8;line-height:1.5;font-size:14px}a.btn{display:inline-block;background:#2563eb;color:#fff;text-decoration:none;border-radius:8px;padding:9px 16px;font-weight:600}</style></head><body><div class="box"><h1>Heeler Monitor Temporarily Unreachable</h1><p>Both the Primary Workstation and GMKtec K1 Backup Node tunnels are offline or starting up. If power or internet just cycled, retry in a few seconds.</p><a class="btn" href="/">Retry Now</a></div></body></html>`;
   return new Response(method === "HEAD" ? null : html, { status: 503, headers: errHeaders });
 }
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    const { path: normPath, suspiciousTraversal } = normalizePathname(url.pathname);
+    const normPathLc = normPath.toLowerCase();
 
     // Private Zero-Trust Monitor Auto-Failover (Main PC -> GMKtec K1 on monitor.heelerwn.com)
     if (url.hostname.toLowerCase() === "monitor.heelerwn.com") {
-      return handleMonitorFailover(request, url, env);
+      if (suspiciousTraversal) {
+        const h = new Headers({ "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "private, no-store" });
+        applySecurityHeaders(h, false);
+        return new Response("Bad Request", { status: 400, headers: h });
+      }
+      return handleMonitorFailover(request, url, normPath, env);
     }
 
     // Canonicalize www.heelerwn.com -> heelerwn.com (301 permanent redirect with HSTS + security headers)
@@ -1910,8 +1977,21 @@ export default {
       return new Response(null, { status: 301, headers: rHdrs });
     }
 
-    const { path: normPath, suspiciousTraversal } = normalizePathname(url.pathname);
-    const normPathLc = normPath.toLowerCase();
+    // Canonicalize /weather/helena-ar -> /weather/helena-west-helena-ar (301 permanent redirect)
+    if (normPathLc === "/weather/helena-ar") {
+      const rHdrs = new Headers({
+        Location: `${SITE_ORIGIN}/weather/helena-west-helena-ar${url.search}`,
+        "Cache-Control": "public, max-age=86400",
+      });
+      applySecurityHeaders(rHdrs, false);
+      return new Response(null, { status: 301, headers: rHdrs });
+    }
+
+    // Serve public heelerwn.com static assets directly from Workers Assets after hostname dispatch
+    if ((request.method === "GET" || request.method === "HEAD") && env.ASSETS && isPublicStaticAssetPath(normPathLc)) {
+      return env.ASSETS.fetch(request);
+    }
+
     if (suspiciousTraversal) {
       return jsonResp({ error: "Bad Request" }, 400, corsHeadersFor(request, true));
     }
@@ -2101,18 +2181,21 @@ export default {
           signal: controller.signal,
         });
         const isPublicRead = request.method === "GET" || request.method === "HEAD";
-        // Treat unexpected origin 403 on public GET/HEAD routes (e.g., WAF secret drift on one origin)
-        // as a failed origin attempt so Cloudflare still fails over cleanly to Tier 2 / Tier 3 NWS.
-        if (originResp.status < 500 && !(isPublicRead && originResp.status === 403)) {
+        const origCt = (originResp.headers.get("content-type") || "").toLowerCase();
+        const isUnexpectedRedirect = originResp.status >= 300 && originResp.status < 400;
+        const isUnexpectedHtml = origCt.includes("text/html");
+        // Treat 5xx, 3xx redirects, unexpected HTML error pages, or public-GET 403 secret drift
+        // as failed origin attempts so Cloudflare cleanly fails over to Tier 2 (K1) / Tier 3 (NWS).
+        if (
+          originResp.status < 500 &&
+          !isUnexpectedRedirect &&
+          !isUnexpectedHtml &&
+          !(isPublicRead && originResp.status === 403)
+        ) {
           if (target.isBackup) {
             backupConsecutiveCoreFailures = 0;
           } else {
             consecutiveCoreFailures = 0;
-          }
-          const origCt = (originResp.headers.get("content-type") || "").toLowerCase();
-          // Reject unexpected HTML responses from origin on /api/* (never leak headerless SPA fallback)
-          if (origCt.includes("text/html")) {
-            return jsonResp({ error: "Not Found" }, 404, activeCors);
           }
           const isNullBody = [101, 204, 205, 304].includes(originResp.status);
           const bodyBytes = isNullBody ? new ArrayBuffer(0) : await originResp.arrayBuffer();
@@ -2135,8 +2218,17 @@ export default {
           originResult = { status: originResp.status, headers: hdrPairs, body: bodyBytes, tag: target.tag };
           break;
         } else {
-          // Trip per-origin breaker on Cloudflare Tunnel connectivity 52x/530, unexpected 403 drift, OR >= 3 consecutive core failures
-          const isTunnelDown = originResp.status >= 520 || (isPublicRead && originResp.status === 403);
+          try {
+            await originResp.body?.cancel();
+          } catch {
+            // ignore body drain error
+          }
+          // Trip per-origin breaker on tunnel connectivity 52x/530 (or backup standby 502/503/504),
+          // OR >= 3 consecutive failures on core routes (preventing single non-core 403 from poisoning global primary)
+          const isTunnelDown =
+            originResp.status >= 520 ||
+            (target.isBackup && (originResp.status === 502 || originResp.status === 503 || originResp.status === 504)) ||
+            (isPublicRead && originResp.status === 403 && (target.isBackup || CORE_BREAKER_ROUTES.has(normPathLc)));
           if (target.isBackup) {
             if (isTunnelDown) {
               backupOriginCircuitOpenUntil = Date.now() + 20_000;
@@ -2149,7 +2241,7 @@ export default {
           } else {
             if (isTunnelDown) {
               originCircuitOpenUntil = Date.now() + 20_000;
-            } else if (CORE_BREAKER_ROUTES.has(normPathLc)) {
+            } else if (CORE_BREAKER_ROUTES.has(normPathLc) || originResp.status === 502 || originResp.status === 503 || originResp.status === 504) {
               consecutiveCoreFailures += 1;
               if (consecutiveCoreFailures >= 3) {
                 originCircuitOpenUntil = Date.now() + 20_000;
@@ -2582,25 +2674,33 @@ async function buildEdgeNwsHomeFailoverWithStatus(
   let alertsData: any = { features: [] };
   let alertsOk = false;
   let ptData: any = {};
-  try {
-    const [alertsRes, ptRes] = await Promise.all([
-      fetchWithTimeout(
-        "https://api.weather.gov/alerts/active?area=AR,MO,TN,MS,LA,TX,OK",
-        { headers: { "User-Agent": ua, Accept: "application/geo+json" }, redirect: "error" },
-        8000
-      ),
-      fetchWithTimeout(
-        `https://api.weather.gov/points/${lat.toFixed(4)},${lon.toFixed(4)}`,
-        { headers: { "User-Agent": ua, Accept: "application/geo+json" }, redirect: "error" },
-        8000
-      ),
-    ]);
-    if (alertsRes.ok) {
-      alertsData = await alertsRes.json();
+  const [alertsSettled, ptSettled] = await Promise.allSettled([
+    fetchWithTimeout(
+      "https://api.weather.gov/alerts/active?area=AR,MO,TN,MS,LA,TX,OK",
+      { headers: { "User-Agent": ua, Accept: "application/geo+json" }, redirect: "error" },
+      8000
+    ),
+    fetchWithTimeout(
+      `https://api.weather.gov/points/${lat.toFixed(4)},${lon.toFixed(4)}`,
+      { headers: { "User-Agent": ua, Accept: "application/geo+json" }, redirect: "error" },
+      8000
+    ),
+  ]);
+  if (alertsSettled.status === "fulfilled" && alertsSettled.value.ok) {
+    try {
+      alertsData = await alertsSettled.value.json();
       alertsOk = true;
+    } catch {
+      alertsOk = false;
     }
-    if (ptRes.ok) ptData = await ptRes.json();
-  } catch {
+  }
+  if (ptSettled.status === "fulfilled" && ptSettled.value.ok) {
+    try {
+      ptData = await ptSettled.value.json();
+    } catch {
+      ptData = {};
+    }
+  } else {
     return { response: jsonResp({ error: "NWS failover temporarily unreachable." }, 503), alertsOk: false };
   }
 
@@ -2645,10 +2745,10 @@ async function buildEdgeNwsHomeFailoverWithStatus(
   const first = periods[0] || hrPeriods[0];
   const firstHr = hrPeriods[0] || first;
 
-  const labelParam = sanitizeLabel(url.searchParams.get("label"));
-  const countyParam = sanitizeLabel(url.searchParams.get("county"));
-  const cityName = labelParam || ptData?.properties?.relativeLocation?.properties?.city || nearestHub.name;
-  const countyName = countyParam || nearestHub.county;
+  // Ignore unkeyed query label/county params so crafted URLs cannot poison shared 30s Edge cache;
+  // App.tsx applies user-selected custom town labels client-side.
+  const cityName = ptData?.properties?.relativeLocation?.properties?.city || nearestHub.name;
+  const countyName = nearestHub.county;
   const stateCode = ptData?.properties?.relativeLocation?.properties?.state || nearestHub.state || "AR";
   const wfo = ptData?.properties?.gridId || nearestHub.wfo;
 
@@ -2959,7 +3059,7 @@ async function buildEdgeDomainGeoFailover(url: URL, env: Env): Promise<Response>
       ],
     },
     ar_counties: { type: "FeatureCollection", features: [] },
-    buffer_counties: { type: "FeatureCollection", features: [] },
+    us_states: { type: "FeatureCollection", features: [] },
   });
 }
 

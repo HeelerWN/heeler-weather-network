@@ -243,7 +243,7 @@ def classify_winter_column_birk(
 def main() -> None:
     t0 = time.time()
     ap = argparse.ArgumentParser(description="Direct AWS S3 ECMWF IFS 0.25° Upper-Air/Warm-Nose/PWAT Extractor")
-    ap.add_argument("--cache-dir", required=False, default="/tmp")
+    ap.add_argument("--cache-dir", required=False, default="")
     _args = ap.parse_args()
 
     sess = make_session()

@@ -164,27 +164,51 @@ def http_get_json(url: str, timeout: float = 8.0) -> Any | None:
     return None
 
 
-def http_probe_headers(url: str, timeout: float = 8.0) -> tuple[int | None, dict[str, str], str | None]:
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_LOCAL_NO_REDIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+
+
+def http_probe_headers(
+    url: str,
+    timeout: float = 8.0,
+    follow_redirects: bool = True,
+) -> tuple[int | None, dict[str, str], str | None]:
+    is_local = url.startswith(("http://127.0.0.1", "http://localhost"))
+    if is_local:
+        open_fn = _LOCAL_OPENER.open if follow_redirects else _LOCAL_NO_REDIRECT_OPENER.open
+    else:
+        open_fn = urllib.request.urlopen if follow_redirects else _NO_REDIRECT_OPENER.open
     req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "HeelerSecurityUpdater/1.0"})
+    head_err: Exception | None = None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_fn(req, timeout=timeout) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             return resp.status, hdrs, None
     except urllib.error.HTTPError as e:
-        hdrs = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
-        return e.code, hdrs, None
+        if e.code not in (405, 501):
+            hdrs = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
+            return e.code, hdrs, None
+        head_err = e
     except Exception as e:
-        # Fallback to GET if HEAD is disallowed/closed
-        try:
-            req_g = urllib.request.Request(url, method="GET", headers={"User-Agent": "HeelerSecurityUpdater/1.0"})
-            with urllib.request.urlopen(req_g, timeout=timeout) as resp:
-                hdrs = {k.lower(): v for k, v in resp.headers.items()}
-                return resp.status, hdrs, None
-        except urllib.error.HTTPError as ge:
-            hdrs = {k.lower(): v for k, v in (ge.headers.items() if ge.headers else [])}
-            return ge.code, hdrs, None
-        except Exception as ge:
-            return None, {}, f"{type(e).__name__}: {ge}"
+        head_err = e
+
+    # Fallback to GET if HEAD is disallowed (405/501) or closed at transport layer
+    try:
+        req_g = urllib.request.Request(url, method="GET", headers={"User-Agent": "HeelerSecurityUpdater/1.0"})
+        with open_fn(req_g, timeout=timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, hdrs, None
+    except urllib.error.HTTPError as ge:
+        hdrs = {k.lower(): v for k, v in (ge.headers.items() if ge.headers else [])}
+        return ge.code, hdrs, None
+    except Exception as ge:
+        return None, {}, f"{type(head_err).__name__}: {ge}"
 
 
 def is_severe_weather_active() -> tuple[bool, list[str]]:
@@ -215,23 +239,34 @@ def is_severe_weather_active() -> tuple[bool, list[str]]:
     return bool(unique_matched), unique_matched
 
 
+def _parse_ver_tuple(ver: str) -> tuple[int, ...] | None:
+    s = str(ver).strip().lstrip("vV")
+    # Reject prerelease/dev/post tags so automated patching only chooses stable releases
+    if not s or not re.fullmatch(r"\d+(?:\.\d+)*", s):
+        return None
+    return tuple(int(part) for part in s.split("."))
+
+
 def parse_major(ver: str) -> str | None:
     m = re.match(r"^\s*v?(\d+)", str(ver).strip())
     return m.group(1) if m else None
 
 
 def pick_same_major_fix(old_ver: str, fix_versions: list[str]) -> str | None:
-    old_maj = parse_major(old_ver)
-    if not old_maj:
+    old_t = _parse_ver_tuple(old_ver)
+    old_maj = old_t[0] if old_t else (int(parse_major(old_ver)) if parse_major(old_ver) else None)
+    if old_maj is None:
         return None
-    candidates: list[str] = []
+    candidates: list[tuple[tuple[int, ...], str]] = []
     for fv in fix_versions:
         fv_s = str(fv).strip()
-        if not fv_s:
+        fv_t = _parse_ver_tuple(fv_s)
+        if not fv_t or fv_t[0] != old_maj:
             continue
-        if parse_major(fv_s) == old_maj:
-            candidates.append(fv_s)
-    return candidates[0] if candidates else None
+        if old_t is not None and fv_t <= old_t:
+            continue
+        candidates.append((fv_t, fv_s))
+    return max(candidates, key=lambda item: item[0])[1] if candidates else None
 
 
 def wait_for_http_ok(url: str, timeout_sec: int = 30) -> bool:
@@ -294,6 +329,7 @@ def audit_and_patch_rust(apply: bool, restarts_deferred: bool) -> dict[str, Any]
     any_vulns = 0
     any_patched = 0
     any_rollback = False
+    any_error = False
     desktop_rebuild_recommended = False
 
     for label, proj_dir, is_service in projects:
@@ -301,7 +337,20 @@ def audit_and_patch_rust(apply: bool, restarts_deferred: bool) -> dict[str, Any]
         if not lock_path.exists():
             results[label] = {"status": "skipped", "reason": "Cargo.lock missing"}
             continue
-        proc = run_cmd([cargo_audit, "audit", "--file", str(lock_path), "--json"], cwd=proj_dir, timeout=180)
+        try:
+            proc = run_cmd([cargo_audit, "audit", "--file", str(lock_path), "--json"], cwd=proj_dir, timeout=180)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            results[label] = {"status": "error", "error": f"cargo-audit execution failed: {e}"}
+            any_error = True
+            continue
+        if proc.returncode != 0 and not proc.stdout.strip():
+            results[label] = {
+                "status": "error",
+                "error": f"cargo-audit exited {proc.returncode} with empty stdout",
+                "stderr_tail": (proc.stderr or "")[-400:],
+            }
+            any_error = True
+            continue
         try:
             vulns, warnings = _parse_cargo_audit_json(proc.stdout)
         except Exception as e:
@@ -310,6 +359,7 @@ def audit_and_patch_rust(apply: bool, restarts_deferred: bool) -> dict[str, Any]
                 "error": f"Failed to parse cargo-audit JSON: {e}",
                 "stderr_tail": (proc.stderr or "")[-400:],
             }
+            any_error = True
             continue
 
         entry: dict[str, Any] = {
@@ -322,55 +372,67 @@ def audit_and_patch_rust(apply: bool, restarts_deferred: bool) -> dict[str, Any]
             "restarted": False,
         }
 
-        patchable_pkgs = sorted({v["package"] for v in vulns if v.get("package") and v.get("patched")})
-        if apply and patchable_pkgs:
+        patchable_specs = sorted(
+            {(v["package"], str(v.get("version") or "").strip()) for v in vulns if v.get("package") and v.get("patched")}
+        )
+        if apply and patchable_specs:
             orig_lock = lock_path.read_bytes()
             updated_pkgs: list[str] = []
-            for pkg in patchable_pkgs:
-                up = run_cmd([cargo, "update", "-p", pkg], cwd=proj_dir, timeout=240)
-                if up.returncode == 0:
-                    updated_pkgs.append(pkg)
-            if lock_path.read_bytes() != orig_lock:
-                if is_service:
-                    t_proc = run_cmd([cargo, "test"], cwd=proj_dir, timeout=600)
-                    b_proc = run_cmd([cargo, "build", "--release"], cwd=proj_dir, timeout=900) if t_proc.returncode == 0 else None
-                    ok = t_proc.returncode == 0 and b_proc is not None and b_proc.returncode == 0
-                else:
-                    c_proc = run_cmd([cargo, "check"], cwd=proj_dir, timeout=600)
-                    ok = c_proc.returncode == 0
-
-                if not ok:
-                    lock_path.write_bytes(orig_lock)
-                    entry["rollback"] = True
-                    entry["status"] = "rollback"
-                    any_rollback = True
-                else:
-                    re_proc = run_cmd([cargo_audit, "audit", "--file", str(lock_path), "--json"], cwd=proj_dir, timeout=180)
-                    try:
-                        after_vulns, after_warn = _parse_cargo_audit_json(re_proc.stdout)
-                    except Exception:
-                        after_vulns, after_warn = vulns, warnings
-                    entry["patched_packages"] = updated_pkgs
-                    entry["after_vuln_count"] = len(after_vulns)
-                    entry["warning_count"] = after_warn
-                    entry["status"] = "patched" if len(after_vulns) < len(vulns) else "vulnerable"
-                    if len(after_vulns) < len(vulns):
-                        any_patched += len(vulns) - len(after_vulns)
-                    vulns = after_vulns
+            try:
+                for pkg, ver in patchable_specs:
+                    spec = f"{pkg}@{ver}" if ver else pkg
+                    up = run_cmd([cargo, "update", "-p", spec], cwd=proj_dir, timeout=240)
+                    if up.returncode != 0 and ver:
+                        up = run_cmd([cargo, "update", "-p", pkg], cwd=proj_dir, timeout=240)
+                    if up.returncode == 0:
+                        updated_pkgs.append(spec)
+                if lock_path.read_bytes() != orig_lock:
                     if is_service:
-                        if not restarts_deferred:
-                            r_proc = run_cmd(["systemctl", "--user", "restart", "heeler-weather.service"], timeout=45)
-                            entry["restarted"] = r_proc.returncode == 0 and wait_for_http_ok("http://127.0.0.1:8000/api/health", 25)
-                        else:
-                            entry["restart_deferred_for_storm"] = True
+                        t_proc = run_cmd([cargo, "test"], cwd=proj_dir, timeout=600)
+                        b_proc = run_cmd([cargo, "build", "--release"], cwd=proj_dir, timeout=900) if t_proc.returncode == 0 else None
+                        ok = t_proc.returncode == 0 and b_proc is not None and b_proc.returncode == 0
                     else:
-                        desktop_rebuild_recommended = True
+                        c_proc = run_cmd([cargo, "check"], cwd=proj_dir, timeout=600)
+                        ok = c_proc.returncode == 0
+
+                    if not ok:
+                        lock_path.write_bytes(orig_lock)
+                        entry["rollback"] = True
+                        entry["status"] = "rollback"
+                        any_rollback = True
+                    else:
+                        re_proc = run_cmd([cargo_audit, "audit", "--file", str(lock_path), "--json"], cwd=proj_dir, timeout=180)
+                        try:
+                            after_vulns, after_warn = _parse_cargo_audit_json(re_proc.stdout)
+                        except Exception:
+                            after_vulns, after_warn = vulns, warnings
+                        entry["patched_packages"] = updated_pkgs
+                        entry["after_vuln_count"] = len(after_vulns)
+                        entry["warning_count"] = after_warn
+                        entry["status"] = "patched" if len(after_vulns) < len(vulns) else "vulnerable"
+                        if len(after_vulns) < len(vulns):
+                            any_patched += len(vulns) - len(after_vulns)
+                        vulns = after_vulns
+                        if is_service:
+                            if not restarts_deferred:
+                                r_proc = run_cmd(["systemctl", "--user", "restart", "heeler-weather.service"], timeout=45)
+                                entry["restarted"] = r_proc.returncode == 0 and wait_for_http_ok("http://127.0.0.1:8000/api/health", 25)
+                            else:
+                                entry["restart_deferred_for_storm"] = True
+                        else:
+                            desktop_rebuild_recommended = True
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                lock_path.write_bytes(orig_lock)
+                entry["rollback"] = True
+                entry["status"] = "rollback"
+                entry["error"] = f"Rust patch/test timed out or failed: {exc}"
+                any_rollback = True
 
         any_vulns += len(vulns)
         results[label] = entry
 
     return {
-        "status": "rollback" if any_rollback else ("vulnerable" if any_vulns else "ok"),
+        "status": "rollback" if any_rollback else ("error" if any_error else ("vulnerable" if any_vulns else "ok")),
         "total_vulns": any_vulns,
         "patched_count": any_patched,
         "desktop_rebuild_recommended": desktop_rebuild_recommended,
@@ -425,6 +487,8 @@ def audit_and_patch_js(apply: bool) -> dict[str, Any]:
     total_vulns = 0
     total_high_crit = 0
     patched_count = 0
+    any_rollback = False
+    any_error = False
     git_push_recommended = False
 
     for label, proj_dir, build_check in projects:
@@ -433,7 +497,20 @@ def audit_and_patch_js(apply: bool) -> dict[str, Any]:
         if not lock_file.exists():
             results[label] = {"status": "skipped", "reason": "pnpm-lock.yaml missing"}
             continue
-        proc = run_cmd([pnpm, "audit", "--json"], cwd=proj_dir, timeout=180)
+        try:
+            proc = run_cmd([pnpm, "audit", "--json"], cwd=proj_dir, timeout=180)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            results[label] = {"status": "error", "error": f"pnpm audit execution failed: {e}"}
+            any_error = True
+            continue
+        if proc.returncode != 0 and not proc.stdout.strip():
+            results[label] = {
+                "status": "error",
+                "error": f"pnpm audit exited {proc.returncode} with empty stdout",
+                "stderr_tail": (proc.stderr or "")[-400:],
+            }
+            any_error = True
+            continue
         try:
             counts, items = _parse_pnpm_audit_json(proc.stdout)
         except Exception as e:
@@ -442,6 +519,7 @@ def audit_and_patch_js(apply: bool) -> dict[str, Any]:
                 "error": f"Failed to parse pnpm audit JSON: {e}",
                 "stderr_tail": (proc.stderr or "")[-400:],
             }
+            any_error = True
             continue
 
         high_crit = counts["critical"] + counts["high"]
@@ -456,42 +534,59 @@ def audit_and_patch_js(apply: bool) -> dict[str, Any]:
         if apply and high_crit > 0 and build_check:
             orig_lock = lock_file.read_bytes()
             orig_pkg = pkg_file.read_bytes()
-            fix_proc = run_cmd([pnpm, "audit", "--fix"], cwd=proj_dir, timeout=240)
-            if fix_proc.returncode != 0:
-                run_cmd([pnpm, "update"], cwd=proj_dir, timeout=240)
             tsc = proj_dir / "node_modules" / ".bin" / "tsc"
             vite = proj_dir / "node_modules" / ".bin" / "vite"
-            tsc_ok = (run_cmd([str(tsc), "--noEmit"], cwd=proj_dir, timeout=180).returncode == 0) if tsc.exists() else True
-            vite_ok = (run_cmd([str(vite), "build"], cwd=proj_dir, timeout=240).returncode == 0) if (tsc_ok and vite.exists()) else False
-            if not (tsc_ok and vite_ok):
+            try:
+                fix_proc = run_cmd([pnpm, "audit", "--fix"], cwd=proj_dir, timeout=240)
+                if fix_proc.returncode != 0:
+                    run_cmd([pnpm, "update"], cwd=proj_dir, timeout=240)
+                tsc_ok = (run_cmd([str(tsc), "--noEmit"], cwd=proj_dir, timeout=180).returncode == 0) if tsc.exists() else True
+                vite_ok = (run_cmd([str(vite), "build"], cwd=proj_dir, timeout=240).returncode == 0) if (tsc_ok and vite.exists()) else False
+                if not (tsc_ok and vite_ok):
+                    lock_file.write_bytes(orig_lock)
+                    pkg_file.write_bytes(orig_pkg)
+                    run_cmd([pnpm, "install", "--frozen-lockfile"], cwd=proj_dir, timeout=180)
+                    if vite.exists():
+                        run_cmd([str(vite), "build"], cwd=proj_dir, timeout=240)
+                    entry["rollback"] = True
+                    entry["status"] = "rollback"
+                    any_rollback = True
+                else:
+                    re_proc = run_cmd([pnpm, "audit", "--json"], cwd=proj_dir, timeout=180)
+                    try:
+                        new_counts, new_items = _parse_pnpm_audit_json(re_proc.stdout)
+                    except Exception:
+                        new_counts, new_items = counts, items
+                    new_hc = new_counts["critical"] + new_counts["high"]
+                    if new_hc < high_crit:
+                        patched_count += high_crit - new_hc
+                        entry["patched"] = True
+                        git_push_recommended = True
+                    counts, items = new_counts, new_items
+                    high_crit = new_hc
+                    entry["counts"] = counts
+                    entry["vulnerabilities"] = items[:25]
+                    entry["status"] = "ok" if sum(counts.values()) == 0 else "patched" if entry["patched"] else "vulnerable"
+            except (subprocess.TimeoutExpired, OSError) as exc:
                 lock_file.write_bytes(orig_lock)
                 pkg_file.write_bytes(orig_pkg)
-                run_cmd([pnpm, "install", "--frozen-lockfile"], cwd=proj_dir, timeout=180)
+                try:
+                    run_cmd([pnpm, "install", "--frozen-lockfile"], cwd=proj_dir, timeout=180)
+                    if vite.exists():
+                        run_cmd([str(vite), "build"], cwd=proj_dir, timeout=240)
+                except Exception:
+                    pass
                 entry["rollback"] = True
                 entry["status"] = "rollback"
-            else:
-                re_proc = run_cmd([pnpm, "audit", "--json"], cwd=proj_dir, timeout=180)
-                try:
-                    new_counts, new_items = _parse_pnpm_audit_json(re_proc.stdout)
-                except Exception:
-                    new_counts, new_items = counts, items
-                new_hc = new_counts["critical"] + new_counts["high"]
-                if new_hc < high_crit:
-                    patched_count += high_crit - new_hc
-                    entry["patched"] = True
-                    git_push_recommended = True
-                counts, items = new_counts, new_items
-                high_crit = new_hc
-                entry["counts"] = counts
-                entry["vulnerabilities"] = items[:25]
-                entry["status"] = "ok" if sum(counts.values()) == 0 else "patched" if entry["patched"] else "vulnerable"
+                entry["error"] = f"JS patch/build timed out or failed: {exc}"
+                any_rollback = True
 
         total_vulns += sum(counts.values())
         total_high_crit += high_crit
         results[label] = entry
 
     return {
-        "status": "vulnerable" if total_vulns else "ok",
+        "status": "rollback" if any_rollback else ("error" if any_error else ("vulnerable" if total_vulns else "ok")),
         "total_vulns": total_vulns,
         "high_critical_vulns": total_high_crit,
         "patched_count": patched_count,
@@ -524,6 +619,12 @@ def _freeze_clean_requirements(uv_bin: str, py_bin: Path) -> str:
         line = raw.strip()
         if not line or line.startswith("#") or line.startswith("-e ") or " @ " in line:
             continue
+        # Strip PEP 440 local build tags (e.g. torch==2.6.0+cu124 -> torch==2.6.0) so pip-audit resolves PyPI cleanly
+        if "==" in line and "+" in line:
+            pkg_part, ver_part = line.split("==", 1)
+            ver_part = ver_part.split("+", 1)[0].strip()
+            if ver_part:
+                line = f"{pkg_part}=={ver_part}"
         clean_lines.append(line)
     return "\n".join(clean_lines) + "\n"
 
@@ -559,6 +660,16 @@ def _parse_pip_audit_json(raw: str) -> list[dict[str, Any]]:
     return vulns
 
 
+def _py_import_smoke_test(py_bin: Path, label: str) -> bool:
+    code = (
+        "import numpy, PIL; import requests"
+        if label == "backend"
+        else "import numpy"
+    )
+    proc = run_cmd([str(py_bin), "-c", code], timeout=45)
+    return proc.returncode == 0
+
+
 def audit_and_patch_python(apply: bool) -> dict[str, Any]:
     uv_bin = which_tool("uv")
     pip_audit = which_tool("pip-audit")
@@ -573,12 +684,14 @@ def audit_and_patch_python(apply: bool) -> dict[str, Any]:
     total_vulns = 0
     total_patched = 0
     any_rollback = False
+    any_error = False
 
     for label, py_bin, check_dirs in venvs:
         if not py_bin.exists():
             results[label] = {"status": "skipped", "reason": "venv python missing"}
             continue
         tmp_req: Path | None = None
+        req_text = ""
         try:
             req_text = _freeze_clean_requirements(uv_bin, py_bin)
             fd, tmp_name = tempfile.mkstemp(prefix=f"heeler_req_{label}_", suffix=".txt", dir=str(DATA_DIR))
@@ -587,75 +700,100 @@ def audit_and_patch_python(apply: bool) -> dict[str, Any]:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(req_text)
             proc = run_cmd([pip_audit, "-r", str(tmp_req), "--no-deps", "--format", "json"], timeout=240)
+            if proc.returncode != 0 and not proc.stdout.strip():
+                raise RuntimeError(f"pip-audit exited {proc.returncode} with empty stdout: {(proc.stderr or '')[-300:]}")
             vulns = _parse_pip_audit_json(proc.stdout)
         except Exception as e:
             results[label] = {"status": "error", "error": str(e)}
+            any_error = True
+            if tmp_req and tmp_req.exists():
+                try:
+                    tmp_req.unlink()
+                except OSError:
+                    pass
             continue
+
+        patched_pkgs: list[dict[str, str]] = []
+        skipped_gpu_or_major: list[str] = []
+        rolled_back: list[str] = []
+
+        try:
+            if apply and vulns:
+                by_pkg: dict[str, dict[str, Any]] = {}
+                for v in vulns:
+                    k = v["package"].lower()
+                    if k not in by_pkg:
+                        by_pkg[k] = {"name": v["package"], "version": v["version"], "fixes": []}
+                    by_pkg[k]["fixes"].extend(v["fix_versions"])
+
+                for k, info in sorted(by_pkg.items()):
+                    if any(k.startswith(pfx) for pfx in GPU_SKIP_PREFIXES):
+                        skipped_gpu_or_major.append(f"{info['name']}=={info['version']} (GPU-protected)")
+                        continue
+                    target_fix = pick_same_major_fix(info["version"], sorted(set(info["fixes"])))
+                    if not target_fix:
+                        skipped_gpu_or_major.append(f"{info['name']}=={info['version']} (no same-major fix)")
+                        continue
+                    try:
+                        inst = run_cmd(
+                            [uv_bin, "pip", "install", "--python", str(py_bin), f"{info['name']}=={target_fix}"],
+                            timeout=180,
+                        )
+                        if inst.returncode != 0:
+                            rolled_back.append(f"{info['name']} (install failed)")
+                            any_rollback = True
+                            continue
+                        compile_ok = _py_compile_dirs(py_bin, check_dirs)
+                        smoke_ok = compile_ok and _py_import_smoke_test(py_bin, label)
+                        if not smoke_ok:
+                            if tmp_req and tmp_req.exists():
+                                run_cmd([uv_bin, "pip", "install", "--python", str(py_bin), "-r", str(tmp_req)], timeout=240)
+                            else:
+                                run_cmd(
+                                    [uv_bin, "pip", "install", "--python", str(py_bin), f"{info['name']}=={info['version']}"],
+                                    timeout=180,
+                                )
+                            rolled_back.append(f"{info['name']} ({'smoke' if compile_ok else 'py_compile'} rollback)")
+                            any_rollback = True
+                        else:
+                            patched_pkgs.append({"package": info["name"], "from": info["version"], "to": target_fix})
+                    except (subprocess.TimeoutExpired, OSError) as exc:
+                        try:
+                            if tmp_req and tmp_req.exists():
+                                run_cmd([uv_bin, "pip", "install", "--python", str(py_bin), "-r", str(tmp_req)], timeout=240)
+                        except Exception:
+                            pass
+                        rolled_back.append(f"{info['name']} (timeout/error rollback: {exc})")
+                        any_rollback = True
+
+                if patched_pkgs:
+                    total_patched += len(patched_pkgs)
+                    # Re-audit after patching
+                    tmp_req2: Path | None = None
+                    try:
+                        req_text2 = _freeze_clean_requirements(uv_bin, py_bin)
+                        fd2, tmp_name2 = tempfile.mkstemp(prefix=f"heeler_req_{label}_post_", suffix=".txt", dir=str(DATA_DIR))
+                        os.fchmod(fd2, 0o600)
+                        tmp_req2 = Path(tmp_name2)
+                        with os.fdopen(fd2, "w", encoding="utf-8") as fh:
+                            fh.write(req_text2)
+                        re_proc = run_cmd([pip_audit, "-r", str(tmp_req2), "--no-deps", "--format", "json"], timeout=240)
+                        if re_proc.returncode == 0 or re_proc.stdout.strip():
+                            vulns = _parse_pip_audit_json(re_proc.stdout)
+                    except Exception:
+                        pass
+                    finally:
+                        if tmp_req2 and tmp_req2.exists():
+                            try:
+                                tmp_req2.unlink()
+                            except OSError:
+                                pass
         finally:
             if tmp_req and tmp_req.exists():
                 try:
                     tmp_req.unlink()
                 except OSError:
                     pass
-
-        patched_pkgs: list[dict[str, str]] = []
-        skipped_gpu_or_major: list[str] = []
-        rolled_back: list[str] = []
-
-        if apply and vulns:
-            by_pkg: dict[str, dict[str, Any]] = {}
-            for v in vulns:
-                k = v["package"].lower()
-                if k not in by_pkg:
-                    by_pkg[k] = {"name": v["package"], "version": v["version"], "fixes": []}
-                by_pkg[k]["fixes"].extend(v["fix_versions"])
-
-            for k, info in sorted(by_pkg.items()):
-                if any(k.startswith(pfx) for pfx in GPU_SKIP_PREFIXES):
-                    skipped_gpu_or_major.append(f"{info['name']}=={info['version']} (GPU-protected)")
-                    continue
-                target_fix = pick_same_major_fix(info["version"], sorted(set(info["fixes"])))
-                if not target_fix:
-                    skipped_gpu_or_major.append(f"{info['name']}=={info['version']} (no same-major fix)")
-                    continue
-                inst = run_cmd(
-                    [uv_bin, "pip", "install", "--python", str(py_bin), f"{info['name']}=={target_fix}"],
-                    timeout=180,
-                )
-                if inst.returncode != 0:
-                    rolled_back.append(f"{info['name']} (install failed)")
-                    continue
-                if not _py_compile_dirs(py_bin, check_dirs):
-                    run_cmd(
-                        [uv_bin, "pip", "install", "--python", str(py_bin), f"{info['name']}=={info['version']}"],
-                        timeout=180,
-                    )
-                    rolled_back.append(f"{info['name']} (py_compile rollback)")
-                    any_rollback = True
-                else:
-                    patched_pkgs.append({"package": info["name"], "from": info["version"], "to": target_fix})
-
-            if patched_pkgs:
-                total_patched += len(patched_pkgs)
-                # Re-audit after patching
-                tmp_req2: Path | None = None
-                try:
-                    req_text2 = _freeze_clean_requirements(uv_bin, py_bin)
-                    fd2, tmp_name2 = tempfile.mkstemp(prefix=f"heeler_req_{label}_post_", suffix=".txt", dir=str(DATA_DIR))
-                    os.fchmod(fd2, 0o600)
-                    tmp_req2 = Path(tmp_name2)
-                    with os.fdopen(fd2, "w", encoding="utf-8") as fh:
-                        fh.write(req_text2)
-                    re_proc = run_cmd([pip_audit, "-r", str(tmp_req2), "--no-deps", "--format", "json"], timeout=240)
-                    vulns = _parse_pip_audit_json(re_proc.stdout)
-                except Exception:
-                    pass
-                finally:
-                    if tmp_req2 and tmp_req2.exists():
-                        try:
-                            tmp_req2.unlink()
-                        except OSError:
-                            pass
 
         total_vulns += len(vulns)
         results[label] = {
@@ -668,7 +806,7 @@ def audit_and_patch_python(apply: bool) -> dict[str, Any]:
         }
 
     return {
-        "status": "rollback" if any_rollback else ("vulnerable" if total_vulns else "ok"),
+        "status": "rollback" if any_rollback else ("error" if any_error else ("vulnerable" if total_vulns else "ok")),
         "total_vulns": total_vulns,
         "patched_count": total_patched,
         "venvs": results,
@@ -821,21 +959,33 @@ def check_live_posture() -> dict[str, Any]:
     local_required = ("x-frame-options", "x-content-type-options", "referrer-policy")
     missing_local = [h for h in local_required if h not in local_hdrs] if local_code else list(local_required)
 
-    origin_code, _, _ = http_probe_headers("https://origin.heelerwn.com/api/health", timeout=6.0)
+    origin_code, _, origin_err = http_probe_headers("https://origin.heelerwn.com/api/health", timeout=6.0, follow_redirects=False)
     origin_publicly_exposed = bool(origin_code is not None and 200 <= origin_code < 300)
 
-    failover_code, _, _ = http_probe_headers("https://failover.heelerwn.com/api/health", timeout=6.0)
+    failover_code, _, failover_err = http_probe_headers("https://failover.heelerwn.com/api/health", timeout=6.0, follow_redirects=False)
     failover_publicly_exposed = bool(failover_code is not None and 200 <= failover_code < 300)
 
-    monitor_origin_code, _, _ = http_probe_headers("https://monitor-origin.heelerwn.com/", timeout=6.0)
+    monitor_origin_code, _, mon_orig_err = http_probe_headers("https://monitor-origin.heelerwn.com/", timeout=6.0, follow_redirects=False)
     monitor_origin_publicly_exposed = bool(monitor_origin_code is not None and 200 <= monitor_origin_code < 300)
 
-    monitor_k1_code, _, _ = http_probe_headers("https://monitor-k1.heelerwn.com/", timeout=6.0)
+    monitor_k1_code, _, mon_k1_err = http_probe_headers("https://monitor-k1.heelerwn.com/", timeout=6.0, follow_redirects=False)
     monitor_k1_publicly_exposed = bool(monitor_k1_code is not None and 200 <= monitor_k1_code < 300)
+
+    origin_probe_errors = [
+        f"{name}: {err}"
+        for name, code, err in (
+            ("origin.heelerwn.com", origin_code, origin_err),
+            ("failover.heelerwn.com", failover_code, failover_err),
+            ("monitor-origin.heelerwn.com", monitor_origin_code, mon_orig_err),
+            ("monitor-k1.heelerwn.com", monitor_k1_code, mon_k1_err),
+        )
+        if code is None
+    ]
 
     cfg_dir = HOME / ".config" / "heeler-weather"
     perm_paths = [
         cfg_dir,
+        DATA_DIR,
         cfg_dir / "origin-secret.env",
         cfg_dir / "admin.token",
         cfg_dir / "facebook.env",
@@ -844,6 +994,8 @@ def check_live_posture() -> dict[str, Any]:
         cfg_dir / "monitor_push_subs.json",
         DATA_DIR / "vapid_keys.json",
         DATA_DIR / "heeler_cache.db",
+        DATA_DIR / "heeler_cache.db-wal",
+        DATA_DIR / "heeler_cache.db-shm",
     ]
     perm_failures: list[str] = []
     for p in perm_paths:
@@ -868,6 +1020,7 @@ def check_live_posture() -> dict[str, Any]:
         "monitor_origin_publicly_exposed": monitor_origin_publicly_exposed,
         "monitor_k1_status": monitor_k1_code,
         "monitor_k1_publicly_exposed": monitor_k1_publicly_exposed,
+        "origin_probe_errors": origin_probe_errors,
         "permission_failures": perm_failures,
     }
 
@@ -936,8 +1089,9 @@ def main() -> int:
     apply_mode = not args.dry_run
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Non-blocking exclusive lock inside user-owned 0700 DATA_DIR
-    lock_fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+    # Non-blocking exclusive lock inside user-owned 0700 DATA_DIR (refuse symlinks)
+    lock_fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    os.fchmod(lock_fd, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -996,8 +1150,10 @@ def main() -> int:
             warning_reasons.append(f"{js_res['total_vulns']} moderate/low JS advisories")
         if py_res.get("total_vulns", 0) > 0:
             action_required_reasons.append(f"{py_res['total_vulns']} Python advisories")
-        if rust_res.get("status") == "rollback" or py_res.get("status") == "rollback":
+        if rust_res.get("status") == "rollback" or js_res.get("status") == "rollback" or py_res.get("status") == "rollback":
             action_required_reasons.append("patch rollback occurred")
+        if ollama_res.get("status") == "error":
+            action_required_reasons.append(f"ollama update error: {ollama_res.get('error', 'unknown')}")
         if posture_res.get("permission_failures"):
             action_required_reasons.append(f"{len(posture_res['permission_failures'])} secret permission issue(s)")
         if os_res.get("reboot_required"):
@@ -1011,6 +1167,8 @@ def main() -> int:
             warning_reasons.append(f"public web missing headers: {posture_res['public_web_missing_headers']}")
         if posture_res.get("local_root_missing_headers"):
             warning_reasons.append(f"local root missing headers: {posture_res['local_root_missing_headers']}")
+        if posture_res.get("origin_probe_errors"):
+            warning_reasons.append(f"origin WAF probe error(s): {len(posture_res['origin_probe_errors'])}")
         if posture_res.get("origin_publicly_exposed"):
             action_required_reasons.append("origin.heelerwn.com publicly reachable without auth")
         if posture_res.get("failover_origin_publicly_exposed"):
@@ -1059,6 +1217,9 @@ def main() -> int:
                 "patched": patched_total,
                 "reboot_req": os_res.get("reboot_required", False),
                 "origin_exposed": posture_res.get("origin_publicly_exposed", False),
+                "failover_exposed": posture_res.get("failover_origin_publicly_exposed", False),
+                "monitor_origin_exposed": posture_res.get("monitor_origin_publicly_exposed", False),
+                "monitor_k1_exposed": posture_res.get("monitor_k1_publicly_exposed", False),
             },
         )
 

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
   ChevronDown,
@@ -147,6 +147,11 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
   const [expandedAlertIdx, setExpandedAlertIdx] = useState<number | null>(null);
   const [auroraImgErr, setAuroraImgErr] = useState<boolean>(false);
   const [sunImgErr, setSunImgErr] = useState<boolean>(false);
+
+  useEffect(() => {
+    setAuroraImgErr(false);
+    setSunImgErr(false);
+  }, [data?.updated_at]);
 
   if (loading && !data) {
     return (

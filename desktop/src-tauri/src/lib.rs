@@ -4,7 +4,7 @@ mod updater;
 
 use config::{is_allowed_server_url, AlertScope, DesktopConfig, DEFAULT_SERVER_URL, LOCAL_DEV_SERVER_URL};
 use monitor::{sanitize_notification_text, spawn_background_monitor, MonitorRuntime};
-use updater::{check_latest_release, open_release_url, DesktopUpdateInfo, RELEASES_PAGE_URL};
+use updater::{check_latest_release, open_external_https_url, open_release_url, DesktopUpdateInfo, RELEASES_PAGE_URL};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -529,6 +529,35 @@ pub fn run() {
                     _ => {}
                 })
                 .build(app)?;
+
+            // Build the main WebView window programmatically with strict navigation + external-link guards:
+            // - Same-window navigation restricted strictly to local Tauri app origin (plus devUrl in debug)
+            // - External `<a target="_blank">` https:// links open safely in the user's OS browser (fixes Linux WebKitGTK & blocks unmanaged Windows popups)
+            if let Some(win_cfg) = app.config().app.windows.first() {
+                tauri::WebviewWindowBuilder::from_config(app.handle(), win_cfg)?
+                    .on_navigation(|url| {
+                        let scheme = url.scheme();
+                        let host = url.host_str().unwrap_or("");
+                        if scheme == "tauri" || (scheme == "http" && host == "tauri.localhost") || (scheme == "https" && host == "tauri.localhost") {
+                            return true;
+                        }
+                        #[cfg(debug_assertions)]
+                        if scheme == "http" && (host == "127.0.0.1" || host == "localhost") {
+                            return true;
+                        }
+                        if scheme == "https" {
+                            open_external_https_url(url.as_str());
+                        }
+                        false
+                    })
+                    .on_new_window(|url, _features| {
+                        if url.scheme() == "https" {
+                            open_external_https_url(url.as_str());
+                        }
+                        tauri::webview::NewWindowResponse::Deny
+                    })
+                    .build()?;
+            }
 
             // Main window starts hidden in tauri.conf.json so `--minimized` OS login has ZERO window flash;
             // explicitly show it on normal interactive launch.

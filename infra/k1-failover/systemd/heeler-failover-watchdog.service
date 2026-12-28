@@ -1,7 +1,6 @@
 [Unit]
 Description=Heeler Weather Network — GMKtec K1 Automatic Failover Watchdog
-After=network-online.target
-Wants=network-online.target
+After=default.target
 
 [Service]
 Type=simple
@@ -14,10 +13,11 @@ UMask=0077
 RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictRealtime=yes
+RestrictNamespaces=yes
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 MemoryMax=256M
-TasksMax=32
+TasksMax=64
 
 [Install]
 WantedBy=default.target

@@ -577,79 +577,84 @@ pub async fn resolve_point_location(
             .await
         {
             if let Ok(resp) = rate_limit::check_response("nws", resp, 300, 3600) {
-                if let Ok(val) = resp.json::<Value>().await {
-                    let props = val.get("properties").cloned().unwrap_or(Value::Null);
-                    let city = props
-                        .pointer("/relativeLocation/properties/city")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| format!("Near {}", nearest.name));
-                    let state = props
-                        .pointer("/relativeLocation/properties/state")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| nearest.state.clone());
-                    let wfo = props
-                        .get("gridId")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| nearest.wfo.clone());
-                    let in_ar = state.eq_ignore_ascii_case("AR");
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        if let Some(props) = val.get("properties").filter(|v| v.is_object()).cloned() {
+                            let city = props
+                                .pointer("/relativeLocation/properties/city")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| format!("Near {}", nearest.name));
+                            let state = props
+                                .pointer("/relativeLocation/properties/state")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| nearest.state.clone());
+                            let wfo = props
+                                .get("gridId")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| nearest.wfo.clone());
+                            let in_ar = state.eq_ignore_ascii_case("AR");
 
-                    // Resolve the exact closest official NWS/FAA ASOS/AWOS station (covers all ~110+ AR & border stations,
-                    // including smaller AWOS airfields like KCCA Clinton, KM19 Newport, KBDQ Morrilton, KMWT Mt Ida).
-                    let mut exact_station = nearest.asos_station.clone();
-                    if let Some(stations_url) = props
-                        .get("observationStations")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| is_safe_nws_api_url(s))
-                    {
-                        if let Ok(st_resp) = client
-                            .get(stations_url)
-                            .header("User-Agent", user_agent)
-                            .header("Accept", "application/geo+json")
-                            .timeout(std::time::Duration::from_secs(6))
-                            .send()
-                            .await
-                        {
-                            if let Ok(st_resp) = rate_limit::check_response("nws", st_resp, 300, 3600) {
-                                if let Ok(st_val) = st_resp.json::<Value>().await {
-                                    if let Some(first_id) = st_val
-                                        .pointer("/features/0/properties/stationIdentifier")
-                                        .and_then(|v| v.as_str())
-                                        .filter(|s| s.len() >= 3 && s.len() <= 5)
-                                    {
-                                        exact_station = first_id.to_uppercase();
+                            // Resolve the exact closest official NWS/FAA ASOS/AWOS station (covers all ~110+ AR & border stations,
+                            // including smaller AWOS airfields like KCCA Clinton, KM19 Newport, KBDQ Morrilton, KMWT Mt Ida).
+                            let mut exact_station = nearest.asos_station.clone();
+                            if let Some(stations_url) = props
+                                .get("observationStations")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| is_safe_nws_api_url(s))
+                            {
+                                if let Ok(st_resp) = client
+                                    .get(stations_url)
+                                    .header("User-Agent", user_agent)
+                                    .header("Accept", "application/geo+json")
+                                    .timeout(std::time::Duration::from_secs(6))
+                                    .send()
+                                    .await
+                                {
+                                    if let Ok(st_resp) = rate_limit::check_response("nws", st_resp, 300, 3600) {
+                                        if st_resp.status().is_success() {
+                                            if let Ok(st_val) = st_resp.json::<Value>().await {
+                                                if let Some(first_id) = st_val
+                                                    .pointer("/features/0/properties/stationIdentifier")
+                                                    .and_then(|v| v.as_str())
+                                                    .filter(|s| s.len() >= 3 && s.len() <= 5)
+                                                {
+                                                    exact_station = first_id.to_uppercase();
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
+
+                            let resolved_county = if in_ar {
+                                resolve_ar_county_pip(snapped_lat, snapped_lon)
+                                    .unwrap_or_else(|| nearest.county.clone())
+                            } else {
+                                nearest.county.clone()
+                            };
+                            let resolved = LocationSpec {
+                                id,
+                                name: city,
+                                state: state.clone(),
+                                county: resolved_county,
+                                lat: snapped_lat,
+                                lon: snapped_lon,
+                                wfo,
+                                asos_station: exact_station,
+                                in_arkansas: in_ar,
+                                region: if in_ar {
+                                    format!("Point Forecast ({:.2}°N, {:.2}°W)", snapped_lat, snapped_lon.abs())
+                                } else {
+                                    format!("Border ({})", state)
+                                },
+                            };
+                            cache.set(&cache_key, &resolved, 604_800); // 7-day static GIS cache
+                            return resolved;
                         }
                     }
-
-                    let resolved_county = if in_ar {
-                        resolve_ar_county_pip(snapped_lat, snapped_lon)
-                            .unwrap_or_else(|| nearest.county.clone())
-                    } else {
-                        nearest.county.clone()
-                    };
-                    let resolved = LocationSpec {
-                        id,
-                        name: city,
-                        state: state.clone(),
-                        county: resolved_county,
-                        lat: snapped_lat,
-                        lon: snapped_lon,
-                        wfo,
-                        asos_station: exact_station,
-                        in_arkansas: in_ar,
-                        region: if in_ar {
-                            format!("Point Forecast ({:.2}°N, {:.2}°W)", snapped_lat, snapped_lon.abs())
-                        } else {
-                            format!("Border ({})", state)
-                        },
-                    };
-                    cache.set(&cache_key, &resolved, 604_800); // 7-day static GIS cache
-                    return resolved;
                 }
             }
         }
@@ -989,7 +994,7 @@ async fn fetch_iem_sbw_backup_alerts(
         .cloned()
         .unwrap_or_default();
 
-    let domain_wfo_codes = ["LZK", "TSA", "MEG", "SHV", "JAN", "SGF", "PAH"];
+    let _domain_wfo_codes = ["LZK", "TSA", "MEG", "SHV", "JAN", "SGF", "PAH"];
     let mut alerts = Vec::new();
 
     for feat in features {
@@ -3789,11 +3794,13 @@ pub async fn fetch_nws_spatial_precip_backup(
         };
         let (wc_min, wc_max, wc_label) = format_precip_range(worst_center);
 
-        if ml_max > max_likely {
-            max_likely = ml_max;
-        }
-        if wc_max > max_worst {
-            max_worst = wc_max;
+        if loc.in_arkansas {
+            if ml_max > max_likely {
+                max_likely = ml_max;
+            }
+            if wc_max > max_worst {
+                max_worst = wc_max;
+            }
         }
 
         let dominant_type = if tot_all < 0.02 && tot_snow < 0.05 && tot_ice < 0.01 {

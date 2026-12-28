@@ -741,7 +741,7 @@ fn sanitize_place_label(raw: Option<&str>) -> Option<String> {
     }
     let clean: String = s
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '.' | '\'' | '/'))
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '.' | '\'' | '/' | ','))
         .take(60)
         .collect();
     let trimmed = clean.trim();
@@ -1311,7 +1311,8 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                     "texarkana-ar",
                     "el-dorado-ar",
                 ];
-                if tick_count % 6 == 0 && !services::ensemble::open_meteo_in_cooldown(&state.cache) {
+                let om_cooling = services::ensemble::open_meteo_in_cooldown(&state.cache);
+                if tick_count % 6 == 0 && !om_cooling {
                     for hub_id in flagship_hubs {
                         if services::ensemble::open_meteo_in_cooldown(&state.cache) {
                             break;
@@ -1335,9 +1336,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         }
                         tokio::time::sleep(Duration::from_millis(350)).await;
                     }
-                } else if (6..=21).contains(&hour_ct)
-                    && !services::ensemble::open_meteo_in_cooldown(&state.cache)
-                {
+                } else if (6..=21).contains(&hour_ct) && !om_cooling {
                     // Rotate remaining secondary Arkansas cities during daytime hours (6 AM–9 PM CT)
                     // in gentle batches of 4 with 6h home TTL so overnight hours burn zero Open-Meteo quota
                     // while all 12 flagship hubs stay warm 24/7 and secondary towns still build on-demand anytime.
@@ -1347,7 +1346,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         .collect();
                     if !secondary_ar.is_empty() {
                         const BATCH_SZ: usize = 4;
-                        let non_flag_idx = (tick_count - (tick_count / 6) - 1) as usize;
+                        let non_flag_idx = tick_count.saturating_sub((tick_count / 6) + 1) as usize;
                         let start = (non_flag_idx * BATCH_SZ) % secondary_ar.len();
                         for offset in 0..BATCH_SZ.min(secondary_ar.len()) {
                             if services::ensemble::open_meteo_in_cooldown(&state.cache) {
@@ -2950,7 +2949,7 @@ fn apply_nowcast_seamless_blend(resp: &mut HomeResponse) {
                 } else {
                     "Thunderstorms".into()
                 };
-                h.icon = "thunderstorm".into();
+                h.icon = "storm".into();
             }
         } else if nc.peak_dbz >= 25.0
             && w >= 0.35
@@ -2973,7 +2972,7 @@ fn apply_nowcast_seamless_blend(resp: &mut HomeResponse) {
         } else if nc.peak_dbz < 12.0 && w >= 0.65 && blended_pop < 25 && !is_winter {
             // Live radar confirms clear local skies right now — clear phantom NWP rain icons
             h.precip_severity = "None".into();
-            if h.icon == "rain" || h.icon == "thunderstorm" {
+            if h.icon == "rain" || h.icon == "storm" {
                 h.precip_type = "None".into();
                 h.condition = "Partly Cloudy".into();
                 h.icon = "partly-cloudy".into();
@@ -3139,6 +3138,35 @@ fn compute_precip_outlook(
             r = r.max(2);
         }
         max_sev_rank = max_sev_rank.max(r);
+    }
+
+    // If live ASOS current conditions triggered start_idx == 0 on a dry-modeled hourly[0], inherit precip type from current.condition
+    if current_has_precip
+        && start_idx == 0
+        && first_rain.is_none()
+        && first_frz.is_none()
+        && first_sleet.is_none()
+        && first_mix.is_none()
+        && first_snow.is_none()
+    {
+        let c_lc = current.condition.to_ascii_lowercase();
+        if c_lc.contains("freezing") {
+            first_frz = Some(0);
+        } else if c_lc.contains("sleet") {
+            first_sleet = Some(0);
+        } else if c_lc.contains("wintry") || c_lc.contains("mix") {
+            first_mix = Some(0);
+        } else if c_lc.contains("snow") || c_lc.contains("flurr") {
+            first_snow = Some(0);
+        } else {
+            first_rain = Some(0);
+            if !c_lc.contains("drizzle") {
+                any_non_drizzle_rain = true;
+            }
+        }
+        if c_lc.contains("thunder") || c_lc.contains("storm") {
+            has_thunder = true;
+        }
     }
 
     // Never display "Severe" unless thunderstorms / severe convection are actually present
@@ -3468,10 +3496,11 @@ async fn build_home_forecast(
                 ens.storm_arrival.clone(),
                 ens.storm_end.clone(),
             );
-            let sev_d1_prefix = "severe:v5:day1:false:";
+            let d1_iso = resolve_spc_day1_base_date(&state).await.format("%Y-%m-%d").to_string();
+            let sev_d1_prefix = format!("severe:v5:day1:false:{}:", d1_iso);
             if let Some((mut sev_d1, sev_age)) = state
                 .cache
-                .get_latest_by_prefix_with_age::<SevereMapResponse>(sev_d1_prefix)
+                .get_latest_by_prefix_with_age::<SevereMapResponse>(&sev_d1_prefix)
             {
                 if sev_age < 14_400 {
                     apply_live_day1_storm_overlay(&state, &mut sev_d1);
@@ -4165,11 +4194,13 @@ async fn build_precip_response(
                 if p.worst_case_max_in >= 0.01 {
                     p.worst_case_label = format!("{:.2}–{:.2}\"", p.worst_case_min_in, p.worst_case_max_in);
                 }
-                if p.most_likely_max_in > max_likely {
-                    max_likely = p.most_likely_max_in;
-                }
-                if p.worst_case_max_in > max_worst {
-                    max_worst = p.worst_case_max_in;
+                if p.in_arkansas {
+                    if p.most_likely_max_in > max_likely {
+                        max_likely = p.most_likely_max_in;
+                    }
+                    if p.worst_case_max_in > max_worst {
+                        max_worst = p.worst_case_max_in;
+                    }
                 }
             }
         }
@@ -4220,8 +4251,8 @@ async fn build_precip_response(
             }
         }
         if updated_any {
-            max_likely = points.iter().map(|p| p.most_likely_max_in).fold(0.0_f64, f64::max);
-            max_worst = points.iter().map(|p| p.worst_case_max_in).fold(0.0_f64, f64::max);
+            max_likely = points.iter().filter(|p| p.in_arkansas).map(|p| p.most_likely_max_in).fold(0.0_f64, f64::max);
+            max_worst = points.iter().filter(|p| p.in_arkansas).map(|p| p.worst_case_max_in).fold(0.0_f64, f64::max);
         }
     }
     let mut effective_cfg = state.cfg.clone();
@@ -5974,7 +6005,13 @@ async fn long_range_handler(
                     )
                     .await
                     {
-                        bg_state.cache.set(&bg_stale_key, &resp, 86_400);
+                        let prev_gen = bg_state
+                            .cache
+                            .get_stale::<models::LongRangeResponse>(&bg_stale_key)
+                            .map(|r| r.generated_at);
+                        if prev_gen.as_deref() != Some(resp.generated_at.as_str()) {
+                            bg_state.cache.set(&bg_stale_key, &resp, 172_800);
+                        }
                     }
                 });
             } else if let Ok(mut s) = state.home_inflight.lock() {
@@ -6022,17 +6059,18 @@ async fn long_range_handler(
                 cached.location.county = req_county;
                 cached.location.lat = req_lat;
                 cached.location.lon = req_lon;
-                if age_s >= 18_000 {
+                if age_s >= 21_600 {
                     spawn_lr_bg_refresh(&state, loc.clone(), stale_fallback_key.clone());
                 }
                 return (StatusCode::OK, Json(json!(cached)));
             }
         }
 
-        // Brand-new or >72h uncached Arkansas town: serve nearest pre-warmed regional hub immediately
-        // and warm this exact cell asynchronously (deduplicated & rate-limited for custom points).
+        // Brand-new or >72h uncached town: serve nearest pre-warmed regional hub immediately
+        // while preserving the requested location's exact state/WFO/region metadata.
         if let Some(mut hub_resp) = nearest_prewarmed_lr(&state, req_lat, req_lon) {
             services::long_range::refresh_long_range_cpc_urls(&mut hub_resp);
+            hub_resp.location = loc.clone();
             hub_resp.location.name = req_name;
             hub_resp.location.county = req_county;
             hub_resp.location.lat = req_lat;
@@ -6081,7 +6119,7 @@ async fn long_range_handler(
     {
         Ok(mut resp) => {
             if !allow_simulate_down {
-                state.cache.set(&stale_fallback_key, &resp, 86_400);
+                state.cache.set(&stale_fallback_key, &resp, 172_800);
             }
             resp.location.name = req_name;
             resp.location.county = req_county;
@@ -6097,6 +6135,7 @@ async fn long_range_handler(
             {
                 warn!("GET /api/long-range upstream hiccup ({}); serving cached outlook.", e);
                 services::long_range::refresh_long_range_cpc_urls(&mut stale);
+                stale.location = loc.clone();
                 stale.location.name = req_name;
                 stale.location.county = req_county;
                 stale.location.lat = req_lat;
@@ -7820,11 +7859,16 @@ fn apply_live_day1_storm_overlay(state: &Arc<AppState>, resp: &mut SevereMapResp
                 if pt.hail_sig > pre_hsig && !live_sig_hazards.contains(&"Live Large Hail Core") {
                     live_sig_hazards.push("Live Large Hail Core");
                 }
-                if post_i > pre_i || pt.tornado_sig > pre_tsig || pt.wind_sig > pre_wsig || pt.hail_sig > pre_hsig {
+                let tor_escalated_pt = pt.tornado_prob_pct > pre_tor || pt.tornado_sig > pre_tsig;
+                if post_i > pre_i
+                    || tor_escalated_pt
+                    || pt.wind_sig > pre_wsig
+                    || pt.hail_sig > pre_hsig
+                {
                     if escalated_ar_towns.len() < 4 && !escalated_ar_towns.contains(&pt.name) {
                         escalated_ar_towns.push(pt.name.clone());
                     }
-                    if pt.tornado_prob_pct > pre_tor || pt.tornado_sig > pre_tsig {
+                    if tor_escalated_pt {
                         live_tor_escalated = true;
                     }
                 }
@@ -7859,7 +7903,7 @@ fn apply_live_day1_storm_overlay(state: &Arc<AppState>, resp: &mut SevereMapResp
                 }
             }
         }
-        if (post_ar_max_i > pre_ar_max_i || !live_sig_hazards.is_empty())
+        if (post_ar_max_i > pre_ar_max_i || live_tor_escalated || !live_sig_hazards.is_empty())
             && !resp.ai_discussion.starts_with("Live radar update:")
             && !resp.ai_discussion.starts_with("LIVE STORM UPDATE:")
         {
@@ -8154,8 +8198,10 @@ async fn build_severe_response(
     let hslc_risk = day <= 2
         && max_cape >= 150
         && max_cape < 1000
+        && (max_t >= 2 || max_cig_torn >= 1)
         && ((day == 1 && srh_0_1km.unwrap_or(0) >= 200)
-            || ((max_t >= 2 || max_cig_torn >= 1) && (refs_hlcy200_max >= 50 || ecmwf_llj_max >= 35)));
+            || refs_hlcy200_max >= 50
+            || ecmwf_llj_max >= 35);
 
     // Detect Nocturnal / After-Dark Tornado Threat across Days 1 & 2 (Arkansas/Mid-South peak hazard)
     let (_, _, dp_slug) = services::ai_analyst::arkansas_time_context();
@@ -8494,10 +8540,11 @@ async fn build_severe_response(
         .await
         {
             Ok((txt, used_model)) => {
-                let ar_peak_any = ar_max_t.max(ar_max_w).max(ar_max_h);
-                if !services::ai_analyst::verify_grounded_severe_prose(
+                if !services::ai_analyst::verify_grounded_severe_prose_hazards(
                     &txt,
-                    ar_peak_any,
+                    ar_max_t,
+                    ar_max_w,
+                    ar_max_h,
                     ar_spc_cat,
                     is_quiet_severe,
                     Some(&facts),
@@ -8597,7 +8644,7 @@ async fn probsevere_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
     .await
     {
         Ok(snap) => (StatusCode::OK, Json(json!(snap))),
-        Err(e) => (
+        Err(_e) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": "NOAA ProbSevere v3 is temporarily unavailable."})),
         ),
@@ -8617,7 +8664,7 @@ async fn ground_reports_handler(State(state): State<Arc<AppState>>) -> impl Into
 async fn refs_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match services::refs::fetch_refs_3km_snapshot(&state.cache, &state.cfg.data_dir).await {
         Ok(snap) => (StatusCode::OK, Json(json!(snap))),
-        Err(e) => (
+        Err(_e) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": "NOAA REFS 3km is temporarily unavailable."})),
         ),
@@ -8633,7 +8680,7 @@ async fn drought_handler(State(state): State<Arc<AppState>>) -> impl IntoRespons
             state.cache.set("drought", &resp, 3600 * 6);
             (StatusCode::OK, Json(json!(resp)))
         }
-        Err(e) => {
+        Err(_e) => {
             if let Some(stale) = state.cache.get_stale::<models::DroughtResponse>("drought") {
                 return (StatusCode::OK, Json(json!(stale)));
             }
@@ -8660,7 +8707,7 @@ async fn wildfire_handler(State(state): State<Arc<AppState>>) -> impl IntoRespon
             state.cache.set("wildfire", &resp, 3600);
             (StatusCode::OK, Json(json!(resp)))
         }
-        Err(e) => {
+        Err(_e) => {
             if let Some(stale) = state.cache.get_stale::<models::WildfireResponse>("wildfire") {
                 return (StatusCode::OK, Json(json!(stale)));
             }
@@ -9453,6 +9500,12 @@ async fn push_subscribe_handler(
         location_name = format!("{}, {}", if county.is_empty() { "Beebe" } else { &county }, st);
     } else if let Some(ref st) = explicit_state {
         if !location_name.contains(',') {
+            // Strip any accidental trailing " ST" before appending ", ST" (prevents "Beebe AR, AR")
+            let suffix = format!(" {}", st);
+            if location_name.to_ascii_uppercase().ends_with(&suffix) && location_name.len() > suffix.len() {
+                location_name.truncate(location_name.len() - suffix.len());
+                location_name = location_name.trim().to_string();
+            }
             location_name = format!("{}, {}", location_name, st);
         }
     }

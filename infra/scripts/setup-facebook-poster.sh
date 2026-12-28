@@ -137,7 +137,10 @@ for i, p in enumerate(pages, 1):
 
 idx = 1
 if len(pages) > 1:
-    raw_idx = input(f"Choose Page number [1-{len(pages)}]: ").strip()
+    with open("/dev/tty", "r", encoding="utf-8") as tty:
+        sys.stdout.write(f"Choose Page number [1-{len(pages)}]: ")
+        sys.stdout.flush()
+        raw_idx = tty.readline().strip()
     try:
         idx = int(raw_idx)
     except ValueError:

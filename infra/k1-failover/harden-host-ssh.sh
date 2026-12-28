@@ -2,17 +2,18 @@
 set -euo pipefail
 
 # Heeler Weather Network — Hardened Peer-Only LAN SSH & Firewall Setup
-# Applies strict key-only sshd drop-in (/etc/ssh/sshd_config.d/99-heeler-hardening.conf)
+# Applies strict key-only sshd drop-in (/etc/ssh/sshd_config.d/00-heeler-hardening.conf)
+# so Heeler's rules win OpenSSH's first-match-wins precedence over vendor 40-*/50-* drop-ins,
 # and locks firewalld port 22/tcp strictly to the peer machine's static LAN IP.
 #
 # Examples:
 #   # Main PC (192.168.1.121) allowing ONLY K1 (192.168.1.36):
 #   sudo bash infra/k1-failover/harden-host-ssh.sh \
-#     --listen-ip 192.168.1.121 --peer-ip 192.168.1.36 --allow-user HeelerWN
+#     --peer-ip 192.168.1.36 --allow-user HeelerWN
 #
 #   # K1 (192.168.1.36) allowing ONLY Main PC (192.168.1.121):
 #   sudo bash infra/k1-failover/harden-host-ssh.sh \
-#     --listen-ip 192.168.1.36 --peer-ip 192.168.1.121 --allow-user HEELER_2
+#     --peer-ip 192.168.1.121 --allow-user HEELER_2
 #
 # Add --dry-run to preview without changing anything.
 
@@ -50,7 +51,8 @@ if [[ ! "$PEER_IP" =~ $IPV4_RE || ! "$ALLOW_USER" =~ $USER_RE ]]; then
   exit 1
 fi
 
-DROPIN_PATH="/etc/ssh/sshd_config.d/99-heeler-hardening.conf"
+DROPIN_PATH="/etc/ssh/sshd_config.d/00-heeler-hardening.conf"
+LEGACY_DROPIN_PATH="/etc/ssh/sshd_config.d/99-heeler-hardening.conf"
 # Note: Intentionally omit ListenAddress <LAN_IP> so sshd starts cleanly at boot on Wi-Fi hosts
 # BEFORE NetworkManager finishes DHCP; firewalld rich rules + AllowUsers strictly restrict access to PEER_IP.
 DROPIN_CONTENT="$(cat <<EOF
@@ -59,7 +61,6 @@ AddressFamily inet
 PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
-ChallengeResponseAuthentication no
 PubkeyAuthentication yes
 AuthenticationMethods publickey
 AllowUsers ${ALLOW_USER}@${PEER_IP}
@@ -102,17 +103,28 @@ fi
 
 echo "==> Writing hardened sshd drop-in: ${DROPIN_PATH}"
 install -d -m 700 /etc/ssh/sshd_config.d
-TMP_CONF="$(mktemp /etc/ssh/sshd_config.d/.99-heeler-hardening.XXXXXX)"
+BACKUP_CONF=""
+if [[ -f "$DROPIN_PATH" ]]; then
+  BACKUP_CONF="$(mktemp /etc/ssh/sshd_config.d/.00-heeler-backup.XXXXXX)"
+  cp -p "$DROPIN_PATH" "$BACKUP_CONF"
+fi
+TMP_CONF="$(mktemp /etc/ssh/sshd_config.d/.00-heeler-hardening.XXXXXX)"
 printf '%s\n' "$DROPIN_CONTENT" > "$TMP_CONF"
 chmod 600 "$TMP_CONF"
 mv -f "$TMP_CONF" "$DROPIN_PATH"
 
 echo "==> Validating sshd configuration (sshd -t)..."
 if ! sshd -t; then
-  echo "ERROR: sshd -t validation failed! Removing ${DROPIN_PATH} to avoid lockout." >&2
-  rm -f "$DROPIN_PATH"
+  echo "ERROR: sshd -t validation failed! Restoring previous sshd configuration." >&2
+  if [[ -n "$BACKUP_CONF" && -f "$BACKUP_CONF" ]]; then
+    mv -f "$BACKUP_CONF" "$DROPIN_PATH"
+  else
+    rm -f "$DROPIN_PATH"
+  fi
   exit 1
 fi
+[[ -n "$BACKUP_CONF" ]] && rm -f "$BACKUP_CONF"
+rm -f "$LEGACY_DROPIN_PATH"
 
 systemctl reload-or-restart sshd
 echo "    sshd reloaded cleanly."
@@ -120,6 +132,12 @@ echo "    sshd reloaded cleanly."
 if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
   echo "==> Locking firewalld SSH access strictly to ${PEER_IP}/32..."
   firewall-cmd --permanent --remove-service=ssh 2>/dev/null || true
+  # Prune any stale peer-IP SSH rich rules before adding the current PEER_IP rule
+  while IFS= read -r existing_rule; do
+    if [[ "$existing_rule" == *'service name="ssh"'* && "$existing_rule" != "$RICH_RULE" ]]; then
+      firewall-cmd --permanent --remove-rich-rule="$existing_rule" 2>/dev/null || true
+    fi
+  done < <(firewall-cmd --permanent --list-rich-rules 2>/dev/null || true)
   firewall-cmd --permanent --add-rich-rule="$RICH_RULE"
   firewall-cmd --reload
   echo "    Active firewalld rich rules:"

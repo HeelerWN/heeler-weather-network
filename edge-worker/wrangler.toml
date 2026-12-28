@@ -8,19 +8,8 @@ preview_urls = false
 directory = "../frontend/dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
-run_worker_first = [
-  "/*",
-  "!/assets/*",
-  "!/sw.js",
-  "!/manifest.webmanifest",
-  "!/favicon*",
-  "!/icon-*.png",
-  "!/icon.svg",
-  "!/logo-heelerwn.png",
-  "!/og-banner.*",
-  "!/radar-examples/*",
-  "!/data/*"
-]
+# Route all hostnames through fetch() first so monitor.heelerwn.com never serves public heelerwn.com static assets
+run_worker_first = ["/*"]
 
 [vars]
 ORIGIN_API_URL = "https://origin.heelerwn.com"

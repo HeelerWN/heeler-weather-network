@@ -21,25 +21,26 @@ import type {
   WpcWssiResponse,
 } from '../types';
 
-function wssiImpactStyle(impact: string): { label: string; stroke: string; fill: string; fillOpacity: number } {
+function wssiImpactStyle(impact: string): { short: string; label: string; stroke: string; fill: string; fillOpacity: number } {
   const k = impact.trim().toLowerCase();
   if (k === 'extreme') {
-    return { label: 'Level 4/4 — Extreme Winter Impact', stroke: '#9333ea', fill: '#a855f7', fillOpacity: 0.35 };
+    return { short: 'Extreme 4/4', label: 'Level 4/4 — Extreme Winter Impact', stroke: '#9333ea', fill: '#a855f7', fillOpacity: 0.35 };
   }
   if (k === 'major') {
-    return { label: 'Level 3/4 — Major Winter Impact', stroke: '#dc2626', fill: '#ef4444', fillOpacity: 0.30 };
+    return { short: 'Major 3/4', label: 'Level 3/4 — Major Winter Impact', stroke: '#dc2626', fill: '#ef4444', fillOpacity: 0.30 };
   }
   if (k === 'moderate') {
-    return { label: 'Level 2/4 — Moderate Winter Impact', stroke: '#ea580c', fill: '#f97316', fillOpacity: 0.26 };
+    return { short: 'Moderate 2/4', label: 'Level 2/4 — Moderate Winter Impact', stroke: '#ea580c', fill: '#f97316', fillOpacity: 0.26 };
   }
   if (k === 'minor') {
-    return { label: 'Level 1/4 — Minor Winter Impact', stroke: '#ca8a04', fill: '#facc15', fillOpacity: 0.24 };
+    return { short: 'Minor 1/4', label: 'Level 1/4 — Minor Winter Impact', stroke: '#ca8a04', fill: '#facc15', fillOpacity: 0.24 };
   }
-  return { label: 'Level 0/4 — Limited / Winter Weather Area', stroke: '#3b82f6', fill: '#93c5fd', fillOpacity: 0.20 };
+  return { short: 'Limited', label: 'Level 0/4 — Limited / Winter Weather Area', stroke: '#3b82f6', fill: '#93c5fd', fillOpacity: 0.20 };
 }
 
 function eroCategoryStyle(dnOrCat: number | string): {
   code: string;
+  short: string;
   label: string;
   stroke: string;
   fill: string;
@@ -47,15 +48,15 @@ function eroCategoryStyle(dnOrCat: number | string): {
 } {
   const k = typeof dnOrCat === 'number' ? dnOrCat : dnOrCat.toUpperCase();
   if (k === 4 || k === 'HIGH') {
-    return { code: '4/4 HIGH', label: 'Level 4/4 — High (70%+ Flash Flood)', stroke: '#d946ef', fill: '#e879f9', fillOpacity: 0.34 };
+    return { code: '4/4 HIGH', short: 'High 4/4', label: 'Level 4/4 — High (70%+ Flash Flood)', stroke: '#d946ef', fill: '#e879f9', fillOpacity: 0.34 };
   }
   if (k === 3 || k === 'MDT') {
-    return { code: '3/4 MDT', label: 'Level 3/4 — Moderate (40%+ Flash Flood)', stroke: '#ef4444', fill: '#f06449', fillOpacity: 0.3 };
+    return { code: '3/4 MDT', short: 'Moderate 3/4', label: 'Level 3/4 — Moderate (40%+ Flash Flood)', stroke: '#ef4444', fill: '#f06449', fillOpacity: 0.3 };
   }
   if (k === 2 || k === 'SLGT') {
-    return { code: '2/4 SLGT', label: 'Level 2/4 — Slight (15%+ Flash Flood)', stroke: '#ca8a04', fill: '#f7e652', fillOpacity: 0.25 };
+    return { code: '2/4 SLGT', short: 'Slight 2/4', label: 'Level 2/4 — Slight (15%+ Flash Flood)', stroke: '#ca8a04', fill: '#f7e652', fillOpacity: 0.25 };
   }
-  return { code: '1/4 MRGL', label: 'Level 1/4 — Marginal (5%+ Flash Flood)', stroke: '#16a34a', fill: '#79c979', fillOpacity: 0.22 };
+  return { code: '1/4 MRGL', short: 'Marginal 1/4', label: 'Level 1/4 — Marginal (5%+ Flash Flood)', stroke: '#16a34a', fill: '#79c979', fillOpacity: 0.22 };
 }
 
 function riverCategoryMeta(cat?: string | null): { label: string; color: string; elevated: boolean } {
@@ -538,11 +539,14 @@ export function PrecipPage({
     // Attach cursor hover readout directly on map so active ERO/WSSI overlays never block Hover HUD updates
     const mapAny = map as L.Map & {
       __heelerPrecipMove?: (e: L.LeafletMouseEvent) => void;
+      __heelerPrecipClick?: (e: L.LeafletMouseEvent) => void;
       __heelerPrecipOut?: () => void;
     };
     if (mapAny.__heelerPrecipMove) map.off('mousemove', mapAny.__heelerPrecipMove);
+    if (mapAny.__heelerPrecipClick) map.off('click', mapAny.__heelerPrecipClick);
     if (mapAny.__heelerPrecipOut) map.off('mouseout', mapAny.__heelerPrecipOut);
 
+    let lastTouchTapTs = 0;
     const onMove = (e: L.LeafletMouseEvent) => {
       const { lat, lng } = e.latlng;
       const valIn = interpolatePrecipAt(lat, lng, samples);
@@ -571,10 +575,20 @@ export function PrecipPage({
         dominantType: nearest.dominant_type,
       });
     };
-    const onOut = () => setHover(null);
+    const onClick = (e: L.LeafletMouseEvent) => {
+      lastTouchTapTs = Date.now();
+      onMove(e);
+    };
+    const onOut = () => {
+      // Preserve readout after touch tap (mobile browsers fire synthetic mouseout right after click)
+      if (Date.now() - lastTouchTapTs < 1200) return;
+      setHover(null);
+    };
     mapAny.__heelerPrecipMove = onMove;
+    mapAny.__heelerPrecipClick = onClick;
     mapAny.__heelerPrecipOut = onOut;
     map.on('mousemove', onMove);
+    map.on('click', onClick);
     map.on('mouseout', onOut);
 
     const alertRenderer = getAlertSvgRenderer(map);
@@ -686,7 +700,7 @@ export function PrecipPage({
       </div>
     ) : (
       <div className="rounded-lg bg-slate-950/80 border border-white/10 px-2.5 py-1 text-[10px] text-slate-300">
-        {isCompact ? 'Tap anywhere on map for local total' : 'Hover anywhere on map for local total'}
+        {isCompact ? 'Tap anywhere on map for local total' : 'Tap or hover anywhere on map for local total'}
       </div>
     );
 
@@ -797,7 +811,7 @@ export function PrecipPage({
             }`}
           >
             <Droplets className="w-3.5 h-3.5" />
-            Flash Flood Risk{ero && ero.max_category !== 'NONE' ? ` (${eroCategoryStyle(ero.max_category).label.split(' ')[0]})` : ''}
+            Flash Flood Risk{ero && ero.max_category !== 'NONE' ? ` (${eroCategoryStyle(ero.max_category).short})` : ''}
           </button>
           <button
             type="button"
@@ -811,7 +825,7 @@ export function PrecipPage({
             }`}
           >
             <Snowflake className="w-3.5 h-3.5" />
-            Winter Impact{wssi && wssi.max_impact !== 'NONE' ? ` (${wssiImpactStyle(wssi.max_impact).label.split(' ')[0]})` : ''}
+            Winter Impact{wssi && wssi.max_impact !== 'NONE' ? ` (${wssiImpactStyle(wssi.max_impact).short})` : ''}
           </button>
           <button
             type="button"

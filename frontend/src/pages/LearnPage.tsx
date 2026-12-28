@@ -1759,7 +1759,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             </div>
             <p className="text-xs leading-relaxed text-[#3d3933] dark:text-[#d5d0c7]">
               Operational meteorologists and storm chasers rarely look at just one radar product at a time. On the Home
-              tab, click <strong>Dual Radar (2)</strong> + <strong>Full Screen</strong> with{' '}
+              tab, select <strong>Dual Radar (2)</strong> + <strong>Full Screen</strong> with{' '}
               <strong>Synced Pan/Zoom</strong> enabled:
             </p>
             <ul className="text-xs space-y-1 text-[#3d3933] dark:text-[#d5d0c7] list-disc pl-4">

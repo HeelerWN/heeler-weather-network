@@ -2858,7 +2858,13 @@ fn is_long_range_bad_claim(
 ) -> bool {
     let lc = txt.to_ascii_lowercase();
     let neg = lc.contains("unlikely")
-        || lc.contains("low")
+        || lc.contains("low risk")
+        || lc.contains("low chance")
+        || lc.contains("low odds")
+        || lc.contains("low signal")
+        || lc.contains("low probability")
+        || lc.contains("low threat")
+        || lc.contains("low wintry")
         || lc.contains("<20%")
         || lc.contains("little to no")
         || lc.contains("no major")
@@ -2872,7 +2878,10 @@ fn is_long_range_bad_claim(
     }
     if max_frozen_win < 5
         && !neg
-        && (lc.contains("accumulating snow") || lc.contains("blizzard") || lc.contains("ice storm"))
+        && (lc.contains("accumulating snow")
+            || lc.contains("heavy snow")
+            || lc.contains("blizzard")
+            || lc.contains("ice storm"))
     {
         return true;
     }
@@ -3201,46 +3210,59 @@ async fn synthesize_long_range_ai(
             ]
         });
         async move {
-            let resp = client
+            let resp = match client
                 .post(&endpoint)
                 .json(&body)
                 .timeout(Duration::from_secs(timeout_s))
                 .send()
                 .await
-                .ok()?;
+            {
+                Ok(r) => r,
+                Err(_) => return Err(true), // hard transport/timeout failure
+            };
             if !resp.status().is_success() {
-                return None;
+                return Err(true); // hard HTTP 4xx/5xx failure
             }
-            let val = resp.json::<Value>().await.ok()?;
-            let raw = val
+            let val = match resp.json::<Value>().await {
+                Ok(v) => v,
+                Err(_) => return Err(false), // soft parse hiccup
+            };
+            let Some(raw) = val
                 .get("message")
                 .and_then(|m| m.get("content"))
                 .and_then(|v| v.as_str())
-                .or_else(|| val.get("response").and_then(|v| v.as_str()))?;
+                .or_else(|| val.get("response").and_then(|v| v.as_str()))
+            else {
+                return Err(false);
+            };
             if crate::services::ai_analyst::contains_cjk_leak(raw) {
-                return None;
+                return Err(false);
             }
             let cleaned = crate::services::ai_analyst::strip_json_wrappers(raw);
-            let parsed = serde_json::from_str::<AiLongRangeJson>(&cleaned).ok()?;
-            sanitize_lr(parsed)
+            let Ok(parsed) = serde_json::from_str::<AiLongRangeJson>(&cleaned) else {
+                return Err(false);
+            };
+            sanitize_lr(parsed).ok_or(false)
         }
     };
 
     let primary_permit = match crate::services::ai_analyst::try_acquire_primary_slot(cfg) {
-        Some(p) => Some(p),
+        Some(p) => p,
         None => {
             if let Some(ref surge_url) = cfg.ollama_surge_url {
-                if let Some(parsed) = call_lr(surge_url, &cfg.surge_model, 16).await {
+                if let Ok(parsed) = call_lr(surge_url, &cfg.surge_model, 16).await {
                     return Some((parsed, format!("{} (4060 Ti surge)", cfg.surge_model)));
                 }
             }
-            tokio::time::timeout(
+            match tokio::time::timeout(
                 Duration::from_secs(10),
                 crate::services::ai_analyst::primary_ollama_semaphore(cfg).acquire(),
             )
             .await
-            .ok()
-            .and_then(|r| r.ok())
+            {
+                Ok(Ok(p)) => p,
+                _ => return None,
+            }
         }
     };
 
@@ -3251,25 +3273,34 @@ async fn synthesize_long_range_ai(
         if !is_primary_model && !tried_surge_on_err {
             tried_surge_on_err = true;
             if let Some(ref surge_url) = cfg.ollama_surge_url {
-                if let Some(parsed) = call_lr(surge_url, &cfg.surge_model, 16).await {
+                if let Ok(parsed) = call_lr(surge_url, &cfg.surge_model, 16).await {
                     drop(primary_permit);
                     return Some((parsed, format!("{} (4060 Ti backup)", cfg.surge_model)));
                 }
             }
         }
-        if let Some(parsed) = call_lr(&cfg.ollama_url, &model, 24).await {
-            drop(primary_permit);
-            crate::services::ai_analyst::clear_model_failure(&model);
-            return Some((parsed, model));
-        } else if !(is_primary_model && cfg.ollama_surge_url.is_some()) {
-            crate::services::ai_analyst::mark_model_failed(&model, 45);
+        match call_lr(&cfg.ollama_url, &model, 24).await {
+            Ok(parsed) => {
+                drop(primary_permit);
+                crate::services::ai_analyst::clear_model_failure(&model);
+                return Some((parsed, model));
+            }
+            Err(is_hard_err) => {
+                if is_hard_err {
+                    // Hard transport/HTTP/timeout failure cools down primary too so subsequent requests
+                    // fail over instantly to surge instead of burning 24s (> Edge 22s timeout).
+                    crate::services::ai_analyst::mark_model_failed(&model, if is_primary_model { 180 } else { 45 });
+                } else if !(is_primary_model && cfg.ollama_surge_url.is_some()) {
+                    crate::services::ai_analyst::mark_model_failed(&model, 20);
+                }
+            }
         }
     }
     drop(primary_permit);
 
     if !tried_surge_on_err {
         if let Some(ref surge_url) = cfg.ollama_surge_url {
-            if let Some(parsed) = call_lr(surge_url, &cfg.surge_model, 16).await {
+            if let Ok(parsed) = call_lr(surge_url, &cfg.surge_model, 16).await {
                 return Some((parsed, format!("{} (4060 Ti backup)", cfg.surge_model)));
             }
         }
@@ -5096,5 +5127,10 @@ mod tests {
         assert!(!is_long_range_bad_claim("Temperatures average +6°F above normal through the period.", 0, 38, 72, 28));
         // Snow hallucination when max_frozen_win < 5% MUST be rejected
         assert!(is_long_range_bad_claim("Accumulating snow and blizzard conditions likely.", 0, 42, 72, 28));
+        // Words containing "low" ("lows", "below", "flow") MUST NOT disable winter/arctic hallucination checks!
+        assert!(is_long_range_bad_claim("Heavy snow is expected with overnight lows in the 40s.", 0, 42, 72, 28));
+        assert!(is_long_range_bad_claim("An arctic blast pushes temperatures below normal with lows near 45°F.", 0, 45, 72, 34));
+        // Explicit negation phrases ("low risk", "low chance") MUST still pass
+        assert!(!is_long_range_bad_claim("There is a low risk of snow with lows in the upper 30s.", 0, 38, 72, 28));
     }
 }

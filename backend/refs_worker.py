@@ -183,7 +183,7 @@ def load_or_build_grid_mapping(cache_npz: Path, sample_bytes: bytes) -> Dict[str
     """
     if cache_npz.exists():
         try:
-            with np.load(cache_npz) as d:
+            with np.load(cache_npz, allow_pickle=False) as d:
                 if (
                     int(d["img_w"]) == IMG_W
                     and int(d["img_h"]) == IMG_H

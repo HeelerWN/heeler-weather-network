@@ -22,9 +22,13 @@ if [[ -z "$RAW_INPUT" ]]; then
   exit 1
 fi
 
-TOKEN="$(printf '%s' "$RAW_INPUT" | grep -oE 'eyJ[A-Za-z0-9_=-]+' | head -n 1 || true)"
+TOKEN="$(printf '%s' "$RAW_INPUT" | grep -oE 'eyJ[A-Za-z0-9+/=_-]+' | head -n 1 || true)"
 if [[ -z "$TOKEN" || ${#TOKEN} -lt 40 ]]; then
   echo "ERROR: Token does not look like a valid Cloudflare Tunnel token (expected eyJ...)." >&2
+  exit 1
+fi
+if ! python3 -c 'import base64,json,sys; t=sys.stdin.read().strip(); pad="="*((4-len(t)%4)%4); d=json.loads(base64.b64decode(t+pad)); assert all(k in d for k in ("a","t","s"))' <<<"$TOKEN" 2>/dev/null; then
+  echo "ERROR: Cloudflare Tunnel token failed Base64/JSON structure validation (expected {\"a\",\"t\",\"s\"})." >&2
   exit 1
 fi
 
@@ -50,10 +54,20 @@ chmod 600 "$CONF_DIR/cloudflared-failover.env"
 
 cp "$SCRIPT_DIR/systemd/cloudflared-failover.service" "$UNIT_DIR/cloudflared-failover.service"
 systemctl --user daemon-reload
-# Intentionally kept DISABLED/STOPPED in standby — watchdog starts it automatically on failover!
-systemctl --user disable --now cloudflared-failover.service 2>/dev/null || true
-
-echo ""
-echo "Failover tunnel configured at ~/.config/heeler-weather/cloudflared-failover.env (0600)."
-echo "Service cloudflared-failover.service is installed in STANDBY (auto-started on primary outage)."
+KEEP_TUNNEL_ALWAYS_ON=1
+if [[ -f "$CONF_DIR/k1-failover.env" ]]; then
+  # shellcheck disable=SC1090
+  source "$CONF_DIR/k1-failover.env"
+fi
+if [[ "${KEEP_TUNNEL_ALWAYS_ON:-1}" == "1" ]]; then
+  systemctl --user enable --now cloudflared-failover.service
+  echo ""
+  echo "Failover tunnel configured at ~/.config/heeler-weather/cloudflared-failover.env (0600)."
+  echo "Service cloudflared-failover.service is ENABLED & RUNNING (instant monitor failover; weather :8000 sleeps in STANDBY)."
+else
+  systemctl --user disable --now cloudflared-failover.service 2>/dev/null || true
+  echo ""
+  echo "Failover tunnel configured at ~/.config/heeler-weather/cloudflared-failover.env (0600)."
+  echo "Service cloudflared-failover.service is installed in STANDBY (auto-started on primary outage)."
+fi
 echo "To test manually anytime: python3 infra/k1-failover/failover-watchdog.py --force-failover"

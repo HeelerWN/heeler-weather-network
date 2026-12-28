@@ -28,11 +28,29 @@ struct GitHubRelease {
 }
 
 /// Parses a SemVer string like `"v1.0.6"` or `"1.2.3-beta"` into `(major, minor, patch, is_prerelease)`.
+/// Rejects malformed or unexpectedly long suffixes.
 pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32, bool)> {
     let cleaned = raw.trim().trim_start_matches(['v', 'V']);
-    let (core, has_pre) = match cleaned.split_once('-') {
-        Some((c, _)) => (c, true),
-        None => (cleaned.split('+').next()?, false),
+    if cleaned.is_empty() || cleaned.len() > 48 {
+        return None;
+    }
+    let (core_plus, has_pre) = match cleaned.split_once('-') {
+        Some((c, pre)) => {
+            if pre.is_empty() || !pre.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '+')) {
+                return None;
+            }
+            (c, true)
+        }
+        None => (cleaned, false),
+    };
+    let core = match core_plus.split_once('+') {
+        Some((c, bld)) => {
+            if bld.is_empty() || !bld.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-')) {
+                return None;
+            }
+            c
+        }
+        None => core_plus,
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
@@ -47,11 +65,15 @@ pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32, bool)> {
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
     match (parse_semver(latest), parse_semver(current)) {
         (Some((lm, ln, lp, lpre)), Some((cm, cn, cp, cpre))) => {
+            // Never offer a prerelease tag as a production desktop update
+            if lpre {
+                return false;
+            }
             if (lm, ln, lp) != (cm, cn, cp) {
                 (lm, ln, lp) > (cm, cn, cp)
             } else {
                 // Stable release is newer than same-version prerelease
-                !lpre && cpre
+                cpre
             }
         }
         _ => false,
@@ -226,16 +248,28 @@ pub async fn check_latest_release() -> Option<DesktopUpdateInfo> {
     // then transparently fall back to direct GitHub Releases API if Edge is unreachable.
     let mut rel_opt: Option<GitHubRelease> = None;
     for url in [EDGE_RELEASES_API_URL, RELEASES_API_URL] {
-        if let Ok(resp) = client
+        if let Ok(mut resp) = client
             .get(url)
             .header("Accept", "application/vnd.github+json")
             .send()
             .await
         {
             if resp.status().is_success() {
-                if let Ok(parsed) = resp.json::<GitHubRelease>().await {
-                    rel_opt = Some(parsed);
-                    break;
+                // Cap release JSON payload to 512 KiB before parsing
+                let mut buf = Vec::new();
+                let mut ok_size = true;
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    if buf.len().saturating_add(chunk.len()) > 512 * 1024 {
+                        ok_size = false;
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                if ok_size {
+                    if let Ok(parsed) = serde_json::from_slice::<GitHubRelease>(&buf) {
+                        rel_opt = Some(parsed);
+                        break;
+                    }
                 }
             }
         }
@@ -246,7 +280,11 @@ pub async fn check_latest_release() -> Option<DesktopUpdateInfo> {
     }
 
     let tag = rel.tag_name?.trim().to_string();
-    let latest_clean = tag.trim_start_matches(['v', 'V']).to_string();
+    let (maj, min, pat, is_pre) = parse_semver(&tag)?;
+    if is_pre {
+        return None;
+    }
+    let latest_clean = format!("{}.{}.{}", maj, min, pat);
     let update_available = is_newer_version(&latest_clean, &current);
     let release_title = rel
         .name
@@ -315,31 +353,56 @@ fn spawn_and_reap(mut cmd: std::process::Command) {
     }
 }
 
-/// Safely opens the official Heeler Weather Network GitHub Releases URL in the user's OS browser.
-pub fn open_release_url(url: &str) {
-    let target = canonical_safe_release_url(url).unwrap_or_else(|| RELEASES_PAGE_URL.to_string());
-
+fn open_url_in_os_browser(target: &str) {
     #[cfg(target_os = "windows")]
     {
         // Avoid `cmd /C start` shell interpretation; invoke ShellExecute via rundll32 directly
         let mut cmd = std::process::Command::new("rundll32");
-        cmd.args(["url.dll,FileProtocolHandler", &target]);
+        cmd.args(["url.dll,FileProtocolHandler", target]);
         spawn_and_reap(cmd);
     }
 
     #[cfg(target_os = "macos")]
     {
         let mut cmd = std::process::Command::new("open");
-        cmd.arg(&target);
+        cmd.arg(target);
         spawn_and_reap(cmd);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let mut cmd = std::process::Command::new("xdg-open");
-        cmd.arg(&target);
+        cmd.arg(target);
         spawn_and_reap(cmd);
     }
+}
+
+/// Validates and opens an external `https://` link in the user's OS browser (refuses non-HTTPS, credentials, control chars).
+pub fn open_external_https_url(raw_url: &str) {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || !trimmed.bytes().all(|b| b >= 0x21 && b <= 0x7e)
+    {
+        return;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return;
+    };
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str().is_none()
+    {
+        return;
+    }
+    open_url_in_os_browser(parsed.as_str());
+}
+
+/// Safely opens the official Heeler Weather Network GitHub Releases URL in the user's OS browser.
+pub fn open_release_url(url: &str) {
+    let target = canonical_safe_release_url(url).unwrap_or_else(|| RELEASES_PAGE_URL.to_string());
+    open_url_in_os_browser(&target);
 }
 
 #[cfg(test)]
@@ -350,9 +413,17 @@ mod tests {
     fn semver_comparison_works() {
         assert!(is_newer_version("v1.0.6", "1.0.5"));
         assert!(is_newer_version("1.1.0", "1.0.9"));
+        assert!(is_newer_version("1.10.0", "1.2.0"));
         assert!(is_newer_version("2.0.0", "1.9.9"));
         assert!(!is_newer_version("1.0.5", "1.0.5"));
         assert!(!is_newer_version("v1.0.4", "1.0.5"));
+        // Prerelease & malformed tags must NEVER be offered as stable updates
+        assert!(!is_newer_version("v2.0.0-beta.1", "1.0.5"));
+        assert!(!is_newer_version("1.0.6-rc1", "1.0.5"));
+        assert!(!is_newer_version("1.0.6;evil", "1.0.5"));
+        // Valid SemVer build metadata parses cleanly to canonical (major, minor, patch, false)
+        assert_eq!(parse_semver("1.0.6+build.5"), Some((1, 0, 6, false)));
+        assert!(is_newer_version("1.0.6+build.5", "1.0.5"));
     }
 
     #[test]

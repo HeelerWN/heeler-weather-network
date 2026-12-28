@@ -22,6 +22,7 @@ import json
 import math
 import os
 import re
+import stat
 import struct
 import sys
 import tempfile
@@ -43,6 +44,56 @@ import torch.nn.functional as F
 from PIL import Image
 
 # Exact training grid geometry (Arkansas + 120-mile storm-approach domain on 3500×7000 0.01° MRMS grid)
+
+
+def _private_ram_cache_dir(min_free_bytes: int = 512_000_000) -> Path | None:
+    """Return user-private (0700) RAM cache root in $XDG_RUNTIME_DIR or /dev/shm (never world-writable bare /tmp or /dev/shm)."""
+    uid = os.getuid()
+    candidates: list[Path] = []
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        candidates.append(Path(xdg))
+    candidates.append(Path("/dev/shm"))
+    for base in candidates:
+        if not (base.is_dir() and os.access(base, os.W_OK)):
+            continue
+        try:
+            st = os.statvfs(base)
+            if (st.f_bavail * st.f_frsize) < min_free_bytes:
+                continue
+            cand = base / "heeler-radar-cache"
+            if cand.exists() or cand.is_symlink():
+                ls = os.lstat(cand)
+                if not (stat.S_ISDIR(ls.st_mode) and ls.st_uid == uid and (ls.st_mode & 0o077) == 0):
+                    continue
+            else:
+                cand.mkdir(mode=0o700, parents=True, exist_ok=True)
+                ls = os.lstat(cand)
+                if not (stat.S_ISDIR(ls.st_mode) and ls.st_uid == uid):
+                    continue
+                os.chmod(cand, 0o700)
+            return cand
+        except OSError:
+            continue
+    return None
+
+
+def _read_resp_bounded(resp: requests.Response, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in resp.iter_content(chunk_size=65536):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise RuntimeError(f"HTTP response exceeded {max_bytes} byte safety limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+_PRIVATE_TMP_DIR: str | None = (
+    str(_d) if (_d := _private_ram_cache_dir(min_free_bytes=128_000_000)) is not None else None
+)
 LAT_MAX = 38.005
 LAT_MIN = 31.605
 LON_MIN = -96.405
@@ -255,7 +306,7 @@ def decode_mrms_grib2_gz(content: bytes, return_native: bool = False):
         if hasattr(eccodes, "codes_new_from_message"):
             gid = eccodes.codes_new_from_message(raw)
         else:
-            with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
+            with tempfile.NamedTemporaryFile(suffix=".grib2", dir=_PRIVATE_TMP_DIR, delete=False) as tf:
                 tf.write(raw)
                 tpath = tf.name
             with open(tpath, "rb") as gf:
@@ -304,7 +355,7 @@ def decode_mrms_precip_rate_gz(content: bytes) -> np.ndarray:
         if hasattr(eccodes, "codes_new_from_message"):
             gid = eccodes.codes_new_from_message(raw)
         else:
-            with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
+            with tempfile.NamedTemporaryFile(suffix=".grib2", dir=_PRIVATE_TMP_DIR, delete=False) as tf:
                 tf.write(raw)
                 tpath = tf.name
             with open(tpath, "rb") as gf:
@@ -350,10 +401,10 @@ def _list_mrms_s3_recent(prod_dir: str, fname_re: re.Pattern, lookback_min: int 
             if ymd == start_utc.strftime("%Y%m%d"):
                 after_key = f"{prefix}MRMS_{prod_dir}_{start_utc.strftime('%Y%m%d-%H%M%S')}.grib2.gz"
                 url += f"&start-after={after_key}"
-            r = sess.get(url, timeout=8)
-            r.raise_for_status()
-            raw_xml = r.content
-            if len(raw_xml) > 4 * 1024 * 1024 or b"<!DOCTYPE" in raw_xml[:4096].upper() or b"<!ENTITY" in raw_xml[:4096].upper():
+            with sess.get(url, timeout=8, stream=True) as r:
+                r.raise_for_status()
+                raw_xml = _read_resp_bounded(r, 4 * 1024 * 1024)
+            if b"<!DOCTYPE" in raw_xml[:4096].upper() or b"<!ENTITY" in raw_xml[:4096].upper():
                 continue
             root = ET.fromstring(raw_xml)
             for c in root.findall("s3:Contents", _S3_NS):
@@ -382,7 +433,7 @@ def _load_or_cache_npy(
         cpath = cache_dir / f"{safe_name}.npy"
         if cpath.exists():
             try:
-                arr = np.load(cpath)
+                arr = np.load(cpath, allow_pickle=False)
                 if expected_shape is None or arr.shape == expected_shape:
                     return arr.astype(np.float32, copy=False)
             except Exception:
@@ -425,9 +476,9 @@ def fetch_live_mrms_precip_rate(target_dt: datetime, frame_cache_dir: Path | Non
             return None
 
         def _fetch():
-            resp = requests.get(best_url, timeout=15)
-            resp.raise_for_status()
-            return decode_mrms_precip_rate_gz(resp.content)
+            with requests.get(best_url, timeout=15, stream=True) as resp:
+                resp.raise_for_status()
+                return decode_mrms_precip_rate_gz(_read_resp_bounded(resp, 16 * 1024 * 1024))
 
         return _load_or_cache_npy(frame_cache_dir, f"pr_{best_fname}", _fetch)
     except Exception as exc:
@@ -560,7 +611,7 @@ def fetch_live_mrms_4frames(
                     hr_path = frame_cache_dir / f"{safe_hr}.npy"
                     if hr_path.exists():
                         try:
-                            arr_hr = np.load(hr_path)
+                            arr_hr = np.load(hr_path, allow_pickle=False)
                             if arr_hr.shape == (R1 - R0, C1 - C0):
                                 native_latest_box[0] = arr_hr.astype(np.float32, copy=False)
                         except Exception:
@@ -570,10 +621,11 @@ def fetch_live_mrms_4frames(
                                 pass
 
                 def _fetch_latest():
-                    resp = sess.get(url, timeout=20)
-                    resp.raise_for_status()
+                    with sess.get(url, timeout=20, stream=True) as resp:
+                        resp.raise_for_status()
+                        raw_gz = _read_resp_bounded(resp, 16 * 1024 * 1024)
                     with _ecc_lock:
-                        arr_256, arr_hr = decode_mrms_grib2_gz(resp.content, return_native=True)
+                        arr_256, arr_hr = decode_mrms_grib2_gz(raw_gz, return_native=True)
                     native_latest_box[0] = arr_hr
                     if frame_cache_dir is not None:
                         _load_or_cache_npy(frame_cache_dir, hr_cache_key, lambda: arr_hr, expected_shape=(R1 - R0, C1 - C0))
@@ -588,10 +640,11 @@ def fetch_live_mrms_4frames(
                 return _load_or_cache_npy(frame_cache_dir, f"rala_{fname}", _fetch_latest)
 
             def _fetch():
-                resp = sess.get(url, timeout=20)
-                resp.raise_for_status()
+                with sess.get(url, timeout=20, stream=True) as resp:
+                    resp.raise_for_status()
+                    raw_gz = _read_resp_bounded(resp, 16 * 1024 * 1024)
                 with _ecc_lock:
-                    return decode_mrms_grib2_gz(resp.content)
+                    return decode_mrms_grib2_gz(raw_gz)
 
             return _load_or_cache_npy(frame_cache_dir, f"rala_{fname}", _fetch)
 
@@ -613,20 +666,21 @@ def fetch_iem_fallback_4frames() -> tuple[list[np.ndarray], datetime, str, np.nd
     latest_iem_dt_box: list[datetime | None] = [None]
 
     def dl_idx(idx: int) -> np.ndarray:
-        resp = requests.get(f"{IEM_LIVE_BASE}/n0q_{idx}.png", timeout=20)
-        resp.raise_for_status()
-        if idx == 0:
-            lm_hdr = resp.headers.get("Last-Modified")
-            if lm_hdr:
-                try:
-                    import email.utils
-                    parsed_lm = email.utils.parsedate_to_datetime(lm_hdr)
-                    if parsed_lm.tzinfo is None:
-                        parsed_lm = parsed_lm.replace(tzinfo=timezone.utc)
-                    latest_iem_dt_box[0] = parsed_lm.astimezone(timezone.utc)
-                except Exception:
-                    pass
-        im = Image.open(io.BytesIO(resp.content))
+        with requests.get(f"{IEM_LIVE_BASE}/n0q_{idx}.png", timeout=20, stream=True) as resp:
+            resp.raise_for_status()
+            if idx == 0:
+                lm_hdr = resp.headers.get("Last-Modified")
+                if lm_hdr:
+                    try:
+                        import email.utils
+                        parsed_lm = email.utils.parsedate_to_datetime(lm_hdr)
+                        if parsed_lm.tzinfo is None:
+                            parsed_lm = parsed_lm.replace(tzinfo=timezone.utc)
+                        latest_iem_dt_box[0] = parsed_lm.astimezone(timezone.utc)
+                    except Exception:
+                        pass
+            raw_png = _read_resp_bounded(resp, 16 * 1024 * 1024)
+        im = Image.open(io.BytesIO(raw_png))
         if im.mode != "P":
             im = im.convert("L")
         arr = np.asarray(im, dtype=np.float32)[r0:r1, c0:c1]
@@ -775,10 +829,10 @@ def fetch_live_goes_4frames(
             prefix = f"{prod}/{hdt.year}/{hdt.timetuple().tm_yday:03d}/{hdt.hour:02d}/"
             found: list[tuple[float, str]] = []
             try:
-                r = sess.get(f"{goes_base}/?list-type=2&prefix={prefix}", timeout=8)
-                r.raise_for_status()
-                raw_xml = r.content
-                if len(raw_xml) > 4 * 1024 * 1024 or b"<!DOCTYPE" in raw_xml[:4096].upper() or b"<!ENTITY" in raw_xml[:4096].upper():
+                with sess.get(f"{goes_base}/?list-type=2&prefix={prefix}", timeout=8, stream=True) as r:
+                    r.raise_for_status()
+                    raw_xml = _read_resp_bounded(r, 4 * 1024 * 1024)
+                if b"<!DOCTYPE" in raw_xml[:4096].upper() or b"<!ENTITY" in raw_xml[:4096].upper():
                     return prod, found
                 root = ET.fromstring(raw_xml)
                 for c in root.findall("s3:Contents", ns):
@@ -852,7 +906,7 @@ def fetch_live_goes_4frames(
             cp = frame_cache_dir / f"{safe}.npy"
             if cp.exists():
                 try:
-                    a = np.load(cp)
+                    a = np.load(cp, allow_pickle=False)
                     if a.shape == (GRID_SIZE, GRID_SIZE):
                         return a.astype(np.float32, copy=False)
                 except Exception:
@@ -870,8 +924,10 @@ def fetch_live_goes_4frames(
 
         def _dl(key: str) -> bytes | None:
             try:
-                r = sess.get(f"{goes_base}/{key}", timeout=12)
-                return r.content if r.status_code == 200 else None
+                with sess.get(f"{goes_base}/{key}", timeout=12, stream=True) as r:
+                    if r.status_code != 200:
+                        return None
+                    return _read_resp_bounded(r, 64 * 1024 * 1024)
             except Exception:
                 return None
 
@@ -900,7 +956,7 @@ def fetch_live_goes_4frames(
         rel_r = rel_c = r0 = r1 = c0 = c1 = None
         if any(x is None for x in ir_cached) and lut_path.exists():
             try:
-                with np.load(lut_path) as z:
+                with np.load(lut_path, allow_pickle=False) as z:
                     rel_r, rel_c = z["rel_r"].copy(), z["rel_c"].copy()
                     r0, r1, c0, c1 = int(z["r0"]), int(z["r1"]), int(z["c0"]), int(z["c1"])
             except Exception:
@@ -987,37 +1043,7 @@ def main():
     t0 = time.time()
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    shm_root = out_dir
-    xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg:
-        xdg_p = Path(xdg)
-        if xdg_p.is_dir() and os.access(xdg_p, os.W_OK):
-            try:
-                st = os.statvfs(xdg_p)
-                if (st.f_bavail * st.f_frsize) >= 1_500_000_000:
-                    cand = xdg_p / "heeler-radar-cache"
-                    cand.mkdir(parents=True, exist_ok=True)
-                    os.chmod(cand, 0o700)
-                    shm_root = cand
-            except OSError:
-                pass
-    if shm_root == out_dir:
-        shm = Path("/dev/shm")
-        if shm.is_dir() and os.access(shm, os.W_OK):
-            try:
-                st = os.statvfs(shm)
-                if (st.f_bavail * st.f_frsize) >= 1_500_000_000:
-                    cand = shm / "heeler-radar-cache"
-                    if cand.exists():
-                        ls = os.lstat(cand)
-                        if os.path.isdir(cand) and ls.st_uid == os.getuid() and (ls.st_mode & 0o022) == 0 and not os.path.islink(cand):
-                            shm_root = cand
-                    else:
-                        cand.mkdir(mode=0o700, parents=True, exist_ok=True)
-                        os.chmod(cand, 0o700)
-                        shm_root = cand
-            except OSError:
-                pass
+    shm_root = _private_ram_cache_dir(min_free_bytes=512_000_000) or out_dir
     img_dir = shm_root / "images"
     img_dir.mkdir(parents=True, exist_ok=True)
     frame_cache_dir = shm_root / "nowcast_frames"
@@ -1039,7 +1065,11 @@ def main():
 
     # 2. Load lightweight PyTorch checkpoint metadata FIRST (~28 ms) so we ONLY submit GOES-19
     #    when the checkpoint actually uses it, and manage io_ex via deterministic context manager!
-    torch.set_num_threads(min(16, os.cpu_count() or 8))
+    try:
+        omp_threads = int(os.environ.get("OMP_NUM_THREADS", "0") or 0)
+    except ValueError:
+        omp_threads = 0
+    torch.set_num_threads(max(1, min(omp_threads, 16)) if omp_threads > 0 else min(16, os.cpu_count() or 8))
     ckpt = torch.load(args.model, map_location="cpu", weights_only=True)
     arch = str(ckpt.get("arch", "v1"))
     model_ver = int(ckpt.get("version", 1))
@@ -1101,34 +1131,45 @@ def main():
             [ir_in, ir_in[3:4] - ir_in[2:3], ir_in[3:4] - ir_in[0:1], glm_in],
             axis=0,
         )[None, ...]
-        t_rad = torch.from_numpy(x_radar).to(device)
-        t_goes = torch.from_numpy(x_goes).to(device)
-        g_mask = torch.tensor([[1.0 if goes_fused_live else 0.0]], dtype=torch.float32, device=device)
 
-        ens_models = []
-        for mc in members_cfg:
-            m_inst = ArkansasMultiSensorNowcastNet(out_steps=OUT_STEPS, goes_c=int(mc.get("goes_c", 24)))
-            m_inst.load_state_dict(mc["state_dict"])
-            m_inst.eval()
-            ens_models.append(m_inst.to(device))
+        def _run_v3_on_device(run_dev: torch.device):
+            t_rad = torch.from_numpy(x_radar).to(run_dev)
+            t_goes = torch.from_numpy(x_goes).to(run_dev)
+            g_mask = torch.tensor([[1.0 if goes_fused_live else 0.0]], dtype=torch.float32, device=run_dev)
 
-        t_inf = time.time()
-        p_sum = None
-        p_max = None
-        v_sum = None
-        with torch.no_grad():
-            for m_inst, w in zip(ens_models, weights):
-                pm, vm = m_inst(t_rad, t_goes, g_mask)
-                p_sum = (pm * float(w)) if p_sum is None else (p_sum + pm * float(w))
-                p_max = pm if p_max is None else torch.maximum(p_max, pm)
-                v_sum = (vm * float(w)) if v_sum is None else (v_sum + vm * float(w))
-        if core_alpha > 0.0 and p_sum is not None and p_max is not None:
-            hi_mask = (p_max >= (35.0 / DBZ_MAX)).to(p_sum.dtype)
-            pred = p_sum * (1.0 - core_alpha * hi_mask) + p_max * (core_alpha * hi_mask)
-        else:
-            pred = p_sum
-        vel_64 = v_sum
-        inf_ms = int(round((time.time() - t_inf) * 1000))
+            ens_models = []
+            for mc in members_cfg:
+                m_inst = ArkansasMultiSensorNowcastNet(out_steps=OUT_STEPS, goes_c=int(mc.get("goes_c", 24)))
+                m_inst.load_state_dict(mc["state_dict"])
+                m_inst.eval()
+                ens_models.append(m_inst.to(run_dev))
+
+            t_inf_loc = time.time()
+            p_sum_loc = None
+            p_max_loc = None
+            v_sum_loc = None
+            with torch.no_grad():
+                for m_inst, w in zip(ens_models, weights):
+                    pm, vm = m_inst(t_rad, t_goes, g_mask)
+                    p_sum_loc = (pm * float(w)) if p_sum_loc is None else (p_sum_loc + pm * float(w))
+                    p_max_loc = pm if p_max_loc is None else torch.maximum(p_max_loc, pm)
+                    v_sum_loc = (vm * float(w)) if v_sum_loc is None else (v_sum_loc + vm * float(w))
+            if core_alpha > 0.0 and p_sum_loc is not None and p_max_loc is not None:
+                hi_mask = (p_max_loc >= (35.0 / DBZ_MAX)).to(p_sum_loc.dtype)
+                pred_loc = p_sum_loc * (1.0 - core_alpha * hi_mask) + p_max_loc * (core_alpha * hi_mask)
+            else:
+                pred_loc = p_sum_loc
+            return pred_loc, v_sum_loc, int(round((time.time() - t_inf_loc) * 1000))
+
+        try:
+            pred, vel_64, inf_ms = _run_v3_on_device(device)
+        except RuntimeError as exc:
+            if device.type == "cuda":
+                print(f"[nowcast_worker] CUDA inference failed on v3 ({exc}); falling back to CPU", file=sys.stderr)
+                device = torch.device("cpu")
+                pred, vel_64, inf_ms = _run_v3_on_device(device)
+            else:
+                raise
     elif arch == "multi_sensor_residual_v2":
         model = ArkansasMultiSensorNowcastNet(out_steps=OUT_STEPS, goes_c=int(ckpt.get("goes_c", 24)))
         model.load_state_dict(ckpt["state_dict"])

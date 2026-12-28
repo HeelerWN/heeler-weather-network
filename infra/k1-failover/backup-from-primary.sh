@@ -13,21 +13,24 @@ set -euo pipefail
 #                             and raw unquantized *-merged model weights (~67 GB total)
 #   --skip-configs          : Skip backing up primary ~/.config/heeler-weather/ secrets altogether
 #   --plaintext-configs     : Store primary config secrets unencrypted in 0700 dir (NOT recommended on multi-use K1)
+#   --ssh-key <path>        : Explicit management SSH private key (required if default key is restricted to sync-gate)
 
 MODE="standard"
 CONFIG_MODE="encrypted"
-for arg in "$@"; do
-  case "$arg" in
-    --essential-only) MODE="essential" ;;
-    --include-training-full) MODE="full" ;;
-    --skip-configs) CONFIG_MODE="skip" ;;
-    --plaintext-configs) CONFIG_MODE="plaintext" ;;
+SSH_KEY_FILE=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --essential-only) MODE="essential"; shift ;;
+    --include-training-full) MODE="full"; shift ;;
+    --skip-configs) CONFIG_MODE="skip"; shift ;;
+    --plaintext-configs) CONFIG_MODE="plaintext"; shift ;;
+    --ssh-key) SSH_KEY_FILE="${2:-}"; shift 2 ;;
     -h|--help)
-      sed -n '3,16p' "$0"
+      sed -n '3,17p' "$0"
       exit 0
       ;;
     *)
-      echo "Unknown option: $arg" >&2
+      echo "Unknown option: $1" >&2
       exit 1
       ;;
   esac
@@ -40,12 +43,19 @@ if [[ -f "$CONF_FILE" ]]; then
 fi
 
 PRIMARY_SSH_TARGET="${PRIMARY_SSH_TARGET:-HeelerWN@192.168.1.121}"
+PRIMARY_SYNC_RESTRICTED="${PRIMARY_SYNC_RESTRICTED:-0}"
 PRIMARY_DATA_DIR="${PRIMARY_DATA_DIR:-/mnt/heeler-data/heeler-weather/data}"
 PRIMARY_MODELS_DIR="${PRIMARY_MODELS_DIR:-/mnt/heeler-data/heeler-weather/training/models}"
 PRIMARY_TRAINING_DIR="$(dirname "$PRIMARY_MODELS_DIR")"
 PRIMARY_REPO_DIR="${PRIMARY_REPO_DIR:-/home/HeelerWN/Desktop/HeelerWN AI systm}"
 
 BACKUP_ROOT="${BACKUP_ROOT:-$HOME/heeler-backups/primary}"
+
+if [[ "$PRIMARY_SYNC_RESTRICTED" == "1" && -z "$SSH_KEY_FILE" ]]; then
+  echo "ERROR: PRIMARY_SYNC_RESTRICTED=1 is set in $CONF_FILE (automated sync key is locked to read-only heeler-k1-sync-gate)." >&2
+  echo "Full DR backup requires either passing an unrestricted management key (--ssh-key ~/.ssh/<key>) or pushing DR backup from Primary." >&2
+  exit 1
+fi
 
 # Validate remote paths against unsafe shell characters
 for p in "$PRIMARY_DATA_DIR" "$PRIMARY_MODELS_DIR" "$PRIMARY_TRAINING_DIR" "$PRIMARY_REPO_DIR"; do
@@ -60,17 +70,25 @@ STRICT_OPT="accept-new"
 if command -v ssh-keygen >/dev/null 2>&1 && ssh-keygen -F "$PRIMARY_HOST" >/dev/null 2>&1; then
   STRICT_OPT="yes"
 fi
-SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o "StrictHostKeyChecking=$STRICT_OPT")
-RSYNC_SSH="ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=$STRICT_OPT"
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o "StrictHostKeyChecking=$STRICT_OPT")
+RSYNC_SSH="ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=$STRICT_OPT"
+if [[ -n "$SSH_KEY_FILE" ]]; then
+  SSH_OPTS+=(-i "$SSH_KEY_FILE" -o IdentitiesOnly=yes)
+  RSYNC_SSH="$RSYNC_SSH -i $(printf '%q' "$SSH_KEY_FILE") -o IdentitiesOnly=yes"
+fi
 
 REMOTE_TMP_DB=""
 TMP_CFG_STAGE=""
+TMP_ENC_OUT=""
 cleanup_backup_tmp() {
   if [[ -n "$REMOTE_TMP_DB" ]]; then
     ssh "${SSH_OPTS[@]}" "$PRIMARY_SSH_TARGET" "rm -f '$REMOTE_TMP_DB'" 2>/dev/null || true
   fi
   if [[ -n "$TMP_CFG_STAGE" && -d "$TMP_CFG_STAGE" ]]; then
     rm -rf "$TMP_CFG_STAGE"
+  fi
+  if [[ -n "$TMP_ENC_OUT" && -f "$TMP_ENC_OUT" ]]; then
+    rm -f "$TMP_ENC_OUT"
   fi
 }
 trap cleanup_backup_tmp EXIT
@@ -89,10 +107,10 @@ fi
 umask 077
 mkdir -p \
   "$BACKUP_ROOT/data" \
-  "$BACKUP_ROOT/systemd-user" \
   "$BACKUP_ROOT/local-tools" \
   "$BACKUP_ROOT/models"
-chmod 700 "$HOME/heeler-backups" "$BACKUP_ROOT"
+chmod 700 "$BACKUP_ROOT"
+[[ -d "$HOME/heeler-backups" ]] && chmod 700 "$HOME/heeler-backups"
 
 echo "==> [1/5] Backing up consistent SQLite heeler_cache.db + ALL production data/ML/RAG/GeoJSON files..."
 REMOTE_TMP_DB="$PRIMARY_DATA_DIR/.heeler_cache_dr_backup_$$.db"
@@ -106,24 +124,36 @@ mv -f "$BACKUP_ROOT/data/.heeler_cache.db.incoming" "$BACKUP_ROOT/data/heeler_ca
 ssh "${SSH_OPTS[@]}" "$PRIMARY_SSH_TARGET" "rm -f '$REMOTE_TMP_DB'" 2>/dev/null || true
 REMOTE_TMP_DB=""
 
-# -L dereferences symlinks (ml_mos_arkansas.json, DEM, GeoJSONs, playbooks) so the DR backup holds real files
+# -L dereferences symlinks (ml_mos_arkansas.json, DEM, GeoJSONs, playbooks) so the DR backup holds real files.
+# Exclude vapid_keys.json from plaintext data dir when CONFIG_MODE=encrypted (archived inside AES-256 vault below).
+DATA_EXTRA_EXCLUDES=()
+if [[ "$CONFIG_MODE" == "encrypted" ]]; then
+  DATA_EXTRA_EXCLUDES+=(--exclude='vapid_keys.json')
+fi
 rsync -aLz --timeout=60 -e "$RSYNC_SSH" \
   --exclude='heeler_cache.db*' \
   --exclude='.heeler_cache_*' \
   --exclude='radar_cache/' \
   --exclude='nbm_cache/' \
+  "${DATA_EXTRA_EXCLUDES[@]}" \
   "$PRIMARY_SSH_TARGET:$PRIMARY_DATA_DIR/" "$BACKUP_ROOT/data/"
 
-echo "==> [2/5] Backing up primary private configs (mode: $CONFIG_MODE)..."
+echo "==> [2/5] Backing up primary private configs, VAPID keys & systemd units (mode: $CONFIG_MODE)..."
 if [[ "$CONFIG_MODE" == "skip" ]]; then
   echo "    Skipping primary secret configs (--skip-configs)."
 elif [[ "$CONFIG_MODE" == "encrypted" ]]; then
-  TMP_CFG_STAGE="$(mktemp -d "$BACKUP_ROOT/.cfg_stage.XXXXXX")"
-  chmod 700 "$TMP_CFG_STAGE"
-  rsync -az --timeout=30 -e "$RSYNC_SSH" \
-    "$PRIMARY_SSH_TARGET:~/.config/heeler-weather/" "$TMP_CFG_STAGE/"
+  # Verify interactive TTY & collect passphrase BEFORE staging any secret material (strictly in RAM tmpfs!)
+  if [[ ! -r /dev/tty ]]; then
+    echo "ERROR: Encrypted backup requires an interactive TTY (/dev/tty) for passphrase entry." >&2
+    exit 1
+  fi
+  RAM_BASE="${XDG_RUNTIME_DIR:-/dev/shm}"
+  if [[ ! -d "$RAM_BASE" || ! -w "$RAM_BASE" ]]; then
+    echo "ERROR: No writable RAM tmpfs ($RAM_BASE) available; refusing to stage plaintext secrets on SSD." >&2
+    exit 1
+  fi
   if command -v gpg >/dev/null 2>&1; then
-    echo "    Encrypting primary secret configs with AES-256 (enter a backup passphrase — works locally & over SSH)..."
+    echo "    Encrypting primary secret configs, vapid_keys.json & systemd units with AES-256..."
     PASS1=""
     PASS2=""
     while true; do
@@ -141,23 +171,45 @@ elif [[ "$CONFIG_MODE" == "encrypted" ]]; then
       fi
       break
     done
+    TMP_CFG_STAGE="$(mktemp -d "$RAM_BASE/.heeler_cfg_stage.XXXXXX")"
+    chmod 700 "$TMP_CFG_STAGE"
+    mkdir -p "$TMP_CFG_STAGE/heeler-weather" "$TMP_CFG_STAGE/systemd-user"
+    rsync -az --timeout=30 -e "$RSYNC_SSH" \
+      "$PRIMARY_SSH_TARGET:~/.config/heeler-weather/" "$TMP_CFG_STAGE/heeler-weather/"
+    rsync -az --timeout=30 -e "$RSYNC_SSH" \
+      "$PRIMARY_SSH_TARGET:$PRIMARY_DATA_DIR/vapid_keys.json" "$TMP_CFG_STAGE/vapid_keys.json" 2>/dev/null || true
+    rsync -az --timeout=30 -e "$RSYNC_SSH" \
+      "$PRIMARY_SSH_TARGET:~/.config/systemd/user/" "$TMP_CFG_STAGE/systemd-user/"
+    TMP_ENC_OUT="$BACKUP_ROOT/config.tar.gz.gpg.tmp"
     tar -C "$TMP_CFG_STAGE" -czf - . | \
       gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 \
         --symmetric --cipher-algo AES256 \
-        --output "$BACKUP_ROOT/config.tar.gz.gpg.tmp" 3<<<"$PASS1"
+        --output "$TMP_ENC_OUT" 3<<<"$PASS1"
     unset PASS1 PASS2
-    chmod 600 "$BACKUP_ROOT/config.tar.gz.gpg.tmp"
-    mv -f "$BACKUP_ROOT/config.tar.gz.gpg.tmp" "$BACKUP_ROOT/config.tar.gz.gpg"
-    # Remove any legacy plaintext directory if present
-    rm -rf "$BACKUP_ROOT/config"
+    chmod 600 "$TMP_ENC_OUT"
+    mv -f "$TMP_ENC_OUT" "$BACKUP_ROOT/config.tar.gz.gpg"
+    TMP_ENC_OUT=""
+    # Remove any legacy plaintext secret directories/files if present
+    rm -rf "$BACKUP_ROOT/config" "$BACKUP_ROOT/systemd-user" "$BACKUP_ROOT/data/vapid_keys.json"
     echo "    Saved encrypted archive: $BACKUP_ROOT/config.tar.gz.gpg (restore with: gpg -d config.tar.gz.gpg | tar -xzf -)"
   elif command -v openssl >/dev/null 2>&1; then
-    echo "    Encrypting primary secret configs with OpenSSL AES-256-CBC PBKDF2..."
+    echo "    Encrypting primary secret configs with OpenSSL AES-256-CBC PBKDF2 (600,000 iters)..."
+    TMP_CFG_STAGE="$(mktemp -d "$RAM_BASE/.heeler_cfg_stage.XXXXXX")"
+    chmod 700 "$TMP_CFG_STAGE"
+    mkdir -p "$TMP_CFG_STAGE/heeler-weather" "$TMP_CFG_STAGE/systemd-user"
+    rsync -az --timeout=30 -e "$RSYNC_SSH" \
+      "$PRIMARY_SSH_TARGET:~/.config/heeler-weather/" "$TMP_CFG_STAGE/heeler-weather/"
+    rsync -az --timeout=30 -e "$RSYNC_SSH" \
+      "$PRIMARY_SSH_TARGET:$PRIMARY_DATA_DIR/vapid_keys.json" "$TMP_CFG_STAGE/vapid_keys.json" 2>/dev/null || true
+    rsync -az --timeout=30 -e "$RSYNC_SSH" \
+      "$PRIMARY_SSH_TARGET:~/.config/systemd/user/" "$TMP_CFG_STAGE/systemd-user/"
+    TMP_ENC_OUT="$BACKUP_ROOT/config.tar.gz.enc.tmp"
     tar -C "$TMP_CFG_STAGE" -czf - . | \
-      openssl enc -aes-256-cbc -pbkdf2 -salt -out "$BACKUP_ROOT/config.tar.gz.enc.tmp"
-    chmod 600 "$BACKUP_ROOT/config.tar.gz.enc.tmp"
-    mv -f "$BACKUP_ROOT/config.tar.gz.enc.tmp" "$BACKUP_ROOT/config.tar.gz.enc"
-    rm -rf "$BACKUP_ROOT/config"
+      openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -out "$TMP_ENC_OUT"
+    chmod 600 "$TMP_ENC_OUT"
+    mv -f "$TMP_ENC_OUT" "$BACKUP_ROOT/config.tar.gz.enc"
+    TMP_ENC_OUT=""
+    rm -rf "$BACKUP_ROOT/config" "$BACKUP_ROOT/systemd-user" "$BACKUP_ROOT/data/vapid_keys.json"
     echo "    Saved encrypted archive: $BACKUP_ROOT/config.tar.gz.enc"
   else
     echo "ERROR: Neither gpg nor openssl found; refusing to write plaintext secrets without --plaintext-configs." >&2
@@ -166,16 +218,19 @@ elif [[ "$CONFIG_MODE" == "encrypted" ]]; then
   rm -rf "$TMP_CFG_STAGE"
   TMP_CFG_STAGE=""
 else
-  mkdir -p "$BACKUP_ROOT/config"
-  chmod 700 "$BACKUP_ROOT/config"
-  rsync -az --timeout=30 -e "$RSYNC_SSH" \
+  mkdir -p "$BACKUP_ROOT/config" "$BACKUP_ROOT/systemd-user"
+  chmod 700 "$BACKUP_ROOT/config" "$BACKUP_ROOT/systemd-user"
+  rsync -az --delete --timeout=30 -e "$RSYNC_SSH" \
     "$PRIMARY_SSH_TARGET:~/.config/heeler-weather/" "$BACKUP_ROOT/config/"
-  chmod 600 "$BACKUP_ROOT/config"/* 2>/dev/null || true
+  find "$BACKUP_ROOT/config" -type d -exec chmod 700 {} +
+  find "$BACKUP_ROOT/config" -type f -exec chmod 600 {} +
+  rsync -az --delete --timeout=30 -e "$RSYNC_SSH" \
+    "$PRIMARY_SSH_TARGET:~/.config/systemd/user/" "$BACKUP_ROOT/systemd-user/"
+  find "$BACKUP_ROOT/systemd-user" -type d -exec chmod 700 {} +
+  find "$BACKUP_ROOT/systemd-user" -type f -exec chmod 600 {} +
 fi
 
-echo "==> [3/5] Backing up primary systemd user units & local-only gitignored scripts..."
-rsync -az --timeout=30 -e "$RSYNC_SSH" \
-  "$PRIMARY_SSH_TARGET:~/.config/systemd/user/" "$BACKUP_ROOT/systemd-user/"
+echo "==> [3/5] Backing up local-only gitignored tools..."
 rsync -azs --timeout=30 -e "$RSYNC_SSH" \
   "$PRIMARY_SSH_TARGET:$PRIMARY_REPO_DIR/infra/scripts/ai-monitor.py" \
   "$BACKUP_ROOT/local-tools/" 2>/dev/null || true

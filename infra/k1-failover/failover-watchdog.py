@@ -18,7 +18,9 @@ Runs lightweight (~15 MB RAM, 0% GPU) 24/7 on the K1 alongside Home Assistant.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import http.server
 import json
 import os
@@ -32,7 +34,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 CONF_DIR = Path.home() / ".config" / "heeler-weather"
 K1_ENV_FILE = CONF_DIR / "k1-failover.env"
@@ -103,13 +105,27 @@ def unit_exists(unit: str) -> bool:
     return (unit_dir / unit).exists()
 
 
-def http_check(url: str, headers: dict[str, str] | None = None, timeout: int = 8) -> tuple[bool, int, str]:
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def http_check(
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout: int = 8,
+    follow_redirects: bool = False,
+) -> tuple[bool, int, str]:
     req_hdrs = {"Accept-Encoding": "identity"}
     if headers:
         req_hdrs.update(headers)
     req = urllib.request.Request(url, headers=req_hdrs, method="GET")
+    opener = urllib.request.urlopen if follow_redirects else _NO_REDIRECT_OPENER.open
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener(req, timeout=timeout) as resp:
             code = getattr(resp, "status", 200)
             body = resp.read(4096).decode("utf-8", errors="replace")
             return (200 <= code < 300), code, body
@@ -171,11 +187,17 @@ class FailoverController:
         self.status_port = int(cfg.get("STATUS_HTTP_PORT", "8790"))
         self.status_file = Path(cfg.get("HA_STATUS_FILE", str(DEFAULT_DATA_DIR / "failover_status.json")))
         self.cohost_state_file = self.status_file.parent / ".cohost_unloaded_models.json"
-        self.failover_started_mono: float | None = time.monotonic() if unit_is_active(UNIT_BACKEND) else None
+        self.lock_file = self.status_file.parent / ".k1_failover.lock"
+        self.override_file = self.status_file.parent / ".k1_manual_override.json"
 
         self.lock = threading.Lock()
-        self.mode = "FAILOVER_ACTIVE" if unit_is_active(UNIT_BACKEND) else "STANDBY"
-        self.manual_override: str | None = None
+        self._gpu_lock = threading.Lock()
+        self._gpu_gen = 0
+        self._cached_services = self._probe_services()
+        backend_active = self._cached_services["backend"]
+        self.failover_started_mono: float | None = time.monotonic() if backend_active else None
+        self.mode = "FAILOVER_ACTIVE" if backend_active else "STANDBY"
+        self.manual_override: str | None = self._load_manual_override()
         self.consecutive_fails = 0
         self.consecutive_ok = 0
         self.primary_healthy = True
@@ -186,6 +208,68 @@ class FailoverController:
         self.failover_since_utc: str | None = utc_now_iso() if self.mode == "FAILOVER_ACTIVE" else None
         self.last_transition_utc: str | None = None
         self.cohost_unloaded_models: list[dict[str, Any]] = self._load_cohost_state()
+
+    @staticmethod
+    def _probe_services() -> dict[str, bool]:
+        return {
+            "ollama": unit_is_active(UNIT_OLLAMA),
+            "backend": unit_is_active(UNIT_BACKEND),
+            "tunnel": unit_is_active(UNIT_TUNNEL),
+            "monitor": unit_is_active("heeler-ai-monitor-k1.service"),
+            "fb_poster_timer": unit_is_active(UNIT_FB_TIMER),
+        }
+
+    def refresh_services_cache(self) -> dict[str, bool]:
+        svcs = self._probe_services()
+        with self.lock:
+            self._cached_services = svcs
+        return svcs
+
+    @contextlib.contextmanager
+    def _transition_flock(self) -> Iterator[None]:
+        self.lock_file.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.lock_file), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def _load_manual_override(self) -> str | None:
+        try:
+            if self.override_file.exists():
+                raw = json.loads(self.override_file.read_text(encoding="utf-8"))
+                val = raw.get("override") if isinstance(raw, dict) else None
+                if val in ("failover", "standby"):
+                    return str(val)
+        except Exception:
+            pass
+        return None
+
+    def _save_manual_override(self, override: str | None) -> None:
+        self.override_file.parent.mkdir(parents=True, exist_ok=True)
+        if override is None:
+            try:
+                self.override_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        fd, tmp = tempfile.mkstemp(dir=str(self.override_file.parent), prefix=".override.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                json.dump({"override": override, "updated_utc": utc_now_iso()}, fp)
+                fp.write("\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.override_file)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
     def _load_cohost_state(self) -> list[dict[str, Any]]:
         try:
@@ -243,17 +327,17 @@ class FailoverController:
             except Exception:
                 pass
             ctx_len = int(entry.get("context_length") or 0)
-            recorded.append({
-                "name": name,
-                "keep_alive": -1 if is_forever else "30m",
-                "context_length": ctx_len,
-            })
             u_ok, u_err = http_json(
                 f"{self.cohost_ollama_url}/api/generate",
                 {"model": name, "prompt": "", "keep_alive": 0},
                 timeout=15,
             )
             if u_ok:
+                recorded.append({
+                    "name": name,
+                    "keep_alive": -1 if is_forever else "30m",
+                    "context_length": ctx_len,
+                })
                 print(f"[watchdog] GPU handoff: unloaded co-host model '{name}' from {self.cohost_ollama_url}", flush=True)
             else:
                 print(f"[watchdog] WARNING: failed to unload co-host model '{name}': {u_err}", flush=True)
@@ -268,7 +352,7 @@ class FailoverController:
                     break
                 time.sleep(1)
 
-    def _reload_cohost_gpu_models(self, wait: bool = False) -> None:
+    def _reload_cohost_gpu_models(self, wait: bool = False, expected_gen: int | None = None) -> None:
         """Reload any co-host Ollama model(s) we unloaded when returning to STANDBY."""
         if not self.cohost_ollama_url or not self.cohost_reload_on_standby:
             return
@@ -282,43 +366,52 @@ class FailoverController:
         def _do_reload() -> None:
             # Brief pause so ollama-k1 fully releases Vulkan memory before co-host reloads
             time.sleep(2)
-            # If co-host Ollama (:11435) is intentionally offline/stopped, clear stale handoff state gracefully
-            cohost_up, _ = http_json(f"{self.cohost_ollama_url}/api/tags", timeout=3)
-            if not cohost_up:
-                print(
-                    f"[watchdog] GPU handoff: co-host {self.cohost_ollama_url} is offline — clearing stale handoff state.",
-                    flush=True,
-                )
-                with self.lock:
-                    self.cohost_unloaded_models = []
-                self._save_cohost_state([])
-                self.write_status_file()
-                return
-            reloaded_all = True
-            for m in models:
-                name = str(m.get("name") or "").strip()
-                if not name:
-                    continue
-                payload: dict[str, Any] = {
-                    "model": name,
-                    "prompt": "",
-                    "keep_alive": m.get("keep_alive", -1),
-                }
-                ctx_len = int(m.get("context_length") or 0)
-                if ctx_len > 0:
-                    payload["options"] = {"num_ctx": ctx_len}
-                print(f"[watchdog] GPU handoff: reloading co-host model '{name}' into {self.cohost_ollama_url}...", flush=True)
-                ok, err = http_json(f"{self.cohost_ollama_url}/api/generate", payload, timeout=120)
-                if ok:
-                    print(f"[watchdog] GPU handoff: restored '{name}' on {self.cohost_ollama_url}", flush=True)
-                else:
-                    reloaded_all = False
-                    print(f"[watchdog] WARNING: failed to reload co-host model '{name}': {err}", flush=True)
-            if reloaded_all:
-                with self.lock:
-                    self.cohost_unloaded_models = []
-                self._save_cohost_state([])
-                self.write_status_file()
+            with self._gpu_lock:
+                if expected_gen is not None and self._gpu_gen != expected_gen:
+                    print("[watchdog] GPU handoff: cancelled stale co-host reload (newer transition occurred).", flush=True)
+                    return
+                if unit_is_active(UNIT_BACKEND) or unit_is_active(UNIT_OLLAMA):
+                    print("[watchdog] GPU handoff: skipping co-host reload because Heeler failover is active.", flush=True)
+                    return
+                # If co-host Ollama (:11435) is intentionally offline/stopped, clear stale handoff state gracefully
+                cohost_up, _ = http_json(f"{self.cohost_ollama_url}/api/tags", timeout=3)
+                if not cohost_up:
+                    print(
+                        f"[watchdog] GPU handoff: co-host {self.cohost_ollama_url} is offline — clearing stale handoff state.",
+                        flush=True,
+                    )
+                    with self.lock:
+                        self.cohost_unloaded_models = []
+                    self._save_cohost_state([])
+                    self.write_status_file()
+                    return
+                reloaded_all = True
+                for m in models:
+                    if expected_gen is not None and self._gpu_gen != expected_gen:
+                        return
+                    name = str(m.get("name") or "").strip()
+                    if not name:
+                        continue
+                    payload: dict[str, Any] = {
+                        "model": name,
+                        "prompt": "",
+                        "keep_alive": m.get("keep_alive", -1),
+                    }
+                    ctx_len = int(m.get("context_length") or 0)
+                    if ctx_len > 0:
+                        payload["options"] = {"num_ctx": ctx_len}
+                    print(f"[watchdog] GPU handoff: reloading co-host model '{name}' into {self.cohost_ollama_url}...", flush=True)
+                    ok, err = http_json(f"{self.cohost_ollama_url}/api/generate", payload, timeout=120)
+                    if ok:
+                        print(f"[watchdog] GPU handoff: restored '{name}' on {self.cohost_ollama_url}", flush=True)
+                    else:
+                        reloaded_all = False
+                        print(f"[watchdog] WARNING: failed to reload co-host model '{name}': {err}", flush=True)
+                if reloaded_all:
+                    with self.lock:
+                        self.cohost_unloaded_models = []
+                    self._save_cohost_state([])
+                    self.write_status_file()
 
         if wait:
             _do_reload()
@@ -352,7 +445,9 @@ class FailoverController:
         else:
             print(f"[watchdog] WARNING: LLM pre-warm failed for '{self.warm_llm_model}': {err}", flush=True)
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, refresh_services: bool = False) -> dict[str, Any]:
+        if refresh_services:
+            self.refresh_services_cache()
         with self.lock:
             return {
                 "node": "heeler-k1-failover",
@@ -373,17 +468,11 @@ class FailoverController:
                 "cohost_gpu_handed_off": bool(self.cohost_unloaded_models),
                 "cohost_unloaded_models": [m.get("name") for m in self.cohost_unloaded_models],
                 "keep_tunnel_always_on": self.keep_tunnel_always_on,
-                "services": {
-                    "ollama": unit_is_active(UNIT_OLLAMA),
-                    "backend": unit_is_active(UNIT_BACKEND),
-                    "tunnel": unit_is_active(UNIT_TUNNEL),
-                    "monitor": unit_is_active("heeler-ai-monitor-k1.service"),
-                    "fb_poster_timer": unit_is_active(UNIT_FB_TIMER),
-                },
+                "services": dict(self._cached_services),
             }
 
     def write_status_file(self) -> None:
-        snap = self.snapshot()
+        snap = self.snapshot(refresh_services=False)
         self.status_file.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=str(self.status_file.parent), prefix=".failover_status.")
         try:
@@ -399,50 +488,75 @@ class FailoverController:
                 pass
             raise
 
-    def activate_failover(self, reason: str, immediate_fb: bool = False) -> None:
-        print(f"[watchdog] ACTIVATING K1 FAILOVER ({reason})", flush=True)
-        # Release co-hosted Home Assistant/Cortana GPU model (e.g. gemma4:26b on :11435) BEFORE loading Heeler 7B
-        # so the Radeon 680M + 40 GB RAM never OOM during a blackout (Home Assistant containers stay 100% online!)
-        self._unload_cohost_gpu_models()
-        warm_thread: threading.Thread | None = None
-        if unit_exists(UNIT_OLLAMA):
-            run_systemctl("start", UNIT_OLLAMA)
-            warm_thread = threading.Thread(target=self._prewarm_heeler_llm, daemon=True)
-            warm_thread.start()
-        if unit_exists(UNIT_BACKEND):
-            run_systemctl("start", UNIT_BACKEND)
-        # Wait briefly (up to 15s) for local Rust API to answer before opening public tunnel
-        for _ in range(15):
-            ok_local, _, _ = http_check("http://127.0.0.1:8000/api/health", timeout=2)
-            if ok_local:
-                break
-            time.sleep(1)
-        if warm_thread is not None:
-            warm_thread.join(timeout=12.0)
-        if unit_exists(UNIT_TUNNEL) and (CONF_DIR / "cloudflared-failover.env").exists():
-            run_systemctl("start", UNIT_TUNNEL)
-        # Delay starting K1 FB poster during automatic failover (default 5 min) so brief primary tunnel flaps
-        # never cause duplicate Facebook posts while primary is still online.
-        if (
-            self.enable_fb
-            and (immediate_fb or self.fb_failover_delay_sec <= 0)
-            and unit_exists(UNIT_FB_TIMER)
-            and FB_ENV_FILE.exists()
-        ):
-            run_systemctl("start", UNIT_FB_TIMER)
-        elif self.enable_fb and unit_exists(UNIT_FB_TIMER) and FB_ENV_FILE.exists():
-            print(
-                f"[watchdog] Deferring K1 Facebook poster for {self.fb_failover_delay_sec}s to prevent split-brain posts on short tunnel flaps.",
-                flush=True,
-            )
-        now = utc_now_iso()
-        with self.lock:
-            self.mode = "FAILOVER_ACTIVE"
-            self.failover_since_utc = self.failover_since_utc or now
-            self.failover_started_mono = self.failover_started_mono or time.monotonic()
-            self.last_transition_utc = now
-        self.write_status_file()
-        print("[watchdog] K1 FAILOVER ACTIVE — serving backup-k1-ai via failover.heelerwn.com", flush=True)
+    def activate_failover(
+        self,
+        reason: str,
+        immediate_fb: bool = False,
+        set_manual_override: bool = False,
+    ) -> bool:
+        with self._transition_flock():
+            print(f"[watchdog] ACTIVATING K1 FAILOVER ({reason})", flush=True)
+            # Serialize GPU handoff & cancel any in-flight co-host standby reload
+            with self._gpu_lock:
+                self._gpu_gen += 1
+                self._unload_cohost_gpu_models()
+                if unit_exists(UNIT_OLLAMA):
+                    if not run_systemctl("start", UNIT_OLLAMA):
+                        print(f"[watchdog] WARNING: failed to start {UNIT_OLLAMA}", flush=True)
+                    else:
+                        # Pre-warm Radeon 680M LLM BEFORE starting :8000 so live traffic never hits cold VRAM
+                        # under KEEP_TUNNEL_ALWAYS_ON=1 (typically takes ~3.5s)
+                        self._prewarm_heeler_llm()
+            backend_started = True
+            if unit_exists(UNIT_BACKEND):
+                backend_started = run_systemctl("start", UNIT_BACKEND)
+                if not backend_started:
+                    print(f"[watchdog] ERROR: failed to start {UNIT_BACKEND}", flush=True)
+            # Wait briefly (up to 15s) for local Rust API to answer before opening public tunnel
+            health_ok = False
+            for _ in range(15):
+                ok_local, _, _ = http_check("http://127.0.0.1:8000/api/health", timeout=2)
+                if ok_local:
+                    health_ok = True
+                    break
+                time.sleep(1)
+            if unit_exists(UNIT_TUNNEL) and (CONF_DIR / "cloudflared-failover.env").exists():
+                if not run_systemctl("start", UNIT_TUNNEL):
+                    print(f"[watchdog] WARNING: failed to start {UNIT_TUNNEL}", flush=True)
+            # Delay starting K1 FB poster during automatic failover (default 5 min) so brief primary tunnel flaps
+            # never cause duplicate Facebook posts while primary is still online.
+            if (
+                backend_started
+                and self.enable_fb
+                and (immediate_fb or self.fb_failover_delay_sec <= 0)
+                and unit_exists(UNIT_FB_TIMER)
+                and FB_ENV_FILE.exists()
+            ):
+                run_systemctl("start", UNIT_FB_TIMER)
+            elif backend_started and self.enable_fb and unit_exists(UNIT_FB_TIMER) and FB_ENV_FILE.exists():
+                print(
+                    f"[watchdog] Deferring K1 Facebook poster for {self.fb_failover_delay_sec}s to prevent split-brain posts on short tunnel flaps.",
+                    flush=True,
+                )
+            svcs = self.refresh_services_cache()
+            is_live = bool(svcs["backend"] or health_ok)
+            now = utc_now_iso()
+            if set_manual_override and is_live:
+                self._save_manual_override("failover")
+            with self.lock:
+                self.mode = "FAILOVER_ACTIVE" if is_live else "STANDBY"
+                if set_manual_override and is_live:
+                    self.manual_override = "failover"
+                if is_live:
+                    self.failover_since_utc = self.failover_since_utc or now
+                    self.failover_started_mono = self.failover_started_mono or time.monotonic()
+                self.last_transition_utc = now
+            self.write_status_file()
+            if is_live:
+                print("[watchdog] K1 FAILOVER ACTIVE — serving backup-k1-ai via failover.heelerwn.com", flush=True)
+            else:
+                print("[watchdog] ERROR: K1 failover activation failed — backend did not become active!", flush=True)
+            return is_live
 
     def _maybe_enable_deferred_fb_poster(self) -> None:
         if not self.enable_fb or not unit_exists(UNIT_FB_TIMER) or not FB_ENV_FILE.exists():
@@ -450,7 +564,12 @@ class FailoverController:
         with self.lock:
             is_active = self.mode == "FAILOVER_ACTIVE"
             started = self.failover_started_mono
-        if not is_active or started is None:
+            primary_ok = self.primary_healthy
+            manual_fo = self.manual_override == "failover"
+        # Never start K1 FB timer if Primary is already responding (unless explicitly pinned to manual failover)
+        if not is_active or started is None or (primary_ok and not manual_fo):
+            return
+        if not unit_is_active(UNIT_BACKEND):
             return
         if (time.monotonic() - started) >= self.fb_failover_delay_sec and not unit_is_active(UNIT_FB_TIMER):
             print(
@@ -459,37 +578,88 @@ class FailoverController:
             )
             run_systemctl("start", UNIT_FB_TIMER)
 
-    def return_to_standby(self, reason: str, wait_cohost_reload: bool = False) -> None:
-        print(f"[watchdog] RETURNING K1 TO STANDBY ({reason})", flush=True)
-        # Stop Facebook poster FIRST so there is zero overlap with Primary
-        if unit_exists(UNIT_FB_TIMER):
-            run_systemctl("stop", UNIT_FB_TIMER)
-        if unit_exists(UNIT_FB_SERVICE):
-            run_systemctl("stop", UNIT_FB_SERVICE)
-        if unit_exists(UNIT_TUNNEL) and not self.keep_tunnel_always_on:
-            run_systemctl("stop", UNIT_TUNNEL)
-        if unit_exists(UNIT_BACKEND):
-            run_systemctl("stop", UNIT_BACKEND)
-        if unit_exists(UNIT_OLLAMA):
-            run_systemctl("stop", UNIT_OLLAMA)
-        now = utc_now_iso()
+    def return_to_standby(
+        self,
+        reason: str,
+        wait_cohost_reload: bool = False,
+        clear_manual_override: bool = False,
+    ) -> bool:
+        reload_gen: int | None = None
+        with self._transition_flock():
+            print(f"[watchdog] RETURNING K1 TO STANDBY ({reason})", flush=True)
+            # Stop Facebook poster FIRST so there is zero overlap with Primary
+            if unit_exists(UNIT_FB_TIMER):
+                run_systemctl("stop", UNIT_FB_TIMER)
+            if unit_exists(UNIT_FB_SERVICE):
+                run_systemctl("stop", UNIT_FB_SERVICE)
+            if unit_exists(UNIT_TUNNEL) and not self.keep_tunnel_always_on:
+                run_systemctl("stop", UNIT_TUNNEL)
+            if unit_exists(UNIT_BACKEND):
+                if not run_systemctl("stop", UNIT_BACKEND):
+                    print(f"[watchdog] WARNING: failed to stop {UNIT_BACKEND}", flush=True)
+            if unit_exists(UNIT_OLLAMA):
+                if not run_systemctl("stop", UNIT_OLLAMA):
+                    print(f"[watchdog] WARNING: failed to stop {UNIT_OLLAMA}", flush=True)
+            with self._gpu_lock:
+                self._gpu_gen += 1
+                reload_gen = self._gpu_gen
+            svcs = self.refresh_services_cache()
+            stopped_ok = not svcs["backend"]
+            now = utc_now_iso()
+            if clear_manual_override:
+                self._save_manual_override(None)
+            with self.lock:
+                self.mode = "STANDBY" if stopped_ok else "FAILOVER_ACTIVE"
+                if clear_manual_override:
+                    self.manual_override = None
+                if stopped_ok:
+                    self.failover_since_utc = None
+                    self.failover_started_mono = None
+                self.last_transition_utc = now
+            self.write_status_file()
+            if stopped_ok:
+                if self.keep_tunnel_always_on:
+                    print(
+                        "[watchdog] K1 STANDBY RESTORED — Weather/Ollama stopped (0% GPU/API usage; tunnel kept up for instant monitor failover)",
+                        flush=True,
+                    )
+                else:
+                    print("[watchdog] K1 STANDBY RESTORED — Heeler services stopped (0% GPU/API usage)", flush=True)
+        if stopped_ok:
+            self._reload_cohost_gpu_models(wait=wait_cohost_reload, expected_gen=reload_gen)
+        return stopped_ok
+
+    def _reconcile_external_state(self) -> None:
+        """Reconcile in-memory daemon state with live systemd units & persisted CLI overrides."""
+        svcs = self.refresh_services_cache()
+        persisted_override = self._load_manual_override()
+        actual_active = svcs["backend"]
         with self.lock:
-            self.mode = "STANDBY"
-            self.failover_since_utc = None
-            self.failover_started_mono = None
-            self.last_transition_utc = now
-        self.write_status_file()
-        if self.keep_tunnel_always_on:
-            print(
-                "[watchdog] K1 STANDBY RESTORED — Weather/Ollama stopped (0% GPU/API usage; tunnel kept up for instant monitor failover)",
-                flush=True,
-            )
-        else:
-            print("[watchdog] K1 STANDBY RESTORED — Heeler services stopped (0% GPU/API usage)", flush=True)
-        self._reload_cohost_gpu_models(wait=wait_cohost_reload)
+            self.manual_override = persisted_override
+            if actual_active and self.mode != "FAILOVER_ACTIVE":
+                print("[watchdog] Reconciled state: backend is active externally -> FAILOVER_ACTIVE", flush=True)
+                self.mode = "FAILOVER_ACTIVE"
+                self.failover_since_utc = self.failover_since_utc or utc_now_iso()
+                self.failover_started_mono = self.failover_started_mono or time.monotonic()
+            elif not actual_active and self.mode == "FAILOVER_ACTIVE":
+                print("[watchdog] Reconciled state: backend stopped externally -> STANDBY", flush=True)
+                self.mode = "STANDBY"
+                self.failover_since_utc = None
+                self.failover_started_mono = None
+        # Ensure standby tunnel stays up when KEEP_TUNNEL_ALWAYS_ON=1
+        if (
+            self.keep_tunnel_always_on
+            and not svcs["tunnel"]
+            and unit_exists(UNIT_TUNNEL)
+            and (CONF_DIR / "cloudflared-failover.env").exists()
+        ):
+            print("[watchdog] Standby tunnel inactive with KEEP_TUNNEL_ALWAYS_ON=1 — starting tunnel.", flush=True)
+            if run_systemctl("start", UNIT_TUNNEL):
+                self.refresh_services_cache()
 
     def check_once(self) -> None:
         now = utc_now_iso()
+        self._reconcile_external_state()
         if not self.origin_secret:
             # Fail-safe: never trigger a split-brain failover if local origin-secret.env is missing!
             with self.lock:
@@ -506,7 +676,7 @@ class FailoverController:
             "X-Heeler-Origin-Secret": self.origin_secret,
         }
 
-        ok, code, detail = http_check(self.primary_url, headers=hdrs, timeout=10)
+        ok, code, detail = http_check(self.primary_url, headers=hdrs, timeout=10, follow_redirects=False)
         auth_mismatch = False
         primary_ok = False
         err_msg = ""
@@ -534,6 +704,7 @@ class FailoverController:
 
         trigger_failover = False
         trigger_failback = False
+        stop_fb_immediately = False
         with self.lock:
             self.last_check_utc = now
             self.last_primary_http = code
@@ -549,6 +720,9 @@ class FailoverController:
                 self.consecutive_fails = 0
                 self.consecutive_ok += 1
                 if self.mode == "FAILOVER_ACTIVE" and self.manual_override != "failover":
+                    # Stop K1 FB poster on the VERY FIRST healthy Primary probe to eliminate split-brain posting!
+                    if self.consecutive_ok >= 1 and self._cached_services.get("fb_poster_timer"):
+                        stop_fb_immediately = True
                     if self.consecutive_ok >= self.failback_after:
                         trigger_failback = True
             else:
@@ -562,12 +736,21 @@ class FailoverController:
                     # Local WAN/ISP is down; do not falsely spin up weather workers until WAN recovers
                     self.last_primary_error = f"Local WAN offline ({err_msg})"
 
+        if stop_fb_immediately and not trigger_failback:
+            print("[watchdog] Primary answered healthy — stopping K1 Facebook poster immediately to prevent split-brain posts.", flush=True)
+            if unit_exists(UNIT_FB_TIMER):
+                run_systemctl("stop", UNIT_FB_TIMER)
+            if unit_exists(UNIT_FB_SERVICE):
+                run_systemctl("stop", UNIT_FB_SERVICE)
+            self.refresh_services_cache()
+
         if trigger_failover:
             self.activate_failover(f"primary failed {self.failover_after} consecutive checks: {err_msg}")
         elif trigger_failback:
-            self.return_to_standby(f"primary healthy for {self.failback_after} consecutive checks")
+            self.return_to_standby(f"primary healthy for {self.failback_after} consecutive checks", clear_manual_override=True)
         else:
             self._maybe_enable_deferred_fb_poster()
+            self.refresh_services_cache()
             self.write_status_file()
 
 
@@ -639,17 +822,36 @@ def main() -> int:
     ctrl = FailoverController(cfg, origin_secret)
 
     if args.status:
-        print(json.dumps(ctrl.snapshot(), indent=2))
+        # Query live running daemon over loopback first so --status reports real probe counters
+        if ctrl.status_port > 0:
+            ok_live, live_data = http_json(f"http://{ctrl.status_bind}:{ctrl.status_port}/status", timeout=2)
+            if ok_live and isinstance(live_data, dict):
+                print(json.dumps(live_data, indent=2))
+                return 0
+        if ctrl.status_file.exists():
+            try:
+                disk_data = json.loads(ctrl.status_file.read_text(encoding="utf-8"))
+                if isinstance(disk_data, dict):
+                    disk_data["services"] = ctrl._probe_services()
+                    print(json.dumps(disk_data, indent=2))
+                    return 0
+            except Exception:
+                pass
+        print(json.dumps(ctrl.snapshot(refresh_services=True), indent=2))
         return 0
     if args.force_failover:
-        ctrl.activate_failover("manual --force-failover")
-        return 0
+        ok_fo = ctrl.activate_failover("manual --force-failover", set_manual_override=True)
+        return 0 if ok_fo else 1
     if args.force_standby:
-        ctrl.return_to_standby("manual --force-standby", wait_cohost_reload=True)
-        return 0
+        ok_sb = ctrl.return_to_standby(
+            "manual --force-standby",
+            wait_cohost_reload=True,
+            clear_manual_override=True,
+        )
+        return 0 if ok_sb else 1
     if args.once:
         ctrl.check_once()
-        print(json.dumps(ctrl.snapshot(), indent=2))
+        print(json.dumps(ctrl.snapshot(refresh_services=False), indent=2))
         return 0
 
     stop_event = threading.Event()

@@ -137,7 +137,13 @@ function derivePrecipOutlookFallback(
     win.find((h) => /snow/i.test(h.precip_type))?.precip_type ||
     (hasStorm ? 'Thunderstorms' : win[0].precip_type || today.precip_type || 'Rain');
   const isOngoing = startIdx === 0;
-  const arrivalLabel = isOngoing ? 'Ongoing now' : `Around ${hourly[startIdx].hour_label}`;
+  const startIso = hourly[startIdx].time_iso || '';
+  const isNextDay = Boolean(today.date && startIso && !startIso.startsWith(today.date));
+  const startHrMatch = startIso.match(/T(\d{2}):/);
+  const startHrNum = startHrMatch ? Number(startHrMatch[1]) : 12;
+  const arrivalSuffix = isNextDay && startHrNum >= 6 ? ' tomorrow' : '';
+  const arrivalTimeText = `${hourly[startIdx].hour_label}${arrivalSuffix}`;
+  const arrivalLabel = isOngoing ? 'Ongoing now' : `Around ${arrivalTimeText}`;
   const endLabel = endIdx + 1 < hourly.length ? hourly[endIdx + 1].hour_label : null;
   const kind = formatIntensityType(intensity, ptype);
   const summaryLine = isOngoing
@@ -145,8 +151,8 @@ function derivePrecipOutlookFallback(
       ? `${kind} · Ongoing now (ends ~${endLabel})`
       : `${kind} · Ongoing now`
     : endLabel
-    ? `${kind} · Arrives ~${hourly[startIdx].hour_label} (ends ~${endLabel})`
-    : `${kind} · Arrives ~${hourly[startIdx].hour_label}`;
+    ? `${kind} · Arrives ~${arrivalTimeText} (ends ~${endLabel})`
+    : `${kind} · Arrives ~${arrivalTimeText}`;
   return {
     precip_type: ptype,
     intensity,
@@ -722,7 +728,7 @@ export function HomePage({
                       <button
                         type="button"
                         onClick={() => setShowObsTip((v) => !v)}
-                        title="Live ground-truth sensor sources informing current temperature & conditions. Click for quality-control details."
+                        title="Live ground-truth sensor sources informing current temperature & conditions. Select for quality-control details."
                         className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#6d665b] dark:text-[#a6a095] hover:text-[#2c6e91] dark:hover:text-[#82b8d9] transition cursor-pointer text-left"
                       >
                         {current.observation_station.includes('(QC)') ? (

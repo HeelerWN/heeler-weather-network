@@ -355,6 +355,7 @@ def load_state() -> dict[str, Any]:
         "last_longrange_ts": 0,
         "last_longrange_snow_pct": 0,
         "last_space_ts": 0,
+        "last_aurora_ts": 0,
         "last_space_aurora_g": 0,
         "posted_space_events": {},
         "posted_alert_ids": {},
@@ -553,10 +554,18 @@ def call_local_meteorologist_ai(
     max_tokens: int = 440,
     post_kind: str = "",
 ) -> str | None:
-    targets = [
+    targets: list[tuple[str, str, int]] = []
+    seen_targets: set[tuple[str, str]] = set()
+    for base_u, mdl, to_s in (
         (OLLAMA_PRIMARY, PRIMARY_MODEL, 45),
         (OLLAMA_SURGE, SURGE_MODEL, 35),
-    ]
+    ):
+        base_clean = (base_u or "").strip().rstrip("/")
+        mdl_clean = (mdl or "").strip()
+        if not base_clean or not mdl_clean or (base_clean, mdl_clean) in seen_targets:
+            continue
+        seen_targets.add((base_clean, mdl_clean))
+        targets.append((base_clean, mdl_clean, to_s))
     # Keep life-safety alerts tight & deterministic; allow natural phrasing variety on routine forecasts
     if post_kind == "alert":
         base_temp = 0.12
@@ -590,7 +599,7 @@ def call_local_meteorologist_ai(
 
     for base, model, timeout in targets:
         attempt_prompt = enriched_prompt
-        for attempt in range(2 if recent_openings else 1):
+        for attempt in range(2 if (recent_openings or post_kind == "morning") else 1):
             temp = min(0.60, base_temp + (0.20 * attempt))
             payload = json.dumps(
                 {
@@ -6329,6 +6338,7 @@ def _last_non_alert_post_ts(state: dict[str, Any]) -> float:
 def evaluate_severe_candidate() -> tuple[int, str, dict[str, Any], bool, str] | None:
     """Returns (rank, signature, payload, is_extended, mode_label) if severe threshold is met."""
     best: tuple[int, str, dict[str, Any], bool, str] | None = None
+    best_key: tuple[int, int, int] | None = None
     for day in (1, 2, 3):
         try:
             s = http_get_json(f"{API_BASE}/api/severe?day={day}", 25)
@@ -6358,7 +6368,9 @@ def evaluate_severe_candidate() -> tuple[int, str, dict[str, Any], bool, str] | 
             # Keep raw SPC rank distinguishable from Heeler-only triggers so Official SPC Slight (0/1 -> 2) upgrades ALWAYS fire!
             score = max(max_rank, 1)
             sig = f"day{day}:spc{max_rank}:tor{max_tor}:wh{max_wh}"
-            if best is None or (score, max_hlr_lvl) > (best[0], 0):
+            cand_key = (score, max_hlr_lvl, -day)
+            if best_key is None or cand_key > best_key:
+                best_key = cand_key
                 best = (score, sig, s, False, f"Day {day}")
 
     if best is not None:
@@ -6399,6 +6411,7 @@ def build_severe_post(
     rank, sig, payload, is_ext, mode_label = cand
     now_ct = dt.datetime.now(CT)
     if is_ext:
+        sig = compute_severe_coarse_sig(cand)
         headline = f"Arkansas Extended Severe Watch — {mode_label}"
         clean_summary = sanitize_public_weather_text(str(payload.get("summary") or ""))
         facts = (
@@ -7572,13 +7585,15 @@ def _compute_meteor_event_details(shower: dict[str, Any], today_ct: dt.date) -> 
     }
 
 
-def _fetch_ar_night_viewing_skies(target_date: dt.date) -> tuple[dict[str, dict[str, Any]], str]:
-    """Fetch 11-hub Arkansas sky conditions & overnight lows for `target_date` (for space event viewing map)."""
+def _fetch_ar_night_viewing_skies(target_date: dt.date) -> tuple[dict[str, dict[str, Any]], str, bool]:
+    """Fetch 11-hub Arkansas sky conditions & overnight lows for `target_date` (for space event viewing map).
+    Returns `(hub_skies, summary, is_tonight_fallback)` so preview posts beyond the 7-day window label the map honestly."""
     target_iso = target_date.isoformat()
     hub_skies: dict[str, dict[str, Any]] = {}
     clear_cnt = 0
     partly_cnt = 0
     cloudy_cnt = 0
+    matched_target_cnt = 0
 
     def _get(hid: str) -> dict[str, Any] | None:
         try:
@@ -7596,10 +7611,12 @@ def _fetch_ar_night_viewing_skies(target_date: dt.date) -> tuple[dict[str, dict[
             td = h.get("today") or {}
             if str(td.get("date") or "") == target_iso:
                 chosen = td
+                matched_target_cnt += 1
             else:
                 for d in h.get("daily") or []:
                     if str(d.get("date") or "") == target_iso:
                         chosen = d
+                        matched_target_cnt += 1
                         break
             if not chosen:
                 chosen = td if td else ((h.get("daily") or [{}])[0])
@@ -7638,7 +7655,8 @@ def _fetch_ar_night_viewing_skies(target_date: dt.date) -> tuple[dict[str, dict[
         summary = "Clouds or rain may limit viewing across much of Arkansas — watch for clearing breaks."
     else:
         summary = "Mixed clouds across Arkansas — check local sky breaks on heelerwn.com."
-    return hub_skies, summary
+    is_tonight_fallback = bool(hub_skies) and matched_target_cnt == 0 and target_date != dt.datetime.now(CT).date()
+    return hub_skies, summary, is_tonight_fallback
 
 
 def evaluate_space_event_candidate(
@@ -7671,12 +7689,14 @@ def evaluate_space_event_candidate(
         effective_g = max(g_lvl, f3_max_g)
 
         # Tier 1: Urgent G4/G5 Severe-Extreme Geomagnetic Storm (Arkansas aurora actually possible!)
+        # Track aurora cooldowns independently of routine meteor/supermoon posts, and decay prev_g after 36h.
+        last_aur_ts = float(state.get("last_aurora_ts") or 0)
+        elapsed_aur = now_ts - last_aur_ts
         if g_lvl >= 4 or kp_cur >= 7.5 or aur_lvl in ("likely", "overhead"):
             dedup_key = f"aurora:g{max(4, g_lvl)}:{today_ct.isoformat()}"
-            prev_g = int(state.get("last_space_aurora_g") or 0)
-            elapsed_sp = now_ts - float(state.get("last_space_ts") or 0)
+            prev_g = int(state.get("last_space_aurora_g") or 0) if elapsed_aur < 36 * 3600 else 0
             upgraded_g = g_lvl > prev_g and g_lvl >= 4
-            if force_preview or (7 <= hour <= 23 and (upgraded_g or (dedup_key not in posted and elapsed_sp >= 12 * 3600))):
+            if force_preview or (7 <= hour <= 23 and (upgraded_g or (dedup_key not in posted and elapsed_aur >= 12 * 3600))):
                 return {
                     "category": "aurora_urgent",
                     "urgent": True,
@@ -7692,11 +7712,10 @@ def evaluate_space_event_candidate(
                     "space_weather": sw,
                 }
 
-        # Tier 2: G3 Strong Geomagnetic Storm Watch / Forecast (48h cooldown, daytime/evening)
+        # Tier 2: G3 Strong Geomagnetic Storm Watch / Forecast (48h aurora cooldown, daytime/evening)
         if effective_g >= 3 or kp_3d >= 7.0:
             dedup_key = f"aurora:g3:{today_ct.strftime('%Y-W%W')}"
-            elapsed_sp = now_ts - float(state.get("last_space_ts") or 0)
-            if force_preview or (10 <= hour <= 20 and dedup_key not in posted and elapsed_sp >= 48 * 3600):
+            if force_preview or (10 <= hour <= 20 and dedup_key not in posted and elapsed_aur >= 48 * 3600):
                 return {
                     "category": "aurora_watch",
                     "urgent": False,
@@ -7721,13 +7740,13 @@ def evaluate_space_event_candidate(
                     "category": "solar_flare",
                     "urgent": False,
                     "dedup_key": dedup_key,
-                    "aurora_g": g_lvl,
+                    "aurora_g": 0,
                     "target_date": today_ct,
                     "badge_text": f"MAJOR SOLAR EVENT · NOAA {tag} ACTIVE",
                     "badge_color": (180, 83, 9),
                     "accent_color": (251, 191, 36),
                     "card_border": (217, 119, 6),
-                    "title": f"Strong Solar Activity ({sw.get('xray_class', tag)}) — NOAA {tag} Active",
+                    "title": f"Strong Solar Activity ({sw.get('xray_class') or tag}) — NOAA {tag} Active",
                     "subtitle": "Official NOAA SWPC Space Weather · HF Radio / GPS & CME Aurora Watch",
                     "space_weather": sw,
                 }
@@ -7797,7 +7816,7 @@ def evaluate_space_event_candidate(
     near_full = abs(((m_elong - 180.0 + 180.0) % 360.0) - 180.0) <= 9.0 and m_illum >= 98
     if near_full and m_dist_km <= 360_000.0:
         dedup_key = f"supermoon:{today_ct.strftime('%Y-%m')}"
-        if dedup_key not in posted and 12 * 60 <= mins <= 17 * 60 + 30:
+        if force_preview or (dedup_key not in posted and 12 * 60 <= mins <= 17 * 60 + 30):
             dist_mi = round(m_dist_km * 0.621371)
             return {
                 "category": "supermoon",
@@ -7842,6 +7861,7 @@ def render_space_event_graphic(
     hub_skies: dict[str, dict[str, Any]],
     sky_summary: str,
     out_path: Path,
+    sky_is_tonight_fallback: bool = False,
 ) -> Path:
     canvas = Image.new("RGBA", (1200, 750), (8, 12, 24, 255))
     badge_color = tuple(cand["badge_color"])
@@ -7901,7 +7921,11 @@ def render_space_event_graphic(
     # Bottom-left map legend tag
     f_tag = load_font(12, bold=True)
     t_date = cand["target_date"].strftime("%b %-d")
-    tag_txt = f"Arkansas Viewing Skies & Overnight Lows ({t_date})"
+    tag_txt = (
+        f"Arkansas Skies Tonight (Preview · Event {t_date})"
+        if sky_is_tonight_fallback
+        else f"Arkansas Viewing Skies & Overnight Lows ({t_date})"
+    )
     tb = od.textbbox((0, 0), tag_txt, font=f_tag)
     od.rounded_rectangle((46, 656, 46 + (tb[2] - tb[0]) + 22, 682), radius=8, fill=(10, 16, 28, 232), outline=(*accent, 210), width=1)
     od.text((57, 662), tag_txt, fill=(*accent, 255), font=f_tag)
@@ -7934,17 +7958,22 @@ def render_space_event_graphic(
 
         # Rate box (Active shows BOTH Current Tonight + Expected Peak; Non-active shows Expected Peak)
         d.rounded_rectangle((794, y, 1148, y + 106), radius=12, fill=(20, 31, 56), outline=(56, 189, 248), width=1)
+        f_lbl = load_font(11, bold=True)
+        f_r20 = load_font(20, bold=True)
+        f_r17 = load_font(17, bold=True)
+        f_r24 = load_font(24, bold=True)
+        f_r12 = load_font(12, bold=False)
         if md["is_active"] and md["current_rate_ar"]:
             lbl_cur = "CURRENT (PEAK TONIGHT)" if md["days_until_peak"] == 0 else "CURRENT APPROX. RATE (TONIGHT)"
-            d.text((810, y + 10), lbl_cur, fill=(125, 211, 252), font=load_font(11, bold=True))
-            d.text((810, y + 26), md["current_rate_ar"], fill=(255, 255, 255), font=load_font(20, bold=True))
+            d.text((810, y + 10), fit_single_line(d, lbl_cur, f_lbl, 326), fill=(125, 211, 252), font=f_lbl)
+            d.text((810, y + 26), fit_single_line(d, md["current_rate_ar"], f_r20, 326), fill=(255, 255, 255), font=f_r20)
             d.line((810, y + 56, 1132, y + 56), fill=(44, 62, 96), width=1)
-            d.text((810, y + 63), f"EXPECTED PEAK RATE ({md['peak_date_label'].upper()})", fill=(165, 180, 252), font=load_font(11, bold=True))
-            d.text((810, y + 79), md["peak_rate_ar"], fill=(250, 204, 21), font=load_font(17, bold=True))
+            d.text((810, y + 63), fit_single_line(d, f"EXPECTED PEAK RATE ({md['peak_date_label'].upper()})", f_lbl, 326), fill=(165, 180, 252), font=f_lbl)
+            d.text((810, y + 79), fit_single_line(d, md["peak_rate_ar"], f_r17, 326), fill=(250, 204, 21), font=f_r17)
         else:
-            d.text((810, y + 14), f"EXPECTED PEAK IN ARKANSAS ({md['peak_date_label'].upper()})", fill=(165, 180, 252), font=load_font(11, bold=True))
-            d.text((810, y + 36), md["peak_rate_ar"], fill=(250, 204, 21), font=load_font(24, bold=True))
-            d.text((810, y + 74), f"Speed: ~{round(sh['speed_kms'] * 2236.936 / 1000):,}k mph · {sh['parent']}", fill=(148, 163, 184), font=load_font(12, bold=False))
+            d.text((810, y + 14), fit_single_line(d, f"EXPECTED PEAK IN ARKANSAS ({md['peak_date_label'].upper()})", f_lbl, 326), fill=(165, 180, 252), font=f_lbl)
+            d.text((810, y + 36), fit_single_line(d, md["peak_rate_ar"], f_r24, 326), fill=(250, 204, 21), font=f_r24)
+            d.text((810, y + 74), fit_single_line(d, f"Speed: ~{round(sh['speed_kms'] * 2236.936 / 1000):,}k mph · {sh['parent']}", f_r12, 326), fill=(148, 163, 184), font=f_r12)
         y += 120
 
         rows = [
@@ -7966,8 +7995,9 @@ def render_space_event_graphic(
         d.text((796, y), "OFFICIAL NOAA SWPC TELEMETRY", fill=accent, font=f_sec)
         y += 26
         d.rounded_rectangle((794, y, 1148, y + 100), radius=12, fill=(18, 34, 44), outline=card_border, width=1)
-        d.text((810, y + 10), f"G{g_sc.get('level', 0)} {g_sc.get('label', 'Quiet')} · R{r_sc.get('level', 0)} · S{s_sc.get('level', 0)}", fill=accent, font=load_font(20, bold=True))
-        d.text((810, y + 40), f"Live Kp: {float(sw.get('kp_current') or 0):.1f}  |  3-Day Peak Kp: {float(sw.get('kp_3day_max') or 0):.1f}", fill=(255, 255, 255), font=f_med)
+        f_sw20 = load_font(20, bold=True)
+        d.text((810, y + 10), fit_single_line(d, f"G{g_sc.get('level', 0)} {g_sc.get('label', 'Quiet')} · R{r_sc.get('level', 0)} · S{s_sc.get('level', 0)}", f_sw20, 326), fill=accent, font=f_sw20)
+        d.text((810, y + 40), fit_single_line(d, f"Live Kp: {float(sw.get('kp_current') or 0):.1f}  |  3-Day Peak Kp: {float(sw.get('kp_3day_max') or 0):.1f}", f_med, 326), fill=(255, 255, 255), font=f_med)
         bz = sw.get("solar_wind_bz_nt")
         spd = sw.get("solar_wind_speed_kms")
         sw_line = f"Solar Wind: {round(spd)} km/s" if spd else "Solar Wind: Monitoring"
@@ -8045,7 +8075,12 @@ def build_space_event_post(
     if cand is None:
         return None
 
-    hub_skies, sky_summary = _fetch_ar_night_viewing_skies(cand["target_date"])
+    hub_skies, sky_summary, sky_is_tonight_fallback = _fetch_ar_night_viewing_skies(cand["target_date"])
+    sky_date_lbl = (
+        "Tonight (Preview — event date beyond 7-day forecast)"
+        if sky_is_tonight_fallback
+        else cand["target_date"].strftime("%b %-d")
+    )
     cat = cand["category"]
     sky_examples = []
     for hid, lbl in [("fayetteville-ar", "Northwest AR"), ("little-rock-ar", "Central AR"), ("jonesboro-ar", "Northeast AR"), ("el-dorado-ar", "South AR")]:
@@ -8058,11 +8093,16 @@ def build_space_event_post(
         md = cand["meteor"]
         sh = md["shower"]
         d_pk = md["days_until_peak"]
-        timing_note = (
-            f"PEAK NIGHT IS TONIGHT ({md['peak_date_label']})!"
-            if d_pk == 0
-            else f"2-DAY HEADS-UP: Peak night is in {d_pk} nights ({md['peak_date_label']})."
-        )
+        if d_pk == 0:
+            timing_note = f"PEAK NIGHT IS TONIGHT ({md['peak_date_label']})!"
+        elif d_pk == 1:
+            timing_note = f"1-DAY HEADS-UP: Peak night is tomorrow night ({md['peak_date_label']})."
+        elif d_pk == 2:
+            timing_note = f"2-DAY HEADS-UP: Peak night is in 2 nights ({md['peak_date_label']})."
+        elif d_pk > 2:
+            timing_note = f"UPCOMING SHOWER: Peak night is in {d_pk} nights ({md['peak_date_label']})."
+        else:
+            timing_note = f"ACTIVE NOW: {abs(d_pk)} night(s) past peak ({md['peak_date_label']}); meteors still visible."
         rate_line = (
             f"Current Approximate Rate Tonight: {md['current_rate_ar']} | Expected Peak Rate in Arkansas ({md['peak_date_label']}): {md['peak_rate_ar']}"
             if md["is_active"] and md["current_rate_ar"]
@@ -8075,7 +8115,7 @@ def build_space_event_post(
             f"Best Arkansas Viewing Window: {sh['best_window_ct']}\n"
             f"Where to Look: {sh['direction']}\n"
             f"Moonlight: {md['moon_label']}\n"
-            f"Arkansas Sky Forecast ({cand['target_date'].strftime('%b %-d')}): {sky_summary} | {' ; '.join(sky_examples)}\n"
+            f"Arkansas Sky Forecast ({sky_date_lbl}): {sky_summary} | {' ; '.join(sky_examples)}\n"
             f"Viewing Tip: {sh['tip']}\n"
             "Required link at end: https://heelerwn.com/space-weather"
         )
@@ -8150,7 +8190,13 @@ def build_space_event_post(
     elif "heelerwn.com" not in ai_text:
         ai_text += "\n\nInteractive Arkansas Star Dome & Space Weather: https://heelerwn.com/space-weather"
 
-    img_path = render_space_event_graphic(cand, hub_skies, sky_summary, PREVIEW_DIR / "fb_space_latest.png")
+    img_path = render_space_event_graphic(
+        cand,
+        hub_skies,
+        sky_summary,
+        PREVIEW_DIR / "fb_space_latest.png",
+        sky_is_tonight_fallback=sky_is_tonight_fallback,
+    )
     return ai_text, img_path, cand
 
 
@@ -8169,6 +8215,96 @@ def fb_verify_token(page_id: str, token: str, version: str = "v22.0") -> dict[st
     )
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.loads(r.read().decode("utf-8"))
+
+
+def _reconcile_recent_page_posts(cfg: dict[str, str], state: dict[str, Any], now_ct: dt.datetime, now_ts: float) -> None:
+    """Sync recent Facebook Page posts published by a peer node (e.g. K1 failover) so Primary/K1 never double-post after failback."""
+    last_sync = float(state.get("last_graph_reconcile_ts") or 0)
+    if (now_ts - last_sync) < 30 * 60:
+        return
+    page_id = cfg.get("FB_PAGE_ID", "").strip()
+    token = cfg.get("FB_PAGE_ACCESS_TOKEN", "").strip()
+    ver = cfg.get("FB_GRAPH_VERSION", "v22.0").strip() or "v22.0"
+    if not (page_id and token):
+        return
+    state["last_graph_reconcile_ts"] = now_ts
+    try:
+        _validate_fb_target(page_id, ver)
+        req = urllib.request.Request(
+            f"https://graph.facebook.com/{ver}/{page_id}/posts?fields=id,created_time,message&limit=5",
+            headers={"Authorization": f"Bearer {token}", "User-Agent": "HeelerFBPoster/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as r:
+            body = json.loads(r.read(256 * 1024).decode("utf-8", errors="replace"))
+        items = body.get("data") if isinstance(body, dict) else []
+        if not isinstance(items, list):
+            return
+        known_ids = {str(rec.get("post_id") or "") for rec in (state.get("recent_posts") or []) if isinstance(rec, dict)}
+        today_str = now_ct.strftime("%Y-%m-%d")
+        changed = False
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("id") or "")
+            raw_ct = str(item.get("created_time") or "")
+            msg = str(item.get("message") or "")
+            if not pid or pid in known_ids or not raw_ct:
+                continue
+            try:
+                # Graph API ISO timestamp (e.g. 2026-12-28T13:30:05+0000)
+                parsed_dt = dt.datetime.strptime(raw_ct, "%Y-%m-%dT%H:%M:%S%z")
+            except ValueError:
+                try:
+                    parsed_dt = dt.datetime.fromisoformat(raw_ct.replace("Z", "+00:00"))
+                except Exception:
+                    continue
+            post_ts = parsed_dt.timestamp()
+            if (now_ts - post_ts) > 24 * 3600:
+                continue
+            post_ct = parsed_dt.astimezone(CT)
+            low_m = msg.lower()
+            kind = "external"
+            if "heelerwn.com/severe" in low_m:
+                kind = "severe"
+                if post_ts > float(state.get("last_severe_ts") or 0):
+                    state["last_severe_ts"] = post_ts
+            elif "heelerwn.com/space-weather" in low_m:
+                kind = "space"
+                if post_ts > float(state.get("last_space_ts") or 0):
+                    state["last_space_ts"] = post_ts
+            elif "heelerwn.com/long-range" in low_m:
+                kind = "longrange"
+                if post_ts > float(state.get("last_longrange_ts") or 0):
+                    state["last_longrange_ts"] = post_ts
+            elif "heelerwn.com/precip" in low_m:
+                kind = "winter"
+                if post_ts > float(state.get("last_winter_ts") or 0):
+                    state["last_winter_ts"] = post_ts
+            elif (
+                post_ct.strftime("%Y-%m-%d") == today_str
+                and 6 <= post_ct.hour <= 9
+                and "#arkansasweather" in low_m
+                and "warning" not in low_m
+            ):
+                kind = "morning"
+                state["last_morning_date"] = today_str
+                if post_ts > float(state.get("last_morning_ts") or 0):
+                    state["last_morning_ts"] = post_ts
+            state.setdefault("recent_posts", []).append(
+                {
+                    "kind": kind,
+                    "post_id": pid,
+                    "ts": post_ct.isoformat(),
+                    "headline": _extract_first_line(msg),
+                    "preview": msg[:180],
+                }
+            )
+            known_ids.add(pid)
+            changed = True
+        if changed:
+            save_state(state)
+    except Exception:
+        pass
 
 
 def fb_publish_photo_post(
@@ -8454,6 +8590,9 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
     if not is_outlook_tick:
         return
 
+    # Reconcile recent Facebook Page posts published by a peer node (K1 <-> Primary) at most every 30 min
+    _reconcile_recent_page_posts(cfg, state, now_ct, now_ts)
+
     # Cap non-alert posts to 1 per 5-min outlook tick so one tick never exceeds systemd TimeoutStartSec
     non_alert_posted = False
 
@@ -8712,7 +8851,8 @@ def _run_daemon_tick_locked(cfg: dict[str, str]) -> None:
                         msg_sp, img_sp, meta_sp = res_sp
                         if deliver(cfg, state, "space", msg_sp, img_sp, dry_run=False):
                             state["last_space_ts"] = now_ts
-                            if meta_sp.get("aurora_g"):
+                            if meta_sp.get("category") in ("aurora_urgent", "aurora_watch") and meta_sp.get("aurora_g"):
+                                state["last_aurora_ts"] = now_ts
                                 state["last_space_aurora_g"] = int(meta_sp["aurora_g"])
                             state.setdefault("posted_space_events", {})[str(meta_sp["dedup_key"])] = now_ts
                             save_state(state)
@@ -8879,7 +9019,8 @@ def main() -> int:
                 if res_sp and deliver(cfg, state, "space", res_sp[0], res_sp[1], dry_run=False):
                     now_u = dt.datetime.now(dt.timezone.utc).timestamp()
                     state["last_space_ts"] = now_u
-                    if res_sp[2].get("aurora_g"):
+                    if res_sp[2].get("category") in ("aurora_urgent", "aurora_watch") and res_sp[2].get("aurora_g"):
+                        state["last_aurora_ts"] = now_u
                         state["last_space_aurora_g"] = int(res_sp[2]["aurora_g"])
                     state.setdefault("posted_space_events", {})[str(res_sp[2]["dedup_key"])] = now_u
                     posted = True

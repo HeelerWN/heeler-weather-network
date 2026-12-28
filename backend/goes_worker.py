@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import time
 import xml.etree.ElementTree as ET
@@ -168,13 +169,26 @@ def _parse_scan_utc(key: str) -> datetime | None:
     return datetime(yr, 1, 1, tzinfo=timezone.utc) + timedelta(days=doy - 1, hours=hh, minutes=mm, seconds=ss)
 
 
+def _read_bounded(resp: requests.Response, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in resp.iter_content(chunk_size=65536):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"Response exceeded {max_bytes} byte safety limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _list_s3_keys(sess: requests.Session, product: str, dt_utc: datetime, timeout: int = 10) -> list[str]:
     prefix = f"{product}/{dt_utc.year}/{dt_utc.timetuple().tm_yday:03d}/{dt_utc.hour:02d}/"
-    r = sess.get(f"{GOES_S3_BASE}/?list-type=2&prefix={prefix}", timeout=timeout)
-    r.raise_for_status()
-    raw = r.content
-    if len(raw) > 4 * 1024 * 1024 or b"<!DOCTYPE" in raw[:4096].upper() or b"<!ENTITY" in raw[:4096].upper():
-        raise ValueError("Unsafe or oversized S3 XML listing")
+    with sess.get(f"{GOES_S3_BASE}/?list-type=2&prefix={prefix}", timeout=timeout, stream=True) as r:
+        r.raise_for_status()
+        raw = _read_bounded(r, 4 * 1024 * 1024)
+    if b"<!DOCTYPE" in raw[:4096].upper() or b"<!ENTITY" in raw[:4096].upper():
+        raise ValueError("Unsafe S3 XML listing")
     root = ET.fromstring(raw)
     return [c.find("s3:Key", S3_NS).text for c in root.findall("s3:Contents", S3_NS) if c.find("s3:Key", S3_NS) is not None]
 
@@ -239,7 +253,7 @@ def _build_or_load_lut(cache_dir: Path, ds, shape_tag: str, out_h: int, out_w: i
     lut_path = cache_dir / f"goes_ar_lut_{shape_tag}_{out_h}x{out_w}_v1.npz"
     if lut_path.exists():
         try:
-            with np.load(lut_path) as z:
+            with np.load(lut_path, allow_pickle=False) as z:
                 return z["rows"].copy(), z["cols"].copy()
         except Exception:
             try:
@@ -277,7 +291,7 @@ def _build_or_load_latlon_grid_lut(cache_dir: Path, ds, tag: str = "2km") -> tup
     lut_path = cache_dir / f"goes_ar_query_lut_{GRID_N}x{GRID_N}{suffix}_v1.npz"
     if lut_path.exists():
         try:
-            with np.load(lut_path) as z:
+            with np.load(lut_path, allow_pickle=False) as z:
                 return z["rows"].copy(), z["cols"].copy()
         except Exception:
             try:
@@ -306,35 +320,33 @@ def _build_or_load_latlon_grid_lut(cache_dir: Path, ds, tag: str = "2km") -> tup
 
 
 def _shm_radar_root(fallback_dir: Path) -> Path:
+    uid = os.getuid()
+    candidates: list[Path] = []
     xdg = os.environ.get("XDG_RUNTIME_DIR")
     if xdg:
-        xdg_p = Path(xdg)
-        if xdg_p.is_dir() and os.access(xdg_p, os.W_OK):
-            try:
-                st = os.statvfs(xdg_p)
-                if (st.f_bavail * st.f_frsize) >= 1_500_000_000:
-                    root = xdg_p / "heeler-radar-cache"
-                    root.mkdir(parents=True, exist_ok=True)
-                    os.chmod(root, 0o700)
-                    return root
-            except OSError:
-                pass
-    shm = Path("/dev/shm")
-    if shm.is_dir() and os.access(shm, os.W_OK):
+        candidates.append(Path(xdg))
+    candidates.append(Path("/dev/shm"))
+    for base in candidates:
+        if not (base.is_dir() and os.access(base, os.W_OK)):
+            continue
         try:
-            st = os.statvfs(shm)
-            if (st.f_bavail * st.f_frsize) >= 1_500_000_000:
-                root = shm / "heeler-radar-cache"
-                if root.exists():
-                    ls = os.lstat(root)
-                    if not (os.path.isdir(root) and ls.st_uid == os.getuid() and (ls.st_mode & 0o022) == 0 and not os.path.islink(root)):
-                        return fallback_dir
-                else:
-                    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    os.chmod(root, 0o700)
-                return root
+            st = os.statvfs(base)
+            if (st.f_bavail * st.f_frsize) < 512_000_000:
+                continue
+            root = base / "heeler-radar-cache"
+            if root.exists() or root.is_symlink():
+                ls = os.lstat(root)
+                if not (stat.S_ISDIR(ls.st_mode) and ls.st_uid == uid and (ls.st_mode & 0o077) == 0):
+                    continue
+            else:
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                ls = os.lstat(root)
+                if not (stat.S_ISDIR(ls.st_mode) and ls.st_uid == uid):
+                    continue
+                os.chmod(root, 0o700)
+            return root
         except OSError:
-            pass
+            continue
     return fallback_dir
 
 
@@ -602,9 +614,9 @@ def main() -> None:
         if not key:
             return None
         try:
-            r = sess.get(f"{GOES_S3_BASE}/{key}", timeout=20)
-            r.raise_for_status()
-            return r.content
+            with sess.get(f"{GOES_S3_BASE}/{key}", timeout=20, stream=True) as r:
+                r.raise_for_status()
+                return _read_bounded(r, 64 * 1024 * 1024)
         except Exception:
             return None
 
@@ -854,7 +866,7 @@ def main() -> None:
     lut05_path = out_dir / f"goes_ar_lut_05km_{DISP_H}x{DISP_W}_v1.npz"
     if lut05_path.exists():
         try:
-            with np.load(lut05_path) as z05:
+            with np.load(lut05_path, allow_pickle=False) as z05:
                 rows_05_cached, cols_05_cached = z05["rows"].copy(), z05["cols"].copy()
         except Exception:
             try:

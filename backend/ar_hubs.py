@@ -9,6 +9,7 @@ import json
 import math
 import multiprocessing as mp
 import os
+import stat
 import struct
 import tempfile
 import threading
@@ -24,8 +25,41 @@ import requests
 USER_AGENT = "HeelerWeatherNetwork/2.0 (https://heelerwn.com; admin@heelerwn.com)"
 _ECCODES_LOCK = threading.Lock()
 RASTER_N = 128
-_SHM_DIR = Path("/dev/shm")
-SHM_TMP_DIR: Optional[str] = str(_SHM_DIR) if (_SHM_DIR.is_dir() and os.access(_SHM_DIR, os.W_OK)) else None
+
+
+def private_ram_tmp_dir(min_free_bytes: int = 128_000_000) -> Optional[str]:
+    """Return a user-private (0700) RAM-backed temp directory — never bare world-writable /dev/shm or /tmp."""
+    uid = os.getuid()
+    candidates: List[Path] = []
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        candidates.append(Path(xdg))
+    candidates.append(Path("/dev/shm"))
+    for base in candidates:
+        if not (base.is_dir() and os.access(base, os.W_OK)):
+            continue
+        try:
+            st = os.statvfs(base)
+            if (st.f_bavail * st.f_frsize) < min_free_bytes:
+                continue
+            priv = base / "heeler-radar-cache"
+            if priv.exists() or priv.is_symlink():
+                ls = os.lstat(priv)
+                if not stat.S_ISDIR(ls.st_mode) or ls.st_uid != uid or (ls.st_mode & 0o077) != 0:
+                    continue
+            else:
+                priv.mkdir(mode=0o700, parents=True, exist_ok=True)
+                ls = os.lstat(priv)
+                if not stat.S_ISDIR(ls.st_mode) or ls.st_uid != uid:
+                    continue
+                os.chmod(priv, 0o700)
+            return str(priv)
+        except OSError:
+            continue
+    return None
+
+
+SHM_TMP_DIR: Optional[str] = private_ram_tmp_dir(min_free_bytes=128_000_000)
 
 # Worker-process globals initialized once per forkserver worker (zero per-message LUT serialization!)
 _MP_HUB_IDXS: Optional[np.ndarray] = None
@@ -152,6 +186,7 @@ def http_get_range(
     byte_range: Optional[Tuple[int, Optional[int]]] = None,
     timeout: int = 18,
     retries: int = 3,
+    max_bytes: int = 128 * 1024 * 1024,
 ) -> bytes:
     headers = {"Accept-Encoding": "identity"}
     if byte_range is not None:
@@ -160,7 +195,7 @@ def http_get_range(
     last_err: Optional[Exception] = None
     for attempt in range(retries + 1):
         try:
-            resp = sess.get(url, headers=headers, timeout=timeout, stream=(byte_range is not None))
+            resp = sess.get(url, headers=headers, timeout=timeout, stream=True)
             try:
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries:
                     time.sleep(0.35 * (2 ** attempt))
@@ -170,7 +205,16 @@ def http_get_range(
                         raise RuntimeError(f"Expected HTTP 206 for GRIB2 byte range, got {resp.status_code}")
                 else:
                     resp.raise_for_status()
-                return resp.content
+                chunks: List[bytes] = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise RuntimeError(f"Response exceeded {max_bytes} byte safety limit on {url}")
+                    chunks.append(chunk)
+                return b"".join(chunks)
             finally:
                 resp.close()
         except Exception as e:
@@ -240,7 +284,7 @@ def build_or_load_hub_lut(
     lut_path = cache_dir / lut_name
     if lut_path.exists():
         try:
-            with np.load(lut_path) as z:
+            with np.load(lut_path, allow_pickle=False) as z:
                 idxs = z["idxs"].copy()
                 grid_len = int(z["grid_len"])
             if grid_len == expected_len and len(idxs) == len(AR_HUBS):
@@ -322,7 +366,7 @@ def build_or_load_grid_lut(
     lut_path = cache_dir / lut_name
     if lut_path.exists():
         try:
-            with np.load(lut_path) as z:
+            with np.load(lut_path, allow_pickle=False) as z:
                 idxs = z["idxs"].copy()
                 glen = int(z["grid_len"])
                 gn = int(z["grid_n"]) if "grid_n" in z else int(round(math.sqrt(len(idxs))))

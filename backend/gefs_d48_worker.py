@@ -16,6 +16,7 @@ import concurrent.futures
 import datetime as dt
 import json
 import math
+import multiprocessing as mp
 import os
 import sys
 import tempfile
@@ -27,7 +28,7 @@ import eccodes
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ar_hubs import AR_HUBS, http_get_range, make_session
+from ar_hubs import AR_HUBS, SHM_TMP_DIR, http_get_range, make_session
 
 S3_BASE = "https://noaa-gefs-pds.s3.amazonaws.com"
 MS_TO_KT = 1.94384
@@ -110,7 +111,7 @@ def _decode_and_crop_item(arg: Tuple[int, str, bytes, float]) -> Tuple[int, str,
         if hasattr(eccodes, "codes_new_from_message"):
             gid = eccodes.codes_new_from_message(blob)
         else:
-            with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
+            with tempfile.NamedTemporaryFile(suffix=".grib2", dir=SHM_TMP_DIR, delete=False) as tf:
                 tf.write(blob)
                 tpath = tf.name
             with open(tpath, "rb") as gf:
@@ -151,7 +152,7 @@ def _decode_and_crop_item(arg: Tuple[int, str, bytes, float]) -> Tuple[int, str,
 def main() -> None:
     t0 = time.time()
     ap = argparse.ArgumentParser(description="Live Operational NOAA GEFS Days 4-8 Severe ML Feature Worker")
-    ap.add_argument("--cache-dir", required=False, default="/tmp")
+    ap.add_argument("--cache-dir", required=False, default="")
     _args = ap.parse_args()
 
     sess = make_session()
@@ -170,38 +171,49 @@ def main() -> None:
             if 48 <= cand_fh <= 198:
                 fhs.append((ld, cand_fh))
 
-    def _fetch_lead(item: Tuple[int, int]):
+    def _fetch_idx_jobs(item: Tuple[int, int]):
         ld, fh = item
         u_m = f"{S3_BASE}/gefs.{ymd}/{hh}/atmos/pgrb2ap5/geavg.t{hh}z.pgrb2a.0p50.f{fh:03d}"
         u_s = f"{S3_BASE}/gefs.{ymd}/{hh}/atmos/pgrb2ap5/gespr.t{hh}z.pgrb2a.0p50.f{fh:03d}"
         u_p = f"{S3_BASE}/gefs.{ymd}/{hh}/atmos/pgrb2sp25/geavg.t{hh}z.pgrb2s.0p25.f{fh:03d}"
         r_m, r_s, r_p = sess.get(u_m + ".idx", timeout=12), sess.get(u_s + ".idx", timeout=12), sess.get(u_p + ".idx", timeout=12)
         if r_m.status_code != 200 or r_p.status_code != 200:
-            return ld, fh, {}, {}
+            return []
         mm = parse_idx_map(r_m.text, AP5_MEAN_WANTED)
         ms = parse_idx_map(r_s.text, AP5_SPR_WANTED) if r_s.status_code == 200 else {}
-        mp = parse_idx_map(r_p.text, SP25_MEAN_WANTED)
+        mp_idx = parse_idx_map(r_p.text, SP25_MEAN_WANTED)
+        return (
+            [(ld, fh, u_m, k, rng, True) for k, rng in mm.items()]
+            + [(ld, fh, u_s, k, rng, True) for k, rng in ms.items()]
+            + [(ld, fh, u_p, k, rng, False) for k, rng in mp_idx.items()]
+        )
 
-        blobs_50: Dict[str, bytes] = {}
-        blobs_25: Dict[str, bytes] = {}
-        jobs = [(u_m, k, rng, True) for k, rng in mm.items()] + [(u_s, k, rng, True) for k, rng in ms.items()] + [(u_p, k, rng, False) for k, rng in mp.items()]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex_in:
-            fmap = {ex_in.submit(http_get_range, sess, u, rng, 15, 2): (k, is50) for u, k, rng, is50 in jobs}
-            for fut in concurrent.futures.as_completed(fmap):
-                k, is50 = fmap[fut]
-                try:
-                    if is50:
-                        blobs_50[k] = fut.result()
-                    else:
-                        blobs_25[k] = fut.result()
-                except Exception:
-                    pass
-        return ld, fh, blobs_50, blobs_25
+    # Flatten nested thread pools into a single bounded 12-worker pool (avoids 72 concurrent TLS threads)
+    all_jobs: List[Tuple[int, int, str, str, Tuple[int, Optional[int]], bool]] = []
+    blobs_50_by_fh: Dict[Tuple[int, int], Dict[str, bytes]] = {}
+    blobs_25_by_fh: Dict[Tuple[int, int], Dict[str, bytes]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+        for job_list in ex.map(_fetch_idx_jobs, fhs):
+            all_jobs.extend(job_list)
+        fmap = {
+            ex.submit(http_get_range, sess, u, rng, 15, 2): (ld, fh, k, is50)
+            for ld, fh, u, k, rng, is50 in all_jobs
+        }
+        for fut in concurrent.futures.as_completed(fmap):
+            ld, fh, k, is50 = fmap[fut]
+            try:
+                blob = fut.result()
+                if is50:
+                    blobs_50_by_fh.setdefault((ld, fh), {})[k] = blob
+                else:
+                    blobs_25_by_fh.setdefault((ld, fh), {})[k] = blob
+            except Exception:
+                pass
 
-    lead_blobs = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-        for res in ex.map(_fetch_lead, fhs):
-            lead_blobs.append(res)
+    lead_blobs = [
+        (ld, fh, blobs_50_by_fh.get((ld, fh), {}), blobs_25_by_fh.get((ld, fh), {}))
+        for ld, fh in fhs
+    ]
 
     # Parallel multi-core decode + crop of GRIB2 blobs keyed by exact forecast hour `fh`
     decode_tasks: List[Tuple[int, str, bytes, float]] = []
@@ -219,7 +231,12 @@ def main() -> None:
     cropped_25: Dict[int, Dict[str, np.ndarray]] = {}
     decoded_n = 0
     if decode_tasks:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=min(12, os.cpu_count() or 4)) as pex:
+        # Use forkserver (never raw fork after TLS threads) and bound workers for K1 8C/16T hygiene
+        proc_workers = min(8, max(1, (os.cpu_count() or 4) // 2))
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=proc_workers,
+            mp_context=mp.get_context("forkserver"),
+        ) as pex:
             for fh_k, tag, arr in pex.map(_decode_and_crop_item, decode_tasks, chunksize=6):
                 if arr is None:
                     continue

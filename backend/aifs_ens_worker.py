@@ -102,7 +102,7 @@ def parse_aifs_ens_index(
 def main() -> None:
     t0 = time.time()
     ap = argparse.ArgumentParser(description="Direct Zero-Quota ECMWF AIFS-ENS 0.25° Arkansas Worker")
-    ap.add_argument("--cache-dir", required=False, default="/tmp")
+    ap.add_argument("--cache-dir", required=False, default="")
     _args = ap.parse_args()
 
     sess = make_session()

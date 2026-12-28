@@ -119,11 +119,23 @@ def discover_latest_anom_dir(sess: requests.Session, ym: str) -> Optional[str]:
         return None
 
 
-def fetch_nc_bytes(sess: requests.Session, url: str) -> Optional[bytes]:
+def fetch_nc_bytes(sess: requests.Session, url: str, max_bytes: int = 32 * 1024 * 1024) -> Optional[bytes]:
     try:
-        r = sess.get(url, timeout=25)
-        if r.status_code == 200 and len(r.content) > 4096:
-            return r.content
+        with sess.get(url, timeout=25, stream=True) as r:
+            if r.status_code != 200:
+                return None
+            chunks: List[bytes] = []
+            total = 0
+            for chunk in r.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    return None
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+            if len(raw) > 4096:
+                return raw
     except Exception:
         pass
     return None
@@ -132,66 +144,63 @@ def fetch_nc_bytes(sess: requests.Session, url: str) -> Optional[bytes]:
 def parse_prob_nc(raw: bytes) -> Dict[str, List[Dict[str, float]]]:
     """Extracts bilinear-interpolated calibrated probabilities [above, near, below] per lead & AR region."""
     out: Dict[str, List[Dict[str, float]]] = {}
-    with tempfile.NamedTemporaryFile(suffix=".nc", delete=True) as tf:
-        tf.write(raw)
-        tf.flush()
-        ds = netCDF4.Dataset(tf.name)
-        try:
-            lats = np.ma.filled(np.ma.array(ds.variables["lat"][:], dtype=np.float64), np.nan)
-            lons = np.ma.filled(np.ma.array(ds.variables["lon"][:], dtype=np.float64), np.nan)
-            pa = np.ma.filled(np.ma.array(ds.variables["prob_above"][:], dtype=np.float64), np.nan)
-            pn = np.ma.filled(np.ma.array(ds.variables["prob_norm"][:], dtype=np.float64), np.nan)
-            pb = np.ma.filled(np.ma.array(ds.variables["prob_below"][:], dtype=np.float64), np.nan)
-            # Squeeze singleton initial_time dim if present (matching parse_anom_nc)
-            while pa.ndim > 3:
-                pa = pa[0]
-                pn = pn[0]
-                pb = pb[0]
-            # Mask sentinel fill values (e.g. -999 / 9.999e20) cleanly
-            pa = np.where((pa < -1e-6) | (pa > 105.0), np.nan, pa)
-            pn = np.where((pn < -1e-6) | (pn > 105.0), np.nan, pn)
-            pb = np.where((pb < -1e-6) | (pb > 105.0), np.nan, pb)
-            n_leads = pa.shape[0]
-            lead_offsets = list(range(n_leads))
-            if "target" in ds.variables and "initial_time" in ds.variables:
-                try:
-                    t_vals = np.asarray(ds.variables["target"][:], dtype=np.float64).reshape(-1)
-                    init_val = float(np.asarray(ds.variables["initial_time"][:], dtype=np.float64).reshape(-1)[0])
-                    if len(t_vals) == n_leads and math.isfinite(init_val):
-                        lead_offsets = [max(0, int(round(float(tv - init_val)))) for tv in t_vals]
-                except Exception:
-                    pass
-            for rname, rlat, rlon in AR_REGIONS:
-                leads = []
-                for li in range(min(n_leads, 8)):
-                    eff_lead = lead_offsets[li] if li < len(lead_offsets) else li
-                    if eff_lead >= 8:
-                        continue
-                    va = bilinear_sample(pa[li], lats, lons, rlat, rlon)
-                    vn = bilinear_sample(pn[li], lats, lons, rlat, rlon)
-                    vb = bilinear_sample(pb[li], lats, lons, rlat, rlon)
-                    if va is None or vb is None:
-                        continue
-                    # NMME files store 0..1 fractions (sum ~ 1.0) vs 0..100 percents (sum ~ 100.0)
-                    raw_sum = va + vb + (vn if vn is not None else 0.0)
-                    scale = 100.0 if raw_sum <= 1.5 else 1.0
-                    a_pct = max(0.0, min(100.0, va * scale))
-                    b_pct = max(0.0, min(100.0, vb * scale))
-                    n_pct = max(0.0, min(100.0, (vn * scale) if vn is not None else (100.0 - a_pct - b_pct)))
-                    s_tot = a_pct + n_pct + b_pct
-                    if s_tot > 1.0:
-                        a_pct = a_pct * 100.0 / s_tot
-                        b_pct = b_pct * 100.0 / s_tot
-                        n_pct = max(0.0, 100.0 - a_pct - b_pct)
-                    leads.append({
-                        "lead_idx": eff_lead,
-                        "prob_above_pct": round(a_pct, 1),
-                        "prob_near_pct": round(n_pct, 1),
-                        "prob_below_pct": round(b_pct, 1),
-                    })
-                out[rname] = leads
-        finally:
-            ds.close()
+    ds = netCDF4.Dataset("nmme_prob.nc", memory=raw)
+    try:
+        lats = np.ma.filled(np.ma.array(ds.variables["lat"][:], dtype=np.float64), np.nan)
+        lons = np.ma.filled(np.ma.array(ds.variables["lon"][:], dtype=np.float64), np.nan)
+        pa = np.ma.filled(np.ma.array(ds.variables["prob_above"][:], dtype=np.float64), np.nan)
+        pn = np.ma.filled(np.ma.array(ds.variables["prob_norm"][:], dtype=np.float64), np.nan)
+        pb = np.ma.filled(np.ma.array(ds.variables["prob_below"][:], dtype=np.float64), np.nan)
+        # Squeeze singleton initial_time dim if present (matching parse_anom_nc)
+        while pa.ndim > 3:
+            pa = pa[0]
+            pn = pn[0]
+            pb = pb[0]
+        # Mask sentinel fill values (e.g. -999 / 9.999e20) cleanly
+        pa = np.where((pa < -1e-6) | (pa > 105.0), np.nan, pa)
+        pn = np.where((pn < -1e-6) | (pn > 105.0), np.nan, pn)
+        pb = np.where((pb < -1e-6) | (pb > 105.0), np.nan, pb)
+        n_leads = pa.shape[0]
+        lead_offsets = list(range(n_leads))
+        if "target" in ds.variables and "initial_time" in ds.variables:
+            try:
+                t_vals = np.asarray(ds.variables["target"][:], dtype=np.float64).reshape(-1)
+                init_val = float(np.asarray(ds.variables["initial_time"][:], dtype=np.float64).reshape(-1)[0])
+                if len(t_vals) == n_leads and math.isfinite(init_val):
+                    lead_offsets = [max(0, int(round(float(tv - init_val)))) for tv in t_vals]
+            except Exception:
+                pass
+        for rname, rlat, rlon in AR_REGIONS:
+            leads = []
+            for li in range(min(n_leads, 8)):
+                eff_lead = lead_offsets[li] if li < len(lead_offsets) else li
+                if eff_lead >= 8:
+                    continue
+                va = bilinear_sample(pa[li], lats, lons, rlat, rlon)
+                vn = bilinear_sample(pn[li], lats, lons, rlat, rlon)
+                vb = bilinear_sample(pb[li], lats, lons, rlat, rlon)
+                if va is None or vb is None:
+                    continue
+                # NMME files store 0..1 fractions (sum ~ 1.0) vs 0..100 percents (sum ~ 100.0)
+                raw_sum = va + vb + (vn if vn is not None else 0.0)
+                scale = 100.0 if raw_sum <= 1.5 else 1.0
+                a_pct = max(0.0, min(100.0, va * scale))
+                b_pct = max(0.0, min(100.0, vb * scale))
+                n_pct = max(0.0, min(100.0, (vn * scale) if vn is not None else (100.0 - a_pct - b_pct)))
+                s_tot = a_pct + n_pct + b_pct
+                if s_tot > 1.0:
+                    a_pct = a_pct * 100.0 / s_tot
+                    b_pct = b_pct * 100.0 / s_tot
+                    n_pct = max(0.0, 100.0 - a_pct - b_pct)
+                leads.append({
+                    "lead_idx": eff_lead,
+                    "prob_above_pct": round(a_pct, 1),
+                    "prob_near_pct": round(n_pct, 1),
+                    "prob_below_pct": round(b_pct, 1),
+                })
+            out[rname] = leads
+    finally:
+        ds.close()
     return out
 
 
@@ -199,49 +208,46 @@ def parse_anom_nc(raw: bytes) -> Optional[Tuple[Dict[str, List[float]], str]]:
     """Extracts bilinear-interpolated hindcast-debiased monthly anomalies per lead & AR region + units string."""
     out: Dict[str, List[float]] = {}
     units = ""
-    with tempfile.NamedTemporaryFile(suffix=".nc", delete=True) as tf:
-        tf.write(raw)
-        tf.flush()
-        ds = netCDF4.Dataset(tf.name)
-        try:
-            lats = np.ma.filled(np.ma.array(ds.variables["lat"][:], dtype=np.float64), np.nan)
-            lons = np.ma.filled(np.ma.array(ds.variables["lon"][:], dtype=np.float64), np.nan)
-            var_name = "fcst" if "fcst" in ds.variables else [k for k in ds.variables if ds.variables[k].ndim >= 3][0]
-            v_obj = ds.variables[var_name]
-            units = str(getattr(v_obj, "units", "")).strip().lower()
-            arr = np.ma.filled(np.ma.array(v_obj[:], dtype=np.float64), np.nan)
-            arr = np.where(np.abs(arr) > 1e5, np.nan, arr)
-            arr = np.where(np.isclose(arr, -999.0, atol=1e-2) | np.isclose(arr, -9999.0, atol=1e-1), np.nan, arr)
-            # Squeeze singleton initial_time dim if present
-            while arr.ndim > 3:
-                arr = arr[0]
-            n_leads = arr.shape[0]
-            lead_offsets = list(range(n_leads))
-            if "target" in ds.variables and "initial_time" in ds.variables:
-                try:
-                    t_vals = np.asarray(ds.variables["target"][:], dtype=np.float64).reshape(-1)
-                    init_val = float(np.asarray(ds.variables["initial_time"][:], dtype=np.float64).reshape(-1)[0])
-                    if len(t_vals) == n_leads and math.isfinite(init_val):
-                        lead_offsets = [max(0, int(round(float(tv - init_val)))) for tv in t_vals]
-                except Exception:
-                    pass
-            for rname, rlat, rlon in AR_REGIONS:
-                vals = [float("nan")] * 8
-                for li in range(min(n_leads, 8)):
-                    eff_lead = lead_offsets[li] if li < len(lead_offsets) else li
-                    if 0 <= eff_lead < 8:
-                        v = bilinear_sample(arr[li], lats, lons, rlat, rlon)
-                        vals[eff_lead] = float(v) if v is not None else float("nan")
-                out[rname] = vals
-        finally:
-            ds.close()
+    ds = netCDF4.Dataset("nmme_anom.nc", memory=raw)
+    try:
+        lats = np.ma.filled(np.ma.array(ds.variables["lat"][:], dtype=np.float64), np.nan)
+        lons = np.ma.filled(np.ma.array(ds.variables["lon"][:], dtype=np.float64), np.nan)
+        var_name = "fcst" if "fcst" in ds.variables else [k for k in ds.variables if ds.variables[k].ndim >= 3][0]
+        v_obj = ds.variables[var_name]
+        units = str(getattr(v_obj, "units", "")).strip().lower()
+        arr = np.ma.filled(np.ma.array(v_obj[:], dtype=np.float64), np.nan)
+        arr = np.where(np.abs(arr) > 1e5, np.nan, arr)
+        arr = np.where(np.isclose(arr, -999.0, atol=1e-2) | np.isclose(arr, -9999.0, atol=1e-1), np.nan, arr)
+        # Squeeze singleton initial_time dim if present
+        while arr.ndim > 3:
+            arr = arr[0]
+        n_leads = arr.shape[0]
+        lead_offsets = list(range(n_leads))
+        if "target" in ds.variables and "initial_time" in ds.variables:
+            try:
+                t_vals = np.asarray(ds.variables["target"][:], dtype=np.float64).reshape(-1)
+                init_val = float(np.asarray(ds.variables["initial_time"][:], dtype=np.float64).reshape(-1)[0])
+                if len(t_vals) == n_leads and math.isfinite(init_val):
+                    lead_offsets = [max(0, int(round(float(tv - init_val)))) for tv in t_vals]
+            except Exception:
+                pass
+        for rname, rlat, rlon in AR_REGIONS:
+            vals = [float("nan")] * 8
+            for li in range(min(n_leads, 8)):
+                eff_lead = lead_offsets[li] if li < len(lead_offsets) else li
+                if 0 <= eff_lead < 8:
+                    v = bilinear_sample(arr[li], lats, lons, rlat, rlon)
+                    vals[eff_lead] = float(v) if v is not None else float("nan")
+            out[rname] = vals
+    finally:
+        ds.close()
     return out, units
 
 
 def main() -> None:
     t0 = time.time()
     ap = argparse.ArgumentParser(description="Official Hindcast-Debiased NOAA NMME Seasonal Outlook Worker")
-    ap.add_argument("--cache-dir", required=False, default="/tmp")
+    ap.add_argument("--cache-dir", required=False, default="")
     _args = ap.parse_args()
 
     sess = make_session()

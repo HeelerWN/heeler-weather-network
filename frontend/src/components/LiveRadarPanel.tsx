@@ -1515,16 +1515,34 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
   // Shared sweep cache across Radar A and Radar B
   const sweepCacheRef = useRef<Map<string, RadarSweepResponse>>(new Map());
   const syncSeqRef = useRef<number>(0);
+  const preFailoverSitesRef = useRef<{ a: string; b: string } | null>(null);
 
   useEffect(() => {
     api
       .radarMeta()
       .then((m) => {
         setMeta(m);
-        // During Cloudflare Edge failover (home PC offline), seamlessly switch to live Regional NEXRAD Mosaic
+        // During Cloudflare Edge failover (home PC offline), seamlessly switch to live Regional NEXRAD Mosaic,
+        // remembering pre-failover sites so we automatically restore native NEXRAD once Primary/K1 recovers.
         if (m.sites?.length === 1 && m.sites[0].id === 'MOSAIC') {
-          setPaneACfg((prev) => (prev.site === 'MOSAIC' ? prev : { ...prev, site: 'MOSAIC' }));
+          setPaneACfg((prev) => {
+            if (prev.site !== 'MOSAIC' && !preFailoverSitesRef.current) {
+              preFailoverSitesRef.current = { a: prev.site, b: paneBCfg.site };
+            }
+            return prev.site === 'MOSAIC' ? prev : { ...prev, site: 'MOSAIC' };
+          });
           setPaneBCfg((prev) => (prev.site === 'MOSAIC' ? prev : { ...prev, site: 'MOSAIC' }));
+        } else if (m.sites && m.sites.length > 1 && preFailoverSitesRef.current) {
+          const saved = preFailoverSitesRef.current;
+          preFailoverSitesRef.current = null;
+          const validIds = new Set(m.sites.map((s) => s.id));
+          const fallbackSite = m.sites[0].id;
+          setPaneACfg((prev) =>
+            prev.site === 'MOSAIC' ? { ...prev, site: validIds.has(saved.a) ? saved.a : fallbackSite } : prev
+          );
+          setPaneBCfg((prev) =>
+            prev.site === 'MOSAIC' ? { ...prev, site: validIds.has(saved.b) ? saved.b : fallbackSite } : prev
+          );
         }
       })
       .catch(console.error);

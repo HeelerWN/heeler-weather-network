@@ -1,7 +1,7 @@
 [Unit]
 Description=Heeler Weather Network — Autonomous IndexNow Search Indexing Submitter
-After=network-online.target heeler-weather.service
-Wants=network-online.target
+After=heeler-weather.service
+RequiresMountsFor=/mnt/heeler-data
 
 [Service]
 Type=oneshot
@@ -11,8 +11,12 @@ TimeoutStartSec=45
 MemoryMax=128M
 TasksMax=32
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ReadWritePaths=/mnt/heeler-data/heeler-weather/data
+UMask=0077
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 StandardOutput=journal
 StandardError=journal

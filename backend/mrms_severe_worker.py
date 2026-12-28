@@ -95,7 +95,7 @@ def download_and_decode_mrms_subgrid(sess, key: str) -> Optional[Tuple[np.ndarra
             if hasattr(eccodes, "codes_new_from_message"):
                 gid = eccodes.codes_new_from_message(grib_bytes)
             else:
-                with tempfile.NamedTemporaryFile(suffix=".grib2") as tf:
+                with tempfile.NamedTemporaryFile(suffix=".grib2", dir=SHM_TMP_DIR) as tf:
                     tf.write(grib_bytes)
                     tf.flush()
                     with open(tf.name, "rb") as gf:

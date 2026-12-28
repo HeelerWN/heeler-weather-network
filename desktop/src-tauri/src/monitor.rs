@@ -287,13 +287,24 @@ fn update_tray_status(
     }
 }
 
+async fn read_json_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Option<Value> {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<Value>(&buf).ok()
+}
+
 async fn fetch_alerts_with_failover(http: &Client, server_url: &str) -> (Vec<WarningAlert>, String, bool) {
     let base = server_url.trim().trim_end_matches('/');
     if !base.is_empty() && is_allowed_server_url(base) {
         let url = format!("{}/api/alerts", base);
         if let Ok(resp) = http.get(&url).send().await {
             if resp.status().is_success() {
-                if let Ok(val) = resp.json::<Value>().await {
+                if let Some(val) = read_json_bounded(resp, 4 * 1024 * 1024).await {
                     let parsed = parse_heeler_alerts(&val);
                     let host = base
                         .trim_start_matches("https://")
@@ -313,7 +324,7 @@ async fn fetch_alerts_with_failover(http: &Client, server_url: &str) -> (Vec<War
         .await
     {
         if resp.status().is_success() {
-            if let Ok(val) = resp.json::<Value>().await {
+            if let Some(val) = read_json_bounded(resp, 4 * 1024 * 1024).await {
                 return (parse_nws_geojson_alerts(&val), "NWS Direct".to_string(), true);
             }
         }

@@ -8,47 +8,121 @@ prefix the K1 automated sync key in ~/.ssh/authorized_keys with:
 
 Even if the K1 node is ever compromised, this key can ONLY:
   1. Run 'true' (reachability check)
-  2. Run 'heeler-sqlite-snapshot' / 'heeler-sqlite-cleanup' (WAL-safe .backup of heeler_cache.db)
-  3. Pull read-only files via 'rsync --server --sender' strictly inside the 3 allowed Heeler paths:
+  2. Run 'heeler-sqlite-snapshot' / 'heeler-sqlite-cleanup' (serialized WAL-safe .backup of heeler_cache.db)
+  3. Pull read-only files via 'rsync --server --sender --confine-root=<root>' strictly inside 4 allowed roots:
        - /mnt/heeler-data/heeler-weather/data
+       - /home/HeelerWN/Desktop/HeelerWN AI systm/backend-rs/data
        - /mnt/heeler-data/heeler-weather/training/models
        - /home/HeelerWN/Desktop/HeelerWN AI systm/frontend/dist
-It CANNOT open an interactive shell, write files, or read ~/.config/heeler-weather/*.env!
+It CANNOT open an interactive shell, dereference symlinks (-L/-k/-K), send in-band merge rules
+outside the confined root (--confine-root), write files, or read ~/.config/heeler-weather/*.env!
 """
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import shlex
-import subprocess
+import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 
-PRIMARY_DATA_DIR = Path(os.environ.get("HEELER_GATE_DATA_DIR", "/mnt/heeler-data/heeler-weather/data")).resolve()
-PRIMARY_MODELS_DIR = Path(os.environ.get("HEELER_GATE_MODELS_DIR", "/mnt/heeler-data/heeler-weather/training/models")).resolve()
-PRIMARY_FRONTEND_DIST = Path(
-    os.environ.get("HEELER_GATE_FRONTEND_DIST", "/home/HeelerWN/Desktop/HeelerWN AI systm/frontend/dist")
-).resolve()
+PRIMARY_DATA_DIR = Path("/mnt/heeler-data/heeler-weather/data").resolve()
+PRIMARY_BACKEND_DATA = Path("/home/HeelerWN/Desktop/HeelerWN AI systm/backend-rs/data").resolve()
+PRIMARY_MODELS_DIR = Path("/mnt/heeler-data/heeler-weather/training/models").resolve()
+PRIMARY_FRONTEND_DIST = Path("/home/HeelerWN/Desktop/HeelerWN AI systm/frontend/dist").resolve()
 
-ALLOWED_ROOTS = (PRIMARY_DATA_DIR, PRIMARY_MODELS_DIR, PRIMARY_FRONTEND_DIST)
+ALLOWED_ROOTS = (
+    PRIMARY_DATA_DIR,
+    PRIMARY_BACKEND_DATA,
+    PRIMARY_MODELS_DIR,
+    PRIMARY_FRONTEND_DIST,
+)
 SNAPSHOT_DB = PRIMARY_DATA_DIR / ".heeler_cache_k1_sync.db"
+SNAPSHOT_LOCK = PRIMARY_DATA_DIR / ".heeler_cache_k1_sync.lock"
 SOURCE_DB = PRIMARY_DATA_DIR / "heeler_cache.db"
 
-_SHORT_FLAG_RE = re.compile(r"^-[a-zA-Z0-9.]+$")
+# Strict allowlist of safe read-only rsync short sender flags + optional protocol compatibility tail (e.g. e.iLsfxCIvu).
+# Explicitly forbids -L/-k/-K (symlink traversal), -f/-F (filters), -c (checksum DoS), -s (--protect-args), -T/-B/-b.
+_SHORT_FLAG_RE = re.compile(r"^-[logDtprvzin]+(?:e\d*\.[A-Za-z0-9]+)?$")
 
 
-def _path_allowed(raw_path: str) -> bool:
-    if not raw_path or "\x00" in raw_path or ".." in Path(raw_path).parts:
-        return False
+def _match_allowed_root(raw_path: str) -> tuple[Path, Path] | None:
+    """Return (matched_root, canonical_target) if raw_path is absolute and strictly inside ALLOWED_ROOTS."""
+    if not raw_path or "\x00" in raw_path:
+        return None
+    p = Path(raw_path)
+    if not p.is_absolute() or ".." in p.parts:
+        return None
     try:
-        resolved = Path(raw_path).resolve()
+        resolved = p.resolve(strict=False)
     except OSError:
-        return False
+        return None
     for root in ALLOWED_ROOTS:
         if resolved == root or root in resolved.parents:
-            return True
-    return False
+            return root, resolved
+    return None
+
+
+def _run_sqlite_snapshot() -> int:
+    if not SOURCE_DB.is_file():
+        sys.stderr.write("heeler-k1-sync-gate: source DB missing.\n")
+        return 1
+    os.umask(0o077)
+    lock_fd = os.open(str(SNAPSHOT_LOCK), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    tmp_path = ""
+    try:
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        fd, tmp_path = tempfile.mkstemp(prefix=".heeler_cache_k1_sync.", suffix=".tmp", dir=str(PRIMARY_DATA_DIR))
+        os.fchmod(fd, 0o600)
+        os.close(fd)
+        src = sqlite3.connect(f"file:{SOURCE_DB}?mode=ro", uri=True, timeout=5.0)
+        dst = sqlite3.connect(tmp_path, timeout=5.0)
+        try:
+            src.backup(dst, pages=256, sleep=0.02)
+        finally:
+            dst.close()
+            src.close()
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, SNAPSHOT_DB)
+        tmp_path = ""
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"heeler-k1-sync-gate: sqlite snapshot failed: {exc}\n")
+        return 1
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+
+
+def _run_sqlite_cleanup() -> int:
+    os.umask(0o077)
+    lock_fd = os.open(str(SNAPSHOT_LOCK), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            SNAPSHOT_DB.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return 0
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
 
 
 def main() -> int:
@@ -61,24 +135,10 @@ def main() -> int:
         return 0
 
     if orig == "heeler-sqlite-snapshot":
-        if not SOURCE_DB.is_file():
-            sys.stderr.write("heeler-k1-sync-gate: source DB missing.\n")
-            return 1
-        os.umask(0o077)
-        res = subprocess.run(
-            ["/usr/bin/sqlite3", str(SOURCE_DB), ".timeout 5000", f".backup '{SNAPSHOT_DB}'"],
-            check=False,
-        )
-        if res.returncode == 0 and SNAPSHOT_DB.exists():
-            os.chmod(SNAPSHOT_DB, 0o600)
-        return res.returncode
+        return _run_sqlite_snapshot()
 
     if orig == "heeler-sqlite-cleanup":
-        try:
-            SNAPSHOT_DB.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return 0
+        return _run_sqlite_cleanup()
 
     try:
         argv = shlex.split(orig)
@@ -87,7 +147,7 @@ def main() -> int:
         return 1
 
     # Strict read-only rsync sender validation:
-    #   rsync --server --sender -<safe_flags> [--timeout=N] . <allowed_path>
+    #   rsync --server --sender -<safe_flags> [--timeout=N] [--no-links] . <allowed_path>
     if len(argv) < 5 or argv[0] != "rsync" or argv[1] != "--server" or argv[2] != "--sender":
         sys.stderr.write("heeler-k1-sync-gate: command not allowed.\n")
         return 1
@@ -104,25 +164,42 @@ def main() -> int:
         sys.stderr.write("heeler-k1-sync-gate: exactly one sender path required.\n")
         return 1
 
+    validated_flags: list[str] = []
     for fl in flags:
         if fl.startswith("--timeout="):
             val = fl.split("=", 1)[1]
-            if not val.isdigit() or int(val) > 120:
-                sys.stderr.write("heeler-k1-sync-gate: invalid timeout.\n")
+            if not val.isdigit() or not (1 <= int(val) <= 120):
+                sys.stderr.write("heeler-k1-sync-gate: invalid timeout (must be 1..120).\n")
                 return 1
+            validated_flags.append(fl)
             continue
-        if fl in ("--no-implied-dirs",):
+        if fl in ("--no-implied-dirs", "--no-links"):
+            validated_flags.append(fl)
             continue
-        # Block --protect-args (-s) which hides paths on stdin, and reject unknown long options
-        if not _SHORT_FLAG_RE.match(fl) or "s" in fl.split(".", 1)[0]:
+        if not _SHORT_FLAG_RE.match(fl):
             sys.stderr.write(f"heeler-k1-sync-gate: disallowed rsync option: {fl}\n")
             return 1
+        validated_flags.append(fl)
 
-    if not _path_allowed(targets[0]):
+    raw_target = targets[0]
+    matched = _match_allowed_root(raw_target)
+    if matched is None:
         sys.stderr.write("heeler-k1-sync-gate: target path outside allowed sync roots.\n")
         return 1
+    matched_root, canonical_target = matched
+    target_arg = str(canonical_target) + ("/" if raw_target.endswith("/") else "")
 
-    os.execv("/usr/bin/rsync", ["rsync"] + argv[1:])
+    exec_argv = [
+        "rsync",
+        "--server",
+        "--sender",
+        f"--confine-root={matched_root}",
+        *validated_flags,
+        "--",
+        ".",
+        target_arg,
+    ]
+    os.execv("/usr/bin/rsync", exec_argv)
     return 1
 
 

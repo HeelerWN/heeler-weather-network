@@ -69,7 +69,7 @@ def build_or_load_grid32_lut(
     lut_path = cache_dir / f"rtma_2p5km_grid{GRID_N}_lut_v1.npz"
     if lut_path.exists():
         try:
-            with np.load(lut_path) as z:
+            with np.load(lut_path, allow_pickle=False) as z:
                 idxs = z["idxs"].copy()
                 glen = int(z["grid_len"])
             if glen == expected_len and len(idxs) == GRID_N * GRID_N:

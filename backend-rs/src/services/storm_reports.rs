@@ -103,10 +103,15 @@ pub fn parse_nws_lsr_text(wfo: &str, text: &str) -> Vec<GroundStormReport> {
     while i + 1 < lines.len() {
         let l1 = lines[i];
         let trimmed1 = l1.trim();
-        // LSR entry line 1 starts with "HHMM AM/PM" and ends with "XX.XXN YY.YYW"
-        let starts_time = trimmed1.len() >= 10
-            && trimmed1[..4].bytes().all(|b| b.is_ascii_digit())
-            && (trimmed1[4..].starts_with(" AM") || trimmed1[4..].starts_with(" PM"));
+        // LSR entry line 1 starts with "HHMM AM/PM" and ends with "XX.XXN YY.YYW" (UTF-8 char-boundary safe)
+        let starts_time = trimmed1
+            .get(..4)
+            .map(|p| p.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap_or(false)
+            && trimmed1
+                .get(4..)
+                .map(|r| r.starts_with(" AM") || r.starts_with(" PM"))
+                .unwrap_or(false);
         if !starts_time {
             i += 1;
             continue;
@@ -116,14 +121,11 @@ pub fn parse_nws_lsr_text(wfo: &str, text: &str) -> Vec<GroundStormReport> {
             continue;
         };
 
-        let time_label = trimmed1[..7].trim().to_string();
+        let time_label = trimmed1.get(..7).unwrap_or(trimmed1).trim().to_string();
         let mid1 = l1.get(12..lat_pos).unwrap_or("").trim();
-        // Split event (cols 12..29) and city location (cols 29..lat_pos)
-        let (event, location) = if l1.len() >= 29 && lat_pos > 29 {
-            (
-                l1[12..29].trim().to_string(),
-                l1[29..lat_pos].trim().to_string(),
-            )
+        // Split event (cols 12..29) and city location (cols 29..lat_pos) safely on UTF-8 boundaries
+        let (event, location) = if let (Some(ev_s), Some(loc_s)) = (l1.get(12..29), l1.get(29..lat_pos)) {
+            (ev_s.trim().to_string(), loc_s.trim().to_string())
         } else {
             let parts: Vec<&str> = mid1.split("  ").filter(|s| !s.trim().is_empty()).collect();
             (
@@ -156,9 +158,14 @@ pub fn parse_nws_lsr_text(wfo: &str, text: &str) -> Vec<GroundStormReport> {
             if rt.starts_with("&&") || rt.starts_with("$$") {
                 break;
             }
-            if rt.len() >= 10
-                && rt[..4].bytes().all(|b| b.is_ascii_digit())
-                && (rt[4..].starts_with(" AM") || rt[4..].starts_with(" PM"))
+            if rt
+                .get(..4)
+                .map(|p| p.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or(false)
+                && rt
+                    .get(4..)
+                    .map(|r| r.starts_with(" AM") || r.starts_with(" PM"))
+                    .unwrap_or(false)
             {
                 break;
             }
@@ -224,8 +231,12 @@ pub async fn fetch_arkansas_storm_reports(
     let cutoff = Utc::now() - ChronoDuration::hours(48);
     let mut reports: Vec<GroundStormReport> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut wfo_ok_count = 0usize;
 
     for wfo in AR_WFOS {
+        if crate::services::rate_limit::check_or_err("nws").is_err() {
+            break;
+        }
         let list_url = format!("https://api.weather.gov/products/types/LSR/locations/{}", wfo);
         let Ok(resp) = client
             .get(&list_url)
@@ -237,12 +248,16 @@ pub async fn fetch_arkansas_storm_reports(
         else {
             continue;
         };
+        let Ok(resp) = crate::services::rate_limit::check_response("nws", resp, 300, 3600) else {
+            continue;
+        };
         if !resp.status().is_success() {
             continue;
         }
         let Ok(val) = resp.json::<Value>().await else {
             continue;
         };
+        wfo_ok_count += 1;
         let Some(graph) = val.get("@graph").and_then(|v| v.as_array()) else {
             continue;
         };
@@ -262,9 +277,16 @@ pub async fn fetch_arkansas_storm_reports(
             if iss_dt.with_timezone(&Utc) < cutoff {
                 break;
             }
-            let Some(prod_url) = item.get("@id").and_then(|v| v.as_str()) else {
+            let Some(prod_url) = item
+                .get("@id")
+                .and_then(|v| v.as_str())
+                .filter(|u| crate::services::nws::is_safe_nws_api_url(u))
+            else {
                 continue;
             };
+            if crate::services::rate_limit::check_or_err("nws").is_err() {
+                break;
+            }
             if let Ok(pr) = client
                 .get(prod_url)
                 .header("User-Agent", user_agent)
@@ -273,6 +295,9 @@ pub async fn fetch_arkansas_storm_reports(
                 .send()
                 .await
             {
+                let Ok(pr) = crate::services::rate_limit::check_response("nws", pr, 300, 3600) else {
+                    continue;
+                };
                 if pr.status().is_success() {
                     if let Ok(pv) = pr.json::<Value>().await {
                         if let Some(txt) = pv.get("productText").and_then(|v| v.as_str()) {
@@ -385,7 +410,13 @@ pub async fn fetch_arkansas_storm_reports(
         flood_count,
         reports,
     };
-    cache.set(REPORTS_CACHE_KEY, &out, REPORTS_TTL_SECS);
+    if wfo_ok_count == 0 {
+        if let Some(stale) = cache.get_stale::<GroundStormReportsResponse>(REPORTS_CACHE_KEY) {
+            return stale;
+        }
+    } else {
+        cache.set(REPORTS_CACHE_KEY, &out, REPORTS_TTL_SECS);
+    }
     out
 }
 

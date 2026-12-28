@@ -7,6 +7,8 @@ set -euo pipefail
 # Run as your regular Fedora user (will prompt for sudo only for dnf / grubby / linger):
 #   bash infra/k1-failover/setup-k1-node.sh
 
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DATA_DIR="$HOME/heeler-data/data"
@@ -123,20 +125,27 @@ echo "==> [7/7] Enabling user lingering and STANDBY watchdog/sync services..."
 sudo loginctl enable-linger "$USER"
 systemctl --user daemon-reload
 
-# Keep active weather stack STOPPED/DISABLED in standby (zero GPU/RAM/Open-Meteo usage!)
-systemctl --user disable --now \
-  ollama-k1.service \
-  heeler-weather-k1.service \
-  heeler-fb-poster-k1.timer \
-  heeler-fb-poster-k1.service 2>/dev/null || true
+# Keep active weather stack STOPPED/DISABLED in standby — NEVER disrupt an active live failover!
+if systemctl --user is-active --quiet heeler-weather-k1.service; then
+  echo "    NOTE: K1 failover is currently ACTIVE — skipping disable/stop of active failover services."
+else
+  systemctl --user disable --now \
+    ollama-k1.service \
+    heeler-weather-k1.service \
+    heeler-fb-poster-k1.timer \
+    heeler-fb-poster-k1.service 2>/dev/null || true
+fi
 
 # Enable lightweight watchdog (15 MB RAM) + 30-min standby sync timer (+ K1 monitor & tunnel if configured)
 systemctl --user enable --now heeler-failover-watchdog.service heeler-k1-sync.timer
+systemctl --user try-restart heeler-failover-watchdog.service 2>/dev/null || true
 if [[ -f "$REPO_DIR/infra/scripts/ai-monitor.py" ]]; then
   systemctl --user enable --now heeler-ai-monitor-k1.service
+  systemctl --user try-restart heeler-ai-monitor-k1.service 2>/dev/null || true
 fi
 if [[ -f "$CONF_DIR/cloudflared-failover.env" ]]; then
   systemctl --user enable --now cloudflared-failover.service
+  systemctl --user try-restart cloudflared-failover.service 2>/dev/null || true
 fi
 
 echo ""

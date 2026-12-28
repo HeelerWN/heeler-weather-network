@@ -13,4 +13,4 @@ if [[ -z "${TOKEN}" ]]; then
   echo "ERROR: Admin token not found at ${TOKEN_FILE}. Start heeler-weather.service first." >&2
   exit 1
 fi
-curl -fsS -H "X-Heeler-Admin-Token: ${TOKEN}" "http://127.0.0.1:8000/api/admin/feedback" | python3 -m json.tool
+printf 'header = "X-Heeler-Admin-Token: %s"\n' "${TOKEN}" | curl -fsS -K - "http://127.0.0.1:8000/api/admin/feedback" | python3 -m json.tool

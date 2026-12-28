@@ -815,7 +815,8 @@ export function App() {
           sp.set('lon', customCoords.lon.toFixed(4));
         }
       } else if (selectedLoc && selectedLoc !== 'beebe-ar') {
-        nextPath = `/weather/${selectedLoc}`;
+        const canonicalSlug = selectedLoc === 'helena-ar' ? 'helena-west-helena-ar' : selectedLoc;
+        nextPath = `/weather/${canonicalSlug}`;
       } else if (window.location.pathname.toLowerCase() === '/weather/beebe-ar') {
         nextPath = '/weather/beebe-ar';
       }

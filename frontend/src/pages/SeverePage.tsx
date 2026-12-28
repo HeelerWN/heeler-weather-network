@@ -529,7 +529,12 @@ function renderOfficialSpcPolygons(
     type: 'FeatureCollection',
     features: probFeatures.map((f) => ({
       ...f.rawFeature,
-      properties: { ...(f.rawFeature?.properties ?? {}), __normDn: f.dn },
+      properties: {
+        ...(f.rawFeature?.properties ?? {}),
+        __normDn: f.dn,
+        __tierHex: f.tierHex,
+        __isCategorical: isCategorical,
+      },
     })),
   } as any;
 
@@ -544,14 +549,15 @@ function renderOfficialSpcPolygons(
         interactive: false,
         style: (feat: any) => {
           const dn = Number(feat?.properties?.__normDn ?? feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
-          const tier = spcTierStyle(dn, isTornado);
-          const highTier = isTornado ? dn >= 10 : dn >= 30;
-          const midTier = isTornado ? dn >= 5 : dn >= 15;
+          const hex = feat?.properties?.__tierHex || spcTierStyle(dn, isTornado).hex;
+          const catMode = Boolean(feat?.properties?.__isCategorical);
+          const highTier = catMode ? dn >= 4 : isTornado ? dn >= 10 : dn >= 30;
+          const midTier = catMode ? dn >= 3 : isTornado ? dn >= 5 : dn >= 15;
           return {
             renderer: spcFillRenderer,
-            color: tier.hex,
+            color: hex,
             weight: 0,
-            fillColor: tier.hex,
+            fillColor: hex,
             fillOpacity: highTier ? 0.44 : midTier ? 0.37 : 0.32,
           };
         },
@@ -564,7 +570,8 @@ function renderOfficialSpcPolygons(
       interactive: false,
       style: (feat: any) => {
         const dn = Number(feat?.properties?.__normDn ?? feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
-        const prominent = isTornado ? dn >= 10 : dn >= 15;
+        const catMode = Boolean(feat?.properties?.__isCategorical);
+        const prominent = catMode ? dn >= 3 : isTornado ? dn >= 10 : dn >= 15;
         return {
           renderer: spcBorderRenderer,
           color: '#090d16',
@@ -580,11 +587,12 @@ function renderOfficialSpcPolygons(
       interactive: false,
       style: (feat: any) => {
         const dn = Number(feat?.properties?.__normDn ?? feat?.properties?.DN ?? feat?.properties?.dn ?? 0);
-        const tier = spcTierStyle(dn, isTornado);
-        const prominent = isTornado ? dn >= 10 : dn >= 15;
+        const hex = feat?.properties?.__tierHex || spcTierStyle(dn, isTornado).hex;
+        const catMode = Boolean(feat?.properties?.__isCategorical);
+        const prominent = catMode ? dn >= 3 : isTornado ? dn >= 10 : dn >= 15;
         return {
           renderer: spcBorderRenderer,
-          color: tier.hex,
+          color: hex,
           weight: prominent ? 2.8 : 2.3,
           dashArray: fullFillMode ? undefined : prominent ? '10 6' : '8 5',
           opacity: 1.0,
@@ -2060,15 +2068,22 @@ export function SeverePage({
       {compareMode !== 'heeler' && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600 dark:text-slate-300">
           <span className="font-semibold text-slate-800 dark:text-white">
-            Official NWS SPC ({compareMode === 'overlay' ? 'Dashed Outline + Inner Edge' : compareMode === 'split' ? 'Right Side' : 'Outlook'}):
+            Official NWS SPC ({compareMode === 'overlay' ? 'Dashed Outline + Inner Edge' : compareMode === 'split' ? 'Right Side Shaded' : 'Shaded Outlook'}):
           </span>
           {[
-            { l: 'General Thunder (TSTM)', c: '#4ade80' },
-            { l: '1/5 Marginal', c: '#22c55e' },
-            { l: '2/5+ Severe', c: '#facc15' },
+            { l: 'TSTM', c: '#4ade80' },
+            { l: '1/5 MRGL', c: '#22c55e' },
+            { l: '2/5 SLGT', c: '#facc15' },
+            { l: '3/5 ENH', c: '#f97316' },
+            { l: '4/5 MDT', c: '#ef4444' },
+            { l: '5/5 HIGH', c: '#d946ef' },
           ].map((x) => (
             <span key={x.l} className="inline-flex items-center gap-1">
-              <span className="w-4 h-0 border-t-2 border-dashed inline-block shrink-0" style={{ borderColor: x.c }} />
+              {compareMode === 'overlay' ? (
+                <span className="w-4 h-0 border-t-2 border-dashed inline-block shrink-0" style={{ borderColor: x.c }} />
+              ) : (
+                <span className="w-3 h-2.5 rounded-sm border border-white/40 inline-block shrink-0" style={{ background: x.c }} />
+              )}
               <span className="font-mono">{x.l}</span>
             </span>
           ))}
@@ -2694,7 +2709,11 @@ export function SeverePage({
                   <div className="flex flex-wrap items-center gap-3 text-[11px]">
                     <span className="font-semibold text-slate-600 dark:text-slate-300">Polygon Layers:</span>
                     <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-white">
-                      <span className="w-4 h-0 border-t-2 border-dashed border-amber-400 inline-block shrink-0" />
+                      {extSplitMode ? (
+                        <span className="w-3.5 h-2 rounded-sm border border-amber-400 bg-amber-400/35 inline-block shrink-0" />
+                      ) : (
+                        <span className="w-4 h-0 border-t-2 border-dashed border-amber-400 inline-block shrink-0" />
+                      )}
                       Official NWS SPC ({extSplitMode ? 'right side shaded' : 'dashed outline + inner edge ribbon'})
                     </span>
                     <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300">

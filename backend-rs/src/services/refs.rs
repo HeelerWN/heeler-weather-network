@@ -503,6 +503,7 @@ impl Refs3kmSnapshot {
         }
     }
 
+    #[allow(dead_code)]
     pub fn ai_severe_facts(&self, day: u8) -> Option<String> {
         let s = self.severe_summary(day)?;
         Some(format!(

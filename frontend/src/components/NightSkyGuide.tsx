@@ -771,12 +771,10 @@ export function NightSkyGuide({ homeData, viewMode }: Props) {
                       </span>
                     )}
                   </div>
-                  {sh.currentRateAr && (
+                  {sh.currentRateAr && sh.daysUntilPeak !== 0 && (
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300 border-t border-indigo-500/20 pt-1">
                       <span>
-                        {sh.daysUntilPeak === 0
-                          ? 'Peak night rate in Arkansas'
-                          : sh.daysUntilPeak > 0
+                        {sh.daysUntilPeak > 0
                           ? `Expected Peak (${sh.peakDateLabel})`
                           : `Peak Rate (${sh.peakDateLabel})`}
                       </span>
