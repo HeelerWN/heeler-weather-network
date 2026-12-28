@@ -827,6 +827,12 @@ def check_live_posture() -> dict[str, Any]:
     failover_code, _, _ = http_probe_headers("https://failover.heelerwn.com/api/health", timeout=6.0)
     failover_publicly_exposed = bool(failover_code is not None and 200 <= failover_code < 300)
 
+    monitor_origin_code, _, _ = http_probe_headers("https://monitor-origin.heelerwn.com/", timeout=6.0)
+    monitor_origin_publicly_exposed = bool(monitor_origin_code is not None and 200 <= monitor_origin_code < 300)
+
+    monitor_k1_code, _, _ = http_probe_headers("https://monitor-k1.heelerwn.com/", timeout=6.0)
+    monitor_k1_publicly_exposed = bool(monitor_k1_code is not None and 200 <= monitor_k1_code < 300)
+
     cfg_dir = HOME / ".config" / "heeler-weather"
     perm_paths = [
         cfg_dir,
@@ -858,6 +864,10 @@ def check_live_posture() -> dict[str, Any]:
         "origin_publicly_exposed": origin_publicly_exposed,
         "failover_origin_health_status": failover_code,
         "failover_origin_publicly_exposed": failover_publicly_exposed,
+        "monitor_origin_status": monitor_origin_code,
+        "monitor_origin_publicly_exposed": monitor_origin_publicly_exposed,
+        "monitor_k1_status": monitor_k1_code,
+        "monitor_k1_publicly_exposed": monitor_k1_publicly_exposed,
         "permission_failures": perm_failures,
     }
 
@@ -1005,6 +1015,10 @@ def main() -> int:
             action_required_reasons.append("origin.heelerwn.com publicly reachable without auth")
         if posture_res.get("failover_origin_publicly_exposed"):
             action_required_reasons.append("failover.heelerwn.com publicly reachable without auth")
+        if posture_res.get("monitor_origin_publicly_exposed"):
+            action_required_reasons.append("monitor-origin.heelerwn.com publicly reachable without auth")
+        if posture_res.get("monitor_k1_publicly_exposed"):
+            action_required_reasons.append("monitor-k1.heelerwn.com publicly reachable without auth")
         if rust_res.get("status") == "error" or js_res.get("status") == "error" or py_res.get("status") == "error":
             warning_reasons.append("one or more audit scanners returned an error")
 
