@@ -824,9 +824,14 @@ def check_live_posture() -> dict[str, Any]:
     origin_code, _, _ = http_probe_headers("https://origin.heelerwn.com/api/health", timeout=6.0)
     origin_publicly_exposed = bool(origin_code is not None and 200 <= origin_code < 300)
 
+    failover_code, _, _ = http_probe_headers("https://failover.heelerwn.com/api/health", timeout=6.0)
+    failover_publicly_exposed = bool(failover_code is not None and 200 <= failover_code < 300)
+
     cfg_dir = HOME / ".config" / "heeler-weather"
     perm_paths = [
         cfg_dir,
+        cfg_dir / "origin-secret.env",
+        cfg_dir / "admin.token",
         cfg_dir / "facebook.env",
         cfg_dir / "cloudflared.env",
         cfg_dir / "monitor-cf.env",
@@ -851,6 +856,8 @@ def check_live_posture() -> dict[str, Any]:
         "local_root_missing_headers": missing_local,
         "origin_health_status": origin_code,
         "origin_publicly_exposed": origin_publicly_exposed,
+        "failover_origin_health_status": failover_code,
+        "failover_origin_publicly_exposed": failover_publicly_exposed,
         "permission_failures": perm_failures,
     }
 
@@ -995,7 +1002,9 @@ def main() -> int:
         if posture_res.get("local_root_missing_headers"):
             warning_reasons.append(f"local root missing headers: {posture_res['local_root_missing_headers']}")
         if posture_res.get("origin_publicly_exposed"):
-            warning_reasons.append("origin.heelerwn.com publicly reachable without auth")
+            action_required_reasons.append("origin.heelerwn.com publicly reachable without auth")
+        if posture_res.get("failover_origin_publicly_exposed"):
+            action_required_reasons.append("failover.heelerwn.com publicly reachable without auth")
         if rust_res.get("status") == "error" or js_res.get("status") == "error" or py_res.get("status") == "error":
             warning_reasons.append("one or more audit scanners returned an error")
 

@@ -11,8 +11,18 @@ Environment=HEELER_OLLAMA_URL=http://127.0.0.1:11434
 Environment=HEELER_OLLAMA_SURGE_URL=http://127.0.0.1:11434
 Environment=HEELER_PRIMARY_MODEL=heeler-met-surge:7b-v4
 Environment=HEELER_SURGE_MODEL=heeler-met-surge:7b-v4
+Environment=OPENBLAS_NUM_THREADS=4
+Environment=OMP_NUM_THREADS=4
+Environment=MKL_NUM_THREADS=4
 ExecStart="__REPO_DIR__/backend/.venv/bin/python" "__REPO_DIR__/infra/scripts/fb-autoposter.py" --daemon-tick
 Nice=5
 NoNewPrivileges=true
 UMask=0077
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+TasksMax=128
 MemoryMax=2G

@@ -150,12 +150,23 @@ class FailoverController:
         self.failover_after = max(2, int(cfg.get("FAILOVER_AFTER_FAILS", "3")))
         self.failback_after = max(2, int(cfg.get("FAILBACK_AFTER_OK", "6")))
         self.enable_fb = cfg.get("ENABLE_FB_POSTER_ON_FAILOVER", "1").strip() in ("1", "true", "yes", "on")
+        self.fb_failover_delay_sec = max(0, int(cfg.get("FB_FAILOVER_DELAY_SEC", "300")))
         self.cohost_ollama_url = cfg.get("COHOST_OLLAMA_URL", "http://127.0.0.1:11435").strip().rstrip("/")
         self.cohost_reload_on_standby = cfg.get("COHOST_RELOAD_ON_STANDBY", "1").strip() in ("1", "true", "yes", "on")
-        self.status_bind = cfg.get("STATUS_HTTP_BIND", "127.0.0.1").strip()
+        raw_bind = cfg.get("STATUS_HTTP_BIND", "127.0.0.1").strip() or "127.0.0.1"
+        allow_non_loopback = cfg.get("ALLOW_NON_LOOPBACK_STATUS", "0").strip() in ("1", "true", "yes", "on")
+        if raw_bind in ("0.0.0.0", "::", "*") and not allow_non_loopback:
+            print(
+                f"[watchdog] WARNING: Refusing wildcard STATUS_HTTP_BIND='{raw_bind}' (prevents LAN exposure). "
+                "Using 127.0.0.1 (or bind to your specific Podman bridge IP).",
+                flush=True,
+            )
+            raw_bind = "127.0.0.1"
+        self.status_bind = raw_bind
         self.status_port = int(cfg.get("STATUS_HTTP_PORT", "8790"))
         self.status_file = Path(cfg.get("HA_STATUS_FILE", str(DEFAULT_DATA_DIR / "failover_status.json")))
         self.cohost_state_file = self.status_file.parent / ".cohost_unloaded_models.json"
+        self.failover_started_mono: float | None = time.monotonic() if unit_is_active(UNIT_BACKEND) else None
 
         self.lock = threading.Lock()
         self.mode = "FAILOVER_ACTIVE" if unit_is_active(UNIT_BACKEND) else "STANDBY"
@@ -342,7 +353,7 @@ class FailoverController:
                 pass
             raise
 
-    def activate_failover(self, reason: str) -> None:
+    def activate_failover(self, reason: str, immediate_fb: bool = False) -> None:
         print(f"[watchdog] ACTIVATING K1 FAILOVER ({reason})", flush=True)
         # Release co-hosted Home Assistant/Cortana GPU model (e.g. gemma4:26b on :11435) BEFORE loading Heeler 7B
         # so the Radeon 680M + 40 GB RAM never OOM during a blackout (Home Assistant containers stay 100% online!)
@@ -359,15 +370,43 @@ class FailoverController:
             time.sleep(1)
         if unit_exists(UNIT_TUNNEL) and (CONF_DIR / "cloudflared-failover.env").exists():
             run_systemctl("start", UNIT_TUNNEL)
-        if self.enable_fb and unit_exists(UNIT_FB_TIMER) and FB_ENV_FILE.exists():
+        # Delay starting K1 FB poster during automatic failover (default 5 min) so brief primary tunnel flaps
+        # never cause duplicate Facebook posts while primary is still online.
+        if (
+            self.enable_fb
+            and (immediate_fb or self.fb_failover_delay_sec <= 0)
+            and unit_exists(UNIT_FB_TIMER)
+            and FB_ENV_FILE.exists()
+        ):
             run_systemctl("start", UNIT_FB_TIMER)
+        elif self.enable_fb and unit_exists(UNIT_FB_TIMER) and FB_ENV_FILE.exists():
+            print(
+                f"[watchdog] Deferring K1 Facebook poster for {self.fb_failover_delay_sec}s to prevent split-brain posts on short tunnel flaps.",
+                flush=True,
+            )
         now = utc_now_iso()
         with self.lock:
             self.mode = "FAILOVER_ACTIVE"
             self.failover_since_utc = self.failover_since_utc or now
+            self.failover_started_mono = self.failover_started_mono or time.monotonic()
             self.last_transition_utc = now
         self.write_status_file()
         print("[watchdog] K1 FAILOVER ACTIVE — serving backup-k1-ai via failover.heelerwn.com", flush=True)
+
+    def _maybe_enable_deferred_fb_poster(self) -> None:
+        if not self.enable_fb or not unit_exists(UNIT_FB_TIMER) or not FB_ENV_FILE.exists():
+            return
+        with self.lock:
+            is_active = self.mode == "FAILOVER_ACTIVE"
+            started = self.failover_started_mono
+        if not is_active or started is None:
+            return
+        if (time.monotonic() - started) >= self.fb_failover_delay_sec and not unit_is_active(UNIT_FB_TIMER):
+            print(
+                f"[watchdog] Failover active >= {self.fb_failover_delay_sec}s — enabling K1 Facebook poster timer.",
+                flush=True,
+            )
+            run_systemctl("start", UNIT_FB_TIMER)
 
     def return_to_standby(self, reason: str, wait_cohost_reload: bool = False) -> None:
         print(f"[watchdog] RETURNING K1 TO STANDBY ({reason})", flush=True)
@@ -386,29 +425,55 @@ class FailoverController:
         with self.lock:
             self.mode = "STANDBY"
             self.failover_since_utc = None
+            self.failover_started_mono = None
             self.last_transition_utc = now
         self.write_status_file()
         print("[watchdog] K1 STANDBY RESTORED — Heeler services stopped (0% GPU/API usage)", flush=True)
         self._reload_cohost_gpu_models(wait=wait_cohost_reload)
 
     def check_once(self) -> None:
-        hdrs: dict[str, str] = {"User-Agent": "HeelerK1Watchdog/1.0"}
-        if self.origin_secret:
-            hdrs["X-Heeler-Origin-Secret"] = self.origin_secret
+        now = utc_now_iso()
+        if not self.origin_secret:
+            # Fail-safe: never trigger a split-brain failover if local origin-secret.env is missing!
+            with self.lock:
+                self.last_check_utc = now
+                self.last_primary_http = 0
+                self.last_primary_error = "CONFIG ERROR: missing HEELER_ORIGIN_SHARED_SECRET in origin-secret.env"
+                self.consecutive_fails = 0
+            print(f"[watchdog] {self.last_primary_error}", flush=True)
+            self.write_status_file()
+            return
+
+        hdrs: dict[str, str] = {
+            "User-Agent": "HeelerK1Watchdog/1.0",
+            "X-Heeler-Origin-Secret": self.origin_secret,
+        }
 
         ok, code, detail = http_check(self.primary_url, headers=hdrs, timeout=10)
-        if ok and '"status"' in detail and '"ok"' in detail:
-            primary_ok = True
-            err_msg = ""
-        elif ok:
-            primary_ok = True
-            err_msg = ""
+        auth_mismatch = False
+        primary_ok = False
+        err_msg = ""
+        if ok:
+            try:
+                parsed = json.loads(detail)
+                if isinstance(parsed, dict) and str(parsed.get("status", "")).lower() == "ok":
+                    primary_ok = True
+                else:
+                    err_msg = f"Unexpected health JSON payload (HTTP {code})"
+            except Exception:
+                # Fallback if response exceeded 512 bytes and JSON was truncated, still require valid JSON prefix
+                if detail.lstrip().startswith("{") and '"status"' in detail and '"ok"' in detail:
+                    primary_ok = True
+                else:
+                    err_msg = f"Non-JSON HTTP {code} from primary health probe"
+        elif code in (401, 403):
+            # WAF/secret mismatch is a local config issue, NOT a primary outage — do NOT trigger split-brain failover!
+            auth_mismatch = True
+            err_msg = f"Primary WAF rejected origin secret (HTTP {code}) — check ~/.config/heeler-weather/origin-secret.env"
         else:
-            primary_ok = False
             err_msg = detail
 
-        wan_ok = True if primary_ok else check_internet_online()
-        now = utc_now_iso()
+        wan_ok = True if (primary_ok or auth_mismatch) else check_internet_online()
 
         trigger_failover = False
         trigger_failback = False
@@ -419,7 +484,11 @@ class FailoverController:
             self.primary_healthy = primary_ok
             self.internet_online = wan_ok
 
-            if primary_ok:
+            if auth_mismatch:
+                self.consecutive_fails = 0
+                self.consecutive_ok = 0
+                print(f"[watchdog] WARNING: {err_msg}", flush=True)
+            elif primary_ok:
                 self.consecutive_fails = 0
                 self.consecutive_ok += 1
                 if self.mode == "FAILOVER_ACTIVE" and self.manual_override != "failover":
@@ -441,6 +510,7 @@ class FailoverController:
         elif trigger_failback:
             self.return_to_standby(f"primary healthy for {self.failback_after} consecutive checks")
         else:
+            self._maybe_enable_deferred_fb_poster()
             self.write_status_file()
 
 
@@ -448,26 +518,43 @@ def start_status_http_server(ctrl: FailoverController) -> socketserver.TCPServer
     if ctrl.status_port <= 0:
         return None
 
+    conn_sem = threading.BoundedSemaphore(8)
+
     class ReusableTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         allow_reuse_address = True
         daemon_threads = True
+        request_queue_size = 16
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            self.request.settimeout(3.0)
+            super().setup()
+
         def log_message(self, format: str, *args: Any) -> None:
             return  # Quiet status server
 
         def do_GET(self) -> None:
-            if self.path not in ("/", "/status", "/health"):
-                self.send_response(404)
+            if not conn_sem.acquire(blocking=False):
+                self.send_response(503)
                 self.end_headers()
                 return
-            payload = json.dumps(ctrl.snapshot()).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            try:
+                if self.path not in ("/", "/status", "/health"):
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                payload = json.dumps(ctrl.snapshot()).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            finally:
+                conn_sem.release()
 
     try:
         srv = ReusableTCPServer((ctrl.status_bind, ctrl.status_port), Handler)

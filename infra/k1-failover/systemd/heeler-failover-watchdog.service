@@ -11,6 +11,11 @@ RestartSec=10
 Nice=5
 NoNewPrivileges=true
 UMask=0077
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 MemoryMax=256M
 TasksMax=32
 

@@ -17,6 +17,11 @@ RestartSec=5
 TimeoutStopSec=20
 NoNewPrivileges=true
 UMask=0077
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 MemoryMax=22G
 TasksMax=512
 

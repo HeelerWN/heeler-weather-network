@@ -113,7 +113,7 @@ python3 ~/heeler-weather-network/infra/k1-failover/failover-watchdog.py --force-
 
 ### Home Assistant Integration (`configuration.yaml`)
 
-If your Home Assistant Podman container uses `--network=host`, add a REST sensor pointing at `http://127.0.0.1:8790/status` (or set `STATUS_HTTP_BIND=0.0.0.0` in `k1-failover.env` + allow port `8790` from Podman's subnet if using bridge networking):
+If your Home Assistant Podman container uses `--network=host`, add a REST sensor pointing at `http://127.0.0.1:8790/status` (if using bridge networking, bind `STATUS_HTTP_BIND` to your Podman bridge IP such as `10.88.0.1`—**never** `0.0.0.0` on a LAN firewall):
 
 ```yaml
 rest:
@@ -128,3 +128,30 @@ rest:
           - last_primary_error
           - services
 ```
+
+---
+
+## Step 7 — Production Security Hardening (Recommended)
+
+1. **Peer-Only Key-Auth SSH & Firewall (both machines, set DHCP reservations first):**
+   ```bash
+   # On Primary Workstation (192.168.1.121) — allow ONLY K1 (192.168.1.36):
+   sudo bash infra/k1-failover/harden-host-ssh.sh \
+     --listen-ip 192.168.1.121 --peer-ip 192.168.1.36 --allow-user HeelerWN
+
+   # On K1 (192.168.1.36) — allow ONLY Primary (192.168.1.121):
+   sudo bash infra/k1-failover/harden-host-ssh.sh \
+     --listen-ip 192.168.1.36 --peer-ip 192.168.1.121 --allow-user HEELER_2
+   ```
+2. **Least-Privilege Forced-Command Sync Key on Primary:**
+   Install `heeler-k1-sync-gate.py` at `/usr/local/bin/heeler-k1-sync-gate` (`chmod 755`), prefix the K1 sync key in Primary `~/.ssh/authorized_keys` with:
+   ```text
+   from="192.168.1.36",restrict,command="/usr/local/bin/heeler-k1-sync-gate" ssh-ed25519 AAAA...
+   ```
+   and set `PRIMARY_SYNC_RESTRICTED=1` in K1 `~/.config/heeler-weather/k1-failover.env`.
+3. **Encrypted Disaster-Recovery Backups:**
+   `bash infra/k1-failover/backup-from-primary.sh` automatically encrypts primary secret configs into `config.tar.gz.gpg` (AES-256) so Main PC tokens are never stored in plaintext on K1's live disk.
+4. **Automated Fedora Security Patches on K1:**
+   Run `sudo bash infra/scripts/setup-os-security-updates.sh` on K1 to enable weekly security-only `dnf5-automatic.timer` (`reboot = never`).
+5. **Physical Blackout Readiness:**
+   Verify `Restore AC Power Loss = Power On` in K1 BIOS, place **modem/ONT + router + K1** on UPS battery, and optionally enable LUKS + AMD fTPM 2.0 auto-unlock (`systemd-cryptenroll --tpm2-device=auto`).

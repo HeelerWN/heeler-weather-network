@@ -70,7 +70,7 @@ fi
 
 echo "==> [6/7] Preparing directories, default config, and K1 systemd user units..."
 mkdir -p "$DATA_DIR" "$MODELS_DIR" "$CONF_DIR" "$UNIT_DIR" "$REPO_DIR/frontend/dist"
-chmod 700 "$CONF_DIR"
+chmod 700 "$CONF_DIR" "$DATA_DIR" "$MODELS_DIR"
 
 if [[ ! -f "$CONF_DIR/k1-failover.env" ]]; then
   (
@@ -82,12 +82,13 @@ CHECK_INTERVAL_SEC=30
 FAILOVER_AFTER_FAILS=3
 FAILBACK_AFTER_OK=6
 ENABLE_FB_POSTER_ON_FAILOVER=1
+FB_FAILOVER_DELAY_SEC=300
 
 # Co-hosted Home Assistant / Cortana Ollama GPU handoff (unloads pinned GPU model on failover, reloads on standby)
 COHOST_OLLAMA_URL=http://127.0.0.1:11435
 COHOST_RELOAD_ON_STANDBY=1
 
-# Home Assistant local REST sensor endpoint (default loopback only; set 0.0.0.0 if HA container uses bridge networking)
+# Home Assistant local REST sensor endpoint (loopback only — never bind 0.0.0.0 on LAN!)
 STATUS_HTTP_BIND=127.0.0.1
 STATUS_HTTP_PORT=8790
 HA_STATUS_FILE=$HOME/heeler-data/failover_status.json
@@ -95,6 +96,7 @@ HA_STATUS_FILE=$HOME/heeler-data/failover_status.json
 # Optional LAN standby sync over SSH (leave blank to run 100% standalone live mode)
 # Example: PRIMARY_SSH_TARGET=HeelerWN@192.168.1.121
 PRIMARY_SSH_TARGET=
+PRIMARY_SYNC_RESTRICTED=0
 PRIMARY_DATA_DIR="/mnt/heeler-data/heeler-weather/data"
 PRIMARY_MODELS_DIR="/mnt/heeler-data/heeler-weather/training/models"
 PRIMARY_REPO_DIR="/home/HeelerWN/Desktop/HeelerWN AI systm"
@@ -135,3 +137,4 @@ echo "  1. Copy ~/.config/heeler-weather/origin-secret.env from your main rig (c
 echo "  2. Copy heeler-met-surge-7b-v4-q6_k.gguf + Modelfile.surge7b-v4 and register with Ollama."
 echo "  3. Run: bash infra/k1-failover/setup-k1-tunnel.sh  (for failover.heelerwn.com)"
 echo "  4. Check watchdog status: python3 infra/k1-failover/failover-watchdog.py --status"
+echo "  5. Enable Fedora security-only auto-updates: sudo bash infra/scripts/setup-os-security-updates.sh"

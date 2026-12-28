@@ -5,10 +5,17 @@ set -euo pipefail
 # Saves the Cloudflare Tunnel token atomically with chmod 600 and installs
 # cloudflared-failover.service in STANDBY mode (started automatically by watchdog).
 
-RAW_INPUT="${*:-}"
-if [[ -z "$RAW_INPUT" ]]; then
+if [[ $# -gt 0 ]]; then
+  echo "ERROR: Do not pass the Cloudflare Tunnel token on the command line (it leaks into shell history and /proc/cmdline)." >&2
+  echo "Run without arguments for a hidden prompt, or pipe via stdin: bash infra/k1-failover/setup-k1-tunnel.sh" >&2
+  exit 1
+fi
+
+if [[ -t 0 ]]; then
   read -r -s -p "Paste Cloudflare Failover Tunnel Token (failover.heelerwn.com, hidden): " RAW_INPUT
   echo ""
+else
+  IFS= read -r RAW_INPUT || true
 fi
 if [[ -z "$RAW_INPUT" ]]; then
   echo "ERROR: A Cloudflare Tunnel token is required." >&2

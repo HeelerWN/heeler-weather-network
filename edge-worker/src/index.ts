@@ -1958,7 +1958,10 @@ export default {
           redirect: "manual",
           signal: controller.signal,
         });
-        if (originResp.status < 500) {
+        const isPublicRead = request.method === "GET" || request.method === "HEAD";
+        // Treat unexpected origin 403 on public GET/HEAD routes (e.g., WAF secret drift on one origin)
+        // as a failed origin attempt so Cloudflare still fails over cleanly to Tier 2 / Tier 3 NWS.
+        if (originResp.status < 500 && !(isPublicRead && originResp.status === 403)) {
           if (target.isBackup) {
             backupConsecutiveCoreFailures = 0;
           } else {
@@ -1990,8 +1993,8 @@ export default {
           originResult = { status: originResp.status, headers: hdrPairs, body: bodyBytes, tag: target.tag };
           break;
         } else {
-          // Trip per-origin breaker on Cloudflare Tunnel connectivity 52x/530 OR >= 3 consecutive core failures
-          const isTunnelDown = originResp.status >= 520;
+          // Trip per-origin breaker on Cloudflare Tunnel connectivity 52x/530, unexpected 403 drift, OR >= 3 consecutive core failures
+          const isTunnelDown = originResp.status >= 520 || (isPublicRead && originResp.status === 403);
           if (target.isBackup) {
             if (isTunnelDown) {
               backupOriginCircuitOpenUntil = Date.now() + 20_000;
