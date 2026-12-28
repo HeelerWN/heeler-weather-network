@@ -83,6 +83,10 @@ FAILOVER_AFTER_FAILS=3
 FAILBACK_AFTER_OK=6
 ENABLE_FB_POSTER_ON_FAILOVER=1
 
+# Co-hosted Home Assistant / Cortana Ollama GPU handoff (unloads pinned GPU model on failover, reloads on standby)
+COHOST_OLLAMA_URL=http://127.0.0.1:11435
+COHOST_RELOAD_ON_STANDBY=1
+
 # Home Assistant local REST sensor endpoint (default loopback only; set 0.0.0.0 if HA container uses bridge networking)
 STATUS_HTTP_BIND=127.0.0.1
 STATUS_HTTP_PORT=8790

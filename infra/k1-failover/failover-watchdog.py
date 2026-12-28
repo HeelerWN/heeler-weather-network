@@ -128,6 +128,20 @@ def check_internet_online() -> bool:
     return False
 
 
+def http_json(url: str, payload: dict[str, Any] | None = None, timeout: int = 15) -> tuple[bool, Any]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return True, (json.loads(raw) if raw.strip() else {})
+    except Exception as e:
+        return False, str(e)[:160]
+
+
 class FailoverController:
     def __init__(self, cfg: dict[str, str], origin_secret: str) -> None:
         self.primary_url = cfg.get("PRIMARY_HEALTH_URL", "https://origin.heelerwn.com/api/health").strip()
@@ -136,9 +150,12 @@ class FailoverController:
         self.failover_after = max(2, int(cfg.get("FAILOVER_AFTER_FAILS", "3")))
         self.failback_after = max(2, int(cfg.get("FAILBACK_AFTER_OK", "6")))
         self.enable_fb = cfg.get("ENABLE_FB_POSTER_ON_FAILOVER", "1").strip() in ("1", "true", "yes", "on")
+        self.cohost_ollama_url = cfg.get("COHOST_OLLAMA_URL", "http://127.0.0.1:11435").strip().rstrip("/")
+        self.cohost_reload_on_standby = cfg.get("COHOST_RELOAD_ON_STANDBY", "1").strip() in ("1", "true", "yes", "on")
         self.status_bind = cfg.get("STATUS_HTTP_BIND", "127.0.0.1").strip()
         self.status_port = int(cfg.get("STATUS_HTTP_PORT", "8790"))
         self.status_file = Path(cfg.get("HA_STATUS_FILE", str(DEFAULT_DATA_DIR / "failover_status.json")))
+        self.cohost_state_file = self.status_file.parent / ".cohost_unloaded_models.json"
 
         self.lock = threading.Lock()
         self.mode = "FAILOVER_ACTIVE" if unit_is_active(UNIT_BACKEND) else "STANDBY"
@@ -152,6 +169,133 @@ class FailoverController:
         self.last_primary_error = ""
         self.failover_since_utc: str | None = utc_now_iso() if self.mode == "FAILOVER_ACTIVE" else None
         self.last_transition_utc: str | None = None
+        self.cohost_unloaded_models: list[dict[str, Any]] = self._load_cohost_state()
+
+    def _load_cohost_state(self) -> list[dict[str, Any]]:
+        try:
+            if self.cohost_state_file.exists():
+                raw = json.loads(self.cohost_state_file.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    return [m for m in raw if isinstance(m, dict) and m.get("name")]
+        except Exception:
+            pass
+        return []
+
+    def _save_cohost_state(self, models: list[dict[str, Any]]) -> None:
+        self.cohost_state_file.parent.mkdir(parents=True, exist_ok=True)
+        if not models:
+            try:
+                self.cohost_state_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        fd, tmp = tempfile.mkstemp(dir=str(self.cohost_state_file.parent), prefix=".cohost_state.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                json.dump(models, fp, indent=2)
+                fp.write("\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.cohost_state_file)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    def _unload_cohost_gpu_models(self) -> None:
+        """Gracefully unload models from co-hosted Home Assistant/Cortana Ollama (e.g. :11435)
+        to free Radeon 680M GPU/GTT memory during failover — WITHOUT stopping Home Assistant or Podman!"""
+        if not self.cohost_ollama_url:
+            return
+        ok, data = http_json(f"{self.cohost_ollama_url}/api/ps", timeout=5)
+        if not ok or not isinstance(data, dict):
+            return
+        running = data.get("models") or []
+        if not running:
+            return
+        recorded: list[dict[str, Any]] = []
+        for entry in running:
+            name = str(entry.get("name") or entry.get("model") or "").strip()
+            if not name:
+                continue
+            exp_str = str(entry.get("expires_at") or "")
+            # Ollama uses a far-future year (e.g. 2317/2922 or >2100) for keep_alive=-1 ("Forever")
+            is_forever = False
+            try:
+                if exp_str and int(exp_str[:4]) >= 2100:
+                    is_forever = True
+            except Exception:
+                pass
+            ctx_len = int(entry.get("context_length") or 0)
+            recorded.append({
+                "name": name,
+                "keep_alive": -1 if is_forever else "30m",
+                "context_length": ctx_len,
+            })
+            u_ok, u_err = http_json(
+                f"{self.cohost_ollama_url}/api/generate",
+                {"model": name, "prompt": "", "keep_alive": 0},
+                timeout=15,
+            )
+            if u_ok:
+                print(f"[watchdog] GPU handoff: unloaded co-host model '{name}' from {self.cohost_ollama_url}", flush=True)
+            else:
+                print(f"[watchdog] WARNING: failed to unload co-host model '{name}': {u_err}", flush=True)
+        if recorded:
+            with self.lock:
+                self.cohost_unloaded_models = recorded
+            self._save_cohost_state(recorded)
+            # Give amdgpu/Vulkan up to 4s to reclaim GTT/VRAM before loading Heeler model
+            for _ in range(4):
+                ok_ps, ps_now = http_json(f"{self.cohost_ollama_url}/api/ps", timeout=3)
+                if ok_ps and isinstance(ps_now, dict) and not (ps_now.get("models") or []):
+                    break
+                time.sleep(1)
+
+    def _reload_cohost_gpu_models(self, wait: bool = False) -> None:
+        """Reload any co-host Ollama model(s) we unloaded when returning to STANDBY."""
+        if not self.cohost_ollama_url or not self.cohost_reload_on_standby:
+            return
+        models = self._load_cohost_state()
+        if not models:
+            with self.lock:
+                models = list(self.cohost_unloaded_models)
+        if not models:
+            return
+
+        def _do_reload() -> None:
+            # Brief pause so ollama-k1 fully releases Vulkan memory before co-host reloads
+            time.sleep(2)
+            reloaded_all = True
+            for m in models:
+                name = str(m.get("name") or "").strip()
+                if not name:
+                    continue
+                payload: dict[str, Any] = {
+                    "model": name,
+                    "prompt": "",
+                    "keep_alive": m.get("keep_alive", -1),
+                }
+                ctx_len = int(m.get("context_length") or 0)
+                if ctx_len > 0:
+                    payload["options"] = {"num_ctx": ctx_len}
+                print(f"[watchdog] GPU handoff: reloading co-host model '{name}' into {self.cohost_ollama_url}...", flush=True)
+                ok, err = http_json(f"{self.cohost_ollama_url}/api/generate", payload, timeout=120)
+                if ok:
+                    print(f"[watchdog] GPU handoff: restored '{name}' on {self.cohost_ollama_url}", flush=True)
+                else:
+                    reloaded_all = False
+                    print(f"[watchdog] WARNING: failed to reload co-host model '{name}': {err}", flush=True)
+            if reloaded_all:
+                with self.lock:
+                    self.cohost_unloaded_models = []
+                self._save_cohost_state([])
+                self.write_status_file()
+
+        if wait:
+            _do_reload()
+        else:
+            threading.Thread(target=_do_reload, daemon=True).start()
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
@@ -171,6 +315,8 @@ class FailoverController:
                 "last_check_utc": self.last_check_utc,
                 "failover_since_utc": self.failover_since_utc,
                 "last_transition_utc": self.last_transition_utc,
+                "cohost_gpu_handed_off": bool(self.cohost_unloaded_models),
+                "cohost_unloaded_models": [m.get("name") for m in self.cohost_unloaded_models],
                 "services": {
                     "ollama": unit_is_active(UNIT_OLLAMA),
                     "backend": unit_is_active(UNIT_BACKEND),
@@ -198,6 +344,9 @@ class FailoverController:
 
     def activate_failover(self, reason: str) -> None:
         print(f"[watchdog] ACTIVATING K1 FAILOVER ({reason})", flush=True)
+        # Release co-hosted Home Assistant/Cortana GPU model (e.g. gemma4:26b on :11435) BEFORE loading Heeler 7B
+        # so the Radeon 680M + 40 GB RAM never OOM during a blackout (Home Assistant containers stay 100% online!)
+        self._unload_cohost_gpu_models()
         if unit_exists(UNIT_OLLAMA):
             run_systemctl("start", UNIT_OLLAMA)
         if unit_exists(UNIT_BACKEND):
@@ -220,7 +369,7 @@ class FailoverController:
         self.write_status_file()
         print("[watchdog] K1 FAILOVER ACTIVE — serving backup-k1-ai via failover.heelerwn.com", flush=True)
 
-    def return_to_standby(self, reason: str) -> None:
+    def return_to_standby(self, reason: str, wait_cohost_reload: bool = False) -> None:
         print(f"[watchdog] RETURNING K1 TO STANDBY ({reason})", flush=True)
         # Stop Facebook poster FIRST so there is zero overlap with Primary
         if unit_exists(UNIT_FB_TIMER):
@@ -240,6 +389,7 @@ class FailoverController:
             self.last_transition_utc = now
         self.write_status_file()
         print("[watchdog] K1 STANDBY RESTORED — Heeler services stopped (0% GPU/API usage)", flush=True)
+        self._reload_cohost_gpu_models(wait=wait_cohost_reload)
 
     def check_once(self) -> None:
         hdrs: dict[str, str] = {"User-Agent": "HeelerK1Watchdog/1.0"}
@@ -351,7 +501,7 @@ def main() -> int:
         ctrl.activate_failover("manual --force-failover")
         return 0
     if args.force_standby:
-        ctrl.return_to_standby("manual --force-standby")
+        ctrl.return_to_standby("manual --force-standby", wait_cohost_reload=True)
         return 0
     if args.once:
         ctrl.check_once()
