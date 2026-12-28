@@ -8,7 +8,7 @@ Type=simple
 ExecStart=/usr/bin/python3 "/home/HeelerWN/Desktop/HeelerWN AI systm/infra/scripts/ai-monitor.py"
 EnvironmentFile=-%h/.config/heeler-weather/monitor-cf.env
 Environment=HEELER_MONITOR_PORT=8787
-Environment=HEELER_MONITOR_CF_HOSTS=monitor.heelerwn.com
+Environment=HEELER_MONITOR_CF_HOSTS=monitor.heelerwn.com,monitor-origin.heelerwn.com
 Environment="HEELER_DATA_DIR=/mnt/heeler-data/heeler-weather/data"
 Restart=always
 RestartSec=3

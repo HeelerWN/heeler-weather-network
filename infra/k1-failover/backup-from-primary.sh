@@ -106,7 +106,8 @@ mv -f "$BACKUP_ROOT/data/.heeler_cache.db.incoming" "$BACKUP_ROOT/data/heeler_ca
 ssh "${SSH_OPTS[@]}" "$PRIMARY_SSH_TARGET" "rm -f '$REMOTE_TMP_DB'" 2>/dev/null || true
 REMOTE_TMP_DB=""
 
-rsync -az --timeout=60 -e "$RSYNC_SSH" \
+# -L dereferences symlinks (ml_mos_arkansas.json, DEM, GeoJSONs, playbooks) so the DR backup holds real files
+rsync -aLz --timeout=60 -e "$RSYNC_SSH" \
   --exclude='heeler_cache.db*' \
   --exclude='.heeler_cache_*' \
   --exclude='radar_cache/' \
@@ -184,7 +185,7 @@ rsync -azs --timeout=30 -e "$RSYNC_SSH" \
 
 echo "==> [4/5] Backing up trained AI/ML models..."
 # Always include lightweight PyTorch radar nowcast + Modelfiles
-rsync -az --timeout=60 -e "$RSYNC_SSH" \
+rsync -aLz --timeout=60 -e "$RSYNC_SSH" \
   --include='ar_radar_nowcast_v3.pt' \
   --include='Modelfile.*' \
   --exclude='*' \

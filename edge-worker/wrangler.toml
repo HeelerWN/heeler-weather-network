@@ -25,5 +25,7 @@ run_worker_first = [
 [vars]
 ORIGIN_API_URL = "https://origin.heelerwn.com"
 BACKUP_ORIGIN_API_URL = "https://failover.heelerwn.com"
+MONITOR_PRIMARY_URL = "https://monitor-origin.heelerwn.com"
+MONITOR_BACKUP_URL = "https://monitor-k1.heelerwn.com"
 ORIGIN_TIMEOUT_MS = "22000"
 NWS_USER_AGENT = "HeelerWeatherNetwork-Edge/1.0 (admin@heelerwn.com)"

@@ -67,6 +67,8 @@ if ! command -v uv >/dev/null 2>&1; then
   export PATH="$HOME/.local/bin:$PATH"
 fi
 (cd "$REPO_DIR/backend" && uv sync)
+# Install lightweight CPU-only PyTorch (~180 MB) so Phase 3 AI Future Radar Nowcast (ar_radar_nowcast_v3.pt) runs on K1
+uv pip install --python "$REPO_DIR/backend/.venv/bin/python" --index-url https://download.pytorch.org/whl/cpu torch
 
 echo "==> [6/7] Preparing directories, default config, and K1 systemd user units..."
 mkdir -p "$DATA_DIR" "$MODELS_DIR" "$CONF_DIR" "$UNIT_DIR" "$REPO_DIR/frontend/dist"
@@ -83,6 +85,8 @@ FAILOVER_AFTER_FAILS=3
 FAILBACK_AFTER_OK=6
 ENABLE_FB_POSTER_ON_FAILOVER=1
 FB_FAILOVER_DELAY_SEC=300
+KEEP_TUNNEL_ALWAYS_ON=1
+WARM_LLM_MODEL=heeler-met-surge:7b-v4
 
 # Co-hosted Home Assistant / Cortana Ollama GPU handoff (unloads pinned GPU model on failover, reloads on standby)
 COHOST_OLLAMA_URL=http://127.0.0.1:11435
@@ -123,12 +127,17 @@ systemctl --user daemon-reload
 systemctl --user disable --now \
   ollama-k1.service \
   heeler-weather-k1.service \
-  cloudflared-failover.service \
   heeler-fb-poster-k1.timer \
   heeler-fb-poster-k1.service 2>/dev/null || true
 
-# Enable ONLY the lightweight watchdog (15 MB RAM) + 30-min standby sync timer
+# Enable lightweight watchdog (15 MB RAM) + 30-min standby sync timer (+ K1 monitor & tunnel if configured)
 systemctl --user enable --now heeler-failover-watchdog.service heeler-k1-sync.timer
+if [[ -f "$REPO_DIR/infra/scripts/ai-monitor.py" ]]; then
+  systemctl --user enable --now heeler-ai-monitor-k1.service
+fi
+if [[ -f "$CONF_DIR/cloudflared-failover.env" ]]; then
+  systemctl --user enable --now cloudflared-failover.service
+fi
 
 echo ""
 echo "=== K1 Failover Node Setup Complete! ==="

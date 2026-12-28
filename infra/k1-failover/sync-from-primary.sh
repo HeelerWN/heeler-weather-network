@@ -93,8 +93,8 @@ if ssh "${SSH_OPTS[@]}" "$PRIMARY_SSH_TARGET" "$SNAP_CMD" 2>/dev/null; then
 fi
 
 # 2. Sync ALL production ML artifacts, RAG DB, DEM, GeoJSONs, OSM basemaps, FB state & push keys
-#    (exclude only live heeler_cache.db* handled via safe .backup above + bulky ephemeral caches)
-rsync -az --timeout=30 -e "$RSYNC_SSH" \
+#    (-L dereferences primary data symlinks like ml_mos_arkansas.json & GeoJSONs into real files on K1!)
+rsync -aLz --timeout=30 -e "$RSYNC_SSH" \
   --exclude='heeler_cache.db*' \
   --exclude='.heeler_cache_k1_sync*' \
   --exclude='radar_cache/' \

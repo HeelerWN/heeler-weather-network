@@ -14,6 +14,8 @@ import { AR_COUNTIES, EXTRA_VERIFIED_CITIES, INDEXNOW_KEY, type CountySeoMeta } 
 export interface Env {
   ORIGIN_API_URL: string;
   BACKUP_ORIGIN_API_URL?: string;
+  MONITOR_PRIMARY_URL?: string;
+  MONITOR_BACKUP_URL?: string;
   ORIGIN_TIMEOUT_MS: string;
   ORIGIN_SHARED_SECRET?: string;
   NWS_USER_AGENT: string;
@@ -1753,9 +1755,149 @@ async function fetchWithTimeout(input: string, init: RequestInit, ms = 9000): Pr
   }
 }
 
+async function handleMonitorFailover(
+  request: Request,
+  url: URL,
+  env: Env
+): Promise<Response> {
+  const method = request.method.toUpperCase();
+  if (method !== "GET" && method !== "HEAD" && method !== "POST") {
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: { "Cache-Control": "private, no-store, max-age=0" },
+    });
+  }
+
+  // Fail closed unless Cloudflare Zero Trust Access authenticated the request on monitor.heelerwn.com
+  const cfJwt = (request.headers.get("Cf-Access-Jwt-Assertion") || "").trim();
+  if (!cfJwt) {
+    return new Response("Cloudflare Zero Trust Access authentication required", {
+      status: 403,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "private, no-store, max-age=0",
+        "X-Robots-Tag": "noindex, nofollow",
+      },
+    });
+  }
+
+  const originSecret = (env.ORIGIN_SHARED_SECRET || "").trim();
+  if (!originSecret) {
+    return new Response("Monitor origin secret not configured on Edge Worker", {
+      status: 503,
+      headers: { "Cache-Control": "private, no-store, max-age=0" },
+    });
+  }
+
+  let bodyBuf: ArrayBuffer | null = null;
+  if (method === "POST") {
+    const cl = Number(request.headers.get("Content-Length") || "0");
+    if (Number.isFinite(cl) && cl > 32_768) {
+      return new Response("Payload Too Large", {
+        status: 413,
+        headers: { "Cache-Control": "private, no-store, max-age=0" },
+      });
+    }
+    bodyBuf = await request.arrayBuffer();
+    if (bodyBuf.byteLength > 32_768) {
+      return new Response("Payload Too Large", {
+        status: 413,
+        headers: { "Cache-Control": "private, no-store, max-age=0" },
+      });
+    }
+  }
+
+  const primaryBase = (env.MONITOR_PRIMARY_URL || "https://monitor-origin.heelerwn.com").replace(/\/+$/, "");
+  const backupBase = (env.MONITOR_BACKUP_URL || "https://monitor-k1.heelerwn.com").replace(/\/+$/, "");
+  const targets: Array<{ label: string; base: string; timeoutMs: number }> = [
+    { label: "primary", base: primaryBase, timeoutMs: 7500 },
+    { label: "k1-failover", base: backupBase, timeoutMs: 8500 },
+  ];
+
+  const isUpstreamDownStatus = (status: number): boolean =>
+    status === 502 || status === 503 || status === 504 || (status >= 520 && status <= 530);
+
+  for (const target of targets) {
+    const fwdHeaders = new Headers();
+    for (const h of [
+      "Accept",
+      "Accept-Language",
+      "Content-Type",
+      "User-Agent",
+      "Origin",
+      "Sec-Fetch-Site",
+      "X-Heeler-Monitor",
+      "Cf-Access-Jwt-Assertion",
+    ]) {
+      const v = request.headers.get(h);
+      if (v) fwdHeaders.set(h, v);
+    }
+    fwdHeaders.set("X-Heeler-Origin-Secret", originSecret);
+    fwdHeaders.set("X-Heeler-Monitor-Via", "edge-failover");
+
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), target.timeoutMs);
+    try {
+      const upstreamResp = await fetch(`${target.base}${url.pathname}${url.search}`, {
+        method,
+        headers: fwdHeaders,
+        body: method === "POST" ? bodyBuf : undefined,
+        redirect: "manual",
+        signal: ac.signal,
+      });
+      if (isUpstreamDownStatus(upstreamResp.status)) {
+        try {
+          await upstreamResp.body?.cancel();
+        } catch {
+          // ignore body drain error
+        }
+        continue;
+      }
+      const outHeaders = new Headers(upstreamResp.headers);
+      outHeaders.set("Cache-Control", "private, no-store, max-age=0");
+      outHeaders.set("X-Heeler-Monitor-Node", target.label);
+      outHeaders.set("X-Robots-Tag", "noindex, nofollow");
+      return new Response(method === "HEAD" ? null : upstreamResp.body, {
+        status: upstreamResp.status,
+        headers: outHeaders,
+      });
+    } catch {
+      continue;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const isApi = url.pathname.startsWith("/api/");
+  const errHeaders = new Headers({
+    "Content-Type": isApi ? "application/json; charset=utf-8" : "text/html; charset=utf-8",
+    "Cache-Control": "private, no-store, max-age=0",
+    "X-Robots-Tag": "noindex, nofollow",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+  });
+  if (isApi) {
+    return new Response(
+      JSON.stringify({
+        error: "Both Main PC and GMKtec K1 monitor tunnels are currently unreachable.",
+        primary: primaryBase,
+        backup: backupBase,
+      }),
+      { status: 503, headers: errHeaders }
+    );
+  }
+  const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Heeler Monitor Offline</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#070b14;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;padding:20px}.box{max-width:460px;background:#0f172a;border:1px solid #334155;border-radius:14px;padding:22px}h1{margin:0 0 8px;font-size:19px;color:#fbbf24}p{margin:0 0 14px;color:#94a3b8;line-height:1.5;font-size:14px}button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:9px 16px;font-weight:600;cursor:pointer}</style></head><body><div class="box"><h1>Heeler Monitor Temporarily Unreachable</h1><p>Both the Primary Workstation (<code>monitor-origin</code>) and GMKtec K1 Backup Node (<code>monitor-k1</code>) tunnels are offline or starting up. If power or internet just cycled, retry in a few seconds.</p><button onclick="location.reload()">Retry Now</button></div></body></html>`;
+  return new Response(method === "HEAD" ? null : html, { status: 503, headers: errHeaders });
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+
+    // Private Zero-Trust Monitor Auto-Failover (Main PC -> GMKtec K1 on monitor.heelerwn.com)
+    if (url.hostname.toLowerCase() === "monitor.heelerwn.com") {
+      return handleMonitorFailover(request, url, env);
+    }
 
     // Canonicalize www.heelerwn.com -> heelerwn.com (301 permanent redirect with HSTS + security headers)
     if (url.hostname.toLowerCase() === "www.heelerwn.com") {

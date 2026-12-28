@@ -1,0 +1,28 @@
+[Unit]
+Description=Heeler Weather Network (K1 Failover) — Private AI & System Monitor (127.0.0.1:8787)
+After=network-online.target heeler-failover-watchdog.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 "__REPO_DIR__/infra/scripts/ai-monitor.py"
+EnvironmentFile=-%h/.config/heeler-weather/monitor-cf.env
+Environment=HEELER_MONITOR_NODE=k1
+Environment=HEELER_MONITOR_PORT=8787
+Environment=HEELER_MONITOR_CF_HOSTS=monitor.heelerwn.com,monitor-k1.heelerwn.com
+Environment="HEELER_DATA_DIR=%h/heeler-data/data"
+Environment=HEELER_WATCHDOG_URL=http://127.0.0.1:8790
+Environment=HEELER_PRIMARY_HOST=192.168.1.121
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+UMask=0077
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+TasksMax=64
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

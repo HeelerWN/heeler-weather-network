@@ -154,6 +154,8 @@ class FailoverController:
         self.failback_after = max(2, int(cfg.get("FAILBACK_AFTER_OK", "6")))
         self.enable_fb = cfg.get("ENABLE_FB_POSTER_ON_FAILOVER", "1").strip() in ("1", "true", "yes", "on")
         self.fb_failover_delay_sec = max(0, int(cfg.get("FB_FAILOVER_DELAY_SEC", "300")))
+        self.keep_tunnel_always_on = cfg.get("KEEP_TUNNEL_ALWAYS_ON", "1").strip() in ("1", "true", "yes", "on")
+        self.warm_llm_model = cfg.get("WARM_LLM_MODEL", "heeler-met-surge:7b-v4").strip()
         self.cohost_ollama_url = cfg.get("COHOST_OLLAMA_URL", "http://127.0.0.1:11435").strip().rstrip("/")
         self.cohost_reload_on_standby = cfg.get("COHOST_RELOAD_ON_STANDBY", "1").strip() in ("1", "true", "yes", "on")
         raw_bind = cfg.get("STATUS_HTTP_BIND", "127.0.0.1").strip() or "127.0.0.1"
@@ -280,6 +282,18 @@ class FailoverController:
         def _do_reload() -> None:
             # Brief pause so ollama-k1 fully releases Vulkan memory before co-host reloads
             time.sleep(2)
+            # If co-host Ollama (:11435) is intentionally offline/stopped, clear stale handoff state gracefully
+            cohost_up, _ = http_json(f"{self.cohost_ollama_url}/api/tags", timeout=3)
+            if not cohost_up:
+                print(
+                    f"[watchdog] GPU handoff: co-host {self.cohost_ollama_url} is offline — clearing stale handoff state.",
+                    flush=True,
+                )
+                with self.lock:
+                    self.cohost_unloaded_models = []
+                self._save_cohost_state([])
+                self.write_status_file()
+                return
             reloaded_all = True
             for m in models:
                 name = str(m.get("name") or "").strip()
@@ -311,6 +325,33 @@ class FailoverController:
         else:
             threading.Thread(target=_do_reload, daemon=True).start()
 
+    def _prewarm_heeler_llm(self) -> None:
+        """Pre-load the failover meteorology model into Radeon 680M Vulkan VRAM right on failover activation
+        so the very first visitor gets an instant AI forecast with zero cold-start delay."""
+        if not self.warm_llm_model:
+            return
+        ollama_ready = False
+        for _ in range(12):
+            ok_tags, _ = http_json("http://127.0.0.1:11434/api/tags", timeout=2)
+            if ok_tags:
+                ollama_ready = True
+                break
+            time.sleep(0.5)
+        if not ollama_ready:
+            print("[watchdog] WARNING: ollama-k1 (:11434) not ready for pre-warm within 6s.", flush=True)
+            return
+        t0 = time.monotonic()
+        ok, err = http_json(
+            "http://127.0.0.1:11434/api/generate",
+            {"model": self.warm_llm_model, "prompt": "", "keep_alive": "30m"},
+            timeout=25,
+        )
+        elapsed = time.monotonic() - t0
+        if ok:
+            print(f"[watchdog] Pre-warmed '{self.warm_llm_model}' on Radeon 680M in {elapsed:.1f}s.", flush=True)
+        else:
+            print(f"[watchdog] WARNING: LLM pre-warm failed for '{self.warm_llm_model}': {err}", flush=True)
+
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
             return {
@@ -331,10 +372,12 @@ class FailoverController:
                 "last_transition_utc": self.last_transition_utc,
                 "cohost_gpu_handed_off": bool(self.cohost_unloaded_models),
                 "cohost_unloaded_models": [m.get("name") for m in self.cohost_unloaded_models],
+                "keep_tunnel_always_on": self.keep_tunnel_always_on,
                 "services": {
                     "ollama": unit_is_active(UNIT_OLLAMA),
                     "backend": unit_is_active(UNIT_BACKEND),
                     "tunnel": unit_is_active(UNIT_TUNNEL),
+                    "monitor": unit_is_active("heeler-ai-monitor-k1.service"),
                     "fb_poster_timer": unit_is_active(UNIT_FB_TIMER),
                 },
             }
@@ -361,8 +404,11 @@ class FailoverController:
         # Release co-hosted Home Assistant/Cortana GPU model (e.g. gemma4:26b on :11435) BEFORE loading Heeler 7B
         # so the Radeon 680M + 40 GB RAM never OOM during a blackout (Home Assistant containers stay 100% online!)
         self._unload_cohost_gpu_models()
+        warm_thread: threading.Thread | None = None
         if unit_exists(UNIT_OLLAMA):
             run_systemctl("start", UNIT_OLLAMA)
+            warm_thread = threading.Thread(target=self._prewarm_heeler_llm, daemon=True)
+            warm_thread.start()
         if unit_exists(UNIT_BACKEND):
             run_systemctl("start", UNIT_BACKEND)
         # Wait briefly (up to 15s) for local Rust API to answer before opening public tunnel
@@ -371,6 +417,8 @@ class FailoverController:
             if ok_local:
                 break
             time.sleep(1)
+        if warm_thread is not None:
+            warm_thread.join(timeout=12.0)
         if unit_exists(UNIT_TUNNEL) and (CONF_DIR / "cloudflared-failover.env").exists():
             run_systemctl("start", UNIT_TUNNEL)
         # Delay starting K1 FB poster during automatic failover (default 5 min) so brief primary tunnel flaps
@@ -418,7 +466,7 @@ class FailoverController:
             run_systemctl("stop", UNIT_FB_TIMER)
         if unit_exists(UNIT_FB_SERVICE):
             run_systemctl("stop", UNIT_FB_SERVICE)
-        if unit_exists(UNIT_TUNNEL):
+        if unit_exists(UNIT_TUNNEL) and not self.keep_tunnel_always_on:
             run_systemctl("stop", UNIT_TUNNEL)
         if unit_exists(UNIT_BACKEND):
             run_systemctl("stop", UNIT_BACKEND)
@@ -431,7 +479,13 @@ class FailoverController:
             self.failover_started_mono = None
             self.last_transition_utc = now
         self.write_status_file()
-        print("[watchdog] K1 STANDBY RESTORED — Heeler services stopped (0% GPU/API usage)", flush=True)
+        if self.keep_tunnel_always_on:
+            print(
+                "[watchdog] K1 STANDBY RESTORED — Weather/Ollama stopped (0% GPU/API usage; tunnel kept up for instant monitor failover)",
+                flush=True,
+            )
+        else:
+            print("[watchdog] K1 STANDBY RESTORED — Heeler services stopped (0% GPU/API usage)", flush=True)
         self._reload_cohost_gpu_models(wait=wait_cohost_reload)
 
     def check_once(self) -> None:
@@ -607,6 +661,11 @@ def main() -> int:
     signal.signal(signal.SIGINT, _handle_sig)
 
     srv = start_status_http_server(ctrl)
+    # Keep lightweight Cloudflare failover tunnel connected in STANDBY so monitor.heelerwn.com
+    # fails over to K1 with 0-second delay (weather backend :8000 stays stopped -> HTTP 502 until failover).
+    if ctrl.keep_tunnel_always_on and unit_exists(UNIT_TUNNEL) and (CONF_DIR / "cloudflared-failover.env").exists():
+        if not unit_is_active(UNIT_TUNNEL):
+            run_systemctl("start", UNIT_TUNNEL)
     ctrl.write_status_file()
     print(
         f"[watchdog] Started in {ctrl.mode} mode (polling {ctrl.primary_url} every {ctrl.check_interval}s; "
