@@ -5947,57 +5947,109 @@ async fn long_range_handler(
         (loc.lon / 0.15).round() * 0.15
     );
 
-    // Stale-While-Revalidate (<12h): if a recent Long Range outlook exists for this grid cell,
-    // return immediately (<50ms) and deduplicate 1 background refresh when the 6-hour cycle rolls over!
+    // Helper: deduplicated background Long-Range refresh (1 inflight job per 0.15° grid cell)
+    let spawn_lr_bg_refresh = |state: &Arc<AppState>, bg_loc: LocationSpec, bg_stale_key: String| {
+        let inflight_key = format!("lr_bg:{}", bg_stale_key);
+        let should_spawn = state
+            .home_inflight
+            .lock()
+            .map(|mut s| s.insert(inflight_key.clone()))
+            .unwrap_or(false);
+        if should_spawn {
+            if let Ok(permit) = Arc::clone(&state.swr_sem).try_acquire_owned() {
+                let bg_state = Arc::clone(state);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _guard = InflightGuard {
+                        state: Arc::clone(&bg_state),
+                        key: inflight_key,
+                    };
+                    if let Ok(resp) = services::long_range::build_long_range_outlook(
+                        &bg_state.http,
+                        &bg_state.cfg,
+                        &bg_state.cache,
+                        &bg_state.rag,
+                        &bg_loc,
+                        false,
+                    )
+                    .await
+                    {
+                        bg_state.cache.set(&bg_stale_key, &resp, 86_400);
+                    }
+                });
+            } else if let Ok(mut s) = state.home_inflight.lock() {
+                s.remove(&inflight_key);
+            }
+        }
+    };
+
+    // Helper: find nearest recent (<72h) pre-warmed regional hub so brand-new/cold towns NEVER hit
+    // Cloudflare Edge's 22s origin timeout while their exact 0.15° cell warms in the background.
+    let nearest_prewarmed_lr = |state: &Arc<AppState>, target_lat: f64, target_lon: f64| -> Option<models::LongRangeResponse> {
+        let mut best: Option<(f64, models::LongRangeResponse)> = None;
+        for hub_id in ["beebe-ar", "little-rock-ar", "fayetteville-ar"] {
+            let hub = find_location(Some(hub_id));
+            let hub_key = format!(
+                "long_range_latest:v6:{:.2}:{:.2}",
+                (hub.lat / 0.15).round() * 0.15,
+                (hub.lon / 0.15).round() * 0.15
+            );
+            if let Some((resp, age_s)) = state
+                .cache
+                .get_stale_with_age::<models::LongRangeResponse>(&hub_key)
+            {
+                if age_s < 259_200 {
+                    let dist2 = (hub.lat - target_lat).powi(2) + (hub.lon - target_lon).powi(2);
+                    if best.as_ref().map(|(d, _)| dist2 < *d).unwrap_or(true) {
+                        best = Some((dist2, resp));
+                    }
+                }
+            }
+        }
+        best.map(|(_, r)| r)
+    };
+
+    // Stale-While-Revalidate (<72h) + Instant Nearest-Hub Cold Fallback:
+    // Days 6–14 patterns are statewide/synoptic; always answer in <50ms and refresh in the background!
     if !allow_simulate_down {
         if let Some((mut cached, age_s)) = state
             .cache
             .get_stale_with_age::<models::LongRangeResponse>(&stale_fallback_key)
         {
-            if age_s < 43_200 {
+            if age_s < 259_200 {
                 services::long_range::refresh_long_range_cpc_urls(&mut cached);
                 cached.location.name = req_name;
                 cached.location.county = req_county;
                 cached.location.lat = req_lat;
                 cached.location.lon = req_lon;
                 if age_s >= 18_000 {
-                    let inflight_key = format!("lr_bg:{}", stale_fallback_key);
-                    let should_spawn = state
-                        .home_inflight
-                        .lock()
-                        .map(|mut s| s.insert(inflight_key.clone()))
-                        .unwrap_or(false);
-                    if should_spawn {
-                        if let Ok(permit) = Arc::clone(&state.swr_sem).try_acquire_owned() {
-                            let bg_state = Arc::clone(&state);
-                            let bg_loc = loc.clone();
-                            let bg_stale_key = stale_fallback_key.clone();
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                let _guard = InflightGuard {
-                                    state: Arc::clone(&bg_state),
-                                    key: inflight_key,
-                                };
-                                if let Ok(resp) = services::long_range::build_long_range_outlook(
-                                    &bg_state.http,
-                                    &bg_state.cfg,
-                                    &bg_state.cache,
-                                    &bg_state.rag,
-                                    &bg_loc,
-                                    false,
-                                )
-                                .await
-                                {
-                                    bg_state.cache.set(&bg_stale_key, &resp, 86_400);
-                                }
-                            });
-                        } else if let Ok(mut s) = state.home_inflight.lock() {
-                            s.remove(&inflight_key);
-                        }
-                    }
+                    spawn_lr_bg_refresh(&state, loc.clone(), stale_fallback_key.clone());
                 }
                 return (StatusCode::OK, Json(json!(cached)));
             }
+        }
+
+        // Brand-new or >72h uncached Arkansas town: serve nearest pre-warmed regional hub immediately
+        // and warm this exact cell asynchronously (deduplicated & rate-limited for custom points).
+        if let Some(mut hub_resp) = nearest_prewarmed_lr(&state, req_lat, req_lon) {
+            services::long_range::refresh_long_range_cpc_urls(&mut hub_resp);
+            hub_resp.location.name = req_name;
+            hub_resp.location.county = req_county;
+            hub_resp.location.lat = req_lat;
+            hub_resp.location.lon = req_lon;
+            let allow_bg = !loc.id.starts_with("pt-")
+                || state.rate_limiter.check_and_record_with_trust(
+                    &headers,
+                    peer.ip(),
+                    has_valid_origin_secret(&state, &headers),
+                    "lr_cold",
+                    15,
+                    60,
+                );
+            if allow_bg {
+                spawn_lr_bg_refresh(&state, loc.clone(), stale_fallback_key.clone());
+            }
+            return (StatusCode::OK, Json(json!(hub_resp)));
         }
     }
 
@@ -6038,8 +6090,12 @@ async fn long_range_handler(
             (StatusCode::OK, Json(json!(resp)))
         }
         Err(e) => {
-            if let Some(mut stale) = state.cache.get_stale::<models::LongRangeResponse>(&stale_fallback_key) {
-                warn!("GET /api/long-range upstream hiccup ({}); serving stale 6h outlook.", e);
+            if let Some(mut stale) = state
+                .cache
+                .get_stale::<models::LongRangeResponse>(&stale_fallback_key)
+                .or_else(|| nearest_prewarmed_lr(&state, req_lat, req_lon))
+            {
+                warn!("GET /api/long-range upstream hiccup ({}); serving cached outlook.", e);
                 services::long_range::refresh_long_range_cpc_urls(&mut stale);
                 stale.location.name = req_name;
                 stale.location.county = req_county;

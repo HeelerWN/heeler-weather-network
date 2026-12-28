@@ -2252,16 +2252,23 @@ async fn fetch_synoptic_model_grid(
     client: &Client,
     cache: &CacheStore,
     cache_key: &str,
+    prev_cache_key: &str,
     url: &str,
     tag: &str,
 ) -> Option<(Value, bool)> {
     if let Some(cached) = cache.get_fresh::<Value>(cache_key) {
         return Some((cached, false));
     }
+    let stale_fallback = || {
+        cache
+            .get_stale::<Value>(cache_key)
+            .or_else(|| cache.get_stale::<Value>(prev_cache_key))
+            .map(|v| (v, false))
+    };
     if rate_limit::check_or_err("open_meteo").is_err() {
-        return cache.get_stale::<Value>(cache_key).map(|v| (v, false));
+        return stale_fallback();
     }
-    match client.get(url).timeout(Duration::from_secs(12)).send().await {
+    match client.get(url).timeout(Duration::from_secs(8)).send().await {
         Ok(resp) => match rate_limit::check_response("open_meteo", resp, 600, 43_200) {
             Ok(ok_resp) => match ok_resp.error_for_status() {
                 Ok(valid) => match valid.json::<Value>().await {
@@ -2271,19 +2278,19 @@ async fn fetch_synoptic_model_grid(
                     }
                     Err(e) => {
                         warn!("Long-range {} synoptic JSON parse failed: {}", tag, e);
-                        cache.get_stale::<Value>(cache_key).map(|v| (v, false))
+                        stale_fallback()
                     }
                 },
                 Err(e) => {
                     warn!("Long-range {} synoptic HTTP error: {}", tag, e);
-                    cache.get_stale::<Value>(cache_key).map(|v| (v, false))
+                    stale_fallback()
                 }
             },
-            Err(_) => cache.get_stale::<Value>(cache_key).map(|v| (v, false)),
+            Err(_) => stale_fallback(),
         },
         Err(e) => {
             warn!("Long-range {} synoptic network error: {}", tag, e);
-            cache.get_stale::<Value>(cache_key).map(|v| (v, false))
+            stale_fallback()
         }
     }
 }
@@ -2415,18 +2422,25 @@ async fn fetch_regional_synoptic_maps(
         lat_q, lon_q, common_q
     );
 
+    let prev_win_start = (ct_today + ChronoDuration::days(4)).format("%Y-%m-%d").to_string();
     let ifs_key = format!("lr_synoptic_grid_ifs:v3:{}", win_start);
     let aifs_key = format!("lr_synoptic_grid_aifs:v3:{}", win_start);
     let gfs_key = format!("lr_synoptic_grid_gfs:v5:{}", win_start);
-    let ifs_res = fetch_synoptic_model_grid(client, cache, &ifs_key, &ifs_url, "ECMWF IFS").await;
-    if ifs_res.as_ref().map(|x| x.1).unwrap_or(false) {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-    let aifs_res = fetch_synoptic_model_grid(client, cache, &aifs_key, &aifs_url, "ECMWF AIFS").await;
-    if aifs_res.as_ref().map(|x| x.1).unwrap_or(false) {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-    let gfs_res = fetch_synoptic_model_grid(client, cache, &gfs_key, &gfs_url, "NOAA GFS").await;
+    let prev_ifs_key = format!("lr_synoptic_grid_ifs:v3:{}", prev_win_start);
+    let prev_aifs_key = format!("lr_synoptic_grid_aifs:v3:{}", prev_win_start);
+    let prev_gfs_key = format!("lr_synoptic_grid_gfs:v5:{}", prev_win_start);
+    // Fetch IFS, AIFS (150ms stagger to stay polite on /v1/ecmwf), and GFS in parallel so worst-case
+    // synoptic latency is <= 8.2s instead of 3 x 12s = 36s (preventing 22s Cloudflare Edge timeouts!).
+    let (ifs_res, aifs_res, gfs_res) = tokio::join!(
+        fetch_synoptic_model_grid(client, cache, &ifs_key, &prev_ifs_key, &ifs_url, "ECMWF IFS"),
+        async {
+            if cache.get_fresh::<Value>(&aifs_key).is_none() {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            fetch_synoptic_model_grid(client, cache, &aifs_key, &prev_aifs_key, &aifs_url, "ECMWF AIFS").await
+        },
+        fetch_synoptic_model_grid(client, cache, &gfs_key, &prev_gfs_key, &gfs_url, "NOAA GFS"),
+    );
 
     let expected_len = GRID_LATS.len() * GRID_LONS.len();
     let mut active_grids: Vec<(&str, f64, Vec<Value>)> = Vec::new();
