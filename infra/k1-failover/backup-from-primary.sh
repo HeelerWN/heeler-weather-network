@@ -122,9 +122,29 @@ elif [[ "$CONFIG_MODE" == "encrypted" ]]; then
   rsync -az --timeout=30 -e "$RSYNC_SSH" \
     "$PRIMARY_SSH_TARGET:~/.config/heeler-weather/" "$TMP_CFG_STAGE/"
   if command -v gpg >/dev/null 2>&1; then
-    echo "    Encrypting primary secret configs with AES-256 (you will be prompted for a backup passphrase)..."
+    echo "    Encrypting primary secret configs with AES-256 (enter a backup passphrase — works locally & over SSH)..."
+    PASS1=""
+    PASS2=""
+    while true; do
+      read -r -s -p "    New AES-256 backup passphrase: " PASS1 </dev/tty
+      echo ""
+      if [[ ${#PASS1} -lt 8 ]]; then
+        echo "    Passphrase must be at least 8 characters. Try again."
+        continue
+      fi
+      read -r -s -p "    Confirm backup passphrase    : " PASS2 </dev/tty
+      echo ""
+      if [[ "$PASS1" != "$PASS2" ]]; then
+        echo "    Passphrases did not match. Try again."
+        continue
+      fi
+      break
+    done
     tar -C "$TMP_CFG_STAGE" -czf - . | \
-      gpg --symmetric --cipher-algo AES256 --output "$BACKUP_ROOT/config.tar.gz.gpg.tmp"
+      gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 \
+        --symmetric --cipher-algo AES256 \
+        --output "$BACKUP_ROOT/config.tar.gz.gpg.tmp" 3<<<"$PASS1"
+    unset PASS1 PASS2
     chmod 600 "$BACKUP_ROOT/config.tar.gz.gpg.tmp"
     mv -f "$BACKUP_ROOT/config.tar.gz.gpg.tmp" "$BACKUP_ROOT/config.tar.gz.gpg"
     # Remove any legacy plaintext directory if present
