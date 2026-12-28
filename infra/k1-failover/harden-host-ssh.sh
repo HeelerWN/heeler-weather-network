@@ -41,16 +41,21 @@ done
 IPV4_RE='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 USER_RE='^[A-Za-z0-9._-]+$'
 
-if [[ ! "$LISTEN_IP" =~ $IPV4_RE || ! "$PEER_IP" =~ $IPV4_RE || ! "$ALLOW_USER" =~ $USER_RE ]]; then
-  echo "ERROR: Valid --listen-ip, --peer-ip (IPv4), and --allow-user are required." >&2
+if [[ -n "$LISTEN_IP" && ! "$LISTEN_IP" =~ $IPV4_RE ]]; then
+  echo "ERROR: Invalid --listen-ip (must be IPv4 if specified)." >&2
+  exit 1
+fi
+if [[ ! "$PEER_IP" =~ $IPV4_RE || ! "$ALLOW_USER" =~ $USER_RE ]]; then
+  echo "ERROR: Valid --peer-ip (IPv4) and --allow-user are required." >&2
   exit 1
 fi
 
 DROPIN_PATH="/etc/ssh/sshd_config.d/99-heeler-hardening.conf"
+# Note: Intentionally omit ListenAddress <LAN_IP> so sshd starts cleanly at boot on Wi-Fi hosts
+# BEFORE NetworkManager finishes DHCP; firewalld rich rules + AllowUsers strictly restrict access to PEER_IP.
 DROPIN_CONTENT="$(cat <<EOF
 # Managed by Heeler Weather Network (infra/k1-failover/harden-host-ssh.sh)
 AddressFamily inet
-ListenAddress ${LISTEN_IP}
 PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
