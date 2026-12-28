@@ -91,12 +91,12 @@ HA_STATUS_FILE=$HOME/heeler-data/failover_status.json
 # Optional LAN standby sync over SSH (leave blank to run 100% standalone live mode)
 # Example: PRIMARY_SSH_TARGET=HeelerWN@192.168.1.121
 PRIMARY_SSH_TARGET=
-PRIMARY_DATA_DIR=/mnt/heeler-data/heeler-weather/data
-PRIMARY_MODELS_DIR=/mnt/heeler-data/heeler-weather/training/models
-PRIMARY_REPO_DIR=/home/HeelerWN/Desktop/HeelerWN AI systm
-LOCAL_DATA_DIR=$DATA_DIR
-LOCAL_MODELS_DIR=$MODELS_DIR
-LOCAL_REPO_DIR=$REPO_DIR
+PRIMARY_DATA_DIR="/mnt/heeler-data/heeler-weather/data"
+PRIMARY_MODELS_DIR="/mnt/heeler-data/heeler-weather/training/models"
+PRIMARY_REPO_DIR="/home/HeelerWN/Desktop/HeelerWN AI systm"
+LOCAL_DATA_DIR="$DATA_DIR"
+LOCAL_MODELS_DIR="$MODELS_DIR"
+LOCAL_REPO_DIR="$REPO_DIR"
 EOF
   )
   chmod 600 "$CONF_DIR/k1-failover.env"
