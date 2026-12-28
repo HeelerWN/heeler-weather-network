@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { Suspense, useEffect, useMemo, useState } from 'react';
 import {
   AlertOctagon,
   ArrowRight,
@@ -25,6 +25,7 @@ import {
   Wind,
 } from 'lucide-react';
 import { computeMoonBasic, computeMoonForIsoDateBasic } from '../utils/moon';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
 import type {
   AirQualityResponse,
   AlertItem,
@@ -36,7 +37,7 @@ import type {
   ViewMode,
 } from '../types';
 
-const LiveRadarPanel = lazy(() =>
+const LiveRadarPanel = lazyWithRetry(() =>
   import('../components/LiveRadarPanel').then((m) => ({ default: m.LiveRadarPanel }))
 );
 

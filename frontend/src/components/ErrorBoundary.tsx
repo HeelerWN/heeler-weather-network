@@ -11,6 +11,7 @@ interface State {
 
 export class ErrorBoundary extends Component<Props, State> {
   state: State = { hasError: false, message: '' };
+  private autoReloadTimer: number | null = null;
 
   static getDerivedStateFromError(error: Error): State {
     return { hasError: true, message: error?.message || 'Unexpected display error' };
@@ -18,6 +19,28 @@ export class ErrorBoundary extends Component<Props, State> {
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error('Heeler Weather UI boundary caught error:', error, info);
+    // For transient chunk/module fetch errors (e.g. deploy rotation or brief LAN/proxy blip on wall tablets),
+    // automatically reload after 15s so unattended tablets recover without manual intervention.
+    const msg = (error?.message || '').toLowerCase();
+    if (
+      msg.includes('dynamically imported module') ||
+      msg.includes('loading chunk') ||
+      msg.includes('importing a module script failed')
+    ) {
+      if (this.autoReloadTimer !== null) {
+        window.clearTimeout(this.autoReloadTimer);
+      }
+      this.autoReloadTimer = window.setTimeout(() => {
+        window.location.reload();
+      }, 15_000);
+    }
+  }
+
+  componentWillUnmount() {
+    if (this.autoReloadTimer !== null) {
+      window.clearTimeout(this.autoReloadTimer);
+      this.autoReloadTimer = null;
+    }
   }
 
   render() {

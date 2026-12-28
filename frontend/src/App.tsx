@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BellRing,
   BookOpen,
@@ -45,35 +45,7 @@ import {
   syncDesktopMonitorLocation,
 } from './desktop';
 import { HomePage } from './pages/HomePage';
-
-// Lazy-load secondary tabs with automatic one-shot recovery if a fresh deploy rotated JS chunk hashes
-function lazyWithRetry<T extends React.ComponentType<any>>(
-  loader: () => Promise<{ default: T }>
-) {
-  return lazy(async () => {
-    try {
-      const mod = await loader();
-      try {
-        sessionStorage.removeItem('heeler_chunk_reloaded');
-      } catch {
-        // ignore storage errors
-      }
-      return mod;
-    } catch (err) {
-      try {
-        const already = sessionStorage.getItem('heeler_chunk_reloaded');
-        if (!already) {
-          sessionStorage.setItem('heeler_chunk_reloaded', '1');
-          window.location.reload();
-          return new Promise<{ default: T }>(() => {});
-        }
-      } catch {
-        // ignore storage errors
-      }
-      throw err;
-    }
-  });
-}
+import { lazyWithRetry } from './utils/lazyWithRetry';
 
 const PrecipPage = lazyWithRetry(() => import('./pages/PrecipPage').then((m) => ({ default: m.PrecipPage })));
 const SeverePage = lazyWithRetry(() => import('./pages/SeverePage').then((m) => ({ default: m.SeverePage })));
