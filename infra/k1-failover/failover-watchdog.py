@@ -202,6 +202,7 @@ class FailoverController:
 
         self.lock = threading.Lock()
         self._gpu_lock = threading.Lock()
+        self._reconcile_lock = threading.Lock()
         self._gpu_gen = 0
         self._cached_services = self._probe_services()
         backend_active = self._cached_services["backend"]
@@ -218,6 +219,27 @@ class FailoverController:
         self.failover_since_utc: str | None = utc_now_iso() if self.mode == "FAILOVER_ACTIVE" else None
         self.last_transition_utc: str | None = None
         self.cohost_unloaded_models: list[dict[str, Any]] = self._load_cohost_state()
+        self._last_state_mtimes: tuple[int, int] = self._external_state_mtimes()
+
+    def _external_state_mtimes(self) -> tuple[int, int]:
+        def _mt(p: Path) -> int:
+            try:
+                return p.stat().st_mtime_ns
+            except OSError:
+                return 0
+        return (_mt(self.override_file), _mt(self.status_file))
+
+    def reconcile_if_external_changed(self) -> None:
+        """Instantly reconcile in-memory state if a one-shot CLI (--force-failover/--force-standby) updated disk files."""
+        cur = self._external_state_mtimes()
+        if cur == self._last_state_mtimes:
+            return
+        with self._reconcile_lock:
+            cur = self._external_state_mtimes()
+            if cur == self._last_state_mtimes:
+                return
+            self._reconcile_external_state()
+            self._last_state_mtimes = self._external_state_mtimes()
 
     @staticmethod
     def _probe_services() -> dict[str, bool]:
@@ -524,6 +546,7 @@ class FailoverController:
                 fp.write("\n")
             os.chmod(tmp, 0o644)
             os.replace(tmp, self.status_file)
+            self._last_state_mtimes = self._external_state_mtimes()
         except Exception:
             try:
                 os.unlink(tmp)
@@ -860,6 +883,7 @@ def start_status_http_server(ctrl: FailoverController) -> socketserver.TCPServer
                     self.send_response(404)
                     self.end_headers()
                     return
+                ctrl.reconcile_if_external_changed()
                 payload = json.dumps(ctrl.snapshot()).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")

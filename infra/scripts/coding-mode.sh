@@ -55,6 +55,7 @@ WEATHER_FIT_TARGET=""
 PRIMARY_WEATHER_MODEL="heeler-met:14b-v6"
 SURGE_WEATHER_MODEL="heeler-met-surge:7b-v4"
 K1_WATCHDOG_CMD='python3 ~/heeler-weather-network/infra/k1-failover/failover-watchdog.py'
+K1_SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=2)
 
 notify() {
   local title="$1"
@@ -221,15 +222,24 @@ PY
 
 k1_force_failover() {
   echo "==> Handing live heelerwn.com cleanly to Node 2 (K1) failover..."
-  if ! ssh -o BatchMode=yes -o ConnectTimeout=8 k1 "$K1_WATCHDOG_CMD --force-failover"; then
+  if ! ssh "${K1_SSH_OPTS[@]}" k1 "$K1_WATCHDOG_CMD --force-failover"; then
     echo "ERROR: Could not activate Node 2 (K1) failover over 'ssh k1'!" >&2
     return 1
   fi
-  local ok
-  ok="$(ssh -o BatchMode=yes -o ConnectTimeout=8 k1 "$K1_WATCHDOG_CMD --status" 2>/dev/null | \
-    /usr/bin/python3 -c 'import sys,json; d=json.load(sys.stdin); print("YES" if d.get("failover_active") else "NO")' 2>/dev/null || echo "NO")"
+  # Verify live K1 backend + watchdog state (immune to 30s daemon poll cache lag)
+  local ok="NO"
+  for _ in 1 2 3; do
+    if ssh "${K1_SSH_OPTS[@]}" k1 \
+      "systemctl --user is-active --quiet heeler-weather-k1.service && curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:8000/api/health >/dev/null" \
+      2>/dev/null; then
+      ok="YES"
+      break
+    fi
+    sleep 1
+  done
   if [[ "$ok" != "YES" ]]; then
-    echo "ERROR: Node 2 (K1) did not report failover_active=true; aborting 3-GPU switch to protect live site!" >&2
+    echo "ERROR: Node 2 (K1) backend did not confirm healthy on :8000; rolling K1 back to STANDBY to protect live site!" >&2
+    k1_force_standby || true
     return 1
   fi
   echo "==> Node 2 (K1) is LIVE and serving https://heelerwn.com (Radeon 680M)."
@@ -237,7 +247,7 @@ k1_force_failover() {
 
 k1_force_standby() {
   echo "==> Returning Node 2 (K1) to STANDBY and restoring Cortana..."
-  if ! ssh -o BatchMode=yes -o ConnectTimeout=8 k1 "$K1_WATCHDOG_CMD --force-standby"; then
+  if ! ssh "${K1_SSH_OPTS[@]}" k1 "$K1_WATCHDOG_CMD --force-standby"; then
     echo "WARNING: Failed to return Node 2 (K1) to standby over 'ssh k1'; check K1 manually." >&2
     return 1
   fi
@@ -349,7 +359,11 @@ enable_architect_mode() {
   set_ollama_quadlet_tuning "$ARCHITECT_CTX" "$ARCHITECT_PARALLEL" "$ARCHITECT_SPREAD" "$ARCHITECT_FIT_TARGET" 1
 
   echo "==> Preloading $requested_model across ALL 3 GPUs (36 GB VRAM · ${ARCHITECT_CTX} q8_0 ctx)..."
-  ollama_preload "$OLLAMA_PRIMARY" "$requested_model" "4h" "$ARCHITECT_CTX"
+  if ! ollama_preload "$OLLAMA_PRIMARY" "$requested_model" "4h" "$ARCHITECT_CTX"; then
+    echo "ERROR: 3-GPU preload failed for '$requested_model' — rolling back cleanly to Normal Weather Mode & K1 STANDBY!" >&2
+    disable_coding_mode || true
+    return 1
+  fi
 
   local msg="3-GPU Architect Mode is NOW ON!
 
