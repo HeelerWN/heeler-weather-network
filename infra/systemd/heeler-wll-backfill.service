@@ -1,0 +1,12 @@
+[Unit]
+Description=Heeler Weather Network — Automatic K1 -> Node 3 Davis WLL Failover Backfill Sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 "/home/HeelerWN/Desktop/HeelerWN AI systm/infra/scripts/sync-wll-failover-spool.py"
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=128M
+NoNewPrivileges=true

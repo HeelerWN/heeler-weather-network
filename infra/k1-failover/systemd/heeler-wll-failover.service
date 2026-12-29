@@ -1,0 +1,19 @@
+[Unit]
+Description=Heeler Weather Network (K1) — Standby Davis WLL Failover Logger (0 ports)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/heeler-weather-network/infra/k1-failover/wll-failover-logger.py
+Restart=always
+RestartSec=10
+Nice=15
+CPUWeight=10
+IOWeight=10
+MemoryMax=128M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

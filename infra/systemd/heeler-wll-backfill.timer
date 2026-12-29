@@ -1,0 +1,11 @@
+[Unit]
+Description=Heeler Weather Network — 5-Minute K1 -> Node 3 Davis WLL Failover Backfill Timer
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=15s
+Unit=heeler-wll-backfill.service
+
+[Install]
+WantedBy=timers.target
