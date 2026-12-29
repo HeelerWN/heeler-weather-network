@@ -277,6 +277,7 @@ if [[ "$MODE" == "full" ]]; then
     --exclude='*' \
     "$PRIMARY_SSH_TARGET:$PRIMARY_MODELS_DIR/" "$BACKUP_ROOT/models/"
 fi
+chmod 700 "$BACKUP_ROOT/models" 2>/dev/null || true
 
 echo "==> [5/5] Refreshing live K1 standby runtime data too..."
 if ! systemctl --user is-active --quiet heeler-weather-k1.service; then
