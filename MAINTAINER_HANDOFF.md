@@ -670,7 +670,7 @@ Synthesized peer-reviewed operational meteorology from 9 countries & 14+ univers
 - **Home LAN & GMKtec K1 Reserved Port Map:**
   - **Heeler Weather Network:** `8000` (Rust API/web, loopback; standby-stopped on K1), `8787` (Heeler AI Monitor, loopback on Main PC & K1), `8790` (K1 Failover Watchdog status JSON, loopback on K1), `11434` (Primary Ollama on Main PC / On-Demand Ollama on K1), `11435` (Surge Ollama RTX 4060 Ti on Main PC / Cortana `ha-ollama` loopback on K1).
   - **Cortana / Home Assistant (Podman on K1):** `8123` (`ha-bridge` LAN), `11435` (`ha-ollama` loopback), internal-only `5000`/`10200` (`ha-piper`), `10300` (`ha-whisper`).
-  - **Local Weather Station (LAN):** `80`, `22222`, `8998` — LAN viewer at `http://192.168.1.47:8998` *(planned candidate for a future custom local UI replacement)*.
+  - **Local Weather Station (`WTF-WEATHER-SERVER`, Windows 11, LAN `192.168.1.47`):** Cumulus MX v5.1.6 (Davis WeatherLink Live) on `:8998` (`http://192.168.1.47:8998`), Rust **Weather Station Hub** (REST/SSE/MCP/Admin) on `:8091` (`http://192.168.1.47:8091`), plus ports `80`/`22222`; one-way admin SSH from Main PC via `ssh weather-station` (`ex325@192.168.1.47`, dedicated key `~/.ssh/id_ed25519_weather_station`, pinned host key; planned candidate for a custom local UI replacement).
   - **Offline Local Wikipedia (`wikidown`, LAN-only, non-internet):** `8090`.
   - **Management:** `22` (`sshd`, peer-only `firewalld` rich rules between Main PC `192.168.1.121` and K1 `192.168.1.36`; BSSID-pinned to Netgear Nighthawk 5 GHz `54:07:7D:E1:9C:7E`).
 
