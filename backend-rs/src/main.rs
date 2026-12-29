@@ -2204,6 +2204,7 @@ async fn resolve_live_obs_for_location(
                             loc.lon,
                             stations,
                             effective_model_temp_f,
+                            state.cfg.local_station.as_ref(),
                         )
                         .await
                     } else {

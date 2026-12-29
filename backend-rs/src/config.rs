@@ -32,6 +32,32 @@ pub struct LocationSpec {
 }
 
 #[derive(Debug, Clone)]
+pub struct LocalStationConfig {
+    pub id: String,
+    pub url: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+/// Strictly restrict local station URLs to loopback or RFC1918 private LAN HTTP endpoints
+/// so external SSRF targets can never be configured accidentally.
+pub fn is_allowed_local_station_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("");
+    if host == "localhost" || host == "127.0.0.1" {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_private() || ip.is_loopback();
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
 pub struct AppConfig {
     pub bind_addr: String,
     pub ollama_url: String,
@@ -48,6 +74,7 @@ pub struct AppConfig {
     pub db_path: String,
     pub donation_url: String,
     pub nws_user_agent: String,
+    pub local_station: Option<LocalStationConfig>,
 }
 
 impl AppConfig {
@@ -61,6 +88,29 @@ impl AppConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+
+        let local_station = (|| -> Option<LocalStationConfig> {
+            let url = env::var("HEELER_LOCAL_STATION_URL").ok()?.trim().to_string();
+            if url.is_empty() || !is_allowed_local_station_url(&url) {
+                return None;
+            }
+            let lat: f64 = env::var("HEELER_LOCAL_STATION_LAT").ok()?.trim().parse().ok()?;
+            let lon: f64 = env::var("HEELER_LOCAL_STATION_LON").ok()?.trim().parse().ok()?;
+            if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                return None;
+            }
+            let raw_id = env::var("HEELER_LOCAL_STATION_ID")
+                .ok()
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| (3..=12).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+                .unwrap_or_else(|| "HWN01".to_string());
+            Some(LocalStationConfig {
+                id: raw_id,
+                url,
+                lat,
+                lon,
+            })
+        })();
 
         Self {
             bind_addr: env::var("HEELER_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8000".into()),
@@ -94,6 +144,7 @@ impl AppConfig {
             nws_user_agent: env::var("HEELER_NWS_USER_AGENT").unwrap_or_else(|_| {
                 "HeelerWeatherNetwork/1.0 (https://heelerwn.com; admin@heelerwn.com)".into()
             }),
+            local_station,
         }
     }
 

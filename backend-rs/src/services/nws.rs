@@ -2197,9 +2197,121 @@ pub fn qc_validate_citizen_obs(
     qc_validate_citizen_obs_reason(candidate, faa_mesh, model_local_temp_f, now_ts).is_ok()
 }
 
-/// On-demand fetcher for up to 3 closest non-airport Arkansas CWOP stations within 15 miles of `(lat, lon)`.
-/// Each station's observation is cached in SQLite for 10 minutes (negative results cached 15 minutes)
-/// to avoid hammering api.weather.gov, and every reading MUST pass all 6 `qc_validate_citizen_obs` gates.
+/// Parse a local Weather Station Hub `/api/v1/current` JSON payload into a standard `NwsObs`.
+/// Rejects observations when the station hub itself reports `data_stopped`, `stale`, or `offline`.
+pub fn parse_local_hub_observation(v: &Value) -> Option<NwsObs> {
+    if let Some(qc) = v.get("qc") {
+        if qc.get("data_stopped").and_then(|b| b.as_bool()).unwrap_or(false) {
+            return None;
+        }
+        if qc.get("stale").and_then(|b| b.as_bool()).unwrap_or(false) {
+            return None;
+        }
+        if qc
+            .get("status")
+            .and_then(|s| s.as_str())
+            .map(|s| s.eq_ignore_ascii_case("offline"))
+            .unwrap_or(false)
+        {
+            return None;
+        }
+    }
+
+    let temp_f = v
+        .get("temperature")
+        .and_then(|t| t.get("outdoor"))
+        .and_then(|n| n.as_f64())
+        .filter(|x| x.is_finite())?;
+    let dewpoint_f = v
+        .get("temperature")
+        .and_then(|t| t.get("dewpoint"))
+        .and_then(|n| n.as_f64())
+        .filter(|x| x.is_finite());
+    let humidity_pct = v
+        .get("humidity")
+        .and_then(|h| h.get("outdoor_precise").or_else(|| h.get("outdoor")))
+        .and_then(|n| n.as_f64())
+        .filter(|x| x.is_finite() && (0.0..=100.0).contains(x))
+        .map(|x| x.round() as u8);
+    let pressure_inhg = v
+        .get("pressure")
+        .and_then(|p| p.get("current"))
+        .and_then(|n| n.as_f64())
+        .filter(|x| x.is_finite() && (25.0..=32.5).contains(x));
+    let observed_at = v
+        .get("observed_at_utc")
+        .and_then(|s| s.as_str())
+        .map(String::from);
+
+    Some(NwsObs {
+        temp_f: Some(temp_f),
+        dewpoint_f,
+        humidity_pct,
+        wind_mph: None,
+        wind_dir: None,
+        description: None,
+        observed_at,
+        pressure_inhg,
+    })
+}
+
+/// Fetch an optional env-configured local LAN weather station (when within 18 mi of `(lat, lon)`),
+/// cached for 60s in SQLite with a tight 1.5s timeout so a rebooting local host never slows requests.
+/// Always tagged `StationKind::CitizenCwop` so it is treated strictly identically to every other
+/// citizen weather station under all 6 automated QC gates & Gate 6 FAA vote caps.
+async fn fetch_local_station_candidate(
+    client: &Client,
+    cache: &CacheStore,
+    ls: &crate::config::LocalStationConfig,
+    lat: f64,
+    lon: f64,
+) -> Option<DomainStationObs> {
+    if haversine_miles(lat, lon, ls.lat, ls.lon) > 18.0 {
+        return None;
+    }
+    let key = format!("local_station_obs:v1:{}", ls.id);
+    if let Some(cached) = cache.get_fresh::<Option<NwsObs>>(&key) {
+        return cached.map(|obs| DomainStationObs {
+            station_id: ls.id.clone(),
+            lat: ls.lat,
+            lon: ls.lon,
+            obs,
+            kind: StationKind::CitizenCwop,
+        });
+    }
+
+    let fetched = match client
+        .get(&ls.url)
+        .timeout(std::time::Duration::from_millis(1500))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|v| parse_local_hub_observation(&v)),
+        _ => None,
+    };
+
+    if let Some(obs) = fetched {
+        cache.set(&key, &Some(obs.clone()), 60); // 60s fresh LAN cache
+        Some(DomainStationObs {
+            station_id: ls.id.clone(),
+            lat: ls.lat,
+            lon: ls.lon,
+            obs,
+            kind: StationKind::CitizenCwop,
+        })
+    } else {
+        cache.set(&key, &None::<NwsObs>, 60); // 60s negative cache if local host is rebooting
+        None
+    }
+}
+
+/// On-demand fetcher for up to 3 closest non-airport Arkansas CWOP stations within 18 miles of `(lat, lon)`.
+/// Also includes an optional env-configured local LAN station if within 18 miles, treated strictly identically
+/// under all 6 `qc_validate_citizen_obs` gates & Gate 6 trust/vote caps.
 pub async fn fetch_nearby_qc_citizen_obs(
     client: &Client,
     cache: &CacheStore,
@@ -2208,15 +2320,21 @@ pub async fn fetch_nearby_qc_citizen_obs(
     lon: f64,
     faa_mesh: &[DomainStationObs],
     model_local_temp_f: Option<f64>,
+    local_station: Option<&crate::config::LocalStationConfig>,
 ) -> Vec<DomainStationObs> {
     // Only bother querying citizen stations inside Arkansas + immediate border
     if !(32.8..=36.65).contains(&lat) || !(-94.8..=-89.5).contains(&lon) {
         return Vec::new();
     }
-    let catalog = fetch_ar_citizen_station_catalog(client, cache, user_agent).await;
-    if catalog.is_empty() {
-        return Vec::new();
-    }
+    let (catalog, local_cand) = tokio::join!(
+        fetch_ar_citizen_station_catalog(client, cache, user_agent),
+        async {
+            match local_station {
+                Some(ls) => fetch_local_station_candidate(client, cache, ls, lat, lon).await,
+                None => None,
+            }
+        }
+    );
 
     // Filter out ARDOT `ARD*` highway stations here — `fetch_domain_station_mesh` already fetches ALL 37
     // ARDOT RWIS sensors in 1 batch IEM call every 5 min, so re-querying them via api.weather.gov wastes 1-4 slots!
@@ -2228,13 +2346,16 @@ pub async fn fetch_nearby_qc_citizen_obs(
         .collect();
     nearby.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     nearby.truncate(4);
-    if nearby.is_empty() {
+    if nearby.is_empty() && local_cand.is_none() {
         return Vec::new();
     }
 
     let now_ts = Utc::now().timestamp();
     let mut set = tokio::task::JoinSet::new();
-    let mut candidates: Vec<DomainStationObs> = Vec::with_capacity(4);
+    let mut candidates: Vec<DomainStationObs> = Vec::with_capacity(5);
+    if let Some(lc) = local_cand {
+        candidates.push(lc);
+    }
 
     let kind_for_id = |_id: &str| {
         // ARDOT RWIS highway sensors (`ARD##`) sit beside interstate asphalt (radiative heat bias)
@@ -4191,5 +4312,85 @@ mod alert_matching_tests {
         assert!(!point_in_ar_20mi_warning_buffer(34.2576, -88.7034)); // Tupelo, MS (~105 mi)
         assert!(!point_in_ar_20mi_warning_buffer(35.6145, -88.8139)); // Jackson, TN (~65 mi)
         assert!(!point_in_ar_20mi_warning_buffer(37.0834, -88.6000)); // Paducah, KY (~100 mi)
+    }
+
+    #[test]
+    fn local_station_parser_and_url_guard_enforce_strict_safety() {
+        assert!(crate::config::is_allowed_local_station_url("http://192.168.1.47:8091/api/v1/current"));
+        assert!(crate::config::is_allowed_local_station_url("http://127.0.0.1:8091/api/v1/current"));
+        assert!(!crate::config::is_allowed_local_station_url("https://evil.example.com/api"));
+        assert!(!crate::config::is_allowed_local_station_url("http://8.8.8.8:8091/api"));
+
+        let ok_payload = serde_json::json!({
+            "observed_at_utc": "2026-12-29T05:30:00Z",
+            "qc": { "status": "ok", "data_stopped": false, "stale": false },
+            "temperature": { "outdoor": 41.8, "dewpoint": 33.6 },
+            "humidity": { "outdoor": 73, "outdoor_precise": 72.6 },
+            "pressure": { "current": 30.046 }
+        });
+        let obs = parse_local_hub_observation(&ok_payload).expect("valid local hub obs");
+        assert_eq!(obs.temp_f, Some(41.8));
+        assert_eq!(obs.dewpoint_f, Some(33.6));
+        assert_eq!(obs.humidity_pct, Some(73));
+        assert_eq!(obs.pressure_inhg, Some(30.046));
+        assert!(obs.wind_mph.is_none());
+
+        let offline_payload = serde_json::json!({
+            "observed_at_utc": "2026-12-29T05:30:00Z",
+            "qc": { "status": "offline", "data_stopped": true, "stale": false },
+            "temperature": { "outdoor": 41.8, "dewpoint": 33.6 }
+        });
+        assert!(parse_local_hub_observation(&offline_payload).is_none());
+    }
+
+    #[test]
+    fn local_station_obeys_same_6_gate_qc_and_rejects_outliers() {
+        let now_ts = 1_798_522_200_i64; // 2026-12-29T05:30:00Z
+        let iso = "2026-12-29T05:29:00Z".to_string();
+        let mk_faa = |id: &str, lat: f64, lon: f64, t: f64, d: f64| DomainStationObs {
+            station_id: id.to_string(),
+            lat,
+            lon,
+            kind: StationKind::FaaAsos,
+            obs: NwsObs {
+                temp_f: Some(t),
+                dewpoint_f: Some(d),
+                humidity_pct: Some(72),
+                wind_mph: Some(4.0),
+                wind_dir: Some("S".into()),
+                description: Some("Clear".into()),
+                observed_at: Some(iso.clone()),
+                pressure_inhg: Some(30.05),
+            },
+        };
+        let faa_mesh = vec![
+            mk_faa("KSRC", 35.211, -91.737, 41.0, 33.0),
+            mk_faa("KLRF", 34.917, -92.150, 42.0, 34.0),
+            mk_faa("KORK", 34.833, -92.259, 42.5, 34.0),
+        ];
+
+        // Realistic station reading passes all 6 gates
+        let good = DomainStationObs {
+            station_id: "HWN01".to_string(),
+            lat: 35.193,
+            lon: -91.926,
+            kind: StationKind::CitizenCwop,
+            obs: NwsObs {
+                temp_f: Some(41.8),
+                dewpoint_f: Some(33.6),
+                humidity_pct: Some(73),
+                wind_mph: None,
+                wind_dir: None,
+                description: None,
+                observed_at: Some(iso.clone()),
+                pressure_inhg: Some(30.046),
+            },
+        };
+        assert!(qc_validate_citizen_obs_reason(&good, &faa_mesh, Some(42.0), now_ts).is_ok());
+
+        // Sun-baked / drifted +15°F reading from the exact same station MUST fail Gate 3
+        let mut bad = good.clone();
+        bad.obs.temp_f = Some(57.0);
+        assert!(qc_validate_citizen_obs_reason(&bad, &faa_mesh, Some(42.0), now_ts).is_err());
     }
 }
