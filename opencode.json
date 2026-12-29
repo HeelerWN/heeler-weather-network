@@ -3,13 +3,13 @@
   "model": "ollama/qwen3.8:27b",
   "providers": {
     "ollama": {
-      "name": "Local Ollama (RTX 4080 + 4070 Ti)",
+      "name": "Local Ollama (RTX 4080 + 4070 Ti / 3-GPU Architect)",
       "settings": {
         "baseURL": "http://127.0.0.1:11434/v1"
       },
       "models": {
         "qwen3.8:27b": {
-          "name": "Qwen 3.8 27B (160K q8_0 Local)",
+          "name": "Qwen 3.8 27B (160K–256K Vision + Ops Local)",
           "limit": {
             "context": 163840,
             "output": 16384
@@ -19,11 +19,22 @@
             "temperature": true
           }
         },
-        "qwen3.6:35b": {
-          "name": "Qwen 3.6 35B MoE (32K Local)",
+        "flint-1.1": {
+          "name": "Flint 1.1 40B-A2.5B (3-GPU Architect · 256K Code)",
           "limit": {
-            "context": 32768,
-            "output": 8192
+            "context": 262144,
+            "output": 16384
+          },
+          "capabilities": {
+            "tools": true,
+            "temperature": true
+          }
+        },
+        "qwen3.6:35b": {
+          "name": "Qwen 3.6 35B MoE (192K Fast Local)",
+          "limit": {
+            "context": 196608,
+            "output": 16384
           },
           "capabilities": {
             "tools": true,
@@ -31,9 +42,9 @@
           }
         },
         "gemma4:26b": {
-          "name": "Gemma 4 26B (32K Local)",
+          "name": "Gemma 4 26B (64K Local)",
           "limit": {
-            "context": 32768,
+            "context": 65536,
             "output": 8192
           },
           "capabilities": {
@@ -67,11 +78,16 @@
     { "action": "read", "resource": "*.env.*", "effect": "deny" },
     { "action": "read", "resource": "*admin.token*", "effect": "deny" },
     { "action": "read", "resource": "*vapid_keys.json*", "effect": "deny" },
+    { "action": "read", "resource": "*weather-hub.toml*", "effect": "deny" },
+    { "action": "read", "resource": "*Cumulus.ini*", "effect": "deny" },
+    { "action": "read", "resource": "*id_ed25519*", "effect": "deny" },
     { "action": "read", "resource": "*key.txt*", "effect": "deny" },
     { "action": "edit", "resource": "*.env", "effect": "deny" },
     { "action": "edit", "resource": "*.env.*", "effect": "deny" },
     { "action": "edit", "resource": "*admin.token*", "effect": "deny" },
     { "action": "edit", "resource": "*vapid_keys.json*", "effect": "deny" },
+    { "action": "edit", "resource": "*weather-hub.toml*", "effect": "deny" },
+    { "action": "edit", "resource": "*id_ed25519*", "effect": "deny" },
     { "action": "shell", "resource": "sudo *", "effect": "ask" },
     { "action": "shell", "resource": "rm *", "effect": "ask" },
     { "action": "shell", "resource": "git push*", "effect": "ask" }

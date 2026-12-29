@@ -1,40 +1,60 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Heeler Weather Network — 1-Click Coding Mode Toggle
+# Heeler Weather Network — 3-Mode GPU & Cluster Compute Controller
 #
-# Coding Mode ON:
-#   • Routes heeler-weather.service & heeler-fb-poster.service strictly to your
-#     dedicated RTX 4060 Ti (127.0.0.1:11435, heeler-met-surge:7b) via clean
-#     systemd drop-in overrides so https://heelerwn.com stays 100% live.
-#   • Unloads heeler-met:14b-v6 from RTX 4080 + 4070 Ti (127.0.0.1:11434),
-#     reconfigures :11434 to 1 parallel slot + 160K (163,840) q8_0 context, and
-#     preloads qwen3.8:27b with zero model ping-pong.
+# Mode 1 — Normal Weather Mode (`off` / `weather`):
+#   • RTX 4080 + 4070 Ti (:11434): heeler-met:14b-v6 (6× parallel slots, 8K q8_0 ctx)
+#   • RTX 4060 Ti (:11435): heeler-met-surge:7b-v4 (4× surge overflow slots, 6K ctx)
+#   • Node 2 (K1): STANDBY (Cortana voice assistant active)
 #
-# Coding Mode OFF (Normal Weather Mode):
-#   • Restores :11434 to 6 parallel slots + 8K context, reloads heeler-met:14b-v6
-#     on RTX 4080 + 4070 Ti, removes drop-ins, and restarts heeler-weather.service.
+# Mode 2 — 2-GPU Coding Mode (`on` / `coding`):
+#   • RTX 4080 + 4070 Ti (:11434): Dedicated to qwen3.8:27b (160K q8_0 ctx, 1 slot, 100% GPU)
+#   • RTX 4060 Ti (:11435): Serves live heelerwn.com + Facebook AI (heeler-met-surge:7b-v4)
+#   • Node 2 (K1): STANDBY
+#
+# Mode 3 — 3-GPU Architect Mode (`architect` / `3gpu` [model]):
+#   • Hands live heelerwn.com seamlessly to Node 2 (K1) failover (Radeon 680M, ~3.5s warm)
+#   • Pauses Node 1 weather backend & stops ollama-aux to free RTX 4060 Ti (8 GB)
+#   • Unlocks ALL 3 GPUs (36 GB VRAM, 256K q8_0 ctx, 1 slot, 100% GPU) for flint-1.1
+#     or qwen3.8:27b across RTX 4080 + 4070 Ti + 4060 Ti.
 
-APP_TITLE="Heeler Coding Mode"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+QUADLET_REPO_DIR="$(cd "${SCRIPT_DIR}/../quadlets" && pwd)"
+
+APP_TITLE="Heeler Coding & Architect Mode"
 ICON_PATH="/home/HeelerWN/Desktop/HeelerWN AI systm/frontend/public/logo-heelerwn.png"
 WEATHER_DROPIN_DIR="$HOME/.config/systemd/user/heeler-weather.service.d"
 WEATHER_DROPIN="$WEATHER_DROPIN_DIR/coding-mode.conf"
 FB_DROPIN_DIR="$HOME/.config/systemd/user/heeler-fb-poster.service.d"
 FB_DROPIN="$FB_DROPIN_DIR/coding-mode.conf"
-ACTIVE_QUADLET="$HOME/.config/containers/systemd/ollama.container"
+ARCHITECT_STATE="$HOME/.config/heeler-weather/architect-mode.state"
+USER_QUADLET_DIR="$HOME/.config/containers/systemd"
+ACTIVE_QUADLET="$USER_QUADLET_DIR/ollama.container"
+
 OLLAMA_PRIMARY="http://127.0.0.1:11434"
 OLLAMA_AUX="http://127.0.0.1:11435"
+
 CODING_MODEL="${HEELER_CODING_MODEL:-qwen3.8:27b}"
 CODING_CTX="${HEELER_CODING_CTX:-163840}"
 CODING_PARALLEL="${HEELER_CODING_PARALLEL:-1}"
 CODING_SPREAD="1"
 CODING_FIT_TARGET="256"
+
+ARCHITECT_MODEL="${HEELER_ARCHITECT_MODEL:-}"
+ARCHITECT_CTX="${HEELER_ARCHITECT_CTX:-262144}"
+ARCHITECT_PARALLEL="1"
+ARCHITECT_SPREAD="1"
+ARCHITECT_FIT_TARGET="256"
+
 WEATHER_CTX="8192"
 WEATHER_PARALLEL="6"
 WEATHER_SPREAD="0"
 WEATHER_FIT_TARGET=""
+
 PRIMARY_WEATHER_MODEL="heeler-met:14b-v6"
 SURGE_WEATHER_MODEL="heeler-met-surge:7b-v4"
+K1_WATCHDOG_CMD='python3 ~/heeler-weather-network/infra/k1-failover/failover-watchdog.py'
 
 notify() {
   local title="$1"
@@ -45,8 +65,32 @@ notify() {
   fi
 }
 
+curl_local() {
+  curl --noproxy '*' "$@"
+}
+
 is_coding_mode() {
-  [[ -f "$WEATHER_DROPIN" ]]
+  [[ -f "$WEATHER_DROPIN" ]] && ! is_architect_mode
+}
+
+is_architect_mode() {
+  [[ -f "$ARCHITECT_STATE" ]] || is_3gpu_pool
+}
+
+is_3gpu_pool() {
+  [[ -f "$ACTIVE_QUADLET" ]] && grep -q '^AddDevice=nvidia\.com/gpu=all$' "$ACTIVE_QUADLET"
+}
+
+ollama_has_model() {
+  local want="$1"
+  curl_local -fsS --max-time 3 "$OLLAMA_PRIMARY/api/tags" 2>/dev/null | \
+    /usr/bin/python3 -c '
+import json, sys
+want = sys.argv[1]
+models = [m.get("name", "") for m in json.load(sys.stdin).get("models", [])]
+ok = any(m == want or m == want + ":latest" or m.split(":")[0] == want for m in models)
+sys.exit(0 if ok else 1)
+' "$want"
 }
 
 ollama_unload() {
@@ -54,9 +98,22 @@ ollama_unload() {
   local model="$2"
   local payload
   payload=$(/usr/bin/python3 -c 'import json,sys; print(json.dumps({"model": sys.argv[1], "keep_alive": 0}))' "$model")
-  curl -fsS --max-time 10 -X POST "$base/api/generate" \
+  curl_local -fsS --max-time 10 -X POST "$base/api/generate" \
     -H "Content-Type: application/json" \
     -d "$payload" >/dev/null 2>&1 || true
+}
+
+ollama_unload_all() {
+  local base="$1"
+  local keep_model="${2:-}"
+  local loaded
+  loaded="$(curl_local -fsS --max-time 3 "$base/api/ps" 2>/dev/null | \
+    /usr/bin/python3 -c 'import sys,json; print("\n".join(m.get("name","") for m in json.load(sys.stdin).get("models",[])))' 2>/dev/null || true)"
+  while IFS= read -r m; do
+    if [[ -n "$m" && "$m" != "$keep_model" ]]; then
+      ollama_unload "$base" "$m"
+    fi
+  done <<< "$loaded"
 }
 
 ollama_preload() {
@@ -72,7 +129,7 @@ if sys.argv[3]:
     d["options"] = {"num_ctx": int(sys.argv[3])}
 print(json.dumps(d))
 ' "$model" "$keep" "$ctx")
-  if ! curl -fsS --max-time 120 -X POST "$base/api/generate" \
+  if ! curl_local -fsS --max-time 180 -X POST "$base/api/generate" \
     -H "Content-Type: application/json" \
     -d "$payload" >/dev/null 2>&1; then
     echo "ERROR: Failed to preload model '$model' on $base" >&2
@@ -80,11 +137,49 @@ print(json.dumps(d))
   fi
 }
 
+wait_ollama_ready() {
+  local base="$1"
+  local label="$2"
+  for _ in $(seq 1 40); do
+    if curl_local -fsS --max-time 2 "$base/api/version" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "ERROR: $label ($base) did not respond within 20s" >&2
+  return 1
+}
+
+wait_weather_ready() {
+  for _ in $(seq 1 40); do
+    if curl_local -fsS --max-time 2 "http://127.0.0.1:8000/api/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "WARNING: heeler-weather.service did not respond on :8000 within 20s" >&2
+  return 1
+}
+
+install_ollama_quadlet_profile() {
+  local profile="$1" # 2gpu or 3gpu
+  local src="${QUADLET_REPO_DIR}/ollama-${profile}.container"
+  if [[ ! -f "$src" ]]; then
+    echo "ERROR: Missing quadlet profile: $src" >&2
+    return 1
+  fi
+  mkdir -p "$USER_QUADLET_DIR"
+  cp "${QUADLET_REPO_DIR}/weather_ai.network" "${USER_QUADLET_DIR}/weather_ai.network"
+  cp "${QUADLET_REPO_DIR}/ollama_data.volume" "${USER_QUADLET_DIR}/ollama_data.volume"
+  cp "$src" "$ACTIVE_QUADLET"
+}
+
 set_ollama_quadlet_tuning() {
   local target_ctx="$1"
   local target_par="$2"
   local target_spread="$3"
   local target_fit="${4:-}"
+  local force_restart="${5:-0}"
   if [[ ! -f "$ACTIVE_QUADLET" ]]; then
     return 0
   fi
@@ -102,6 +197,7 @@ def upsert(s, key, val):
     if re.search(pat, s, flags=re.M):
         return re.sub(pat, rep, s, flags=re.M)
     return re.sub(r"(Environment=OLLAMA_SCHED_SPREAD=.*\n)", rf"\1{rep}", s, count=1) if key == "LLAMA_ARG_FIT_TARGET" else re.sub(r"(\[Container\]\n)", rf"\1{rep}", s, count=1)
+txt = upsert(txt, "OLLAMA_KV_CACHE_TYPE", "q8_0")
 txt = upsert(txt, "OLLAMA_CONTEXT_LENGTH", ctx)
 txt = upsert(txt, "OLLAMA_NUM_PARALLEL", par)
 txt = upsert(txt, "OLLAMA_SCHED_SPREAD", spread)
@@ -116,37 +212,50 @@ else:
     print("SAME")
 PY
 )
-  if [[ "$changed" == "CHANGED" ]]; then
+  if [[ "$changed" == "CHANGED" || "$force_restart" == "1" ]]; then
     systemctl --user daemon-reload
     systemctl --user restart ollama.service
     wait_ollama_ready "$OLLAMA_PRIMARY" "Primary Ollama (:11434)"
   fi
 }
 
-is_3gpu_pool() {
-  local active_q="$HOME/.config/containers/systemd/ollama.container"
-  [[ -f "$active_q" ]] && grep -q '^AddDevice=nvidia\.com/gpu=all$' "$active_q"
+k1_force_failover() {
+  echo "==> Handing live heelerwn.com cleanly to Node 2 (K1) failover..."
+  if ! ssh -o BatchMode=yes -o ConnectTimeout=8 k1 "$K1_WATCHDOG_CMD --force-failover"; then
+    echo "ERROR: Could not activate Node 2 (K1) failover over 'ssh k1'!" >&2
+    return 1
+  fi
+  local ok
+  ok="$(ssh -o BatchMode=yes -o ConnectTimeout=8 k1 "$K1_WATCHDOG_CMD --status" 2>/dev/null | \
+    /usr/bin/python3 -c 'import sys,json; d=json.load(sys.stdin); print("YES" if d.get("failover_active") else "NO")' 2>/dev/null || echo "NO")"
+  if [[ "$ok" != "YES" ]]; then
+    echo "ERROR: Node 2 (K1) did not report failover_active=true; aborting 3-GPU switch to protect live site!" >&2
+    return 1
+  fi
+  echo "==> Node 2 (K1) is LIVE and serving https://heelerwn.com (Radeon 680M)."
 }
 
-wait_ollama_ready() {
-  local base="$1"
-  local label="$2"
-  for _ in $(seq 1 30); do
-    if curl -fsS --max-time 2 "$base/api/version" >/dev/null 2>&1; then
-      return 0
-    fi
-    sleep 0.5
-  done
-  echo "ERROR: $label ($base) did not respond within 15s" >&2
-  return 1
+k1_force_standby() {
+  echo "==> Returning Node 2 (K1) to STANDBY and restoring Cortana..."
+  if ! ssh -o BatchMode=yes -o ConnectTimeout=8 k1 "$K1_WATCHDOG_CMD --force-standby"; then
+    echo "WARNING: Failed to return Node 2 (K1) to standby over 'ssh k1'; check K1 manually." >&2
+    return 1
+  fi
+  echo "==> Node 2 (K1) returned to STANDBY."
 }
 
-ensure_aux_running() {
+ensure_2gpu_and_aux_running() {
+  local need_restart=0
   if is_3gpu_pool; then
-    echo "ERROR: Ollama is currently in 3gpu mode (claiming the RTX 4060 Ti)." >&2
-    echo "       Switch back to 2gpu first ('switch-ollama-pool.sh 2gpu') before enabling Coding Mode." >&2
-    notify "$APP_TITLE — Blocked" "Switch Ollama from 3gpu to 2gpu pool before enabling Coding Mode." "critical"
-    exit 1
+    echo "==> Switching Ollama Quadlet back from 3-GPU to 2-GPU (RTX 4080 + 4070 Ti)..."
+    ollama_unload_all "$OLLAMA_PRIMARY"
+    install_ollama_quadlet_profile "2gpu"
+    need_restart=1
+  fi
+  if [[ "$need_restart" == "1" ]]; then
+    systemctl --user daemon-reload
+    systemctl --user restart ollama.service
+    wait_ollama_ready "$OLLAMA_PRIMARY" "Primary Ollama (:11434)"
   fi
   if ! systemctl --user is-active --quiet ollama-aux.service; then
     systemctl --user start ollama-aux.service
@@ -156,8 +265,12 @@ ensure_aux_running() {
 }
 
 enable_coding_mode() {
-  notify "$APP_TITLE" "Switching to Coding Mode — moving live weather AI to RTX 4060 Ti and loading $CODING_MODEL on RTX 4080 + 4070 Ti..."
-  ensure_aux_running
+  local target_model="${1:-$CODING_MODEL}"
+  local was_architect=0
+  if is_architect_mode; then was_architect=1; fi
+
+  notify "$APP_TITLE" "Switching to 2-GPU Coding Mode ($target_model @ ${CODING_CTX} ctx)..."
+  ensure_2gpu_and_aux_running
 
   mkdir -p "$WEATHER_DROPIN_DIR" "$FB_DROPIN_DIR"
   cat > "$WEATHER_DROPIN" <<EOF
@@ -175,72 +288,175 @@ Environment=HEELER_OLLAMA_SURGE_URL=
 Environment=HEELER_PRIMARY_MODEL=$SURGE_WEATHER_MODEL
 EOF
 
+  rm -f "$ARCHITECT_STATE"
   systemctl --user daemon-reload
   systemctl --user restart heeler-weather.service
+  systemctl --user start heeler-fb-poster.timer 2>/dev/null || true
+  wait_weather_ready || true
 
-  # Free 4080 + 4070 Ti, switch :11434 to 1-slot high-context (160K q8_0, balanced across both GPUs), and warm up the coding model
-  ollama_unload "$OLLAMA_PRIMARY" "$PRIMARY_WEATHER_MODEL"
-  set_ollama_quadlet_tuning "$CODING_CTX" "$CODING_PARALLEL" "$CODING_SPREAD" "$CODING_FIT_TARGET"
-  ollama_preload "$OLLAMA_PRIMARY" "$CODING_MODEL" "2h" "$CODING_CTX"
+  if [[ "$was_architect" == "1" ]]; then
+    k1_force_standby || true
+  fi
 
-  local msg="Coding Mode is NOW ON!
+  ollama_unload_all "$OLLAMA_PRIMARY" "$target_model"
+  set_ollama_quadlet_tuning "$CODING_CTX" "$CODING_PARALLEL" "$CODING_SPREAD" "$CODING_FIT_TARGET" 0
+  ollama_preload "$OLLAMA_PRIMARY" "$target_model" "2h" "$CODING_CTX"
 
-• RTX 4080 + 4070 Ti (:11434): $CODING_MODEL loaded (${CODING_CTX} ctx · q8_0 KV · ${CODING_PARALLEL} slot)
+  local msg="2-GPU Coding Mode is NOW ON!
+
+• RTX 4080 + 4070 Ti (:11434): $target_model loaded (${CODING_CTX} ctx · q8_0 KV · ${CODING_PARALLEL} slot)
 • RTX 4060 Ti (:11435): Handling live heelerwn.com + Facebook AI ($SURGE_WEATHER_MODEL)
-
-Zero model ping-pong while you code. Click the Desktop button again when done to restore Normal Weather Mode."
-  notify "$APP_TITLE — ON" "RTX 4080+4070 Ti ready with $CODING_MODEL (${CODING_CTX} ctx). Live site running on RTX 4060 Ti."
+• Node 2 (K1): STANDBY"
+  notify "$APP_TITLE — 2-GPU Coding ON" "RTX 4080+4070 Ti ready with $target_model (${CODING_CTX} ctx)."
   echo "$msg"
   if [[ "${SHOW_DIALOG:-0}" == "1" ]] && command -v kdialog >/dev/null 2>&1; then
-    kdialog --title "$APP_TITLE — ON" --msgbox "$msg" || true
+    kdialog --title "$APP_TITLE — 2-GPU Coding" --msgbox "$msg" || true
+  fi
+}
+
+enable_architect_mode() {
+  local requested_model="${1:-$ARCHITECT_MODEL}"
+  local skip_k1="${HEELER_SKIP_K1_FAILOVER:-0}"
+
+  if [[ -z "$requested_model" ]]; then
+    if ollama_has_model "flint-1.1"; then
+      requested_model="flint-1.1"
+    else
+      requested_model="qwen3.8:27b"
+    fi
+  fi
+
+  notify "$APP_TITLE" "Entering 3-GPU Architect Mode — handing heelerwn.com to Node 2 (K1) and unlocking all 36 GB VRAM for $requested_model..."
+
+  if [[ "$skip_k1" != "1" ]]; then
+    k1_force_failover
+  else
+    echo "==> Skipping Node 2 (K1) failover (HEELER_SKIP_K1_FAILOVER=1)."
+  fi
+
+  mkdir -p "$(dirname "$ARCHITECT_STATE")"
+  printf 'model=%s\nctx=%s\nk1_handoff=%s\nstarted_utc=%s\n' \
+    "$requested_model" "$ARCHITECT_CTX" "$([[ "$skip_k1" != "1" ]] && echo 1 || echo 0)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    > "$ARCHITECT_STATE"
+  chmod 600 "$ARCHITECT_STATE"
+
+  echo "==> Pausing Node 1 weather backend & freeing RTX 4060 Ti (ollama-aux)..."
+  systemctl --user stop heeler-fb-poster.timer heeler-weather.service ollama-aux.service 2>/dev/null || true
+  rm -f "$WEATHER_DROPIN" "$FB_DROPIN"
+
+  ollama_unload_all "$OLLAMA_PRIMARY"
+  install_ollama_quadlet_profile "3gpu"
+  set_ollama_quadlet_tuning "$ARCHITECT_CTX" "$ARCHITECT_PARALLEL" "$ARCHITECT_SPREAD" "$ARCHITECT_FIT_TARGET" 1
+
+  echo "==> Preloading $requested_model across ALL 3 GPUs (36 GB VRAM · ${ARCHITECT_CTX} q8_0 ctx)..."
+  ollama_preload "$OLLAMA_PRIMARY" "$requested_model" "4h" "$ARCHITECT_CTX"
+
+  local msg="3-GPU Architect Mode is NOW ON!
+
+• ALL 3 GPUs (RTX 4080 + 4070 Ti + 4060 Ti · 36 GB VRAM): $requested_model loaded (${ARCHITECT_CTX} ctx · q8_0 KV)
+• Live https://heelerwn.com: Handed over to Node 2 (GMKtec K1 Radeon 680M Failover)
+• Switch back to Normal Weather or 2-GPU Coding Mode anytime to restore Node 1 & K1 Standby."
+  notify "$APP_TITLE — 3-GPU Architect ON" "All 3 GPUs (36 GB) ready with $requested_model (${ARCHITECT_CTX} ctx). Live site on K1."
+  echo "$msg"
+  if [[ "${SHOW_DIALOG:-0}" == "1" ]] && command -v kdialog >/dev/null 2>&1; then
+    kdialog --title "$APP_TITLE — 3-GPU Architect" --msgbox "$msg" || true
   fi
 }
 
 disable_coding_mode() {
+  local was_architect=0
+  if is_architect_mode; then was_architect=1; fi
+
   notify "$APP_TITLE" "Restoring Normal Weather Mode — reloading $PRIMARY_WEATHER_MODEL on RTX 4080 + 4070 Ti..."
 
-  # Unload coding models, restore 6-slot 8K weather tuning on :11434, and preload primary meteorologist LLM
-  # BEFORE restarting heeler-weather.service so live site traffic stays on RTX 4060 Ti with ZERO downtime!
-  local loaded_models
-  loaded_models="$(curl -fsS --max-time 3 "$OLLAMA_PRIMARY/api/ps" 2>/dev/null | python3 -c 'import sys,json; print("\n".join(m.get("name","") for m in json.load(sys.stdin).get("models",[])))' 2>/dev/null || true)"
-  while IFS= read -r m; do
-    if [[ -n "$m" && "$m" != "$PRIMARY_WEATHER_MODEL" ]]; then
-      ollama_unload "$OLLAMA_PRIMARY" "$m"
-    fi
-  done <<< "$loaded_models"
-  set_ollama_quadlet_tuning "$WEATHER_CTX" "$WEATHER_PARALLEL" "$WEATHER_SPREAD" "$WEATHER_FIT_TARGET"
-  ollama_preload "$OLLAMA_PRIMARY" "$PRIMARY_WEATHER_MODEL" "24h" "$WEATHER_CTX" || \
-    echo "[coding-mode] WARNING: primary preload returned non-zero; still removing coding drop-ins." >&2
+  if [[ "$was_architect" == "1" ]]; then
+    ensure_2gpu_and_aux_running
+  else
+    ollama_unload_all "$OLLAMA_PRIMARY" "$PRIMARY_WEATHER_MODEL"
+  fi
 
-  rm -f "$WEATHER_DROPIN" "$FB_DROPIN"
+  set_ollama_quadlet_tuning "$WEATHER_CTX" "$WEATHER_PARALLEL" "$WEATHER_SPREAD" "$WEATHER_FIT_TARGET" 0
+  ollama_preload "$OLLAMA_PRIMARY" "$PRIMARY_WEATHER_MODEL" "24h" "$WEATHER_CTX" || \
+    echo "[coding-mode] WARNING: primary preload returned non-zero; still restoring weather service." >&2
+
+  rm -f "$WEATHER_DROPIN" "$FB_DROPIN" "$ARCHITECT_STATE"
   systemctl --user daemon-reload
   systemctl --user restart heeler-weather.service
+  systemctl --user start heeler-fb-poster.timer 2>/dev/null || true
+  wait_weather_ready || true
+
+  if [[ "$was_architect" == "1" ]]; then
+    k1_force_standby || true
+  fi
 
   local msg="Normal Weather Mode RESTORED!
 
 • RTX 4080 + 4070 Ti (:11434): $PRIMARY_WEATHER_MODEL loaded (${WEATHER_PARALLEL}× parallel slots · ${WEATHER_CTX} ctx)
-• RTX 4060 Ti (:11435): $SURGE_WEATHER_MODEL surge overflow (Phase 3 Nowcast runs on CPU)"
-  notify "$APP_TITLE — OFF" "Normal Weather Mode restored ($PRIMARY_WEATHER_MODEL back on RTX 4080 + 4070 Ti)."
+• RTX 4060 Ti (:11435): $SURGE_WEATHER_MODEL surge overflow (Phase 3 Nowcast runs on CPU)
+• Node 2 (K1): STANDBY"
+  notify "$APP_TITLE — Normal Weather" "Normal Weather Mode restored ($PRIMARY_WEATHER_MODEL back on RTX 4080 + 4070 Ti)."
   echo "$msg"
   if [[ "${SHOW_DIALOG:-0}" == "1" ]] && command -v kdialog >/dev/null 2>&1; then
     kdialog --title "$APP_TITLE — Normal Mode" --msgbox "$msg" || true
   fi
 }
 
-show_status() {
-  local mode loaded_primary loaded_aux summary
-  if is_coding_mode; then
-    mode="CODING MODE (ON)"
+current_mode_id() {
+  if is_architect_mode; then
+    echo "architect"
+  elif is_coding_mode; then
+    echo "coding"
   else
-    mode="NORMAL WEATHER MODE (OFF)"
+    echo "weather"
   fi
-  loaded_primary="$(curl -fsS --max-time 2 "$OLLAMA_PRIMARY/api/ps" 2>/dev/null | python3 -c 'import sys,json; m=json.load(sys.stdin).get("models",[]); print(", ".join(f"{x[\"name\"]} ({x.get(\"context_length\",0):,} ctx)" for x in m) or "None loaded")' 2>/dev/null || echo "Unavailable")"
-  loaded_aux="$(curl -fsS --max-time 2 "$OLLAMA_AUX/api/ps" 2>/dev/null | python3 -c 'import sys,json; m=json.load(sys.stdin).get("models",[]); print(", ".join(f"{x[\"name\"]} ({x.get(\"context_length\",0):,} ctx)" for x in m) or "None loaded")' 2>/dev/null || echo "Unavailable")"
+}
+
+show_status_json() {
+  local mode_id
+  mode_id="$(current_mode_id)"
+  local pool
+  pool="$(is_3gpu_pool && echo 3gpu || echo 2gpu)"
+  local weather_st aux_st primary_st
+  weather_st="$(systemctl --user is-active heeler-weather.service 2>/dev/null || echo inactive)"
+  aux_st="$(systemctl --user is-active ollama-aux.service 2>/dev/null || echo inactive)"
+  primary_st="$(systemctl --user is-active ollama.service 2>/dev/null || echo inactive)"
+  local ps1 ps2
+  ps1="$(curl_local -fsS --max-time 2 "$OLLAMA_PRIMARY/api/ps" 2>/dev/null || echo '{"models":[]}')"
+  ps2="$(curl_local -fsS --max-time 2 "$OLLAMA_AUX/api/ps" 2>/dev/null || echo '{"models":[]}')"
+  /usr/bin/python3 - "$mode_id" "$pool" "$weather_st" "$primary_st" "$aux_st" "$ps1" "$ps2" <<'PY'
+import json, sys
+mode_id, pool, weather_st, primary_st, aux_st, ps1_s, ps2_s = sys.argv[1:8]
+try: ps1 = json.loads(ps1_s).get("models", [])
+except Exception: ps1 = []
+try: ps2 = json.loads(ps2_s).get("models", [])
+except Exception: ps2 = []
+print(json.dumps({
+    "mode": mode_id,
+    "pool": pool,
+    "heeler_weather": weather_st,
+    "ollama_primary": primary_st,
+    "ollama_aux": aux_st,
+    "primary_models": [{"name": m.get("name"), "context_length": m.get("context_length"), "size_vram": m.get("size_vram"), "size": m.get("size")} for m in ps1],
+    "aux_models": [{"name": m.get("name"), "context_length": m.get("context_length"), "size_vram": m.get("size_vram"), "size": m.get("size")} for m in ps2],
+}, indent=2))
+PY
+}
+
+show_status() {
+  local mode_id mode loaded_primary loaded_aux summary
+  mode_id="$(current_mode_id)"
+  case "$mode_id" in
+    architect) mode="3-GPU ARCHITECT MODE (ALL 36 GB VRAM · K1 SERVING LIVE SITE)" ;;
+    coding)    mode="2-GPU CODING MODE (ON)" ;;
+    *)         mode="NORMAL WEATHER MODE (OFF)" ;;
+  esac
+  loaded_primary="$(curl_local -fsS --max-time 2 "$OLLAMA_PRIMARY/api/ps" 2>/dev/null | /usr/bin/python3 -c 'import sys,json; m=json.load(sys.stdin).get("models",[]); print(", ".join(f"{x[\"name\"]} ({x.get(\"context_length\",0):,} ctx)" for x in m) or "None loaded")' 2>/dev/null || echo "Unavailable")"
+  loaded_aux="$(curl_local -fsS --max-time 2 "$OLLAMA_AUX/api/ps" 2>/dev/null | /usr/bin/python3 -c 'import sys,json; m=json.load(sys.stdin).get("models",[]); print(", ".join(f"{x[\"name\"]} ({x.get(\"context_length\",0):,} ctx)" for x in m) or "None loaded")' 2>/dev/null || echo "Stopped")"
 
   summary="Current Mode: $mode
 
-RTX 4080 + 4070 Ti (:11434): $loaded_primary
-RTX 4060 Ti (:11435): $loaded_aux
+Primary Ollama (:11434): $loaded_primary
+Aux RTX 4060 Ti (:11435): $loaded_aux
 heeler-weather.service: $(systemctl --user is-active heeler-weather.service 2>/dev/null || echo inactive)"
   echo "$summary"
   if [[ "${SHOW_DIALOG:-0}" == "1" ]] && command -v kdialog >/dev/null 2>&1; then
@@ -251,45 +467,37 @@ heeler-weather.service: $(systemctl --user is-active heeler-weather.service 2>/d
 run_gui() {
   export SHOW_DIALOG=1
   if ! command -v kdialog >/dev/null 2>&1; then
-    if is_coding_mode; then disable_coding_mode; else enable_coding_mode; fi
+    if is_architect_mode || is_coding_mode; then disable_coding_mode; else enable_coding_mode; fi
     return
   fi
 
-  if is_coding_mode; then
-    if kdialog --title "$APP_TITLE" \
-      --yes-label "Return to Normal Weather Mode" \
-      --no-label "Keep Coding Mode ON" \
-      --yesno "Coding Mode is currently ON.
-
-• RTX 4080 + 4070 Ti (:11434): Dedicated to $CODING_MODEL
-• RTX 4060 Ti (:11435): Serving live heelerwn.com ($SURGE_WEATHER_MODEL)
-
-Switch back to Normal Weather Mode ($PRIMARY_WEATHER_MODEL on 4080 + 4070 Ti)?"; then
-      disable_coding_mode
-    fi
-  else
-    if kdialog --title "$APP_TITLE" \
-      --yes-label "Enable Coding Mode ($CODING_MODEL)" \
-      --no-label "Cancel" \
-      --yesno "Currently in Normal Weather Mode ($PRIMARY_WEATHER_MODEL on RTX 4080 + 4070 Ti).
-
-Enable Coding Mode now?
-• Frees RTX 4080 + 4070 Ti for $CODING_MODEL (~95 tok/s, zero ping-pong)
-• Moves live heelerwn.com + Facebook AI cleanly to your RTX 4060 Ti ($SURGE_WEATHER_MODEL)"; then
-      enable_coding_mode
-    fi
-  fi
+  local cur choice
+  cur="$(current_mode_id)"
+  choice="$(kdialog --title "$APP_TITLE" --menu "Current Mode: ${cur^^} — Select Node 1 GPU Compute Mode:" \
+    "weather"   "Normal Weather Mode (heeler-met:14b-v6 on 4080+4070 Ti + 4060 Ti surge)" \
+    "coding"    "2-GPU Coding Mode (qwen3.8:27b 160K on 4080+4070 Ti · Site on 4060 Ti)" \
+    "architect" "3-GPU Architect Mode (flint-1.1 256K across ALL 36 GB · Site on Node 2 K1)" \
+    "status"    "Show Live GPU & Service Status" 2>/dev/null || true)"
+  case "$choice" in
+    weather)   disable_coding_mode ;;
+    coding)    enable_coding_mode ;;
+    architect) enable_architect_mode ;;
+    status)    show_status ;;
+  esac
 }
 
 ACTION="${1:-gui}"
+ARG2="${2:-}"
 case "$ACTION" in
-  on|enable)     enable_coding_mode ;;
-  off|disable)   disable_coding_mode ;;
-  toggle)        if is_coding_mode; then disable_coding_mode; else enable_coding_mode; fi ;;
-  status)        show_status ;;
-  gui)           run_gui ;;
+  on|enable|coding)     enable_coding_mode "$ARG2" ;;
+  architect|3gpu)       enable_architect_mode "$ARG2" ;;
+  off|disable|weather)  disable_coding_mode ;;
+  toggle)               if is_architect_mode || is_coding_mode; then disable_coding_mode; else enable_coding_mode; fi ;;
+  status)               show_status ;;
+  status-json|--json)   show_status_json ;;
+  gui)                  run_gui ;;
   *)
-    echo "Usage: $0 {gui|on|off|toggle|status}" >&2
+    echo "Usage: $0 {gui|weather|off|coding|on [model]|architect|3gpu [model]|toggle|status|status-json}" >&2
     exit 1
     ;;
 esac
