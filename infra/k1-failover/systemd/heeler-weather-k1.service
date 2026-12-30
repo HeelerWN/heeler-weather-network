@@ -11,11 +11,11 @@ EnvironmentFile=%h/.config/heeler-weather/origin-secret.env
 EnvironmentFile=-%h/.config/heeler-weather/local-station.env
 Environment=HEELER_BIND_ADDR=127.0.0.1:8000
 Environment=HEELER_OLLAMA_URL=http://127.0.0.1:11434
-Environment=HEELER_OLLAMA_SURGE_URL=http://127.0.0.1:11434
+Environment=HEELER_OLLAMA_SURGE_URL=
 Environment=HEELER_OLLAMA_PRIMARY_SLOTS=2
 Environment=HEELER_PRIMARY_MODEL=heeler-met-surge:7b-v4
 Environment=HEELER_SURGE_MODEL=heeler-met-surge:7b-v4
-Environment=HEELER_FALLBACK_MODELS=qwen3.5:4b
+Environment=HEELER_FALLBACK_MODELS=heeler-met-surge:7b-v4
 Environment="HEELER_DATA_DIR=%h/heeler-data/data"
 Environment="HEELER_FRONTEND_DIR=__REPO_DIR__/frontend/dist"
 Environment="HEELER_PYTHON_BIN=__REPO_DIR__/backend/.venv/bin/python"

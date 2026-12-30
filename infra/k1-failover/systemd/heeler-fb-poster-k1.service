@@ -10,7 +10,7 @@ TimeoutStartSec=240
 WorkingDirectory=__REPO_DIR__
 Environment="HEELER_DATA_DIR=%h/heeler-data/data"
 Environment=HEELER_OLLAMA_URL=http://127.0.0.1:11434
-Environment=HEELER_OLLAMA_SURGE_URL=http://127.0.0.1:11434
+Environment=HEELER_OLLAMA_SURGE_URL=
 Environment=HEELER_PRIMARY_MODEL=heeler-met-surge:7b-v4
 Environment=HEELER_SURGE_MODEL=qwen3.5:4b
 Environment=OPENBLAS_NUM_THREADS=4

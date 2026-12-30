@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Heeler Weather Network — 3-Mode GPU & Cluster Compute Controller
+# Heeler Weather Network — 4-Mode GPU & Cluster Compute Controller
 #
 # Mode 1 — Normal Weather Mode (`off` / `weather`):
 #   • RTX 4080 + 4070 Ti (:11434): heeler-met:14b-v6 (6× parallel slots, 8K q8_0 ctx)
@@ -18,6 +18,11 @@ set -euo pipefail
 #   • Pauses Node 1 weather backend & stops ollama-aux to free RTX 4060 Ti (8 GB)
 #   • Unlocks ALL 3 GPUs (36 GB VRAM, 256K q8_0 ctx, 1 slot, 100% GPU) for flint-1.1
 #     or qwen3.8:27b across RTX 4080 + 4070 Ti + 4060 Ti.
+#
+# Mode 4 — Game Dev / All-GPUs-Free Mode (`gamedev` / `free`):
+#   • Syncs fresh cache/state and hands live heelerwn.com + FB Auto-Poster to Node 2 (K1)
+#   • Pauses Node 1 weather, FB poster, BOTH Ollama servers & Ollama watchdog
+#   • Frees 100% of ALL 3 NVIDIA GPUs (RTX 4080 + 4070 Ti + 4060 Ti · 36 GB VRAM) + CPU/RAM.
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 QUADLET_REPO_DIR="$(cd "${SCRIPT_DIR}/../quadlets" && pwd)"
@@ -29,6 +34,7 @@ WEATHER_DROPIN="$WEATHER_DROPIN_DIR/coding-mode.conf"
 FB_DROPIN_DIR="$HOME/.config/systemd/user/heeler-fb-poster.service.d"
 FB_DROPIN="$FB_DROPIN_DIR/coding-mode.conf"
 ARCHITECT_STATE="$HOME/.config/heeler-weather/architect-mode.state"
+GAMEDEV_STATE="$HOME/.config/heeler-weather/gamedev-mode.state"
 USER_QUADLET_DIR="$HOME/.config/containers/systemd"
 ACTIVE_QUADLET="$USER_QUADLET_DIR/ollama.container"
 
@@ -70,12 +76,16 @@ curl_local() {
   curl --noproxy '*' "$@"
 }
 
+is_gamedev_mode() {
+  [[ -f "$GAMEDEV_STATE" ]]
+}
+
 is_coding_mode() {
-  [[ -f "$WEATHER_DROPIN" ]] && ! is_architect_mode
+  [[ -f "$WEATHER_DROPIN" ]] && ! is_architect_mode && ! is_gamedev_mode
 }
 
 is_architect_mode() {
-  [[ -f "$ARCHITECT_STATE" ]] || is_3gpu_pool
+  ! is_gamedev_mode && ([[ -f "$ARCHITECT_STATE" ]] || is_3gpu_pool)
 }
 
 is_3gpu_pool() {
@@ -266,18 +276,23 @@ ensure_2gpu_and_aux_running() {
     systemctl --user daemon-reload
     systemctl --user restart ollama.service
     wait_ollama_ready "$OLLAMA_PRIMARY" "Primary Ollama (:11434)"
+  elif ! systemctl --user is-active --quiet ollama.service; then
+    echo "==> Starting Primary Ollama (:11434)..."
+    systemctl --user start ollama.service
+    wait_ollama_ready "$OLLAMA_PRIMARY" "Primary Ollama (:11434)"
   fi
   if ! systemctl --user is-active --quiet ollama-aux.service; then
     systemctl --user start ollama-aux.service
   fi
+  systemctl --user start heeler-ollama-watchdog.timer 2>/dev/null || true
   wait_ollama_ready "$OLLAMA_AUX" "RTX 4060 Ti Surge Ollama"
   ollama_preload "$OLLAMA_AUX" "$SURGE_WEATHER_MODEL" "24h"
 }
 
 enable_coding_mode() {
   local target_model="${1:-$CODING_MODEL}"
-  local was_architect=0
-  if is_architect_mode; then was_architect=1; fi
+  local was_k1_handoff=0
+  if is_architect_mode || is_gamedev_mode; then was_k1_handoff=1; fi
 
   notify "$APP_TITLE" "Switching to 2-GPU Coding Mode ($target_model @ ${CODING_CTX} ctx)..."
   ensure_2gpu_and_aux_running
@@ -298,13 +313,13 @@ Environment=HEELER_OLLAMA_SURGE_URL=
 Environment=HEELER_PRIMARY_MODEL=$SURGE_WEATHER_MODEL
 EOF
 
-  rm -f "$ARCHITECT_STATE"
+  rm -f "$ARCHITECT_STATE" "$GAMEDEV_STATE"
   systemctl --user daemon-reload
   systemctl --user restart heeler-weather.service
   systemctl --user start heeler-fb-poster.timer 2>/dev/null || true
   wait_weather_ready || true
 
-  if [[ "$was_architect" == "1" ]]; then
+  if [[ "$was_k1_handoff" == "1" ]]; then
     k1_force_standby || true
   fi
 
@@ -352,11 +367,12 @@ enable_architect_mode() {
 
   echo "==> Pausing Node 1 weather backend & freeing RTX 4060 Ti (ollama-aux)..."
   systemctl --user stop heeler-fb-poster.timer heeler-weather.service ollama-aux.service 2>/dev/null || true
-  rm -f "$WEATHER_DROPIN" "$FB_DROPIN"
+  rm -f "$WEATHER_DROPIN" "$FB_DROPIN" "$GAMEDEV_STATE"
 
   ollama_unload_all "$OLLAMA_PRIMARY"
   install_ollama_quadlet_profile "3gpu"
   set_ollama_quadlet_tuning "$ARCHITECT_CTX" "$ARCHITECT_PARALLEL" "$ARCHITECT_SPREAD" "$ARCHITECT_FIT_TARGET" 1
+  systemctl --user start heeler-ollama-watchdog.timer 2>/dev/null || true
 
   echo "==> Preloading $requested_model across ALL 3 GPUs (36 GB VRAM · ${ARCHITECT_CTX} q8_0 ctx)..."
   if ! ollama_preload "$OLLAMA_PRIMARY" "$requested_model" "4h" "$ARCHITECT_CTX"; then
@@ -377,13 +393,56 @@ enable_architect_mode() {
   fi
 }
 
+enable_gamedev_mode() {
+  local skip_k1="${HEELER_SKIP_K1_FAILOVER:-0}"
+
+  notify "$APP_TITLE" "Entering Game Dev Mode — syncing & handing heelerwn.com to Node 2 (K1) and freeing all 3 NVIDIA GPUs..."
+
+  if [[ "$skip_k1" != "1" ]]; then
+    echo "==> Syncing fresh cache, ML artifacts & FB state to Node 2 (K1) before handoff..."
+    ssh "${K1_SSH_OPTS[@]}" k1 "systemctl --user start heeler-k1-sync.service" || \
+      echo "WARNING: Pre-handoff K1 sync returned non-zero; proceeding with latest synced snapshot." >&2
+    k1_force_failover
+  else
+    echo "==> Skipping Node 2 (K1) failover (HEELER_SKIP_K1_FAILOVER=1)."
+  fi
+
+  mkdir -p "$(dirname "$GAMEDEV_STATE")"
+  printf 'k1_handoff=%s\nstarted_utc=%s\n' \
+    "$([[ "$skip_k1" != "1" ]] && echo 1 || echo 0)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    > "$GAMEDEV_STATE"
+  chmod 600 "$GAMEDEV_STATE"
+  rm -f "$ARCHITECT_STATE" "$WEATHER_DROPIN" "$FB_DROPIN"
+
+  echo "==> Stopping Node 1 weather backend, FB poster, Ollama watchdog & BOTH Ollama GPU servers..."
+  systemctl --user stop \
+    heeler-ollama-watchdog.timer \
+    heeler-ollama-watchdog.service \
+    heeler-fb-poster.timer \
+    heeler-fb-poster.service \
+    heeler-weather.service \
+    ollama.service \
+    ollama-aux.service 2>/dev/null || true
+
+  local msg="Game Dev / All-GPUs-Free Mode is NOW ON!
+
+• ALL 3 NVIDIA GPUs (RTX 4080 + 4070 Ti + 4060 Ti · 36 GB VRAM): 100% FREE (Ollama stopped)
+• Live https://heelerwn.com + Facebook Auto-Poster: Running on Node 2 (GMKtec K1 Failover)
+• Run 'bash infra/scripts/coding-mode.sh weather' anytime to return everything to Node 1 & restore K1 Standby/Cortana."
+  notify "$APP_TITLE — Game Dev Mode ON" "All 3 GPUs (36 GB VRAM) are 100% free. Live heelerwn.com running on Node 2 (K1)."
+  echo "$msg"
+  if [[ "${SHOW_DIALOG:-0}" == "1" ]] && command -v kdialog >/dev/null 2>&1; then
+    kdialog --title "$APP_TITLE — Game Dev Mode" --msgbox "$msg" || true
+  fi
+}
+
 disable_coding_mode() {
-  local was_architect=0
-  if is_architect_mode; then was_architect=1; fi
+  local was_k1_handoff=0
+  if is_architect_mode || is_gamedev_mode; then was_k1_handoff=1; fi
 
   notify "$APP_TITLE" "Restoring Normal Weather Mode — reloading $PRIMARY_WEATHER_MODEL on RTX 4080 + 4070 Ti..."
 
-  if [[ "$was_architect" == "1" ]]; then
+  if [[ "$was_k1_handoff" == "1" ]] || ! systemctl --user is-active --quiet ollama.service; then
     ensure_2gpu_and_aux_running
   else
     ollama_unload_all "$OLLAMA_PRIMARY" "$PRIMARY_WEATHER_MODEL"
@@ -393,13 +452,13 @@ disable_coding_mode() {
   ollama_preload "$OLLAMA_PRIMARY" "$PRIMARY_WEATHER_MODEL" "24h" "$WEATHER_CTX" || \
     echo "[coding-mode] WARNING: primary preload returned non-zero; still restoring weather service." >&2
 
-  rm -f "$WEATHER_DROPIN" "$FB_DROPIN" "$ARCHITECT_STATE"
+  rm -f "$WEATHER_DROPIN" "$FB_DROPIN" "$ARCHITECT_STATE" "$GAMEDEV_STATE"
   systemctl --user daemon-reload
   systemctl --user restart heeler-weather.service
-  systemctl --user start heeler-fb-poster.timer 2>/dev/null || true
+  systemctl --user start heeler-fb-poster.timer heeler-ollama-watchdog.timer 2>/dev/null || true
   wait_weather_ready || true
 
-  if [[ "$was_architect" == "1" ]]; then
+  if [[ "$was_k1_handoff" == "1" ]]; then
     k1_force_standby || true
   fi
 
@@ -416,7 +475,9 @@ disable_coding_mode() {
 }
 
 current_mode_id() {
-  if is_architect_mode; then
+  if is_gamedev_mode; then
+    echo "gamedev"
+  elif is_architect_mode; then
     echo "architect"
   elif is_coding_mode; then
     echo "coding"
@@ -431,9 +492,12 @@ show_status_json() {
   local pool
   pool="$(is_3gpu_pool && echo 3gpu || echo 2gpu)"
   local weather_st aux_st primary_st
-  weather_st="$(systemctl --user is-active heeler-weather.service 2>/dev/null || echo inactive)"
-  aux_st="$(systemctl --user is-active ollama-aux.service 2>/dev/null || echo inactive)"
-  primary_st="$(systemctl --user is-active ollama.service 2>/dev/null || echo inactive)"
+  weather_st="$(systemctl --user is-active heeler-weather.service 2>/dev/null || true)"
+  aux_st="$(systemctl --user is-active ollama-aux.service 2>/dev/null || true)"
+  primary_st="$(systemctl --user is-active ollama.service 2>/dev/null || true)"
+  [[ -n "$weather_st" ]] || weather_st="inactive"
+  [[ -n "$aux_st" ]] || aux_st="inactive"
+  [[ -n "$primary_st" ]] || primary_st="inactive"
   local ps1 ps2
   ps1="$(curl_local -fsS --max-time 2 "$OLLAMA_PRIMARY/api/ps" 2>/dev/null || echo '{"models":[]}')"
   ps2="$(curl_local -fsS --max-time 2 "$OLLAMA_AUX/api/ps" 2>/dev/null || echo '{"models":[]}')"
@@ -460,6 +524,7 @@ show_status() {
   local mode_id mode loaded_primary loaded_aux summary
   mode_id="$(current_mode_id)"
   case "$mode_id" in
+    gamedev)   mode="GAME DEV / ALL-GPUS-FREE MODE (36 GB VRAM FREE · K1 SERVING LIVE SITE)" ;;
     architect) mode="3-GPU ARCHITECT MODE (ALL 36 GB VRAM · K1 SERVING LIVE SITE)" ;;
     coding)    mode="2-GPU CODING MODE (ON)" ;;
     *)         mode="NORMAL WEATHER MODE (OFF)" ;;
@@ -467,11 +532,14 @@ show_status() {
   loaded_primary="$(curl_local -fsS --max-time 2 "$OLLAMA_PRIMARY/api/ps" 2>/dev/null | /usr/bin/python3 -c 'import sys,json; m=json.load(sys.stdin).get("models",[]); print(", ".join(f"{x[\"name\"]} ({x.get(\"context_length\",0):,} ctx)" for x in m) or "None loaded")' 2>/dev/null || echo "Unavailable")"
   loaded_aux="$(curl_local -fsS --max-time 2 "$OLLAMA_AUX/api/ps" 2>/dev/null | /usr/bin/python3 -c 'import sys,json; m=json.load(sys.stdin).get("models",[]); print(", ".join(f"{x[\"name\"]} ({x.get(\"context_length\",0):,} ctx)" for x in m) or "None loaded")' 2>/dev/null || echo "Stopped")"
 
+  local weather_st
+  weather_st="$(systemctl --user is-active heeler-weather.service 2>/dev/null || true)"
+  [[ -n "$weather_st" ]] || weather_st="inactive"
   summary="Current Mode: $mode
 
 Primary Ollama (:11434): $loaded_primary
 Aux RTX 4060 Ti (:11435): $loaded_aux
-heeler-weather.service: $(systemctl --user is-active heeler-weather.service 2>/dev/null || echo inactive)"
+heeler-weather.service: $weather_st"
   echo "$summary"
   if [[ "${SHOW_DIALOG:-0}" == "1" ]] && command -v kdialog >/dev/null 2>&1; then
     kdialog --title "$APP_TITLE — Status" --msgbox "$summary" || true
@@ -491,11 +559,13 @@ run_gui() {
     "weather"   "Normal Weather Mode (heeler-met:14b-v6 on 4080+4070 Ti + 4060 Ti surge)" \
     "coding"    "2-GPU Coding Mode (qwen3.8:27b 160K on 4080+4070 Ti · Site on 4060 Ti)" \
     "architect" "3-GPU Architect Mode (flint-1.1 256K across ALL 36 GB · Site on Node 2 K1)" \
+    "gamedev"   "Game Dev Mode (ALL 3 GPUs 100% Free · Site & FB on Node 2 K1)" \
     "status"    "Show Live GPU & Service Status" 2>/dev/null || true)"
   case "$choice" in
     weather)   disable_coding_mode ;;
     coding)    enable_coding_mode ;;
     architect) enable_architect_mode ;;
+    gamedev)   enable_gamedev_mode ;;
     status)    show_status ;;
   esac
 }
@@ -505,13 +575,14 @@ ARG2="${2:-}"
 case "$ACTION" in
   on|enable|coding)     enable_coding_mode "$ARG2" ;;
   architect|3gpu)       enable_architect_mode "$ARG2" ;;
+  gamedev|free|gpu-free) enable_gamedev_mode ;;
   off|disable|weather)  disable_coding_mode ;;
-  toggle)               if is_architect_mode || is_coding_mode; then disable_coding_mode; else enable_coding_mode; fi ;;
+  toggle)               if is_architect_mode || is_coding_mode || is_gamedev_mode; then disable_coding_mode; else enable_coding_mode; fi ;;
   status)               show_status ;;
   status-json|--json)   show_status_json ;;
   gui)                  run_gui ;;
   *)
-    echo "Usage: $0 {gui|weather|off|coding|on [model]|architect|3gpu [model]|toggle|status|status-json}" >&2
+    echo "Usage: $0 {gui|weather|off|coding|on [model]|architect|3gpu [model]|gamedev|free|toggle|status|status-json}" >&2
     exit 1
     ;;
 esac
