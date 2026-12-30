@@ -228,7 +228,7 @@ export function CountiesPage({ viewMode, onSelectCounty }: Props) {
       <div className="rounded-2xl border border-sky-500/25 bg-sky-500/5 p-4 flex items-start gap-3 text-xs text-slate-600 dark:text-slate-300">
         <ShieldAlert className="w-4 h-4 text-sky-500 shrink-0 mt-0.5" />
         <span>
-          Every Arkansas county page includes live 5-minute surface observations (143+ FAA &amp; ARDOT stations),
+          Every Arkansas county page includes live 5-minute surface observations (160+ FAA, ARDOT &amp; QC&apos;d stations),
           official NOAA National Weather Service storm polygons, and 100% free zero-tracker county alerts.
         </span>
       </div>

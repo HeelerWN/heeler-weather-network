@@ -554,9 +554,27 @@ export function HomePage({
     [upcomingHourly, showAllHours]
   );
 
+  const hasActiveEhf =
+    current.ehf_c2 != null &&
+    current.ehf_c2 > 0 &&
+    Boolean(current.ehf_label) &&
+    !/^(none|normal|low)$/i.test(current.ehf_label!.trim());
+
+  const peakHeatRisk7d = useMemo(() => {
+    const days = current.heat_risk_7d ?? [];
+    let best: { date: string; level: number; label: string } | null = null;
+    for (const d of days) {
+      if (d.level >= 2 && (!best || d.level > best.level)) {
+        best = d;
+      }
+    }
+    return best;
+  }, [current.heat_risk_7d]);
+
   const showHeatStressPill =
     (current.heat_risk_level != null && current.heat_risk_level >= 2) ||
-    (current.wbgt_f != null && current.wbgt_f >= 80);
+    (current.wbgt_f != null && current.wbgt_f >= 80) ||
+    hasActiveEhf;
 
   const heatRiskColor = (lv?: number | null) => {
     if (lv === 4) return '#d946ef';
@@ -780,6 +798,11 @@ export function HomePage({
                             · Sun Heat {Math.round(current.wbgt_f)}°F
                           </span>
                         )}
+                        {hasActiveEhf && current.ehf_label && (
+                          <span className="font-mono text-[10.5px] opacity-90">
+                            · {current.ehf_label}
+                          </span>
+                        )}
                       </button>
                     )}
                     {aqi && (
@@ -807,8 +830,14 @@ export function HomePage({
                   </div>
                   {showHeatTip && showHeatStressPill && (
                     <div className="max-w-md p-2.5 rounded-xl border border-amber-500/35 bg-[#faf7f2] dark:bg-[#17191d] text-[11px] leading-relaxed text-[#4f4a42] dark:text-[#c7c2b8]">
-                      <strong className="text-[#1f1d1a] dark:text-[#f2efe8]">HeatRisk &amp; Direct-Sun Heat (WBGT):</strong>{' '}
-                      NWS HeatRisk (0–4) rates heat danger for Arkansas including overnight cooling. Sun Heat (WBGT{current.wbgt_f != null ? ` ${Math.round(current.wbgt_f)}°F` : ''}) measures heat stress working or playing in direct sunlight—unlike shaded Heat Index.
+                      <strong className="text-[#1f1d1a] dark:text-[#f2efe8]">HeatRisk, Direct-Sun WBGT &amp; Heatwave (EHF):</strong>{' '}
+                      NWS HeatRisk (0–4) rates heat danger for Arkansas including overnight cooling. Sun Heat (physical Liljegren WBGT{current.wbgt_f != null ? ` ${Math.round(current.wbgt_f)}°F` : ''}) measures heat stress working or playing in direct sunlight—unlike shaded Heat Index.
+                      {hasActiveEhf && current.ehf_label
+                        ? ` Excess Heat Factor (EHF) flags ${current.ehf_label} multi-day heatwave load relative to recent 30-day Arkansas acclimatization.`
+                        : ''}
+                      {peakHeatRisk7d
+                        ? ` 7-day peak HeatRisk reaches Level ${peakHeatRisk7d.level}/4 (${peakHeatRisk7d.label}) on ${peakHeatRisk7d.date}.`
+                        : ''}
                     </div>
                   )}
                   {showAqiTip && aqi && (

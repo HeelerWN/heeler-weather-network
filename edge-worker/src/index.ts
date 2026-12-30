@@ -333,7 +333,7 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
         name: "Arkansas",
       },
       description:
-        "Independent open-data Arkansas weather intelligence powered by 10-model ensembles (203 members), 7 custom Arkansas AI models (ML-MOS v7), 143+ live Arkansas weather sensors, 2048px NEXRAD Level II dual radar, and GOES-19 satellite.",
+        "Independent open-data Arkansas weather intelligence powered by 10-model ensembles (203 members), 7 custom Arkansas AI models (ML-MOS v7), 160+ live Arkansas weather sensors, 2048px NEXRAD Level II dual radar, and GOES-19 satellite.",
     },
   ];
 
@@ -364,7 +364,7 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
     const title = `${countyMeta.name} County, AR Weather Forecast, Live Radar & Alerts — Heeler Weather Network`;
     const description = `Live AI-calibrated weather forecast & free tornado/storm alerts for ${countyMeta.name} County, Arkansas (${cityListStr})${wfoNote}: 10-model blends, 7 custom AI models, 2048px NEXRAD dual radar, and 7-day outlook.`;
     const h1 = `${countyMeta.name} County, Arkansas Weather Forecast & Live Radar`;
-    const intro = `100% free, zero-tracker weather intelligence for ${countyMeta.name} County, AR (${countyMeta.region}${wfoNote}) covering ${cityListStr}: 10-model ensemble forecasts, 7 custom Arkansas AI models, 143+ live sensors, 2048px NEXRAD Level II dual radar + 2-hour AI future radar, GOES-19 satellite, and free county lock-screen severe alerts.`;
+    const intro = `100% free, zero-tracker weather intelligence for ${countyMeta.name} County, AR (${countyMeta.region}${wfoNote}) covering ${cityListStr}: 10-model ensemble forecasts, 7 custom Arkansas AI models, 160+ live sensors, 2048px NEXRAD Level II dual radar + 2-hour AI future radar, GOES-19 satellite, and free county lock-screen severe alerts.`;
     const cityLinks = countyMeta.cities
       .map((cn, idx) => `<a href="/weather/${escapeHtml(countyMeta.citySlugs[idx])}" style="color:#38bdf8;font-weight:600;">${escapeHtml(cn)}, AR Forecast</a>`)
       .join("");
@@ -490,7 +490,7 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
       const title = `${placeLabel} Weather Forecast, Radar & Alerts — Heeler Weather Network`;
       const description = `Live AI-calibrated weather forecast for ${placeLabel}${countyNote}${wfoNote}: hourly & 7-day forecast, barometric pressure, 10-model blends, 2048px NEXRAD dual radar, GOES-19 satellite & free county alerts.`;
       const h1 = `${placeLabel} Weather Forecast & Live Radar`;
-      const intro = `Live probabilistic weather forecast for ${placeLabel}${countyNote}${wfoNote} powered by Heeler Weather Network: 10-model multi-center ensembles (203 members), 7 custom Arkansas AI models (ML-MOS v7), 143+ live Arkansas weather sensors, 2048px NEXRAD Level II dual radar + 2-hour AI future radar, GOES-19 satellite, and free zero-tracker county alerts.`;
+      const intro = `Live probabilistic weather forecast for ${placeLabel}${countyNote}${wfoNote} powered by Heeler Weather Network: 10-model multi-center ensembles (203 members), 7 custom Arkansas AI models (ML-MOS v7), 160+ live Arkansas weather sensors, 2048px NEXRAD Level II dual radar + 2-hour AI future radar, GOES-19 satellite, and free zero-tracker county alerts.`;
       const placeEntity: Record<string, unknown> = {
         "@type": "Place",
         name: placeLabel,
@@ -650,7 +650,7 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
     "/about": {
       title: "About Heeler Weather Network — Open-Data Arkansas AI Weather",
       description:
-        "Learn how Heeler Weather Network delivers 100% free, zero-tracker Arkansas weather forecasts using 10-model blends, 7 custom Arkansas AI models (ML-MOS v7), 143+ live sensors, 2048px NEXRAD Level II radar, GOES-19 satellite, and Cloudflare edge failover.",
+        "Learn how Heeler Weather Network delivers 100% free, zero-tracker Arkansas weather forecasts using 10-model blends, 7 custom Arkansas AI models (ML-MOS v7), 160+ live sensors, 2048px NEXRAD Level II radar, GOES-19 satellite, and Cloudflare edge failover.",
       h1: "About Heeler Weather Network",
       intro:
         "Heeler Weather Network is an independent, 100% free and zero-tracker weather platform for all 75 Arkansas counties built on open NOAA/NWS/ECMWF/NEXRAD/GOES-19 data, 7 custom Arkansas LightGBM & PyTorch models, and self-hosted open-weights meteorological LLMs.",
@@ -781,7 +781,7 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
                 name: "How does Heeler Weather Network forecast Arkansas weather?",
                 acceptedAnswer: {
                   "@type": "Answer",
-                  text: "Heeler Weather Network blends 10 open physics and AI weather models (NOAA GFS, HRRR, NBM 2.5km, AI-GFS/GraphCast, ECMWF IFS, ECMWF AIFS, UK Met Office 10km, DWD ICON, CMC RDPS/GEM, and 203 ensemble members) with 143+ live Arkansas ASOS/AWOS/ARDOT observations (6-gate QC), GOES-19 satellite data, and 7 custom Arkansas ML/AI models including ML-MOS v7 across all 75 Arkansas counties plus a 50-mile border buffer.",
+                  text: "Heeler Weather Network blends 10 open physics and AI weather models (NOAA GFS, HRRR, NBM 2.5km, AI-GFS/GraphCast, ECMWF IFS, ECMWF AIFS, UK Met Office 10km, DWD ICON, CMC RDPS/GEM, and 203 ensemble members) with 160+ live Arkansas ASOS/AWOS/ARDOT observations (6-gate QC), GOES-19 satellite data, and 7 custom Arkansas ML/AI models including ML-MOS v7 across all 75 Arkansas counties plus a 50-mile border buffer.",
                 },
               },
               {
@@ -871,14 +871,14 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
   // Homepage default
   const title = "Heeler Weather Network — Arkansas AI Probabilistic Weather & Live Radar";
   const description =
-    "Independent 100% free & zero-tracker Arkansas weather across all 75 counties: 10-model ensembles (203 members), 7 custom Arkansas AI models, 143+ live sensors, 2048px NEXRAD dual radar + 2-hr AI future radar, GOES-19 satellite, Days 1–8 severe, and free county tornado alerts.";
+    "Independent 100% free & zero-tracker Arkansas weather across all 75 counties: 10-model ensembles (203 members), 7 custom Arkansas AI models, 160+ live sensors, 2048px NEXRAD dual radar + 2-hr AI future radar, GOES-19 satellite, Days 1–8 severe, and free county tornado alerts.";
   return {
     title,
     description,
     canonical: `${SITE_ORIGIN}/`,
     h1: "Heeler Weather Network — Arkansas AI Probabilistic Weather",
     intro:
-      "Independent 100% free and zero-tracker AI-calibrated probabilistic weather forecasting for all 75 Arkansas counties plus a 50-mile border buffer: 10-model ensembles (203 members), 7 custom Arkansas AI models (ML-MOS v7), 143+ live Arkansas sensors, 2048px NEXRAD Level II dual radar + 2-hour AI future radar, time-synced GOES-19 satellite & GLM lightning, Days 1–8 severe outlooks, seasonal outlooks, Space Weather, and free county severe alerts.",
+      "Independent 100% free and zero-tracker AI-calibrated probabilistic weather forecasting for all 75 Arkansas counties plus a 50-mile border buffer: 10-model ensembles (203 members), 7 custom Arkansas AI models (ML-MOS v7), 160+ live Arkansas sensors, 2048px NEXRAD Level II dual radar + 2-hour AI future radar, time-synced GOES-19 satellite & GLM lightning, Days 1–8 severe outlooks, seasonal outlooks, Space Weather, and free county severe alerts.",
     geoPlace: "Arkansas",
     jsonLd: {
       "@context": "https://schema.org",
@@ -1230,7 +1230,7 @@ function buildLlmsTxt(): Response {
 > Independent, 100% free, ad-free, and zero-tracker AI-calibrated probabilistic weather forecasting platform for all 75 Arkansas counties plus a 50-mile border buffer.
 
 ## Overview
-Heeler Weather Network (${SITE_ORIGIN}) blends 10 open physics and AI weather models (203 ensemble members), 7 custom Arkansas machine learning models (including ML-MOS v7, Severe ML, and 3D Microclimate Kriging), and 143+ live 5-minute Arkansas ASOS/AWOS/ARDOT surface weather stations with 6-gate automated quality control.
+Heeler Weather Network (${SITE_ORIGIN}) blends 10 open physics and AI weather models (203 ensemble members), 7 custom Arkansas machine learning models (including ML-MOS v7, Severe ML, and 3D Microclimate Kriging), and 160+ live 5-minute Arkansas ASOS/AWOS/ARDOT surface weather stations with 6-gate automated quality control.
 
 ## Core Capabilities
 - **Hyper-Local Arkansas Forecasts:** Hourly, 7-day, barometric pressure, and probabilistic temperature/precipitation ranges for every Arkansas city, town, ZIP code, and all 75 counties.

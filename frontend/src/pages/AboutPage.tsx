@@ -175,15 +175,16 @@ export function AboutPage({
               temperatures, rain, snow, and ice guidance adjusted for Arkansas hills, valleys, and cold hollows.
             </li>
             <li>
-              <strong>5-Minute Live Stations &amp; High-Detail Radar:</strong> Checks 143+ live Arkansas airport &amp;
-              highway weather stations every 5 minutes, paired with live NEXRAD radar, 2-hour AI Future Radar, live
-              satellite lightning, wildfire heat spots, and official river flood gauges.
+              <strong>5-Minute Live Stations &amp; High-Detail Radar:</strong> Checks 160+ live Arkansas airport,
+              highway &amp; quality-controlled citizen weather stations every 5 minutes, paired with live NEXRAD dual-pol
+              radar (including automated Tornado Debris &amp; lightning-jump tracking), 2-hour AI Future Radar, GOES-19
+              satellite, wildfire heat spots, 1 km flash-flood hydrology, and official river flood gauges.
             </li>
             <li>
               <strong>Severe, Long-Range &amp; Night Sky Guides:</strong> Shows Heeler&apos;s independent severe weather
-              odds (on the same 0–5 Risk Level scale as the National Weather Service, plus pink{' '}
-              <strong>Heeler Sig</strong> stronger-storm zones) alongside Official NWS SPC, along with 6–14 Day,
-              1-Month, 3-Month, Wildfire, Drought, Aurora, Moon Phase &amp; Meteor Shower guides.
+              odds (on the same 0–5 Risk Level scale as the National Weather Service, plus ice-cyan hatched{' '}
+              <strong>Heeler Sig</strong> stronger-storm zones) alongside Official NWS SPC &amp; CIG1–3 tiers, along with
+              6–14 Day, Weeks 3–4, 1-Month, 3-Month, Wildfire, Flash Drought, Aurora, Moon Phase &amp; Meteor Shower guides.
             </li>
             <li>
               <strong>Plain-English Arkansas Briefings:</strong> Clear local summaries written specifically for Arkansas
@@ -258,15 +259,16 @@ export function AboutPage({
             <div className="mt-3 space-y-4">
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 text-xs text-slate-600 dark:text-slate-300 space-y-2 leading-relaxed">
                 <p>
-                  <strong>10-Model Physics &amp; Dual-AI + Direct Zero-Quota Open-Data Feeds:</strong> NOAA NBM v5.1 2.5 km,
-                  NOAA HRRR 3 km + 15-min sub-hourly (incl. exact 0–3 km &amp; 0–1 km shear + SHERBS3), Operational NOAA RRFS v1 3 km CONUS (84h) &amp; 14-member time-lagged REFS v1 (60h via AWS S3),
+                  <strong>10-Model Physics &amp; Dual-AI + Direct Zero-Quota Open-Data Feeds:</strong> True 24-hour calendar-day NOAA NBM v5.1 2.5 km,
+                  NOAA HRRR 3 km + 15-min sub-hourly (incl. exact 0–3 km &amp; 0–1 km shear, SHERBS3 &amp; HSLC MOSH), Operational NOAA RRFS v1 3 km CONUS (84h) &amp; 14-member time-lagged REFS v1 (60h via AWS S3),
                   ECMWF IFS 0.1° (~9 km) Open Data (925/850/700/500 hPa pressure-aware wet-bulb Birk warm-nose/ice-nucleation, exact 0–3 km shear, 700 hPa omega ascent, 850 hPa LLJ, 7–5 km lapse rates &amp; PWAT),
                   ECMWF AIFS v2 &amp; AIFS-ENS v2 (CRPS-trained AI ensemble), Operational NOAA AIGFS v1.1 &amp; EAGLE AIGEFS / HGEFS ensembles,
                   Operational NOAA GEFS v12 Days 4–8 ensemble features, hindcast-debiased NOAA NMME seasonal multi-model ensemble,
-                  NOAA RTMA 2.5 km, 2-min NSSL MRMS 1 km severe + Dual-Pol Specific Attenuation PrecipRate + 1 km NSSL FLASH, and 2-min NOAA/CIMSS ProbSevere v3 —
+                  NOAA RTMA 2.5 km, 2-min NSSL MRMS 1 km severe + Dual-Pol Specific Attenuation PrecipRate + 1 km NSSL FLASH hydrology, and 2-min NOAA/CIMSS ProbSevere v3 —
                   decoded in parallel into native 128×128 statewide Arkansas rasters plus 182–203 member 4-center ensembles, UK Met Office IMPROVER
-                  seamless 0–2 hr radar-to-NWP blending, live U.S. Public-Domain NOAA PSL Convective ROMI MJO &amp; 30-year ERA5-standardized 10/100/150 hPa stratospheric SSW coupling, 1 km
-                  USGS DEM/PCAPS cold-pool downscaling, MET Norway titanlib SCT station QC, and front-aware Kalman bias persistence.
+                  seamless 0–2 hr radar-to-NWP blending, live U.S. Public-Domain NOAA PSL Convective ROMI MJO, CPC 50 hPa QBO, NCEI ERSSTv5 PDO, EP/CP ENSO Diversity, North American Weather Regimes (NAWR), Official CPC Weeks 3–4 &amp; 30-year ERA5-standardized 10/100/150 hPa stratospheric SSW coupling,
+                  NOAA SOLAR-1 (SWFO-L1) propagated solar wind, physical Liljegren outdoor WBGT + Excess Heat Factor (EHF), Srock Hot-Dry-Windy (HDW) wildfire &amp; 3-Tier Flash Drought indices, Dual-Pol TDS + Schultz 2σ GLM Lightning Jump detection, 1 km
+                  USGS DEM/PCAPS cold-pool downscaling, MET Norway titanlib SCT + CrowdQC+ station QC, and front-aware Kalman bias persistence.
                 </p>
                 {data && data.active_models.length > 0 && (
                   <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">

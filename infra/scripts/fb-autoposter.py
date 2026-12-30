@@ -1420,7 +1420,7 @@ def render_morning_graphic(hub_data: dict[str, dict[str, Any]], out_path: Path) 
         badge_text="ARKANSAS MORNING BRIEFING",
         badge_color=(14, 116, 144),
         title=f"Arkansas Forecast — {today_label}",
-        subtitle="10 Weather Models · 7 Custom Arkansas AI Models · 143+ Live Stations",
+        subtitle="10 Weather Models · 7 Custom Arkansas AI Models · 160+ Live Stations",
         footer_right="heelerwn.com",
     )
 
@@ -2211,11 +2211,13 @@ def draw_nws_spc_clean_overlay(
     cig_entries: list[dict[str, Any]] = []
     for cfeat in cig_features or []:
         cprops = cfeat.get("properties") or {}
-        clbl = f"{cprops.get('LABEL') or ''} {cprops.get('LABEL2') or ''}".upper()
-        if "CIG3" in clbl or "GROUP 3" in clbl:
+        tier_n = _parse_spc_cig_tier(cprops)
+        if tier_n <= 0:
+            continue
+        if tier_n >= 3:
             tier_n, base_rgb, cw, cpat = 3, (244, 114, 182), 3.0, [8.5 * ss, 3.5 * ss, 2.5 * ss, 3.5 * ss]
             outer_a, inner_a = 0.24, 0.54
-        elif "CIG2" in clbl or "GROUP 2" in clbl:
+        elif tier_n == 2:
             tier_n, base_rgb, cw, cpat = 2, (253, 224, 71), 2.7, [6.5 * ss, 4.5 * ss, 2.5 * ss, 4.5 * ss]
             outer_a, inner_a = 0.24, 0.54
         else:
@@ -2445,25 +2447,54 @@ def draw_map_legend(
             cur_x += item_w
 
 
+def _parse_spc_cig_tier(props: dict[str, Any], hazard_key: str = "") -> int:
+    """Parse Official NOAA SPC SCN 26-11 Conditional Intensity Group tier (0..3).
+    Matches compact/spaced 'CIG 1/2/3', 'Group 1/2/3', 'Level 1/2/3', legacy 'SIGN', rejects CIG0,
+    and enforces the operational Hail CIG2 cap (matching SeverePage.tsx & spc.rs)."""
+    pre = props.get("_cig_tier")
+    if isinstance(pre, int) and 0 <= pre <= 3:
+        return min(pre, 2) if hazard_key == "hail" else pre
+    lbl = str(props.get("LABEL") or props.get("label") or "").strip().upper()
+    lbl2 = str(props.get("LABEL2") or props.get("label2") or "").strip().upper()
+    combined = f"{lbl} {lbl2}"
+    # Explicitly reject CIG0 / Level 0 / Group 0
+    if re.search(r"\b(?:CIG\s*|GROUP\s*|LEVEL\s*)0\b", combined):
+        return 0
+    m = re.search(r"\b(?:CIG\s*|GROUP\s*|LEVEL\s*)([123])\b", combined)
+    if m:
+        tier = int(m.group(1))
+    elif lbl == "SIGN" or "CONDITIONAL INTENSITY" in combined or "SIGNIFICANT" in combined:
+        tier = 1
+    else:
+        return 0
+    if hazard_key == "hail":
+        tier = min(tier, 2)
+    return tier
+
+
 def _extract_spc_cig_features(severe_payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Collect Official NWS SPC CIG1/CIG2/CIG3/SIGN stronger-storm contour features across tornado/wind/hail."""
     overlays = severe_payload.get("spc_overlays") or {}
     out: list[dict[str, Any]] = []
-    seen_geom: set[str] = set()
+    seen_geom: dict[str, int] = {}
     for key in ("tornado", "wind", "hail"):
         layer = overlays.get(key)
         if not isinstance(layer, dict):
             continue
         for feat in layer.get("features") or []:
             props = feat.get("properties") or {}
-            lbl = str(props.get("LABEL") or props.get("label") or "").strip().upper()
-            lbl2 = str(props.get("LABEL2") or props.get("label2") or "").strip().lower()
-            if re.match(r"^(CIG\d+|SIGN)$", lbl) or "conditional intensity" in lbl2 or "significant" in lbl2:
-                geom = feat.get("geometry") or {}
-                sig_key = hashlib.sha256(f"{lbl}:{json.dumps(geom, sort_keys=True)}".encode()).hexdigest()
-                if sig_key not in seen_geom:
-                    seen_geom.add(sig_key)
-                    out.append(feat)
+            tier = _parse_spc_cig_tier(props, hazard_key=key)
+            if tier <= 0:
+                continue
+            geom = feat.get("geometry") or {}
+            sig_key = hashlib.sha256(json.dumps(geom, sort_keys=True).encode()).hexdigest()
+            prev_idx = seen_geom.get(sig_key)
+            norm_feat = {**feat, "properties": {**props, "_cig_tier": tier}}
+            if prev_idx is None:
+                seen_geom[sig_key] = len(out)
+                out.append(norm_feat)
+            elif tier > int((out[prev_idx].get("properties") or {}).get("_cig_tier") or 0):
+                out[prev_idx] = norm_feat
     return out
 
 
@@ -2971,14 +3002,9 @@ def render_severe_graphic(
         sig_suf = " (High Sig)" if ar_max_sig >= 2 else (" (Sig)" if ar_max_sig >= 1 else "")
         cig_suf = ""
         if drew_cig and cig_feats:
-            max_t = 1
-            for cf in cig_feats:
-                cl = str((cf.get("properties") or {}).get("LABEL") or "").upper()
-                if "CIG3" in cl:
-                    max_t = max(max_t, 3)
-                elif "CIG2" in cl:
-                    max_t = max(max_t, 2)
-            cig_suf = f" (T{max_t})"
+            max_t = max((_parse_spc_cig_tier(cf.get("properties") or {}) for cf in cig_feats), default=1)
+            if max_t >= 1:
+                cig_suf = f" (T{max_t})"
         nws_pill_lbl = f"{ar_top_spc_lvl}/5{cig_suf}" if ar_top_spc_lvl >= 1 else ("TSTM" if str(ar_top_cat).upper() == "TSTM" else "0/5")
         if ar_peak_p > 0:
             th_suf = f" · T {ar_max_thunder}%" if ar_max_thunder >= 15 else ""
@@ -4228,7 +4254,7 @@ def draw_winter_docked_legend(
         if rem > 110:
             d.text((wx, row2_y + 1), fit_single_line(d, "·  Heeler 10-Model + 20-Yr Ice AI", f_note, rem), fill=(148, 163, 184), font=f_note)
     else:
-        foot_txt = "Shading = Heeler 10-Model + ML-MOS v6 20-Yr Winter Ice  ·  Ice >=0.25\" = Power Outage Risk"
+        foot_txt = "Shading = Heeler 10-Model + 20-Yr Arkansas Winter Ice AI  ·  Ice >=0.25\" = Power Outage Risk"
         d.text((lx0 + 14, row2_y), fit_single_line(d, foot_txt, f_note, (lx1 - lx0) - 28), fill=(148, 163, 184), font=f_note)
 
 
@@ -4284,7 +4310,7 @@ def render_winter_graphic(winter: dict[str, Any], out_path: Path) -> Path:
         badge_text=badge_txt,
         badge_color=accent,
         title=title_txt,
-        subtitle=f"{tf_title} Window · 10-Model + ML-MOS v6 20-Yr Winter Ice · Official NOAA WSSI: {wssi_lbl_sub}",
+        subtitle=f"{tf_title} Window · 10-Model + 20-Yr Winter Ice AI · Official NOAA WSSI: {wssi_lbl_sub}",
         footer_right="heelerwn.com/precip",
     )
 
@@ -7192,7 +7218,7 @@ def build_winter_post(
         f"Top Arkansas Ice Towns: {ice_cities_txt}\n"
         f"Official NOAA WPC Winter Storm Severity Index (WSSI): {wssi_imp if wssi_rank >= 2 else 'None Active'}\n"
         f"{ice_power_note}"
-        "Source Guidance: Heeler 10-Model Ensemble + 20-Year Arkansas Winter Ice AI (ML-MOS v6) + Official NOAA WSSI.\n"
+        "Source Guidance: Heeler 10-Model Ensemble + 20-Year Arkansas Winter Ice AI + Official NOAA WSSI.\n"
         "Rules: Plain-English Arkansas winter briefing for everyday residents (no model acronyms or raw meteorological jargon). Distinguish Most Likely totals from High-End worst-case amounts honestly, call out Ozark/Ouachita elevation or bridge/overpass impacts where relevant, remind readers to follow official National Weather Service warnings for travel/life safety, and end with https://heelerwn.com/precip"
     )
     ai_text = call_local_meteorologist_ai(
@@ -8038,9 +8064,20 @@ def render_space_event_graphic(
         g_sc = sw.get("g_scale") or {}
         r_sc = sw.get("r_scale") or {}
         s_sc = sw.get("s_scale") or {}
-        d.text((796, y), "OFFICIAL NOAA SWPC TELEMETRY", fill=accent, font=f_sec)
+        l1_craft = str(sw.get("l1_spacecraft") or "").strip()
+        sw_hdr = f"OFFICIAL NOAA SWPC · {l1_craft.upper()}" if l1_craft else "OFFICIAL NOAA SWPC TELEMETRY"
+        d.text((796, y), fit_single_line(d, sw_hdr, f_sec, 352), fill=accent, font=f_sec)
         y += 26
-        d.rounded_rectangle((794, y, 1148, y + 100), radius=12, fill=(18, 34, 44), outline=card_border, width=1)
+        eta_txt = ""
+        raw_eta = str(sw.get("earth_arrival_eta_utc") or "").strip()
+        if raw_eta:
+            try:
+                eta_dt = dt.datetime.fromisoformat(raw_eta.replace("Z", "+00:00")).astimezone(CT)
+                eta_txt = f"Earth ETA: {eta_dt.strftime('%-I:%M %p CT')}"
+            except Exception:
+                eta_txt = ""
+        box_h = 122 if eta_txt else 100
+        d.rounded_rectangle((794, y, 1148, y + box_h), radius=12, fill=(18, 34, 44), outline=card_border, width=1)
         f_sw20 = load_font(20, bold=True)
         d.text((810, y + 10), fit_single_line(d, f"G{g_sc.get('level', 0)} {g_sc.get('label', 'Quiet')} · R{r_sc.get('level', 0)} · S{s_sc.get('level', 0)}", f_sw20, 326), fill=accent, font=f_sw20)
         d.text((810, y + 40), fit_single_line(d, f"Live Kp: {float(sw.get('kp_current') or 0):.1f}  |  3-Day Peak Kp: {float(sw.get('kp_3day_max') or 0):.1f}", f_med, 326), fill=(255, 255, 255), font=f_med)
@@ -8050,7 +8087,9 @@ def render_space_event_graphic(
         if bz is not None:
             sw_line += f" · Bz {bz:+.1f} nT"
         d.text((810, y + 68), fit_single_line(d, sw_line, f_small, 326), fill=(186, 204, 226), font=f_small)
-        y += 116
+        if eta_txt:
+            d.text((810, y + 92), fit_single_line(d, f"{eta_txt} (Propagated from L1)", f_small, 326), fill=(125, 211, 252), font=f_small)
+        y += box_h + 16
         d.text((796, y), "ARKANSAS AURORA OUTLOOK", fill=(148, 163, 184), font=load_font(11, bold=True))
         y += 18
         for ln in wrap_text(d, str(sw.get("arkansas_aurora_verdict") or "Monitoring northern horizon"), f_med, 350, max_lines=2):

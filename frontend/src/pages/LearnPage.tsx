@@ -1055,7 +1055,55 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'NOAA NBM v5.1 (National Blend of Models)',
     tag: 'Forecast',
     definition:
-      'NOAA’s operational 2.5 km multi-model statistical forecast blend combining U.S., European (incl. 0.1° IFS & AIFS), NOAA AIGFS, RRFS/REFS, and Canadian models. Heeler ingests NBM v5.1 directly from AWS S3 for true 12-hour continuous High/Low anchors, probabilistic winter snow/ice fields, and hourly temperature/rain curves.',
+      'NOAA’s operational 2.5 km multi-model statistical forecast blend combining U.S., European (incl. 0.1° IFS & AIFS), NOAA AIGFS, RRFS/REFS, and Canadian models. Heeler ingests NBM v5.1 directly from AWS S3 for true 24-hour calendar-day High/Low anchors (combining 12-hour TMAX/TMIN with 6-hour 2 m temperatures), 6-hour combined rain probabilities, probabilistic winter snow/ice fields, and hourly temperature/rain curves.',
+  },
+  {
+    term: 'NOAA 1 km NSSL FLASH Hydrology (FFG % & CREST)',
+    tag: 'Hydro & Fire',
+    definition:
+      'NOAA/NSSL’s real-time 1 km flash-flood hydrologic modeling suite ingested every 10 minutes directly from AWS S3. Pairs radar-estimated rainfall against Flash Flood Guidance (% of FFG), CREST surface runoff/unit streamflow, and live topsoil saturation to flag localized Arkansas flash-flood hotspots before creeks even crest.',
+  },
+  {
+    term: 'Excess Heat Factor (EHF) & HeatRisk (0–4)',
+    tag: 'Forecast',
+    definition:
+      'Multi-day heatwave load metric (Nairn & Fawcett / BoM) comparing the next 3 days of daily mean temperature against both Arkansas’s local 95th-percentile threshold and your body’s past 30-day acclimatization. Paired on the Home page with NWS HeatRisk (0–4) and physical Liljegren outdoor Sun Heat (WBGT).',
+  },
+  {
+    term: 'CrowdQC+ (Citizen Weather Station Quality Control)',
+    tag: 'Forecast',
+    definition:
+      'Six-gate spatial, physical, and temporal quality-control system (including MET Norway titanlib SCT buddy checks and automatic quarantine tracking) that screens citizen/CWOP personal weather stations against nearby FAA airport and ARDOT highway gauges before blending any reading into Arkansas maps.',
+  },
+  {
+    term: 'Flash Drought (3-Tier Rapid Soil Drying)',
+    tag: 'Hydro & Fire',
+    definition:
+      'Rapid-onset agricultural drought (days to weeks) driven by scorching sunshine, low humidity (high Vapor Pressure Deficit / VPD), and fast soil moisture depletion. Heeler tracks a 3-Tier Flash Drought alert combining 3 km HRRR topsoil moisture, 1 km NSSL FLASH soil saturation, and live Arkansas ASOS VPD.',
+  },
+  {
+    term: 'GLM Lightning Jump (Schultz 2σ Rapid Surge)',
+    tag: 'Radar',
+    definition:
+      'Peer-reviewed GOES-19 satellite severe-storm precursor (Schultz et al. 2009–2017) flagging thunderstorms whose 2-minute total lightning flash rate suddenly spikes more than 2 standard deviations (2σ) above its recent baseline — often warning of rapid updraft intensification 10–25 minutes before hail or tornado reports.',
+  },
+  {
+    term: 'Hot-Dry-Windy (HDW) Wildfire Index',
+    tag: 'Hydro & Fire',
+    definition:
+      'Peer-reviewed Srock et al. wildfire spread potential index multiplying maximum lower-atmosphere Vapor Pressure Deficit (atmospheric thirst) by peak wind speed, fuel-gated specifically to Arkansas conditions so elevated fire-spread days stand out clearly alongside burn bans and GOES-19 thermal hotspots.',
+  },
+  {
+    term: 'NOAA SOLAR-1 (SWFO-L1) Propagated Solar Wind & Arrival ETA',
+    tag: 'Space & Sky',
+    definition:
+      'Operational deep-space sentinel stationed 1 million miles sunward at Lagrange Point L1 measuring real-time solar wind speed, density, and magnetic Bz — propagated forward to Earth’s bow shock with an exact Earth-arrival ETA (typically 30–60 minutes lead time) for Arkansas aurora alerts.',
+  },
+  {
+    term: 'QBO (50 hPa), PDO, ENSO Diversity (EP/CP), NAWR & CPC Weeks 3–4',
+    tag: 'Forecast',
+    definition:
+      'Global climate & sub-seasonal drivers tracked live on Long Range: 50 hPa Quasi-Biennial Oscillation (Easterly/Westerly tropical stratospheric winds modulating MJO/BSISO & Polar Vortex coupling), Pacific Decadal Oscillation (NCEI ERSSTv5), Eastern vs. Central Pacific El Niño/La Niña flavor (CPC Niño-3 vs. Niño-4), North American Weather Regimes (Arctic High, Pacific Trough, West Coast Ridge, Greenland Block), and Official NOAA CPC Weeks 3–4 Outlooks.',
   },
   {
     term: 'NOAA REFS v1.0 (3 km Storm-Scale Ensemble)',
@@ -1373,7 +1421,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
               The atmosphere is chaotic — small differences in cloud cover, fronts, or storm timing can shift highs by
               several degrees or double local rainfall. Instead of a single overconfident number, Heeler blends{' '}
-              <strong>8 physics &amp; dual-AI models</strong> plus <strong>182–203 ensemble members</strong> to show:
+              <strong>10 physics &amp; dual-AI models</strong> plus <strong>182–203 ensemble members</strong> to show:
             </p>
             <ul className="text-xs space-y-1 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
               <li>
@@ -1940,7 +1988,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
           <p className="text-xs text-[#6d665b] dark:text-[#98938a] mt-1 leading-relaxed">
             In addition to blending 10 global/storm-scale models and 182–203 ensemble members, Heeler Weather Network
             trains and runs <strong>custom Arkansas-specific AI weather models and dual self-hosted meteorologist LLMs</strong>{' '}
-            verified strictly on unseen Arkansas storms, weather stations, and 6-WFO forecast archives:
+            verified strictly on unseen Arkansas storms, weather stations, and 7 bordering WFO forecast archives:
           </p>
         </div>
 
