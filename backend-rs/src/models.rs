@@ -99,6 +99,12 @@ pub struct CurrentConditions {
     pub pressure_hpa: Option<f64>,
     #[serde(default)]
     pub pressure_trend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility_mi: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freezing_fog_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freezing_fog_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +138,12 @@ pub struct DailyForecast {
     pub precip_intensity: Option<String>, // "Light" | "Moderate" | "Heavy" | "Severe"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precip_arrival: Option<String>,   // e.g. "Ongoing now", "Around 7 PM"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freezing_fog_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freezing_fog_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_visibility_mi: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +205,10 @@ pub struct HourlyForecast {
     pub sunset_time: Option<String>,
     #[serde(default)]
     pub pressure_inhg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility_mi: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freezing_fog_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,12 +321,22 @@ pub struct PrecipPoint {
     pub refs_asnow1_pct: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refs_asnow3_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freezing_fog_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_visibility_mi: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freezing_fog_window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_fzfg_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_visibility_mi: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrecipMapResponse {
     pub timeframe: String,   // "1d" | "3d" | "7d"
-    pub precip_type: String, // "all" | "rain" | "snow" | "ice" | "sleet"
+    pub precip_type: String, // "all" | "rain" | "snow" | "ice" | "sleet" | "fzfg"
     pub meta: FailoverMeta,
     pub ai_summary: String,
     pub points: Vec<PrecipPoint>,
@@ -318,6 +344,10 @@ pub struct PrecipMapResponse {
     pub max_worst_case_in: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refs_3km: Option<crate::services::refs::RefsPrecipSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_freezing_fog_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_visibility_mi: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

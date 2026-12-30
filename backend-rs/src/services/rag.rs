@@ -337,6 +337,9 @@ mod tests {
             pressure_trend: None,
             precip_intensity: None,
             precip_arrival: None,
+            freezing_fog_pct: None,
+            freezing_fog_label: None,
+            min_visibility_mi: None,
         }
     }
 

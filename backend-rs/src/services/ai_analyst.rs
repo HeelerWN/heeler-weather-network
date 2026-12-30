@@ -440,9 +440,17 @@ fn reconcile_home_ai_briefing(
             today.condition, today.high_min_f, today.high_max_f, tn_lo, tn_hi, rain_note
         );
     }
+    let has_active_fzfg = today.freezing_fog_pct.unwrap_or(0) >= 20
+        || home_ctx
+            .and_then(|c| c.current.freezing_fog_pct)
+            .unwrap_or(0)
+            >= 20;
     if check_low >= 33 {
         b.special_events.retain(|ev| {
             let e = ev.to_ascii_lowercase();
+            if has_active_fzfg && e.contains("freezing fog") {
+                return true;
+            }
             !e.contains("sub-freezing") && !e.contains("hard freeze") && !e.contains("freeze")
         });
     }
@@ -479,6 +487,9 @@ fn reconcile_home_ai_briefing(
         }
         b.special_events.retain(|ev| {
             let e = ev.to_ascii_lowercase();
+            if has_active_fzfg && e.contains("freezing fog") {
+                return true;
+            }
             !e.contains("snow") && !e.contains("ice") && !e.contains("sleet") && !e.contains("wintry")
         });
     }
@@ -488,9 +499,11 @@ fn reconcile_home_ai_briefing(
         .filter(|s| !s.is_empty())
         .unwrap_or("the area");
     let has_precip_word = |s: &str| {
-        // Strip negative "-free" phrases first so "Rain-Free Afternoon" NEVER counts as mentioning rain!
+        // Strip negative "-free" phrases & dry "freezing fog" first so morning freezing fog never
+        // trips evening-rain daypart contradiction guards or masquerades as precipitation!
         let lc = s
             .to_ascii_lowercase()
+            .replace("freezing fog", "")
             .replace("rain-free", "")
             .replace("snow-free", "")
             .replace("ice-free", "")
@@ -920,9 +933,43 @@ pub async fn synthesize_daily_briefing(
         } else {
             "\n- VERIFIED PRECIPITATION TIMING & INTENSITY: Dry / negligible precipitation expected over the next 24 hours.".to_string()
         };
+        let fzfg_line = {
+            let cur_fz = ctx.current.freezing_fog_pct.unwrap_or(0);
+            let day_fz = today.freezing_fog_pct.unwrap_or(0);
+            let peak_fz = cur_fz.max(day_fz);
+            if peak_fz >= 20 {
+                let min_v = match (today.min_visibility_mi, ctx.current.visibility_mi) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let vis_s = min_v
+                    .map(|v| format!(", minimum visibility near {:.2} mi", v))
+                    .unwrap_or_default();
+                let lbl = if cur_fz >= day_fz {
+                    ctx.current
+                        .freezing_fog_label
+                        .as_deref()
+                        .or(today.freezing_fog_label.as_deref())
+                } else {
+                    today
+                        .freezing_fog_label
+                        .as_deref()
+                        .or(ctx.current.freezing_fog_label.as_deref())
+                }
+                .unwrap_or("Freezing Fog Possible");
+                format!(
+                    "\n- VERIFIED FREEZING FOG HAZARD: {} ({}% peak chance{}; watch elevated bridges, overpasses, and river valleys for patchy rime glaze)",
+                    lbl, peak_fz, vis_s
+                )
+            } else {
+                String::new()
+            }
+        };
         format!(
             "- LIVE CURRENT CONDITIONS: {:.0}°F, {}, Wind {:.0} mph {}, Dewpoint {:.0}°F, RH {}% (Source: {})\n\
-             {low_block}{tmrw_line}{precip_timing_line}\n\
+             {low_block}{tmrw_line}{precip_timing_line}{fzfg_line}\n\
              - ACTIVE LOCAL NWS ALERTS FOR THIS COUNTY: {alert_line}",
             ctx.current.temp_f,
             ctx.current.condition,
@@ -934,6 +981,7 @@ pub async fn synthesize_daily_briefing(
             low_block = low_block,
             tmrw_line = tmrw_line,
             precip_timing_line = precip_timing_line,
+            fzfg_line = fzfg_line,
             alert_line = alert_line,
         )
     } else {
@@ -1869,6 +1917,157 @@ pub fn verify_grounded_precip_prose(text: &str, max_likely_in: f64, max_worst_in
     true
 }
 
+/// Active numeric grounding verifier for Freezing Fog & Surface Visibility discussions:
+/// Prevents fabricated winter-storm inches, invented low-visibility claims on clear days,
+/// or ungrounded high freezing-fog percentages while permitting truthful negations and
+/// humidity/cloud/GOES-domain context percentages.
+pub fn verify_grounded_fzfg_prose(text: &str, max_fzfg_pct: u8, min_vis_mi: Option<f64>) -> bool {
+    let trimmed = text.trim();
+    if trimmed.len() < 25 {
+        return false;
+    }
+    let lc = trimmed.to_ascii_lowercase();
+    let bad_precip = [
+        "heavy rain",
+        "flash flood",
+        "1 to 2 inches",
+        "2 to 3 inches",
+        "1–2 inches",
+        "2–3 inches",
+        "1-2 inches",
+        "2-3 inches",
+        "significant snow",
+        "ice storm",
+    ];
+    if bad_precip.iter().any(|k| lc.contains(k)) {
+        return false;
+    }
+    for claimed_in in extract_claimed_inches(trimmed) {
+        if claimed_in > 0.05 {
+            return false;
+        }
+    }
+    // Returns true if ANY occurrence of `needle` in `haystack` is NOT negated in its local sentence
+    // (scanning past decimal points like `10.0` so numeric decimals never break sentence boundaries!).
+    let has_unnegated_occurrence = |haystack: &str, needle: &str| -> bool {
+        let bytes = haystack.as_bytes();
+        for (pos, _) in haystack.match_indices(needle) {
+            let mut sent_start = 0usize;
+            let mut j = pos;
+            while j > 0 {
+                j -= 1;
+                let ch = bytes[j];
+                if ch == b'!' || ch == b'?' || ch == b';' {
+                    sent_start = j + 1;
+                    break;
+                }
+                if ch == b'.' {
+                    let prev_digit = j > 0 && bytes[j - 1].is_ascii_digit();
+                    let next_digit = j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit();
+                    if !(prev_digit && next_digit) {
+                        sent_start = j + 1;
+                        break;
+                    }
+                }
+            }
+            let mut clause = &haystack[sent_start..pos];
+            // Contrast conjunctions start a fresh positive clause ("No X in south, but X in north")
+            for sep in [" but ", " however", " while ", " though ", " although ", " yet "] {
+                if let Some(spos) = clause.rfind(sep) {
+                    clause = &clause[(spos + sep.len())..];
+                }
+            }
+            let negated = [
+                "no ", "not ", "without ", "none", "zero ", "minimal ", "unlikely", "low risk", "absent", "free of ",
+            ]
+            .iter()
+            .any(|neg| clause.contains(neg));
+            if !negated {
+                return true;
+            }
+        }
+        false
+    };
+    if max_fzfg_pct < 15 {
+        let bad_alarm = [
+            "widespread freezing fog",
+            "dense freezing fog expected",
+            "dense freezing fog likely",
+            "freezing fog likely",
+            "hazardous travel",
+            "icy bridges expected",
+            "slick bridges expected",
+        ];
+        if bad_alarm.iter().any(|k| has_unnegated_occurrence(&lc, k)) {
+            return false;
+        }
+        if min_vis_mi.unwrap_or(10.0) >= 4.0 {
+            let bad_low_vis = [
+                "near-zero visibility",
+                "zero visibility",
+                "quarter-mile visibility",
+                "quarter mile visibility",
+                "0.1 mile",
+                "0.25 mile",
+                "under 1 mile",
+                "below 1 mile",
+            ];
+            if bad_low_vis.iter().any(|k| has_unnegated_occurrence(&lc, k)) {
+                return false;
+            }
+        }
+    }
+    let pct_cap = (max_fzfg_pct as f64 + 15.0).max(20.0);
+    let lc_bytes = lc.as_bytes();
+    let mut i = 0usize;
+    while i < lc_bytes.len() {
+        if lc_bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut seen_dot = false;
+            while i < lc_bytes.len()
+                && (lc_bytes[i].is_ascii_digit()
+                    || (!seen_dot
+                        && lc_bytes[i] == b'.'
+                        && i + 1 < lc_bytes.len()
+                        && lc_bytes[i + 1].is_ascii_digit()))
+            {
+                if lc_bytes[i] == b'.' {
+                    seen_dot = true;
+                }
+                i += 1;
+            }
+            if i < lc_bytes.len() && lc_bytes[i] == b'%' {
+                if let Ok(val) = lc[start..i].parse::<f64>() {
+                    let before_start = start.saturating_sub(32);
+                    let mut b_idx = before_start;
+                    while b_idx < start && !lc.is_char_boundary(b_idx) {
+                        b_idx += 1;
+                    }
+                    let after_end = (i + 1 + 32).min(lc.len());
+                    let mut a_idx = after_end;
+                    while a_idx > i + 1 && !lc.is_char_boundary(a_idx) {
+                        a_idx -= 1;
+                    }
+                    let ctx_win = format!("{} {}", &lc[b_idx..start], &lc[(i + 1)..a_idx]);
+                    let is_env_pct = ctx_win.contains("humidity")
+                        || ctx_win.contains(" rh")
+                        || ctx_win.contains("cloud")
+                        || ctx_win.contains("stratus")
+                        || ctx_win.contains("domain")
+                        || ctx_win.contains("coverage")
+                        || ctx_win.contains("goes");
+                    if !is_env_pct && val <= 100.0 && val > pct_cap {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2016,6 +2215,9 @@ mod tests {
             pressure_inhg: Some(30.09),
             pressure_hpa: Some(1019.0),
             pressure_trend: Some("Falling".into()),
+            visibility_mi: None,
+            freezing_fog_pct: None,
+            freezing_fog_label: None,
         };
         let today = DailyForecast {
             date: "2026-12-26".into(),
@@ -2041,6 +2243,9 @@ mod tests {
             pressure_trend: Some("Falling".into()),
             precip_intensity: Some("Moderate".into()),
             precip_arrival: Some("Around 7 PM".into()),
+            freezing_fog_pct: None,
+            freezing_fog_label: None,
+            min_visibility_mi: None,
         };
         let po = PrecipOutlook {
             precip_type: "Rain".into(),
@@ -2211,6 +2416,52 @@ mod tests {
             "SLGT",
             false,
             Some(facts),
+        ));
+    }
+
+    #[test]
+    fn fzfg_grounding_handles_negations_env_pcts_decimals_and_low_vis_hallucinations() {
+        // Truthful negation on quiet 0% day MUST pass
+        assert!(verify_grounded_fzfg_prose(
+            "Clear skies dominate overnight with no widespread freezing fog or hazardous travel expected across Arkansas.",
+            0,
+            Some(10.0),
+        ));
+        // Truthful GOES coverage & relative humidity percentages MUST pass
+        assert!(verify_grounded_fzfg_prose(
+            "Relative humidity reaches 95% with GOES-19 showing low stratus covering 65% of domain, while freezing fog risk stays near 40%.",
+            44,
+            Some(0.85),
+        ));
+        // Decimal percentage bypassing cap ("85.0%" on 0% day) MUST fail
+        assert!(!verify_grounded_fzfg_prose(
+            "Arkansas faces an 85.0% freezing fog risk across river valleys tonight.",
+            0,
+            Some(10.0),
+        ));
+        // Fabricated low-visibility claim on a clear 10-mile day MUST fail
+        assert!(!verify_grounded_fzfg_prose(
+            "Drivers should expect near-zero visibility and 0.25 mile fog across Little Rock tonight.",
+            0,
+            Some(10.0),
+        ));
+        // Fabricated snow/rain inches on freezing fog discussion MUST fail
+        assert!(!verify_grounded_fzfg_prose(
+            "Expect 1-2 inches of accumulation alongside patchy freezing fog across central Arkansas.",
+            40,
+            Some(1.2),
+        ));
+        // Regression Pass 3 #2a: Double occurrence (first negated, second unnegated) MUST fail!
+        assert!(!verify_grounded_fzfg_prose(
+            "No widespread freezing fog in southern AR, but widespread freezing fog is developing in northern AR.",
+            0,
+            Some(10.0),
+        ));
+        // Regression Pass 3 #2b: Decimal number (10.0) between "not" and needle MUST stay negated & pass!
+        assert!(verify_grounded_fzfg_prose(
+            "Visibility stays near 10.0 mi across Arkansas, not dropping to 10.0 or near-zero visibility tonight.",
+            0,
+            Some(10.0),
         ));
     }
 }

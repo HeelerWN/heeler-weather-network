@@ -594,12 +594,12 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
     { title: string; description: string; h1: string; intro: string; crumb: string }
   > = {
     "/precip": {
-      title: "Arkansas Precipitation, Rainfall, Snow & Ice Forecast — Heeler Weather Network",
+      title: "Arkansas Precipitation, Rainfall, Snow, Ice & Freezing Fog Forecast — Heeler Weather Network",
       description:
-        "Multi-model Arkansas rainfall, snow, freezing rain, and WPC Excessive Rainfall (ERO) / Winter Storm Severity (WSSI) outlooks with 3 km NOAA REFS flash-flood guidance and live NWPS river flood gauges.",
-      h1: "Arkansas Precipitation, Rainfall, Snow & Ice Forecast",
+        "Multi-model Arkansas rainfall, snow, freezing rain, freezing fog & surface visibility maps with WPC Excessive Rainfall (ERO) / Winter Storm Severity (WSSI), 3 km NOAA REFS flash-flood guidance, and live NWPS river flood gauges.",
+      h1: "Arkansas Precipitation, Rainfall, Snow, Ice & Freezing Fog Forecast",
       intro:
-        "Side-by-side Most-Likely and 90th-percentile High-End Arkansas accumulation maps for rain, snow, freezing rain, and sleet — paired with WPC ERO/WSSI outlooks, 3 km NOAA REFS, and live Arkansas river flood gauges.",
+        "Side-by-side Most-Likely and 90th-percentile High-End Arkansas accumulation maps for rain, snow, freezing rain, and sleet plus dedicated Freezing Fog probability and Minimum Surface Visibility maps — paired with WPC ERO/WSSI, 3 km NOAA REFS, and live Arkansas river flood gauges.",
       crumb: "Precipitation",
     },
     "/severe": {
@@ -1540,7 +1540,7 @@ const POST_API_ROUTES = new Set([
 
 const VALID_RADAR_SITES = new Set(["KLZK", "KSRX", "KNQA", "KSHV", "KSGF", "KPAH", "KDGX"]);
 const VALID_TIMEFRAMES = new Set(["1d", "3d", "7d"]);
-const VALID_PRECIP_TYPES = new Set(["all", "rain", "snow", "ice", "sleet"]);
+const VALID_PRECIP_TYPES = new Set(["all", "rain", "snow", "ice", "sleet", "fzfg"]);
 
 /**
  * Strictly reject double/triple percent-encoding, backslashes, null bytes, and dot-segments,
@@ -2554,6 +2554,7 @@ function mapAlerts(features: any[]): any[] {
 function condIcon(desc: string): string {
   const lc = desc.toLowerCase();
   if (lc.includes("thunder") || lc.includes("storm")) return "storm";
+  if (lc.includes("freezing fog")) return "fog";
   if (lc.includes("freezing") || lc.includes("sleet") || lc.includes("ice")) return "ice";
   if (lc.includes("snow")) return "snow";
   if (lc.includes("rain") || lc.includes("shower")) return "rain";
@@ -2565,7 +2566,9 @@ function condIcon(desc: string): string {
 
 function classifyNwsPrecipType(desc: string, pop: number): string {
   const lc = desc.toLowerCase();
-  if (lc.includes("freezing")) return "Freezing Rain";
+  if (lc.includes("freezing rain") || lc.includes("freezing drizzle") || (lc.includes("freezing") && !lc.includes("fog"))) {
+    return "Freezing Rain";
+  }
   if (lc.includes("sleet") || lc.includes("ice pellet")) return "Sleet";
   if (lc.includes("snow") || lc.includes("flurr")) return "Snow";
   if (lc.includes("wintry") || lc.includes("mix")) return "Wintry Mix";

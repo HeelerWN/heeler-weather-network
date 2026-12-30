@@ -62,6 +62,7 @@ interface Props {
   viewMode: ViewMode;
   domainGeo: DomainGeoJson | null;
   onSelectPoint: (lat: number, lon: number) => void;
+  currentTempF?: number | null;
 }
 
 function alertPolygonStyle(alert: AlertItem): { color: string; fillColor: string; fillOpacity: number; weight: number; dashArray?: string } {
@@ -1327,7 +1328,7 @@ function RadarPaneView({
   );
 }
 
-export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, onSelectPoint }: Props) {
+export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, onSelectPoint, currentTempF }: Props) {
   const [meta, setMeta] = useState<RadarMetaResponse | null>(null);
   const [liveAlerts, setLiveAlerts] = useState<AlertItem[]>(alerts);
   const [showWarnings, setShowWarnings] = useState<boolean>(true);
@@ -1965,15 +1966,27 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                   cur === 'off' ? 'ir' : cur === 'ir' ? 'fog' : cur === 'fog' ? (goesData?.is_daytime ? 'vis' : 'off') : 'off'
                 )
               }
-              title="Cycle NOAA GOES-19 Satellite overlay: Off → IR Cloud Tops → Fog/Stratus → Daytime Visible"
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border transition cursor-pointer ${
+              title={
+                currentTempF != null && currentTempF <= 32.5
+                  ? `Cycle NOAA GOES-19 Satellite overlay: Off → IR Cloud Tops → Sub-Freezing Fog/Stratus (${Math.round(currentTempF)}°F) → Daytime Visible`
+                  : 'Cycle NOAA GOES-19 Satellite overlay: Off → IR Cloud Tops → Fog/Stratus → Daytime Visible'
+              }
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border transition cursor-pointer whitespace-nowrap ${
                 goesLayer !== 'off'
                   ? 'bg-indigo-600/20 text-indigo-700 dark:text-indigo-300 border-indigo-500/45'
                   : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
               }`}
             >
               <Satellite className="w-3 h-3" />
-              {goesLayer === 'off' ? 'GOES Sat' : goesLayer === 'ir' ? 'GOES IR' : goesLayer === 'fog' ? 'GOES Fog' : 'GOES Vis'}
+              {goesLayer === 'off'
+                ? 'GOES Sat'
+                : goesLayer === 'ir'
+                ? 'GOES IR'
+                : goesLayer === 'fog'
+                ? currentTempF != null && currentTempF <= 32.5
+                  ? 'GOES Fz Fog'
+                  : 'GOES Fog'
+                : 'GOES Vis'}
             </button>
 
             <button
@@ -2278,9 +2291,11 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                       title={
                         disabledVis
                           ? 'Daytime satellite view is available after sunrise (use Fog or Storm Tops at night)'
+                          : opt.id === 'fog' && currentTempF != null && currentTempF <= 32.5
+                          ? `Sub-Freezing GOES-19 Fog/Stratus (${Math.round(currentTempF)}°F — rime frost / freezing fog risk on bridges)${goesData ? ` · ${goesData.scan_label_ct}` : ''}`
                           : `Satellite ${opt.label}${goesData ? ` · ${goesData.scan_label_ct}` : ''}`
                       }
-                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg font-semibold transition ${
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg font-semibold transition whitespace-nowrap ${
                         disabledVis
                           ? 'opacity-40 cursor-not-allowed text-slate-500'
                           : active
@@ -2289,7 +2304,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                       }`}
                     >
                       {opt.id === 'ir' && <Satellite className="w-3 h-3" />}
-                      <span>{opt.label}</span>
+                      <span>{opt.id === 'fog' && currentTempF != null && currentTempF <= 32.5 ? 'Fz Fog' : opt.label}</span>
                     </button>
                   );
                 })}

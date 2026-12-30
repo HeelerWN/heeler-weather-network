@@ -902,6 +902,12 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'Freezing drizzle falls as fine mist-sized droplets from shallow low clouds that glaze bridges and overpasses with thin black ice even when radar looks nearly clear; freezing rain falls as heavier drops that rapidly coat power lines and tree limbs in heavy ice.',
   },
   {
+    term: 'Freezing Fog (Rime Frost & Bridge Icing)',
+    tag: 'Winter',
+    definition:
+      'Fog composed of supercooled liquid water droplets suspended in sub-freezing air (≤ 32°F). When those droplets touch cold elevated bridges, overpasses, road signs, or trees, they freeze instantly into feathery white rime frost or thin slick glaze — even with zero radar returns. Heeler forecasts Freezing Fog directly from 3 km HRRR & 2.5 km NBM surface visibility, live METAR FZFG reports, GOES-19 Band 13−7 satellite fog, and 1 km USGS valley cold-air drainage.',
+  },
+  {
     term: 'Freezing Rain vs. Sleet',
     tag: 'Winter',
     definition:

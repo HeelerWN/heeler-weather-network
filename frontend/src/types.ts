@@ -90,6 +90,9 @@ export interface CurrentConditions {
   pressure_inhg?: number | null;
   pressure_hpa?: number | null;
   pressure_trend?: 'Rising' | 'Falling' | 'Steady' | string | null;
+  visibility_mi?: number | null;
+  freezing_fog_pct?: number | null;
+  freezing_fog_label?: string | null;
 }
 
 export interface DailyForecast {
@@ -116,6 +119,9 @@ export interface DailyForecast {
   pressure_trend?: 'Rising' | 'Falling' | 'Steady' | string | null;
   precip_intensity?: 'Light' | 'Moderate' | 'Heavy' | 'Severe' | string | null;
   precip_arrival?: string | null;
+  freezing_fog_pct?: number | null;
+  freezing_fog_label?: string | null;
+  min_visibility_mi?: number | null;
 }
 
 export interface PrecipOutlook {
@@ -147,6 +153,8 @@ export interface HourlyForecast {
   sunrise_time?: string | null;
   sunset_time?: string | null;
   pressure_inhg?: number | null;
+  visibility_mi?: number | null;
+  freezing_fog_pct?: number | null;
 }
 
 export interface SevereSummaryCard {
@@ -264,6 +272,11 @@ export interface PrecipPoint {
   refs_apcp2_pct?: number | null;
   refs_asnow1_pct?: number | null;
   refs_asnow3_pct?: number | null;
+  freezing_fog_pct?: number | null;
+  min_visibility_mi?: number | null;
+  freezing_fog_window?: string | null;
+  live_fzfg_active?: boolean | null;
+  live_visibility_mi?: number | null;
 }
 
 export interface PrecipMapResponse {
@@ -275,6 +288,8 @@ export interface PrecipMapResponse {
   max_most_likely_in: number;
   max_worst_case_in: number;
   refs_3km?: RefsPrecipSummary | null;
+  max_freezing_fog_pct?: number | null;
+  min_visibility_mi?: number | null;
 }
 
 export interface SeverePoint {

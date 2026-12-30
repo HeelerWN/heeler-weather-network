@@ -1526,6 +1526,21 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                         }
                     }
                 }
+                // Pre-warm zero-quota Freezing Fog & Surface Visibility maps (`1d` & `3d`) outside the Open-Meteo
+                // cooldown gate so users get instant cached responses backed by live HRRR/NBM/METAR/GOES data.
+                for tf_fz in ["1d", "3d"] {
+                    let key_fz = format!("precip:v2:{}:fzfg:false:{}", tf_fz, dp);
+                    if let Ok(p_fz) = build_precip_response(&state, tf_fz, "fzfg", false).await {
+                        let ttl_fz = if p_fz.meta.source_mode == "heeler_ai"
+                            && p_fz.meta.models_used.iter().any(|m| m.contains("HRRR") || m.contains("NBM"))
+                        {
+                            600
+                        } else {
+                            180
+                        };
+                        state.cache.set(&key_fz, &p_fz, ttl_fz);
+                    }
+                }
                 if tick_count == 0 {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
@@ -2194,6 +2209,60 @@ fn apply_live_obs_overlay(
         let r_inhg = (p_inhg * 100.0).round() / 100.0;
         resp.current.pressure_inhg = Some(r_inhg);
         resp.current.pressure_hpa = Some((r_inhg * 33.8638866667 * 10.0).round() / 10.0);
+    }
+    if let Some(vis) = obs.visibility_mi.filter(|v| v.is_finite() && (0.0..=20.0).contains(v)) {
+        resp.current.visibility_mi = Some((vis * 100.0).round() / 100.0);
+    }
+    if obs.freezing_fog && live_temp_f <= 34.0 {
+        resp.current.condition = "Freezing Fog".into();
+        let live_pct = resp.current.freezing_fog_pct.unwrap_or(0).max(90);
+        resp.current.freezing_fog_pct = Some(live_pct);
+        resp.current.freezing_fog_label = Some("Freezing Fog Reported".into());
+        let sync_day_fz = |day: &mut models::DailyForecast| {
+            day.freezing_fog_pct = Some(day.freezing_fog_pct.unwrap_or(0).max(live_pct));
+            day.freezing_fog_label = Some("Freezing Fog Reported".into());
+            if let Some(v) = resp.current.visibility_mi {
+                day.min_visibility_mi = Some(day.min_visibility_mi.map(|cur| cur.min(v)).unwrap_or(v));
+            }
+        };
+        sync_day_fz(&mut resp.today);
+        if let Some(first_day) = resp.weekly.first_mut() {
+            if first_day.date == resp.today.date {
+                sync_day_fz(first_day);
+            }
+        }
+    } else if live_temp_f > 33.5 || obs.visibility_mi.map(|v| v >= 5.0).unwrap_or(false) {
+        resp.current.freezing_fog_pct = None;
+        resp.current.freezing_fog_label = None;
+        if resp.current.condition.eq_ignore_ascii_case("Freezing Fog") {
+            if live_temp_f > 33.5 && obs.visibility_mi.map(|v| v <= 1.0).unwrap_or(false) {
+                resp.current.condition = "Fog".into();
+            } else {
+                resp.current.condition = resp
+                    .hourly
+                    .iter()
+                    .find(|h| !h.condition.eq_ignore_ascii_case("Freezing Fog"))
+                    .map(|h| h.condition.clone())
+                    .unwrap_or_else(|| "Clear".into());
+            }
+        }
+    } else if resp.current.freezing_fog_label.as_deref() == Some("Freezing Fog Reported") {
+        let fallback_pct = resp
+            .hourly
+            .first()
+            .and_then(|h| h.freezing_fog_pct)
+            .filter(|&p| p >= 15);
+        resp.current.freezing_fog_pct = fallback_pct;
+        resp.current.freezing_fog_label = fallback_pct
+            .and_then(|p| services::ensemble::freezing_fog_tier_label(p, false));
+        if fallback_pct.unwrap_or(0) < 55 && resp.current.condition.eq_ignore_ascii_case("Freezing Fog") {
+            resp.current.condition = resp
+                .hourly
+                .iter()
+                .find(|h| !h.condition.eq_ignore_ascii_case("Freezing Fog"))
+                .map(|h| h.condition.clone())
+                .unwrap_or_else(|| "Mostly Cloudy".into());
+        }
     }
 
     // Keep Today's High/Low anchored to live observed temperature so bounds never contradict outside reality.
@@ -3449,6 +3518,9 @@ fn reconcile_home_forecast(resp: &mut HomeResponse) {
             first_day.icon = resp.today.icon.clone();
             first_day.precip_intensity = resp.today.precip_intensity.clone();
             first_day.precip_arrival = resp.today.precip_arrival.clone();
+            first_day.freezing_fog_pct = resp.today.freezing_fog_pct;
+            first_day.freezing_fog_label = resp.today.freezing_fog_label.clone();
+            first_day.min_visibility_mi = resp.today.min_visibility_mi;
         }
     }
     // Populate tomorrow's (weekly[1]) arrival time & intensity from hourly if covered
@@ -4159,6 +4231,7 @@ async fn precip_handler(
         Some("snow") => "snow",
         Some("ice") => "ice",
         Some("sleet") => "sleet",
+        Some("fzfg") => "fzfg",
         _ => "all",
     };
 
@@ -4169,14 +4242,15 @@ async fn precip_handler(
         return (StatusCode::OK, Json(json!(cached)));
     }
 
-    // Stale-While-Revalidate (<12h): return instant cached map & deduplicate 1 background rebuild
+    // Stale-While-Revalidate: 30-min cap on live METAR-backed `fzfg`, 12h cap on synoptic QPF maps
+    let swr_cap_secs: i64 = if pt == "fzfg" { 1_800 } else { 43_200 };
     if !allow_simulate_down {
         if let Some((stale, age_s)) = state
             .cache
             .get_stale_with_age::<PrecipMapResponse>(&cache_key)
             .or_else(|| state.cache.get_latest_by_prefix_with_age::<PrecipMapResponse>(&prefix))
         {
-            if age_s < 43_200 {
+            if age_s < swr_cap_secs {
                 let should_spawn = state
                     .home_inflight
                     .lock()
@@ -4195,7 +4269,16 @@ async fn precip_handler(
                                 key: bg_key.clone(),
                             };
                             if let Ok(resp) = build_precip_response(&bg_state, &tf_s, &pt_s, false).await {
-                                bg_state.cache.set(&bg_key, &resp, 3600);
+                                let ttl_s = if pt_s == "fzfg" {
+                                    if resp.meta.source_mode == "heeler_ai" && resp.meta.models_used.iter().any(|m| m.contains("HRRR") || m.contains("NBM")) {
+                                        600
+                                    } else {
+                                        180
+                                    }
+                                } else {
+                                    3600
+                                };
+                                bg_state.cache.set(&bg_key, &resp, ttl_s);
                             }
                         });
                     } else if let Ok(mut s) = state.home_inflight.lock() {
@@ -4209,7 +4292,18 @@ async fn precip_handler(
 
     match build_precip_response(&state, tf, pt, allow_simulate_down).await {
         Ok(resp) => {
-            state.cache.set(&cache_key, &resp, 3600);
+            let ttl_s = if pt == "fzfg" {
+                if resp.meta.source_mode == "heeler_ai"
+                    && resp.meta.models_used.iter().any(|m| m.contains("HRRR") || m.contains("NBM"))
+                {
+                    600
+                } else {
+                    180
+                }
+            } else {
+                3600
+            };
+            state.cache.set(&cache_key, &resp, ttl_s);
             (StatusCode::OK, Json(json!(resp)))
         }
         Err(e) => {
@@ -4231,6 +4325,166 @@ async fn build_precip_response(
     pt: &str,
     simulate_ai_down: bool,
 ) -> anyhow::Result<PrecipMapResponse> {
+    if pt == "fzfg" {
+        let (points, max_fzfg_pct, min_vis_ar) = services::ensemble::compute_domain_spatial_freezing_fog(
+            &state.cache,
+            &state.cfg.data_dir,
+            tf,
+        );
+        let mut effective_cfg = state.cfg.clone();
+        if simulate_ai_down {
+            effective_cfg.force_nws_failover = true;
+        }
+        let mut ar_pts: Vec<&models::PrecipPoint> = points.iter().filter(|p| p.in_arkansas).collect();
+        ar_pts.sort_by(|a, b| {
+            b.freezing_fog_pct
+                .unwrap_or(0)
+                .cmp(&a.freezing_fog_pct.unwrap_or(0))
+                .then_with(|| {
+                    a.min_visibility_mi
+                        .unwrap_or(15.0)
+                        .partial_cmp(&b.min_visibility_mi.unwrap_or(15.0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        let mut picked: Vec<&models::PrecipPoint> = ar_pts.into_iter().take(6).collect();
+        for anchor in ["fayetteville-ar", "little-rock-ar", "jonesboro-ar", "texarkana-ar", "fort-smith-ar"] {
+            if picked.len() >= 10 {
+                break;
+            }
+            if let Some(p) = points.iter().find(|p| p.id == anchor) {
+                if !picked.iter().any(|x| x.id == p.id) {
+                    picked.push(p);
+                }
+            }
+        }
+        let top_pts: String = picked
+            .into_iter()
+            .map(|p| {
+                let win = p
+                    .freezing_fog_window
+                    .as_deref()
+                    .map(|w| format!(", window {}", w))
+                    .unwrap_or_default();
+                let live = if p.live_fzfg_active.unwrap_or(false) {
+                    " [LIVE METAR FZFG]"
+                } else {
+                    ""
+                };
+                format!(
+                    "{}, {}: {}% risk, min vis {}{}{}",
+                    p.name,
+                    p.state,
+                    p.freezing_fog_pct.unwrap_or(0),
+                    p.worst_case_label,
+                    win,
+                    live
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let goes_note = services::goes::get_cached_goes(&state.cache)
+            .and_then(|g| g.ai_satellite_note(34.80, -92.20))
+            .map(|n| format!(" Live GOES-19 satellite: {}", n))
+            .unwrap_or_default();
+        let tf_plain = match tf {
+            "3d" => "72 hours (3 days)",
+            "7d" => "72 hours (high-resolution visibility window)",
+            _ => "24 hours",
+        };
+        let min_vis_txt = min_vis_ar
+            .map(|v| if v >= 10.0 { "10+ miles".to_string() } else { format!("{:.2} miles", v) })
+            .unwrap_or_else(|| "10+ miles".to_string());
+        let fzfg_fallback = if max_fzfg_pct >= 20 {
+            format!(
+                "Across Arkansas over the next {}, freezing fog risk peaks near {}% with lowest modeled surface visibility near {}. Watch elevated bridges, overpasses, and river valleys for localized slick rime frost.",
+                tf_plain, max_fzfg_pct, min_vis_txt
+            )
+        } else {
+            format!(
+                "Across Arkansas over the next {}, freezing fog risk remains low (peak {}%, lowest visibility near {}), with no widespread rime-frost travel hazards indicated.",
+                tf_plain, max_fzfg_pct, min_vis_txt
+            )
+        };
+        let (ai_summary, ai_active, ai_model_used, source_mode, reason) =
+            match services::ai_analyst::synthesize_short_discussion(
+                &state.http,
+                &effective_cfg,
+                &format!("next {} freezing fog and surface visibility outlook", tf_plain),
+                &format!(
+                    "Window=next {}, Peak Arkansas Freezing Fog Risk={}%, Lowest Arkansas Surface Visibility={}. (Do NOT quote rain or snow inches; discuss ONLY freezing fog risk %, visibility in miles, timing, and bridge/valley slick spots.) Sample cities: {}{}",
+                    tf_plain, max_fzfg_pct, min_vis_txt, top_pts, goes_note
+                ),
+            )
+            .await
+            {
+                Ok((txt, used_model)) => {
+                    if services::ai_analyst::verify_grounded_fzfg_prose(&txt, max_fzfg_pct, min_vis_ar) {
+                        (txt, true, Some(used_model), "heeler_ai".to_string(), None)
+                    } else {
+                        (
+                            fzfg_fallback,
+                            false,
+                            None,
+                            "nws_failover".to_string(),
+                            Some("AI freezing fog summary failed grounding check; showing verified visibility guidance.".to_string()),
+                        )
+                    }
+                }
+                Err(e) => (
+                    fzfg_fallback,
+                    false,
+                    None,
+                    "nws_failover".to_string(),
+                    Some(format!("AI summary unavailable ({}); showing deterministic visibility guidance.", e)),
+                ),
+            };
+        return Ok(PrecipMapResponse {
+            timeframe: tf.into(),
+            precip_type: pt.into(),
+            meta: FailoverMeta {
+                source_mode,
+                ai_active,
+                ai_model: ai_model_used,
+                fallback_reason: reason,
+                generated_at: Utc::now().to_rfc3339(),
+                models_used: {
+                    let mut m = Vec::new();
+                    if services::s3_nwp::get_cached_hrrr_s3(&state.cache).is_some() {
+                        m.push("NOAA HRRR 3km VIS:surface".into());
+                    }
+                    if services::s3_nwp::get_cached_nbm_s3(&state.cache).is_some() {
+                        m.push("NOAA NBM v5.1 2.5km VIS & P(<1mi)".into());
+                    }
+                    if state
+                        .cache
+                        .get_fresh::<Vec<services::nws::DomainStationObs>>("domain_obs_mesh:v1")
+                        .or_else(|| {
+                            state
+                                .cache
+                                .get_stale::<Vec<services::nws::DomainStationObs>>("domain_obs_mesh:v1")
+                        })
+                        .is_some()
+                    {
+                        m.push("IEM/NWS Live Airport Visibility Mesh".into());
+                    }
+                    if services::goes::get_cached_goes(&state.cache).is_some() {
+                        m.push("GOES-19 2km Fog/Stratus".into());
+                    }
+                    m.push("USGS 1km Valley Drainage DEM".into());
+                    m
+                },
+            },
+            ai_summary,
+            points,
+            max_most_likely_in: 0.0,
+            max_worst_case_in: 0.0,
+            refs_3km: None,
+            max_freezing_fog_pct: Some(max_fzfg_pct),
+            min_visibility_mi: min_vis_ar,
+        });
+    }
+
     let ((mut points, max_likely, max_worst), used_nws_qpf) = match services::ensemble::fetch_domain_spatial_precip(
         &state.http,
         &state.cache,
@@ -4516,6 +4770,8 @@ async fn build_precip_response(
         max_most_likely_in: max_likely,
         max_worst_case_in: max_worst,
         refs_3km: refs_precip_summary,
+        max_freezing_fog_pct: None,
+        min_visibility_mi: None,
     })
 }
 
@@ -10292,6 +10548,9 @@ mod tests {
                 pressure_inhg: Some(30.12),
                 pressure_hpa: Some(1020.0),
                 pressure_trend: Some("Steady".into()),
+                visibility_mi: None,
+                freezing_fog_pct: None,
+                freezing_fog_label: None,
             },
             today: models::DailyForecast {
                 date: "2026-12-14".into(),
@@ -10317,6 +10576,9 @@ mod tests {
                 pressure_trend: Some("Steady".into()),
                 precip_intensity: None,
                 precip_arrival: None,
+                freezing_fog_pct: None,
+                freezing_fog_label: None,
+                min_visibility_mi: None,
             },
             severe_summary: models::SevereSummaryCard {
                 tornado_prob_pct: 0,
@@ -10359,6 +10621,7 @@ mod tests {
             description: Some("Clear".into()),
             observed_at: Some("2026-12-15T04:15:00Z".into()),
             pressure_inhg: Some(29.62),
+            ..Default::default()
         };
         apply_live_obs_overlay(&mut home, &newer, None);
         assert_eq!(home.current.temp_f, 32.0);
@@ -10378,6 +10641,7 @@ mod tests {
             description: Some("Clear".into()),
             observed_at: Some("2026-12-15T03:00:00Z".into()),
             pressure_inhg: Some(30.05),
+            ..Default::default()
         };
         apply_live_obs_overlay(&mut home, &older, None);
         assert_eq!(home.current.temp_f, 32.0);
@@ -10479,6 +10743,7 @@ mod tests {
             description: Some("Clear".into()),
             observed_at: Some(iso.into()),
             pressure_inhg: Some(30.05),
+            ..Default::default()
         };
 
         // Previous healthy mesh had fresh AR airports (10 min old) + 1 stale 90-min-old station
@@ -10578,6 +10843,7 @@ mod tests {
                     description: Some("Partly Cloudy".into()),
                     observed_at: Some("2026-07-15T19:53:00Z".into()),
                     pressure_inhg: Some(29.92),
+                    ..Default::default()
                 },
                 kind: StationKind::FaaAsos,
             },
@@ -10594,6 +10860,7 @@ mod tests {
                     description: Some("Partly Cloudy".into()),
                     observed_at: Some("2026-07-15T19:55:00Z".into()),
                     pressure_inhg: Some(29.94),
+                    ..Default::default()
                 },
                 kind: StationKind::FaaAsos,
             },
@@ -10612,6 +10879,7 @@ mod tests {
                 description: None,
                 observed_at: Some(ts.into()),
                 pressure_inhg: None,
+                ..Default::default()
             },
             kind: StationKind::CitizenCwop,
         };
@@ -10655,6 +10923,7 @@ mod tests {
                     description: Some("Clear".into()),
                     observed_at: Some("2026-12-16T01:53:00Z".into()),
                     pressure_inhg: Some(30.15),
+                    ..Default::default()
                 },
                 kind: StationKind::FaaAsos,
             },
@@ -10671,6 +10940,7 @@ mod tests {
                     description: Some("Clear".into()),
                     observed_at: Some("2026-12-16T01:55:00Z".into()),
                     pressure_inhg: Some(30.17),
+                    ..Default::default()
                 },
                 kind: StationKind::FaaAsos,
             },
@@ -10730,6 +11000,7 @@ mod tests {
                     description: Some("Clear".into()),
                     observed_at: Some("2026-12-16T01:53:00Z".into()),
                     pressure_inhg: Some(30.10),
+                    ..Default::default()
                 },
                 kind: StationKind::FaaAsos,
             },
@@ -10746,6 +11017,7 @@ mod tests {
                     description: Some("Clear".into()),
                     observed_at: Some("2026-12-16T01:55:00Z".into()),
                     pressure_inhg: Some(30.14),
+                    ..Default::default()
                 },
                 kind: StationKind::FaaAsos,
             },
@@ -10762,6 +11034,7 @@ mod tests {
                     description: None,
                     observed_at: Some("2026-12-16T01:48:00Z".into()),
                     pressure_inhg: Some(28.10), // Uncalibrated backyard barometer must NOT contaminate FAA pressure!
+                    ..Default::default()
                 },
                 kind: StationKind::CitizenCwop,
             },
@@ -10778,6 +11051,7 @@ mod tests {
                     description: None,
                     observed_at: Some("2026-12-16T01:45:00Z".into()),
                     pressure_inhg: None,
+                    ..Default::default()
                 },
                 kind: StationKind::CitizenCwop,
             },
@@ -10841,6 +11115,9 @@ mod tests {
                 pressure_inhg: None,
                 pressure_hpa: None,
                 pressure_trend: None,
+                visibility_mi: None,
+                freezing_fog_pct: None,
+                freezing_fog_label: None,
             },
             today: models::DailyForecast {
                 date: "2026-12-16".into(),
@@ -10866,6 +11143,9 @@ mod tests {
                 pressure_trend: None,
                 precip_intensity: None,
                 precip_arrival: None,
+                freezing_fog_pct: None,
+                freezing_fog_label: None,
+                min_visibility_mi: None,
             },
             hourly: (0..12)
                 .map(|h| models::HourlyForecast {
@@ -10887,6 +11167,8 @@ mod tests {
                     sunrise_time: None,
                     sunset_time: None,
                     pressure_inhg: None,
+                    visibility_mi: None,
+                    freezing_fog_pct: None,
                 })
                 .collect(),
             weekly: vec![],
@@ -11128,6 +11410,9 @@ mod tests {
             pressure_trend: None,
             precip_intensity: None,
             precip_arrival: None,
+            freezing_fog_pct: None,
+            freezing_fog_label: None,
+            min_visibility_mi: None,
         };
         let hourly = (0..6)
             .map(|h| models::HourlyForecast {
@@ -11149,6 +11434,8 @@ mod tests {
                 sunrise_time: None,
                 sunset_time: None,
                 pressure_inhg: None,
+                visibility_mi: None,
+                freezing_fog_pct: None,
             })
             .collect();
         HomeResponse {
@@ -11183,6 +11470,9 @@ mod tests {
                 pressure_inhg: None,
                 pressure_hpa: None,
                 pressure_trend: None,
+                visibility_mi: None,
+                freezing_fog_pct: None,
+                freezing_fog_label: None,
             },
             today: today.clone(),
             hourly,
@@ -11242,6 +11532,8 @@ mod tests {
             sunrise_time: None,
             sunset_time: None,
             pressure_inhg: None,
+            visibility_mi: None,
+            freezing_fog_pct: None,
         };
         // 1. Evening rain arrival with taper overnight (and non-thunder "Severe" clamped to "Heavy")
         resp.hourly = vec![

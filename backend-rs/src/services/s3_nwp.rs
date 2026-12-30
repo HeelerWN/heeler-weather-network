@@ -114,6 +114,14 @@ pub struct NbmCityDay {
     pub ptype_sleet_pct: u8,
     pub tstm_max_pct: u8,
     pub gust_max_mph: u16,
+    #[serde(default)]
+    pub min_vis_mi: Option<f64>,
+    #[serde(default)]
+    pub vis_lt1_max_pct: u8,
+    #[serde(default)]
+    pub fzfg_min_vis_mi: Option<f64>,
+    #[serde(default)]
+    pub fzfg_vis_lt1_pct: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +192,10 @@ pub struct NbmHourlyPoint {
     pub cloud_pct: Option<f64>,
     pub pop_pct: Option<f64>,
     pub qpf_in: Option<f64>,
+    #[serde(default)]
+    pub vis_mi: Option<f64>,
+    #[serde(default)]
+    pub vis_lt1_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,6 +299,10 @@ pub struct HrrrCityMetrics {
     pub snow_depth_in: f64,
     #[serde(default)]
     pub soil_moisture_pct: Option<f64>,
+    #[serde(default)]
+    pub min_vis_mi: Option<f64>,
+    #[serde(default)]
+    pub min_fzfg_vis_mi: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -331,6 +347,8 @@ pub struct HrrrHourlyPoint {
     pub cloud_pct: Option<f64>,
     pub qpf_in: Option<f64>,
     pub pres_hpa: f64,
+    #[serde(default)]
+    pub vis_mi: Option<f64>,
     pub winter_ptype: String,
 }
 

@@ -175,6 +175,8 @@ def select_hrrr_records(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, An
                 wanted["apcp"] = ec
         elif v == "PRES" and lvl == "surface":
             wanted.setdefault("pres", e)
+        elif v == "VIS" and lvl == "surface":
+            wanted.setdefault("vis", e)
         elif v == "SNOD" and lvl == "surface":
             wanted.setdefault("snod", e)
         elif v == "MSTAV" and "underground" in lvl:
@@ -358,6 +360,8 @@ def main() -> None:
         has_sleet = False
         has_frzr = False
         has_rain = False
+        min_vis_mi: Optional[float] = None
+        min_fzfg_vis_mi: Optional[float] = None
         init_snod_in = 0.0
         init_soil_pct: Optional[float] = None
         first_fh = sorted(grid_vals.keys())[0]
@@ -396,6 +400,32 @@ def main() -> None:
                 has_frzr = True
             if _g("crain") >= 0.5:
                 has_rain = True
+
+            # Track surface visibility & strictly coincident sub-freezing non-precipitating visibility
+            if valid_utc >= min_active_utc and "vis" in fm:
+                v_raw = float(fm["vis"][hi])
+                if math.isfinite(v_raw) and v_raw >= 0.0:
+                    v_mi = min(max(v_raw / 1609.344, 0.0), 15.0)
+                    min_vis_mi = v_mi if min_vis_mi is None else min(min_vis_mi, v_mi)
+                    t2_k_v = float(fm["tmp2m"][hi]) if "tmp2m" in fm else float("nan")
+                    apcp_span_v = max(1, int(fh_apcp_span.get(fh, 1)))
+                    qpf_1h_v = (
+                        max(0.0, float(fm["apcp"][hi])) / (25.4 * apcp_span_v)
+                        if "apcp" in fm and math.isfinite(float(fm["apcp"][hi]))
+                        else 0.0
+                    )
+                    any_ptype_v = (
+                        _g("cfrzr") >= 0.5
+                        or _g("cicep") >= 0.5
+                        or _g("csnow") >= 0.5
+                        or _g("crain") >= 0.5
+                    )
+                    if math.isfinite(t2_k_v):
+                        t2_f_v = (t2_k_v - 273.15) * 9.0 / 5.0 + 32.0
+                        if t2_f_v <= 33.5 and qpf_1h_v < 0.025 and not any_ptype_v:
+                            min_fzfg_vis_mi = (
+                                v_mi if min_fzfg_vis_mi is None else min(min_fzfg_vis_mi, v_mi)
+                            )
 
             if not in_spc_day1:
                 continue
@@ -528,6 +558,8 @@ def main() -> None:
             "winter_ptype": winter_ptype,
             "snow_depth_in": round(init_snod_in, 2),
             "soil_moisture_pct": round(init_soil_pct, 1) if init_soil_pct is not None else None,
+            "min_vis_mi": round(min_vis_mi, 2) if min_vis_mi is not None else None,
+            "min_fzfg_vis_mi": round(min_fzfg_vis_mi, 2) if min_fzfg_vis_mi is not None else None,
         }
 
         # Build 3 km hourly surface timeline (TMP/DPT/WIND/WDIR/CLOUD/QPF/PRES) interpolated onto 1h CT grid
@@ -548,6 +580,11 @@ def main() -> None:
             apcp_span = max(1, int(fh_apcp_span.get(fh, 1)))
             qpf = (max(0.0, float(fm["apcp"][hi])) / (25.4 * apcp_span)) if "apcp" in fm and math.isfinite(float(fm["apcp"][hi])) else 0.0
             pres = float(fm["pres"][hi]) / 100.0 if "pres" in fm and math.isfinite(float(fm["pres"][hi])) else 1013.2
+            vis_mi_step: Optional[float] = None
+            if "vis" in fm:
+                vv = float(fm["vis"][hi])
+                if math.isfinite(vv) and vv >= 0.0:
+                    vis_mi_step = min(max(vv / 1609.344, 0.0), 15.0)
             step_ptype = (
                 "Freezing Rain" if ("cfrzr" in fm and float(fm["cfrzr"][hi]) >= 0.5) else
                 "Sleet" if ("cicep" in fm and float(fm["cicep"][hi]) >= 0.5) else
@@ -564,6 +601,7 @@ def main() -> None:
                 "cloud_pct": max(0.0, min(100.0, cld)),
                 "qpf_in": qpf,
                 "pres_hpa": pres,
+                "vis_mi": vis_mi_step,
                 "winter_ptype": step_ptype,
             }
         avail = sorted(fh_pts.keys())
@@ -580,6 +618,11 @@ def main() -> None:
                     frac = (h_step - lo_fh) / max(1, hi_fh - lo_fh)
                 u_i = p0["u10"] + (p1["u10"] - p0["u10"]) * frac
                 v_i = p0["v10"] + (p1["v10"] - p0["v10"]) * frac
+                vis0, vis1 = p0.get("vis_mi"), p1.get("vis_mi")
+                if vis0 is not None and vis1 is not None:
+                    vis_i = vis0 + (vis1 - vis0) * frac
+                else:
+                    vis_i = vis0 if vis0 is not None else vis1
                 valid_ct = (cyc_dt + dt.timedelta(hours=h_step)).astimezone(CT)
                 h_list.append(
                     {
@@ -591,6 +634,7 @@ def main() -> None:
                         "cloud_pct": finite_or_none(p0["cloud_pct"] + (p1["cloud_pct"] - p0["cloud_pct"]) * frac, 0),
                         "qpf_in": finite_or_none(p0["qpf_in"] + (p1["qpf_in"] - p0["qpf_in"]) * frac, 3),
                         "pres_hpa": finite_or_none(p0["pres_hpa"] + (p1["pres_hpa"] - p0["pres_hpa"]) * frac, 1),
+                        "vis_mi": finite_or_none(vis_i, 2) if vis_i is not None else None,
                         "winter_ptype": p0["winter_ptype"] if frac < 0.5 else p1["winter_ptype"],
                     }
                 )
@@ -665,6 +709,8 @@ def main() -> None:
         r_mosh = np.zeros(g_sz, dtype=np.float32)
         r_cape03 = np.zeros(g_sz, dtype=np.float32)
         r_muli = np.full(g_sz, np.inf, dtype=np.float32)
+        r_min_vis = np.full(g_sz, np.inf, dtype=np.float32)
+        r_min_fzfg_vis = np.full(g_sz, np.inf, dtype=np.float32)
 
         for fh in r_fhs:
             fm = raster_vals[fh]
@@ -690,6 +736,26 @@ def main() -> None:
             ).astype(np.float32)
             if valid_utc >= min_active_utc:
                 r_ptype = np.maximum(r_ptype, step_pt)
+
+            vis_mi_r: Optional[np.ndarray] = None
+            if "vis" in fm:
+                v_arr = fm["vis"]
+                fin_v = np.isfinite(v_arr) & (v_arr >= 0.0)
+                vis_mi_r = np.where(fin_v, np.clip(v_arr / 1609.344, 0.0, 15.0), np.nan).astype(np.float32)
+                if valid_utc >= min_active_utc:
+                    r_min_vis = np.where(fin_v, np.minimum(r_min_vis, vis_mi_r), r_min_vis)
+                    if "tmp2m" in fm:
+                        tk_v = fm["tmp2m"]
+                        fin_tk_v = np.isfinite(tk_v)
+                        tf_v = np.where(fin_tk_v, (tk_v - 273.15) * 9.0 / 5.0 + 32.0, 99.0)
+                        apcp_span_v = max(1, int(fh_apcp_span.get(fh, 1)))
+                        qpf_v = (
+                            np.maximum(0.0, _ra("apcp")) / (25.4 * apcp_span_v)
+                            if "apcp" in fm
+                            else np.zeros(g_sz, dtype=np.float32)
+                        )
+                        fz_ok_r = fin_v & fin_tk_v & (tf_v <= 33.5) & (qpf_v < 0.025) & (step_pt < 0.5)
+                        r_min_fzfg_vis = np.where(fz_ok_r, np.minimum(r_min_fzfg_vis, vis_mi_r), r_min_fzfg_vis)
 
             if in_spc_day1_r:
                 mlc = np.maximum(0.0, _ra("mlcape"))
@@ -788,6 +854,8 @@ def main() -> None:
                 if "apcp" in fm:
                     apcp_span_r = max(1, int(fh_apcp_span.get(fh, 1)))
                     r_layers[f"h:{t_ct}:qpf_in"] = (np.maximum(0.0, _ra("apcp")) / (25.4 * apcp_span_r)).astype(np.float32)
+                if vis_mi_r is not None:
+                    r_layers[f"h:{t_ct}:vis_mi"] = vis_mi_r
                 r_layers[f"h:{t_ct}:ptype_code"] = step_pt
 
         r_srh01 = np.where(r_stp > 0.0, r_srh01_at_stp, r_srh01_coinc).astype(np.float32)
@@ -816,6 +884,8 @@ def main() -> None:
                 "snod_in": r_snod,
                 "soil_pct": r_soil,
                 "ptype_code": r_ptype,
+                "min_vis_mi": np.where(np.isfinite(r_min_vis), r_min_vis, np.nan).astype(np.float32),
+                "min_fzfg_vis_mi": np.where(np.isfinite(r_min_fzfg_vis), r_min_fzfg_vis, np.nan).astype(np.float32),
             }
         )
         try:

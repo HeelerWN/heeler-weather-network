@@ -676,7 +676,7 @@ pub async fn resolve_point_location(
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NwsObs {
     pub temp_f: Option<f64>,
     pub dewpoint_f: Option<f64>,
@@ -687,6 +687,85 @@ pub struct NwsObs {
     pub observed_at: Option<String>,
     #[serde(default)]
     pub pressure_inhg: Option<f64>,
+    #[serde(default)]
+    pub visibility_mi: Option<f64>,
+    #[serde(default)]
+    pub freezing_fog: bool,
+    #[serde(default)]
+    pub has_precip_or_obstruction: bool,
+}
+
+/// Extracts surface visibility (statute miles), live METAR Freezing Fog (`FZFG`) status, and
+/// active precipitation/non-fog obstruction status from an Iowa Mesonet (IEM) row while strictly
+/// excluding vicinity (`VC*`), shallow ground fog (`MIFG`), and active winter/liquid precipitation.
+fn parse_iem_vis_and_fzfg(row: &Value, temp_f: Option<f64>) -> (Option<f64>, bool, bool, Option<String>) {
+    let visibility_mi = row
+        .get("vsby")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && (0.0..=20.0).contains(v))
+        .map(|v| (v * 100.0).round() / 100.0);
+
+    let mut tokens: Vec<String> = Vec::new();
+    if let Some(arr) = row.get("wxcodes").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                for tok in s.split_whitespace() {
+                    tokens.push(tok.to_ascii_uppercase());
+                }
+            }
+        }
+    } else if let Some(s) = row.get("wxcodes").and_then(|v| v.as_str()) {
+        for tok in s.split_whitespace() {
+            tokens.push(tok.to_ascii_uppercase());
+        }
+    }
+
+    let has_active_precip = tokens.iter().any(|t| {
+        !t.starts_with("VC")
+            && (t.contains("RA")
+                || t.contains("SN")
+                || t.contains("PL")
+                || t.contains("DZ")
+                || t.contains("GR")
+                || t.contains("GS")
+                || t.contains("SG")
+                || t.contains("IC")
+                || t.contains("UP")
+                || t.contains("TS"))
+    });
+    let has_non_fog_obstruction = tokens.iter().any(|t| {
+        t.contains("FU")
+            || t.contains("HZ")
+            || t.contains("DU")
+            || t.contains("SA")
+            || t.contains("VA")
+            || t.contains("PY")
+            || t.contains("BLSN")
+            || t.contains("BLDU")
+            || t == "BR"
+    });
+    let has_precip_or_obstruction = has_active_precip || has_non_fog_obstruction;
+    let has_explicit_fzfg = tokens.iter().any(|t| !t.starts_with("VC") && t.contains("FZFG"));
+    let has_fg = tokens
+        .iter()
+        .any(|t| !t.starts_with("VC") && t != "MIFG" && (t == "FG" || t == "BCFG" || t == "PRFG" || t == "FZFG"));
+    let subfreezing = temp_f.map(|t| t <= 32.5).unwrap_or(false);
+    let temp_fzfg_sane = temp_f.map(|t| t <= 34.0).unwrap_or(true);
+    let freezing_fog = (has_explicit_fzfg && temp_fzfg_sane && !has_active_precip)
+        || (has_fg
+            && !has_active_precip
+            && subfreezing
+            && visibility_mi.map(|v| v <= 1.0).unwrap_or(false));
+    let wx_desc = if has_active_precip {
+        None
+    } else if freezing_fog {
+        Some("Freezing Fog".to_string())
+    } else if has_fg && visibility_mi.map(|v| v <= 1.0).unwrap_or(false) {
+        Some("Fog".to_string())
+    } else {
+        None
+    };
+    (visibility_mi, freezing_fog, has_precip_or_obstruction, wx_desc)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1225,15 +1304,20 @@ pub fn parse_iem_current_obs(val: &Value) -> Option<NwsObs> {
         return None;
     }
 
+    let (visibility_mi, freezing_fog, has_precip_or_obstruction, wx_desc) = parse_iem_vis_and_fzfg(row, temp_f);
+
     Some(NwsObs {
         temp_f,
         dewpoint_f,
         humidity_pct,
         wind_mph,
         wind_dir,
-        description: sky,
+        description: wx_desc.or(sky),
         observed_at,
         pressure_inhg,
+        visibility_mi,
+        freezing_fog,
+        has_precip_or_obstruction,
     })
 }
 
@@ -1298,22 +1382,96 @@ fn parse_nws_obs_properties(props: &Value) -> NwsObs {
         (Some(t), Some(d)) => Some(d.min(t)),
         (_, d) => d,
     };
+    let visibility_mi = props
+        .pointer("/visibility/value")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|m| ((m / 1609.344).clamp(0.0, 20.0) * 100.0).round() / 100.0);
+    let raw_desc = props
+        .get("textDescription")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let desc_lc = raw_desc.as_deref().unwrap_or("").to_ascii_lowercase();
+    let pw_arr = props.get("presentWeather").and_then(|v| v.as_array());
+    let has_pw_precip = desc_lc.contains("snow")
+        || desc_lc.contains("rain")
+        || desc_lc.contains("sleet")
+        || desc_lc.contains("drizzle")
+        || desc_lc.contains("thunder")
+        || desc_lc.contains("ice pellet")
+        || pw_arr
+            .map(|arr| {
+                arr.iter().any(|w| {
+                    let wx = w.get("weather").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+                    let raw_s = w.get("rawString").and_then(|x| x.as_str()).unwrap_or("").to_ascii_uppercase();
+                    !raw_s.starts_with("VC")
+                        && (wx.contains("rain")
+                            || wx.contains("snow")
+                            || wx.contains("sleet")
+                            || wx.contains("drizzle")
+                            || wx.contains("hail")
+                            || wx.contains("ice_pellets")
+                            || wx.contains("thunder"))
+                })
+            })
+            .unwrap_or(false);
+    let has_pw_obstruction = desc_lc.contains("smoke")
+        || desc_lc.contains("haze")
+        || desc_lc.contains("dust")
+        || desc_lc.contains("mist")
+        || pw_arr
+            .map(|arr| {
+                arr.iter().any(|w| {
+                    let wx = w.get("weather").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+                    wx.contains("smoke") || wx.contains("haze") || wx.contains("dust") || wx.contains("mist")
+                })
+            })
+            .unwrap_or(false);
+    let pw_fzfg = pw_arr
+        .map(|arr| {
+            arr.iter().any(|w| {
+                let raw_s = w.get("rawString").and_then(|x| x.as_str()).unwrap_or("").to_ascii_uppercase();
+                let wx = w.get("weather").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+                let md = w.get("modifier").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+                let prox = w.get("proximity").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+                !raw_s.starts_with("VC")
+                    && !prox.contains("vicinity")
+                    && (raw_s.contains("FZFG") || (wx == "fog" && md == "freezing"))
+            })
+        })
+        .unwrap_or(false);
+    let in_vicinity = desc_lc.contains("vicinity");
+    let temp_fzfg_sane = tf.map(|t| t <= 34.0).unwrap_or(true);
+    let freezing_fog = !has_pw_precip
+        && temp_fzfg_sane
+        && (pw_fzfg
+            || (!in_vicinity && desc_lc.contains("freezing fog"))
+            || (!in_vicinity
+                && desc_lc.contains("fog")
+                && !desc_lc.contains("shallow")
+                && tf.map(|t| t <= 32.5).unwrap_or(false)
+                && visibility_mi.map(|v| v <= 1.0).unwrap_or(false)));
+    let description = if freezing_fog {
+        Some("Freezing Fog".to_string())
+    } else {
+        raw_desc
+    };
     NwsObs {
         temp_f: tf,
         dewpoint_f: df,
         humidity_pct: rh,
         wind_mph,
         wind_dir: wind_deg.map(degrees_to_cardinal),
-        description: props
-            .get("textDescription")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string()),
+        description,
         observed_at: props
             .get("timestamp")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
         pressure_inhg,
+        visibility_mi,
+        freezing_fog,
+        has_precip_or_obstruction: has_pw_precip || has_pw_obstruction,
     }
 }
 
@@ -1566,6 +1724,8 @@ pub fn parse_iem_network_mesh(val: &Value, now_ts: i64, max_age_secs: i64) -> Ve
             })
             .map(|v| (v * 100.0).round() / 100.0);
 
+        let (visibility_mi, freezing_fog, has_precip_or_obstruction, wx_desc) = parse_iem_vis_and_fzfg(row, Some(temp_f));
+
         out.push(DomainStationObs {
             station_id,
             lat,
@@ -1576,9 +1736,12 @@ pub fn parse_iem_network_mesh(val: &Value, now_ts: i64, max_age_secs: i64) -> Ve
                 humidity_pct,
                 wind_mph,
                 wind_dir,
-                description,
+                description: wx_desc.or(description),
                 observed_at,
                 pressure_inhg,
+                visibility_mi,
+                freezing_fog,
+                has_precip_or_obstruction,
             },
             kind,
         });
@@ -2018,6 +2181,9 @@ pub fn parse_uscrn_subhourly_tail(
                 description: None,
                 observed_at: Some(iso),
                 pressure_inhg: None,
+                visibility_mi: None,
+                freezing_fog: false,
+                has_precip_or_obstruction: false,
             },
             kind: StationKind::GovResearch,
         });
@@ -2449,6 +2615,9 @@ pub fn parse_local_hub_observation(v: &Value) -> Option<NwsObs> {
         description: None,
         observed_at,
         pressure_inhg,
+        visibility_mi: None,
+        freezing_fog: false,
+        has_precip_or_obstruction: false,
     })
 }
 
@@ -3225,17 +3394,63 @@ pub fn synthesize_spatial_obs_with_topo(
         nearest_faa.and_then(|(_, s)| s.obs.pressure_inhg)
     };
 
+    let closest_faa_vis_entry = faa_ranked
+        .iter()
+        .find(|(dist, s)| *dist <= 25.0 && s.obs.visibility_mi.is_some());
+    let local_clear_airport = closest_faa_vis_entry
+        .map(|(dist, s)| *dist <= 10.0 && !s.obs.freezing_fog && s.obs.visibility_mi.unwrap_or(0.0) >= 5.0)
+        .unwrap_or(false);
+    let fzfg_faa_entry = if local_clear_airport {
+        None
+    } else {
+        faa_ranked
+            .iter()
+            .find(|(dist, s)| *dist <= 20.0 && s.obs.freezing_fog)
+    };
+    let nearest_faa_fzfg = fzfg_faa_entry.is_some() && final_temp <= 33.5;
+    let nearest_faa_vis = if nearest_faa_fzfg {
+        fzfg_faa_entry
+            .and_then(|(_, s)| s.obs.visibility_mi)
+            .or_else(|| closest_faa_vis_entry.and_then(|(_, s)| s.obs.visibility_mi))
+    } else {
+        closest_faa_vis_entry.and_then(|(_, s)| s.obs.visibility_mi)
+    };
+    let nearest_faa_obstr = closest_faa_vis_entry
+        .map(|(_, s)| s.obs.has_precip_or_obstruction)
+        .unwrap_or(false);
+
+    let raw_synth_desc = best_desc.or_else(|| nearest_faa.and_then(|(_, s)| s.obs.description.clone()));
+    let final_desc = if nearest_faa_fzfg {
+        Some("Freezing Fog".to_string())
+    } else if raw_synth_desc
+        .as_deref()
+        .map(|d| d.eq_ignore_ascii_case("Freezing Fog"))
+        .unwrap_or(false)
+    {
+        // Never leak "Freezing Fog" from a colder valley airport onto a warmer hilltop/urban town!
+        if nearest_faa_vis.map(|v| v <= 1.0).unwrap_or(false) {
+            Some("Fog".to_string())
+        } else {
+            None
+        }
+    } else {
+        raw_synth_desc
+    };
+
     let mut out_obs = NwsObs {
         temp_f: Some(final_temp),
         dewpoint_f: final_dew,
         humidity_pct: final_rh,
         wind_mph: final_wind,
         wind_dir: best_wind_dir.or_else(|| nearest_faa.and_then(|(_, s)| s.obs.wind_dir.clone())),
-        description: best_desc.or_else(|| nearest_faa.and_then(|(_, s)| s.obs.description.clone())),
+        description: final_desc,
         observed_at: newest_iso
             .or_else(|| nearest_faa.and_then(|(_, s)| s.obs.observed_at.clone()))
             .or_else(|| fallback_nearest.obs.observed_at.clone()),
         pressure_inhg: final_pressure,
+        visibility_mi: nearest_faa_vis,
+        freezing_fog: nearest_faa_fzfg,
+        has_precip_or_obstruction: nearest_faa_obstr,
     };
     let exclude_wind_st = if d_faa <= 15.0 {
         nearest_faa.map(|(_, s)| s.station_id.as_str())
@@ -3490,6 +3705,9 @@ pub async fn fetch_nws_failover_forecast(
             pressure_trend: None,
             precip_intensity: pint,
             precip_arrival: None,
+            freezing_fog_pct: None,
+            freezing_fog_label: None,
+            min_visibility_mi: None,
         });
     }
 
@@ -3567,6 +3785,8 @@ pub async fn fetch_nws_failover_forecast(
             sunrise_time,
             sunset_time,
             pressure_inhg: None,
+            visibility_mi: None,
+            freezing_fog_pct: None,
         });
     }
 
@@ -3615,7 +3835,8 @@ pub async fn fetch_nws_failover_forecast(
         uv_index: 0.0,
         observation_station: loc.asos_station.clone(),
         observed_at: obs
-            .and_then(|o| o.observed_at)
+            .as_ref()
+            .and_then(|o| o.observed_at.clone())
             .or_else(|| Some(Utc::now().to_rfc3339())),
         heat_risk_level: None,
         heat_risk_label: None,
@@ -3627,6 +3848,11 @@ pub async fn fetch_nws_failover_forecast(
         pressure_inhg: cur_pres_inhg,
         pressure_hpa: cur_pres_hpa,
         pressure_trend: None,
+        visibility_mi: obs.as_ref().and_then(|o| o.visibility_mi),
+        freezing_fog_pct: obs.as_ref().and_then(|o| o.freezing_fog.then_some(90)),
+        freezing_fog_label: obs
+            .as_ref()
+            .and_then(|o| o.freezing_fog.then_some("Freezing Fog Reported".to_string())),
     };
 
     let now_utc = Utc::now();
@@ -3658,6 +3884,9 @@ pub async fn fetch_nws_failover_forecast(
         pressure_trend: None,
         precip_intensity: None,
         precip_arrival: None,
+        freezing_fog_pct: None,
+        freezing_fog_label: None,
+        min_visibility_mi: None,
     });
 
     Ok((current, today, hourly, weekly, detailed_summary))
@@ -4178,6 +4407,11 @@ pub async fn fetch_nws_spatial_precip_backup(
             refs_apcp2_pct: None,
             refs_asnow1_pct: None,
             refs_asnow3_pct: None,
+            freezing_fog_pct: None,
+            min_visibility_mi: None,
+            freezing_fog_window: None,
+            live_fzfg_active: None,
+            live_visibility_mi: None,
         });
     }
 
@@ -4675,6 +4909,7 @@ mod alert_matching_tests {
                 description: Some("Clear".into()),
                 observed_at: Some(iso.clone()),
                 pressure_inhg: Some(30.05),
+                ..Default::default()
             },
         };
         let faa_mesh = vec![
@@ -4698,6 +4933,7 @@ mod alert_matching_tests {
                 description: None,
                 observed_at: Some(iso.clone()),
                 pressure_inhg: Some(30.046),
+                ..Default::default()
             },
         };
         assert!(qc_validate_citizen_obs_reason(&good, &faa_mesh, Some(42.0), now_ts).is_ok());
@@ -4706,5 +4942,39 @@ mod alert_matching_tests {
         let mut bad = good.clone();
         bad.obs.temp_f = Some(57.0);
         assert!(qc_validate_citizen_obs_reason(&bad, &faa_mesh, Some(42.0), now_ts).is_err());
+    }
+
+    #[test]
+    fn iem_fzfg_parser_rejects_vicinity_shallow_snow_and_warm_false_positives() {
+        // Real METAR FZFG at 29°F with 0.25 mi visibility -> freezing_fog=true, desc="Freezing Fog"
+        let real = serde_json::json!({"vsby": 0.25, "wxcodes": ["FZFG"]});
+        let (vis, fzfg, obstr, desc) = parse_iem_vis_and_fzfg(&real, Some(29.0));
+        assert_eq!(vis, Some(0.25));
+        assert!(fzfg);
+        assert!(!obstr);
+        assert_eq!(desc.as_deref(), Some("Freezing Fog"));
+
+        // Vicinity VCFZFG & shallow ground fog MIFG MUST NOT trigger live freezing_fog
+        let vic = serde_json::json!({"vsby": 6.0, "wxcodes": ["VCFZFG"]});
+        assert!(!parse_iem_vis_and_fzfg(&vic, Some(29.0)).1);
+        let shallow = serde_json::json!({"vsby": 4.0, "wxcodes": ["MIFG"]});
+        assert!(!parse_iem_vis_and_fzfg(&shallow, Some(29.0)).1);
+
+        // Active snowstorm + fog at 28°F MUST set has_precip_or_obstruction=true and freezing_fog=false
+        let snow_fg = serde_json::json!({"vsby": 0.5, "wxcodes": ["-SN", "FG"]});
+        let (_, fz_sn, ob_sn, desc_sn) = parse_iem_vis_and_fzfg(&snow_fg, Some(28.0));
+        assert!(!fz_sn);
+        assert!(ob_sn);
+        assert!(desc_sn.is_none());
+
+        // Smoke/haze obstruction at 30°F MUST flag has_precip_or_obstruction=true and freezing_fog=false
+        let smoke = serde_json::json!({"vsby": 1.5, "wxcodes": ["FU", "HZ"]});
+        let (_, fz_smk, ob_smk, _) = parse_iem_vis_and_fzfg(&smoke, Some(30.0));
+        assert!(!fz_smk);
+        assert!(ob_smk);
+
+        // Warm FZFG typo at 42°F MUST be rejected by temperature sanity guard
+        let warm = serde_json::json!({"vsby": 0.5, "wxcodes": ["FZFG"]});
+        assert!(!parse_iem_vis_and_fzfg(&warm, Some(42.0)).1);
     }
 }

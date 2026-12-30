@@ -50,6 +50,7 @@ interface Props {
   domainGeo: DomainGeoJson | null;
   onSelectPoint: (lat: number, lon: number) => void;
   onOpenSevereTab: () => void;
+  onOpenFreezingFogTab?: () => void;
   onOpenAlertsSignup?: () => void;
 }
 
@@ -229,6 +230,7 @@ function deriveCurrentHeroIcon(
   const isNight = nowMin < riseMin || nowMin >= setMin;
 
   if (c.includes('thunder') || c.includes('t-storm') || c.includes('storm') || c.includes('lightning')) return 'storm';
+  if (c.includes('freezing fog')) return 'fog';
   if (c.includes('freezing') || c.includes('ice') || c.includes('sleet')) return 'ice';
   if (c.includes('snow') || c.includes('flurr')) return 'snow';
   if (c.includes('rain') || c.includes('shower') || c.includes('drizzle')) return 'rain';
@@ -449,6 +451,7 @@ export function HomePage({
   domainGeo,
   onSelectPoint,
   onOpenSevereTab,
+  onOpenFreezingFogTab,
   onOpenAlertsSignup,
 }: Props) {
   const {
@@ -471,6 +474,7 @@ export function HomePage({
   const [showObsTip, setShowObsTip] = useState(false);
   const [showHeatTip, setShowHeatTip] = useState(false);
   const [showAqiTip, setShowAqiTip] = useState(false);
+  const [showFzfgTip, setShowFzfgTip] = useState(false);
   const [nowDate, setNowDate] = useState(() => new Date());
 
   const moonNow = useMemo(() => computeMoonBasic(nowDate), [nowDate]);
@@ -575,6 +579,20 @@ export function HomePage({
     (current.heat_risk_level != null && current.heat_risk_level >= 2) ||
     (current.wbgt_f != null && current.wbgt_f >= 80) ||
     hasActiveEhf;
+
+  const curFzPct = current.freezing_fog_pct ?? 0;
+  const dayFzPct = today.freezing_fog_pct ?? 0;
+  const peakFzfgPct = Math.max(curFzPct, dayFzPct);
+  const showFzfgPill = peakFzfgPct >= 20;
+  const fzfgLabelText =
+    (curFzPct >= dayFzPct ? current.freezing_fog_label : today.freezing_fog_label) ??
+    today.freezing_fog_label ??
+    current.freezing_fog_label ??
+    (peakFzfgPct >= 65 ? 'Dense Freezing Fog' : peakFzfgPct >= 40 ? 'Freezing Fog Likely' : 'Patchy Freezing Fog');
+  const fzfgMinVis =
+    today.min_visibility_mi != null && current.visibility_mi != null
+      ? Math.min(today.min_visibility_mi, current.visibility_mi)
+      : today.min_visibility_mi ?? current.visibility_mi ?? null;
 
   const heatRiskColor = (lv?: number | null) => {
     if (lv === 4) return '#d946ef';
@@ -776,9 +794,31 @@ export function HomePage({
                 </div>
               </div>
 
-              {(today.special_events.length > 0 || aqi || showHeatStressPill) && (
+              {(today.special_events.length > 0 || aqi || showHeatStressPill || showFzfgPill) && (
                 <div className="mt-4 space-y-2">
                   <div className="flex flex-wrap items-center gap-2">
+                    {showFzfgPill && (
+                      <button
+                        type="button"
+                        onClick={() => setShowFzfgTip((v) => !v)}
+                        title="Tap for Freezing Fog, visibility & icy bridge details"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-cyan-500/15 dark:bg-cyan-950/50 text-cyan-900 dark:text-cyan-200 border border-cyan-500/45 cursor-pointer"
+                      >
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{
+                            backgroundColor:
+                              peakFzfgPct >= 70 ? '#f43f5e' : peakFzfgPct >= 45 ? '#818cf8' : '#38bdf8',
+                          }}
+                        />
+                        {fzfgLabelText} {peakFzfgPct}%
+                        {fzfgMinVis != null && fzfgMinVis < 5 && (
+                          <span className="font-mono text-[10.5px] opacity-90">
+                            · Vis {fzfgMinVis < 1 ? fzfgMinVis.toFixed(2) : fzfgMinVis.toFixed(1)} mi
+                          </span>
+                        )}
+                      </button>
+                    )}
                     {showHeatStressPill && (
                       <button
                         type="button"
@@ -819,7 +859,9 @@ export function HomePage({
                         Air Quality {aqi.us_aqi} · {aqi.category}
                       </button>
                     )}
-                    {today.special_events.map((ev) => (
+                    {today.special_events
+                      .filter((ev) => !(showFzfgPill && /freezing fog/i.test(ev)))
+                      .map((ev) => (
                       <span
                         key={ev}
                         className="px-2.5 py-1 rounded-full text-xs font-medium bg-[#f3ece0] dark:bg-[#272a30] text-[#8a5520] dark:text-[#e2b472] border border-[#e5d8c3] dark:border-[#393d46]"
@@ -828,6 +870,28 @@ export function HomePage({
                       </span>
                     ))}
                   </div>
+                  {showFzfgTip && showFzfgPill && (
+                    <div className="max-w-md p-2.5 rounded-xl border border-cyan-500/40 bg-[#faf7f2] dark:bg-[#17191d] text-[11px] leading-relaxed text-[#4f4a42] dark:text-[#c7c2b8] space-y-1.5">
+                      <div>
+                        <strong className="text-[#1f1d1a] dark:text-[#f2efe8]">
+                          {fzfgLabelText} ({peakFzfgPct}%):
+                        </strong>{' '}
+                        Supercooled fog droplets can freeze on elevated bridges, overpasses, and river-valley roads even when radar is dry.
+                        {fzfgMinVis != null && fzfgMinVis < 10
+                          ? ` Lowest modeled/observed visibility near ${fzfgMinVis < 1 ? fzfgMinVis.toFixed(2) : fzfgMinVis.toFixed(1)} mi.`
+                          : ''}
+                      </div>
+                      {onOpenFreezingFogTab && (
+                        <button
+                          type="button"
+                          onClick={onOpenFreezingFogTab}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-700 dark:text-cyan-300 hover:underline cursor-pointer"
+                        >
+                          Open Statewide Freezing Fog &amp; Visibility Maps →
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {showHeatTip && showHeatStressPill && (
                     <div className="max-w-md p-2.5 rounded-xl border border-amber-500/35 bg-[#faf7f2] dark:bg-[#17191d] text-[11px] leading-relaxed text-[#4f4a42] dark:text-[#c7c2b8]">
                       <strong className="text-[#1f1d1a] dark:text-[#f2efe8]">HeatRisk, Direct-Sun WBGT &amp; Heatwave (EHF):</strong>{' '}
@@ -1317,6 +1381,26 @@ export function HomePage({
                     </>
                   )}
                 </div>
+                {h.freezing_fog_pct != null && h.freezing_fog_pct >= 20 ? (
+                  <div
+                    className="text-[10px] font-semibold leading-tight text-cyan-700 dark:text-cyan-300"
+                    title={`Freezing Fog Risk ${h.freezing_fog_pct}%${h.visibility_mi != null ? ` · Visibility ${h.visibility_mi < 1 ? h.visibility_mi.toFixed(2) : h.visibility_mi.toFixed(1)} mi` : ''}`}
+                  >
+                    <div>FZFG {h.freezing_fog_pct}%</div>
+                    {h.visibility_mi != null && h.visibility_mi < 5 && (
+                      <div className="text-[9.5px] opacity-90">
+                        Vis {h.visibility_mi < 1 ? h.visibility_mi.toFixed(2) : h.visibility_mi.toFixed(1)} mi
+                      </div>
+                    )}
+                  </div>
+                ) : h.visibility_mi != null && h.visibility_mi < 3.0 ? (
+                  <div
+                    className="text-[10px] font-semibold leading-tight text-indigo-600 dark:text-indigo-300 truncate"
+                    title={`Reduced surface visibility near ${h.visibility_mi < 1 ? h.visibility_mi.toFixed(2) : h.visibility_mi.toFixed(1)} miles`}
+                  >
+                    Vis {h.visibility_mi < 1 ? h.visibility_mi.toFixed(2) : h.visibility_mi.toFixed(1)} mi
+                  </div>
+                ) : null}
                 {h.pressure_inhg != null && (
                   <div
                     className="text-[10px] text-[#6d665b] dark:text-[#98938a] inline-flex items-center justify-center gap-0.5 tabular-nums"
@@ -1669,6 +1753,7 @@ export function HomePage({
             viewMode={viewMode}
             domainGeo={domainGeo}
             onSelectPoint={onSelectPoint}
+            currentTempF={current.temp_f}
           />
         </Suspense>
       </div>

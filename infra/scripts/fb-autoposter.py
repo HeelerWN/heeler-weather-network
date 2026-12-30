@@ -225,6 +225,10 @@ def sanitize_public_weather_text(text: str) -> str:
     t = re.sub(r"(?:/|\s)\bCIG\b\s*", " ", t, flags=re.IGNORECASE)
     t = re.sub(r"\bHSLC\b", "fast-moving low-instability storms", t)
     t = re.sub(r"\b(?:live\s+)?NEXRAD(?:\s+radar)?\b", "live radar", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bLIVE\s+METAR\s+FZFG\b", "live airport freezing fog", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bMETAR\s+FZFG\b", "airport freezing fog", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bFZFG\b", "freezing fog", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bMETARs?\b", "airport weather stations", t, flags=re.IGNORECASE)
     t = re.sub(r"\blive\s+live\b", "live", t, flags=re.IGNORECASE)
     t = re.sub(r"\s*\bHatched\b\s*", " ", t, flags=re.IGNORECASE)
     t = re.sub(r"\(\s*\)", "", t)
@@ -5202,6 +5206,32 @@ def build_morning_post() -> tuple[str, Path]:
         )
 
     lr_home = valid_hub_data.get("little-rock-ar") or next(iter(valid_hub_data.values()))
+    # Include direct 24-hour Arkansas Freezing Fog & Surface Visibility outlook when >= 30% chance or live freezing fog is observed
+    fzfg_fallback_bullet = ""
+    try:
+        fzfg_d = http_get_json(f"{API_BASE}/api/precip?timeframe=1d&precip_type=fzfg", 12)
+        fzfg_peak = int(fzfg_d.get("max_freezing_fog_pct") or 0)
+        fzfg_ar = [p for p in (fzfg_d.get("points") or []) if p.get("in_arkansas", True)]
+        fzfg_live = [str(p.get("name")) for p in fzfg_ar if p.get("live_fzfg_active") and p.get("name")]
+        fzfg_top = sorted(
+            [p for p in fzfg_ar if int(p.get("freezing_fog_pct") or 0) >= 30 or p.get("live_fzfg_active")],
+            key=lambda p: (1 if p.get("live_fzfg_active") else 0, int(p.get("freezing_fog_pct") or 0)),
+            reverse=True,
+        )
+        if fzfg_peak >= 30 or fzfg_live:
+            min_v = fzfg_d.get("min_visibility_mi")
+            vis_s = f", lowest visibility near {float(min_v):.2f} mi" if min_v is not None and float(min_v) < 5.0 else ""
+            top_names = [str(p.get("name")) for p in fzfg_top[:4] if p.get("name")]
+            cities_s = ", ".join(top_names) if top_names else "Arkansas river valleys"
+            live_s = f" (currently observed at local airport stations near {', '.join(fzfg_live[:3])})" if fzfg_live else ""
+            facts_lines.append(
+                f"- Freezing Fog Outlook (24h): Peak {fzfg_peak}% chance near {cities_s}{vis_s}{live_s} — watch elevated bridges and overpasses for patchy slick rime frost. (Use plain English 'chance' or 'potential'; do NOT describe fog using SPC risk tiers.)"
+            )
+            fzfg_fallback_bullet = (
+                f"• Freezing Fog & Visibility: Up to {fzfg_peak}% chance near {cities_s}{vis_s}{live_s} — watch elevated bridges and overpasses for patchy slick spots.\n"
+            )
+    except Exception:
+        pass
     # Include independent Heeler General Thunderstorm & Lightning outlook on Day 1 so morning posts highlight non-severe thunder!
     try:
         d1_sev = http_get_json(f"{API_BASE}/api/severe?day=1", 10)
@@ -5240,6 +5270,7 @@ def build_morning_post() -> tuple[str, Path]:
         ai_text = (
             f"Good morning Arkansas! Here is your {now_ct.strftime('%A, %B %-d')} statewide outlook from Heeler Weather Network:\n\n"
             f"• Central AR (Little Rock): {lr_td.get('condition', '')}, High around {lr_hi}°F / Low {lr_lo}°F ({lr_td.get('precip_chance_pct', 0)}% rain/precip odds).\n"
+            f"{fzfg_fallback_bullet}"
             f"• Severe Outlook: {best_sev_headline}.\n\n"
             "Check your exact town hourly forecast & live radar (100% free, zero trackers): https://heelerwn.com/"
         )
@@ -5458,6 +5489,8 @@ def _short_sky_word(cond: str) -> str:
     c = (cond or "").lower()
     if "thunder" in c or "storm" in c:
         return "Storms"
+    if "freezing fog" in c:
+        return "Fz Fog"
     if "freezing" in c or "ice" in c or "sleet" in c:
         return "Icy Mix"
     if "snow" in c or "flurr" in c:

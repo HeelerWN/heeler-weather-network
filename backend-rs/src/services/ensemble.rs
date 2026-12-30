@@ -846,6 +846,13 @@ pub async fn fetch_point_ensemble(
     let aifs_s3_snap = crate::services::s3_nwp::get_cached_ecmwf_aifs(cache);
     let aigfs_s3_snap = crate::services::s3_nwp::get_cached_noaa_aigfs(cache);
     let hrrr_subhf_snap = crate::services::s3_nwp::get_cached_hrrr_subhf(cache);
+    let goes_fog_local = crate::services::goes::get_cached_goes(cache)
+        .map(|g| g.local_fog_detected(loc.lat, loc.lon))
+        .unwrap_or(false);
+    let loc_cdi = loc_topo_opt
+        .as_ref()
+        .map(|t| t.cold_drainage_index)
+        .unwrap_or(0.0);
 
     // Resolve live 3 km HRRR/RRFS snowpack depth & topsoil moisture once for land-surface bust protection
     let local_snow_depth_in = hrrr_s3_snap
@@ -1352,10 +1359,17 @@ pub async fn fetch_point_ensemble(
                 }
             }
         }
-        let (mut cond_text, mut icon) = wmo_code_to_label_icon(wcode, t_min, snow_med);
+        let wmo_temp_for_label = if wcode == 45 || wcode == 48 {
+            hr_mid_f.round() as i32
+        } else {
+            t_min
+        };
+        let (mut cond_text, mut icon) = wmo_code_to_label_icon(wcode, wmo_temp_for_label, snow_med);
+        let mut eff_wcode_fzfg = wcode;
         // Reconcile condition, icon, AND precip_type on dry hours so phantom Snow/Ice NEVER bleeds into Daily cards!
         if pop < 15 && precip_p90 < 0.01 && wcode >= 51 {
             precip_type = "None".into();
+            eff_wcode_fzfg = 0;
             cond_text = if cloud_est >= 75.0 { "Mostly Cloudy".into() } else if cloud_est >= 40.0 { "Partly Cloudy".into() } else { "Mostly Clear".into() };
             icon = if cloud_est >= 75.0 { "cloudy".into() } else if cloud_est >= 40.0 { "partly-cloudy".into() } else { "clear".into() };
         } else if precip_type == "Freezing Rain" {
@@ -1397,6 +1411,49 @@ pub async fn fetch_point_ensemble(
         .filter(|v| (930.0..=1067.0).contains(v))
         .map(|hpa| ((hpa * 0.029529983) * 100.0).round() / 100.0);
 
+        // Preserve native HRRR/NBM dewpoint depression relative to calibrated `hr_mid_f` so a warm-biased
+        // raw model dewpoint never creates artificial 100% saturation against a cooler calibrated temperature!
+        let hr_dew_f = hrrr_hr
+            .as_deref()
+            .and_then(|h| match (h.temp_f, h.dew_f) {
+                (Some(mt), Some(md)) => Some(hr_mid_f - (mt - md).max(0.0)),
+                (None, Some(md)) => Some(md),
+                _ => None,
+            })
+            .or_else(|| {
+                nbm_hr.as_deref().and_then(|n| match (n.temp_f, n.dew_f) {
+                    (Some(mt), Some(md)) => Some(hr_mid_f - (mt - md).max(0.0)),
+                    (None, Some(md)) => Some(md),
+                    _ => None,
+                })
+            })
+            .unwrap_or_else(|| compute_dewpoint_f(hr_mid_f, (rh_min as f64 + rh_max as f64) * 0.5))
+            .min(hr_mid_f);
+        let hr_is_overnight = hr_num.map(|h| h >= 21 || h <= 10).unwrap_or(false);
+        let (hr_fzfg_pct, hr_vis_mi) = compute_hourly_freezing_fog_risk(&FreezingFogInputs {
+            temp_f: hr_mid_f,
+            dewpoint_f: hr_dew_f,
+            wind_mph: wind as f64,
+            cloud_pct: cloud_est,
+            precip_in: precip_med.max(precip_p90 * 0.5),
+            precip_type: precip_type.as_str(),
+            wmo_code: eff_wcode_fzfg,
+            hrrr_vis_mi: hrrr_hr.as_deref().and_then(|h| h.vis_mi),
+            nbm_vis_mi: nbm_hr.as_deref().and_then(|n| n.vis_mi),
+            nbm_vis_lt1_pct: nbm_hr.as_deref().and_then(|n| n.vis_lt1_pct),
+            cold_drainage_index: loc_cdi,
+            goes_fog_active: offset < 3 && goes_fog_local,
+            live_fzfg_obs: offset < 2 && obs.map(|o| o.freezing_fog).unwrap_or(false),
+            live_vis_mi: if offset < 2 { obs.and_then(|o| o.visibility_mi) } else { None },
+            live_has_precip_or_obstruction: offset < 2
+                && obs.map(|o| o.has_precip_or_obstruction).unwrap_or(false),
+            is_overnight_or_morning: hr_is_overnight,
+        });
+        if hr_fzfg_pct >= 55 && precip_type == "None" {
+            cond_text = "Freezing Fog".into();
+            icon = "fog".into();
+        }
+
         hourly.push(HourlyForecast {
             time_iso: t_iso.clone(),
             hour_label: format_hour_label(t_iso),
@@ -1416,6 +1473,8 @@ pub async fn fetch_point_ensemble(
             sunrise_time,
             sunset_time,
             pressure_inhg: hr_press_inhg,
+            visibility_mi: hr_vis_mi.map(|v| (v * 100.0).round() / 100.0),
+            freezing_fog_pct: (hr_fzfg_pct > 0).then_some(hr_fzfg_pct),
         });
     }
 
@@ -2143,10 +2202,71 @@ pub async fn fetch_point_ensemble(
                 special_events.push(format!("Snow accumulation possible (~{:.1}\")", nbm_snow_p50.max(nbm_snow_p90)));
             }
         }
+        // Aggregate daily freezing fog risk & minimum surface visibility from calibrated hourly slots + NBM v5.1 coincident 6h visibility
+        let mut day_fzfg_pct: u8 = 0;
+        let mut day_min_vis: Option<f64> = None;
+        let mut day_hr_count: usize = 0;
+        for h in hourly.iter().filter(|h| h.time_iso.starts_with(date_str.as_str())) {
+            day_hr_count += 1;
+            if let Some(fp) = h.freezing_fog_pct {
+                day_fzfg_pct = day_fzfg_pct.max(fp);
+            }
+            if let Some(v) = h.visibility_mi {
+                day_min_vis = Some(day_min_vis.map(|cur| cur.min(v)).unwrap_or(v));
+            }
+        }
+        // Only apply coarse NBM daily 6h freezing-fog fallback on future days not already fully covered by
+        // hourly slots (skip Today d_idx==0 so elapsed morning fog never leaks into warm sunny afternoons!)
+        // AND gate strictly on actual reduced visibility (<= 5.0 mi or P(<1mi) >= 15%)!
+        if let Some(ref nd) = nbm_s3_day {
+            if let Some(nv) = nd.min_vis_mi.filter(|v| v.is_finite() && *v >= 0.0) {
+                if d_idx > 0 || day_hr_count == 0 {
+                    day_min_vis = Some(day_min_vis.map(|cur| cur.min(nv)).unwrap_or(nv));
+                }
+            }
+            let nbm_has_fz_vis_signal = nd.fzfg_min_vis_mi.map(|v| v <= 5.0).unwrap_or(false)
+                || nd.fzfg_vis_lt1_pct >= 15;
+            let nbm_day_t = nd.tmin_f.unwrap_or(low_min as f64);
+            if d_idx > 0 && !(d_idx == 1 && day_hr_count >= 16) && nbm_has_fz_vis_signal && nbm_day_t <= 33.0 {
+                // `nd.fzfg_*` is already strictly coincident with dry sub-freezing steps in nbm_worker.py;
+                // never reject it due to evening rain/snow totals, and never fabricate 94% saturation!
+                let (nbm_fz_p, _) = compute_hourly_freezing_fog_risk(&FreezingFogInputs {
+                    temp_f: nbm_day_t,
+                    dewpoint_f: nbm_day_t - 4.0,
+                    wind_mph: (nd.gust_max_mph as f64 * 0.45).clamp(2.0, 12.0),
+                    cloud_pct: 50.0,
+                    precip_in: 0.0,
+                    precip_type: "None",
+                    wmo_code: if wcode == 48 || wcode == 45 { wcode } else { 0 },
+                    hrrr_vis_mi: None,
+                    nbm_vis_mi: nd.fzfg_min_vis_mi,
+                    nbm_vis_lt1_pct: Some(nd.fzfg_vis_lt1_pct as f64),
+                    cold_drainage_index: loc_cdi,
+                    goes_fog_active: false,
+                    live_fzfg_obs: false,
+                    live_vis_mi: None,
+                    live_has_precip_or_obstruction: false,
+                    is_overnight_or_morning: true,
+                });
+                day_fzfg_pct = day_fzfg_pct.max(nbm_fz_p);
+            }
+        }
+        let day_live_fzfg = d_idx == 0 && obs.map(|o| o.freezing_fog).unwrap_or(false);
+        if day_live_fzfg {
+            day_fzfg_pct = day_fzfg_pct.max(90);
+        }
+        let day_fzfg_label = freezing_fog_tier_label(day_fzfg_pct, day_live_fzfg);
+
         if high_max >= 95 {
             special_events.push("Elevated heat stress possible".into());
         }
-        if wcode == 45 || wcode == 48 {
+        if day_fzfg_pct >= 65 || day_live_fzfg {
+            special_events.push("Dense Freezing Fog — Icy Bridges & Overpasses".into());
+        } else if day_fzfg_pct >= 40 {
+            special_events.push("Freezing Fog Likely — Slick Bridges & Low Visibility".into());
+        } else if day_fzfg_pct >= 20 {
+            special_events.push("Patchy Freezing Fog Possible — Watch Elevated Bridges".into());
+        } else if wcode == 45 || wcode == 48 {
             special_events.push("Patchy dense fog possible".into());
         }
         if wcode >= 95 && pop >= 20 {
@@ -2241,6 +2361,9 @@ pub async fn fetch_point_ensemble(
             pressure_trend: day_pres_trend,
             precip_intensity: day_precip_intensity,
             precip_arrival: None,
+            freezing_fog_pct: (day_fzfg_pct >= 15).then_some(day_fzfg_pct),
+            freezing_fog_label: day_fzfg_label,
+            min_visibility_mi: day_min_vis.map(|v| (v * 100.0).round() / 100.0),
         });
     }
 
@@ -2278,6 +2401,17 @@ pub async fn fetch_point_ensemble(
             }
             if w1.low_min_f > w1.high_min_f { w1.low_min_f = w1.high_min_f; }
             if w1.low_max_f > w1.high_max_f { w1.low_max_f = w1.high_max_f; }
+            let d1_hr_fzfg = day1_hrs
+                .iter()
+                .filter_map(|h| h.freezing_fog_pct)
+                .max()
+                .unwrap_or(0);
+            if w1.low_min_f >= 34 && d1_hr_fzfg < 20 {
+                w1.freezing_fog_pct = None;
+                w1.freezing_fog_label = None;
+                w1.special_events
+                    .retain(|ev| !ev.to_ascii_lowercase().contains("freezing fog"));
+            }
         }
     }
 
@@ -2350,6 +2484,17 @@ pub async fn fetch_point_ensemble(
         .or_else(|| ens_wdir.first().map(|(_, d)| degrees_to_cardinal(*d)))
         .unwrap_or_else(|| "S".into());
 
+    let cur_live_fzfg = obs.map(|o| o.freezing_fog).unwrap_or(false);
+    let cur_fzfg_pct = if cur_live_fzfg {
+        Some(90u8.max(cur_hr.and_then(|h| h.freezing_fog_pct).unwrap_or(0)))
+    } else {
+        cur_hr.and_then(|h| h.freezing_fog_pct).filter(|&p| p >= 15)
+    };
+    let cur_vis_mi = obs
+        .and_then(|o| o.visibility_mi)
+        .or_else(|| cur_hr.and_then(|h| h.visibility_mi))
+        .map(|v| (v * 100.0).round() / 100.0);
+
     let current = CurrentConditions {
         temp_f: (temp_f * 10.0).round() / 10.0,
         feels_like_f: (compute_feels_like_f(temp_f, rh as f64, wind_mph) * 10.0).round() / 10.0,
@@ -2357,13 +2502,15 @@ pub async fn fetch_point_ensemble(
         dewpoint_f: (dew_f * 10.0).round() / 10.0,
         wind_mph: (wind_mph * 10.0).round() / 10.0,
         wind_dir,
-        condition: obs
-            .and_then(|o| o.description.clone())
-            .unwrap_or_else(|| {
+        condition: if cur_live_fzfg {
+            "Freezing Fog".into()
+        } else {
+            obs.and_then(|o| o.description.clone()).unwrap_or_else(|| {
                 cur_hr
                     .map(|h| h.condition.clone())
                     .unwrap_or_else(|| "Partly Cloudy".into())
-            }),
+            })
+        },
         uv_index: cur_hr.map(|h| h.uv_index).unwrap_or(0.0),
         observation_station: loc.asos_station.clone(),
         observed_at: obs
@@ -2379,6 +2526,9 @@ pub async fn fetch_point_ensemble(
         pressure_inhg: cur_press_inhg,
         pressure_hpa: cur_press_hpa,
         pressure_trend: cur_press_trend,
+        visibility_mi: cur_vis_mi,
+        freezing_fog_pct: cur_fzfg_pct,
+        freezing_fog_label: cur_fzfg_pct.and_then(|p| freezing_fog_tier_label(p, cur_live_fzfg)),
     };
 
     let today = weekly.first().cloned().ok_or_else(|| anyhow!("No daily data"))?;
@@ -2788,10 +2938,773 @@ pub async fn fetch_domain_spatial_precip(
             refs_apcp2_pct: None,
             refs_asnow1_pct: None,
             refs_asnow3_pct: None,
+            freezing_fog_pct: None,
+            min_visibility_mi: None,
+            freezing_fog_window: None,
+            live_fzfg_active: None,
+            live_visibility_mi: None,
         });
     }
 
     Ok((points, max_likely, max_worst))
+}
+
+/// Inputs for physically grounded hourly Freezing Fog & Surface Visibility fusion.
+#[derive(Debug, Clone)]
+pub struct FreezingFogInputs<'a> {
+    pub temp_f: f64,
+    pub dewpoint_f: f64,
+    pub wind_mph: f64,
+    pub cloud_pct: f64,
+    pub precip_in: f64,
+    pub precip_type: &'a str,
+    pub wmo_code: i32,
+    pub hrrr_vis_mi: Option<f64>,
+    pub nbm_vis_mi: Option<f64>,
+    pub nbm_vis_lt1_pct: Option<f64>,
+    pub cold_drainage_index: f64,
+    pub goes_fog_active: bool,
+    pub live_fzfg_obs: bool,
+    pub live_vis_mi: Option<f64>,
+    pub live_has_precip_or_obstruction: bool,
+    pub is_overnight_or_morning: bool,
+}
+
+/// Maps Freezing Fog probability (%) + live METAR status to a plain-English hazard tier.
+pub fn freezing_fog_tier_label(pct: u8, live_active: bool) -> Option<String> {
+    if live_active {
+        Some("Freezing Fog Reported".into())
+    } else if pct >= 65 {
+        Some("Dense Freezing Fog".into())
+    } else if pct >= 40 {
+        Some("Freezing Fog Likely".into())
+    } else if pct >= 20 {
+        Some("Patchy Freezing Fog".into())
+    } else {
+        None
+    }
+}
+
+fn vis_miles_to_fog_score(vis_mi: f64, peak: f64) -> f64 {
+    let v = vis_mi.clamp(0.0, 15.0);
+    if v <= 0.25 {
+        peak
+    } else if v <= 0.50 {
+        peak * (0.85 + 0.15 * (0.50 - v) / 0.25)
+    } else if v <= 1.00 {
+        peak * (0.64 + 0.21 * (1.00 - v) / 0.50)
+    } else if v <= 2.00 {
+        peak * (0.36 + 0.28 * (2.00 - v) / 1.00)
+    } else if v <= 3.00 {
+        peak * (0.16 + 0.20 * (3.00 - v) / 1.00)
+    } else if v <= 5.00 {
+        peak * (0.16 * (5.00 - v) / 2.00)
+    } else {
+        0.0
+    }
+}
+
+/// Pure, physically grounded Freezing Fog & Surface Visibility fusion engine:
+/// - Fuses direct zero-quota AWS S3 HRRR 3 km `VIS:surface`, NBM v5.1 2.5 km `VIS:surface` &
+///   official `prob < 1.0 mi`, 1 km USGS valley cold-air drainage (`cold_drainage_index`),
+///   live GOES-19 Band 13-7 Fog/Stratus, and live IEM/NWS METAR `FZFG` / visibility.
+/// - Enforces strict anti-false-alarm guards:
+///   1. Sub-freezing gate (`T <= 32.2°F`, or `<= 33.0°F` in cold valleys for elevated bridges).
+///   2. Active precipitation/blizzard exclusion (`precip >= 0.025 in/hr` or active Snow/Sleet/Freezing Rain/Rain).
+///   3. Dry Arctic air & strong boundary-layer wind exclusion.
+pub fn compute_hourly_freezing_fog_risk(inp: &FreezingFogInputs<'_>) -> (u8, Option<f64>) {
+    let spread = (inp.temp_f - inp.dewpoint_f).max(0.0);
+    let wind = inp.wind_mph.max(0.0);
+    let hrrr_v = inp.hrrr_vis_mi.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.clamp(0.05, 15.0));
+    let nbm_v = inp.nbm_vis_mi.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.clamp(0.05, 15.0));
+    let nbm_lt1 = inp.nbm_vis_lt1_pct.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
+    let live_v = inp.live_vis_mi.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.clamp(0.05, 15.0));
+
+    // 1. Always compute best fused surface visibility (mi), even on warm or precipitating hours!
+    let model_vis = match (hrrr_v, nbm_v) {
+        (Some(hv), Some(nv)) => {
+            // Preserve thermodynamically corroborated 3 km HRRR valley fog pockets without letting
+            // a single uncorroborated CAM gridcell override a clear 10 mi NBM consensus completely.
+            if hv <= 2.0 && nv > 4.0 && spread <= 2.5 && wind <= 6.0 {
+                let w_h = if nbm_lt1.unwrap_or(0.0) >= 20.0 { 0.65 } else { 0.45 };
+                Some((w_h * hv + (1.0 - w_h) * nv.min(3.5)).clamp(0.05, 15.0))
+            } else {
+                Some((0.55 * nv + 0.45 * hv).clamp(0.05, 15.0))
+            }
+        }
+        (Some(hv), None) => Some(hv),
+        (None, Some(nv)) => Some(nv),
+        (None, None) => {
+            if inp.wmo_code == 48 {
+                Some(0.75)
+            } else if inp.wmo_code == 45 {
+                Some(1.0)
+            } else if inp.temp_f <= 35.0 && spread <= 1.2 && wind <= 4.0 && inp.is_overnight_or_morning {
+                Some(2.5)
+            } else {
+                None
+            }
+        }
+    };
+    let fused_vis = match (live_v, model_vis) {
+        (Some(lv), Some(mv)) => Some((0.65 * lv + 0.35 * mv).clamp(0.05, 15.0)),
+        (Some(lv), None) => Some(lv),
+        (None, Some(mv)) => Some(mv),
+        (None, None) => if inp.live_fzfg_obs { Some(0.5) } else { None },
+    };
+
+    // 2. HARD GUARD #1 — Sub-freezing temperature gate (warm fog is NEVER freezing fog!)
+    let is_valley = inp.cold_drainage_index <= -0.25;
+    if !inp.live_fzfg_obs {
+        if inp.temp_f > 33.0 || (inp.temp_f > 32.2 && !is_valley) {
+            return (0, fused_vis);
+        }
+    } else if inp.temp_f > 34.0 {
+        return (0, fused_vis);
+    }
+
+    // 3. HARD GUARD #2 — Active precipitation / blizzard exclusion (blizzards are NOT freezing fog!)
+    let active_precip = inp.precip_in >= 0.025
+        || matches!(
+            inp.precip_type,
+            "Snow" | "Freezing Rain" | "Sleet" | "Wintry Mix" | "Rain" | "Mixed"
+        )
+        || inp.wmo_code >= 51;
+    if active_precip && !inp.live_fzfg_obs {
+        return (0, fused_vis);
+    }
+
+    // 4. HARD GUARD #3 — Dry Arctic air & strong boundary-layer mixing exclusion
+    //    (Never bypassed by GOES-19 Band 13-7 elevated stratus decks!)
+    if !inp.live_fzfg_obs {
+        if spread > 6.5
+            && nbm_lt1.unwrap_or(0.0) < 15.0
+            && hrrr_v.unwrap_or(10.0) > 1.5
+            && inp.wmo_code != 48
+        {
+            return (0, fused_vis);
+        }
+        if wind > 16.0 && nbm_lt1.unwrap_or(0.0) < 25.0 {
+            return (0, fused_vis);
+        }
+    }
+
+    // 5. Component A — Direct high-res model visibility & official NBM P(VIS < 1 mi)
+    let has_direct_vis = hrrr_v.is_some() || nbm_v.is_some() || nbm_lt1.is_some();
+    let hrrr_score = hrrr_v.map(|v| vis_miles_to_fog_score(v, 78.0));
+    let nbm_vis_score = nbm_v.map(|v| vis_miles_to_fog_score(v, 85.0));
+    let nbm_sig = match (nbm_lt1, nbm_vis_score) {
+        (Some(p), Some(s)) => Some(p.max(s * 0.85)),
+        (Some(p), None) => Some(p),
+        (None, Some(s)) => Some(s * 0.85),
+        (None, None) => None,
+    };
+    let vis_score = match (nbm_sig, hrrr_score) {
+        (Some(ns), Some(hs)) => {
+            if ns >= 15.0 {
+                let consensus_bonus = if ns >= 50.0 && hs >= 50.0 { 8.0 } else { 0.0 };
+                (0.55 * ns + 0.45 * hs + consensus_bonus).min(95.0)
+            } else if hs >= 30.0 {
+                // HRRR sees sharp local river-valley fog pocket not resolved by smoothed NBM
+                (0.40 * hs + 0.60 * ns).min(75.0)
+            } else {
+                0.60 * ns + 0.40 * hs
+            }
+        }
+        (Some(ns), None) => ns,
+        (None, Some(hs)) => hs * 0.75,
+        (None, None) => 0.0,
+    };
+
+    // 6. Component B — Thermodynamic radiative saturation + 1 km USGS valley cold-air drainage
+    let spread_pts = if spread <= 1.0 {
+        48.0
+    } else if spread <= 2.5 {
+        48.0 - (spread - 1.0) / 1.5 * 22.0
+    } else if spread <= 4.0 {
+        26.0 - (spread - 2.5) / 1.5 * 16.0
+    } else if spread <= 5.5 {
+        10.0 - (spread - 4.0) / 1.5 * 10.0
+    } else {
+        0.0
+    };
+    let wind_mult = if wind <= 3.0 {
+        1.15
+    } else if wind <= 6.0 {
+        1.15 - (wind - 3.0) / 3.0 * 0.15
+    } else if wind <= 9.0 {
+        1.0 - (wind - 6.0) / 3.0 * 0.30
+    } else if wind <= 13.0 {
+        0.70 - (wind - 9.0) / 4.0 * 0.35
+    } else {
+        0.10
+    };
+    let valley_bonus = if inp.cold_drainage_index < -0.15 && wind <= 6.0 && spread <= 4.0 {
+        (-inp.cold_drainage_index).min(1.0) * 14.0
+    } else if inp.cold_drainage_index > 0.30 {
+        -5.0
+    } else {
+        0.0
+    };
+    let wmo_bonus = if inp.wmo_code == 48 {
+        24.0
+    } else if inp.wmo_code == 45 {
+        16.0
+    } else {
+        0.0
+    };
+    let strong_fog_signal = inp.wmo_code == 48
+        || hrrr_v.map(|v| v <= 1.0).unwrap_or(false)
+        || nbm_v.map(|v| v <= 1.0).unwrap_or(false)
+        || inp.goes_fog_active;
+    let overcast_suppress = if inp.cloud_pct >= 85.0 && spread >= 3.5 && !strong_fog_signal && !inp.live_fzfg_obs {
+        -8.0
+    } else {
+        0.0
+    };
+    let diurnal_mult = if inp.is_overnight_or_morning || strong_fog_signal {
+        1.0
+    } else {
+        0.65
+    };
+    let mut thermo_score = ((spread_pts * wind_mult + valley_bonus + wmo_bonus + overcast_suppress).max(0.0) * diurnal_mult).clamp(0.0, 72.0);
+
+    // Anti-false-alarm check: split `models_vis_clear` cleanly WITHOUT `&& !inp.goes_fog_active` so
+    // elevated winter OVC015 stratus decks over rural towns (no FAA station within 25 mi) cannot
+    // override clear 10 mi HRRR + NBM surface visibility and false-alarm 45%!
+    let models_vis_clear = (hrrr_v.is_some() || nbm_v.is_some())
+        && hrrr_v.map(|v| v >= 7.0).unwrap_or(true)
+        && nbm_v.map(|v| v >= 7.0).unwrap_or(true)
+        && nbm_lt1.unwrap_or(0.0) < 8.0
+        && inp.wmo_code != 45
+        && inp.wmo_code != 48;
+    let live_fog_vis = !inp.live_has_precip_or_obstruction && live_v.map(|v| v <= 3.0).unwrap_or(false);
+    if models_vis_clear && !live_fog_vis {
+        thermo_score = thermo_score.min(12.0);
+    }
+
+    // 7. Combine direct visibility + thermodynamics + temperature taper + live ground/GOES confirmation
+    let mut raw = if has_direct_vis {
+        (0.62 * vis_score + 0.38 * thermo_score).max(vis_score * 0.90)
+    } else {
+        thermo_score
+    };
+
+    let t_fac = if inp.temp_f <= 31.5 {
+        1.0
+    } else if inp.temp_f <= 32.5 {
+        1.0 - (inp.temp_f - 31.5) * 0.45
+    } else {
+        0.35
+    };
+    raw *= t_fac;
+
+    // Gate GOES-19 Band 13-7 fog floor on near-saturated light-wind surface conditions AND require
+    // either live non-precip reduced surface visibility (<= 3 mi) OR non-clear model visibility!
+    if inp.goes_fog_active
+        && inp.temp_f <= 32.5
+        && spread <= 3.5
+        && wind <= 10.0
+        && live_v.map(|v| v <= 3.0).unwrap_or(true)
+        && (live_fog_vis || !models_vis_clear)
+    {
+        raw = raw.max(45.0);
+    }
+    if inp.live_fzfg_obs {
+        raw = raw.max(90.0);
+    } else if let Some(lv) = live_v {
+        // Only infer freezing fog from bare low visibility when METAR did NOT report snow/rain/smoke/haze/mist
+        // AND surface air is genuinely calm & near saturation (protects sensor-less AWOS without snow false alarms!)
+        if inp.temp_f <= 32.0
+            && !inp.live_has_precip_or_obstruction
+            && spread <= 2.5
+            && wind <= 8.0
+        {
+            if lv <= 0.50 {
+                raw = raw.max(85.0);
+            } else if lv <= 1.00 {
+                raw = raw.max(70.0);
+            } else if lv <= 2.00 {
+                raw = raw.max(45.0);
+            }
+        }
+    }
+
+    let pct = raw.round().clamp(0.0, 95.0) as u8;
+    (if pct < 5 { 0 } else { pct }, fused_vis)
+}
+
+fn format_fzfg_window(
+    hours_ct: &[(String, u8)],
+    base_hour_ct_iso: &str,
+    live_active: bool,
+) -> Option<String> {
+    let parse_ts = |s: &str| -> Option<chrono::NaiveDateTime> {
+        chrono::NaiveDateTime::parse_from_str(s.get(0..16).unwrap_or(s), "%Y-%m-%dT%H:%M").ok()
+    };
+    let day_abbr_of = |s: &str| -> String {
+        s.get(0..10)
+            .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+            .map(|d| d.format("%a").to_string())
+            .unwrap_or_default()
+    };
+
+    // Split active hours into contiguous episodes (gap <= 2h) so two separate mornings never merge
+    // into a garbled "6 AM–6 AM Thu" window!
+    let mut episodes: Vec<Vec<(&String, u8)>> = Vec::new();
+    for (ts, pct) in hours_ct {
+        let split = match episodes.last().and_then(|ep| ep.last()) {
+            Some((prev_ts, _)) => match (parse_ts(prev_ts), parse_ts(ts)) {
+                (Some(a), Some(b)) => (b - a).num_hours() > 2,
+                _ => false,
+            },
+            None => true,
+        };
+        if split {
+            episodes.push(vec![(ts, *pct)]);
+        } else if let Some(ep) = episodes.last_mut() {
+            ep.push((ts, *pct));
+        }
+    }
+
+    if live_active {
+        if let Some(base_dt) = parse_ts(base_hour_ct_iso) {
+            if let Some(ongoing) = episodes.first() {
+                if let Some(first_dt) = parse_ts(ongoing[0].0) {
+                    if (first_dt - base_dt).num_hours().abs() <= 2 && ongoing.len() >= 2 {
+                        let last_ts = ongoing.last().unwrap().0;
+                        return Some(format!("Ongoing through {}", format_hour_label(last_ts)));
+                    }
+                }
+            }
+        }
+        return Some("Ongoing now".into());
+    }
+
+    // Pick the contiguous episode containing the highest freezing fog risk (true earliest tie-break!)
+    let (_, best_ep) = episodes
+        .iter()
+        .enumerate()
+        .max_by_key(|(idx, ep)| {
+            let peak = ep.iter().map(|(_, p)| *p).max().unwrap_or(0);
+            (peak, std::cmp::Reverse(*idx))
+        })?;
+    let first = best_ep.first()?.0;
+    let last = best_ep.last()?.0;
+    let d1 = day_abbr_of(first);
+    let d2 = day_abbr_of(last);
+    if first == last {
+        Some(format!("Around {} {}", format_hour_label(first), d1).trim().to_string())
+    } else if d1 != d2 && !d1.is_empty() && !d2.is_empty() {
+        Some(format!(
+            "{} {}–{} {}",
+            format_hour_label(first),
+            d1,
+            format_hour_label(last),
+            d2
+        ))
+    } else {
+        Some(
+            format!(
+                "{}–{} {}",
+                format_hour_label(first),
+                format_hour_label(last),
+                d1
+            )
+            .trim()
+            .to_string(),
+        )
+    }
+}
+
+/// Zero-quota spatial Freezing Fog & Surface Visibility analysis across all 49 domain hubs.
+/// Fuses direct AWS S3 HRRR 3 km `VIS:surface`, NBM v5.1 2.5 km `VIS:surface` + `P(<1 mi)`,
+/// live 110+ station IEM/NWS METAR `FZFG`/visibility mesh, GOES-19 2 km Fog/Stratus, and
+/// 1 km USGS DEM valley cold-air drainage (`cold_drainage_index`) — with ZERO Open-Meteo API calls.
+pub fn compute_domain_spatial_freezing_fog(
+    cache: &CacheStore,
+    data_dir: &str,
+    timeframe: &str,
+) -> (Vec<PrecipPoint>, u8, Option<f64>) {
+    let locs = domain_locations();
+    let hours_window: usize = match timeframe {
+        "3d" | "7d" => 72,
+        _ => 24,
+    };
+    let hrrr_snap = crate::services::s3_nwp::get_cached_hrrr_s3(cache);
+    let nbm_snap = crate::services::s3_nwp::get_cached_nbm_s3(cache);
+    let goes_snap = crate::services::goes::get_cached_goes(cache);
+    let obs_mesh = cache
+        .get_fresh::<Vec<crate::services::nws::DomainStationObs>>("domain_obs_mesh:v1")
+        .or_else(|| cache.get_stale::<Vec<crate::services::nws::DomainStationObs>>("domain_obs_mesh:v1"))
+        .unwrap_or_default();
+    // Optional cached Open-Meteo spatial payload (read-only, zero quota cost) for WMO 45/48 & Days 2–3 context
+    let om_cached: Option<Value> = cache
+        .get_fresh::<Value>("om_spatial_precip:v7")
+        .or_else(|| cache.get_stale::<Value>("om_spatial_precip:v7"));
+    let om_entries = om_cached.as_ref().and_then(|v| v.as_array());
+    // Reconstruct the exact same deduplicated representative index mapping used by om_spatial_precip:v7
+    let mut rep_locs: Vec<&LocationSpec> = Vec::new();
+    let mut loc_to_rep: Vec<usize> = Vec::with_capacity(locs.len());
+    for l in &locs {
+        if let Some(pos) = rep_locs
+            .iter()
+            .position(|r| (r.lat - l.lat).abs() <= 0.15 && (r.lon - l.lon).abs() <= 0.15)
+        {
+            loc_to_rep.push(pos);
+        } else {
+            loc_to_rep.push(rep_locs.len());
+            rep_locs.push(l);
+        }
+    }
+
+    let now_utc = Utc::now();
+    let base_utc = now_utc
+        .date_naive()
+        .and_hms_opt(chrono::Timelike::hour(&now_utc), 0, 0)
+        .map(|n| n.and_utc())
+        .unwrap_or(now_utc);
+    let base_ct = base_utc + chrono::Duration::hours(central_utc_offset_hours(base_utc));
+    let base_hour_ct_iso = base_ct.format("%Y-%m-%dT%H:00").to_string();
+
+    let mut points = Vec::with_capacity(locs.len());
+    let mut max_ar_fzfg_pct: u8 = 0;
+    let mut min_ar_vis_mi: Option<f64> = None;
+
+    for (loc, &rep_i) in locs.iter().zip(loc_to_rep.iter()) {
+        let cdi = crate::services::topo::lookup_point_topo(data_dir, loc.lat, loc.lon)
+            .map(|t| t.cold_drainage_index)
+            .unwrap_or(0.0);
+        let goes_fog = goes_snap
+            .as_ref()
+            .map(|g| g.local_fog_detected(loc.lat, loc.lon))
+            .unwrap_or(false);
+
+        // Find nearest live FAA ASOS/AWOS station within 25 miles (strictly <= 90 min old) for ground-truth
+        // visibility & FZFG; never inherit distant FZFG when a closer airport (<= 10 mi) confirms clear (>= 5 mi)!
+        let now_ts = now_utc.timestamp();
+        let mut nearest_vis_st: Option<(f64, &crate::services::nws::DomainStationObs)> = None;
+        let mut nearest_fzfg_st: Option<(f64, &crate::services::nws::DomainStationObs)> = None;
+        for st in &obs_mesh {
+            if st.kind != crate::services::nws::StationKind::FaaAsos {
+                continue;
+            }
+            let obs_fresh = st
+                .obs
+                .observed_at
+                .as_deref()
+                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                .map(|dt| {
+                    let age = now_ts - dt.timestamp();
+                    age <= 5400 && age >= -1800
+                })
+                .unwrap_or(false);
+            if !obs_fresh {
+                continue;
+            }
+            let d = crate::services::nws::haversine_miles(loc.lat, loc.lon, st.lat, st.lon);
+            if d <= 25.0 && st.obs.visibility_mi.is_some() {
+                if nearest_vis_st.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    nearest_vis_st = Some((d, st));
+                }
+            }
+            if d <= 20.0 && st.obs.freezing_fog && st.obs.temp_f.map(|t| t <= 33.5).unwrap_or(false) {
+                if nearest_fzfg_st.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    nearest_fzfg_st = Some((d, st));
+                }
+            }
+        }
+        let local_clear_airport = nearest_vis_st
+            .map(|(d, s)| d <= 10.0 && !s.obs.freezing_fog && s.obs.visibility_mi.unwrap_or(0.0) >= 5.0)
+            .unwrap_or(false);
+        let live_fzfg_active = !local_clear_airport && nearest_fzfg_st.is_some();
+        let active_vis_st = if live_fzfg_active {
+            nearest_fzfg_st.or(nearest_vis_st)
+        } else {
+            nearest_vis_st
+        };
+        let live_vis_mi = active_vis_st.and_then(|(_, s)| s.obs.visibility_mi);
+        let live_temp_f = active_vis_st.and_then(|(_, s)| s.obs.temp_f);
+        let live_has_obstr = active_vis_st
+            .map(|(_, s)| s.obs.has_precip_or_obstruction)
+            .unwrap_or(false);
+
+        // Build optional cached Open-Meteo hourly WMO/temp/precip map with multi-model fallback
+        let mut om_by_time: HashMap<String, (Option<f64>, f64, f64, i32)> = HashMap::new();
+        if let Some(entry) = om_entries.and_then(|arr| arr.get(rep_i)) {
+            if let Some(h) = entry.get("hourly") {
+                let times: Vec<String> = h
+                    .get("time")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                    .unwrap_or_default();
+                let models_fb = ["ncep_nbm_conus", "gfs_hrrr", "ecmwf_ifs", "gfs_seamless"];
+                let t_vecs: Vec<Vec<Option<f64>>> = models_fb
+                    .iter()
+                    .map(|m| read_opt_f64_vec(h, &format!("temperature_2m_{}", m)))
+                    .collect();
+                let p_vecs: Vec<Vec<f64>> = models_fb
+                    .iter()
+                    .map(|m| read_f64_vec(h, &format!("precipitation_{}", m)))
+                    .collect();
+                let w_vecs: Vec<Vec<Option<f64>>> = models_fb
+                    .iter()
+                    .map(|m| read_opt_f64_vec(h, &format!("wind_speed_10m_{}", m)))
+                    .collect();
+                let wc_vecs: Vec<Vec<Option<f64>>> = models_fb
+                    .iter()
+                    .map(|m| read_opt_f64_vec(h, &format!("weather_code_{}", m)))
+                    .collect();
+                for (i, ts) in times.into_iter().enumerate() {
+                    let tf = t_vecs.iter().find_map(|v| v.get(i).copied().flatten());
+                    let pf = p_vecs
+                        .iter()
+                        .filter_map(|v| v.get(i).copied())
+                        .fold(0.0_f64, |acc, x| acc.max(x.max(0.0)));
+                    let wf = w_vecs
+                        .iter()
+                        .find_map(|v| v.get(i).copied().flatten())
+                        .unwrap_or(5.0)
+                        .max(0.0);
+                    let valid_wcs: Vec<i32> = wc_vecs
+                        .iter()
+                        .filter_map(|v| v.get(i).copied().flatten().map(|x| x.round() as i32))
+                        .filter(|&c| !(pf < 0.01 && c >= 51))
+                        .collect();
+                    let wc = if pf < 0.025 && valid_wcs.contains(&48) {
+                        48
+                    } else if pf < 0.025 && valid_wcs.contains(&45) {
+                        45
+                    } else {
+                        valid_wcs.first().copied().unwrap_or(0)
+                    };
+                    om_by_time.insert(ts, (tf, pf, wf, wc));
+                }
+            }
+        }
+
+        let mut best_pct: u8 = 0;
+        let mut min_vis_mi: Option<f64> = live_vis_mi;
+        let mut active_hours: Vec<(String, u8)> = Vec::new();
+        let mut morning_hr_counts: HashMap<String, usize> = HashMap::new();
+
+        // Phase 1: High-resolution 1-hour scan across HRRR 3 km + NBM v5.1 2.5 km (Hours 0..=min(36, window))
+        // Compute Central Time offset per UTC hour so DST transitions never shift timestamps by 1 hour!
+        let hi_res_end = hours_window.min(36);
+        for h_off in 0..hi_res_end {
+            let step_utc = base_utc + chrono::Duration::hours(h_off as i64);
+            let step_dt = step_utc + chrono::Duration::hours(central_utc_offset_hours(step_utc));
+            let t_iso = step_dt.format("%Y-%m-%dT%H:00").to_string();
+            let d_iso = step_dt.format("%Y-%m-%d").to_string();
+            let hr_num = chrono::Timelike::hour(&step_dt);
+
+            let hrrr_hr = hrrr_snap
+                .as_ref()
+                .and_then(|s| s.lookup_hourly(&loc.id, loc.lat, loc.lon, &t_iso));
+            let nbm_hr = nbm_snap
+                .as_ref()
+                .and_then(|s| s.lookup_hourly(&loc.id, loc.lat, loc.lon, &t_iso));
+            let om_hr = om_by_time.get(&t_iso).copied();
+
+            let temp_opt = match (
+                hrrr_hr.as_deref().and_then(|h| h.temp_f),
+                nbm_hr.as_deref().and_then(|n| n.temp_f),
+            ) {
+                (Some(ht), Some(nt)) => Some(0.50 * ht + 0.50 * nt),
+                (Some(ht), None) => Some(ht),
+                (None, Some(nt)) => Some(nt),
+                (None, None) => om_hr.and_then(|x| x.0).or(if h_off == 0 { live_temp_f } else { None }),
+            };
+            let Some(temp_f) = temp_opt else {
+                continue;
+            };
+            if hr_num <= 10 && (hrrr_hr.is_some() || nbm_hr.is_some()) {
+                *morning_hr_counts.entry(d_iso).or_insert(0) += 1;
+            }
+            let dew_f = match (
+                hrrr_hr.as_deref().and_then(|h| h.dew_f),
+                nbm_hr.as_deref().and_then(|n| n.dew_f),
+            ) {
+                (Some(hd), Some(nd)) => (0.50 * hd + 0.50 * nd).min(temp_f),
+                (Some(hd), None) => hd.min(temp_f),
+                (None, Some(nd)) => nd.min(temp_f),
+                (None, None) => (temp_f - 4.0).min(temp_f),
+            };
+            let wind_mph = match (
+                hrrr_hr.as_deref().and_then(|h| h.wind_mph),
+                nbm_hr.as_deref().and_then(|n| n.wind_mph),
+            ) {
+                (Some(hw), Some(nw)) => 0.50 * hw + 0.50 * nw,
+                (Some(hw), None) => hw,
+                (None, Some(nw)) => nw,
+                (None, None) => om_hr.map(|x| x.2).unwrap_or(5.0),
+            };
+            let cloud_pct = hrrr_hr
+                .as_deref()
+                .and_then(|h| h.cloud_pct)
+                .or_else(|| nbm_hr.as_deref().and_then(|n| n.cloud_pct))
+                .unwrap_or(30.0);
+            let qpf_in = hrrr_hr
+                .as_deref()
+                .and_then(|h| h.qpf_in)
+                .unwrap_or(0.0)
+                .max(nbm_hr.as_deref().and_then(|n| n.qpf_in).unwrap_or(0.0))
+                .max(om_hr.map(|x| x.1).unwrap_or(0.0));
+            let ptype = hrrr_hr
+                .as_deref()
+                .map(|h| h.winter_ptype.as_str())
+                .unwrap_or("None");
+            let wcode = om_hr.map(|x| x.3).unwrap_or(0);
+
+            let (pct, vis_opt) = compute_hourly_freezing_fog_risk(&FreezingFogInputs {
+                temp_f,
+                dewpoint_f: dew_f,
+                wind_mph,
+                cloud_pct,
+                precip_in: qpf_in,
+                precip_type: ptype,
+                wmo_code: wcode,
+                hrrr_vis_mi: hrrr_hr.as_deref().and_then(|h| h.vis_mi),
+                nbm_vis_mi: nbm_hr.as_deref().and_then(|n| n.vis_mi),
+                nbm_vis_lt1_pct: nbm_hr.as_deref().and_then(|n| n.vis_lt1_pct),
+                cold_drainage_index: cdi,
+                goes_fog_active: h_off < 3 && goes_fog,
+                live_fzfg_obs: h_off < 2 && live_fzfg_active,
+                live_vis_mi: if h_off < 2 { live_vis_mi } else { None },
+                live_has_precip_or_obstruction: h_off < 2 && live_has_obstr,
+                is_overnight_or_morning: hr_num >= 21 || hr_num <= 10,
+            });
+            if let Some(v) = vis_opt {
+                min_vis_mi = Some(min_vis_mi.map(|cur| cur.min(v)).unwrap_or(v));
+            }
+            if pct > best_pct {
+                best_pct = pct;
+            }
+            if pct >= 20 {
+                active_hours.push((t_iso, pct));
+            }
+        }
+
+        // Phase 2: Extended Days 2–3 (Hours 36..=72) strictly coincident NBM v5.1 6-hour visibility guidance
+        // Skip any date whose morning window (00..=10 CT) was already evaluated at 1-hour resolution in Phase 1!
+        let mut phase2_won = false;
+        let mut extended_day_label: Option<String> = None;
+        if hours_window > 36 {
+            let mut ext_dates: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            for h_off in 36..hours_window {
+                let step_utc = base_utc + chrono::Duration::hours(h_off as i64);
+                let step_dt = step_utc + chrono::Duration::hours(central_utc_offset_hours(step_utc));
+                let d_iso = step_dt.format("%Y-%m-%d").to_string();
+                if morning_hr_counts.get(&d_iso).copied().unwrap_or(0) < 4 {
+                    ext_dates.insert(d_iso);
+                }
+            }
+            if let Some(ref nbm) = nbm_snap {
+                for d_iso in ext_dates {
+                    if let Some(nd) = nbm.lookup_day(&loc.id, loc.lat, loc.lon, &d_iso) {
+                        if let Some(nv) = nd.min_vis_mi.filter(|v| v.is_finite() && *v >= 0.0) {
+                            min_vis_mi = Some(min_vis_mi.map(|cur| cur.min(nv)).unwrap_or(nv));
+                        }
+                        let has_fz_vis = nd.fzfg_min_vis_mi.map(|v| v <= 5.0).unwrap_or(false)
+                            || nd.fzfg_vis_lt1_pct >= 15;
+                        let t_day = nd.tmin_f.unwrap_or(45.0);
+                        if has_fz_vis && t_day <= 33.0 {
+                            let (ext_pct, _) = compute_hourly_freezing_fog_risk(&FreezingFogInputs {
+                                temp_f: t_day,
+                                dewpoint_f: t_day - 4.0,
+                                wind_mph: (nd.gust_max_mph as f64 * 0.45).clamp(2.0, 12.0),
+                                cloud_pct: 50.0,
+                                precip_in: 0.0,
+                                precip_type: "None",
+                                wmo_code: 0,
+                                hrrr_vis_mi: None,
+                                nbm_vis_mi: nd.fzfg_min_vis_mi,
+                                nbm_vis_lt1_pct: Some(nd.fzfg_vis_lt1_pct as f64),
+                                cold_drainage_index: cdi,
+                                goes_fog_active: false,
+                                live_fzfg_obs: false,
+                                live_vis_mi: None,
+                                live_has_precip_or_obstruction: false,
+                                is_overnight_or_morning: true,
+                            });
+                            if ext_pct > best_pct {
+                                best_pct = ext_pct;
+                                if ext_pct >= 20 {
+                                    phase2_won = true;
+                                    extended_day_label = chrono::NaiveDate::parse_from_str(&d_iso, "%Y-%m-%d")
+                                        .ok()
+                                        .map(|d| format!("{} Morning", d.format("%a")));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if live_fzfg_active {
+            best_pct = best_pct.max(90);
+            phase2_won = false;
+        }
+        let min_vis_r = min_vis_mi.map(|v| (v.clamp(0.05, 15.0) * 100.0).round() / 100.0);
+        let live_vis_r = live_vis_mi.map(|v| (v.clamp(0.05, 15.0) * 100.0).round() / 100.0);
+        let window_lbl = if phase2_won && extended_day_label.is_some() {
+            extended_day_label
+        } else {
+            format_fzfg_window(&active_hours, &base_hour_ct_iso, live_fzfg_active).or(extended_day_label)
+        };
+        let dom_label = freezing_fog_tier_label(best_pct, live_fzfg_active)
+            .unwrap_or_else(|| "Clear / None".into());
+
+        if loc.in_arkansas {
+            if best_pct > max_ar_fzfg_pct {
+                max_ar_fzfg_pct = best_pct;
+            }
+            if let Some(v) = min_vis_r {
+                min_ar_vis_mi = Some(min_ar_vis_mi.map(|cur| cur.min(v)).unwrap_or(v));
+            }
+        }
+
+        let vis_label = match min_vis_r {
+            Some(v) if v >= 10.0 => "10+ mi".to_string(),
+            Some(v) if v < 1.0 => format!("{:.2} mi", v),
+            Some(v) => format!("{:.1} mi", v),
+            None => "10+ mi".to_string(),
+        };
+
+        points.push(PrecipPoint {
+            id: loc.id.clone(),
+            name: loc.name.clone(),
+            state: loc.state.clone(),
+            lat: loc.lat,
+            lon: loc.lon,
+            in_arkansas: loc.in_arkansas,
+            most_likely_min_in: 0.0,
+            most_likely_max_in: 0.0,
+            most_likely_label: if best_pct > 0 {
+                format!("{}% risk", best_pct)
+            } else {
+                "None (0%)".to_string()
+            },
+            worst_case_min_in: 0.0,
+            worst_case_max_in: 0.0,
+            worst_case_label: vis_label,
+            dominant_type: dom_label,
+            prob_pct: best_pct,
+            refs_lpmm_qpf_in: None,
+            refs_ffri_pct: None,
+            refs_apcp2_pct: None,
+            refs_asnow1_pct: None,
+            refs_asnow3_pct: None,
+            freezing_fog_pct: Some(best_pct),
+            min_visibility_mi: min_vis_r,
+            freezing_fog_window: window_lbl,
+            live_fzfg_active: Some(live_fzfg_active),
+            live_visibility_mi: live_vis_r,
+        });
+    }
+
+    (points, max_ar_fzfg_pct, min_ar_vis_mi)
 }
 
 #[cfg(test)]
@@ -3727,6 +4640,8 @@ fn wmo_code_to_label_icon(code: i32, temp_f: i32, snow_in: f64) -> (String, Stri
         1 => ("Mostly Sunny".into(), "clear".into()),
         2 => ("Partly Cloudy".into(), "partly-cloudy".into()),
         3 => ("Overcast / Cloudy".into(), "cloudy".into()),
+        48 if temp_f <= 33 => ("Freezing Fog".into(), "fog".into()),
+        45 if temp_f <= 32 => ("Freezing Fog".into(), "fog".into()),
         45 | 48 => ("Foggy".into(), "fog".into()),
         51 | 53 | 55 => ("Light Drizzle".into(), "rain".into()),
         56 | 57 | 66 | 67 => ("Freezing Rain".into(), "ice".into()),
@@ -4068,6 +4983,8 @@ pub async fn fetch_met_no_backup_ensemble(
                 sunrise_time: if is_sr { sun.as_ref().map(|s| s.sunrise_label.clone()) } else { None },
                 sunset_time: if is_ss { sun.as_ref().map(|s| s.sunset_label.clone()) } else { None },
                 pressure_inhg: press_hpa.map(|hpa| ((hpa * 0.029529983) * 100.0).round() / 100.0),
+                visibility_mi: None,
+                freezing_fog_pct: None,
             });
         }
 
@@ -4160,6 +5077,9 @@ pub async fn fetch_met_no_backup_ensemble(
             pressure_trend: dp_trend,
             precip_intensity: met_intensity,
             precip_arrival: None,
+            freezing_fog_pct: None,
+            freezing_fog_label: None,
+            min_visibility_mi: None,
         });
     }
 
@@ -4235,6 +5155,10 @@ pub async fn fetch_met_no_backup_ensemble(
         pressure_inhg: met_cur_pres_inhg,
         pressure_hpa: met_cur_pres_hpa,
         pressure_trend: met_cur_trend,
+        visibility_mi: obs.and_then(|o| o.visibility_mi),
+        freezing_fog_pct: obs.and_then(|o| o.freezing_fog.then_some(90)),
+        freezing_fog_label: obs
+            .and_then(|o| o.freezing_fog.then_some("Freezing Fog Reported".to_string())),
     };
 
     Ok(PointEnsembleResult {
@@ -4376,5 +5300,258 @@ time,alt[unit=\"m\"],station,latitude[unit=\"degrees_north\"],longitude[unit=\"d
         assert!(severe_summary_headline(3).contains("Enhanced") && severe_summary_headline(3).contains("3/5"));
         assert!(severe_summary_headline(4).contains("Moderate") && severe_summary_headline(4).contains("4/5"));
         assert!(severe_summary_headline(5).contains("High") && severe_summary_headline(5).contains("5/5"));
+    }
+
+    #[test]
+    fn freezing_fog_engine_enforces_strict_physics_and_anti_false_alarm_guards() {
+        // 1. Warm dense fog (42°F, 0.25 mi vis) MUST return 0% freezing fog while preserving low visibility!
+        let (warm_pct, warm_vis) = compute_hourly_freezing_fog_risk(&FreezingFogInputs {
+            temp_f: 42.0,
+            dewpoint_f: 42.0,
+            wind_mph: 1.5,
+            cloud_pct: 100.0,
+            precip_in: 0.0,
+            precip_type: "None",
+            wmo_code: 45,
+            hrrr_vis_mi: Some(0.25),
+            nbm_vis_mi: Some(0.50),
+            nbm_vis_lt1_pct: Some(85.0),
+            cold_drainage_index: -0.60,
+            goes_fog_active: true,
+            live_fzfg_obs: false,
+            live_vis_mi: None,
+            live_has_precip_or_obstruction: false,
+            is_overnight_or_morning: true,
+        });
+        assert_eq!(warm_pct, 0, "Warm fog at 42°F must NEVER trigger freezing fog");
+        assert!(warm_vis.unwrap() < 0.6, "Visibility should still reflect dense warm fog");
+
+        // 2. Blizzard / heavy snow (28°F, 0.25 mi vis, Snow, 0.15 in/hr) MUST return 0% freezing fog!
+        let (blizz_pct, blizz_vis) = compute_hourly_freezing_fog_risk(&FreezingFogInputs {
+            temp_f: 28.0,
+            dewpoint_f: 27.5,
+            wind_mph: 18.0,
+            cloud_pct: 100.0,
+            precip_in: 0.15,
+            precip_type: "Snow",
+            wmo_code: 75,
+            hrrr_vis_mi: Some(0.25),
+            nbm_vis_mi: Some(0.40),
+            nbm_vis_lt1_pct: Some(90.0),
+            cold_drainage_index: -0.35,
+            goes_fog_active: false,
+            live_fzfg_obs: false,
+            live_vis_mi: None,
+            live_has_precip_or_obstruction: true,
+            is_overnight_or_morning: true,
+        });
+        assert_eq!(blizz_pct, 0, "Blizzard / active snow must NEVER be mislabeled as freezing fog");
+        assert!(blizz_vis.unwrap() < 0.5);
+
+        // 3. Dry Arctic night (20°F, Td=8°F, clear 10 mi vis) MUST return 0% freezing fog!
+        let (dry_pct, _) = compute_hourly_freezing_fog_risk(&FreezingFogInputs {
+            temp_f: 20.0,
+            dewpoint_f: 8.0,
+            wind_mph: 3.0,
+            cloud_pct: 5.0,
+            precip_in: 0.0,
+            precip_type: "None",
+            wmo_code: 0,
+            hrrr_vis_mi: Some(10.0),
+            nbm_vis_mi: Some(10.0),
+            nbm_vis_lt1_pct: Some(0.0),
+            cold_drainage_index: -0.50,
+            goes_fog_active: false,
+            live_fzfg_obs: false,
+            live_vis_mi: None,
+            live_has_precip_or_obstruction: false,
+            is_overnight_or_morning: true,
+        });
+        assert_eq!(dry_pct, 0, "Dry Arctic night must NEVER trigger freezing fog");
+
+        // 3b. Regression Pass 1 #1: Clear sub-freezing night beyond HRRR horizon (hrrr=None, nbm=10 mi, lt1=0%) MUST stay < 10%!
+        let (clear_nbm_only, _) = compute_hourly_freezing_fog_risk(&FreezingFogInputs {
+            temp_f: 29.0,
+            dewpoint_f: 27.5,
+            wind_mph: 3.0,
+            cloud_pct: 10.0,
+            precip_in: 0.0,
+            precip_type: "None",
+            wmo_code: 0,
+            hrrr_vis_mi: None,
+            nbm_vis_mi: Some(10.0),
+            nbm_vis_lt1_pct: Some(0.0),
+            cold_drainage_index: -0.35,
+            goes_fog_active: false,
+            live_fzfg_obs: false,
+            live_vis_mi: None,
+            live_has_precip_or_obstruction: false,
+            is_overnight_or_morning: true,
+        });
+        assert!(clear_nbm_only < 10, "Clear NBM-only night must NOT false-alarm, got {}%", clear_nbm_only);
+
+        // 3c. Regression Pass 1 #2: Elevated winter OVC015 stratus deck (GOES fog=true, 10 mi vis, 10°F spread, 18 mph wind) MUST be 0%!
+        let (elev_stratus, _) = compute_hourly_freezing_fog_risk(&FreezingFogInputs {
+            temp_f: 28.0,
+            dewpoint_f: 18.0,
+            wind_mph: 18.0,
+            cloud_pct: 100.0,
+            precip_in: 0.0,
+            precip_type: "None",
+            wmo_code: 3,
+            hrrr_vis_mi: Some(10.0),
+            nbm_vis_mi: Some(10.0),
+            nbm_vis_lt1_pct: Some(0.0),
+            cold_drainage_index: -0.20,
+            goes_fog_active: true,
+            live_fzfg_obs: false,
+            live_vis_mi: Some(10.0),
+            live_has_precip_or_obstruction: false,
+            is_overnight_or_morning: true,
+        });
+        assert_eq!(elev_stratus, 0, "Elevated winter stratus with 10 mi vis must NEVER trigger freezing fog");
+
+        // 3d. Regression Pass 1 #4: Unmodeled snow/smoke METAR visibility drop (live_has_precip_or_obstruction=true) MUST NOT fire 85% FZFG!
+        let (snow_obs_pct, _) = compute_hourly_freezing_fog_risk(&FreezingFogInputs {
+            temp_f: 29.0,
+            dewpoint_f: 28.0,
+            wind_mph: 5.0,
+            cloud_pct: 100.0,
+            precip_in: 0.0,
+            precip_type: "None",
+            wmo_code: 3,
+            hrrr_vis_mi: Some(10.0),
+            nbm_vis_mi: Some(10.0),
+            nbm_vis_lt1_pct: Some(0.0),
+            cold_drainage_index: 0.0,
+            goes_fog_active: false,
+            live_fzfg_obs: false,
+            live_vis_mi: Some(0.50),
+            live_has_precip_or_obstruction: true,
+            is_overnight_or_morning: true,
+        });
+        assert!(snow_obs_pct < 15, "METAR snow/smoke vis drop must NOT trigger freezing fog, got {}%", snow_obs_pct);
+
+        // 4. Textbook Dense Freezing Fog (29°F/28.8°F, 2 mph, river valley, HRRR 0.25 mi, NBM 75% <1mi) -> >= 65%
+        let (dense_pct, dense_vis) = compute_hourly_freezing_fog_risk(&FreezingFogInputs {
+            temp_f: 29.0,
+            dewpoint_f: 28.8,
+            wind_mph: 2.0,
+            cloud_pct: 100.0,
+            precip_in: 0.0,
+            precip_type: "None",
+            wmo_code: 48,
+            hrrr_vis_mi: Some(0.25),
+            nbm_vis_mi: Some(0.50),
+            nbm_vis_lt1_pct: Some(75.0),
+            cold_drainage_index: -0.50,
+            goes_fog_active: false,
+            live_fzfg_obs: false,
+            live_vis_mi: None,
+            live_has_precip_or_obstruction: false,
+            is_overnight_or_morning: true,
+        });
+        assert!(dense_pct >= 65, "Expected Dense Freezing Fog (>=65%), got {}%", dense_pct);
+        assert!(dense_vis.unwrap() <= 0.5);
+
+        // 5. Localized HRRR river-valley signal (Little Rock Dec 31: 30.1/29.8°F, 2 mph, HRRR 0.12 mi, NBM 10 mi / 3%)
+        let (local_pct, _) = compute_hourly_freezing_fog_risk(&FreezingFogInputs {
+            temp_f: 30.1,
+            dewpoint_f: 29.8,
+            wind_mph: 2.1,
+            cloud_pct: 100.0,
+            precip_in: 0.0,
+            precip_type: "None",
+            wmo_code: 0,
+            hrrr_vis_mi: Some(0.12),
+            nbm_vis_mi: Some(10.0),
+            nbm_vis_lt1_pct: Some(3.0),
+            cold_drainage_index: -0.35,
+            goes_fog_active: false,
+            live_fzfg_obs: false,
+            live_vis_mi: None,
+            live_has_precip_or_obstruction: false,
+            is_overnight_or_morning: true,
+        });
+        assert!((30..=58).contains(&local_pct), "Expected moderate local valley signal 30–58%, got {}%", local_pct);
+
+        // 6. Live METAR FZFG confirmation overrides to >= 90%
+        let (live_pct, _) = compute_hourly_freezing_fog_risk(&FreezingFogInputs {
+            temp_f: 31.0,
+            dewpoint_f: 30.5,
+            wind_mph: 2.0,
+            cloud_pct: 100.0,
+            precip_in: 0.0,
+            precip_type: "None",
+            wmo_code: 48,
+            hrrr_vis_mi: Some(4.0),
+            nbm_vis_mi: Some(6.0),
+            nbm_vis_lt1_pct: Some(10.0),
+            cold_drainage_index: 0.0,
+            goes_fog_active: false,
+            live_fzfg_obs: true,
+            live_vis_mi: Some(0.25),
+            live_has_precip_or_obstruction: false,
+            is_overnight_or_morning: true,
+        });
+        assert!(live_pct >= 90, "Live METAR FZFG must floor >= 90%, got {}%", live_pct);
+
+        // 3c-bis. Regression Pass 3 #1: Rural town (no live METAR) under elevated winter OVC015 stratus
+        // (GOES fog=true, 30/27°F, 6 mph, HRRR=10 mi, NBM=10 mi, 0% <1mi) MUST NOT false-alarm 45%!
+        let (rural_stratus, _) = compute_hourly_freezing_fog_risk(&FreezingFogInputs {
+            temp_f: 30.0,
+            dewpoint_f: 27.0,
+            wind_mph: 6.0,
+            cloud_pct: 100.0,
+            precip_in: 0.0,
+            precip_type: "None",
+            wmo_code: 3,
+            hrrr_vis_mi: Some(10.0),
+            nbm_vis_mi: Some(10.0),
+            nbm_vis_lt1_pct: Some(0.0),
+            cold_drainage_index: -0.20,
+            goes_fog_active: true,
+            live_fzfg_obs: false,
+            live_vis_mi: None,
+            live_has_precip_or_obstruction: false,
+            is_overnight_or_morning: true,
+        });
+        assert!(rural_stratus < 15, "Rural elevated stratus with 10 mi HRRR+NBM vis must stay <15%, got {}%", rural_stratus);
+
+        // 7. Regression Pass 1 #6 + Pass 3 #4: Contiguous episode window formatting (earliest tie-break + cross-midnight)
+        let tied_mornings = vec![
+            ("2026-12-31T05:00".to_string(), 65),
+            ("2026-12-31T07:00".to_string(), 60),
+            ("2027-01-01T05:00".to_string(), 65),
+            ("2027-01-01T07:00".to_string(), 60),
+        ];
+        assert_eq!(
+            format_fzfg_window(&tied_mornings, "2026-12-30T22:00", false).as_deref(),
+            Some("5 AM–7 AM Thu")
+        );
+        let two_mornings = vec![
+            ("2026-12-31T06:00".to_string(), 35),
+            ("2026-12-31T08:00".to_string(), 45),
+            ("2027-01-01T05:00".to_string(), 65),
+            ("2027-01-01T07:00".to_string(), 60),
+        ];
+        assert_eq!(
+            format_fzfg_window(&two_mornings, "2026-12-30T22:00", false).as_deref(),
+            Some("5 AM–7 AM Fri")
+        );
+        let cross_midnight = vec![
+            ("2026-12-30T23:00".to_string(), 40),
+            ("2026-12-31T01:00".to_string(), 55),
+            ("2026-12-31T03:00".to_string(), 50),
+        ];
+        assert_eq!(
+            format_fzfg_window(&cross_midnight, "2026-12-30T20:00", false).as_deref(),
+            Some("11 PM Wed–3 AM Thu")
+        );
+
+        // 8. WMO 48 / 45 temperature split
+        assert_eq!(wmo_code_to_label_icon(48, 30, 0.0).0, "Freezing Fog");
+        assert_eq!(wmo_code_to_label_icon(45, 31, 0.0).0, "Freezing Fog");
+        assert_eq!(wmo_code_to_label_icon(45, 42, 0.0).0, "Foggy");
     }
 }

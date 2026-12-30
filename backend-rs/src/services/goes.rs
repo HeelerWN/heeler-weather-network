@@ -259,6 +259,22 @@ impl GoesResponse {
         0.0
     }
 
+    /// Returns true if a fresh (<45 min) GOES-19 scan detects low stratus / valley fog at `(lat, lon)`.
+    pub fn local_fog_detected(&self, lat: f64, lon: f64) -> bool {
+        if self.scan_age_minutes().unwrap_or(99.0) > 45.0 {
+            return false;
+        }
+        self.sample_point(lat, lon)
+            .map(|p| {
+                if self.is_daytime {
+                    p.btd_c <= -4.0 && p.ir_c > -15.0 && p.vis_albedo >= 0.45
+                } else {
+                    p.btd_c >= 2.0 && p.ir_c > -22.0
+                }
+            })
+            .unwrap_or(false)
+    }
+
     /// Build a concise, plain-English GOES-19 satellite + GLM lightning briefing note for
     /// `heeler-met:14b-v4` prompts. Returns `None` during benign clear conditions so the LLM
     /// never invents irrelevant satellite chatter.
@@ -322,15 +338,7 @@ impl GoesResponse {
             ));
         }
 
-        let local_fog = pt
-            .map(|p| {
-                if self.is_daytime {
-                    p.btd_c <= -4.0 && p.ir_c > -15.0 && p.vis_albedo >= 0.45
-                } else {
-                    p.btd_c >= 2.0 && p.ir_c > -22.0
-                }
-            })
-            .unwrap_or(false);
+        let local_fog = self.local_fog_detected(lat, lon);
         if local_fog || s.fog_stratus_coverage_pct >= 15.0 {
             signals.push(format!(
                 "low stratus / river-valley fog deck visible on GOES-19 (covering ~{:.0}% of domain{})",

@@ -527,6 +527,22 @@ pub fn sample_nbm_day(expected_cycle_utc: &str, lat: f64, lon: f64, date_iso: &s
     let pt_sleet = b.sample_bilinear(&format!("d:{}:ptype_sleet", date_iso), lat, lon).unwrap_or(0.0);
     let tstm = b.sample_bilinear(&format!("d:{}:tstm", date_iso), lat, lon).unwrap_or(0.0);
     let gust = b.sample_bilinear(&format!("d:{}:gust_mph", date_iso), lat, lon).unwrap_or(0.0);
+    let min_vis = b
+        .sample_bilinear(&format!("d:{}:min_vis_mi", date_iso), lat, lon)
+        .filter(|v| v.is_finite() && (0.0..=15.0).contains(v))
+        .map(round2);
+    let vis_lt1 = b
+        .sample_bilinear(&format!("d:{}:vis_lt1_max_pct", date_iso), lat, lon)
+        .unwrap_or(0.0);
+    // Use strict nearest-cell lookup for sparse NaN-masked sub-freezing visibility so warm/snowing
+    // towns never inherit a single far bilinear corner's freezing-fog value!
+    let fzfg_min_vis = b
+        .sample_nearest(&format!("d:{}:fzfg_min_vis_mi", date_iso), lat, lon)
+        .filter(|v| v.is_finite() && (0.0..=15.0).contains(v))
+        .map(round2);
+    let fzfg_vis_lt1 = b
+        .sample_bilinear(&format!("d:{}:fzfg_vis_lt1_pct", date_iso), lat, lon)
+        .unwrap_or(0.0);
 
     Some(NbmCityDay {
         date: date_iso.to_string(),
@@ -556,6 +572,10 @@ pub fn sample_nbm_day(expected_cycle_utc: &str, lat: f64, lon: f64, date_iso: &s
         ptype_sleet_pct: pt_sleet.clamp(0.0, 100.0).round() as u8,
         tstm_max_pct: tstm.clamp(0.0, 100.0).round() as u8,
         gust_max_mph: gust.max(0.0).round() as u16,
+        min_vis_mi: min_vis,
+        vis_lt1_max_pct: vis_lt1.clamp(0.0, 100.0).round() as u8,
+        fzfg_min_vis_mi: fzfg_min_vis,
+        fzfg_vis_lt1_pct: fzfg_vis_lt1.clamp(0.0, 100.0).round() as u8,
     })
 }
 
@@ -579,6 +599,13 @@ pub fn sample_nbm_hourly(expected_cycle_utc: &str, lat: f64, lon: f64, time_ct: 
         cloud_pct: b.sample_hourly_field(i0, i1, frac, "cloud_pct", lat, lon).map(|v| v.clamp(0.0, 100.0).round()),
         pop_pct: b.sample_hourly_field(i0, i1, frac, "pop_pct", lat, lon).map(|v| v.clamp(0.0, 100.0).round()),
         qpf_in: b.sample_hourly_field(i0, i1, frac, "qpf_in", lat, lon).map(|v| round3(v.max(0.0))),
+        vis_mi: b
+            .sample_hourly_field(i0, i1, frac, "vis_mi", lat, lon)
+            .filter(|v| v.is_finite() && (0.0..=15.0).contains(v))
+            .map(round2),
+        vis_lt1_pct: b
+            .sample_hourly_field(i0, i1, frac, "vis_lt1_pct", lat, lon)
+            .map(|v| v.clamp(0.0, 100.0).round()),
     })
 }
 
@@ -622,6 +649,14 @@ pub fn sample_hrrr_city(expected_cycle_utc: &str, lat: f64, lon: f64) -> Option<
         winter_ptype: ptype_from_code(pcode),
         snow_depth_in: round2(b.sample_bilinear("snod_in", lat, lon).unwrap_or(0.0).max(0.0)),
         soil_moisture_pct: soil,
+        min_vis_mi: b
+            .sample_bilinear("min_vis_mi", lat, lon)
+            .filter(|v| v.is_finite() && (0.0..=15.0).contains(v))
+            .map(round2),
+        min_fzfg_vis_mi: b
+            .sample_nearest("min_fzfg_vis_mi", lat, lon)
+            .filter(|v| v.is_finite() && (0.0..=15.0).contains(v))
+            .map(round2),
     })
 }
 
@@ -658,6 +693,10 @@ pub fn sample_hrrr_hourly(expected_cycle_utc: &str, lat: f64, lon: f64, time_ct:
         cloud_pct: b.sample_hourly_field(i0, i1, frac, "cloud_pct", lat, lon).map(|v| v.clamp(0.0, 100.0).round()),
         qpf_in: b.sample_hourly_field(i0, i1, frac, "qpf_in", lat, lon).map(|v| round3(v.max(0.0))),
         pres_hpa,
+        vis_mi: b
+            .sample_hourly_field(i0, i1, frac, "vis_mi", lat, lon)
+            .filter(|v| v.is_finite() && (0.0..=15.0).contains(v))
+            .map(round2),
         winter_ptype: ptype_from_code(pcode),
     })
 }

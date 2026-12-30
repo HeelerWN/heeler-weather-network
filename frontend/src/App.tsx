@@ -668,7 +668,7 @@ export function App() {
   const [precipType, setPrecipType] = useState<string>(() => {
     try {
       const saved = sessionStorage.getItem('heeler_precip_type');
-      if (saved && ['all', 'rain', 'snow', 'ice', 'sleet'].includes(saved)) return saved;
+      if (saved && ['all', 'rain', 'snow', 'ice', 'sleet', 'fzfg'].includes(saved)) return saved;
     } catch {
       // ignore storage errors
     }
@@ -833,7 +833,7 @@ export function App() {
           : nextPath.startsWith('/weather/')
           ? `${locName} Weather Forecast & Live NEXRAD Radar | Heeler Weather Network`
           : 'Heeler Weather Network — Arkansas AI Probabilistic Weather & Live Radar',
-      precip: 'Arkansas Precipitation, Rainfall & Snowfall Forecast | Heeler Weather Network',
+      precip: 'Arkansas Precipitation, Rainfall, Snow, Ice & Freezing Fog Maps | Heeler Weather Network',
       severe: 'Arkansas Severe Weather Outlook (SPC Day 1–8 & 3km REFS) | Heeler Weather Network',
       longrange: 'Arkansas Long-Range & Seasonal Outlook (6–10d, 8–14d, 1-Month & 3-Month) | Heeler Weather Network',
       drought: 'Arkansas Drought Monitor Map (USDM D0–D4) | Heeler Weather Network',
@@ -852,7 +852,7 @@ export function App() {
           : nextPath.startsWith('/weather/')
           ? `Live ${locName} weather forecast, 2048px NEXRAD dual radar, hourly & 7-day outlook, barometric pressure & free county severe alerts.`
           : 'Independent 100% free & zero-tracker Arkansas weather across all 75 counties: 10-model blends, 7 custom AI models, 2048px NEXRAD dual radar & free county alerts.',
-      precip: 'Arkansas multi-model rainfall, snowfall, freezing rain & ice forecasts with WPC ERO/WSSI and live Arkansas river flood gauges.',
+      precip: 'Arkansas multi-model rainfall, snowfall, freezing rain, sleet & freezing fog / surface visibility maps with WPC ERO/WSSI and live Arkansas river flood gauges.',
       severe: 'Arkansas Days 1–8 severe thunderstorm, tornado, hail & wind probabilities alongside official NOAA SPC outlooks and 3 km REFS.',
       longrange: 'Arkansas 6–10 day, 8–14 day, 1-month and 3-month seasonal temperature & precipitation forecasts compared with Official NOAA CPC.',
       drought: 'Official U.S. Drought Monitor (USDM D0–D4) interactive map across all 75 Arkansas counties and border buffer.',
@@ -2372,6 +2372,11 @@ export function App() {
                     domainGeo={domainGeo}
                     onSelectPoint={handleSelectMapPoint}
                     onOpenSevereTab={() => setActiveTab('severe')}
+                    onOpenFreezingFogTab={() => {
+                      setPrecipType('fzfg');
+                      setPrecipTimeframe('1d');
+                      setActiveTab('precip');
+                    }}
                     onOpenAlertsSignup={handleOpenAlertsSignup}
                   />
                 </div>

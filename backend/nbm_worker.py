@@ -79,7 +79,11 @@ def _acc_span_hours(tm: str) -> Optional[int]:
     return int(m.group(2)) - int(m.group(1))
 
 
-def select_nbm_records(entries: List[Dict[str, Any]], is_synoptic_12h: bool = True) -> Dict[str, Dict[str, Any]]:
+def select_nbm_records(
+    entries: List[Dict[str, Any]],
+    is_synoptic_12h: bool = True,
+    include_vis: bool = False,
+) -> Dict[str, Dict[str, Any]]:
     """Select exact calibrated NBM v5.1 GRIB2 records from one forecast-hour .idx file.
     - 12h temperature extrema & TSTM are taken strictly on 00Z/12Z valid steps (`is_synoptic_12h=True`),
       augmented by 6-hour instantaneous 2 m `TMP` (`tmp6`) at every 00/06/12/18Z step so true
@@ -169,6 +173,11 @@ def select_nbm_records(entries: List[Dict[str, Any]], is_synoptic_12h: bool = Tr
                 wanted.setdefault("gust_sd", e)
             elif not meta:
                 wanted.setdefault("gust", e)
+        elif include_vis and var == "VIS" and lvl == "surface":
+            if not meta:
+                wanted.setdefault("vis6", e)
+            elif "prob <1609.34" in meta:
+                wanted.setdefault("vis_lt1_6", e)
     # Prefer 6h accumulations & 6h PoP when summing all 4 daily 6h steps (00/06/12/18Z) to avoid 12h+6h
     # double-counting and eliminate 00Z-12Z midnight-rollover calendar-day PoP shifts!
     if "pop6" in wanted and "pop12" in wanted:
@@ -221,6 +230,11 @@ def select_nbm_hourly_records(entries: List[Dict[str, Any]]) -> Dict[str, Dict[s
             wanted.setdefault("hr_gust", e)
         elif var == "TCDC" and lvl == "surface" and not meta:
             wanted.setdefault("hr_cloud", e)
+        elif var == "VIS" and lvl == "surface":
+            if not meta:
+                wanted.setdefault("hr_vis", e)
+            elif "prob <1609.34" in meta:
+                wanted.setdefault("hr_vis_lt1_pct", e)
         elif var == "APCP" and lvl == "surface":
             if span == 1 and "prob >0.254" in meta:
                 wanted.setdefault("hr_pop1h", e)
@@ -277,12 +291,16 @@ def main() -> None:
             if entries:
                 sel: Dict[str, Dict[str, Any]] = {}
                 if fh in daily_set:
-                    sel.update(select_nbm_records(entries, is_synoptic_12h=(fh in synoptic_12h_set)))
+                    sel.update(select_nbm_records(entries, is_synoptic_12h=(fh in synoptic_12h_set), include_vis=(fh <= 72)))
                 if fh in hourly_set:
                     for k, v in select_nbm_hourly_records(entries).items():
-                        # Avoid double-downloading the exact same 2m TMP slice when both daily tmp6 & hourly hr_tmp match
+                        # Avoid double-downloading the exact same slice when both daily 6h & hourly match
                         if k == "hr_tmp" and "tmp6" in sel and sel["tmp6"]["offset"] == v["offset"]:
                             del sel["tmp6"]
+                        if k == "hr_vis" and "vis6" in sel and sel["vis6"]["offset"] == v["offset"]:
+                            del sel["vis6"]
+                        if k == "hr_vis_lt1_pct" and "vis_lt1_6" in sel and sel["vis_lt1_6"]["offset"] == v["offset"]:
+                            del sel["vis_lt1_6"]
                         sel.setdefault(k, v)
                 if sel:
                     idx_results.append((fh, grib_url, sel))
@@ -370,6 +388,10 @@ def main() -> None:
                 "ptype_sleet": np.zeros(g_sz, dtype=np.float32),
                 "tstm": np.zeros(g_sz, dtype=np.float32),
                 "gust_mph": np.zeros(g_sz, dtype=np.float32),
+                "min_vis_mi": np.full(g_sz, np.nan, dtype=np.float32),
+                "vis_lt1_max_pct": np.zeros(g_sz, dtype=np.float32),
+                "fzfg_min_vis_mi": np.full(g_sz, np.nan, dtype=np.float32),
+                "fzfg_vis_lt1_pct": np.zeros(g_sz, dtype=np.float32),
             },
         )
 
@@ -408,6 +430,10 @@ def main() -> None:
                 "ptype_sleet_pct": 0.0,
                 "tstm_max_pct": 0.0,
                 "gust_max_mph": 0.0,
+                "min_vis_mi": None,
+                "vis_lt1_max_pct": 0.0,
+                "fzfg_min_vis_mi": None,
+                "fzfg_vis_lt1_pct": 0.0,
             },
         )
 
@@ -432,6 +458,8 @@ def main() -> None:
     raster_pop6_dry: Dict[str, np.ndarray] = {}
     raster_pop6_valid_cnt: Dict[str, np.ndarray] = {}
     # Order fields per forecast hour so p50 always precedes p90 and mean never double-counts!
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    min_active_vis_utc = now_utc - dt.timedelta(minutes=45)
     _fld_ord = {"snow_p50": 0, "snow_mean": 1, "snow_p90": 2, "ice_p50": 0, "ice": 1, "ice_p90": 2}
     for (fh, fld), (sampled, g_raw) in sorted(decoded_map.items(), key=lambda kv: (kv[0][0], _fld_ord.get(kv[0][1], 5), kv[0][1])):
         # Determine exact Central Time calendar date for this valid window:
@@ -447,10 +475,57 @@ def main() -> None:
         date_iso = anchor_ct.strftime("%Y-%m-%d")
 
         tmp_dates: List[str] = []
-        if fld in ("tmp6", "hr_tmp"):
+        if fld in ("tmp6", "hr_tmp", "vis6", "hr_vis", "vis_lt1_6", "hr_vis_lt1_pct"):
             d_end = (valid_utc - dt.timedelta(minutes=1)).astimezone(CT).strftime("%Y-%m-%d")
             d_start = valid_utc.astimezone(CT).strftime("%Y-%m-%d")
             tmp_dates = [d_end] if d_start == d_end else [d_end, d_start]
+
+        # Precompute strictly coincident sub-freezing non-precipitating mask for visibility fields at this exact `fh`
+        vis_is_active = valid_utc >= min_active_vis_utc
+        coinc_fz_ok_hub: Optional[np.ndarray] = None
+        coinc_fz_ok_grid: Optional[np.ndarray] = None
+        if fld in ("vis6", "hr_vis", "vis_lt1_6", "hr_vis_lt1_pct") and vis_is_active:
+            t_pair = decoded_map.get((fh, "hr_tmp")) or decoded_map.get((fh, "tmp6"))
+            q1_pair = decoded_map.get((fh, "hr_qpf1h"))
+            q6_pair = decoded_map.get((fh, "qpf6")) or decoded_map.get((fh, "hr_qpf6h"))
+            sn_p50_pair = decoded_map.get((fh, "snow_p50"))
+            sn_mean_pair = decoded_map.get((fh, "snow_mean"))
+            ic_p50_pair = decoded_map.get((fh, "ice_p50"))
+            ic_mean_pair = decoded_map.get((fh, "ice"))
+            if t_pair is not None:
+                th_k, tg_k = t_pair
+                if th_k is not None:
+                    th_f = np.where(np.isfinite(th_k), (th_k - 273.15) * 9.0 / 5.0 + 32.0, 99.0)
+                    qh = np.zeros_like(th_f)
+                    if q1_pair is not None and q1_pair[0] is not None:
+                        qh = np.where(np.isfinite(q1_pair[0]), np.maximum(0.0, q1_pair[0]) / 25.4, 0.0)
+                    elif q6_pair is not None and q6_pair[0] is not None:
+                        qh = np.where(np.isfinite(q6_pair[0]), np.maximum(0.0, q6_pair[0]) / (25.4 * 6.0), 0.0)
+                    snh = np.zeros_like(th_f)
+                    for sp in (sn_p50_pair, sn_mean_pair):
+                        if sp is not None and sp[0] is not None:
+                            snh = np.fmax(snh, np.where(np.isfinite(sp[0]), np.maximum(0.0, sp[0]) * 39.3701, 0.0))
+                    ich = np.zeros_like(th_f)
+                    for ip in (ic_p50_pair, ic_mean_pair):
+                        if ip is not None and ip[0] is not None:
+                            ich = np.fmax(ich, np.where(np.isfinite(ip[0]), np.maximum(0.0, ip[0]) / 25.4, 0.0))
+                    coinc_fz_ok_hub = np.isfinite(th_k) & (th_f <= 33.5) & (qh < 0.025) & (snh < 0.05) & (ich < 0.01)
+                if tg_k is not None:
+                    tg_f = np.where(np.isfinite(tg_k), (tg_k - 273.15) * 9.0 / 5.0 + 32.0, 99.0)
+                    qg = np.zeros_like(tg_f)
+                    if q1_pair is not None and q1_pair[1] is not None:
+                        qg = np.where(np.isfinite(q1_pair[1]), np.maximum(0.0, q1_pair[1]) / 25.4, 0.0)
+                    elif q6_pair is not None and q6_pair[1] is not None:
+                        qg = np.where(np.isfinite(q6_pair[1]), np.maximum(0.0, q6_pair[1]) / (25.4 * 6.0), 0.0)
+                    sng = np.zeros_like(tg_f)
+                    for sp in (sn_p50_pair, sn_mean_pair):
+                        if sp is not None and sp[1] is not None:
+                            sng = np.fmax(sng, np.where(np.isfinite(sp[1]), np.maximum(0.0, sp[1]) * 39.3701, 0.0))
+                    icg = np.zeros_like(tg_f)
+                    for ip in (ic_p50_pair, ic_mean_pair):
+                        if ip is not None and ip[1] is not None:
+                            icg = np.fmax(icg, np.where(np.isfinite(ip[1]), np.maximum(0.0, ip[1]) / 25.4, 0.0))
+                    coinc_fz_ok_grid = np.isfinite(tg_k) & (tg_f <= 33.5) & (qg < 0.025) & (sng < 0.05) & (icg < 0.01)
 
         is_hourly_fld = fld.startswith("hr_")
         if g_raw is not None:
@@ -462,6 +537,23 @@ def main() -> None:
                     prev_mx = raster_tmp6_max.get(td)
                     raster_tmp6_min[td] = tf_arr.copy() if prev_mn is None else np.fmin(prev_mn, tf_arr)
                     raster_tmp6_max[td] = tf_arr.copy() if prev_mx is None else np.fmax(prev_mx, tf_arr)
+            elif fld in ("vis6", "hr_vis") and vis_is_active:
+                vis_ok = fin & (g_raw >= 0.0)
+                vis_mi_arr = np.where(vis_ok, np.clip(g_raw / 1609.344, 0.0, 15.0), np.nan).astype(np.float32)
+                for td in tmp_dates:
+                    rd_v = _rday(td)
+                    rd_v["min_vis_mi"] = np.fmin(rd_v["min_vis_mi"], vis_mi_arr).astype(np.float32)
+                    if coinc_fz_ok_grid is not None:
+                        fz_vis_arr = np.where(vis_ok & coinc_fz_ok_grid, vis_mi_arr, np.nan).astype(np.float32)
+                        rd_v["fzfg_min_vis_mi"] = np.fmin(rd_v["fzfg_min_vis_mi"], fz_vis_arr).astype(np.float32)
+            elif fld in ("vis_lt1_6", "hr_vis_lt1_pct") and vis_is_active:
+                vp_arr = np.where(fin, np.clip(g_raw, 0.0, 100.0), 0.0).astype(np.float32)
+                for td in tmp_dates:
+                    rd_v = _rday(td)
+                    rd_v["vis_lt1_max_pct"] = np.maximum(rd_v["vis_lt1_max_pct"], vp_arr).astype(np.float32)
+                    if coinc_fz_ok_grid is not None:
+                        fz_vp_arr = np.where(fin & coinc_fz_ok_grid, vp_arr, 0.0).astype(np.float32)
+                        rd_v["fzfg_vis_lt1_pct"] = np.maximum(rd_v["fzfg_vis_lt1_pct"], fz_vp_arr).astype(np.float32)
             if is_hourly_fld:
                 rh = raster_fh.setdefault(fh, {})
                 if fld == "hr_tmp":
@@ -474,6 +566,10 @@ def main() -> None:
                     rh["gust_mph"] = np.where(fin, np.maximum(0.0, g_raw * 2.23694), np.nan).astype(np.float32)
                 elif fld == "hr_cloud":
                     rh["cloud_pct"] = np.where(fin, np.clip(g_raw, 0.0, 100.0), np.nan).astype(np.float32)
+                elif fld == "hr_vis":
+                    rh["vis_mi"] = np.where(fin & (g_raw >= 0.0), np.clip(g_raw / 1609.344, 0.0, 15.0), np.nan).astype(np.float32)
+                elif fld == "hr_vis_lt1_pct":
+                    rh["vis_lt1_pct"] = np.where(fin, np.clip(g_raw, 0.0, 100.0), np.nan).astype(np.float32)
                 elif fld == "hr_pop1h":
                     rh["pop_pct"] = np.where(fin, np.clip(g_raw, 0.0, 100.0), np.nan).astype(np.float32)
                 elif fld == "hr_pop6h" and "pop_pct" not in rh:
@@ -482,7 +578,7 @@ def main() -> None:
                     rh["qpf_in"] = np.where(fin, np.maximum(0.0, g_raw) / 25.4, np.nan).astype(np.float32)
                 elif fld == "hr_qpf6h" and "qpf_in" not in rh:
                     rh["qpf_in"] = np.where(fin, np.maximum(0.0, g_raw) / (25.4 * 6.0), np.nan).astype(np.float32)
-            elif fld != "tmp6":
+            elif fld not in ("tmp6", "vis6", "vis_lt1_6"):
                 rd = _rday(date_iso)
                 if fld == "tmax":
                     rd["tmax_f"] = np.where(fin, (g_raw - 273.15) * 9.0 / 5.0 + 32.0, rd["tmax_f"]).astype(np.float32)
@@ -585,6 +681,24 @@ def main() -> None:
                     bt = _day_bucket(hub_id, td)
                     bt["tmp6_min_f"] = tf_v if bt["tmp6_min_f"] is None else min(bt["tmp6_min_f"], tf_v)
                     bt["tmp6_max_f"] = tf_v if bt["tmp6_max_f"] is None else max(bt["tmp6_max_f"], tf_v)
+            elif fld in ("vis6", "hr_vis") and v >= 0.0 and vis_is_active:
+                vis_mi_v = min(max(v / 1609.344, 0.0), 15.0)
+                fz_ok_h = bool(coinc_fz_ok_hub[hi]) if coinc_fz_ok_hub is not None else False
+                for td in tmp_dates:
+                    bt = _day_bucket(hub_id, td)
+                    bt["min_vis_mi"] = vis_mi_v if bt["min_vis_mi"] is None else min(bt["min_vis_mi"], vis_mi_v)
+                    if fz_ok_h:
+                        bt["fzfg_min_vis_mi"] = (
+                            vis_mi_v if bt["fzfg_min_vis_mi"] is None else min(bt["fzfg_min_vis_mi"], vis_mi_v)
+                        )
+            elif fld in ("vis_lt1_6", "hr_vis_lt1_pct") and vis_is_active:
+                vp_v = max(0.0, min(100.0, v))
+                fz_ok_h = bool(coinc_fz_ok_hub[hi]) if coinc_fz_ok_hub is not None else False
+                for td in tmp_dates:
+                    bt = _day_bucket(hub_id, td)
+                    bt["vis_lt1_max_pct"] = max(bt["vis_lt1_max_pct"], vp_v)
+                    if fz_ok_h:
+                        bt["fzfg_vis_lt1_pct"] = max(bt["fzfg_vis_lt1_pct"], vp_v)
             if is_hourly_fld:
                 hb = per_hub_fh[hub_id].setdefault(fh, {})
                 if fld == "hr_tmp":
@@ -597,6 +711,10 @@ def main() -> None:
                     hb["gust_mph"] = max(0.0, v * 2.23694)
                 elif fld == "hr_cloud":
                     hb["cloud_pct"] = max(0.0, min(100.0, v))
+                elif fld == "hr_vis" and v >= 0.0:
+                    hb["vis_mi"] = min(max(v / 1609.344, 0.0), 15.0)
+                elif fld == "hr_vis_lt1_pct":
+                    hb["vis_lt1_pct"] = max(0.0, min(100.0, v))
                 elif fld == "hr_pop1h":
                     hb["pop_pct"] = max(0.0, min(100.0, v))
                 elif fld == "hr_pop6h" and "pop_pct" not in hb:
@@ -606,7 +724,7 @@ def main() -> None:
                 elif fld == "hr_qpf6h" and "qpf_in" not in hb:
                     hb["qpf_in"] = (max(0.0, v) / 25.4) / 6.0
                 continue
-            if fld == "tmp6":
+            if fld in ("tmp6", "vis6", "vis_lt1_6"):
                 continue
             b = _day_bucket(hub_id, date_iso)
             if fld == "tmax":
@@ -750,6 +868,10 @@ def main() -> None:
                     "ptype_sleet_pct": int(round(max(0.0, min(100.0, b["ptype_sleet_pct"])))),
                     "tstm_max_pct": int(round(max(0.0, min(100.0, b["tstm_max_pct"])))),
                     "gust_max_mph": int(round(max(0.0, b["gust_max_mph"]))),
+                    "min_vis_mi": finite_or_none(b["min_vis_mi"], 2) if b["min_vis_mi"] is not None else None,
+                    "vis_lt1_max_pct": int(round(max(0.0, min(100.0, b["vis_lt1_max_pct"])))),
+                    "fzfg_min_vis_mi": finite_or_none(b["fzfg_min_vis_mi"], 2) if b["fzfg_min_vis_mi"] is not None else None,
+                    "fzfg_vis_lt1_pct": int(round(max(0.0, min(100.0, b["fzfg_vis_lt1_pct"])))),
                 }
             )
         cities_out[hub_id] = rows
@@ -792,6 +914,8 @@ def main() -> None:
                     "cloud_pct": finite_or_none(_lerp("cloud_pct"), 0),
                     "pop_pct": finite_or_none(_lerp("pop_pct"), 0),
                     "qpf_in": finite_or_none(_lerp("qpf_in", 0.0), 3),
+                    "vis_mi": finite_or_none(_lerp("vis_mi"), 2),
+                    "vis_lt1_pct": finite_or_none(_lerp("vis_lt1_pct"), 0),
                 }
             )
         hourly_out[hub_id] = hr_rows

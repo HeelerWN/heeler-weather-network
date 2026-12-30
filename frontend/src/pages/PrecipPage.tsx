@@ -151,7 +151,42 @@ const ICE_BANDS: PrecipBand[] = [
   { min: 0.50, label: '0.50"+', hex: '#d946ef', rgba: [217, 70, 239, 232] },
 ];
 
-function bandsForPrecipType(pt: string): PrecipBand[] {
+// Freezing Fog probability color ramp (frost mist -> periwinkle -> rime violet -> frost magenta -> live/dense rose)
+const FZFG_PROB_BANDS: PrecipBand[] = [
+  { min: 15, label: '15–30%', hex: '#bae6fd', rgba: [186, 230, 253, 145] },
+  { min: 30, label: '30–50%', hex: '#7dd3fc', rgba: [125, 211, 252, 175] },
+  { min: 50, label: '50–70%', hex: '#818cf8', rgba: [129, 140, 248, 198] },
+  { min: 70, label: '70–85%', hex: '#c026d3', rgba: [192, 38, 211, 218] },
+  { min: 85, label: '85%+', hex: '#f43f5e', rgba: [244, 63, 94, 232] },
+];
+
+// Inverted Surface Visibility severity ramp: sev = clamp(4.0 - vis_mi, 0, 4.0)
+// Eliminates smearing of <=0.5 mi river-valley fog pockets by surrounding 10+ mi clear stations!
+const VIS_SEVERITY_BANDS: PrecipBand[] = [
+  { min: 1.0, label: '2–3 mi (Mist)', hex: '#bae6fd', rgba: [186, 230, 253, 140] },
+  { min: 2.0, label: '1–2 mi (Fog)', hex: '#38bdf8', rgba: [56, 189, 248, 175] },
+  { min: 3.0, label: '0.5–1 mi (Advisory)', hex: '#818cf8', rgba: [129, 140, 248, 200] },
+  { min: 3.5, label: '0.25–0.5 mi (Dense)', hex: '#c026d3', rgba: [192, 38, 211, 220] },
+  { min: 3.75, label: '≤0.25 mi (Near-Zero)', hex: '#f43f5e', rgba: [244, 63, 94, 234] },
+];
+
+function visToSeverity(visMi: number | null | undefined): number {
+  if (visMi == null || !Number.isFinite(visMi)) return 0;
+  return Math.max(0, 4.0 - Math.min(4.0, Math.max(0, visMi)));
+}
+
+function severityToVisMi(sev: number): number {
+  return Math.max(0.05, 4.0 - Math.min(4.0, Math.max(0, sev)));
+}
+
+function formatVisMi(visMi: number | null | undefined): string {
+  if (visMi == null || !Number.isFinite(visMi) || visMi >= 10) return '10+ mi';
+  if (visMi < 1) return `${visMi.toFixed(2)} mi`;
+  return `${visMi.toFixed(1)} mi`;
+}
+
+function bandsForPrecipType(pt: string, mode: 'likely' | 'worst' = 'likely'): PrecipBand[] {
+  if (pt === 'fzfg') return mode === 'worst' ? VIS_SEVERITY_BANDS : FZFG_PROB_BANDS;
   if (pt === 'snow') return SNOW_BANDS;
   if (pt === 'ice') return ICE_BANDS;
   return PRECIP_BANDS;
@@ -234,24 +269,33 @@ function interpolatePrecipAt(
   return wSum > 0 ? vSum / wSum : 0;
 }
 
+function sampleValueForPoint(p: PrecipPoint, mode: 'likely' | 'worst', isFzfg: boolean): number {
+  if (isFzfg) {
+    return mode === 'likely'
+      ? Math.max(0, Math.min(100, p.freezing_fog_pct ?? p.prob_pct ?? 0))
+      : visToSeverity(p.min_visibility_mi);
+  }
+  return mode === 'likely'
+    ? (p.most_likely_min_in + p.most_likely_max_in) * 0.5
+    : (p.worst_case_min_in + p.worst_case_max_in) * 0.5;
+}
+
 /**
- * Renders a full-map, Web Mercator-aligned filled QPF precipitation contour surface
- * with crisp isohyet band boundaries covering the entire visible map canvas.
+ * Renders a full-map, Web Mercator-aligned filled QPF / Freezing Fog / Surface Visibility contour surface
+ * with crisp contour band boundaries covering the entire visible map canvas.
  */
 function buildPrecipSurfaceDataUrl(
   points: PrecipPoint[],
   mode: 'likely' | 'worst',
-  bands: PrecipBand[]
+  bands: PrecipBand[],
+  isFzfg: boolean
 ): string | null {
   if (!points.length || typeof document === 'undefined') return null;
 
   const samples = points.map((p) => ({
     lat: p.lat,
     lon: p.lon,
-    val:
-      mode === 'likely'
-        ? (p.most_likely_min_in + p.most_likely_max_in) * 0.5
-        : (p.worst_case_min_in + p.worst_case_max_in) * 0.5,
+    val: sampleValueForPoint(p, mode, isFzfg),
   }));
 
   // Evaluate C1 local Modified Shepard KNN on a smooth 170x140 Web Mercator grid (~4ms),
@@ -351,10 +395,12 @@ interface CursorReadout {
   lat: number;
   lon: number;
   valIn: number;
+  modeKind: 'inches' | 'fzfg_pct' | 'vis_mi';
   bandLabel: string;
   nearestCity: string;
   nearestRange: string;
   dominantType: string;
+  windowLabel?: string | null;
 }
 
 export function PrecipPage({
@@ -476,11 +522,33 @@ export function PrecipPage({
 
   const activeTimeframe = data?.timeframe ?? timeframe;
   const activePrecipType = data?.precip_type ?? precipType;
-  const activeBands = useMemo(() => bandsForPrecipType(activePrecipType), [activePrecipType]);
+  const isFzfgData = activePrecipType === 'fzfg';
+  const isFzfgSelected = precipType === 'fzfg';
+  const leftBands = useMemo(() => bandsForPrecipType(activePrecipType, 'likely'), [activePrecipType]);
+  const rightBands = useMemo(() => bandsForPrecipType(activePrecipType, 'worst'), [activePrecipType]);
 
-  // Strict REFS 3 km 24h overlay matching: never fall back to snow bands on Rain, and hide on Ice/Sleet/3d/7d
+  // Clear cursor readouts cleanly whenever switching precip types or timeframes so stale units never linger
+  useEffect(() => {
+    setLikelyHover(null);
+    setWorstHover(null);
+  }, [activePrecipType, activeTimeframe]);
+
+  // Freezing Fog bridge/overpass safety callout when peak risk >= 25% or live METAR FZFG is active
+  const fzfgImpact = useMemo(() => {
+    if (!data || data.precip_type !== 'fzfg') return null;
+    const peakPct = data.max_freezing_fog_pct ?? 0;
+    const liveCities = data.points.filter((p) => p.in_arkansas && p.live_fzfg_active).map((p) => p.name);
+    if (peakPct < 25 && liveCities.length === 0) return null;
+    return {
+      peakPct,
+      minVisMi: data.min_visibility_mi ?? null,
+      liveCities,
+    };
+  }, [data]);
+
+  // Strict REFS 3 km 24h overlay matching: never fall back to snow bands on Rain, and hide on Ice/Sleet/Freezing Fog/3d/7d
   const activeRefsOverlayUrl =
-    activeTimeframe !== '1d' || timeframe !== '1d' || !refs3km
+    activeTimeframe !== '1d' || timeframe !== '1d' || !refs3km || isFzfgData || isFzfgSelected
       ? null
       : activePrecipType === 'snow'
       ? refs3km.snow_overlay_url
@@ -494,13 +562,28 @@ export function PrecipPage({
 
   // Precompute both full-map continuous contour PNGs whenever data changes (~12ms each)
   const likelySurfaceUrl = useMemo(
-    () => (data?.points?.length ? buildPrecipSurfaceDataUrl(data.points, 'likely', activeBands) : null),
-    [data, activeBands]
+    () => (data?.points?.length ? buildPrecipSurfaceDataUrl(data.points, 'likely', leftBands, isFzfgData) : null),
+    [data, leftBands, isFzfgData]
   );
   const worstSurfaceUrl = useMemo(
-    () => (data?.points?.length ? buildPrecipSurfaceDataUrl(data.points, 'worst', activeBands) : null),
-    [data, activeBands]
+    () => (data?.points?.length ? buildPrecipSurfaceDataUrl(data.points, 'worst', rightBands, isFzfgData) : null),
+    [data, rightBands, isFzfgData]
   );
+
+  const fzfgSortedArPoints = useMemo(() => {
+    if (!data?.points?.length) return [];
+    const ar = data.points.filter((p) => p.in_arkansas);
+    if (!isFzfgData) return ar;
+    return [...ar].sort((a, b) => {
+      const la = a.live_fzfg_active ? 1 : 0;
+      const lb = b.live_fzfg_active ? 1 : 0;
+      if (lb !== la) return lb - la;
+      const pa = a.freezing_fog_pct ?? a.prob_pct ?? 0;
+      const pb = b.freezing_fog_pct ?? b.prob_pct ?? 0;
+      if (pb !== pa) return pb - pa;
+      return (a.min_visibility_mi ?? 15) - (b.min_visibility_mi ?? 15);
+    });
+  }, [data, isFzfgData]);
 
   const renderSurfaceAndHover = (
     surfaceUrl: string | null,
@@ -509,6 +592,28 @@ export function PrecipPage({
     map: L.Map,
     grp: L.LayerGroup
   ) => {
+    const onOutMapCleanup = (map: L.Map) => {
+      const mapAny = map as L.Map & {
+        __heelerPrecipMove?: (e: L.LeafletMouseEvent) => void;
+        __heelerPrecipClick?: (e: L.LeafletMouseEvent) => void;
+        __heelerPrecipOut?: () => void;
+      };
+      if (mapAny.__heelerPrecipMove) {
+        map.off('mousemove', mapAny.__heelerPrecipMove);
+        mapAny.__heelerPrecipMove = undefined;
+      }
+      if (mapAny.__heelerPrecipClick) {
+        map.off('click', mapAny.__heelerPrecipClick);
+        mapAny.__heelerPrecipClick = undefined;
+      }
+      if (mapAny.__heelerPrecipOut) {
+        map.off('mouseout', mapAny.__heelerPrecipOut);
+        mapAny.__heelerPrecipOut = undefined;
+      }
+      return mapAny;
+    };
+
+    const mapAny = onOutMapCleanup(map);
     if (!data?.points?.length || !surfaceUrl) return;
 
     const bounds: L.LatLngBoundsExpression = [
@@ -524,7 +629,7 @@ export function PrecipPage({
     }).addTo(grp);
 
     // Optional native 3 km NOAA REFS 24h Flash Flood (FFRI) or Heavy Snow Band overlay
-    if (showRefs3km && refs3km && activeRefsOverlayUrl) {
+    if (!isFzfgData && showRefs3km && refs3km && activeRefsOverlayUrl) {
       L.imageOverlay(resolveApiUrl(activeRefsOverlayUrl), refs3km.bounds as L.LatLngBoundsExpression, {
         pane: 'surfacePane',
         opacity: 0.65,
@@ -532,32 +637,19 @@ export function PrecipPage({
       }).addTo(grp);
     }
 
+    const modeBands = mode === 'likely' ? leftBands : rightBands;
     const samples = data.points.map((p) => ({
       lat: p.lat,
       lon: p.lon,
-      val:
-        mode === 'likely'
-          ? (p.most_likely_min_in + p.most_likely_max_in) * 0.5
-          : (p.worst_case_min_in + p.worst_case_max_in) * 0.5,
+      val: sampleValueForPoint(p, mode, isFzfgData),
     }));
 
     const arPoints = data.points.filter((p) => p.in_arkansas);
 
-    // Attach cursor hover readout directly on map so active ERO/WSSI overlays never block Hover HUD updates
-    const mapAny = map as L.Map & {
-      __heelerPrecipMove?: (e: L.LeafletMouseEvent) => void;
-      __heelerPrecipClick?: (e: L.LeafletMouseEvent) => void;
-      __heelerPrecipOut?: () => void;
-    };
-    if (mapAny.__heelerPrecipMove) map.off('mousemove', mapAny.__heelerPrecipMove);
-    if (mapAny.__heelerPrecipClick) map.off('click', mapAny.__heelerPrecipClick);
-    if (mapAny.__heelerPrecipOut) map.off('mouseout', mapAny.__heelerPrecipOut);
-
     let lastTouchTapTs = 0;
     const onMove = (e: L.LeafletMouseEvent) => {
       const { lat, lng } = e.latlng;
-      const valIn = interpolatePrecipAt(lat, lng, samples);
-      const bIdx = bandIndexForInches(valIn, activeBands);
+      const rawVal = interpolatePrecipAt(lat, lng, samples);
       let nearest = arPoints[0] ?? data.points[0];
       let bestD2 = Infinity;
       for (const p of arPoints) {
@@ -567,20 +659,53 @@ export function PrecipPage({
           nearest = p;
         }
       }
-      setHover({
-        lat,
-        lon: lng,
-        valIn,
-        bandLabel:
-          bIdx >= 0
-            ? activeBands[bIdx].label
-            : activePrecipType === 'snow'
-            ? 'Trace / None (<0.1")'
-            : 'Dry (<0.01")',
-        nearestCity: `${nearest.name}, ${nearest.state}`,
-        nearestRange: mode === 'likely' ? nearest.most_likely_label : nearest.worst_case_label,
-        dominantType: nearest.dominant_type,
-      });
+      if (isFzfgData) {
+        const modeKind = mode === 'likely' ? 'fzfg_pct' : 'vis_mi';
+        const roundedPct = Math.round(Math.max(0, Math.min(100, rawVal)));
+        const bIdx =
+          mode === 'likely'
+            ? bandIndexForInches(roundedPct, modeBands)
+            : bandIndexForInches(rawVal, modeBands);
+        // For visibility pixels below the 3.0 mi threshold (`rawVal < 1.0`), clamp to 3.1+ so Hover HUD
+        // cleanly reports `>3 mi (Clear)` with zero clamped `~3.8 mi` or `~3.0 mi (Clear)` contradictions!
+        const displayVal = mode === 'likely' ? roundedPct : bIdx < 0 ? 10 : severityToVisMi(rawVal);
+        setHover({
+          lat,
+          lon: lng,
+          valIn: displayVal,
+          modeKind,
+          bandLabel:
+            bIdx >= 0
+              ? modeBands[bIdx].label
+              : mode === 'likely'
+              ? 'Low / None (<15%)'
+              : 'Clear',
+          nearestCity: `${nearest.name}, ${nearest.state}`,
+          nearestRange:
+            mode === 'likely'
+              ? `${Math.round(Number(nearest.freezing_fog_pct ?? nearest.prob_pct ?? 0) || 0)}% risk`
+              : formatVisMi(nearest.min_visibility_mi),
+          dominantType: nearest.dominant_type,
+          windowLabel: nearest.freezing_fog_window ?? null,
+        });
+      } else {
+        const bIdx = bandIndexForInches(rawVal, modeBands);
+        setHover({
+          lat,
+          lon: lng,
+          valIn: rawVal,
+          modeKind: 'inches',
+          bandLabel:
+            bIdx >= 0
+              ? modeBands[bIdx].label
+              : activePrecipType === 'snow'
+              ? 'Trace / None (<0.1")'
+              : 'Dry (<0.01")',
+          nearestCity: `${nearest.name}, ${nearest.state}`,
+          nearestRange: mode === 'likely' ? nearest.most_likely_label : nearest.worst_case_label,
+          dominantType: nearest.dominant_type,
+        });
+      }
     };
     const onClick = (e: L.LeafletMouseEvent) => {
       lastTouchTapTs = Date.now();
@@ -600,6 +725,51 @@ export function PrecipPage({
 
     const alertRenderer = getAlertSvgRenderer(map);
     const pinRenderer = getPinSvgRenderer(map);
+
+    // Interactive Freezing Fog & Low-Visibility hub pins (live METAR FZFG + elevated risk pockets)
+    if (isFzfgData) {
+      for (const p of data.points) {
+        const riskPct = Math.round(Number(p.freezing_fog_pct ?? p.prob_pct ?? 0) || 0);
+        const visMi = p.min_visibility_mi;
+        const liveFz = !!p.live_fzfg_active;
+        const highlight =
+          mode === 'likely'
+            ? liveFz || riskPct >= 20
+            : liveFz || (visMi != null && visMi <= 3.0);
+        if (!highlight) continue;
+        // Derive pin fill directly from active contour band ramp so pins match contours & legend 1-to-1
+        const bandVal = mode === 'likely' ? riskPct : visToSeverity(visMi);
+        const bandRef = mode === 'likely' ? FZFG_PROB_BANDS : VIS_SEVERITY_BANDS;
+        const pbIdx = bandIndexForInches(bandVal, bandRef);
+        const fillColor = liveFz ? '#f43f5e' : pbIdx >= 0 ? bandRef[pbIdx].hex : '#bae6fd';
+        const marker = L.circleMarker([p.lat, p.lon], {
+          pane: 'pinPane',
+          renderer: pinRenderer,
+          bubblingMouseEvents: false,
+          radius: liveFz ? 7.5 : p.in_arkansas ? 5.8 : 4.2,
+          color: liveFz ? '#fef08a' : '#0f172a',
+          weight: liveFz ? 2.2 : 1.5,
+          fillColor,
+          fillOpacity: 0.94,
+        });
+        const winLine = p.freezing_fog_window
+          ? `<div class="text-[10.5px] text-slate-300">Peak Window: <strong>${escapeHtml(p.freezing_fog_window)}</strong></div>`
+          : '';
+        const liveLine = liveFz
+          ? `<div class="text-[10.5px] font-bold text-rose-300">● LIVE FREEZING FOG REPORTED${p.live_visibility_mi != null ? ` (${escapeHtml(formatVisMi(p.live_visibility_mi))})` : ''}</div>`
+          : p.live_visibility_mi != null
+          ? `<div class="text-[10.5px] text-slate-300">Live Airport Visibility: ${escapeHtml(formatVisMi(p.live_visibility_mi))}</div>`
+          : '';
+        const tipHtml = `<div class="space-y-0.5"><div class="font-bold" style="color:${fillColor}">${escapeHtml(p.name)}, ${escapeHtml(p.state)}</div><div class="text-[11px] text-slate-200">Freezing Fog Risk: <strong>${riskPct}%</strong> · Min Vis: <strong>${escapeHtml(formatVisMi(visMi))}</strong></div>${winLine}${liveLine}</div>`;
+        marker.bindTooltip(tipHtml, { direction: 'top', className: 'heeler-tooltip' });
+        marker.bindPopup(
+          `<div style="min-width:195px;font-family:system-ui,sans-serif;font-size:12px;line-height:1.4;">${tipHtml}</div>`,
+          { className: 'heeler-tooltip' }
+        );
+        marker.addTo(grp);
+      }
+      return;
+    }
 
     // Optional NOAA WPC Excessive Rainfall Outlook (Flash Flood Risk) polygon overlay
     if (showEro && ero?.geojson?.features?.length) {
@@ -732,37 +902,46 @@ export function PrecipPage({
     hover ? (
       <div className="rounded-xl bg-slate-950/90 backdrop-blur border border-white/15 px-3 py-1.5 shadow-lg text-[11px] tabular-nums">
         <div className="font-bold text-white">
-          {label}: <span className="text-[#82b8d9] font-mono">~{hover.valIn.toFixed(2)}&quot;</span>{' '}
+          {label}:{' '}
+          <span className="text-[#82b8d9] font-mono">
+            {hover.modeKind === 'fzfg_pct'
+              ? `~${Math.round(hover.valIn)}%`
+              : hover.modeKind === 'vis_mi'
+              ? hover.valIn > 3.05
+                ? '>3 mi'
+                : `~${hover.valIn < 1 ? hover.valIn.toFixed(2) : hover.valIn.toFixed(1)} mi`
+              : `~${hover.valIn.toFixed(2)}"`}
+          </span>{' '}
           <span className="text-slate-300 font-normal">({hover.bandLabel})</span>
         </div>
         <div className="text-[10px] text-slate-300">
           Near {hover.nearestCity}: <strong className="font-mono text-[#e5a852]">{hover.nearestRange}</strong> ·{' '}
+          {hover.windowLabel ? `${hover.windowLabel} · ` : ''}
           {hover.dominantType}
         </div>
       </div>
     ) : (
       <div className="rounded-lg bg-slate-950/80 border border-white/10 px-2.5 py-1 text-[10px] text-slate-300">
-        {isCompact ? 'Tap map to view local total & pin forecast' : 'Hover for local total · tap to pin forecast'}
+        {isFzfgData
+          ? isCompact
+            ? 'Tap map for local freezing fog risk & visibility'
+            : 'Hover for local risk & visibility · tap to pin forecast'
+          : isCompact
+          ? 'Tap map to view local total & pin forecast'
+          : 'Hover for local total · tap to pin forecast'}
       </div>
     );
 
-  const scaleTitle =
-    activePrecipType === 'snow'
-      ? 'Snowfall Scale:'
-      : activePrecipType === 'ice'
-      ? 'Freezing Rain (Glaze Ice) Scale:'
-      : 'Accumulation Scale:';
-
-  const legendEl = (
+  const buildLegendEl = (title: string, bands: PrecipBand[], includeHydroExtras: boolean) => (
     <div className="flex flex-wrap items-center gap-2.5 text-xs">
-      <span className="font-semibold text-slate-600 dark:text-slate-300">{scaleTitle}</span>
-      {activeBands.map((item) => (
+      <span className="font-semibold text-slate-600 dark:text-slate-300">{title}</span>
+      {bands.map((item) => (
         <span key={item.label} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
           <span className="w-3.5 h-3 rounded-sm border border-white/30" style={{ background: item.hex }} />
           <span className="font-mono text-[11px]">{item.label}</span>
         </span>
       ))}
-      {showRefs3km && activeRefsOverlayUrl && (
+      {includeHydroExtras && showRefs3km && activeRefsOverlayUrl && (
         <span className="inline-flex items-center gap-1.5 pl-2 ml-1 border-l border-slate-300 dark:border-slate-700 text-fuchsia-700 dark:text-fuchsia-300 font-semibold">
           <span
             className="w-3.5 h-3 rounded-sm border border-white/40"
@@ -775,7 +954,7 @@ export function PrecipPage({
           <span>{refsIsSnowOverlay ? 'REFS 3 km Snow Prob' : 'REFS 3 km Flash Flood Prob'}</span>
         </span>
       )}
-      {(showRivers || showEro) && (rivers?.flash_hydro?.hotspots?.length ?? 0) > 0 && (
+      {includeHydroExtras && (showRivers || showEro) && (rivers?.flash_hydro?.hotspots?.length ?? 0) > 0 && (
         <span className="inline-flex items-center gap-1.5 pl-2 ml-1 border-l border-slate-300 dark:border-slate-700 text-amber-700 dark:text-amber-300 font-semibold">
           <span className="w-3 h-3 rounded-full border-2 border-yellow-200 bg-amber-500" />
           <span>FLASH 1 km Runoff Hotspot</span>
@@ -783,6 +962,21 @@ export function PrecipPage({
       )}
     </div>
   );
+
+  const scaleTitle =
+    activePrecipType === 'fzfg'
+      ? 'Freezing Fog Risk:'
+      : activePrecipType === 'snow'
+      ? 'Snowfall Scale:'
+      : activePrecipType === 'ice'
+      ? 'Freezing Rain (Glaze Ice) Scale:'
+      : 'Accumulation Scale:';
+
+  const leftLegendEl = buildLegendEl(scaleTitle, leftBands, !isFzfgData);
+  const rightLegendEl = isFzfgData
+    ? buildLegendEl('Min Surface Visibility:', rightBands, false)
+    : leftLegendEl;
+  const fzfgTfLabel = activeTimeframe === '1d' ? 'Next 24 Hours' : 'Next 72 Hours (High-Res Window)';
 
   return (
     <div className="space-y-5">
@@ -792,10 +986,12 @@ export function PrecipPage({
           <CloudRain className="w-5 h-5 text-cyan-500" />
           <div>
             <h1 className="font-bold text-lg text-slate-900 dark:text-white">
-              Arkansas Rain, Snow &amp; Ice Maps
+              Arkansas Rain, Snow, Ice &amp; Freezing Fog Maps
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Comparing Most Likely totals alongside High-End / Worst-Case totals (1-in-10 chance of reaching this)
+              {isFzfgSelected
+                ? 'Direct 3 km HRRR + 2.5 km NBM surface visibility, live METAR FZFG, GOES-19 fog & 1 km valley cold-air drainage'
+                : 'Comparing Most Likely totals alongside High-End / Worst-Case totals (1-in-10 chance of reaching this)'}
             </p>
           </div>
         </div>
@@ -829,6 +1025,7 @@ export function PrecipPage({
               { id: 'snow', label: 'Snow' },
               { id: 'ice', label: 'Freezing Rain' },
               { id: 'sleet', label: 'Sleet' },
+              { id: 'fzfg', label: 'Freezing Fog' },
             ].map((pt) => (
               <button
                 key={pt.id}
@@ -862,50 +1059,78 @@ export function PrecipPage({
                 : `Flash Flood Hotspots${refs3km && refs3km.ffri_peak_pct > 0 ? ` (${refs3km.ffri_peak_pct}%)` : ''}`}
             </button>
           )}
-          <button
-            type="button"
-            aria-pressed={showEro}
-            onClick={() => setShowEro((v) => !v)}
-            title="Toggle official NOAA Flash Flood Risk outlook (Excessive Rainfall Outlook)"
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
-              showEro
-                ? 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40'
-                : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
-            }`}
-          >
-            <Droplets className="w-3.5 h-3.5" />
-            Flash Flood Risk{ero && ero.max_category !== 'NONE' ? ` (${eroCategoryStyle(ero.max_category).short})` : ''}
-          </button>
-          <button
-            type="button"
-            aria-pressed={showWssi}
-            onClick={() => setShowWssi((v) => !v)}
-            title="Toggle official NOAA Winter Storm Impact outlook"
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
-              showWssi
-                ? 'bg-indigo-600/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/40'
-                : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
-            }`}
-          >
-            <Snowflake className="w-3.5 h-3.5" />
-            Winter Impact{wssi && wssi.max_impact !== 'NONE' ? ` (${wssiImpactStyle(wssi.max_impact).short})` : ''}
-          </button>
-          <button
-            type="button"
-            aria-pressed={showRivers}
-            onClick={() => setShowRivers((v) => !v)}
-            title="Toggle live NOAA Arkansas River & Flood Gauges on maps"
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
-              showRivers
-                ? 'bg-sky-600/15 text-sky-700 dark:text-sky-300 border-sky-500/40'
-                : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
-            }`}
-          >
-            <Waves className="w-3.5 h-3.5" />
-            River Gauges{rivers ? ` (${rivers.gauges.length})` : ''}
-          </button>
+          {!isFzfgSelected && (
+            <>
+              <button
+                type="button"
+                aria-pressed={showEro}
+                onClick={() => setShowEro((v) => !v)}
+                title="Toggle official NOAA Flash Flood Risk outlook (Excessive Rainfall Outlook)"
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                  showEro
+                    ? 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40'
+                    : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
+                }`}
+              >
+                <Droplets className="w-3.5 h-3.5" />
+                Flash Flood Risk{ero && ero.max_category !== 'NONE' ? ` (${eroCategoryStyle(ero.max_category).short})` : ''}
+              </button>
+              <button
+                type="button"
+                aria-pressed={showWssi}
+                onClick={() => setShowWssi((v) => !v)}
+                title="Toggle official NOAA Winter Storm Impact outlook"
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                  showWssi
+                    ? 'bg-indigo-600/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/40'
+                    : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
+                }`}
+              >
+                <Snowflake className="w-3.5 h-3.5" />
+                Winter Impact{wssi && wssi.max_impact !== 'NONE' ? ` (${wssiImpactStyle(wssi.max_impact).short})` : ''}
+              </button>
+              <button
+                type="button"
+                aria-pressed={showRivers}
+                onClick={() => setShowRivers((v) => !v)}
+                title="Toggle live NOAA Arkansas River & Flood Gauges on maps"
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                  showRivers
+                    ? 'bg-sky-600/15 text-sky-700 dark:text-sky-300 border-sky-500/40'
+                    : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
+                }`}
+              >
+                <Waves className="w-3.5 h-3.5" />
+                River Gauges{rivers ? ` (${rivers.gauges.length})` : ''}
+              </button>
+            </>
+          )}
         </div>
       </div>
+
+      {/* High-Res 72h Horizon Note when 7-Day is selected on Freezing Fog */}
+      {isFzfgSelected && timeframe === '7d' && (
+        <div className="rounded-xl border border-sky-500/35 bg-sky-500/10 dark:bg-sky-950/30 px-4 py-2.5 text-xs text-sky-900 dark:text-sky-200">
+          <strong>High-Resolution Visibility Horizon:</strong> Direct 3 km HRRR &amp; 2.5 km NBM v5.1 surface visibility guidance covers the next <strong>72 hours (3-Day window)</strong>. Beyond Day 3, radiation fog depends on exact overnight wind and cloud timing.
+        </div>
+      )}
+
+      {/* Freezing Fog Bridge & Overpass Rime-Frost Safety Callout */}
+      {fzfgImpact && (
+        <div className="rounded-xl border-2 border-cyan-500/60 bg-cyan-500/10 dark:bg-cyan-950/40 px-4 py-3 flex items-start gap-3">
+          <Snowflake className="w-5 h-5 text-cyan-500 dark:text-cyan-300 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-bold text-sm text-cyan-900 dark:text-cyan-100">
+              {fzfgImpact.liveCities.length > 0
+                ? `Active Freezing Fog Reported (${fzfgImpact.liveCities.slice(0, 3).join(', ')}) — Slick Bridges & Reduced Visibility`
+                : `Freezing Fog Potential Across Arkansas (Peak ${fzfgImpact.peakPct}%${fzfgImpact.minVisMi != null ? ` · Visibility down to ${formatVisMi(fzfgImpact.minVisMi)}` : ''})`}
+            </p>
+            <p className="text-xs text-cyan-950/90 dark:text-cyan-100/85 leading-relaxed">
+              Supercooled fog droplets freeze on contact with sub-freezing elevated bridges, overpasses, river-valley roadways, and power lines — creating patchy invisible rime glaze and rapid visibility drops even when radar shows zero precipitation. Slow down and use low-beam headlights.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* >= 0.25" Ice Storm Power-Outage Threshold Callout (NSSL/NWS Criteria) */}
       {iceStormImpact && (
@@ -926,7 +1151,7 @@ export function PrecipPage({
       )}
 
       {/* Official NOAA WPC Excessive Rainfall Outlook (Flash Flood Risk) Callout */}
-      {showEro && ero && ero.max_category !== 'NONE' && (
+      {!isFzfgData && !isFzfgSelected && showEro && ero && ero.max_category !== 'NONE' && (
         <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 dark:bg-emerald-950/30 px-4 py-3 flex flex-wrap items-start justify-between gap-3">
           <div className="flex items-start gap-2.5">
             <AlertTriangle className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
@@ -960,7 +1185,7 @@ export function PrecipPage({
       )}
 
       {/* Official NOAA WPC Winter Storm Severity Index (WSSI) Callout */}
-      {showWssi && wssi && wssi.max_impact !== 'NONE' && (
+      {!isFzfgData && !isFzfgSelected && showWssi && wssi && wssi.max_impact !== 'NONE' && (
         <div className="rounded-xl border border-indigo-500/40 bg-indigo-500/10 dark:bg-indigo-950/35 px-4 py-3 flex flex-wrap items-start justify-between gap-3">
           <div className="flex items-start gap-2.5">
             <Snowflake className="w-4 h-4 text-indigo-500 dark:text-indigo-300 shrink-0 mt-0.5" />
@@ -994,7 +1219,7 @@ export function PrecipPage({
       )}
 
       {/* High-Res 24-Hr Flash Flood & Heavy Rain/Snow Outlook (NOAA REFS) */}
-      {activeTimeframe === '1d' && timeframe === '1d' && refs3km && (
+      {!isFzfgData && !isFzfgSelected && activeTimeframe === '1d' && timeframe === '1d' && refs3km && (
         <div className="rounded-2xl border border-fuchsia-500/30 bg-fuchsia-950/10 dark:bg-fuchsia-950/25 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -1052,9 +1277,44 @@ export function PrecipPage({
       {loading && data && (
         <ForecastUpdatingBanner
           accent="cyan"
-          message={`Updating ${tfLabel} precipitation outlook...`}
-          detail="Recalculating Most Likely & High-End totals and local summary..."
+          message={
+            isFzfgSelected
+              ? `Updating ${timeframe === '1d' ? '24-Hour' : '72-Hour'} freezing fog & visibility maps...`
+              : `Updating ${tfLabel} precipitation outlook...`
+          }
+          detail={
+            isFzfgSelected
+              ? 'Blending 3 km HRRR visibility, 2.5 km NBM fog probability, live airport sensors & valley drainage...'
+              : 'Recalculating Most Likely & High-End totals and local summary...'
+          }
         />
+      )}
+
+      {/* Surface fetch error banner even when stale previous-tab data exists so failed tab switches never masquerade */}
+      {!loading && error && data && (
+        <div className="rounded-xl border border-amber-500/45 bg-amber-500/10 dark:bg-amber-950/35 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+            <div className="text-slate-800 dark:text-slate-200">
+              <strong>
+                {data.precip_type !== precipType || data.timeframe !== timeframe
+                  ? `Could not load ${isFzfgSelected ? 'Freezing Fog & Visibility' : `${tfLabel} ${precipType}`} data`
+                  : 'Live map refresh interrupted'}
+                .
+              </strong>{' '}
+              Showing previously loaded view until connection recovers.
+            </div>
+          </div>
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="px-3 py-1.5 rounded-lg font-semibold bg-amber-600 hover:bg-amber-500 text-white transition cursor-pointer"
+            >
+              Retry
+            </button>
+          )}
+        </div>
       )}
 
       {/* AI Precipitation Discussion */}
@@ -1068,54 +1328,70 @@ export function PrecipPage({
       {loading && !data ? (
         <ForecastLoadingCard
           accent="cyan"
-          title={`Preparing ${tfLabel} precipitation forecast across Arkansas...`}
-          detail="Updating Arkansas rain, snow &amp; ice totals, official NOAA flash flood &amp; winter outlooks, and live river gauges..."
+          title={
+            isFzfgSelected
+              ? `Preparing ${timeframe === '1d' ? '24-Hour' : '72-Hour'} freezing fog & visibility maps across Arkansas...`
+              : `Preparing ${tfLabel} precipitation forecast across Arkansas...`
+          }
+          detail={
+            isFzfgSelected
+              ? 'Loading 3 km HRRR surface visibility, 2.5 km NBM fog probability, GOES-19 satellite fog, and live airport visibility sensors...'
+              : 'Updating Arkansas rain, snow & ice totals, official NOAA flash flood & winter outlooks, and live river gauges...'
+          }
         />
       ) : data ? (
           <>
             {/* Side-by-Side Full-Map Color-Filled Contour Maps */}
             <div className={`grid ${viewMode === 'desktop' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} gap-5`}>
               <ArkansasBaseMap
-                title={`Most Likely Total — ${tfLabel}`}
-                subtitle={`Best-estimate forecast across Arkansas (peak ${data.max_most_likely_in.toFixed(2)}")`}
-                badgeText={data.meta.ai_active ? 'MOST LIKELY' : 'BACKUP MODEL'}
-                badgeVariant={data.meta.ai_active ? 'ai' : 'failover'}
+                title={isFzfgData ? `Freezing Fog Probability — ${fzfgTfLabel}` : `Most Likely Total — ${tfLabel}`}
+                subtitle={
+                  isFzfgData
+                    ? `Sub-freezing supercooled fog risk across Arkansas (peak ${data.max_freezing_fog_pct ?? 0}%)`
+                    : `Best-estimate forecast across Arkansas (peak ${data.max_most_likely_in.toFixed(2)}")`
+                }
+                badgeText={isFzfgData ? 'FREEZING FOG RISK' : data.meta.ai_active ? 'MOST LIKELY' : 'BACKUP MODEL'}
+                badgeVariant={isFzfgData ? 'ai' : data.meta.ai_active ? 'ai' : 'failover'}
                 dark={dark}
                 domainGeo={domainGeo}
                 heightClass={mapHeight}
                 initialZoom={mapZoom}
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
-                bottomLeftOverlay={renderHoverHud(likelyHover, 'Most Likely')}
-                deps={[data, likelySurfaceUrl, rivers, showRivers, ero, showEro, wssi, showWssi, showRefs3km, refs3km, activeRefsOverlayUrl]}
+                bottomLeftOverlay={renderHoverHud(likelyHover, isFzfgData ? 'Freezing Fog Risk' : 'Most Likely')}
+                deps={[data, likelySurfaceUrl, isFzfgData, rivers, showRivers, ero, showEro, wssi, showWssi, showRefs3km, refs3km, activeRefsOverlayUrl]}
                 renderOverlays={(map, grp) =>
                   renderSurfaceAndHover(likelySurfaceUrl, 'likely', setLikelyHover, map, grp)
                 }
-                legend={legendEl}
+                legend={leftLegendEl}
               />
 
               <ArkansasBaseMap
-                title={`High-End / Worst-Case Total — ${tfLabel}`}
-                subtitle={`Upper-end scenario: ~1-in-10 chance of reaching this (peak ${data.max_worst_case_in.toFixed(2)}")`}
-                badgeText="HIGH-END (1-IN-10)"
-                badgeVariant="failover"
+                title={isFzfgData ? `Minimum Surface Visibility — ${fzfgTfLabel}` : `High-End / Worst-Case Total — ${tfLabel}`}
+                subtitle={
+                  isFzfgData
+                    ? `Lowest modeled/observed visibility across Arkansas (low ${formatVisMi(data.min_visibility_mi)})`
+                    : `Upper-end scenario: ~1-in-10 chance of reaching this (peak ${data.max_worst_case_in.toFixed(2)}")`
+                }
+                badgeText={isFzfgData ? 'SURFACE VISIBILITY' : 'HIGH-END (1-IN-10)'}
+                badgeVariant={isFzfgData ? 'ai' : 'failover'}
                 dark={dark}
                 domainGeo={domainGeo}
                 heightClass={mapHeight}
                 initialZoom={mapZoom}
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
-                bottomLeftOverlay={renderHoverHud(worstHover, 'High-End')}
-                deps={[data, worstSurfaceUrl, rivers, showRivers, ero, showEro, wssi, showWssi, showRefs3km, refs3km, activeRefsOverlayUrl]}
+                bottomLeftOverlay={renderHoverHud(worstHover, isFzfgData ? 'Min Visibility' : 'High-End')}
+                deps={[data, worstSurfaceUrl, isFzfgData, rivers, showRivers, ero, showEro, wssi, showWssi, showRefs3km, refs3km, activeRefsOverlayUrl]}
                 renderOverlays={(map, grp) =>
                   renderSurfaceAndHover(worstSurfaceUrl, 'worst', setWorstHover, map, grp)
                 }
-                legend={legendEl}
+                legend={rightLegendEl}
               />
             </div>
 
             {/* Live Arkansas River & Flood Stage Monitor */}
-            {rivers && (
+            {!isFzfgData && rivers && (
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 overflow-hidden">
                 <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -1286,31 +1562,53 @@ export function PrecipPage({
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
                 <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                  Town-by-Town Accumulation Ranges ({tfLabel})
+                  {isFzfgData
+                    ? `Town-by-Town Freezing Fog & Visibility Outlook (${fzfgTfLabel})`
+                    : `Town-by-Town Accumulation Ranges (${tfLabel})`}
                 </h3>
               </div>
               {isCompact ? (
                 <div className={`p-3 grid ${viewMode === 'tablet' ? 'grid-cols-2' : 'grid-cols-1'} gap-2.5 text-xs`}>
-                  {data.points.filter((p) => p.in_arkansas).map((p) => (
+                  {fzfgSortedArPoints.map((p) => (
                     <div
                       key={p.id}
                       className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3 space-y-1"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-slate-900 dark:text-white">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="font-semibold text-slate-900 dark:text-white inline-flex items-center gap-1.5">
                           {p.name}, {p.state}
+                          {isFzfgData && p.live_fzfg_active && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-600 dark:text-rose-300 text-[9.5px] font-mono">
+                              LIVE FZFG
+                            </span>
+                          )}
                         </span>
-                        <span className="font-mono text-cyan-600 dark:text-cyan-400 font-semibold">
-                          {p.prob_pct}% · {p.dominant_type}
+                        <span className={`font-mono text-[11px] font-semibold ${p.live_fzfg_active ? 'text-rose-500' : 'text-cyan-600 dark:text-cyan-400'}`}>
+                          {isFzfgData
+                            ? `${p.freezing_fog_pct ?? p.prob_pct}% · ${p.dominant_type}`
+                            : `${p.prob_pct}% · ${p.dominant_type}`}
                         </span>
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
-                        <span className="text-slate-700 dark:text-slate-200">
-                          Likely: <strong>{p.most_likely_label}</strong>
-                        </span>
-                        <span className="text-amber-600 dark:text-amber-400">
-                          Worst: <strong>{p.worst_case_label}</strong>
-                        </span>
+                        {isFzfgData ? (
+                          <>
+                            <span className="text-slate-700 dark:text-slate-200">
+                              Min Vis: <strong>{formatVisMi(p.min_visibility_mi)}</strong>
+                            </span>
+                            <span className="text-cyan-700 dark:text-cyan-300">
+                              {p.freezing_fog_window ?? '—'}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="text-slate-700 dark:text-slate-200">
+                              Likely: <strong>{p.most_likely_label}</strong>
+                            </span>
+                            <span className="text-amber-600 dark:text-amber-400">
+                              Worst: <strong>{p.worst_case_label}</strong>
+                            </span>
+                          </>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -1321,25 +1619,32 @@ export function PrecipPage({
                   <thead className="bg-slate-50 dark:bg-slate-950/70 text-slate-500 dark:text-slate-400 uppercase text-[11px]">
                     <tr>
                       <th className="px-4 py-2.5">City</th>
-                      <th className="px-4 py-2.5">Dominant Type</th>
-                      <th className="px-4 py-2.5">Chance</th>
-                      <th className="px-4 py-2.5">Most Likely Range</th>
-                      <th className="px-4 py-2.5">Worst-Case Range</th>
+                      <th className="px-4 py-2.5">{isFzfgData ? 'Status' : 'Dominant Type'}</th>
+                      <th className="px-4 py-2.5">{isFzfgData ? 'Freezing Fog Risk' : 'Chance'}</th>
+                      <th className="px-4 py-2.5">{isFzfgData ? 'Min Visibility' : 'Most Likely Range'}</th>
+                      <th className="px-4 py-2.5">{isFzfgData ? 'Peak Window' : 'Worst-Case Range'}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                    {data.points.filter((p) => p.in_arkansas).map((p) => (
+                    {fzfgSortedArPoints.map((p) => (
                       <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                         <td className="px-4 py-2 font-semibold text-slate-900 dark:text-white">
                           {p.name}, {p.state}
+                          {isFzfgData && p.live_fzfg_active && (
+                            <span className="ml-2 px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-600 dark:text-rose-300 text-[10px] font-mono">
+                              LIVE FZFG
+                            </span>
+                          )}
                         </td>
                         <td className="px-4 py-2 text-slate-600 dark:text-slate-300">{p.dominant_type}</td>
-                        <td className="px-4 py-2 font-mono text-cyan-600 dark:text-cyan-400">{p.prob_pct}%</td>
+                        <td className="px-4 py-2 font-mono text-cyan-600 dark:text-cyan-400">
+                          {isFzfgData ? `${p.freezing_fog_pct ?? p.prob_pct}%` : `${p.prob_pct}%`}
+                        </td>
                         <td className="px-4 py-2 font-mono font-semibold text-slate-900 dark:text-white">
-                          {p.most_likely_label}
+                          {isFzfgData ? formatVisMi(p.min_visibility_mi) : p.most_likely_label}
                         </td>
                         <td className="px-4 py-2 font-mono font-semibold text-amber-600 dark:text-amber-400">
-                          {p.worst_case_label}
+                          {isFzfgData ? p.freezing_fog_window ?? '—' : p.worst_case_label}
                         </td>
                       </tr>
                     ))}
@@ -1353,11 +1658,15 @@ export function PrecipPage({
         <div className="rounded-2xl border border-cyan-500/30 bg-white dark:bg-slate-900/80 p-6 flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1">
             <p className="font-semibold text-slate-900 dark:text-white">
-              Precipitation maps are temporarily unavailable
+              {isFzfgSelected
+                ? 'Freezing Fog & Visibility maps are temporarily unavailable'
+                : 'Precipitation maps are temporarily unavailable'}
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400">
               {error
                 ? 'The live forecast engine is reconnecting. Core NWS forecasts and live warnings remain available on the Home tab.'
+                : isFzfgSelected
+                ? 'No freezing fog visibility dataset returned yet. Please retry in a moment.'
                 : 'No precipitation dataset returned yet. Please retry in a moment.'}
             </p>
           </div>
