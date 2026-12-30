@@ -182,7 +182,7 @@ function severityToVisMi(sev: number): number {
 function formatVisMi(visMi: number | null | undefined): string {
   if (visMi == null || !Number.isFinite(visMi) || visMi >= 10) return '10+ mi';
   if (visMi < 1) return `${visMi.toFixed(2)} mi`;
-  return `${visMi.toFixed(1)} mi`;
+  return `${(Math.round(visMi * 10) / 10).toFixed(1)} mi`;
 }
 
 function bandsForPrecipType(pt: string, mode: 'likely' | 'worst' = 'likely'): PrecipBand[] {
@@ -766,6 +766,7 @@ export function PrecipPage({
           `<div style="min-width:195px;font-family:system-ui,sans-serif;font-size:12px;line-height:1.4;">${tipHtml}</div>`,
           { className: 'heeler-tooltip' }
         );
+        marker.on('popupopen', () => marker.closeTooltip());
         marker.addTo(grp);
       }
       return;
@@ -1563,7 +1564,7 @@ export function PrecipPage({
               <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
                 <h3 className="font-bold text-sm text-slate-900 dark:text-white">
                   {isFzfgData
-                    ? `Town-by-Town Freezing Fog & Visibility Outlook (${fzfgTfLabel})`
+                    ? `Town-by-Town Freezing Fog & Visibility Outlook — ${fzfgTfLabel}`
                     : `Town-by-Town Accumulation Ranges (${tfLabel})`}
                 </h3>
               </div>
