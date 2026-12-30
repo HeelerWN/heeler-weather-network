@@ -63,6 +63,12 @@ export interface ModelBiasEntry {
   weight_pct: number;
 }
 
+export interface HeatRiskDay {
+  date: string;
+  level: number;
+  label: string;
+}
+
 export interface CurrentConditions {
   temp_f: number;
   feels_like_f: number;
@@ -77,6 +83,10 @@ export interface CurrentConditions {
   heat_risk_level?: number | null;
   heat_risk_label?: string | null;
   wbgt_f?: number | null;
+  wbgt_source?: string | null;
+  ehf_c2?: number | null;
+  ehf_label?: string | null;
+  heat_risk_7d?: HeatRiskDay[] | null;
   pressure_inhg?: number | null;
   pressure_hpa?: number | null;
   pressure_trend?: 'Rising' | 'Falling' | 'Steady' | string | null;
@@ -424,12 +434,34 @@ export interface DroughtCategoryStat {
   feature_count: number;
 }
 
+export interface FlashDroughtSignal {
+  tier: string;
+  topsoil_moisture_pct?: number | null;
+  driest_hub?: string | null;
+  flash_soil_sat_pct?: number | null;
+  peak_vpd_hpa?: number | null;
+  summary: string;
+  signals?: string[];
+}
+
 export interface DroughtResponse {
   meta: FailoverMeta;
   published_label: string;
   source_url: string;
   legend: DroughtCategoryStat[];
   geojson: any;
+  flash_drought?: FlashDroughtSignal | null;
+}
+
+export interface HdwWildfireSignal {
+  peak_hdw: number;
+  tier: string;
+  vpd_hpa: number;
+  wind_mph: number;
+  fuel_ready: boolean;
+  topsoil_moisture_pct?: number | null;
+  goes_persistent_hotspots: number;
+  summary: string;
 }
 
 export interface CountyWildfireStatus {
@@ -448,6 +480,7 @@ export interface WildfireResponse {
   risk_counts: Record<string, number>;
   counties: CountyWildfireStatus[];
   geojson: any;
+  hdw_index?: HdwWildfireSignal | null;
   risk_definitions: [string, string][];
 }
 
@@ -462,10 +495,20 @@ export interface VerificationProviderStat {
   low_bias_f?: number | null;
   within_3f_pct?: number | null;
   precip_brier?: number | null;
+  extreme_cold_mae_f?: number | null;
+  extreme_heat_mae_f?: number | null;
+  heavy_precip_brier?: number | null;
+  temp_crps_f?: number | null;
+  twcrps_heat_f?: number | null;
+  twcrps_cold_f?: number | null;
+  precip_bss?: number | null;
+  precip_mcb?: number | null;
+  precip_dsc?: number | null;
   matched_heeler_mae_f?: number | null;
   matched_provider_mae_f?: number | null;
   matched_delta_f?: number | null;
   matched_samples?: number | null;
+  matched_dm_p_value?: number | null;
 }
 
 export interface VerificationScorecard {
@@ -478,6 +521,9 @@ export interface VerificationScorecard {
   matched_nws_heeler_mae_f?: number | null;
   matched_nws_official_mae_f?: number | null;
   matched_nws_samples?: number | null;
+  matched_nws_dm_p_value?: number | null;
+  long_range_verified_samples?: number | null;
+  long_range_combined_mae_f?: number | null;
   providers: VerificationProviderStat[];
 }
 
@@ -531,6 +577,33 @@ export interface RiverGauge {
   detail_url: string;
 }
 
+export interface FlashHydroHotspot {
+  lat: number;
+  lon: number;
+  ffg_ratio_pct: number;
+  crest_unit_q: number;
+  nearest_hub: string;
+}
+
+export interface FlashHydroCity {
+  ffg_ratio_pct: number;
+  crest_unit_q: number;
+  soil_sat_pct?: number | null;
+}
+
+export interface FlashHydroSnapshot {
+  scan_utc: string;
+  max_ffg_ratio_pct: number;
+  max_crest_unit_q_cms_km2: number;
+  mean_soil_sat_pct?: number | null;
+  p05_soil_sat_pct?: number | null;
+  p95_soil_sat_pct?: number | null;
+  flash_flood_tier: string;
+  hotspots?: FlashHydroHotspot[];
+  cities?: Record<string, FlashHydroCity>;
+  elapsed_ms: number;
+}
+
 export interface RiversResponse {
   fetched_at: string;
   total_monitored: number;
@@ -539,6 +612,7 @@ export interface RiversResponse {
   minor_count: number;
   action_count: number;
   gauges: RiverGauge[];
+  flash_hydro?: FlashHydroSnapshot | null;
 }
 
 export interface AirQualityResponse {
@@ -632,6 +706,14 @@ export interface GroundStormReportsResponse {
   reports: GroundStormReport[];
 }
 
+export interface RadarTdsDetection {
+  lat: number;
+  lon: number;
+  min_cc: number;
+  max_dbz: number;
+  height_km: number;
+}
+
 export interface RadarSweepResponse {
   site: string;
   site_name: string;
@@ -649,6 +731,7 @@ export interface RadarSweepResponse {
   image_filename: string;
   image_url: string;
   bounds: [[number, number], [number, number]];
+  tds_detections?: RadarTdsDetection[];
 }
 
 export interface LongRangeGridPoint {
@@ -811,9 +894,17 @@ export interface LongRangeResponse {
   heeler_6_10_precip?: CpcVerdict | null;
   heeler_8_14_temp?: CpcVerdict | null;
   heeler_8_14_precip?: CpcVerdict | null;
+  week_3_4_outlook?: CpcWeek34Outlook | null;
   model_sources: string;
   ai_model_used?: string | null;
   failover: FailoverMeta;
+}
+
+export interface CpcWeek34Outlook {
+  valid_label: string;
+  issued_label: string;
+  summary: string;
+  source_url: string;
 }
 
 export interface CpcVerdict {
@@ -827,6 +918,11 @@ export interface EnsoStatus {
   oni_c: number;
   phase: string;
   arkansas_impact: string;
+  flavor?: string | null;
+  nino12_c?: number | null;
+  nino4_c?: number | null;
+  pdo_index?: number | null;
+  pdo_phase?: string | null;
 }
 
 export interface SeasonalRegionOutlook {
@@ -885,6 +981,7 @@ export interface SeasonalOutlookResponse {
   enso: EnsoStatus;
   one_month: SeasonalHorizonOutlook;
   three_month: SeasonalHorizonOutlook;
+  week_3_4_outlook?: CpcWeek34Outlook | null;
   ai_briefing: string;
   ai_model_used?: string | null;
   model_sources: string;
@@ -946,6 +1043,14 @@ export interface GoesOverlays {
   vis_url?: string | null;
 }
 
+export interface GoesLightningJumpCell {
+  lat: number;
+  lon: number;
+  rate_fpm: number;
+  sigma: number;
+  nearest_hub: string;
+}
+
 export interface GoesSummary {
   min_cloud_top_c: number;
   cold_top_coverage_pct: number;
@@ -957,6 +1062,7 @@ export interface GoesSummary {
   glm_flashes_5m: number;
   glm_flashes_prior_5m: number;
   lightning_jump: boolean;
+  lightning_jump_cells?: GoesLightningJumpCell[];
   fire_hotspot_count: number;
 }
 
@@ -975,6 +1081,7 @@ export interface GoesFireHotspot {
   confidence: string;
   mask_code: number;
   nearest_hub: string;
+  persistent_frames?: number;
 }
 
 export interface GoesTimelineFrame {
@@ -1058,6 +1165,9 @@ export interface SpaceWeatherResponse {
   solar_wind_bt_nt: number | null;
   solar_wind_bz_nt: number | null;
   solar_wind_bz_label: string;
+  solar_wind_density_pcm3?: number | null;
+  l1_spacecraft?: string | null;
+  earth_arrival_eta_utc?: string | null;
   xray_flux_wm2: number | null;
   xray_class: string;
   arkansas_aurora_level: 'none' | 'low' | 'watch' | 'likely' | string;
@@ -1085,6 +1195,10 @@ export interface ProbSevereCell {
   prob_wind: number;
   mesh_in: number;
   max_llaz_e3: number;
+  max_mlaz_e3?: number;
+  mucape_jkg?: number;
+  ebshear_kt?: number;
+  srh01_m2s2?: number;
   comp_ref_dbz: number;
   flash_rate: number;
   lightning_jump: boolean;

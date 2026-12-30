@@ -259,8 +259,9 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
         dew_est = float(m_dew) if m_dew is not None else (0.5 * (ens_hi + ens_lo) - ((100.0 - rh_est) / 5.0) * 1.8)
         wind_est = float(m_wnd) if m_wnd is not None else (8.5 if det_pop >= 45 else 6.5)
 
-        diff_hi = max(-3.5, min(3.5, nbm_hi - gfs_hi))
-        diff_lo = max(-3.0, min(3.0, nbm_lo - gfs_lo))
+        # A-04: Match live ensemble.rs:L1729-L1730 ±22°F clamp (previously mismatched at ±3.5/±3.0°F!)
+        diff_hi = max(-22.0, min(22.0, nbm_hi - gfs_hi))
+        diff_lo = max(-22.0, min(22.0, nbm_lo - gfs_lo))
         calm_clear = max(0.0, 100.0 - cloud_est) / (wind_est + 2.0)
         cos_d = math.cos(ang)
         records.append(

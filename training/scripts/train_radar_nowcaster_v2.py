@@ -77,12 +77,12 @@ class MultiSensorRadarDataset(Dataset):
             gp = GOES_DIR / f"{day}.npz"
             if not mp.exists():
                 continue
-            dm = np.load(mp)
+            dm = np.load(mp, allow_pickle=False)
             frames = dm["frames"]
             valid = dm["valid"]
 
             if gp.exists():
-                dg = np.load(gp)
+                dg = np.load(gp, allow_pickle=False)
                 ir_f = dg["ir_frames"]
                 glm_f = dg["glm_frames"]
                 ir_v = dg["ir_valid"]
@@ -137,15 +137,30 @@ class MultiSensorRadarDataset(Dataset):
         )
         goes_present = 1.0 if ir_ok else 0.0
 
-        # Spatial shift augmentation (±20 px) on training prevents memorizing fixed coordinates
+        # C-03 FIX: Border/zero-padded spatial shift augmentation (±20 px) instead of periodic np.roll
+        # (never wrap Arkansas storms or Ozark/Ouachita DEM terrain across opposite domain edges!)
         if self.augment and np.random.rand() < 0.7:
             sy = int(np.random.randint(-20, 21))
             sx = int(np.random.randint(-20, 21))
-            x_in = np.roll(x_in, shift=(sy, sx), axis=(1, 2))
-            y_out = np.roll(y_out, shift=(sy, sx), axis=(1, 2))
-            ir_in = np.roll(ir_in, shift=(sy, sx), axis=(1, 2))
-            glm_in = np.roll(glm_in, shift=(sy, sx), axis=(1, 2))
-            dem = np.roll(dem, shift=(sy, sx), axis=(0, 1))
+            def _shift3d(arr: np.ndarray, dy: int, dx: int) -> np.ndarray:
+                out = np.zeros_like(arr)
+                h, w = arr.shape[1], arr.shape[2]
+                y0_s, y1_s = max(0, -dy), min(h, h - dy)
+                x0_s, x1_s = max(0, -dx), min(w, w - dx)
+                y0_d, y1_d = max(0, dy), min(h, h + dy)
+                x0_d, x1_d = max(0, dx), min(w, w + dx)
+                out[:, y0_d:y1_d, x0_d:x1_d] = arr[:, y0_s:y1_s, x0_s:x1_s]
+                return out
+            def _shift2d_edge(arr: np.ndarray, dy: int, dx: int) -> np.ndarray:
+                pad_y, pad_x = abs(dy), abs(dx)
+                p = np.pad(arr, ((pad_y, pad_y), (pad_x, pad_x)), mode="edge")
+                h, w = arr.shape
+                return p[pad_y - dy : pad_y - dy + h, pad_x - dx : pad_x - dx + w]
+            x_in = _shift3d(x_in, sy, sx)
+            y_out = _shift3d(y_out, sy, sx)
+            ir_in = _shift3d(ir_in, sy, sx)
+            glm_in = _shift3d(glm_in, sy, sx)
+            dem = _shift2d_edge(dem, sy, sx)
 
         trend15 = x_in[3:4] - x_in[2:3]
         trend45 = x_in[3:4] - x_in[0:1]

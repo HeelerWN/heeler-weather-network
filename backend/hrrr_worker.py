@@ -112,6 +112,10 @@ def select_hrrr_records(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, An
             wanted.setdefault("mucape", e)
         elif v == "CIN" and lvl == "255-0 mb above ground":
             wanted.setdefault("mucin", e)
+        elif v == "CAPE" and lvl == "0-3000 m above ground":
+            wanted.setdefault("cape03", e)
+        elif v == "4LFTX" and "180-0 mb" in lvl:
+            wanted.setdefault("muli", e)
         elif v == "HLCY" and lvl == "1000-0 m above ground":
             wanted.setdefault("srh01", e)
         elif v == "HLCY" and lvl == "3000-0 m above ground":
@@ -301,6 +305,8 @@ def main() -> None:
     ar_peak_shear06 = 0
     ar_peak_shear03 = 0
     ar_peak_sherbs3 = 0.0
+    ar_peak_mosh = 0.0
+    ar_peak_cape03 = 0
     ar_peak_uh25 = 0.0
     ar_peak_smoke = 0.0
     ar_top_stp_city: Optional[str] = None
@@ -340,6 +346,9 @@ def main() -> None:
         best_shear03_kt = 0.0
         best_shear01_kt = 0.0
         best_sherbs3 = 0.0
+        best_mosh = 0.0
+        best_cape03 = 0.0
+        best_muli = 99.0
         best_uh25 = 0.0
         best_gust_mph = 0.0
         best_refc = 0.0
@@ -416,15 +425,33 @@ def main() -> None:
             d2_k = _g("dpt2m")
             t700_k = _g("t700")
             t500_k = _g("t500")
+            cape03 = max(0.0, _g("cape03"))
+            m_arr = fm.get("muli")
+            if m_arr is not None:
+                m_v = float(m_arr[hi])
+                muli = m_v if math.isfinite(m_v) else None
+            else:
+                muli = None
+            # Exact Sherburn & Parker (2014 WAF) SHERBS3 with denominator 26.0 m/s (NOT 27.0!)
+            # and mandatory MULI <= +6.0 K gate (eliminates dry cold-frontal false alarms!), plus
+            # Modified SHERB (MOSH) incorporating Mid-South VORTEX-SE / PERiLS 0–3 km CAPE & 0–1 km shear!
             sherbs3 = 0.0
-            if shear03_ms > 1.0 and t2_k > 150.0 and t700_k > 150.0 and t500_k > 150.0:
+            mosh = 0.0
+            muli_ok = (muli is None) or (muli <= 6.0)
+            if muli_ok and shear03_ms > 1.0 and t2_k > 150.0 and t700_k > 150.0 and t500_k > 150.0:
                 lllr = max(0.0, (t2_k - t700_k) / 2.95)
                 lr75 = max(0.0, (t700_k - t500_k) / 2.65)
-                sherbs3 = max(0.0, (shear03_ms / 27.0) * (lllr / 5.2) * (lr75 / 5.6))
+                sherbs3 = max(0.0, (shear03_ms / 26.0) * (lllr / 5.2) * (lr75 / 5.6))
+                # MOSH (Sherburn et al. 2016): low-level buoyancy + 0-1 km shear boost for Mid-South HSLC QLCS!
+                c3_term = max(0.45, min(1.85, (cape03 + 25.0) / 100.0)) if "cape03" in fm else 1.0
+                s1_term = max(0.60, min(1.60, shear01_ms / 12.0)) if shear01_ms > 0.5 else 1.0
+                mosh = sherbs3 * (0.65 + 0.35 * c3_term) * (0.75 + 0.25 * s1_term)
             lcl_m = max(0.0, 125.0 * (t2_k - d2_k)) if (t2_k > 150.0 and d2_k > 150.0) else None
             stp = compute_stp(mlcape, mlcin, srh01, shear06_ms, lcl_m=lcl_m)
             scp = compute_scp(mucape, srh03, shear06_ms)
-            is_buoyant = (stp > 0.0) or (mlcape >= 100.0) or (mucape >= 250.0)
+            # Remove harsh 150/250 J/kg HSLC cliff: allow genuine Mid-South HSLC environments (CAPE >= 50 or
+            # 3CAPE >= 30 or unstable MULI <= +1.0 K) to retain coincident SRH & SHERBS3/MOSH!
+            is_buoyant = (stp > 0.0) or (mlcape >= 50.0) or (mucape >= 100.0) or (cape03 >= 30.0) or (muli is not None and muli <= 1.0)
 
             if stp > best_stp:
                 best_stp = stp
@@ -439,8 +466,12 @@ def main() -> None:
                     best_mlcin_at_peak = mlcin
             if mucape > best_mucape:
                 best_mucape = mucape
-            # Strictly COINCIDENT SRH, SHERBS3 & convective reflectivity:
-            # Never pair cold-side stable morning SRH (CAPE=0) with a different hour's instability!
+            if cape03 > best_cape03:
+                best_cape03 = cape03
+            if muli is not None and muli < best_muli:
+                best_muli = muli
+            # Strictly COINCIDENT SRH, SHERBS3, MOSH & convective reflectivity:
+            # Never pair cold-side stable morning SRH (CAPE=0, MULI>+6) with a different hour's instability!
             if is_buoyant:
                 if srh01 > best_srh01_coinc:
                     best_srh01_coinc = srh01
@@ -448,6 +479,8 @@ def main() -> None:
                     best_srh03_coinc = srh03
                 if sherbs3 > best_sherbs3:
                     best_sherbs3 = sherbs3
+                if mosh > best_mosh:
+                    best_mosh = mosh
                 if refc > best_refc_coinc:
                     best_refc_coinc = refc
             if shear06_kt > best_shear06_kt:
@@ -483,6 +516,9 @@ def main() -> None:
             "shear_0_3km_kt": int(round(best_shear03_kt)),
             "shear_0_1km_kt": int(round(best_shear01_kt)),
             "sherbs3": round(best_sherbs3, 2),
+            "mosh": round(best_mosh, 2),
+            "cape_0_3km_jkg": int(round(best_cape03)),
+            "muli_k": round(best_muli, 1) if best_muli < 90.0 else None,
             "stp": round(best_stp, 2),
             "scp": round(best_scp, 2),
             "uh25_max": round(best_uh25, 1),
@@ -572,6 +608,8 @@ def main() -> None:
             ar_peak_shear06 = max(ar_peak_shear06, int(round(best_shear06_kt)))
             ar_peak_shear03 = max(ar_peak_shear03, int(round(best_shear03_kt)))
             ar_peak_sherbs3 = max(ar_peak_sherbs3, best_sherbs3)
+            ar_peak_mosh = max(ar_peak_mosh, best_mosh)
+            ar_peak_cape03 = max(ar_peak_cape03, int(round(best_cape03)))
             ar_peak_uh25 = max(ar_peak_uh25, best_uh25)
             if peak_smoke_ugm3 > ar_peak_smoke:
                 ar_peak_smoke = peak_smoke_ugm3
@@ -624,6 +662,9 @@ def main() -> None:
         r_srh01_coinc = np.zeros(g_sz, dtype=np.float32)
         r_srh03_coinc = np.zeros(g_sz, dtype=np.float32)
         r_refc_coinc = np.zeros(g_sz, dtype=np.float32)
+        r_mosh = np.zeros(g_sz, dtype=np.float32)
+        r_cape03 = np.zeros(g_sz, dtype=np.float32)
+        r_muli = np.full(g_sz, np.inf, dtype=np.float32)
 
         for fh in r_fhs:
             fm = raster_vals[fh]
@@ -668,9 +709,21 @@ def main() -> None:
                     t2_r, t7_r, t5_r = _ra("tmp2m"), _ra("t700"), _ra("t500")
                     lllr_r = np.maximum(0.0, (t2_r - t7_r) / 2.95)
                     lr75_r = np.maximum(0.0, (t7_r - t5_r) / 2.65)
-                    shb3_r = np.where((sh03_ms > 1.0) & (t2_r > 150.0) & (t7_r > 150.0) & (t5_r > 150.0), np.maximum(0.0, (sh03_ms / 27.0) * (lllr_r / 5.2) * (lr75_r / 5.6)), 0.0).astype(np.float32)
+                    raw_m = fm.get("muli")
+                    fin_m = np.isfinite(raw_m) if raw_m is not None else np.zeros(g_sz, dtype=bool)
+                    muli_ok_r = (~fin_m) | (np.where(fin_m, raw_m, 99.0) <= 6.0)
+                    shb3_r = np.where(muli_ok_r & (sh03_ms > 1.0) & (t2_r > 150.0) & (t7_r > 150.0) & (t5_r > 150.0), np.maximum(0.0, (sh03_ms / 26.0) * (lllr_r / 5.2) * (lr75_r / 5.6)), 0.0).astype(np.float32)
                 else:
+                    raw_m = fm.get("muli")
+                    fin_m = np.isfinite(raw_m) if raw_m is not None else np.zeros(g_sz, dtype=bool)
                     shb3_r = np.zeros(g_sz, dtype=np.float32)
+                c3_r = np.maximum(0.0, _ra("cape03")) if "cape03" in fm else np.zeros(g_sz, dtype=np.float32)
+                sh01_ms_r = (np.hypot(_ra("ush01"), _ra("vsh01"))) if ("ush01" in fm and "vsh01" in fm) else np.zeros(g_sz, dtype=np.float32)
+                c3_t_r = np.clip((c3_r + 25.0) / 100.0, 0.45, 1.85) if "cape03" in fm else np.ones(g_sz, dtype=np.float32)
+                s1_t_r = np.where(sh01_ms_r > 0.5, np.clip(sh01_ms_r / 12.0, 0.60, 1.60), 1.0).astype(np.float32)
+                mosh_r = (shb3_r * (0.65 + 0.35 * c3_t_r) * (0.75 + 0.25 * s1_t_r)).astype(np.float32)
+                if raw_m is not None and np.any(fin_m):
+                    r_muli = np.where(fin_m, np.minimum(r_muli, raw_m.astype(np.float32)), r_muli)
                 uh = np.maximum(0.0, _ra("uh25"))
                 gu = np.maximum(0.0, _ra("gust") * 2.23694)
                 rf = _ra("refc")
@@ -691,7 +744,8 @@ def main() -> None:
                     np.maximum(0.0, (muc / 1000.0) * (s3 / 50.0) * (np.minimum(sh_ms, 20.0) / 20.0)),
                     0.0,
                 ).astype(np.float32)
-                buoyant_r = (stp_a > 0.0) | (mlc >= 100.0) | (muc >= 250.0)
+                muli_unstab_r = fin_m & (np.where(fin_m, raw_m, 99.0) <= 1.0)
+                buoyant_r = (stp_a > 0.0) | (mlc >= 50.0) | (muc >= 100.0) | (c3_r >= 30.0) | muli_unstab_r
 
                 better_stp = stp_a > r_stp
                 r_mlcin = np.where(better_stp, mlci, np.where((r_stp == 0.0) & (mlc > r_mlcape), mlci, r_mlcin))
@@ -704,6 +758,8 @@ def main() -> None:
                 r_srh01_coinc = np.where(buoyant_r, np.maximum(r_srh01_coinc, s1), r_srh01_coinc)
                 r_srh03_coinc = np.where(buoyant_r, np.maximum(r_srh03_coinc, s3), r_srh03_coinc)
                 r_sherbs3 = np.where(buoyant_r, np.maximum(r_sherbs3, shb3_r), r_sherbs3)
+                r_mosh = np.where(buoyant_r, np.maximum(r_mosh, mosh_r), r_mosh)
+                r_cape03 = np.maximum(r_cape03, c3_r)
                 r_refc_coinc = np.where(buoyant_r, np.maximum(r_refc_coinc, rf), r_refc_coinc)
                 r_shear06 = np.maximum(r_shear06, sh_kt)
                 r_shear03 = np.maximum(r_shear03, sh03_kt)
@@ -748,6 +804,9 @@ def main() -> None:
                 "shear03_kt": r_shear03,
                 "shear01_kt": r_shear01,
                 "sherbs3": r_sherbs3,
+                "mosh": r_mosh,
+                "cape03": r_cape03,
+                "muli": np.where(np.isfinite(r_muli), r_muli, np.nan).astype(np.float32),
                 "stp": r_stp,
                 "scp": r_scp,
                 "uh25": r_uh25,
@@ -792,6 +851,8 @@ def main() -> None:
             "shear_0_6km_kt": ar_peak_shear06,
             "shear_0_3km_kt": ar_peak_shear03,
             "sherbs3": round(ar_peak_sherbs3, 2),
+            "mosh": round(ar_peak_mosh, 2),
+            "cape_0_3km_jkg": ar_peak_cape03,
             "uh25_max": round(ar_peak_uh25, 1),
             "smoke_ugm3": round(ar_peak_smoke, 1),
             "top_smoke_city": ar_top_smoke_city if ar_peak_smoke >= 15.0 else None,

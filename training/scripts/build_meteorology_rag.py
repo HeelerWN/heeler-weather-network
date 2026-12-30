@@ -214,7 +214,7 @@ CURATED_PLAYBOOKS = [
         "content": (
             "Global models (especially GFS and ECMWF) frequently erode shallow Arctic cold pools too quickly over the "
             "Southern Plains and Arkansas, mixing out cold surface air 6 to 12 hours too soon. High-resolution mesoscale "
-            "models (HRRR 3km, NAM-3km) and live ASOS surface temperature trends handle dense, shallow sub-freezing air "
+            "models (HRRR 3km, operational RRFS v1 3km) and live ASOS surface temperature trends handle dense, shallow sub-freezing air "
             "far better. When wet-bulb temperatures are below freezing ahead of incoming rain, evaporational cooling can "
             "rapidly drop temperatures from 36–38°F down to 31–32°F once precipitation starts."
         ),
@@ -503,7 +503,7 @@ CURATED_PLAYBOOKS = [
         "regimes": ["severe", "tornado", "hail", "wind", "storm"],
         "source": "NOAA SPC / NCEP Operational 3 km REFS (HREF Successor) Guidance",
         "content": (
-            "NOAA REFS is NOAA's operational 14-member 3 km storm-scale ensemble (successor to HREF). 2–5 km Updraft "
+            "NOAA REFS v1.0 is NOAA's operational 3 km storm-scale ensemble (14 time-lagged CONUS members: 1 RRFS deterministic + 5 fresh RRFS ensemble members + 6 6h-lagged RRFS + 2 HRRR, 60-hour horizon, operational Nov 3, 2026 replacing HREF/SREF). 2–5 km Updraft "
             "Helicity (MXUPHL) measures storm rotation: UH >25 m²/s² (>=15–20% neighborhood prob) highlights rotating "
             "strong storms; UH >75 m²/s² (>=10–20% prob) marks a prime supercell corridor capable of tornadoes and large "
             "hail; UH >150 m²/s² (>=10% prob) signals intense, long-track violent supercell potential. Always cross-check "
@@ -677,30 +677,30 @@ CURATED_PLAYBOOKS = [
     },
     {
         "id": "longrange-s2s-mjo-spv-ai-nwp",
-        "topic": "Sub-Seasonal MJO (BoM RMM vs ROMI), Stratospheric Polar Vortex SSW & Dual-AI 203-Member Ensembles",
+        "topic": "Sub-Seasonal MJO (NOAA PSL ROMI), Stratospheric Polar Vortex SSW & Dual-AI 203-Member Ensembles",
         "regimes": ["long-range", "seasonal", "winter", "severe", "temperature", "precip"],
-        "source": "Wheeler & Hendon / Kiladis ROMI / Karpechko et al. (2017) / ECMWF AIFS-ENS & NOAA EAGLE AI-GEFS",
+        "source": "Kiladis et al. (2014 MWR ROMI) / Karpechko et al. (2017) / ECMWF AIFS-ENS v2 & NOAA AIGFS v1.1 / HGEFS",
         "content": (
             "Days 6–14 and Weeks 2–4 pattern shifts across Arkansas are tracked with three validated sub-seasonal tools: "
-            "(1) Madden-Julian Oscillation (MJO) using BoM RMM cross-checked against NOAA PSL ROMI to detect convective vs. "
-            "circulation decoupling (Phases 8/1/2 often favor colder winter patterns in the Mid-South while Phases 4/5/6 "
-            "favor milder or stormier Gulf return); (2) Two-layer Stratospheric Polar Vortex monitoring using 10 hPa zonal wind "
-            "and 100/150 hPa Polar Cap Height anomalies against 1991–2020 ERA5 climatology—requiring sustained >= +1.5 sigma "
-            "warming over 5+ days (Karpechko downward coupling) before signaling elevated Arctic-air risk 10–21 days later; "
-            "(3) 203-member 4-center ensembles backed by zero-quota AWS S3 ECMWF AIFS-ENS and NOAA EAGLE AI-GEFS. "
+            "(1) Madden-Julian Oscillation (MJO) using U.S. Public-Domain NOAA PSL Convective ROMI (Phases 1–8; Phases 8/1/2 "
+            "often favor colder winter patterns in the Mid-South while Phases 4/5/6 favor milder or stormier Gulf return, "
+            "modulated by 50-hPa QBO and May–Oct BSISO); (2) Stratospheric Polar Vortex monitoring using 10 hPa zonal wind, "
+            "100/150 hPa Polar Cap Height anomalies against 1991–2020 ERA5 climatology (Karpechko >= +1.5 sigma sustained 5+ days "
+            "for absorptive SSWs), and 100-hPa planetary wave reflection for faster 1–2 week cold-air snaps; "
+            "(3) 203-member 4-center ensembles backed by zero-quota AWS S3 ECMWF AIFS-ENS v2 and NOAA AIGFS v1.1 / AIGEFS / HGEFS. "
             "Present long-range snow upper bounds honestly as High-End (1-in-10) rather than extreme single-member outliers."
         ),
     },
     {
         "id": "calibration-ml-mos-v51-aci-pcaps",
-        "topic": "Arkansas ML-MOS v6 (20-Yr Winter Ice + Modern 28-St), Seasonal Mondrian CQR-r, Online 21-Day ACI & PCAPS Cold-Pool Persistence",
+        "topic": "Arkansas ML-MOS v7 (20-Yr Winter Ice + Modern 28-St), Seasonal Mondrian CQR-r, Online Conformal PID & PCAPS Cold-Pool Persistence",
         "regimes": ["temperature", "winter", "heat", "frost", "general"],
-        "source": "Sesia & Romano (2021) / Gibbs & Candes (2021 ACI) / Univ. of Utah PCAPS",
+        "source": "Sesia & Romano (2021) / Angelopoulos et al. (2023 Conformal PID) / Univ. of Utah PCAPS",
         "content": (
-            "Heeler calibrates daily Arkansas temperatures with ML-MOS v6 (modern 2022–2026 precision ASOS + 28-station terrain "
+            "Heeler calibrates daily and hourly Arkansas temperatures with ML-MOS v7 (modern 2022–2026 precision ASOS + 28-station terrain "
             "expansion paired with 20 full Arkansas winters 2006–2026 for freezing-rain vs. snow classification), preserving "
             "asymmetric 80% uncertainty bounds across seasons (DJF/MAM/JJA/SON via Seasonal Mondrian CQR-r) and adapting "
-            "automatically via rolling 21-day Adaptive Conformal Inference (ACI) verified across 32 Arkansas stations. Under "
+            "automatically via online Conformal PID / AgACI verified across 32 Arkansas stations. Under "
             "shallow winter Arctic inversions and persistent valley fog/stratus (PCAPS cold-pool persistence), sheltered Ozark, "
             "Ouachita, and River Valley hollows often stay colder during the afternoon than raw global models predict. Always "
             "communicate forecast spread plainly as High, Medium, or Low Confidence."
@@ -726,71 +726,6 @@ CURATED_PLAYBOOKS = [
 ]
 
 
-def fetch_recent_nws_afd_snippets():
-    """Fetch recent public-domain NWS Area Forecast Discussions across all 6 bordering AR WFOs."""
-    wfo_pils = [
-        ("AFDLZK", "NWS Little Rock AR"),
-        ("AFDTSA", "NWS Tulsa OK (NW AR)"),
-        ("AFDMEG", "NWS Memphis TN (East AR)"),
-        ("AFDSHV", "NWS Shreveport LA (SW AR)"),
-        ("AFDJAN", "NWS Jackson MS (SE AR)"),
-        ("AFDSGF", "NWS Springfield MO (North AR)"),
-    ]
-    docs = []
-    for pil, label in wfo_pils:
-        try:
-            url = f"https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil={pil}&limit=4&fmt=text"
-            r = requests.get(url, timeout=15)
-            if r.status_code != 200 or len(r.text) < 200:
-                continue
-            # Split products by control char or FXUS header
-            parts = re.split(r"\x01|\x03|(?=FXUS6\d\s+K[A-Z]{3})", r.text)
-            kept = 0
-            for idx, part in enumerate(parts):
-                if "AREA FORECAST DISCUSSION" not in part.upper():
-                    continue
-                # Extract KEY MESSAGES or SHORT TERM / SYNOPSIS section
-                m = re.search(
-                    r"\.(?:KEY MESSAGES|SYNOPSIS|SHORT TERM)[^\n]*\n(.*?)(?:\n\n&&|\n\.[A-Z ]+\.\.\.|$)",
-                    part,
-                    re.S | re.I,
-                )
-                if not m:
-                    continue
-                snippet = re.sub(r"\s+", " ", m.group(1)).strip()
-                if len(snippet) < 120:
-                    continue
-                snippet = snippet[:700]
-                docs.append(
-                    {
-                        "id": f"afd-{pil.lower()}-{kept}",
-                        "topic": f"Recent {label} Forecaster Discussion",
-                        "regimes": ["synoptic", "general", "afd"],
-                        "source": f"{label} ({pil}) via IEM Public Archive",
-                        "content": snippet,
-                    }
-                )
-                kept += 1
-                if kept >= 2:
-                    break
-        except Exception as e:
-            print(f"[warn] AFD fetch {pil} failed: {e}", file=sys.stderr)
-    return docs
-
-
-def embed_text(text: str) -> list[float]:
-    resp = requests.post(
-        f"{OLLAMA_URL}/api/embeddings",
-        json={"model": EMBED_MODEL, "prompt": text},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    emb = resp.json().get("embedding")
-    if not emb or len(emb) < 64:
-        raise RuntimeError(f"Invalid embedding length from Ollama: {len(emb or [])}")
-    return emb
-
-
 def main():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     # Save curated playbooks to git-tracked JSON
@@ -800,6 +735,8 @@ def main():
 
     # Keep RAG strictly curated operational meteorology playbooks (no frozen past-date AFD rows;
     # fresh live AFDs are injected directly at runtime so stale dates never contaminate briefings).
+    # E-13: rag.rs performs sub-millisecond lexical/regime scoring directly on text columns without
+    # loading vector BLOBs, so we build meteorology_rag.db purely offline (<50 ms) with zero Ollama VRAM swaps!
     all_docs = list(CURATED_PLAYBOOKS)
 
     tmp_db = RAG_DB.with_suffix(".db.tmp")
@@ -824,13 +761,6 @@ def main():
 
     t0 = time.time()
     for doc in all_docs:
-        embed_input = f"{doc['topic']}. Regimes: {', '.join(doc['regimes'])}. {doc['content']}"
-        vec = embed_text(embed_input)
-        # L2-normalize before saving so Rust cosine similarity is a fast dot product
-        norm = sum(x * x for x in vec) ** 0.5
-        if norm > 0:
-            vec = [x / norm for x in vec]
-        blob = struct.pack(f"<{len(vec)}f", *vec)
         conn.execute(
             "INSERT OR REPLACE INTO rag_chunks (id, topic, regimes, source, content, embed_dim, embedding) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
@@ -839,16 +769,16 @@ def main():
                 ",".join(doc["regimes"]),
                 doc["source"],
                 doc["content"],
-                len(vec),
-                blob,
+                0,
+                b"",
             ),
         )
     conn.commit()
     conn.close()
     os.replace(tmp_db, RAG_DB)
     print(
-        f"Built SQLite RAG vector store {RAG_DB} with {len(all_docs)} embedded chunks "
-        f"({RAG_DB.stat().st_size / 1024:.1f} KB) in {time.time() - t0:.2f}s!"
+        f"Built offline SQLite RAG store {RAG_DB} with {len(all_docs)} curated chunks "
+        f"({RAG_DB.stat().st_size / 1024:.1f} KB) in {time.time() - t0:.3f}s!"
     )
 
 

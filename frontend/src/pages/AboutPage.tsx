@@ -46,6 +46,20 @@ function fmtBrier(v?: number | null): string {
   return v.toFixed(3);
 }
 
+function fmtBss(v?: number | null): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
+  const pct = Math.round(v * 100);
+  if (pct === 0) return '0%';
+  return `${pct > 0 ? '+' : ''}${pct}%`;
+}
+
+function fmtDmTag(pVal?: number | null): string | null {
+  if (pVal === null || pVal === undefined || Number.isNaN(pVal)) return null;
+  if (pVal < 0.01) return 'p<0.01';
+  if (pVal < 0.05) return 'p<0.05';
+  return null;
+}
+
 export function AboutPage({
   data,
   viewMode,
@@ -244,14 +258,14 @@ export function AboutPage({
             <div className="mt-3 space-y-4">
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 text-xs text-slate-600 dark:text-slate-300 space-y-2 leading-relaxed">
                 <p>
-                  <strong>10-Model Physics &amp; Dual-AI + 13 Direct Zero-Quota Open-Data Feeds:</strong> NOAA NBM v4.3 2.5 km,
-                  NOAA HRRR 3 km + 15-min sub-hourly (incl. exact 0–3 km &amp; 0–1 km shear + SHERBS3), Operational NOAA RRFS 3 km CONUS,
-                  ECMWF IFS 0.25° (925/850/700/500 hPa pressure-aware wet-bulb Birk warm-nose/ice-nucleation, exact 0–3 km shear, 700 hPa omega ascent, 850 hPa LLJ, 7–5 km lapse rates &amp; PWAT),
-                  ECMWF AIFS &amp; AIFS-ENS 0.25° (CRPS-trained AI ensemble), Operational NOAA AIGFS &amp; EAGLE AIGEFS 31-mem AI ensemble,
-                  Operational NOAA GEFS Days 4–8 ensemble features, hindcast-debiased NOAA NMME seasonal multi-model ensemble,
-                  NOAA RTMA 2.5 km, 2-min NSSL MRMS 1 km severe + Dual-Pol Specific Attenuation PrecipRate, and 2-min NOAA/CIMSS ProbSevere v3 —
+                  <strong>10-Model Physics &amp; Dual-AI + Direct Zero-Quota Open-Data Feeds:</strong> NOAA NBM v5.1 2.5 km,
+                  NOAA HRRR 3 km + 15-min sub-hourly (incl. exact 0–3 km &amp; 0–1 km shear + SHERBS3), Operational NOAA RRFS v1 3 km CONUS (84h) &amp; 14-member time-lagged REFS v1 (60h via AWS S3),
+                  ECMWF IFS 0.1° (~9 km) Open Data (925/850/700/500 hPa pressure-aware wet-bulb Birk warm-nose/ice-nucleation, exact 0–3 km shear, 700 hPa omega ascent, 850 hPa LLJ, 7–5 km lapse rates &amp; PWAT),
+                  ECMWF AIFS v2 &amp; AIFS-ENS v2 (CRPS-trained AI ensemble), Operational NOAA AIGFS v1.1 &amp; EAGLE AIGEFS / HGEFS ensembles,
+                  Operational NOAA GEFS v12 Days 4–8 ensemble features, hindcast-debiased NOAA NMME seasonal multi-model ensemble,
+                  NOAA RTMA 2.5 km, 2-min NSSL MRMS 1 km severe + Dual-Pol Specific Attenuation PrecipRate + 1 km NSSL FLASH, and 2-min NOAA/CIMSS ProbSevere v3 —
                   decoded in parallel into native 128×128 statewide Arkansas rasters plus 182–203 member 4-center ensembles, UK Met Office IMPROVER
-                  seamless 0–2 hr radar-to-NWP blending, live official BoM Wheeler-Hendon RMM MJO (cross-checked vs. NOAA PSL ROMI) &amp; 30-year ERA5-standardized 10/100/150 hPa stratospheric SSW coupling, 1 km
+                  seamless 0–2 hr radar-to-NWP blending, live U.S. Public-Domain NOAA PSL Convective ROMI MJO &amp; 30-year ERA5-standardized 10/100/150 hPa stratospheric SSW coupling, 1 km
                   USGS DEM/PCAPS cold-pool downscaling, MET Norway titanlib SCT station QC, and front-aware Kalman bias persistence.
                 </p>
                 {data && data.active_models.length > 0 && (
@@ -263,13 +277,13 @@ export function AboutPage({
               <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-3`}>
                 <div className="rounded-xl border border-cyan-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
                   <div className="text-[11px] font-bold uppercase tracking-wide text-cyan-600 dark:text-cyan-400">
-                    Phase 1 · Hybrid Multi-Horizon ML-MOS v6 (20-Yr Winter Ice + Modern 28-St + ACI)
+                    Phase 1 · Hybrid Multi-Horizon ML-MOS v7 (20-Yr Winter Ice + Modern 28-St + Conformal PID)
                   </div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
                     Quantile p10/p50/p90, Hourly &amp; 20-Winter Ice/Snow Calibration
                   </p>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                    Scientifically matched multi-horizon training: modern 4-year (2022–2026) 0.1°C precision ASOS &amp; 28-airport Arkansas METARs + 1 km USGS DEM Cold-Drainage topography (zero NWP drift) paired with 20 full Arkansas winters (2006–2026, 8,542 verified ASOS ice/snow obs) for freezing-rain vs. snow classification, 4-season Mondrian Scaled CQR-r conformal intervals, and live 21-day online ACI. Beats NBM / raw baselines across daily High (2.47→2.29°F, 81.9% 80%-band coverage, 7.50°F width, Winkler 10.47, ≥92°F heat 3.95→2.82°F), daily Low (3.58→2.88°F, 80.0% DJF winter coverage, ≤28°F hard freeze 2.81→2.45°F), hourly Temp (2.40→2.19°F), Peak Gusts (4.04→2.80 mph), and Winter Frozen/Ice Brier (0.019 / 0.069, −17% ice error).
+                    Scientifically matched multi-horizon training: modern 4-year (2022–2026) 0.1°C precision ASOS &amp; 28-airport Arkansas METARs + 1 km USGS DEM Cold-Drainage topography (zero NWP drift) paired with 20 full Arkansas winters (2006–2026, 8,542 verified ASOS ice/snow obs) for freezing-rain vs. snow classification, 4-season Mondrian Scaled CQR-r conformal intervals, and live online Conformal PID / AgACI. Beats NBM / raw baselines across daily High (2.47→2.29°F, 81.9% 80%-band coverage, 7.50°F width, Winkler 10.47, ≥92°F heat 3.95→2.82°F), daily Low (3.58→2.88°F, 80.0% DJF winter coverage, ≤28°F hard freeze 2.81→2.45°F), hourly Temp (2.40→2.19°F), Peak Gusts (4.04→2.80 mph), and Winter Frozen/Ice Brier (0.019 / 0.069, −17% ice error).
                   </p>
                 </div>
                 <div className="rounded-xl border border-emerald-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
@@ -404,9 +418,15 @@ export function AboutPage({
             </div>
           </div>
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5">
-            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Waiting to Grade</div>
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+              {ver?.long_range_verified_samples && ver.long_range_verified_samples > 0
+                ? 'Days 6–14 Avg Miss'
+                : 'Waiting to Grade'}
+            </div>
             <div className="text-base font-extrabold font-mono text-slate-900 dark:text-white mt-0.5">
-              {ver?.pending_forecasts ?? 0}
+              {ver?.long_range_verified_samples && ver.long_range_verified_samples > 0
+                ? `${fmtDeg(ver.long_range_combined_mae_f)} (${ver.long_range_verified_samples})`
+                : (ver?.pending_forecasts ?? 0)}
             </div>
           </div>
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5">
@@ -453,6 +473,13 @@ export function AboutPage({
                   : delta !== null && delta !== undefined && delta < -0.005
                   ? 'text-amber-600 dark:text-amber-400'
                   : 'text-slate-500 dark:text-slate-400';
+                const dmTag = !isHeeler ? fmtDmTag(p.matched_dm_p_value) : null;
+                const dmPillCls =
+                  delta !== null && delta !== undefined && delta > 0.005
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : delta !== null && delta !== undefined && delta < -0.005
+                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    : 'bg-slate-500/15 text-slate-600 dark:text-slate-300';
                 return (
                   <div
                     key={p.provider_id}
@@ -484,6 +511,11 @@ export function AboutPage({
                       <div>
                         Same Days:{' '}
                         <strong className={matchedTone}>{matchedLabel}</strong>
+                        {dmTag && (
+                          <span className={`ml-1 text-[9px] px-1 py-0.5 rounded font-bold ${dmPillCls}`}>
+                            {dmTag}
+                          </span>
+                        )}
                       </div>
                       <div>
                         Avg Miss: <strong>{fmtDeg(p.combined_mae_f)}</strong>
@@ -493,8 +525,8 @@ export function AboutPage({
                       </div>
                       <div>High / Low Miss: {fmtDeg(p.high_mae_f)} / {fmtDeg(p.low_mae_f)}</div>
                       <div>Within ±3°F: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPct(p.within_3f_pct)}</strong></div>
-                      <div>Rain Score: {fmtBrier(p.precip_brier)}</div>
-                      <div>{p.samples} checks</div>
+                      <div>Rain Score: {fmtBrier(p.precip_brier)}{p.precip_bss != null ? ` (BSS ${fmtBss(p.precip_bss)})` : ''}</div>
+                      <div>{p.temp_crps_f != null ? `CRPS ${fmtDeg(p.temp_crps_f)} · ` : ''}{p.samples} checks</div>
                     </div>
                   </div>
                 );
@@ -508,10 +540,11 @@ export function AboutPage({
                   <th className="py-2.5 px-3 font-bold">Rank · Provider</th>
                   <th className="py-2.5 px-3 font-bold text-right" title="Apples-to-apples error difference on the exact same stations, dates, and lead times as Heeler">vs. Heeler (Same Days)</th>
                   <th className="py-2.5 px-3 font-bold text-right" title="Overall average temperature miss in °F across all available checks (lower is better)">Avg Temp Miss</th>
+                  <th className="py-2.5 px-3 font-bold text-right" title="Strictly proper Continuous Ranked Probability Score (CRPS °F; lower is better). Hover cells for extreme heat/cold twCRPS.">CRPS</th>
                   <th className="py-2.5 px-3 font-bold text-right" title="Average daytime high miss in °F">High Miss</th>
                   <th className="py-2.5 px-3 font-bold text-right" title="Average overnight low miss in °F">Low Miss</th>
                   <th className="py-2.5 px-3 font-bold text-right" title="Percent of highs & lows within 3°F (higher is better)">Within ±3°F</th>
-                  <th className="py-2.5 px-3 font-bold text-right" title="Rain probability Brier score: 0.00 = perfect, 0.25 = coin flip">Rain Accuracy</th>
+                  <th className="py-2.5 px-3 font-bold text-right" title="Rain probability Brier score (0.00 = perfect) & Brier Skill Score (BSS vs sample climatology; hover for CORP miscalibration/discrimination)">Rain Brier (BSS)</th>
                   <th className="py-2.5 px-3 font-bold text-right" title="+ means ran warm, - means ran cool">Warm / Cool Lean</th>
                   <th className="py-2.5 px-3 font-bold text-right">Checks</th>
                 </tr>
@@ -537,9 +570,24 @@ export function AboutPage({
                     : delta !== null && delta !== undefined && delta < -0.005
                     ? 'text-amber-600 dark:text-amber-400 font-semibold'
                     : 'text-slate-500 dark:text-slate-400';
+                  const dmTag = !isHeeler ? fmtDmTag(p.matched_dm_p_value) : null;
+                  const dmPillCls =
+                    delta !== null && delta !== undefined && delta > 0.005
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : delta !== null && delta !== undefined && delta < -0.005
+                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                      : 'bg-slate-500/15 text-slate-600 dark:text-slate-300';
+                  const crpsTitle =
+                    p.twcrps_heat_f != null || p.twcrps_cold_f != null
+                      ? `All-days Threshold-Weighted CRPS — Heat ≥92°F: ${fmtDeg(p.twcrps_heat_f)} · Hard Freeze ≤28°F: ${fmtDeg(p.twcrps_cold_f)}`
+                      : undefined;
+                  const brierTitle =
+                    p.precip_mcb != null && p.precip_dsc != null
+                      ? `CORP PAV Decomposition (Dimitriadis et al. 2021) — Miscalibration (MCB): ${p.precip_mcb.toFixed(3)}, Discrimination (DSC): ${p.precip_dsc.toFixed(3)}`
+                      : undefined;
                   const matchedTitle =
                     !isHeeler && p.matched_heeler_mae_f != null && p.matched_provider_mae_f != null
-                      ? `Exact match on ${p.matched_samples ?? p.samples} same-station/day/lead checks: Heeler ${p.matched_heeler_mae_f.toFixed(2)}°F vs ${p.label} ${p.matched_provider_mae_f.toFixed(2)}°F`
+                      ? `Exact match on ${p.matched_samples ?? p.samples} same-station/day/lead checks: Heeler ${p.matched_heeler_mae_f.toFixed(2)}°F vs ${p.label} ${p.matched_provider_mae_f.toFixed(2)}°F${p.matched_dm_p_value != null ? ` (Diebold-Mariano HAC p=${p.matched_dm_p_value.toFixed(3)})` : ''}`
                       : undefined;
                   return (
                     <tr
@@ -572,9 +620,17 @@ export function AboutPage({
                       </td>
                       <td className={`py-2.5 px-3 text-right font-mono whitespace-nowrap ${matchedCls}`} title={matchedTitle}>
                         {matchedText}
+                        {dmTag && (
+                          <span className={`ml-1 text-[9px] px-1 py-0.5 rounded font-bold ${dmPillCls}`}>
+                            {dmTag}
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900 dark:text-white">
                         {fmtDeg(p.combined_mae_f)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-slate-700 dark:text-slate-300" title={crpsTitle}>
+                        {fmtDeg(p.temp_crps_f)}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono text-slate-700 dark:text-slate-300">
                         {fmtDeg(p.high_mae_f)}
@@ -585,8 +641,13 @@ export function AboutPage({
                       <td className="py-2.5 px-3 text-right font-mono text-emerald-600 dark:text-emerald-400">
                         {fmtPct(p.within_3f_pct)}
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono text-slate-700 dark:text-slate-300">
+                      <td className="py-2.5 px-3 text-right font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap" title={brierTitle}>
                         {fmtBrier(p.precip_brier)}
+                        {p.precip_bss != null && (
+                          <span className="ml-1 text-[10px] text-slate-500 dark:text-slate-400">
+                            ({fmtBss(p.precip_bss)})
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
                         {fmtDeg(p.high_bias_f, true)} / {fmtDeg(p.low_bias_f, true)}
@@ -610,8 +671,8 @@ export function AboutPage({
               Every 6 hours, Heeler logs Day 1–3 high/low and precipitation probability forecasts for{' '}
               <span className="font-semibold">Heeler Weather Network</span>,{' '}
               <span className="font-semibold">National Weather Service (NWS)</span>, all 10 ensemble models, and direct
-              zero-quota AWS S3/Open-Data <span className="font-semibold">NOAA NBM v4.3</span> &amp;{' '}
-              <span className="font-semibold">ECMWF AIFS</span> across <strong>32 Arkansas ASOS/AWOS hubs</strong>{' '}
+              zero-quota AWS S3/Open-Data <span className="font-semibold">NOAA NBM v5.1</span> &amp;{' '}
+              <span className="font-semibold">ECMWF AIFS v2</span> across <strong>32 Arkansas ASOS/AWOS hubs</strong>{' '}
               spanning every region of the state. As each target date finishes and official IEM{' '}
               <span className="font-mono">AR_ASOS</span> + 1 km MRMS observations publish, head-to-head MAE, ±3°F hit
               rate, Brier scores, and hierarchical per-station Empirical Bayes skill weights populate automatically here.

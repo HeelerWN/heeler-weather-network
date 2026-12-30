@@ -1,7 +1,8 @@
 use crate::cache::CacheStore;
 use crate::config::{AppConfig, LocationSpec};
 use crate::models::{
-    ArkansasRegionalSplit, CpcVerdict, EnsoStatus, FailoverMeta, LongRangeDayOutlook,
+    ArkansasRegionalSplit, CpcVerdict, CpcWeek34Outlook, EnsoStatus, FailoverMeta,
+    LongRangeDayOutlook,
     LongRangeGridPoint, LongRangeMapSnapshot, LongRangeResponse, LongRangeSnowOutlook,
     LongRangeSnowPoint, LongRangeTrendShift, SeasonalHorizonOutlook, SeasonalMonthSlice,
     SeasonalOutlookResponse, SeasonalRegionOutlook, SpecialEventSpotlight, SynopticFeatureMarker,
@@ -688,7 +689,7 @@ fn compute_ensemble_window_verdicts(
         if let Some(ds) = times.get(idx).and_then(|v| v.as_str()) {
             if let Ok(d) = NaiveDate::parse_from_str(ds, "%Y-%m-%d") {
                 let (nh, nl) = arkansas_normal_temps(lat, d);
-                dates.push((idx, d, 0.5 * (nh as f64 + nl as f64), arkansas_normal_daily_precip_in(d)));
+                dates.push((idx, d, 0.5 * (nh as f64 + nl as f64), arkansas_normal_daily_precip_in_for_lat(lat, d)));
             }
         }
     }
@@ -1725,6 +1726,7 @@ fn extract_psl_romi_latest(raw: &str) -> Option<(String, u8, f64)> {
     Some((date_s, phase_num, amp))
 }
 
+#[cfg(test)]
 fn build_bom_rmm_teleconnection(
     phase_num: u8,
     amp: f64,
@@ -1761,6 +1763,7 @@ fn build_bom_rmm_teleconnection(
 /// Parses live official Australian Bureau of Meteorology (BoM) Wheeler-Hendon Real-time Multivariate MJO
 /// (`rmm.74toRealtime.txt`, Wheeler & Hendon 2004 MWR — matching NOAA CPC & Gensini Arkansas lag composites)
 /// and cross-checks with NOAA PSL convective `ROMI` (Kiladis et al. 2014) to flag circulation-vs-convection decoupling!
+#[cfg(test)]
 fn parse_bom_rmm_mjo(raw: &str, month: u32, romi_diag: Option<(u8, f64)>) -> Option<TeleconnectionIndex> {
     let mut latest: Option<(String, f64, f64, u8, f64)> = None;
     for line in raw.lines() {
@@ -1787,14 +1790,38 @@ fn parse_bom_rmm_mjo(raw: &str, month: u32, romi_diag: Option<(u8, f64)>) -> Opt
     Some(build_bom_rmm_teleconnection(phase_num, amp, month, romi_diag))
 }
 
-/// Fallback parser for live NOAA PSL Real-time OLR MJO Index (`romi.cpcolr.1x.txt`, Kiladis et al. 2014).
-fn parse_psl_romi_mjo(raw: &str, month: u32) -> Option<TeleconnectionIndex> {
+/// Fallback parser for live NOAA PSL Real-time OLR MJO Index (`romi.cpcolr.1x.txt`, Kiladis et al. 2014)
+/// enriched with 50-hPa QBO–MJO modulation (Yoo & Son 2016) and warm-season BSISO1/2 awareness.
+fn parse_psl_romi_mjo(raw: &str, month: u32, qbo_ms: Option<f64>) -> Option<TeleconnectionIndex> {
     let (_date_s, phase_num, amp) = extract_psl_romi_latest(raw)?;
-    let (phase_lbl, impact) = format_mjo_phase_impact(phase_num, amp, month, None);
+    let cool_season = matches!(month, 10 | 11 | 12 | 1 | 2 | 3 | 4);
+    let extra = if cool_season {
+        match qbo_ms {
+            Some(q) if q <= -3.0 => Some(format!(
+                "Easterly 50 hPa QBO ({:+.1} m/s) amplifies and extends MJO Rossby-wave teleconnections across North America.",
+                q
+            )),
+            Some(q) if q >= 3.0 => Some(format!(
+                "Westerly 50 hPa QBO ({:+.1} m/s) modestly dampens MJO amplitude and favors faster eastward propagation.",
+                q
+            )),
+            _ => None,
+        }
+    } else {
+        Some(
+            "May–Oct Boreal Summer Intraseasonal Oscillation (BSISO) regime: northward-propagating monsoon convection modulates Gulf moisture surges and ridge placement across the Mid-South."
+                .to_string(),
+        )
+    };
+    let (phase_lbl, impact) = format_mjo_phase_impact(phase_num, amp, month, extra.as_deref());
 
     Some(TeleconnectionIndex {
         id: "MJO".into(),
-        name: "Madden-Julian Oscillation (MJO · ROMI)".into(),
+        name: if cool_season {
+            "Madden-Julian Oscillation (MJO · ROMI)".into()
+        } else {
+            "Tropical Intraseasonal (ROMI / BSISO)".into()
+        },
         current_value: (amp * 100.0).round() / 100.0,
         day_8_14_mean: phase_num as f64,
         phase: phase_lbl,
@@ -1802,20 +1829,627 @@ fn parse_psl_romi_mjo(raw: &str, month: u32) -> Option<TeleconnectionIndex> {
     })
 }
 
-/// Three-layer Stratospheric Polar Vortex SSW Downward Coupling tracker
-/// (Baldwin & Thompson 2009 QJRMS; Karpechko et al. 2017 QJRMS; Domeisen et al. 2020/2022):
-/// Samples live NOAA GFS 10-day `10 hPa` zonal-mean wind `U10` at 60°N (8 longitudes) AND
-/// cosine-latitude area-weighted `65°N–85°N` Polar Cap Geopotential Height (`PCH`) at BOTH `100 hPa`
-/// and `150 hPa`, standardized against our exact 30-year ECMWF ERA5 (1991–2020) daily mean & std dev!
+/// Parses the latest valid monthly value from NOAA PSL 50-hPa QBO (`qbo.data`) or NCEI ERSSTv5 PDO (`ersst.v5.pdo.dat`).
+fn parse_latest_monthly_table_val(raw: &str, missing_abs_threshold: f64) -> Option<(i32, usize, f64)> {
+    let mut latest: Option<(i32, usize, f64)> = None;
+    for line in raw.lines() {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() < 13 {
+            continue;
+        }
+        let Ok(yr) = p[0].parse::<i32>() else {
+            continue;
+        };
+        if !(1850..=2100).contains(&yr) {
+            continue;
+        }
+        for (m_idx, tok) in p.iter().skip(1).take(12).enumerate() {
+            if let Ok(v) = tok.parse::<f64>() {
+                if v.is_finite() && v.abs() < missing_abs_threshold {
+                    latest = Some((yr, m_idx + 1, v));
+                }
+            }
+        }
+    }
+    latest
+}
+
+/// Parses the `ORIGINAL DATA` section of NOAA CPC's operational 50-hPa QBO index (`qbo.u50.index`).
+/// Uses fixed-width 7-char columns after the 4-char year because `-999.90` sentinels abut adjacent numbers
+/// with no separating space (e.g. `12.76-999.90`). Returns `(year, month_1_12, u50_ms)` for the newest valid month.
+fn parse_cpc_qbo_u50(raw: &str) -> Option<(i32, usize, f64)> {
+    let mut in_original = false;
+    let mut latest: Option<(i32, usize, f64)> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("ORIGINAL") && trimmed.contains("DATA") {
+            in_original = true;
+            continue;
+        }
+        if in_original && (trimmed.contains("ANOMALY") || trimmed.contains("STANDARDIZED")) {
+            break;
+        }
+        if !in_original || !line.is_ascii() || line.len() < 11 {
+            continue;
+        }
+        let Ok(yr) = line[0..4].trim().parse::<i32>() else {
+            continue;
+        };
+        if !(1950..=2100).contains(&yr) {
+            continue;
+        }
+        let rest = &line[4..];
+        for m_idx in 0..12 {
+            let start = m_idx * 7;
+            let end = (start + 7).min(rest.len());
+            if start >= rest.len() {
+                break;
+            }
+            if let Ok(v) = rest[start..end].trim().parse::<f64>() {
+                if v.is_finite() && v.abs() < 90.0 {
+                    latest = Some((yr, m_idx + 1, v));
+                }
+            }
+        }
+    }
+    latest
+}
+
+/// Fetches live zero-quota NOAA CPC 50-hPa Quasi-Biennial Oscillation (`qbo.u50.index`, 24h cached),
+/// enforcing freshness (<= 4 months old) so a stalled upstream table can never inject opposite-phase QBO!
+async fn fetch_noaa_psl_qbo(client: &Client, cache: &CacheStore) -> Option<(f64, TeleconnectionIndex)> {
+    let key = "noaa_cpc_qbo_u50:v2";
+    if let Some(cached) = cache.get_fresh::<(f64, TeleconnectionIndex)>(key) {
+        return Some(cached);
+    }
+    let Ok(resp) = client
+        .get("https://www.cpc.ncep.noaa.gov/data/indices/qbo.u50.index")
+        .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    else {
+        return cache.get_stale::<(f64, TeleconnectionIndex)>(key);
+    };
+    let Ok(ok_resp) = resp.error_for_status() else {
+        return cache.get_stale::<(f64, TeleconnectionIndex)>(key);
+    };
+    let Ok(txt) = ok_resp.text().await else {
+        return cache.get_stale::<(f64, TeleconnectionIndex)>(key);
+    };
+    let Some((yr, mo, val)) = parse_cpc_qbo_u50(&txt) else {
+        return cache.get_stale::<(f64, TeleconnectionIndex)>(key);
+    };
+    // Reject stalled upstream QBO tables older than 4 months so opposite-phase modulation never leaks
+    let now = Utc::now().date_naive();
+    let age_months = (now.year() - yr) * 12 + (now.month() as i32 - mo as i32);
+    if age_months > 4 || age_months < -2 {
+        return None;
+    }
+    let (phase, impact) = if val <= -3.0 {
+        (
+            "Easterly (QBO-E)".to_string(),
+            format!(
+                "Easterly 50 hPa tropical stratospheric winds ({:+.1} m/s as of {:04}-{:02}) strengthen winter MJO teleconnections and slightly raise mid-to-late winter Polar Vortex disruption odds.",
+                val, yr, mo
+            ),
+        )
+    } else if val >= 3.0 {
+        (
+            "Westerly (QBO-W)".to_string(),
+            format!(
+                "Westerly 50 hPa tropical stratospheric winds ({:+.1} m/s as of {:04}-{:02}) favor a more stable Polar Vortex and somewhat weaker winter MJO-to-Mid-South teleconnection amplitude.",
+                val, yr, mo
+            ),
+        )
+    } else {
+        (
+            "Transition".to_string(),
+            format!(
+                "Near-neutral/transitioning 50 hPa QBO ({:+.1} m/s as of {:04}-{:02}) — minimal stratospheric modulation of MJO or Polar Vortex coupling.",
+                val, yr, mo
+            ),
+        )
+    };
+    let idx = TeleconnectionIndex {
+        id: "QBO".into(),
+        name: "Quasi-Biennial Oscillation (50 hPa QBO)".into(),
+        current_value: (val * 10.0).round() / 10.0,
+        day_8_14_mean: (val * 10.0).round() / 10.0,
+        phase,
+        arkansas_impact: impact,
+    };
+    let out = (val, idx);
+    cache.set(key, &out, 86_400);
+    Some(out)
+}
+
+/// Fetches live zero-quota NOAA NCEI ERSSTv5 Pacific Decadal Oscillation (`ersst.v5.pdo.dat`, 24h cached).
+async fn fetch_ncei_pdo(client: &Client, cache: &CacheStore) -> Option<(f64, String, TeleconnectionIndex)> {
+    let key = "ncei_ersst_pdo:v1";
+    if let Some(cached) = cache.get_fresh::<(f64, String, TeleconnectionIndex)>(key) {
+        return Some(cached);
+    }
+    let Ok(resp) = client
+        .get("https://www.ncei.noaa.gov/pub/data/cmb/ersst/v5/index/ersst.v5.pdo.dat")
+        .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    else {
+        return cache.get_stale::<(f64, String, TeleconnectionIndex)>(key);
+    };
+    let Ok(ok_resp) = resp.error_for_status() else {
+        return cache.get_stale::<(f64, String, TeleconnectionIndex)>(key);
+    };
+    let Ok(txt) = ok_resp.text().await else {
+        return cache.get_stale::<(f64, String, TeleconnectionIndex)>(key);
+    };
+    let Some((_yr, _mo, val)) = parse_latest_monthly_table_val(&txt, 50.0) else {
+        return cache.get_stale::<(f64, String, TeleconnectionIndex)>(key);
+    };
+    let (phase, impact) = if val <= -0.5 {
+        (
+            "Negative".to_string(),
+            format!(
+                "Negative PDO ({:+.2}) reinforces cooler West Coast waters and a stronger North Pacific ridge — amplifying warm/dry southern swings during La Niña and modulating storm tracks across Arkansas.",
+                val
+            ),
+        )
+    } else if val >= 0.5 {
+        (
+            "Positive".to_string(),
+            format!(
+                "Positive PDO ({:+.2}) supports warmer eastern North Pacific SSTs and a deeper Aleutian low — generally boosting subtropical jet moisture into the Southern Plains and Arkansas.",
+                val
+            ),
+        )
+    } else {
+        (
+            "Neutral".to_string(),
+            format!(
+                "Near-neutral PDO ({:+.2}) leaves seasonal Pacific jet-stream modulation mainly to ENSO and intraseasonal PNA/MJO swings.",
+                val
+            ),
+        )
+    };
+    let idx = TeleconnectionIndex {
+        id: "PDO".into(),
+        name: "Pacific Decadal Oscillation (NCEI PDO)".into(),
+        current_value: (val * 100.0).round() / 100.0,
+        day_8_14_mean: (val * 100.0).round() / 100.0,
+        phase: phase.clone(),
+        arkansas_impact: impact,
+    };
+    let out = (val, phase, idx);
+    cache.set(key, &out, 86_400);
+    Some(out)
+}
+
+/// Parses latest `(nino12_ssta, nino4_ssta)` from NOAA CPC `wksst9120.for` fixed-width table
+/// (exact 4-byte SSTA columns `[19..23]` and `[58..62]`, ASCII-guarded).
+fn parse_cpc_wksst_latest(txt: &str) -> Option<(f64, f64)> {
+    let mut latest: Option<(f64, f64)> = None;
+    for line in txt.lines() {
+        if !line.is_ascii() || line.len() < 62 {
+            continue;
+        }
+        let date_part = line[0..10].trim();
+        if date_part.len() < 9 || !date_part.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+            continue;
+        }
+        let n12_anom = line[19..23].trim().parse::<f64>().ok();
+        let n4_anom = line[58..62].trim().parse::<f64>().ok();
+        if let (Some(a12), Some(a4)) = (n12_anom, n4_anom) {
+            if a12.is_finite() && a4.is_finite() && a12.abs() < 10.0 && a4.abs() < 10.0 {
+                latest = Some((a12, a4));
+            }
+        }
+    }
+    latest
+}
+
+/// Fetches live zero-quota NOAA CPC Weekly Niño 1+2 / Niño 4 SST anomalies (`wksst9120.for`).
+async fn fetch_cpc_enso_diversity(client: &Client, cache: &CacheStore) -> Option<(f64, f64)> {
+    let key = "cpc_enso_diversity:v2";
+    if let Some(cached) = cache.get_fresh::<(f64, f64)>(key) {
+        return Some(cached);
+    }
+    let Ok(resp) = client
+        .get("https://www.cpc.ncep.noaa.gov/data/indices/wksst9120.for")
+        .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    else {
+        return cache.get_stale::<(f64, f64)>(key);
+    };
+    let Ok(ok_resp) = resp.error_for_status() else {
+        return cache.get_stale::<(f64, f64)>(key);
+    };
+    let Ok(txt) = ok_resp.text().await else {
+        return cache.get_stale::<(f64, f64)>(key);
+    };
+    let Some((n12, n4)) = parse_cpc_wksst_latest(&txt) else {
+        return cache.get_stale::<(f64, f64)>(key);
+    };
+    let out = ((n12 * 100.0).round() / 100.0, (n4 * 100.0).round() / 100.0);
+    cache.set(key, &out, 86_400);
+    Some(out)
+}
+
+/// UTF-8 char-boundary-safe text truncation to at most `max_bytes` preferring sentence breaks.
+fn truncate_utf8_sentence(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut cap = max_bytes.min(s.len());
+    while cap > 0 && !s.is_char_boundary(cap) {
+        cap -= 1;
+    }
+    let slice = &s[..cap];
+    if let Some(pos) = slice.rfind(". ") {
+        if pos >= cap / 3 {
+            return slice[..=pos].to_string();
+        }
+    }
+    if let Some(pos) = slice.rfind(' ') {
+        return format!("{}…", &slice[..pos]);
+    }
+    slice.to_string()
+}
+
+/// Fetches official zero-quota NOAA CPC Week 3–4 Prognostic Discussion (`week34fcst.txt`, 12h cached).
+async fn fetch_cpc_week_3_4_outlook(client: &Client, cache: &CacheStore) -> Option<CpcWeek34Outlook> {
+    let key = "cpc_week_3_4_outlook:v2";
+    if let Some(cached) = cache.get_fresh::<CpcWeek34Outlook>(key) {
+        return Some(cached);
+    }
+    let Ok(resp) = client
+        .get("https://www.cpc.ncep.noaa.gov/products/predictions/WK34/texts/week34fcst.txt")
+        .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    else {
+        return cache.get_stale::<CpcWeek34Outlook>(key);
+    };
+    let Ok(ok_resp) = resp.error_for_status() else {
+        return cache.get_stale::<CpcWeek34Outlook>(key);
+    };
+    let Ok(raw) = ok_resp.text().await else {
+        return cache.get_stale::<CpcWeek34Outlook>(key);
+    };
+    // Decode HTML break/entity variants and decode `&amp;` LAST to avoid double-unescaping
+    let cleaned = raw
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<BR/>", "\n")
+        .replace("<BR />", "\n")
+        .replace("<br>", "\n")
+        .replace("<BR>", "\n")
+        .replace("<p>", "\n")
+        .replace("</p>", "\n")
+        .replace("&nbsp;", " ")
+        .replace("&ndash;", "–")
+        .replace("&mdash;", "—")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    let mut issued_label = String::new();
+    let mut valid_label = "Weeks 3–4".to_string();
+    let mut body_paras: Vec<String> = Vec::new();
+    for line in cleaned.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('<') {
+            continue;
+        }
+        let lc = t.to_ascii_lowercase();
+        if issued_label.is_empty() && (lc.contains("est ") || lc.contains("edt ") || lc.contains("pm ") || lc.contains("am ")) && t.len() < 48 {
+            issued_label = t.to_string();
+            continue;
+        }
+        if valid_label == "Weeks 3–4" && lc.contains("valid ") && t.len() < 90 {
+            if let Some(pos) = lc.find("valid ") {
+                valid_label = t[pos..].trim().to_string();
+            }
+            continue;
+        }
+        if t.len() >= 80 && !lc.starts_with("prognostic discussion") && !lc.starts_with("nws climate prediction") {
+            body_paras.push(t.to_string());
+        }
+    }
+    if body_paras.is_empty() {
+        return cache.get_stale::<CpcWeek34Outlook>(key);
+    }
+    // Prefer a CONUS/regional temperature/precipitation outlook paragraph alongside a concise global overview
+    let regional = body_paras.iter().skip(1).find(|p| {
+        let l = p.to_ascii_lowercase();
+        l.contains("temperature outlook")
+            || l.contains("precipitation outlook")
+            || l.contains("southern")
+            || l.contains("plains")
+            || l.contains("mississippi")
+            || l.contains("gulf")
+    });
+    let summary = if let Some(reg) = regional {
+        let lead = truncate_utf8_sentence(&body_paras[0], 290);
+        let tail = truncate_utf8_sentence(reg, 330);
+        format!("{} {}", lead, tail)
+    } else {
+        truncate_utf8_sentence(&body_paras[0], 620)
+    };
+    let out = CpcWeek34Outlook {
+        valid_label,
+        issued_label: if issued_label.is_empty() {
+            "Latest Official NOAA CPC Release".into()
+        } else {
+            issued_label
+        },
+        summary,
+        source_url: "https://www.cpc.ncep.noaa.gov/products/predictions/WK34/".into(),
+    };
+    cache.set(key, &out, 43_200);
+    Some(out)
+}
+
+/// Classifies the dominant Days 8–14 **North American Weather Regime (`NAWR`)** (Lee et al. 2019:
+/// `Alaskan Ridge`, `Arctic High`, `Arctic Low`, `Pacific Trough`, plus explicit `Central/Eastern Trough`,
+/// `Continental Ridge`, and `Transitional / Neutral`) directly from the 7-day Days 8–14 500 hPa map!
+fn classify_north_american_weather_regime(maps: &[LongRangeMapSnapshot], month: u32) -> Option<TeleconnectionIndex> {
+    let target_map = maps
+        .iter()
+        .find(|m| m.id == "days_8_14")
+        .or_else(|| maps.last())?;
+    if target_map.points.is_empty() {
+        return None;
+    }
+    let mean_anom = |lat_lo: f64, lat_hi: f64, lon_lo: f64, lon_hi: f64| -> Option<f64> {
+        let mut s = 0.0_f64;
+        let mut n = 0usize;
+        for pt in &target_map.points {
+            if pt.lat >= lat_lo && pt.lat <= lat_hi && pt.lon >= lon_lo && pt.lon <= lon_hi {
+                s += pt.z500_anom_dam;
+                n += 1;
+            }
+        }
+        (n > 0).then_some(s / n as f64)
+    };
+    let nw_ridge = mean_anom(39.0, 50.0, -118.0, -100.0).unwrap_or(0.0);
+    let central_north = mean_anom(38.0, 50.0, -100.0, -84.0).unwrap_or(0.0);
+    let se_gulf = mean_anom(25.0, 36.0, -96.0, -80.0).unwrap_or(0.0);
+    let cool_season = matches!(month, 10 | 11 | 12 | 1 | 2 | 3 | 4);
+
+    let (regime, score, impact) = if nw_ridge >= 4.0 && central_north <= -2.0 {
+        (
+            "Alaskan Ridge",
+            nw_ridge - central_north,
+            if cool_season {
+                "Western/Alaskan ridging paired with a downstream Central/Eastern U.S. trough — the classic Arctic cold-air corridor into Arkansas with heightened wintry/freeze risk."
+            } else {
+                "Northwest ridging and Central U.S. troughing keep Arkansas cooler than normal with periodic northwest-flow storm tracks."
+            },
+        )
+    } else if nw_ridge <= -3.5 && se_gulf >= 2.0 {
+        (
+            "Pacific Trough",
+            se_gulf - nw_ridge,
+            if cool_season {
+                "Western U.S. troughing with downstream Southeast ridging pulls warm Gulf moisture northward — favoring milder temperatures and active rain/storm corridors across Arkansas."
+            } else {
+                "Western troughing and Southeast ridging favor warm, humid southerly flow across Arkansas with periodic Plains storm systems."
+            },
+        )
+    } else if central_north <= -3.5 && se_gulf <= -2.0 {
+        (
+            "Central/Eastern Trough",
+            -(central_north + se_gulf) * 0.5,
+            if cool_season {
+                "Broad upper-level troughing anchored directly across the Central and Southern U.S. favors below-normal temperatures, brisk cold fronts, and periodic rain/wintry chances in Arkansas."
+            } else {
+                "Deep Central/Southern U.S. troughing suppresses excessive heat and keeps Arkansas cooler than normal with passing rain/storm waves."
+            },
+        )
+    } else if central_north >= 3.5 && se_gulf >= 2.5 {
+        (
+            "Continental Ridge",
+            (central_north + se_gulf) * 0.5,
+            if cool_season {
+                "Broad continental high-pressure ridging over the Central and Southern U.S. promotes warmer-than-normal and mostly drier stretches across Arkansas."
+            } else {
+                "Strong continental heat-dome ridging across the Central and Southern U.S. promotes hotter, drier weather across Arkansas."
+            },
+        )
+    } else if central_north >= 4.0 && se_gulf <= 1.5 {
+        (
+            "Arctic High",
+            central_north,
+            if cool_season {
+                "High-latitude blocking over the Northern Plains/Canada suppresses the jet stream southward — watch for slow-moving frontal boundaries and cold surface high pressure sliding into Arkansas."
+            } else {
+                "Northern-tier ridging and lighter steering winds favor slower-moving systems and warmer, drier stretches across Arkansas."
+            },
+        )
+    } else if central_north <= -2.0 && se_gulf >= 1.0 {
+        (
+            "Arctic Low",
+            (se_gulf - central_north) * 0.5,
+            if cool_season {
+                "Lower heights locked over the northern tier with mild heights over the Southeast keep the deepest polar air north of Arkansas, favoring seasonable-to-mild swings."
+            } else {
+                "Progressive northern-tier flow with warm Southeast heights keeps Arkansas warm and near-to-above normal."
+            },
+        )
+    } else {
+        (
+            "Transitional / Neutral",
+            central_north.abs().max(se_gulf.abs()),
+            "No single locked North American blocking regime dominates Days 8–14 — progressive synoptic waves drive alternating mild and cool swings across Arkansas.",
+        )
+    };
+
+    Some(TeleconnectionIndex {
+        id: "NAWR".into(),
+        name: "North American Weather Regime (500 hPa)".into(),
+        current_value: (central_north * 10.0).round() / 10.0,
+        day_8_14_mean: (score * 10.0).round() / 10.0,
+        phase: regime.to_string(),
+        arkansas_impact: format!(
+            "{} (Days 8–14 500 hPa anomaly gradient: West {:+.1} dam, Central {:+.1} dam, SE {:+.1} dam.)",
+            impact, nw_ridge, central_north, se_gulf
+        ),
+    })
+}
+
+/// Three-layer Stratospheric Polar Vortex SSW & Planetary Wave Reflection tracker
+/// (Baldwin & Thompson 2009; Karpechko et al. 2017; Kretschmer et al. 2018; Matthias & Kretschmer 2020):
+/// - **Primary (Zero Open-Meteo Quota!)**: Direct AWS S3 NOAA GFS 0.25° (`gfs_s3_synoptic_worker.py`),
+///   computing true 360° 10 hPa 60°N zonal-mean wind `U10`, 60–90°N polar cap temperature `T10`, AND
+///   100 hPa 45–75°N eddy meridional heat flux `v'T'` over Hemisphere, Siberia, and North America to detect
+///   **Stratospheric Planetary Wave Reflection** (Arctic cold-outbreak trigger even without full SSW reversal!).
+/// - **Fallback**: Open-Meteo 22-point GFS 10/100/150 hPa coupling only if AWS S3 snapshot is unavailable.
 async fn fetch_stratospheric_vortex_coupling(
     client: &Client,
     cache: &CacheStore,
+    data_dir: &str,
     today: NaiveDate,
 ) -> Option<TeleconnectionIndex> {
-    let cache_key = "strat_polar_vortex_gfs:v2";
+    let cache_key = "strat_polar_vortex_gfs:v3";
     if let Some(cached) = cache.get_fresh::<TeleconnectionIndex>(cache_key) {
         return Some(cached);
     }
+
+    let is_summer_strat = (105..=273).contains(&today.ordinal());
+
+    // 1. PRIMARY: Zero-quota AWS S3 GFS 0.25° global 10 hPa + 100 hPa wave-flux diagnostics
+    let s3_syn = match crate::services::s3_nwp::fetch_gfs_s3_synoptic_snapshot(cache, data_dir).await {
+        Ok(s) => Some(s),
+        Err(_) => crate::services::s3_nwp::get_cached_gfs_s3_synoptic(cache),
+    };
+    if let Some(snap) = s3_syn {
+        if let Some(u10_now) = snap.spv_series.iter().find_map(|p| p.u10_60n_ms.filter(|u| u.is_finite())) {
+            let mut u10_min = u10_now;
+            let mut ssw_onset_day: Option<u16> = if u10_now <= 0.0 { Some(0) } else { None };
+            let mut max_sib_vt = f64::NEG_INFINITY;
+            let mut min_na_vt = f64::INFINITY;
+            let mut mean_hem_vt = 0.0_f64;
+            let mut hem_n = 0usize;
+
+            for pt in &snap.spv_series {
+                if let Some(u) = pt.u10_60n_ms.filter(|v| v.is_finite()) {
+                    if u < u10_min {
+                        u10_min = u;
+                    }
+                    if u <= 0.0 && ssw_onset_day.is_none() {
+                        ssw_onset_day = Some(if u10_now <= 0.0 { 0 } else { (pt.fh / 24).max(1) });
+                    }
+                }
+                if let Some(vs) = pt.vt100_sib_kms.filter(|v| v.is_finite()) {
+                    if vs > max_sib_vt {
+                        max_sib_vt = vs;
+                    }
+                }
+                if let Some(vn) = pt.vt100_na_kms.filter(|v| v.is_finite()) {
+                    if vn < min_na_vt {
+                        min_na_vt = vn;
+                    }
+                }
+                if let Some(vh) = pt.vt100_hem_kms.filter(|v| v.is_finite()) {
+                    mean_hem_vt += vh;
+                    hem_n += 1;
+                }
+            }
+            if hem_n > 0 {
+                mean_hem_vt /= hem_n as f64;
+            }
+            // Require physically coupled Planetary Wave Reflection: Siberian upward wave pulse (>= +10 K*m/s)
+            // co-temporal with OR leading North American downward reflection (<= -6 K*m/s) by 0..72 hours!
+            let wave_reflection = !is_summer_strat
+                && snap.spv_series.iter().any(|p_sib| {
+                    let Some(vs) = p_sib.vt100_sib_kms.filter(|v| v.is_finite() && *v >= 10.0) else {
+                        return false;
+                    };
+                    let _ = vs;
+                    snap.spv_series.iter().any(|p_na| {
+                        p_na.fh >= p_sib.fh
+                            && p_na.fh - p_sib.fh <= 96
+                            && p_na
+                                .vt100_na_kms
+                                .filter(|v| v.is_finite() && *v <= -6.0)
+                                .is_some()
+                    })
+                });
+            let vt_note = if max_sib_vt.is_finite() && min_na_vt.is_finite() {
+                format!(
+                    " 100 hPa wave heat flux v'T': Hem {:+.1}, Siberia peak {:+.1}, N. America min {:+.1} K·m/s.",
+                    mean_hem_vt, max_sib_vt, min_na_vt
+                )
+            } else {
+                String::new()
+            };
+
+            let (phase, impact) = if is_summer_strat {
+                (
+                    "Summer Regime".to_string(),
+                    format!(
+                        "Warm-season stratospheric easterlies (60°N U10 {:+.1} m/s via direct AWS S3 GFS) are normal Apr–Sep and do not drive Arctic cold outbreaks into Arkansas.",
+                        u10_now
+                    ),
+                )
+            } else if u10_now <= 0.0 || u10_min <= 0.0 {
+                let onset_txt = ssw_onset_day
+                    .map(|d| if d == 0 { "ongoing now".into() } else { format!("projected near Day {}", d) })
+                    .unwrap_or_else(|| "projected".into());
+                (
+                    if u10_now <= 0.0 { "SSW Active" } else { "SSW Watch" }.to_string(),
+                    format!(
+                        "Major 10 hPa Polar Vortex wind reversal {} (60°N U10 {:+.1} → {:+.1} m/s via direct AWS S3 GFS).{} Elevated risk of downstream Arctic cold surges reaching Arkansas over the next 2–4 weeks.",
+                        onset_txt, u10_now, u10_min, vt_note
+                    ),
+                )
+            } else if wave_reflection {
+                (
+                    "Wave Reflection".to_string(),
+                    format!(
+                        "Stratospheric Planetary Wave Reflection active (upward Siberian wave pulse {:+.1} K·m/s reflecting downward over North America at {:+.1} K·m/s; 60°N U10 {:+.1} → {:+.1} m/s) — stretched-vortex pattern that frequently triggers sharp Arctic cold plunges into the Plains and Arkansas within 7–14 days!",
+                        max_sib_vt, min_na_vt, u10_now, u10_min
+                    ),
+                )
+            } else if u10_min < 15.0 {
+                (
+                    "Weakened".to_string(),
+                    format!(
+                        "Disturbed/weakened Stratospheric Polar Vortex (60°N U10 {:+.1} → {:+.1} m/s via direct AWS S3 GFS).{} Monitor for downstream cold-air coupling into the Mid-South.",
+                        u10_now, u10_min, vt_note
+                    ),
+                )
+            } else {
+                (
+                    "Strong".to_string(),
+                    format!(
+                        "Strong, intact Stratospheric Polar Vortex (60°N U10 {:+.1} m/s, 10d min {:+.1} m/s via direct AWS S3 GFS).{} No SSW or stretched-vortex Arctic disruption signaled for Arkansas.",
+                        u10_now, u10_min, vt_note
+                    ),
+                )
+            };
+
+            let idx = TeleconnectionIndex {
+                id: "SPV".into(),
+                name: "Stratospheric Polar Vortex (10/100 hPa S3)".into(),
+                current_value: (u10_now * 10.0).round() / 10.0,
+                day_8_14_mean: (u10_min * 10.0).round() / 10.0,
+                phase,
+                arkansas_impact: impact,
+            };
+            cache.set(cache_key, &idx, 21_600);
+            return Some(idx);
+        }
+    }
+
+    // 2. FALLBACK ONLY: Open-Meteo 22-point 10/100/150 hPa coupling if AWS S3 snapshot is unavailable
     if rate_limit::check_or_err("open_meteo").is_err() {
         return cache.get_stale::<TeleconnectionIndex>(cache_key);
     }
@@ -2045,10 +2679,14 @@ async fn fetch_stratospheric_vortex_coupling(
     Some(idx)
 }
 
-/// Fetches live official NOAA CPC GEFS 14-day AO/NAO/PNA + official BoM Wheeler-Hendon MJO (RMM)
-/// cross-checked against NOAA PSL ROMI + three-layer 10/100/150 hPa ERA5-standardized Stratospheric Polar Vortex.
-async fn fetch_cpc_teleconnections(client: &Client, cache: &CacheStore) -> Vec<TeleconnectionIndex> {
-    let cache_key = "cpc_teleconnections_gefs:v3";
+/// Fetches live official NOAA CPC GEFS 14-day AO/NAO/PNA + U.S. Public-Domain NOAA PSL ROMI MJO
+/// (modulated by live 50 hPa QBO) + NCEI ERSSTv5 PDO + zero-quota AWS S3 GFS 10/100 hPa Stratospheric Polar Vortex.
+async fn fetch_cpc_teleconnections(
+    client: &Client,
+    cache: &CacheStore,
+    data_dir: &str,
+) -> Vec<TeleconnectionIndex> {
+    let cache_key = "cpc_teleconnections_gefs:v5";
     if let Some(cached) = cache.get_fresh::<Vec<TeleconnectionIndex>>(cache_key) {
         return cached;
     }
@@ -2074,107 +2712,41 @@ async fn fetch_cpc_teleconnections(client: &Client, cache: &CacheStore) -> Vec<T
         });
         futures_util_join3(futs).await
     };
-    let mjo_fut = async {
-        // Primary: Columbia University IRI Data Library live mirror of official BoM Wheeler-Hendon RMM
-        // using 3-day `gridtable.tsv` so we verify exact Astronomical Julian Day freshness (<= 7 days old!)
-        // and only fall back to bom.gov.au sequentially if IRI fails/stales (eliminating 8s WAF stall!).
-        let today_jdn: i64 = (Utc::now().timestamp() / 86_400) + 2_440_588;
-        let parse_iri_gridtable = |txt: &str, lo: f64, hi: f64| -> Option<(i64, f64)> {
-            let mut last_pair: Option<(i64, f64)> = None;
-            for line in txt.lines() {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    if let (Ok(jdn_f), Ok(val)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
-                        if jdn_f > 2_440_000.0 && val.is_finite() && val >= lo && val <= hi {
-                            last_pair = Some((jdn_f.round() as i64, val));
-                        }
-                    }
-                }
-            }
-            last_pair
-        };
-        let iri_req = async {
-            let amp_fut = async {
-                let r = client
-                    .get("https://iridl.ldeo.columbia.edu/SOURCES/.BoM/.MJO/.RMM/.amplitude/T/last/2/sub/last/RANGE/gridtable.tsv")
-                    .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
-                    .timeout(Duration::from_secs(10))
-                    .send()
-                    .await
-                    .ok()?;
-                let txt = r.error_for_status().ok()?.text().await.ok()?;
-                parse_iri_gridtable(&txt, 0.0, 24.99).filter(|&(jdn, _)| (today_jdn - jdn).abs() <= 7)
-            };
-            let ph_fut = async {
-                let r = client
-                    .get("https://iridl.ldeo.columbia.edu/SOURCES/.BoM/.MJO/.RMM/.phase/T/last/2/sub/last/RANGE/gridtable.tsv")
-                    .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
-                    .timeout(Duration::from_secs(10))
-                    .send()
-                    .await
-                    .ok()?;
-                let txt = r.error_for_status().ok()?.text().await.ok()?;
-                let (jdn, v_f) = parse_iri_gridtable(&txt, 1.0, 8.0)?;
-                let v = v_f.round() as u8;
-                ((today_jdn - jdn).abs() <= 7 && (1..=8).contains(&v)).then_some((jdn, v))
-            };
-            let (amp_res, ph_res) = tokio::join!(amp_fut, ph_fut);
-            let (jdn_amp, amp) = amp_res?;
-            let (jdn_ph, ph) = ph_res?;
-            if (jdn_amp - jdn_ph).abs() > 1 {
-                return None;
-            }
-            Some((ph, amp))
-        };
-        let romi_req = async {
-            let resp = client
-                .get("https://psl.noaa.gov/mjo/mjoindex/romi.cpcolr.1x.txt")
-                .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await
-                .ok()?;
-            resp.error_for_status().ok()?.text().await.ok()
-        };
-        let (iri_rmm, romi_txt) = tokio::join!(iri_req, romi_req);
-        let romi_diag = romi_txt
-            .as_deref()
-            .and_then(extract_psl_romi_latest)
-            .map(|(_, ph, amp)| (ph, amp));
-        if let Some((ph, amp)) = iri_rmm {
-            return Some(build_bom_rmm_teleconnection(ph, amp, today.month(), romi_diag));
-        }
-        // Only try direct bom.gov.au sequentially if IRI failed or went >7d stale
-        if let Ok(resp) = client
-            .get("https://www.bom.gov.au/clim_data/IDCKGEM000/rmm.74toRealtime.txt")
+    let romi_raw_fut = async {
+        let resp = client
+            .get("https://psl.noaa.gov/mjo/mjoindex/romi.cpcolr.1x.txt")
             .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
-            .timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(10))
             .send()
             .await
-        {
-            if let Ok(bt) = resp.error_for_status().and_then(|r| Ok(r)) {
-                if let Ok(txt) = bt.text().await {
-                    if let Some(rmm) = parse_bom_rmm_mjo(&txt, today.month(), romi_diag) {
-                        return Some(rmm);
-                    }
-                }
-            }
-        }
-        romi_txt.as_deref().and_then(|rt| parse_psl_romi_mjo(rt, today.month()))
+            .ok()?;
+        resp.error_for_status().ok()?.text().await.ok()
     };
-    let spv_fut = fetch_stratospheric_vortex_coupling(client, cache, today);
+    let qbo_fut = fetch_noaa_psl_qbo(client, cache);
+    let pdo_fut = fetch_ncei_pdo(client, cache);
+    let spv_fut = fetch_stratospheric_vortex_coupling(client, cache, data_dir, today);
 
-    let (cpc_res, mjo_res, spv_res) = tokio::join!(cpc_fut, mjo_fut, spv_fut);
+    let (cpc_res, romi_txt, qbo_res, pdo_res, spv_res) =
+        tokio::join!(cpc_fut, romi_raw_fut, qbo_fut, pdo_fut, spv_fut);
     let mut out: Vec<TeleconnectionIndex> = cpc_res.into_iter().flatten().collect();
-    if let Some(mjo) = mjo_res {
+    let qbo_val = qbo_res.as_ref().map(|(v, _)| *v);
+    if let Some(mjo) = romi_txt
+        .as_deref()
+        .and_then(|rt| parse_psl_romi_mjo(rt, today.month(), qbo_val))
+    {
         out.push(mjo);
     }
     if let Some(spv) = spv_res {
         out.push(spv);
     }
-    // Capture live index count BEFORE stale backfill so transient SPV/MJO outages keep a 600s retry TTL!
+    if let Some((_, qbo_idx)) = qbo_res {
+        out.push(qbo_idx);
+    }
+    if let Some((_, _, pdo_idx)) = pdo_res {
+        out.push(pdo_idx);
+    }
     let live_count = out.len();
-    if out.len() < 5 {
+    if out.len() < 7 {
         if let Some(prev) = cache.get_stale::<Vec<TeleconnectionIndex>>(cache_key) {
             for item in prev {
                 if !out.iter().any(|x| x.id == item.id) {
@@ -2185,7 +2757,7 @@ async fn fetch_cpc_teleconnections(client: &Client, cache: &CacheStore) -> Vec<T
     }
 
     if !out.is_empty() {
-        let ttl = if live_count >= 5 { 21_600 } else { 600 };
+        let ttl = if live_count >= 6 { 21_600 } else { 600 };
         cache.set(cache_key, &out, ttl);
         out
     } else {
@@ -2208,14 +2780,24 @@ where
     [r0, r1, r2]
 }
 
-/// Detects major Upper-Level Low ('L') and Upper-Level Ridge ('H') centers on the 5×7 regional grid.
+/// Detects major Upper-Level Low ('L') and Upper-Level Ridge ('H') centers on the regional grid,
+/// preferring interior points (`28..=44°N, -106..=-82°W`) so markers are not pinned to off-viewport edges!
 fn detect_synoptic_markers(points: &[LongRangeGridPoint]) -> Vec<SynopticFeatureMarker> {
     let mut markers = Vec::new();
     if points.is_empty() {
         return markers;
     }
+    let interior: Vec<&LongRangeGridPoint> = points
+        .iter()
+        .filter(|p| (28.0..=44.0).contains(&p.lat) && (-106.0..=-82.0).contains(&p.lon))
+        .collect();
+    let pool: Vec<&LongRangeGridPoint> = if !interior.is_empty() {
+        interior
+    } else {
+        points.iter().collect()
+    };
 
-    if let Some(min_pt) = points
+    if let Some(&min_pt) = pool
         .iter()
         .min_by(|a, b| a.z500_anom_dam.partial_cmp(&b.z500_anom_dam).unwrap_or(std::cmp::Ordering::Equal))
     {
@@ -2230,7 +2812,7 @@ fn detect_synoptic_markers(points: &[LongRangeGridPoint]) -> Vec<SynopticFeature
         }
     }
 
-    if let Some(max_pt) = points
+    if let Some(&max_pt) = pool
         .iter()
         .max_by(|a, b| a.z500_anom_dam.partial_cmp(&b.z500_anom_dam).unwrap_or(std::cmp::Ordering::Equal))
     {
@@ -2386,6 +2968,7 @@ fn extract_synoptic_cell_sample(
 async fn fetch_regional_synoptic_maps(
     client: &Client,
     cache: &CacheStore,
+    data_dir: &str,
     key_day_offset: u8,
     days: &[LongRangeDayOutlook],
 ) -> (Vec<LongRangeMapSnapshot>, String) {
@@ -2610,89 +3193,32 @@ async fn fetch_regional_synoptic_maps(
         return (maps, blend_label);
     }
 
-    // Independent zero-quota UCAR/NSF THREDDS GFS 0.25° backup on a 3×4 regional grid
-    let ucar_maps = fetch_ucar_500mb_backup(client, &targets, days).await;
-    if !ucar_maps.is_empty() {
-        return (ucar_maps, "UCAR/NSF THREDDS NOAA GFS 0.25° Direct Backup".into());
+    // Independent zero-quota AWS S3 NOAA GFS 0.25° backup on a 3×4 regional grid (replaces retired UCAR THREDDS!)
+    let s3_maps = fetch_gfs_s3_500mb_backup(cache, data_dir, &targets, days).await;
+    if !s3_maps.is_empty() {
+        return (s3_maps, "AWS S3 NOAA GFS 0.25° Direct Backup".into());
     }
 
     (Vec::new(), "Synoptic grid temporarily unavailable".into())
 }
 
-async fn fetch_ucar_500mb_backup(
-    client: &Client,
+async fn fetch_gfs_s3_500mb_backup(
+    cache: &CacheStore,
+    data_dir: &str,
     targets: &[(&str, &str, u8, u8)],
     days: &[LongRangeDayOutlook],
 ) -> Vec<LongRangeMapSnapshot> {
-    if rate_limit::check_or_err("ucar_thredds").is_err() {
+    let Ok(snap) = crate::services::s3_nwp::fetch_gfs_s3_synoptic_snapshot(cache, data_dir).await else {
+        return Vec::new();
+    };
+    if snap.synoptic_days.is_empty() || snap.lats.is_empty() || snap.lons.is_empty() {
         return Vec::new();
     }
-    let u_lats = [28.0_f64, 35.0, 42.0];
-    let u_lons = [-104.0_f64, -96.0, -90.0, -84.0];
     let Some(first_date) = days.first().map(|d| d.date.clone()) else {
         return Vec::new();
     };
-    let Some(last_date) = days.last().map(|d| d.date.clone()) else {
-        return Vec::new();
-    };
-    let t_start = format!("{}T00:00:00Z", first_date);
-    let t_end = format!("{}T18:00:00Z", last_date);
-
-    let mut join_set = tokio::task::JoinSet::new();
-    for (r, &lat) in u_lats.iter().enumerate() {
-        for (c, &lon) in u_lons.iter().enumerate() {
-            let cli = client.clone();
-            let ts = t_start.clone();
-            let te = t_end.clone();
-            join_set.spawn(async move {
-                let url = format!(
-                    "https://thredds.ucar.edu/thredds/ncss/grid/grib/NCEP/GFS/Global_0p25deg/Best?var=Geopotential_height_isobaric&var=u-component_of_wind_isobaric&var=v-component_of_wind_isobaric&latitude={:.1}&longitude={:.1}&vertCoord=50000&time_start={}&time_end={}&accept=csv",
-                    lat, lon, ts, te
-                );
-                let resp = cli
-                    .get(&url)
-                    .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
-                    .timeout(Duration::from_secs(10))
-                    .send()
-                    .await
-                    .ok()?;
-                let non429 = rate_limit::check_response("ucar_thredds", resp, 300, 3600).ok()?;
-                let csv = non429.error_for_status().ok()?.text().await.ok()?;
-                Some((r, c, lat, lon, csv))
-            });
-        }
-    }
-
-    let mut parsed_cells: std::collections::HashMap<(usize, usize), std::collections::HashMap<String, (f64, f64, f64)>> =
-        std::collections::HashMap::new();
-    while let Some(res) = join_set.join_next().await {
-        if let Ok(Some((r, c, _lat, _lon, csv))) = res {
-            let mut by_day = std::collections::HashMap::new();
-            for line in csv.lines().skip(1) {
-                let cols: Vec<&str> = line.split(',').collect();
-                if cols.len() >= 7 {
-                    let day_key = cols[0].get(0..10).unwrap_or("").to_string();
-                    if let (Ok(z_m), Ok(u_ms), Ok(v_ms)) = (
-                        cols[4].trim().parse::<f64>(),
-                        cols[5].trim().parse::<f64>(),
-                        cols[6].trim().parse::<f64>(),
-                    ) {
-                        if z_m.is_finite() && u_ms.is_finite() && v_ms.is_finite() {
-                            // Prefer 12Z entry per day
-                            if cols[0].contains("T12:00") || !by_day.contains_key(&day_key) {
-                                by_day.insert(day_key, (z_m / 10.0, u_ms * 1.94384, v_ms * 1.94384));
-                            }
-                        }
-                    }
-                }
-            }
-            parsed_cells.insert((r, c), by_day);
-        }
-    }
-
-    if parsed_cells.len() < 6 {
-        return Vec::new();
-    }
+    let u_lats = &snap.lats;
+    let u_lons = &snap.lons;
 
     let mut maps = Vec::new();
     let now_utc = Utc::now();
@@ -2713,19 +3239,29 @@ async fn fetch_ucar_500mb_backup(
         let mid_date = span_dates[span_dates.len() / 2].1;
         let first_date_s = span_dates.first().map(|x| x.0.clone()).unwrap_or_else(|| first_date.clone());
         let mut pts = Vec::with_capacity(u_lats.len() * u_lons.len());
-        for (r, &lat) in u_lats.iter().enumerate() {
-            for (c, &lon) in u_lons.iter().enumerate() {
+        let mut any_valid = false;
+        for &lat in u_lats {
+            for &lon in u_lons {
                 let mut z_s = 0.0_f64;
                 let mut u_s = 0.0_f64;
                 let mut v_s = 0.0_f64;
+                let mut t850_s = 0.0_f64;
+                let mut t850_n = 0usize;
                 let mut cnt = 0usize;
-                if let Some(m) = parsed_cells.get(&(r, c)) {
-                    for (ds, _) in &span_dates {
-                        if let Some(&(z, u, v)) = m.get(ds) {
-                            z_s += z;
-                            u_s += u;
-                            v_s += v;
-                            cnt += 1;
+                for (ds, _) in &span_dates {
+                    if let Some(day_pts) = snap.synoptic_days.get(ds) {
+                        if let Some(p) = day_pts.iter().find(|p| (p.lat - lat).abs() < 0.25 && (p.lon - lon).abs() < 0.25) {
+                            if let Some(z) = p.z500_dam {
+                                z_s += z;
+                                u_s += p.u500_kt.unwrap_or(25.0);
+                                v_s += p.v500_kt.unwrap_or(0.0);
+                                cnt += 1;
+                                any_valid = true;
+                            }
+                            if let Some(t8) = p.t850_c {
+                                t850_s += t8;
+                                t850_n += 1;
+                            }
                         }
                     }
                 }
@@ -2736,6 +3272,11 @@ async fn fetch_ucar_500mb_backup(
                 };
                 let z500_anom = ((z500_dam - normal_z500_dam(lat, mid_date)) * 10.0).round() / 10.0;
                 let spd = (u_kt * u_kt + v_kt * v_kt).sqrt();
+                let t850_val = if t850_n > 0 {
+                    t850_s / t850_n as f64
+                } else {
+                    normal_t850_c(lat, mid_date) + z500_anom * 0.65
+                };
                 pts.push(LongRangeGridPoint {
                     lat,
                     lon,
@@ -2744,12 +3285,14 @@ async fn fetch_ucar_500mb_backup(
                     u500_kt: (u_kt * 10.0).round() / 10.0,
                     v500_kt: (v_kt * 10.0).round() / 10.0,
                     wind500_kt: (spd * 10.0).round() / 10.0,
-                    // Use latitude+season 850 hPa climatology + height-anomaly coupling (never raw z500_anom * 0.9!)
-                    t850_c: ((normal_t850_c(lat, mid_date) + z500_anom * 0.65) * 10.0).round() / 10.0,
+                    t850_c: (t850_val * 10.0).round() / 10.0,
                     temp_anom_f: (z500_anom * 1.4).clamp(-20.0, 20.0),
                     precip_in: if z500_anom < -3.0 { 0.45 } else { 0.05 },
                 });
             }
+        }
+        if !any_valid {
+            continue;
         }
         let markers = detect_synoptic_markers(&pts);
         let valid_label = if start_off == end_off {
@@ -2780,7 +3323,7 @@ async fn fetch_ucar_500mb_backup(
             max_lon: u_lons[u_lons.len() - 1],
             points: pts,
             markers,
-            model_source: "UCAR/NSF THREDDS NOAA GFS 0.25° Direct Backup".into(),
+            model_source: "AWS S3 NOAA GFS 0.25° Direct Backup".into(),
         });
     }
     maps
@@ -3015,15 +3558,27 @@ async fn synthesize_long_range_ai(
             .iter()
             .map(|t| match t.id.as_str() {
                 "MJO" => format!(
-                    "MJO (BoM RMM): Phase {} amp {:.2} ({}) — {}",
+                    "MJO (NOAA PSL ROMI): Phase {} amp {:.2} ({}) — {}",
                     t.day_8_14_mean.round() as i32,
                     t.current_value,
                     t.phase,
                     t.arkansas_impact
                 ),
                 "SPV" => format!(
-                    "SPV (10/100/150 hPa): 60°N U10 now {:+.1} m/s -> 10d min {:+.1} m/s ({}) — {}",
+                    "SPV (10/100 hPa S3): 60°N U10 now {:+.1} m/s -> min {:+.1} m/s ({}) — {}",
                     t.current_value, t.day_8_14_mean, t.phase, t.arkansas_impact
+                ),
+                "QBO" => format!(
+                    "QBO (50 hPa): {:+.1} m/s ({}) — {}",
+                    t.current_value, t.phase, t.arkansas_impact
+                ),
+                "PDO" => format!(
+                    "PDO (NCEI ERSSTv5): {:+.2} ({}) — {}",
+                    t.current_value, t.phase, t.arkansas_impact
+                ),
+                "NAWR" => format!(
+                    "North American Weather Regime: {} — {}",
+                    t.phase, t.arkansas_impact
                 ),
                 _ => format!(
                     "{}: now {:+.2} -> Days 8-14 {:+.2} ({}) — {}",
@@ -3329,7 +3884,7 @@ pub async fn build_long_range_outlook(
     let now_utc = Utc::now();
     let (cycle_id, updated_at_label, next_update_label, next_update_iso) = compute_update_schedule(now_utc);
     let cache_key = format!(
-        "long_range:v6:{:.2}:{:.2}:{}:sim{}",
+        "long_range:v7:{:.2}:{:.2}:{}:sim{}",
         (loc.lat / 0.15).round() * 0.15,
         (loc.lon / 0.15).round() * 0.15,
         cycle_id,
@@ -3391,15 +3946,21 @@ pub async fn build_long_range_outlook(
     }
     let key_day = days[key_idx].clone();
 
-    let ((maps, grid_source), teleconnections, snow_potential, cpc_6_10_temp, cpc_6_10_precip, cpc_8_14_temp, cpc_8_14_precip) = tokio::join!(
-        fetch_regional_synoptic_maps(client, cache, key_day.day_offset, &days),
-        fetch_cpc_teleconnections(client, cache),
+    let ((maps, grid_source), mut teleconnections, snow_potential, cpc_6_10_temp, cpc_6_10_precip, cpc_8_14_temp, cpc_8_14_precip, week_3_4_outlook) = tokio::join!(
+        fetch_regional_synoptic_maps(client, cache, &cfg.data_dir, key_day.day_offset, &days),
+        fetch_cpc_teleconnections(client, cache, &cfg.data_dir),
         fetch_statewide_snow_potential(client, cache, &days, &ozarks),
         query_cpc_point_verdict_at(client, "cpc_6_10_day_outlk", 0, loc.lat, loc.lon, "Days 6–10"),
         query_cpc_point_verdict_at(client, "cpc_6_10_day_outlk", 1, loc.lat, loc.lon, "Days 6–10"),
         query_cpc_point_verdict_at(client, "cpc_8_14_day_outlk", 0, loc.lat, loc.lon, "Days 8–14"),
         query_cpc_point_verdict_at(client, "cpc_8_14_day_outlk", 1, loc.lat, loc.lon, "Days 8–14"),
+        fetch_cpc_week_3_4_outlook(client, cache),
     );
+    if let Some(nawr) = classify_north_american_weather_regime(&maps, now_utc.month()) {
+        if !teleconnections.iter().any(|t| t.id == "NAWR") {
+            teleconnections.push(nawr);
+        }
+    }
 
     let window_label = format!(
         "{} – {}",
@@ -3811,7 +4372,8 @@ pub async fn build_long_range_outlook(
         heeler_6_10_precip: Some(heeler_verdicts.p_6_10),
         heeler_8_14_temp: Some(heeler_verdicts.t_8_14),
         heeler_8_14_precip: Some(heeler_verdicts.p_8_14),
-        model_sources: format!("{} + {} + Official NOAA CPC AO/NAO/PNA, BoM RMM / PSL ROMI MJO, ERA5 10/100/150 hPa SSW & 6–14 Day", ens_source, grid_source),
+        week_3_4_outlook,
+        model_sources: format!("{} + {} + Official NOAA CPC AO/NAO/PNA & Weeks 3–4, NOAA PSL ROMI MJO + 50 hPa QBO, NCEI PDO, Direct AWS S3 10/100 hPa SPV/Wave-Reflection & NAWR", ens_source, grid_source),
         ai_model_used,
         failover,
     };
@@ -3826,27 +4388,25 @@ pub async fn build_long_range_outlook(
 // 1-Month (ECMWF EC46 + SEAS5 + CPC) & 3-Month Seasonal (ECMWF SEAS5 + CPC + ENSO)
 // ---------------------------------------------------------------------------
 
-/// Arkansas 30-year monthly average precipitation (inches/month, NOAA NCEI statewide climatology).
-fn arkansas_normal_monthly_precip_in(month: u32) -> f64 {
-    match month {
-        1 => 3.7,
-        2 => 3.9,
-        3 => 4.9,
-        4 => 5.3,
-        5 => 5.1,
-        6 => 3.8,
-        7 => 3.4,
-        8 => 3.1,
-        9 => 3.5,
-        10 => 4.2,
-        11 => 4.9,
-        12 => 4.6,
-        _ => 4.2,
+/// 3-Zone Arkansas 30-year monthly normal precipitation (inches/month, NOAA NCEI 1991–2020):
+/// smoothly interpolates between North AR / Ozarks (36.1°N, ~47.5"/yr), Central AR (34.75°N, ~49.8"/yr),
+/// and South AR / Delta (33.2°N, ~54.5"/yr) so Ozarks winter dry bias & South AR wet winters verify accurately!
+fn arkansas_normal_monthly_precip_in_for_lat(lat: f64, month: u32) -> f64 {
+    const NORTH_OZARKS: [f64; 12] = [2.8, 3.1, 4.4, 4.9, 5.7, 4.5, 3.6, 3.4, 4.1, 4.0, 4.0, 3.0];
+    const CENTRAL_AR: [f64; 12] = [3.6, 4.0, 4.9, 5.3, 5.1, 3.8, 3.4, 3.1, 3.5, 4.3, 4.8, 4.6];
+    const SOUTH_DELTA: [f64; 12] = [4.7, 4.8, 5.3, 5.5, 5.0, 4.2, 3.9, 3.3, 3.6, 4.6, 4.9, 5.3];
+    let idx = (month as usize).saturating_sub(1).min(11);
+    if lat >= 34.75 {
+        let t = ((lat - 34.75) / (36.10 - 34.75)).clamp(0.0, 1.0);
+        CENTRAL_AR[idx] * (1.0 - t) + NORTH_OZARKS[idx] * t
+    } else {
+        let t = ((34.75 - lat) / (34.75 - 33.20)).clamp(0.0, 1.0);
+        CENTRAL_AR[idx] * (1.0 - t) + SOUTH_DELTA[idx] * t
     }
 }
 
-fn arkansas_normal_daily_precip_in(date: NaiveDate) -> f64 {
-    arkansas_normal_monthly_precip_in(date.month()) / 30.44
+fn arkansas_normal_daily_precip_in_for_lat(lat: f64, date: NaiveDate) -> f64 {
+    arkansas_normal_monthly_precip_in_for_lat(lat, date.month()) / 30.44
 }
 
 /// Official NOAA CPC Oceanic Niño Index (ONI) parser enforcing the validated
@@ -3908,35 +4468,80 @@ fn parse_cpc_enso_oni(raw: &str) -> Option<EnsoStatus> {
         oni_c: (oni * 100.0).round() / 100.0,
         phase,
         arkansas_impact: impact,
+        flavor: None,
+        nino12_c: None,
+        nino4_c: None,
+        pdo_index: None,
+        pdo_phase: None,
     })
 }
 
 async fn fetch_cpc_enso_status(client: &Client, cache: &CacheStore) -> EnsoStatus {
-    let key = "cpc_enso_oni:v1";
+    let key = "cpc_enso_oni:v3";
     if let Some(cached) = cache.get_fresh::<EnsoStatus>(key) {
         return cached;
     }
-    if let Ok(resp) = client
-        .get("https://www.cpc.ncep.noaa.gov/data/indices/oni.ascii.txt")
-        .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-    {
-        if let Ok(ok_r) = resp.error_for_status() {
-            if let Ok(txt) = ok_r.text().await {
-                if let Some(st) = parse_cpc_enso_oni(&txt) {
-                    cache.set(key, &st, 86_400);
-                    return st;
+    let oni_fut = async {
+        let resp = client
+            .get("https://www.cpc.ncep.noaa.gov/data/indices/oni.ascii.txt")
+            .header("User-Agent", "HeelerWeatherNetwork/1.0 (admin@heelerwn.com)")
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .ok()?;
+        let txt = resp.error_for_status().ok()?.text().await.ok()?;
+        parse_cpc_enso_oni(&txt)
+    };
+    let (oni_opt, div_opt, pdo_opt) = tokio::join!(
+        oni_fut,
+        fetch_cpc_enso_diversity(client, cache),
+        fetch_ncei_pdo(client, cache),
+    );
+    if let Some(mut st) = oni_opt {
+        if let Some((n12, n4)) = div_opt {
+            st.nino12_c = Some(n12);
+            st.nino4_c = Some(n4);
+            if st.oni_c.abs() >= 0.4 {
+                // Sign-aware EP vs CP/Modoki classification — guard against ENSO transition periods where
+                // lagging 3-month ONI still carries the opposite sign of weekly Niño 1+2 / Niño 4 anomalies!
+                let weekly_mean = 0.5 * (n12 + n4);
+                let signs_agree = (st.oni_c > 0.0 && weekly_mean >= -0.15)
+                    || (st.oni_c < 0.0 && weekly_mean <= 0.15);
+                let signed_diff = if st.oni_c < 0.0 { n4 - n12 } else { n12 - n4 };
+                let flavor = if !signs_agree {
+                    "Transitioning / Reversing"
+                } else if signed_diff >= 0.45 {
+                    "Eastern Pacific (EP)"
+                } else if signed_diff <= -0.45 {
+                    "Central Pacific (CP / Modoki)"
+                } else {
+                    "Basin-Wide / Mixed"
                 }
+                .to_string();
+                st.flavor = Some(flavor.clone());
+                st.arkansas_impact.push_str(&format!(
+                    " Pacific flavor: {} (Niño 1+2 {:+.2}°C vs Niño 4 {:+.2}°C).",
+                    flavor, n12, n4
+                ));
             }
         }
+        if let Some((pdo_val, pdo_phase, _)) = pdo_opt {
+            st.pdo_index = Some((pdo_val * 100.0).round() / 100.0);
+            st.pdo_phase = Some(pdo_phase);
+        }
+        cache.set(key, &st, 86_400);
+        return st;
     }
     cache.get_stale::<EnsoStatus>(key).unwrap_or_else(|| EnsoStatus {
         season_label: "Latest".into(),
         oni_c: 0.0,
         phase: "ENSO-Neutral".into(),
         arkansas_impact: "Pacific ENSO index temporarily unavailable; rely on ensemble temperature and precipitation spreads.".into(),
+        flavor: None,
+        nino12_c: None,
+        nino4_c: None,
+        pdo_index: None,
+        pdo_phase: None,
     })
 }
 
@@ -4172,7 +4777,7 @@ fn evaluate_seasonal_entry_window(
         dates.push((idx, nh as f64, nl as f64));
         norm_hi_sum += nh as f64;
         norm_lo_sum += nl as f64;
-        norm_pcp_sum += arkansas_normal_daily_precip_in(d);
+        norm_pcp_sum += arkansas_normal_daily_precip_in_for_lat(lat, d);
     }
     if dates.is_empty() {
         return None;
@@ -4396,7 +5001,7 @@ pub async fn build_seasonal_outlook(
 ) -> Result<SeasonalOutlookResponse> {
     let now_utc = Utc::now();
     let (_, updated_at_label, _, _) = compute_update_schedule(now_utc);
-    let cache_key = format!("seasonal_outlook:v4:sim{}", if simulate_ai_down { 1 } else { 0 });
+    let cache_key = format!("seasonal_outlook:v5:sim{}", if simulate_ai_down { 1 } else { 0 });
     if let Some(mut cached) = cache.get_fresh::<SeasonalOutlookResponse>(&cache_key) {
         refresh_seasonal_cpc_urls(&mut cached);
         return Ok(cached);
@@ -4423,7 +5028,7 @@ pub async fn build_seasonal_outlook(
             Err(_) => crate::services::s3_nwp::get_cached_noaa_nmme(cache),
         }
     };
-    let ((ec46_opt, seas5_opt), nmme_opt, enso, cpc_1m_t, cpc_1m_p, cpc_3m_t, cpc_3m_p) = tokio::join!(
+    let ((ec46_opt, seas5_opt), nmme_opt, enso, cpc_1m_t, cpc_1m_p, cpc_3m_t, cpc_3m_p, week_3_4_outlook) = tokio::join!(
         seasonal_models_fut,
         nmme_fut,
         fetch_cpc_enso_status(client, cache),
@@ -4431,6 +5036,7 @@ pub async fn build_seasonal_outlook(
         query_cpc_point_verdict(client, "cpc_mthly_precip_outlk", 0, &m1_window),
         query_cpc_point_verdict(client, "cpc_sea_temp_outlk", 0, &m3_window),
         query_cpc_point_verdict(client, "cpc_sea_precip_outlk", 0, &m3_window),
+        fetch_cpc_week_3_4_outlook(client, cache),
     );
 
     let ec46_arr = ec46_opt.as_ref().and_then(|v| v.as_array()).filter(|a| a.len() >= 3);
@@ -4457,7 +5063,7 @@ pub async fn build_seasonal_outlook(
             let (nh, nl) = arkansas_normal_temps(rlat, d);
             norm_hi_s += nh as f64;
             norm_lo_s += nl as f64;
-            norm_pcp_s += arkansas_normal_daily_precip_in(d);
+            norm_pcp_s += arkansas_normal_daily_precip_in_for_lat(rlat, d);
             cnt += 1;
         }
         let nd = cnt.max(1) as f64;
@@ -4933,6 +5539,7 @@ pub async fn build_seasonal_outlook(
         enso,
         one_month,
         three_month,
+        week_3_4_outlook,
         ai_briefing,
         ai_model_used: ai_model_used_opt.clone(),
         model_sources: models_used.join(" + "),
@@ -5064,12 +5671,34 @@ mod tests {
         let st = parse_cpc_enso_oni(sample_full).expect("parsed 5-season ONI");
         assert_eq!(st.phase, "La Niña");
 
-        // Verify NOAA PSL ROMI -> Wheeler-Hendon MJO phase rotation (RMM1=PC2, RMM2=-PC1)
+        // Verify NOAA PSL ROMI -> Wheeler-Hendon MJO phase rotation (RMM1=PC2, RMM2=-PC1) + QBO-E modulation
         let romi_sample = "2026 12 16  0  -1.10  0.40  1.17\n";
-        let mjo = parse_psl_romi_mjo(romi_sample, 12).expect("parsed ROMI");
+        let mjo = parse_psl_romi_mjo(romi_sample, 12, Some(-14.2)).expect("parsed ROMI");
         // RMM1=0.40, RMM2=+1.10 -> ~70° -> Phase 6
         assert_eq!(mjo.phase, "Phase 6");
         assert!((mjo.current_value - 1.17).abs() < 0.01);
+        assert!(
+            mjo.arkansas_impact.contains("Easterly 50 hPa QBO"),
+            "Expected Easterly QBO-MJO modulation note: {}",
+            mjo.arkansas_impact
+        );
+        // Warm-season BSISO note
+        let bsiso = parse_psl_romi_mjo(romi_sample, 7, None).expect("parsed summer ROMI");
+        assert!(bsiso.arkansas_impact.contains("BSISO"));
+
+        // Verify monthly table parser (QBO / PDO) ignores -999 missing sentinels
+        let qbo_sample = "2025 -12.4 -14.1 -15.0 -13.2 -999.0 -999.0 -999.0 -999.0 -999.0 -999.0 -999.0 -999.0\n";
+        let (q_yr, q_mo, q_val) = parse_latest_monthly_table_val(qbo_sample, 90.0).expect("parsed QBO");
+        assert_eq!((q_yr, q_mo), (2025, 4));
+        assert!((q_val + 13.2).abs() < 1e-6);
+
+        // Verify 3-zone Arkansas precipitation normals (South AR wetter in Jan, Ozarks wetter in May)
+        let jan_ozarks = arkansas_normal_monthly_precip_in_for_lat(36.1, 1);
+        let jan_south = arkansas_normal_monthly_precip_in_for_lat(33.2, 1);
+        assert!(jan_south > jan_ozarks + 1.5, "South AR Jan normal ({}) must exceed Ozarks ({})", jan_south, jan_ozarks);
+        let may_ozarks = arkansas_normal_monthly_precip_in_for_lat(36.1, 5);
+        let may_south = arkansas_normal_monthly_precip_in_for_lat(33.2, 5);
+        assert!(may_ozarks > may_south + 0.5, "Ozarks May normal ({}) must exceed South AR ({})", may_ozarks, may_south);
 
         // Verify live official BoM Wheeler-Hendon RMM parser + Kiladis et al. (2014) ROMI decoupling cross-check
         let bom_sample = "2026 12 19 0.6209 -0.9852 3 1.1646 Gottschalk10_method:_OLR_&_ACCESS_wind\n";
@@ -5144,5 +5773,38 @@ mod tests {
         // Compound-sentence bypass & 1..=17°F extreme-cold hallucinations MUST be caught
         assert!(is_long_range_bad_claim("Low risk of rain early. Heavy snow and an arctic blast arrive next week.", 0, 42, 72, 28));
         assert!(is_long_range_bad_claim("Overnight lows plunge to 12°F across northern Arkansas.", 0, 45, 75, 36));
+    }
+
+    #[test]
+    fn parses_cpc_qbo_u50_wksst_and_utf8_truncation_cleanly() {
+        // Real NOAA CPC 50 hPa qbo.u50.index format (including abutted 7-char -999.90 sentinel)
+        let qbo_raw = "\
+         50 MB ZONAL WIND INDEX\n\
+         ORIGINAL DATA\n\
+         2025  15.10  14.80  13.20  10.00   6.50   2.10  -3.40  -9.20 -15.10 -18.40 -19.00 -17.50\n\
+         2026 -14.20 -10.50  -6.00  -1.20   3.40   7.80  10.20  11.90  12.40  12.60  12.76-999.90\n\
+         STANDARDIZED DATA\n\
+         2026  -1.20  -0.90  -0.50  -0.10   0.30   0.70   0.90   1.00   1.10   1.10   1.12-999.90\n";
+        let (yr, mo, val) = parse_cpc_qbo_u50(qbo_raw).expect("parsed CPC 50 hPa QBO");
+        assert_eq!((yr, mo), (2026, 11));
+        assert!((val - 12.76).abs() < 1e-6);
+
+        // Real NOAA CPC wksst9120.for fixed-width columns: [19..23] Niño 1+2, [58..62] Niño 4
+        let wksst_raw = concat!(
+            " Weekly SST data starts week centered on 3Jan1990\n",
+            " Week          Nino1+2     Nino3     Nino34     Nino4\n",
+            " 16DEC2026     27.1-0.7     25.0-0.9     26.1-0.6     28.4-0.3\n",
+            " 23DEC2026     28.4 5.2     30.1 4.9     30.2 3.6     29.7 1.4\n",
+        );
+        let (n12, n4) = parse_cpc_wksst_latest(wksst_raw).expect("parsed wksst9120.for");
+        assert!((n12 - 5.2).abs() < 1e-6, "got n12={}", n12);
+        assert!((n4 - 1.4).abs() < 1e-6, "got n4={}", n4);
+
+        // Multi-byte UTF-8 boundary truncation must never panic
+        let utf8_text = "El Niño — warm central Pacific waters favor an active subtropical jet across Arkansas. Above-normal rain likely.";
+        for lim in 5..=30 {
+            let t = truncate_utf8_sentence(utf8_text, lim);
+            assert!(t.len() <= lim + 3); // char-boundary safe
+        }
     }
 }

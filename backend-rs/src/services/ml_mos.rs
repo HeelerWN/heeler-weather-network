@@ -205,41 +205,52 @@ impl MondrianCqrCalibration {
     }
 }
 
-/// Online Adaptive Conformal Inference (ACI — Gibbs & Candès 2021, NeurIPS) scale multiplier
-/// stored atomically in milli-units (1000 = 1.000x) and updated from live ASOS verification.
+/// Online Clipped Conformal PID / AgACI controller (Angelopoulos et al. 2023 NeurIPS; Gibbs & Candès 2021):
+/// Replaces static deadband scaling with recursive Proportional + anti-windup Integral control targeting exact
+/// 80.0% (`1 - alpha = 0.80`) interval coverage over live Arkansas ASOS verification.
 static ACI_HIGH_SCALE_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
 static ACI_LOW_SCALE_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
+static ACI_HIGH_INT_MILLIS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static ACI_LOW_INT_MILLIS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
-/// Updates live online ACI multipliers from true closed-loop Arkansas ASOS interval coverage.
-/// Deadband [0.78, 0.86] keeps Seasonal Mondrian CQR-r untouched at 1.00x;
-/// below 78% widens smoothly up to 1.30x; above 86% gently tightens down to 0.88x.
+/// Updates live online Clipped Conformal PID multipliers from true closed-loop Arkansas ASOS interval coverage.
+/// Target coverage `1 - alpha = 0.80`:
+///   - `err_t = 0.80 - cov_t` (positive when under-covering -> widen intervals; negative -> tighten)
+///   - `I_t = clamp(0.82 * I_{t-1} + err_t, -0.25, +0.25)` (leaky anti-windup integral for regime shifts)
+///   - `scale = clamp(exp(1.15 * err_t + 0.65 * I_t), 0.85, 1.38)`
 pub fn update_online_aci_scales(high_cov_80: Option<f64>, low_cov_80: Option<f64>) {
     use std::sync::atomic::Ordering;
-    let compute_scale = |cov: f64| -> u64 {
+    const TARGET_COV: f64 = 0.80;
+    let step_pid = |cov: f64, int_atom: &std::sync::atomic::AtomicI64| -> u64 {
         let c = cov.clamp(0.0, 1.0);
-        let scale = if c < 0.78 {
-            (1.0 + 1.4 * (0.78 - c)).clamp(1.0, 1.30)
-        } else if c > 0.86 {
-            (1.0 - 0.9 * (c - 0.86)).clamp(0.88, 1.0)
-        } else {
-            1.0
-        };
+        let err = TARGET_COV - c;
+        let prev_i = int_atom.load(Ordering::Relaxed) as f64 / 1000.0;
+        let next_i = (0.82 * prev_i + err).clamp(-0.25, 0.25);
+        int_atom.store((next_i * 1000.0).round() as i64, Ordering::Relaxed);
+        let log_scale = 1.15 * err + 0.65 * next_i;
+        let scale = log_scale.exp().clamp(0.85, 1.38);
         (scale * 1000.0).round() as u64
     };
     match high_cov_80.filter(|v| v.is_finite()) {
-        Some(hc) => ACI_HIGH_SCALE_MILLIS.store(compute_scale(hc), Ordering::Relaxed),
-        None => ACI_HIGH_SCALE_MILLIS.store(1000, Ordering::Relaxed),
+        Some(hc) => ACI_HIGH_SCALE_MILLIS.store(step_pid(hc, &ACI_HIGH_INT_MILLIS), Ordering::Relaxed),
+        None => {
+            ACI_HIGH_INT_MILLIS.store(0, Ordering::Relaxed);
+            ACI_HIGH_SCALE_MILLIS.store(1000, Ordering::Relaxed);
+        }
     }
     match low_cov_80.filter(|v| v.is_finite()) {
-        Some(lc) => ACI_LOW_SCALE_MILLIS.store(compute_scale(lc), Ordering::Relaxed),
-        None => ACI_LOW_SCALE_MILLIS.store(1000, Ordering::Relaxed),
+        Some(lc) => ACI_LOW_SCALE_MILLIS.store(step_pid(lc, &ACI_LOW_INT_MILLIS), Ordering::Relaxed),
+        None => {
+            ACI_LOW_INT_MILLIS.store(0, Ordering::Relaxed);
+            ACI_LOW_SCALE_MILLIS.store(1000, Ordering::Relaxed);
+        }
     }
 }
 
 pub fn current_aci_scales() -> (f64, f64) {
     use std::sync::atomic::Ordering;
-    let hs = (ACI_HIGH_SCALE_MILLIS.load(Ordering::Relaxed) as f64 / 1000.0).clamp(0.88, 1.30);
-    let ls = (ACI_LOW_SCALE_MILLIS.load(Ordering::Relaxed) as f64 / 1000.0).clamp(0.88, 1.30);
+    let hs = (ACI_HIGH_SCALE_MILLIS.load(Ordering::Relaxed) as f64 / 1000.0).clamp(0.85, 1.38);
+    let ls = (ACI_LOW_SCALE_MILLIS.load(Ordering::Relaxed) as f64 / 1000.0).clamp(0.85, 1.38);
     (hs, ls)
 }
 
@@ -580,13 +591,13 @@ impl MlMosEngine {
     pub fn model_badge(&self) -> String {
         match self.current_artifact().as_deref() {
             Some(a) if a.version >= 5 && self.has_hourly_models() => {
-                "Arkansas ML-MOS v5.1 (Seasonal Mondrian CQR-r + ACI)".to_string()
+                format!("Arkansas ML-MOS v{} (Seasonal Mondrian CQR-r + Conformal PID)", a.version)
             }
             Some(a) if a.version >= 4 && self.has_hourly_models() => {
-                "Arkansas ML-MOS v4 (Quantile + Multi-Hazard LightGBM)".to_string()
+                format!("Arkansas ML-MOS v{} (Quantile + Multi-Hazard LightGBM)", a.version)
             }
             Some(a) if a.version >= 3 && self.has_hourly_models() => {
-                "Arkansas ML-MOS v3 (Hourly + Multi-Hazard LightGBM)".to_string()
+                format!("Arkansas ML-MOS v{} (Hourly + Multi-Hazard LightGBM)", a.version)
             }
             Some(a) => format!("Arkansas ML-MOS v{} (LightGBM)", a.version),
             None => "Arkansas ML-MOS (LightGBM)".to_string(),
@@ -954,8 +965,8 @@ mod tests {
         assert!(adj.high_delta_f.abs() <= 6.0);
         assert!(adj.low_delta_f.abs() <= 6.0);
         assert!(
-            eng.model_badge().contains("v5"),
-            "Expected ML-MOS v5.1 badge, got {}",
+            eng.model_badge().contains("ML-MOS v") && eng.model_badge().contains("CQR-r"),
+            "Expected dynamic ML-MOS CQR-r badge, got {}",
             eng.model_badge()
         );
         let h_hw = adj.high_half_width_f.expect("ML-MOS high quantile half-width should be active");
@@ -1040,5 +1051,27 @@ mod tests {
             hr_rain.winter_frozen_prob.unwrap_or(1.0) < 0.15,
             "39°F Little Rock rain should have low frozen probability"
         );
+    }
+
+    #[test]
+    fn clipped_conformal_pid_scales_react_to_undercoverage_and_overcoverage() {
+        // Reset controller state cleanly before testing closed-loop PID reaction
+        update_online_aci_scales(None, None);
+        for _ in 0..8 {
+            update_online_aci_scales(Some(0.55), Some(0.95));
+        }
+        let (s_high_under, s_low_over) = current_aci_scales();
+        assert!(
+            s_high_under > 1.25 && s_high_under <= 1.38,
+            "persistent under-coverage (55% vs 80%) must widen conformal PID scale into (1.25, 1.38], got {}",
+            s_high_under
+        );
+        assert!(
+            s_low_over < 0.96 && s_low_over >= 0.85,
+            "persistent over-coverage (95% vs 80%) must tighten conformal PID scale into [0.85, 0.96), got {}",
+            s_low_over
+        );
+        // Reset back to neutral so no global state leaks into other tests
+        update_online_aci_scales(None, None);
     }
 }

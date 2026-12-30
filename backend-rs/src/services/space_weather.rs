@@ -21,6 +21,10 @@ const SWPC_WIND_SPEED_URL: &str =
     "https://services.swpc.noaa.gov/products/summary/solar-wind-speed.json";
 const SWPC_WIND_MAG_URL: &str =
     "https://services.swpc.noaa.gov/products/summary/solar-wind-mag-field.json";
+const SWPC_RTSW_MAG_URL: &str =
+    "https://services.swpc.noaa.gov/json/rtsw/rtsw_mag_1m.json";
+const SWPC_PROPAGATED_WIND_URL: &str =
+    "https://services.swpc.noaa.gov/products/geospace/propagated-solar-wind-1-hour.json";
 const SWPC_XRAYS_URL: &str = "https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json";
 const SWPC_ALERTS_URL: &str = "https://services.swpc.noaa.gov/products/alerts.json";
 
@@ -51,8 +55,21 @@ async fn fetch_json_opt(client: &Client, url: &str, user_agent: &str) -> Option<
 
 fn parse_u8(v: Option<&Value>) -> u8 {
     match v {
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(0).min(255) as u8,
-        Some(Value::String(s)) => s.trim().parse::<u8>().unwrap_or(0),
+        Some(Value::Number(n)) => n.as_u64().unwrap_or(0).min(100) as u8,
+        Some(Value::String(s)) => s.trim().parse::<u8>().unwrap_or(0).min(100),
+        _ => 0,
+    }
+}
+
+/// Strictly parses NOAA Space Weather R/S/G scale integers (`0..=5`), rejecting malformed sentinels (e.g. `255`/`999`) as `0`.
+fn parse_noaa_scale(v: Option<&Value>) -> u8 {
+    let raw = match v {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    };
+    match raw {
+        Some(val) if val <= 5 => val as u8,
         _ => 0,
     }
 }
@@ -257,12 +274,14 @@ pub async fn fetch_space_weather(
     simulate_ai_down: bool,
 ) -> Result<SpaceWeatherResponse> {
     let ua = &cfg.nws_user_agent;
-    let (scales_v, kp_1m_v, kp_fcst_v, wind_spd_v, wind_mag_v, xrays_v, alerts_v) = tokio::join!(
+    let (scales_v, kp_1m_v, kp_fcst_v, wind_spd_v, wind_mag_v, rtsw_mag_v, prop_wind_v, xrays_v, alerts_v) = tokio::join!(
         fetch_json_opt(client, SWPC_SCALES_URL, ua),
         fetch_json_opt(client, SWPC_KP_1M_URL, ua),
         fetch_json_opt(client, SWPC_KP_FCST_URL, ua),
         fetch_json_opt(client, SWPC_WIND_SPEED_URL, ua),
         fetch_json_opt(client, SWPC_WIND_MAG_URL, ua),
+        fetch_json_opt(client, SWPC_RTSW_MAG_URL, ua),
+        fetch_json_opt(client, SWPC_PROPAGATED_WIND_URL, ua),
         fetch_json_opt(client, SWPC_XRAYS_URL, ua),
         fetch_json_opt(client, SWPC_ALERTS_URL, ua),
     );
@@ -276,13 +295,13 @@ pub async fn fetch_space_weather(
     let cur_obj = scales_v.as_ref().and_then(|v| v.get("0"));
     let past_obj = scales_v.as_ref().and_then(|v| v.get("-1"));
 
-    let g_now = parse_u8(cur_obj.and_then(|o| o.get("G")).and_then(|x| x.get("Scale")));
-    let r_now = parse_u8(cur_obj.and_then(|o| o.get("R")).and_then(|x| x.get("Scale")));
-    let s_now = parse_u8(cur_obj.and_then(|o| o.get("S")).and_then(|x| x.get("Scale")));
+    let g_now = parse_noaa_scale(cur_obj.and_then(|o| o.get("G")).and_then(|x| x.get("Scale")));
+    let r_now = parse_noaa_scale(cur_obj.and_then(|o| o.get("R")).and_then(|x| x.get("Scale")));
+    let s_now = parse_noaa_scale(cur_obj.and_then(|o| o.get("S")).and_then(|x| x.get("Scale")));
 
-    let past_g = parse_u8(past_obj.and_then(|o| o.get("G")).and_then(|x| x.get("Scale")));
-    let past_r = parse_u8(past_obj.and_then(|o| o.get("R")).and_then(|x| x.get("Scale")));
-    let past_s = parse_u8(past_obj.and_then(|o| o.get("S")).and_then(|x| x.get("Scale")));
+    let past_g = parse_noaa_scale(past_obj.and_then(|o| o.get("G")).and_then(|x| x.get("Scale")));
+    let past_r = parse_noaa_scale(past_obj.and_then(|o| o.get("R")).and_then(|x| x.get("Scale")));
+    let past_s = parse_noaa_scale(past_obj.and_then(|o| o.get("S")).and_then(|x| x.get("Scale")));
 
     let (g_lbl, g_desc) = scale_desc("G", g_now);
     let (r_lbl, r_desc) = scale_desc("R", r_now);
@@ -350,7 +369,7 @@ pub async fn fetch_space_weather(
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
-            let g_sc = parse_u8(d_obj.get("G").and_then(|x| x.get("Scale")));
+            let g_sc = parse_noaa_scale(d_obj.get("G").and_then(|x| x.get("Scale")));
             let g_tx = d_obj
                 .get("G")
                 .and_then(|x| x.get("Text"))
@@ -387,24 +406,51 @@ pub async fn fetch_space_weather(
         .map(|p| p.kp)
         .fold(kp_current, f64::max);
 
-    // 5. Parse live DSCOVR/ACE solar wind speed & IMF Bz/Bt
+    // 5. Parse live L1 spacecraft solar wind (strictly active primary sensor; map SOLAR-1, IMAP, DSCOVR, ACE cleanly)
+    let active_rtsw = rtsw_mag_v
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|row| row.get("active").and_then(|a| a.as_bool()) == Some(true) && parse_f64(row.get("bt")).is_some())
+                .or_else(|| arr.iter().find(|row| row.get("active").and_then(|a| a.as_bool()) == Some(true)))
+        });
+    let l1_spacecraft = active_rtsw
+        .and_then(|row| row.get("source").and_then(|s| s.as_str()))
+        .map(|src| match src.trim().to_ascii_uppercase().as_str() {
+            "SOLAR1" | "SWFO-L1" | "SWFOL1" => "NOAA SOLAR-1 (SWFO-L1)".to_string(),
+            "IMAP" => "NASA IMAP".to_string(),
+            "DSCOVR" => "NOAA DSCOVR".to_string(),
+            "ACE" => "NASA ACE".to_string(),
+            other => format!("NOAA L1 ({other})"),
+        });
+
+    let (prop_speed, prop_density, prop_bz, prop_bt, earth_arrival_eta_utc) =
+        parse_propagated_solar_wind(prop_wind_v.as_ref());
+
     let wind_row = wind_spd_v.as_ref().and_then(|v| {
         v.as_array()
             .and_then(|a| a.last())
             .or(Some(v))
     });
-    let solar_wind_speed_kms = wind_row
-        .and_then(|o| parse_f64(o.get("proton_speed")).or_else(|| parse_f64(o.get("WindSpeed"))));
+    let solar_wind_speed_kms = prop_speed.or_else(|| {
+        wind_row.and_then(|o| parse_f64(o.get("proton_speed")).or_else(|| parse_f64(o.get("WindSpeed"))))
+    });
+    let solar_wind_density_pcm3 = prop_density;
 
     let mag_row = wind_mag_v.as_ref().and_then(|v| {
         v.as_array()
             .and_then(|a| a.last())
             .or(Some(v))
     });
-    let solar_wind_bt_nt =
-        mag_row.and_then(|o| parse_f64(o.get("bt")).or_else(|| parse_f64(o.get("Bt"))));
-    let solar_wind_bz_nt =
-        mag_row.and_then(|o| parse_f64(o.get("bz_gsm")).or_else(|| parse_f64(o.get("Bz"))));
+    let solar_wind_bt_nt = active_rtsw
+        .and_then(|o| parse_f64(o.get("bt")))
+        .or(prop_bt)
+        .or_else(|| mag_row.and_then(|o| parse_f64(o.get("bt")).or_else(|| parse_f64(o.get("Bt")))));
+    let solar_wind_bz_nt = active_rtsw
+        .and_then(|o| parse_f64(o.get("bz_gsm")))
+        .or(prop_bz)
+        .or_else(|| mag_row.and_then(|o| parse_f64(o.get("bz_gsm")).or_else(|| parse_f64(o.get("Bz")))));
 
     let solar_wind_bz_label = match solar_wind_bz_nt {
         Some(b) if b <= -8.0 => "Strongly Southward (Aurora-Fueling)".to_string(),
@@ -528,7 +574,20 @@ pub async fn fetch_space_weather(
                     || cleaned.contains("\n- ")
                     || cleaned.starts_with("NOAA SWPC Current Scales:")
                     || cleaned.contains("Live Kp=");
-                if looks_like_echo {
+                if looks_like_echo
+                    || !verify_space_weather_briefing_with_past(
+                        &cleaned,
+                        g_now,
+                        g_3day_max,
+                        r_now,
+                        s_now,
+                        past_g,
+                        past_r,
+                        past_s,
+                        kp_current,
+                        kp_3day_max,
+                    )
+                {
                     (fallback_briefing, false)
                 } else {
                     (cleaned, true)
@@ -568,6 +627,9 @@ pub async fn fetch_space_weather(
         solar_wind_bt_nt,
         solar_wind_bz_nt,
         solar_wind_bz_label,
+        solar_wind_density_pcm3,
+        l1_spacecraft: l1_spacecraft.clone(),
+        earth_arrival_eta_utc,
         xray_flux_wm2,
         xray_class,
         arkansas_aurora_level: aurora_level,
@@ -582,10 +644,191 @@ pub async fn fetch_space_weather(
         aurora_north_image_url: AURORA_NORTH_IMG.to_string(),
         sun_suvi_195_url: SUN_SUVI_195_IMG.to_string(),
         sun_suvi_131_url: SUN_SUVI_131_IMG.to_string(),
-        data_source_note:
-            "100% open federal data from NOAA Space Weather Prediction Center (SWPC), GOES-19 SUVI solar imager, and DSCOVR/ACE solar wind satellites."
-                .to_string(),
+        data_source_note: format!(
+            "100% open federal data from NOAA Space Weather Prediction Center (SWPC), GOES-19 SUVI solar imagers, and {} L1 solar wind telemetry.",
+            l1_spacecraft.as_deref().unwrap_or("NOAA SOLAR-1 (SWFO-L1) / DSCOVR / ACE")
+        ),
     })
+}
+
+/// Parses SWPC `propagated-solar-wind-1-hour.json` header-row array-of-arrays:
+/// `["time_tag", "speed", "density", "temperature", "bx", "by", "bz", "bt", "vx", "vy", "vz", "propagated_time_tag"]`
+pub fn parse_propagated_solar_wind(
+    val: Option<&Value>,
+) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<String>) {
+    let Some(arr) = val.and_then(|v| v.as_array()).filter(|a| a.len() >= 2) else {
+        return (None, None, None, None, None);
+    };
+    let Some(hdr) = arr[0].as_array() else {
+        return (None, None, None, None, None);
+    };
+    let col_idx = |name: &str| -> Option<usize> {
+        hdr.iter().position(|c| c.as_str().map(|s| s.eq_ignore_ascii_case(name)).unwrap_or(false))
+    };
+    let i_spd = col_idx("speed");
+    let i_den = col_idx("density");
+    let i_bz = col_idx("bz");
+    let i_bt = col_idx("bt");
+    let i_eta = col_idx("propagated_time_tag");
+
+    // Accumulate latest non-null plasma (speed/density/ETA) and magnetometer (bz/bt) independently
+    // so a 1-minute Faraday-cup plasma dropout never discards valid plasma readings from 1 min prior!
+    let mut best_spd: Option<f64> = None;
+    let mut best_den: Option<f64> = None;
+    let mut best_eta: Option<String> = None;
+    let mut best_bz: Option<f64> = None;
+    let mut best_bt: Option<f64> = None;
+    for row in arr[1..].iter().rev() {
+        let Some(cols) = row.as_array() else { continue };
+        if best_spd.is_none() {
+            if let Some(spd) = i_spd.and_then(|i| parse_f64(cols.get(i))) {
+                best_spd = Some(spd);
+                best_den = i_den.and_then(|i| parse_f64(cols.get(i)));
+                best_eta = i_eta.and_then(|i| cols.get(i).and_then(|v| v.as_str())).map(|s| s.to_string());
+            }
+        }
+        if best_bz.is_none() {
+            if let Some(bz) = i_bz.and_then(|i| parse_f64(cols.get(i))) {
+                best_bz = Some(bz);
+                best_bt = i_bt.and_then(|i| parse_f64(cols.get(i)));
+            }
+        }
+        if best_spd.is_some() && best_bz.is_some() {
+            break;
+        }
+    }
+    (best_spd, best_den, best_bz, best_bt, best_eta)
+}
+
+/// Deterministic numeric & scale grounding verifier for Space Weather LLM briefings (E-02).
+pub fn verify_space_weather_briefing(
+    txt: &str,
+    g_now: u8,
+    g_3day_max: u8,
+    r_now: u8,
+    s_now: u8,
+    kp_current: f64,
+    kp_3day_max: f64,
+) -> bool {
+    verify_space_weather_briefing_with_past(txt, g_now, g_3day_max, r_now, s_now, 0, 0, 0, kp_current, kp_3day_max)
+}
+
+pub fn verify_space_weather_briefing_with_past(
+    txt: &str,
+    g_now: u8,
+    g_3day_max: u8,
+    r_now: u8,
+    s_now: u8,
+    past_g: u8,
+    past_r: u8,
+    past_s: u8,
+    kp_current: f64,
+    kp_3day_max: f64,
+) -> bool {
+    let up = txt.to_ascii_uppercase();
+    let low = txt.to_ascii_lowercase();
+    let bytes = up.as_bytes();
+    let max_g = g_now.max(g_3day_max).min(5);
+    let r_cap = r_now.min(5);
+    let s_cap = s_now.min(5);
+    let max_kp = kp_current.max(kp_3day_max);
+
+    let floor_char_boundary = |s: &str, mut idx: usize| -> usize {
+        idx = idx.min(s.len());
+        while idx > 0 && !s.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    };
+
+    let has_unframed_scale = |prefix_ch: char, min_lvl: u8, past_lvl: u8, allow_prob_framing: bool| -> bool {
+        if min_lvl > 5 {
+            return false;
+        }
+        for lvl in min_lvl..=5 {
+            let needle = format!("{prefix_ch}{lvl}");
+            for (pos, _) in up.match_indices(&needle) {
+                // Enforce strict ASCII alphanumeric word boundaries so `AR3981` never matches `R3`
+                let prev_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+                let end = pos + needle.len();
+                let next_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+                if !prev_ok || !next_ok {
+                    continue;
+                }
+                let start = floor_char_boundary(&low, pos.saturating_sub(42));
+                let raw_prefix = &low[start..pos];
+                let prefix = match raw_prefix.rfind(|c| matches!(c, '.' | '!' | '?' | ';' | '\n')) {
+                    Some(sep) => &raw_prefix[sep + 1..],
+                    None => raw_prefix,
+                };
+                // Only treat negated "no " as framed when immediately preceding the scale (avoiding "no doubt a G4"!)
+                let negated_here = prefix.trim_end().ends_with("no")
+                    || prefix.contains("no active ")
+                    || prefix.contains("without ");
+                let past_framed = lvl <= past_lvl
+                    && (prefix.contains("past 24")
+                        || prefix.contains("earlier")
+                        || prefix.contains("reached")
+                        || prefix.contains("reaching")
+                        || prefix.contains("subsided")
+                        || prefix.contains("yesterday"));
+                let is_framed = prefix.contains("need")
+                    || prefix.contains("requir")
+                    || prefix.contains("threshold")
+                    || prefix.contains("typically")
+                    || prefix.contains("usually")
+                    || prefix.contains("like ")
+                    || prefix.contains("at least")
+                    || prefix.contains("below ")
+                    || negated_here
+                    || past_framed
+                    || (allow_prob_framing
+                        && (prefix.contains("chance")
+                            || prefix.contains("prob")
+                            || prefix.contains("risk")
+                            || prefix.contains("possible")
+                            || prefix.contains("slight")));
+                if !is_framed {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    if has_unframed_scale('G', max_g.saturating_add(1), past_g.min(5), false) {
+        return false;
+    }
+    if has_unframed_scale('R', r_cap.saturating_add(1), past_r.min(5), true) {
+        return false;
+    }
+    if has_unframed_scale('S', s_cap.saturating_add(1), past_s.min(5), true) {
+        return false;
+    }
+    // Block false reassurance during active Strong-to-Extreme storms (G3+, R3+, or S3+);
+    // only block "no geomagnetic storm" when G3+ is actually active (an R3 flare with G0 can truthfully say so!)
+    if g_now >= 3 && low.contains("no geomagnetic storm") {
+        return false;
+    }
+    if (g_now >= 3 || r_now >= 3 || s_now >= 3)
+        && (low.contains("zero impact")
+            || low.contains("no impact")
+            || low.contains("completely quiet")
+            || low.contains("quiet conditions")
+            || low.contains("all clear")
+            || low.contains("operating normally"))
+    {
+        return false;
+    }
+    // Block claiming Arkansas aurora is visible tonight when peak Kp < 6.0 and max_g < 2
+    if max_kp < 6.0
+        && max_g < 2
+        && (low.contains("aurora will be visible across arkansas")
+            || low.contains("northern lights will be visible in arkansas"))
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -607,5 +850,40 @@ mod tests {
         assert_eq!(arkansas_aurora_assessment(3.0, 7.0, 0, 3, Some(-2.0)).0, "low");
         assert_eq!(arkansas_aurora_assessment(6.7, 7.0, 3, 3, Some(-10.0)).0, "watch");
         assert_eq!(arkansas_aurora_assessment(8.3, 8.3, 4, 4, Some(-18.0)).0, "likely");
+    }
+
+    #[test]
+    fn parses_swpc_propagated_solar_wind_and_verifies_briefing() {
+        let prop = serde_json::json!([
+            ["time_tag", "speed", "density", "temperature", "bx", "by", "bz", "bt", "vx", "vy", "vz", "propagated_time_tag"],
+            ["2026-12-30T05:18:00Z", 567.8, 3.15, 301545.0, 7.72, -4.66, -9.3, 12.1, -563.5, 56.4, 40.5, "2026-12-30T05:52:22Z"]
+        ]);
+        let (spd, den, bz, bt, eta) = parse_propagated_solar_wind(Some(&prop));
+        assert_eq!(spd, Some(567.8));
+        assert_eq!(den, Some(3.15));
+        assert_eq!(bz, Some(-9.3));
+        assert_eq!(bt, Some(12.1));
+        assert_eq!(eta.as_deref(), Some("2026-12-30T05:52:22Z"));
+
+        // Hallucinated G3 during quiet G0 blocked; threshold reference allowed
+        assert!(!verify_space_weather_briefing("A G3 geomagnetic storm is hitting Arkansas today.", 0, 0, 0, 0, 2.0, 2.5));
+        assert!(verify_space_weather_briefing("Conditions are quiet (G0); Arkansas typically needs G3 or Kp 7+ for aurora.", 0, 0, 0, 0, 2.0, 2.5));
+        // Multi-byte UTF-8 em-dash prefix before G3 must not panic and must block hallucination
+        assert!(!verify_space_weather_briefing("Quiet skies — G3 geomagnetic storm is active over Arkansas.", 0, 0, 0, 0, 2.0, 2.5));
+        // Second-match bypass: threshold mention first, hallucinated active storm second -> blocked!
+        assert!(!verify_space_weather_briefing("Arkansas typically needs G3 for aurora. A G3 geomagnetic storm is now underway.", 0, 0, 0, 0, 2.0, 2.5));
+        // Sunspot region AR3981 must NOT false-trigger R3 radio blackout!
+        assert!(verify_space_weather_briefing("Sunspot region AR3981 produced a minor C-class flare; quiet G0 conditions continue.", 0, 0, 0, 0, 2.0, 2.5));
+        // False reassurance during active G4 or S3 blocked
+        assert!(!verify_space_weather_briefing("There is zero impact and completely quiet skies today.", 4, 4, 0, 0, 8.0, 8.0));
+        assert!(!verify_space_weather_briefing("Conditions are completely quiet with zero impact today.", 0, 0, 0, 3, 2.0, 2.5));
+        // Regression: malformed sentinel >5 rejected by parse_noaa_scale; R3 with G0 allowed to state no geomagnetic storm;
+        // past-24h G3 allowed when framed; "no doubt a G4" must NOT bypass framing!
+        assert_eq!(parse_noaa_scale(Some(&serde_json::json!(255))), 0);
+        assert_eq!(parse_noaa_scale(Some(&serde_json::json!("999"))), 0);
+        assert_eq!(parse_noaa_scale(Some(&serde_json::json!("4"))), 4);
+        assert!(verify_space_weather_briefing("An R3 radio blackout is active, with no geomagnetic storm right now.", 0, 0, 3, 0, 2.0, 2.5));
+        assert!(verify_space_weather_briefing_with_past("Conditions are quiet (G0) after reaching G3 in the past 24 hours.", 0, 0, 0, 0, 3, 0, 0, 2.0, 2.5));
+        assert!(!verify_space_weather_briefing("There is no doubt a G4 storm is hitting Arkansas.", 0, 0, 0, 0, 2.0, 2.5));
     }
 }

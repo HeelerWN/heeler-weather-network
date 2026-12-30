@@ -343,6 +343,7 @@ pub async fn fetch_nwps_river_gauges(
         minor_count,
         action_count,
         gauges: trimmed,
+        flash_hydro: None,
     })
 }
 

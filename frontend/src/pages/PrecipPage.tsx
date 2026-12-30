@@ -474,8 +474,23 @@ export function PrecipPage({
   const tfLabel =
     timeframe === '3d' ? '3-Day (72h)' : timeframe === '7d' ? '7-Day / Event Total' : '1-Day (24h)';
 
+  const activeTimeframe = data?.timeframe ?? timeframe;
   const activePrecipType = data?.precip_type ?? precipType;
   const activeBands = useMemo(() => bandsForPrecipType(activePrecipType), [activePrecipType]);
+
+  // Strict REFS 3 km 24h overlay matching: never fall back to snow bands on Rain, and hide on Ice/Sleet/3d/7d
+  const activeRefsOverlayUrl =
+    activeTimeframe !== '1d' || timeframe !== '1d' || !refs3km
+      ? null
+      : activePrecipType === 'snow'
+      ? refs3km.snow_overlay_url
+      : activePrecipType === 'rain'
+      ? refs3km.ffri_overlay_url
+      : activePrecipType === 'ice' || activePrecipType === 'sleet'
+      ? null
+      : refs3km.ffri_overlay_url || refs3km.snow_overlay_url;
+  const refsIsSnowOverlay =
+    !!activeRefsOverlayUrl && activeRefsOverlayUrl === refs3km?.snow_overlay_url;
 
   // Precompute both full-map continuous contour PNGs whenever data changes (~12ms each)
   const likelySurfaceUrl = useMemo(
@@ -508,21 +523,13 @@ export function PrecipPage({
       interactive: false,
     }).addTo(grp);
 
-    // Optional native 3 km NOAA REFS Flash Flood (FFRI) or Heavy Snow Band overlay
-    if (showRefs3km && refs3km) {
-      const overlayUrl =
-        activePrecipType === 'snow'
-          ? refs3km.snow_overlay_url
-          : activePrecipType === 'ice' || activePrecipType === 'sleet'
-          ? null
-          : refs3km.ffri_overlay_url || refs3km.snow_overlay_url;
-      if (overlayUrl) {
-        L.imageOverlay(resolveApiUrl(overlayUrl), refs3km.bounds as L.LatLngBoundsExpression, {
-          pane: 'surfacePane',
-          opacity: 0.65,
-          interactive: false,
-        }).addTo(grp);
-      }
+    // Optional native 3 km NOAA REFS 24h Flash Flood (FFRI) or Heavy Snow Band overlay
+    if (showRefs3km && refs3km && activeRefsOverlayUrl) {
+      L.imageOverlay(resolveApiUrl(activeRefsOverlayUrl), refs3km.bounds as L.LatLngBoundsExpression, {
+        pane: 'surfacePane',
+        opacity: 0.65,
+        interactive: false,
+      }).addTo(grp);
     }
 
     const samples = data.points.map((p) => ({
@@ -684,6 +691,41 @@ export function PrecipPage({
         marker.addTo(grp);
       }
     }
+
+    // Live NOAA NSSL FLASH 1 km Flash-Flood Hydrology runoff hotspots (FFG ratio + CREST unit streamflow)
+    if ((showRivers || showEro) && rivers?.flash_hydro?.hotspots?.length) {
+      for (const h of rivers.flash_hydro.hotspots) {
+        if (!Number.isFinite(h.lat) || !Number.isFinite(h.lon)) continue;
+        const ffgRatio = Number.isFinite(h.ffg_ratio_pct) ? h.ffg_ratio_pct : 0;
+        const crestQ = Number.isFinite(h.crest_unit_q) ? h.crest_unit_q : 0;
+        const isCritical = ffgRatio >= 100;
+        const color = isCritical ? '#ef4444' : '#f59e0b';
+        const marker = L.circleMarker([h.lat, h.lon], {
+          pane: 'pinPane',
+          renderer: pinRenderer,
+          bubblingMouseEvents: false,
+          radius: isCritical ? 7.5 : 6.2,
+          color: '#fef08a',
+          weight: 2,
+          fillColor: color,
+          fillOpacity: 0.92,
+        });
+        marker.bindTooltip(
+          `<div class="space-y-0.5"><div class="font-bold" style="color:${color}">⚡ NSSL FLASH 1 km Runoff Hotspot</div><div class="text-[11px] text-slate-200">Near ${escapeHtml(h.nearest_hub)} · FFG Ratio: <strong>${ffgRatio.toFixed(0)}%</strong></div><div class="text-[10.5px] text-slate-300">CREST Unit Flow: ${crestQ.toFixed(2)} m³/s/km²</div></div>`,
+          { direction: 'top', className: 'heeler-tooltip' }
+        );
+        marker.bindPopup(
+          `<div style="min-width:210px;font-family:system-ui,sans-serif;font-size:12px;line-height:1.4;">
+            <div style="font-weight:800;color:${color};margin-bottom:2px;">NOAA NSSL FLASH 1 km Hotspot</div>
+            <div style="font-size:11px;color:#cbd5e1;">Near <strong>${escapeHtml(h.nearest_hub)}</strong></div>
+            <div style="font-size:11px;color:#e2e8f0;margin-top:4px;"><strong>Flash Flood Guidance Ratio:</strong> ${ffgRatio.toFixed(0)}%<br/><strong>CREST Unit Streamflow:</strong> ${crestQ.toFixed(2)} m³/s/km²</div>
+            <div style="font-size:10px;color:#94a3b8;margin-top:4px;">≥100% FFG signals rapid small-creek &amp; urban flash flood potential.</div>
+          </div>`,
+          { className: 'heeler-tooltip' }
+        );
+        marker.addTo(grp);
+      }
+    }
   };
 
   const renderHoverHud = (hover: CursorReadout | null, label: string) =>
@@ -720,6 +762,25 @@ export function PrecipPage({
           <span className="font-mono text-[11px]">{item.label}</span>
         </span>
       ))}
+      {showRefs3km && activeRefsOverlayUrl && (
+        <span className="inline-flex items-center gap-1.5 pl-2 ml-1 border-l border-slate-300 dark:border-slate-700 text-fuchsia-700 dark:text-fuchsia-300 font-semibold">
+          <span
+            className="w-3.5 h-3 rounded-sm border border-white/40"
+            style={{
+              background: refsIsSnowOverlay
+                ? 'linear-gradient(90deg,#60a5fa,#a855f7,#ec4899)'
+                : 'linear-gradient(90deg,#f59e0b,#ef4444,#d946ef)',
+            }}
+          />
+          <span>{refsIsSnowOverlay ? 'REFS 3 km Snow Prob' : 'REFS 3 km Flash Flood Prob'}</span>
+        </span>
+      )}
+      {(showRivers || showEro) && (rivers?.flash_hydro?.hotspots?.length ?? 0) > 0 && (
+        <span className="inline-flex items-center gap-1.5 pl-2 ml-1 border-l border-slate-300 dark:border-slate-700 text-amber-700 dark:text-amber-300 font-semibold">
+          <span className="w-3 h-3 rounded-full border-2 border-yellow-200 bg-amber-500" />
+          <span>FLASH 1 km Runoff Hotspot</span>
+        </span>
+      )}
     </div>
   );
 
@@ -783,22 +844,24 @@ export function PrecipPage({
               </button>
             ))}
           </div>
-          <button
-            type="button"
-            aria-pressed={showRefs3km}
-            onClick={() => setShowRefs3km((v) => !v)}
-            title="Toggle high-resolution NOAA storm-scale Flash Flood / Heavy Snow hotspot overlay"
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
-              showRefs3km
-                ? 'bg-fuchsia-600/15 text-fuchsia-700 dark:text-fuchsia-300 border-fuchsia-500/40'
-                : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
-            }`}
-          >
-            {precipType === 'snow' ? <Snowflake className="w-3.5 h-3.5" /> : <CloudRain className="w-3.5 h-3.5" />}
-            {precipType === 'snow'
-              ? `Heavy Snow Bands${refs3km && refs3km.asnow3_peak_pct > 0 ? ` (${refs3km.asnow3_peak_pct}%)` : ''}`
-              : `Flash Flood Hotspots${refs3km && refs3km.ffri_peak_pct > 0 ? ` (${refs3km.ffri_peak_pct}%)` : ''}`}
-          </button>
+          {activeRefsOverlayUrl && (
+            <button
+              type="button"
+              aria-pressed={showRefs3km}
+              onClick={() => setShowRefs3km((v) => !v)}
+              title="Toggle high-resolution 24-hr NOAA REFS 3 km Flash Flood / Heavy Snow hotspot overlay"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                showRefs3km
+                  ? 'bg-fuchsia-600/15 text-fuchsia-700 dark:text-fuchsia-300 border-fuchsia-500/40'
+                  : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800'
+              }`}
+            >
+              {refsIsSnowOverlay ? <Snowflake className="w-3.5 h-3.5" /> : <CloudRain className="w-3.5 h-3.5" />}
+              {refsIsSnowOverlay
+                ? `Heavy Snow Bands${refs3km && refs3km.asnow3_peak_pct > 0 ? ` (${refs3km.asnow3_peak_pct}%)` : ''}`
+                : `Flash Flood Hotspots${refs3km && refs3km.ffri_peak_pct > 0 ? ` (${refs3km.ffri_peak_pct}%)` : ''}`}
+            </button>
+          )}
           <button
             type="button"
             aria-pressed={showEro}
@@ -931,7 +994,7 @@ export function PrecipPage({
       )}
 
       {/* High-Res 24-Hr Flash Flood & Heavy Rain/Snow Outlook (NOAA REFS) */}
-      {refs3km && (
+      {activeTimeframe === '1d' && timeframe === '1d' && refs3km && (
         <div className="rounded-2xl border border-fuchsia-500/30 bg-fuchsia-950/10 dark:bg-fuchsia-950/25 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -1024,7 +1087,7 @@ export function PrecipPage({
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
                 bottomLeftOverlay={renderHoverHud(likelyHover, 'Most Likely')}
-                deps={[data, likelySurfaceUrl, rivers, showRivers, ero, showEro, wssi, showWssi, showRefs3km]}
+                deps={[data, likelySurfaceUrl, rivers, showRivers, ero, showEro, wssi, showWssi, showRefs3km, refs3km, activeRefsOverlayUrl]}
                 renderOverlays={(map, grp) =>
                   renderSurfaceAndHover(likelySurfaceUrl, 'likely', setLikelyHover, map, grp)
                 }
@@ -1043,7 +1106,7 @@ export function PrecipPage({
                 onSelectPoint={onSelectPoint}
                 selectedPoint={selectedPoint}
                 bottomLeftOverlay={renderHoverHud(worstHover, 'High-End')}
-                deps={[data, worstSurfaceUrl, rivers, showRivers, ero, showEro, wssi, showWssi, showRefs3km]}
+                deps={[data, worstSurfaceUrl, rivers, showRivers, ero, showEro, wssi, showWssi, showRefs3km, refs3km, activeRefsOverlayUrl]}
                 renderOverlays={(map, grp) =>
                   renderSurfaceAndHover(worstSurfaceUrl, 'worst', setWorstHover, map, grp)
                 }
@@ -1081,6 +1144,41 @@ export function PrecipPage({
                     </span>
                   </div>
                 </div>
+                {rivers.flash_hydro && (() => {
+                  const fh = rivers.flash_hydro;
+                  const tier = fh.flash_flood_tier ?? 'None';
+                  const tierCls =
+                    tier === 'High Flash Flood Risk' || tier === 'Flash Flood Threat' || /extreme|high|threat/i.test(tier)
+                      ? 'bg-rose-500/20 text-rose-700 dark:text-rose-300 border border-rose-500/40'
+                      : tier === 'Elevated Runoff' || /elevated/i.test(tier)
+                      ? 'bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-500/40'
+                      : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30';
+                  const maxFfg = Number.isFinite(fh.max_ffg_ratio_pct) ? fh.max_ffg_ratio_pct : 0;
+                  const maxCrest = Number.isFinite(fh.max_crest_unit_q_cms_km2) ? fh.max_crest_unit_q_cms_km2 : 0;
+                  return (
+                  <div className="px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-sky-500/5 dark:bg-sky-950/25 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <div className="flex items-center gap-2 font-semibold text-slate-700 dark:text-slate-200">
+                      <Droplets className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                      <span>NOAA NSSL FLASH 1 km Soil &amp; Runoff:</span>
+                      <span className={`px-2 py-0.5 rounded-full font-mono text-[10.5px] font-bold ${tierCls}`}>
+                        {tier}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 font-mono text-slate-600 dark:text-slate-300">
+                      <span>Max FFG Ratio: {maxFfg.toFixed(0)}%</span>
+                      <span>Peak CREST Flow: {maxCrest.toFixed(2)} m³/s/km²</span>
+                      {fh.mean_soil_sat_pct != null && Number.isFinite(fh.mean_soil_sat_pct) && (
+                        <span>AR Soil Sat: {fh.mean_soil_sat_pct.toFixed(0)}%</span>
+                      )}
+                      {(fh.hotspots?.length ?? 0) > 0 && (
+                        <span className="text-amber-700 dark:text-amber-300 font-bold">
+                          Hotspots: {fh.hotspots!.length}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  );
+                })()}
                 {isCompact ? (
                   <div className={`p-3 grid ${viewMode === 'tablet' ? 'grid-cols-2' : 'grid-cols-1'} gap-2.5 text-xs`}>
                     {rivers.gauges.slice(0, 12).map((g) => {

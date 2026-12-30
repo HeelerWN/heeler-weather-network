@@ -41,6 +41,7 @@ RADAR_SITES = {
 PRODUCTS = {
     "reflectivity": {
         "field": "reflectivity",
+        "extra_fields": ["cross_correlation_ratio", "differential_reflectivity"],
         "label": "Base Reflectivity",
         "unit": "dBZ",
         "vmin": -10.0,
@@ -60,7 +61,7 @@ PRODUCTS = {
     },
     "srv": {
         "field": "velocity",
-        "extra_fields": ["reflectivity", "cross_correlation_ratio"],
+        "extra_fields": ["reflectivity", "cross_correlation_ratio", "differential_reflectivity"],
         "label": "Storm-Relative Velocity",
         "unit": "kt",
         "vmin": -65.0,
@@ -71,6 +72,7 @@ PRODUCTS = {
     },
     "cc": {
         "field": "cross_correlation_ratio",
+        "extra_fields": ["reflectivity", "differential_reflectivity"],
         "label": "Correlation Coefficient (CC)",
         "unit": "",
         "vmin": 0.20,
@@ -109,14 +111,25 @@ PRODUCTS = {
     },
     "qpe_ra": {
         "field": "reflectivity",
-        "extra_fields": ["differential_phase", "cross_correlation_ratio"],
-        "label": "Hail-Immune Rain Rate R(A)",
+        "extra_fields": ["differential_phase", "cross_correlation_ratio", "differential_reflectivity"],
+        "label": "Hybrid Rain Rate R(A)/R(KDP)",
         "unit": "in/hr",
         "vmin": 0.0,
         "vmax": 5.0,
         "min_visible": 0.05,
         "scale": 1.0,
         "specific_atten_qpe": True,
+    },
+    "kdp": {
+        "field": "differential_phase",
+        "extra_fields": ["reflectivity", "cross_correlation_ratio"],
+        "label": "Specific Differential Phase (KDP)",
+        "unit": "deg/km",
+        "vmin": -0.5,
+        "vmax": 6.0,
+        "min_visible": 0.3,
+        "scale": 1.0,
+        "derived_kdp": True,
     },
 }
 
@@ -187,7 +200,7 @@ COLOR_STOPS = {
         (0.85, (236, 72, 153)),   # 3.8 km extreme lofted supercooled drops
         (1.00, (255, 255, 255)),  # 4.5+ km violent updraft
     ],
-    # Specific Attenuation R(A) hail-immune rain rate (0.05..5.0 in/hr flash-flood palette)
+    # Specific Attenuation R(A) / Hybrid R(KDP) rain rate (0.05..5.0 in/hr flash-flood palette)
     "qpe_ra": [
         (0.00, (56, 189, 248)),   # 0.05 in/hr light rain
         (0.10, (34, 197, 94)),    # 0.50 in/hr steady rain
@@ -195,6 +208,16 @@ COLOR_STOPS = {
         (0.45, (249, 115, 22)),   # 2.25 in/hr torrential / flash-flood watch
         (0.70, (239, 68, 68)),    # 3.50 in/hr extreme flash-flood rate
         (1.00, (217, 70, 239)),   # 5.0+ in/hr life-threatening rainfall
+    ],
+    # Specific Differential Phase KDP (-0.5..6.0 deg/km — heavy liquid water & hail-core rain!)
+    "kdp": [
+        (0.00, (30, 41, 59)),
+        (0.18, (56, 189, 248)),   # 0.7 deg/km moderate liquid rain
+        (0.35, (34, 197, 94)),    # 1.8 deg/km heavy rain
+        (0.55, (250, 204, 21)),   # 3.1 deg/km torrential liquid core
+        (0.75, (249, 115, 22)),   # 4.4 deg/km extreme liquid water content
+        (0.90, (239, 68, 68)),    # 5.4 deg/km flash-flood / wet-hail core
+        (1.00, (217, 70, 239)),   # 6.0+ deg/km extreme core
     ],
 }
 
@@ -489,10 +512,43 @@ def compute_volumetric_zdr_column(np, radar, base_sw: int, frz_km: float):
     az0_ext[1:-1] = az0_sorted
     az0_ext[-1] = az0_sorted[0] + np.float32(360.0)
     max_h_sorted = np.zeros((n_rays0, len(rng_m)), dtype=np.float32)
+    min_h_sorted = np.full((n_rays0, len(rng_m)), np.float32(99.0), dtype=np.float32)
+    tilt_hits_sorted = np.zeros((n_rays0, len(rng_m)), dtype=np.uint8)
 
+    # Estimate per-volume ZDR calibration bias from light stratiform rain (20<=Z<=28 dBZ, CC>=0.98, below frz-0.5 km)
+    # where intrinsic S-band rain ZDR ≈ +0.25 dB (Ryzhkov et al. 2005 / Snyder et al. 2015).
+    zdr_bias_db = 0.0
+    try:
+        z0_raw = radar.fields["reflectivity"]["data"][sl0]
+        zdr0_raw = radar.fields["differential_reflectivity"]["data"][sl0]
+        z0_a = z0_raw.filled(np.nan).astype(np.float32) if np.ma.isMaskedArray(z0_raw) else np.asarray(z0_raw, dtype=np.float32)
+        zdr0_a = zdr0_raw.filled(np.nan).astype(np.float32) if np.ma.isMaskedArray(zdr0_raw) else np.asarray(zdr0_raw, dtype=np.float32)
+        e0_deg = float(radar.fixed_angle["data"][base_sw])
+        h0_km = (np.sqrt(rng_km * rng_km + re_eff_km * re_eff_km + 2.0 * rng_km * re_eff_km * math.sin(math.radians(e0_deg))) - re_eff_km + site_alt_km)
+        lr_mask = np.isfinite(z0_a) & np.isfinite(zdr0_a) & (z0_a >= 20.0) & (z0_a <= 28.0) & (h0_km[None, :] < max(0.5, frz_km - 0.5))
+        if has_cc:
+            cc0_raw = radar.fields["cross_correlation_ratio"]["data"][sl0]
+            cc0_a = cc0_raw.filled(np.nan).astype(np.float32) if np.ma.isMaskedArray(cc0_raw) else np.asarray(cc0_raw, dtype=np.float32)
+            if cc0_a.shape == lr_mask.shape:
+                lr_mask &= np.isfinite(cc0_a) & (cc0_a >= 0.98)
+        if int(np.sum(lr_mask)) >= 120:
+            est_bias = float(np.nanmedian(zdr0_a[lr_mask])) - 0.25
+            if abs(est_bias) <= 1.2:
+                zdr_bias_db = est_bias
+    except Exception:
+        zdr_bias_db = 0.0
+
+    from scipy.ndimage import uniform_filter1d
+
+    # Deduplicate SAILS / MRLE repeated elevation cuts (e.g. multiple 0.5° sweeps per volume)
+    # so detached far-range echoes never double-count `tilt_hits_sorted >= 2`!
+    seen_elevs: set[float] = set()
     for sw in range(radar.nsweeps):
         elev_deg = float(radar.fixed_angle["data"][sw])
         if elev_deg < 0.3 or elev_deg > 22.0:
+            continue
+        elev_key = round(elev_deg, 1)
+        if elev_key in seen_elevs:
             continue
         sl = radar.get_slice(sw)
         z_raw = radar.fields["reflectivity"]["data"][sl]
@@ -501,8 +557,18 @@ def compute_volumetric_zdr_column(np, radar, base_sw: int, frz_km: float):
         zdr_arr = zdr_raw.filled(np.nan).astype(np.float32) if np.ma.isMaskedArray(zdr_raw) else np.asarray(zdr_raw, dtype=np.float32)
         if z_arr.shape != zdr_arr.shape:
             continue
+        if int(np.sum(np.isfinite(z_arr) & np.isfinite(zdr_arr))) < 50:
+            continue
+        seen_elevs.add(elev_key)
 
-        hit = np.isfinite(z_arr) & np.isfinite(zdr_arr) & (z_arr >= 30.0) & (zdr_arr >= 1.0)
+        # 5-gate radial ZDR smoothing (Snyder et al. 2015) + per-volume ZDR bias correction
+        zdr_cal = zdr_arr - np.float32(zdr_bias_db)
+        valid_zdr = np.isfinite(zdr_cal)
+        zdr_num = uniform_filter1d(np.where(valid_zdr, zdr_cal, 0.0).astype(np.float32), size=5, axis=1, mode="nearest")
+        zdr_den = uniform_filter1d(valid_zdr.astype(np.float32), size=5, axis=1, mode="nearest")
+        zdr_sm = np.where(zdr_den >= 0.4, zdr_num / np.maximum(zdr_den, 1e-4), np.nan)
+
+        hit = np.isfinite(z_arr) & np.isfinite(zdr_sm) & (z_arr >= 30.0) & (zdr_sm >= 1.0)
         if has_cc:
             cc_raw = radar.fields["cross_correlation_ratio"]["data"][sl]
             cc_arr = cc_raw.filled(np.nan).astype(np.float32) if np.ma.isMaskedArray(cc_raw) else np.asarray(cc_raw, dtype=np.float32)
@@ -555,17 +621,211 @@ def compute_volumetric_zdr_column(np, radar, base_sw: int, frz_km: float):
         idx_az = (np.where(use_r, r_idx, l_idx) - 1) % n_rays0
         vals_h = h_km[hit_gates]
         np.maximum.at(max_h_sorted, (idx_az, target_r_idx), vals_h)
+        np.minimum.at(min_h_sorted, (idx_az, target_r_idx), vals_h)
+        # Count distinct elevation hits for vertical continuity check
+        tilt_hit_mask = np.zeros((n_rays0, len(rng_m)), dtype=np.uint8)
+        tilt_hit_mask[idx_az, target_r_idx] = 1
         # Fill 0.5° Super-Res adjacent radial when projecting 1.0° (360-ray) elevated tilts into 720-ray base sweep
         # (eliminates the 50% radial pinstripe NaN comb artifacts!)
         if len(az_sw) < int(n_rays0 * 0.75):
             np.maximum.at(max_h_sorted, ((idx_az - 1) % n_rays0, target_r_idx), vals_h)
             np.maximum.at(max_h_sorted, ((idx_az + 1) % n_rays0, target_r_idx), vals_h)
+            np.minimum.at(min_h_sorted, ((idx_az - 1) % n_rays0, target_r_idx), vals_h)
+            np.minimum.at(min_h_sorted, ((idx_az + 1) % n_rays0, target_r_idx), vals_h)
+            tilt_hit_mask[(idx_az - 1) % n_rays0, target_r_idx] = 1
+            tilt_hit_mask[(idx_az + 1) % n_rays0, target_r_idx] = 1
+        tilt_hits_sorted += tilt_hit_mask
 
-    depth_sorted = np.where(max_h_sorted > frz_km, np.clip(max_h_sorted - np.float32(frz_km), 0.0, 5.0), np.nan)
+    # Enforce vertical continuity (Snyder et al. 2015): either confirmed across >= 2 tilts OR rooted near 0°C level
+    # (prevents detached upper-level ice-crystal/anvils >2.5 km above freezing from masquerading as ZDR columns!)
+    vert_ok = (tilt_hits_sorted >= 2) | (min_h_sorted <= np.float32(frz_km + 1.6))
+    depth_sorted = np.where((max_h_sorted > frz_km) & vert_ok, np.clip(max_h_sorted - np.float32(frz_km), 0.0, 5.0), np.nan)
     # Restore original base_sw ray ordering
     inv_order = np.empty_like(order0)
     inv_order[order0] = np.arange(n_rays0)
     return az0, rng_m, depth_sorted[inv_order]
+
+
+def compute_smoothed_kdp(np, radar, sw: int):
+    """Computes S-band Specific Differential Phase KDP (deg/km) via 360° unwrap + 11-gate median + least-squares radial slope."""
+    from scipy.ndimage import median_filter
+
+    sl = radar.get_slice(sw)
+    az = np.asarray(radar.azimuth["data"][sl], dtype=np.float32)
+    rng = np.asarray(radar.range["data"], dtype=np.float32)
+    if "differential_phase" not in radar.fields:
+        return az, rng, np.full((len(az), len(rng)), np.nan, dtype=np.float32)
+    phi_raw = radar.fields["differential_phase"]["data"][sl]
+    phi_arr = phi_raw.filled(np.nan).astype(np.float64) if np.ma.isMaskedArray(phi_raw) else np.asarray(phi_raw, dtype=np.float64)
+    z_arr = None
+    if "reflectivity" in radar.fields:
+        z_raw = radar.fields["reflectivity"]["data"][sl]
+        z_arr = z_raw.filled(np.nan).astype(np.float64) if np.ma.isMaskedArray(z_raw) else np.asarray(z_raw, dtype=np.float64)
+    cc_arr = None
+    if "cross_correlation_ratio" in radar.fields:
+        cc_raw = radar.fields["cross_correlation_ratio"]["data"][sl]
+        cc_arr = cc_raw.filled(np.nan).astype(np.float64) if np.ma.isMaskedArray(cc_raw) else np.asarray(cc_raw, dtype=np.float64)
+
+    dr_km = float(rng[1] - rng[0]) / 1000.0 if len(rng) > 1 else 0.25
+    dr_km = max(0.05, dr_km)
+    # Use a 9-gate (~2.25 km) centered linear regression slope for noise-robust S-band KDP (0.5 * dPhiDP/dr)
+    win = 9
+    half = win // 2
+    x_k = np.arange(-half, half + 1, dtype=np.float64) * dr_km
+    kdp_out = np.full(phi_arr.shape, np.nan, dtype=np.float32)
+
+    valid_met = np.isfinite(phi_arr)
+    if z_arr is not None and z_arr.shape == phi_arr.shape:
+        valid_met &= np.isfinite(z_arr) & (z_arr >= 20.0)
+    if cc_arr is not None and cc_arr.shape == phi_arr.shape:
+        # Relax CC to >= 0.70 inside intense >= 42 dBZ cores so giant wet hail retains valid KDP!
+        if z_arr is not None and z_arr.shape == phi_arr.shape:
+            valid_met &= np.isfinite(cc_arr) & ((cc_arr >= 0.85) | ((z_arr >= 42.0) & (cc_arr >= 0.70)))
+        else:
+            valid_met &= np.isfinite(cc_arr) & (cc_arr >= 0.85)
+
+    # Unwrap and median-filter each contiguous echo segment independently (never bridging clear-air gaps!)
+    full_phi = np.full(phi_arr.shape, np.nan, dtype=np.float64)
+    for ri in range(phi_arr.shape[0]):
+        idx_m = np.nonzero(valid_met[ri])[0]
+        if len(idx_m) < 7:
+            continue
+        # Split only across gaps > half so two independently unwrapped PhiDP segments can never share a 9-gate OLS window
+        splits = np.where(np.diff(idx_m) > half)[0] + 1
+        for seg_idx in np.split(idx_m, splits):
+            if len(seg_idx) < 5:
+                continue
+            p_unw = np.rad2deg(np.unwrap(np.deg2rad(phi_arr[ri, seg_idx])))
+            p_med = median_filter(p_unw, size=min(11, len(seg_idx)), mode="nearest")
+            full_phi[ri, seg_idx] = p_med
+
+    # Fully vectorized 9-gate masked OLS linear regression (~15 ms vs 5-10s Python loop!)
+    if phi_arr.shape[1] >= win:
+        w_view = np.lib.stride_tricks.sliding_window_view(full_phi, window_shape=win, axis=1)
+        fin = np.isfinite(w_view)
+        cnt = np.sum(fin, axis=-1)
+        x_b = x_k[None, None, :]
+        x_m = np.where(fin, x_b, 0.0)
+        y_m = np.where(fin, w_view, 0.0)
+        cnt_f = np.maximum(cnt.astype(np.float64), 1.0)
+        xm = np.sum(x_m, axis=-1) / cnt_f
+        ym = np.sum(y_m, axis=-1) / cnt_f
+        dx = np.where(fin, x_b - xm[:, :, None], 0.0)
+        dy = np.where(fin, w_view - ym[:, :, None], 0.0)
+        den = np.sum(dx * dx, axis=-1)
+        num = np.sum(dx * dy, axis=-1)
+        slope = np.where((cnt >= 5) & (den > 1e-4), num / np.maximum(den, 1e-4), np.nan)
+        kdp_mid = 0.5 * slope
+        kdp_valid = np.where(
+            np.isfinite(kdp_mid) & (kdp_mid >= -1.0) & (kdp_mid <= 10.0) & valid_met[:, half : phi_arr.shape[1] - half],
+            kdp_mid,
+            np.nan,
+        )
+        kdp_out[:, half : phi_arr.shape[1] - half] = kdp_valid.astype(np.float32)
+    return az, rng, kdp_out
+
+
+def detect_tornado_debris_signatures(np, radar, sw: int, frz_km: float = 3.5) -> list[dict]:
+    """
+    Automated Quantitative Tornado Debris Signature (TDS) Verifier (Ryzhkov et al. 2005; Van Den Broeke 2015):
+    Flags colocated low-level debris lofting strictly BELOW the melting layer (h < frz_km - 0.5 km, frz_km >= 1.0):
+      - Z >= 38 dBZ, CC <= 0.72 (and >= 0.15), optional ZDR <= 0.8 dB
+      - >= 4 contiguous gates inside a 3x3 neighborhood (eliminates 1-2 gate tower/bird/range-fold speckles)
+    Automatically resolves split-cut Doppler sweeps (such as SRV) to their paired surveillance cut!
+    """
+    if "reflectivity" not in radar.fields or "cross_correlation_ratio" not in radar.fields:
+        return []
+    if frz_km < 1.0:
+        return []
+    try:
+        elev_deg = float(radar.fixed_angle["data"][sw])
+        if elev_deg > 3.5:
+            return []
+        eval_sw = sw
+        sl = radar.get_slice(eval_sw)
+        z_raw = radar.fields["reflectivity"]["data"][sl]
+        cc_raw = radar.fields["cross_correlation_ratio"]["data"][sl]
+        z_a = z_raw.filled(np.nan).astype(np.float32) if np.ma.isMaskedArray(z_raw) else np.asarray(z_raw, dtype=np.float32)
+        cc_a = cc_raw.filled(np.nan).astype(np.float32) if np.ma.isMaskedArray(cc_raw) else np.asarray(cc_raw, dtype=np.float32)
+        # On split-cut Doppler sweeps (SRV / Base Velocity), reflectivity & CC are masked -> resolve closest-in-time paired surveillance sweep
+        if z_a.shape != cc_a.shape or int(np.sum(np.isfinite(z_a) & np.isfinite(cc_a))) < 50:
+            found_pair = None
+            best_score = (99.0, 9999)
+            for cand_sw in range(radar.nsweeps):
+                c_elev = float(radar.fixed_angle["data"][cand_sw])
+                de = abs(c_elev - elev_deg)
+                if de > 0.25:
+                    continue
+                score = (round(de, 2), abs(cand_sw - sw))
+                if score >= best_score:
+                    continue
+                c_sl = radar.get_slice(cand_sw)
+                cz_r = radar.fields["reflectivity"]["data"][c_sl]
+                ccc_r = radar.fields["cross_correlation_ratio"]["data"][c_sl]
+                cz = cz_r.filled(np.nan).astype(np.float32) if np.ma.isMaskedArray(cz_r) else np.asarray(cz_r, dtype=np.float32)
+                ccc = ccc_r.filled(np.nan).astype(np.float32) if np.ma.isMaskedArray(ccc_r) else np.asarray(ccc_r, dtype=np.float32)
+                if cz.shape == ccc.shape and int(np.sum(np.isfinite(cz) & np.isfinite(ccc))) >= 50:
+                    best_score = score
+                    found_pair = (cand_sw, c_sl, c_elev, cz, ccc)
+            if found_pair is None:
+                return []
+            eval_sw, sl, elev_deg, z_a, cc_a = found_pair
+
+        az = np.asarray(radar.azimuth["data"][sl], dtype=np.float32)
+        rng_m = np.asarray(radar.range["data"], dtype=np.float32)
+        rng_km = rng_m / np.float32(1000.0)
+        site_alt_km = float(radar.altitude["data"][0]) / 1000.0 if hasattr(radar, "altitude") else 0.15
+        rlat = float(radar.latitude["data"][0])
+        rlon = float(radar.longitude["data"][0])
+        h_km = np.sqrt(rng_km * rng_km + 8495.0 ** 2 + 2.0 * rng_km * 8495.0 * math.sin(math.radians(elev_deg))) - 8495.0 + site_alt_km
+
+        # Strictly below melting layer (0.5 km safety buffer, no artificial 0.8 km floor!) and outside 5 km clutter cone
+        geom_ok = (rng_km >= 5.0) & (rng_km <= 140.0) & (h_km < (frz_km - 0.5))
+        cand = geom_ok[None, :] & np.isfinite(z_a) & np.isfinite(cc_a) & (z_a >= 38.0) & (cc_a >= 0.15) & (cc_a <= 0.72)
+        if "differential_reflectivity" in radar.fields:
+            zdr_raw = radar.fields["differential_reflectivity"]["data"][sl]
+            zdr_a = zdr_raw.filled(np.nan).astype(np.float32) if np.ma.isMaskedArray(zdr_raw) else np.asarray(zdr_raw, dtype=np.float32)
+            if zdr_a.shape == cand.shape:
+                cand &= (~np.isfinite(zdr_a)) | (zdr_a <= 0.8)
+        if not np.any(cand):
+            return []
+        c_u8 = cand.astype(np.uint8)
+        nbr = np.zeros_like(c_u8)
+        for dr_off in (-1, 0, 1):
+            sh = np.roll(c_u8, dr_off, axis=0)
+            nbr += sh
+            if c_u8.shape[1] > 1:
+                nbr[:, 1:] += sh[:, :-1]
+                nbr[:, :-1] += sh[:, 1:]
+        cand &= nbr >= 4
+        if not np.any(cand):
+            return []
+
+        ry, rx = np.nonzero(cand)
+        order = np.argsort(cc_a[ry, rx])  # Lowest CC (strongest debris ball) first
+        out: list[dict] = []
+        cos_rlat = math.cos(math.radians(rlat))
+        for idx in order[:5000]:
+            r_i, g_i = int(ry[idx]), int(rx[idx])
+            az_rad = math.radians(float(az[r_i]))
+            rk = float(rng_km[g_i])
+            dlat = (rk * math.cos(az_rad)) / 111.32
+            dlon = (rk * math.sin(az_rad)) / (111.32 * max(cos_rlat, 0.3))
+            la, lo = rlat + dlat, rlon + dlon
+            if any(abs(la - h["lat"]) < 0.06 and abs(lo - h["lon"]) < 0.07 for h in out):
+                continue
+            out.append({
+                "lat": round(la, 4),
+                "lon": round(lo, 4),
+                "min_cc": round(float(cc_a[r_i, g_i]), 2),
+                "max_dbz": round(float(z_a[r_i, g_i]), 1),
+                "height_km": round(float(h_km[g_i]), 2),
+            })
+            if len(out) >= 5:
+                break
+        return out
+    except Exception:
+        return []
 
 
 def compute_specific_attenuation_qpe(np, pyart, radar, sw: int, frz_km: float = 3.5):
@@ -599,7 +859,8 @@ def compute_specific_attenuation_qpe(np, pyart, radar, sw: int, frz_km: float = 
         return (np.power(z_lin / np.float32(300.0), np.float32(1.0 / 1.4)) / np.float32(25.4)).astype(np.float32)
 
     if (
-        "differential_phase" not in radar.fields
+        frz_km < 1.0
+        or "differential_phase" not in radar.fields
         or cc_vals is None
         or int(np.sum(np.isfinite(z_vals) & np.isfinite(cc_vals) & (z_vals >= 30.0) & (cc_vals >= 0.90))) < 100
     ):
@@ -652,15 +913,55 @@ def compute_specific_attenuation_qpe(np, pyart, radar, sw: int, frz_km: float = 
         if int(np.sum(gf.gate_included)) < 100:
             return az, rng, _fallback_zr()
 
+        # Dynamic tilt-level alpha(K) per Wang et al. (2019 JTECH Eq. 10, beta=0.62) + 700 m melting-layer
+        # + half-beamwidth ceiling buffer so ZPHI never integrates through the melting bright band!
+        elev_deg = float(radar.fixed_angle["data"][sw])
+        rng_km_a = rng / np.float32(1000.0)
+        site_alt_km = float(radar.altitude["data"][0]) / 1000.0 if hasattr(radar, "altitude") else 0.15
+        beam_top_km = (
+            np.sqrt(rng_km_a ** 2 + 8495.0 ** 2 + 2.0 * rng_km_a * 8495.0 * math.sin(math.radians(elev_deg + 0.5)))
+            - 8495.0
+            + site_alt_km
+        )
+        below_ml = beam_top_km < (frz_km - 0.70)
+
+        # Estimate physical S-band ZPHI alpha(K) via ZDR-Z DSD drop-size regime (Ryzhkov et al. 2014 / Wang et al. 2019):
+        # At S-band, larger drops (higher ZDR ~2.2-3.0 dB at 35-45 dBZ) yield lower alpha (~0.015-0.017 dB/deg),
+        # continental mixed rain (ZDR ~1.5 dB) yields ~0.020 dB/deg, and tropical small-drop warm rain (ZDR ~0.7 dB)
+        # yields ~0.024-0.026 dB/deg. Strictly bounded in [0.015, 0.028] (eliminates saturation bias!).
+        dyn_alpha = 0.020
+        try:
+            if "differential_reflectivity" in radar.fields:
+                zdr_raw = radar.fields["differential_reflectivity"]["data"][sl]
+                zdr_arr = zdr_raw.filled(np.nan).astype(np.float64) if np.ma.isMaskedArray(zdr_raw) else np.asarray(zdr_raw, dtype=np.float64)
+                if zdr_arr.shape == z_arr.shape:
+                    clean_rain = (
+                        np.isfinite(z_arr)
+                        & np.isfinite(cc_arr)
+                        & np.isfinite(zdr_arr)
+                        & (z_arr >= 35.0)
+                        & (z_arr <= 45.0)
+                        & (cc_arr >= 0.96)
+                        & (zdr_arr >= 0.2)
+                        & (zdr_arr <= 3.5)
+                        & below_ml[None, :]
+                    )
+                    if int(np.sum(clean_rain)) >= 40:
+                        med_zdr = float(np.median(zdr_arr[clean_rain]))
+                        if math.isfinite(med_zdr):
+                            dyn_alpha = float(np.clip(0.028 - 0.005 * med_zdr, 0.015, 0.028))
+        except Exception:
+            dyn_alpha = 0.020
+
         # Py-ART returns (spec_at, pia_dict, cor_z, spec_diff_at, pida_dict, cor_zdr):
-        # Index 0 is specific attenuation A (dB/km); fzl is in METERS; S-band WSR-88D a_coef=0.02, beta=0.64884!
-        fzl_m = float(max(0.6, min(6.5, frz_km)) * 1000.0)
+        # Enforce 700 m melting-layer safety buffer on fzl_m, S-band Wang et al. (2019) beta=0.62 & dynamic alpha!
+        fzl_m = float(max(0.3, min(6.0, frz_km - 0.70)) * 1000.0)
         spec_at, _pia, _cor_z, _sd, _pida, _cor_zdr = pyart.correct.calculate_attenuation_zphi(
             sub,
             doc=15,
             fzl=fzl_m,
-            a_coef=0.02,
-            beta=0.64884,
+            a_coef=dyn_alpha,
+            beta=0.62,
             gatefilter=gf,
             refl_field="reflectivity",
             phidp_field="phidp_clean",
@@ -676,16 +977,27 @@ def compute_specific_attenuation_qpe(np, pyart, radar, sw: int, frz_km: float = 
         r_raw = rain_dict["data"]
         r_mm_hr = r_raw.filled(np.nan).astype(np.float32) if np.ma.isMaskedArray(r_raw) else np.asarray(r_raw, dtype=np.float32)
         r_in_hr = np.clip(r_mm_hr / np.float32(25.4), 0.0, 8.0)
-        # Use R(A) strictly in meteorological rain/hail cores (Z >= 25 dBZ, CC >= 0.85, R >= 0.05 in/hr);
-        # guard noise-sensitive moderate-Z gates (< 35 dBZ) against runaway ZPHI spikes via Z-R ceiling
+
+        # Hybrid R(KDP) Hail/Mixed-Core Switch (Ryzhkov et al. 2005 / Wang et al. 2019):
+        # In severe hail/mixed cores (Z >= 48 dBZ or CC < 0.90), specific attenuation suffers giant-hail resonance;
+        # switch to S-band R(KDP) = 44.0 * |KDP|^0.822 (mm/hr -> in/hr) where KDP >= 0.3 deg/km!
+        _, _, kdp_vals = compute_smoothed_kdp(np, radar, sw)
+        r_kdp_in = np.where(
+            np.isfinite(kdp_vals) & (kdp_vals >= 0.30),
+            np.clip((44.0 * np.power(np.maximum(kdp_vals, 0.0), 0.822)) / 25.4, 0.0, 8.0),
+            np.nan,
+        ).astype(np.float32)
+
         zr_fb = _fallback_zr()
         r_safe = np.where(
             (z_vals < 35.0) & np.isfinite(zr_fb),
             np.minimum(r_in_hr, np.maximum(zr_fb * np.float32(2.5), np.float32(0.35))),
             r_in_hr,
         )
-        use_ra = np.isfinite(r_safe) & (r_safe >= 0.05) & np.isfinite(z_vals) & (z_vals >= 25.0) & np.isfinite(cc_vals) & (cc_vals >= 0.85)
-        out = np.where(use_ra, r_safe, zr_fb)
+        hail_core = np.isfinite(z_vals) & ((z_vals >= 48.0) | (np.isfinite(cc_vals) & (cc_vals < 0.90) & (z_vals >= 40.0)))
+        use_kdp = hail_core & np.isfinite(r_kdp_in) & below_ml[None, :]
+        use_ra = (~use_kdp) & below_ml[None, :] & np.isfinite(r_safe) & (r_safe >= 0.05) & np.isfinite(z_vals) & (z_vals >= 25.0) & np.isfinite(cc_vals) & (cc_vals >= 0.88)
+        out = np.where(use_kdp, r_kdp_in, np.where(use_ra, r_safe, zr_fb))
         return az, rng, out.astype(np.float32)
     except Exception:
         return az, rng, _fallback_zr()
@@ -714,6 +1026,8 @@ def render_sweep_png(
         az, rng, vals = compute_volumetric_zdr_column(np, radar, sw, frz_km)
     elif spec.get("specific_atten_qpe"):
         az, rng, vals = compute_specific_attenuation_qpe(np, pyart, radar, sw, frz_km=frz_km)
+    elif spec.get("derived_kdp"):
+        az, rng, vals = compute_smoothed_kdp(np, radar, sw)
     else:
         az = np.asarray(radar.azimuth["data"][sl], dtype=np.float32)
         rng = np.asarray(radar.range["data"], dtype=np.float32)
@@ -735,17 +1049,20 @@ def render_sweep_png(
                 if valid_cc_cnt == 0 and "cross_correlation_ratio" in radar.fields:
                     cur_elev = float(radar.fixed_angle["data"][sw])
                     best_pair = None
-                    best_de = 0.25
+                    best_score = (99.0, 9999)
                     for cand_sw in range(radar.nsweeps):
                         if cand_sw == sw:
                             continue
                         de = abs(float(radar.fixed_angle["data"][cand_sw]) - cur_elev)
-                        if de < best_de:
+                        if de > 0.25:
+                            continue
+                        score = (round(de, 2), abs(cand_sw - sw))
+                        if score < best_score:
                             c_sl = radar.get_slice(cand_sw)
                             c_cc = radar.fields["cross_correlation_ratio"]["data"][c_sl]
                             c_ok = int(np.sum(~np.ma.getmaskarray(c_cc))) if np.ma.isMaskedArray(c_cc) else int(np.sum(np.isfinite(c_cc)))
                             if c_ok > 0:
-                                best_de = de
+                                best_score = score
                                 best_pair = cand_sw
                     if best_pair is not None:
                         p_sl = radar.get_slice(best_pair)
@@ -961,7 +1278,7 @@ def main():
             "site_lat": RADAR_SITES[site]["lat"],
             "site_lon": RADAR_SITES[site]["lon"],
             "scans": scans,
-        }))
+        }, allow_nan=False))
         return
 
     product = args.product.lower()
@@ -990,16 +1307,16 @@ def main():
         doy = datetime.now(timezone.utc).timetuple().tm_yday
         frz_km = round(3.45 + 1.05 * math.cos(2.0 * math.pi * (doy - 205.0) / 365.25), 2)
 
-    frz_tag = f"_fz{frz_km:.1f}" if (spec.get("volumetric_zdr_col") or spec.get("specific_atten_qpe")) else ""
+    frz_tag = f"_fz{frz_km:.1f}" if (spec.get("volumetric_zdr_col") or spec.get("specific_atten_qpe") or product in ("cc", "reflectivity", "srv")) else ""
     # Fast-path disk cache check BEFORE importing Py-ART / NumPy / Pillow (~25ms, ~12 MB RAM!)
-    req_key_str = f"sr4_{site}_{product}_reqt{req_tilt}{frz_tag}_{scan_time}"
+    req_key_str = f"sr5_{site}_{product}_reqt{req_tilt}{frz_tag}_{scan_time}"
     req_hash = hashlib.md5(req_key_str.encode()).hexdigest()[:12]
-    req_meta_file = img_dir / f"{site}_{product}_sr4_reqt{req_tilt}_{req_hash}.meta.json"
+    req_meta_file = img_dir / f"{site}_{product}_sr5_reqt{req_tilt}_{req_hash}.meta.json"
     if req_meta_file.exists():
         try:
             cached_res = json.loads(req_meta_file.read_text())
             if (img_dir / cached_res["image_filename"]).exists():
-                print(json.dumps(cached_res))
+                print(json.dumps(cached_res, allow_nan=False))
                 return
         except Exception:
             pass
@@ -1032,9 +1349,9 @@ def main():
         tilts = [{"tilt": 1, "sweep_index": chosen["sweep_index"], "angle_deg": chosen["angle_deg"], "label": f"3D Volume (0°C≈{frz_km:.1f} km)"}]
         chosen = tilts[0]
 
-    key_str = f"sr4_{site}_{product}_t{chosen['tilt']}{frz_tag}_{scan_time}"
+    key_str = f"sr5_{site}_{product}_t{chosen['tilt']}{frz_tag}_{scan_time}"
     img_hash = hashlib.md5(key_str.encode()).hexdigest()[:12]
-    filename = f"{site}_{product}_sr4_t{chosen['tilt']}_{img_hash}.png"
+    filename = f"{site}_{product}_sr5_t{chosen['tilt']}_{img_hash}.png"
     out_png = img_dir / filename
 
     bounds_file = img_dir / f"{filename}.bounds.json"
@@ -1046,7 +1363,9 @@ def main():
             bounds = None
     if bounds is None:
         bounds = render_sweep_png(np, Image, pyart, radar, product, chosen, out_png, frz_km=frz_km)
-        _atomic_write_text(bounds_file, json.dumps(bounds))
+        _atomic_write_text(bounds_file, json.dumps(bounds, allow_nan=False))
+
+    tds_detections = detect_tornado_debris_signatures(np, radar, chosen["sweep_index"], frz_km=frz_km) if product in ("cc", "reflectivity", "srv") else []
 
     result = {
         "site": site,
@@ -1065,11 +1384,12 @@ def main():
         "image_filename": filename,
         "image_url": f"/api/radar/image/{filename}",
         "bounds": bounds,
+        "tds_detections": tds_detections,
     }
-    _atomic_write_text(req_meta_file, json.dumps(result))
+    _atomic_write_text(req_meta_file, json.dumps(result, allow_nan=False))
 
     prune_cache(vol_dir, img_dir, site)
-    print(json.dumps(result))
+    print(json.dumps(result, allow_nan=False))
 
 
 if __name__ == "__main__":

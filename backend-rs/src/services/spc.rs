@@ -31,6 +31,65 @@ pub struct SpcPointRisk {
     pub hail_sig: u8,
 }
 
+fn fc_has_cig(fc: &Value) -> bool {
+    fc.get("features")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter().any(|f| {
+                let l1 = f.pointer("/properties/LABEL").and_then(|v| v.as_str()).unwrap_or_default();
+                let l2 = f.pointer("/properties/LABEL2").and_then(|v| v.as_str()).unwrap_or_default();
+                parse_spc_cig_tier(l1, l2) > 0
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn merge_cig_features(base: &mut Value, cig_fc: &Value) {
+    let Some(cig_arr) = cig_fc.get("features").and_then(|v| v.as_array()) else {
+        return;
+    };
+    let Some(base_arr) = base.get_mut("features").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    // Strip any stale CIG features from `base` before replacing with fresh `cig_fc`
+    // so downgrades/removals apply cleanly instead of staying stuck on stale fallback prob layers!
+    base_arr.retain(|f| {
+        let l1 = f.pointer("/properties/LABEL").and_then(|v| v.as_str()).unwrap_or_default();
+        let l2 = f.pointer("/properties/LABEL2").and_then(|v| v.as_str()).unwrap_or_default();
+        parse_spc_cig_tier(l1, l2) == 0
+    });
+    // Deduplicate by (LABEL, LABEL2, canonical geometry JSON) so multiple disjoint CIG1 polygons
+    // across CONUS (e.g., separate Plains & Arkansas CIG1 regions) are ALL preserved!
+    let mut existing: std::collections::HashSet<(String, String, String)> = std::collections::HashSet::new();
+    for feat in cig_arr {
+        let Some(geom) = feat.get("geometry").filter(|g| !g.is_null()) else {
+            continue;
+        };
+        let l1 = feat.pointer("/properties/LABEL").and_then(|v| v.as_str()).unwrap_or_default();
+        let l2 = feat.pointer("/properties/LABEL2").and_then(|v| v.as_str()).unwrap_or_default();
+        if parse_spc_cig_tier(l1, l2) == 0 {
+            continue;
+        }
+        let key = (
+            l1.to_ascii_uppercase(),
+            l2.to_ascii_uppercase(),
+            geom.to_string(),
+        );
+        if existing.insert(key) {
+            base_arr.push(feat.clone());
+        }
+    }
+}
+
+/// Carry forward CIG features from a stale FeatureCollection when a fresh separate CIG fetch fails transiently.
+fn carry_forward_stale_cig(target: &mut Value, stale_fc: Option<&Value>) {
+    if let Some(sfc) = stale_fc {
+        if fc_has_cig(sfc) && !fc_has_cig(target) {
+            merge_cig_features(target, sfc);
+        }
+    }
+}
+
 /// Fetches official NOAA SPC Day 1, Day 2, or Day 3 Convective Outlook GeoJSON layers,
 /// merging any transiently failed layer from `stale` and reporting `all_ok = true` only when every expected layer succeeded.
 pub async fn fetch_spc_outlook_day_with_stale(
@@ -53,28 +112,60 @@ pub async fn fetch_spc_outlook_day_with_stale(
             if r_cat.is_err() && r_torn.is_err() && r_wind.is_err() && r_hail.is_err() {
                 return Err(anyhow::anyhow!("All SPC Day 2 outlook feeds unavailable"));
             }
-            let all_ok = r_cat.is_ok() && r_torn.is_ok() && r_wind.is_ok() && r_hail.is_ok();
+            let mut all_ok = r_cat.is_ok() && r_torn.is_ok() && r_wind.is_ok() && r_hail.is_ok();
+            let torn_stale = r_torn.is_err();
+            let wind_stale = r_wind.is_err();
+            let hail_stale = r_hail.is_err();
+            let mut torn = r_torn.unwrap_or_else(|_| stale.map(|s| s.torn.clone()).unwrap_or_else(empty));
+            let mut wind = r_wind.unwrap_or_else(|_| stale.map(|s| s.wind.clone()).unwrap_or_else(empty));
+            let mut hail = r_hail.unwrap_or_else(|_| stale.map(|s| s.hail.clone()).unwrap_or_else(empty));
+            // Always fetch separate SCN 26-11 CIG layers when missing OR when probabilistic layer fell back to stale
+            let (r_ct, r_cw, r_ch) = tokio::join!(
+                async { if torn_stale || !fc_has_cig(&torn) { Some(fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day2otlk_cigtorn.nolyr.geojson").await) } else { None } },
+                async { if wind_stale || !fc_has_cig(&wind) { Some(fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day2otlk_cigwind.nolyr.geojson").await) } else { None } },
+                async { if hail_stale || !fc_has_cig(&hail) { Some(fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day2otlk_cighail.nolyr.geojson").await) } else { None } },
+            );
+            match r_ct {
+                Some(Ok(c)) => { if torn_stale { strip_cig_features(&mut torn); } merge_cig_features(&mut torn, &c); }
+                Some(Err(_)) => { all_ok = false; carry_forward_stale_cig(&mut torn, stale.map(|s| &s.torn)); }
+                None => {}
+            }
+            match r_cw {
+                Some(Ok(c)) => { if wind_stale { strip_cig_features(&mut wind); } merge_cig_features(&mut wind, &c); }
+                Some(Err(_)) => { all_ok = false; carry_forward_stale_cig(&mut wind, stale.map(|s| &s.wind)); }
+                None => {}
+            }
+            match r_ch {
+                Some(Ok(c)) => { if hail_stale { strip_cig_features(&mut hail); } merge_cig_features(&mut hail, &c); }
+                Some(Err(_)) => { all_ok = false; carry_forward_stale_cig(&mut hail, stale.map(|s| &s.hail)); }
+                None => {}
+            }
             Ok((
                 SpcBundle {
                     cat: r_cat.unwrap_or_else(|_| stale.map(|s| s.cat.clone()).unwrap_or_else(empty)),
-                    torn: r_torn.unwrap_or_else(|_| stale.map(|s| s.torn.clone()).unwrap_or_else(empty)),
-                    wind: r_wind.unwrap_or_else(|_| stale.map(|s| s.wind.clone()).unwrap_or_else(empty)),
-                    hail: r_hail.unwrap_or_else(|_| stale.map(|s| s.hail.clone()).unwrap_or_else(empty)),
+                    torn,
+                    wind,
+                    hail,
                 },
                 all_ok,
             ))
         }
         3 => {
-            // Day 3 provides categorical + combined severe probabilistic outlook
-            let (r_cat, r_prob) = tokio::join!(
+            // Day 3 provides categorical + combined severe probabilistic outlook + separate CIG file (SCN 26-11)
+            let (r_cat, r_prob, r_cig) = tokio::join!(
                 fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day3otlk_cat.nolyr.geojson"),
                 fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day3otlk_prob.nolyr.geojson"),
+                fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day3otlk_cigprob.nolyr.geojson"),
             );
             if r_cat.is_err() && r_prob.is_err() {
                 return Err(anyhow::anyhow!("All SPC Day 3 outlook feeds unavailable"));
             }
-            let all_ok = r_cat.is_ok() && r_prob.is_ok();
-            let prob = r_prob.unwrap_or_else(|_| stale.map(|s| s.wind.clone()).unwrap_or_else(empty));
+            let all_ok = r_cat.is_ok() && r_prob.is_ok() && r_cig.is_ok();
+            let mut prob = r_prob.unwrap_or_else(|_| stale.map(|s| s.wind.clone()).unwrap_or_else(empty));
+            match r_cig {
+                Ok(cig_fc) => merge_cig_features(&mut prob, &cig_fc),
+                Err(_) => carry_forward_stale_cig(&mut prob, stale.map(|s| &s.wind)),
+            }
             Ok((
                 SpcBundle {
                     cat: r_cat.unwrap_or_else(|_| stale.map(|s| s.cat.clone()).unwrap_or_else(empty)),
@@ -95,13 +186,39 @@ pub async fn fetch_spc_outlook_day_with_stale(
             if r_cat.is_err() && r_torn.is_err() && r_wind.is_err() && r_hail.is_err() {
                 return Err(anyhow::anyhow!("All SPC Day 1 outlook feeds unavailable"));
             }
-            let all_ok = r_cat.is_ok() && r_torn.is_ok() && r_wind.is_ok() && r_hail.is_ok();
+            let mut all_ok = r_cat.is_ok() && r_torn.is_ok() && r_wind.is_ok() && r_hail.is_ok();
+            let torn_stale = r_torn.is_err();
+            let wind_stale = r_wind.is_err();
+            let hail_stale = r_hail.is_err();
+            let mut torn = r_torn.unwrap_or_else(|_| stale.map(|s| s.torn.clone()).unwrap_or_else(empty));
+            let mut wind = r_wind.unwrap_or_else(|_| stale.map(|s| s.wind.clone()).unwrap_or_else(empty));
+            let mut hail = r_hail.unwrap_or_else(|_| stale.map(|s| s.hail.clone()).unwrap_or_else(empty));
+            let (r_ct, r_cw, r_ch) = tokio::join!(
+                async { if torn_stale || !fc_has_cig(&torn) { Some(fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day1otlk_cigtorn.nolyr.geojson").await) } else { None } },
+                async { if wind_stale || !fc_has_cig(&wind) { Some(fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day1otlk_cigwind.nolyr.geojson").await) } else { None } },
+                async { if hail_stale || !fc_has_cig(&hail) { Some(fetch_json_or_empty(client, user_agent, "https://www.spc.noaa.gov/products/outlook/day1otlk_cighail.nolyr.geojson").await) } else { None } },
+            );
+            match r_ct {
+                Some(Ok(c)) => { if torn_stale { strip_cig_features(&mut torn); } merge_cig_features(&mut torn, &c); }
+                Some(Err(_)) => { all_ok = false; carry_forward_stale_cig(&mut torn, stale.map(|s| &s.torn)); }
+                None => {}
+            }
+            match r_cw {
+                Some(Ok(c)) => { if wind_stale { strip_cig_features(&mut wind); } merge_cig_features(&mut wind, &c); }
+                Some(Err(_)) => { all_ok = false; carry_forward_stale_cig(&mut wind, stale.map(|s| &s.wind)); }
+                None => {}
+            }
+            match r_ch {
+                Some(Ok(c)) => { if hail_stale { strip_cig_features(&mut hail); } merge_cig_features(&mut hail, &c); }
+                Some(Err(_)) => { all_ok = false; carry_forward_stale_cig(&mut hail, stale.map(|s| &s.hail)); }
+                None => {}
+            }
             Ok((
                 SpcBundle {
                     cat: r_cat.unwrap_or_else(|_| stale.map(|s| s.cat.clone()).unwrap_or_else(empty)),
-                    torn: r_torn.unwrap_or_else(|_| stale.map(|s| s.torn.clone()).unwrap_or_else(empty)),
-                    wind: r_wind.unwrap_or_else(|_| stale.map(|s| s.wind.clone()).unwrap_or_else(empty)),
-                    hail: r_hail.unwrap_or_else(|_| stale.map(|s| s.hail.clone()).unwrap_or_else(empty)),
+                    torn,
+                    wind,
+                    hail,
                 },
                 all_ok,
             ))
@@ -234,6 +351,13 @@ fn ring_intersects_domain(ring: &[Value]) -> bool {
 
 fn geojson_geom_intersects_domain(geom: &Value) -> bool {
     let gtype = geom.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if gtype == "GeometryCollection" {
+        return geom
+            .get("geometries")
+            .and_then(|v| v.as_array())
+            .map(|gs| gs.iter().any(geojson_geom_intersects_domain))
+            .unwrap_or(false);
+    }
     let Some(coords) = geom.get("coordinates").and_then(|v| v.as_array()) else {
         return false;
     };
@@ -705,22 +829,57 @@ pub fn evaluate_point(bundle: &SpcBundle, lat: f64, lon: f64) -> SpcPointRisk {
     risk.torn_sig = ts;
     risk.wind_prob = wp;
     risk.wind_sig = ws;
-    risk.hail_prob = hp;
-    risk.hail_sig = hs;
+    // SCN 26-11 operational Hail limits: max probability 60% and max conditional intensity CIG2 (no CIG3 for hail!)
+    risk.hail_prob = hp.min(60);
+    risk.hail_sig = hs.min(2);
     risk
+}
+
+fn strip_cig_features(base: &mut Value) {
+    if let Some(arr) = base.get_mut("features").and_then(|v| v.as_array_mut()) {
+        arr.retain(|f| {
+            let l1 = f.pointer("/properties/LABEL").and_then(|v| v.as_str()).unwrap_or_default();
+            let l2 = f.pointer("/properties/LABEL2").and_then(|v| v.as_str()).unwrap_or_default();
+            parse_spc_cig_tier(l1, l2) == 0
+        });
+    }
 }
 
 fn parse_spc_cig_tier(label: &str, label2: &str) -> u8 {
     let l1 = label.trim().to_ascii_uppercase();
     let l2 = label2.trim().to_ascii_uppercase();
-    if l1.contains("CIG3") || l2.contains("CIG3") || l2.contains("INTENSITY GROUP 3") {
+    let l1_compact: String = l1.chars().filter(|c| !c.is_whitespace()).collect();
+    let l2_compact: String = l2.chars().filter(|c| !c.is_whitespace()).collect();
+    // Explicitly reject SCN 26-11 baseline CIG0 / "No Significant" labels before matching CIG1!
+    if l1_compact.contains("CIG0")
+        || l2_compact.contains("CIG0")
+        || l2.contains("LEVEL 0")
+        || l2.contains("GROUP 0")
+        || l1.contains("NO CIG")
+        || l2.contains("NO CONDITIONAL")
+        || l2.contains("NO SIGNIFICANT")
+        || l2.contains("BELOW SIGNIFICANT")
+    {
+        return 0;
+    }
+    if l1_compact.contains("CIG3")
+        || l2_compact.contains("CIG3")
+        || l2.contains("INTENSITY GROUP 3")
+        || l2.contains("INTENSITY LEVEL 3")
+        || (l2.contains("CONDITIONAL INTENSITY") && l2.contains("LEVEL 3"))
+    {
         3
-    } else if l1.contains("CIG2") || l2.contains("CIG2") || l2.contains("INTENSITY GROUP 2") {
+    } else if l1_compact.contains("CIG2")
+        || l2_compact.contains("CIG2")
+        || l2.contains("INTENSITY GROUP 2")
+        || l2.contains("INTENSITY LEVEL 2")
+        || (l2.contains("CONDITIONAL INTENSITY") && l2.contains("LEVEL 2"))
+    {
         2
-    } else if l1.contains("CIG1")
-        || l2.contains("CIG1")
+    } else if l1_compact.contains("CIG1")
+        || l2_compact.contains("CIG1")
         || l1 == "SIGN"
-        || l1.contains("CIG")
+        || l1_compact.contains("CIG")
         || l2.contains("CONDITIONAL INTENSITY")
         || l2.contains("SIGNIFICANT")
     {
@@ -777,6 +936,13 @@ fn max_prob_in_fc(fc: &Value, lat: f64, lon: f64) -> (u8, u8) {
 
 pub fn point_in_geojson_geometry(lat: f64, lon: f64, geom: &Value) -> bool {
     let gtype = geom.get("type").and_then(|v| v.as_str()).unwrap_or_default();
+    if gtype == "GeometryCollection" {
+        return geom
+            .get("geometries")
+            .and_then(|v| v.as_array())
+            .map(|gs| gs.iter().any(|g| point_in_geojson_geometry(lat, lon, g)))
+            .unwrap_or(false);
+    }
     let Some(coords) = geom.get("coordinates").and_then(|v| v.as_array()) else {
         return false;
     };
@@ -1020,21 +1186,12 @@ async fn fetch_single_spc_extended_day(
 }
 
 /// Fetches official NOAA SPC Day 4 through Day 8 probabilistic severe outlooks in parallel.
+/// Each inner fetch gates its own source (`noaa_mapservices` primary, `spc` fallback) cleanly!
 pub async fn fetch_spc_day4_8_outlooks(
     client: &Client,
     user_agent: &str,
 ) -> Vec<SpcExtendedDayRaw> {
     let now_utc = chrono::Utc::now();
-    if rate_limit::check_or_err("spc").is_err() {
-        return (4..=8)
-            .map(|d| SpcExtendedDayRaw {
-                day: d,
-                status: "Potential Too Low".into(),
-                max_prob_pct: 0,
-                geojson: json!({"type": "FeatureCollection", "features": []}),
-            })
-            .collect();
-    }
     let (d4, d5, d6, d7, d8) = tokio::join!(
         fetch_single_spc_extended_day(client, user_agent, 4, 21, now_utc),
         fetch_single_spc_extended_day(client, user_agent, 5, 22, now_utc),
@@ -1159,5 +1316,71 @@ LAT...LON   34509300 35509300 35509100 34509100 34509300
         assert_eq!(cig, 3);
         assert_eq!(parse_spc_cig_tier("SIGN", ""), 1);
         assert_eq!(parse_spc_cig_tier("cig2", ""), 2);
+    }
+
+    #[test]
+    fn merges_separate_day3_cigprob_geojson_deduped() {
+        let poly = json!({"type": "Polygon", "coordinates": [[[-94.0, 33.0], [-90.0, 33.0], [-90.0, 36.5], [-94.0, 36.5], [-94.0, 33.0]]]});
+        let mut prob = json!({
+            "type": "FeatureCollection",
+            "features": [
+                { "type": "Feature", "properties": { "DN": 15, "LABEL": "0.15" }, "geometry": poly }
+            ]
+        });
+        let cig = json!({
+            "type": "FeatureCollection",
+            "features": [
+                { "type": "Feature", "properties": { "LABEL": "CIG1", "LABEL2": "Conditional Intensity Group 1" }, "geometry": poly },
+                { "type": "Feature", "properties": { "LABEL": "CIG1", "LABEL2": "Conditional Intensity Group 1" }, "geometry": poly }
+            ]
+        });
+        assert!(!fc_has_cig(&prob));
+        merge_cig_features(&mut prob, &cig);
+        assert!(fc_has_cig(&prob));
+        assert_eq!(prob["features"].as_array().unwrap().len(), 2);
+        let (p, c) = max_prob_in_fc(&prob, 34.75, -92.29);
+        assert_eq!(p, 15);
+        assert_eq!(c, 1);
+
+        // Two disjoint CIG1 polygons must both be preserved, and stale CIG replaced on re-merge
+        let poly_west = json!({"type": "Polygon", "coordinates": [[[-94.5, 35.5], [-93.5, 35.5], [-93.5, 36.4], [-94.5, 36.4], [-94.5, 35.5]]]});
+        let poly_east = json!({"type": "Polygon", "coordinates": [[[-91.5, 34.5], [-90.2, 34.5], [-90.2, 35.8], [-91.5, 35.8], [-91.5, 34.5]]]});
+        let fresh_cig = json!({
+            "type": "FeatureCollection",
+            "features": [
+                { "type": "Feature", "properties": { "LABEL": "CIG 2", "LABEL2": "Conditional Intensity Level 2" }, "geometry": poly_west },
+                { "type": "Feature", "properties": { "LABEL": "CIG 2", "LABEL2": "Conditional Intensity Level 2" }, "geometry": poly_east }
+            ]
+        });
+        merge_cig_features(&mut prob, &fresh_cig);
+        assert_eq!(prob["features"].as_array().unwrap().len(), 3); // 1 prob + 2 disjoint CIG2 (old CIG1 stripped)
+        assert_eq!(parse_spc_cig_tier("CIG 2", ""), 2);
+        assert_eq!(parse_spc_cig_tier("CIG 3", ""), 3);
+        assert_eq!(parse_spc_cig_tier("", "Conditional Intensity Level 3"), 3);
+
+        // SCN 26-11 operational Hail cap: max 60% and max CIG2 (no CIG3 for hail)
+        let bundle = SpcBundle {
+            cat: json!({"type": "FeatureCollection", "features": []}),
+            torn: json!({"type": "FeatureCollection", "features": []}),
+            wind: json!({"type": "FeatureCollection", "features": []}),
+            hail: json!({
+                "type": "FeatureCollection",
+                "features": [
+                    { "type": "Feature", "properties": { "DN": 75, "LABEL": "0.75" }, "geometry": poly },
+                    { "type": "Feature", "properties": { "LABEL": "CIG3", "LABEL2": "Conditional Intensity Group 3" }, "geometry": poly }
+                ]
+            }),
+        };
+        let pt = evaluate_point(&bundle, 34.75, -92.29);
+        assert_eq!(pt.hail_prob, 60);
+        assert_eq!(pt.hail_sig, 2);
+
+        // Regression: CIG0 / "No Significant" must return 0 (never CIG1!), and GeometryCollection must recurse cleanly!
+        assert_eq!(parse_spc_cig_tier("CIG0", ""), 0);
+        assert_eq!(parse_spc_cig_tier("CIG 0", "Conditional Intensity Level 0"), 0);
+        assert_eq!(parse_spc_cig_tier("", "No Significant"), 0);
+        let gc = json!({ "type": "GeometryCollection", "geometries": [poly] });
+        assert!(point_in_geojson_geometry(34.75, -92.29, &gc));
+        assert!(geojson_geom_intersects_domain(&gc));
     }
 }

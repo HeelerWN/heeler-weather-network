@@ -158,7 +158,8 @@ const ktToMph = (kt: number) => Math.round(kt * 1.15078);
 function normalizeSpcFeatures(
   spcLayer: any,
   isTornado = false,
-  isCategorical = false
+  isCategorical = false,
+  isHail = false
 ): NormalizedSpcFeature[] {
   const feats = Array.isArray(spcLayer?.features) ? spcLayer.features : [];
   const out: NormalizedSpcFeature[] = [];
@@ -167,9 +168,13 @@ function normalizeSpcFeatures(
     const rawDn = Number(props.DN ?? props.dn ?? 0);
     const labelStr = String(props.LABEL ?? props.label ?? '').trim();
     const label2Str = String(props.LABEL2 ?? props.label2 ?? '').trim();
+    const compactLabel = labelStr.toUpperCase().replace(/\s+/g, '');
+    const upper = `${labelStr} ${label2Str}`.toUpperCase();
+    const compactAll = upper.replace(/\s+/g, '');
     const isIntensity =
-      /^(CIG\d+|SIGN)$/i.test(labelStr) ||
-      /conditional intensity|significant/i.test(label2Str);
+      /^(CIG\d*|SIGN)$/.test(compactLabel) ||
+      /\bCIG\s*[1-3]?\b/.test(upper) ||
+      /CONDITIONAL\s+INTENSITY|SIGNIFICANT/.test(upper);
 
     const polygons = extractPolygonsFromGeometry(f?.geometry);
     if (polygons.length === 0) continue;
@@ -199,12 +204,14 @@ function normalizeSpcFeatures(
     }
 
     if (isIntensity) {
-      const upper = `${labelStr} ${label2Str}`.toUpperCase();
-      const cigTier: 1 | 2 | 3 = upper.includes('CIG3') || upper.includes('GROUP 3')
-        ? 3
-        : upper.includes('CIG2') || upper.includes('GROUP 2')
-        ? 2
-        : 1;
+      let cigTier: 1 | 2 | 3 =
+        compactAll.includes('CIG3') || /(?:GROUP|LEVEL)\s*3/.test(upper)
+          ? 3
+          : compactAll.includes('CIG2') || /(?:GROUP|LEVEL)\s*2/.test(upper)
+          ? 2
+          : 1;
+      // NOAA SPC SCN 26-11: Hail Conditional Intensity defines CIG1-CIG2 (no CIG3 tier)
+      if (isHail && cigTier > 2) cigTier = 2;
       const cigStyle =
         cigTier === 3
           ? { tag: 'NWS Tier 3', hex: '#f472b6', rgb: [244, 114, 182] as [number, number, number] }
@@ -513,9 +520,10 @@ function renderOfficialSpcPolygons(
   usedBoxes: PixelBox[],
   grp: L.LayerGroup,
   isTornado = false,
-  isCategorical = false
+  isCategorical = false,
+  isHail = false
 ) {
-  const features = normalizeSpcFeatures(spcLayer, isTornado, isCategorical);
+  const features = normalizeSpcFeatures(spcLayer, isTornado, isCategorical, isHail);
   if (features.length === 0) return;
   const isNarrow = map.getSize().x < 460;
   const fontSz = isNarrow ? '9px' : '10px';
@@ -1217,7 +1225,8 @@ function renderSevereHazard(
       sharedBoxes,
       grp,
       hazard === 'tornado',
-      isThunder
+      isThunder,
+      hazard === 'hail'
     );
   }
 
@@ -1256,7 +1265,7 @@ function renderSevereHazard(
 
   // 6. Clean uniform neutral hover/tap city markers (14 well-spaced statewide hubs — zero competing dot colors!)
   const spcFeats = spcLayer?.features?.length
-    ? normalizeSpcFeatures(spcLayer, hazard === 'tornado', isThunder)
+    ? normalizeSpcFeatures(spcLayer, hazard === 'tornado', isThunder, hazard === 'hail')
     : [];
   const hazardName =
     hazard === 'thunder'
@@ -2024,16 +2033,20 @@ export function SeverePage({
             <span className="inline-flex items-center gap-1 px-1.5 py-1 rounded bg-slate-900 border border-slate-700/80 shrink-0">
               <span className="w-3 h-0 border-t-2 border-dotted border-white inline-block" />
               <span className="w-3 h-0 border-t-2 border-dashed border-yellow-300 inline-block" />
-              <span className="w-3 h-0 border-t-2 border-dashed border-pink-400 inline-block" />
+              {!isHail && <span className="w-3 h-0 border-t-2 border-dashed border-pink-400 inline-block" />}
             </span>
             <span>
-              <strong className="text-slate-800 dark:text-white">NWS Stronger-Storm Intensity Tiers (1–3, Dashed + Inner Edge):</strong>{' '}
+              <strong className="text-slate-800 dark:text-white">
+                {isHail
+                  ? 'NWS Stronger-Storm Intensity Tiers (1–2, Dashed + Inner Edge):'
+                  : 'NWS Stronger-Storm Intensity Tiers (1–3, Dashed + Inner Edge):'}
+              </strong>{' '}
               {isTornado
                 ? 'White = Tier 1 (stronger EF2+ possible) · Yellow = Tier 2 (high-end EF2–EF3+) · Pink = Tier 3 (violent tornado potential).'
                 : isWind
                 ? 'White = Tier 1 (75+ mph gusts) · Yellow = Tier 2 (widespread 75–85+ mph) · Pink = Tier 3 (extreme derecho gusts).'
                 : isHail
-                ? 'White = Tier 1 (2"+ hail) · Yellow = Tier 2 (2.5"+ hail) · Pink = Tier 3 (extreme giant hail).'
+                ? 'White = Tier 1 (2"+ hail possible) · Yellow = Tier 2 (2.5"+ giant hail potential; NWS SPC hail caps at Tier 2).'
                 : 'White = Tier 1 · Yellow = Tier 2 · Pink = Tier 3 higher-end severe storm intensity.'}
             </span>
           </div>
@@ -2158,7 +2171,7 @@ export function SeverePage({
       0
     );
     const heelerSigTag = heelerMaxSig >= 2 ? ' (High Sig)' : heelerMaxSig >= 1 ? ' (Sig)' : '';
-    const allSpcFeats = normalizeSpcFeatures(spcLayer, hazard === 'tornado');
+    const allSpcFeats = normalizeSpcFeatures(spcLayer, hazard === 'tornado', false, hazard === 'hail');
     const spcFeats = allSpcFeats.filter((f) => !f.isIntensity);
     const spcCigFeats = allSpcFeats.filter((f) => f.isIntensity);
     // Test strictly against real Arkansas hubs (no coarse border-state bbox false positives!)

@@ -1,6 +1,6 @@
 import L from 'leaflet';
 import { SunMedium, ExternalLink } from 'lucide-react';
-import { ArkansasBaseMap } from '../components/ArkansasBaseMap';
+import { ArkansasBaseMap, getPolygonSvgRenderer } from '../components/ArkansasBaseMap';
 import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
 import { safeExternalUrl } from '../utils/sanitize';
 import type { DomainGeoJson, DroughtResponse, ViewMode } from '../types';
@@ -94,6 +94,55 @@ export function DroughtPage({ data, loading, error, onRetry, dark, viewMode, dom
               No active drought or abnormally dry areas are currently mapped across Arkansas and bordering counties.
             </div>
           )}
+          {data.flash_drought && (
+            <div
+              className={`rounded-2xl border p-4 flex flex-wrap items-start justify-between gap-3 ${
+                data.flash_drought.tier === 'Flash Drought Warning'
+                  ? 'border-rose-500/50 bg-rose-500/10 dark:bg-rose-950/35'
+                  : data.flash_drought.tier.startsWith('Watch')
+                  ? 'border-amber-500/50 bg-amber-500/10 dark:bg-amber-950/30'
+                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80'
+              }`}
+            >
+              <div className="space-y-1 max-w-2xl">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    3-Tier Flash Drought Early Warning (Daily Topsoil + VPD)
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                      data.flash_drought.tier === 'Flash Drought Warning'
+                        ? 'bg-rose-600 text-white'
+                        : data.flash_drought.tier.startsWith('Watch')
+                        ? 'bg-amber-500 text-slate-950'
+                        : 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                    }`}
+                  >
+                    {data.flash_drought.tier}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                  {data.flash_drought.summary}
+                </p>
+                {data.flash_drought.signals && data.flash_drought.signals.length > 0 && (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Signals: {data.flash_drought.signals.join(' · ')}
+                  </p>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-700 dark:text-slate-300">
+                {data.flash_drought.topsoil_moisture_pct != null && (
+                  <span>HRRR Topsoil: {data.flash_drought.topsoil_moisture_pct.toFixed(0)}%</span>
+                )}
+                {data.flash_drought.flash_soil_sat_pct != null && (
+                  <span>FLASH Soil Sat: {data.flash_drought.flash_soil_sat_pct.toFixed(0)}%</span>
+                )}
+                {data.flash_drought.peak_vpd_hpa != null && (
+                  <span>Peak VPD: {data.flash_drought.peak_vpd_hpa.toFixed(1)} hPa</span>
+                )}
+              </div>
+            </div>
+          )}
           <ArkansasBaseMap
             title="Current Arkansas Drought Conditions"
             subtitle="Tap or hover any shaded area for the drought level and what it means"
@@ -106,9 +155,11 @@ export function DroughtPage({ data, loading, error, onRetry, dark, viewMode, dom
             onSelectPoint={onSelectPoint}
             selectedPoint={selectedPoint}
             deps={[data]}
-            renderOverlays={(_map, grp) => {
+            renderOverlays={(map, grp) => {
               if (!data.geojson?.features?.length) return;
               L.geoJSON(data.geojson, {
+                pane: 'polygonPane',
+                renderer: getPolygonSvgRenderer(map),
                 style: (feat) => {
                   const dm = Number(feat?.properties?.dm ?? 0);
                   const entry = USDM_COLORS[dm] ?? USDM_COLORS[0];
@@ -127,7 +178,7 @@ export function DroughtPage({ data, loading, error, onRetry, dark, viewMode, dom
                     { className: 'heeler-tooltip', sticky: true }
                   );
                 },
-              }).addTo(grp);
+              } as L.GeoJSONOptions).addTo(grp);
             }}
             legend={
               <div className="flex flex-wrap items-center gap-4 text-xs">

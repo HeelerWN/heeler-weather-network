@@ -1150,15 +1150,22 @@ def main():
             p_sum_loc = None
             p_max_loc = None
             v_sum_loc = None
+            agree_cnt = None
             with torch.no_grad():
                 for m_inst, w in zip(ens_models, weights):
                     pm, vm = m_inst(t_rad, t_goes, g_mask)
                     p_sum_loc = (pm * float(w)) if p_sum_loc is None else (p_sum_loc + pm * float(w))
                     p_max_loc = pm if p_max_loc is None else torch.maximum(p_max_loc, pm)
                     v_sum_loc = (vm * float(w)) if v_sum_loc is None else (v_sum_loc + vm * float(w))
-            if core_alpha > 0.0 and p_sum_loc is not None and p_max_loc is not None:
-                hi_mask = (p_max_loc >= (35.0 / DBZ_MAX)).to(p_sum_loc.dtype)
-                pred_loc = p_sum_loc * (1.0 - core_alpha * hi_mask) + p_max_loc * (core_alpha * hi_mask)
+                    m_hi = (pm >= (32.0 / DBZ_MAX)).to(pm.dtype)
+                    agree_cnt = m_hi if agree_cnt is None else (agree_cnt + m_hi)
+            if core_alpha > 0.0 and p_sum_loc is not None and p_max_loc is not None and agree_cnt is not None:
+                # Gate core sharpening smoothly (35..50 dBZ) AND require >=2 member agreement (or single member)
+                # so one outlier model never inflates false localized reflectivity spikes!
+                min_agree = 2.0 if len(ens_models) >= 2 else 1.0
+                ramp = torch.clamp((p_max_loc * DBZ_MAX - 35.0) / 15.0, 0.0, 1.0)
+                eff_alpha = min(core_alpha, 0.35) * ramp * (agree_cnt >= min_agree).to(p_sum_loc.dtype)
+                pred_loc = p_sum_loc * (1.0 - eff_alpha) + p_max_loc * eff_alpha
             else:
                 pred_loc = p_sum_loc
             return pred_loc, v_sum_loc, int(round((time.time() - t_inf_loc) * 1000))
@@ -1462,7 +1469,7 @@ def main():
         "verified_metrics": verified,
         "frames": frame_meta,
     }
-    print(json.dumps(result))
+    print(json.dumps(result, allow_nan=False))
 
 
 if __name__ == "__main__":

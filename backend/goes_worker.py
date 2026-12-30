@@ -382,30 +382,74 @@ def _render_ir_png(ir_c: np.ndarray, out_path: Path) -> None:
     _atomic_save_png(Image.fromarray(rgba, mode="RGBA"), out_path)
 
 
+def _solar_zenith_grid_deg(lats_2d: np.ndarray, lons_2d: np.ndarray, dt_utc: datetime) -> np.ndarray:
+    """Vectorized per-pixel NOAA solar zenith angle (deg) so dawn/dusk terminators crossing Arkansas
+    never create false fog/stratus bands (SZA <= 85° daytime, SZA >= 89° nighttime)."""
+    doy = dt_utc.timetuple().tm_yday
+    frac_hour = dt_utc.hour + dt_utc.minute / 60.0 + dt_utc.second / 3600.0
+    gamma = 2.0 * math.pi / 365.0 * (doy - 1 + (frac_hour - 12.0) / 24.0)
+    decl = (
+        0.006918
+        - 0.399912 * math.cos(gamma)
+        + 0.070257 * math.sin(gamma)
+        - 0.006758 * math.cos(2 * gamma)
+        + 0.000907 * math.sin(2 * gamma)
+        - 0.002697 * math.cos(3 * gamma)
+        + 0.00148 * math.sin(3 * gamma)
+    )
+    eqtime = 229.18 * (
+        0.000075
+        + 0.001868 * math.cos(gamma)
+        - 0.032077 * math.sin(gamma)
+        - 0.014615 * math.cos(2 * gamma)
+        - 0.040849 * math.sin(2 * gamma)
+    )
+    tst = frac_hour * 60.0 + eqtime + 4.0 * lons_2d
+    ha = np.deg2rad(tst / 4.0 - 180.0)
+    lat_r = np.deg2rad(lats_2d)
+    sin_alt = np.sin(lat_r) * math.sin(decl) + np.cos(lat_r) * math.cos(decl) * np.cos(ha)
+    elev = np.rad2deg(np.arcsin(np.clip(sin_alt, -1.0, 1.0)))
+    return (90.0 - elev).astype(np.float32)
+
+
 def _render_fog_png(
     btd_c: np.ndarray,
     ir_c: np.ndarray,
     out_path: Path,
     is_daytime: bool = False,
     vis_albedo: np.ndarray | None = None,
+    sza_grid: np.ndarray | None = None,
 ) -> None:
     """
-    Render Low-Cloud Fog & Stratus enhancement using Band 13 - Band 7 BTD.
-    - Nighttime: liquid droplets emit less efficiently at 3.9 um -> T13 - T7 >= +1.5°C.
-    - Daytime: solar reflection at 3.9 um makes T7 >> T13 -> T13 - T7 <= -4.0°C (warm tops > -15°C),
+    Render Low-Cloud Fog & Stratus enhancement using Band 13 - Band 7 BTD with per-pixel SZA gating:
+    - Nighttime pixels (SZA >= 89°): liquid droplets emit less efficiently at 3.9 um -> T13 - T7 >= +1.5°C.
+    - Daytime pixels (SZA <= 85°): solar reflection at 3.9 um makes T7 >> T13 -> T13 - T7 <= -4.0°C,
       strictly gated on Band 2 visible albedo >= 0.30 so sunny soil/dormant grass never paints as fog!
+    - Twilight pixels (85° < SZA < 89°): ambiguous 3.9 um thermal/solar crossover masked cleanly!
     """
     h, w = btd_c.shape
     rgba = np.zeros((h, w, 4), dtype=np.uint8)
-    if is_daytime:
-        low_cloud = np.isfinite(btd_c) & np.isfinite(ir_c) & (ir_c > -15.0) & (btd_c <= -4.0)
-        if vis_albedo is not None and vis_albedo.shape == btd_c.shape:
-            low_cloud &= np.isfinite(vis_albedo) & (vis_albedo >= 0.30)
-        strength = np.clip((-btd_c[low_cloud] - 4.0) / 14.0, 0.0, 1.0) if np.any(low_cloud) else None
+    fin = np.isfinite(btd_c) & np.isfinite(ir_c)
+    if sza_grid is not None and sza_grid.shape == btd_c.shape:
+        day_px = sza_grid <= 85.0
+        night_px = sza_grid >= 89.0
     else:
-        low_cloud = np.isfinite(btd_c) & np.isfinite(ir_c) & (ir_c > -22.0) & (btd_c >= 1.5)
-        strength = np.clip((btd_c[low_cloud] - 1.5) / 6.5, 0.0, 1.0) if np.any(low_cloud) else None
-    if strength is not None and np.any(low_cloud):
+        day_px = np.full((h, w), is_daytime, dtype=bool)
+        night_px = ~day_px
+
+    if vis_albedo is not None and vis_albedo.shape == btd_c.shape:
+        day_low = day_px & fin & (ir_c > -15.0) & (btd_c <= -4.0) & np.isfinite(vis_albedo) & (vis_albedo >= 0.30)
+    else:
+        # Never paint daytime BTD <= -4°C without Band 2 visible albedo (avoids sunlit dry-soil false fog)
+        day_low = np.zeros((h, w), dtype=bool)
+    night_low = night_px & fin & (ir_c > -22.0) & (btd_c >= 1.5)
+    low_cloud = day_low | night_low
+    if np.any(low_cloud):
+        strength = np.where(
+            day_low,
+            np.clip((-btd_c - 4.0) / 14.0, 0.0, 1.0),
+            np.clip((btd_c - 1.5) / 6.5, 0.0, 1.0),
+        )[low_cloud]
         # Soft amber-gold -> vivid aqua-cyan for dense fog/stratus deck
         rgba[low_cloud, 0] = np.rint(245 - 165 * strength).astype(np.uint8)
         rgba[low_cloud, 1] = np.rint(210 + 25 * strength).astype(np.uint8)
@@ -590,25 +634,30 @@ def main() -> None:
     latest_c13 = c13_keys[-1]
     prev_c13 = c13_keys[-4] if len(c13_keys) >= 4 else (c13_keys[0] if len(c13_keys) >= 2 else None)
     latest_c07 = c07_keys[-1] if c07_keys else None
-    latest_fdcc = fdcc_keys[-1] if fdcc_keys else None
+    # Fetch last 3 consecutive ABI-L2-FDCC scans (~15 min) for multi-frame fire persistence filtering!
+    recent_fdcc_keys = fdcc_keys[-3:] if fdcc_keys else []
 
     scan_dt = _parse_scan_utc(latest_c13) or now_utc
     sun_elev = _solar_elevation_deg(34.80, -92.20, scan_dt)
     is_daytime = sun_elev >= 5.0
-    latest_c02 = c02_keys[-1] if (is_daytime and c02_keys) else None
+    # Fetch Band 2 whenever sun_elev >= 0.0° so eastern/western limbs (SZA <= 85°) near dawn/dusk have albedo gating
+    has_sunlit_limb = sun_elev >= 0.0
+    latest_c02 = c02_keys[-1] if (has_sunlit_limb and c02_keys) else None
 
-    # Filter GLM by exact scan timestamp relative to scan_dt (not raw list tail!)
-    # so S3 listing gaps or delayed files never skew the 5-min active vs prior-5-min lightning jump baseline.
+    # Schultz et al. (2009–2017) 14-minute (seven 2-minute bins) storm-object 2σ GLM Lightning Jump!
     glm_with_ts = [(dt, k) for k in glm_keys if (dt := _parse_scan_utc(k)) is not None]
     glm_anchor = max(scan_dt, glm_with_ts[-1][0]) if glm_with_ts else scan_dt
     t_5m = glm_anchor - timedelta(minutes=5)
     t_10m = glm_anchor - timedelta(minutes=10)
-    recent_glm_5m = [k for dt, k in glm_with_ts if t_5m < dt <= glm_anchor]
-    prior_glm_5m = [k for dt, k in glm_with_ts if t_10m < dt <= t_5m]
+    t_14m = glm_anchor - timedelta(minutes=14)
+    recent_glm_14m = [(dt, k) for dt, k in glm_with_ts if t_14m < dt <= glm_anchor]
+    recent_glm_5m = [k for dt, k in recent_glm_14m if dt > t_5m]
+    # Sample every 2nd file in the 5..14m history window so download stays fast (<2s);
+    # per-bin rates normalize strictly by actual decoded 20s file counts (`bin_files[b] / 3.0` min).
+    older_glm_5_14m = [(dt, k) for dt, k in recent_glm_14m if dt <= t_5m]
+    older_sample = older_glm_5_14m[::2] if len(older_glm_5_14m) > 12 else older_glm_5_14m
     if not recent_glm_5m and glm_keys:
-        recent_glm_10m = glm_keys[-30:] if len(glm_keys) >= 30 else glm_keys
-        recent_glm_5m = recent_glm_10m[-15:]
-        prior_glm_5m = recent_glm_10m[:-15]
+        recent_glm_5m = glm_keys[-15:]
 
     def _download(key: str | None) -> bytes | None:
         if not key:
@@ -620,25 +669,33 @@ def main() -> None:
         except Exception:
             return None
 
-    # Parallel download of ABI bands + FDCC + GLM files
-    with ThreadPoolExecutor(max_workers=12) as ex:
+    # Parallel download of ABI bands + 3 consecutive FDCC frames + GLM files
+    glm_fallback_unparseable = False
+    with ThreadPoolExecutor(max_workers=14) as ex:
         fut_c13 = ex.submit(_download, latest_c13)
         fut_c13_prev = ex.submit(_download, prev_c13)
         fut_c07 = ex.submit(_download, latest_c07)
         fut_c02 = ex.submit(_download, latest_c02)
-        fut_fdcc = ex.submit(_download, latest_fdcc)
-        futs_glm_cur = [ex.submit(_download, k) for k in recent_glm_5m]
-        # Sample up to 8 evenly spaced files from prior 5m and scale proportionally for speed
-        prior_sample = prior_glm_5m[::2] if len(prior_glm_5m) > 8 else prior_glm_5m
-        futs_glm_prev = [ex.submit(_download, k) for k in prior_sample]
+        futs_fdcc = [ex.submit(_download, k) for k in recent_fdcc_keys]
+        futs_glm_cur = [(dt_g, ex.submit(_download, k)) for dt_g, k in recent_glm_14m if dt_g > t_5m]
+        if not futs_glm_cur:
+            futs_glm_cur = []
+            for k in recent_glm_5m:
+                dt_k = _parse_scan_utc(k)
+                if dt_k is None:
+                    glm_fallback_unparseable = True
+                    futs_glm_cur.append((glm_anchor, ex.submit(_download, k)))
+                else:
+                    futs_glm_cur.append((dt_k, ex.submit(_download, k)))
+        futs_glm_old = [(dt_g, ex.submit(_download, k)) for dt_g, k in older_sample]
 
         raw_c13 = fut_c13.result()
         raw_c13_prev = fut_c13_prev.result()
         raw_c07 = fut_c07.result()
         raw_c02 = fut_c02.result()
-        raw_fdcc = fut_fdcc.result()
-        glm_cur_raws = [f.result() for f in futs_glm_cur]
-        glm_prev_raws = [f.result() for f in futs_glm_prev]
+        raw_fdcc_list = [f.result() for f in futs_fdcc]
+        glm_cur_items = [(dt_g, f.result()) for dt_g, f in futs_glm_cur]
+        glm_old_items = [(dt_g, f.result()) for dt_g, f in futs_glm_old]
 
     if not raw_c13:
         raise RuntimeError("Failed to download GOES-19 Band 13 file")
@@ -657,18 +714,18 @@ def main() -> None:
         ir_disp = sub13[rows_2k - r_min, cols_2k - c_min]
         ir_grid = sub13[qrows - r_min, qcols - c_min]
 
-    # Previous Band 13 (~15 min earlier) for rapid cloud-top cooling (Convective Initiation!)
+    # Previous Band 13 (~15 min earlier) on NATIVE 2-km ABI subgrid (Bedka et al. overshooting-top & CI!)
     ir_cooling_max_c = 0.0
     ci_pixel_pct = 0.0
     if raw_c13_prev:
         try:
             with netCDF4.Dataset("c13p.nc", memory=raw_c13_prev) as ds13p:
                 sub13p = np.ma.filled(ds13p.variables["CMI"][r_min:r_max, c_min:c_max], np.nan).astype(np.float32) - 273.15
-                ir_prev_grid = sub13p[qrows - r_min, qcols - c_min]
-                # Positive cooling = prev - now when current top is <= -10°C
-                cooling = np.where((ir_grid <= -10.0) & np.isfinite(ir_prev_grid), ir_prev_grid - ir_grid, 0.0)
-                ir_cooling_max_c = float(np.nanmax(cooling)) if cooling.size else 0.0
-                ci_pixel_pct = float(np.mean(cooling >= 8.0) * 100.0)
+                if sub13p.shape == sub13.shape:
+                    # Native 2-km convective cooling rate (catches isolated 2-4 km towers missed by 32x32 subsample!)
+                    cooling_2k = np.where((sub13 <= -10.0) & np.isfinite(sub13p), sub13p - sub13, 0.0)
+                    ir_cooling_max_c = float(np.nanpercentile(cooling_2k, 99.8)) if cooling_2k.size else 0.0
+                    ci_pixel_pct = float(np.mean(cooling_2k >= 8.0) * 100.0)
         except Exception:
             pass
 
@@ -677,7 +734,7 @@ def main() -> None:
     vis_img_name = None
     vis_albedo_disp: np.ndarray | None = None
     vis_albedo_grid = np.full((GRID_N, GRID_N), -1.0, dtype=np.float32)
-    if raw_c02 and is_daytime:
+    if raw_c02 and has_sunlit_limb:
         try:
             with netCDF4.Dataset("c02.nc", memory=raw_c02) as ds02:
                 rows_05, cols_05 = _build_or_load_lut(out_dir, ds02, "05km", DISP_H, DISP_W)
@@ -688,8 +745,9 @@ def main() -> None:
                 c1_v = int(max(cols_05.max(), qcols_05.max())) + 1
                 sub02 = np.ma.filled(ds02.variables["CMI"][r0_v:r1_v, c0_v:c1_v], np.nan).astype(np.float32)
                 vis_disp = sub02[rows_05 - r0_v, cols_05 - c0_v]
-                vis_img_name = f"goes_vis_{stamp}.png"
-                _render_vis_png(vis_disp, sun_elev, img_dir / vis_img_name)
+                if is_daytime:
+                    vis_img_name = f"goes_vis_{stamp}.png"
+                    _render_vis_png(vis_disp, sun_elev, img_dir / vis_img_name)
 
                 cos_z = max(math.sin(math.radians(sun_elev)), 0.18)
                 vis_albedo_disp = np.clip(vis_disp / cos_z, 0.0, 1.15).astype(np.float32)
@@ -700,7 +758,13 @@ def main() -> None:
             vis_img_name = None
             vis_albedo_disp = None
 
-    # 4. Decode Band 7 SWIR (2 km) -> Fog & Low-Stratus BTD = T13 - T7
+    # 4. Decode Band 7 SWIR (2 km) -> Per-pixel SZA Fog & Low-Stratus BTD = T13 - T7
+    my_n_d, my_s_d = _mercator_y(DISP_NORTH), _mercator_y(DISP_SOUTH)
+    disp_lats_1d = np.rad2deg(2.0 * np.arctan(np.exp(np.linspace(my_n_d, my_s_d, DISP_H, dtype=np.float64))) - math.pi / 2.0)
+    disp_lons_1d = np.linspace(DISP_WEST, DISP_EAST, DISP_W, dtype=np.float64)
+    disp_lat2d, disp_lon2d = np.meshgrid(disp_lats_1d, disp_lons_1d, indexing="ij")
+    sza_disp = _solar_zenith_grid_deg(disp_lat2d, disp_lon2d, scan_dt)
+
     btd_disp = np.full_like(ir_disp, np.nan)
     btd_grid = np.full_like(ir_grid, np.nan)
     fog_img_name = None
@@ -719,6 +783,7 @@ def main() -> None:
                     img_dir / fog_img_name,
                     is_daytime=is_daytime,
                     vis_albedo=vis_albedo_disp,
+                    sza_grid=sza_disp,
                 )
         except Exception:
             fog_img_name = None
@@ -727,61 +792,123 @@ def main() -> None:
     ir_img_name = f"goes_ir_{stamp}.png"
     _render_ir_png(ir_disp, img_dir / ir_img_name)
 
-    # 5. Decode GLM-L2-LCFA real-time Total Lightning inside Arkansas + 50-mile domain
+    # 5. Decode GLM-L2-LCFA real-time Total Lightning + Schultz et al. (2009–2017) Storm-Object 2σ Jump!
+    # Bin flashes into 7 two-minute windows (bin 0 = t-14..t-12m ... bin 6 = t-2..t0m) per ~0.25° storm cell!
     lightning_points: list[dict] = []
     cur_flashes_total = 0
-    for idx, raw_g in enumerate(glm_cur_raws):
+    prior_flashes_sampled = 0
+    valid_prior_files = 0
+    # cell_key -> [7 two-minute bin raw flash counts]; bin_files -> actual decoded 20s GLM files per bin
+    cell_bins: dict[tuple[int, int], list[float]] = {}
+    bin_files: list[int] = [0] * 7
+
+    def _bin_idx(dt_g: datetime) -> int:
+        age_min_f = max(0.0, (glm_anchor - dt_g).total_seconds() / 60.0)
+        b = 6 - int(age_min_f // 2.0)
+        return max(0, min(6, b))
+
+    for idx, (dt_g, raw_g) in enumerate(glm_cur_items):
         if not raw_g:
             continue
-        age_min = round((len(glm_cur_raws) - 1 - idx) * (20.0 / 60.0), 1)
+        age_min = round(max(0.0, (glm_anchor - dt_g).total_seconds() / 60.0), 1)
+        b_i = _bin_idx(dt_g)
         try:
             with netCDF4.Dataset("glm.nc", memory=raw_g) as dsg:
                 fl_lat = np.ma.filled(dsg.variables["flash_lat"][:], np.nan).astype(np.float32)
                 fl_lon = np.ma.filled(dsg.variables["flash_lon"][:], np.nan).astype(np.float32)
                 fl_en = np.ma.filled(dsg.variables["flash_energy"][:], 0.0).astype(np.float64) if "flash_energy" in dsg.variables else np.zeros_like(fl_lat, dtype=np.float64)
+                bin_files[b_i] += 1
                 mask = np.isfinite(fl_lat) & np.isfinite(fl_lon) & (fl_lat >= DOM_SOUTH) & (fl_lat <= DOM_NORTH) & (fl_lon >= DOM_WEST) & (fl_lon <= DOM_EAST)
                 idxs = np.nonzero(mask)[0]
                 cur_flashes_total += int(len(idxs))
                 for i in idxs:
+                    la_f, lo_f = float(fl_lat[i]), float(fl_lon[i])
+                    ck = (int(round(la_f * 4.0)), int(round(lo_f * 4.0)))
+                    cb = cell_bins.setdefault(ck, [0.0] * 7)
+                    cb[b_i] += 1.0
                     en_val = float(fl_en[i]) * 1e15
                     lightning_points.append({
-                        "lat": round(float(fl_lat[i]), 4),
-                        "lon": round(float(fl_lon[i]), 4),
+                        "lat": round(la_f, 4),
+                        "lon": round(lo_f, 4),
                         "energy_fj": round(en_val, 1) if math.isfinite(en_val) else 0.0,
                         "age_min": age_min,
                     })
         except Exception:
             continue
 
-    # Prior 5-min GLM count (scaled if sampled) for lightning-jump detection
-    prior_flashes_sampled = 0
-    valid_prior_files = 0
-    for raw_g in glm_prev_raws:
+    for dt_g, raw_g in glm_old_items:
         if not raw_g:
             continue
+        b_i = _bin_idx(dt_g)
+        in_prior_5m = dt_g > t_10m
         try:
             with netCDF4.Dataset("glmp.nc", memory=raw_g) as dsg:
-                fl_lat = np.asarray(dsg.variables["flash_lat"][:], dtype=np.float32)
-                fl_lon = np.asarray(dsg.variables["flash_lon"][:], dtype=np.float32)
-                mask = (fl_lat >= DOM_SOUTH) & (fl_lat <= DOM_NORTH) & (fl_lon >= DOM_WEST) & (fl_lon <= DOM_EAST)
-                prior_flashes_sampled += int(np.sum(mask))
-                valid_prior_files += 1
+                fl_lat = np.ma.filled(dsg.variables["flash_lat"][:], np.nan).astype(np.float32)
+                fl_lon = np.ma.filled(dsg.variables["flash_lon"][:], np.nan).astype(np.float32)
+                bin_files[b_i] += 1
+                mask = np.isfinite(fl_lat) & np.isfinite(fl_lon) & (fl_lat >= DOM_SOUTH) & (fl_lat <= DOM_NORTH) & (fl_lon >= DOM_WEST) & (fl_lon <= DOM_EAST)
+                idxs = np.nonzero(mask)[0]
+                if in_prior_5m:
+                    prior_flashes_sampled += int(len(idxs))
+                    valid_prior_files += 1
+                for i in idxs:
+                    la_f, lo_f = float(fl_lat[i]), float(fl_lon[i])
+                    ck = (int(round(la_f * 4.0)), int(round(lo_f * 4.0)))
+                    cb = cell_bins.setdefault(ck, [0.0] * 7)
+                    cb[b_i] += 1.0
         except Exception:
             continue
 
     prior_flashes_est = int(round(prior_flashes_sampled * (15.0 / max(valid_prior_files, 1)))) if valid_prior_files > 0 else 0
-    lightning_jump = cur_flashes_total >= 15 and cur_flashes_total >= max(prior_flashes_est * 2, prior_flashes_est + 12)
+
+    # Schultz et al. (2009–2017) 2σ storm-object DFRDT algorithm:
+    # Normalize each bin strictly by actual decoded 20s file duration (`bin_files[b] / 3.0` min),
+    # require complete 7-bin history (`bin_files[6] >= 3` and `bin_files[0..5] >= 1`), and use
+    # unbiased sample variance (ddof=1 -> /4.0) across the 5 prior DFRDTs.
+    lightning_jump_cells: list[dict] = []
+    if not glm_fallback_unparseable and bin_files[6] >= 3 and all(bin_files[b] >= 1 for b in range(6)):
+        bin_dur_min = [bf / 3.0 for bf in bin_files]
+        for (ck_lat, ck_lon), counts in cell_bins.items():
+            rates = [counts[b] / bin_dur_min[b] for b in range(7)]  # unbiased flashes/min
+            rate_now = rates[6]
+            if rate_now < 10.0:
+                continue
+            dfrdts = [rates[j + 1] - rates[j] for j in range(6)]  # 5 prior diffs + dfrdts[5] = current jump
+            cur_dfrdt = dfrdts[5]
+            prior_diffs = dfrdts[:5]
+            mu = sum(prior_diffs) / 5.0
+            var = sum((x - mu) ** 2 for x in prior_diffs) / 4.0  # ddof=1 unbiased sample variance
+            sigma = math.sqrt(var)
+            # Schultz floor sigma >= 1.5 fl/min/2min so steady 0->10 doesn't divide by 0
+            sigma_eff = max(sigma, 1.5)
+            if cur_dfrdt >= 2.0 * sigma_eff and cur_dfrdt >= 4.0:
+                la_c, lo_c = ck_lat / 4.0, ck_lon / 4.0
+                lightning_jump_cells.append({
+                    "lat": round(la_c, 3),
+                    "lon": round(lo_c, 3),
+                    "rate_fpm": round(rate_now, 1),
+                    "sigma": round(cur_dfrdt / sigma_eff, 1),
+                    "nearest_hub": _nearest_hub(la_c, lo_c),
+                })
+    lightning_jump_cells.sort(key=lambda c: c["sigma"], reverse=True)
+    lightning_jump = len(lightning_jump_cells) > 0
 
     # Cap frontend lightning markers cleanly at 350 newest flashes so Leaflet stays 60fps during outbreaks
     if len(lightning_points) > 350:
         lightning_points.sort(key=lambda p: p["age_min"])
         lightning_points = lightning_points[:350]
 
-    # 6. Decode ABI-L2-FDCC Active Fire Hotspots inside Arkansas + 50-mile domain
-    fire_hotspots: list[dict] = []
-    if raw_fdcc:
+    # 6. Decode ABI-L2-FDCC Active Fire Hotspots with Multi-Frame Persistence Filter (suppresses single-frame false alarms!)
+    # High-confidence Processed/Saturated fire codes (10, 11, 30, 31) pass immediately; medium codes (13, 14, 33, 34)
+    # require >= 2 detections across the last 3 consecutive scans (~15 min) within ~4 km (~0.04°)!
+    HIGH_CONF_FIRE_CODES = {10, 11, 30, 31}
+    frame_fire_lists: list[list[dict]] = []
+    for f_idx, raw_fd in enumerate(raw_fdcc_list):
+        if not raw_fd:
+            continue
+        pts_frame: list[dict] = []
         try:
-            with netCDF4.Dataset("fdcc.nc", memory=raw_fdcc) as dsf:
+            with netCDF4.Dataset(f"fdcc_{f_idx}.nc", memory=raw_fd) as dsf:
                 mask_sub = np.ma.filled(dsf.variables["Mask"][r_min:r_max, c_min:c_max], 0).astype(np.int32)
                 valid_codes = np.isin(mask_sub, list(FIRE_MASK_LABELS.keys()))
                 fy, fx = np.nonzero(valid_codes)
@@ -794,7 +921,6 @@ def main() -> None:
                     flats, flons = _abi_xy_to_latlon(px_x, px_y, proj)
                     pow_sub = np.ma.filled(dsf.variables["Power"][r_min:r_max, c_min:c_max], np.nan).astype(np.float32)
                     tmp_sub = np.ma.filled(dsf.variables["Temp"][r_min:r_max, c_min:c_max], np.nan).astype(np.float32)
-
                     for k in range(len(fy)):
                         la, lo = float(flats[k]), float(flons[k])
                         if not (DOM_SOUTH <= la <= DOM_NORTH and DOM_WEST <= lo <= DOM_EAST):
@@ -803,7 +929,7 @@ def main() -> None:
                         frp = float(pow_sub[fy[k], fx[k]])
                         tk = float(tmp_sub[fy[k], fx[k]])
                         tf = (tk - 273.15) * 9.0 / 5.0 + 32.0 if math.isfinite(tk) and tk > 250.0 else None
-                        fire_hotspots.append({
+                        pts_frame.append({
                             "lat": round(la, 4),
                             "lon": round(lo, 4),
                             "frp_mw": round(frp, 1) if math.isfinite(frp) else None,
@@ -812,43 +938,73 @@ def main() -> None:
                             "mask_code": code,
                             "nearest_hub": _nearest_hub(la, lo),
                         })
-                    # Sort strongest Fire Radiative Power first, cap at 80
-                    fire_hotspots.sort(key=lambda h: h["frp_mw"] if h["frp_mw"] is not None else 0.0, reverse=True)
-                    fire_hotspots = fire_hotspots[:80]
+            frame_fire_lists.append(pts_frame)
         except Exception:
             pass
 
-    # 7. Compute Arkansas 32x32 cloud-fraction grid & summary stats (daytime vs nighttime BTD physics!)
+    fire_hotspots: list[dict] = []
+    if frame_fire_lists:
+        latest_fires = frame_fire_lists[-1]
+        prior_frames = frame_fire_lists[:-1]
+        for h in latest_fires:
+            if h["mask_code"] in HIGH_CONF_FIRE_CODES or not prior_frames:
+                h["persistent_frames"] = 1 + sum(
+                    1 for pf in prior_frames
+                    if any(abs(p["lat"] - h["lat"]) <= 0.045 and abs(p["lon"] - h["lon"]) <= 0.055 for p in pf)
+                )
+                fire_hotspots.append(h)
+            else:
+                hits_prior = sum(
+                    1 for pf in prior_frames
+                    if any(abs(p["lat"] - h["lat"]) <= 0.045 and abs(p["lon"] - h["lon"]) <= 0.055 for p in pf)
+                )
+                if hits_prior >= 1:
+                    h["persistent_frames"] = 1 + hits_prior
+                    fire_hotspots.append(h)
+        fire_hotspots.sort(key=lambda h: h["frp_mw"] if h["frp_mw"] is not None else 0.0, reverse=True)
+        fire_hotspots = fire_hotspots[:80]
+
+    # 7. Compute Arkansas 32x32 cloud-fraction grid & summary stats (per-pixel SZA daytime vs nighttime BTD physics!)
     # Reference IR cloud threshold against the domain's warm clear-ground 85th percentile (capped -2..+12°C)
     # so cold 15°F winter clear ground is NOT misclassified as 41% overcast!
     valid_ir = ir_grid[np.isfinite(ir_grid)]
     clear_ground_ref = float(np.clip(np.percentile(valid_ir, 85) - 6.0, -4.0, 8.0)) if valid_ir.size else 5.0
     ir_cloud = np.clip((clear_ground_ref - np.nan_to_num(ir_grid, nan=15.0)) / 35.0, 0.0, 1.0) * 100.0
-    has_vis_grid = is_daytime and bool(np.any(vis_albedo_grid >= 0.0))
-    if is_daytime:
-        fog_mask = np.isfinite(btd_grid) & (btd_grid <= -4.0) & (ir_grid > -15.0)
-        if has_vis_grid:
-            fog_mask &= np.isfinite(vis_albedo_grid) & (vis_albedo_grid >= 0.30)
-        fog_cloud = np.where(fog_mask, np.clip((-btd_grid - 4.0) / 12.0, 0.0, 1.0) * 95.0, 0.0)
-    else:
-        fog_mask = np.isfinite(btd_grid) & (btd_grid >= 1.5) & (ir_grid > -22.0)
-        fog_cloud = np.where(fog_mask, np.clip((btd_grid - 1.5) / 5.0, 0.0, 1.0) * 95.0, 0.0)
+    lats_32 = np.linspace(DOM_NORTH, DOM_SOUTH, GRID_N, dtype=np.float64)
+    lons_32 = np.linspace(DOM_WEST, DOM_EAST, GRID_N, dtype=np.float64)
+    lat32_2d, lon32_2d = np.meshgrid(lats_32, lons_32, indexing="ij")
+    sza_grid_32 = _solar_zenith_grid_deg(lat32_2d, lon32_2d, scan_dt)
+    day_32 = sza_grid_32 <= 85.0
+    night_32 = sza_grid_32 >= 89.0
+    has_vis_grid = has_sunlit_limb and bool(np.any(vis_albedo_grid >= 0.0))
+
     if has_vis_grid:
-        vis_cloud = np.clip((vis_albedo_grid - 0.16) / 0.44, 0.0, 1.0) * 100.0
+        day_fog_32 = day_32 & np.isfinite(btd_grid) & (btd_grid <= -4.0) & (ir_grid > -15.0) & np.isfinite(vis_albedo_grid) & (vis_albedo_grid >= 0.30)
+    else:
+        day_fog_32 = np.zeros((GRID_N, GRID_N), dtype=bool)
+    night_fog_32 = night_32 & np.isfinite(btd_grid) & (btd_grid >= 1.5) & (ir_grid > -22.0)
+    fog_cloud = np.where(
+        day_fog_32,
+        np.clip((-btd_grid - 4.0) / 12.0, 0.0, 1.0) * 95.0,
+        np.where(night_fog_32, np.clip((btd_grid - 1.5) / 5.0, 0.0, 1.0) * 95.0, 0.0),
+    )
+    if has_vis_grid:
+        vis_cloud = np.where(day_32, np.clip((vis_albedo_grid - 0.16) / 0.44, 0.0, 1.0) * 100.0, 0.0)
         cloud_grid = np.fmax(vis_cloud, np.fmax(ir_cloud, fog_cloud))
     else:
         cloud_grid = np.fmax(ir_cloud, fog_cloud)
 
-    min_ir_c = float(np.nanmin(ir_grid)) if np.any(np.isfinite(ir_grid)) else 15.0
-    cold_top_pct = float(np.mean(np.isfinite(ir_grid) & (ir_grid <= -35.0)) * 100.0)
-    overshoot_pct = float(np.mean(np.isfinite(ir_grid) & (ir_grid <= -60.0)) * 100.0)
-    if is_daytime:
-        day_fog_stat_mask = np.isfinite(btd_grid) & (btd_grid <= -4.5) & (ir_grid > -15.0)
-        if has_vis_grid:
-            day_fog_stat_mask &= np.isfinite(vis_albedo_grid) & (vis_albedo_grid >= 0.30)
-        fog_stratus_pct = float(np.mean(day_fog_stat_mask) * 100.0)
-    else:
-        fog_stratus_pct = float(np.mean(np.isfinite(btd_grid) & (btd_grid >= 2.0) & (ir_grid > -22.0)) * 100.0)
+    # Compute coldest cloud top & Bedka overshooting tops on NATIVE 2-km sub13 (never misses narrow 2-4 km supercell OTs!)
+    min_ir_c = float(np.nanmin(sub13)) if np.any(np.isfinite(sub13)) else 15.0
+    cold_top_pct = float(np.mean(np.isfinite(sub13) & (sub13 <= -35.0)) * 100.0)
+    overshoot_pct = float(np.mean(np.isfinite(sub13) & (sub13 <= -60.0)) * 100.0)
+    day_fog_stat = (
+        day_32 & np.isfinite(btd_grid) & (btd_grid <= -4.5) & (ir_grid > -15.0) & np.isfinite(vis_albedo_grid) & (vis_albedo_grid >= 0.30)
+        if has_vis_grid
+        else np.zeros((GRID_N, GRID_N), dtype=bool)
+    )
+    night_fog_stat = night_32 & np.isfinite(btd_grid) & (btd_grid >= 2.0) & (ir_grid > -22.0)
+    fog_stratus_pct = float(np.mean(day_fog_stat | night_fog_stat) * 100.0)
     sw_mean = float(np.nanmean(cloud_grid)) if np.any(np.isfinite(cloud_grid)) else 0.0
     statewide_cloud_pct = sw_mean if math.isfinite(sw_mean) else 0.0
 
@@ -925,7 +1081,7 @@ def main() -> None:
                 k07_dl = _match_nearest_key(h_dt, c07_indexed)
                 if k07_dl:
                     keys_to_fetch.add(k07_dl)
-            if h_day and (not vis_exists or not fog_exists):
+            if (h_day and not vis_exists) or (h_elev >= 0.0 and not fog_exists):
                 k02_dl = _match_nearest_key(h_dt, c02_indexed)
                 if k02_dl:
                     keys_to_fetch.add(k02_dl)
@@ -992,7 +1148,7 @@ def main() -> None:
 
         h_vis_albedo = None
         raw_h02 = fetched_blobs.get(sp["k02_dl"]) if sp["k02_dl"] else None
-        if h_day and (not vis_exists or not fog_exists) and raw_h02:
+        if sp["elev"] >= 0.0 and ((h_day and not vis_exists) or not fog_exists) and raw_h02:
             try:
                 with netCDF4.Dataset("h02.nc", memory=raw_h02) as ds02h:
                     if rows_05_cached is None or cols_05_cached is None:
@@ -1001,7 +1157,7 @@ def main() -> None:
                     c0_v, c1_v = int(cols_05_cached.min()), int(cols_05_cached.max()) + 1
                     sub02h = np.ma.filled(ds02h.variables["CMI"][r0_v:r1_v, c0_v:c1_v], np.nan).astype(np.float32)
                     h_vis_disp = sub02h[rows_05_cached - r0_v, cols_05_cached - c0_v]
-                    if not vis_exists:
+                    if h_day and not vis_exists:
                         _render_vis_png(h_vis_disp, sp["elev"], img_dir / sp["vis_name"])
                         vis_exists = True
                     h_cos_z = max(math.sin(math.radians(sp["elev"])), 0.18)
@@ -1015,7 +1171,15 @@ def main() -> None:
                 with netCDF4.Dataset("h07.nc", memory=raw_h07) as ds07h:
                     sub07h = np.ma.filled(ds07h.variables["CMI"][r_min:r_max, c_min:c_max], np.nan).astype(np.float32) - 273.15
                     h_t07 = sub07h[rows_2k - r_min, cols_2k - c_min]
-                    _render_fog_png(h_ir_disp - h_t07, h_ir_disp, img_dir / sp["fog_name"], is_daytime=h_day, vis_albedo=h_vis_albedo)
+                    h_sza = _solar_zenith_grid_deg(disp_lat2d, disp_lon2d, h_dt)
+                    _render_fog_png(
+                        h_ir_disp - h_t07,
+                        h_ir_disp,
+                        img_dir / sp["fog_name"],
+                        is_daytime=h_day,
+                        vis_albedo=h_vis_albedo,
+                        sza_grid=h_sza,
+                    )
                     fog_exists = True
             except Exception:
                 pass
@@ -1072,6 +1236,7 @@ def main() -> None:
             "glm_flashes_5m": cur_flashes_total,
             "glm_flashes_prior_5m": prior_flashes_est,
             "lightning_jump": lightning_jump,
+            "lightning_jump_cells": lightning_jump_cells[:6],
             "fire_hotspot_count": len(fire_hotspots),
         },
         "lightning_points": lightning_points,

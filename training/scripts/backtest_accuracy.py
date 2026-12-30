@@ -220,11 +220,12 @@ def benchmark_live_sqlite_replay(dem: OfflineDem, v4: dict) -> dict:
         """
         SELECT vf.station_id, vf.target_date, vf.lead_days, vf.provider,
                vf.high_f, vf.low_f, vf.precip_prob_pct, vf.precip_in,
+               vf.cloud_cover_pct, vf.rh_mean_pct, vf.wind_mean_mph, vf.dewpoint_mean_f,
                vo.actual_high_f, vo.actual_low_f, vo.actual_precip_in
         FROM verification_forecasts vf
         JOIN verification_observations vo
           ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
-        WHERE vf.lead_days <= 3
+        WHERE vf.lead_days BETWEEN 1 AND 3
           AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
         ORDER BY vf.target_date ASC
         """,
@@ -382,14 +383,20 @@ def benchmark_live_sqlite_replay(dem: OfflineDem, v4: dict) -> dict:
             nbm_lo = float(nbm_r["low_f"]) if nbm_r is not None else ens_lo_raw
             gfs_hi = float(gfs_r["high_f"]) if gfs_r is not None else ens_hi_raw
             gfs_lo = float(gfs_r["low_f"]) if gfs_r is not None else ens_lo_raw
-            diff_hi = max(-3.5, min(3.5, nbm_hi - gfs_hi))
-            diff_lo = max(-3.0, min(3.0, nbm_lo - gfs_lo))
+            # D-05 FIX: Match live ensemble.rs ±22°F clip and read real persisted sky/moisture/wind predictors!
+            diff_hi = max(-22.0, min(22.0, nbm_hi - gfs_hi))
+            diff_lo = max(-22.0, min(22.0, nbm_lo - gfs_lo))
             pop = float(nbm_r["precip_prob_pct"]) if (nbm_r is not None and nbm_r["precip_prob_pct"] >= 0) else 10.0
             pcp = float(nbm_r["precip_in"]) if nbm_r is not None else 0.0
-            cloud = 80.0 if pop >= 55 or pcp >= 0.1 else (45.0 if pop >= 25 else 20.0)
-            rh = 75.0 if pop >= 55 else 58.0
-            dew = 0.5 * (ens_hi_raw + ens_lo_raw) - ((100.0 - rh) / 5.0) * 1.8
-            wind = 8.0 if pop >= 45 else 6.0
+            h_meta = m_map.get("heeler_ai")
+            def _opt_col(row_obj, col_name, fallback_val):
+                if row_obj is not None and col_name in row_obj and pd.notna(row_obj[col_name]):
+                    return float(row_obj[col_name])
+                return fallback_val
+            cloud = _opt_col(h_meta, "cloud_cover_pct", 80.0 if pop >= 55 or pcp >= 0.1 else (45.0 if pop >= 25 else 20.0))
+            rh = _opt_col(h_meta, "rh_mean_pct", 75.0 if pop >= 55 else 58.0)
+            dew = _opt_col(h_meta, "dewpoint_mean_f", 0.5 * (ens_hi_raw + ens_lo_raw) - ((100.0 - rh) / 5.0) * 1.8)
+            wind = _opt_col(h_meta, "wind_mean_mph", 8.0 if pop >= 45 else 6.0)
             lat, lon = HUB_COORDS.get(stn, (34.7465, -92.2896))
             elev_ft = dem.elevation_ft(lat, lon)
             cdi_ft = dem.cold_drainage_index_ft(lat, lon)

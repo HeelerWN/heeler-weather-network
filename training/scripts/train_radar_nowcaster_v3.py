@@ -249,9 +249,9 @@ def train_one_member(
                 if mode == "grad_sharp":
                     loss = loss + 0.35 * spatial_grad_loss(p, y)
                 elif mode == "severe_ci":
-                    # Extra focus on severe cores >=35 dBZ & convective initiation pixels
+                    # C-03 FIX: Check >=45 dBZ BEFORE >=35 dBZ (previously >=35 shadowed >=45 making 4.0 unreachable!)
                     t_dbz = y * DBZ_MAX
-                    sev_w = torch.where(t_dbz >= 35.0, 2.5, torch.where(t_dbz >= 45.0, 4.0, 0.0))
+                    sev_w = torch.where(t_dbz >= 45.0, 4.0, torch.where(t_dbz >= 35.0, 2.5, 0.0))
                     loss = loss + 0.25 * (sev_w * torch.abs(p - y)).mean() + 0.20 * spatial_grad_loss(p, y)
                 elif mode == "fss_smooth":
                     loss = loss + 0.30 * multiscale_fss_loss(p, y)

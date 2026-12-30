@@ -1648,14 +1648,37 @@ pub fn merge_domain_station_mesh_with_carryover(
     let faa_count = combined.len();
     let faa_anchor_snapshot = combined.clone();
 
-    // Enforce full 6-gate automated meteorological QC (including solar-angle sun-bake, dewpoint & RTMA double-lock!)
+    // Compute live measured Arkansas lapse rate from FAA anchors so elevation normalization
+    // inside Gate 3 adapts cleanly to both valley inversions and steep afternoon mixing!
+    let live_lapse_f_kft = {
+        let mut stn_topos = std::collections::HashMap::with_capacity(faa_anchor_snapshot.len());
+        for st in &faa_anchor_snapshot {
+            if let Some(tp) = crate::services::topo::lookup_point_topo("data", st.lat, st.lon) {
+                stn_topos.insert(st.station_id.clone(), tp);
+            }
+        }
+        crate::services::topo::compute_live_topo_regime(&faa_anchor_snapshot, &stn_topos)
+            .map(|r| r.lapse_f_per_1000ft)
+    };
+
+    // Enforce full 6-gate automated meteorological QC (including solar-angle sun-bake, dewpoint,
+    // live lapse-rate elevation normalization, CrowdQC+ m3 temporal persistence & RTMA double-lock!)
     // on EVERY ARDOT RWIS highway probe against the intact FAA anchor mesh.
     let mut rwis_passed = 0usize;
     let mut rwis_rejected = 0usize;
     for rw in rwis_by_id.into_values() {
         let rtma_local_t =
             crate::services::ar_rasters::sample_rtma_point("", rw.lat, rw.lon).map(|(t, _)| t);
-        if qc_validate_citizen_obs_reason(&rw, &faa_anchor_snapshot, rtma_local_t, now_ts).is_ok() {
+        if qc_validate_citizen_obs_with_regime(
+            &rw,
+            &faa_anchor_snapshot,
+            rtma_local_t,
+            now_ts,
+            live_lapse_f_kft,
+            true,
+        )
+        .is_ok()
+        {
             combined.push(rw);
             rwis_passed += 1;
         } else {
@@ -2044,11 +2067,169 @@ pub async fn fetch_uscrn_batesville_obs(
 
 /// Strict 6-gate automated meteorological Quality Control for citizen weather stations (CWOP/PWS),
 /// returning `Ok(())` when vetted or `Err(reason)` naming the exact QC gate that rejected the station.
+/// In-memory CrowdQC+ (m3/m4) temporal quality state per citizen/RWIS station:
+/// detects sudden unphysical step spikes (`|ΔT| > 12°F` within 20 min), frozen/stuck thermistors
+/// (identical `T` and `Td` unchanged across `> 6h` of advancing timestamps), and persistent
+/// systematic warm/cold bias (`>= 4` consecutive obs cycles with `|T - FAA| >= 4.0°F` of same sign).
+#[derive(Debug, Clone)]
+struct PwsTemporalState {
+    last_obs_ts: i64,
+    last_temp_f: f64,
+    last_dewp_f: f64,
+    stuck_since_ts: i64,
+    bias_streak: i8, // positive = warm bias streak, negative = cold bias streak
+    clean_recovery_streak: u8,
+    quarantine_until_ts: i64,
+    last_rejected_obs_ts: i64,
+    last_rejected_reason: Option<&'static str>,
+}
+
+fn check_and_update_pws_temporal_qc(
+    station_id: &str,
+    obs_ts: i64,
+    temp_f: f64,
+    dewp_f: f64,
+    temp_diff_vs_faa: f64,
+    now_ts: i64,
+) -> std::result::Result<(), &'static str> {
+    static PWS_STATE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, PwsTemporalState>>,
+    > = std::sync::OnceLock::new();
+    let lock = PWS_STATE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let Ok(mut map) = lock.lock() else {
+        return Ok(());
+    };
+    if map.len() > 1024 {
+        map.retain(|_, st| now_ts - st.last_obs_ts < 86400);
+    }
+
+    let entry = map
+        .entry(station_id.to_string())
+        .or_insert_with(|| PwsTemporalState {
+            last_obs_ts: obs_ts,
+            last_temp_f: temp_f,
+            last_dewp_f: dewp_f,
+            stuck_since_ts: obs_ts,
+            bias_streak: 0,
+            clean_recovery_streak: 0,
+            quarantine_until_ts: 0,
+            last_rejected_obs_ts: -1,
+            last_rejected_reason: None,
+        });
+
+    // If we already rejected this exact report timestamp, return the cached rejection immediately
+    // (prevents repeat calls seconds later from bypassing spike or stuck-sensor rejections!)
+    if obs_ts == entry.last_rejected_obs_ts {
+        if let Some(reason) = entry.last_rejected_reason {
+            return Err(reason);
+        }
+    }
+
+    // Once a 3-hour quarantine expires, clear the old bias streak so legal post-quarantine readings
+    // in (2.5, 4.0)°F do not trigger an infinite immediate re-quarantine loop!
+    if entry.quarantine_until_ts > 0 && entry.quarantine_until_ts <= now_ts {
+        entry.quarantine_until_ts = 0;
+        entry.clean_recovery_streak = 0;
+        entry.bias_streak = 0;
+        entry.last_rejected_reason = None;
+    }
+
+    if entry.quarantine_until_ts > now_ts {
+        // Require 2 advancing non-stuck clean reports (|bias| < 2.2°F) to exit quarantine early
+        if obs_ts > entry.last_obs_ts {
+            let dtemp = (temp_f - entry.last_temp_f).abs();
+            let ddewp = (dewp_f - entry.last_dewp_f).abs();
+            let is_stuck = dtemp < 0.05 && ddewp < 0.05 && (obs_ts - entry.stuck_since_ts > 6 * 3600);
+            if dtemp >= 0.05 || ddewp >= 0.05 {
+                entry.stuck_since_ts = obs_ts;
+            }
+            entry.last_obs_ts = obs_ts;
+            entry.last_temp_f = temp_f;
+            entry.last_dewp_f = dewp_f;
+            if !is_stuck && temp_diff_vs_faa.abs() < 2.2 {
+                entry.clean_recovery_streak = entry.clean_recovery_streak.saturating_add(1);
+                if entry.clean_recovery_streak >= 2 {
+                    entry.bias_streak = 0;
+                    entry.clean_recovery_streak = 0;
+                    entry.quarantine_until_ts = 0;
+                    entry.last_rejected_reason = None;
+                    return Ok(());
+                }
+            } else {
+                entry.clean_recovery_streak = 0;
+            }
+        }
+        entry.last_rejected_obs_ts = obs_ts;
+        entry.last_rejected_reason = Some("Gate 3b: Persistent-bias quarantine (CrowdQC+ m3)");
+        return Err("Gate 3b: Persistent-bias quarantine (CrowdQC+ m3)");
+    }
+
+    if obs_ts > entry.last_obs_ts {
+        let dt_secs = obs_ts - entry.last_obs_ts;
+        let dtemp = (temp_f - entry.last_temp_f).abs();
+        let ddewp = (dewp_f - entry.last_dewp_f).abs();
+
+        // Step-change spike guard: >12°F jump inside 20 minutes is physically implausible for PWS/RWIS.
+        // Do NOT overwrite last_temp_f/last_dewp_f with the glitch spike so the legitimate recovery reading passes!
+        if dt_secs <= 1200 && dtemp > 12.0 {
+            entry.last_rejected_obs_ts = obs_ts;
+            entry.last_rejected_reason = Some("Gate 2b: Step-change spike (>12°F/20m)");
+            return Err("Gate 2b: Step-change spike (>12°F/20m)");
+        }
+
+        // Stuck-sensor persistence guard: identical T & Td for >6 hours across advancing reports
+        if dtemp < 0.05 && ddewp < 0.05 {
+            if obs_ts - entry.stuck_since_ts > 6 * 3600 {
+                entry.last_obs_ts = obs_ts;
+                entry.last_rejected_obs_ts = obs_ts;
+                entry.last_rejected_reason = Some("Gate 2b: Stuck/frozen sensor (>6h)");
+                return Err("Gate 2b: Stuck/frozen sensor (>6h)");
+            }
+        } else {
+            entry.stuck_since_ts = obs_ts;
+        }
+
+        // CrowdQC+ m3 rolling persistent-bias counter (>=4 consecutive updates with |bias| >= 4.0°F)
+        if temp_diff_vs_faa >= 4.0 {
+            entry.bias_streak = (entry.bias_streak.max(0) + 1).min(10);
+        } else if temp_diff_vs_faa <= -4.0 {
+            entry.bias_streak = (entry.bias_streak.min(0) - 1).max(-10);
+        } else if temp_diff_vs_faa.abs() <= 2.5 {
+            entry.bias_streak = 0;
+        }
+
+        entry.last_obs_ts = obs_ts;
+        entry.last_temp_f = temp_f;
+        entry.last_dewp_f = dewp_f;
+        entry.last_rejected_reason = None;
+
+        if entry.bias_streak.abs() >= 4 {
+            entry.quarantine_until_ts = now_ts + 3600 * 3; // 3-hour quarantine
+            entry.clean_recovery_streak = 0;
+            entry.last_rejected_obs_ts = obs_ts;
+            entry.last_rejected_reason = Some("Gate 3b: Persistent-bias quarantine (CrowdQC+ m3)");
+            return Err("Gate 3b: Persistent-bias quarantine (CrowdQC+ m3)");
+        }
+    }
+    Ok(())
+}
+
 pub fn qc_validate_citizen_obs_reason(
     candidate: &DomainStationObs,
     faa_mesh: &[DomainStationObs],
     model_local_temp_f: Option<f64>,
     now_ts: i64,
+) -> std::result::Result<(), &'static str> {
+    qc_validate_citizen_obs_with_regime(candidate, faa_mesh, model_local_temp_f, now_ts, None, false)
+}
+
+pub fn qc_validate_citizen_obs_with_regime(
+    candidate: &DomainStationObs,
+    faa_mesh: &[DomainStationObs],
+    model_local_temp_f: Option<f64>,
+    now_ts: i64,
+    live_lapse_f_kft: Option<f64>,
+    apply_temporal_qc: bool,
 ) -> std::result::Result<(), &'static str> {
     // Gate 1: Strict Freshness (<= 60 min old, not > 15 min in future)
     let Some(obs_ts) = obs_timestamp_epoch(&candidate.obs) else {
@@ -2091,11 +2272,15 @@ pub fn qc_validate_citizen_obs_reason(
     }
 
     // MET Norway titanlib / Båserud (2020) Elevation-Normalized, Variance-Scaled Spatial Consistency Test (SCT)
+    // + Live measured Arkansas lapse rate (falls back to solar-angle climatology only if no regime available)
     // + Exact NOAA Solar-Angle Heating Gate (replaces hardcoded 9–18h clock & flat 2D buddy checks!).
     let utc_dt = DateTime::<Utc>::from_timestamp(now_ts, 0).unwrap_or_else(Utc::now);
     let solar_elev = solar::solar_elevation_deg_utc(candidate.lat, candidate.lon, utc_dt);
     let is_daytime = solar_elev >= 8.0;
-    let default_lapse_f_kft = if is_daytime { -3.2 } else { -1.2 };
+    let effective_lapse_f_kft = live_lapse_f_kft
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(-5.5, 5.5))
+        .unwrap_or(if is_daytime { -3.2 } else { -1.2 });
     let cand_elev_ft = crate::services::topo::lookup_point_topo("data", candidate.lat, candidate.lon)
         .map(|p| p.elev_ft);
 
@@ -2113,7 +2298,7 @@ pub fn qc_validate_citizen_obs_reason(
                 crate::services::topo::lookup_point_topo("data", st.lat, st.lon).map(|p| p.elev_ft),
             ) {
                 (Some(ce), Some(se)) => {
-                    let dt_elev = ((ce - se) / 1000.0 * default_lapse_f_kft).clamp(-5.5, 5.5);
+                    let dt_elev = ((ce - se) / 1000.0 * effective_lapse_f_kft).clamp(-5.5, 5.5);
                     t + dt_elev
                 }
                 _ => t,
@@ -2146,9 +2331,21 @@ pub fn qc_validate_citizen_obs_reason(
 
     let temp_diff = temp_f - faa_temp;
     let sct_z = temp_diff / buddy_sigma;
+    // Run temporal spike / stuck-sensor / CrowdQC+ m3 bias tracking BEFORE Gate 3 early returns
+    // so grossly biased sensors and >12°F spikes properly increment bias_streak and enter quarantine!
+    if apply_temporal_qc {
+        check_and_update_pws_temporal_qc(
+            &candidate.station_id,
+            obs_ts,
+            temp_f,
+            dewp_f,
+            temp_diff,
+            now_ts,
+        )?;
+    }
     if is_daytime {
-        // Strict solar-heating sun-bake guard + variance-scaled SCT
-        if temp_diff > 6.0 || sct_z > 3.1 {
+        // Strict solar-heating sun-bake guard + tightened CrowdQC+/titanlib daytime warm SCT (Z > 2.4)
+        if temp_diff > 5.5 || sct_z > 2.4 {
             return Err("Gate 3: Daytime sun-bake/SCT");
         }
         if temp_diff < -6.5 || sct_z < -3.3 {
@@ -2416,9 +2613,30 @@ pub async fn fetch_nearby_qc_citizen_obs(
         std::sync::OnceLock::new();
     let audit_tracker = CWOP_AUDIT_WRITES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+    // Compute live statewide lapse rate from FAA anchors for dynamic elevation-normalized Gate 3 QC
+    let live_lapse_f_kft = {
+        let mut stn_topos = std::collections::HashMap::with_capacity(faa_mesh.len());
+        for st in faa_mesh {
+            if st.kind == StationKind::FaaAsos {
+                if let Some(tp) = crate::services::topo::lookup_point_topo("data", st.lat, st.lon) {
+                    stn_topos.insert(st.station_id.clone(), tp);
+                }
+            }
+        }
+        crate::services::topo::compute_live_topo_regime(faa_mesh, &stn_topos)
+            .map(|r| r.lapse_f_per_1000ft)
+    };
+
     let mut vetted: Vec<DomainStationObs> = Vec::with_capacity(candidates.len());
     for cand in candidates {
-        let qc_res = qc_validate_citizen_obs_reason(&cand, faa_mesh, model_local_temp_f, now_ts);
+        let qc_res = qc_validate_citizen_obs_with_regime(
+            &cand,
+            faa_mesh,
+            model_local_temp_f,
+            now_ts,
+            live_lapse_f_kft,
+            true,
+        );
         let passed = qc_res.is_ok();
         let should_write_audit = audit_tracker
             .lock()
@@ -3402,6 +3620,10 @@ pub async fn fetch_nws_failover_forecast(
         heat_risk_level: None,
         heat_risk_label: None,
         wbgt_f: None,
+        wbgt_source: None,
+        ehf_c2: None,
+        ehf_label: None,
+        heat_risk_7d: None,
         pressure_inhg: cur_pres_inhg,
         pressure_hpa: cur_pres_hpa,
         pressure_trend: None,
@@ -3972,20 +4194,29 @@ pub fn heat_risk_label(level: u8) -> &'static str {
     }
 }
 
-/// Fetches official NWS/CDC HeatRisk (0..=4) and Direct-Sunlight Wet Bulb Globe Temperature (°F)
-/// from `api.weather.gov/gridpoints` (2-hour cached per location; zero API keys).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NwsHeatWbgtBundle {
+    pub heat_risk_level: Option<u8>,
+    pub heat_risk_label: Option<String>,
+    pub ndfd_wbgt_f: Option<f64>,
+    #[serde(default)]
+    pub heat_risk_7d: Vec<crate::models::HeatRiskDay>,
+}
+
+/// Fetches official NWS/CDC 7-Day HeatRisk (0..=4) and NDFD Wet Bulb Globe Temperature (°F)
+/// from `api.weather.gov/gridpoints` (with NOAA WPC HeatRisk ImageServer fallback; 2-hour cached).
 pub async fn fetch_nws_heat_wbgt(
     client: &Client,
     cache: &CacheStore,
     user_agent: &str,
     loc: &LocationSpec,
-) -> Option<(Option<u8>, Option<String>, Option<f64>)> {
-    let key = format!("nws_heat_wbgt:v1:{}", loc.id);
-    if let Some(cached) = cache.get_fresh::<(Option<u8>, Option<String>, Option<f64>)>(&key) {
+) -> Option<NwsHeatWbgtBundle> {
+    let key = format!("nws_heat_wbgt:v2:{}", loc.id);
+    if let Some(cached) = cache.get_fresh::<NwsHeatWbgtBundle>(&key) {
         return Some(cached);
     }
     if rate_limit::is_cooling_down("nws") {
-        return cache.get_stale::<(Option<u8>, Option<String>, Option<f64>)>(&key);
+        return cache.get_stale::<NwsHeatWbgtBundle>(&key);
     }
 
     let grid_url_key = format!("nws_grid_url:{}", loc.id);
@@ -4029,46 +4260,114 @@ pub async fn fetch_nws_heat_wbgt(
 
     let now = Utc::now();
     let cutoff = now + ChronoDuration::hours(24);
-    let interval_overlaps = |vt: &str, win_start: DateTime<Utc>, win_end: DateTime<Utc>| -> bool {
+    let parse_interval = |vt: &str| -> Option<(DateTime<Utc>, DateTime<Utc>)> {
         let mut parts = vt.split('/');
-        let Some(start_s) = parts.next() else { return false };
-        let Ok(start_dt) = DateTime::parse_from_rfc3339(start_s) else { return false };
+        let start_s = parts.next()?;
+        let start_dt = DateTime::parse_from_rfc3339(start_s).ok()?;
         let start_utc = start_dt.with_timezone(&Utc);
         let dur_hours = parts
             .next()
             .and_then(|dur| {
-                let d = dur.trim();
-                if let Some(h) = d.strip_prefix("PT").and_then(|s| s.strip_suffix('H')) {
-                    h.parse::<i64>().ok()
-                } else if let Some(days) = d.strip_prefix('P').and_then(|s| s.strip_suffix('D')) {
-                    days.parse::<i64>().ok().map(|v| v * 24)
-                } else {
-                    None
-                }
+                // Full ISO-8601 P[<d>D][T[<h>H][<m>M]] parser (handles multi-day P4D and compound P1DT12H!)
+                let d = dur.trim().strip_prefix('P')?;
+                let (date_part, time_part) = match d.split_once('T') {
+                    Some((dp, tp)) => (dp, tp),
+                    None => (d, ""),
+                };
+                let days = date_part
+                    .strip_suffix('D')
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                let hrs = time_part
+                    .split('H')
+                    .next()
+                    .filter(|_| time_part.contains('H'))
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                let tot = days * 24 + hrs;
+                (tot > 0).then_some(tot)
             })
             .unwrap_or(1)
-            .clamp(1, 48);
-        let end_utc = start_utc + ChronoDuration::hours(dur_hours);
-        end_utc > win_start && start_utc < win_end
+            .clamp(1, 192);
+        Some((start_utc, start_utc + ChronoDuration::hours(dur_hours)))
+    };
+    let interval_overlaps = |vt: &str, win_start: DateTime<Utc>, win_end: DateTime<Utc>| -> bool {
+        let Some((s, e)) = parse_interval(vt) else {
+            return false;
+        };
+        e > win_start && s < win_end
     };
 
-    // Peak NWS HeatRisk (0..=4) over next 24h (excludes expired past intervals!)
+    // Peak NWS HeatRisk (0..=4) over next 24h AND full 7-day daily max HeatRisk table
     let mut max_hr: Option<u8> = None;
+    let mut hr_by_day: std::collections::BTreeMap<String, u8> = std::collections::BTreeMap::new();
+    let off_hr = solar::us_central_offset_hours_utc(now);
     if let Some(vals) = props.pointer("/heatRisk/values").and_then(|v| v.as_array()) {
         for entry in vals {
             let Some(val) = entry.get("value").and_then(|v| v.as_u64()) else {
                 continue;
             };
             let vt = entry.get("validTime").and_then(|v| v.as_str()).unwrap_or("");
+            let lv = val.min(4) as u8;
             if interval_overlaps(vt, now, cutoff) {
-                let lv = val.min(4) as u8;
                 max_hr = Some(max_hr.map(|p| p.max(lv)).unwrap_or(lv));
+            }
+            if let Some((start_utc, end_utc)) = parse_interval(vt) {
+                let win_start = start_utc.max(now);
+                let win_end = end_utc.min(now + ChronoDuration::days(7));
+                if win_end > win_start {
+                    // Step every 6h across multi-day P<n>D intervals so EVERY spanned calendar day gets `lv`
+                    let mut cursor = win_start;
+                    while cursor < win_end {
+                        let local_date = (cursor + ChronoDuration::hours(off_hr as i64))
+                            .format("%Y-%m-%d")
+                            .to_string();
+                        let cur = hr_by_day.entry(local_date).or_insert(0);
+                        if lv > *cur {
+                            *cur = lv;
+                        }
+                        cursor += ChronoDuration::hours(6);
+                    }
+                }
             }
         }
     }
 
-    // Current direct-sunlight WBGT (active interval overlapping [now, now+90m], fallback to next 3h;
-    // NEVER report next-12h afternoon peak WBGT as the current 7 AM reading!)
+    // Fallback to official NOAA/WPC NWS_HeatRisk ImageServer if gridpoints omitted heatRisk
+    if max_hr.is_none() {
+        let geom = serde_json::json!({
+            "x": loc.lon,
+            "y": loc.lat,
+            "spatialReference": {"wkid": 4326}
+        })
+        .to_string();
+        if let Ok(r) = client
+            .get("https://mapservices.weather.noaa.gov/experimental/rest/services/NWS_HeatRisk/ImageServer/identify")
+            .query(&[
+                ("geometry", geom.as_str()),
+                ("geometryType", "esriGeometryPoint"),
+                ("returnGeometry", "false"),
+                ("returnCatalogItems", "false"),
+                ("f", "json"),
+            ])
+            .header("User-Agent", user_agent)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+        {
+            if let Ok(v) = r.json::<Value>().await {
+                if let Some(lv) = v
+                    .get("value")
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| s.trim().parse::<u8>().ok())
+                {
+                    max_hr = Some(lv.min(4));
+                }
+            }
+        }
+    }
+
+    // Current direct-sunlight NDFD WBGT (used only as fallback when physical Liljegren solver lacks inputs)
     let wbgt_now_end = now + ChronoDuration::minutes(90);
     let wbgt_near_end = now + ChronoDuration::hours(3);
     let wbgt_is_degf = props
@@ -4098,8 +4397,23 @@ pub async fn fetch_nws_heat_wbgt(
     }
     let peak_wbgt_f = current_wbgt_f.or(near_wbgt_f);
 
+    let heat_risk_7d: Vec<crate::models::HeatRiskDay> = hr_by_day
+        .into_iter()
+        .take(7)
+        .map(|(date, level)| crate::models::HeatRiskDay {
+            date,
+            level,
+            label: heat_risk_label(level).to_string(),
+        })
+        .collect();
+
     let hr_lbl = max_hr.map(|l| heat_risk_label(l).to_string());
-    let out = (max_hr, hr_lbl, peak_wbgt_f);
+    let out = NwsHeatWbgtBundle {
+        heat_risk_level: max_hr,
+        heat_risk_label: hr_lbl,
+        ndfd_wbgt_f: peak_wbgt_f,
+        heat_risk_7d,
+    };
     cache.set(&key, &out, 7200);
     Some(out)
 }

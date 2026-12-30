@@ -621,17 +621,20 @@ impl CacheStore {
         } else {
             -1.0
         };
+        // Immutable canonical-lead lock (D-02): once the first synoptic snapshot for (station, date, lead, provider)
+        // is logged, high_f/low_f/precip_in/issued_at NEVER get mutated by later 6-hourly runs (preventing 24h Day-1
+        // forecasts from drifting into 6h evening forecasts or dry 0.0" mornings ratcheting to wet!). Only fill
+        // previously-missing (< 0.0) PoP or QPF metadata.
         if let Ok(conn) = self.conn.lock() {
             if let Ok(mut stmt) = conn.prepare_cached(
                 "INSERT INTO verification_forecasts
                  (station_id, location_id, target_date, lead_days, provider, high_f, low_f, precip_prob_pct, precip_in, issued_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CASE WHEN ?9 < 0.0 THEN 0.0 ELSE ?9 END, ?10)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(station_id, target_date, lead_days, provider) DO UPDATE SET
-                   high_f = excluded.high_f,
-                   low_f = excluded.low_f,
-                   precip_prob_pct = excluded.precip_prob_pct,
-                   precip_in = CASE WHEN ?9 < 0.0 THEN verification_forecasts.precip_in ELSE excluded.precip_in END,
-                   issued_at = excluded.issued_at",
+                   precip_prob_pct = CASE WHEN verification_forecasts.precip_prob_pct < 0.0 AND excluded.precip_prob_pct >= 0.0
+                                          THEN excluded.precip_prob_pct ELSE verification_forecasts.precip_prob_pct END,
+                   precip_in = CASE WHEN verification_forecasts.precip_in < 0.0 AND excluded.precip_in >= 0.0
+                                    THEN excluded.precip_in ELSE verification_forecasts.precip_in END",
             ) {
                 let _ = stmt.execute(params![
                     station_id,
@@ -671,10 +674,10 @@ impl CacheStore {
         if let Ok(conn) = self.conn.lock() {
             if let Ok(mut stmt) = conn.prepare_cached(
                 "UPDATE verification_forecasts SET
-                   high_min_f = COALESCE(?5, high_min_f),
-                   high_max_f = COALESCE(?6, high_max_f),
-                   low_min_f = COALESCE(?7, low_min_f),
-                   low_max_f = COALESCE(?8, low_max_f),
+                   high_min_f = COALESCE(high_min_f, ?5),
+                   high_max_f = COALESCE(high_max_f, ?6),
+                   low_min_f = COALESCE(low_min_f, ?7),
+                   low_max_f = COALESCE(low_max_f, ?8),
                    cloud_cover_pct = COALESCE(cloud_cover_pct, ?9),
                    rh_mean_pct = COALESCE(rh_mean_pct, ?10),
                    wind_mean_mph = COALESCE(wind_mean_mph, ?11),
@@ -748,18 +751,18 @@ impl CacheStore {
         let provider_order: [(&str, &str); 15] = [
             ("heeler_ai", "Heeler Weather Network"),
             ("nws_official", "National Weather Service (NWS)"),
-            ("noaa_nbm_s3", "NOAA NBM v4.3 2.5km (Direct S3)"),
+            ("noaa_nbm_s3", "NOAA NBM v5.1 2.5km (Direct S3)"),
             ("ncep_nbm_conus", "NOAA NBM 2.5km"),
             ("gfs_hrrr", "NOAA HRRR 3km"),
-            ("ncep_rrfs_conus", "NOAA RRFS 3km"),
+            ("ncep_rrfs_conus", "NOAA RRFS v1 3km"),
             ("ecmwf_ifs", "ECMWF IFS 9km (Euro)"),
-            ("ecmwf_aifs_s3", "ECMWF AIFS 0.25° (Direct Open Data)"),
+            ("ecmwf_aifs_s3", "ECMWF AIFS v2 (Direct Open Data)"),
             ("ecmwf_aifs025_single", "ECMWF AIFS (Euro AI)"),
             ("gfs_seamless", "NOAA GFS"),
             ("icon_seamless", "DWD ICON"),
             ("gem_seamless", "CMC RDPS+GEM"),
             ("ukmo_seamless", "UK Met Office 10km"),
-            ("ncep_aigfs025", "NOAA AI-GFS"),
+            ("ncep_aigfs025", "NOAA AIGFS v1.1"),
             ("ecmwf_ifs025", "ECMWF IFS 25km (Legacy)"),
         ];
 
@@ -774,6 +777,9 @@ impl CacheStore {
                 matched_nws_heeler_mae_f: None,
                 matched_nws_official_mae_f: None,
                 matched_nws_samples: None,
+                matched_nws_dm_p_value: None,
+                long_range_verified_samples: None,
+                long_range_combined_mae_f: None,
                 providers: Vec::new(),
             };
         };
@@ -808,12 +814,19 @@ impl CacheStore {
             within3_lo: usize,
             n_pcp: usize,
             brier_sum: f64,
+            pcp_pairs: Vec<(f64, f64)>,
             n_cold_ext: usize,
             abs_cold_ext: f64,
             n_heat_ext: usize,
             abs_heat_ext: f64,
-            n_heavy_pcp: usize,
-            heavy_brier_sum: f64,
+            n_heavy_pcp_all: usize,
+            heavy_brier_all_sum: f64,
+            n_crps: usize,
+            crps_sum: f64,
+            n_tw_heat: usize,
+            tw_heat_sum: f64,
+            n_tw_cold: usize,
+            tw_cold_sum: f64,
         }
         let mut stats: HashMap<String, Acc> = HashMap::new();
         // Exact matched (station_id, target_date, lead_days) intersection for apples-to-apples comparison vs Heeler
@@ -821,7 +834,8 @@ impl CacheStore {
         let mut provider_by_key: HashMap<String, HashMap<(String, String, i32), (f64, f64)>> = HashMap::new();
 
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT vf.provider, vf.high_f, vf.low_f, vf.precip_prob_pct,
+            "SELECT vf.provider, vf.high_f, vf.low_f, vf.precip_prob_pct, vf.precip_in,
+                    vf.high_min_f, vf.high_max_f, vf.low_min_f, vf.low_max_f,
                     vo.actual_high_f, vo.actual_low_f, vo.actual_precip_in,
                     vf.station_id, vf.target_date, vf.lead_days
              FROM verification_forecasts vf
@@ -835,16 +849,26 @@ impl CacheStore {
                     r.get::<_, f64>(1)?,
                     r.get::<_, f64>(2)?,
                     r.get::<_, f64>(3)?,
-                    r.get::<_, Option<f64>>(4)?,
-                    r.get::<_, Option<f64>>(5)?,
-                    r.get::<_, Option<f64>>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, i32>(9)?,
+                    r.get::<_, f64>(4).unwrap_or(0.0),
+                    r.get::<_, Option<f64>>(5).unwrap_or(None),
+                    r.get::<_, Option<f64>>(6).unwrap_or(None),
+                    r.get::<_, Option<f64>>(7).unwrap_or(None),
+                    r.get::<_, Option<f64>>(8).unwrap_or(None),
+                    r.get::<_, Option<f64>>(9)?,
+                    r.get::<_, Option<f64>>(10)?,
+                    r.get::<_, Option<f64>>(11)?,
+                    r.get::<_, String>(12)?,
+                    r.get::<_, String>(13)?,
+                    r.get::<_, i32>(14)?,
                 ))
             }) {
                 for row in rows.flatten() {
-                    let (prov, f_hi, f_lo, f_pop, a_hi, a_lo, a_pcp, stn_id, t_date, lead_d) = row;
+                    let (
+                        prov, f_hi, f_lo, f_pop, f_qpf,
+                        h_min, h_max, l_min, l_max,
+                        a_hi, a_lo, a_pcp,
+                        stn_id, t_date, lead_d,
+                    ) = row;
                     if prov == "heeler_ai" {
                         heeler_by_key.insert((stn_id, t_date, lead_d), (f_hi, f_lo, a_hi, a_lo));
                     } else {
@@ -864,12 +888,19 @@ impl CacheStore {
                         within3_lo: 0,
                         n_pcp: 0,
                         brier_sum: 0.0,
+                        pcp_pairs: Vec::new(),
                         n_cold_ext: 0,
                         abs_cold_ext: 0.0,
                         n_heat_ext: 0,
                         abs_heat_ext: 0.0,
-                        n_heavy_pcp: 0,
-                        heavy_brier_sum: 0.0,
+                        n_heavy_pcp_all: 0,
+                        heavy_brier_all_sum: 0.0,
+                        n_crps: 0,
+                        crps_sum: 0.0,
+                        n_tw_heat: 0,
+                        tw_heat_sum: 0.0,
+                        n_tw_cold: 0,
+                        tw_cold_sum: 0.0,
                     });
                     if let Some(oh) = a_hi {
                         let err = f_hi - oh;
@@ -879,10 +910,20 @@ impl CacheStore {
                         if err.abs() <= 3.0 {
                             entry.within3_hi += 1;
                         }
+                        // Diagnostic conditional extreme MAE retained ONLY as secondary descriptive readout;
+                        // primary extreme scoring uses strictly proper all-days twCRPS below (Lerch et al. 2017)!
                         if oh >= 92.0 {
                             entry.n_heat_ext += 1;
                             entry.abs_heat_ext += err.abs();
                         }
+                        let sig_h = match (h_min, h_max) {
+                            (Some(lo_b), Some(hi_b)) if hi_b > lo_b => ((hi_b - lo_b) / 2.5631).clamp(0.5, 20.0),
+                            _ => 0.0,
+                        };
+                        entry.n_crps += 1;
+                        entry.crps_sum += gaussian_or_det_crps(f_hi, sig_h, oh);
+                        entry.n_tw_heat += 1;
+                        entry.tw_heat_sum += twcrps_upper_threshold(f_hi, sig_h, oh, 92.0);
                     }
                     if let Some(ol) = a_lo {
                         let err = f_lo - ol;
@@ -896,6 +937,14 @@ impl CacheStore {
                             entry.n_cold_ext += 1;
                             entry.abs_cold_ext += err.abs();
                         }
+                        let sig_l = match (l_min, l_max) {
+                            (Some(lo_b), Some(hi_b)) if hi_b > lo_b => ((hi_b - lo_b) / 2.5631).clamp(0.5, 20.0),
+                            _ => 0.0,
+                        };
+                        entry.n_crps += 1;
+                        entry.crps_sum += gaussian_or_det_crps(f_lo, sig_l, ol);
+                        entry.n_tw_cold += 1;
+                        entry.tw_cold_sum += twcrps_lower_threshold(f_lo, sig_l, ol, 28.0);
                     }
                     if let Some(op) = a_pcp {
                         // Skip `-1.0` missing-PoP sentinel (verification.rs writes -1.0 when PoP is unavailable)
@@ -904,9 +953,19 @@ impl CacheStore {
                             let y = if op >= 0.01 { 1.0 } else { 0.0 };
                             entry.n_pcp += 1;
                             entry.brier_sum += (p - y).powi(2);
-                            if op >= 0.50 {
-                                entry.n_heavy_pcp += 1;
-                                entry.heavy_brier_sum += (p - 1.0).powi(2);
+                            entry.pcp_pairs.push((p, y));
+                            // D-01 Forecaster's Dilemma fix: strictly proper ALL-DAYS >=0.50" exceedance Brier score
+                            // (evaluated on BOTH heavy-rain days AND dry/light days so constant over-forecasting is penalized!).
+                            // Providers without point QPF log `-1.0` and are excluded rather than forced into a discontinuous fallback.
+                            if f_qpf >= 0.0 && f_qpf.is_finite() {
+                                let p_heavy = if f_qpf > 0.0 {
+                                    (1.0 - (-f_qpf / 0.65).exp()).clamp(0.0, 0.98).min(p.max(0.05))
+                                } else {
+                                    0.0
+                                };
+                                let y_heavy = if op >= 0.50 { 1.0 } else { 0.0 };
+                                entry.n_heavy_pcp_all += 1;
+                                entry.heavy_brier_all_sum += (p_heavy - y_heavy).powi(2);
                             }
                         }
                     }
@@ -915,42 +974,91 @@ impl CacheStore {
         }
 
         let round2 = |v: f64| (v * 100.0).round() / 100.0;
+        let round3 = |v: f64| (v * 1000.0).round() / 1000.0;
         let round1 = |v: f64| (v * 10.0).round() / 10.0;
 
-        // Compute exact matched (station_id, target_date, lead_days) head-to-head MAE vs Heeler for every provider
-        let compute_matched = |pid: &str| -> (Option<f64>, Option<f64>, Option<f64>, Option<usize>) {
+        // Compute exact matched (station_id, target_date, lead_days) head-to-head MAE + Hering-Genton (2011)
+        // spatially-aggregated Diebold-Mariano significance p-value on daily loss differentials vs Heeler
+        let compute_matched = |pid: &str| -> (Option<f64>, Option<f64>, Option<f64>, Option<usize>, Option<f64>) {
             let Some(pmap) = provider_by_key.get(pid) else {
-                return (None, None, None, None);
+                return (None, None, None, None, None);
             };
             let mut h_err = 0.0_f64;
             let mut p_err = 0.0_f64;
             let mut t_cnt = 0usize;
             let mut pair_cnt = 0usize;
+            // Group loss differentials by target_date to account for spatial correlation across 32 AR hubs
+            let mut daily_diffs: std::collections::BTreeMap<String, (f64, usize)> = std::collections::BTreeMap::new();
             for (k, &(phi, plo)) in pmap {
                 if let Some(&(hhi, hlo, a_hi, a_lo)) = heeler_by_key.get(k) {
                     pair_cnt += 1;
+                    let mut d_sum = 0.0_f64;
+                    let mut d_n = 0usize;
                     if let Some(oh) = a_hi {
-                        h_err += (hhi - oh).abs();
-                        p_err += (phi - oh).abs();
+                        let he = (hhi - oh).abs();
+                        let pe = (phi - oh).abs();
+                        h_err += he;
+                        p_err += pe;
                         t_cnt += 1;
+                        d_sum += pe - he;
+                        d_n += 1;
                     }
                     if let Some(ol) = a_lo {
-                        h_err += (hlo - ol).abs();
-                        p_err += (plo - ol).abs();
+                        let he = (hlo - ol).abs();
+                        let pe = (plo - ol).abs();
+                        h_err += he;
+                        p_err += pe;
                         t_cnt += 1;
+                        d_sum += pe - he;
+                        d_n += 1;
+                    }
+                    if d_n > 0 {
+                        let e = daily_diffs.entry(k.1.clone()).or_insert((0.0, 0));
+                        e.0 += d_sum / d_n as f64;
+                        e.1 += 1;
                     }
                 }
             }
             if t_cnt == 0 || pair_cnt == 0 {
-                return (None, None, None, None);
+                return (None, None, None, None, None);
             }
             let hm = h_err / t_cnt as f64;
             let pm = p_err / t_cnt as f64;
-            (Some(round2(hm)), Some(round2(pm)), Some(round2(pm - hm)), Some(pair_cnt))
+            let dated_series: Vec<(String, f64)> = daily_diffs
+                .iter()
+                .filter(|(_, (_, n))| *n > 0)
+                .map(|(d, (s, n))| (d.clone(), s / *n as f64))
+                .collect();
+            let dm_p = diebold_mariano_hac_dated_p_value(&dated_series).map(round3);
+            (Some(round2(hm)), Some(round2(pm)), Some(round2(pm - hm)), Some(pair_cnt), dm_p)
         };
 
-        let (matched_nws_heeler_mae_f, matched_nws_official_mae_f, _, matched_nws_samples) =
+        let (matched_nws_heeler_mae_f, matched_nws_official_mae_f, _, matched_nws_samples, matched_nws_dm_p_value) =
             compute_matched("nws_official");
+
+        // D-16: Compute verified Long-Range Days 6-14 performance from already-logged `heeler_long_range%` rows
+        let (long_range_verified_samples, long_range_combined_mae_f) = conn
+            .query_row(
+                "SELECT COUNT(*), AVG(ABS(vf.high_f - vo.actual_high_f) + ABS(vf.low_f - vo.actual_low_f)) * 0.5
+                 FROM verification_forecasts vf
+                 INNER JOIN verification_observations vo
+                   ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
+                 WHERE vf.target_date >= ?1
+                   AND vf.lead_days BETWEEN 6 AND 14
+                   AND vf.provider LIKE 'heeler_long_range%'
+                   AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL",
+                params![cutoff],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<f64>>(1)?)),
+            )
+            .ok()
+            .map(|(n, m)| {
+                if n > 0 {
+                    (Some(n as usize), m.filter(|v| v.is_finite()).map(round2))
+                } else {
+                    (None, None)
+                }
+            })
+            .unwrap_or((None, None));
 
         let mut providers = Vec::new();
         let mut total_verified_heeler = 0usize;
@@ -973,9 +1081,18 @@ impl CacheStore {
                 let brier = (a.n_pcp > 0).then(|| round2(a.brier_sum / a.n_pcp as f64));
                 let cold_ext_mae = (a.n_cold_ext > 0).then(|| round2(a.abs_cold_ext / a.n_cold_ext as f64));
                 let heat_ext_mae = (a.n_heat_ext > 0).then(|| round2(a.abs_heat_ext / a.n_heat_ext as f64));
-                let heavy_brier = (a.n_heavy_pcp > 0).then(|| round2(a.heavy_brier_sum / a.n_heavy_pcp as f64));
-                let (m_heeler, m_prov, m_delta, m_samples) = if pid == "heeler_ai" {
-                    (comb_mae, comb_mae, comb_mae.map(|_| 0.0), (samples > 0).then_some(samples))
+                let heavy_brier = (a.n_heavy_pcp_all > 0).then(|| round3(a.heavy_brier_all_sum / a.n_heavy_pcp_all as f64));
+                let temp_crps_f = (a.n_crps > 0).then(|| round2(a.crps_sum / a.n_crps as f64));
+                let twcrps_heat_f = (a.n_tw_heat > 0).then(|| round3(a.tw_heat_sum / a.n_tw_heat as f64));
+                let twcrps_cold_f = (a.n_tw_cold > 0).then(|| round3(a.tw_cold_sum / a.n_tw_cold as f64));
+                let (precip_bss, precip_mcb, precip_dsc) = if a.pcp_pairs.len() >= 10 {
+                    let (bss, mcb, dsc) = corp_brier_decomposition(&a.pcp_pairs);
+                    (bss.map(round3), Some(round3(mcb)), Some(round3(dsc)))
+                } else {
+                    (None, None, None)
+                };
+                let (m_heeler, m_prov, m_delta, m_samples, m_dm_p) = if pid == "heeler_ai" {
+                    (comb_mae, comb_mae, comb_mae.map(|_| 0.0), (samples > 0).then_some(samples), None)
                 } else {
                     compute_matched(pid)
                 };
@@ -994,10 +1111,17 @@ impl CacheStore {
                     extreme_cold_mae_f: cold_ext_mae,
                     extreme_heat_mae_f: heat_ext_mae,
                     heavy_precip_brier: heavy_brier,
+                    temp_crps_f,
+                    twcrps_heat_f,
+                    twcrps_cold_f,
+                    precip_bss,
+                    precip_mcb,
+                    precip_dsc,
                     matched_heeler_mae_f: m_heeler,
                     matched_provider_mae_f: m_prov,
                     matched_delta_f: m_delta,
                     matched_samples: m_samples,
+                    matched_dm_p_value: m_dm_p,
                 });
             } else {
                 providers.push(VerificationProviderStat {
@@ -1014,10 +1138,17 @@ impl CacheStore {
                     extreme_cold_mae_f: None,
                     extreme_heat_mae_f: None,
                     heavy_precip_brier: None,
+                    temp_crps_f: None,
+                    twcrps_heat_f: None,
+                    twcrps_cold_f: None,
+                    precip_bss: None,
+                    precip_mcb: None,
+                    precip_dsc: None,
                     matched_heeler_mae_f: None,
                     matched_provider_mae_f: None,
                     matched_delta_f: None,
                     matched_samples: None,
+                    matched_dm_p_value: None,
                 });
             }
         }
@@ -1058,6 +1189,9 @@ impl CacheStore {
             matched_nws_heeler_mae_f,
             matched_nws_official_mae_f,
             matched_nws_samples,
+            matched_nws_dm_p_value,
+            long_range_verified_samples,
+            long_range_combined_mae_f,
             providers,
         }
     }
@@ -1086,30 +1220,53 @@ impl CacheStore {
         };
 
         // 1. Statewide 30-day per-model High MAE, Low MAE, Combined MAE & Precip Brier skill multipliers
+        // D-02 Matched-Sample Hygiene: compute each model's skill relative to the exact matched
+        // (station_id, target_date, lead_days) intersection so sporadic models never jump ahead on easy days!
         let mut model_comb: HashMap<String, (f64, usize)> = HashMap::new();
         let mut model_hi: HashMap<String, (f64, usize)> = HashMap::new();
         let mut model_lo: HashMap<String, (f64, usize)> = HashMap::new();
         let mut model_brier: HashMap<String, (f64, usize)> = HashMap::new();
 
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT CASE WHEN vf.provider = 'ecmwf_ifs025' THEN 'ecmwf_ifs' ELSE vf.provider END AS prov,
-                    AVG(ABS(vf.high_f - vo.actual_high_f)) AS hi_mae,
-                    AVG(ABS(vf.low_f - vo.actual_low_f)) AS lo_mae,
-                    AVG(ABS(vf.high_f - vo.actual_high_f) + ABS(vf.low_f - vo.actual_low_f)) * 0.5 AS comb_mae,
-                    AVG(CASE WHEN vo.actual_precip_in IS NOT NULL AND vf.precip_prob_pct >= 0.0 AND vf.precip_prob_pct <= 100.0 THEN
-                        ((vf.precip_prob_pct / 100.0) - (CASE WHEN vo.actual_precip_in >= 0.01 THEN 1.0 ELSE 0.0 END)) *
-                        ((vf.precip_prob_pct / 100.0) - (CASE WHEN vo.actual_precip_in >= 0.01 THEN 1.0 ELSE 0.0 END))
-                    ELSE NULL END) AS brier,
+            "WITH obs_rows AS (
+                SELECT CASE WHEN vf.provider = 'ecmwf_ifs025' THEN 'ecmwf_ifs' ELSE vf.provider END AS prov,
+                       vf.station_id, vf.target_date, vf.lead_days,
+                       ABS(vf.high_f - vo.actual_high_f) AS hi_err,
+                       ABS(vf.low_f - vo.actual_low_f) AS lo_err,
+                       (ABS(vf.high_f - vo.actual_high_f) + ABS(vf.low_f - vo.actual_low_f)) * 0.5 AS comb_err,
+                       CASE WHEN vo.actual_precip_in IS NOT NULL AND vf.precip_prob_pct >= 0.0 AND vf.precip_prob_pct <= 100.0 THEN
+                           ((vf.precip_prob_pct / 100.0) - (CASE WHEN vo.actual_precip_in >= 0.01 THEN 1.0 ELSE 0.0 END)) *
+                           ((vf.precip_prob_pct / 100.0) - (CASE WHEN vo.actual_precip_in >= 0.01 THEN 1.0 ELSE 0.0 END))
+                       ELSE NULL END AS brier_err
+                FROM verification_forecasts vf
+                INNER JOIN verification_observations vo
+                  ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
+                WHERE vf.target_date >= ?1
+                  AND vf.lead_days BETWEEN 1 AND 3
+                  AND vf.provider NOT IN ('heeler_ai', 'nws_official')
+                  AND vf.provider NOT LIKE 'heeler_long_range%'
+                  AND NOT (vf.provider = 'noaa_nbm_s3' AND vf.issued_at < '2026-12-30T13:30:00Z')
+                  AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
+             ),
+             key_consensus AS (
+                SELECT station_id, target_date, lead_days,
+                       AVG(hi_err) AS c_hi, AVG(lo_err) AS c_lo, AVG(comb_err) AS c_comb,
+                       AVG(brier_err) AS c_brier, COUNT(DISTINCT prov) AS n_prov
+                FROM obs_rows
+                GROUP BY station_id, target_date, lead_days
+                HAVING COUNT(DISTINCT prov) >= 2
+             )
+             SELECT o.prov,
+                    AVG(o.hi_err / MAX(k.c_hi, 0.75)) * 2.5 AS rel_hi,
+                    AVG(o.lo_err / MAX(k.c_lo, 0.75)) * 2.5 AS rel_lo,
+                    AVG(o.comb_err / MAX(k.c_comb, 0.75)) * 2.5 AS rel_comb,
+                    AVG(CASE WHEN o.brier_err IS NOT NULL AND k.c_brier IS NOT NULL
+                             THEN (o.brier_err + 0.025) / (k.c_brier + 0.025) * 0.10 ELSE NULL END) AS rel_brier,
                     COUNT(*) AS n
-             FROM verification_forecasts vf
-             INNER JOIN verification_observations vo
-               ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
-             WHERE vf.target_date >= ?1
-               AND vf.lead_days <= 3
-               AND vf.provider NOT IN ('heeler_ai', 'nws_official')
-               AND vf.provider NOT LIKE 'heeler_long_range%'
-               AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
-             GROUP BY prov",
+             FROM obs_rows o
+             INNER JOIN key_consensus k
+               ON o.station_id = k.station_id AND o.target_date = k.target_date AND o.lead_days = k.lead_days
+             GROUP BY o.prov",
         ) {
             if let Ok(rows) = stmt.query_map(params![cutoff], |r| {
                 Ok((
@@ -1127,8 +1284,7 @@ impl CacheStore {
                         model_lo.insert(prov.clone(), (lo_m.max(0.5), n));
                         model_comb.insert(prov.clone(), (comb_m.max(0.5), n));
                         if let Some(b) = brier_opt.filter(|v| v.is_finite()) {
-                            // Add 0.025 baseline floor so dry streaks with 0.01 vs 0.02 Brier never swing wildly
-                            model_brier.insert(prov, (b.max(0.0) + 0.025, n));
+                            model_brier.insert(prov, (b.max(0.025), n));
                         }
                     }
                 }
@@ -1192,6 +1348,7 @@ impl CacheStore {
                    'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless', 'gfs_seamless',
                    'ncep_aigfs025', 'ukmo_seamless', 'gem_seamless'
                )
+               AND NOT (vf.provider = 'noaa_nbm_s3' AND vf.issued_at < '2026-12-30T13:30:00Z')
                AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
              GROUP BY prov",
         ) {
@@ -1229,6 +1386,7 @@ impl CacheStore {
                        'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless', 'gfs_seamless',
                        'ncep_aigfs025', 'ukmo_seamless', 'gem_seamless'
                    )
+                   AND NOT (vf.provider = 'noaa_nbm_s3' AND vf.issued_at < '2026-12-30T13:30:00Z')
                    AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
                  GROUP BY prov",
             ) {
@@ -1294,7 +1452,7 @@ impl CacheStore {
         // NEVER on observed actual_high - actual_low (which causes target-conditioned selection bias!).
         let query_raw_bias = |since: &str, stn: Option<&str>, regime: u8| -> Option<(f64, f64, usize)> {
             let regime_clause = match regime {
-                1 => " AND vf.precip_in < 0.05 AND (vf.precip_prob_pct < 0.0 OR vf.precip_prob_pct < 35.0)",
+                1 => " AND (vf.precip_in < 0.0 OR vf.precip_in < 0.05) AND vf.precip_prob_pct >= 0.0 AND vf.precip_prob_pct < 35.0",
                 2 => " AND (vf.precip_in >= 0.05 OR vf.precip_prob_pct >= 35.0)",
                 _ => "",
             };
@@ -2242,6 +2400,298 @@ impl CacheStore {
     }
 }
 
+/// Standard normal PDF & Abramowitz-Stegun (7.1.26) CDF (max error < 7.5e-8)
+fn normal_pdf(z: f64) -> f64 {
+    const INV_SQRT_2PI: f64 = 0.3989422804014327;
+    INV_SQRT_2PI * (-0.5 * z * z).exp()
+}
+
+fn normal_cdf(z: f64) -> f64 {
+    if !z.is_finite() {
+        return 0.5;
+    }
+    let sign = if z < 0.0 { -1.0 } else { 1.0 };
+    let x = z.abs() / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let y = 1.0
+        - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+            + 0.254829592)
+            * t
+            * (-x * x).exp();
+    0.5 * (1.0 + sign * y)
+}
+
+/// Strictly proper Continuous Ranked Probability Score (CRPS) for N(mu, sigma^2) or deterministic (sigma <= 0 -> MAE).
+pub fn gaussian_or_det_crps(mu: f64, sigma: f64, obs: f64) -> f64 {
+    if !mu.is_finite() || !obs.is_finite() {
+        return 0.0;
+    }
+    if !sigma.is_finite() || sigma <= 1e-6 {
+        return (mu - obs).abs();
+    }
+    const INV_SQRT_PI: f64 = 0.5641895835477563;
+    let z = (obs - mu) / sigma;
+    (sigma * (z * (2.0 * normal_cdf(z) - 1.0) + 2.0 * normal_pdf(z) - INV_SQRT_PI)).max(0.0)
+}
+
+/// Strictly proper Threshold-Weighted CRPS (Gneiting & Ranjan 2011; Allen, Ginsbourger & Ziegel 2023)
+/// via monotone chaining function `v(x)` evaluated over a 19-point exact normal quantile ensemble.
+/// For deterministic forecasts (`sigma <= 0`), reduces identically to `|v(mu) - v(obs)|` (zero Forecaster's Dilemma!).
+fn twcrps_with_chaining<F: Fn(f64) -> f64>(mu: f64, sigma: f64, obs: f64, v: F) -> f64 {
+    if !mu.is_finite() || !obs.is_finite() {
+        return 0.0;
+    }
+    let vy = v(obs);
+    if !sigma.is_finite() || sigma <= 1e-6 {
+        return (v(mu) - vy).abs();
+    }
+    // 19 symmetric normal quantiles (p = 0.05..0.95 step 0.05) -> O(M) exact ensemble CRPS of transformed v(X)
+    const Z19: [f64; 19] = [
+        -1.6448536, -1.2815516, -1.0364334, -0.8416212, -0.6744898, -0.5244005, -0.3853205,
+        -0.2533471, -0.1256613, 0.0, 0.1256613, 0.2533471, 0.3853205, 0.5244005, 0.6744898,
+        0.8416212, 1.0364334, 1.2815516, 1.6448536,
+    ];
+    let mut xs = [0.0_f64; 19];
+    let mut term1 = 0.0_f64;
+    for (i, &z) in Z19.iter().enumerate() {
+        let vx = v(mu + sigma * z);
+        xs[i] = vx;
+        term1 += (vx - vy).abs();
+    }
+    let m = 19.0_f64;
+    // Since v is monotone and Z19 is sorted, xs is sorted: sum_{i<j} (xs[j]-xs[i]) = sum_i (2*i - m + 1) * xs[i]
+    let mut spread = 0.0_f64;
+    for (i, &vx) in xs.iter().enumerate() {
+        spread += (2.0 * (i as f64) - m + 1.0) * vx;
+    }
+    let crps = (term1 / m) - (spread / (m * m));
+    crps.max(0.0)
+}
+
+pub fn twcrps_upper_threshold(mu: f64, sigma: f64, obs: f64, thresh: f64) -> f64 {
+    twcrps_with_chaining(mu, sigma, obs, |x| x.max(thresh))
+}
+
+pub fn twcrps_lower_threshold(mu: f64, sigma: f64, obs: f64, thresh: f64) -> f64 {
+    twcrps_with_chaining(mu, sigma, obs, |x| x.min(thresh))
+}
+
+/// Two-sided Student-t tail probability via regularized incomplete beta `I_x(df/2, 1/2)`
+/// (exact to ~1e-10 via Lentz continued fraction; prevents anti-conservative N(0,1) p-values on small n).
+fn student_t_two_sided_p(abs_t: f64, df: f64) -> f64 {
+    if !abs_t.is_finite() || !df.is_finite() || df <= 0.0 {
+        return 1.0;
+    }
+    if abs_t <= 0.0 {
+        return 1.0;
+    }
+    let x = df / (df + abs_t * abs_t);
+    let a = 0.5 * df;
+    let b = 0.5;
+    fn ln_gamma(z: f64) -> f64 {
+        const COEFFS: [f64; 9] = [
+            0.99999999999980993,
+            676.5203681218851,
+            -1259.1392167224028,
+            771.32342877765313,
+            -176.61502916214059,
+            12.507343278686905,
+            -0.13857109526572012,
+            9.9843695780195716e-6,
+            1.5056327351493116e-7,
+        ];
+        let z = z - 1.0;
+        let mut x = COEFFS[0];
+        for (i, &c) in COEFFS.iter().enumerate().skip(1) {
+            x += c / (z + i as f64);
+        }
+        let t = z + 7.5;
+        0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + x.ln()
+    }
+    fn betacf(a: f64, b: f64, x: f64) -> f64 {
+        const MAX_IT: usize = 200;
+        const EPS: f64 = 3e-12;
+        const FPMIN: f64 = 1e-30;
+        let qab = a + b;
+        let qap = a + 1.0;
+        let qam = a - 1.0;
+        let mut c = 1.0;
+        let mut d = 1.0 - qab * x / qap;
+        if d.abs() < FPMIN {
+            d = FPMIN;
+        }
+        d = 1.0 / d;
+        let mut h = d;
+        for m in 1..=MAX_IT {
+            let mf = m as f64;
+            let m2 = 2.0 * mf;
+            let aa = mf * (b - mf) * x / ((qam + m2) * (a + m2));
+            d = 1.0 + aa * d;
+            if d.abs() < FPMIN { d = FPMIN; }
+            c = 1.0 + aa / c;
+            if c.abs() < FPMIN { c = FPMIN; }
+            d = 1.0 / d;
+            h *= d * c;
+            let aa2 = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2));
+            d = 1.0 + aa2 * d;
+            if d.abs() < FPMIN { d = FPMIN; }
+            c = 1.0 + aa2 / c;
+            if c.abs() < FPMIN { c = FPMIN; }
+            d = 1.0 / d;
+            let del = d * c;
+            h *= del;
+            if (del - 1.0).abs() < EPS {
+                break;
+            }
+        }
+        h
+    }
+    let bt = (ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * x.ln() + b * (1.0 - x).ln()).exp();
+    let ibeta = if x < (a + 1.0) / (a + b + 2.0) {
+        bt * betacf(a, b, x) / a
+    } else {
+        1.0 - bt * betacf(b, a, 1.0 - x) / b
+    };
+    ibeta.clamp(0.0, 1.0)
+}
+
+/// Spatially-aggregated Diebold-Mariano / Harvey-Leybourne-Newbold (1997) / Hering-Genton (2011)
+/// two-sided Student-t_{n-1} p-value with consecutive-calendar-day Newey-West lag-2 HAC variance.
+pub fn diebold_mariano_hac_dated_p_value(dated_diffs: &[(String, f64)]) -> Option<f64> {
+    let n = dated_diffs.len();
+    if n < 8 || dated_diffs.iter().any(|(_, d)| !d.is_finite()) {
+        return None;
+    }
+    let nf = n as f64;
+    let mean = dated_diffs.iter().map(|(_, d)| *d).sum::<f64>() / nf;
+    // Unbiased small-sample variance (`n - 1`) + Bartlett lag-1 (2/3) & lag-2 (1/3) ONLY across consecutive dates!
+    let gamma0 = dated_diffs.iter().map(|(_, d)| (d - mean).powi(2)).sum::<f64>() / (nf - 1.0);
+    let parsed_days: Vec<Option<chrono::NaiveDate>> = dated_diffs
+        .iter()
+        .map(|(ds, _)| chrono::NaiveDate::parse_from_str(ds, "%Y-%m-%d").ok())
+        .collect();
+    let mut g1_sum = 0.0_f64;
+    let mut g2_sum = 0.0_f64;
+    for i in 0..n {
+        if i + 1 < n {
+            let consec1 = match (parsed_days[i], parsed_days[i + 1]) {
+                (Some(a), Some(b)) => (b - a).num_days() == 1,
+                _ => true,
+            };
+            if consec1 {
+                g1_sum += (dated_diffs[i].1 - mean) * (dated_diffs[i + 1].1 - mean);
+            }
+        }
+        if i + 2 < n {
+            let consec2 = match (parsed_days[i], parsed_days[i + 2]) {
+                (Some(a), Some(b)) => (b - a).num_days() == 2,
+                _ => true,
+            };
+            if consec2 {
+                g2_sum += (dated_diffs[i].1 - mean) * (dated_diffs[i + 2].1 - mean);
+            }
+        }
+    }
+    let gamma1 = g1_sum / nf;
+    let gamma2 = g2_sum / nf;
+    let var_hac = (gamma0 + 2.0 * (2.0 / 3.0) * gamma1 + 2.0 * (1.0 / 3.0) * gamma2).max(gamma0 * 0.25);
+    if !var_hac.is_finite() || var_hac <= 1e-12 {
+        return None;
+    }
+    // Harvey-Leybourne-Newbold (1997) finite-sample modification (pooled h = 2)
+    let hln_scale = ((nf + 1.0 - 4.0 + 2.0 / nf) / nf).max(0.25).sqrt();
+    let dm_stat = hln_scale * mean / (var_hac / nf).sqrt();
+    if !dm_stat.is_finite() {
+        return None;
+    }
+    Some(student_t_two_sided_p(dm_stat.abs(), nf - 1.0))
+}
+
+/// Spatially-aggregated Diebold-Mariano / HLN two-sided p-value for consecutive daily differentials.
+pub fn diebold_mariano_hac_p_value(daily_diffs: &[f64]) -> Option<f64> {
+    let base = chrono::NaiveDate::from_ymd_opt(2026, 1, 1)?;
+    let dated: Vec<(String, f64)> = daily_diffs
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| ((base + ChronoDuration::days(i as i64)).format("%Y-%m-%d").to_string(), d))
+        .collect();
+    diebold_mariano_hac_dated_p_value(&dated)
+}
+
+/// CORP Isotonic PAV Brier Score Decomposition (Dimitriadis et al. 2021, PNAS):
+/// returns `(BSS_vs_climo, MCB_miscalibration, DSC_discrimination)`.
+pub fn corp_brier_decomposition(pairs: &[(f64, f64)]) -> (Option<f64>, f64, f64) {
+    let n = pairs.len();
+    if n == 0 {
+        return (None, 0.0, 0.0);
+    }
+    let mut sorted: Vec<(f64, f64)> = pairs.to_vec();
+    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let nf = n as f64;
+    let y_bar = sorted.iter().map(|(_, y)| *y).sum::<f64>() / nf;
+    let bs_raw = sorted.iter().map(|(p, y)| (p - y).powi(2)).sum::<f64>() / nf;
+    let unc = y_bar * (1.0 - y_bar);
+
+    // Pool Adjacent Violators (PAV) for monotone non-decreasing calibrated probability p_cal(p).
+    // CRITICAL (Dimitriadis et al. 2021): pre-pool identical forecast probabilities `p` into a single
+    // initial block before running adjacent-violator merges so tied integer PoP forecasts never split
+    // by arbitrary SQLite row order!
+    struct Block {
+        sum_y: f64,
+        count: usize,
+        start: usize,
+        end: usize,
+    }
+    let mut blocks: Vec<Block> = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        let cur_p = sorted[i].0;
+        let mut j = i + 1;
+        let mut sum_y = sorted[i].1;
+        while j < n && (sorted[j].0 - cur_p).abs() <= 1e-12 {
+            sum_y += sorted[j].1;
+            j += 1;
+        }
+        blocks.push(Block {
+            sum_y,
+            count: j - i,
+            start: i,
+            end: j,
+        });
+        while blocks.len() >= 2 {
+            let len = blocks.len();
+            let prev_mean = blocks[len - 2].sum_y / blocks[len - 2].count as f64;
+            let last_mean = blocks[len - 1].sum_y / blocks[len - 1].count as f64;
+            if prev_mean > last_mean {
+                let last = blocks.pop().unwrap();
+                let prev = blocks.last_mut().unwrap();
+                prev.sum_y += last.sum_y;
+                prev.count += last.count;
+                prev.end = last.end;
+            } else {
+                break;
+            }
+        }
+        i = j;
+    }
+    let mut bs_cal = 0.0_f64;
+    for b in &blocks {
+        let p_c = b.sum_y / b.count as f64;
+        for &(_, y) in &sorted[b.start..b.end] {
+            bs_cal += (p_c - y).powi(2);
+        }
+    }
+    bs_cal /= nf;
+    let mcb = (bs_raw - bs_cal).max(0.0);
+    let dsc = (unc - bs_cal).max(0.0);
+    let bss = if unc > 1e-6 {
+        Some((1.0 - bs_raw / unc).clamp(-5.0, 1.0))
+    } else {
+        None
+    };
+    (bss, mcb, dsc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2364,5 +2814,58 @@ mod tests {
         }
         let l1_len = store.l1_kv.read().unwrap().map.len();
         assert!(l1_len <= L1_KV_MAX_ENTRIES, "L1 must stay <= {L1_KV_MAX_ENTRIES}, got {l1_len}");
+    }
+
+    #[test]
+    fn verification_locks_morning_lead_and_fixes_forecasters_dilemma() {
+        let store = CacheStore::open(":memory:").unwrap();
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let d2 = (Utc::now() - ChronoDuration::days(1)).format("%Y-%m-%d").to_string();
+
+        // D-02: First logged morning Day-1 forecast must NEVER be overwritten by a later evening run!
+        store.upsert_verification_forecast("KLIT", "little-rock-ar", &today, 1, "heeler_ai", 72.0, 48.0, 10.0, 0.0);
+        store.upsert_verification_forecast("KLIT", "little-rock-ar", &today, 1, "heeler_ai", 60.0, 40.0, 90.0, 1.5);
+        store.upsert_verification_observation("KLIT", &today, Some(72.0), Some(48.0), Some(0.0));
+
+        // D-01: Constant-100% heavy-rain "cheater" model must NOT beat a calibrated model via Forecaster's Dilemma!
+        store.upsert_verification_observation("KLIT", &d2, Some(70.0), Some(50.0), Some(0.80));
+        store.upsert_verification_forecast("KLIT", "little-rock-ar", &d2, 1, "heeler_ai", 70.0, 50.0, 80.0, 0.70);
+        store.upsert_verification_forecast("KLIT", "little-rock-ar", &today, 1, "gfs_seamless", 72.0, 48.0, 100.0, 2.0);
+        store.upsert_verification_forecast("KLIT", "little-rock-ar", &d2, 1, "gfs_seamless", 70.0, 50.0, 100.0, 2.0);
+
+        let card = store.compute_verification_scorecard(30, 10, None);
+        let heeler = card.providers.iter().find(|p| p.provider_id == "heeler_ai").unwrap();
+        let gfs = card.providers.iter().find(|p| p.provider_id == "gfs_seamless").unwrap();
+        // Because morning 72/48 was locked immutably, Heeler MAE on today+d2 is 0.0°F (not mutated to 60/40!)
+        assert_eq!(heeler.high_mae_f, Some(0.0));
+        // Over ALL days (dry today + wet d2), always-100% GFS gets heavily penalized on heavy_precip_brier vs calibrated Heeler!
+        assert!(
+            gfs.heavy_precip_brier.unwrap() > heeler.heavy_precip_brier.unwrap() + 0.20,
+            "Forecaster's Dilemma check failed: gfs={:?} heeler={:?}",
+            gfs.heavy_precip_brier,
+            heeler.heavy_precip_brier
+        );
+        // Proper CRPS / twCRPS / CORP / DM sanity checks
+        assert!((gaussian_or_det_crps(70.0, 0.0, 73.0) - 3.0).abs() < 1e-6);
+        assert!(gaussian_or_det_crps(70.0, 2.0, 70.0) < 1.2);
+        assert!((twcrps_upper_threshold(80.0, 0.0, 85.0, 92.0)).abs() < 1e-6);
+        assert!((twcrps_upper_threshold(90.0, 0.0, 96.0, 92.0) - 4.0).abs() < 1e-6);
+        assert!((twcrps_lower_threshold(30.0, 0.0, 24.0, 28.0) - 4.0).abs() < 1e-6);
+        let dm_p = diebold_mariano_hac_p_value(&[1.2, 1.4, 1.1, 1.3, 1.5, 1.2, 1.0, 1.3]).unwrap();
+        assert!(dm_p < 0.01, "expected significant DM p-value, got {dm_p}");
+        // Regression: NaN or undersized (<8) DM series must return None (never Some(1.0)!)
+        assert!(diebold_mariano_hac_p_value(&[1.0, f64::NAN, 1.2, 1.1, 1.3, 1.0, 1.2, 1.1]).is_none());
+        assert!(diebold_mariano_hac_p_value(&[1.0, 1.2, 1.1, 1.3, 1.0]).is_none());
+        let (bss, mcb, dsc) = corp_brier_decomposition(&[
+            (0.05, 0.0), (0.10, 0.0), (0.15, 0.0), (0.20, 0.0), (0.10, 0.0),
+            (0.85, 1.0), (0.90, 1.0), (0.80, 1.0), (0.95, 1.0), (0.88, 1.0),
+        ]);
+        assert!(bss.unwrap() > 0.85 && mcb < 0.05 && dsc > 0.20);
+        // Tied constant p=0.50 with 5 zeros followed by 5 ones MUST yield mcb=0 and dsc=0 (exact PAV tie pooling)
+        let (_, mcb_tie, dsc_tie) = corp_brier_decomposition(&[
+            (0.50, 0.0), (0.50, 0.0), (0.50, 0.0), (0.50, 0.0), (0.50, 0.0),
+            (0.50, 1.0), (0.50, 1.0), (0.50, 1.0), (0.50, 1.0), (0.50, 1.0),
+        ]);
+        assert!(mcb_tie < 1e-9 && dsc_tie < 1e-9, "Tied PAV failed: mcb={mcb_tie} dsc={dsc_tie}");
     }
 }

@@ -509,9 +509,22 @@ pub fn sample_nbm_day(expected_cycle_utc: &str, lat: f64, lon: f64, date_iso: &s
     let tmin_sd = b.sample_bilinear(&format!("d:{}:tmin_sd_f", date_iso), lat, lon).unwrap_or(2.2);
     let pop12 = b.sample_bilinear(&format!("d:{}:pop12", date_iso), lat, lon).unwrap_or(0.0);
     let qpf = b.sample_bilinear(&format!("d:{}:qpf_in", date_iso), lat, lon).unwrap_or(0.0);
+    let s10 = b.sample_bilinear(&format!("d:{}:snow_p10", date_iso), lat, lon).unwrap_or(0.0);
     let s50 = b.sample_bilinear(&format!("d:{}:snow_p50", date_iso), lat, lon).unwrap_or(0.0);
     let s90 = b.sample_bilinear(&format!("d:{}:snow_p90", date_iso), lat, lon).unwrap_or(s50).max(s50);
+    let sp1 = b.sample_bilinear(&format!("d:{}:snow_prob1", date_iso), lat, lon).unwrap_or(0.0);
+    let sp4 = b.sample_bilinear(&format!("d:{}:snow_prob4", date_iso), lat, lon).unwrap_or(0.0);
+    let snowlr = b.sample_bilinear(&format!("d:{}:snowlr_p50", date_iso), lat, lon).filter(|v| v.is_finite() && (1.0..=35.0).contains(v));
     let ice = b.sample_bilinear(&format!("d:{}:ice_in", date_iso), lat, lon).unwrap_or(0.0);
+    let i10 = b.sample_bilinear(&format!("d:{}:ice_p10", date_iso), lat, lon).unwrap_or(0.0);
+    let i50 = b.sample_bilinear(&format!("d:{}:ice_p50", date_iso), lat, lon).unwrap_or(ice);
+    let i90 = b.sample_bilinear(&format!("d:{}:ice_p90", date_iso), lat, lon).unwrap_or(i50).max(i50);
+    let ip010 = b.sample_bilinear(&format!("d:{}:ice_prob010", date_iso), lat, lon).unwrap_or(0.0);
+    let ip025 = b.sample_bilinear(&format!("d:{}:ice_prob025", date_iso), lat, lon).unwrap_or(0.0);
+    let pt_rain = b.sample_bilinear(&format!("d:{}:ptype_rain", date_iso), lat, lon).unwrap_or(0.0);
+    let pt_fzra = b.sample_bilinear(&format!("d:{}:ptype_fzra", date_iso), lat, lon).unwrap_or(0.0);
+    let pt_snow = b.sample_bilinear(&format!("d:{}:ptype_snow", date_iso), lat, lon).unwrap_or(0.0);
+    let pt_sleet = b.sample_bilinear(&format!("d:{}:ptype_sleet", date_iso), lat, lon).unwrap_or(0.0);
     let tstm = b.sample_bilinear(&format!("d:{}:tstm", date_iso), lat, lon).unwrap_or(0.0);
     let gust = b.sample_bilinear(&format!("d:{}:gust_mph", date_iso), lat, lon).unwrap_or(0.0);
 
@@ -525,9 +538,22 @@ pub fn sample_nbm_day(expected_cycle_utc: &str, lat: f64, lon: f64, date_iso: &s
         tmin_p90_f: tmin.map(|v| round1(v + Z90 * tmin_sd)),
         pop12_max_pct: pop12.clamp(0.0, 100.0).round() as u8,
         qpf_in: round2(qpf.max(0.0)),
+        snow_p10_in: round2(s10.max(0.0).min(s50.max(0.0))),
         snow_p50_in: round2(s50.max(0.0)),
         snow_p90_in: round2(s90.max(0.0)),
+        snow_prob_1in_pct: sp1.clamp(0.0, 100.0).round() as u8,
+        snow_prob_4in_pct: sp4.clamp(0.0, 100.0).round() as u8,
+        snowlr_p50: snowlr.map(round1),
         ice_in: round2(ice.max(0.0)),
+        ice_p10_in: round2(i10.max(0.0).min(i50.max(0.0))),
+        ice_p50_in: round2(i50.max(0.0)),
+        ice_p90_in: round2(i90.max(0.0)),
+        ice_prob_010_pct: ip010.clamp(0.0, 100.0).round() as u8,
+        ice_prob_025_pct: ip025.clamp(0.0, 100.0).round() as u8,
+        ptype_rain_pct: pt_rain.clamp(0.0, 100.0).round() as u8,
+        ptype_fzra_pct: pt_fzra.clamp(0.0, 100.0).round() as u8,
+        ptype_snow_pct: pt_snow.clamp(0.0, 100.0).round() as u8,
+        ptype_sleet_pct: pt_sleet.clamp(0.0, 100.0).round() as u8,
         tstm_max_pct: tstm.clamp(0.0, 100.0).round() as u8,
         gust_max_mph: gust.max(0.0).round() as u16,
     })
@@ -584,6 +610,9 @@ pub fn sample_hrrr_city(expected_cycle_utc: &str, lat: f64, lon: f64) -> Option<
         shear_0_3km_kt: b.sample_bilinear("shear03_kt", lat, lon).unwrap_or(0.0).max(0.0).round() as i32,
         shear_0_1km_kt: b.sample_bilinear("shear01_kt", lat, lon).unwrap_or(0.0).max(0.0).round() as i32,
         sherbs3: round2(b.sample_bilinear("sherbs3", lat, lon).unwrap_or(0.0).max(0.0)),
+        mosh: round2(b.sample_bilinear("mosh", lat, lon).unwrap_or(0.0).max(0.0)),
+        cape_0_3km_jkg: b.sample_bilinear("cape03", lat, lon).unwrap_or(0.0).max(0.0).round() as i32,
+        muli_k: b.sample_bilinear("muli", lat, lon).map(round1),
         stp: round2(b.sample_bilinear("stp", lat, lon).unwrap_or(0.0).max(0.0)),
         scp: round2(b.sample_bilinear("scp", lat, lon).unwrap_or(0.0).max(0.0)),
         uh25_max: round1(b.sample_bilinear("uh25", lat, lon).unwrap_or(0.0).max(0.0)),

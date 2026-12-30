@@ -34,31 +34,38 @@ from ar_hubs import (
 )
 
 S3_BASE = "https://noaa-nws-graphcastgfs-pds.s3.amazonaws.com"
+NOMADS_BASE = "https://nomads.ncep.noaa.gov/pub/data/nccf/com/aigfs/prod"
+AIGFS_BASES = [S3_BASE, NOMADS_BASE]
 CT = ZoneInfo("America/Chicago")
 
-# True consecutive 6-hourly steps across ALL 14 days (f006..f336): eliminates BOTH 2x APCP
-# convective aliasing AND 12h diurnal-phase clipping for a single deterministic member (~4-5s total!).
-SFC_STEPS = list(range(6, 337, 6))
-PRES_STEPS = list(range(24, 337, 24))  # Daily 500 hPa height & 850 hPa temp
+# True consecutive 6-hourly steps across full 16-day operational horizon (f006..f384, AIGFS v1.1):
+# eliminates BOTH 2x APCP convective aliasing AND 12h diurnal-phase clipping (~5s total!).
+SFC_STEPS = list(range(6, 385, 6))
+PRES_STEPS = list(range(24, 385, 24))  # Daily 500 hPa height & 850 hPa temp
 
 
-def discover_latest_aigfs_cycle(sess) -> Tuple[dt.datetime, str, str]:
+def discover_latest_aigfs_cycle(sess) -> Tuple[dt.datetime, str, str, int]:
+    """Find newest completed operational NOAA AIGFS v1.1 cycle.
+    Strictly prefers AWS S3 across the past 24h (zero rate-limiting, ~4s full 16-day decode)
+    and only falls back to NOMADS if S3 has no complete cycle."""
     now_utc = dt.datetime.now(dt.timezone.utc)
     base_hr = (now_utc.hour // 6) * 6
     anchor = now_utc.replace(hour=base_hr, minute=0, second=0, microsecond=0)
-    for step in range(8):
-        cyc_dt = anchor - dt.timedelta(hours=6 * step)
-        ymd = cyc_dt.strftime("%Y%m%d")
-        hh = cyc_dt.strftime("%H")
-        prefix = f"{S3_BASE}/aigfs.{ymd}/{hh}/model/atmos/grib2"
-        probe = f"{prefix}/aigfs.t{hh}z.sfc.f336.grib2.idx"
-        try:
-            r = sess.head(probe, timeout=8)
-            if r.status_code == 200:
-                return cyc_dt, prefix, hh
-        except Exception:
-            continue
-    raise RuntimeError("No complete NOAA AIGFS 0.25° cycle found on AWS S3")
+    for base in AIGFS_BASES:
+        for max_step in (384, 336):
+            for step in range(6):
+                cyc_dt = anchor - dt.timedelta(hours=6 * step)
+                ymd = cyc_dt.strftime("%Y%m%d")
+                hh = cyc_dt.strftime("%H")
+                prefix = f"{base}/aigfs.{ymd}/{hh}/model/atmos/grib2"
+                probe = f"{prefix}/aigfs.t{hh}z.sfc.f{max_step:03d}.grib2.idx"
+                try:
+                    r = sess.head(probe, timeout=8)
+                    if r.status_code == 200:
+                        return cyc_dt, prefix, hh, max_step
+                except Exception:
+                    continue
+    raise RuntimeError("No complete NOAA AIGFS 0.25° cycle found on AWS S3 or NOMADS")
 
 
 def parse_wgrib2_idx(text: str, matchers: Dict[str, Tuple[str, str]]) -> Dict[str, Tuple[int, Optional[int]]]:
@@ -100,7 +107,9 @@ def main() -> None:
     _args = ap.parse_args()
 
     sess = make_session()
-    cyc_dt, prefix, hh = discover_latest_aigfs_cycle(sess)
+    cyc_dt, prefix, hh, max_step = discover_latest_aigfs_cycle(sess)
+    sfc_steps = [s for s in SFC_STEPS if s <= max_step]
+    pres_steps = [s for s in PRES_STEPS if s <= max_step]
 
     sfc_matchers = {
         "t2m": ("TMP", "2 m above ground"),
@@ -130,8 +139,8 @@ def main() -> None:
 
     jobs: List[Tuple[int, str, str, Tuple[int, Optional[int]]]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        f_sfc = [ex.submit(_fetch_sfc_idx, s) for s in SFC_STEPS]
-        f_pres = [ex.submit(_fetch_pres_idx, s) for s in PRES_STEPS]
+        f_sfc = [ex.submit(_fetch_sfc_idx, s) for s in sfc_steps]
+        f_pres = [ex.submit(_fetch_pres_idx, s) for s in pres_steps]
         for fut in f_sfc + f_pres:
             step, url, fmap = fut.result()
             for fld, rng in fmap.items():
@@ -238,7 +247,7 @@ def main() -> None:
 
     out = {
         "cycle_utc": cyc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "cycle_label": cyc_dt.strftime("%b %-d %HZ NOAA AIGFS 0.25°"),
+        "cycle_label": cyc_dt.strftime("%b %-d %HZ NOAA AIGFS v1.1 0.25°"),
         "records_decoded": decoded_count,
         "elapsed_ms": int(round((time.time() - t0) * 1000)),
         "cities": cities_out,

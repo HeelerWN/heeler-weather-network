@@ -244,7 +244,9 @@ function friendlyProductLabel(id: string, fallback: string): string {
     case 'zdr_col':
       return '3D Updraft (ZDR Col)';
     case 'qpe_ra':
-      return 'Rain Rate (R(A))';
+      return 'Rain Rate R(A)/KDP';
+    case 'kdp':
+      return 'Liquid Core (KDP)';
     case 'sw':
       return 'Turbulence';
     default:
@@ -317,6 +319,8 @@ function useRadarPaneData(
 
   useEffect(() => {
     if (!enabled || isMosaic) {
+      setScans([]);
+      setRenderedFrames({});
       setError(null);
       setListLoading(false);
       setLoadingCount(0);
@@ -327,6 +331,9 @@ function useRadarPaneData(
     let cancelled = false;
     setListLoading(true);
     setError(null);
+    // Clear previous site/product sweeps immediately so stale imagery or TDS alerts never leak across switches
+    setRenderedFrames({});
+    setScans((prev) => (prev.length && prev[0]?.scan_key?.startsWith(cfg.site) ? prev : []));
 
     api
       .radarScans(cfg.site, frameCount)
@@ -407,6 +414,8 @@ function useRadarPaneData(
       })
       .catch((e) => {
         if (!cancelled && gen === loadGenRef.current) {
+          setScans([]);
+          setRenderedFrames({});
           setListLoading(false);
           setLoadingCount(0);
           setError(e instanceof Error ? e.message : String(e));
@@ -504,15 +513,17 @@ function RadarPaneView({
 
   const activeSweep: RadarSweepResponse | null = useMemo(() => {
     if (isMosaic) return null;
-    if (activeScan && renderedFrames[activeScan.scan_key]) {
+    const matchesCfg = (hit: RadarSweepResponse | undefined): hit is RadarSweepResponse =>
+      !!hit && hit.site === cfg.site && hit.product === cfg.product;
+    if (activeScan && matchesCfg(renderedFrames[activeScan.scan_key])) {
       return renderedFrames[activeScan.scan_key];
     }
     for (let i = scans.length - 1; i >= 0; i--) {
       const hit = renderedFrames[scans[i].scan_key];
-      if (hit) return hit;
+      if (matchesCfg(hit)) return hit;
     }
     return null;
-  }, [isMosaic, activeScan, renderedFrames, scans]);
+  }, [isMosaic, activeScan, renderedFrames, scans, cfg.site, cfg.product]);
 
   const activeMosaicFrame = isMosaic
     ? mosaicSlice[clampedIdx] ?? mosaicSlice[mosaicSlice.length - 1] ?? null
@@ -669,6 +680,14 @@ function RadarPaneView({
           </>
         )}
       </div>
+      {!isMosaic && (activeSweep?.tds_detections?.length ?? 0) > 0 && (
+        <div className="mt-1 inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded bg-fuchsia-600/30 border border-fuchsia-400/70 text-[10px] font-bold text-fuchsia-200 animate-pulse">
+          <ShieldAlert className="w-3 h-3 text-fuchsia-300 shrink-0" />
+          <span>
+            Possible TDS ({activeSweep!.tds_detections!.length}) · Verify NWS Warnings
+          </span>
+        </div>
+      )}
     </div>
   ) : null;
 
@@ -947,6 +966,7 @@ function RadarPaneView({
         deps={[
           isMosaic,
           activeSweep?.image_url,
+          activeSweep?.tds_detections,
           opacity,
           activeMosaicFrame?.layer,
           cfg.site,
@@ -1005,6 +1025,46 @@ function RadarPaneView({
               { className: 'heeler-tooltip', direction: 'top' }
             );
             tower.addTo(grp);
+
+            // Automated Dual-Pol Tornado Debris Signature (TDS) detections (Ryzhkov/Schultz CC + dBZ + freezing-level screen)
+            if (activeSweep.tds_detections?.length) {
+              const pinRenderer = getPinSvgRenderer(map);
+              for (const tds of activeSweep.tds_detections) {
+                if (!Number.isFinite(tds.lat) || !Number.isFinite(tds.lon)) continue;
+                const minCc = Number.isFinite(tds.min_cc) ? tds.min_cc : 0;
+                const maxDbz = Number.isFinite(tds.max_dbz) ? tds.max_dbz : 0;
+                const htKm = Number.isFinite(tds.height_km) ? tds.height_km : 0;
+                L.circleMarker([tds.lat, tds.lon], {
+                  pane: 'pinPane',
+                  renderer: pinRenderer,
+                  interactive: false,
+                  radius: 13,
+                  color: '#e879f9',
+                  weight: 2.5,
+                  dashArray: '4 3',
+                  fillColor: '#d946ef',
+                  fillOpacity: 0.22,
+                }).addTo(grp);
+
+                const tdsDot = L.circleMarker([tds.lat, tds.lon], {
+                  pane: 'pinPane',
+                  renderer: pinRenderer,
+                  radius: 6,
+                  color: '#ffffff',
+                  weight: 2,
+                  fillColor: '#c026d3',
+                  fillOpacity: 0.96,
+                });
+                const tdsHtml = `<div class="space-y-0.5">
+                  <div class="font-bold text-fuchsia-300">⚠️ Possible Tornado Debris Signature (TDS)</div>
+                  <div class="text-[11px] text-slate-100">Min CC: <strong>${minCc.toFixed(2)}</strong> · Max Ref: <strong>${maxDbz.toFixed(0)} dBZ</strong> · Beam Ht: ${htKm.toFixed(1)} km</div>
+                  <div class="text-[10px] text-amber-200">Automated dual-pol radar check — follow official NWS Tornado Warnings</div>
+                </div>`;
+                tdsDot.bindTooltip(tdsHtml, { className: 'heeler-tooltip', direction: 'top' });
+                tdsDot.bindPopup(tdsHtml, { className: 'heeler-tooltip' });
+                tdsDot.addTo(grp);
+              }
+            }
           }
 
           // Time-synced NOAA GOES-19 GLM Total Lightning flashes (5-min bucket matched to active radar frame)
@@ -1026,6 +1086,31 @@ function RadarPaneView({
                 { className: 'heeler-tooltip', direction: 'top' }
               );
               marker.addTo(grp);
+            }
+          }
+
+          // NOAA GOES-19 Schultz 2σ Lightning Jump rapid-intensification cell halos
+          if (showGlmLightning && goesData?.summary?.lightning_jump_cells?.length) {
+            const alertRenderer = getAlertSvgRenderer(map);
+            for (const cell of goesData.summary.lightning_jump_cells) {
+              if (!Number.isFinite(cell.lat) || !Number.isFinite(cell.lon)) continue;
+              const sigma = Number.isFinite(cell.sigma) ? cell.sigma : 2.0;
+              const rateFpm = Number.isFinite(cell.rate_fpm) ? cell.rate_fpm : 0;
+              const jumpHalo = L.circleMarker([cell.lat, cell.lon], {
+                pane: 'alertPane',
+                renderer: alertRenderer,
+                radius: 13,
+                color: '#f59e0b',
+                weight: 2.5,
+                dashArray: '4 3',
+                fillColor: '#fbbf24',
+                fillOpacity: 0.18,
+              });
+              jumpHalo.bindTooltip(
+                `<div class="space-y-0.5"><div class="font-bold text-amber-300">⚡ Lightning Jump (+${sigma.toFixed(1)}σ · ${rateFpm.toFixed(0)} fl/min)</div><div class="text-[11px] text-slate-200">Rapid updraft intensification near ${escapeHtml(cell.nearest_hub)}</div></div>`,
+                { className: 'heeler-tooltip', direction: 'top' }
+              );
+              jumpHalo.addTo(grp);
             }
           }
         }}
@@ -1824,6 +1909,21 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
             >
               <Zap className="w-3 h-3" />
               Reports{totalReportCount > 0 ? ` (${totalReportCount})` : ''}
+            </button>
+
+            <button
+              type="button"
+              aria-pressed={showProbSevere}
+              onClick={() => setShowProbSevere((v) => !v)}
+              title="Toggle live 2-minute NOAA ProbSevere v3 severe storm cell tracks"
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border transition cursor-pointer ${
+                showProbSevere
+                  ? 'bg-amber-600/20 text-amber-800 dark:text-amber-300 border-amber-500/40'
+                  : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              <Sparkles className="w-3 h-3" />
+              Storm Cells{probSevereCells.filter((c) => c.prob_severe >= 15).length > 0 ? ` (${probSevereCells.filter((c) => c.prob_severe >= 15).length})` : ''}
             </button>
 
             <button

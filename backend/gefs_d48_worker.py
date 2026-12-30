@@ -322,9 +322,16 @@ def main() -> None:
                 d_max = _nmax(dpt_f[r0:r1, c0:c1], 40.0)
                 sh_max = _nmax(sh06_kt[r0:r1, c0:c1], 25.0)
                 p_max = _nmax(apcp_in[r0:r1, c0:c1], 0.0)
-                # Select the most convectively unstable synoptic time slice (18Z / 00Z / 06Z) for this city & convective day
-                moist_gate = 1.0 if d_max >= 46.0 else 0.05
-                slice_score = moist_gate * (c_max + 12.0 * sh_max + 250.0 * min(1.0, p_max)) + (5.0 if fh == center_fh else 0.0)
+                # B-03 Train-Serve Parity Guard: model was Platt-calibrated on canonical 00Z (`center_fh`).
+                # Prefer exact `center_fh` on normal convective days to avoid 3-slice order-statistic inflation,
+                # falling back to `18Z`/`06Z` ONLY when `00Z` is post-frontal dry (`d_max < 48°F`) while
+                # an earlier/later window carries genuine moist instability (`d_max >= 52°F` & `c_max >= 250`).
+                is_canonical = (fh == center_fh)
+                if is_canonical:
+                    slice_score = 10_000.0 + c_max + 12.0 * sh_max if d_max >= 48.0 else (c_max + 12.0 * sh_max)
+                else:
+                    moist_active = (d_max >= 52.0 and c_max >= 250.0)
+                    slice_score = (5_000.0 + c_max + 12.0 * sh_max + 250.0 * min(1.0, p_max)) if moist_active else -1.0
                 if hid not in best_city_score or slice_score > best_city_score[hid]:
                     best_city_score[hid] = slice_score
                     city_vecs[hid] = [

@@ -30,8 +30,9 @@ import math
 import struct
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import List, Tuple
 
 import lightgbm as lgb
 import numpy as np
@@ -47,8 +48,33 @@ HOURLY_PARQUET = DATA_DIR / "ar_ml_mos_v3_hourly.parquet"
 OUT_JSON = ROOT / "backend-rs" / "data" / "ml_mos_arkansas.json"
 
 START_DATE = "2022-12-01"
-END_DATE = "2026-12-16"
-HOLDOUT_CUTOFF = "2025-12-15"  # 3 full years train, 1 full unseen year holdout!
+def _dynamic_end_date() -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%d")
+
+def _dynamic_windows(end_date_str: str) -> List[Tuple[str, str]]:
+    end_dt = datetime.strptime(end_date_str, "%Y-%m-%d")
+    wins: List[Tuple[str, str]] = [
+        ("2022-11-30T00:00Z", "2023-06-01T00:00Z"),
+        ("2023-05-31T00:00Z", "2023-12-01T00:00Z"),
+        ("2023-11-30T00:00Z", "2024-06-01T00:00Z"),
+        ("2024-05-31T00:00Z", "2024-12-01T00:00Z"),
+        ("2024-11-30T00:00Z", "2025-06-01T00:00Z"),
+        ("2025-05-31T00:00Z", "2025-12-01T00:00Z"),
+        ("2025-11-30T00:00Z", "2026-06-01T00:00Z"),
+    ]
+    cur_start = datetime(2026, 5, 31)
+    while cur_start < end_dt:
+        nxt = min(end_dt + timedelta(days=1), cur_start + timedelta(days=185))
+        wins.append((cur_start.strftime("%Y-%m-%dT00:00Z"), nxt.strftime("%Y-%m-%dT00:00Z")))
+        cur_start = nxt - timedelta(days=1)
+        if nxt >= end_dt + timedelta(days=1):
+            break
+    return wins
+
+END_DATE = _dynamic_end_date()
+# A-04: Maintain >=7-day temporal gap buffer between train end and 1-year rolling holdout start
+HOLDOUT_CUTOFF = (datetime.strptime(END_DATE, "%Y-%m-%d") - timedelta(days=365)).strftime("%Y-%m-%d")
+TRAIN_END_WITH_GAP = (datetime.strptime(HOLDOUT_CUTOFF, "%Y-%m-%d") - timedelta(days=7)).strftime("%Y-%m-%d")
 
 STATIONS = [
     {"id": "LIT", "icao": "KLIT", "name": "Little Rock", "lat": 34.727, "lon": -92.236},
@@ -65,16 +91,7 @@ STATIONS = [
     {"id": "RUE", "icao": "KRUE", "name": "Russellville", "lat": 35.258, "lon": -93.095},
 ]
 
-WINDOWS = [
-    ("2022-11-30T00:00Z", "2023-06-01T00:00Z"),
-    ("2023-05-31T00:00Z", "2023-12-01T00:00Z"),
-    ("2023-11-30T00:00Z", "2024-06-01T00:00Z"),
-    ("2024-05-31T00:00Z", "2024-12-01T00:00Z"),
-    ("2024-11-30T00:00Z", "2025-06-01T00:00Z"),
-    ("2025-05-31T00:00Z", "2025-12-01T00:00Z"),
-    ("2025-11-30T00:00Z", "2026-06-01T00:00Z"),
-    ("2026-05-31T00:00Z", "2026-12-17T00:00Z"),
-]
+WINDOWS = _dynamic_windows(END_DATE)
 
 # Daily 21-feature vector (v2's 20 features + exact 1 km Cold-Drainage Index `cdi_ft`)
 DAILY_TEMP_FEATURES = [
@@ -774,7 +791,7 @@ def train_daily_heads(dem: OfflineDem):
         })
 
     fdf = pd.DataFrame(rows).sort_values("day").reset_index(drop=True)
-    tr = fdf[fdf["day"] <= HOLDOUT_CUTOFF].copy()
+    tr = fdf[fdf["day"] <= TRAIN_END_WITH_GAP].copy()
     va = fdf[fdf["day"] > HOLDOUT_CUTOFF].copy()
 
     hi_mod, hi_m = train_reg_head(
@@ -844,9 +861,9 @@ def main():
     hdf = engineer_hourly_features(raw_hourly)
     print(f"Engineered {len(hdf):,} clean Arkansas 3-hourly rows ({hdf['date_str'].min()} .. {hdf['date_str'].max()}).", flush=True)
 
-    tr_h = hdf[hdf["date_str"] <= HOLDOUT_CUTOFF].copy()
+    tr_h = hdf[hdf["date_str"] <= TRAIN_END_WITH_GAP].copy()
     va_h = hdf[hdf["date_str"] > HOLDOUT_CUTOFF].copy()
-    print(f"Strict chronological hourly split: train={len(tr_h):,} (<= {HOLDOUT_CUTOFF}) | unseen holdout={len(va_h):,} (> {HOLDOUT_CUTOFF})", flush=True)
+    print(f"Strict chronological hourly split: train={len(tr_h):,} (<= {TRAIN_END_WITH_GAP}) | 7d gap | unseen holdout={len(va_h):,} (> {HOLDOUT_CUTOFF})", flush=True)
 
     # 2. Train Daily ML-MOS v3 heads (with 1 km DEM + CDI)
     daily_res = train_daily_heads(dem)
@@ -881,7 +898,7 @@ def main():
     cold_wet["is_frozen"] = (cold_wet["ptype_class"] != "RAIN").astype(np.float64)
     print(f"  Arkansas cold-precip METAR rows (T <= 44°F): {len(cold_wet):,} | breakdown: {cold_wet['ptype_class'].value_counts().to_dict()}", flush=True)
 
-    tr_cw = cold_wet[cold_wet["date_str"] <= HOLDOUT_CUTOFF].copy()
+    tr_cw = cold_wet[cold_wet["date_str"] <= TRAIN_END_WITH_GAP].copy()
     va_cw = cold_wet[cold_wet["date_str"] > HOLDOUT_CUTOFF].copy()
     # Baseline thermal heuristic (what simple apps do): frozen if ens_temp_f <= 32 else 0
     base_frozen_va = (va_cw["ens_temp_f"].to_numpy() <= 32.5).astype(np.float64)
@@ -893,7 +910,7 @@ def main():
     # Ice (FZRA/PL) vs Snow (SN) conditional classifier among wintry precip hours
     wintry = cold_wet[cold_wet["ptype_class"].isin(["ICE", "SNOW"])].copy()
     wintry["is_ice"] = (wintry["ptype_class"] == "ICE").astype(np.float64)
-    tr_wi = wintry[wintry["date_str"] <= HOLDOUT_CUTOFF].copy()
+    tr_wi = wintry[wintry["date_str"] <= TRAIN_END_WITH_GAP].copy()
     va_wi = wintry[wintry["date_str"] > HOLDOUT_CUTOFF].copy()
     if len(tr_wi) >= 80 and len(va_wi) >= 20 and tr_wi["is_ice"].nunique() > 1 and va_wi["is_ice"].nunique() > 1:
         base_ice_va = np.full(len(va_wi), float(tr_wi["is_ice"].mean()))

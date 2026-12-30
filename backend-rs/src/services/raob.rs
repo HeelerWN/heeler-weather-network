@@ -23,7 +23,14 @@ pub struct RaobSounding {
     pub lapse_rate_700_500_c_km: Option<f64>,
     pub freezing_level_agl_ft: Option<i32>,
     pub shear_0_1km_kt: Option<f64>,
+    #[serde(default)]
+    pub shear_0_3km_kt: Option<f64>,
     pub shear_0_6km_kt: Option<f64>,
+    /// Observed 0–500 m AGL Storm-Relative Helicity (m²/s², Coffer et al. 2019 #1 tornado discriminator)
+    #[serde(default)]
+    pub srh_0_500m: Option<i32>,
+    #[serde(default)]
+    pub srh_0_1km: Option<i32>,
     pub pwat_in: Option<f64>,
     pub surface_inversion_c: Option<f64>,
     #[serde(default)]
@@ -212,19 +219,32 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
     let mut pa_jkg = 0.0_f64;
     let mut na_jkg = 0.0_f64;
     let mut found_warm_top = false;
-    let mut ice_nuc = false;
+    let mut min_sat_temp_c = 10.0_f64;
     let mut low_moist = false;
     const RD: f64 = 287.05;
     for &(p, t, _tw, rh_opt) in &tw_prof {
         if let Some(rh) = rh_opt {
-            if t <= -10.0 && rh >= 70.0 {
-                ice_nuc = true;
+            if rh >= 75.0 && t < min_sat_temp_c {
+                min_sat_temp_c = t;
             }
             if p >= 700.0 && rh >= 85.0 {
                 low_moist = true;
             }
         }
     }
+    // Birk et al. (2021 WAF) / Baumgardt ice-nucleation ProbIce(T_min_sat):
+    // Supercooled stratus clouds down to -8°C remain predominantly liquid (~16% ice), rising steeply
+    // through -10°C (~50%) to 100% ice by -14°C — preserving classic -6..-9°C Arkansas freezing drizzle!
+    let prob_ice = if min_sat_temp_c <= -14.0 {
+        1.0
+    } else if min_sat_temp_c >= -4.0 {
+        0.0
+    } else {
+        let x = (-4.0 - min_sat_temp_c) / 10.0;
+        // Convex power curve: x(-6°C)=0.2 -> 0.03, x(-8°C)=0.4 -> 0.16, x(-10.5°C)=0.65 -> 0.42, x(-11°C)=0.7 -> 0.49
+        x.powf(2.0).clamp(0.0, 1.0)
+    };
+    let ice_nuc = prob_ice >= 0.50;
     // Integrate Birk et al. (2021) Positive Area (PA) and Negative Area (NA) top-down (500 hPa -> surface)
     // with exact linear ln(p) zero-crossing interpolation at Tw = 0°C so:
     //  1. Shallow 850 hPa (+2°C) warm noses bracketed by sub-freezing 925/700 hPa levels are never averaged out to 0!
@@ -282,19 +302,26 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
     }
     let pa_rounded = (pa_jkg * 10.0).round() / 10.0;
     let na_rounded = (na_jkg * 10.0).round() / 10.0;
+    // Birk et al. (2021 WAF) exact logarithmic wet-bulb refreezing probability:
+    //   ProbPL(%) = clamp(2.3 * RE_Tw - 42.0 * ln(ME_Tw + 1.0) + 3.0, 0..=100) * prob_ice
+    // Replaces linear Bourgouin (46 + 0.66*PA), accurately separating sleet (>=70%), wintry mix (20-70%),
+    // and freezing rain (<20%) across the full Mid-South warm-nose spectrum!
+    // Apply `prob_ice` consistently across all elevated warm noses (`pa_jkg >= 2.0`), preventing the
+    // PA = 9.9 vs 10.1 J/kg discontinuity where zero-ice stratus previously flipped from Sleet to Freezing Rain!
     let winter_ptype_diag = if sfc_tw_c <= 1.2 {
-        if pa_jkg >= 12.0 && sfc_tw_c <= 0.5 {
-            let sleet_thresh = 46.0 + 0.66 * pa_jkg;
-            if na_jkg >= sleet_thresh + 20.0 {
+        if pa_jkg >= 2.0 && sfc_tw_c <= 0.5 {
+            let prob_pl = (2.3 * na_jkg - 42.0 * (pa_jkg + 1.0).ln() + 3.0).clamp(0.0, 100.0)
+                * prob_ice.max(0.25);
+            if prob_ice < 0.35 && prob_pl < 25.0 {
+                Some("Freezing Rain".to_string())
+            } else if prob_pl >= 70.0 {
                 Some("Sleet".to_string())
-            } else if na_jkg >= sleet_thresh - 15.0 {
+            } else if prob_pl >= 20.0 {
                 Some("Wintry Mix".to_string())
             } else {
                 Some("Freezing Rain".to_string())
             }
-        } else if pa_jkg >= 2.0 && sfc_tw_c <= 0.5 {
-            Some(if na_jkg >= 55.0 { "Sleet" } else { "Wintry Mix" }.to_string())
-        } else if !ice_nuc && low_moist && sfc_tw_c <= 0.0 {
+        } else if prob_ice < 0.35 && low_moist && sfc_tw_c <= 0.0 {
             Some("Freezing Drizzle".to_string())
         } else if sfc_tw_c <= 0.8 {
             Some("Snow".to_string())
@@ -365,11 +392,91 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
         }
         _ => None,
     };
+    let shear_0_3km_kt = match (sfc_uv, wind_near_agl(3000.0, 450.0)) {
+        (Some((u0, v0)), Some((u3, v3))) => {
+            Some((((u3 - u0).hypot(v3 - v0)) * 10.0).round() / 10.0)
+        }
+        _ => None,
+    };
     let shear_0_6km_kt = match (sfc_uv, wind_near_agl(6000.0, 650.0)) {
         (Some((u0, v0)), Some((u6, v6))) => {
             Some((((u6 - u0).hypot(v6 - v0)) * 10.0).round() / 10.0)
         }
         _ => None,
+    };
+
+    // Observed Bunkers Right-Moving Storm Motion & 0–500 m / 0–1 km AGL SRH (Coffer et al. 2019)
+    let (srh_0_500m, srh_0_1km) = {
+        let mut w_pts: Vec<(f64, f64, f64)> = levels
+            .iter()
+            .filter_map(|l| {
+                let agl = l.hght - sfc_hght;
+                // Include up to 8,000 m AGL so mandatory 400 hPa (~7,000–7,400 m) always brackets 6,000 m AGL!
+                if !(0.0..=8000.0).contains(&agl) {
+                    return None;
+                }
+                let (u_kt, v_kt) = wind_uv(l.drct?, l.sknt?);
+                Some((agl, u_kt * 0.514444, v_kt * 0.514444))
+            })
+            .collect();
+        w_pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let interp_uv = |z: f64| -> Option<(f64, f64)> {
+            if w_pts.len() < 2 {
+                return None;
+            }
+            if z <= w_pts[0].0 {
+                return Some((w_pts[0].1, w_pts[0].2));
+            }
+            for pair in w_pts.windows(2) {
+                if z >= pair[0].0 && z <= pair[1].0 && pair[1].0 > pair[0].0 {
+                    let f = (z - pair[0].0) / (pair[1].0 - pair[0].0);
+                    return Some((
+                        pair[0].1 + f * (pair[1].1 - pair[0].1),
+                        pair[0].2 + f * (pair[1].2 - pair[0].2),
+                    ));
+                }
+            }
+            None
+        };
+        if let (Some((u0, v0)), Some((u6, v6))) = (interp_uv(0.0), interp_uv(6000.0)) {
+            let mut u_mean = 0.0;
+            let mut v_mean = 0.0;
+            let mut n_m = 0usize;
+            for step in 0..=12 {
+                if let Some((u, v)) = interp_uv(step as f64 * 500.0) {
+                    u_mean += u;
+                    v_mean += v;
+                    n_m += 1;
+                }
+            }
+            if n_m >= 6 {
+                u_mean /= n_m as f64;
+                v_mean /= n_m as f64;
+                let du = u6 - u0;
+                let dv = v6 - v0;
+                let smag = du.hypot(dv).max(1e-3);
+                // Right-of-shear Bunkers ID deviation: D = 7.5 m/s perpendicular right (+dv, -du)
+                let cx = u_mean + 7.5 * (dv / smag);
+                let cy = v_mean - 7.5 * (du / smag);
+                let integrate_srh = |top_m: f64| -> Option<i32> {
+                    let n_steps = (top_m / 100.0) as usize;
+                    let mut sum = 0.0_f64;
+                    let mut prev = interp_uv(0.0)?;
+                    for k in 1..=n_steps {
+                        let cur = interp_uv(k as f64 * 100.0)?;
+                        // SRH_layer = (u_k+1 - cx)(v_k - cy) - (u_k - cx)(v_k+1 - cy)
+                        sum += (cur.0 - cx) * (prev.1 - cy) - (prev.0 - cx) * (cur.1 - cy);
+                        prev = cur;
+                    }
+                    Some(sum.round() as i32)
+                };
+                (integrate_srh(500.0), integrate_srh(1000.0))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        }
     };
 
     // Integrated Precipitable Water (PWAT in inches) across valid (pres, dwpc) layers
@@ -413,6 +520,9 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
     if let Some(s6) = shear_0_6km_kt {
         summary_parts.push(format!("0-6km shear {:.0} kt", s6));
     }
+    if let Some(s500) = srh_0_500m.filter(|&v| v >= 80) {
+        summary_parts.push(format!("0-500m SRH {} m²/s²", s500));
+    }
     if let Some(pw) = pwat_in {
         summary_parts.push(format!("PWAT {:.2}\"", pw));
     }
@@ -453,7 +563,10 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
         lapse_rate_700_500_c_km,
         freezing_level_agl_ft,
         shear_0_1km_kt,
+        shear_0_3km_kt,
         shear_0_6km_kt,
+        srh_0_500m,
+        srh_0_1km,
         pwat_in,
         surface_inversion_c,
         bourgouin_pa_jkg: Some(pa_rounded),
@@ -482,7 +595,7 @@ pub async fn fetch_latest_raob(
     station_id: &str,
 ) -> Option<RaobSounding> {
     let st = station_id.to_uppercase();
-    let cache_key = format!("raob_sounding:v1:{}", st);
+    let cache_key = format!("raob_sounding:v2:{}", st);
     if let Some(cached) = cache.get_fresh::<RaobSounding>(&cache_key) {
         return Some(cached);
     }

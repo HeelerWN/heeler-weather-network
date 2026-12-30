@@ -36,6 +36,7 @@ desktop-config.json
 *.pem
 *.key
 **/vapid_keys*.json
+**/admin.token
 **/monitor_push_subs.json
 **/ml_mos_backups/
 **/fb_previews/
@@ -43,9 +44,11 @@ desktop-config.json
 **/ml_mos_retrain_status.json
 *.tmp
 
-# Local-only host system monitor (never tracked in public repo)
+# Local-only host system monitor, architecture sandbox & third-party license cache (never tracked in public repo)
 infra/scripts/ai-monitor.py
 infra/scripts/launch-ai-monitor.sh
+heeler_architecture_3d.html
+.licenses/
 
 # Local ML/LLM training artifacts, downloaded datasets & weights (keep training/scripts/ tracked)
 training/.venv/

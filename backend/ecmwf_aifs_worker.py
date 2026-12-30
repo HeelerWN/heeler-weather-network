@@ -36,8 +36,8 @@ from ar_hubs import (
 )
 
 ECMWF_BASES = [
-    "https://data.ecmwf.int/forecasts",
     "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
+    "https://data.ecmwf.int/forecasts",
 ]
 CT = ZoneInfo("America/Chicago")
 
@@ -53,25 +53,26 @@ WANTED_FIELDS = {
 }
 
 
-def discover_latest_aifs_cycle(sess) -> Tuple[dt.datetime, str, str]:
+def discover_latest_aifs_cycle(sess) -> Tuple[dt.datetime, str, str, str]:
+    """Probe all 4 daily synoptic cycles (00Z/06Z/12Z/18Z) newest-first across S3 and ECMWF Open Data."""
     now_utc = dt.datetime.now(dt.timezone.utc)
-    base_hr = 12 if now_utc.hour >= 12 else 0
+    base_hr = (now_utc.hour // 6) * 6
     anchor = now_utc.replace(hour=base_hr, minute=0, second=0, microsecond=0)
-    for base in ECMWF_BASES:
-        for step in range(5):
-            cyc_dt = anchor - dt.timedelta(hours=12 * step)
-            ymd = cyc_dt.strftime("%Y%m%d")
-            hh = cyc_dt.strftime("%H")
-            prefix = f"{base}/{ymd}/{hh}z/aifs-single/0p25/oper"
-            stamp = f"{ymd}{hh}0000"
-            probe = f"{prefix}/{stamp}-168h-oper-fc.index"
+    for step in range(8):
+        cyc_dt = anchor - dt.timedelta(hours=6 * step)
+        ymd = cyc_dt.strftime("%Y%m%d")
+        hh = cyc_dt.strftime("%H")
+        rel_prefix = f"{ymd}/{hh}z/aifs-single/0p25/oper"
+        stamp = f"{ymd}{hh}0000"
+        for base in ECMWF_BASES:
+            probe = f"{base}/{rel_prefix}/{stamp}-168h-oper-fc.index"
             try:
                 r = sess.head(probe, timeout=8)
                 if r.status_code == 200:
-                    return cyc_dt, prefix, stamp
+                    return cyc_dt, rel_prefix, stamp, base
             except Exception:
                 continue
-    raise RuntimeError("No complete ECMWF AIFS 0.25° cycle found on ECMWF Open Data / S3")
+    raise RuntimeError("No complete ECMWF AIFS v2 0.25° cycle found on S3 / ECMWF Open Data")
 
 
 def parse_aifs_index(text: str, include_gh500: bool) -> Dict[str, Tuple[int, int]]:
@@ -97,58 +98,24 @@ def parse_aifs_index(text: str, include_gh500: bool) -> Dict[str, Tuple[int, int
     return wanted
 
 
-def decode_regular_grid_hubs(blob: bytes) -> np.ndarray:
-    gid = eccodes.codes_new_from_message(blob)
-    try:
-        ni = int(eccodes.codes_get(gid, "Ni"))
-        nj = int(eccodes.codes_get(gid, "Nj"))
-        lat0 = float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees"))
-        lon0 = float(eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees"))
-        dlat = float(eccodes.codes_get(gid, "jDirectionIncrementInDegrees"))
-        dlon = float(eccodes.codes_get(gid, "iDirectionIncrementInDegrees"))
-        j_pos = int(eccodes.codes_get(gid, "jScansPositively"))
-        vals = np.asarray(eccodes.codes_get_values(gid), dtype=np.float64)
-        grid = vals.reshape((nj, ni))
-    finally:
-        eccodes.codes_release(gid)
-
-    out = np.empty(len(AR_HUBS), dtype=np.float64)
-    for idx, (_hid, _name, lat, lon, _in_ar) in enumerate(AR_HUBS):
-        if lon0 >= 0.0:
-            c_f = ((lon % 360.0) - lon0) / dlon
-        else:
-            c_f = (lon - lon0) / dlon
-        r_f = ((lat - lat0) / dlat) if j_pos else ((lat0 - lat) / dlat)
-        r0 = max(0, min(nj - 2, int(math.floor(r_f))))
-        c0 = int(math.floor(c_f)) % ni
-        c1 = (c0 + 1) % ni
-        fr = max(0.0, min(1.0, r_f - r0))
-        fc = max(0.0, min(1.0, c_f - math.floor(c_f)))
-        out[idx] = (
-            grid[r0, c0] * (1.0 - fr) * (1.0 - fc)
-            + grid[r0, c1] * (1.0 - fr) * fc
-            + grid[r0 + 1, c0] * fr * (1.0 - fc)
-            + grid[r0 + 1, c1] * fr * fc
-        )
-    return out
-
-
 def main() -> None:
     t0 = time.time()
-    ap = argparse.ArgumentParser(description="Direct Zero-Quota ECMWF AIFS 0.25° Arkansas Extractor")
+    ap = argparse.ArgumentParser(description="Direct Zero-Quota ECMWF AIFS v2 (0.25°) Arkansas Extractor")
     ap.add_argument("--cache-dir", required=False, default="")
     _args = ap.parse_args()
 
     sess = make_session()
-    cyc_dt, prefix, stamp = discover_latest_aifs_cycle(sess)
+    cyc_dt, rel_prefix, stamp, primary_base = discover_latest_aifs_cycle(sess)
+    ordered_bases = [primary_base] + [b for b in ECMWF_BASES if b != primary_base]
 
     def _fetch_idx(step: int):
-        grib_url = f"{prefix}/{stamp}-{step}h-oper-fc.grib2"
-        idx_url = f"{prefix}/{stamp}-{step}h-oper-fc.index"
-        txt = http_get_text_bounded(sess, idx_url, timeout=12, retries=3)
-        if txt is not None:
-            return step, grib_url, parse_aifs_index(txt, include_gh500=(step % 24 == 0))
-        return step, grib_url, {}
+        for base in ordered_bases:
+            grib_url = f"{base}/{rel_prefix}/{stamp}-{step}h-oper-fc.grib2"
+            idx_url = f"{base}/{rel_prefix}/{stamp}-{step}h-oper-fc.index"
+            txt = http_get_text_bounded(sess, idx_url, timeout=12, retries=2)
+            if txt is not None:
+                return step, grib_url, parse_aifs_index(txt, include_gh500=(step % 24 == 0))
+        return step, "", {}
 
     step_idxs = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
@@ -250,7 +217,7 @@ def main() -> None:
 
     out = {
         "cycle_utc": cyc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "cycle_label": cyc_dt.strftime("%b %-d %HZ ECMWF AIFS 0.25°"),
+        "cycle_label": cyc_dt.strftime("%b %-d %HZ ECMWF AIFS v2 0.25°"),
         "resolution_km": 25.0,
         "records_decoded": decoded_count,
         "elapsed_ms": int(round((time.time() - t0) * 1000)),

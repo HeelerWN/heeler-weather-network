@@ -372,8 +372,50 @@ pub fn compute_live_topo_regime(
     })
 }
 
+/// Computes the maximum terrain ridge prominence (feet) along the line segment between two
+/// Arkansas domain coordinates using 6 interior DEM samples. Returns `0.0` over flat Delta terrain
+/// or when no intermediate point rises above both endpoints; returns positive feet when an Ozark
+/// or Ouachita mountain divide blocks air-mass exchange between station and target.
+pub fn ridge_barrier_prominence_ft(
+    data_dir: &str,
+    lat1: f64,
+    lon1: f64,
+    lat2: f64,
+    lon2: f64,
+) -> f64 {
+    let Some(dem) = global_dem(data_dir) else {
+        return 0.0;
+    };
+    let Some(e1) = dem.sample_ft(lat1, lon1) else {
+        return 0.0;
+    };
+    let Some(e2) = dem.sample_ft(lat2, lon2) else {
+        return 0.0;
+    };
+    let top_end = e1.max(e2);
+    let mut max_prom = 0.0_f64;
+    for step in 1..=6 {
+        let f = step as f64 / 7.0;
+        let lat = lat1 + (lat2 - lat1) * f;
+        let lon = lon1 + (lon2 - lon1) * f;
+        if let Some(em) = dem.sample_ft(lat, lon) {
+            let prom = em - top_end;
+            if prom > max_prom {
+                max_prom = prom;
+            }
+        }
+    }
+    max_prom
+}
+
 /// Adjusts a station's observed temperature to the target location's elevation & cold-air drainage
 /// position using the live measured Arkansas lapse rate & inversion contrast.
+///
+/// Incorporates the **Frei (2014) nonlinear cold-pool inversion profile**: during positive valley
+/// inversions (`lapse > 0`), inversion warming saturates smoothly above `h_inv = 1,200 ft` via
+/// `tanh(Δz / h_inv)` and reverts toward a free-atmosphere `-2.5°F/kft` lapse above the cold-pool
+/// cap so high Ozark summits (e.g. Mount Magazine at 2,753 ft) never extrapolate unrealistic +10°F
+/// warmth from a shallow river-valley radiation inversion.
 pub fn adjust_station_temp_for_topo(
     station_temp_f: f64,
     station_wind_mph: Option<f64>,
@@ -382,9 +424,24 @@ pub fn adjust_station_temp_for_topo(
     target_wind_mph: Option<f64>,
     regime: &LiveTopoRegime,
 ) -> f64 {
-    let dt_elev = (regime.lapse_f_per_1000ft * (target_topo.elev_ft - station_topo.elev_ft)
-        / 1000.0)
-        .clamp(-7.5, 7.5);
+    let dz_ft = target_topo.elev_ft - station_topo.elev_ft;
+    let dt_elev = if regime.lapse_f_per_1000ft > 0.0 && dz_ft.abs() > 1e-3 {
+        // Frei (2014) nonlinear cold-pool inversion profile:
+        // Valley inversion warms rapidly through the first ~1,200 ft above valley floor,
+        // then saturates and cools gently (-2.5°F/kft) above the cold-pool top (~1,400 ft AGL).
+        const H_INV_FT: f64 = 1200.0;
+        let signed_eff_kft = (H_INV_FT * (dz_ft / H_INV_FT).tanh()) / 1000.0;
+        let inv_part = regime.lapse_f_per_1000ft * signed_eff_kft;
+        let excess_above_cap_kft = (dz_ft.abs() - 1400.0).max(0.0) / 1000.0;
+        let free_atm_part = if dz_ft > 0.0 {
+            -2.5 * excess_above_cap_kft
+        } else {
+            2.5 * excess_above_cap_kft
+        };
+        (inv_part + free_atm_part).clamp(-7.5, 6.5)
+    } else {
+        (regime.lapse_f_per_1000ft * (dz_ft / 1000.0)).clamp(-7.5, 7.5)
+    };
 
     let dt_drain = if regime.inversion_contrast_f > 0.5 {
         let calm_factor = ((10.0 - target_wind_mph.unwrap_or(3.0)) / 7.0).clamp(0.0, 1.0);
@@ -396,7 +453,18 @@ pub fn adjust_station_temp_for_topo(
         } else {
             station_topo.cold_drainage_index
         };
-        (0.55 * regime.inversion_contrast_f * calm_factor * (target_topo.cold_drainage_index - eff_stn_cdi))
+        // Frei (2014): cold-air drainage contrast operates inside the valley cold pool (<= ~1,200 ft AGL);
+        // smoothly damp it above 600 ft elevation climb so high Ozark summits don't double-count inversion lift.
+        let cold_pool_decay = if dz_ft > 600.0 {
+            (-((dz_ft - 600.0) / 1100.0).powi(2)).exp()
+        } else {
+            1.0
+        };
+        (0.55
+            * regime.inversion_contrast_f
+            * calm_factor
+            * cold_pool_decay
+            * (target_topo.cold_drainage_index - eff_stn_cdi))
             .clamp(-5.5, 5.5)
     } else {
         0.0
@@ -454,5 +522,18 @@ mod tests {
         };
         let adj_summit = adjust_station_temp_for_topo(90.0, Some(8.0), &valley_airport, &ozark_summit, Some(8.0), &afternoon);
         assert!((adj_summit - 83.0).abs() < 0.2, "expected summit cooling ~83.0F, got {}", adj_summit);
+
+        // Frei (2014) nonlinear cold-pool inversion cap: 2,000 ft summit climb during a strong +4.54°F/kft
+        // valley inversion must saturate and NEVER linearly extrapolate +9°F+ above the valley floor!
+        let adj_summit_inv = adjust_station_temp_for_topo(23.0, Some(0.0), &valley_airport, &ozark_summit, Some(5.0), &morning);
+        assert!(
+            adj_summit_inv < 31.0,
+            "Frei cold-pool cap must limit high-summit inversion warming (<31F), got {}",
+            adj_summit_inv
+        );
+
+        // Ozark ridge barrier check: valley-to-valley across Mount Magazine must detect >400 ft prominence
+        let prom = ridge_barrier_prominence_ft("data", 35.29, -93.64, 35.06, -93.64);
+        assert!(prom > 400.0, "Expected >400 ft ridge barrier across Mt Magazine, got {}", prom);
     }
 }

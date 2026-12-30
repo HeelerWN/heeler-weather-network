@@ -74,6 +74,8 @@ export interface SplitCompareConfig {
 
 const spcSvgRendererCache = new WeakMap<L.Map, L.SVG>();
 const spcBorderSvgRendererCache = new WeakMap<L.Map, L.SVG>();
+const polygonSvgRendererCache = new WeakMap<L.Map, L.SVG>();
+const baseBorderCanvasRendererCache = new WeakMap<L.Map, L.Canvas>();
 const alertSvgRendererCache = new WeakMap<L.Map, L.SVG>();
 const pinSvgRendererCache = new WeakMap<L.Map, L.SVG>();
 
@@ -91,6 +93,24 @@ export function getSpcBorderSvgRenderer(map: L.Map): L.SVG {
   if (!renderer) {
     renderer = L.svg({ pane: 'spcBorderPane' });
     spcBorderSvgRendererCache.set(map, renderer);
+  }
+  return renderer;
+}
+
+export function getPolygonSvgRenderer(map: L.Map): L.SVG {
+  let renderer = polygonSvgRendererCache.get(map);
+  if (!renderer) {
+    renderer = L.svg({ pane: 'polygonPane' });
+    polygonSvgRendererCache.set(map, renderer);
+  }
+  return renderer;
+}
+
+function getBaseBorderCanvasRenderer(map: L.Map): L.Canvas {
+  let renderer = baseBorderCanvasRendererCache.get(map);
+  if (!renderer) {
+    renderer = L.canvas({ pane: 'baseBorderPane' });
+    baseBorderCanvasRendererCache.set(map, renderer);
   }
   return renderer;
 }
@@ -356,6 +376,17 @@ export function ArkansasBaseMap({
     spcPane.style.zIndex = '325';
     spcPane.style.pointerEvents = 'none';
 
+    // Interactive polygon fill pane (Drought USDM, Wildfire 75-county fills) sits above OSM tiles (200)
+    // and surface rasters (320) but strictly below crisp county/state lines in baseBorderPane (410)
+    const polygonPane = map.createPane('polygonPane');
+    polygonPane.style.zIndex = '350';
+
+    // Non-interactive county/state border pane sits strictly above polygon fills (350) & rasters (320)
+    // while passing 100% of hover/tap events straight through to underlying interactive polygons
+    const baseBorderPane = map.createPane('baseBorderPane');
+    baseBorderPane.style.zIndex = '410';
+    baseBorderPane.style.pointerEvents = 'none';
+
     // Dedicated crisp Heeler Sig border pane sits ABOVE county lines (400) & SPC fill (325) so pink dash-dot is never buried!
     const heelerBorderPane = map.createPane('heelerBorderPane');
     heelerBorderPane.style.zIndex = '452';
@@ -570,12 +601,16 @@ export function ArkansasBaseMap({
 
   // Draw crisp, well-defined Arkansas 75 counties + State border + 20-mile warning border ring + AR reference towns
   useEffect(() => {
+    const map = mapRef.current;
     const grp = baseGeoRef.current;
-    if (!grp || !domainGeo) return;
+    if (!map || !grp || !domainGeo) return;
     grp.clearLayers();
+    const borderRenderer = getBaseBorderCanvasRenderer(map);
 
     if (domainGeo.ar_counties?.features?.length) {
       L.geoJSON(domainGeo.ar_counties, {
+        pane: 'baseBorderPane',
+        renderer: borderRenderer,
         interactive: false,
         style: {
           color: dark ? '#64748b' : '#475569',
@@ -583,7 +618,7 @@ export function ArkansasBaseMap({
           opacity: monochromeBasemap ? (dark ? 0.52 : 0.48) : dark ? 0.9 : 0.82,
           fillOpacity: 0,
         },
-      }).addTo(grp);
+      } as L.GeoJSONOptions).addTo(grp);
     }
 
     if (domainGeo.domain?.features?.length) {
@@ -598,6 +633,8 @@ export function ArkansasBaseMap({
           };
       if (domainFeatures.features.length) {
         L.geoJSON(domainFeatures, {
+          pane: 'baseBorderPane',
+          renderer: borderRenderer,
           interactive: false,
           style: (feat) => {
             const isBuffer = isBufId(feat?.properties?.id);
@@ -615,7 +652,7 @@ export function ArkansasBaseMap({
               fillOpacity: 0,
             };
           },
-        }).addTo(grp);
+        } as L.GeoJSONOptions).addTo(grp);
       }
     }
 
@@ -626,6 +663,8 @@ export function ArkansasBaseMap({
     for (const town of visibleTowns) {
       if (!hideTownDots) {
         L.circleMarker([town.lat, town.lon], {
+          pane: 'baseBorderPane',
+          renderer: borderRenderer,
           radius: town.major ? 2.6 : 1.8,
           color: dark ? '#e2e8f0' : '#0f172a',
           weight: 1,

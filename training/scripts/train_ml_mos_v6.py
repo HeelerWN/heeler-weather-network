@@ -33,7 +33,7 @@ import os
 import shutil
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -221,11 +221,12 @@ def build_extra16_modern_datasets(session: requests.Session, dem: OfflineDem) ->
         return pd.read_parquet(EXTRA16_DAILY_PQ), pd.read_parquet(EXTRA16_HOURLY_PQ)
 
     print(f"\n[Step 1] Fetching modern 2022–2026 NBS+GFS MOS & Daily Obs for {len(EXTRA_STATIONS)} new AR airports...", flush=True)
-    # Single HTTP call to IEM daily.py for all 16 stations (2022-12-01 .. 2026-12-16)
+    # A-04: Dynamic UTC-2d end-date window so 6-monthly retrains always include fresh observations!
+    _end_dt = datetime.now(timezone.utc) - timedelta(days=2)
     params = [
         ("network", "AR_ASOS"),
         ("year1", "2022"), ("month1", "12"), ("day1", "1"),
-        ("year2", "2026"), ("month2", "12"), ("day2", "16"),
+        ("year2", str(_end_dt.year)), ("month2", str(_end_dt.month)), ("day2", str(_end_dt.day)),
         ("var", "max_temp_f"), ("var", "min_temp_f"), ("var", "precip_in"),
         ("format", "csv"),
     ]
@@ -808,13 +809,14 @@ def main() -> None:
     all_daily = pd.concat([core_daily, ex_daily], ignore_index=True).sort_values(["day", "station"]).reset_index(drop=True)
     prec_daily = pd.concat([core_daily, ex_daily[ex_daily["station"].isin(PRECISION_ASOS_EXTRA)]], ignore_index=True).sort_values(["day", "station"]).reset_index(drop=True)
 
-    # Dynamic 1-year holdout cutoff (keeps train/val/test rolling forward automatically in 2027+!)
+    # Dynamic 1-year holdout cutoff with 7-day synoptic temporal gap buffer (zero boundary leakage!)
     max_day_str = str(core_daily["day"].max())
     max_dt = datetime.strptime(max_day_str[:10], "%Y-%m-%d")
     dyn_holdout_cutoff = max(HOLDOUT_CUTOFF, (max_dt - pd.Timedelta(days=365)).strftime("%Y-%m-%d"))
+    dyn_train_end = (datetime.strptime(dyn_holdout_cutoff, "%Y-%m-%d") - timedelta(days=7)).strftime("%Y-%m-%d")
 
-    tr_d = all_daily[all_daily["day"] <= dyn_holdout_cutoff].copy()
-    tr_d_prec = prec_daily[prec_daily["day"] <= dyn_holdout_cutoff].copy()
+    tr_d = all_daily[all_daily["day"] <= dyn_train_end].copy()
+    tr_d_prec = prec_daily[prec_daily["day"] <= dyn_train_end].copy()
     hold_d_core = core_daily[core_daily["day"] > dyn_holdout_cutoff].copy()
     hold_dates = sorted(hold_d_core["day"].unique())
     mid_hold_date = hold_dates[len(hold_dates) // 2]
@@ -866,8 +868,8 @@ def main() -> None:
     all_h = pd.concat([core_h, ex_h], ignore_index=True).sort_values(["date_str", "station"]).reset_index(drop=True)
     prec_h = pd.concat([core_h, ex_h[ex_h["station"].isin(PRECISION_ASOS_EXTRA)]], ignore_index=True).sort_values(["date_str", "station"]).reset_index(drop=True)
 
-    tr_h = all_h[all_h["date_str"] <= dyn_holdout_cutoff].copy()
-    tr_h_prec = prec_h[prec_h["date_str"] <= dyn_holdout_cutoff].copy()
+    tr_h = all_h[all_h["date_str"] <= dyn_train_end].copy()
+    tr_h_prec = prec_h[prec_h["date_str"] <= dyn_train_end].copy()
     hold_h_core = core_h[core_h["date_str"] > dyn_holdout_cutoff].copy()
     va_h_core = hold_h_core[hold_h_core["date_str"] <= mid_hold_date].copy()
     te_h_core = hold_h_core[hold_h_core["date_str"] > mid_hold_date].copy()
@@ -919,7 +921,7 @@ def main() -> None:
     all_h["ptype_class"] = all_h["wxcodes"].map(classify_winter_metar)
     mod_cw = all_h[(all_h["station"].isin(VERIFIED_ASOS_WINTER)) & (all_h["ptype_class"].notna()) & (all_h["ens_temp_f"] <= 44.0)].copy()
     mod_cw["is_frozen"] = (mod_cw["ptype_class"] != "RAIN").astype(np.float64)
-    tr_cw_mod = mod_cw[mod_cw["date_str"] <= dyn_holdout_cutoff].copy()
+    tr_cw_mod = mod_cw[mod_cw["date_str"] <= dyn_train_end].copy()
 
     core_h["ptype_class"] = core_h["wxcodes"].map(classify_winter_metar)
     # Winter events cluster in Nov–Mar, so evaluate winter Brier across full unseen post-cutoff winter rows

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-Heeler Weather Network — Native 3 km NOAA REFS (14-Member Storm-Scale Ensemble) Extractor.
-100% FOSS / Open-Data (NOAA/NCEP NOMADS GRIB2 byte-range + ECMWF ecCodes + NumPy + Pillow).
+Heeler Weather Network — Native 3 km NOAA REFS v1.0 (14 Time-Lagged CONUS Members) Extractor.
+100% FOSS / Open-Data (AWS `s3://noaa-rrfs-ops-pds` primary + NOAA/NCEP NOMADS fallback + ecCodes + NumPy + Pillow).
 
-NOAA REFS (Rapid Refresh Forecast System Ensemble) is NOAA's operational 3 km successor to HREF,
-running 14 storm-scale members every 6 hours (00Z/06Z/12Z/18Z) out to 60 hours.
+NOAA REFS v1.0 (Rapid Refresh Forecast System Ensemble, operational Nov 3, 2026 per NWS SCN 26-048)
+is NOAA's operational 3 km successor to HREF, running 14 time-lagged CONUS storm-scale members
+(1 RRFS det + 5 fresh RRFS ens + 6 6h-lagged RRFS + 2 HRRR) every 6 hours (00Z/06Z/12Z/18Z) out to 60 hours.
+Note: Per SCN 26-048 (.aaf), REFS v1.0 does not output freezing rain / sleet accumulation fields.
 
 This worker:
 1. Discovers the newest completed 6-hour REFS cycle on NOMADS (with .grib2.idx byte-range indices).
@@ -46,7 +48,9 @@ _HTTP_SESSION = requests.Session()
 _HTTP_SESSION.headers.update({"User-Agent": "HeelerWeatherNetwork/1.0 (https://heelerwn.com; admin@heelerwn.com)"})
 _HTTP_SESSION.mount("https://", requests.adapters.HTTPAdapter(pool_connections=12, pool_maxsize=16))
 
+S3_REFS_BASE = "https://noaa-rrfs-ops-pds.s3.amazonaws.com"
 NOMADS_REFS_BASE = "https://nomads.ncep.noaa.gov/pub/data/nccf/com/refs/prod"
+REFS_BASES = [S3_REFS_BASE, NOMADS_REFS_BASE]
 USER_AGENT = "HeelerWeatherNetwork/1.0 (https://heelerwn.com; admin@heelerwn.com)"
 
 # Geographic overlay bounds covering all of Arkansas + 100–125 mile border anchor ring cleanly
@@ -99,8 +103,9 @@ def http_exists(url: str, timeout: int = 8) -> bool:
         return False
 
 
-def discover_latest_cycle() -> Tuple[str, str, str, bool]:
-    """Returns (date_str YYYYMMDD, cycle HH, base_ensprod_url, has_day2_f48)."""
+def discover_latest_cycle() -> Tuple[str, str, str, bool, bool]:
+    """Returns (date_str YYYYMMDD, cycle HH, base_ensprod_url, has_day2_f48, has_ext_f60).
+    Uses AWS `s3://noaa-rrfs-ops-pds` as primary (zero NOMADS rate limits) with NOMADS fallback."""
     now_utc = dt.datetime.now(dt.timezone.utc)
     candidate_days = [
         now_utc.strftime("%Y%m%d"),
@@ -111,14 +116,16 @@ def discover_latest_cycle() -> Tuple[str, str, str, bool]:
             cyc_dt = dt.datetime.strptime(f"{day_str}{cyc}", "%Y%m%d%H").replace(tzinfo=dt.timezone.utc)
             if cyc_dt > now_utc:
                 continue
-            base = f"{NOMADS_REFS_BASE}/refs.{day_str}/{cyc}/ensprod"
-            prob_f24_idx = f"{base}/refs.t{cyc}z.prob.f24.conus.grib2.idx"
-            ffri_f24_idx = f"{base}/refs.t{cyc}z.ffri.f24.conus.grib2.idx"
-            lpmm_f24_idx = f"{base}/refs.t{cyc}z.lpmm.f24.conus.grib2.idx"
-            if http_exists(prob_f24_idx) and http_exists(ffri_f24_idx) and http_exists(lpmm_f24_idx):
-                has_d2 = http_exists(f"{base}/refs.t{cyc}z.prob.f48.conus.grib2.idx")
-                return day_str, cyc, base, has_d2
-    raise RuntimeError("No complete NOAA REFS cycle (f24 prob+ffri+lpmm) found on NOMADS")
+            for root in REFS_BASES:
+                base = f"{root}/refs.{day_str}/{cyc}/ensprod"
+                prob_f24_idx = f"{base}/refs.t{cyc}z.prob.f24.conus.grib2.idx"
+                ffri_f24_idx = f"{base}/refs.t{cyc}z.ffri.f24.conus.grib2.idx"
+                lpmm_f24_idx = f"{base}/refs.t{cyc}z.lpmm.f24.conus.grib2.idx"
+                if http_exists(prob_f24_idx) and http_exists(ffri_f24_idx) and http_exists(lpmm_f24_idx):
+                    has_d2 = http_exists(f"{base}/refs.t{cyc}z.prob.f48.conus.grib2.idx")
+                    has_60 = has_d2 and http_exists(f"{base}/refs.t{cyc}z.prob.f60.conus.grib2.idx")
+                    return day_str, cyc, base, has_d2, has_60
+    raise RuntimeError("No complete NOAA REFS cycle (f24 prob+ffri+lpmm) found on AWS S3 or NOMADS")
 
 
 def parse_idx(idx_text: str) -> List[Dict[str, Any]]:
@@ -391,17 +398,18 @@ def main() -> None:
     data_dir = Path(payload["data_dir"])
     cities: List[Dict[str, Any]] = payload.get("cities", [])
 
-    day_str, cyc, base_url, has_d2 = discover_latest_cycle()
+    day_str, cyc, base_url, has_d2, has_60 = discover_latest_cycle()
     cycle_id = f"{day_str}{cyc}"
     cycle_label = f"{day_str[:4]}-{day_str[4:6]}-{day_str[6:8]} {cyc}Z"
 
-    # Fetch .idx manifests in parallel across full 3h cadence (f03..f48 when Day 2 available)
+    # Fetch .idx manifests in parallel across full 3h cadence (f03..f60 when 60h horizon available)
     # so every forecast hour is bucketed strictly into its true SPC 12Z–12Z convective date!
     d1_prob_hours = ["03", "06", "09", "12", "15", "18", "21", "24"]
     d1_6h_hours = ["06", "12", "18", "24"]
     d2_prob_hours = ["27", "30", "33", "36", "39", "42", "45", "48"] if has_d2 else []
+    d3_prob_hours = ["51", "54", "57", "60"] if has_60 else []
     d2_ffri_hours = ["30", "36", "42", "48"] if has_d2 else []
-    all_prob_hours = d1_prob_hours + d2_prob_hours
+    all_prob_hours = d1_prob_hours + d2_prob_hours + d3_prob_hours
 
     cycle_dt = dt.datetime.strptime(cycle_id, "%Y%m%d%H").replace(tzinfo=dt.timezone.utc)
     now_utc = dt.datetime.now(dt.timezone.utc)
@@ -884,7 +892,7 @@ def main() -> None:
         },
         "cities": city_metrics,
     }
-    json.dump(result, sys.stdout)
+    json.dump(result, sys.stdout, allow_nan=False)
 
 
 if __name__ == "__main__":

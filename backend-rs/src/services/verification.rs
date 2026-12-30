@@ -288,11 +288,12 @@ async fn log_head_to_head_forecasts(
                                 .and_then(|v| v.as_u64())
                                 .map(|u| u as u8);
                             if let (Some(hf), Some(lf)) = (hi, lo) {
-                                if matches!(m, "ncep_nbm_conus" | "gfs_hrrr" | "ecmwf_ifs" | "gem_seamless") {
+                                // Pure-physics Gray Swan detector (matches ensemble.rs — excludes AI-blended NBM v5.1!)
+                                if matches!(m, "gfs_hrrr" | "ncep_rrfs_conus" | "ecmwf_ifs" | "icon_seamless" | "gem_seamless") {
                                     phys_min_lo = phys_min_lo.min(lf);
                                     phys_max_hi = phys_max_hi.max(hf);
                                 }
-                                if matches!(m, "gfs_seamless" | "ncep_nbm_conus" | "gfs_hrrr" | "ncep_rrfs_conus" | "ecmwf_ifs" | "icon_seamless" | "gem_seamless" | "ukmo_seamless") {
+                                if matches!(m, "gfs_seamless" | "gfs_hrrr" | "ncep_rrfs_conus" | "ecmwf_ifs" | "icon_seamless" | "gem_seamless" | "ukmo_seamless") {
                                     phys_max_pcp = phys_max_pcp.max(pcp);
                                 }
                                 model_rows.push((m, hf, lf, pop_opt, pcp, rh_opt, wind_opt, cloud_opt, wcode_opt));
@@ -325,6 +326,11 @@ async fn log_head_to_head_forecasts(
                         });
                         let has_non_nbm_om_lo = model_rows.iter().any(|r| {
                             r.0 != "ncep_nbm_conus" && prior_low_model_weight(r.0, lead_h) > 0.0
+                        });
+                        let has_non_nbm_pop = model_rows.iter().any(|r| {
+                            r.0 != "ncep_nbm_conus"
+                                && r.3.is_some()
+                                && prior_model_weight(r.0, lead_h, true) > 0.0
                         });
                         // Cold-front morning-TMIN vs 24h calendar-day-low guard (1-to-1 with ensemble.rs!):
                         // Skip 12h morning-only `noaa_nbm_s3` TMIN when an evening cold front drops 24h calendar min >5°F lower.
@@ -376,10 +382,11 @@ async fn log_head_to_head_forecasts(
                             if is_ai && phys_max_hi >= 95.0 { wt_hi *= 0.40; }
                             if is_ai && phys_min_lo <= 26.0 { wt_lo *= 0.40; }
                             if is_ai && phys_max_pcp >= 2.0 { wp *= 0.40; }
-                            // Deduplicate Open-Meteo 1h-clipped NBM from heeler_ai base when direct S3 NBM is present
+                            // Deduplicate Open-Meteo 1h-clipped NBM from heeler_ai base (Temp + PoP/QPF!) when direct S3 NBM is present
                             if m == "ncep_nbm_conus" {
                                 if has_non_nbm_om && nbm_s3_hi_opt.is_some() { wt_hi = 0.0; }
                                 if has_non_nbm_om_lo && nbm_s3_lo_opt.is_some() { wt_lo = 0.0; }
+                                if has_non_nbm_pop && nbm_s3_day.is_some() { wp = 0.0; }
                             }
 
                             let mb_hi = adaptive.model_high_bias_f.get(m).copied().unwrap_or(0.0);
@@ -425,28 +432,37 @@ async fn log_head_to_head_forecasts(
                             let ens_lo_om_raw = lo_raw_num / lo_den;
                             let ens_hi_om_deb = hi_num / hi_den;
                             let ens_lo_om_deb = lo_num / lo_den;
-                            // Pre-blend Direct AWS S3 NBM v4.3 BEFORE ML-MOS/adaptive shifts (1-to-1 with ensemble.rs!)
-                            let w_nbm_base = if adaptive.sample_count < 15 { 0.48 } else { 0.42 };
+                            // Pre-blend Direct AWS S3 NBM v5.1 BEFORE ML-MOS/adaptive shifts (1-to-1 with ensemble.rs: 48%/45% D1–3!)
+                            let (w_nbm_hi, w_nbm_lo) = (0.48_f64, 0.45_f64);
                             let nbm_hb = adaptive.model_high_bias_f.get("noaa_nbm_s3").copied().unwrap_or(0.0);
                             let nbm_lb = adaptive.model_low_bias_f.get("noaa_nbm_s3").copied().unwrap_or(0.0);
                             let (ens_hi_raw, ens_hi) = match nbm_s3_hi_opt {
                                 Some(nh) => (
-                                    ens_hi_om_raw * (1.0 - w_nbm_base) + nh * w_nbm_base,
-                                    ens_hi_om_deb * (1.0 - w_nbm_base) + (nh - nbm_hb) * w_nbm_base,
+                                    ens_hi_om_raw * (1.0 - w_nbm_hi) + nh * w_nbm_hi,
+                                    ens_hi_om_deb * (1.0 - w_nbm_hi) + (nh - nbm_hb) * w_nbm_hi,
                                 ),
                                 None => (ens_hi_om_raw, ens_hi_om_deb),
                             };
                             let (ens_lo_raw, ens_lo) = match nbm_s3_lo_opt {
                                 Some(nl) => (
-                                    ens_lo_om_raw * (1.0 - w_nbm_base) + nl * w_nbm_base,
-                                    ens_lo_om_deb * (1.0 - w_nbm_base) + (nl - nbm_lb) * w_nbm_base,
+                                    ens_lo_om_raw * (1.0 - w_nbm_lo) + nl * w_nbm_lo,
+                                    ens_lo_om_deb * (1.0 - w_nbm_lo) + (nl - nbm_lb) * w_nbm_lo,
                                 ),
                                 None => (ens_lo_om_raw, ens_lo_om_deb),
                             };
                             let applied_online_hi_bias = ens_hi_raw - ens_hi;
                             let applied_online_lo_bias = ens_lo_raw - ens_lo;
                             let det_pop = if pop_den > 0.0 { pop_num / pop_den } else { 0.0 };
-                            let ens_pcp = if pcp_den > 0.0 { pcp_num / pcp_den } else { 0.0 };
+                            let mut ens_pcp = if pcp_den > 0.0 { pcp_num / pcp_den } else { 0.0 };
+                            if let Some(ref nbm_d) = nbm_s3_day {
+                                if nbm_d.qpf_in.is_finite() && nbm_d.qpf_in >= 0.0 {
+                                    ens_pcp = if pcp_den > 0.0 {
+                                        ens_pcp * 0.65 + nbm_d.qpf_in * 0.35
+                                    } else {
+                                        nbm_d.qpf_in
+                                    };
+                                }
+                            }
                             let rh_mean = if rh_den > 0.0 { (rh_num / rh_den).clamp(15.0, 100.0) } else { 65.0 };
                             let wind_mean = if wind_den > 0.0 { (wind_num / wind_den).max(0.0) } else { 7.0 };
                             let dom_wcode = wcode_votes
@@ -522,8 +538,8 @@ async fn log_head_to_head_forecasts(
                             let grid_topo_opt = crate::services::topo::lookup_point_topo(dem_dir, glat, glon);
                             let loc_topo_opt = crate::services::topo::lookup_point_topo(dem_dir, loc.lat, loc.lon);
                             let day_month = chrono::Datelike::month(&target_nd);
-                            let w_nbm_hi_used = if nbm_s3_hi_opt.is_some() { w_nbm_base } else { 0.0 };
-                            let w_nbm_lo_used = if nbm_s3_lo_opt.is_some() { w_nbm_base } else { 0.0 };
+                            let w_nbm_hi_used = if nbm_s3_hi_opt.is_some() { w_nbm_hi } else { 0.0 };
+                            let w_nbm_lo_used = if nbm_s3_lo_opt.is_some() { w_nbm_lo } else { 0.0 };
                             let hi_topo_shift = snapped_grid_topo_delta_with_pcaps_f(
                                 grid_topo_opt.as_ref(),
                                 loc_topo_opt.as_ref(),
@@ -680,7 +696,7 @@ async fn log_head_to_head_forecasts(
         warn!("Skipping Open-Meteo verification batch while 429 cooldown is active");
     }
 
-    // 1b. Always log zero-quota Direct AWS S3 NOAA NBM v4.3 & ECMWF AIFS 0.25° for all 14 AR hubs
+    // 1b. Always log zero-quota Direct AWS S3 NOAA NBM v5.1 & ECMWF AIFS v2 for all tracked AR hubs
     //     regardless of Open-Meteo 429 cooldown state so our verification scorecard has zero S3 gaps!
     let today_central = (Utc::now() + ChronoDuration::hours(central_utc_offset_hours(Utc::now())))
         .date_naive();
@@ -751,7 +767,7 @@ async fn log_head_to_head_forecasts(
                         *hi,
                         *lo,
                         *pop,
-                        0.0,
+                        -1.0,
                     );
                     logged += 1;
                 }

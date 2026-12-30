@@ -58,6 +58,15 @@ pub struct GoesTimelineFrame {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoesLightningJumpCell {
+    pub lat: f64,
+    pub lon: f64,
+    pub rate_fpm: f64,
+    pub sigma: f64,
+    pub nearest_hub: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoesSummary {
     pub min_cloud_top_c: f64,
     pub cold_top_coverage_pct: f64,
@@ -69,6 +78,8 @@ pub struct GoesSummary {
     pub glm_flashes_5m: usize,
     pub glm_flashes_prior_5m: usize,
     pub lightning_jump: bool,
+    #[serde(default)]
+    pub lightning_jump_cells: Vec<GoesLightningJumpCell>,
     pub fire_hotspot_count: usize,
 }
 
@@ -89,6 +100,8 @@ pub struct GoesFireHotspot {
     pub confidence: String,
     pub mask_code: i32,
     pub nearest_hub: String,
+    #[serde(default)]
+    pub persistent_frames: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,9 +276,14 @@ impl GoesResponse {
                 .map(|p| format!(" ({} flashes within 25 mi of this town)", p.nearby_glm_flashes))
                 .unwrap_or_default();
             if s.lightning_jump {
+                let jump_hub = s
+                    .lightning_jump_cells
+                    .first()
+                    .map(|c| format!(" (peak +{:.1}σ / {:.0} fl/min near {})", c.sigma, c.rate_fpm, c.nearest_hub))
+                    .unwrap_or_default();
                 signals.push(format!(
-                    "LIGHTNING JUMP detected on GOES-19 GLM: {} total flashes in last 5 min vs ~{} prior 5 min{} — rapid storm intensification underway",
-                    s.glm_flashes_5m, s.glm_flashes_prior_5m, local_txt
+                    "LIGHTNING JUMP detected on GOES-19 GLM: {} total flashes in last 5 min vs ~{} prior 5 min{}{} — rapid storm intensification underway",
+                    s.glm_flashes_5m, s.glm_flashes_prior_5m, local_txt, jump_hub
                 ));
             } else {
                 signals.push(format!(
@@ -349,10 +367,22 @@ impl GoesResponse {
         let pt = self.sample_point(lat, lon)?;
         let mut signals: Vec<String> = Vec::new();
         if pt.nearby_glm_flashes > 0 {
-            signals.push(format!(
-                "GOES-19 GLM active lightning: {} flashes detected within 25 mi of this town in last 5 min",
-                pt.nearby_glm_flashes
-            ));
+            let nearby_jump = self.summary.lightning_jump_cells.iter().find(|c| {
+                let dlat = (c.lat - lat) * 69.0;
+                let dlon = (c.lon - lon) * 69.0 * lat.to_radians().cos();
+                dlat.hypot(dlon) <= 25.0
+            });
+            if let Some(jc) = nearby_jump {
+                signals.push(format!(
+                    "GOES-19 GLM LIGHTNING JUMP (+{:.1}σ, {:.0} fl/min) with {} flashes within 25 mi of this town — rapid storm intensification nearby",
+                    jc.sigma, jc.rate_fpm, pt.nearby_glm_flashes
+                ));
+            } else {
+                signals.push(format!(
+                    "GOES-19 GLM active lightning: {} flashes detected within 25 mi of this town in last 5 min",
+                    pt.nearby_glm_flashes
+                ));
+            }
         }
         if pt.ir_c <= -42.0 && pt.cloud_pct >= 65.0 && (pt.nearby_glm_flashes > 0 || pt.ir_c <= -52.0) {
             signals.push(format!(
@@ -563,6 +593,7 @@ mod tests {
                 glm_flashes_5m: glm_5m,
                 glm_flashes_prior_5m: 5,
                 lightning_jump: glm_5m >= 20,
+                lightning_jump_cells: vec![],
                 fire_hotspot_count: 1,
             },
             lightning_points: if glm_5m > 0 {

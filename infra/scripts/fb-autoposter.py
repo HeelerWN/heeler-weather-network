@@ -699,6 +699,38 @@ def call_local_meteorologist_ai(
                     if hallucinated_tier:
                         print(f"[fb-poster] Rejected ungrounded tier in Ollama {model} caption; falling back.", file=sys.stderr)
                         break
+                    # E-02 Life-Safety Downward False-Reassurance Gate (Fadurudeen 2026):
+                    # Never allow calming/reassurance prose when an urgent NWS Warning/Emergency is in the prompt facts!
+                    urgent_in_prompt = any(
+                        uw in prompt_lc
+                        for uw in (
+                            "tornado warning",
+                            "tornado emergency",
+                            "flash flood warning",
+                            "flash flood emergency",
+                            "severe thunderstorm warning",
+                            "ice storm warning",
+                            "blizzard warning",
+                            "winter storm warning",
+                        )
+                    )
+                    false_reassurance = urgent_in_prompt and any(
+                        fr in txt_lc
+                        for fr in (
+                            "quiet weather",
+                            "quiet conditions",
+                            "calm conditions",
+                            "no severe",
+                            "no significant weather",
+                            "all clear",
+                            "benign weather",
+                            "limited storm energy",
+                            "safe to ignore",
+                        )
+                    )
+                    if false_reassurance:
+                        print(f"[fb-poster] Rejected false-reassurance phrasing during active NWS warning in {model}; falling back.", file=sys.stderr)
+                        break
                     # Reject hallucinated features Heeler Weather Network does not offer (e.g., "daily video updates")
                     phantom_features = ("video update", "daily video", "livestream", "live stream", "podcast", "tv broadcast")
                     if any(pf in txt_lc and pf not in prompt_lc for pf in phantom_features):

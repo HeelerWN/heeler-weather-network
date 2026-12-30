@@ -7,6 +7,8 @@ import {
   ArkansasBaseMap,
   getAlertSvgRenderer,
   getPinSvgRenderer,
+  getPolygonSvgRenderer,
+  getSpcBorderSvgRenderer,
 } from '../components/ArkansasBaseMap';
 import { ForecastLoadingCard, ForecastUpdatingBanner } from '../components/ForecastLoadingState';
 import { usePageWake } from '../utils/pageWake';
@@ -224,6 +226,53 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
         </div>
       )}
 
+      {data?.hdw_index && (
+        <div
+          className={`rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 ${
+            data.hdw_index.tier === 'Critical'
+              ? 'border-rose-500/50 bg-rose-500/10 dark:bg-rose-950/35'
+              : data.hdw_index.tier === 'High'
+              ? 'border-orange-500/50 bg-orange-500/10 dark:bg-orange-950/30'
+              : data.hdw_index.tier === 'Elevated'
+              ? 'border-amber-500/50 bg-amber-500/10 dark:bg-amber-950/25'
+              : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80'
+          }`}
+        >
+          <div className="space-y-0.5 max-w-2xl">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
+              <span>Hot-Dry-Windy Fire Weather Index (HDW · Srock et al.)</span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[11px] font-mono font-bold ${
+                  data.hdw_index.tier === 'Critical'
+                    ? 'bg-rose-600 text-white'
+                    : data.hdw_index.tier === 'High'
+                    ? 'bg-orange-500 text-slate-950'
+                    : data.hdw_index.tier === 'Elevated'
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                }`}
+              >
+                HDW {data.hdw_index.peak_hdw.toFixed(0)} · {data.hdw_index.tier}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-600 dark:text-slate-300">{data.hdw_index.summary}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-600 dark:text-slate-300">
+            <span>VPD: {data.hdw_index.vpd_hpa.toFixed(1)} hPa</span>
+            <span>Peak Wind: {data.hdw_index.wind_mph.toFixed(0)} mph</span>
+            {data.hdw_index.topsoil_moisture_pct != null && (
+              <span>Topsoil: {data.hdw_index.topsoil_moisture_pct.toFixed(0)}%</span>
+            )}
+            <span>Fuels: {data.hdw_index.fuel_ready ? 'Receptive' : 'Green/Moist'}</span>
+            {data.hdw_index.goes_persistent_hotspots > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-700 dark:text-rose-300 border border-rose-500/40 font-bold">
+                Persistent Fires: {data.hdw_index.goes_persistent_hotspots}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
       {aqi && (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -321,12 +370,14 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
                 renderOverlays={(map, grp) => {
                   if (data.geojson?.features?.length) {
                     L.geoJSON(data.geojson, {
+                      pane: 'polygonPane',
+                      renderer: getPolygonSvgRenderer(map),
                       style: (feat) => {
                         const risk = String(feat?.properties?.risk_level ?? 'Moderate');
                         const ban = Boolean(feat?.properties?.burn_ban);
                         return {
-                          color: ban ? '#f43f5e' : dark ? '#0f172a' : '#334155',
-                          weight: ban ? 2.6 : 1,
+                          color: dark ? '#0f172a' : '#334155',
+                          weight: 1,
                           fillColor: RISK_COLORS[risk] ?? '#eab308',
                           fillOpacity: ban ? 0.8 : 0.6,
                         };
@@ -344,7 +395,29 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
                           { className: 'heeler-tooltip', sticky: true }
                         );
                       },
-                    }).addTo(grp);
+                    } as L.GeoJSONOptions).addTo(grp);
+
+                    // Draw active county burn-ban outlines on spcBorderPane (zIndex 455, above county lines 410)
+                    // so zooming/panning never overwrites burn-ban rose borders!
+                    const burnBanFeatures = data.geojson.features.filter((f: any) =>
+                      Boolean(f?.properties?.burn_ban)
+                    );
+                    if (burnBanFeatures.length > 0) {
+                      L.geoJSON(
+                        { type: 'FeatureCollection', features: burnBanFeatures } as any,
+                        {
+                          pane: 'spcBorderPane',
+                          renderer: getSpcBorderSvgRenderer(map),
+                          interactive: false,
+                          style: {
+                            color: '#f43f5e',
+                            weight: 2.8,
+                            opacity: 0.96,
+                            fill: false,
+                          },
+                        } as L.GeoJSONOptions
+                      ).addTo(grp);
+                    }
                   }
                   if (showSpcFire && spcFire?.geojson?.features?.length) {
                     L.geoJSON(spcFire.geojson, {
@@ -374,15 +447,18 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
                   if (showGoesFires && goesData?.fire_hotspots?.length) {
                     const pinRenderer = getPinSvgRenderer(map);
                     for (const hs of goesData.fire_hotspots) {
+                      if (!Number.isFinite(hs.lat) || !Number.isFinite(hs.lon)) continue;
                       const highConf = hs.confidence.includes('High') || hs.confidence.includes('Processed') || hs.confidence.includes('Saturated');
+                      const pFrames = Math.max(1, Math.min(3, Math.round(Number(hs.persistent_frames) || 1)));
+                      const isPersistent = pFrames >= 2;
                       const marker = L.circleMarker([hs.lat, hs.lon], {
                         pane: 'pinPane',
                         renderer: pinRenderer,
-                        radius: highConf ? 6.5 : 5.0,
-                        color: '#fef08a',
-                        weight: 2,
-                        fillColor: highConf ? '#ef4444' : '#f97316',
-                        fillOpacity: 0.9,
+                        radius: highConf ? 6.8 : isPersistent ? 6.0 : 4.6,
+                        color: isPersistent ? '#fef08a' : '#fed7aa',
+                        weight: isPersistent ? 2.4 : 1.4,
+                        fillColor: highConf ? '#ef4444' : isPersistent ? '#f97316' : '#fb923c',
+                        fillOpacity: isPersistent ? 0.94 : 0.78,
                       });
                       const intensityText =
                         hs.frp_mw == null
@@ -393,10 +469,14 @@ export function WildfirePage({ data, aqi, locationLabel, loading, error, onRetry
                           ? 'Moderate heat spot'
                           : 'Small heat spot';
                       const confText = highConf ? 'High confidence' : 'Medium confidence';
+                      const persistText = isPersistent
+                        ? `<span class="text-amber-300 font-semibold">Verified Persistent (${pFrames}/3 scans)</span>`
+                        : `<span class="text-slate-400">Single-scan detection (1/3)</span>`;
                       marker.bindTooltip(
                         `<div class="space-y-0.5">
                           <div class="font-bold text-rose-400">🛰️ Satellite Fire / Heat Spot</div>
                           <div class="text-slate-200">Near ${escapeHtml(hs.nearest_hub)} · ${confText}</div>
+                          <div class="text-[11px]">${persistText}</div>
                           <div class="text-[11px] text-amber-200">${intensityText}${intensityText && hs.temp_f != null ? ' · ' : ''}${hs.temp_f != null ? `Est. ${Math.round(hs.temp_f)}°F` : ''}</div>
                           <div class="text-[10px] text-slate-400">Scanned ${escapeHtml(goesData.scan_label_ct)} · Includes controlled burns &amp; wildfires</div>
                         </div>`,

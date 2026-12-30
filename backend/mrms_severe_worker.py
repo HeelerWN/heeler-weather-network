@@ -232,15 +232,16 @@ def main() -> None:
     products = {
         "mesh": "MESH_Max_60min_00.50",
         "azshear": "MergedAzShear_0-2kmAGL_00.50",
+        "azshear_mid": "MergedAzShear_3-6kmAGL_00.50",
         "pflag": "PrecipFlag_00.00",
     }
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
         key_futs = {name: ex.submit(find_latest_mrms_key, sess, prod) for name, prod in products.items()}
         keys = {name: f.result() for name, f in key_futs.items()}
 
     gz_blobs: List[Tuple[str, bytes]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
         dl_futs = {name: ex.submit(_download_mrms_gz, sess, k) for name, k in keys.items() if k}
         for name, fut in dl_futs.items():
             try:
@@ -253,7 +254,7 @@ def main() -> None:
         try:
             ctx = mp.get_context("forkserver")
             ctx.set_forkserver_preload(["eccodes", "numpy"])
-            with ctx.Pool(processes=min(3, len(gz_blobs))) as pool:
+            with ctx.Pool(processes=min(4, len(gz_blobs))) as pool:
                 for name, res in pool.map(decode_mrms_gz_subgrid_worker, gz_blobs):
                     if res is not None:
                         decoded[name] = res
@@ -283,6 +284,23 @@ def main() -> None:
             except Exception:
                 pass
 
+    # Fast coarse-cell max pooling (0.167° bins) prevents a single large 0.5–1 km storm core from exhausting
+    # any pixel-iteration cap and starving secondary Arkansas supercells during multi-cell outbreaks!
+    def _top_distinct_hotspots(arr: np.ndarray, lat0: float, lon0: float, dj: float, di: float, thresh: float, limit: int) -> List[Tuple[float, float, float]]:
+        hy, hx = np.nonzero(arr >= thresh)
+        if len(hy) == 0:
+            return []
+        vals_h = arr[hy, hx]
+        lats_h = lat0 - hy.astype(np.float64) * dj
+        lons_h = lon0 + hx.astype(np.float64) * di
+        best_by_bin: Dict[Tuple[int, int], Tuple[float, float, float]] = {}
+        for v, la, lo in zip(vals_h.tolist(), lats_h.tolist(), lons_h.tolist()):
+            bkey = (round(la * 6.0), round(lo * 6.0))
+            prev = best_by_bin.get(bkey)
+            if prev is None or v > prev[0]:
+                best_by_bin[bkey] = (v, la, lo)
+        return sorted(best_by_bin.values(), key=lambda t: t[0], reverse=True)[:limit]
+
     # 1. MESH 60-min max hail (mm -> inches; >= 0.50" notable, >= 1.00" severe!)
     max_mesh_in = 0.0
     hail_hotspots: List[Dict[str, Any]] = []
@@ -292,29 +310,15 @@ def main() -> None:
         max_mm = float(valid.max()) if valid.size else 0.0
         max_mesh_in = round(max_mm / 25.4, 2)
         if max_mesh_in >= 0.50:
-            # Find top distinct 0.15° cells with >= 0.50" hail
-            hy, hx = np.nonzero(valid >= 12.7)
-            if len(hy) > 0:
-                order = np.argsort(valid[hy, hx])[::-1]
-                seen_bins = set()
-                for idx in order[:400]:
-                    r, c = int(hy[idx]), int(hx[idx])
-                    la = lat0 - r * dj
-                    lo = lon0 + c * di
-                    bkey = (round(la * 6.0), round(lo * 6.0))
-                    if bkey in seen_bins:
-                        continue
-                    seen_bins.add(bkey)
-                    hail_hotspots.append(
-                        {
-                            "lat": round(la, 3),
-                            "lon": round(lo, 3),
-                            "mesh_in": round(float(valid[r, c]) / 25.4, 2),
-                            "nearest_hub": nearest_hub_name(la, lo),
-                        }
-                    )
-                    if len(hail_hotspots) >= 12:
-                        break
+            for v_mm, la, lo in _top_distinct_hotspots(valid, lat0, lon0, dj, di, 12.7, 12):
+                hail_hotspots.append(
+                    {
+                        "lat": round(la, 3),
+                        "lon": round(lo, 3),
+                        "mesh_in": round(v_mm / 25.4, 2),
+                        "nearest_hub": nearest_hub_name(la, lo),
+                    }
+                )
 
     # 2. 0-2 km AGL Azimuthal Shear (low-level rotation; MRMS units are s^-1 or 0.001 s^-1 -> normalize to 0.001 s^-1)
     max_azshear_e3 = 0.0
@@ -328,28 +332,36 @@ def main() -> None:
         az_e3 = valid * scale
         max_azshear_e3 = round(float(az_e3.max()) if az_e3.size else 0.0, 2)
         if max_azshear_e3 >= 4.0:
-            ry, rx = np.nonzero(az_e3 >= 4.0)
-            if len(ry) > 0:
-                order = np.argsort(az_e3[ry, rx])[::-1]
-                seen_bins = set()
-                for idx in order[:400]:
-                    r, c = int(ry[idx]), int(rx[idx])
-                    la = lat0 - r * dj
-                    lo = lon0 + c * di
-                    bkey = (round(la * 6.0), round(lo * 6.0))
-                    if bkey in seen_bins:
-                        continue
-                    seen_bins.add(bkey)
-                    rotation_hotspots.append(
-                        {
-                            "lat": round(la, 3),
-                            "lon": round(lo, 3),
-                            "azshear_e3": round(float(az_e3[r, c]), 2),
-                            "nearest_hub": nearest_hub_name(la, lo),
-                        }
-                    )
-                    if len(rotation_hotspots) >= 12:
-                        break
+            for v_az, la, lo in _top_distinct_hotspots(az_e3, lat0, lon0, dj, di, 4.0, 12):
+                rotation_hotspots.append(
+                    {
+                        "lat": round(la, 3),
+                        "lon": round(lo, 3),
+                        "azshear_e3": round(v_az, 2),
+                        "nearest_hub": nearest_hub_name(la, lo),
+                    }
+                )
+
+    # 2b. 3-6 km AGL Mid-Level Mesocyclone Azimuthal Shear (early supercell precursor!)
+    max_azshear_3_6km_e3 = 0.0
+    mid_rotation_hotspots: List[Dict[str, Any]] = []
+    if "azshear_mid" in decoded:
+        sub, lat0, lon0, dj, di = decoded["azshear_mid"]
+        valid = np.where(np.isfinite(sub) & (sub > 0.0), sub, 0.0)
+        raw_max = float(valid.max()) if valid.size else 0.0
+        scale = 1000.0 if raw_max < 0.25 else 1.0
+        az_e3 = valid * scale
+        max_azshear_3_6km_e3 = round(float(az_e3.max()) if az_e3.size else 0.0, 2)
+        if max_azshear_3_6km_e3 >= 5.0:
+            for v_az, la, lo in _top_distinct_hotspots(az_e3, lat0, lon0, dj, di, 5.0, 8):
+                mid_rotation_hotspots.append(
+                    {
+                        "lat": round(la, 3),
+                        "lon": round(lo, 3),
+                        "azshear_e3": round(v_az, 2),
+                        "nearest_hub": nearest_hub_name(la, lo),
+                    }
+                )
 
     # 3. Live MRMS PrecipFlag (1=Warm Stratiform, 2=Cool Stratiform, 3=Snow, 6=Convective, 7=Hail, 10=Tropical/Warm Rain, 91=Tropical Convective)
     snow_pct = 0.0
@@ -397,8 +409,10 @@ def main() -> None:
         "raster_grid_n": RASTER_N,
         "max_mesh_in": max_mesh_in,
         "max_azshear_0_2km_e3": max_azshear_e3,
+        "max_azshear_3_6km_e3": max_azshear_3_6km_e3,
         "hail_hotspots": hail_hotspots,
         "rotation_hotspots": rotation_hotspots,
+        "mid_rotation_hotspots": mid_rotation_hotspots,
         "precip_flag_pct": {
             "snow": snow_pct,
             "hail": hail_flag_pct,

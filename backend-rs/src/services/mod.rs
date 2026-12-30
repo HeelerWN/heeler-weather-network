@@ -24,5 +24,6 @@ pub mod space_weather;
 pub mod spc;
 pub mod topo;
 pub mod verification;
+pub mod wbgt;
 pub mod webpush;
 pub mod wildfire;

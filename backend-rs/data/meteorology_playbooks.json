@@ -171,7 +171,7 @@
       "snow"
     ],
     "source": "NWS Little Rock Winter Forecasting Experience",
-    "content": "Global models (especially GFS and ECMWF) frequently erode shallow Arctic cold pools too quickly over the Southern Plains and Arkansas, mixing out cold surface air 6 to 12 hours too soon. High-resolution mesoscale models (HRRR 3km, NAM-3km) and live ASOS surface temperature trends handle dense, shallow sub-freezing air far better. When wet-bulb temperatures are below freezing ahead of incoming rain, evaporational cooling can rapidly drop temperatures from 36\u201338\u00b0F down to 31\u201332\u00b0F once precipitation starts."
+    "content": "Global models (especially GFS and ECMWF) frequently erode shallow Arctic cold pools too quickly over the Southern Plains and Arkansas, mixing out cold surface air 6 to 12 hours too soon. High-resolution mesoscale models (HRRR 3km, operational RRFS v1 3km) and live ASOS surface temperature trends handle dense, shallow sub-freezing air far better. When wet-bulb temperatures are below freezing ahead of incoming rain, evaporational cooling can rapidly drop temperatures from 36\u201338\u00b0F down to 31\u201332\u00b0F once precipitation starts."
   },
   {
     "id": "winter-black-ice-refreeze",
@@ -439,7 +439,7 @@
       "storm"
     ],
     "source": "NOAA SPC / NCEP Operational 3 km REFS (HREF Successor) Guidance",
-    "content": "NOAA REFS is NOAA's operational 14-member 3 km storm-scale ensemble (successor to HREF). 2\u20135 km Updraft Helicity (MXUPHL) measures storm rotation: UH >25 m\u00b2/s\u00b2 (>=15\u201320% neighborhood prob) highlights rotating strong storms; UH >75 m\u00b2/s\u00b2 (>=10\u201320% prob) marks a prime supercell corridor capable of tornadoes and large hail; UH >150 m\u00b2/s\u00b2 (>=10% prob) signals intense, long-track violent supercell potential. Always cross-check 3 km CAPE >1000 and 0\u20133 km Helicity >200: high shear (HLCY >200 at 80\u2013100%) with 0% CAPE >1000 and 0% UH means a dry/stable sheared night (no severe threat), whereas modest CAPE paired with high HLCY >200 warns of fast-moving Arkansas HSLC/QLCS spin-up tornadoes."
+    "content": "NOAA REFS v1.0 is NOAA's operational 3 km storm-scale ensemble (14 time-lagged CONUS members: 1 RRFS deterministic + 5 fresh RRFS ensemble members + 6 6h-lagged RRFS + 2 HRRR, 60-hour horizon, operational Nov 3, 2026 replacing HREF/SREF). 2\u20135 km Updraft Helicity (MXUPHL) measures storm rotation: UH >25 m\u00b2/s\u00b2 (>=15\u201320% neighborhood prob) highlights rotating strong storms; UH >75 m\u00b2/s\u00b2 (>=10\u201320% prob) marks a prime supercell corridor capable of tornadoes and large hail; UH >150 m\u00b2/s\u00b2 (>=10% prob) signals intense, long-track violent supercell potential. Always cross-check 3 km CAPE >1000 and 0\u20133 km Helicity >200: high shear (HLCY >200 at 80\u2013100%) with 0% CAPE >1000 and 0% UH means a dry/stable sheared night (no severe threat), whereas modest CAPE paired with high HLCY >200 warns of fast-moving Arkansas HSLC/QLCS spin-up tornadoes."
   },
   {
     "id": "refs-3km-flash-flood-lpmm",
@@ -580,7 +580,7 @@
   },
   {
     "id": "longrange-s2s-mjo-spv-ai-nwp",
-    "topic": "Sub-Seasonal MJO (BoM RMM vs ROMI), Stratospheric Polar Vortex SSW & Dual-AI 203-Member Ensembles",
+    "topic": "Sub-Seasonal MJO (NOAA PSL ROMI), Stratospheric Polar Vortex SSW & Dual-AI 203-Member Ensembles",
     "regimes": [
       "long-range",
       "seasonal",
@@ -589,12 +589,12 @@
       "temperature",
       "precip"
     ],
-    "source": "Wheeler & Hendon / Kiladis ROMI / Karpechko et al. (2017) / ECMWF AIFS-ENS & NOAA EAGLE AI-GEFS",
-    "content": "Days 6\u201314 and Weeks 2\u20134 pattern shifts across Arkansas are tracked with three validated sub-seasonal tools: (1) Madden-Julian Oscillation (MJO) using BoM RMM cross-checked against NOAA PSL ROMI to detect convective vs. circulation decoupling (Phases 8/1/2 often favor colder winter patterns in the Mid-South while Phases 4/5/6 favor milder or stormier Gulf return); (2) Two-layer Stratospheric Polar Vortex monitoring using 10 hPa zonal wind and 100/150 hPa Polar Cap Height anomalies against 1991\u20132020 ERA5 climatology\u2014requiring sustained >= +1.5 sigma warming over 5+ days (Karpechko downward coupling) before signaling elevated Arctic-air risk 10\u201321 days later; (3) 203-member 4-center ensembles backed by zero-quota AWS S3 ECMWF AIFS-ENS and NOAA EAGLE AI-GEFS. Present long-range snow upper bounds honestly as High-End (1-in-10) rather than extreme single-member outliers."
+    "source": "Kiladis et al. (2014 MWR ROMI) / Karpechko et al. (2017) / ECMWF AIFS-ENS v2 & NOAA AIGFS v1.1 / HGEFS",
+    "content": "Days 6\u201314 and Weeks 2\u20134 pattern shifts across Arkansas are tracked with three validated sub-seasonal tools: (1) Madden-Julian Oscillation (MJO) using U.S. Public-Domain NOAA PSL Convective ROMI (Phases 1\u20138; Phases 8/1/2 often favor colder winter patterns in the Mid-South while Phases 4/5/6 favor milder or stormier Gulf return, modulated by 50-hPa QBO and May\u2013Oct BSISO); (2) Stratospheric Polar Vortex monitoring using 10 hPa zonal wind, 100/150 hPa Polar Cap Height anomalies against 1991\u20132020 ERA5 climatology (Karpechko >= +1.5 sigma sustained 5+ days for absorptive SSWs), and 100-hPa planetary wave reflection for faster 1\u20132 week cold-air snaps; (3) 203-member 4-center ensembles backed by zero-quota AWS S3 ECMWF AIFS-ENS v2 and NOAA AIGFS v1.1 / AIGEFS / HGEFS. Present long-range snow upper bounds honestly as High-End (1-in-10) rather than extreme single-member outliers."
   },
   {
     "id": "calibration-ml-mos-v51-aci-pcaps",
-    "topic": "Arkansas ML-MOS v6 (20-Yr Winter Ice + Modern 28-St), Seasonal Mondrian CQR-r, Online 21-Day ACI & PCAPS Cold-Pool Persistence",
+    "topic": "Arkansas ML-MOS v7 (20-Yr Winter Ice + Modern 28-St), Seasonal Mondrian CQR-r, Online Conformal PID & PCAPS Cold-Pool Persistence",
     "regimes": [
       "temperature",
       "winter",
@@ -602,8 +602,8 @@
       "frost",
       "general"
     ],
-    "source": "Sesia & Romano (2021) / Gibbs & Candes (2021 ACI) / Univ. of Utah PCAPS",
-    "content": "Heeler calibrates daily Arkansas temperatures with ML-MOS v6 (modern 2022\u20132026 precision ASOS + 28-station terrain expansion paired with 20 full Arkansas winters 2006\u20132026 for freezing-rain vs. snow classification), preserving asymmetric 80% uncertainty bounds across seasons (DJF/MAM/JJA/SON via Seasonal Mondrian CQR-r) and adapting automatically via rolling 21-day Adaptive Conformal Inference (ACI) verified across 32 Arkansas stations. Under shallow winter Arctic inversions and persistent valley fog/stratus (PCAPS cold-pool persistence), sheltered Ozark, Ouachita, and River Valley hollows often stay colder during the afternoon than raw global models predict. Always communicate forecast spread plainly as High, Medium, or Low Confidence."
+    "source": "Sesia & Romano (2021) / Angelopoulos et al. (2023 Conformal PID) / Univ. of Utah PCAPS",
+    "content": "Heeler calibrates daily and hourly Arkansas temperatures with ML-MOS v7 (modern 2022\u20132026 precision ASOS + 28-station terrain expansion paired with 20 full Arkansas winters 2006\u20132026 for freezing-rain vs. snow classification), preserving asymmetric 80% uncertainty bounds across seasons (DJF/MAM/JJA/SON via Seasonal Mondrian CQR-r) and adapting automatically via online Conformal PID / AgACI verified across 32 Arkansas stations. Under shallow winter Arctic inversions and persistent valley fog/stratus (PCAPS cold-pool persistence), sheltered Ozark, Ouachita, and River Valley hollows often stay colder during the afternoon than raw global models predict. Always communicate forecast spread plainly as High, Medium, or Low Confidence."
   },
   {
     "id": "arkansas-plain-english-geography",

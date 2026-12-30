@@ -44,27 +44,44 @@ CT = ZoneInfo("America/Chicago")
 # Captures ~95% of 51-member spread efficiency while keeping AWS S3 download fast (<18s).
 PF_MEMBERS = ["1", "4", "8", "11", "15", "18", "22", "25", "29", "32", "36", "39", "43", "47"]
 
-def discover_latest_aifs_ens_cycle(sess) -> Tuple[dt.datetime, str, str, int]:
+def discover_latest_aifs_ens_cycle(sess) -> Tuple[dt.datetime, str, str, int, str]:
+    """Probe all 4 daily synoptic cycles (00Z/06Z/12Z/18Z) newest-first across S3 and ECMWF Open Data."""
     now_utc = dt.datetime.now(dt.timezone.utc)
-    base_hr = 12 if now_utc.hour >= 12 else 0
+    base_hr = (now_utc.hour // 6) * 6
     anchor = now_utc.replace(hour=base_hr, minute=0, second=0, microsecond=0)
     # Prefer full 360h cycles (eliminates Day-14 single-sample dawn cold bias); fall back to 336h if in-progress
     for max_step in (360, 336):
-        for base in ECMWF_BASES:
-            for step in range(5):
-                cyc_dt = anchor - dt.timedelta(hours=12 * step)
-                ymd = cyc_dt.strftime("%Y%m%d")
-                hh = cyc_dt.strftime("%H")
-                prefix = f"{base}/{ymd}/{hh}z/aifs-ens/0p25/enfo"
-                stamp = f"{ymd}{hh}0000"
-                probe = f"{prefix}/{stamp}-{max_step}h-enfo-pf.index"
+        for step in range(8):
+            cyc_dt = anchor - dt.timedelta(hours=6 * step)
+            ymd = cyc_dt.strftime("%Y%m%d")
+            hh = cyc_dt.strftime("%H")
+            rel_prefix = f"{ymd}/{hh}z/aifs-ens/0p25/enfo"
+            stamp = f"{ymd}{hh}0000"
+            for base in ECMWF_BASES:
+                probe = f"{base}/{rel_prefix}/{stamp}-{max_step}h-enfo-pf.index"
                 try:
                     r = sess.head(probe, timeout=8)
                     if r.status_code == 200:
-                        return cyc_dt, prefix, stamp, max_step
+                        return cyc_dt, rel_prefix, stamp, max_step, base
                 except Exception:
                     continue
     raise RuntimeError("No complete ECMWF AIFS-ENS 0.25° cycle (through 336h/360h) found on S3 / ECMWF")
+
+
+def dynamic_thermal_slr(temp_f: Optional[float]) -> float:
+    """Baxter et al. (2005) / Cobb-inspired temperature-dependent snow-to-liquid ratio (Arkansas calibrated):
+    avoids 10:1 distortion on wet ~33°F Arkansas slop (6:1) vs frigid Arctic powder (15:1)."""
+    if temp_f is None or not math.isfinite(temp_f):
+        return 10.0
+    if temp_f >= 33.0:
+        return 5.5
+    if temp_f >= 28.0:
+        # 5.5 at 33°F -> 9.5 at 28°F
+        return 5.5 + (33.0 - temp_f) * 0.80
+    if temp_f >= 18.0:
+        # 9.5 at 28°F -> 14.5 at 18°F
+        return 9.5 + (28.0 - temp_f) * 0.50
+    return min(17.0, 14.5 + (18.0 - temp_f) * 0.25)
 
 
 def parse_aifs_ens_index(
@@ -107,7 +124,8 @@ def main() -> None:
     _args = ap.parse_args()
 
     sess = make_session()
-    cyc_dt, prefix, stamp, max_step = discover_latest_aifs_ens_cycle(sess)
+    cyc_dt, rel_prefix, stamp, max_step, primary_base = discover_latest_aifs_ens_cycle(sess)
+    ordered_bases = [primary_base] + [b for b in ECMWF_BASES if b != primary_base]
     pf_set = set(PF_MEMBERS)
     precip_set = set(range(120, max_step + 1, 24))
     # Build cycle-aware 12Z/18Z/00Z temp steps (+ all precip steps) through 360h so full CT Day 14 is covered!
@@ -123,13 +141,15 @@ def main() -> None:
         w_params = {"2t", "tp", "sf"} if step in precip_set else {"2t"}
         jobs_local = []
         for kind, num_filter in (("cf", None), ("pf", pf_set)):
-            idx_url = f"{prefix}/{stamp}-{step}h-enfo-{kind}.index"
-            grib_url = f"{prefix}/{stamp}-{step}h-enfo-{kind}.grib2"
-            txt = http_get_text_bounded(sess, idx_url, timeout=12, retries=2)
-            if txt is not None:
-                for pm, num, rng in parse_aifs_ens_index(txt, w_params, num_filter):
-                    mem_id = "0" if kind == "cf" else num
-                    jobs_local.append((step, pm, mem_id, grib_url, rng))
+            for base in ordered_bases:
+                idx_url = f"{base}/{rel_prefix}/{stamp}-{step}h-enfo-{kind}.index"
+                grib_url = f"{base}/{rel_prefix}/{stamp}-{step}h-enfo-{kind}.grib2"
+                txt = http_get_text_bounded(sess, idx_url, timeout=12, retries=2)
+                if txt is not None:
+                    for pm, num, rng in parse_aifs_ens_index(txt, w_params, num_filter):
+                        mem_id = "0" if kind == "cf" else num
+                        jobs_local.append((step, pm, mem_id, grib_url, rng))
+                    break
         return jobs_local
 
     all_jobs: List[Tuple[int, str, str, str, Tuple[int, int]]] = []
@@ -206,8 +226,11 @@ def main() -> None:
                     sf_val = float(sf_arr[hi])
                     if math.isfinite(sf_val) and sf_val >= 0.0:
                         if prev_sf is not None and prev_sf_step is not None and (step - prev_sf_step) == 24:
-                            # Snowfall water equiv (mm) * 10:1 standard -> approx inches snow
-                            s_in = (max(0.0, sf_val - prev_sf) / 25.4) * 10.0
+                            # Snowfall water equiv (mm) * dynamic temperature-dependent thermal SLR (replaces flat 10:1!)
+                            t_day = mem_day_temps.get(mid_iso) or mem_day_temps.get(d_iso)
+                            t_ref_f = (sum(t_day) / len(t_day)) if t_day else None
+                            slr = dynamic_thermal_slr(t_ref_f)
+                            s_in = (max(0.0, sf_val - prev_sf) / 25.4) * slr
                             day_buckets.setdefault(mid_iso, {"highs": [], "lows": [], "qpf": [], "snow": []})["snow"].append(s_in)
                         prev_sf = sf_val
                         prev_sf_step = step
@@ -254,7 +277,7 @@ def main() -> None:
 
     out = {
         "cycle_utc": cyc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "cycle_label": cyc_dt.strftime("%b %-d %HZ ECMWF AIFS-ENS 0.25°"),
+        "cycle_label": cyc_dt.strftime("%b %-d %HZ ECMWF AIFS-ENS v2 0.25°"),
         "member_count": len(members),
         "records_decoded": decoded_count,
         "elapsed_ms": int(round((time.time() - t0) * 1000)),

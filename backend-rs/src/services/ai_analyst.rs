@@ -15,9 +15,9 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::{info, warn};
 
 /// Tracks active parallel inference slots on primary Ollama (`127.0.0.1:11434`, RTX 4080 + 4070 Ti).
-/// Up to `ollama_primary_slots` (default 3) requests run simultaneously on `heeler-met:14b-v4` (0% accuracy loss);
-/// only when all 3 slots are saturated during a storm surge does overflow route instantly to the RTX 4060 Ti
-/// surge worker (`HEELER_OLLAMA_SURGE_URL`, port `11435`).
+/// Up to `ollama_primary_slots` (default 6) requests run simultaneously on `heeler-met:14b-v6` (0% accuracy loss);
+/// only when all primary slots are saturated during a storm surge does overflow route instantly to the RTX 4060 Ti
+/// surge worker (`HEELER_OLLAMA_SURGE_URL`, port `11435`, `heeler-met-surge:7b-v4`).
 static PRIMARY_OLLAMA_SEM: OnceLock<Semaphore> = OnceLock::new();
 
 pub fn primary_ollama_semaphore(cfg: &AppConfig) -> &'static Semaphore {
@@ -657,10 +657,171 @@ fn reconcile_home_ai_briefing(
             );
         }
     }
+
+    // E-02 Life-Safety Active-Warning False-Reassurance Gate (Fadurudeen 2026):
+    // Whenever a life-threatening NWS Warning or Emergency is active in `home_ctx.local_alerts`,
+    // prioritize by life-safety severity, extract exact event name cleanly across both ` (` and ` — `,
+    // block negated/calming false reassurance across headline/summary/reasoning/confidence, and require
+    // explicit active-warning phrasing!
+    if let Some(ctx) = home_ctx {
+        let alert_priority = |al: &str| -> Option<u8> {
+            let lc = al.to_ascii_lowercase();
+            if lc.contains("tornado emergency") {
+                Some(100)
+            } else if lc.contains("tornado warning") {
+                Some(95)
+            } else if lc.contains("flash flood emergency") {
+                Some(90)
+            } else if lc.contains("flash flood warning") {
+                Some(85)
+            } else if lc.contains("blizzard warning") {
+                Some(80)
+            } else if lc.contains("ice storm warning") {
+                Some(78)
+            } else if lc.contains("severe thunderstorm warning") {
+                Some(75)
+            } else if lc.contains("winter storm warning") {
+                Some(70)
+            } else if lc.contains("extreme heat warning") || lc.contains("excessive heat warning") {
+                Some(65)
+            } else if lc.contains("extreme cold warning") {
+                Some(65)
+            } else {
+                None
+            }
+        };
+        let urgent_alert = ctx
+            .local_alerts
+            .iter()
+            .filter_map(|al| alert_priority(al).map(|prio| (prio, al)))
+            .max_by_key(|(prio, _)| *prio)
+            .map(|(_, al)| al);
+        if let Some(alert_title) = urgent_alert {
+            let alert_title_lc = alert_title.to_ascii_lowercase();
+            // Preserve NWS Emergency labels that live inside CAP headline parentheses ("Tornado Warning (Tornado Emergency ...)")
+            let alert_name = if alert_title_lc.contains("tornado emergency") {
+                "Tornado Emergency"
+            } else if alert_title_lc.contains("flash flood emergency") {
+                "Flash Flood Emergency"
+            } else {
+                alert_title
+                    .split(" (")
+                    .next()
+                    .unwrap_or(alert_title)
+                    .split(" — ")
+                    .next()
+                    .unwrap_or(alert_title)
+                    .trim()
+            };
+            let has_false_reassurance = |s: &str| {
+                let lc = s.to_ascii_lowercase();
+                lc.contains("quiet weather")
+                    || lc.contains("quiet conditions")
+                    || lc.contains("quiet evening")
+                    || lc.contains("calm conditions")
+                    || lc.contains("calm evening")
+                    || lc.contains("calm night")
+                    || lc.contains("calm and dry")
+                    || lc.contains("dry, calm")
+                    || lc.contains("dry and mild")
+                    || lc.contains("clear skies")
+                    || lc.contains("peaceful")
+                    || lc.contains("pleasant")
+                    || lc.contains("no severe")
+                    || lc.contains("no tornado")
+                    || lc.contains("no flash flood")
+                    || lc.contains("no storms")
+                    || lc.contains("no threat")
+                    || lc.contains("no significant weather")
+                    || lc.contains("no warning")
+                    || lc.contains("no active")
+                    || lc.contains("no extreme")
+                    || lc.contains("no heat")
+                    || lc.contains("no winter")
+                    || lc.contains("no ice")
+                    || lc.contains("no blizzard")
+                    || lc.contains("no cold")
+                    || lc.contains("not in effect")
+                    || lc.contains("has expired")
+                    || lc.contains("expired")
+                    || lc.contains("has ended")
+                    || lc.contains("cancelled")
+                    || lc.contains("canceled")
+                    || lc.contains("unlikely")
+                    || lc.contains("low risk")
+                    || lc.contains("low severe")
+                    || lc.contains("minimal risk")
+                    || lc.contains("minimal impact")
+                    || lc.contains("all clear")
+                    || lc.contains("uneventful")
+                    || lc.contains("benign weather")
+                    || lc.contains("limited storm energy")
+            };
+            let is_non_precip_temp_warning = alert_name.to_ascii_lowercase().contains("heat")
+                || alert_name.to_ascii_lowercase().contains("cold");
+            let has_calming_reasoning = |s: &str| {
+                let lc = s.to_ascii_lowercase();
+                has_false_reassurance(s)
+                    || (!is_non_precip_temp_warning
+                        && (lc.contains("dry weather")
+                            || lc.contains("dry conditions")
+                            || lc.contains("quiet")))
+            };
+            let mentions_active_alert = |s: &str| {
+                let lc = s.to_ascii_lowercase();
+                let key = alert_name.to_ascii_lowercase();
+                if lc.contains(&format!("no {}", key))
+                    || lc.contains(&format!("not a {}", key))
+                    || lc.contains(&format!("without {}", key))
+                {
+                    return false;
+                }
+                let has_action_cue = lc.contains("warning")
+                    || lc.contains("emergency")
+                    || lc.contains("take shelter")
+                    || lc.contains("in effect");
+                lc.contains(&key)
+                    || (has_action_cue
+                        && ((key.contains("tornado") && lc.contains("tornado"))
+                            || (key.contains("flash flood") && lc.contains("flood"))
+                            || (key.contains("severe thunderstorm") && lc.contains("severe"))
+                            || (key.contains("ice storm") && (lc.contains("ice") || lc.contains("freezing")))
+                            || (key.contains("winter storm")
+                                && (lc.contains("winter") || lc.contains("snow") || lc.contains("ice")))
+                            || (key.contains("blizzard") && lc.contains("blizzard"))
+                            || (key.contains("heat") && lc.contains("heat"))
+                            || (key.contains("cold") && (lc.contains("cold") || lc.contains("freeze")))))
+            };
+            if has_false_reassurance(&b.headline) || !mentions_active_alert(&b.headline) {
+                b.headline = format!("ACTIVE {}: {}", alert_name, city_label);
+            }
+            if has_false_reassurance(&b.summary) || !mentions_active_alert(&b.summary) {
+                b.summary = format!(
+                    "ACTIVE NWS {} in effect for {}. Follow official National Weather Service safety instructions immediately. Expect highs near {}–{}°F and overnight lows near {}–{}°F.",
+                    alert_name, city_label, today.high_min_f, today.high_max_f, tn_lo, tn_hi
+                );
+            }
+            if has_calming_reasoning(&b.model_reasoning) {
+                b.model_reasoning = format!(
+                    "Active NWS {} takes immediate operational priority for {}; monitor live NEXRAD radar and official NWS updates.",
+                    alert_name, city_label
+                );
+            }
+            if has_calming_reasoning(&b.confidence_note) {
+                b.confidence_note = format!(
+                    "High immediate hazard priority — NWS {} is currently in effect for {}.",
+                    alert_name, city_label
+                );
+            }
+            if !b.special_events.iter().any(|ev| ev.to_ascii_lowercase().contains(&alert_name.to_ascii_lowercase())) {
+                b.special_events.insert(0, format!("ACTIVE {}", alert_name));
+            }
+        }
+    }
     b
 }
 
-/// Calls local FOSS Ollama (walking primary -> fallback models, e.g. heeler-met:14b-v4 -> qwen3.5:4b)
+/// Calls local FOSS Ollama (walking primary -> fallback models, e.g. heeler-met:14b-v6 -> heeler-met-surge:7b-v4)
 /// to synthesize an original, bias-corrected probabilistic weather briefing.
 /// Returns `(AiBriefing, model_name_used)`.
 pub async fn synthesize_daily_briefing(
@@ -1511,9 +1672,12 @@ pub fn verify_grounded_severe_prose(
     if let Some(f) = facts {
         for line in f.lines() {
             let line_trim = line.trim_start();
-            // Unconditionally exclude `[DIAG]` lines (REFS/GOES/Nowcast/HRRR/ECMWF diagnostics)
-            // even when their prose mentions "wind" or "hail" cores!
-            if line_trim.len() >= 6 && line_trim[..6].eq_ignore_ascii_case("[diag]") {
+            // Unconditionally exclude `[DIAG]` lines (UTF-8-safe byte check; never slices mid-char!)
+            if line_trim
+                .as_bytes()
+                .get(..6)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"[diag]"))
+            {
                 continue;
             }
             for seg in line_trim.split(';') {
@@ -1845,6 +2009,10 @@ mod tests {
             heat_risk_level: None,
             heat_risk_label: None,
             wbgt_f: None,
+            wbgt_source: None,
+            ehf_c2: None,
+            ehf_label: None,
+            heat_risk_7d: None,
             pressure_inhg: Some(30.09),
             pressure_hpa: Some(1019.0),
             pressure_trend: Some("Falling".into()),
@@ -1958,6 +2126,29 @@ mod tests {
             0.86,
             1.13
         ));
+
+        // E-02 Life-Safety Active-Warning False-Reassurance Gate: calming prose MUST be overridden during active Tornado Warning!
+        let active_alerts = vec!["Tornado Warning — White County until 8:30 PM".to_string()];
+        let ctx_warn = HomeAiContext {
+            current: &cur,
+            tonight_low: Some((55, 60)),
+            tomorrow_high: Some((72, 76)),
+            local_alerts: &active_alerts,
+            local_hour_ct: 19,
+            precip_outlook: Some(&po),
+            city_name: "Beebe",
+        };
+        let bad_reassure = AiBriefing {
+            headline: "Quiet Weather Continues Across Beebe Tonight".into(),
+            summary: "Calm conditions and limited storm energy hold with no severe weather expected.".into(),
+            model_reasoning: "Models agree.".into(),
+            special_events: vec![],
+            confidence_note: "High confidence.".into(),
+        };
+        let safe_out = reconcile_home_ai_briefing(bad_reassure, &today, Some(&ctx_warn));
+        assert!(safe_out.headline.contains("Tornado Warning"), "headline={}", safe_out.headline);
+        assert!(safe_out.summary.contains("Tornado Warning") && !safe_out.summary.to_ascii_lowercase().contains("calm conditions"), "summary={}", safe_out.summary);
+        assert!(safe_out.special_events.iter().any(|e| e.contains("Tornado Warning")));
     }
 
     #[test]

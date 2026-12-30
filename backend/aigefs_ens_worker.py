@@ -35,7 +35,9 @@ from ar_hubs import (
     parallel_decode_regular_grid_blobs,
 )
 
-S3_BASE = "https://noaa-nws-graphcastgfs-pds.s3.amazonaws.com"
+S3_BASE = "https://noaa-nws-graphcastgfs-pds.s3.amazonaws.com/EAGLE_ensemble"
+NOMADS_BASE = "https://nomads.ncep.noaa.gov/pub/data/nccf/com/aigefs/prod"
+AIGEFS_BASES = [S3_BASE, NOMADS_BASE]
 CT = ZoneInfo("America/Chicago")
 
 # Control mem000 + 15 evenly spaced perturbed members across 1..30 (16 members total)
@@ -47,23 +49,25 @@ STEPS_MAX = 360
 
 
 def discover_latest_aigefs_cycle(sess) -> Tuple[dt.datetime, str, str, int]:
+    """Discover newest operational NOAA AIGEFS 0.25° cycle (strictly AWS S3 primary, NOMADS fallback)."""
     now_utc = dt.datetime.now(dt.timezone.utc)
     base_hr = (now_utc.hour // 6) * 6
     anchor = now_utc.replace(hour=base_hr, minute=0, second=0, microsecond=0)
-    for max_step in (360, 336):
-        for step in range(10):
-            cyc_dt = anchor - dt.timedelta(hours=6 * step)
-            ymd = cyc_dt.strftime("%Y%m%d")
-            hh = cyc_dt.strftime("%H")
-            prefix = f"{S3_BASE}/EAGLE_ensemble/aigefs.{ymd}/{hh}"
-            probe = f"{prefix}/mem030/model/atmos/grib2/aigefs.t{hh}z.sfc.f{max_step:03d}.grib2.idx"
-            try:
-                r = sess.head(probe, timeout=8)
-                if r.status_code == 200:
-                    return cyc_dt, prefix, hh, max_step
-            except Exception:
-                continue
-    raise RuntimeError("No complete NOAA EAGLE AIGEFS 0.25° cycle (through f336/f360) found on AWS S3")
+    for base in AIGEFS_BASES:
+        for max_step in (360, 336):
+            for step in range(8):
+                cyc_dt = anchor - dt.timedelta(hours=6 * step)
+                ymd = cyc_dt.strftime("%Y%m%d")
+                hh = cyc_dt.strftime("%H")
+                prefix = f"{base}/aigefs.{ymd}/{hh}"
+                probe = f"{prefix}/mem030/model/atmos/grib2/aigefs.t{hh}z.sfc.f{max_step:03d}.grib2.idx"
+                try:
+                    r = sess.head(probe, timeout=8)
+                    if r.status_code == 200:
+                        return cyc_dt, prefix, hh, max_step
+                except Exception:
+                    continue
+    raise RuntimeError("No complete NOAA EAGLE AIGEFS 0.25° cycle (through f336/f360) found on AWS S3 or NOMADS")
 
 
 def parse_aigefs_idx(text: str, want_t2m: bool = True) -> Dict[str, Tuple[int, Optional[int]]]:

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-Heeler Weather Network — Direct Operational 3 km NOAA RRFS CONUS Extractor.
-100% FOSS / Open-Data (NOAA/NCEP NOMADS GRIB2 byte-range extraction, zero Open-Meteo quota).
+Heeler Weather Network — Direct Operational 3 km NOAA RRFS v1 CONUS Extractor.
+100% FOSS / Open-Data (AWS `s3://noaa-rrfs-ops-pds` primary + NOAA/NCEP NOMADS fallback, zero Open-Meteo quota).
 
 Extracts high-resolution 3 km CONUS RRFS surface, hourly, daily, soil moisture, snow depth,
-and convective storm diagnostics across all 49 Arkansas hubs out to 18–48 hours:
+and convective storm diagnostics across all 61 Arkansas/border hubs out to 18–84 hours:
   - 2m Temp (`TMP`), 2m Dewpoint (`DPT`), 10m Winds (`UGRD`/`VGRD`), Surface Gust (`GUST`),
     Total Cloud Cover (`TCDC`), Hourly/Step Precip (`APCP`)
-  - Convective: 90-0 mb MLCAPE, 0-1 km SRH (`HLCY`), 2-5 km Max Updraft Helicity (`MXUPHL`), `REFC`
+  - Convective: 90-0 mb MLCAPE, 0-1 km & 0-3 km SRH (`HLCY`), 2-5 km Max Updraft Helicity (`MXUPHL`), `REFC`
   - Land Surface: 3 km Snow Depth (`SNOD`) & 10 cm Volumetric Soil Moisture (`SOILW`)
+  - Note: Per NWS SCN 26-048 (.aaf), operational RRFS v1 does not output freezing rain / sleet accumulations.
 """
 
 from __future__ import annotations
@@ -43,39 +44,43 @@ from ar_hubs import (
     write_ar_raster_bundle,
 )
 
+S3_RRFS_BASE = "https://noaa-rrfs-ops-pds.s3.amazonaws.com"
 NOMADS_RRFS_BASE = "https://nomads.ncep.noaa.gov/pub/data/nccf/com/rrfs/prod"
+RRFS_BASES = [S3_RRFS_BASE, NOMADS_RRFS_BASE]
 CT = ZoneInfo("America/Chicago")
 
 
 def discover_latest_rrfs_cycle(sess) -> Tuple[dt.datetime, str, List[int]]:
-    """Find newest completed operational NOAA RRFS 3 km CONUS cycle on NOMADS."""
+    """Find newest completed operational NOAA RRFS v1 3 km CONUS cycle (AWS S3 primary, NOMADS fallback).
+    Synoptic 00/06/12/18Z cycles extend through 84h (f084); hourly off-synoptic cycles run through 18h."""
     now_utc = dt.datetime.now(dt.timezone.utc)
     for dh in range(1, 10):
         cyc_dt = (now_utc - dt.timedelta(hours=dh)).replace(minute=0, second=0, microsecond=0)
         ymd = cyc_dt.strftime("%Y%m%d")
         hh = cyc_dt.strftime("%H")
-        base_url = f"{NOMADS_RRFS_BASE}/rrfs.{ymd}/{hh}"
-        probe = f"{base_url}/rrfs.t{hh}z.2dfld.3km.f018.conus.grib2.idx"
-        try:
-            r = sess.head(probe, timeout=8)
-            if r.status_code == 200:
-                fhs = [1, 3, 6, 9, 12, 15, 18]
-                if cyc_dt.hour in (0, 6, 12, 18):
-                    for ext in (24, 30, 36, 42, 48):
-                        try:
-                            if sess.head(
-                                f"{base_url}/rrfs.t{hh}z.2dfld.3km.f{ext:03d}.conus.grib2.idx",
-                                timeout=6,
-                            ).status_code == 200:
-                                fhs.append(ext)
-                            else:
+        for root in RRFS_BASES:
+            base_url = f"{root}/rrfs.{ymd}/{hh}"
+            probe = f"{base_url}/rrfs.t{hh}z.2dfld.3km.f018.conus.grib2.idx"
+            try:
+                r = sess.head(probe, timeout=8)
+                if r.status_code == 200:
+                    fhs = [1, 3, 6, 9, 12, 15, 18]
+                    if cyc_dt.hour in (0, 6, 12, 18):
+                        for ext in (24, 30, 36, 42, 48, 54, 60, 66, 72, 78, 84):
+                            try:
+                                if sess.head(
+                                    f"{base_url}/rrfs.t{hh}z.2dfld.3km.f{ext:03d}.conus.grib2.idx",
+                                    timeout=6,
+                                ).status_code == 200:
+                                    fhs.append(ext)
+                                else:
+                                    break
+                            except Exception:
                                 break
-                        except Exception:
-                            break
-                return cyc_dt, base_url, fhs
-        except Exception:
-            continue
-    raise RuntimeError("No complete operational NOAA RRFS 3km CONUS cycle found on NOMADS")
+                    return cyc_dt, base_url, fhs
+            except Exception:
+                continue
+    raise RuntimeError("No complete operational NOAA RRFS 3km CONUS cycle found on AWS S3 or NOMADS")
 
 
 def select_rrfs_records(entries: List[Dict[str, Any]], include_land: bool) -> Dict[str, Dict[str, Any]]:

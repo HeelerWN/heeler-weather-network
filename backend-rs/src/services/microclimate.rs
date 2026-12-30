@@ -279,6 +279,14 @@ struct KrigingInputs {
 }
 
 fn eval_kriging_head(head: &KrigingHeadWeights, inp: &KrigingInputs) -> Option<f64> {
+    eval_kriging_head_with_barrier(head, inp, &[0.0; K_MAX])
+}
+
+fn eval_kriging_head_with_barrier(
+    head: &KrigingHeadWeights,
+    inp: &KrigingInputs,
+    d2_barrier_q: &[f64; K_MAX],
+) -> Option<f64> {
     let h1 = linear_layer(&inp.regime, &head.fc1_w, &head.fc1_b, true);
     let h2 = linear_layer(&h1, &head.fc2_w, &head.fc2_b, true);
     let p = linear_layer(&h2, &head.out_w, &head.out_b, false);
@@ -343,7 +351,8 @@ fn eval_kriging_head(head: &KrigingHeadWeights, inp: &KrigingInputs) -> Option<f
             + s_cross * inp.d2_cross_q[i]
             + s_elev * inp.d2_elev_q[i]
             + s_cdi * inp.d2_cdi_q[i]
-            + s_tpi * inp.d2_tpi_q[i];
+            + s_tpi * inp.d2_tpi_q[i]
+            + d2_barrier_q[i];
         let sr3_q = SQRT3 * (r2_q + 1e-6).sqrt();
         rhs[i] = (1.0 + sr3_q) * (-sr3_q).exp() * inp.em[i];
     }
@@ -555,6 +564,26 @@ pub fn predict_microclimate(
         0.2
     };
 
+    let mut barrier_ft_arr = [0.0_f64; K_MAX];
+    let mut min_barrier_ft = f64::INFINITY;
+    for i in 0..k {
+        let bf = crate::services::topo::ridge_barrier_prominence_ft(
+            "data",
+            lat,
+            lon,
+            neighbors[i].lat,
+            neighbors[i].lon,
+        );
+        barrier_ft_arr[i] = bf;
+        if bf < min_barrier_ft {
+            min_barrier_ft = bf;
+        }
+    }
+    if !min_barrier_ft.is_finite() {
+        min_barrier_ft = 0.0;
+    }
+    let mut d2_barrier_q = [0.0_f64; K_MAX];
+
     for i in 0..k {
         let sc: f64 = if st_w[i] <= 4.5 {
             1.0
@@ -569,6 +598,12 @@ pub fn predict_microclimate(
         // `ux = uy = 0`, collapsing horizontal advection distance to 0 so Matérn-3/2 weights purely by 3D terrain!)
         let along_q = x_i[i] * ux + y_i[i] * uy;
         let cross_q = -x_i[i] * uy + y_i[i] * ux;
+        // Apply fixed-scale relative Ozark/Ouachita DEM ridge-barrier dampening independent of volatile `s_along`,
+        // relative to the least-obstructed neighbor so enclosed Ozark hollows never collapse Ordinary Kriging to K^-1 1!
+        let rel_barrier_ft = (barrier_ft_arr[i] - min_barrier_ft).max(0.0);
+        if barrier_ft_arr[i] >= 350.0 && rel_barrier_ft >= 150.0 {
+            d2_barrier_q[i] = ((rel_barrier_ft / 650.0).min(1.6)).powi(2) * 0.45;
+        }
         d2_along_q[i] = (along_q / 30.0).powi(2);
         d2_cross_q[i] = (cross_q / 30.0).powi(2);
         d2_elev_q[i] = z_i[i].powi(2);
@@ -628,7 +663,7 @@ pub fn predict_microclimate(
     };
 
     let temp_f = if art.enabled {
-        eval_kriging_head(&art.temp_head, &temp_inp)
+        eval_kriging_head_with_barrier(&art.temp_head, &temp_inp, &d2_barrier_q)
             .filter(|v| v.is_finite())
             .map(|kr_t| {
                 let alpha = art.blend_alpha.clamp(0.0, 1.0);
@@ -643,7 +678,7 @@ pub fn predict_microclimate(
         dew_inp.e_val = ed;
         // Mask out neighbors missing real dewpoint sensors so fabricated temp-10 never gets Kriging weight
         dew_inp.em = dew_em;
-        eval_kriging_head(&art.dew_head, &dew_inp)
+        eval_kriging_head_with_barrier(&art.dew_head, &dew_inp, &d2_barrier_q)
             .filter(|v| v.is_finite())
             .map(|kr_d| {
                 let cap_t = temp_f.unwrap_or(idw_topo_temp_f);

@@ -61,6 +61,13 @@ pub struct ModelBiasEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeatRiskDay {
+    pub date: String,
+    pub level: u8,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CurrentConditions {
     pub temp_f: f64,
     pub feels_like_f: f64,
@@ -78,6 +85,14 @@ pub struct CurrentConditions {
     pub heat_risk_label: Option<String>,
     #[serde(default)]
     pub wbgt_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbgt_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ehf_c2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ehf_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heat_risk_7d: Option<Vec<HeatRiskDay>>,
     #[serde(default)]
     pub pressure_inhg: Option<f64>,
     #[serde(default)]
@@ -503,12 +518,41 @@ pub struct DroughtCategoryStat {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlashDroughtSignal {
+    /// "Normal" | "Watch (Rapid Drying)" | "Flash Drought Warning"
+    pub tier: String,
+    pub topsoil_moisture_pct: Option<f64>,
+    pub driest_hub: Option<String>,
+    pub flash_soil_sat_pct: Option<f64>,
+    pub peak_vpd_hpa: Option<f64>,
+    pub summary: String,
+    #[serde(default)]
+    pub signals: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DroughtResponse {
     pub meta: FailoverMeta,
     pub published_label: String,
     pub source_url: String,
     pub legend: Vec<DroughtCategoryStat>,
     pub geojson: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flash_drought: Option<FlashDroughtSignal>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HdwWildfireSignal {
+    /// Peak Arkansas fuel-gated Hot-Dry-Windy index (Srock et al. 2018; VPD_hPa * wind_ms)
+    pub peak_hdw: f64,
+    /// "Low" | "Elevated" | "High" | "Critical"
+    pub tier: String,
+    pub vpd_hpa: f64,
+    pub wind_mph: f64,
+    pub fuel_ready: bool,
+    pub topsoil_moisture_pct: Option<f64>,
+    pub goes_persistent_hotspots: usize,
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -530,6 +574,8 @@ pub struct WildfireResponse {
     pub counties: Vec<CountyWildfireStatus>,
     pub geojson: Value,
     pub risk_definitions: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdw_index: Option<HdwWildfireSignal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -544,13 +590,28 @@ pub struct VerificationProviderStat {
     pub low_bias_f: Option<f64>,
     pub within_3f_pct: Option<f64>,
     pub precip_brier: Option<f64>,
-    /// KIT Karlsruhe Extreme-Tail & Threshold-Weighted verification metrics (<=28°F cold, >=92°F heat, >=0.50" rain)
+    /// Strictly proper Extreme-Tail & Threshold-Weighted verification metrics (all-days twCRPS + all-days >=0.50" exceedance Brier; Lerch et al. 2017; Gneiting & Ranjan 2011)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extreme_cold_mae_f: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extreme_heat_mae_f: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_precip_brier: Option<f64>,
+    /// Proper Gaussian/deterministic Continuous Ranked Probability Score (CRPS °F) across all verified days
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_crps_f: Option<f64>,
+    /// Proper all-days Threshold-Weighted CRPS for extreme heat (>=92°F) & freeze (<=28°F) — zero Forecaster's Dilemma bias
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twcrps_heat_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twcrps_cold_f: Option<f64>,
+    /// Brier Skill Score (vs sample climatology) & CORP Isotonic PAV decomposition (Dimitriadis et al. 2021 PNAS)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precip_bss: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precip_mcb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precip_dsc: Option<f64>,
     /// WMO/NCEP apples-to-apples head-to-head stats on exact matched (station_id, target_date, lead_days) vs Heeler
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_heeler_mae_f: Option<f64>,
@@ -561,6 +622,9 @@ pub struct VerificationProviderStat {
     pub matched_delta_f: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_samples: Option<usize>,
+    /// Spatially-aggregated Diebold-Mariano / Hering-Genton (2011) two-sided p-value on daily loss differentials vs Heeler
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_dm_p_value: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -578,6 +642,13 @@ pub struct VerificationScorecard {
     pub matched_nws_official_mae_f: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_nws_samples: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_nws_dm_p_value: Option<f64>,
+    /// Days 6-14 Long-Range verification summary from logged `heeler_long_range%` rows vs observed ASOS
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_range_verified_samples: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_range_combined_mae_f: Option<f64>,
     pub providers: Vec<VerificationProviderStat>,
 }
 
@@ -645,6 +716,8 @@ pub struct RiversResponse {
     pub minor_count: usize,
     pub action_count: usize,
     pub gauges: Vec<RiverGauge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flash_hydro: Option<crate::services::s3_nwp::FlashHydroSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -859,9 +932,19 @@ pub struct LongRangeResponse {
     pub heeler_8_14_temp: Option<CpcVerdict>,
     #[serde(default)]
     pub heeler_8_14_precip: Option<CpcVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub week_3_4_outlook: Option<CpcWeek34Outlook>,
     pub model_sources: String,
     pub ai_model_used: Option<String>,
     pub failover: FailoverMeta,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CpcWeek34Outlook {
+    pub valid_label: String,
+    pub issued_label: String,
+    pub summary: String,
+    pub source_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -877,6 +960,16 @@ pub struct EnsoStatus {
     pub oni_c: f64,
     pub phase: String,
     pub arkansas_impact: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flavor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nino12_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nino4_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdo_index: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdo_phase: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -941,6 +1034,8 @@ pub struct SeasonalOutlookResponse {
     pub enso: EnsoStatus,
     pub one_month: SeasonalHorizonOutlook,
     pub three_month: SeasonalHorizonOutlook,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub week_3_4_outlook: Option<CpcWeek34Outlook>,
     pub ai_briefing: String,
     pub ai_model_used: Option<String>,
     pub model_sources: String,
@@ -1009,6 +1104,12 @@ pub struct SpaceWeatherResponse {
     pub solar_wind_bt_nt: Option<f64>,
     pub solar_wind_bz_nt: Option<f64>,
     pub solar_wind_bz_label: String,
+    #[serde(default)]
+    pub solar_wind_density_pcm3: Option<f64>,
+    #[serde(default)]
+    pub l1_spacecraft: Option<String>,
+    #[serde(default)]
+    pub earth_arrival_eta_utc: Option<String>,
     pub xray_flux_wm2: Option<f64>,
     pub xray_class: String,
     pub arkansas_aurora_level: String,

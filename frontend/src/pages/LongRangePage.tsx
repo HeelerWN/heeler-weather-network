@@ -704,21 +704,42 @@ function buildBrandedShareGraphicCanvas(
       ctx.fillText(c.name, cx + 7, cy + 4);
     }
 
-    // Upper-level L / H markers
-    for (const m of snap.markers) {
-      const mxp = lonX(m.lon);
-      const myp = latY(m.lat);
-      ctx.font = '900 44px system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.lineWidth = 5;
-      ctx.strokeStyle = '#ffffff';
-      ctx.strokeText(m.kind, mxp, myp);
-      ctx.fillStyle = m.kind === 'L' ? '#ef4444' : '#2563eb';
-      ctx.fillText(m.kind, mxp, myp);
-      ctx.font = '700 14px system-ui, sans-serif';
-      ctx.fillStyle = '#ffffff';
-      ctx.fillText(m.label, mxp, myp + 20);
-      ctx.textAlign = 'left';
+    // Upper-level L / H markers (only on upper-air / CPC upper-air backdrop; inset cleanly inside frame with dark pill)
+    if (layerMode === 'upper_air' || layerMode === 'cpc') {
+      for (const m of snap.markers) {
+        if (!Number.isFinite(m.lat) || !Number.isFinite(m.lon)) continue;
+        const labelTxt = String(m.label || (m.kind === 'L' ? 'Upper Low' : 'Upper Ridge'));
+        ctx.font = '700 13px system-ui, sans-serif';
+        const pillW = Math.ceil(ctx.measureText(labelTxt).width) + 18;
+        const halfPillW = pillW / 2;
+        const padX = Math.max(36, halfPillW + 10);
+        const mxp = Math.max(mx + padX, Math.min(mx + mw - padX, lonX(m.lon)));
+        const avoidsStamp = mxp + halfPillW > mx + mw - 328;
+        const maxBottomY = avoidsStamp ? my + mh - 74 : my + mh - 36;
+        const myp = Math.max(my + 46, Math.min(maxBottomY, latY(m.lat)));
+
+        ctx.font = '900 44px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.lineWidth = 6;
+        ctx.strokeStyle = '#020617';
+        ctx.strokeText(m.kind, mxp, myp);
+        // High-contrast Upper-Air colors: Cool Dip (L) = sky blue, Warm Ridge (H) = warm amber on dark outline (>9:1 WCAG)
+        ctx.fillStyle = m.kind === 'L' ? '#38bdf8' : '#fbbf24';
+        ctx.fillText(m.kind, mxp, myp);
+
+        const pillY = myp + 6;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.90)';
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.30)';
+        ctx.lineWidth = 1.2;
+        drawRoundRect(ctx, mxp - halfPillW, pillY, pillW, 22, 11);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.font = '700 13px system-ui, sans-serif';
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(labelTxt, mxp, pillY + 15.5);
+        ctx.textAlign = 'left';
+      }
     }
 
     // Valid stamp bottom-right inside map
@@ -1565,7 +1586,7 @@ export function LongRangePage({
       return L.divIcon({
         className: 'heeler-synoptic-icon',
         html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);pointer-events:none;">
-          <div style="font-size:28px;font-weight:900;line-height:1;color:${safeKind === 'L' ? '#ef4444' : '#3b82f6'};text-shadow:0 0 5px #fff, 0 0 10px rgba(0,0,0,0.85);">${safeKind}</div>
+          <div style="font-size:28px;font-weight:900;line-height:1;color:${safeKind === 'L' ? '#38bdf8' : '#fbbf24'};-webkit-text-stroke:1.5px #020617;text-shadow:0 0 3px #020617, 0 2px 6px rgba(2,6,23,0.95);">${safeKind}</div>
           <div style="margin-top:2px;padding:1px 6px;border-radius:999px;background:rgba(15,23,42,0.88);color:#f8fafc;font-size:10px;font-weight:700;white-space:nowrap;border:1px solid rgba(255,255,255,0.28);">${safeKind === 'L' ? 'Upper Low' : 'Upper Ridge'}</div>
         </div>`,
         iconSize: [0, 0],
@@ -1867,11 +1888,25 @@ export function LongRangePage({
       }).addTo(group);
     }
 
-    if (layerMode === 'upper_air' && activeMap?.markers) {
+    if (
+      layerMode === 'upper_air' &&
+      activeMap?.markers &&
+      Number.isFinite(activeMap.min_lat) &&
+      Number.isFinite(activeMap.max_lat) &&
+      Number.isFinite(activeMap.min_lon) &&
+      Number.isFinite(activeMap.max_lon)
+    ) {
+      const latMargin = Math.min(1.0, Math.max(0, (activeMap.max_lat - activeMap.min_lat) * 0.25));
+      const lonMargin = Math.min(1.5, Math.max(0, (activeMap.max_lon - activeMap.min_lon) * 0.25));
+      const minLatInset = activeMap.min_lat + latMargin;
+      const maxLatInset = activeMap.max_lat - latMargin;
+      const minLonInset = activeMap.min_lon + lonMargin;
+      const maxLonInset = activeMap.max_lon - lonMargin;
       for (const m of activeMap.markers) {
-        // Keep L/H markers nicely inside the zoomed view margin so badges never clip off-screen
-        const clampedLat = Math.max(27.0, Math.min(44.0, m.lat));
-        const clampedLon = Math.max(-104.5, Math.min(-82.5, m.lon));
+        if (!Number.isFinite(m.lat) || !Number.isFinite(m.lon)) continue;
+        // Keep L/H markers at their true synoptic position while gently insetting strictly at the grid edge
+        const clampedLat = Math.max(minLatInset, Math.min(maxLatInset, m.lat));
+        const clampedLon = Math.max(minLonInset, Math.min(maxLonInset, m.lon));
         L.marker([clampedLat, clampedLon], {
           icon: markerIcons.makeIcon(m.kind),
           pane: 'synopticMarkerPane',
@@ -2708,73 +2743,111 @@ export function LongRangePage({
         />
       )}
 
-      {/* Global Pattern Drivers: Live NOAA CPC Days 8–14 AO / NAO / PNA Teleconnections */}
-      {data.teleconnections && data.teleconnections.length > 0 && (
+      {/* Global Pattern Drivers: Live NOAA CPC Days 8–14 AO / NAO / PNA Teleconnections & Weeks 3–4 Outlook */}
+      {((data.teleconnections && data.teleconnections.length > 0) || data.week_3_4_outlook) && (
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Big-Picture Weather Drivers (Days 8–14)
-              </h2>
-              <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                Large-scale Arctic and Pacific wind patterns that steer cold snaps and storm tracks toward Arkansas. (0 = neutral; below -1 or above +1 = stronger pattern shift.)
-              </p>
-            </div>
-            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              Source: NOAA CPC · BoM RMM/ROMI MJO · ERA5 10/100/150 hPa
-            </span>
-          </div>
-          <div className={`grid gap-3 ${compact ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2 lg:grid-cols-3'}`}>
-            {data.teleconnections.map((t) => {
-              const phaseClass =
-                t.phase === 'Negative' || t.phase === 'SSW Coupled'
-                  ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35'
-                  : t.phase.includes('Watch')
-                    ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35'
-                    : t.phase === 'Positive' || t.phase === 'SSW Uncoupled' || t.phase === 'Weakened'
-                      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
-                      : t.phase.startsWith('Phase ')
-                        ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/35'
-                        : 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30';
-              const fmtIdx = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}`;
-              return (
-                <div
-                  key={t.id}
-                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3.5 space-y-1.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-extrabold text-slate-900 dark:text-slate-100">
-                      {t.name}
-                    </span>
-                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${phaseClass}`}>
-                      {t.phase}
-                    </span>
-                  </div>
-                  <div className="text-xs font-mono text-slate-600 dark:text-slate-300">
-                    {t.id === 'MJO' ? (
-                      <>
-                        Amplitude: <strong>{t.current_value.toFixed(2)}</strong> · Phase:{' '}
-                        <strong className="text-slate-900 dark:text-white">{Math.round(t.day_8_14_mean)}</strong>
-                      </>
-                    ) : t.id === 'SPV' ? (
-                      <>
-                        60°N U10 Now: <strong>{t.current_value >= 0 ? '+' : ''}{t.current_value.toFixed(1)} m/s</strong> → 10d Min:{' '}
-                        <strong className="text-slate-900 dark:text-white">{t.day_8_14_mean >= 0 ? '+' : ''}{t.day_8_14_mean.toFixed(1)} m/s</strong>
-                      </>
-                    ) : (
-                      <>
-                        Now: <strong>{fmtIdx(t.current_value)}</strong> → Days 8–14:{' '}
-                        <strong className="text-slate-900 dark:text-white">{fmtIdx(t.day_8_14_mean)}</strong>
-                      </>
-                    )}
-                  </div>
-                  <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
-                    {t.arkansas_impact}
+          {data.teleconnections && data.teleconnections.length > 0 && (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Big-Picture Weather Drivers (Days 8–14)
+                  </h2>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                    Large-scale Arctic and Pacific wind patterns that steer cold snaps and storm tracks toward Arkansas. (0 = neutral; below -1 or above +1 = stronger pattern shift.)
                   </p>
                 </div>
-              );
-            })}
-          </div>
+                <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                  Source: NOAA CPC · NOAA PSL ROMI + QBO · NCEI PDO · AWS S3 10/100 hPa SPV &amp; NAWR
+                </span>
+              </div>
+              <div className={`grid gap-3 ${compact ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2 lg:grid-cols-3'}`}>
+                {data.teleconnections.map((t) => {
+                  const phaseClass =
+                    t.phase === 'Negative' || t.phase === 'SSW Coupled' || t.phase === 'SSW Active' || t.phase === 'Wave Reflection' || t.phase === 'Alaskan Ridge'
+                      ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35'
+                      : t.phase.includes('Watch') || t.phase.includes('Easterly')
+                        ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35'
+                        : t.phase === 'Positive' || t.phase === 'SSW Uncoupled' || t.phase === 'Weakened' || t.phase === 'Pacific Trough'
+                          ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
+                          : t.phase.startsWith('Phase ')
+                            ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/35'
+                            : 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30';
+                  const fmtIdx = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}`;
+                  return (
+                    <div
+                      key={t.id}
+                      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3.5 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-extrabold text-slate-900 dark:text-slate-100">
+                          {t.name}
+                        </span>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${phaseClass}`}>
+                          {t.phase}
+                        </span>
+                      </div>
+                      <div className="text-xs font-mono text-slate-600 dark:text-slate-300">
+                        {t.id === 'MJO' ? (
+                          <>
+                            Amplitude: <strong>{t.current_value.toFixed(2)}</strong> · Phase:{' '}
+                            <strong className="text-slate-900 dark:text-white">{Math.round(t.day_8_14_mean)}</strong>
+                          </>
+                        ) : t.id === 'SPV' ? (
+                          <>
+                            60°N U10 Now: <strong>{t.current_value >= 0 ? '+' : ''}{t.current_value.toFixed(1)} m/s</strong> → 10d Min:{' '}
+                            <strong className="text-slate-900 dark:text-white">{t.day_8_14_mean >= 0 ? '+' : ''}{t.day_8_14_mean.toFixed(1)} m/s</strong>
+                          </>
+                        ) : t.id === 'QBO' ? (
+                          <>
+                            50 hPa Zonal Wind:{' '}
+                            <strong className="text-slate-900 dark:text-white">
+                              {t.current_value >= 0 ? '+' : ''}{t.current_value.toFixed(1)} m/s
+                            </strong>
+                          </>
+                        ) : t.id === 'PDO' ? (
+                          <>
+                            ERSSTv5 PDO Index:{' '}
+                            <strong className="text-slate-900 dark:text-white">{fmtIdx(t.current_value)}</strong>
+                          </>
+                        ) : t.id === 'NAWR' ? (
+                          <>
+                            Central 500 hPa Anomaly:{' '}
+                            <strong className="text-slate-900 dark:text-white">
+                              {t.current_value >= 0 ? '+' : ''}{t.current_value.toFixed(1)} dam
+                            </strong>
+                          </>
+                        ) : (
+                          <>
+                            Now: <strong>{fmtIdx(t.current_value)}</strong> → Days 8–14:{' '}
+                            <strong className="text-slate-900 dark:text-white">{fmtIdx(t.day_8_14_mean)}</strong>
+                          </>
+                        )}
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
+                        {t.arkansas_impact}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+          {data.week_3_4_outlook && (
+            <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/5 dark:bg-indigo-950/25 p-3.5 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-extrabold text-indigo-800 dark:text-indigo-200">
+                  Official NOAA CPC Weeks 3–4 Outlook ({data.week_3_4_outlook.valid_label})
+                </span>
+                <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                  {data.week_3_4_outlook.issued_label}
+                </span>
+              </div>
+              <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                {data.week_3_4_outlook.summary}
+              </p>
+            </div>
+          )}
         </div>
       )}
 

@@ -1,10 +1,165 @@
-use crate::models::{CountyWildfireStatus, FailoverMeta, WildfireResponse};
+use crate::models::{CountyWildfireStatus, FailoverMeta, HdwWildfireSignal, WildfireResponse};
+use crate::services::goes::GoesResponse;
+use crate::services::nws::DomainStationObs;
+use crate::services::s3_nwp::{FlashHydroSnapshot, HrrrS3Snapshot};
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{Datelike, Utc};
 use regex::Regex;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+
+#[inline]
+fn es_hpa_f(temp_f: f64) -> f64 {
+    let tc = (temp_f - 32.0) * 5.0 / 9.0;
+    6.1094 * ((17.625 * tc) / (tc + 243.04)).exp()
+}
+
+/// Computes the fuel-gated **Hot-Dry-Windy (`HDW`, Srock et al. 2018)** wildfire weather index
+/// (`VPD_hPa * wind_ms`) across live Arkansas ASOS observations, gated on dry topsoil moisture
+/// or dormant fine-fuel season (Nov–Apr) and paired with GOES-19 persistent ABI-L2-FDCC hotspots.
+pub fn compute_hdw_wildfire_signal(
+    mesh: Option<&[DomainStationObs]>,
+    hrrr: Option<&HrrrS3Snapshot>,
+    flash: Option<&FlashHydroSnapshot>,
+    goes: Option<&GoesResponse>,
+) -> Option<HdwWildfireSignal> {
+    let month = Utc::now().month();
+    let dormant_fuel_season = matches!(month, 11 | 12 | 1 | 2 | 3 | 4);
+    let ok_pct = |v: f64| v.is_finite() && (1.0..=100.0).contains(&v);
+    let topsoil_pct = hrrr
+        .and_then(|h| {
+            let mut ar_vals: Vec<f64> = h
+                .cities
+                .iter()
+                .filter(|(slug, _)| slug.ends_with("-ar"))
+                .filter_map(|(_, m)| m.soil_moisture_pct.filter(|&x| ok_pct(x)))
+                .collect();
+            if ar_vals.is_empty() {
+                h.ar_peaks.min_soil_moisture_pct.filter(|&x| ok_pct(x))
+            } else {
+                ar_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                Some(ar_vals[(ar_vals.len() / 4).min(ar_vals.len() - 1)])
+            }
+        })
+        .or_else(|| flash.and_then(|f| f.p05_soil_sat_pct.filter(|&x| ok_pct(x))))
+        .or_else(|| flash.and_then(|f| f.mean_soil_sat_pct.filter(|&x| ok_pct(x))));
+
+    let mut peak_hdw = 0.0_f64;
+    let mut peak_vpd = 0.0_f64;
+    let mut peak_wind_mph = 0.0_f64;
+    let mut sample_cnt = 0usize;
+
+    if let Some(stations) = mesh {
+        for st in stations {
+            if st.kind != crate::services::nws::StationKind::FaaAsos {
+                continue;
+            }
+            // Strictly scope wildfire HDW to Arkansas (+ tight border buffer) so Oklahoma/Texas drylines
+            // never trigger false Critical Arkansas wildfire warnings!
+            if !crate::services::nws::point_in_ar_20mi_warning_buffer(st.lat, st.lon) {
+                continue;
+            }
+            let (Some(t), Some(td)) = (st.obs.temp_f, st.obs.dewpoint_f) else {
+                continue;
+            };
+            if !t.is_finite() || !td.is_finite() {
+                continue;
+            }
+            let w_mph = st
+                .obs
+                .wind_mph
+                .filter(|w| w.is_finite())
+                .unwrap_or(0.0)
+                .clamp(0.0, 80.0);
+            let vpd = (es_hpa_f(t) - es_hpa_f(td.min(t))).max(0.0);
+            let w_ms = w_mph * 0.44704;
+            let hdw = vpd * w_ms;
+            if !hdw.is_finite() {
+                continue;
+            }
+            if sample_cnt == 0 || hdw > peak_hdw || (hdw == peak_hdw && vpd > peak_vpd) {
+                peak_hdw = hdw;
+                peak_vpd = vpd;
+                peak_wind_mph = w_mph;
+            }
+            sample_cnt += 1;
+        }
+    }
+
+    if sample_cnt == 0 {
+        return None;
+    }
+
+    // Count strictly verified persistent (>=2 consecutive GOES scans) hotspots inside Arkansas (+ tight buffer)
+    // so single-frame false alarms or Louisiana/Oklahoma fires never unlock wet summer Arkansas fuels!
+    let goes_hotspots = goes
+        .map(|g| {
+            g.fire_hotspots
+                .iter()
+                .filter(|h| {
+                    h.persistent_frames >= 2
+                        && crate::services::nws::point_in_ar_20mi_warning_buffer(h.lat, h.lon)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    // Fuel readiness gate: green moist summer fuels suppress wildfire spread unless topsoil dries <= 28%
+    let fuel_ready = dormant_fuel_season
+        || topsoil_pct.map(|sm| sm <= 28.0).unwrap_or(true)
+        || goes_hotspots >= 2;
+
+    let eff_hdw = if fuel_ready { peak_hdw } else { peak_hdw * 0.55 };
+    let fuel_clause = if fuel_ready {
+        "across receptive Arkansas fuels"
+    } else {
+        "though green/moist summer vegetation dampens spread potential"
+    };
+    let (tier, summary) = if eff_hdw >= 260.0 {
+        (
+            "Critical",
+            format!(
+                "Critical Hot-Dry-Windy fire weather (HDW {:.0}; VPD {:.1} hPa, winds {:.0} mph) {} — rapid grass/brush fire spread possible.",
+                peak_hdw, peak_vpd, peak_wind_mph, fuel_clause
+            ),
+        )
+    } else if eff_hdw >= 140.0 {
+        (
+            "High",
+            format!(
+                "High Hot-Dry-Windy fire spread potential (HDW {:.0}; VPD {:.1} hPa, winds {:.0} mph) {}.",
+                peak_hdw, peak_vpd, peak_wind_mph, fuel_clause
+            ),
+        )
+    } else if eff_hdw >= 70.0 {
+        (
+            "Elevated",
+            format!(
+                "Elevated drying and breeze (HDW {:.0}; VPD {:.1} hPa, winds {:.0} mph); exercise caution with any outdoor burning.",
+                peak_hdw, peak_vpd, peak_wind_mph
+            ),
+        )
+    } else {
+        (
+            "Low",
+            format!(
+                "Low atmospheric fire-spread forcing (HDW {:.0}; VPD {:.1} hPa, winds {:.0} mph).",
+                peak_hdw, peak_vpd, peak_wind_mph
+            ),
+        )
+    };
+
+    Some(HdwWildfireSignal {
+        peak_hdw: (peak_hdw * 10.0).round() / 10.0,
+        tier: tier.to_string(),
+        vpd_hpa: (peak_vpd * 10.0).round() / 10.0,
+        wind_mph: (peak_wind_mph * 10.0).round() / 10.0,
+        fuel_ready,
+        topsoil_moisture_pct: topsoil_pct.map(|v| (v * 10.0).round() / 10.0),
+        goes_persistent_hotspots: goes_hotspots,
+        summary,
+    })
+}
 
 pub async fn fetch_wildfire_and_burn_bans(
     client: &Client,
@@ -126,11 +281,17 @@ pub async fn fetch_wildfire_and_burn_bans(
                 "Fires start quickly, spread furiously, and burn intensely. Expect extreme, erratic fire behavior.".into(),
             ),
         ],
+        hdw_index: None,
     })
 }
 
 pub fn parse_fire_info_html(html: &str) -> (String, HashMap<String, String>, HashSet<String>) {
-    let as_of_re = Regex::new(r"as of\s+([0-9/]+ [0-9:]+ [AP]M)").unwrap();
+    static AS_OF_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static RISK_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static BAN_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static STRIP_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+
+    let as_of_re = AS_OF_RE.get_or_init(|| Regex::new(r"as of\s+([0-9/]+ [0-9:]+ [AP]M)").unwrap());
     let as_of = as_of_re
         .captures(html)
         .and_then(|c| c.get(1))
@@ -138,10 +299,12 @@ pub fn parse_fire_info_html(html: &str) -> (String, HashMap<String, String>, Has
         .unwrap_or_else(|| Utc::now().format("%m/%d/%Y %I:%M %p UTC").to_string());
 
     let mut risk_map: HashMap<String, String> = HashMap::new();
-    let risk_re = Regex::new(
-        r"(?is)(Low|Moderate|High|Extreme)\s+Risk\s+Counties\s*\(\d+\)\s*</h\d>\s*(?:<[^>]+>\s*)*([^<]+)<",
-    )
-    .unwrap();
+    let risk_re = RISK_RE.get_or_init(|| {
+        Regex::new(
+            r"(?is)(Low|Moderate|High|Extreme)\s+Risk\s+Counties\s*\(\d+\)\s*</h\d>\s*(?:<[^>]+>\s*)*([^<]+)<",
+        )
+        .unwrap()
+    });
     for cap in risk_re.captures_iter(html) {
         let level = cap[1].trim();
         let canonical = match level.to_lowercase().as_str() {
@@ -160,11 +323,12 @@ pub fn parse_fire_info_html(html: &str) -> (String, HashMap<String, String>, Has
     }
 
     let mut burn_ban_set: HashSet<String> = HashSet::new();
-    let ban_re =
+    let ban_re = BAN_RE.get_or_init(|| {
         Regex::new(r"(?is)<h\d[^>]*>\s*(?:Active\s+)?Burn Bans?:?\s*</h\d>\s*(.*?)(?:</div|</section|<h\d|$)")
-            .unwrap();
+            .unwrap()
+    });
     if let Some(cap) = ban_re.captures(html) {
-        let strip_re = Regex::new(r"<[^>]+>").unwrap();
+        let strip_re = STRIP_RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
         let txt = strip_re.replace_all(&cap[1], ",").to_string();
         if !txt.to_lowercase().contains("no burn ban") {
             for raw_county in txt.split([',', ';', '\n']) {

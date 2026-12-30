@@ -1,8 +1,9 @@
 //! Direct Zero-Quota AWS S3 Operational NOAA/NSSL GRIB2 Ingestion Service:
-//! - NOAA NBM v4.3 2.5 km (`s3://noaa-nbm-grib2-pds`) — True 12h continuous TMAX/TMIN + PoP12 + Snow/Ice/TSTM
+//! - NOAA NBM v5.1 2.5 km (`s3://noaa-nbm-grib2-pds`) — True 12h continuous TMAX/TMIN + PoP12 + Snow/Ice/PTYPE/SNOWLR/TSTM
 //! - NOAA HRRR 3 km (`s3://noaa-hrrr-bdp-pds`) — MLCAPE/MLCIN, 0–1/0–3 km SRH, 0–6 km shear, STP/SCP, Winter P-Type, HRRR-Smoke
 //! - NOAA RTMA 2.5 km (`s3://noaa-rtma-pds`) — Hourly 2.5 km Arkansas terrain temperature/dewpoint analysis
 //! - NSSL MRMS 1 km Severe (`s3://noaa-mrms-pds`) — Live 2-min MESH hail, 0–2 km AzShear rotation, PrecipFlag
+//! - NOAA GFS 0.25° (`s3://noaa-gfs-bdp-pds`) — Direct zero-quota severe backup, 500 hPa synoptic backup & 10/100 hPa SPV/v'T'
 //!
 //! 100% FOSS / Open-Data. Every worker runs behind a 1-slot tokio semaphore with `kill_on_drop`
 //! timeout protection and SQLite caching + bounded stale fallback so visitor requests never block.
@@ -20,7 +21,7 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
-pub const NBM_S3_CACHE_KEY: &str = "noaa_nbm_s3:v2";
+pub const NBM_S3_CACHE_KEY: &str = "noaa_nbm_s3:v3";
 pub const HRRR_S3_CACHE_KEY: &str = "noaa_hrrr_s3:v3";
 pub const RTMA_S3_CACHE_KEY: &str = "noaa_rtma_s3:v1";
 pub const MRMS_SEVERE_CACHE_KEY: &str = "noaa_mrms_severe:v1";
@@ -33,11 +34,15 @@ pub const NOAA_AIGEFS_ENS_CACHE_KEY: &str = "noaa_aigefs_ens_s3:v1";
 pub const NOAA_NMME_CACHE_KEY: &str = "noaa_nmme_seasonal:v1";
 pub const NOAA_GEFS_D48_CACHE_KEY: &str = "noaa_gefs_d48_severe:v1";
 pub const HRRR_SUBHF_CACHE_KEY: &str = "noaa_hrrr_subhf:v1";
+pub const GFS_S3_SEVERE_CACHE_KEY: &str = "noaa_gfs_s3_severe:v1";
+pub const GFS_S3_SYNOPTIC_CACHE_KEY: &str = "noaa_gfs_s3_synoptic:v1";
+pub const FLASH_HYDRO_CACHE_KEY: &str = "noaa_nssl_flash_hydro:v1";
 
 const NBM_TTL_SECS: i64 = 10_800; // 3 hours
 const HRRR_TTL_SECS: i64 = 3_600; // 1 hour
 const RTMA_TTL_SECS: i64 = 1_800; // 30 minutes
 const MRMS_TTL_SECS: i64 = 600; // 10 minutes
+const FLASH_HYDRO_TTL_SECS: i64 = 900; // 15 minutes
 const ECMWF_TTL_SECS: i64 = 21_600; // 6 hours
 const RRFS_TTL_SECS: i64 = 7_200; // 2 hours
 const ECMWF_AIFS_TTL_SECS: i64 = 21_600; // 6 hours
@@ -47,11 +52,14 @@ const NOAA_AIGEFS_ENS_TTL_SECS: i64 = 21_600; // 6 hours
 const NOAA_NMME_TTL_SECS: i64 = 86_400; // 24 hours (updates monthly around the 8th)
 const NOAA_GEFS_D48_TTL_SECS: i64 = 21_600; // 6 hours
 const HRRR_SUBHF_TTL_SECS: i64 = 1_800; // 30 minutes
+const GFS_S3_SEVERE_TTL_SECS: i64 = 10_800; // 3 hours
+const GFS_S3_SYNOPTIC_TTL_SECS: i64 = 21_600; // 6 hours
 
 static NBM_SEM: OnceLock<Semaphore> = OnceLock::new();
 static HRRR_SEM: OnceLock<Semaphore> = OnceLock::new();
 static RTMA_SEM: OnceLock<Semaphore> = OnceLock::new();
 static MRMS_SEM: OnceLock<Semaphore> = OnceLock::new();
+static FLASH_HYDRO_SEM: OnceLock<Semaphore> = OnceLock::new();
 static ECMWF_SEM: OnceLock<Semaphore> = OnceLock::new();
 static RRFS_SEM: OnceLock<Semaphore> = OnceLock::new();
 static ECMWF_AIFS_SEM: OnceLock<Semaphore> = OnceLock::new();
@@ -61,6 +69,8 @@ static NOAA_AIGEFS_ENS_SEM: OnceLock<Semaphore> = OnceLock::new();
 static NOAA_NMME_SEM: OnceLock<Semaphore> = OnceLock::new();
 static NOAA_GEFS_D48_SEM: OnceLock<Semaphore> = OnceLock::new();
 static HRRR_SUBHF_SEM: OnceLock<Semaphore> = OnceLock::new();
+static GFS_S3_SEVERE_SEM: OnceLock<Semaphore> = OnceLock::new();
+static GFS_S3_SYNOPTIC_SEM: OnceLock<Semaphore> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NbmCityDay {
@@ -73,11 +83,95 @@ pub struct NbmCityDay {
     pub tmin_p90_f: Option<f64>,
     pub pop12_max_pct: u8,
     pub qpf_in: f64,
+    #[serde(default)]
+    pub snow_p10_in: f64,
     pub snow_p50_in: f64,
     pub snow_p90_in: f64,
+    #[serde(default)]
+    pub snow_prob_1in_pct: u8,
+    #[serde(default)]
+    pub snow_prob_4in_pct: u8,
+    #[serde(default)]
+    pub snowlr_p50: Option<f64>,
     pub ice_in: f64,
+    #[serde(default)]
+    pub ice_p10_in: f64,
+    #[serde(default)]
+    pub ice_p50_in: f64,
+    #[serde(default)]
+    pub ice_p90_in: f64,
+    #[serde(default)]
+    pub ice_prob_010_pct: u8,
+    #[serde(default)]
+    pub ice_prob_025_pct: u8,
+    #[serde(default)]
+    pub ptype_rain_pct: u8,
+    #[serde(default)]
+    pub ptype_fzra_pct: u8,
+    #[serde(default)]
+    pub ptype_snow_pct: u8,
+    #[serde(default)]
+    pub ptype_sleet_pct: u8,
     pub tstm_max_pct: u8,
     pub gust_max_mph: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GfsS3SevereCity {
+    pub peak_cape: i32,
+    pub peak_gust_mph: i32,
+    pub min_frz_ft: i32,
+    pub srh_0_1km: i32,
+    pub srh_0_3km: i32,
+    pub shear_0_6km_kt: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GfsS3SevereSnapshot {
+    pub cycle_utc: String,
+    pub cycle_label: String,
+    pub regional_frz_ft: i32,
+    pub ar_peak_srh_0_1km: i32,
+    pub ar_peak_srh_0_3km: i32,
+    pub records_decoded: usize,
+    pub elapsed_ms: u64,
+    pub cities: HashMap<String, GfsS3SevereCity>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GfsS3SynopticPoint {
+    pub lat: f64,
+    pub lon: f64,
+    pub z500_dam: Option<f64>,
+    pub u500_kt: Option<f64>,
+    pub v500_kt: Option<f64>,
+    pub t850_c: Option<f64>,
+    pub jet250_kt: Option<f64>,
+    pub prmsl_hpa: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GfsS3SpvPoint {
+    pub fh: u16,
+    pub date: String,
+    pub u10_60n_ms: Option<f64>,
+    pub t10_polar_c: Option<f64>,
+    pub vt100_hem_kms: Option<f64>,
+    pub vt100_na_kms: Option<f64>,
+    pub vt100_sib_kms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GfsS3SynopticSnapshot {
+    pub cycle_utc: String,
+    pub cycle_label: String,
+    pub lats: Vec<f64>,
+    pub lons: Vec<f64>,
+    pub records_decoded: usize,
+    pub elapsed_ms: u64,
+    pub synoptic_days: HashMap<String, Vec<GfsS3SynopticPoint>>,
+    #[serde(default)]
+    pub spv_series: Vec<GfsS3SpvPoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,6 +270,12 @@ pub struct HrrrCityMetrics {
     pub shear_0_1km_kt: i32,
     #[serde(default)]
     pub sherbs3: f64,
+    #[serde(default)]
+    pub mosh: f64,
+    #[serde(default)]
+    pub cape_0_3km_jkg: i32,
+    #[serde(default)]
+    pub muli_k: Option<f64>,
     pub stp: f64,
     pub scp: f64,
     pub uh25_max: f64,
@@ -203,6 +303,10 @@ pub struct HrrrArPeaks {
     pub shear_0_3km_kt: i32,
     #[serde(default)]
     pub sherbs3: f64,
+    #[serde(default)]
+    pub mosh: f64,
+    #[serde(default)]
+    pub cape_0_3km_jkg: i32,
     pub uh25_max: f64,
     pub smoke_ugm3: f64,
     pub top_smoke_city: Option<String>,
@@ -448,8 +552,12 @@ pub struct MrmsSevereSnapshot {
     pub scan_utc: String,
     pub max_mesh_in: f64,
     pub max_azshear_0_2km_e3: f64,
+    #[serde(default)]
+    pub max_azshear_3_6km_e3: f64,
     pub hail_hotspots: Vec<MrmsHailHotspot>,
     pub rotation_hotspots: Vec<MrmsRotationHotspot>,
+    #[serde(default)]
+    pub mid_rotation_hotspots: Vec<MrmsRotationHotspot>,
     pub precip_flag_pct: MrmsPrecipFlagPct,
     pub elapsed_ms: u64,
 }
@@ -1511,17 +1619,16 @@ fn resolve_python_and_worker(script_filename: &str) -> (String, String) {
     (py, script)
 }
 
-async fn run_json_worker<T: serde::de::DeserializeOwned>(
+async fn run_json_worker_args<T: serde::de::DeserializeOwned>(
     script_filename: &str,
-    cache_dir: &str,
+    extra_args: &[&str],
     timeout_secs: u64,
 ) -> Result<T> {
     let (py, script) = resolve_python_and_worker(script_filename);
     let mut cmd = Command::new(&py);
     cmd.kill_on_drop(true)
         .arg(&script)
-        .arg("--cache-dir")
-        .arg(cache_dir)
+        .args(extra_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -1542,6 +1649,113 @@ async fn run_json_worker<T: serde::de::DeserializeOwned>(
     let stdout = String::from_utf8_lossy(&output.stdout);
     serde_json::from_str::<T>(stdout.trim())
         .map_err(|e| anyhow!("Invalid JSON from {}: {}", script_filename, e))
+}
+
+async fn run_json_worker<T: serde::de::DeserializeOwned>(
+    script_filename: &str,
+    cache_dir: &str,
+    timeout_secs: u64,
+) -> Result<T> {
+    run_json_worker_args(script_filename, &["--cache-dir", cache_dir], timeout_secs).await
+}
+
+pub fn get_cached_gfs_s3_severe(cache: &CacheStore) -> Option<GfsS3SevereSnapshot> {
+    if let Some(f) = cache.get_fresh::<GfsS3SevereSnapshot>(GFS_S3_SEVERE_CACHE_KEY) {
+        return Some(f);
+    }
+    cache
+        .get_stale_with_age::<GfsS3SevereSnapshot>(GFS_S3_SEVERE_CACHE_KEY)
+        .filter(|(_, age)| *age <= 43_200)
+        .map(|(v, _)| v)
+}
+
+pub async fn fetch_gfs_s3_severe_snapshot(cache: &CacheStore, data_dir: &str) -> Result<GfsS3SevereSnapshot> {
+    if let Some(f) = cache.get_fresh::<GfsS3SevereSnapshot>(GFS_S3_SEVERE_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = GFS_S3_SEVERE_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("GFS S3 severe semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<GfsS3SevereSnapshot>(GFS_S3_SEVERE_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker_args::<GfsS3SevereSnapshot>(
+        "gfs_s3_synoptic_worker.py",
+        &["--mode", "severe", "--cache-dir", &lut_dir],
+        45,
+    )
+    .await
+    {
+        Ok(snap) => {
+            info!(
+                "Direct AWS S3 NOAA GFS 0.25° Severe ({}) refreshed in {}ms (frz={}ft, SRH0-1={}).",
+                snap.cycle_label, snap.elapsed_ms, snap.regional_frz_ft, snap.ar_peak_srh_0_1km
+            );
+            cache.set(GFS_S3_SEVERE_CACHE_KEY, &snap, GFS_S3_SEVERE_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Direct AWS S3 GFS 0.25° severe refresh error: {}", e);
+            if let Some(stale) = get_cached_gfs_s3_severe(cache) {
+                return Ok(stale);
+            }
+            Err(e)
+        }
+    }
+}
+
+pub fn get_cached_gfs_s3_synoptic(cache: &CacheStore) -> Option<GfsS3SynopticSnapshot> {
+    if let Some(f) = cache.get_fresh::<GfsS3SynopticSnapshot>(GFS_S3_SYNOPTIC_CACHE_KEY) {
+        return Some(f);
+    }
+    cache
+        .get_stale_with_age::<GfsS3SynopticSnapshot>(GFS_S3_SYNOPTIC_CACHE_KEY)
+        .filter(|(_, age)| *age <= 86_400)
+        .map(|(v, _)| v)
+}
+
+pub async fn fetch_gfs_s3_synoptic_snapshot(cache: &CacheStore, data_dir: &str) -> Result<GfsS3SynopticSnapshot> {
+    if let Some(f) = cache.get_fresh::<GfsS3SynopticSnapshot>(GFS_S3_SYNOPTIC_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = GFS_S3_SYNOPTIC_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("GFS S3 synoptic semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<GfsS3SynopticSnapshot>(GFS_S3_SYNOPTIC_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker_args::<GfsS3SynopticSnapshot>(
+        "gfs_s3_synoptic_worker.py",
+        &["--mode", "synoptic", "--cache-dir", &lut_dir],
+        60,
+    )
+    .await
+    {
+        Ok(snap) => {
+            info!(
+                "Direct AWS S3 NOAA GFS 0.25° Synoptic+SPV ({}) refreshed in {}ms ({} days, {} SPV steps).",
+                snap.cycle_label,
+                snap.elapsed_ms,
+                snap.synoptic_days.len(),
+                snap.spv_series.len()
+            );
+            cache.set(GFS_S3_SYNOPTIC_CACHE_KEY, &snap, GFS_S3_SYNOPTIC_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Direct AWS S3 GFS 0.25° synoptic refresh error: {}", e);
+            if let Some(stale) = get_cached_gfs_s3_synoptic(cache) {
+                return Ok(stale);
+            }
+            Err(e)
+        }
+    }
 }
 
 pub fn get_cached_nbm_s3(cache: &CacheStore) -> Option<NbmS3Snapshot> {
@@ -1597,10 +1811,10 @@ pub async fn fetch_nbm_s3_snapshot(cache: &CacheStore, data_dir: &str) -> Result
         return Ok(f);
     }
     let lut_dir = format!("{}/radar_cache", data_dir);
-    match run_json_worker::<NbmS3Snapshot>("nbm_worker.py", &lut_dir, 90).await {
+    match run_json_worker::<NbmS3Snapshot>("nbm_worker.py", &lut_dir, 120).await {
         Ok(snap) => {
             info!(
-                "Direct AWS S3 NOAA NBM v4.3 ({}) refreshed in {}ms ({} records, {} AR hubs).",
+                "Direct AWS S3 NOAA NBM v5.1 ({}) refreshed in {}ms ({} records, {} AR hubs).",
                 snap.cycle_label,
                 snap.elapsed_ms,
                 snap.records_decoded,
@@ -1610,7 +1824,7 @@ pub async fn fetch_nbm_s3_snapshot(cache: &CacheStore, data_dir: &str) -> Result
             Ok(snap)
         }
         Err(e) => {
-            warn!("Direct AWS S3 NBM v4.3 refresh error: {}", e);
+            warn!("Direct AWS S3 NBM v5.1 refresh error: {}", e);
             if let Some(stale) = get_cached_nbm_s3(cache) {
                 return Ok(stale);
             }
@@ -1758,6 +1972,115 @@ pub async fn fetch_mrms_severe_snapshot(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlashHydroHotspot {
+    pub lat: f64,
+    pub lon: f64,
+    pub ffg_ratio_pct: f64,
+    pub crest_unit_q: f64,
+    pub nearest_hub: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlashHydroCity {
+    pub ffg_ratio_pct: f64,
+    pub crest_unit_q: f64,
+    pub soil_sat_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlashHydroSnapshot {
+    pub scan_utc: String,
+    pub max_ffg_ratio_pct: f64,
+    pub max_crest_unit_q_cms_km2: f64,
+    pub mean_soil_sat_pct: Option<f64>,
+    pub p05_soil_sat_pct: Option<f64>,
+    pub p95_soil_sat_pct: Option<f64>,
+    pub flash_flood_tier: String,
+    #[serde(default)]
+    pub hotspots: Vec<FlashHydroHotspot>,
+    #[serde(default)]
+    pub cities: HashMap<String, FlashHydroCity>,
+    pub elapsed_ms: u64,
+}
+
+impl FlashHydroSnapshot {
+    pub fn ai_hydro_note(&self) -> Option<String> {
+        if self.max_ffg_ratio_pct < 60.0 && self.max_crest_unit_q_cms_km2 < 1.0 {
+            return None;
+        }
+        let loc = self
+            .hotspots
+            .first()
+            .map(|h| format!(" near {}", h.nearest_hub))
+            .unwrap_or_default();
+        let soil_txt = self
+            .mean_soil_sat_pct
+            .map(|s| format!(", statewide topsoil saturation {:.0}%", s))
+            .unwrap_or_default();
+        Some(format!(
+            "Live 1km NOAA NSSL FLASH hydrology ({}): {} — peak {:.0}% of Flash Flood Guidance & CREST unit streamflow {:.2} m³/s/km²{}{}.",
+            self.scan_utc,
+            self.flash_flood_tier,
+            self.max_ffg_ratio_pct,
+            self.max_crest_unit_q_cms_km2,
+            loc,
+            soil_txt
+        ))
+    }
+}
+
+pub fn get_cached_flash_hydro(cache: &CacheStore) -> Option<FlashHydroSnapshot> {
+    cache
+        .get_fresh::<FlashHydroSnapshot>(FLASH_HYDRO_CACHE_KEY)
+        .or_else(|| {
+            cache
+                .get_stale_with_age::<FlashHydroSnapshot>(FLASH_HYDRO_CACHE_KEY)
+                .filter(|(_, age)| *age <= 3_600)
+                .map(|(v, _)| v)
+        })
+}
+
+pub async fn fetch_flash_hydro_snapshot(
+    cache: &CacheStore,
+    data_dir: &str,
+) -> Result<FlashHydroSnapshot> {
+    if let Some(f) = cache.get_fresh::<FlashHydroSnapshot>(FLASH_HYDRO_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = FLASH_HYDRO_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("FLASH hydrology semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<FlashHydroSnapshot>(FLASH_HYDRO_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker::<FlashHydroSnapshot>("flash_hydro_worker.py", &lut_dir, 45).await {
+        Ok(snap) => {
+            info!(
+                "Direct AWS S3 NSSL FLASH 1km Hydrology ({}) refreshed in {}ms (max FFG={:.0}%, CREST Q={:.2}, mean soil sat={:?}%, tier={}).",
+                snap.scan_utc,
+                snap.elapsed_ms,
+                snap.max_ffg_ratio_pct,
+                snap.max_crest_unit_q_cms_km2,
+                snap.mean_soil_sat_pct,
+                snap.flash_flood_tier
+            );
+            cache.set(FLASH_HYDRO_CACHE_KEY, &snap, FLASH_HYDRO_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Direct AWS S3 NSSL FLASH 1km refresh error: {}", e);
+            if let Some(stale) = get_cached_flash_hydro(cache) {
+                return Ok(stale);
+            }
+            Err(e)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1790,8 +2113,10 @@ mod tests {
             scan_utc: "2026-12-20T23:52:00Z".into(),
             max_mesh_in: 0.0,
             max_azshear_0_2km_e3: 1.2,
+            max_azshear_3_6km_e3: 1.8,
             hail_hotspots: vec![],
             rotation_hotspots: vec![],
+            mid_rotation_hotspots: vec![],
             precip_flag_pct: MrmsPrecipFlagPct::default(),
             elapsed_ms: 1500,
         };

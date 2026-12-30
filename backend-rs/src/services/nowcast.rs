@@ -384,17 +384,30 @@ pub fn sample_nowcast_2h_qpf_point(lat: f64, lon: f64) -> Option<(f64, f64)> {
     Some((pt_sum.clamp(0.0, 6.0), nbr_max.clamp(0.0, 6.0)))
 }
 
-/// IMPROVER / PySTEPS smooth cosine blending weight between radar nowcast (1.0) and NWP (0.0)
-/// as a function of lead time in minutes (`0–30m -> 0.85`, `68m -> 0.50`, `>=125m -> 0.0`).
-pub fn improver_nowcast_weight(lead_mid_min: f64) -> f64 {
-    if lead_mid_min <= 30.0 {
+/// Regime-adaptive IMPROVER / PySTEPS smooth cosine blending weight between radar nowcast and NWP
+/// conditioned on live MRMS convective fraction (`conv_frac` in `[0.0, 1.0]`):
+/// - Pure convective (`1.0`): shorter extrapolation skill lifetime (plateau 20m -> zero by 105m; crossover ~52m)
+/// - Pure stratiform (`0.0`): longer Lagrangian persistence (plateau 40m -> zero by 145m; crossover ~82m)
+/// - Mixed/neutral (`0.5`): classic 30m -> 125m curve (crossover ~68m)
+pub fn improver_nowcast_weight_for_regime(lead_mid_min: f64, convective_frac: f64) -> f64 {
+    let cf = convective_frac.clamp(0.0, 1.0);
+    let t_start = 40.0 - 20.0 * cf; // 40m stratiform -> 20m convective
+    let t_end = 145.0 - 40.0 * cf;  // 145m stratiform -> 105m convective
+    if lead_mid_min <= t_start {
         0.85
-    } else if lead_mid_min >= 125.0 {
+    } else if lead_mid_min >= t_end {
         0.0
     } else {
-        let u = (lead_mid_min - 30.0) / (125.0 - 30.0);
+        let u = (lead_mid_min - t_start) / (t_end - t_start);
         0.85 * 0.5 * (1.0 + (std::f64::consts::PI * u).cos())
     }
+}
+
+/// IMPROVER / PySTEPS smooth cosine blending weight between radar nowcast (1.0) and NWP (0.0)
+/// as a function of lead time in minutes (`0–30m -> 0.85`, `68m -> 0.50`, `>=125m -> 0.0`).
+#[allow(dead_code)]
+pub fn improver_nowcast_weight(lead_mid_min: f64) -> f64 {
+    improver_nowcast_weight_for_regime(lead_mid_min, 0.5)
 }
 
 /// Non-blocking fresh cache lookup for live AI prompt injection (never triggers worker subprocess

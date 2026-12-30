@@ -14,7 +14,7 @@ intervals without ever disturbing the live website (`heeler-weather.service`) or
   microclimate     | Biennial    | Oct 15 (2028, 2030...) @ 02:30 | Refreshes 40-station 20+ yr AR_ASOS terrain mesh
 
 Safety Guarantees:
-1. Exclusive `fcntl.flock` lock (`/tmp/heeler-ml-auto-update.lock`) — two retrains NEVER collide.
+1. Exclusive `fcntl.flock` lock (`$HEELER_DATA_DIR/.ml_auto_update.lock`) — two retrains NEVER collide.
 2. Timestamped backup of current deployed artifact to `$HEELER_DATA_DIR/ml_auto_backups/` before running.
 3. Strict zero-regression unseen-holdout promotion gate inside every trainer (never deploys worse weights).
 4. SHA-256 verification before & after — restarts `heeler-weather.service` ONLY if an artifact actually
@@ -386,8 +386,11 @@ def run_target(target: str, dry_run: bool = False) -> int:
             if cfg.get("restart_backend"):
                 print(f"[PROMOTED] Updated {', '.join(changed)} -> restarting heeler-weather.service...", flush=True)
                 subprocess.run(["systemctl", "--user", "restart", "heeler-weather.service"], check=False)
+                action_msg = "live service restarted"
+            else:
+                action_msg = "live service hot-reloaded via mtime watcher"
             status_lbl = "promoted"
-            summary = f"Promoted improved {', '.join(changed)} in {elapsed}s; live service restarted."
+            summary = f"Promoted improved {', '.join(changed)} in {elapsed}s; {action_msg}."
         else:
             status_lbl = "kept_current"
             summary = f"Completed holdout check in {elapsed}s; deployed artifact remained best (zero regression)."

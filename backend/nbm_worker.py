@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
-Heeler Weather Network — Direct Zero-Quota AWS S3 NOAA NBM v4.3 2.5 km Extractor.
+Heeler Weather Network — Direct Zero-Quota AWS S3 NOAA NBM v5.1 2.5 km Extractor.
 100% FOSS / Open-Data (`s3://noaa-nbm-grib2-pds`).
 
 Extracts true 12-hour continuous TMAX / TMIN + ensemble std dev (p10/p50/p90!),
-calibrated 12h PoP (`prob >0.254`), 6h QPF, p10/p50/p90 Snow (`ASNOW`), Ice (`FRZR`),
-Prob Thunder (`TSTM`), and calibrated 10m Gusts across all 49 Arkansas hubs for Days 0–6.
+calibrated 12h PoP (`prob >0.254`), 6h QPF, p10/p50/p90 Snow (`ASNOW`) + `>=1"`/`>=4"` exceedances,
+calibrated Snow-to-Liquid Ratio (`SNOWLR` p50), p10/p50/p90 Freezing Rain Ice (`FICEAC`) + `>=0.10"`/`>=0.25"`
+exceedances, 4-class conditional `PTYPE` (Rain/FZRA/Snow/Sleet), Prob Thunder (`TSTM`), and calibrated 10m Gusts
+across all 61 Arkansas/border hubs for Days 0–6.
 Eliminates Open-Meteo's 1-hour snapshot high/low clipping bias at zero API quota!
 """
 
@@ -64,7 +66,7 @@ def discover_latest_nbm_cycle(sess) -> Tuple[dt.datetime, str]:
                 return cyc_dt, base_url
         except Exception:
             continue
-    raise RuntimeError("No complete 6-hourly NOAA NBM v4.3 core cycle found on AWS S3")
+    raise RuntimeError("No complete 6-hourly NOAA NBM v5.1 core cycle found on AWS S3")
 
 
 _ACC_SPAN_RE = re.compile(r"(\d+)-(\d+)\s+hour\s+acc")
@@ -78,9 +80,13 @@ def _acc_span_hours(tm: str) -> Optional[int]:
 
 
 def select_nbm_records(entries: List[Dict[str, Any]], is_synoptic_12h: bool = True) -> Dict[str, Dict[str, Any]]:
-    """Select exact calibrated NBM v4.3 GRIB2 records from one forecast-hour .idx file.
-    - 12h temperature extrema & 12h PoP/TSTM are taken strictly on 00Z/12Z valid steps (`is_synoptic_12h=True`).
-    - 6h QPF, Snow (`ASNOW` in m), and Ice (`FICEAC`/`FRZR`/`ICEA` in mm) are summed across all four 6h windows (00/06/12/18Z)!
+    """Select exact calibrated NBM v5.1 GRIB2 records from one forecast-hour .idx file.
+    - 12h temperature extrema & TSTM are taken strictly on 00Z/12Z valid steps (`is_synoptic_12h=True`),
+      augmented by 6-hour instantaneous 2 m `TMP` (`tmp6`) at every 00/06/12/18Z step so true
+      midnight-to-midnight Central Time lows & highs capture daytime/evening cold fronts!
+    - 6h `APCP` PoP (`pop6`, `prob >0.254`), 6h QPF, Snow (`ASNOW` p10/p50/p90 + exceedances),
+      Ice (`FICEAC` mean/p10/p50/p90 + exceedances), 4-class conditional `PTYPE`, and `SNOWLR` p50
+      are extracted across all four 6h windows (00/06/12/18Z) with exact CT calendar-day alignment!
     """
     wanted: Dict[str, Dict[str, Any]] = {}
     for e in entries:
@@ -89,7 +95,9 @@ def select_nbm_records(entries: List[Dict[str, Any]], is_synoptic_12h: bool = Tr
         tm = e["time"]
         meta = e["meta"]
         span = _acc_span_hours(tm)
-        if is_synoptic_12h and var == "TMAX" and lvl == "2 m above ground":
+        if var == "TMP" and lvl == "2 m above ground" and not meta:
+            wanted.setdefault("tmp6", e)
+        elif is_synoptic_12h and var == "TMAX" and lvl == "2 m above ground":
             if "ens std dev" in meta:
                 wanted.setdefault("tmax_sd", e)
             elif not meta:
@@ -100,7 +108,9 @@ def select_nbm_records(entries: List[Dict[str, Any]], is_synoptic_12h: bool = Tr
             elif not meta:
                 wanted.setdefault("tmin", e)
         elif var == "APCP" and lvl == "surface":
-            if is_synoptic_12h and span == 12 and "prob >0.254" in meta:
+            if span == 6 and "prob >0.254" in meta:
+                wanted.setdefault("pop6", e)
+            elif is_synoptic_12h and span == 12 and "prob >0.254" in meta:
                 wanted.setdefault("pop12", e)
             elif span == 6 and not meta:
                 wanted.setdefault("qpf6", e)
@@ -110,17 +120,48 @@ def select_nbm_records(entries: List[Dict[str, Any]], is_synoptic_12h: bool = Tr
             if span == 12 and not is_synoptic_12h:
                 continue
             suf = "12" if span == 12 else "6"
-            if "50% level" in meta:
+            if "10% level" in meta:
+                wanted.setdefault(f"snow_p10_{suf}", e)
+            elif "50% level" in meta:
                 wanted.setdefault(f"snow_p50_{suf}", e)
             elif "90% level" in meta:
                 wanted.setdefault(f"snow_p90_{suf}", e)
+            elif "prob >0.0254" in meta:
+                wanted.setdefault(f"snow_prob1_{suf}", e)
+            elif "prob >0.1016" in meta:
+                wanted.setdefault(f"snow_prob4_{suf}", e)
             elif not meta:
                 wanted.setdefault(f"snow_mean_{suf}", e)
         elif var in ("FICEAC", "FRZR", "ICEA") and lvl == "surface" and span in (6, 12):
             if span == 12 and not is_synoptic_12h:
                 continue
-            if not meta:
+            suf = "12" if span == 12 else "6"
+            if "10% level" in meta:
+                wanted.setdefault(f"ice_p10_{suf}", e)
+            elif "50% level" in meta:
+                wanted.setdefault(f"ice_p50_{suf}", e)
+            elif "90% level" in meta:
+                wanted.setdefault(f"ice_p90_{suf}", e)
+            elif "prob >2.54" in meta:
+                wanted.setdefault(f"ice_prob010_{suf}", e)
+            elif "prob >6.35" in meta:
+                wanted.setdefault(f"ice_prob025_{suf}", e)
+            elif not meta:
                 wanted.setdefault("ice12" if span == 12 else "ice6", e)
+        elif var == "SNOWLR" and lvl == "surface":
+            if "50% level" in meta:
+                wanted.setdefault("snowlr_p50", e)
+            elif not meta:
+                wanted.setdefault("snowlr_mean", e)
+        elif var == "PTYPE" and lvl == "surface":
+            if "prob >=1 <2" in meta:
+                wanted.setdefault("ptype_rain", e)
+            elif "prob >=3 <4" in meta:
+                wanted.setdefault("ptype_fzra", e)
+            elif "prob >=5 <7" in meta:
+                wanted.setdefault("ptype_snow", e)
+            elif "prob >=8 <9" in meta:
+                wanted.setdefault("ptype_sleet", e)
         elif is_synoptic_12h and var == "TSTM" and lvl == "surface" and span == 12 and "probability" in meta:
             wanted.setdefault("tstm12", e)
         elif var == "GUST" and lvl == "10 m above ground":
@@ -128,9 +169,25 @@ def select_nbm_records(entries: List[Dict[str, Any]], is_synoptic_12h: bool = Tr
                 wanted.setdefault("gust_sd", e)
             elif not meta:
                 wanted.setdefault("gust", e)
-    # Prefer 6h accumulations when summing all 4 daily 6h steps (00/06/12/18Z) to avoid 12h+6h double-counting;
-    # fall back to 12h only if a step lacks 6h records.
-    for base_k in ("qpf", "snow_p50_", "snow_p90_", "snow_mean_", "ice"):
+    # Prefer 6h accumulations & 6h PoP when summing all 4 daily 6h steps (00/06/12/18Z) to avoid 12h+6h
+    # double-counting and eliminate 00Z-12Z midnight-rollover calendar-day PoP shifts!
+    if "pop6" in wanted and "pop12" in wanted:
+        del wanted["pop12"]
+    for base_k in (
+        "qpf",
+        "snow_p10_",
+        "snow_p50_",
+        "snow_p90_",
+        "snow_mean_",
+        "snow_prob1_",
+        "snow_prob4_",
+        "ice",
+        "ice_p10_",
+        "ice_p50_",
+        "ice_p90_",
+        "ice_prob010_",
+        "ice_prob025_",
+    ):
         k12, k6 = f"{base_k}12", f"{base_k}6"
         if k6 in wanted and k12 in wanted:
             del wanted[k12]
@@ -140,6 +197,8 @@ def select_nbm_records(entries: List[Dict[str, Any]], is_synoptic_12h: bool = Tr
                 wanted[out_k] = wanted.pop(k6)
             elif k12 in wanted:
                 wanted[out_k] = wanted.pop(k12)
+    if "snowlr_p50" in wanted and "snowlr_mean" in wanted:
+        del wanted["snowlr_mean"]
     return wanted
 
 
@@ -180,7 +239,7 @@ def select_nbm_hourly_records(entries: List[Dict[str, Any]]) -> Dict[str, Dict[s
 
 def main() -> None:
     t0 = time.time()
-    ap = argparse.ArgumentParser(description="Direct AWS S3 NOAA NBM v4.3 2.5km Arkansas Extractor")
+    ap = argparse.ArgumentParser(description="Direct AWS S3 NOAA NBM v5.1 2.5km Arkansas Extractor")
     ap.add_argument("--cache-dir", required=True)
     args = ap.parse_args()
     cache_dir = Path(args.cache_dir)
@@ -221,12 +280,15 @@ def main() -> None:
                     sel.update(select_nbm_records(entries, is_synoptic_12h=(fh in synoptic_12h_set)))
                 if fh in hourly_set:
                     for k, v in select_nbm_hourly_records(entries).items():
+                        # Avoid double-downloading the exact same 2m TMP slice when both daily tmp6 & hourly hr_tmp match
+                        if k == "hr_tmp" and "tmp6" in sel and sel["tmp6"]["offset"] == v["offset"]:
+                            del sel["tmp6"]
                         sel.setdefault(k, v)
                 if sel:
                     idx_results.append((fh, grib_url, sel))
 
     if not idx_results:
-        raise RuntimeError("No usable NBM v4.3 GRIB2 records found in discovered cycle")
+        raise RuntimeError("No usable NBM v5.1 GRIB2 records found in discovered cycle")
 
     # 2. Download all needed GRIB2 byte ranges in parallel (typically ~60 tiny slices)
     download_jobs: List[Tuple[int, str, str, Tuple[int, Optional[int]]]] = []
@@ -248,7 +310,7 @@ def main() -> None:
                 continue
 
     if not raw_blobs:
-        raise RuntimeError("Failed to download NBM v4.3 byte-range messages")
+        raise RuntimeError("Failed to download NBM v5.1 byte-range messages")
 
     # 3. Bootstrap 49-hub & 128x128 Arkansas statewide raster LUTs on 1st message, then decode ALL remaining messages in parallel across 8 Ryzen cores!
     sorted_items = sorted(raw_blobs.items())
@@ -289,9 +351,23 @@ def main() -> None:
                 "tmin_sd_f": np.full(g_sz, np.nan, dtype=np.float32),
                 "pop12": np.zeros(g_sz, dtype=np.float32),
                 "qpf_in": np.zeros(g_sz, dtype=np.float32),
+                "snow_p10": np.zeros(g_sz, dtype=np.float32),
                 "snow_p50": np.zeros(g_sz, dtype=np.float32),
                 "snow_p90": np.zeros(g_sz, dtype=np.float32),
+                "snow_prob1": np.zeros(g_sz, dtype=np.float32),
+                "snow_prob4": np.zeros(g_sz, dtype=np.float32),
+                "snowlr_sum": np.zeros(g_sz, dtype=np.float32),
+                "snowlr_cnt": np.zeros(g_sz, dtype=np.float32),
                 "ice_in": np.zeros(g_sz, dtype=np.float32),
+                "ice_p10": np.zeros(g_sz, dtype=np.float32),
+                "ice_p50": np.zeros(g_sz, dtype=np.float32),
+                "ice_p90": np.zeros(g_sz, dtype=np.float32),
+                "ice_prob010": np.zeros(g_sz, dtype=np.float32),
+                "ice_prob025": np.zeros(g_sz, dtype=np.float32),
+                "ptype_rain": np.zeros(g_sz, dtype=np.float32),
+                "ptype_fzra": np.zeros(g_sz, dtype=np.float32),
+                "ptype_snow": np.zeros(g_sz, dtype=np.float32),
+                "ptype_sleet": np.zeros(g_sz, dtype=np.float32),
                 "tstm": np.zeros(g_sz, dtype=np.float32),
                 "gust_mph": np.zeros(g_sz, dtype=np.float32),
             },
@@ -306,13 +382,30 @@ def main() -> None:
                 "tmax_sd_f": None,
                 "tmin_f": None,
                 "tmin_sd_f": None,
+                "tmp6_min_f": None,
+                "tmp6_max_f": None,
+                "pop6_vals": [],
                 "pop12_max_pct": 0.0,
                 "qpf_in": 0.0,
+                "snow_p10_in": 0.0,
                 "snow_p50_in": 0.0,
                 "snow_mean_in": 0.0,
                 "snow_p90_excess_sq": 0.0,
                 "snow_p90_max": 0.0,
+                "snow_prob_1in_pct": 0.0,
+                "snow_prob_4in_pct": 0.0,
+                "snowlr_vals": [],
                 "ice_in": 0.0,
+                "ice_p10_in": 0.0,
+                "ice_p50_in": 0.0,
+                "ice_p90_excess_sq": 0.0,
+                "ice_p90_max": 0.0,
+                "ice_prob_010_pct": 0.0,
+                "ice_prob_025_pct": 0.0,
+                "ptype_rain_pct": 0.0,
+                "ptype_fzra_pct": 0.0,
+                "ptype_snow_pct": 0.0,
+                "ptype_sleet_pct": 0.0,
                 "tstm_max_pct": 0.0,
                 "gust_max_mph": 0.0,
             },
@@ -326,17 +419,26 @@ def main() -> None:
         p = max(0.0, min(0.9999, val / 100.0))
         return max(0.0, min(100.0, (1.0 - (1.0 - p) ** (1.0 / 6.0)) * 100.0))
 
-    # Track per-(fh, date) snow_p50 and snow_p90 so 24h p90 uses sub-additive tail quadrature (never linear doubling!)
+    # Track per-(fh, date) snow_p50/ice_p50 and p90 so 24h p90 uses sub-additive tail quadrature (never linear doubling!)
     raster_snow_mean: Dict[str, np.ndarray] = {}
     raster_snow_p90_sq: Dict[str, np.ndarray] = {}
     raster_snow_p90_max: Dict[str, np.ndarray] = {}
-    # Order fields per forecast hour so snow_p50 always precedes snow_p90 and snow_mean never double-counts!
-    _fld_ord = {"snow_p50": 0, "snow_mean": 1, "snow_p90": 2}
+    raster_ice_p90_sq: Dict[str, np.ndarray] = {}
+    raster_ice_p90_max: Dict[str, np.ndarray] = {}
+    # True 24-hour Central Time calendar-day extrema (from 6h/hourly instant 2m TMP) & 6h PoP accumulators
+    raster_tmp6_min: Dict[str, np.ndarray] = {}
+    raster_tmp6_max: Dict[str, np.ndarray] = {}
+    raster_pop6_max: Dict[str, np.ndarray] = {}
+    raster_pop6_dry: Dict[str, np.ndarray] = {}
+    raster_pop6_valid_cnt: Dict[str, np.ndarray] = {}
+    # Order fields per forecast hour so p50 always precedes p90 and mean never double-counts!
+    _fld_ord = {"snow_p50": 0, "snow_mean": 1, "snow_p90": 2, "ice_p50": 0, "ice": 1, "ice_p90": 2}
     for (fh, fld), (sampled, g_raw) in sorted(decoded_map.items(), key=lambda kv: (kv[0][0], _fld_ord.get(kv[0][1], 5), kv[0][1])):
         # Determine exact Central Time calendar date for this valid window:
         # - 12h synoptic extrema: 00Z valid TMAX (12Z-00Z) -> valid_utc - 6h; 12Z valid TMIN (00Z-12Z) -> valid_utc (morning low)
         # - 6h accumulation buckets `[valid_utc - 6h, valid_utc]` (00Z, 06Z, 12Z, 18Z): midpoint `valid_utc - 3h` maps
         #   06Z-12Z (3 AM CT), 12Z-18Z (9 AM CT), 18Z-00Z (3 PM CT), and 00Z-06Z (9 PM CT) 1-to-1 into the exact CT calendar day!
+        # - Instantaneous 2m TMP (`tmp6` / `hr_tmp`): maps to exact CT day(s); 06Z (00:00 CST) bounds both ending day D and starting day D+1!
         valid_utc = cyc_dt + dt.timedelta(hours=fh)
         if fld in ("tmax", "tmax_sd", "tmin", "tmin_sd", "pop12", "tstm12", "qpf12"):
             anchor_ct = (valid_utc - dt.timedelta(hours=6)).astimezone(CT) if valid_utc.hour == 0 else valid_utc.astimezone(CT)
@@ -344,9 +446,22 @@ def main() -> None:
             anchor_ct = (valid_utc - dt.timedelta(hours=3)).astimezone(CT)
         date_iso = anchor_ct.strftime("%Y-%m-%d")
 
+        tmp_dates: List[str] = []
+        if fld in ("tmp6", "hr_tmp"):
+            d_end = (valid_utc - dt.timedelta(minutes=1)).astimezone(CT).strftime("%Y-%m-%d")
+            d_start = valid_utc.astimezone(CT).strftime("%Y-%m-%d")
+            tmp_dates = [d_end] if d_start == d_end else [d_end, d_start]
+
         is_hourly_fld = fld.startswith("hr_")
         if g_raw is not None:
             fin = np.isfinite(g_raw)
+            if fld in ("tmp6", "hr_tmp"):
+                tf_arr = np.where(fin, (g_raw - 273.15) * 9.0 / 5.0 + 32.0, np.nan).astype(np.float32)
+                for td in tmp_dates:
+                    prev_mn = raster_tmp6_min.get(td)
+                    prev_mx = raster_tmp6_max.get(td)
+                    raster_tmp6_min[td] = tf_arr.copy() if prev_mn is None else np.fmin(prev_mn, tf_arr)
+                    raster_tmp6_max[td] = tf_arr.copy() if prev_mx is None else np.fmax(prev_mx, tf_arr)
             if is_hourly_fld:
                 rh = raster_fh.setdefault(fh, {})
                 if fld == "hr_tmp":
@@ -367,7 +482,7 @@ def main() -> None:
                     rh["qpf_in"] = np.where(fin, np.maximum(0.0, g_raw) / 25.4, np.nan).astype(np.float32)
                 elif fld == "hr_qpf6h" and "qpf_in" not in rh:
                     rh["qpf_in"] = np.where(fin, np.maximum(0.0, g_raw) / (25.4 * 6.0), np.nan).astype(np.float32)
-            else:
+            elif fld != "tmp6":
                 rd = _rday(date_iso)
                 if fld == "tmax":
                     rd["tmax_f"] = np.where(fin, (g_raw - 273.15) * 9.0 / 5.0 + 32.0, rd["tmax_f"]).astype(np.float32)
@@ -377,15 +492,33 @@ def main() -> None:
                     rd["tmin_f"] = np.where(fin, (g_raw - 273.15) * 9.0 / 5.0 + 32.0, rd["tmin_f"]).astype(np.float32)
                 elif fld == "tmin_sd":
                     rd["tmin_sd_f"] = np.where(fin, np.abs(g_raw) * 9.0 / 5.0, rd["tmin_sd_f"]).astype(np.float32)
+                elif fld == "pop6":
+                    p6 = np.where(fin, np.clip(g_raw / 100.0, 0.0, 1.0), 0.0).astype(np.float32)
+                    pm = raster_pop6_max.get(date_iso)
+                    pd_arr = raster_pop6_dry.get(date_iso)
+                    vc = raster_pop6_valid_cnt.get(date_iso)
+                    raster_pop6_max[date_iso] = p6.copy() if pm is None else np.maximum(pm, p6)
+                    raster_pop6_dry[date_iso] = (1.0 - p6) if pd_arr is None else (pd_arr * (1.0 - p6))
+                    fin_i = fin.astype(np.int32)
+                    raster_pop6_valid_cnt[date_iso] = fin_i if vc is None else (vc + fin_i)
                 elif fld == "pop12":
                     rd["pop12"] = np.maximum(rd["pop12"], np.where(fin, np.clip(g_raw, 0.0, 100.0), 0.0)).astype(np.float32)
                 elif fld in ("qpf6", "qpf12"):
                     rd["qpf_in"] = (rd["qpf_in"] + np.where(fin, np.maximum(0.0, g_raw) / 25.4, 0.0)).astype(np.float32)
+                elif fld == "snow_p10":
+                    rd["snow_p10"] = (rd["snow_p10"] + np.where(fin, np.maximum(0.0, g_raw) * 39.3701, 0.0)).astype(np.float32)
                 elif fld == "snow_p50":
                     rd["snow_p50"] = (rd["snow_p50"] + np.where(fin, np.maximum(0.0, g_raw) * 39.3701, 0.0)).astype(np.float32)
                 elif fld == "snow_mean":
+                    sm_step = np.where(fin, np.maximum(0.0, g_raw) * 39.3701, 0.0).astype(np.float32)
                     sm_cur = raster_snow_mean.get(date_iso, np.zeros_like(rd["snow_p50"]))
-                    raster_snow_mean[date_iso] = (sm_cur + np.where(fin, np.maximum(0.0, g_raw) * 39.3701, 0.0)).astype(np.float32)
+                    raster_snow_mean[date_iso] = (sm_cur + sm_step).astype(np.float32)
+                    # Per-fh p50-else-mean fallback (NBM drops ASNOW 50% level after f054, splitting Day +2 mid-day!)
+                    p50_fh_g = decoded_map.get((fh, "snow_p50"), (None, None))[1]
+                    if p50_fh_g is None:
+                        rd["snow_p50"] = (rd["snow_p50"] + sm_step).astype(np.float32)
+                    else:
+                        rd["snow_p50"] = (rd["snow_p50"] + np.where(~np.isfinite(p50_fh_g), sm_step, 0.0)).astype(np.float32)
                 elif fld == "snow_p90":
                     p90_step = np.where(fin, np.maximum(0.0, g_raw) * 39.3701, 0.0).astype(np.float32)
                     p50_step_raw = decoded_map.get((fh, "snow_p50"), (None, None))[1]
@@ -395,8 +528,48 @@ def main() -> None:
                     ex_step = np.maximum(0.0, p90_step - p50_step)
                     raster_snow_p90_sq[date_iso] = raster_snow_p90_sq.get(date_iso, np.zeros_like(p90_step)) + ex_step * ex_step
                     raster_snow_p90_max[date_iso] = np.maximum(raster_snow_p90_max.get(date_iso, np.zeros_like(p90_step)), p90_step)
+                elif fld == "snow_prob1":
+                    rd["snow_prob1"] = np.maximum(rd["snow_prob1"], np.where(fin, np.clip(g_raw, 0.0, 100.0), 0.0)).astype(np.float32)
+                elif fld == "snow_prob4":
+                    rd["snow_prob4"] = np.maximum(rd["snow_prob4"], np.where(fin, np.clip(g_raw, 0.0, 100.0), 0.0)).astype(np.float32)
+                elif fld in ("snowlr_p50", "snowlr_mean"):
+                    ok_slr = fin & (g_raw >= 1.0) & (g_raw <= 35.0)
+                    rd["snowlr_sum"] = (rd["snowlr_sum"] + np.where(ok_slr, g_raw, 0.0)).astype(np.float32)
+                    rd["snowlr_cnt"] = (rd["snowlr_cnt"] + np.where(ok_slr, 1.0, 0.0)).astype(np.float32)
                 elif fld == "ice":
-                    rd["ice_in"] = (rd["ice_in"] + np.where(fin, np.maximum(0.0, g_raw) / 25.4, 0.0)).astype(np.float32)
+                    ice_step = np.where(fin, np.maximum(0.0, g_raw) / 25.4, 0.0).astype(np.float32)
+                    rd["ice_in"] = (rd["ice_in"] + ice_step).astype(np.float32)
+                    # Per-fh p50-else-mean fallback (NBM drops FICEAC 50% level after f054, splitting Day +2 mid-day!)
+                    ip50_fh_g = decoded_map.get((fh, "ice_p50"), (None, None))[1]
+                    if ip50_fh_g is None:
+                        rd["ice_p50"] = (rd["ice_p50"] + ice_step).astype(np.float32)
+                    else:
+                        rd["ice_p50"] = (rd["ice_p50"] + np.where(~np.isfinite(ip50_fh_g), ice_step, 0.0)).astype(np.float32)
+                elif fld == "ice_p10":
+                    rd["ice_p10"] = (rd["ice_p10"] + np.where(fin, np.maximum(0.0, g_raw) / 25.4, 0.0)).astype(np.float32)
+                elif fld == "ice_p50":
+                    rd["ice_p50"] = (rd["ice_p50"] + np.where(fin, np.maximum(0.0, g_raw) / 25.4, 0.0)).astype(np.float32)
+                elif fld == "ice_p90":
+                    p90_i = np.where(fin, np.maximum(0.0, g_raw) / 25.4, 0.0).astype(np.float32)
+                    p50_i_raw = decoded_map.get((fh, "ice_p50"), (None, None))[1]
+                    if p50_i_raw is None:
+                        p50_i_raw = decoded_map.get((fh, "ice"), (None, None))[1]
+                    p50_i = np.where(np.isfinite(p50_i_raw), np.maximum(0.0, p50_i_raw) / 25.4, 0.0).astype(np.float32) if p50_i_raw is not None else np.zeros_like(p90_i)
+                    ex_i = np.maximum(0.0, p90_i - p50_i)
+                    raster_ice_p90_sq[date_iso] = raster_ice_p90_sq.get(date_iso, np.zeros_like(p90_i)) + ex_i * ex_i
+                    raster_ice_p90_max[date_iso] = np.maximum(raster_ice_p90_max.get(date_iso, np.zeros_like(p90_i)), p90_i)
+                elif fld == "ice_prob010":
+                    rd["ice_prob010"] = np.maximum(rd["ice_prob010"], np.where(fin, np.clip(g_raw, 0.0, 100.0), 0.0)).astype(np.float32)
+                elif fld == "ice_prob025":
+                    rd["ice_prob025"] = np.maximum(rd["ice_prob025"], np.where(fin, np.clip(g_raw, 0.0, 100.0), 0.0)).astype(np.float32)
+                elif fld == "ptype_rain":
+                    rd["ptype_rain"] = np.maximum(rd["ptype_rain"], np.where(fin, np.clip(g_raw, 0.0, 100.0), 0.0)).astype(np.float32)
+                elif fld == "ptype_fzra":
+                    rd["ptype_fzra"] = np.maximum(rd["ptype_fzra"], np.where(fin, np.clip(g_raw, 0.0, 100.0), 0.0)).astype(np.float32)
+                elif fld == "ptype_snow":
+                    rd["ptype_snow"] = np.maximum(rd["ptype_snow"], np.where(fin, np.clip(g_raw, 0.0, 100.0), 0.0)).astype(np.float32)
+                elif fld == "ptype_sleet":
+                    rd["ptype_sleet"] = np.maximum(rd["ptype_sleet"], np.where(fin, np.clip(g_raw, 0.0, 100.0), 0.0)).astype(np.float32)
                 elif fld == "tstm12":
                     rd["tstm"] = np.maximum(rd["tstm"], np.where(fin, np.clip(g_raw, 0.0, 100.0), 0.0)).astype(np.float32)
                 elif fld == "gust":
@@ -406,6 +579,12 @@ def main() -> None:
             v = float(sampled[hi])
             if not math.isfinite(v):
                 continue
+            if fld in ("tmp6", "hr_tmp"):
+                tf_v = (v - 273.15) * 9.0 / 5.0 + 32.0
+                for td in tmp_dates:
+                    bt = _day_bucket(hub_id, td)
+                    bt["tmp6_min_f"] = tf_v if bt["tmp6_min_f"] is None else min(bt["tmp6_min_f"], tf_v)
+                    bt["tmp6_max_f"] = tf_v if bt["tmp6_max_f"] is None else max(bt["tmp6_max_f"], tf_v)
             if is_hourly_fld:
                 hb = per_hub_fh[hub_id].setdefault(fh, {})
                 if fld == "hr_tmp":
@@ -427,6 +606,8 @@ def main() -> None:
                 elif fld == "hr_qpf6h" and "qpf_in" not in hb:
                     hb["qpf_in"] = (max(0.0, v) / 25.4) / 6.0
                 continue
+            if fld == "tmp6":
+                continue
             b = _day_bucket(hub_id, date_iso)
             if fld == "tmax":
                 # Kelvin -> °F
@@ -438,16 +619,24 @@ def main() -> None:
                 b["tmin_f"] = (v - 273.15) * 9.0 / 5.0 + 32.0
             elif fld == "tmin_sd":
                 b["tmin_sd_f"] = abs(v) * 9.0 / 5.0
+            elif fld == "pop6":
+                b["pop6_vals"].append(max(0.0, min(1.0, v / 100.0)))
             elif fld == "pop12":
                 b["pop12_max_pct"] = max(b["pop12_max_pct"], max(0.0, min(100.0, v)))
             elif fld in ("qpf6", "qpf12"):
                 # kg/m^2 (= mm) -> inches
                 b["qpf_in"] += max(0.0, v) / 25.4
+            elif fld == "snow_p10":
+                b["snow_p10_in"] += max(0.0, v) * 39.3701
             elif fld == "snow_p50":
                 # meters -> inches
                 b["snow_p50_in"] += max(0.0, v) * 39.3701
             elif fld == "snow_mean":
-                b["snow_mean_in"] += max(0.0, v) * 39.3701
+                sm_v = max(0.0, v) * 39.3701
+                b["snow_mean_in"] += sm_v
+                p50_fh_s = decoded_map.get((fh, "snow_p50"), (None, None))[0]
+                if p50_fh_s is None or not math.isfinite(float(p50_fh_s[hi])):
+                    b["snow_p50_in"] += sm_v
             elif fld == "snow_p90":
                 p90_s = max(0.0, v) * 39.3701
                 p50_s_arr = decoded_map.get((fh, "snow_p50"), (None, None))[0]
@@ -457,9 +646,45 @@ def main() -> None:
                 ex = max(0.0, p90_s - p50_s)
                 b["snow_p90_excess_sq"] += ex * ex
                 b["snow_p90_max"] = max(b["snow_p90_max"], p90_s)
+            elif fld == "snow_prob1":
+                b["snow_prob_1in_pct"] = max(b["snow_prob_1in_pct"], max(0.0, min(100.0, v)))
+            elif fld == "snow_prob4":
+                b["snow_prob_4in_pct"] = max(b["snow_prob_4in_pct"], max(0.0, min(100.0, v)))
+            elif fld in ("snowlr_p50", "snowlr_mean"):
+                if 1.0 <= v <= 35.0:
+                    b["snowlr_vals"].append(v)
             elif fld == "ice":
                 # kg/m^2 (= mm liquid eq) -> inches
-                b["ice_in"] += max(0.0, v) / 25.4
+                ice_v = max(0.0, v) / 25.4
+                b["ice_in"] += ice_v
+                ip50_fh_s = decoded_map.get((fh, "ice_p50"), (None, None))[0]
+                if ip50_fh_s is None or not math.isfinite(float(ip50_fh_s[hi])):
+                    b["ice_p50_in"] += ice_v
+            elif fld == "ice_p10":
+                b["ice_p10_in"] += max(0.0, v) / 25.4
+            elif fld == "ice_p50":
+                b["ice_p50_in"] += max(0.0, v) / 25.4
+            elif fld == "ice_p90":
+                p90_i = max(0.0, v) / 25.4
+                p50_i_arr = decoded_map.get((fh, "ice_p50"), (None, None))[0]
+                if p50_i_arr is None:
+                    p50_i_arr = decoded_map.get((fh, "ice"), (None, None))[0]
+                p50_i = (max(0.0, float(p50_i_arr[hi])) / 25.4) if (p50_i_arr is not None and math.isfinite(float(p50_i_arr[hi]))) else 0.0
+                ex_i = max(0.0, p90_i - p50_i)
+                b["ice_p90_excess_sq"] += ex_i * ex_i
+                b["ice_p90_max"] = max(b["ice_p90_max"], p90_i)
+            elif fld == "ice_prob010":
+                b["ice_prob_010_pct"] = max(b["ice_prob_010_pct"], max(0.0, min(100.0, v)))
+            elif fld == "ice_prob025":
+                b["ice_prob_025_pct"] = max(b["ice_prob_025_pct"], max(0.0, min(100.0, v)))
+            elif fld == "ptype_rain":
+                b["ptype_rain_pct"] = max(b["ptype_rain_pct"], max(0.0, min(100.0, v)))
+            elif fld == "ptype_fzra":
+                b["ptype_fzra_pct"] = max(b["ptype_fzra_pct"], max(0.0, min(100.0, v)))
+            elif fld == "ptype_snow":
+                b["ptype_snow_pct"] = max(b["ptype_snow_pct"], max(0.0, min(100.0, v)))
+            elif fld == "ptype_sleet":
+                b["ptype_sleet_pct"] = max(b["ptype_sleet_pct"], max(0.0, min(100.0, v)))
             elif fld == "tstm12":
                 b["tstm_max_pct"] = max(b["tstm_max_pct"], max(0.0, min(100.0, v)))
             elif fld == "gust":
@@ -473,11 +698,29 @@ def main() -> None:
         for date_iso in sorted(day_map.keys()):
             b = day_map[date_iso]
             tmax = b["tmax_f"]
+            if tmax is not None and b["tmp6_max_f"] is not None:
+                tmax = max(tmax, b["tmp6_max_f"])
             tmax_sd = b["tmax_sd_f"] if b["tmax_sd_f"] is not None else 2.2
             tmin = b["tmin_f"]
+            if tmin is not None and b["tmp6_min_f"] is not None:
+                tmin = min(tmin, b["tmp6_min_f"])
             tmin_sd = b["tmin_sd_f"] if b["tmin_sd_f"] is not None else 2.2
-            snow_p50 = b["snow_p50_in"] if b["snow_p50_in"] > 0.0 else b["snow_mean_in"]
+            if b["pop6_vals"]:
+                p_max = max(b["pop6_vals"])
+                dry_prod = 1.0
+                for p_i in b["pop6_vals"]:
+                    dry_prod *= (1.0 - p_i)
+                p_ind = 1.0 - dry_prod
+                pop24_pct = max((p_max + 0.45 * (p_ind - p_max)) * 100.0, b["pop12_max_pct"])
+            else:
+                pop24_pct = b["pop12_max_pct"]
+            if tmax is None and tmin is None and not b["pop6_vals"] and b["pop12_max_pct"] <= 0.0 and b["qpf_in"] <= 0.0:
+                continue
+            snow_p50 = b["snow_p50_in"]
             snow_p90 = max(b["snow_p90_max"], snow_p50 + math.sqrt(max(0.0, b["snow_p90_excess_sq"])))
+            ice_p50 = b["ice_p50_in"]
+            ice_p90 = max(b["ice_p90_max"], ice_p50 + math.sqrt(max(0.0, b["ice_p90_excess_sq"])))
+            snowlr_p50 = (sum(b["snowlr_vals"]) / len(b["snowlr_vals"])) if b["snowlr_vals"] else None
             rows.append(
                 {
                     "date": date_iso,
@@ -487,11 +730,24 @@ def main() -> None:
                     "tmin_f": finite_or_none(tmin, 1) if tmin is not None else None,
                     "tmin_p10_f": finite_or_none(tmin - Z90 * tmin_sd, 1) if tmin is not None else None,
                     "tmin_p90_f": finite_or_none(tmin + Z90 * tmin_sd, 1) if tmin is not None else None,
-                    "pop12_max_pct": int(round(max(0.0, min(100.0, b["pop12_max_pct"])))),
+                    "pop12_max_pct": int(round(max(0.0, min(100.0, pop24_pct)))),
                     "qpf_in": round(max(0.0, b["qpf_in"]), 2),
+                    "snow_p10_in": round(max(0.0, min(b["snow_p10_in"], snow_p50)), 2),
                     "snow_p50_in": round(max(0.0, snow_p50), 2),
                     "snow_p90_in": round(max(0.0, max(snow_p90, snow_p50)), 2),
+                    "snow_prob_1in_pct": int(round(max(0.0, min(100.0, b["snow_prob_1in_pct"])))),
+                    "snow_prob_4in_pct": int(round(max(0.0, min(100.0, b["snow_prob_4in_pct"])))),
+                    "snowlr_p50": finite_or_none(snowlr_p50, 1) if snowlr_p50 is not None else None,
                     "ice_in": round(max(0.0, b["ice_in"]), 2),
+                    "ice_p10_in": round(max(0.0, min(b["ice_p10_in"], ice_p50)), 2),
+                    "ice_p50_in": round(max(0.0, ice_p50), 2),
+                    "ice_p90_in": round(max(0.0, max(ice_p90, ice_p50)), 2),
+                    "ice_prob_010_pct": int(round(max(0.0, min(100.0, b["ice_prob_010_pct"])))),
+                    "ice_prob_025_pct": int(round(max(0.0, min(100.0, b["ice_prob_025_pct"])))),
+                    "ptype_rain_pct": int(round(max(0.0, min(100.0, b["ptype_rain_pct"])))),
+                    "ptype_fzra_pct": int(round(max(0.0, min(100.0, b["ptype_fzra_pct"])))),
+                    "ptype_snow_pct": int(round(max(0.0, min(100.0, b["ptype_snow_pct"])))),
+                    "ptype_sleet_pct": int(round(max(0.0, min(100.0, b["ptype_sleet_pct"])))),
                     "tstm_max_pct": int(round(max(0.0, min(100.0, b["tstm_max_pct"])))),
                     "gust_max_mph": int(round(max(0.0, b["gust_max_mph"]))),
                 }
@@ -545,15 +801,33 @@ def main() -> None:
     sorted_rdates = sorted(raster_days.keys())
     for d_iso in sorted_rdates:
         rd = raster_days[d_iso]
-        sm_arr = raster_snow_mean.get(d_iso)
-        if sm_arr is not None:
-            rd["snow_p50"] = np.where(rd["snow_p50"] > 0.0, rd["snow_p50"], sm_arr).astype(np.float32)
+        t6_mx = raster_tmp6_max.get(d_iso)
+        if t6_mx is not None:
+            rd["tmax_f"] = np.where(np.isfinite(rd["tmax_f"]) & np.isfinite(t6_mx), np.maximum(rd["tmax_f"], t6_mx), rd["tmax_f"]).astype(np.float32)
+        t6_mn = raster_tmp6_min.get(d_iso)
+        if t6_mn is not None:
+            rd["tmin_f"] = np.where(np.isfinite(rd["tmin_f"]) & np.isfinite(t6_mn), np.minimum(rd["tmin_f"], t6_mn), rd["tmin_f"]).astype(np.float32)
+        vc_arr = raster_pop6_valid_cnt.get(d_iso)
+        if vc_arr is not None:
+            pm_arr = raster_pop6_max[d_iso]
+            pind_arr = 1.0 - raster_pop6_dry[d_iso]
+            pop6_pct = np.clip((pm_arr + 0.45 * (pind_arr - pm_arr)) * 100.0, 0.0, 100.0)
+            rd["pop12"] = np.where(vc_arr > 0, np.maximum(pop6_pct, rd["pop12"]), rd["pop12"]).astype(np.float32)
         sq_arr = raster_snow_p90_sq.get(d_iso)
         mx_arr = raster_snow_p90_max.get(d_iso)
         if sq_arr is not None and mx_arr is not None:
             rd["snow_p90"] = np.maximum(mx_arr, rd["snow_p50"] + np.sqrt(np.maximum(0.0, sq_arr))).astype(np.float32)
         else:
             rd["snow_p90"] = np.maximum(rd["snow_p90"], rd["snow_p50"]).astype(np.float32)
+        isq_arr = raster_ice_p90_sq.get(d_iso)
+        imx_arr = raster_ice_p90_max.get(d_iso)
+        if isq_arr is not None and imx_arr is not None:
+            rd["ice_p90"] = np.maximum(imx_arr, rd["ice_p50"] + np.sqrt(np.maximum(0.0, isq_arr))).astype(np.float32)
+        else:
+            rd["ice_p90"] = np.maximum(rd["ice_p90"], rd["ice_p50"]).astype(np.float32)
+        slr_cnt = rd.pop("snowlr_cnt")
+        slr_sum = rd.pop("snowlr_sum")
+        rd["snowlr_p50"] = np.where(slr_cnt > 0.0, slr_sum / np.maximum(slr_cnt, 1.0), np.nan).astype(np.float32)
         for k, arr in rd.items():
             raster_layers[f"d:{d_iso}:{k}"] = arr
     hourly_times_ct: List[str] = []
@@ -569,7 +843,7 @@ def main() -> None:
         write_ar_raster_bundle(
             raster_path,
             {
-                "model": "noaa_nbm_v43",
+                "model": "noaa_nbm_v51",
                 "cycle_utc": cyc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "dates": sorted_rdates,
                 "hourly_times": hourly_times_ct,
@@ -582,7 +856,7 @@ def main() -> None:
 
     out = {
         "cycle_utc": cyc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "cycle_label": cyc_dt.strftime("%b %-d %HZ NBM v4.3"),
+        "cycle_label": cyc_dt.strftime("%b %-d %HZ NBM v5.1"),
         "resolution_km": 2.5,
         "raster_grid_n": RASTER_N,
         "records_decoded": decoded_count,

@@ -159,7 +159,7 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
         <ForecastLoadingCard
           accent="indigo"
           title="Loading Live NOAA Space Weather & Arkansas Aurora Outlook..."
-          detail="Fetching official NOAA Space Weather Prediction Center (SWPC) G/R/S scales, DSCOVR solar wind telemetry, GOES X-ray solar flare readings, live GOES-19 Sun imagery, and Northern Hemisphere OVATION aurora oval..."
+          detail="Fetching official NOAA Space Weather Prediction Center (SWPC) G/R/S scales, NOAA SOLAR-1 (SWFO-L1) solar wind telemetry, GOES X-ray solar flare readings, live GOES-19 Sun imagery, and Northern Hemisphere OVATION aurora oval..."
         />
         {/* 100% client-side Star Dome, 7-Day Moon Phases & Meteor Showers load instantaneously even while SWPC fetches */}
         <NightSkyGuide homeData={homeData} viewMode={viewMode} />
@@ -547,7 +547,13 @@ export function SpaceWeatherPage({ data, loading, onRetry, viewMode, homeData }:
                     : '--'}
                 </div>
                 <div className="text-[10.5px] text-slate-500">
-                  {data.solar_wind_speed_kms != null ? `${Math.round(data.solar_wind_speed_kms)} km/s · ` : ''}Normal ~800k · Fast 1.3M+
+                  {[
+                    data.solar_wind_speed_kms != null ? `${Math.round(data.solar_wind_speed_kms)} km/s` : null,
+                    data.solar_wind_density_pcm3 != null ? `${data.solar_wind_density_pcm3.toFixed(1)} p/cm³` : null,
+                    data.l1_spacecraft || 'Normal ~800k',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
                 </div>
               </div>
 

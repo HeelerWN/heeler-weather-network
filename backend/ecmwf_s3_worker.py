@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """
-Heeler Weather Network — Direct Zero-Quota AWS S3 ECMWF IFS 0.25° Upper-Air & PWAT Extractor.
+Heeler Weather Network — Direct Zero-Quota AWS S3 ECMWF IFS 0.1° (~9 km) / 0.25° Upper-Air & PWAT Extractor.
 100% FOSS / Open-Data (`s3://ecmwf-forecasts`, CC-BY-4.0 ECMWF Open Data).
 
+Probes ECMWF's free 0.1° (~9 km) operational IFS open-data streams (`ifs/0p1/oper/*-{sfc,pl}.grib2`)
+first across all 4 daily synoptic cycles (00Z/06Z/12Z/18Z), with automatic fallback to `ifs/0p25/oper`
+during the ~2h post-cycle gap before 0.1° finishes publishing.
 Extracts critical Arkansas upper-air thermodynamics & moisture fields NOT available in standard
 surface feeds:
-  - 925 / 850 / 700 / 500 hPa Temperatures (`t`) + 2m Temp (`2t`) -> Exact Arkansas Winter Warm-Nose
+  - 925 / 850 / 700 / 500 hPa Temperatures (`t`) & RH (`r`) + 2m Temp (`2t`) -> Exact Birk et al. (2021 WAF)
+    Wet-Bulb Logarithmic Refreezing (`RE_Tw = 41 + 17.9*ln(ME_Tw + 1)`) + Quartic Ice Nucleation (`ProbIce`)
     classification (Freezing Rain vs. Sleet vs. Snow!) & 700–500 mb EML Mid-Level Lapse Rates (°C/km)
   - 850 hPa Winds (`u`, `v`) -> Low-Level Jet (LLJ) speed in knots (nocturnal tornado fuel!)
   - 500 hPa Winds & Height (`u`, `v`, `gh`) -> Mid-level trough & jet dynamics
   - Total Column Water Vapor (`tcwv`) -> Precipitable Water (PWAT in inches + % of AR monthly normal)
-    for flash-flood moisture assessment across all 49 Arkansas hubs (12h–120h).
+    for flash-flood moisture assessment across all 61 Arkansas/border hubs (12h–120h).
 """
 
 from __future__ import annotations
@@ -81,26 +85,44 @@ WANTED_FIELDS = {
 }
 
 
-def discover_latest_ecmwf_cycle(sess) -> Tuple[dt.datetime, str, str]:
-    """Find newest completed 00Z/12Z ECMWF IFS 0.25° operational run on ECMWF Open Data / AWS S3."""
+def discover_latest_ecmwf_cycle(sess) -> Tuple[dt.datetime, str, str, str, str]:
+    """Find newest completed 00Z/06Z/12Z/18Z ECMWF IFS operational run on AWS S3 / ECMWF Open Data.
+    Prefers free 0.1° (~9 km) high-resolution streams (`ifs/0p1/oper`, split `-sfc`/`-pl` files),
+    falling back seamlessly to `0p25` if the newest 0.1° cycle is still publishing (~2h lag).
+    Returns (cyc_dt, rel_prefix, stamp, res_tag, primary_base)."""
     now_utc = dt.datetime.now(dt.timezone.utc)
-    base_hr = 12 if now_utc.hour >= 12 else 0
+    base_hr = (now_utc.hour // 6) * 6
     anchor = now_utc.replace(hour=base_hr, minute=0, second=0, microsecond=0)
-    for base in ECMWF_BASES:
-        for step in range(5):
-            cyc_dt = anchor - dt.timedelta(hours=12 * step)
-            ymd = cyc_dt.strftime("%Y%m%d")
-            hh = cyc_dt.strftime("%H")
-            prefix = f"{base}/{ymd}/{hh}z/ifs/0p25/oper"
-            stamp = f"{ymd}{hh}0000"
-            probe = f"{prefix}/{stamp}-72h-oper-fc.index"
+    # 1. Try newest 0.1° (~9 km) cycle across all 4 daily runs (within past 24h)
+    for step in range(5):
+        cyc_dt = anchor - dt.timedelta(hours=6 * step)
+        ymd = cyc_dt.strftime("%Y%m%d")
+        hh = cyc_dt.strftime("%H")
+        rel_prefix = f"{ymd}/{hh}z/ifs/0p1/oper"
+        stamp = f"{ymd}{hh}0000"
+        for base in ECMWF_BASES:
+            probe_sfc = f"{base}/{rel_prefix}/{stamp}-120h-oper-fc-sfc.index"
+            probe_pl = f"{base}/{rel_prefix}/{stamp}-120h-oper-fc-pl.index"
             try:
-                r = sess.head(probe, timeout=8)
-                if r.status_code == 200:
-                    return cyc_dt, prefix, stamp
+                if sess.head(probe_sfc, timeout=8).status_code == 200 and sess.head(probe_pl, timeout=8).status_code == 200:
+                    return cyc_dt, rel_prefix, stamp, "0p1", base
             except Exception:
                 continue
-    raise RuntimeError("No complete ECMWF IFS 0.25° cycle found on ECMWF Open Data / AWS S3")
+    # 2. Fallback to 0.25° operational run across all 4 daily runs
+    for step in range(6):
+        cyc_dt = anchor - dt.timedelta(hours=6 * step)
+        ymd = cyc_dt.strftime("%Y%m%d")
+        hh = cyc_dt.strftime("%H")
+        rel_prefix = f"{ymd}/{hh}z/ifs/0p25/oper"
+        stamp = f"{ymd}{hh}0000"
+        for base in ECMWF_BASES:
+            probe = f"{base}/{rel_prefix}/{stamp}-72h-oper-fc.index"
+            try:
+                if sess.head(probe, timeout=8).status_code == 200:
+                    return cyc_dt, rel_prefix, stamp, "0p25", base
+            except Exception:
+                continue
+    raise RuntimeError("No complete ECMWF IFS 0.1° or 0.25° cycle found on AWS S3 / ECMWF Open Data")
 
 
 def parse_ecmwf_index(text: str) -> Dict[str, Tuple[int, int]]:
@@ -211,26 +233,39 @@ def classify_winter_column_birk(
                 elif warm_nose_found:
                     na_below += na_seg
 
-    # Heterogeneous ice-nucleation check (Birk 2021): is there saturated air (RH >= 75%) at T <= -10°C?
+    # Birk et al. (2021 WAF) quartic heterogeneous ice-nucleation probability ProbIce(T_min_sat):
+    # Find coldest saturated layer (RH >= 75%) aloft; ProbIce rises smoothly from 0% at -4°C to 100% at -14°C.
     cold_cloud_pairs = [(t925_c, r925), (t850_c, r850), (t700_c, r700), (t500_c, r500)]
-    ice_nucleation = any((tc <= -10.0 and rh >= 75.0) for tc, rh in cold_cloud_pairs)
+    sat_temps = [tc for tc, rh in cold_cloud_pairs if rh >= 75.0]
+    t_min_sat = min(sat_temps) if sat_temps else 0.0
+    if t_min_sat <= -14.0:
+        prob_ice = 1.0
+    elif t_min_sat >= -4.0:
+        prob_ice = 0.0
+    else:
+        # Birk et al. (2021) / Baumgardt convex ice-nucleation curve:
+        # preserves -6..-9°C supercooled liquid freezing-drizzle decks (prob_ice=0.04 at -6°C, 0.16 at -8°C,
+        # crossing 0.50 near -11°C and reaching 1.0 at -14°C)
+        x = (-4.0 - t_min_sat) / 10.0  # 0 at -4°C, 1 at -14°C
+        prob_ice = max(0.0, min(1.0, x ** 2.0))
+    ice_nucleation = prob_ice >= 0.50
     low_cloud_moist = max(r925, r850) >= 82.0
 
-    # Birk et al. (2021) wet-bulb PA/NA regime decision boundaries:
-    # - PA < 2.0 J/kg: all-snow if ice nucleation present, else Freezing Drizzle if Tw_sfc <= 0°C
-    # - PA >= 2.0 J/kg & Tw_sfc <= 0.5°C: Freezing Rain vs Sleet governed by NA vs (46 + 0.66*PA)
+    # Birk et al. (2021 WAF) exact logarithmic wet-bulb refreezing probability:
+    #   ProbPL(%) = clamp(2.3 * RE_Tw - 42.0 * ln(ME_Tw + 1.0) + 3.0, 0..100) * prob_ice
     if tw_sfc_c <= 0.5:
-        if pa_aloft >= 12.0:
-            sleet_thresh = 46.0 + 0.66 * pa_aloft
-            if na_below >= sleet_thresh + 20.0:
+        if pa_aloft >= 10.0:
+            prob_pl = max(0.0, min(100.0, 2.3 * na_below - 42.0 * math.log(pa_aloft + 1.0) + 3.0)) * max(0.25, prob_ice)
+            if prob_pl >= 70.0:
                 return "Sleet", pa_aloft, na_below, ice_nucleation
-            if na_below >= sleet_thresh - 15.0:
+            if prob_pl >= 20.0:
                 return "Wintry Mix", pa_aloft, na_below, ice_nucleation
             return "Freezing Rain", pa_aloft, na_below, ice_nucleation
         if pa_aloft >= 2.0:
-            return ("Sleet" if na_below >= 55.0 else "Wintry Mix"), pa_aloft, na_below, ice_nucleation
-        if not ice_nucleation and low_cloud_moist and tw_sfc_c <= 0.0:
-            return "Freezing Rain", pa_aloft, na_below, False  # Supercooled Freezing Drizzle/Rain
+            prob_pl = max(0.0, min(100.0, 2.3 * na_below - 42.0 * math.log(pa_aloft + 1.0) + 3.0))
+            return ("Sleet" if prob_pl >= 50.0 else "Wintry Mix"), pa_aloft, na_below, ice_nucleation
+        if prob_ice < 0.35 and low_cloud_moist and tw_sfc_c <= 0.0:
+            return "Freezing Rain", pa_aloft, na_below, False  # Supercooled Freezing Drizzle/Rain (no ice nuclei)
         return "Snow", pa_aloft, na_below, ice_nucleation
 
     # Marginal surface wet-bulb (0.5°C..1.8°C)
@@ -248,33 +283,34 @@ def main() -> None:
     _args = ap.parse_args()
 
     sess = make_session()
-    cyc_dt, prefix, stamp = discover_latest_ecmwf_cycle(sess)
+    cyc_dt, rel_prefix, stamp, res_tag, primary_base = discover_latest_ecmwf_cycle(sess)
+    ordered_bases = [primary_base] + [b for b in ECMWF_BASES if b != primary_base]
 
-    def _fetch_idx(step: int):
-        grib_url = f"{prefix}/{stamp}-{step}h-oper-fc.grib2"
-        idx_url = f"{prefix}/{stamp}-{step}h-oper-fc.index"
-        txt = http_get_text_bounded(sess, idx_url, timeout=12, retries=3)
-        if txt is not None:
-            return step, grib_url, parse_ecmwf_index(txt)
-        return step, grib_url, {}
+    def _fetch_step_jobs(step: int) -> List[Tuple[int, str, str, Tuple[int, int]]]:
+        suffixes = ("-sfc", "-pl") if res_tag == "0p1" else ("",)
+        out_jobs: List[Tuple[int, str, str, Tuple[int, int]]] = []
+        for suf in suffixes:
+            for base in ordered_bases:
+                grib_url = f"{base}/{rel_prefix}/{stamp}-{step}h-oper-fc{suf}.grib2"
+                idx_url = f"{base}/{rel_prefix}/{stamp}-{step}h-oper-fc{suf}.index"
+                txt = http_get_text_bounded(sess, idx_url, timeout=12, retries=2)
+                if txt is not None:
+                    for fld, rng in parse_ecmwf_index(txt).items():
+                        out_jobs.append((step, fld, grib_url, rng))
+                    break
+        return out_jobs
 
-    step_idxs = []
+    jobs: List[Tuple[int, str, str, Tuple[int, int]]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-        for res in ex.map(_fetch_idx, STEPS):
-            if res[2]:
-                step_idxs.append(res)
+        for res in ex.map(_fetch_step_jobs, STEPS):
+            jobs.extend(res)
 
-    if not step_idxs:
-        raise RuntimeError("No ECMWF IFS 0.25° index records matched")
-
-    jobs = []
-    for step, url, fld_map in step_idxs:
-        for fld, rng in fld_map.items():
-            jobs.append((step, fld, url, rng))
+    if not jobs:
+        raise RuntimeError(f"No ECMWF IFS {res_tag} index records matched")
 
     blobs: Dict[Tuple[int, str], bytes] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-        fmap = {ex.submit(http_get_range, sess, url, rng, 18, 3): (step, fld) for step, fld, url, rng in jobs}
+        fmap = {ex.submit(http_get_range, sess, url, rng, 20, 3): (step, fld) for step, fld, url, rng in jobs}
         for fut in concurrent.futures.as_completed(fmap):
             key = fmap[fut]
             try:
@@ -282,7 +318,7 @@ def main() -> None:
             except Exception:
                 continue
 
-    # step -> fld -> array[49] (decoded in parallel across 12 Ryzen cores!)
+    # step -> fld -> array[61] (decoded in parallel across 12 Ryzen cores!)
     grid_vals: Dict[int, Dict[str, np.ndarray]] = {}
     decoded_map = parallel_decode_regular_grid_blobs(sorted(blobs.items()), max_workers=12)
     decoded_count = len(decoded_map)
@@ -290,7 +326,7 @@ def main() -> None:
         grid_vals.setdefault(step, {})[fld] = arr
 
     if not grid_vals:
-        raise RuntimeError("No ECMWF IFS 0.25° GRIB2 messages decoded")
+        raise RuntimeError(f"No ECMWF IFS {res_tag} GRIB2 messages decoded")
 
     climo_pwat = AR_MONTHLY_CLIMO_PWAT_IN.get(cyc_dt.month, 1.0)
     cities_out: Dict[str, Dict[str, Any]] = {}
@@ -492,10 +528,11 @@ def main() -> None:
             if has_wet_winter and winter_col in ("Freezing Rain", "Sleet", "Wintry Mix", "Snow") and min_t_sfc_c <= 1.5:
                 ar_warm_nose_cities.append(f"{hub_name} ({winter_col})")
 
+    is_9km = res_tag == "0p1"
     out = {
         "cycle_utc": cyc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "cycle_label": cyc_dt.strftime("%b %-d %HZ ECMWF IFS 0.25°"),
-        "resolution_km": 25.0,
+        "cycle_label": cyc_dt.strftime(f"%b %-d %HZ ECMWF IFS {'0.1° (9km)' if is_9km else '0.25°'}"),
+        "resolution_km": 9.0 if is_9km else 25.0,
         "records_decoded": decoded_count,
         "elapsed_ms": int(round((time.time() - t0) * 1000)),
         "ar_summary": {
