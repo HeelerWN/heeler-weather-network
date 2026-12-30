@@ -4358,6 +4358,33 @@ async fn build_precip_response(
                 }
             }
         }
+        let ar_region_tag = |lat: f64, lon: f64| -> &'static str {
+            let ns = if lat >= 35.65 {
+                "North"
+            } else if lat <= 34.05 {
+                "South"
+            } else {
+                ""
+            };
+            let ew = if lon <= -93.15 {
+                "West"
+            } else if lon >= -91.35 {
+                "East"
+            } else {
+                ""
+            };
+            match (ns, ew) {
+                ("North", "West") => "NW AR",
+                ("North", "East") => "NE AR",
+                ("North", "") => "North-Central AR",
+                ("South", "West") => "SW AR",
+                ("South", "East") => "SE AR",
+                ("South", "") => "South-Central AR",
+                ("", "West") => "West-Central AR",
+                ("", "East") => "East-Central AR",
+                _ => "Central AR",
+            }
+        };
         let top_pts: String = picked
             .into_iter()
             .map(|p| {
@@ -4371,10 +4398,15 @@ async fn build_precip_response(
                 } else {
                     ""
                 };
+                let loc_tag = if p.in_arkansas {
+                    ar_region_tag(p.lat, p.lon).to_string()
+                } else {
+                    p.state.clone()
+                };
                 format!(
-                    "{}, {}: {}% risk, min vis {}{}{}",
+                    "{} ({}): {}% risk, min vis {}{}{}",
                     p.name,
-                    p.state,
+                    loc_tag,
                     p.freezing_fog_pct.unwrap_or(0),
                     p.worst_case_label,
                     win,
