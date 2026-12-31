@@ -220,6 +220,8 @@ class FailoverController:
         self.last_transition_utc: str | None = None
         self.cohost_unloaded_models: list[dict[str, Any]] = self._load_cohost_state()
         self._last_state_mtimes: tuple[int, int] = self._external_state_mtimes()
+        self._last_ollama_heal_mono: float = 0.0
+        self._ollama_journal_since_epoch: int = int(time.time())
 
     def _external_state_mtimes(self) -> tuple[int, int]:
         def _mt(p: Path) -> int:
@@ -580,6 +582,7 @@ class FailoverController:
                     if not run_systemctl("start", UNIT_OLLAMA):
                         print(f"[watchdog] WARNING: failed to start {UNIT_OLLAMA}", flush=True)
                     else:
+                        self._ollama_journal_since_epoch = int(time.time())
                         # Pre-warm Radeon 680M LLM BEFORE starting :8000 so live traffic never hits cold VRAM
                         # under KEEP_TUNNEL_ALWAYS_ON=1 (typically takes ~3.5s)
                         self._prewarm_heeler_llm()
@@ -643,6 +646,78 @@ class FailoverController:
         if not is_live and cleanup_reload_gen is not None:
             self._reload_cohost_gpu_models(wait=False, expected_gen=cleanup_reload_gen)
         return is_live
+
+    def _heal_ollama_vulkan_if_poisoned(self) -> bool:
+        """Detect AMD Radeon 680M Vulkan `device lost` / `Compute error` after an amdgpu MODE2 reset.
+        Ollama's llama-server does not recreate a lost Vulkan0 device on its own and otherwise stays
+        alive returning HTTP 500 forever while /api/tags still returns 200 OK."""
+        with self.lock:
+            if self.mode != "FAILOVER_ACTIVE":
+                return False
+            since_epoch = self._ollama_journal_since_epoch
+            last_heal = self._last_ollama_heal_mono
+        if not unit_is_active(UNIT_OLLAMA) or not unit_exists(UNIT_OLLAMA):
+            return False
+        now_mono = time.monotonic()
+        if last_heal > 0.0 and (now_mono - last_heal) < 120.0:
+            return False
+        try:
+            res = subprocess.run(
+                [
+                    "journalctl",
+                    "--user",
+                    "-u",
+                    UNIT_OLLAMA,
+                    "--since",
+                    f"@{since_epoch}",
+                    "--no-pager",
+                    "-n",
+                    "120",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                check=False,
+            )
+            out = res.stdout or ""
+        except Exception:
+            return False
+        poison_markers = (
+            "ggml_vulkan: device lost",
+            "context is lost",
+            "failed to compute graph",
+            "decode() failed: Compute error",
+        )
+        if not any(m in out for m in poison_markers):
+            with self.lock:
+                self._ollama_journal_since_epoch = max(self._ollama_journal_since_epoch, int(time.time()) - 5)
+            return False
+
+        print(
+            "[watchdog] SELF-HEAL: Detected Radeon 680M Vulkan device-lost / Compute error in ollama-k1 — restarting ollama-k1 & backend!",
+            flush=True,
+        )
+        with self.lock:
+            self._last_ollama_heal_mono = now_mono
+            self._ollama_journal_since_epoch = int(time.time()) + 2
+        with self._transition_flock():
+            if not unit_is_active(UNIT_BACKEND):
+                return False
+            with self._gpu_lock:
+                if run_systemctl("restart", UNIT_OLLAMA):
+                    time.sleep(2)
+                    self._prewarm_heeler_llm()
+                else:
+                    print(f"[watchdog] WARNING: self-heal restart failed for {UNIT_OLLAMA}", flush=True)
+                    return False
+            # Restart backend to immediately clear its 180s in-memory Ollama failure cooldown
+            if unit_exists(UNIT_BACKEND):
+                run_systemctl("restart", UNIT_BACKEND)
+            with self.lock:
+                self._ollama_journal_since_epoch = int(time.time()) + 1
+            self.refresh_services_cache()
+        print("[watchdog] SELF-HEAL complete: ollama-k1 recovered with fresh Vulkan0 context.", flush=True)
+        return True
 
     def _maybe_enable_deferred_fb_poster(self) -> None:
         if not self.enable_fb or not unit_exists(UNIT_FB_TIMER) or not FB_ENV_FILE.exists():
@@ -849,6 +924,7 @@ class FailoverController:
                 require_auto_eligible=True,
             )
         else:
+            self._heal_ollama_vulkan_if_poisoned()
             self._maybe_enable_deferred_fb_poster()
             self.refresh_services_cache()
             self.write_status_file()
