@@ -35,6 +35,7 @@ FB_DROPIN_DIR="$HOME/.config/systemd/user/heeler-fb-poster.service.d"
 FB_DROPIN="$FB_DROPIN_DIR/coding-mode.conf"
 ARCHITECT_STATE="$HOME/.config/heeler-weather/architect-mode.state"
 GAMEDEV_STATE="$HOME/.config/heeler-weather/gamedev-mode.state"
+GAMEDEV_SPLIT_STATE="$HOME/.config/heeler-weather/gamedev-4060ti.state"
 USER_QUADLET_DIR="$HOME/.config/containers/systemd"
 ACTIVE_QUADLET="$USER_QUADLET_DIR/ollama.container"
 
@@ -313,7 +314,7 @@ Environment=HEELER_OLLAMA_SURGE_URL=
 Environment=HEELER_PRIMARY_MODEL=$SURGE_WEATHER_MODEL
 EOF
 
-  rm -f "$ARCHITECT_STATE" "$GAMEDEV_STATE"
+  rm -f "$ARCHITECT_STATE" "$GAMEDEV_STATE" "$GAMEDEV_SPLIT_STATE"
   systemctl --user daemon-reload
   systemctl --user restart heeler-weather.service
   systemctl --user start heeler-fb-poster.timer 2>/dev/null || true
@@ -367,7 +368,7 @@ enable_architect_mode() {
 
   echo "==> Pausing Node 1 weather backend & freeing RTX 4060 Ti (ollama-aux)..."
   systemctl --user stop heeler-fb-poster.timer heeler-weather.service ollama-aux.service 2>/dev/null || true
-  rm -f "$WEATHER_DROPIN" "$FB_DROPIN" "$GAMEDEV_STATE"
+  rm -f "$WEATHER_DROPIN" "$FB_DROPIN" "$GAMEDEV_STATE" "$GAMEDEV_SPLIT_STATE"
 
   ollama_unload_all "$OLLAMA_PRIMARY"
   install_ollama_quadlet_profile "3gpu"
@@ -412,7 +413,7 @@ enable_gamedev_mode() {
     "$([[ "$skip_k1" != "1" ]] && echo 1 || echo 0)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     > "$GAMEDEV_STATE"
   chmod 600 "$GAMEDEV_STATE"
-  rm -f "$ARCHITECT_STATE" "$WEATHER_DROPIN" "$FB_DROPIN"
+  rm -f "$ARCHITECT_STATE" "$WEATHER_DROPIN" "$FB_DROPIN" "$GAMEDEV_SPLIT_STATE"
 
   echo "==> Stopping Node 1 weather backend, FB poster, Ollama watchdog & BOTH Ollama GPU servers..."
   systemctl --user stop \
@@ -452,7 +453,7 @@ disable_coding_mode() {
   ollama_preload "$OLLAMA_PRIMARY" "$PRIMARY_WEATHER_MODEL" "24h" "$WEATHER_CTX" || \
     echo "[coding-mode] WARNING: primary preload returned non-zero; still restoring weather service." >&2
 
-  rm -f "$WEATHER_DROPIN" "$FB_DROPIN" "$ARCHITECT_STATE" "$GAMEDEV_STATE"
+  rm -f "$WEATHER_DROPIN" "$FB_DROPIN" "$ARCHITECT_STATE" "$GAMEDEV_STATE" "$GAMEDEV_SPLIT_STATE"
   systemctl --user daemon-reload
   systemctl --user restart heeler-weather.service
   systemctl --user start heeler-fb-poster.timer heeler-ollama-watchdog.timer 2>/dev/null || true
