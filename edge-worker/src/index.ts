@@ -1749,7 +1749,7 @@ async function readPostBodyBounded(request: Request, maxBytes = 32_768): Promise
 
 function routeOriginTimeoutMs(pathname: string, envDefault: number): number {
   if (pathname === "/api/alerts" || pathname === "/api/health") return Math.min(envDefault, 6500);
-  if (pathname === "/api/home") return Math.min(envDefault, 15000);
+  if (pathname === "/api/home") return Math.max(Math.min(envDefault, 25000), 22000);
   return envDefault;
 }
 
@@ -2179,7 +2179,8 @@ export default {
         baseUrl: env.BACKUP_ORIGIN_API_URL.trim(),
         tag: "backup-k1-ai",
         isBackup: true,
-        maxTimeoutMs: Math.min(timeoutMs, 14_000),
+        // Give K1 Radeon 680M enough room (~25s) to finish uncached GPS AI briefings without cutting off at 14s
+        maxTimeoutMs: Math.min(timeoutMs, 25_000),
       });
     }
 
@@ -2203,12 +2204,24 @@ export default {
         const origCt = (originResp.headers.get("content-type") || "").toLowerCase();
         const isUnexpectedRedirect = originResp.status >= 300 && originResp.status < 400;
         const isUnexpectedHtml = origCt.includes("text/html");
-        // Treat 5xx, 3xx redirects, unexpected HTML error pages, or public-GET 403 secret drift
+        // If a non-Heeler local process (e.g. Unreal Engine / Epic Games HTTP server in Game Dev Mode)
+        // binds port 8000 on Primary while heeler-weather.service is stopped, /api/* returns HTTP 404.
+        // Treat unexpected 404s on core API endpoints as a wrong/offline origin so Cloudflare fails over to K1!
+        const isWrongOrigin404 =
+          isPublicRead &&
+          originResp.status === 404 &&
+          normPathLc.startsWith("/api/") &&
+          !normPathLc.startsWith("/api/radar/frame/") &&
+          !normPathLc.startsWith("/api/radar/image/") &&
+          !normPathLc.startsWith("/api/goes/frame/") &&
+          !normPathLc.startsWith("/api/nowcast/frame/");
+        // Treat 5xx, 3xx redirects, unexpected HTML error pages, wrong-origin 404s, or public-GET 403 secret drift
         // as failed origin attempts so Cloudflare cleanly fails over to Tier 2 (K1) / Tier 3 (NWS).
         if (
           originResp.status < 500 &&
           !isUnexpectedRedirect &&
           !isUnexpectedHtml &&
+          !isWrongOrigin404 &&
           !(isPublicRead && originResp.status === 403)
         ) {
           if (target.isBackup) {
@@ -2246,6 +2259,7 @@ export default {
           // OR >= 3 consecutive failures on core routes (preventing single non-core 403 from poisoning global primary)
           const isTunnelDown =
             originResp.status >= 520 ||
+            isWrongOrigin404 ||
             (target.isBackup && (originResp.status === 502 || originResp.status === 503 || originResp.status === 504)) ||
             (isPublicRead && originResp.status === 403 && (target.isBackup || CORE_BREAKER_ROUTES.has(normPathLc)));
           if (target.isBackup) {
