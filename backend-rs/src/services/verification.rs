@@ -76,15 +76,16 @@ pub async fn run_verification_cycle(
     cache: &CacheStore,
     user_agent: &str,
     ml_mos: Option<&MlMosEngine>,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let obs_logged = ingest_recent_ar_observations(client, cache, user_agent).await;
     let fcsts_logged = log_head_to_head_forecasts(client, cache, user_agent, ml_mos).await;
     let storms_verified = verify_yesterday_storms_and_qpe(client, cache, user_agent).await;
+    let spatial_px = run_spatial_urma_mrms_verification(cache, ml_mos.map(|m| m.data_dir()).unwrap_or("data")).await;
     info!(
-        "Verification cycle complete: {} AR ASOS observations ingested, {} Day 1-3 head-to-head forecasts logged, {} storm/MRMS QPE hub-days verified.",
-        obs_logged, fcsts_logged, storms_verified
+        "Verification cycle complete: {} AR ASOS observations ingested, {} Day 1-3 head-to-head forecasts logged, {} storm/MRMS QPE hub-days verified, {} 2.5km URMA/MRMS spatial pixels verified.",
+        obs_logged, fcsts_logged, storms_verified, spatial_px
     );
-    (obs_logged, fcsts_logged)
+    (obs_logged, fcsts_logged, spatial_px)
 }
 
 async fn ingest_recent_ar_observations(
@@ -164,7 +165,10 @@ async fn log_head_to_head_forecasts(
     let mut logged = 0usize;
     let nbm_s3_snap = crate::services::s3_nwp::get_cached_nbm_s3(cache);
     let aifs_s3_snap = crate::services::s3_nwp::get_cached_ecmwf_aifs(cache);
+    let dwd_icon_direct_snap = crate::services::s3_nwp::get_cached_dwd_icon_direct(cache);
+    let eccc_direct_snap = crate::services::s3_nwp::get_cached_eccc_direct(cache);
     let dem_dir = ml_mos.map(|m| m.data_dir()).unwrap_or("data");
+    archive_lead_locked_forecast_rasters(dem_dir);
 
     // 1. Single lightweight batch Open-Meteo call for all 32 AR hubs at exact 0.25° snapped coords (1-to-1 with ensemble.rs!)
     let lats = hubs
@@ -233,6 +237,47 @@ async fn log_head_to_head_forecasts(
                             .as_ref()
                             .and_then(|d| d.tmin_f)
                             .filter(|v| v.is_finite() && (-30.0..=110.0).contains(v));
+
+                        if !loc.asos_station.is_empty() {
+                            if let Some(dwd_d) = dwd_icon_direct_snap
+                                .as_ref()
+                                .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, target_date))
+                            {
+                                if let (Some(dh), Some(dl)) = (dwd_d.tmax_f, dwd_d.tmin_f) {
+                                    cache.upsert_verification_forecast(
+                                        &loc.asos_station,
+                                        &loc.id,
+                                        target_date,
+                                        lead_days_i32,
+                                        "dwd_icon_direct",
+                                        dh,
+                                        dl,
+                                        -1.0,
+                                        dwd_d.qpf_in,
+                                    );
+                                    logged += 1;
+                                }
+                            }
+                            if let Some(ec_d) = eccc_direct_snap
+                                .as_ref()
+                                .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, target_date))
+                            {
+                                if let (Some(eh), Some(el)) = (ec_d.tmax_f, ec_d.tmin_f) {
+                                    cache.upsert_verification_forecast(
+                                        &loc.asos_station,
+                                        &loc.id,
+                                        target_date,
+                                        lead_days_i32,
+                                        "eccc_direct",
+                                        eh,
+                                        el,
+                                        -1.0,
+                                        ec_d.qpf_in,
+                                    );
+                                    logged += 1;
+                                }
+                            }
+                        }
 
                         // First pass: collect per-model values for Gray Swan extreme-tail physics guard (1-to-1 with ensemble.rs!)
                         let mut model_rows: Vec<(&str, f64, f64, Option<f64>, f64, Option<f64>, Option<f64>, Option<f64>, Option<u8>)> = Vec::new();
@@ -1221,6 +1266,357 @@ pub async fn verify_yesterday_storms_and_qpe(
         }
     }
     verified
+}
+
+/// Classifies any `(lat, lon)` + elevation (`ft`) inside Arkansas into its official USGS/AGS
+/// physiographic province (`None` when outside Arkansas political borders).
+fn classify_arkansas_physiographic_region(lat: f64, lon: f64, elev_ft: f64) -> Option<&'static str> {
+    if !(33.004..=36.500).contains(&lat) || lon < -94.618 {
+        return None;
+    }
+    // Approximate eastern Mississippi River + Missouri Bootheel border of Arkansas
+    let east_border_lon = if lat >= 36.00 {
+        -89.96 - (lat - 36.00) * 0.42
+    } else if lat >= 35.00 {
+        -90.15 + (lat - 35.00) * 0.35
+    } else if lat >= 34.00 {
+        -90.92 + (lat - 34.00) * 0.65
+    } else {
+        -91.15 + (lat - 33.00) * 0.22
+    };
+    if lon > east_border_lon {
+        return None;
+    }
+    // Southwest corner west of Texarkana before Oklahoma border steps west at ~33.65°N
+    if lat < 33.55 && lon < -94.06 {
+        return None;
+    }
+
+    // 1. Crowley's Ridge: narrow elevated loess ridge rising >=255 ft above the flat Delta plain
+    if (34.55..=36.50).contains(&lat) && (-91.05..=-90.38).contains(&lon) && elev_ft >= 255.0 {
+        return Some("Crowley's Ridge");
+    }
+    // 2. Mississippi Alluvial Plain (Delta): east of the Fall Line (`~Little Rock -> Searcy -> Pocahontas`)
+    let fall_line_lon = -92.32 + (lat - 34.74) * 0.68;
+    if lon >= fall_line_lon && elev_ft < 315.0 {
+        return Some("Mississippi Alluvial Plain (Delta)");
+    }
+    // 3. Ozark Plateaus: northern highlands >= 35.46°N west of the Fall Line
+    if lat >= 35.46 {
+        return Some("Ozark Plateaus");
+    }
+    // 4. Arkansas River Valley: trough between Ozarks and Ouachitas (`34.88..35.46°N`, `<950 ft`)
+    if (34.88..35.46).contains(&lat) && elev_ft < 950.0 {
+        return Some("Arkansas River Valley");
+    }
+    // 5. Ouachita Mountains: folded east-west ridges (`34.15..35.15°N` or `>=500 ft`)
+    if lat >= 34.32 || elev_ft >= 480.0 {
+        return Some("Ouachita Mountains");
+    }
+    // 6. West Gulf Coastal Plain: southern pine/timber rolling plain
+    Some("West Gulf Coastal Plain")
+}
+
+/// Computes Roberts & Lean (2008 MWR) Fractions Skill Score (`FSS`) over a `5×5` (`~22–25 km`)
+/// neighborhood window on `grid_n × grid_n` forecast and MRMS QPE planes.
+fn compute_fss_5x5(
+    fcst: &[f32],
+    obs: &[f32],
+    mask: &[bool],
+    grid_n: usize,
+    thresh_in: f32,
+) -> Option<f64> {
+    if fcst.len() != grid_n * grid_n || obs.len() != grid_n * grid_n || mask.len() != grid_n * grid_n {
+        return None;
+    }
+    let mut num = 0.0_f64;
+    let mut den = 0.0_f64;
+    let mut valid_cells = 0usize;
+    for r in 0..grid_n {
+        for c in 0..grid_n {
+            let idx = r * grid_n + c;
+            if !mask[idx] {
+                continue;
+            }
+            let r0 = r.saturating_sub(2);
+            let r1 = (r + 2).min(grid_n - 1);
+            let c0 = c.saturating_sub(2);
+            let c1 = (c + 2).min(grid_n - 1);
+            let mut f_hits = 0usize;
+            let mut o_hits = 0usize;
+            let mut n_box = 0usize;
+            for rr in r0..=r1 {
+                for cc in c0..=c1 {
+                    let k = rr * grid_n + cc;
+                    let fv = fcst[k];
+                    let ov = obs[k];
+                    if fv.is_finite() && ov.is_finite() {
+                        n_box += 1;
+                        if fv >= thresh_in {
+                            f_hits += 1;
+                        }
+                        if ov >= thresh_in {
+                            o_hits += 1;
+                        }
+                    }
+                }
+            }
+            if n_box >= 9 {
+                let f_frac = f_hits as f64 / n_box as f64;
+                let o_frac = o_hits as f64 / n_box as f64;
+                num += (f_frac - o_frac).powi(2);
+                den += f_frac * f_frac + o_frac * o_frac;
+                valid_cells += 1;
+            }
+        }
+    }
+    if valid_cells >= 20 && den > 1e-6 {
+        Some((1.0 - num / den).clamp(0.0, 1.0))
+    } else {
+        None
+    }
+}
+
+/// Archives lead-locked `128×128` daily forecast slices (`fcst_ar128_YYYY-MM-DD.bin`) from live
+/// `nbm_ar128.bin` BEFORE the target day finishes so subsequent days verify strictly out-of-sample
+/// across all `16,384` pixels! Never overwrites an already-locked `fcst_ar128_YYYY-MM-DD.bin`.
+pub fn archive_lead_locked_forecast_rasters(data_dir: &str) {
+    let rasters_dir = std::path::Path::new(data_dir).join("radar_cache").join("rasters");
+    let src_path = rasters_dir.join("nbm_ar128.bin");
+    let Some(bundle) = crate::services::ar_rasters::ArRasterBundle::from_file(&src_path) else {
+        return;
+    };
+    let arch_dir = rasters_dir.join("archive");
+    let _ = std::fs::create_dir_all(&arch_dir);
+
+    let now_utc = Utc::now();
+    let today_ct = (now_utc + ChronoDuration::hours(central_utc_offset_hours(now_utc)))
+        .date_naive();
+
+    for offset_days in [0i64, 1, 2] {
+        // Lock Day 0 strictly before 06:00 UTC (midnight CST) so NBM's pre-dawn 00Z-12Z TMIN window is intact
+        if offset_days == 0 && chrono::Timelike::hour(&now_utc) >= 6 {
+            continue;
+        }
+        let target_date = (today_ct + ChronoDuration::days(offset_days))
+            .format("%Y-%m-%d")
+            .to_string();
+        let dest = arch_dir.join(format!("fcst_ar128_{}.bin", target_date));
+        if dest.exists() {
+            continue;
+        }
+        let k_hi = format!("d:{}:tmax_f", target_date);
+        let k_lo = format!("d:{}:tmin_f", target_date);
+        let k_qp = format!("d:{}:qpf_in", target_date);
+        let (Some(p_hi), Some(p_lo), Some(p_qp)) = (
+            bundle.plane(&k_hi),
+            bundle.plane(&k_lo),
+            bundle.plane(&k_qp),
+        ) else {
+            continue;
+        };
+        if p_hi.iter().filter(|v| v.is_finite()).count() < 8_000
+            || p_lo.iter().filter(|v| v.is_finite()).count() < 8_000
+        {
+            continue;
+        }
+        let hdr = serde_json::json!({
+            "model": "heeler_ar128_lead_locked_fcst",
+            "cycle_utc": bundle.timestamp_utc,
+            "grid_n": bundle.grid_n,
+            "dom_south": bundle.dom_south,
+            "dom_north": bundle.dom_north,
+            "dom_west": bundle.dom_west,
+            "dom_east": bundle.dom_east,
+            "dates": [target_date],
+            "layers": ["tmax_f", "tmin_f", "qpf_in"],
+        });
+        let Ok(hdr_bytes) = serde_json::to_vec(&hdr) else {
+            continue;
+        };
+        let mut buf = Vec::with_capacity(8 + hdr_bytes.len() + p_hi.len() * 12);
+        buf.extend_from_slice(b"HWN1");
+        buf.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&hdr_bytes);
+        for plane in [p_hi, p_lo, p_qp] {
+            for &v in plane {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let tmp = arch_dir.join(format!(".fcst_ar128_{}.tmp", target_date));
+        if std::fs::write(&tmp, &buf).is_ok() {
+            let _ = std::fs::rename(&tmp, &dest);
+        }
+    }
+}
+
+/// Scores lead-locked `128×128` (`16,384`-pixel) forecast rasters against daily 24h `NOAA URMA 2.5 km`
+/// + `1 km MRMS Gauge-Corrected QPE Pass2` (`RQI >= 0.35`) across the full domain and all 7 Arkansas
+/// physiographic regions!
+pub async fn run_spatial_urma_mrms_verification(cache: &CacheStore, data_dir: &str) -> usize {
+    archive_lead_locked_forecast_rasters(data_dir);
+    let now_utc = Utc::now();
+    // URMA runs ~6h behind real time; wait until >= 12:00 UTC (~6 AM CT) so all 24 CT hours of yesterday are finalized
+    if chrono::Timelike::hour(&now_utc) < 12 {
+        return 0;
+    }
+    let today_ct = (now_utc + ChronoDuration::hours(central_utc_offset_hours(now_utc))).date_naive();
+    let cache_dir = std::path::Path::new(data_dir).join("radar_cache");
+    let arch_dir = cache_dir.join("rasters").join("archive");
+
+    let env_py = std::env::var("HEELER_PYTHON_BIN").ok().filter(|p| std::path::Path::new(p).exists());
+    let py = env_py.unwrap_or_else(|| {
+        if std::path::Path::new("../backend/.venv/bin/python").exists() {
+            "../backend/.venv/bin/python".to_string()
+        } else if std::path::Path::new("backend/.venv/bin/python").exists() {
+            "backend/.venv/bin/python".to_string()
+        } else {
+            "python3".to_string()
+        }
+    });
+    let script = if std::path::Path::new("../backend/urma_spatial_worker.py").exists() {
+        "../backend/urma_spatial_worker.py"
+    } else {
+        "backend/urma_spatial_worker.py"
+    };
+
+    let mut total_scored_px = 0usize;
+    for days_back in 1..=2i64 {
+        let target_date = (today_ct - ChronoDuration::days(days_back))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        // Strictly score lead-locked full-day `fcst_ar128_YYYY-MM-DD.bin` archives (never partial evening tails of live_nbm)
+        let fcst_arch_path = arch_dir.join(format!("fcst_ar128_{}.bin", target_date));
+        let fcst_arch = crate::services::ar_rasters::ArRasterBundle::from_file(&fcst_arch_path);
+        let fcst_planes: Option<(&[f32], &[f32], &[f32], usize, f64, f64, f64, f64)> =
+            if let Some(ref fa) = fcst_arch {
+                match (fa.plane("tmax_f"), fa.plane("tmin_f"), fa.plane("qpf_in")) {
+                    (Some(hi), Some(lo), Some(qp)) => Some((
+                        hi, lo, qp, fa.grid_n, fa.dom_south, fa.dom_north, fa.dom_west, fa.dom_east,
+                    )),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        let Some((f_hi, f_lo, f_qp, grid_n, dom_s, dom_n, dom_w, dom_e)) = fcst_planes else {
+            continue;
+        };
+
+        let truth_path = arch_dir.join(format!("urma_truth_ar128_{}.bin", target_date));
+        if !truth_path.exists() {
+            let mut cmd = tokio::process::Command::new(&py);
+            cmd.arg(script)
+                .arg("--mode")
+                .arg("daily")
+                .arg("--date")
+                .arg(&target_date)
+                .arg("--cache-dir")
+                .arg(&cache_dir)
+                .kill_on_drop(true);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(75), cmd.output()).await;
+        }
+        let Some(truth) = crate::services::ar_rasters::ArRasterBundle::from_file(&truth_path) else {
+            continue;
+        };
+        if truth.grid_n != grid_n {
+            continue;
+        }
+        let (Some(o_hi), Some(o_lo)) = (truth.plane("tmax_f"), truth.plane("tmin_f")) else {
+            continue;
+        };
+        let o_qp_opt = truth.plane("qpe24h_in");
+
+        // Build per-pixel physiographic region masks across the `grid_n × grid_n` (`16,384`) grid
+        let n_px = grid_n * grid_n;
+        let region_names = [
+            "Full 128×128 Domain",
+            "Statewide (AR)",
+            "Ozark Plateaus",
+            "Arkansas River Valley",
+            "Ouachita Mountains",
+            "West Gulf Coastal Plain",
+            "Mississippi Alluvial Plain (Delta)",
+            "Crowley's Ridge",
+        ];
+        let mut masks: Vec<Vec<bool>> = vec![vec![false; n_px]; region_names.len()];
+        for r in 0..grid_n {
+            let lat = dom_n - (r as f64 / (grid_n - 1).max(1) as f64) * (dom_n - dom_s);
+            for c in 0..grid_n {
+                let lon = dom_w + (c as f64 / (grid_n - 1).max(1) as f64) * (dom_e - dom_w);
+                let idx = r * grid_n + c;
+                masks[0][idx] = true;
+                let elev_ft = crate::services::topo::lookup_point_topo(data_dir, lat, lon)
+                    .map(|tp| tp.elev_ft)
+                    .unwrap_or_else(|| crate::services::ml_mos::estimate_arkansas_elevation_ft(lat, lon));
+                if let Some(reg) = classify_arkansas_physiographic_region(lat, lon, elev_ft) {
+                    masks[1][idx] = true;
+                    if let Some(ri) = region_names.iter().position(|&rn| rn == reg) {
+                        masks[ri][idx] = true;
+                    }
+                }
+            }
+        }
+
+        for (ri, &reg_name) in region_names.iter().enumerate() {
+            let mask = &masks[ri];
+            let mut n_t = 0usize;
+            let mut sum_abs_hi = 0.0_f64;
+            let mut sum_abs_lo = 0.0_f64;
+            let mut sum_bias_hi = 0.0_f64;
+            let mut sum_bias_lo = 0.0_f64;
+            let mut n_q = 0usize;
+            let mut sum_abs_q = 0.0_f64;
+
+            for i in 0..n_px {
+                if !mask[i] {
+                    continue;
+                }
+                let (fh, oh, fl, ol) = (f_hi[i] as f64, o_hi[i] as f64, f_lo[i] as f64, o_lo[i] as f64);
+                if fh.is_finite() && oh.is_finite() && fl.is_finite() && ol.is_finite() {
+                    n_t += 1;
+                    sum_abs_hi += (fh - oh).abs();
+                    sum_abs_lo += (fl - ol).abs();
+                    sum_bias_hi += fh - oh;
+                    sum_bias_lo += fl - ol;
+                }
+                if let Some(o_qp) = o_qp_opt {
+                    let (fq, oq) = (f_qp[i] as f64, o_qp[i] as f64);
+                    if fq.is_finite() && oq.is_finite() && fq >= 0.0 && oq >= 0.0 {
+                        n_q += 1;
+                        sum_abs_q += (fq - oq).abs();
+                    }
+                }
+            }
+            if n_t == 0 {
+                continue;
+            }
+            let (fss10, fss50) = match o_qp_opt {
+                Some(o_qp) => (
+                    compute_fss_5x5(f_qp, o_qp, mask, grid_n, 0.10),
+                    compute_fss_5x5(f_qp, o_qp, mask, grid_n, 0.50),
+                ),
+                None => (None, None),
+            };
+            cache.upsert_spatial_verification_score(
+                &target_date,
+                reg_name,
+                n_t,
+                Some(sum_abs_hi / n_t as f64),
+                Some(sum_abs_lo / n_t as f64),
+                Some(sum_bias_hi / n_t as f64),
+                Some(sum_bias_lo / n_t as f64),
+                (n_q > 0).then(|| sum_abs_q / n_q as f64),
+                fss10,
+                fss50,
+            );
+            if ri == 0 {
+                total_scored_px += n_t;
+            }
+        }
+    }
+    total_scored_px
 }
 
 #[cfg(test)]

@@ -1340,8 +1340,12 @@ function renderSevereHazard(
         ? `<div class="text-cyan-300">Storm-Scale Rotation Risk: ${Math.round(Number(p.refs_uh25_pct) || 0)}% · Heavy Storm Cores: ${Math.round(Number(p.refs_maxref50_pct) || 0)}%</div>`
         : '';
 
+    const onsetQuantiles =
+      p.arrival_t10 && p.arrival_t90 && p.arrival_t10 !== p.arrival_t90
+        ? ` <span class="text-[10px] text-cyan-300">[${escapeHtml(p.arrival_t10)}–${escapeHtml(p.arrival_t90)}]</span>`
+        : '';
     const winStr = p.arrival_time
-      ? `${escapeHtml(p.arrival_time)} – ${escapeHtml(p.end_time ?? 'TBD')}`
+      ? `${escapeHtml(p.arrival_time)}${onsetQuantiles} – ${escapeHtml(p.end_time ?? 'TBD')}`
       : 'None projected';
     const capeLine =
       p.peak_cape_jkg > 0 || p.peak_gust_mph > 0
@@ -3396,8 +3400,19 @@ export function SeverePage({
                             {spcLevelMeta(p.spc_category).short}
                           </span>
                         </div>
-                        <span className="font-mono text-[11px] text-cyan-600 dark:text-cyan-400">
-                          {p.arrival_time ?? '—'} → {p.end_time ?? '—'}
+                        <span
+                          className="font-mono text-[11px] text-cyan-600 dark:text-cyan-400"
+                          title={
+                            p.arrival_t10 && p.arrival_t90
+                              ? `Arrival spread (10th–90th %ile): ${p.arrival_t10} – ${p.arrival_t90}`
+                              : undefined
+                          }
+                        >
+                          {p.arrival_time ?? '—'}
+                          {p.arrival_t10 && p.arrival_t90 && p.arrival_t10 !== p.arrival_t90
+                            ? ` [${p.arrival_t10}–${p.arrival_t90}]`
+                            : ''}{' '}
+                          → {p.end_time ?? '—'}
                         </span>
                       </div>
                       {effectiveDay === 3 ? (
@@ -3497,8 +3512,20 @@ export function SeverePage({
                             {spcLevelMeta(p.spc_category).short}
                           </span>
                         </td>
-                        <td className="px-4 py-2 font-mono text-cyan-600 dark:text-cyan-400">
+                        <td
+                          className="px-4 py-2 font-mono text-cyan-600 dark:text-cyan-400"
+                          title={
+                            p.arrival_t10 && p.arrival_t90
+                              ? `10th–90th percentile multi-model storm onset spread: ${p.arrival_t10} – ${p.arrival_t90}`
+                              : undefined
+                          }
+                        >
                           {p.arrival_time ?? '—'}
+                          {p.arrival_t10 && p.arrival_t90 && p.arrival_t10 !== p.arrival_t90 && (
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                              [{p.arrival_t10}–{p.arrival_t90}]
+                            </div>
+                          )}
                         </td>
                         <td className="px-4 py-2 font-mono text-slate-600 dark:text-slate-300">
                           {p.end_time ?? '—'}

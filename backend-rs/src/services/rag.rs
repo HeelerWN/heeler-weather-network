@@ -340,6 +340,10 @@ mod tests {
             freezing_fog_pct: None,
             freezing_fog_label: None,
             min_visibility_mi: None,
+            csgd_rainfall: None,
+            min_bridge_temp_f: None,
+            min_road_temp_f: None,
+            bridge_ice_risk_pct: None,
         }
     }
 
@@ -356,6 +360,9 @@ mod tests {
             hail_sig: 0,
             headline: "Quiet".into(),
             arrival_window: None,
+            arrival_t10: None,
+            arrival_t50: None,
+            arrival_t90: None,
             end_window: None,
             spc_category: "NONE".into(),
         }

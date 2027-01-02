@@ -846,7 +846,9 @@ fn synthesize_s3_dual_ai_days_8_14(
 ) -> Option<EnsembleDaysResult> {
     let aifs_snap = crate::services::s3_nwp::get_cached_ecmwf_aifs_ens(cache);
     let aigefs_snap = crate::services::s3_nwp::get_cached_noaa_aigefs_ens(cache);
-    if aifs_snap.is_none() && aigefs_snap.is_none() {
+    let geps_snap = crate::services::s3_nwp::get_cached_eccc_geps_direct(cache);
+    let icon_eps_snap = crate::services::s3_nwp::get_cached_dwd_icon_eps_direct(cache);
+    if aifs_snap.is_none() && aigefs_snap.is_none() && geps_snap.is_none() && icon_eps_snap.is_none() {
         return None;
     }
 
@@ -860,48 +862,87 @@ fn synthesize_s3_dual_ai_days_8_14(
             let date_str = date.format("%Y-%m-%d").to_string();
             let a_row = aifs_snap.as_ref().and_then(|s| s.lookup_day(cid, lat, lon, &date_str));
             let g_row = aigefs_snap.as_ref().and_then(|s| s.lookup_day(cid, lat, lon, &date_str));
-            if a_row.is_none() && g_row.is_none() {
+            let c_row = geps_snap.as_ref().and_then(|s| s.lookup_day(cid, lat, lon, &date_str));
+            let i_row = icon_eps_snap.as_ref().and_then(|s| s.lookup_day(cid, lat, lon, &date_str));
+            if a_row.is_none() && g_row.is_none() && c_row.is_none() && i_row.is_none() {
                 continue;
             }
-            let blend_opt = |av: Option<f64>, gv: Option<f64>| -> Option<f64> {
-                match (av, gv) {
-                    (Some(a), Some(g)) => Some(0.55 * a + 0.45 * g),
-                    (Some(a), None) => Some(a),
-                    (None, Some(g)) => Some(g),
-                    (None, None) => None,
-                }
+            let blend_4 = |av: Option<f64>, gv: Option<f64>, cv: Option<f64>, iv: Option<f64>| -> Option<f64> {
+                let mut num = 0.0_f64;
+                let mut den = 0.0_f64;
+                if let Some(v) = av.filter(|x| x.is_finite()) { num += 0.42 * v; den += 0.42; }
+                if let Some(v) = gv.filter(|x| x.is_finite()) { num += 0.30 * v; den += 0.30; }
+                if let Some(v) = cv.filter(|x| x.is_finite()) { num += 0.14 * v; den += 0.14; }
+                if let Some(v) = iv.filter(|x| x.is_finite()) { num += 0.14 * v; den += 0.14; }
+                (den > 0.0).then(|| num / den)
             };
-            let Some(hp50_f) = blend_opt(a_row.and_then(|r| r.high_p50_f), g_row.and_then(|r| r.high_p50_f)) else {
+            let Some(hp50_f) = blend_4(
+                a_row.and_then(|r| r.high_p50_f),
+                g_row.and_then(|r| r.high_p50_f),
+                c_row.and_then(|r| r.high_p50_f),
+                i_row.and_then(|r| r.high_p50_f),
+            ) else {
                 continue;
             };
             let hp50 = hp50_f.round() as i32;
-            let hp10 = (blend_opt(a_row.and_then(|r| r.high_p10_f), g_row.and_then(|r| r.high_p10_f))
-                .unwrap_or(hp50_f - 6.0)
-                .round() as i32)
+            let hp10 = (blend_4(
+                a_row.and_then(|r| r.high_p10_f),
+                g_row.and_then(|r| r.high_p10_f),
+                c_row.and_then(|r| r.high_p10_f),
+                i_row.and_then(|r| r.high_p10_f),
+            )
+            .unwrap_or(hp50_f - 6.0)
+            .round() as i32)
                 .min(hp50);
-            let hp90 = (blend_opt(a_row.and_then(|r| r.high_p90_f), g_row.and_then(|r| r.high_p90_f))
-                .unwrap_or(hp50_f + 6.0)
-                .round() as i32)
+            let hp90 = (blend_4(
+                a_row.and_then(|r| r.high_p90_f),
+                g_row.and_then(|r| r.high_p90_f),
+                c_row.and_then(|r| r.high_p90_f),
+                i_row.and_then(|r| r.high_p90_f),
+            )
+            .unwrap_or(hp50_f + 6.0)
+            .round() as i32)
                 .max(hp50);
-            let lp50_f = blend_opt(a_row.and_then(|r| r.low_p50_f), g_row.and_then(|r| r.low_p50_f))
-                .unwrap_or(hp50_f - 18.0);
+            let lp50_f = blend_4(
+                a_row.and_then(|r| r.low_p50_f),
+                g_row.and_then(|r| r.low_p50_f),
+                c_row.and_then(|r| r.low_p50_f),
+                i_row.and_then(|r| r.low_p50_f),
+            )
+            .unwrap_or(hp50_f - 18.0);
             let lp50 = (lp50_f.round() as i32).min(hp50);
-            let lp10 = (blend_opt(a_row.and_then(|r| r.low_p10_f), g_row.and_then(|r| r.low_p10_f))
-                .unwrap_or(lp50_f - 6.0)
-                .round() as i32)
+            let lp10 = (blend_4(
+                a_row.and_then(|r| r.low_p10_f),
+                g_row.and_then(|r| r.low_p10_f),
+                c_row.and_then(|r| r.low_p10_f),
+                i_row.and_then(|r| r.low_p10_f),
+            )
+            .unwrap_or(lp50_f - 6.0)
+            .round() as i32)
                 .min(lp50);
-            let lp90 = (blend_opt(a_row.and_then(|r| r.low_p90_f), g_row.and_then(|r| r.low_p90_f))
-                .unwrap_or(lp50_f + 6.0)
-                .round() as i32)
+            let lp90 = (blend_4(
+                a_row.and_then(|r| r.low_p90_f),
+                g_row.and_then(|r| r.low_p90_f),
+                c_row.and_then(|r| r.low_p90_f),
+                i_row.and_then(|r| r.low_p90_f),
+            )
+            .unwrap_or(lp50_f + 6.0)
+            .round() as i32)
                 .max(lp50);
             let (norm_hi, norm_lo) = arkansas_normal_temps(lat, date);
-            let pop_pct = match (a_row, g_row) {
-                (Some(a), Some(g)) => (0.55 * a.pop_pct as f64 + 0.45 * g.pop_pct as f64).round().clamp(0.0, 90.0) as u8,
-                (Some(a), None) => a.pop_pct.min(90),
-                (None, Some(g)) => g.pop_pct.min(90),
-                _ => 15,
-            };
-            let raw_frz = a_row.map(|a| a.snow_prob_pct).unwrap_or(0);
+            let pop_pct = blend_4(
+                a_row.map(|r| r.pop_pct as f64),
+                g_row.map(|r| r.pop_pct as f64),
+                c_row.map(|r| r.pop_pct as f64),
+                i_row.map(|r| r.pop_pct as f64),
+            )
+            .map(|p| p.round().clamp(0.0, 90.0) as u8)
+            .unwrap_or(15);
+            let raw_frz = a_row
+                .map(|a| a.snow_prob_pct)
+                .unwrap_or(0)
+                .max(c_row.map(|c| c.snow_prob_pct.max(c.ice_prob_pct)).unwrap_or(0))
+                .max(i_row.map(|i| i.snow_prob_pct).unwrap_or(0));
             let frz_pct = if raw_frz == 0 && lp10 <= 32 && pop_pct >= 25 && hp50 <= 44 {
                 10
             } else {
@@ -909,6 +950,7 @@ fn synthesize_s3_dual_ai_days_8_14(
             };
             let euro_h = a_row.and_then(|r| r.high_p50_f).map(|v| v.round() as i32);
             let gefs_h = g_row.and_then(|r| r.high_p50_f).map(|v| v.round() as i32);
+            let cmc_h = c_row.and_then(|r| r.high_p50_f).map(|v| v.round() as i32);
             let spread = (hp90 - hp10).max(2);
             let gap = match (euro_h, gefs_h) {
                 (Some(e), Some(g)) => (e - g).abs(),
@@ -939,7 +981,7 @@ fn synthesize_s3_dual_ai_days_8_14(
                 spread_deg_f: spread,
                 euro_mean_high_f: euro_h,
                 gefs_mean_high_f: gefs_h,
-                cmc_mean_high_f: None,
+                cmc_mean_high_f: cmc_h,
                 agreement: agreement.into(),
                 is_key_system_day: false,
             });
@@ -1012,7 +1054,9 @@ fn synthesize_s3_dual_ai_days_8_14(
     let (t_6_10, p_6_10) = win_verdict(6, 10);
     let (t_8_14, p_8_14) = win_verdict(8, 14);
     let m_cnt = (aifs_snap.as_ref().map(|s| s.member_count).unwrap_or(0)
-        + aigefs_snap.as_ref().map(|s| s.member_count).unwrap_or(0)) as u16;
+        + aigefs_snap.as_ref().map(|s| s.member_count).unwrap_or(0)
+        + geps_snap.as_ref().map(|s| s.member_count).unwrap_or(0)
+        + icon_eps_snap.as_ref().map(|s| s.member_count).unwrap_or(0)) as u16;
     let mut s3_models = Vec::new();
     if let Some(ref a) = aifs_snap {
         s3_models.push(format!("ECMWF AIFS-ENS Direct S3 ({}m)", a.member_count));
@@ -1020,16 +1064,18 @@ fn synthesize_s3_dual_ai_days_8_14(
     if let Some(ref g) = aigefs_snap {
         s3_models.push(format!("NOAA EAGLE AI-GEFS Direct S3 ({}m)", g.member_count));
     }
+    if let Some(ref c) = geps_snap {
+        s3_models.push(format!("ECCC GEPS Direct ({}m)", c.member_count));
+    }
+    if let Some(ref ic) = icon_eps_snap {
+        s3_models.push(format!("DWD ICON-EPS Direct ({}m)", ic.member_count));
+    }
     s3_models.push("NOAA CPC AO/NAO/PNA & 6–14d".into());
-    let src_lbl = match (&aifs_snap, &aigefs_snap) {
-        (Some(a), Some(g)) => format!(
-            "Direct AWS S3 Dual-AI Grand Ensemble ({}m ECMWF AIFS-ENS + {}m NOAA EAGLE AI-GEFS)",
-            a.member_count, g.member_count
-        ),
-        (Some(a), None) => format!("Direct AWS S3 ECMWF AIFS-ENS ({}m)", a.member_count),
-        (None, Some(g)) => format!("Direct AWS S3 NOAA EAGLE AI-GEFS ({}m)", g.member_count),
-        _ => "Direct AWS S3 AI Ensemble".into(),
-    };
+    let src_lbl = format!(
+        "Direct Zero-Quota Multi-Center Grand Ensemble ({}m across {})",
+        m_cnt.max(21),
+        s3_models[..s3_models.len().saturating_sub(1)].join(" + ")
+    );
     Some(EnsembleDaysResult {
         days,
         ozarks,
@@ -1132,16 +1178,71 @@ async fn fetch_arkansas_ensemble_days_8_14(
         parse_ensemble_days_8_14(daily, lat, snow_is_cm)
     };
 
-    let member_count: u16 = loc_entry
+    let mut member_count: u16 = loc_entry
         .get("daily")
         .and_then(|d| d.as_object())
         .map(|o| o.keys().filter(|k| k.starts_with("temperature_2m_max")).count() as u16)
         .unwrap_or(203);
 
-    let (days, _) = parse_entry(&loc_entry, loc.lat)?;
+    let (mut days, _) = parse_entry(&loc_entry, loc.lat)?;
     let (_, ozarks) = parse_entry(&anc_arr[0], 36.06)?;
     let (_, central) = parse_entry(&anc_arr[1], 34.75)?;
     let (_, south) = parse_entry(&anc_arr[2], 33.21)?;
+
+    // Pool direct zero-quota 40-member DWD ICON-EPS (20 km, Days 1–7) and direct full 21/21-member ECCC GEPS (Days 1–15)
+    let icon_eps_direct = crate::services::s3_nwp::get_cached_dwd_icon_eps_direct(cache);
+    let geps_direct = crate::services::s3_nwp::get_cached_eccc_geps_direct(cache);
+    let mut icon_matched_days = 0usize;
+    if let Some(ref ic) = icon_eps_direct {
+        for d in &mut days {
+            if let Some(ir) = ic.lookup_day(&loc.id, loc.lat, loc.lon, &d.date) {
+                icon_matched_days += 1;
+                if let Some(ih50) = ir.high_p50_f {
+                    d.high_p50_f = (0.88 * d.high_p50_f as f64 + 0.12 * ih50).round() as i32;
+                }
+                if let Some(ih10) = ir.high_p10_f {
+                    d.high_p10_f = ((0.88 * d.high_p10_f as f64 + 0.12 * ih10).round() as i32).min(d.high_p50_f);
+                }
+                if let Some(ih90) = ir.high_p90_f {
+                    d.high_p90_f = ((0.88 * d.high_p90_f as f64 + 0.12 * ih90).round() as i32).max(d.high_p50_f);
+                }
+                if let Some(il50) = ir.low_p50_f {
+                    d.low_p50_f = ((0.88 * d.low_p50_f as f64 + 0.12 * il50).round() as i32).min(d.high_p50_f);
+                }
+                if let Some(il10) = ir.low_p10_f {
+                    d.low_p10_f = ((0.88 * d.low_p10_f as f64 + 0.12 * il10).round() as i32).min(d.low_p50_f);
+                }
+                if let Some(il90) = ir.low_p90_f {
+                    d.low_p90_f = ((0.88 * d.low_p90_f as f64 + 0.12 * il90).round() as i32).max(d.low_p50_f);
+                }
+                d.precip_prob_pct = ((0.88 * d.precip_prob_pct as f64 + 0.12 * ir.pop_pct as f64).round() as u8).min(95);
+                if ir.snow_prob_pct > d.frozen_member_pct {
+                    d.frozen_member_pct = ((0.85 * d.frozen_member_pct as f64 + 0.15 * ir.snow_prob_pct as f64).round() as u8).min(90);
+                }
+                d.spread_deg_f = (d.high_p90_f - d.high_p10_f).max(2);
+                d.temp_anomaly_f = d.high_p50_f - d.normal_high_f;
+            }
+        }
+    }
+    let has_icon_eps = icon_matched_days >= 1;
+    if has_icon_eps {
+        if let Some(ref ic) = icon_eps_direct {
+            member_count = member_count.saturating_add(ic.member_count as u16);
+        }
+    }
+    if let Some(ref gp) = geps_direct {
+        for d in &mut days {
+            if let Some(gr) = gp.lookup_day(&loc.id, loc.lat, loc.lon, &d.date) {
+                if d.cmc_mean_high_f.is_none() {
+                    d.cmc_mean_high_f = gr.high_p50_f.map(|v| v.round() as i32);
+                }
+                let geps_wint = gr.snow_prob_pct.max(gr.ice_prob_pct);
+                if geps_wint > d.frozen_member_pct {
+                    d.frozen_member_pct = ((0.75 * d.frozen_member_pct as f64 + 0.25 * geps_wint as f64).round() as u8).min(90);
+                }
+            }
+        }
+    }
 
     let loc_daily = loc_entry
         .get("daily")
@@ -1150,16 +1251,39 @@ async fn fetch_arkansas_ensemble_days_8_14(
     let (t_6_10, p_6_10) = compute_ensemble_window_verdicts(loc_daily, loc.lat, 6, 10);
     let (t_8_14, p_8_14) = compute_ensemble_window_verdicts(loc_daily, loc.lat, 8, 14);
 
+    let mut models_used_vec = vec![
+        "ECMWF IFS (51m)".into(),
+        "ECMWF AIFS (51m)".into(),
+        "NOAA GEFS (31m)".into(),
+        "NOAA AI-GEFS (31m)".into(),
+        "Canadian ECCC GEPS (21m)".into(),
+        "UKMO ENS (18m)".into(),
+    ];
+    if has_icon_eps {
+        models_used_vec.insert(4, "DWD ICON-EPS Direct (40m)".into());
+    }
+    models_used_vec.push("NOAA GFS 500mb".into());
+    models_used_vec.push("NOAA CPC AO/NAO/PNA & 6–14d".into());
+
+    let ens_source_lbl = if has_icon_eps {
+        format!(
+            "{}-Member 5-Center Dual-AI Grand Ensemble (Euro IFS 51 + Euro AIFS 51 + DWD ICON-EPS 40 [Days 1–7] + NOAA GEFS 31 + NOAA AI-GEFS 31 + ECCC GEPS 21 + UKMO 18; 203m Days 8–14)",
+            member_count
+        )
+    } else {
+        format!(
+            "{}-Member 4-Center Dual-AI Grand Ensemble (Euro IFS 51 + Euro AIFS 51 + NOAA GEFS 31 + NOAA AI-GEFS 31 + Canadian CMC 21 + UKMO 18)",
+            member_count
+        )
+    };
+
     Ok(EnsembleDaysResult {
         days,
         ozarks,
         central,
         south,
         member_count,
-        ens_source: format!(
-            "{}-Member 4-Center Dual-AI Grand Ensemble (Euro IFS 51 + Euro AIFS 51 + NOAA GEFS 31 + NOAA AI-GEFS 31 + Canadian CMC 21 + UKMO 18)",
-            member_count
-        ),
+        ens_source: ens_source_lbl,
         verdicts: HeelerWindowVerdicts {
             t_6_10,
             p_6_10,
@@ -1167,16 +1291,7 @@ async fn fetch_arkansas_ensemble_days_8_14(
             p_8_14,
         },
         is_s3_failover: false,
-        models_used: vec![
-            "ECMWF IFS (51m)".into(),
-            "ECMWF AIFS (51m)".into(),
-            "NOAA GEFS (31m)".into(),
-            "NOAA AI-GEFS (31m)".into(),
-            "Canadian CMC GEPS (21m)".into(),
-            "UKMO ENS (18m)".into(),
-            "NOAA GFS 500mb".into(),
-            "NOAA CPC AO/NAO/PNA & 6–14d".into(),
-        ],
+        models_used: models_used_vec,
     })
 }
 
@@ -3911,6 +4026,8 @@ pub async fn build_long_range_outlook(
     // Log Days 8-14 consensus forecasts into SQLite verification_forecasts under exact provider tag
     let ver_provider = if is_s3_failover {
         "heeler_long_range_s3_dual_ai"
+    } else if ensemble_member_count >= 230 {
+        "heeler_long_range_243m"
     } else {
         "heeler_long_range_203m"
     };
@@ -4208,7 +4325,7 @@ pub async fn build_long_range_outlook(
                     ai_model: Some(model_name),
                     fallback_reason: if is_s3_failover {
                         Some(format!(
-                            "Primary 203-member Open-Meteo ensemble rate-limited — serving zero-quota {} with official NOAA CPC guidance.",
+                            "Primary 243-member ensemble rate-limited — serving zero-quota {} with official NOAA CPC guidance.",
                             ens_source
                         ))
                     } else {
@@ -4222,9 +4339,10 @@ pub async fn build_long_range_outlook(
             let ens_desc = if is_s3_failover {
                 format!("{} & NOAA CPC guidance active.", ens_source)
             } else {
+                let centers_n = if ensemble_member_count > 203 { 5 } else { 4 };
                 format!(
-                    "pure {}-member 4-center Dual-AI ensemble & NOAA guidance active.",
-                    ensemble_member_count
+                    "pure {}-member {}-center Dual-AI ensemble & NOAA guidance active.",
+                    ensemble_member_count, centers_n
                 )
             };
             (

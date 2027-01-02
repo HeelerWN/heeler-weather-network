@@ -1643,12 +1643,102 @@ export function App() {
     };
   }, [desktopServerReady, activeTab, tabVisible, resumeTick, tabRetryNonce]);
 
+  const formatHubSlugLabel = (slug: string): string => {
+    const m = slug.trim().toLowerCase().match(/^([a-z0-9-]+)-([a-z]{2})$/);
+    if (!m) return slug;
+    const city = m[1]
+      .split('-')
+      .map((w) => (w === 'mcalester' ? 'McAlester' : w.charAt(0).toUpperCase() + w.slice(1)))
+      .join(' ');
+    return `${city}, ${m[2].toUpperCase()}`;
+  };
+
   const currentLocObj = locations.find((l) => l.id === selectedLoc);
   const locationLabel = homeData
     ? `${homeData.location.name}, ${homeData.location.state}`
     : currentLocObj
     ? `${currentLocObj.name}, ${currentLocObj.state}`
     : 'Beebe, AR';
+
+  const customCoordsMatchesHome = Boolean(
+    customCoords &&
+      homeData &&
+      Math.abs(homeData.location.lat - customCoords.lat) < 0.002 &&
+      Math.abs(homeData.location.lon - customCoords.lon) < 0.002
+  );
+
+  const requestedLocationLabel = (() => {
+    if (geoInitPending) return 'your area';
+    if (slugInitPending) {
+      if (initialWeatherSlugRef.current) return formatHubSlugLabel(initialWeatherSlugRef.current);
+      if (initialCountySlugRef.current) {
+        const countyTitle = initialCountySlugRef.current
+          .split('-')
+          .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+          .join(' ');
+        return `${countyTitle} County, AR`;
+      }
+    }
+    if (customCoords) {
+      if (customCoords.label) {
+        const st = customCoords.state?.trim().toUpperCase();
+        if (st && !customCoords.label.toLowerCase().endsWith(`, ${st.toLowerCase()}`)) {
+          return `${customCoords.label}, ${st}`;
+        }
+        return customCoords.label;
+      }
+      if (customCoordsMatchesHome && homeData) {
+        return `${homeData.location.name}, ${homeData.location.state}`;
+      }
+      return 'selected location';
+    }
+    if (currentLocObj) {
+      return `${currentLocObj.name}, ${currentLocObj.state}`;
+    }
+    if (homeData && homeData.location.id === selectedLoc) {
+      return `${homeData.location.name}, ${homeData.location.state}`;
+    }
+    if (selectedLoc) {
+      return formatHubSlugLabel(selectedLoc);
+    }
+    return 'Beebe, AR';
+  })();
+
+  const searchPendingNamed =
+    homeLoading &&
+    !geoInitPending &&
+    !slugInitPending &&
+    requestedLocationLabel !== 'selected location';
+  const searchActiveName = searchPendingNamed
+    ? customCoords
+      ? customCoords.label
+      : currentLocObj?.name
+    : homeData?.location.name ?? currentLocObj?.name;
+  const searchActiveState = searchPendingNamed
+    ? customCoords
+      ? customCoords.state
+      : currentLocObj?.state
+    : homeData?.location.state ?? currentLocObj?.state;
+  const searchActiveCounty = searchPendingNamed
+    ? customCoords
+      ? customCoords.county
+      : currentLocObj?.county
+    : homeData?.location.county ?? currentLocObj?.county;
+  const searchActiveLat = searchPendingNamed
+    ? customCoords
+      ? customCoords.lat
+      : currentLocObj?.lat
+    : homeData?.location.lat ?? currentLocObj?.lat;
+  const searchActiveLon = searchPendingNamed
+    ? customCoords
+      ? customCoords.lon
+      : currentLocObj?.lon
+    : homeData?.location.lon ?? currentLocObj?.lon;
+  const searchBaseLabel = searchPendingNamed ? requestedLocationLabel : locationLabel;
+  const searchActiveLabel = searchActiveCounty
+    ? `${searchBaseLabel} (${searchActiveCounty} ${searchActiveState?.toUpperCase() === 'LA' ? 'Parish' : 'Co.'})`
+    : searchBaseLabel;
+
   const activeMapPin = homeData
     ? {
         lat: homeData.location.lat,
@@ -1900,16 +1990,12 @@ export function App() {
 
             <div className={isPhone ? 'flex-1 min-w-0' : ''}>
               <LocationSearch
-                activeLabel={
-                  homeData?.location.county
-                    ? `${locationLabel} (${homeData.location.county} ${homeData.location.state?.toUpperCase() === 'LA' ? 'Parish' : 'Co.'})`
-                    : locationLabel
-                }
-                activeLat={homeData?.location.lat ?? currentLocObj?.lat}
-                activeLon={homeData?.location.lon ?? currentLocObj?.lon}
-                activeName={homeData?.location.name ?? currentLocObj?.name}
-                activeState={homeData?.location.state ?? currentLocObj?.state}
-                activeCounty={homeData?.location.county ?? currentLocObj?.county}
+                activeLabel={searchActiveLabel}
+                activeLat={searchActiveLat}
+                activeLon={searchActiveLon}
+                activeName={searchActiveName}
+                activeState={searchActiveState}
+                activeCounty={searchActiveCounty}
                 activeHubId={!customCoords ? selectedLoc : undefined}
                 hasSavedLocation={hasSavedLocation}
                 isPhone={isPhone}
@@ -2346,7 +2432,7 @@ export function App() {
             {homeLoading && !homeData ? (
               <ForecastLoadingCard
                 accent="sky"
-                title={`Preparing local forecast for ${locationLabel}...`}
+                title={`Preparing local forecast for ${requestedLocationLabel}...`}
                 detail="Combining 10 major weather models, live Arkansas weather stations, and your plain-English briefing..."
               />
             ) : homeError && !homeData ? (
@@ -2359,7 +2445,7 @@ export function App() {
                   {homeLoading && (
                     <ForecastUpdatingBanner
                       accent="sky"
-                      message={`Updating forecast for ${locationLabel}...`}
+                      message={`Updating forecast for ${requestedLocationLabel}...`}
                       detail="Loading live local station readings & multi-model forecast..."
                     />
                   )}

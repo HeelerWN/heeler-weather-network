@@ -475,6 +475,7 @@ pub async fn render_level2_sweep(
     tilt: u8,
     scan_key: Option<&str>,
     frz_km: Option<f64>,
+    tw_m10_km: Option<f64>,
 ) -> Result<Value> {
     let site_v = validate_site(site)?;
     let prod_v = validate_product(product)?;
@@ -509,6 +510,9 @@ pub async fn render_level2_sweep(
     }
     if let Some(fk) = frz_km.filter(|v| v.is_finite() && *v >= 0.0 && *v <= 8.0) {
         cmd.arg("--frz-km").arg(format!("{:.2}", fk));
+    }
+    if let Some(mk) = tw_m10_km.filter(|v| v.is_finite() && *v >= 0.5 && *v <= 12.0) {
+        cmd.arg("--tw-m10-km").arg(format!("{:.2}", mk));
     }
 
     let output = tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output())

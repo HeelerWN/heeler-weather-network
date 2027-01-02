@@ -159,6 +159,235 @@ pub struct MlMosMetrics {
     pub base_winter_ice_brier: f64,
     #[serde(default)]
     pub ml_winter_ice_brier: f64,
+    #[serde(default)]
+    pub csgd_brier_01: f64,
+    #[serde(default)]
+    pub csgd_brier_10: f64,
+    #[serde(default)]
+    pub csgd_brier_25: f64,
+    #[serde(default)]
+    pub csgd_brier_50: f64,
+    #[serde(default)]
+    pub heur_brier_50: f64,
+    #[serde(default)]
+    pub csgd_brier_100: f64,
+    #[serde(default)]
+    pub heur_brier_100: f64,
+    #[serde(default)]
+    pub csgd_brier_200: f64,
+    #[serde(default)]
+    pub csgd_crps_in: f64,
+}
+
+/// Scheuerer & Hamill (2015 MWR) + Hewson & Pillosu (2021 `ecPoint`) Censored Shifted Gamma
+/// Distribution (`CSGD`) sub-grid probabilistic 24h rainfall post-processor.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct CsgdModel {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    use_for_pop01: bool,
+    #[serde(default = "default_mu_clim")]
+    mu_clim_in: f64,
+    #[serde(default)]
+    theta: Vec<f64>,
+    #[serde(default)]
+    pop01_residual_trees: Vec<TreeNode>,
+}
+
+fn default_mu_clim() -> f64 {
+    0.42
+}
+
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, Deserialize)]
+pub struct CsgdExceedance {
+    pub p_01_pct: u8,
+    pub p_10_pct: u8,
+    pub p_25_pct: u8,
+    pub p_50_pct: u8,
+    pub p_100_pct: u8,
+    pub p_200_pct: u8,
+    pub q50_in: f64,
+    pub q90_in: f64,
+}
+
+/// Lanczos 9-term `ln(Gamma(z))` for `z > 0` (accurate to `< 2e-15`).
+fn ln_gamma_lanczos(z: f64) -> f64 {
+    const COEFFS: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    let zm1 = z - 1.0;
+    let mut x = COEFFS[0];
+    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
+        x += c / (zm1 + i as f64);
+    }
+    let t = zm1 + 7.5;
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (zm1 + 0.5) * t.ln() - t + x.ln()
+}
+
+/// Regularized lower incomplete gamma function `P(a, x) = gammainc(a, x)` (`a > 0, x >= 0`),
+/// matching `scipy.special.gammainc` to `< 1e-11` via series (`x < a + 1`) & Lentz CF (`x >= a + 1`).
+pub fn regularized_gamma_p(a: f64, x: f64) -> f64 {
+    if !a.is_finite() || !x.is_finite() || a <= 0.0 || x <= 0.0 {
+        return 0.0;
+    }
+    let gln = ln_gamma_lanczos(a);
+    let log_pref = -x + a * x.ln() - gln;
+    if log_pref < -700.0 {
+        return if x < a + 1.0 { 0.0 } else { 1.0 };
+    }
+    if x < a + 1.0 {
+        let mut ap = a;
+        let mut sum = 1.0 / a;
+        let mut del = sum;
+        for _ in 0..160 {
+            ap += 1.0;
+            del *= x / ap;
+            sum += del;
+            if del.abs() < sum.abs() * 1e-13 {
+                break;
+            }
+        }
+        (sum * log_pref.exp()).clamp(0.0, 1.0)
+    } else {
+        let fpmin = 1e-300_f64;
+        let mut b = x + 1.0 - a;
+        let mut c = 1.0 / fpmin;
+        let mut d = 1.0 / b.max(fpmin);
+        let mut h = d;
+        for i in 1..=160 {
+            let an = -(i as f64) * (i as f64 - a);
+            b += 2.0;
+            d = an * d + b;
+            if d.abs() < fpmin {
+                d = fpmin;
+            }
+            c = b + an / c;
+            if c.abs() < fpmin {
+                c = fpmin;
+            }
+            d = 1.0 / d;
+            let del = d * c;
+            h *= del;
+            if (del - 1.0).abs() < 1e-13 {
+                break;
+            }
+        }
+        let q = (h * log_pref.exp()).clamp(0.0, 1.0);
+        (1.0 - q).clamp(0.0, 1.0)
+    }
+}
+
+impl CsgdModel {
+    fn params_for_input(&self, inp: &MlMosInput) -> Option<(f64, f64, f64)> {
+        if !self.enabled || self.theta.len() < 19 {
+            return None;
+        }
+        let pop = (inp.det_pop_pct / 100.0).clamp(0.005, 0.995);
+        let qpf = inp.ens_precip_in.clamp(0.0, 15.0);
+        let logit_p = (pop / (1.0 - pop)).ln();
+        let log_q = (qpf / 0.12).ln_1p();
+        let sqrt_q = qpf.sqrt();
+        let dew_n = (inp.dewpoint_mean_f - 55.0) / 20.0;
+        let rh_n = (inp.rh_mean_pct - 65.0) / 25.0;
+        let diurn_n = ((inp.ens_high_f - inp.ens_low_f) / 20.0).clamp(0.0, 2.5);
+        let cld_n = (inp.cloud_cover_pct - 50.0) / 50.0;
+        let cos_d = (2.0 * std::f64::consts::PI * (inp.day_of_year as f64 / 365.25)).cos();
+        let conv_i = ((-cos_d + 1.0) * 0.5 * (dew_n + 0.5).max(0.0) * diurn_n).clamp(0.0, 3.0);
+
+        let th = &self.theta;
+        let softplus = |v: f64| -> f64 {
+            if v > 25.0 {
+                v
+            } else {
+                v.clamp(-30.0, 25.0).exp().ln_1p()
+            }
+        };
+
+        let lin_mu = th[0]
+            + th[1] * logit_p
+            + th[2] * log_q
+            + th[3] * sqrt_q
+            + th[4] * qpf
+            + th[5] * rh_n
+            + th[6] * dew_n;
+        let mu = (self.mu_clim_in * (softplus(lin_mu) / std::f64::consts::LN_2)).clamp(1e-4, 25.0);
+
+        let gamma_p = 0.35 + 0.55 / (1.0 + (-th[7].clamp(-8.0, 8.0)).exp());
+        let log_sig = (th[8] + th[9] * pop + th[10] * log_q + th[11] * conv_i + th[12] * cos_d)
+            .clamp(-4.0, 3.0);
+        let sigma = (mu.powf(gamma_p) * log_sig.exp()).clamp(5e-4, 25.0);
+
+        let lin_sh =
+            th[13] + th[14] * logit_p + th[15] * pop + th[16] * log_q + th[17] * cld_n + th[18] * conv_i;
+        let shift = -(mu * softplus(lin_sh)).clamp(0.0, 15.0);
+        Some((mu, sigma, shift))
+    }
+
+    fn eval(&self, inp: &MlMosInput, x_pop: &[f64]) -> Option<CsgdExceedance> {
+        let (mu, sigma, shift) = self.params_for_input(inp)?;
+        let k = ((mu / sigma).powi(2)).clamp(0.02, 250.0);
+        let sc = ((sigma * sigma) / mu).clamp(1e-5, 25.0);
+
+        let exc = |tau: f64| -> f64 {
+            let x = ((tau - shift).max(0.0)) / sc;
+            (1.0 - regularized_gamma_p(k, x)).clamp(0.0, 1.0)
+        };
+
+        let mut p01 = exc(0.01);
+        if !self.pop01_residual_trees.is_empty() {
+            let pc = p01.clamp(0.005, 0.995);
+            let z0 = (pc / (1.0 - pc)).ln();
+            let res: f64 = self.pop01_residual_trees.iter().map(|t| t.eval(x_pop)).sum();
+            p01 = 1.0 / (1.0 + (-(z0 + res).clamp(-20.0, 20.0)).exp());
+        }
+        let p10 = exc(0.10).min(p01);
+        let p25 = exc(0.25).min(p10);
+        let p50 = exc(0.50).min(p25);
+        let p100 = exc(1.00).min(p50);
+        let p200 = exc(2.00).min(p100);
+
+        let cdf_zero = regularized_gamma_p(k, (-shift).max(0.0) / sc);
+        let solve_quantile = |u: f64| -> f64 {
+            if cdf_zero >= u {
+                return 0.0;
+            }
+            let mut lo = 0.0_f64;
+            let mut hi = (mu + 12.0 * sigma).clamp(0.25, 25.0);
+            while regularized_gamma_p(k, ((hi - shift).max(0.0)) / sc) < u && hi < 25.0 {
+                hi = (hi * 1.8).min(25.0);
+            }
+            for _ in 0..30 {
+                let mid = 0.5 * (lo + hi);
+                if regularized_gamma_p(k, ((mid - shift).max(0.0)) / sc) < u {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            ((0.5 * (lo + hi)) * 100.0).round() / 100.0
+        };
+
+        let to_pct = |p: f64| -> u8 { (p * 100.0).round().clamp(0.0, 99.0) as u8 };
+        Some(CsgdExceedance {
+            p_01_pct: to_pct(p01),
+            p_10_pct: to_pct(p10),
+            p_25_pct: to_pct(p25),
+            p_50_pct: to_pct(p50),
+            p_100_pct: to_pct(p100),
+            p_200_pct: to_pct(p200),
+            q50_in: solve_quantile(0.50),
+            q90_in: solve_quantile(0.90),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -292,6 +521,8 @@ struct MlMosArtifact {
     winter_frozen_prob_model: ProbModel,
     #[serde(default)]
     winter_ice_prob_model: ProbModel,
+    #[serde(default)]
+    csgd_model: CsgdModel,
 }
 
 #[derive(Debug)]
@@ -354,6 +585,8 @@ pub struct MlMosAdjustment {
     pub high_hi_tail_f: Option<f64>,
     pub low_lo_tail_f: Option<f64>,
     pub low_hi_tail_f: Option<f64>,
+    /// Scheuerer & Hamill (2015) CSGD sub-grid 24h rainfall exceedance probabilities & quantiles.
+    pub csgd: Option<CsgdExceedance>,
 }
 
 /// Exact 26-feature hourly input mirrored 1-to-1 with `training/scripts/train_ml_mos_v3.py`.
@@ -568,6 +801,7 @@ impl MlMosEngine {
                 a.high_bias_model.enabled
                     || a.low_bias_model.enabled
                     || a.wet_prob_model.enabled
+                    || a.csgd_model.enabled
                     || a.hourly_temp_bias_model.enabled
                     || a.hourly_dewpoint_bias_model.enabled
                     || a.hourly_gust_bias_model.enabled
@@ -590,6 +824,9 @@ impl MlMosEngine {
 
     pub fn model_badge(&self) -> String {
         match self.current_artifact().as_deref() {
+            Some(a) if a.version >= 8 && a.csgd_model.enabled => {
+                format!("Arkansas ML-MOS v{} (CSGD Sub-Grid Rain + Mondrian CQR-r + PID)", a.version)
+            }
             Some(a) if a.version >= 5 && self.has_hourly_models() => {
                 format!("Arkansas ML-MOS v{} (Seasonal Mondrian CQR-r + Conformal PID)", a.version)
             }
@@ -747,35 +984,39 @@ impl MlMosEngine {
             aci_lo_scale,
         );
 
-        let calibrated_pop_pct = if art.wet_prob_model.enabled {
-            let p_clip = (inp.det_pop_pct / 100.0).clamp(0.015, 0.985);
-            let logit_pop = (p_clip / (1.0 - p_clip)).ln();
-            let log_qpf = (inp.ens_precip_in.max(0.0) * 10.0).ln_1p();
-            let rh_x_pop = inp.rh_mean_pct * (inp.det_pop_pct.clamp(0.0, 100.0) / 100.0);
-            let x_pop = [
-                inp.det_pop_pct,
-                inp.ens_precip_in,
-                inp.ens_high_f,
-                inp.ens_low_f,
-                diurnal,
-                inp.dewpoint_mean_f,
-                inp.rh_mean_pct,
-                inp.wind_mean_mph,
-                inp.cloud_cover_pct,
-                sin_doy,
-                cos_doy,
-                inp.lat,
-                inp.lon,
-                elev_ft,
-                logit_pop,
-                log_qpf,
-                rh_x_pop,
-            ];
+        let p_clip = (inp.det_pop_pct / 100.0).clamp(0.015, 0.985);
+        let logit_pop = (p_clip / (1.0 - p_clip)).ln();
+        let log_qpf = (inp.ens_precip_in.max(0.0) * 10.0).ln_1p();
+        let rh_x_pop = inp.rh_mean_pct * (inp.det_pop_pct.clamp(0.0, 100.0) / 100.0);
+        let x_pop = [
+            inp.det_pop_pct,
+            inp.ens_precip_in,
+            inp.ens_high_f,
+            inp.ens_low_f,
+            diurnal,
+            inp.dewpoint_mean_f,
+            inp.rh_mean_pct,
+            inp.wind_mean_mph,
+            inp.cloud_cover_pct,
+            sin_doy,
+            cos_doy,
+            inp.lat,
+            inp.lon,
+            elev_ft,
+            logit_pop,
+            log_qpf,
+            rh_x_pop,
+        ];
+
+        let csgd = art.csgd_model.eval(inp, &x_pop);
+        let calibrated_pop_pct = if art.csgd_model.enabled && art.csgd_model.use_for_pop01 {
+            csgd.map(|c| c.p_01_pct as f64)
+        } else if art.wet_prob_model.enabled {
             art.wet_prob_model
                 .eval_prob(&x_pop)
                 .map(|p| (p * 100.0).clamp(0.0, 100.0))
         } else {
-            None
+            csgd.map(|c| c.p_01_pct as f64)
         };
 
         MlMosAdjustment {
@@ -788,6 +1029,7 @@ impl MlMosEngine {
             high_hi_tail_f,
             low_lo_tail_f,
             low_hi_tail_f,
+            csgd,
         }
     }
 

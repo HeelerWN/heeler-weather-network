@@ -484,13 +484,243 @@ def discover_tilts_for_field(np, radar, field_name: str) -> list[dict]:
     ]
 
 
-def compute_volumetric_zdr_column(np, radar, base_sw: int, frz_km: float):
+def compute_qvp_and_melting_layer(np, radar, site: str, scan_time: str, frz_km: float, shm_root: Path) -> dict:
     """
-    Zero-download 3D ZDR Column Depth (km above 0°C freezing level; Snyder et al. 2015).
-    Scans ALL elevation tilts of the already-downloaded NEXRAD Level II volume, identifies
-    lofted supercooled raindrops (ZDR >= 1.0 dB, Z >= 30 dBZ, CC >= 0.78) using 4/3 Earth-radius
-    beam height geometry, and projects maximum depth above freezing onto the lowest sweep grid.
+    Quasi-Vertical Profile (QVP) & Bright-Band Melting-Layer Descent Tracker (Ryzhkov et al. 2016 JTECH).
+    Computes 360° azimuthal-median vertical profiles of Z (dBZ), ZDR (dB), and CC (rho_hv) from high-elevation
+    dual-pol surveillance sweeps (preferring 6°-20° within 5-75 km range, falling back to 2.4°-6° on shallow VCPs),
+    detects the stratiform/mixed-phase melting layer (colocated CC dip + Z/ZDR bright-band peak), and tracks
+    real-time melting-layer descent rate (m/hr & ft/hr) across rolling site history.
     """
+    site_alt_km = float(radar.altitude["data"][0]) / 1000.0 if hasattr(radar, "altitude") else 0.15
+    empty_res = {
+        "available": False,
+        "heights_km": [],
+        "z_dbz": [],
+        "zdr_db": [],
+        "cc": [],
+        "bright_band_detected": False,
+        "bright_band_km": None,
+        "bright_band_agl_ft": None,
+        "bright_band_cc_min": None,
+        "bright_band_z_max_dbz": None,
+        "descent_rate_m_hr": None,
+        "descent_rate_ft_hr": None,
+        "rapid_collapse": False,
+        "elev_used_deg": None,
+    }
+    if "reflectivity" not in radar.fields or "cross_correlation_ratio" not in radar.fields:
+        return empty_res
+
+    rng_km = np.asarray(radar.range["data"], dtype=np.float32) / np.float32(1000.0)
+    re_eff_km = 8495.0
+    has_zdr = "differential_reflectivity" in radar.fields
+
+    # Select candidate dual-pol surveillance sweeps (prefer 6.0°-20.0° for compact <25 km QVP cone; fallback 2.2°-6.0°)
+    cand_sweeps: list[tuple[int, int, float]] = []
+    for sw in range(radar.nsweeps):
+        elev_deg = float(radar.fixed_angle["data"][sw])
+        if elev_deg < 2.2 or elev_deg > 21.0:
+            continue
+        sl = radar.get_slice(sw)
+        z_r = radar.fields["reflectivity"]["data"][sl]
+        c_r = radar.fields["cross_correlation_ratio"]["data"][sl]
+        z_a = z_r.filled(np.nan) if np.ma.isMaskedArray(z_r) else np.asarray(z_r, dtype=np.float32)
+        c_a = c_r.filled(np.nan) if np.ma.isMaskedArray(c_r) else np.asarray(c_r, dtype=np.float32)
+        if z_a.shape != c_a.shape:
+            continue
+        valid_gates = int(np.sum(np.isfinite(z_a) & np.isfinite(c_a) & (z_a >= 5.0)))
+        if valid_gates < 180:
+            continue
+        tier = 0 if elev_deg >= 6.0 else 1
+        cand_sweeps.append((tier, -valid_gates, elev_deg, sw))
+
+    if not cand_sweeps:
+        return empty_res
+
+    cand_sweeps.sort()
+    # Combine up to 3 top distinct-elevation sweeps onto uniform 100 m vertical bins (0.20 .. 8.00 km MSL)
+    h_bins = np.round(np.arange(0.20, 8.05, 0.10), 2)
+    n_bins = len(h_bins)
+    bin_z: list[list[float]] = [[] for _ in range(n_bins)]
+    bin_zdr: list[list[float]] = [[] for _ in range(n_bins)]
+    bin_cc: list[list[float]] = [[] for _ in range(n_bins)]
+    used_elevs: list[float] = []
+
+    for _tier, _neg_v, elev_deg, sw in cand_sweeps:
+        if any(abs(elev_deg - ue) < 0.8 for ue in used_elevs):
+            continue
+        used_elevs.append(round(elev_deg, 1))
+        sl = radar.get_slice(sw)
+        z_r = radar.fields["reflectivity"]["data"][sl]
+        c_r = radar.fields["cross_correlation_ratio"]["data"][sl]
+        z_a = (z_r.filled(np.nan) if np.ma.isMaskedArray(z_r) else np.asarray(z_r)).astype(np.float32)
+        c_a = (c_r.filled(np.nan) if np.ma.isMaskedArray(c_r) else np.asarray(c_r)).astype(np.float32)
+        zdr_a = None
+        if has_zdr:
+            zd_r = radar.fields["differential_reflectivity"]["data"][sl]
+            zd_tmp = (zd_r.filled(np.nan) if np.ma.isMaskedArray(zd_r) else np.asarray(zd_r)).astype(np.float32)
+            if zd_tmp.shape == z_a.shape:
+                zdr_a = zd_tmp
+
+        sin_e = math.sin(math.radians(elev_deg))
+        h_gate = np.sqrt(rng_km * rng_km + re_eff_km * re_eff_km + 2.0 * rng_km * re_eff_km * sin_e) - re_eff_km + site_alt_km
+        max_rng = 85.0 if elev_deg >= 6.0 else 115.0
+        gate_idxs = np.nonzero((rng_km >= 4.0) & (rng_km <= max_rng) & (h_gate >= 0.20) & (h_gate <= 8.00))[0]
+        min_az_valid = max(36, int(0.18 * z_a.shape[0]))
+        for gi in gate_idxs:
+            bi = int(round((float(h_gate[gi]) - 0.20) / 0.10))
+            if bi < 0 or bi >= n_bins:
+                continue
+            z_col = z_a[:, gi]
+            c_col = c_a[:, gi]
+            met = np.isfinite(z_col) & np.isfinite(c_col) & (z_col >= 5.0) & (c_col >= 0.60) & (c_col <= 1.05)
+            if int(np.sum(met)) < min_az_valid:
+                continue
+            bin_z[bi].append(float(np.median(z_col[met])))
+            bin_cc[bi].append(float(np.median(np.clip(c_col[met], 0.0, 1.0))))
+            if zdr_a is not None:
+                zd_col = zdr_a[:, gi]
+                zd_ok = met & np.isfinite(zd_col)
+                if int(np.sum(zd_ok)) >= min_az_valid:
+                    bin_zdr[bi].append(float(np.median(zd_col[zd_ok])))
+        if len(used_elevs) >= 3:
+            break
+
+    q_h: list[float] = []
+    q_z: list[float] = []
+    q_zdr: list[float | None] = []
+    q_cc: list[float] = []
+    for bi in range(n_bins):
+        if not bin_z[bi] or not bin_cc[bi]:
+            continue
+        q_h.append(round(float(h_bins[bi]), 2))
+        q_z.append(round(float(np.median(bin_z[bi])), 2))
+        q_cc.append(round(float(np.median(bin_cc[bi])), 4))
+        q_zdr.append(round(float(np.median(bin_zdr[bi])), 2) if bin_zdr[bi] else None)
+
+    if len(q_h) < 5:
+        return empty_res
+
+    # Bright-band detection within plausible thermodynamic window [max(0.25, frz_km - 1.5), frz_km + 1.0]
+    bb_lo = max(0.25, frz_km - 1.5)
+    bb_hi = max(bb_lo + 0.6, frz_km + 1.0)
+    h_arr = np.array(q_h, dtype=np.float64)
+    z_arr = np.array(q_z, dtype=np.float64)
+    cc_arr = np.array(q_cc, dtype=np.float64)
+    win_idx = np.nonzero((h_arr >= bb_lo) & (h_arr <= bb_hi) & (z_arr >= 15.0))[0]
+
+    bb_detected = False
+    bb_km: float | None = None
+    bb_agl_ft: int | None = None
+    bb_cc_min: float | None = None
+    bb_z_max: float | None = None
+
+    if len(win_idx) >= 3:
+        best_i = int(win_idx[int(np.argmin(cc_arr[win_idx]))])
+        c_min = float(cc_arr[best_i])
+        # Compare against pure-rain / pure-ice ambient CC outside ±0.35 km of candidate bright band
+        outside = np.abs(h_arr - h_arr[best_i]) >= 0.35
+        ambient_cc = float(np.percentile(cc_arr[outside], 75)) if int(np.sum(outside)) >= 2 else 0.985
+        near = np.abs(h_arr - h_arr[best_i]) <= 0.30
+        z_peak = float(np.max(z_arr[near]))
+        zdr_vals_near = [q_zdr[k] for k in range(len(q_h)) if near[k] and q_zdr[k] is not None]
+        zdr_peak = max(zdr_vals_near) if zdr_vals_near else 0.8
+        if 0.84 <= c_min <= 0.972 and (ambient_cc - c_min) >= 0.012 and z_peak >= 16.0 and zdr_peak >= 0.45:
+            bb_detected = True
+            bb_km = round(float(h_arr[best_i]), 2)
+            bb_agl_ft = max(0, int(round((bb_km - site_alt_km) * 3280.84)))
+            bb_cc_min = round(c_min, 3)
+            bb_z_max = round(z_peak, 1)
+
+    # Rolling 12-scan QVP bright-band descent history per site (private 0700 shm_root)
+    descent_m_hr: float | None = None
+    descent_ft_hr: int | None = None
+    rapid_collapse = False
+    hist_path = shm_root / f"qvp_{site}_history.json"
+    history_out: list[dict] = []
+    try:
+        prev_hist = json.loads(hist_path.read_text()) if hist_path.exists() else []
+        if not isinstance(prev_hist, list):
+            prev_hist = []
+    except Exception:
+        prev_hist = []
+
+    if bb_detected and bb_km is not None:
+        try:
+            cur_dt = datetime.fromisoformat(scan_time.replace("Z", "+00:00"))
+            cur_ep = cur_dt.timestamp()
+            valid_prev = [
+                e for e in prev_hist
+                if isinstance(e, dict)
+                and isinstance(e.get("ep"), (int, float))
+                and isinstance(e.get("bb_km"), (int, float))
+            ]
+            newest_ep = max([cur_ep] + [float(e["ep"]) for e in valid_prev])
+            cleaned = [
+                e for e in valid_prev
+                if abs(cur_ep - float(e["ep"])) > 1.0 and (newest_ep - float(e["ep"])) <= 10800
+            ]
+            if (newest_ep - cur_ep) <= 10800:
+                cleaned.append({"scan_time": scan_time, "ep": cur_ep, "bb_km": bb_km, "agl_ft": bb_agl_ft})
+            cleaned.sort(key=lambda x: float(x["ep"]))
+            cleaned = cleaned[-16:]
+            _atomic_write_text(hist_path, json.dumps(cleaned, allow_nan=False))
+            past_for_scan = [e for e in cleaned if float(e["ep"]) <= cur_ep + 1.0][-12:]
+            history_out = [{"scan_time": e["scan_time"], "bb_km": e["bb_km"], "agl_ft": e.get("agl_ft")} for e in past_for_scan]
+            # Fit causal linear slope strictly across scans <= current scan_time spanning >= 10 minutes
+            if len(past_for_scan) >= 2 and (float(past_for_scan[-1]["ep"]) - float(past_for_scan[0]["ep"])) >= 600.0:
+                t_hrs = np.array([(float(e["ep"]) - float(past_for_scan[0]["ep"])) / 3600.0 for e in past_for_scan], dtype=np.float64)
+                y_m = np.array([float(e["bb_km"]) * 1000.0 for e in past_for_scan], dtype=np.float64)
+                t_mean = float(np.mean(t_hrs))
+                denom = float(np.sum((t_hrs - t_mean) ** 2))
+                if denom > 1e-5:
+                    slope_m_hr = float(np.sum((t_hrs - t_mean) * (y_m - float(np.mean(y_m)))) / denom)
+                    descent_m_hr = round(slope_m_hr, 0)
+                    descent_ft_hr = int(round(slope_m_hr * 3.28084))
+                    rapid_collapse = slope_m_hr <= -250.0
+        except Exception:
+            pass
+    elif prev_hist:
+        history_out = [{"scan_time": e.get("scan_time"), "bb_km": e.get("bb_km"), "agl_ft": e.get("agl_ft")} for e in prev_hist[-6:] if isinstance(e, dict)]
+
+    return {
+        "available": True,
+        "heights_km": q_h,
+        "z_dbz": q_z,
+        "zdr_db": q_zdr,
+        "cc": q_cc,
+        "bright_band_detected": bb_detected,
+        "bright_band_km": bb_km,
+        "bright_band_agl_ft": bb_agl_ft,
+        "bright_band_cc_min": bb_cc_min,
+        "bright_band_z_max_dbz": bb_z_max,
+        "descent_rate_m_hr": descent_m_hr,
+        "descent_rate_ft_hr": descent_ft_hr,
+        "rapid_collapse": rapid_collapse,
+        "elev_used_deg": used_elevs[0] if used_elevs else None,
+        "history": history_out,
+    }
+
+
+def compute_volumetric_zdr_column(
+    np,
+    radar,
+    base_sw: int,
+    frz_km: float,
+    tw_m10_km: float = -1.0,
+    qvp_bb_km: float | None = None,
+    meta_out: dict | None = None,
+):
+    """
+    Zero-download 3D ZDR Column Depth (km above live 0°C wet-bulb / QVP bright-band top; Snyder et al. 2015; Kuster et al. 2019).
+    Anchors column base to live QVP bright-band top (if active) or 0°C wet-bulb height `frz_km`, tracks supercooled liquid
+    penetration through the 0°C to -10°C wet-bulb hail-growth layer (`tw_m10_km`), suppresses upper anvil crystal noise
+    above `tw_m10_km + 3.5 km`, and projects maximum depth above 0°C onto the lowest sweep grid.
+    """
+    eff_tw0_km = max(0.0, float(qvp_bb_km) + 0.20) if (qvp_bb_km is not None and qvp_bb_km > 0.2) else max(0.0, float(frz_km))
+    eff_tw_m10_km = float(tw_m10_km) if tw_m10_km > eff_tw0_km + 0.3 else (eff_tw0_km + 1.65)
+    frz_km = eff_tw0_km
     sl0 = radar.get_slice(base_sw)
     az0 = np.asarray(radar.azimuth["data"][sl0], dtype=np.float32)
     rng_m = np.asarray(radar.range["data"], dtype=np.float32)
@@ -582,11 +812,18 @@ def compute_volumetric_zdr_column(np, radar, base_sw: int, frz_km: float):
         sin_e = math.sin(math.radians(elev_deg))
         cos_e = max(math.cos(math.radians(elev_deg)), 0.5)
         h_km = (np.sqrt(rng_km * rng_km + re_eff_km * re_eff_km + 2.0 * rng_km * re_eff_km * sin_e) - re_eff_km + site_alt_km).astype(np.float32)
-        # Require >= 0.50 km above 0°C freezing level to eliminate melting-layer bright-band false columns!
-        above_frz = h_km >= (frz_km + 0.50)
+        # Require >= 0.40 km above live 0°C Tw / QVP bright-band top to eliminate melting-layer false columns
+        above_frz = h_km >= (frz_km + 0.40)
         if not np.any(above_frz):
             continue
         hit &= above_frz[None, :]
+        # Upper-tropospheric ice-crystal / anvil suppression above -10°C Tw + 3.5 km unless high-Z/high-CC updraft core
+        high_anvil = h_km > (eff_tw_m10_km + 3.5)
+        if np.any(high_anvil):
+            strong_core = z_arr >= 38.0
+            if has_cc and cc_arr.shape == hit.shape:
+                strong_core &= cc_arr >= 0.91
+            hit &= (~high_anvil[None, :]) | strong_core
         if not np.any(hit):
             continue
 
@@ -636,10 +873,19 @@ def compute_volumetric_zdr_column(np, radar, base_sw: int, frz_km: float):
             tilt_hit_mask[(idx_az + 1) % n_rays0, target_r_idx] = 1
         tilt_hits_sorted += tilt_hit_mask
 
-    # Enforce vertical continuity (Snyder et al. 2015): either confirmed across >= 2 tilts OR rooted near 0°C level
-    # (prevents detached upper-level ice-crystal/anvils >2.5 km above freezing from masquerading as ZDR columns!)
-    vert_ok = (tilt_hits_sorted >= 2) | (min_h_sorted <= np.float32(frz_km + 1.6))
-    depth_sorted = np.where((max_h_sorted > frz_km) & vert_ok, np.clip(max_h_sorted - np.float32(frz_km), 0.0, 5.0), np.nan)
+    # Enforce vertical continuity (Snyder et al. 2015): either confirmed across >= 2 tilts OR rooted inside 0°C..-10°C Tw layer
+    vert_ok = (tilt_hits_sorted >= 2) | (min_h_sorted <= np.float32(min(frz_km + 1.6, eff_tw_m10_km + 0.3)))
+    depth_sorted = np.where((max_h_sorted > frz_km) & vert_ok, np.clip(max_h_sorted - np.float32(frz_km), 0.0, 5.5), np.nan)
+    above_m10_sorted = np.where((max_h_sorted > eff_tw_m10_km) & vert_ok, np.clip(max_h_sorted - np.float32(eff_tw_m10_km), 0.0, 4.5), np.nan)
+    if isinstance(meta_out, dict):
+        fin_d = np.isfinite(depth_sorted)
+        fin_m10 = np.isfinite(above_m10_sorted)
+        meta_out["tw0_km"] = round(float(eff_tw0_km), 2)
+        meta_out["tw_minus10_km"] = round(float(eff_tw_m10_km), 2)
+        meta_out["zdr_bias_db"] = round(float(zdr_bias_db), 2)
+        meta_out["max_depth_km"] = round(float(np.nanmax(depth_sorted)), 2) if np.any(fin_d) else 0.0
+        meta_out["max_above_minus10_km"] = round(float(np.nanmax(above_m10_sorted)), 2) if np.any(fin_m10) else 0.0
+        meta_out["active_updraft_gates"] = int(np.sum(fin_d))
     # Restore original base_sw ray ordering
     inv_order = np.empty_like(order0)
     inv_order[order0] = np.arange(n_rays0)
@@ -1013,6 +1259,9 @@ def render_sweep_png(
     out_png: Path,
     img_size: int = 2048,
     frz_km: float = 3.5,
+    tw_m10_km: float = -1.0,
+    qvp_bb_km: float | None = None,
+    zdr_meta_out: dict | None = None,
 ) -> list[list[float]]:
     spec = PRODUCTS[product]
     field_name = spec["field"]
@@ -1023,9 +1272,12 @@ def render_sweep_png(
     rlon = float(radar.longitude["data"][0])
 
     if spec.get("volumetric_zdr_col"):
-        az, rng, vals = compute_volumetric_zdr_column(np, radar, sw, frz_km)
+        az, rng, vals = compute_volumetric_zdr_column(
+            np, radar, sw, frz_km, tw_m10_km=tw_m10_km, qvp_bb_km=qvp_bb_km, meta_out=zdr_meta_out
+        )
     elif spec.get("specific_atten_qpe"):
-        az, rng, vals = compute_specific_attenuation_qpe(np, pyart, radar, sw, frz_km=frz_km)
+        eff_qpe_frz = float(qvp_bb_km) if qvp_bb_km is not None else frz_km
+        az, rng, vals = compute_specific_attenuation_qpe(np, pyart, radar, sw, frz_km=eff_qpe_frz)
     elif spec.get("derived_kdp"):
         az, rng, vals = compute_smoothed_kdp(np, radar, sw)
     else:
@@ -1262,6 +1514,7 @@ def main():
     parser.add_argument("--scan-key", default="")
     parser.add_argument("--cache-dir", required=True)
     parser.add_argument("--frz-km", type=float, default=-1.0)
+    parser.add_argument("--tw-m10-km", type=float, default=-1.0)
     args = parser.parse_args()
 
     site = args.site.upper()
@@ -1306,12 +1559,13 @@ def main():
     else:
         doy = datetime.now(timezone.utc).timetuple().tm_yday
         frz_km = round(3.45 + 1.05 * math.cos(2.0 * math.pi * (doy - 205.0) / 365.25), 2)
+    tw_m10_km = float(args.tw_m10_km) if args.tw_m10_km > frz_km + 0.2 else round(frz_km + 1.65, 2)
 
-    frz_tag = f"_fz{frz_km:.1f}" if (spec.get("volumetric_zdr_col") or spec.get("specific_atten_qpe") or product in ("cc", "reflectivity", "srv")) else ""
+    frz_tag = f"_fz{frz_km:.1f}_m{tw_m10_km:.1f}" if (spec.get("volumetric_zdr_col") or spec.get("specific_atten_qpe") or product in ("cc", "reflectivity", "srv")) else ""
     # Fast-path disk cache check BEFORE importing Py-ART / NumPy / Pillow (~25ms, ~12 MB RAM!)
-    req_key_str = f"sr5_{site}_{product}_reqt{req_tilt}{frz_tag}_{scan_time}"
+    req_key_str = f"sr6_{site}_{product}_reqt{req_tilt}{frz_tag}_{scan_time}"
     req_hash = hashlib.md5(req_key_str.encode()).hexdigest()[:12]
-    req_meta_file = img_dir / f"{site}_{product}_sr5_reqt{req_tilt}_{req_hash}.meta.json"
+    req_meta_file = img_dir / f"{site}_{product}_sr6_reqt{req_tilt}_{req_hash}.meta.json"
     if req_meta_file.exists():
         try:
             cached_res = json.loads(req_meta_file.read_text())
@@ -1328,7 +1582,13 @@ def main():
     from PIL import Image
 
     vol_path, scan_time = fetch_volume_for_key(site, scan_key, shm_root)
-    inc_fields = list(dict.fromkeys([spec["field"]] + list(spec.get("extra_fields", []))))
+    inc_fields = list(
+        dict.fromkeys(
+            [spec["field"]]
+            + list(spec.get("extra_fields", []))
+            + ["reflectivity", "cross_correlation_ratio", "differential_reflectivity"]
+        )
+    )
     try:
         radar = pyart.io.read_nexrad_archive(str(vol_path), include_fields=inc_fields)
     except Exception:
@@ -1343,29 +1603,53 @@ def main():
     if not tilts:
         raise RuntimeError(f"Product {product} not available in {site} scan {scan_time}")
 
+    qvp_info = compute_qvp_and_melting_layer(np, radar, site, scan_time, frz_km, shm_root)
+    qvp_bb_km = qvp_info.get("bright_band_km") if qvp_info.get("bright_band_detected") else None
+
     req_idx = 0 if spec.get("volumetric_zdr_col") else max(0, min(req_tilt - 1, len(tilts) - 1))
     chosen = tilts[req_idx]
     if spec.get("volumetric_zdr_col"):
-        tilts = [{"tilt": 1, "sweep_index": chosen["sweep_index"], "angle_deg": chosen["angle_deg"], "label": f"3D Volume (0°C≈{frz_km:.1f} km)"}]
+        eff_lbl_km = round(float(qvp_bb_km) + 0.20, 1) if qvp_bb_km is not None else round(frz_km, 1)
+        eff_m10_lbl = tw_m10_km if tw_m10_km > eff_lbl_km + 0.3 else round(eff_lbl_km + 1.65, 1)
+        tilts = [{"tilt": 1, "sweep_index": chosen["sweep_index"], "angle_deg": chosen["angle_deg"], "label": f"3D Volume (0°C Tw≈{eff_lbl_km:.1f} km, -10°C≈{eff_m10_lbl:.1f} km)"}]
         chosen = tilts[0]
 
-    key_str = f"sr5_{site}_{product}_t{chosen['tilt']}{frz_tag}_{scan_time}"
+    key_str = f"sr6_{site}_{product}_t{chosen['tilt']}{frz_tag}_{scan_time}"
     img_hash = hashlib.md5(key_str.encode()).hexdigest()[:12]
-    filename = f"{site}_{product}_sr5_t{chosen['tilt']}_{img_hash}.png"
+    filename = f"{site}_{product}_sr6_t{chosen['tilt']}_{img_hash}.png"
     out_png = img_dir / filename
 
     bounds_file = img_dir / f"{filename}.bounds.json"
+    zdr_meta_file = img_dir / f"{filename}.zdrmeta.json"
     bounds = None
+    zdr_column_meta: dict = {}
     if out_png.exists() and bounds_file.exists():
         try:
             bounds = json.loads(bounds_file.read_text())
+            if zdr_meta_file.exists():
+                zdr_column_meta = json.loads(zdr_meta_file.read_text())
         except Exception:
             bounds = None
     if bounds is None:
-        bounds = render_sweep_png(np, Image, pyart, radar, product, chosen, out_png, frz_km=frz_km)
+        bounds = render_sweep_png(
+            np,
+            Image,
+            pyart,
+            radar,
+            product,
+            chosen,
+            out_png,
+            frz_km=frz_km,
+            tw_m10_km=tw_m10_km,
+            qvp_bb_km=qvp_bb_km,
+            zdr_meta_out=zdr_column_meta,
+        )
         _atomic_write_text(bounds_file, json.dumps(bounds, allow_nan=False))
+        if zdr_column_meta:
+            _atomic_write_text(zdr_meta_file, json.dumps(zdr_column_meta, allow_nan=False))
 
-    tds_detections = detect_tornado_debris_signatures(np, radar, chosen["sweep_index"], frz_km=frz_km) if product in ("cc", "reflectivity", "srv") else []
+    eff_tds_frz = float(qvp_bb_km) if qvp_bb_km is not None else frz_km
+    tds_detections = detect_tornado_debris_signatures(np, radar, chosen["sweep_index"], frz_km=eff_tds_frz) if product in ("cc", "reflectivity", "srv") else []
 
     result = {
         "site": site,
@@ -1385,6 +1669,8 @@ def main():
         "image_url": f"/api/radar/image/{filename}",
         "bounds": bounds,
         "tds_detections": tds_detections,
+        "qvp": qvp_info,
+        "zdr_column_meta": zdr_column_meta if zdr_column_meta else None,
     }
     _atomic_write_text(req_meta_file, json.dumps(result, allow_nan=False))
 

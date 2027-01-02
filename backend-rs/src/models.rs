@@ -107,6 +107,41 @@ pub struct CurrentConditions {
     pub freezing_fog_label: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+pub struct CsgdRainfallOdds {
+    pub p_01_pct: u8,
+    pub p_10_pct: u8,
+    pub p_25_pct: u8,
+    pub p_50_pct: u8,
+    pub p_100_pct: u8,
+    pub p_200_pct: u8,
+    pub q50_in: f64,
+    pub q90_in: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArrivalQuantileWindow {
+    pub hazard: String,
+    pub t10_label: String,
+    pub t50_label: String,
+    pub t90_label: String,
+    pub spread_hours: f64,
+    pub prob_pct: u8,
+    pub is_ongoing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HazardArrivalTimings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precip_onset: Option<ArrivalQuantileWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze_32f: Option<ArrivalQuantileWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_icing: Option<ArrivalQuantileWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind_35mph: Option<ArrivalQuantileWindow>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DailyForecast {
     pub date: String,
@@ -144,6 +179,14 @@ pub struct DailyForecast {
     pub freezing_fog_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_visibility_mi: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csgd_rainfall: Option<CsgdRainfallOdds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_bridge_temp_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_road_temp_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_ice_risk_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +194,12 @@ pub struct PrecipOutlook {
     pub precip_type: String,
     pub intensity: String,
     pub arrival_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_t10: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_t50: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_t90: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_label: Option<String>,
     pub is_ongoing: bool,
@@ -209,6 +258,16 @@ pub struct HourlyForecast {
     pub visibility_mi: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freezing_fog_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_temp_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub road_temp_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_ice_risk_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub road_ice_risk_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pavement_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +286,12 @@ pub struct SevereSummaryCard {
     pub hail_sig: u8,             // 0=None, 1=Heeler Sig (2"+), 2=Heeler High Sig (2.75"+)
     pub headline: String,
     pub arrival_window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_t10: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_t50: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_t90: Option<String>,
     pub end_window: Option<String>,
     pub spc_category: String,
 }
@@ -289,6 +354,10 @@ pub struct HomeResponse {
     pub on_this_day: Option<OnThisDayWeather>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precip_outlook: Option<PrecipOutlook>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub road_weather: Option<crate::services::road_weather::RoadWeatherSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_timings: Option<HazardArrivalTimings>,
     /// Internal pre-nowcast NWP baseline persisted in SQLite cache (stripped from HTTP responses)
     /// so repeated cached /api/home radar blends are strictly 100% idempotent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,6 +400,14 @@ pub struct PrecipPoint {
     pub live_fzfg_active: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_visibility_mi: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csgd_rainfall: Option<CsgdRainfallOdds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_bridge_temp_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_road_temp_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_ice_risk_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,6 +453,12 @@ pub struct SeverePoint {
     pub thunder_tier: String,   // "None" | "Isolated" (15-34%) | "Scattered" (35-59%) | "Widespread" (60%+)
     pub spc_category: String,
     pub arrival_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_t10: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_t50: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_t90: Option<String>,
     pub end_time: Option<String>,
     pub peak_cape_jkg: i32,
     pub peak_gust_mph: i32,
@@ -658,6 +741,36 @@ pub struct VerificationProviderStat {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpatialRegionScore {
+    pub region: String,
+    pub pixel_count: usize,
+    pub tmax_mae_f: Option<f64>,
+    pub tmin_mae_f: Option<f64>,
+    pub combined_mae_f: Option<f64>,
+    pub tmax_bias_f: Option<f64>,
+    pub tmin_bias_f: Option<f64>,
+    pub qpe_mae_in: Option<f64>,
+    pub fss_010_25km: Option<f64>,
+    pub fss_050_25km: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpatialVerificationSummary {
+    pub grid_resolution: String,
+    pub verified_days: usize,
+    pub total_pixel_samples: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_verified_date: Option<String>,
+    pub statewide_tmax_mae_f: Option<f64>,
+    pub statewide_tmin_mae_f: Option<f64>,
+    pub statewide_combined_mae_f: Option<f64>,
+    pub statewide_qpe_mae_in: Option<f64>,
+    pub statewide_fss_010_25km: Option<f64>,
+    pub statewide_fss_050_25km: Option<f64>,
+    pub regions: Vec<SpatialRegionScore>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerificationScorecard {
     pub window_days: u32,
     pub stations_tracked: usize,
@@ -679,6 +792,9 @@ pub struct VerificationScorecard {
     pub long_range_verified_samples: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long_range_combined_mae_f: Option<f64>,
+    /// Statewide 16,384-pixel (`128×128`) 2.5 km NOAA URMA + 1 km MRMS Gauge-Corrected QPE Pass2 spatial verification
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_urma_mrms: Option<SpatialVerificationSummary>,
     pub providers: Vec<VerificationProviderStat>,
 }
 

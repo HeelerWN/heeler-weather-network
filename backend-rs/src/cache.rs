@@ -1,6 +1,6 @@
 use crate::models::{
-    StormVerificationDayRow, StormVerificationScorecard, VerificationProviderStat,
-    VerificationScorecard,
+    SpatialRegionScore, SpatialVerificationSummary, StormVerificationDayRow,
+    StormVerificationScorecard, VerificationProviderStat, VerificationScorecard,
 };
 use crate::services::webpush::PushSubscriptionRecord;
 use anyhow::Result;
@@ -337,6 +337,22 @@ impl CacheStore {
                 pwa INTEGER NOT NULL DEFAULT 0,
                 desktop_app INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS verification_spatial_scores (
+                target_date TEXT NOT NULL,
+                region TEXT NOT NULL,
+                pixel_count INTEGER NOT NULL,
+                tmax_mae_f REAL,
+                tmin_mae_f REAL,
+                tmax_bias_f REAL,
+                tmin_bias_f REAL,
+                qpe_mae_in REAL,
+                fss_010_25km REAL,
+                fss_050_25km REAL,
+                verified_at TEXT NOT NULL,
+                PRIMARY KEY(target_date, region)
+            );
+            CREATE INDEX IF NOT EXISTS idx_vss_date
+                ON verification_spatial_scores(target_date);
             ",
         )?;
         // Idempotent migration: add MRMS 1 km severe hail (MESH) & rotation (AzShear) ground-truth columns
@@ -748,7 +764,7 @@ impl CacheStore {
             .format("%Y-%m-%d")
             .to_string();
 
-        let provider_order: [(&str, &str); 15] = [
+        let provider_order: [(&str, &str); 17] = [
             ("heeler_ai", "Heeler Weather Network"),
             ("nws_official", "National Weather Service (NWS)"),
             ("noaa_nbm_s3", "NOAA NBM v5.1 2.5km (Direct S3)"),
@@ -758,6 +774,8 @@ impl CacheStore {
             ("ecmwf_ifs", "ECMWF IFS 9km (Euro)"),
             ("ecmwf_aifs_s3", "ECMWF AIFS v2 (Direct Open Data)"),
             ("ecmwf_aifs025_single", "ECMWF AIFS (Euro AI)"),
+            ("dwd_icon_direct", "DWD ICON 13km (Direct Open Data)"),
+            ("eccc_direct", "ECCC RDPS 10km + GDPS 15km (Direct)"),
             ("gfs_seamless", "NOAA GFS"),
             ("icon_seamless", "DWD ICON"),
             ("gem_seamless", "CMC RDPS+GEM"),
@@ -780,6 +798,7 @@ impl CacheStore {
                 matched_nws_dm_p_value: None,
                 long_range_verified_samples: None,
                 long_range_combined_mae_f: None,
+                spatial_urma_mrms: None,
                 providers: Vec::new(),
             };
         };
@@ -958,8 +977,18 @@ impl CacheStore {
                             // (evaluated on BOTH heavy-rain days AND dry/light days so constant over-forecasting is penalized!).
                             // Providers without point QPF log `-1.0` and are excluded rather than forced into a discontinuous fallback.
                             if f_qpf >= 0.0 && f_qpf.is_finite() {
-                                let p_heavy = if f_qpf > 0.0 {
-                                    (1.0 - (-f_qpf / 0.65).exp()).clamp(0.0, 0.98).min(p.max(0.05))
+                                // Scheuerer & Hamill (2015) Censored Shifted Gamma exceedance P(QPF >= 0.50" | f_qpf, f_pop)
+                                let p_heavy = if f_qpf > 0.0 || p >= 0.15 {
+                                    let mu = (0.04 + 0.92 * f_qpf + 0.14 * p * p).max(0.01);
+                                    let sigma = (0.58 * mu.powf(0.68)).max(0.02);
+                                    let shift = -(0.32 * mu * (1.0 - p)).clamp(0.0, 4.0);
+                                    let k = ((mu / sigma).powi(2)).clamp(0.05, 120.0);
+                                    let sc = ((sigma * sigma) / mu).max(1e-4);
+                                    let exc = 1.0 - crate::services::ml_mos::regularized_gamma_p(
+                                        k,
+                                        (0.50 - shift).max(0.0) / sc,
+                                    );
+                                    exc.clamp(0.0, 0.98).min(p.max(0.03))
                                 } else {
                                     0.0
                                 };
@@ -1179,6 +1208,8 @@ impl CacheStore {
             });
         }
 
+        let spatial_urma_mrms = Self::query_spatial_verification_summary(&conn, &cutoff);
+
         VerificationScorecard {
             window_days: window_days as u32,
             stations_tracked,
@@ -1192,8 +1223,182 @@ impl CacheStore {
             matched_nws_dm_p_value,
             long_range_verified_samples,
             long_range_combined_mae_f,
+            spatial_urma_mrms,
             providers,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_spatial_verification_score(
+        &self,
+        target_date: &str,
+        region: &str,
+        pixel_count: usize,
+        tmax_mae_f: Option<f64>,
+        tmin_mae_f: Option<f64>,
+        tmax_bias_f: Option<f64>,
+        tmin_bias_f: Option<f64>,
+        qpe_mae_in: Option<f64>,
+        fss_010_25km: Option<f64>,
+        fss_050_25km: Option<f64>,
+    ) {
+        let Ok(conn) = self.conn.lock() else {
+            return;
+        };
+        let now_iso = Utc::now().to_rfc3339();
+        let _ = conn.execute(
+            "INSERT INTO verification_spatial_scores (
+                target_date, region, pixel_count, tmax_mae_f, tmin_mae_f,
+                tmax_bias_f, tmin_bias_f, qpe_mae_in, fss_010_25km, fss_050_25km, verified_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(target_date, region) DO UPDATE SET
+                pixel_count = excluded.pixel_count,
+                tmax_mae_f = COALESCE(excluded.tmax_mae_f, verification_spatial_scores.tmax_mae_f),
+                tmin_mae_f = COALESCE(excluded.tmin_mae_f, verification_spatial_scores.tmin_mae_f),
+                tmax_bias_f = COALESCE(excluded.tmax_bias_f, verification_spatial_scores.tmax_bias_f),
+                tmin_bias_f = COALESCE(excluded.tmin_bias_f, verification_spatial_scores.tmin_bias_f),
+                qpe_mae_in = COALESCE(excluded.qpe_mae_in, verification_spatial_scores.qpe_mae_in),
+                fss_010_25km = COALESCE(excluded.fss_010_25km, verification_spatial_scores.fss_010_25km),
+                fss_050_25km = COALESCE(excluded.fss_050_25km, verification_spatial_scores.fss_050_25km),
+                verified_at = excluded.verified_at",
+            params![
+                target_date,
+                region,
+                pixel_count as i64,
+                tmax_mae_f,
+                tmin_mae_f,
+                tmax_bias_f,
+                tmin_bias_f,
+                qpe_mae_in,
+                fss_010_25km,
+                fss_050_25km,
+                now_iso,
+            ],
+        );
+    }
+
+    fn query_spatial_verification_summary(
+        conn: &Connection,
+        cutoff: &str,
+    ) -> Option<SpatialVerificationSummary> {
+        let (verified_days, latest_date): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT target_date), MAX(target_date)
+                 FROM verification_spatial_scores
+                 WHERE target_date >= ?1",
+                params![cutoff],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        if verified_days <= 0 {
+            return None;
+        }
+        let region_order = [
+            "Full 128×128 Domain",
+            "Statewide (AR)",
+            "Ozark Plateaus",
+            "Arkansas River Valley",
+            "Ouachita Mountains",
+            "West Gulf Coastal Plain",
+            "Mississippi Alluvial Plain (Delta)",
+            "Crowley's Ridge",
+        ];
+        let r2 = |v: Option<f64>| v.filter(|x| x.is_finite()).map(|x| (x * 100.0).round() / 100.0);
+        let r3 = |v: Option<f64>| v.filter(|x| x.is_finite()).map(|x| (x * 1000.0).round() / 1000.0);
+        let mut regions = Vec::new();
+        let mut total_pixel_samples = 0usize;
+        let mut sw_tmax = None;
+        let mut sw_tmin = None;
+        let mut sw_comb = None;
+        let mut sw_qpe = None;
+        let mut sw_fss10 = None;
+        let mut sw_fss50 = None;
+
+        for reg_name in region_order {
+            if let Ok((sum_px, avg_px, hi_m, lo_m, hi_b, lo_b, qp_m, f10, f50)) = conn.query_row(
+                "SELECT SUM(pixel_count), AVG(pixel_count),
+                        AVG(tmax_mae_f), AVG(tmin_mae_f),
+                        AVG(tmax_bias_f), AVG(tmin_bias_f),
+                        AVG(qpe_mae_in), AVG(fss_010_25km), AVG(fss_050_25km)
+                 FROM verification_spatial_scores
+                 WHERE target_date >= ?1 AND region = ?2",
+                params![cutoff, reg_name],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<i64>>(0)?,
+                        r.get::<_, Option<f64>>(1)?,
+                        r.get::<_, Option<f64>>(2)?,
+                        r.get::<_, Option<f64>>(3)?,
+                        r.get::<_, Option<f64>>(4)?,
+                        r.get::<_, Option<f64>>(5)?,
+                        r.get::<_, Option<f64>>(6)?,
+                        r.get::<_, Option<f64>>(7)?,
+                        r.get::<_, Option<f64>>(8)?,
+                    ))
+                },
+            ) {
+                let Some(spx) = sum_px.filter(|&n| n > 0) else {
+                    continue;
+                };
+                let tmax_mae = r2(hi_m);
+                let tmin_mae = r2(lo_m);
+                let comb_mae = match (hi_m, lo_m) {
+                    (Some(a), Some(b)) if a.is_finite() && b.is_finite() => r2(Some(0.5 * (a + b))),
+                    (Some(a), None) => r2(Some(a)),
+                    (None, Some(b)) => r2(Some(b)),
+                    _ => None,
+                };
+                let score = SpatialRegionScore {
+                    region: reg_name.to_string(),
+                    pixel_count: avg_px.unwrap_or(0.0).round() as usize,
+                    tmax_mae_f: tmax_mae,
+                    tmin_mae_f: tmin_mae,
+                    combined_mae_f: comb_mae,
+                    tmax_bias_f: r2(hi_b),
+                    tmin_bias_f: r2(lo_b),
+                    qpe_mae_in: r3(qp_m),
+                    fss_010_25km: r3(f10),
+                    fss_050_25km: r3(f50),
+                };
+                if reg_name == "Full 128×128 Domain" {
+                    total_pixel_samples = spx as usize;
+                }
+                if reg_name == "Statewide (AR)"
+                    || (sw_comb.is_none() && reg_name == "Full 128×128 Domain")
+                {
+                    sw_tmax = score.tmax_mae_f;
+                    sw_tmin = score.tmin_mae_f;
+                    sw_comb = score.combined_mae_f;
+                    sw_qpe = score.qpe_mae_in;
+                    sw_fss10 = score.fss_010_25km;
+                    sw_fss50 = score.fss_050_25km;
+                }
+                regions.push(score);
+            }
+        }
+        if regions.is_empty() {
+            return None;
+        }
+        if total_pixel_samples == 0 {
+            total_pixel_samples = regions
+                .iter()
+                .filter(|r| r.region != "Statewide (AR)")
+                .map(|r| r.pixel_count * (verified_days as usize))
+                .sum();
+        }
+        Some(SpatialVerificationSummary {
+            grid_resolution: "128×128 (16,384 pixels, ~4.4 km; NOAA URMA 2.5 km + MRMS 1 km QPE Pass2)".into(),
+            verified_days: verified_days as usize,
+            total_pixel_samples,
+            latest_verified_date: latest_date,
+            statewide_tmax_mae_f: sw_tmax,
+            statewide_tmin_mae_f: sw_tmin,
+            statewide_combined_mae_f: sw_comb,
+            statewide_qpe_mae_in: sw_qpe,
+            statewide_fss_010_25km: sw_fss10,
+            statewide_fss_050_25km: sw_fss50,
+            regions,
+        })
     }
 
     /// Computes Bayesian-shrunk rolling 30-day adaptive skill weights & diurnal station bias corrections
@@ -1345,8 +1550,8 @@ impl CacheStore {
                AND vf.lead_days <= 3
                AND vf.provider IN (
                    'ncep_nbm_conus', 'noaa_nbm_s3', 'ecmwf_aifs_s3', 'gfs_hrrr', 'ncep_rrfs_conus', 'ecmwf_ifs',
-                   'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless', 'gfs_seamless',
-                   'ncep_aigfs025', 'ukmo_seamless', 'gem_seamless'
+                   'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless', 'dwd_icon_direct', 'gfs_seamless',
+                   'ncep_aigfs025', 'ukmo_seamless', 'gem_seamless', 'eccc_direct'
                )
                AND NOT (vf.provider = 'noaa_nbm_s3' AND vf.issued_at < '2026-12-30T13:30:00Z')
                AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
@@ -1383,8 +1588,8 @@ impl CacheStore {
                    AND vf.lead_days <= 3
                    AND vf.provider IN (
                        'ncep_nbm_conus', 'noaa_nbm_s3', 'ecmwf_aifs_s3', 'gfs_hrrr', 'ncep_rrfs_conus', 'ecmwf_ifs',
-                       'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless', 'gfs_seamless',
-                       'ncep_aigfs025', 'ukmo_seamless', 'gem_seamless'
+                       'ecmwf_ifs025', 'ecmwf_aifs025_single', 'icon_seamless', 'dwd_icon_direct', 'gfs_seamless',
+                       'ncep_aigfs025', 'ukmo_seamless', 'gem_seamless', 'eccc_direct'
                    )
                    AND NOT (vf.provider = 'noaa_nbm_s3' AND vf.issued_at < '2026-12-30T13:30:00Z')
                    AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL

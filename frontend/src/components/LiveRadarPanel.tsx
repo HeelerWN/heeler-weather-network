@@ -469,7 +469,7 @@ interface RadarPaneViewProps {
   showProbSevere: boolean;
   showRangeRings: boolean;
   goesData: GoesResponse | null;
-  goesLayer: 'off' | 'ir' | 'vis' | 'fog';
+  goesLayer: 'off' | 'ir' | 'vis' | 'fog' | 'ci';
   showGlmLightning: boolean;
   onSelectPoint: (lat: number, lon: number) => void;
   syncView: MapSyncState | null;
@@ -541,18 +541,24 @@ function RadarPaneView({
 
   const syncedGoesUrl = useMemo(() => {
     if (!goesData || goesLayer === 'off') return null;
+    if (goesLayer === 'ci') {
+      return goesData.overlays.ci_url ?? null;
+    }
+    if (goesLayer === 'vis' && !goesData.is_daytime) {
+      return null;
+    }
     if (syncedGoesFrame) {
       return goesLayer === 'ir'
         ? syncedGoesFrame.ir_url
         : goesLayer === 'fog'
         ? syncedGoesFrame.fog_url ?? syncedGoesFrame.ir_url
-        : syncedGoesFrame.vis_url ?? syncedGoesFrame.ir_url;
+        : syncedGoesFrame.vis_url ?? goesData.overlays.vis_url ?? null;
     }
     return goesLayer === 'ir'
       ? goesData.overlays.ir_url
       : goesLayer === 'fog'
       ? goesData.overlays.fog_url ?? goesData.overlays.ir_url
-      : goesData.overlays.vis_url ?? goesData.overlays.ir_url;
+      : goesData.overlays.vis_url ?? null;
   }, [goesData, goesLayer, syncedGoesFrame]);
 
   const syncedGlmPoints = useMemo(() => {
@@ -653,7 +659,7 @@ function RadarPaneView({
 
   const frameTimestampHud = activeFrameIso ? (
     <div
-      className={`rounded-lg bg-slate-950/88 backdrop-blur border border-cyan-500/35 shadow-lg tabular-nums ${
+      className={`max-w-[265px] sm:max-w-xs rounded-lg bg-slate-950/88 backdrop-blur border border-cyan-500/35 shadow-lg tabular-nums ${
         expandedMode ? 'px-2 py-1' : 'px-2.5 py-1.5'
       }`}
     >
@@ -661,7 +667,7 @@ function RadarPaneView({
         <Clock className="w-3 h-3 text-cyan-400 shrink-0" />
         <span>{formatFrameFullTime(activeFrameIso)}</span>
       </div>
-      <div className="mt-0.5 flex items-center gap-1.5 text-[10px] font-mono text-slate-300">
+      <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] font-mono text-slate-300">
         <span className="px-1 py-0.2 rounded bg-cyan-500/20 text-cyan-200 font-semibold">
           {totalFrames > 0 ? clampedIdx + 1 : 0}/{totalFrames}
         </span>
@@ -676,7 +682,11 @@ function RadarPaneView({
           <>
             <span className="text-slate-500">·</span>
             <span className="text-indigo-300">
-              GOES {(syncedGoesFrame?.scan_label_ct ?? goesData.scan_label_ct).replace(/\s+(CST|CDT)$/, '')}
+              GOES{' '}
+              {(goesLayer === 'ci'
+                ? goesData.scan_label_ct
+                : syncedGoesFrame?.scan_label_ct ?? goesData.scan_label_ct
+              ).replace(/\s+(CST|CDT)$/, '')}
             </span>
           </>
         )}
@@ -689,6 +699,45 @@ function RadarPaneView({
           </span>
         </div>
       )}
+      {!isMosaic && activeSweep?.qvp?.bright_band_detected && (
+        <div
+          className={`mt-1 flex flex-wrap items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono ${
+            activeSweep.qvp.rapid_collapse
+              ? 'bg-amber-500/25 border-amber-400/70 text-amber-200 font-bold'
+              : 'bg-sky-500/18 border-sky-400/45 text-sky-200'
+          }`}
+          title="360° Azimuthal Quasi-Vertical Profile (QVP; Ryzhkov et al. 2016) dual-pol melting-layer bright band height & rolling 12-scan descent rate"
+        >
+          <span>
+            QVP Melting Layer:{' '}
+            {activeSweep.qvp.bright_band_agl_ft != null
+              ? `${activeSweep.qvp.bright_band_agl_ft.toLocaleString()} ft AGL`
+              : `${(activeSweep.qvp.bright_band_km ?? 0).toFixed(2)} km`}
+            {activeSweep.qvp.descent_rate_ft_hr != null &&
+              Math.abs(activeSweep.qvp.descent_rate_ft_hr) >= 150 && (
+                <>
+                  {' '}
+                  ({activeSweep.qvp.descent_rate_ft_hr > 0 ? '+' : ''}
+                  {activeSweep.qvp.descent_rate_ft_hr} ft/hr)
+                </>
+              )}
+            {activeSweep.qvp.rapid_collapse ? ' · RAPID DESCENT' : ''}
+          </span>
+        </div>
+      )}
+      {!isMosaic &&
+        cfg.product === 'zdr_col' &&
+        (activeSweep?.zdr_column_meta?.max_above_minus10_km ?? 0) >= 0.4 && (
+          <div
+            className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-pink-500/20 border border-pink-400/50 text-[10px] font-mono font-semibold text-pink-200"
+            title="Supercooled liquid updraft penetration above the live -10°C wet-bulb hail-growth isotherm (Snyder et al. 2015; Kuster et al. 2019)"
+          >
+            ZDR Col &gt;-10°C: +{(activeSweep!.zdr_column_meta!.max_above_minus10_km ?? 0).toFixed(1)} km
+            {(activeSweep?.zdr_column_meta?.active_updraft_gates ?? 0) > 0
+              ? ` (${activeSweep!.zdr_column_meta!.active_updraft_gates!.toLocaleString()} updraft gates)`
+              : ''}
+          </div>
+        )}
     </div>
   ) : null;
 
@@ -1114,6 +1163,29 @@ function RadarPaneView({
               jumpHalo.addTo(grp);
             }
           }
+
+          // Calibrated GOES-19 Pre-Radar Convective Initiation (15–60m storm birth ahead of >=35 dBZ echoes)
+          if ((showProbSevere || goesLayer === 'ci') && goesData?.summary?.ci_hotspots?.length) {
+            const alertRenderer = getAlertSvgRenderer(map);
+            for (const ci of goesData.summary.ci_hotspots) {
+              if (!Number.isFinite(ci.lat) || !Number.isFinite(ci.lon) || ci.prob_pct < 25) continue;
+              const ciHalo = L.circleMarker([ci.lat, ci.lon], {
+                pane: 'alertPane',
+                renderer: alertRenderer,
+                radius: ci.prob_pct >= 50 ? 10 : 8,
+                color: '#22d3ee',
+                weight: 2.0,
+                dashArray: '3 3',
+                fillColor: '#06b6d4',
+                fillOpacity: 0.20,
+              });
+              ciHalo.bindTooltip(
+                `<div class="space-y-0.5"><div class="font-bold text-cyan-300">🛰️ Pre-Radar Storm Initiation (${Math.round(ci.prob_pct)}%)</div><div class="text-[11px] text-slate-200">15–60m convective birth near ${escapeHtml(ci.nearest_hub)}</div><div class="text-[10.5px] text-slate-300">Cloud Top: ${(Number(ci.tb13_c) || 0).toFixed(1)}°C · 15m Cooling: ${(Number(ci.cooling_15m_c) || 0).toFixed(1)}°C</div></div>`,
+                { className: 'heeler-tooltip', direction: 'top' }
+              );
+              ciHalo.addTo(grp);
+            }
+          }
         }}
         staticDeps={[
           showWarnings,
@@ -1339,7 +1411,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
   const [showProbSevere, setShowProbSevere] = useState<boolean>(true);
   const [showRangeRings, setShowRangeRings] = useState<boolean>(false);
   const [goesData, setGoesData] = useState<GoesResponse | null>(null);
-  const [goesLayer, setGoesLayer] = useState<'off' | 'ir' | 'vis' | 'fog'>('off');
+  const [goesLayer, setGoesLayer] = useState<'off' | 'ir' | 'vis' | 'fog' | 'ci'>('off');
   const [showGlmLightning, setShowGlmLightning] = useState<boolean>(false);
   const [chimeEnabled, setChimeEnabled] = useState<boolean>(false);
   const [newAlertBanner, setNewAlertBanner] = useState<string | null>(null);
@@ -1452,9 +1524,27 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
     };
   }, [tabVisible, resumeTick]);
 
+  // Keep active GOES layer synchronized with live day/night & pre-storm CI overlay availability
+  useEffect(() => {
+    if (!goesData) return;
+    if (goesLayer === 'ci' && !goesData.overlays?.ci_url) {
+      setGoesLayer('off');
+    } else if (goesLayer === 'vis' && !goesData.is_daytime) {
+      setGoesLayer('ir');
+    }
+  }, [goesData, goesLayer]);
+
   // Preload active GOES-19 timeline frame PNGs into browser cache for flicker-free synced radar playback
   useEffect(() => {
-    if (!goesData?.frames?.length || goesLayer === 'off') return;
+    if (!goesData || goesLayer === 'off') return;
+    if (goesLayer === 'ci') {
+      if (goesData.overlays.ci_url) {
+        const img = new Image();
+        img.src = resolveApiUrl(goesData.overlays.ci_url);
+      }
+      return;
+    }
+    if (!goesData.frames?.length) return;
     for (const fr of goesData.frames) {
       const url =
         goesLayer === 'ir'
@@ -1962,14 +2052,19 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
             <button
               type="button"
               onClick={() =>
-                setGoesLayer((cur) =>
-                  cur === 'off' ? 'ir' : cur === 'ir' ? 'fog' : cur === 'fog' ? (goesData?.is_daytime ? 'vis' : 'off') : 'off'
-                )
+                setGoesLayer((cur) => {
+                  const hasCi = Boolean(goesData?.overlays?.ci_url);
+                  if (cur === 'off') return 'ir';
+                  if (cur === 'ir') return 'fog';
+                  if (cur === 'fog') return goesData?.is_daytime ? 'vis' : hasCi ? 'ci' : 'off';
+                  if (cur === 'vis') return hasCi ? 'ci' : 'off';
+                  return 'off';
+                })
               }
               title={
                 currentTempF != null && currentTempF <= 32.5
-                  ? `Cycle NOAA GOES-19 Satellite overlay: Off → IR Cloud Tops → Sub-Freezing Fog/Stratus (${Math.round(currentTempF)}°F) → Daytime Visible`
-                  : 'Cycle NOAA GOES-19 Satellite overlay: Off → IR Cloud Tops → Fog/Stratus → Daytime Visible'
+                  ? `Cycle NOAA GOES-19 Satellite overlay: Off → IR Cloud Tops → Sub-Freezing Fog/Stratus (${Math.round(currentTempF)}°F) → Daytime Visible${goesData?.overlays?.ci_url ? ' → Pre-Storm CI' : ''}`
+                  : `Cycle NOAA GOES-19 Satellite overlay: Off → IR Cloud Tops → Fog/Stratus → Daytime Visible${goesData?.overlays?.ci_url ? ' → Pre-Storm CI' : ''}`
               }
               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border transition cursor-pointer whitespace-nowrap ${
                 goesLayer !== 'off'
@@ -1986,6 +2081,8 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                 ? currentTempF != null && currentTempF <= 32.5
                   ? 'GOES Fz Fog'
                   : 'GOES Fog'
+                : goesLayer === 'ci'
+                ? 'GOES CI'
                 : 'GOES Vis'}
             </button>
 
@@ -2278,6 +2375,7 @@ export function LiveRadarPanel({ location, alerts, dark, viewMode, domainGeo, on
                     { id: 'ir', label: 'Storm Tops' },
                     { id: 'fog', label: 'Fog' },
                     { id: 'vis', label: 'Daytime' },
+                    ...(goesData?.overlays?.ci_url ? ([{ id: 'ci', label: 'Pre-Storm CI' }] as const) : []),
                   ] as const
                 ).map((opt) => {
                   const disabledVis = opt.id === 'vis' && goesData !== null && !goesData.is_daytime;

@@ -81,12 +81,16 @@ is_gamedev_mode() {
   [[ -f "$GAMEDEV_STATE" ]]
 }
 
+is_gamedev_split_mode() {
+  [[ -f "$GAMEDEV_SPLIT_STATE" ]]
+}
+
 is_coding_mode() {
-  [[ -f "$WEATHER_DROPIN" ]] && ! is_architect_mode && ! is_gamedev_mode
+  [[ -f "$WEATHER_DROPIN" ]] && ! is_architect_mode && ! is_gamedev_mode && ! is_gamedev_split_mode
 }
 
 is_architect_mode() {
-  ! is_gamedev_mode && ([[ -f "$ARCHITECT_STATE" ]] || is_3gpu_pool)
+  ! is_gamedev_mode && ! is_gamedev_split_mode && ([[ -f "$ARCHITECT_STATE" ]] || is_3gpu_pool)
 }
 
 is_3gpu_pool() {
@@ -437,6 +441,65 @@ enable_gamedev_mode() {
   fi
 }
 
+enable_gamedev_split_mode() {
+  local was_k1_handoff=0
+  if is_architect_mode || is_gamedev_mode; then was_k1_handoff=1; fi
+
+  notify "$APP_TITLE" "Entering Game Dev Split Mode — freeing RTX 4080 + 4070 Ti (28 GB) and keeping live weather on RTX 4060 Ti..."
+
+  echo "==> Stopping Primary Ollama (:11434) & watchdog to free RTX 4080 + RTX 4070 Ti (28 GB VRAM)..."
+  systemctl --user stop heeler-ollama-watchdog.timer heeler-ollama-watchdog.service ollama.service 2>/dev/null || true
+
+  if ! systemctl --user is-active --quiet ollama-aux.service; then
+    echo "==> Starting Aux Ollama (:11435) on RTX 4060 Ti..."
+    systemctl --user start ollama-aux.service
+  fi
+  wait_ollama_ready "$OLLAMA_AUX" "RTX 4060 Ti Surge Ollama"
+  ollama_preload "$OLLAMA_AUX" "$SURGE_WEATHER_MODEL" "24h"
+
+  mkdir -p "$WEATHER_DROPIN_DIR" "$FB_DROPIN_DIR" "$(dirname "$GAMEDEV_SPLIT_STATE")"
+  cat > "$WEATHER_DROPIN" <<EOF
+[Service]
+Environment=HEELER_OLLAMA_URL=http://127.0.0.1:11435
+Environment=HEELER_OLLAMA_SURGE_URL=
+Environment=HEELER_OLLAMA_PRIMARY_SLOTS=4
+Environment=HEELER_PRIMARY_MODEL=$SURGE_WEATHER_MODEL
+Environment=HEELER_FALLBACK_MODELS=$SURGE_WEATHER_MODEL
+EOF
+
+  cat > "$FB_DROPIN" <<EOF
+[Service]
+Environment=HEELER_OLLAMA_URL=http://127.0.0.1:11435
+Environment=HEELER_OLLAMA_SURGE_URL=
+Environment=HEELER_PRIMARY_MODEL=$SURGE_WEATHER_MODEL
+EOF
+
+  rm -f "$ARCHITECT_STATE" "$GAMEDEV_STATE"
+  printf 'mode=gamedev_4060ti_split\nstarted_utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$GAMEDEV_SPLIT_STATE"
+  chmod 600 "$GAMEDEV_SPLIT_STATE"
+
+  systemctl --user daemon-reload
+  systemctl --user restart heeler-weather.service
+  systemctl --user start heeler-fb-poster.timer 2>/dev/null || true
+  systemctl --user stop heeler-ollama-watchdog.timer heeler-ollama-watchdog.service ollama.service 2>/dev/null || true
+  wait_weather_ready || true
+
+  if [[ "$was_k1_handoff" == "1" ]]; then
+    k1_force_standby || true
+  fi
+
+  local msg="Game Dev Split Mode (RTX 4060 Ti Weather) is NOW ON!
+
+• RTX 4080 (16 GB) + RTX 4070 Ti (12 GB): 100% FREE for Game Dev / Unreal Engine (Primary Ollama stopped)
+• RTX 4060 Ti (:11435): Serving live https://heelerwn.com + Facebook AI ($SURGE_WEATHER_MODEL, 4 slots)
+• Node 2 (K1): STANDBY (Cortana active)"
+  notify "$APP_TITLE — Game Dev Split Mode ON" "RTX 4080 + 4070 Ti (28 GB) free. Live heelerwn.com running on RTX 4060 Ti."
+  echo "$msg"
+  if [[ "${SHOW_DIALOG:-0}" == "1" ]] && command -v kdialog >/dev/null 2>&1; then
+    kdialog --title "$APP_TITLE — Game Dev Split Mode" --msgbox "$msg" || true
+  fi
+}
+
 disable_coding_mode() {
   local was_k1_handoff=0
   if is_architect_mode || is_gamedev_mode; then was_k1_handoff=1; fi
@@ -478,6 +541,8 @@ disable_coding_mode() {
 current_mode_id() {
   if is_gamedev_mode; then
     echo "gamedev"
+  elif is_gamedev_split_mode; then
+    echo "gamedev_split"
   elif is_architect_mode; then
     echo "architect"
   elif is_coding_mode; then
@@ -525,10 +590,11 @@ show_status() {
   local mode_id mode loaded_primary loaded_aux summary
   mode_id="$(current_mode_id)"
   case "$mode_id" in
-    gamedev)   mode="GAME DEV / ALL-GPUS-FREE MODE (36 GB VRAM FREE · K1 SERVING LIVE SITE)" ;;
-    architect) mode="3-GPU ARCHITECT MODE (ALL 36 GB VRAM · K1 SERVING LIVE SITE)" ;;
-    coding)    mode="2-GPU CODING MODE (ON)" ;;
-    *)         mode="NORMAL WEATHER MODE (OFF)" ;;
+    gamedev)       mode="GAME DEV / ALL-GPUS-FREE MODE (36 GB VRAM FREE · K1 SERVING LIVE SITE)" ;;
+    gamedev_split) mode="GAME DEV SPLIT MODE (RTX 4080 + 4070 Ti 28 GB FREE · SITE ON RTX 4060 Ti)" ;;
+    architect)     mode="3-GPU ARCHITECT MODE (ALL 36 GB VRAM · K1 SERVING LIVE SITE)" ;;
+    coding)        mode="2-GPU CODING MODE (ON)" ;;
+    *)             mode="NORMAL WEATHER MODE (OFF)" ;;
   esac
   loaded_primary="$(curl_local -fsS --max-time 2 "$OLLAMA_PRIMARY/api/ps" 2>/dev/null | /usr/bin/python3 -c 'import sys,json; m=json.load(sys.stdin).get("models",[]); print(", ".join(f"{x[\"name\"]} ({x.get(\"context_length\",0):,} ctx)" for x in m) or "None loaded")' 2>/dev/null || echo "Unavailable")"
   loaded_aux="$(curl_local -fsS --max-time 2 "$OLLAMA_AUX/api/ps" 2>/dev/null | /usr/bin/python3 -c 'import sys,json; m=json.load(sys.stdin).get("models",[]); print(", ".join(f"{x[\"name\"]} ({x.get(\"context_length\",0):,} ctx)" for x in m) or "None loaded")' 2>/dev/null || echo "Stopped")"
@@ -557,17 +623,19 @@ run_gui() {
   local cur choice
   cur="$(current_mode_id)"
   choice="$(kdialog --title "$APP_TITLE" --menu "Current Mode: ${cur^^} — Select Node 1 GPU Compute Mode:" \
-    "weather"   "Normal Weather Mode (heeler-met:14b-v6 on 4080+4070 Ti + 4060 Ti surge)" \
-    "coding"    "2-GPU Coding Mode (qwen3.8:27b 160K on 4080+4070 Ti · Site on 4060 Ti)" \
-    "architect" "3-GPU Architect Mode (flint-1.1 256K across ALL 36 GB · Site on Node 2 K1)" \
-    "gamedev"   "Game Dev Mode (ALL 3 GPUs 100% Free · Site & FB on Node 2 K1)" \
-    "status"    "Show Live GPU & Service Status" 2>/dev/null || true)"
+    "weather"       "Normal Weather Mode (heeler-met:14b-v6 on 4080+4070 Ti + 4060 Ti surge)" \
+    "gamedev_split" "Game Dev Split Mode (4080+4070 Ti 28 GB Free · Weather on 4060 Ti)" \
+    "coding"        "2-GPU Coding Mode (qwen3.8:27b 160K on 4080+4070 Ti · Site on 4060 Ti)" \
+    "architect"     "3-GPU Architect Mode (flint-1.1 256K across ALL 36 GB · Site on Node 2 K1)" \
+    "gamedev"       "Game Dev All-Free Mode (ALL 3 GPUs 100% Free · Site & FB on Node 2 K1)" \
+    "status"        "Show Live GPU & Service Status" 2>/dev/null || true)"
   case "$choice" in
-    weather)   disable_coding_mode ;;
-    coding)    enable_coding_mode ;;
-    architect) enable_architect_mode ;;
-    gamedev)   enable_gamedev_mode ;;
-    status)    show_status ;;
+    weather)       disable_coding_mode ;;
+    gamedev_split) enable_gamedev_split_mode ;;
+    coding)        enable_coding_mode ;;
+    architect)     enable_architect_mode ;;
+    gamedev)       enable_gamedev_mode ;;
+    status)        show_status ;;
   esac
 }
 
@@ -576,14 +644,15 @@ ARG2="${2:-}"
 case "$ACTION" in
   on|enable|coding)     enable_coding_mode "$ARG2" ;;
   architect|3gpu)       enable_architect_mode "$ARG2" ;;
+  gamedev-split|gamedev-4060|gamedev-4060ti|split|4060) enable_gamedev_split_mode ;;
   gamedev|free|gpu-free) enable_gamedev_mode ;;
   off|disable|weather)  disable_coding_mode ;;
-  toggle)               if is_architect_mode || is_coding_mode || is_gamedev_mode; then disable_coding_mode; else enable_coding_mode; fi ;;
+  toggle)               if is_architect_mode || is_coding_mode || is_gamedev_mode || is_gamedev_split_mode; then disable_coding_mode; else enable_coding_mode; fi ;;
   status)               show_status ;;
   status-json|--json)   show_status_json ;;
   gui)                  run_gui ;;
   *)
-    echo "Usage: $0 {gui|weather|off|coding|on [model]|architect|3gpu [model]|gamedev|free|toggle|status|status-json}" >&2
+    echo "Usage: $0 {gui|weather|off|gamedev-4060|split|coding|on [model]|architect|3gpu [model]|gamedev|free|toggle|status|status-json}" >&2
     exit 1
     ;;
 esac

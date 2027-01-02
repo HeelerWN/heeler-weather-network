@@ -40,6 +40,15 @@ const NWS_LEGEND: [string, string][] = [
   ['70+', '#ff00ff'],
 ];
 
+const PROB35_LEGEND: [string, string][] = [
+  ['15%', '#10b981'],
+  ['30%', '#06b6d4'],
+  ['50%', '#facc15'],
+  ['70%', '#f97316'],
+  ['85%', '#ef4444'],
+  ['95%+', '#d946ef'],
+];
+
 export function AiFutureRadarPanel({
   selectedLocation,
   darkMode,
@@ -54,6 +63,7 @@ export function AiFutureRadarPanel({
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [speedMs, setSpeedMs] = useState<number>(750);
   const [opacity, setOpacity] = useState<number>(0.82);
+  const [viewKind, setViewKind] = useState<'dbz' | 'prob35'>('dbz');
   const { tabVisible, resumeTick } = usePageWake();
   const lastFetchRef = useRef<number>(0);
 
@@ -73,10 +83,14 @@ export function AiFutureRadarPanel({
       const res = await api.radarNowcast(bypassCache);
       setData(res);
       lastFetchRef.current = Date.now();
-      // Preload all 9 nowcast PNGs in browser memory so loop transitions are instant
+      // Preload all 9 nowcast PNGs (+ LINDA-P probability overlays when active) in browser memory so loop transitions are instant
       res.frames.forEach((f) => {
         const img = new Image();
         img.src = resolveApiUrl(f.image_url);
+        if (f.prob35_image_url) {
+          const pImg = new Image();
+          pImg.src = resolveApiUrl(f.prob35_image_url);
+        }
       });
     } catch (e) {
       if (!silent) {
@@ -98,17 +112,36 @@ export function AiFutureRadarPanel({
     return () => window.clearInterval(iv);
   }, [tabVisible, resumeTick]);
 
-  // Playback timer (paused when tab is hidden)
+  // Playback timer (paused when tab is hidden; in LINDA-P prob35 mode, loop forecast frames +15m..+120m)
   const totalFrames = data?.frames.length ?? 0;
+  const hasProb35Overlay = Boolean(data?.frames.some((f) => Boolean(f.prob35_image_url)));
+  useEffect(() => {
+    if (!data) return;
+    if (viewKind === 'prob35') {
+      if (!hasProb35Overlay) {
+        setViewKind('dbz');
+      } else if (activeIdx === 0 && totalFrames > 1) {
+        setActiveIdx(1);
+      }
+    }
+  }, [data, viewKind, hasProb35Overlay, activeIdx, totalFrames]);
+
   useEffect(() => {
     if (!isPlaying || !tabVisible || totalFrames <= 1) return;
-    const isLast = activeIdx === totalFrames - 1;
+    const minIdx = viewKind === 'prob35' && totalFrames > 1 ? 1 : 0;
+    const span = totalFrames - minIdx;
+    if (span <= 1) return;
+    const isLast = activeIdx >= totalFrames - 1;
     const t = window.setTimeout(
-      () => setActiveIdx((prev) => (prev + 1) % totalFrames),
+      () =>
+        setActiveIdx((prev) => {
+          const base = Math.max(minIdx, prev);
+          return minIdx + ((base - minIdx + 1) % span);
+        }),
       isLast ? speedMs * 2.1 : speedMs
     );
     return () => window.clearTimeout(t);
-  }, [isPlaying, tabVisible, totalFrames, activeIdx, speedMs]);
+  }, [isPlaying, tabVisible, totalFrames, activeIdx, speedMs, viewKind]);
 
   // Initialize Leaflet map once
   useEffect(() => {
@@ -230,12 +263,22 @@ export function AiFutureRadarPanel({
       .addTo(map);
   }, [selectedLocation]);
 
-  // Swap active AI Nowcast image overlay smoothly
+  // Swap active AI Nowcast image overlay smoothly (Reflectivity dBZ or LINDA-P P(Z >= 35 dBZ))
   const activeFrame = data?.frames[Math.min(activeIdx, Math.max(0, totalFrames - 1))] ?? null;
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !data || !activeFrame) return;
-    const url = resolveApiUrl(activeFrame.image_url);
+    if (viewKind === 'prob35' && !activeFrame.prob35_image_url) {
+      if (overlayRef.current) {
+        overlayRef.current.setOpacity(0);
+      }
+      return;
+    }
+    const chosenPath =
+      viewKind === 'prob35' && activeFrame.prob35_image_url
+        ? activeFrame.prob35_image_url
+        : activeFrame.image_url;
+    const url = resolveApiUrl(chosenPath);
     if (!overlayRef.current) {
       overlayRef.current = L.imageOverlay(url, data.bounds, {
         pane: 'surfacePane',
@@ -247,12 +290,18 @@ export function AiFutureRadarPanel({
       overlayRef.current.setBounds(L.latLngBounds(data.bounds));
       overlayRef.current.setOpacity(opacity);
     }
-  }, [data, activeFrame, opacity]);
+  }, [data, activeFrame, opacity, viewKind]);
 
   const stepFrame = (delta: number) => {
     if (totalFrames <= 0) return;
     setIsPlaying(false);
-    setActiveIdx((prev) => (prev + delta + totalFrames) % totalFrames);
+    const minIdx = viewKind === 'prob35' && totalFrames > 1 ? 1 : 0;
+    const span = totalFrames - minIdx;
+    if (span <= 0) return;
+    setActiveIdx((prev) => {
+      const base = Math.max(minIdx, prev);
+      return minIdx + ((base - minIdx + delta + span) % span);
+    });
   };
 
   const dbzLabel = (dbz: number) =>
@@ -290,7 +339,41 @@ export function AiFutureRadarPanel({
               </span>
             )}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {hasProb35Overlay && (
+              <div
+                role="group"
+                aria-label="Future radar layer"
+                className="inline-flex items-center rounded-lg bg-slate-100 dark:bg-slate-950 p-0.5 border border-slate-200 dark:border-slate-700 text-xs"
+              >
+                <button
+                  type="button"
+                  onClick={() => setViewKind('dbz')}
+                  className={`px-2 py-1 rounded-md font-semibold transition cursor-pointer ${
+                    viewKind === 'dbz'
+                      ? 'bg-violet-600 text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Reflectivity (dBZ)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setViewKind('prob35');
+                    if (activeIdx === 0 && totalFrames > 1) setActiveIdx(1);
+                  }}
+                  title="LINDA-P flow-aligned anisotropic storm probability P(Z ≥ 35 dBZ)"
+                  className={`px-2 py-1 rounded-md font-semibold transition cursor-pointer ${
+                    viewKind === 'prob35'
+                      ? 'bg-fuchsia-600 text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Storm Prob (≥35 dBZ)
+                </button>
+              </div>
+            )}
             <button
               type="button"
               onClick={() => loadNowcast(true)}
@@ -321,7 +404,11 @@ export function AiFutureRadarPanel({
               <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5">
                 {dbzLabel(data.summary.forecast_max_dbz_ar)}
                 <span className="ml-1.5 text-[11px] font-normal text-slate-500 dark:text-slate-400">
-                  ({data.summary.current_max_dbz_ar.toFixed(0)} → {data.summary.forecast_max_dbz_ar.toFixed(0)} dBZ · {data.summary.rain_coverage_2h_pct}% of AR)
+                  ({data.summary.current_max_dbz_ar.toFixed(0)} → {data.summary.forecast_max_dbz_ar.toFixed(0)} dBZ · {data.summary.rain_coverage_2h_pct}% of AR
+                  {data.summary.max_prob_35dbz_2h_pct != null && data.summary.max_prob_35dbz_2h_pct >= 5
+                    ? ` · P(≥35 dBZ) ${Math.round(data.summary.max_prob_35dbz_2h_pct)}%`
+                    : ''}
+                  )
                 </span>
               </div>
             </div>
@@ -394,24 +481,39 @@ export function AiFutureRadarPanel({
 
           {data && (
             <div className="flex flex-wrap items-center gap-1">
-              {data.frames.map((f, idx) => (
-                <button
-                  key={f.offset_min}
-                  type="button"
-                  onClick={() => {
-                    setIsPlaying(false);
-                    setActiveIdx(idx);
-                  }}
-                  title={`${f.label} · ${f.valid_label_ct} (Peak ${f.max_dbz} dBZ)`}
-                  className={`px-2 py-1 rounded-md text-[11px] font-mono font-bold transition cursor-pointer ${
-                    idx === activeIdx
-                      ? 'bg-violet-600 text-white shadow-sm'
-                      : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:border-violet-500/60'
-                  }`}
-                >
-                  {f.label}
-                </button>
-              ))}
+              {data.frames.map((f, idx) => {
+                const disabledNowInProb = viewKind === 'prob35' && f.offset_min === 0;
+                return (
+                  <button
+                    key={f.offset_min}
+                    type="button"
+                    disabled={disabledNowInProb}
+                    onClick={() => {
+                      if (disabledNowInProb) return;
+                      setIsPlaying(false);
+                      setActiveIdx(idx);
+                    }}
+                    title={
+                      disabledNowInProb
+                        ? 'Switch to Reflectivity (dBZ) to view the current t=0 radar scan'
+                        : `${f.label} · ${f.valid_label_ct} (Peak ${f.max_dbz} dBZ${
+                            f.max_prob_35dbz_pct != null ? ` · P(≥35 dBZ) ${Math.round(f.max_prob_35dbz_pct)}%` : ''
+                          })`
+                    }
+                    className={`px-2 py-1 rounded-md text-[11px] font-mono font-bold transition ${
+                      disabledNowInProb
+                        ? 'opacity-40 cursor-not-allowed bg-slate-100 dark:bg-slate-950 text-slate-400 border border-slate-200 dark:border-slate-800'
+                        : idx === activeIdx
+                        ? viewKind === 'prob35'
+                          ? 'bg-fuchsia-600 text-white shadow-sm cursor-pointer'
+                          : 'bg-violet-600 text-white shadow-sm cursor-pointer'
+                        : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:border-violet-500/60 cursor-pointer'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>
@@ -427,14 +529,33 @@ export function AiFutureRadarPanel({
         {/* Top-Right Active Forecast Timestamp HUD */}
         {activeFrame && (
           <div className="pointer-events-none absolute top-3 right-3 z-[500] rounded-xl bg-slate-950/90 backdrop-blur border border-violet-500/45 px-3 py-2 shadow-lg text-right">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-violet-300">
-              {activeFrame.offset_min === 0 ? 'LIVE RADAR (NOW)' : `AI FUTURE RADAR ${activeFrame.label}`}
+            <div className={`text-[10px] font-bold uppercase tracking-wider ${viewKind === 'prob35' ? 'text-fuchsia-300' : 'text-violet-300'}`}>
+              {activeFrame.offset_min === 0
+                ? 'LIVE RADAR (NOW)'
+                : viewKind === 'prob35'
+                ? `LINDA-P STORM PROBABILITY ${activeFrame.label}`
+                : `AI FUTURE RADAR ${activeFrame.label}`}
             </div>
             <div className="text-sm font-extrabold font-mono text-white">
               {activeFrame.valid_label_ct}
             </div>
             <div className="text-[10.5px] font-mono text-slate-300">
-              Peak: {dbzLabel(activeFrame.max_dbz)} ({activeFrame.max_dbz.toFixed(0)} dBZ)
+              {viewKind === 'prob35' ? (
+                <>
+                  Peak P(≥35 dBZ): {Math.round(activeFrame.max_prob_35dbz_pct ?? 0)}%
+                  {activeFrame.max_prob_45dbz_pct != null && activeFrame.max_prob_45dbz_pct >= 5
+                    ? ` · P(≥45 dBZ) ${Math.round(activeFrame.max_prob_45dbz_pct)}%`
+                    : ''}{' '}
+                  · {activeFrame.max_dbz.toFixed(0)} dBZ
+                </>
+              ) : (
+                <>
+                  Peak: {dbzLabel(activeFrame.max_dbz)} ({activeFrame.max_dbz.toFixed(0)} dBZ)
+                  {activeFrame.max_prob_35dbz_pct != null && activeFrame.offset_min > 0 && (
+                    <> · P(≥35 dBZ) {Math.round(activeFrame.max_prob_35dbz_pct)}%</>
+                  )}
+                </>
+              )}
             </div>
           </div>
         )}
@@ -451,19 +572,38 @@ export function AiFutureRadarPanel({
         )}
       </div>
 
-      {/* NWS dBZ Legend + Life-Safety Note */}
+      {/* Dynamic dBZ / LINDA-P Storm Probability Legend + Life-Safety Note */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/75 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="font-semibold text-slate-700 dark:text-slate-200">Rain &amp; Storm Intensity (dBZ):</span>
-          {NWS_LEGEND.map(([lbl, color]) => (
-            <span key={lbl} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
-              <span className="w-2.5 h-2.5 rounded-sm border border-white/25" style={{ background: color }} />
-              <span className="font-mono text-[10.5px]">{lbl}</span>
-            </span>
-          ))}
-          <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
-            (Green = Light · Yellow = Moderate · Red = Heavy · Purple = Hail)
-          </span>
+          {viewKind === 'prob35' ? (
+            <>
+              <span className="font-semibold text-slate-700 dark:text-slate-200">
+                Storm Probability P(≥35 dBZ):
+              </span>
+              {PROB35_LEGEND.map(([lbl, color]) => (
+                <span key={lbl} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                  <span className="w-2.5 h-2.5 rounded-sm border border-white/25" style={{ background: color }} />
+                  <span className="font-mono text-[10.5px]">{lbl}</span>
+                </span>
+              ))}
+              <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                (LINDA-P anisotropic Lagrangian ensemble + GOES-19 Pre-Radar CI)
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="font-semibold text-slate-700 dark:text-slate-200">Rain &amp; Storm Intensity (dBZ):</span>
+              {NWS_LEGEND.map(([lbl, color]) => (
+                <span key={lbl} className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                  <span className="w-2.5 h-2.5 rounded-sm border border-white/25" style={{ background: color }} />
+                  <span className="font-mono text-[10.5px]">{lbl}</span>
+                </span>
+              ))}
+              <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                (Green = Light · Yellow = Moderate · Red = Heavy · Purple = Hail)
+              </span>
+            </>
+          )}
         </div>
         <span className="text-[11px] text-slate-500 dark:text-slate-400">
           AI projection — switch back to Live Radar to view active NWS warning boxes, and always follow official NWS warnings.

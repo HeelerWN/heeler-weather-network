@@ -37,6 +37,11 @@ pub const HRRR_SUBHF_CACHE_KEY: &str = "noaa_hrrr_subhf:v1";
 pub const GFS_S3_SEVERE_CACHE_KEY: &str = "noaa_gfs_s3_severe:v1";
 pub const GFS_S3_SYNOPTIC_CACHE_KEY: &str = "noaa_gfs_s3_synoptic:v1";
 pub const FLASH_HYDRO_CACHE_KEY: &str = "noaa_nssl_flash_hydro:v1";
+pub const DWD_ICON_DIRECT_CACHE_KEY: &str = "dwd_icon_direct:v1";
+pub const DWD_ICON_EPS_DIRECT_CACHE_KEY: &str = "dwd_icon_eps_direct:v1";
+pub const ECCC_DIRECT_CACHE_KEY: &str = "eccc_direct:v1";
+pub const ECCC_GEPS_DIRECT_CACHE_KEY: &str = "eccc_geps_direct:v1";
+pub const URMA_LATEST_CACHE_KEY: &str = "noaa_urma_s3:v1";
 
 const NBM_TTL_SECS: i64 = 10_800; // 3 hours
 const HRRR_TTL_SECS: i64 = 3_600; // 1 hour
@@ -54,6 +59,9 @@ const NOAA_GEFS_D48_TTL_SECS: i64 = 21_600; // 6 hours
 const HRRR_SUBHF_TTL_SECS: i64 = 1_800; // 30 minutes
 const GFS_S3_SEVERE_TTL_SECS: i64 = 10_800; // 3 hours
 const GFS_S3_SYNOPTIC_TTL_SECS: i64 = 21_600; // 6 hours
+const DWD_ICON_TTL_SECS: i64 = 14_400; // 4 hours (refreshes every 6h cycle)
+const ECCC_TTL_SECS: i64 = 14_400; // 4 hours (refreshes every 6h/12h cycle)
+const URMA_LATEST_TTL_SECS: i64 = 3_600; // 1 hour
 
 static NBM_SEM: OnceLock<Semaphore> = OnceLock::new();
 static HRRR_SEM: OnceLock<Semaphore> = OnceLock::new();
@@ -71,6 +79,11 @@ static NOAA_GEFS_D48_SEM: OnceLock<Semaphore> = OnceLock::new();
 static HRRR_SUBHF_SEM: OnceLock<Semaphore> = OnceLock::new();
 static GFS_S3_SEVERE_SEM: OnceLock<Semaphore> = OnceLock::new();
 static GFS_S3_SYNOPTIC_SEM: OnceLock<Semaphore> = OnceLock::new();
+static DWD_ICON_DET_SEM: OnceLock<Semaphore> = OnceLock::new();
+static DWD_ICON_ENS_SEM: OnceLock<Semaphore> = OnceLock::new();
+static ECCC_DET_SEM: OnceLock<Semaphore> = OnceLock::new();
+static ECCC_ENS_SEM: OnceLock<Semaphore> = OnceLock::new();
+static URMA_LATEST_SEM: OnceLock<Semaphore> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NbmCityDay {
@@ -2092,6 +2105,511 @@ pub async fn fetch_flash_hydro_snapshot(
         Err(e) => {
             warn!("Direct AWS S3 NSSL FLASH 1km refresh error: {}", e);
             if let Some(stale) = get_cached_flash_hydro(cache) {
+                return Ok(stale);
+            }
+            Err(e)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectGlobalHourlyPoint {
+    pub time_ct: String,
+    pub lead_h: u16,
+    pub temp_f: Option<f64>,
+    pub dew_f: Option<f64>,
+    pub wind_mph: Option<f64>,
+    pub gust_mph: Option<f64>,
+    pub cloud_pct: Option<f64>,
+    #[serde(default)]
+    pub qpf_step_in: f64,
+    #[serde(default = "default_step_hours")]
+    pub step_hours: u8,
+}
+
+fn default_step_hours() -> u8 {
+    3
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectGlobalDailyPoint {
+    pub date: String,
+    pub tmax_f: Option<f64>,
+    pub tmin_f: Option<f64>,
+    #[serde(default)]
+    pub qpf_in: f64,
+    pub wind_max_mph: Option<f64>,
+    pub dew_mean_f: Option<f64>,
+    pub cloud_mean_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DirectGlobalCitySeries {
+    #[serde(default)]
+    pub hourly: Vec<DirectGlobalHourlyPoint>,
+    #[serde(default)]
+    pub daily: Vec<DirectGlobalDailyPoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectGlobalDetSnapshot {
+    pub model: String,
+    pub cycle_utc: String,
+    pub cycle_label: String,
+    pub records_decoded: usize,
+    pub elapsed_ms: u64,
+    pub cities: HashMap<String, DirectGlobalCitySeries>,
+}
+
+impl DirectGlobalDetSnapshot {
+    pub fn lookup_city(&self, city_id: &str, lat: f64, lon: f64) -> Option<&DirectGlobalCitySeries> {
+        if let Some(c) = self.cities.get(city_id) {
+            return Some(c);
+        }
+        let mut best: Option<(f64, &DirectGlobalCitySeries)> = None;
+        for loc in domain_locations() {
+            if let Some(c) = self.cities.get(&loc.id) {
+                let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                if d <= 38.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    best = Some((d, c));
+                }
+            }
+        }
+        best.map(|(_, c)| c)
+    }
+
+    pub fn lookup_day(
+        &self,
+        city_id: &str,
+        lat: f64,
+        lon: f64,
+        date_iso: &str,
+    ) -> Option<&DirectGlobalDailyPoint> {
+        self.lookup_city(city_id, lat, lon)?
+            .daily
+            .iter()
+            .find(|r| r.date == date_iso)
+    }
+
+    /// Linearly interpolates 3-hourly / 6-hourly direct DWD ICON or ECCC RDPS/GDPS guidance onto
+    /// any target Central-Time hour `YYYY-MM-DDTHH:00` (distributing step QPF evenly across `step_hours`).
+    pub fn sample_hourly_interpolated(
+        &self,
+        city_id: &str,
+        lat: f64,
+        lon: f64,
+        time_ct: &str,
+    ) -> Option<(f64, Option<f64>, Option<f64>, Option<f64>, Option<f64>, f64)> {
+        let series = &self.lookup_city(city_id, lat, lon)?.hourly;
+        if series.is_empty() {
+            return None;
+        }
+        let key_hr = time_ct.get(0..16).unwrap_or(time_ct);
+        if let Some((idx, exact)) = series.iter().enumerate().find(|(_, h)| h.time_ct == key_hr) {
+            let t = exact.temp_f?;
+            let inferred_step = if idx > 0 && exact.lead_h > series[idx - 1].lead_h {
+                (exact.lead_h - series[idx - 1].lead_h).max(1) as f64
+            } else {
+                exact.step_hours.max(1) as f64
+            };
+            let eff_step = (exact.step_hours.max(1) as f64).max(inferred_step);
+            let q_hr = exact.qpf_step_in / eff_step;
+            return Some((t, exact.dew_f, exact.wind_mph, exact.gust_mph, exact.cloud_pct, q_hr));
+        }
+        let parse_ct = |s: &str| -> Option<i64> {
+            chrono::NaiveDateTime::parse_from_str(s.get(0..16)?, "%Y-%m-%dT%H:%M")
+                .ok()
+                .map(|dt| dt.and_utc().timestamp())
+        };
+        let target_ts = parse_ct(key_hr)?;
+        for pair in series.windows(2) {
+            let (Some(t0), Some(t1)) = (parse_ct(&pair[0].time_ct), parse_ct(&pair[1].time_ct)) else {
+                continue;
+            };
+            if target_ts >= t0 && target_ts <= t1 && t1 > t0 && (t1 - t0) <= 6 * 3600 {
+                let f = (target_ts - t0) as f64 / (t1 - t0) as f64;
+                let lerp_opt = |a: Option<f64>, b: Option<f64>| -> Option<f64> {
+                    match (a, b) {
+                        (Some(va), Some(vb)) => Some(va + f * (vb - va)),
+                        (Some(va), None) => Some(va),
+                        (None, Some(vb)) => Some(vb),
+                        _ => None,
+                    }
+                };
+                let tf = lerp_opt(pair[0].temp_f, pair[1].temp_f)?;
+                let gap_hrs = ((t1 - t0) / 3600).max(1) as f64;
+                let eff_step = (pair[1].step_hours.max(1) as f64).max(gap_hrs);
+                let q_hr = pair[1].qpf_step_in / eff_step;
+                return Some((
+                    tf,
+                    lerp_opt(pair[0].dew_f, pair[1].dew_f),
+                    lerp_opt(pair[0].wind_mph, pair[1].wind_mph),
+                    lerp_opt(pair[0].gust_mph, pair[1].gust_mph),
+                    lerp_opt(pair[0].cloud_pct, pair[1].cloud_pct),
+                    q_hr,
+                ));
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectEnsCityDay {
+    pub date: String,
+    pub high_p10_f: Option<f64>,
+    #[serde(default)]
+    pub high_p25_f: Option<f64>,
+    pub high_p50_f: Option<f64>,
+    #[serde(default)]
+    pub high_p75_f: Option<f64>,
+    pub high_p90_f: Option<f64>,
+    pub low_p10_f: Option<f64>,
+    #[serde(default)]
+    pub low_p25_f: Option<f64>,
+    pub low_p50_f: Option<f64>,
+    #[serde(default)]
+    pub low_p75_f: Option<f64>,
+    pub low_p90_f: Option<f64>,
+    #[serde(default)]
+    pub pop_pct: u8,
+    #[serde(default)]
+    pub snow_prob_pct: u8,
+    #[serde(default)]
+    pub ice_prob_pct: u8,
+    #[serde(default)]
+    pub qpf_p50_in: f64,
+    #[serde(default)]
+    pub qpf_p90_in: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectEnsSnapshot {
+    pub model: String,
+    pub cycle_utc: String,
+    pub cycle_label: String,
+    pub member_count: usize,
+    #[serde(default)]
+    pub sampled_members: usize,
+    pub records_decoded: usize,
+    pub elapsed_ms: u64,
+    pub cities: HashMap<String, Vec<DirectEnsCityDay>>,
+}
+
+impl DirectEnsSnapshot {
+    pub fn lookup_day(
+        &self,
+        city_id: &str,
+        lat: f64,
+        lon: f64,
+        date_iso: &str,
+    ) -> Option<&DirectEnsCityDay> {
+        let rows = self.cities.get(city_id).or_else(|| {
+            let mut best: Option<(f64, &Vec<DirectEnsCityDay>)> = None;
+            for loc in domain_locations() {
+                if let Some(r) = self.cities.get(&loc.id) {
+                    let d = crate::services::nws::haversine_miles(lat, lon, loc.lat, loc.lon);
+                    if d <= 38.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                        best = Some((d, r));
+                    }
+                }
+            }
+            best.map(|(_, r)| r)
+        })?;
+        rows.iter().find(|r| r.date == date_iso)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UrmaCityPoint {
+    pub temp_f: Option<f64>,
+    pub dewpoint_f: Option<f64>,
+    pub wind_mph: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UrmaLatestSnapshot {
+    pub analysis_utc: String,
+    pub analysis_label: String,
+    pub grid_pixels: usize,
+    pub valid_temp_pixels: usize,
+    #[serde(default)]
+    pub mean_analysis_err_f: f64,
+    pub cities: HashMap<String, UrmaCityPoint>,
+    pub elapsed_ms: u64,
+}
+
+pub fn get_cached_dwd_icon_direct(cache: &CacheStore) -> Option<DirectGlobalDetSnapshot> {
+    cache
+        .get_fresh::<DirectGlobalDetSnapshot>(DWD_ICON_DIRECT_CACHE_KEY)
+        .or_else(|| {
+            cache
+                .get_stale_with_age::<DirectGlobalDetSnapshot>(DWD_ICON_DIRECT_CACHE_KEY)
+                .filter(|(_, age)| *age <= 64_800)
+                .map(|(v, _)| v)
+        })
+}
+
+pub fn get_cached_dwd_icon_eps_direct(cache: &CacheStore) -> Option<DirectEnsSnapshot> {
+    cache
+        .get_fresh::<DirectEnsSnapshot>(DWD_ICON_EPS_DIRECT_CACHE_KEY)
+        .or_else(|| {
+            cache
+                .get_stale_with_age::<DirectEnsSnapshot>(DWD_ICON_EPS_DIRECT_CACHE_KEY)
+                .filter(|(_, age)| *age <= 64_800)
+                .map(|(v, _)| v)
+        })
+}
+
+pub fn get_cached_eccc_direct(cache: &CacheStore) -> Option<DirectGlobalDetSnapshot> {
+    cache
+        .get_fresh::<DirectGlobalDetSnapshot>(ECCC_DIRECT_CACHE_KEY)
+        .or_else(|| {
+            cache
+                .get_stale_with_age::<DirectGlobalDetSnapshot>(ECCC_DIRECT_CACHE_KEY)
+                .filter(|(_, age)| *age <= 64_800)
+                .map(|(v, _)| v)
+        })
+}
+
+pub fn get_cached_eccc_geps_direct(cache: &CacheStore) -> Option<DirectEnsSnapshot> {
+    cache
+        .get_fresh::<DirectEnsSnapshot>(ECCC_GEPS_DIRECT_CACHE_KEY)
+        .or_else(|| {
+            cache
+                .get_stale_with_age::<DirectEnsSnapshot>(ECCC_GEPS_DIRECT_CACHE_KEY)
+                .filter(|(_, age)| *age <= 86_400)
+                .map(|(v, _)| v)
+        })
+}
+
+pub fn get_cached_urma_latest(cache: &CacheStore) -> Option<UrmaLatestSnapshot> {
+    cache
+        .get_fresh::<UrmaLatestSnapshot>(URMA_LATEST_CACHE_KEY)
+        .or_else(|| {
+            cache
+                .get_stale_with_age::<UrmaLatestSnapshot>(URMA_LATEST_CACHE_KEY)
+                .filter(|(_, age)| *age <= 43_200)
+                .map(|(v, _)| v)
+        })
+}
+
+pub async fn fetch_dwd_icon_direct_snapshot(
+    cache: &CacheStore,
+    data_dir: &str,
+) -> Result<DirectGlobalDetSnapshot> {
+    if let Some(f) = cache.get_fresh::<DirectGlobalDetSnapshot>(DWD_ICON_DIRECT_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = DWD_ICON_DET_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("DWD ICON det semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<DirectGlobalDetSnapshot>(DWD_ICON_DIRECT_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker_args::<DirectGlobalDetSnapshot>(
+        "dwd_icon_worker.py",
+        &["--mode", "det", "--cache-dir", &lut_dir],
+        150,
+    )
+    .await
+    {
+        Ok(snap) => {
+            info!(
+                "Direct Open-Data {} refreshed in {}ms ({} records, {} hubs).",
+                snap.cycle_label,
+                snap.elapsed_ms,
+                snap.records_decoded,
+                snap.cities.len()
+            );
+            cache.set(DWD_ICON_DIRECT_CACHE_KEY, &snap, DWD_ICON_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Direct DWD ICON 13km refresh error (Open-Meteo backup remains active): {}", e);
+            if let Some(stale) = get_cached_dwd_icon_direct(cache) {
+                return Ok(stale);
+            }
+            Err(e)
+        }
+    }
+}
+
+pub async fn fetch_dwd_icon_eps_direct_snapshot(
+    cache: &CacheStore,
+    data_dir: &str,
+) -> Result<DirectEnsSnapshot> {
+    if let Some(f) = cache.get_fresh::<DirectEnsSnapshot>(DWD_ICON_EPS_DIRECT_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = DWD_ICON_ENS_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("DWD ICON-EPS semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<DirectEnsSnapshot>(DWD_ICON_EPS_DIRECT_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker_args::<DirectEnsSnapshot>(
+        "dwd_icon_worker.py",
+        &["--mode", "ens", "--cache-dir", &lut_dir],
+        135,
+    )
+    .await
+    {
+        Ok(snap) => {
+            info!(
+                "Direct Open-Data {} refreshed in {}ms ({}/{} members, {} records).",
+                snap.cycle_label,
+                snap.elapsed_ms,
+                snap.sampled_members,
+                snap.member_count,
+                snap.records_decoded
+            );
+            cache.set(DWD_ICON_EPS_DIRECT_CACHE_KEY, &snap, DWD_ICON_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Direct DWD ICON-EPS 40m refresh error (Open-Meteo backup remains active): {}", e);
+            if let Some(stale) = get_cached_dwd_icon_eps_direct(cache) {
+                return Ok(stale);
+            }
+            Err(e)
+        }
+    }
+}
+
+pub async fn fetch_eccc_direct_snapshot(
+    cache: &CacheStore,
+    data_dir: &str,
+) -> Result<DirectGlobalDetSnapshot> {
+    if let Some(f) = cache.get_fresh::<DirectGlobalDetSnapshot>(ECCC_DIRECT_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = ECCC_DET_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("ECCC RDPS/GDPS semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<DirectGlobalDetSnapshot>(ECCC_DIRECT_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker_args::<DirectGlobalDetSnapshot>(
+        "eccc_worker.py",
+        &["--mode", "det", "--cache-dir", &lut_dir],
+        150,
+    )
+    .await
+    {
+        Ok(snap) => {
+            info!(
+                "Direct ECCC MSC Datamart {} refreshed in {}ms ({} records, {} hubs).",
+                snap.cycle_label,
+                snap.elapsed_ms,
+                snap.records_decoded,
+                snap.cities.len()
+            );
+            cache.set(ECCC_DIRECT_CACHE_KEY, &snap, ECCC_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Direct ECCC RDPS/GDPS refresh error (Open-Meteo backup remains active): {}", e);
+            if let Some(stale) = get_cached_eccc_direct(cache) {
+                return Ok(stale);
+            }
+            Err(e)
+        }
+    }
+}
+
+pub async fn fetch_eccc_geps_direct_snapshot(
+    cache: &CacheStore,
+    data_dir: &str,
+) -> Result<DirectEnsSnapshot> {
+    if let Some(f) = cache.get_fresh::<DirectEnsSnapshot>(ECCC_GEPS_DIRECT_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = ECCC_ENS_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("ECCC GEPS semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<DirectEnsSnapshot>(ECCC_GEPS_DIRECT_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker_args::<DirectEnsSnapshot>(
+        "eccc_worker.py",
+        &["--mode", "ens", "--cache-dir", &lut_dir],
+        135,
+    )
+    .await
+    {
+        Ok(snap) => {
+            info!(
+                "Direct ECCC MSC Datamart {} refreshed in {}ms ({}/{} members, {} records).",
+                snap.cycle_label,
+                snap.elapsed_ms,
+                snap.sampled_members,
+                snap.member_count,
+                snap.records_decoded
+            );
+            cache.set(ECCC_GEPS_DIRECT_CACHE_KEY, &snap, ECCC_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Direct ECCC GEPS 21m refresh error (Open-Meteo backup remains active): {}", e);
+            if let Some(stale) = get_cached_eccc_geps_direct(cache) {
+                return Ok(stale);
+            }
+            Err(e)
+        }
+    }
+}
+
+pub async fn fetch_urma_latest_snapshot(
+    cache: &CacheStore,
+    data_dir: &str,
+) -> Result<UrmaLatestSnapshot> {
+    if let Some(f) = cache.get_fresh::<UrmaLatestSnapshot>(URMA_LATEST_CACHE_KEY) {
+        return Ok(f);
+    }
+    let _permit = URMA_LATEST_SEM
+        .get_or_init(|| Semaphore::new(1))
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("NOAA URMA semaphore closed: {}", e))?;
+    if let Some(f) = cache.get_fresh::<UrmaLatestSnapshot>(URMA_LATEST_CACHE_KEY) {
+        return Ok(f);
+    }
+    let lut_dir = format!("{}/radar_cache", data_dir);
+    match run_json_worker_args::<UrmaLatestSnapshot>(
+        "urma_spatial_worker.py",
+        &["--mode", "latest", "--cache-dir", &lut_dir],
+        60,
+    )
+    .await
+    {
+        Ok(snap) => {
+            info!(
+                "Direct AWS S3 {} refreshed in {}ms ({}/{} valid 2.5km pixels, mean err {:.2}°F).",
+                snap.analysis_label,
+                snap.elapsed_ms,
+                snap.valid_temp_pixels,
+                snap.grid_pixels,
+                snap.mean_analysis_err_f
+            );
+            cache.set(URMA_LATEST_CACHE_KEY, &snap, URMA_LATEST_TTL_SECS);
+            Ok(snap)
+        }
+        Err(e) => {
+            warn!("Direct AWS S3 NOAA URMA 2.5km refresh error: {}", e);
+            if let Some(stale) = get_cached_urma_latest(cache) {
                 return Ok(stale);
             }
             Err(e)

@@ -530,7 +530,7 @@ function buildBrandedShareGraphicCanvas(
   ctx.fillStyle = '#94a3b8';
   ctx.font = '600 14px system-ui, sans-serif';
   ctx.fillText(
-    `Avg ±${Math.max(2, Math.round(data.avg_spread_deg_f / 2))}°F · ${data.ensemble_member_count || 203} Global Forecast Runs`,
+    `Avg ±${Math.max(2, Math.round(data.avg_spread_deg_f / 2))}°F · ${data.ensemble_member_count || 243} Global Forecast Runs`,
     lx + 232,
     ly + 44
   );
@@ -761,7 +761,7 @@ function buildBrandedShareGraphicCanvas(
   ctx.fillStyle = '#94a3b8';
   ctx.font = '600 15px system-ui, sans-serif';
   const modelFamilyLabel = (data.ensemble_member_count || 0) >= 100
-    ? 'Global Forecast Blend (U.S., Euro, Canadian & U.K. Models)'
+    ? '5-Center Global Forecast Blend (U.S., Euro, German DWD, Canadian & U.K. Models)'
     : 'Direct AWS S3 Dual-AI Blend (ECMWF AIFS-ENS + NOAA AI-GEFS)';
   ctx.fillText(
     `${modelFamilyLabel} · 6-Hr Shift: ${data.trend_vs_prev_run.label}`,
@@ -2037,7 +2037,7 @@ export function LongRangePage({
         <ForecastLoadingCard
           accent="indigo"
           title="Preparing Days 6–14 Long Range Pattern Outlook..."
-          detail="Blending 203 global forecast runs (U.S., Euro, Canadian &amp; U.K. models), jet stream pattern maps, official NOAA outlooks, and Arkansas snow odds..."
+          detail="Blending 243 global forecast runs across 5 centers (U.S., Euro, German DWD, Canadian &amp; U.K. models), jet stream pattern maps, official NOAA outlooks, and Arkansas snow odds..."
         />
       </div>
     );
@@ -2070,7 +2070,7 @@ export function LongRangePage({
         <ForecastLoadingCard
           accent="indigo"
           title="Preparing Days 6–14 Long Range Pattern Outlook..."
-          detail="Loading 4-center Dual-AI ensemble spreads, 500mb steering maps, and Official NOAA CPC comparisons..."
+          detail="Loading 5-center 243-member Dual-AI ensemble spreads, 500mb steering maps, and Official NOAA CPC comparisons..."
         />
       </div>
     );
@@ -2116,7 +2116,7 @@ export function LongRangePage({
         <ForecastUpdatingBanner
           accent="indigo"
           message="Updating Days 6–14 Long Range Pattern Outlook..."
-          detail="Recalculating 203-member ensemble spread, Arkansas snow potential, and AI briefing..."
+          detail="Recalculating 243-member 5-center ensemble spread, Arkansas snow potential, and AI briefing..."
         />
       )}
       {/* Top Status & 6-Hour Schedule Header */}
@@ -2141,7 +2141,7 @@ export function LongRangePage({
               {data.pattern_headline}
             </h1>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Centered for <strong className="text-slate-800 dark:text-slate-200">{data.location.name}, {data.location.state}</strong> · Pattern &amp; probability guidance from {data.ensemble_member_count || 203} global forecast runs ({(data.ensemble_member_count || 0) >= 100 ? 'U.S., Euro, Canadian & U.K. models' : 'Direct AWS S3 Dual-AI Euro AIFS-ENS + NOAA AI-GEFS backup'})
+              Centered for <strong className="text-slate-800 dark:text-slate-200">{data.location.name}, {data.location.state}</strong> · Pattern &amp; probability guidance from {data.ensemble_member_count || 243} global forecast runs ({(data.ensemble_member_count || 0) >= 100 ? 'U.S., Euro, German DWD, Canadian & U.K. models' : 'Direct AWS S3 Dual-AI Euro AIFS-ENS + NOAA AI-GEFS backup'})
             </p>
           </div>
 
@@ -2185,7 +2185,7 @@ export function LongRangePage({
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div className="rounded-lg border border-sky-500/30 bg-sky-500/5 dark:bg-sky-500/10 p-2.5">
                 <div className="text-[10px] font-extrabold uppercase text-sky-700 dark:text-sky-300">
-                  Heeler {data.ensemble_member_count || 203}-Member
+                  Heeler {data.ensemble_member_count || 243}-Member
                 </div>
                 <div className="font-bold text-slate-900 dark:text-white mt-0.5">
                   {formatCpcStyle(activeHeelerTemp) ?? (filteredStats?.tempTrendLabel ?? data.temp_trend_label)}
@@ -2228,7 +2228,7 @@ export function LongRangePage({
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 dark:bg-emerald-500/10 p-2.5">
                 <div className="text-[10px] font-extrabold uppercase text-emerald-700 dark:text-emerald-300">
-                  Heeler {data.ensemble_member_count || 203}-Member
+                  Heeler {data.ensemble_member_count || 243}-Member
                 </div>
                 <div className="font-bold text-slate-900 dark:text-white mt-0.5">
                   {formatCpcStyle(activeHeelerPrecip) ?? 'Equal Chances'}
@@ -2591,12 +2591,12 @@ export function LongRangePage({
                 Expected Temperature Range &amp; Odds ({data.location.name}, {data.location.state})
               </h2>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                Each bar shows the likely temperature range across {data.ensemble_member_count || 203} global forecast runs. Wider bars = more uncertainty; vertical tick = typical Arkansas high for that date.
+                Each bar shows the likely temperature range across {data.ensemble_member_count || 243} global forecast runs. Wider bars = more uncertainty; vertical tick = typical Arkansas high for that date.
               </p>
             </div>
             <span className="text-[11px] text-slate-500 dark:text-slate-400">
               {(data.ensemble_member_count || 0) >= 100
-                ? 'U.S. · Euro · Canadian · U.K. Models'
+                ? 'U.S. · Euro · German DWD · Canadian · U.K. Models'
                 : 'Direct S3 Dual-AI (Euro AIFS-ENS · NOAA AI-GEFS)'}
             </span>
           </div>

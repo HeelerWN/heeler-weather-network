@@ -29,18 +29,32 @@ struct KrigingHeadWeights {
     out_b: Vec<f64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[allow(dead_code)]
 pub struct MicroclimateMetrics {
+    #[serde(default)]
     pub idw_temp_mae_f: f64,
+    #[serde(default)]
     pub topo_temp_mae_f: f64,
+    #[serde(default)]
     pub neural_temp_mae_f: f64,
+    #[serde(default)]
+    pub inv_topo_mae_f: f64,
+    #[serde(default)]
+    pub inv_neural_mae_f: f64,
+    #[serde(default)]
     pub unseen_3yr_idw_mae_f: f64,
+    #[serde(default)]
     pub unseen_3yr_topo_mae_f: f64,
+    #[serde(default)]
     pub unseen_3yr_neural_mae_f: f64,
+    #[serde(default)]
     pub idw_dew_mae_f: f64,
+    #[serde(default)]
     pub neural_dew_mae_f: f64,
+    #[serde(default)]
     pub unseen_3yr_idw_dew_mae_f: f64,
+    #[serde(default)]
     pub unseen_3yr_neural_dew_mae_f: f64,
 }
 
@@ -51,6 +65,8 @@ struct MicroclimateArtifact {
     dew_enabled: bool,
     #[serde(default = "default_blend_alpha")]
     blend_alpha: f64,
+    #[serde(default)]
+    inv_alpha_drop: f64,
     metrics: MicroclimateMetrics,
     temp_head: KrigingHeadWeights,
     dew_head: KrigingHeadWeights,
@@ -666,7 +682,8 @@ pub fn predict_microclimate(
         eval_kriging_head_with_barrier(&art.temp_head, &temp_inp, &d2_barrier_q)
             .filter(|v| v.is_finite())
             .map(|kr_t| {
-                let alpha = art.blend_alpha.clamp(0.0, 1.0);
+                let inv_ramp = ((regime.inversion_contrast_f - 1.0) / 2.5).clamp(0.0, 1.0);
+                let alpha = (art.blend_alpha - art.inv_alpha_drop * inv_ramp).clamp(0.0, 1.0);
                 alpha * kr_t + (1.0 - alpha) * idw_topo_temp_f
             })
     } else {

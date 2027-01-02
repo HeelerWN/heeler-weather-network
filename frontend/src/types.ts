@@ -95,6 +95,46 @@ export interface CurrentConditions {
   freezing_fog_label?: string | null;
 }
 
+export interface CsgdRainfallOdds {
+  p_01_pct: number;
+  p_10_pct: number;
+  p_25_pct: number;
+  p_50_pct: number;
+  p_100_pct: number;
+  p_200_pct: number;
+  q50_in: number;
+  q90_in: number;
+}
+
+export interface ArrivalQuantileWindow {
+  hazard: string;
+  t10_label: string;
+  t50_label: string;
+  t90_label: string;
+  spread_hours: number;
+  prob_pct: number;
+  is_ongoing: boolean;
+}
+
+export interface HazardArrivalTimings {
+  precip_onset?: ArrivalQuantileWindow | null;
+  freeze_32f?: ArrivalQuantileWindow | null;
+  bridge_icing?: ArrivalQuantileWindow | null;
+  wind_35mph?: ArrivalQuantileWindow | null;
+}
+
+export interface RoadWeatherSummary {
+  min_bridge_temp_f: number;
+  min_road_temp_f: number;
+  min_air_temp_f: number;
+  max_bridge_ice_risk_pct: number;
+  max_road_ice_risk_pct: number;
+  bridge_freezes_before_road: boolean;
+  first_bridge_freeze_idx?: number | null;
+  first_road_freeze_idx?: number | null;
+  headline_status: string;
+}
+
 export interface DailyForecast {
   date: string;
   day_label: string;
@@ -122,12 +162,19 @@ export interface DailyForecast {
   freezing_fog_pct?: number | null;
   freezing_fog_label?: string | null;
   min_visibility_mi?: number | null;
+  csgd_rainfall?: CsgdRainfallOdds | null;
+  min_bridge_temp_f?: number | null;
+  min_road_temp_f?: number | null;
+  bridge_ice_risk_pct?: number | null;
 }
 
 export interface PrecipOutlook {
   precip_type: string;
   intensity: 'Light' | 'Moderate' | 'Heavy' | 'Severe' | string;
   arrival_label: string;
+  arrival_t10?: string | null;
+  arrival_t50?: string | null;
+  arrival_t90?: string | null;
   end_label?: string | null;
   is_ongoing: boolean;
   peak_chance_pct: number;
@@ -155,6 +202,11 @@ export interface HourlyForecast {
   pressure_inhg?: number | null;
   visibility_mi?: number | null;
   freezing_fog_pct?: number | null;
+  bridge_temp_f?: number | null;
+  road_temp_f?: number | null;
+  bridge_ice_risk_pct?: number | null;
+  road_ice_risk_pct?: number | null;
+  pavement_state?: string | null;
 }
 
 export interface SevereSummaryCard {
@@ -169,6 +221,9 @@ export interface SevereSummaryCard {
   hail_sig?: number;
   headline: string;
   arrival_window: string | null;
+  arrival_t10?: string | null;
+  arrival_t50?: string | null;
+  arrival_t90?: string | null;
   end_window: string | null;
   spc_category: string;
 }
@@ -208,6 +263,8 @@ export interface HomeResponse {
   model_weights: ModelBiasEntry[];
   on_this_day?: OnThisDayWeather | null;
   precip_outlook?: PrecipOutlook | null;
+  road_weather?: RoadWeatherSummary | null;
+  arrival_timings?: HazardArrivalTimings | null;
 }
 
 export interface RefsSevereSummary {
@@ -277,6 +334,10 @@ export interface PrecipPoint {
   freezing_fog_window?: string | null;
   live_fzfg_active?: boolean | null;
   live_visibility_mi?: number | null;
+  csgd_rainfall?: CsgdRainfallOdds | null;
+  min_bridge_temp_f?: number | null;
+  min_road_temp_f?: number | null;
+  bridge_ice_risk_pct?: number | null;
 }
 
 export interface PrecipMapResponse {
@@ -312,6 +373,9 @@ export interface SeverePoint {
   thunder_tier?: string;
   spc_category: string;
   arrival_time: string | null;
+  arrival_t10?: string | null;
+  arrival_t50?: string | null;
+  arrival_t90?: string | null;
   end_time: string | null;
   peak_cape_jkg: number;
   peak_gust_mph: number;
@@ -526,6 +590,33 @@ export interface VerificationProviderStat {
   matched_dm_p_value?: number | null;
 }
 
+export interface SpatialRegionScore {
+  region: string;
+  pixel_count: number;
+  tmax_mae_f?: number | null;
+  tmin_mae_f?: number | null;
+  combined_mae_f?: number | null;
+  tmax_bias_f?: number | null;
+  tmin_bias_f?: number | null;
+  qpe_mae_in?: number | null;
+  fss_010_25km?: number | null;
+  fss_050_25km?: number | null;
+}
+
+export interface SpatialVerificationSummary {
+  grid_resolution: string;
+  verified_days: number;
+  total_pixel_samples: number;
+  latest_verified_date?: string | null;
+  statewide_tmax_mae_f?: number | null;
+  statewide_tmin_mae_f?: number | null;
+  statewide_combined_mae_f?: number | null;
+  statewide_qpe_mae_in?: number | null;
+  statewide_fss_010_25km?: number | null;
+  statewide_fss_050_25km?: number | null;
+  regions: SpatialRegionScore[];
+}
+
 export interface VerificationScorecard {
   window_days: number;
   stations_tracked: number;
@@ -539,6 +630,7 @@ export interface VerificationScorecard {
   matched_nws_dm_p_value?: number | null;
   long_range_verified_samples?: number | null;
   long_range_combined_mae_f?: number | null;
+  spatial_urma_mrms?: SpatialVerificationSummary | null;
   providers: VerificationProviderStat[];
 }
 
@@ -729,6 +821,33 @@ export interface RadarTdsDetection {
   height_km: number;
 }
 
+export interface RadarMeltingLayerQvp {
+  available: boolean;
+  heights_km?: number[];
+  z_dbz?: number[];
+  zdr_db?: (number | null)[];
+  cc?: number[];
+  bright_band_detected?: boolean;
+  bright_band_km?: number | null;
+  bright_band_agl_ft?: number | null;
+  bright_band_cc_min?: number | null;
+  bright_band_z_max_dbz?: number | null;
+  descent_rate_m_hr?: number | null;
+  descent_rate_ft_hr?: number | null;
+  rapid_collapse?: boolean;
+  elev_used_deg?: number | null;
+  history?: Array<{ scan_time: string; bb_km: number; agl_ft: number | null }>;
+}
+
+export interface RadarZdrColumnStats {
+  tw0_km?: number;
+  tw_minus10_km?: number;
+  zdr_bias_db?: number;
+  max_depth_km?: number;
+  max_above_minus10_km?: number;
+  active_updraft_gates?: number;
+}
+
 export interface RadarSweepResponse {
   site: string;
   site_name: string;
@@ -747,6 +866,8 @@ export interface RadarSweepResponse {
   image_url: string;
   bounds: [[number, number], [number, number]];
   tds_detections?: RadarTdsDetection[];
+  qvp?: RadarMeltingLayerQvp | null;
+  zdr_column_meta?: RadarZdrColumnStats | null;
 }
 
 export interface LongRangeGridPoint {
@@ -1009,7 +1130,10 @@ export interface NowcastFrame {
   valid_time_utc: string;
   valid_label_ct: string;
   image_url: string;
+  prob35_image_url?: string | null;
   max_dbz: number;
+  max_prob_35dbz_pct?: number | null;
+  max_prob_45dbz_pct?: number | null;
 }
 
 export interface NowcastSummary {
@@ -1020,6 +1144,8 @@ export interface NowcastSummary {
   rain_coverage_2h_pct: number;
   storm_coverage_2h_pct: number;
   peak_2h_rain_in: number;
+  max_prob_35dbz_2h_pct?: number | null;
+  max_prob_45dbz_2h_pct?: number | null;
 }
 
 export interface NowcastVerifiedMetrics {
@@ -1035,6 +1161,11 @@ export interface NowcastVerifiedMetrics {
   v1_csi_35?: number | null;
   v1_csi_45?: number | null;
   v1_ci_recall_35?: number | null;
+  goes_pre_radar_ci_auc?: number | null;
+  linda_p_bss_35?: number | null;
+  linda_p_auc_35?: number | null;
+  linda_p_bss_45?: number | null;
+  linda_p_auc_45?: number | null;
 }
 
 export interface RadarNowcastResponse {
@@ -1056,6 +1187,7 @@ export interface GoesOverlays {
   ir_url: string;
   fog_url?: string | null;
   vis_url?: string | null;
+  ci_url?: string | null;
 }
 
 export interface GoesLightningJumpCell {
@@ -1066,12 +1198,24 @@ export interface GoesLightningJumpCell {
   nearest_hub: string;
 }
 
+export interface GoesPreRadarCiHotspot {
+  lat: number;
+  lon: number;
+  prob_pct: number;
+  tb13_c: number;
+  cooling_15m_c: number;
+  nearest_hub: string;
+}
+
 export interface GoesSummary {
   min_cloud_top_c: number;
   cold_top_coverage_pct: number;
   overshooting_top_pct: number;
   max_15m_cooling_c: number;
   convective_initiation_pct: number;
+  pre_radar_ci_max_pct?: number;
+  pre_radar_ci_cells?: number;
+  ci_hotspots?: GoesPreRadarCiHotspot[];
   fog_stratus_coverage_pct: number;
   statewide_cloud_pct: number;
   glm_flashes_5m: number;

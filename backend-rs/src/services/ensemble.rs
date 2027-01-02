@@ -1,7 +1,8 @@
 use crate::cache::{AdaptiveCalibration, CacheStore};
 use crate::config::{domain_locations, LocationSpec};
 use crate::models::{
-    CurrentConditions, DailyForecast, HourlyForecast, ModelBiasEntry, PrecipPoint, SeverePoint,
+    ArrivalQuantileWindow, CsgdRainfallOdds, CurrentConditions, DailyForecast,
+    HazardArrivalTimings, HourlyForecast, ModelBiasEntry, PrecipPoint, SeverePoint,
     SevereSummaryCard,
 };
 use crate::services::nws::{degrees_to_cardinal, NwsObs};
@@ -417,6 +418,484 @@ pub struct PointEnsembleResult {
     pub storm_end: Option<String>,
     pub ensemble_member_count: usize,
     pub used_stale_open_meteo: bool,
+    pub road_weather: Option<crate::services::road_weather::RoadWeatherSummary>,
+    pub arrival_timings: Option<HazardArrivalTimings>,
+}
+
+fn upsert_indexed_val(vec: &mut Vec<(usize, f64)>, idx: usize, val: f64) {
+    if !val.is_finite() {
+        return;
+    }
+    if let Some(slot) = vec.iter_mut().find(|(mi, _)| *mi == idx) {
+        slot.1 = val;
+    } else {
+        vec.push((idx, val));
+    }
+}
+
+fn parse_ct_iso_to_utc(t_iso: &str, fallback_offset_hrs: i64) -> chrono::DateTime<Utc> {
+    let head = t_iso.get(0..16).unwrap_or(t_iso);
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(head, "%Y-%m-%dT%H:%M") {
+        let rough_utc = ndt.and_utc() - chrono::Duration::hours(fallback_offset_hrs);
+        let exact_off = central_utc_offset_hours(rough_utc);
+        ndt.and_utc() - chrono::Duration::hours(exact_off)
+    } else {
+        Utc::now()
+    }
+}
+
+fn format_arrival_offset_label(times: &[String], start_idx: usize, offset_f: f64, today_iso: &str) -> String {
+    let idx = (start_idx + (offset_f.round().max(0.0) as usize)).min(times.len().saturating_sub(1));
+    let Some(t_iso) = times.get(idx) else {
+        return "Soon".to_string();
+    };
+    let base_hr = format_hour_label(t_iso);
+    let d_part = t_iso.get(0..10).unwrap_or("");
+    if d_part.is_empty() || d_part == today_iso {
+        base_hr
+    } else if let Ok(nd) = NaiveDate::parse_from_str(d_part, "%Y-%m-%d") {
+        format!("{} {}", base_hr, nd.format("%a"))
+    } else {
+        base_hr
+    }
+}
+
+fn weighted_onset_quantile(sorted_pairs: &[(f64, f64)], q: f64) -> f64 {
+    if sorted_pairs.is_empty() {
+        return 0.0;
+    }
+    let tot_w: f64 = sorted_pairs.iter().map(|(_, w)| *w).sum();
+    if tot_w <= 1e-9 {
+        return sorted_pairs[sorted_pairs.len() / 2].0;
+    }
+    let target = (q.clamp(0.0, 1.0)) * tot_w;
+    let mut acc = 0.0;
+    for &(val, w) in sorted_pairs {
+        acc += w;
+        if acc >= target {
+            return val;
+        }
+    }
+    sorted_pairs.last().map(|(v, _)| *v).unwrap_or(0.0)
+}
+
+/// Extracts weighted multi-model arrival-time quantiles `[t_10, t_50, t_90]` over the next 36 hours
+/// for precipitation/storm onset, the 32°F air-freeze line, METRo elevated bridge icing, and >=35 mph gusts.
+#[allow(clippy::too_many_arguments)]
+fn compute_hazard_arrival_quantiles(
+    hourly_obj: &Value,
+    times: &[String],
+    start_idx: usize,
+    today_iso: &str,
+    hourly: &[HourlyForecast],
+    w_pcp_ref: &[f64],
+    w_low_ref: &[f64],
+    nbm_s3_snap: Option<&crate::services::s3_nwp::NbmS3Snapshot>,
+    hrrr_s3_snap: Option<&crate::services::s3_nwp::HrrrS3Snapshot>,
+    rrfs_s3_snap: Option<&crate::services::s3_nwp::RrfsS3Snapshot>,
+    dwd_icon_snap: Option<&crate::services::s3_nwp::DirectGlobalDetSnapshot>,
+    eccc_det_snap: Option<&crate::services::s3_nwp::DirectGlobalDetSnapshot>,
+    loc: &LocationSpec,
+    loc_elev_ft: f64,
+    road_forcings_full: &[crate::services::road_weather::RoadForcingHour],
+    spinup_cnt: usize,
+    road_solved_36: &[crate::services::road_weather::RoadWeatherHour],
+) -> HazardArrivalTimings {
+    let horizon = hourly.len().min(36);
+    if horizon == 0 || start_idx >= times.len() {
+        return HazardArrivalTimings::default();
+    }
+
+    let mut pcp_onsets: Vec<(f64, f64)> = Vec::new();
+    let mut pcp_tot_w = 0.0_f64;
+    let mut frz_onsets: Vec<(f64, f64)> = Vec::new();
+    let mut frz_tot_w = 0.0_f64;
+    let mut wnd_onsets: Vec<(f64, f64)> = Vec::new();
+    let mut wnd_tot_w = 0.0_f64;
+
+    for (mi, &m_name) in ENSEMBLE_MODELS.iter().enumerate() {
+        let wp = w_pcp_ref.get(mi).copied().unwrap_or(0.5).max(0.20);
+        let wl = w_low_ref.get(mi).copied().unwrap_or(0.5).max(0.15);
+        let mut has_any_p = false;
+        let mut has_any_t = false;
+        let mut has_any_g = false;
+        let mut first_p: Option<f64> = None;
+        let mut first_t: Option<f64> = None;
+        let mut first_g: Option<f64> = None;
+
+        for off in 0..horizon {
+            let idx = start_idx + off;
+            if idx >= times.len() {
+                break;
+            }
+            let t_iso = &times[idx];
+
+            // Overlay direct zero-quota feeds onto their canonical ensemble slots so timing uses highest-res native steps
+            let mut t_val = read_series_at(hourly_obj, &format!("temperature_2m_{}", m_name), idx);
+            let mut p_val = read_series_at(hourly_obj, &format!("precipitation_{}", m_name), idx);
+            let mut pop_val = read_series_at(hourly_obj, &format!("precipitation_probability_{}", m_name), idx);
+            let mut g_val = read_series_at(hourly_obj, &format!("wind_gusts_10m_{}", m_name), idx);
+
+            if mi == 1 {
+                if let Some(nh) = nbm_s3_snap.and_then(|s| s.lookup_hourly(&loc.id, loc.lat, loc.lon, t_iso)) {
+                    if nh.temp_f.is_some() { t_val = nh.temp_f; }
+                    if nh.qpf_in.is_some() { p_val = nh.qpf_in; }
+                    if nh.pop_pct.is_some() { pop_val = nh.pop_pct; }
+                    if nh.gust_mph.is_some() { g_val = nh.gust_mph; }
+                }
+            } else if mi == 2 {
+                if let Some(hh) = hrrr_s3_snap.and_then(|s| s.lookup_hourly(&loc.id, loc.lat, loc.lon, t_iso)) {
+                    if hh.temp_f.is_some() { t_val = hh.temp_f; }
+                    if hh.qpf_in.is_some() { p_val = hh.qpf_in; }
+                    if g_val.is_none() {
+                        g_val = hh.wind_mph.map(|w| w * 1.38);
+                    }
+                }
+            } else if mi == 3 {
+                if let Some(rh) = rrfs_s3_snap.and_then(|s| s.lookup_hourly(&loc.id, loc.lat, loc.lon, t_iso)) {
+                    if rh.temp_f.is_some() { t_val = rh.temp_f; }
+                    if rh.qpf_in.is_some() { p_val = rh.qpf_in; }
+                    if g_val.is_none() {
+                        g_val = rh.wind_mph.map(|w| w * 1.38);
+                    }
+                }
+            } else if mi == 8 {
+                if let Some((dt, _, _, dg, _, dq)) =
+                    dwd_icon_snap.and_then(|s| s.sample_hourly_interpolated(&loc.id, loc.lat, loc.lon, t_iso))
+                {
+                    t_val = Some(dt);
+                    p_val = Some(dq);
+                    if dg.is_some() { g_val = dg; }
+                }
+            } else if mi == 9 {
+                if let Some((et, _, _, eg, _, eq)) =
+                    eccc_det_snap.and_then(|s| s.sample_hourly_interpolated(&loc.id, loc.lat, loc.lon, t_iso))
+                {
+                    t_val = Some(et);
+                    p_val = Some(eq);
+                    if eg.is_some() { g_val = eg; }
+                }
+            }
+
+            if p_val.is_some() || pop_val.is_some() {
+                has_any_p = true;
+                if first_p.is_none()
+                    && (p_val.unwrap_or(0.0) >= 0.012 || pop_val.unwrap_or(0.0) >= 50.0)
+                {
+                    first_p = Some(off as f64);
+                }
+            }
+            if let Some(tv) = t_val.filter(|v| v.is_finite()) {
+                has_any_t = true;
+                if first_t.is_none() && tv <= 32.0 {
+                    first_t = Some(off as f64);
+                }
+            }
+            if let Some(gv) = g_val.filter(|v| v.is_finite()) {
+                has_any_g = true;
+                if first_g.is_none() && gv >= 35.0 {
+                    first_g = Some(off as f64);
+                }
+            }
+        }
+
+        if has_any_p {
+            pcp_tot_w += wp;
+            if let Some(fo) = first_p {
+                pcp_onsets.push((fo, wp));
+            }
+        }
+        if has_any_t {
+            frz_tot_w += wl;
+            if let Some(fo) = first_t {
+                frz_onsets.push((fo, wl));
+            }
+        }
+        if has_any_g {
+            wnd_tot_w += wp;
+            if let Some(fo) = first_g {
+                wnd_onsets.push((fo, wp));
+            }
+        }
+    }
+
+    let build_win = |hazard_lbl: &str,
+                     mut pairs: Vec<(f64, f64)>,
+                     tot_w: f64,
+                     ongoing_now: bool|
+     -> Option<ArrivalQuantileWindow> {
+        if pairs.is_empty() || tot_w <= 1e-6 {
+            return None;
+        }
+        let hit_w: f64 = pairs.iter().map(|(_, w)| *w).sum();
+        let prob_pct = ((hit_w / tot_w) * 100.0).round().clamp(0.0, 100.0) as u8;
+        if prob_pct < 25 && !ongoing_now {
+            return None;
+        }
+        pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let h10 = weighted_onset_quantile(&pairs, 0.10);
+        let h50 = weighted_onset_quantile(&pairs, 0.50).max(h10);
+        let h90 = weighted_onset_quantile(&pairs, 0.90).max(h50);
+        let is_ongoing = ongoing_now || h10 <= 0.4;
+        Some(ArrivalQuantileWindow {
+            hazard: hazard_lbl.to_string(),
+            t10_label: if is_ongoing {
+                "Now".to_string()
+            } else {
+                format_arrival_offset_label(times, start_idx, h10, today_iso)
+            },
+            t50_label: if is_ongoing && h50 <= 0.5 {
+                "Ongoing".to_string()
+            } else {
+                format_arrival_offset_label(times, start_idx, h50, today_iso)
+            },
+            t90_label: if is_ongoing && h90 <= 0.5 {
+                "Ongoing".to_string()
+            } else {
+                format_arrival_offset_label(times, start_idx, h90, today_iso)
+            },
+            spread_hours: ((h90 - h10).max(0.0) * 10.0).round() / 10.0,
+            prob_pct: if is_ongoing { prob_pct.max(80) } else { prob_pct },
+            is_ongoing,
+        })
+    };
+
+    let hr0_wet = hourly
+        .first()
+        .map(|h| h.precip_chance_pct >= 50 && h.precip_type != "None")
+        .unwrap_or(false);
+    let hr0_frz = hourly
+        .first()
+        .map(|h| (h.temp_min_f + h.temp_max_f) <= 64)
+        .unwrap_or(false);
+    let hr0_wnd = hourly.first().map(|h| h.wind_mph >= 26).unwrap_or(false);
+
+    let precip_onset = build_win("Precipitation Onset", pcp_onsets, pcp_tot_w, hr0_wet);
+    let freeze_32f = build_win("32°F Freeze Line", frz_onsets, frz_tot_w, hr0_frz);
+    let wind_35mph = build_win("35+ mph Wind Gusts", wnd_onsets, wnd_tot_w, hr0_wnd);
+
+    // Bridge-icing [t_10, t_50, t_90] solved physically by running METRo 1D bridge solver on
+    // cold-tail (p10 air), central (p50 air), and warm-tail (p90 air) calibrated temperature trajectories!
+    let max_bi = road_solved_36
+        .iter()
+        .map(|r| r.bridge_ice_risk_pct)
+        .max()
+        .unwrap_or(0);
+    let bridge_icing = if max_bi >= 25 && road_forcings_full.len() > spinup_cnt {
+        let mut cold_forcings = road_forcings_full.to_vec();
+        let mut warm_forcings = road_forcings_full.to_vec();
+        for off in 0..horizon {
+            if let (Some(cf), Some(wf), Some(hf)) = (
+                cold_forcings.get_mut(spinup_cnt + off),
+                warm_forcings.get_mut(spinup_cnt + off),
+                hourly.get(off),
+            ) {
+                let half = ((hf.temp_max_f - hf.temp_min_f) as f64 * 0.5).clamp(1.0, 5.0);
+                cf.air_temp_f -= half;
+                cf.dewpoint_f = cf.dewpoint_f.min(cf.air_temp_f);
+                wf.air_temp_f += half;
+            }
+        }
+        let cold_solved = crate::services::road_weather::solve_bridge_and_road_series(
+            loc.lat,
+            loc.lon,
+            loc_elev_ft,
+            &cold_forcings,
+        );
+        let warm_solved = crate::services::road_weather::solve_bridge_and_road_series(
+            loc.lat,
+            loc.lon,
+            loc_elev_ft,
+            &warm_forcings,
+        );
+        let first_ice = |sl: &[crate::services::road_weather::RoadWeatherHour]| -> Option<usize> {
+            sl.iter()
+                .position(|r| r.bridge_temp_f <= 32.0 && r.bridge_ice_risk_pct >= 25)
+        };
+        let i50 = first_ice(road_solved_36);
+        let i10 = first_ice(cold_solved.get(spinup_cnt..).unwrap_or(&[])).or(i50);
+        if let Some(c_idx) = i10 {
+            let m_idx = i50.unwrap_or(c_idx).max(c_idx);
+            let w_idx = first_ice(warm_solved.get(spinup_cnt..).unwrap_or(&[]))
+                .unwrap_or((m_idx + 2).min(horizon.saturating_sub(1)))
+                .max(m_idx);
+            let ongoing_b = c_idx == 0 && road_solved_36.first().map(|r| r.bridge_ice_risk_pct >= 25).unwrap_or(false);
+            Some(ArrivalQuantileWindow {
+                hazard: "Elevated Bridge Icing".to_string(),
+                t10_label: if ongoing_b {
+                    "Now".to_string()
+                } else {
+                    format_arrival_offset_label(times, start_idx, c_idx as f64, today_iso)
+                },
+                t50_label: if ongoing_b && m_idx == 0 {
+                    "Ongoing".to_string()
+                } else {
+                    format_arrival_offset_label(times, start_idx, m_idx as f64, today_iso)
+                },
+                t90_label: if ongoing_b && w_idx == 0 {
+                    "Ongoing".to_string()
+                } else {
+                    format_arrival_offset_label(times, start_idx, w_idx as f64, today_iso)
+                },
+                spread_hours: (w_idx.saturating_sub(c_idx)) as f64,
+                prob_pct: max_bi,
+                is_ongoing: ongoing_b,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    HazardArrivalTimings {
+        precip_onset,
+        freeze_32f,
+        bridge_icing,
+        wind_35mph,
+    }
+}
+
+/// Pools direct zero-quota 40-member DWD ICON-EPS (`opendata.dwd.de`) and 21-member ECCC GEPS
+/// (`dd.weather.gc.ca`) into the 182-member Open-Meteo ensemble (expanding Days 0–7 to 243 members
+/// across 5 global centers) while keeping 100% of Open-Meteo backup caching intact.
+fn pool_direct_dwd_eccc_into_daily_percentiles(
+    base_opt: Option<Vec<DailyEnsemblePercentiles>>,
+    cache: &CacheStore,
+    lat: f64,
+    lon: f64,
+) -> Option<Vec<DailyEnsemblePercentiles>> {
+    let icon_eps = crate::services::s3_nwp::get_cached_dwd_icon_eps_direct(cache);
+    let eccc_geps = crate::services::s3_nwp::get_cached_eccc_geps_direct(cache);
+    if icon_eps.is_none() && eccc_geps.is_none() {
+        return base_opt;
+    }
+
+    if let Some(mut rows) = base_opt {
+        for r in &mut rows {
+            let mut n_tot = r.member_count as f64;
+            let mut nom_tot = r.member_count;
+            let mut h25 = r.high_p25 * n_tot;
+            let mut h50 = r.high_p50 * n_tot;
+            let mut h75 = r.high_p75 * n_tot;
+            let mut l25 = r.low_p25 * n_tot;
+            let mut l50 = r.low_p50 * n_tot;
+            let mut l75 = r.low_p75 * n_tot;
+            let mut p50 = r.precip_p50 * n_tot;
+            let mut p90 = r.precip_p90 * n_tot;
+            let mut wet_sum = r.precip_wet_pct.unwrap_or(0.0) * n_tot;
+            let mut has_wet = r.precip_wet_pct.is_some();
+
+            for (snap_opt, cap_m) in [(&icon_eps, 40usize), (&eccc_geps, 21usize)] {
+                let Some(snap) = snap_opt.as_ref() else { continue };
+                let Some(d) = snap.lookup_day("", lat, lon, &r.date) else { continue };
+                let (Some(dh50), Some(dl50)) = (d.high_p50_f, d.low_p50_f) else { continue };
+                let eff_m = if snap.sampled_members > 0 {
+                    snap.sampled_members.clamp(1, cap_m)
+                } else {
+                    snap.member_count.clamp(1, cap_m)
+                };
+                let nm = eff_m as f64;
+                let dh25 = d.high_p25_f.or(d.high_p10_f).unwrap_or(dh50 - 2.0);
+                let dh75 = d.high_p75_f.or(d.high_p90_f).unwrap_or(dh50 + 2.0);
+                let dl25 = d.low_p25_f.or(d.low_p10_f).unwrap_or(dl50 - 2.0);
+                let dl75 = d.low_p75_f.or(d.low_p90_f).unwrap_or(dl50 + 2.0);
+                h25 += dh25 * nm;
+                h50 += dh50 * nm;
+                h75 += dh75 * nm;
+                l25 += dl25 * nm;
+                l50 += dl50 * nm;
+                l75 += dl75 * nm;
+                p50 += d.qpf_p50_in.max(0.0) * nm;
+                p90 += d.qpf_p90_in.max(d.qpf_p50_in) * nm;
+                wet_sum += (d.pop_pct as f64) * nm;
+                has_wet = true;
+                n_tot += nm;
+                nom_tot += snap.member_count.clamp(1, cap_m);
+            }
+            if n_tot > 0.0 {
+                r.high_p25 = h25 / n_tot;
+                r.high_p50 = (h50 / n_tot).max(r.high_p25);
+                r.high_p75 = (h75 / n_tot).max(r.high_p50);
+                r.low_p25 = l25 / n_tot;
+                r.low_p50 = (l50 / n_tot).max(r.low_p25);
+                r.low_p75 = (l75 / n_tot).max(r.low_p50);
+                r.precip_p50 = p50 / n_tot;
+                r.precip_p90 = (p90 / n_tot).max(r.precip_p50);
+                if has_wet {
+                    r.precip_wet_pct = Some((wet_sum / n_tot).clamp(0.0, 100.0));
+                }
+                r.member_count = nom_tot;
+            }
+        }
+        return Some(rows);
+    }
+
+    // Zero-quota failover when Open-Meteo `ens182` has no cached entry during 429 cooldown:
+    // synthesize directly from cached 40m DWD ICON-EPS + 21m ECCC GEPS (61 direct physics members)!
+    let mut date_set = std::collections::BTreeSet::new();
+    for snap_opt in [&icon_eps, &eccc_geps] {
+        if let Some(snap) = snap_opt.as_ref() {
+            if let Some(first_city) = snap.cities.values().next() {
+                for d in first_city.iter().take(8) {
+                    date_set.insert(d.date.clone());
+                }
+            }
+        }
+    }
+    let mut synth = Vec::new();
+    for date in date_set.into_iter().take(8) {
+        let mut n_tot = 0.0_f64;
+        let mut nom_tot = 0usize;
+        let (mut h25, mut h50, mut h75, mut l25, mut l50, mut l75, mut p50, mut p90, mut wet_s) =
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for (snap_opt, cap_m) in [(&icon_eps, 40usize), (&eccc_geps, 21usize)] {
+            let Some(snap) = snap_opt.as_ref() else { continue };
+            let Some(d) = snap.lookup_day("", lat, lon, &date) else { continue };
+            let (Some(dh50), Some(dl50)) = (d.high_p50_f, d.low_p50_f) else { continue };
+            let eff_m = if snap.sampled_members > 0 {
+                snap.sampled_members.clamp(1, cap_m)
+            } else {
+                snap.member_count.clamp(1, cap_m)
+            };
+            let nm = eff_m as f64;
+            h25 += d.high_p25_f.or(d.high_p10_f).unwrap_or(dh50 - 2.0) * nm;
+            h50 += dh50 * nm;
+            h75 += d.high_p75_f.or(d.high_p90_f).unwrap_or(dh50 + 2.0) * nm;
+            l25 += d.low_p25_f.or(d.low_p10_f).unwrap_or(dl50 - 2.0) * nm;
+            l50 += dl50 * nm;
+            l75 += d.low_p75_f.or(d.low_p90_f).unwrap_or(dl50 + 2.0) * nm;
+            p50 += d.qpf_p50_in.max(0.0) * nm;
+            p90 += d.qpf_p90_in.max(d.qpf_p50_in) * nm;
+            wet_s += (d.pop_pct as f64) * nm;
+            n_tot += nm;
+            nom_tot += snap.member_count.clamp(1, cap_m);
+        }
+        if n_tot > 0.0 {
+            let hp25 = h25 / n_tot;
+            let hp50 = (h50 / n_tot).max(hp25);
+            let hp75 = (h75 / n_tot).max(hp50);
+            let lp25 = l25 / n_tot;
+            let lp50 = (l50 / n_tot).max(lp25);
+            let lp75 = (l75 / n_tot).max(lp50);
+            let qp50 = p50 / n_tot;
+            let qp90 = (p90 / n_tot).max(qp50);
+            synth.push(DailyEnsemblePercentiles {
+                date,
+                high_p25: hp25,
+                high_p50: hp50,
+                high_p75: hp75,
+                low_p25: lp25,
+                low_p50: lp50,
+                low_p75: lp75,
+                precip_p50: qp50,
+                precip_p90: qp90,
+                precip_wet_pct: Some((wet_s / n_tot).clamp(0.0, 100.0)),
+                member_count: nom_tot,
+            });
+        }
+    }
+    (!synth.is_empty()).then_some(synth)
 }
 
 /// Returns true if Open-Meteo recently returned HTTP 429 and is in automatic cooldown
@@ -473,10 +952,15 @@ async fn fetch_133_member_daily_percentiles(
     let glon = snap_ens182_coord(lon);
     let cache_key = format!("ens182:v5:{:.2}:{:.2}", glat, glon);
     if let Some(cached) = cache.get_fresh::<Vec<DailyEnsemblePercentiles>>(&cache_key) {
-        return Some(cached);
+        return pool_direct_dwd_eccc_into_daily_percentiles(Some(cached), cache, lat, lon);
     }
     if open_meteo_in_cooldown(cache) {
-        return cache.get_stale::<Vec<DailyEnsemblePercentiles>>(&cache_key);
+        return pool_direct_dwd_eccc_into_daily_percentiles(
+            cache.get_stale::<Vec<DailyEnsemblePercentiles>>(&cache_key),
+            cache,
+            lat,
+            lon,
+        );
     }
 
     let url = format!(
@@ -491,11 +975,23 @@ async fn fetch_133_member_daily_percentiles(
         .await
     {
         Ok(r) => r,
-        Err(_) => return cache.get_stale::<Vec<DailyEnsemblePercentiles>>(&cache_key),
+        Err(_) => {
+            return pool_direct_dwd_eccc_into_daily_percentiles(
+                cache.get_stale::<Vec<DailyEnsemblePercentiles>>(&cache_key),
+                cache,
+                lat,
+                lon,
+            )
+        }
     };
     if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
         trip_open_meteo_cooldown_from_resp(cache, &resp);
-        return cache.get_stale::<Vec<DailyEnsemblePercentiles>>(&cache_key);
+        return pool_direct_dwd_eccc_into_daily_percentiles(
+            cache.get_stale::<Vec<DailyEnsemblePercentiles>>(&cache_key),
+            cache,
+            lat,
+            lon,
+        );
     }
     let val: Value = resp.error_for_status().ok()?.json().await.ok()?;
 
@@ -593,11 +1089,11 @@ async fn fetch_133_member_daily_percentiles(
     }
 
     if out.is_empty() {
-        return None;
+        return pool_direct_dwd_eccc_into_daily_percentiles(None, cache, lat, lon);
     }
 
     cache.set(&cache_key, &out, 21600);
-    Some(out)
+    pool_direct_dwd_eccc_into_daily_percentiles(Some(out), cache, lat, lon)
 }
 
 /// Fetches our 6-model Physics + AI hybrid ensemble (NOAA GFS+HRRR, NOAA NBM 2.5km, ECMWF IFS,
@@ -742,6 +1238,8 @@ pub async fn fetch_point_ensemble(
         .unwrap_or(0)
         .min(times.len().saturating_sub(1));
 
+    let dwd_icon_snap = crate::services::s3_nwp::get_cached_dwd_icon_direct(cache);
+    let eccc_det_snap = crate::services::s3_nwp::get_cached_eccc_direct(cache);
     let obs_temp = obs.and_then(|o| o.temp_f);
     let mut live_obs_weights = Vec::with_capacity(ENSEMBLE_MODELS.len());
     let mut adaptive_mults = Vec::with_capacity(ENSEMBLE_MODELS.len());
@@ -750,9 +1248,35 @@ pub async fn fetch_point_ensemble(
     let mut weighted_bias_sum = 0.0;
     let mut weight_sum = 0.0;
 
-    for m in ENSEMBLE_MODELS {
-        let model_temp = read_series_at(hourly_obj, &format!("temperature_2m_{}", m), start_idx);
-        let adapt_mult = adaptive.model_multipliers.get(m).copied().unwrap_or(1.0);
+    let start_iso_ref = times.get(start_idx).map(String::as_str).unwrap_or("");
+    for (m_idx, m) in ENSEMBLE_MODELS.iter().copied().enumerate() {
+        let direct_t = if m_idx == 8 {
+            dwd_icon_snap
+                .as_ref()
+                .and_then(|s| s.sample_hourly_interpolated(&loc.id, loc.lat, loc.lon, start_iso_ref))
+                .map(|x| x.0)
+        } else if m_idx == 9 {
+            eccc_det_snap
+                .as_ref()
+                .and_then(|s| s.sample_hourly_interpolated(&loc.id, loc.lat, loc.lon, start_iso_ref))
+                .map(|x| x.0)
+        } else {
+            None
+        };
+        let model_temp = direct_t.or_else(|| read_series_at(hourly_obj, &format!("temperature_2m_{}", m), start_idx));
+        let mult_key = if m_idx == 8 && direct_t.is_some() {
+            "dwd_icon_direct"
+        } else if m_idx == 9 && direct_t.is_some() {
+            "eccc_direct"
+        } else {
+            m
+        };
+        let adapt_mult = adaptive
+            .model_multipliers
+            .get(mult_key)
+            .or_else(|| adaptive.model_multipliers.get(m))
+            .copied()
+            .unwrap_or(1.0);
         let prior_short = prior_model_weight(m, 6, false);
         let prior_day = prior_model_weight(m, 24, false);
 
@@ -853,6 +1377,10 @@ pub async fn fetch_point_ensemble(
         .as_ref()
         .map(|t| t.cold_drainage_index)
         .unwrap_or(0.0);
+    let loc_elev_ft = loc_topo_opt
+        .as_ref()
+        .map(|t| t.elev_ft)
+        .unwrap_or_else(|| crate::services::ml_mos::estimate_arkansas_elevation_ft(loc.lat, loc.lon));
 
     // Resolve live 3 km HRRR/RRFS snowpack depth & topsoil moisture once for land-surface bust protection
     let local_snow_depth_in = hrrr_s3_snap
@@ -902,13 +1430,29 @@ pub async fn fetch_point_ensemble(
     for qi in pre_start..pre_end {
         let lead_q = qi.saturating_sub(start_idx);
         let w_pq = weights_for(lead_q, true);
-        let qp = collect_indexed_models_at(hourly_obj, "precipitation", qi);
+        let mut qp = collect_indexed_models_at(hourly_obj, "precipitation", qi);
+        if let Some(q_iso) = times.get(qi) {
+            if let Some((_, _, _, _, _, dq)) = dwd_icon_snap
+                .as_ref()
+                .and_then(|s| s.sample_hourly_interpolated(&loc.id, loc.lat, loc.lon, q_iso))
+            {
+                upsert_indexed_val(&mut qp, 8, dq.max(0.0));
+            }
+            if let Some((_, _, _, _, _, eq)) = eccc_det_snap
+                .as_ref()
+                .and_then(|s| s.sample_hourly_interpolated(&loc.id, loc.lat, loc.lon, q_iso))
+            {
+                upsert_indexed_val(&mut qp, 9, eq.max(0.0));
+            }
+        }
         pre_hr_precip.push(weighted_mean_indexed(&qp, &w_pq).unwrap_or(0.0).max(0.0));
         let qpop = collect_indexed_models_at(hourly_obj, "precipitation_probability", qi);
         pre_hr_pop.push(weighted_mean_indexed(&qpop, &w_pq).unwrap_or(0.0).clamp(0.0, 100.0));
     }
 
     let mut hourly = Vec::new();
+    let mut hr_forcing_forecast: Vec<crate::services::road_weather::RoadForcingHour> = Vec::with_capacity(36);
+    let ct_off_now = central_utc_offset_hours(now_utc);
     let mut peak_cape = 0i32;
     let mut peak_gust = 0i32;
     let mut peak_precip_in = 0.0_f64;
@@ -940,19 +1484,47 @@ pub async fn fetch_point_ensemble(
             .collect();
         let w_pcp = weights_for(offset, true);
 
-        let temps = collect_indexed_models_at(hourly_obj, "temperature_2m", idx);
-        let dews = collect_indexed_models_at(hourly_obj, "dew_point_2m", idx);
+        let mut temps = collect_indexed_models_at(hourly_obj, "temperature_2m", idx);
+        let mut dews = collect_indexed_models_at(hourly_obj, "dew_point_2m", idx);
         let rhs = collect_indexed_models_at(hourly_obj, "relative_humidity_2m", idx);
         let pops = collect_indexed_models_at(hourly_obj, "precipitation_probability", idx);
-        let precips = collect_indexed_models_at(hourly_obj, "precipitation", idx);
+        let mut precips = collect_indexed_models_at(hourly_obj, "precipitation", idx);
         let snows = collect_indexed_models_at(hourly_obj, "snowfall", idx);
-        let winds = collect_indexed_models_at(hourly_obj, "wind_speed_10m", idx);
-        let gusts = collect_indexed_models_at(hourly_obj, "wind_gusts_10m", idx);
+        let mut winds = collect_indexed_models_at(hourly_obj, "wind_speed_10m", idx);
+        let mut gusts = collect_indexed_models_at(hourly_obj, "wind_gusts_10m", idx);
         let wdirs = collect_indexed_models_at(hourly_obj, "wind_direction_10m", idx);
         let capes = collect_indexed_models_at(hourly_obj, "cape", idx);
         let uvs = collect_indexed_models_at(hourly_obj, "uv_index", idx);
         let wcodes = collect_indexed_models_at(hourly_obj, "weather_code", idx);
         let frz_lvls = collect_indexed_models_at(hourly_obj, "freezing_level_height", idx);
+
+        // Overlay direct zero-quota DWD ICON 13km (`opendata.dwd.de`) onto slot 8 (`icon_seamless`)
+        // and ECCC RDPS 10km + GDPS 15km (`dd.weather.gc.ca`) onto slot 9 (`gem_seamless`),
+        // keeping Open-Meteo `icon_seamless` & `gem_seamless` 100% active whenever direct caches are absent!
+        let mut used_dwd_hr = false;
+        let mut used_eccc_hr = false;
+        if let Some((dt, dd, dw, dg, _dc, dq)) = dwd_icon_snap
+            .as_ref()
+            .and_then(|s| s.sample_hourly_interpolated(&loc.id, loc.lat, loc.lon, t_iso))
+        {
+            upsert_indexed_val(&mut temps, 8, dt);
+            if let Some(d_v) = dd { upsert_indexed_val(&mut dews, 8, d_v); }
+            if let Some(w_v) = dw { upsert_indexed_val(&mut winds, 8, w_v); }
+            if let Some(g_v) = dg { upsert_indexed_val(&mut gusts, 8, g_v); }
+            upsert_indexed_val(&mut precips, 8, dq.max(0.0));
+            used_dwd_hr = true;
+        }
+        if let Some((et, ed, ew, eg, _ec, eq)) = eccc_det_snap
+            .as_ref()
+            .and_then(|s| s.sample_hourly_interpolated(&loc.id, loc.lat, loc.lon, t_iso))
+        {
+            upsert_indexed_val(&mut temps, 9, et);
+            if let Some(d_v) = ed { upsert_indexed_val(&mut dews, 9, d_v); }
+            if let Some(w_v) = ew { upsert_indexed_val(&mut winds, 9, w_v); }
+            if let Some(g_v) = eg { upsert_indexed_val(&mut gusts, 9, g_v); }
+            upsert_indexed_val(&mut precips, 9, eq.max(0.0));
+            used_eccc_hr = true;
+        }
 
         let cur_wdir_opt = weighted_circular_mean_indexed(&wdirs, &w_temp);
         let cur_wind_raw = weighted_mean_indexed(&winds, &w_temp).unwrap_or(5.0);
@@ -991,14 +1563,19 @@ pub async fn fetch_point_ensemble(
         let debiased_temps: Vec<(usize, f64)> = temps
             .iter()
             .map(|&(mi, v)| {
-                let b_hi = ENSEMBLE_MODELS
-                    .get(mi)
-                    .and_then(|m| adaptive.model_high_bias_f.get(*m))
+                let bkey = if mi == 8 && used_dwd_hr {
+                    Some("dwd_icon_direct")
+                } else if mi == 9 && used_eccc_hr {
+                    Some("eccc_direct")
+                } else {
+                    ENSEMBLE_MODELS.get(mi).copied()
+                };
+                let b_hi = bkey
+                    .and_then(|m| adaptive.model_high_bias_f.get(m))
                     .copied()
                     .unwrap_or(0.0);
-                let b_lo = ENSEMBLE_MODELS
-                    .get(mi)
-                    .and_then(|m| adaptive.model_low_bias_f.get(*m))
+                let b_lo = bkey
+                    .and_then(|m| adaptive.model_low_bias_f.get(m))
                     .copied()
                     .unwrap_or(0.0);
                 let b = high_phase * b_hi + (1.0 - high_phase) * b_lo;
@@ -1454,6 +2031,22 @@ pub async fn fetch_point_ensemble(
             icon = "fog".into();
         }
 
+        hr_forcing_forecast.push(crate::services::road_weather::RoadForcingHour {
+            valid_utc: parse_ct_iso_to_utc(t_iso, ct_off_now),
+            air_temp_f: hr_mid_f,
+            dewpoint_f: hr_dew_f,
+            wind_mph: (wind as f64).max(0.0),
+            cloud_pct: cloud_est,
+            precip_in: precip_med.max(0.0),
+            pop_pct: pop as f64,
+            is_frozen_precip: matches!(
+                precip_type.as_str(),
+                "Snow" | "Sleet" | "Wintry Mix" | "Freezing Rain"
+            ),
+            is_freezing_fog: hr_fzfg_pct >= 25,
+            snow_cover_in: eff_hr_snow_in,
+        });
+
         hourly.push(HourlyForecast {
             time_iso: t_iso.clone(),
             hour_label: format_hour_label(t_iso),
@@ -1475,8 +2068,108 @@ pub async fn fetch_point_ensemble(
             pressure_inhg: hr_press_inhg,
             visibility_mi: hr_vis_mi.map(|v| (v * 100.0).round() / 100.0),
             freezing_fog_pct: (hr_fzfg_pct > 0).then_some(hr_fzfg_pct),
+            bridge_temp_f: None,
+            road_temp_f: None,
+            bridge_ice_risk_pct: None,
+            road_ice_risk_pct: None,
+            pavement_state: None,
         });
     }
+
+    // Solve 1D METRo multi-layer heat-conduction PDE (12h spin-up + 36h calibrated forecast)
+    // for elevated concrete bridge decks vs. highway asphalt roadbeds, and extract [t10, t50, t90] arrival quantiles!
+    let spinup_start = start_idx.saturating_sub(12);
+    let spinup_cnt = start_idx.saturating_sub(spinup_start);
+    let mut road_forcings_full: Vec<crate::services::road_weather::RoadForcingHour> =
+        Vec::with_capacity(spinup_cnt + hr_forcing_forecast.len());
+    let w_spin_t = weights_for(0, false);
+    let w_spin_p = weights_for(0, true);
+    for sp_i in spinup_start..start_idx {
+        let sp_iso = &times[sp_i];
+        let sp_t = weighted_mean_indexed(&collect_indexed_models_at(hourly_obj, "temperature_2m", sp_i), &w_spin_t)
+            .unwrap_or(50.0);
+        let sp_d = weighted_mean_indexed(&collect_indexed_models_at(hourly_obj, "dew_point_2m", sp_i), &w_spin_t)
+            .unwrap_or(sp_t - 6.0)
+            .min(sp_t);
+        let sp_w = weighted_mean_indexed(&collect_indexed_models_at(hourly_obj, "wind_speed_10m", sp_i), &w_spin_t)
+            .unwrap_or(5.0)
+            .max(0.0);
+        let sp_c = weighted_mean_indexed(&collect_indexed_models_at(hourly_obj, "cloud_cover", sp_i), &w_spin_t)
+            .unwrap_or(40.0)
+            .clamp(0.0, 100.0);
+        let sp_p = weighted_mean_indexed(&collect_indexed_models_at(hourly_obj, "precipitation", sp_i), &w_spin_p)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let sp_pop = weighted_mean_indexed(
+            &collect_indexed_models_at(hourly_obj, "precipitation_probability", sp_i),
+            &w_spin_p,
+        )
+        .unwrap_or(0.0)
+        .clamp(0.0, 100.0);
+        road_forcings_full.push(crate::services::road_weather::RoadForcingHour {
+            valid_utc: parse_ct_iso_to_utc(sp_iso, ct_off_now),
+            air_temp_f: sp_t,
+            dewpoint_f: sp_d,
+            wind_mph: sp_w,
+            cloud_pct: sp_c,
+            precip_in: sp_p,
+            pop_pct: sp_pop,
+            is_frozen_precip: sp_t <= 32.5 && sp_p >= 0.01,
+            is_freezing_fog: false,
+            snow_cover_in: local_snow_depth_in,
+        });
+    }
+    road_forcings_full.extend_from_slice(&hr_forcing_forecast);
+    let road_solved_all = crate::services::road_weather::solve_bridge_and_road_series(
+        loc.lat,
+        loc.lon,
+        loc_elev_ft,
+        &road_forcings_full,
+    );
+    let road_solved_36 = road_solved_all.get(spinup_cnt..).unwrap_or(&[]);
+    for (h, rw) in hourly.iter_mut().zip(road_solved_36.iter()) {
+        h.bridge_temp_f = Some(rw.bridge_temp_f);
+        h.road_temp_f = Some(rw.road_temp_f);
+        h.bridge_ice_risk_pct = (rw.bridge_ice_risk_pct > 0).then_some(rw.bridge_ice_risk_pct);
+        h.road_ice_risk_pct = (rw.road_ice_risk_pct > 0).then_some(rw.road_ice_risk_pct);
+        h.pavement_state = Some(rw.pavement_state.clone());
+        // Radiatively sub-freezing bridge deck under dense marginal fog (air 32.3–33.8°F, vis <= 1.5 mi)
+        // accretes supercooled rime on elevated overpasses before 2m shelter air hits 32.0°F!
+        if rw.bridge_temp_f <= 32.0
+            && rw.bridge_frost_rime
+            && h.precip_type == "None"
+            && h.visibility_mi.unwrap_or(10.0) <= 1.5
+        {
+            let cur_fz = h.freezing_fog_pct.unwrap_or(0);
+            let rime_floor = rw.bridge_ice_risk_pct.min(45);
+            if rime_floor > cur_fz && rime_floor >= 20 {
+                h.freezing_fog_pct = Some(rime_floor);
+            }
+        }
+    }
+    let road_summary = crate::services::road_weather::summarize_road_weather(
+        &hr_forcing_forecast,
+        road_solved_36,
+    );
+    let arrival_timings = compute_hazard_arrival_quantiles(
+        hourly_obj,
+        &times,
+        start_idx,
+        &today_ct_iso,
+        &hourly,
+        &weights_for(12, true),
+        &weights_for_low(12),
+        nbm_s3_snap.as_ref(),
+        hrrr_s3_snap.as_ref(),
+        rrfs_s3_snap.as_ref(),
+        dwd_icon_snap.as_ref(),
+        eccc_det_snap.as_ref(),
+        loc,
+        loc_elev_ft,
+        &road_forcings_full,
+        spinup_cnt,
+        road_solved_36,
+    );
 
     let dates: Vec<String> = daily_obj
         .get("time")
@@ -1494,8 +2187,7 @@ pub async fn fetch_point_ensemble(
         .unwrap_or_default();
     let ensemble_member_count = ens133_opt
         .as_ref()
-        .and_then(|l| l.first())
-        .map(|e| e.member_count)
+        .and_then(|l| l.iter().map(|e| e.member_count).max())
         .unwrap_or(0);
 
     let mut weekly = Vec::new();
@@ -1517,12 +2209,43 @@ pub async fn fetch_point_ensemble(
         let mut w_low = weights_for_low(lead_h);
         let mut w_pcp = weights_for(lead_h, true);
 
-        let highs = collect_indexed_models_at(daily_obj, "temperature_2m_max", raw_d_idx);
-        let lows = collect_indexed_models_at(daily_obj, "temperature_2m_min", raw_d_idx);
+        let mut highs = collect_indexed_models_at(daily_obj, "temperature_2m_max", raw_d_idx);
+        let mut lows = collect_indexed_models_at(daily_obj, "temperature_2m_min", raw_d_idx);
         let pops = collect_indexed_models_at(daily_obj, "precipitation_probability_max", raw_d_idx);
-        let psums = collect_indexed_models_at(daily_obj, "precipitation_sum", raw_d_idx);
+        let mut psums = collect_indexed_models_at(daily_obj, "precipitation_sum", raw_d_idx);
         let uvs = collect_indexed_models_at(daily_obj, "uv_index_max", raw_d_idx);
         let wcodes = collect_indexed_models_at(daily_obj, "weather_code", raw_d_idx);
+
+        // Overlay direct zero-quota DWD ICON 13km (`opendata.dwd.de`) onto slot 8 and
+        // ECCC RDPS 10km + GDPS 15km (`dd.weather.gc.ca`) onto slot 9 while keeping Open-Meteo backups 100% intact!
+        let dwd_day_opt = dwd_icon_snap
+            .as_ref()
+            .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, date_str));
+        if let Some(dd) = dwd_day_opt {
+            if let Some(th) = dd.tmax_f.filter(|v| v.is_finite() && (-30.0..=125.0).contains(v)) {
+                upsert_indexed_val(&mut highs, 8, th);
+            }
+            if let Some(tl) = dd.tmin_f.filter(|v| v.is_finite() && (-35.0..=110.0).contains(v)) {
+                upsert_indexed_val(&mut lows, 8, tl);
+            }
+            if dd.qpf_in.is_finite() && dd.qpf_in >= 0.0 {
+                upsert_indexed_val(&mut psums, 8, dd.qpf_in);
+            }
+        }
+        let eccc_day_opt = eccc_det_snap
+            .as_ref()
+            .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, date_str));
+        if let Some(ed) = eccc_day_opt {
+            if let Some(th) = ed.tmax_f.filter(|v| v.is_finite() && (-30.0..=125.0).contains(v)) {
+                upsert_indexed_val(&mut highs, 9, th);
+            }
+            if let Some(tl) = ed.tmin_f.filter(|v| v.is_finite() && (-35.0..=110.0).contains(v)) {
+                upsert_indexed_val(&mut lows, 9, tl);
+            }
+            if ed.qpf_in.is_finite() && ed.qpf_in >= 0.0 {
+                upsert_indexed_val(&mut psums, 9, ed.qpf_in);
+            }
+        }
 
         // Extreme-Tail "Gray Swan" Pure-Physics Guard (Sun et al. 2025 PNAS; KIT Karlsruhe 2025–2026):
         // Strictly evaluate PURE physics NWP (HRRR=2, RRFS=3, ECMWF IFS=5, ICON=8, GEM=9; plus GFS=0, UKMO=7
@@ -1577,12 +2300,22 @@ pub async fn fetch_point_ensemble(
         // Per-model online bias removal BEFORE weighted blending (eliminates +5-7°F GFS/AI-GFS/UKMO warm-low
         // drag and -4°F UKMO/GEM cold-high drag while preserving all 8 models' synoptic diversity!)
         let has_per_model_bias = !adaptive.model_high_bias_f.is_empty() && !adaptive.model_low_bias_f.is_empty();
+        let used_dwd_hi = dwd_day_opt.and_then(|d| d.tmax_f).filter(|v| v.is_finite() && (-30.0..=125.0).contains(v)).is_some();
+        let used_dwd_lo = dwd_day_opt.and_then(|d| d.tmin_f).filter(|v| v.is_finite() && (-35.0..=110.0).contains(v)).is_some();
+        let used_eccc_hi = eccc_day_opt.and_then(|d| d.tmax_f).filter(|v| v.is_finite() && (-30.0..=125.0).contains(v)).is_some();
+        let used_eccc_lo = eccc_day_opt.and_then(|d| d.tmin_f).filter(|v| v.is_finite() && (-35.0..=110.0).contains(v)).is_some();
         let debiased_highs: Vec<(usize, f64)> = highs
             .iter()
             .map(|&(mi, v)| {
-                let b = ENSEMBLE_MODELS
-                    .get(mi)
-                    .and_then(|m| adaptive.model_high_bias_f.get(*m))
+                let bkey = if mi == 8 && used_dwd_hi {
+                    Some("dwd_icon_direct")
+                } else if mi == 9 && used_eccc_hi {
+                    Some("eccc_direct")
+                } else {
+                    ENSEMBLE_MODELS.get(mi).copied()
+                };
+                let b = bkey
+                    .and_then(|m| adaptive.model_high_bias_f.get(m))
                     .copied()
                     .unwrap_or(0.0);
                 (mi, v - b)
@@ -1591,9 +2324,15 @@ pub async fn fetch_point_ensemble(
         let debiased_lows: Vec<(usize, f64)> = lows
             .iter()
             .map(|&(mi, v)| {
-                let b = ENSEMBLE_MODELS
-                    .get(mi)
-                    .and_then(|m| adaptive.model_low_bias_f.get(*m))
+                let bkey = if mi == 8 && used_dwd_lo {
+                    Some("dwd_icon_direct")
+                } else if mi == 9 && used_eccc_lo {
+                    Some("eccc_direct")
+                } else {
+                    ENSEMBLE_MODELS.get(mi).copied()
+                };
+                let b = bkey
+                    .and_then(|m| adaptive.model_low_bias_f.get(m))
                     .copied()
                     .unwrap_or(0.0);
                 (mi, v - b)
@@ -2018,6 +2757,41 @@ pub async fn fetch_point_ensemble(
                 }
             }
         }
+        if crate::services::verification::VERIFICATION_HUB_IDS.contains(&loc.id.as_str())
+            && !loc.asos_station.is_empty()
+            && (1..=3).contains(&d_idx)
+        {
+            if let Some(dd) = dwd_day_opt {
+                if let (Some(dhi), Some(dlo)) = (dd.tmax_f, dd.tmin_f) {
+                    cache.upsert_verification_forecast(
+                        &loc.asos_station,
+                        &loc.id,
+                        date_str,
+                        d_idx as i32,
+                        "dwd_icon_direct",
+                        dhi,
+                        dlo,
+                        -1.0,
+                        dd.qpf_in,
+                    );
+                }
+            }
+            if let Some(ed) = eccc_day_opt {
+                if let (Some(ehi), Some(elo)) = (ed.tmax_f, ed.tmin_f) {
+                    cache.upsert_verification_forecast(
+                        &loc.asos_station,
+                        &loc.id,
+                        date_str,
+                        d_idx as i32,
+                        "eccc_direct",
+                        ehi,
+                        elo,
+                        -1.0,
+                        ed.qpf_in,
+                    );
+                }
+            }
+        }
 
         // On Days 2–6, use direct zero-quota ECMWF AIFS 0.25° S3 ONLY when `ecmwf_aifs025_single`
         // was absent from the Open-Meteo deterministic feed — preserving asymmetric CQR tails intact!
@@ -2098,6 +2872,25 @@ pub async fn fetch_point_ensemble(
         };
         if let Some(mos_pop) = ml_adj.calibrated_pop_pct {
             blended_pop = blended_pop * 0.65 + mos_pop * 0.35;
+        }
+        let day_csgd_odds = ml_adj.csgd.map(|c| CsgdRainfallOdds {
+            p_01_pct: c.p_01_pct,
+            p_10_pct: c.p_10_pct,
+            p_25_pct: c.p_25_pct,
+            p_50_pct: c.p_50_pct,
+            p_100_pct: c.p_100_pct,
+            p_200_pct: c.p_200_pct,
+            q50_in: c.q50_in,
+            q90_in: c.q90_in,
+        });
+        if let Some(csgd) = day_csgd_odds {
+            // Only blend CSGD p_01_pct here if `ml_adj.calibrated_pop_pct` didn't already carry it (keeps 1-to-1 parity with verification.rs)
+            if ml_adj.calibrated_pop_pct.is_none() {
+                blended_pop = blended_pop * 0.65 + (csgd.p_01_pct as f64) * 0.35;
+            }
+            if csgd.q90_in > p90_sum && blended_pop >= 25.0 {
+                p90_sum = p90_sum.max(csgd.q90_in * 0.85);
+            }
         }
         // Wire operational NOAA NBM v5.1 calibrated winter accumulations (snow p10/p50/p90, ice p50/p90, conditional PTYPE)
         let (nbm_snow_p50, nbm_snow_p90, nbm_ice_in, nbm_ice_p90, nbm_pt_fzra, nbm_pt_sleet, nbm_pt_snow) = nbm_s3_day
@@ -2202,14 +2995,30 @@ pub async fn fetch_point_ensemble(
                 special_events.push(format!("Snow accumulation possible (~{:.1}\")", nbm_snow_p50.max(nbm_snow_p90)));
             }
         }
-        // Aggregate daily freezing fog risk & minimum sub-freezing visibility from calibrated hourly slots + NBM v5.1 coincident 6h visibility
+        // Aggregate daily freezing fog risk, minimum sub-freezing visibility, and METRo bridge/roadbed temps
         let mut day_fzfg_pct: u8 = 0;
         let mut day_min_vis: Option<f64> = None;
+        let mut day_min_bridge: Option<f64> = None;
+        let mut day_min_road: Option<f64> = None;
+        let mut day_bridge_ice_pct: u8 = 0;
+        let mut day_road_ice_pct: u8 = 0;
         let mut day_hr_count: usize = 0;
         for h in hourly.iter().filter(|h| h.time_iso.starts_with(date_str.as_str())) {
             day_hr_count += 1;
             if let Some(fp) = h.freezing_fog_pct {
                 day_fzfg_pct = day_fzfg_pct.max(fp);
+            }
+            if let Some(bt) = h.bridge_temp_f {
+                day_min_bridge = Some(day_min_bridge.map(|c| c.min(bt)).unwrap_or(bt));
+            }
+            if let Some(rt) = h.road_temp_f {
+                day_min_road = Some(day_min_road.map(|c| c.min(rt)).unwrap_or(rt));
+            }
+            if let Some(bi) = h.bridge_ice_risk_pct {
+                day_bridge_ice_pct = day_bridge_ice_pct.max(bi);
+            }
+            if let Some(ri) = h.road_ice_risk_pct {
+                day_road_ice_pct = day_road_ice_pct.max(ri);
             }
             let hr_is_fzfg_candidate = h.freezing_fog_pct.unwrap_or(0) > 0
                 || (h.temp_min_f <= 33 && h.precip_type == "None");
@@ -2280,6 +3089,13 @@ pub async fn fetch_point_ensemble(
         }
         if p90_sum >= 1.0 && pop >= 25 {
             special_events.push(format!("Localized heavy rain up to {:.1}\"", p90_sum));
+        }
+        if day_bridge_ice_pct >= 35
+            && day_road_ice_pct < 25
+            && day_fzfg_pct < 20
+            && day_min_bridge.map(|b| b <= 32.0).unwrap_or(false)
+        {
+            special_events.push("Elevated bridges freeze before roadways".into());
         }
 
         let spread = (high_max - high_min) as f64;
@@ -2370,6 +3186,10 @@ pub async fn fetch_point_ensemble(
             freezing_fog_pct: (day_fzfg_pct >= 15).then_some(day_fzfg_pct),
             freezing_fog_label: day_fzfg_label,
             min_visibility_mi: day_min_vis.map(|v| (v * 100.0).round() / 100.0),
+            csgd_rainfall: day_csgd_odds,
+            min_bridge_temp_f: day_min_bridge.map(|v| (v * 10.0).round() / 10.0),
+            min_road_temp_f: day_min_road.map(|v| (v * 10.0).round() / 10.0),
+            bridge_ice_risk_pct: (day_bridge_ice_pct >= 15).then_some(day_bridge_ice_pct),
         });
     }
 
@@ -2562,6 +3382,8 @@ pub async fn fetch_point_ensemble(
         storm_end,
         ensemble_member_count,
         used_stale_open_meteo,
+        road_weather: Some(road_summary),
+        arrival_timings: Some(arrival_timings),
     })
 }
 
@@ -2924,6 +3746,94 @@ pub async fn fetch_domain_spatial_precip(
             0
         };
 
+        // Solve METRo 1D bridge vs. roadbed surface temperatures (with 12h thermal spin-up & multi-model fallback)
+        let mut pt_min_bridge: Option<f64> = None;
+        let mut pt_min_road: Option<f64> = None;
+        let mut pt_bridge_ice: Option<u8> = None;
+        if matches!(precip_type, "ice" | "snow" | "sleet" | "all") {
+            let t_nbm = read_opt_f64_vec(h, "temperature_2m_ncep_nbm_conus");
+            let t_ec = read_opt_f64_vec(h, "temperature_2m_ecmwf_ifs");
+            let t_gfs = read_opt_f64_vec(h, "temperature_2m_gfs_seamless");
+            let p_nbm = read_f64_vec(h, "precipitation_ncep_nbm_conus");
+            let p_gfs = read_f64_vec(h, "precipitation_gfs_seamless");
+            let w_nbm = read_opt_f64_vec(h, "wind_speed_10m_ncep_nbm_conus");
+            let w_gfs = read_opt_f64_vec(h, "wind_speed_10m_gfs_seamless");
+            let pop_nbm = read_f64_vec(h, "precipitation_probability_ncep_nbm_conus");
+            let pop_gfs = read_f64_vec(h, "precipitation_probability_gfs_seamless");
+
+            let sample_t = |idx_h: usize| -> Option<f64> {
+                t_nbm
+                    .get(idx_h)
+                    .copied()
+                    .flatten()
+                    .or_else(|| t_ec.get(idx_h).copied().flatten())
+                    .or_else(|| t_gfs.get(idx_h).copied().flatten())
+            };
+            let end_rw = (start_idx + hours_window.min(36)).min(times.len());
+            let has_cold = (start_idx..end_rw).any(|i| sample_t(i).unwrap_or(50.0) <= 38.0);
+            if has_cold && end_rw > start_idx {
+                let spin_start = start_idx.saturating_sub(12);
+                let spin_cnt = start_idx.saturating_sub(spin_start);
+                let ct_off = central_utc_offset_hours(Utc::now());
+                let mut r_forcings = Vec::with_capacity(end_rw - spin_start);
+                for i in spin_start..end_rw {
+                    let tf = sample_t(i).unwrap_or(45.0);
+                    let pf = p_nbm
+                        .get(i)
+                        .copied()
+                        .or_else(|| p_gfs.get(i).copied())
+                        .unwrap_or(0.0)
+                        .max(0.0);
+                    let wf = w_nbm
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .or_else(|| w_gfs.get(i).copied().flatten())
+                        .unwrap_or(7.0)
+                        .max(0.0);
+                    let popf = pop_nbm
+                        .get(i)
+                        .copied()
+                        .or_else(|| pop_gfs.get(i).copied())
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 100.0);
+                    r_forcings.push(crate::services::road_weather::RoadForcingHour {
+                        valid_utc: parse_ct_iso_to_utc(&times[i], ct_off),
+                        air_temp_f: tf,
+                        dewpoint_f: (tf - if pf > 0.0 { 1.5 } else { 4.0 }).min(tf),
+                        wind_mph: wf,
+                        cloud_pct: if popf >= 40.0 || pf > 0.0 { 90.0 } else { 35.0 },
+                        precip_in: pf,
+                        pop_pct: popf,
+                        is_frozen_precip: tf <= 32.5 && pf >= 0.01,
+                        is_freezing_fog: false,
+                        snow_cover_in: 0.0,
+                    });
+                }
+                let elev_ft = crate::services::ml_mos::estimate_arkansas_elevation_ft(loc.lat, loc.lon);
+                let r_solved_all = crate::services::road_weather::solve_bridge_and_road_series(
+                    loc.lat,
+                    loc.lon,
+                    elev_ft,
+                    &r_forcings,
+                );
+                let f_win = r_forcings.get(spin_cnt..).unwrap_or(&[]);
+                let s_win = r_solved_all.get(spin_cnt..).unwrap_or(&[]);
+                let r_sum = crate::services::road_weather::summarize_road_weather(f_win, s_win);
+                pt_min_bridge = Some(r_sum.min_bridge_temp_f);
+                pt_min_road = Some(r_sum.min_road_temp_f);
+                // Couple METRo pavement FRAM thermal efficiency multipliers into bridge/road icing severity
+                let peak_pavement_fram = s_win
+                    .iter()
+                    .map(|r| (0.65 * r.fram_bridge_eff_mult + 0.35 * r.fram_road_eff_mult).clamp(0.0, 1.15))
+                    .fold(0.0_f64, f64::max);
+                let eff_bi = ((r_sum.max_bridge_ice_risk_pct as f64) * (0.85 + 0.15 * peak_pavement_fram))
+                    .round()
+                    .clamp(0.0, 98.0) as u8;
+                pt_bridge_ice = (eff_bi >= 15).then_some(eff_bi);
+            }
+        }
+
         points.push(PrecipPoint {
             id: loc.id.clone(),
             name: loc.name.clone(),
@@ -2949,6 +3859,10 @@ pub async fn fetch_domain_spatial_precip(
             freezing_fog_window: None,
             live_fzfg_active: None,
             live_visibility_mi: None,
+            csgd_rainfall: None,
+            min_bridge_temp_f: pt_min_bridge,
+            min_road_temp_f: pt_min_road,
+            bridge_ice_risk_pct: pt_bridge_ice,
         });
     }
 
@@ -3505,6 +4419,30 @@ pub fn compute_domain_spatial_freezing_fog(
             None
         };
         let mut active_hours: Vec<(String, u8)> = Vec::new();
+        let mut fzfg_spin_forcings: Vec<crate::services::road_weather::RoadForcingHour> = Vec::with_capacity(12);
+        for neg_h in (1..=12i64).rev() {
+            let sp_utc = base_utc - chrono::Duration::hours(neg_h);
+            let sp_dt = sp_utc + chrono::Duration::hours(central_utc_offset_hours(sp_utc));
+            let sp_iso = sp_dt.format("%Y-%m-%dT%H:00").to_string();
+            if let Some(om_sp) = om_by_time.get(&sp_iso).copied() {
+                if let Some(stf) = om_sp.0 {
+                    fzfg_spin_forcings.push(crate::services::road_weather::RoadForcingHour {
+                        valid_utc: sp_utc,
+                        air_temp_f: stf,
+                        dewpoint_f: (stf - 4.0).min(stf),
+                        wind_mph: om_sp.2.max(0.0),
+                        cloud_pct: if om_sp.1 > 0.0 { 80.0 } else { 30.0 },
+                        precip_in: om_sp.1.max(0.0),
+                        pop_pct: if om_sp.1 >= 0.01 { 60.0 } else { 0.0 },
+                        is_frozen_precip: om_sp.1 >= 0.01 && stf <= 32.5,
+                        is_freezing_fog: false,
+                        snow_cover_in: 0.0,
+                    });
+                }
+            }
+        }
+        let mut fzfg_road_forcings: Vec<crate::services::road_weather::RoadForcingHour> =
+            Vec::with_capacity(hours_window.min(36));
         let mut morning_hr_counts: HashMap<String, usize> = HashMap::new();
 
         // Phase 1: High-resolution 1-hour scan across HRRR 3 km + NBM v5.1 2.5 km (Hours 0..=min(36, window))
@@ -3612,6 +4550,18 @@ pub fn compute_domain_spatial_freezing_fog(
             if pct >= 20 {
                 active_hours.push((t_iso, pct));
             }
+            fzfg_road_forcings.push(crate::services::road_weather::RoadForcingHour {
+                valid_utc: step_utc,
+                air_temp_f: temp_f,
+                dewpoint_f: dew_f,
+                wind_mph,
+                cloud_pct,
+                precip_in: qpf_in,
+                pop_pct: if qpf_in >= 0.01 { 60.0 } else { 0.0 },
+                is_frozen_precip: qpf_in >= 0.01 && temp_f <= 32.5,
+                is_freezing_fog: pct >= 20,
+                snow_cover_in: 0.0,
+            });
         }
 
         // Phase 2: Extended Days 2–3 (Hours 36..=72) strictly coincident NBM v5.1 6-hour visibility guidance
@@ -3709,6 +4659,29 @@ pub fn compute_domain_spatial_freezing_fog(
             None => "10+ mi".to_string(),
         };
 
+        let (fz_min_bridge, fz_min_road, fz_bridge_ice) = if !fzfg_road_forcings.is_empty() {
+            let fz_spin_cnt = fzfg_spin_forcings.len();
+            let mut full_fz_forcings = Vec::with_capacity(fz_spin_cnt + fzfg_road_forcings.len());
+            full_fz_forcings.extend_from_slice(&fzfg_spin_forcings);
+            full_fz_forcings.extend_from_slice(&fzfg_road_forcings);
+            let elev_ft = crate::services::ml_mos::estimate_arkansas_elevation_ft(loc.lat, loc.lon);
+            let solved_all = crate::services::road_weather::solve_bridge_and_road_series(
+                loc.lat,
+                loc.lon,
+                elev_ft,
+                &full_fz_forcings,
+            );
+            let solved_win = solved_all.get(fz_spin_cnt..).unwrap_or(&[]);
+            let r_sum = crate::services::road_weather::summarize_road_weather(&fzfg_road_forcings, solved_win);
+            (
+                Some(r_sum.min_bridge_temp_f),
+                Some(r_sum.min_road_temp_f),
+                (r_sum.max_bridge_ice_risk_pct >= 15).then_some(r_sum.max_bridge_ice_risk_pct),
+            )
+        } else {
+            (None, None, None)
+        };
+
         points.push(PrecipPoint {
             id: loc.id.clone(),
             name: loc.name.clone(),
@@ -3738,6 +4711,10 @@ pub fn compute_domain_spatial_freezing_fog(
             freezing_fog_window: window_lbl,
             live_fzfg_active: Some(live_fzfg_active),
             live_visibility_mi: live_vis_r,
+            csgd_rainfall: None,
+            min_bridge_temp_f: fz_min_bridge,
+            min_road_temp_f: fz_min_road,
+            bridge_ice_risk_pct: fz_bridge_ice,
         });
     }
 
@@ -3898,6 +4875,9 @@ pub async fn fetch_gfs_s3_domain_severe(
             thunder_tier: thunder_tier_label(thunder_p).to_string(),
             spc_category: spc_pt.category,
             arrival_time: None,
+            arrival_t10: None,
+            arrival_t50: None,
+            arrival_t90: None,
             end_time: None,
             peak_cape_jkg: peak_cape.round() as i32,
             peak_gust_mph: peak_gust.round() as i32,
@@ -3999,6 +4979,9 @@ pub async fn fetch_domain_spatial_severe(
         let mut peak_precip = 0.0_f64;
         let mut min_frz_ft = 15000.0_f64;
         let mut storm_times: Vec<String> = Vec::new();
+        let mut model_storm_onsets: [Option<usize>; 5] = [None; 5];
+        let mut sev_times_ref: Vec<String> = Vec::new();
+        let mut sev_start_idx_ref: usize = 0;
 
         if let Some(h) = entry.get("hourly") {
             let times: Vec<String> = h
@@ -4018,6 +5001,8 @@ pub async fn fetch_domain_spatial_severe(
                 .iter()
                 .position(|t| t.as_str() >= now_local_str.as_str())
                 .unwrap_or(0);
+            sev_times_ref = times.clone();
+            sev_start_idx_ref = start_idx;
             let end_idx = (start_idx + 24).min(times.len());
             for i in start_idx..end_idx {
                 let mut hr_cape = 0.0_f64;
@@ -4032,7 +5017,10 @@ pub async fn fetch_domain_spatial_severe(
                     .unwrap_or(false);
                 let mut hr_prec_vals: Vec<f64> = Vec::with_capacity(5);
                 let mut hr_tstm_votes = 0usize;
-                for m in ["gfs_seamless", "gfs_hrrr", "ncep_rrfs_conus", "ecmwf_ifs", "icon_seamless"] {
+                for (m_idx, m) in ["gfs_seamless", "gfs_hrrr", "ncep_rrfs_conus", "ecmwf_ifs", "icon_seamless"]
+                    .iter()
+                    .enumerate()
+                {
                     let c = read_series_at(h, &format!("cape_{}", m), i).unwrap_or(0.0);
                     // Open-Meteo reports CIN as positive magnitude (0..+300 J/kg); normalize strictly negative!
                     let cin = -read_series_at(h, &format!("convective_inhibition_{}", m), i)
@@ -4047,7 +5035,13 @@ pub async fn fetch_domain_spatial_severe(
                     // Suppress capped non-precipitating CAPE when CIN < -175 J/kg
                     let eff_c = if cin < -175.0 && p < 0.04 && wc < 95 { c * 0.25 } else { c };
                     // Prevent RRFS alone from inflating CAPE/gusts/precip without a second model corroborating
-                    let scale = if m == "ncep_rrfs_conus" { 0.85 } else { 1.0 };
+                    let scale = if *m == "ncep_rrfs_conus" { 0.85 } else { 1.0 };
+
+                    if model_storm_onsets[m_idx].is_none()
+                        && (wc >= 95 || (eff_c * scale >= 550.0 && p >= 0.05) || g * scale >= 42.0)
+                    {
+                        model_storm_onsets[m_idx] = Some(i - start_idx);
+                    }
 
                     hr_cape = hr_cape.max(eff_c * scale);
                     hr_gust = hr_gust.max(g * scale);
@@ -4088,6 +5082,32 @@ pub async fn fetch_domain_spatial_severe(
         let max_sev_i = torn_i.max(wind_i).max(hail_i);
         let thunder_p = compute_fallback_thunder_prob_pct(peak_cape, peak_precip, max_sev_i, &spc_pt.category);
 
+        let (sev_t10, sev_t50, sev_t90) = {
+            let weights = [1.0, 1.8, 1.4, 1.3, 1.0];
+            let mut pairs: Vec<(f64, f64)> = model_storm_onsets
+                .iter()
+                .enumerate()
+                .filter_map(|(mi, opt)| opt.map(|o| (o as f64, weights[mi])))
+                .collect();
+            if pairs.len() >= 2 && !sev_times_ref.is_empty() {
+                pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                let today_iso = sev_times_ref
+                    .get(sev_start_idx_ref)
+                    .and_then(|s| s.get(0..10))
+                    .unwrap_or("");
+                let h10 = weighted_onset_quantile(&pairs, 0.10);
+                let h50 = weighted_onset_quantile(&pairs, 0.50).max(h10);
+                let h90 = weighted_onset_quantile(&pairs, 0.90).max(h50);
+                (
+                    Some(format_arrival_offset_label(&sev_times_ref, sev_start_idx_ref, h10, today_iso)),
+                    Some(format_arrival_offset_label(&sev_times_ref, sev_start_idx_ref, h50, today_iso)),
+                    Some(format_arrival_offset_label(&sev_times_ref, sev_start_idx_ref, h90, today_iso)),
+                )
+            } else {
+                (None, None, None)
+            }
+        };
+
         out.push(SeverePoint {
             id: loc.id.clone(),
             name: loc.name.clone(),
@@ -4107,7 +5127,10 @@ pub async fn fetch_domain_spatial_severe(
             thunder_prob_pct: thunder_p,
             thunder_tier: thunder_tier_label(thunder_p).to_string(),
             spc_category: spc_pt.category,
-            arrival_time: storm_times.first().cloned(),
+            arrival_time: storm_times.first().cloned().or_else(|| sev_t50.clone()),
+            arrival_t10: sev_t10,
+            arrival_t50: sev_t50,
+            arrival_t90: sev_t90,
             end_time: storm_times.last().cloned(),
             peak_cape_jkg: peak_cape.round() as i32,
             peak_gust_mph: peak_gust.round() as i32,
@@ -4239,6 +5262,9 @@ pub fn build_severe_summary(
         hail_sig: hs,
         headline,
         arrival_window: arrival,
+        arrival_t10: None,
+        arrival_t50: None,
+        arrival_t90: None,
         end_window: end,
         spc_category: spc_pt.category,
     }
@@ -5022,6 +6048,11 @@ pub async fn fetch_met_no_backup_ensemble(
                 pressure_inhg: press_hpa.map(|hpa| ((hpa * 0.029529983) * 100.0).round() / 100.0),
                 visibility_mi: None,
                 freezing_fog_pct: None,
+                bridge_temp_f: None,
+                road_temp_f: None,
+                bridge_ice_risk_pct: None,
+                road_ice_risk_pct: None,
+                pavement_state: None,
             });
         }
 
@@ -5117,6 +6148,10 @@ pub async fn fetch_met_no_backup_ensemble(
             freezing_fog_pct: None,
             freezing_fog_label: None,
             min_visibility_mi: None,
+            csgd_rainfall: None,
+            min_bridge_temp_f: None,
+            min_road_temp_f: None,
+            bridge_ice_risk_pct: None,
         });
     }
 
@@ -5218,6 +6253,8 @@ pub async fn fetch_met_no_backup_ensemble(
         storm_end: None,
         ensemble_member_count: 1,
         used_stale_open_meteo: false,
+        road_weather: None,
+        arrival_timings: None,
     })
 }
 

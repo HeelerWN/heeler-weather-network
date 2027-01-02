@@ -3708,6 +3708,10 @@ pub async fn fetch_nws_failover_forecast(
             freezing_fog_pct: None,
             freezing_fog_label: None,
             min_visibility_mi: None,
+            csgd_rainfall: None,
+            min_bridge_temp_f: None,
+            min_road_temp_f: None,
+            bridge_ice_risk_pct: None,
         });
     }
 
@@ -3787,6 +3791,11 @@ pub async fn fetch_nws_failover_forecast(
             pressure_inhg: None,
             visibility_mi: None,
             freezing_fog_pct: None,
+            bridge_temp_f: None,
+            road_temp_f: None,
+            bridge_ice_risk_pct: None,
+            road_ice_risk_pct: None,
+            pavement_state: None,
         });
     }
 
@@ -3887,6 +3896,10 @@ pub async fn fetch_nws_failover_forecast(
         freezing_fog_pct: None,
         freezing_fog_label: None,
         min_visibility_mi: None,
+        csgd_rainfall: None,
+        min_bridge_temp_f: None,
+        min_road_temp_f: None,
+        bridge_ice_risk_pct: None,
     });
 
     Ok((current, today, hourly, weekly, detailed_summary))
@@ -4033,6 +4046,8 @@ pub async fn fetch_nws_grid_as_ensemble(
         storm_end: storm_hours.last().cloned(),
         ensemble_member_count: 0,
         used_stale_open_meteo: false,
+        road_weather: None,
+        arrival_timings: None,
     })
 }
 
@@ -4412,6 +4427,10 @@ pub async fn fetch_nws_spatial_precip_backup(
             freezing_fog_window: None,
             live_fzfg_active: None,
             live_visibility_mi: None,
+            csgd_rainfall: None,
+            min_bridge_temp_f: None,
+            min_road_temp_f: None,
+            bridge_ice_risk_pct: None,
         });
     }
 

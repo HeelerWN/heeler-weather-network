@@ -1268,6 +1268,8 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 services::s3_nwp::fetch_rrfs_s3_snapshot(&state.cache, &state.cfg.data_dir),
                 services::s3_nwp::fetch_ecmwf_s3_snapshot(&state.cache, &state.cfg.data_dir),
             );
+            // Lock lead-archived 128x128 (16,384-pixel) daily forecast rasters immediately before target days expire
+            services::verification::archive_lead_locked_forecast_rasters(&state.cfg.data_dir);
             let active_convective = hrrr_res
                 .as_ref()
                 .map(|h| h.ar_peaks.mlcape_jkg >= 250 || h.ar_peaks.stp >= 0.3 || h.ar_peaks.uh25_max >= 20.0)
@@ -1283,12 +1285,30 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
             } else {
                 let _ = services::s3_nwp::fetch_ecmwf_aifs_snapshot(&state.cache, &state.cfg.data_dir).await;
             }
+            // Hourly NOAA URMA 2.5km unconstrained reference analysis refresh (`s3://noaa-urma-pds`)
+            if tick_count == 0 || tick_count % 4 == 2 {
+                let _ = services::s3_nwp::fetch_urma_latest_snapshot(&state.cache, &state.cfg.data_dir).await;
+            }
             if tick_count == 0 || tick_count % 8 == 2 {
                 let _ = tokio::join!(
                     services::s3_nwp::fetch_ecmwf_aifs_ens_snapshot(&state.cache, &state.cfg.data_dir),
                     services::s3_nwp::fetch_noaa_aigfs_snapshot(&state.cache, &state.cfg.data_dir),
                     services::s3_nwp::fetch_noaa_aigefs_ens_snapshot(&state.cache, &state.cfg.data_dir),
                     services::s3_nwp::fetch_gefs_d48_snapshot(&state.cache, &state.cfg.data_dir),
+                );
+            }
+            // Direct zero-quota DWD Open Data v1 (ICON 13km + 40m ICON-EPS 20km) & ECCC MSC Datamart
+            // (RDPS 10km + GDPS 15km + 21m GEPS) — staggered politely across dedicated 3-hour ticks!
+            if tick_count == 0 || tick_count % 12 == 5 {
+                let _ = tokio::join!(
+                    services::s3_nwp::fetch_dwd_icon_direct_snapshot(&state.cache, &state.cfg.data_dir),
+                    services::s3_nwp::fetch_dwd_icon_eps_direct_snapshot(&state.cache, &state.cfg.data_dir),
+                );
+            }
+            if tick_count == 0 || tick_count % 12 == 9 {
+                let _ = tokio::join!(
+                    services::s3_nwp::fetch_eccc_direct_snapshot(&state.cache, &state.cfg.data_dir),
+                    services::s3_nwp::fetch_eccc_geps_direct_snapshot(&state.cache, &state.cfg.data_dir),
                 );
             }
             if tick_count == 0 || tick_count % 32 == 1 {
@@ -1439,6 +1459,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                                             1,
                                             Some(sk),
                                             None,
+                                            None,
                                         )
                                         .await
                                         {
@@ -1454,6 +1475,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                                                 let Ok(_p) = st_clone.radar_sem.acquire().await else {
                                                     break;
                                                 };
+                                                let dp_tw_m10 = dp_frz.map(|fz| (fz + 1.85).clamp(1.5, 9.5));
                                                 if let Ok(r) = services::radar::render_level2_sweep(
                                                     &st_clone.cfg.data_dir,
                                                     site_id,
@@ -1461,6 +1483,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                                                     1,
                                                     Some(sk),
                                                     dp_frz,
+                                                    dp_tw_m10,
                                                 )
                                                 .await
                                                 {
@@ -1667,7 +1690,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
             if state.cache.get_fresh::<bool>("verification_last_run:v1").is_none()
                 && (tick_count % 6 == 4)
             {
-                let (obs_saved, fcsts_saved) = services::verification::run_verification_cycle(
+                let (obs_saved, fcsts_saved, spatial_px) = services::verification::run_verification_cycle(
                     &state.http,
                     &state.cache,
                     &state.cfg.nws_user_agent,
@@ -1681,8 +1704,8 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                     state.cache.set("verification_last_run:v1", &true, 1800);
                 }
                 info!(
-                    "Verification cycle complete: {} AR_ASOS observations saved, {} Day 1–3 forecasts logged.",
-                    obs_saved, fcsts_saved
+                    "Verification cycle complete: {} AR_ASOS observations saved, {} Day 1–3 forecasts logged, {} 2.5km URMA/MRMS spatial pixels scored.",
+                    obs_saved, fcsts_saved, spatial_px
                 );
                 if let Ok(mut guard) = state.last_verification_run.write() {
                     *guard = Some(Utc::now().to_rfc3339());
@@ -2477,6 +2500,37 @@ async fn refresh_live_current_conditions(state: &Arc<AppState>, resp: &mut HomeR
     {
         if first_future > 0 && resp.hourly.len() - first_future >= 6 {
             resp.hourly.drain(0..first_future);
+            if let Some(ref mut rw) = resp.road_weather {
+                let rem_len = resp.hourly.len();
+                rw.first_bridge_freeze_idx = rw
+                    .first_bridge_freeze_idx
+                    .map(|idx| idx.saturating_sub(first_future))
+                    .filter(|&idx| idx < rem_len);
+                rw.first_road_freeze_idx = rw
+                    .first_road_freeze_idx
+                    .map(|idx| idx.saturating_sub(first_future))
+                    .filter(|&idx| idx < rem_len);
+                let mut min_b = f64::INFINITY;
+                let mut min_r = f64::INFINITY;
+                let mut max_bi = 0u8;
+                let mut max_ri = 0u8;
+                for h in &resp.hourly {
+                    if let Some(bt) = h.bridge_temp_f.filter(|v| v.is_finite()) {
+                        min_b = min_b.min(bt);
+                    }
+                    if let Some(rt) = h.road_temp_f.filter(|v| v.is_finite()) {
+                        min_r = min_r.min(rt);
+                    }
+                    max_bi = max_bi.max(h.bridge_ice_risk_pct.unwrap_or(0));
+                    max_ri = max_ri.max(h.road_ice_risk_pct.unwrap_or(0));
+                }
+                if min_b.is_finite() && min_r.is_finite() {
+                    rw.min_bridge_temp_f = min_b;
+                    rw.min_road_temp_f = min_r;
+                    rw.max_bridge_ice_risk_pct = max_bi;
+                    rw.max_road_ice_risk_pct = max_ri;
+                }
+            }
         }
     }
     let local_model_temp = resp
@@ -3428,6 +3482,9 @@ fn compute_precip_outlook(
         precip_type,
         intensity,
         arrival_label,
+        arrival_t10: None,
+        arrival_t50: None,
+        arrival_t90: None,
         end_label,
         is_ongoing,
         peak_chance_pct: peak_pop,
@@ -3497,6 +3554,22 @@ fn reconcile_home_forecast(resp: &mut HomeResponse) {
 
     // Compute live precipitation arrival time, end time, and expected intensity for ALL precipitation types
     resp.precip_outlook = compute_precip_outlook(&resp.hourly, &resp.today, &resp.current);
+    if let Some(ref mut po) = resp.precip_outlook {
+        if po.is_ongoing {
+            po.arrival_t10 = Some("Now".into());
+            po.arrival_t50 = Some("Ongoing".into());
+            po.arrival_t90 = Some("Ongoing".into());
+        } else if let Some(ref pwin) = resp
+            .arrival_timings
+            .as_ref()
+            .and_then(|a| a.precip_onset.as_ref())
+            .filter(|w| !w.is_ongoing)
+        {
+            po.arrival_t10 = Some(pwin.t10_label.clone());
+            po.arrival_t50 = Some(pwin.t50_label.clone());
+            po.arrival_t90 = Some(pwin.t90_label.clone());
+        }
+    }
     if let Some(ref po) = resp.precip_outlook {
         resp.today.precip_intensity = Some(po.intensity.clone());
         resp.today.precip_arrival = Some(po.arrival_label.clone());
@@ -3521,6 +3594,10 @@ fn reconcile_home_forecast(resp: &mut HomeResponse) {
             first_day.freezing_fog_pct = resp.today.freezing_fog_pct;
             first_day.freezing_fog_label = resp.today.freezing_fog_label.clone();
             first_day.min_visibility_mi = resp.today.min_visibility_mi;
+            first_day.csgd_rainfall = resp.today.csgd_rainfall;
+            first_day.min_bridge_temp_f = resp.today.min_bridge_temp_f;
+            first_day.min_road_temp_f = resp.today.min_road_temp_f;
+            first_day.bridge_ice_risk_pct = resp.today.bridge_ice_risk_pct;
         }
     }
     // Populate tomorrow's (weekly[1]) arrival time & intensity from hourly if covered
@@ -3711,6 +3788,9 @@ async fn build_home_forecast(
                             if ens.storm_arrival.is_none() || pt.arrival_time.as_deref() == Some("Now") {
                                 severe_summary.arrival_window = pt.arrival_time.clone();
                                 severe_summary.end_window = pt.end_time.clone();
+                                severe_summary.arrival_t10 = pt.arrival_t10.clone();
+                                severe_summary.arrival_t50 = pt.arrival_t50.clone();
+                                severe_summary.arrival_t90 = pt.arrival_t90.clone();
                             }
                         }
                     }
@@ -3813,6 +3893,8 @@ async fn build_home_forecast(
                 model_weights: ens.model_weights.clone(),
                 on_this_day: prewarmed_history,
                 precip_outlook: None,
+                road_weather: ens.road_weather,
+                arrival_timings: ens.arrival_timings,
                 nwp_nowcast_base: None,
             };
 
@@ -3992,6 +4074,9 @@ async fn build_home_forecast(
                 local_hour_ct: now_ct_hr,
                 precip_outlook: home_resp.precip_outlook.as_ref(),
                 city_name: &loc.name,
+                road_weather: home_resp.road_weather.as_ref(),
+                arrival_timings: home_resp.arrival_timings.as_ref(),
+                csgd_today: home_resp.today.csgd_rainfall,
             };
 
             match services::ai_analyst::synthesize_daily_briefing(
@@ -4013,9 +4098,19 @@ async fn build_home_forecast(
             {
                 Ok((mut ai_briefing, ai_model_used)) => {
                     // After 11 AM, strip already-passed morning freeze tags when tonight's upcoming low is >= 34°F
+                    // while preserving active elevated-bridge icing warnings when bridge decks drop <= 32°F!
+                    let keep_bridge_ev = home_resp.today.bridge_ice_risk_pct.unwrap_or(0) >= 25
+                        || home_resp
+                            .road_weather
+                            .as_ref()
+                            .map(|r| r.min_bridge_temp_f <= 32.0 && r.max_bridge_ice_risk_pct >= 25)
+                            .unwrap_or(false);
                     if now_ct_hr >= 11 && effective_upcoming_low >= 34 {
                         home_resp.today.special_events.retain(|ev| {
                             let e = ev.to_ascii_lowercase();
+                            if keep_bridge_ev && (e.contains("bridge") || e.contains("overpass")) {
+                                return true;
+                            }
                             !e.contains("sub-freezing") && !e.contains("hard freeze") && !e.contains("freeze")
                         });
                     }
@@ -4060,10 +4155,31 @@ async fn build_home_forecast(
                         ],
                     };
                     if ens.ensemble_member_count > 1 {
-                        models_used.push(format!(
-                            "{}-Member 4-Center Dual-AI Ensemble (Euro IFS/AIFS + NOAA GEFS/AI-GEFS + UKMO)",
-                            ens.ensemble_member_count
-                        ));
+                        let has_dwd_eps = services::s3_nwp::get_cached_dwd_icon_eps_direct(&state.cache).is_some();
+                        let has_eccc_geps = services::s3_nwp::get_cached_eccc_geps_direct(&state.cache).is_some();
+                        let badge = if ens.ensemble_member_count <= 65 && (has_dwd_eps || has_eccc_geps) {
+                            let centers_f = (has_dwd_eps as u8) + (has_eccc_geps as u8);
+                            format!(
+                                "{}-Member {}-Center Direct Ensemble (DWD ICON-EPS + ECCC GEPS)",
+                                ens.ensemble_member_count,
+                                centers_f.max(1)
+                            )
+                        } else {
+                            let centers_n = if has_dwd_eps && ens.ensemble_member_count > 182 { 5 } else { 4 };
+                            let mut parts = vec!["ECMWF IFS/AIFS", "NOAA GEFS/AI-GEFS"];
+                            if has_dwd_eps && ens.ensemble_member_count > 182 {
+                                parts.push("DWD ICON-EPS");
+                            }
+                            parts.push(if has_eccc_geps { "ECCC GEPS" } else { "Canadian CMC" });
+                            parts.push("UKMO");
+                            format!(
+                                "{}-Member {}-Center Dual-AI Grand Ensemble ({})",
+                                ens.ensemble_member_count,
+                                centers_n,
+                                parts.join(" + ")
+                            )
+                        };
+                        models_used.push(badge);
                     }
                     if let Some(ref sounding) = raob {
                         models_used.push(format!("Live {} Balloon Sounding (RAOB)", sounding.station_id));
@@ -4076,6 +4192,9 @@ async fn build_home_forecast(
                     }
                     if services::s3_nwp::get_cached_rtma_s3(&state.cache).is_some() {
                         models_used.push("NOAA RTMA 2.5km Terrain Analysis".into());
+                    }
+                    if services::s3_nwp::get_cached_urma_latest(&state.cache).is_some() {
+                        models_used.push("NOAA URMA 2.5km Reference Analysis".into());
                     }
                     // Only list Direct S3 forecast models that actually fused into this data_tier!
                     if data_tier == "open_meteo" {
@@ -4097,12 +4216,19 @@ async fn build_home_forecast(
                         if services::s3_nwp::get_cached_noaa_aigfs(&state.cache).is_some() {
                             models_used.push("NOAA AIGFS v1.1 Direct S3 (Days 4–16 AI)".into());
                         }
+                        if services::s3_nwp::get_cached_dwd_icon_direct(&state.cache).is_some() {
+                            models_used.push("DWD ICON 13km + 40-Member ICON-EPS Direct Open-Data".into());
+                        }
+                        if services::s3_nwp::get_cached_eccc_direct(&state.cache).is_some() {
+                            models_used.push("ECCC RDPS 10km / GDPS 15km + 21-Member GEPS Direct MSC Datamart".into());
+                        }
                         if services::s3_nwp::get_cached_hrrr_subhf(&state.cache)
                             .map(|s| s.ar_summary.active_storms)
                             .unwrap_or(false)
                         {
                             models_used.push("NOAA HRRR 15-Min Sub-Hourly Storm Tracker".into());
                         }
+                        models_used.push("METRo 1D Implicit Bridge-Deck & Roadbed Solver".into());
                         if state.ml_mos.is_active() {
                             models_used.push(state.ml_mos.model_badge());
                         }
@@ -4207,6 +4333,8 @@ async fn build_home_forecast(
         model_weights: vec![],
         on_this_day,
         precip_outlook: None,
+        road_weather: None,
+        arrival_timings: None,
         nwp_nowcast_base: None,
     };
     reconcile_home_forecast(&mut failover_resp);
@@ -4504,6 +4632,7 @@ async fn build_precip_response(
                         m.push("GOES-19 2km Fog/Stratus".into());
                     }
                     m.push("USGS 1km Valley Drainage DEM".into());
+                    m.push("METRo 1D Bridge-Deck & Roadbed Solver".into());
                     m
                 },
             },
@@ -4675,6 +4804,54 @@ async fn build_precip_response(
         if updated_any {
             max_likely = points.iter().filter(|p| p.in_arkansas).map(|p| p.most_likely_max_in).fold(0.0_f64, f64::max);
             max_worst = points.iter().filter(|p| p.in_arkansas).map(|p| p.worst_case_max_in).fold(0.0_f64, f64::max);
+        }
+    }
+    // 3. Attach Scheuerer & Hamill (2015) CSGD sub-grid point rainfall exceedance odds AFTER MRMS scaling & live 0–2h radar nowcast fusion!
+    if tf == "1d" && matches!(pt, "all" | "rain") && state.ml_mos.is_active() {
+        let now_u = Utc::now();
+        let off = services::solar::us_central_offset_hours_utc(now_u);
+        let doy = chrono::Datelike::ordinal(&(now_u + chrono::Duration::hours(off as i64)));
+        let nbm_snap_opt = services::s3_nwp::get_cached_nbm_s3(&state.cache);
+        let today_iso = (now_u + chrono::Duration::hours(off as i64)).format("%Y-%m-%d").to_string();
+        for p in &mut points {
+            let (ens_hi, ens_lo) = nbm_snap_opt
+                .as_ref()
+                .and_then(|s| s.lookup_day(&p.id, p.lat, p.lon, &today_iso))
+                .and_then(|d| Some((d.tmax_f?, d.tmin_f?)))
+                .unwrap_or((64.0, 46.0));
+            let qpf_est = (0.5 * (p.most_likely_min_in + p.most_likely_max_in)).max(0.0);
+            let rh_est = if p.prob_pct >= 60 { 82.0 } else if p.prob_pct >= 30 { 68.0 } else { 52.0 };
+            let dew_est = (0.5 * (ens_hi + ens_lo)) - (100.0 - rh_est) * 0.32;
+            let adj = state.ml_mos.predict_daily_adjustments(&services::ml_mos::MlMosInput {
+                ens_high_f: ens_hi,
+                ens_low_f: ens_lo,
+                model_hi_spread_f: 2.5,
+                model_lo_spread_f: 2.5,
+                nbm_minus_gfs_hi_f: 0.0,
+                nbm_minus_gfs_lo_f: 0.0,
+                dewpoint_mean_f: dew_est,
+                rh_mean_pct: rh_est,
+                wind_mean_mph: 8.0,
+                cloud_cover_pct: (p.prob_pct as f64).clamp(20.0, 95.0),
+                ens_precip_in: qpf_est,
+                det_pop_pct: p.prob_pct as f64,
+                day_of_year: doy,
+                lat: p.lat,
+                lon: p.lon,
+                lead_day: 0,
+            });
+            if let Some(c) = adj.csgd {
+                p.csgd_rainfall = Some(models::CsgdRainfallOdds {
+                    p_01_pct: c.p_01_pct,
+                    p_10_pct: c.p_10_pct,
+                    p_25_pct: c.p_25_pct,
+                    p_50_pct: c.p_50_pct,
+                    p_100_pct: c.p_100_pct,
+                    p_200_pct: c.p_200_pct,
+                    q50_in: c.q50_in,
+                    q90_in: c.q90_in,
+                });
+            }
         }
     }
     let mut effective_cfg = state.cfg.clone();
@@ -7518,6 +7695,7 @@ async fn build_independent_day13_severe_points(
                     day_of_year: doy,
                     lat: loc.lat,
                     lon: loc.lon,
+                    tapered_precip_in: None,
                 };
                 let pred = sev_ml.predict(&ml_inp);
                 let cin_f = if ml_inp.coinc_cin <= -200.0 {
@@ -7876,22 +8054,56 @@ async fn build_independent_day13_severe_points(
         // rapid cooling/GLM fusion is applied dynamically at request time via `apply_live_day1_storm_overlay`
         // so live storm tracks are NEVER frozen for 1–3 hours in the severe cache!
         let has_signal = torn_p >= 2 || wind_p >= 5 || hail_p >= 5 || thunder_p >= 15;
-        let (arrival_time, end_time) = if has_signal {
-            if let Some((_, ons_ct, end_ct)) = smooth_ct_wins[i] {
+        let cur_ct_hr_d1 = if day == 1 {
+            let nu = Utc::now();
+            let off = services::solar::us_central_offset_hours_utc(nu);
+            Some(chrono::Timelike::hour(&(nu + chrono::Duration::hours(off as i64))) as usize)
+        } else {
+            None
+        };
+        let format_t10_safe = |ons_h: usize| -> String {
+            if let Some(cur_h) = cur_ct_hr_d1 {
+                if ons_h == cur_h {
+                    return "Now".to_string();
+                }
+                let prev_h = (ons_h + 23) % 24;
+                if prev_h == cur_h {
+                    return format_ct_hour_single(cur_h);
+                }
+            }
+            format_ct_hour_single((ons_h + 23) % 24)
+        };
+        let (arrival_time, arr_t10, arr_t50, arr_t90, end_time) = if has_signal {
+            if let Some((pk_ct, ons_ct, end_ct)) = smooth_ct_wins[i] {
                 (
                     Some(format_ct_hour_single(ons_ct)),
+                    Some(format_t10_safe(ons_ct)),
+                    Some(format_ct_hour_single(ons_ct)),
+                    Some(format_ct_hour_single(pk_ct)),
                     Some(format_ct_hour_single(end_ct)),
                 )
             } else if let Some(ct_hr) = rp.best_ct_hr {
+                let ons = if let Some(cur_h) = cur_ct_hr_d1 {
+                    if ct_hr >= cur_h && ct_hr < cur_h + 2 {
+                        cur_h
+                    } else {
+                        (ct_hr + 22) % 24
+                    }
+                } else {
+                    (ct_hr + 22) % 24
+                };
                 (
-                    Some(format_ct_hour_single((ct_hr + 22) % 24)),
+                    Some(format_ct_hour_single(ons)),
+                    Some(format_t10_safe(ons)),
+                    Some(format_ct_hour_single(ons)),
+                    Some(format_ct_hour_single(ct_hr)),
                     Some(format_ct_hour_single((ct_hr + 2) % 24)),
                 )
             } else {
-                (None, None)
+                (None, None, None, None, None)
             }
         } else {
-            (None, None)
+            (None, None, None, None, None)
         };
 
         out.push(SeverePoint {
@@ -7913,6 +8125,9 @@ async fn build_independent_day13_severe_points(
             thunder_prob_pct: thunder_p,
             thunder_tier,
             arrival_time,
+            arrival_t10: arr_t10,
+            arrival_t50: arr_t50,
+            arrival_t90: arr_t90,
             end_time,
             spc_category: rp.spc_cat,
             peak_cape_jkg: rp.max_cape.round() as i32,
@@ -8369,18 +8584,33 @@ fn apply_live_day1_storm_overlay(state: &Arc<AppState>, resp: &mut SevereMapResp
             }
         }
         let thunder_f_q = services::ensemble::quantize_thunder_pct(thunder_f as f64);
+        let live_severe_now = tor_f > 0 || wnd_f > 0 || hail_f > 0;
         if thunder_f_q > pt.thunder_prob_pct {
             pt.thunder_prob_pct = thunder_f_q;
             pt.thunder_tier = services::ensemble::thunder_tier_label(pt.thunder_prob_pct).to_string();
-            if pt.arrival_time.is_none() {
+            if pt.arrival_time.is_none() || live_severe_now {
                 pt.arrival_time = Some("Now".into());
-                pt.end_time = Some("+2 hrs".into());
+                pt.arrival_t10 = Some("Now".into());
+                pt.arrival_t50 = Some("Ongoing".into());
+                if pt.arrival_t90.is_none() {
+                    pt.arrival_t90 = Some("+2 hrs".into());
+                }
+                if pt.end_time.is_none() {
+                    pt.end_time = Some("+2 hrs".into());
+                }
             }
         }
         if changed {
-            if pt.arrival_time.is_none() {
+            if pt.arrival_time.is_none() || live_severe_now {
                 pt.arrival_time = Some("Now".into());
-                pt.end_time = Some("+2 hrs".into());
+                pt.arrival_t10 = Some("Now".into());
+                pt.arrival_t50 = Some("Ongoing".into());
+                if pt.arrival_t90.is_none() {
+                    pt.arrival_t90 = Some("+2 hrs".into());
+                }
+                if pt.end_time.is_none() {
+                    pt.end_time = Some("+2 hrs".into());
+                }
             }
             pt.tornado_intensity =
                 services::ensemble::severe_risk_level_5(pt.tornado_prob_pct, pt.tornado_sig, true);
@@ -8527,6 +8757,9 @@ async fn build_severe_response(
                     thunder_prob_pct: thunder_p,
                     thunder_tier: services::ensemble::thunder_tier_label(thunder_p).to_string(),
                     arrival_time: s.arrival_window,
+                    arrival_t10: s.arrival_t10,
+                    arrival_t50: s.arrival_t50,
+                    arrival_t90: s.arrival_t90,
                     end_time: s.end_window,
                     spc_category: s.spc_category,
                     peak_cape_jkg: 0,
@@ -9705,7 +9938,34 @@ async fn radar_sweep_handler(
     } else {
         None
     };
-    let frz_tag = frz_km_opt.map(|f| format!(":fz{:.1}", f)).unwrap_or_default();
+    let tw_m10_km_opt = if matches!(product.as_str(), "zdr_col" | "reflectivity" | "srv") {
+        let (raob_site, raob_elev_km) = match site.as_str() {
+            "KSRX" | "KSGF" => ("KSGF", 0.39),
+            "KSHV" | "KDGX" => ("KSHV", 0.08),
+            _ => ("KLZK", 0.17),
+        };
+        let raob_m10 = state
+            .cache
+            .get_fresh::<services::raob::RaobSounding>(&format!("raob:v2:{}", raob_site))
+            .or_else(|| {
+                state
+                    .cache
+                    .get_stale_with_age::<services::raob::RaobSounding>(&format!("raob:v2:{}", raob_site))
+                    .filter(|(_, age)| *age <= 43_200)
+                    .map(|(v, _)| v)
+            })
+            .and_then(|r| r.wet_bulb_minus10_agl_ft)
+            .map(|ft| ((ft as f64 * 0.0003048 + raob_elev_km) * 10.0).round() / 10.0);
+        raob_m10.or_else(|| frz_km_opt.map(|fz| ((fz + 1.85).clamp(1.5, 9.5) * 10.0).round() / 10.0))
+    } else {
+        None
+    };
+    let mut frz_tag = frz_km_opt.map(|f| format!(":fz{:.1}", f)).unwrap_or_default();
+    if product == "zdr_col" {
+        if let Some(m10) = tw_m10_km_opt {
+            frz_tag.push_str(&format!(":m{:.1}", m10));
+        }
+    }
 
     let cache_key = match scan_key {
         Some(k) => format!("radar:{}:{}:{}{}:{}", site, product, tilt, frz_tag, k),
@@ -9743,6 +10003,7 @@ async fn radar_sweep_handler(
         tilt,
         scan_key,
         frz_km_opt,
+        tw_m10_km_opt,
     )
     .await
     {
@@ -9877,16 +10138,16 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         disclaimer: "Heeler Weather Network provides independent Arkansas weather guidance combining official NOAA/NWS data, 10 global and storm-scale weather models, live Arkansas weather stations, and custom AI calibration. For life-safety decisions during tornadoes, flash floods, or severe weather, always follow official National Weather Service warnings and local emergency management.".into(),
         data_sources: vec![
             "NOAA / National Weather Service (api.weather.gov — 6 bordering WFOs: LZK, TSA, MEG, SHV, JAN, SGF + IBW Emergency/PDS alerts, WPC HeatRisk, physics-based Liljegren WBGT & zero-quota gridpoint/QPF backup)".into(),
-            "Direct Zero-Quota Operational Open-Data Feeds (AWS S3 / NOMADS / CPC NMME / ECMWF Open Data): NOAA NBM v5.1 2.5 km (true 12-hour continuous TMAX/TMIN, p10/p90 spread, PoP12, probabilistic FICEAC ice/PTYPE/SNOWLR & hourly 2.5 km curves), NOAA HRRR 3 km (hourly surface + MLCAPE/MLCIN, SRH, exact 0–3 km & 0–1 km shear, SHERBS3, 0–6 km shear, STP/SCP, winter p-type, HRRR-Smoke, 3 km snowpack SNOD & topsoil moisture MSTAV), NOAA HRRR 15-Minute Sub-Hourly wrfsubhf, Operational NOAA RRFS v1 3 km CONUS (84h via AWS s3://noaa-rrfs-ops-pds), ECMWF IFS 0.1° (~9 km) Open Data (925/850/700/500 hPa Birk wet-bulb warm-nose profiles, exact 0–3 km shear, 700 hPa omega ascent, 850 hPa LLJ, 700–500 hPa EML lapse rates & PWAT), ECMWF AIFS v2 & AIFS-ENS v2 Open Data, Operational NOAA AIGFS v1.1 & 31-Member EAGLE AIGEFS / 62-Member HGEFS, Operational NOAA GEFS v12 Days 4–8 Ensemble Features, Hindcast-Debiased NOAA NMME Seasonal Multi-Model Ensemble, NOAA RTMA 2.5 km, live 2-minute NSSL MRMS 1 km Severe + Dual-Pol PrecipRate + 1 km NSSL FLASH, and live 2-minute NOAA/CIMSS ProbSevere v3".into(),
+            "Direct Zero-Quota Operational Open-Data Feeds (AWS S3 / NOMADS / DWD Open Data v1 / ECCC MSC Datamart / CPC NMME / ECMWF Open Data): NOAA NBM v5.1 2.5 km (true 12-hour continuous TMAX/TMIN, p10/p90 spread, PoP12, probabilistic FICEAC ice/PTYPE/SNOWLR & hourly 2.5 km curves), NOAA HRRR 3 km (hourly surface + MLCAPE/MLCIN, SRH, exact 0–3 km & 0–1 km shear, SHERBS3, 0–6 km shear, STP/SCP, winter p-type, HRRR-Smoke, 3 km snowpack SNOD & topsoil moisture MSTAV), NOAA HRRR 15-Minute Sub-Hourly wrfsubhf, Operational NOAA RRFS v1 3 km CONUS (84h via AWS s3://noaa-rrfs-ops-pds), ECMWF IFS 0.1° (~9 km) Open Data (925/850/700/500 hPa Birk wet-bulb warm-nose profiles, exact 0–3 km shear, 700 hPa omega ascent, 850 hPa LLJ, 700–500 hPa EML lapse rates & PWAT), ECMWF AIFS v2 & AIFS-ENS v2 Open Data, Operational NOAA AIGFS v1.1 & 31-Member EAGLE AIGEFS / 62-Member HGEFS, Direct DWD Open Data v1 (ICON 13 km + 40-Member ICON-EPS 20 km), Direct ECCC MSC Datamart (RDPS 10 km + GDPS 15 km + 21-Member GEPS), Operational NOAA GEFS v12 Days 4–8 Ensemble Features, Hindcast-Debiased NOAA NMME Seasonal Multi-Model Ensemble, NOAA RTMA 2.5 km & Unconstrained NOAA URMA 2.5 km Reference Analysis (16,384-pixel statewide spatial verification), live 2-minute NSSL MRMS 1 km Severe + Dual-Pol PrecipRate + 24h Gauge-Corrected QPE Pass2 + 1 km NSSL FLASH, and live 2-minute NOAA/CIMSS ProbSevere v3".into(),
             "Native 3 km NOAA REFS v1.0 (14-Member Time-Lagged CONUS Storm-Scale Ensemble: 1 RRFS det + 5 fresh RRFS ens + 6 6h-lagged RRFS + 2 HRRR, 60-hour horizon via AWS s3://noaa-rrfs-ops-pds + NOMADS fallback, replacing HREF/SREF): 2–5 km Updraft Helicity supercell rotation swaths (MXUPHL >25/>75/>150 m²/s²), Official Flash Flood & Intense Rainfall Index (FFRI/PPFFG), Localized Probability-Matched Mean (LPMM) QPF, 3 km storm cores (>50 dBZ), CAPE/Helicity & heavy rain/snow bands".into(),
-            "10-Model Physics + Dual-AI Hybrid (NOAA NBM v5.1 2.5km, standalone NOAA HRRR 3km, NOAA RRFS v1 3km CONUS, ECMWF IFS 9km, ECMWF AIFS v2, NOAA GFS, DWD ICON, CMC RDPS+GEM, UK Met Office PoP/Precip & NOAA AIGFS v1.1/AIGEFS) anchored by deduplicated Direct AWS S3 NBM v5.1 12h TMAX/TMIN, Low-specific Arkansas nocturnal inversion priors, real continuous hourly cloud cover, selection-bias-free forecasted sky-regime calibration, Phase 1 Custom Arkansas Hybrid Multi-Horizon ML-MOS v7 (modern 2022–2026 precision ASOS + 28-station terrain + 20 full Arkansas winters 2006–2026 ice/snow obs + 1 km USGS DEM Cold-Drainage Index + 4-Season Mondrian Scaled CQR-r + online Conformal PID / AgACI + holdout-gated retrainer) + Front-Aware Hours 0–12 Kalman Bias Persistence, 182–203 Member 4-Center Dual-AI Grand Ensembles, 3-Model Dual-AI 500mb/850mb Upper-Air Steering Blend, Hindcast-Debiased NOAA NMME + ECMWF EC46/SEAS5 1-Month & 3-Month Seasonal Ensembles + MET Norway Global ECMWF Tier-3 backup".into(),
-            "Phase 2 Custom Arkansas Neural-Kernel 3D Terrain Kriging v5 Microclimate Model (PyTorch GPU -> <25 µs Pure Rust; trained on 487,433 3-year hourly observations across 40 Arkansas ASOS/AWOS stations + 1 km USGS 3DEP DEM; adapts 3D Matérn-3/2 along/cross-wind, elevation, ridge-barrier & cold-drainage covariance to live weather regimes — beating both raw IDW and IDW+Topo on 8 completely unseen Arkansas stations for both Temperature and Dewpoint)".into(),
-            "Phase 3 v4 Custom Heeler AI 0–2 Hour 90-Day Multi-Season 3-Model Ensemble Multi-Sensor Storm Nowcaster + Dual-Pol MRMS PrecipRate QPF (semi-Lagrangian optical-flow warp + GOES-19 IR/GLM multi-scale residual fusion ensemble trained on 78 real 2023–2025 Arkansas storm days / 5,025 sequences using 1 km NOAA MRMS RALA + GOES-16/19 Band 13 IR + GLM Total Lightning + 1 km USGS DEM, paired with live Dual-Pol MRMS Specific Attenuation PrecipRate calibration and regime-adaptive UK Met Office IMPROVER 0–2 hr seamless NWP blending; unseen metrics: Composite CSI 0.3850, CSI≥20 0.6506, CSI≥35 0.3251, CSI≥45 0.1090, Wet MAE 9.06 dBZ)".into(),
-            "NOAA Storm Prediction Center (SPC Day 1–3 Convective Outlooks incl. March 2026 CIG1–3 & 75%/90% Wind Tiers + Day 3 cigprob, Live Mesoscale Discussions, Day 4–8 Extended Severe Outlooks paired with population-debiased Arkansas Severe ML v5 [5-year HRRR v4 era 2021–2025 + nocturnal 06Z/09Z HRRR + MRMS MESH & convective-gated RotationTrack + Bayesian-shrunk rare-event Platt calibration; 9/9 LightGBM heads promoted on unseen 2025 AR holdout] + 26-Year Frozen-Physics GEFS v12 Days 4–8 Severe ML v2 [2000–2025 reforecast+operational; unseen 2025 AUC 0.862 / LSR 0.880 / BSS +0.149] + exact 0–3 km SHERBS3 & MOSH forcing, Day 1–2 Fire Weather Outlooks & Local Storm Reports)".into(),
+            "10-Model Physics + Dual-AI Hybrid (NOAA NBM v5.1 2.5km, standalone NOAA HRRR 3km, NOAA RRFS v1 3km CONUS, ECMWF IFS 9km, ECMWF AIFS v2, NOAA GFS, Direct DWD ICON 13km, Direct ECCC RDPS 10km + GDPS 15km, UK Met Office PoP/Precip & NOAA AIGFS v1.1/AIGEFS) anchored by deduplicated Direct AWS S3 NBM v5.1 12h TMAX/TMIN, Low-specific Arkansas nocturnal inversion priors, Physics-Solved 1D METRo Implicit Crank–Nicolson Bridge-Deck (0.18 m / 7-inch AASHTO concrete slab) & Highway Asphalt Roadbed (0.56 m 3-layer soil-coupled column) Pavement Temperature Engine, Phase 1 Custom Arkansas Hybrid Multi-Horizon ML-MOS v8 + Scheuerer & Hamill (2015) CSGD Sub-Grid Probabilistic Rainfall (modern 2022–2026 precision ASOS + 28-station terrain + 20 full Arkansas winters 2006–2026 ice/snow obs + 1 km USGS DEM Cold-Drainage Index + Valley Radiative-Inversion Low Head + 4-Season Mondrian Scaled CQR-r + online Conformal PID / AgACI + calibrated point probabilities >=0.01\"..>=2.00\") + Explicit Multi-Model [t10, t50, t90] Hazard Arrival-Time Quantiles + Front-Aware Hours 0–12 Kalman Bias Persistence, 243-Member 5-Center Dual-AI Grand Ensembles (ECMWF, NOAA, DWD, ECCC, UKMO), 3-Model Dual-AI 500mb/850mb Upper-Air Steering Blend, Hindcast-Debiased NOAA NMME + ECMWF EC46/SEAS5 1-Month & 3-Month Seasonal Ensembles + Open-Meteo, NWS & MET Norway Global ECMWF multi-tier backups (zero backup sources removed)".into(),
+            "Phase 2 Custom Arkansas Neural-Kernel 3D Terrain Kriging v5 Microclimate Model (PyTorch GPU -> <25 µs Pure Rust; trained on 487,433 3-year hourly observations across 40 Arkansas ASOS/AWOS stations + 1 km USGS 3DEP DEM; adapts 3D Matérn-3/2 along/cross-wind, elevation, ridge-barrier & cold-drainage covariance to live weather regimes — beating both raw IDW and IDW+Topo on 8 completely unseen Arkansas stations including nocturnal radiative inversions)".into(),
+            "Phase 3 v4 Custom Heeler AI 0–2 Hour 90-Day Multi-Season 3-Model Ensemble Multi-Sensor Storm Nowcaster + LINDA-P Flow-Aligned Anisotropic Stochastic Exceedance + Calibrated GOES-19 Pre-Radar Convective Initiation + Dual-Pol MRMS PrecipRate QPF (semi-Lagrangian optical-flow warp + GOES-19 IR/GLM multi-scale residual fusion ensemble + Pulkkinen et al. 2019/2021 LINDA-P P(Z>=35/45 dBZ) exceedance swaths + Mecikalski & Bedka 2006 / LightningCast pre-radar storm-initiation detector trained on 13.7M Arkansas cumulus tiles; unseen test metrics: Composite CSI 0.3850, CSI≥20 0.6506, CSI≥35 0.3251, LINDA-P BSS +32.0% / AUC 0.9552, Pre-Radar CI AUC 0.7811)".into(),
+            "NOAA Storm Prediction Center (SPC Day 1–3 Convective Outlooks incl. March 2026 CIG1–3 & 75%/90% Wind Tiers + Day 3 cigprob, Live Mesoscale Discussions, Day 4–8 Extended Severe Outlooks paired with population-debiased Arkansas Severe ML v6 [5-year HRRR v4 era 2021–2025 + nocturnal 06Z/09Z HRRR + DCAPE/QLCS Rear-Inflow-Jet/SHERBS3 HSLC predictors + MRMS MESH & convective-gated RotationTrack + 14-member 3 km REFS fusion; unseen 2025 holdout AUC 0.919 Wind / 0.925 Hail / 0.924 Combined / 0.988 Sig-Tornado] + 26-Year Frozen-Physics GEFS v12 Days 4–8 Severe ML v2 [2000–2025 reforecast+operational; unseen 2025 AUC 0.862 / LSR 0.880 / BSS +0.149], Day 1–2 Fire Weather Outlooks & Local Storm Reports)".into(),
             "NOAA Weather Prediction Center (WPC Day 1–3 Excessive Rainfall Flash Flood Outlooks, 7-Day HeatRisk v2 & Winter Storm Severity Index WSSI), NOAA Climate Prediction Center (CPC Live 14-Day AO/NAO/PNA Teleconnections, 6–10 Day, 8–14 Day, Week 3–4, 1-Month & 3-Month Seasonal Outlooks & Live Pacific ENSO ONI), U.S. Public-Domain NOAA PSL Convective ROMI MJO Index (Kiladis et al. 2014), and 30-Year 1991–2020 ERA5-Standardized 10/100/150 hPa Stratospheric Polar Vortex SSW Coupling".into(),
             "NOAA Space Weather Prediction Center (SWPC — Live G/R/S Geomagnetic, Radio Blackout & Solar Radiation Scales, 1-min & 3-day Kp Index, Operational NOAA SOLAR-1 (SWFO-L1) / DSCOVR / ACE L1 Solar Wind & Propagated 1-Hr Earth-Arrival Telemetry, GOES-19 X-Ray Flare Flux, OVATION Aurora Oval & GOES-19 SUVI Solar Imagery powering the Arkansas Space Weather, Aurora, Interactive Star Dome, 7-Day Moon Phase Calendar & 13-Shower Meteor Forecast)".into(),
-            "NOAA GOES-19 (GOES-East) Geostationary Satellite (AWS Open Data — 5-minute 2 km Band 13 Clean IR cloud tops, Band 7/13 Fog & Low-Stratus BTD, 0.5 km Daytime Visible, 20-second GLM Total Lightning & Schultz 2-sigma storm-object Lightning-Jump detector, and persistence-gated ABI-L2-FDCC Active Wildfire Hotspots feeding Live Radar, Wildfire map, Hours 1–6 daytime cloud/fog temperature nudging, Phase 3 v4 AI Nowcaster & heeler-met:14b-v6)".into(),
-            "NOAA NEXRAD Level II Super-Resolution Radar (AWS Open Data s3://unidata-nexrad-level2 — KLZK, KSRX, KNQA, KSHV, KSGF, KPAH, KDGX with live 4/3-Earth beam height HUD, split-cut velocity dealiasing, 3D ZDR Column Depth, Hybrid R(A)/R(KDP) QPE & automated TDS diagnostics)".into(),
+            "NOAA GOES-19 (GOES-East) Geostationary Satellite (AWS Open Data — 5-minute 2 km Band 13 Clean IR cloud tops, Calibrated 12-Feature Pre-Radar Convective Initiation (15–60 min storm formation before 20 dBZ radar echo), Band 7/13 Fog & Low-Stratus BTD, 0.5 km Daytime Visible, 20-second GLM Total Lightning & Schultz 2-sigma storm-object Lightning-Jump detector, and persistence-gated ABI-L2-FDCC Active Wildfire Hotspots)".into(),
+            "NOAA NEXRAD Level II Super-Resolution Radar (AWS Open Data s3://unidata-nexrad-level2 — KLZK, KSRX, KNQA, KSHV, KSGF, KPAH, KDGX with live 4/3-Earth beam height HUD, Ryzhkov et al. 2016 360° Azimuthal Quasi-Vertical Profile QVP Melting-Layer Bright-Band Height & Descent-Rate Collapse Tracker, 0°C/-10°C Wet-Bulb Isotherm-Anchored 3D ZDR Column Depth, split-cut velocity dealiasing, Hybrid R(A)/R(KDP) QPE & automated TDS diagnostics)".into(),
             "NOAA National Water Prediction Service (NWPS v1 — Live Arkansas & border river flood stage gauges) & NOAA NSSL FLASH 1 km Flash-Flood Guidance".into(),
             "U.S. EPA AirNow / Arkansas DEQ (Primary official ground-monitor US AQI, Open-Meteo CAMS backup) & U.S. EPA Envirofacts Hourly UV Index".into(),
             "Iowa Environmental Mesonet (IEM), NOAA MRMS 1 km Multi-Sensor QPE & Multi-Network Arkansas Ground Truth — 5-Minute Live 110+ Station ASOS/AWOS Mesh, 37 Official ARDOT RWIS Highway Weather Stations, NOAA NCEI USCRN Batesville Research Station, Twice-Daily Live KLZK/KSGF/KSHV Weather Balloon Soundings (RAOB) & Audited Arkansas CWOP Citizen Stations (strict 6-gate automated spatial/dewpoint/model QC, RTMA 2.5km terrain prior, graduated 4–15 mi terrain blending & FAA-only wind protection), Immutable Rolling 30-Day Daily, Hourly, CRPS/twCRPS, CORP PAV, Matched Diebold-Mariano & Severe Storm/MRMS Rainfall Verification Archive & Backup Storm-Based Warnings Mirror".into(),
@@ -10611,6 +10872,10 @@ mod tests {
                 freezing_fog_pct: None,
                 freezing_fog_label: None,
                 min_visibility_mi: None,
+                csgd_rainfall: None,
+                min_bridge_temp_f: None,
+                min_road_temp_f: None,
+                bridge_ice_risk_pct: None,
             },
             severe_summary: models::SevereSummaryCard {
                 tornado_prob_pct: 0,
@@ -10624,6 +10889,9 @@ mod tests {
                 hail_sig: 0,
                 headline: "Quiet".into(),
                 arrival_window: None,
+                arrival_t10: None,
+                arrival_t50: None,
+                arrival_t90: None,
                 end_window: None,
                 spc_category: "NONE".into(),
             },
@@ -10640,6 +10908,8 @@ mod tests {
             model_weights: vec![],
             on_this_day: None,
             precip_outlook: None,
+            road_weather: None,
+            arrival_timings: None,
             nwp_nowcast_base: None,
         };
 
@@ -11178,6 +11448,10 @@ mod tests {
                 freezing_fog_pct: None,
                 freezing_fog_label: None,
                 min_visibility_mi: None,
+                csgd_rainfall: None,
+                min_bridge_temp_f: None,
+                min_road_temp_f: None,
+                bridge_ice_risk_pct: None,
             },
             hourly: (0..12)
                 .map(|h| models::HourlyForecast {
@@ -11201,6 +11475,11 @@ mod tests {
                     pressure_inhg: None,
                     visibility_mi: None,
                     freezing_fog_pct: None,
+                    bridge_temp_f: None,
+                    road_temp_f: None,
+                    bridge_ice_risk_pct: None,
+                    road_ice_risk_pct: None,
+                    pavement_state: None,
                 })
                 .collect(),
             weekly: vec![],
@@ -11216,6 +11495,9 @@ mod tests {
                 hail_sig: 0,
                 headline: "Quiet".into(),
                 arrival_window: None,
+                arrival_t10: None,
+                arrival_t50: None,
+                arrival_t90: None,
                 end_window: None,
                 spc_category: "NONE".into(),
             },
@@ -11229,6 +11511,8 @@ mod tests {
             model_weights: vec![],
             on_this_day: None,
             precip_outlook: None,
+            road_weather: None,
+            arrival_timings: None,
             nwp_nowcast_base: None,
         };
 
@@ -11445,6 +11729,10 @@ mod tests {
             freezing_fog_pct: None,
             freezing_fog_label: None,
             min_visibility_mi: None,
+            csgd_rainfall: None,
+            min_bridge_temp_f: None,
+            min_road_temp_f: None,
+            bridge_ice_risk_pct: None,
         };
         let hourly = (0..6)
             .map(|h| models::HourlyForecast {
@@ -11468,6 +11756,11 @@ mod tests {
                 pressure_inhg: None,
                 visibility_mi: None,
                 freezing_fog_pct: None,
+                bridge_temp_f: None,
+                road_temp_f: None,
+                bridge_ice_risk_pct: None,
+                road_ice_risk_pct: None,
+                pavement_state: None,
             })
             .collect();
         HomeResponse {
@@ -11521,6 +11814,9 @@ mod tests {
                 hail_sig: 0,
                 headline: "No significant severe weather expected".into(),
                 arrival_window: None,
+                arrival_t10: None,
+                arrival_t50: None,
+                arrival_t90: None,
                 end_window: None,
                 spc_category: "NONE".into(),
             },
@@ -11534,6 +11830,8 @@ mod tests {
             model_weights,
             on_this_day: None,
             precip_outlook: None,
+            road_weather: None,
+            arrival_timings: None,
             nwp_nowcast_base: None,
         }
     }
@@ -11566,6 +11864,11 @@ mod tests {
             pressure_inhg: None,
             visibility_mi: None,
             freezing_fog_pct: None,
+            bridge_temp_f: None,
+            road_temp_f: None,
+            bridge_ice_risk_pct: None,
+            road_ice_risk_pct: None,
+            pavement_state: None,
         };
         // 1. Evening rain arrival with taper overnight (and non-thunder "Severe" clamped to "Heavy")
         resp.hourly = vec![

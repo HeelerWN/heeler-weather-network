@@ -22,6 +22,7 @@ import math
 import os
 import re
 import stat
+import struct
 import sys
 import time
 import xml.etree.ElementTree as ET
@@ -33,6 +34,7 @@ import netCDF4
 import numpy as np
 import requests
 from PIL import Image
+from scipy.ndimage import gaussian_filter, maximum_filter, uniform_filter
 
 # Display bounds matching LiveRadarPanel / Nowcast (Arkansas + 55-mile buffer)
 DISP_SOUTH = 32.20
@@ -50,6 +52,14 @@ DOM_EAST = -88.79
 
 # Compact 32x32 lookup grid for Rust backend point queries (cloud cover, IR top, fog/stratus)
 GRID_N = 32
+# Exact 256x256 -> 64x64 (~10 km) MRMS/GOES Pre-Radar Convective Initiation grid matching `train_pre_radar_ci_and_lindap.py`
+CI_LAT_MAX = 38.005
+CI_LAT_MIN = 31.605
+CI_LON_MIN = -96.405
+CI_LON_MAX = -87.605
+CI_GRID_256 = 256
+CI_TILES = 64
+_REPO_DATA_DIR = Path(__file__).resolve().parents[1] / "backend-rs" / "data"
 # Number of 5-minute GOES-19 frames kept for radar-synced satellite/GLM animation (~90 minutes)
 MAX_TIMELINE_FRAMES = 18
 BACKFILL_TIME_BUDGET_S = 22.0
@@ -496,6 +506,197 @@ def _nearest_hub(lat: float, lon: float) -> str:
     return best_name
 
 
+def _eval_lgb_trees_vec(trees: list[dict], X: np.ndarray) -> np.ndarray:
+    out = np.zeros(len(X), dtype=np.float64)
+    all_idx = np.arange(len(X))
+    for t in trees:
+        def _walk(nd: dict, idxs: np.ndarray) -> None:
+            if "v" in nd:
+                out[idxs] += float(nd["v"])
+                return
+            m = X[idxs, int(nd["f"])] <= float(nd["t"])
+            if np.any(m):
+                _walk(nd["l"], idxs[m])
+            if np.any(~m):
+                _walk(nd["r"], idxs[~m])
+
+        _walk(t, all_idx)
+    return out
+
+
+def _load_ci_dem_tiles(cache_dir: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Load or build cached 64x64 tile_elev_kft & tile_relief_ft from ar_dem_grid.bin."""
+    cpath = cache_dir / "goes_ci_dem64_v1.npz"
+    if cpath.exists():
+        try:
+            with np.load(cpath, allow_pickle=False) as z:
+                return z["elev_kft"].copy(), z["relief_ft"].copy()
+        except Exception:
+            cpath.unlink(missing_ok=True)
+    dem_path = _REPO_DATA_DIR / "ar_dem_grid.bin"
+    if not dem_path.exists():
+        return np.full((CI_TILES, CI_TILES), 0.45, dtype=np.float32), np.full((CI_TILES, CI_TILES), 120.0, dtype=np.float32)
+    raw = dem_path.read_bytes()
+    rows, cols = struct.unpack_from("<II", raw, 8)
+    lat_min_d, lon_min_d, dlat, dlon = struct.unpack_from("<ffff", raw, 16)
+    elev = np.frombuffer(raw, dtype="<i2", offset=32, count=rows * cols).reshape((rows, cols)).astype(np.float32)
+    lats = np.linspace(CI_LAT_MAX, CI_LAT_MIN, CI_GRID_256, dtype=np.float32)
+    lons = np.linspace(CI_LON_MIN, CI_LON_MAX, CI_GRID_256, dtype=np.float32)
+    rf = np.clip((lats - lat_min_d) / dlat, 0.0, rows - 1.001)
+    cf = np.clip((lons - lon_min_d) / dlon, 0.0, cols - 1.001)
+    r0 = np.floor(rf).astype(np.int32)
+    c0 = np.floor(cf).astype(np.int32)
+    r1 = np.minimum(r0 + 1, rows - 1)
+    c1 = np.minimum(c0 + 1, cols - 1)
+    fr = (rf - r0)[:, None]
+    fc = (cf - c0)[None, :]
+    elev_256 = (
+        elev[r0[:, None], c0[None, :]] * (1.0 - fr) * (1.0 - fc)
+        + elev[r0[:, None], c1[None, :]] * (1.0 - fr) * fc
+        + elev[r1[:, None], c0[None, :]] * fr * (1.0 - fc)
+        + elev[r1[:, None], c1[None, :]] * fr * fc
+    ).astype(np.float32)
+    tiles = elev_256.reshape(CI_TILES, 4, CI_TILES, 4)
+    elev_kft = (tiles.mean(axis=(1, 3)) / 1000.0).astype(np.float32)
+    relief_ft = (tiles.max(axis=(1, 3)) - tiles.min(axis=(1, 3))).astype(np.float32)
+    tmp = cache_dir / f".goes_ci_dem64_{os.getpid()}.npz"
+    try:
+        np.savez_compressed(tmp, elev_kft=elev_kft, relief_ft=relief_ft)
+        os.replace(tmp, cpath)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+    return elev_kft, relief_ft
+
+
+def _build_or_load_mrms256_lut(cache_dir: Path, ds) -> tuple[np.ndarray, np.ndarray, int, int, int, int]:
+    lut_path = cache_dir / "goes_mrms256_lut_v1.npz"
+    if lut_path.exists():
+        try:
+            with np.load(lut_path, allow_pickle=False) as z:
+                return (
+                    z["rel_r"].copy(),
+                    z["rel_c"].copy(),
+                    int(z["r0"]),
+                    int(z["r1"]),
+                    int(z["c0"]),
+                    int(z["c1"]),
+                )
+        except Exception:
+            lut_path.unlink(missing_ok=True)
+    x_arr = np.asarray(ds.variables["x"][:], dtype=np.float64)
+    y_arr = np.asarray(ds.variables["y"][:], dtype=np.float64)
+    proj = ds.variables["goes_imager_projection"]
+    lats = np.linspace(CI_LAT_MAX, CI_LAT_MIN, CI_GRID_256, dtype=np.float64)
+    lons = np.linspace(CI_LON_MIN, CI_LON_MAX, CI_GRID_256, dtype=np.float64)
+    lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
+    xr, yr = _latlon_to_abi_xy(lat2d, lon2d, proj)
+    cols = np.clip(np.rint((xr - float(x_arr[0])) / float(x_arr[1] - x_arr[0])).astype(np.int32), 0, len(x_arr) - 1)
+    rows = np.clip(np.rint((yr - float(y_arr[0])) / float(y_arr[1] - y_arr[0])).astype(np.int32), 0, len(y_arr) - 1)
+    r0, r1 = int(rows.min()), int(rows.max()) + 1
+    c0, c1 = int(cols.min()), int(cols.max()) + 1
+    rel_r, rel_c = (rows - r0).astype(np.int32), (cols - c0).astype(np.int32)
+    tmp = cache_dir / f".goes_mrms256_lut_{os.getpid()}.npz"
+    try:
+        np.savez_compressed(tmp, rel_r=rel_r, rel_c=rel_c, r0=r0, r1=r1, c0=c0, c1=c1)
+        os.replace(tmp, lut_path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+    return rel_r, rel_c, r0, r1, c0, c1
+
+
+def _load_live_radar_echo_tiles_64(out_dir: Path, shm_root: Path) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Load freshest <30m live 1 km MRMS RALA (from RAM cache, nowcast_ar128.bin, or mrms_ar128.bin) for pre-radar gating."""
+    now_s = time.time()
+    nc_frames = shm_root / "nowcast_frames"
+    if nc_frames.is_dir():
+        try:
+            cands = [
+                p for p in nc_frames.glob("rala_MRMS_*.npy")
+                if not p.name.startswith("rala_hr_") and (now_s - p.stat().st_mtime) <= 1800
+            ]
+            if cands:
+                latest_np = max(cands, key=lambda p: p.stat().st_mtime)
+                arr256 = np.load(latest_np, allow_pickle=False).astype(np.float32)
+                if arr256.shape == (CI_GRID_256, CI_GRID_256):
+                    z_tile = arr256.reshape(CI_TILES, 4, CI_TILES, 4).max(axis=(1, 3))
+                    z_nbr = maximum_filter(z_tile, size=3, mode="nearest")
+                    return z_tile, z_nbr, True
+        except Exception:
+            pass
+    for bin_name, layer_cand in (("nowcast_ar128.bin", "f:000:dbz"), ("mrms_ar128.bin", "rala_dbz"), ("mrms_ar128.bin", "refl_dbz")):
+        raster_bin = out_dir / "rasters" / bin_name
+        if not raster_bin.exists():
+            continue
+        try:
+            if (now_s - raster_bin.stat().st_mtime) <= 1800:
+                raw = raster_bin.read_bytes()
+                if raw[:4] == b"HWN1":
+                    hlen = struct.unpack_from("<I", raw, 4)[0]
+                    hdr = json.loads(raw[8 : 8 + hlen].decode("utf-8"))
+                    layers = hdr.get("layers") or []
+                    if layer_cand in layers:
+                        idx = layers.index(layer_cand)
+                        gn = int(hdr.get("grid_n", 128))
+                        off = 8 + hlen + idx * gn * gn * 4
+                        dbz_128 = np.frombuffer(raw, dtype="<f4", offset=off, count=gn * gn).reshape((gn, gn))
+                        dbz_pool = maximum_filter(np.nan_to_num(dbz_128, nan=0.0), size=2, mode="nearest")
+                        lats64 = np.linspace(CI_LAT_MAX, CI_LAT_MIN, CI_TILES, dtype=np.float32)
+                        lons64 = np.linspace(CI_LON_MIN, CI_LON_MAX, CI_TILES, dtype=np.float32)
+                        dn, ds_b = float(hdr["dom_north"]), float(hdr["dom_south"])
+                        dw, de = float(hdr["dom_west"]), float(hdr["dom_east"])
+                        rr = np.clip(np.rint((dn - lats64) / max(dn - ds_b, 1e-5) * (gn - 1)).astype(np.int32), 0, gn - 1)
+                        cc = np.clip(np.rint((lons64 - dw) / max(de - dw, 1e-5) * (gn - 1)).astype(np.int32), 0, gn - 1)
+                        z_tile = dbz_pool[rr[:, None], cc[None, :]].astype(np.float32)
+                        return z_tile, maximum_filter(z_tile, size=3, mode="nearest"), True
+        except Exception:
+            pass
+    zeros = np.zeros((CI_TILES, CI_TILES), dtype=np.float32)
+    return zeros, zeros, False
+
+
+def _render_ci_png(ci_prob_64: np.ndarray, disp_lats_1d: np.ndarray, disp_lons_1d: np.ndarray, out_path: Path) -> None:
+    """Render calibrated GOES-19 Pre-Radar Convective Initiation probability (0..100%) onto Web-Mercator PNG."""
+    img_pil = Image.fromarray(np.clip(ci_prob_64, 0.0, 100.0).astype(np.float32), mode="F")
+    # Map display lat/lon bounds into CI 64x64 grid coordinates via smooth bilinear sampling
+    rf = np.clip((CI_LAT_MAX - disp_lats_1d) / (CI_LAT_MAX - CI_LAT_MIN) * (CI_TILES - 1), 0.0, CI_TILES - 1.001)
+    cf = np.clip((disp_lons_1d - CI_LON_MIN) / (CI_LON_MAX - CI_LON_MIN) * (CI_TILES - 1), 0.0, CI_TILES - 1.001)
+    r0 = np.floor(rf).astype(np.int32)
+    c0 = np.floor(cf).astype(np.int32)
+    r1 = np.minimum(r0 + 1, CI_TILES - 1)
+    c1 = np.minimum(c0 + 1, CI_TILES - 1)
+    fr = (rf - r0)[:, None]
+    fc = (cf - c0)[None, :]
+    arr = np.asarray(img_pil, dtype=np.float32)
+    prob = (
+        arr[r0[:, None], c0[None, :]] * (1.0 - fr) * (1.0 - fc)
+        + arr[r0[:, None], c1[None, :]] * (1.0 - fr) * fc
+        + arr[r1[:, None], c0[None, :]] * fr * (1.0 - fc)
+        + arr[r1[:, None], c1[None, :]] * fr * fc
+    )
+    rgba = np.zeros((len(disp_lats_1d), len(disp_lons_1d), 4), dtype=np.uint8)
+    stops = [
+        (12.0, (251, 191, 36, 0)),
+        (20.0, (251, 191, 36, 135)),
+        (35.0, (249, 115, 22, 190)),
+        (50.0, (239, 68, 68, 225)),
+        (70.0, (217, 70, 239, 245)),
+        (90.0, (255, 255, 255, 255)),
+    ]
+    for i in range(len(stops) - 1):
+        p0, col0 = stops[i]
+        p1, col1 = stops[i + 1]
+        m = (prob >= p0) & (prob < p1)
+        if not np.any(m):
+            continue
+        t = np.clip((prob[m] - p0) / max(p1 - p0, 1e-5), 0.0, 1.0)
+        for ch in range(4):
+            rgba[m, ch] = np.rint(col0[ch] + t * (col1[ch] - col0[ch])).astype(np.uint8)
+    hi = prob >= stops[-1][0]
+    if np.any(hi):
+        rgba[hi] = stops[-1][1]
+    _atomic_save_png(Image.fromarray(rgba, mode="RGBA"), out_path)
+
+
 def _prune_old_goes_files(out_dir: Path, img_dir: Path, keep_stamps: set[str]) -> None:
     now = time.time()
     cutoff = now - 9000  # Keep ~2.5 hours of rendered GOES PNGs & GLM buckets
@@ -632,12 +833,16 @@ def main() -> None:
         raise RuntimeError("No GOES-19 ABI-L2-CMIPC Band 13 scans available on NOAA AWS S3")
 
     latest_c13 = c13_keys[-1]
-    prev_c13 = c13_keys[-4] if len(c13_keys) >= 4 else (c13_keys[0] if len(c13_keys) >= 2 else None)
+    scan_dt = _parse_scan_utc(latest_c13) or now_utc
+    c13_indexed = [(dt_c, k) for k in c13_keys[:-1] if (dt_c := _parse_scan_utc(k)) is not None]
+    prev_c13 = _match_nearest_key(scan_dt - timedelta(minutes=15), c13_indexed, max_delta_s=540) or (
+        c13_keys[-4] if len(c13_keys) >= 4 else (c13_keys[0] if len(c13_keys) >= 2 else None)
+    )
+    prev30_c13 = _match_nearest_key(scan_dt - timedelta(minutes=30), c13_indexed, max_delta_s=540) or prev_c13
+    prev45_c13 = _match_nearest_key(scan_dt - timedelta(minutes=45), c13_indexed, max_delta_s=540) or prev30_c13
     latest_c07 = c07_keys[-1] if c07_keys else None
     # Fetch last 3 consecutive ABI-L2-FDCC scans (~15 min) for multi-frame fire persistence filtering!
     recent_fdcc_keys = fdcc_keys[-3:] if fdcc_keys else []
-
-    scan_dt = _parse_scan_utc(latest_c13) or now_utc
     sun_elev = _solar_elevation_deg(34.80, -92.20, scan_dt)
     is_daytime = sun_elev >= 5.0
     # Fetch Band 2 whenever sun_elev >= 0.0° so eastern/western limbs (SZA <= 85°) near dawn/dusk have albedo gating
@@ -669,11 +874,31 @@ def main() -> None:
         except Exception:
             return None
 
-    # Parallel download of ABI bands + 3 consecutive FDCC frames + GLM files
+    # Parallel download of ABI bands + 3 consecutive FDCC frames + GLM files (+ cached 30m/45m Band 13 for Pre-Radar CI)
+    ci_frame_cache = shm_root / "goes_ci_frames"
+    ci_frame_cache.mkdir(parents=True, exist_ok=True)
+    for old_cf in ci_frame_cache.glob("*.npy"):
+        try:
+            if (t_start - old_cf.stat().st_mtime) > 5400:
+                old_cf.unlink()
+        except OSError:
+            pass
+
+    def _ci_cached_path(key: str | None) -> Path | None:
+        if not key:
+            return None
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", Path(key).name)
+        return ci_frame_cache / f"tb256_{safe}.npy"
+
+    need_dl_30 = prev30_c13 and prev30_c13 not in (latest_c13, prev_c13) and not (_ci_cached_path(prev30_c13) or Path("/nonexistent")).exists()
+    need_dl_45 = prev45_c13 and prev45_c13 not in (latest_c13, prev_c13, prev30_c13) and not (_ci_cached_path(prev45_c13) or Path("/nonexistent")).exists()
+
     glm_fallback_unparseable = False
     with ThreadPoolExecutor(max_workers=14) as ex:
         fut_c13 = ex.submit(_download, latest_c13)
         fut_c13_prev = ex.submit(_download, prev_c13)
+        fut_c13_30 = ex.submit(_download, prev30_c13) if need_dl_30 else None
+        fut_c13_45 = ex.submit(_download, prev45_c13) if need_dl_45 else None
         fut_c07 = ex.submit(_download, latest_c07)
         fut_c02 = ex.submit(_download, latest_c02)
         futs_fdcc = [ex.submit(_download, k) for k in recent_fdcc_keys]
@@ -691,6 +916,8 @@ def main() -> None:
 
         raw_c13 = fut_c13.result()
         raw_c13_prev = fut_c13_prev.result()
+        raw_c13_30 = fut_c13_30.result() if fut_c13_30 is not None else None
+        raw_c13_45 = fut_c13_45.result() if fut_c13_45 is not None else None
         raw_c07 = fut_c07.result()
         raw_c02 = fut_c02.result()
         raw_fdcc_list = [f.result() for f in futs_fdcc]
@@ -702,21 +929,63 @@ def main() -> None:
 
     stamp = scan_dt.strftime("%Y%m%d_%H%M")
 
-    # 2. Decode Band 13 Clean IR (2 km) + build/load cached Arkansas LUTs
+    # 2. Decode Band 13 Clean IR (2 km) + build/load cached Arkansas LUTs (+ 256x256 MRMS Pre-Radar CI LUT)
     with netCDF4.Dataset("c13.nc", memory=raw_c13) as ds13:
         rows_2k, cols_2k = _build_or_load_lut(out_dir, ds13, "2km", DISP_H, DISP_W)
         qrows, qcols = _build_or_load_latlon_grid_lut(out_dir, ds13)
+        ci_rel_r, ci_rel_c, ci_r0, ci_r1, ci_c0, ci_c1 = _build_or_load_mrms256_lut(out_dir, ds13)
         cmi13 = ds13.variables["CMI"]
         # Read only bounding box slice of ABI array for blazing speed!
-        r_min, r_max = int(min(rows_2k.min(), qrows.min())), int(max(rows_2k.max(), qrows.max())) + 1
-        c_min, c_max = int(min(cols_2k.min(), qcols.min())), int(max(cols_2k.max(), qcols.max())) + 1
+        r_min = int(min(rows_2k.min(), qrows.min(), ci_r0))
+        r_max = int(max(rows_2k.max(), qrows.max(), ci_r1 - 1)) + 1
+        c_min = int(min(cols_2k.min(), qcols.min(), ci_c0))
+        c_max = int(max(cols_2k.max(), qcols.max(), ci_c1 - 1)) + 1
         sub13 = np.ma.filled(cmi13[r_min:r_max, c_min:c_max], np.nan).astype(np.float32) - 273.15
         ir_disp = sub13[rows_2k - r_min, cols_2k - c_min]
         ir_grid = sub13[qrows - r_min, qcols - c_min]
+        tb0_256 = np.clip(
+            np.nan_to_num(sub13[(ci_r0 - r_min) + ci_rel_r, (ci_c0 - c_min) + ci_rel_c], nan=20.0),
+            -80.0,
+            20.0,
+        ).astype(np.float32)
+
+    def _save_ci_tb256(key: str | None, arr256: np.ndarray) -> None:
+        cp = _ci_cached_path(key)
+        if cp is None:
+            return
+        tmp = cp.parent / f".{cp.name}.{os.getpid()}.tmp.npy"
+        try:
+            np.save(tmp, arr256)
+            os.replace(tmp, cp)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+
+    def _load_or_decode_ci_tb256(key: str | None, raw_bytes: bytes | None, fallback: np.ndarray) -> np.ndarray:
+        cp = _ci_cached_path(key)
+        if cp is not None and cp.exists():
+            try:
+                a = np.load(cp, allow_pickle=False)
+                if a.shape == (CI_GRID_256, CI_GRID_256):
+                    return np.clip(a, -80.0, 20.0).astype(np.float32)
+            except Exception:
+                cp.unlink(missing_ok=True)
+        if raw_bytes:
+            try:
+                with netCDF4.Dataset("c13_ci.nc", memory=raw_bytes) as dsc:
+                    sub_c = np.ma.filled(dsc.variables["CMI"][ci_r0:ci_r1, ci_c0:ci_c1], np.nan).astype(np.float32) - 273.15
+                    arr = np.clip(np.nan_to_num(sub_c[ci_rel_r, ci_rel_c], nan=20.0), -80.0, 20.0).astype(np.float32)
+                    _save_ci_tb256(key, arr)
+                    return arr
+            except Exception:
+                pass
+        return fallback
+
+    _save_ci_tb256(latest_c13, tb0_256)
 
     # Previous Band 13 (~15 min earlier) on NATIVE 2-km ABI subgrid (Bedka et al. overshooting-top & CI!)
     ir_cooling_max_c = 0.0
     ci_pixel_pct = 0.0
+    tb15_256 = tb0_256
     if raw_c13_prev:
         try:
             with netCDF4.Dataset("c13p.nc", memory=raw_c13_prev) as ds13p:
@@ -726,8 +995,16 @@ def main() -> None:
                     cooling_2k = np.where((sub13 <= -10.0) & np.isfinite(sub13p), sub13p - sub13, 0.0)
                     ir_cooling_max_c = float(np.nanpercentile(cooling_2k, 99.8)) if cooling_2k.size else 0.0
                     ci_pixel_pct = float(np.mean(cooling_2k >= 8.0) * 100.0)
+                    tb15_256 = np.clip(
+                        np.nan_to_num(sub13p[(ci_r0 - r_min) + ci_rel_r, (ci_c0 - c_min) + ci_rel_c], nan=20.0),
+                        -80.0,
+                        20.0,
+                    ).astype(np.float32)
+                    _save_ci_tb256(prev_c13, tb15_256)
         except Exception:
             pass
+    tb30_256 = _load_or_decode_ci_tb256(prev30_c13, raw_c13_30, tb15_256)
+    tb45_256 = _load_or_decode_ci_tb256(prev45_c13, raw_c13_45, tb30_256)
 
     # 3. Decode Band 2 Visible (0.5 km, daytime only) FIRST so daytime fog rendering & metrics
     #    can gate strictly on visible albedo >= 0.30 (eliminates sunny-soil false daytime fog!)
@@ -801,6 +1078,8 @@ def main() -> None:
     # cell_key -> [7 two-minute bin raw flash counts]; bin_files -> actual decoded 20s GLM files per bin
     cell_bins: dict[tuple[int, int], list[float]] = {}
     bin_files: list[int] = [0] * 7
+    glm_ci_cur_256 = np.zeros((CI_GRID_256, CI_GRID_256), dtype=np.float32)
+    glm_ci_prior_256 = np.zeros((CI_GRID_256, CI_GRID_256), dtype=np.float32)
 
     def _bin_idx(dt_g: datetime) -> int:
         age_min_f = max(0.0, (glm_anchor - dt_g).total_seconds() / 60.0)
@@ -818,6 +1097,11 @@ def main() -> None:
                 fl_lon = np.ma.filled(dsg.variables["flash_lon"][:], np.nan).astype(np.float32)
                 fl_en = np.ma.filled(dsg.variables["flash_energy"][:], 0.0).astype(np.float64) if "flash_energy" in dsg.variables else np.zeros_like(fl_lat, dtype=np.float64)
                 bin_files[b_i] += 1
+                ci_m = np.isfinite(fl_lat) & np.isfinite(fl_lon) & (fl_lat >= CI_LAT_MIN) & (fl_lat <= CI_LAT_MAX) & (fl_lon >= CI_LON_MIN) & (fl_lon <= CI_LON_MAX)
+                for ci_i in np.nonzero(ci_m)[0]:
+                    rr_c = min(CI_GRID_256 - 1, max(0, int((CI_LAT_MAX - float(fl_lat[ci_i])) / (CI_LAT_MAX - CI_LAT_MIN) * (CI_GRID_256 - 1))))
+                    cc_c = min(CI_GRID_256 - 1, max(0, int((float(fl_lon[ci_i]) - CI_LON_MIN) / (CI_LON_MAX - CI_LON_MIN) * (CI_GRID_256 - 1))))
+                    glm_ci_cur_256[rr_c, cc_c] += 1.0
                 mask = np.isfinite(fl_lat) & np.isfinite(fl_lon) & (fl_lat >= DOM_SOUTH) & (fl_lat <= DOM_NORTH) & (fl_lon >= DOM_WEST) & (fl_lon <= DOM_EAST)
                 idxs = np.nonzero(mask)[0]
                 cur_flashes_total += int(len(idxs))
@@ -846,6 +1130,12 @@ def main() -> None:
                 fl_lat = np.ma.filled(dsg.variables["flash_lat"][:], np.nan).astype(np.float32)
                 fl_lon = np.ma.filled(dsg.variables["flash_lon"][:], np.nan).astype(np.float32)
                 bin_files[b_i] += 1
+                if in_prior_5m:
+                    ci_m = np.isfinite(fl_lat) & np.isfinite(fl_lon) & (fl_lat >= CI_LAT_MIN) & (fl_lat <= CI_LAT_MAX) & (fl_lon >= CI_LON_MIN) & (fl_lon <= CI_LON_MAX)
+                    for ci_i in np.nonzero(ci_m)[0]:
+                        rr_c = min(CI_GRID_256 - 1, max(0, int((CI_LAT_MAX - float(fl_lat[ci_i])) / (CI_LAT_MAX - CI_LAT_MIN) * (CI_GRID_256 - 1))))
+                        cc_c = min(CI_GRID_256 - 1, max(0, int((float(fl_lon[ci_i]) - CI_LON_MIN) / (CI_LON_MAX - CI_LON_MIN) * (CI_GRID_256 - 1))))
+                        glm_ci_prior_256[rr_c, cc_c] += 1.0
                 mask = np.isfinite(fl_lat) & np.isfinite(fl_lon) & (fl_lat >= DOM_SOUTH) & (fl_lat <= DOM_NORTH) & (fl_lon >= DOM_WEST) & (fl_lon <= DOM_EAST)
                 idxs = np.nonzero(mask)[0]
                 if in_prior_5m:
@@ -1007,6 +1297,134 @@ def main() -> None:
     fog_stratus_pct = float(np.mean(day_fog_stat | night_fog_stat) * 100.0)
     sw_mean = float(np.nanmean(cloud_grid)) if np.any(np.isfinite(cloud_grid)) else 0.0
     statewide_cloud_pct = sw_mean if math.isfinite(sw_mean) else 0.0
+
+    # 7b. Empirically Calibrated GOES-19 Pre-Radar Convective Initiation (Mecikalski & Bedka 2006 / LightningCast)
+    #     Evaluates `backend-rs/data/ar_goes_ci_lindap.json` strictly on pre-radar cumulus tiles (`Z < 20 dBZ` local,
+    #     `< 28 dBZ` 30 km neighborhood, `Tb13 <= +8°C`) to predict 15-60 min radar storm initiation (`Z >= 35 dBZ`).
+    ci_grid_32 = np.zeros((GRID_N, GRID_N), dtype=np.float32)
+    ci_hotspots: list[dict] = []
+    pre_radar_ci_max_pct = 0.0
+    pre_radar_ci_cells = 0
+    ci_img_name: str | None = None
+    ci_model_path = _REPO_DATA_DIR / "ar_goes_ci_lindap.json"
+    if ci_model_path.exists():
+        try:
+            ci_bundle = json.loads(ci_model_path.read_text(encoding="utf-8"))
+            ci_cfg = ci_bundle.get("goes_pre_radar_ci") or {}
+            if ci_cfg.get("enabled") and ci_cfg.get("trees"):
+                tile_elev_kft, tile_relief_ft = _load_ci_dem_tiles(out_dir)
+                z_now_tile, z_nbr_30km, has_live_radar = _load_live_radar_echo_tiles_64(out_dir, shm_root)
+
+                if has_live_radar:
+                    tb0_tiles = tb0_256.reshape(CI_TILES, 4, CI_TILES, 4)
+                    tb0_min = tb0_tiles.min(axis=(1, 3))
+                    tb0_mean = tb0_tiles.mean(axis=(1, 3))
+                    tb0_amb = uniform_filter(tb0_mean, size=5, mode="nearest")
+                    overshoot = tb0_amb - tb0_min
+
+                    prev1_track = -maximum_filter(-tb15_256.reshape(CI_TILES, 4, CI_TILES, 4).min(axis=(1, 3)), size=3, mode="nearest")
+                    prev2_track = -maximum_filter(-tb30_256.reshape(CI_TILES, 4, CI_TILES, 4).min(axis=(1, 3)), size=3, mode="nearest")
+                    prev3_track = -maximum_filter(-tb45_256.reshape(CI_TILES, 4, CI_TILES, 4).min(axis=(1, 3)), size=3, mode="nearest")
+                    cool_15m = prev1_track - tb0_min
+                    cool_30m = prev2_track - tb0_min
+                    cool_45m = prev3_track - tb0_min
+                    glac = np.exp(-(((tb0_min + 22.0) / 14.0) ** 2)).astype(np.float32)
+
+                    cur_5m_scale = (15.0 / max(sum(bin_files[4:7]), 1)) if sum(bin_files[4:7]) > 0 else 1.0
+                    prior_5m_scale = (15.0 / max(valid_prior_files, 1)) if valid_prior_files > 0 else 0.0
+                    glm0_norm = np.clip(
+                        np.log1p(gaussian_filter(glm_ci_cur_256 * cur_5m_scale, sigma=1.5) * 6.0) / math.log1p(30.0),
+                        0.0,
+                        1.0,
+                    )
+                    glm1_norm = np.clip(
+                        np.log1p(gaussian_filter(glm_ci_prior_256 * prior_5m_scale, sigma=1.5) * 6.0) / math.log1p(30.0),
+                        0.0,
+                        1.0,
+                    )
+                    glm0 = maximum_filter(glm0_norm.reshape(CI_TILES, 4, CI_TILES, 4).max(axis=(1, 3)), size=3, mode="nearest")
+                    glm1 = maximum_filter(glm1_norm.reshape(CI_TILES, 4, CI_TILES, 4).max(axis=(1, 3)), size=3, mode="nearest")
+                    glm_tr = glm0 - glm1
+
+                    utc_hr = scan_dt.hour + scan_dt.minute / 60.0
+                    diurnal = math.cos(2.0 * math.pi * (utc_hr - 21.5) / 24.0)
+
+                    border = np.zeros((CI_TILES, CI_TILES), dtype=bool)
+                    border[2 : CI_TILES - 2, 2 : CI_TILES - 2] = True
+                    cand = border & (z_now_tile < 20.0) & (z_nbr_30km < 28.0) & (tb0_min <= 8.0)
+                else:
+                    cand = np.zeros((CI_TILES, CI_TILES), dtype=bool)
+
+                ci_prob_64 = np.zeros((CI_TILES, CI_TILES), dtype=np.float32)
+                if np.any(cand):
+                    ry, rx = np.nonzero(cand)
+                    X_ci = np.stack(
+                        [
+                            tb0_min[ry, rx],
+                            tb0_mean[ry, rx],
+                            overshoot[ry, rx],
+                            cool_15m[ry, rx],
+                            cool_30m[ry, rx],
+                            cool_45m[ry, rx],
+                            glac[ry, rx],
+                            glm0[ry, rx],
+                            glm_tr[ry, rx],
+                            tile_elev_kft[ry, rx],
+                            tile_relief_ft[ry, rx],
+                            np.full(len(ry), diurnal, dtype=np.float64),
+                        ],
+                        axis=1,
+                    ).astype(np.float64)
+                    raw_scores = _eval_lgb_trees_vec(ci_cfg["trees"], X_ci)
+                    cal_a = float(ci_cfg.get("cal_scale", 1.0))
+                    cal_b = float(ci_cfg.get("cal_bias", 0.0))
+                    probs_pct = (1.0 / (1.0 + np.exp(-np.clip(cal_a * raw_scores + cal_b, -20.0, 20.0)))) * 100.0
+                    # Suppress background clear-cumulus baseline when cloud top is warm (> -4°C) and cooling <= 1.5°C
+                    warm_quiet = (tb0_min[ry, rx] > -4.0) & (cool_15m[ry, rx] <= 1.5) & (glm0[ry, rx] <= 0.01)
+                    probs_pct = np.where(warm_quiet, probs_pct * 0.35, probs_pct)
+                    ci_prob_64[ry, rx] = probs_pct.astype(np.float32)
+
+                # Project 64x64 CI grid onto 32x32 DOM grid (`DOM_NORTH..DOM_SOUTH`, `DOM_WEST..DOM_EAST`)
+                rf32 = np.clip((CI_LAT_MAX - lats_32) / (CI_LAT_MAX - CI_LAT_MIN) * (CI_TILES - 1), 0.0, CI_TILES - 1)
+                cf32 = np.clip((lons_32 - CI_LON_MIN) / (CI_LON_MAX - CI_LON_MIN) * (CI_TILES - 1), 0.0, CI_TILES - 1)
+                r32_i = np.rint(rf32).astype(np.int32)
+                c32_i = np.rint(cf32).astype(np.int32)
+                ci_grid_32 = ci_prob_64[r32_i[:, None], c32_i[None, :]]
+
+                tile_lats = np.linspace(CI_LAT_MAX, CI_LAT_MIN, CI_TILES)
+                tile_lons = np.linspace(CI_LON_MIN, CI_LON_MAX, CI_TILES)
+                tlat2d, tlon2d = np.meshgrid(tile_lats, tile_lons, indexing="ij")
+                in_dom = (tlat2d >= DOM_SOUTH) & (tlat2d <= DOM_NORTH) & (tlon2d >= DOM_WEST) & (tlon2d <= DOM_EAST)
+                dom_probs = np.where(in_dom, ci_prob_64, 0.0)
+                pre_radar_ci_max_pct = float(np.max(dom_probs)) if dom_probs.size else 0.0
+                pre_radar_ci_cells = int(np.sum(dom_probs >= 25.0))
+
+                hy, hx = np.nonzero(dom_probs >= 20.0)
+                raw_hotspots = []
+                for idx_h in range(len(hy)):
+                    r_h, c_h = int(hy[idx_h]), int(hx[idx_h])
+                    la_h, lo_h = float(tile_lats[r_h]), float(tile_lons[c_h])
+                    raw_hotspots.append({
+                        "lat": round(la_h, 3),
+                        "lon": round(lo_h, 3),
+                        "prob_pct": round(float(ci_prob_64[r_h, c_h]), 1),
+                        "tb13_c": round(float(tb0_min[r_h, c_h]), 1),
+                        "cooling_15m_c": round(float(cool_15m[r_h, c_h]), 1),
+                        "nearest_hub": _nearest_hub(la_h, lo_h),
+                    })
+                raw_hotspots.sort(key=lambda h: h["prob_pct"], reverse=True)
+                for cand_h in raw_hotspots:
+                    if any(abs(cand_h["lat"] - ex["lat"]) < 0.16 and abs(cand_h["lon"] - ex["lon"]) < 0.18 for ex in ci_hotspots):
+                        continue
+                    ci_hotspots.append(cand_h)
+                    if len(ci_hotspots) >= 10:
+                        break
+
+                if pre_radar_ci_max_pct >= 15.0:
+                    ci_img_name = f"goes_ci_{stamp}.png"
+                    _render_ci_png(ci_prob_64, disp_lats_1d, disp_lons_1d, img_dir / ci_img_name)
+        except Exception as ci_exc:
+            print(f"[goes_worker] Pre-radar CI inference skipped: {ci_exc}", file=sys.stderr)
 
     _atomic_write_json(out_dir / f"goes_glm_{stamp}.json", lightning_points)
 
@@ -1223,6 +1641,7 @@ def main() -> None:
             "ir_url": f"/api/radar/image/{ir_img_name}",
             "fog_url": f"/api/radar/image/{fog_img_name}" if fog_img_name else None,
             "vis_url": f"/api/radar/image/{vis_img_name}" if vis_img_name else None,
+            "ci_url": f"/api/radar/image/{ci_img_name}" if ci_img_name else None,
         },
         "frames": timeline_frames,
         "summary": {
@@ -1231,6 +1650,9 @@ def main() -> None:
             "overshooting_top_pct": round(overshoot_pct, 1) if math.isfinite(overshoot_pct) else 0.0,
             "max_15m_cooling_c": round(ir_cooling_max_c, 1) if math.isfinite(ir_cooling_max_c) else 0.0,
             "convective_initiation_pct": round(ci_pixel_pct, 1) if math.isfinite(ci_pixel_pct) else 0.0,
+            "pre_radar_ci_max_pct": round(pre_radar_ci_max_pct, 1) if math.isfinite(pre_radar_ci_max_pct) else 0.0,
+            "pre_radar_ci_cells": pre_radar_ci_cells,
+            "ci_hotspots": ci_hotspots,
             "fog_stratus_coverage_pct": round(fog_stratus_pct, 1) if math.isfinite(fog_stratus_pct) else 0.0,
             "statewide_cloud_pct": round(statewide_cloud_pct, 1) if math.isfinite(statewide_cloud_pct) else 0.0,
             "glm_flashes_5m": cur_flashes_total,
@@ -1246,6 +1668,7 @@ def main() -> None:
         "grid_btd_c": [round(float(v), 1) if math.isfinite(v) else 0.0 for v in btd_grid.ravel()],
         "grid_vis_albedo": [round(float(v), 2) if math.isfinite(v) else -1.0 for v in vis_albedo_grid.ravel()],
         "grid_cloud_pct": [round(float(v), 0) if math.isfinite(v) else 0.0 for v in cloud_grid.ravel()],
+        "grid_ci_prob_pct": [round(float(v), 1) if math.isfinite(v) else 0.0 for v in ci_grid_32.ravel()],
         "elapsed_ms": int(round((time.time() - t_start) * 1000)),
     }
     print(json.dumps(payload, separators=(",", ":"), allow_nan=False))

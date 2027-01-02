@@ -105,10 +105,15 @@ impl ArRasterBundle {
     }
 
     #[inline]
-    fn plane(&self, layer: &str) -> Option<&[f32]> {
+    pub fn plane(&self, layer: &str) -> Option<&[f32]> {
         let idx = *self.layer_idx.get(layer)?;
         let stride = self.grid_n * self.grid_n;
         self.data.get(idx * stride..(idx + 1) * stride)
+    }
+
+    pub fn from_file(path: &Path) -> Option<Self> {
+        let raw = std::fs::read(path).ok()?;
+        Self::from_bytes(&raw)
     }
 
     #[inline]

@@ -42,6 +42,8 @@ pub struct GoesOverlays {
     pub ir_url: String,
     pub fog_url: Option<String>,
     pub vis_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,12 +69,26 @@ pub struct GoesLightningJumpCell {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoesPreRadarCiHotspot {
+    pub lat: f64,
+    pub lon: f64,
+    pub prob_pct: f64,
+    pub tb13_c: f64,
+    pub cooling_15m_c: f64,
+    pub nearest_hub: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoesSummary {
     pub min_cloud_top_c: f64,
     pub cold_top_coverage_pct: f64,
     pub overshooting_top_pct: f64,
     pub max_15m_cooling_c: f64,
     pub convective_initiation_pct: f64,
+    #[serde(default)]
+    pub pre_radar_ci_max_pct: f64,
+    #[serde(default)]
+    pub pre_radar_ci_cells: usize,
     pub fog_stratus_coverage_pct: f64,
     pub statewide_cloud_pct: f64,
     pub glm_flashes_5m: usize,
@@ -80,6 +96,8 @@ pub struct GoesSummary {
     pub lightning_jump: bool,
     #[serde(default)]
     pub lightning_jump_cells: Vec<GoesLightningJumpCell>,
+    #[serde(default)]
+    pub ci_hotspots: Vec<GoesPreRadarCiHotspot>,
     pub fire_hotspot_count: usize,
 }
 
@@ -130,6 +148,8 @@ pub struct GoesResponse {
     pub grid_vis_albedo: Vec<f64>,
     #[serde(default)]
     pub grid_cloud_pct: Vec<f64>,
+    #[serde(default)]
+    pub grid_ci_prob_pct: Vec<f64>,
     pub elapsed_ms: u64,
 }
 
@@ -588,6 +608,7 @@ mod tests {
                 ir_url: "/api/radar/image/goes_ir_test.png".into(),
                 fog_url: Some("/api/radar/image/goes_fog_test.png".into()),
                 vis_url: if is_daytime { Some("/api/radar/image/goes_vis_test.png".into()) } else { None },
+                ci_url: None,
             },
             frames: vec![],
             summary: GoesSummary {
@@ -596,6 +617,9 @@ mod tests {
                 overshooting_top_pct: 0.0,
                 max_15m_cooling_c: 14.0,
                 convective_initiation_pct: 4.0,
+                pre_radar_ci_max_pct: 0.0,
+                pre_radar_ci_cells: 0,
+                ci_hotspots: vec![],
                 fog_stratus_coverage_pct: if btd_c >= 2.0 { 28.0 } else { 2.0 },
                 statewide_cloud_pct: cloud_pct,
                 glm_flashes_5m: glm_5m,
@@ -620,6 +644,7 @@ mod tests {
             grid_btd_c: vec![btd_c; n * n],
             grid_vis_albedo: vec![vis_albedo; n * n],
             grid_cloud_pct: vec![cloud_pct; n * n],
+            grid_ci_prob_pct: vec![0.0; n * n],
             elapsed_ms: 2100,
         }
     }

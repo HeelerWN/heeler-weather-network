@@ -34,6 +34,12 @@ pub struct NowcastFrame {
     pub valid_label_ct: String,
     pub image_url: String,
     pub max_dbz: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prob35_image_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_prob_35dbz_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_prob_45dbz_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +51,10 @@ pub struct NowcastSummary {
     pub rain_coverage_2h_pct: f64,
     pub storm_coverage_2h_pct: f64,
     pub peak_2h_rain_in: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_prob_35dbz_2h_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_prob_45dbz_2h_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +76,16 @@ pub struct NowcastVerifiedMetrics {
     pub v1_csi_45: Option<f64>,
     #[serde(default)]
     pub v1_ci_recall_35: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goes_pre_radar_ci_auc: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linda_p_bss_35: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linda_p_auc_35: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linda_p_bss_45: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linda_p_auc_45: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,6 +337,23 @@ pub fn sample_nowcast_hourly_window(
         let qpf_layer = format!("f:{:03}:qpf_in", step);
         if let Some(q) = b.sample_bilinear(&qpf_layer, lat, lon) {
             qpf_sum += q.max(0.0);
+        }
+        // LINDA-P calibrated flow-aligned anisotropic storm exceedance probability `P(Z >= 35 / 45 dBZ)`
+        if step > 0 {
+            let p35_layer = format!("f:{:03}:prob35", step);
+            if let Some((p35_mx, _, _)) =
+                b.sample_neighborhood_stats(&p35_layer, lat, lon, 16.0, 0.35)
+            {
+                let p35 = p35_mx.clamp(0.0, 1.0);
+                max_nep_rain = max_nep_rain.max(p35);
+                max_nep_storm = max_nep_storm.max(p35 * 0.85);
+            }
+            let p45_layer = format!("f:{:03}:prob45", step);
+            if let Some((p45_mx, _, _)) =
+                b.sample_neighborhood_stats(&p45_layer, lat, lon, 16.0, 0.25)
+            {
+                max_nep_storm = max_nep_storm.max(p45_mx.clamp(0.0, 1.0));
+            }
         }
     }
 
@@ -662,6 +699,8 @@ mod tests {
                 rain_coverage_2h_pct: 0.4,
                 storm_coverage_2h_pct: 0.0,
                 peak_2h_rain_in: 0.02,
+                max_prob_35dbz_2h_pct: None,
+                max_prob_45dbz_2h_pct: None,
             },
             verified_metrics: None,
             frames: vec![],

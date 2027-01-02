@@ -22,6 +22,10 @@ pub struct RaobSounding {
     pub warm_nose_max_c: Option<f64>,
     pub lapse_rate_700_500_c_km: Option<f64>,
     pub freezing_level_agl_ft: Option<i32>,
+    /// Linearly interpolated -10°C Wet-Bulb Hail-Growth / Glaciation Isotherm AGL (ft)
+    /// for 3D WSR-88D `$Z_{DR}$` column updraft penetration (`Snyder et al. 2015; Kuster et al. 2019`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wet_bulb_minus10_agl_ft: Option<i32>,
     pub shear_0_1km_kt: Option<f64>,
     #[serde(default)]
     pub shear_0_3km_kt: Option<f64>,
@@ -344,14 +348,15 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
         Some(0.0)
     };
 
-    // Linearly interpolated 0°C Wet-Bulb Freezing level AGL (ft) — handles evaporative cooling & elevated warm noses!
-    let freezing_level_agl_ft = {
+    // Linearly interpolated 0°C & -10°C Wet-Bulb levels AGL (ft) — handles evaporative cooling & elevated warm noses!
+    let (freezing_level_agl_ft, wet_bulb_minus10_agl_ft) = {
         let valid_tw: Vec<(f64, f64)> = levels
             .iter()
             .filter(|l| l.hght >= sfc_hght)
             .filter_map(|l| level_tw_c(l).map(|tw| (l.hght - sfc_hght, tw)))
             .collect();
         let mut crossed_ft: Option<i32> = None;
+        let mut crossed_m10_ft: Option<i32> = None;
         for pair in valid_tw.windows(2) {
             let (h0, t0) = pair[0];
             let (h1, t1) = pair[1];
@@ -360,14 +365,27 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
                 let h_zero = h0 + frac * (h1 - h0);
                 crossed_ft = Some((h_zero * 3.28084).round().max(0.0) as i32);
             }
+            if t0 > -10.0 && t1 <= -10.0 && h1 > h0 {
+                let frac = (t0 - (-10.0)) / (t0 - t1);
+                let h_m10 = h0 + frac * (h1 - h0);
+                crossed_m10_ft = Some((h_m10 * 3.28084).round().max(0.0) as i32);
+            }
         }
-        if crossed_ft.is_some() {
+        let z0 = if crossed_ft.is_some() {
             crossed_ft
         } else if sfc_tw_c <= 0.0 {
             Some(0)
         } else {
             None
-        }
+        };
+        let zm10 = if crossed_m10_ft.is_some() {
+            crossed_m10_ft
+        } else if sfc_tw_c <= -10.0 {
+            Some(0)
+        } else {
+            None
+        };
+        (z0, zm10)
     };
 
     // Observed vector wind shear: 0-1 km and 0-6 km AGL (kt)
@@ -562,6 +580,7 @@ pub fn parse_iem_raob_json(val: &Value, station_id: &str) -> Option<RaobSounding
         warm_nose_max_c,
         lapse_rate_700_500_c_km,
         freezing_level_agl_ft,
+        wet_bulb_minus10_agl_ft,
         shear_0_1km_kt,
         shear_0_3km_kt,
         shear_0_6km_kt,

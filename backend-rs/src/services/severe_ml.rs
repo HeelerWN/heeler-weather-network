@@ -116,7 +116,8 @@ pub struct GefsDay48SevereBundle {
     model: CalibratedProbHead,
 }
 
-/// Exact 25-feature input matching `training/scripts/train_severe_ml_arkansas.py::SEVERE_FEATURES`.
+/// Exact 31-feature input matching `training/scripts/train_severe_ml_v6.py`
+/// (indices `0..22` = v4/v5 features, `23..24` = lat/lon slots, `25..30` = v6 DCAPE/QLCS/HSLC predictors).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SevereMlInput {
     pub physics_score: f64,
@@ -139,6 +140,7 @@ pub struct SevereMlInput {
     pub day_of_year: u32,
     pub lat: f64,
     pub lon: f64,
+    pub tapered_precip_in: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -155,14 +157,18 @@ pub struct SevereMlPrediction {
 }
 
 impl SevereMlInput {
-    pub fn to_feature_vec(&self) -> [f64; 25] {
+    pub fn to_feature_vec(&self) -> [f64; 31] {
         let safe = |v: f64| if v.is_finite() { v } else { 0.0 };
         let c_cin = safe(self.coinc_cin);
         let c_cape = safe(self.coinc_cape).max(0.0);
+        let m_cape = safe(self.max_cape).max(0.0);
         let c_sh06 = safe(self.coinc_shear06_kt).max(0.0);
+        let m_sh06 = safe(self.max_shear06_kt).max(0.0);
         let c_sh01 = safe(self.coinc_shear01_kt).max(0.0);
         let c_llj = safe(self.coinc_llj850_kt).max(0.0);
         let c_dew = safe(self.coinc_dew_f);
+        let m_gust = safe(self.max_gust_mph).max(0.0);
+        let sum_pcp = safe(self.sum_precip_in).max(0.0);
         let m_frz = safe(self.min_frz_ft);
         let cin_f = if c_cin <= -200.0 {
             0.0
@@ -186,6 +192,19 @@ impl SevereMlInput {
 
         let hr_ang = 2.0 * std::f64::consts::PI * ((self.peak_ct_hour % 24) as f64 / 24.0);
         let doy_ang = 2.0 * std::f64::consts::PI * (self.day_of_year as f64 / 365.25);
+
+        // Severe ML v6 physical damaging-wind / QLCS / Sherburn & Parker (2014) HSLC predictors (indices 25..30)
+        let dcape_gust_proxy =
+            m_gust * (m_cape.max(50.0) / 1000.0).sqrt() * (1.0 + (68.0 - c_dew).max(0.0) / 35.0);
+        let qlcs_rijet_proxy = (m_sh06 * c_llj / 1200.0) * (m_gust / 25.0);
+        let wind_momentum_excess = m_gust - 0.65 * m_sh06;
+        let tapered_precip_in = self
+            .tapered_precip_in
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(sum_pcp);
+        let sherbs3_hslc_proxy =
+            (c_sh01 / 22.0) * (m_sh06 / 45.0) * ((c_cape + 50.0) / 400.0).clamp(0.15, 2.0);
+        let nocturnal_llj_ratio = c_llj / m_sh06.max(15.0);
 
         [
             self.physics_score,
@@ -213,6 +232,12 @@ impl SevereMlInput {
             doy_ang.cos(),
             self.lat,
             self.lon,
+            dcape_gust_proxy,
+            qlcs_rijet_proxy,
+            wind_momentum_excess,
+            tapered_precip_in,
+            sherbs3_hslc_proxy,
+            nocturnal_llj_ratio,
         ]
     }
 }
@@ -542,6 +567,7 @@ mod tests {
             day_of_year: 105,
             lat: 34.7465,
             lon: -92.2896,
+            tapered_precip_in: Some(0.95),
         };
         let po = eng.predict(&outbreak);
         let t = po.tornado_pct.expect("tornado head enabled");

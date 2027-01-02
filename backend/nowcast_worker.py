@@ -37,7 +37,7 @@ import eccodes
 import netCDF4
 import numpy as np
 import requests
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import gaussian_filter, uniform_filter
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -94,6 +94,14 @@ def _read_resp_bounded(resp: requests.Response, max_bytes: int) -> bytes:
 _PRIVATE_TMP_DIR: str | None = (
     str(_d) if (_d := _private_ram_cache_dir(min_free_bytes=128_000_000)) is not None else None
 )
+
+
+def _safe_private_tmp_dir() -> str:
+    if _PRIVATE_TMP_DIR is not None:
+        return _PRIVATE_TMP_DIR
+    fb = Path.home() / ".cache" / "heeler-weather" / "tmp"
+    fb.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return str(fb)
 LAT_MAX = 38.005
 LAT_MIN = 31.605
 LON_MIN = -96.405
@@ -164,6 +172,41 @@ def build_nws_lut() -> np.ndarray:
 NWS_LUT = build_nws_lut()
 NWS_PALETTE_RGB = NWS_LUT[:, :3].reshape(-1).tolist()
 NWS_PALETTE_ALPHA = bytes(NWS_LUT[:, 3].tolist())
+
+_PROB35_STOPS = [
+    (8.0, (16, 185, 129, 0)),
+    (15.0, (16, 185, 129, 105)),
+    (30.0, (6, 182, 212, 155)),
+    (50.0, (250, 204, 21, 195)),
+    (70.0, (249, 115, 22, 225)),
+    (85.0, (239, 68, 68, 245)),
+    (95.0, (217, 70, 239, 255)),
+    (100.0, (255, 255, 255, 255)),
+]
+
+
+def build_prob35_lut() -> np.ndarray:
+    """Build 256x4 RGBA lookup table mapping LINDA-P P(Z >= 35 dBZ) (0..100%) to calibrated hazard colors."""
+    lut = np.zeros((256, 4), dtype=np.uint8)
+    for i in range(256):
+        pct = i * (100.0 / 255.0)
+        if pct < 8.0:
+            continue
+        for k in range(len(_PROB35_STOPS) - 1):
+            p0, c0 = _PROB35_STOPS[k]
+            p1, c1 = _PROB35_STOPS[k + 1]
+            if p0 <= pct <= p1:
+                t = (pct - p0) / max(p1 - p0, 1e-6)
+                lut[i] = [int(round(c0[c] + t * (c1[c] - c0[c]))) for c in range(4)]
+                break
+        else:
+            lut[i] = _PROB35_STOPS[-1][1]
+    return lut
+
+
+PROB35_LUT = build_prob35_lut()
+PROB35_PALETTE_RGB = PROB35_LUT[:, :3].reshape(-1).tolist()
+PROB35_PALETTE_ALPHA = bytes(PROB35_LUT[:, 3].tolist())
 
 
 class ResBlock(nn.Module):
@@ -306,7 +349,7 @@ def decode_mrms_grib2_gz(content: bytes, return_native: bool = False):
         if hasattr(eccodes, "codes_new_from_message"):
             gid = eccodes.codes_new_from_message(raw)
         else:
-            with tempfile.NamedTemporaryFile(suffix=".grib2", dir=_PRIVATE_TMP_DIR, delete=False) as tf:
+            with tempfile.NamedTemporaryFile(suffix=".grib2", dir=_safe_private_tmp_dir(), delete=False) as tf:
                 tf.write(raw)
                 tpath = tf.name
             with open(tpath, "rb") as gf:
@@ -355,7 +398,7 @@ def decode_mrms_precip_rate_gz(content: bytes) -> np.ndarray:
         if hasattr(eccodes, "codes_new_from_message"):
             gid = eccodes.codes_new_from_message(raw)
         else:
-            with tempfile.NamedTemporaryFile(suffix=".grib2", dir=_PRIVATE_TMP_DIR, delete=False) as tf:
+            with tempfile.NamedTemporaryFile(suffix=".grib2", dir=_safe_private_tmp_dir(), delete=False) as tf:
                 tf.write(raw)
                 tpath = tf.name
             with open(tpath, "rb") as gf:
@@ -757,6 +800,141 @@ def render_web_mercator_png(
         raise
 
 
+def render_prob_web_mercator_png(
+    prob_grid: np.ndarray,
+    out_path: Path,
+    merc_grid: torch.Tensor | None = None,
+):
+    """Project 256x256 LINDA-P exceedance probability [0..1] into a crisp 1120x960 Web-Mercator indexed PNG."""
+    grid = merc_grid if merc_grid is not None else _build_mercator_grid()
+    src = torch.from_numpy(np.ascontiguousarray(prob_grid * 100.0, dtype=np.float32))[None, None, :, :]
+    with torch.no_grad():
+        sampled_t = F.grid_sample(src, grid, mode="bilinear", padding_mode="border", align_corners=True)[0, 0]
+    sampled = np.clip(sampled_t.numpy(), 0.0, 100.0)
+    idx = np.clip(np.rint(sampled * (255.0 / 100.0)), 0, 255).astype(np.uint8)
+    im = Image.fromarray(idx, mode="P")
+    im.putpalette(PROB35_PALETTE_RGB)
+    tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.{threading.get_ident()}.tmp.png"
+    try:
+        im.save(tmp_path, format="PNG", transparency=PROB35_PALETTE_ALPHA, compress_level=1)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def anisotropic_flow_stats(field_2d: np.ndarray, u_px: float, v_px: float, lead_idx: int) -> tuple[np.ndarray, np.ndarray]:
+    """LINDA-P flow-aligned anisotropic neighborhood envelope along mean storm motion vector (Pulkkinen et al. 2019, 2021)."""
+    spd = math.hypot(u_px, v_px)
+    if spd > 0.25:
+        ux, uy = u_px / spd, v_px / spd
+    else:
+        ux, uy = 1.0, 0.0
+    px, py = -uy, ux
+
+    r_par = min(10, 1 + lead_idx)
+    r_perp = min(6, 1 + lead_idx // 2)
+
+    acc_sum = np.zeros_like(field_2d, dtype=np.float32)
+    acc_w = 0.0
+    acc_max = field_2d.copy()
+    offsets = [(-1.0, 0.0), (-0.5, 0.0), (0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (0.6, 0.6), (-0.6, -0.6)]
+    H, W = field_2d.shape
+    for a_par, a_perp in offsets:
+        dc = int(round(a_par * r_par * ux + a_perp * r_perp * px))
+        dr = int(round(a_par * r_par * uy + a_perp * r_perp * py))
+        w = math.exp(-0.5 * (a_par * a_par + a_perp * a_perp))
+        shifted = np.pad(field_2d, ((max(0, dr), max(0, -dr)), (max(0, dc), max(0, -dc))), mode="edge")
+        r0 = max(0, -dr)
+        c0 = max(0, -dc)
+        view = shifted[r0 : r0 + H, c0 : c0 + W]
+        acc_sum += w * view
+        acc_w += w
+        acc_max = np.maximum(acc_max, view)
+
+    return (acc_sum / max(acc_w, 1e-5)).astype(np.float32), acc_max.astype(np.float32)
+
+
+def compute_lindap_exceedance_grids(
+    cur_dbz: np.ndarray,
+    ens_mean_dbz: np.ndarray,
+    ens_std_dbz: np.ndarray,
+    vel_np: np.ndarray,
+    x_in: np.ndarray,
+    lindap_cfg: dict | None,
+) -> tuple[list[np.ndarray], list[np.ndarray], bool]:
+    """Compute calibrated LINDA-P exceedance probability grids P(Z >= 35 dBZ) & P(Z >= 45 dBZ) in [0..1] for Now + 8 future frames."""
+    p35_0 = (cur_dbz >= 35.0).astype(np.float32)
+    p45_0 = (cur_dbz >= 45.0).astype(np.float32)
+    prob35_list: list[np.ndarray] = [p35_0]
+    prob45_list: list[np.ndarray] = [p45_0]
+
+    coefs_35 = (lindap_cfg or {}).get("coefs_35dbz") if lindap_cfg and lindap_cfg.get("enabled") else None
+    coefs_45 = (lindap_cfg or {}).get("coefs_45dbz") if lindap_cfg and lindap_cfg.get("enabled") else None
+    lagr_innov = uniform_filter(np.abs((x_in[3] - x_in[2]) * DBZ_MAX), size=7, mode="nearest").astype(np.float32)
+
+    # Echo-weighted forward displacement in true 256x256 pixels per 15m step (`vel_np` is backward normalized [-1, 1])
+    w_64 = np.clip((cur_dbz.reshape(64, 4, 64, 4).mean(axis=(1, 3)) - 20.0) / 30.0, 0.0, 1.0).astype(np.float32)
+    w_sum = float(w_64.sum())
+    px_scale = GRID_SIZE / 2.0  # 128.0 pixels per 1.0 normalized grid_sample unit
+
+    def _step_flow_px(step_k: int) -> tuple[float, float]:
+        if w_sum >= 1.0:
+            vx_n = -float((vel_np[step_k, 0] * w_64).sum() / w_sum)
+            vy_n = -float((vel_np[step_k, 1] * w_64).sum() / w_sum)
+        else:
+            vx_n = -float(np.mean(vel_np[step_k, 0]))
+            vy_n = -float(np.mean(vel_np[step_k, 1]))
+        return vx_n * px_scale, vy_n * px_scale
+
+    if not coefs_35 or not coefs_45 or len(coefs_35) < OUT_STEPS or len(coefs_45) < OUT_STEPS:
+        for k in range(OUT_STEPS):
+            u_m, v_m = _step_flow_px(k)
+            an_m, an_x = anisotropic_flow_stats(ens_mean_dbz[k], u_m, v_m, k + 1)
+            clear_ramp = np.clip((an_x - 6.0) / 8.0, 0.0, 1.0)
+            p35 = (1.0 / (1.0 + np.exp(-np.clip(0.22 * (0.6 * ens_mean_dbz[k] + 0.4 * an_m - 35.0), -20.0, 20.0)))) * clear_ramp
+            p45 = (1.0 / (1.0 + np.exp(-np.clip(0.24 * (0.6 * ens_mean_dbz[k] + 0.4 * an_m - 45.0), -20.0, 20.0)))) * clear_ramp
+            prob35_list.append(p35.astype(np.float32))
+            prob45_list.append(p45.astype(np.float32))
+        return prob35_list, prob45_list, False
+
+    for k in range(OUT_STEPS):
+        u_mean, v_mean = _step_flow_px(k)
+        an_mean, an_max = anisotropic_flow_stats(ens_mean_dbz[k], u_mean, v_mean, k + 1)
+        sp_sm = uniform_filter(ens_std_dbz[k], size=5, mode="nearest").astype(np.float32)
+        # Smooth zero-echo damping so completely echo-free air (<5 dBZ across entire anisotropic envelope) reports 0.0%
+        clear_ramp = np.clip((an_max - 5.0) / 7.0, 0.0, 1.0).astype(np.float32)
+
+        w35 = coefs_35[k]
+        z35 = (
+            w35[0] * (ens_mean_dbz[k] - 35.0)
+            + w35[1] * (an_mean - 35.0)
+            + w35[2] * (an_max - 35.0)
+            + w35[3] * sp_sm
+            + w35[4] * lagr_innov
+            + w35[5]
+        )
+        p35 = (1.0 / (1.0 + np.exp(-np.clip(z35, -20.0, 20.0)))).astype(np.float32) * clear_ramp
+
+        w45 = coefs_45[k]
+        z45 = (
+            w45[0] * (ens_mean_dbz[k] - 45.0)
+            + w45[1] * (an_mean - 45.0)
+            + w45[2] * (an_max - 45.0)
+            + w45[3] * sp_sm
+            + w45[4] * lagr_innov
+            + w45[5]
+        )
+        p45 = np.minimum(p35, (1.0 / (1.0 + np.exp(-np.clip(z45, -20.0, 20.0)))).astype(np.float32) * clear_ramp)
+        prob35_list.append(p35)
+        prob45_list.append(p45)
+
+    return prob35_list, prob45_list, True
+
+
 def estimate_storm_motion(vel_64: np.ndarray, dbz_cur: np.ndarray) -> tuple[str, float]:
     """Derive human-readable storm motion vector from the neural network's own velocity field."""
     # vel_64 is backward displacement per 15-min step in normalized [-1, 1] grid coords -> forward motion is -vel!
@@ -1148,17 +1326,22 @@ def main():
 
             t_inf_loc = time.time()
             p_sum_loc = None
+            p_sq_sum_loc = None
             p_max_loc = None
             v_sum_loc = None
             agree_cnt = None
+            w_tot = max(float(sum(float(w) for w in weights)), 1e-6)
+            norm_ws = [float(w) / w_tot for w in weights]
             with torch.no_grad():
-                for m_inst, w in zip(ens_models, weights):
+                for m_inst, nw in zip(ens_models, norm_ws):
                     pm, vm = m_inst(t_rad, t_goes, g_mask)
-                    p_sum_loc = (pm * float(w)) if p_sum_loc is None else (p_sum_loc + pm * float(w))
+                    p_sum_loc = (pm * nw) if p_sum_loc is None else (p_sum_loc + pm * nw)
+                    p_sq_sum_loc = ((pm * pm) * nw) if p_sq_sum_loc is None else (p_sq_sum_loc + (pm * pm) * nw)
                     p_max_loc = pm if p_max_loc is None else torch.maximum(p_max_loc, pm)
-                    v_sum_loc = (vm * float(w)) if v_sum_loc is None else (v_sum_loc + vm * float(w))
+                    v_sum_loc = (vm * nw) if v_sum_loc is None else (v_sum_loc + vm * nw)
                     m_hi = (pm >= (32.0 / DBZ_MAX)).to(pm.dtype)
                     agree_cnt = m_hi if agree_cnt is None else (agree_cnt + m_hi)
+            ens_std_loc = torch.sqrt(torch.clamp(p_sq_sum_loc - p_sum_loc * p_sum_loc, min=0.0))
             if core_alpha > 0.0 and p_sum_loc is not None and p_max_loc is not None and agree_cnt is not None:
                 # Gate core sharpening smoothly (35..50 dBZ) AND require >=2 member agreement (or single member)
                 # so one outlier model never inflates false localized reflectivity spikes!
@@ -1168,10 +1351,10 @@ def main():
                 pred_loc = p_sum_loc * (1.0 - eff_alpha) + p_max_loc * eff_alpha
             else:
                 pred_loc = p_sum_loc
-            return pred_loc, v_sum_loc, int(round((time.time() - t_inf_loc) * 1000))
+            return pred_loc, p_sum_loc, ens_std_loc, v_sum_loc, int(round((time.time() - t_inf_loc) * 1000))
 
         try:
-            pred, vel_64, inf_ms = _run_v3_on_device(device)
+            pred, ens_mean_t, ens_std_t, vel_64, inf_ms = _run_v3_on_device(device)
         except RuntimeError as exc:
             if device.type == "cuda":
                 print(f"[nowcast_worker] CUDA inference failed on v3 ({exc}); falling back to CPU", file=sys.stderr)
@@ -1181,7 +1364,7 @@ def main():
                     except Exception:
                         pass
                 device = torch.device("cpu")
-                pred, vel_64, inf_ms = _run_v3_on_device(device)
+                pred, ens_mean_t, ens_std_t, vel_64, inf_ms = _run_v3_on_device(device)
             else:
                 raise
     elif arch == "multi_sensor_residual_v2":
@@ -1263,7 +1446,32 @@ def main():
                 pred, vel_64 = model(torch.from_numpy(x_radar))
             inf_ms = int(round((time.time() - t_inf) * 1000))
     pred_dbz = (pred[0].detach().cpu().numpy() * DBZ_MAX).astype(np.float32)  # [8, 256, 256]
+    if arch == "multi_sensor_ensemble_v3":
+        ens_mean_dbz = (ens_mean_t[0].detach().cpu().numpy() * DBZ_MAX).astype(np.float32)
+        ens_std_dbz = (ens_std_t[0].detach().cpu().numpy() * DBZ_MAX).astype(np.float32)
+    else:
+        ens_mean_dbz = pred_dbz
+        ens_std_dbz = np.zeros_like(pred_dbz, dtype=np.float32)
     vel_np = vel_64[0].detach().cpu().numpy()                                  # [8, 2, 64, 64]
+
+    # Load LINDA-P flow-aligned anisotropic exceedance calibrator (`ar_goes_ci_lindap.json`)
+    lindap_cfg = None
+    ci_lindap_candidates = [Path(__file__).resolve().parents[1] / "backend-rs" / "data" / "ar_goes_ci_lindap.json"]
+    if args.metrics:
+        ci_lindap_candidates.insert(0, Path(args.metrics).resolve().parent / "ar_goes_ci_lindap.json")
+    for cand_p in ci_lindap_candidates:
+        if cand_p.exists():
+            try:
+                lindap_cfg = json.loads(cand_p.read_text(encoding="utf-8")).get("linda_p_stochastic")
+                if lindap_cfg:
+                    break
+            except Exception:
+                pass
+    all_prob35, all_prob45, lindap_live = compute_lindap_exceedance_grids(
+        frames_dbz[-1], ens_mean_dbz, ens_std_dbz, vel_np, x_in, lindap_cfg
+    )
+    if lindap_live:
+        source_lbl = f"{source_lbl} + LINDA-P Probabilistic"
 
     # 3. Clean orphaned temp dotfiles (> 10 min old); old nowcast_*.png cleanup runs AFTER new PNGs render (>=70m retention)
     now_ts = time.time()
@@ -1324,8 +1532,22 @@ def main():
             )
             pr_128 = np.clip(np.where(np.isfinite(pr_128), pr_128, 0.0), 0.0, 300.0)
             qpf_15m = ((pr_128 * 0.25) / 25.4).astype(np.float32)
+            p35_sub = all_prob35[idx_f][r_top : r_bot + 1, c_lft : c_rgt + 1].astype(np.float32)
+            p35_128 = np.clip(
+                np.asarray(Image.fromarray(p35_sub, mode="F").resize((raster_n, raster_n), Image.Resampling.BILINEAR), dtype=np.float32),
+                0.0,
+                1.0,
+            )
+            p45_sub = all_prob45[idx_f][r_top : r_bot + 1, c_lft : c_rgt + 1].astype(np.float32)
+            p45_128 = np.clip(
+                np.asarray(Image.fromarray(p45_sub, mode="F").resize((raster_n, raster_n), Image.Resampling.BILINEAR), dtype=np.float32),
+                0.0,
+                1.0,
+            )
             raster_layers.append((f"f:{offset_min:03d}:dbz", dbz_128))
             raster_layers.append((f"f:{offset_min:03d}:qpf_in", qpf_15m))
+            raster_layers.append((f"f:{offset_min:03d}:prob35", p35_128))
+            raster_layers.append((f"f:{offset_min:03d}:prob45", p45_128))
 
         rasters_dir = out_dir / "rasters"
         rasters_dir.mkdir(parents=True, exist_ok=True)
@@ -1366,21 +1588,41 @@ def main():
 
     frame_meta = []
     max_dbz_2h_ar = 0.0
+    max_prob35_2h_ar = 0.0
+    max_prob45_2h_ar = 0.0
     rain_2h_acc = np.zeros((ar_r1 - ar_r0, ar_c1 - ar_c0), dtype=np.float32)
 
-    # Hoist Web-Mercator sampling grid ONCE and render all 9 HD 1120×960 indexed PNGs concurrently!
+    # Hoist Web-Mercator sampling grid ONCE and render all 9 HD 1120×960 indexed PNGs (+ 8 LINDA-P P(Z>=35) PNGs) concurrently!
     # Frame 0 ("Now") renders from native 1 km MRMS (640×880) when available; future frames render exact AI outputs with smooth bicubic upsampling.
     merc_grid = _build_mercator_grid()
     png_jobs = [
         (
+            "dbz",
             native_now_dbz if (offset_min == 0 and native_now_dbz is not None) else arr,
             img_dir / f"nowcast_{run_tag}_p{offset_min:03d}.png",
             offset_min > 0,
         )
         for offset_min, arr in all_frames
+    ] + [
+        (
+            "prob35",
+            all_prob35[idx_f],
+            img_dir / f"nowcast_{run_tag}_prob35_p{offset_min:03d}.png",
+            False,
+        )
+        for idx_f, (offset_min, _arr) in enumerate(all_frames)
+        if offset_min > 0
     ]
+
+    def _exec_png_job(job):
+        kind, grid_arr, path_out, bic = job
+        if kind == "prob35":
+            render_prob_web_mercator_png(grid_arr, path_out, merc_grid)
+        else:
+            render_web_mercator_png(grid_arr, path_out, merc_grid, bicubic=bic)
+
     with ThreadPoolExecutor(max_workers=4) as png_ex:
-        list(png_ex.map(lambda job: render_web_mercator_png(job[0], job[1], merc_grid, bicubic=job[2]), png_jobs))
+        list(png_ex.map(_exec_png_job, png_jobs))
 
     # Prune old nowcast PNGs (> 70 min old, safely exceeding Rust's 60m bounded-stale fallback!) AFTER rendering new tiles
     post_ts = time.time()
@@ -1393,11 +1635,16 @@ def main():
 
     for idx_f, (offset_min, arr) in enumerate(all_frames):
         fname = f"nowcast_{run_tag}_p{offset_min:03d}.png"
+        prob_fname = f"nowcast_{run_tag}_prob35_p{offset_min:03d}.png" if offset_min > 0 else None
 
         ar_sub = arr[ar_r0:ar_r1, ar_c0:ar_c1]
         f_max = float(ar_sub.max())
+        p35_max = round(float(all_prob35[idx_f][ar_r0:ar_r1, ar_c0:ar_c1].max()) * 100.0, 1)
+        p45_max = round(float(all_prob45[idx_f][ar_r0:ar_r1, ar_c0:ar_c1].max()) * 100.0, 1)
         if offset_min > 0:
             max_dbz_2h_ar = max(max_dbz_2h_ar, f_max)
+            max_prob35_2h_ar = max(max_prob35_2h_ar, p35_max)
+            max_prob45_2h_ar = max(max_prob45_2h_ar, p45_max)
             r_mm_hr = all_rain_rates_mm_hr[idx_f][ar_r0:ar_r1, ar_c0:ar_c1]
             rain_2h_acc += (r_mm_hr * 0.25) / 25.4
 
@@ -1408,7 +1655,10 @@ def main():
             "valid_time_utc": vdt.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "valid_label_ct": format_ct_time(vdt),
             "image_url": f"/api/radar/image/{fname}",
+            "prob35_image_url": f"/api/radar/image/{prob_fname}" if prob_fname else None,
             "max_dbz": round(f_max, 1),
+            "max_prob_35dbz_pct": p35_max,
+            "max_prob_45dbz_pct": p45_max,
         })
 
     motion_label, motion_mph = estimate_storm_motion(vel_np, frames_dbz[-1])
@@ -1435,6 +1685,11 @@ def main():
                 "v1_csi_35": m.get("heeler_ai_v1", {}).get("csi_35"),
                 "v1_csi_45": m.get("heeler_ai_v1", {}).get("csi_45"),
                 "v1_ci_recall_35": m.get("heeler_ai_v1", {}).get("ci_recall_35"),
+                "goes_pre_radar_ci_auc": m.get("goes_pre_radar_ci", {}).get("ml_auc"),
+                "linda_p_bss_35": m.get("linda_p_stochastic", {}).get("bss_35_vs_det"),
+                "linda_p_auc_35": m.get("linda_p_stochastic", {}).get("auc_35"),
+                "linda_p_bss_45": m.get("linda_p_stochastic", {}).get("bss_45_vs_det"),
+                "linda_p_auc_45": m.get("linda_p_stochastic", {}).get("auc_45"),
             }
         except Exception:
             pass
@@ -1462,6 +1717,8 @@ def main():
             "storm_speed_mph": motion_mph,
             "current_max_dbz_ar": round(float(ar_cur.max()), 1),
             "forecast_max_dbz_ar": round(max_dbz_2h_ar, 1),
+            "max_prob_35dbz_2h_pct": round(max_prob35_2h_ar, 1),
+            "max_prob_45dbz_2h_pct": round(max_prob45_2h_ar, 1),
             "rain_coverage_2h_pct": rain_cov_pct,
             "storm_coverage_2h_pct": storm_cov_pct,
             "peak_2h_rain_in": peak_rain_2h,

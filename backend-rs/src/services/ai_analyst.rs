@@ -1,6 +1,7 @@
 use crate::config::{AppConfig, LocationSpec};
 use crate::models::{
-    AiBriefing, CurrentConditions, DailyForecast, ModelBiasEntry, PrecipOutlook, SevereSummaryCard,
+    AiBriefing, CsgdRainfallOdds, CurrentConditions, DailyForecast, HazardArrivalTimings,
+    ModelBiasEntry, PrecipOutlook, SevereSummaryCard,
 };
 use crate::services::solar;
 use anyhow::{anyhow, Result};
@@ -155,6 +156,9 @@ pub struct HomeAiContext<'a> {
     pub local_hour_ct: u32,
     pub precip_outlook: Option<&'a PrecipOutlook>,
     pub city_name: &'a str,
+    pub road_weather: Option<&'a crate::services::road_weather::RoadWeatherSummary>,
+    pub arrival_timings: Option<&'a HazardArrivalTimings>,
+    pub csgd_today: Option<CsgdRainfallOdds>,
 }
 
 /// Strips accidental `<think>...</think>` blocks and raw timestamp prefixes like
@@ -419,9 +423,39 @@ fn reconcile_home_ai_briefing(
     } else {
         effective_low.min(today.low_min_f)
     };
+    let has_active_fzfg = today.freezing_fog_pct.unwrap_or(0) >= 20
+        || home_ctx
+            .and_then(|c| c.current.freezing_fog_pct)
+            .unwrap_or(0)
+            >= 20;
+    let has_bridge_freeze = home_ctx
+        .and_then(|c| c.road_weather)
+        .map(|r| r.min_bridge_temp_f <= 32.0)
+        .unwrap_or(false)
+        || today.min_bridge_temp_f.map(|t| t <= 32.0).unwrap_or(false)
+        || today.bridge_ice_risk_pct.unwrap_or(0) >= 25;
     let has_freeze_claim = |s: &str| {
         let lc = s.to_ascii_lowercase();
-        lc.contains("sub-freezing") || lc.contains("below freezing") || lc.contains("hard freeze")
+        let mentions_freeze =
+            lc.contains("sub-freezing") || lc.contains("below freezing") || lc.contains("hard freeze");
+        if !mentions_freeze {
+            return false;
+        }
+        if lc.contains("hard freeze") {
+            return true;
+        }
+        if has_bridge_freeze
+            && (lc.contains("bridge")
+                || lc.contains("overpass")
+                || lc.contains("pavement")
+                || lc.contains("deck"))
+        {
+            return false;
+        }
+        if has_active_fzfg && lc.contains("freezing fog") {
+            return false;
+        }
+        true
     };
     if check_low >= 33 && has_freeze_claim(&b.headline) {
         b.headline = format!(
@@ -440,15 +474,13 @@ fn reconcile_home_ai_briefing(
             today.condition, today.high_min_f, today.high_max_f, tn_lo, tn_hi, rain_note
         );
     }
-    let has_active_fzfg = today.freezing_fog_pct.unwrap_or(0) >= 20
-        || home_ctx
-            .and_then(|c| c.current.freezing_fog_pct)
-            .unwrap_or(0)
-            >= 20;
     if check_low >= 33 {
         b.special_events.retain(|ev| {
             let e = ev.to_ascii_lowercase();
             if has_active_fzfg && e.contains("freezing fog") {
+                return true;
+            }
+            if has_bridge_freeze && (e.contains("bridge") || e.contains("overpass")) {
                 return true;
             }
             !e.contains("sub-freezing") && !e.contains("hard freeze") && !e.contains("freeze")
@@ -488,6 +520,9 @@ fn reconcile_home_ai_briefing(
         b.special_events.retain(|ev| {
             let e = ev.to_ascii_lowercase();
             if has_active_fzfg && e.contains("freezing fog") {
+                return true;
+            }
+            if has_bridge_freeze && (e.contains("bridge") || e.contains("overpass")) {
                 return true;
             }
             !e.contains("snow") && !e.contains("ice") && !e.contains("sleet") && !e.contains("wintry")
@@ -967,9 +1002,66 @@ pub async fn synthesize_daily_briefing(
                 String::new()
             }
         };
+        let road_line = if let Some(rw) = ctx.road_weather.filter(|r| r.min_bridge_temp_f <= 35.0) {
+            format!(
+                "\n- VERIFIED PAVEMENT & BRIDGE TEMPERATURES (METRo 1D Heat-Balance Solver): Bridge Deck Min {:.1}°F, Highway Roadbed Min {:.1}°F (Bridge Icing Risk {}%, Road Icing Risk {}% — {})",
+                rw.min_bridge_temp_f,
+                rw.min_road_temp_f,
+                rw.max_bridge_ice_risk_pct,
+                rw.max_road_ice_risk_pct,
+                rw.headline_status
+            )
+        } else {
+            String::new()
+        };
+        let arrivals_line = if let Some(at) = ctx.arrival_timings {
+            let mut parts = Vec::new();
+            for win in [&at.precip_onset, &at.freeze_32f, &at.bridge_icing, &at.wind_35mph]
+                .into_iter()
+                .flatten()
+            {
+                parts.push(format!(
+                    "{}: earliest {}, most likely {}, latest {} ({}% model consensus)",
+                    win.hazard, win.t10_label, win.t50_label, win.t90_label, win.prob_pct
+                ));
+            }
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n- VERIFIED ARRIVAL-TIME QUANTILE WINDOWS [t10–t50–t90]: {}",
+                    parts.join(" | ")
+                )
+            }
+        } else {
+            String::new()
+        };
+        let csgd_line = if let Some(csgd) = ctx.csgd_today.filter(|c| c.p_10_pct >= 10) {
+            let mut tiers = vec![format!(">=0.10\" {}%", csgd.p_10_pct)];
+            if csgd.p_25_pct >= 5 {
+                tiers.push(format!(">=0.25\" {}%", csgd.p_25_pct));
+            }
+            if csgd.p_50_pct >= 5 {
+                tiers.push(format!(">=0.50\" {}%", csgd.p_50_pct));
+            }
+            if csgd.p_100_pct >= 5 {
+                tiers.push(format!(">=1.00\" {}%", csgd.p_100_pct));
+            }
+            if csgd.p_200_pct >= 3 {
+                tiers.push(format!(">=2.00\" {}%", csgd.p_200_pct));
+            }
+            format!(
+                "\n- VERIFIED SUB-GRID RAINFALL ODDS (CSGD Calibrated Point Exceedance): {} (Median {:.2}\", 90th-pct localized {:.2}\")",
+                tiers.join(", "),
+                csgd.q50_in,
+                csgd.q90_in
+            )
+        } else {
+            String::new()
+        };
         format!(
             "- LIVE CURRENT CONDITIONS: {:.0}°F, {}, Wind {:.0} mph {}, Dewpoint {:.0}°F, RH {}% (Source: {})\n\
-             {low_block}{tmrw_line}{precip_timing_line}{fzfg_line}\n\
+             {low_block}{tmrw_line}{precip_timing_line}{fzfg_line}{road_line}{arrivals_line}{csgd_line}\n\
              - ACTIVE LOCAL NWS ALERTS FOR THIS COUNTY: {alert_line}",
             ctx.current.temp_f,
             ctx.current.condition,
@@ -982,6 +1074,9 @@ pub async fn synthesize_daily_briefing(
             tmrw_line = tmrw_line,
             precip_timing_line = precip_timing_line,
             fzfg_line = fzfg_line,
+            road_line = road_line,
+            arrivals_line = arrivals_line,
+            csgd_line = csgd_line,
             alert_line = alert_line,
         )
     } else {
@@ -2246,11 +2341,18 @@ mod tests {
             freezing_fog_pct: None,
             freezing_fog_label: None,
             min_visibility_mi: None,
+            csgd_rainfall: None,
+            min_bridge_temp_f: None,
+            min_road_temp_f: None,
+            bridge_ice_risk_pct: None,
         };
         let po = PrecipOutlook {
             precip_type: "Rain".into(),
             intensity: "Moderate".into(),
             arrival_label: "Around 7 PM".into(),
+            arrival_t10: None,
+            arrival_t50: None,
+            arrival_t90: None,
             end_label: Some("2 AM".into()),
             is_ongoing: false,
             peak_chance_pct: 87,
@@ -2264,6 +2366,9 @@ mod tests {
             local_hour_ct: 16,
             precip_outlook: Some(&po),
             city_name: "Floyd",
+            road_weather: None,
+            arrival_timings: None,
+            csgd_today: None,
         };
         let broken = AiBriefing {
             headline: "Calm Afternoon Gives Way to Chilling Overnight Temperatures in Floyd".into(),
@@ -2342,6 +2447,9 @@ mod tests {
             local_hour_ct: 19,
             precip_outlook: Some(&po),
             city_name: "Beebe",
+            road_weather: None,
+            arrival_timings: None,
+            csgd_today: None,
         };
         let bad_reassure = AiBriefing {
             headline: "Quiet Weather Continues Across Beebe Tonight".into(),

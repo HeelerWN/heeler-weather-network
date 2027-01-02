@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Heeler Weather Network — Node 2 (GMKtec K1 / Ryzen 7 6800H) 24/7 Reliability & Stability Upgrades (v2)
+# Heeler Weather Network — Node 2 (GMKtec K1 / Ryzen 7 6800H) 24/7 Reliability & Stability Upgrades (v4)
 #
 # Hardens Node 2 against:
 #   1. AMD Ryzen 7 6800H deep C3 idle-voltage resets (processor.max_cstate=2)
-#   2. AMD Radeon 680M iGPU shader/ring stalls (amdgpu.gpu_recovery=1)
+#   2. AMD Radeon 680M (Rembrandt / gfx1035 / DCN 3.1) Data Fabric Sync Floods (0x08000800) & compute ring hangs:
+#      - iommu=pt                     (passthrough host DMA; eliminates AMD-Vi DMA-FQ lazy-TLB Sync Flood races)
+#      - amdgpu.gpu_recovery=1
+#      - amdgpu.sg_display=0          (ban Scatter-Gather GTT display scanout across asymmetric DDR5 DIMMs)
+#      - amdgpu.dcdebugmask=0x10      (disable DCN 3.1 PSR / display power-gating glitches)
+#      - amdgpu.ppfeaturemask=0xfff73fff (disable GFXOFF 0x8000 core power-gating transitions during Vulkan compute)
+#      - amdgpu.cwsr_enable=0         (disable RDNA2 Compute Wave Save/Restore preemption deadlocks)
+#      - amdgpu.runpm=0               (disable amdgpu runtime PM suspend/resume transitions on active iGPU)
+#      - ttm.pages_limit=4194304 ttm.page_pool_size=4194304 (16 GiB GTT cap instead of 24 GiB across 32GB+8GB flex RAM)
 #   3. MAXIO MAP1202 DRAM-less NVMe APST deep-sleep drops (nvme_core.default_ps_max_latency_us=0)
-#   4. PCIe ASPM L1/L1SS stalls across NVMe, MT7921K Wi-Fi, RTL8125 2.5GbE & USB4 (pcie_aspm.policy=performance + udev PM pin)
+#   4. PCIe ASPM L1/L1SS stalls across NVMe, MT7921K Wi-Fi, RTL8125 2.5GbE & USB4 (pcie_aspm=off + udev PM pin)
 #   5. MediaTek MT7921K Wi-Fi power-save drops & reconnect give-ups (disable_aspm=1, powersave=2, infinite retries)
 #   6. Accidental sleep/suspend/hibernate at the login greeter or idle timeouts
 #   7. Hard OS freezes without recovery (AMD sp5100_tco hardware watchdog /dev/watchdog0)
@@ -80,7 +88,7 @@ write_atomic() {
   mv -f "$tmp" "$dest"
 }
 
-echo "=== Heeler Weather Network — Node 2 (GMKtec K1) Reliability Upgrades (v2) ==="
+echo "=== Heeler Weather Network — Node 2 (GMKtec K1) Reliability Upgrades (v4) ==="
 echo "  Host           : $(hostname)"
 echo "  Kernel         : $(uname -r)"
 echo "  Wi-Fi iface/AP : ${WIFI_IFACE} / ${WIFI_CON} (eth fallback: ${ETH_IFACE})"
@@ -90,7 +98,8 @@ echo ""
 
 if [[ "$DRY_RUN" == "1" ]]; then
   echo "[DRY RUN] 1. Kernel boot flags (grubby --update-kernel=ALL):"
-  echo "  --args=\"processor.max_cstate=2 amdgpu.gpu_recovery=1 nvme_core.default_ps_max_latency_us=0 pcie_aspm.policy=performance\""
+  echo "  --remove-args=\"ttm.pages_limit ttm.page_pool_size pcie_aspm.policy\""
+  echo "  --args=\"processor.max_cstate=2 iommu=pt amdgpu.gpu_recovery=1 amdgpu.sg_display=0 amdgpu.dcdebugmask=0x10 amdgpu.ppfeaturemask=0xfff73fff amdgpu.cwsr_enable=0 amdgpu.runpm=0 ttm.pages_limit=4194304 ttm.page_pool_size=4194304 nvme_core.default_ps_max_latency_us=0 pcie_aspm=off\""
   echo "  + live disable cpuidle C3 (IOPORT 0x415) on all online CPUs"
   echo ""
   echo "[DRY RUN] 2. MediaTek MT7921K Wi-Fi & PCIe Runtime PM pin:"
@@ -119,12 +128,13 @@ fi
 # ---------------------------------------------------------------------------
 # 1. Ryzen 7 6800H C-States, AMDGPU Recovery, MAXIO NVMe APST & PCIe ASPM
 # ---------------------------------------------------------------------------
-echo "==> [1/10] Updating kernel boot flags (Ryzen C-state, AMDGPU recovery, MAXIO NVMe APST off, PCIe ASPM performance)..."
+echo "==> [1/10] Updating kernel boot flags (Ryzen C-state, IOMMU passthrough, Rembrandt AMDGPU Sync-Flood & runtime-PM hardening, 16 GiB TTM cap, MAXIO NVMe APST off, PCIe ASPM off)..."
 if ! command -v grubby >/dev/null 2>&1; then
   echo "ERROR: grubby not found!" >&2
   exit 1
 fi
-grubby --update-kernel=ALL --args="processor.max_cstate=2 amdgpu.gpu_recovery=1 nvme_core.default_ps_max_latency_us=0 pcie_aspm.policy=performance"
+grubby --update-kernel=ALL --remove-args="ttm.pages_limit ttm.page_pool_size pcie_aspm.policy"
+grubby --update-kernel=ALL --args="processor.max_cstate=2 iommu=pt amdgpu.gpu_recovery=1 amdgpu.sg_display=0 amdgpu.dcdebugmask=0x10 amdgpu.ppfeaturemask=0xfff73fff amdgpu.cwsr_enable=0 amdgpu.runpm=0 ttm.pages_limit=4194304 ttm.page_pool_size=4194304 nvme_core.default_ps_max_latency_us=0 pcie_aspm=off"
 
 c3_disabled=0
 for state_dir in /sys/devices/system/cpu/cpu*/cpuidle/state*; do
@@ -429,7 +439,7 @@ echo "  Btrfs device stats   :"
 btrfs device stats / 2>/dev/null || true
 echo ""
 echo "=== All Node 2 Deep Reliability Upgrades Applied! ==="
-echo "NOTE: Reboot once when ready so 'nvme_core.default_ps_max_latency_us=0' and 'pcie_aspm.policy=performance' activate on the kernel."
+echo "NOTE: Reboot once when ready so 'iommu=pt', 'amdgpu.sg_display=0', 'amdgpu.dcdebugmask=0x10', 'amdgpu.ppfeaturemask=0xfff73fff', 'amdgpu.cwsr_enable=0', 'amdgpu.runpm=0', 'pcie_aspm=off', and the 16 GiB TTM cap activate on the kernel."
 
 if [[ "$DO_REBOOT" == "1" ]]; then
   echo ""

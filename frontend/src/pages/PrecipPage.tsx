@@ -401,6 +401,7 @@ interface CursorReadout {
   nearestRange: string;
   dominantType: string;
   windowLabel?: string | null;
+  extraNote?: string | null;
 }
 
 export function PrecipPage({
@@ -687,9 +688,21 @@ export function PrecipPage({
               : formatVisMi(nearest.min_visibility_mi),
           dominantType: nearest.dominant_type,
           windowLabel: nearest.freezing_fog_window ?? null,
+          extraNote:
+            nearest.min_bridge_temp_f != null
+              ? `Bridge ${nearest.min_bridge_temp_f.toFixed(0)}°F / Road ${(nearest.min_road_temp_f ?? nearest.min_bridge_temp_f).toFixed(0)}°F`
+              : null,
         });
       } else {
         const bIdx = bandIndexForInches(rawVal, modeBands);
+        const csgd = nearest.csgd_rainfall;
+        const extraNote =
+          (activePrecipType === 'ice' || nearest.min_bridge_temp_f != null && nearest.min_bridge_temp_f <= 33.5)
+            && nearest.min_bridge_temp_f != null
+            ? `METRo Bridge ${nearest.min_bridge_temp_f.toFixed(0)}°F / Road ${(nearest.min_road_temp_f ?? nearest.min_bridge_temp_f).toFixed(0)}°F`
+            : csgd && csgd.p_25_pct >= 10 && (activePrecipType === 'all' || activePrecipType === 'rain')
+            ? `CSGD ≥0.5" ${csgd.p_50_pct}% · ≥1" ${csgd.p_100_pct}%`
+            : null;
         setHover({
           lat,
           lon: lng,
@@ -704,6 +717,7 @@ export function PrecipPage({
           nearestCity: `${nearest.name}, ${nearest.state}`,
           nearestRange: mode === 'likely' ? nearest.most_likely_label : nearest.worst_case_label,
           dominantType: nearest.dominant_type,
+          extraNote,
         });
       }
     };
@@ -919,6 +933,7 @@ export function PrecipPage({
           Near {hover.nearestCity}: <strong className="font-mono text-[#e5a852]">{hover.nearestRange}</strong> ·{' '}
           {hover.windowLabel ? `${hover.windowLabel} · ` : ''}
           {hover.dominantType}
+          {hover.extraNote ? ` · ${hover.extraNote}` : ''}
         </div>
       </div>
     ) : (
@@ -1611,10 +1626,43 @@ export function PrecipPage({
                           </>
                         )}
                       </div>
+                      {(p.csgd_rainfall && p.csgd_rainfall.p_25_pct >= 10 && !isFzfgData) ||
+                      (p.min_bridge_temp_f != null && (isFzfgData || activePrecipType === 'ice' || p.min_bridge_temp_f <= 33)) ? (
+                        <div className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-1.5">
+                          {p.csgd_rainfall && p.csgd_rainfall.p_25_pct >= 10 && !isFzfgData && (
+                            <span>
+                              CSGD ≥0.25&quot; {p.csgd_rainfall.p_25_pct}% · ≥0.5&quot; {p.csgd_rainfall.p_50_pct}% · ≥1&quot; {p.csgd_rainfall.p_100_pct}%
+                            </span>
+                          )}
+                          {p.min_bridge_temp_f != null &&
+                            (isFzfgData || activePrecipType === 'ice' || p.min_bridge_temp_f <= 33) && (
+                              <span className="text-fuchsia-600 dark:text-fuchsia-300">
+                                Bridge {p.min_bridge_temp_f.toFixed(0)}°F / Road {(p.min_road_temp_f ?? p.min_bridge_temp_f).toFixed(0)}°F
+                                {(p.bridge_ice_risk_pct ?? 0) >= 20 ? ` (${p.bridge_ice_risk_pct}% ice)` : ''}
+                              </span>
+                            )}
+                        </div>
+                      ) : null}
                     </div>
                   ))}
                 </div>
-              ) : (
+              ) : (() => {
+                const hasAnyCsgd =
+                  !isFzfgData &&
+                  fzfgSortedArPoints.some((p) => Boolean(p.csgd_rainfall && p.csgd_rainfall.p_10_pct >= 1));
+                const showBridgeCol =
+                  isFzfgData ||
+                  activePrecipType === 'ice' ||
+                  activePrecipType === 'snow' ||
+                  activePrecipType === 'sleet' ||
+                  (!hasAnyCsgd &&
+                    fzfgSortedArPoints.some(
+                      (p) =>
+                        p.min_bridge_temp_f != null &&
+                        (p.min_bridge_temp_f <= 35 || (p.bridge_ice_risk_pct ?? 0) >= 15)
+                    ));
+                const showCsgdCol = !showBridgeCol && (timeframe === '1d' || hasAnyCsgd);
+                return (
               <div className="overflow-x-auto">
                 <table className="w-full text-xs text-left">
                   <thead className="bg-slate-50 dark:bg-slate-950/70 text-slate-500 dark:text-slate-400 uppercase text-[11px]">
@@ -1624,6 +1672,11 @@ export function PrecipPage({
                       <th className="px-4 py-2.5">{isFzfgData ? 'Freezing Fog Risk' : 'Chance'}</th>
                       <th className="px-4 py-2.5">{isFzfgData ? 'Min Visibility' : 'Most Likely Range'}</th>
                       <th className="px-4 py-2.5">{isFzfgData ? 'Peak Window' : 'Worst-Case Range'}</th>
+                      {(showBridgeCol || showCsgdCol) && (
+                        <th className="px-4 py-2.5">
+                          {showBridgeCol ? 'METRo Bridge / Road' : 'Point Exceedance (CSGD)'}
+                        </th>
+                      )}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -1647,12 +1700,33 @@ export function PrecipPage({
                         <td className="px-4 py-2 font-mono font-semibold text-amber-600 dark:text-amber-400">
                           {isFzfgData ? p.freezing_fog_window ?? '—' : p.worst_case_label}
                         </td>
+                        {(showBridgeCol || showCsgdCol) && (
+                          <td className="px-4 py-2 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                            {showBridgeCol ? (
+                              p.min_bridge_temp_f != null ? (
+                                <span>
+                                  {p.min_bridge_temp_f.toFixed(0)}°F / {(p.min_road_temp_f ?? p.min_bridge_temp_f).toFixed(0)}°F
+                                  {(p.bridge_ice_risk_pct ?? 0) >= 15 ? ` (${p.bridge_ice_risk_pct}% ice)` : ''}
+                                </span>
+                              ) : (
+                                '—'
+                              )
+                            ) : p.csgd_rainfall && p.csgd_rainfall.p_10_pct >= 5 ? (
+                              <span>
+                                ≥0.25&quot; {p.csgd_rainfall.p_25_pct}% · ≥0.5&quot; {p.csgd_rainfall.p_50_pct}% · ≥1&quot; {p.csgd_rainfall.p_100_pct}%
+                              </span>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-              )}
+                );
+              })()}
             </div>
           </>
       ) : (

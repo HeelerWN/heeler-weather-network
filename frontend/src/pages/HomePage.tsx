@@ -955,6 +955,12 @@ export function HomePage({
                         </p>
                         <p className="text-[11px] font-medium text-[#2c6e91] dark:text-[#82b8d9] leading-snug">
                           {arrShort}
+                          {!po.is_ongoing &&
+                          po.arrival_t10 &&
+                          po.arrival_t90 &&
+                          po.arrival_t10 !== po.arrival_t90
+                            ? ` (${po.arrival_t10}–${po.arrival_t90})`
+                            : ''}
                           {po.end_label ? ` · Ends ~${po.end_label}` : ''}
                         </p>
                       </div>
@@ -968,6 +974,16 @@ export function HomePage({
                     </p>
                   );
                 })()}
+                {today.csgd_rainfall && today.csgd_rainfall.p_10_pct >= 10 && (
+                  <p
+                    className="mt-1 text-[10.5px] font-mono text-[#5e584e] dark:text-[#b4afa5] leading-tight"
+                    title={`Calibrated CSGD point rainfall odds (Scheuerer & Hamill 2015): ≥0.10" ${today.csgd_rainfall.p_10_pct}% · ≥0.25" ${today.csgd_rainfall.p_25_pct}% · ≥0.50" ${today.csgd_rainfall.p_50_pct}% · ≥1.0" ${today.csgd_rainfall.p_100_pct}% · ≥2.0" ${today.csgd_rainfall.p_200_pct}% (Median ${today.csgd_rainfall.q50_in.toFixed(2)}", High-End p90 ${today.csgd_rainfall.q90_in.toFixed(2)}")`}
+                  >
+                    ≥0.25&quot; {today.csgd_rainfall.p_25_pct}%
+                    {today.csgd_rainfall.p_50_pct >= 5 ? ` · ≥0.5" ${today.csgd_rainfall.p_50_pct}%` : ''}
+                    {today.csgd_rainfall.p_100_pct >= 3 ? ` · ≥1" ${today.csgd_rainfall.p_100_pct}%` : ''}
+                  </p>
+                )}
                 {showPopTip && (
                   <div className="mt-2 p-2.5 rounded-xl border border-[#e2dcd0] dark:border-[#393d46] bg-[#faf7f2] dark:bg-[#17191d] text-[11px] leading-relaxed text-[#4f4a42] dark:text-[#c7c2b8] shadow-sm">
                     <strong className="text-[#1f1d1a] dark:text-[#f2efe8]">PoP = Confidence × Coverage:</strong>{' '}
@@ -1130,6 +1146,17 @@ export function HomePage({
                       {po.is_ongoing
                         ? 'Ongoing now'
                         : `Arrives ${po.arrival_label.replace(/^Around /i, 'around ')}`}
+                      {!po.is_ongoing &&
+                        po.arrival_t10 &&
+                        po.arrival_t90 &&
+                        po.arrival_t10 !== po.arrival_t90 && (
+                          <span
+                            className="font-mono text-[10.5px] opacity-85"
+                            title="10th–90th percentile multi-model arrival timing window (early vs. late scenario)"
+                          >
+                            [{po.arrival_t10}–{po.arrival_t90}]
+                          </span>
+                        )}
                     </span>
                     {po.end_label && (
                       <>
@@ -1152,6 +1179,114 @@ export function HomePage({
                 <p className="text-[11.5px] leading-snug text-[#787166] dark:text-[#8f8a82] mt-2">
                   {ai_briefing.confidence_note}
                 </p>
+              )}
+
+              {/* Physics-Solved 1D METRo Bridge-Deck vs. Highway Roadbed Pavement Card */}
+              {data.road_weather &&
+                Boolean(data.road_weather.headline_status) &&
+                Number.isFinite(data.road_weather.min_bridge_temp_f) &&
+                (data.road_weather.min_bridge_temp_f <= 36 ||
+                  data.road_weather.max_bridge_ice_risk_pct >= 15) && (
+                  <div
+                    className={`mt-3 px-3 py-2.5 rounded-xl border text-xs space-y-1 ${
+                      data.road_weather.max_bridge_ice_risk_pct >= 30
+                        ? 'border-fuchsia-500/45 bg-fuchsia-500/10 dark:bg-fuchsia-950/35 text-fuchsia-950 dark:text-fuchsia-100'
+                        : 'border-sky-500/35 bg-sky-500/10 dark:bg-sky-950/30 text-sky-950 dark:text-sky-100'
+                    }`}
+                    title="Solved via 1D Crank–Nicolson multi-layer heat conduction (Crevier & Delage 2001 METRo): 7-node elevated concrete bridge deck cooled from top & bottom vs. 9-node asphalt/aggregate/subgrade roadbed coupled to seasonal Arkansas soil warmth."
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="font-bold inline-flex items-center gap-1.5">
+                        <CloudSnow className="w-3.5 h-3.5 shrink-0" />
+                        Bridge &amp; Roadway Pavement Physics
+                      </span>
+                      {data.road_weather.bridge_freezes_before_road &&
+                        data.road_weather.min_bridge_temp_f <= 32.2 && (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-500/20 text-amber-800 dark:text-amber-200 border border-amber-500/40">
+                            Bridge Freezes First
+                          </span>
+                        )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px]">
+                      <span>
+                        Bridge Min:{' '}
+                        <strong
+                          className={
+                            data.road_weather.min_bridge_temp_f <= 32
+                              ? 'text-fuchsia-700 dark:text-fuchsia-300'
+                              : ''
+                          }
+                        >
+                          {data.road_weather.min_bridge_temp_f.toFixed(1)}°F
+                        </strong>
+                      </span>
+                      <span>
+                        Roadbed Min: <strong>{data.road_weather.min_road_temp_f.toFixed(1)}°F</strong>
+                      </span>
+                      {data.road_weather.max_bridge_ice_risk_pct >= 10 && (
+                        <span>
+                          Bridge Ice Risk: <strong>{data.road_weather.max_bridge_ice_risk_pct}%</strong>
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] opacity-90 leading-snug">
+                      {data.road_weather.headline_status}
+                    </p>
+                  </div>
+                )}
+
+              {/* Multi-Model [t10 – t50 – t90] Hazard Arrival Quantile Windows */}
+              {data.arrival_timings && (() => {
+                const windows = [
+                  data.arrival_timings.precip_onset,
+                  data.arrival_timings.freeze_32f,
+                  data.arrival_timings.bridge_icing,
+                  data.arrival_timings.wind_35mph,
+                ].filter((w): w is NonNullable<typeof w> => Boolean(w));
+                if (!windows.length) return null;
+                return (
+                  <div className="mt-2.5 rounded-xl border border-[#e2dcd0] dark:border-[#2d3139] bg-[#faf8f4] dark:bg-[#16181b] px-3 py-2 text-[11px] space-y-1">
+                    <div className="font-semibold text-[#5e584e] dark:text-[#b4afa5] flex items-center justify-between">
+                      <span>Arrival Timing Spread (Early p10 · Most Likely · Late p90)</span>
+                    </div>
+                    {windows.map((w) => (
+                      <div
+                        key={w.hazard}
+                        className="flex flex-wrap items-center justify-between gap-1.5 text-[#2c2925] dark:text-[#e6e2da]"
+                      >
+                        <span className="font-medium">{w.hazard}</span>
+                        <span className="font-mono text-[10.5px] text-[#2c6e91] dark:text-[#82b8d9]">
+                          {w.is_ongoing
+                            ? 'Active now'
+                            : w.t10_label === w.t90_label
+                            ? `~${w.t50_label}`
+                            : `${w.t10_label} · ~${w.t50_label} · ${w.t90_label}`}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
+
+              {/* CSGD Sub-Grid Point Rainfall Exceedance Odds Strip (when wet signal >= 15%) */}
+              {today.csgd_rainfall && today.csgd_rainfall.p_25_pct >= 15 && (
+                <div className="mt-2.5 rounded-xl border border-[#2c6e91]/25 dark:border-[#82b8d9]/25 bg-[#2c6e91]/6 dark:bg-[#82b8d9]/8 px-3 py-2 text-[11px]">
+                  <div className="font-semibold text-[#1d4c66] dark:text-[#cbe3f2] flex items-center justify-between gap-2">
+                    <span>Point Rainfall Exceedance Odds (CSGD)</span>
+                    <span className="font-mono text-[10.5px]">
+                      p50 {today.csgd_rainfall.q50_in.toFixed(2)}&quot; · p90 {today.csgd_rainfall.q90_in.toFixed(2)}&quot;
+                    </span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[10.5px] text-[#3d3933] dark:text-[#d5d0c7]">
+                    <span>≥0.10&quot;: <strong>{today.csgd_rainfall.p_10_pct}%</strong></span>
+                    <span>≥0.25&quot;: <strong>{today.csgd_rainfall.p_25_pct}%</strong></span>
+                    <span>≥0.50&quot;: <strong>{today.csgd_rainfall.p_50_pct}%</strong></span>
+                    <span>≥1.0&quot;: <strong>{today.csgd_rainfall.p_100_pct}%</strong></span>
+                    {today.csgd_rainfall.p_200_pct >= 2 && (
+                      <span>≥2.0&quot;: <strong>{today.csgd_rainfall.p_200_pct}%</strong></span>
+                    )}
+                  </div>
+                </div>
               )}
             </div>
 
@@ -1401,6 +1536,22 @@ export function HomePage({
                     Vis {h.visibility_mi < 1 ? h.visibility_mi.toFixed(2) : h.visibility_mi.toFixed(1)} mi
                   </div>
                 ) : null}
+                {h.bridge_temp_f != null &&
+                  (h.bridge_temp_f <= 34.0 || (h.bridge_ice_risk_pct ?? 0) >= 15) && (
+                    <div
+                      className={`text-[10px] font-mono font-semibold leading-tight ${
+                        (h.bridge_ice_risk_pct ?? 0) >= 35
+                          ? 'text-fuchsia-600 dark:text-fuchsia-300'
+                          : h.bridge_temp_f <= 32.0
+                          ? 'text-sky-700 dark:text-sky-300'
+                          : 'text-[#6d665b] dark:text-[#a6a095]'
+                      }`}
+                      title={`METRo Bridge Deck: ${h.bridge_temp_f.toFixed(1)}°F · Roadbed: ${(h.road_temp_f ?? h.bridge_temp_f).toFixed(1)}°F${(h.bridge_ice_risk_pct ?? 0) > 0 ? ` · Bridge Ice Risk ${h.bridge_ice_risk_pct}%` : ''}`}
+                    >
+                      Bridge {Math.round(h.bridge_temp_f)}°F
+                      {(h.bridge_ice_risk_pct ?? 0) >= 25 ? ` · Ice ${h.bridge_ice_risk_pct}%` : ''}
+                    </div>
+                  )}
                 {h.pressure_inhg != null && (
                   <div
                     className="text-[10px] text-[#6d665b] dark:text-[#98938a] inline-flex items-center justify-center gap-0.5 tabular-nums"
@@ -1552,6 +1703,9 @@ export function HomePage({
                   {(d.sunrise ||
                     d.sunset ||
                     d.pressure_inhg != null ||
+                    Boolean(d.csgd_rainfall && d.csgd_rainfall.p_25_pct >= 15) ||
+                    (d.min_bridge_temp_f != null &&
+                      (d.min_bridge_temp_f <= 33.0 || (d.bridge_ice_risk_pct ?? 0) >= 20)) ||
                     (d.precip_chance_pct >= 20 && d.precip_type !== 'None' && (d.precip_intensity || d.precip_arrival))) && (
                     <div className="flex flex-wrap items-center gap-x-3.5 gap-y-0.5 text-[11px] text-[#6d665b] dark:text-[#98938a]">
                       {d.precip_chance_pct >= 20 &&
@@ -1610,6 +1764,30 @@ export function HomePage({
                         <span aria-hidden="true" className="text-[11px] leading-none">{dayMoon.emoji}</span>
                         {dayMoon.phaseName} ({dayMoon.illuminationPct}%)
                       </span>
+                      {d.csgd_rainfall && d.csgd_rainfall.p_25_pct >= 15 && (
+                        <span
+                          className="font-mono text-[10.5px] text-[#2c6e91] dark:text-[#82b8d9]"
+                          title={`Calibrated CSGD point rainfall odds: ≥0.25" ${d.csgd_rainfall.p_25_pct}% · ≥0.50" ${d.csgd_rainfall.p_50_pct}% · ≥1.0" ${d.csgd_rainfall.p_100_pct}% (p90 ${d.csgd_rainfall.q90_in.toFixed(2)}")`}
+                        >
+                          ≥0.25&quot; {d.csgd_rainfall.p_25_pct}%
+                          {d.csgd_rainfall.p_50_pct >= 10 ? ` · ≥0.5" ${d.csgd_rainfall.p_50_pct}%` : ''}
+                          {d.csgd_rainfall.p_100_pct >= 5 ? ` · ≥1" ${d.csgd_rainfall.p_100_pct}%` : ''}
+                        </span>
+                      )}
+                      {d.min_bridge_temp_f != null &&
+                        (d.min_bridge_temp_f <= 33.0 || (d.bridge_ice_risk_pct ?? 0) >= 20) && (
+                          <span
+                            className={`font-mono text-[10.5px] font-semibold ${
+                              (d.bridge_ice_risk_pct ?? 0) >= 35
+                                ? 'text-fuchsia-600 dark:text-fuchsia-300'
+                                : 'text-sky-700 dark:text-sky-300'
+                            }`}
+                            title={`METRo Bridge Deck Min: ${d.min_bridge_temp_f.toFixed(1)}°F · Highway Roadbed Min: ${(d.min_road_temp_f ?? d.min_bridge_temp_f).toFixed(1)}°F`}
+                          >
+                            Bridge Min {d.min_bridge_temp_f.toFixed(0)}°F
+                            {(d.bridge_ice_risk_pct ?? 0) >= 25 ? ` (${d.bridge_ice_risk_pct}% ice)` : ''}
+                          </span>
+                        )}
                     </div>
                   )}
                 </div>
@@ -1640,7 +1818,13 @@ export function HomePage({
             <p className="text-xs text-[#6d665b] dark:text-[#98938a] mt-1 leading-relaxed">
               {severe_summary.headline}
               {severe_summary.arrival_window
-                ? ` · Window: ${severe_summary.arrival_window} – ${severe_summary.end_window ?? 'TBD'}`
+                ? ` · Window: ${severe_summary.arrival_window}${
+                    severe_summary.arrival_t10 &&
+                    severe_summary.arrival_t90 &&
+                    severe_summary.arrival_t10 !== severe_summary.arrival_t90
+                      ? ` [onset ${severe_summary.arrival_t10}–${severe_summary.arrival_t90}]`
+                      : ''
+                  } – ${severe_summary.end_window ?? 'TBD'}`
                 : severe_summary.spc_category && !['NONE', 'TSTM'].includes(severe_summary.spc_category.toUpperCase())
                 ? ' · Official NWS SPC outlook active nearby — check the Severe tab for full statewide timing.'
                 : ' · No severe storm window expected in the next 24 hours.'}

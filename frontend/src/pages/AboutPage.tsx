@@ -170,15 +170,15 @@ export function AboutPage({
           </p>
           <ul className="list-disc pl-5 space-y-1.5 text-xs sm:text-sm">
             <li>
-              <strong>Built for All 3,605 Arkansas Towns:</strong> Blends 10 major U.S., European, Canadian &amp; U.K.
-              weather models down to a 2–3 km grid so every hometown—and any spot you tap on the map—gets local
-              temperatures, rain, snow, and ice guidance adjusted for Arkansas hills, valleys, and cold hollows.
+              <strong>Built for All 3,605 Arkansas Towns:</strong> Blends 10 major U.S., European, German (DWD), Canadian (ECCC) &amp; U.K.
+              weather models plus a <strong>243-member 5-center Grand Ensemble</strong> down to a 2–3 km grid so every hometown—and any spot you tap on the map—gets local
+              temperatures, calibrated point rainfall exceedance odds (CSGD), snow/ice guidance, physics-solved elevated bridge-deck vs. highway roadbed pavement temperatures (METRo), and early/most-likely/late arrival windows adjusted for Arkansas hills, valleys, and cold hollows.
             </li>
             <li>
               <strong>5-Minute Live Stations &amp; High-Detail Radar:</strong> Checks 160+ live Arkansas airport,
               highway &amp; quality-controlled citizen weather stations every 5 minutes, paired with live NEXRAD dual-pol
-              radar (including automated Tornado Debris &amp; lightning-jump tracking), 2-hour AI Future Radar, GOES-19
-              satellite, wildfire heat spots, 1 km flash-flood hydrology, and official river flood gauges.
+              radar (including automated Tornado Debris, QVP melting-layer bright-band descent, -10°C wet-bulb 3D ZDR columns &amp; lightning-jump tracking), 2-hour AI Future Radar with LINDA-P storm exceedance probabilities, GOES-19
+              satellite with pre-radar convective initiation (CI), wildfire heat spots, 1 km flash-flood hydrology, and official river flood gauges.
             </li>
             <li>
               <strong>Severe, Long-Range &amp; Night Sky Guides:</strong> Shows Heeler&apos;s independent severe weather
@@ -259,15 +259,16 @@ export function AboutPage({
             <div className="mt-3 space-y-4">
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 text-xs text-slate-600 dark:text-slate-300 space-y-2 leading-relaxed">
                 <p>
-                  <strong>10-Model Physics &amp; Dual-AI + Direct Zero-Quota Open-Data Feeds:</strong> True 24-hour calendar-day NOAA NBM v5.1 2.5 km,
+                  <strong>10-Model Physics &amp; Dual-AI + Direct Zero-Quota 5-Center Open-Data Feeds:</strong> True 24-hour calendar-day NOAA NBM v5.1 2.5 km,
                   NOAA HRRR 3 km + 15-min sub-hourly (incl. exact 0–3 km &amp; 0–1 km shear, SHERBS3 &amp; HSLC MOSH), Operational NOAA RRFS v1 3 km CONUS (84h) &amp; 14-member time-lagged REFS v1 (60h via AWS S3),
                   ECMWF IFS 0.1° (~9 km) Open Data (925/850/700/500 hPa pressure-aware wet-bulb Birk warm-nose/ice-nucleation, exact 0–3 km shear, 700 hPa omega ascent, 850 hPa LLJ, 7–5 km lapse rates &amp; PWAT),
                   ECMWF AIFS v2 &amp; AIFS-ENS v2 (CRPS-trained AI ensemble), Operational NOAA AIGFS v1.1 &amp; EAGLE AIGEFS / HGEFS ensembles,
+                  Direct Zero-Quota DWD Open Data v1 (ICON Global 13 km + 40-member ICON-EPS 20 km) &amp; ECCC MSC Datamart (RDPS 10 km + GDPS 15 km + full 21-member GEPS),
                   Operational NOAA GEFS v12 Days 4–8 ensemble features, hindcast-debiased NOAA NMME seasonal multi-model ensemble,
-                  NOAA RTMA 2.5 km, 2-min NSSL MRMS 1 km severe + Dual-Pol Specific Attenuation PrecipRate + 1 km NSSL FLASH hydrology, and 2-min NOAA/CIMSS ProbSevere v3 —
-                  decoded in parallel into native 128×128 statewide Arkansas rasters plus 182–203 member 4-center ensembles, UK Met Office IMPROVER
-                  seamless 0–2 hr radar-to-NWP blending, live U.S. Public-Domain NOAA PSL Convective ROMI MJO, CPC 50 hPa QBO, NCEI ERSSTv5 PDO, EP/CP ENSO Diversity, North American Weather Regimes (NAWR), Official CPC Weeks 3–4 &amp; 30-year ERA5-standardized 10/100/150 hPa stratospheric SSW coupling,
-                  NOAA SOLAR-1 (SWFO-L1) propagated solar wind, physical Liljegren outdoor WBGT + Excess Heat Factor (EHF), Srock Hot-Dry-Windy (HDW) wildfire &amp; 3-Tier Flash Drought indices, Dual-Pol TDS + Schultz 2σ GLM Lightning Jump detection, 1 km
+                  NOAA RTMA &amp; URMA 2.5 km (with 2DVar uncertainty &amp; 1 km MRMS Gauge-Corrected QPE Pass2 spatial verification), 2-min NSSL MRMS 1 km severe + Dual-Pol Specific Attenuation PrecipRate + 1 km NSSL FLASH hydrology, and 2-min NOAA/CIMSS ProbSevere v3 —
+                  decoded in parallel into native 128×128 statewide Arkansas rasters plus a <strong>243-member 5-center Grand Ensemble</strong> (with 100% of Open-Meteo, NWS, MET Norway, IEM, Node 2 &amp; Cloudflare Edge backups preserved), UK Met Office IMPROVER
+                  seamless 0–2 hr radar-to-NWP blending, 1D Crank–Nicolson METRo elevated concrete bridge-deck vs. highway roadbed heat-balance physics, multi-model [t10, t50, t90] arrival-time quantiles, live U.S. Public-Domain NOAA PSL Convective ROMI MJO, CPC 50 hPa QBO, NCEI ERSSTv5 PDO, EP/CP ENSO Diversity, North American Weather Regimes (NAWR), Official CPC Weeks 3–4 &amp; 30-year ERA5-standardized 10/100/150 hPa stratospheric SSW coupling,
+                  NOAA SOLAR-1 (SWFO-L1) propagated solar wind, physical Liljegren outdoor WBGT + Excess Heat Factor (EHF), Srock Hot-Dry-Windy (HDW) wildfire &amp; 3-Tier Flash Drought indices, WSR-88D Dual-Pol QVP bright-band descent + TDS + Schultz 2σ GLM Lightning Jump detection, 1 km
                   USGS DEM/PCAPS cold-pool downscaling, MET Norway titanlib SCT + CrowdQC+ station QC, and front-aware Kalman bias persistence.
                 </p>
                 {data && data.active_models.length > 0 && (
@@ -279,46 +280,46 @@ export function AboutPage({
               <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-3`}>
                 <div className="rounded-xl border border-cyan-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
                   <div className="text-[11px] font-bold uppercase tracking-wide text-cyan-600 dark:text-cyan-400">
-                    Phase 1 · Hybrid Multi-Horizon ML-MOS v7 (20-Yr Winter Ice + Modern 28-St + Conformal PID)
+                    Phase 1 · Hybrid Multi-Horizon ML-MOS v8 + CSGD + METRo Pavement Physics
                   </div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                    Quantile p10/p50/p90, Hourly &amp; 20-Winter Ice/Snow Calibration
+                    Quantile p10/p50/p90, CSGD Point Rainfall Odds, Radiative-Inversion Lows &amp; 1D Bridge Physics
                   </p>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                    Scientifically matched multi-horizon training: modern 4-year (2022–2026) 0.1°C precision ASOS &amp; 28-airport Arkansas METARs + 1 km USGS DEM Cold-Drainage topography (zero NWP drift) paired with 20 full Arkansas winters (2006–2026, 8,542 verified ASOS ice/snow obs) for freezing-rain vs. snow classification, 4-season Mondrian Scaled CQR-r conformal intervals, and live online Conformal PID / AgACI. Beats NBM / raw baselines across daily High (2.47→2.29°F, 81.9% 80%-band coverage, 7.50°F width, Winkler 10.47, ≥92°F heat 3.95→2.82°F), daily Low (3.58→2.88°F, 80.0% DJF winter coverage, ≤28°F hard freeze 2.81→2.45°F), hourly Temp (2.40→2.19°F), Peak Gusts (4.04→2.80 mph), and Winter Frozen/Ice Brier (0.019 / 0.069, −17% ice error).
+                    Scientifically matched multi-horizon training across modern 4-year (2022–2026) 0.1°C precision ASOS &amp; 28-airport Arkansas METARs + 1 km USGS DEM Cold-Drainage topography + 20 full Arkansas winters (2006–2026, 8,542 verified ASOS ice/snow obs), upgraded in v8 with Censored Shifted Gamma Distributions (CSGD; Scheuerer &amp; Hamill 2015 + ecPoint convective-spread conditioning: untouched ≥0.01&quot; Wet Brier 0.0929→0.0914 [+1.65% BSS], ≥0.50&quot; Brier −15.0%, CRPS 0.0671&quot;), valley radiative-inversion Daily Low refinement (untouched Low MAE 2.965→2.910°F), 4-season Mondrian Scaled CQR-r + Conformal PID, and implicit Crank–Nicolson 1D METRo multi-layer heat-balance solving for elevated concrete bridge decks vs. highway asphalt roadbeds.
                   </p>
                 </div>
                 <div className="rounded-xl border border-emerald-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
                   <div className="text-[11px] font-bold uppercase tracking-wide text-emerald-600 dark:text-emerald-400">
-                    Phase 2 · 3D Neural Terrain Kriging
+                    Phase 2 · 3D Neural Terrain Kriging + 16,384-Pixel URMA/MRMS Verification
                   </div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
                     Arkansas Microclimate Spatial Model
                   </p>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                    PyTorch atmospheric-regime hyper-network compiled to &lt;25 µs pure Rust across 487,433 3-year Arkansas station-hours. Adapts 3D wind/elevation/hollow covariance live — beating both raw IDW (2.09→1.92°F) and IDW+Topo on 8 completely unseen Arkansas stations.
+                    PyTorch atmospheric-regime hyper-network compiled to &lt;25 µs pure Rust across 487,433 3-year Arkansas station-hours. Adapts 3D wind/elevation/hollow covariance live — beating both raw IDW (2.09→1.92°F) and IDW+Topo (radiative-inversion holdout 2.512→2.503°F) across 8 completely unseen Arkansas stations, continuously scored across all 16,384 statewide 2.5 km NOAA URMA &amp; 1 km MRMS Pass2 pixels.
                   </p>
                 </div>
                 <div className="rounded-xl border border-violet-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
                   <div className="text-[11px] font-bold uppercase tracking-wide text-violet-600 dark:text-violet-400">
-                    Phase 3 v4 · 3-Model Multi-Season AI Future Radar (+2 hr) + Dual-Pol QPF
+                    Phase 3 v4 + LINDA-P + GOES-19 Pre-Radar CI · 0–2 Hr Storm Nowcaster
                   </div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                    Multi-Sensor NEXRAD + GOES-19 + Dual-Pol MRMS PrecipRate Nowcaster
+                    Multi-Sensor NEXRAD + Pre-Radar CI + LINDA-P Anisotropic Exceedance + QVP Melting Layer
                   </p>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                    3-member diverse semi-Lagrangian flow + GOES-19 IR/GLM residual fusion ensemble trained on 90 curated multi-season 2023–2026 Arkansas tornado, supercell, flash-flood &amp; winter storm days (5,025 training sequences; 1 km MRMS + GOES-16/19 Band 13 IR + GLM Lightning + DEM), paired with live hail-immune Dual-Pol MRMS Specific Attenuation PrecipRate advection/calibration for 0–2 hr rainfall totals (~220 ms neural inference on CPU; unseen CSI≥20 0.6506, CSI≥35 0.3251, CSI≥45 0.1090, FSS@35 62.0%, CI Recall 33.6%, 9.06 dBZ Wet MAE).
+                    3-member semi-Lagrangian + GOES-19 IR/GLM residual fusion ensemble trained on 90 Arkansas storm days, upgraded with a 12-feature calibrated GOES-19 Pre-Radar Convective Initiation model (13.7M pre-radar cumulus tiles; unseen storm-birth AUC 0.531→0.781, PR-AUC 4.68×), LINDA-P flow-aligned anisotropic storm probabilities (unseen ≥35 dBZ BSS +32.0% / AUC 0.955; ≥45 dBZ BSS +47.2% / AUC 0.949), WSR-88D 360° QVP melting-layer bright-band descent tracking, and hail-immune Dual-Pol MRMS Specific Attenuation QPF.
                   </p>
                 </div>
                 <div className="rounded-xl border border-rose-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
                   <div className="text-[11px] font-bold uppercase tracking-wide text-rose-600 dark:text-rose-400">
-                    Arkansas Severe ML v5 (5-Yr HRRR v4 + MRMS) &amp; 26-Year GEFS v12 Days 4–8 ML
+                    Arkansas Severe ML v6 (5-Yr HRRR v4 + MRMS + QLCS/DCAPE + REFS) &amp; 26-Year GEFS Days 4–8 ML
                   </div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                    Zero-Lat/Lon 25-Mile Severe Probabilities + 26-Year Frozen-Physics GEFS Days 4–8 + Heeler Sig
+                    Zero-Lat/Lon 25-Mile Severe Probabilities + QLCS/Downdraft Physics + 26-Year GEFS Days 4–8 + Heeler Sig
                   </p>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                    Trained across the full 5-year HRRR v4 era (78,518 station-days, 2021–2025) of 5-window diurnal + nocturnal 06Z/09Z HRRR 3 km environments against official NOAA SPC WCM reports + AWS S3 MRMS 24h MESH (≥32/50.8 mm) &amp; convective-gated 0–2 km RotationTrack with raw coordinates removed and head-by-head unseen-2025 gating (Tornado AUC 0.973, Wind 0.915 [rural 0.916], Hail 0.923 [BSS +0.125], Combined 0.923 [BSS +0.217], EF2+ Sig Tornado 0.988 [rural 0.985], ≥75 mph Sig Wind 0.945, ≥2&quot; Sig Hail 0.953 [BSS +0.064], Mesocyclone 0.922 [BSS +0.187]) — paired with our 26-Year Frozen-Physics GEFS v12 Days 4–8 ML (2000–2025 Reforecast + Operational, 442,255 train rows, ≥1.00&quot; SPC hail; unseen 2025 AUC 0.862 / LSR 0.880 / Rural 0.866 / BSS +0.149: Day 4 +0.183 → Day 7 +0.114), exact 0–3 km SHERBS3 + MOSH forcing, 2-min ProbSevere v3, 3 km REFS, and March 2026 SPC CIG1–3.
+                    Trained across 78,518 5-window diurnal + nocturnal 06Z/09Z HRRR v4 Arkansas station-days (2021–2025) against NOAA SPC WCM reports + MRMS 24h MESH &amp; 0–2 km RotationTrack, upgraded in v6 with physical downdraft DCAPE, QLCS rear-inflow-jet shear-balance, and HSLC SHERBS3 predictors plus live 3 km 14-member NOAA REFS storm-scale fusion (unseen 2025: Tornado AUC 0.973, EF2+ Sig Tornado 0.988 [BSS +0.065], Wind 0.919 [BSS +0.141], ≥75 mph Sig Wind 0.945, Hail 0.925 [BSS +0.126], ≥2&quot; Sig Hail 0.953, Combined 0.924 [BSS +0.218]) — paired with our 26-Year GEFS v12 Days 4–8 ML (unseen 2025 AUC 0.862 / LSR 0.880 / BSS +0.149).
                   </p>
                 </div>
                 <div className="rounded-xl border border-amber-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
@@ -679,6 +680,66 @@ export function AboutPage({
               <span className="font-mono">AR_ASOS</span> + 1 km MRMS observations publish, head-to-head MAE, ±3°F hit
               rate, Brier scores, and hierarchical per-station Empirical Bayes skill weights populate automatically here.
             </p>
+          </div>
+        )}
+
+        {/* Statewide 16,384-Pixel (128x128) NOAA URMA 2.5 km + 1 km MRMS Pass2 Spatial Verification */}
+        {ver?.spatial_urma_mrms && ver.spatial_urma_mrms.verified_days > 0 ? (
+          <div className="mt-5 pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                  Statewide 16,384-Pixel Spatial Verification (2.5 km NOAA URMA &amp; 1 km MRMS Pass2)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Every rural hollow, ridge, and town across {ver.spatial_urma_mrms.grid_resolution} ({ver.spatial_urma_mrms.verified_days} days · {ver.spatial_urma_mrms.total_pixel_samples.toLocaleString()} pixel checks
+                  {ver.spatial_urma_mrms.latest_verified_date ? ` · Latest ${ver.spatial_urma_mrms.latest_verified_date}` : ''})
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                <span className="px-2.5 py-1 rounded-lg bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30 font-bold">
+                  Statewide MAE: {fmtDeg(ver.spatial_urma_mrms.statewide_combined_mae_f)}
+                </span>
+                {ver.spatial_urma_mrms.statewide_fss_010_25km != null && (
+                  <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 font-bold">
+                    25 km FSS ≥0.10&quot;: {(ver.spatial_urma_mrms.statewide_fss_010_25km * 100).toFixed(1)}%
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-2 sm:grid-cols-4'} gap-2 text-xs`}>
+              {ver.spatial_urma_mrms.regions.map((rg) => (
+                <div
+                  key={rg.region}
+                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 px-3 py-2 space-y-0.5"
+                >
+                  <div className="font-bold text-slate-900 dark:text-white truncate" title={rg.region}>
+                    {rg.region}
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                    MAE: <strong>{fmtDeg(rg.combined_mae_f)}</strong> ({fmtDeg(rg.tmax_mae_f)} / {fmtDeg(rg.tmin_mae_f)})
+                  </div>
+                  <div className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                    {rg.qpe_mae_in != null ? `QPE MAE ${rg.qpe_mae_in.toFixed(2)}"` : `${rg.pixel_count.toLocaleString()} px`}
+                    {rg.fss_010_25km != null ? ` · FSS ${(rg.fss_010_25km * 100).toFixed(0)}%` : ''}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="mt-5 pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div>
+              <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                Statewide 16,384-Pixel Spatial Verification (2.5 km NOAA URMA &amp; 1 km MRMS Pass2)
+              </h3>
+              <p className="text-slate-500 dark:text-slate-400">
+                Lead-locking daily 128×128 Arkansas forecast rasters for automated 24-hour scoring against NOAA URMA 2.5 km &amp; 1 km Gauge-Corrected MRMS Pass2 QPE across all 6 Arkansas physiographic provinces.
+              </p>
+            </div>
+            <span className="px-2.5 py-1 rounded-lg bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30 font-mono text-[11px] font-semibold">
+              128×128 Grid Active · Locking Day 1–2 Rasters
+            </span>
           </div>
         )}
       </section>
