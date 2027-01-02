@@ -336,7 +336,7 @@ const RADAR_PRODUCTS_GUIDE = [
       'A sudden surge in 3D ZDR Column Depth above 2.5–3.5 km often warns of incoming large hail or strengthening tornado potential 10–25 minutes before it reaches the ground.',
   },
   {
-    name: 'Hail-Immune Rain Rate R(A)',
+    name: 'Hybrid Dual-Pol Rain Rate R(A) / R(KDP)',
     badge: 'in/hr',
     dotColor: '#22c55e',
     swatches: [
@@ -348,14 +348,14 @@ const RADAR_PRODUCTS_GUIDE = [
       { hex: '#d946ef', label: '5.0+' },
     ],
     whatItShows:
-      'Instantaneous rainfall rate (inches per hour) derived from Dual-Pol Specific Attenuation R(A) rather than reflectivity alone.',
+      'Instantaneous rainfall rate (inches per hour) derived from a hybrid Dual-Pol Specific Attenuation R(A) and Specific Differential Phase R(KDP) retrieval rather than reflectivity alone.',
     howToRead: [
       '0.1–0.5 in/hr (Blue/Green): Steady light-to-moderate rainfall.',
       '1.3–2.3 in/hr (Yellow/Orange): Heavy rain capable of street flooding and creek rises.',
       '3.5–5.0+ in/hr (Red/Magenta): Extreme flash-flood rainfall rate.',
     ],
     watchFor:
-      'Unlike classic reflectivity rain estimates that blow up into false 10+ in/hr peaks inside giant hail cores, Dual-Pol R(A) stays accurate in hailstorms and behind partial Ozark/Ouachita beam blockage.',
+      'Specific Attenuation R(A) reduces sensitivity to radar calibration offset and partial Ozark/Ouachita beam blockage in pure liquid rain below the melting layer, while automatic transition to R(KDP) in high-reflectivity cores (≥50 dBZ) reduces hail-contamination spikes.',
   },
   {
     name: 'Spectrum Width (SW)',
@@ -752,10 +752,10 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'Peer-reviewed non-homogeneous statistical rainfall distribution (Scheuerer & Hamill 2015 MWR + ecPoint convective-spread conditioning, Hewson & Pillosu 2021) resolving sub-grid thunderstorm downpours missed by grid-box averages into calibrated point probabilities for ≥0.01", ≥0.10", ≥0.25", ≥0.50", ≥1.00", and ≥2.00" plus p50/p90 totals.',
   },
   {
-    term: 'METRo 1D Bridge-Deck & Roadbed Pavement Physics',
+    term: 'METRo 1D Modeled Bridge-Deck & Roadbed Temperatures',
     tag: 'Winter',
     definition:
-      'Implicit Crank–Nicolson 1D multi-layer heat-conduction solver (Crevier & Delage 2001 JAM) computing separate hourly surface temperatures for elevated AASHTO concrete bridge decks (cooled by air & radiation on both top and bottom faces) versus highway asphalt/aggregate/subgrade roadbeds coupled to seasonal Arkansas deep-soil warmth — physically predicting "Bridge Freezes Before Road" icing hours ahead of roadway freezing.',
+      'Implicit Crank–Nicolson 1D multi-layer heat-conduction model (Crevier & Delage 2001 JAM) estimating hourly surface temperatures for elevated AASHTO concrete bridge decks (cooled by air & radiation on both top and bottom faces) versus highway asphalt/aggregate/subgrade roadbeds coupled to seasonal deep-soil warmth. Note: these are theoretical 1D heat-balance estimates driven by forecast meteorology, not direct in-pavement RWIS sensor readings.',
   },
   {
     term: 'GOES-19 Pre-Radar Convective Initiation & LINDA-P Nowcasting',
@@ -899,7 +899,7 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'Ensemble Forecast',
     tag: 'Forecast',
     definition:
-      'Running multiple physics/AI models or hundreds of slightly varied simulations (like our 243-member 5-center Grand Ensemble across NOAA, ECMWF, German DWD, Canadian ECCC, and UK Met Office) to show realistic temperature ranges, forecast confidence, and high-end rainfall or snow scenarios.',
+      'Running multiple physics/AI models or hundreds of slightly varied simulations (such as our 211 sampled ensemble trajectories from a 243-member 5-center operational pool on Days 0–7 across NOAA, ECMWF, German DWD, Canadian ECCC, and UK Met Office, and 203 members across 4 centers on Days 8–14) to show realistic temperature ranges, forecast confidence, and high-end rainfall or snow scenarios.',
   },
   {
     term: 'ENSO / ONI (El Niño & La Niña)',
@@ -1037,7 +1037,7 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'Long-Range Confidence (High / Medium / Low)',
     tag: 'Forecast',
     definition:
-      'Plain-English translation of how tightly our 243 global forecast runs across 5 centers agree 6–14 days out: High Confidence (±2–4°F temperature spread), Medium Confidence (±5–7°F), and Low Confidence (±8°F+ — expect daily refinements).',
+      'Plain-English translation of how tightly our 203–211 global ensemble runs across 4–5 centers agree 6–14 days out: High Confidence (±2–4°F temperature spread), Medium Confidence (±5–7°F), and Low Confidence (±8°F+ — expect daily refinements).',
   },
   {
     term: 'MAE (Mean Absolute Error)',
@@ -1091,7 +1091,7 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'NOAA CPC (Climate Prediction Center)',
     tag: 'Forecast',
     definition:
-      'The official NOAA division issuing 6–10 Day, 8–14 Day, 1-Month, and 3-Month U.S. temperature and precipitation probability outlooks (odds of warmer/cooler or wetter/drier than typical), displayed alongside Heeler’s 243-run 5-center ensemble.',
+      'The official NOAA division issuing 6–10 Day, 8–14 Day, 1-Month, and 3-Month U.S. temperature and precipitation probability outlooks (odds of warmer/cooler or wetter/drier than typical), displayed alongside Heeler’s 203–211-member multi-center ensemble.',
   },
   {
     term: 'NOAA NBM v5.1 (National Blend of Models)',
@@ -1463,7 +1463,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
               The atmosphere is chaotic — small differences in cloud cover, fronts, or storm timing can shift highs by
               several degrees or double local rainfall. Instead of a single overconfident number, Heeler blends{' '}
-              <strong>10 physics &amp; dual-AI models</strong> plus <strong>243 ensemble members across 5 global centers</strong> to show:
+              <strong>10 physics &amp; dual-AI models</strong> plus <strong>211 sampled ensemble members across 5 global centers (243-member pool)</strong> to show:
             </p>
             <ul className="text-xs space-y-1 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
               <li>
@@ -1917,12 +1917,12 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
 
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              2. 243-Member 5-Center Spread Bars, NOAA-Matched Horizons &amp; Key System Day
+              2. Multi-Center Ensemble Spread Bars (203–211 Sampled Runs), NOAA-Matched Horizons &amp; Key System Day
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
               Switch between <strong>6–10 Days</strong> and <strong>8–14 Days</strong> — matching Official NOAA CPC&apos;s standard windows — to compare{' '}
-              <strong>243 ensemble members across 5 independent centers</strong>{' '}
-              (51 ECMWF IFS + 51 ECMWF AIFS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 40 German DWD ICON-EPS + 21 Canadian ECCC GEPS + 18 UKMO ENS):
+              <strong>203 to 211 sampled ensemble members across 4–5 independent centers</strong>{' '}
+              (51 ECMWF IFS + 51 ECMWF AIFS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 21 Canadian ECCC GEPS + 18 UKMO ENS through Day 14, plus 8 stratified members sampled from German DWD&apos;s 40-member ICON-EPS pool on Days 6–7):
             </p>
             <ul className="text-xs space-y-1.5 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
               <li>
@@ -2028,7 +2028,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             How to Use AI Future Radar (+2 hr) &amp; Our Custom Arkansas AI Suite
           </h3>
           <p className="text-xs text-[#6d665b] dark:text-[#98938a] mt-1 leading-relaxed">
-            In addition to blending 10 global/storm-scale models and 243 ensemble members across 5 global centers, Heeler Weather Network
+            In addition to blending 10 global/storm-scale models and 211 sampled ensemble trajectories (243-member 5-center pool on Days 0–7; 203 members on Days 8–14), Heeler Weather Network
             trains and runs <strong>custom Arkansas-specific AI weather models, 1D pavement physics solvers, and dual self-hosted meteorologist LLMs</strong>{' '}
             verified strictly on unseen Arkansas storms, weather stations, 16,384 statewide URMA/MRMS pixels, and 7 bordering WFO forecast archives:
           </p>

@@ -1,6 +1,7 @@
 use crate::cache::CacheStore;
 use crate::config::{find_location, LocationSpec};
 use crate::models::{HourlyForecast, PrecipPoint, SeverePoint};
+#[allow(unused_imports)]
 use crate::services::ensemble::{
     central_utc_offset_hours, combine_daily_temp_shift, compute_dewpoint_f,
     open_meteo_in_cooldown, prior_low_model_weight, prior_model_weight,
@@ -170,15 +171,16 @@ async fn log_head_to_head_forecasts(
     let dem_dir = ml_mos.map(|m| m.data_dir()).unwrap_or("data");
     archive_lead_locked_forecast_rasters(dem_dir);
 
-    // 1. Single lightweight batch Open-Meteo call for all 32 AR hubs at exact 0.25° snapped coords (1-to-1 with ensemble.rs!)
+    // 1. Single lightweight batch Open-Meteo call for all 32 AR hubs at exact airport ASOS/AWOS coordinates
+    //    (0 extra API quota vs snapped coordinates, eliminating off-airport ridge/valley snapping handicap on high-res NWP!)
     let lats = hubs
         .iter()
-        .map(|l| format!("{:.3}", snap_model_coord(l.lat)))
+        .map(|l| format!("{:.4}", l.lat))
         .collect::<Vec<_>>()
         .join(",");
     let lons = hubs
         .iter()
-        .map(|l| format!("{:.3}", snap_model_coord(l.lon)))
+        .map(|l| format!("{:.4}", l.lon))
         .collect::<Vec<_>>()
         .join(",");
     let models_param = ENSEMBLE_MODELS.join(",");
@@ -578,8 +580,10 @@ async fn log_head_to_head_forecasts(
                             } else {
                                 (regime_hi_raw, regime_lo_raw)
                             };
-                            let glat = snap_model_coord(loc.lat);
-                            let glon = snap_model_coord(loc.lon);
+                            // Open-Meteo batch above is queried at exact `(loc.lat, loc.lon)`, so its 90 m DEM
+                            // already matches exact airport elevation (`glat = loc.lat`, `glon = loc.lon` -> zero double elevation shift).
+                            let glat = loc.lat;
+                            let glon = loc.lon;
                             let grid_topo_opt = crate::services::topo::lookup_point_topo(dem_dir, glat, glon);
                             let loc_topo_opt = crate::services::topo::lookup_point_topo(dem_dir, loc.lat, loc.lon);
                             let day_month = chrono::Datelike::month(&target_nd);
@@ -766,6 +770,26 @@ async fn log_head_to_head_forecasts(
                         nbm_d.pop12_max_pct as f64,
                         nbm_d.qpf_in,
                     );
+                    if nbm_d.tmax_p10_f.is_some()
+                        || nbm_d.tmax_p90_f.is_some()
+                        || nbm_d.tmin_p10_f.is_some()
+                        || nbm_d.tmin_p90_f.is_some()
+                    {
+                        cache.record_verification_intervals_and_meta(
+                            &loc.asos_station,
+                            &target_date,
+                            d_idx as i32,
+                            "noaa_nbm_s3",
+                            nbm_d.tmax_p10_f,
+                            nbm_d.tmax_p90_f,
+                            nbm_d.tmin_p10_f,
+                            nbm_d.tmin_p90_f,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
                     logged += 1;
                 }
             }
@@ -791,12 +815,12 @@ async fn log_head_to_head_forecasts(
         }
     }
 
-    // 2. Log Official NWS Day 1..3 forecasts for our 10 primary regional Arkansas ASOS anchors (head-to-head baseline!)
-    let nws_hubs: Vec<LocationSpec> = NWS_BASELINE_HUB_IDS
-        .iter()
-        .map(|id| find_location(Some(id)))
-        .collect();
-    for loc in &nws_hubs {
+    // 2. Log Official NWS Day 1..3 24-hour calendar-day forecasts across ALL 32 tracked Arkansas ASOS/AWOS hubs
+    //    (with polite 120 ms spacing and 7-day /points caching -> ~0.18 req/min average on api.weather.gov)
+    for (idx, loc) in hubs.iter().enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        }
         if let Some(nws_days) = fetch_nws_daily_benchmark(client, cache, user_agent, loc).await {
             for d_idx in 1..=3i64 {
                 let target_date = (today_central + ChronoDuration::days(d_idx))
@@ -829,7 +853,9 @@ async fn log_head_to_head_forecasts(
     logged
 }
 
-/// Fetches official NWS daily High, Low, and PoP per YYYY-MM-DD from api.weather.gov (caching the /points URL for 7 days).
+/// Fetches official NWS 24-hour Central Time calendar-day `[00:00–23:59 CT]` High, Low, and PoP per `YYYY-MM-DD`
+/// from `api.weather.gov` by combining `/properties/forecast` (12-hour synoptic extrema) with `/properties/forecastHourly`
+/// (hourly 2 m trajectory & 6-hour block PoP union with rho=0.55), matching IEM `AR_ASOS` daily `max_tmpf`/`min_tmpf` 1-to-1.
 async fn fetch_nws_daily_benchmark(
     client: &Client,
     cache: &CacheStore,
@@ -839,9 +865,9 @@ async fn fetch_nws_daily_benchmark(
     if crate::services::rate_limit::is_cooling_down("nws") {
         return None;
     }
-    let pt_key = format!("nws_fcst_url:{}", loc.id);
-    let fcst_url = match cache.get_fresh::<String>(&pt_key) {
-        Some(u) => u,
+    let pt_key = format!("nws_fcst_urls:v2:{}", loc.id);
+    let (fcst_url, hourly_url_opt): (String, Option<String>) = match cache.get_fresh::<(String, Option<String>)>(&pt_key) {
+        Some(pair) => pair,
         None => {
             let p_url = format!("https://api.weather.gov/points/{:.4},{:.4}", loc.lat, loc.lon);
             let raw_p = client
@@ -864,8 +890,14 @@ async fn fetch_nws_daily_benchmark(
                 .as_str()
                 .filter(|s| crate::services::nws::is_safe_nws_api_url(s))?
                 .to_string();
-            cache.set(&pt_key, &u, 86400 * 7);
-            u
+            let hu = pv
+                .pointer("/properties/forecastHourly")
+                .and_then(|v| v.as_str())
+                .filter(|s| crate::services::nws::is_safe_nws_api_url(s))
+                .map(|s| s.to_string());
+            let pair = (u, hu);
+            cache.set(&pt_key, &pair, 86400 * 7);
+            pair
         }
     };
 
@@ -886,7 +918,7 @@ async fn fetch_nws_daily_benchmark(
         .ok()?;
 
     let periods = fv.pointer("/properties/periods")?.as_array()?;
-    let mut by_date: HashMap<String, (Option<f64>, Option<f64>, f64)> = HashMap::new();
+    let mut by_date_12h: HashMap<String, (Option<f64>, Option<f64>, f64)> = HashMap::new();
 
     for p in periods {
         let Some(start) = p.get("startTime").and_then(|v| v.as_str()) else {
@@ -904,10 +936,6 @@ async fn fetch_nws_daily_benchmark(
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
 
-        // NWS nighttime periods ("Saturday Night", startTime 18:00 local) reach their minimum temp
-        // on the FOLLOWING calendar morning (Sunday ~6 AM), matching IEM AR_ASOS daily `min_tmpf`.
-        // Guard against already-in-progress evening "Tonight" periods and prevent later nighttime
-        // slices from overwriting an earlier/colder morning minimum!
         let target_date = if !is_day {
             let start_hr = start
                 .get(11..13)
@@ -924,7 +952,7 @@ async fn fetch_nws_daily_benchmark(
             date_str.to_string()
         };
 
-        let entry = by_date.entry(target_date).or_insert((None, None, 0.0));
+        let entry = by_date_12h.entry(target_date).or_insert((None, None, 0.0));
         if is_day {
             if entry.0.is_none() {
                 entry.0 = Some(temp);
@@ -937,9 +965,124 @@ async fn fetch_nws_daily_benchmark(
         }
     }
 
+    #[derive(Clone)]
+    struct HrDayAcc {
+        count: usize,
+        hr_max: f64,
+        hr_min: f64,
+        day_max: Option<f64>,
+        morn_min: Option<f64>,
+        block_pop: [Option<f64>; 4],
+    }
+    let mut by_date_hr: HashMap<String, HrDayAcc> = HashMap::new();
+
+    if let Some(ref hu) = hourly_url_opt {
+        if !crate::services::rate_limit::is_cooling_down("nws") {
+            if let Ok(raw_h) = client
+                .get(hu)
+                .header("User-Agent", user_agent)
+                .header("Accept", "application/geo+json")
+                .timeout(std::time::Duration::from_secs(12))
+                .send()
+                .await
+            {
+                if let Ok(ok_h) = crate::services::rate_limit::check_response("nws", raw_h, 300, 3600) {
+                    if let Ok(ok_h2) = ok_h.error_for_status() {
+                        if let Ok(hv) = ok_h2.json::<Value>().await {
+                            if let Some(h_periods) = hv.pointer("/properties/periods").and_then(|v| v.as_array()) {
+                                for hp in h_periods {
+                                    let Some(start) = hp.get("startTime").and_then(|v| v.as_str()) else {
+                                        continue;
+                                    };
+                                    let Some(date_str) = start.get(0..10) else {
+                                        continue;
+                                    };
+                                    let Some(hr) = start.get(11..13).and_then(|h| h.parse::<u32>().ok()) else {
+                                        continue;
+                                    };
+                                    let Some(temp) = hp.get("temperature").and_then(|v| v.as_f64()).filter(|t| t.is_finite()) else {
+                                        continue;
+                                    };
+                                    let pop_opt = hp
+                                        .pointer("/probabilityOfPrecipitation/value")
+                                        .and_then(|v| v.as_f64())
+                                        .filter(|p| p.is_finite() && *p >= 0.0)
+                                        .map(|p| p.clamp(0.0, 100.0));
+                                    let acc = by_date_hr.entry(date_str.to_string()).or_insert(HrDayAcc {
+                                        count: 0,
+                                        hr_max: f64::NEG_INFINITY,
+                                        hr_min: f64::INFINITY,
+                                        day_max: None,
+                                        morn_min: None,
+                                        block_pop: [None; 4],
+                                    });
+                                    acc.count += 1;
+                                    acc.hr_max = acc.hr_max.max(temp);
+                                    acc.hr_min = acc.hr_min.min(temp);
+                                    if (6..=18).contains(&hr) {
+                                        acc.day_max = Some(acc.day_max.map(|prev| prev.max(temp)).unwrap_or(temp));
+                                    }
+                                    if hr <= 9 {
+                                        acc.morn_min = Some(acc.morn_min.map(|prev| prev.min(temp)).unwrap_or(temp));
+                                    }
+                                    if let Some(p_val) = pop_opt {
+                                        let blk = ((hr / 6) as usize).min(3);
+                                        acc.block_pop[blk] = Some(acc.block_pop[blk].map(|prev| prev.max(p_val)).unwrap_or(p_val));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all_dates: std::collections::BTreeSet<String> = by_date_12h.keys().cloned().collect();
+    for k in by_date_hr.keys() {
+        all_dates.insert(k.clone());
+    }
+
     let mut out = HashMap::new();
-    for (date, (hi_o, lo_o, pop)) in by_date {
-        if let (Some(hi), Some(lo)) = (hi_o, lo_o) {
+    for date in all_dates {
+        let p12 = by_date_12h.get(&date).cloned();
+        if let Some(h) = by_date_hr.get(&date).filter(|h| h.count >= 20 && h.hr_max.is_finite() && h.hr_min.is_finite()) {
+            // True 24-hour `[00:00–23:59 CT]` calendar-day extrema:
+            // - Captures midnight warm-sector highs & 23:59 CT evening cold-front plunges (`h.hr_max` / `h.hr_min`).
+            // - Preserves genuine inter-hour afternoon peaks / sunrise dips from 12h period extrema ONLY when
+            //   consistent (within 2.5°F) with that same day's daytime/morning hourly curve (preventing previous-evening
+            //   warm-advection lows from contaminating the next calendar day!).
+            let mut hi = h.hr_max;
+            let mut lo = h.hr_min;
+            let mut pop12_max = 0.0_f64;
+            if let Some((hi_12_opt, lo_12_opt, p12_pop)) = p12 {
+                pop12_max = p12_pop;
+                if let (Some(h12), Some(dm)) = (hi_12_opt, h.day_max) {
+                    if (h12 - dm).abs() <= 2.5 {
+                        hi = hi.max(h12);
+                    }
+                }
+                if let (Some(l12), Some(mm)) = (lo_12_opt, h.morn_min) {
+                    if (mm - l12).abs() <= 2.5 {
+                        lo = lo.min(l12);
+                    }
+                }
+            }
+            let valid_blocks: Vec<f64> = h
+                .block_pop
+                .iter()
+                .filter_map(|b| b.map(|v| (v / 100.0).clamp(0.0, 1.0)))
+                .collect();
+            let pop24 = if valid_blocks.len() >= 2 {
+                let p_max = valid_blocks.iter().copied().fold(0.0_f64, f64::max);
+                let dry_prod = valid_blocks.iter().fold(1.0_f64, |acc, &pi| acc * (1.0 - pi));
+                let p_ind = 1.0 - dry_prod;
+                ((p_max + 0.45 * (p_ind - p_max)) * 100.0).max(pop12_max).clamp(0.0, 100.0)
+            } else {
+                pop12_max.clamp(0.0, 100.0)
+            };
+            out.insert(date, (hi, lo.min(hi), pop24));
+        } else if let Some((Some(hi), Some(lo), pop)) = p12 {
             out.insert(date, (hi, lo, pop));
         }
     }

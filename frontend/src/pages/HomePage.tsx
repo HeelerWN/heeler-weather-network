@@ -1181,7 +1181,7 @@ export function HomePage({
                 </p>
               )}
 
-              {/* Physics-Solved 1D METRo Bridge-Deck vs. Highway Roadbed Pavement Card */}
+              {/* Modeled 1D METRo Bridge-Deck vs. Highway Roadbed Pavement Card */}
               {data.road_weather &&
                 Boolean(data.road_weather.headline_status) &&
                 Number.isFinite(data.road_weather.min_bridge_temp_f) &&
@@ -1193,12 +1193,12 @@ export function HomePage({
                         ? 'border-fuchsia-500/45 bg-fuchsia-500/10 dark:bg-fuchsia-950/35 text-fuchsia-950 dark:text-fuchsia-100'
                         : 'border-sky-500/35 bg-sky-500/10 dark:bg-sky-950/30 text-sky-950 dark:text-sky-100'
                     }`}
-                    title="Solved via 1D Crank–Nicolson multi-layer heat conduction (Crevier & Delage 2001 METRo): 7-node elevated concrete bridge deck cooled from top & bottom vs. 9-node asphalt/aggregate/subgrade roadbed coupled to seasonal Arkansas soil warmth."
+                    title="Modeled 1D Crank–Nicolson multi-layer heat-conduction estimate (Crevier & Delage 2001 METRo): 7-node elevated concrete bridge deck vs. 9-node asphalt/aggregate/subgrade roadbed. Theoretical heat-balance model estimate (not a direct in-pavement sensor reading)."
                   >
                     <div className="flex flex-wrap items-center justify-between gap-1.5">
                       <span className="font-bold inline-flex items-center gap-1.5">
                         <CloudSnow className="w-3.5 h-3.5 shrink-0" />
-                        Bridge &amp; Roadway Pavement Physics
+                        Modeled Bridge &amp; Roadway Temps (1D METRo)
                       </span>
                       {data.road_weather.bridge_freezes_before_road &&
                         data.road_weather.min_bridge_temp_f <= 32.2 && (
@@ -1546,7 +1546,7 @@ export function HomePage({
                           ? 'text-sky-700 dark:text-sky-300'
                           : 'text-[#6d665b] dark:text-[#a6a095]'
                       }`}
-                      title={`METRo Bridge Deck: ${h.bridge_temp_f.toFixed(1)}°F · Roadbed: ${(h.road_temp_f ?? h.bridge_temp_f).toFixed(1)}°F${(h.bridge_ice_risk_pct ?? 0) > 0 ? ` · Bridge Ice Risk ${h.bridge_ice_risk_pct}%` : ''}`}
+                      title={`Modeled 1D METRo Bridge Deck: ${h.bridge_temp_f.toFixed(1)}°F · Roadbed: ${(h.road_temp_f ?? h.bridge_temp_f).toFixed(1)}°F${(h.bridge_ice_risk_pct ?? 0) > 0 ? ` · Bridge Ice Risk ${h.bridge_ice_risk_pct}%` : ''} (heat-balance estimate)`}
                     >
                       Bridge {Math.round(h.bridge_temp_f)}°F
                       {(h.bridge_ice_risk_pct ?? 0) >= 25 ? ` · Ice ${h.bridge_ice_risk_pct}%` : ''}
@@ -1782,7 +1782,7 @@ export function HomePage({
                                 ? 'text-fuchsia-600 dark:text-fuchsia-300'
                                 : 'text-sky-700 dark:text-sky-300'
                             }`}
-                            title={`METRo Bridge Deck Min: ${d.min_bridge_temp_f.toFixed(1)}°F · Highway Roadbed Min: ${(d.min_road_temp_f ?? d.min_bridge_temp_f).toFixed(1)}°F`}
+                            title={`Modeled 1D METRo Bridge Deck Min: ${d.min_bridge_temp_f.toFixed(1)}°F · Highway Roadbed Min: ${(d.min_road_temp_f ?? d.min_bridge_temp_f).toFixed(1)}°F (heat-balance estimate)`}
                           >
                             Bridge Min {d.min_bridge_temp_f.toFixed(0)}°F
                             {(d.bridge_ice_risk_pct ?? 0) >= 25 ? ` (${d.bridge_ice_risk_pct}% ice)` : ''}

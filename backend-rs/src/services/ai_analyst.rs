@@ -995,7 +995,7 @@ pub async fn synthesize_daily_briefing(
                 }
                 .unwrap_or("Freezing Fog Possible");
                 format!(
-                    "\n- VERIFIED FREEZING FOG HAZARD: {} ({}% peak chance{}; watch elevated bridges, overpasses, and river valleys for patchy rime glaze)",
+                    "\n- FREEZING FOG DIAGNOSTIC: {} ({}% peak chance{}; watch elevated bridges, overpasses, and river valleys for patchy rime glaze)",
                     lbl, peak_fz, vis_s
                 )
             } else {
@@ -1004,7 +1004,7 @@ pub async fn synthesize_daily_briefing(
         };
         let road_line = if let Some(rw) = ctx.road_weather.filter(|r| r.min_bridge_temp_f <= 35.0) {
             format!(
-                "\n- VERIFIED PAVEMENT & BRIDGE TEMPERATURES (METRo 1D Heat-Balance Solver): Bridge Deck Min {:.1}°F, Highway Roadbed Min {:.1}°F (Bridge Icing Risk {}%, Road Icing Risk {}% — {})",
+                "\n- MODELED PAVEMENT & BRIDGE TEMPERATURES (1D METRo Heat-Balance Estimate — Not Direct Pavement Sensor Obs): Bridge Deck Min {:.1}°F, Highway Roadbed Min {:.1}°F (Bridge Icing Risk {}%, Road Icing Risk {}% — {})",
                 rw.min_bridge_temp_f,
                 rw.min_road_temp_f,
                 rw.max_bridge_ice_risk_pct,
@@ -1029,7 +1029,7 @@ pub async fn synthesize_daily_briefing(
                 String::new()
             } else {
                 format!(
-                    "\n- VERIFIED ARRIVAL-TIME QUANTILE WINDOWS [t10–t50–t90]: {}",
+                    "\n- MULTI-MODEL ARRIVAL-TIME QUANTILE WINDOWS [t10–t50–t90]: {}",
                     parts.join(" | ")
                 )
             }
@@ -1051,7 +1051,7 @@ pub async fn synthesize_daily_briefing(
                 tiers.push(format!(">=2.00\" {}%", csgd.p_200_pct));
             }
             format!(
-                "\n- VERIFIED SUB-GRID RAINFALL ODDS (CSGD Calibrated Point Exceedance): {} (Median {:.2}\", 90th-pct localized {:.2}\")",
+                "\n- CALIBRATED SUB-GRID RAINFALL ODDS (CSGD Point Exceedance Model): {} (Median {:.2}\", 90th-pct localized {:.2}\")",
                 tiers.join(", "),
                 csgd.q50_in,
                 csgd.q90_in
@@ -1100,6 +1100,7 @@ STRICT GROUNDING RULES:
 - Match the current day and time ({local_time}, {daypart}): NEVER say "Good morning" during the afternoon/evening/overnight or "Good evening" in the morning.
 - Write strictly in English (never output non-English characters).
 - PLAIN-ENGLISH RULE: Always translate shorthand into plain Arkansas English — write 'Marginal Risk', 'Slight Risk', 'Enhanced Risk', 'Moderate Risk', 'High Risk', 'stronger-storm zone', and wind speeds in mph (NEVER output raw acronyms like MRGL/SLGT/ENH/MDT, 'Hatched', 'CIG1', 'UH >75', 'J/kg', 'SRH', 'dBZ', or 'kt').
+- SCIENTIFIC OBJECTIVITY & UNCERTAINTY RULE: Maintain a 100% neutral, factual meteorological tone. NEVER use self-promotional language or superlatives, and NEVER disparage NWS or any other forecast model. Distinguish modeled estimates (such as 1D METRo bridge/road surface estimates or CSGD quantiles) from physical station observations, and clearly note spread/uncertainty whenever confidence is below 75%.
 Respond ONLY as valid JSON with exactly these keys:
 {{
   "headline": "concise 6-12 word meteorological headline grounded in verified temperatures/conditions",
@@ -1342,6 +1343,7 @@ pub async fn synthesize_short_discussion(
              Write strictly in English (never output non-English characters) and translate technical shorthand into plain Arkansas English (NEVER output raw acronyms like MRGL/SLGT/ENH/MDT, CIG1, UH >75, J/kg, SRH, dBZ, or kt). \
              If most-likely precipitation is 0.00\" statewide, state clearly that dry conditions dominate with negligible rain, snow, or flood concerns, quoting the exact 0.00\" most-likely and worst-case figures. \
              If liquid rain, snow, sleet, freezing rain, or heavy flash-flood totals are listed, highlight the exact most-likely and worst-case inches and affected Arkansas cities clearly. \
+             SCIENTIFIC OBJECTIVITY RULE: Maintain a 100% neutral, factual meteorological tone; never use self-promotional language or disparage NWS/other models, and note spread between most-likely and high-end scenarios honestly. \
              Respond in 2-3 complete, concise, plain-English sentences ending cleanly with punctuation."
         )
     } else {
@@ -1355,6 +1357,7 @@ pub async fn synthesize_short_discussion(
              PLAIN-ENGLISH RULE: Always translate shorthand into plain Arkansas English — write 'Marginal Risk', 'Slight Risk', 'Enhanced Risk', 'Moderate Risk', 'High Risk', 'stronger-storm zone', and wind speeds in mph (NEVER output raw acronyms like MRGL/SLGT/ENH/MDT, 'Hatched', 'CIG1', 'UH >75', 'J/kg', 'SRH', 'dBZ', or 'kt'). \
              If precipitation/QPF is 0.00\" or severe probabilities are 0% AND Official SPC is NONE/TSTM, state clearly that conditions are quiet with NO severe threat (NEVER write 'LOW (0–1 out of 5)' when risk is 0% / NONE). \
              If Official NOAA SPC highlights a risk (Marginal through High or a stronger-storm intensity zone), mention it clearly alongside Heeler's independent ensemble. \
+             SCIENTIFIC OBJECTIVITY RULE: Maintain a 100% neutral, factual meteorological tone; never use self-promotional language or disparage NWS/other models, and state uncertainty clearly when model spread is wide. \
              Match the current day and time ({local_time_str}, {daypart_desc}) — NEVER use a mismatched greeting. \
              Respond in 2-3 complete, concise, plain-English sentences ending cleanly with punctuation."
         )
@@ -1488,6 +1491,10 @@ pub async fn synthesize_chat_briefing(
     if cfg.force_nws_failover {
         return Err(anyhow!("Forced NWS failover enabled"));
     }
+    let objective_system_prompt = format!(
+        "{system_prompt}\n\nSCIENTIFIC OBJECTIVITY & UNCERTAINTY RULE: Maintain a 100% neutral, factual meteorological tone. NEVER use self-promotional superlatives or disparage NWS or any other forecast source. Distinguish modeled estimates from observed station measurements, and clearly communicate ensemble spread or uncertainty when confidence is moderate or low."
+    );
+    let system_prompt = objective_system_prompt.as_str();
 
     let call_chat = |target_url: &str, model_name: &str, timeout_s: u64| {
         let endpoint = format!("{}/api/chat", target_url.trim_end_matches('/'));

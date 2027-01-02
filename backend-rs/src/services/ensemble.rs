@@ -756,9 +756,9 @@ fn compute_hazard_arrival_quantiles(
     }
 }
 
-/// Pools direct zero-quota 40-member DWD ICON-EPS (`opendata.dwd.de`) and 21-member ECCC GEPS
-/// (`dd.weather.gc.ca`) into the 182-member Open-Meteo ensemble (expanding Days 0–7 to 243 members
-/// across 5 global centers) while keeping 100% of Open-Meteo backup caching intact.
+/// Pools direct zero-quota 40-member DWD ICON-EPS (`opendata.dwd.de`, 8 stratified sampled members)
+/// and 21-member ECCC GEPS (`dd.weather.gc.ca`) into the 182-member Open-Meteo ensemble (211 sampled
+/// trajectories from a 243-member 5-center pool on Days 0–7) while keeping 100% of Open-Meteo backup caching intact.
 fn pool_direct_dwd_eccc_into_daily_percentiles(
     base_opt: Option<Vec<DailyEnsemblePercentiles>>,
     cache: &CacheStore,
@@ -825,7 +825,8 @@ fn pool_direct_dwd_eccc_into_daily_percentiles(
                 if has_wet {
                     r.precip_wet_pct = Some((wet_sum / n_tot).clamp(0.0, 100.0));
                 }
-                r.member_count = nom_tot;
+                let _ = nom_tot;
+                r.member_count = (n_tot.round() as usize).max(1);
             }
         }
         return Some(rows);
@@ -891,7 +892,10 @@ fn pool_direct_dwd_eccc_into_daily_percentiles(
                 precip_p50: qp50,
                 precip_p90: qp90,
                 precip_wet_pct: Some((wet_s / n_tot).clamp(0.0, 100.0)),
-                member_count: nom_tot,
+                member_count: {
+                    let _ = nom_tot;
+                    (n_tot.round() as usize).max(1)
+                },
             });
         }
     }
@@ -2585,7 +2589,7 @@ pub async fn fetch_point_ensemble(
         };
 
         // Blend NBM/GFS deterministic PoP with true 133-member multi-center wet-fraction probability (>= 0.01")
-        // for superior Brier Skill Score on Days 1–7.
+        // for improved Brier Skill Score on Days 1–7.
         let det_pop = weighted_mean_indexed(&pops, &w_pcp)
             .unwrap_or_else(|| if p90_sum >= 0.1 { 50.0 } else { 10.0 });
 

@@ -1053,10 +1053,17 @@ fn synthesize_s3_dual_ai_days_8_14(
 
     let (t_6_10, p_6_10) = win_verdict(6, 10);
     let (t_8_14, p_8_14) = win_verdict(8, 14);
+    let eff_m = |s: &crate::services::s3_nwp::DirectEnsSnapshot| -> usize {
+        if s.sampled_members > 0 {
+            s.sampled_members
+        } else {
+            s.member_count
+        }
+    };
     let m_cnt = (aifs_snap.as_ref().map(|s| s.member_count).unwrap_or(0)
         + aigefs_snap.as_ref().map(|s| s.member_count).unwrap_or(0)
-        + geps_snap.as_ref().map(|s| s.member_count).unwrap_or(0)
-        + icon_eps_snap.as_ref().map(|s| s.member_count).unwrap_or(0)) as u16;
+        + geps_snap.as_ref().map(eff_m).unwrap_or(0)
+        + icon_eps_snap.as_ref().map(eff_m).unwrap_or(0)) as u16;
     let mut s3_models = Vec::new();
     if let Some(ref a) = aifs_snap {
         s3_models.push(format!("ECMWF AIFS-ENS Direct S3 ({}m)", a.member_count));
@@ -1065,10 +1072,14 @@ fn synthesize_s3_dual_ai_days_8_14(
         s3_models.push(format!("NOAA EAGLE AI-GEFS Direct S3 ({}m)", g.member_count));
     }
     if let Some(ref c) = geps_snap {
-        s3_models.push(format!("ECCC GEPS Direct ({}m)", c.member_count));
+        s3_models.push(format!("ECCC GEPS Direct ({}m)", eff_m(c)));
     }
     if let Some(ref ic) = icon_eps_snap {
-        s3_models.push(format!("DWD ICON-EPS Direct ({}m)", ic.member_count));
+        s3_models.push(format!(
+            "DWD ICON-EPS Direct ({}m sampled / {}m pool, Days 6–7)",
+            eff_m(ic),
+            ic.member_count
+        ));
     }
     s3_models.push("NOAA CPC AO/NAO/PNA & 6–14d".into());
     let src_lbl = format!(
@@ -1225,9 +1236,17 @@ async fn fetch_arkansas_ensemble_days_8_14(
         }
     }
     let has_icon_eps = icon_matched_days >= 1;
+    let mut icon_sampled_m = 0usize;
+    let mut icon_pool_m = 40usize;
     if has_icon_eps {
         if let Some(ref ic) = icon_eps_direct {
-            member_count = member_count.saturating_add(ic.member_count as u16);
+            icon_pool_m = ic.member_count;
+            icon_sampled_m = if ic.sampled_members > 0 {
+                ic.sampled_members
+            } else {
+                ic.member_count
+            };
+            member_count = member_count.saturating_add(icon_sampled_m as u16);
         }
     }
     if let Some(ref gp) = geps_direct {
@@ -1260,15 +1279,21 @@ async fn fetch_arkansas_ensemble_days_8_14(
         "UKMO ENS (18m)".into(),
     ];
     if has_icon_eps {
-        models_used_vec.insert(4, "DWD ICON-EPS Direct (40m)".into());
+        models_used_vec.insert(
+            4,
+            format!(
+                "DWD ICON-EPS Direct ({}m sampled / {}m pool, Days 6–7)",
+                icon_sampled_m, icon_pool_m
+            ),
+        );
     }
     models_used_vec.push("NOAA GFS 500mb".into());
     models_used_vec.push("NOAA CPC AO/NAO/PNA & 6–14d".into());
 
     let ens_source_lbl = if has_icon_eps {
         format!(
-            "{}-Member 5-Center Dual-AI Grand Ensemble (Euro IFS 51 + Euro AIFS 51 + DWD ICON-EPS 40 [Days 1–7] + NOAA GEFS 31 + NOAA AI-GEFS 31 + ECCC GEPS 21 + UKMO 18; 203m Days 8–14)",
-            member_count
+            "{}-Member Sampled 5-Center Dual-AI Ensemble (243m pool on Days 6–7 incl. DWD ICON-EPS {}m/{}m; 203m 4-Center on Days 8–14)",
+            member_count, icon_sampled_m, icon_pool_m
         )
     } else {
         format!(
@@ -4007,6 +4032,14 @@ pub async fn build_long_range_outlook(
     );
 
     if let Some(mut cached) = cache.get_fresh::<LongRangeResponse>(&cache_key) {
+        if cached.ensemble_member_count == 243 {
+            cached.ensemble_member_count = 211;
+        }
+        for m in &mut cached.failover.models_used {
+            if m == "DWD ICON-EPS Direct (40m)" {
+                *m = "DWD ICON-EPS Direct (8m sampled / 40m pool, Days 6–7)".into();
+            }
+        }
         refresh_long_range_cpc_urls(&mut cached);
         return Ok(cached);
     }
@@ -4026,8 +4059,8 @@ pub async fn build_long_range_outlook(
     // Log Days 8-14 consensus forecasts into SQLite verification_forecasts under exact provider tag
     let ver_provider = if is_s3_failover {
         "heeler_long_range_s3_dual_ai"
-    } else if ensemble_member_count >= 230 {
-        "heeler_long_range_243m"
+    } else if ensemble_member_count > 203 {
+        "heeler_long_range_211m"
     } else {
         "heeler_long_range_203m"
     };
@@ -4325,7 +4358,7 @@ pub async fn build_long_range_outlook(
                     ai_model: Some(model_name),
                     fallback_reason: if is_s3_failover {
                         Some(format!(
-                            "Primary 243-member ensemble rate-limited — serving zero-quota {} with official NOAA CPC guidance.",
+                            "Primary 203–211-member ensemble rate-limited — serving zero-quota {} with official NOAA CPC guidance.",
                             ens_source
                         ))
                     } else {

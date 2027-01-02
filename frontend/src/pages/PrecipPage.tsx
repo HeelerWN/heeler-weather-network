@@ -699,7 +699,7 @@ export function PrecipPage({
         const extraNote =
           (activePrecipType === 'ice' || nearest.min_bridge_temp_f != null && nearest.min_bridge_temp_f <= 33.5)
             && nearest.min_bridge_temp_f != null
-            ? `METRo Bridge ${nearest.min_bridge_temp_f.toFixed(0)}°F / Road ${(nearest.min_road_temp_f ?? nearest.min_bridge_temp_f).toFixed(0)}°F`
+            ? `Modeled Bridge ${nearest.min_bridge_temp_f.toFixed(0)}°F / Road ${(nearest.min_road_temp_f ?? nearest.min_bridge_temp_f).toFixed(0)}°F (METRo)`
             : csgd && csgd.p_25_pct >= 10 && (activePrecipType === 'all' || activePrecipType === 'rain')
             ? `CSGD ≥0.5" ${csgd.p_50_pct}% · ≥1" ${csgd.p_100_pct}%`
             : null;
@@ -1674,7 +1674,7 @@ export function PrecipPage({
                       <th className="px-4 py-2.5">{isFzfgData ? 'Peak Window' : 'Worst-Case Range'}</th>
                       {(showBridgeCol || showCsgdCol) && (
                         <th className="px-4 py-2.5">
-                          {showBridgeCol ? 'METRo Bridge / Road' : 'Point Exceedance (CSGD)'}
+                          {showBridgeCol ? 'Modeled Bridge / Road (METRo)' : 'Point Exceedance (CSGD)'}
                         </th>
                       )}
                     </tr>

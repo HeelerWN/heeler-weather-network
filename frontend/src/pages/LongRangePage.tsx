@@ -530,7 +530,7 @@ function buildBrandedShareGraphicCanvas(
   ctx.fillStyle = '#94a3b8';
   ctx.font = '600 14px system-ui, sans-serif';
   ctx.fillText(
-    `Avg ±${Math.max(2, Math.round(data.avg_spread_deg_f / 2))}°F · ${data.ensemble_member_count || 243} Global Forecast Runs`,
+    `Avg ±${Math.max(2, Math.round(data.avg_spread_deg_f / 2))}°F · ${data.ensemble_member_count || 203} Sampled Global Ensemble Runs`,
     lx + 232,
     ly + 44
   );
@@ -2037,7 +2037,7 @@ export function LongRangePage({
         <ForecastLoadingCard
           accent="indigo"
           title="Preparing Days 6–14 Long Range Pattern Outlook..."
-          detail="Blending 243 global forecast runs across 5 centers (U.S., Euro, German DWD, Canadian &amp; U.K. models), jet stream pattern maps, official NOAA outlooks, and Arkansas snow odds..."
+          detail="Blending 203–211 sampled global ensemble runs across 4–5 centers (U.S., Euro, German DWD [Days 6–7], Canadian &amp; U.K. models), jet stream pattern maps, official NOAA outlooks, and Arkansas snow odds..."
         />
       </div>
     );
@@ -2070,7 +2070,7 @@ export function LongRangePage({
         <ForecastLoadingCard
           accent="indigo"
           title="Preparing Days 6–14 Long Range Pattern Outlook..."
-          detail="Loading 5-center 243-member Dual-AI ensemble spreads, 500mb steering maps, and Official NOAA CPC comparisons..."
+          detail="Loading multi-center 203–211-member Dual-AI ensemble spreads, 500mb steering maps, and Official NOAA CPC comparisons..."
         />
       </div>
     );
@@ -2089,6 +2089,18 @@ export function LongRangePage({
   const scaleMin = Math.min(...allTemps, 20) - 4;
   const scaleMax = Math.max(...allTemps, 65) + 4;
   const pctOnScale = (t: number) => Math.max(0, Math.min(100, ((t - scaleMin) / Math.max(1, scaleMax - scaleMin)) * 100));
+
+  const rawMemberCount = data.ensemble_member_count === 243 ? 211 : data.ensemble_member_count || 0;
+  const activeMemberCount =
+    !isSixToTen && rawMemberCount > 203
+      ? 203
+      : rawMemberCount || (isSixToTen ? 211 : 203);
+  const activeCentersDesc =
+    rawMemberCount >= 100
+      ? isSixToTen && rawMemberCount > 203
+        ? 'U.S., Euro, German DWD [Days 6–7], Canadian & U.K. models'
+        : 'U.S., Euro, Canadian & U.K. models (4 centers)'
+      : 'Direct AWS S3 Dual-AI Euro AIFS-ENS + NOAA AI-GEFS backup';
 
   const sliceBadgeText = isSixToTen
     ? `Days 6–10 Outlook · ${filteredStats?.windowLabel || data.window_label}`
@@ -2116,7 +2128,7 @@ export function LongRangePage({
         <ForecastUpdatingBanner
           accent="indigo"
           message="Updating Days 6–14 Long Range Pattern Outlook..."
-          detail="Recalculating 243-member 5-center ensemble spread, Arkansas snow potential, and AI briefing..."
+          detail="Recalculating multi-center 203–211-member ensemble spread, Arkansas snow potential, and AI briefing..."
         />
       )}
       {/* Top Status & 6-Hour Schedule Header */}
@@ -2141,7 +2153,7 @@ export function LongRangePage({
               {data.pattern_headline}
             </h1>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Centered for <strong className="text-slate-800 dark:text-slate-200">{data.location.name}, {data.location.state}</strong> · Pattern &amp; probability guidance from {data.ensemble_member_count || 243} global forecast runs ({(data.ensemble_member_count || 0) >= 100 ? 'U.S., Euro, German DWD, Canadian & U.K. models' : 'Direct AWS S3 Dual-AI Euro AIFS-ENS + NOAA AI-GEFS backup'})
+              Centered for <strong className="text-slate-800 dark:text-slate-200">{data.location.name}, {data.location.state}</strong> · Pattern &amp; probability guidance from {activeMemberCount} sampled global ensemble runs ({activeCentersDesc})
             </p>
           </div>
 
@@ -2185,7 +2197,7 @@ export function LongRangePage({
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div className="rounded-lg border border-sky-500/30 bg-sky-500/5 dark:bg-sky-500/10 p-2.5">
                 <div className="text-[10px] font-extrabold uppercase text-sky-700 dark:text-sky-300">
-                  Heeler {data.ensemble_member_count || 243}-Member
+                  Heeler {activeMemberCount}-Member
                 </div>
                 <div className="font-bold text-slate-900 dark:text-white mt-0.5">
                   {formatCpcStyle(activeHeelerTemp) ?? (filteredStats?.tempTrendLabel ?? data.temp_trend_label)}
@@ -2228,7 +2240,7 @@ export function LongRangePage({
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 dark:bg-emerald-500/10 p-2.5">
                 <div className="text-[10px] font-extrabold uppercase text-emerald-700 dark:text-emerald-300">
-                  Heeler {data.ensemble_member_count || 243}-Member
+                  Heeler {activeMemberCount}-Member
                 </div>
                 <div className="font-bold text-slate-900 dark:text-white mt-0.5">
                   {formatCpcStyle(activeHeelerPrecip) ?? 'Equal Chances'}
@@ -2591,12 +2603,14 @@ export function LongRangePage({
                 Expected Temperature Range &amp; Odds ({data.location.name}, {data.location.state})
               </h2>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                Each bar shows the likely temperature range across {data.ensemble_member_count || 243} global forecast runs. Wider bars = more uncertainty; vertical tick = typical Arkansas high for that date.
+                Each bar shows the 10th–90th percentile temperature range across {activeMemberCount} sampled global ensemble runs. Wider bars = more uncertainty; vertical tick = 30-year normal Arkansas high for that date.
               </p>
             </div>
             <span className="text-[11px] text-slate-500 dark:text-slate-400">
               {(data.ensemble_member_count || 0) >= 100
-                ? 'U.S. · Euro · German DWD · Canadian · U.K. Models'
+                ? isSixToTen && (data.ensemble_member_count || 0) > 203
+                  ? 'U.S. · Euro · German DWD (D6–7) · Canadian · U.K.'
+                  : 'U.S. · Euro · Canadian · U.K. (4 Centers)'
                 : 'Direct S3 Dual-AI (Euro AIFS-ENS · NOAA AI-GEFS)'}
             </span>
           </div>

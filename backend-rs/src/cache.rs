@@ -796,6 +796,12 @@ impl CacheStore {
                 matched_nws_official_mae_f: None,
                 matched_nws_samples: None,
                 matched_nws_dm_p_value: None,
+                nws_includes_legacy_12h_periods: false,
+                unseen_stations_count: None,
+                unseen_matched_samples: None,
+                unseen_heeler_mae_f: None,
+                unseen_nbm_mae_f: None,
+                unseen_dm_p_value: None,
                 long_range_verified_samples: None,
                 long_range_combined_mae_f: None,
                 spatial_urma_mrms: None,
@@ -847,6 +853,30 @@ impl CacheStore {
             n_tw_cold: usize,
             tw_cold_sum: f64,
         }
+        // 7 Arkansas ASOS/AWOS airports permanently quarantined from ML-MOS historical & live retraining
+        const SPATIAL_HOLDOUT_ICAOS: [&str; 7] = [
+            "KORK", "KSUZ", "KBDQ", "KDRP", "KASG", "KROG", "KSLG",
+        ];
+        // Epoch when `fetch_nws_daily_benchmark` upgraded from 10-hub 12h periods to 32-hub 24h `[00:00–23:59 CT]` hourly-aligned extrema
+        const NWS_24H_EPOCH: &str = "2027-01-02T06:00:00Z";
+        let (pre_epoch_nws, post_epoch_nws): (i64, i64) = conn
+            .query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN vf.issued_at < ?2 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN vf.issued_at >= ?2 THEN 1 ELSE 0 END), 0)
+                 FROM verification_forecasts vf
+                 INNER JOIN verification_observations vo
+                   ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
+                 WHERE vf.target_date >= ?1
+                   AND vf.lead_days BETWEEN 1 AND 3
+                   AND vf.provider = 'nws_official'",
+                params![cutoff, NWS_24H_EPOCH],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+        let filter_legacy_nws = post_epoch_nws >= 10;
+        let nws_includes_legacy_12h_periods = !filter_legacy_nws && pre_epoch_nws > 0;
+
         let mut stats: HashMap<String, Acc> = HashMap::new();
         // Exact matched (station_id, target_date, lead_days) intersection for apples-to-apples comparison vs Heeler
         let mut heeler_by_key: HashMap<(String, String, i32), (f64, f64, Option<f64>, Option<f64>)> = HashMap::new();
@@ -860,9 +890,14 @@ impl CacheStore {
              FROM verification_forecasts vf
              INNER JOIN verification_observations vo
                ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
-             WHERE vf.target_date >= ?1 AND vf.lead_days BETWEEN 1 AND 3",
+             WHERE vf.target_date >= ?1
+               AND vf.lead_days BETWEEN 1 AND 3
+               AND NOT (vf.provider = 'noaa_nbm_s3' AND vf.issued_at < '2026-12-30T13:30:00Z')
+               AND (?2 = 0 OR NOT (vf.provider = 'nws_official' AND vf.issued_at < ?3))",
         ) {
-            if let Ok(rows) = stmt.query_map(params![cutoff], |r| {
+            if let Ok(rows) = stmt.query_map(
+                params![cutoff, i32::from(filter_legacy_nws), NWS_24H_EPOCH],
+                |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, f64>(1)?,
@@ -935,14 +970,18 @@ impl CacheStore {
                             entry.n_heat_ext += 1;
                             entry.abs_heat_ext += err.abs();
                         }
-                        let sig_h = match (h_min, h_max) {
-                            (Some(lo_b), Some(hi_b)) if hi_b > lo_b => ((hi_b - lo_b) / 2.5631).clamp(0.5, 20.0),
-                            _ => 0.0,
-                        };
-                        entry.n_crps += 1;
-                        entry.crps_sum += gaussian_or_det_crps(f_hi, sig_h, oh);
-                        entry.n_tw_heat += 1;
-                        entry.tw_heat_sum += twcrps_upper_threshold(f_hi, sig_h, oh, 92.0);
+                        // Strictly apples-to-apples probabilistic CRPS & twCRPS:
+                        // ONLY score providers that actually issued probabilistic uncertainty bounds (`hi_b > lo_b`).
+                        // Purely deterministic point models get `temp_crps_f: None` rather than having deterministic MAE masquerade as CRPS!
+                        if let (Some(lo_b), Some(hi_b)) = (h_min, h_max) {
+                            if hi_b > lo_b {
+                                let sig_h = ((hi_b - lo_b) / 2.5631).clamp(0.5, 20.0);
+                                entry.n_crps += 1;
+                                entry.crps_sum += gaussian_or_det_crps(f_hi, sig_h, oh);
+                                entry.n_tw_heat += 1;
+                                entry.tw_heat_sum += twcrps_upper_threshold(f_hi, sig_h, oh, 92.0);
+                            }
+                        }
                     }
                     if let Some(ol) = a_lo {
                         let err = f_lo - ol;
@@ -956,14 +995,15 @@ impl CacheStore {
                             entry.n_cold_ext += 1;
                             entry.abs_cold_ext += err.abs();
                         }
-                        let sig_l = match (l_min, l_max) {
-                            (Some(lo_b), Some(hi_b)) if hi_b > lo_b => ((hi_b - lo_b) / 2.5631).clamp(0.5, 20.0),
-                            _ => 0.0,
-                        };
-                        entry.n_crps += 1;
-                        entry.crps_sum += gaussian_or_det_crps(f_lo, sig_l, ol);
-                        entry.n_tw_cold += 1;
-                        entry.tw_cold_sum += twcrps_lower_threshold(f_lo, sig_l, ol, 28.0);
+                        if let (Some(lo_b), Some(hi_b)) = (l_min, l_max) {
+                            if hi_b > lo_b {
+                                let sig_l = ((hi_b - lo_b) / 2.5631).clamp(0.5, 20.0);
+                                entry.n_crps += 1;
+                                entry.crps_sum += gaussian_or_det_crps(f_lo, sig_l, ol);
+                                entry.n_tw_cold += 1;
+                                entry.tw_cold_sum += twcrps_lower_threshold(f_lo, sig_l, ol, 28.0);
+                            }
+                        }
                     }
                     if let Some(op) = a_pcp {
                         // Skip `-1.0` missing-PoP sentinel (verification.rs writes -1.0 when PoP is unavailable)
@@ -1064,6 +1104,75 @@ impl CacheStore {
 
         let (matched_nws_heeler_mae_f, matched_nws_official_mae_f, _, matched_nws_samples, matched_nws_dm_p_value) =
             compute_matched("nws_official");
+
+        // Spatially held-out verification across the 7 Arkansas airports with ZERO ML-MOS training overlap
+        let compute_unseen_vs = |pid: &str| -> (Option<f64>, Option<f64>, Option<usize>, Option<f64>) {
+            let Some(pmap) = provider_by_key.get(pid) else {
+                return (None, None, None, None);
+            };
+            let mut h_err = 0.0_f64;
+            let mut p_err = 0.0_f64;
+            let mut t_cnt = 0usize;
+            let mut pair_cnt = 0usize;
+            let mut daily_diffs: std::collections::BTreeMap<String, (f64, usize)> = std::collections::BTreeMap::new();
+            for (k, &(phi, plo)) in pmap {
+                if !SPATIAL_HOLDOUT_ICAOS.contains(&k.0.as_str()) {
+                    continue;
+                }
+                if let Some(&(hhi, hlo, a_hi, a_lo)) = heeler_by_key.get(k) {
+                    pair_cnt += 1;
+                    let mut d_sum = 0.0_f64;
+                    let mut d_n = 0usize;
+                    if let Some(oh) = a_hi {
+                        let he = (hhi - oh).abs();
+                        let pe = (phi - oh).abs();
+                        h_err += he;
+                        p_err += pe;
+                        t_cnt += 1;
+                        d_sum += pe - he;
+                        d_n += 1;
+                    }
+                    if let Some(ol) = a_lo {
+                        let he = (hlo - ol).abs();
+                        let pe = (plo - ol).abs();
+                        h_err += he;
+                        p_err += pe;
+                        t_cnt += 1;
+                        d_sum += pe - he;
+                        d_n += 1;
+                    }
+                    if d_n > 0 {
+                        let e = daily_diffs.entry(k.1.clone()).or_insert((0.0, 0));
+                        e.0 += d_sum / d_n as f64;
+                        e.1 += 1;
+                    }
+                }
+            }
+            if t_cnt == 0 || pair_cnt == 0 {
+                return (None, None, None, None);
+            }
+            let dated_series: Vec<(String, f64)> = daily_diffs
+                .iter()
+                .filter(|(_, (_, n))| *n > 0)
+                .map(|(d, (s, n))| (d.clone(), s / *n as f64))
+                .collect();
+            let dm_p = diebold_mariano_hac_dated_p_value(&dated_series).map(round3);
+            (
+                Some(round2(h_err / t_cnt as f64)),
+                Some(round2(p_err / t_cnt as f64)),
+                Some(pair_cnt),
+                dm_p,
+            )
+        };
+        let unseen_nbm_om = compute_unseen_vs("ncep_nbm_conus");
+        let unseen_nbm_s3 = compute_unseen_vs("noaa_nbm_s3");
+        let (unseen_heeler_mae_f, unseen_nbm_mae_f, unseen_matched_samples, unseen_dm_p_value) =
+            if unseen_nbm_om.2.unwrap_or(0) >= unseen_nbm_s3.2.unwrap_or(0) && unseen_nbm_om.2.unwrap_or(0) > 0 {
+                unseen_nbm_om
+            } else {
+                unseen_nbm_s3
+            };
+        let unseen_stations_count = unseen_matched_samples.map(|_| SPATIAL_HOLDOUT_ICAOS.len());
 
         // D-16: Compute verified Long-Range Days 6-14 performance from already-logged `heeler_long_range%` rows
         let (long_range_verified_samples, long_range_combined_mae_f) = conn
@@ -1221,6 +1330,12 @@ impl CacheStore {
             matched_nws_official_mae_f,
             matched_nws_samples,
             matched_nws_dm_p_value,
+            nws_includes_legacy_12h_periods,
+            unseen_stations_count,
+            unseen_matched_samples,
+            unseen_heeler_mae_f,
+            unseen_nbm_mae_f,
+            unseen_dm_p_value,
             long_range_verified_samples,
             long_range_combined_mae_f,
             spatial_urma_mrms,
@@ -2929,7 +3044,7 @@ mod tests {
         let store = CacheStore::open(":memory:").unwrap();
         let today = Utc::now().format("%Y-%m-%d").to_string();
         let hard_day = (Utc::now() - ChronoDuration::days(1)).format("%Y-%m-%d").to_string();
-        // Easy day (today): Heeler 1.0°F error beats both HRRR (2.0°F) and NWS (4.0°F)
+        // Day A (today): Heeler 1.0°F error vs HRRR (2.0°F) and NWS (4.0°F)
         store.upsert_verification_observation("KLIT", &today, Some(60.0), Some(40.0), Some(0.25));
         store.upsert_verification_forecast("KLIT", "little-rock-ar", &today, 1, "heeler_ai", 61.0, 41.0, 80.0, 0.2);
         store.upsert_verification_forecast("KLIT", "little-rock-ar", &today, 1, "gfs_hrrr", 62.0, 42.0, 70.0, 0.2);
@@ -2951,7 +3066,7 @@ mod tests {
         assert_eq!(hrrr.matched_delta_f, Some(1.0)); // Heeler beat HRRR by 1.0°F on their matched day!
         assert_eq!(nws.matched_delta_f, Some(3.0));
         assert_eq!(nws.within_3f_pct, Some(0.0));
-        // Even though HRRR skipped the hard freeze day (raw 2.0 < Heeler raw 2.5), Heeler MUST rank #1 via matched head-to-head!
+        // Matched-pair sorting prevents newly added models from gaming raw MAE by skipping harder weather days
         assert_eq!(card.providers[0].provider_id, "heeler_ai");
         assert_eq!(card.providers[1].provider_id, "gfs_hrrr");
         assert_eq!(card.providers[2].provider_id, "nws_official");
@@ -3072,5 +3187,62 @@ mod tests {
             (0.50, 1.0), (0.50, 1.0), (0.50, 1.0), (0.50, 1.0), (0.50, 1.0),
         ]);
         assert!(mcb_tie < 1e-9 && dsc_tie < 1e-9, "Tied PAV failed: mcb={mcb_tie} dsc={dsc_tie}");
+    }
+
+    #[test]
+    fn verification_scorecard_enforces_probabilistic_only_crps_and_unseen_split() {
+        let store = CacheStore::open(":memory:").unwrap();
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+
+        // Log observations on an unseen spatial-holdout airport (KROG) and an in-training airport (KLIT)
+        store.upsert_verification_observation("KROG", &today, Some(50.0), Some(30.0), Some(0.0));
+        store.upsert_verification_observation("KLIT", &today, Some(55.0), Some(35.0), Some(0.0));
+
+        // Heeler and Direct S3 NBM log genuine [p10, p90] probabilistic bounds; HRRR logs point-only deterministic forecast
+        store.upsert_verification_forecast("KROG", "rogers-ar", &today, 1, "heeler_ai", 51.0, 31.0, 10.0, 0.0);
+        store.record_verification_intervals_and_meta(
+            "KROG", &today, 1, "heeler_ai",
+            Some(48.0), Some(54.0), Some(28.0), Some(34.0),
+            None, None, None, None,
+        );
+        store.upsert_verification_forecast("KROG", "rogers-ar", &today, 1, "ncep_nbm_conus", 52.0, 32.0, 10.0, 0.0);
+        store.upsert_verification_forecast("KROG", "rogers-ar", &today, 1, "noaa_nbm_s3", 51.5, 31.5, 10.0, 0.0);
+        store.record_verification_intervals_and_meta(
+            "KROG", &today, 1, "noaa_nbm_s3",
+            Some(48.5), Some(54.5), Some(28.5), Some(34.5),
+            None, None, None, None,
+        );
+        store.upsert_verification_forecast("KROG", "rogers-ar", &today, 1, "gfs_hrrr", 52.5, 32.5, 10.0, 0.0);
+
+        // Insert a legacy pre-Dec-30 `noaa_nbm_s3` row on KLIT and verify it is excluded cleanly
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO verification_forecasts (
+                    station_id, location_id, target_date, lead_days, provider,
+                    high_f, low_f, precip_prob_pct, precip_in, issued_at
+                 ) VALUES ('KLIT', 'little-rock-ar', ?1, 1, 'noaa_nbm_s3', 75.0, 55.0, 0.0, 0.0, '2026-12-28T00:00:00Z')",
+                params![today],
+            )
+            .unwrap();
+        }
+
+        let card = store.compute_verification_scorecard(30, 32, None);
+        let heeler = card.providers.iter().find(|p| p.provider_id == "heeler_ai").unwrap();
+        let nbm_s3 = card.providers.iter().find(|p| p.provider_id == "noaa_nbm_s3").unwrap();
+        let hrrr = card.providers.iter().find(|p| p.provider_id == "gfs_hrrr").unwrap();
+
+        // Both probabilistic providers get genuine CRPS; deterministic-only HRRR MUST be None (never deterministic MAE!)
+        assert!(heeler.temp_crps_f.is_some(), "probabilistic Heeler must have CRPS");
+        assert!(nbm_s3.temp_crps_f.is_some(), "probabilistic Direct S3 NBM must have CRPS");
+        assert_eq!(hrrr.temp_crps_f, None, "deterministic-only model must not display MAE in CRPS column");
+        // Legacy pre-Dec-30 `noaa_nbm_s3` row on KLIT must be filtered out (samples == 1, not 2)
+        assert_eq!(nbm_s3.samples, 1);
+
+        // Spatially held-out 7-airport metrics must isolate KROG cleanly
+        assert_eq!(card.unseen_stations_count, Some(7));
+        assert_eq!(card.unseen_matched_samples, Some(1));
+        assert_eq!(card.unseen_heeler_mae_f, Some(1.0));
+        assert_eq!(card.unseen_nbm_mae_f, Some(2.0));
     }
 }

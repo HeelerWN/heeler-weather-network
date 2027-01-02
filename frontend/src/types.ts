@@ -628,6 +628,12 @@ export interface VerificationScorecard {
   matched_nws_official_mae_f?: number | null;
   matched_nws_samples?: number | null;
   matched_nws_dm_p_value?: number | null;
+  nws_includes_legacy_12h_periods?: boolean;
+  unseen_stations_count?: number | null;
+  unseen_matched_samples?: number | null;
+  unseen_heeler_mae_f?: number | null;
+  unseen_nbm_mae_f?: number | null;
+  unseen_dm_p_value?: number | null;
   long_range_verified_samples?: number | null;
   long_range_combined_mae_f?: number | null;
   spatial_urma_mrms?: SpatialVerificationSummary | null;

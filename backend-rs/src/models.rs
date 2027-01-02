@@ -787,6 +787,20 @@ pub struct VerificationScorecard {
     pub matched_nws_samples: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_nws_dm_p_value: Option<f64>,
+    /// True only while legacy pre-2027-01-02 12-hour NWS period rows remain in the rolling window (<10 new 24h-aligned NWS rows verified)
+    #[serde(default)]
+    pub nws_includes_legacy_12h_periods: bool,
+    /// Spatially held-out Arkansas airports (7 ASOS/AWOS stations permanently quarantined from ML-MOS training)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unseen_stations_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unseen_matched_samples: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unseen_heeler_mae_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unseen_nbm_mae_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unseen_dm_p_value: Option<f64>,
     /// Days 6-14 Long-Range verification summary from logged `heeler_long_range%` rows vs observed ASOS
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long_range_verified_samples: Option<usize>,

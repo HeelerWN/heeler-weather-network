@@ -56,6 +56,16 @@ DEM_BIN = ROOT / "backend-rs" / "data" / "ar_dem_grid.bin"
 BASELINE_CSV = ROOT / "training" / "data" / "ar_ml_mos_iem_dataset_v2.csv"
 ARTIFACT_JSON = ROOT / "backend-rs" / "data" / "ml_mos_arkansas.json"
 
+SPATIAL_HOLDOUT_ICAOS = (
+    "KORK",  # North Little Rock
+    "KSUZ",  # Benton / Saline County
+    "KBDQ",  # Morrilton
+    "KDRP",  # Forrest City / Delta Ridge
+    "KASG",  # Springdale
+    "KROG",  # Rogers
+    "KSLG",  # Siloam Springs
+)
+
 HUB_COORDS = {
     "KLIT": (34.727, -92.236),
     "KSRC": (35.211, -91.737),
@@ -161,6 +171,7 @@ def load_live_8model_df(db_path: Path, dem: OfflineDem) -> pd.DataFrame:
               ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
             WHERE vf.provider NOT IN ('heeler_ai', 'nws_official')
               AND vf.provider NOT LIKE 'heeler_long_range%'
+              AND vf.station_id NOT IN ('KORK', 'KSUZ', 'KBDQ', 'KDRP', 'KASG', 'KROG', 'KSLG')
               AND vf.lead_days <= 3
               AND vf.high_f IS NOT NULL AND vf.low_f IS NOT NULL
               AND vo.actual_high_f IS NOT NULL AND vo.actual_low_f IS NOT NULL
