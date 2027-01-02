@@ -2457,7 +2457,7 @@ pub async fn fetch_dwd_icon_eps_direct_snapshot(
     match run_json_worker_args::<DirectEnsSnapshot>(
         "dwd_icon_worker.py",
         &["--mode", "ens", "--cache-dir", &lut_dir],
-        135,
+        185,
     )
     .await
     {

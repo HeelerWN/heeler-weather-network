@@ -286,6 +286,24 @@ pub fn regularized_gamma_p(a: f64, x: f64) -> f64 {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct PopExtremizerConfig {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    bias_logit: f64,
+    #[serde(default)]
+    w_det_logit: f64,
+    #[serde(default)]
+    w_csgd_logit: f64,
+    #[serde(default)]
+    w_gbdt_logit: f64,
+    #[serde(default)]
+    use_isotonic_knots: bool,
+    #[serde(default)]
+    iso_knots_y_21: Vec<f64>,
+}
+
 impl CsgdModel {
     fn params_for_input(&self, inp: &MlMosInput) -> Option<(f64, f64, f64)> {
         if !self.enabled || self.theta.len() < 19 {
@@ -332,7 +350,7 @@ impl CsgdModel {
         Some((mu, sigma, shift))
     }
 
-    fn eval(&self, inp: &MlMosInput, x_pop: &[f64]) -> Option<CsgdExceedance> {
+    fn eval_with_raw_p01(&self, inp: &MlMosInput, x_pop: &[f64]) -> Option<(CsgdExceedance, f64)> {
         let (mu, sigma, shift) = self.params_for_input(inp)?;
         let k = ((mu / sigma).powi(2)).clamp(0.02, 250.0);
         let sc = ((sigma * sigma) / mu).clamp(1e-5, 25.0);
@@ -377,16 +395,19 @@ impl CsgdModel {
         };
 
         let to_pct = |p: f64| -> u8 { (p * 100.0).round().clamp(0.0, 99.0) as u8 };
-        Some(CsgdExceedance {
-            p_01_pct: to_pct(p01),
-            p_10_pct: to_pct(p10),
-            p_25_pct: to_pct(p25),
-            p_50_pct: to_pct(p50),
-            p_100_pct: to_pct(p100),
-            p_200_pct: to_pct(p200),
-            q50_in: solve_quantile(0.50),
-            q90_in: solve_quantile(0.90),
-        })
+        Some((
+            CsgdExceedance {
+                p_01_pct: to_pct(p01),
+                p_10_pct: to_pct(p10),
+                p_25_pct: to_pct(p25),
+                p_50_pct: to_pct(p50),
+                p_100_pct: to_pct(p100),
+                p_200_pct: to_pct(p200),
+                q50_in: solve_quantile(0.50),
+                q90_in: solve_quantile(0.90),
+            },
+            p01.clamp(0.0, 1.0),
+        ))
     }
 }
 
@@ -523,6 +544,18 @@ struct MlMosArtifact {
     winter_ice_prob_model: ProbModel,
     #[serde(default)]
     csgd_model: CsgdModel,
+    // ML-MOS v9 31-feature sub-daily pre-dawn radiative-decoupling & evening-fropa Daily Low heads
+    #[serde(default)]
+    low_bias_subdaily_model: RegModel,
+    #[serde(default)]
+    low_q10_subdaily_model: RegModel,
+    #[serde(default)]
+    low_q90_subdaily_model: RegModel,
+    #[serde(default)]
+    low_mondrian_cqr_subdaily: MondrianCqrCalibration,
+    // ML-MOS v9 Ranjan & Gneiting (2010) Log-Odds Extremized PoP + CSGD P(>=0.01") calibrator
+    #[serde(default)]
+    pop_extremizer: PopExtremizerConfig,
 }
 
 #[derive(Debug)]
@@ -551,7 +584,7 @@ impl Default for MlMosEngine {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MlMosInput {
     pub ens_high_f: f64,
     pub ens_low_f: f64,
@@ -569,6 +602,12 @@ pub struct MlMosInput {
     pub lat: f64,
     pub lon: f64,
     pub lead_day: usize,
+    /// Optional sub-daily pre-dawn (`02–07 CT`) & evening-fropa (`19–23 CT` vs `00–09 CT`) predictors (`ML-MOS v9`).
+    /// When `None`, `predict_daily_adjustments` cleanly falls back to the 25-feature daily `low_bias_model`.
+    pub predawn_wind_mph: Option<f64>,
+    pub predawn_cloud_pct: Option<f64>,
+    pub predawn_dew_f: Option<f64>,
+    pub evening_fropa_drop_f: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -824,6 +863,12 @@ impl MlMosEngine {
 
     pub fn model_badge(&self) -> String {
         match self.current_artifact().as_deref() {
+            Some(a) if a.version >= 9 && (a.low_bias_subdaily_model.enabled || a.pop_extremizer.enabled) => {
+                format!(
+                    "Arkansas ML-MOS v{} (Sub-Daily Nocturnal Low + Log-Odds CSGD PoP + Mondrian CQR-r)",
+                    a.version
+                )
+            }
             Some(a) if a.version >= 8 && a.csgd_model.enabled => {
                 format!("Arkansas ML-MOS v{} (CSGD Sub-Grid Rain + Mondrian CQR-r + PID)", a.version)
             }
@@ -923,13 +968,60 @@ impl MlMosEngine {
             0.0
         };
 
-        let lo_clip = if art.low_bias_model.clip_abs_f.is_finite() {
-            art.low_bias_model.clip_abs_f.abs()
+        let has_subdaily = inp.predawn_wind_mph.is_some()
+            || inp.predawn_cloud_pct.is_some()
+            || inp.predawn_dew_f.is_some()
+            || inp.evening_fropa_drop_f.is_some();
+        let pw = inp
+            .predawn_wind_mph
+            .filter(|v| v.is_finite())
+            .unwrap_or(inp.wind_mean_mph)
+            .clamp(0.0, 60.0);
+        let pc = inp
+            .predawn_cloud_pct
+            .filter(|v| v.is_finite())
+            .unwrap_or(inp.cloud_cover_pct)
+            .clamp(0.0, 100.0);
+        let pcc = (100.0 - pc).max(0.0) / (pw + 2.0);
+        let p_cdi_decouple = cdi_ft * pcc;
+        let eve_drop = inp
+            .evening_fropa_drop_f
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(-25.0, 15.0);
+        let p_dew = inp
+            .predawn_dew_f
+            .filter(|v| v.is_finite())
+            .unwrap_or(inp.dewpoint_mean_f);
+        let p_dew_dep = (inp.ens_low_f - p_dew).clamp(-10.0, 35.0);
+
+        let mut x_low_v9 = [0.0_f64; 31];
+        x_low_v9[..25].copy_from_slice(&x_temp);
+        x_low_v9[25] = pw;
+        x_low_v9[26] = pc;
+        x_low_v9[27] = pcc;
+        x_low_v9[28] = p_cdi_decouple;
+        x_low_v9[29] = eve_drop;
+        x_low_v9[30] = p_dew_dep;
+
+        let use_subdaily_lo = has_subdaily && art.low_bias_subdaily_model.enabled;
+        let active_lo_mod = if use_subdaily_lo {
+            &art.low_bias_subdaily_model
+        } else {
+            &art.low_bias_model
+        };
+        let lo_clip = if active_lo_mod.clip_abs_f.is_finite() {
+            active_lo_mod.clip_abs_f.abs()
         } else {
             0.0
         };
-        let low_delta_f = if art.low_bias_model.enabled {
-            (art.low_bias_model.eval(&x_temp) * lead_scale).clamp(-lo_clip, lo_clip)
+        let low_delta_f = if active_lo_mod.enabled {
+            let raw_eval = if use_subdaily_lo {
+                active_lo_mod.eval(&x_low_v9)
+            } else {
+                active_lo_mod.eval(&x_temp)
+            };
+            (raw_eval * lead_scale).clamp(-lo_clip, lo_clip)
         } else {
             0.0
         };
@@ -941,13 +1033,14 @@ impl MlMosEngine {
         let eval_cqr_tails = |q10_m: &RegModel,
                               q90_m: &RegModel,
                               mondrian: &MondrianCqrCalibration,
-                              aci_scale: f64|
+                              aci_scale: f64,
+                              x_feat: &[f64]|
          -> (Option<f64>, Option<f64>, Option<f64>) {
             if !q10_m.enabled || !q90_m.enabled {
                 return (None, None, None);
             }
-            let raw_q10 = q10_m.eval(&x_temp);
-            let raw_q90 = q90_m.eval(&x_temp);
+            let raw_q10 = q10_m.eval(x_feat);
+            let raw_q90 = q90_m.eval(x_feat);
             let (cal_q10, cal_q90) = if mondrian.enabled {
                 let p = mondrian.for_doy(inp.day_of_year);
                 if mondrian.scaled {
@@ -976,13 +1069,26 @@ impl MlMosEngine {
             &art.high_q90_model,
             &art.high_mondrian_cqr,
             aci_hi_scale,
+            &x_temp,
         );
-        let (low_half_width_f, low_lo_tail_f, low_hi_tail_f) = eval_cqr_tails(
-            &art.low_q10_model,
-            &art.low_q90_model,
-            &art.low_mondrian_cqr,
-            aci_lo_scale,
-        );
+        let (low_half_width_f, low_lo_tail_f, low_hi_tail_f) =
+            if use_subdaily_lo && art.low_q10_subdaily_model.enabled && art.low_q90_subdaily_model.enabled {
+                eval_cqr_tails(
+                    &art.low_q10_subdaily_model,
+                    &art.low_q90_subdaily_model,
+                    &art.low_mondrian_cqr_subdaily,
+                    aci_lo_scale,
+                    &x_low_v9,
+                )
+            } else {
+                eval_cqr_tails(
+                    &art.low_q10_model,
+                    &art.low_q90_model,
+                    &art.low_mondrian_cqr,
+                    aci_lo_scale,
+                    &x_temp,
+                )
+            };
 
         let p_clip = (inp.det_pop_pct / 100.0).clamp(0.015, 0.985);
         let logit_pop = (p_clip / (1.0 - p_clip)).ln();
@@ -1008,13 +1114,36 @@ impl MlMosEngine {
             rh_x_pop,
         ];
 
-        let csgd = art.csgd_model.eval(inp, &x_pop);
-        let calibrated_pop_pct = if art.csgd_model.enabled && art.csgd_model.use_for_pop01 {
+        let csgd_pair = art.csgd_model.eval_with_raw_p01(inp, &x_pop);
+        let csgd = csgd_pair.map(|(c, _)| c);
+        let csgd_p01_raw = csgd_pair.map(|(_, p)| p);
+        let gbdt_prob = if art.wet_prob_model.enabled {
+            art.wet_prob_model.eval_prob(&x_pop)
+        } else {
+            None
+        };
+
+        let calibrated_pop_pct = if art.pop_extremizer.enabled && (csgd_p01_raw.is_some() || gbdt_prob.is_some()) {
+            let ext = &art.pop_extremizer;
+            let p_det = (inp.det_pop_pct / 100.0).clamp(0.008, 0.992);
+            let p_csgd = csgd_p01_raw.unwrap_or(p_det).clamp(0.008, 0.992);
+            let p_gbdt = gbdt_prob.unwrap_or(p_det).clamp(0.008, 0.992);
+            let z = ext.bias_logit
+                + ext.w_det_logit * (p_det / (1.0 - p_det)).ln()
+                + ext.w_csgd_logit * (p_csgd / (1.0 - p_csgd)).ln()
+                + ext.w_gbdt_logit * (p_gbdt / (1.0 - p_gbdt)).ln();
+            let mut p = 1.0 / (1.0 + (-z.clamp(-20.0, 20.0)).exp());
+            if ext.use_isotonic_knots && ext.iso_knots_y_21.len() == 21 {
+                let scaled = (p * 20.0).clamp(0.0, 20.0);
+                let i0 = (scaled.floor() as usize).min(19);
+                let frac = scaled - (i0 as f64);
+                p = ext.iso_knots_y_21[i0] * (1.0 - frac) + ext.iso_knots_y_21[i0 + 1] * frac;
+            }
+            Some((p * 100.0).clamp(0.0, 100.0))
+        } else if art.csgd_model.enabled && art.csgd_model.use_for_pop01 {
             csgd.map(|c| c.p_01_pct as f64)
-        } else if art.wet_prob_model.enabled {
-            art.wet_prob_model
-                .eval_prob(&x_pop)
-                .map(|p| (p * 100.0).clamp(0.0, 100.0))
+        } else if let Some(gp) = gbdt_prob {
+            Some((gp * 100.0).clamp(0.0, 100.0))
         } else {
             csgd.map(|c| c.p_01_pct as f64)
         };
@@ -1203,6 +1332,7 @@ mod tests {
             lat: 35.07,
             lon: -91.89,
             lead_day: 1,
+            ..Default::default()
         });
         assert!(adj.high_delta_f.abs() <= 6.0);
         assert!(adj.low_delta_f.abs() <= 6.0);
@@ -1235,6 +1365,10 @@ mod tests {
             lat: 36.06,
             lon: -94.16,
             lead_day: 1,
+            predawn_wind_mph: Some(1.5),
+            predawn_cloud_pct: Some(5.0),
+            predawn_dew_f: Some(17.0),
+            evening_fropa_drop_f: Some(6.5),
         });
         let freeze_lo_tail = freeze_adj.low_lo_tail_f.expect("freeze low CQR lower tail active");
         assert!(

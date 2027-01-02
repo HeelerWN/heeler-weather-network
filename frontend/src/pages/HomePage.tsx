@@ -1219,6 +1219,20 @@ export function HomePage({
                         >
                           {data.road_weather.min_bridge_temp_f.toFixed(1)}°F
                         </strong>
+                        {typeof data.road_weather.min_bridge_steel_girder_f === 'number' &&
+                          typeof data.road_weather.min_bridge_concrete_girder_f === 'number' &&
+                          Math.abs(
+                            data.road_weather.min_bridge_concrete_girder_f -
+                              data.road_weather.min_bridge_steel_girder_f
+                          ) >= 0.2 && (
+                            <span
+                              className="ml-1 opacity-80"
+                              title="Structural overpass thermal-mass envelope: [0.14 m steel-girder overpass, 0.24 m concrete-girder deck]"
+                            >
+                              [{data.road_weather.min_bridge_steel_girder_f.toFixed(1)}–
+                              {data.road_weather.min_bridge_concrete_girder_f.toFixed(1)}°F]
+                            </span>
+                          )}
                       </span>
                       <span>
                         Roadbed Min: <strong>{data.road_weather.min_road_temp_f.toFixed(1)}°F</strong>
@@ -1226,6 +1240,14 @@ export function HomePage({
                       {data.road_weather.max_bridge_ice_risk_pct >= 10 && (
                         <span>
                           Bridge Ice Risk: <strong>{data.road_weather.max_bridge_ice_risk_pct}%</strong>
+                        </span>
+                      )}
+                      {typeof data.road_weather.uscrn_soil_50cm_f === 'number' && (
+                        <span
+                          className="opacity-80"
+                          title="Deep-soil lower boundary anchored to live NOAA NCEI USCRN Batesville 50 cm subsurface thermistor"
+                        >
+                          USCRN 50cm Soil: {data.road_weather.uscrn_soil_50cm_f.toFixed(1)}°F
                         </span>
                       )}
                     </div>

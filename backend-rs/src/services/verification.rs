@@ -10,7 +10,7 @@ use crate::services::ensemble::{
 };
 use crate::services::ml_mos::{MlMosAdjustment, MlMosEngine, MlMosInput};
 use crate::services::nws::{haversine_miles, DomainStationObs};
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -54,7 +54,8 @@ pub const VERIFICATION_HUB_IDS: [&str; 32] = [
     "siloam-springs-ar",    // KSLG
 ];
 
-/// 10 primary regional NWS forecast anchors (keeps api.weather.gov polite while scoring all 32 AR hubs!).
+/// 10 primary regional NWS forecast anchors (retained for backwards compatibility; all 32 hubs now verify).
+#[allow(dead_code)]
 pub const NWS_BASELINE_HUB_IDS: [&str; 10] = [
     "little-rock-ar",
     "beebe-ar",
@@ -78,10 +79,13 @@ pub async fn run_verification_cycle(
     user_agent: &str,
     ml_mos: Option<&MlMosEngine>,
 ) -> (usize, usize, usize) {
+    let _ = crate::services::road_weather::refresh_uscrn_batesville_obs(client, cache).await;
+    verify_uscrn_batesville_skin_now(cache);
+    cache.flush_ocv_telemetry();
     let obs_logged = ingest_recent_ar_observations(client, cache, user_agent).await;
     let fcsts_logged = log_head_to_head_forecasts(client, cache, user_agent, ml_mos).await;
     let storms_verified = verify_yesterday_storms_and_qpe(client, cache, user_agent).await;
-    let spatial_px = run_spatial_urma_mrms_verification(cache, ml_mos.map(|m| m.data_dir()).unwrap_or("data")).await;
+    let spatial_px = run_spatial_urma_mrms_verification(cache, ml_mos.map(|m| m.data_dir()).unwrap_or("data"), ml_mos).await;
     info!(
         "Verification cycle complete: {} AR ASOS observations ingested, {} Day 1-3 head-to-head forecasts logged, {} storm/MRMS QPE hub-days verified, {} 2.5km URMA/MRMS spatial pixels verified.",
         obs_logged, fcsts_logged, storms_verified, spatial_px
@@ -169,7 +173,7 @@ async fn log_head_to_head_forecasts(
     let dwd_icon_direct_snap = crate::services::s3_nwp::get_cached_dwd_icon_direct(cache);
     let eccc_direct_snap = crate::services::s3_nwp::get_cached_eccc_direct(cache);
     let dem_dir = ml_mos.map(|m| m.data_dir()).unwrap_or("data");
-    archive_lead_locked_forecast_rasters(dem_dir);
+    archive_lead_locked_forecast_rasters(Some(cache), dem_dir, ml_mos);
 
     // 1. Single lightweight batch Open-Meteo call for all 32 AR hubs at exact airport ASOS/AWOS coordinates
     //    (0 extra API quota vs snapped coordinates, eliminating off-airport ridge/valley snapping handicap on high-res NWP!)
@@ -209,6 +213,14 @@ async fn log_head_to_head_forecasts(
                         continue;
                     };
                     let adaptive = cache.compute_adaptive_calibration(&loc.asos_station, 30);
+                    let om_key = crate::services::ensemble::om_det_cache_key(loc.lat, loc.lon);
+                    let om_det_cached = cache
+                        .get_fresh::<Value>(&om_key)
+                        .or_else(|| {
+                            cache
+                                .get_stale_with_age::<Value>(&om_key)
+                                .and_then(|(v, age)| (age <= 43_200).then_some(v))
+                        });
                     let today_ct_ver = (Utc::now()
                         + ChronoDuration::hours(central_utc_offset_hours(Utc::now())))
                     .date_naive();
@@ -399,6 +411,7 @@ async fn log_head_to_head_forecasts(
 
                         let mut det_hi_pairs: Vec<(f64, f64)> = Vec::new();
                         let mut det_lo_pairs: Vec<(f64, f64)> = Vec::new();
+                        let mut det_pop_pairs: Vec<(f64, f64)> = Vec::new();
 
                         for &(m, hf, lf, pop_opt, pcp, rh_opt, wind_opt, cloud_opt, wcode_opt) in &model_rows {
                             let pop = pop_opt.unwrap_or(-1.0);
@@ -453,6 +466,9 @@ async fn log_head_to_head_forecasts(
                             if let Some(p_val) = pop_opt {
                                 pop_num += p_val * wp;
                                 pop_den += wp;
+                                if wp > 0.0 && p_val.is_finite() {
+                                    det_pop_pairs.push((p_val, wp));
+                                }
                             }
                             pcp_num += pcp * wp;
                             pcp_den += wp;
@@ -544,6 +560,17 @@ async fn log_head_to_head_forecasts(
                                 let doy = chrono::NaiveDate::parse_from_str(target_date, "%Y-%m-%d")
                                     .map(|d| chrono::Datelike::ordinal(&d))
                                     .unwrap_or(180);
+                                let (predawn_wind_mph, predawn_cloud_pct, predawn_dew_f, evening_fropa_drop_f) =
+                                    om_det_cached
+                                        .as_ref()
+                                        .map(|om| {
+                                            crate::services::ensemble::extract_cached_subdaily_nocturnal_for_date(
+                                                om,
+                                                target_date,
+                                                lead_h,
+                                            )
+                                        })
+                                        .unwrap_or((None, None, None, None));
                                 mos.predict_daily_adjustments(&MlMosInput {
                                     ens_high_f: ens_hi_raw,
                                     ens_low_f: ens_lo_raw,
@@ -561,6 +588,10 @@ async fn log_head_to_head_forecasts(
                                     lat: loc.lat,
                                     lon: loc.lon,
                                     lead_day: lead_days_i64 as usize,
+                                    predawn_wind_mph,
+                                    predawn_cloud_pct,
+                                    predawn_dew_f,
+                                    evening_fropa_drop_f,
                                 })
                             } else {
                                 MlMosAdjustment::default()
@@ -620,15 +651,35 @@ async fn log_head_to_head_forecasts(
                                 )
                                 + lo_topo_shift)
                                 .min(heeler_hi);
-                            // Align ML-MOS PoP weight 1-to-1 with ensemble.rs (`0.65 / 0.35`)
-                            let mut heeler_pop = ml_adj
+                            let ens182_key = format!(
+                                "ens182:v5:{:.2}:{:.2}",
+                                snap_ens182_coord(loc.lat),
+                                snap_ens182_coord(loc.lon)
+                            );
+                            let ens182_vec_opt = crate::services::ensemble::pool_direct_dwd_eccc_for_verification(
+                                cache
+                                    .get_fresh::<Vec<DailyEnsemblePercentiles>>(&ens182_key)
+                                    .or_else(|| cache.get_stale::<Vec<DailyEnsemblePercentiles>>(&ens182_key)),
+                                cache,
+                                loc.lat,
+                                loc.lon,
+                            );
+                            let ens_day_opt = ens182_vec_opt
+                                .as_ref()
+                                .and_then(|v| v.iter().find(|e| e.date == target_date));
+                            let mos_or_csgd_pop = ml_adj
                                 .calibrated_pop_pct
-                                .map(|p| 0.65 * det_pop + 0.35 * p)
-                                .unwrap_or(det_pop)
-                                .clamp(0.0, 100.0);
-                            if let Some(ref nbm_d) = nbm_s3_day {
-                                heeler_pop = (heeler_pop * 0.65 + (nbm_d.pop12_max_pct as f64) * 0.35).clamp(0.0, 100.0);
-                            }
+                                .or_else(|| ml_adj.csgd.map(|c| c.p_01_pct as f64));
+                            // 1-to-1 parity with ensemble.rs: Ranjan & Gneiting (2010) log-odds extremized PoP + open-loop CORP PAV
+                            let raw_v9_pop = crate::services::ensemble::pool_extremized_daily_pop_raw_pct(
+                                &det_pop_pairs,
+                                det_pop,
+                                ens_day_opt.and_then(|e| e.precip_wet_pct),
+                                mos_or_csgd_pop,
+                                nbm_s3_day.as_ref().map(|d| d.pop12_max_pct as f64),
+                                lead_days_i64 as usize,
+                            );
+                            let heeler_pop = adaptive.apply_pop_isotonic(raw_v9_pop);
                             if let Some(aifs_d) = aifs_s3_snap
                                 .as_ref()
                                 .and_then(|s| s.lookup_day(&loc.id, loc.lat, loc.lon, target_date))
@@ -661,6 +712,13 @@ async fn log_head_to_head_forecasts(
                                 heeler_pop,
                                 ens_pcp,
                             );
+                            cache.record_verification_raw_pop_pct(
+                                &loc.asos_station,
+                                target_date,
+                                lead_days_i32,
+                                "heeler_ai",
+                                raw_v9_pop,
+                            );
                             // Persist true issued [p10, p90] bounds matching ensemble.rs's exact formula
                             // (35% deterministic 1.2816σ spread + 65% Mondrian CQR-r -> 65/35 blend with NBM S3 tails!)
                             let det_spread_80 = |pairs: &[(f64, f64)], mean: f64| -> f64 {
@@ -674,22 +732,12 @@ async fn log_head_to_head_forecasts(
                             };
                             let mut hi_half_80 = det_spread_80(&det_hi_pairs, ens_hi_om_deb);
                             let mut lo_half_80 = det_spread_80(&det_lo_pairs, ens_lo_om_deb);
-                            let ens182_key = format!(
-                                "ens182:v5:{:.2}:{:.2}",
-                                snap_ens182_coord(loc.lat),
-                                snap_ens182_coord(loc.lon)
-                            );
-                            if let Some(ens182_vec) = cache
-                                .get_fresh::<Vec<DailyEnsemblePercentiles>>(&ens182_key)
-                                .or_else(|| cache.get_stale::<Vec<DailyEnsemblePercentiles>>(&ens182_key))
-                            {
-                                if let Some(e182) = ens182_vec.iter().find(|e| e.date == target_date) {
-                                    if e182.member_count >= 10 {
-                                        let hi_ens_80 = (0.5 * (e182.high_p75 - e182.high_p25) * 1.90).clamp(1.4, 7.5);
-                                        let lo_ens_80 = (0.5 * (e182.low_p75 - e182.low_p25) * 1.90).clamp(1.4, 7.5);
-                                        hi_half_80 = (hi_half_80 * 0.50 + hi_ens_80 * 0.50).clamp(1.4, 7.5);
-                                        lo_half_80 = (lo_half_80 * 0.50 + lo_ens_80 * 0.50).clamp(1.4, 7.5);
-                                    }
+                            if let Some(e182) = ens_day_opt {
+                                if e182.member_count >= 10 {
+                                    let hi_ens_80 = (0.5 * (e182.high_p75 - e182.high_p25) * 1.90).clamp(1.4, 7.5);
+                                    let lo_ens_80 = (0.5 * (e182.low_p75 - e182.low_p25) * 1.90).clamp(1.4, 7.5);
+                                    hi_half_80 = (hi_half_80 * 0.50 + hi_ens_80 * 0.50).clamp(1.4, 7.5);
+                                    lo_half_80 = (lo_half_80 * 0.50 + lo_ens_80 * 0.50).clamp(1.4, 7.5);
                                 }
                             }
                             let mut h_lo_t = ml_adj
@@ -1118,12 +1166,175 @@ pub fn log_home_hourly_predictions(
     }
 }
 
+/// Logs pre-arrival `1D METRo` Batesville surface-skin trajectories (Hours `+1..+12` vs USCRN Batesville IR `SUR_TEMP`),
+/// daily `FZFG` maximum probability across all 32 tracked Arkansas hubs, and pre-onset `[t10, t50, t90]` arrival windows.
+pub fn log_home_hazard_and_pavement_predictions(
+    cache: &CacheStore,
+    location_id: &str,
+    station_id: &str,
+    hourly: &[HourlyForecast],
+    weekly: &[crate::models::DailyForecast],
+    arrival_timings: Option<&crate::models::HazardArrivalTimings>,
+) {
+    if !VERIFICATION_HUB_IDS.contains(&location_id) || station_id.is_empty() {
+        return;
+    }
+    // 1. Pre-issued daily FZFG probability for tomorrow (Day 1, pure pre-onset!) and today (before 05:00 CT)
+    let now_u = Utc::now();
+    let now_ct = now_u + ChronoDuration::hours(central_utc_offset_hours(now_u));
+    let cur_hr_ct = chrono::Timelike::hour(&now_ct);
+    for (di, d) in weekly.iter().take(3).enumerate() {
+        if di == 0 && cur_hr_ct >= 6 {
+            continue;
+        }
+        let fz_p = d.freezing_fog_pct.unwrap_or(0) as f64;
+        cache.upsert_fzfg_daily_forecast(station_id, &d.date, fz_p);
+    }
+
+    // 2. Pre-onset `[t10, t50, t90]` arrival windows (`precip_onset` & `freeze_32f`) when not already ongoing
+    if let Some(at) = arrival_timings {
+        let ev_date = now_ct.format("%Y-%m-%d").to_string();
+        for (kind, win_opt) in [("precip_onset", &at.precip_onset), ("freeze_32f", &at.freeze_32f)] {
+            if let Some(w) = win_opt.as_ref().filter(|w| !w.is_ongoing && w.prob_pct >= 30) {
+                if let (Some(t10), Some(t50), Some(t90)) = (w.t10_epoch, w.t50_epoch, w.t90_epoch) {
+                    if t10 > now_u.timestamp() {
+                        cache.upsert_arrival_window_forecast(station_id, &ev_date, kind, t10, t50, t90, w.prob_pct);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. At Batesville (`batesville-ar` / `KBVX`), solve `1D METRo` natural-albedo reference skin & road/bridge
+    //    for Hours `+1..+12` and log pre-arrival predictions for verification against NOAA USCRN Batesville `SUR_TEMP`!
+    if location_id == "batesville-ar" && hourly.len() >= 6 {
+        let off_h = central_utc_offset_hours(now_u);
+        let mut forcings = Vec::with_capacity(hourly.len());
+        let mut slot_utc_tags = Vec::with_capacity(hourly.len());
+        for slot in hourly.iter().take(16) {
+            let Some(nd_ct) = chrono::NaiveDateTime::parse_from_str(
+                slot.time_iso.get(0..16).unwrap_or(""),
+                "%Y-%m-%dT%H:%M",
+            )
+            .ok() else {
+                continue;
+            };
+            let valid_utc = DateTime::<Utc>::from_naive_utc_and_offset(
+                nd_ct - ChronoDuration::hours(off_h),
+                Utc,
+            );
+            let air_f = 0.5 * (slot.temp_min_f as f64 + slot.temp_max_f as f64);
+            let rh = (0.5 * (slot.humidity_min_pct as f64 + slot.humidity_max_pct as f64)).clamp(15.0, 100.0);
+            let dew_f = compute_dewpoint_f(air_f, rh).min(air_f);
+            let cond_lc = slot.condition.to_ascii_lowercase();
+            let cloud_pct = if cond_lc.contains("clear") || cond_lc.contains("sunny") {
+                12.0
+            } else if cond_lc.contains("partly") {
+                45.0
+            } else if cond_lc.contains("mostly cloudy") {
+                78.0
+            } else {
+                92.0
+            };
+            let p_in = if slot.precip_chance_pct >= 65 {
+                0.04
+            } else if slot.precip_chance_pct >= 40 {
+                0.01
+            } else {
+                0.0
+            };
+            let is_frz_p = matches!(
+                slot.precip_type.as_str(),
+                "Snow" | "Sleet" | "Freezing Rain" | "Wintry Mix"
+            );
+            let is_fzfg = slot.freezing_fog_pct.unwrap_or(0) >= 30;
+            slot_utc_tags.push(valid_utc.format("%Y-%m-%dT%H:00Z").to_string());
+            forcings.push(crate::services::road_weather::RoadForcingHour {
+                valid_utc,
+                air_temp_f: air_f,
+                dewpoint_f: dew_f,
+                wind_mph: slot.wind_mph as f64,
+                cloud_pct,
+                precip_in: p_in,
+                pop_pct: slot.precip_chance_pct as f64,
+                is_frozen_precip: is_frz_p,
+                is_freezing_fog: is_fzfg,
+                snow_cover_in: 0.0,
+            });
+        }
+        if forcings.len() >= 4 {
+            // Prepend 8 hours of Crank-Nicolson thermal spin-up anchored to slot 0 so subsurface nodes
+            // equilibrate before logging ahead-of-time (`>= +1h`, immutably locked via `DO NOTHING`) skin forecasts!
+            let spin_n = 8usize;
+            let f0 = forcings[0];
+            let mut spun_forcings = Vec::with_capacity(spin_n + forcings.len());
+            for back in (1..=spin_n).rev() {
+                let mut fb = f0;
+                fb.valid_utc = f0.valid_utc - ChronoDuration::hours(back as i64);
+                spun_forcings.push(fb);
+            }
+            spun_forcings.extend_from_slice(&forcings);
+            let solved = crate::services::road_weather::solve_bridge_and_road_series(
+                crate::services::road_weather::USCRN_BATESVILLE_LAT,
+                crate::services::road_weather::USCRN_BATESVILLE_LON,
+                crate::services::road_weather::USCRN_BATESVILLE_ELEV_FT,
+                &spun_forcings,
+            );
+            // Skip `spin_n` + index 0 (current hour) so only spun-up ahead-of-time (`+1..+12h`) predictions are locked
+            for (tag_utc, s) in slot_utc_tags.iter().skip(1).zip(solved.iter().skip(spin_n + 1)).take(12) {
+                cache.upsert_pavement_skin_forecast(
+                    tag_utc,
+                    s.natural_skin_temp_f,
+                    s.road_temp_f,
+                    s.bridge_temp_f,
+                );
+            }
+        }
+    }
+}
+
+pub fn verify_uscrn_batesville_skin_now(cache: &CacheStore) -> bool {
+    if let Some(obs) = crate::services::road_weather::current_uscrn_batesville_obs() {
+        // Strictly use exact `:00Z` `hourly02` `hourly_skin_temp_f` so `:55Z` `subhourly01` updates never shift phase!
+        if let Some(skin_f) = obs.hourly_skin_temp_f {
+            if !obs.target_hour_utc.is_empty() {
+                return cache.record_pavement_skin_observation(&obs.target_hour_utc, skin_f);
+            }
+        }
+    }
+    false
+}
+
+/// Records a `360° QVP` rapid melting-layer collapse alert from a rendered NEXRAD Level II sweep JSON
+/// so subsequent 5-minute ASOS/AWOS METARs within 140 km can verify surface wintry changeover within `+3h`.
+pub fn log_qvp_scan_if_rapid_collapse(cache: &CacheStore, site_id: &str, radar_json: &Value) {
+    let Some(qvp) = radar_json.get("qvp") else { return };
+    let rapid = qvp.get("rapid_collapse").and_then(|v| v.as_bool()).unwrap_or(false);
+    let bb_det = qvp.get("bright_band_detected").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !rapid || !bb_det {
+        return;
+    }
+    let Some(bb_km) = qvp.get("bright_band_km").and_then(|v| v.as_f64()).filter(|v| v.is_finite()) else {
+        return;
+    };
+    let desc_m_hr = qvp
+        .get("descent_rate_m_hr")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let now_u = Utc::now();
+    let hr_utc = now_u.format("%Y-%m-%dT%H:00Z").to_string();
+    cache.upsert_qvp_rapid_collapse_alert(site_id, &hr_utc, bb_km, desc_m_hr, now_u.timestamp());
+}
+
 /// Matches live 5-minute FAA ASOS observations against pre-logged hourly forecasts for the
 /// current Central Time hour across all tracked Arkansas ASOS hubs (zero extra API calls).
 pub fn verify_hourly_against_live_mesh(cache: &CacheStore, mesh: &[DomainStationObs]) -> usize {
     let now_utc = Utc::now();
+    let now_ep = now_utc.timestamp();
     let now_ct = now_utc + ChronoDuration::hours(central_utc_offset_hours(now_utc));
     let cur_hour_ct = now_ct.format("%Y-%m-%dT%H:00").to_string();
+    let cur_date_ct = now_ct.format("%Y-%m-%d").to_string();
 
     let tracked_stations: [&str; 32] = [
         "KLIT", "KSRC", "KORK", "KCXW", "KLRF", "KSUZ", "KBDQ", "KHOT",
@@ -1131,9 +1342,39 @@ pub fn verify_hourly_against_live_mesh(cache: &CacheStore, mesh: &[DomainStation
         "KLLQ", "KDRP", "KAWM", "KJBR", "KHKA", "KARG", "KBVX", "KBPK",
         "KHRO", "KRUE", "KFSM", "KFYV", "KASG", "KROG", "KXNA", "KSLG",
     ];
+    let nexrad_anchors: [(&str, f64, f64); 7] = [
+        ("KLZK", 34.8364, -92.2622),
+        ("KSRX", 35.2906, -94.3619),
+        ("KNQA", 35.3447, -89.8733),
+        ("KSHV", 32.4508, -93.8414),
+        ("KSGF", 37.2353, -93.4006),
+        ("KDGX", 32.2800, -89.9844),
+        ("KPAH", 37.0683, -88.7719),
+    ];
+    let _ = verify_uscrn_batesville_skin_now(cache);
+
     let mut matched = 0usize;
     for st in mesh {
         let sid = st.station_id.trim().to_uppercase();
+        let desc_lc = st
+            .obs
+            .description
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_winter_metar = desc_lc.contains("snow")
+            || desc_lc.contains("sleet")
+            || desc_lc.contains("ice pellets")
+            || desc_lc.contains("freezing rain")
+            || desc_lc.contains("freezing drizzle")
+            || desc_lc.contains("wintry");
+        if is_winter_metar {
+            for &(rad_id, rlat, rlon) in &nexrad_anchors {
+                if haversine_miles(st.lat, st.lon, rlat, rlon) <= 90.0 {
+                    cache.record_qvp_winter_obs_hit(rad_id, now_ep);
+                }
+            }
+        }
         if !tracked_stations.iter().any(|&t| t == sid) {
             continue;
         }
@@ -1141,7 +1382,19 @@ pub fn verify_hourly_against_live_mesh(cache: &CacheStore, mesh: &[DomainStation
             if cache.record_hourly_verification_obs(&sid, &cur_hour_ct, temp_f, st.obs.wind_mph) {
                 matched += 1;
             }
+            let fzfg_hit = st.obs.freezing_fog
+                || desc_lc.contains("freezing fog")
+                || (temp_f <= 32.2 && st.obs.visibility_mi.map(|v| v < 1.0).unwrap_or(false) && !is_winter_metar);
+            cache.record_fzfg_live_obs(&sid, &cur_date_ct, fzfg_hit, st.obs.visibility_mi, Some(temp_f));
+            cache.record_arrival_window_obs(&sid, "freeze_32f", now_ep, temp_f <= 32.0);
         }
+        let precip_active = is_winter_metar
+            || desc_lc.contains("rain")
+            || desc_lc.contains("drizzle")
+            || desc_lc.contains("shower")
+            || desc_lc.contains("thunderstorm")
+            || desc_lc.contains("storm");
+        cache.record_arrival_window_obs(&sid, "precip_onset", now_ep, precip_active);
     }
     matched
 }
@@ -1520,37 +1773,82 @@ fn compute_fss_5x5(
     }
 }
 
-/// Archives lead-locked `128×128` daily forecast slices (`fcst_ar128_YYYY-MM-DD.bin`) from live
-/// `nbm_ar128.bin` BEFORE the target day finishes so subsequent days verify strictly out-of-sample
-/// across all `16,384` pixels! Never overwrites an already-locked `fcst_ar128_YYYY-MM-DD.bin`.
-pub fn archive_lead_locked_forecast_rasters(data_dir: &str) {
+/// Archives lead-locked `128×128` daily forecast slices BEFORE the target day expires:
+///   - `nbm_ar128_YYYY-MM-DD.bin` : raw operational NOAA NBM v5.1 2.5 km baseline (`tmax_f`, `tmin_f`, `qpf_in`)
+///   - `fcst_ar128_YYYY-MM-DD.bin`: true Heeler multi-model (`nbm` + `hrrr`/`rrfs`) + `1 km USGS 3DEP DEM/CDI`
+///                                  cold-air drainage + `ML-MOS v9` (31-feature nocturnal Low & High) spatial forecast!
+/// Never overwrites an already-locked archive file.
+pub fn archive_lead_locked_forecast_rasters(
+    cache: Option<&CacheStore>,
+    data_dir: &str,
+    ml_mos: Option<&MlMosEngine>,
+) {
     let rasters_dir = std::path::Path::new(data_dir).join("radar_cache").join("rasters");
     let src_path = rasters_dir.join("nbm_ar128.bin");
     let Some(bundle) = crate::services::ar_rasters::ArRasterBundle::from_file(&src_path) else {
         return;
     };
+    let hrrr_bundle = crate::services::ar_rasters::ArRasterBundle::from_file(&rasters_dir.join("hrrr_ar128.bin"));
+    let rrfs_bundle = crate::services::ar_rasters::ArRasterBundle::from_file(&rasters_dir.join("rrfs_ar128.bin"));
     let arch_dir = rasters_dir.join("archive");
     let _ = std::fs::create_dir_all(&arch_dir);
 
     let now_utc = Utc::now();
     let today_ct = (now_utc + ChronoDuration::hours(central_utc_offset_hours(now_utc)))
         .date_naive();
+    let sw_adaptive = cache
+        .map(|c| c.compute_adaptive_calibration("", 30))
+        .unwrap_or_default();
+    let nbm_hb = sw_adaptive.model_high_bias_f.get("noaa_nbm_s3").copied().unwrap_or(0.0);
+    let nbm_lb = sw_adaptive.model_low_bias_f.get("noaa_nbm_s3").copied().unwrap_or(0.0);
 
-    for offset_days in [0i64, 1, 2] {
+    let write_hwn1_three = |dest: &std::path::Path, tmp: &std::path::Path, model_tag: &str, t_date: &str, p1: &[f32], p2: &[f32], p3: &[f32]| {
+        let hdr = serde_json::json!({
+            "model": model_tag,
+            "cycle_utc": bundle.timestamp_utc,
+            "grid_n": bundle.grid_n,
+            "dom_south": bundle.dom_south,
+            "dom_north": bundle.dom_north,
+            "dom_west": bundle.dom_west,
+            "dom_east": bundle.dom_east,
+            "dates": [t_date],
+            "layers": ["tmax_f", "tmin_f", "qpf_in"],
+        });
+        if let Ok(hdr_bytes) = serde_json::to_vec(&hdr) {
+            let mut buf = Vec::with_capacity(8 + hdr_bytes.len() + p1.len() * 12);
+            buf.extend_from_slice(b"HWN1");
+            buf.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&hdr_bytes);
+            for plane in [p1, p2, p3] {
+                for &v in plane {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            if std::fs::write(tmp, &buf).is_ok() {
+                let _ = std::fs::rename(tmp, dest);
+            }
+        }
+    };
+
+    // Only archive `offset_days in [0, 1]` where `nbm_ar128.bin` (`f001..f036`) carries real sub-daily `h:` slices
+    // for 31-feature ML-MOS v9 nocturnal Low (`offset_days = 2` is >36h out and has zero `h:` slices!).
+    for offset_days in [0i64, 1] {
         // Lock Day 0 strictly before 06:00 UTC (midnight CST) so NBM's pre-dawn 00Z-12Z TMIN window is intact
         if offset_days == 0 && chrono::Timelike::hour(&now_utc) >= 6 {
             continue;
         }
-        let target_date = (today_ct + ChronoDuration::days(offset_days))
-            .format("%Y-%m-%d")
-            .to_string();
-        let dest = arch_dir.join(format!("fcst_ar128_{}.bin", target_date));
-        if dest.exists() {
+        let target_nd = today_ct + ChronoDuration::days(offset_days);
+        let target_date = target_nd.format("%Y-%m-%d").to_string();
+        let dest_heeler = arch_dir.join(format!("fcst_ar128_{}.bin", target_date));
+        let dest_nbm = arch_dir.join(format!("nbm_ar128_{}.bin", target_date));
+        if dest_heeler.exists() && dest_nbm.exists() {
             continue;
         }
+
         let k_hi = format!("d:{}:tmax_f", target_date);
         let k_lo = format!("d:{}:tmin_f", target_date);
         let k_qp = format!("d:{}:qpf_in", target_date);
+        let k_pop = format!("d:{}:pop12", target_date);
         let (Some(p_hi), Some(p_lo), Some(p_qp)) = (
             bundle.plane(&k_hi),
             bundle.plane(&k_lo),
@@ -1563,41 +1861,285 @@ pub fn archive_lead_locked_forecast_rasters(data_dir: &str) {
         {
             continue;
         }
-        let hdr = serde_json::json!({
-            "model": "heeler_ar128_lead_locked_fcst",
-            "cycle_utc": bundle.timestamp_utc,
-            "grid_n": bundle.grid_n,
-            "dom_south": bundle.dom_south,
-            "dom_north": bundle.dom_north,
-            "dom_west": bundle.dom_west,
-            "dom_east": bundle.dom_east,
-            "dates": [target_date],
-            "layers": ["tmax_f", "tmin_f", "qpf_in"],
-        });
-        let Ok(hdr_bytes) = serde_json::to_vec(&hdr) else {
+        let p_pop_opt = bundle.plane(&k_pop);
+
+        // Extract pre-dawn (`02..07 CT`) & morning/evening (`00..09 CT` / `19..23 CT`) slices from `nbm_ar128.bin`
+        let mut nbm_pd_wind = Vec::new();
+        let mut nbm_pd_cloud = Vec::new();
+        let mut nbm_pd_dew = Vec::new();
+        let mut nbm_morn_t = Vec::new();
+        let mut nbm_eve_t = Vec::new();
+        for hr in [2u32, 3, 4, 5, 6, 7] {
+            if let Some(p) = bundle.plane(&format!("h:{}T{:02}:00:wind_mph", target_date, hr)) { nbm_pd_wind.push(p); }
+            if let Some(p) = bundle.plane(&format!("h:{}T{:02}:00:cloud_pct", target_date, hr)) { nbm_pd_cloud.push(p); }
+            if let Some(p) = bundle.plane(&format!("h:{}T{:02}:00:dew_f", target_date, hr)) { nbm_pd_dew.push(p); }
+        }
+        for hr in 0..=9u32 {
+            if let Some(p) = bundle.plane(&format!("h:{}T{:02}:00:temp_f", target_date, hr)) { nbm_morn_t.push(p); }
+        }
+        for hr in 19..=23u32 {
+            if let Some(p) = bundle.plane(&format!("h:{}T{:02}:00:temp_f", target_date, hr)) { nbm_eve_t.push(p); }
+        }
+        // On `offset_days == 1` (`00Z`/`06Z` cycles where `f036` stops at `06`/`12 CT`), wait until afternoon `12Z`/`18Z`
+        // NBM covers `target_date` through evening (`19..23 CT`) so both rasters lock at identical lead with full 31-feat v9 coverage!
+        if offset_days == 1 && (nbm_pd_wind.len() < 3 || nbm_morn_t.len() < 4 || nbm_eve_t.len() < 2) {
             continue;
+        }
+
+        // 1. Always archive raw NBM v5.1 2.5 km baseline untouched at the exact same lead epoch as Heeler
+        if !dest_nbm.exists() {
+            let tmp_nbm = arch_dir.join(format!(".nbm_ar128_{}.tmp", target_date));
+            write_hwn1_three(&dest_nbm, &tmp_nbm, "noaa_nbm_v51_ar128_lead_locked", &target_date, p_hi, p_lo, p_qp);
+        }
+        if dest_heeler.exists() {
+            continue;
+        }
+
+        // 2. Build true Heeler 128×128 (`16,384`-pixel) spatial forecast blending NBM + HRRR/RRFS + 1 km DEM/CDI + ML-MOS v9
+        let gn = bundle.grid_n;
+        let n_px = gn * gn;
+        let doy = chrono::Datelike::ordinal(&target_nd);
+        let day_month = chrono::Datelike::month(&target_nd);
+
+        // Collect sub-daily hourly slices for `target_date` from `hrrr_ar128.bin` and `rrfs_ar128.bin`,
+        // guarding against sparse 3h/6h partial-day diurnal clipping and integrating 1-hour `qpf_in` rates by step `dt_h`!
+        let collect_cam_extrema = |cam_opt: Option<&crate::services::ar_rasters::ArRasterBundle>| -> (Option<Vec<f32>>, Option<Vec<f32>>, Option<Vec<f32>>) {
+            let Some(cam) = cam_opt else { return (None, None, None); };
+            if cam.grid_n != gn {
+                return (None, None, None);
+            }
+            let mut hi_v = vec![f32::NEG_INFINITY; n_px];
+            let mut lo_v = vec![f32::INFINITY; n_px];
+            let mut present_t_hrs = Vec::new();
+            let mut q_planes: Vec<(u32, &[f32])> = Vec::new();
+            for hr in 0..24u32 {
+                let kt = format!("h:{}T{:02}:00:temp_f", target_date, hr);
+                if let Some(tp) = cam.plane(&kt) {
+                    present_t_hrs.push(hr);
+                    for i in 0..n_px {
+                        let v = tp[i];
+                        if v.is_finite() {
+                            if v > hi_v[i] { hi_v[i] = v; }
+                            if v < lo_v[i] { lo_v[i] = v; }
+                        }
+                    }
+                }
+                let kq = format!("h:{}T{:02}:00:qpf_in", target_date, hr);
+                if let Some(qp) = cam.plane(&kq) {
+                    q_planes.push((hr, qp));
+                }
+            }
+            let has_aft_peak = present_t_hrs.iter().any(|h| (14..=16).contains(h));
+            let has_predawn = present_t_hrs.iter().any(|h| (3..=7).contains(h));
+            let has_late_eve = present_t_hrs.iter().any(|h| (20..=23).contains(h));
+            let hi_out = (present_t_hrs.len() >= 7 && has_aft_peak).then_some(hi_v);
+            let lo_out = (present_t_hrs.len() >= 7 && has_predawn && has_late_eve).then_some(lo_v);
+
+            let qp_out = if q_planes.len() >= 6 {
+                let span_cov = q_planes.last().unwrap().0.saturating_sub(q_planes[0].0);
+                if span_cov >= 18 {
+                    let mut qp_v = vec![0.0_f32; n_px];
+                    for idx_q in 0..q_planes.len() {
+                        let h_cur = q_planes[idx_q].0 as f32;
+                        let left = if idx_q == 0 { h_cur.min(3.0) } else { 0.5 * (h_cur - q_planes[idx_q - 1].0 as f32) };
+                        let right = if idx_q + 1 == q_planes.len() { (24.0 - h_cur).clamp(0.5, 3.0) } else { 0.5 * (q_planes[idx_q + 1].0 as f32 - h_cur) };
+                        let dt_h = (left + right).clamp(1.0, 6.0);
+                        let qp = q_planes[idx_q].1;
+                        for i in 0..n_px {
+                            if qp[i].is_finite() && qp[i] > 0.0 {
+                                qp_v[i] += qp[i] * dt_h;
+                            }
+                        }
+                    }
+                    Some(qp_v)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (hi_out, lo_out, qp_out)
         };
-        let mut buf = Vec::with_capacity(8 + hdr_bytes.len() + p_hi.len() * 12);
-        buf.extend_from_slice(b"HWN1");
-        buf.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&hdr_bytes);
-        for plane in [p_hi, p_lo, p_qp] {
-            for &v in plane {
-                buf.extend_from_slice(&v.to_le_bytes());
+        let (hrrr_hi, hrrr_lo, hrrr_qp) = collect_cam_extrema(hrrr_bundle.as_ref());
+        let (rrfs_hi, rrfs_lo, rrfs_qp) = collect_cam_extrema(rrfs_bundle.as_ref());
+
+        let mut h_hi_out = Vec::with_capacity(n_px);
+        let mut h_lo_out = Vec::with_capacity(n_px);
+        let mut h_qp_out = Vec::with_capacity(n_px);
+
+        for r in 0..gn {
+            let lat = bundle.dom_north - (r as f64 / (gn - 1).max(1) as f64) * (bundle.dom_north - bundle.dom_south);
+            for c in 0..gn {
+                let lon = bundle.dom_west + (c as f64 / (gn - 1).max(1) as f64) * (bundle.dom_east - bundle.dom_west);
+                let idx = r * gn + c;
+                let nh = p_hi[idx] as f64;
+                let nl = p_lo[idx] as f64;
+                let nq = p_qp[idx].max(0.0) as f64;
+                if !nh.is_finite() || !nl.is_finite() {
+                    h_hi_out.push(p_hi[idx]);
+                    h_lo_out.push(p_lo[idx]);
+                    h_qp_out.push(p_qp[idx]);
+                    continue;
+                }
+
+                let mut raw_hi = nh;
+                let mut raw_lo = nl;
+                let mut raw_qp = nq;
+                let mut spread_hi = 2.0_f64;
+                let mut spread_lo = 2.2_f64;
+                if let Some(ref hh) = hrrr_hi {
+                    if hh[idx].is_finite() {
+                        spread_hi = (nh - hh[idx] as f64).abs().clamp(0.5, 14.0);
+                        raw_hi = 0.76 * raw_hi + 0.24 * (hh[idx] as f64);
+                    }
+                }
+                if let Some(ref hl) = hrrr_lo {
+                    if hl[idx].is_finite() {
+                        spread_lo = (nl - hl[idx] as f64).abs().clamp(0.5, 14.0);
+                        raw_lo = 0.76 * raw_lo + 0.24 * (hl[idx] as f64);
+                    }
+                }
+                if let Some(ref hq) = hrrr_qp {
+                    if hq[idx].is_finite() {
+                        raw_qp = 0.75 * raw_qp + 0.25 * (hq[idx] as f64);
+                    }
+                }
+                if let Some(ref rh) = rrfs_hi {
+                    if rh[idx].is_finite() {
+                        raw_hi = 0.85 * raw_hi + 0.15 * (rh[idx] as f64);
+                    }
+                }
+                if let Some(ref rl) = rrfs_lo {
+                    if rl[idx].is_finite() {
+                        raw_lo = 0.85 * raw_lo + 0.15 * (rl[idx] as f64);
+                    }
+                }
+                if let Some(ref rq) = rrfs_qp {
+                    if rq[idx].is_finite() {
+                        raw_qp = 0.85 * raw_qp + 0.15 * (rq[idx] as f64);
+                    }
+                }
+
+                let avg_slice = |pls: &[&[f32]]| -> Option<f64> {
+                    let mut s = 0.0_f64;
+                    let mut cnt = 0usize;
+                    for pl in pls {
+                        let v = pl[idx] as f64;
+                        if v.is_finite() {
+                            s += v;
+                            cnt += 1;
+                        }
+                    }
+                    (cnt > 0).then(|| s / cnt as f64)
+                };
+                let min_slice = |pls: &[&[f32]]| -> Option<f64> {
+                    let mut m = f64::INFINITY;
+                    for pl in pls {
+                        let v = pl[idx] as f64;
+                        if v.is_finite() && v < m {
+                            m = v;
+                        }
+                    }
+                    m.is_finite().then_some(m)
+                };
+                let pw_opt = avg_slice(&nbm_pd_wind);
+                let pc_opt = avg_slice(&nbm_pd_cloud);
+                let pd_opt = avg_slice(&nbm_pd_dew);
+                let fropa_opt = match (min_slice(&nbm_eve_t), min_slice(&nbm_morn_t)) {
+                    (Some(ev), Some(mo)) => Some((ev - mo).clamp(-25.0, 15.0)),
+                    _ => None,
+                };
+                let wind_m = pw_opt.unwrap_or(6.5).clamp(0.0, 45.0);
+                let cloud_m = pc_opt.unwrap_or(45.0).clamp(0.0, 100.0);
+                let dew_m = pd_opt.unwrap_or(raw_lo - 3.5);
+                let det_pop = p_pop_opt
+                    .map(|pp| (pp[idx] as f64).clamp(0.0, 100.0))
+                    .unwrap_or_else(|| if raw_qp >= 0.05 { 60.0 } else { 15.0 });
+
+                let ml_adj = if let Some(mos) = ml_mos.filter(|m| m.is_active()) {
+                    let rh_m = crate::services::ml_mos::magnus_rh_pct(0.5 * (raw_hi + raw_lo), dew_m);
+                    mos.predict_daily_adjustments(&MlMosInput {
+                        ens_high_f: raw_hi,
+                        ens_low_f: raw_lo,
+                        model_hi_spread_f: spread_hi,
+                        model_lo_spread_f: spread_lo,
+                        nbm_minus_gfs_hi_f: 0.0,
+                        nbm_minus_gfs_lo_f: 0.0,
+                        dewpoint_mean_f: dew_m,
+                        rh_mean_pct: rh_m,
+                        wind_mean_mph: wind_m,
+                        cloud_cover_pct: cloud_m,
+                        ens_precip_in: raw_qp,
+                        det_pop_pct: det_pop,
+                        day_of_year: doy,
+                        lat,
+                        lon,
+                        lead_day: (offset_days.max(1)) as usize,
+                        predawn_wind_mph: pw_opt,
+                        predawn_cloud_pct: pc_opt,
+                        predawn_dew_f: pd_opt,
+                        evening_fropa_drop_f: fropa_opt,
+                    })
+                } else {
+                    MlMosAdjustment::default()
+                };
+
+                // Sub-grid 1 km USGS DEM/CDI terrain shift relative to 2.5 km NBM grid cell (`0.025°` box mean)
+                let loc_topo = crate::services::topo::lookup_point_topo(data_dir, lat, lon);
+                let coarse_topo = crate::services::topo::lookup_point_topo(
+                    data_dir,
+                    (lat / 0.03).round() * 0.03,
+                    (lon / 0.03).round() * 0.03,
+                );
+                let hi_topo = snapped_grid_topo_delta_with_pcaps_f(
+                    coarse_topo.as_ref(),
+                    loc_topo.as_ref(),
+                    1.0,
+                    cloud_m,
+                    wind_m,
+                    day_month,
+                    raw_hi,
+                ) * 0.45;
+                let lo_topo = snapped_grid_topo_delta_with_pcaps_f(
+                    coarse_topo.as_ref(),
+                    loc_topo.as_ref(),
+                    0.0,
+                    cloud_m,
+                    wind_m,
+                    day_month,
+                    raw_lo,
+                ) * 0.45;
+
+                // Gently blend ML-MOS v9 spatial delta (0.55 weight on grid vs station) + online NBM bias + 1 km terrain
+                let f_hi = raw_hi - 0.50 * nbm_hb + 0.55 * ml_adj.high_delta_f + hi_topo;
+                let f_lo = (raw_lo - 0.50 * nbm_lb + 0.55 * ml_adj.low_delta_f + lo_topo).min(f_hi);
+                h_hi_out.push(f_hi as f32);
+                h_lo_out.push(f_lo as f32);
+                h_qp_out.push(raw_qp as f32);
             }
         }
-        let tmp = arch_dir.join(format!(".fcst_ar128_{}.tmp", target_date));
-        if std::fs::write(&tmp, &buf).is_ok() {
-            let _ = std::fs::rename(&tmp, &dest);
-        }
+        let tmp_heeler = arch_dir.join(format!(".fcst_ar128_{}.tmp", target_date));
+        write_hwn1_three(
+            &dest_heeler,
+            &tmp_heeler,
+            "heeler_v9_ar128_lead_locked_fcst",
+            &target_date,
+            &h_hi_out,
+            &h_lo_out,
+            &h_qp_out,
+        );
     }
 }
 
-/// Scores lead-locked `128×128` (`16,384`-pixel) forecast rasters against daily 24h `NOAA URMA 2.5 km`
-/// + `1 km MRMS Gauge-Corrected QPE Pass2` (`RQI >= 0.35`) across the full domain and all 7 Arkansas
-/// physiographic regions!
-pub async fn run_spatial_urma_mrms_verification(cache: &CacheStore, data_dir: &str) -> usize {
-    archive_lead_locked_forecast_rasters(data_dir);
+/// Scores lead-locked `128×128` (`16,384`-pixel) Heeler AND matched `NBM v5.1` forecast rasters against daily
+/// 24h `NOAA URMA 2.5 km` + `1 km MRMS Gauge-Corrected QPE Pass2` (`RQI >= 0.35`) across the full domain and
+/// all Arkansas physiographic regions!
+pub async fn run_spatial_urma_mrms_verification(
+    cache: &CacheStore,
+    data_dir: &str,
+    ml_mos: Option<&MlMosEngine>,
+) -> usize {
+    archive_lead_locked_forecast_rasters(Some(cache), data_dir, ml_mos);
     let now_utc = Utc::now();
     // URMA runs ~6h behind real time; wait until >= 12:00 UTC (~6 AM CT) so all 24 CT hours of yesterday are finalized
     if chrono::Timelike::hour(&now_utc) < 12 {
@@ -1629,9 +2171,11 @@ pub async fn run_spatial_urma_mrms_verification(cache: &CacheStore, data_dir: &s
             .format("%Y-%m-%d")
             .to_string();
 
-        // Strictly score lead-locked full-day `fcst_ar128_YYYY-MM-DD.bin` archives (never partial evening tails of live_nbm)
+        // Strictly score lead-locked full-day `fcst_ar128_YYYY-MM-DD.bin` AND optional matched `nbm_ar128_YYYY-MM-DD.bin`
         let fcst_arch_path = arch_dir.join(format!("fcst_ar128_{}.bin", target_date));
+        let nbm_arch_path = arch_dir.join(format!("nbm_ar128_{}.bin", target_date));
         let fcst_arch = crate::services::ar_rasters::ArRasterBundle::from_file(&fcst_arch_path);
+        let nbm_arch = crate::services::ar_rasters::ArRasterBundle::from_file(&nbm_arch_path);
         let fcst_planes: Option<(&[f32], &[f32], &[f32], usize, f64, f64, f64, f64)> =
             if let Some(ref fa) = fcst_arch {
                 match (fa.plane("tmax_f"), fa.plane("tmin_f"), fa.plane("qpf_in")) {
@@ -1702,6 +2246,10 @@ pub async fn run_spatial_urma_mrms_verification(cache: &CacheStore, data_dir: &s
             }
         }
 
+        let nbm_planes = nbm_arch.as_ref().filter(|na| na.grid_n == grid_n).and_then(|na| {
+            Some((na.plane("tmax_f")?, na.plane("tmin_f")?, na.plane("qpf_in")?))
+        });
+
         for (ri, &reg_name) in region_names.iter().enumerate() {
             let mask = &masks[ri];
             let mut n_t = 0usize;
@@ -1711,6 +2259,11 @@ pub async fn run_spatial_urma_mrms_verification(cache: &CacheStore, data_dir: &s
             let mut sum_bias_lo = 0.0_f64;
             let mut n_q = 0usize;
             let mut sum_abs_q = 0.0_f64;
+            let mut n_nbm_t = 0usize;
+            let mut sum_nbm_abs_hi = 0.0_f64;
+            let mut sum_nbm_abs_lo = 0.0_f64;
+            let mut n_nbm_q = 0usize;
+            let mut sum_nbm_abs_q = 0.0_f64;
 
             for i in 0..n_px {
                 if !mask[i] {
@@ -1718,6 +2271,14 @@ pub async fn run_spatial_urma_mrms_verification(cache: &CacheStore, data_dir: &s
                 }
                 let (fh, oh, fl, ol) = (f_hi[i] as f64, o_hi[i] as f64, f_lo[i] as f64, o_lo[i] as f64);
                 if fh.is_finite() && oh.is_finite() && fl.is_finite() && ol.is_finite() {
+                    if let Some((nh_p, nl_p, _)) = nbm_planes {
+                        let (nh, nl) = (nh_p[i] as f64, nl_p[i] as f64);
+                        if nh.is_finite() && nl.is_finite() {
+                            n_nbm_t += 1;
+                            sum_nbm_abs_hi += (nh - oh).abs();
+                            sum_nbm_abs_lo += (nl - ol).abs();
+                        }
+                    }
                     n_t += 1;
                     sum_abs_hi += (fh - oh).abs();
                     sum_abs_lo += (fl - ol).abs();
@@ -1729,18 +2290,26 @@ pub async fn run_spatial_urma_mrms_verification(cache: &CacheStore, data_dir: &s
                     if fq.is_finite() && oq.is_finite() && fq >= 0.0 && oq >= 0.0 {
                         n_q += 1;
                         sum_abs_q += (fq - oq).abs();
+                        if let Some((_, _, nq_p)) = nbm_planes {
+                            let nqv = nq_p[i] as f64;
+                            if nqv.is_finite() && nqv >= 0.0 {
+                                n_nbm_q += 1;
+                                sum_nbm_abs_q += (nqv - oq).abs();
+                            }
+                        }
                     }
                 }
             }
             if n_t == 0 {
                 continue;
             }
-            let (fss10, fss50) = match o_qp_opt {
+            let (fss10, fss50, nbm_fss10) = match o_qp_opt {
                 Some(o_qp) => (
                     compute_fss_5x5(f_qp, o_qp, mask, grid_n, 0.10),
                     compute_fss_5x5(f_qp, o_qp, mask, grid_n, 0.50),
+                    nbm_planes.and_then(|(_, _, nq_p)| compute_fss_5x5(nq_p, o_qp, mask, grid_n, 0.10)),
                 ),
-                None => (None, None),
+                None => (None, None, None),
             };
             cache.upsert_spatial_verification_score(
                 &target_date,
@@ -1753,6 +2322,10 @@ pub async fn run_spatial_urma_mrms_verification(cache: &CacheStore, data_dir: &s
                 (n_q > 0).then(|| sum_abs_q / n_q as f64),
                 fss10,
                 fss50,
+                (n_nbm_t > 0).then(|| sum_nbm_abs_hi / n_nbm_t as f64),
+                (n_nbm_t > 0).then(|| sum_nbm_abs_lo / n_nbm_t as f64),
+                (n_nbm_q > 0).then(|| sum_nbm_abs_q / n_nbm_q as f64),
+                nbm_fss10,
             );
             if ri == 0 {
                 total_scored_px += n_t;

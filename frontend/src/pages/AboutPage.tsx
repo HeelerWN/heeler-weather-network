@@ -185,8 +185,8 @@ export function AboutPage({
           <ul className="list-disc pl-5 space-y-1.5 text-xs sm:text-sm">
             <li>
               <strong>Built for All 3,605 Arkansas Towns:</strong> Blends 10 major U.S., European, German (DWD), Canadian (ECCC) &amp; U.K.
-              weather models plus a <strong>211-member sampled 5-center Grand Ensemble (243-member pool)</strong> down to a 2–3 km grid so every hometown—and any spot you tap on the map—gets local
-              temperatures, calibrated point rainfall exceedance odds (CSGD), snow/ice guidance, modeled 1D elevated bridge-deck vs. highway roadbed pavement temperatures (METRo), and early/most-likely/late arrival windows adjusted for Arkansas hills, valleys, and cold hollows.
+              weather models plus a <strong>243-member 5-center Grand Ensemble (40/40 ICON-EPS + 21/21 GEPS + 182 Dual-AI)</strong> down to a 2–3 km grid so every hometown—and any spot you tap on the map—gets local
+              temperatures, calibrated point rainfall exceedance odds (CSGD + log-odds PoP), snow/ice guidance, modeled 1D elevated bridge-deck ([steel-girder, concrete-deck] structural bounds) vs. USCRN-anchored highway roadbed pavement temperatures (METRo), and early/most-likely/late arrival windows adjusted for Arkansas hills, valleys, and cold hollows.
             </li>
             <li>
               <strong>5-Minute Live Stations &amp; High-Detail Radar:</strong> Checks 160+ live Arkansas airport,
@@ -280,7 +280,7 @@ export function AboutPage({
                   Direct Zero-Quota DWD Open Data v1 (ICON Global 13 km + 40-member ICON-EPS 20 km) &amp; ECCC MSC Datamart (RDPS 10 km + GDPS 15 km + full 21-member GEPS),
                   Operational NOAA GEFS v12 Days 4–8 ensemble features, hindcast-debiased NOAA NMME seasonal multi-model ensemble,
                   NOAA RTMA &amp; URMA 2.5 km (with 2DVar uncertainty &amp; 1 km MRMS Gauge-Corrected QPE Pass2 spatial verification), 2-min NSSL MRMS 1 km severe + Dual-Pol Specific Attenuation PrecipRate + 1 km NSSL FLASH hydrology, and 2-min NOAA/CIMSS ProbSevere v3 —
-                  decoded in parallel into native 128×128 statewide Arkansas rasters plus a <strong>211-member sampled 5-center Grand Ensemble (243-member operational pool on Days 0–7; 203-member 4-center pool on Days 8–14)</strong> (with 100% of Open-Meteo, NWS, MET Norway, IEM, Node 2 &amp; Cloudflare Edge backups preserved), UK Met Office IMPROVER
+                  decoded in parallel into native 128×128 statewide Arkansas rasters plus a <strong>243-member sampled 5-center Grand Ensemble (all 40/40 DWD ICON-EPS + 21/21 ECCC GEPS + 182 Dual-AI via CDF-space Gaussian mixture pooling &amp; Ashman&apos;s D bimodal frontal-split detection; 203-member 4-center pool on Days 8–14)</strong> (with 100% of Open-Meteo, NWS, MET Norway, IEM, Node 2 &amp; Cloudflare Edge backups preserved), UK Met Office IMPROVER
                   seamless 0–2 hr radar-to-NWP blending, 1D Crank–Nicolson METRo elevated concrete bridge-deck vs. highway roadbed heat-balance physics, multi-model [t10, t50, t90] arrival-time quantiles, live U.S. Public-Domain NOAA PSL Convective ROMI MJO, CPC 50 hPa QBO, NCEI ERSSTv5 PDO, EP/CP ENSO Diversity, North American Weather Regimes (NAWR), Official CPC Weeks 3–4 &amp; 30-year ERA5-standardized 10/100/150 hPa stratospheric SSW coupling,
                   NOAA SOLAR-1 (SWFO-L1) propagated solar wind, physical Liljegren outdoor WBGT + Excess Heat Factor (EHF), Srock Hot-Dry-Windy (HDW) wildfire &amp; 3-Tier Flash Drought indices, WSR-88D Dual-Pol QVP bright-band descent + TDS + Schultz 2σ GLM Lightning Jump detection, 1 km
                   USGS DEM/PCAPS cold-pool downscaling, MET Norway titanlib SCT + CrowdQC+ station QC, and front-aware Kalman bias persistence.
@@ -294,13 +294,13 @@ export function AboutPage({
               <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'} gap-3`}>
                 <div className="rounded-xl border border-cyan-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
                   <div className="text-[11px] font-bold uppercase tracking-wide text-cyan-600 dark:text-cyan-400">
-                    Phase 1 · Hybrid Multi-Horizon ML-MOS v8 + CSGD + METRo Pavement Physics
+                    Phase 1 · Hybrid Multi-Horizon ML-MOS v9 + Log-Odds CSGD PoP + USCRN METRo Physics
                   </div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                    Quantile p10/p50/p90, CSGD Point Rainfall Odds, Radiative-Inversion Lows &amp; 1D Bridge Physics
+                    31-Feature Sub-Daily Nocturnal Lows, Log-Odds CSGD PoP + CORP PAV &amp; USCRN-Anchored 1D Bridge Bounds
                   </p>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                    Scientifically matched multi-horizon training across modern 4-year (2022–2026) 0.1°C precision ASOS &amp; 28-airport Arkansas METARs + 1 km USGS DEM Cold-Drainage topography + 20 full Arkansas winters (2006–2026, 8,542 verified ASOS ice/snow obs), upgraded in v8 with Censored Shifted Gamma Distributions (CSGD; Scheuerer &amp; Hamill 2015 + ecPoint convective-spread conditioning: untouched ≥0.01&quot; Wet Brier 0.0929→0.0914 [+1.65% BSS], ≥0.50&quot; Brier −15.0%, CRPS 0.0671&quot;), valley radiative-inversion Daily Low refinement (untouched Low MAE 2.965→2.910°F), 4-season Mondrian Scaled CQR-r + Conformal PID, and implicit Crank–Nicolson 1D METRo multi-layer heat-balance solving for elevated concrete bridge decks vs. highway asphalt roadbeds.
+                    Scientifically matched multi-horizon training across modern 4-year (2022–2026) 0.1°C precision ASOS &amp; 28-airport Arkansas METARs (with 7 spatial-holdout airports permanently quarantined) + 1 km USGS DEM Cold-Drainage topography + 20 full Arkansas winters (2006–2026), upgraded in v9 with a 31-feature sub-daily pre-dawn radiative-decoupling &amp; evening cold-front Daily Low head (untouched Low MAE 2.910→2.491°F, −14.4%), Ranjan &amp; Gneiting (2010) log-odds extremized CSGD PoP + causal CORP PAV recalibration (untouched ≥0.01&quot; Wet Brier 0.0940→0.0907 [+3.54% BSS], ≥0.50&quot; Brier −15.0%), 4-season Mondrian Scaled CQR-r + Conformal PID, and implicit Crank–Nicolson 1D METRo multi-layer solving ([0.14 m steel-girder, 0.24 m concrete-girder] bridge envelope + Chapman &amp; Thornes highway traffic heat flux) anchored to live NOAA USCRN Batesville 50 cm subsurface soil thermistors and verified against NIST IR skin temperatures.
                   </p>
                 </div>
                 <div className="rounded-xl border border-emerald-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
@@ -316,13 +316,13 @@ export function AboutPage({
                 </div>
                 <div className="rounded-xl border border-violet-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
                   <div className="text-[11px] font-bold uppercase tracking-wide text-violet-600 dark:text-violet-400">
-                    Phase 3 v4 + LINDA-P + GOES-19 Pre-Radar CI · 0–2 Hr Storm Nowcaster
+                    Phase 3 v4 + LINDA-P + GOES-19 Pre-Radar CI v2 · 0–2 Hr Storm Nowcaster
                   </div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">
-                    Multi-Sensor NEXRAD + Pre-Radar CI + LINDA-P Anisotropic Exceedance + QVP Melting Layer
+                    Multi-Sensor NEXRAD + 18-Feature Boundary-Layer Pre-Radar CI v2 + LINDA-P + QVP Melting Layer
                   </p>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                    3-member semi-Lagrangian + GOES-19 IR/GLM residual fusion ensemble trained on 90 Arkansas storm days, upgraded with a 12-feature calibrated GOES-19 Pre-Radar Convective Initiation model (13.7M pre-radar cumulus tiles; unseen storm-birth AUC 0.531→0.781, PR-AUC 4.68×), LINDA-P flow-aligned anisotropic storm probabilities (unseen ≥35 dBZ BSS +32.0% / AUC 0.955; ≥45 dBZ BSS +47.2% / AUC 0.949), WSR-88D 360° QVP melting-layer bright-band descent tracking, and Hybrid Dual-Pol MRMS Specific Attenuation R(A) / Hail-Core R(KDP) QPF.
+                    3-member semi-Lagrangian + GOES-19 IR/GLM residual fusion ensemble trained on 90 Arkansas storm days, upgraded with an 18-feature calibrated GOES-19 Boundary-Layer Pre-Radar Convective Initiation v2 model coupling RTMA/HRRR moisture flux convergence, |∇θe|, dewpoint depression, MULI/CAPE03 cap damping &amp; std(Tb13) (13.7M pre-radar cumulus tiles; unseen storm-birth ROC-AUC 0.8015, PR-AUC 0.1678 [5.5× climatology]), LINDA-P flow-aligned anisotropic storm probabilities (unseen ≥35 dBZ BSS +32.0% / AUC 0.955; ≥45 dBZ BSS +47.2% / AUC 0.949), WSR-88D 360° QVP melting-layer bright-band descent tracking, and Hybrid Dual-Pol MRMS Specific Attenuation R(A) / Hail-Core R(KDP) QPF.
                   </p>
                 </div>
                 <div className="rounded-xl border border-rose-500/25 bg-slate-50 dark:bg-slate-950/60 p-4">
@@ -800,8 +800,30 @@ export function AboutPage({
               </div>
               <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
                 <span className="px-2.5 py-1 rounded-lg bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30 font-bold">
-                  Statewide MAE: {fmtDeg(ver.spatial_urma_mrms.statewide_combined_mae_f)}
+                  Heeler MAE: {fmtDeg(ver.spatial_urma_mrms.statewide_combined_mae_f)}
                 </span>
+                {ver.spatial_urma_mrms.statewide_nbm_combined_mae_f != null && (() => {
+                  const sDelta = ver.spatial_urma_mrms!.statewide_matched_delta_mae_f ?? 0;
+                  const sP = ver.spatial_urma_mrms!.statewide_dm_p_value;
+                  const sSig = sP != null && sP < 0.05;
+                  const pillCls = !sSig
+                    ? 'bg-slate-500/10 text-slate-700 dark:text-slate-300 border-slate-500/30'
+                    : sDelta > 0.005
+                    ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                    : 'bg-sky-500/10 text-sky-700 dark:text-sky-300 border-sky-500/30';
+                  return (
+                    <span className={`px-2.5 py-1 rounded-lg border font-bold ${pillCls}`}>
+                      NBM v5.1: {fmtDeg(ver.spatial_urma_mrms!.statewide_nbm_combined_mae_f)}
+                      {sP != null
+                        ? !sSig
+                          ? ` · Tied (p=${sP.toFixed(2)})`
+                          : sDelta > 0
+                          ? ` · Heeler −${sDelta.toFixed(2)}°F (p=${sP < 0.001 ? '<0.001' : sP.toFixed(3)})`
+                          : ` · NBM −${Math.abs(sDelta).toFixed(2)}°F (p=${sP < 0.001 ? '<0.001' : sP.toFixed(3)})`
+                        : ''}
+                    </span>
+                  );
+                })()}
                 {ver.spatial_urma_mrms.statewide_fss_010_25km != null && (
                   <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 font-bold">
                     25 km FSS ≥0.10&quot;: {(ver.spatial_urma_mrms.statewide_fss_010_25km * 100).toFixed(1)}%
@@ -810,7 +832,11 @@ export function AboutPage({
               </div>
             </div>
             <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-2 sm:grid-cols-4'} gap-2 text-xs`}>
-              {ver.spatial_urma_mrms.regions.map((rg) => (
+              {ver.spatial_urma_mrms.regions.map((rg) => {
+                const rDelta = rg.matched_delta_mae_f;
+                const rP = rg.spatial_dm_p_value;
+                const rSig = rP != null && rP < 0.05;
+                return (
                 <div
                   key={rg.region}
                   className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 px-3 py-2 space-y-0.5"
@@ -819,14 +845,27 @@ export function AboutPage({
                     {rg.region}
                   </div>
                   <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
-                    MAE: <strong>{fmtDeg(rg.combined_mae_f)}</strong> ({fmtDeg(rg.tmax_mae_f)} / {fmtDeg(rg.tmin_mae_f)})
+                    Heeler: <strong>{fmtDeg(rg.combined_mae_f)}</strong> ({fmtDeg(rg.tmax_mae_f)} / {fmtDeg(rg.tmin_mae_f)})
                   </div>
+                  {rg.nbm_combined_mae_f != null && (
+                    <div className={`font-mono text-[10.5px] ${!rSig ? 'text-slate-500 dark:text-slate-400' : rDelta != null && rDelta > 0.005 ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-sky-600 dark:text-sky-400 font-semibold'}`}>
+                      NBM: {fmtDeg(rg.nbm_combined_mae_f)}
+                      {rDelta != null
+                        ? !rSig
+                          ? ` · Tied${rP != null ? ` (p=${rP.toFixed(2)})` : ''}`
+                          : rDelta > 0
+                          ? ` · Heeler −${rDelta.toFixed(2)}°F${rP != null ? ` (p=${rP < 0.001 ? '<0.001' : rP.toFixed(3)})` : ''}`
+                          : ` · NBM −${Math.abs(rDelta).toFixed(2)}°F${rP != null ? ` (p=${rP < 0.001 ? '<0.001' : rP.toFixed(3)})` : ''}`
+                        : ''}
+                    </div>
+                  )}
                   <div className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
                     {rg.qpe_mae_in != null ? `QPE MAE ${rg.qpe_mae_in.toFixed(2)}"` : `${rg.pixel_count.toLocaleString()} px`}
                     {rg.fss_010_25km != null ? ` · FSS ${(rg.fss_010_25km * 100).toFixed(0)}%` : ''}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         ) : (
@@ -842,6 +881,77 @@ export function AboutPage({
             <span className="px-2.5 py-1 rounded-lg bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30 font-mono text-[11px] font-semibold">
               128×128 Grid Active · Locking Day 1–2 Rasters
             </span>
+          </div>
+        )}
+
+        {/* Diagnostic Hazard & Live OCV Safety-Gate Verification Strip */}
+        {(ver?.hazard_diagnostics || ver?.ocv_audit) && (
+          <div className="mt-4 pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                Diagnostic Hazard &amp; LLM Safety-Gate Verification (Rolling 30-Day)
+              </h3>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                Automated SQLite Audit · USCRN IR Skin · ASOS FZFG / Onset / QVP · Live OCV
+              </span>
+            </div>
+            <div className={`grid ${viewMode === 'phone' ? 'grid-cols-1' : 'grid-cols-2 sm:grid-cols-4'} gap-2 text-xs`}>
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 px-3 py-2 space-y-0.5">
+                <div className="font-bold text-slate-900 dark:text-white">1D METRo vs. USCRN IR Skin</div>
+                <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                  {ver?.hazard_diagnostics && ver.hazard_diagnostics.uscrn_skin_verified_hours > 0
+                    ? `MAE ${fmtDeg(ver.hazard_diagnostics.uscrn_skin_mae_f)} (${ver.hazard_diagnostics.uscrn_skin_verified_hours}h)`
+                    : 'Logging +1..+12h Batesville skin'}
+                </div>
+                <div className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                  {ver?.hazard_diagnostics?.uscrn_latest_soil_50cm_f != null
+                    ? `50 cm Soil Anchor: ${ver.hazard_diagnostics.uscrn_latest_soil_50cm_f.toFixed(1)}°F`
+                    : 'NOAA USCRN Batesville 8 WNW'}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 px-3 py-2 space-y-0.5">
+                <div className="font-bold text-slate-900 dark:text-white">Freezing Fog (FZFG)</div>
+                <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                  {ver?.hazard_diagnostics && ver.hazard_diagnostics.fzfg_verified_station_days > 0
+                    ? `Brier ${fmtBrier(ver.hazard_diagnostics.fzfg_brier_score)} (${ver.hazard_diagnostics.fzfg_verified_station_days}d)`
+                    : 'Logging 32-hub daily FZFG'}
+                </div>
+                <div className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                  {ver?.hazard_diagnostics && ver.hazard_diagnostics.fzfg_verified_station_days > 0
+                    ? `Obs Events: ${ver.hazard_diagnostics.fzfg_observed_events}${ver.hazard_diagnostics.fzfg_pod_pct != null ? ` · POD ${ver.hazard_diagnostics.fzfg_pod_pct.toFixed(0)}%` : ''}`
+                    : 'Graded vs ASOS FZFG / <1 mi ≤32°F'}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 px-3 py-2 space-y-0.5">
+                <div className="font-bold text-slate-900 dark:text-white">[t10–t90] Onset &amp; 360° QVP</div>
+                <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                  {ver?.hazard_diagnostics && ver.hazard_diagnostics.arrival_windows_verified > 0
+                    ? `80% Win: ${fmtPct(ver.hazard_diagnostics.arrival_capture_80pct)} (t50 ${ver.hazard_diagnostics.arrival_t50_mae_hours?.toFixed(1) ?? '—'}h)`
+                    : 'Tracking pre-onset [t10–t90]'}
+                </div>
+                <div className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                  {ver?.hazard_diagnostics && ver.hazard_diagnostics.qvp_alerts_verified > 0
+                    ? `QVP Changeovers: ${fmtPct(ver.hazard_diagnostics.qvp_changeover_hit_rate_pct)} (${ver.hazard_diagnostics.qvp_alerts_verified})`
+                    : 'QVP rapid-collapse standby'}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 px-3 py-2 space-y-0.5">
+                <div className="font-bold text-slate-900 dark:text-white">LLM Safety Gate (OCV)</div>
+                <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                  {ver?.ocv_audit && ver.ocv_audit.briefings_audited > 0
+                    ? `Clean Pass: ${ver.ocv_audit.clean_pass_rate_pct.toFixed(1)}% (${ver.ocv_audit.briefings_audited.toLocaleString()})`
+                    : 'Active · 0 rewrites today'}
+                </div>
+                <div className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                  {ver?.ocv_audit
+                    ? `Rewrites: ${ver.ocv_audit.claim_rewrites} · Warn Gates: ${ver.ocv_audit.active_warning_overrides}`
+                    : 'Numeric, timing & NWS warning guard'}
+                </div>
+              </div>
+            </div>
           </div>
         )}
 

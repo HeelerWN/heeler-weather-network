@@ -1268,8 +1268,20 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                 services::s3_nwp::fetch_rrfs_s3_snapshot(&state.cache, &state.cfg.data_dir),
                 services::s3_nwp::fetch_ecmwf_s3_snapshot(&state.cache, &state.cfg.data_dir),
             );
-            // Lock lead-archived 128x128 (16,384-pixel) daily forecast rasters immediately before target days expire
-            services::verification::archive_lead_locked_forecast_rasters(&state.cfg.data_dir);
+            // Refresh live zero-quota NOAA USCRN Batesville 50cm soil & 5-min IR skin anchor (30m cache TTL)
+            if let Some(uscrn) = services::road_weather::refresh_uscrn_batesville_obs(&state.http, &state.cache).await {
+                let _ = services::verification::verify_uscrn_batesville_skin_now(&state.cache);
+                info!(
+                    "Live NOAA USCRN Batesville anchor active ({}): 50cm soil={:?}°F (anom={:+.2}°F), IR skin={:?}°F",
+                    uscrn.valid_utc, uscrn.soil_50cm_f, uscrn.deep_soil_anomaly_f, uscrn.surface_skin_temp_f
+                );
+            }
+            // Lock lead-archived 128x128 (16,384-pixel) Heeler + NBM daily forecast rasters before target days expire
+            services::verification::archive_lead_locked_forecast_rasters(
+                Some(&state.cache),
+                &state.cfg.data_dir,
+                Some(&state.ml_mos),
+            );
             let active_convective = hrrr_res
                 .as_ref()
                 .map(|h| h.ar_peaks.mlcape_jkg >= 250 || h.ar_peaks.stp >= 0.3 || h.ar_peaks.uh25_max >= 20.0)
@@ -1463,6 +1475,7 @@ fn spawn_autonomous_scheduler(state: Arc<AppState>) {
                                         )
                                         .await
                                         {
+                                            services::verification::log_qvp_scan_if_rapid_collapse(&st_clone.cache, site_id, &r);
                                             st_clone.cache.set(&ckey, &r, 7200);
                                         }
                                     }
@@ -4249,6 +4262,15 @@ async fn build_home_forecast(
                             &home_resp.location.asos_station,
                             &home_resp.hourly,
                         );
+                        services::verification::log_home_hazard_and_pavement_predictions(
+                            &state.cache,
+                            &home_resp.location.id,
+                            &home_resp.location.asos_station,
+                            &home_resp.hourly,
+                            &home_resp.weekly,
+                            home_resp.arrival_timings.as_ref(),
+                        );
+                        state.cache.flush_ocv_telemetry();
                     }
                     return Ok(home_resp);
                 }
@@ -4839,6 +4861,7 @@ async fn build_precip_response(
                 lat: p.lat,
                 lon: p.lon,
                 lead_day: 0,
+                ..Default::default()
             });
             if let Some(c) = adj.csgd {
                 p.csgd_rainfall = Some(models::CsgdRainfallOdds {
@@ -10140,13 +10163,13 @@ async fn about_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             "NOAA / National Weather Service (api.weather.gov — 6 bordering WFOs: LZK, TSA, MEG, SHV, JAN, SGF + IBW Emergency/PDS alerts, WPC HeatRisk, physics-based Liljegren WBGT & zero-quota gridpoint/QPF backup)".into(),
             "Direct Zero-Quota Operational Open-Data Feeds (AWS S3 / NOMADS / DWD Open Data v1 / ECCC MSC Datamart / CPC NMME / ECMWF Open Data): NOAA NBM v5.1 2.5 km (true 12-hour continuous TMAX/TMIN, p10/p90 spread, PoP12, probabilistic FICEAC ice/PTYPE/SNOWLR & hourly 2.5 km curves), NOAA HRRR 3 km (hourly surface + MLCAPE/MLCIN, SRH, exact 0–3 km & 0–1 km shear, SHERBS3, 0–6 km shear, STP/SCP, winter p-type, HRRR-Smoke, 3 km snowpack SNOD & topsoil moisture MSTAV), NOAA HRRR 15-Minute Sub-Hourly wrfsubhf, Operational NOAA RRFS v1 3 km CONUS (84h via AWS s3://noaa-rrfs-ops-pds), ECMWF IFS 0.1° (~9 km) Open Data (925/850/700/500 hPa Birk wet-bulb warm-nose profiles, exact 0–3 km shear, 700 hPa omega ascent, 850 hPa LLJ, 700–500 hPa EML lapse rates & PWAT), ECMWF AIFS v2 & AIFS-ENS v2 Open Data, Operational NOAA AIGFS v1.1 & 31-Member EAGLE AIGEFS / 62-Member HGEFS, Direct DWD Open Data v1 (ICON 13 km + 40-Member ICON-EPS 20 km), Direct ECCC MSC Datamart (RDPS 10 km + GDPS 15 km + 21-Member GEPS), Operational NOAA GEFS v12 Days 4–8 Ensemble Features, Hindcast-Debiased NOAA NMME Seasonal Multi-Model Ensemble, NOAA RTMA 2.5 km & Unconstrained NOAA URMA 2.5 km Reference Analysis (16,384-pixel statewide spatial verification), live 2-minute NSSL MRMS 1 km Severe + Dual-Pol PrecipRate + 24h Gauge-Corrected QPE Pass2 + 1 km NSSL FLASH, and live 2-minute NOAA/CIMSS ProbSevere v3".into(),
             "Native 3 km NOAA REFS v1.0 (14-Member Time-Lagged CONUS Storm-Scale Ensemble: 1 RRFS det + 5 fresh RRFS ens + 6 6h-lagged RRFS + 2 HRRR, 60-hour horizon via AWS s3://noaa-rrfs-ops-pds + NOMADS fallback, replacing HREF/SREF): 2–5 km Updraft Helicity supercell rotation swaths (MXUPHL >25/>75/>150 m²/s²), Official Flash Flood & Intense Rainfall Index (FFRI/PPFFG), Localized Probability-Matched Mean (LPMM) QPF, 3 km storm cores (>50 dBZ), CAPE/Helicity & heavy rain/snow bands".into(),
-            "10-Model Physics + Dual-AI Hybrid (NOAA NBM v5.1 2.5km, standalone NOAA HRRR 3km, NOAA RRFS v1 3km CONUS, ECMWF IFS 9km, ECMWF AIFS v2, NOAA GFS, Direct DWD ICON 13km, Direct ECCC RDPS 10km + GDPS 15km, UK Met Office PoP/Precip & NOAA AIGFS v1.1/AIGEFS) anchored by deduplicated Direct AWS S3 NBM v5.1 12h TMAX/TMIN, Low-specific Arkansas nocturnal inversion priors, Modeled 1D METRo Implicit Crank–Nicolson Bridge-Deck (0.18 m / 7-inch AASHTO concrete slab) & Highway Asphalt Roadbed (0.56 m 3-layer soil-coupled column) Pavement Temperature Solver, Phase 1 Custom Arkansas Hybrid Multi-Horizon ML-MOS v8 + Scheuerer & Hamill (2015) CSGD Sub-Grid Probabilistic Rainfall (modern 2022–2026 precision ASOS + 28-station terrain + 20 full Arkansas winters 2006–2026 ice/snow obs + 1 km USGS DEM Cold-Drainage Index + Valley Radiative-Inversion Low Head + 4-Season Mondrian Scaled CQR-r + online Conformal PID / AgACI + calibrated point probabilities >=0.01\"..>=2.00\") + Explicit Multi-Model [t10, t50, t90] Hazard Arrival-Time Quantiles + Front-Aware Hours 0–12 Kalman Bias Persistence, 211-Member Sampled 5-Center Dual-AI Grand Ensembles (243-member operational pool on Days 0–7 across ECMWF, NOAA, DWD, ECCC & UKMO; 203-member 4-center pool on Days 8–14), 3-Model Dual-AI 500mb/850mb Upper-Air Steering Blend, Hindcast-Debiased NOAA NMME + ECMWF EC46/SEAS5 1-Month & 3-Month Seasonal Ensembles + Open-Meteo, NWS & MET Norway Global ECMWF multi-tier backups (zero backup sources removed)".into(),
+            "10-Model Physics + Dual-AI Hybrid (NOAA NBM v5.1 2.5km, standalone NOAA HRRR 3km, NOAA RRFS v1 3km CONUS, ECMWF IFS 9km, ECMWF AIFS v2, NOAA GFS, Direct DWD ICON 13km, Direct ECCC RDPS 10km + GDPS 15km, UK Met Office PoP/Precip & NOAA AIGFS v1.1/AIGEFS) anchored by deduplicated Direct AWS S3 NBM v5.1 12h TMAX/TMIN, Low-specific Arkansas nocturnal inversion priors, Modeled 1D METRo Implicit Crank–Nicolson Bridge-Deck ([0.14 m steel-girder, 0.18 m reference slab, 0.24 m concrete-girder] envelope) & Highway Asphalt Roadbed (0.56 m 3-layer column anchored to live NOAA USCRN Batesville 50 cm subsurface thermistors & verified against NIST IR skin temperatures) Pavement Solver, Phase 1 Custom Arkansas Hybrid Multi-Horizon ML-MOS v9 + Ranjan & Gneiting (2010) Log-Odds Extremized PoP + CORP PAV + Scheuerer & Hamill (2015) CSGD Sub-Grid Probabilistic Rainfall (31-feature Sub-Daily Pre-Dawn Radiative-Decoupling & Evening-Fropa Daily Low Head + 7 permanently quarantined spatial-holdout airports + 4-Season Mondrian Scaled CQR-r + online Conformal PID / AgACI + calibrated point probabilities >=0.01\"..>=2.00\") + Explicit Multi-Model [t10, t50, t90] Hazard Arrival-Time Quantiles + Front-Aware Hours 0–12 Kalman Bias Persistence, Full 243-Member Sampled 5-Center Dual-AI Grand Ensembles with Exact CDF-Space Mixture Pooling & Ashman's D Bimodal Frontal-Split Detection (51 ECMWF IFS-ENS + 51 ECMWF AIFS-ENS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 18 UKMO + 40/40 DWD ICON-EPS + 21/21 ECCC GEPS on Days 0–5/7; 203-member 4-center pool on Days 8–14), 3-Model Dual-AI 500mb/850mb Upper-Air Steering Blend, Hindcast-Debiased NOAA NMME + ECMWF EC46/SEAS5 1-Month & 3-Month Seasonal Ensembles + Open-Meteo, NWS & MET Norway Global ECMWF multi-tier backups (zero backup sources removed)".into(),
             "Phase 2 Custom Arkansas Neural-Kernel 3D Terrain Kriging v5 Microclimate Model (PyTorch GPU -> <25 µs Pure Rust; trained on 487,433 3-year hourly observations across 40 Arkansas ASOS/AWOS stations + 1 km USGS 3DEP DEM; adapts 3D Matérn-3/2 along/cross-wind, elevation, ridge-barrier & cold-drainage covariance to live weather regimes — reducing unseen holdout MAE vs. raw IDW and IDW+Topo on 8 completely unseen Arkansas stations including nocturnal radiative inversions)".into(),
-            "Phase 3 v4 Custom Heeler AI 0–2 Hour 90-Day Multi-Season 3-Model Ensemble Multi-Sensor Storm Nowcaster + LINDA-P Flow-Aligned Anisotropic Stochastic Exceedance + Calibrated GOES-19 Pre-Radar Convective Initiation + Dual-Pol MRMS PrecipRate QPF (semi-Lagrangian optical-flow warp + GOES-19 IR/GLM multi-scale residual fusion ensemble + Pulkkinen et al. 2019/2021 LINDA-P P(Z>=35/45 dBZ) exceedance swaths + Mecikalski & Bedka 2006 / LightningCast pre-radar storm-initiation detector trained on 13.7M Arkansas cumulus tiles; unseen test metrics: Composite CSI 0.3850, CSI≥20 0.6506, CSI≥35 0.3251, LINDA-P BSS +32.0% / AUC 0.9552, Pre-Radar CI AUC 0.7811)".into(),
+            "Phase 3 v4 Custom Heeler AI 0–2 Hour 90-Day Multi-Season 3-Model Ensemble Multi-Sensor Storm Nowcaster + LINDA-P Flow-Aligned Anisotropic Stochastic Exceedance + Calibrated 18-Feature GOES-19 Boundary-Layer Pre-Radar Convective Initiation v2 + Dual-Pol MRMS PrecipRate QPF (semi-Lagrangian optical-flow warp + GOES-19 IR/GLM multi-scale residual fusion ensemble + Pulkkinen et al. 2019/2021 LINDA-P P(Z>=35/45 dBZ) exceedance swaths + Mecikalski & Bedka 2006 / Banacos & Schultz 2005 pre-radar storm-initiation detector coupling RTMA/HRRR moisture flux convergence, |∇θe|, dewpoint depression & std(Tb13) across 13.7M Arkansas cumulus tiles; unseen test metrics: Composite CSI 0.3850, CSI≥20 0.6506, CSI≥35 0.3251, LINDA-P BSS +32.0% / AUC 0.9552, Pre-Radar CI v2 ROC-AUC 0.8015 / PR-AUC 0.1678)".into(),
             "NOAA Storm Prediction Center (SPC Day 1–3 Convective Outlooks incl. March 2026 CIG1–3 & 75%/90% Wind Tiers + Day 3 cigprob, Live Mesoscale Discussions, Day 4–8 Extended Severe Outlooks paired with population-debiased Arkansas Severe ML v6 [5-year HRRR v4 era 2021–2025 + nocturnal 06Z/09Z HRRR + DCAPE/QLCS Rear-Inflow-Jet/SHERBS3 HSLC predictors + MRMS MESH & convective-gated RotationTrack + 14-member 3 km REFS fusion; unseen 2025 holdout AUC 0.919 Wind / 0.925 Hail / 0.924 Combined / 0.988 Sig-Tornado] + 26-Year Frozen-Physics GEFS v12 Days 4–8 Severe ML v2 [2000–2025 reforecast+operational; unseen 2025 AUC 0.862 / LSR 0.880 / BSS +0.149], Day 1–2 Fire Weather Outlooks & Local Storm Reports)".into(),
             "NOAA Weather Prediction Center (WPC Day 1–3 Excessive Rainfall Flash Flood Outlooks, 7-Day HeatRisk v2 & Winter Storm Severity Index WSSI), NOAA Climate Prediction Center (CPC Live 14-Day AO/NAO/PNA Teleconnections, 6–10 Day, 8–14 Day, Week 3–4, 1-Month & 3-Month Seasonal Outlooks & Live Pacific ENSO ONI), U.S. Public-Domain NOAA PSL Convective ROMI MJO Index (Kiladis et al. 2014), and 30-Year 1991–2020 ERA5-Standardized 10/100/150 hPa Stratospheric Polar Vortex SSW Coupling".into(),
             "NOAA Space Weather Prediction Center (SWPC — Live G/R/S Geomagnetic, Radio Blackout & Solar Radiation Scales, 1-min & 3-day Kp Index, Operational NOAA SOLAR-1 (SWFO-L1) / DSCOVR / ACE L1 Solar Wind & Propagated 1-Hr Earth-Arrival Telemetry, GOES-19 X-Ray Flare Flux, OVATION Aurora Oval & GOES-19 SUVI Solar Imagery powering the Arkansas Space Weather, Aurora, Interactive Star Dome, 7-Day Moon Phase Calendar & 13-Shower Meteor Forecast)".into(),
-            "NOAA GOES-19 (GOES-East) Geostationary Satellite (AWS Open Data — 5-minute 2 km Band 13 Clean IR cloud tops, Calibrated 12-Feature Pre-Radar Convective Initiation (15–60 min storm formation before 20 dBZ radar echo), Band 7/13 Fog & Low-Stratus BTD, 0.5 km Daytime Visible, 20-second GLM Total Lightning & Schultz 2-sigma storm-object Lightning-Jump detector, and persistence-gated ABI-L2-FDCC Active Wildfire Hotspots)".into(),
+            "NOAA GOES-19 (GOES-East) Geostationary Satellite (AWS Open Data — 5-minute 2 km Band 13 Clean IR cloud tops, Calibrated 18-Feature Boundary-Layer Pre-Radar Convective Initiation v2 (15–60 min storm formation before 20 dBZ radar echo, ROC-AUC 0.8015), Band 7/13 Fog & Low-Stratus BTD, 0.5 km Daytime Visible, 20-second GLM Total Lightning & Schultz 2-sigma storm-object Lightning-Jump detector, and persistence-gated ABI-L2-FDCC Active Wildfire Hotspots)".into(),
             "NOAA NEXRAD Level II Super-Resolution Radar (AWS Open Data s3://unidata-nexrad-level2 — KLZK, KSRX, KNQA, KSHV, KSGF, KPAH, KDGX with live 4/3-Earth beam height HUD, Ryzhkov et al. 2016 360° Azimuthal Quasi-Vertical Profile QVP Melting-Layer Bright-Band Height & Descent-Rate Collapse Tracker, 0°C/-10°C Wet-Bulb Isotherm-Anchored 3D ZDR Column Depth, split-cut velocity dealiasing, Hybrid R(A)/R(KDP) QPE & automated TDS diagnostics)".into(),
             "NOAA National Water Prediction Service (NWPS v1 — Live Arkansas & border river flood stage gauges) & NOAA NSSL FLASH 1 km Flash-Flood Guidance".into(),
             "U.S. EPA AirNow / Arkansas DEQ (Primary official ground-monitor US AQI, Open-Meteo CAMS backup) & U.S. EPA Envirofacts Hourly UV Index".into(),

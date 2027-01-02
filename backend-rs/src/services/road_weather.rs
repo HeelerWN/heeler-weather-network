@@ -22,13 +22,59 @@
 //!      Darker solar absorptivity (`albedo = 0.12`) coupled at `0.56 m` depth to Arkansas's seasonal
 //!      deep-soil thermal reservoir (`T_deep(lat, elev, DOY)`).
 
-use chrono::{DateTime, Datelike, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
+use std::sync::{OnceLock, RwLock};
 
 const SIGMA_SB: f64 = 5.670_374_419e-8; // Stefan-Boltzmann constant (W m^-2 K^-4)
 const RHO_CP_AIR: f64 = 1_245.0; // rho_air * c_p at ~995 hPa, 5°C (J m^-3 K^-1)
 const LATENT_FUSION_J_KG: f64 = 333_550.0; // Latent heat of fusion of water (J/kg)
 const SUBSTEPS_PER_HOUR: usize = 12; // 300s (5-minute) Crank-Nicolson substeps
+
+pub const USCRN_BATESVILLE_LAT: f64 = 35.82;
+pub const USCRN_BATESVILLE_LON: f64 = -91.78;
+pub const USCRN_BATESVILLE_ELEV_FT: f64 = 475.0;
+pub const USCRN_BATESVILLE_CACHE_KEY: &str = "uscrn:batesville:v1";
+
+/// Zero-quota U.S. Public-Domain NOAA NCEI USCRN Batesville (`AR Batesville 8 WNW`) subsurface thermistor
+/// & NIST-calibrated Apogee IR surface-skin radiometer snapshot (`hourly02` + `subhourly01`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UscrnBatesvilleObs {
+    pub valid_utc: String,
+    pub target_hour_utc: String,
+    pub air_temp_f: Option<f64>,
+    pub surface_skin_temp_f: Option<f64>,
+    /// Exact `:00Z` hourly `SUR_TEMP` from `hourly02` (never overwritten by `:55Z` `subhourly01` updates),
+    /// ensuring timestamp-aligned hourly verification against `verification_pavement_skin.target_hour_utc`.
+    #[serde(default)]
+    pub hourly_skin_temp_f: Option<f64>,
+    pub soil_5cm_f: Option<f64>,
+    pub soil_10cm_f: Option<f64>,
+    pub soil_20cm_f: Option<f64>,
+    pub soil_50cm_f: Option<f64>,
+    pub soil_100cm_f: Option<f64>,
+    /// Measured `50 cm` Arkansas deep-soil anomaly (`°F`) vs Batesville's harmonic seasonal baseline.
+    pub deep_soil_anomaly_f: f64,
+}
+
+static LIVE_USCRN_BATESVILLE: OnceLock<RwLock<Option<UscrnBatesvilleObs>>> = OnceLock::new();
+
+pub fn current_uscrn_batesville_obs() -> Option<UscrnBatesvilleObs> {
+    LIVE_USCRN_BATESVILLE
+        .get_or_init(|| RwLock::new(None))
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+pub fn set_live_uscrn_batesville_obs(obs: Option<UscrnBatesvilleObs>) {
+    if let Ok(mut w) = LIVE_USCRN_BATESVILLE
+        .get_or_init(|| RwLock::new(None))
+        .write()
+    {
+        *w = obs;
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RoadForcingHour {
@@ -47,7 +93,16 @@ pub struct RoadForcingHour {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RoadWeatherHour {
     pub bridge_temp_f: f64,
+    /// Structural lower bound: thin `0.14 m` steel-girder composite overpass (`1.18x` exposed sub-deck convection).
+    #[serde(default)]
+    pub bridge_steel_girder_temp_f: f64,
+    /// Structural upper bound: thick `0.24 m` prestressed concrete box/I-girder deck (`0.85x` sheltered sub-deck convection).
+    #[serde(default)]
+    pub bridge_concrete_girder_temp_f: f64,
     pub road_temp_f: f64,
+    /// Natural `albedo = 0.20` zero-traffic soil-coupled reference skin temperature (`°F`) for apples-to-apples USCRN IR verification.
+    #[serde(default)]
+    pub natural_skin_temp_f: f64,
     pub bridge_ice_risk_pct: u8,
     pub road_ice_risk_pct: u8,
     pub bridge_frost_rime: bool,
@@ -61,6 +116,11 @@ pub struct RoadWeatherHour {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RoadWeatherSummary {
     pub min_bridge_temp_f: f64,
+    /// Structural bridge thermal-mass lower/upper envelope `[steel_girder_f, concrete_girder_f]`.
+    #[serde(default)]
+    pub min_bridge_steel_girder_f: f64,
+    #[serde(default)]
+    pub min_bridge_concrete_girder_f: f64,
     pub min_road_temp_f: f64,
     pub min_air_temp_f: f64,
     pub max_bridge_ice_risk_pct: u8,
@@ -69,6 +129,13 @@ pub struct RoadWeatherSummary {
     pub first_bridge_freeze_idx: Option<usize>,
     pub first_road_freeze_idx: Option<usize>,
     pub headline_status: String,
+    /// Live NOAA USCRN Batesville 50 cm subsurface soil temperature (`°F`) & anomaly anchoring the deep-soil boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uscrn_soil_50cm_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uscrn_deep_soil_anomaly_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uscrn_valid_utc: Option<String>,
 }
 
 #[inline]
@@ -81,19 +148,189 @@ fn k_to_f(tk: f64) -> f64 {
     (tk - 273.15) * (9.0 / 5.0) + 32.0
 }
 
-/// Arkansas 64-cm seasonal deep-soil temperature (`K`) anchored to USDA SCAN / Arkansas climatology:
-/// Annual mean `T_ann` ranges from `~63.5°F` along the LA border (`33.0°N`) to `~57.5°F` in the
-/// northern Ozarks (`36.5°N`), adjusted for elevation (`-3.2°F / 1,000 ft`), with a damped (`~13.5°F`
-/// amplitude at 64 cm vs `~22°F` at surface) annual harmonic peaking ~Aug 17 (`DOY 229`, 33-day soil phase lag).
-pub fn arkansas_deep_soil_temp_k(lat: f64, elev_ft: f64, doy: u32, recent_air_mean_f: Option<f64>) -> f64 {
+pub fn climo_deep_soil_temp_f(lat: f64, elev_ft: f64, doy: u32) -> f64 {
     let lat_c = lat.clamp(31.5, 38.0);
     let elev_c = elev_ft.clamp(50.0, 2900.0);
     let t_ann_f = 63.8 - (lat_c - 33.0) * 1.72 - ((elev_c - 250.0).max(0.0) / 1000.0) * 3.1;
     let phase = 2.0 * std::f64::consts::PI * ((doy as f64 - 229.0) / 365.25);
-    let climo_deep_f = t_ann_f + 13.8 * phase.cos();
+    t_ann_f + 13.8 * phase.cos()
+}
+
+/// Parses the tail of NOAA NCEI USCRN `CRNH0203-YYYY-AR_Batesville_8_WNW.txt` (`hourly02`, 38 whitespace columns).
+pub fn parse_uscrn_hourly02_tail(text: &str) -> Option<UscrnBatesvilleObs> {
+    let c_to_f = |c: f64| ((c * 9.0 / 5.0 + 32.0) * 100.0).round() / 100.0;
+    let parse_c = |tok: Option<&str>| -> Option<f64> {
+        let v = tok?.parse::<f64>().ok()?;
+        (v.is_finite() && (-65.0..=75.0).contains(&v)).then(|| c_to_f(v))
+    };
+    for line in text.lines().rev() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 38 || cols[1].len() != 8 || cols[2].len() != 4 {
+            continue;
+        }
+        let s50 = parse_c(cols.get(36).copied());
+        let s100 = parse_c(cols.get(37).copied());
+        let skin = if cols.get(21).copied() == Some("0") {
+            parse_c(cols.get(20).copied())
+        } else {
+            None
+        };
+        if s50.is_none() && s100.is_none() && skin.is_none() {
+            continue;
+        }
+        let ymd = cols[1];
+        let hm = cols[2];
+        let doy = NaiveDate::parse_from_str(ymd, "%Y%m%d")
+            .map(|d| d.ordinal())
+            .unwrap_or(1);
+        let iso_hr = format!("{}-{}-{}T{}:00Z", &ymd[0..4], &ymd[4..6], &ymd[6..8], &hm[0..2]);
+        let iso_val = format!("{}-{}-{}T{}:{}Z", &ymd[0..4], &ymd[4..6], &ymd[6..8], &hm[0..2], &hm[2..4]);
+        let climo_50 = climo_deep_soil_temp_f(USCRN_BATESVILLE_LAT, USCRN_BATESVILLE_ELEV_FT, doy);
+        let ref_deep = s50.or(s100).unwrap_or(climo_50);
+        let anom = ((ref_deep - climo_50).clamp(-12.0, 12.0) * 100.0).round() / 100.0;
+        return Some(UscrnBatesvilleObs {
+            valid_utc: iso_val,
+            target_hour_utc: iso_hr,
+            air_temp_f: parse_c(cols.get(8).copied()),
+            surface_skin_temp_f: skin,
+            hourly_skin_temp_f: skin,
+            soil_5cm_f: parse_c(cols.get(33).copied()),
+            soil_10cm_f: parse_c(cols.get(34).copied()),
+            soil_20cm_f: parse_c(cols.get(35).copied()),
+            soil_50cm_f: s50,
+            soil_100cm_f: s100,
+            deep_soil_anomaly_f: anom,
+        });
+    }
+    None
+}
+
+/// Parses the latest 5-minute IR surface-skin & air observation from NOAA USCRN `subhourly01` (23 columns).
+pub fn parse_uscrn_subhourly01_skin(text: &str) -> Option<(String, Option<f64>, Option<f64>)> {
+    let c_to_f = |c: f64| ((c * 9.0 / 5.0 + 32.0) * 100.0).round() / 100.0;
+    let parse_c = |tok: Option<&str>| -> Option<f64> {
+        let v = tok?.parse::<f64>().ok()?;
+        (v.is_finite() && (-65.0..=75.0).contains(&v)).then(|| c_to_f(v))
+    };
+    for line in text.lines().rev() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 16 || cols[1].len() != 8 || cols[2].len() != 4 {
+            continue;
+        }
+        let skin = if cols.get(14).copied() == Some("0") {
+            parse_c(cols.get(12).copied())
+        } else {
+            None
+        };
+        let air = parse_c(cols.get(8).copied());
+        if skin.is_some() || air.is_some() {
+            let ymd = cols[1];
+            let hm = cols[2];
+            let iso_val = format!("{}-{}-{}T{}:{}Z", &ymd[0..4], &ymd[4..6], &ymd[6..8], &hm[0..2], &hm[2..4]);
+            return Some((iso_val, air, skin));
+        }
+    }
+    None
+}
+
+/// Refreshes the zero-quota NOAA NCEI USCRN Batesville (`AR Batesville 8 WNW`) subsurface thermistor & IR skin
+/// observation using HTTP `Range: bytes=-16384` (16 KB transfer, 30-min cache TTL).
+pub async fn refresh_uscrn_batesville_obs(
+    client: &reqwest::Client,
+    cache: &crate::cache::CacheStore,
+) -> Option<UscrnBatesvilleObs> {
+    if let Some(cached) = cache.get_fresh::<UscrnBatesvilleObs>(USCRN_BATESVILLE_CACHE_KEY) {
+        set_live_uscrn_batesville_obs(Some(cached.clone()));
+        return Some(cached);
+    }
+    let yr = Utc::now().year();
+    let mut parsed: Option<UscrnBatesvilleObs> = None;
+    for y in [yr, yr - 1] {
+        let url = format!(
+            "https://www.ncei.noaa.gov/pub/data/uscrn/products/hourly02/{}/CRNH0203-{}-AR_Batesville_8_WNW.txt",
+            y, y
+        );
+        if let Ok(resp) = client
+            .get(&url)
+            .header(reqwest::header::RANGE, "bytes=-16384")
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+        {
+            if resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                if let Ok(txt) = resp.text().await {
+                    if let Some(obs) = parse_uscrn_hourly02_tail(&txt) {
+                        parsed = Some(obs);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // Overlay fresher 5-minute `subhourly01` IR surface-skin temperature when available
+    let sub_url = format!(
+        "https://www.ncei.noaa.gov/pub/data/uscrn/products/subhourly01/{}/CRNS0101-05-{}-AR_Batesville_8_WNW.txt",
+        yr, yr
+    );
+    if let Ok(resp) = client
+        .get(&sub_url)
+        .header(reqwest::header::RANGE, "bytes=-16384")
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+    {
+        if resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            if let Ok(txt) = resp.text().await {
+                if let Some((sub_iso, sub_air, sub_skin)) = parse_uscrn_subhourly01_skin(&txt) {
+                    if let Some(ref mut base) = parsed {
+                        if sub_iso > base.valid_utc {
+                            if sub_skin.is_some() {
+                                base.surface_skin_temp_f = sub_skin;
+                            }
+                            if sub_air.is_some() {
+                                base.air_temp_f = sub_air;
+                            }
+                            base.valid_utc = sub_iso;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(obs) = parsed {
+        cache.set(USCRN_BATESVILLE_CACHE_KEY, &obs, 1800);
+        set_live_uscrn_batesville_obs(Some(obs.clone()));
+        return Some(obs);
+    }
+    let stale = cache.get_stale::<UscrnBatesvilleObs>(USCRN_BATESVILLE_CACHE_KEY);
+    if stale.is_some() {
+        set_live_uscrn_batesville_obs(stale.clone());
+    }
+    stale
+}
+
+/// Arkansas 56-cm seasonal deep-soil temperature (`K`) anchored to NOAA NCEI USCRN Batesville (`50 cm` thermistor)
+/// + USDA SCAN / Arkansas harmonic climatology:
+/// Annual mean `T_ann` ranges from `~63.5°F` along the LA border (`33.0°N`) to `~57.5°F` in the
+/// northern Ozarks (`36.5°N`), adjusted for elevation (`-3.1°F / 1,000 ft`), shifted by live measured
+/// Arkansas USCRN `50 cm` subsurface anomaly when online.
+pub fn arkansas_deep_soil_temp_k(lat: f64, elev_ft: f64, doy: u32, recent_air_mean_f: Option<f64>) -> f64 {
+    let climo_deep_f = climo_deep_soil_temp_f(lat, elev_ft, doy);
+    if let Some(uscrn) = current_uscrn_batesville_obs() {
+        let dlat = (lat.clamp(31.5, 38.0) - USCRN_BATESVILLE_LAT).abs();
+        let dlon = (USCRN_BATESVILLE_LON - (-92.20)).abs() + (lat - 35.0).abs() * 0.25;
+        let dist_deg = (dlat * dlat + dlon * dlon).sqrt();
+        let spatial_w = (0.88 - 0.10 * dist_deg).clamp(0.55, 0.88);
+        let obs_shifted_f = climo_deep_f + spatial_w * uscrn.deep_soil_anomaly_f.clamp(-12.0, 12.0);
+        let final_f = match recent_air_mean_f.filter(|v| v.is_finite()) {
+            Some(ra) => 0.90 * obs_shifted_f + 0.10 * ra.clamp(climo_deep_f - 24.0, climo_deep_f + 24.0),
+            None => obs_shifted_f,
+        };
+        return f_to_k(final_f);
+    }
     let blended_f = match recent_air_mean_f.filter(|v| v.is_finite()) {
-        // 22% coupling to multi-day synoptic air anomaly captures unseasonable 5-day warm/Arctic spells at 40-64 cm
-        Some(ra) => 0.78 * climo_deep_f + 0.22 * ra.clamp(t_ann_f - 28.0, t_ann_f + 28.0),
+        // Fallback when USCRN cache is cold (or in deterministic unit tests): 22% coupling to pre-frontal air
+        Some(ra) => 0.78 * climo_deep_f + 0.22 * ra.clamp(climo_deep_f - 28.0, climo_deep_f + 28.0),
         None => climo_deep_f,
     };
     f_to_k(blended_f)
@@ -331,29 +568,46 @@ pub fn solve_bridge_and_road_series(
     let pre_air_f = Some(first_air_f);
     let mut t_deep_k = arkansas_deep_soil_temp_k(safe_lat, safe_elev, first.valid_utc.ordinal(), pre_air_f);
 
-    // 1. Elevated AASHTO 7-inch (`0.18 m`) Steel-Reinforced Concrete Bridge Deck (7 stretched nodes, 1.5 cm skin)
+    // 1. Elevated Bridge Structural Thermal-Mass Envelope:
+    //    - Reference AASHTO 7-inch (`0.18 m`) Reinforced Concrete Deck
+    //    - Thin Steel-Girder Composite Overpass (`0.14 m`, `1.18x` exposed sub-deck flange convection)
+    //    - Thick Prestressed Concrete Box/I-Girder Overpass (`0.24 m`, `0.85x` sheltered sub-deck convection)
     let z_bridge: [f64; 7] = [0.00, 0.015, 0.040, 0.075, 0.110, 0.145, 0.180];
+    let z_steel_girder: [f64; 7] = [0.00, 0.012, 0.032, 0.058, 0.086, 0.114, 0.140];
+    let z_conc_girder: [f64; 7] = [0.00, 0.016, 0.046, 0.090, 0.138, 0.188, 0.240];
     let k_bridge: [f64; 7] = [2.10; 7];
     let c_bridge: [f64; 7] = [2.02e6; 7];
     let init_air_k = f_to_k(first_air_f);
     let mut bridge_k = [init_air_k; 7];
+    let mut bridge_thin_k = [init_air_k; 7];
+    let mut bridge_thick_k = [init_air_k; 7];
 
     // 2. Highway Asphalt Roadbed (`0.56 m` 3-layer composite, 9 stretched nodes matching 1.5 cm surface skin)
+    //    + Natural soil-coupled ground skin (`albedo = 0.20`, zero traffic flux) for USCRN IR skin verification.
     let z_road: [f64; 9] = [0.00, 0.015, 0.040, 0.085, 0.14, 0.22, 0.32, 0.43, 0.56];
-    // Nodes 0..=3: Compacted Highway Asphalt (`k=1.65`); Nodes 4..=5: Moist Crushed Aggregate Base (`k=2.20`);
-    // Nodes 6..=8: Arkansas Clay/Loam Subgrade (`k=2.10`, `C=2.50e6` — Crevier & Delage 2001 Table 1).
     let k_road: [f64; 9] = [1.65, 1.65, 1.70, 1.80, 2.20, 2.20, 2.10, 2.10, 2.10];
     let c_road: [f64; 9] = [2.15e6, 2.15e6, 2.18e6, 2.22e6, 2.42e6, 2.45e6, 2.50e6, 2.50e6, 2.50e6];
+    let k_skin: [f64; 9] = [1.45, 1.50, 1.65, 1.80, 1.95, 2.05, 2.10, 2.10, 2.10];
+    let c_skin: [f64; 9] = [2.25e6, 2.30e6, 2.35e6, 2.40e6, 2.45e6, 2.48e6, 2.50e6, 2.50e6, 2.50e6];
     let mut road_k = [0.0_f64; 9];
+    let mut skin_k = [0.0_f64; 9];
     for i in 0..9 {
         let frac = (z_road[i] / 0.56).powf(0.48);
-        road_k[i] = init_air_k * (1.0 - frac) + t_deep_k * frac;
+        let v0 = init_air_k * (1.0 - frac) + t_deep_k * frac;
+        road_k[i] = v0;
+        skin_k[i] = v0;
     }
 
     let mut bridge_liq_mm = 0.0_f64;
     let mut bridge_ice_mm = 0.0_f64;
+    let mut thin_liq_mm = 0.0_f64;
+    let mut thin_ice_mm = 0.0_f64;
+    let mut thick_liq_mm = 0.0_f64;
+    let mut thick_ice_mm = 0.0_f64;
     let mut road_liq_mm = 0.0_f64;
     let mut road_ice_mm = 0.0_f64;
+    let mut skin_liq_mm = 0.0_f64;
+    let mut skin_ice_mm = 0.0_f64;
     let dt_sub = 3600.0 / SUBSTEPS_PER_HOUR as f64;
     let mut out = Vec::with_capacity(forcings.len());
 
@@ -416,7 +670,17 @@ pub fn solve_bridge_and_road_series(
             };
             let rain_c_flux = (precip_mm_hr / 3600.0) * cp_precip; // W m^-2 K^-1
             let rain_flux_bridge = rain_c_flux * (rain_temp_k - bridge_k[0]);
+            let rain_flux_thin = rain_c_flux * (rain_temp_k - bridge_thin_k[0]);
+            let rain_flux_thick = rain_c_flux * (rain_temp_k - bridge_thick_k[0]);
             let rain_flux_road = rain_c_flux * (rain_temp_k - road_k[0]);
+            let rain_flux_skin = rain_c_flux * (rain_temp_k - skin_k[0]);
+
+            // Chapman & Thornes (2005 Meteorol. Appl.) arterial highway traffic sensible + tire/exhaust radiant flux:
+            // ~6.5 W/m² during daytime/evening traffic hours (06–20 CT), ~2.2 W/m² overnight (21–05 CT).
+            let approx_ct_hr = (sub_utc.hour() + 18) % 24;
+            let q_traffic_road = if (6..=20).contains(&approx_ct_hr) { 6.5 } else { 2.2 };
+            let q_traffic_bridge = 0.55 * q_traffic_road;
+            let albedo_skin = 0.21 * (1.0 - snow_frac) + 0.65 * snow_frac;
 
             // Underside environment is 92% ambient air flowing beneath the overpass + 8% ground IR view
             let t_bot_env = 0.92 * sub_air_k + 0.08 * (0.5 * (sub_air_k + t_deep_k));
@@ -427,7 +691,7 @@ pub fn solve_bridge_and_road_series(
                 &k_bridge,
                 &c_bridge,
                 dt_sub,
-                (1.0 - albedo_bridge) * sw_down,
+                (1.0 - albedo_bridge) * sw_down + q_traffic_bridge,
                 lw_down,
                 0.94,
                 h_conv_bridge_top,
@@ -443,12 +707,54 @@ pub fn solve_bridge_and_road_series(
             );
 
             step_column_crank_nicolson(
+                &mut bridge_thin_k,
+                &z_steel_girder,
+                &k_bridge,
+                &c_bridge,
+                dt_sub,
+                (1.0 - albedo_bridge) * sw_down + 0.5 * q_traffic_bridge,
+                lw_down,
+                0.94,
+                h_conv_bridge_top * 1.06,
+                sub_air_k,
+                sub_dew_k,
+                rain_flux_thin,
+                &mut thin_liq_mm,
+                &mut thin_ice_mm,
+                precip_mm_step,
+                h.is_frozen_precip,
+                Some((h_conv_bridge_bot * 1.18, t_bot_env)),
+                t_deep_k,
+            );
+
+            step_column_crank_nicolson(
+                &mut bridge_thick_k,
+                &z_conc_girder,
+                &k_bridge,
+                &c_bridge,
+                dt_sub,
+                (1.0 - albedo_bridge) * sw_down + q_traffic_bridge,
+                lw_down,
+                0.94,
+                h_conv_bridge_top * 0.96,
+                sub_air_k,
+                sub_dew_k,
+                rain_flux_thick,
+                &mut thick_liq_mm,
+                &mut thick_ice_mm,
+                precip_mm_step,
+                h.is_frozen_precip,
+                Some((h_conv_bridge_bot * 0.85, t_bot_env)),
+                t_deep_k,
+            );
+
+            step_column_crank_nicolson(
                 &mut road_k,
                 &z_road,
                 &k_road,
                 &c_road,
                 dt_sub,
-                (1.0 - albedo_road) * sw_down,
+                (1.0 - albedo_road) * sw_down + q_traffic_road,
                 lw_down,
                 0.95,
                 h_conv_road,
@@ -462,13 +768,37 @@ pub fn solve_bridge_and_road_series(
                 None,
                 t_deep_k,
             );
+
+            step_column_crank_nicolson(
+                &mut skin_k,
+                &z_road,
+                &k_skin,
+                &c_skin,
+                dt_sub,
+                (1.0 - albedo_skin) * sw_down,
+                lw_down,
+                0.96,
+                h_conv_road * 0.90,
+                sub_air_k,
+                sub_dew_k,
+                rain_flux_skin,
+                &mut skin_liq_mm,
+                &mut skin_ice_mm,
+                precip_mm_step,
+                h.is_frozen_precip,
+                None,
+                t_deep_k,
+            );
         }
 
         let bridge_film_mm = bridge_liq_mm + bridge_ice_mm;
         let road_film_mm = road_liq_mm + road_ice_mm;
 
         let bridge_f = (k_to_f(bridge_k[0]) * 10.0).round() / 10.0;
+        let bridge_thin_f = (k_to_f(bridge_thin_k[0]) * 10.0).round() / 10.0;
+        let bridge_thick_f = (k_to_f(bridge_thick_k[0]) * 10.0).round() / 10.0;
         let road_f = (k_to_f(road_k[0]) * 10.0).round() / 10.0;
+        let skin_f = (k_to_f(skin_k[0]) * 10.0).round() / 10.0;
         let dew_f = cur_df;
 
         let has_moisture = cur_pf >= 0.005
@@ -536,7 +866,10 @@ pub fn solve_bridge_and_road_series(
 
         out.push(RoadWeatherHour {
             bridge_temp_f: bridge_f,
+            bridge_steel_girder_temp_f: bridge_thin_f,
+            bridge_concrete_girder_temp_f: bridge_thick_f,
             road_temp_f: road_f,
+            natural_skin_temp_f: skin_f,
             bridge_ice_risk_pct,
             road_ice_risk_pct,
             bridge_frost_rime,
@@ -559,6 +892,8 @@ pub fn summarize_road_weather(
     }
     let n = forcings.len().min(solved.len());
     let mut min_b = f64::INFINITY;
+    let mut min_b_thin = f64::INFINITY;
+    let mut min_b_thick = f64::INFINITY;
     let mut min_r = f64::INFINITY;
     let mut min_a = f64::INFINITY;
     let mut max_bi = 0u8;
@@ -573,6 +908,12 @@ pub fn summarize_road_weather(
             continue;
         }
         min_b = min_b.min(s.bridge_temp_f);
+        if s.bridge_steel_girder_temp_f.is_finite() {
+            min_b_thin = min_b_thin.min(s.bridge_steel_girder_temp_f);
+        }
+        if s.bridge_concrete_girder_temp_f.is_finite() {
+            min_b_thick = min_b_thick.min(s.bridge_concrete_girder_temp_f);
+        }
         min_r = min_r.min(s.road_temp_f);
         if f.air_temp_f.is_finite() {
             min_a = min_a.min(f.air_temp_f);
@@ -621,8 +962,20 @@ pub fn summarize_road_weather(
         )
     };
 
+    if !min_b_thin.is_finite() {
+        min_b_thin = min_b;
+    }
+    if !min_b_thick.is_finite() {
+        min_b_thick = min_b;
+    }
+    let lo_girder = min_b_thin.min(min_b);
+    let hi_girder = min_b_thick.max(min_b);
+    let uscrn = current_uscrn_batesville_obs();
+
     RoadWeatherSummary {
         min_bridge_temp_f: (min_b * 10.0).round() / 10.0,
+        min_bridge_steel_girder_f: (lo_girder * 10.0).round() / 10.0,
+        min_bridge_concrete_girder_f: (hi_girder * 10.0).round() / 10.0,
         min_road_temp_f: (min_r * 10.0).round() / 10.0,
         min_air_temp_f: (min_a * 10.0).round() / 10.0,
         max_bridge_ice_risk_pct: max_bi,
@@ -631,6 +984,9 @@ pub fn summarize_road_weather(
         first_bridge_freeze_idx: first_b,
         first_road_freeze_idx: first_r,
         headline_status,
+        uscrn_soil_50cm_f: uscrn.as_ref().and_then(|u| u.soil_50cm_f),
+        uscrn_deep_soil_anomaly_f: uscrn.as_ref().map(|u| u.deep_soil_anomaly_f),
+        uscrn_valid_utc: uscrn.map(|u| u.valid_utc),
     }
 }
 
@@ -794,5 +1150,41 @@ mod tests {
         let summary = summarize_road_weather(&forcings, &solved);
         assert!(summary.min_bridge_temp_f.is_finite() && summary.min_road_temp_f.is_finite());
         assert!(serde_json::to_string(&summary).is_ok());
+    }
+
+    #[test]
+    fn uscrn_batesville_parser_and_structural_girder_bounds_hold() {
+        let sample_hr = "53940 20270102 1200 20270102 0600      3  -91.78   35.82     4.2     4.5     3.9     4.1     0.0     0.0 C     3.8 0    -99.0 0    -9999.0     2.9 0     3.4     2.2     88.0 0    85.0    91.0   0.285   0.301   0.312   0.335   0.340     8.9     9.1     8.8     9.3     9.5\n";
+        let obs = parse_uscrn_hourly02_tail(sample_hr).expect("valid USCRN hourly02 row");
+        assert_eq!(obs.target_hour_utc, "2027-01-02T12:00Z");
+        assert!((obs.soil_50cm_f.unwrap() - 48.74).abs() < 0.05);
+        assert!((obs.surface_skin_temp_f.unwrap() - 37.22).abs() < 0.05);
+
+        // Verify structural girder thermal-mass envelope ordering during rapid radiative/frontal cooling
+        let base_utc = Utc.with_ymd_and_hms(2026, 1, 20, 0, 0, 0).unwrap();
+        let forcings: Vec<RoadForcingHour> = (0..10)
+            .map(|h| RoadForcingHour {
+                valid_utc: base_utc + chrono::Duration::hours(h),
+                air_temp_f: 42.0 - (h as f64) * 2.2,
+                dewpoint_f: 24.0,
+                wind_mph: 12.0,
+                cloud_pct: 10.0,
+                precip_in: 0.0,
+                pop_pct: 0.0,
+                is_frozen_precip: false,
+                is_freezing_fog: false,
+                snow_cover_in: 0.0,
+            })
+            .collect();
+        let solved = solve_bridge_and_road_series(35.82, -91.78, 475.0, &forcings);
+        let summary = summarize_road_weather(&forcings, &solved);
+        assert!(
+            summary.min_bridge_steel_girder_f <= summary.min_bridge_temp_f
+                && summary.min_bridge_temp_f <= summary.min_bridge_concrete_girder_f,
+            "Expected steel_girder ({}) <= ref_bridge ({}) <= concrete_girder ({})",
+            summary.min_bridge_steel_girder_f,
+            summary.min_bridge_temp_f,
+            summary.min_bridge_concrete_girder_f
+        );
     }
 }

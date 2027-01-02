@@ -114,6 +114,9 @@ export interface ArrivalQuantileWindow {
   spread_hours: number;
   prob_pct: number;
   is_ongoing: boolean;
+  t10_epoch?: number | null;
+  t50_epoch?: number | null;
+  t90_epoch?: number | null;
 }
 
 export interface HazardArrivalTimings {
@@ -125,6 +128,8 @@ export interface HazardArrivalTimings {
 
 export interface RoadWeatherSummary {
   min_bridge_temp_f: number;
+  min_bridge_steel_girder_f?: number;
+  min_bridge_concrete_girder_f?: number;
   min_road_temp_f: number;
   min_air_temp_f: number;
   max_bridge_ice_risk_pct: number;
@@ -133,6 +138,9 @@ export interface RoadWeatherSummary {
   first_bridge_freeze_idx?: number | null;
   first_road_freeze_idx?: number | null;
   headline_status: string;
+  uscrn_soil_50cm_f?: number | null;
+  uscrn_deep_soil_anomaly_f?: number | null;
+  uscrn_valid_utc?: string | null;
 }
 
 export interface DailyForecast {
@@ -601,6 +609,10 @@ export interface SpatialRegionScore {
   qpe_mae_in?: number | null;
   fss_010_25km?: number | null;
   fss_050_25km?: number | null;
+  nbm_combined_mae_f?: number | null;
+  matched_delta_mae_f?: number | null;
+  nbm_fss_010_25km?: number | null;
+  spatial_dm_p_value?: number | null;
 }
 
 export interface SpatialVerificationSummary {
@@ -614,7 +626,35 @@ export interface SpatialVerificationSummary {
   statewide_qpe_mae_in?: number | null;
   statewide_fss_010_25km?: number | null;
   statewide_fss_050_25km?: number | null;
+  statewide_nbm_combined_mae_f?: number | null;
+  statewide_matched_delta_mae_f?: number | null;
+  statewide_dm_p_value?: number | null;
   regions: SpatialRegionScore[];
+}
+
+export interface HazardDiagnosticVerificationSummary {
+  uscrn_skin_verified_hours: number;
+  uscrn_skin_mae_f?: number | null;
+  uscrn_skin_bias_f?: number | null;
+  uscrn_latest_soil_50cm_f?: number | null;
+  fzfg_verified_station_days: number;
+  fzfg_observed_events: number;
+  fzfg_brier_score?: number | null;
+  fzfg_pod_pct?: number | null;
+  fzfg_far_pct?: number | null;
+  arrival_windows_verified: number;
+  arrival_capture_80pct?: number | null;
+  arrival_t50_mae_hours?: number | null;
+  qvp_alerts_verified: number;
+  qvp_changeover_hit_rate_pct?: number | null;
+}
+
+export interface OcvAuditSummary {
+  window_days: number;
+  briefings_audited: number;
+  claim_rewrites: number;
+  active_warning_overrides: number;
+  clean_pass_rate_pct: number;
 }
 
 export interface VerificationScorecard {
@@ -637,6 +677,8 @@ export interface VerificationScorecard {
   long_range_verified_samples?: number | null;
   long_range_combined_mae_f?: number | null;
   spatial_urma_mrms?: SpatialVerificationSummary | null;
+  hazard_diagnostics?: HazardDiagnosticVerificationSummary | null;
+  ocv_audit?: OcvAuditSummary | null;
   providers: VerificationProviderStat[];
 }
 

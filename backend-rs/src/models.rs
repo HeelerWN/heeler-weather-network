@@ -128,6 +128,12 @@ pub struct ArrivalQuantileWindow {
     pub spread_hours: f64,
     pub prob_pct: u8,
     pub is_ongoing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t10_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t50_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t90_epoch: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -752,6 +758,17 @@ pub struct SpatialRegionScore {
     pub qpe_mae_in: Option<f64>,
     pub fss_010_25km: Option<f64>,
     pub fss_050_25km: Option<f64>,
+    /// Matched pixel-level NOAA NBM v5.1 2.5 km baseline combined MAE (`°F`) on the exact same lead-locked window
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nbm_combined_mae_f: Option<f64>,
+    /// `nbm_combined_mae_f - combined_mae_f`: positive = Heeler lower MAE than NBM; negative = NBM lower MAE than Heeler
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_delta_mae_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nbm_fss_010_25km: Option<f64>,
+    /// Two-sided HAC Diebold-Mariano p-value across daily region-mean loss differentials (`Heeler` vs `NBM v5.1`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_dm_p_value: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -767,7 +784,53 @@ pub struct SpatialVerificationSummary {
     pub statewide_qpe_mae_in: Option<f64>,
     pub statewide_fss_010_25km: Option<f64>,
     pub statewide_fss_050_25km: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statewide_nbm_combined_mae_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statewide_matched_delta_mae_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statewide_dm_p_value: Option<f64>,
     pub regions: Vec<SpatialRegionScore>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HazardDiagnosticVerificationSummary {
+    /// Rolling 30-day 1D METRo surface skin verification vs NOAA NCEI USCRN Batesville NIST IR radiometer (`SUR_TEMP`)
+    pub uscrn_skin_verified_hours: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uscrn_skin_mae_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uscrn_skin_bias_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uscrn_latest_soil_50cm_f: Option<f64>,
+    /// Rolling 30-day Freezing Fog (`FZFG`) probabilistic verification vs ASOS/AWOS METARs (`vis < 1 mi & T <= 32°F` or `FZFG`)
+    pub fzfg_verified_station_days: usize,
+    pub fzfg_observed_events: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fzfg_brier_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fzfg_pod_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fzfg_far_pct: Option<f64>,
+    /// Rolling 30-day `[t10, t90]` (`80%` nominal) hazard arrival-window capture verification (precip onset & `32°F` freeze crossing)
+    pub arrival_windows_verified: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_capture_80pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_t50_mae_hours: Option<f64>,
+    /// Rolling 30-day 360° QVP melting-layer rapid-collapse alert verification vs wintry METAR transitions within +3h
+    pub qvp_alerts_verified: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qvp_changeover_hit_rate_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OcvAuditSummary {
+    pub window_days: u32,
+    pub briefings_audited: u64,
+    pub claim_rewrites: u64,
+    pub active_warning_overrides: u64,
+    pub clean_pass_rate_pct: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -809,6 +872,12 @@ pub struct VerificationScorecard {
     /// Statewide 16,384-pixel (`128×128`) 2.5 km NOAA URMA + 1 km MRMS Gauge-Corrected QPE Pass2 spatial verification
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spatial_urma_mrms: Option<SpatialVerificationSummary>,
+    /// Rolling 30-day diagnostic verification for 1D METRo USCRN surface skin, FZFG, [t10..t90] arrival windows & 360° QVP
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hazard_diagnostics: Option<HazardDiagnosticVerificationSummary>,
+    /// Rolling 30-day production Output Claim Verification (`OCV`) LLM safety-gate audit telemetry
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocv_audit: Option<OcvAuditSummary>,
     pub providers: Vec<VerificationProviderStat>,
 }
 

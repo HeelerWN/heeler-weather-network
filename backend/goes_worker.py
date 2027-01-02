@@ -29,6 +29,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import netCDF4
 import numpy as np
@@ -652,6 +653,156 @@ def _load_live_radar_echo_tiles_64(out_dir: Path, shm_root: Path) -> tuple[np.nd
             pass
     zeros = np.zeros((CI_TILES, CI_TILES), dtype=np.float32)
     return zeros, zeros, False
+
+
+def _load_live_ci_boundary_layer_64(
+    out_dir: Path,
+    tile_elev_kft: np.ndarray,
+    scan_dt: datetime,
+) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None, np.ndarray | None]:
+    """
+    Loads live <3h `rtma_ar128.bin` (2.5 km 2m T & Td) + `hrrr_ar128.bin` (3 km 10m wind + `muli`/`cape03` capping)
+    and computes the exact 4 mesoscale boundary-layer CI v2 grids (`theta_e_k`, `dew_dep_c`, `moisture_conv`, `theta_e_grad`)
+    matching `training/scripts/train_pre_radar_ci_v2.py::compute_ci_mesoscale_boundary_features` 1-to-1.
+    Returns `( (theta_e, dew_dep, mfc, te_grad), cap_suppress_mask_64 )`, or `(None, None)` if NWP rasters are absent.
+    """
+    now_s = time.time()
+    rasters_dir = out_dir / "rasters"
+    lats64 = np.linspace(CI_LAT_MAX, CI_LAT_MIN, CI_TILES, dtype=np.float32)
+    lons64 = np.linspace(CI_LON_MIN, CI_LON_MAX, CI_TILES, dtype=np.float32)
+
+    def _read_hwn1_layers(path: Path, max_age_s: float) -> tuple[dict, bytes] | None:
+        if not path.exists():
+            return None
+        try:
+            if (now_s - path.stat().st_mtime) > max_age_s:
+                return None
+            raw = path.read_bytes()
+            if len(raw) < 16 or raw[:4] != b"HWN1":
+                return None
+            hlen = struct.unpack_from("<I", raw, 4)[0]
+            hdr = json.loads(raw[8 : 8 + hlen].decode("utf-8"))
+            return hdr, raw
+        except Exception:
+            return None
+
+    def _sample_plane_64(hdr: dict, raw: bytes, lname: str) -> np.ndarray | None:
+        layers = hdr.get("layers") or []
+        if lname not in layers:
+            return None
+        idx = layers.index(lname)
+        gn = int(hdr.get("grid_n", 128))
+        hlen = struct.unpack_from("<I", raw, 4)[0]
+        off = 8 + hlen + idx * gn * gn * 4
+        if off + gn * gn * 4 > len(raw):
+            return None
+        arr = np.frombuffer(raw, dtype="<f4", offset=off, count=gn * gn).reshape((gn, gn))
+        dn, ds_b = float(hdr["dom_north"]), float(hdr["dom_south"])
+        dw, de = float(hdr["dom_west"]), float(hdr["dom_east"])
+        rr = np.clip(np.rint((dn - lats64) / max(dn - ds_b, 1e-5) * (gn - 1)).astype(np.int32), 0, gn - 1)
+        cc = np.clip(np.rint((lons64 - dw) / max(de - dw, 1e-5) * (gn - 1)).astype(np.int32), 0, gn - 1)
+        return arr[rr[:, None], cc[None, :]].astype(np.float64)
+
+    t_f_64: np.ndarray | None = None
+    td_f_64: np.ndarray | None = None
+    u_ms_64: np.ndarray | None = None
+    v_ms_64: np.ndarray | None = None
+    cap_mask_64: np.ndarray | None = None
+
+    rtma_pair = _read_hwn1_layers(rasters_dir / "rtma_ar128.bin", 7200.0)
+    if rtma_pair is not None:
+        t_f_64 = _sample_plane_64(rtma_pair[0], rtma_pair[1], "temp_f")
+        td_f_64 = _sample_plane_64(rtma_pair[0], rtma_pair[1], "dewpoint_f")
+
+    hrrr_pair = _read_hwn1_layers(rasters_dir / "hrrr_ar128.bin", 14400.0)
+    if hrrr_pair is not None:
+        hhdr, hraw = hrrr_pair
+        hlayers = hhdr.get("layers") or []
+        # Find hourly prefix `h:YYYY-MM-DDTHH:00` (written in America/Chicago Central Time by `hrrr_worker.py`)
+        # closest to `scan_dt` using exact DST-aware `ZoneInfo("America/Chicago")` epoch comparison!
+        ct_tz = ZoneInfo("America/Chicago")
+        target_utc_ep = scan_dt.timestamp()
+        hr_prefixes = sorted({l.rsplit(":", 1)[0] for l in hlayers if l.startswith("h:") and l.endswith(":wind_mph")})
+        chosen_pref = hr_prefixes[0] if hr_prefixes else None
+        best_diff = 1e18
+        for pref in hr_prefixes:
+            try:
+                ts_str = pref[2:]  # YYYY-MM-DDTHH:00 in America/Chicago
+                ep_ct = datetime.strptime(ts_str, "%Y-%m-%dT%H:%M").replace(tzinfo=ct_tz).timestamp()
+                df_s = abs(ep_ct - target_utc_ep)
+                if df_s < best_diff:
+                    best_diff = df_s
+                    chosen_pref = pref
+            except Exception:
+                continue
+        if chosen_pref is not None:
+            if t_f_64 is None:
+                t_f_64 = _sample_plane_64(hhdr, hraw, f"{chosen_pref}:temp_f")
+            if td_f_64 is None:
+                td_f_64 = _sample_plane_64(hhdr, hraw, f"{chosen_pref}:dew_f")
+            w_mph = _sample_plane_64(hhdr, hraw, f"{chosen_pref}:wind_mph")
+            w_dir = _sample_plane_64(hhdr, hraw, f"{chosen_pref}:wind_dir_deg")
+            if w_mph is not None and w_dir is not None:
+                w_ms = np.clip(np.nan_to_num(w_mph, nan=4.0), 0.0, 60.0) * 0.44704
+                dr_r = np.radians(np.nan_to_num(w_dir, nan=180.0))
+                u_ms_64 = -w_ms * np.sin(dr_r)
+                v_ms_64 = -w_ms * np.cos(dr_r)
+        muli_64 = _sample_plane_64(hhdr, hraw, "muli")
+        cape03_64 = _sample_plane_64(hhdr, hraw, "cape03")
+        if muli_64 is not None and cape03_64 is not None:
+            # Strong stable thermal cap (`MULI >= +4.0°C` and `0-3 km CAPE < 15 J/kg`) suppresses shallow warm-cloud false alarms
+            cap_mask_64 = np.isfinite(muli_64) & (muli_64 >= 4.0) & np.isfinite(cape03_64) & (cape03_64 < 15.0)
+
+    if (
+        t_f_64 is None
+        or td_f_64 is None
+        or not np.any(np.isfinite(t_f_64))
+        or not np.any(np.isfinite(td_f_64))
+    ):
+        return None, cap_mask_64
+    if u_ms_64 is None or v_ms_64 is None:
+        u_ms_64 = np.zeros((CI_TILES, CI_TILES), dtype=np.float64)
+        v_ms_64 = np.zeros((CI_TILES, CI_TILES), dtype=np.float64)
+
+    t_med_f = float(np.nanmedian(t_f_64))
+    td_med_f = float(np.nanmedian(td_f_64))
+    t_c = (np.nan_to_num(t_f_64, nan=t_med_f) - 32.0) * (5.0 / 9.0)
+    td_c = (np.nan_to_num(td_f_64, nan=td_med_f) - 32.0) * (5.0 / 9.0)
+    tc = gaussian_filter(np.clip(t_c, -35.0, 46.0), sigma=1.1, mode="nearest")
+    tdc = np.minimum(tc, gaussian_filter(np.clip(td_c, -45.0, 32.0), sigma=1.1, mode="nearest"))
+    u = gaussian_filter(np.clip(np.nan_to_num(u_ms_64, nan=0.0), -35.0, 35.0), sigma=1.1, mode="nearest")
+    v = gaussian_filter(np.clip(np.nan_to_num(v_ms_64, nan=0.0), -35.0, 35.0), sigma=1.1, mode="nearest")
+
+    p_hpa = 1013.25 * np.power(np.clip(1.0 - 0.006875 * tile_elev_kft.astype(np.float64), 0.70, 1.02), 5.2558)
+    e_hpa = 6.112 * np.exp((17.67 * tdc) / (tdc + 243.5))
+    q_gkg = (622.0 * e_hpa) / np.maximum(p_hpa - 0.378 * e_hpa, 100.0)
+    r_kgkg = np.clip(q_gkg * 1e-3, 1e-5, 0.040)
+
+    tk = tc + 273.15
+    tdk = tdc + 273.15
+    t_lcl = 1.0 / (1.0 / np.maximum(tdk - 56.0, 180.0) + np.log(np.maximum(tk / np.maximum(tdk, 180.0), 1.0)) / 800.0) + 56.0
+    theta = tk * np.power(1000.0 / p_hpa, 0.2854 * (1.0 - 0.28 * r_kgkg))
+    theta_e = np.clip(theta * np.exp((3.376 / np.maximum(t_lcl, 200.0) - 0.00254) * q_gkg * (1.0 + 0.81 * r_kgkg)), 250.0, 395.0)
+    dew_dep_c = np.clip(tc - tdc, 0.0, 35.0)
+
+    dy_m = ((CI_LAT_MAX - CI_LAT_MIN) / (CI_TILES - 1)) * 111_132.0
+    dx_m = ((CI_LON_MAX - CI_LON_MIN) / (CI_TILES - 1)) * 111_320.0 * math.cos(math.radians(0.5 * (CI_LAT_MAX + CI_LAT_MIN)))
+    dqu_dx = np.gradient(q_gkg * u, dx_m, axis=1)
+    dqv_dy = -np.gradient(q_gkg * v, dy_m, axis=0)
+    mfc_1e4 = np.clip(-(dqu_dx + dqv_dy) * 1e4, -25.0, 25.0)
+    dte_dx = np.gradient(theta_e, dx_m, axis=1)
+    dte_dy = -np.gradient(theta_e, dy_m, axis=0)
+    te_grad_100km = np.clip(np.hypot(dte_dx, dte_dy) * 1e5, 0.0, 35.0)
+
+    return (
+        (
+            theta_e.astype(np.float32),
+            dew_dep_c.astype(np.float32),
+            mfc_1e4.astype(np.float32),
+            te_grad_100km.astype(np.float32),
+        ),
+        cap_mask_64,
+    )
 
 
 def _render_ci_png(ci_prob_64: np.ndarray, disp_lats_1d: np.ndarray, disp_lons_1d: np.ndarray, out_path: Path) -> None:
@@ -1319,10 +1470,16 @@ def main() -> None:
                     tb0_tiles = tb0_256.reshape(CI_TILES, 4, CI_TILES, 4)
                     tb0_min = tb0_tiles.min(axis=(1, 3))
                     tb0_mean = tb0_tiles.mean(axis=(1, 3))
+                    tb0_std = tb0_tiles.std(axis=(1, 3))
                     tb0_amb = uniform_filter(tb0_mean, size=5, mode="nearest")
                     overshoot = tb0_amb - tb0_min
 
-                    prev1_track = -maximum_filter(-tb15_256.reshape(CI_TILES, 4, CI_TILES, 4).min(axis=(1, 3)), size=3, mode="nearest")
+                    tb15_tiles = tb15_256.reshape(CI_TILES, 4, CI_TILES, 4)
+                    cold_frac_now = uniform_filter((tb0_tiles <= -8.0).mean(axis=(1, 3)).astype(np.float32), size=3, mode="nearest")
+                    cold_frac_15m = uniform_filter((tb15_tiles <= -8.0).mean(axis=(1, 3)).astype(np.float32), size=3, mode="nearest")
+                    cold_area_growth = cold_frac_now - cold_frac_15m
+
+                    prev1_track = -maximum_filter(-tb15_tiles.min(axis=(1, 3)), size=3, mode="nearest")
                     prev2_track = -maximum_filter(-tb30_256.reshape(CI_TILES, 4, CI_TILES, 4).min(axis=(1, 3)), size=3, mode="nearest")
                     prev3_track = -maximum_filter(-tb45_256.reshape(CI_TILES, 4, CI_TILES, 4).min(axis=(1, 3)), size=3, mode="nearest")
                     cool_15m = prev1_track - tb0_min
@@ -1358,30 +1515,55 @@ def main() -> None:
                 ci_prob_64 = np.zeros((CI_TILES, CI_TILES), dtype=np.float32)
                 if np.any(cand):
                     ry, rx = np.nonzero(cand)
-                    X_ci = np.stack(
-                        [
-                            tb0_min[ry, rx],
-                            tb0_mean[ry, rx],
-                            overshoot[ry, rx],
-                            cool_15m[ry, rx],
-                            cool_30m[ry, rx],
-                            cool_45m[ry, rx],
-                            glac[ry, rx],
-                            glm0[ry, rx],
-                            glm_tr[ry, rx],
-                            tile_elev_kft[ry, rx],
-                            tile_relief_ft[ry, rx],
-                            np.full(len(ry), diurnal, dtype=np.float64),
-                        ],
-                        axis=1,
-                    ).astype(np.float64)
-                    raw_scores = _eval_lgb_trees_vec(ci_cfg["trees"], X_ci)
-                    cal_a = float(ci_cfg.get("cal_scale", 1.0))
-                    cal_b = float(ci_cfg.get("cal_bias", 0.0))
+                    feat_names = ci_cfg.get("features") or []
+                    bl_fields, cap_mask_64 = _load_live_ci_boundary_layer_64(out_dir, tile_elev_kft, scan_dt)
+                    base_12 = [
+                        tb0_min[ry, rx],
+                        tb0_mean[ry, rx],
+                        overshoot[ry, rx],
+                        cool_15m[ry, rx],
+                        cool_30m[ry, rx],
+                        cool_45m[ry, rx],
+                        glac[ry, rx],
+                        glm0[ry, rx],
+                        glm_tr[ry, rx],
+                        tile_elev_kft[ry, rx],
+                        tile_relief_ft[ry, rx],
+                        np.full(len(ry), diurnal, dtype=np.float64),
+                    ]
+                    if len(feat_names) >= 18 and bl_fields is not None:
+                        theta_e_64, dew_dep_64, mfc_64, te_grad_64 = bl_fields
+                        X_ci = np.stack(
+                            base_12
+                            + [
+                                tb0_std[ry, rx],
+                                cold_area_growth[ry, rx],
+                                theta_e_64[ry, rx],
+                                dew_dep_64[ry, rx],
+                                mfc_64[ry, rx],
+                                te_grad_64[ry, rx],
+                            ],
+                            axis=1,
+                        ).astype(np.float64)
+                        use_trees = ci_cfg["trees"]
+                        cal_a = float(ci_cfg.get("cal_scale", 1.0))
+                        cal_b = float(ci_cfg.get("cal_bias", 0.0))
+                    else:
+                        fb = ci_cfg.get("fallback_12feat") or ci_cfg
+                        X_ci = np.stack(base_12, axis=1).astype(np.float64)
+                        use_trees = fb["trees"]
+                        cal_a = float(fb.get("cal_scale", 1.0))
+                        cal_b = float(fb.get("cal_bias", 0.0))
+
+                    raw_scores = _eval_lgb_trees_vec(use_trees, X_ci)
                     probs_pct = (1.0 / (1.0 + np.exp(-np.clip(cal_a * raw_scores + cal_b, -20.0, 20.0)))) * 100.0
                     # Suppress background clear-cumulus baseline when cloud top is warm (> -4°C) and cooling <= 1.5°C
                     warm_quiet = (tb0_min[ry, rx] > -4.0) & (cool_15m[ry, rx] <= 1.5) & (glm0[ry, rx] <= 0.01)
                     probs_pct = np.where(warm_quiet, probs_pct * 0.35, probs_pct)
+                    # Physical HRRR thermodynamic capping guard (`MULI >= +4°C` and `0-3 km CAPE < 15 J/kg`)
+                    if cap_mask_64 is not None:
+                        capped_pts = cap_mask_64[ry, rx] & (glm0[ry, rx] <= 0.02)
+                        probs_pct = np.where(capped_pts, probs_pct * 0.40, probs_pct)
                     ci_prob_64[ry, rx] = probs_pct.astype(np.float32)
 
                 # Project 64x64 CI grid onto 32x32 DOM grid (`DOM_NORTH..DOM_SOUTH`, `DOM_WEST..DOM_EAST`)

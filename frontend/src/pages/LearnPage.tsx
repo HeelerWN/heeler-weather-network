@@ -899,7 +899,7 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'Ensemble Forecast',
     tag: 'Forecast',
     definition:
-      'Running multiple physics/AI models or hundreds of slightly varied simulations (such as our 211 sampled ensemble trajectories from a 243-member 5-center operational pool on Days 0–7 across NOAA, ECMWF, German DWD, Canadian ECCC, and UK Met Office, and 203 members across 4 centers on Days 8–14) to show realistic temperature ranges, forecast confidence, and high-end rainfall or snow scenarios.',
+      'Running multiple physics/AI models or hundreds of slightly varied simulations (such as our 243 sampled ensemble trajectories across 5 operational centers — NOAA, ECMWF, all 40/40 German DWD ICON-EPS members, Canadian ECCC GEPS, and UK Met Office — pooled in CDF mixture space on Days 0–5/7, and 203 members across 4 centers on Days 8–14) to show realistic temperature ranges, bimodal frontal-timing splits, forecast confidence, and high-end rainfall or snow scenarios.',
   },
   {
     term: 'ENSO / ONI (El Niño & La Niña)',
@@ -1037,7 +1037,7 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'Long-Range Confidence (High / Medium / Low)',
     tag: 'Forecast',
     definition:
-      'Plain-English translation of how tightly our 203–211 global ensemble runs across 4–5 centers agree 6–14 days out: High Confidence (±2–4°F temperature spread), Medium Confidence (±5–7°F), and Low Confidence (±8°F+ — expect daily refinements).',
+      'Plain-English translation of how tightly our 203–243 global ensemble runs across 4–5 centers agree 6–14 days out: High Confidence (±2–4°F temperature spread), Medium Confidence (±5–7°F), and Low Confidence (±8°F+ — expect daily refinements).',
   },
   {
     term: 'MAE (Mean Absolute Error)',
@@ -1070,10 +1070,10 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
       'The compass direction and constellation where meteors appear to stream from. Heeler scans 15-minute dark-sky intervals (sun below −9°) to compute each shower’s best Arkansas Central Time viewing window accounting for radiant elevation and moonlight.',
   },
   {
-    term: 'ML-MOS v8 + CSGD (20-Yr Winter Ice + Sub-Grid Rain + Radiative Inversion + Conformal PID)',
+    term: 'ML-MOS v9 + Log-Odds CSGD PoP (Sub-Daily Nocturnal Low + Sub-Grid Rain + Conformal PID)',
     tag: 'Forecast',
     definition:
-      'Heeler Weather Network’s hybrid multi-horizon Arkansas LightGBM & Censored Shifted Gamma (CSGD) calibration engine: trained on modern 2022–2026 precision ASOS & 28-station Arkansas METARs + 1 km USGS terrain data + 20 full Arkansas winters (2006–2026, 8,542 verified ASOS ice/snow obs) with 4-season Mondrian Scaled CQR-r & online Conformal PID / AgACI. Sharpens daily High/Low temperatures (valley radiative-inversion Low MAE 2.91°F), outputs calibrated CSGD point rainfall exceedance probabilities (≥0.01" to ≥2.00"), refines hourly temps/dewpoints/gusts, and cuts Arkansas winter freezing-rain vs. snow Brier error by 17% (0.069).',
+      'Heeler Weather Network’s hybrid multi-horizon Arkansas LightGBM & Censored Shifted Gamma (CSGD) calibration engine: trained on modern 2022–2026 precision ASOS & 28-station hourly/daily Arkansas METARs (with 7 spatial-holdout airports permanently quarantined) + 1 km USGS terrain data + 20 full Arkansas winters (2006–2026, 8,542 verified ASOS ice/snow obs) with 4-season Mondrian Scaled CQR-r & online Conformal PID / AgACI. Resolves sub-daily pre-dawn radiative decoupling & evening cold-front passages (untouched Low MAE 2.49°F), pools wet/dry PoP in Ranjan & Gneiting log-odds space with causal CORP PAV recalibration, outputs calibrated CSGD point rainfall exceedance probabilities (≥0.01" to ≥2.00"), and refines winter freezing-rain vs. snow probabilities.',
   },
   {
     term: 'Moon Phase & Illumination (%)',
@@ -1091,7 +1091,7 @@ const WEATHER_GLOSSARY: GlossaryTerm[] = [
     term: 'NOAA CPC (Climate Prediction Center)',
     tag: 'Forecast',
     definition:
-      'The official NOAA division issuing 6–10 Day, 8–14 Day, 1-Month, and 3-Month U.S. temperature and precipitation probability outlooks (odds of warmer/cooler or wetter/drier than typical), displayed alongside Heeler’s 203–211-member multi-center ensemble.',
+      'The official NOAA division issuing 6–10 Day, 8–14 Day, 1-Month, and 3-Month U.S. temperature and precipitation probability outlooks (odds of warmer/cooler or wetter/drier than typical), displayed alongside Heeler’s 203–243-member multi-center ensemble.',
   },
   {
     term: 'NOAA NBM v5.1 (National Blend of Models)',
@@ -1463,7 +1463,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
               The atmosphere is chaotic — small differences in cloud cover, fronts, or storm timing can shift highs by
               several degrees or double local rainfall. Instead of a single overconfident number, Heeler blends{' '}
-              <strong>10 physics &amp; dual-AI models</strong> plus <strong>211 sampled ensemble members across 5 global centers (243-member pool)</strong> to show:
+              <strong>10 physics &amp; dual-AI models</strong> plus <strong>up to 243 sampled ensemble members across 5 global centers (243 on Days 0–5/7; 203 across 4 centers beyond the ICON-EPS horizon)</strong> to show:
             </p>
             <ul className="text-xs space-y-1 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
               <li>
@@ -1917,12 +1917,12 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
 
           <div className="rounded-xl border border-[#ece6da] dark:border-[#2b2e35] bg-[#faf8f4] dark:bg-[#16181b] p-4 space-y-2">
             <div className="font-bold text-sm text-[#1f1d1a] dark:text-[#f5f2eb]">
-              2. Multi-Center Ensemble Spread Bars (203–211 Sampled Runs), NOAA-Matched Horizons &amp; Key System Day
+              2. Multi-Center Ensemble Spread Bars (203–243 Sampled Runs), NOAA-Matched Horizons &amp; Key System Day
             </div>
             <p className="text-xs leading-relaxed text-[#5e584e] dark:text-[#b4afa5]">
               Switch between <strong>6–10 Days</strong> and <strong>8–14 Days</strong> — matching Official NOAA CPC&apos;s standard windows — to compare{' '}
-              <strong>203 to 211 sampled ensemble members across 4–5 independent centers</strong>{' '}
-              (51 ECMWF IFS + 51 ECMWF AIFS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 21 Canadian ECCC GEPS + 18 UKMO ENS through Day 14, plus 8 stratified members sampled from German DWD&apos;s 40-member ICON-EPS pool on Days 6–7):
+              <strong>203 to 243 sampled ensemble members across 4–5 independent centers</strong>{' '}
+              (51 ECMWF IFS + 51 ECMWF AIFS + 31 NOAA GEFS + 31 NOAA AI-GEFS + 21 Canadian ECCC GEPS + 18 UKMO ENS through Day 14, plus all 40 German DWD ICON-EPS members on 00Z/12Z Days 6–7):
             </p>
             <ul className="text-xs space-y-1.5 text-[#5e584e] dark:text-[#b4afa5] list-disc pl-4">
               <li>
@@ -2028,7 +2028,7 @@ export function LearnPage({ viewMode = 'desktop' }: { viewMode?: ViewMode }) {
             How to Use AI Future Radar (+2 hr) &amp; Our Custom Arkansas AI Suite
           </h3>
           <p className="text-xs text-[#6d665b] dark:text-[#98938a] mt-1 leading-relaxed">
-            In addition to blending 10 global/storm-scale models and 211 sampled ensemble trajectories (243-member 5-center pool on Days 0–7; 203 members on Days 8–14), Heeler Weather Network
+            In addition to blending 10 global/storm-scale models and up to 243 sampled ensemble trajectories (243 across 5 centers on Days 0–5/7; 203 across 4 centers beyond the ICON-EPS horizon &amp; Days 8–14), Heeler Weather Network
             trains and runs <strong>custom Arkansas-specific AI weather models, 1D pavement physics solvers, and dual self-hosted meteorologist LLMs</strong>{' '}
             verified strictly on unseen Arkansas storms, weather stations, 16,384 statewide URMA/MRMS pixels, and 7 bordering WFO forecast archives:
           </p>

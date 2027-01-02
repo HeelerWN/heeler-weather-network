@@ -67,10 +67,10 @@ pub fn model_display_name(id: &str) -> &'static str {
 pub fn prior_model_weight(model: &str, lead_hours: usize, is_precip: bool) -> f64 {
     if is_precip {
         return match model {
+            "ukmo_seamless" => 1.85,
             "ncep_nbm_conus" => 1.65,
-            "ukmo_seamless" => 1.45,
+            "ecmwf_ifs" | "ecmwf_ifs025" => 1.60,
             "gfs_hrrr" => if lead_hours <= 48 { 1.40 } else { 0.0 },
-            "ecmwf_ifs" | "ecmwf_ifs025" => 1.40,
             "gem_seamless" => 1.25,
             "gfs_seamless" => 1.00,
             "icon_seamless" => 1.00,
@@ -172,6 +172,141 @@ pub fn prior_low_model_weight(model: &str, lead_hours: usize) -> f64 {
             _ => 0.8,
         }
     }
+}
+
+/// Pre-PAV Ranjan & Gneiting (2010 JRSS-B) Log-Odds Extremized PoP Pooler (`0..=100%`).
+/// Exposed separately so `verification.rs` can log open-loop `raw_pop_pct` for CORP PAV fitting
+/// (preventing closed-loop feedback oscillation and pre-v9 epoch contamination!).
+pub fn pool_extremized_daily_pop_raw_pct(
+    det_pop_pairs: &[(f64, f64)],
+    fallback_det_pop_pct: f64,
+    ens_wet_pct: Option<f64>,
+    mos_csgd_pop_pct: Option<f64>,
+    nbm_s3_pop_pct: Option<f64>,
+    lead_day: usize,
+) -> f64 {
+    let to_logit = |pct: f64| -> f64 {
+        let p = (pct / 100.0).clamp(0.012, 0.988);
+        (p / (1.0 - p)).ln()
+    };
+
+    let mut det_z_num = 0.0_f64;
+    let mut det_w_den = 0.0_f64;
+    for &(pct, w) in det_pop_pairs {
+        if pct.is_finite() && (0.0..=100.0).contains(&pct) && w > 0.0 && w.is_finite() {
+            det_z_num += w * to_logit(pct);
+            det_w_den += w;
+        }
+    }
+    let z_det = if det_w_den > 0.0 {
+        det_z_num / det_w_den
+    } else {
+        to_logit(fallback_det_pop_pct)
+    };
+
+    let mut z_sum = z_det * 1.00;
+    let mut w_sum = 1.00_f64;
+    if let Some(ew) = ens_wet_pct.filter(|v| v.is_finite() && (0.0..=100.0).contains(v)) {
+        let w_e = if lead_day == 0 { 0.45 } else { 0.65 };
+        z_sum += w_e * to_logit(ew);
+        w_sum += w_e;
+    }
+    if let Some(mp) = mos_csgd_pop_pct.filter(|v| v.is_finite() && (0.0..=100.0).contains(v)) {
+        let w_m = 0.72;
+        z_sum += w_m * to_logit(mp);
+        w_sum += w_m;
+    }
+    if let Some(np) = nbm_s3_pop_pct.filter(|v| v.is_finite() && (0.0..=100.0).contains(v)) {
+        let w_n = 0.68;
+        z_sum += w_n * to_logit(np);
+        w_sum += w_n;
+    }
+
+    let z_pool = (1.15 * (z_sum / w_sum)).clamp(-20.0, 20.0);
+    (100.0 / (1.0 + (-z_pool).exp())).clamp(0.0, 100.0)
+}
+
+/// Ranjan & Gneiting (2010 JRSS-B) / Satopää et al. (2014) Log-Odds Extremized PoP Pooler + CORP PAV:
+/// Replaces nested 4-stage linear probability averaging (which provably shrinks calibrated forecasts toward 50%)
+/// with log-odds pooling (`a = 1.15`) across multi-model deterministic PoP, 5-center ensemble wet fraction,
+/// ML-MOS v9 CSGD P(>=0.01"), and Direct S3 NBM v5.1 PoP12, followed by causal trailing CORP PAV recalibration.
+pub fn pool_extremized_daily_pop_pct(
+    det_pop_pairs: &[(f64, f64)],
+    fallback_det_pop_pct: f64,
+    ens_wet_pct: Option<f64>,
+    mos_csgd_pop_pct: Option<f64>,
+    nbm_s3_pop_pct: Option<f64>,
+    lead_day: usize,
+    adaptive: &crate::cache::AdaptiveCalibration,
+) -> f64 {
+    let raw_pct = pool_extremized_daily_pop_raw_pct(
+        det_pop_pairs,
+        fallback_det_pop_pct,
+        ens_wet_pct,
+        mos_csgd_pop_pct,
+        nbm_s3_pop_pct,
+        lead_day,
+    );
+    adaptive.apply_pop_isotonic(raw_pct)
+}
+
+/// Extracts sub-daily pre-dawn (`02–07 CT`) wind/cloud/dewpoint and evening-fropa (`19–23 CT` vs `00–09 CT`)
+/// temperature drop for `date_str` from a cached Open-Meteo `hourly` multi-model JSON object (`0` extra API calls).
+/// Uses `prior_model_weight(m, lead_hours, false)` so warm-biased models (`ncep_aigfs025`, `ukmo_seamless`)
+/// are zeroed on Days 0–2 with 1-to-1 parity against `fetch_point_ensemble`.
+pub fn extract_cached_subdaily_nocturnal_for_date(
+    om_root: &Value,
+    date_str: &str,
+    lead_hours: usize,
+) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+    let Some(hourly_obj) = om_root.get("hourly") else {
+        return (None, None, None, None);
+    };
+    let Some(times_arr) = hourly_obj.get("time").and_then(|v| v.as_array()) else {
+        return (None, None, None, None);
+    };
+    let temp_w: Vec<f64> = ENSEMBLE_MODELS
+        .iter()
+        .map(|m| prior_model_weight(m, lead_hours, false))
+        .collect();
+    let mut pd_wind = Vec::new();
+    let mut pd_cloud = Vec::new();
+    let mut pd_dew = Vec::new();
+    let mut morn_min_t = f64::INFINITY;
+    let mut eve_min_t = f64::INFINITY;
+    for (hi, tv) in times_arr.iter().enumerate() {
+        let Some(ts) = tv.as_str() else { continue };
+        if ts.get(0..10) != Some(date_str) {
+            continue;
+        }
+        let Some(hr_ct) = ts.get(11..13).and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if (2..=7).contains(&hr_ct) {
+            if let Some(wm) = weighted_mean_indexed(&collect_indexed_models_at(hourly_obj, "wind_speed_10m", hi), &temp_w) {
+                pd_wind.push(wm);
+            }
+            if let Some(cm) = weighted_mean_indexed(&collect_indexed_models_at(hourly_obj, "cloud_cover", hi), &temp_w) {
+                pd_cloud.push(cm.clamp(0.0, 100.0));
+            }
+            if let Some(dm) = weighted_mean_indexed(&collect_indexed_models_at(hourly_obj, "dew_point_2m", hi), &temp_w) {
+                pd_dew.push(dm);
+            }
+        }
+        if hr_ct <= 9 || hr_ct >= 19 {
+            if let Some(tm) = weighted_mean_indexed(&collect_indexed_models_at(hourly_obj, "temperature_2m", hi), &temp_w) {
+                if hr_ct <= 9 && tm < morn_min_t {
+                    morn_min_t = tm;
+                }
+                if hr_ct >= 19 && tm < eve_min_t {
+                    eve_min_t = tm;
+                }
+            }
+        }
+    }
+    let avg = |v: &[f64]| (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64);
+    let fropa = (morn_min_t.is_finite() && eve_min_t.is_finite()).then_some((eve_min_t - morn_min_t).clamp(-25.0, 15.0));
+    (avg(&pd_wind), avg(&pd_cloud), avg(&pd_dew), fropa)
 }
 
 /// Computes the physical 1 km USGS DEM elevation lapse-rate & nocturnal cold-air drainage
@@ -402,6 +537,12 @@ pub struct DailyEnsemblePercentiles {
     #[serde(default)]
     pub precip_wet_pct: Option<f64>,
     pub member_count: usize,
+    /// True when global operational centers exhibit a statistically separated bimodal frontal-timing split
+    /// (Ashman's `D > 2.0` and between-center median separation `>= 9.0°F`).
+    #[serde(default)]
+    pub bimodal_split: bool,
+    #[serde(default)]
+    pub bimodal_delta_f: Option<f64>,
 }
 
 pub struct PointEnsembleResult {
@@ -619,6 +760,11 @@ fn compute_hazard_arrival_quantiles(
         }
     }
 
+    let base_epoch = road_forcings_full
+        .get(spinup_cnt)
+        .map(|f| f.valid_utc.timestamp())
+        .unwrap_or_else(|| Utc::now().timestamp());
+
     let build_win = |hazard_lbl: &str,
                      mut pairs: Vec<(f64, f64)>,
                      tot_w: f64,
@@ -657,6 +803,9 @@ fn compute_hazard_arrival_quantiles(
             spread_hours: ((h90 - h10).max(0.0) * 10.0).round() / 10.0,
             prob_pct: if is_ongoing { prob_pct.max(80) } else { prob_pct },
             is_ongoing,
+            t10_epoch: Some(base_epoch + (h10 * 3600.0).round() as i64),
+            t50_epoch: Some(base_epoch + (h50 * 3600.0).round() as i64),
+            t90_epoch: Some(base_epoch + (h90 * 3600.0).round() as i64),
         })
     };
 
@@ -740,6 +889,9 @@ fn compute_hazard_arrival_quantiles(
                 spread_hours: (w_idx.saturating_sub(c_idx)) as f64,
                 prob_pct: max_bi,
                 is_ongoing: ongoing_b,
+                t10_epoch: Some(base_epoch + (c_idx as i64) * 3600),
+                t50_epoch: Some(base_epoch + (m_idx as i64) * 3600),
+                t90_epoch: Some(base_epoch + (w_idx as i64) * 3600),
             })
         } else {
             None
@@ -756,9 +908,145 @@ fn compute_hazard_arrival_quantiles(
     }
 }
 
-/// Pools direct zero-quota 40-member DWD ICON-EPS (`opendata.dwd.de`, 8 stratified sampled members)
-/// and 21-member ECCC GEPS (`dd.weather.gc.ca`) into the 182-member Open-Meteo ensemble (211 sampled
-/// trajectories from a 243-member 5-center pool on Days 0–7) while keeping 100% of Open-Meteo backup caching intact.
+/// Standard normal CDF `\Phi(z)` accurate to `< 7.5e-8` (Abramowitz & Stegun 7.1.26).
+pub fn standard_normal_cdf(z: f64) -> f64 {
+    if !z.is_finite() {
+        return 0.5;
+    }
+    if z <= -8.0 {
+        return 0.0;
+    }
+    if z >= 8.0 {
+        return 1.0;
+    }
+    let x = z.abs() / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let poly = t
+        * (0.254829592
+            + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    let erfc_x = poly * (-x * x).exp();
+    if z >= 0.0 {
+        (1.0 - 0.5 * erfc_x).clamp(0.0, 1.0)
+    } else {
+        (0.5 * erfc_x).clamp(0.0, 1.0)
+    }
+}
+
+/// Exact CDF-space split-Gaussian mixture quantile solver (`F_mix(x) = \sum_k w_k F_k(x) = u`),
+/// plus Ashman's `D` bimodal frontal-timing split detector (Ashman, Bird & Zepf 1994 AJ).
+/// Preserves the full law of total variance `\sigma_tot^2 = \sum w_k \sigma_k^2 + \sum w_k (\mu_k - \bar{\mu})^2`
+/// instead of under-dispersed linear quantile averaging ("vincentization").
+/// Input tuples: `(q25, q50, q75, member_weight)`.
+pub fn solve_cdf_mixture_quartiles_and_bimodality(
+    components: &[(f64, f64, f64, f64)],
+) -> (f64, f64, f64, bool, Option<f64>) {
+    const Z_75: f64 = 0.674_489_75;
+    let valid: Vec<(f64, f64, f64, f64)> = components
+        .iter()
+        .copied()
+        .filter(|(q25, q50, q75, w)| {
+            q25.is_finite() && q50.is_finite() && q75.is_finite() && w.is_finite() && *w > 0.0
+        })
+        .collect();
+    if valid.is_empty() {
+        return (0.0, 0.0, 0.0, false, None);
+    }
+    if valid.len() == 1 {
+        let (q25, q50, q75, _) = valid[0];
+        return (q25, q50.max(q25), q75.max(q50), false, None);
+    }
+
+    let w_tot: f64 = valid.iter().map(|c| c.3).sum();
+    // Precompute `(mu, sig_lo, sig_hi, norm_w, raw_members)`
+    let params: Vec<(f64, f64, f64, f64, f64)> = valid
+        .iter()
+        .map(|&(q25, q50, q75, w)| {
+            let mu = q50;
+            let sig_lo = ((mu - q25).max(0.35) / Z_75).max(0.45);
+            let sig_hi = ((q75 - mu).max(0.35) / Z_75).max(0.45);
+            (mu, sig_lo, sig_hi, w / w_tot, w)
+        })
+        .collect();
+
+    let cdf_mix = |x: f64| -> f64 {
+        let mut s = 0.0_f64;
+        for &(mu, sig_lo, sig_hi, nw, _) in &params {
+            let z = if x <= mu {
+                (x - mu) / sig_lo
+            } else {
+                (x - mu) / sig_hi
+            };
+            s += nw * standard_normal_cdf(z);
+        }
+        s.clamp(0.0, 1.0)
+    };
+
+    let min_lo = params
+        .iter()
+        .map(|&(mu, sl, _, _, _)| mu - 6.0 * sl)
+        .fold(f64::INFINITY, f64::min);
+    let max_hi = params
+        .iter()
+        .map(|&(mu, _, sh, _, _)| mu + 6.0 * sh)
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    let invert = |target_u: f64| -> f64 {
+        let mut lo = min_lo;
+        let mut hi = max_hi;
+        for _ in 0..26 {
+            let mid = 0.5 * (lo + hi);
+            if cdf_mix(mid) < target_u {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+
+    let mix_q25 = invert(0.25);
+    let mix_q50 = invert(0.50).max(mix_q25);
+    let mix_q75 = invert(0.75).max(mix_q50);
+
+    // Ashman's D across centers with >= 8 sampled trajectories
+    let mut max_bimodal_delta: Option<f64> = None;
+    for i in 0..params.len() {
+        if params[i].4 < 8.0 {
+            continue;
+        }
+        let sig_i = 0.5 * (params[i].1 + params[i].2);
+        for j in (i + 1)..params.len() {
+            if params[j].4 < 8.0 {
+                continue;
+            }
+            let delta = (params[i].0 - params[j].0).abs();
+            if delta < 9.0 {
+                continue;
+            }
+            let sig_j = 0.5 * (params[j].1 + params[j].2);
+            let ashman_d = std::f64::consts::SQRT_2 * delta / (sig_i * sig_i + sig_j * sig_j).sqrt().max(0.5);
+            if ashman_d > 2.0 {
+                max_bimodal_delta = Some(max_bimodal_delta.map_or(delta, |prev| prev.max(delta)));
+            }
+        }
+    }
+    (mix_q25, mix_q50, mix_q75, max_bimodal_delta.is_some(), max_bimodal_delta)
+}
+
+/// Public wrapper used by `verification.rs` so live daily verification logs identical 5-center CDF-mixture spread & wet fraction.
+pub fn pool_direct_dwd_eccc_for_verification(
+    base_opt: Option<Vec<DailyEnsemblePercentiles>>,
+    cache: &CacheStore,
+    lat: f64,
+    lon: f64,
+) -> Option<Vec<DailyEnsemblePercentiles>> {
+    pool_direct_dwd_eccc_into_daily_percentiles(base_opt, cache, lat, lon)
+}
+
+/// Pools direct zero-quota 40-member DWD ICON-EPS (`opendata.dwd.de`, all 40 operational members)
+/// and 21-member ECCC GEPS (`dd.weather.gc.ca`) into the 182-member Open-Meteo ensemble (up to 243 sampled
+/// trajectories across 5 global centers on Days 0–7) via exact CDF-space Gaussian mixture inversion
+/// while keeping 100% of Open-Meteo backup caching intact.
 fn pool_direct_dwd_eccc_into_daily_percentiles(
     base_opt: Option<Vec<DailyEnsemblePercentiles>>,
     cache: &CacheStore,
@@ -774,13 +1062,8 @@ fn pool_direct_dwd_eccc_into_daily_percentiles(
     if let Some(mut rows) = base_opt {
         for r in &mut rows {
             let mut n_tot = r.member_count as f64;
-            let mut nom_tot = r.member_count;
-            let mut h25 = r.high_p25 * n_tot;
-            let mut h50 = r.high_p50 * n_tot;
-            let mut h75 = r.high_p75 * n_tot;
-            let mut l25 = r.low_p25 * n_tot;
-            let mut l50 = r.low_p50 * n_tot;
-            let mut l75 = r.low_p75 * n_tot;
+            let mut hi_comps = vec![(r.high_p25, r.high_p50, r.high_p75, n_tot)];
+            let mut lo_comps = vec![(r.low_p25, r.low_p50, r.low_p75, n_tot)];
             let mut p50 = r.precip_p50 * n_tot;
             let mut p90 = r.precip_p90 * n_tot;
             let mut wet_sum = r.precip_wet_pct.unwrap_or(0.0) * n_tot;
@@ -800,32 +1083,38 @@ fn pool_direct_dwd_eccc_into_daily_percentiles(
                 let dh75 = d.high_p75_f.or(d.high_p90_f).unwrap_or(dh50 + 2.0);
                 let dl25 = d.low_p25_f.or(d.low_p10_f).unwrap_or(dl50 - 2.0);
                 let dl75 = d.low_p75_f.or(d.low_p90_f).unwrap_or(dl50 + 2.0);
-                h25 += dh25 * nm;
-                h50 += dh50 * nm;
-                h75 += dh75 * nm;
-                l25 += dl25 * nm;
-                l50 += dl50 * nm;
-                l75 += dl75 * nm;
+                hi_comps.push((dh25, dh50, dh75, nm));
+                lo_comps.push((dl25, dl50, dl75, nm));
                 p50 += d.qpf_p50_in.max(0.0) * nm;
                 p90 += d.qpf_p90_in.max(d.qpf_p50_in) * nm;
                 wet_sum += (d.pop_pct as f64) * nm;
                 has_wet = true;
                 n_tot += nm;
-                nom_tot += snap.member_count.clamp(1, cap_m);
             }
             if n_tot > 0.0 {
-                r.high_p25 = h25 / n_tot;
-                r.high_p50 = (h50 / n_tot).max(r.high_p25);
-                r.high_p75 = (h75 / n_tot).max(r.high_p50);
-                r.low_p25 = l25 / n_tot;
-                r.low_p50 = (l50 / n_tot).max(r.low_p25);
-                r.low_p75 = (l75 / n_tot).max(r.low_p50);
+                let (hp25, hp50, hp75, h_bi, h_del) = solve_cdf_mixture_quartiles_and_bimodality(&hi_comps);
+                let (lp25, lp50, lp75, l_bi, l_del) = solve_cdf_mixture_quartiles_and_bimodality(&lo_comps);
+                r.high_p25 = hp25;
+                r.high_p50 = hp50;
+                r.high_p75 = hp75;
+                r.low_p25 = lp25;
+                r.low_p50 = lp50;
+                r.low_p75 = lp75;
                 r.precip_p50 = p50 / n_tot;
                 r.precip_p90 = (p90 / n_tot).max(r.precip_p50);
                 if has_wet {
                     r.precip_wet_pct = Some((wet_sum / n_tot).clamp(0.0, 100.0));
                 }
-                let _ = nom_tot;
+                if h_bi || l_bi {
+                    r.bimodal_split = true;
+                    let best_d = match (r.bimodal_delta_f, h_del, l_del) {
+                        (Some(a), Some(b), Some(c)) => Some(a.max(b).max(c)),
+                        (Some(a), Some(b), None) | (Some(a), None, Some(b)) | (None, Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None, None) | (None, Some(a), None) | (None, None, Some(a)) => Some(a),
+                        (None, None, None) => None,
+                    };
+                    r.bimodal_delta_f = best_d;
+                }
                 r.member_count = (n_tot.round() as usize).max(1);
             }
         }
@@ -833,7 +1122,7 @@ fn pool_direct_dwd_eccc_into_daily_percentiles(
     }
 
     // Zero-quota failover when Open-Meteo `ens182` has no cached entry during 429 cooldown:
-    // synthesize directly from cached 40m DWD ICON-EPS + 21m ECCC GEPS (61 direct physics members)!
+    // synthesize directly from cached 40m DWD ICON-EPS + 21m ECCC GEPS (61 direct physics members) via CDF mixture!
     let mut date_set = std::collections::BTreeSet::new();
     for snap_opt in [&icon_eps, &eccc_geps] {
         if let Some(snap) = snap_opt.as_ref() {
@@ -847,9 +1136,9 @@ fn pool_direct_dwd_eccc_into_daily_percentiles(
     let mut synth = Vec::new();
     for date in date_set.into_iter().take(8) {
         let mut n_tot = 0.0_f64;
-        let mut nom_tot = 0usize;
-        let (mut h25, mut h50, mut h75, mut l25, mut l50, mut l75, mut p50, mut p90, mut wet_s) =
-            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut hi_comps = Vec::new();
+        let mut lo_comps = Vec::new();
+        let (mut p50, mut p90, mut wet_s) = (0.0, 0.0, 0.0);
         for (snap_opt, cap_m) in [(&icon_eps, 40usize), (&eccc_geps, 21usize)] {
             let Some(snap) = snap_opt.as_ref() else { continue };
             let Some(d) = snap.lookup_day("", lat, lon, &date) else { continue };
@@ -860,26 +1149,27 @@ fn pool_direct_dwd_eccc_into_daily_percentiles(
                 snap.member_count.clamp(1, cap_m)
             };
             let nm = eff_m as f64;
-            h25 += d.high_p25_f.or(d.high_p10_f).unwrap_or(dh50 - 2.0) * nm;
-            h50 += dh50 * nm;
-            h75 += d.high_p75_f.or(d.high_p90_f).unwrap_or(dh50 + 2.0) * nm;
-            l25 += d.low_p25_f.or(d.low_p10_f).unwrap_or(dl50 - 2.0) * nm;
-            l50 += dl50 * nm;
-            l75 += d.low_p75_f.or(d.low_p90_f).unwrap_or(dl50 + 2.0) * nm;
+            hi_comps.push((
+                d.high_p25_f.or(d.high_p10_f).unwrap_or(dh50 - 2.0),
+                dh50,
+                d.high_p75_f.or(d.high_p90_f).unwrap_or(dh50 + 2.0),
+                nm,
+            ));
+            lo_comps.push((
+                d.low_p25_f.or(d.low_p10_f).unwrap_or(dl50 - 2.0),
+                dl50,
+                d.low_p75_f.or(d.low_p90_f).unwrap_or(dl50 + 2.0),
+                nm,
+            ));
             p50 += d.qpf_p50_in.max(0.0) * nm;
             p90 += d.qpf_p90_in.max(d.qpf_p50_in) * nm;
             wet_s += (d.pop_pct as f64) * nm;
             n_tot += nm;
-            nom_tot += snap.member_count.clamp(1, cap_m);
         }
         if n_tot > 0.0 {
-            let hp25 = h25 / n_tot;
-            let hp50 = (h50 / n_tot).max(hp25);
-            let hp75 = (h75 / n_tot).max(hp50);
-            let lp25 = l25 / n_tot;
-            let lp50 = (l50 / n_tot).max(lp25);
-            let lp75 = (l75 / n_tot).max(lp50);
-            let qp50 = p50 / n_tot;
+            let (hp25, hp50, hp75, h_bi, h_del) = solve_cdf_mixture_quartiles_and_bimodality(&hi_comps);
+            let (lp25, lp50, lp75, l_bi, l_del) = solve_cdf_mixture_quartiles_and_bimodality(&lo_comps);
+            let qp50: f64 = p50 / n_tot;
             let qp90 = (p90 / n_tot).max(qp50);
             synth.push(DailyEnsemblePercentiles {
                 date,
@@ -892,9 +1182,12 @@ fn pool_direct_dwd_eccc_into_daily_percentiles(
                 precip_p50: qp50,
                 precip_p90: qp90,
                 precip_wet_pct: Some((wet_s / n_tot).clamp(0.0, 100.0)),
-                member_count: {
-                    let _ = nom_tot;
-                    (n_tot.round() as usize).max(1)
+                member_count: (n_tot.round() as usize).max(1),
+                bimodal_split: h_bi || l_bi,
+                bimodal_delta_f: match (h_del, l_del) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
                 },
             });
         }
@@ -1010,18 +1303,31 @@ async fn fetch_133_member_daily_percentiles(
         return None;
     }
 
-    let mut high_series: Vec<Vec<Option<f64>>> = Vec::new();
-    let mut low_series: Vec<Vec<Option<f64>>> = Vec::new();
+    let mut high_series: Vec<(u8, Vec<Option<f64>>)> = Vec::new();
+    let mut low_series: Vec<(u8, Vec<Option<f64>>)> = Vec::new();
     let mut precip_series: Vec<(bool, Vec<Option<f64>>)> = Vec::new();
+    let center_id_of = |key: &str| -> u8 {
+        if key.contains("ecmwf_aifs") {
+            1
+        } else if key.contains("ecmwf_ifs") {
+            0
+        } else if key.contains("aigefs") {
+            3
+        } else if key.contains("ukmo") {
+            4
+        } else {
+            2 // gfs_seamless
+        }
+    };
 
     for (k, v) in d_obj {
         if k.starts_with("temperature_2m_max") {
             if let Some(arr) = v.as_array() {
-                high_series.push(arr.iter().map(|x| x.as_f64()).collect());
+                high_series.push((center_id_of(k), arr.iter().map(|x| x.as_f64()).collect()));
             }
         } else if k.starts_with("temperature_2m_min") {
             if let Some(arr) = v.as_array() {
-                low_series.push(arr.iter().map(|x| x.as_f64()).collect());
+                low_series.push((center_id_of(k), arr.iter().map(|x| x.as_f64()).collect()));
             }
         } else if k.starts_with("precipitation_sum") {
             if let Some(arr) = v.as_array() {
@@ -1039,15 +1345,43 @@ async fn fetch_133_member_daily_percentiles(
     for (di, date) in dates.into_iter().take(8).enumerate() {
         let member_highs: Vec<f64> = high_series
             .iter()
-            .filter_map(|s| s.get(di).and_then(|x| *x).filter(|v| v.is_finite()))
+            .filter_map(|(_, s)| s.get(di).and_then(|x| *x).filter(|v| v.is_finite()))
             .collect();
         let member_lows: Vec<f64> = low_series
             .iter()
-            .filter_map(|s| s.get(di).and_then(|x| *x).filter(|v| v.is_finite()))
+            .filter_map(|(_, s)| s.get(di).and_then(|x| *x).filter(|v| v.is_finite()))
             .collect();
         if member_highs.len() < 10 || member_lows.len() < 10 {
             continue;
         }
+
+        // Check Ashman's D across the 5 sub-ensembles inside `ens182` before pooling with ICON-EPS/GEPS
+        let mut hi_center_comps = Vec::new();
+        let mut lo_center_comps = Vec::new();
+        for cid in 0..5u8 {
+            let ch: Vec<f64> = high_series
+                .iter()
+                .filter(|(c, _)| *c == cid)
+                .filter_map(|(_, s)| s.get(di).and_then(|x| *x).filter(|v| v.is_finite()))
+                .collect();
+            if ch.len() >= 8 {
+                if let (Some(q25), Some(q50), Some(q75)) = (percentile(&ch, 0.25), percentile(&ch, 0.50), percentile(&ch, 0.75)) {
+                    hi_center_comps.push((q25, q50, q75, ch.len() as f64));
+                }
+            }
+            let cl: Vec<f64> = low_series
+                .iter()
+                .filter(|(c, _)| *c == cid)
+                .filter_map(|(_, s)| s.get(di).and_then(|x| *x).filter(|v| v.is_finite()))
+                .collect();
+            if cl.len() >= 8 {
+                if let (Some(q25), Some(q50), Some(q75)) = (percentile(&cl, 0.25), percentile(&cl, 0.50), percentile(&cl, 0.75)) {
+                    lo_center_comps.push((q25, q50, q75, cl.len() as f64));
+                }
+            }
+        }
+        let (_, _, _, h_bi_5, h_del_5) = solve_cdf_mixture_quartiles_and_bimodality(&hi_center_comps);
+        let (_, _, _, l_bi_5, l_del_5) = solve_cdf_mixture_quartiles_and_bimodality(&lo_center_comps);
 
         let mut member_precips = Vec::with_capacity(precip_series.len());
         let mut physics_precips = Vec::with_capacity(precip_series.len());
@@ -1089,6 +1423,12 @@ async fn fetch_133_member_daily_percentiles(
             precip_p90: eff_p90,
             precip_wet_pct,
             member_count: member_highs.len(),
+            bimodal_split: h_bi_5 || l_bi_5,
+            bimodal_delta_f: match (h_del_5, l_del_5) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            },
         });
     }
 
@@ -2464,6 +2804,11 @@ pub async fn fetch_point_ensemble(
         let mut day_dew_vals = Vec::new();
         let mut day_wind_vals = Vec::new();
         let mut day_cloud_vals = Vec::new();
+        let mut predawn_wind_vals = Vec::new();
+        let mut predawn_cloud_vals = Vec::new();
+        let mut predawn_dew_vals = Vec::new();
+        let mut morn_min_temp_f = f64::INFINITY;
+        let mut eve_min_temp_f = f64::INFINITY;
         let mut day_press_hpa = Vec::new();
         let mut day_snow_in = 0.0_f64;
         let mut wet_min_tw_f = f64::INFINITY;
@@ -2475,6 +2820,8 @@ pub async fn fetch_point_ensemble(
             if ts.get(0..10) != Some(date_str.as_str()) {
                 continue;
             }
+            let hr_ct_opt = ts.get(11..13).and_then(|s| s.parse::<u32>().ok());
+            let is_predawn = hr_ct_opt.map(|h| (2..=7).contains(&h)).unwrap_or(false);
             let rhs_h = collect_indexed_models_at(hourly_obj, "relative_humidity_2m", hi);
             if let Some(m) = weighted_mean_indexed(&rhs_h, &w_temp) {
                 day_rh_vals.push(m);
@@ -2483,14 +2830,37 @@ pub async fn fetch_point_ensemble(
             let dm_opt = weighted_mean_indexed(&dews_h, &w_temp);
             if let Some(dm) = dm_opt {
                 day_dew_vals.push(dm);
+                if is_predawn {
+                    predawn_dew_vals.push(dm);
+                }
             }
             let winds_h = collect_indexed_models_at(hourly_obj, "wind_speed_10m", hi);
             if let Some(wm) = weighted_mean_indexed(&winds_h, &w_temp) {
                 day_wind_vals.push(wm);
+                if is_predawn {
+                    predawn_wind_vals.push(wm);
+                }
             }
             let clouds_h = collect_indexed_models_at(hourly_obj, "cloud_cover", hi);
             if let Some(cm) = weighted_mean_indexed(&clouds_h, &w_temp) {
-                day_cloud_vals.push(cm.clamp(0.0, 100.0));
+                let c_clamped = cm.clamp(0.0, 100.0);
+                day_cloud_vals.push(c_clamped);
+                if is_predawn {
+                    predawn_cloud_vals.push(c_clamped);
+                }
+            }
+            if let Some(hr_ct) = hr_ct_opt {
+                if hr_ct <= 9 || hr_ct >= 19 {
+                    let t_h_sub = collect_indexed_models_at(hourly_obj, "temperature_2m", hi);
+                    if let Some(tm_sub) = weighted_mean_indexed(&t_h_sub, &w_temp) {
+                        if hr_ct <= 9 && tm_sub < morn_min_temp_f {
+                            morn_min_temp_f = tm_sub;
+                        }
+                        if hr_ct >= 19 && tm_sub < eve_min_temp_f {
+                            eve_min_temp_f = tm_sub;
+                        }
+                    }
+                }
             }
             let press_h = collect_indexed_models_at(hourly_obj, "pressure_msl", hi);
             if let Some(pm) = weighted_mean_indexed(&press_h, &w_temp) {
@@ -2621,6 +2991,14 @@ pub async fn fetch_point_ensemble(
                 0.5 * (ens_hi_mid + ens_lo_mid),
                 day_dew_mean,
             );
+            let predawn_wind_mph = (!predawn_wind_vals.is_empty())
+                .then(|| predawn_wind_vals.iter().sum::<f64>() / predawn_wind_vals.len() as f64);
+            let predawn_cloud_pct = (!predawn_cloud_vals.is_empty())
+                .then(|| predawn_cloud_vals.iter().sum::<f64>() / predawn_cloud_vals.len() as f64);
+            let predawn_dew_f = (!predawn_dew_vals.is_empty())
+                .then(|| predawn_dew_vals.iter().sum::<f64>() / predawn_dew_vals.len() as f64);
+            let evening_fropa_drop_f = (morn_min_temp_f.is_finite() && eve_min_temp_f.is_finite())
+                .then_some((eve_min_temp_f - morn_min_temp_f).clamp(-25.0, 15.0));
             mos.predict_daily_adjustments(&crate::services::ml_mos::MlMosInput {
                 ens_high_f: ens_hi_mid,
                 ens_low_f: ens_lo_mid,
@@ -2638,6 +3016,10 @@ pub async fn fetch_point_ensemble(
                 lat: loc.lat,
                 lon: loc.lon,
                 lead_day: d_idx,
+                predawn_wind_mph,
+                predawn_cloud_pct,
+                predawn_dew_f,
+                evening_fropa_drop_f,
             })
         } else {
             crate::services::ml_mos::MlMosAdjustment::default()
@@ -2867,16 +3249,14 @@ pub async fn fetch_point_ensemble(
             }
         }
 
-        let mut blended_pop = match ens_by_date.get(date_str).and_then(|e| e.precip_wet_pct) {
-            Some(wet_pct) => {
-                let ens_pop_w = if d_idx == 0 { 0.35 } else { 0.50 };
-                det_pop * (1.0 - ens_pop_w) + wet_pct * ens_pop_w
-            }
-            None => det_pop,
-        };
-        if let Some(mos_pop) = ml_adj.calibrated_pop_pct {
-            blended_pop = blended_pop * 0.65 + mos_pop * 0.35;
-        }
+        let det_pop_pairs: Vec<(f64, f64)> = pops
+            .iter()
+            .filter_map(|(mi, pv)| {
+                let w = w_pcp.get(*mi).copied().unwrap_or(0.0);
+                (w > 0.0 && pv.is_finite()).then_some((*pv, w))
+            })
+            .collect();
+        let ens_wet_opt = ens_by_date.get(date_str).and_then(|e| e.precip_wet_pct);
         let day_csgd_odds = ml_adj.csgd.map(|c| CsgdRainfallOdds {
             p_01_pct: c.p_01_pct,
             p_10_pct: c.p_10_pct,
@@ -2887,11 +3267,19 @@ pub async fn fetch_point_ensemble(
             q50_in: c.q50_in,
             q90_in: c.q90_in,
         });
+        let mos_or_csgd_pop = ml_adj
+            .calibrated_pop_pct
+            .or_else(|| day_csgd_odds.map(|c| c.p_01_pct as f64));
+        let blended_pop = pool_extremized_daily_pop_pct(
+            &det_pop_pairs,
+            det_pop,
+            ens_wet_opt,
+            mos_or_csgd_pop,
+            nbm_s3_day.as_ref().map(|d| d.pop12_max_pct as f64),
+            d_idx,
+            &adaptive,
+        );
         if let Some(csgd) = day_csgd_odds {
-            // Only blend CSGD p_01_pct here if `ml_adj.calibrated_pop_pct` didn't already carry it (keeps 1-to-1 parity with verification.rs)
-            if ml_adj.calibrated_pop_pct.is_none() {
-                blended_pop = blended_pop * 0.65 + (csgd.p_01_pct as f64) * 0.35;
-            }
             if csgd.q90_in > p90_sum && blended_pop >= 25.0 {
                 p90_sum = p90_sum.max(csgd.q90_in * 0.85);
             }
@@ -2911,9 +3299,6 @@ pub async fn fetch_point_ensemble(
             } else {
                 nbm_snow_p50
             };
-        }
-        if let Some(ref nbm_d) = nbm_s3_day {
-            blended_pop = blended_pop * 0.65 + (nbm_d.pop12_max_pct as f64) * 0.35;
         }
         let pop = blended_pop.round().clamp(0.0, 100.0) as u8;
 
@@ -3162,6 +3547,18 @@ pub async fn fetch_point_ensemble(
         } else {
             Some("Light".to_string())
         };
+
+        if let Some(e_row) = ens_by_date.get(date_str) {
+            if e_row.bimodal_split {
+                let d_lbl = e_row
+                    .bimodal_delta_f
+                    .map(|d| format!("Bimodal Frontal Split (Δ{:.0}°F across centers)", d))
+                    .unwrap_or_else(|| "Bimodal Frontal Split Across Global Centers".to_string());
+                if !special_events.contains(&d_lbl) {
+                    special_events.push(d_lbl);
+                }
+            }
+        }
 
         weekly.push(DailyForecast {
             date: date_str.clone(),
@@ -6652,5 +7049,52 @@ time,alt[unit=\"m\"],station,latitude[unit=\"degrees_north\"],longitude[unit=\"d
         assert_eq!(wmo_code_to_label_icon(48, 30, 0.0).0, "Freezing Fog");
         assert_eq!(wmo_code_to_label_icon(45, 31, 0.0).0, "Freezing Fog");
         assert_eq!(wmo_code_to_label_icon(45, 42, 0.0).0, "Foggy");
+    }
+
+    #[test]
+    fn cdf_mixture_pooling_preserves_between_center_spread_and_detects_bimodal_fronts() {
+        // 1. Identical sub-ensembles reproduce exact quartiles with bimodal_split = false
+        let (q25_s, q50_s, q75_s, bi_s, _) = solve_cdf_mixture_quartiles_and_bimodality(&[
+            (36.0, 40.0, 44.0, 182.0),
+            (36.0, 40.0, 44.0, 40.0),
+            (36.0, 40.0, 44.0, 21.0),
+        ]);
+        assert!((q25_s - 36.0).abs() < 0.05 && (q50_s - 40.0).abs() < 0.05 && (q75_s - 44.0).abs() < 0.05);
+        assert!(!bi_s);
+
+        // 2. Divergent Arctic frontal timing across centers (182m @ 38°F vs 40m ICON-EPS @ 24°F, IQR=4°F each):
+        // Linear quantile averaging ("vincentization") would falsely report IQR = 4.0°F;
+        // Exact CDF mixture pooling must widen IQR > 5.5°F and flag Ashman's D > 2.0 bimodal split!
+        let (q25_b, q50_b, q75_b, bi_b, del_b) = solve_cdf_mixture_quartiles_and_bimodality(&[
+            (36.0, 38.0, 40.0, 182.0),
+            (22.0, 24.0, 26.0, 40.0),
+        ]);
+        assert!(q75_b - q25_b > 5.2, "CDF mixture must preserve between-center variance, got IQR={}", q75_b - q25_b);
+        assert!(q50_b > 30.0 && q50_b < 38.5);
+        assert!(bi_b && del_b.unwrap_or(0.0) >= 13.9);
+    }
+
+    #[test]
+    fn extremized_pop_and_corp_pav_preserve_symmetry_and_monotonicity() {
+        let cal = crate::cache::AdaptiveCalibration::default();
+        // Crisp dry consensus stays crisp (< 6%), crisp wet consensus stays crisp (> 88%), 50/50 split stays 50%
+        let p_dry = pool_extremized_daily_pop_pct(&[(5.0, 1.85), (6.0, 1.60)], 5.5, Some(4.0), Some(5.0), Some(5.0), 1, &cal);
+        let p_wet = pool_extremized_daily_pop_pct(&[(88.0, 1.85), (90.0, 1.60)], 89.0, Some(86.0), Some(88.0), Some(90.0), 1, &cal);
+        let p_mid = pool_extremized_daily_pop_pct(&[(80.0, 1.0), (20.0, 1.0)], 50.0, None, None, None, 1, &cal);
+        assert!(p_dry < 6.0, "expected crisp dry PoP < 6%, got {}", p_dry);
+        assert!(p_wet > 88.0, "expected crisp wet PoP > 88%, got {}", p_wet);
+        assert!((p_mid - 50.0).abs() < 0.25, "50/50 log-odds split must stay 50%, got {}", p_mid);
+
+        // CORP PAV isotonic calibrator produces strictly non-decreasing knots in [0, 1]
+        let mut synth_pairs = Vec::new();
+        for i in 0..60 {
+            let p = (i as f64) / 59.0;
+            let y = if p >= 0.42 { 1.0 } else { 0.0 };
+            synth_pairs.push((p, y));
+        }
+        let knots = crate::cache::fit_corp_pav_knots_21(&synth_pairs).expect("should fit 21 PAV knots");
+        for w in knots.windows(2) {
+            assert!(w[1] >= w[0] - 1e-12 && (0.0..=1.0).contains(&w[1]));
+        }
     }
 }

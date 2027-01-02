@@ -490,7 +490,7 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
       const title = `${placeLabel} Weather Forecast, Radar & Alerts — Heeler Weather Network`;
       const description = `Live AI-calibrated weather forecast for ${placeLabel}${countyNote}${wfoNote}: hourly & 7-day forecast, barometric pressure, 10-model blends, 2048px NEXRAD dual radar, GOES-19 satellite & free county alerts.`;
       const h1 = `${placeLabel} Weather Forecast & Live Radar`;
-      const intro = `Live probabilistic weather forecast for ${placeLabel}${countyNote}${wfoNote} powered by Heeler Weather Network: 10-model 5-center ensembles (211 sampled members; 243-member pool), custom Arkansas AI & physics models (ML-MOS v8 + CSGD, modeled 1D METRo bridge temps, Severe ML v6), 160+ live Arkansas weather sensors, 2048px NEXRAD Level II dual radar + 2-hour AI future radar, GOES-19 satellite, and free zero-tracker county alerts.`;
+      const intro = `Live probabilistic weather forecast for ${placeLabel}${countyNote}${wfoNote} powered by Heeler Weather Network: 10-model 243-member 5-center ensembles, custom Arkansas AI & physics models (ML-MOS v9 + CSGD, modeled 1D METRo bridge & USCRN-anchored roadbed temps, Severe ML v6), 160+ live Arkansas weather sensors, 2048px NEXRAD Level II dual radar + 2-hour AI future radar, GOES-19 satellite, and free zero-tracker county alerts.`;
       const placeEntity: Record<string, unknown> = {
         "@type": "Place",
         name: placeLabel,
@@ -614,10 +614,10 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
     "/long-range": {
       title: "Arkansas Long-Range & Seasonal Forecast (6–10d, 8–14d, 1-Month & 3-Month) — Heeler Weather Network",
       description:
-        "Arkansas 6–10 day and 8–14 day 203–211-member multi-center ensemble outlooks, 1-month (NOAA NMME + ECMWF EC46), and 3-month seasonal temperature & precipitation forecasts compared side-by-side with official NOAA CPC outlooks and live Pacific ENSO.",
+        "Arkansas 6–10 day and 8–14 day 203–243-member multi-center ensemble outlooks, 1-month (NOAA NMME + ECMWF EC46), and 3-month seasonal temperature & precipitation forecasts compared side-by-side with official NOAA CPC outlooks and live Pacific ENSO.",
       h1: "Arkansas Long-Range & Seasonal Weather Outlook (6–10d, 8–14d, 1-Month & 3-Month)",
       intro:
-        "NOAA CPC-matched Arkansas outlooks comparing Heeler's 203–211-member multi-center 6–10 Day and 8–14 Day ensembles, NOAA NMME + 51-member ECMWF EC46 1-Month and SEAS5 3-Month climate ensembles directly side-by-side against Official NOAA CPC outlooks and live ENSO climate drivers.",
+        "NOAA CPC-matched Arkansas outlooks comparing Heeler's 203–243-member multi-center 6–10 Day and 8–14 Day ensembles, NOAA NMME + 51-member ECMWF EC46 1-Month and SEAS5 3-Month climate ensembles directly side-by-side against Official NOAA CPC outlooks and live ENSO climate drivers.",
       crumb: "Long Range & Seasonal",
     },
     "/drought": {
@@ -650,7 +650,7 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
     "/about": {
       title: "About Heeler Weather Network — Open-Data Arkansas AI Weather",
       description:
-        "Learn how Heeler Weather Network delivers 100% free, zero-tracker Arkansas weather forecasts using 10-model 5-center blends (211 sampled members; 243-member pool), custom Arkansas AI & physics models (ML-MOS v8 + CSGD, modeled 1D METRo bridge temps, Severe ML v6), 160+ live sensors, 2048px NEXRAD Level II radar, GOES-19 satellite, and Cloudflare edge failover.",
+        "Learn how Heeler Weather Network delivers 100% free, zero-tracker Arkansas weather forecasts using 10-model 243-member 5-center blends, custom Arkansas AI & physics models (ML-MOS v9 + CSGD, modeled 1D METRo bridge & USCRN-anchored roadbed temps, Severe ML v6), 160+ live sensors, 2048px NEXRAD Level II radar, GOES-19 satellite, and Cloudflare edge failover.",
       h1: "About Heeler Weather Network",
       intro:
         "Heeler Weather Network is an independent, 100% free and zero-tracker weather platform for all 75 Arkansas counties built on open NOAA/NWS/ECMWF/NEXRAD/GOES-19 data, 7 custom Arkansas LightGBM & PyTorch models, and self-hosted open-weights meteorological LLMs.",
@@ -781,7 +781,7 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
                 name: "How does Heeler Weather Network forecast Arkansas weather?",
                 acceptedAnswer: {
                   "@type": "Answer",
-                  text: "Heeler Weather Network blends 10 open physics and AI weather models (NOAA GFS, HRRR, RRFS, NBM 2.5km, AI-GFS, ECMWF IFS, ECMWF AIFS, UK Met Office 10km, German DWD ICON 13km, Canadian ECCC RDPS/GDPS, and 211 sampled ensemble members from a 243-member 5-center pool on Days 0–7 / 203 members on Days 8–14) with 160+ live Arkansas ASOS/AWOS/ARDOT observations (6-gate QC), GOES-19 satellite data, and custom Arkansas ML/AI & physics solvers including ML-MOS v8 + CSGD, modeled 1D METRo bridge temperatures, and Severe ML v6 across all 75 Arkansas counties plus a 50-mile border buffer.",
+                  text: "Heeler Weather Network blends 10 open physics and AI weather models (NOAA GFS, HRRR, RRFS, NBM 2.5km, AI-GFS, ECMWF IFS, ECMWF AIFS, UK Met Office 10km, German DWD ICON 13km, Canadian ECCC RDPS/GDPS, and 243 sampled ensemble members across 5 centers on Days 0–5/7 / 203 members across 4 centers on Days 8–14) with 160+ live Arkansas ASOS/AWOS/ARDOT/USCRN observations (6-gate QC), GOES-19 satellite data, and custom Arkansas ML/AI & physics solvers including ML-MOS v9 + Log-Odds CSGD PoP, modeled 1D METRo bridge & USCRN-anchored roadbed temperatures, and Severe ML v6 across all 75 Arkansas counties plus a 50-mile border buffer.",
                 },
               },
               {
@@ -797,7 +797,7 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
                 name: "How do the Days 4–8 severe outlook and Long-Range / Seasonal outlooks work?",
                 acceptedAnswer: {
                   "@type": "Answer",
-                  text: "Extended severe outlooks (Days 4–8) pair official NOAA Storm Prediction Center Day 4–8 contours with our 26-year GEFS v12 Days 4–8 ML and 3-center global consensus, while Long Range compares Heeler's 203–211-member multi-center 6–10 Day and 8–14 Day ensembles plus 1-Month (NMME + EC46) and 3-Month Seasonal (NMME + SEAS5 + ENSO) outlooks side-by-side with Official NOAA CPC.",
+                  text: "Extended severe outlooks (Days 4–8) pair official NOAA Storm Prediction Center Day 4–8 contours with our 26-year GEFS v12 Days 4–8 ML and 3-center global consensus, while Long Range compares Heeler's 203–243-member multi-center 6–10 Day and 8–14 Day ensembles plus 1-Month (NMME + EC46) and 3-Month Seasonal (NMME + SEAS5 + ENSO) outlooks side-by-side with Official NOAA CPC.",
                 },
               },
               {
@@ -871,14 +871,14 @@ function resolveSeoMetadata(url: URL): SeoRouteMeta {
   // Homepage default
   const title = "Heeler Weather Network — Arkansas AI Probabilistic Weather & Live Radar";
   const description =
-    "Independent 100% free & zero-tracker Arkansas weather across all 75 counties: 10-model 5-center ensembles (211 sampled members; 243-member pool), ML-MOS v8 + CSGD & modeled 1D METRo bridge temps, 160+ live sensors, 2048px NEXRAD dual radar + 2-hr AI future radar, GOES-19 satellite, Days 1–8 severe, and free county tornado alerts.";
+    "Independent 100% free & zero-tracker Arkansas weather across all 75 counties: 10-model 243-member 5-center ensembles, ML-MOS v9 + CSGD & modeled 1D METRo bridge & USCRN-anchored roadbed temps, 160+ live sensors, 2048px NEXRAD dual radar + 2-hr AI future radar, GOES-19 satellite, Days 1–8 severe, and free county tornado alerts.";
   return {
     title,
     description,
     canonical: `${SITE_ORIGIN}/`,
     h1: "Heeler Weather Network — Arkansas AI Probabilistic Weather",
     intro:
-      "Independent 100% free and zero-tracker AI-calibrated probabilistic weather forecasting for all 75 Arkansas counties plus a 50-mile border buffer: 10-model 5-center ensembles (211 sampled members; 243-member pool), custom Arkansas AI & physics models (ML-MOS v8 + CSGD, modeled 1D METRo bridge temps, Severe ML v6, LINDA-P + GOES-19 Pre-Radar CI), 160+ live Arkansas sensors, 2048px NEXRAD Level II dual radar + 2-hour AI future radar, time-synced GOES-19 satellite & GLM lightning, Days 1–8 severe outlooks, seasonal outlooks, Space Weather, and free county severe alerts.",
+      "Independent 100% free and zero-tracker AI-calibrated probabilistic weather forecasting for all 75 Arkansas counties plus a 50-mile border buffer: 10-model 243-member 5-center ensembles, custom Arkansas AI & physics models (ML-MOS v9 + Log-Odds CSGD PoP, modeled 1D METRo bridge & USCRN-anchored roadbed temps, Severe ML v6, LINDA-P + GOES-19 Pre-Radar CI v2), 160+ live Arkansas sensors, 2048px NEXRAD Level II dual radar + 2-hour AI future radar, time-synced GOES-19 satellite & GLM lightning, Days 1–8 severe outlooks, seasonal outlooks, Space Weather, and free county severe alerts.",
     geoPlace: "Arkansas",
     jsonLd: {
       "@context": "https://schema.org",
@@ -1230,7 +1230,7 @@ function buildLlmsTxt(): Response {
 > Independent, 100% free, ad-free, and zero-tracker AI-calibrated probabilistic weather forecasting platform for all 75 Arkansas counties plus a 50-mile border buffer.
 
 ## Overview
-Heeler Weather Network (${SITE_ORIGIN}) blends 10 open physics and AI weather models (211 sampled ensemble trajectories from a 243-member 5-center operational pool on Days 0–7 across NOAA, ECMWF, DWD, ECCC & UKMO; 203 members across 4 centers on Days 8–14), custom Arkansas machine learning and physical solvers (including ML-MOS v8 + CSGD, modeled 1D METRo Bridge-Deck & Roadbed Heat-Balance Solver, Severe ML v6, LINDA-P + GOES-19 Pre-Radar CI, and 3D Microclimate Kriging), and 160+ live 5-minute Arkansas ASOS/AWOS/ARDOT surface weather stations with 6-gate automated quality control.
+Heeler Weather Network (${SITE_ORIGIN}) blends 10 open physics and AI weather models (243 sampled ensemble trajectories across 5 operational centers — NOAA, ECMWF, all 40/40 DWD ICON-EPS members, ECCC GEPS & UKMO — pooled in CDF mixture space on Days 0–5/7; 203 members across 4 centers on Days 8–14), custom Arkansas machine learning and physical solvers (including ML-MOS v9 + Log-Odds CSGD PoP, modeled 1D METRo Bridge-Deck & USCRN-Anchored Roadbed Heat-Balance Solver, Severe ML v6, LINDA-P + GOES-19 Pre-Radar CI v2, and 3D Microclimate Kriging), and 160+ live 5-minute Arkansas ASOS/AWOS/ARDOT/USCRN surface weather stations with 6-gate automated quality control.
 
 ## Core Capabilities
 - **Hyper-Local Arkansas Forecasts:** Hourly, 7-day, barometric pressure, and probabilistic temperature/precipitation ranges for every Arkansas city, town, ZIP code, and all 75 counties.

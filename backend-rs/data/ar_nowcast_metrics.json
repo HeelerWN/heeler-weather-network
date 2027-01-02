@@ -114,11 +114,14 @@
   },
   "goes_pre_radar_ci": {
     "baseline_cooling_auc": 0.5306,
-    "ml_auc": 0.7811,
+    "ml_auc": 0.8015,
     "baseline_pr_auc": 0.035,
-    "ml_pr_auc": 0.1637,
+    "ml_pr_auc": 0.1678,
     "ml_brier": 0.02772,
-    "ml_bss": 0.067
+    "ml_bss": 0.067,
+    "v1_auc": 0.7811,
+    "v1_pr_auc": 0.1637,
+    "v1_brier": 0.02772
   },
   "linda_p_stochastic": {
     "brier_35": 0.02191,

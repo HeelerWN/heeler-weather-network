@@ -2037,7 +2037,7 @@ export function LongRangePage({
         <ForecastLoadingCard
           accent="indigo"
           title="Preparing Days 6–14 Long Range Pattern Outlook..."
-          detail="Blending 203–211 sampled global ensemble runs across 4–5 centers (U.S., Euro, German DWD [Days 6–7], Canadian &amp; U.K. models), jet stream pattern maps, official NOAA outlooks, and Arkansas snow odds..."
+          detail="Blending 203–243 sampled global ensemble runs across 4–5 centers (U.S., Euro, German DWD [Days 6–7], Canadian &amp; U.K. models), jet stream pattern maps, official NOAA outlooks, and Arkansas snow odds..."
         />
       </div>
     );
@@ -2070,7 +2070,7 @@ export function LongRangePage({
         <ForecastLoadingCard
           accent="indigo"
           title="Preparing Days 6–14 Long Range Pattern Outlook..."
-          detail="Loading multi-center 203–211-member Dual-AI ensemble spreads, 500mb steering maps, and Official NOAA CPC comparisons..."
+          detail="Loading multi-center 203–243-member Dual-AI ensemble spreads, 500mb steering maps, and Official NOAA CPC comparisons..."
         />
       </div>
     );
@@ -2090,11 +2090,11 @@ export function LongRangePage({
   const scaleMax = Math.max(...allTemps, 65) + 4;
   const pctOnScale = (t: number) => Math.max(0, Math.min(100, ((t - scaleMin) / Math.max(1, scaleMax - scaleMin)) * 100));
 
-  const rawMemberCount = data.ensemble_member_count === 243 ? 211 : data.ensemble_member_count || 0;
+  const rawMemberCount = data.ensemble_member_count || 0;
   const activeMemberCount =
     !isSixToTen && rawMemberCount > 203
       ? 203
-      : rawMemberCount || (isSixToTen ? 211 : 203);
+      : rawMemberCount || (isSixToTen ? 243 : 203);
   const activeCentersDesc =
     rawMemberCount >= 100
       ? isSixToTen && rawMemberCount > 203
@@ -2128,7 +2128,7 @@ export function LongRangePage({
         <ForecastUpdatingBanner
           accent="indigo"
           message="Updating Days 6–14 Long Range Pattern Outlook..."
-          detail="Recalculating multi-center 203–211-member ensemble spread, Arkansas snow potential, and AI briefing..."
+          detail="Recalculating multi-center 203–243-member ensemble spread, Arkansas snow potential, and AI briefing..."
         />
       )}
       {/* Top Status & 6-Hour Schedule Header */}

@@ -11,8 +11,9 @@ Modes:
         Central-Time (`America/Chicago`) calendar-day High/Low and QPF have zero snapshot clipping.
   - `--mode ens`: Operational 40-member 20 km DWD ICON-EPS (`icon-eps/`):
       * Caches 61-hub icosahedral cell LUT (`dwd_icon_eps_20km_hubs_lut_v1.npz`) from `icon-eps/p/CLAT` + `CLON`.
-      * Samples a stratified 10-member subset (`01, 05, 09, 14, 18, 23, 27, 31, 36, 40`) spanning all 40 operational
-        perturbed ensembles across Days 0–7 (`P10/P25/P50/P75/P90` High/Low, `PoP`, `Snow Prob`, `QPF P50/P90`).
+      * Ingests all 40 operational perturbed ensemble members (`01..40`, priority-ordering the 8 stratified anchor
+        members first with a 145s transatlantic soft budget guard) across Days 0–7 (`P10/P25/P50/P75/P90` High/Low,
+        `PoP`, `Snow Prob`, `QPF P50/P90`).
   - Open-Meteo `icon_seamless` remains 100% intact as automatic backup whenever direct cache is cold or unavailable.
 """
 
@@ -47,8 +48,12 @@ DWD_BASE = "https://opendata.dwd.de/weather/nwp/v1/m"
 CT = ZoneInfo("America/Chicago")
 MAX_GRIB_BYTES = 16 * 1024 * 1024
 
-# Stratified 8-member subset across 01..40 (captures ~94% of full 40-member spread within <40s transatlantic budget)
-ICON_EPS_STRATIFIED_MEMBERS = ["01", "06", "12", "17", "23", "29", "35", "40"]
+# Priority-ordered full 40-member operational DWD ICON-EPS roster (01..40):
+# The 8 stratified anchor members run first so any mid-run transatlantic slowdown still yields an unbiased >=8..40 member pool.
+ICON_EPS_STRATIFIED_ANCHORS = ["01", "06", "12", "17", "23", "29", "35", "40"]
+ICON_EPS_ALL_MEMBERS = ICON_EPS_STRATIFIED_ANCHORS + [
+    f"{m:02d}" for m in range(1, 41) if f"{m:02d}" not in ICON_EPS_STRATIFIED_ANCHORS
+]
 
 
 def dynamic_thermal_slr(temp_f: Optional[float]) -> float:
@@ -376,6 +381,13 @@ def run_deterministic(sess, cache_dir: Path, t0: float) -> Dict[str, Any]:
 
 
 def run_ensemble(sess, cache_dir: Path, t0: float) -> Dict[str, Any]:
+    from requests.adapters import HTTPAdapter
+
+    # Mount a 32-connection keep-alive TLS pool for full 40-member parallel GRIB2 streaming
+    ens_adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
+    sess.mount("https://", ens_adapter)
+    sess.mount("http://", ens_adapter)
+
     cyc_dt, run_tag, max_h = discover_latest_dwd_cycle(sess, "icon-eps", is_eps=True)
     hub_idxs, expected_len = build_or_load_icosahedral_hub_lut(
         sess, cache_dir, "dwd_icon_eps_20km_hubs_lut_v1.npz", "icon-eps", run_tag, is_eps=True
@@ -393,15 +405,19 @@ def run_ensemble(sess, cache_dir: Path, t0: float) -> Dict[str, Any]:
     precip_steps = sorted(set([0] + list(range(offset_06z or 24, cap_h + 1, 24))))
 
     jobs: List[Tuple[str, str, int, str]] = []
-    for mem in ICON_EPS_STRATIFIED_MEMBERS:
+    for mem in ICON_EPS_ALL_MEMBERS:
         for h in temp_steps:
             jobs.append((mem, "T_2M", h, f"{DWD_BASE}/icon-eps/p/T_2M/r/{run_tag}/e/{mem}/s/PT{h:03d}H00M.grib2"))
         for h in precip_steps:
             jobs.append((mem, "TOT_PREC", h, f"{DWD_BASE}/icon-eps/p/TOT_PREC/r/{run_tag}/e/{mem}/s/PT{h:03d}H00M.grib2"))
 
+    soft_deadline = t0 + 150.0
+
     def _fetch_and_sample(job: Tuple[str, str, int, str]) -> Optional[Tuple[str, str, int, np.ndarray]]:
+        if time.time() > soft_deadline:
+            return None
         mem, param, h, url = job
-        raw = http_get_bytes_bounded(sess, url, timeout=18, retries=1)
+        raw = http_get_bytes_bounded(sess, url, timeout=14, retries=1)
         if not raw:
             return None
         try:
@@ -414,7 +430,7 @@ def run_ensemble(sess, cache_dir: Path, t0: float) -> Dict[str, Any]:
 
     by_mem: Dict[str, Dict[int, Dict[str, np.ndarray]]] = {}
     decoded_msgs = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as ex:
         for res in ex.map(_fetch_and_sample, jobs):
             if res is not None:
                 mem, param, h, arr = res
@@ -424,7 +440,11 @@ def run_ensemble(sess, cache_dir: Path, t0: float) -> Dict[str, Any]:
     if decoded_msgs < 30:
         raise RuntimeError(f"Insufficient DWD ICON-EPS messages decoded ({decoded_msgs})")
 
-    members = sorted(by_mem.keys())
+    # Keep only members that completed at least 75% of requested steps so partial tail members never skew quantiles
+    min_complete_steps = max(4, int(0.75 * len(set(temp_steps) | set(precip_steps))))
+    members = sorted([m for m, sm in by_mem.items() if len(sm) >= min_complete_steps])
+    if len(members) < 5:
+        members = sorted(by_mem.keys())
     cities_out: Dict[str, List[Dict[str, Any]]] = {}
     k_to_f = lambda k: (k - 273.15) * 9.0 / 5.0 + 32.0
 

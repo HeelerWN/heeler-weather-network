@@ -399,17 +399,47 @@ fn has_earlier_daypart_precip_contradiction(
     false
 }
 
+static OCV_AUDITED_DELTA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OCV_REWRITE_DELTA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OCV_WARNING_OVERRIDE_DELTA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OCV_INTERVENED_DELTA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomically drains accumulated live Output Claim Verification (`OCV`) telemetry counters for SQLite persistence.
+pub fn drain_ocv_telemetry_deltas() -> (u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        OCV_AUDITED_DELTA.swap(0, Ordering::Relaxed),
+        OCV_REWRITE_DELTA.swap(0, Ordering::Relaxed),
+        OCV_WARNING_OVERRIDE_DELTA.swap(0, Ordering::Relaxed),
+        OCV_INTERVENED_DELTA.swap(0, Ordering::Relaxed),
+    )
+}
+
 /// Guardrail ensuring Home AI headline & copy never contradict the reconciled forecast numbers
 /// (e.g., claiming "Sub-Freezing Low" when both today's and tonight's lows are >= 36°F).
 fn reconcile_home_ai_briefing(
-    mut b: AiBriefing,
+    b: AiBriefing,
     today: &DailyForecast,
     home_ctx: Option<&HomeAiContext<'_>>,
 ) -> AiBriefing {
+    reconcile_home_ai_briefing_with_stats(b, today, home_ctx).0
+}
+
+pub(crate) fn reconcile_home_ai_briefing_with_stats(
+    mut b: AiBriefing,
+    today: &DailyForecast,
+    home_ctx: Option<&HomeAiContext<'_>>,
+) -> (AiBriefing, bool, bool) {
     b.headline = sanitize_ai_prose(&b.headline);
     b.summary = sanitize_ai_prose(&b.summary);
     b.model_reasoning = sanitize_ai_prose(&b.model_reasoning);
     b.confidence_note = sanitize_ai_prose(&b.confidence_note);
+    let pre_claim_sig = (
+        b.headline.clone(),
+        b.summary.clone(),
+        b.confidence_note.clone(),
+        b.special_events.clone(),
+    );
 
     let (tn_lo, tn_hi) = home_ctx
         .and_then(|c| c.tonight_low)
@@ -706,6 +736,18 @@ fn reconcile_home_ai_briefing(
         }
     }
 
+    let rewrote_claim = b.headline != pre_claim_sig.0
+        || b.summary != pre_claim_sig.1
+        || b.confidence_note != pre_claim_sig.2
+        || b.special_events != pre_claim_sig.3;
+    let pre_warn_sig = (
+        b.headline.clone(),
+        b.summary.clone(),
+        b.model_reasoning.clone(),
+        b.confidence_note.clone(),
+        b.special_events.clone(),
+    );
+
     // E-02 Life-Safety Active-Warning False-Reassurance Gate (Fadurudeen 2026):
     // Whenever a life-threatening NWS Warning or Emergency is active in `home_ctx.local_alerts`,
     // prioritize by life-safety severity, extract exact event name cleanly across both ` (` and ` — `,
@@ -866,7 +908,12 @@ fn reconcile_home_ai_briefing(
             }
         }
     }
-    b
+    let overrode_warning = b.headline != pre_warn_sig.0
+        || b.summary != pre_warn_sig.1
+        || b.model_reasoning != pre_warn_sig.2
+        || b.confidence_note != pre_warn_sig.3
+        || b.special_events != pre_warn_sig.4;
+    (b, rewrote_claim, overrode_warning)
 }
 
 /// Calls local FOSS Ollama (walking primary -> fallback models, e.g. heeler-met:14b-v6 -> heeler-met-surge:7b-v4)
@@ -1224,7 +1271,7 @@ VERIFIED MULTI-MODEL ENSEMBLE DATA (Today {date}):
             let parsed: OllamaBriefingJson = serde_json::from_str(&cleaned_json)
                 .map_err(|e| anyhow!("Invalid JSON from Ollama ({}): {}", m_owned, e))?;
 
-            Ok::<AiBriefing, anyhow::Error>(reconcile_home_ai_briefing(
+            let (reconciled, rewrote_claim, overrode_warning) = reconcile_home_ai_briefing_with_stats(
                 AiBriefing {
                     headline: parsed.headline,
                     summary: parsed.summary,
@@ -1234,7 +1281,18 @@ VERIFIED MULTI-MODEL ENSEMBLE DATA (Today {date}):
                 },
                 today,
                 home_ctx,
-            ))
+            );
+            OCV_AUDITED_DELTA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if rewrote_claim {
+                OCV_REWRITE_DELTA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if overrode_warning {
+                OCV_WARNING_OVERRIDE_DELTA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if rewrote_claim || overrode_warning {
+                OCV_INTERVENED_DELTA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok::<AiBriefing, anyhow::Error>(reconciled)
         }
     };
 

@@ -4032,14 +4032,6 @@ pub async fn build_long_range_outlook(
     );
 
     if let Some(mut cached) = cache.get_fresh::<LongRangeResponse>(&cache_key) {
-        if cached.ensemble_member_count == 243 {
-            cached.ensemble_member_count = 211;
-        }
-        for m in &mut cached.failover.models_used {
-            if m == "DWD ICON-EPS Direct (40m)" {
-                *m = "DWD ICON-EPS Direct (8m sampled / 40m pool, Days 6–7)".into();
-            }
-        }
         refresh_long_range_cpc_urls(&mut cached);
         return Ok(cached);
     }
@@ -4057,13 +4049,12 @@ pub async fn build_long_range_outlook(
     } = fetch_arkansas_ensemble_days_8_14(client, cache, loc).await?;
 
     // Log Days 8-14 consensus forecasts into SQLite verification_forecasts under exact provider tag
-    let ver_provider = if is_s3_failover {
-        "heeler_long_range_s3_dual_ai"
-    } else if ensemble_member_count > 203 {
-        "heeler_long_range_211m"
+    let ver_provider_owned = if is_s3_failover {
+        "heeler_long_range_s3_dual_ai".to_string()
     } else {
-        "heeler_long_range_203m"
+        format!("heeler_long_range_{}m", ensemble_member_count)
     };
+    let ver_provider = ver_provider_owned.as_str();
     if !simulate_ai_down && !loc.asos_station.is_empty() {
         for d in &days {
             cache.upsert_verification_forecast(
@@ -4358,7 +4349,7 @@ pub async fn build_long_range_outlook(
                     ai_model: Some(model_name),
                     fallback_reason: if is_s3_failover {
                         Some(format!(
-                            "Primary 203–211-member ensemble rate-limited — serving zero-quota {} with official NOAA CPC guidance.",
+                            "Primary 203–243-member ensemble rate-limited — serving zero-quota {} with official NOAA CPC guidance.",
                             ens_source
                         ))
                     } else {

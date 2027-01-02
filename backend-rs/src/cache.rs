@@ -1,6 +1,7 @@
 use crate::models::{
-    SpatialRegionScore, SpatialVerificationSummary, StormVerificationDayRow,
-    StormVerificationScorecard, VerificationProviderStat, VerificationScorecard,
+    HazardDiagnosticVerificationSummary, OcvAuditSummary, SpatialRegionScore,
+    SpatialVerificationSummary, StormVerificationDayRow, StormVerificationScorecard,
+    VerificationProviderStat, VerificationScorecard,
 };
 use crate::services::webpush::PushSubscriptionRecord;
 use anyhow::Result;
@@ -53,6 +54,9 @@ pub struct AdaptiveCalibration {
     pub hourly_temp_bias_by_block: [f64; 4],
     /// Rolling 14-day hourly wind-speed bias (mph to subtract)
     pub hourly_wind_bias_mph: f64,
+    /// Causal trailing 30-day CORP Isotonic PAV monotonic 21-knot table (`x = 0.00..=1.00` step `0.05`)
+    /// fitted strictly on verified prior days (`target_date < today_ct`) with Empirical Bayes identity shrinkage.
+    pub pop_isotonic_knots_21: Option<[f64; 21]>,
     /// Number of verified station-day samples informing this calibration
     #[allow(dead_code)]
     pub sample_count: usize,
@@ -90,6 +94,105 @@ impl AdaptiveCalibration {
             .copied()
             .unwrap_or(1.0)
     }
+
+    /// Applies causal trailing 30-day CORP PAV isotonic recalibration to `raw_pop_pct` (`0..=100`).
+    pub fn apply_pop_isotonic(&self, raw_pop_pct: f64) -> f64 {
+        let p = (raw_pop_pct / 100.0).clamp(0.0, 1.0);
+        let Some(ref knots) = self.pop_isotonic_knots_21 else {
+            return raw_pop_pct.clamp(0.0, 100.0);
+        };
+        let scaled = (p * 20.0).clamp(0.0, 20.0);
+        let i0 = (scaled.floor() as usize).min(19);
+        let frac = scaled - (i0 as f64);
+        let cal = knots[i0] * (1.0 - frac) + knots[i0 + 1] * frac;
+        (cal * 100.0).clamp(0.0, 100.0)
+    }
+}
+
+/// Exact Pool-Adjacent-Violators (PAV) monotonic isotonic calibrator (Dimitriadis, Gneiting & Jordan 2021 PNAS CORP),
+/// returning 21 Empirical-Bayes shrunk monotonic knots across `x in [0.00, 0.05, ..., 1.00]`.
+pub fn fit_corp_pav_knots_21(pairs: &[(f64, f64)]) -> Option<[f64; 21]> {
+    if pairs.len() < 35 {
+        return None;
+    }
+    let mut sorted: Vec<(f64, f64)> = pairs
+        .iter()
+        .copied()
+        .filter(|(p, y)| p.is_finite() && y.is_finite())
+        .map(|(p, y)| (p.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
+        .collect();
+    if sorted.len() < 35 {
+        return None;
+    }
+    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Each PAV block stores (x_min, x_max, sum_y, count)
+    let mut blocks: Vec<(f64, f64, f64, usize)> = Vec::with_capacity(sorted.len());
+    for (x, y) in sorted {
+        blocks.push((x, x, y, 1));
+        while blocks.len() >= 2 {
+            let n = blocks.len();
+            let mean_prev = blocks[n - 2].2 / (blocks[n - 2].3 as f64);
+            let mean_curr = blocks[n - 1].2 / (blocks[n - 1].3 as f64);
+            if mean_prev > mean_curr + 1e-12 {
+                let last = blocks.pop().unwrap();
+                let prev = blocks.last_mut().unwrap();
+                prev.1 = last.1;
+                prev.2 += last.2;
+                prev.3 += last.3;
+            } else {
+                break;
+            }
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+
+    let pts: Vec<(f64, f64)> = blocks
+        .iter()
+        .map(|(x0, x1, sy, cnt)| (0.5 * (*x0 + *x1), (*sy / (*cnt as f64)).clamp(0.0, 1.0)))
+        .collect();
+    let n_tot = pairs.len() as f64;
+    // Empirical Bayes shrinkage toward identity diagonal (`alpha <= 0.45`) prevents small-window step artifacts
+    let alpha = ((n_tot / (n_tot + 120.0)) * 0.45).clamp(0.0, 0.45);
+    let mut knots = [0.0_f64; 21];
+    for i in 0..21 {
+        let kx = (i as f64) * 0.05;
+        let pav_y = if kx <= pts[0].0 {
+            // Smoothly anchor 0.00 toward 0 so dry 0% forecasts stay near 0%
+            let t = if pts[0].0 > 1e-6 { (kx / pts[0].0).clamp(0.0, 1.0) } else { 1.0 };
+            pts[0].1 * t
+        } else if kx >= pts[pts.len() - 1].0 {
+            let last_x = pts[pts.len() - 1].0;
+            let last_y = pts[pts.len() - 1].1;
+            let t = if last_x < 0.999999 { ((kx - last_x) / (1.0 - last_x)).clamp(0.0, 1.0) } else { 0.0 };
+            last_y + (1.0 - last_y) * t
+        } else {
+            let mut y_interp = kx;
+            for w in pts.windows(2) {
+                if kx >= w[0].0 && kx <= w[1].0 {
+                    let span = (w[1].0 - w[0].0).max(1e-6);
+                    let f = ((kx - w[0].0) / span).clamp(0.0, 1.0);
+                    y_interp = w[0].1 * (1.0 - f) + w[1].1 * f;
+                    break;
+                }
+            }
+            y_interp
+        };
+        let shrunk = (1.0 - alpha) * kx + alpha * pav_y;
+        knots[i] = if i == 0 {
+            shrunk.clamp(0.0, 1.0)
+        } else {
+            shrunk.max(knots[i - 1]).clamp(0.0, 1.0)
+        };
+    }
+    // Never activate if wet or dry diversity is absent (e.g. 100% dry drought month)
+    let wet_cnt = pairs.iter().filter(|(_, y)| *y >= 0.5).count();
+    if wet_cnt < 4 || wet_cnt + 4 > pairs.len() {
+        return None;
+    }
+    Some(knots)
 }
 
 /// Computes the tight exclusive lexicographical upper bound for a UTF-8 prefix string
@@ -348,13 +451,75 @@ impl CacheStore {
                 qpe_mae_in REAL,
                 fss_010_25km REAL,
                 fss_050_25km REAL,
+                nbm_tmax_mae_f REAL,
+                nbm_tmin_mae_f REAL,
+                nbm_qpe_mae_in REAL,
+                nbm_fss_010_25km REAL,
                 verified_at TEXT NOT NULL,
                 PRIMARY KEY(target_date, region)
             );
             CREATE INDEX IF NOT EXISTS idx_vss_date
                 ON verification_spatial_scores(target_date);
+            CREATE TABLE IF NOT EXISTS verification_pavement_skin (
+                target_hour_utc TEXT PRIMARY KEY,
+                pred_skin_f REAL NOT NULL,
+                pred_road_f REAL NOT NULL,
+                pred_bridge_f REAL NOT NULL,
+                actual_skin_f REAL,
+                verified_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS verification_fzfg_daily (
+                station_id TEXT NOT NULL,
+                target_date TEXT NOT NULL,
+                max_pred_prob_pct REAL NOT NULL,
+                obs_checked INTEGER NOT NULL DEFAULT 0,
+                obs_fzfg_hit INTEGER NOT NULL DEFAULT 0,
+                min_vis_mi REAL,
+                min_temp_f REAL,
+                PRIMARY KEY(station_id, target_date)
+            );
+            CREATE TABLE IF NOT EXISTS verification_arrival_windows (
+                station_id TEXT NOT NULL,
+                event_date TEXT NOT NULL,
+                hazard_kind TEXT NOT NULL,
+                t10_epoch INTEGER NOT NULL,
+                t50_epoch INTEGER NOT NULL,
+                t90_epoch INTEGER NOT NULL,
+                prob_pct INTEGER NOT NULL,
+                actual_onset_epoch INTEGER,
+                checked_final INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(station_id, event_date, hazard_kind)
+            );
+            CREATE TABLE IF NOT EXISTS verification_qvp_changeovers (
+                site_id TEXT NOT NULL,
+                alert_hour_utc TEXT NOT NULL,
+                bright_band_km REAL NOT NULL,
+                descent_rate_m_hr REAL NOT NULL,
+                alert_epoch INTEGER NOT NULL,
+                winter_obs_hit INTEGER,
+                PRIMARY KEY(site_id, alert_hour_utc)
+            );
+            CREATE TABLE IF NOT EXISTS ocv_audit_daily (
+                date_ct TEXT PRIMARY KEY,
+                briefings_audited INTEGER NOT NULL DEFAULT 0,
+                claim_rewrites INTEGER NOT NULL DEFAULT 0,
+                active_warning_overrides INTEGER NOT NULL DEFAULT 0,
+                intervened_briefings INTEGER NOT NULL DEFAULT 0
+            );
             ",
         )?;
+        let _ = conn.execute(
+            "ALTER TABLE ocv_audit_daily ADD COLUMN intervened_briefings INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        for spatial_col_sql in [
+            "ALTER TABLE verification_spatial_scores ADD COLUMN nbm_tmax_mae_f REAL",
+            "ALTER TABLE verification_spatial_scores ADD COLUMN nbm_tmin_mae_f REAL",
+            "ALTER TABLE verification_spatial_scores ADD COLUMN nbm_qpe_mae_in REAL",
+            "ALTER TABLE verification_spatial_scores ADD COLUMN nbm_fss_010_25km REAL",
+        ] {
+            let _ = conn.execute(spatial_col_sql, []);
+        }
         // Idempotent migration: add MRMS 1 km severe hail (MESH) & rotation (AzShear) ground-truth columns
         let _ = conn.execute(
             "ALTER TABLE verification_storm_events ADD COLUMN mrms_max_mesh_in REAL DEFAULT 0.0",
@@ -375,6 +540,7 @@ impl CacheStore {
             "ALTER TABLE verification_forecasts ADD COLUMN rh_mean_pct REAL",
             "ALTER TABLE verification_forecasts ADD COLUMN wind_mean_mph REAL",
             "ALTER TABLE verification_forecasts ADD COLUMN dewpoint_mean_f REAL",
+            "ALTER TABLE verification_forecasts ADD COLUMN raw_pop_pct REAL",
         ] {
             let _ = conn.execute(col_sql, []);
         }
@@ -718,6 +884,29 @@ impl CacheStore {
         }
     }
 
+    /// Records pre-PAV `raw_pop_pct` on `verification_forecasts` (`COALESCE` preserves first locked snapshot)
+    /// so trailing CORP PAV recalibration fits strictly open-loop without closed-loop oscillation or legacy v8 mixing.
+    pub fn record_verification_raw_pop_pct(
+        &self,
+        station_id: &str,
+        target_date: &str,
+        lead_days: i32,
+        provider: &str,
+        raw_pop_pct: f64,
+    ) {
+        if !raw_pop_pct.is_finite() || !(0.0..=100.0).contains(&raw_pop_pct) {
+            return;
+        }
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE verification_forecasts
+                 SET raw_pop_pct = COALESCE(raw_pop_pct, ?5)
+                 WHERE station_id = ?1 AND target_date = ?2 AND lead_days = ?3 AND provider = ?4",
+                params![station_id, target_date, lead_days, provider, raw_pop_pct],
+            );
+        }
+    }
+
     pub fn upsert_verification_observation(
         &self,
         station_id: &str,
@@ -784,6 +973,7 @@ impl CacheStore {
             ("ecmwf_ifs025", "ECMWF IFS 25km (Legacy)"),
         ];
 
+        self.flush_ocv_telemetry();
         let Ok(conn) = self.conn.lock() else {
             return VerificationScorecard {
                 window_days: window_days as u32,
@@ -805,6 +995,8 @@ impl CacheStore {
                 long_range_verified_samples: None,
                 long_range_combined_mae_f: None,
                 spatial_urma_mrms: None,
+                hazard_diagnostics: None,
+                ocv_audit: None,
                 providers: Vec::new(),
             };
         };
@@ -1318,6 +1510,8 @@ impl CacheStore {
         }
 
         let spatial_urma_mrms = Self::query_spatial_verification_summary(&conn, &cutoff);
+        let hazard_diagnostics = Self::query_hazard_diagnostic_summary(&conn, &cutoff);
+        let ocv_audit = Self::query_ocv_audit_summary(&conn, &cutoff, window_days as u32);
 
         VerificationScorecard {
             window_days: window_days as u32,
@@ -1339,6 +1533,8 @@ impl CacheStore {
             long_range_verified_samples,
             long_range_combined_mae_f,
             spatial_urma_mrms,
+            hazard_diagnostics,
+            ocv_audit,
             providers,
         }
     }
@@ -1356,6 +1552,10 @@ impl CacheStore {
         qpe_mae_in: Option<f64>,
         fss_010_25km: Option<f64>,
         fss_050_25km: Option<f64>,
+        nbm_tmax_mae_f: Option<f64>,
+        nbm_tmin_mae_f: Option<f64>,
+        nbm_qpe_mae_in: Option<f64>,
+        nbm_fss_010_25km: Option<f64>,
     ) {
         let Ok(conn) = self.conn.lock() else {
             return;
@@ -1364,8 +1564,9 @@ impl CacheStore {
         let _ = conn.execute(
             "INSERT INTO verification_spatial_scores (
                 target_date, region, pixel_count, tmax_mae_f, tmin_mae_f,
-                tmax_bias_f, tmin_bias_f, qpe_mae_in, fss_010_25km, fss_050_25km, verified_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                tmax_bias_f, tmin_bias_f, qpe_mae_in, fss_010_25km, fss_050_25km,
+                nbm_tmax_mae_f, nbm_tmin_mae_f, nbm_qpe_mae_in, nbm_fss_010_25km, verified_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(target_date, region) DO UPDATE SET
                 pixel_count = excluded.pixel_count,
                 tmax_mae_f = COALESCE(excluded.tmax_mae_f, verification_spatial_scores.tmax_mae_f),
@@ -1375,6 +1576,10 @@ impl CacheStore {
                 qpe_mae_in = COALESCE(excluded.qpe_mae_in, verification_spatial_scores.qpe_mae_in),
                 fss_010_25km = COALESCE(excluded.fss_010_25km, verification_spatial_scores.fss_010_25km),
                 fss_050_25km = COALESCE(excluded.fss_050_25km, verification_spatial_scores.fss_050_25km),
+                nbm_tmax_mae_f = COALESCE(excluded.nbm_tmax_mae_f, verification_spatial_scores.nbm_tmax_mae_f),
+                nbm_tmin_mae_f = COALESCE(excluded.nbm_tmin_mae_f, verification_spatial_scores.nbm_tmin_mae_f),
+                nbm_qpe_mae_in = COALESCE(excluded.nbm_qpe_mae_in, verification_spatial_scores.nbm_qpe_mae_in),
+                nbm_fss_010_25km = COALESCE(excluded.nbm_fss_010_25km, verification_spatial_scores.nbm_fss_010_25km),
                 verified_at = excluded.verified_at",
             params![
                 target_date,
@@ -1387,9 +1592,312 @@ impl CacheStore {
                 qpe_mae_in,
                 fss_010_25km,
                 fss_050_25km,
+                nbm_tmax_mae_f,
+                nbm_tmin_mae_f,
+                nbm_qpe_mae_in,
+                nbm_fss_010_25km,
                 now_iso,
             ],
         );
+    }
+
+    pub fn flush_ocv_telemetry(&self) {
+        let (aud, rew, warn_ov, interv) = crate::services::ai_analyst::drain_ocv_telemetry_deltas();
+        if aud == 0 && rew == 0 && warn_ov == 0 && interv == 0 {
+            return;
+        }
+        let Ok(conn) = self.conn.lock() else {
+            return;
+        };
+        let now_u = Utc::now();
+        let off = crate::services::solar::us_central_offset_hours_utc(now_u) as i64;
+        let date_ct = (now_u + ChronoDuration::hours(off)).format("%Y-%m-%d").to_string();
+        let _ = conn.execute(
+            "INSERT INTO ocv_audit_daily (date_ct, briefings_audited, claim_rewrites, active_warning_overrides, intervened_briefings)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(date_ct) DO UPDATE SET
+               briefings_audited = ocv_audit_daily.briefings_audited + excluded.briefings_audited,
+               claim_rewrites = ocv_audit_daily.claim_rewrites + excluded.claim_rewrites,
+               active_warning_overrides = ocv_audit_daily.active_warning_overrides + excluded.active_warning_overrides,
+               intervened_briefings = ocv_audit_daily.intervened_briefings + excluded.intervened_briefings",
+            params![date_ct, aud as i64, rew as i64, warn_ov as i64, interv as i64],
+        );
+    }
+
+    pub fn upsert_pavement_skin_forecast(
+        &self,
+        target_hour_utc: &str,
+        pred_skin_f: f64,
+        pred_road_f: f64,
+        pred_bridge_f: f64,
+    ) {
+        if !pred_skin_f.is_finite() || !pred_road_f.is_finite() || !pred_bridge_f.is_finite() {
+            return;
+        }
+        let Ok(conn) = self.conn.lock() else { return };
+        // Lock the first pre-arrival thermal-spun-up prediction immutably (`DO NOTHING` prevents +1h refreshes overwriting +12h leads!)
+        let _ = conn.execute(
+            "INSERT INTO verification_pavement_skin (target_hour_utc, pred_skin_f, pred_road_f, pred_bridge_f)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(target_hour_utc) DO NOTHING",
+            params![target_hour_utc, pred_skin_f, pred_road_f, pred_bridge_f],
+        );
+    }
+
+    pub fn record_pavement_skin_observation(&self, target_hour_utc: &str, actual_skin_f: f64) -> bool {
+        if !actual_skin_f.is_finite() {
+            return false;
+        }
+        let Ok(conn) = self.conn.lock() else { return false };
+        let now_iso = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE verification_pavement_skin
+             SET actual_skin_f = ?2, verified_at = ?3
+             WHERE target_hour_utc = ?1",
+            params![target_hour_utc, actual_skin_f, now_iso],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    pub fn upsert_fzfg_daily_forecast(&self, station_id: &str, target_date: &str, max_pred_prob_pct: f64) {
+        if station_id.is_empty() || !max_pred_prob_pct.is_finite() {
+            return;
+        }
+        let Ok(conn) = self.conn.lock() else { return };
+        let _ = conn.execute(
+            "INSERT INTO verification_fzfg_daily (station_id, target_date, max_pred_prob_pct)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(station_id, target_date) DO UPDATE SET
+               max_pred_prob_pct = CASE
+                 WHEN verification_fzfg_daily.obs_checked = 0 THEN MAX(verification_fzfg_daily.max_pred_prob_pct, excluded.max_pred_prob_pct)
+                 ELSE verification_fzfg_daily.max_pred_prob_pct
+               END",
+            params![station_id, target_date, max_pred_prob_pct.clamp(0.0, 100.0)],
+        );
+    }
+
+    pub fn record_fzfg_live_obs(
+        &self,
+        station_id: &str,
+        target_date: &str,
+        is_fzfg_hit: bool,
+        vis_mi: Option<f64>,
+        temp_f: Option<f64>,
+    ) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let _ = conn.execute(
+            "UPDATE verification_fzfg_daily
+             SET obs_checked = 1,
+                 obs_fzfg_hit = MAX(obs_fzfg_hit, ?3),
+                 min_vis_mi = CASE
+                   WHEN ?4 IS NULL THEN min_vis_mi
+                   WHEN min_vis_mi IS NULL THEN ?4
+                   ELSE MIN(min_vis_mi, ?4)
+                 END,
+                 min_temp_f = CASE
+                   WHEN ?5 IS NULL THEN min_temp_f
+                   WHEN min_temp_f IS NULL THEN ?5
+                   ELSE MIN(min_temp_f, ?5)
+                 END
+             WHERE station_id = ?1 AND target_date = ?2",
+            params![station_id, target_date, i32::from(is_fzfg_hit), vis_mi, temp_f],
+        );
+    }
+
+    pub fn upsert_arrival_window_forecast(
+        &self,
+        station_id: &str,
+        event_date: &str,
+        hazard_kind: &str,
+        t10_epoch: i64,
+        t50_epoch: i64,
+        t90_epoch: i64,
+        prob_pct: u8,
+    ) {
+        if station_id.is_empty() || t90_epoch < t10_epoch {
+            return;
+        }
+        let Ok(conn) = self.conn.lock() else { return };
+        // Lock the first pre-arrival window issued for `(station_id, event_date, hazard_kind)` (`DO NOTHING` on conflict)
+        let _ = conn.execute(
+            "INSERT INTO verification_arrival_windows (
+                station_id, event_date, hazard_kind, t10_epoch, t50_epoch, t90_epoch, prob_pct
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(station_id, event_date, hazard_kind) DO NOTHING",
+            params![station_id, event_date, hazard_kind, t10_epoch, t50_epoch, t90_epoch, i64::from(prob_pct)],
+        );
+    }
+
+    pub fn record_arrival_window_obs(&self, station_id: &str, hazard_kind: &str, now_epoch: i64, triggered: bool) {
+        let Ok(conn) = self.conn.lock() else { return };
+        if triggered {
+            let _ = conn.execute(
+                "UPDATE verification_arrival_windows
+                 SET actual_onset_epoch = ?3, checked_final = 1
+                 WHERE station_id = ?1
+                   AND hazard_kind = ?2
+                   AND actual_onset_epoch IS NULL
+                   AND ?3 BETWEEN (t10_epoch - 43200) AND (t90_epoch + 43200)",
+                params![station_id, hazard_kind, now_epoch],
+            );
+        }
+        // Finalize expired windows (>12h past t90) so non-events and late busts are cleanly accounted without right-censoring
+        let _ = conn.execute(
+            "UPDATE verification_arrival_windows
+             SET checked_final = 1
+             WHERE station_id = ?1 AND hazard_kind = ?2 AND checked_final = 0 AND ?3 > (t90_epoch + 43200)",
+            params![station_id, hazard_kind, now_epoch],
+        );
+    }
+
+    pub fn upsert_qvp_rapid_collapse_alert(
+        &self,
+        site_id: &str,
+        alert_hour_utc: &str,
+        bright_band_km: f64,
+        descent_rate_m_hr: f64,
+        alert_epoch: i64,
+    ) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let _ = conn.execute(
+            "INSERT INTO verification_qvp_changeovers (
+                site_id, alert_hour_utc, bright_band_km, descent_rate_m_hr, alert_epoch, winter_obs_hit
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 0)
+             ON CONFLICT(site_id, alert_hour_utc) DO NOTHING",
+            params![site_id, alert_hour_utc, bright_band_km, descent_rate_m_hr, alert_epoch],
+        );
+    }
+
+    pub fn record_qvp_winter_obs_hit(&self, site_id: &str, now_epoch: i64) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let _ = conn.execute(
+            "UPDATE verification_qvp_changeovers
+             SET winter_obs_hit = 1
+             WHERE site_id = ?1
+               AND ?2 BETWEEN (alert_epoch - 1800) AND (alert_epoch + 10800)",
+            params![site_id, now_epoch],
+        );
+    }
+
+    fn query_hazard_diagnostic_summary(
+        conn: &Connection,
+        cutoff_date: &str,
+    ) -> Option<HazardDiagnosticVerificationSummary> {
+        let r2 = |v: Option<f64>| v.filter(|x| x.is_finite()).map(|x| (x * 100.0).round() / 100.0);
+        let r3 = |v: Option<f64>| v.filter(|x| x.is_finite()).map(|x| (x * 1000.0).round() / 1000.0);
+        let r1 = |v: Option<f64>| v.filter(|x| x.is_finite()).map(|x| (x * 10.0).round() / 10.0);
+        let cutoff_iso = format!("{}T00:00Z", cutoff_date);
+        let today_ct = (Utc::now()
+            + ChronoDuration::hours(crate::services::solar::us_central_offset_hours_utc(Utc::now()) as i64))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        let (skin_n, skin_mae, skin_bias): (i64, Option<f64>, Option<f64>) = conn
+            .query_row(
+                "SELECT COUNT(*), AVG(ABS(pred_skin_f - actual_skin_f)), AVG(pred_skin_f - actual_skin_f)
+                 FROM verification_pavement_skin
+                 WHERE target_hour_utc >= ?1 AND actual_skin_f IS NOT NULL",
+                params![cutoff_iso],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or((0, None, None));
+
+        let (fz_n, fz_hits, fz_brier, fz_tp, fz_fp): (i64, i64, Option<f64>, i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(obs_fzfg_hit), 0),
+                        AVG(((max_pred_prob_pct / 100.0) - CAST(obs_fzfg_hit AS REAL)) * ((max_pred_prob_pct / 100.0) - CAST(obs_fzfg_hit AS REAL))),
+                        COALESCE(SUM(CASE WHEN max_pred_prob_pct >= 25.0 AND obs_fzfg_hit = 1 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN max_pred_prob_pct >= 25.0 AND obs_fzfg_hit = 0 THEN 1 ELSE 0 END), 0)
+                 FROM verification_fzfg_daily
+                 WHERE target_date >= ?1 AND target_date < ?2 AND obs_checked = 1",
+                params![cutoff_date, today_ct],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap_or((0, 0, None, 0, 0));
+        let fz_pod = (fz_hits > 0).then(|| (fz_tp as f64 / fz_hits as f64) * 100.0);
+        let fz_far = ((fz_tp + fz_fp) > 0).then(|| (fz_fp as f64 / (fz_tp + fz_fp) as f64) * 100.0);
+
+        let now_ep = Utc::now().timestamp();
+        let (arr_n, arr_cap, arr_mae_h): (i64, Option<f64>, Option<f64>) = conn
+            .query_row(
+                "SELECT COUNT(*),
+                        AVG(CASE WHEN actual_onset_epoch IS NOT NULL AND actual_onset_epoch BETWEEN t10_epoch AND t90_epoch THEN 100.0 ELSE 0.0 END),
+                        AVG(CASE WHEN actual_onset_epoch IS NOT NULL THEN ABS(actual_onset_epoch - t50_epoch) / 3600.0 ELSE NULL END)
+                 FROM verification_arrival_windows
+                 WHERE event_date >= ?1
+                   AND (checked_final = 1 OR ?2 > (t90_epoch + 43200))",
+                params![cutoff_date, now_ep],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or((0, None, None));
+
+        let (qvp_n, qvp_hit_pct): (i64, Option<f64>) = conn
+            .query_row(
+                "SELECT COUNT(*), AVG(CAST(winter_obs_hit AS REAL) * 100.0)
+                 FROM verification_qvp_changeovers
+                 WHERE alert_hour_utc >= ?1 AND alert_epoch <= ?2",
+                params![cutoff_iso, now_ep - 10800],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, None));
+
+        let uscrn_50 = crate::services::road_weather::current_uscrn_batesville_obs()
+            .and_then(|u| u.soil_50cm_f)
+            .and_then(|v| r1(Some(v)));
+
+        Some(HazardDiagnosticVerificationSummary {
+            uscrn_skin_verified_hours: skin_n.max(0) as usize,
+            uscrn_skin_mae_f: (skin_n > 0).then(|| r2(skin_mae)).flatten(),
+            uscrn_skin_bias_f: (skin_n > 0).then(|| r2(skin_bias)).flatten(),
+            uscrn_latest_soil_50cm_f: uscrn_50,
+            fzfg_verified_station_days: fz_n.max(0) as usize,
+            fzfg_observed_events: fz_hits.max(0) as usize,
+            fzfg_brier_score: (fz_n > 0).then(|| r3(fz_brier)).flatten(),
+            fzfg_pod_pct: r1(fz_pod),
+            fzfg_far_pct: r1(fz_far),
+            arrival_windows_verified: arr_n.max(0) as usize,
+            arrival_capture_80pct: (arr_n > 0).then(|| r1(arr_cap)).flatten(),
+            arrival_t50_mae_hours: (arr_n > 0).then(|| r2(arr_mae_h)).flatten(),
+            qvp_alerts_verified: qvp_n.max(0) as usize,
+            qvp_changeover_hit_rate_pct: (qvp_n > 0).then(|| r1(qvp_hit_pct)).flatten(),
+        })
+    }
+
+    fn query_ocv_audit_summary(
+        conn: &Connection,
+        cutoff_date: &str,
+        window_days: u32,
+    ) -> Option<OcvAuditSummary> {
+        let (aud, rew, warn_ov, interv): (i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(briefings_audited), 0),
+                        COALESCE(SUM(claim_rewrites), 0),
+                        COALESCE(SUM(active_warning_overrides), 0),
+                        COALESCE(SUM(CASE WHEN intervened_briefings > 0 THEN intervened_briefings ELSE MIN(briefings_audited, claim_rewrites + active_warning_overrides) END), 0)
+                 FROM ocv_audit_daily
+                 WHERE date_ct >= ?1",
+                params![cutoff_date],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap_or((0, 0, 0, 0));
+        let aud_u = aud.max(0) as u64;
+        let rew_u = rew.max(0) as u64;
+        let warn_u = warn_ov.max(0) as u64;
+        let touched = (interv.max(0) as u64).min(aud_u);
+        let clean_pct = if aud_u > 0 {
+            (((aud_u - touched) as f64 / aud_u as f64) * 1000.0).round() / 10.0
+        } else {
+            100.0
+        };
+        Some(OcvAuditSummary {
+            window_days,
+            briefings_audited: aud_u,
+            claim_rewrites: rew_u,
+            active_warning_overrides: warn_u,
+            clean_pass_rate_pct: clean_pct,
+        })
     }
 
     fn query_spatial_verification_summary(
@@ -1428,13 +1936,17 @@ impl CacheStore {
         let mut sw_qpe = None;
         let mut sw_fss10 = None;
         let mut sw_fss50 = None;
+        let mut sw_nbm_comb = None;
+        let mut sw_delta_comb = None;
+        let mut sw_dm_p = None;
 
         for reg_name in region_order {
-            if let Ok((sum_px, avg_px, hi_m, lo_m, hi_b, lo_b, qp_m, f10, f50)) = conn.query_row(
+            if let Ok((sum_px, avg_px, hi_m, lo_m, hi_b, lo_b, qp_m, f10, f50, nbm_hi_m, nbm_lo_m, nbm_f10)) = conn.query_row(
                 "SELECT SUM(pixel_count), AVG(pixel_count),
                         AVG(tmax_mae_f), AVG(tmin_mae_f),
                         AVG(tmax_bias_f), AVG(tmin_bias_f),
-                        AVG(qpe_mae_in), AVG(fss_010_25km), AVG(fss_050_25km)
+                        AVG(qpe_mae_in), AVG(fss_010_25km), AVG(fss_050_25km),
+                        AVG(nbm_tmax_mae_f), AVG(nbm_tmin_mae_f), AVG(nbm_fss_010_25km)
                  FROM verification_spatial_scores
                  WHERE target_date >= ?1 AND region = ?2",
                 params![cutoff, reg_name],
@@ -1449,6 +1961,9 @@ impl CacheStore {
                         r.get::<_, Option<f64>>(6)?,
                         r.get::<_, Option<f64>>(7)?,
                         r.get::<_, Option<f64>>(8)?,
+                        r.get::<_, Option<f64>>(9)?,
+                        r.get::<_, Option<f64>>(10)?,
+                        r.get::<_, Option<f64>>(11)?,
                     ))
                 },
             ) {
@@ -1457,12 +1972,46 @@ impl CacheStore {
                 };
                 let tmax_mae = r2(hi_m);
                 let tmin_mae = r2(lo_m);
-                let comb_mae = match (hi_m, lo_m) {
-                    (Some(a), Some(b)) if a.is_finite() && b.is_finite() => r2(Some(0.5 * (a + b))),
-                    (Some(a), None) => r2(Some(a)),
-                    (None, Some(b)) => r2(Some(b)),
+                let comb_raw = match (hi_m, lo_m) {
+                    (Some(a), Some(b)) if a.is_finite() && b.is_finite() => Some(0.5 * (a + b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
                     _ => None,
                 };
+                let nbm_comb_raw = match (nbm_hi_m, nbm_lo_m) {
+                    (Some(a), Some(b)) if a.is_finite() && b.is_finite() => Some(0.5 * (a + b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    _ => None,
+                };
+                let comb_mae = r2(comb_raw);
+                let nbm_combined_mae_f = r2(nbm_comb_raw);
+                let matched_delta_mae_f = match (comb_raw, nbm_comb_raw) {
+                    (Some(h), Some(n)) => r2(Some(n - h)),
+                    _ => None,
+                };
+                let mut dated_diffs: Vec<(String, f64)> = Vec::new();
+                if let Ok(mut dstmt) = conn.prepare(
+                    "SELECT target_date,
+                            0.5 * (nbm_tmax_mae_f + nbm_tmin_mae_f) - 0.5 * (tmax_mae_f + tmin_mae_f)
+                     FROM verification_spatial_scores
+                     WHERE target_date >= ?1 AND region = ?2
+                       AND tmax_mae_f IS NOT NULL AND tmin_mae_f IS NOT NULL
+                       AND nbm_tmax_mae_f IS NOT NULL AND nbm_tmin_mae_f IS NOT NULL
+                     ORDER BY target_date ASC",
+                ) {
+                    if let Ok(drows) = dstmt.query_map(params![cutoff, reg_name], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+                    }) {
+                        for pair in drows.flatten() {
+                            if pair.1.is_finite() {
+                                dated_diffs.push(pair);
+                            }
+                        }
+                    }
+                }
+                let spatial_dm_p_value = diebold_mariano_hac_dated_p_value(&dated_diffs).and_then(|p| r3(Some(p)));
+
                 let score = SpatialRegionScore {
                     region: reg_name.to_string(),
                     pixel_count: avg_px.unwrap_or(0.0).round() as usize,
@@ -1474,6 +2023,10 @@ impl CacheStore {
                     qpe_mae_in: r3(qp_m),
                     fss_010_25km: r3(f10),
                     fss_050_25km: r3(f50),
+                    nbm_combined_mae_f,
+                    matched_delta_mae_f,
+                    nbm_fss_010_25km: r3(nbm_f10),
+                    spatial_dm_p_value,
                 };
                 if reg_name == "Full 128×128 Domain" {
                     total_pixel_samples = spx as usize;
@@ -1487,6 +2040,9 @@ impl CacheStore {
                     sw_qpe = score.qpe_mae_in;
                     sw_fss10 = score.fss_010_25km;
                     sw_fss50 = score.fss_050_25km;
+                    sw_nbm_comb = score.nbm_combined_mae_f;
+                    sw_delta_comb = score.matched_delta_mae_f;
+                    sw_dm_p = score.spatial_dm_p_value;
                 }
                 regions.push(score);
             }
@@ -1512,6 +2068,9 @@ impl CacheStore {
             statewide_qpe_mae_in: sw_qpe,
             statewide_fss_010_25km: sw_fss10,
             statewide_fss_050_25km: sw_fss50,
+            statewide_nbm_combined_mae_f: sw_nbm_comb,
+            statewide_matched_delta_mae_f: sw_delta_comb,
+            statewide_dm_p_value: sw_dm_p,
             regions,
         })
     }
@@ -1955,6 +2514,37 @@ impl CacheStore {
             }
         }
 
+        // 4. Causal open-loop trailing 30-day CORP Isotonic PAV recalibration for `heeler_ai` PoP
+        //    Strictly queries pre-PAV `vf.raw_pop_pct` (`IS NOT NULL` -> excludes legacy pre-v9 rows and
+        //    eliminates closed-loop feedback oscillation!) and `vf.target_date < today_ct` (zero leakage).
+        let today_ct_str = (Utc::now()
+            + ChronoDuration::hours(crate::services::solar::us_central_offset_hours_utc(Utc::now()) as i64))
+            .format("%Y-%m-%d")
+            .to_string();
+        let mut pop_pairs: Vec<(f64, f64)> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT vf.raw_pop_pct / 100.0,
+                    CASE WHEN vo.actual_precip_in >= 0.01 THEN 1.0 ELSE 0.0 END
+             FROM verification_forecasts vf
+             INNER JOIN verification_observations vo
+               ON vf.station_id = vo.station_id AND vf.target_date = vo.obs_date
+             WHERE vf.target_date >= ?1
+               AND vf.target_date < ?2
+               AND vf.provider = 'heeler_ai'
+               AND vf.lead_days BETWEEN 1 AND 3
+               AND vf.raw_pop_pct BETWEEN 0.0 AND 100.0
+               AND vo.actual_precip_in IS NOT NULL",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![cutoff, today_ct_str], |r| {
+                Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?))
+            }) {
+                for pair in rows.flatten() {
+                    pop_pairs.push(pair);
+                }
+            }
+        }
+        let pop_isotonic_knots_21 = fit_corp_pav_knots_21(&pop_pairs);
+
         let out = AdaptiveCalibration {
             model_multipliers: multipliers,
             high_model_multipliers: high_multipliers,
@@ -1970,6 +2560,7 @@ impl CacheStore {
             cloudy_low_bias_corr_f,
             hourly_temp_bias_by_block,
             hourly_wind_bias_mph,
+            pop_isotonic_knots_21,
             sample_count: total_samples,
         };
         if let Ok(mut guard) = self.adaptive_cal_cache.lock() {
